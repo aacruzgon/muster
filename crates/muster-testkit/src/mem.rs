@@ -1611,7 +1611,7 @@ impl Store for MemStore {
             }
             let project = Project {
                 key: key.clone(),
-                name: name.into(),
+                name,
                 repos: Vec::new(),
                 next_number: muster_core::TaskNumber::FIRST,
                 created_at: tx.now,

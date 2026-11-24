@@ -33,7 +33,7 @@ pub struct Project {
     /// The key and task-id prefix.
     pub key: ProjectKey,
     /// A readable name.
-    pub name: String,
+    pub name: ProjectName,
     /// The repositories that map to it.
     pub repos: Vec<RepoMatch>,
     /// The number the next task will get (`next_number` in the schema too).
@@ -46,10 +46,11 @@ pub struct Project {
 /// [`ProjectName::MAX_CHARS`] characters, not only whitespace, with no control
 /// characters.
 ///
-/// The docs set no bound beyond the schema's `string::len($value) >= 1`
-/// (docs/data-model.md), so the rest is this type's choice: 100 characters is ample
-/// for a name shown beside a key in `muster project list`, and a control character
-/// such as a newline would break that one-line listing.
+/// The docs asked only for a non-empty name, so the rest is this type's choice: 100
+/// characters is ample for a name shown beside a key in `muster project list`, and a
+/// control character such as a newline would break that one-line listing. The
+/// schema's `ASSERT` (docs/data-model.md) holds the same length, as `task.title`'s
+/// holds [`crate::Title`]'s.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct ProjectName(String);

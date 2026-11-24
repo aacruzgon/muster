@@ -192,3 +192,108 @@ fn search_hits_list_where_they_matched_in_rank_order() {
     let search = OPERATIONS.iter().find(|op| op.id == "searchTasks").unwrap();
     assert_eq!(search.response, Some("SearchResults"));
 }
+
+#[test]
+fn a_release_note_is_progress_unless_the_body_names_its_kind() {
+    let plain: ReleaseBody = serde_json::from_str(&format!(
+        r#"{{"token":"{TOKEN}","note":"ran out of time"}}"#
+    ))
+    .unwrap();
+    assert_eq!(
+        plain.note(),
+        Some((muster_core::NoteKind::Progress, "ran out of time"))
+    );
+    // `rex-agent close` leaves the worker's last report as a `report` note.
+    let report: ReleaseBody = serde_json::from_str(&format!(
+        r#"{{"token":"{TOKEN}","note":"the last report","note_kind":"report"}}"#
+    ))
+    .unwrap();
+    assert_eq!(
+        report.note(),
+        Some((muster_core::NoteKind::Report, "the last report"))
+    );
+    let silent: ReleaseBody = serde_json::from_str(&format!(r#"{{"token":"{TOKEN}"}}"#)).unwrap();
+    assert_eq!(silent.note(), None);
+    assert!(
+        serde_json::from_str::<ReleaseBody>(&format!(
+            r#"{{"token":"{TOKEN}","note":"x","note_kind":"diary"}}"#
+        ))
+        .is_err(),
+        "an unknown kind is refused"
+    );
+    let back: ReleaseBody = serde_json::from_str(&serde_json::to_string(&report).unwrap()).unwrap();
+    assert_eq!(back, report);
+
+    let doc = serde_json::to_value(openapi()).unwrap();
+    let schema = &doc["components"]["schemas"]["ReleaseBody"];
+    assert_eq!(schema["properties"]["note_kind"]["default"], "progress");
+    assert_eq!(
+        schema["properties"]["note_kind"]["enum"],
+        serde_json::json!(["progress", "finding", "question", "report"])
+    );
+    assert_eq!(schema["required"], serde_json::json!(["token"]));
+}
+
+#[test]
+fn a_bad_project_name_is_refused_at_the_boundary() {
+    let body = |name: &str| {
+        serde_json::from_value::<CreateProjectBody>(serde_json::json!({"key": "uwb", "name": name}))
+    };
+    assert_eq!(
+        body("UWB positioning").unwrap().name.as_str(),
+        "UWB positioning"
+    );
+    assert_eq!(
+        body(&"é".repeat(100))
+            .unwrap()
+            .name
+            .as_str()
+            .chars()
+            .count(),
+        100
+    );
+    for bad in ["", "   ", "two\nlines", "tab\there", &"x".repeat(101)] {
+        assert!(body(bad).is_err(), "{bad:?}");
+    }
+    // A project read back, or imported, carries a name under the same rules.
+    let project = muster_core::Project {
+        key: "uwb".parse().unwrap(),
+        name: "UWB".parse().unwrap(),
+        repos: Vec::new(),
+        next_number: muster_core::TaskNumber::FIRST,
+        created_at: "2026-11-24T00:00:00Z".parse().unwrap(),
+    };
+    let mut line = serde_json::to_value(ExportLine::Project(ProjectView::from(&project))).unwrap();
+    assert!(
+        serde_json::from_value::<ExportLine>(line.clone()).is_ok(),
+        "{line}"
+    );
+    line["name"] = "two\nlines".into();
+    assert!(serde_json::from_value::<ExportLine>(line).is_err());
+
+    let doc = serde_json::to_value(openapi()).unwrap();
+    for schema in ["CreateProjectBody", "ProjectView"] {
+        let name = &doc["components"]["schemas"][schema]["properties"]["name"];
+        assert_eq!(
+            (name["minLength"].clone(), name["maxLength"].clone()),
+            (1.into(), 100.into()),
+            "{schema}"
+        );
+    }
+}
+
+#[test]
+fn a_project_view_keeps_the_projects_name() {
+    let project = muster_core::Project {
+        key: "uwb".parse().unwrap(),
+        name: "UWB positioning".parse().unwrap(),
+        repos: Vec::new(),
+        next_number: muster_core::TaskNumber::FIRST,
+        created_at: "2026-11-24T00:00:00Z".parse().unwrap(),
+    };
+    let view = ProjectView::from(&project);
+    assert_eq!(view.name, project.name);
+    let json = serde_json::to_value(&view).unwrap();
+    assert_eq!(json["name"], "UWB positioning");
+    assert_eq!(serde_json::from_value::<ProjectView>(json).unwrap(), view);
+}
