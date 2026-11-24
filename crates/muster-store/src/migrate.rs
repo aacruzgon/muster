@@ -12,9 +12,10 @@
 //!   cause is fixed resumes it.
 //! - Each request of a file goes alone, outside any client-side transaction: 4.0.1 refuses a
 //!   `DEFINE INDEX` in the transaction that runs a named `ALTER FIELD ... MIGRATE`.
-//! - After each migration it waits until the database has finished it: until no table lists
-//!   an unfinished `verification` (a named `ALTER FIELD ... MIGRATE` still rewriting rows, which
-//!   reads can't show) and every index is `ready`. Only then is it recorded.
+//! - After each request of a migration it waits until the database has finished it: until no
+//!   table lists an unfinished `verification` (a named `ALTER FIELD ... MIGRATE` still
+//!   rewriting rows, which reads can't show) and every index is `ready`. So the next request
+//!   starts on finished rows, and the migration is recorded only once its last one is done.
 
 use core::time::Duration;
 use std::collections::BTreeSet;
@@ -270,7 +271,7 @@ fn check_list(migrations: &[Migration]) -> Result<(), MigrateError> {
     Ok(())
 }
 
-/// Runs one migration's requests, waits for the database to finish it, and records it.
+/// Runs one migration's requests, waiting for the database to finish each, and records it.
 async fn apply(
     conn: &Connection,
     m: &Migration,
@@ -289,8 +290,12 @@ async fn apply(
                 request,
                 source: Box::new(e),
             })?;
+        // A named `ALTER FIELD ... MIGRATE` returns while the server is still rewriting rows
+        // in the background, so the next request, typically the `DEFINE INDEX` again, waits
+        // until it has finished (docs/versioning.md: "the runner waits before it anyway").
+        // After the last request this is the wait before the record.
+        settle(conn, m.version(), options).await?;
     }
-    settle(conn, m.version(), options).await?;
     let id = RecordId::new("schema_migration", i64::from(m.version().0));
     conn.run(
         Stmt::new("CREATE $id SET name = $name, applied_at = $applied_at RETURN NONE")

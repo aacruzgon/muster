@@ -145,3 +145,57 @@ fn a_wrong_password_is_refused() {
         assert!(matches!(e, StoreError::Unavailable(_)), "{e:?}");
     });
 }
+
+/// A named `ALTER FIELD ... MIGRATE` on a table with rows returns while the server is still
+/// rewriting them. The runner waits for that before the next request (docs/versioning.md,
+/// "the runner waits before it anyway"), so a later request never starts on half-rewritten
+/// rows: here the second request throws if the rewrite is still listed as unfinished.
+#[test]
+#[ignore = "needs SurrealDB 4.0.1 (MUSTER_SURREAL or ~/.local/opt/surreal-4.0.1/surreal)"]
+fn the_next_request_of_a_migration_waits_for_the_rewrite() {
+    use muster_store::migrate::MigrateOptions;
+    use muster_store::schema::Migration;
+
+    const REWRITE: Migration = Migration::new(
+        SchemaVersion(2),
+        "0002_big_text",
+        "ALTER FIELD n ON big TYPE string MIGRATE EXISTING ROWS AS n_text \
+         USING <string> $value FALLBACK '';\n\
+         -- muster: next request\n\
+         LET $unfinished = (INFO FOR TABLE big).migrations.verification ?? [];\n\
+         IF array::len($unfinished) > 0 { THROW 'the rewrite is still running' };\n",
+    );
+    run(|| async {
+        let server = Server::start();
+        users(&server).await;
+        let admin = Connection::open(&as_user(&server, "muster_admin", "admin-pass"))
+            .await
+            .unwrap();
+        let options = MigrateOptions {
+            settle_timeout: core::time::Duration::from_secs(120),
+            poll_every: core::time::Duration::from_millis(20),
+        };
+        let _ = migrate::migrate_with(&admin, &MIGRATIONS[..1], options)
+            .await
+            .unwrap();
+        // Enough rows that the rewrite outlasts the request that started it.
+        let root = server.root(NS, DB).await;
+        root.query(
+            "DEFINE TABLE big SCHEMAFULL; DEFINE FIELD n ON big TYPE int; \
+             FOR $i IN 0..30000 { CREATE big SET n = $i; };",
+        )
+        .await
+        .and_then(surrealdb::IndexedResults::check)
+        .unwrap();
+        let report = migrate::migrate_with(&admin, &[MIGRATIONS[0], REWRITE], options)
+            .await
+            .unwrap_or_else(|e| panic!("{e:?}: {:?}", core::error::Error::source(&e)));
+        assert_eq!(report.applied, [SchemaVersion(2)]);
+        let mut res = root
+            .query("SELECT count() FROM big WHERE type::is_string(n) GROUP ALL")
+            .await
+            .unwrap();
+        let n: Option<i64> = res.take("count").unwrap();
+        assert_eq!(n, Some(30000));
+    });
+}
