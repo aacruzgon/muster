@@ -6,6 +6,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{Machine, ProjectKey, TaskNumber};
+use crate::remote::RepoRemote;
 
 /// How a repository is recognised as belonging to a project. The mapping is held
 /// by the server, so both machines share it.
@@ -13,10 +14,12 @@ use crate::ids::{Machine, ProjectKey, TaskNumber};
 #[serde(rename_all = "snake_case", tag = "by")]
 #[non_exhaustive]
 pub enum RepoMatch {
-    /// The repository's `origin` remote URL, the same on every machine.
+    /// The repository's `origin` remote URL, the same on every machine. It is parsed
+    /// once, when it is read, so two spellings of one remote are the same mapping and
+    /// text that isn't a remote can't be one.
     Remote {
         /// The URL.
-        url: String,
+        url: RepoRemote,
     },
     /// A checkout's absolute path on one machine.
     Path {

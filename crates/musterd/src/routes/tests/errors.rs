@@ -68,7 +68,7 @@ async fn not_found_is_404_exit_2_and_names_the_task() {
         .expect_problem(ExitCode::NotFound);
     app.post(
         "/projects/nope/repos",
-        &json!({"repo": {"by": "remote", "url": "u"}}),
+        &json!({"repo": {"by": "remote", "url": "git@host:o/u.git"}}),
     )
     .await
     .expect_problem(ExitCode::NotFound);

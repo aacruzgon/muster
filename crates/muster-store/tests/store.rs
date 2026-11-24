@@ -107,7 +107,7 @@ fn every_store_method_names_the_task_that_implements_it() {
             expires_at: None,
         };
         let repo = RepoMatch::Remote {
-            url: "git@github.com:aacruzgon/muster.git".to_owned(),
+            url: "git@github.com:aacruzgon/muster.git".parse().unwrap(),
         };
         let report = AgentReport {
             agent: &agent,

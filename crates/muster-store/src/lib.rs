@@ -593,6 +593,12 @@ pub trait Store: Send + Sync {
     /// are split at whitespace, a repeated word counts once, and the order of the words
     /// doesn't matter. Each hit says where its words matched ([`SearchHit::matched`]).
     ///
+    /// `text` has at least one letter or digit ([`SearchText`]), so there is always a
+    /// word to look for. A word of only punctuation among real words is dropped by the
+    /// store (the `words` analyzer would keep an ASCII one, such as `?!`, as a term of its
+    /// own, so this is the store's rule), so `relay ?!` searches for `relay` alone and the
+    /// punctuation never makes a task fail to match.
+    ///
     /// Hits are ranked by their summed BM25 score (`search::score`), highest first:
     /// for each word, the scores of its title, its body and its best-scoring note,
     /// added over the words; then by task id (`ORDER BY id`). `limit` applies after
@@ -860,10 +866,11 @@ pub trait Store: Send + Sync {
     fn projects(&self) -> impl Future<Output = StoreResult<Vec<Project>>> + Send;
     /// One project.
     fn project(&self, key: &ProjectKey) -> impl Future<Output = StoreResult<Project>> + Send;
-    /// The project a repository maps to: for a remote, the project that maps the same
-    /// remote under [`Store::map_repo`]'s rule (the host ignoring case, the path ignoring
-    /// it only on `github.com`, `gitlab.com`, `codeberg.org` and `bitbucket.org`); for a
-    /// path, the project that maps that path on that machine.
+    /// The project a repository maps to: for a remote, the project that maps an equal
+    /// [`RepoRemote`](muster_core::RepoRemote) (`==`, which is [`Store::map_repo`]'s rule: the host ignoring case,
+    /// the path ignoring it only on `github.com`, `gitlab.com`, `codeberg.org` and
+    /// `bitbucket.org`); for a path, the project that maps that path on that machine.
+    /// A remote is parsed before it gets here, so a store never compares text.
     ///
     /// # Errors
     /// [`StoreError::NotFound`] when no project maps it.
@@ -885,7 +892,9 @@ pub trait Store: Send + Sync {
     /// are one when they differ only in the transport, the user, the port, a trailing
     /// `/` or `.git`, or case: always in the host, and in the path only on `github.com`,
     /// `gitlab.com`, `codeberg.org` and `bitbucket.org`, since any other host, a
-    /// self-hosted server above all, may be case-sensitive. A path is unique per machine
+    /// self-hosted server above all, may be case-sensitive. A remote arrives as a
+    /// [`RepoRemote`](muster_core::RepoRemote), parsed once and refused if it isn't a remote URL, so every store
+    /// compares them with `==` and none can compare text. A path is unique per machine
     /// and path, compared exactly. Mapping what is already mapped to the same project
     /// changes nothing; mapping what another project maps is refused.
     ///
