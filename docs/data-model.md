@@ -113,7 +113,9 @@ DEFINE FIELD IF NOT EXISTS author     ON note TYPE string;   -- 'mac:w-build-3'
 DEFINE FIELD IF NOT EXISTS kind       ON note TYPE 'progress' | 'finding' | 'question' | 'report';
 DEFINE FIELD IF NOT EXISTS body       ON note TYPE string;
 DEFINE FIELD IF NOT EXISTS created_at ON note TYPE datetime;
-DEFINE INDEX IF NOT EXISTS note_task  ON note FIELDS task;
+DEFINE FIELD IF NOT EXISTS task_rev   ON note TYPE u32;   -- its note_added event's place: the task's rev after this commit
+DEFINE FIELD IF NOT EXISTS task_seq   ON note TYPE u16;   -- and that event's place among the commit's events about the task
+DEFINE INDEX IF NOT EXISTS note_task  ON note FIELDS task, task_rev, task_seq UNIQUE;  -- a task's notes, in commit order
 
 -- event: random id, append-only; the notifier tails task and event changes
 DEFINE TABLE IF NOT EXISTS event SCHEMAFULL CHANGEFEED 30d;
