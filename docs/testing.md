@@ -15,9 +15,9 @@ The tests that matter most prove claims stay atomic under real concurrency again
 
 ## The concurrency tests in detail
 
-- **Claim race.** 100 tasks, 20 processes, each claiming as fast as it can for 60 seconds (10 minutes nightly). Afterwards, each task's events show exactly one claim per lease period, and no two live claims ever overlapped.
+- **Claim race.** 100 tasks, 20 processes, each claiming as fast as it can for 60 seconds (10 minutes nightly). Afterwards, each task's events show exactly one claim per lease period, and no two live claims ever overlapped. Beside it, ported from [spike P0.5](spikes/p0-5.md), a 20-way race on one task runs twice: with the racers released before `begin`, and with a barrier after every racer's read, so all 20 snapshots read `open` before anyone writes, the harder case.
 - **History check.** Each process logs its requests and answers with timestamps. A checker confirms the history is linearizable: some order of the operations, consistent with real time, explains every answer.
-- **Racing links.** The case from Concurrency: `a->b` and `c->d` added at once while `b->c` and `d->a` exist. Exactly one of the two links succeeds, every time, across 10,000 runs.
+- **Racing links.** The case from Concurrency: `a->b` and `c->d` added at once while `b->c` and `d->a` exist. Exactly one of the two links succeeds, every time, across 10,000 runs. A control run without the `counter:graph` bump must close the cycle, as it did in 500 of 500 of P0.5's runs, so a test that can't see the skew fails loudly. The claim-against-a-new-blocker tests below keep a no-bump control the same way.
 - **Lease expiry under load.** Leases of 1 second, renewals randomly withheld. Each task is either held by a renewing holder or back in ready within the reaper interval, never both.
 - **Sleep and wake.** A holder stops renewing past its lease, then renews: it succeeds if no one claimed the task in between, and gets exit 4 otherwise.
 - **Claim against a new blocker.** One process claims `b` while another runs `link a blocks b`, `reopen a` or `block a`. In commit order, either the claim came first (and `b` keeps it, with the orchestrator told), or the claim was refused. A claim never commits after the change that made `b` unready.
@@ -27,6 +27,8 @@ The tests that matter most prove claims stay atomic under real concurrency again
 - **A release races a renewal.** A's lease on `t` expires and the reaper ends it. `rex-agent` releases A's claim while A's renewal is in flight. Either the renewal commits first and the release ends the revived claim, or the release commits first and the renewal gets "lease lost"; afterwards `t` is open with A's `last_claim` released, every time.
 - **A holder repeats its claim.** A's lease on `t` expires and isn't reaped; A claims `t` again and gets its own token back, renewed, while B's claim of `t` at the same moment is refused.
 - **Lost answer.** The connection is cut after a claim commits. The CLI's retry with the same key returns the original token, and a fresh claim by the same agent returns it too.
+
+- **The change feed under load** (ported from [spike P0.4](spikes/p0-4.md) to S6 and R4). Writers log every attempt; a follower runs the notifier's loop with its overlap; a watchdog records stamps that became visible below one already seen; afterwards an audit re-reads the feed from the start. Every committed change is delivered, none is lost, and repeats are only those the overlap re-read. R4's version also restarts SurrealDB with the clock behind the newest stamp, and checks that `musterd` refuses writes until the clock passes it, and it measures the time from a stamp to its visibility on the PC's own disk.
 
 ## Fault injection
 

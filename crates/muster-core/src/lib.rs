@@ -3,6 +3,7 @@
 mod agent;
 mod error;
 mod event;
+mod feed;
 mod ids;
 mod lease;
 mod lifecycle;
@@ -10,12 +11,14 @@ mod link;
 mod note;
 mod project;
 mod readiness;
+mod search;
 mod subscription;
 mod task;
 
 pub use agent::{Agent, AgentKind};
 pub use error::{ExitCode, UnknownExitCode};
-pub use event::{Actor, EventVerb, HistoryEntry, SystemActor};
+pub use event::{Actor, EventTask, EventVerb, HistoryEntry, HistoryPosition, SystemActor};
+pub use feed::{ClockCheck, Versionstamp, check_clock};
 pub use ids::{
     AgentId, ClaimEpoch, ClaimToken, EventId, IdError, IdempotencyKey, Machine, ProjectKey, TaskId,
     TaskNumber,
@@ -30,6 +33,7 @@ pub use link::{Link, LinkError, LinkKind};
 pub use note::{Note, NoteKind};
 pub use project::{Project, RepoMatch};
 pub use readiness::{NotReady, Readiness, ReadinessFacts, assess};
+pub use search::{SearchField, SearchText, SearchTextError};
 pub use subscription::{NoticeKind, Subscription};
 pub use task::{
     Blocked, BlockedOn, Claim, ClaimEnd, Closure, InvariantViolation, LastClaim, Outcome, Priority,

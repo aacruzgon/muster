@@ -301,7 +301,7 @@ impl From<&HistoryEntry> for HistoryView {
     fn from(e: &HistoryEntry) -> Self {
         Self {
             id: e.id.clone(),
-            task: e.task.clone(),
+            task: e.task.as_ref().map(|t| t.id.clone()),
             actor: (&e.actor).into(),
             verb: e.verb,
             before: e.before.clone(),

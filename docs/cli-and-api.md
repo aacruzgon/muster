@@ -9,7 +9,7 @@ The CLI (`muster`) is a thin client of one versioned HTTP API (`/v1`) served by 
 | `muster ready [--label L] [--limit 20]` | Ready tasks, by priority then age; never epics | no |
 | `muster show ID [--events] [--notes]` | One task with its links, claim, notes and history | no |
 | `muster list [--status S] [--mine] [--label L]` | Filtered task list; statuses `open`, `in_progress`, `blocked`, `closed` | no |
-| `muster search TEXT [--limit 20]` | Full-text search over titles, bodies and notes | no |
+| `muster search TEXT [--limit 20]` | Full-text search over titles, bodies and notes, one line per task, best first ([below](#search)); empty or blank `TEXT` is bad input (exit 1) | no |
 | `muster graph ID [--depth 3]` | What blocks the task and what it blocks, as a tree | no |
 | `muster create TITLE [--body -] [--kind K] [-p N] [--label L] [--acceptance A] [--file F] [--blocks ID] [--parent ID]` | New task; `-` reads the body from stdin | yes |
 | `muster edit ID [--title T] [--body -] [-p N] [--label +L/-L] [--force]` | Change fields; refused while another agent holds the claim (exit 3), unless `--force` | yes |
@@ -35,6 +35,15 @@ Every command takes the global flags `--json`, `--project P` and `--agent NAME`.
 - **The agent** is `<machine>:<name>`. The machine comes from `config.toml`; the name from `--agent`, then `MUSTER_AGENT`, which `rex-agent` sets for every worker. With neither, the agent is the human at the terminal: `<machine>:human`. The CLI sends it as `Muster-Agent` with every request ([Security](security.md)).
 - **The claim token** comes from `--token`, then `MUSTER_TOKEN`, but `MUSTER_TOKEN` only for the task that `MUSTER_TASK` names. `rex-agent` sets both for a worker spawned from a task: the token is that worker's claim on its own task, so `renew`, `release`, `close` and `block` of any other task, or with `MUSTER_TASK` unset or not a task id, send no token from the environment. A worker that closes another task as a duplicate, or blocks one, then gets that task's own answer (exit 0, or exit 3 while another agent holds it), not "lease lost". An explicit `--token` is sent as given, for any task, and the server judges it as usual: a wrong token is still refused. `renew` and `release` always need a token, so without either they are bad input (exit 1). `close` and `block` need one only while the task is claimed. `--force` works whether or not `MUSTER_TOKEN` is set: under `--force` the environment's token is ignored, even for `MUSTER_TASK`. An explicit `--token` with `--force` is refused (exit 1).
 
+## Search
+
+`muster search` uses the two `FULLTEXT` indexes on `task` and the one on `note` ([Data model](data-model.md); [spike P0.2](spikes/p0-2.md)):
+
+- **Empty text is refused.** `muster search ''`, or text that is only whitespace, exits 1 (bad input) before the server is asked, and the API refuses it the same way (`muster_core::SearchText`). An empty result would look like "nothing matches".
+- **One hit per task.** A task found through its title, its body, its notes or several is listed once. A task found only through a note is shown as that task, like any other hit, however many of its notes matched; each hit says where it matched (`matched`: `title`, `body`, `notes`), and the text output marks a notes-only hit `(in a note)`. `muster show ID --notes` then shows the notes.
+- **Order.** Hits are ranked by where they matched, title first, then body, then notes only; within each, by the BM25 score of that field (`search::score`; for notes, the best-scoring note), highest first; then by task id. Ranking by score wasn't tested by P0.2, so S6's tests check it.
+- **What matches.** The `words` analyzer lowercases and stems English (`runs` finds "running", `deployment` finds "deploy"), has no stopword list (`the` matches almost everything), and doesn't stem irregular forms (`ran` doesn't find `running`).
+
 ## Administration
 
 Administration runs on the PC as `musterd admin`, since `musterd` already links the store. Commands marked "socket" talk to the running `musterd` over `$XDG_RUNTIME_DIR/musterd/admin.sock`; the others connect to SurrealDB directly.
@@ -42,7 +51,7 @@ Administration runs on the PC as `musterd admin`, since `musterd` already links 
 | Command | Does | Connects |
 | --- | --- | --- |
 | `musterd admin migrate` | Takes an export, then applies the missing schema migrations in order | direct, as `muster_admin` |
-| `musterd admin verify --manifest M` | Counts match the manifest, every edge points at a task, no task is in progress without a claim | direct, as `muster_admin` |
+| `musterd admin verify --manifest M` | Counts match the manifest; every field has its type and enum value, and every required or defaulted field is set, which an import doesn't check; every edge points at a task; no task is in progress without a claim ([Backup](backup-and-recovery.md#restore)) | direct, as `muster_admin` |
 | `musterd admin expire-all [--direct]` | Expires every claim | socket; `--direct` while `musterd` is stopped, as `muster_admin` |
 | `musterd admin restore-test FILE --manifest M` | Imports a plaintext export into an in-memory SurrealDB and runs `verify` | in-memory SurrealDB |
 | `musterd admin define-users` | Defines the `musterd`, `muster_admin` and `muster_backup` users from their password files: at setup and after every restore | direct, as root |

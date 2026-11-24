@@ -10,7 +10,7 @@ Every state change is one short transaction that writes the task record itself. 
 4. `musterd` retries under the single retry policy (Retries and timeouts, below). The retry sees the winner's claim and answers "already claimed by `mac:w-build-3`" (exit 3). `muster claim` with no id instead moves on to the next ready task, trying up to 5 before giving up (exit 5); when nothing is ready at all, it answers "not found: a ready task" (exit 2).
 5. A claim from the agent that already holds the task renews it, as `renew` would, and returns its existing token. That holds for its own expired lease the reaper hasn't released yet too, which would otherwise be taken over and its token killed. A client whose answer was lost can then simply ask again.
 
-Twenty agents racing for one task produce one winner and nineteen fast, correct refusals. That is requirement N1, tested in [Testing](testing.md).
+Twenty agents racing for one task produce one winner and nineteen fast, correct refusals. That is requirement N1, tested in [Testing](testing.md). [Spike P0.5](spikes/p0-5.md) ran it through the Rust SDK against 4.0.1 on SurrealKV: **one winner in 400 of 400 races of 20**, 200 with the racers released before `begin` and 200 with every racer holding a snapshot that read `open` before anyone wrote; every loser's conflict came at commit, and its retry answered "already claimed" with the right holder.
 
 ## Write skew, and how each rule avoids it
 
@@ -21,9 +21,9 @@ Snapshot isolation lets two transactions each read a state the other is about to
 | One claim per task | None: both claimers write the task | Conflict on the task record |
 | A task isn't claimed while a blocker is open | `link a blocks b`, `create a --blocks b`, `reopen a` or `block a` commits while `b` is being claimed, and neither writes `b` | Linking and unlinking bump `rev` on both ends, and `create` adds its edges by the same rule. Reopening, blocking or deferring a task bumps `rev` on each direct dependant and child, so each conflicts with a claim of any of them. A task already in progress when a blocker reopens keeps its claim, and the orchestrator is told |
 | A new edge meets a reopen | `link a blocks c`, `reopen a` and `claim c` all at once: the reopen reads `a`'s dependants without `c` | The link bumps both `a` and `c`, so it conflicts with the reopen (on `a`) and with the claim (on `c`) |
-| No cycles in `blocks` or `parent_of` | `a->b` and `c->d` added at once close a cycle when `b->c` and `d->a` exist, even across projects | Every link change bumps one global record, `counter:graph`, so all link changes conflict and run one at a time. Links are rare, so this costs nothing |
+| No cycles in `blocks` or `parent_of` | `a->b` and `c->d` added at once close a cycle when `b->c` and `d->a` exist, even across projects | Every link change bumps one global record, `counter:graph`, so all link changes conflict and run one at a time. Links are rare, so this costs nothing. P0.5: **0 of 500** racing pairs committed a cycle with the bump, 500 of 500 without it |
 | A duplicate keeps its edge | `close a --outcome duplicate` and `unlink a duplicates b` at once | Unlinking bumps `a`, so the two conflict; once `a` is closed as a duplicate, unlinking that edge is refused |
-| Task numbers unique | Two creates read the same `next_number` | Both write the project record; one retries |
+| Task numbers unique | Two creates read the same `next_number` | Both write the project record; one retries. The read, the increment and the `CREATE` go to the server as one query ([Data model](data-model.md)) |
 
 ## Leases
 
@@ -45,12 +45,32 @@ A renewal from `open` revives the claim: the task goes back to `in_progress` wit
 
 This matters on the Mac. A worker paused by sleep wakes after its lease ran out, and usually it simply carries on. If another agent claimed the task in between, even one that has since released it, the token and epoch have moved and renewing fails with "lease lost".
 
+P0.5 also checked the two `rev` rows: a claim against `link a blocks b` with `b`'s bump, and against `reopen a` with the dependants' bump, gave 0 of 500 non-serializable pairs each, against 500 of 500 for the controls without the bump. Each bump is load-bearing.
+
+## How `muster-store` talks to SurrealDB
+
+These rules come from P0.5 and its audit. They are `muster-store`'s contract with the SDK, stated on the `Store` trait too.
+
+- **A conflict is a kind, not a message.** A commit conflict is `surrealdb::Error::query_details() == Some(&QueryError::TransactionConflict)` (wire code -32009). P0.5 saw it only from `commit()`, but 4.0.1 can also raise it inside the commit's admission (an index build's fence, a lapsed node heartbeat), so the retry keys on the kind wherever it appears and always retries the whole transaction, from `begin` to `commit`. No other error is retried as a conflict; `QueryError` is non-exhaustive.
+- **Every statement is checked, and any error cancels.** A client-side transaction doesn't abort when a statement fails: later statements in the same call still run, and `commit()` keeps whatever succeeded (P0.5 shows a commit keeping half a write). So every `tx.query` result is checked with `.check()`, any statement error cancels the transaction (`tx.cancel()`), and the store never commits after one. Without this, a failed `ASSERT` on the task could commit the event written beside it.
+- **Sessions.** `musterd` signs in once as the `musterd` database user with its password, and opens its working connection with the token it gets (`authenticate`). Each transaction runs on a `clone()` of that token session, about 0.3 ms. A `clone()` of a password session replays the password sign-in on every transaction: about 13 ms per `begin` on a quiet PC, more under load, and with password sessions claims missed N3 at 238 ms p95. The token lasts 1 hour (`DURATION FOR TOKEN 1h`, the default for a database user), so the store opens a new connection with a fresh token before then, and lets transactions already on the old one finish. It also detects expiry by kind, `NotAllowed(Auth(TokenExpired))` or `NotAllowed(Auth(SessionExpired))`, not by text, since a plain query on an expired session says "The session has expired". Re-authenticating the old connection doesn't help its clones, which replay the old token; and because the SDK replays the token when its WebSocket reconnects, a SurrealDB restart more than an hour after the sign-in fails the working connection the same way, and the same handler opens a new one.
+- **Protected names.** Query parameters never use `$token`, `$auth`, `$session` or `$access`, which SurrealDB refuses to bind. The claim token binds as `$claim_token`.
+- **Every table the store reads is defined.** A read of an undefined table is an error, not an empty result, so `0001` declares all thirteen ([Data model](data-model.md)).
+
+**Measured** (P0.5, 20 workers over 100 tasks, each claim followed by a release): the conflict rate stays near 5.4% whatever the load, no history had a double claim, and claim latency was **38 to 43 ms at p95** on a loaded PC (13 ms at a load of 6 to 8), within N3's 100 ms, with token sessions.
+
 ## Retries and timeouts
 
-- **One retry policy for every write.** `musterd` retries a commit conflict up to 3 times with jittered backoff, within 200 ms in all. A conflict that outlasts them is exit 5 (busy, safe to retry), sent with `Retry-After: 1`. The one exception, `claim` with no id, is described above.
+- **One retry policy for every write.** `musterd` retries a commit conflict up to 3 times with jittered backoff, within 200 ms in all. A conflict that outlasts them is exit 5 (busy, safe to retry), sent with `Retry-After: 1`. The one exception, `claim` with no id, is described above. P0.5's 20-way races never needed more (0 busy in 8,000 race claims; 1 in 77,937 in the heaviest throughput run).
 - **Idempotency is stored with the write.** Every write carries a client-chosen key (the `Idempotency-Key` header). The record's id is `request:[agent, key]`, so two agents, or two machines, never share one, and it holds a hash of the request's method, path, agent and body, and the response first sent: its status, content type and body. In the write's transaction, `musterd` first reads that record. A repeated key with the same hash gets the stored response back unchanged and writes nothing; the same key with a different request is refused (exit 1, HTTP 422). Two concurrent requests with one key both write the record, so one conflicts, and its retry finds the stored response. Because the record commits with the write, no crash can separate them. Records are kept 24 hours.
 - **The CLI does the retrying.** A transport error or timeout is retried with the same key until the 3-second deadline (N7); only then does the CLI exit 6. When `rex-agent spawn --task` gets exit 6, it starts no worker. A later spawn for the task retries under the same worker name: if the claim did commit, asking again as the same agent returns the existing token (step 5); otherwise the lease expires on its own.
 - **Reads run as `BEGIN READ ONLY` transactions,** so a bug in a read path can never write.
+
+## Commit order, visibility and the clock
+
+A commit's versionstamp is its place in commit order: P0.4 found no real-time order violation in about 64,000 commits, and the counter on a contended record never stepped back. Visibility doesn't follow that order. SurrealDB takes the stamp when a commit starts and shows the changes when it finishes, so a reader can see a higher stamp before a lower one. Nothing in Muster reads by stamp except the notifier (and the stream and event pages it serves), and it re-reads an overlap and drops the stamps it has delivered, so a late commit is still delivered ([ADR 0004](decisions/0004-notifications-from-the-change-feed.md)).
+
+Stamps are the PC's wall clock, so they are only as monotonic as the clock. A step back while SurrealDB runs stalls writes until the clock catches up; a step back followed by a SurrealDB restart would mint stamps below ones already delivered. `musterd` therefore refuses writes (exit 5) while its clock is behind the newest stamp in the feed (`muster_core::check_clock`): it checks at startup, on every new store connection, and on every notifier poll, since the SDK reconnects through a SurrealDB restart without telling it. SurrealDB starts only after time sync. The residual risks are in the ADR's consequences.
 
 ## What clients see
 

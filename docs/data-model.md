@@ -7,8 +7,8 @@ Six main tables, three support tables and four edge types, all `SCHEMAFULL` in o
 | `project` | normal | Name, key (which is also the task-id prefix), the repos that map to it (by `origin` remote, or by path on one machine), the next task number | `project:uwb` |
 | `task` | normal | Everything in F2, plus status, claim, last claim (and how it ended), claim epoch, deferral, outcome, report, revision | `task:['uwb', 17]`, shown as `uwb-17` |
 | `agent` | normal | Machine, name, kind (claude, codex, human), model, `rex-agent` run, last seen | `agent:['mac', 'w-build-3']` |
-| `note` | normal | A progress update, finding, question or report on one task (`--kind progress\|finding\|question\|report`) | random id |
-| `event` | normal, append-only | One row per change: actor, machine, verb, before and after (never a claim token) | random id, which notices carry; commit order comes from the change feed |
+| `note` | normal | A progress update, finding, question or report on one task (`--kind progress\|finding\|question\|report`): its task, author, kind, body and time | random id |
+| `event` | normal, append-only | One row per change: the task it concerns and the event's place in that task's history (`task_rev`, `task_seq`), actor, machine, verb, before and after (never a claim token), and `musterd`'s time | random id, which notices carry; commit order comes from the change feed |
 | `blocks` | edge, task → task | "in" must close before "out" is ready | random id, unique pair |
 | `parent_of` | edge, task → task | Epic to subtask; a task has at most one parent | random id, unique pair |
 | `relates_to` | edge, task → task | Informational link | random id, unique pair |
@@ -16,7 +16,7 @@ Six main tables, three support tables and four edge types, all `SCHEMAFULL` in o
 
 The edge tables are named for the link kinds, and the CLI and API spell the kinds the same way: `blocks`, `parent_of`, `relates_to`, `duplicates`.
 
-A sixth main table, `subscription`, records who is told about which changes: an address such as `mac:alancruz-ad`, a project, the notices it wants (`ready`, `blocked`, `closed`, `expired`), and an expiry ([rex-agent integration](rex-agent-integration.md)). Three support tables hold no task data:
+A sixth main table, `subscription`, records who is told about which changes: an address such as `mac:alancruz-ad`, a project, the notices it wants (`ready`, `blocked`, `closed`, `expired`), and an expiry ([rex-agent integration](rex-agent-integration.md)). Its record id is `[address, project]`, with `NONE` for every project, so an address has one subscription per project: a `UNIQUE` index over an optional field doesn't stop two rows whose project is `NONE` ([checked on 4.0.1](spikes/gate-0-schema.md)). Three support tables hold no task data:
 
 - `request`: idempotency records, one per agent and key (`request:[agent, key]`), holding a hash of the request's method, path, agent and body and the response first sent (status, content type, body), kept 24 hours ([Concurrency](concurrency.md));
 - `counter`: the global link counter, `counter:graph`;
@@ -24,62 +24,139 @@ A sixth main table, `subscription`, records who is told about which changes: an 
 
 Machine tokens aren't in the database: their hashes are in a file beside `musterd`'s configuration ([Security](security.md)).
 
-A task's record id is the array `[project, number]`. A project's tasks are then one contiguous key range, which makes `ready` for one project a range scan. Numbers come from `project.next_number`, incremented in the same transaction that creates the task. Ids stay short and readable (`uwb-17`), which matters because agents quote them in messages and commits. Beads needs hash ids only because it merges copies; with one database there is nothing to merge.
+A task's record id is the array `[project, number]`. A project's tasks are then one contiguous key range, `task:['uwb', NONE]..=['uwb', ..]`, which makes `ready` for one project a range scan ([spike P0.1](spikes/p0-1.md): exactly uwb's 10,000 of 50,000 tasks, as a `RecordIdScan`; prefixes such as `uw` and `uwb1` stay out). Three rules keep the ids sound:
 
-**Schema sketch.** The real file is `schema/migrations/0001_init.surql` ([Versioning](versioning.md)). Each statement below was checked against SurrealDB 4.0.1's parser and language tests at Gate A; Phase 0 spike P0.6 loads the whole file into a running 4.0.1 ([Roadmap](roadmap.md)). A `SCHEMAFULL` table refuses keys that aren't declared, inside objects too, so every object field has typed sub-fields.
+- **A range scan has no order.** P0.1's plain range returned the right rows in an order that changed between runs, up to 2,220 of 10,000 positions out of place. Every read that needs id order says `ORDER BY id`, which sorts the numbers numerically (9 < 10 < 17 < 100), and the store never relies on scan order.
+- **Ids are never reused or forged.** No task is ever deleted: there is no delete command, and `muster-store` has no delete path, because a `DELETE` frees the id for the next `CREATE`. Tasks are written with `CREATE`, which refuses an existing id, never with `UPSERT`, which overwrites one. The number is always an integer: `['uwb', 17]`, `['uwb', '17']` and `['uwb', 17.0]` are three records, all inside uwb's range. `next_number` is therefore `int`, not `u32`: a `u32` value makes the id `['uwb', 1u32]`, which a later `task:['uwb', 1]` doesn't find ([Gate 0's check of the sketch](spikes/gate-0-schema.md)). `TaskNumber` is a `NonZeroU32` in Rust, so the store can't build a string or a float part, and `import` follows the same rules.
+- **The number and the create commit together.** Numbers come from `project.next_number`, the next number to issue: the create reads it, issues that value, increments it and creates the task, all in one query sent as one request (one `BEGIN` … `COMMIT`). Sent statement by statement, P0.1's increment stuck after a failed create; in one query both roll back. Two creates in one project both write the project record, so one conflicts and retries ([Concurrency](concurrency.md)).
+
+Ids stay short and readable (`uwb-17`), which matters because agents quote them in messages and commits. Beads needs hash ids only because it merges copies; with one database there is nothing to merge.
+
+**Schema sketch.** The real file is `schema/migrations/0001_init.surql` ([Versioning](versioning.md)), built from this sketch, which declares all thirteen tables. Every `DEFINE` is `IF NOT EXISTS`, so the file can run twice. It was loaded into SurrealDB 4.0.1 at Gate 0, twice, with no error, and every table came out `SCHEMAFULL` ([the check](spikes/gate-0-schema.md)); [spike P0.6](spikes/p0-6.md) had loaded the earlier sketch and found its gaps (no `event` fields, `note`, `relates_to` and `duplicates` created schemaless, six tables undeclared, no second run). A `SCHEMAFULL` table refuses keys that aren't declared, inside objects too, so every object field has typed sub-fields. The exception is `event.before` and `event.after`, task snapshots whose keys vary, which are `FLEXIBLE`.
 
 ```sql
-DEFINE NAMESPACE muster; USE NS muster; DEFINE DATABASE main; USE DB main;
+DEFINE NAMESPACE IF NOT EXISTS muster; USE NS muster; DEFINE DATABASE IF NOT EXISTS main; USE DB main;
 
-DEFINE TABLE task SCHEMAFULL CHANGEFEED 30d;
-DEFINE FIELD project     ON task TYPE record<project>;
-DEFINE FIELD title       ON task TYPE string ASSERT string::len($value) >= 1 AND string::len($value) <= 200;
-DEFINE FIELD body        ON task TYPE string DEFAULT '';
-DEFINE FIELD kind        ON task TYPE 'task' | 'bug' | 'epic' | 'chore' | 'question' DEFAULT 'task';
-DEFINE FIELD priority    ON task TYPE u8 ASSERT $value <= 4 DEFAULT 2;
-DEFINE FIELD status      ON task TYPE 'open' | 'in_progress' | 'blocked' | 'closed' DEFAULT 'open';
-DEFINE FIELD labels      ON task TYPE set<string> DEFAULT [];
-DEFINE FIELD acceptance  ON task TYPE array<string> DEFAULT [];
-DEFINE FIELD files       ON task TYPE array<string> DEFAULT [];
-DEFINE FIELD claim       ON task TYPE option<object>;  -- the live claim
-DEFINE FIELD claim.agent       ON task TYPE string;   -- 'mac:w-build-3'
-DEFINE FIELD claim.token       ON task TYPE string ASSERT string::len($value) = 64;
-DEFINE FIELD claim.epoch       ON task TYPE u32;
-DEFINE FIELD claim.claimed_at  ON task TYPE datetime;
-DEFINE FIELD claim.lease_until ON task TYPE datetime;
-DEFINE FIELD last_claim  ON task TYPE option<object>;  -- the claim before, kept when it ends
-DEFINE FIELD last_claim.agent  ON task TYPE string;
-DEFINE FIELD last_claim.token  ON task TYPE string ASSERT string::len($value) = 64;
-DEFINE FIELD last_claim.epoch  ON task TYPE u32;
-DEFINE FIELD last_claim.ended  ON task TYPE 'expired' | 'released';
-DEFINE FIELD claim_epoch ON task TYPE u32 DEFAULT 0;   -- incremented by every claim
-DEFINE FIELD blocked     ON task TYPE option<object>;
-DEFINE FIELD blocked.reason    ON task TYPE string;
-DEFINE FIELD blocked.on        ON task TYPE 'person' | 'task' | 'external';
-DEFINE FIELD blocked.since     ON task TYPE datetime;
-DEFINE FIELD defer_until ON task TYPE option<datetime>;
-DEFINE FIELD outcome     ON task TYPE option<'done' | 'wontfix' | 'duplicate' | 'superseded'>;
-DEFINE FIELD report      ON task TYPE option<string>;
-DEFINE FIELD rev         ON task TYPE u32 DEFAULT 1;    -- bumped by every write
-DEFINE FIELD created_at  ON task TYPE datetime VALUE time::now() READONLY;
-DEFINE FIELD updated_at  ON task TYPE datetime VALUE time::now();
-DEFINE INDEX task_status ON task FIELDS project, status, priority;
+-- project:uwb
+DEFINE TABLE IF NOT EXISTS project SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS name        ON project TYPE string ASSERT string::len($value) >= 1;
+DEFINE FIELD IF NOT EXISTS repos       ON project TYPE array<object> DEFAULT [];
+DEFINE FIELD IF NOT EXISTS repos.*.by      ON project TYPE 'remote' | 'path';
+DEFINE FIELD IF NOT EXISTS repos.*.url     ON project TYPE option<string>;  -- by remote
+DEFINE FIELD IF NOT EXISTS repos.*.machine ON project TYPE option<string>;  -- by path
+DEFINE FIELD IF NOT EXISTS repos.*.path    ON project TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS next_number ON project TYPE int ASSERT $value >= 1 AND $value <= 4294967295 DEFAULT 1;  -- the next number to issue; int, not u32
+DEFINE FIELD IF NOT EXISTS created_at  ON project TYPE datetime VALUE time::now() READONLY;
 
-DEFINE TABLE blocks TYPE RELATION FROM task TO task ENFORCED SCHEMAFULL;
-DEFINE INDEX blocks_pair ON blocks FIELDS in, out UNIQUE;
-DEFINE TABLE parent_of TYPE RELATION FROM task TO task ENFORCED SCHEMAFULL;
-DEFINE INDEX parent_pair ON parent_of FIELDS in, out UNIQUE;
-DEFINE INDEX one_parent  ON parent_of FIELDS out UNIQUE;   -- at most one parent per task
--- relates_to and duplicates follow the blocks pattern
+-- task:['uwb', 17], shown as uwb-17
+DEFINE TABLE IF NOT EXISTS task SCHEMAFULL CHANGEFEED 30d;
+DEFINE FIELD IF NOT EXISTS project     ON task TYPE record<project>;
+DEFINE FIELD IF NOT EXISTS title       ON task TYPE string ASSERT string::len($value) >= 1 AND string::len($value) <= 200;
+DEFINE FIELD IF NOT EXISTS body        ON task TYPE string DEFAULT '';
+DEFINE FIELD IF NOT EXISTS kind        ON task TYPE 'task' | 'bug' | 'epic' | 'chore' | 'question' DEFAULT 'task';
+DEFINE FIELD IF NOT EXISTS priority    ON task TYPE u8 ASSERT $value <= 4 DEFAULT 2;
+DEFINE FIELD IF NOT EXISTS status      ON task TYPE 'open' | 'in_progress' | 'blocked' | 'closed' DEFAULT 'open';
+DEFINE FIELD IF NOT EXISTS labels      ON task TYPE set<string> DEFAULT [];
+DEFINE FIELD IF NOT EXISTS acceptance  ON task TYPE array<string> DEFAULT [];
+DEFINE FIELD IF NOT EXISTS files       ON task TYPE array<string> DEFAULT [];
+DEFINE FIELD IF NOT EXISTS claim       ON task TYPE option<object>;  -- the live claim
+DEFINE FIELD IF NOT EXISTS claim.agent       ON task TYPE string;   -- 'mac:w-build-3'
+DEFINE FIELD IF NOT EXISTS claim.token       ON task TYPE string ASSERT string::len($value) = 64;
+DEFINE FIELD IF NOT EXISTS claim.epoch       ON task TYPE u32;
+DEFINE FIELD IF NOT EXISTS claim.claimed_at  ON task TYPE datetime;
+DEFINE FIELD IF NOT EXISTS claim.lease_until ON task TYPE datetime;
+DEFINE FIELD IF NOT EXISTS last_claim  ON task TYPE option<object>;  -- the claim before, kept when it ends
+DEFINE FIELD IF NOT EXISTS last_claim.agent  ON task TYPE string;
+DEFINE FIELD IF NOT EXISTS last_claim.token  ON task TYPE string ASSERT string::len($value) = 64;
+DEFINE FIELD IF NOT EXISTS last_claim.epoch  ON task TYPE u32;
+DEFINE FIELD IF NOT EXISTS last_claim.ended  ON task TYPE 'expired' | 'released';
+DEFINE FIELD IF NOT EXISTS claim_epoch ON task TYPE u32 DEFAULT 0;   -- incremented by every claim
+DEFINE FIELD IF NOT EXISTS blocked     ON task TYPE option<object>;
+DEFINE FIELD IF NOT EXISTS blocked.reason    ON task TYPE string;
+DEFINE FIELD IF NOT EXISTS blocked.on        ON task TYPE 'person' | 'task' | 'external';
+DEFINE FIELD IF NOT EXISTS blocked.since     ON task TYPE datetime;
+DEFINE FIELD IF NOT EXISTS defer_until ON task TYPE option<datetime>;
+DEFINE FIELD IF NOT EXISTS outcome     ON task TYPE option<'done' | 'wontfix' | 'duplicate' | 'superseded'>;
+DEFINE FIELD IF NOT EXISTS report      ON task TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS rev         ON task TYPE u32 DEFAULT 1;    -- bumped by every write, a note's included
+DEFINE FIELD IF NOT EXISTS created_at  ON task TYPE datetime VALUE time::now() READONLY;
+DEFINE FIELD IF NOT EXISTS updated_at  ON task TYPE datetime VALUE time::now();
+DEFINE INDEX IF NOT EXISTS task_status ON task FIELDS project, status, priority;
 
-DEFINE TABLE event SCHEMAFULL CHANGEFEED 30d;  -- the notifier tails task and event changes
+-- Edges, task to task, each pair at most once
+DEFINE TABLE IF NOT EXISTS blocks TYPE RELATION FROM task TO task ENFORCED SCHEMAFULL;
+DEFINE INDEX IF NOT EXISTS blocks_pair ON blocks FIELDS in, out UNIQUE;
+DEFINE TABLE IF NOT EXISTS parent_of TYPE RELATION FROM task TO task ENFORCED SCHEMAFULL;
+DEFINE INDEX IF NOT EXISTS parent_pair ON parent_of FIELDS in, out UNIQUE;
+DEFINE INDEX IF NOT EXISTS one_parent  ON parent_of FIELDS out UNIQUE;   -- at most one parent per task
+DEFINE TABLE IF NOT EXISTS relates_to TYPE RELATION FROM task TO task ENFORCED SCHEMAFULL;
+DEFINE INDEX IF NOT EXISTS relates_to_pair ON relates_to FIELDS in, out UNIQUE;
+DEFINE TABLE IF NOT EXISTS duplicates TYPE RELATION FROM task TO task ENFORCED SCHEMAFULL;
+DEFINE INDEX IF NOT EXISTS duplicates_pair ON duplicates FIELDS in, out UNIQUE;
 
-DEFINE ANALYZER words TOKENIZERS blank, class FILTERS lowercase, snowball(english);
--- A FULLTEXT index takes exactly one field, so title and body get one each, and
--- search asks both: WHERE title @1@ $q OR body @2@ $q.
-DEFINE INDEX task_title ON task FIELDS title FULLTEXT ANALYZER words BM25;
-DEFINE INDEX task_body  ON task FIELDS body  FULLTEXT ANALYZER words BM25;
-DEFINE INDEX note_text  ON note FIELDS body  FULLTEXT ANALYZER words BM25;
+-- agent:['mac', 'w-build-3']
+DEFINE TABLE IF NOT EXISTS agent SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS kind          ON agent TYPE 'claude' | 'codex' | 'human';
+DEFINE FIELD IF NOT EXISTS model         ON agent TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS rex_agent_run ON agent TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS first_seen    ON agent TYPE datetime;
+DEFINE FIELD IF NOT EXISTS last_seen     ON agent TYPE datetime;
+DEFINE FIELD IF NOT EXISTS retired_at    ON agent TYPE option<datetime>;
+
+-- note: random id; declared before note_text, which would otherwise create it schemaless
+DEFINE TABLE IF NOT EXISTS note SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS task       ON note TYPE record<task>;
+DEFINE FIELD IF NOT EXISTS author     ON note TYPE string;   -- 'mac:w-build-3'
+DEFINE FIELD IF NOT EXISTS kind       ON note TYPE 'progress' | 'finding' | 'question' | 'report';
+DEFINE FIELD IF NOT EXISTS body       ON note TYPE string;
+DEFINE FIELD IF NOT EXISTS created_at ON note TYPE datetime;
+DEFINE INDEX IF NOT EXISTS note_task  ON note FIELDS task;
+
+-- event: random id, append-only; the notifier tails task and event changes
+DEFINE TABLE IF NOT EXISTS event SCHEMAFULL CHANGEFEED 30d;
+DEFINE FIELD IF NOT EXISTS task     ON event TYPE option<record<task>>;  -- the task it concerns
+DEFINE FIELD IF NOT EXISTS task_rev ON event TYPE option<u32>;  -- the task's rev after this commit; set exactly when task is
+DEFINE FIELD IF NOT EXISTS task_seq ON event TYPE option<u16>;  -- the event's place among this commit's events about the task, from 0
+DEFINE FIELD IF NOT EXISTS actor   ON event TYPE string;   -- 'mac:w-build-3', or musterd itself: 'reaper', 'admin'
+DEFINE FIELD IF NOT EXISTS machine ON event TYPE string;   -- the machine whose token made the request
+DEFINE FIELD IF NOT EXISTS verb    ON event TYPE 'created' | 'edited' | 'claimed' | 'revived' | 'released' | 'expired' | 'closed' | 'blocked' | 'unblocked' | 'reopened' | 'deferred' | 'linked' | 'unlinked' | 'note_added';
+DEFINE FIELD IF NOT EXISTS before  ON event TYPE option<object> FLEXIBLE;  -- the changed fields; never a claim token
+DEFINE FIELD IF NOT EXISTS after   ON event TYPE option<object> FLEXIBLE;
+DEFINE FIELD IF NOT EXISTS at      ON event TYPE datetime;  -- musterd's clock
+DEFINE INDEX IF NOT EXISTS event_task ON event FIELDS task, task_rev, task_seq UNIQUE;  -- a task's history, in order
+
+-- subscription:['mac:alancruz-ad', project:uwb], or [address, NONE] for every project
+DEFINE TABLE IF NOT EXISTS subscription SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS address    ON subscription TYPE string;   -- 'mac:alancruz-ad'
+DEFINE FIELD IF NOT EXISTS project    ON subscription TYPE option<record<project>>;  -- none: every project
+DEFINE FIELD IF NOT EXISTS notices    ON subscription TYPE set<'ready' | 'blocked' | 'closed' | 'expired'>;
+DEFINE FIELD IF NOT EXISTS expires_at ON subscription TYPE option<datetime>;
+
+-- request:['mac:w-build-3', key]: idempotency records, kept 24 hours
+DEFINE TABLE IF NOT EXISTS request SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS hash       ON request TYPE string ASSERT string::len($value) = 64;  -- SHA-256, hex
+DEFINE FIELD IF NOT EXISTS response   ON request TYPE object;  -- as first sent
+DEFINE FIELD IF NOT EXISTS response.status       ON request TYPE int ASSERT $value >= 100 AND $value <= 599;
+DEFINE FIELD IF NOT EXISTS response.content_type ON request TYPE string;
+DEFINE FIELD IF NOT EXISTS response.body         ON request TYPE bytes;
+DEFINE FIELD IF NOT EXISTS created_at ON request TYPE datetime;
+DEFINE INDEX IF NOT EXISTS request_age ON request FIELDS created_at;
+
+-- counter:graph, bumped by every link change
+DEFINE TABLE IF NOT EXISTS counter SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS n ON counter TYPE int DEFAULT 0;
+
+-- schema_migration:1, one per migration applied, written by musterd admin migrate
+DEFINE TABLE IF NOT EXISTS schema_migration SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS name       ON schema_migration TYPE string;   -- '0001_init'
+DEFINE FIELD IF NOT EXISTS applied_at ON schema_migration TYPE datetime;
+
+-- Full-text search: a FULLTEXT index takes exactly one field, so title and body get one
+-- each, and search asks both: WHERE title @1@ $q OR body @2@ $q.
+DEFINE ANALYZER IF NOT EXISTS words TOKENIZERS blank, class FILTERS lowercase, snowball(english);
+DEFINE INDEX IF NOT EXISTS task_title ON task FIELDS title FULLTEXT ANALYZER words BM25;
+DEFINE INDEX IF NOT EXISTS task_body  ON task FIELDS body  FULLTEXT ANALYZER words BM25;
+DEFINE INDEX IF NOT EXISTS note_text  ON note FIELDS body  FULLTEXT ANALYZER words BM25;
 ```
 
 **Rules the schema can't express**, which the server (`musterd`) enforces in the same transaction as the write:
@@ -91,8 +168,9 @@ DEFINE INDEX note_text  ON note FIELDS body  FULLTEXT ANALYZER words BM25;
 - A blocker counts as cleared only when its status is `closed`, whatever the outcome. A blocker closed as `wontfix` or `superseded` unblocks its dependants too; whoever closes it must re-link or block a dependant that can't go ahead without it.
 - Agents are created on their first request, as `[machine, name]` with the kind and model the request names. `last_seen` is updated at most once a minute. An agent with no request for 30 days is marked retired, and its row stays so the history still resolves.
 - Events are written only, never updated. Events older than 365 days are moved to a dated, encrypted archive export and deleted by a monthly job ([Backup](backup-and-recovery.md)); nothing else deletes them. Renewals that extend a live lease don't write events: they would be most of the table and say nothing a claim and its expiry don't. A renewal that revives an expired claim writes a `revived` event, since the status changes. `before` and `after` never carry a claim token.
-- Event order is commit order, taken from SurrealDB's change feed (`CHANGEFEED 30d` on `task` and `event`), not from event ids, which don't follow commit order.
+- Event order is commit order, taken from SurrealDB's change feed (`CHANGEFEED 30d` on `task` and `event`), not from event ids, which don't follow commit order. A commit's versionstamp gives its place in that order (P0.4), though a commit can become visible after a later one, which the notifier allows for ([ADR 0004](decisions/0004-notifications-from-the-change-feed.md)). Within one task, events carry their own order, since they have no versionstamp and two events of one commit share `at`: every commit that records an event about a task writes the task and bumps its `rev` (`add_note` included), and each event stores the task's new revision as `task_rev`, with `task_seq` numbering that commit's events about the task from 0 (a reopen and the note its reason becomes are 0 and 1). Two commits that write one task conflict, so revisions never tie, and a task's history is read through the `event_task` index, `ORDER BY task_rev, task_seq` (`muster_core::HistoryPosition`). The index is `UNIQUE`, so two events can't claim one place.
+- The schema's `ENFORCED` edges refuse an edge to a missing task, but not an edge from a task to itself, and the schema accepts a task whose status and claim disagree (P0.6, and Gate 0's load). Those rules, above, are the core's alone.
 
 ## In the code
 
-The Rust types are declared in `crates/muster-core`: `Task` (built with `Task::new` from `TaskParts`), `TaskState`, `Claim`, `LastClaim`, `ClaimEnd`, `Blocked`, `Closure`, `Status`, `Outcome`, `TaskKind`, `Priority`, `Link`, `LinkKind`, `Agent`, `Note`, `NoteKind`, `HistoryEntry`, `Project`, `RepoMatch`, `Subscription`, `NoticeKind`, and the identifiers (`TaskId`, `ProjectKey`, `AgentId`, `ClaimToken`, `ClaimEpoch`, `EventId`). `Task::new` checks the epoch rules; the stored JSON is the flat record above, checked on the way in. The API's token-free view of a task is `TaskView` in `crates/muster-api`.
+The Rust types are declared in `crates/muster-core`: `Task` (built with `Task::new` from `TaskParts`), `TaskState`, `Claim`, `LastClaim`, `ClaimEnd`, `Blocked`, `Closure`, `Status`, `Outcome`, `TaskKind`, `Priority`, `Link`, `LinkKind`, `Agent`, `Note`, `NoteKind`, `HistoryEntry` (with `EventTask` and `HistoryPosition`), `Project`, `RepoMatch`, `Subscription`, `NoticeKind`, and the identifiers (`TaskId`, `ProjectKey`, `AgentId`, `ClaimToken`, `ClaimEpoch`, `EventId`). `Task::new` checks the epoch rules; the stored JSON is the flat record above, checked on the way in. The API's token-free view of a task is `TaskView` in `crates/muster-api`.

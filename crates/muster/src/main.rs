@@ -6,7 +6,7 @@ use core::num::NonZeroU32;
 use std::path::PathBuf;
 
 use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
-use muster_core::{AgentId, IdError, Lease, Machine, TaskId};
+use muster_core::{AgentId, IdError, Lease, Machine, SearchText, TaskId};
 
 /// The agent name an `--agent` or `MUSTER_AGENT` gives, checked against the naming
 /// rule; the machine comes from `config.toml`.
@@ -63,8 +63,8 @@ enum Command {
     },
     /// Full-text search over titles, bodies and notes.
     Search {
-        /// The words to find.
-        text: String,
+        /// The words to find; empty or blank text is refused (exit 1).
+        text: SearchText,
         /// At most this many.
         #[arg(long, default_value = "20")]
         limit: NonZeroU32,
@@ -608,9 +608,12 @@ mod tests {
             &["claim", "uwb-1", "--lease", "0s"],
             &["frobnicate"],
             &[],
+            &["search", ""],
+            &["search", "   "],
         ] {
             assert_eq!(refused(args), muster_core::ExitCode::BadInput, "{args:?}");
         }
+        assert!(parses(&["search", "relay"]));
         assert_eq!(refused(&["--help"]), muster_core::ExitCode::Ok);
         assert_eq!(refused(&["--version"]), muster_core::ExitCode::Ok);
     }

@@ -9,7 +9,8 @@ use muster_core::{
     AgentId, AgentKind, BlockedOn, ClaimEpoch, ClaimMode, ClaimToken, Credential, ExitCode,
     HistoryEntry, HolderRefusal, IdempotencyKey, InvariantViolation, LeaseLost, Link, NotReady,
     Note, NoteKind, Outcome, Priority, Project, ProjectKey, RenewMode, Repeat, RepoMatch,
-    RuleViolation, Status, Subscription, Task, TaskId, TaskKind, Title,
+    RuleViolation, SearchField, SearchText, Status, Subscription, Task, TaskId, TaskKind, Title,
+    Versionstamp,
 };
 use serde::{Deserialize, Serialize};
 
@@ -226,20 +227,27 @@ pub struct ExpiredLease {
     pub holder: AgentId,
 }
 
-/// A position in the change feed: the versionstamp to read from next. `SHOW CHANGES
-/// ... SINCE` includes its start, so after a batch the notifier saves the last
-/// versionstamp it read plus one (ADR 0004).
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct ChangeCursor(pub String);
+/// One task that `search` found, and where it matched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchHit {
+    /// The task. A task found through several of its notes is one hit.
+    pub task: TaskId,
+    /// Where it matched: its title, its body, its notes, or several. Never empty.
+    pub matched: BTreeSet<SearchField>,
+}
 
-/// One committed change, in commit order.
+/// One commit read from the change feed: its versionstamp and the events it wrote,
+/// in the order it wrote them. `SHOW CHANGES ... LIMIT` counts these, one per commit.
+///
+/// A create appears in the feed as `update`, with no before-image, and a table's
+/// first entry is its own `define_table`, which is never returned: what happened
+/// comes from the `event` rows (ADR 0004).
 #[derive(Debug, Clone, PartialEq)]
-pub struct Change {
-    /// Where the feed stands after this change.
-    pub cursor: ChangeCursor,
-    /// The event it recorded.
-    pub entry: HistoryEntry,
+pub struct ChangeSet {
+    /// The commit's versionstamp, the same in every table it wrote.
+    pub versionstamp: Versionstamp,
+    /// The events it recorded.
+    pub entries: Vec<HistoryEntry>,
 }
 
 /// The schema version: the newest migration applied.
@@ -418,6 +426,33 @@ impl From<HolderRefusal> for StoreError {
 /// [`muster_core::ExpiryDecision::Expire`]). A write whose decision carries none, such
 /// as a lease extended, leaves `last_claim` as it is.
 ///
+/// # Rules for the SurrealDB implementation
+///
+/// From the Phase 0 spikes P0.1 and P0.5 (docs/concurrency.md, "How `muster-store`
+/// talks to SurrealDB", and docs/data-model.md):
+///
+/// - **Conflicts are classified by kind:** `QueryError::TransactionConflict`, wherever
+///   it appears, retries the whole transaction from `begin` to `commit` under the one
+///   retry policy; a conflict that outlasts it is [`StoreError::Busy`]. No other error
+///   is retried as a conflict.
+/// - **Every statement is checked** (`.check()`), and any statement error cancels the
+///   transaction: a client-side transaction doesn't abort on a failed statement, and
+///   `commit()` would keep the rest.
+/// - **Sessions are token sessions:** one password sign-in, a `clone()` of the token
+///   session per transaction, and a new connection before the token's 1-hour expiry.
+///   Expiry is detected by kind (`TokenExpired`, `SessionExpired`), never by text.
+/// - **Protected names are never bound:** not `$token`, `$auth`, `$session` or
+///   `$access`; the claim token binds as `$claim_token`.
+/// - **Ids:** no task is ever deleted; tasks are written with `CREATE`, never `UPSERT`;
+///   a task number is always an integer; the project counter's read, increment and
+///   the `CREATE` go in one query, issuing the value before the increment.
+/// - **Order is asked for:** every read that needs id order says `ORDER BY id`; a
+///   range scan's order is not relied on.
+/// - **Every event has its place:** a commit that records an event about a task
+///   writes that task and bumps its `rev`, and stores the new revision in the event
+///   as `task_rev`, with `task_seq` counting the commit's events about that task
+///   from 0 ([`muster_core::HistoryPosition`]).
+///
 /// Implementations write these methods as `async fn` (docs/development/rust-style.md,
 /// rule 15).
 pub trait Store: Send + Sync {
@@ -429,15 +464,20 @@ pub trait Store: Send + Sync {
     ) -> impl Future<Output = StoreResult<Vec<Task>>> + Send;
     /// One task.
     fn task(&self, id: &TaskId) -> impl Future<Output = StoreResult<Task>> + Send;
-    /// Tasks matching a filter.
+    /// Tasks matching a filter, in id order (`ORDER BY id`: project, then number).
     fn tasks(&self, filter: &TaskFilter) -> impl Future<Output = StoreResult<Vec<Task>>> + Send;
-    /// Full-text search over titles, bodies and notes.
+    /// Full-text search over titles, bodies and notes (`title @1@ $q OR body @2@ $q`
+    /// on `task`, `body @1@ $q` on `note`), one hit per task. Hits are ranked by where
+    /// they matched, the first of [`SearchHit::matched`] in [`SearchField`]'s order
+    /// (title, then body, then notes only); within that, by the BM25 score
+    /// (`search::score`) of that field, the best of its notes for a notes-only hit,
+    /// highest first; then by task id (`ORDER BY id`).
     fn search(
         &self,
         project: Option<&ProjectKey>,
-        text: &str,
+        text: &SearchText,
         limit: NonZeroU32,
-    ) -> impl Future<Output = StoreResult<Vec<TaskId>>> + Send;
+    ) -> impl Future<Output = StoreResult<Vec<SearchHit>>> + Send;
     /// The edges around a task, to `depth` hops.
     fn links(
         &self,
@@ -446,7 +486,9 @@ pub trait Store: Send + Sync {
     ) -> impl Future<Output = StoreResult<Vec<Link>>> + Send;
     /// A task's notes, oldest first.
     fn notes(&self, id: &TaskId) -> impl Future<Output = StoreResult<Vec<Note>>> + Send;
-    /// A task's events, in commit order.
+    /// A task's events, in commit order: by the task's revision after each commit,
+    /// then by their place in the commit (`ORDER BY task_rev, task_seq`, through the
+    /// `event_task` index; [`muster_core::HistoryPosition`]).
     fn events(&self, id: &TaskId) -> impl Future<Output = StoreResult<Vec<HistoryEntry>>> + Send;
 
     /// Creates a task, numbering it from its project. Its `blocks` and `parent` edges
@@ -559,7 +601,9 @@ pub trait Store: Send + Sync {
         until: Option<Timestamp>,
         respond: Respond<'_, Task>,
     ) -> impl Future<Output = StoreResult<Written<Task>>> + Send;
-    /// Attaches a note.
+    /// Attaches a note, bumping the task's `rev`, as every write that records an
+    /// event about a task does, so the `note_added` event has its own place in the
+    /// task's history.
     fn add_note(
         &self,
         ctx: &WriteContext,
@@ -578,14 +622,22 @@ pub trait Store: Send + Sync {
         &self,
         now: Timestamp,
     ) -> impl Future<Output = StoreResult<Vec<ExpiredLease>>> + Send;
-    /// Changes from `cursor` (or from the start of the feed), in commit order, at most
-    /// `limit` commits' worth (SurrealDB's `LIMIT` counts change sets, one per commit,
-    /// 1000 at most).
+    /// The change sets at or after `since` (`SHOW CHANGES ... SINCE` includes its
+    /// start; [`Versionstamp::ZERO`] reads the whole feed), in versionstamp order, at
+    /// most `limit` commits' worth (1000 at most).
+    ///
+    /// Stamp order is commit order, but visibility order isn't: SurrealDB takes a
+    /// commit's stamp when the commit starts and shows its changes when it finishes,
+    /// so a stamp below one already returned can appear later (docs/spikes/p0-4.md).
+    /// The notifier therefore re-reads an overlap before the newest stamp it has seen
+    /// and drops stamps it has delivered (ADR 0004). The same call is the startup
+    /// clock guard's read: a change set at or after [`Versionstamp::at`]`(now)` means
+    /// the clock is behind the feed ([`muster_core::check_clock`]).
     fn changes_since(
         &self,
-        cursor: Option<&ChangeCursor>,
+        since: Versionstamp,
         limit: NonZeroU32,
-    ) -> impl Future<Output = StoreResult<Vec<Change>>> + Send;
+    ) -> impl Future<Output = StoreResult<Vec<ChangeSet>>> + Send;
     /// Open tasks whose deferral, or whose parent's, ended in `(after, until]`: the
     /// notifier's "became ready" scan, since a deferral ending writes nothing.
     fn deferrals_ended(
