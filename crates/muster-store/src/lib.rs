@@ -379,8 +379,8 @@ impl StoreError {
             | Self::Link(_)
             | Self::Cycle
             | Self::SecondParent
-            | Self::KeyReused
-            | Self::Invariant(_) => ExitCode::BadInput,
+            | Self::KeyReused => ExitCode::BadInput,
+            Self::Invariant(_) => ExitCode::Internal,
         }
     }
 }
@@ -691,7 +691,9 @@ mod tests {
 
     #[test]
     fn every_error_maps_to_its_documented_exit_code() {
-        use ExitCode::{AlreadyClaimed, BadInput, Busy, LeaseLost as Lost, NotFound, Unreachable};
+        use ExitCode::{
+            AlreadyClaimed, BadInput, Busy, Internal, LeaseLost as Lost, NotFound, Unreachable,
+        };
         let key: ProjectKey = "uwb".parse().unwrap();
         // One of each variant, with the code docs/cli-and-api.md gives it.
         let table = [
@@ -719,7 +721,7 @@ mod tests {
             (StoreError::KeyReused, BadInput),
             (
                 StoreError::Invariant(InvariantViolation::StatusAndClaim),
-                BadInput,
+                Internal,
             ),
             (
                 StoreError::Unavailable("connection refused".into()),

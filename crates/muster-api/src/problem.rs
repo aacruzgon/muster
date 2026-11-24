@@ -31,8 +31,8 @@ pub(crate) struct ProblemWire {
     status: u16,
     /// This occurrence, in words.
     detail: String,
-    /// The CLI exit code the problem ends in, 1 to 8.
-    #[schema(value_type = u8, minimum = 1, maximum = 8)]
+    /// The CLI exit code the problem ends in, 1 to 9.
+    #[schema(value_type = u8, minimum = 1, maximum = 9)]
     code: ExitCode,
     /// The task concerned, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -57,6 +57,10 @@ pub enum ProblemError {
     Mismatch,
 }
 
+/// Exit code 9's type, title and status, which also stand in for exit code 0, the
+/// code [`Problem::new`] refuses.
+const INTERNAL: (&str, &str, u16) = ("internal", "Internal error", 500);
+
 const fn parts(code: ExitCode) -> Option<(&'static str, &'static str, u16)> {
     Some(match code {
         ExitCode::Ok => return None,
@@ -68,6 +72,7 @@ const fn parts(code: ExitCode) -> Option<(&'static str, &'static str, u16)> {
         ExitCode::Unreachable => ("unreachable", "Database unreachable", 503),
         ExitCode::VersionMismatch => ("version-mismatch", "Version mismatch", 426),
         ExitCode::Unauthorized => ("unauthorized", "Not authorized", 401),
+        ExitCode::Internal => INTERNAL,
     })
 }
 
@@ -101,13 +106,13 @@ impl Problem {
     pub const fn status(&self) -> u16 {
         match parts(self.code) {
             Some((_, _, status)) => status,
-            None => 500,
+            None => INTERNAL.2,
         }
     }
 
     /// The problem type's URI.
     pub fn kind(&self) -> String {
-        let slug = parts(self.code).map_or("internal", |(slug, _, _)| slug);
+        let slug = parts(self.code).map_or(INTERNAL.0, |(slug, _, _)| slug);
         format!("https://muster.local/errors/{slug}")
     }
 
@@ -115,7 +120,7 @@ impl Problem {
     pub const fn title(&self) -> &'static str {
         match parts(self.code) {
             Some((_, title, _)) => title,
-            None => "Internal error",
+            None => INTERNAL.1,
         }
     }
 
@@ -173,6 +178,9 @@ mod tests {
             assert_eq!(json["code"], code.code());
             assert_eq!(serde_json::from_value::<Problem>(json).unwrap(), p);
         }
+        let internal = Problem::new(ExitCode::Internal, "status and claim disagree").unwrap();
+        assert_eq!(internal.status(), 500);
+        assert_eq!(internal.kind(), "https://muster.local/errors/internal");
         let mut j = serde_json::to_value(Problem::new(ExitCode::NotFound, "x").unwrap()).unwrap();
         j["status"] = 200.into();
         assert!(serde_json::from_value::<Problem>(j).is_err());

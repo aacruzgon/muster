@@ -28,11 +28,14 @@ pub enum ExitCode {
     /// Not authorized: a missing or wrong machine token, a Tailscale peer that isn't
     /// allowed, or an agent whose machine isn't the token's.
     Unauthorized = 8,
+    /// Internal error: the server found a record that breaks an invariant. A bug in
+    /// Muster, not the caller's fault; repeating or changing the command won't help.
+    Internal = 9,
 }
 
 impl ExitCode {
     /// Every exit code, in order.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Ok,
         Self::BadInput,
         Self::NotFound,
@@ -42,6 +45,7 @@ impl ExitCode {
         Self::Unreachable,
         Self::VersionMismatch,
         Self::Unauthorized,
+        Self::Internal,
     ];
 
     /// The numeric code.
@@ -61,6 +65,7 @@ impl ExitCode {
             6 => Self::Unreachable,
             7 => Self::VersionMismatch,
             8 => Self::Unauthorized,
+            9 => Self::Internal,
             _ => return None,
         })
     }
@@ -99,6 +104,16 @@ mod tests {
             assert_eq!(usize::from(c.code()), i);
             assert_eq!(ExitCode::from_code(c.code()), Some(c));
         }
-        assert_eq!(ExitCode::try_from(9), Err(UnknownExitCode(9)));
+        assert_eq!(ExitCode::try_from(10), Err(UnknownExitCode(10)));
+    }
+
+    #[test]
+    fn only_busy_and_unreachable_are_retryable_and_an_internal_error_is_not() {
+        let retryable: Vec<_> = ExitCode::ALL
+            .into_iter()
+            .filter(|c| c.is_retryable())
+            .collect();
+        assert_eq!(retryable, [ExitCode::Busy, ExitCode::Unreachable]);
+        assert_eq!(ExitCode::Internal.code(), 9);
     }
 }
