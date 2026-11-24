@@ -1,6 +1,6 @@
 # Data model
 
-Six main tables, three support tables and four edge types, all `SCHEMAFULL` in one namespace (`muster`) and one database (`main`). The claim is a field on the task record, not a separate table: two agents racing for one task then race to write the same record, and SurrealDB lets only one of those commits through ([Concurrency](concurrency.md)).
+Six main tables, three support tables and four edge types, all `SCHEMAFULL` in one namespace (`muster`) and one `STRICT` database (`main`). The claim is a field on the task record, not a separate table: two agents racing for one task then race to write the same record, and SurrealDB lets only one of those commits through ([Concurrency](concurrency.md)).
 
 | Table | Kind | Holds | Record id |
 | --- | --- | --- | --- |
@@ -27,15 +27,16 @@ Machine tokens aren't in the database: their hashes are in a file in `musterd`'s
 A task's record id is the array `[project, number]`. A project's tasks are then one contiguous key range, `task:['uwb', NONE]..=['uwb', ..]`, which makes `ready` for one project a range scan ([spike P0.1](spikes/p0-1.md): exactly uwb's 10,000 of 50,000 tasks, as a `RecordIdScan`; prefixes such as `uw` and `uwb1` stay out). Three rules keep the ids sound:
 
 - **A range scan has no order.** P0.1's plain range returned the right rows in an order that changed between runs, up to 2,220 of 10,000 positions out of place. Every read that needs id order says `ORDER BY id`, which sorts the numbers numerically (9 < 10 < 17 < 100), and the store never relies on scan order.
-- **Ids are never reused or forged.** No task is ever deleted: there is no delete command, and `muster-store` has no delete path, because a `DELETE` frees the id for the next `CREATE`. Tasks are written with `CREATE`, which refuses an existing id, never with `UPSERT`, which overwrites one. The number is always an integer: `['uwb', 17]`, `['uwb', '17']` and `['uwb', 17.0]` are three records, all inside uwb's range. `next_number` is therefore `int`, not `u32`: a `u32` value makes the id `['uwb', 1u32]`, which a later `task:['uwb', 1]` doesn't find ([Gate 0's check of the sketch](spikes/gate-0-schema.md)). `TaskNumber` is a `NonZeroU32` in Rust, so the store can't build a string or a float part, and `import` follows the same rules.
+- **Ids are never reused or forged.** No task is ever deleted: there is no delete command, `muster-store` has no delete path, and the schema refuses one ([Database guards](#database-guards)), because a `DELETE` frees the id for the next `CREATE`. Tasks are written with `CREATE`, which refuses an existing id, never with `UPSERT`, which overwrites one. The number is always an integer: `['uwb', 17]`, `['uwb', '17']` and `['uwb', 17.0]` are three records, all inside uwb's range. `next_number` is therefore `int`, not `u32`: a `u32` value makes the id `['uwb', 1u32]`, which a later `task:['uwb', 1]` doesn't find ([Gate 0's check of the sketch](spikes/gate-0-schema.md)). `TaskNumber` is a `NonZeroU32` in Rust, so the store can't build a string or a float part, and `import` follows the same rules. A `TYPE` on `id` can't replace this rule: `TYPE [string, int]` refuses a string part but stores `17.0` and `2u32` ([review N7](reviews/surrealdb-docs.md#notes)).
 - **The number and the create commit together.** Numbers come from `project.next_number`, the next number to issue: the create reads it, issues that value, increments it and creates the task, all in one query sent as one request (one `BEGIN` … `COMMIT`). Sent statement by statement, P0.1's increment stuck after a failed create; in one query both roll back. Two creates in one project both write the project record, so one conflicts and retries ([Concurrency](concurrency.md)).
 
 Ids stay short and readable (`uwb-17`), which matters because agents quote them in messages and commits. Beads needs hash ids only because it merges copies; with one database there is nothing to merge.
 
-**Schema sketch.** The real file is `schema/migrations/0001_init.surql` ([Versioning](versioning.md)), built from this sketch, which declares all thirteen tables. Every `DEFINE` is `IF NOT EXISTS`, so the file can run twice. It was loaded into SurrealDB 4.0.1 at Gate 0, twice, with no error, and every table came out `SCHEMAFULL` ([the check](spikes/gate-0-schema.md)); [spike P0.6](spikes/p0-6.md) had loaded the earlier sketch and found its gaps (no `event` fields, `note`, `relates_to` and `duplicates` created schemaless, six tables undeclared, no second run). A `SCHEMAFULL` table refuses keys that aren't declared, inside objects too, so every object field has typed sub-fields. The exception is `event.before` and `event.after`, task snapshots whose keys vary, which are `FLEXIBLE`.
+**Schema sketch.** The real file is `schema/migrations/0001_init.surql` ([Versioning](versioning.md)), built from this sketch, which declares all thirteen tables. Its first line is setup's, not the migration's: `musterd admin define-users` runs it as root ([Security](security.md#surrealdb-credentials)), since `muster_admin`, which applies migrations, is a database-level user. The database is **`STRICT`**: a resource that hasn't been defined can't be used, so a misspelled table in a write, a `DEFINE INDEX` or a `RELATE` is refused (`The table 'tsak' does not exist`) instead of silently creating a schemaless table, as P0.2 and P0.6 saw ([review Q2](reviews/surrealdb-docs.md#q2-a-strict-database)). A `STRICT` database is exported with a `DEFINE DATABASE OVERWRITE ... STRICT` line, which a restore imports as root ([Backup](backup-and-recovery.md#restore)). Every `DEFINE` is `IF NOT EXISTS`, so the file can run twice. It was loaded into SurrealDB 4.0.1 at Gate 0, twice, with no error, and every table came out `SCHEMAFULL` ([the check](spikes/gate-0-schema.md)); [spike P0.6](spikes/p0-6.md) had loaded the earlier sketch and found its gaps (no `event` fields, `note`, `relates_to` and `duplicates` created schemaless, six tables undeclared, no second run). A `SCHEMAFULL` table refuses keys that aren't declared, inside objects too, so every object field has typed sub-fields. The exception is `event.before` and `event.after`, task snapshots whose keys vary, which are `FLEXIBLE`.
 
 ```sql
-DEFINE NAMESPACE IF NOT EXISTS muster; USE NS muster; DEFINE DATABASE IF NOT EXISTS main; USE DB main;
+-- setup, as root (define-users), not part of 0001_init.surql
+DEFINE NAMESPACE IF NOT EXISTS muster; USE NS muster; DEFINE DATABASE IF NOT EXISTS main STRICT; USE DB main;
 
 -- project:uwb
 DEFINE TABLE IF NOT EXISTS project SCHEMAFULL;
@@ -82,6 +83,7 @@ DEFINE FIELD IF NOT EXISTS rev         ON task TYPE u32 DEFAULT 1;    -- bumped 
 DEFINE FIELD IF NOT EXISTS created_at  ON task TYPE datetime VALUE time::now() READONLY;
 DEFINE FIELD IF NOT EXISTS updated_at  ON task TYPE datetime VALUE time::now();
 DEFINE INDEX IF NOT EXISTS task_status ON task FIELDS project, status, priority;
+DEFINE EVENT IF NOT EXISTS no_task_delete ON task WHEN $event = 'DELETE' THEN { THROW 'tasks are never deleted' };
 
 -- Edges, task to task, each pair at most once
 DEFINE TABLE IF NOT EXISTS blocks TYPE RELATION FROM task TO task ENFORCED SCHEMAFULL;
@@ -124,6 +126,10 @@ DEFINE FIELD IF NOT EXISTS before  ON event TYPE option<object> FLEXIBLE;  -- th
 DEFINE FIELD IF NOT EXISTS after   ON event TYPE option<object> FLEXIBLE;
 DEFINE FIELD IF NOT EXISTS at      ON event TYPE datetime;  -- musterd's clock
 DEFINE INDEX IF NOT EXISTS event_task ON event FIELDS task, task_rev, task_seq UNIQUE;  -- a task's history, in order
+-- never updated; deleted only past the 365-day retention, by the archive job (docs/backup-and-recovery.md)
+DEFINE EVENT IF NOT EXISTS append_only ON event
+  WHEN $event = 'UPDATE' OR ($event = 'DELETE' AND $before.at > time::now() - 365d)
+  THEN { THROW 'events are append-only' };
 
 -- subscription:['mac:alancruz-ad', project:uwb], or [address, NONE] for every project
 DEFINE TABLE IF NOT EXISTS subscription SCHEMAFULL;
@@ -152,7 +158,8 @@ DEFINE FIELD IF NOT EXISTS name       ON schema_migration TYPE string;   -- '000
 DEFINE FIELD IF NOT EXISTS applied_at ON schema_migration TYPE datetime;
 
 -- Full-text search: a FULLTEXT index takes exactly one field, so title and body get one
--- each, and search asks both: WHERE title @1@ $q OR body @2@ $q.
+-- each, and search asks both, one word at a time: WHERE title @1@ $word OR body @2@ $word,
+-- and note_text for the notes; the store intersects the words' hits (## Search, below).
 DEFINE ANALYZER IF NOT EXISTS words TOKENIZERS blank, class FILTERS lowercase, snowball(english);
 DEFINE INDEX IF NOT EXISTS task_title ON task FIELDS title FULLTEXT ANALYZER words BM25;
 DEFINE INDEX IF NOT EXISTS task_body  ON task FIELDS body  FULLTEXT ANALYZER words BM25;
@@ -167,9 +174,33 @@ DEFINE INDEX IF NOT EXISTS note_text  ON note FIELDS body  FULLTEXT ANALYZER wor
 - Epics are never ready: `ready` and a claim with no id skip kind `epic`, and epics are closed by hand ([Lifecycle](lifecycle.md)).
 - A blocker counts as cleared only when its status is `closed`, whatever the outcome. A blocker closed as `wontfix` or `superseded` unblocks its dependants too; whoever closes it must re-link or block a dependant that can't go ahead without it.
 - Agents are created on their first request, as `[machine, name]` with the kind and model the request names. `last_seen` is updated at most once a minute. An agent with no request for 30 days is marked retired, and its row stays so the history still resolves.
-- Events are written only, never updated. Events older than 365 days are moved to a dated, encrypted archive export and deleted by a monthly job ([Backup](backup-and-recovery.md)); nothing else deletes them. Renewals that extend a live lease don't write events: they would be most of the table and say nothing a claim and its expiry don't. A renewal that revives an expired claim writes a `revived` event, since the status changes. `before` and `after` never carry a claim token.
-- Event order is commit order, taken from SurrealDB's change feed (`CHANGEFEED 30d` on `task` and `event`), not from event ids, which don't follow commit order. A commit's versionstamp gives its place in that order (P0.4), though a commit can become visible after a later one, which the notifier allows for ([ADR 0004](decisions/0004-notifications-from-the-change-feed.md)). Within one task, events carry their own order, since they have no versionstamp and two events of one commit share `at`: every commit that records an event about a task writes the task and bumps its `rev` (`add_note` included), and each event stores the task's new revision as `task_rev`, with `task_seq` numbering that commit's events about the task from 0 (a reopen and the note its reason becomes are 0 and 1). Two commits that write one task conflict, so revisions never tie, and a task's history is read through the `event_task` index, `ORDER BY task_rev, task_seq` (`muster_core::HistoryPosition`). The index is `UNIQUE`, so two events can't claim one place.
+- Events are written only, never updated, and the schema refuses an update ([Database guards](#database-guards)). Events older than 365 days are moved to a dated, encrypted archive export and deleted by a monthly job ([Backup](backup-and-recovery.md#event-retention)); nothing else deletes them, and the schema refuses the delete of a younger one. Renewals that extend a live lease don't write events: they would be most of the table and say nothing a claim and its expiry don't. A renewal that revives an expired claim writes a `revived` event, since the status changes. `before` and `after` never carry a claim token.
+- Event order is commit order, taken from SurrealDB's change feed (`CHANGEFEED 30d` on `task` and `event`; the database keeps one feed, and its longest table duration applies to all, so a later table with a longer one would lengthen both: [review N17](reviews/surrealdb-docs.md#notes)), not from event ids, which don't follow commit order. A commit's versionstamp gives its place in that order (P0.4), though a commit can become visible after a later one, which the notifier allows for ([ADR 0004](decisions/0004-notifications-from-the-change-feed.md)). Within one task, events carry their own order, since they have no versionstamp and two events of one commit share `at`: every commit that records an event about a task writes the task and bumps its `rev` (`add_note` included), and each event stores the task's new revision as `task_rev`, with `task_seq` numbering that commit's events about the task from 0 (a reopen and the note its reason becomes are 0 and 1). Two commits that write one task conflict, so revisions never tie, and a task's history is read through the `event_task` index, `ORDER BY task_rev, task_seq` (`muster_core::HistoryPosition`). The index is `UNIQUE`, so two events can't claim one place.
 - The schema's `ENFORCED` edges refuse an edge to a missing task, but not an edge from a task to itself, and the schema accepts a task whose status and claim disagree (P0.6, and Gate 0's load). Those rules, above, are the core's alone.
+
+## Database guards
+
+Two rules above are also the database's, as synchronous `DEFINE EVENT`s in `0001_init.surql` (the sketch's `no_task_delete` and `append_only`). A synchronous event runs inside the write's transaction, so its `THROW` rolls the whole write back, and it binds `musterd` as it binds anyone ([review Q3](reviews/surrealdb-docs.md#q3-database-level-guards-for-events-and-tasks), tested as `musterd` on 4.0.1):
+
+- **No task is ever deleted.** `DELETE task:['uwb', 1]` fails with "tasks are never deleted", and inside `BEGIN` the `COMMIT` fails.
+- **Events are append-only, apart from the archive.** Every update of an event is refused, by `UPDATE`, `UPSERT`, `MERGE` and `INSERT ... ON DUPLICATE KEY UPDATE` alike, whatever its age. A delete is refused unless the event is older than 365 days, the retention [Backup](backup-and-recovery.md#event-retention) sets: the guard's `365d` must equal it, so a change to the retention changes the guard in the same migration, and the archive job deletes only events past it. One young event in a delete refuses the whole delete. `INFO FOR TABLE` reads the duration back as `1y`.
+
+What they cost and what they don't cover:
+
+- Each guard is evaluated on every write to its table, a small cost on each.
+- An import runs under `OPTION IMPORT`, which disables events, so a restore isn't slowed or refused by them.
+- **They hold against a bug, not against the editor role.** `musterd` can remove an event as easily as it can remove a table ([Security](security.md#surrealdb-credentials)). The guards catch a wrong query; a removed guard is caught by the startup schema check and `muster doctor`, which find the definition missing ([Operations](operations.md#health-and-observability)).
+- The database is `STRICT`, which guards the table names in the same way: a write, index or edge on an undefined table is refused.
+
+## Search
+
+`muster search TEXT` matches a task only when **every word of `TEXT` appears somewhere in it**: in its title, its body or one of its notes, in any combination ([CLI and API](cli-and-api.md#search)). A single `@@` can't ask that, since a full-text index covers one field and `@@` with several words needs all of them in that one field: a task with "relay" in its title and "outage" in its body is not a match for `title @1@ 'relay outage' OR body @2@ 'relay outage'` ([review Q4](reviews/surrealdb-docs.md#q4-what-a-multi-word-search-matches)). So the store searches one word at a time and intersects in Rust:
+
+1. It splits `TEXT` into words at whitespace; a repeated word counts once. Each word still goes through the `words` analyzer, so it is lowercased and stemmed, and a word the analyzer splits further (such as `p0-2`) must match as a whole in one field.
+2. For each word, it asks `task_title`, `task_body` and `note_text`, each with its own match reference (`title @1@ $word OR body @2@ $word`, and the notes' index), keeping each task's `search::score` per field: `0` where that field didn't match, and for notes the best-scoring note. Each word's query has no `LIMIT`, since a limit before the intersection could drop a task that has every word.
+3. A task is a hit when every word found it. Its score is the sum, over the words, of each word's title, body and best-note scores (BM25 scores every match above zero), and hits are ranked by that sum, highest first, then by task id; the limit applies last. Each hit says where any of its words matched (`matched`: `title`, `body`, `notes`).
+
+The cost grows with the most common word's hits, so S6's tests measure it, within one project (10,000 tasks) and across all, and Phase 4's load test repeats that at full scale.
 
 ## In the code
 
