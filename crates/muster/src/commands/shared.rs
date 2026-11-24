@@ -451,6 +451,35 @@ mod tests {
     }
 
     #[test]
+    fn a_remote_is_the_address_git_rewrites_it_to() {
+        // `gh:` is this machine's shorthand; the mapping and the lookup both see the
+        // address it stands for, which the other machine spells in full.
+        let rig = Rig::new();
+        rig.add_project("uwb");
+        rig.init_repo(Some("gh:aacruzgon/uwb"));
+        let git = std::process::Command::new("git")
+            .arg("-C")
+            .arg(rig.work())
+            .args(["config", "url.git@github.com:.insteadOf", "gh:"])
+            .status()
+            .unwrap();
+        assert!(git.success());
+        let p: muster_api::ProjectView = rig.run(&["--json", "project", "map", "uwb"]).json();
+        assert_eq!(
+            p.repos,
+            [muster_api::RepoView::Remote {
+                url: "git@github.com:aacruzgon/uwb".to_owned()
+            }]
+        );
+        let other = Rig::new();
+        other.add_project("uwb");
+        other.init_repo(Some("https://github.com/aacruzgon/uwb.git"));
+        other.run(&["project", "map", "uwb"]).out();
+        rig.point_at_server_of(&other);
+        assert_eq!(created_in(&rig, &Env::default()), "uwb-1");
+    }
+
+    #[test]
     fn a_directory_nothing_maps_falls_through_to_the_environment_and_then_fails() {
         let rig = Rig::new();
         rig.add_project("uwb");

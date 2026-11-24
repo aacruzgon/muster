@@ -61,9 +61,13 @@ pub(in crate::commands) struct Repo {
 }
 
 /// The repository `dir` is in, or `None` when it isn't in one (or `git` isn't there).
+///
+/// The remote is what `git remote get-url origin` prints: the configured URL with git's
+/// `url.<base>.insteadOf` rewrites applied, so a shorthand such as `gh:org/repo` is the
+/// address it stands for, as the other machine sees it.
 pub(in crate::commands) fn discover(dir: &Path) -> Option<Repo> {
     let root = git(dir, &["rev-parse", "--show-toplevel"])?;
-    let origin = git(dir, &["config", "--get", "remote.origin.url"]);
+    let origin = git(dir, &["remote", "get-url", "origin"]);
     Some(Repo { root, origin })
 }
 
@@ -83,19 +87,35 @@ fn git(dir: &Path, args: &[&str]) -> Option<String> {
 }
 
 /// A remote URL in one spelling, so that the Mac's `git@host:org/repo.git` and the PC's
-/// `https://host/org/repo` name the same repository: no scheme, no user, the host in
-/// lower case, `/` between host and path, and no trailing `/` or `.git`.
+/// `https://host/org/repo` name the same repository: no scheme, no user, no port, the
+/// host in lower case, `/` between host and path, and no trailing `/` or `.git`.
 pub(in crate::commands) fn canonical_remote(url: &str) -> String {
     let url = url.trim();
-    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
-    // A `user@` before the host; the host ends at the first `/` or, in scp's spelling, `:`.
+    let (scheme, rest) = url
+        .split_once("://")
+        .map_or((false, url), |(_, rest)| (true, rest));
+    // A `user@` before the host.
     let rest = match rest.split_once('@') {
         Some((user, after)) if !user.contains('/') => after,
         _ => rest,
     };
-    let (host, path) = match rest.find(['/', ':']) {
-        Some(at) => (&rest[..at], rest[at + 1..].trim_start_matches('/')),
-        None => (rest, ""),
+    let (host, path) = if scheme {
+        // `host[:port]/path`: the port says how to reach the repository, not which it is
+        // (`ssh://host:22/...` and `https://host/...` are one repository).
+        let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+        let host = match host.rsplit_once(':') {
+            Some((name, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
+                name
+            }
+            _ => host,
+        };
+        (host, path.trim_start_matches('/'))
+    } else {
+        // scp's `host:path`, or a bare path.
+        match rest.find(['/', ':']) {
+            Some(at) => (&rest[..at], rest[at + 1..].trim_start_matches('/')),
+            None => (rest, ""),
+        }
     };
     let path = path.trim_end_matches('/');
     let path = path.strip_suffix(".git").unwrap_or(path);
@@ -287,6 +307,8 @@ mod tests {
             "https://github.com/aacruzgon/muster/",
             "https://aacruzgon@GitHub.com/aacruzgon/muster.git",
             "ssh://git@github.com/aacruzgon/muster.git",
+            "ssh://git@github.com:22/aacruzgon/muster.git",
+            "https://github.com:443/aacruzgon/muster",
             "git@github.com:aacruzgon/muster.git",
             " git@github.com:aacruzgon/muster \n",
         ];
@@ -334,6 +356,7 @@ mod tests {
                 format!("https://{host}/{owner}/{name}/"),
                 format!("https://me@{host}/{owner}/{name}.git"),
                 format!("ssh://git@{host}/{owner}/{name}.git"),
+                format!("ssh://git@{host}:2222/{owner}/{name}.git"),
                 format!("git@{host}:{owner}/{name}.git"),
                 format!("git@{}:{owner}/{name}", host.to_uppercase()),
             ] {
