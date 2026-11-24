@@ -66,8 +66,19 @@ jobs:
     runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","muster-ci"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # lychee itself, not lychee-action: v2.9.0's install step expects the binary at the top of
+      # the archive, and lychee 0.24 puts it in a folder. The checksum is GitHub's asset digest.
+      - name: Install lychee
+        env:
+          LYCHEE_VERSION: "0.24.2"
+          LYCHEE_SHA256: 1f4e0ef7f6554a6ed33dd7ac144fb2e1bbed98598e7af973042fc5cd43951c9a
+        run: |
+          dir="$RUNNER_TEMP/lychee"
+          mkdir -p "$dir"
+          curl -fsSL -o "$dir/lychee.tar.gz" \
+            "https://github.com/lycheeverse/lychee/releases/download/lychee-v$LYCHEE_VERSION/lychee-x86_64-unknown-linux-gnu.tar.gz"
+          echo "$LYCHEE_SHA256  $dir/lychee.tar.gz" | sha256sum --check --strict
+          tar -xzf "$dir/lychee.tar.gz" -C "$dir" --strip-components=1 lychee-x86_64-unknown-linux-gnu/lychee
+          echo "$dir" >> "$GITHUB_PATH"
       - name: Relative links and anchors in the Markdown
-        uses: lycheeverse/lychee-action@e7477775783ea5526144ba13e8db5eec57747ce8 # v2.9.0
-        with:
-          args: --offline --include-fragments --no-progress "./**/*.md"
-          fail: true
+        run: lychee --offline --include-fragments --no-progress './**/*.md'
