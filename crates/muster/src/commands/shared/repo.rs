@@ -487,6 +487,8 @@ mod tests {
             let projects = [project("uwb", vec![remote(&a)])];
             let found = project_of(&projects, &repo("/x", Some(&b)), &"mac".parse().unwrap());
             prop_assert_eq!(found.is_some(), expected, "{} / {}", a, b);
+            // The test store applies the same rule to what it maps.
+            prop_assert_eq!(muster_testkit::mem::same_remote(&a, &b), expected, "{} / {}", a, b);
         }
     }
 

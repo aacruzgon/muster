@@ -10,8 +10,8 @@ use std::num::NonZeroU32;
 use jiff::{SignedDuration, Timestamp};
 use muster_core::{
     Actor, AgentId, BlockedOn, ClaimEnd, ClaimToken, Credential, EventVerb, HistoryEntry, Lease,
-    Link, LinkKind, Note, NoteKind, Outcome, Priority, ProjectKey, Status, SystemActor, Task,
-    TaskId, TaskKind, Title, Versionstamp,
+    Link, LinkKind, Note, NoteKind, Outcome, Priority, Project, ProjectKey, RepoMatch, Status,
+    SystemActor, Task, TaskId, TaskKind, Title, Versionstamp,
 };
 use muster_store::{
     BlockRequest, ChangeSet, ClaimGranted, ClaimRequest, ClaimTarget, CloseRequest, EditGuard,
@@ -917,4 +917,105 @@ fn every_kind_of_step_does_something_over_a_long_run() {
         );
         assert!(after.graph > 0, "no link change");
     });
+}
+
+/// The hosts that ignore case in a path, as the docs list them.
+const CASE_INSENSITIVE: [&str; 4] = ["github.com", "gitlab.com", "codeberg.org", "bitbucket.org"];
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 256,
+        rng_seed: RngSeed::Fixed(0x6d75_7374_6572_4b35),
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
+
+    /// A second project may map a remote if and only if it isn't the same remote under
+    /// its host's rule: the host ignoring case, the path ignoring it only on a host known
+    /// to. The second remote is the first with its case toggled, and sometimes one
+    /// letter changed, in any transport, so both outcomes are common.
+    #[test]
+    fn a_remote_is_refused_to_a_second_project_iff_it_is_the_same_under_its_hosts_rule(
+        host in prop::sample::select(vec![
+            "github.com", "GitHub.com", "gitlab.com", "codeberg.org", "bitbucket.org",
+            "git.example.com", "Git.Example.com", "notgithub.com", "github.com.example.com",
+        ]),
+        other_host in prop::sample::select(vec!["github.com", "git.example.com", "GIT.EXAMPLE.COM"]),
+        change_host in any::<bool>(),
+        owner in "[a-z]{1,3}",
+        name in "[a-z]{1,3}",
+        mask in prop::collection::vec(any::<bool>(), 8),
+        replace in prop::option::of(0usize..8),
+        from in 0usize..3,
+        to in 0usize..3,
+    ) {
+        let path = format!("{owner}/{name}");
+        let toggled: String = path
+            .chars()
+            .zip(mask.iter().cycle())
+            .enumerate()
+            .map(|(i, (c, up))| match c {
+                '/' => '/',
+                _ if replace == Some(i) => if c == 'z' { 'a' } else { char::from(c as u8 + 1) },
+                _ if *up => c.to_ascii_uppercase(),
+                _ => c,
+            })
+            .collect();
+        let other = if change_host { other_host } else { host };
+        let spell = |kind: usize, host: &str, path: &str| match kind {
+            0 => format!("https://{host}/{path}.git"),
+            1 => format!("git@{host}:{path}"),
+            _ => format!("ssh://git@{host}:22/{path}/"),
+        };
+        let a = spell(from, host, &path);
+        let b = spell(to, other, &toggled);
+        let known = CASE_INSENSITIVE.contains(&host.to_lowercase().as_str());
+        let same_path = if known { path.to_lowercase() == toggled.to_lowercase() } else { path == toggled };
+        let expected = host.to_lowercase() == other.to_lowercase() && same_path;
+        prop_assert_eq!(muster_testkit::mem::same_remote(&a, &b), expected, "{} / {}", a, b);
+
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let refused = rt.block_on(async {
+            let clock = MemClock::new(t0());
+            let store = MemStore::new(clock);
+            let mut n = 0_u8;
+            let mut ctx = || {
+                n += 1;
+                WriteContext {
+                    agent: "mac:a".parse().unwrap(),
+                    idempotency: format!("key-{n}").parse().unwrap(),
+                    request_hash: RequestHash([n; 32]),
+                    now: t0(),
+                }
+            };
+            let respond = |_: &Project| StoredResponse {
+                status: 200,
+                content_type: "text/plain".into(),
+                body: Vec::new(),
+            };
+            let (first, second): (ProjectKey, ProjectKey) = ("one".parse().unwrap(), "two".parse().unwrap());
+            for k in [&first, &second] {
+                let _ = store
+                    .create_project(&ctx(), k.clone(), k.to_string().parse().unwrap(), &respond)
+                    .await
+                    .unwrap();
+            }
+            let _ = store
+                .map_repo(&ctx(), &first, RepoMatch::Remote { url: a.clone() }, &respond)
+                .await
+                .unwrap();
+            match store
+                .map_repo(&ctx(), &second, RepoMatch::Remote { url: b.clone() }, &respond)
+                .await
+            {
+                Ok(_) => false,
+                Err(StoreError::RepoMapped(holder)) => {
+                    assert_eq!(holder, first);
+                    true
+                }
+                Err(e) => panic!("{a} / {b}: {e}"),
+            }
+        });
+        prop_assert_eq!(refused, expected, "{} / {}", a, b);
+    }
 }
