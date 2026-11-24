@@ -12,7 +12,11 @@ use muster_core::{
     TaskNumber, Title,
 };
 use serde::{Deserialize, Serialize};
-use utoipa::ToSchema;
+use utoipa::openapi::RefOr;
+use utoipa::openapi::schema::{
+    AdditionalProperties, Object, ObjectBuilder, OneOfBuilder, Schema, Type,
+};
+use utoipa::{PartialSchema, ToSchema};
 
 use crate::schema;
 
@@ -234,36 +238,53 @@ impl From<&Note> for NoteView {
     }
 }
 
-/// Who made a change: an agent, or `musterd` itself. Exactly one field is present.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
-pub struct ActorView {
+/// Who made a change: an agent, or `musterd` itself. Exactly one of `agent` and `system`
+/// is present, and nothing else: the type has no value with both or neither, and the
+/// schema is a `oneOf` of the two forms.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActorView {
     /// The agent.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schema(schema_with = schema::agent_id, required = false)]
-    pub agent: Option<AgentId>,
+    Agent(AgentId),
     /// The part of `musterd` that acted.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schema(schema_with = schema::system_actor, required = false)]
-    pub system: Option<SystemActor>,
+    System(SystemActor),
 }
 
-impl From<&Actor> for ActorView {
-    fn from(a: &Actor) -> Self {
+impl PartialSchema for ActorView {
+    fn schema() -> RefOr<Schema> {
+        let form = |name: &str, value: Object, description: &str| {
+            ObjectBuilder::new()
+                .schema_type(Type::Object)
+                .property(name, value)
+                .required(name)
+                .additional_properties(Some(AdditionalProperties::FreeForm(false)))
+                .description(Some(description))
+                .build()
+        };
+        OneOfBuilder::new()
+            .item(form("agent", schema::agent_id(), "An agent made it."))
+            .item(form(
+                "system",
+                schema::system_actor(),
+                "`musterd` made it, by itself.",
+            ))
+            .description(Some(
+                "Who made a change: an agent, or `musterd` itself. Exactly one field is present.",
+            ))
+            .into()
+    }
+}
+
+impl ToSchema for ActorView {}
+
+impl ActorView {
+    /// The view of an actor, or `None` for a kind of actor this API version doesn't
+    /// know.
+    pub fn of(a: &Actor) -> Option<Self> {
         match a {
-            Actor::Agent(id) => Self {
-                agent: Some(id.clone()),
-                system: None,
-            },
-            Actor::System(s) => Self {
-                agent: None,
-                system: Some(*s),
-            },
-            // `Actor` is non_exhaustive; a new kind of actor shows as neither.
-            _ => Self {
-                agent: None,
-                system: None,
-            },
+            Actor::Agent(id) => Some(Self::Agent(id.clone())),
+            Actor::System(s) => Some(Self::System(*s)),
+            _ => None,
         }
     }
 }
@@ -302,7 +323,9 @@ impl From<&HistoryEntry> for HistoryView {
         Self {
             id: e.id.clone(),
             task: e.task.as_ref().map(|t| t.id.clone()),
-            actor: (&e.actor).into(),
+            // `Actor` is non_exhaustive; a kind this version doesn't know is shown as
+            // `admin`, the system actor for what no agent did, rather than as nobody.
+            actor: ActorView::of(&e.actor).unwrap_or(ActorView::System(SystemActor::Admin)),
             verb: e.verb,
             before: e.before.clone(),
             after: e.after.clone(),
@@ -312,8 +335,9 @@ impl From<&HistoryEntry> for HistoryView {
 }
 
 /// How a repository maps to a project: by its `origin` remote, or by a checkout's
-/// path on one machine. `by` says which; the other fields follow it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+/// path on one machine. `by` says which; the other fields follow it, and no other field
+/// is allowed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "by", deny_unknown_fields)]
 pub enum RepoView {
     /// The `origin` remote URL.
@@ -324,12 +348,61 @@ pub enum RepoView {
     /// A path on one machine.
     Path {
         /// The machine.
-        #[schema(schema_with = schema::machine)]
         machine: Machine,
         /// The absolute path.
         path: String,
     },
 }
+
+impl PartialSchema for RepoView {
+    /// A `oneOf` of the two forms, each closed: utoipa's derive can't say
+    /// `additionalProperties: false` for an internally tagged enum's variants, and the
+    /// type refuses undeclared fields as the other views do.
+    fn schema() -> RefOr<Schema> {
+        let form = |by: &str, description: &str| {
+            ObjectBuilder::new()
+                .schema_type(Type::Object)
+                .property(
+                    "by",
+                    ObjectBuilder::new()
+                        .schema_type(Type::String)
+                        .enum_values(Some([by]))
+                        .build(),
+                )
+                .required("by")
+                .additional_properties(Some(AdditionalProperties::FreeForm(false)))
+                .description(Some(description))
+        };
+        let string = |description: &str| {
+            ObjectBuilder::new()
+                .schema_type(Type::String)
+                .description(Some(description))
+                .build()
+        };
+        OneOfBuilder::new()
+            .item(
+                form("remote", "The `origin` remote URL.")
+                    .property("url", string("The URL."))
+                    .required("url")
+                    .build(),
+            )
+            .item(
+                form("path", "A path on one machine.")
+                    .property("machine", schema::machine())
+                    .required("machine")
+                    .property("path", string("The absolute path."))
+                    .required("path")
+                    .build(),
+            )
+            .description(Some(
+                "How a repository maps to a project: by its `origin` remote, or by a checkout's \
+                 path on one machine. `by` says which; the other fields follow it.",
+            ))
+            .into()
+    }
+}
+
+impl ToSchema for RepoView {}
 
 impl From<RepoView> for RepoMatch {
     fn from(r: RepoView) -> Self {

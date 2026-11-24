@@ -297,3 +297,112 @@ fn a_project_view_keeps_the_projects_name() {
     assert_eq!(json["name"], "UWB positioning");
     assert_eq!(serde_json::from_value::<ProjectView>(json).unwrap(), view);
 }
+
+/// The schema of `name`, with its `oneOf` arms.
+fn arms(name: &str) -> Vec<serde_json::Value> {
+    let doc = serde_json::to_value(openapi()).unwrap();
+    doc["components"]["schemas"][name]["oneOf"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{name} isn't a oneOf"))
+        .clone()
+}
+
+#[test]
+fn a_repo_view_refuses_fields_it_doesnt_declare() {
+    let valid = [
+        serde_json::json!({"by": "remote", "url": "git@github.com:o/r.git"}),
+        serde_json::json!({"by": "path", "machine": "mac", "path": "/work/r"}),
+    ];
+    for json in valid {
+        let view: RepoView = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&view).unwrap(), json);
+        let mut extra = json;
+        extra["extra"] = serde_json::json!(1);
+        assert!(serde_json::from_value::<RepoView>(extra.clone()).is_err());
+    }
+    // A remote with a path's field, and a path with a remote's, are refused too.
+    let mixed = serde_json::json!({"by": "remote", "url": "u", "path": "/p"});
+    assert!(serde_json::from_value::<RepoView>(mixed).is_err());
+    // The schema says the same: every arm is closed, and requires what it declares.
+    let arms = arms("RepoView");
+    assert_eq!(arms.len(), 2);
+    for arm in arms {
+        assert_eq!(arm["additionalProperties"], false, "{arm}");
+        let declared: BTreeSet<_> = arm["properties"].as_object().unwrap().keys().collect();
+        let required: BTreeSet<_> = arm["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(declared.len(), required.len(), "{arm}");
+        assert!(declared.iter().all(|d| required.contains(*d)), "{arm}");
+    }
+}
+
+#[test]
+fn an_actor_view_is_an_agent_or_the_system_and_nothing_else() {
+    let agent = ActorView::Agent("mac:w1".parse().unwrap());
+    let system = ActorView::System(muster_core::SystemActor::Reaper);
+    assert_eq!(
+        serde_json::to_value(&agent).unwrap(),
+        serde_json::json!({"agent": "mac:w1"})
+    );
+    assert_eq!(
+        serde_json::to_value(&system).unwrap(),
+        serde_json::json!({"system": "reaper"})
+    );
+    for view in [agent, system] {
+        let back: ActorView = serde_json::from_value(serde_json::to_value(&view).unwrap()).unwrap();
+        assert_eq!(back, view);
+    }
+    // Neither, both, and an extra field are all refused: the type can't hold them.
+    for bad in [
+        serde_json::json!({}),
+        serde_json::json!({"agent": "mac:w1", "system": "reaper"}),
+        serde_json::json!({"agent": "mac:w1", "extra": 1}),
+        serde_json::json!({"system": "reaper", "extra": 1}),
+        serde_json::json!({"system": "nobody"}),
+    ] {
+        assert!(
+            serde_json::from_value::<ActorView>(bad.clone()).is_err(),
+            "{bad}"
+        );
+    }
+    // The schema: exactly two forms, each requiring its one field and no other.
+    let arms = arms("ActorView");
+    let forms: Vec<_> = arms
+        .iter()
+        .map(|arm| {
+            assert_eq!(arm["additionalProperties"], false, "{arm}");
+            assert_eq!(arm["properties"].as_object().unwrap().len(), 1, "{arm}");
+            arm["required"].clone()
+        })
+        .collect();
+    assert_eq!(
+        forms,
+        [serde_json::json!(["agent"]), serde_json::json!(["system"])]
+    );
+}
+
+#[test]
+fn a_history_entry_shows_who_made_it() {
+    let entry = |actor| muster_core::HistoryEntry {
+        id: "ev1".parse().unwrap(),
+        task: None,
+        actor,
+        verb: muster_core::EventVerb::Created,
+        before: None,
+        after: None,
+        at: "2026-11-24T00:00:00Z".parse().unwrap(),
+    };
+    let by_agent = HistoryView::from(&entry(muster_core::Actor::Agent("mac:w1".parse().unwrap())));
+    let by_reaper = HistoryView::from(&entry(muster_core::Actor::System(
+        muster_core::SystemActor::Reaper,
+    )));
+    assert_eq!(by_agent.actor, ActorView::Agent("mac:w1".parse().unwrap()));
+    assert_eq!(
+        by_reaper.actor,
+        ActorView::System(muster_core::SystemActor::Reaper)
+    );
+}
