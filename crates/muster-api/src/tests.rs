@@ -409,3 +409,67 @@ fn a_history_entry_shows_who_made_it() {
         ActorView::System(muster_core::SystemActor::Reaper)
     );
 }
+
+/// The `oneOf` arm of `name` whose fields are exactly `json`'s, with every constant
+/// (`by`'s one value) equal to `json`'s: the hand-written schema and serde agree on it.
+fn the_arm_for(name: &str, json: &serde_json::Value) -> usize {
+    let keys: BTreeSet<_> = json.as_object().unwrap().keys().cloned().collect();
+    let fits: Vec<_> = arms(name)
+        .iter()
+        .enumerate()
+        .filter(|(_, arm)| {
+            let props = arm["properties"].as_object().unwrap();
+            props.keys().cloned().collect::<BTreeSet<_>>() == keys
+                && props.iter().all(|(k, p)| match p["enum"].as_array() {
+                    Some(values) => values.contains(&json[k]),
+                    None => true,
+                })
+        })
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(fits.len(), 1, "{name}: {json} fits arms {fits:?}");
+    fits[0]
+}
+
+#[test]
+fn the_hand_written_schemas_name_exactly_the_fields_serde_writes() {
+    // Every form of each type, as serde writes it, fits one arm of its schema, and each
+    // arm is some form's: a field renamed in the type, or a form added, fails here.
+    let repos = [
+        RepoView::Remote {
+            url: "git@github.com:o/r.git".into(),
+        },
+        RepoView::Path {
+            machine: "mac".parse().unwrap(),
+            path: "/work/r".into(),
+        },
+    ];
+    let fitted: BTreeSet<_> = repos
+        .iter()
+        .map(|r| the_arm_for("RepoView", &serde_json::to_value(r).unwrap()))
+        .collect();
+    assert_eq!(fitted.len(), arms("RepoView").len());
+    let actors = [
+        ActorView::Agent("mac:w1".parse().unwrap()),
+        ActorView::System(muster_core::SystemActor::Reaper),
+    ];
+    let fitted: BTreeSet<_> = actors
+        .iter()
+        .map(|a| the_arm_for("ActorView", &serde_json::to_value(a).unwrap()))
+        .collect();
+    assert_eq!(fitted.len(), arms("ActorView").len());
+    // `system`'s values are `SystemActor`'s, all of them.
+    let system = &arms("ActorView")[1]["properties"]["system"]["enum"];
+    for s in [
+        muster_core::SystemActor::Reaper,
+        muster_core::SystemActor::Admin,
+    ] {
+        assert!(
+            system
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::to_value(s).unwrap()),
+            "{system}"
+        );
+    }
+}
