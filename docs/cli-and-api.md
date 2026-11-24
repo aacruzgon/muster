@@ -16,7 +16,7 @@ The CLI (`muster`) is a thin client of one versioned HTTP API (`/v1`) served by 
 | `muster link A blocks\|parent_of\|relates_to\|duplicates B` / `unlink` (same arguments) | Add or remove an edge; refused if it would make a cycle or join a task to itself | yes |
 | `muster claim [ID] [--lease 15m]` | Claim the task, or the top ready task when no id is given; prints the claim token | yes |
 | `muster renew ID [--token T] [--lease 15m]` | Extend the lease, or revive an expired claim | yes |
-| `muster release ID [--token T] [--note -]` | Give the task back to ready | yes |
+| `muster release ID [--token T] [--note - [--note-kind K]]` | Give the task back to ready, with a note if given: `progress` unless `--note-kind` says `finding`, `question` or `report` (`rex-agent close` leaves the worker's last report as a `report`); `--note-kind` needs `--note` | yes |
 | `muster close ID [--token T \| --force] [--outcome done] [--report -]` | Close with an outcome and the report; `--force` closes with any outcome, `done` included, whether another agent holds the task or nobody does | yes |
 | `muster block ID [--token T \| --force] --on person\|task\|external --reason TEXT` | Set blocked; a claim on the task ends; `--force` blocks a task another agent holds | yes |
 | `muster unblock ID` | Back to open | yes |
