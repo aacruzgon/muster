@@ -625,6 +625,59 @@ fn a_stored_remote_that_isnt_one_is_reported_naming_it() {
     });
 }
 
+/// A name the schema takes and `ProjectName` refuses fails the reads that return that
+/// project, naming it, and no lookup or mapping of another.
+#[test]
+fn a_stored_name_that_isnt_one_fails_only_the_calls_that_return_its_project() {
+    run(|| async {
+        let Some((server, store)) = setup().await else {
+            return;
+        };
+        create_project(&store, "bad", "bad").await;
+        create_project(&store, "uwb", "uwb").await;
+        map(&store, "bad", remote("github.com/org/bad"))
+            .await
+            .unwrap();
+        server
+            .sql("UPDATE project:bad SET name = '   ';")
+            .await
+            .unwrap();
+        for read in [
+            store.project(&key("bad")).await.map(drop),
+            store.projects().await.map(drop),
+            store
+                .project_for_repo(&remote("github.com/org/bad"))
+                .await
+                .map(drop),
+        ] {
+            let e = read.unwrap_err();
+            let StoreError::Unavailable(source) = &e else {
+                panic!("{e:?}");
+            };
+            assert_eq!(
+                source.to_string(),
+                "project bad stores a name no project can have"
+            );
+        }
+        map(&store, "uwb", remote("github.com/org/repo"))
+            .await
+            .unwrap();
+        assert_eq!(
+            lookup(&store, remote("github.com/org/repo"))
+                .await
+                .as_deref(),
+            Some("uwb")
+        );
+        let e = map(&store, "uwb", remote("github.com/org/bad"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&e, StoreError::RepoMapped(k) if *k == key("bad")),
+            "{e:?}"
+        );
+    });
+}
+
 // ---------------------------------------------------------------------------------------------
 // Subscriptions
 // ---------------------------------------------------------------------------------------------

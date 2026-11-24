@@ -23,8 +23,8 @@
 
 use jiff::Timestamp;
 use muster_core::{
-    Agent, AgentId, Machine, Project, ProjectKey, ProjectName, RemoteError, RepoMatch, RepoRemote,
-    Subscription, TaskNumber,
+    Agent, AgentId, Machine, Project, ProjectKey, ProjectName, ProjectNameError, RemoteError,
+    RepoMatch, RepoRemote, Subscription, TaskNumber,
 };
 use serde::{Deserialize, Serialize};
 use surrealdb::types::{Array, Datetime, RecordId, Value};
@@ -80,6 +80,16 @@ pub(crate) enum BadMeta {
     /// A project record whose id isn't a project key.
     #[error("a project record id that isn't a project key: {0:?}")]
     Key(String),
+    /// A stored name that `ProjectName` refuses, such as one of only spaces, which the schema
+    /// takes.
+    #[error("project {project} stores a name no project can have")]
+    Name {
+        /// The project that stores it.
+        project: ProjectKey,
+        /// Why it was refused.
+        #[source]
+        source: ProjectNameError,
+    },
     /// A stored remote that `RepoRemote` refuses.
     #[error("project {project} stores a remote that isn't a remote url: {url:?}")]
     Remote {
@@ -153,11 +163,12 @@ pub(crate) async fn known_project(tx: &Tx, key: &ProjectKey) -> Result<(), Fail>
 // Projects
 // ---------------------------------------------------------------------------------------------
 
-/// A project record as stored.
+/// A project record as stored. Its name is checked only when the project is returned, so a bad
+/// one in another project doesn't stop a lookup or a mapping.
 #[derive(Debug, Deserialize)]
 struct ProjectRow {
     key: String,
-    name: ProjectName,
+    name: String,
     repos: Vec<serde_json::Value>,
     next_number: TaskNumber,
     created_at: Timestamp,
@@ -212,9 +223,13 @@ impl ProjectRow {
             .iter()
             .map(|entry| stored_repo(&key, entry))
             .collect::<Result<_, _>>()?;
+        let name = ProjectName::new(self.name).map_err(|source| BadMeta::Name {
+            project: key.clone(),
+            source,
+        })?;
         Ok(Project {
             key,
-            name: self.name,
+            name,
             repos,
             next_number: self.next_number,
             created_at: self.created_at,
