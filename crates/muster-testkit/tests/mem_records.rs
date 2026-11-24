@@ -345,3 +345,31 @@ async fn a_planted_record_that_is_sound_replaces_the_task() {
         Err(StoreError::NotFound(Missing::Task(_)))
     ));
 }
+
+/// `plant_record` plants only what the SurrealDB schema would store: a record with no status,
+/// a status that isn't one, or a `rev` that isn't a revision is refused, since the schema
+/// refuses or fills those fields, so no test can pass on `MemStore` with a record SurrealDB
+/// could never hold.
+#[tokio::test]
+async fn a_planted_record_the_schema_would_refuse_is_refused() {
+    let fx = Fx::new().await;
+    let t = fx.create("planted", Priority::DEFAULT).await;
+    let sound = serde_json::to_value(&t).unwrap();
+    let changes: [(&str, Value); 4] = [
+        ("status", json!("bogus")),
+        ("status", Value::Null),
+        ("rev", json!("one")),
+        ("rev", json!(-1)),
+    ];
+    for (field, value) in changes {
+        let mut record = sound.clone();
+        record[field] = value.clone();
+        let e = fx.store.plant_record(record).unwrap_err();
+        assert!(
+            matches!(e, StoreError::Unavailable(_)),
+            "{field} = {value}: {e:?}"
+        );
+    }
+    // Nothing was planted: the task reads as it was.
+    assert_eq!(fx.store.task(&t.id).await.unwrap(), t);
+}

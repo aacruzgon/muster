@@ -120,6 +120,8 @@ enum Internal {
     BadRecord(#[source] serde_json::Error),
     #[error("a planted record names no task id")]
     PlantedId,
+    #[error("a planted record's {0} is one the schema would refuse")]
+    PlantedField(&'static str),
 }
 
 impl From<Internal> for StoreError {
@@ -296,13 +298,11 @@ impl State {
             .collect()
     }
 
-    /// A task's status as stored: a planted record's own, or `open` when its status doesn't
-    /// decode, so it blocks its dependants as the record a bug left would.
+    /// A task's status as stored, a planted record's included: `plant_record` refuses a
+    /// status the schema wouldn't store, so it always decodes.
     fn status_of(&self, id: &TaskId) -> Option<Status> {
         match self.planted.get(id) {
-            Some(record) => {
-                Some(serde_json::from_value(record["status"].clone()).unwrap_or(Status::Open))
-            }
+            Some(record) => serde_json::from_value(record["status"].clone()).ok(),
             None => self.tasks.get(id).map(Task::status),
         }
     }
@@ -468,13 +468,17 @@ impl MemStore {
     /// SurrealDB store reads it (the trait's "Records that break a rule"): `task`, `tasks`,
     /// `show` and any write that reads it fail, with [`StoreError::Unavailable`] for a
     /// record that doesn't decode and [`StoreError::Invariant`] for one that breaks an
-    /// invariant; `ready` skips it; it blocks its dependants by its stored status (`open`
-    /// if that doesn't decode); and a write that only bumps its `rev` bumps it where it
-    /// lies.
+    /// invariant; `ready` skips it; it blocks its dependants by its stored status; and a
+    /// write that only bumps its `rev` bumps it where it lies.
+    ///
+    /// Only what the SurrealDB schema would store can be planted: `status` must be a status
+    /// and `rev` a revision, since the schema's types refuse anything else there (and fill an
+    /// absent status with `open`), so a test can't pass here on a record SurrealDB could
+    /// never hold.
     ///
     /// # Errors
     /// [`StoreError::NotFound`] when the task doesn't exist, [`StoreError::Unavailable`]
-    /// when the record has no task id.
+    /// when the record has no task id, or a `status` or `rev` the schema would refuse.
     pub fn plant_record(&self, record: Value) -> StoreResult<()> {
         let id: TaskId = record["id"]
             .as_str()
@@ -483,6 +487,12 @@ impl MemStore {
         let mut st = self.lock();
         if !st.tasks.contains_key(&id) {
             return Err(not_found_task(&id));
+        }
+        if serde_json::from_value::<Status>(record["status"].clone()).is_err() {
+            return Err(Internal::PlantedField("status").into());
+        }
+        if serde_json::from_value::<Revision>(record["rev"].clone()).is_err() {
+            return Err(Internal::PlantedField("rev").into());
         }
         match serde_json::from_value::<TaskRecord>(record.clone()).map(Task::try_from) {
             Ok(Ok(task)) => {
@@ -651,8 +661,10 @@ impl<'a> Tx<'a> {
         // A planted record is bumped where it lies, unread, as `rev += 1` would bump it.
         if let Some(record) = self.st.planted.get_mut(id) {
             if self.bumped.insert(id.clone()) {
-                let rev = record["rev"].as_u64().unwrap_or(0).saturating_add(1);
-                record["rev"] = rev.into();
+                let rev: Revision =
+                    serde_json::from_value(record["rev"].clone()).map_err(Internal::BadRecord)?;
+                let next = rev.next().ok_or(Internal::Exhausted("revisions"))?;
+                record["rev"] = next.get().into();
             }
             self.wrote_task = true;
             return Ok(());
