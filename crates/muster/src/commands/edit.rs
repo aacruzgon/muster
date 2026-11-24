@@ -42,6 +42,11 @@ fn label_changes(labels: &[String]) -> Result<(BTreeSet<String>, BTreeSet<String
 
 pub(super) fn execute(ctx: &Context, args: &EditArgs, host: &mut Host<'_>) -> Result<(), CliError> {
     let (add_labels, remove_labels) = label_changes(&args.label)?;
+    let priority = args
+        .priority
+        .map(Priority::try_from)
+        .transpose()
+        .map_err(CommandError::Priority)?;
     if args.title.is_none()
         && args.body.is_none()
         && args.priority.is_none()
@@ -57,8 +62,7 @@ pub(super) fn execute(ctx: &Context, args: &EditArgs, host: &mut Host<'_>) -> Re
             .transpose()
             .map_err(CommandError::Title)?,
         body: host.text(args.body.as_deref())?,
-        // `-p` is range-checked by clap, so this holds.
-        priority: args.priority.and_then(|p| Priority::try_from(p).ok()),
+        priority,
         add_labels,
         remove_labels,
         force: args.force,
@@ -183,6 +187,27 @@ mod tests {
             ExitCode::BadInput
         );
         assert_eq!(rig.store.request_count(), before);
+    }
+
+    #[test]
+    fn a_priority_out_of_range_is_bad_input_never_an_edit_of_nothing() {
+        // clap refuses `-p 9`; behind it, the command refuses it rather than send an
+        // edit that changes nothing.
+        let rig = rig();
+        let args = crate::cli::EditArgs {
+            id: "uwb-1".parse().unwrap(),
+            title: None,
+            body: None,
+            priority: Some(9),
+            label: Vec::new(),
+            force: false,
+        };
+        let before = rig.task(&"uwb-1".parse().unwrap()).updated_at;
+        let e = rig.execute_with(&Env::default(), |ctx, host| {
+            super::execute(ctx, &args, host)
+        });
+        assert_eq!(e.unwrap_err().exit_code(), ExitCode::BadInput);
+        assert_eq!(rig.task(&"uwb-1".parse().unwrap()).updated_at, before);
     }
 
     #[test]

@@ -41,6 +41,10 @@ pub enum CommandError {
     /// A title the API would refuse.
     #[error("the title is refused")]
     Title(#[source] TitleError),
+    /// A priority outside 0 to 4. clap's range check stops it first; this is the
+    /// guard behind it, so a priority is never replaced by another.
+    #[error("the priority is refused")]
+    Priority(#[source] muster_core::PriorityOutOfRange),
     /// A project name the API would refuse.
     #[error("the project name is refused")]
     ProjectName(#[source] muster_core::ProjectNameError),

@@ -25,14 +25,14 @@ pub(super) fn execute(
     host: &mut Host<'_>,
 ) -> Result<(), CliError> {
     let title = Title::new(args.title.as_str()).map_err(CommandError::Title)?;
+    let priority = Priority::try_from(args.priority).map_err(CommandError::Priority)?;
     let body = host.text(args.body.as_deref())?.unwrap_or_default();
     let body = CreateTaskBody {
         project: shared::project(ctx, host)?,
         title,
         body,
         kind: kind(args.kind),
-        // `-p` is range-checked by clap, so this holds.
-        priority: Priority::try_from(args.priority).unwrap_or_default(),
+        priority,
         labels: args.label.iter().cloned().collect(),
         acceptance: args.acceptance.clone(),
         files: args.file.clone(),
@@ -117,6 +117,31 @@ mod tests {
             .json::<muster_api::TaskDetail>()
             .links;
         assert_eq!(links.len(), 2, "{links:?}");
+    }
+
+    #[test]
+    fn a_priority_out_of_range_is_bad_input_never_another_priority() {
+        // clap refuses `-p 9`; behind it, the command refuses it too.
+        let rig = rig();
+        let args = crate::cli::CreateArgs {
+            title: "t".to_owned(),
+            body: None,
+            kind: crate::cli::KindArg::Task,
+            priority: 9,
+            label: Vec::new(),
+            acceptance: Vec::new(),
+            file: Vec::new(),
+            blocks: Vec::new(),
+            parent: None,
+        };
+        let env = Env {
+            project: Some("uwb".to_owned()),
+            ..Env::default()
+        };
+        let e = rig.execute_with(&env, |ctx, host| super::execute(ctx, &args, host));
+        assert_eq!(e.unwrap_err().exit_code(), ExitCode::BadInput);
+        let listed: muster_api::TaskList = rig.run(&["--json", "list"]).json();
+        assert_eq!(listed.tasks.len(), 0);
     }
 
     #[test]

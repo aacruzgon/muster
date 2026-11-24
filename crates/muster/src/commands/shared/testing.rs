@@ -288,6 +288,41 @@ impl Rig {
         }
     }
 
+    /// Runs `command` as a command's `execute`, with arguments the command line would
+    /// have refused, in `env` and with no standard input.
+    ///
+    /// # Errors
+    /// What `command` fails with.
+    ///
+    /// # Panics
+    /// When the settings can't be loaded.
+    pub fn execute_with(
+        &self,
+        env: &Env,
+        command: impl FnOnce(&Context, &mut Host<'_>) -> Result<(), CliError>,
+    ) -> Result<(), CliError> {
+        self.advance(SignedDuration::from_millis(10));
+        let environment = Environment {
+            home: Some(self.home.path().to_owned()),
+            xdg_config_home: Some(self.home.path().to_owned()),
+            project: env.project.clone(),
+            claim: EnvClaim::new(env.task.clone(), env.token.clone()),
+        };
+        let cli = Cli::parse_with_claim(["muster", "status"], &environment.claim).unwrap();
+        let ctx = Context::load(&cli.globals, &environment).unwrap();
+        let (work, cache) = (self.work(), self.cache());
+        let (mut input, mut output) = (&b""[..], Vec::new());
+        command(
+            &ctx,
+            &mut Host {
+                stdin: &mut input,
+                stdout: &mut output,
+                dir: &work,
+                cache: Some(&cache),
+            },
+        )
+    }
+
     /// A `Context` for the default agent, for tests that call a command's `execute`
     /// without the command line.
     ///
