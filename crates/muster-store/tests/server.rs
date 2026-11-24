@@ -199,3 +199,88 @@ fn the_next_request_of_a_migration_waits_for_the_rewrite() {
         assert_eq!(n, Some(30000));
     });
 }
+
+/// A migration that fails part-way, on the real server as `muster_admin`: its first request
+/// lands, its second fails, it isn't recorded, and the fixed binary's run resumes and
+/// records it.
+#[test]
+#[ignore = "needs SurrealDB 4.0.1 (MUSTER_SURREAL or ~/.local/opt/surreal-4.0.1/surreal)"]
+fn a_migration_that_fails_part_way_resumes_on_the_server() {
+    use muster_store::migrate::MigrateOptions;
+    use muster_store::schema::Migration;
+
+    const FIRST: &str = "DEFINE TABLE IF NOT EXISTS extra SCHEMAFULL;\n\
+                         DEFINE FIELD IF NOT EXISTS n ON extra TYPE int;\n\
+                         -- muster: next request\n";
+    const BROKEN: Migration = Migration::new(
+        SchemaVersion(2),
+        "0002_extra",
+        concat!(
+            "DEFINE TABLE IF NOT EXISTS extra SCHEMAFULL;\n",
+            "DEFINE FIELD IF NOT EXISTS n ON extra TYPE int;\n",
+            "-- muster: next request\n",
+            "DEFINE INDEX IF NOT EXISTS extra_n ON extra FIELDS n; THROW 'broken';\n"
+        ),
+    );
+    const FIXED: Migration = Migration::new(
+        SchemaVersion(2),
+        "0002_extra",
+        concat!(
+            "DEFINE TABLE IF NOT EXISTS extra SCHEMAFULL;\n",
+            "DEFINE FIELD IF NOT EXISTS n ON extra TYPE int;\n",
+            "-- muster: next request\n",
+            "DEFINE INDEX IF NOT EXISTS extra_n ON extra FIELDS n;\n"
+        ),
+    );
+    assert!(BROKEN.text().starts_with(FIRST));
+    run(|| async {
+        let server = Server::start();
+        users(&server).await;
+        let admin = Connection::open(&as_user(&server, "muster_admin", "admin-pass"))
+            .await
+            .unwrap();
+        let options = MigrateOptions::default();
+        let e = migrate::migrate_with(&admin, &[MIGRATIONS[0], BROKEN], options)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                e,
+                MigrateError::Statement {
+                    version: SchemaVersion(2),
+                    request: 1,
+                    ..
+                }
+            ),
+            "{e:?}"
+        );
+        // 0001 is recorded and 0002 isn't, though its first request and the DEFINE INDEX
+        // before the THROW landed: a request outside a transaction keeps what succeeded.
+        let recorded: Vec<_> = migrate::applied(&admin)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|m| m.version)
+            .collect();
+        assert_eq!(recorded, [SchemaVersion(1)]);
+        let root = server.root(NS, DB).await;
+        let mut res = root.query("INFO FOR TABLE extra").await.unwrap();
+        let info: surrealdb::types::Value = res.take(0).unwrap();
+        let info = info.into_json_value();
+        assert!(info["fields"]["n"].is_string(), "{info}");
+
+        // The fixed binary resumes: everything runs again, IF NOT EXISTS, and is recorded.
+        let report = migrate::migrate_with(&admin, &[MIGRATIONS[0], FIXED], options)
+            .await
+            .unwrap();
+        assert_eq!(report.before, Some(SchemaVersion(1)));
+        assert_eq!(report.applied, [SchemaVersion(2)]);
+        let names: Vec<_> = migrate::applied(&admin)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|m| m.name)
+            .collect();
+        assert_eq!(names, ["0001_init", "0002_extra"]);
+    });
+}

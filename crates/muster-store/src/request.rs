@@ -285,6 +285,57 @@ mod tests {
         assert_eq!(replays(&store).await, 1);
     }
 
+    /// The same race with bodies that write different records, so the only record both
+    /// transactions write is `request:[agent, key]`: the conflict, and so the replay, come from
+    /// that record alone (P0.5, 4.6).
+    #[test]
+    fn concurrent_requests_conflict_on_the_request_record_alone() {
+        run(|| async {
+            let store = mem_store().await;
+            let c = ctx("mac:w1", "key-own", 9, Timestamp::now());
+            let barrier = Barrier::new(2);
+            let bodies = AtomicU32::new(0);
+            let (c, barrier, bodies, store) = (&c, &barrier, &bodies, &store);
+            let racer = |own: &'static str| async move {
+                let first = AtomicU32::new(0);
+                let first = &first;
+                store
+                    .write_once(c, &respond, |tx| async move {
+                        bodies.fetch_add(1, Ordering::SeqCst);
+                        if first.fetch_add(1, Ordering::SeqCst) == 0 {
+                            tokio::time::timeout(Duration::from_secs(10), barrier.wait())
+                                .await
+                                .expect("both racers reached their write");
+                        }
+                        let result = async {
+                            tx.run(Stmt::new(own)).await?;
+                            Ok(1)
+                        }
+                        .await;
+                        (tx, result)
+                    })
+                    .await
+                    .unwrap()
+            };
+            let (a, b) = tokio::join!(
+                racer("UPSERT counter:a SET n += 1"),
+                racer("UPSERT counter:b SET n += 1")
+            );
+            assert_eq!(bodies.load(Ordering::SeqCst), 2);
+            let mut outcomes = [a, b];
+            outcomes.sort_by_key(|w| matches!(w, Written::Replayed(_)));
+            assert_eq!(outcomes[0], Written::Fresh(1));
+            assert_eq!(outcomes[1], Written::Replayed(respond(&1)));
+            // Exactly one body's write committed.
+            let mut res = raw(store)
+                .run(Stmt::new("SELECT VALUE n FROM counter"))
+                .await
+                .unwrap();
+            let committed: Vec<i64> = res.take(0).unwrap();
+            assert_eq!(committed, [1]);
+        });
+    }
+
     #[test]
     fn concurrent_requests_with_one_key_write_once_on_mem() {
         run(|| async { concurrent_requests_with_one_key_write_once(mem_store().await).await });

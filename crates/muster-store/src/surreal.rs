@@ -1423,7 +1423,10 @@ pub(crate) mod tests {
             let server = Server::start();
             let store = server_store(&server, "1h", SessionPolicy::default()).await;
             conflict_is_retried_whole(store.clone()).await;
-            a_conflict_that_outlasts_the_retries_is_busy(store).await;
+            a_conflict_that_outlasts_the_retries_is_busy(store.clone()).await;
+            // Retried as conflicts, on the same session: never taken for an expiry, whose
+            // path would open a new one.
+            assert_eq!(store.generation(), 1);
         });
     }
 
@@ -1766,6 +1769,35 @@ pub(crate) mod tests {
             assert!(store.generation() >= 3, "generation {}", store.generation());
             assert_eq!(counter_c(&store).await, 5);
             assert_eq!(store.clock().generation, store.generation());
+        });
+    }
+
+    /// The replacement is made before the token expires, not when a transaction finds it
+    /// expired: with a 6-second token and the store told to renew 5 seconds early, a write
+    /// 1.5 s after the sign-in, while the old token is still good for over 3 s (its `exp` is
+    /// whole seconds), already runs on a new session. Without the early replacement only the
+    /// expired-token path would ever replace it, and only after 6 s.
+    #[test]
+    #[ignore = "needs SurrealDB 4.0.1 (MUSTER_SURREAL or ~/.local/opt/surreal-4.0.1/surreal)"]
+    fn a_session_is_replaced_while_its_token_is_still_good() {
+        run(|| async {
+            let server = Server::start();
+            let policy = SessionPolicy {
+                token_lifetime: Duration::from_secs(6),
+                renew_before: Duration::from_secs(5),
+            };
+            let store = server_store(&server, "6s", policy).await;
+            set_counter(&store, 0).await;
+            let attempts = AtomicU32::new(0);
+            increment(&store, &attempts, |_| false).await.unwrap();
+            assert_eq!(store.generation(), 1);
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            increment(&store, &attempts, |_| false).await.unwrap();
+            assert_eq!(store.generation(), 2, "replaced before the token expired");
+            // The new session read the clock guard too.
+            assert_eq!(store.clock().generation, 2);
+            assert_eq!(attempts.load(Ordering::SeqCst), 2, "no attempt failed");
+            assert_eq!(counter_c(&store).await, 2);
         });
     }
 
