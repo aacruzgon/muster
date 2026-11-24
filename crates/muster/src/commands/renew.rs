@@ -142,11 +142,8 @@ mod tests {
         let (rig, _) = rig();
         let wrong = "b".repeat(64);
         let out = rig.run(&["--agent", "w-1", "renew", "uwb-1", "--token", &wrong]);
-        assert!(
-            matches!(out.code(), ExitCode::LeaseLost | ExitCode::AlreadyClaimed),
-            "{:?}",
-            out.code()
-        );
+        // Not the claim's token: judged as one that lost the claim (`check_holder`).
+        assert_eq!(out.code(), ExitCode::LeaseLost, "{:?}", out.result);
         assert_eq!(
             rig.run(&["renew", "uwb-9", "--token", &wrong]).code(),
             ExitCode::NotFound
@@ -164,8 +161,8 @@ mod tests {
             },
             lease: None,
         };
-        let rig = Rig::new();
-        let before = rig.store.request_count();
+        let rig = Rig::behind_proxy();
+        let before = rig.proxy().bytes_from_client();
         let mut stdin = &b""[..];
         let mut stdout = Vec::new();
         let dir = rig.work();
@@ -178,6 +175,6 @@ mod tests {
         let ctx = rig.context();
         let e = super::execute(&ctx, &args, &mut host).unwrap_err();
         assert_eq!(e.exit_code(), ExitCode::BadInput);
-        assert_eq!(rig.store.request_count(), before);
+        assert_eq!(rig.proxy().bytes_from_client(), before, "nothing was sent");
     }
 }

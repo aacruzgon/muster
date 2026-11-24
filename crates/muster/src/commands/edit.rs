@@ -164,8 +164,10 @@ mod tests {
 
     #[test]
     fn nothing_to_change_and_unsigned_labels_are_bad_input_before_anything_is_sent() {
-        let rig = rig();
-        let before = rig.store.request_count();
+        let rig = Rig::behind_proxy();
+        rig.add_project("uwb");
+        rig.create("uwb", "t");
+        let before = rig.proxy().bytes_from_client();
         assert_eq!(rig.run(&["edit", "uwb-1"]).code(), ExitCode::BadInput);
         assert_eq!(
             rig.run(&["edit", "uwb-1", "--force"]).code(),
@@ -186,7 +188,7 @@ mod tests {
             rig.run(&["edit", "uwb-1", "--title", " "]).code(),
             ExitCode::BadInput
         );
-        assert_eq!(rig.store.request_count(), before);
+        assert_eq!(rig.proxy().bytes_from_client(), before, "nothing was sent");
     }
 
     #[test]

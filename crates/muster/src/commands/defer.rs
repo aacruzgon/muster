@@ -105,6 +105,7 @@ mod tests {
             cases: 256,
             rng_algorithm: RngAlgorithm::ChaCha,
             rng_seed: RngSeed::Fixed(0x00C2),
+            failure_persistence: None,
             ..ProptestConfig::default()
         })]
         #[test]
@@ -138,15 +139,15 @@ mod tests {
 
     #[test]
     fn a_date_that_isnt_one_is_bad_input_and_a_missing_task_exit_2() {
-        let rig = Rig::new();
+        let rig = Rig::behind_proxy();
         rig.add_project("uwb");
         rig.create("uwb", "first");
-        let before = rig.store.request_count();
+        let before = rig.proxy().bytes_from_client();
         assert_eq!(
             rig.run(&["defer", "uwb-1", "--until", "soon"]).code(),
             ExitCode::BadInput
         );
-        assert_eq!(rig.store.request_count(), before);
+        assert_eq!(rig.proxy().bytes_from_client(), before, "nothing was sent");
         assert_eq!(
             rig.run(&["defer", "uwb-9", "--clear"]).code(),
             ExitCode::NotFound
