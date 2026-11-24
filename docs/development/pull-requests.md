@@ -8,9 +8,9 @@ A repository ruleset on `main` (named `main`, with no bypass list), so it holds 
 
 - **No direct pushes.** Changes arrive by pull request only; no force pushes, no deletion.
 - **Signed commits.** Every commit on `main` carries a verified signature. Squash merges are made and signed by GitHub, so a branch's own commits needn't be signed to merge. They are signed anyway: git signs with each machine's SSH key (`commit.gpgsign`).
-- **Required checks:** `check`, `deny` and `links` from [CI](#ci), and `audit`, a commit status the auditor sets ([below](#the-audit-status)). The three CI checks must come from GitHub Actions, so a status posted through the API can't stand in for them.
+- **Required checks:** `check`, `deny` and `links` from [CI](#ci), and `audit`, a commit status the auditor sets ([below](#the-audit-status)). The three CI checks must come from GitHub Actions (integration id 15368), so a status posted through the API can't stand in for them. `audit` accepts a status from any source.
 - **Squash merges only, linear history.** The pull request's title becomes the commit subject on `main`, so it follows [house style rule 20](rust-style.md#commits): `feat(store): ...`, `docs(lifecycle): ...`. The branch's commits, by concern, become the commit body. The branch is deleted after the merge.
-- **Branches needn't be up to date with `main` to merge.** Lanes own separate files ([roadmap](../roadmap.md#how-parallel-work-is-organised)), so most branches never conflict, and requiring a rebase before every merge would reset the `audit` status each time. CI runs again on `main` after every merge; a red `main` is fixed before anything else merges.
+- **Branches needn't be up to date with `main` to merge** (`strict` is off). Lanes own separate files ([roadmap](../roadmap.md#how-parallel-work-is-organised)), so most branches never conflict, and requiring a rebase before every merge would reset the `audit` status each time. CI runs again on `main` after every merge; a red `main` is fixed before anything else merges.
 
 A GitHub merge queue would test each merge against the latest `main`, but merge queues are only offered to organisation repositories.
 
@@ -38,6 +38,8 @@ Add `contract` to a change to a shared contract (core types, the `Store` trait, 
 | `links` | every relative link and anchor in the Markdown, offline (lychee) | yes |
 
 Nothing runs on macOS yet: GitHub-hosted runners don't start this account's jobs, and the Mac has no runner. The CLI's Mac build is checked by building it there (`cargo test` before a push).
+
+A pull request's CI runs the `ci.yml` of the pull request's own branch, so a branch that changes `ci.yml` can make its own checks pass, and can ask for a token with more `permissions:` than `contents: read` (GitHub caps only forks' tokens). An auditor reads every change to `.github/` and `deploy/ci-runner/` as a change to what the checks prove, and fails the audit if it weakens them.
 
 Actions are pinned to commit hashes, and Dependabot proposes updates to them and to the Cargo dependencies monthly; those pull requests are audited like any other. Later phases add jobs here: the OpenAPI drift and `oasdiff` checks (roadmap D4), and the concurrency suite against SurrealDB ([testing](../testing.md)).
 
@@ -73,6 +75,15 @@ gh api repos/aacruzgon/muster/statuses/"$(gh pr view <n> --json headRefOid -q .h
 
 A status belongs to one commit, so any later push to the branch leaves the new head without one: the pull request can't merge until that head is audited too. Only auditors set this status, and only on a head they audited.
 
+Nothing but that rule stops another source from setting it: any session on the account can, and so can a branch's own CI if its `ci.yml` asks for `statuses: write`. Before merging, the orchestrator checks that the `audit` status was set by the account, not by `github-actions[bot]`, and that the auditor's report is on the pull request:
+
+```sh
+gh api repos/aacruzgon/muster/commits/<head sha>/statuses \
+  --jq '.[] | select(.context == "audit") | [.state, .creator.login, .description] | @tsv'
+```
+
 ## What the guard hook enforces
 
 GitHub can't tell the workers from the orchestrator, since they share an account, so `rex-agent`'s guard hook does. In a repository with a `.rex-agent-pr-only` file at its root, a worker's `gh pr merge`, a `git push` naming `main`, and a merge through `gh api` are refused, with a message pointing here. The ruleset refuses the push to `main` anyway; the hook stops the merge, which the ruleset would allow.
+
+The hook matches the text of the command, in the repository the worker's shell is in, so it guards against mistakes, not against a worker set on merging. A merge it misses, such as `gh pr --repo <repo> merge`, a GraphQL `mergePullRequest`, or a command run from outside the repository, still goes through. It also refuses commands whose text mentions a push to `main` or `gh pr merge`, such as a commit message or a heredoc, so workers write messages and reports to a file with their editor tool and pass `-F` or `--body-file`.
