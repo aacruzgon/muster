@@ -9,14 +9,14 @@ use std::num::NonZeroU32;
 
 use jiff::{SignedDuration, Timestamp};
 use muster_core::{
-    Actor, AgentId, BlockedOn, ClaimEnd, ClaimToken, Credential, EventVerb, HistoryEntry, Link,
-    LinkKind, Note, NoteKind, Outcome, Priority, ProjectKey, Status, SystemActor, Task, TaskId,
-    TaskKind, Title, Versionstamp,
+    Actor, AgentId, BlockedOn, ClaimEnd, ClaimToken, Credential, EventVerb, HistoryEntry, Lease,
+    Link, LinkKind, Note, NoteKind, Outcome, Priority, ProjectKey, Status, SystemActor, Task,
+    TaskId, TaskKind, Title, Versionstamp,
 };
 use muster_store::{
     BlockRequest, ChangeSet, ClaimGranted, ClaimRequest, ClaimTarget, CloseRequest, EditGuard,
-    NewTask, ReadyQuery, RequestHash, Store, StoreError, StoreResult, StoredResponse, TaskFilter,
-    TaskPatch, WriteContext, Written,
+    NewNote, NewTask, ReadyQuery, RequestHash, Store, StoreError, StoreResult, StoredResponse,
+    TaskFilter, TaskPatch, WriteContext, Written,
 };
 use muster_testkit::mem::{MemClock, MemStore};
 use proptest::prelude::*;
@@ -66,7 +66,7 @@ enum Req {
     Claim(TaskId, i64),
     ClaimNext(i64),
     Renew(TaskId, ClaimToken, i64),
-    Release(TaskId, ClaimToken, Option<String>),
+    Release(TaskId, ClaimToken, Option<NewNote>),
     Close(CloseRequest),
     Block(BlockRequest),
     Unblock(TaskId),
@@ -118,7 +118,7 @@ async fn exec(store: &MemStore, req: &Req, ctx: &WriteContext) -> Sent {
                     ctx,
                     ClaimRequest {
                         target: ClaimTarget::Task(t),
-                        lease: SignedDuration::from_secs(lease),
+                        lease: Lease::new(SignedDuration::from_secs(lease)).unwrap(),
                     },
                     &claim_rsp,
                 )
@@ -134,7 +134,7 @@ async fn exec(store: &MemStore, req: &Req, ctx: &WriteContext) -> Sent {
                             labels: BTreeSet::new(),
                             limit: NonZeroU32::MIN,
                         }),
-                        lease: SignedDuration::from_secs(lease),
+                        lease: Lease::new(SignedDuration::from_secs(lease)).unwrap(),
                     },
                     &claim_rsp,
                 )
@@ -142,7 +142,13 @@ async fn exec(store: &MemStore, req: &Req, ctx: &WriteContext) -> Sent {
         ),
         Req::Renew(t, token, lease) => shown(
             store
-                .renew(ctx, &t, &token, SignedDuration::from_secs(lease), &rsp)
+                .renew(
+                    ctx,
+                    &t,
+                    &token,
+                    Lease::new(SignedDuration::from_secs(lease)).unwrap(),
+                    &rsp,
+                )
                 .await?,
         ),
         Req::Release(t, token, note) => shown(store.release(ctx, &t, &token, note, &rsp).await?),
@@ -405,12 +411,30 @@ fn check_feed(before: &Snap, after: &Snap) {
     assert_eq!(fed, stored);
     let notes: usize = after.notes.values().map(Vec::len).sum();
     assert_eq!(notes, count_verb(after, EventVerb::NoteAdded));
+    // A link change writes one event about each end, in its one commit.
+    for c in &after.feed {
+        for verb in [EventVerb::Linked, EventVerb::Unlinked] {
+            let mut ends: BTreeMap<String, Vec<TaskId>> = BTreeMap::new();
+            for e in c.entries.iter().filter(|e| e.verb == verb) {
+                let edge = e.after.as_ref().or(e.before.as_ref()).unwrap();
+                ends.entry(edge.to_string())
+                    .or_default()
+                    .push(e.task.as_ref().unwrap().id.clone());
+            }
+            for (edge, tasks) in ends {
+                let edge: serde_json::Value = serde_json::from_str(&edge).unwrap();
+                let from: TaskId = edge["from"].as_str().unwrap().parse().unwrap();
+                let to: TaskId = edge["to"].as_str().unwrap().parse().unwrap();
+                assert_eq!(tasks, [from, to], "{verb:?} {edge}");
+            }
+        }
+    }
     let (linked, unlinked) = (
         count_verb(after, EventVerb::Linked),
         count_verb(after, EventVerb::Unlinked),
     );
-    assert_eq!(after.links.len(), linked - unlinked);
-    assert_eq!(after.graph, u64::try_from(linked + unlinked).unwrap());
+    assert_eq!(after.links.len() * 2, linked - unlinked);
+    assert_eq!(after.graph * 2, u64::try_from(linked + unlinked).unwrap());
 }
 
 /// The graphs stay acyclic, a task has one parent, and nothing links to itself.
@@ -450,7 +474,7 @@ impl Sim {
         let ctx = sim.ctx(0);
         let _ = sim
             .store
-            .create_project(&ctx, pj(), "Project".into(), &rsp)
+            .create_project(&ctx, pj(), "Project".parse().unwrap(), &rsp)
             .await
             .unwrap();
         for _ in 0..START_TASKS {
@@ -540,7 +564,14 @@ impl Sim {
             18..21 => Req::Release(
                 task.clone(),
                 self.token_for(r.cred, agent, &task),
-                (r.n.is_multiple_of(2)).then(|| "handing back".to_owned()),
+                (r.n.is_multiple_of(2)).then(|| NewNote {
+                    kind: if r.n.is_multiple_of(4) {
+                        NoteKind::Report
+                    } else {
+                        NoteKind::Progress
+                    },
+                    body: "handing back".to_owned(),
+                }),
             ),
             21..25 => Req::Close(CloseRequest {
                 credential: self.credential(r.cred, agent, &task),
@@ -617,6 +648,7 @@ impl Sim {
                 let after = snap(&self.store).await;
                 assert_eq!(after.requests, before.requests + 1);
                 check(&before, &after, &self.all_tokens);
+                self.request_events(&before, &after, &ctx, &req);
                 // The same request again answers as it did and writes nothing.
                 match exec(&self.store, &req, &ctx).await {
                     Ok(Written::Replayed(r)) => assert_eq!(r.body, body, "{req:?}"),
@@ -710,6 +742,41 @@ impl Sim {
             before.feed.len() + usize::from(!held.is_empty())
         );
         self.system_events(&after, &before, SystemActor::Admin, held.len());
+    }
+
+    /// A request's events are its agent's, made on its machine, a takeover's `expired`
+    /// event included, whose `after` is the task with its new holder. A claim a close or
+    /// block revives and ends in the same commit is shown with no `lease_until`.
+    fn request_events(&self, before: &Snap, after: &Snap, ctx: &WriteContext, req: &Req) {
+        let new: Vec<&HistoryEntry> = after
+            .feed
+            .iter()
+            .skip(before.feed.len())
+            .flat_map(|c| c.entries.iter())
+            .collect();
+        for (i, e) in new.iter().enumerate() {
+            assert_eq!(e.actor, Actor::Agent(ctx.agent.clone()), "{req:?}: {e:?}");
+            assert_eq!(
+                self.store.event_machine(&e.id).as_ref(),
+                Some(ctx.agent.machine()),
+                "{req:?}"
+            );
+            let shown = e.after.as_ref();
+            match e.verb {
+                EventVerb::Expired => {
+                    assert_eq!(shown.unwrap()["status"], "in_progress", "{req:?}");
+                    assert_eq!(new[i + 1].verb, EventVerb::Claimed, "{req:?}");
+                }
+                EventVerb::Revived => {
+                    let ends = new[i + 1..]
+                        .iter()
+                        .any(|later| matches!(later.verb, EventVerb::Closed | EventVerb::Blocked));
+                    let lease = shown.unwrap()["claim"].get("lease_until");
+                    assert_eq!(lease.is_none(), ends, "{req:?}: {e:?}");
+                }
+                _ => {}
+            }
+        }
     }
 
     /// The step's new events are `expired`, by `who` and made on the machine `musterd`.
@@ -827,5 +894,21 @@ fn every_kind_of_step_does_something_over_a_long_run() {
         ] {
             assert!(count_verb(&after, verb) > 0, "{verb:?} never happened");
         }
+        // A takeover (an `expired` event by an agent), a revive inside a close or block
+        // (a `revived` event with no lease), and a link (two events) all happened.
+        let all: Vec<&HistoryEntry> = after.events.values().flatten().collect();
+        assert!(
+            all.iter()
+                .any(|e| e.verb == EventVerb::Expired && matches!(e.actor, Actor::Agent(_))),
+            "no takeover"
+        );
+        assert!(
+            all.iter().any(|e| e.verb == EventVerb::Revived
+                && e.after.as_ref().unwrap()["claim"]
+                    .get("lease_until")
+                    .is_none()),
+            "no revive inside a close or block"
+        );
+        assert!(after.graph > 0, "no link change");
     });
 }

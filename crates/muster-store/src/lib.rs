@@ -4,13 +4,14 @@ use core::future::Future;
 use core::num::NonZeroU32;
 use std::collections::BTreeSet;
 
-use jiff::{SignedDuration, Timestamp};
+use jiff::Timestamp;
+pub use muster_core::EditGuard;
 use muster_core::{
-    AgentId, AgentKind, BlockedOn, ClaimEpoch, ClaimMode, ClaimToken, Credential, ExitCode,
-    HistoryEntry, HolderRefusal, IdempotencyKey, InvariantViolation, LeaseLost, Link, NotReady,
-    Note, NoteKind, Outcome, Priority, Project, ProjectKey, RenewMode, Repeat, RepoMatch,
-    RuleViolation, SearchField, SearchText, Status, Subscription, Task, TaskId, TaskKind, Title,
-    Versionstamp,
+    AgentId, AgentKind, BlockedOn, ClaimEpoch, ClaimMode, ClaimToken, Credential, EditRefusal,
+    ExitCode, HistoryEntry, HolderRefusal, IdempotencyKey, InvariantViolation, Lease, LeaseLost,
+    Link, NotReady, Note, NoteKind, Outcome, Priority, Project, ProjectKey, ProjectName, RenewMode,
+    Repeat, RepoMatch, RuleViolation, SearchField, SearchText, Status, Subscription, Task, TaskId,
+    TaskKind, Title, Versionstamp,
 };
 use serde::{Deserialize, Serialize};
 
@@ -134,16 +135,6 @@ pub struct TaskPatch {
     pub files: Option<Vec<String>>,
 }
 
-/// Whether an edit respects another agent's claim.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum EditGuard {
-    /// Refuse while another agent holds the task.
-    RespectClaim,
-    /// Edit anyway (`muster edit --force`).
-    Force,
-}
-
 /// Which task a claim is for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClaimTarget {
@@ -159,8 +150,9 @@ pub enum ClaimTarget {
 pub struct ClaimRequest {
     /// The task, or how to pick one.
     pub target: ClaimTarget,
-    /// The lease length asked for.
-    pub lease: SignedDuration,
+    /// The lease length asked for, within [`Lease`]'s bounds; `musterd` fills in the
+    /// policy's default when the request names none.
+    pub lease: Lease,
 }
 
 /// A granted claim. The token goes back to the claimer and nowhere else: no other
@@ -176,7 +168,9 @@ pub struct ClaimGranted {
     pub epoch: ClaimEpoch,
     /// When the lease runs out unless renewed.
     pub lease_until: Timestamp,
-    /// Whether the claim took over an expired lease.
+    /// Whether the claim took over an expired lease. A repeat claim by the holder is
+    /// [`ClaimMode::Fresh`], since it takes nothing over; [`ClaimGranted::repeat`]
+    /// marks it.
     pub mode: ClaimMode,
     /// Whether this was a repeat by the holder, renewing and returning its claim.
     pub repeat: Repeat,
@@ -192,6 +186,15 @@ pub struct Renewed {
     pub mode: RenewMode,
 }
 
+/// A note written as part of another write, such as `release`'s.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewNote {
+    /// What it records.
+    pub kind: NoteKind,
+    /// The text.
+    pub body: String,
+}
+
 /// A close request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CloseRequest {
@@ -201,7 +204,8 @@ pub struct CloseRequest {
     pub credential: Credential,
     /// How it ends.
     pub outcome: Outcome,
-    /// The closing report.
+    /// The closing report. It is kept in the task's closure and, in the same commit,
+    /// as a [`NoteKind::Report`] note, so it outlives a reopen (docs/lifecycle.md).
     pub report: Option<String>,
 }
 
@@ -396,6 +400,18 @@ impl StoreError {
     }
 }
 
+impl From<EditRefusal> for StoreError {
+    fn from(r: EditRefusal) -> Self {
+        match r {
+            EditRefusal::HeldBy { holder } => Self::AlreadyClaimed { holder },
+            EditRefusal::Rule(v) => Self::Rule(v),
+            // `EditRefusal` is non_exhaustive; a new refusal is a rule refusal until it
+            // gets its own variant.
+            _ => Self::Rule(RuleViolation::DoneNeedsClaim),
+        }
+    }
+}
+
 impl From<HolderRefusal> for StoreError {
     fn from(r: HolderRefusal) -> Self {
         match r {
@@ -427,6 +443,30 @@ impl From<HolderRefusal> for StoreError {
 /// [`muster_core::ExpiryDecision::Expire`]). A write whose decision carries none, such
 /// as a lease extended, leaves `last_claim` as it is.
 ///
+/// # Who an event names
+///
+/// An event's actor is whoever made the change: the agent whose request it was
+/// ([`WriteContext::agent`]), with that request's machine. That holds for an event
+/// a request causes about a claim it doesn't hold, too: a takeover's `expired` event
+/// names the claimer, and a `--force` close or block names the caller, with the
+/// holder in `before`. [`muster_core::SystemActor::Reaper`] and
+/// [`muster_core::SystemActor::Admin`], with the machine `musterd`, are only for work
+/// `musterd` does on its own: [`Store::expire_leases`] and [`Store::expire_all`].
+///
+/// # Reads of a project
+///
+/// A read that names a project ([`Store::ready`], [`Store::tasks`], [`Store::search`],
+/// [`Store::project`], and a claim of the next ready task in one project) answers
+/// [`StoreError::NotFound`]`(`[`Missing::Project`]`)` for a project that doesn't
+/// exist, never an empty list: a typo in `--project` would otherwise read as "nothing
+/// ready", and tell an orchestrator to wait.
+///
+/// # Validated input
+///
+/// Lease lengths come in as [`Lease`] (1 second to 24 hours) and project names as
+/// [`ProjectName`], so neither store checks them again, and a bad value can't reach
+/// SurrealDB's `ASSERT`s.
+///
 /// # Rules for the SurrealDB implementation
 ///
 /// From the Phase 0 spikes P0.1 and P0.5 (docs/concurrency.md, "How `muster-store`
@@ -457,7 +497,8 @@ impl From<HolderRefusal> for StoreError {
 /// Implementations write these methods as `async fn` (docs/development/rust-style.md,
 /// rule 15).
 pub trait Store: Send + Sync {
-    /// Tasks that can be claimed now, by priority, then age.
+    /// Tasks that can be claimed now, by priority, then age. An unknown project in the
+    /// query is [`Missing::Project`].
     fn ready(
         &self,
         query: &ReadyQuery,
@@ -465,14 +506,22 @@ pub trait Store: Send + Sync {
     ) -> impl Future<Output = StoreResult<Vec<Task>>> + Send;
     /// One task.
     fn task(&self, id: &TaskId) -> impl Future<Output = StoreResult<Task>> + Send;
-    /// Tasks matching a filter, in id order (`ORDER BY id`: project, then number).
+    /// Tasks matching a filter, in id order (`ORDER BY id`: project, then number). An
+    /// unknown project in the filter is [`Missing::Project`].
     fn tasks(&self, filter: &TaskFilter) -> impl Future<Output = StoreResult<Vec<Task>>> + Send;
     /// Full-text search over titles, bodies and notes (`title @1@ $q OR body @2@ $q`
     /// on `task`, `body @1@ $q` on `note`), one hit per task. Hits are ranked by where
     /// they matched, the first of [`SearchHit::matched`] in [`SearchField`]'s order
     /// (title, then body, then notes only); within that, by the BM25 score
     /// (`search::score`) of that field, the best of its notes for a notes-only hit,
-    /// highest first; then by task id (`ORDER BY id`).
+    /// highest first; then by task id (`ORDER BY id`). An unknown project is
+    /// [`Missing::Project`].
+    ///
+    /// The ranking within a field, and what the `words` analyzer matches (stemming,
+    /// tokenizing), are tested only against SurrealDB (roadmap S6). Another store, such
+    /// as the testkit's in-memory one, may approximate them, so a test against it
+    /// relies only on which tasks match a plain word and on the order of fields, never
+    /// on scores or stems.
     fn search(
         &self,
         project: Option<&ProjectKey>,
@@ -500,7 +549,9 @@ pub trait Store: Send + Sync {
         task: NewTask,
         respond: Respond<'_, Task>,
     ) -> impl Future<Output = StoreResult<Written<Task>>> + Send;
-    /// Changes fields other than status.
+    /// Changes fields other than status, deciding with [`muster_core::decide_edit`]:
+    /// refused while another agent holds the claim, even one whose lease ran out and
+    /// which the reaper hasn't ended yet, unless the guard is [`EditGuard::Force`].
     fn edit_task(
         &self,
         ctx: &WriteContext,
@@ -510,15 +561,19 @@ pub trait Store: Send + Sync {
         respond: Respond<'_, Task>,
     ) -> impl Future<Output = StoreResult<Written<Task>>> + Send;
     /// Adds an edge; refuses cycles, second parents and existing edges. Bumps `rev` on
-    /// both ends and `counter:graph`.
+    /// both ends and `counter:graph`, and writes a `linked` event about **each** end,
+    /// with the edge as its `after`: both tasks' `rev` moves, and it is `to`'s
+    /// readiness that changes, so each task's history explains its own revision.
     fn link(
         &self,
         ctx: &WriteContext,
         link: Link,
         respond: Respond<'_, Link>,
     ) -> impl Future<Output = StoreResult<Written<Link>>> + Send;
-    /// Removes an edge, bumping `rev` on both ends and `counter:graph`; refuses the
-    /// `duplicates` edge of a task closed as `duplicate`.
+    /// Removes an edge, bumping `rev` on both ends and `counter:graph`, and writes an
+    /// `unlinked` event about each end, with the edge as its `before`, as
+    /// [`Store::link`] does; refuses the `duplicates` edge of a task closed as
+    /// `duplicate`.
     fn unlink(
         &self,
         ctx: &WriteContext,
@@ -529,6 +584,19 @@ pub trait Store: Send + Sync {
     /// Claims a task (docs/concurrency.md, "How a claim stays atomic"), deciding with
     /// [`muster_core::decide_claim`] and writing the `last_claim` its decision
     /// carries: on a takeover, the claim taken over, as expired.
+    ///
+    /// A takeover writes an `expired` event, then the `claimed` event. The `expired`
+    /// event's actor is the claimer, whose request ended the old claim (see "Who an
+    /// event names" above); its `before` is the task with the old claim, and its
+    /// `after` the task with the new one, since the task goes straight from one holder
+    /// to the other and is never `open` between them.
+    ///
+    /// A repeat claim by the holder ([`muster_core::ClaimDecision::AlreadyYours`])
+    /// extends the lease, as [`Store::renew`] would, writes no event, and answers
+    /// [`ClaimMode::Fresh`] with [`Repeat::AlreadyYours`].
+    ///
+    /// A claim of the next ready task in a project that doesn't exist is
+    /// [`Missing::Project`]; with nothing ready, [`Missing::ReadyTask`].
     fn claim(
         &self,
         ctx: &WriteContext,
@@ -537,13 +605,14 @@ pub trait Store: Send + Sync {
     ) -> impl Future<Output = StoreResult<Written<ClaimGranted>>> + Send;
     /// Extends a lease or revives an expired one ([`muster_core::decide_renewal`]). A
     /// revive writes a `revived` event and the `last_claim` its decision carries
-    /// (none, since that record is the live claim again).
+    /// (none, since that record is the live claim again), and sets the claim's
+    /// `claimed_at` to its own `now` ([`muster_core::Claim::claimed_at`]).
     fn renew(
         &self,
         ctx: &WriteContext,
         task: &TaskId,
         token: &ClaimToken,
-        lease: SignedDuration,
+        lease: Lease,
         respond: Respond<'_, Renewed>,
     ) -> impl Future<Output = StoreResult<Written<Renewed>>> + Send;
     /// Gives a claimed task back, with an optional note
@@ -551,17 +620,29 @@ pub trait Store: Send + Sync {
     /// carries: the claim, as released. Releasing a claim the reaper already ended
     /// succeeds and marks that `last_claim` released, so a renewal still in flight
     /// can't revive it; a token that matches no claim is "lease lost".
+    ///
+    /// The note is written in the same commit, with the kind the request names:
+    /// `rex-agent close` leaves the worker's last report as a [`NoteKind::Report`]
+    /// note (docs/rex-agent-integration.md), and `musterd` passes
+    /// [`NoteKind::Progress`] when the request names no kind.
     fn release(
         &self,
         ctx: &WriteContext,
         task: &TaskId,
         token: &ClaimToken,
-        note: Option<String>,
+        note: Option<NewNote>,
         respond: Respond<'_, Task>,
     ) -> impl Future<Output = StoreResult<Written<Task>>> + Send;
     /// Closes a task ([`muster_core::decide_holder_action`]), writing the
     /// `last_claim` the decision carries: a claim it ends, or an expired last claim,
-    /// becomes released. Bumps `rev` on each direct dependant.
+    /// becomes released. Bumps `rev` on each direct dependant. A report is also kept
+    /// as a [`NoteKind::Report`] note, in the same commit, so it outlives a reopen.
+    ///
+    /// A [`muster_core::HolderDecision::Revive`] writes a `revived` event before the
+    /// `closed` one. The revived claim ends in the same commit and its lease isn't
+    /// known (`last_claim` doesn't keep it), so the `revived` event's `after` names the
+    /// claim's agent and epoch and has no `lease_until`; no default lease stands in.
+    /// [`Store::block`] does the same.
     fn close(
         &self,
         ctx: &WriteContext,
@@ -584,8 +665,9 @@ pub trait Store: Send + Sync {
         task: &TaskId,
         respond: Respond<'_, Task>,
     ) -> impl Future<Output = StoreResult<Written<Task>>> + Send;
-    /// Reopens a closed task; `why` becomes a note. Bumps `rev` on each direct
-    /// dependant and child.
+    /// Reopens a closed task; `why` becomes a [`NoteKind::Progress`] note, the
+    /// commit's second event about the task. Bumps `rev` on each direct dependant and
+    /// child.
     fn reopen(
         &self,
         ctx: &WriteContext,
@@ -594,7 +676,9 @@ pub trait Store: Send + Sync {
         respond: Respond<'_, Task>,
     ) -> impl Future<Output = StoreResult<Written<Task>>> + Send;
     /// Hides an open task from `ready` until `until`, or clears its deferral with
-    /// `None`. Bumps `rev` on each direct child.
+    /// `None`. Bumps `rev` on each direct child, whose readiness a parent's deferral
+    /// decides (docs/lifecycle.md), and not on its dependants: a deferred task is still
+    /// `open`, so it blocks them exactly as before.
     fn defer(
         &self,
         ctx: &WriteContext,
@@ -616,9 +700,17 @@ pub trait Store: Send + Sync {
 
     /// Releases every lease that ran out by `now` (the reaper), one transaction per
     /// task, so one conflict never undoes the whole pass. Each transaction reads the
-    /// task again and decides with [`muster_core::decide_expiry`]: it writes the
-    /// `last_claim` an expiry carries (the claim, as expired), and skips a task whose
-    /// lease was renewed or ended since the pass looked.
+    /// task again and decides with [`muster_core::decide_expiry`]. For each task the
+    /// decision ends, it writes what [`Store::expire_all`] writes: `status` back to
+    /// `open`, the claim removed, the `last_claim` the decision carries (the claim, as
+    /// expired, so its holder can revive it by renewing), `claim_epoch` unchanged, a
+    /// bumped `rev`, and an `expired` event naming the holder, at `now`, with
+    /// [`muster_core::SystemActor::Reaper`] as its actor and `musterd` as its machine.
+    /// A task whose lease was renewed or ended since the pass looked is skipped and
+    /// not written.
+    ///
+    /// Returns the claims it ended, in task id order (`ORDER BY id`); empty when no
+    /// lease had run out.
     fn expire_leases(
         &self,
         now: Timestamp,
@@ -631,7 +723,8 @@ pub trait Store: Send + Sync {
     /// `last_claim` the decision carries (the claim, as expired, so a holder still
     /// alive revives it by renewing), `claim_epoch` unchanged, a bumped `rev`, and an
     /// `expired` event naming the holder, at `now`, with
-    /// [`muster_core::SystemActor::Admin`] as its actor (`updated_at` is the schema's
+    /// [`muster_core::SystemActor::Admin`] as its actor and `musterd` as its machine
+    /// (`updated_at` is the schema's
     /// `VALUE time::now()`, as for every write). A task the decision keeps is not
     /// written.
     ///
@@ -695,7 +788,7 @@ pub trait Store: Send + Sync {
         &self,
         ctx: &WriteContext,
         key: ProjectKey,
-        name: String,
+        name: ProjectName,
         respond: Respond<'_, Project>,
     ) -> impl Future<Output = StoreResult<Written<Project>>> + Send;
     /// Maps a repository to a project.

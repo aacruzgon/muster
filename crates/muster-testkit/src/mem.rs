@@ -8,13 +8,17 @@
 //! state and replaces the state only when it succeeds, so a refused write leaves nothing
 //! behind, and `expire_all` really is all or nothing. Every state change goes through
 //! `muster-core`'s decisions ([`decide_claim`], [`decide_renewal`],
-//! [`decide_holder_action`], [`decide_expiry`], [`decide_expire_all`], [`assess`] and
-//! [`transition`]); the store holds no lifecycle rule of its own, so it agrees with the
-//! SurrealDB store by construction.
+//! [`decide_holder_action`], [`decide_edit`], [`decide_expiry`], [`decide_expire_all`],
+//! [`assess`] and [`transition`]); the store holds no lifecycle rule of its own, so it
+//! agrees with the SurrealDB store by construction.
 //!
 //! It proves nothing about atomicity under real concurrency: calls never overlap, so
 //! there are no commit conflicts, no [`StoreError::Busy`] and no write skew to test
 //! (docs/testing.md). That is T2's job, against SurrealDB.
+//!
+//! Its search approximates SurrealDB's `words` analyzer and BM25 ranking, as the trait
+//! allows ([`Store::search`]): a test against it may rely on which tasks match a plain
+//! word and on the order of fields, never on scores or stems.
 //!
 //! # Time
 //!
@@ -28,14 +32,15 @@
 //! - A commit that records an event about a task writes the task and bumps its `rev`,
 //!   once per commit, and each event stores that `rev` as `task_rev`, with `task_seq`
 //!   counting the commit's events about the task from 0.
-//! - A lease extended bumps `rev` and writes no event, as the docs say; a link's
-//!   target, and a task whose dependants or children are bumped, get a new `rev` and no
-//!   event.
+//! - A lease extended bumps `rev` and writes no event, as the docs say; a task whose
+//!   dependants or children are bumped gets a new `rev` and no event.
+//! - A link or unlink writes its event about each end.
 //! - Events `musterd` makes itself (the reaper's expiry, `expire-all`) have the actor
-//!   `reaper` or `admin` and the machine `musterd` ([`MemStore::event_machine`]).
+//!   `reaper` or `admin` and the machine `musterd` ([`MemStore::event_machine`]); a
+//!   takeover's `expired` event is the claimer's.
 //! - A close with a report also keeps it as a `report` note, in the same commit, so it
-//!   outlives a reopen (docs/lifecycle.md); `release`'s note and `reopen`'s reason are
-//!   `progress` notes.
+//!   outlives a reopen (docs/lifecycle.md); `release`'s note has the kind its request
+//!   names, and `reopen`'s reason is a `progress` note.
 //! - No event, and no stored response, carries a claim token.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -47,17 +52,17 @@ use jiff::{SignedDuration, Timestamp};
 use muster_core::{
     Action, Actor, Agent, AgentId, Blocked, BlockedOn, Claim, ClaimDecision, ClaimEpoch, ClaimMode,
     ClaimToken, Closure, Credential, EventId, EventTask, EventVerb, ExpiryDecision, HistoryEntry,
-    HistoryPosition, HolderAction, HolderDecision, IdError, IdempotencyKey, LastClaim, LeaseLost,
-    LeasePolicy, Link, LinkKind, Machine, Note, NoteKind, Outcome, Project, ProjectKey, Readiness,
-    ReadinessFacts, RenewDecision, RenewMode, Repeat, RepoMatch, Revision, SearchField, SearchText,
-    Status, Subscription, SystemActor, Task, TaskId, TaskParts, TaskState, Versionstamp, assess,
-    decide_claim, decide_expire_all, decide_expiry, decide_holder_action, decide_renewal,
-    transition,
+    HistoryPosition, HolderAction, HolderDecision, IdError, IdempotencyKey, LastClaim, Lease,
+    LeaseLost, LeasePolicy, Link, LinkKind, Machine, Note, NoteKind, Outcome, Project, ProjectKey,
+    ProjectName, Readiness, ReadinessFacts, RenewDecision, RenewMode, Repeat, RepoMatch, Revision,
+    SearchField, SearchText, Status, Subscription, SystemActor, Task, TaskId, TaskParts, TaskState,
+    Versionstamp, assess, decide_claim, decide_edit, decide_expire_all, decide_expiry,
+    decide_holder_action, decide_renewal, transition,
 };
 use muster_store::{
     AgentReport, BlockRequest, ChangeSet, ClaimGranted, ClaimRequest, ClaimTarget, CloseRequest,
-    DatabaseStatus, EditGuard, ExpiredLease, Missing, NewTask, ReadyQuery, Renewed, Respond,
-    SchemaVersion, SearchHit, Store, StoreError, StoreResult, StoredResponse, TaskFilter,
+    DatabaseStatus, EditGuard, ExpiredLease, Missing, NewNote, NewTask, ReadyQuery, Renewed,
+    Respond, SchemaVersion, SearchHit, Store, StoreError, StoreResult, StoredResponse, TaskFilter,
     TaskPatch, WriteContext, Written,
 };
 use serde_json::{Map, Value, json};
@@ -118,6 +123,15 @@ fn not_found_task(id: &TaskId) -> StoreError {
     StoreError::NotFound(Missing::Task(id.clone()))
 }
 
+/// What the policy a request's own lease makes: the lease asked for, the rest as
+/// configured by default.
+fn policy(lease: Lease) -> LeasePolicy {
+    LeasePolicy {
+        lease: lease.get(),
+        ..LeasePolicy::default()
+    }
+}
+
 /// An event with the machine whose token made it: [`HistoryEntry`] has no machine, the
 /// `event` table does.
 #[derive(Debug, Clone)]
@@ -168,6 +182,17 @@ impl State {
             next_event: 0,
             last_stamp: None,
             rng: fastrand::Rng::with_seed(seed),
+        }
+    }
+
+    /// Refuses a project that doesn't exist, for a read that names one (the trait's
+    /// "Reads of a project").
+    fn known(&self, project: Option<&ProjectKey>) -> StoreResult<()> {
+        match project {
+            Some(p) if !self.projects.contains_key(p) => {
+                Err(StoreError::NotFound(Missing::Project(p.clone())))
+            }
+            _ => Ok(()),
         }
     }
 
@@ -553,7 +578,9 @@ impl<'a> Tx<'a> {
         self.touch(&to)?;
         let described = link_json(&link);
         self.st.links.push(link);
-        self.event(&from, EventVerb::Linked, None, Some(described))
+        // One event about each end: both `rev`s move, and `to`'s readiness changes.
+        self.event(&from, EventVerb::Linked, None, Some(described.clone()))?;
+        self.event(&to, EventVerb::Linked, None, Some(described))
     }
 
     fn bump_graph(&mut self) -> StoreResult<()> {
@@ -734,7 +761,7 @@ fn holder_action(
     match decision {
         HolderDecision::Apply { to, last_claim } => {
             let state = op.state(to, tx.now)?;
-            settle(tx, id, &old, state, last_claim, verb)?;
+            settle(tx, id, state_json(&old), state, last_claim, verb)?;
         }
         HolderDecision::Force {
             to,
@@ -743,16 +770,16 @@ fn holder_action(
         } => {
             // The holder is named by `before`, which carries the claim being ended.
             let state = op.state(to, tx.now)?;
-            settle(tx, id, &old, state, Some(last_claim), verb)?;
+            settle(tx, id, state_json(&old), state, Some(last_claim), verb)?;
         }
         HolderDecision::Revive { to, last_claim } => {
-            let revived = revive(tx, id, &old)?;
+            let revived = revive_in_passing(tx, id, &old)?;
             let state = op.state(to, tx.now)?;
-            settle(tx, id, &revived, state, last_claim, verb)?;
+            settle(tx, id, revived, state, last_claim, verb)?;
         }
         HolderDecision::ReleaseExpired { last_claim } => {
             let state = old.state().clone();
-            settle(tx, id, &old, state, Some(last_claim), verb)?;
+            settle(tx, id, state_json(&old), state, Some(last_claim), verb)?;
         }
     }
     match op {
@@ -766,12 +793,12 @@ fn holder_action(
     Ok(tx.task(id)?.clone())
 }
 
-/// Writes `state` and `last_claim` to `id`, and the event `verb` that says what `before`
-/// became.
+/// Writes `state` and `last_claim` to `id`, and the event `verb` that says what the
+/// task, shown as `before`, became.
 fn settle(
     tx: &mut Tx<'_>,
     id: &TaskId,
-    before: &Task,
+    before: Value,
     state: TaskState,
     last_claim: Option<LastClaim>,
     verb: EventVerb,
@@ -781,40 +808,33 @@ fn settle(
         p.last_claim = last_claim;
     })?;
     let after = state_json(tx.task(id)?);
-    tx.event(id, verb, Some(state_json(before)), Some(after))
+    tx.event(id, verb, Some(before), Some(after))
 }
 
-/// Restores the expired last claim of `old` as its live claim, with a `revived` event;
-/// returns the task as it is then. The claim keeps its token and epoch; the policy's
-/// lease and `now` stand in for the lease and the time it was made, which `last_claim`
-/// doesn't keep.
-fn revive(tx: &mut Tx<'_>, id: &TaskId, old: &Task) -> StoreResult<Task> {
-    let Some(last) = old.last_claim().cloned() else {
+/// Writes the `revived` event of the expired last claim of `old`, which a close or block
+/// revives and ends in the same commit ([`HolderDecision::Revive`]), and returns the task
+/// as revived, for the action's `before`. The revived claim is never stored, and its
+/// lease isn't known (`last_claim` doesn't keep it), so the event names its agent and
+/// epoch and no `lease_until`.
+fn revive_in_passing(tx: &mut Tx<'_>, id: &TaskId, old: &Task) -> StoreResult<Value> {
+    let Some(last) = old.last_claim() else {
         return Err(StoreError::LeaseLost(LeaseLost::UnknownToken));
     };
-    let claim = Claim {
-        agent: last.agent,
-        token: last.token,
-        epoch: last.epoch,
-        claimed_at: tx.now,
-        lease_until: tx.plus(LeasePolicy::default().lease)?,
-    };
-    tx.modify(id, |p| {
-        p.state = TaskState::InProgress(claim);
-        p.last_claim = None;
-    })?;
-    let revived = tx.task(id)?.clone();
+    let revived = json!({
+        "status": Status::InProgress,
+        "claim": {"agent": last.agent, "epoch": last.epoch},
+    });
     tx.event(
         id,
         EventVerb::Revived,
         Some(state_json(old)),
-        Some(state_json(&revived)),
+        Some(revived.clone()),
     )?;
     Ok(revived)
 }
 
 /// Claims `id` for the caller, deciding with [`decide_claim`].
-fn claim_one(tx: &mut Tx<'_>, id: &TaskId, lease: SignedDuration) -> StoreResult<ClaimGranted> {
+fn claim_one(tx: &mut Tx<'_>, id: &TaskId, lease: Lease) -> StoreResult<ClaimGranted> {
     let Actor::Agent(claimant) = tx.actor.clone() else {
         return Err(StoreError::Invariant(
             muster_core::InvariantViolation::StatusAndClaim,
@@ -836,12 +856,8 @@ fn claim_one(tx: &mut Tx<'_>, id: &TaskId, lease: SignedDuration) -> StoreResult
                 return Err(StoreError::NotReady(muster_core::NotReady::Inconsistent));
             };
             // The caller's own claim renews, as `renew` would, and keeps its token.
-            let policy = LeasePolicy {
-                lease,
-                ..LeasePolicy::default()
-            };
             let RenewDecision::Extend { until } =
-                decide_renewal(&claim.token, &old, readiness, tx.now, &policy)
+                decide_renewal(&claim.token, &old, readiness, tx.now, &policy(lease))
             else {
                 return Err(StoreError::NotReady(muster_core::NotReady::Inconsistent));
             };
@@ -866,7 +882,7 @@ fn claim_one(tx: &mut Tx<'_>, id: &TaskId, lease: SignedDuration) -> StoreResult
                 .next()
                 .ok_or(Internal::Exhausted("claim epochs"))?;
             let token = tx.new_token()?;
-            let lease_until = tx.plus(lease)?;
+            let lease_until = tx.plus(lease.get())?;
             let claim = Claim {
                 agent: claimant,
                 token: token.clone(),
@@ -881,10 +897,15 @@ fn claim_one(tx: &mut Tx<'_>, id: &TaskId, lease: SignedDuration) -> StoreResult
             })?;
             let new = tx.task(id)?.clone();
             if mode == ClaimMode::TakeOverExpired {
-                // The old claim ended first: its `before` is the task as it was, its
-                // `after` the task with that claim gone.
-                let ended = json!({"status": Status::Open});
-                tx.event(id, EventVerb::Expired, Some(state_json(&old)), Some(ended))?;
+                // The old claim ended first, by the claimer's request: its `before` is
+                // the task with the old claim, its `after` the task with the new one,
+                // since the task goes straight from one holder to the other.
+                tx.event(
+                    id,
+                    EventVerb::Expired,
+                    Some(state_json(&old)),
+                    Some(state_json(&new)),
+                )?;
             }
             tx.event(
                 id,
@@ -942,6 +963,7 @@ fn count(n: u32) -> StoreResult<usize> {
 impl Store for MemStore {
     async fn ready(&self, query: &ReadyQuery, now: Timestamp) -> StoreResult<Vec<Task>> {
         let st = self.lock();
+        st.known(query.project.as_ref())?;
         Ok(st
             .ready(query, now)
             .into_iter()
@@ -959,8 +981,9 @@ impl Store for MemStore {
     }
 
     async fn tasks(&self, filter: &TaskFilter) -> StoreResult<Vec<Task>> {
-        Ok(self
-            .lock()
+        let st = self.lock();
+        st.known(filter.project.as_ref())?;
+        Ok(st
             .tasks
             .values()
             .filter(|t| filter.project.as_ref().is_none_or(|p| t.id.project == *p))
@@ -983,6 +1006,7 @@ impl Store for MemStore {
         limit: NonZeroU32,
     ) -> StoreResult<Vec<SearchHit>> {
         let st = self.lock();
+        st.known(project)?;
         let query = terms(text.as_str());
         let mut hits = Vec::new();
         for task in st
@@ -1143,15 +1167,7 @@ impl Store for MemStore {
     ) -> StoreResult<Written<Task>> {
         self.write(ctx, respond, |tx| {
             let old = tx.task(id)?.clone();
-            transition(old.status(), Action::Edit)?;
-            if !matches!(guard, EditGuard::Force)
-                && let Some(c) = old.claim()
-                && c.agent != ctx.agent
-            {
-                return Err(StoreError::AlreadyClaimed {
-                    holder: c.agent.clone(),
-                });
-            }
+            decide_edit(&ctx.agent, guard, &old)?;
             let mut before = Map::new();
             let mut after = Map::new();
             let mut parts = old.clone().into_parts();
@@ -1240,12 +1256,15 @@ impl Store for MemStore {
             tx.touch(link.from())?;
             tx.touch(link.to())?;
             tx.st.links.remove(at);
+            // One event about each end, as for a link.
+            let described = link_json(&link);
             tx.event(
                 link.from(),
                 EventVerb::Unlinked,
-                Some(link_json(&link)),
+                Some(described.clone()),
                 None,
-            )
+            )?;
+            tx.event(link.to(), EventVerb::Unlinked, Some(described), None)
         })
     }
 
@@ -1258,6 +1277,7 @@ impl Store for MemStore {
         self.write(ctx, respond, |tx| match request.target {
             ClaimTarget::Task(id) => claim_one(tx, &id, request.lease),
             ClaimTarget::NextReady(query) => {
+                tx.st.known(query.project.as_ref())?;
                 // One atomic step, so no candidate is lost to a race: the first that can
                 // be claimed is claimed.
                 let candidates: Vec<TaskId> = tx
@@ -1279,17 +1299,13 @@ impl Store for MemStore {
         ctx: &WriteContext,
         task: &TaskId,
         token: &ClaimToken,
-        lease: SignedDuration,
+        lease: Lease,
         respond: Respond<'_, Renewed>,
     ) -> StoreResult<Written<Renewed>> {
         self.write(ctx, respond, |tx| {
             let old = tx.task(task)?.clone();
             let readiness = tx.st.readiness(&old, tx.now);
-            let policy = LeasePolicy {
-                lease,
-                ..LeasePolicy::default()
-            };
-            match decide_renewal(token, &old, readiness, tx.now, &policy) {
+            match decide_renewal(token, &old, readiness, tx.now, &policy(lease)) {
                 RenewDecision::Extend { until } => {
                     let Some(claim) = old.claim().cloned() else {
                         return Err(StoreError::LeaseLost(LeaseLost::UnknownToken));
@@ -1342,7 +1358,7 @@ impl Store for MemStore {
         ctx: &WriteContext,
         task: &TaskId,
         token: &ClaimToken,
-        note: Option<String>,
+        note: Option<NewNote>,
         respond: Respond<'_, Task>,
     ) -> StoreResult<Written<Task>> {
         self.write(ctx, respond, |tx| {
@@ -1352,8 +1368,8 @@ impl Store for MemStore {
                 &HolderOp::Release,
                 &Credential::Token(token.clone()),
             )?;
-            if let Some(body) = note {
-                add_note(tx, task, NoteKind::Progress, body)?;
+            if let Some(NewNote { kind, body }) = note {
+                add_note(tx, task, kind, body)?;
             }
             Ok(tx.task(task)?.clone())
         })
@@ -1415,7 +1431,7 @@ impl Store for MemStore {
             settle(
                 tx,
                 task,
-                &old,
+                state_json(&old),
                 open_state(to)?,
                 old.last_claim().cloned(),
                 EventVerb::Unblocked,
@@ -1437,7 +1453,7 @@ impl Store for MemStore {
             settle(
                 tx,
                 task,
-                &old,
+                state_json(&old),
                 open_state(to)?,
                 old.last_claim().cloned(),
                 EventVerb::Reopened,
@@ -1586,7 +1602,7 @@ impl Store for MemStore {
         &self,
         ctx: &WriteContext,
         key: ProjectKey,
-        name: String,
+        name: ProjectName,
         respond: Respond<'_, Project>,
     ) -> StoreResult<Written<Project>> {
         self.write(ctx, respond, |tx| {
@@ -1595,7 +1611,7 @@ impl Store for MemStore {
             }
             let project = Project {
                 key: key.clone(),
-                name,
+                name: name.into(),
                 repos: Vec::new(),
                 next_number: muster_core::TaskNumber::FIRST,
                 created_at: tx.now,

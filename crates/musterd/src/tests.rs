@@ -12,13 +12,13 @@ use clap::CommandFactory;
 use http_body_util::BodyExt;
 use muster_api::Problem;
 use muster_core::{
-    AgentId, ClaimToken, ExitCode, HistoryEntry, Link, Note, NoteKind, Project, ProjectKey,
-    RepoMatch, SearchText, Subscription, Task, TaskId, Versionstamp,
+    AgentId, ClaimToken, ExitCode, HistoryEntry, Lease, Link, Note, NoteKind, Project, ProjectKey,
+    ProjectName, RepoMatch, SearchText, Subscription, Task, TaskId, Versionstamp,
 };
 use muster_store::{
     AgentReport, BlockRequest, ChangeSet, ClaimGranted, ClaimRequest, CloseRequest, DatabaseStatus,
-    EditGuard, ExpiredLease, NewTask, ReadyQuery, Renewed, Respond, SchemaVersion, SearchHit,
-    Store, StoreError, StoreResult, TaskFilter, TaskPatch, WriteContext, Written,
+    EditGuard, ExpiredLease, NewNote, NewTask, ReadyQuery, Renewed, Respond, SchemaVersion,
+    SearchHit, Store, StoreError, StoreResult, TaskFilter, TaskPatch, WriteContext, Written,
 };
 use tower::ServiceExt;
 
@@ -148,7 +148,7 @@ impl Store for StatusOnly {
         _: &WriteContext,
         _: &TaskId,
         _: &ClaimToken,
-        _: jiff::SignedDuration,
+        _: Lease,
         _: Respond<'_, Renewed>,
     ) -> StoreResult<Written<Renewed>> {
         self.other()
@@ -158,7 +158,7 @@ impl Store for StatusOnly {
         _: &WriteContext,
         _: &TaskId,
         _: &ClaimToken,
-        _: Option<String>,
+        _: Option<NewNote>,
         _: Respond<'_, Task>,
     ) -> StoreResult<Written<Task>> {
         self.other()
@@ -244,7 +244,7 @@ impl Store for StatusOnly {
         &self,
         _: &WriteContext,
         _: ProjectKey,
-        _: String,
+        _: ProjectName,
         _: Respond<'_, Project>,
     ) -> StoreResult<Written<Project>> {
         self.other()
