@@ -958,6 +958,9 @@ struct Graph {
     blockers: Vec<Vec<usize>>,
     /// `parent[j]`: its parent.
     parent: Vec<Option<usize>>,
+    /// The statuses of the records that break an invariant and block `j`: such a record is
+    /// never ready itself, but its stored status still counts as a blocker's.
+    broken_blockers: Vec<Vec<Status>>,
 }
 
 impl Graph {
@@ -971,6 +974,7 @@ impl Graph {
                 let statuses: Vec<Status> = self.blockers[*j]
                     .iter()
                     .map(|b| self.tasks[*b].status())
+                    .chain(self.broken_blockers[*j].iter().copied())
                     .collect();
                 let facts = ReadinessFacts {
                     status: t.status(),
@@ -1005,8 +1009,9 @@ fn expected<'a>(
 
 /// A fixed-seed property test of the rule "`ready` is `muster_core::assess`": for random
 /// graphs of tasks of every status and kind, with random blockers, parents and deferrals
-/// that fall before, at and after `now`, and leases that end before, at and after it, the
-/// store's answer is the model's, for several label sets and limits, one project and all.
+/// that fall before, at and after `now`, leases that end before, at and after it, and now
+/// and then a record that breaks an invariant (skipped, but still a blocker), the store's
+/// answer is the model's, for several label sets and limits, one project and all.
 #[test]
 #[expect(
     clippy::too_many_lines,
@@ -1080,11 +1085,53 @@ fn ready_agrees_with_the_cores_readiness_over_random_graphs() {
                     write!(script, "RELATE {}->duplicates->{};", rid(j), rid(k)).unwrap();
                 }
             }
+            // Now and then a record the schema accepts but that breaks an invariant, urgent and
+            // with every label so it sorts first for every query: never ready, never counted
+            // against the limit, and blocking what it blocks by its stored status.
+            let mut broken_blockers = vec![Vec::new(); n];
+            if rng.bool() {
+                let id = format!("{proj}-{}", n + 1);
+                let (status, fields) = [
+                    (
+                        Status::InProgress,
+                        "status = 'in_progress', claim_epoch = 1",
+                    ),
+                    (
+                        Status::Open,
+                        "status = 'open', claim_epoch = 1, claim = { agent: 'mac:w1', \
+                         token: 'abababababababababababababababababababababababababababababababab', \
+                         epoch: 1, \
+                         claimed_at: d\"2026-11-24T11:00:00Z\", \
+                         lease_until: d\"2026-11-24T13:00:00Z\" }",
+                    ),
+                    (Status::Blocked, "status = 'blocked'"),
+                ][rng.usize(0..3)];
+                write!(
+                    script,
+                    "CREATE {} SET project = project:{proj}, title = 'broken', priority = 0, \
+                     labels = ['a', 'b', 'c'], {fields};",
+                    seed::rid(&tid(&id))
+                )
+                .unwrap();
+                for (j, b) in broken_blockers.iter_mut().enumerate() {
+                    if rng.u8(0..100) < 15 {
+                        b.push(status);
+                        write!(
+                            script,
+                            "RELATE {}->blocks->{};",
+                            seed::rid(&tid(&id)),
+                            rid(j)
+                        )
+                        .unwrap();
+                    }
+                }
+            }
             server.sql(&script).await.unwrap();
             graphs.push(Graph {
                 tasks,
                 blockers,
                 parent,
+                broken_blockers,
             });
         }
         let mut ready_somewhere = 0;
