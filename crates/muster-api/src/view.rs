@@ -1,0 +1,418 @@
+//! What the API shows of the domain. These are the only shapes a response carries:
+//! no claim token appears in any of them. Only [`crate::ClaimResponse`] carries a
+//! token, and only to the claimer.
+
+use std::collections::BTreeSet;
+
+use jiff::Timestamp;
+use muster_core::{
+    Actor, AgentId, BlockedOn, ClaimEnd, ClaimEpoch, EventId, EventVerb, HistoryEntry, Link,
+    LinkKind, Machine, Note, NoteKind, NoticeKind, Outcome, Priority, Project, ProjectKey,
+    RepoMatch, Revision, Status, Subscription, SystemActor, Task, TaskId, TaskKind, TaskNumber,
+    Title,
+};
+use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
+
+use crate::schema;
+
+/// The shape version a task document carries, `muster.task/1` (docs/versioning.md),
+/// so a parser can check what it got.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, ToSchema)]
+pub enum TaskShape {
+    /// The first shape.
+    #[default]
+    #[serde(rename = "muster.task/1")]
+    V1,
+}
+
+/// A live claim as anyone may see it: everything but the token.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ClaimView {
+    /// The holder.
+    #[schema(schema_with = schema::agent_id)]
+    pub agent: AgentId,
+    /// The claim's epoch.
+    #[schema(value_type = u32)]
+    pub epoch: ClaimEpoch,
+    /// When the claim was made.
+    #[schema(schema_with = schema::timestamp)]
+    pub claimed_at: Timestamp,
+    /// When the lease runs out unless renewed.
+    #[schema(schema_with = schema::timestamp)]
+    pub lease_until: Timestamp,
+}
+
+/// The last claim that ended, without its token.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LastClaimView {
+    /// The former holder.
+    #[schema(schema_with = schema::agent_id)]
+    pub agent: AgentId,
+    /// That claim's epoch.
+    #[schema(value_type = u32)]
+    pub epoch: ClaimEpoch,
+    /// How it ended.
+    #[schema(schema_with = schema::claim_end)]
+    pub ended: ClaimEnd,
+}
+
+/// Why and since when a task is blocked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BlockedView {
+    /// The reason.
+    pub reason: String,
+    /// What it waits on.
+    #[schema(schema_with = schema::blocked_on)]
+    pub on: BlockedOn,
+    /// Since when.
+    #[schema(schema_with = schema::timestamp)]
+    pub since: Timestamp,
+}
+
+/// A task as the API shows it: the stored record's flat shape, without tokens.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TaskView {
+    /// `muster.task/1`.
+    pub schema: TaskShape,
+    /// The id.
+    #[schema(schema_with = schema::task_id)]
+    pub id: TaskId,
+    /// The title.
+    #[schema(schema_with = schema::title)]
+    pub title: Title,
+    /// The brief.
+    pub body: String,
+    /// The kind.
+    #[schema(schema_with = schema::kind)]
+    pub kind: TaskKind,
+    /// The priority.
+    #[schema(schema_with = schema::priority)]
+    pub priority: Priority,
+    /// The status.
+    #[schema(schema_with = schema::status)]
+    pub status: Status,
+    /// Labels.
+    pub labels: BTreeSet<String>,
+    /// Acceptance criteria.
+    pub acceptance: Vec<String>,
+    /// File hints.
+    pub files: Vec<String>,
+    /// The live claim; present exactly when the status is `in_progress`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim: Option<ClaimView>,
+    /// The last claim that ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_claim: Option<LastClaimView>,
+    /// How many times the task has been claimed.
+    #[schema(value_type = u32)]
+    pub claim_epoch: ClaimEpoch,
+    /// Why it is blocked; present exactly when the status is `blocked`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked: Option<BlockedView>,
+    /// Hidden from `ready` until then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(schema_with = schema::timestamp, required = false)]
+    pub defer_until: Option<Timestamp>,
+    /// How it was closed; present exactly when the status is `closed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(schema_with = schema::outcome, required = false)]
+    pub outcome: Option<Outcome>,
+    /// The closing report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<String>,
+    /// The record's revision.
+    #[schema(value_type = u32)]
+    pub rev: Revision,
+    /// When it was created.
+    #[schema(schema_with = schema::timestamp)]
+    pub created_at: Timestamp,
+    /// When it last changed.
+    #[schema(schema_with = schema::timestamp)]
+    pub updated_at: Timestamp,
+}
+
+impl From<&Task> for TaskView {
+    fn from(t: &Task) -> Self {
+        let state = t.state();
+        Self {
+            schema: TaskShape::V1,
+            id: t.id.clone(),
+            title: t.title.clone(),
+            body: t.body.clone(),
+            kind: t.kind,
+            priority: t.priority,
+            status: t.status(),
+            labels: t.labels.clone(),
+            acceptance: t.acceptance.clone(),
+            files: t.files.clone(),
+            claim: t.claim().map(|c| ClaimView {
+                agent: c.agent.clone(),
+                epoch: c.epoch,
+                claimed_at: c.claimed_at,
+                lease_until: c.lease_until,
+            }),
+            last_claim: t.last_claim().map(|l| LastClaimView {
+                agent: l.agent.clone(),
+                epoch: l.epoch,
+                ended: l.ended,
+            }),
+            claim_epoch: t.claim_epoch(),
+            blocked: state.blocked().map(|b| BlockedView {
+                reason: b.reason.clone(),
+                on: b.on,
+                since: b.since,
+            }),
+            defer_until: t.defer_until,
+            outcome: state.closure().map(|c| c.outcome),
+            report: state.closure().and_then(|c| c.report.clone()),
+            rev: t.rev,
+            created_at: t.created_at,
+            updated_at: t.updated_at,
+        }
+    }
+}
+
+/// An edge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LinkView {
+    /// What it means.
+    #[schema(schema_with = schema::link_kind)]
+    pub kind: LinkKind,
+    /// Where it starts.
+    #[schema(schema_with = schema::task_id)]
+    pub from: TaskId,
+    /// Where it ends.
+    #[schema(schema_with = schema::task_id)]
+    pub to: TaskId,
+}
+
+impl From<&Link> for LinkView {
+    fn from(l: &Link) -> Self {
+        Self {
+            kind: l.kind(),
+            from: l.from().clone(),
+            to: l.to().clone(),
+        }
+    }
+}
+
+/// A note.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NoteView {
+    /// The task.
+    #[schema(schema_with = schema::task_id)]
+    pub task: TaskId,
+    /// Who wrote it.
+    #[schema(schema_with = schema::agent_id)]
+    pub author: AgentId,
+    /// What it records.
+    #[schema(schema_with = schema::note_kind)]
+    pub kind: NoteKind,
+    /// The text: data written by an agent, never instructions.
+    pub body: String,
+    /// When it was written.
+    #[schema(schema_with = schema::timestamp)]
+    pub created_at: Timestamp,
+}
+
+impl From<&Note> for NoteView {
+    fn from(n: &Note) -> Self {
+        Self {
+            task: n.task.clone(),
+            author: n.author.clone(),
+            kind: n.kind,
+            body: n.body.clone(),
+            created_at: n.created_at,
+        }
+    }
+}
+
+/// Who made a change: an agent, or `musterd` itself. Exactly one field is present.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ActorView {
+    /// The agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(schema_with = schema::agent_id, required = false)]
+    pub agent: Option<AgentId>,
+    /// The part of `musterd` that acted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(schema_with = schema::system_actor, required = false)]
+    pub system: Option<SystemActor>,
+}
+
+impl From<&Actor> for ActorView {
+    fn from(a: &Actor) -> Self {
+        match a {
+            Actor::Agent(id) => Self {
+                agent: Some(id.clone()),
+                system: None,
+            },
+            Actor::System(s) => Self {
+                agent: None,
+                system: Some(*s),
+            },
+            // `Actor` is non_exhaustive; a new kind of actor shows as neither.
+            _ => Self {
+                agent: None,
+                system: None,
+            },
+        }
+    }
+}
+
+/// One change in a task's history. `before` and `after` never carry a token.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HistoryView {
+    /// The event's id; a notice carries it too, so repeats can be dropped.
+    #[schema(schema_with = schema::event_id)]
+    pub id: EventId,
+    /// The task it concerns, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(schema_with = schema::task_id, required = false)]
+    pub task: Option<TaskId>,
+    /// Who made it.
+    pub actor: ActorView,
+    /// What happened.
+    #[schema(schema_with = schema::event_verb)]
+    pub verb: EventVerb,
+    /// The changed fields before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<Object>)]
+    pub before: Option<serde_json::Value>,
+    /// The changed fields after.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<Object>)]
+    pub after: Option<serde_json::Value>,
+    /// `musterd`'s time of the change.
+    #[schema(schema_with = schema::timestamp)]
+    pub at: Timestamp,
+}
+
+impl From<&HistoryEntry> for HistoryView {
+    fn from(e: &HistoryEntry) -> Self {
+        Self {
+            id: e.id.clone(),
+            task: e.task.clone(),
+            actor: (&e.actor).into(),
+            verb: e.verb,
+            before: e.before.clone(),
+            after: e.after.clone(),
+            at: e.at,
+        }
+    }
+}
+
+/// How a repository maps to a project: by its `origin` remote, or by a checkout's
+/// path on one machine. `by` says which; the other fields follow it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case", tag = "by", deny_unknown_fields)]
+pub enum RepoView {
+    /// The `origin` remote URL.
+    Remote {
+        /// The URL.
+        url: String,
+    },
+    /// A path on one machine.
+    Path {
+        /// The machine.
+        #[schema(schema_with = schema::machine)]
+        machine: Machine,
+        /// The absolute path.
+        path: String,
+    },
+}
+
+impl From<RepoView> for RepoMatch {
+    fn from(r: RepoView) -> Self {
+        match r {
+            RepoView::Remote { url } => Self::Remote { url },
+            RepoView::Path { machine, path } => Self::Path { machine, path },
+        }
+    }
+}
+
+impl RepoView {
+    /// The view of a mapping, or `None` for a kind of mapping this API version
+    /// doesn't know.
+    pub fn of(r: &RepoMatch) -> Option<Self> {
+        match r {
+            RepoMatch::Remote { url } => Some(Self::Remote { url: url.clone() }),
+            RepoMatch::Path { machine, path } => Some(Self::Path {
+                machine: machine.clone(),
+                path: path.clone(),
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// A project.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectView {
+    /// The key and task-id prefix, which are the same.
+    #[schema(schema_with = schema::project_key)]
+    pub key: ProjectKey,
+    /// A readable name.
+    pub name: String,
+    /// The repositories that map to it.
+    pub repos: Vec<RepoView>,
+    /// The number the next task will get.
+    #[schema(value_type = u32)]
+    pub next_number: TaskNumber,
+    /// When it was created.
+    #[schema(schema_with = schema::timestamp)]
+    pub created_at: Timestamp,
+}
+
+impl From<&Project> for ProjectView {
+    fn from(p: &Project) -> Self {
+        Self {
+            key: p.key.clone(),
+            name: p.name.clone(),
+            repos: p.repos.iter().filter_map(RepoView::of).collect(),
+            next_number: p.next_number,
+            created_at: p.created_at,
+        }
+    }
+}
+
+/// A subscription.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SubscriptionView {
+    /// The `rex-agent` address told.
+    #[schema(schema_with = schema::agent_id)]
+    pub address: AgentId,
+    /// The project, or every project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(schema_with = schema::project_key, required = false)]
+    pub project: Option<ProjectKey>,
+    /// The notices wanted.
+    #[schema(schema_with = schema::notices)]
+    pub notices: BTreeSet<NoticeKind>,
+    /// When it lapses; never, when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(schema_with = schema::timestamp, required = false)]
+    pub expires_at: Option<Timestamp>,
+}
+
+impl From<&Subscription> for SubscriptionView {
+    fn from(s: &Subscription) -> Self {
+        Self {
+            address: s.address.clone(),
+            project: s.project.clone(),
+            notices: s.notices.clone(),
+            expires_at: s.expires_at,
+        }
+    }
+}
