@@ -45,6 +45,30 @@ jobs:
         run: cargo fmt --all --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      # The tests that need a real server (the testkit's throwaway SurrealDB, docs/testing.md) run
+      # on the pinned release of ADR 0001. The checksum is GitHub's asset digest for
+      # surreal-v4.0.1.linux-amd64.tgz. A new version changes SURREAL_VERSION, the checksum and
+      # PINNED_VERSION in muster-testkit's surreal.rs together. MUSTER_REQUIRE_SURREAL=1 makes a
+      # missing or wrong binary fail those tests instead of skipping them.
+      - name: Install SurrealDB
+        env:
+          SURREAL_VERSION: "4.0.1"
+          SURREAL_SHA256: 9d9d26313bf3f1aeffd066def9493932c79053fc9bca8f1b39f83d511f65577d
+        run: |
+          dir="$RUNNER_TEMP/surrealdb"
+          rm -rf "$dir"
+          mkdir -p "$dir"
+          curl -fsSL -o "$dir/surreal.tgz" \
+            "https://github.com/surrealdb/surrealdb/releases/download/v$SURREAL_VERSION/surreal-v$SURREAL_VERSION.linux-amd64.tgz"
+          echo "$SURREAL_SHA256  $dir/surreal.tgz" | sha256sum --check --strict
+          mkdir "$dir/unpacked"
+          tar -xzf "$dir/surreal.tgz" -C "$dir/unpacked"
+          bin="$(find "$dir/unpacked" -type f -name surreal | head -n 1)"
+          test -n "$bin"
+          chmod +x "$bin"
+          "$bin" version
+          echo "MUSTER_SURREAL_BIN=$bin" >> "$GITHUB_ENV"
+          echo "MUSTER_REQUIRE_SURREAL=1" >> "$GITHUB_ENV"
       - name: Test
         run: cargo test --workspace --all-features --locked
       - name: Docs
