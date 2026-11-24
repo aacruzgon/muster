@@ -24,11 +24,15 @@
 //!   after the rows are fixed and the same `DEFINE FIELD OVERWRITE` is run again (only a
 //!   *different* definition of the field checks again: S1b's audit), so a listed failure of a
 //!   field whose definition the request left as it was, or of a table whose definition and
-//!   fields it left as they were, is from before and isn't this migration's. Running `migrate`
-//!   again after the rows are fixed then resumes it, and a stale entry doesn't block the
-//!   migrations after it. What this can't do is tell, for such a field, whether the rows were
-//!   in fact fixed: a rerun over rows still unfixed records the migration. The failure was
-//!   reported by the run that made it.
+//!   fields it left as they were, is from before, and the listing can't say whether the rows
+//!   were fixed since. So the runner checks such rows itself before it records anything: it
+//!   counts the rows whose value fails the field's type or `ASSERT`, or that hold a key no
+//!   definition declares, and refuses the migration if any do ([`MigrateError::RowsDoNotFit`]).
+//!   Running `migrate` again after the rows are fixed then resumes it, a rerun over rows still
+//!   unfixed fails as the first run did, and a stale entry whose rows were fixed doesn't block
+//!   the migrations after it. A definition the runner can't check that way (one with
+//!   definitions beneath it, or an `ASSERT` that reads more than `$value`) is refused as
+//!   [`MigrateError::CannotRecheck`] rather than recorded.
 //!
 //! It is also where the schema the binary expects is compared with the database's
 //! ([`schema_drift`]), and the store's startup check of the schema version
@@ -36,7 +40,7 @@
 //!
 //! This module is a child of `surreal.rs`, the only code that may run a statement outside a
 //! transaction (`Connection::run` and `run_text` are private to it): its statements are the
-//! migrations' own, and reads of `INFO` and `schema_migration`.
+//! migrations' own, and reads of `INFO`, `schema_migration` and the rows a definition checks.
 
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
@@ -51,6 +55,8 @@ use crate::surreal::{Connection, Param, Stmt, from_datetime, to_datetime};
 const ID: Param = Param::new("id");
 const NAME: Param = Param::new("name");
 const APPLIED_AT: Param = Param::new("applied_at");
+const TB: Param = Param::new("tb");
+const DECLARED: Param = Param::new("declared");
 
 /// Why a migration run stopped.
 #[derive(Debug, thiserror::Error)]
@@ -126,6 +132,11 @@ pub enum MigrateError {
     /// A check the database ran over a table's rows after a definition changed finished with
     /// rows that don't fit: a field's verification (`field` is the field), or the check for
     /// keys no definition declares (`field` is `None`). The migration isn't recorded.
+    ///
+    /// For a failed check the database still lists from an earlier run, the runner counts the
+    /// rows itself (see the module's notes), and `failures` is its count, except for rows
+    /// whose value isn't of the field's type at all: their count is the database's from its
+    /// last check.
     #[error("migration {version:?}: {failures} rows of table {table} don't fit its definitions")]
     RowsDoNotFit {
         /// The migration.
@@ -136,6 +147,26 @@ pub enum MigrateError {
         field: Option<String>,
         /// How many rows didn't fit.
         failures: u64,
+    },
+    /// The database lists a failed check, from an earlier run, of a definition this run left as
+    /// it was, and the runner can't check the rows again itself: the field has definitions
+    /// beneath it, or its `ASSERT` reads more than `$value`. 4.0.1 doesn't check rows again for
+    /// a definition restated unchanged, so recording the migration could record it over rows
+    /// that break it. The migration isn't recorded; once the rows are fixed, a migration that
+    /// changes the definition makes the database check them again.
+    #[error(
+        "migration {version:?}: table {table} lists rows that didn't fit field {field}, \
+         which the runner can't check again ({why})"
+    )]
+    CannotRecheck {
+        /// The migration.
+        version: SchemaVersion,
+        /// The table.
+        table: String,
+        /// The field.
+        field: String,
+        /// Why not.
+        why: &'static str,
     },
     /// `INFO FOR DB` or `INFO FOR TABLE` named a table or index that isn't a plain
     /// identifier, which no migration of Muster's defines.
@@ -507,8 +538,11 @@ async fn settle(
     options: MigrateOptions,
 ) -> Result<(), MigrateError> {
     let deadline = tokio::time::Instant::now() + options.settle_timeout;
+    // The failed checks from before whose rows the runner has found fit, so it counts each
+    // once.
+    let mut rechecked = BTreeSet::new();
     loop {
-        let Some(table) = busy_table(conn, version, before).await? else {
+        let Some(table) = busy_table(conn, version, before, &mut rechecked).await? else {
             return Ok(());
         };
         if tokio::time::Instant::now() >= deadline {
@@ -537,6 +571,7 @@ async fn busy_table(
     conn: &Connection,
     version: SchemaVersion,
     before: &Definitions,
+    rechecked: &mut BTreeSet<(String, Stale)>,
 ) -> Result<Option<String>, MigrateError> {
     let mut busy = None;
     for (table, table_definition) in table_definitions(conn).await? {
@@ -544,10 +579,8 @@ async fn busy_table(
             .run_text(&format!("INFO FOR TABLE {}", ident(&table)?))
             .await?;
         let info: Value = res.take(0)?;
-        let scope = Scope::since(
-            before.0.get(&table),
-            &TableDefinition::new(table_definition, &info),
-        );
+        let now = TableDefinition::new(table_definition, &info);
+        let scope = Scope::since(before.0.get(&table), &now);
         match rewrite_state(&info, &scope) {
             Progress::Done => {}
             Progress::Running => {
@@ -560,6 +593,37 @@ async fn busy_table(
                     field,
                     failures,
                 });
+            }
+            Progress::Recheck(stale) => {
+                for check in stale {
+                    let key = (table.clone(), check.clone());
+                    if rechecked.contains(&key) {
+                        continue;
+                    }
+                    let found = match &check {
+                        Stale::Field { field, listed } => {
+                            recheck_field(conn, version, &table, &now, field, *listed).await?
+                        }
+                        Stale::Undeclared => recheck_undeclared(conn, &table, &now).await?,
+                    };
+                    if let Some(failures) = found {
+                        return Err(MigrateError::RowsDoNotFit {
+                            version,
+                            table,
+                            field: match check {
+                                Stale::Field { field, .. } => Some(field),
+                                Stale::Undeclared => None,
+                            },
+                            failures,
+                        });
+                    }
+                    tracing::debug!(
+                        table,
+                        ?check,
+                        "a failed check from before: the rows fit now"
+                    );
+                    rechecked.insert(key);
+                }
             }
         }
         for index in object_keys(&info, "indexes") {
@@ -608,11 +672,26 @@ enum Progress {
         field: Option<String>,
         failures: u64,
     },
+    /// Nothing running, and checks that finished with failures the request didn't make: they
+    /// are from before, and the rows must be checked again ([`Stale`]).
+    Recheck(Vec<Stale>),
+}
+
+/// A failed check the database lists from before the request, whose rows the runner checks
+/// itself, since 4.0.1 doesn't check them again for a definition restated unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Stale {
+    /// A field's verification, with the failures the database counted.
+    Field { field: String, listed: u64 },
+    /// The check for keys no definition declares.
+    Undeclared,
 }
 
 /// Whether `INFO FOR TABLE` shows a named migration still running, or a check that finished
-/// with failures, as far as `scope` makes them the request's. Running: its `migrations` object lists an unfinished `verification` entry,
-/// or a migrated field that isn't yet in `guaranteed` (docs/spikes/p0-6.md: `{"guaranteed":
+/// with failures, as far as `scope` makes them the request's; those it doesn't are to be
+/// checked again once nothing is running ([`Progress::Recheck`]). Running: its `migrations`
+/// object lists an unfinished `verification` entry, or a migrated field that isn't yet in
+/// `guaranteed` (docs/spikes/p0-6.md: `{"guaranteed":
 /// [], "migrations": [{"field": "report", ...}], "verification": [{"field": "report",
 /// "finished": false, ...}]}` until it completes), or an unfinished `undeclared` check. Failed:
 /// a `verification` entry or the `undeclared` check that is `finished` with `failures` above
@@ -626,6 +705,7 @@ fn rewrite_state(info: &Value, scope: &Scope) -> Progress {
         return Progress::Done;
     };
     let mut running = false;
+    let mut stale = Vec::new();
     match migrations.get("verification") {
         Some(Value::Array(entries)) => {
             for entry in entries {
@@ -640,8 +720,12 @@ fn rewrite_state(info: &Value, scope: &Scope) -> Progress {
                             },
                             _ => None,
                         };
-                        if field.as_deref().is_some_and(|f| !scope.judges_field(f)) {
-                            tracing::debug!(?field, failures, "a failed check from before");
+                        if let Some(f) = field.as_deref().filter(|f| !scope.judges_field(f)) {
+                            tracing::debug!(field = f, failures, "a failed check from before");
+                            stale.push(Stale::Field {
+                                field: f.to_owned(),
+                                listed: failures,
+                            });
                             continue;
                         }
                         return Progress::Failed { field, failures };
@@ -665,6 +749,7 @@ fn rewrite_state(info: &Value, scope: &Scope) -> Progress {
             }
             Check::Failed(failures) => {
                 tracing::debug!(failures, "a failed check for undeclared keys, from before");
+                stale.push(Stale::Undeclared);
             }
         }
     }
@@ -693,9 +778,221 @@ fn rewrite_state(info: &Value, scope: &Scope) -> Progress {
     };
     if unguaranteed {
         Progress::Running
-    } else {
+    } else if stale.is_empty() {
         Progress::Done
+    } else {
+        Progress::Recheck(stale)
     }
+}
+
+/// Counts the rows of `table` whose `field` fails its definition as the table holds it now
+/// (`now`): its type, with `object` read as the empty shape a `SCHEMAFULL` table gives an
+/// object field that isn't `FLEXIBLE` and has no definitions beneath it, and its `ASSERT`
+/// over the value coerced to it. That is 4.0.1's own verification of a field (`exec/migrate.rs`,
+/// `verification_test`), written as a query: a closure whose return type is the field's
+/// coerces each value as a write does, and the `ASSERT` reads it as `$value`. `None` when
+/// every row fits.
+///
+/// A value of the wrong type fails the coercion with an error rather than a count, and then
+/// the count is `listed`, the database's from its last check.
+async fn recheck_field(
+    conn: &Connection,
+    version: SchemaVersion,
+    table: &str,
+    now: &TableDefinition,
+    field: &str,
+    listed: u64,
+) -> Result<Option<u64>, MigrateError> {
+    let cannot = |why| MigrateError::CannotRecheck {
+        version,
+        table: table.to_owned(),
+        field: field.to_owned(),
+        why,
+    };
+    let mut res = conn
+        .run_text(&format!("INFO FOR TABLE {} STRUCTURE", ident(table)?))
+        .await?;
+    let info: Value = res.take(0)?;
+    let Some(test) = FieldTest::of(&info, field, now).map_err(cannot)? else {
+        // No definition, or one with no type, checks nothing.
+        return Ok(None);
+    };
+    let query = format!(
+        "SELECT count() AS n FROM {table} \
+         WHERE !((|$value| ({assert}))((|$value| -> {kind} {{ $value }})({field}))) GROUP ALL",
+        table = ident(table)?,
+        field = ident(field)?,
+        assert = test.assert.as_deref().unwrap_or("true"),
+        kind = test.kind,
+    );
+    match conn.run_text(&query).await {
+        Ok(mut res) => {
+            let counts: Vec<Count> = res.take(0)?;
+            Ok(counts.first().map(|c| c.n).filter(|n| *n > 0))
+        }
+        Err(e) if e.to_string().contains(COERCE_FAILED) => Ok(Some(listed.max(1))),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// How 4.0.1 says a closure's return value isn't of its type.
+const COERCE_FAILED: &str = "Couldn't coerce return value from function `ANONYMOUS`";
+
+#[derive(Debug, SurrealValue)]
+struct Count {
+    n: u64,
+}
+
+/// What a field's verification tests, as query text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FieldTest {
+    /// The field's type, with `object` read as `{}` where the table admits no other keys.
+    kind: String,
+    /// Its `ASSERT`, which reads only `$value`.
+    assert: Option<String>,
+}
+
+impl FieldTest {
+    /// The test of `field` from `INFO FOR TABLE ... STRUCTURE`: `None` for a field with no
+    /// definition or no type, which a verification doesn't check, and why not when the
+    /// runner can't write the test.
+    fn of(info: &Value, field: &str, now: &TableDefinition) -> Result<Option<Self>, &'static str> {
+        let fields = match info {
+            Value::Object(o) => match o.get("fields") {
+                Some(Value::Array(fields)) => fields.iter().collect::<Vec<_>>(),
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        };
+        let text = |entry: &Value, key: &str| match entry {
+            Value::Object(o) => match o.get(key) {
+                Some(Value::String(s)) => Some(s.clone()),
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some(entry) = fields
+            .iter()
+            .find(|entry| text(entry, "name").as_deref() == Some(field))
+        else {
+            return Ok(None);
+        };
+        let Some(kind) = text(entry, "kind") else {
+            return Ok(None);
+        };
+        let beneath = fields.iter().filter_map(|e| text(e, "name")).any(|name| {
+            name.strip_prefix(field)
+                .is_some_and(|rest| rest.starts_with('.') || rest.starts_with('['))
+        });
+        if beneath {
+            return Err("it has definitions beneath it");
+        }
+        let assert = text(entry, "assert");
+        if assert.as_deref().is_some_and(reads_more_than_value) {
+            return Err("its ASSERT reads more than $value");
+        }
+        let flexible = match entry {
+            Value::Object(o) => matches!(o.get("flexible"), Some(Value::Bool(true))),
+            _ => false,
+        };
+        let schemafull = now.table.split_whitespace().any(|w| w == "SCHEMAFULL");
+        let kind = if schemafull && !flexible {
+            empty_objects(&kind)
+        } else {
+            kind
+        };
+        Ok(Some(Self { kind, assert }))
+    }
+}
+
+/// Whether `assert` names a parameter other than `$value`, which the runner's test can't
+/// bind as a write would (4.0.1's verification then tests the type alone). A `$` inside a
+/// string counts too, which only makes the runner refuse to check.
+fn reads_more_than_value(assert: &str) -> bool {
+    let mut rest = assert;
+    while let Some(at) = rest.find('$') {
+        rest = &rest[at + 1..];
+        let end = rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(rest.len());
+        if &rest[..end] != "value" {
+            return true;
+        }
+        rest = &rest[end..];
+    }
+    false
+}
+
+/// `kind` with each `object` outside a string literal written `{}`, the shape a `SCHEMAFULL`
+/// table gives an object with no definitions beneath it: it admits no key (4.0.1,
+/// `fold_children`).
+fn empty_objects(kind: &str) -> String {
+    let mut out = String::with_capacity(kind.len());
+    let mut quote: Option<char> = None;
+    let mut word = String::new();
+    let flush = |word: &mut String, out: &mut String| {
+        if word == "object" {
+            out.push_str("{}");
+        } else {
+            out.push_str(word);
+        }
+        word.clear();
+    };
+    for c in kind.chars() {
+        match quote {
+            Some(q) => {
+                out.push(c);
+                if c == q {
+                    quote = None;
+                }
+            }
+            None if c.is_ascii_alphanumeric() || c == '_' => word.push(c),
+            None => {
+                flush(&mut word, &mut out);
+                if c == '\'' || c == '"' {
+                    quote = Some(c);
+                }
+                out.push(c);
+            }
+        }
+    }
+    flush(&mut word, &mut out);
+    out
+}
+
+/// Counts the rows of `table` that hold a top-level key no definition of `now` declares,
+/// other than `id`, `in` and `out`: 4.0.1's check for undeclared keys (`exec/migrate.rs`,
+/// `holds_undeclared_key`), written as a query. `None` when no row does.
+async fn recheck_undeclared(
+    conn: &Connection,
+    table: &str,
+    now: &TableDefinition,
+) -> Result<Option<u64>, MigrateError> {
+    let declared: BTreeSet<String> = now
+        .fields
+        .keys()
+        .map(|name| {
+            name.split(['.', '['])
+                .next()
+                .unwrap_or(name)
+                .trim_matches('`')
+                .to_owned()
+        })
+        .chain(["id", "in", "out"].map(str::to_owned))
+        .collect();
+    let mut res = conn
+        .run(
+            Stmt::new(
+                "SELECT count() AS n FROM type::table($tb) \
+                 WHERE array::len(array::complement(object::keys($this), $declared)) > 0 \
+                 GROUP ALL",
+            )
+            .bind(TB, ident(table)?.to_owned())
+            .bind(DECLARED, declared.into_iter().collect::<Vec<_>>()),
+        )
+        .await?;
+    let counts: Vec<Count> = res.take(0)?;
+    Ok(counts.first().map(|c| c.n).filter(|n| *n > 0))
 }
 
 /// One check's state: `{failures, finished}`.
@@ -1372,7 +1669,8 @@ mod tests {
 
     /// A failed check that 4.0.1 keeps listing is the request's only if the request changed
     /// what it checks: the field's definition, or the table's definition or fields for the
-    /// check for undeclared keys.
+    /// check for undeclared keys. The rest are from before, and the runner checks their rows
+    /// again itself.
     #[test]
     fn a_failed_check_is_judged_only_when_the_request_changed_what_it_checks() {
         let info = Value::from_t(serde_json::json!({
@@ -1398,9 +1696,22 @@ mod tests {
             failures,
         };
 
-        // Nothing changed: all three are from before.
+        // Nothing changed: all three are from before, to be checked again.
         let same = Scope::since(Some(&before), &before.clone());
-        assert_eq!(rewrite_state(&info, &same), Progress::Done);
+        assert_eq!(
+            rewrite_state(&info, &same),
+            Progress::Recheck(vec![
+                Stale::Field {
+                    field: "a".to_owned(),
+                    listed: 1
+                },
+                Stale::Field {
+                    field: "b".to_owned(),
+                    listed: 2
+                },
+                Stale::Undeclared,
+            ])
+        );
 
         // `b` was redefined: its failure is the request's, and the rest are still stale.
         let redefined = def(
@@ -1446,6 +1757,74 @@ mod tests {
                            "verification": [{"failures": 0, "field": "a", "finished": false}]}
         }));
         assert_eq!(rewrite_state(&running, &same), Progress::Running);
+        // And a stale failure is checked only once nothing is running.
+        let stale_and_running = Value::from_t(serde_json::json!({
+            "migrations": {"guaranteed": [], "migrations": [],
+                           "verification": [{"failures": 1, "field": "a", "finished": true},
+                                            {"failures": 0, "field": "b", "finished": false}]}
+        }));
+        assert_eq!(rewrite_state(&stale_and_running, &same), Progress::Running);
+    }
+
+    /// The runner's own check of a field is 4.0.1's verification as a query: the type, with
+    /// `object` the empty shape where a `SCHEMAFULL` table admits no other key, and an
+    /// `ASSERT` that reads only `$value`; anything else it refuses to write.
+    #[test]
+    fn a_field_test_is_written_only_when_it_is_the_whole_test() {
+        let schemafull = TableDefinition {
+            table: "DEFINE TABLE t TYPE NORMAL SCHEMAFULL PERMISSIONS NONE".to_owned(),
+            fields: BTreeMap::new(),
+        };
+        let schemaless = TableDefinition {
+            table: "DEFINE TABLE t TYPE ANY SCHEMALESS PERMISSIONS NONE".to_owned(),
+            fields: BTreeMap::new(),
+        };
+        let info = |fields: serde_json::Value| Value::from_t(serde_json::json!({"fields": fields}));
+        let one = info(serde_json::json!([
+            {"name": "n", "kind": "int", "assert": "$value > 5"},
+            {"name": "o", "kind": "option<object | 'object'>"},
+            {"name": "f", "kind": "object", "flexible": true},
+            {"name": "u"},
+            {"name": "p", "kind": "object"},
+            {"name": "p.q", "kind": "int"},
+            {"name": "r", "kind": "int", "assert": "$value > $this.n"},
+        ]));
+        let test = |field, table| FieldTest::of(&one, field, table);
+        assert_eq!(
+            test("n", &schemafull),
+            Ok(Some(FieldTest {
+                kind: "int".to_owned(),
+                assert: Some("$value > 5".to_owned())
+            }))
+        );
+        // `object` is the empty shape on a SCHEMAFULL table, but not inside a string, not
+        // for a FLEXIBLE field, and not on a SCHEMALESS table.
+        assert_eq!(
+            test("o", &schemafull).unwrap().unwrap().kind,
+            "option<{} | 'object'>"
+        );
+        assert_eq!(
+            test("o", &schemaless).unwrap().unwrap().kind,
+            "option<object | 'object'>"
+        );
+        assert_eq!(test("f", &schemafull).unwrap().unwrap().kind, "object");
+        // No type, or no definition: nothing to check.
+        assert_eq!(test("u", &schemafull), Ok(None));
+        assert_eq!(test("gone", &schemafull), Ok(None));
+        // What the query can't test as 4.0.1 does is refused, not passed.
+        assert_eq!(test("p", &schemafull), Err("it has definitions beneath it"));
+        assert_eq!(
+            test("r", &schemafull),
+            Err("its ASSERT reads more than $value")
+        );
+        assert!(!reads_more_than_value("$value > 5 AND $value < 10"));
+        assert!(reads_more_than_value("$value > $other"));
+        assert!(reads_more_than_value("$values > 1"));
+        assert_eq!(empty_objects("array<object>"), "array<{}>");
+        assert_eq!(
+            empty_objects("objects | \"object\""),
+            "objects | \"object\""
+        );
     }
 
     /// A migration that leaves rows its new definition refuses fails at once with how many,
