@@ -8,9 +8,14 @@
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use clap::Subcommand;
 use muster_core::Machine;
+use muster_store::Store;
+
+use crate::AppState;
+use crate::auth::MachineTokens;
 
 /// `musterd admin`.
 #[derive(Debug, Subcommand)]
@@ -66,6 +71,23 @@ pub enum TokenCommand {
 pub fn run(command: &Admin, config: &Path) -> anyhow::Result<ExitCode> {
     let _ = config;
     anyhow::bail!("`musterd admin` isn't built yet (roadmap task D5): {command:?}")
+}
+
+/// The admin socket, `$XDG_RUNTIME_DIR/musterd/admin.sock`, served by the running
+/// `musterd` beside the API (docs/topology.md, "Addresses and ports"): `expire-all` over
+/// the store, and `token rotate`, which swaps a hash in `tokens` (the API's own, so the old
+/// token stops working at once) and in the file. [`crate::serve_with_store`] runs it beside
+/// the API and drops it when the API stops; if it returns first, with an error or without,
+/// the server stops too. D5 fills it.
+///
+/// # Errors
+/// Until D5, never: there is no socket yet, and it waits until the server stops.
+pub async fn serve_socket<S: Store + 'static>(
+    state: AppState<S>,
+    tokens: Arc<MachineTokens>,
+) -> anyhow::Result<()> {
+    let _ = (state, tokens);
+    std::future::pending().await
 }
 
 #[cfg(test)]
