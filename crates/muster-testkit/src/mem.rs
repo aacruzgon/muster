@@ -128,6 +128,71 @@ fn not_found_task(id: &TaskId) -> StoreError {
     StoreError::NotFound(Missing::Task(id.clone()))
 }
 
+/// The hosts known to treat the path of a repository as case-insensitive. Any other host,
+/// a self-hosted server above all, may be case-sensitive, so its paths are compared as
+/// they are.
+const CASE_INSENSITIVE_PATHS: [&str; 4] =
+    ["github.com", "gitlab.com", "codeberg.org", "bitbucket.org"];
+
+/// A remote URL in one spelling: no scheme, user or port, `/` between the host and the
+/// path, no trailing `/` or `.git`, the host in lower case and the path in lower case
+/// only on a host in [`CASE_INSENSITIVE_PATHS`].
+///
+/// The CLI's `canonical_remote` (`crates/muster/src/commands/shared/repo.rs`) is the same
+/// rule, and a test there holds the two equal ([`same_remote`]). It is repeated here
+/// because the CLI doesn't depend on a store and the store doesn't depend on the API
+/// crate. SurrealDB's store (S6) has to apply the same rule.
+fn canonical_remote(url: &str) -> String {
+    let url = url.trim();
+    let (scheme, rest) = url
+        .split_once("://")
+        .map_or((false, url), |(_, rest)| (true, rest));
+    let rest = match rest.split_once('@') {
+        Some((user, after)) if !user.contains('/') => after,
+        _ => rest,
+    };
+    let (host, path) = if scheme {
+        let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+        let host = match host.rsplit_once(':') {
+            Some((name, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
+                name
+            }
+            _ => host,
+        };
+        (host, path.trim_start_matches('/'))
+    } else {
+        match rest.find(['/', ':']) {
+            Some(at) => (&rest[..at], rest[at + 1..].trim_start_matches('/')),
+            None => (rest, ""),
+        }
+    };
+    let host = host.to_lowercase();
+    let path = path.trim_end_matches('/');
+    let path = if CASE_INSENSITIVE_PATHS.contains(&host.as_str()) {
+        path.to_lowercase()
+    } else {
+        path.to_owned()
+    };
+    let path = path.strip_suffix(".git").unwrap_or(&path);
+    format!("{host}/{path}")
+}
+
+/// Whether two remote URLs name one repository under its host's rule: the host ignores
+/// case, the path only on `github.com`, `gitlab.com`, `codeberg.org` and `bitbucket.org`,
+/// and the transport, user, port, a trailing `/` and `.git` never matter.
+pub fn same_remote(a: &str, b: &str) -> bool {
+    canonical_remote(a) == canonical_remote(b)
+}
+
+/// Whether two mappings are one: remotes under [`same_remote`], paths on one machine
+/// exactly.
+fn same_repo(a: &RepoMatch, b: &RepoMatch) -> bool {
+    match (a, b) {
+        (RepoMatch::Remote { url: a }, RepoMatch::Remote { url: b }) => same_remote(a, b),
+        _ => a == b,
+    }
+}
+
 /// What the policy a request's own lease makes: the lease asked for, the rest as
 /// configured by default.
 fn policy(lease: Lease) -> LeasePolicy {
@@ -1641,7 +1706,7 @@ impl Store for MemStore {
         self.lock()
             .projects
             .values()
-            .find(|p| p.repos.contains(repo))
+            .find(|p| p.repos.iter().any(|r| same_repo(r, repo)))
             .cloned()
             .ok_or(StoreError::NotFound(Missing::RepoProject))
     }
@@ -1677,12 +1742,24 @@ impl Store for MemStore {
         respond: Respond<'_, Project>,
     ) -> StoreResult<Written<Project>> {
         self.write(ctx, respond, |tx| {
+            if !tx.st.projects.contains_key(key) {
+                return Err(StoreError::NotFound(Missing::Project(key.clone())));
+            }
+            // A remote maps to one project, and a path on one machine to one.
+            if let Some(holder) = tx
+                .st
+                .projects
+                .values()
+                .find(|p| p.key != *key && p.repos.iter().any(|r| same_repo(r, &repo)))
+            {
+                return Err(StoreError::RepoMapped(holder.key.clone()));
+            }
             let project = tx
                 .st
                 .projects
                 .get_mut(key)
                 .ok_or_else(|| StoreError::NotFound(Missing::Project(key.clone())))?;
-            if !project.repos.contains(&repo) {
+            if !project.repos.iter().any(|r| same_repo(r, &repo)) {
                 project.repos.push(repo);
             }
             Ok(project.clone())

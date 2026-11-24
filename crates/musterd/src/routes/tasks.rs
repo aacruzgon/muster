@@ -14,7 +14,7 @@ use muster_store::{EditGuard, NewTask, ReadyQuery, Store, TaskFilter, TaskPatch}
 
 use super::support::{Query, Seen, TaskPath, Write, json, reply, stored, task_view};
 use crate::AppState;
-use crate::error::ApiResult;
+use crate::error::{ApiError, ApiResult};
 
 /// How many tasks `ready` and `search` list when the request names no limit.
 const DEFAULT_LIMIT: NonZeroU32 = NonZeroU32::new(20).unwrap();
@@ -152,8 +152,9 @@ pub(super) async fn show<S: Store + 'static>(
                 .events(&id)
                 .await?
                 .iter()
-                .map(HistoryView::from)
-                .collect(),
+                .map(HistoryView::try_from)
+                .collect::<Result<_, _>>()
+                .map_err(|e| ApiError::internal(e.to_string()))?,
         )
     } else {
         None

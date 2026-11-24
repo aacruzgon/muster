@@ -371,6 +371,10 @@ pub enum StoreError {
     /// A project with this key exists.
     #[error("project {0} exists")]
     ProjectExists(ProjectKey),
+    /// The repository is mapped to another project, which this names: a remote maps to
+    /// one project, and a path on one machine to one ([`Store::map_repo`]).
+    #[error("already mapped to project {0}")]
+    RepoMapped(ProjectKey),
     /// The edge exists.
     #[error("the edge exists")]
     LinkExists,
@@ -417,6 +421,7 @@ impl StoreError {
             | Self::DuplicateWithoutEdge
             | Self::DuplicateEdgeKept
             | Self::ProjectExists(_)
+            | Self::RepoMapped(_)
             | Self::LinkExists
             | Self::Link(_)
             | Self::Cycle
@@ -856,7 +861,13 @@ pub trait Store: Send + Sync {
     fn projects(&self) -> impl Future<Output = StoreResult<Vec<Project>>> + Send;
     /// One project.
     fn project(&self, key: &ProjectKey) -> impl Future<Output = StoreResult<Project>> + Send;
-    /// The project a repository maps to.
+    /// The project a repository maps to: for a remote, the project that maps the same
+    /// remote under [`Store::map_repo`]'s rule (the host ignoring case, the path ignoring
+    /// it only on `github.com`, `gitlab.com`, `codeberg.org` and `bitbucket.org`); for a
+    /// path, the project that maps that path on that machine.
+    ///
+    /// # Errors
+    /// [`StoreError::NotFound`] when no project maps it.
     fn project_for_repo(
         &self,
         repo: &RepoMatch,
@@ -870,6 +881,19 @@ pub trait Store: Send + Sync {
         respond: Respond<'_, Project>,
     ) -> impl Future<Output = StoreResult<Written<Project>>> + Send;
     /// Maps a repository to a project.
+    ///
+    /// **A remote maps to one project, and so does a path on one machine.** Two remotes
+    /// are one when they differ only in the transport, the user, the port, a trailing
+    /// `/` or `.git`, or case: always in the host, and in the path only on `github.com`,
+    /// `gitlab.com`, `codeberg.org` and `bitbucket.org`, since any other host, a
+    /// self-hosted server above all, may be case-sensitive. A path is unique per machine
+    /// and path, compared exactly. Mapping what is already mapped to the same project
+    /// changes nothing; mapping what another project maps is refused.
+    ///
+    /// # Errors
+    /// - [`StoreError::NotFound`] when the project doesn't exist;
+    /// - [`StoreError::RepoMapped`], naming the other project, when it maps the
+    ///   repository already (exit code 1, as a project that exists).
     fn map_repo(
         &self,
         ctx: &WriteContext,
@@ -983,7 +1007,8 @@ mod tests {
             (StoreError::TokenAndForce, BadInput),
             (StoreError::DuplicateWithoutEdge, BadInput),
             (StoreError::DuplicateEdgeKept, BadInput),
-            (StoreError::ProjectExists(key), BadInput),
+            (StoreError::ProjectExists(key.clone()), BadInput),
+            (StoreError::RepoMapped(key), BadInput),
             (StoreError::LinkExists, BadInput),
             (StoreError::Link(muster_core::LinkError::ToItself), BadInput),
             (StoreError::Cycle, BadInput),

@@ -81,12 +81,9 @@ fn places(value: &serde_json::Value, at: String, into: &mut Vec<(String, serde_j
 }
 
 /// Whether the schema leaves `at` open, so that any value is valid there: an event's
-/// `before` and `after` are the fields it changed, whatever they are (`HistoryView`), and
-/// a repo mapping's variants don't refuse other fields (`RepoView`, #39's audit).
-fn open_at(at: &str, mutation: &str) -> bool {
-    let free = at.contains("/before") || at.contains("/after");
-    let repo = mutation == "extra" && at.starts_with("/repos/");
-    free || repo
+/// `before` and `after` are the fields it changed, whatever they are (`HistoryView`).
+fn open_at(at: &str) -> bool {
+    at.contains("/before") || at.contains("/after")
 }
 
 /// Every golden, broken one place at a time, fails its schema: a value of the wrong type
@@ -109,13 +106,13 @@ fn every_golden_broken_in_any_one_place_is_invalid() {
             } else {
                 *broken.pointer_mut(&at).unwrap() = wrong;
             }
-            if !open_at(&at, "type") {
+            if !open_at(&at) {
                 assert!(
                     check(schema, &broken).is_err(),
                     "{name}: a wrong type at {at}"
                 );
             }
-            if value.is_object() && !open_at(&at, "extra") {
+            if value.is_object() && !open_at(&at) {
                 let mut broken = golden.clone();
                 let object = if at.is_empty() {
                     &mut broken

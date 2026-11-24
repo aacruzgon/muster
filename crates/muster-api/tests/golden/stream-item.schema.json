@@ -1,23 +1,41 @@
 {
   "ActorView": {
-    "additionalProperties": false,
     "description": "Who made a change: an agent, or `musterd` itself. Exactly one field is present.",
-    "properties": {
-      "agent": {
-        "description": "An agent, machine:name, such as mac:w-build-3",
-        "pattern": "^[a-z][a-z0-9-]{0,31}:[A-Za-z0-9][A-Za-z0-9._-]{0,47}$",
-        "type": "string"
-      },
-      "system": {
-        "description": "Something musterd does on its own",
-        "enum": [
-          "reaper",
-          "admin"
+    "oneOf": [
+      {
+        "additionalProperties": false,
+        "description": "An agent made it.",
+        "properties": {
+          "agent": {
+            "description": "An agent, machine:name, such as mac:w-build-3",
+            "pattern": "^[a-z][a-z0-9-]{0,31}:[A-Za-z0-9][A-Za-z0-9._-]{0,47}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "agent"
         ],
-        "type": "string"
+        "type": "object"
+      },
+      {
+        "additionalProperties": false,
+        "description": "`musterd` made it, by itself.",
+        "properties": {
+          "system": {
+            "description": "Something musterd does on its own",
+            "enum": [
+              "reaper",
+              "admin"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "system"
+        ],
+        "type": "object"
       }
-    },
-    "type": "object"
+    ]
   },
   "HistoryView": {
     "additionalProperties": false,

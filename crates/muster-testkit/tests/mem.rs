@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use jiff::{SignedDuration, Timestamp};
 use muster_core::{
     Actor, AgentId, AgentKind, BlockedOn, ClaimEpoch, ClaimMode, ClaimToken, Credential, EventVerb,
-    Lease, LeaseLost, Link, LinkKind, NotReady, NoteKind, NoticeKind, Outcome, Priority,
+    Lease, LeaseLost, Link, LinkKind, NotReady, NoteKind, NoticeKind, Outcome, Priority, Project,
     ProjectKey, ProjectName, RenewMode, Repeat, RepoMatch, RuleViolation, SearchField, SearchText,
     Status, Subscription, SystemActor, Task, TaskId, TaskKind, Title, Versionstamp,
 };
@@ -2670,6 +2670,153 @@ async fn projects_are_created_once_and_map_repositories() {
         fx.store.project(&key("nope")).await,
         Err(StoreError::NotFound(Missing::Project(_)))
     ));
+}
+
+/// A second project, `other`, beside the fixture's `pj`.
+async fn with_other(fx: &Fx) {
+    let w = fx
+        .store
+        .create_project(&fx.ctx("mac:setup"), key("other"), name("Other"), &rsp)
+        .await
+        .unwrap();
+    let _ = fresh(w);
+}
+
+fn remote(url: &str) -> RepoMatch {
+    RepoMatch::Remote { url: url.into() }
+}
+
+fn path(machine: &str, path: &str) -> RepoMatch {
+    RepoMatch::Path {
+        machine: machine.parse().unwrap(),
+        path: path.into(),
+    }
+}
+
+async fn project_of(fx: &Fx, repo: RepoMatch) -> StoreResult<Project> {
+    fx.store.project_for_repo(&repo).await
+}
+
+async fn project_at(fx: &Fx, machine: &str, p: &str) -> StoreResult<Project> {
+    project_of(fx, path(machine, p)).await
+}
+
+async fn map(fx: &Fx, project: &str, repo: RepoMatch) -> StoreResult<Project> {
+    Ok(fresh(
+        fx.store
+            .map_repo(&fx.ctx("mac:a"), &key(project), repo, &rsp)
+            .await?,
+    ))
+}
+
+#[tokio::test]
+async fn a_remote_maps_to_one_project() {
+    let fx = Fx::new().await;
+    with_other(&fx).await;
+    map(&fx, "pj", remote("git@github.com:Org/Repo.git"))
+        .await
+        .unwrap();
+    // Another project can't map the same remote, however it is spelled: the refusal
+    // names the project that holds it, and nothing is written.
+    for url in [
+        "git@github.com:Org/Repo.git",
+        "https://github.com/Org/Repo",
+        "ssh://git@github.com:22/Org/Repo.git",
+        // GitHub ignores case in the host and in the path.
+        "https://GitHub.com/org/repo",
+        "git@github.com:ORG/REPO",
+    ] {
+        let err = map(&fx, "other", remote(url)).await.unwrap_err();
+        assert!(
+            matches!(&err, StoreError::RepoMapped(holder) if *holder == key("pj")),
+            "{url}: {err}"
+        );
+        assert_eq!(err.exit_code(), muster_core::ExitCode::BadInput);
+    }
+    let other = fx.store.project(&key("other")).await.unwrap();
+    assert_eq!(other.repos, Vec::<RepoMatch>::new());
+    // The same project may map it again, in another spelling, and gains nothing.
+    let again = map(&fx, "pj", remote("https://github.com/org/repo.git"))
+        .await
+        .unwrap();
+    assert_eq!(again.repos, [remote("git@github.com:Org/Repo.git")]);
+    // A different repository is another matter.
+    map(&fx, "other", remote("git@github.com:Org/Other.git"))
+        .await
+        .unwrap();
+    // The lookup follows the same rule.
+    let found = fx
+        .store
+        .project_for_repo(&remote("https://GITHUB.com/ORG/repo"))
+        .await
+        .unwrap();
+    assert_eq!(found.key, key("pj"));
+}
+
+#[tokio::test]
+async fn a_remote_on_a_case_sensitive_host_keeps_the_case_of_its_path() {
+    let fx = Fx::new().await;
+    with_other(&fx).await;
+    map(&fx, "pj", remote("git@git.example.com:Org/Repo.git"))
+        .await
+        .unwrap();
+    // A self-hosted server may tell `Org/Repo` and `org/repo` apart, so both can be
+    // mapped, each to its project; the host's case alone is no difference.
+    map(&fx, "other", remote("https://git.example.com/org/repo"))
+        .await
+        .unwrap();
+    let err = map(&fx, "other", remote("https://GIT.example.com/Org/Repo"))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, StoreError::RepoMapped(holder) if holder == key("pj")));
+    assert_eq!(
+        project_of(&fx, remote("https://git.example.com/org/repo"))
+            .await
+            .unwrap()
+            .key,
+        key("other")
+    );
+    assert_eq!(
+        project_of(&fx, remote("https://git.example.com/Org/Repo"))
+            .await
+            .unwrap()
+            .key,
+        key("pj")
+    );
+    assert!(matches!(
+        project_of(&fx, remote("https://git.example.com/ORG/REPO")).await,
+        Err(StoreError::NotFound(Missing::RepoProject))
+    ));
+}
+
+#[tokio::test]
+async fn a_path_maps_to_one_project_per_machine() {
+    let fx = Fx::new().await;
+    with_other(&fx).await;
+    map(&fx, "pj", path("mac", "/work/b")).await.unwrap();
+    let err = map(&fx, "other", path("mac", "/work/b")).await.unwrap_err();
+    assert!(matches!(err, StoreError::RepoMapped(holder) if holder == key("pj")));
+    // Another machine's path, and a path that differs in case, are other paths.
+    map(&fx, "other", path("debian", "/work/b")).await.unwrap();
+    map(&fx, "other", path("mac", "/work/B")).await.unwrap();
+    assert_eq!(
+        project_at(&fx, "mac", "/work/b").await.unwrap().key,
+        key("pj")
+    );
+    assert_eq!(
+        project_at(&fx, "debian", "/work/b").await.unwrap().key,
+        key("other")
+    );
+    assert_eq!(
+        project_at(&fx, "mac", "/work/B").await.unwrap().key,
+        key("other")
+    );
+    // A refused mapping leaves nothing in the project that asked.
+    let other = fx.store.project(&key("other")).await.unwrap();
+    assert_eq!(
+        other.repos,
+        [path("debian", "/work/b"), path("mac", "/work/B")]
+    );
 }
 
 #[tokio::test]
