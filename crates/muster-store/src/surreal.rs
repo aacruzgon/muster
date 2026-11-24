@@ -12,6 +12,8 @@
 //!   transaction runs on a `clone()` of that token session, and a new connection with a fresh
 //!   token replaces it before the token expires, or when it is found expired;
 //! - no parameter is named `$token`, `$auth`, `$session` or `$access` ([`Param`]);
+//! - [`Tx::run`] sends no query whose text holds a `DEFINE`, `ALTER` or `REMOVE` statement,
+//!   however it was built: only migrations change the schema;
 //! - every store call has a deadline, [`ConnectOptions::transaction_timeout`] (2 seconds), over
 //!   its transaction and conflict retries; a transaction still running when it passes is
 //!   cancelled, and the call ends in [`StoreError::Unavailable`] (docs/concurrency.md, "Retries
@@ -22,8 +24,8 @@
 //! Only this module and its child [`migrate`] run statements outside a transaction
 //! (`Connection::run` is private to them, and `Connection::run_text`, which the migrations go
 //! through and which takes any text, to [`migrate`]), so the store tasks' modules, which get a
-//! [`SurrealStore`] and never a [`Connection`], can't bypass the read-only and cancel-on-error
-//! rules.
+//! [`SurrealStore`] and never a [`Connection`], can't bypass the read-only, cancel-on-error
+//! and no-schema-statement rules.
 //!
 //! `impl Store` calls one function per method, in the module of the task that fills it in
 //! (docs/roadmap.md, "One owner per crate root"), so those tasks never edit this file.
@@ -40,8 +42,9 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use jiff::Timestamp;
 use muster_core::{
-    ClaimToken, ClockCheck, HistoryEntry, Lease, Link, Note, NoteKind, Project, ProjectKey,
-    ProjectName, RepoMatch, SearchText, Subscription, Task, TaskId, Versionstamp, check_clock,
+    ClaimToken, ClockCheck, HistoryEntry, InvariantViolation, Lease, Link, Note, NoteKind, Project,
+    ProjectKey, ProjectName, RepoMatch, SearchText, Subscription, Task, TaskId, Versionstamp,
+    check_clock,
 };
 use surrealdb::Surreal;
 use surrealdb::engine::any::{self, Any};
@@ -493,6 +496,252 @@ impl Stmt {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Schema statements
+// ---------------------------------------------------------------------------------------------
+
+/// The SurrealQL verbs that change the schema.
+const SCHEMA_VERBS: [&str; 3] = ["DEFINE", "ALTER", "REMOVE"];
+
+/// Every word SurrealDB 4.0.1's parser takes right after one of [`SCHEMA_VERBS`]
+/// (`surrealdb-parser-next`, `parse/stmt/{define,alter,remove}.rs`, with the aliases `NS`,
+/// `DB` and `TB`), for the three verbs together. Before any other word, a verb is no statement.
+const SCHEMA_TARGETS: [&str; 22] = [
+    "ACCESS",
+    "ANALYZER",
+    "API",
+    "BUCKET",
+    "CONFIG",
+    "DATABASE",
+    "DB",
+    "EVENT",
+    "EXTENSION",
+    "FIELD",
+    "FUNCTION",
+    "INDEX",
+    "MODULE",
+    "NAMESPACE",
+    "NS",
+    "PARAM",
+    "SEQUENCE",
+    "SYSTEM",
+    "TABLE",
+    "TB",
+    "TYPE",
+    "USER",
+];
+
+/// The first schema statement in a query's text, as its verb and what it changes: a `DEFINE`,
+/// `ALTER` or `REMOVE`, in any case, with one of [`SCHEMA_TARGETS`] after it and only
+/// whitespace and comments between. It counts anywhere, not only where a statement starts,
+/// since SurrealDB runs one wherever it takes a value (`RETURN REMOVE TABLE x`,
+/// `IF true THEN DEFINE ... END`).
+///
+/// Words in string literals, comments, escaped names (`` `...` ``, `⟨...⟩`) and parameter
+/// names don't count, read as 4.0.1's lexer reads them. The body of an `r"..."` string is read
+/// as query text, since the database parses it as a record id, whose key may hold statements.
+///
+/// Its limits:
+///
+/// - A `/` may open a regex literal, and `function(` a script, neither of which this lexes. A
+///   query with one of them outside its strings and comments is refused if the words of a
+///   statement are anywhere in it, in a string or a comment too.
+/// - It reads the query's text, not what the database parses from a value while it runs it
+///   (`eval::surql`, `type::field`, a script's own queries).
+fn schema_statement(sql: &str) -> Option<(&'static str, &'static str)> {
+    let mut rest = skip_trivia(sql);
+    // The word just read, when the last token was one.
+    let mut word_before: Option<&str> = None;
+    while let Some((lexeme, after)) = first_lexeme(rest) {
+        let before = word_before.take();
+        match lexeme {
+            Lexeme::Word(word) => {
+                if let Some(verb) = before.and_then(schema_verb)
+                    && let Some(target) = schema_target(word)
+                {
+                    return Some((verb, target));
+                }
+                word_before = Some(word);
+            }
+            Lexeme::Quoted(body) => {
+                if before.is_some_and(|w| spells(w, "r"))
+                    && let Some(found) = schema_statement(&unescape(body))
+                {
+                    return Some(found);
+                }
+            }
+            Lexeme::Symbol('/') => return schema_words_anywhere(sql),
+            Lexeme::Symbol('(') if before.is_some_and(|w| spells(w, "function")) => {
+                return schema_words_anywhere(sql);
+            }
+            Lexeme::Name | Lexeme::Symbol(_) => {}
+        }
+        rest = skip_trivia(after);
+    }
+    None
+}
+
+/// The first schema verb followed by a target anywhere in `sql`, whatever it is inside, as
+/// written or with its backslash escapes read: [`schema_statement`]'s answer for text it can't
+/// lex.
+fn schema_words_anywhere(sql: &str) -> Option<(&'static str, &'static str)> {
+    let find = |mut text: &str| {
+        while let Some(start) = text.find(is_word) {
+            let (word, after) = split_word(&text[start..]);
+            if let Some(verb) = schema_verb(word)
+                && let Some(target) = schema_target(split_word(skip_trivia(after)).0)
+            {
+                return Some((verb, target));
+            }
+            text = after;
+        }
+        None
+    };
+    find(sql).or_else(|| find(&unescape(sql)))
+}
+
+/// Whether `word` is `keyword`, in any case, as 4.0.1 may lex it: alone, or at the end of a
+/// run that starts with a digit, since in a record key such as `a:-1xDEFINE` the lexer drops
+/// the letter after the digits and reads the keyword on its own.
+fn spells(word: &str, keyword: &str) -> bool {
+    word.eq_ignore_ascii_case(keyword)
+        || (word.starts_with(|c: char| c.is_ascii_digit())
+            && word
+                .len()
+                .checked_sub(keyword.len())
+                .and_then(|at| word.get(at..))
+                .is_some_and(|end| end.eq_ignore_ascii_case(keyword)))
+}
+
+fn schema_verb(word: &str) -> Option<&'static str> {
+    SCHEMA_VERBS.into_iter().find(|verb| spells(word, verb))
+}
+
+fn schema_target(word: &str) -> Option<&'static str> {
+    SCHEMA_TARGETS
+        .into_iter()
+        .find(|target| word.eq_ignore_ascii_case(target))
+}
+
+/// One token of a query, as far as [`schema_statement`] tells them apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lexeme<'a> {
+    /// A run of ASCII letters, digits and `_`: a keyword, a name or a number.
+    Word(&'a str),
+    /// A string literal's contents, between its quotes. A prefix such as `r` is a
+    /// [`Lexeme::Word`] before it.
+    Quoted(&'a str),
+    /// An escaped name or a parameter, never a keyword.
+    Name,
+    /// Any other character.
+    Symbol(char),
+}
+
+/// A character of a keyword or an unescaped name: 4.0.1's are ASCII.
+fn is_word(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+/// The word `text` starts with, empty if it starts with none, and the text after it.
+fn split_word(text: &str) -> (&str, &str) {
+    text.split_at(text.find(|c| !is_word(c)).unwrap_or(text.len()))
+}
+
+/// `text` after its leading whitespace and comments, as 4.0.1 skips them: ASCII whitespace
+/// (vertical tab and form feed included) and U+00A0; `#`, `--` and `//` up to a newline, and
+/// no other line break; `/* */`, which doesn't nest.
+fn skip_trivia(mut text: &str) -> &str {
+    loop {
+        text = text.trim_start_matches([' ', '\t', '\n', '\r', '\u{b}', '\u{c}', '\u{a0}']);
+        if text.starts_with('#') || text.starts_with("--") || text.starts_with("//") {
+            text = text.find('\n').map_or("", |end| &text[end..]);
+        } else if let Some(comment) = text.strip_prefix("/*") {
+            text = comment.split_once("*/").map_or("", |(_, after)| after);
+        } else {
+            return text;
+        }
+    }
+}
+
+/// The contents of a string or escaped name that `text` is inside, up to the first `close` no
+/// backslash escapes, and the text after it. An unclosed one takes the rest.
+fn split_delimited(text: &str, close: char) -> (&str, &str) {
+    let mut chars = text.char_indices();
+    while let Some((at, c)) = chars.next() {
+        if c == '\\' {
+            chars.next();
+        } else if c == close {
+            return (&text[..at], &text[at + c.len_utf8()..]);
+        }
+    }
+    (text, "")
+}
+
+/// The token `text` starts with, which is not whitespace or a comment, and the text after it.
+fn first_lexeme(text: &str) -> Option<(Lexeme<'_>, &str)> {
+    let mut chars = text.chars();
+    let first = chars.next()?;
+    let rest = chars.as_str();
+    Some(match first {
+        '\'' | '"' => {
+            let (body, after) = split_delimited(rest, first);
+            (Lexeme::Quoted(body), after)
+        }
+        '`' => (Lexeme::Name, split_delimited(rest, '`').1),
+        '⟨' => (Lexeme::Name, split_delimited(rest, '⟩').1),
+        // `$define` is a parameter. A name starts with a letter or `_`; `` $`...` `` is a `$`
+        // and an escaped name.
+        '$' if rest.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') => {
+            (Lexeme::Name, split_word(rest).1)
+        }
+        c if is_word(c) => {
+            let (word, after) = split_word(text);
+            (Lexeme::Word(word), after)
+        }
+        c => (Lexeme::Symbol(c), rest),
+    })
+}
+
+/// `body`, a string's contents, with its escapes read as 4.0.1 reads them: what the database
+/// parses when it reads an `r"..."` string. An escape it would refuse is left as a character.
+fn unescape(body: &str) -> String {
+    let mut out = String::with_capacity(body.len());
+    let mut chars = body.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some('0') => out.push('\0'),
+            Some('b') => out.push('\u{8}'),
+            Some('f') => out.push('\u{c}'),
+            // `\uXXXX` or `\u{...}`.
+            Some('u') => {
+                let rest = chars.as_str();
+                let (hex, after) = match rest.strip_prefix('{') {
+                    Some(braced) => braced.split_once('}').unwrap_or((braced, "")),
+                    None => rest.split_at_checked(4).unwrap_or((rest, "")),
+                };
+                let escaped = u32::from_str_radix(hex, 16).ok().and_then(char::from_u32);
+                out.push(escaped.unwrap_or(char::REPLACEMENT_CHARACTER));
+                chars = after.chars();
+            }
+            // A backslash or a quote: itself.
+            Some(other) => out.push(other),
+            None => {}
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Transactions
+// ---------------------------------------------------------------------------------------------
+
 /// A client-side transaction on a clone of the token session.
 ///
 /// The SDK's transaction sits in a slot the transaction loop shares, so when the deadline runs
@@ -517,7 +766,24 @@ impl Tx {
 
     /// Runs a statement and checks every result in it: any statement error is returned, and
     /// the transaction loop then cancels the transaction.
+    ///
+    /// A query whose text holds a `DEFINE`, `ALTER` or `REMOVE` statement
+    /// ([`schema_statement`]), however the text was built, is refused before it is sent, as
+    /// [`StoreError::Invariant`] ([`InvariantViolation::SchemaStatement`], exit 9):
+    /// `musterd`'s editor role could run it, and only migrations change the schema. Bound
+    /// parameters aren't part of the text. The migrations don't come this way
+    /// ([`migrate`]).
     pub(crate) async fn run(&self, stmt: Stmt) -> Result<surrealdb::IndexedResults, Fail> {
+        if let Some((verb, target)) = schema_statement(&stmt.sql) {
+            tracing::error!(
+                verb,
+                target,
+                "refusing a store query with a schema statement: only migrations change the schema"
+            );
+            return Err(Fail::Store(StoreError::Invariant(
+                InvariantViolation::SchemaStatement,
+            )));
+        }
         let slot = self.slot.lock().await;
         let inner = slot
             .as_ref()
@@ -2866,5 +3132,690 @@ pub(crate) mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
             assert_eq!(store.check_clock().await.unwrap().check, ClockCheck::Ahead);
         });
+    }
+
+    /// [`Tx::run`] refuses a query with a schema statement. Every claim that a text is a
+    /// statement is checked against the database: the same text, sent past the check, changes
+    /// the definitions.
+    mod schema_statements {
+        use core::cell::Cell;
+        use std::collections::BTreeSet;
+
+        use muster_core::{ExitCode, Priority, TaskKind, Title};
+        use proptest::strategy::ValueTree;
+        use proptest::strategy::{BoxedStrategy, Just};
+        use proptest::test_runner::TestRunner;
+
+        use super::*;
+        use crate::{StoredResponse, schema};
+
+        /// A statement of each form, as its verb, its target and the rest, in an order a
+        /// database takes them: defined, altered, removed.
+        const FORMS: [(&str, &str, &str); 40] = [
+            ("DEFINE", "NAMESPACE", "spare"),
+            ("DEFINE", "NS", "spare_ns"),
+            ("DEFINE", "DATABASE", "spare"),
+            ("DEFINE", "DB", "spare_db"),
+            ("DEFINE", "TABLE", "t SCHEMAFULL"),
+            ("DEFINE", "TB", "spare_tb"),
+            ("DEFINE", "FIELD", "f ON t TYPE string"),
+            ("DEFINE", "INDEX", "i ON t FIELDS f"),
+            ("DEFINE", "EVENT", "e ON t WHEN true THEN {}"),
+            ("DEFINE", "ANALYZER", "a TOKENIZERS blank"),
+            ("DEFINE", "FUNCTION", "fn::spare() { RETURN 1 }"),
+            ("DEFINE", "PARAM", "$spare VALUE 1"),
+            ("DEFINE", "USER", "u ON DATABASE PASSWORD 'x' ROLES VIEWER"),
+            ("DEFINE", "ACCESS", "ac ON DATABASE TYPE BEARER FOR USER"),
+            ("DEFINE", "SEQUENCE", "s"),
+            ("DEFINE", "CONFIG", "GRAPHQL AUTO"),
+            ("DEFINE", "API", "'/spare' FOR get THEN { RETURN 1 }"),
+            ("ALTER", "SYSTEM", "QUERY_TIMEOUT 1m"),
+            ("ALTER", "TABLE", "t SCHEMALESS"),
+            ("ALTER", "TB", "t SCHEMAFULL"),
+            ("ALTER", "FIELD", "f ON t TYPE any"),
+            ("ALTER", "INDEX", "i ON t PREPARE REMOVE"),
+            ("ALTER", "SEQUENCE", "s TIMEOUT 1s"),
+            ("REMOVE", "EVENT", "e ON t"),
+            ("REMOVE", "INDEX", "i ON t"),
+            ("REMOVE", "FIELD", "f ON t"),
+            ("REMOVE", "TB", "spare_tb"),
+            ("REMOVE", "TABLE", "t"),
+            ("REMOVE", "ANALYZER", "a"),
+            ("REMOVE", "FUNCTION", "fn::spare"),
+            ("REMOVE", "PARAM", "$spare"),
+            ("REMOVE", "USER", "u ON DATABASE"),
+            ("REMOVE", "ACCESS", "ac ON DATABASE"),
+            ("REMOVE", "SEQUENCE", "s"),
+            ("REMOVE", "CONFIG", "GRAPHQL"),
+            ("REMOVE", "API", "'/spare'"),
+            ("REMOVE", "DB", "spare_db"),
+            ("REMOVE", "DATABASE", "spare"),
+            ("REMOVE", "NS", "spare_ns"),
+            ("REMOVE", "NAMESPACE", "spare"),
+        ];
+
+        /// Places a statement can stand, `«»`, other than a query's start: SurrealDB runs it
+        /// in each.
+        const PLACES: [&str; 32] = [
+            "«»",
+            "RETURN 1; «»",
+            "RETURN 1;«»;",
+            "{ «» }",
+            "{«»}",
+            "(«»)",
+            "RETURN «»",
+            "RETURN («»)",
+            "LET $x = «»",
+            "IF true THEN «» END",
+            "IF false THEN 1 ELSE «» END",
+            "IF true { «» }",
+            "FOR $i IN [1] { «» }",
+            "RETURN [«»]",
+            "RETURN { k: «» }",
+            "RETURN array::len([«»])",
+            "RETURN 1 + array::len([«»])",
+            "SELECT VALUE («») FROM [1]",
+            "/* a note */ «»",
+            "-- a note\n«»",
+            "// a note\n«»",
+            "# a note\n«»",
+            "RETURN 'a \\' quote'; «»",
+            "RETURN \"a \\\" quote\"; «»",
+            "RETURN 'a backslash \\\\'; «»",
+            // A regex literal holding a quote, and a division: the check reads these two
+            // queries with nothing skipped.
+            "RETURN /'/; «»; RETURN 'x'",
+            "RETURN 4 / 2; «»",
+            // A record id read from a string, whose key is run.
+            "RETURN r\"a:[(«»)]\"",
+            "RETURN r'a:[(«»)]'",
+            "RETURN r\"a:{ k: («») }\"",
+            // 4.0.1 drops the letter after a negative record key's digits, and a block's
+            // first statement needs no `;`.
+            "{ LET $a = a:-1x«» }",
+            "RETURN `a`; «»",
+        ];
+
+        /// Statements spelled other ways: any case, any whitespace or comments between the
+        /// verb and its target, and escapes inside a record string.
+        const SPELLINGS: [&str; 11] = [
+            "define table «»",
+            "DeFiNe TaBlE «»",
+            "DEFINE\nTABLE «»",
+            "DEFINE\t\r\u{b}\u{c}\u{a0}TABLE «»",
+            "DEFINE/* TABLE x */TABLE «»",
+            "DEFINE/**//**/TABLE «»",
+            "DEFINE -- a\n TABLE «»",
+            "DEFINE # a\r still a note\n TABLE «»",
+            "DEFINE // a\n /* b\n */ TABLE «»",
+            "RETURN r\"a:[(\\u0044EFINE TABLE «»)]\"",
+            "RETURN 4 / 2; RETURN r'a:[(\\u{44}EFINE TABLE «»)]'",
+        ];
+
+        /// A query built at run time, which the source check can't read.
+        fn built(sql: String) -> Stmt {
+            Stmt {
+                sql: Cow::Owned(sql),
+                vars: Vec::new(),
+            }
+        }
+
+        fn refused(e: &Fail) -> bool {
+            matches!(
+                e,
+                Fail::Store(StoreError::Invariant(InvariantViolation::SchemaStatement))
+            )
+        }
+
+        /// Sends `sql` on `tx` without the check [`Tx::run`] makes: the control.
+        async fn send_unchecked(tx: &Tx, sql: &str) -> surrealdb::Result<()> {
+            let slot = tx.slot.lock().await;
+            let inner = slot.as_ref().expect("an open transaction");
+            inner.query(sql.to_owned()).await?.check().map(drop)
+        }
+
+        /// The database's definitions, and its tables' own: what a schema statement changes.
+        async fn definitions(conn: &Connection) -> serde_json::Value {
+            let mut res = conn
+                .run(Stmt::new(
+                    "INFO FOR DB; INFO FOR TABLE task; INFO FOR TABLE event",
+                ))
+                .await
+                .unwrap();
+            let all: Vec<serde_json::Value> = (0..3)
+                .map(|i| res.take::<Value>(i).unwrap().into_json_value())
+                .collect();
+            all.into()
+        }
+
+        async fn tables(conn: &Connection) -> BTreeSet<String> {
+            definitions(conn).await[0]["tables"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect()
+        }
+
+        /// A bare database, for the controls: `task` and `event` exist, with no schema.
+        async fn bare() -> Connection {
+            let conn = Connection::open(&mem_options()).await.unwrap();
+            raw_conn(&conn)
+                .run_text("DEFINE TABLE task; DEFINE TABLE event;")
+                .await
+                .unwrap();
+            conn
+        }
+
+        #[test]
+        fn each_form_is_a_statement_the_database_runs() {
+            run(|| async {
+                let conn = bare().await;
+                for (verb, target, rest) in FORMS {
+                    let sql = format!("{verb} {target} {rest}");
+                    assert_eq!(schema_statement(&sql), Some((verb, target)), "{sql}");
+                    raw_conn(&conn)
+                        .run_text(&sql)
+                        .await
+                        .unwrap_or_else(|e| panic!("{sql}: {e}"));
+                }
+            });
+        }
+
+        /// Every verb before every target the parser takes, those the forms above leave out
+        /// included.
+        #[test]
+        fn every_verb_is_found_before_every_target() {
+            for verb in SCHEMA_VERBS {
+                for target in SCHEMA_TARGETS {
+                    let sql = format!("{} {} x", verb.to_lowercase(), target.to_lowercase());
+                    assert_eq!(schema_statement(&sql), Some((verb, target)), "{sql}");
+                }
+            }
+        }
+
+        /// Each form, built with `format!`, is refused in a write transaction that then
+        /// commits, and the definitions are as they were: nothing was sent.
+        async fn each_form_is_refused_unsent(store: &SurrealStore) {
+            let before = definitions(&raw(store)).await;
+            store
+                .write(|tx| async move {
+                    let result = async {
+                        let forms = FORMS
+                            .iter()
+                            .map(|(verb, target, rest)| format!("{verb} {target} {rest}"));
+                        // And on the migrated tables, where a statement that ran would show.
+                        let on_ours = [
+                            format!("REMOVE TABLE {}", "task"),
+                            format!("REMOVE EVENT append_only ON {}", "event"),
+                            format!("DEFINE TABLE {} SCHEMALESS", "intruder"),
+                        ];
+                        for sql in forms.chain(on_ours) {
+                            let e = tx.run(built(sql.clone())).await.expect_err(&sql);
+                            assert!(refused(&e), "{sql}: {e:?}");
+                        }
+                        Ok(())
+                    }
+                    .await;
+                    (tx, result)
+                })
+                .await
+                .unwrap();
+            assert_eq!(definitions(&raw(store)).await, before);
+
+            // The control: the same session's transaction, sent past the check, defines a
+            // table, so what was refused would have taken effect.
+            store
+                .write(|tx| async move {
+                    let result = send_unchecked(&tx, "DEFINE TABLE intruder SCHEMALESS")
+                        .await
+                        .map_err(Fail::Db);
+                    (tx, result)
+                })
+                .await
+                .unwrap();
+            assert!(tables(&raw(store)).await.contains("intruder"));
+        }
+
+        /// A refusal ends the call as it is: exit 9, one attempt, and the transaction's
+        /// earlier writes cancelled; a read is refused too.
+        async fn a_refusal_ends_the_call(store: &SurrealStore) {
+            set_counter(store, 0).await;
+            let attempts = AtomicU32::new(0);
+            let attempts_ref = &attempts;
+            let e = store
+                .write(|tx| async move {
+                    let result = async {
+                        attempts_ref.fetch_add(1, Ordering::SeqCst);
+                        tx.run(Stmt::new("UPDATE counter:c SET n = 7")).await?;
+                        tx.run(built(format!("RETURN 1; REMOVE TABLE {}", "task")))
+                            .await?;
+                        Ok(())
+                    }
+                    .await;
+                    (tx, result)
+                })
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    e,
+                    StoreError::Invariant(InvariantViolation::SchemaStatement)
+                ),
+                "{e:?}"
+            );
+            assert_eq!(e.exit_code(), ExitCode::Internal);
+            assert_eq!(e.to_string(), "a store query holds a schema statement");
+            assert_eq!(attempts.load(Ordering::SeqCst), 1);
+            assert_eq!(counter_c(store).await, 0);
+            assert!(tables(&raw(store)).await.contains("task"));
+
+            let e = store
+                .read(|tx| async move {
+                    let result = tx
+                        .run(built(format!("ALTER TABLE {} SCHEMALESS", "task")))
+                        .await
+                        .map(drop);
+                    (tx, result)
+                })
+                .await
+                .unwrap_err();
+            assert!(matches!(e, StoreError::Invariant(_)), "{e:?}");
+        }
+
+        #[test]
+        fn each_form_is_refused_unsent_on_mem() {
+            run(|| async {
+                let store = mem_store().await;
+                a_refusal_ends_the_call(&store).await;
+                each_form_is_refused_unsent(&store).await;
+            });
+        }
+
+        #[test]
+        fn each_form_is_refused_unsent_on_the_server_as_musterd() {
+            run(|| async {
+                let Some((_server, store)) = server_store("1h", SessionPolicy::default()).await
+                else {
+                    return;
+                };
+                a_refusal_ends_the_call(&store).await;
+                // `musterd` is the editor, which the database lets define a table: the
+                // control does.
+                each_form_is_refused_unsent(&store).await;
+            });
+        }
+
+        /// Wherever a statement can stand, however it is spelled: the database runs it, and
+        /// [`Tx::run`] refuses it.
+        async fn a_statement_is_refused_wherever_it_stands(store: &SurrealStore) {
+            let outside = raw(store);
+            let cases = PLACES
+                .iter()
+                .map(|place| place.replace("«»", "DEFINE TABLE «»"))
+                .chain(SPELLINGS.iter().map(|&s| s.to_owned()));
+            for (i, case) in cases.enumerate() {
+                let probe = format!("probe_{i}");
+                let sql = case.replace("«»", &probe);
+                assert!(!tables(&outside).await.contains(&probe), "{sql:?}");
+                outside
+                    .run_text(&sql)
+                    .await
+                    .unwrap_or_else(|e| panic!("{sql:?}: {e}"));
+                assert!(
+                    tables(&outside).await.contains(&probe),
+                    "the database didn't run {sql:?}"
+                );
+                outside
+                    .run_text(&format!("REMOVE TABLE {probe}"))
+                    .await
+                    .unwrap();
+                let sent = sql.clone();
+                let e = store
+                    .write(|tx| {
+                        let sql = sent.clone();
+                        async move {
+                            let result = tx.run(built(sql)).await.map(drop);
+                            (tx, result)
+                        }
+                    })
+                    .await
+                    .expect_err(&sql);
+                assert!(
+                    matches!(
+                        e,
+                        StoreError::Invariant(InvariantViolation::SchemaStatement)
+                    ),
+                    "{sql:?}: {e:?}"
+                );
+                assert!(!tables(&outside).await.contains(&probe), "{sql:?}");
+            }
+        }
+
+        #[test]
+        fn a_statement_is_refused_wherever_it_stands_on_mem() {
+            run(|| async { a_statement_is_refused_wherever_it_stands(&mem_store().await).await });
+        }
+
+        #[test]
+        fn a_statement_is_refused_wherever_it_stands_on_the_server() {
+            run(|| async {
+                let Some((_server, store)) = server_store("1h", SessionPolicy::default()).await
+                else {
+                    return;
+                };
+                a_statement_is_refused_wherever_it_stands(&store).await;
+            });
+        }
+
+        /// More that the check reads past a plain lexing: a record string inside another, and a
+        /// script, which a test database doesn't run.
+        #[test]
+        fn a_statement_behind_a_nested_record_string_or_a_script_is_found() {
+            for sql in [
+                r#"RETURN r"a:[(DEFINE\nTABLE x)]""#,
+                r#"RETURN r"a:[(r'b:[(DEFINE TABLE x)]')]""#,
+                "RETURN function() { return 1; }; DEFINE TABLE x",
+                "RETURN function /* a */ () { return `'`; }; DEFINE TABLE x; RETURN '",
+            ] {
+                assert_eq!(schema_statement(sql), Some(("DEFINE", "TABLE")), "{sql}");
+            }
+        }
+
+        /// Words that make no statement: in strings, comments, escaped names and parameters,
+        /// and as names. Each runs through [`Tx::run`], and defines nothing.
+        const WORDS: [&str; 22] = [
+            "RETURN 'REMOVE TABLE task'",
+            "RETURN \"define field x on y\"",
+            "RETURN 'a \\'; REMOVE TABLE task; \\''",
+            "RETURN \"a \\\"; ALTER TABLE task; \\\"\"",
+            "RETURN 'a line\nDEFINE TABLE x'",
+            "RETURN '/* ' + 'REMOVE TABLE task' + ' */'",
+            "RETURN '-- '; RETURN 'DEFINE TABLE x'",
+            "RETURN s'REMOVE TABLE task'",
+            "RETURN r\"task:`REMOVE TABLE task`\"",
+            "SELECT * FROM task WHERE title = 'ALTER TABLE task' -- DEFINE TABLE x",
+            "/* REMOVE TABLE task */ RETURN 1",
+            "RETURN 1 # DEFINE TABLE x",
+            "RETURN 1 // DEFINE TABLE x\n",
+            "RETURN { remove: 1, define: 2, alter: 3 }",
+            "RETURN { `DEFINE TABLE x`: 1 }",
+            "RETURN { ⟨REMOVE TABLE task⟩: 1 }",
+            "RETURN [$remove, $define, $alter]",
+            "LET $remove = 1; RETURN $remove",
+            "SELECT title AS remove, title AS table FROM task",
+            "UPDATE counter:words SET remove = 1, define = 2, table = 3",
+            "RETURN 'defined tables'; RETURN 'removes the index'",
+            "RETURN ['DEFINE', 'TABLE', 'remove', 'event']",
+        ];
+
+        #[test]
+        fn words_that_make_no_statement_are_accepted() {
+            run(|| async {
+                let store = mem_store().await;
+                let before = definitions(&raw(&store)).await;
+                for sql in WORDS {
+                    store
+                        .write(|tx| async move {
+                            let result = tx.run(built(sql.to_owned())).await.map(drop);
+                            (tx, result)
+                        })
+                        .await
+                        .unwrap_or_else(|e| panic!("{sql:?}: {e:?}"));
+                }
+                assert_eq!(definitions(&raw(&store)).await["tables"], before["tables"]);
+            });
+        }
+
+        /// A task whose text holds the words goes in and comes back as written: its text is
+        /// bound, never part of a query's.
+        async fn a_task_about_schema_statements_is_accepted(store: &SurrealStore) {
+            raw(store)
+                .run(Stmt::new("CREATE project:uwb SET name = 'uwb'"))
+                .await
+                .unwrap();
+            let text = "'; REMOVE TABLE task; DEFINE TABLE x; ALTER TABLE task -- /* `";
+            let new = NewTask {
+                project: "uwb".parse().unwrap(),
+                title: Title::new("remove the define").unwrap(),
+                body: text.to_owned(),
+                kind: TaskKind::Task,
+                priority: Priority::DEFAULT,
+                labels: ["remove table".to_owned()].into(),
+                acceptance: vec![text.to_owned()],
+                files: vec!["define/alter/remove.rs".to_owned()],
+                blocks: Vec::new(),
+                parent: None,
+            };
+            let context = ctx("mac:w-1", "k-1", 1, Timestamp::now());
+            let respond = |_: &Task| StoredResponse {
+                status: 201,
+                content_type: "application/json".into(),
+                body: text.into(),
+            };
+            let written = store.create_task(&context, new, &respond).await.unwrap();
+            let Written::Fresh(created) = written else {
+                panic!("a first write: {written:?}");
+            };
+            let read = store.task(&created.id).await.unwrap();
+            assert_eq!(read, created);
+            assert_eq!(read.title.as_str(), "remove the define");
+            assert_eq!(read.body, text);
+            assert_eq!(read.acceptance, [text.to_owned()]);
+        }
+
+        #[test]
+        fn a_task_about_schema_statements_is_accepted_on_mem() {
+            run(|| async { a_task_about_schema_statements_is_accepted(&mem_store().await).await });
+        }
+
+        #[test]
+        fn a_task_about_schema_statements_is_accepted_on_the_server() {
+            run(|| async {
+                let Some((_server, store)) = server_store("1h", SessionPolicy::default()).await
+                else {
+                    return;
+                };
+                a_task_about_schema_statements_is_accepted(&store).await;
+            });
+        }
+
+        /// The migrations are schema statements, which [`Tx::run`] would refuse; their own
+        /// path applies them as `muster_admin`, and the database then holds what this binary
+        /// expects.
+        #[test]
+        fn the_migrations_still_apply_by_their_own_path_on_the_server() {
+            run(|| async {
+                for migration in schema::MIGRATIONS {
+                    for request in migration.requests() {
+                        assert!(schema_statement(request).is_some(), "{}", migration.name());
+                    }
+                }
+                let Some(server) = ScratchServer::start_or_skip(Storage::Memory).await else {
+                    return;
+                };
+                let admin = Connection::open(&as_user(&server, server.muster_admin().unwrap()))
+                    .await
+                    .unwrap();
+                let report = migrate::migrate(&admin).await.unwrap();
+                assert_eq!(report.applied.len(), schema::MIGRATIONS.len());
+                assert_eq!(report.after, schema::latest());
+                let store = SurrealStore::open(as_user(&server, server.musterd().unwrap()))
+                    .await
+                    .unwrap();
+                assert_eq!(store.schema_drift().await.unwrap(), []);
+            });
+        }
+
+        /// Text with whatever might end a literal or a comment early, and the words.
+        fn tricky_text() -> BoxedStrategy<String> {
+            let piece = prop_oneof![
+                Just("DEFINE TABLE x".to_owned()),
+                Just("REMOVE TABLE task".to_owned()),
+                Just("ALTER".to_owned()),
+                proptest::sample::select(vec![
+                    "'", "\"", "`", "⟨", "⟩", "\\", "/*", "*/", "--", "//", "#", "/", ";", "\n",
+                    "\r", " ", "(", ")", "{", "}", "$", "r", "é", "\u{a0}", "\u{2028}",
+                ])
+                .prop_map(str::to_owned),
+                "[ -~]{0,4}",
+            ];
+            proptest::collection::vec(piece, 0..10)
+                .prop_map(|pieces| pieces.concat())
+                .boxed()
+        }
+
+        /// A literal for `text`, quoted with `quote`.
+        fn quoted(text: &str, quote: char) -> String {
+            let escaped = text
+                .replace('\\', "\\\\")
+                .replace(quote, &format!("\\{quote}"));
+            format!("{quote}{escaped}{quote}")
+        }
+
+        /// A comment holding `text`, in each of the four forms.
+        fn comment(text: &str, form: u8) -> String {
+            let line = text.replace('\n', " ");
+            match form % 4 {
+                0 => format!("/*{}*/", text.replace("*/", "* /")),
+                1 => format!("--{line}\n"),
+                2 => format!("//{line}\n"),
+                _ => format!("#{line}\n"),
+            }
+        }
+
+        /// Whitespace or a comment: what may stand between a verb and its target.
+        fn trivia() -> BoxedStrategy<String> {
+            prop_oneof![
+                proptest::sample::select(vec![" ", "\n", "\t", "\r", "\u{b}", "\u{c}", "\u{a0}",])
+                    .prop_map(str::to_owned),
+                (tricky_text(), any::<u8>()).prop_map(|(text, form)| {
+                    // A space first, or `DEFINE` and a `-- note` could read as one token.
+                    format!(" {}", comment(&text, form))
+                }),
+            ]
+            .boxed()
+        }
+
+        /// A statement with `case`'s letters swapped to the other case.
+        fn cased(word: &str, case: u32) -> String {
+            word.chars()
+                .enumerate()
+                .map(|(i, c)| {
+                    if case & (1 << (i % 32)) == 0 {
+                        c.to_ascii_uppercase()
+                    } else {
+                        c.to_ascii_lowercase()
+                    }
+                })
+                .collect()
+        }
+
+        proptest! {
+            #![proptest_config(Config {
+                cases: 512,
+                rng_seed: RngSeed::Fixed(0x1d_0001),
+                ..Config::default()
+            })]
+
+            /// Whatever a literal, a comment or an escaped name holds, it is no statement.
+            #[test]
+            fn text_inside_a_literal_a_comment_or_a_name_is_accepted(
+                text in tricky_text(),
+                form in any::<u8>(),
+            ) {
+                for sql in [
+                    format!("RETURN {}", quoted(&text, '\'')),
+                    format!("RETURN {}", quoted(&text, '"')),
+                    format!("{} RETURN 1", comment(&text, form)),
+                    format!("RETURN {{ {}: 1 }}", quoted(&text, '`')),
+                ] {
+                    prop_assert_eq!(schema_statement(&sql), None, "{:?}", sql);
+                }
+            }
+
+            /// A statement is found whatever literals and comments come before it, whatever
+            /// is between its words, and in any case.
+            #[test]
+            fn a_statement_is_found_after_anything(
+                before in proptest::collection::vec((tricky_text(), any::<u8>()), 0..3),
+                between in proptest::collection::vec(trivia(), 1..3),
+                verb in proptest::sample::select(SCHEMA_VERBS.to_vec()),
+                target in proptest::sample::select(SCHEMA_TARGETS.to_vec()),
+                case in any::<(u32, u32)>(),
+            ) {
+                let mut sql: String = before
+                    .into_iter()
+                    .map(|(text, form)| match form % 3 {
+                        0 => format!("RETURN {}; ", quoted(&text, '\'')),
+                        1 => format!("RETURN {}; ", quoted(&text, '"')),
+                        _ => comment(&text, form / 3),
+                    })
+                    .collect();
+                sql.push_str(&cased(verb, case.0));
+                sql.push_str(&between.concat());
+                sql.push_str(&cased(target, case.1));
+                sql.push_str(" x");
+                prop_assert_eq!(schema_statement(&sql), Some((verb, target)), "{:?}", sql);
+            }
+        }
+
+        /// The property against the database's own reading: queries of a statement among
+        /// openers and closers of every literal and comment, balanced and not. Whenever the
+        /// database runs the statement, the check has found it.
+        #[test]
+        fn whatever_the_database_runs_the_check_finds() {
+            const STATEMENT: &str = "DEFINE PARAM OVERWRITE $probe VALUE 1";
+            let piece = prop_oneof![
+                4 => Just(STATEMENT),
+                8 => proptest::sample::select(vec![
+                    ";", " ", "\n", "\r", "RETURN ", "1", "x", "(", ")", "{", "}", "[", "]",
+                    "IF true THEN ", " END", "LET $x = ", "= ", ", ", ": ", "a:", "-", ".",
+                ]),
+                6 => proptest::sample::select(vec![
+                    "'", "\"", "`", "⟨", "⟩", "\\", "/*", "*/", "--", "//", "#", "/", "r", "$",
+                    "|", "<", ">", "\u{a0}", "function",
+                ]),
+                6 => proptest::sample::select(vec![
+                    "'/*'", "\"--\"", "'\\''", "\"\\\\\"", "`'`", "⟨\"⟩", "/'/", "/\"/",
+                    "/\\//", "-- '\n", "# \"\n", "/* ' */", "r\"a:1\"", "r'a:[(", ")]'",
+                    "a:-1x", "RETURN 4 / 2;", "function() { return '}'; }", "|$v| ",
+                ]),
+            ];
+            let query = proptest::collection::vec(piece, 1..9).prop_map(|p| p.concat());
+            run(move || async move {
+                let conn = Connection::open(&mem_options()).await.unwrap();
+                let conn = raw_conn(&conn);
+                let mut runner = TestRunner::new(Config {
+                    rng_seed: RngSeed::Fixed(0x1d_0002),
+                    ..Config::default()
+                });
+                let ran = Cell::new(0_u32);
+                let mut hard = 0;
+                for _ in 0..6000 {
+                    let sql = query.new_tree(&mut runner).unwrap().current();
+                    // A query that doesn't parse, or fails, may still have run a part.
+                    drop(conn.run_text(&sql).await);
+                    let mut res = conn.run(Stmt::new("INFO FOR DB")).await.unwrap();
+                    let info: Value = res.take(0).unwrap();
+                    if info.into_json_value()["params"].get("probe").is_none() {
+                        continue;
+                    }
+                    ran.set(ran.get() + 1);
+                    if sql.contains(['\'', '"', '`', '/', '#']) {
+                        hard += 1;
+                    }
+                    assert!(schema_statement(&sql).is_some(), "ran unfound: {sql:?}");
+                    conn.run_text("REMOVE PARAM $probe").await.unwrap();
+                }
+                // The database ran the statement often enough for this to mean something, and
+                // often beside a quote, a comment or a slash.
+                assert!(
+                    ran.get() > 150 && hard > 30,
+                    "ran {}, hard {hard}",
+                    ran.get()
+                );
+            });
+        }
     }
 }

@@ -41,7 +41,8 @@
 //! This module is a child of `surreal.rs`, the only code that may run a statement outside a
 //! transaction (`Connection::run` is private to it, and `run_text` to this module): its
 //! statements are the migrations' own, and reads of `INFO`, `schema_migration` and the rows a
-//! definition checks.
+//! definition checks. A migration's schema statements go through `run_text`, which makes no
+//! check of them; the store's queries go through `Tx::run`, which refuses them.
 
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
@@ -192,7 +193,8 @@ impl Connection {
     /// a table, outside any client-side transaction: 4.0.1 refuses some definitions inside one
     /// (docs/versioning.md). Every statement is checked.
     ///
-    /// Private to this module: the migrations' path, which takes any text.
+    /// The migrations' path, which takes any text: it has none of the check of schema
+    /// statements [`crate::surreal::Tx::run`] makes, so it is private to this module.
     async fn run_text(&self, sql: &str) -> surrealdb::Result<surrealdb::IndexedResults> {
         self.db.query(sql.to_owned()).await?.check()
     }
