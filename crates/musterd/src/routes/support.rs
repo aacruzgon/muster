@@ -284,6 +284,14 @@ impl<'de> serde::Deserialize<'de> for NoBody {
     }
 }
 
+impl Serialize for NoBody {
+    /// `{}`, for the request hash: every body these writes take means the same thing.
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap as _;
+        s.serialize_map(Some(0))?.end()
+    }
+}
+
 /// A write, ready for the store: who made it, the key and hash that make it safe to retry,
 /// and its body, parsed.
 ///
@@ -301,7 +309,7 @@ pub(super) struct Write<B> {
 impl<S, B> FromRequest<AppState<S>> for Write<B>
 where
     S: Store + 'static,
-    B: DeserializeOwned + Send,
+    B: DeserializeOwned + Serialize + Send,
 {
     type Rejection = ApiError;
 
@@ -322,9 +330,8 @@ where
             .ok_or_else(|| ApiError::internal(NO_AGENT))?;
         let idempotency = idempotency_key(&parts.headers)?;
         let bytes = read_body(body).await?;
-        let value = parse_body(&bytes)?;
-        let request_hash = request_hash(&parts.method, &parts.uri, &agent, &value);
-        let body = serde_json::from_value(value).map_err(|e| bad_input(why(&e)))?;
+        let (body, typed) = typed(parse_body(&bytes)?)?;
+        let request_hash = request_hash(&parts.method, &parts.uri, &agent, &typed);
         Ok(Self {
             ctx: WriteContext {
                 agent,
@@ -399,13 +406,52 @@ fn parse_key(value: &HeaderValue) -> ApiResult<IdempotencyKey> {
 
 // ---- The request hash ---------------------------------------------------------------
 
-/// The SHA-256 of a write request: its method, path, query, agent and canonical body, each
+/// A body parsed into its `muster_api` type, and that type written back as JSON: the form
+/// the request hash covers. Writing it back makes requests that mean the same thing the
+/// same JSON: an absent optional field and `null` are both `null`, a default is written
+/// out, a lease is its canonical text (`900s` and `15m` are both `15m`), a timestamp is
+/// written in UTC, a set of labels in order, and a number as its type.
+///
+/// # Errors
+/// When the body isn't a `B` (bad input), or a `B` can't be written back, which a body type
+/// always can (internal).
+pub(super) fn typed<B: DeserializeOwned + Serialize>(value: Value) -> ApiResult<(B, Value)> {
+    let body: B = serde_json::from_value(value).map_err(|e| bad_input(why(&e)))?;
+    let typed = serde_json::to_value(&body)
+        .map_err(|_| ApiError::internal("a request body couldn't be written back"))?;
+    Ok((body, typed))
+}
+
+/// The query as the hash covers it: its pairs decoded and sorted, so a value escaped
+/// differently, or parameters given in another order, are the same request. A query that
+/// doesn't decode is covered as sent; the handler refuses it anyway.
+fn canonical_query(uri: &Uri) -> String {
+    let Some(raw) = uri.query() else {
+        return String::new();
+    };
+    match axum::extract::Query::<Vec<(String, String)>>::try_from_uri(uri) {
+        Ok(axum::extract::Query(mut pairs)) => {
+            pairs.sort();
+            let pairs: Vec<Value> = pairs
+                .into_iter()
+                .map(|(k, v)| Value::Array(vec![Value::String(k), Value::String(v)]))
+                .collect();
+            format!("pairs:{}", canonical_json(&Value::Array(pairs)))
+        }
+        Err(_) => format!("raw:{raw}"),
+    }
+}
+
+/// The SHA-256 of a write request: its method, path, query, agent and body, each
 /// length-prefixed, so no two requests share an input (docs/concurrency.md, "Retries and
 /// timeouts").
 ///
-/// The body is its canonical JSON ([`canonical_json`]): the same request written with its
-/// fields in another order, or with other whitespace, has the same hash, so a client that
-/// builds its body differently on a retry still gets the first answer back.
+/// `body` is the parsed body written back ([`typed`]), hashed as canonical JSON
+/// ([`canonical_json`]), and the query is decoded and sorted ([`canonical_query`]): so a
+/// request that means the same thing has the same hash however its client spelled it, field
+/// order, spacing, `null` for absent and a lease's units included, and a client that builds
+/// its body differently on a retry still gets the first answer back. The path is hashed as
+/// sent.
 pub(super) fn request_hash(
     method: &Method,
     uri: &Uri,
@@ -421,7 +467,7 @@ pub(super) fn request_hash(
     put(b"muster-request/1");
     put(method.as_str().as_bytes());
     put(uri.path().as_bytes());
-    put(uri.query().unwrap_or_default().as_bytes());
+    put(canonical_query(uri).as_bytes());
     put(agent.to_string().as_bytes());
     put(canonical_json(body).as_bytes());
     RequestHash(sha.finalize().into())

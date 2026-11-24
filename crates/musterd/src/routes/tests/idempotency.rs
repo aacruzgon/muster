@@ -433,3 +433,166 @@ fn canonical_json_sorts_keys_without_touching_arrays() {
     map.insert("k".into(), json!(true));
     assert_eq!(canonical_json(&Value::Object(map)), r#"{"k":true}"#);
 }
+
+// ---- The typed request ----------------------------------------------------------------
+
+/// The hash of `body` as `B` would be read, at `uri`.
+fn typed_hash<B>(uri: &str, body: &Value) -> Result<[u8; 32], String>
+where
+    B: serde::de::DeserializeOwned + serde::Serialize,
+{
+    let (_, typed) = crate::routes::support::typed::<B>(body.clone())
+        .map_err(|e| e.problem().detail().to_owned())?;
+    Ok(hash(&HttpMethod::POST, uri, &agent("mac:w1"), &typed))
+}
+
+/// Spellings of one lease of `secs` seconds that `Lease` reads.
+fn lease_spellings(secs: u32) -> Vec<String> {
+    let mut spellings = vec![
+        format!("{secs}s"),
+        format!("{secs} seconds"),
+        format!("PT{secs}S"),
+    ];
+    if secs.is_multiple_of(60) {
+        spellings.push(format!("{}m", secs / 60));
+    }
+    if secs.is_multiple_of(3600) {
+        spellings.push(format!("{}h", secs / 3600));
+    }
+    spellings
+}
+
+#[test]
+fn requests_that_mean_the_same_hash_the_same() {
+    use muster_api::{ClaimBody, CreateTaskBody, NextClaimBody};
+    seeded()
+        .run(
+            &(1_u32..=86_400, any::<bool>(), 0_u8..=4, any::<u64>()),
+            |(secs, with_project, priority, seed)| {
+                // A lease in any of its spellings is one lease.
+                let spellings = lease_spellings(secs);
+                let first = typed_hash::<ClaimBody>(
+                    "/v1/tasks/uwb-1/claim",
+                    &json!({"lease": spellings[0]}),
+                )
+                .unwrap();
+                for spelling in &spellings[1..] {
+                    prop_assert_eq!(
+                        typed_hash::<ClaimBody>(
+                            "/v1/tasks/uwb-1/claim",
+                            &json!({"lease": spelling})
+                        )
+                        .unwrap(),
+                        first,
+                        "{}",
+                        spelling
+                    );
+                }
+                // Another lease is another request.
+                let other = if secs == 86_400 { secs - 1 } else { secs + 1 };
+                prop_assert_ne!(
+                    typed_hash::<ClaimBody>(
+                        "/v1/tasks/uwb-1/claim",
+                        &json!({"lease": format!("{other}s")})
+                    )
+                    .unwrap(),
+                    first
+                );
+
+                // Absent and `null` are one thing, and so are a default and its absence.
+                let project = if with_project {
+                    json!("uwb")
+                } else {
+                    Value::Null
+                };
+                let mut absent = Map::new();
+                if with_project {
+                    absent.insert("project".into(), project.clone());
+                }
+                let absent = Value::Object(absent);
+                let nulls = json!({"project": project, "lease": null, "labels": []});
+                prop_assert_eq!(
+                    typed_hash::<NextClaimBody>("/v1/claims", &absent).unwrap(),
+                    typed_hash::<NextClaimBody>("/v1/claims", &nulls).unwrap()
+                );
+
+                // A set of labels in any order is one set; a number is its type.
+                let mut labels = vec!["a", "b", "c"];
+                Rng(seed | 1).shuffle(&mut labels);
+                let task = |labels: &[&str], priority: Value| {
+                    json!({"project": "uwb", "title": "T", "labels": labels,
+                           "priority": priority, "parent": null})
+                };
+                let sorted = typed_hash::<CreateTaskBody>(
+                    "/v1/tasks",
+                    &json!({"project": "uwb", "title": "T", "labels": ["a", "b", "c"],
+                            "priority": priority}),
+                )
+                .unwrap();
+                prop_assert_eq!(
+                    typed_hash::<CreateTaskBody>("/v1/tasks", &task(&labels, json!(priority)))
+                        .unwrap(),
+                    sorted
+                );
+                // A priority is a whole number, so `2.0` isn't one, and is refused rather than
+                // taken as another request.
+                let float = typed_hash::<CreateTaskBody>(
+                    "/v1/tasks",
+                    &task(&labels, json!(f64::from(priority))),
+                );
+                prop_assert!(float.is_err(), "{:?}", float);
+                Ok(())
+            },
+        )
+        .unwrap();
+}
+
+#[test]
+fn a_query_is_hashed_decoded_and_in_order() {
+    let who = agent("mac:w1");
+    let body = json!({});
+    let at = |uri: &str| hash(&HttpMethod::DELETE, uri, &who, &body);
+    assert_eq!(
+        at("/v1/subscriptions/mac:a?project=uwb"),
+        at("/v1/subscriptions/mac:a?project=%75wb")
+    );
+    assert_eq!(at("/v1/x?a=1&b=2"), at("/v1/x?b=2&a=1"));
+    assert_ne!(
+        at("/v1/subscriptions/mac:a?project=uwb"),
+        at("/v1/subscriptions/mac:a?project=pj")
+    );
+    assert_ne!(
+        at("/v1/subscriptions/mac:a"),
+        at("/v1/subscriptions/mac:a?project=uwb")
+    );
+}
+
+#[tokio::test]
+async fn a_retry_that_spells_the_same_request_another_way_gets_the_first_answer() {
+    let app = App::new();
+    app.project().await;
+    let task = app.task("Work").await;
+    let claim = |body: Value| {
+        Req::write(Method::Post, &format!("/tasks/{task}/claim"), &body).key("\"spelt\"")
+    };
+    let first = app.send(claim(json!({"lease": "15m"}))).await;
+    first.expect(StatusCode::OK);
+    for body in [json!({"lease": "900s"}), json!({"lease": "PT15M"})] {
+        let again = app.send(claim(body)).await;
+        assert_eq!(again.bytes, first.bytes, "{}", again.text());
+    }
+    // A request that means another lease is another request.
+    app.send(claim(json!({"lease": "16m"})))
+        .await
+        .expect_problem(ExitCode::BadInput);
+    // Absent and null: the default lease either way.
+    let next = |body: Value| Req::write(Method::Post, "/claims", &body).key("\"next\"");
+    let task2 = app.task("More").await;
+    let first = app.send(next(json!({}))).await;
+    first.expect(StatusCode::OK);
+    assert_eq!(first.json()["task"], task2.to_string());
+    let again = app
+        .send(next(json!({"project": null, "lease": null, "labels": []})))
+        .await;
+    assert_eq!(again.bytes, first.bytes, "{}", again.text());
+}

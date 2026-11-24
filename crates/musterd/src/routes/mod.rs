@@ -16,8 +16,9 @@
 //! - It starts with `support::Seen`: the agent is recorded (`touch_agent`).
 //! - A read parses its parameters into `muster_api`'s parameter types and calls the store.
 //! - A write is a `support::Write`: the `Idempotency-Key` (a quoted string), a SHA-256 of
-//!   the request's method, path, query, agent and canonical body, and the body parsed into
-//!   its `muster_api` type, whose fields are `muster-core` types, so a bad lease, project
+//!   the request's method, path, query, agent and body, and the body parsed into its
+//!   `muster_api` type (the hash covers that type written back, so requests that mean the
+//!   same thing hash the same), whose fields are `muster-core` types, so a bad lease, project
 //!   name or note kind is refused as bad input before the store sees it. The agent in the
 //!   store's `WriteContext` is the caller's `Muster-Agent`, whose machine is the token's;
 //!   nothing in a body names an actor. The store keeps the response it is given with the
