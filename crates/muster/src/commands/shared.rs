@@ -3,6 +3,8 @@
 //!
 //! - **output formatting** ([`mod@format`]): the text form of a task, a task list, a claim or
 //!   a project, and the `--json` document a command prints on stdout ([`Host::emit`]);
+//! - **`--until`** ([`mod@until`]): a date as midnight UTC, or an RFC 3339 time, read the
+//!   same by `defer` and `watch`;
 //! - **the repo-mapping lookup and the 60 s project cache** ([`mod@repo`]): the current
 //!   repository's project, by its `origin` remote, then its path on this machine, which
 //!   [`super::Context::project`] takes as its `mapped` step (docs/cli-and-api.md,
@@ -32,6 +34,7 @@ pub mod format;
 pub mod repo;
 #[cfg(test)]
 pub mod testing;
+pub mod until;
 
 /// What a command does that isn't a request: a command line it can't act on, or a stream
 /// it can't read or write.

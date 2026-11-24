@@ -4,13 +4,10 @@
 //! `--until` takes an RFC 3339 time (`2026-12-01T09:00:00Z`) or a date (`2026-12-01`),
 //! which is the start of that day in UTC, `musterd`'s own clock.
 
-use jiff::Timestamp;
-use jiff::civil::Date;
-use jiff::tz::TimeZone;
 use muster_api::{DeferBody, TaskView};
 
 use super::Context;
-use super::shared::{self, CommandError, Host, format};
+use super::shared::{self, Host, format, until};
 use crate::cli::DeferArgs;
 use crate::error::CliError;
 
@@ -22,29 +19,13 @@ pub fn run(ctx: &Context, args: &DeferArgs) -> Result<(), CliError> {
     shared::with_process(ctx, |host| execute(ctx, args, host))
 }
 
-/// An RFC 3339 time, or a date as midnight UTC.
-fn until(text: &str) -> Result<Timestamp, CommandError> {
-    // `Date` also reads a date-time and drops the time, so only text that is exactly the
-    // date it reads (`YYYY-MM-DD`) counts as a date.
-    let as_date = || {
-        let date: Date = text.parse().ok().filter(|d: &Date| d.to_string() == text)?;
-        TimeZone::UTC.to_timestamp(date.at(0, 0, 0, 0)).ok()
-    };
-    text.parse::<Timestamp>()
-        .or_else(|source| as_date().ok_or(source))
-        .map_err(|source| CommandError::Until {
-            value: text.to_owned(),
-            source,
-        })
-}
-
 pub(super) fn execute(
     ctx: &Context,
     args: &DeferArgs,
     host: &mut Host<'_>,
 ) -> Result<(), CliError> {
     // clap's group makes exactly one of `--until` and `--clear` present.
-    let until = args.until.as_deref().map(until).transpose()?;
+    let until = args.until.as_deref().map(until::parse).transpose()?;
     let task: TaskView = shared::post(
         ctx,
         &shared::task_path(&args.id, "/defer"),
@@ -65,54 +46,13 @@ pub(super) fn execute(
 
 #[cfg(test)]
 mod tests {
+    use crate::commands::shared::testing::Rig;
     use jiff::Timestamp;
     use muster_api::{TaskList, TaskView};
     use muster_core::ExitCode;
-    use proptest::prelude::*;
-    use proptest::test_runner::{Config as ProptestConfig, RngAlgorithm, RngSeed};
-
-    use super::until;
-    use crate::commands::shared::testing::Rig;
 
     fn ts(s: &str) -> Timestamp {
         s.parse().unwrap()
-    }
-
-    #[test]
-    fn until_takes_an_rfc_3339_time_or_a_date_as_midnight_utc() {
-        assert_eq!(
-            until("2026-12-01T09:30:00Z").unwrap(),
-            ts("2026-12-01T09:30:00Z")
-        );
-        assert_eq!(
-            until("2026-12-01T09:30:00+02:00").unwrap(),
-            ts("2026-12-01T07:30:00Z")
-        );
-        assert_eq!(until("2026-12-01").unwrap(), ts("2026-12-01T00:00:00Z"));
-        for bad in [
-            "",
-            "tomorrow",
-            "2026-13-01",
-            "2026-12-01T09:30:00",
-            "12/01/2026",
-        ] {
-            assert!(until(bad).is_err(), "{bad}");
-        }
-    }
-
-    proptest! {
-        #![proptest_config(ProptestConfig {
-            cases: 256,
-            rng_algorithm: RngAlgorithm::ChaCha,
-            rng_seed: RngSeed::Fixed(0x00C2),
-            failure_persistence: None,
-            ..ProptestConfig::default()
-        })]
-        #[test]
-        fn a_timestamps_own_text_is_read_back_as_itself(secs in 0_i64..4_000_000_000) {
-            let t = Timestamp::from_second(secs).unwrap();
-            prop_assert_eq!(until(&t.to_string()).unwrap(), t);
-        }
     }
 
     #[test]
