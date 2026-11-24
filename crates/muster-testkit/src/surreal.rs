@@ -560,7 +560,13 @@ impl ScratchServer {
         Err(last)
     }
 
-    /// Polls `/health` until the server answers `200`, or fails if it exits or times out.
+    /// Polls the server, as its own root, until it answers a query, or fails if it exits or
+    /// times out.
+    ///
+    /// The poll signs in rather than asking `/health`: if another listener took the port in
+    /// the gap (another test's server, after a kill or before the first bind), this child
+    /// fails to bind and exits only some 80 ms later, and meanwhile the other listener's
+    /// `/health` would answer `200`. Only this server knows this root password.
     async fn wait_ready(&mut self, log: &Path) -> Result<(), SurrealError> {
         let deadline = Instant::now() + READY_TIMEOUT;
         loop {
@@ -571,7 +577,10 @@ impl ScratchServer {
             if exited || Instant::now() >= deadline {
                 return Err(SurrealError::NotReady { log: log_tail(log) });
             }
-            if let Ok((200, _)) = http(self.addr, "GET", "/health", &[], "").await {
+            if sql_over_http(self.addr, basic(&self.root), None, "RETURN 1")
+                .await
+                .is_ok()
+            {
                 return Ok(());
             }
             sleep(Duration::from_millis(25)).await;

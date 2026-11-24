@@ -13,6 +13,8 @@ use serde_json::json;
 use surrealdb::Surreal;
 use surrealdb::engine::remote::ws::Ws;
 use surrealdb::opt::auth::{Database, Root};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
 
 fn is_open(addr: std::net::SocketAddr) -> bool {
     StdTcpStream::connect_timeout(&addr, Duration::from_millis(500)).is_ok()
@@ -112,6 +114,41 @@ async fn a_committed_write_survives_sigkill_and_a_restart_on_the_same_data() {
         server.sql_as(&admin, "RETURN 1").await.unwrap(),
         vec![json!(1)]
     );
+}
+
+/// Another listener took the killed server's port, as another test's server can between a
+/// kill and a restart. Its answers must not be taken for this server's: the restart fails
+/// instead of handing back a server that isn't running.
+#[tokio::test]
+async fn a_restart_does_not_take_another_listener_on_its_port_for_the_server() {
+    let Some(mut server) = ScratchServer::start_or_skip(Storage::SurrealKv).await else {
+        return;
+    };
+    server.kill().unwrap();
+    let impostor = TcpListener::bind(server.addr()).await.unwrap();
+    let answering = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = impostor.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0_u8; 4096];
+                // One read is enough: the answer is the same whatever was asked.
+                let _request = stream.read(&mut buf).await;
+                stream
+                    .write_all(b"HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n")
+                    .await
+                    .ok();
+            });
+        }
+    });
+    let restarted = server.restart().await;
+    answering.abort();
+    assert!(
+        matches!(restarted, Err(SurrealError::NotReady { .. })),
+        "{restarted:?}"
+    );
+    assert!(!server.is_running());
 }
 
 #[tokio::test]
