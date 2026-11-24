@@ -155,7 +155,7 @@ pub struct TaskDetail {
     pub task: TaskView,
     /// Its edges, both directions.
     pub links: Vec<LinkView>,
-    /// Its notes, oldest first, when asked for.
+    /// Its notes, in commit order, when asked for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<Vec<NoteView>>,
     /// Its events, in commit order, when asked for.

@@ -40,5 +40,6 @@ pub use search::{SearchField, SearchText, SearchTextError};
 pub use subscription::{NoticeKind, Subscription};
 pub use task::{
     Blocked, BlockedOn, Claim, ClaimEnd, Closure, InvariantViolation, LastClaim, Outcome, Priority,
-    PriorityOutOfRange, Revision, Status, Task, TaskKind, TaskParts, TaskState, Title, TitleError,
+    PriorityOutOfRange, Revision, Status, Task, TaskKind, TaskParts, TaskRecord, TaskState, Title,
+    TitleError,
 };
