@@ -6,8 +6,8 @@ set -uo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 SURREAL="${SURREAL:-$HOME/.local/opt/surreal-4.0.1/surreal}"
 PORT="${PORT:-18002}"
-DATA="${DATA:-/tmp/muster-P0.2/run}"
-PASS="root-P0.2"
+DATA="${DATA:-/tmp/muster-p0-2/run}"
+PASS="root-p0-2"
 EP="ws://127.0.0.1:$PORT"
 pid=""
 "$SURREAL" version
