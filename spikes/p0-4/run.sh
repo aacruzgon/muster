@@ -2,10 +2,10 @@
 # Reproduces the P0.4 spike. Needs python3 (3.11+, standard library only) and the
 # checksummed SurrealDB 4.0.1 binary at ~/.local/opt/surreal-4.0.1/surreal.
 # Each scenario starts its own scratch server on 127.0.0.1:18004 with data in
-# /tmp/muster-P0.4/db and stops it by pid when it finishes. Takes about 11 minutes.
+# /tmp/muster-p0-4/db and stops it by pid when it finishes. Takes about 11 minutes.
 set -euo pipefail
 cd "$(dirname "$0")"
-out="${OUT:-/tmp/muster-P0.4-results}"
+out="${OUT:-/tmp/muster-p0-4-results}"
 mkdir -p "$out"
 
 ~/.local/opt/surreal-4.0.1/surreal version | tee "$out/env.txt"
@@ -36,4 +36,4 @@ for f in env basic probe restart longtxn load-8w-h0-seed1 load-8w-h0-seed2 load-
   printf '\n######## %s\n' "$f"; cat "$out/$f.txt"
 done > "$out/results.txt"
 
-rm -rf /tmp/muster-P0.4
+rm -rf /tmp/muster-p0-4

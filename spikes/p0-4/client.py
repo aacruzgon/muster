@@ -2,7 +2,7 @@
 import base64, http.client, json
 
 HOST, PORT = "127.0.0.1", 18004
-USER, PASSWORD = "root", "root-P0.4"
+USER, PASSWORD = "root", "root-p0-4"
 NS, DB = "muster", "main"
 
 

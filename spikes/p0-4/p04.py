@@ -2,7 +2,7 @@
 """P0.4: the change feed as the notifier's cursor.
 
 Scenarios (all start their own scratch SurrealDB on 127.0.0.1:18004, data in
-/tmp/muster-P0.4/db, and stop it by pid):
+/tmp/muster-p0-4/db, and stop it by pid):
 
   basic     the shape of SHOW CHANGES: SINCE includes n, LIMIT counts commits,
             one commit = one change set, cursor = last versionstamp + 1.
@@ -24,7 +24,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from client import Db, PORT, USER, PASSWORD  # noqa: E402
 
 SURREAL = os.path.expanduser("~/.local/opt/surreal-4.0.1/surreal")
-SCRATCH = "/tmp/muster-P0.4"
+SCRATCH = "/tmp/muster-p0-4"
 DBDIR = SCRATCH + "/db"
 CURSOR_FILE = SCRATCH + "/notifier-cursor"
 perf = time.perf_counter
