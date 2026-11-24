@@ -78,7 +78,7 @@ Four lanes, after one workspace task. Their tasks and what each depends on:
 | D2 | server | `/v1` routes over the `Store` trait, following `muster_api::OPERATIONS`, idempotency keys and replay, against T0 | D1, T0 | `crates/musterd/src/routes/` | build |
 | D3 | server | The reaper (its decision is `muster_core::decide_expiry`), `request` row cleanup after 24 hours, agent retirement after 30 days, and `musterd` on the real store: D1's startup wiring in `lib.rs` and `main.rs`, and nothing else in those files, with no other task editing them meanwhile | D2, S4, S5, S6 | `crates/musterd/src/{reaper,cleanup}.rs`; the startup wiring in `crates/musterd/src/{lib,main}.rs` | build |
 | D4 | server | `cargo xtask openapi`, the committed `openapi.yaml`, and CI's drift, `openapi: 3.2.0` and oasdiff checks | D2 | `xtask/`, `openapi.yaml`, CI | build |
-| D5 | server | `musterd admin`: the admin socket, `migrate` (the `musterd` side: the subcommand, its connection as `muster_admin` and its output; the runner is S1's), `expire-all`, `verify`, `restore-test`, `define-users`, machine-token storage and `token rotate` | D1, S1 | `crates/musterd/src/admin/` | build |
+| D5 | server | `musterd admin`: the admin socket, `migrate` (the `musterd` side: the subcommand, its connection as `muster_admin` and its output; the runner is S1's), `expire-all` (its decision a contract change in `muster-core`: it ends live leases too, which `decide_expiry` never does), `verify`, `restore-test`, `define-users`, machine-token storage and `token rotate` | D1, S1 | `crates/musterd/src/admin/` | build |
 | C1 | CLI | Config, agent name, HTTP client, retries with idempotency keys, exit codes; `main.rs`'s dispatch to `commands`, whose `mod.rs` declares one stub module per command, Phase 2's `export` and `doctor` included | W0 | `crates/muster/src/{main,config,client}.rs`, `crates/muster/src/commands/mod.rs` | build |
 | C2 | CLI | The Phase 1 commands (ready, show, list, search, create, edit, link, unlink, claim, renew, release, close, block, unblock, reopen, defer, note, project, status), against `musterd` over T0, each in the module C1 created for it; it doesn't edit `main.rs` or `commands/mod.rs` | C1, D2 | `crates/muster/src/commands/` (not `mod.rs`) | build |
 | C3 | CLI | `--json` goldens and `muster schema` | C2 | `crates/muster/tests/`, `tests/golden/` | quick |
@@ -111,7 +111,7 @@ Three lanes:
 
 | Id | Task | Depends on | Owns | Role |
 | --- | --- | --- | --- | --- |
-| R1 | `spawn --task` and `--next`; `MUSTER_AGENT` and `MUSTER_TOKEN`; the brief built from the task (its template a contract change in `muster-core`) | Gate 2 | `rex-agent` | build |
+| R1 | `spawn --task` and `--next`; `MUSTER_AGENT`, and `MUSTER_TASK` with `MUSTER_TOKEN`, since the CLI sends the token only for that task ([CLI and API](cli-and-api.md#commands)); the brief built from the task (its template a contract change in `muster-core`) | Gate 2 | `rex-agent` | build |
 | R2 | Renewal from hooks and timers; release on close and on worker death; revive | R1 | `rex-agent` | build |
 | R3 | The Codex watcher: `DONE` and `BLOCKED` markers, lease renewal | R2 | `rex-agent` | build |
 | R4 | The notifier (change feed, cursor, batching as a `muster-core` rule, the "became ready" scan), subscriptions and `muster watch`, `GET /v1/stream` | Gate 2 | `crates/musterd/src/{notifier,stream}.rs`, `crates/muster/src/commands/watch.rs` | deep |
