@@ -522,6 +522,39 @@ fn drift_cases() -> Vec<DriftCase> {
             "editor_made",
             "extra",
         ),
+        (
+            "ALTER FIELD title ON task DROP ASSERT",
+            "DEFINE FIELD OVERWRITE title ON task TYPE string \
+             ASSERT string::len($value) >= 1 AND string::len($value) <= 200",
+            DefinitionKind::Field,
+            Some("task"),
+            "title",
+            "changed",
+        ),
+        (
+            "DEFINE FUNCTION fn::sneaky() { RETURN 1 }",
+            "REMOVE FUNCTION fn::sneaky",
+            DefinitionKind::Function,
+            None,
+            "sneaky",
+            "extra",
+        ),
+        (
+            "DEFINE PARAM $sneaky VALUE 1",
+            "REMOVE PARAM $sneaky",
+            DefinitionKind::Param,
+            None,
+            "sneaky",
+            "extra",
+        ),
+        (
+            "DEFINE ANALYZER sneaky TOKENIZERS blank",
+            "REMOVE ANALYZER sneaky",
+            DefinitionKind::Analyzer,
+            None,
+            "sneaky",
+            "extra",
+        ),
         // The index stays listed, and plain `INFO FOR TABLE` reads it back unchanged, but
         // it is no longer maintained: `one_parent` would let a task take a second parent.
         (
