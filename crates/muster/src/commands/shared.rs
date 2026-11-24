@@ -481,6 +481,33 @@ mod tests {
     }
 
     #[test]
+    fn a_remote_matches_whatever_the_case_and_an_ssh_host_alias_never_does() {
+        let rig = Rig::new();
+        rig.add_project("uwb");
+        rig.init_repo(Some("git@GitHub.com:AACruzgon/UWB.git"));
+        rig.run(&["project", "map", "uwb"]).out();
+        let other = Rig::new();
+        other.add_project("uwb");
+        other.init_repo(Some("https://github.com/aacruzgon/uwb"));
+        other.run(&["project", "map", "uwb"]).out();
+        // Mapped on this server as `AACruzgon/UWB`, looked up as `aacruzgon/uwb`.
+        rig.point_at_server_of(&other);
+        assert_eq!(created_in(&rig, &Env::default()), "uwb-1");
+        // An alias names no host: the remote maps nothing, so no project is found.
+        let git = std::process::Command::new("git")
+            .arg("-C")
+            .arg(rig.work())
+            .args(["remote", "set-url", "origin", "git@github-work:aacruzgon/uwb"])
+            .status()
+            .unwrap();
+        assert!(git.success());
+        assert_eq!(rig.run(&["create", "t"]).code(), ExitCode::BadInput);
+        // The path maps it instead.
+        rig.run(&["project", "map", "uwb", "--path"]).out();
+        assert_eq!(created_in(&rig, &Env::default()), "uwb-2");
+    }
+
+    #[test]
     fn a_directory_nothing_maps_falls_through_to_the_environment_and_then_fails() {
         let rig = Rig::new();
         rig.add_project("uwb");

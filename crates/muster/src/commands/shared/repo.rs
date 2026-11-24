@@ -88,7 +88,12 @@ fn git(dir: &Path, args: &[&str]) -> Option<String> {
 
 /// A remote URL in one spelling, so that the Mac's `git@host:org/repo.git` and the PC's
 /// `https://host/org/repo` name the same repository: no scheme, no user, no port, the
-/// host in lower case, `/` between host and path, and no trailing `/` or `.git`.
+/// host and path in lower case, `/` between them, and no trailing `/` or `.git`.
+///
+/// An ssh host alias (`git@github-work:org/repo`, where `~/.ssh/config` says which host
+/// `github-work` is) has no spelling this function can see through: it isn't the host's
+/// name, so it matches nothing else. Such a repository is mapped by its path instead
+/// (`muster project map KEY --path`).
 pub(in crate::commands) fn canonical_remote(url: &str) -> String {
     let url = url.trim();
     let (scheme, rest) = url
@@ -117,8 +122,10 @@ pub(in crate::commands) fn canonical_remote(url: &str) -> String {
             None => (rest, ""),
         }
     };
-    let path = path.trim_end_matches('/');
-    let path = path.strip_suffix(".git").unwrap_or(path);
+    // Host names and the hosts' paths ignore case (GitHub's `Aacruzgon/Muster` is
+    // `aacruzgon/muster`), so the form does too.
+    let path = path.trim_end_matches('/').to_lowercase();
+    let path = path.strip_suffix(".git").unwrap_or(&path);
     format!("{}/{path}", host.to_lowercase())
 }
 
@@ -311,6 +318,9 @@ mod tests {
             "https://github.com:443/aacruzgon/muster",
             "git@github.com:aacruzgon/muster.git",
             " git@github.com:aacruzgon/muster \n",
+            // Case is ignored in the host and in the path.
+            "https://github.com/AACruzgon/Muster",
+            "git@GitHub.com:aacruzgon/MUSTER.GIT",
         ];
         for url in same {
             assert_eq!(
@@ -323,6 +333,8 @@ mod tests {
             "https://github.com/aacruzgon/other.git",
             "https://gitlab.com/aacruzgon/muster.git",
             "https://github.com/someone/muster.git",
+            // An ssh host alias is a name only `~/.ssh/config` knows: it matches nothing.
+            "git@github-work:aacruzgon/muster.git",
         ] {
             assert_ne!(
                 canonical_remote(other),
@@ -359,6 +371,7 @@ mod tests {
                 format!("ssh://git@{host}:2222/{owner}/{name}.git"),
                 format!("git@{host}:{owner}/{name}.git"),
                 format!("git@{}:{owner}/{name}", host.to_uppercase()),
+                format!("https://{host}/{}/{}.GIT", owner.to_uppercase(), name.to_uppercase()),
             ] {
                 prop_assert_eq!(&canonical_remote(&url), &canonical, "{}", url);
             }
@@ -393,6 +406,20 @@ mod tests {
             Some("ml")
         );
         assert_eq!(key(&repo("/elsewhere", None), &mac), None);
+        // Case is ignored in the remote, but not in a path.
+        let shouted = repo("/x", Some("https://GITHUB.com/AACruzgon/MUSTER.git"));
+        assert_eq!(key(&shouted, &mac).as_deref(), Some("uwb"));
+        assert_eq!(key(&repo("/WORK/muster", None), &mac), None);
+        // An ssh host alias maps nothing by its remote; the path still does.
+        let alias = repo("/work/muster", Some("git@github-work:aacruzgon/muster.git"));
+        assert_eq!(key(&alias, &mac).as_deref(), Some("web"));
+        assert_eq!(
+            key(
+                &repo("/x", Some("git@github-work:aacruzgon/muster.git")),
+                &mac
+            ),
+            None
+        );
     }
 
     fn now() -> Timestamp {
