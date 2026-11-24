@@ -416,6 +416,29 @@ impl From<HolderRefusal> for StoreError {
 /// [`muster_core::ExpiryDecision::Expire`]). A write whose decision carries none, such
 /// as a lease extended, leaves `last_claim` as it is.
 ///
+/// # Rules for the SurrealDB implementation
+///
+/// From the Phase 0 spikes P0.1 and P0.5 (docs/concurrency.md, "How `muster-store`
+/// talks to SurrealDB", and docs/data-model.md):
+///
+/// - **Conflicts are classified by kind:** `QueryError::TransactionConflict`, wherever
+///   it appears, retries the whole transaction from `begin` to `commit` under the one
+///   retry policy; a conflict that outlasts it is [`StoreError::Busy`]. No other error
+///   is retried as a conflict.
+/// - **Every statement is checked** (`.check()`), and any statement error cancels the
+///   transaction: a client-side transaction doesn't abort on a failed statement, and
+///   `commit()` would keep the rest.
+/// - **Sessions are token sessions:** one password sign-in, a `clone()` of the token
+///   session per transaction, and a new connection before the token's 1-hour expiry.
+///   Expiry is detected by kind (`TokenExpired`, `SessionExpired`), never by text.
+/// - **Protected names are never bound:** not `$token`, `$auth`, `$session` or
+///   `$access`; the claim token binds as `$claim_token`.
+/// - **Ids:** no task is ever deleted; tasks are written with `CREATE`, never `UPSERT`;
+///   a task number is always an integer; the project counter's read, increment and
+///   the `CREATE` go in one query, issuing the value before the increment.
+/// - **Order is asked for:** every read that needs id order says `ORDER BY id`; a
+///   range scan's order is not relied on.
+///
 /// Implementations write these methods as `async fn` (docs/development/rust-style.md,
 /// rule 15).
 pub trait Store: Send + Sync {
@@ -427,7 +450,7 @@ pub trait Store: Send + Sync {
     ) -> impl Future<Output = StoreResult<Vec<Task>>> + Send;
     /// One task.
     fn task(&self, id: &TaskId) -> impl Future<Output = StoreResult<Task>> + Send;
-    /// Tasks matching a filter.
+    /// Tasks matching a filter, in id order (`ORDER BY id`: project, then number).
     fn tasks(&self, filter: &TaskFilter) -> impl Future<Output = StoreResult<Vec<Task>>> + Send;
     /// Full-text search over titles, bodies and notes.
     fn search(
