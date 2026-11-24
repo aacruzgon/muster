@@ -27,11 +27,13 @@ NOT_ON_TAILNET="${NOT_ON_TAILNET:-203.0.113.7}"
 UNASSIGNED="${UNASSIGNED:-100.99.23.200}"
 
 case "$SCRATCH" in
-  /tmp/muster-*) ;;   # the cleanup below deletes this path, so keep it to the spike's own dirs
+  *..*) echo "SCRATCH must not contain .." >&2; exit 1 ;;
+  /tmp/muster-*) ;;   # the cleanup below empties this directory, so keep it to the spike's own dirs
   *) echo "SCRATCH must be under /tmp/muster-*" >&2; exit 1 ;;
 esac
 mkdir -p "$SCRATCH"
-cleanup() { [ "${KEEP:-0}" = 1 ] || rm -rf "$SCRATCH"; }
+# The script writes only plain files directly in $SCRATCH, so remove just those and the directory.
+cleanup() { [ "${KEEP:-0}" = 1 ] || { find "${SCRATCH:?}" -maxdepth 1 -type f -delete; rmdir "$SCRATCH"; }; }
 trap cleanup EXIT
 
 # The WhoIs fields the spike records: the names of every field, and the values the
