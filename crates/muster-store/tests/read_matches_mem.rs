@@ -24,8 +24,8 @@ use muster_core::{
     Priority, ProjectKey, ProjectName, Task, TaskId, TaskKind, Title,
 };
 use muster_store::{
-    BlockRequest, ClaimRequest, ClaimTarget, CloseRequest, NewTask, ReadyQuery, RequestHash, Store,
-    StoredResponse, TaskFilter, WriteContext, Written,
+    BlockRequest, ClaimRequest, ClaimTarget, CloseRequest, NewNote, NewTask, ReadyQuery,
+    RequestHash, Store, StoredResponse, TaskFilter, WriteContext, Written,
 };
 use muster_testkit::mem::{MemClock, MemStore};
 use runtime::run;
@@ -118,6 +118,170 @@ fn timeless(t: &Task) -> Task {
 
 fn timeless_all(tasks: &[Task]) -> Vec<Task> {
     tasks.iter().map(timeless).collect()
+}
+
+/// The scenario's second half: a deferred parent with a child and a grandchild, a blocker
+/// that closes, a block that is lifted, a lease that runs out unreaped, a release with a note,
+/// a close forced and reopened, a deferral set and cleared (its event's `null`), notes on
+/// several tasks, and a live claim taken last.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one write after another, each a state the reads must agree on"
+)]
+async fn more(mem: &mut Mem) {
+    mem.create("pj", "deferred parent", |t| {
+        t.priority = Priority::try_from(3).unwrap();
+    })
+    .await; // 12
+    mem.create("pj", "child of the deferred", |t| {
+        t.parent = Some(tid("pj-12"));
+        t.labels = ["b"].map(str::to_owned).into();
+    })
+    .await; // 13
+    mem.create("pj", "grandchild", |t| t.parent = Some(tid("pj-13")))
+        .await; // 14
+    mem.create("pj", "a blocker that closes", |_| {}).await; // 15
+    mem.create("pj", "freed by its blocker", |t| {
+        t.priority = Priority::try_from(1).unwrap();
+    })
+    .await; // 16
+    mem.create("pj", "blocked, then unblocked", |_| {}).await; // 17
+    mem.create("pj", "a lease that runs out", |t| {
+        t.priority = Priority::URGENT;
+    })
+    .await; // 18
+    mem.create("pj", "released with a note", |_| {}).await; // 19
+    mem.create("pj", "forced closed and reopened", |_| {}).await; // 20
+    mem.create("pj", "deferred and cleared", |_| {}).await; // 21
+    mem.create("pj", "claimed last", |_| {}).await; // 22
+    mem.create("other", "a second elsewhere", |t| {
+        t.labels = ["a"].map(str::to_owned).into();
+    })
+    .await; // other-2
+    mem.link(LinkKind::Blocks, "pj-13", "other-2").await;
+    mem.link(LinkKind::Blocks, "pj-15", "pj-16").await;
+
+    let ctx = mem.ctx("mac:orch");
+    let until = mem.clock.now() + SignedDuration::from_hours(1);
+    let _ = fresh(
+        mem.store
+            .defer(&ctx, &tid("pj-12"), Some(until), &rsp)
+            .await
+            .unwrap(),
+    );
+    let ctx = mem.ctx("mac:orch");
+    let _ = fresh(
+        mem.store
+            .close(
+                &ctx,
+                CloseRequest {
+                    task: tid("pj-15"),
+                    credential: Credential::NoToken,
+                    outcome: Outcome::Superseded,
+                    report: None,
+                },
+                &rsp,
+            )
+            .await
+            .unwrap(),
+    );
+    let ctx = mem.ctx("mac:orch");
+    let _ = fresh(
+        mem.store
+            .block(
+                &ctx,
+                BlockRequest {
+                    task: tid("pj-17"),
+                    credential: Credential::NoToken,
+                    on: BlockedOn::External,
+                    reason: "waiting on CI".to_owned(),
+                },
+                &rsp,
+            )
+            .await
+            .unwrap(),
+    );
+    let ctx = mem.ctx("mac:orch");
+    let _ = fresh(mem.store.unblock(&ctx, &tid("pj-17"), &rsp).await.unwrap());
+    let _ = mem.claim("mac:w3", "pj-18").await;
+    let w4 = mem.claim("debian:w4", "pj-19").await;
+    let ctx = mem.ctx("debian:w4");
+    let _ = fresh(
+        mem.store
+            .release(
+                &ctx,
+                &tid("pj-19"),
+                &w4,
+                Some(NewNote {
+                    kind: NoteKind::Progress,
+                    body: "halfway; handing it back".to_owned(),
+                }),
+                &rsp,
+            )
+            .await
+            .unwrap(),
+    );
+    let _ = mem.claim("mac:w5", "pj-20").await;
+    let ctx = mem.ctx("mac:orch");
+    let _ = fresh(
+        mem.store
+            .close(
+                &ctx,
+                CloseRequest {
+                    task: tid("pj-20"),
+                    credential: Credential::Force,
+                    outcome: Outcome::Done,
+                    report: Some("merged by hand".to_owned()),
+                },
+                &rsp,
+            )
+            .await
+            .unwrap(),
+    );
+    let ctx = mem.ctx("mac:orch");
+    let _ = fresh(
+        mem.store
+            .reopen(
+                &ctx,
+                &tid("pj-20"),
+                "the merge was reverted".to_owned(),
+                &rsp,
+            )
+            .await
+            .unwrap(),
+    );
+    let ctx = mem.ctx("mac:orch");
+    let until = mem.clock.now() + SignedDuration::from_hours(5);
+    let _ = fresh(
+        mem.store
+            .defer(&ctx, &tid("pj-21"), Some(until), &rsp)
+            .await
+            .unwrap(),
+    );
+    let ctx = mem.ctx("mac:orch");
+    let _ = fresh(
+        mem.store
+            .defer(&ctx, &tid("pj-21"), None, &rsp)
+            .await
+            .unwrap(),
+    );
+    for (who, task, kind, body) in [
+        ("mac:orch", "pj-2", NoteKind::Question, "which crate?"),
+        ("mac:w1", "pj-2", NoteKind::Finding, "this one"),
+        ("debian:w2", "pj-16", NoteKind::Progress, "unblocked now"),
+        ("mac:orch", "other-1", NoteKind::Report, "elsewhere, noted"),
+    ] {
+        let ctx = mem.ctx(who);
+        let _ = fresh(
+            mem.store
+                .add_note(&ctx, &tid(task), kind, body.to_owned(), &rsp)
+                .await
+                .unwrap(),
+        );
+    }
+    // pj-18's 15-minute lease runs out unreaped, so a claim could take it over; pj-6's too.
+    mem.clock.advance(SignedDuration::from_mins(20)).unwrap();
+    let _ = mem.claim("mac:w6", "pj-22").await;
 }
 
 #[test]
@@ -271,6 +435,7 @@ fn every_read_answers_as_memstore_does_for_the_same_data() {
                 .unwrap(),
         );
         let _ = token;
+        more(&mut mem).await;
 
         // Mirror MemStore's state into SurrealDB, tasks in creation order.
         let all = mem.store.tasks(&TaskFilter::default()).await.unwrap();
@@ -396,6 +561,24 @@ fn every_read_answers_as_memstore_does_for_the_same_data() {
                 claimed_by: Some("mac:w1".parse().unwrap()),
                 ..TaskFilter::default()
             },
+            // An expired claim the reaper hasn't ended is still the holder's.
+            TaskFilter {
+                claimed_by: Some("mac:w3".parse().unwrap()),
+                ..TaskFilter::default()
+            },
+            TaskFilter {
+                claimed_by: Some("debian:w4".parse().unwrap()),
+                ..TaskFilter::default()
+            },
+            TaskFilter {
+                project: Some(key("pj")),
+                statuses: BTreeSet::from([
+                    muster_core::Status::Open,
+                    muster_core::Status::InProgress,
+                ]),
+                labels: ["b"].map(str::to_owned).into(),
+                ..TaskFilter::default()
+            },
         ];
         for f in &filters {
             assert_eq!(
@@ -413,9 +596,14 @@ fn every_read_answers_as_memstore_does_for_the_same_data() {
             mem.store.tasks(&typo).await.unwrap_err().to_string()
         );
 
-        // ready, for each project and label set, at the scenario's end and two hours on
-        // (when the deferral has ended), at several limits.
-        for at in [now, now + SignedDuration::from_hours(3)] {
+        // ready, for each project and label set, at the scenario's end and as each deferral
+        // ends (pj-12's within the hour, pj-9's after two), at several limits.
+        for at in [
+            now,
+            now + SignedDuration::from_mins(50),
+            now + SignedDuration::from_mins(90),
+            now + SignedDuration::from_hours(3),
+        ] {
             for project in [
                 None,
                 Some(key("pj")),
