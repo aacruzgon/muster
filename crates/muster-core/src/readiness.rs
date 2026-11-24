@@ -53,6 +53,9 @@ pub enum NotReady {
         /// Until when.
         until: Timestamp,
     },
+    /// The record breaks an invariant (`in_progress` without a claim), so it is
+    /// never handed out; `musterd` reports it.
+    Inconsistent,
 }
 
 /// Whether a task can be claimed now, and how.
@@ -76,11 +79,9 @@ pub fn assess(f: &ReadinessFacts<'_>) -> Readiness {
                 lease_until: c.lease_until,
             });
         }
-        // An in_progress task without a claim breaks an invariant; treat it as
-        // claimed so it is never handed out twice. `musterd` reports it.
-        (Status::InProgress, None) => {
-            return Readiness::NotReady(NotReady::Claimed { lease_until: f.now });
-        }
+        // An in_progress task without a claim breaks an invariant; it is never
+        // handed out, and no lease end is made up for it (rule 10).
+        (Status::InProgress, None) => return Readiness::NotReady(NotReady::Inconsistent),
         (Status::Blocked, _) => return Readiness::NotReady(NotReady::Blocked),
         (Status::Closed, _) => return Readiness::NotReady(NotReady::Closed),
     };
@@ -167,6 +168,14 @@ mod tests {
             assess(&facts(Status::InProgress, Some(&live), &[])),
             Readiness::NotReady(NotReady::Claimed { .. })
         ));
+    }
+
+    #[test]
+    fn in_progress_without_a_claim_is_reported_as_inconsistent_not_given_a_made_up_lease() {
+        assert_eq!(
+            assess(&facts(Status::InProgress, None, &[])),
+            Readiness::NotReady(NotReady::Inconsistent)
+        );
     }
 
     #[test]
