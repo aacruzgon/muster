@@ -6,18 +6,20 @@ use std::collections::BTreeSet;
 
 use jiff::{SignedDuration, Timestamp};
 use muster_core::{
-    AgentId, AgentKind, BlockedOn, ClaimEpoch, ClaimMode, ClaimToken, Event, ExitCode,
-    IdempotencyKey, InvariantViolation, LeaseLost, Link, Note, NoteKind, Outcome, Priority,
-    Project, ProjectKey, RepoMatch, RuleViolation, Status, Subscription, Task, TaskId, TaskKind,
-    Title,
+    AgentId, AgentKind, BlockedOn, ClaimEpoch, ClaimMode, ClaimToken, Credential, ExitCode,
+    HistoryEntry, HolderRefusal, IdempotencyKey, InvariantViolation, LeaseLost, Link, NotReady,
+    Note, NoteKind, Outcome, Priority, Project, ProjectKey, RenewMode, Repeat, RepoMatch,
+    RuleViolation, Status, Subscription, Task, TaskId, TaskKind, Title,
 };
 use serde::{Deserialize, Serialize};
 
 /// A store result.
 pub type StoreResult<T> = Result<T, StoreError>;
 
-/// A SHA-256 of a write request's body, stored with its idempotency key so the same
-/// key with a different body is refused (docs/concurrency.md).
+/// A SHA-256 over a write request's method, path, agent and body, stored with its
+/// idempotency key so the same key reused for a different request is refused
+/// (docs/concurrency.md, "Retries and timeouts"). The record's id is
+/// `request:[agent, key]`, so two agents, or two machines, never share one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct RequestHash(pub [u8; 32]);
 
@@ -28,10 +30,39 @@ pub struct WriteContext {
     pub agent: AgentId,
     /// The client's idempotency key.
     pub idempotency: IdempotencyKey,
-    /// The hash of the request body.
+    /// The hash of the request's method, path, agent and body.
     pub request_hash: RequestHash,
     /// `musterd`'s clock when the request arrived.
     pub now: Timestamp,
+}
+
+/// An HTTP response as first sent: what a repeated idempotency key gets back
+/// byte for byte, as the IETF draft describes. Stored in the `request` record in
+/// the same transaction as the write, so no crash can separate them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredResponse {
+    /// The HTTP status.
+    pub status: u16,
+    /// The `Content-Type`.
+    pub content_type: String,
+    /// The body.
+    pub body: Vec<u8>,
+}
+
+/// Turns a write's result into the response `musterd` will send, so the store can
+/// keep it with the write. Called inside the transaction, once, after the write's
+/// decision; it must not fail or do I/O.
+pub type Respond<'a, T> = &'a (dyn Fn(&T) -> StoredResponse + Send + Sync);
+
+/// A write's result: done now, or done before under the same key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
+pub enum Written<T> {
+    /// The write ran now, and this is its result; its response was stored.
+    Fresh(T),
+    /// The key was used before by this agent with the same request: nothing was
+    /// written, and this is the response sent the first time.
+    Replayed(StoredResponse),
 }
 
 /// What `ready` lists.
@@ -104,6 +135,7 @@ pub struct TaskPatch {
 
 /// Whether an edit respects another agent's claim.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum EditGuard {
     /// Refuse while another agent holds the task.
     RespectClaim,
@@ -117,7 +149,7 @@ pub enum ClaimTarget {
     /// This task.
     Task(TaskId),
     /// The top ready task, moving on past ones lost to a race (docs/concurrency.md,
-    /// claim step 4).
+    /// claim step 4). Epics are never handed out.
     NextReady(ReadyQuery),
 }
 
@@ -130,7 +162,8 @@ pub struct ClaimRequest {
     pub lease: SignedDuration,
 }
 
-/// A granted claim. The token goes back to the claimer and nowhere else.
+/// A granted claim. The token goes back to the claimer and nowhere else: no other
+/// response, and no event, carries it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[must_use]
 pub struct ClaimGranted {
@@ -144,17 +177,18 @@ pub struct ClaimGranted {
     pub lease_until: Timestamp,
     /// Whether the claim took over an expired lease.
     pub mode: ClaimMode,
-    /// Whether this was a repeat by the holder, returning its existing claim.
+    /// Whether this was a repeat by the holder, renewing and returning its claim.
     pub repeat: Repeat,
 }
 
-/// Whether a claim was new or a repeat of the caller's own (claim step 5).
+/// A renewed lease.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Repeat {
-    /// A new claim.
-    New,
-    /// The caller already held the task; its existing token is returned.
-    AlreadyYours,
+#[must_use]
+pub struct Renewed {
+    /// The new end of the lease.
+    pub lease_until: Timestamp,
+    /// Whether the lease was extended or an expired claim revived.
+    pub mode: RenewMode,
 }
 
 /// A close request.
@@ -162,8 +196,8 @@ pub enum Repeat {
 pub struct CloseRequest {
     /// The task.
     pub task: TaskId,
-    /// The claim token, required while the task is claimed.
-    pub token: Option<ClaimToken>,
+    /// The holder's token, `--force`, or nothing for an unclaimed task.
+    pub credential: Credential,
     /// How it ends.
     pub outcome: Outcome,
     /// The closing report.
@@ -175,8 +209,8 @@ pub struct CloseRequest {
 pub struct BlockRequest {
     /// The task.
     pub task: TaskId,
-    /// The claim token, required while the task is claimed.
-    pub token: Option<ClaimToken>,
+    /// The holder's token, `--force`, or nothing for an unclaimed task.
+    pub credential: Credential,
     /// What it waits on.
     pub on: BlockedOn,
     /// Why.
@@ -192,8 +226,9 @@ pub struct ExpiredLease {
     pub holder: AgentId,
 }
 
-/// A position in the change feed (a SurrealDB versionstamp), saved by the notifier
-/// after each batch (ADR 0004).
+/// A position in the change feed: the versionstamp to read from next. `SHOW CHANGES
+/// ... SINCE` includes its start, so after a batch the notifier saves the last
+/// versionstamp it read plus one (ADR 0004).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ChangeCursor(pub String);
@@ -204,19 +239,56 @@ pub struct Change {
     /// Where the feed stands after this change.
     pub cursor: ChangeCursor,
     /// The event it recorded.
-    pub event: Event,
+    pub entry: HistoryEntry,
+}
+
+/// The schema version: the newest migration applied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SchemaVersion(pub u32);
+
+/// What `/readyz`, `muster status` and the version headers need from the database.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DatabaseStatus {
+    /// SurrealDB's version.
+    pub surrealdb_version: String,
+    /// The schema version.
+    pub schema_version: SchemaVersion,
+}
+
+/// What an agent reports about itself on each request (the `Muster-Agent-*`
+/// headers).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentReport<'a> {
+    /// The agent.
+    pub agent: &'a AgentId,
+    /// What it is.
+    pub kind: AgentKind,
+    /// The model it runs, if it says.
+    pub model: Option<&'a str>,
+    /// Its `rex-agent` run, for a worker.
+    pub run: Option<&'a str>,
 }
 
 /// What wasn't found.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum Missing {
     /// A task.
+    #[error("task {0}")]
     Task(TaskId),
     /// A project.
+    #[error("project {0}")]
     Project(ProjectKey),
     /// An edge.
+    #[error("{} {} {}", .0.from(), .0.kind(), .0.to())]
     Link(Link),
+    /// A ready task, for a claim with no id.
+    #[error("a ready task")]
+    ReadyTask,
+    /// A project mapped to the repository.
+    #[error("a project for this repository")]
+    RepoProject,
 }
 
 /// Why a store operation failed.
@@ -224,23 +296,48 @@ pub enum Missing {
 #[non_exhaustive]
 pub enum StoreError {
     /// Something doesn't exist.
-    #[error("not found: {0:?}")]
+    #[error("not found: {0}")]
     NotFound(Missing),
     /// The lifecycle doesn't allow the action.
     #[error(transparent)]
     Rule(#[from] RuleViolation),
-    /// Another agent holds the task.
+    /// Another agent holds the task: a claim, or an edit, close or block without its
+    /// token or `--force`.
     #[error("already claimed by {holder}")]
     AlreadyClaimed {
         /// The holder.
         holder: AgentId,
     },
     /// The caller's lease is gone.
-    #[error("lease lost: {0:?}")]
+    #[error("lease lost: {0}")]
     LeaseLost(LeaseLost),
-    /// The task isn't ready: a blocker is open or it is deferred.
-    #[error("task isn't ready to claim")]
-    NotReady,
+    /// The task can't be claimed now.
+    #[error("task isn't ready to claim: {0}")]
+    NotReady(NotReady),
+    /// Renewing and releasing need a claim token.
+    #[error("a claim token is required")]
+    TokenRequired,
+    /// `--force` blocks or closes; it never renews or releases.
+    #[error("--force can't do that")]
+    ForceNotAllowed,
+    /// A body gave both a claim token and `--force`.
+    #[error("give a claim token or --force, not both")]
+    TokenAndForce,
+    /// Closing as `duplicate` needs a `duplicates` edge from the task.
+    #[error("closing as duplicate needs a duplicates edge")]
+    DuplicateWithoutEdge,
+    /// Unlinking the `duplicates` edge of a task closed as `duplicate`.
+    #[error("a closed duplicate keeps its duplicates edge")]
+    DuplicateEdgeKept,
+    /// A project with this key exists.
+    #[error("project {0} exists")]
+    ProjectExists(ProjectKey),
+    /// The edge exists.
+    #[error("the edge exists")]
+    LinkExists,
+    /// A task can't link to itself.
+    #[error(transparent)]
+    Link(#[from] muster_core::LinkError),
     /// The link would close a cycle.
     #[error("link would close a cycle")]
     Cycle,
@@ -271,7 +368,15 @@ impl StoreError {
             Self::Busy => ExitCode::Busy,
             Self::Unavailable(_) => ExitCode::Unreachable,
             Self::Rule(_)
-            | Self::NotReady
+            | Self::NotReady(_)
+            | Self::TokenRequired
+            | Self::ForceNotAllowed
+            | Self::TokenAndForce
+            | Self::DuplicateWithoutEdge
+            | Self::DuplicateEdgeKept
+            | Self::ProjectExists(_)
+            | Self::LinkExists
+            | Self::Link(_)
             | Self::Cycle
             | Self::SecondParent
             | Self::KeyReused
@@ -280,10 +385,29 @@ impl StoreError {
     }
 }
 
-/// Every read and write `musterd` makes. Each write is one transaction: it reads the
-/// facts, asks `muster-core` for the decision, writes the records that make
+impl From<HolderRefusal> for StoreError {
+    fn from(r: HolderRefusal) -> Self {
+        match r {
+            HolderRefusal::LeaseLost(why) => Self::LeaseLost(why),
+            HolderRefusal::HeldBy { holder } => Self::AlreadyClaimed { holder },
+            HolderRefusal::TokenRequired { .. } => Self::TokenRequired,
+            HolderRefusal::ForceNotAllowed { .. } => Self::ForceNotAllowed,
+            HolderRefusal::Rule(v) => Self::Rule(v),
+            // `HolderRefusal` is non_exhaustive; a new refusal is a rule refusal
+            // until it gets its own variant.
+            _ => Self::Rule(RuleViolation::DoneNeedsClaim),
+        }
+    }
+}
+
+/// Every read and write `musterd` makes. Each write is one transaction: it first
+/// reads the `request:[agent, key]` record (a repeat with the same hash returns
+/// [`Written::Replayed`]; a different hash is [`StoreError::KeyReused`]), then reads
+/// the facts, asks `muster-core` for the decision, writes the records that make
 /// conflicting writes conflict (docs/concurrency.md, "Write skew"), stores the
-/// idempotency record and appends the event, then commits.
+/// `request` record with the response `respond` gives, and appends the event, then
+/// commits. Two concurrent requests with one key both write that record, so one
+/// conflicts and its retry finds the stored response.
 ///
 /// Implementations write these methods as `async fn` (docs/development/rust-style.md,
 /// rule 15).
@@ -314,14 +438,16 @@ pub trait Store: Send + Sync {
     /// A task's notes, oldest first.
     fn notes(&self, id: &TaskId) -> impl Future<Output = StoreResult<Vec<Note>>> + Send;
     /// A task's events, in commit order.
-    fn events(&self, id: &TaskId) -> impl Future<Output = StoreResult<Vec<Event>>> + Send;
+    fn events(&self, id: &TaskId) -> impl Future<Output = StoreResult<Vec<HistoryEntry>>> + Send;
 
-    /// Creates a task, numbering it from its project.
+    /// Creates a task, numbering it from its project. Its `blocks` and `parent` edges
+    /// follow the rules of [`Store::link`].
     fn create_task(
         &self,
         ctx: &WriteContext,
         task: NewTask,
-    ) -> impl Future<Output = StoreResult<Task>> + Send;
+        respond: Respond<'_, Task>,
+    ) -> impl Future<Output = StoreResult<Written<Task>>> + Send;
     /// Changes fields other than status.
     fn edit_task(
         &self,
@@ -329,70 +455,95 @@ pub trait Store: Send + Sync {
         id: &TaskId,
         patch: TaskPatch,
         guard: EditGuard,
-    ) -> impl Future<Output = StoreResult<Task>> + Send;
-    /// Adds an edge; refuses cycles and second parents.
-    fn link(&self, ctx: &WriteContext, link: Link) -> impl Future<Output = StoreResult<()>> + Send;
-    /// Removes an edge.
+        respond: Respond<'_, Task>,
+    ) -> impl Future<Output = StoreResult<Written<Task>>> + Send;
+    /// Adds an edge; refuses cycles, second parents and existing edges. Bumps `rev` on
+    /// both ends and `counter:graph`.
+    fn link(
+        &self,
+        ctx: &WriteContext,
+        link: Link,
+        respond: Respond<'_, Link>,
+    ) -> impl Future<Output = StoreResult<Written<Link>>> + Send;
+    /// Removes an edge, bumping `rev` on both ends and `counter:graph`; refuses the
+    /// `duplicates` edge of a task closed as `duplicate`.
     fn unlink(
         &self,
         ctx: &WriteContext,
         link: Link,
-    ) -> impl Future<Output = StoreResult<()>> + Send;
+        respond: Respond<'_, ()>,
+    ) -> impl Future<Output = StoreResult<Written<()>>> + Send;
 
-    /// Claims a task (docs/concurrency.md, "How a claim stays atomic").
+    /// Claims a task (docs/concurrency.md, "How a claim stays atomic"), deciding with
+    /// [`muster_core::decide_claim`].
     fn claim(
         &self,
         ctx: &WriteContext,
         request: ClaimRequest,
-    ) -> impl Future<Output = StoreResult<ClaimGranted>> + Send;
-    /// Extends or revives a lease; the new end of the lease.
+        respond: Respond<'_, ClaimGranted>,
+    ) -> impl Future<Output = StoreResult<Written<ClaimGranted>>> + Send;
+    /// Extends a lease or revives an expired one ([`muster_core::decide_renewal`]). A
+    /// revive writes a `revived` event.
     fn renew(
         &self,
         ctx: &WriteContext,
         task: &TaskId,
         token: &ClaimToken,
         lease: SignedDuration,
-    ) -> impl Future<Output = StoreResult<Timestamp>> + Send;
-    /// Gives a claimed task back, with an optional note.
+        respond: Respond<'_, Renewed>,
+    ) -> impl Future<Output = StoreResult<Written<Renewed>>> + Send;
+    /// Gives a claimed task back, with an optional note; the claim moves to
+    /// `last_claim` as released. Releasing a claim the reaper already ended changes
+    /// nothing and succeeds.
     fn release(
         &self,
         ctx: &WriteContext,
         task: &TaskId,
         token: &ClaimToken,
         note: Option<String>,
-    ) -> impl Future<Output = StoreResult<()>> + Send;
-    /// Closes a task.
+        respond: Respond<'_, Task>,
+    ) -> impl Future<Output = StoreResult<Written<Task>>> + Send;
+    /// Closes a task ([`muster_core::decide_holder_action`]); a claim it ends moves to
+    /// `last_claim` as released. Bumps `rev` on each direct dependant.
     fn close(
         &self,
         ctx: &WriteContext,
         request: CloseRequest,
-    ) -> impl Future<Output = StoreResult<Task>> + Send;
-    /// Blocks a task, giving up any claim.
+        respond: Respond<'_, Task>,
+    ) -> impl Future<Output = StoreResult<Written<Task>>> + Send;
+    /// Blocks a task, ending any claim as released. Bumps `rev` on each direct
+    /// dependant and child.
     fn block(
         &self,
         ctx: &WriteContext,
         request: BlockRequest,
-    ) -> impl Future<Output = StoreResult<Task>> + Send;
+        respond: Respond<'_, Task>,
+    ) -> impl Future<Output = StoreResult<Written<Task>>> + Send;
     /// Unblocks a task.
     fn unblock(
         &self,
         ctx: &WriteContext,
         task: &TaskId,
-    ) -> impl Future<Output = StoreResult<Task>> + Send;
-    /// Reopens a closed task; `why` becomes a note.
+        respond: Respond<'_, Task>,
+    ) -> impl Future<Output = StoreResult<Written<Task>>> + Send;
+    /// Reopens a closed task; `why` becomes a note. Bumps `rev` on each direct
+    /// dependant and child.
     fn reopen(
         &self,
         ctx: &WriteContext,
         task: &TaskId,
         why: String,
-    ) -> impl Future<Output = StoreResult<Task>> + Send;
-    /// Hides a task from `ready` until `until`.
+        respond: Respond<'_, Task>,
+    ) -> impl Future<Output = StoreResult<Written<Task>>> + Send;
+    /// Hides an open task from `ready` until `until`, or clears its deferral with
+    /// `None`. Bumps `rev` on each direct child.
     fn defer(
         &self,
         ctx: &WriteContext,
         task: &TaskId,
-        until: Timestamp,
-    ) -> impl Future<Output = StoreResult<Task>> + Send;
+        until: Option<Timestamp>,
+        respond: Respond<'_, Task>,
+    ) -> impl Future<Output = StoreResult<Written<Task>>> + Send;
     /// Attaches a note.
     fn add_note(
         &self,
@@ -400,42 +551,67 @@ pub trait Store: Send + Sync {
         task: &TaskId,
         kind: NoteKind,
         body: String,
-    ) -> impl Future<Output = StoreResult<Note>> + Send;
+        respond: Respond<'_, Note>,
+    ) -> impl Future<Output = StoreResult<Written<Note>>> + Send;
 
-    /// Releases every lease that ran out by `now` (the reaper).
+    /// Releases every lease that ran out by `now` (the reaper), one transaction per
+    /// task, so one conflict never undoes the whole pass. Each claim moves to
+    /// `last_claim` as expired.
     fn expire_leases(
         &self,
         now: Timestamp,
     ) -> impl Future<Output = StoreResult<Vec<ExpiredLease>>> + Send;
-    /// Changes after `cursor` (or from the start of the feed), in commit order.
+    /// Changes from `cursor` (or from the start of the feed), in commit order, at most
+    /// `limit` (SurrealDB returns 1000 at most).
     fn changes_since(
         &self,
         cursor: Option<&ChangeCursor>,
         limit: NonZeroU32,
     ) -> impl Future<Output = StoreResult<Vec<Change>>> + Send;
+    /// Open tasks whose deferral, or whose parent's, ended in `(after, until]`: the
+    /// notifier's "became ready" scan, since a deferral ending writes nothing.
+    fn deferrals_ended(
+        &self,
+        after: Timestamp,
+        until: Timestamp,
+    ) -> impl Future<Output = StoreResult<Vec<TaskId>>> + Send;
+
+    /// SurrealDB's version and the schema version, from one read that must answer
+    /// within 500 ms for `/readyz`.
+    fn status(&self) -> impl Future<Output = StoreResult<DatabaseStatus>> + Send;
 
     /// Every project.
     fn projects(&self) -> impl Future<Output = StoreResult<Vec<Project>>> + Send;
+    /// One project.
+    fn project(&self, key: &ProjectKey) -> impl Future<Output = StoreResult<Project>> + Send;
+    /// The project a repository maps to.
+    fn project_for_repo(
+        &self,
+        repo: &RepoMatch,
+    ) -> impl Future<Output = StoreResult<Project>> + Send;
     /// Creates a project.
     fn create_project(
         &self,
         ctx: &WriteContext,
         key: ProjectKey,
         name: String,
-    ) -> impl Future<Output = StoreResult<Project>> + Send;
+        respond: Respond<'_, Project>,
+    ) -> impl Future<Output = StoreResult<Written<Project>>> + Send;
     /// Maps a repository to a project.
     fn map_repo(
         &self,
         ctx: &WriteContext,
         key: &ProjectKey,
         repo: RepoMatch,
-    ) -> impl Future<Output = StoreResult<()>> + Send;
-    /// Adds or replaces a subscription.
+        respond: Respond<'_, Project>,
+    ) -> impl Future<Output = StoreResult<Written<Project>>> + Send;
+    /// Adds or replaces the subscription for its address and project.
     fn subscribe(
         &self,
         ctx: &WriteContext,
         subscription: Subscription,
-    ) -> impl Future<Output = StoreResult<()>> + Send;
+        respond: Respond<'_, Subscription>,
+    ) -> impl Future<Output = StoreResult<Written<Subscription>>> + Send;
     /// Every live subscription.
     fn subscriptions(
         &self,
@@ -445,9 +621,7 @@ pub trait Store: Send + Sync {
     /// minute.
     fn touch_agent(
         &self,
-        agent: &AgentId,
-        kind: AgentKind,
-        model: Option<&str>,
+        report: AgentReport<'_>,
         now: Timestamp,
     ) -> impl Future<Output = StoreResult<()>> + Send;
 }
@@ -455,6 +629,46 @@ pub trait Store: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn errors_read_in_wire_spelling_not_rust_debug() {
+        let id: TaskId = "uwb-17".parse().unwrap();
+        assert_eq!(
+            StoreError::NotFound(Missing::Task(id)).to_string(),
+            "not found: task uwb-17"
+        );
+        assert_eq!(
+            StoreError::LeaseLost(LeaseLost::ClaimedSince).to_string(),
+            "lease lost: the task was claimed since"
+        );
+        assert_eq!(
+            StoreError::NotReady(NotReady::WaitingOnBlockers { open: 2 }).to_string(),
+            "task isn't ready to claim: waiting on 2 open blockers"
+        );
+        let link = Link::new(
+            muster_core::LinkKind::ParentOf,
+            "uwb-1".parse().unwrap(),
+            "uwb-2".parse().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            StoreError::NotFound(Missing::Link(link)).to_string(),
+            "not found: uwb-1 parent_of uwb-2"
+        );
+    }
+
+    #[test]
+    fn holder_refusals_keep_their_exit_codes() {
+        let holder: AgentId = "mac:w1".parse().unwrap();
+        assert_eq!(
+            StoreError::from(HolderRefusal::LeaseLost(LeaseLost::Released)).exit_code(),
+            ExitCode::LeaseLost
+        );
+        assert_eq!(
+            StoreError::from(HolderRefusal::HeldBy { holder }).exit_code(),
+            ExitCode::AlreadyClaimed
+        );
+    }
 
     #[test]
     fn every_error_maps_to_its_documented_exit_code() {
