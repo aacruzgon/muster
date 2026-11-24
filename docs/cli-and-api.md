@@ -14,9 +14,9 @@ The CLI (`muster`) is a thin client of one versioned HTTP API (`/v1`) served by 
 | `muster create TITLE [--body -] [--kind K] [-p N] [--label L] [--acceptance A] [--file F] [--blocks ID] [--parent ID]` | New task; `-` reads the body from stdin | yes |
 | `muster edit ID [--title T] [--body -] [-p N] [--label +L/-L] [--force]` | Change fields; refused while another agent holds the claim (exit 3), unless `--force` | yes |
 | `muster link A blocks\|parent_of\|relates_to\|duplicates B` / `unlink` (same arguments) | Add or remove an edge; refused if it would make a cycle or join a task to itself | yes |
-| `muster claim [ID] [--lease 15m]` | Claim the task, or the top ready task when no id is given; prints the claim token | yes |
+| `muster claim [ID] [--lease 15m]` | Claim the task, or the top ready task when no id is given; prints the claim token, the only command that does: with `--json`, the claim's answer as the API gives it (`ClaimResponse`, the token in `token` as 64 lowercase hexadecimal digits), which is what `rex-agent` reads; otherwise `claimed ID until T (epoch N)`, then `token: <hex>` on a line of its own | yes |
 | `muster renew ID [--token T] [--lease 15m]` | Extend the lease, or revive an expired claim | yes |
-| `muster release ID [--token T] [--note -]` | Give the task back to ready | yes |
+| `muster release ID [--token T] [--note - [--note-kind K]]` | Give the task back to ready, with a note if given: `progress` unless `--note-kind` says `finding`, `question` or `report` (`rex-agent close` leaves the worker's last report as a `report`); `--note-kind` needs `--note` | yes |
 | `muster close ID [--token T \| --force] [--outcome done] [--report -]` | Close with an outcome and the report; `--force` closes with any outcome, `done` included, whether another agent holds the task or nobody does | yes |
 | `muster block ID [--token T \| --force] --on person\|task\|external --reason TEXT` | Set blocked; a claim on the task ends; `--force` blocks a task another agent holds | yes |
 | `muster unblock ID` | Back to open | yes |

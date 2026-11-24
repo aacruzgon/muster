@@ -1,16 +1,214 @@
-//! `muster create`: a new task.
+//! `muster create`: a new task in the project.
 //!
-//! A stub: C2 builds it (docs/roadmap.md). Its arguments are declared in
-//! [`crate::cli`]; this file is all that task edits.
+//! The project is the one command-line source that must be there: `--project`, the repo's
+//! mapping or `MUSTER_PROJECT`. A task is never created in a project the CLI guessed.
+
+use muster_api::{CreateTaskBody, TaskView};
+use muster_core::{Priority, TaskKind, Title};
 
 use super::Context;
-use crate::cli::CreateArgs;
+use super::shared::{self, CommandError, Host, format};
+use crate::cli::{CreateArgs, KindArg};
 use crate::error::CliError;
 
 /// Runs the command.
 ///
 /// # Errors
-/// Until C2 builds it, always [`CliError::NotBuilt`].
-pub fn run(_ctx: &Context, _args: &CreateArgs) -> Result<(), CliError> {
-    Err(CliError::NotBuilt { command: "create" })
+/// Exit 1 for a refused title, body or link; what the request fails with.
+pub fn run(ctx: &Context, args: &CreateArgs) -> Result<(), CliError> {
+    shared::with_process(|host| execute(ctx, args, host))
+}
+
+pub(super) fn execute(
+    ctx: &Context,
+    args: &CreateArgs,
+    host: &mut Host<'_>,
+) -> Result<(), CliError> {
+    let title = Title::new(args.title.as_str()).map_err(CommandError::Title)?;
+    let priority = Priority::try_from(args.priority).map_err(CommandError::Priority)?;
+    let body = host.text(args.body.as_deref())?.unwrap_or_default();
+    let body = CreateTaskBody {
+        project: shared::project(ctx, host)?,
+        title,
+        body,
+        kind: kind(args.kind),
+        priority,
+        labels: args.label.iter().cloned().collect(),
+        acceptance: args.acceptance.clone(),
+        files: args.file.clone(),
+        blocks: args.blocks.clone(),
+        parent: args.parent.clone(),
+    };
+    let task: TaskView = shared::post(ctx, "/tasks", &body)?;
+    host.emit(ctx.json, &task, |out| format::done(out, "created", &task))
+}
+
+const fn kind(k: KindArg) -> TaskKind {
+    match k {
+        KindArg::Task => TaskKind::Task,
+        KindArg::Bug => TaskKind::Bug,
+        KindArg::Epic => TaskKind::Epic,
+        KindArg::Chore => TaskKind::Chore,
+        KindArg::Question => TaskKind::Question,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use muster_api::TaskView;
+    use muster_core::{ExitCode, Status, TaskKind};
+
+    use crate::commands::shared::testing::{Env, Rig};
+
+    fn rig() -> Rig {
+        let rig = Rig::new();
+        rig.add_project("uwb");
+        rig
+    }
+
+    #[test]
+    fn creates_a_task_with_every_field() {
+        let rig = rig();
+        rig.create("uwb", "the parent");
+        rig.create("uwb", "the blocked");
+        let t: TaskView = rig
+            .run(&[
+                "--json",
+                "--project",
+                "uwb",
+                "create",
+                "Fix the relay",
+                "--body",
+                "drops frames",
+                "--kind",
+                "bug",
+                "-p",
+                "0",
+                "--label",
+                "relay",
+                "--label",
+                "net",
+                "--acceptance",
+                "no drops",
+                "--acceptance",
+                "a test",
+                "--file",
+                "src/relay.rs",
+                "--blocks",
+                "uwb-2",
+                "--parent",
+                "uwb-1",
+            ])
+            .json();
+        assert_eq!(t.id.to_string(), "uwb-3");
+        assert_eq!(
+            (t.kind, t.priority.get(), t.status),
+            (TaskKind::Bug, 0, Status::Open)
+        );
+        assert_eq!(t.body, "drops frames");
+        assert_eq!(
+            t.labels.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["net", "relay"]
+        );
+        assert_eq!(t.acceptance, ["no drops", "a test"]);
+        assert_eq!(t.files, ["src/relay.rs"]);
+        let links = rig
+            .run(&["--json", "show", "uwb-3"])
+            .json::<muster_api::TaskDetail>()
+            .links;
+        assert_eq!(links.len(), 2, "{links:?}");
+    }
+
+    #[test]
+    fn a_priority_out_of_range_is_bad_input_never_another_priority() {
+        // clap refuses `-p 9`; behind it, the command refuses it too.
+        let rig = rig();
+        let args = crate::cli::CreateArgs {
+            title: "t".to_owned(),
+            body: None,
+            kind: crate::cli::KindArg::Task,
+            priority: 9,
+            label: Vec::new(),
+            acceptance: Vec::new(),
+            file: Vec::new(),
+            blocks: Vec::new(),
+            parent: None,
+        };
+        let env = Env {
+            project: Some("uwb".to_owned()),
+            ..Env::default()
+        };
+        let e = rig.execute_with(&env, |ctx, host| super::execute(ctx, &args, host));
+        assert_eq!(e.unwrap_err().exit_code(), ExitCode::BadInput);
+        let listed: muster_api::TaskList = rig.run(&["--json", "list"]).json();
+        assert_eq!(listed.tasks.len(), 0);
+    }
+
+    #[test]
+    fn a_body_of_dash_is_read_from_stdin() {
+        let rig = rig();
+        let out = rig.run_in(
+            &["--json", "--project", "uwb", "create", "t", "--body", "-"],
+            "line one\nline two\n",
+            &Env::default(),
+        );
+        assert_eq!(out.json::<TaskView>().body, "line one\nline two\n");
+    }
+
+    #[test]
+    fn prints_the_new_task_as_a_line() {
+        let out = rig().run(&["--project", "uwb", "create", "First"]);
+        assert_eq!(out.out(), "created uwb-1  p2  open  First\n");
+    }
+
+    #[test]
+    fn without_a_project_it_fails_and_never_guesses() {
+        let rig = rig();
+        let out = rig.run(&["create", "orphan"]);
+        assert_eq!(out.code(), ExitCode::BadInput);
+        assert!(
+            out.problem().detail().contains("project"),
+            "{}",
+            out.problem().detail()
+        );
+        // One project exists, and it is still not assumed.
+        let listed: muster_api::TaskList = rig.run(&["--json", "list"]).json();
+        assert_eq!(listed.tasks.len(), 0);
+    }
+
+    #[test]
+    fn the_project_may_come_from_the_environment() {
+        let rig = rig();
+        let env = Env {
+            project: Some("uwb".to_owned()),
+            ..Env::default()
+        };
+        let t: TaskView = rig
+            .run_in(&["--json", "create", "from env"], "", &env)
+            .json();
+        assert_eq!(t.id.to_string(), "uwb-1");
+    }
+
+    #[test]
+    fn a_refused_title_or_unknown_link_target_is_bad_input_or_not_found() {
+        let rig = rig();
+        for title in ["", "   "] {
+            let out = rig.run(&["--project", "uwb", "create", title]);
+            assert_eq!(out.code(), ExitCode::BadInput, "{title:?}");
+        }
+        let long = "x".repeat(201);
+        assert_eq!(
+            rig.run(&["--project", "uwb", "create", &long]).code(),
+            ExitCode::BadInput
+        );
+        assert_eq!(
+            rig.run(&["--project", "uwb", "create", "t", "--blocks", "uwb-9"])
+                .code(),
+            ExitCode::NotFound
+        );
+        assert_eq!(
+            rig.run(&["--project", "nope", "create", "t"]).code(),
+            ExitCode::NotFound
+        );
+    }
 }

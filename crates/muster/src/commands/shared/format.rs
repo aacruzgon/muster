@@ -1,0 +1,376 @@
+//! The text form of what the API shows: a task line, a task list, one task in full, a
+//! claim, a project. `--json` prints the `muster_api` view itself, so this is only for
+//! people; nothing parses it.
+//!
+//! Times are `musterd`'s, in UTC, as RFC 3339. Nothing here prints a claim token except
+//! `claimed`, which is the one place the docs have a command print it.
+
+use core::fmt::Write as _;
+use std::io::{self, Write};
+
+use muster_api::{
+    ClaimResponse, HistoryView, LinkView, NoteView, ProjectView, RenewResponse, RepoView,
+    SearchHitView, ServerStatus, TaskDetail, TaskView,
+};
+use muster_core::{ClaimMode, RenewMode, Repeat, SearchField, TaskId};
+
+/// The longest status name, `in_progress`, so lists line up.
+const STATUS_WIDTH: usize = 11;
+
+/// `uwb-17  p1  in_progress  Title  (mac:w-build-3)`: the id, priority, status and title,
+/// then who holds a task that is claimed. The widths pad the id and the status so a list
+/// lines up; a single task is printed without padding.
+fn line(t: &TaskView, id_width: usize, status_width: usize) -> String {
+    let mut text = format!(
+        "{id:<id_width$}  p{priority}  {status:<status_width$}  {title}",
+        id = t.id,
+        priority = t.priority.get(),
+        status = t.status.to_string(),
+        title = t.title.as_str(),
+    );
+    if let Some(claim) = &t.claim {
+        // Writing to a `String` can't fail.
+        let _ = write!(text, "  ({})", claim.agent);
+    }
+    text
+}
+
+/// Pads to the widest id of `tasks`.
+fn width_of(tasks: &[&TaskView]) -> usize {
+    tasks
+        .iter()
+        .map(|t| t.id.to_string().len())
+        .max()
+        .unwrap_or(0)
+}
+
+/// One task as a line, after the verb that was done to it: `closed uwb-17  p1 ...`.
+pub(in crate::commands) fn done(
+    out: &mut dyn Write,
+    verb: &str,
+    task: &TaskView,
+) -> io::Result<()> {
+    writeln!(out, "{verb} {}", line(task, 0, 0))
+}
+
+/// A list of tasks, one line each; nothing at all for none.
+pub(in crate::commands) fn task_list(out: &mut dyn Write, tasks: &[TaskView]) -> io::Result<()> {
+    let refs: Vec<&TaskView> = tasks.iter().collect();
+    let width = width_of(&refs);
+    tasks
+        .iter()
+        .try_for_each(|t| writeln!(out, "{}", line(t, width, STATUS_WIDTH)))
+}
+
+/// Search hits, one line each, best first; a task found only through its notes says so.
+pub(in crate::commands) fn search_hits(
+    out: &mut dyn Write,
+    hits: &[SearchHitView],
+) -> io::Result<()> {
+    let refs: Vec<&TaskView> = hits.iter().map(|h| &h.task).collect();
+    let width = width_of(&refs);
+    for hit in hits {
+        let only_notes = hit.matched.iter().all(|f| *f == SearchField::Notes);
+        let marker = if only_notes && !hit.matched.is_empty() {
+            "  (in a note)"
+        } else {
+            ""
+        };
+        writeln!(out, "{}{marker}", line(&hit.task, width, STATUS_WIDTH))?;
+    }
+    Ok(())
+}
+
+/// One task in full, with its links, and its notes and events when they were asked for.
+pub(in crate::commands) fn detail(out: &mut dyn Write, d: &TaskDetail) -> io::Result<()> {
+    let t = &d.task;
+    writeln!(out, "{}  {}", t.id, t.title.as_str())?;
+    writeln!(out, "  status    {}", t.status)?;
+    if let Some(claim) = &t.claim {
+        writeln!(
+            out,
+            "  claim     {} (epoch {}) until {}",
+            claim.agent,
+            claim.epoch.get(),
+            claim.lease_until
+        )?;
+    }
+    if let Some(blocked) = &t.blocked {
+        writeln!(
+            out,
+            "  blocked   on {} since {}: {}",
+            serde_text(&blocked.on),
+            blocked.since,
+            blocked.reason
+        )?;
+    }
+    if let Some(until) = t.defer_until {
+        writeln!(out, "  deferred  until {until}")?;
+    }
+    if let Some(outcome) = &t.outcome {
+        writeln!(out, "  outcome   {}", serde_text(outcome))?;
+    }
+    writeln!(
+        out,
+        "  kind      {}\n  priority  {}",
+        serde_text(&t.kind),
+        t.priority.get()
+    )?;
+    if !t.labels.is_empty() {
+        let labels: Vec<&str> = t.labels.iter().map(String::as_str).collect();
+        writeln!(out, "  labels    {}", labels.join(", "))?;
+    }
+    writeln!(
+        out,
+        "  created   {}\n  updated   {}",
+        t.created_at, t.updated_at
+    )?;
+    if let Some(last) = &t.last_claim {
+        writeln!(
+            out,
+            "  last claim  {} (epoch {}), {}",
+            last.agent,
+            last.epoch.get(),
+            serde_text(&last.ended)
+        )?;
+    }
+    section(out, "", &t.body)?;
+    list_section(out, "acceptance", &t.acceptance)?;
+    list_section(out, "files", &t.files)?;
+    if let Some(report) = &t.report {
+        section(out, "report", report)?;
+    }
+    if !d.links.is_empty() {
+        writeln!(out, "\nlinks")?;
+        for link in &d.links {
+            writeln!(out, "  {}", link_text(link))?;
+        }
+    }
+    if let Some(notes) = &d.notes {
+        writeln!(out, "\nnotes")?;
+        for note in notes {
+            note_block(out, note)?;
+        }
+    }
+    if let Some(events) = &d.events {
+        writeln!(out, "\nevents")?;
+        for event in events {
+            event_line(out, event)?;
+        }
+    }
+    Ok(())
+}
+
+/// A titled block of free text, indented; nothing for text that is blank.
+fn section(out: &mut dyn Write, title: &str, text: &str) -> io::Result<()> {
+    if text.trim().is_empty() {
+        return Ok(());
+    }
+    writeln!(out)?;
+    if !title.is_empty() {
+        writeln!(out, "{title}")?;
+    }
+    for l in text.lines() {
+        writeln!(out, "  {l}")?;
+    }
+    Ok(())
+}
+
+fn list_section(out: &mut dyn Write, title: &str, items: &[String]) -> io::Result<()> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    writeln!(out, "\n{title}")?;
+    items.iter().try_for_each(|i| writeln!(out, "  - {i}"))
+}
+
+fn note_block(out: &mut dyn Write, n: &NoteView) -> io::Result<()> {
+    writeln!(
+        out,
+        "  {} {} ({}):",
+        n.created_at,
+        n.author,
+        serde_text(&n.kind)
+    )?;
+    n.body.lines().try_for_each(|l| writeln!(out, "    {l}"))
+}
+
+fn event_line(out: &mut dyn Write, e: &HistoryView) -> io::Result<()> {
+    let who = match (&e.actor.agent, &e.actor.system) {
+        (Some(agent), _) => agent.to_string(),
+        (None, Some(system)) => serde_text(system),
+        (None, None) => "unknown".to_owned(),
+    };
+    writeln!(out, "  {}  {}  {who}", e.at, serde_text(&e.verb))
+}
+
+/// `uwb-1 blocks uwb-2`.
+pub(in crate::commands) fn link_text(l: &LinkView) -> String {
+    format!("{} {} {}", l.from, serde_text(&l.kind), l.to)
+}
+
+/// What a claim answered: the task, until when, and the token, which is the one thing a
+/// claimer needs to keep.
+pub(in crate::commands) fn claimed(out: &mut dyn Write, c: &ClaimResponse) -> io::Result<()> {
+    let how = match (c.repeat, c.mode) {
+        (Repeat::AlreadyYours, _) => " (already yours; the lease is renewed)",
+        (Repeat::New, ClaimMode::TakeOverExpired) => " (took over an expired claim)",
+        _ => "",
+    };
+    writeln!(
+        out,
+        "claimed {} until {} (epoch {}){how}",
+        c.task,
+        c.lease_until,
+        c.epoch.get()
+    )?;
+    writeln!(out, "token: {}", c.token.expose())
+}
+
+/// What a renewal answered.
+pub(in crate::commands) fn renewed(
+    out: &mut dyn Write,
+    id: &TaskId,
+    r: &RenewResponse,
+) -> io::Result<()> {
+    match r.mode {
+        RenewMode::Extended => writeln!(out, "renewed {id} until {}", r.lease_until),
+        RenewMode::Revived => writeln!(
+            out,
+            "revived the expired claim on {id} until {}",
+            r.lease_until
+        ),
+    }
+}
+
+/// A note that was added.
+pub(in crate::commands) fn noted(out: &mut dyn Write, n: &NoteView) -> io::Result<()> {
+    writeln!(out, "noted {} ({})", n.task, serde_text(&n.kind))
+}
+
+/// One project per line: key, name, and what maps to it.
+pub(in crate::commands) fn projects(out: &mut dyn Write, list: &[ProjectView]) -> io::Result<()> {
+    let width = list
+        .iter()
+        .map(|p| p.key.to_string().len())
+        .max()
+        .unwrap_or(0);
+    for p in list {
+        let repos = match p.repos.len() {
+            0 => String::new(),
+            1 => "  (1 repo)".to_owned(),
+            n => format!("  ({n} repos)"),
+        };
+        writeln!(
+            out,
+            "{key:<width$}  {name}{repos}",
+            key = p.key,
+            name = p.name
+        )?;
+    }
+    Ok(())
+}
+
+/// A project that was added or mapped: its line, then what maps to it.
+pub(in crate::commands) fn project(
+    out: &mut dyn Write,
+    verb: &str,
+    p: &ProjectView,
+) -> io::Result<()> {
+    writeln!(out, "{verb} {}  {}", p.key, p.name)?;
+    for repo in &p.repos {
+        match repo {
+            RepoView::Remote { url } => writeln!(out, "  remote  {url}")?,
+            RepoView::Path { machine, path } => writeln!(out, "  path    {machine}:{path}")?,
+        }
+    }
+    Ok(())
+}
+
+/// `muster status`: what the server answered.
+pub(in crate::commands) fn status(
+    out: &mut dyn Write,
+    s: &ServerStatus,
+    cli: &str,
+) -> io::Result<()> {
+    writeln!(
+        out,
+        "musterd {} is up (API v{}, schema {}, SurrealDB {})",
+        s.server_version, s.api_version, s.schema_version, s.surrealdb_version
+    )?;
+    writeln!(
+        out,
+        "this CLI is {cli}; the server supports {} and newer",
+        s.min_cli_version
+    )?;
+    writeln!(out, "the server's clock reads {}", s.now)
+}
+
+/// The wire spelling of a serde enum (`in_progress`, `parent_of`), which is also how
+/// the command line spells it.
+fn serde_text<T: serde::Serialize>(value: &T) -> String {
+    match serde_json::to_value(value) {
+        Ok(serde_json::Value::String(s)) => s,
+        Ok(other) => other.to_string(),
+        Err(_) => "?".to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use muster_api::RenewResponse;
+    use muster_core::RenewMode;
+
+    use super::*;
+
+    fn text(f: impl FnOnce(&mut dyn Write) -> io::Result<()>) -> String {
+        let mut out = Vec::new();
+        f(&mut out).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn a_revived_claim_is_called_that() {
+        let id: TaskId = "uwb-1".parse().unwrap();
+        let until = "2026-11-24T01:00:00Z".parse().unwrap();
+        let revived = RenewResponse {
+            lease_until: until,
+            mode: RenewMode::Revived,
+        };
+        let extended = RenewResponse {
+            lease_until: until,
+            mode: RenewMode::Extended,
+        };
+        assert_eq!(
+            text(|o| renewed(o, &id, &revived)),
+            "revived the expired claim on uwb-1 until 2026-11-24T01:00:00Z\n"
+        );
+        assert_eq!(
+            text(|o| renewed(o, &id, &extended)),
+            "renewed uwb-1 until 2026-11-24T01:00:00Z\n"
+        );
+    }
+
+    #[test]
+    fn a_claim_that_took_over_an_expired_one_says_so() {
+        let claim = |mode, repeat| ClaimResponse {
+            task: "uwb-1".parse().unwrap(),
+            token: muster_core::ClaimToken::from_hex("c".repeat(64)).unwrap(),
+            epoch: serde_json::from_value(serde_json::json!(2)).unwrap(),
+            lease_until: "2026-11-24T01:00:00Z".parse().unwrap(),
+            mode,
+            repeat,
+        };
+        let taken = text(|o| claimed(o, &claim(ClaimMode::TakeOverExpired, Repeat::New)));
+        assert!(
+            taken.starts_with(
+                "claimed uwb-1 until 2026-11-24T01:00:00Z (epoch 2) (took over an expired claim)\n"
+            ),
+            "{taken}"
+        );
+        assert!(
+            taken.ends_with(&format!("token: {}\n", "c".repeat(64))),
+            "{taken}"
+        );
+    }
+}
