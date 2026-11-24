@@ -649,15 +649,69 @@ pub async fn read_schema(conn: &Connection) -> Result<SchemaSnapshot, MigrateErr
         for n in &names {
             text.push_str("INFO FOR TABLE ");
             text.push_str(n);
-            text.push(';');
+            text.push_str("; INFO FOR TABLE ");
+            text.push_str(n);
+            text.push_str(" STRUCTURE;");
         }
         let mut res = conn.run_text(&text).await?;
         for (i, name) in names.into_iter().enumerate() {
-            let info: Value = res.take(i)?;
-            tables.push((name, info.into_json_value()));
+            let info: Value = res.take(2 * i)?;
+            let structure: Value = res.take(2 * i + 1)?;
+            let mut info = info.into_json_value();
+            mark_prepared_removals(&mut info, &structure.into_json_value());
+            tables.push((name, info));
         }
     }
     Ok(SchemaSnapshot::from_info(&db, tables))
+}
+
+/// What `ALTER INDEX ... PREPARE REMOVE` adds to an index's definition here. 4.0.1's plain
+/// `INFO FOR TABLE` doesn't show the flag, though the index then stops being maintained, so a
+/// `UNIQUE` index no longer refuses a repeated value; only the `STRUCTURE` form shows it
+/// (`prepare_remove: true`). The editor role can set it.
+const PREPARED_REMOVAL: &str = " PREPARE REMOVE";
+
+/// Appends [`PREPARED_REMOVAL`] to the definition, in `info` (plain `INFO FOR TABLE`), of each
+/// index that `structure` (`INFO FOR TABLE ... STRUCTURE`) shows prepared for removal, so the
+/// schema check sees it as a changed index.
+fn mark_prepared_removals(info: &mut serde_json::Value, structure: &serde_json::Value) {
+    let Some(indexes) = structure
+        .get("indexes")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return;
+    };
+    for index in indexes {
+        let prepared = index
+            .get("prepare_remove")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let Some(name) = index.get("name").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        if !prepared {
+            continue;
+        }
+        let definition = info
+            .get_mut("indexes")
+            .and_then(|i| i.get_mut(name))
+            .and_then(|d| match d {
+                serde_json::Value::String(s) => Some(s),
+                _ => None,
+            });
+        match definition {
+            Some(s) => s.push_str(PREPARED_REMOVAL),
+            // Shown by one form and not the other: keep it, so it is drift either way.
+            None => {
+                if let Some(serde_json::Value::Object(map)) = info.get_mut("indexes") {
+                    map.insert(
+                        name.to_owned(),
+                        serde_json::Value::String(format!("{name}{PREPARED_REMOVAL}")),
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// How the database's definitions differ from the ones this binary's schema version expects

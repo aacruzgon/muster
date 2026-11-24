@@ -467,6 +467,75 @@ fn a_strict_database_takes_the_schema_and_refuses_a_misspelled_table() {
     });
 }
 
+/// Each change the editor role can make, run as `musterd`, with the statement that undoes it,
+/// and the difference the schema check must report: its kind, table, name and change.
+type DriftCase = (
+    &'static str,
+    &'static str,
+    DefinitionKind,
+    Option<&'static str>,
+    &'static str,
+    &'static str,
+);
+
+fn drift_cases() -> Vec<DriftCase> {
+    vec![
+        (
+            "DEFINE FIELD sneaky ON task TYPE option<string>",
+            "REMOVE FIELD sneaky ON task",
+            DefinitionKind::Field,
+            Some("task"),
+            "sneaky",
+            "extra",
+        ),
+        (
+            "REMOVE INDEX task_status ON task",
+            "DEFINE INDEX task_status ON task FIELDS project, status, priority",
+            DefinitionKind::Index,
+            Some("task"),
+            "task_status",
+            "missing",
+        ),
+        (
+            "REMOVE EVENT append_only ON event",
+            "DEFINE EVENT append_only ON event WHEN $event = 'UPDATE' OR \
+             ($event = 'DELETE' AND $before.at > time::now() - 365d) \
+             THEN { THROW 'events are append-only' }",
+            DefinitionKind::Event,
+            Some("event"),
+            "append_only",
+            "missing",
+        ),
+        (
+            "DEFINE TABLE OVERWRITE task SCHEMALESS CHANGEFEED 30d",
+            "DEFINE TABLE OVERWRITE task SCHEMAFULL CHANGEFEED 30d",
+            DefinitionKind::Table,
+            None,
+            "task",
+            "changed",
+        ),
+        (
+            "DEFINE TABLE editor_made SCHEMALESS",
+            "REMOVE TABLE editor_made",
+            DefinitionKind::Table,
+            None,
+            "editor_made",
+            "extra",
+        ),
+        // The index stays listed, and plain `INFO FOR TABLE` reads it back unchanged, but
+        // it is no longer maintained: `one_parent` would let a task take a second parent.
+        (
+            "ALTER INDEX one_parent ON parent_of PREPARE REMOVE",
+            "REMOVE INDEX one_parent ON parent_of; \
+             DEFINE INDEX one_parent ON parent_of FIELDS out UNIQUE",
+            DefinitionKind::Index,
+            Some("parent_of"),
+            "one_parent",
+            "changed",
+        ),
+    ]
+}
+
 /// The startup schema check, on the real server: clean after the migration, and each change
 /// the editor role can make, run as `musterd`, is reported (docs/testing.md).
 #[test]
@@ -479,50 +548,7 @@ fn the_schema_check_sees_what_musterd_changed() {
             .await
             .unwrap();
         assert_eq!(store.schema_drift().await.unwrap(), [], "clean");
-        for (statement, undo, kind, table, name, change) in [
-            (
-                "DEFINE FIELD sneaky ON task TYPE option<string>",
-                "REMOVE FIELD sneaky ON task",
-                DefinitionKind::Field,
-                Some("task"),
-                "sneaky",
-                "extra",
-            ),
-            (
-                "REMOVE INDEX task_status ON task",
-                "DEFINE INDEX task_status ON task FIELDS project, status, priority",
-                DefinitionKind::Index,
-                Some("task"),
-                "task_status",
-                "missing",
-            ),
-            (
-                "REMOVE EVENT append_only ON event",
-                "DEFINE EVENT append_only ON event WHEN $event = 'UPDATE' OR \
-                 ($event = 'DELETE' AND $before.at > time::now() - 365d) \
-                 THEN { THROW 'events are append-only' }",
-                DefinitionKind::Event,
-                Some("event"),
-                "append_only",
-                "missing",
-            ),
-            (
-                "DEFINE TABLE OVERWRITE task SCHEMALESS CHANGEFEED 30d",
-                "DEFINE TABLE OVERWRITE task SCHEMAFULL CHANGEFEED 30d",
-                DefinitionKind::Table,
-                None,
-                "task",
-                "changed",
-            ),
-            (
-                "DEFINE TABLE editor_made SCHEMALESS",
-                "REMOVE TABLE editor_made",
-                DefinitionKind::Table,
-                None,
-                "editor_made",
-                "extra",
-            ),
-        ] {
+        for (statement, undo, kind, table, name, change) in drift_cases() {
             server.sql_as(&musterd, statement).await.unwrap();
             let drift = store.schema_drift().await.unwrap();
             assert_eq!(drift.len(), 1, "{statement}: {drift:#?}");
