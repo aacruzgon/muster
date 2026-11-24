@@ -528,6 +528,17 @@ impl Tx {
         Ok(q.await?.check()?)
     }
 
+    /// The server's version, as its `version` RPC reports it (`4.0.1`): SurrealQL has no
+    /// function for it. Asked on the transaction's own session, so [`Store::status`] reads it
+    /// beside the schema version, under the call's one deadline.
+    pub(crate) async fn server_version(&self) -> Result<String, Fail> {
+        let slot = self.slot.lock().await;
+        let inner = slot
+            .as_ref()
+            .ok_or(Fail::Store(StoreError::Unavailable(Box::new(Ended))))?;
+        Ok(inner.client().version().await?.to_string())
+    }
+
     /// The SDK's transaction, to commit or cancel; `None` once taken.
     async fn take(&self) -> Option<Transaction<Any>> {
         self.slot.lock().await.take()
