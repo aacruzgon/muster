@@ -92,8 +92,11 @@ pub enum RuleViolation {
         /// The task's status.
         from: Status,
     },
-    /// Only the claim holder, or `--force` in its place, closes a task as `done`;
-    /// without a claim the outcome must be `wontfix`, `duplicate` or `superseded`.
+    /// Closing as `done` needs a claim or `--force`: only the holder, or `--force`,
+    /// closes a task as `done`. Without either, the outcome must be `wontfix`,
+    /// `duplicate` or `superseded`. [`transition`] checks statuses only, so it reports
+    /// this for `open` and `blocked`, and [`crate::decide_holder_action`] lets
+    /// `--force` through.
     #[error("closing as done needs a claim")]
     DoneNeedsClaim,
 }
