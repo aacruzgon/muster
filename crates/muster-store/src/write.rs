@@ -1,75 +1,669 @@
 //! Creates, edits and links: numbering from `project.next_number` in one query with the
-//! `CREATE`, the cycle check, `counter:graph`, and both ends' `rev`. Roadmap task **S3**
-//! fills these in; each is a stub until then.
+//! `CREATE`, the cycle check, `counter:graph`, and both ends' `rev`. Roadmap task **S3**.
 //!
 //! Every write goes through [`SurrealStore::write_once`], which stores the idempotency record
-//! with it.
+//! with it, and every one follows the trait's rules for the SurrealDB implementation
+//! ([`crate::Store`]):
 //!
-//! Until then each stub runs its operation's transaction, as S3 will (a read-only one for a
-//! read, [`SurrealStore::write_once`] for a keyed write), with a body that refuses with
-//! [`crate::NotImplemented`], so nothing is written.
+//! - **Numbering.** A create reads the project's `next_number`, issues it, increments it and
+//!   creates the task in **one query** ([`NUMBER_AND_CREATE`]), so a failed create leaves the
+//!   counter as it was (P0.1), and two creates in one project both write the project record,
+//!   so one conflicts and retries. The id is `task:[project, int]`, always an `int`, and the
+//!   task is written with `CREATE`, which refuses an id that exists; nothing here deletes or
+//!   upserts a task.
+//! - **Links.** A `blocks` or `parent_of` edge that would close a cycle is refused: before
+//!   relating `from->to`, the store walks the edges of that kind from `to`, one hop per query,
+//!   and refuses if it reaches `from`. Every link and unlink bumps `counter:graph`, so two link
+//!   changes always conflict and the walk of the one that retries sees the other's edge
+//!   (docs/concurrency.md, "Write skew"; P0.5's racing links). Each also bumps `rev` on both
+//!   ends, and writes one event about each, `from`'s first.
+//! - **Events.** Each write records its events with the task's new `rev` as `task_rev` and
+//!   `task_seq` counting that commit's events about the task from 0 ([`Commit`]). A task's `rev`
+//!   moves once per commit, however many times the commit touches it.
+//!
+//! The inputs are already `muster-core`'s validated types, so nothing is checked again here.
 
-use muster_core::{Link, Task, TaskId};
+use std::collections::{BTreeMap, BTreeSet};
 
-use crate::surreal::{SurrealStore, pending};
+use muster_core::{
+    EventVerb, Link, LinkKind, Outcome, Revision, Status, Task, TaskId, TaskNumber, decide_edit,
+};
+use serde_json::{Map, Value as Json, json};
+use surrealdb::types::{Array, Datetime, RecordId, SurrealValue, Value};
+
+use crate::surreal::{Fail, Param, Stmt, SurrealStore, Tx, to_datetime};
 use crate::{
-    EditGuard, NewTask, PendingTask, Respond, StoreResult, TaskPatch, WriteContext, Written,
+    EditGuard, Missing, NewTask, Respond, StoreError, StoreResult, TaskPatch, WriteContext, Written,
 };
 
-/// [`crate::Store::create_task`]. Stub until **S3**.
+const TASK: Param = Param::new("task");
+const PROJECT: Param = Param::new("project");
+const KEY: Param = Param::new("key");
+const FROM_TASK: Param = Param::new("from_task");
+const TO_TASK: Param = Param::new("to_task");
+const FRONTIER: Param = Param::new("frontier");
+const TITLE: Param = Param::new("title");
+const BODY: Param = Param::new("body");
+const KIND: Param = Param::new("kind");
+const PRIORITY: Param = Param::new("priority");
+const LABELS: Param = Param::new("labels");
+const ACCEPTANCE: Param = Param::new("acceptance");
+const FILES: Param = Param::new("files");
+const TASK_REV: Param = Param::new("task_rev");
+const TASK_SEQ: Param = Param::new("task_seq");
+const ACTOR: Param = Param::new("actor");
+const MACHINE: Param = Param::new("machine");
+const VERB: Param = Param::new("verb");
+const BEFORE_FIELDS: Param = Param::new("before_fields");
+const AFTER_FIELDS: Param = Param::new("after_fields");
+const AT: Param = Param::new("at");
+
+/// The create's one query: the project's counter is read, issued and incremented, and the task
+/// created under the number issued, the value **before** the increment. Sent as one request,
+/// so the increment never outlives a failed `CREATE` (P0.1 saw `next_number` stick at 2 when
+/// the two were separate statements). `<int>` keeps the number an `int`, never a `u32` or a
+/// float: `['uwb', 1u32]` is another record than `['uwb', 1]` (docs/data-model.md). Its third
+/// result is the number.
+const NUMBER_AND_CREATE: &str = "\
+    LET $n = (UPDATE ONLY $project SET next_number += 1 RETURN BEFORE).next_number; \
+    CREATE ONLY type::record('task', [$key, <int> $n]) SET project = $project, \
+        title = $title, body = $body, kind = $kind, priority = $priority, labels = $labels, \
+        acceptance = $acceptance, files = $files RETURN NONE; \
+    RETURN $n;";
+
+/// [`crate::Store::create_task`]: numbers the task from its project, creates it, records a
+/// `created` event, then adds its `blocks` and `parent` edges by [`crate::Store::link`]'s
+/// rules, all in one commit.
 pub(crate) async fn create_task(
     store: &SurrealStore,
     ctx: &WriteContext,
-    _task: NewTask,
+    task: NewTask,
     respond: Respond<'_, Task>,
 ) -> StoreResult<Written<Task>> {
+    let task = &task;
     store
         .write_once(ctx, respond, |tx| async move {
-            (tx, Err(pending(PendingTask::S3, "create_task")))
+            let result = create(&tx, ctx, task).await;
+            (tx, result)
         })
         .await
 }
 
-/// [`crate::Store::edit_task`]. Stub until **S3**.
+/// [`crate::Store::edit_task`]: decided by [`muster_core::decide_edit`]; writes the patched
+/// fields and an `edited` event whose `before` and `after` hold the fields the patch names.
 pub(crate) async fn edit_task(
     store: &SurrealStore,
     ctx: &WriteContext,
-    _id: &TaskId,
-    _patch: TaskPatch,
-    _guard: EditGuard,
+    id: &TaskId,
+    patch: TaskPatch,
+    guard: EditGuard,
     respond: Respond<'_, Task>,
 ) -> StoreResult<Written<Task>> {
+    let patch = &patch;
     store
         .write_once(ctx, respond, |tx| async move {
-            (tx, Err(pending(PendingTask::S3, "edit_task")))
+            let result = edit(&tx, ctx, id, patch, guard).await;
+            (tx, result)
         })
         .await
 }
 
-/// [`crate::Store::link`]. Stub until **S3**.
+/// [`crate::Store::link`].
 pub(crate) async fn link(
     store: &SurrealStore,
     ctx: &WriteContext,
-    _link: Link,
+    link: Link,
     respond: Respond<'_, Link>,
 ) -> StoreResult<Written<Link>> {
+    let link = &link;
     store
         .write_once(ctx, respond, |tx| async move {
-            (tx, Err(pending(PendingTask::S3, "link")))
+            let result = async {
+                let mut commit = Commit::new(ctx)?;
+                add_link(&tx, &mut commit, link).await?;
+                Ok(link.clone())
+            }
+            .await;
+            (tx, result)
         })
         .await
 }
 
-/// [`crate::Store::unlink`]. Stub until **S3**.
+/// [`crate::Store::unlink`].
 pub(crate) async fn unlink(
     store: &SurrealStore,
     ctx: &WriteContext,
-    _link: Link,
+    link: Link,
     respond: Respond<'_, ()>,
 ) -> StoreResult<Written<()>> {
+    let link = &link;
     store
         .write_once(ctx, respond, |tx| async move {
-            (tx, Err(pending(PendingTask::S3, "unlink")))
+            let result = async {
+                let mut commit = Commit::new(ctx)?;
+                remove_link(&tx, &mut commit, link).await
+            }
+            .await;
+            (tx, result)
         })
         .await
+}
+
+// ---------------------------------------------------------------------------------------------
+// The writes
+// ---------------------------------------------------------------------------------------------
+
+async fn create(tx: &Tx, ctx: &WriteContext, new: &NewTask) -> Result<Task, Fail> {
+    let project = project_record(&new.project);
+    let mut res = tx
+        .run(Stmt::new("SELECT VALUE id FROM ONLY $project").bind(PROJECT, project.clone()))
+        .await?;
+    let found: Option<RecordId> = res.take(0)?;
+    if found.is_none() {
+        return Err(StoreError::NotFound(Missing::Project(new.project.clone())).into());
+    }
+
+    let mut res = tx
+        .run(
+            Stmt::new(NUMBER_AND_CREATE)
+                .bind(PROJECT, project)
+                .bind(KEY, new.project.as_str().to_owned())
+                .bind(TITLE, new.title.as_str().to_owned())
+                .bind(BODY, new.body.clone())
+                .bind(KIND, wire(&new.kind)?)
+                .bind(PRIORITY, new.priority.get())
+                .bind(LABELS, new.labels.iter().cloned().collect::<Vec<_>>())
+                .bind(ACCEPTANCE, new.acceptance.clone())
+                .bind(FILES, new.files.clone()),
+        )
+        .await?;
+    let issued: Option<i64> = res.take(2)?;
+    let number = issued
+        .and_then(|n| u32::try_from(n).ok())
+        .and_then(core::num::NonZeroU32::new)
+        .map(TaskNumber::new)
+        .ok_or(Fail::Store(StoreError::Unavailable(Box::new(
+            WriteFailure::BadNumber(issued),
+        ))))?;
+    let id = TaskId {
+        project: new.project.clone(),
+        number,
+    };
+
+    let mut commit = Commit::new(ctx)?;
+    commit.created(&id);
+    let snapshot = json!({
+        "status": Status::Open,
+        "title": new.title,
+        "kind": new.kind,
+        "priority": new.priority,
+        "labels": new.labels,
+    });
+    commit
+        .event(tx, &id, EventVerb::Created, None, Some(snapshot))
+        .await?;
+    for to in &new.blocks {
+        let link = Link::new(LinkKind::Blocks, id.clone(), to.clone()).map_err(StoreError::from)?;
+        add_link(tx, &mut commit, &link).await?;
+    }
+    if let Some(parent) = &new.parent {
+        let link =
+            Link::new(LinkKind::ParentOf, parent.clone(), id.clone()).map_err(StoreError::from)?;
+        add_link(tx, &mut commit, &link).await?;
+    }
+    load(tx, &id).await?.ok_or_else(|| not_found(&id))
+}
+
+async fn edit(
+    tx: &Tx,
+    ctx: &WriteContext,
+    id: &TaskId,
+    patch: &TaskPatch,
+    guard: EditGuard,
+) -> Result<Task, Fail> {
+    let old = load(tx, id).await?.ok_or_else(|| not_found(id))?;
+    decide_edit(&ctx.agent, guard, &old).map_err(StoreError::from)?;
+
+    let mut parts = old.into_parts();
+    let mut before = Map::new();
+    let mut after = Map::new();
+    if let Some(title) = &patch.title {
+        before.insert("title".into(), json!(parts.title));
+        after.insert("title".into(), json!(title));
+        parts.title = title.clone();
+    }
+    if let Some(body) = &patch.body {
+        before.insert("body".into(), json!(parts.body));
+        after.insert("body".into(), json!(body));
+        parts.body.clone_from(body);
+    }
+    if let Some(priority) = patch.priority {
+        before.insert("priority".into(), json!(parts.priority));
+        after.insert("priority".into(), json!(priority));
+        parts.priority = priority;
+    }
+    if !patch.add_labels.is_empty() || !patch.remove_labels.is_empty() {
+        before.insert("labels".into(), json!(parts.labels));
+        parts.labels.extend(patch.add_labels.iter().cloned());
+        for gone in &patch.remove_labels {
+            parts.labels.remove(gone);
+        }
+        after.insert("labels".into(), json!(parts.labels));
+    }
+    if let Some(acceptance) = &patch.acceptance {
+        before.insert("acceptance".into(), json!(parts.acceptance));
+        after.insert("acceptance".into(), json!(acceptance));
+        parts.acceptance.clone_from(acceptance);
+    }
+    if let Some(files) = &patch.files {
+        before.insert("files".into(), json!(parts.files));
+        after.insert("files".into(), json!(files));
+        parts.files.clone_from(files);
+    }
+
+    tx.run(
+        Stmt::new(
+            "UPDATE ONLY $task SET title = $title, body = $body, priority = $priority, \
+             labels = $labels, acceptance = $acceptance, files = $files RETURN NONE",
+        )
+        .bind(TASK, task_record(id))
+        .bind(TITLE, parts.title.as_str().to_owned())
+        .bind(BODY, parts.body)
+        .bind(PRIORITY, parts.priority.get())
+        .bind(LABELS, parts.labels.into_iter().collect::<Vec<_>>())
+        .bind(ACCEPTANCE, parts.acceptance)
+        .bind(FILES, parts.files),
+    )
+    .await?;
+    let mut commit = Commit::new(ctx)?;
+    commit
+        .event(
+            tx,
+            id,
+            EventVerb::Edited,
+            Some(Json::Object(before)),
+            Some(Json::Object(after)),
+        )
+        .await?;
+    load(tx, id).await?.ok_or_else(|| not_found(id))
+}
+
+/// Adds an edge by the rules of [`crate::Store::link`]: both ends exist, the edge doesn't, a
+/// task gets one parent, and a `blocks` or `parent_of` edge closes no cycle. Then it bumps
+/// `counter:graph` and both ends' `rev`, relates them, and writes a `linked` event about each
+/// end, `from`'s first.
+async fn add_link(tx: &Tx, commit: &mut Commit<'_>, link: &Link) -> Result<(), Fail> {
+    let edge = Edge::of(link.kind())?;
+    let (from, to) = (task_record(link.from()), task_record(link.to()));
+    exists(tx, link.from()).await?;
+    exists(tx, link.to()).await?;
+    if edge.find(tx, &from, &to).await? {
+        return Err(StoreError::LinkExists.into());
+    }
+    if link.kind() == LinkKind::ParentOf {
+        let mut res = tx
+            .run(
+                Stmt::new("SELECT VALUE id FROM parent_of WHERE out = $to_task LIMIT 1")
+                    .bind(TO_TASK, to.clone()),
+            )
+            .await?;
+        let parents: Vec<RecordId> = res.take(0)?;
+        if !parents.is_empty() {
+            return Err(StoreError::SecondParent.into());
+        }
+    }
+    if let Some(next) = edge.next
+        && reaches(tx, next, &to, &from).await?
+    {
+        return Err(StoreError::Cycle.into());
+    }
+    bump_graph(tx).await?;
+    tx.run(
+        Stmt::new(edge.relate)
+            .bind(FROM_TASK, from)
+            .bind(TO_TASK, to),
+    )
+    .await?;
+    let described = link_json(link);
+    commit
+        .event(
+            tx,
+            link.from(),
+            EventVerb::Linked,
+            None,
+            Some(described.clone()),
+        )
+        .await?;
+    commit
+        .event(tx, link.to(), EventVerb::Linked, None, Some(described))
+        .await
+}
+
+/// Removes an edge by the rules of [`crate::Store::unlink`]: both ends and the edge exist, and
+/// it isn't the `duplicates` edge of a task closed as `duplicate`. Then it bumps
+/// `counter:graph` and both ends' `rev`, deletes the edge, and writes an `unlinked` event about
+/// each end, `from`'s first.
+async fn remove_link(tx: &Tx, commit: &mut Commit<'_>, link: &Link) -> Result<(), Fail> {
+    let edge = Edge::of(link.kind())?;
+    let (from, to) = (task_record(link.from()), task_record(link.to()));
+    let source = load(tx, link.from())
+        .await?
+        .ok_or_else(|| not_found(link.from()))?;
+    exists(tx, link.to()).await?;
+    if !edge.find(tx, &from, &to).await? {
+        return Err(StoreError::NotFound(Missing::Link(link.clone())).into());
+    }
+    if link.kind() == LinkKind::Duplicates
+        && source.state().closure().map(|c| c.outcome) == Some(Outcome::Duplicate)
+    {
+        return Err(StoreError::DuplicateEdgeKept.into());
+    }
+    bump_graph(tx).await?;
+    tx.run(
+        Stmt::new(edge.delete)
+            .bind(FROM_TASK, from)
+            .bind(TO_TASK, to),
+    )
+    .await?;
+    let described = link_json(link);
+    commit
+        .event(
+            tx,
+            link.from(),
+            EventVerb::Unlinked,
+            Some(described.clone()),
+            None,
+        )
+        .await?;
+    commit
+        .event(tx, link.to(), EventVerb::Unlinked, Some(described), None)
+        .await
+}
+
+/// Bumps `counter:graph`, which every link change writes, so any two conflict and run one at
+/// a time (docs/concurrency.md, "Write skew"). Its first bump creates it.
+async fn bump_graph(tx: &Tx) -> Result<(), Fail> {
+    tx.run(Stmt::new("UPSERT counter:graph SET n += 1 RETURN NONE"))
+        .await?;
+    Ok(())
+}
+
+/// Whether following edges of one kind (`next`, [`Edge::next`]) from `start` reaches `goal`:
+/// a breadth-first walk, one query per hop, each task visited once.
+#[expect(
+    clippy::mutable_key_type,
+    reason = "a task's `RecordId` holds only a string and an int; the interior mutability \
+              clippy sees is a regex value's cache, which no task id has"
+)]
+async fn reaches(
+    tx: &Tx,
+    next: &'static str,
+    start: &RecordId,
+    goal: &RecordId,
+) -> Result<bool, Fail> {
+    let mut seen = BTreeSet::new();
+    let mut frontier = vec![start.clone()];
+    while !frontier.is_empty() {
+        if frontier.contains(goal) {
+            return Ok(true);
+        }
+        seen.extend(frontier.iter().cloned());
+        let mut res = tx.run(Stmt::new(next).bind(FRONTIER, frontier)).await?;
+        let found: Vec<RecordId> = res.take(0)?;
+        let fresh: BTreeSet<RecordId> = found.into_iter().filter(|r| !seen.contains(r)).collect();
+        frontier = fresh.into_iter().collect();
+    }
+    Ok(false)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Edges
+// ---------------------------------------------------------------------------------------------
+
+/// The queries for one edge table. SurrealQL takes a table name in `RELATE` and `FROM` as
+/// text, not a parameter, so each kind has its own literals.
+#[derive(Debug, Clone, Copy)]
+struct Edge {
+    /// The edge from `$from_task` to `$to_task`, if it exists.
+    find: &'static str,
+    /// Relates `$from_task` to `$to_task`.
+    relate: &'static str,
+    /// Deletes the edge from `$from_task` to `$to_task`.
+    delete: &'static str,
+    /// For a kind that must stay acyclic, the tasks one hop on from each task in
+    /// `$frontier`.
+    next: Option<&'static str>,
+}
+
+impl Edge {
+    fn of(kind: LinkKind) -> Result<Self, Fail> {
+        Ok(match kind {
+            LinkKind::Blocks => Self {
+                find: "SELECT VALUE id FROM blocks WHERE in = $from_task AND out = $to_task LIMIT 1",
+                relate: "RELATE $from_task->blocks->$to_task RETURN NONE",
+                delete: "DELETE blocks WHERE in = $from_task AND out = $to_task RETURN NONE",
+                next: Some("RETURN array::flatten($frontier->blocks->task)"),
+            },
+            LinkKind::ParentOf => Self {
+                find: "SELECT VALUE id FROM parent_of WHERE in = $from_task AND out = $to_task LIMIT 1",
+                relate: "RELATE $from_task->parent_of->$to_task RETURN NONE",
+                delete: "DELETE parent_of WHERE in = $from_task AND out = $to_task RETURN NONE",
+                next: Some("RETURN array::flatten($frontier->parent_of->task)"),
+            },
+            LinkKind::RelatesTo => Self {
+                find: "SELECT VALUE id FROM relates_to WHERE in = $from_task AND out = $to_task LIMIT 1",
+                relate: "RELATE $from_task->relates_to->$to_task RETURN NONE",
+                delete: "DELETE relates_to WHERE in = $from_task AND out = $to_task RETURN NONE",
+                next: None,
+            },
+            LinkKind::Duplicates => Self {
+                find: "SELECT VALUE id FROM duplicates WHERE in = $from_task AND out = $to_task LIMIT 1",
+                relate: "RELATE $from_task->duplicates->$to_task RETURN NONE",
+                delete: "DELETE duplicates WHERE in = $from_task AND out = $to_task RETURN NONE",
+                next: None,
+            },
+            // `LinkKind` is non_exhaustive: a kind with no table can't be written.
+            _ => {
+                return Err(
+                    StoreError::Unavailable(Box::new(WriteFailure::NoEdgeTable(kind))).into(),
+                );
+            }
+        })
+    }
+
+    async fn find(self, tx: &Tx, from: &RecordId, to: &RecordId) -> Result<bool, Fail> {
+        let mut res = tx
+            .run(
+                Stmt::new(self.find)
+                    .bind(FROM_TASK, from.clone())
+                    .bind(TO_TASK, to.clone()),
+            )
+            .await?;
+        let found: Vec<RecordId> = res.take(0)?;
+        Ok(!found.is_empty())
+    }
+}
+
+/// An edge as its events describe it: `{ kind, from, to }`, the ids written `uwb-17`.
+fn link_json(link: &Link) -> Json {
+    json!({"kind": link.kind(), "from": link.from(), "to": link.to()})
+}
+
+// ---------------------------------------------------------------------------------------------
+// One commit's revisions and events
+// ---------------------------------------------------------------------------------------------
+
+/// What one commit has done so far: which tasks it bumped, to which `rev`, and how many events
+/// it recorded about each, so every event gets its place (`task_rev`, `task_seq`).
+struct Commit<'c> {
+    ctx: &'c WriteContext,
+    at: Datetime,
+    /// Each task this commit wrote, with its `rev` afterwards.
+    revs: BTreeMap<TaskId, u32>,
+    /// The next `task_seq` for each task.
+    seqs: BTreeMap<TaskId, u16>,
+}
+
+impl<'c> Commit<'c> {
+    fn new(ctx: &'c WriteContext) -> Result<Self, Fail> {
+        Ok(Self {
+            ctx,
+            at: to_datetime(ctx.now)?,
+            revs: BTreeMap::new(),
+            seqs: BTreeMap::new(),
+        })
+    }
+
+    /// Records that this commit created `id`, at its first revision.
+    fn created(&mut self, id: &TaskId) {
+        self.revs.insert(id.clone(), Revision::FIRST.get());
+    }
+
+    /// Bumps `id`'s `rev`, once per commit, and returns it.
+    async fn touch(&mut self, tx: &Tx, id: &TaskId) -> Result<u32, Fail> {
+        if let Some(rev) = self.revs.get(id) {
+            return Ok(*rev);
+        }
+        let mut res = tx
+            .run(
+                Stmt::new("UPDATE ONLY $task SET rev += 1 RETURN VALUE rev")
+                    .bind(TASK, task_record(id)),
+            )
+            .await?;
+        let rev: Option<u32> = res.take(0)?;
+        let rev = rev.ok_or_else(|| not_found(id))?;
+        self.revs.insert(id.clone(), rev);
+        Ok(rev)
+    }
+
+    /// Records an event about `id`, bumping its `rev` first if this commit hasn't.
+    async fn event(
+        &mut self,
+        tx: &Tx,
+        id: &TaskId,
+        verb: EventVerb,
+        before: Option<Json>,
+        after: Option<Json>,
+    ) -> Result<(), Fail> {
+        let rev = self.touch(tx, id).await?;
+        let next = self.seqs.entry(id.clone()).or_insert(0);
+        let seq = *next;
+        *next = seq
+            .checked_add(1)
+            .ok_or(Fail::Store(StoreError::Unavailable(Box::new(
+                WriteFailure::EventPlaces,
+            ))))?;
+        tx.run(
+            Stmt::new(
+                "CREATE event SET task = $task, task_rev = $task_rev, task_seq = $task_seq, \
+                 actor = $actor, machine = $machine, verb = $verb, before = $before_fields, \
+                 after = $after_fields, at = $at RETURN NONE",
+            )
+            .bind(TASK, task_record(id))
+            .bind(TASK_REV, rev)
+            .bind(TASK_SEQ, seq)
+            .bind(ACTOR, self.ctx.agent.to_string())
+            .bind(MACHINE, self.ctx.agent.machine().to_string())
+            .bind(VERB, wire(&verb)?)
+            .bind(BEFORE_FIELDS, before)
+            .bind(AFTER_FIELDS, after)
+            .bind(AT, self.at),
+        )
+        .await?;
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Records
+// ---------------------------------------------------------------------------------------------
+
+/// `task:[project, number]`, the number an `int`.
+fn task_record(id: &TaskId) -> RecordId {
+    let key: Array = vec![
+        Value::String(id.project.as_str().to_owned()),
+        i64::from(id.number.get()).into_value(),
+    ]
+    .into();
+    RecordId::new("task", key)
+}
+
+/// `project:<key>`.
+fn project_record(key: &muster_core::ProjectKey) -> RecordId {
+    RecordId::new("project", key.as_str().to_owned())
+}
+
+fn not_found(id: &TaskId) -> Fail {
+    Fail::Store(StoreError::NotFound(Missing::Task(id.clone())))
+}
+
+/// Refuses a task that doesn't exist.
+async fn exists(tx: &Tx, id: &TaskId) -> Result<(), Fail> {
+    let mut res = tx
+        .run(Stmt::new("SELECT VALUE id FROM ONLY $task").bind(TASK, task_record(id)))
+        .await?;
+    let found: Option<RecordId> = res.take(0)?;
+    found.map(drop).ok_or_else(|| not_found(id))
+}
+
+/// Reads a task in the write's transaction, as `muster-core` checks it on the way in: the
+/// record's fields are the flat JSON [`Task`] reads, apart from its id, which is written
+/// `uwb-17`, and its `project`, which the id holds.
+async fn load(tx: &Tx, id: &TaskId) -> Result<Option<Task>, Fail> {
+    let mut res = tx
+        .run(Stmt::new("SELECT * OMIT id, project FROM ONLY $task").bind(TASK, task_record(id)))
+        .await?;
+    let row: Option<Json> = res.take(0)?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let unreadable = |source| {
+        Fail::Store(StoreError::Unavailable(Box::new(
+            WriteFailure::Unreadable {
+                id: id.clone(),
+                source,
+            },
+        )))
+    };
+    let Json::Object(mut fields) = row else {
+        return Err(unreadable(None));
+    };
+    fields.insert("id".into(), Json::String(id.to_string()));
+    serde_json::from_value(Json::Object(fields))
+        .map(Some)
+        .map_err(|e| unreadable(Some(e)))
+}
+
+/// A closed-set value (a kind, a verb) in its wire spelling, the one the schema's literal
+/// types hold.
+fn wire<T: serde::Serialize>(value: &T) -> Result<Json, Fail> {
+    serde_json::to_value(value)
+        .map_err(|e| Fail::Store(StoreError::Unavailable(Box::new(WriteFailure::Encode(e)))))
+}
+
+/// What can't happen unless the database or a type disagrees with the schema: the source of a
+/// [`StoreError::Unavailable`], never a refusal of the request.
+#[derive(Debug, thiserror::Error)]
+enum WriteFailure {
+    /// The create's query issued no number, or one that isn't a task number.
+    #[error("the project counter issued {0:?}, not a task number")]
+    BadNumber(Option<i64>),
+    /// A commit recorded more events about one task than `task_seq` holds.
+    #[error("a commit's events about one task outran task_seq")]
+    EventPlaces,
+    /// A link kind with no edge table.
+    #[error("no edge table for {0}")]
+    NoEdgeTable(LinkKind),
+    /// A value that doesn't serialize.
+    #[error("a value didn't encode")]
+    Encode(#[source] serde_json::Error),
+    /// A task record `muster-core` refuses: a bug, reported loudly.
+    #[error("task {id} holds a record that isn't a task")]
+    Unreadable {
+        /// The task.
+        id: TaskId,
+        /// Why it was refused; none when the record wasn't an object.
+        #[source]
+        source: Option<serde_json::Error>,
+    },
 }
