@@ -1,12 +1,12 @@
 //! The claim lifecycle as a whole, over short sequences of every action by two
 //! workers and an orchestrator: claim, renew, release, close and block with a token
 //! (the worker's latest, or an older one of its own); close and block without one
-//! or with `--force`; the reaper, unblock, reopen and defer; a blocker reopening and
-//! closing; and the clock moving on.
+//! or with `--force`; the reaper and `musterd admin expire-all`, unblock, reopen and
+//! defer; a blocker reopening and closing; and the clock moving on.
 //!
 //! A model of the store applies each decision as docs/concurrency.md says, writing
 //! the `last_claim` the decision carries as given: a claim's, a renewal's, the
-//! reaper's and every holder action's, and it checks each against the value the docs
+//! reaper's, expire-all's and every holder action's, and it checks each against the value the docs
 //! give (docs/data-model.md). Beside it, the test keeps its own
 //! account of every token — live, revivable (its claim expired, nothing since) or
 //! dead — from the rules in docs/lifecycle.md and ADR 0003, and checks after every
@@ -29,8 +29,8 @@ use muster_core::{
     AgentId, Blocked, BlockedOn, ClaimDecision, ClaimEnd, ClaimEpoch, ClaimMode, ClaimToken,
     Closure, Credential, ExpiryDecision, HolderAction, HolderDecision, HolderRefusal, LastClaim,
     LeasePolicy, Outcome, Priority, Readiness, ReadinessFacts, RenewDecision, Revision, Status,
-    Task, TaskKind, TaskParts, TaskState, Title, assess, decide_claim, decide_expiry,
-    decide_holder_action, decide_renewal,
+    Task, TaskKind, TaskParts, TaskState, Title, assess, decide_claim, decide_expire_all,
+    decide_expiry, decide_holder_action, decide_renewal,
 };
 
 /// Every sequence of this many steps runs.
@@ -61,6 +61,8 @@ enum Step {
     /// The orchestrator blocks, with or without `--force`.
     OrchBlock(bool),
     Reap,
+    /// `musterd admin expire-all`, after a restore: it ends a live lease too.
+    ExpireAll,
     Unblock,
     Reopen,
     Defer,
@@ -70,7 +72,7 @@ enum Step {
     Wait(i64),
 }
 
-const STEPS: [Step; 25] = [
+const STEPS: [Step; 26] = [
     Step::Claim(Who::A),
     Step::Claim(Who::B),
     Step::StaleRenew(Who::A),
@@ -89,6 +91,7 @@ const STEPS: [Step; 25] = [
     Step::OrchBlock(true),
     Step::OrchBlock(false),
     Step::Reap,
+    Step::ExpireAll,
     Step::Unblock,
     Step::Reopen,
     Step::Defer,
@@ -286,7 +289,8 @@ impl World {
             Step::Block(w) => self.holder(self.latest(w), HolderAction::Block, Outcome::Done),
             Step::OrchClose(o, force) => self.orchestrator(HolderAction::Close(o), o, force),
             Step::OrchBlock(force) => self.orchestrator(HolderAction::Block, Outcome::Done, force),
-            Step::Reap => self.reap(),
+            Step::Reap => self.expire(false),
+            Step::ExpireAll => self.expire(true),
             Step::Unblock | Step::Reopen => {
                 let from = if s == Step::Unblock {
                     Status::Blocked
@@ -388,14 +392,21 @@ impl World {
         }
     }
 
-    /// The reaper, deciding with [`decide_expiry`].
-    fn reap(&mut self) -> Result<(), String> {
-        let lapsed = self
+    /// The reaper, deciding with [`decide_expiry`], or, with `all`, expire-all,
+    /// deciding with [`decide_expire_all`]: the reaper ends a lease that ran out,
+    /// expire-all any claim, and both end it the same way.
+    fn expire(&mut self, all: bool) -> Result<(), String> {
+        let ends = self
             .task
             .claim()
-            .filter(|c| c.is_expired(self.now))
+            .filter(|c| all || c.is_expired(self.now))
             .cloned();
-        match (decide_expiry(&self.task, self.now), lapsed) {
+        let decision = if all {
+            decide_expire_all(&self.task)
+        } else {
+            decide_expiry(&self.task, self.now)
+        };
+        match (decision, ends) {
             (
                 ExpiryDecision::Expire {
                     to,
@@ -409,7 +420,7 @@ impl World {
                 }
                 // The claim moves to `last_claim` as expired, so it stays revivable.
                 if last_claim != LastClaim::of(&c, ClaimEnd::Expired) {
-                    return Err(format!("the reaper left last_claim {last_claim:?}"));
+                    return Err(format!("the expiry left last_claim {last_claim:?}"));
                 }
                 self.set(&c.token, Truth::Revivable);
                 let epoch = self.task.claim_epoch();
@@ -418,7 +429,7 @@ impl World {
                 Ok(())
             }
             (ExpiryDecision::Keep, None) => Ok(()),
-            (d, lapsed) => Err(format!("{d:?} with lapsed claim {lapsed:?}")),
+            (d, ends) => Err(format!("{d:?} with claim to end {ends:?}")),
         }
     }
 
@@ -769,6 +780,41 @@ fn the_take_back_and_release_scenarios_end_with_the_reaped_token_dead() {
         }
         assert!(
             w.task.claim().is_none_or(|c| c.agent != agent(Who::A)),
+            "{steps:?}"
+        );
+    }
+}
+
+/// Expire-all ends a live lease, and the holder, still alive, revives it by
+/// renewing, unless another agent claimed the task first.
+#[test]
+fn expire_all_ends_a_live_lease_that_its_holder_revives_unless_claimed_since() {
+    use Step::{Claim, ExpireAll, Renew};
+    for (steps, holder) in [
+        (&[Claim(Who::A), ExpireAll, Renew(Who::A)][..], Who::A),
+        (
+            &[Claim(Who::A), ExpireAll, Claim(Who::B), Renew(Who::A)],
+            Who::B,
+        ),
+    ] {
+        run(steps).unwrap_or_else(|e| panic!("{e}"));
+        let mut w = World::new();
+        for s in &steps[..2] {
+            w.step(*s).unwrap();
+        }
+        // The lease was live, yet the claim ended, as expired.
+        assert_eq!(w.task.status(), Status::Open, "{steps:?}");
+        assert_eq!(
+            w.task.last_claim().map(|l| l.ended),
+            Some(ClaimEnd::Expired),
+            "{steps:?}"
+        );
+        for s in &steps[2..] {
+            w.step(*s).unwrap();
+        }
+        assert_eq!(
+            w.task.claim().map(|c| c.agent.clone()),
+            Some(agent(holder)),
             "{steps:?}"
         );
     }

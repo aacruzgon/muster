@@ -540,31 +540,56 @@ pub fn decide_claim(
 }
 
 /// What the reaper does with a task whose lease it found run out
-/// (docs/concurrency.md, "Leases").
+/// (docs/concurrency.md, "Leases"), or `musterd admin expire-all` with any task it
+/// found held ([`decide_expire_all`]). The store applies both the same way.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[must_use]
 pub enum ExpiryDecision {
     /// End the claim: the task moves to `to`, an `expired` event names `holder`, and
-    /// the store writes `last_claim` as given.
+    /// the store writes `last_claim` as given. `claim_epoch` stays as it is: only a
+    /// claim moves it, so the holder's epoch still matches for a revive.
     Expire {
         /// The new status, `open`.
         to: Status,
-        /// The agent whose lease ran out.
+        /// The agent whose claim ends.
         holder: AgentId,
         /// The task's `last_claim` afterwards: the claim, as expired, so its holder
         /// can revive it if nobody claims the task first.
         last_claim: LastClaim,
     },
-    /// Nothing to reap, since the reaper looked: nobody holds the task, or its lease
-    /// is live again (renewed).
+    /// Nothing to end, and nothing is written: nobody holds the task (released,
+    /// closed or reaped since the pass looked), or, for the reaper, its lease is live
+    /// again (renewed).
     Keep,
 }
 
 /// Decides whether the reaper ends `task`'s claim at `now`. A lease ends at, not
 /// after, `lease_until`.
 pub fn decide_expiry(task: &Task, now: Timestamp) -> ExpiryDecision {
+    end_as_expired(task, |c| c.is_expired(now))
+}
+
+/// Decides how `musterd admin expire-all` ends `task`'s claim: any claim the task
+/// holds ends, whatever its lease, live or run out, and a task nobody holds is kept
+/// as it is ([`ExpiryDecision::Keep`]). Unlike [`decide_expiry`], it reads no clock
+/// time, since a live lease ends too.
+///
+/// The claim ends as **expired**, not released, exactly as the reaper would end it:
+/// expire-all runs after a restore (docs/backup-and-recovery.md, step 7), when the
+/// restored leases say nothing about which workers are still alive. A worker that is
+/// alive still holds its token, and an expired claim is one its holder can revive by
+/// renewing if nobody claimed the task since ([`check_holder`]), so it carries on
+/// without losing its work; a released claim would be dead, and would turn every
+/// live worker's next call into "lease lost" (exit 4). A dead worker's task is open
+/// at once for anyone to claim.
+pub fn decide_expire_all(task: &Task) -> ExpiryDecision {
+    end_as_expired(task, |_| true)
+}
+
+/// Ends `task`'s claim as expired if it holds one that `ends`.
+fn end_as_expired(task: &Task, ends: impl FnOnce(&Claim) -> bool) -> ExpiryDecision {
     match (task.claim(), transition(task.status(), Action::Expire)) {
-        (Some(c), Ok(to)) if c.is_expired(now) => ExpiryDecision::Expire {
+        (Some(c), Ok(to)) if ends(c) => ExpiryDecision::Expire {
             to,
             holder: c.agent.clone(),
             last_claim: LastClaim::of(c, ClaimEnd::Expired),
@@ -1324,6 +1349,217 @@ mod tests {
         for unheld in [reaped('a'), task(TaskState::Open, 0, None)] {
             assert_eq!(decide_expiry(&unheld, t(NOW)), ExpiryDecision::Keep);
         }
+    }
+
+    /// The task as the store leaves it after an expiry: `open`, with the
+    /// `last_claim` the decision carries and its `claim_epoch` as it was. A task the
+    /// decision keeps is left as it is.
+    fn apply_expiry(task: &Task, decision: &ExpiryDecision) -> Task {
+        match decision {
+            ExpiryDecision::Expire { last_claim, .. } => {
+                let mut parts = task.clone().into_parts();
+                parts.state = TaskState::Open;
+                parts.last_claim = Some(last_claim.clone());
+                Task::new(parts).unwrap()
+            }
+            ExpiryDecision::Keep => task.clone(),
+        }
+    }
+
+    #[test]
+    fn expire_all_ends_a_live_lease_as_expired_and_its_holder_can_revive_it() {
+        let p = LeasePolicy::default();
+        // The lease runs to 02:00, an hour after NOW: the reaper keeps it.
+        let mine = claim('a', 2, "2026-11-24T02:00:00Z");
+        let held = task(
+            TaskState::InProgress(mine.clone()),
+            2,
+            Some(last('c', 1, ClaimEnd::Released)),
+        );
+        assert_eq!(decide_expiry(&held, t(NOW)), ExpiryDecision::Keep);
+        let decision = decide_expire_all(&held);
+        // The claim replaces the older last claim, as expired.
+        assert_eq!(
+            decision,
+            ExpiryDecision::Expire {
+                to: Status::Open,
+                holder: mine.agent.clone(),
+                last_claim: LastClaim::of(&mine, ClaimEnd::Expired),
+            }
+        );
+        let after = apply_expiry(&held, &decision);
+        assert_eq!(after.claim_epoch(), held.claim_epoch());
+        // A worker still alive renews with its token and gets its claim back.
+        assert_eq!(
+            decide_renewal(&tok('a'), &after, READY, t(NOW), &p),
+            RenewDecision::Revive {
+                until: t(NOW) + p.lease,
+                last_claim: None
+            }
+        );
+        // Unless another agent claimed the task first (epoch 3, then released).
+        let mut parts = after.into_parts();
+        parts.claim_epoch = epoch(3);
+        parts.last_claim = Some(last('b', 3, ClaimEnd::Released));
+        let claimed_since = Task::new(parts).unwrap();
+        assert_eq!(
+            decide_renewal(&tok('a'), &claimed_since, READY, t(NOW), &p),
+            RenewDecision::Lost(LeaseLost::ClaimedSince)
+        );
+    }
+
+    #[test]
+    fn expire_all_ends_a_lapsed_lease_as_the_reaper_would() {
+        // Run out before NOW, and exactly at NOW (`lease_until == now`).
+        for until in ["2026-11-24T00:15:00Z", NOW] {
+            let held = task(TaskState::InProgress(claim('a', 1, until)), 1, None);
+            let reaper = decide_expiry(&held, t(NOW));
+            assert!(matches!(reaper, ExpiryDecision::Expire { .. }), "{until}");
+            assert_eq!(decide_expire_all(&held), reaper, "{until}");
+        }
+    }
+
+    #[test]
+    fn expire_all_keeps_every_task_nobody_holds() {
+        let blocked = task(
+            TaskState::Blocked(crate::task::Blocked {
+                reason: "r".into(),
+                on: crate::task::BlockedOn::Person,
+                since: t(NOW),
+            }),
+            1,
+            Some(last('a', 1, ClaimEnd::Released)),
+        );
+        let closed = task(
+            TaskState::Closed(crate::task::Closure {
+                outcome: Outcome::Done,
+                report: None,
+            }),
+            1,
+            Some(last('a', 1, ClaimEnd::Released)),
+        );
+        // Never claimed; reaped, so revivable already; released; blocked; closed.
+        for unheld in [
+            task(TaskState::Open, 0, None),
+            reaped('a'),
+            task(TaskState::Open, 1, Some(last('a', 1, ClaimEnd::Released))),
+            blocked,
+            closed,
+        ] {
+            assert_eq!(
+                decide_expire_all(&unheld),
+                ExpiryDecision::Keep,
+                "{unheld:?}"
+            );
+        }
+    }
+
+    /// A fixed-seed xorshift64* generator, for the property tests.
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+        fn below(&mut self, n: u32) -> u32 {
+            u32::try_from(self.next() % u64::from(n)).unwrap()
+        }
+        fn pick<T: Copy>(&mut self, xs: &[T]) -> T {
+            xs[usize::try_from(self.below(u32::try_from(xs.len()).unwrap())).unwrap()]
+        }
+    }
+
+    /// Any task the invariants allow: every status, a claim epoch of 0 to 5, a
+    /// lease that ended long before `NOW`, at it, or runs on past it, and a
+    /// last claim of any end from any earlier epoch, or none.
+    fn any_task(rng: &mut Rng) -> Task {
+        let e = rng.below(6);
+        let state = match rng.below(4) {
+            0 => TaskState::Open,
+            1 if e > 0 => TaskState::InProgress(Claim {
+                agent: rng.pick(&["mac:a", "debian:b"]).parse().unwrap(),
+                token: tok(rng.pick(&['a', 'b', 'c'])),
+                epoch: epoch(e),
+                claimed_at: t("2026-11-24T00:00:00Z"),
+                lease_until: t(NOW)
+                    + SignedDuration::from_secs(i64::from(rng.below(7)) * 600 - 1800),
+            }),
+            1 | 2 => TaskState::Blocked(crate::task::Blocked {
+                reason: "r".into(),
+                on: crate::task::BlockedOn::External,
+                since: t(NOW),
+            }),
+            _ => TaskState::Closed(crate::task::Closure {
+                outcome: rng.pick(&[Outcome::Done, Outcome::Wontfix]),
+                report: None,
+            }),
+        };
+        // A last claim's epoch is before a live claim's, or at most the task's.
+        let newest = if state.claim().is_some() { e - 1 } else { e };
+        let last_claim = (newest > 0 && rng.below(3) > 0).then(|| {
+            last(
+                rng.pick(&['a', 'b', 'c']),
+                1 + rng.below(newest),
+                rng.pick(&[ClaimEnd::Expired, ClaimEnd::Released]),
+            )
+        });
+        task(state, e, last_claim)
+    }
+
+    #[test]
+    fn expire_all_ends_a_claim_if_and_only_if_it_is_held_and_never_changes_an_unheld_task() {
+        let p = LeasePolicy::default();
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        let (mut held, mut live) = (0, 0);
+        for _ in 0..10_000 {
+            let before = any_task(&mut rng);
+            let decision = decide_expire_all(&before);
+            match (before.claim(), &decision) {
+                (
+                    Some(c),
+                    ExpiryDecision::Expire {
+                        to,
+                        holder,
+                        last_claim,
+                    },
+                ) => {
+                    held += 1;
+                    live += usize::from(!c.is_expired(t(NOW)));
+                    assert_eq!(*to, Status::Open, "{before:?}");
+                    assert_eq!(*holder, c.agent, "{before:?}");
+                    assert_eq!(
+                        *last_claim,
+                        LastClaim::of(c, ClaimEnd::Expired),
+                        "{before:?}"
+                    );
+                    let after = apply_expiry(&before, &decision);
+                    assert_eq!(after.claim_epoch(), before.claim_epoch(), "{before:?}");
+                    // The holder, if alive, revives its claim by renewing.
+                    assert!(
+                        matches!(
+                            decide_renewal(&c.token, &after, READY, t(NOW), &p),
+                            RenewDecision::Revive { .. }
+                        ),
+                        "{before:?}"
+                    );
+                }
+                (None, ExpiryDecision::Keep) => {
+                    assert_eq!(apply_expiry(&before, &decision), before);
+                }
+                _ => panic!("{before:?}: {decision:?}"),
+            }
+            // Whatever the reaper ends, expire-all ends the same way.
+            if let e @ ExpiryDecision::Expire { .. } = decide_expiry(&before, t(NOW)) {
+                assert_eq!(decision, e, "{before:?}");
+            }
+        }
+        // The generator reached held tasks, live leases among them, and unheld ones.
+        assert!(
+            held > 1000 && live > 500 && held < 9000,
+            "{held} held, {live} live"
+        );
     }
 
     #[test]

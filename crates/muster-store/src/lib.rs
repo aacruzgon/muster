@@ -218,7 +218,8 @@ pub struct BlockRequest {
     pub reason: String,
 }
 
-/// A lease the reaper released.
+/// A claim ended as expired, by the reaper ([`Store::expire_leases`]) or by
+/// `musterd admin expire-all` ([`Store::expire_all`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExpiredLease {
     /// The task, now open again.
@@ -619,6 +620,36 @@ pub trait Store: Send + Sync {
     /// `last_claim` an expiry carries (the claim, as expired), and skips a task whose
     /// lease was renewed or ended since the pass looked.
     fn expire_leases(
+        &self,
+        now: Timestamp,
+    ) -> impl Future<Output = StoreResult<Vec<ExpiredLease>>> + Send;
+    /// Ends every claim, live leases included (`musterd admin expire-all`, after a
+    /// restore: docs/backup-and-recovery.md, step 7), in **one transaction**. It reads
+    /// every `in_progress` task and decides each with
+    /// [`muster_core::decide_expire_all`]. For each task the decision ends, it writes
+    /// what the reaper's expiry writes: `status` back to `open`, the claim removed, the
+    /// `last_claim` the decision carries (the claim, as expired, so a holder still
+    /// alive revives it by renewing), `claim_epoch` unchanged, a bumped `rev`, and an
+    /// `expired` event naming the holder, at `now`, with
+    /// [`muster_core::SystemActor::Admin`] as its actor (`updated_at` is the schema's
+    /// `VALUE time::now()`, as for every write). A task the decision keeps is not
+    /// written.
+    ///
+    /// All-or-nothing, unlike [`Store::expire_leases`]: its job is that no claim
+    /// survives, so either every claim the snapshot held ends or none does, and a
+    /// failure ([`StoreError::Busy`], [`StoreError::Unavailable`]) leaves every claim as
+    /// it was, safe to run again. The reaper's reason for a transaction per task, making
+    /// progress under live traffic every 30 seconds, doesn't apply: expire-all runs
+    /// rarely, usually with `musterd` stopped (`--direct`), and writes only the tasks
+    /// that hold a claim, one record and one event each, not the whole table. A
+    /// conflict with a concurrent write to one of those tasks retries the whole
+    /// transaction under the one retry policy. A claim its snapshot didn't see, made
+    /// while it ran on a task that was not `in_progress`, or after it, is a new claim,
+    /// and stays.
+    ///
+    /// Returns the claims it ended, in task id order (`ORDER BY id`); empty when nobody
+    /// held a task.
+    fn expire_all(
         &self,
         now: Timestamp,
     ) -> impl Future<Output = StoreResult<Vec<ExpiredLease>>> + Send;
