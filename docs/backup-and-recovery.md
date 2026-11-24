@@ -10,7 +10,7 @@ There are two layers. Hourly encrypted exports on the PC undo a bad write within
 
 ## How an export is made
 
-1. `muster-backup.timer` runs `surreal export` against `muster/main` as `muster_backup`, a database viewer: it can export but not write (the role export needs, checked against the 4.0.1 source). A viewer's export redacts the users' password hashes, which is why a restore defines the users again.
+1. `muster-backup.timer` runs `surreal export --users false` against `muster/main` as `muster_backup`, a database viewer: it can export but not write (the role export needs, checked against the 4.0.1 source). The users are left out: a viewer's export would write them with `PASSHASH '[REDACTED]'` and `PASSSCRAM '[REDACTED]'`, and 4.0.1's parser refuses a redacted SCRAM verifier, so the export couldn't be imported. A restore defines the users again instead.
 2. `musterd admin restore-test` imports the plaintext export into an in-memory SurrealDB and runs `verify` ([Drills](#drills)).
 3. The export is compressed with zstd and encrypted with age to the backup public key. Only the public key is on the PC.
 4. A small manifest goes beside it: time, SurrealDB version, schema version, task and event counts, the restore test's result, and a SHA-256. `muster doctor` reads the manifests.
@@ -25,8 +25,8 @@ A launchd job on the Mac (`com.alancruz.muster-backup`) runs daily at 03:00 (`St
 1. Stop `musterd` so nothing writes.
 2. Decrypt the chosen export on the Mac with the key from the keychain, and copy it to the PC.
 3. Stop `muster-surreal`, move `/var/lib/muster/surreal` aside (the unit's data directory is fixed), and start it again on the empty directory, which `StateDirectory=` recreates.
-4. `surreal import` the export as root (importing needs the editor role, and the empty database has no users yet).
-5. Define the users again as root, from their password files: `musterd admin define-users`. The export holds them only with redacted password hashes, so without this step `musterd` and `muster_admin` can't sign in.
+4. `surreal import` the export as root (the empty database has no users yet).
+5. Define the users again as root, from their password files: `musterd admin define-users`. The export doesn't hold them, so without this step `musterd` and `muster_admin` can't sign in.
 6. Run `musterd admin verify`: counts match the manifest, every edge points at an existing task, no task is `in_progress` without a claim.
 7. Expire every claim with `musterd admin expire-all --direct`, which connects as `muster_admin` while `musterd` is still stopped, since no agent's lease survived the outage. Delete the notifier's cursor (`~/.local/state/muster/notifier-cursor`), since the new database's versionstamps start again, then start `musterd`. The claims end as expired, so workers that are still alive revive them by renewing, as after any expiry nobody took over.
 

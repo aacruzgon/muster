@@ -49,7 +49,7 @@ Nine independent checks ([open question 7](risks.md)), one small worker each, al
 | --- | --- | --- | --- |
 | P0.1 | Array record ids `task:['uwb', 17]` and range scans | SurrealDB 4.0.1 in a scratch dir | quick |
 | P0.2 | Two `FULLTEXT` indexes, on `title` and on `body`, searched with `title @1@ $q OR body @2@ $q`, and one on notes | scratch SurrealDB | quick |
-| P0.3 | `surreal export` as a database viewer, and a restore that defines the users again as root | scratch SurrealDB | quick |
+| P0.3 | `surreal export --users false` as a database viewer, and a restore that defines the users again as root; also whether an export that includes the users imports at all | scratch SurrealDB | quick |
 | P0.4 | `CHANGEFEED`, `SHOW CHANGES ... SINCE ... LIMIT` from a saved versionstamp + 1, across a restart and under concurrent writers: no gaps, and cursor order is commit order | scratch SurrealDB | build |
 | P0.5 | One-record commit conflicts under 20 concurrent writers, through the Rust SDK's client-side transactions | scratch SurrealDB, the PC | deep |
 | P0.6 | Load the whole schema sketch (typed sub-fields, `u8`, `u32`, `set<>`, the indexes), run `BEGIN READ ONLY`, and a named `ALTER FIELD ... MIGRATE` twice and on an indexed field | scratch SurrealDB | quick |
