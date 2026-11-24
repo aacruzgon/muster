@@ -12,3 +12,10 @@ use crate::AppState;
 pub fn router<S: Store + 'static>() -> Router<AppState<S>> {
     Router::new()
 }
+
+/// The layer that measures every request, which `lib.rs` puts around every route and the
+/// fallbacks, outside the peer and token checks so refusals are counted too. Until O2 it
+/// does nothing.
+pub fn layer() -> tower::layer::util::Identity {
+    tower::layer::util::Identity::new()
+}

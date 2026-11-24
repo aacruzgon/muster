@@ -17,7 +17,8 @@
 //!   `serve_command`: open the real store, then call [`serve_with_store`];
 //! - [`admin`], D5, behind `musterd admin`, and the admin socket the server runs
 //!   ([`admin::serve_socket`]);
-//! - [`doctor`] and [`metrics`], O2 in Phase 2: [`router`] merges their routes beside D2's;
+//! - [`doctor`] and [`metrics`], O2 in Phase 2: [`router`] merges their routes beside D2's,
+//!   and puts [`metrics::layer`] around every route;
 //! - [`notifier`] and [`stream`], R4 in Phase 3: [`serve_with_store`] runs
 //!   [`notifier::run`] beside the reaper, and [`router`] merges the stream's route.
 //!
@@ -301,7 +302,7 @@ impl<S> AppState<S> {
 /// The whole server as a router, with no socket: the `/v1` routes ([`routes::router`]),
 /// `/v1/doctor` ([`doctor::router`]), `/v1/stream` ([`stream::router`]), `/metrics`
 /// ([`metrics::router`]), the health checks, the problem fallbacks and the layers of the
-/// request path. It needs the request's peer address in its
+/// request path, [`metrics::layer`] among them. It needs the request's peer address in its
 /// extensions (`ConnectInfo<SocketAddr>`), which [`serve`] supplies; a test inserts it.
 pub fn router<S, W>(state: AppState<S>, auth: Arc<Auth<W>>) -> Router
 where
@@ -322,6 +323,7 @@ where
             auth,
             auth::authenticate::<W>,
         ))
+        .layer(metrics::layer())
         .layer(middleware::from_fn_with_state(vitals, version_headers))
         .layer(middleware::from_fn(access_log))
         .layer(PropagateRequestIdLayer::x_request_id())
