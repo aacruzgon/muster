@@ -1,2 +1,1745 @@
-//! `MemStore`, an in-memory `Store` that follows the core's rules, idempotent replay
-//! included, so the server and CLI lanes can start before the real store lands. Filled by T0.
+//! `MemStore`, an in-memory [`Store`] that follows the core's rules, idempotent replay
+//! included, so the server and CLI lanes can start before the real store lands (roadmap
+//! T0).
+//!
+//! # What it is, and isn't
+//!
+//! Every call is one atomic step behind one [`Mutex`]: a write works on a copy of the
+//! state and replaces the state only when it succeeds, so a refused write leaves nothing
+//! behind, and `expire_all` really is all or nothing. Every state change goes through
+//! `muster-core`'s decisions ([`decide_claim`], [`decide_renewal`],
+//! [`decide_holder_action`], [`decide_expiry`], [`decide_expire_all`], [`assess`] and
+//! [`transition`]); the store holds no lifecycle rule of its own, so it agrees with the
+//! SurrealDB store by construction.
+//!
+//! It proves nothing about atomicity under real concurrency: calls never overlap, so
+//! there are no commit conflicts, no [`StoreError::Busy`] and no write skew to test
+//! (docs/testing.md). That is T2's job, against SurrealDB.
+//!
+//! # Time
+//!
+//! The store reads no clock for a task's facts: every call carries its own `now`
+//! ([`WriteContext::now`], the reaper's `now`). The [`MemClock`] it is given supplies the
+//! change feed's versionstamps (the wall clock, as in SurrealDB, kept strictly increasing)
+//! and `retire_agents`' time, and tests share it with the code under test.
+//!
+//! # What the store records
+//!
+//! - A commit that records an event about a task writes the task and bumps its `rev`,
+//!   once per commit, and each event stores that `rev` as `task_rev`, with `task_seq`
+//!   counting the commit's events about the task from 0.
+//! - A lease extended bumps `rev` and writes no event, as the docs say; a link's
+//!   target, and a task whose dependants or children are bumped, get a new `rev` and no
+//!   event.
+//! - Events `musterd` makes itself (the reaper's expiry, `expire-all`) have the actor
+//!   `reaper` or `admin` and the machine `musterd` ([`MemStore::event_machine`]).
+//! - A close with a report also keeps it as a `report` note, in the same commit, so it
+//!   outlives a reopen (docs/lifecycle.md); `release`'s note and `reopen`'s reason are
+//!   `progress` notes.
+//! - No event, and no stored response, carries a claim token.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use core::num::NonZeroU32;
+
+use jiff::{SignedDuration, Timestamp};
+use muster_core::{
+    Action, Actor, Agent, AgentId, Blocked, BlockedOn, Claim, ClaimDecision, ClaimEpoch, ClaimMode,
+    ClaimToken, Closure, Credential, EventId, EventTask, EventVerb, ExpiryDecision, HistoryEntry,
+    HistoryPosition, HolderAction, HolderDecision, IdError, IdempotencyKey, LastClaim, LeaseLost,
+    LeasePolicy, Link, LinkKind, Machine, Note, NoteKind, Outcome, Project, ProjectKey, Readiness,
+    ReadinessFacts, RenewDecision, RenewMode, Repeat, RepoMatch, Revision, SearchField, SearchText,
+    Status, Subscription, SystemActor, Task, TaskId, TaskParts, TaskState, Versionstamp, assess,
+    decide_claim, decide_expire_all, decide_expiry, decide_holder_action, decide_renewal,
+    transition,
+};
+use muster_store::{
+    AgentReport, BlockRequest, ChangeSet, ClaimGranted, ClaimRequest, ClaimTarget, CloseRequest,
+    DatabaseStatus, EditGuard, ExpiredLease, Missing, NewTask, ReadyQuery, Renewed, Respond,
+    SchemaVersion, SearchHit, Store, StoreError, StoreResult, StoredResponse, TaskFilter,
+    TaskPatch, WriteContext, Written,
+};
+use serde_json::{Map, Value, json};
+
+/// The most commits one [`Store::changes_since`] returns, as its documentation says.
+const MAX_CHANGES: u32 = 1000;
+
+/// A clock the tests control, shared by every clone. [`MemStore`] reads it for the
+/// change feed's versionstamps; a test sets or advances it and passes its `now` to the
+/// calls it makes, so expiry happens when the test says.
+#[derive(Debug, Clone)]
+pub struct MemClock(Arc<Mutex<Timestamp>>);
+
+impl MemClock {
+    /// A clock showing `start`.
+    pub fn new(start: Timestamp) -> Self {
+        Self(Arc::new(Mutex::new(start)))
+    }
+
+    /// The time it shows.
+    pub fn now(&self) -> Timestamp {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Shows `to` from now on, earlier times included.
+    pub fn set(&self, to: Timestamp) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = to;
+    }
+
+    /// Moves the clock by `by` and returns the new time.
+    ///
+    /// # Errors
+    /// When the result is outside the range of [`Timestamp`]; the clock keeps its time.
+    pub fn advance(&self, by: SignedDuration) -> Result<Timestamp, jiff::Error> {
+        let mut now = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        *now = now.checked_add(by)?;
+        Ok(*now)
+    }
+}
+
+/// What can't happen in a store this size, reported as the database failing rather than
+/// papered over: a counter that ran out, or an id the store made and its own type refused.
+#[derive(Debug, thiserror::Error)]
+enum Internal {
+    #[error("{0} ran out")]
+    Exhausted(&'static str),
+    #[error("a generated id was refused")]
+    BadId(#[from] IdError),
+}
+
+impl From<Internal> for StoreError {
+    fn from(e: Internal) -> Self {
+        Self::Unavailable(Box::new(e))
+    }
+}
+
+fn not_found_task(id: &TaskId) -> StoreError {
+    StoreError::NotFound(Missing::Task(id.clone()))
+}
+
+/// An event with the machine whose token made it: [`HistoryEntry`] has no machine, the
+/// `event` table does.
+#[derive(Debug, Clone)]
+struct StoredEvent {
+    entry: HistoryEntry,
+    machine: Machine,
+}
+
+/// The `request:[agent, key]` record.
+#[derive(Debug, Clone)]
+struct RequestRecord {
+    hash: muster_store::RequestHash,
+    response: StoredResponse,
+    created_at: Timestamp,
+}
+
+#[derive(Debug, Clone)]
+struct State {
+    projects: BTreeMap<ProjectKey, Project>,
+    tasks: BTreeMap<TaskId, Task>,
+    links: Vec<Link>,
+    notes: Vec<Note>,
+    events: Vec<StoredEvent>,
+    feed: Vec<ChangeSet>,
+    requests: BTreeMap<(AgentId, IdempotencyKey), RequestRecord>,
+    subscriptions: BTreeMap<(AgentId, Option<ProjectKey>), Subscription>,
+    agents: BTreeMap<AgentId, Agent>,
+    /// `counter:graph`.
+    graph: u64,
+    next_event: u64,
+    last_stamp: Option<Versionstamp>,
+    rng: fastrand::Rng,
+}
+
+impl State {
+    fn new(seed: u64) -> Self {
+        Self {
+            projects: BTreeMap::new(),
+            tasks: BTreeMap::new(),
+            links: Vec::new(),
+            notes: Vec::new(),
+            events: Vec::new(),
+            feed: Vec::new(),
+            requests: BTreeMap::new(),
+            subscriptions: BTreeMap::new(),
+            agents: BTreeMap::new(),
+            graph: 0,
+            next_event: 0,
+            last_stamp: None,
+            rng: fastrand::Rng::with_seed(seed),
+        }
+    }
+
+    /// The tasks that `from` has an edge of `kind` to.
+    fn targets(&self, kind: LinkKind, from: &TaskId) -> Vec<TaskId> {
+        self.links
+            .iter()
+            .filter(|l| l.kind() == kind && l.from() == from)
+            .map(|l| l.to().clone())
+            .collect()
+    }
+
+    /// The task's parent, if it has one.
+    fn parent(&self, id: &TaskId) -> Option<&TaskId> {
+        self.links
+            .iter()
+            .find(|l| l.kind() == LinkKind::ParentOf && l.to() == id)
+            .map(Link::from)
+    }
+
+    /// Whether following edges of `kind` from `start` reaches `goal`.
+    fn reaches(&self, kind: LinkKind, start: &TaskId, goal: &TaskId) -> bool {
+        let mut seen = BTreeSet::new();
+        let mut stack = vec![start.clone()];
+        while let Some(at) = stack.pop() {
+            if at == *goal {
+                return true;
+            }
+            if seen.insert(at.clone()) {
+                stack.extend(self.targets(kind, &at));
+            }
+        }
+        false
+    }
+
+    /// The status of every task that blocks `id`.
+    fn blocker_statuses(&self, id: &TaskId) -> Vec<Status> {
+        self.links
+            .iter()
+            .filter(|l| l.kind() == LinkKind::Blocks && l.to() == id)
+            .filter_map(|l| self.tasks.get(l.from()))
+            .map(Task::status)
+            .collect()
+    }
+
+    /// The deferral of `id`'s parent, if it has one.
+    fn parent_defer_until(&self, id: &TaskId) -> Option<Timestamp> {
+        self.parent(id)
+            .and_then(|p| self.tasks.get(p))
+            .and_then(|p| p.defer_until)
+    }
+
+    /// [`assess`] over the facts a store reads in one snapshot.
+    fn readiness(&self, task: &Task, now: Timestamp) -> Readiness {
+        assess(&self.facts(task, &self.blocker_statuses(&task.id), now))
+    }
+
+    fn facts<'a>(
+        &self,
+        task: &'a Task,
+        blockers: &'a [Status],
+        now: Timestamp,
+    ) -> ReadinessFacts<'a> {
+        ReadinessFacts {
+            status: task.status(),
+            kind: task.kind,
+            claim: task.claim(),
+            blocker_statuses: blockers,
+            defer_until: task.defer_until,
+            parent_defer_until: self.parent_defer_until(&task.id),
+            now,
+        }
+    }
+
+    /// The tasks a query's filters keep that can be claimed at `now`, by priority, then
+    /// age (then id, so ties are stable).
+    fn ready(&self, query: &ReadyQuery, now: Timestamp) -> Vec<&Task> {
+        let mut found: Vec<&Task> = self
+            .tasks
+            .values()
+            .filter(|t| query.project.as_ref().is_none_or(|p| t.id.project == *p))
+            .filter(|t| query.labels.is_subset(&t.labels))
+            .filter(|t| matches!(self.readiness(t, now), Readiness::Ready(_)))
+            .collect();
+        found.sort_by(|a, b| {
+            (a.priority, a.created_at, &a.id).cmp(&(b.priority, b.created_at, &b.id))
+        });
+        found
+    }
+}
+
+/// An in-memory [`Store`]; see the [module documentation](self).
+#[derive(Debug)]
+pub struct MemStore {
+    state: Mutex<State>,
+    clock: MemClock,
+}
+
+impl MemStore {
+    /// An empty store whose change feed follows `clock`.
+    pub fn new(clock: MemClock) -> Self {
+        Self::with_seed(clock, 0x4d55_5354_4552)
+    }
+
+    /// An empty store whose claim tokens come from `seed`, so a failing test replays.
+    pub fn with_seed(clock: MemClock, seed: u64) -> Self {
+        Self {
+            state: Mutex::new(State::new(seed)),
+            clock,
+        }
+    }
+
+    /// The clock the store was given.
+    pub const fn clock(&self) -> &MemClock {
+        &self.clock
+    }
+
+    /// `counter:graph`: how many link changes have been made.
+    pub fn graph_counter(&self) -> u64 {
+        self.lock().graph
+    }
+
+    /// The machine that made an event: the agent's machine, or `musterd` for the
+    /// reaper's and `expire-all`'s events. [`HistoryEntry`] doesn't carry it.
+    pub fn event_machine(&self, id: &EventId) -> Option<Machine> {
+        self.lock()
+            .events
+            .iter()
+            .find(|e| e.entry.id == *id)
+            .map(|e| e.machine.clone())
+    }
+
+    /// An agent as `touch_agent` recorded it.
+    pub fn agent(&self, id: &AgentId) -> Option<Agent> {
+        self.lock().agents.get(id).cloned()
+    }
+
+    /// How many idempotency records are kept.
+    pub fn request_count(&self) -> usize {
+        self.lock().requests.len()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        // A panic inside a write leaves the state as it was: writes work on a copy.
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// One idempotent write (docs/concurrency.md, "Retries and timeouts"): a repeat of
+    /// a stored key answers from its record, and a new one runs `op` on a copy of the
+    /// state, stores the response beside the write, and keeps the copy only if `op`
+    /// succeeded.
+    fn write<T>(
+        &self,
+        ctx: &WriteContext,
+        respond: Respond<'_, T>,
+        op: impl FnOnce(&mut Tx<'_>) -> StoreResult<T>,
+    ) -> StoreResult<Written<T>> {
+        let mut guard = self.lock();
+        let key = (ctx.agent.clone(), ctx.idempotency.clone());
+        if let Some(record) = guard.requests.get(&key) {
+            return if record.hash == ctx.request_hash {
+                Ok(Written::Replayed(record.response.clone()))
+            } else {
+                Err(StoreError::KeyReused)
+            };
+        }
+        let mut work = guard.clone();
+        let mut tx = Tx::new(
+            &mut work,
+            ctx.now,
+            Actor::Agent(ctx.agent.clone()),
+            ctx.agent.machine().clone(),
+            self.clock.now(),
+        );
+        let value = op(&mut tx)?;
+        let response = respond(&value);
+        tx.finish()?;
+        work.requests.insert(
+            key,
+            RequestRecord {
+                hash: ctx.request_hash,
+                response,
+                created_at: ctx.now,
+            },
+        );
+        *guard = work;
+        Ok(Written::Fresh(value))
+    }
+
+    /// One commit made by `musterd` itself (no request, no idempotency record).
+    fn system<T>(
+        &self,
+        now: Timestamp,
+        actor: SystemActor,
+        op: impl FnOnce(&mut Tx<'_>) -> StoreResult<T>,
+    ) -> StoreResult<T> {
+        let mut guard = self.lock();
+        let mut work = guard.clone();
+        let mut tx = Tx::new(
+            &mut work,
+            now,
+            Actor::System(actor),
+            Machine::new("musterd").map_err(Internal::from)?,
+            self.clock.now(),
+        );
+        let value = op(&mut tx)?;
+        tx.finish()?;
+        *guard = work;
+        Ok(value)
+    }
+}
+
+/// One transaction's working state: the copy being changed, and what the commit has done
+/// so far (which tasks it bumped, how many events it wrote about each).
+struct Tx<'a> {
+    st: &'a mut State,
+    now: Timestamp,
+    actor: Actor,
+    machine: Machine,
+    /// The change feed's clock, read when the transaction began.
+    stamp_base: Timestamp,
+    bumped: BTreeSet<TaskId>,
+    seqs: BTreeMap<TaskId, u16>,
+    wrote_task: bool,
+    entries: Vec<HistoryEntry>,
+}
+
+impl<'a> Tx<'a> {
+    fn new(
+        st: &'a mut State,
+        now: Timestamp,
+        actor: Actor,
+        machine: Machine,
+        stamp_base: Timestamp,
+    ) -> Self {
+        Self {
+            st,
+            now,
+            actor,
+            machine,
+            stamp_base,
+            bumped: BTreeSet::new(),
+            seqs: BTreeMap::new(),
+            wrote_task: false,
+            entries: Vec::new(),
+        }
+    }
+
+    fn task(&self, id: &TaskId) -> StoreResult<&Task> {
+        self.st.tasks.get(id).ok_or_else(|| not_found_task(id))
+    }
+
+    /// Changes a task: `change` edits its parts, the first change in the commit bumps
+    /// `rev`, and `updated_at` becomes `now`. A task that no longer satisfies the core's
+    /// invariants is refused.
+    fn modify(&mut self, id: &TaskId, change: impl FnOnce(&mut TaskParts)) -> StoreResult<()> {
+        let mut parts = self.task(id)?.clone().into_parts();
+        change(&mut parts);
+        if self.bumped.insert(id.clone()) {
+            parts.rev = parts.rev.next().ok_or(Internal::Exhausted("revisions"))?;
+        }
+        parts.updated_at = self.now;
+        let task = Task::new(parts)?;
+        self.st.tasks.insert(id.clone(), task);
+        self.wrote_task = true;
+        Ok(())
+    }
+
+    /// Writes a task only to bump its `rev`: a link's end, a dependant, a child.
+    fn touch(&mut self, id: &TaskId) -> StoreResult<()> {
+        self.modify(id, |_| {})
+    }
+
+    fn insert_new(&mut self, task: Task) {
+        self.bumped.insert(task.id.clone());
+        self.st.tasks.insert(task.id.clone(), task);
+        self.wrote_task = true;
+    }
+
+    /// Records an event about `id`, after writing the task, so the event carries the
+    /// `rev` the commit gives it.
+    fn event(
+        &mut self,
+        id: &TaskId,
+        verb: EventVerb,
+        before: Option<Value>,
+        after: Option<Value>,
+    ) -> StoreResult<()> {
+        self.touch(id)?;
+        let task_rev = self.task(id)?.rev;
+        let seq = {
+            let next = self.seqs.entry(id.clone()).or_insert(0);
+            let this = *next;
+            *next = this
+                .checked_add(1)
+                .ok_or(Internal::Exhausted("event places"))?;
+            this
+        };
+        let number = self.st.next_event;
+        self.st.next_event = number
+            .checked_add(1)
+            .ok_or(Internal::Exhausted("event ids"))?;
+        let entry = HistoryEntry {
+            id: EventId::new(format!("e{number:016x}")).map_err(Internal::from)?,
+            task: Some(EventTask {
+                id: id.clone(),
+                position: HistoryPosition { task_rev, seq },
+            }),
+            actor: self.actor.clone(),
+            verb,
+            before,
+            after,
+            at: self.now,
+        };
+        self.st.events.push(StoredEvent {
+            entry: entry.clone(),
+            machine: self.machine.clone(),
+        });
+        self.entries.push(entry);
+        Ok(())
+    }
+
+    /// Records the commit in the change feed, if it wrote a task or an event, under a
+    /// stamp above every earlier one.
+    fn finish(self) -> StoreResult<()> {
+        if !self.wrote_task && self.entries.is_empty() {
+            return Ok(());
+        }
+        let base = Versionstamp::at(self.stamp_base).unwrap_or(Versionstamp::ZERO);
+        let stamp = match self.st.last_stamp {
+            Some(last) => base.max(last.next().ok_or(Internal::Exhausted("versionstamps"))?),
+            None => base,
+        };
+        self.st.last_stamp = Some(stamp);
+        self.st.feed.push(ChangeSet {
+            versionstamp: stamp,
+            entries: self.entries,
+        });
+        Ok(())
+    }
+
+    fn new_token(&mut self) -> StoreResult<ClaimToken> {
+        let rng = &mut self.st.rng;
+        let hex = format!(
+            "{:016x}{:016x}{:016x}{:016x}",
+            rng.u64(..),
+            rng.u64(..),
+            rng.u64(..),
+            rng.u64(..)
+        );
+        Ok(ClaimToken::from_hex(hex).map_err(Internal::from)?)
+    }
+
+    fn plus(&self, lease: SignedDuration) -> StoreResult<Timestamp> {
+        Ok(self
+            .now
+            .checked_add(lease)
+            .map_err(|_| Internal::Exhausted("time"))?)
+    }
+
+    /// Adds an edge by the rules of [`Store::link`], and writes its events.
+    fn add_link(&mut self, link: Link) -> StoreResult<()> {
+        self.task(link.from())?;
+        self.task(link.to())?;
+        if self.st.links.contains(&link) {
+            return Err(StoreError::LinkExists);
+        }
+        if link.kind() == LinkKind::ParentOf
+            && self
+                .st
+                .links
+                .iter()
+                .any(|l| l.kind() == LinkKind::ParentOf && l.to() == link.to())
+        {
+            return Err(StoreError::SecondParent);
+        }
+        if link.kind().is_acyclic() && self.st.reaches(link.kind(), link.to(), link.from()) {
+            return Err(StoreError::Cycle);
+        }
+        self.bump_graph()?;
+        let (from, to) = (link.from().clone(), link.to().clone());
+        self.touch(&from)?;
+        self.touch(&to)?;
+        let described = link_json(&link);
+        self.st.links.push(link);
+        self.event(&from, EventVerb::Linked, None, Some(described))
+    }
+
+    fn bump_graph(&mut self) -> StoreResult<()> {
+        self.st.graph = self
+            .st
+            .graph
+            .checked_add(1)
+            .ok_or(Internal::Exhausted("graph counter"))?;
+        Ok(())
+    }
+
+    /// Bumps `rev` on each direct dependant (`blocks` edges out of `id`).
+    fn touch_dependants(&mut self, id: &TaskId) -> StoreResult<()> {
+        for t in self.st.targets(LinkKind::Blocks, id) {
+            self.touch(&t)?;
+        }
+        Ok(())
+    }
+
+    /// Bumps `rev` on each direct child (`parent_of` edges out of `id`).
+    fn touch_children(&mut self, id: &TaskId) -> StoreResult<()> {
+        for t in self.st.targets(LinkKind::ParentOf, id) {
+            self.touch(&t)?;
+        }
+        Ok(())
+    }
+
+    /// Ends `id`'s claim as `decision` says, in the way the reaper's expiry and
+    /// `expire-all` both write it.
+    fn expire(
+        &mut self,
+        id: &TaskId,
+        decision: ExpiryDecision,
+    ) -> StoreResult<Option<ExpiredLease>> {
+        let ExpiryDecision::Expire {
+            to,
+            holder,
+            last_claim,
+        } = decision
+        else {
+            return Ok(None);
+        };
+        let old = self.task(id)?.clone();
+        let state = open_state(to)?;
+        self.modify(id, |p| {
+            p.state = state;
+            p.last_claim = Some(last_claim);
+        })?;
+        let new = self.task(id)?.clone();
+        self.event(
+            id,
+            EventVerb::Expired,
+            Some(state_json(&old)),
+            Some(state_json(&new)),
+        )?;
+        Ok(Some(ExpiredLease {
+            task: id.clone(),
+            holder,
+        }))
+    }
+}
+
+/// The state a decision's `to` names, when it must be `open`.
+fn open_state(to: Status) -> StoreResult<TaskState> {
+    match to {
+        Status::Open => Ok(TaskState::Open),
+        _ => Err(StoreError::Invariant(
+            muster_core::InvariantViolation::StatusAndClaim,
+        )),
+    }
+}
+
+/// A task's status and what the status carries, for an event: never a claim token.
+fn state_json(task: &Task) -> Value {
+    let mut m = Map::new();
+    m.insert("status".into(), json!(task.status()));
+    if let Some(c) = task.claim() {
+        m.insert(
+            "claim".into(),
+            json!({"agent": c.agent, "epoch": c.epoch, "lease_until": c.lease_until}),
+        );
+    }
+    if let Some(b) = task.state().blocked() {
+        m.insert(
+            "blocked".into(),
+            json!({"reason": b.reason, "on": b.on, "since": b.since}),
+        );
+    }
+    if let Some(c) = task.state().closure() {
+        m.insert("outcome".into(), json!(c.outcome));
+        if let Some(report) = &c.report {
+            m.insert("report".into(), json!(report));
+        }
+    }
+    Value::Object(m)
+}
+
+fn link_json(link: &Link) -> Value {
+    json!({"kind": link.kind(), "from": link.from(), "to": link.to()})
+}
+
+/// What a holder's action does, apart from who may do it.
+enum HolderOp {
+    Release,
+    Close {
+        outcome: Outcome,
+        report: Option<String>,
+    },
+    Block {
+        on: BlockedOn,
+        reason: String,
+    },
+}
+
+impl HolderOp {
+    const fn action(&self) -> HolderAction {
+        match self {
+            Self::Release => HolderAction::Release,
+            Self::Close { outcome, .. } => HolderAction::Close(*outcome),
+            Self::Block { .. } => HolderAction::Block,
+        }
+    }
+
+    const fn verb(&self) -> EventVerb {
+        match self {
+            Self::Release => EventVerb::Released,
+            Self::Close { .. } => EventVerb::Closed,
+            Self::Block { .. } => EventVerb::Blocked,
+        }
+    }
+
+    /// The task state the action leaves, once the decision says the task moves to `to`.
+    fn state(&self, to: Status, now: Timestamp) -> StoreResult<TaskState> {
+        match (self, to) {
+            (Self::Release, Status::Open) => Ok(TaskState::Open),
+            (Self::Close { outcome, report }, Status::Closed) => Ok(TaskState::Closed(Closure {
+                outcome: *outcome,
+                report: report.clone(),
+            })),
+            (Self::Block { on, reason }, Status::Blocked) => Ok(TaskState::Blocked(Blocked {
+                reason: reason.clone(),
+                on: *on,
+                since: now,
+            })),
+            _ => Err(StoreError::Invariant(
+                muster_core::InvariantViolation::StatusAndClaim,
+            )),
+        }
+    }
+}
+
+/// Applies a decision of [`decide_holder_action`] to `id`: release, close or block.
+fn holder_action(
+    tx: &mut Tx<'_>,
+    id: &TaskId,
+    op: &HolderOp,
+    credential: &Credential,
+) -> StoreResult<Task> {
+    let old = tx.task(id)?.clone();
+    let readiness = tx.st.readiness(&old, tx.now);
+    let decision = decide_holder_action(op.action(), credential, &old, readiness, tx.now)
+        .map_err(StoreError::from)?;
+    if matches!(
+        op,
+        HolderOp::Close {
+            outcome: Outcome::Duplicate,
+            ..
+        }
+    ) && !tx
+        .st
+        .links
+        .iter()
+        .any(|l| l.kind() == LinkKind::Duplicates && l.from() == id)
+    {
+        return Err(StoreError::DuplicateWithoutEdge);
+    }
+    let verb = op.verb();
+    match decision {
+        HolderDecision::Apply { to, last_claim } => {
+            let state = op.state(to, tx.now)?;
+            settle(tx, id, &old, state, last_claim, verb)?;
+        }
+        HolderDecision::Force {
+            to,
+            last_claim,
+            holder: _,
+        } => {
+            // The holder is named by `before`, which carries the claim being ended.
+            let state = op.state(to, tx.now)?;
+            settle(tx, id, &old, state, Some(last_claim), verb)?;
+        }
+        HolderDecision::Revive { to, last_claim } => {
+            let revived = revive(tx, id, &old)?;
+            let state = op.state(to, tx.now)?;
+            settle(tx, id, &revived, state, last_claim, verb)?;
+        }
+        HolderDecision::ReleaseExpired { last_claim } => {
+            let state = old.state().clone();
+            settle(tx, id, &old, state, Some(last_claim), verb)?;
+        }
+    }
+    match op {
+        HolderOp::Release => {}
+        HolderOp::Close { .. } => tx.touch_dependants(id)?,
+        HolderOp::Block { .. } => {
+            tx.touch_dependants(id)?;
+            tx.touch_children(id)?;
+        }
+    }
+    Ok(tx.task(id)?.clone())
+}
+
+/// Writes `state` and `last_claim` to `id`, and the event `verb` that says what `before`
+/// became.
+fn settle(
+    tx: &mut Tx<'_>,
+    id: &TaskId,
+    before: &Task,
+    state: TaskState,
+    last_claim: Option<LastClaim>,
+    verb: EventVerb,
+) -> StoreResult<()> {
+    tx.modify(id, |p| {
+        p.state = state;
+        p.last_claim = last_claim;
+    })?;
+    let after = state_json(tx.task(id)?);
+    tx.event(id, verb, Some(state_json(before)), Some(after))
+}
+
+/// Restores the expired last claim of `old` as its live claim, with a `revived` event;
+/// returns the task as it is then. The claim keeps its token and epoch; the policy's
+/// lease and `now` stand in for the lease and the time it was made, which `last_claim`
+/// doesn't keep.
+fn revive(tx: &mut Tx<'_>, id: &TaskId, old: &Task) -> StoreResult<Task> {
+    let Some(last) = old.last_claim().cloned() else {
+        return Err(StoreError::LeaseLost(LeaseLost::UnknownToken));
+    };
+    let claim = Claim {
+        agent: last.agent,
+        token: last.token,
+        epoch: last.epoch,
+        claimed_at: tx.now,
+        lease_until: tx.plus(LeasePolicy::default().lease)?,
+    };
+    tx.modify(id, |p| {
+        p.state = TaskState::InProgress(claim);
+        p.last_claim = None;
+    })?;
+    let revived = tx.task(id)?.clone();
+    tx.event(
+        id,
+        EventVerb::Revived,
+        Some(state_json(old)),
+        Some(state_json(&revived)),
+    )?;
+    Ok(revived)
+}
+
+/// Claims `id` for the caller, deciding with [`decide_claim`].
+fn claim_one(tx: &mut Tx<'_>, id: &TaskId, lease: SignedDuration) -> StoreResult<ClaimGranted> {
+    let Actor::Agent(claimant) = tx.actor.clone() else {
+        return Err(StoreError::Invariant(
+            muster_core::InvariantViolation::StatusAndClaim,
+        ));
+    };
+    let old = tx.task(id)?.clone();
+    let readiness = tx.st.readiness(&old, tx.now);
+    let blockers = tx.st.blocker_statuses(id);
+    let facts = tx.st.facts(&old, &blockers, tx.now);
+    match decide_claim(&claimant, &facts, old.last_claim()) {
+        ClaimDecision::Refuse(why) => Err(match (why, old.claim()) {
+            (muster_core::NotReady::Claimed { .. }, Some(c)) => StoreError::AlreadyClaimed {
+                holder: c.agent.clone(),
+            },
+            (why, _) => StoreError::NotReady(why),
+        }),
+        ClaimDecision::AlreadyYours => {
+            let Some(claim) = old.claim().cloned() else {
+                return Err(StoreError::NotReady(muster_core::NotReady::Inconsistent));
+            };
+            // The caller's own claim renews, as `renew` would, and keeps its token.
+            let policy = LeasePolicy {
+                lease,
+                ..LeasePolicy::default()
+            };
+            let RenewDecision::Extend { until } =
+                decide_renewal(&claim.token, &old, readiness, tx.now, &policy)
+            else {
+                return Err(StoreError::NotReady(muster_core::NotReady::Inconsistent));
+            };
+            tx.modify(id, |p| {
+                p.state = TaskState::InProgress(Claim {
+                    lease_until: until,
+                    ..claim.clone()
+                });
+            })?;
+            Ok(ClaimGranted {
+                task: id.clone(),
+                token: claim.token,
+                epoch: claim.epoch,
+                lease_until: until,
+                mode: ClaimMode::Fresh,
+                repeat: Repeat::AlreadyYours,
+            })
+        }
+        ClaimDecision::Take { mode, last_claim } => {
+            let epoch = old
+                .claim_epoch()
+                .next()
+                .ok_or(Internal::Exhausted("claim epochs"))?;
+            let token = tx.new_token()?;
+            let lease_until = tx.plus(lease)?;
+            let claim = Claim {
+                agent: claimant,
+                token: token.clone(),
+                epoch,
+                claimed_at: tx.now,
+                lease_until,
+            };
+            tx.modify(id, |p| {
+                p.state = TaskState::InProgress(claim);
+                p.last_claim = last_claim;
+                p.claim_epoch = epoch;
+            })?;
+            let new = tx.task(id)?.clone();
+            if mode == ClaimMode::TakeOverExpired {
+                // The old claim ended first: its `before` is the task as it was, its
+                // `after` the task with that claim gone.
+                let ended = json!({"status": Status::Open});
+                tx.event(id, EventVerb::Expired, Some(state_json(&old)), Some(ended))?;
+            }
+            tx.event(
+                id,
+                EventVerb::Claimed,
+                Some(json!({"status": old.status()})),
+                Some(state_json(&new)),
+            )?;
+            Ok(ClaimGranted {
+                task: id.clone(),
+                token,
+                epoch,
+                lease_until,
+                mode,
+                repeat: Repeat::New,
+            })
+        }
+    }
+}
+
+/// The words of `text`, lowercased, with a plural `s` dropped: a stand-in for the
+/// SurrealDB analyzer (`blank` and `class` tokenizers, `lowercase`, `snowball(english)`)
+/// that gets the common cases right.
+fn terms(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            let w = w.to_lowercase();
+            match w.strip_suffix('s') {
+                Some(stem) if w.len() > 3 && !stem.ends_with('s') => stem.to_owned(),
+                _ => w,
+            }
+        })
+        .collect()
+}
+
+/// How well `text` matches `query`, when it contains every query term: more occurrences
+/// rank higher, and among equals the shorter text, as BM25 does.
+fn match_score(query: &[String], text: &str) -> Option<(usize, core::cmp::Reverse<usize>)> {
+    let words = terms(text);
+    if query.iter().any(|q| !words.contains(q)) {
+        return None;
+    }
+    let occurrences = words.iter().filter(|w| query.contains(w)).count();
+    Some((occurrences, core::cmp::Reverse(words.len())))
+}
+
+fn count(n: u32) -> StoreResult<usize> {
+    usize::try_from(n).map_err(|_| Internal::Exhausted("a count").into())
+}
+
+#[expect(
+    clippy::unused_async_trait_impl,
+    reason = "MemStore does no I/O: every method finishes at once, but the trait's methods are async (rust-style rule 15)"
+)]
+impl Store for MemStore {
+    async fn ready(&self, query: &ReadyQuery, now: Timestamp) -> StoreResult<Vec<Task>> {
+        let st = self.lock();
+        Ok(st
+            .ready(query, now)
+            .into_iter()
+            .take(count(query.limit.get())?)
+            .cloned()
+            .collect())
+    }
+
+    async fn task(&self, id: &TaskId) -> StoreResult<Task> {
+        self.lock()
+            .tasks
+            .get(id)
+            .cloned()
+            .ok_or_else(|| not_found_task(id))
+    }
+
+    async fn tasks(&self, filter: &TaskFilter) -> StoreResult<Vec<Task>> {
+        Ok(self
+            .lock()
+            .tasks
+            .values()
+            .filter(|t| filter.project.as_ref().is_none_or(|p| t.id.project == *p))
+            .filter(|t| filter.statuses.is_empty() || filter.statuses.contains(&t.status()))
+            .filter(|t| filter.labels.is_subset(&t.labels))
+            .filter(|t| {
+                filter
+                    .claimed_by
+                    .as_ref()
+                    .is_none_or(|a| t.claim().is_some_and(|c| c.agent == *a))
+            })
+            .cloned()
+            .collect())
+    }
+
+    async fn search(
+        &self,
+        project: Option<&ProjectKey>,
+        text: &SearchText,
+        limit: NonZeroU32,
+    ) -> StoreResult<Vec<SearchHit>> {
+        let st = self.lock();
+        let query = terms(text.as_str());
+        let mut hits = Vec::new();
+        for task in st
+            .tasks
+            .values()
+            .filter(|t| project.is_none_or(|p| t.id.project == *p))
+        {
+            let title = match_score(&query, task.title.as_str());
+            let body = match_score(&query, &task.body);
+            let notes = st
+                .notes
+                .iter()
+                .filter(|n| n.task == task.id)
+                .filter_map(|n| match_score(&query, &n.body))
+                .max();
+            let matched: BTreeSet<SearchField> = [
+                (SearchField::Title, title),
+                (SearchField::Body, body),
+                (SearchField::Notes, notes),
+            ]
+            .into_iter()
+            .filter_map(|(f, s)| s.map(|_| f))
+            .collect();
+            // Ranked by the first field that matched, then that field's score.
+            let ranked = match matched.first() {
+                Some(SearchField::Title) => title,
+                Some(SearchField::Body) => body,
+                _ => notes,
+            };
+            if let (Some(first), Some(score)) = (matched.first().copied(), ranked) {
+                hits.push((first, core::cmp::Reverse(score), task.id.clone(), matched));
+            }
+        }
+        hits.sort();
+        Ok(hits
+            .into_iter()
+            .take(count(limit.get())?)
+            .map(|(_, _, task, matched)| SearchHit { task, matched })
+            .collect())
+    }
+
+    async fn links(&self, id: &TaskId, depth: NonZeroU32) -> StoreResult<Vec<Link>> {
+        let st = self.lock();
+        if !st.tasks.contains_key(id) {
+            return Err(not_found_task(id));
+        }
+        let mut seen = BTreeSet::from([id.clone()]);
+        let mut frontier = vec![id.clone()];
+        let mut found = BTreeMap::new();
+        for _ in 0..depth.get() {
+            let mut next = Vec::new();
+            for link in &st.links {
+                for end in [link.from(), link.to()] {
+                    if frontier.contains(end) {
+                        found.insert(
+                            (link.kind(), link.from().clone(), link.to().clone()),
+                            link.clone(),
+                        );
+                        for other in [link.from(), link.to()] {
+                            if seen.insert(other.clone()) {
+                                next.push(other.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            if next.is_empty() {
+                break;
+            }
+            frontier = next;
+        }
+        Ok(found.into_values().collect())
+    }
+
+    async fn notes(&self, id: &TaskId) -> StoreResult<Vec<Note>> {
+        let st = self.lock();
+        if !st.tasks.contains_key(id) {
+            return Err(not_found_task(id));
+        }
+        Ok(st.notes.iter().filter(|n| n.task == *id).cloned().collect())
+    }
+
+    async fn events(&self, id: &TaskId) -> StoreResult<Vec<HistoryEntry>> {
+        let st = self.lock();
+        if !st.tasks.contains_key(id) {
+            return Err(not_found_task(id));
+        }
+        let mut found: Vec<HistoryEntry> = st
+            .events
+            .iter()
+            .filter(|e| e.entry.task.as_ref().is_some_and(|t| t.id == *id))
+            .map(|e| e.entry.clone())
+            .collect();
+        found.sort_by_key(|e| e.task.as_ref().map(|t| t.position));
+        Ok(found)
+    }
+
+    async fn create_task(
+        &self,
+        ctx: &WriteContext,
+        task: NewTask,
+        respond: Respond<'_, Task>,
+    ) -> StoreResult<Written<Task>> {
+        self.write(ctx, respond, |tx| {
+            let project = tx
+                .st
+                .projects
+                .get_mut(&task.project)
+                .ok_or_else(|| StoreError::NotFound(Missing::Project(task.project.clone())))?;
+            let number = project.next_number;
+            project.next_number = number.next().ok_or(Internal::Exhausted("task numbers"))?;
+            let id = TaskId {
+                project: task.project.clone(),
+                number,
+            };
+            let snapshot = json!({
+                "status": Status::Open,
+                "title": task.title,
+                "kind": task.kind,
+                "priority": task.priority,
+                "labels": task.labels,
+            });
+            tx.insert_new(Task::new(TaskParts {
+                id: id.clone(),
+                title: task.title,
+                body: task.body,
+                kind: task.kind,
+                priority: task.priority,
+                state: TaskState::Open,
+                labels: task.labels,
+                acceptance: task.acceptance,
+                files: task.files,
+                last_claim: None,
+                claim_epoch: ClaimEpoch::NEVER,
+                defer_until: None,
+                rev: Revision::FIRST,
+                created_at: tx.now,
+                updated_at: tx.now,
+            })?);
+            tx.event(&id, EventVerb::Created, None, Some(snapshot))?;
+            for to in task.blocks {
+                tx.add_link(Link::new(LinkKind::Blocks, id.clone(), to)?)?;
+            }
+            if let Some(parent) = task.parent {
+                tx.add_link(Link::new(LinkKind::ParentOf, parent, id.clone())?)?;
+            }
+            Ok(tx.task(&id)?.clone())
+        })
+    }
+
+    async fn edit_task(
+        &self,
+        ctx: &WriteContext,
+        id: &TaskId,
+        patch: TaskPatch,
+        guard: EditGuard,
+        respond: Respond<'_, Task>,
+    ) -> StoreResult<Written<Task>> {
+        self.write(ctx, respond, |tx| {
+            let old = tx.task(id)?.clone();
+            transition(old.status(), Action::Edit)?;
+            if !matches!(guard, EditGuard::Force)
+                && let Some(c) = old.claim()
+                && c.agent != ctx.agent
+            {
+                return Err(StoreError::AlreadyClaimed {
+                    holder: c.agent.clone(),
+                });
+            }
+            let mut before = Map::new();
+            let mut after = Map::new();
+            let mut parts = old.clone().into_parts();
+            if let Some(title) = patch.title {
+                before.insert("title".into(), json!(parts.title));
+                after.insert("title".into(), json!(title));
+                parts.title = title;
+            }
+            if let Some(body) = patch.body {
+                before.insert("body".into(), json!(parts.body));
+                after.insert("body".into(), json!(body));
+                parts.body = body;
+            }
+            if let Some(priority) = patch.priority {
+                before.insert("priority".into(), json!(parts.priority));
+                after.insert("priority".into(), json!(priority));
+                parts.priority = priority;
+            }
+            if !patch.add_labels.is_empty() || !patch.remove_labels.is_empty() {
+                before.insert("labels".into(), json!(parts.labels));
+                parts.labels.extend(patch.add_labels);
+                for gone in &patch.remove_labels {
+                    parts.labels.remove(gone);
+                }
+                after.insert("labels".into(), json!(parts.labels));
+            }
+            if let Some(acceptance) = patch.acceptance {
+                before.insert("acceptance".into(), json!(parts.acceptance));
+                after.insert("acceptance".into(), json!(acceptance));
+                parts.acceptance = acceptance;
+            }
+            if let Some(files) = patch.files {
+                before.insert("files".into(), json!(parts.files));
+                after.insert("files".into(), json!(files));
+                parts.files = files;
+            }
+            tx.modify(id, |p| {
+                p.title = parts.title;
+                p.body = parts.body;
+                p.priority = parts.priority;
+                p.labels = parts.labels;
+                p.acceptance = parts.acceptance;
+                p.files = parts.files;
+            })?;
+            tx.event(
+                id,
+                EventVerb::Edited,
+                Some(Value::Object(before)),
+                Some(Value::Object(after)),
+            )?;
+            Ok(tx.task(id)?.clone())
+        })
+    }
+
+    async fn link(
+        &self,
+        ctx: &WriteContext,
+        link: Link,
+        respond: Respond<'_, Link>,
+    ) -> StoreResult<Written<Link>> {
+        self.write(ctx, respond, |tx| {
+            tx.add_link(link.clone())?;
+            Ok(link)
+        })
+    }
+
+    async fn unlink(
+        &self,
+        ctx: &WriteContext,
+        link: Link,
+        respond: Respond<'_, ()>,
+    ) -> StoreResult<Written<()>> {
+        self.write(ctx, respond, |tx| {
+            tx.task(link.from())?;
+            tx.task(link.to())?;
+            let Some(at) = tx.st.links.iter().position(|l| *l == link) else {
+                return Err(StoreError::NotFound(Missing::Link(link)));
+            };
+            if link.kind() == LinkKind::Duplicates
+                && tx.task(link.from())?.state().closure().map(|c| c.outcome)
+                    == Some(Outcome::Duplicate)
+            {
+                return Err(StoreError::DuplicateEdgeKept);
+            }
+            tx.bump_graph()?;
+            tx.touch(link.from())?;
+            tx.touch(link.to())?;
+            tx.st.links.remove(at);
+            tx.event(
+                link.from(),
+                EventVerb::Unlinked,
+                Some(link_json(&link)),
+                None,
+            )
+        })
+    }
+
+    async fn claim(
+        &self,
+        ctx: &WriteContext,
+        request: ClaimRequest,
+        respond: Respond<'_, ClaimGranted>,
+    ) -> StoreResult<Written<ClaimGranted>> {
+        self.write(ctx, respond, |tx| match request.target {
+            ClaimTarget::Task(id) => claim_one(tx, &id, request.lease),
+            ClaimTarget::NextReady(query) => {
+                // One atomic step, so no candidate is lost to a race: the first that can
+                // be claimed is claimed.
+                let candidates: Vec<TaskId> = tx
+                    .st
+                    .ready(&query, tx.now)
+                    .iter()
+                    .map(|t| t.id.clone())
+                    .collect();
+                match candidates.first() {
+                    Some(id) => claim_one(tx, id, request.lease),
+                    None => Err(StoreError::NotFound(Missing::ReadyTask)),
+                }
+            }
+        })
+    }
+
+    async fn renew(
+        &self,
+        ctx: &WriteContext,
+        task: &TaskId,
+        token: &ClaimToken,
+        lease: SignedDuration,
+        respond: Respond<'_, Renewed>,
+    ) -> StoreResult<Written<Renewed>> {
+        self.write(ctx, respond, |tx| {
+            let old = tx.task(task)?.clone();
+            let readiness = tx.st.readiness(&old, tx.now);
+            let policy = LeasePolicy {
+                lease,
+                ..LeasePolicy::default()
+            };
+            match decide_renewal(token, &old, readiness, tx.now, &policy) {
+                RenewDecision::Extend { until } => {
+                    let Some(claim) = old.claim().cloned() else {
+                        return Err(StoreError::LeaseLost(LeaseLost::UnknownToken));
+                    };
+                    tx.modify(task, |p| {
+                        p.state = TaskState::InProgress(Claim {
+                            lease_until: until,
+                            ..claim
+                        });
+                    })?;
+                    Ok(Renewed {
+                        lease_until: until,
+                        mode: RenewMode::Extended,
+                    })
+                }
+                RenewDecision::Revive { until, last_claim } => {
+                    let Some(last) = old.last_claim().cloned() else {
+                        return Err(StoreError::LeaseLost(LeaseLost::UnknownToken));
+                    };
+                    let claim = Claim {
+                        agent: last.agent,
+                        token: last.token,
+                        epoch: last.epoch,
+                        claimed_at: tx.now,
+                        lease_until: until,
+                    };
+                    tx.modify(task, |p| {
+                        p.state = TaskState::InProgress(claim);
+                        p.last_claim = last_claim;
+                    })?;
+                    let new = tx.task(task)?.clone();
+                    tx.event(
+                        task,
+                        EventVerb::Revived,
+                        Some(state_json(&old)),
+                        Some(state_json(&new)),
+                    )?;
+                    Ok(Renewed {
+                        lease_until: until,
+                        mode: RenewMode::Revived,
+                    })
+                }
+                RenewDecision::Lost(why) => Err(StoreError::LeaseLost(why)),
+            }
+        })
+    }
+
+    async fn release(
+        &self,
+        ctx: &WriteContext,
+        task: &TaskId,
+        token: &ClaimToken,
+        note: Option<String>,
+        respond: Respond<'_, Task>,
+    ) -> StoreResult<Written<Task>> {
+        self.write(ctx, respond, |tx| {
+            holder_action(
+                tx,
+                task,
+                &HolderOp::Release,
+                &Credential::Token(token.clone()),
+            )?;
+            if let Some(body) = note {
+                add_note(tx, task, NoteKind::Progress, body)?;
+            }
+            Ok(tx.task(task)?.clone())
+        })
+    }
+
+    async fn close(
+        &self,
+        ctx: &WriteContext,
+        request: CloseRequest,
+        respond: Respond<'_, Task>,
+    ) -> StoreResult<Written<Task>> {
+        self.write(ctx, respond, |tx| {
+            holder_action(
+                tx,
+                &request.task,
+                &HolderOp::Close {
+                    outcome: request.outcome,
+                    report: request.report.clone(),
+                },
+                &request.credential,
+            )?;
+            // The report is kept as a `report` note too, so it outlives a reopen, which
+            // clears it from the task (docs/lifecycle.md, "Reopening").
+            if let Some(report) = request.report {
+                add_note(tx, &request.task, NoteKind::Report, report)?;
+            }
+            Ok(tx.task(&request.task)?.clone())
+        })
+    }
+
+    async fn block(
+        &self,
+        ctx: &WriteContext,
+        request: BlockRequest,
+        respond: Respond<'_, Task>,
+    ) -> StoreResult<Written<Task>> {
+        self.write(ctx, respond, |tx| {
+            holder_action(
+                tx,
+                &request.task,
+                &HolderOp::Block {
+                    on: request.on,
+                    reason: request.reason,
+                },
+                &request.credential,
+            )
+        })
+    }
+
+    async fn unblock(
+        &self,
+        ctx: &WriteContext,
+        task: &TaskId,
+        respond: Respond<'_, Task>,
+    ) -> StoreResult<Written<Task>> {
+        self.write(ctx, respond, |tx| {
+            let old = tx.task(task)?.clone();
+            let to = transition(old.status(), Action::Unblock)?;
+            settle(
+                tx,
+                task,
+                &old,
+                open_state(to)?,
+                old.last_claim().cloned(),
+                EventVerb::Unblocked,
+            )?;
+            Ok(tx.task(task)?.clone())
+        })
+    }
+
+    async fn reopen(
+        &self,
+        ctx: &WriteContext,
+        task: &TaskId,
+        why: String,
+        respond: Respond<'_, Task>,
+    ) -> StoreResult<Written<Task>> {
+        self.write(ctx, respond, |tx| {
+            let old = tx.task(task)?.clone();
+            let to = transition(old.status(), Action::Reopen)?;
+            settle(
+                tx,
+                task,
+                &old,
+                open_state(to)?,
+                old.last_claim().cloned(),
+                EventVerb::Reopened,
+            )?;
+            add_note(tx, task, NoteKind::Progress, why)?;
+            tx.touch_dependants(task)?;
+            tx.touch_children(task)?;
+            Ok(tx.task(task)?.clone())
+        })
+    }
+
+    async fn defer(
+        &self,
+        ctx: &WriteContext,
+        task: &TaskId,
+        until: Option<Timestamp>,
+        respond: Respond<'_, Task>,
+    ) -> StoreResult<Written<Task>> {
+        self.write(ctx, respond, |tx| {
+            let old = tx.task(task)?.clone();
+            transition(old.status(), Action::Defer)?;
+            tx.modify(task, |p| p.defer_until = until)?;
+            tx.event(
+                task,
+                EventVerb::Deferred,
+                Some(json!({"defer_until": old.defer_until})),
+                Some(json!({"defer_until": until})),
+            )?;
+            tx.touch_children(task)?;
+            Ok(tx.task(task)?.clone())
+        })
+    }
+
+    async fn add_note(
+        &self,
+        ctx: &WriteContext,
+        task: &TaskId,
+        kind: NoteKind,
+        body: String,
+        respond: Respond<'_, Note>,
+    ) -> StoreResult<Written<Note>> {
+        self.write(ctx, respond, |tx| {
+            tx.task(task)?;
+            add_note(tx, task, kind, body)
+        })
+    }
+
+    async fn expire_leases(&self, now: Timestamp) -> StoreResult<Vec<ExpiredLease>> {
+        // One transaction per task, as the trait says: each reads the task again.
+        let held: Vec<TaskId> = self
+            .lock()
+            .tasks
+            .values()
+            .filter(|t| t.claim().is_some())
+            .map(|t| t.id.clone())
+            .collect();
+        let mut ended = Vec::new();
+        for id in held {
+            let one = self.system(now, SystemActor::Reaper, |tx| {
+                let decision = decide_expiry(tx.task(&id)?, now);
+                tx.expire(&id, decision)
+            })?;
+            ended.extend(one);
+        }
+        Ok(ended)
+    }
+
+    async fn expire_all(&self, now: Timestamp) -> StoreResult<Vec<ExpiredLease>> {
+        self.system(now, SystemActor::Admin, |tx| {
+            let held: Vec<TaskId> = tx
+                .st
+                .tasks
+                .values()
+                .filter(|t| t.status() == Status::InProgress)
+                .map(|t| t.id.clone())
+                .collect();
+            let mut ended = Vec::new();
+            for id in held {
+                let decision = decide_expire_all(tx.task(&id)?);
+                ended.extend(tx.expire(&id, decision)?);
+            }
+            Ok(ended)
+        })
+    }
+
+    async fn changes_since(
+        &self,
+        since: Versionstamp,
+        limit: NonZeroU32,
+    ) -> StoreResult<Vec<ChangeSet>> {
+        Ok(self
+            .lock()
+            .feed
+            .iter()
+            .filter(|c| c.versionstamp >= since)
+            .take(count(limit.get().min(MAX_CHANGES))?)
+            .cloned()
+            .collect())
+    }
+
+    async fn deferrals_ended(
+        &self,
+        after: Timestamp,
+        until: Timestamp,
+    ) -> StoreResult<Vec<TaskId>> {
+        let st = self.lock();
+        let ended = |t: Option<Timestamp>| t.is_some_and(|t| t > after && t <= until);
+        Ok(st
+            .tasks
+            .values()
+            .filter(|t| t.status() == Status::Open)
+            .filter(|t| ended(t.defer_until) || ended(st.parent_defer_until(&t.id)))
+            .map(|t| t.id.clone())
+            .collect())
+    }
+
+    async fn status(&self) -> StoreResult<DatabaseStatus> {
+        Ok(DatabaseStatus {
+            surrealdb_version: "memstore".into(),
+            schema_version: SchemaVersion(1),
+        })
+    }
+
+    async fn projects(&self) -> StoreResult<Vec<Project>> {
+        Ok(self.lock().projects.values().cloned().collect())
+    }
+
+    async fn project(&self, key: &ProjectKey) -> StoreResult<Project> {
+        self.lock()
+            .projects
+            .get(key)
+            .cloned()
+            .ok_or_else(|| StoreError::NotFound(Missing::Project(key.clone())))
+    }
+
+    async fn project_for_repo(&self, repo: &RepoMatch) -> StoreResult<Project> {
+        self.lock()
+            .projects
+            .values()
+            .find(|p| p.repos.contains(repo))
+            .cloned()
+            .ok_or(StoreError::NotFound(Missing::RepoProject))
+    }
+
+    async fn create_project(
+        &self,
+        ctx: &WriteContext,
+        key: ProjectKey,
+        name: String,
+        respond: Respond<'_, Project>,
+    ) -> StoreResult<Written<Project>> {
+        self.write(ctx, respond, |tx| {
+            if tx.st.projects.contains_key(&key) {
+                return Err(StoreError::ProjectExists(key));
+            }
+            let project = Project {
+                key: key.clone(),
+                name,
+                repos: Vec::new(),
+                next_number: muster_core::TaskNumber::FIRST,
+                created_at: tx.now,
+            };
+            tx.st.projects.insert(key, project.clone());
+            Ok(project)
+        })
+    }
+
+    async fn map_repo(
+        &self,
+        ctx: &WriteContext,
+        key: &ProjectKey,
+        repo: RepoMatch,
+        respond: Respond<'_, Project>,
+    ) -> StoreResult<Written<Project>> {
+        self.write(ctx, respond, |tx| {
+            let project = tx
+                .st
+                .projects
+                .get_mut(key)
+                .ok_or_else(|| StoreError::NotFound(Missing::Project(key.clone())))?;
+            if !project.repos.contains(&repo) {
+                project.repos.push(repo);
+            }
+            Ok(project.clone())
+        })
+    }
+
+    async fn subscribe(
+        &self,
+        ctx: &WriteContext,
+        subscription: Subscription,
+        respond: Respond<'_, Subscription>,
+    ) -> StoreResult<Written<Subscription>> {
+        self.write(ctx, respond, |tx| {
+            if let Some(project) = &subscription.project
+                && !tx.st.projects.contains_key(project)
+            {
+                return Err(StoreError::NotFound(Missing::Project(project.clone())));
+            }
+            tx.st.subscriptions.insert(
+                (subscription.address.clone(), subscription.project.clone()),
+                subscription.clone(),
+            );
+            Ok(subscription)
+        })
+    }
+
+    async fn unsubscribe(
+        &self,
+        ctx: &WriteContext,
+        address: &AgentId,
+        project: Option<&ProjectKey>,
+        respond: Respond<'_, ()>,
+    ) -> StoreResult<Written<()>> {
+        self.write(ctx, respond, |tx| {
+            tx.st
+                .subscriptions
+                .remove(&(address.clone(), project.cloned()));
+            Ok(())
+        })
+    }
+
+    async fn subscriptions(&self, now: Timestamp) -> StoreResult<Vec<Subscription>> {
+        Ok(self
+            .lock()
+            .subscriptions
+            .values()
+            .filter(|s| s.expires_at.is_none_or(|e| e > now))
+            .cloned()
+            .collect())
+    }
+
+    async fn purge_requests(&self, before: Timestamp) -> StoreResult<u64> {
+        let mut st = self.lock();
+        let kept = st.requests.len();
+        st.requests.retain(|_, r| r.created_at >= before);
+        u64::try_from(kept - st.requests.len()).map_err(|_| Internal::Exhausted("a count").into())
+    }
+
+    async fn retire_agents(&self, before: Timestamp) -> StoreResult<Vec<AgentId>> {
+        let now = self.clock.now();
+        let mut st = self.lock();
+        let mut retired = Vec::new();
+        for (id, agent) in &mut st.agents {
+            if agent.retired_at.is_none() && agent.last_seen < before {
+                agent.retired_at = Some(now);
+                retired.push(id.clone());
+            }
+        }
+        Ok(retired)
+    }
+
+    async fn touch_agent(&self, report: AgentReport<'_>, now: Timestamp) -> StoreResult<()> {
+        let mut st = self.lock();
+        match st.agents.get_mut(report.agent) {
+            None => {
+                st.agents.insert(
+                    report.agent.clone(),
+                    Agent {
+                        id: report.agent.clone(),
+                        kind: report.kind,
+                        model: report.model.map(str::to_owned),
+                        rex_agent_run: report.run.map(str::to_owned),
+                        first_seen: now,
+                        last_seen: now,
+                        retired_at: None,
+                    },
+                );
+            }
+            Some(agent) if now.duration_since(agent.last_seen) >= Agent::LAST_SEEN_EVERY => {
+                agent.last_seen = now;
+                agent.kind = report.kind;
+                agent.model = report.model.map(str::to_owned);
+                agent.rex_agent_run = report.run.map(str::to_owned);
+                agent.retired_at = None;
+            }
+            Some(_) => {}
+        }
+        Ok(())
+    }
+}
+
+/// Attaches a note by the transaction's actor, with its `note_added` event.
+fn add_note(tx: &mut Tx<'_>, task: &TaskId, kind: NoteKind, body: String) -> StoreResult<Note> {
+    let Actor::Agent(author) = tx.actor.clone() else {
+        return Err(StoreError::Invariant(
+            muster_core::InvariantViolation::StatusAndClaim,
+        ));
+    };
+    let note = Note {
+        task: task.clone(),
+        author,
+        kind,
+        body,
+        created_at: tx.now,
+    };
+    tx.st.notes.push(note.clone());
+    tx.event(
+        task,
+        EventVerb::NoteAdded,
+        None,
+        Some(json!({"kind": kind, "author": note.author})),
+    )?;
+    Ok(note)
+}
