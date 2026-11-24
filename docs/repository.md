@@ -1,0 +1,36 @@
+# Repository layout and implementation stack
+
+One Rust workspace in a new private repository, `~/Github/muster`. Its build output goes to the P7 through the existing build-dir setup. The rule that keeps upkeep cheap: only `muster-store` depends on the `surrealdb` crate.
+
+```text
+muster/
+├─ crates/
+│  ├─ muster-core/      domain: types, lifecycle, readiness, brief template; no I/O
+│  ├─ muster-store/     the Store trait and its SurrealDB implementation; migrations
+│  ├─ muster-api/       request and response types shared by server and CLI
+│  ├─ musterd/          HTTP server, reaper, notifier, backup jobs, Tailscale check
+│  ├─ muster/           the CLI
+│  └─ muster-testkit/   starts SurrealDB, the fault proxy and fake workers for tests
+├─ schema/migrations/   0001_init.surql, ...
+├─ deploy/              systemd units, launchd plist, config examples
+├─ docs/                the design, ADRs (decisions/), development/ (house style, audits)
+└─ xtask/               build, deploy, release
+```
+
+| Crate | Depends on | Key libraries |
+| --- | --- | --- |
+| `muster-core` | nothing in the workspace | `serde`, `thiserror`, `jiff` (time) |
+| `muster-store` | `muster-core` | `surrealdb` (exact version), `tokio` |
+| `muster-api` | `muster-core` | `serde`, `serde_json`, `utoipa` 6 (writes `openapi.yaml`, OpenAPI 3.2) |
+| `musterd` | `core`, `store`, `api` | `tokio`, `axum`, `tower`, `tracing` with JSON logs, `metrics` and its Prometheus exporter |
+| `muster` (CLI) | `core`, `api` | `clap`, `ureq` (blocking HTTP, no async runtime, so it starts in under 20 ms: N9) |
+| `muster-testkit` | all | `proptest`, `insta` for snapshots, a small TCP fault proxy |
+
+## Choices behind the layout
+
+- **`muster-core` holds every rule.** The state machine, readiness and lease logic are pure functions, tested without a database. `musterd` asks the store for data, asks the core what is allowed, and writes the result in one transaction.
+- **The `Store` trait is narrow**, with methods such as `claim`, `ready` and `link`, not general queries. Swapping or upgrading the engine means reimplementing one trait, and the same test suite checks the result.
+- **The CLI never links SurrealDB.** It speaks only `muster-api` over HTTP, which keeps it small and fast, and unaffected by SurrealDB's protocol changes.
+- **`rex-agent` stays Python** and calls the `muster` CLI with `--json`, as it calls `rex` today.
+- **Toolchain.** Rust 2024 edition, with a stable toolchain (1.99.1) pinned in `rust-toolchain.toml`, and the lints of the [house style](development/rust-style.md), and `cargo deny` checking licenses and advisories in CI. SurrealDB's BSL is recorded there as an accepted exception.
+- **The docs** were split from the original design document into `docs/` when the repository was created, and are kept there alongside the code.

@@ -1,0 +1,53 @@
+# Audit procedure
+
+Every change of substance is audited by an agent that didn't write it, before it merges. Audits run as `rex-agent` workers, usually the `deep` role (Opus, high effort), each in its own worktree. The procedure is adapted from the crate audits in `uwb-positioning` (2026-10-26 onward), which caught real bugs that the author's own checks had passed.
+
+## Code audits
+
+The brief names the scope (`git diff main...<branch>`), the working copy, the docs that specify the change, and the author's report. The auditor:
+
+1. **Trusts nothing it hasn't checked.** Not the README, comments, test names, the author's report or earlier audits. It derives what the code should do from the docs in `docs/` and the ADRs, then compares.
+2. **Reruns every check** and records the results: the four commands in [Rust house style](rust-style.md#checks), plus the concurrency suite for anything touching claims, leases or links ([Testing](../testing.md)).
+3. **Reads every changed line** for:
+    - correctness against the docs: the lifecycle table, the claim steps, the write-skew rules, renewal after expiry, the exit codes;
+    - time: whose clock, boundary instants (`lease_until == now`), durations vs instants;
+    - transactions: does every rule's write touch the record that makes conflicting transactions conflict ([Concurrency](../concurrency.md))?
+    - panics: indexing, `unwrap`, `expect` on input, overflow;
+    - API soundness: invalid input rejected with a typed error, never silent garbage;
+    - the [house style](rust-style.md), rule by rule.
+4. **Checks the tests.** Do they test what their names say? Are the bounds tight enough to catch a real bug? Does a race test prove that the race happened (rule 17)?
+5. **Writes new tests** for what is uncovered: edge cases, adversarial inputs, and a property test with a fixed seed where a rule holds for all inputs.
+6. **Mutation-tests by hand.** Break a key line (flip a comparison, drop an epoch bump, skip a `rev` write), confirm a test fails, restore.
+7. **Fixes clear-cut bugs** on its own branch, each with a test that fails before and passes after. Judgment calls (design, API shape, tuning) are listed for the user, not changed.
+8. **Commits by concern** ([house style rule 20](rust-style.md#commits)): `fix(<crate>): ...`, `test(<crate>): ...`. It doesn't merge, push or touch other crates' code beyond its scope.
+
+## Doc audits
+
+For changes to `docs/` alone, or before a phase starts. The auditor checks:
+
+- **Consistency across documents.** The same rule stated the same way everywhere: statuses, transitions, exit codes, paths, ports, users, counts, which machine runs what.
+- **Docs against the ADRs.** A decision record and the docs that follow from it agree; a doc that contradicts an accepted ADR is a finding against the doc, unless the ADR is wrong.
+- **Docs against the code.** Type and variant names, commands and flags in the docs exist in the code with the same meaning.
+- **External claims.** SurrealDB, systemd, Tailscale, launchd, OpenAPI or crate behaviour is checked against primary sources (release notes, source code at the pinned tag, official docs). Each claim is reported as verified, contradicted or unverifiable.
+- **Gaps** a builder would have to guess at.
+
+Doc auditors don't edit the docs; they report. The orchestrator applies the findings.
+
+## Rules for every audit
+
+- Read-only unless the brief says to fix on a branch. Never touch the live database on the PC.
+- Don't rename the Rex session, don't spawn agents, never `pkill` or `killall`.
+- No AI attribution in commits.
+
+## Report
+
+The final message, under about 900 words:
+
+- a findings table: `file:line`, severity (**must-fix**, **should-fix** or **note**), what is wrong and why, and fixed or left;
+- the checks before and after;
+- the new tests and what they caught;
+- the judgment calls for the user;
+- which claims in the docs hold, and which external claims were verified;
+- the branch and commit hashes, if any.
+
+A fix round gets a short re-audit: rerun each finding's reproduction against the fixed branch and say for each whether it is fixed, partly fixed or not fixed.

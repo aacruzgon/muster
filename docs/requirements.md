@@ -1,0 +1,37 @@
+# Requirements
+
+The hard requirement is atomic claims across both machines; every other requirement can bend before that one does. Each requirement has an id, so later sections and tests can name it.
+
+## Functional
+
+| Id | Requirement |
+| --- | --- |
+| F1 | Projects group tasks. A repo maps to a project by its `origin` remote or path, a mapping held by the server (`muster project map`) so both machines share it, and cached by the CLI for 60 seconds. Nothing is committed into the repo. |
+| F2 | A task has a title, a body (the brief), a kind (task, bug, epic, chore, question), a priority from 0 (urgent) to 4, labels, acceptance criteria and optional file hints. |
+| F3 | Tasks link to each other: blocks, parent of (epics and subtasks), relates to, duplicates. |
+| F4 | `ready` lists the open tasks whose blockers are all closed and that aren't deferred, themselves or through their parent,, by priority, then age. |
+| F5 | A claim is atomic. Of any number of agents claiming one task at once, exactly one wins, and the others get a clear "already claimed" error. |
+| F6 | A claim is a lease. It expires unless renewed, and expiry returns the task to ready. |
+| F7 | Closing a task records its outcome and the worker's report, and unblocks whatever waited on it. |
+| F8 | A task can be set to blocked with a reason: waiting on a person, on another task, or on something outside. |
+| F9 | Notes attach to a task: progress, findings, questions. |
+| F10 | Every change is an event: who, when, what changed, from which machine. |
+| F11 | Full-text search over titles, bodies and notes. |
+| F12 | Every command has `--json` output with a stable shape and documented exit codes. |
+| F13 | Import from and export to JSONL, including from a Beads `issues.jsonl`. |
+| F14 | The orchestrator is told when a task becomes ready, blocked or closed, through `rex-agent tell`. |
+| F15 | `rex-agent spawn --task ID` claims the task, builds the brief from it, and ties the claim to the worker. |
+
+## Non-functional
+
+| Id | Requirement | Target |
+| --- | --- | --- |
+| N1 | Correct claims across machines | Zero double claims under the concurrency tests in [Testing](testing.md) |
+| N2 | Read latency, `ready` and `show` | Under 50 ms at p95 from either machine at home; under 250 ms over Tailscale away from home |
+| N3 | Write latency, claim and close | Under 100 ms at p95 at home |
+| N4 | Scale | 50 projects, 10,000 tasks per project, 20 agents at once, 5 writes per second at peak |
+| N5 | Durability | A committed write survives a power loss on the PC |
+| N6 | Recovery point | At most 1 hour of loss from a bad write or bug (hourly exports on the PC); if the PC's disk dies, everything since the last copy to the P7: normally under 25 hours, longer while the Mac is away from the P7 (`muster doctor` warns at 26 hours) |
+| N7 | Availability | Whatever the PC's is. No second server; when it is unreachable, commands fail within 3 s with a clear error |
+| N8 | Upkeep | A SurrealDB upgrade touches one storage crate and the schema file, nothing else |
+| N9 | Footprint | Server under 1 GB of RAM at the scale in N4; CLI starts in under 20 ms |
