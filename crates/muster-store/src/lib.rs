@@ -448,6 +448,10 @@ impl From<HolderRefusal> for StoreError {
 ///   the `CREATE` go in one query, issuing the value before the increment.
 /// - **Order is asked for:** every read that needs id order says `ORDER BY id`; a
 ///   range scan's order is not relied on.
+/// - **Every event has its place:** a commit that records an event about a task
+///   writes that task and bumps its `rev`, and stores the new revision in the event
+///   as `task_rev`, with `task_seq` counting the commit's events about that task
+///   from 0 ([`muster_core::HistoryPosition`]).
 ///
 /// Implementations write these methods as `async fn` (docs/development/rust-style.md,
 /// rule 15).
@@ -482,7 +486,9 @@ pub trait Store: Send + Sync {
     ) -> impl Future<Output = StoreResult<Vec<Link>>> + Send;
     /// A task's notes, oldest first.
     fn notes(&self, id: &TaskId) -> impl Future<Output = StoreResult<Vec<Note>>> + Send;
-    /// A task's events, in commit order.
+    /// A task's events, in commit order: by the task's revision after each commit,
+    /// then by their place in the commit (`ORDER BY task_rev, task_seq`, through the
+    /// `event_task` index; [`muster_core::HistoryPosition`]).
     fn events(&self, id: &TaskId) -> impl Future<Output = StoreResult<Vec<HistoryEntry>>> + Send;
 
     /// Creates a task, numbering it from its project. Its `blocks` and `parent` edges
@@ -595,7 +601,9 @@ pub trait Store: Send + Sync {
         until: Option<Timestamp>,
         respond: Respond<'_, Task>,
     ) -> impl Future<Output = StoreResult<Written<Task>>> + Send;
-    /// Attaches a note.
+    /// Attaches a note, bumping the task's `rev`, as every write that records an
+    /// event about a task does, so the `note_added` event has its own place in the
+    /// task's history.
     fn add_note(
         &self,
         ctx: &WriteContext,

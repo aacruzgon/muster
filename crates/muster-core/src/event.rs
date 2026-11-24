@@ -1,10 +1,12 @@
-//! The append-only history (docs/data-model.md). Commit order comes from the change
-//! feed, not from these records (ADR 0004).
+//! The append-only history (docs/data-model.md). Commit order across tasks comes
+//! from the change feed (ADR 0004); within one task, from the task's revision, which
+//! each event records ([`HistoryPosition`]).
 
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{AgentId, EventId, TaskId};
+use crate::task::Revision;
 
 /// What happened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -71,8 +73,8 @@ pub enum Actor {
 pub struct HistoryEntry {
     /// The event's record id.
     pub id: EventId,
-    /// The task it concerns, if any.
-    pub task: Option<TaskId>,
+    /// The task it concerns, if any, and where it falls in that task's history.
+    pub task: Option<EventTask>,
     /// Who made it.
     pub actor: Actor,
     /// What happened.
@@ -83,4 +85,55 @@ pub struct HistoryEntry {
     pub after: Option<serde_json::Value>,
     /// `musterd`'s time of the change.
     pub at: Timestamp,
+}
+
+/// The task an event concerns, and the event's place in that task's history.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct EventTask {
+    /// The task.
+    pub id: TaskId,
+    /// Where the event falls among the task's events.
+    pub position: HistoryPosition,
+}
+
+/// Where an event falls in its task's history, which is how `Store::events` orders a
+/// task's events (`ORDER BY task_rev, task_seq`). Events carry no versionstamp,
+/// which SurrealDB gives a commit only as it commits, and two events of one commit
+/// share their time, so neither can order them.
+///
+/// Every commit that records an event about a task also writes that task and bumps
+/// its `rev`, so the revision orders the task's commits: two commits that write one
+/// task conflict, and the second reads the first's revision. Within one commit,
+/// `seq` orders the events it records about the task, such as a reopen and the note
+/// its reason becomes. Ordered by revision, then by `seq`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct HistoryPosition {
+    /// The task's `rev` after the commit that recorded the event.
+    pub task_rev: Revision,
+    /// The event's place among those its commit recorded about the task, from 0.
+    pub seq: u16,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(rev: Revision, seq: u16) -> HistoryPosition {
+        HistoryPosition { task_rev: rev, seq }
+    }
+
+    #[test]
+    fn a_tasks_events_order_by_revision_then_place_in_the_commit() {
+        let r1 = Revision::FIRST;
+        let r2 = r1.next().unwrap();
+        let r3 = r2.next().unwrap();
+        // A create (rev 1); a reopen and the note its reason becomes, in one commit
+        // (rev 2); a release (rev 3). The reopen's events share their time.
+        let commit_order = [at(r1, 0), at(r2, 0), at(r2, 1), at(r3, 0)];
+        let mut read = [at(r3, 0), at(r2, 1), at(r1, 0), at(r2, 0)];
+        read.sort();
+        assert_eq!(read, commit_order);
+        // A later commit's first event comes after an earlier commit's every event.
+        assert!(at(r2, u16::MAX) < at(r3, 0));
+    }
 }
