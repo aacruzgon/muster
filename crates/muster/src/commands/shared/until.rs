@@ -21,12 +21,52 @@ pub fn parse(text: &str) -> Result<Timestamp, CommandError> {
         let date: Date = text.parse().ok().filter(|d: &Date| d.to_string() == text)?;
         TimeZone::UTC.to_timestamp(date.at(0, 0, 0, 0)).ok()
     };
-    text.parse::<Timestamp>()
+    rfc_3339(text)
+        .and_then(|()| text.parse::<Timestamp>())
         .or_else(|source| as_date().ok_or(source))
         .map_err(|source| CommandError::Until {
             value: text.to_owned(),
             source,
         })
+}
+
+/// Whether `text` has RFC 3339's shape, `YYYY-MM-DDTHH:MM:SS[.fff](Z|+HH:MM)`: `jiff`
+/// alone also reads `20261201T093000Z`, `2026-12-01 09:30Z`, `2026-12-01T09Z` and a
+/// `[zone]` after the offset, which the docs refuse. `jiff` then checks the ranges.
+fn rfc_3339(text: &str) -> Result<(), jiff::Error> {
+    let digits = |s: &[u8]| !s.is_empty() && s.iter().all(u8::is_ascii_digit);
+    let b = text.as_bytes();
+    let head = b.len() >= 19
+        && [
+            &b[0..4],
+            &b[5..7],
+            &b[8..10],
+            &b[11..13],
+            &b[14..16],
+            &b[17..19],
+        ]
+        .iter()
+        .all(|part| digits(part))
+        && (b[4], b[7], b[13], b[16]) == (b'-', b'-', b':', b':')
+        && matches!(b[10], b'T' | b't');
+    let mut rest = b.get(19..).unwrap_or_default();
+    if let Some(fraction) = rest.strip_prefix(b".") {
+        let n = fraction.iter().take_while(|c| c.is_ascii_digit()).count();
+        rest = if n == 0 { b"." } else { &fraction[n..] };
+    }
+    let offset = matches!(rest, b"Z" | b"z")
+        || (rest.len() == 6
+            && matches!(rest[0], b'+' | b'-')
+            && digits(&rest[1..3])
+            && rest[3] == b':'
+            && digits(&rest[4..6]));
+    if head && offset {
+        Ok(())
+    } else {
+        Err(jiff::Error::from_args(format_args!(
+            "`{text}` isn't YYYY-MM-DDTHH:MM:SS with Z or an offset"
+        )))
+    }
 }
 
 #[cfg(test)]
@@ -51,6 +91,10 @@ mod tests {
             parse("2026-12-01T09:30:00+02:00").unwrap(),
             ts("2026-12-01T07:30:00Z")
         );
+        assert_eq!(
+            parse("2026-12-01t09:30:00.5z").unwrap(),
+            ts("2026-12-01T09:30:00.5Z")
+        );
         // Midnight UTC is the same instant wherever the machine is: it is not read in
         // the local zone.
         assert_eq!(
@@ -74,6 +118,16 @@ mod tests {
             "12/01/2026",
             "2026-12-1",
             " 2026-12-01",
+            // What `jiff` reads and RFC 3339 doesn't (#39's audit).
+            "20261201T093000Z",
+            "2026-12-01 09:30:00Z",
+            "2026-12-01T09:30Z",
+            "2026-12-01T09Z",
+            "2026-12-01T09:30:00+0200",
+            "2026-12-01T09:30:00+02:00[Europe/Paris]",
+            "2026-12-01T09:30:00.Z",
+            "2026-12-01T09:30:00\u{e9}",
+            "2026-12-01T09:30:0\u{e9}",
         ] {
             let e = parse(bad).unwrap_err();
             assert!(
