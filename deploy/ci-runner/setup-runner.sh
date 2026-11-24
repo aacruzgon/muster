@@ -418,8 +418,10 @@ SANDBOX=(
   # Only the job's own processes are visible in /proc.
   "ProtectProc=invisible"
   # /srv holds another project, and part of it is world-readable. Muster's
-  # state, configuration and admin socket belong to the muster user.
-  "InaccessiblePaths=-/srv -/run/docker.sock -/run/rex -/var/lib/docker -/var/lib/muster -/etc/muster -/run/muster"
+  # system paths (MUSTER_PATHS below): SurrealDB's data and the database's root
+  # password. musterd's own state, configuration and admin socket are in the
+  # user's home and /run/user, which ProtectHome= already hides.
+  "InaccessiblePaths=-/srv -/run/docker.sock -/run/rex -/var/lib/docker -/var/lib/muster -/etc/muster"
   # A memory spike fails the job instead of pushing the user's work into swap.
   # The slice caps all runners together; this caps each one.
   "Slice=$SLICE"
@@ -430,6 +432,17 @@ SANDBOX=(
   "IOWeight=$RUNNER_IO_WEIGHT"
   "Nice=10"
 )
+# Muster's paths in InaccessiblePaths= above (docs/operations.md, docs/security.md).
+# They exist only once Muster is installed on the PC (docs/risks.md), and
+# InaccessiblePaths= skips a path that is missing when a runner starts: a runner
+# started before they were created sees them with their own permissions. The
+# unit names the ones that exist (step 9), so running this script again after
+# creating them restarts each runner onto them.
+MUSTER_PATHS=(/var/lib/muster /etc/muster)
+muster_paths_present=()
+for path in "${MUSTER_PATHS[@]}"; do
+  if [[ -e "$path" ]]; then muster_paths_present+=("$path"); fi
+done
 
 # Runs a command as a job would: same user, same settings, same namespace.
 # stderr (slirp4netns's messages and any error) goes to SANDBOX_LOG.
@@ -483,6 +496,7 @@ check_sandbox_blocked() {
 check_sandbox_blocked "$lan_ip" 22
 check_sandbox_blocked "$gateway" 80
 check_sandbox_blocked "$HOST_TAILNET_IP" 443
+check_sandbox_blocked "$HOST_TAILNET_IP" 7070  # musterd
 
 in_sandbox getent hosts github.com >/dev/null || die "a job cannot resolve github.com"
 in_sandbox curl -fsS -o /dev/null --max-time 15 https://github.com/ \
@@ -498,6 +512,16 @@ echo "not there for a job: the other homes, including the user's, and /root"
 # InaccessiblePaths= leaves the path in place with no permissions at all.
 if in_sandbox ls /srv >/dev/null; then die "a job can list /srv"; fi
 echo "unreadable for a job: /srv"
+# Mode 0 is the inaccessible node itself: the muster user's own permissions
+# would also refuse an ls, so that would not show that the setting holds.
+for path in "${MUSTER_PATHS[@]}"; do
+  if [[ -e "$path" ]]; then
+    [[ "$(in_sandbox stat -c %a "$path")" == 0 ]] || die "$path is not hidden from a job"
+    echo "unreadable for a job: $path"
+  else
+    echo "not created yet: $path; run this script again once it exists"
+  fi
+done
 docker_sockets=(/var/run/docker.sock)
 for user in dynamism-runner dynamism-ci dynamism-images gh-runner; do
   if id "$user" &>/dev/null; then docker_sockets+=("/run/user/$(id -u "$user")/docker.sock"); fi
@@ -530,13 +554,15 @@ fi
 #
 # The unit names the wrapper's checksum, so that a new ci-netns.sh changes the
 # unit and the runner is restarted onto it below. ci-netns.sh is read only
-# when the runner starts.
+# when the runner starts. It names Muster's paths that exist for the same
+# reason: InaccessiblePaths= applies only to paths there at the start.
 unit_file="/etc/systemd/system/$UNIT"
 new_unit="$(mktemp --tmpdir muster-ci-unit.XXXXXX)"
 {
   cat <<EOF
 # Written by muster deploy/ci-runner/setup-runner.sh
 # ci-netns.sh sha256 $(sha256sum < "$NETNS_PATH" | cut -d' ' -f1)
+# Muster paths present: ${muster_paths_present[*]:-none}
 [Unit]
 Description=GitHub Actions CI runner for $REPO ($RUNNER_NAME)
 Wants=network-online.target
