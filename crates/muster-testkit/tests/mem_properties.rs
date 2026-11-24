@@ -9,9 +9,9 @@ use std::num::NonZeroU32;
 
 use jiff::{SignedDuration, Timestamp};
 use muster_core::{
-    Actor, AgentId, BlockedOn, ClaimToken, Credential, EventVerb, HistoryEntry, Link, LinkKind,
-    Note, NoteKind, Outcome, Priority, ProjectKey, Status, SystemActor, Task, TaskId, TaskKind,
-    Title, Versionstamp,
+    Actor, AgentId, BlockedOn, ClaimEnd, ClaimToken, Credential, EventVerb, HistoryEntry, Link,
+    LinkKind, Note, NoteKind, Outcome, Priority, ProjectKey, Status, SystemActor, Task, TaskId,
+    TaskKind, Title, Versionstamp,
 };
 use muster_store::{
     BlockRequest, ChangeSet, ClaimGranted, ClaimRequest, ClaimTarget, CloseRequest, EditGuard,
@@ -306,6 +306,14 @@ fn check_task(before: &Snap, after: &Snap, id: &TaskId, task: &Task) {
         }
     }
     assert_eq!(holder, task.claim().map(|c| c.agent.clone()), "{id}");
+    // The last claim is the one the events say ended last, ended as they say: a revive
+    // and a later release, close or block depend on it.
+    assert_eq!(
+        last_claim_by_events(events),
+        task.last_claim()
+            .map(|l| (l.agent.clone(), l.epoch.get(), l.ended)),
+        "{id}: last_claim disagrees with the history"
+    );
     assert_eq!(
         claims,
         task.claim_epoch().get(),
@@ -336,6 +344,37 @@ fn check_task(before: &Snap, after: &Snap, id: &TaskId, task: &Task) {
         );
         assert_eq!(usize::from(p.seq), i, "{id}: places count from 0");
     }
+}
+
+/// A task's `last_claim` (holder, epoch, how it ended) as its history tells it, from
+/// the claims the events' `before` show (docs/lifecycle.md, the paragraph after the
+/// table): an expiry (the reaper's, expire-all's or a takeover's) leaves the claim
+/// expired; a release, close or block leaves the claim it ends released, and one of a
+/// task nobody holds marks the last claim released; a revive empties it; a fresh claim
+/// and every other change leave it as it is.
+fn last_claim_by_events(events: &[HistoryEntry]) -> Option<(AgentId, u32, ClaimEnd)> {
+    let mut last: Option<(AgentId, u32, ClaimEnd)> = None;
+    for e in events {
+        let ended = e.before.as_ref().and_then(|b| b.get("claim")).map(|c| {
+            let agent = c["agent"].as_str().unwrap().parse().unwrap();
+            let epoch = u32::try_from(c["epoch"].as_u64().unwrap()).unwrap();
+            (agent, epoch)
+        });
+        match (e.verb, ended) {
+            (EventVerb::Expired, Some((agent, epoch))) => {
+                last = Some((agent, epoch, ClaimEnd::Expired));
+            }
+            (EventVerb::Released | EventVerb::Closed | EventVerb::Blocked, Some((a, n))) => {
+                last = Some((a, n, ClaimEnd::Released));
+            }
+            (EventVerb::Released | EventVerb::Closed | EventVerb::Blocked, None) => {
+                last = last.map(|(a, n, _)| (a, n, ClaimEnd::Released));
+            }
+            (EventVerb::Revived, _) => last = None,
+            _ => {}
+        }
+    }
+    last
 }
 
 /// The feed grows at its end, in stamp order, and holds every event once; notes and links
