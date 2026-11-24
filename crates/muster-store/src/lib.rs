@@ -688,18 +688,43 @@ mod tests {
 
     #[test]
     fn every_error_maps_to_its_documented_exit_code() {
-        assert_eq!(StoreError::Busy.exit_code(), ExitCode::Busy);
-        assert_eq!(StoreError::Cycle.exit_code(), ExitCode::BadInput);
-        assert_eq!(
-            StoreError::AlreadyClaimed {
-                holder: "mac:w1".parse().unwrap()
-            }
-            .exit_code(),
-            ExitCode::AlreadyClaimed
-        );
-        assert_eq!(
-            StoreError::LeaseLost(LeaseLost::ClaimedSince).exit_code(),
-            ExitCode::LeaseLost
-        );
+        use ExitCode::{AlreadyClaimed, BadInput, Busy, LeaseLost as Lost, NotFound, Unreachable};
+        let key: ProjectKey = "uwb".parse().unwrap();
+        // One of each variant, with the code docs/cli-and-api.md gives it.
+        let table = [
+            (StoreError::NotFound(Missing::ReadyTask), NotFound),
+            (StoreError::Rule(RuleViolation::DoneNeedsClaim), BadInput),
+            (
+                StoreError::AlreadyClaimed {
+                    holder: "mac:w1".parse().unwrap(),
+                },
+                AlreadyClaimed,
+            ),
+            (StoreError::LeaseLost(LeaseLost::Released), Lost),
+            (StoreError::NotReady(NotReady::Blocked), BadInput),
+            (StoreError::TokenRequired, BadInput),
+            (StoreError::ForceNotAllowed, BadInput),
+            (StoreError::TokenAndForce, BadInput),
+            (StoreError::DuplicateWithoutEdge, BadInput),
+            (StoreError::DuplicateEdgeKept, BadInput),
+            (StoreError::ProjectExists(key), BadInput),
+            (StoreError::LinkExists, BadInput),
+            (StoreError::Link(muster_core::LinkError::ToItself), BadInput),
+            (StoreError::Cycle, BadInput),
+            (StoreError::SecondParent, BadInput),
+            (StoreError::Busy, Busy),
+            (StoreError::KeyReused, BadInput),
+            (
+                StoreError::Invariant(InvariantViolation::StatusAndClaim),
+                BadInput,
+            ),
+            (
+                StoreError::Unavailable("connection refused".into()),
+                Unreachable,
+            ),
+        ];
+        for (err, want) in table {
+            assert_eq!(err.exit_code(), want, "{err}");
+        }
     }
 }
