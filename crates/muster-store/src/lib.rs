@@ -367,6 +367,9 @@ impl StoreError {
             Self::LeaseLost(_) => ExitCode::LeaseLost,
             Self::Busy => ExitCode::Busy,
             Self::Unavailable(_) => ExitCode::Unreachable,
+            // A record that breaks an invariant, found as it is read or as readiness is
+            // assessed: a bug in Muster (exit 9).
+            Self::Invariant(_) | Self::NotReady(NotReady::Inconsistent) => ExitCode::Internal,
             Self::Rule(_)
             | Self::NotReady(_)
             | Self::TokenRequired
@@ -380,7 +383,6 @@ impl StoreError {
             | Self::Cycle
             | Self::SecondParent
             | Self::KeyReused => ExitCode::BadInput,
-            Self::Invariant(_) => ExitCode::Internal,
         }
     }
 }
@@ -709,6 +711,8 @@ mod tests {
             ),
             (StoreError::LeaseLost(LeaseLost::Released), Lost),
             (StoreError::NotReady(NotReady::Blocked), BadInput),
+            // A record that breaks an invariant is a bug in Muster, not bad input.
+            (StoreError::NotReady(NotReady::Inconsistent), Internal),
             (StoreError::TokenRequired, BadInput),
             (StoreError::ForceNotAllowed, BadInput),
             (StoreError::TokenAndForce, BadInput),
