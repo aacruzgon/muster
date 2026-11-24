@@ -25,7 +25,7 @@ Both machines reach one `musterd` on the PC over Tailscale, and only `musterd` r
 | Tailscale is down on one machine | That machine's commands exit 6; the other is unaffected | As above, for that machine's workers |
 | `musterd` crashed | Exit 6 until systemd restarts it, within 5 s | Nothing is lost; every write either committed or never happened |
 | SurrealDB crashed | `musterd`'s `/readyz` fails and commands exit 6 | SurrealKV replays its log on restart; committed writes survive (N5) |
-| SurrealDB stops answering | Each transaction gives up after 2 s, and its command exits 6 ([Concurrency](concurrency.md#retries-and-timeouts)) | The transaction is cancelled, not committed; a commit whose answer was lost is found by the retry's idempotency key |
+| SurrealDB stops answering | Each transaction gives up after 2 s, and its command exits 6 ([Concurrency](concurrency.md#retries-and-timeouts)) | The transaction is cancelled; one whose commit was already sent may still have committed, so, as for any exit 6, the write may or may not have happened ([Concurrency](concurrency.md#retries-and-timeouts)) |
 | `musterd` is stopped for a deploy | Commands exit 6 until the new `musterd` is ready | Leases outlast the outage; nothing is lost ([Operations](operations.md#install-and-update)) |
 | The PC's disk failed | Exit 6 | Restore the last export onto a rebuilt PC, or onto the Mac ([Backup](backup-and-recovery.md)) |
 | A machine's Tailscale node key expired | That machine is off the tailnet until it logs in again; its commands exit 6 | As for Tailscale being down. Key expiry is disabled for both machines in the admin console, so this shouldn't happen ([Operations](operations.md#install-and-update)); `muster doctor` warns while a key has an expiry |
