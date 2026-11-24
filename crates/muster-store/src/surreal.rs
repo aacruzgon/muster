@@ -20,9 +20,10 @@
 //!   ([`migrate::WrongSchemaVersion`]).
 //!
 //! Only this module and its child [`migrate`] run statements outside a transaction
-//! (`Connection::run` and `Connection::run_text` are private to it), so the store tasks' modules,
-//! which get a [`SurrealStore`] and never a [`Connection`], can't bypass the read-only and
-//! cancel-on-error rules.
+//! (`Connection::run` is private to them, and `Connection::run_text`, which the migrations go
+//! through and which takes any text, to [`migrate`]), so the store tasks' modules, which get a
+//! [`SurrealStore`] and never a [`Connection`], can't bypass the read-only and cancel-on-error
+//! rules.
 //!
 //! `impl Store` calls one function per method, in the module of the task that fills it in
 //! (docs/roadmap.md, "One owner per crate root"), so those tasks never edit this file.
@@ -739,13 +740,6 @@ impl Connection {
             q = q.bind((param.name(), value));
         }
         q.await?.check()
-    }
-
-    /// Runs a query text that is not a literal, a migration file's request or an `INFO` naming
-    /// a table, outside any client-side transaction: 4.0.1 refuses some definitions inside one
-    /// (docs/versioning.md). Every statement is checked. Private like [`Connection::run`].
-    async fn run_text(&self, sql: &str) -> surrealdb::Result<surrealdb::IndexedResults> {
-        self.db.query(sql.to_owned()).await?.check()
     }
 }
 
@@ -1614,12 +1608,13 @@ pub(crate) mod tests {
             self.0.run(stmt).await
         }
 
-        /// [`Connection::run_text`], for a test.
+        /// Any query text, schema statements included, for a test's setup and controls: sent
+        /// outside a transaction as it is, and every statement's result checked.
         pub(crate) async fn run_text(
             &self,
             sql: &str,
         ) -> surrealdb::Result<surrealdb::IndexedResults> {
-            self.0.run_text(sql).await
+            self.0.db.query(sql.to_owned()).await?.check()
         }
     }
 

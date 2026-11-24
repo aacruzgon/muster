@@ -39,8 +39,9 @@
 //! ([`check_version`]) reads the records through [`applied`].
 //!
 //! This module is a child of `surreal.rs`, the only code that may run a statement outside a
-//! transaction (`Connection::run` and `run_text` are private to it): its statements are the
-//! migrations' own, and reads of `INFO`, `schema_migration` and the rows a definition checks.
+//! transaction (`Connection::run` is private to it, and `run_text` to this module): its
+//! statements are the migrations' own, and reads of `INFO`, `schema_migration` and the rows a
+//! definition checks.
 
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
@@ -183,6 +184,17 @@ pub enum MigrateError {
 impl From<surrealdb::Error> for MigrateError {
     fn from(e: surrealdb::Error) -> Self {
         Self::Unavailable(Box::new(e))
+    }
+}
+
+impl Connection {
+    /// Runs a query text that is not a literal, a migration file's request or an `INFO` naming
+    /// a table, outside any client-side transaction: 4.0.1 refuses some definitions inside one
+    /// (docs/versioning.md). Every statement is checked.
+    ///
+    /// Private to this module: the migrations' path, which takes any text.
+    async fn run_text(&self, sql: &str) -> surrealdb::Result<surrealdb::IndexedResults> {
+        self.db.query(sql.to_owned()).await?.check()
     }
 }
 
