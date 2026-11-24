@@ -35,8 +35,7 @@ Ids stay short and readable (`uwb-17`), which matters because agents quote them 
 **Schema sketch.** The real file is `schema/migrations/0001_init.surql` ([Versioning](versioning.md)), built from this sketch, which declares all thirteen tables. Its first line is setup's, not the migration's: `musterd admin define-users` runs it as root ([Security](security.md#surrealdb-credentials)), since `muster_admin`, which applies migrations, is a database-level user. The database is **`STRICT`**: a resource that hasn't been defined can't be used, so a misspelled table in a write, a `DEFINE INDEX` or a `RELATE` is refused (`The table 'tsak' does not exist`) instead of silently creating a schemaless table, as P0.2 and P0.6 saw ([review Q2](reviews/surrealdb-docs.md#q2-a-strict-database)). A `STRICT` database is exported with a `DEFINE DATABASE OVERWRITE ... STRICT` line, which a restore imports as root ([Backup](backup-and-recovery.md#restore)). Every `DEFINE` is `IF NOT EXISTS`, so the file can run twice. It was loaded into SurrealDB 4.0.1 at Gate 0, twice, with no error, and every table came out `SCHEMAFULL` ([the check](spikes/gate-0-schema.md)); [spike P0.6](spikes/p0-6.md) had loaded the earlier sketch and found its gaps (no `event` fields, `note`, `relates_to` and `duplicates` created schemaless, six tables undeclared, no second run). A `SCHEMAFULL` table refuses keys that aren't declared, inside objects too, so every object field has typed sub-fields. The exception is `event.before` and `event.after`, task snapshots whose keys vary, which are `FLEXIBLE`.
 
 ```sql
--- setup, as root (define-users), not part of 0001_init.surql
-DEFINE NAMESPACE IF NOT EXISTS muster; USE NS muster; DEFINE DATABASE IF NOT EXISTS main STRICT; USE DB main;
+DEFINE NAMESPACE IF NOT EXISTS muster; USE NS muster; DEFINE DATABASE IF NOT EXISTS main STRICT; USE DB main;  -- setup's, as root; not in 0001_init.surql
 
 -- project:uwb
 DEFINE TABLE IF NOT EXISTS project SCHEMAFULL;
@@ -83,7 +82,6 @@ DEFINE FIELD IF NOT EXISTS rev         ON task TYPE u32 DEFAULT 1;    -- bumped 
 DEFINE FIELD IF NOT EXISTS created_at  ON task TYPE datetime VALUE time::now() READONLY;
 DEFINE FIELD IF NOT EXISTS updated_at  ON task TYPE datetime VALUE time::now();
 DEFINE INDEX IF NOT EXISTS task_status ON task FIELDS project, status, priority;
-DEFINE EVENT IF NOT EXISTS no_task_delete ON task WHEN $event = 'DELETE' THEN { THROW 'tasks are never deleted' };
 
 -- Edges, task to task, each pair at most once
 DEFINE TABLE IF NOT EXISTS blocks TYPE RELATION FROM task TO task ENFORCED SCHEMAFULL;
@@ -126,10 +124,6 @@ DEFINE FIELD IF NOT EXISTS before  ON event TYPE option<object> FLEXIBLE;  -- th
 DEFINE FIELD IF NOT EXISTS after   ON event TYPE option<object> FLEXIBLE;
 DEFINE FIELD IF NOT EXISTS at      ON event TYPE datetime;  -- musterd's clock
 DEFINE INDEX IF NOT EXISTS event_task ON event FIELDS task, task_rev, task_seq UNIQUE;  -- a task's history, in order
--- never updated; deleted only past the 365-day retention, by the archive job (docs/backup-and-recovery.md)
-DEFINE EVENT IF NOT EXISTS append_only ON event
-  WHEN $event = 'UPDATE' OR ($event = 'DELETE' AND $before.at > time::now() - 365d)
-  THEN { THROW 'events are append-only' };
 
 -- subscription:['mac:alancruz-ad', project:uwb], or [address, NONE] for every project
 DEFINE TABLE IF NOT EXISTS subscription SCHEMAFULL;
@@ -158,8 +152,7 @@ DEFINE FIELD IF NOT EXISTS name       ON schema_migration TYPE string;   -- '000
 DEFINE FIELD IF NOT EXISTS applied_at ON schema_migration TYPE datetime;
 
 -- Full-text search: a FULLTEXT index takes exactly one field, so title and body get one
--- each, and search asks both, one word at a time: WHERE title @1@ $word OR body @2@ $word,
--- and note_text for the notes; the store intersects the words' hits (## Search, below).
+-- each, and search asks both: WHERE title @1@ $q OR body @2@ $q.
 DEFINE ANALYZER IF NOT EXISTS words TOKENIZERS blank, class FILTERS lowercase, snowball(english);
 DEFINE INDEX IF NOT EXISTS task_title ON task FIELDS title FULLTEXT ANALYZER words BM25;
 DEFINE INDEX IF NOT EXISTS task_body  ON task FIELDS body  FULLTEXT ANALYZER words BM25;
@@ -180,7 +173,19 @@ DEFINE INDEX IF NOT EXISTS note_text  ON note FIELDS body  FULLTEXT ANALYZER wor
 
 ## Database guards
 
-Two rules above are also the database's, as synchronous `DEFINE EVENT`s in `0001_init.surql` (the sketch's `no_task_delete` and `append_only`). A synchronous event runs inside the write's transaction, so its `THROW` rolls the whole write back, and it binds `musterd` as it binds anyone ([review Q3](reviews/surrealdb-docs.md#q3-database-level-guards-for-events-and-tasks), tested as `musterd` on 4.0.1):
+Two rules above are also the database's, as synchronous `DEFINE EVENT`s. A synchronous event runs inside the write's transaction, so its `THROW` rolls the whole write back, and it binds `musterd` as it binds anyone ([review Q3](reviews/surrealdb-docs.md#q3-database-level-guards-for-events-and-tasks), the `WHEN` clauses tested as `musterd` on 4.0.1):
+
+```sql
+-- on task, beside its other definitions
+DEFINE EVENT IF NOT EXISTS no_task_delete ON task WHEN $event = 'DELETE' THEN { THROW 'tasks are never deleted' };
+
+-- on event: never updated; deleted only past the 365-day retention, by the archive job (docs/backup-and-recovery.md)
+DEFINE EVENT IF NOT EXISTS append_only ON event
+  WHEN $event = 'UPDATE' OR ($event = 'DELETE' AND $before.at > time::now() - 365d)
+  THEN { THROW 'events are append-only' };
+```
+
+S1b adds both to `0001_init.surql` and to the sketch above in one change ([Roadmap](roadmap.md#phase-1-server-and-cli-core)): S1's test keeps the sketch and the file statement for statement alike, so neither can carry them alone.
 
 - **No task is ever deleted.** `DELETE task:['uwb', 1]` fails with "tasks are never deleted", and inside `BEGIN` the `COMMIT` fails.
 - **Events are append-only, apart from the archive.** Every update of an event is refused, by `UPDATE`, `UPSERT`, `MERGE` and `INSERT ... ON DUPLICATE KEY UPDATE` alike, whatever its age. A delete is refused unless the event is older than 365 days, the retention [Backup](backup-and-recovery.md#event-retention) sets: the guard's `365d` must equal it, so a change to the retention changes the guard in the same migration, and the archive job deletes only events past it. One young event in a delete refuses the whole delete. `INFO FOR TABLE` reads the duration back as `1y`.
@@ -194,7 +199,7 @@ What they cost and what they don't cover:
 
 ## Search
 
-`muster search TEXT` matches a task only when **every word of `TEXT` appears somewhere in it**: in its title, its body or one of its notes, in any combination ([CLI and API](cli-and-api.md#search)). A single `@@` can't ask that, since a full-text index covers one field and `@@` with several words needs all of them in that one field: a task with "relay" in its title and "outage" in its body is not a match for `title @1@ 'relay outage' OR body @2@ 'relay outage'` ([review Q4](reviews/surrealdb-docs.md#q4-what-a-multi-word-search-matches)). So the store searches one word at a time and intersects in Rust:
+`muster search TEXT` matches a task only when **every word of `TEXT` appears somewhere in it**: in its title, its body or one of its notes, in any combination ([CLI and API](cli-and-api.md#search)). A single `@@` can't ask that, since a full-text index covers one field and `@@` with several words needs all of them in that one field: a task with "relay" in its title and "outage" in its body is not a match for `title @1@ 'relay outage' OR body @2@ 'relay outage'` ([review Q4](reviews/surrealdb-docs.md#q4-what-a-multi-word-search-matches)). So the store searches one word at a time, with the sketch's query for each word, and intersects in Rust:
 
 1. It splits `TEXT` into words at whitespace; a repeated word counts once. Each word still goes through the `words` analyzer, so it is lowercased and stemmed, and a word the analyzer splits further (such as `p0-2`) must match as a whole in one field.
 2. For each word, it asks `task_title`, `task_body` and `note_text`, each with its own match reference (`title @1@ $word OR body @2@ $word`, and the notes' index), keeping each task's `search::score` per field: `0` where that field didn't match, and for notes the best-scoring note. Each word's query has no `LIMIT`, since a limit before the intersection could drop a task that has every word.
