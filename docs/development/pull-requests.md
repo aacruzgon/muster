@@ -41,7 +41,20 @@ Nothing runs on macOS yet: GitHub-hosted runners don't start this account's jobs
 
 A pull request's CI runs the `ci.yml` of the pull request's own branch, so a branch that changes `ci.yml` can make its own checks pass, and can ask for a token with more `permissions:` than `contents: read` (GitHub caps only forks' tokens). An auditor reads every change to `.github/` and `deploy/ci-runner/` as a change to what the checks prove, and fails the audit if it weakens them.
 
-Actions are pinned to commit hashes, and Dependabot proposes updates to them and to the Cargo dependencies monthly; those pull requests are audited like any other. Later phases add jobs here: the OpenAPI drift and `oasdiff` checks (roadmap D4), and the concurrency suite against SurrealDB ([testing](../testing.md)).
+Actions are pinned to commit hashes, and [Dependabot](#dependabot) keeps them and the Cargo dependencies current. Later phases add jobs here: the OpenAPI drift and `oasdiff` checks (roadmap D4), and the concurrency suite against SurrealDB ([testing](../testing.md)).
+
+## Dependabot
+
+- **Alerts and security updates** are on in the repository's settings. An advisory against a dependency in `Cargo.lock` raises an alert and a pull request at once, whatever the schedule. CI's `deny` job also fails on any advisory, and it runs weekly against an unchanged lock file.
+- **Version updates** (`.github/dependabot.yml`): GitHub Actions and Cargo, monthly, one grouped pull request for each. A release is proposed only once it is 7 days old (`cooldown`), so a compromised or broken release has time to be noticed and pulled. Security updates skip the cooldown.
+- **Their pull requests** carry `dependencies`, a `type:` label and `audit: needed`, run CI on the self-hosted runners like any other, and are squash-merged by the orchestrator once audited.
+- **Auditing a bump:**
+  - Read each updated crate's or action's changelog between the two versions, for breaking changes, new `unsafe`, new build scripts or proc macros, and new transitive dependencies.
+  - `deny` covers licences and advisories.
+  - For an action, check that the new commit hash is the tagged release's.
+  - A lock-file-only patch bump with green CI may be audited by a `quick` worker; anything else gets a `deep` one, as code does.
+
+Dependabot's own update jobs run on GitHub's infrastructure, not on the self-hosted runners: they need Docker, which the CI user deliberately lacks.
 
 ## Who does what
 

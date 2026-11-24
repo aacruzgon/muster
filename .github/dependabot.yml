@@ -1,16 +1,27 @@
+# Version updates (docs/development/pull-requests.md#dependabot). Security updates are turned on
+# in the repository's settings and don't wait for the schedule or the cooldown.
 version: 2
 updates:
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: monthly
+    # A release must be a week old before it is proposed: time for a compromised or broken
+    # release to be noticed and pulled.
+    cooldown:
+      default-days: 7
     commit-message:
       prefix: ci
     labels: ["dependencies", "type: ci", "audit: needed"]
+    groups:
+      actions:
+        patterns: ["*"]
   - package-ecosystem: cargo
     directory: /
     schedule:
       interval: monthly
+    cooldown:
+      default-days: 7
     commit-message:
       prefix: chore
       include: scope
