@@ -89,6 +89,63 @@ async fn a_project_key_and_name_must_be_valid() {
 }
 
 #[tokio::test]
+async fn a_remote_that_is_not_a_remote_url_is_refused_and_not_mapped() {
+    let app = App::new();
+    app.project().await;
+    for url in [
+        "",
+        "u",
+        "two words",
+        "/srv/git/uwb.git",
+        "file:///srv/git/uwb.git",
+        "https://github.com",
+        "https://github.com/",
+        "git@github.com:",
+        "https://github.com/org/my repo",
+    ] {
+        let reply = app
+            .post(
+                "/projects/uwb/repos",
+                &json!({"repo": {"by": "remote", "url": url}}),
+            )
+            .await;
+        bad(&reply);
+        reply.expect_problem(ExitCode::BadInput);
+    }
+    // A remote with no `url`, or one that isn't text, is no better.
+    for repo in [json!({"by": "remote"}), json!({"by": "remote", "url": 3})] {
+        bad(&app
+            .post("/projects/uwb/repos", &json!({ "repo": repo }))
+            .await);
+    }
+    // Nothing was mapped, and a real remote still is, in every spelling of the forms.
+    assert_eq!(
+        app.get("/projects").await.json()["projects"][0]["repos"],
+        json!([])
+    );
+    for url in [
+        "https://github.com/org/uwb/.git",
+        "git@github.com:org/uwb.git",
+        "github.com/org/uwb",
+    ] {
+        app.post(
+            "/projects/uwb/repos",
+            &json!({"repo": {"by": "remote", "url": url}}),
+        )
+        .await
+        .expect(StatusCode::OK);
+    }
+    // All three are one remote.
+    assert_eq!(
+        app.get("/projects").await.json()["projects"][0]["repos"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
 async fn a_note_kind_is_one_of_the_four_and_the_rest_are_refused() {
     let app = App::new();
     app.project().await;

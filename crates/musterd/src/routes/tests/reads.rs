@@ -104,12 +104,15 @@ async fn search_finds_a_task_once_and_says_where() {
 }
 
 #[tokio::test]
-async fn search_refuses_blank_text_and_a_missing_project() {
+async fn search_refuses_blank_or_wordless_text_and_a_missing_project() {
     let app = App::new();
     app.project().await;
     for path in [
         "/search?q=",
         "/search?q=%20%20",
+        // Text with no letter or digit has no word to look for.
+        "/search?q=%3F%21",
+        "/search?q=...%20--",
         "/search",
         "/search?q=a&limit=0",
     ] {
@@ -118,6 +121,17 @@ async fn search_refuses_blank_text_and_a_missing_project() {
     app.get("/search?q=a&project=nope")
         .await
         .expect_problem(ExitCode::NotFound);
+}
+
+#[tokio::test]
+async fn a_punctuation_word_among_real_words_is_dropped_by_the_search() {
+    let app = App::new();
+    app.project().await;
+    app.task("Fix the antenna").await;
+    for path in ["/search?q=antenna%20%3F%21", "/search?q=%3F%21%20antenna"] {
+        let found = app.get(path).await;
+        assert_eq!(found.json()["hits"].as_array().unwrap().len(), 1, "{path}");
+    }
 }
 
 #[tokio::test]

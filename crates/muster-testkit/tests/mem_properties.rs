@@ -999,11 +999,11 @@ proptest! {
                     .unwrap();
             }
             let _ = store
-                .map_repo(&ctx(), &first, RepoMatch::Remote { url: a.clone() }, &respond)
+                .map_repo(&ctx(), &first, RepoMatch::Remote { url: a.parse().unwrap() }, &respond)
                 .await
                 .unwrap();
             match store
-                .map_repo(&ctx(), &second, RepoMatch::Remote { url: b.clone() }, &respond)
+                .map_repo(&ctx(), &second, RepoMatch::Remote { url: b.parse().unwrap() }, &respond)
                 .await
             {
                 Ok(_) => false,
