@@ -1,38 +1,44 @@
-//! Reads: `ready`, `task`, `tasks`, `links`, `notes`, `events` and `status` (roadmap **S2**).
+//! Reads: `ready`, `task`, `tasks`, `show`, `links`, `notes`, `events` and `status` (roadmap
+//! **S2**, with `show` and the notes' order from **K8**).
 //!
 //! Every read runs in [`SurrealStore::read`], one `BEGIN READ ONLY` transaction, so what it
 //! answers is one snapshot: a project's existence, the tasks, their blockers and their
-//! parents' deferrals are read together. Every query that returns tasks, links or notes says
-//! `ORDER BY id` (docs/data-model.md, "A range scan has no order"), led by the keys that
-//! order the answer where the trait asks for another (`ready`'s priority and age, a note's
-//! time, an event's place in its task's history).
+//! parents' deferrals are read together, and `show` reads a task with its edges, notes and
+//! events together. Every query that returns tasks, links or notes says `ORDER BY id`
+//! (docs/data-model.md, "A range scan has no order"), led by the keys that order the answer
+//! where the trait asks for another (`ready`'s priority and age, a note's or an event's place
+//! in its task's history).
 //!
 //! Rows come back as JSON, through `serde_json::Value`'s own [`SurrealValue`] impl, with each
-//! record id projected to its key (`record::id(id) AS key`, `['uwb', 17]`), and are decoded
-//! with the same types `muster-core` uses on the wire. A row the schema should have refused
-//! is a bug, reported loudly: [`InvariantViolation`] for a task whose fields disagree
-//! ([`StoreError::Invariant`], exit 9), [`BadRecord`] for anything else.
+//! record id projected to its key (`record::id(id) AS key`, `['uwb', 17]`). A task row goes
+//! through [`stored_task`], the one task reader `write.rs` uses too: it decodes into
+//! `muster-core`'s [`TaskRecord`] and converts that to a [`Task`]. A row the schema should have
+//! refused is a bug, reported loudly: [`InvariantViolation`] for a task whose fields disagree
+//! ([`StoreError::Invariant`], exit 9), [`BadRecord`] for a row that doesn't decode
+//! ([`StoreError::Unavailable`]). `ready` alone skips and logs either, so one bad record can't
+//! hide the rest of the work.
 //!
 //! `ready` is `muster_core::assess` over each candidate's facts, the store holding no
 //! readiness rule of its own; the query only prunes what `assess` would refuse for free
-//! (statuses other than `open` and `in_progress`, epics, tasks missing a label).
+//! (statuses other than `open` and `in_progress`, epics, tasks missing a label, tasks deferred
+//! past `now`).
 
 use core::num::NonZeroU32;
 use std::collections::BTreeSet;
 
 use jiff::Timestamp;
 use muster_core::{
-    Actor, AgentId, Blocked, Claim, ClaimEpoch, Closure, EventId, EventTask, EventVerb,
-    HistoryEntry, HistoryPosition, InvariantViolation, LastClaim, Link, LinkKind, Note, NoteKind,
-    Outcome, Priority, ProjectKey, Readiness, ReadinessFacts, Revision, Status, SystemActor, Task,
-    TaskId, TaskKind, TaskNumber, TaskParts, TaskState, Title, assess,
+    Actor, AgentId, EventId, EventTask, EventVerb, HistoryEntry, HistoryPosition,
+    InvariantViolation, Link, LinkKind, Note, NoteKind, ProjectKey, Readiness, ReadinessFacts,
+    Revision, Status, SystemActor, Task, TaskId, TaskNumber, TaskRecord, assess,
 };
 use serde::Deserialize;
 use surrealdb::types::{Array, RecordId, SurrealValue, Value};
 
-use crate::surreal::{Fail, Param, Stmt, SurrealStore, Tx};
+use crate::surreal::{Fail, Param, Stmt, SurrealStore, Tx, to_datetime};
 use crate::{
     DatabaseStatus, Missing, ReadyQuery, SchemaVersion, StoreError, StoreResult, TaskFilter,
+    TaskSnapshot,
 };
 
 const ID: Param = Param::new("id");
@@ -43,6 +49,7 @@ const STATUSES: Param = Param::new("statuses");
 const CLAIMED_BY: Param = Param::new("claimed_by");
 const PAGE: Param = Param::new("page");
 const START: Param = Param::new("start");
+const NOW: Param = Param::new("now");
 
 /// How many candidates one query of `ready` fetches: the loop stops at the first page that
 /// fills the limit, so a project with plenty ready reads one page.
@@ -62,18 +69,23 @@ const TASKS_EVERYWHERE: &str = "SELECT *, record::id(id) AS key FROM task \
     ORDER BY id";
 // The candidates of `ready`: what `assess` could call ready, with the facts it needs beside
 // each, so one query reads a task, its blockers' statuses and its parent's deferral together.
+// A task deferred past `$now` is pruned here, since `assess` refuses it anyway, so each page
+// carries only tasks it could hand out.
 // `<-blocks<-task` is the tasks that block it, `<-parent_of<-task` its parent.
 const READY_IN_PROJECT: &str = "SELECT *, record::id(id) AS key, \
     <-blocks<-task.status AS blocker_statuses, <-parent_of<-task.defer_until AS parent_defer \
     FROM task WHERE project = $project AND status IN ['open', 'in_progress'] \
     AND kind != 'epic' AND labels CONTAINSALL $labels \
+    AND (defer_until = NONE OR defer_until <= $now) \
     ORDER BY priority, created_at, id LIMIT $page START $start";
 const READY_EVERYWHERE: &str = "SELECT *, record::id(id) AS key, \
     <-blocks<-task.status AS blocker_statuses, <-parent_of<-task.defer_until AS parent_defer \
     FROM task WHERE status IN ['open', 'in_progress'] \
     AND kind != 'epic' AND labels CONTAINSALL $labels \
+    AND (defer_until = NONE OR defer_until <= $now) \
     ORDER BY priority, created_at, id LIMIT $page START $start";
-const NOTES: &str = "SELECT * FROM note WHERE task = $id ORDER BY created_at, id";
+// A note's place is its `note_added` event's, so notes come back in commit order.
+const NOTES: &str = "SELECT * FROM note WHERE task = $id ORDER BY task_rev, task_seq, id";
 const EVENTS: &str = "SELECT *, record::id(id) AS key FROM event WHERE task = $id \
     ORDER BY task_rev, task_seq";
 // One hop of `links`: every edge of each kind that leaves a task of `$ids` (`->`) or arrives at
@@ -119,6 +131,9 @@ pub(crate) enum BadRecord {
     /// A database no migration was applied to.
     #[error("the database records no migration")]
     NoMigration,
+    /// A row that isn't an object.
+    #[error("a stored row that isn't an object")]
+    NotObject,
 }
 
 impl From<BadRecord> for Fail {
@@ -161,7 +176,7 @@ fn decode<T: for<'de> Deserialize<'de>>(row: serde_json::Value) -> Result<T, Fai
 }
 
 /// A task's id from its record key, `[project, number]`.
-fn task_id(key: (String, u32)) -> Result<TaskId, Fail> {
+fn task_id(key: (String, u32)) -> Result<TaskId, BadRecord> {
     let (project, number) = key;
     Ok(TaskId {
         project: ProjectKey::new(project).map_err(|_| BadRecord::Key("task"))?,
@@ -195,34 +210,48 @@ async fn known_task(tx: &Tx, id: &TaskId) -> Result<(), Fail> {
 // Tasks
 // ---------------------------------------------------------------------------------------------
 
-/// A task record as stored, with the facts `ready` reads beside it.
-#[derive(Debug, Deserialize)]
-struct TaskRow {
-    key: (String, u32),
-    title: Title,
-    body: String,
-    kind: TaskKind,
-    priority: Priority,
-    status: Status,
-    labels: BTreeSet<String>,
-    acceptance: Vec<String>,
-    files: Vec<String>,
-    claim: Option<Claim>,
-    last_claim: Option<LastClaim>,
-    claim_epoch: ClaimEpoch,
-    blocked: Option<Blocked>,
-    defer_until: Option<Timestamp>,
-    outcome: Option<Outcome>,
-    report: Option<String>,
-    rev: Revision,
-    created_at: Timestamp,
-    updated_at: Timestamp,
-    /// The statuses of the tasks that block this one (only `ready`'s query reads them).
-    #[serde(default)]
-    blocker_statuses: Vec<Status>,
-    /// The deferral of this task's parent: at most one parent, so at most one entry.
-    #[serde(default)]
-    parent_defer: Vec<Option<Timestamp>>,
+/// Why a stored task row isn't a [`Task`]: it doesn't decode, or it decodes into a
+/// [`TaskRecord`] whose fields disagree. Only the row is judged, never the transport, so
+/// `ready` can skip such a row and stop on anything else.
+#[derive(Debug)]
+pub(crate) enum BadTask {
+    /// The row doesn't fit [`TaskRecord`]'s types ([`StoreError::Unavailable`]).
+    Decode(BadRecord),
+    /// The row decodes, and breaks an invariant ([`StoreError::Invariant`], exit 9).
+    Invariant(InvariantViolation),
+}
+
+impl From<BadTask> for Fail {
+    fn from(e: BadTask) -> Self {
+        match e {
+            BadTask::Decode(e) => e.into(),
+            BadTask::Invariant(e) => e.into(),
+        }
+    }
+}
+
+impl From<BadRecord> for BadTask {
+    fn from(e: BadRecord) -> Self {
+        Self::Decode(e)
+    }
+}
+
+/// The store's one task reader, for its reads and its writes alike: a row selected as
+/// `SELECT *, record::id(id) AS key`, decoded into `muster-core`'s flat [`TaskRecord`] (the
+/// key becomes its id; `project`, which the id holds, is dropped), then checked by
+/// `Task::try_from`. A row that doesn't decode is [`BadTask::Decode`]; one whose fields
+/// disagree is [`BadTask::Invariant`].
+pub(crate) fn stored_task(row: serde_json::Value) -> Result<Task, BadTask> {
+    let serde_json::Value::Object(mut fields) = row else {
+        return Err(BadRecord::NotObject.into());
+    };
+    let key = fields.remove("key").ok_or(BadRecord::Key("task"))?;
+    let id = task_id(serde_json::from_value(key).map_err(BadRecord::Fields)?)?;
+    fields.remove("project");
+    fields.insert("id".to_owned(), serde_json::Value::String(id.to_string()));
+    let record: TaskRecord =
+        serde_json::from_value(serde_json::Value::Object(fields)).map_err(BadRecord::Fields)?;
+    Task::try_from(record).map_err(BadTask::Invariant)
 }
 
 /// A task and what `ready` needs to judge it.
@@ -232,59 +261,27 @@ struct Candidate {
     parent_defer_until: Option<Timestamp>,
 }
 
-impl TaskRow {
-    /// The task, checked as `muster_core`'s wire form checks it: status and claim, blocked
-    /// reason and outcome agree, and the epochs are sound.
-    fn into_candidate(self) -> Result<Candidate, Fail> {
-        use InvariantViolation::{StatusAndBlocked, StatusAndClaim, StatusAndOutcome};
-        let id = task_id(self.key)?;
-        if self.status.holds_claim() != self.claim.is_some() {
-            return Err(StatusAndClaim.into());
-        }
-        if (self.status == Status::Blocked) != self.blocked.is_some() {
-            return Err(StatusAndBlocked.into());
-        }
-        let closed = self.status == Status::Closed;
-        if closed != self.outcome.is_some() || (!closed && self.report.is_some()) {
-            return Err(StatusAndOutcome.into());
-        }
-        let state = match (self.status, self.claim, self.blocked, self.outcome) {
-            (Status::InProgress, Some(claim), _, _) => TaskState::InProgress(claim),
-            (Status::Blocked, _, Some(blocked), _) => TaskState::Blocked(blocked),
-            (Status::Closed, _, _, Some(outcome)) => TaskState::Closed(Closure {
-                outcome,
-                report: self.report,
-            }),
-            (Status::Open, ..) => TaskState::Open,
-            _ => return Err(StatusAndClaim.into()),
-        };
-        let task = Task::new(TaskParts {
-            id,
-            title: self.title,
-            body: self.body,
-            kind: self.kind,
-            priority: self.priority,
-            state,
-            labels: self.labels,
-            acceptance: self.acceptance,
-            files: self.files,
-            last_claim: self.last_claim,
-            claim_epoch: self.claim_epoch,
-            defer_until: self.defer_until,
-            rev: self.rev,
-            created_at: self.created_at,
-            updated_at: self.updated_at,
-        })?;
-        Ok(Candidate {
-            task,
-            blocker_statuses: self.blocker_statuses,
-            parent_defer_until: self.parent_defer.into_iter().flatten().next(),
-        })
-    }
-}
-
-fn task_from(row: serde_json::Value) -> Result<Task, Fail> {
-    Ok(decode::<TaskRow>(row)?.into_candidate()?.task)
+/// A row of `ready`'s query: a task row with `blocker_statuses` (the statuses of the tasks
+/// that block it) and `parent_defer` (its parent's deferral; at most one parent, so at most
+/// one entry) beside its fields.
+fn candidate(row: serde_json::Value) -> Result<Candidate, BadTask> {
+    let serde_json::Value::Object(mut fields) = row else {
+        return Err(BadRecord::NotObject.into());
+    };
+    let mut extra = |name: &str| {
+        fields
+            .remove(name)
+            .unwrap_or_else(|| serde_json::Value::Array(Vec::new()))
+    };
+    let blocker_statuses: Vec<Status> =
+        serde_json::from_value(extra("blocker_statuses")).map_err(BadRecord::Fields)?;
+    let parent_defer: Vec<Option<Timestamp>> =
+        serde_json::from_value(extra("parent_defer")).map_err(BadRecord::Fields)?;
+    Ok(Candidate {
+        task: stored_task(serde_json::Value::Object(fields))?,
+        blocker_statuses,
+        parent_defer_until: parent_defer.into_iter().flatten().next(),
+    })
 }
 
 /// [`crate::Store::ready`]: the tasks `muster_core::assess` calls ready at `now`, by priority,
@@ -305,6 +302,7 @@ pub(crate) async fn ready(
                 if let Some(project) = project {
                     known_project(&tx, project).await?;
                 }
+                let at = to_datetime(now)?;
                 let mut found = Vec::new();
                 let mut start = 0_i64;
                 loop {
@@ -315,6 +313,7 @@ pub(crate) async fn ready(
                         None => Stmt::new(READY_EVERYWHERE),
                     }
                     .bind(LABELS, labels.clone())
+                    .bind(NOW, at)
                     .bind(PAGE, READY_PAGE)
                     .bind(START, start);
                     let mut res = tx.run(stmt).await?;
@@ -322,16 +321,20 @@ pub(crate) async fn ready(
                     let full = i64::try_from(page.len()).is_ok_and(|n| n >= READY_PAGE);
                     for row in page {
                         let key = row["key"].to_string();
-                        let c = match decode::<TaskRow>(row)?.into_candidate() {
+                        // A record that breaks an invariant, or doesn't decode, is never
+                        // handed out (`NotReady::Inconsistent`): it is logged, and the rest
+                        // of the list stands, so one bad record can't hide all the work.
+                        let c = match candidate(row) {
                             Ok(c) => c,
-                            // `assess` never hands out a record that breaks an invariant
-                            // (`NotReady::Inconsistent`): it is reported, and the rest of
-                            // the list stands, so one bad record can't hide all the work.
-                            Err(Fail::Store(StoreError::Invariant(violation))) => {
+                            Err(BadTask::Invariant(violation)) => {
                                 tracing::error!(%key, %violation, "a task record breaks an invariant; not ready");
                                 continue;
                             }
-                            Err(e) => return Err(e),
+                            Err(BadTask::Decode(bad)) => {
+                                let error: &dyn core::error::Error = &bad;
+                                tracing::error!(%key, error, "a task record doesn't decode; not ready");
+                                continue;
+                            }
                         };
                         let facts = ReadinessFacts {
                             status: c.task.status(),
@@ -371,7 +374,7 @@ pub(crate) async fn task(store: &SurrealStore, id: &TaskId) -> StoreResult<Task>
                     .into_iter()
                     .next()
                     .ok_or_else(|| not_found(Missing::Task(id.clone())))?;
-                task_from(row)
+                Ok(stored_task(row)?)
             }
             .await;
             (tx, result)
@@ -400,7 +403,10 @@ pub(crate) async fn tasks(store: &SurrealStore, filter: &TaskFilter) -> StoreRes
                 .bind(LABELS, labels.clone())
                 .bind(CLAIMED_BY, claimed_by.clone());
                 let mut res = tx.run(stmt).await?;
-                rows(&mut res, 0)?.into_iter().map(task_from).collect()
+                rows(&mut res, 0)?
+                    .into_iter()
+                    .map(|row| stored_task(row).map_err(Fail::from))
+                    .collect()
             }
             .await;
             (tx, result)
@@ -419,8 +425,7 @@ struct EdgeRow {
 }
 
 /// [`crate::Store::links`]: the edges with an end within `depth` hops of the task, each once,
-/// in order of kind, then `from`, then `to`. One hop reads the edges touching the tasks the
-/// last hop reached; the walk stops when a hop reaches nothing new.
+/// in order of kind, then `from`, then `to`.
 pub(crate) async fn links(
     store: &SurrealStore,
     id: &TaskId,
@@ -430,47 +435,53 @@ pub(crate) async fn links(
         .read(|tx| async move {
             let result = async {
                 known_task(&tx, id).await?;
-                let mut seen = BTreeSet::from([id.clone()]);
-                let mut frontier = vec![id.clone()];
-                let mut found: BTreeSet<(LinkKind, TaskId, TaskId)> = BTreeSet::new();
-                for _ in 0..depth.get() {
-                    let ids: Vec<RecordId> = frontier.iter().map(task_record).collect();
-                    let mut next = Vec::new();
-                    for (kind, sql) in [
-                        (LinkKind::Blocks, BLOCKS_AT),
-                        (LinkKind::ParentOf, PARENT_OF_AT),
-                        (LinkKind::RelatesTo, RELATES_TO_AT),
-                        (LinkKind::Duplicates, DUPLICATES_AT),
-                    ] {
-                        let mut res = tx.run(Stmt::new(sql).bind(IDS, ids.clone())).await?;
-                        let edges = rows(&mut res, 0)?.into_iter().chain(rows(&mut res, 1)?);
-                        for row in edges {
-                            let edge: EdgeRow = decode(row)?;
-                            let (from, to) = (task_id(edge.from_key)?, task_id(edge.to_key)?);
-                            for end in [&from, &to] {
-                                if seen.insert(end.clone()) {
-                                    next.push(end.clone());
-                                }
-                            }
-                            found.insert((kind, from, to));
-                        }
-                    }
-                    if next.is_empty() {
-                        break;
-                    }
-                    frontier = next;
-                }
-                found
-                    .into_iter()
-                    .map(|(kind, from, to)| {
-                        Link::new(kind, from, to).map_err(|_| Fail::from(BadRecord::Key("link")))
-                    })
-                    .collect()
+                links_in(&tx, id, depth).await
             }
             .await;
             (tx, result)
         })
         .await
+}
+
+/// The edges around a task that exists, in `tx`'s snapshot. One hop reads the edges touching
+/// the tasks the last hop reached; the walk stops when a hop reaches nothing new.
+async fn links_in(tx: &Tx, id: &TaskId, depth: NonZeroU32) -> Result<Vec<Link>, Fail> {
+    let mut seen = BTreeSet::from([id.clone()]);
+    let mut frontier = vec![id.clone()];
+    let mut found: BTreeSet<(LinkKind, TaskId, TaskId)> = BTreeSet::new();
+    for _ in 0..depth.get() {
+        let ids: Vec<RecordId> = frontier.iter().map(task_record).collect();
+        let mut next = Vec::new();
+        for (kind, sql) in [
+            (LinkKind::Blocks, BLOCKS_AT),
+            (LinkKind::ParentOf, PARENT_OF_AT),
+            (LinkKind::RelatesTo, RELATES_TO_AT),
+            (LinkKind::Duplicates, DUPLICATES_AT),
+        ] {
+            let mut res = tx.run(Stmt::new(sql).bind(IDS, ids.clone())).await?;
+            let edges = rows(&mut res, 0)?.into_iter().chain(rows(&mut res, 1)?);
+            for row in edges {
+                let edge: EdgeRow = decode(row)?;
+                let (from, to) = (task_id(edge.from_key)?, task_id(edge.to_key)?);
+                for end in [&from, &to] {
+                    if seen.insert(end.clone()) {
+                        next.push(end.clone());
+                    }
+                }
+                found.insert((kind, from, to));
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        frontier = next;
+    }
+    found
+        .into_iter()
+        .map(|(kind, from, to)| {
+            Link::new(kind, from, to).map_err(|_| Fail::from(BadRecord::Key("link")))
+        })
+        .collect()
 }
 
 #[derive(Debug, Deserialize)]
@@ -481,31 +492,37 @@ struct NoteRow {
     created_at: Timestamp,
 }
 
-/// [`crate::Store::notes`]: a task's notes, oldest first.
+/// [`crate::Store::notes`]: a task's notes in commit order.
 pub(crate) async fn notes(store: &SurrealStore, id: &TaskId) -> StoreResult<Vec<Note>> {
     store
         .read(|tx| async move {
             let result = async {
                 known_task(&tx, id).await?;
-                let mut res = tx.run(Stmt::new(NOTES).bind(ID, task_record(id))).await?;
-                rows(&mut res, 0)?
-                    .into_iter()
-                    .map(|row| {
-                        let n: NoteRow = decode(row)?;
-                        Ok(Note {
-                            task: id.clone(),
-                            author: n.author,
-                            kind: n.kind,
-                            body: n.body,
-                            created_at: n.created_at,
-                        })
-                    })
-                    .collect()
+                notes_in(&tx, id).await
             }
             .await;
             (tx, result)
         })
         .await
+}
+
+/// A task's notes in `tx`'s snapshot, `ORDER BY task_rev, task_seq, id`: each note's place
+/// is its `note_added` event's, so the order is the commit order whatever the clock did.
+async fn notes_in(tx: &Tx, id: &TaskId) -> Result<Vec<Note>, Fail> {
+    let mut res = tx.run(Stmt::new(NOTES).bind(ID, task_record(id))).await?;
+    rows(&mut res, 0)?
+        .into_iter()
+        .map(|row| {
+            let n: NoteRow = decode(row)?;
+            Ok(Note {
+                task: id.clone(),
+                author: n.author,
+                kind: n.kind,
+                body: n.body,
+                created_at: n.created_at,
+            })
+        })
+        .collect()
 }
 
 #[derive(Debug, Deserialize)]
@@ -532,37 +549,68 @@ fn actor(name: &str) -> Result<Actor, BadRecord> {
     }
 }
 
-/// [`crate::Store::events`]: a task's events in commit order, `ORDER BY task_rev, task_seq`
-/// through the `event_task` index.
+/// [`crate::Store::events`]: a task's events in commit order.
 pub(crate) async fn events(store: &SurrealStore, id: &TaskId) -> StoreResult<Vec<HistoryEntry>> {
     store
         .read(|tx| async move {
             let result = async {
                 known_task(&tx, id).await?;
-                let mut res = tx.run(Stmt::new(EVENTS).bind(ID, task_record(id))).await?;
-                rows(&mut res, 0)?
+                events_in(&tx, id).await
+            }
+            .await;
+            (tx, result)
+        })
+        .await
+}
+
+/// A task's events in `tx`'s snapshot, `ORDER BY task_rev, task_seq` through the
+/// `event_task` index.
+async fn events_in(tx: &Tx, id: &TaskId) -> Result<Vec<HistoryEntry>, Fail> {
+    let mut res = tx.run(Stmt::new(EVENTS).bind(ID, task_record(id))).await?;
+    rows(&mut res, 0)?
+        .into_iter()
+        .map(|row| {
+            let e: EventRow = decode(row)?;
+            // The schema's rule: a place exactly when there is a task, and these rows were
+            // selected by their task.
+            let (Some(task_rev), Some(seq)) = (e.task_rev, e.task_seq) else {
+                return Err(BadRecord::Place.into());
+            };
+            Ok(HistoryEntry {
+                id: EventId::new(e.key).map_err(|_| BadRecord::Key("event"))?,
+                task: Some(EventTask {
+                    id: id.clone(),
+                    position: HistoryPosition { task_rev, seq },
+                }),
+                actor: actor(&e.actor)?,
+                verb: e.verb,
+                before: e.before,
+                after: e.after,
+                at: e.at,
+            })
+        })
+        .collect()
+}
+
+/// [`crate::Store::show`]: the task, its edges one hop out, its notes and its events, in one
+/// read-only transaction, so they are one snapshot: a write between them can't make the
+/// notes or events disagree with the task's `rev`.
+pub(crate) async fn show(store: &SurrealStore, id: &TaskId) -> StoreResult<TaskSnapshot> {
+    store
+        .read(|tx| async move {
+            let result = async {
+                let mut res = tx.run(Stmt::new(TASK).bind(ID, task_record(id))).await?;
+                let row = rows(&mut res, 0)?
                     .into_iter()
-                    .map(|row| {
-                        let e: EventRow = decode(row)?;
-                        // The schema's rule: a place exactly when there is a task, and
-                        // these rows were selected by their task.
-                        let (Some(task_rev), Some(seq)) = (e.task_rev, e.task_seq) else {
-                            return Err(BadRecord::Place.into());
-                        };
-                        Ok(HistoryEntry {
-                            id: EventId::new(e.key).map_err(|_| BadRecord::Key("event"))?,
-                            task: Some(EventTask {
-                                id: id.clone(),
-                                position: HistoryPosition { task_rev, seq },
-                            }),
-                            actor: actor(&e.actor)?,
-                            verb: e.verb,
-                            before: e.before,
-                            after: e.after,
-                            at: e.at,
-                        })
-                    })
-                    .collect()
+                    .next()
+                    .ok_or_else(|| not_found(Missing::Task(id.clone())))?;
+                let task = stored_task(row)?;
+                Ok(TaskSnapshot {
+                    task,
+                    links: links_in(&tx, id, NonZeroU32::MIN).await?,
+                    notes: notes_in(&tx, id).await?,
+                    events: events_in(&tx, id).await?,
+                })
             }
             .await;
             (tx, result)

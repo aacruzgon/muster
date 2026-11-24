@@ -405,9 +405,9 @@ pub struct TaskParts {
 /// outcome are one [`TaskState`]; the claim epoch and last claim are private, so the
 /// epoch rules hold for every `Task` that exists. The JSON is the flat record of
 /// docs/data-model.md (`status`, `claim`, `blocked`, `outcome`, `report`), checked on
-/// the way in.
+/// the way in ([`TaskRecord`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "TaskWire", into = "TaskWire")]
+#[serde(try_from = "TaskRecord", into = "TaskRecord")]
 pub struct Task {
     /// `uwb-17`.
     pub id: TaskId,
@@ -554,46 +554,74 @@ impl Task {
     }
 }
 
-/// The flat record of docs/data-model.md, as stored and as JSON.
-#[derive(Serialize, Deserialize)]
+/// The flat record of docs/data-model.md, as stored and as JSON: a [`Task`] before its
+/// fields are checked against each other. It is what a store decodes a stored row into, so
+/// that a row that doesn't fit these types (a decode failure) and a row whose fields
+/// disagree (an [`InvariantViolation`], from `Task::try_from`) are told apart.
+///
+/// Unknown keys are refused, so a field the schema has and this record lacks is a decode
+/// failure, never dropped. The optional fields may be absent or `null`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct TaskWire {
-    id: TaskId,
-    title: Title,
+pub struct TaskRecord {
+    /// `uwb-17`.
+    pub id: TaskId,
+    /// The title.
+    pub title: Title,
+    /// The brief.
     #[serde(default)]
-    body: String,
+    pub body: String,
+    /// What sort of work it is.
     #[serde(default)]
-    kind: TaskKind,
+    pub kind: TaskKind,
+    /// How urgent it is.
     #[serde(default)]
-    priority: Priority,
-    status: Status,
+    pub priority: Priority,
+    /// Its status, which [`TaskRecord::claim`], [`TaskRecord::blocked`],
+    /// [`TaskRecord::outcome`] and [`TaskRecord::report`] must agree with.
+    pub status: Status,
+    /// Free labels.
     #[serde(default)]
-    labels: BTreeSet<String>,
+    pub labels: BTreeSet<String>,
+    /// Acceptance criteria.
     #[serde(default)]
-    acceptance: Vec<String>,
+    pub acceptance: Vec<String>,
+    /// File hints.
     #[serde(default)]
-    files: Vec<String>,
+    pub files: Vec<String>,
+    /// The live claim: present exactly when the status is `in_progress`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    claim: Option<Claim>,
+    pub claim: Option<Claim>,
+    /// The claim before the current one, or the last one if none is live.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    last_claim: Option<LastClaim>,
-    claim_epoch: ClaimEpoch,
+    pub last_claim: Option<LastClaim>,
+    /// How many times the task has been claimed.
+    pub claim_epoch: ClaimEpoch,
+    /// Why it is blocked: present exactly when the status is `blocked`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    blocked: Option<Blocked>,
+    pub blocked: Option<Blocked>,
+    /// Hidden from `ready` until this time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    defer_until: Option<Timestamp>,
+    pub defer_until: Option<Timestamp>,
+    /// How it was closed: present exactly when the status is `closed`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    outcome: Option<Outcome>,
+    pub outcome: Option<Outcome>,
+    /// The closing report: only on a `closed` task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    report: Option<String>,
-    rev: Revision,
-    created_at: Timestamp,
-    updated_at: Timestamp,
+    pub report: Option<String>,
+    /// The record's revision.
+    pub rev: Revision,
+    /// When it was created.
+    pub created_at: Timestamp,
+    /// When it last changed.
+    pub updated_at: Timestamp,
 }
 
-impl TryFrom<TaskWire> for Task {
+/// Checks the record: its status agrees with its claim, blocked reason, outcome and report,
+/// then [`Task::new`]'s epoch rules.
+impl TryFrom<TaskRecord> for Task {
     type Error = InvariantViolation;
-    fn try_from(w: TaskWire) -> Result<Self, InvariantViolation> {
+    fn try_from(w: TaskRecord) -> Result<Self, InvariantViolation> {
         use InvariantViolation::{StatusAndBlocked, StatusAndClaim, StatusAndOutcome};
         let claimed = w.status.holds_claim();
         if claimed != w.claim.is_some() {
@@ -636,7 +664,7 @@ impl TryFrom<TaskWire> for Task {
     }
 }
 
-impl From<Task> for TaskWire {
+impl From<Task> for TaskRecord {
     fn from(t: Task) -> Self {
         let status = t.state.status();
         let (claim, blocked, outcome, report) = match t.state {
@@ -832,6 +860,41 @@ mod tests {
             let err = serde_json::from_value::<Task>(j).unwrap_err().to_string();
             assert!(err.contains(want), "{field}: {err}");
         }
+    }
+
+    #[test]
+    fn a_record_converts_to_its_task_or_names_the_rule_it_breaks() {
+        let task = Task::new(parts(TaskState::InProgress(a_claim(2)), 2, None)).unwrap();
+        let good = TaskRecord::from(task.clone());
+        assert_eq!(Task::try_from(good.clone()), Ok(task));
+        let mut no_claim = good.clone();
+        no_claim.claim = None;
+        let mut blocked = good.clone();
+        blocked.status = Status::Blocked;
+        blocked.claim = None;
+        let mut reported = good.clone();
+        reported.claim = None;
+        reported.status = Status::Open;
+        reported.report = Some("x".into());
+        let mut stale = good;
+        stale.claim_epoch = epoch(3);
+        for (record, want) in [
+            (no_claim, InvariantViolation::StatusAndClaim),
+            (blocked, InvariantViolation::StatusAndBlocked),
+            (reported, InvariantViolation::StatusAndOutcome),
+            (stale, InvariantViolation::ClaimEpoch),
+        ] {
+            assert_eq!(Task::try_from(record), Err(want));
+        }
+    }
+
+    #[test]
+    fn a_record_with_a_field_it_lacks_doesnt_decode() {
+        let mut json =
+            serde_json::to_value(Task::new(parts(TaskState::Open, 0, None)).unwrap()).unwrap();
+        assert!(serde_json::from_value::<TaskRecord>(json.clone()).is_ok());
+        json["project"] = serde_json::json!("uwb");
+        assert!(serde_json::from_value::<TaskRecord>(json).is_err());
     }
 
     #[test]

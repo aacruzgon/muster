@@ -99,10 +99,12 @@
         "body": "DEFINE FIELD body ON note TYPE string PERMISSIONS FULL",
         "created_at": "DEFINE FIELD created_at ON note TYPE datetime PERMISSIONS FULL",
         "kind": "DEFINE FIELD kind ON note TYPE 'progress' | 'finding' | 'question' | 'report' PERMISSIONS FULL",
-        "task": "DEFINE FIELD task ON note TYPE record<task> PERMISSIONS FULL"
+        "task": "DEFINE FIELD task ON note TYPE record<task> PERMISSIONS FULL",
+        "task_rev": "DEFINE FIELD task_rev ON note TYPE u32 PERMISSIONS FULL",
+        "task_seq": "DEFINE FIELD task_seq ON note TYPE u16 PERMISSIONS FULL"
       },
       "indexes": {
-        "note_task": "DEFINE INDEX note_task ON note FIELDS task",
+        "note_task": "DEFINE INDEX note_task ON note FIELDS task, task_rev, task_seq UNIQUE",
         "note_text": "DEFINE INDEX note_text ON note FIELDS body FULLTEXT ANALYZER words BM25(1.2,0.75)"
       },
       "tables": {}
