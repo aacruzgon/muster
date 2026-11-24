@@ -42,7 +42,7 @@ Administration runs on the PC as `musterd admin`, since `musterd` already links 
 | Command | Does | Connects |
 | --- | --- | --- |
 | `musterd admin migrate` | Takes an export, then applies the missing schema migrations in order | direct, as `muster_admin` |
-| `musterd admin verify --manifest M` | Counts match the manifest, every edge points at a task, no task is in progress without a claim | direct, as `muster_admin` |
+| `musterd admin verify --manifest M` | Counts match the manifest; every field has its type and enum value, and every required or defaulted field is set, which an import doesn't check; every edge points at a task; no task is in progress without a claim ([Backup](backup-and-recovery.md#restore)) | direct, as `muster_admin` |
 | `musterd admin expire-all [--direct]` | Expires every claim | socket; `--direct` while `musterd` is stopped, as `muster_admin` |
 | `musterd admin restore-test FILE --manifest M` | Imports a plaintext export into an in-memory SurrealDB and runs `verify` | in-memory SurrealDB |
 | `musterd admin define-users` | Defines the `musterd`, `muster_admin` and `muster_backup` users from their password files: at setup and after every restore | direct, as root |
