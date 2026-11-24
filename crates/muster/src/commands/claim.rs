@@ -99,6 +99,26 @@ mod tests {
     }
 
     #[test]
+    fn the_text_forms_token_line_is_the_token_json_gives() {
+        // A repeat claim by its holder answers with the same token, in either form.
+        let rig = rig();
+        let json = rig.claim_as("w-1", &"uwb-1".parse().unwrap());
+        let out = rig.run(&["--agent", "w-1", "claim", "uwb-1"]);
+        let token_lines: Vec<&str> = out
+            .out()
+            .lines()
+            .filter_map(|l| l.strip_prefix("token: "))
+            .collect();
+        assert_eq!(token_lines, [json.token.expose()]);
+        let wire: serde_json::Value = serde_json::from_str(
+            rig.run(&["--json", "--agent", "w-1", "claim", "uwb-1"])
+                .out(),
+        )
+        .unwrap();
+        assert_eq!(wire["token"], json.token.expose());
+    }
+
+    #[test]
     fn with_no_id_it_claims_the_top_ready_task() {
         let rig = rig();
         rig.run(&["--project", "uwb", "create", "urgent", "-p", "0"])
