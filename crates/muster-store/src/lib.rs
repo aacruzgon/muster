@@ -562,8 +562,9 @@ pub trait Store: Send + Sync {
     ) -> impl Future<Output = StoreResult<Written<Task>>> + Send;
     /// Adds an edge; refuses cycles, second parents and existing edges. Bumps `rev` on
     /// both ends and `counter:graph`, and writes a `linked` event about **each** end,
-    /// with the edge as its `after`: both tasks' `rev` moves, and it is `to`'s
-    /// readiness that changes, so each task's history explains its own revision.
+    /// `from`'s first, then `to`'s, with the edge as its `after`: both tasks' `rev`
+    /// moves, and it is `to`'s readiness that changes, so each task's history explains
+    /// its own revision.
     fn link(
         &self,
         ctx: &WriteContext,
@@ -571,8 +572,8 @@ pub trait Store: Send + Sync {
         respond: Respond<'_, Link>,
     ) -> impl Future<Output = StoreResult<Written<Link>>> + Send;
     /// Removes an edge, bumping `rev` on both ends and `counter:graph`, and writes an
-    /// `unlinked` event about each end, with the edge as its `before`, as
-    /// [`Store::link`] does; refuses the `duplicates` edge of a task closed as
+    /// `unlinked` event about each end, `from`'s first, with the edge as its `before`,
+    /// as [`Store::link`] does; refuses the `duplicates` edge of a task closed as
     /// `duplicate`.
     fn unlink(
         &self,
