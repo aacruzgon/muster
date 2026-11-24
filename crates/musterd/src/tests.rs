@@ -218,6 +218,9 @@ impl Store for StatusOnly {
     async fn expire_leases(&self, _: Timestamp) -> StoreResult<Vec<ExpiredLease>> {
         self.other()
     }
+    async fn expire_all(&self, _: Timestamp) -> StoreResult<Vec<ExpiredLease>> {
+        self.other()
+    }
     async fn changes_since(
         &self,
         _: Versionstamp,
