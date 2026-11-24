@@ -52,7 +52,6 @@ mod tasks;
 #[cfg(test)]
 mod tests;
 
-
 /// The operations of `OPERATIONS` that another task serves, merged beside these routes by
 /// `lib.rs`: `GET /v1/doctor` is O2's (`doctor::router`) and `GET /v1/stream` is R4's
 /// (`stream::router`).
