@@ -30,6 +30,15 @@ The tests that matter most prove claims stay atomic under real concurrency again
 
 - **The change feed under load** (ported from [spike P0.4](spikes/p0-4.md) to S6 and R4). Writers log every attempt; a follower runs the notifier's loop with its overlap; a watchdog records stamps that became visible below one already seen; afterwards an audit re-reads the feed from the start. Every committed change is delivered, none is lost, and repeats are only those the overlap re-read. R4's version also restarts SurrealDB with the clock behind the newest stamp, and checks that `musterd` refuses writes until the clock passes it, and it measures the time from a stamp to its visibility on the PC's own disk.
 
+## The store tests in detail
+
+Ported from [spike P0.1](spikes/p0-1.md) and its audit, to S2 and S3, against `surrealkv://`:
+
+- **Id order is asked for.** Listing a project returns 1..=n in order, every time. The project holds tasks created in a shuffled order, with numbers across digit boundaries (9, 10, 100), and the list is read several times, because the unordered scan changed its order between runs (0 to 2,220 of 10,000 positions out of place) and one run can pass by luck. A second check reads the store's query text: every query that returns tasks, links or notes in id order says `ORDER BY id`, so dropping it fails even on a run where the scan happened to come back sorted. The nightly run does the first check at P0.1's scale, 10,000 tasks in a project among 50,000.
+- **Ids are integers only.** After the creates, a project's whole key range, `task:[project, NONE]..=[project, ..]`, holds only records whose number is an `int`: a query for any other type returns none. A control inserts `['uwb', '17']` and `['uwb', 17.0]` with a raw query, and the check must find them, so a check that can't see a stray id fails loudly. The number comes from `project.next_number`, an `int` (never a `u32`, which would make the id `['uwb', 1u32]`).
+- **Ids are never reused.** `Store` has no method that deletes a task, and no query in the store's text says `DELETE` on `task` or `UPSERT`s one; a second `CREATE` of an id fails.
+- **The counter is one query.** A create that fails after the increment leaves `next_number` as it was (P0.1 saw 1 → 2 when the two were separate statements), and the number issued is the counter's value before the increment.
+
 ## Fault injection
 
 A small TCP proxy sits between `musterd` and SurrealDB and can delay, drop or cut connections on command. Tests then:
