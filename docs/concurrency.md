@@ -29,13 +29,13 @@ Snapshot isolation lets two transactions each read a state the other is about to
 
 A claim is a lease of 15 minutes by default (`--lease`, from 1 second to 24 hours). The holder renews it with `muster renew`, which `rex-agent` runs from the worker's hooks on every turn, plus a timer while a turn runs long. Every claim carries a random `token`. Renewing, releasing, closing and blocking a claimed task must present it (`muster_core::decide_holder_action`), so a worker whose lease expired and was re-claimed can't close the new holder's task. That write fails with "lease lost" (exit 4). A stale token always gets exit 4, never a rule error (exit 1).
 
-Without the token, an orchestrator or you can close (never as `done`) or block a task another agent holds with `--force`. The claim ends as released, the event records who forced it, and the holder gets exit 4 on its next call. This is also how a task is taken back from a worker that hangs but still renews ([Lifecycle](lifecycle.md)).
+Without the token, an orchestrator or you can close (with any outcome, `done` included) or block a task another agent holds with `--force`. The claim ends as released, the event records who forced it, and the holder gets exit 4 on its next call. This is also how a task is taken back from a worker that hangs but still renews ([Lifecycle](lifecycle.md)).
 
 A reaper in `musterd` runs every 30 seconds and releases expired claims, one transaction per task, so one conflict never undoes the whole pass. It sets `status` back to `open`, moves the claim to `last_claim` (agent, token, epoch, `ended: expired`), writes an `expired` event, and tells the orchestrator. A claim attempt can also take over an expired lease directly (step 1), so a slow reaper never hides work.
 
 An expired lease can be renewed by its old holder, with its old token, if the task hasn't been claimed since (`muster_core::check_holder`):
 
-- the token matches `claim`, or `last_claim` with `ended: expired`; a **released** claim is dead, whether its holder, `rex-agent`, a close, a block or `--force` released it;
+- the token matches `claim`, or `last_claim` with `ended: expired`; a **released** claim is dead, whether its holder, `rex-agent`, a close, a block or `--force` released it. A block or close of a task nobody holds marks an expired `last_claim` released too, so a reaped holder can't revive the task after an `unblock` or `reopen`;
 - the epoch is unchanged;
 - the task can still be claimed: not closed, blocked or deferred, and every blocker closed. A holder whose blocker reopened while its lease was expired is refused, not revived, though a holder whose lease is still live keeps its claim.
 

@@ -34,7 +34,7 @@ Work flows left to right. A claim takes a ready task to `in_progress`; closing i
 | in\_progress → open (`release`) | the claim holder, or `rex-agent` when the worker closes or dies | the claim token |
 | in\_progress → open (expiry) | the reaper in `musterd` | the lease ran out and wasn't renewed |
 | in\_progress → closed (`close`) | the claim holder | the claim token, an outcome, a report |
-| in\_progress → closed (`close --force`) | an orchestrator or you | outcome `wontfix`, `duplicate` or `superseded` |
+| in\_progress → closed (`close --force`) | an orchestrator or you | any outcome, `done` included, and a report |
 | open or blocked → closed (`close`) | an orchestrator or you | outcome `wontfix`, `duplicate` or `superseded`; no claim exists |
 | in\_progress → blocked (`block`) | the claim holder | the claim token, a reason and what it waits on (`person`, `task`, `external`) |
 | in\_progress → blocked (`block --force`) | an orchestrator or you | a reason and what it waits on |
@@ -44,7 +44,7 @@ Work flows left to right. A claim takes a ready task to `in_progress`; closing i
 | open → open (`defer`) | anyone | a date, or `--clear`; only an `open` task can be deferred |
 | any → same (`edit`) | anyone | refused while another agent holds the claim, unless `--force` |
 
-A claim that ends by release, close, block or `--force` moves to `last_claim` as **released**; one the reaper ends, or a claim takes over, moves there as **expired**. A stale token is always "lease lost" (exit 4), never a rule error: a holder whose lease the reaper ended while it slept can still renew, close or block if nobody took the task, and a release of it succeeds without changing anything ([Concurrency](concurrency.md#leases)).
+A claim that ends by release, close, block or `--force` moves to `last_claim` as **released**; one the reaper ends, or a claim takes over, moves there as **expired**. A block or close of a task nobody holds marks an expired `last_claim` **released** too, so the reaped holder's token can't revive the task after an `unblock` or `reopen`. The decision carries the new `last_claim`, and the store writes it as given (`muster_core::HolderDecision`). A stale token is always "lease lost" (exit 4), never a rule error: a holder whose lease the reaper ended while it slept can still renew, close or block if nobody took the task, and a release of it succeeds without changing anything ([Concurrency](concurrency.md#leases)).
 
 "Who may make it" is a convention between agents. The server can't tell an orchestrator from a worker: it enforces only the machine token, the claim token and `--force` ([Security](security.md)).
 
@@ -52,6 +52,6 @@ A claim that ends by release, close, block or `--force` moves to `last_claim` as
 - **Waiting on another task** isn't `blocked`. That is what a `blocks` edge expresses, and readiness already accounts for it. `blocked` is for waiting on something Muster can't see: a person's answer, a review, an outside service. `--on task` means a task Muster doesn't track, such as an issue in another tracker.
 - **Epics** are never ready, so `ready`, `muster claim` with no id and `rex-agent spawn --next` never hand one out. The orchestrator or you close an epic by hand. Closing an epic automatically when its last subtask closes (`--auto-close`) is left for Phase 4 ([Roadmap](roadmap.md#phase-4-scale-and-convenience)).
 - **Duplicates.** Closing a task as `duplicate` requires a `duplicates` edge to the task it duplicates, so the history always points at the surviving task. That edge can't be unlinked while the duplicate stays closed.
-- **Closing a blocked task.** An orchestrator or you can close a blocked task directly, with outcome `wontfix`, `duplicate` or `superseded`. Its former holder can't, since a blocked task has no claim.
-- **Taking a task back.** A worker that is hung but still renewing keeps its claim. An orchestrator or you take the task back with `muster block ID --force --on person --reason ...`, then `muster unblock ID`: the claim ends as released, the event records who forced it, and the worker gets "lease lost" (exit 4) on its next call.
+- **Closing a blocked task.** An orchestrator or you can close a blocked task directly, with outcome `wontfix`, `duplicate` or `superseded`. Its former holder can't, since a blocked task has no claim. `done` needs a claim, and `--force` only stands in for a holder that exists, so a task nobody holds is claimed before it is closed as done.
+- **Taking a task back.** A worker that is hung but still renewing keeps its claim. An orchestrator or you take the task back with `muster block ID --force --on person --reason ...`, then `muster unblock ID`: the claim ends as released, the event records who forced it, and the worker gets "lease lost" (exit 4) on its next call. The same holds for a worker whose lease lapsed, such as one on a sleeping Mac, whether or not the reaper ended it yet. To finish the work yourself instead, `muster close ID --force --outcome done --report ...` closes it as done in one step.
 - **Reopening** clears `outcome` and `report`. Both stay in the `closed` event and as a `report` note, so nothing is lost.

@@ -17,7 +17,7 @@ The CLI (`muster`) is a thin client of one versioned HTTP API (`/v1`) served by 
 | `muster claim [ID] [--lease 15m]` | Claim the task, or the top ready task when no id is given; prints the claim token | yes |
 | `muster renew ID [--token T] [--lease 15m]` | Extend the lease, or revive an expired claim | yes |
 | `muster release ID [--token T] [--note -]` | Give the task back to ready | yes |
-| `muster close ID [--token T \| --force] [--outcome done] [--report -]` | Close with an outcome and the report; `--force` closes a task another agent holds, never as `done` | yes |
+| `muster close ID [--token T \| --force] [--outcome done] [--report -]` | Close with an outcome and the report; `--force` closes a task another agent holds, with any outcome | yes |
 | `muster block ID [--token T \| --force] --on person\|task\|external --reason TEXT` | Set blocked; a claim on the task ends; `--force` blocks a task another agent holds | yes |
 | `muster unblock ID` | Back to open | yes |
 | `muster reopen ID --why TEXT` | Reopen a closed task; the reason is kept as a note | yes |

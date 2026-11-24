@@ -23,6 +23,7 @@ The tests that matter most prove claims stay atomic under real concurrency again
 - **Claim against a new blocker.** One process claims `b` while another runs `link a blocks b`, `reopen a` or `block a`. In commit order, either the claim came first (and `b` keeps it, with the orchestrator told), or the claim was refused. A claim never commits after the change that made `b` unready.
 - **Renewal after an intervening claim.** A holds `t`; its lease expires; B claims and releases `t`; then A renews. A must get "lease lost", because `last_claim` is now B's and the epoch moved.
 - **A released token is dead.** A holds `t` and releases it (or `rex-agent` does, or `--force` blocks it); then A renews. A gets "lease lost", though nobody claimed `t` since.
+- **A take-back stops a reaped holder.** A's lease on `t` expires and the reaper ends it. The orchestrator runs `block --force` then `unblock` (or `close --outcome wontfix` then `reopen`); then A renews. A gets "lease lost", because the block or close marked its `last_claim` released.
 - **A holder repeats its claim.** A's lease on `t` expires and isn't reaped; A claims `t` again and gets its own token back, renewed, while B's claim of `t` at the same moment is refused.
 - **Lost answer.** The connection is cut after a claim commits. The CLI's retry with the same key returns the original token, and a fresh claim by the same agent returns it too.
 
