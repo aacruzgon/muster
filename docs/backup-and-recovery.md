@@ -28,7 +28,7 @@ A launchd job on the Mac (`com.alancruz.muster-backup`) runs daily at 03:00 (`St
 4. `surreal import` the export as root (importing needs the editor role, and the empty database has no users yet).
 5. Define the users again as root, from their password files: `musterd admin define-users`. The export holds them only with redacted password hashes, so without this step `musterd` and `muster_admin` can't sign in.
 6. Run `musterd admin verify`: counts match the manifest, every edge points at an existing task, no task is `in_progress` without a claim.
-7. Expire every claim with `musterd admin expire-all --direct`, which connects as `muster_admin` while `musterd` is still stopped, since no agent's lease survived the outage. Delete the notifier's cursor (`~/.local/state/muster/notifier-cursor`), since the new database's versionstamps start again, then start `musterd`. Workers that are still alive see "lease lost" and stop, as after any expiry that was taken over; their tasks are ready again.
+7. Expire every claim with `musterd admin expire-all --direct`, which connects as `muster_admin` while `musterd` is still stopped, since no agent's lease survived the outage. Delete the notifier's cursor (`~/.local/state/muster/notifier-cursor`), since the new database's versionstamps start again, then start `musterd`. The claims end as expired, so workers that are still alive revive them by renewing, as after any expiry nobody took over.
 
 Onto the Mac instead (fallback host, Topology): the same steps, with SurrealDB and `musterd` run from the Mac.
 
