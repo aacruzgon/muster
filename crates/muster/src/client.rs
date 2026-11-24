@@ -372,27 +372,32 @@ fn interpret<T: DeserializeOwned>(reply: &Reply) -> Result<T, ClientError> {
 }
 
 /// Refuses a server with a newer major API version, or one that no longer supports
-/// this CLI (exit 7). A response without the headers is let through: the check refuses
-/// what it can show is incompatible.
+/// this CLI (exit 7).
+///
+/// Both headers are required. `musterd` sends them on every response, problems and
+/// refusals included (docs/cli-and-api.md, "Versions"), so an answer without one
+/// isn't from a `musterd` this CLI can trust to be compatible: letting it through
+/// would pass the check in exactly the case it is for.
 fn check_versions(v: &Versions) -> Result<(), VersionError> {
-    if let Some(api) = &v.api {
-        let api: u16 = api.trim().parse().map_err(|_| VersionError::Unreadable {
-            header: HEADER_API_VERSION,
-        })?;
-        if api > API_VERSION {
-            return Err(VersionError::ServerNewer { server: api });
-        }
+    fn present<'a>(value: Option<&'a str>, header: &'static str) -> Result<&'a str, VersionError> {
+        value.map(str::trim).ok_or(VersionError::Missing { header })
     }
-    if let Some(min) = &v.min_cli {
-        let min = SemVer::parse(min).ok_or(VersionError::Unreadable {
-            header: HEADER_MIN_CLI_VERSION,
-        })?;
-        let ours = SemVer::parse(CLI_VERSION).expect("CARGO_PKG_VERSION is a version");
-        if min > ours {
-            return Err(VersionError::CliTooOld {
-                min: min.to_string(),
-            });
-        }
+    let api = present(v.api.as_deref(), HEADER_API_VERSION)?;
+    let min = present(v.min_cli.as_deref(), HEADER_MIN_CLI_VERSION)?;
+    let api: u16 = api.parse().map_err(|_| VersionError::Unreadable {
+        header: HEADER_API_VERSION,
+    })?;
+    if api > API_VERSION {
+        return Err(VersionError::ServerNewer { server: api });
+    }
+    let min = SemVer::parse(min).ok_or(VersionError::Unreadable {
+        header: HEADER_MIN_CLI_VERSION,
+    })?;
+    let ours = SemVer::parse(CLI_VERSION).expect("CARGO_PKG_VERSION is a version");
+    if min > ours {
+        return Err(VersionError::CliTooOld {
+            min: min.to_string(),
+        });
     }
     Ok(())
 }
@@ -485,6 +490,12 @@ pub enum VersionError {
         /// The oldest CLI the server supports.
         min: String,
     },
+    /// The answer has no version header: it isn't from a `musterd`.
+    #[error("the server's answer has no {header} header")]
+    Missing {
+        /// The header.
+        header: &'static str,
+    },
     /// A version header that isn't a version.
     #[error("the server's {header} header isn't a version")]
     Unreadable {
@@ -534,6 +545,9 @@ mod tests {
             headers: Vec<(&'static str, String)>,
             body: String,
         },
+        /// Reads the request, then answers 200 with this body and no version headers,
+        /// as something other than `musterd` would.
+        Unversioned(&'static str),
         /// Reads the request, then closes without a word: the answer was lost.
         Hang,
         /// Reads the request, then says nothing for this long.
@@ -622,6 +636,11 @@ mod tests {
                 std::thread::sleep(*d);
                 Ok(())
             }
+            Act::Unversioned(body) => write!(
+                out,
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
             Act::Answer {
                 status,
                 headers,
@@ -630,6 +649,11 @@ mod tests {
                 let mut head = format!(
                     "HTTP/1.1 {status} X\r\nConnection: close\r\nContent-Length: {}\r\n",
                     body.len()
+                );
+                // `musterd`'s version headers, which every response carries.
+                let _ = write!(
+                    head,
+                    "{HEADER_API_VERSION}: {API_VERSION}\r\n{HEADER_MIN_CLI_VERSION}: {CLI_VERSION}\r\n"
                 );
                 for (k, v) in headers {
                     let _ = write!(head, "{k}: {v}\r\n");
@@ -906,10 +930,18 @@ mod tests {
         assert!(start.elapsed() < Duration::from_millis(500));
     }
 
+    /// The version headers `musterd` sends on every response.
+    fn current() -> Versions {
+        Versions {
+            api: Some(API_VERSION.to_string()),
+            min_cli: Some(CLI_VERSION.to_owned()),
+        }
+    }
+
     fn reply(status: u16, body: &str) -> Reply {
         Reply {
             status,
-            versions: Versions::default(),
+            versions: current(),
             body: body.as_bytes().to_vec(),
         }
     }
@@ -1013,8 +1045,11 @@ mod tests {
     fn a_newer_api_or_a_server_that_dropped_this_cli_is_exit_7() {
         assert!(with_versions(Some("1"), Some("0.1.0")).is_ok());
         assert!(with_versions(Some("1"), Some(CLI_VERSION)).is_ok());
-        assert!(with_versions(None, None).is_ok());
         for (api, min) in [
+            // A response without either header isn't one `musterd` sent.
+            (None, None),
+            (Some("1"), None),
+            (None, Some(CLI_VERSION)),
             (Some("2"), None),
             (Some("1"), Some("99.0.0")),
             (Some("1"), Some("0.99.0")),
@@ -1031,7 +1066,7 @@ mod tests {
             status: 500,
             versions: Versions {
                 api: Some("9".into()),
-                min_cli: None,
+                min_cli: Some(CLI_VERSION.to_owned()),
             },
             body: b"\x00 not even json".to_vec(),
         };
@@ -1039,6 +1074,25 @@ mod tests {
             interpret::<()>(&r).unwrap_err().exit_code(),
             ExitCode::VersionMismatch
         );
+    }
+
+    #[test]
+    fn an_answer_without_version_headers_is_exit_7_and_final() {
+        let server = TestServer::start(vec![Act::Unversioned(r#"{"a":1}"#), ok("{}")]);
+        let e = client(&server)
+            .read::<serde_json::Value>("/ready", &[])
+            .unwrap_err();
+        assert!(
+            matches!(
+                e,
+                ClientError::Version(VersionError::Missing {
+                    header: HEADER_API_VERSION
+                })
+            ),
+            "{e}"
+        );
+        assert_eq!(e.exit_code(), ExitCode::VersionMismatch);
+        assert_eq!(server.seen().len(), 1);
     }
 
     #[test]
