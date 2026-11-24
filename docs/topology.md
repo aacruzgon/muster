@@ -8,9 +8,13 @@ Both machines reach one `musterd` on the PC over Tailscale, and only `musterd` r
 | --- | --- | --- |
 | SurrealDB (`surreal start`) | `127.0.0.1:8000` on the PC | `musterd` only |
 | `musterd` API | `100.99.23.103:7070`, the PC's tailnet address | `muster` on both machines, as `http://acruzdebian:7070` |
-| `musterd` admin | a Unix socket, `$XDG_RUNTIME_DIR/musterd/admin.sock` (created through systemd's `RuntimeDirectory=`) | `musterd admin` on the PC ([CLI and API](cli-and-api.md#administration)) |
+| `musterd` admin | a Unix socket, `$XDG_RUNTIME_DIR/musterd/admin.sock`, in a directory systemd creates with `RuntimeDirectory=musterd` and `RuntimeDirectoryMode=0700` (the socket itself is `0775`, so the directory is what keeps other users out) | `musterd admin` on the PC ([CLI and API](cli-and-api.md#administration)) |
 
-`musterd` binds only the tailnet address, never `0.0.0.0`, so nothing on the home LAN or the internet can reach it. Tailscale encrypts the traffic between machines with WireGuard, which is why `musterd` serves plain HTTP. The Mac reaches the PC directly on the LAN at home, and through Tailscale's relays elsewhere.
+`musterd` binds only the tailnet address, never `0.0.0.0`, so nothing on the home LAN or the internet can reach it. [Spike P0.9](spikes/p0-9.md) checked the bind on the PC, as a normal user with no capabilities:
+
+- **With `IP_FREEBIND`** the bind to the address succeeds before Tailscale has brought it up, the listener accepts once the address appears, and it keeps accepting after the address leaves and returns. Without it the bind fails with `EADDRNOTAVAIL`. `musterd` builds the listener with `socket2` (feature `all`): `set_freebind_v4(true)` behind `#[cfg(target_os = "linux")]`, then `set_nonblocking(true)` and `tokio::net::TcpListener::from_std`. Only IPv4 is bound.
+- **The address is checked at startup.** `IP_FREEBIND` binds any IPv4 address without an error, a typo included (P0.9 bound `1.2.3.4`), so `musterd` refuses to start unless the configured address is in Tailscale's range, `100.64.0.0/10`, or is `127.0.0.1` (for tests).
+- **On WhoIs,** see [Security](security.md#who-can-reach-what). Tailscale encrypts the traffic between machines with WireGuard, which is why `musterd` serves plain HTTP. The Mac reaches the PC directly on the LAN at home, and through Tailscale's relays elsewhere.
 
 ## When something is down
 
@@ -22,10 +26,12 @@ Both machines reach one `musterd` on the PC over Tailscale, and only `musterd` r
 | `musterd` crashed | Exit 6 until systemd restarts it, within 5 s | Nothing is lost; every write either committed or never happened |
 | SurrealDB crashed | `musterd`'s `/readyz` fails and commands exit 6 | SurrealKV replays its log on restart; committed writes survive (N5) |
 | The PC's disk failed | Exit 6 | Restore the last export onto a rebuilt PC, or onto the Mac ([Backup](backup-and-recovery.md)) |
+| A machine's Tailscale node key expired | That machine is off the tailnet until it logs in again; its commands exit 6 | As for Tailscale being down. Key expiry is disabled for both machines in the admin console, so this shouldn't happen ([Operations](operations.md#install-and-update)); `muster doctor` warns while a key has an expiry |
+| The PC's clock is behind the change feed (a clock step back, then a SurrealDB restart) | Writes exit 5 (busy) until the clock passes the newest versionstamp; reads work | Nothing is written, so the notifier can't skip a commit ([ADR 0004](decisions/0004-notifications-from-the-change-feed.md)) |
 
 The CLI never queues a write for later and never answers from a cache when the server is unreachable. An agent that gets exit 6 reports it and stops claiming, which keeps "one source of truth" literally true.
 
 **Fallback host.** If the PC is gone for days, the Mac can run `musterd` and SurrealDB from the last export (under launchd, `deploy/launchd/`), and both machines' configs point at it with one change (`server = "http://alans-macbook-pro:7070"`). This is a manual, documented step, not automatic failover: two live servers would recreate the very split that one server exists to avoid. Two things work differently on macOS, and the fallback steps cover both:
 
-- `IP_FREEBIND` exists only on Linux, so on the Mac `musterd` retries the bind until Tailscale has brought the address up.
+- `IP_FREEBIND` exists only on Linux, and macOS has no equivalent (no `IP_BINDANY` either), so on the Mac `musterd` retries the bind until Tailscale has brought the address up. It retries only on `EADDRNOTAVAIL` (errno 49 on macOS), with backoff from 1 second doubling to 10, logging each failure at `warn` with the address; any other error, such as `EADDRINUSE` or `EACCES`, is fatal, and it never falls back to `0.0.0.0`. Until the bind works nothing listens, `/healthz` and `/readyz` included, so a probe sees the connection refused. Whether a macOS listener survives the address leaving and returning is untested, so the fallback steps say to restart the launchd job if `musterd` stops answering after a Tailscale restart.
 - The Tailscale app's local API is a TCP port with a same-user token, not a socket any user can read, so `musterd` asks for WhoIs through the local client (`tailscale whois --json`) instead.
