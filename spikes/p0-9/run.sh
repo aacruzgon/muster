@@ -14,7 +14,7 @@ if [ "${1:-}" = tailnet ]; then
   "$BIN" listen "$IP" "$PORT" freebind 1 > /tmp/p0-9-tailnet.out & PID=$!
   sleep 1; cat /tmp/p0-9-tailnet.out
   ssh alancruz@alans-macbook-pro "nc -vz $IP $PORT" 2>&1 || true
-  wait $PID; cat /tmp/p0-9-tailnet.out
+  wait $PID; cat /tmp/p0-9-tailnet.out; rm -f /tmp/p0-9-tailnet.out
   exit
 fi
 

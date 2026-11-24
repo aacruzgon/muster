@@ -34,10 +34,15 @@ fn bind_listener(addr: SocketAddr, freebind: bool) -> std::io::Result<TcpListene
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 5 {
-        eprintln!("usage: {} bind|listen <addr> <port> freebind|plain [N]", args[0]);
+        eprintln!(
+            "usage: {} bind|listen <addr> <port> freebind|plain [N]",
+            args[0]
+        );
         return ExitCode::from(2);
     }
-    let addr: SocketAddr = format!("{}:{}", args[2], args[3]).parse().expect("addr:port");
+    let addr: SocketAddr = format!("{}:{}", args[2], args[3])
+        .parse()
+        .expect("addr:port");
     let freebind = args[4] == "freebind";
     let listener = match bind_listener(addr, freebind) {
         Ok(l) => l,
@@ -51,16 +56,18 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     let limit: Option<u32> = args.get(5).and_then(|n| n.parse().ok());
-    let mut seen = 0;
     std::io::stdout().flush().ok();
-    for conn in listener.incoming() {
+    for (seen, conn) in listener.incoming().enumerate() {
         match conn {
-            Ok(s) => println!("accepted: peer {} -> local {}", s.peer_addr().unwrap(), s.local_addr().unwrap()),
+            Ok(s) => println!(
+                "accepted: peer {} -> local {}",
+                s.peer_addr().unwrap(),
+                s.local_addr().unwrap()
+            ),
             Err(e) => println!("accept failed: {e}"),
         }
         std::io::stdout().flush().ok();
-        seen += 1;
-        if limit.is_some_and(|n| seen >= n) {
+        if limit.is_some_and(|n| seen + 1 >= n as usize) {
             break;
         }
     }
