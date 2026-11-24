@@ -208,9 +208,10 @@ impl Rig {
         std::fs::canonicalize(dir).unwrap()
     }
 
-    /// The directory of the project cache.
+    /// The directory of the project cache: `$XDG_CACHE_HOME/muster`, where the
+    /// environment the rig gives a command puts it.
     pub fn cache(&self) -> PathBuf {
-        self.home.path().join("cache")
+        self.home.path().join("cache").join("muster")
     }
 
     /// Makes the working directory a git repository, with an `origin` remote if given.
@@ -266,6 +267,7 @@ impl Rig {
         let environment = Environment {
             home: Some(self.home.path().to_owned()),
             xdg_config_home: Some(self.home.path().to_owned()),
+            xdg_cache_home: Some(self.home.path().join("cache")),
             project: env.project.clone(),
             claim,
         };
@@ -305,6 +307,7 @@ impl Rig {
         let environment = Environment {
             home: Some(self.home.path().to_owned()),
             xdg_config_home: Some(self.home.path().to_owned()),
+            xdg_cache_home: Some(self.home.path().join("cache")),
             project: env.project.clone(),
             claim: EnvClaim::new(env.task.clone(), env.token.clone()),
         };
@@ -332,6 +335,7 @@ impl Rig {
         let environment = Environment {
             home: Some(self.home.path().to_owned()),
             xdg_config_home: Some(self.home.path().to_owned()),
+            xdg_cache_home: Some(self.home.path().join("cache")),
             ..Environment::default()
         };
         let cli = Cli::parse_with_claim(["muster", "status"], &environment.claim).unwrap();

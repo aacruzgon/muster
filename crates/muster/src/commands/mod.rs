@@ -4,7 +4,7 @@
 //! (docs/roadmap.md: C2, C3, and the later tasks that own `watch`, `export` and
 //! `doctor`) each edit only their own module, and [`shared`] for code several of them
 //! use. A command gets the [`Context`]: the
-//! client, who is acting, `--json` and the project's sources. Its arguments are the
+//! client, who is acting, how to print ([`Output`]) and the project's sources. Its arguments are the
 //! ones [`crate::cli`] declares.
 
 use muster_core::{AgentId, AgentKind, ProjectKey};
@@ -41,13 +41,22 @@ pub mod unblock;
 pub mod unlink;
 pub mod watch;
 
+/// How a command prints its answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Output {
+    /// For a person: lines of text.
+    Human,
+    /// `--json`: one JSON document on stdout, one line.
+    Json,
+}
+
 /// What a command that talks to `musterd` is given.
 #[derive(Debug)]
 pub struct Context {
     /// The client of `musterd`, acting as [`Context::agent`].
     pub client: Client,
-    /// `--json`: print one JSON document on stdout.
-    pub json: bool,
+    /// How the answer is printed: `--json` makes it one JSON document on stdout.
+    pub output: Output,
     server: ServerUrl,
     project: Option<ProjectKey>,
     environment: Environment,
@@ -69,10 +78,20 @@ impl Context {
         Ok(Self {
             server: settings.server.clone(),
             client: Client::new(settings.server, settings.token, identity, kind),
-            json: globals.json,
+            output: if globals.json {
+                Output::Json
+            } else {
+                Output::Human
+            },
             project: globals.project.clone(),
             environment: environment.clone(),
         })
+    }
+
+    /// The directory of what the CLI keeps between runs, from the environment this
+    /// invocation was given; none, and nothing is cached.
+    pub fn cache_dir(&self) -> Option<std::path::PathBuf> {
+        self.environment.cache_dir()
     }
 
     /// The agent this invocation acts as: `<machine>:<name>`.

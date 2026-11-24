@@ -15,7 +15,7 @@ use crate::error::CliError;
 /// # Errors
 /// What the request fails with.
 pub fn run(ctx: &Context, args: &ListArgs) -> Result<(), CliError> {
-    shared::with_process(|host| execute(ctx, args, host))
+    shared::with_process(ctx, |host| execute(ctx, args, host))
 }
 
 pub(super) fn execute(ctx: &Context, args: &ListArgs, host: &mut Host<'_>) -> Result<(), CliError> {
@@ -33,7 +33,7 @@ pub(super) fn execute(ctx: &Context, args: &ListArgs, host: &mut Host<'_>) -> Re
         query.push(("claimed_by", ctx.agent().to_string()));
     }
     let list: TaskList = shared::get(ctx, "/tasks", &query)?;
-    host.emit(ctx.json, &list, |out| format::task_list(out, &list.tasks))
+    host.emit(ctx.output, &list, |out| format::task_list(out, &list.tasks))
 }
 
 /// The wire spelling of a status, which is also the command line's.

@@ -16,7 +16,7 @@
 //! `MemStore` (the `testing` module).
 
 use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use jiff::Timestamp;
 use muster_api::Method;
@@ -24,7 +24,7 @@ use muster_core::{ClaimToken, ExitCode, ProjectKey, TitleError};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use super::Context;
+use super::{Context, Output};
 use crate::config::ConfigError;
 use crate::error::CliError;
 
@@ -130,16 +130,18 @@ impl core::fmt::Debug for Host<'_> {
     }
 }
 
-/// Runs `command` with the process's own standard input and output, its current
-/// directory, and `$XDG_CACHE_HOME/muster` (else `~/.cache/muster`) for the cache.
+/// Runs `command` with the process's own standard input and output and its current
+/// directory, and the cache directory `ctx`'s environment names
+/// ([`Context::cache_dir`]).
 ///
 /// # Errors
 /// What `command` fails with, or that the current directory can't be found.
 pub fn with_process(
+    ctx: &Context,
     command: impl FnOnce(&mut Host<'_>) -> Result<(), CliError>,
 ) -> Result<(), CliError> {
     let dir = std::env::current_dir().map_err(CommandError::NoDirectory)?;
-    let cache = cache_dir();
+    let cache = ctx.cache_dir();
     let stdin = io::stdin();
     let stdout = io::stdout();
     let (mut input, mut output) = (stdin.lock(), stdout.lock());
@@ -153,19 +155,6 @@ pub fn with_process(
     host.flush()
 }
 
-/// `$XDG_CACHE_HOME/muster`, or `~/.cache/muster`; a relative directory is ignored, as the
-/// XDG specification says.
-fn cache_dir() -> Option<PathBuf> {
-    let absolute = |name: &str| {
-        std::env::var_os(name)
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-    };
-    absolute("XDG_CACHE_HOME")
-        .or_else(|| absolute("HOME").map(|home| home.join(".cache")))
-        .map(|dir| dir.join("muster"))
-}
-
 /// Whether a write failed only because whoever reads the output has gone (`muster ready
 /// | head -1`): that isn't an error, there is nobody left to tell.
 fn reader_gone(e: &io::Error) -> bool {
@@ -173,22 +162,21 @@ fn reader_gone(e: &io::Error) -> bool {
 }
 
 impl Host<'_> {
-    /// Prints the answer: `value` as one line of JSON with `--json`, else `human`.
+    /// Prints the answer: `value` as one line of JSON for [`Output::Json`], else `human`.
     ///
     /// # Errors
     /// When the output can't be written.
     pub fn emit<T: Serialize>(
         &mut self,
-        json: bool,
+        output: Output,
         value: &T,
         human: impl FnOnce(&mut dyn Write) -> io::Result<()>,
     ) -> Result<(), CliError> {
-        let written = if json {
-            serde_json::to_writer(&mut *self.stdout, value)
+        let written = match output {
+            Output::Json => serde_json::to_writer(&mut *self.stdout, value)
                 .map_err(io::Error::from)
-                .and_then(|()| writeln!(self.stdout))
-        } else {
-            human(&mut *self.stdout)
+                .and_then(|()| writeln!(self.stdout)),
+            Output::Human => human(&mut *self.stdout),
         };
         written
             .or_else(|e| if reader_gone(&e) { Ok(()) } else { Err(e) })
@@ -357,7 +345,7 @@ mod tests {
         }
     }
 
-    fn emit_to(kind: io::ErrorKind, json: bool) -> Result<(), CliError> {
+    fn emit_to(kind: io::ErrorKind, how: Output) -> Result<(), CliError> {
         let mut input = &b""[..];
         let mut output = Closed(kind);
         let dir = std::env::temp_dir();
@@ -367,23 +355,29 @@ mod tests {
             dir: &dir,
             cache: None,
         };
-        host.emit(json, &1, |out| writeln!(out, "one"))?;
+        host.emit(how, &1, |out| writeln!(out, "one"))?;
         host.flush()
     }
 
     #[test]
     fn a_reader_that_went_away_is_not_an_error_and_a_broken_output_is_internal() {
-        for json in [false, true] {
-            emit_to(io::ErrorKind::BrokenPipe, json).unwrap();
-            let e = emit_to(io::ErrorKind::PermissionDenied, json).unwrap_err();
+        for how in [Output::Human, Output::Json] {
+            emit_to(io::ErrorKind::BrokenPipe, how).unwrap();
+            let e = emit_to(io::ErrorKind::PermissionDenied, how).unwrap_err();
             assert_eq!(e.exit_code(), ExitCode::Internal);
         }
     }
 
     #[test]
+    fn a_command_is_given_the_cache_directory_its_environment_names() {
+        let rig = Rig::new();
+        assert_eq!(rig.context().cache_dir(), Some(rig.cache()));
+    }
+
+    #[test]
     fn json_is_one_compact_line_ending_in_a_newline() {
         let (r, out) = host_with(b"", |h| {
-            h.emit(true, &serde_json::json!({"a": [1, 2]}), |_| Ok(()))
+            h.emit(Output::Json, &serde_json::json!({"a": [1, 2]}), |_| Ok(()))
         });
         r.unwrap();
         assert_eq!(out, b"{\"a\":[1,2]}\n");

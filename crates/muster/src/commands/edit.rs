@@ -20,7 +20,7 @@ use muster_api::Method;
 /// # Errors
 /// Exit 1 for nothing to change or a refused field; what the request fails with.
 pub fn run(ctx: &Context, args: &EditArgs) -> Result<(), CliError> {
-    shared::with_process(|host| execute(ctx, args, host))
+    shared::with_process(ctx, |host| execute(ctx, args, host))
 }
 
 /// The labels to add and to remove.
@@ -71,7 +71,7 @@ pub(super) fn execute(ctx: &Context, args: &EditArgs, host: &mut Host<'_>) -> Re
     let task: TaskView =
         ctx.client
             .write(Method::Patch, &shared::task_path(&args.id, ""), &body)?;
-    host.emit(ctx.json, &task, |out| format::done(out, "edited", &task))
+    host.emit(ctx.output, &task, |out| format::done(out, "edited", &task))
 }
 
 #[cfg(test)]

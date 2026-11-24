@@ -16,7 +16,7 @@ use crate::error::CliError;
 /// # Errors
 /// What the request fails with.
 pub fn run(ctx: &Context, args: &SearchArgs) -> Result<(), CliError> {
-    shared::with_process(|host| execute(ctx, args, host))
+    shared::with_process(ctx, |host| execute(ctx, args, host))
 }
 
 pub(super) fn execute(
@@ -32,7 +32,7 @@ pub(super) fn execute(
         query.push(("project", project.to_string()));
     }
     let results: SearchResults = shared::get(ctx, "/search", &query)?;
-    host.emit(ctx.json, &results, |out| {
+    host.emit(ctx.output, &results, |out| {
         format::search_hits(out, &results.hits)
     })
 }

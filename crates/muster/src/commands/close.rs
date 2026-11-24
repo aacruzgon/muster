@@ -18,7 +18,7 @@ use crate::error::CliError;
 /// What the request fails with: exit 3 when another agent holds the task and `--force`
 /// wasn't given, exit 4 when the lease was lost.
 pub fn run(ctx: &Context, args: &CloseArgs) -> Result<(), CliError> {
-    shared::with_process(|host| execute(ctx, args, host))
+    shared::with_process(ctx, |host| execute(ctx, args, host))
 }
 
 const fn outcome(o: OutcomeArg) -> Outcome {
@@ -42,7 +42,7 @@ pub(super) fn execute(
         report: host.text(args.report.as_deref())?,
     };
     let task: TaskView = shared::post(ctx, &shared::task_path(&args.id, "/close"), &body)?;
-    host.emit(ctx.json, &task, |out| format::done(out, "closed", &task))
+    host.emit(ctx.output, &task, |out| format::done(out, "closed", &task))
 }
 
 #[cfg(test)]

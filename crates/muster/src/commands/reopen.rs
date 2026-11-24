@@ -12,7 +12,7 @@ use crate::error::CliError;
 /// # Errors
 /// What the request fails with.
 pub fn run(ctx: &Context, args: &ReopenArgs) -> Result<(), CliError> {
-    shared::with_process(|host| execute(ctx, args, host))
+    shared::with_process(ctx, |host| execute(ctx, args, host))
 }
 
 pub(super) fn execute(
@@ -24,7 +24,9 @@ pub(super) fn execute(
         why: args.why.clone(),
     };
     let task: TaskView = shared::post(ctx, &shared::task_path(&args.id, "/reopen"), &body)?;
-    host.emit(ctx.json, &task, |out| format::done(out, "reopened", &task))
+    host.emit(ctx.output, &task, |out| {
+        format::done(out, "reopened", &task)
+    })
 }
 
 #[cfg(test)]

@@ -19,7 +19,7 @@ use crate::error::CliError;
 /// # Errors
 /// Exit 1 for an `--until` that isn't a time; what the request fails with.
 pub fn run(ctx: &Context, args: &DeferArgs) -> Result<(), CliError> {
-    shared::with_process(|host| execute(ctx, args, host))
+    shared::with_process(ctx, |host| execute(ctx, args, host))
 }
 
 /// An RFC 3339 time, or a date as midnight UTC.
@@ -50,7 +50,7 @@ pub(super) fn execute(
         &shared::task_path(&args.id, "/defer"),
         &DeferBody { until },
     )?;
-    host.emit(ctx.json, &task, |out| {
+    host.emit(ctx.output, &task, |out| {
         format::done(
             out,
             if until.is_some() {

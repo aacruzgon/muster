@@ -17,12 +17,12 @@ const CLI_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// # Errors
 /// What the request fails with.
 pub fn run(ctx: &Context) -> Result<(), CliError> {
-    shared::with_process(|host| execute(ctx, host))
+    shared::with_process(ctx, |host| execute(ctx, host))
 }
 
 pub(super) fn execute(ctx: &Context, host: &mut Host<'_>) -> Result<(), CliError> {
     let status: ServerStatus = shared::get(ctx, "/status", &[])?;
-    host.emit(ctx.json, &status, |out| {
+    host.emit(ctx.output, &status, |out| {
         format::status(out, &status, CLI_VERSION)
     })
 }

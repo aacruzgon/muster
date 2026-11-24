@@ -15,7 +15,7 @@ use crate::error::CliError;
 /// # Errors
 /// What reading the note or the request fails with.
 pub fn run(ctx: &Context, args: &NoteArgs) -> Result<(), CliError> {
-    shared::with_process(|host| execute(ctx, args, host))
+    shared::with_process(ctx, |host| execute(ctx, args, host))
 }
 
 /// A note's kind as the API spells it.
@@ -34,7 +34,7 @@ pub(super) fn execute(ctx: &Context, args: &NoteArgs, host: &mut Host<'_>) -> Re
         body: host.stdin_text()?,
     };
     let note: NoteView = shared::post(ctx, &shared::task_path(&args.id, "/notes"), &body)?;
-    host.emit(ctx.json, &note, |out| format::noted(out, &note))
+    host.emit(ctx.output, &note, |out| format::noted(out, &note))
 }
 
 #[cfg(test)]
