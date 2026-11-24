@@ -1005,9 +1005,8 @@ async fn over_a_real_socket_a_peer_the_daemon_doesnt_know_is_refused() {
         panic!("not v4")
     };
     let config = config();
-    // The daemon knows the server's node (so the owner is known) but not the client's
-    // address, 127.0.0.1... which is the same address here, so shadow it as unknown by
-    // giving the server's node a different address.
+    // The daemon knows neither the client's address, 127.0.0.1, nor (the same address here)
+    // the server's; the client's is asked first, so the answer is the client's refusal.
     let peers = FixedPeers::new().with(
         IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)),
         "acruzdebian",
