@@ -6,8 +6,8 @@
 //!
 //! A model of the store applies each decision as docs/concurrency.md says, writing
 //! the `last_claim` the decision carries as given: a claim's, a renewal's, the
-//! reaper's and every holder action's. For a claim, a revive and the reaper, it also
-//! checks that value against the one the docs give. Beside it, the test keeps its own
+//! reaper's and every holder action's, and it checks each against the value the docs
+//! give (docs/data-model.md). Beside it, the test keeps its own
 //! account of every token — live, revivable (its claim expired, nothing since) or
 //! dead — from the rules in docs/lifecycle.md and ADR 0003, and checks after every
 //! step that:
@@ -137,6 +137,28 @@ fn slot(w: Who) -> usize {
 
 fn policy() -> LeasePolicy {
     LeasePolicy::default()
+}
+
+/// `l`, marked released: how a claim that ends, or an expired `last_claim` a block or
+/// close takes back, is recorded.
+fn released(l: &LastClaim) -> LastClaim {
+    LastClaim {
+        ended: ClaimEnd::Released,
+        ..l.clone()
+    }
+}
+
+/// An `Err` unless a decision's `last_claim` is the one the docs give.
+fn expect_last(
+    what: &str,
+    got: Option<&LastClaim>,
+    docs: Option<&LastClaim>,
+) -> Result<(), String> {
+    if got == docs {
+        Ok(())
+    } else {
+        Err(format!("{what} left last_claim {got:?}, not {docs:?}"))
+    }
 }
 
 impl World {
@@ -486,6 +508,16 @@ impl World {
                 if truth != Truth::Live {
                     return Err(format!("a {truth:?} token's {action:?} applied"));
                 }
+                // The holder's claim ends, as released.
+                let c = self
+                    .task
+                    .claim()
+                    .ok_or("a token's Apply on a task nobody holds")?;
+                expect_last(
+                    &format!("{action:?}"),
+                    last_claim.as_ref(),
+                    Some(&LastClaim::of(c, ClaimEnd::Released)),
+                )?;
                 self.set(&token, Truth::Dead);
                 let state = self.state_for(to, outcome);
                 self.write(state, last_claim, epoch);
@@ -495,6 +527,13 @@ impl World {
                 if truth != Truth::Revivable {
                     return Err(format!("a {truth:?} token revived the task to {action:?}"));
                 }
+                // Revived and ended in one transaction: the claim ends as released.
+                let docs = self.task.last_claim().map(released);
+                expect_last(
+                    &format!("a revived {action:?}"),
+                    last_claim.as_ref(),
+                    docs.as_ref(),
+                )?;
                 self.set(&token, Truth::Dead);
                 let state = self.state_for(to, outcome);
                 self.write(state, last_claim, epoch);
@@ -504,6 +543,8 @@ impl World {
                 if truth != Truth::Revivable || action != HolderAction::Release {
                     return Err(format!("ReleaseExpired for a {truth:?} token's {action:?}"));
                 }
+                let docs = self.task.last_claim().map(released);
+                expect_last("ReleaseExpired", Some(&last_claim), docs.as_ref())?;
                 self.set(&token, Truth::Dead);
                 let state = self.task.state().clone();
                 self.write(state, Some(last_claim), epoch);
@@ -539,6 +580,13 @@ impl World {
                 if self.task.claim().is_some() {
                     return Err("an unforced or forced Apply on a held task".into());
                 }
+                // A block or close of a task nobody holds marks its last claim released.
+                let docs = self.task.last_claim().map(released);
+                expect_last(
+                    &format!("an unheld {action:?}"),
+                    last_claim.as_ref(),
+                    docs.as_ref(),
+                )?;
                 // A take-back: a reaped holder can't revive the task afterwards.
                 self.kill_all();
                 let state = self.state_for(to, outcome);
