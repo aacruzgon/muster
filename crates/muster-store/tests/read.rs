@@ -25,8 +25,9 @@ use muster_core::{
     Revision, Status, SystemActor, Task, TaskId, TaskKind, TaskState, Title, assess,
 };
 use muster_store::{Missing, ReadyQuery, SchemaVersion, Store, StoreError, TaskFilter};
+use muster_testkit::surreal::Storage;
 use runtime::run;
-use seed::{env, note, project, put, relate};
+use seed::{env, env_on, note, project, put, relate};
 
 /// A task with every field at its default: open, unclaimed, priority 2, kind `task`.
 fn parts(id: &str) -> muster_core::TaskParts {
@@ -377,7 +378,7 @@ fn tasks_filters_by_project_status_labels_and_claimer_in_id_order() {
 #[test]
 fn a_project_lists_its_tasks_in_id_order_whatever_the_order_they_were_created_in() {
     run(|| async {
-        let Some((server, store)) = env().await else {
+        let Some((server, store)) = env_on(Storage::SurrealKv).await else {
             return;
         };
         for p in ["ord", "or", "ord2"] {
@@ -443,7 +444,7 @@ fn a_project_lists_its_tasks_in_id_order_whatever_the_order_they_were_created_in
 #[test]
 fn notes_and_links_come_back_in_their_order_whatever_the_order_they_were_created_in() {
     run(|| async {
-        let Some((server, store)) = env().await else {
+        let Some((server, store)) = env_on(Storage::SurrealKv).await else {
             return;
         };
         project(&server, "uwb").await;

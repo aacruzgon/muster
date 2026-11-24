@@ -159,9 +159,15 @@ pub(crate) fn as_user(server: &ScratchServer, login: &Login) -> ConnectOptions {
     )
 }
 
-/// A migrated server and the store, signed in as `musterd`; `None` to skip.
+/// A migrated `memory` server and the store, signed in as `musterd`; `None` to skip.
 pub(crate) async fn env() -> Option<(ScratchServer, SurrealStore)> {
-    let server = ScratchServer::start_or_skip(Storage::Memory).await?;
+    env_on(Storage::Memory).await
+}
+
+/// The same on `storage`: `surrealkv:`, production's engine, for the id-order tests, since
+/// P0.1 saw its unordered scan change order between runs (docs/testing.md).
+pub(crate) async fn env_on(storage: Storage) -> Option<(ScratchServer, SurrealStore)> {
+    let server = ScratchServer::start_or_skip(storage).await?;
     let admin = Connection::open(&as_user(&server, server.muster_admin().unwrap()))
         .await
         .unwrap();
