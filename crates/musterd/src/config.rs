@@ -264,7 +264,10 @@ lease = "PT20M"
     #[test]
     fn a_complete_file_is_read_and_a_partial_leases_table_keeps_its_other_defaults() {
         let c = parse(FULL).unwrap();
-        assert_eq!(c.bind, "100.99.23.103:7070".parse().unwrap());
+        assert_eq!(
+            c.bind,
+            "100.99.23.103:7070".parse::<SocketAddrV4>().unwrap()
+        );
         assert_eq!(c.allowed_peers, ["alans-macbook-pro", "acruzdebian"]);
         assert_eq!(
             c.machine_tokens,
