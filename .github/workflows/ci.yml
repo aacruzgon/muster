@@ -46,8 +46,10 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       # The tests that need a real server (the testkit's throwaway SurrealDB, docs/testing.md) run
-      # on the pinned release of ADR 0001. The checksum is GitHub's asset digest for
-      # surreal-v4.0.1.linux-amd64.tgz. A new version changes SURREAL_VERSION, the checksum and
+      # on the pinned release of ADR 0001. The checksum is the SHA-256 of
+      # surreal-v4.0.1.linux-amd64.tgz, which is GitHub's asset digest and was confirmed by
+      # downloading and hashing it. The tarball holds one file, `surreal`, at its top level, and
+      # only that member is extracted. A new version changes SURREAL_VERSION, the checksum and
       # PINNED_VERSION in muster-testkit's surreal.rs together. MUSTER_REQUIRE_SURREAL=1 makes a
       # missing or wrong binary fail those tests instead of skipping them.
       - name: Install SurrealDB
@@ -61,11 +63,9 @@ jobs:
           curl -fsSL -o "$dir/surreal.tgz" \
             "https://github.com/surrealdb/surrealdb/releases/download/v$SURREAL_VERSION/surreal-v$SURREAL_VERSION.linux-amd64.tgz"
           echo "$SURREAL_SHA256  $dir/surreal.tgz" | sha256sum --check --strict
-          mkdir "$dir/unpacked"
-          tar -xzf "$dir/surreal.tgz" -C "$dir/unpacked"
-          bin="$(find "$dir/unpacked" -type f -name surreal | head -n 1)"
-          test -n "$bin"
-          chmod +x "$bin"
+          tar -xzf "$dir/surreal.tgz" -C "$dir" --no-same-owner surreal
+          bin="$dir/surreal"
+          test -f "$bin" && test -x "$bin"
           "$bin" version
           echo "MUSTER_SURREAL_BIN=$bin" >> "$GITHUB_ENV"
           echo "MUSTER_REQUIRE_SURREAL=1" >> "$GITHUB_ENV"
