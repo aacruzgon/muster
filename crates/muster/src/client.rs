@@ -1196,18 +1196,32 @@ mod tests {
     #[test]
     fn a_refused_connection_ends_in_connection_refused_whatever_the_last_attempt_had_left() {
         let port = RefusingPort::hold();
-        // An attempt may take longer than the deadline leaves, so the last one is cut
-        // short, as it is in a real run; every run still ends in the refusal.
+        // An attempt may take longer than the deadline leaves, so every attempt is cut
+        // short, the last one to the few milliseconds left; every run still ends in the
+        // refusal. The deadline is long enough for a loaded machine to see one: given
+        // 60 ms, a starved first attempt ran out of time before it was refused, and the
+        // deadline's own timeout is then the right answer. The runs go side by side, so the
+        // test takes one deadline and not thirty.
         let policy = Policy {
-            attempt: Duration::from_millis(250),
-            deadline: Duration::from_millis(60),
+            attempt: Duration::from_secs(2),
+            deadline: Duration::from_secs(1),
             backoff: Duration::from_millis(4),
         };
-        for run in 0..30 {
-            let c = client_at(port.addr, policy);
-            let e = c.read::<serde_json::Value>("/status", &[]).unwrap_err();
+        let ends: Vec<ClientError> = std::thread::scope(|s| {
+            let runs: Vec<_> = (0..30)
+                .map(|_| {
+                    s.spawn(|| {
+                        client_at(port.addr, policy)
+                            .read::<serde_json::Value>("/status", &[])
+                            .unwrap_err()
+                    })
+                })
+                .collect();
+            runs.into_iter().map(|run| run.join().unwrap()).collect()
+        });
+        for (run, e) in ends.iter().enumerate() {
             // The refusal, and so never the deadline's own timeout.
-            assert!(is_refusal(&e), "run {run}: {e:?}");
+            assert!(is_refusal(e), "run {run}: {e:?}");
             assert!(e.to_string().contains("no answer from"), "{e}");
         }
     }
