@@ -1,6 +1,7 @@
 //! `SurrealStore` through its public API, on an embedded `mem://` database: every `Store`
 //! method reaches its task's module and, until that task lands, refuses with its typed
-//! "not implemented" error, writing nothing.
+//! "not implemented" error, writing nothing. The reads (S2) and the creates, edits and links
+//! (S3) have landed; `tests/read.rs`, `tests/write.rs` and `tests/racing_links.rs` test them.
 
 #[path = "support/runtime.rs"]
 mod runtime;
@@ -14,13 +15,13 @@ use muster_core::{
     Lease, NoteKind, NoticeKind, Outcome, ProjectKey, ProjectName, RepoMatch, SearchText,
     Subscription, TaskId, Versionstamp,
 };
-use muster_store::PendingTask::{S2, S4, S5, S6};
+use muster_store::PendingTask::{S4, S5, S6};
 use muster_store::migrate::{self, MigrationReport};
 use muster_store::schema::{self, MIGRATIONS};
 use muster_store::{
     AgentReport, BlockRequest, ClaimRequest, ClaimTarget, CloseRequest, ConnectOptions, Connection,
-    Credentials, NotImplemented, ReadyQuery, RequestHash, SchemaVersion, Store, StoreError,
-    StoredResponse, SurrealStore, TaskFilter, WriteContext,
+    Credentials, NotImplemented, RequestHash, SchemaVersion, Store, StoreError, StoredResponse,
+    SurrealStore, WriteContext,
 };
 use runtime::run;
 
@@ -81,11 +82,6 @@ fn every_store_method_names_the_task_that_implements_it() {
         let token = ClaimToken::from_hex("ab".repeat(32)).unwrap();
         let one = NonZeroU32::MIN;
         let now = Timestamp::now();
-        let ready = ReadyQuery {
-            project: Some(key.clone()),
-            labels: BTreeSet::new(),
-            limit: one,
-        };
         let subscription = Subscription {
             address: "mac:alancruz-ad".parse().unwrap(),
             project: None,
@@ -105,13 +101,6 @@ fn every_store_method_names_the_task_that_implements_it() {
         let lease = Lease::new(SignedDuration::from_mins(15)).unwrap();
 
         let got = [
-            (pending(s.ready(&ready, now).await), S2, "ready"),
-            (pending(s.task(&id).await), S2, "task"),
-            (pending(s.tasks(&TaskFilter::default()).await), S2, "tasks"),
-            (pending(s.links(&id, one).await), S2, "links"),
-            (pending(s.notes(&id).await), S2, "notes"),
-            (pending(s.events(&id).await), S2, "events"),
-            (pending(s.status().await), S2, "status"),
             (
                 pending(
                     s.claim(
