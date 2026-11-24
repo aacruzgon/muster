@@ -18,7 +18,7 @@ use crate::error::CliError;
 /// What the request fails with: exit 3 when someone else holds the task, exit 2 when it
 /// doesn't exist or nothing is ready.
 pub fn run(ctx: &Context, args: &ClaimArgs) -> Result<(), CliError> {
-    shared::with_process(|host| execute(ctx, args, host))
+    shared::with_process(ctx, |host| execute(ctx, args, host))
 }
 
 pub(super) fn execute(
@@ -42,7 +42,7 @@ pub(super) fn execute(
             },
         )?,
     };
-    host.emit(ctx.json, &claimed, |out| format::claimed(out, &claimed))
+    host.emit(ctx.output, &claimed, |out| format::claimed(out, &claimed))
 }
 
 #[cfg(test)]

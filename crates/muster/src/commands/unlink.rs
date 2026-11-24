@@ -15,7 +15,7 @@ use crate::error::CliError;
 /// # Errors
 /// What the request fails with: exit 2 for an edge that doesn't exist.
 pub fn run(ctx: &Context, args: &LinkArgs) -> Result<(), CliError> {
-    shared::with_process(|host| execute(ctx, args, host))
+    shared::with_process(ctx, |host| execute(ctx, args, host))
 }
 
 pub(super) fn execute(ctx: &Context, args: &LinkArgs, host: &mut Host<'_>) -> Result<(), CliError> {
@@ -26,7 +26,7 @@ pub(super) fn execute(ctx: &Context, args: &LinkArgs, host: &mut Host<'_>) -> Re
     };
     let path = shared::task_path(&args.from, &format!("/links/{}/{}", edge.kind, edge.to));
     ctx.client.write_empty::<()>(Method::Delete, &path)?;
-    host.emit(ctx.json, &edge, |out| {
+    host.emit(ctx.output, &edge, |out| {
         writeln!(out, "unlinked {}", format::link_text(&edge))
     })
 }

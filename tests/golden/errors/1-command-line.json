@@ -1,0 +1,7 @@
+{
+  "code": 1,
+  "detail": "the following required arguments were not provided: <ID>",
+  "status": 422,
+  "title": "Bad input or a refused rule",
+  "type": "https://muster.local/errors/bad-input"
+}

@@ -1,0 +1,7 @@
+{
+  "code": 7,
+  "detail": "the server speaks API version 2, newer than this CLI's 1",
+  "status": 426,
+  "title": "Version mismatch",
+  "type": "https://muster.local/errors/version-mismatch"
+}

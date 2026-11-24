@@ -1,0 +1,7 @@
+{
+  "code": 9,
+  "detail": "status and claim disagree",
+  "status": 500,
+  "title": "Internal error",
+  "type": "https://muster.local/errors/internal"
+}

@@ -12,7 +12,7 @@ use crate::error::CliError;
 /// # Errors
 /// What the request fails with.
 pub fn run(ctx: &Context, args: &UnblockArgs) -> Result<(), CliError> {
-    shared::with_process(|host| execute(ctx, args, host))
+    shared::with_process(ctx, |host| execute(ctx, args, host))
 }
 
 pub(super) fn execute(
@@ -23,7 +23,9 @@ pub(super) fn execute(
     let task: TaskView = ctx
         .client
         .write_empty(Method::Post, &shared::task_path(&args.id, "/unblock"))?;
-    host.emit(ctx.json, &task, |out| format::done(out, "unblocked", &task))
+    host.emit(ctx.output, &task, |out| {
+        format::done(out, "unblocked", &task)
+    })
 }
 
 #[cfg(test)]

@@ -26,6 +26,7 @@ use muster_api::Problem;
 use muster_core::ExitCode;
 
 use crate::cli::{Cli, parse_error_exit};
+use crate::commands::Output;
 use crate::config::Environment;
 
 /// Runs `muster` with `args` (the program's name first) in `env`, prints what the
@@ -39,34 +40,29 @@ pub fn run(
     env: &Environment,
 ) -> ExitCode {
     let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
+    let output = |json: bool| if json { Output::Json } else { Output::Human };
     let cli = match Cli::parse_with_claim(args.iter().cloned(), &env.claim) {
         Ok(cli) => cli,
-        Err(e) => return refuse(&e, args.iter().any(|a| a == "--json")),
+        Err(e) => return refuse(&e, output(args.iter().any(|a| a == "--json"))),
     };
     match commands::run(&cli, env) {
         Ok(()) => ExitCode::Ok,
         Err(e) => {
             let problem = e.problem();
-            print_problem(&problem, cli.globals.json);
+            print_problem(&problem, output(cli.globals.json));
             problem.code()
         }
     }
 }
 
 /// Reports a command line clap stopped at, and the exit code it ends in.
-fn refuse(e: &clap::Error, json: bool) -> ExitCode {
+fn refuse(e: &clap::Error, output: Output) -> ExitCode {
     let code = parse_error_exit(e);
-    let problem = (json && code != ExitCode::Ok)
-        .then(|| {
-            // clap's text is `error: <what>`, a blank line, then usage.
-            let text = e.render().to_string();
-            let what = text.lines().next().unwrap_or_default();
-            let what = what.strip_prefix("error: ").unwrap_or(what);
-            Problem::new(code, what).ok()
-        })
+    let problem = (output == Output::Json && code != ExitCode::Ok)
+        .then(|| Problem::new(code, refusal(&e.render().to_string())).ok())
         .flatten();
     match problem {
-        Some(p) => print_problem(&p, true),
+        Some(p) => print_problem(&p, Output::Json),
         // clap prints help and version on stdout and refusals on stderr.
         None => {
             let _ = e.print();
@@ -75,15 +71,44 @@ fn refuse(e: &clap::Error, json: bool) -> ExitCode {
     code
 }
 
+/// What clap's refusal says, on one line. Its text is `error: <what>`, the lines that
+/// go with it (the arguments that are missing), a blank line, then tips and usage.
+fn refusal(text: &str) -> String {
+    let what: Vec<&str> = text
+        .lines()
+        .take_while(|line| !line.trim().is_empty())
+        .map(str::trim)
+        .collect();
+    let what = what.join(" ");
+    what.strip_prefix("error: ").unwrap_or(&what).to_owned()
+}
+
 /// Prints a problem on stderr: the object on one line, or `muster: <detail>`.
-fn print_problem(problem: &Problem, json: bool) {
+fn print_problem(problem: &Problem, output: Output) {
     let mut stderr = std::io::stderr().lock();
     // Nothing to do if stderr itself is gone.
-    let _ = if json {
-        serde_json::to_writer(&mut stderr, problem)
+    let _ = match output {
+        Output::Json => serde_json::to_writer(&mut stderr, problem)
             .map_err(std::io::Error::from)
-            .and_then(|()| writeln!(stderr))
-    } else {
-        writeln!(stderr, "muster: {}", problem.detail())
+            .and_then(|()| writeln!(stderr)),
+        Output::Human => writeln!(stderr, "muster: {}", problem.detail()),
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::refusal;
+
+    #[test]
+    fn a_refusal_keeps_what_clap_says_is_missing_and_drops_the_usage() {
+        let text = "error: the following required arguments were not provided:\n  <ID>\n\n\
+                    Usage: muster show <ID>\n\nFor more information, try '--help'.\n";
+        assert_eq!(
+            refusal(text),
+            "the following required arguments were not provided: <ID>"
+        );
+        let text = "error: unexpected argument '--frob' found\n\n  tip: a similar argument \
+                    exists: '--json'\n\nUsage: muster --json <COMMAND>\n";
+        assert_eq!(refusal(text), "unexpected argument '--frob' found");
+    }
 }

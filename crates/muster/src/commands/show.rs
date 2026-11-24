@@ -12,7 +12,7 @@ use crate::error::CliError;
 /// # Errors
 /// What the request fails with: exit 2 for a task that doesn't exist.
 pub fn run(ctx: &Context, args: &ShowArgs) -> Result<(), CliError> {
-    shared::with_process(|host| execute(ctx, args, host))
+    shared::with_process(ctx, |host| execute(ctx, args, host))
 }
 
 pub(super) fn execute(ctx: &Context, args: &ShowArgs, host: &mut Host<'_>) -> Result<(), CliError> {
@@ -24,7 +24,7 @@ pub(super) fn execute(ctx: &Context, args: &ShowArgs, host: &mut Host<'_>) -> Re
         query.push(("notes", "true".to_owned()));
     }
     let detail: TaskDetail = shared::get(ctx, &shared::task_path(&args.id, ""), &query)?;
-    host.emit(ctx.json, &detail, |out| format::detail(out, &detail))
+    host.emit(ctx.output, &detail, |out| format::detail(out, &detail))
 }
 
 #[cfg(test)]

@@ -35,6 +35,8 @@ pub struct Environment {
     pub home: Option<PathBuf>,
     /// `XDG_CONFIG_HOME`.
     pub xdg_config_home: Option<PathBuf>,
+    /// `XDG_CACHE_HOME`.
+    pub xdg_cache_home: Option<PathBuf>,
     /// `MUSTER_PROJECT`, as given.
     pub project: Option<String>,
     /// `MUSTER_TASK` and `MUSTER_TOKEN`.
@@ -55,6 +57,7 @@ impl Environment {
         Self {
             home: std::env::var_os("HOME").map(PathBuf::from),
             xdg_config_home: std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from),
+            xdg_cache_home: std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from),
             project: text("MUSTER_PROJECT"),
             claim: EnvClaim::new(text("MUSTER_TASK"), text("MUSTER_TOKEN")),
         }
@@ -76,6 +79,16 @@ impl Environment {
             .filter(|p| p.is_absolute())
             .ok_or(ConfigError::NoConfigDir)?;
         Ok(home.join(".config").join("muster"))
+    }
+
+    /// The directory of what the CLI keeps between runs: `$XDG_CACHE_HOME/muster`, or
+    /// `~/.cache/muster`. A relative directory is ignored, as the XDG specification says.
+    /// None when neither gives an absolute directory: nothing is then cached.
+    pub fn cache_dir(&self) -> Option<PathBuf> {
+        let absolute = |dir: &Option<PathBuf>| dir.clone().filter(|p| p.is_absolute());
+        absolute(&self.xdg_cache_home)
+            .or_else(|| absolute(&self.home).map(|home| home.join(".cache")))
+            .map(|dir| dir.join("muster"))
     }
 }
 
@@ -651,6 +664,25 @@ mod tests {
                 "{bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn the_cache_directory_is_xdg_cache_home_else_home_dot_cache_and_never_relative() {
+        let dir = |xdg: Option<&str>, home: Option<&str>| {
+            Environment {
+                xdg_cache_home: xdg.map(PathBuf::from),
+                home: home.map(PathBuf::from),
+                ..Environment::default()
+            }
+            .cache_dir()
+        };
+        let some = |p: &str| Some(PathBuf::from(p));
+        assert_eq!(dir(Some("/x"), Some("/h")), some("/x/muster"));
+        assert_eq!(dir(None, Some("/h")), some("/h/.cache/muster"));
+        // A relative directory is ignored, as the XDG specification says.
+        assert_eq!(dir(Some("x"), Some("/h")), some("/h/.cache/muster"));
+        assert_eq!(dir(Some("x"), Some("h")), None);
+        assert_eq!(dir(None, None), None);
     }
 
     #[test]

@@ -1,0 +1,207 @@
+//! What C3 settled after C2's audit (#37), each checked through the real binary, with a
+//! test that fails without it.
+
+use serde_json::Value;
+
+use super::rig::{MACHINE_TOKEN, Rig, Stub};
+
+fn ids(document: &Value, key: &str) -> Vec<String> {
+    document[key]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// Two projects, one task in each.
+fn two_projects(r: &Rig) {
+    r.add_project("uwb");
+    r.add_project("web");
+    r.create("uwb", "Relay the frames");
+    r.create("web", "Relay the page");
+}
+
+#[test]
+fn with_no_project_and_no_repo_ready_list_search_and_claim_span_every_project() {
+    let r = Rig::new();
+    two_projects(&r);
+    assert_eq!(ids(&r.json(&["ready"]), "tasks"), ["uwb-1", "web-1"]);
+    assert_eq!(ids(&r.json(&["list"]), "tasks"), ["uwb-1", "web-1"]);
+    let found = r.json(&["search", "relay"]);
+    let hits: Vec<&str> = found["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h["task"]["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(hits.len(), 2, "{hits:?}");
+    assert!(
+        hits.contains(&"uwb-1") && hits.contains(&"web-1"),
+        "{hits:?}"
+    );
+    // `claim` with no id takes the top ready task of any project: the older one first.
+    assert_eq!(r.json(&["--agent", "w-1", "claim"])["task"], "uwb-1");
+    assert_eq!(r.json(&["--agent", "w-2", "claim"])["task"], "web-1");
+    // A project, when one is given, narrows them.
+    let r = Rig::new();
+    two_projects(&r);
+    assert_eq!(
+        ids(&r.json(&["--project", "web", "ready"]), "tasks"),
+        ["web-1"]
+    );
+    assert_eq!(
+        ids(&r.json(&["--project", "web", "list"]), "tasks"),
+        ["web-1"]
+    );
+    assert_eq!(
+        r.json(&["--project", "web", "--agent", "w-1", "claim"])["task"],
+        "web-1"
+    );
+}
+
+#[test]
+fn a_date_for_defer_is_midnight_utc_whatever_the_machines_time_zone() {
+    for zone in [
+        "UTC",
+        "America/Los_Angeles",
+        "Asia/Tokyo",
+        "Pacific/Kiritimati",
+    ] {
+        let r = Rig::new();
+        r.add_project("uwb");
+        r.create("uwb", "t");
+        let run = r.run_with(
+            &["--json", "defer", "uwb-1", "--until", "2027-01-01"],
+            "",
+            &[("TZ", zone)],
+        );
+        assert_eq!(
+            run.document()["defer_until"],
+            "2027-01-01T00:00:00Z",
+            "{zone}"
+        );
+    }
+    let r = Rig::new();
+    r.add_project("uwb");
+    r.create("uwb", "t");
+    let at = r.json(&["defer", "uwb-1", "--until", "2027-01-01T09:30:00+02:00"]);
+    assert_eq!(at["defer_until"], "2027-01-01T07:30:00Z");
+}
+
+#[test]
+fn an_edit_with_nothing_to_change_is_exit_1_and_nothing_is_sent() {
+    let r = Rig::new();
+    let stub = Stub::answering("200 OK", &[], "{}");
+    r.point_at(&stub.url, MACHINE_TOKEN);
+    let run = r.run(&["--json", "edit", "uwb-1"]);
+    assert_eq!(run.code, 1, "{run:?}");
+    // The command judged the edit itself: that is what it says, not a server's problem.
+    assert!(
+        run.problem()["detail"]
+            .as_str()
+            .unwrap()
+            .contains("nothing to change")
+    );
+    assert_eq!(stub.requests(), 0, "the server was asked");
+    // The same with a field is sent.
+    let run = r.run(&["--json", "edit", "uwb-1", "--title", "x"]);
+    assert_ne!(run.code, 1, "{run:?}");
+    assert_eq!(stub.requests(), 1);
+}
+
+#[test]
+fn a_remote_matches_whatever_its_case_and_an_ssh_host_alias_needs_a_path_mapping() {
+    let r = Rig::new();
+    r.add_project("uwb");
+    r.init_repo("git@GitHub.com:AACruzgon/Muster.git");
+    r.json(&["project", "map", "uwb"]);
+    let set_origin = |url: &str| {
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(r.work())
+            .args(["remote", "set-url", "origin", url])
+            .status()
+            .unwrap();
+        assert!(status.success());
+    };
+    set_origin("https://github.com/aacruzgon/muster");
+    assert_eq!(r.json(&["create", "t"])["id"], "uwb-1");
+    // An ssh host alias is no host name: the remote maps nothing, and the command says so.
+    set_origin("git@github-work:aacruzgon/muster.git");
+    let run = r.run(&["--json", "create", "t"]);
+    assert_eq!(run.code, 1, "{run:?}");
+    assert!(
+        run.problem()["detail"]
+            .as_str()
+            .unwrap()
+            .contains("project")
+    );
+    // Mapping the path instead works.
+    r.json(&["project", "map", "uwb", "--path"]);
+    assert_eq!(r.json(&["create", "t"])["id"], "uwb-2");
+}
+
+#[test]
+fn a_failure_of_the_working_directory_is_internal_exit_9() {
+    let r = Rig::new();
+    let run = r.run_in_removed_directory(&["--json", "status"]);
+    assert_eq!(run.code, 9, "{run:?}");
+    let problem = run.problem();
+    assert_eq!(problem["code"], 9);
+    assert_eq!(problem["title"], "Internal error");
+    assert!(
+        problem["detail"]
+            .as_str()
+            .unwrap()
+            .contains("current directory"),
+        "{problem}"
+    );
+}
+
+fn cache_files(dir: &std::path::Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect()
+}
+
+#[test]
+fn the_cache_directory_comes_from_the_environment_the_binary_was_given() {
+    let r = Rig::new();
+    r.add_project("uwb");
+    r.init_repo("git@github.com:aacruzgon/uwb.git");
+    r.json(&["project", "map", "uwb"]);
+    let elsewhere = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let (xdg, home_dir) = (
+        elsewhere.path().to_str().unwrap(),
+        home.path().to_str().unwrap(),
+    );
+    // `XDG_CACHE_HOME` names it.
+    assert_eq!(
+        r.run_with(&["--json", "create", "a"], "", &[("XDG_CACHE_HOME", xdg)])
+            .code,
+        0
+    );
+    let named = cache_files(&elsewhere.path().join("muster"));
+    assert_eq!(named.len(), 1, "{named:?}");
+    assert!(named[0].starts_with("projects-"), "{named:?}");
+    // Without it, `$HOME/.cache/muster` does; HOME is the environment's, not the user's.
+    let env = [
+        ("XDG_CACHE_HOME", ""),
+        ("HOME", home_dir),
+        ("XDG_CONFIG_HOME", r.config_home()),
+    ];
+    assert_eq!(r.run_with(&["--json", "create", "b"], "", &env).code, 0);
+    assert_eq!(
+        cache_files(&home.path().join(".cache").join("muster")),
+        named
+    );
+    // A relative one is ignored, so nothing lands in the working directory.
+    let env = [("XDG_CACHE_HOME", "cache"), ("HOME", "")];
+    assert_eq!(r.run_with(&["--json", "create", "c"], "", &env).code, 0);
+    assert!(!r.work().join("cache").exists());
+}

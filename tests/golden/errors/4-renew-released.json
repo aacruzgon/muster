@@ -1,0 +1,7 @@
+{
+  "code": 4,
+  "detail": "lease lost: the claim was released",
+  "status": 409,
+  "title": "Lease lost",
+  "type": "https://muster.local/errors/lease-lost"
+}

@@ -1,0 +1,7 @@
+{
+  "code": 6,
+  "detail": "no answer from http://127.0.0.1:PORT within 3s: <cause>",
+  "status": 503,
+  "title": "Database unreachable",
+  "type": "https://muster.local/errors/unreachable"
+}

@@ -16,7 +16,7 @@ use crate::error::CliError;
 /// # Errors
 /// What the request fails with.
 pub fn run(ctx: &Context, args: &LinkArgs) -> Result<(), CliError> {
-    shared::with_process(|host| execute(ctx, args, host))
+    shared::with_process(ctx, |host| execute(ctx, args, host))
 }
 
 /// The edge's kind as the API spells it.
@@ -35,7 +35,7 @@ pub(super) fn execute(ctx: &Context, args: &LinkArgs, host: &mut Host<'_>) -> Re
         to: args.to.clone(),
     };
     let link: LinkView = shared::post(ctx, &shared::task_path(&args.from, "/links"), &body)?;
-    host.emit(ctx.json, &link, |out| {
+    host.emit(ctx.output, &link, |out| {
         writeln!(out, "linked {}", format::link_text(&link))
     })
 }

@@ -16,7 +16,7 @@ use crate::error::CliError;
 /// # Errors
 /// Exit 1 for a refused title, body or link; what the request fails with.
 pub fn run(ctx: &Context, args: &CreateArgs) -> Result<(), CliError> {
-    shared::with_process(|host| execute(ctx, args, host))
+    shared::with_process(ctx, |host| execute(ctx, args, host))
 }
 
 pub(super) fn execute(
@@ -40,7 +40,7 @@ pub(super) fn execute(
         parent: args.parent.clone(),
     };
     let task: TaskView = shared::post(ctx, "/tasks", &body)?;
-    host.emit(ctx.json, &task, |out| format::done(out, "created", &task))
+    host.emit(ctx.output, &task, |out| format::done(out, "created", &task))
 }
 
 const fn kind(k: KindArg) -> TaskKind {

@@ -1,0 +1,348 @@
+//! The contract tests' rig: `musterd`'s real router over T0's `MemStore`, served on a
+//! loopback port, and the real `muster` binary run against it.
+//!
+//! Where the commands' own tests (`commands/shared/testing.rs`) run the command line
+//! in-process, these run the binary, so what is checked is what an agent gets: the bytes
+//! on stdout and stderr, and the exit code.
+//!
+//! The server's clock is a stopped `MemClock`, moved on by 10 ms before every run, which
+//! is what `check_clock` needs after a write (#29's audit). Everything the server makes
+//! is therefore the same on every run, except the claim tokens, which are random.
+
+use std::fmt::Write as _;
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use jiff::SignedDuration;
+use muster_testkit::mem::{MemClock, MemStore};
+use musterd::auth::{Auth, FixedPeers, MachineTokens, TokenHash, UserId};
+use musterd::config::Config;
+use musterd::{AppState, serve};
+
+/// The machine token the rig's machine, `mac`, presents.
+pub(crate) const MACHINE_TOKEN: &str = "rig-machine-token-0123456789";
+const OWNER: UserId = UserId(1001);
+const PC: Ipv4Addr = Ipv4Addr::new(100, 99, 23, 103);
+
+/// What one run of the binary did.
+#[derive(Debug)]
+pub(crate) struct Run {
+    /// The exit code.
+    pub(crate) code: i32,
+    /// Standard output.
+    pub(crate) stdout: String,
+    /// Standard error.
+    pub(crate) stderr: String,
+}
+
+impl Run {
+    /// Stdout as the one JSON document a command prints with `--json`: one line, ending
+    /// in a newline.
+    #[track_caller]
+    pub(crate) fn document(&self) -> serde_json::Value {
+        assert_eq!(self.code, 0, "{self:?}");
+        assert!(self.stderr.is_empty(), "{self:?}");
+        one_line(&self.stdout)
+    }
+
+    /// Stderr as the problem object a failing command prints with `--json`.
+    #[track_caller]
+    pub(crate) fn problem(&self) -> serde_json::Value {
+        assert_ne!(self.code, 0, "{self:?}");
+        assert!(self.stdout.is_empty(), "{self:?}");
+        one_line(&self.stderr)
+    }
+}
+
+#[track_caller]
+fn one_line(text: &str) -> serde_json::Value {
+    let body = text
+        .strip_suffix('\n')
+        .unwrap_or_else(|| panic!("no newline: {text:?}"));
+    assert!(!body.contains('\n'), "more than one line: {text:?}");
+    serde_json::from_str(body).unwrap_or_else(|e| panic!("{e}: {text:?}"))
+}
+
+/// A server, a clock and a throwaway home for the binary.
+#[derive(Debug)]
+pub(crate) struct Rig {
+    /// Runs the server for as long as the rig lives.
+    _runtime: tokio::runtime::Runtime,
+    server: String,
+    clock: MemClock,
+    home: tempfile::TempDir,
+}
+
+impl Rig {
+    /// A server on a free loopback port, and a home whose `config.toml` points at it.
+    pub(crate) fn new() -> Self {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let clock = MemClock::new("2026-11-24T00:00:00Z".parse().unwrap());
+        let store = Arc::new(MemStore::new(clock.clone()));
+        let addr = serve_on_loopback(&runtime, &clock, &store);
+        let rig = Self {
+            _runtime: runtime,
+            server: format!("http://{addr}"),
+            clock,
+            home: tempfile::tempdir().unwrap(),
+        };
+        rig.point_at(&rig.server, MACHINE_TOKEN);
+        std::fs::create_dir_all(rig.work()).unwrap();
+        rig
+    }
+
+    /// The rig's own server, `http://127.0.0.1:PORT`.
+    pub(crate) fn server(&self) -> &str {
+        &self.server
+    }
+
+    /// Points the binary at `server`, presenting `token`.
+    pub(crate) fn point_at(&self, server: &str, token: &str) {
+        let dir = self.home.path().join("muster");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.toml"),
+            format!("server = \"{server}\"\nmachine = \"mac\"\n"),
+        )
+        .unwrap();
+        let file = dir.join("token");
+        std::fs::write(&file, token).unwrap();
+        std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .unwrap();
+    }
+
+    /// `XDG_CONFIG_HOME`, the directory with `muster/config.toml` in it.
+    pub(crate) fn config_home(&self) -> &str {
+        self.home.path().to_str().unwrap()
+    }
+
+    /// The directory commands run in. Not a repository until [`Rig::init_repo`].
+    pub(crate) fn work(&self) -> PathBuf {
+        let dir = self.home.path().join("work");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::canonicalize(dir).unwrap()
+    }
+
+    /// Makes the working directory a repository, with an `origin` remote.
+    pub(crate) fn init_repo(&self, origin: &str) {
+        for args in [&["init", "-q"][..], &["remote", "add", "origin", origin]] {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(self.work())
+                .args(args)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        }
+    }
+
+    /// Moves the server's clock on.
+    pub(crate) fn advance(&self, by: SignedDuration) {
+        self.clock.advance(by).unwrap();
+    }
+
+    /// Runs `muster args`: no standard input, an empty environment but the rig's own
+    /// directories.
+    pub(crate) fn run(&self, args: &[&str]) -> Run {
+        self.run_with(args, "", &[])
+    }
+
+    /// Runs `muster args` with `stdin` and `env` set besides the rig's own variables; an
+    /// entry with an empty value removes that variable.
+    pub(crate) fn run_with(&self, args: &[&str], stdin: &str, env: &[(&str, &str)]) -> Run {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_muster"));
+        command.args(args);
+        self.finish(command, stdin, env)
+    }
+
+    /// Runs `muster args` in a working directory that has been removed under it.
+    pub(crate) fn run_in_removed_directory(&self, args: &[&str]) -> Run {
+        let mut command = Command::new("sh");
+        command
+            .args([
+                "-c",
+                "mkdir gone && cd gone && rmdir ../gone && exec \"$0\" \"$@\"",
+                env!("CARGO_BIN_EXE_muster"),
+            ])
+            .args(args);
+        self.finish(command, "", &[])
+    }
+
+    fn finish(&self, mut command: Command, stdin: &str, env: &[(&str, &str)]) -> Run {
+        self.advance(SignedDuration::from_millis(10));
+        command
+            .env_clear()
+            // `git`, for the repo-mapping lookup.
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", self.home.path())
+            .env("XDG_CONFIG_HOME", self.home.path())
+            .env("XDG_CACHE_HOME", self.home.path().join("cache"));
+        for (name, value) in env {
+            if value.is_empty() {
+                command.env_remove(name);
+            } else {
+                command.env(name, value);
+            }
+        }
+        let mut child = command
+            .current_dir(self.work())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stdin.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        Run {
+            code: out.status.code().expect("the binary ended by a signal"),
+            stdout: String::from_utf8(out.stdout).unwrap(),
+            stderr: String::from_utf8(out.stderr).unwrap(),
+        }
+    }
+
+    /// Runs `muster --json args`, which must succeed, and its document.
+    #[track_caller]
+    pub(crate) fn json(&self, args: &[&str]) -> serde_json::Value {
+        let mut all = vec!["--json"];
+        all.extend_from_slice(args);
+        self.run(&all).document()
+    }
+
+    /// Adds project `key`.
+    #[track_caller]
+    pub(crate) fn add_project(&self, key: &str) {
+        self.json(&["project", "add", key, "--name", &key.to_uppercase()]);
+    }
+
+    /// Creates a task in `project`; its id.
+    #[track_caller]
+    pub(crate) fn create(&self, project: &str, title: &str) -> String {
+        let task = self.json(&["--project", project, "create", title]);
+        task["id"].as_str().unwrap().to_owned()
+    }
+
+    /// Claims `id` as `agent`; the claim's token.
+    #[track_caller]
+    pub(crate) fn claim(&self, agent: &str, id: &str) -> String {
+        let answer = self.json(&["--agent", agent, "claim", id]);
+        answer["token"].as_str().unwrap().to_owned()
+    }
+}
+
+/// Serves `musterd`'s router over `store` on a loopback port.
+fn serve_on_loopback(
+    runtime: &tokio::runtime::Runtime,
+    clock: &MemClock,
+    store: &Arc<MemStore>,
+) -> SocketAddr {
+    let config = Config::parse(
+        r#"
+bind = "100.99.23.103:7070"
+allowed_peers = ["alans-macbook-pro", "acruzdebian"]
+machine_tokens = "/home/acruzgon/.local/state/musterd/machine-tokens.toml"
+database_url = "ws://127.0.0.1:8000"
+database_user = "musterd"
+"#,
+        Path::new("musterd.toml"),
+        None,
+    )
+    .unwrap();
+    let auth = Arc::new(Auth::new(
+        FixedPeers::new()
+            .with(IpAddr::V4(PC), "acruzdebian", Some(OWNER))
+            .with(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                "alans-macbook-pro",
+                Some(OWNER),
+            ),
+        &config.allowed_peers,
+        config.bind,
+        Arc::new(MachineTokens::new([(
+            "mac".parse().unwrap(),
+            TokenHash::of(MACHINE_TOKEN),
+        )])),
+    ));
+    let shared = clock.clone();
+    let state = AppState::new(Arc::clone(store), config).with_clock(Arc::new(move || shared.now()));
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let _enter = runtime.enter();
+    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+    runtime.spawn(serve(listener, state, auth, std::future::pending()));
+    addr
+}
+
+/// A server that answers every request with the same canned response: for what the real
+/// one never says (busy, an internal error, a newer API version).
+pub(crate) struct Stub {
+    /// Its address, `http://127.0.0.1:PORT`.
+    pub(crate) url: String,
+    requests: Arc<AtomicUsize>,
+}
+
+impl Stub {
+    /// Starts a server answering `status`, with `headers` and `body`, to every request.
+    pub(crate) fn answering(status: &str, headers: &[(&str, &str)], body: &str) -> Self {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let mut head = format!("HTTP/1.1 {status}\r\nConnection: close\r\n");
+        for (k, v) in headers {
+            write!(head, "{k}: {v}\r\n").unwrap();
+        }
+        write!(head, "Content-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&requests);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let head = head.clone();
+                let counted = Arc::clone(&counted);
+                std::thread::spawn(move || {
+                    let _ = read_request(&stream).and_then(|()| {
+                        counted.fetch_add(1, Ordering::SeqCst);
+                        (&stream).write_all(head.as_bytes())
+                    });
+                });
+            }
+        });
+        Self { url, requests }
+    }
+
+    /// How many requests it has answered.
+    pub(crate) fn requests(&self) -> usize {
+        self.requests.load(Ordering::SeqCst)
+    }
+}
+
+fn read_request(stream: &TcpStream) -> std::io::Result<()> {
+    let mut reader = BufReader::new(stream);
+    let mut length = 0;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line)? == 0 || line.trim_end().is_empty() {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':')
+            && k.eq_ignore_ascii_case("content-length")
+        {
+            length = v.trim().parse().unwrap_or(0);
+        }
+    }
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body)
+}
