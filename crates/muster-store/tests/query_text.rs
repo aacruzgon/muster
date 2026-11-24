@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 /// The SurrealQL keywords that change the schema, each followed, in a statement, by what it
 /// defines, alters or removes.
 const VERBS: [&str; 3] = ["DEFINE", "ALTER", "REMOVE"];
-const TARGETS: [&str; 21] = [
+const TARGETS: [&str; 26] = [
     "TABLE",
     "FIELD",
     "INDEX",
@@ -52,6 +52,11 @@ const TARGETS: [&str; 21] = [
     "SCOPE",
     "TYPE",
     "OVERWRITE",
+    "NS",
+    "DB",
+    "TB",
+    "SYSTEM",
+    "EXTENSION",
 ];
 
 /// A string literal found in Rust source, with the line it starts on.
@@ -433,6 +438,7 @@ fn the_check_catches_a_schema_statement() {
         fn h() { run(format!("DEFINE INDEX {} ON task FIELDS a", name)); }
         fn i() { let c = '"'; let q = '\''; let s = "REMOVE EVENT append_only ON event"; }
         fn j<'a>(x: &'a str) { run(b"DEFINE   TABLE x"); }
+        const K: &str = "remove tb x; define db y; alter system compact";
     "##;
     assert_eq!(
         findings(caught),
@@ -443,6 +449,9 @@ fn the_check_catches_a_schema_statement() {
             "6: DEFINE INDEX",
             "7: REMOVE EVENT",
             "8: DEFINE TABLE",
+            "9: REMOVE TB",
+            "9: DEFINE DB",
+            "9: ALTER SYSTEM",
         ]
     );
     let missed = r#"
