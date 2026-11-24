@@ -51,6 +51,19 @@ Abridged; every refusal is the server's text.
 
 **Not changed, and noted:** `DEFINE FIELD OVERWRITE` on a field of a table with rows is refused at compatibility level 4 unless it says `MIGRATE EXISTING ROWS` (P0.6's C1), which is what [versioning](../versioning.md) asks of a type change anyway.
 
+## The audit's re-run
+
+The audit of Gate 0 (pull request #19) added `event.task_rev` and `event.task_seq`, the event's place in its task's history, and made `event_task` a `UNIQUE` index over `task, task_rev, task_seq` ([data model](../data-model.md)). It loaded that sketch into a fresh scratch 4.0.1 on the PC (port 18019) three times, the third over the rows below, with 102 statements and no error each time, and the sketch as Gate 0 left it twice, with 100 and no error. All thirteen tables were `SCHEMAFULL`, `next_number` read back as `int`, and the subscription's id as `[address, project]`.
+
+| Write | Result |
+| --- | --- |
+| the counter and the create in one `BEGIN … COMMIT` | `task:['uwb', 1]`, found by that literal id |
+| `subscription:['mac:x', NONE]` twice | the second refused (`already exists`); `['mac:x', project:uwb]` stored |
+| two events with no task | both stored: the `UNIQUE` index doesn't compare `NONE` |
+| two events of `task:['uwb', 1]` at `task_rev` 1, `task_seq` 0 | the second refused: `Database index event_task already contains [task:['uwb', 1], 1u32, 0u16]` |
+| `task_seq = 70000` | refused: ``Expected `none \| u16` `` |
+| events at (10, 0), (9, 1), (9, 0) and (1, 0), all with one `at`, then `WHERE task = … ORDER BY task_rev, task_seq` | (1, 0), (9, 0), (9, 1), (10, 0), read as an `IndexScan` of `event_task` |
+
 ## Not checked
 
 - `surreal export` and `surreal import` of this sketch (P0.3's audit ran them on P0.6's schema).

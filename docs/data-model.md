@@ -8,7 +8,7 @@ Six main tables, three support tables and four edge types, all `SCHEMAFULL` in o
 | `task` | normal | Everything in F2, plus status, claim, last claim (and how it ended), claim epoch, deferral, outcome, report, revision | `task:['uwb', 17]`, shown as `uwb-17` |
 | `agent` | normal | Machine, name, kind (claude, codex, human), model, `rex-agent` run, last seen | `agent:['mac', 'w-build-3']` |
 | `note` | normal | A progress update, finding, question or report on one task (`--kind progress\|finding\|question\|report`): its task, author, kind, body and time | random id |
-| `event` | normal, append-only | One row per change: the task it concerns, actor, machine, verb, before and after (never a claim token), and `musterd`'s time | random id, which notices carry; commit order comes from the change feed |
+| `event` | normal, append-only | One row per change: the task it concerns and the event's place in that task's history (`task_rev`, `task_seq`), actor, machine, verb, before and after (never a claim token), and `musterd`'s time | random id, which notices carry; commit order comes from the change feed |
 | `blocks` | edge, task → task | "in" must close before "out" is ready | random id, unique pair |
 | `parent_of` | edge, task → task | Epic to subtask; a task has at most one parent | random id, unique pair |
 | `relates_to` | edge, task → task | Informational link | random id, unique pair |
@@ -78,7 +78,7 @@ DEFINE FIELD IF NOT EXISTS blocked.since     ON task TYPE datetime;
 DEFINE FIELD IF NOT EXISTS defer_until ON task TYPE option<datetime>;
 DEFINE FIELD IF NOT EXISTS outcome     ON task TYPE option<'done' | 'wontfix' | 'duplicate' | 'superseded'>;
 DEFINE FIELD IF NOT EXISTS report      ON task TYPE option<string>;
-DEFINE FIELD IF NOT EXISTS rev         ON task TYPE u32 DEFAULT 1;    -- bumped by every write
+DEFINE FIELD IF NOT EXISTS rev         ON task TYPE u32 DEFAULT 1;    -- bumped by every write, a note's included
 DEFINE FIELD IF NOT EXISTS created_at  ON task TYPE datetime VALUE time::now() READONLY;
 DEFINE FIELD IF NOT EXISTS updated_at  ON task TYPE datetime VALUE time::now();
 DEFINE INDEX IF NOT EXISTS task_status ON task FIELDS project, status, priority;
@@ -114,14 +114,16 @@ DEFINE INDEX IF NOT EXISTS note_task  ON note FIELDS task;
 
 -- event: random id, append-only; the notifier tails task and event changes
 DEFINE TABLE IF NOT EXISTS event SCHEMAFULL CHANGEFEED 30d;
-DEFINE FIELD IF NOT EXISTS task    ON event TYPE option<record<task>>;  -- the task it concerns
+DEFINE FIELD IF NOT EXISTS task     ON event TYPE option<record<task>>;  -- the task it concerns
+DEFINE FIELD IF NOT EXISTS task_rev ON event TYPE option<u32>;  -- the task's rev after this commit; set exactly when task is
+DEFINE FIELD IF NOT EXISTS task_seq ON event TYPE option<u16>;  -- the event's place among this commit's events about the task, from 0
 DEFINE FIELD IF NOT EXISTS actor   ON event TYPE string;   -- 'mac:w-build-3', or musterd itself: 'reaper', 'admin'
 DEFINE FIELD IF NOT EXISTS machine ON event TYPE string;   -- the machine whose token made the request
 DEFINE FIELD IF NOT EXISTS verb    ON event TYPE 'created' | 'edited' | 'claimed' | 'revived' | 'released' | 'expired' | 'closed' | 'blocked' | 'unblocked' | 'reopened' | 'deferred' | 'linked' | 'unlinked' | 'note_added';
 DEFINE FIELD IF NOT EXISTS before  ON event TYPE option<object> FLEXIBLE;  -- the changed fields; never a claim token
 DEFINE FIELD IF NOT EXISTS after   ON event TYPE option<object> FLEXIBLE;
 DEFINE FIELD IF NOT EXISTS at      ON event TYPE datetime;  -- musterd's clock
-DEFINE INDEX IF NOT EXISTS event_task ON event FIELDS task;
+DEFINE INDEX IF NOT EXISTS event_task ON event FIELDS task, task_rev, task_seq UNIQUE;  -- a task's history, in order
 
 -- subscription:['mac:alancruz-ad', project:uwb], or [address, NONE] for every project
 DEFINE TABLE IF NOT EXISTS subscription SCHEMAFULL;
@@ -166,9 +168,9 @@ DEFINE INDEX IF NOT EXISTS note_text  ON note FIELDS body  FULLTEXT ANALYZER wor
 - A blocker counts as cleared only when its status is `closed`, whatever the outcome. A blocker closed as `wontfix` or `superseded` unblocks its dependants too; whoever closes it must re-link or block a dependant that can't go ahead without it.
 - Agents are created on their first request, as `[machine, name]` with the kind and model the request names. `last_seen` is updated at most once a minute. An agent with no request for 30 days is marked retired, and its row stays so the history still resolves.
 - Events are written only, never updated. Events older than 365 days are moved to a dated, encrypted archive export and deleted by a monthly job ([Backup](backup-and-recovery.md)); nothing else deletes them. Renewals that extend a live lease don't write events: they would be most of the table and say nothing a claim and its expiry don't. A renewal that revives an expired claim writes a `revived` event, since the status changes. `before` and `after` never carry a claim token.
-- Event order is commit order, taken from SurrealDB's change feed (`CHANGEFEED 30d` on `task` and `event`), not from event ids, which don't follow commit order. A commit's versionstamp gives its place in that order (P0.4), though a commit can become visible after a later one, which the notifier allows for ([ADR 0004](decisions/0004-notifications-from-the-change-feed.md)). Each event names the task it concerns, so a task's history is read through the `event_task` index.
+- Event order is commit order, taken from SurrealDB's change feed (`CHANGEFEED 30d` on `task` and `event`), not from event ids, which don't follow commit order. A commit's versionstamp gives its place in that order (P0.4), though a commit can become visible after a later one, which the notifier allows for ([ADR 0004](decisions/0004-notifications-from-the-change-feed.md)). Within one task, events carry their own order, since they have no versionstamp and two events of one commit share `at`: every commit that records an event about a task writes the task and bumps its `rev` (`add_note` included), and each event stores the task's new revision as `task_rev`, with `task_seq` numbering that commit's events about the task from 0 (a reopen and the note its reason becomes are 0 and 1). Two commits that write one task conflict, so revisions never tie, and a task's history is read through the `event_task` index, `ORDER BY task_rev, task_seq` (`muster_core::HistoryPosition`). The index is `UNIQUE`, so two events can't claim one place.
 - The schema's `ENFORCED` edges refuse an edge to a missing task, but not an edge from a task to itself, and the schema accepts a task whose status and claim disagree (P0.6, and Gate 0's load). Those rules, above, are the core's alone.
 
 ## In the code
 
-The Rust types are declared in `crates/muster-core`: `Task` (built with `Task::new` from `TaskParts`), `TaskState`, `Claim`, `LastClaim`, `ClaimEnd`, `Blocked`, `Closure`, `Status`, `Outcome`, `TaskKind`, `Priority`, `Link`, `LinkKind`, `Agent`, `Note`, `NoteKind`, `HistoryEntry`, `Project`, `RepoMatch`, `Subscription`, `NoticeKind`, and the identifiers (`TaskId`, `ProjectKey`, `AgentId`, `ClaimToken`, `ClaimEpoch`, `EventId`). `Task::new` checks the epoch rules; the stored JSON is the flat record above, checked on the way in. The API's token-free view of a task is `TaskView` in `crates/muster-api`.
+The Rust types are declared in `crates/muster-core`: `Task` (built with `Task::new` from `TaskParts`), `TaskState`, `Claim`, `LastClaim`, `ClaimEnd`, `Blocked`, `Closure`, `Status`, `Outcome`, `TaskKind`, `Priority`, `Link`, `LinkKind`, `Agent`, `Note`, `NoteKind`, `HistoryEntry` (with `EventTask` and `HistoryPosition`), `Project`, `RepoMatch`, `Subscription`, `NoticeKind`, and the identifiers (`TaskId`, `ProjectKey`, `AgentId`, `ClaimToken`, `ClaimEpoch`, `EventId`). `Task::new` checks the epoch rules; the stored JSON is the flat record above, checked on the way in. The API's token-free view of a task is `TaskView` in `crates/muster-api`.
