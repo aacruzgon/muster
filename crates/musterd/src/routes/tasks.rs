@@ -2,6 +2,7 @@
 //! editing one.
 
 use core::num::NonZeroU32;
+use std::collections::BTreeSet;
 
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -11,7 +12,7 @@ use muster_api::{
     ReadyParams, SearchHitView, SearchParams, SearchResults, ShowParams, TaskDetail, TaskList,
     TaskView,
 };
-use muster_core::{LinkKind, Task};
+use muster_core::{Link, LinkKind, Task, TaskId};
 use muster_store::{EditGuard, NewTask, ReadyQuery, Store, TaskFilter, TaskPatch};
 
 use super::support::{Query, Seen, TaskPath, Write, json, reply, stored, task_view};
@@ -178,6 +179,39 @@ pub(super) async fn show<S: Store + 'static>(
     })
 }
 
+/// The `blocks` and `parent_of` edges reached from `root` through such edges alone, within
+/// `depth` hops. The store's walk follows every kind, so an edge it reached through a
+/// `relates_to` or `duplicates` hop is dropped here, not just the hop itself; no walk that
+/// stays on these two kinds is longer than the store's, so none is missed.
+fn graph_edges(root: &TaskId, links: &[Link], depth: NonZeroU32) -> Vec<Link> {
+    let tree: Vec<&Link> = links
+        .iter()
+        .filter(|link| matches!(link.kind(), LinkKind::Blocks | LinkKind::ParentOf))
+        .collect();
+    let mut seen = BTreeSet::from([root.clone()]);
+    let mut frontier = vec![root.clone()];
+    let mut kept = BTreeSet::new();
+    for _ in 0..depth.get() {
+        let mut next = Vec::new();
+        for (i, link) in tree.iter().enumerate() {
+            let ends = [link.from(), link.to()];
+            if ends.iter().any(|end| frontier.contains(end)) {
+                kept.insert(i);
+                for end in ends {
+                    if seen.insert(end.clone()) {
+                        next.push(end.clone());
+                    }
+                }
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        frontier = next;
+    }
+    kept.into_iter().map(|i| tree[i].clone()).collect()
+}
+
 /// `GET /v1/tasks/{id}/graph`: the `blocks` and `parent_of` edges within the depth.
 pub(super) async fn graph<S: Store + 'static>(
     State(state): State<AppState<S>>,
@@ -186,17 +220,14 @@ pub(super) async fn graph<S: Store + 'static>(
     query: Query,
 ) -> ApiResult<Response> {
     let params = graph_params(query)?;
-    let links = state
-        .store()
-        .links(&id, params.depth.unwrap_or(DEFAULT_DEPTH))
-        .await?;
+    let depth = params.depth.unwrap_or(DEFAULT_DEPTH);
+    let links = state.store().links(&id, depth).await?;
     json(&Graph {
-        root: id,
-        links: links
+        links: graph_edges(&id, &links, depth)
             .iter()
-            .filter(|link| matches!(link.kind(), LinkKind::Blocks | LinkKind::ParentOf))
             .map(LinkView::from)
             .collect(),
+        root: id,
     })
 }
 
