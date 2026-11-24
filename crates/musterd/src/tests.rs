@@ -643,7 +643,8 @@ async fn a_v1_request_names_its_agent_and_the_agents_machine_must_be_the_tokens(
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_eq!(problem.code(), ExitCode::Unauthorized);
 
-    // The right machine passes authentication and meets D2's missing route.
+    // The right machine passes authentication and reaches D2's `ready` handler, which asks
+    // the store, and this test's store is down.
     let response = h
         .app
         .oneshot(request(
@@ -654,8 +655,8 @@ async fn a_v1_request_names_its_agent_and_the_agents_machine_must_be_the_tokens(
         .await
         .unwrap();
     let (status, _, problem) = problem_of(response).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(problem.code(), ExitCode::NotFound);
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(problem.code(), ExitCode::Unreachable);
 }
 
 #[tokio::test]
