@@ -2876,6 +2876,7 @@ dependencies = [
  "muster-api",
  "muster-core",
  "muster-testkit",
+ "musterd",
  "proptest",
  "serde",
  "serde_json",
