@@ -3,6 +3,7 @@
 mod agent;
 mod error;
 mod event;
+mod feed;
 mod ids;
 mod lease;
 mod lifecycle;
@@ -16,6 +17,7 @@ mod task;
 pub use agent::{Agent, AgentKind};
 pub use error::{ExitCode, UnknownExitCode};
 pub use event::{Actor, EventVerb, HistoryEntry, SystemActor};
+pub use feed::{ClockCheck, Versionstamp, check_clock};
 pub use ids::{
     AgentId, ClaimEpoch, ClaimToken, EventId, IdError, IdempotencyKey, Machine, ProjectKey, TaskId,
     TaskNumber,
