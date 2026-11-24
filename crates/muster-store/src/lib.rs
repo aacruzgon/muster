@@ -9,7 +9,7 @@ use muster_core::{
     AgentId, AgentKind, BlockedOn, ClaimEpoch, ClaimMode, ClaimToken, Credential, ExitCode,
     HistoryEntry, HolderRefusal, IdempotencyKey, InvariantViolation, LeaseLost, Link, NotReady,
     Note, NoteKind, Outcome, Priority, Project, ProjectKey, RenewMode, Repeat, RepoMatch,
-    RuleViolation, Status, Subscription, Task, TaskId, TaskKind, Title,
+    RuleViolation, Status, Subscription, Task, TaskId, TaskKind, Title, Versionstamp,
 };
 use serde::{Deserialize, Serialize};
 
@@ -226,20 +226,18 @@ pub struct ExpiredLease {
     pub holder: AgentId,
 }
 
-/// A position in the change feed: the versionstamp to read from next. `SHOW CHANGES
-/// ... SINCE` includes its start, so after a batch the notifier saves the last
-/// versionstamp it read plus one (ADR 0004).
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct ChangeCursor(pub String);
-
-/// One committed change, in commit order.
+/// One commit read from the change feed: its versionstamp and the events it wrote,
+/// in the order it wrote them. `SHOW CHANGES ... LIMIT` counts these, one per commit.
+///
+/// A create appears in the feed as `update`, with no before-image, and a table's
+/// first entry is its own `define_table`, which is never returned: what happened
+/// comes from the `event` rows (ADR 0004).
 #[derive(Debug, Clone, PartialEq)]
-pub struct Change {
-    /// Where the feed stands after this change.
-    pub cursor: ChangeCursor,
-    /// The event it recorded.
-    pub entry: HistoryEntry,
+pub struct ChangeSet {
+    /// The commit's versionstamp, the same in every table it wrote.
+    pub versionstamp: Versionstamp,
+    /// The events it recorded.
+    pub entries: Vec<HistoryEntry>,
 }
 
 /// The schema version: the newest migration applied.
@@ -578,14 +576,22 @@ pub trait Store: Send + Sync {
         &self,
         now: Timestamp,
     ) -> impl Future<Output = StoreResult<Vec<ExpiredLease>>> + Send;
-    /// Changes from `cursor` (or from the start of the feed), in commit order, at most
-    /// `limit` commits' worth (SurrealDB's `LIMIT` counts change sets, one per commit,
-    /// 1000 at most).
+    /// The change sets at or after `since` (`SHOW CHANGES ... SINCE` includes its
+    /// start; [`Versionstamp::ZERO`] reads the whole feed), in versionstamp order, at
+    /// most `limit` commits' worth (1000 at most).
+    ///
+    /// Stamp order is commit order, but visibility order isn't: SurrealDB takes a
+    /// commit's stamp when the commit starts and shows its changes when it finishes,
+    /// so a stamp below one already returned can appear later (docs/spikes/p0-4.md).
+    /// The notifier therefore re-reads an overlap before the newest stamp it has seen
+    /// and drops stamps it has delivered (ADR 0004). The same call is the startup
+    /// clock guard's read: a change set at or after [`Versionstamp::at`]`(now)` means
+    /// the clock is behind the feed ([`muster_core::check_clock`]).
     fn changes_since(
         &self,
-        cursor: Option<&ChangeCursor>,
+        since: Versionstamp,
         limit: NonZeroU32,
-    ) -> impl Future<Output = StoreResult<Vec<Change>>> + Send;
+    ) -> impl Future<Output = StoreResult<Vec<ChangeSet>>> + Send;
     /// Open tasks whose deferral, or whose parent's, ended in `(after, until]`: the
     /// notifier's "became ready" scan, since a deferral ending writes nothing.
     fn deferrals_ended(
