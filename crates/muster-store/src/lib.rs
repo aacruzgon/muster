@@ -411,6 +411,13 @@ impl From<HolderRefusal> for StoreError {
 /// commits. Two concurrent requests with one key both write that record, so one
 /// conflicts and its retry finds the stored response.
 ///
+/// The store holds no lifecycle rule of its own. In particular it never works out a
+/// task's `last_claim`: every decision that changes it carries the new value, and the
+/// store writes it as given ([`muster_core::ClaimDecision::Take`],
+/// [`muster_core::RenewDecision::Revive`], [`muster_core::HolderDecision`],
+/// [`muster_core::ExpiryDecision::Expire`]). A write whose decision carries none, such
+/// as a lease extended, leaves `last_claim` as it is.
+///
 /// Implementations write these methods as `async fn` (docs/development/rust-style.md,
 /// rule 15).
 pub trait Store: Send + Sync {
@@ -477,7 +484,8 @@ pub trait Store: Send + Sync {
     ) -> impl Future<Output = StoreResult<Written<()>>> + Send;
 
     /// Claims a task (docs/concurrency.md, "How a claim stays atomic"), deciding with
-    /// [`muster_core::decide_claim`].
+    /// [`muster_core::decide_claim`] and writing the `last_claim` its decision
+    /// carries: on a takeover, the claim taken over, as expired.
     fn claim(
         &self,
         ctx: &WriteContext,
@@ -485,7 +493,8 @@ pub trait Store: Send + Sync {
         respond: Respond<'_, ClaimGranted>,
     ) -> impl Future<Output = StoreResult<Written<ClaimGranted>>> + Send;
     /// Extends a lease or revives an expired one ([`muster_core::decide_renewal`]). A
-    /// revive writes a `revived` event.
+    /// revive writes a `revived` event and the `last_claim` its decision carries
+    /// (none, since that record is the live claim again).
     fn renew(
         &self,
         ctx: &WriteContext,
@@ -495,10 +504,10 @@ pub trait Store: Send + Sync {
         respond: Respond<'_, Renewed>,
     ) -> impl Future<Output = StoreResult<Written<Renewed>>> + Send;
     /// Gives a claimed task back, with an optional note
-    /// ([`muster_core::decide_holder_action`]); the claim moves to `last_claim` as
-    /// released. Releasing a claim the reaper already ended succeeds and marks that
-    /// `last_claim` released, so a renewal still in flight can't revive it; a token
-    /// that matches no claim is "lease lost".
+    /// ([`muster_core::decide_holder_action`]), writing the `last_claim` the decision
+    /// carries: the claim, as released. Releasing a claim the reaper already ended
+    /// succeeds and marks that `last_claim` released, so a renewal still in flight
+    /// can't revive it; a token that matches no claim is "lease lost".
     fn release(
         &self,
         ctx: &WriteContext,
@@ -561,8 +570,10 @@ pub trait Store: Send + Sync {
     ) -> impl Future<Output = StoreResult<Written<Note>>> + Send;
 
     /// Releases every lease that ran out by `now` (the reaper), one transaction per
-    /// task, so one conflict never undoes the whole pass. Each claim moves to
-    /// `last_claim` as expired.
+    /// task, so one conflict never undoes the whole pass. Each transaction reads the
+    /// task again and decides with [`muster_core::decide_expiry`]: it writes the
+    /// `last_claim` an expiry carries (the claim, as expired), and skips a task whose
+    /// lease was renewed or ended since the pass looked.
     fn expire_leases(
         &self,
         now: Timestamp,
