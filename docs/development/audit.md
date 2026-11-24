@@ -38,7 +38,7 @@ Doc auditors don't edit the docs; they report. The orchestrator applies the find
 
 - Read-only unless the brief says to fix on a branch. Never touch the live database on the PC.
 - Don't rename the Rex session, never `pkill` or `killall`.
-- No Rex workers (`rex-agent spawn`) and no workflows. One subagent at a time is allowed, for example to read documentation or search widely; the `rex-agent` hooks enforce both.
+- No Rex workers (`rex-agent spawn`) and no workflows. One subagent at a time is allowed, for example to read documentation or search widely. For a Claude worker, the `rex-agent` hooks enforce both. A Codex worker has no hooks, but it has no subagent tool and no access to the Rex socket either, so it can't spawn a worker, a workflow or a subagent at all.
 - No AI attribution in commits.
 
 ## Report
