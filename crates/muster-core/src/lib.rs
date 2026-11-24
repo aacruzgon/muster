@@ -26,7 +26,8 @@ pub use ids::{
 pub use lease::{
     ClaimDecision, Credential, ExpiryDecision, HolderAction, HolderDecision, HolderRefusal,
     Holding, Lease, LeaseError, LeaseLost, LeasePolicy, RenewDecision, RenewMode, Repeat,
-    check_holder, decide_claim, decide_expiry, decide_holder_action, decide_renewal,
+    check_holder, decide_claim, decide_expire_all, decide_expiry, decide_holder_action,
+    decide_renewal,
 };
 pub use lifecycle::{Action, ClaimMode, RuleViolation, transition};
 pub use link::{Link, LinkError, LinkKind};
