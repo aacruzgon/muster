@@ -764,7 +764,13 @@ impl Sim {
             let shown = e.after.as_ref();
             match e.verb {
                 EventVerb::Expired => {
-                    assert_eq!(shown.unwrap()["status"], "in_progress", "{req:?}");
+                    let shown = shown.unwrap();
+                    assert_eq!(shown["status"], "in_progress", "{req:?}");
+                    assert_eq!(
+                        shown["claim"]["agent"],
+                        ctx.agent.to_string(),
+                        "{req:?}: {e:?}"
+                    );
                     assert_eq!(new[i + 1].verb, EventVerb::Claimed, "{req:?}");
                 }
                 EventVerb::Revived => {

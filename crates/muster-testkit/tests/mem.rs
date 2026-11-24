@@ -1783,13 +1783,17 @@ async fn reopen_clears_the_outcome_keeps_the_reason_as_a_note_and_bumps_dependan
 }
 
 #[tokio::test]
-async fn defer_hides_a_task_until_its_instant_and_bumps_children() {
+async fn defer_hides_a_task_until_its_instant_and_bumps_children_not_dependants() {
     let fx = Fx::new().await;
-    fx.tasks(&["parent", "child"]).await;
+    fx.tasks(&["parent", "child", "dependant"]).await;
     fx.link("mac:a", LinkKind::ParentOf, "pj-1", "pj-2")
         .await
         .unwrap();
+    fx.link("mac:a", LinkKind::Blocks, "pj-1", "pj-3")
+        .await
+        .unwrap();
     let child_rev = fx.get("pj-2").await.rev.get();
+    let dependant_rev = fx.get("pj-3").await.rev.get();
     let until = t0() + secs(100);
     let deferred = fresh(
         fx.store
@@ -1799,6 +1803,9 @@ async fn defer_hides_a_task_until_its_instant_and_bumps_children() {
     );
     assert_eq!(deferred.defer_until, Some(until));
     assert_eq!(fx.get("pj-2").await.rev.get(), child_rev + 1);
+    // A deferred task is still open, so it blocks its dependants exactly as before:
+    // their readiness doesn't change, and neither does their `rev`.
+    assert_eq!(fx.get("pj-3").await.rev.get(), dependant_rev);
     let ready = |now| {
         let store = &fx.store;
         async move {
