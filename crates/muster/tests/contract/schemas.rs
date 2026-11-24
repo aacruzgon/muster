@@ -61,3 +61,91 @@ fn the_binary_prints_the_schema_of_every_name_and_refuses_any_other() {
             .contains("`claims`")
     );
 }
+
+/// Every place in `value`, as a JSON pointer, and the value there.
+fn places(value: &serde_json::Value, at: String, into: &mut Vec<(String, serde_json::Value)>) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                places(v, format!("{at}/{k}"), into);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for (i, v) in items.iter().enumerate() {
+                places(v, format!("{at}/{i}"), into);
+            }
+        }
+        _ => {}
+    }
+    into.push((at, value.clone()));
+}
+
+/// Whether the schema leaves `at` open, so that any value is valid there: an event's
+/// `before` and `after` are the fields it changed, whatever they are (`HistoryView`), and
+/// a repo mapping's variants don't refuse other fields (`RepoView`, #39's audit).
+fn open_at(at: &str, mutation: &str) -> bool {
+    let free = at.contains("/before") || at.contains("/after");
+    let repo = mutation == "extra" && at.starts_with("/repos/");
+    free || repo
+}
+
+/// Every golden, broken one place at a time, fails its schema: a value of the wrong type
+/// anywhere, a field that isn't declared in any object, and a required field missing.
+#[test]
+fn every_golden_broken_in_any_one_place_is_invalid() {
+    for (name, schema, _) in GOLDENS {
+        let golden = golden::read(name);
+        let mut all = Vec::new();
+        places(&golden, String::new(), &mut all);
+        for (at, value) in all {
+            let wrong = if value.is_string() {
+                json!(12345)
+            } else {
+                json!("x")
+            };
+            let mut broken = golden.clone();
+            if at.is_empty() {
+                broken = wrong;
+            } else {
+                *broken.pointer_mut(&at).unwrap() = wrong;
+            }
+            if !open_at(&at, "type") {
+                assert!(
+                    check(schema, &broken).is_err(),
+                    "{name}: a wrong type at {at}"
+                );
+            }
+            if value.is_object() && !open_at(&at, "extra") {
+                let mut broken = golden.clone();
+                let object = if at.is_empty() {
+                    &mut broken
+                } else {
+                    broken.pointer_mut(&at).unwrap()
+                };
+                object
+                    .as_object_mut()
+                    .unwrap()
+                    .insert("undeclared".into(), json!(1));
+                assert!(
+                    check(schema, &broken).is_err(),
+                    "{name}: an extra field at {at}"
+                );
+            }
+        }
+        // A required field of the output's own schema, removed.
+        let doc = muster::commands::schema::document(schema).unwrap();
+        let root = muster::commands::schema::component(schema).unwrap();
+        let required = doc["components"]["schemas"][root]["required"]
+            .as_array()
+            .unwrap();
+        assert!(!required.is_empty(), "{name}");
+        for field in required {
+            let mut broken = golden.clone();
+            broken
+                .as_object_mut()
+                .unwrap()
+                .remove(field.as_str().unwrap());
+            assert!(check(schema, &broken).is_err(), "{name}: without {field}");
+        }
+    }
+}
