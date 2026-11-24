@@ -1,6 +1,7 @@
 //! `SurrealStore` through its public API, on an embedded `mem://` database: every `Store`
 //! method reaches its task's module and, until that task lands, refuses with its typed
-//! "not implemented" error, writing nothing.
+//! "not implemented" error, writing nothing. The reads (S2) have landed, and `tests/read.rs`
+//! tests them.
 
 #[path = "support/runtime.rs"]
 mod runtime;
@@ -14,13 +15,13 @@ use muster_core::{
     Lease, Link, LinkKind, NoteKind, NoticeKind, Outcome, Priority, ProjectKey, ProjectName,
     RepoMatch, SearchText, Subscription, TaskId, TaskKind, Title, Versionstamp,
 };
-use muster_store::PendingTask::{S2, S3, S4, S5, S6};
+use muster_store::PendingTask::{S3, S4, S5, S6};
 use muster_store::migrate::{self, MigrationReport};
 use muster_store::schema::{self, MIGRATIONS};
 use muster_store::{
     AgentReport, BlockRequest, ClaimRequest, ClaimTarget, CloseRequest, ConnectOptions, Connection,
-    Credentials, EditGuard, NewTask, NotImplemented, ReadyQuery, RequestHash, SchemaVersion, Store,
-    StoreError, StoredResponse, SurrealStore, TaskFilter, TaskPatch, WriteContext,
+    Credentials, EditGuard, NewTask, NotImplemented, RequestHash, SchemaVersion, Store, StoreError,
+    StoredResponse, SurrealStore, TaskPatch, WriteContext,
 };
 use runtime::run;
 
@@ -83,11 +84,6 @@ fn every_store_method_names_the_task_that_implements_it() {
         let one = NonZeroU32::MIN;
         let now = Timestamp::now();
         let link = Link::new(LinkKind::Blocks, id.clone(), other.clone()).unwrap();
-        let ready = ReadyQuery {
-            project: Some(key.clone()),
-            labels: BTreeSet::new(),
-            limit: one,
-        };
         let new_task = NewTask {
             project: key.clone(),
             title: Title::new("a task").unwrap(),
@@ -119,13 +115,6 @@ fn every_store_method_names_the_task_that_implements_it() {
         let lease = Lease::new(SignedDuration::from_mins(15)).unwrap();
 
         let got = [
-            (pending(s.ready(&ready, now).await), S2, "ready"),
-            (pending(s.task(&id).await), S2, "task"),
-            (pending(s.tasks(&TaskFilter::default()).await), S2, "tasks"),
-            (pending(s.links(&id, one).await), S2, "links"),
-            (pending(s.notes(&id).await), S2, "notes"),
-            (pending(s.events(&id).await), S2, "events"),
-            (pending(s.status().await), S2, "status"),
             (
                 pending(s.create_task(&c, new_task, &response).await),
                 S3,
@@ -277,7 +266,7 @@ fn every_store_method_names_the_task_that_implements_it() {
             (pending(s.touch_agent(report, now).await), S6, "touch_agent"),
         ];
         // Every method but `purge_requests`, which S1 implements.
-        assert_eq!(got.len(), 35);
+        assert_eq!(got.len(), 28);
         for (err, task, operation) in got {
             assert_eq!(err, NotImplemented { task, operation });
         }
