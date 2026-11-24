@@ -34,4 +34,4 @@ The hard requirement is atomic claims across both machines; every other requirem
 | N6 | Recovery point | At most 1 hour of loss from a bad write or bug (hourly exports on the PC); if the PC's disk dies, everything since the last copy to the P7: normally under 25 hours, longer while the Mac is away from the P7 (`muster doctor` warns at 26 hours) |
 | N7 | Availability | Whatever the PC's is. No second server; when it is unreachable, commands fail within 3 s with a clear error |
 | N8 | Upkeep | A SurrealDB upgrade touches one storage crate and the schema file, nothing else |
-| N9 | Footprint | Server under 1 GB of RAM at the scale in N4; CLI starts in under 20 ms |
+| N9 | Footprint | Server under 1 GB of RAM at the scale in N4, SurrealDB and `musterd` together: SurrealDB's unit holds it to 768 MiB, with its cache sizes set ([Operations](operations.md#services-on-the-pc)), and Phase 4's load test measures both; CLI starts in under 20 ms |
