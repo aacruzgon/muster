@@ -16,7 +16,7 @@ The largest risk is the storage engine itself. SurrealKV became the only on-disk
 ## Open questions
 
 - [ ] 1\. **Name.** "Muster" is a working name. The repository exists now, but nothing depends on the name yet, so changing it costs only a rename of the repository, the crates and the binaries.
-- [ ] 2\. **Sudo steps on the PC.** You run: `loginctl enable-linger acruzgon`, creating the `muster` system user, `/opt/muster` and `/var/lib/muster`, and installing `muster-surreal.service`.
+- [ ] 2\. **Sudo steps on the PC.** You run: `loginctl enable-linger acruzgon` (off today, [P0.7](spikes/p0-7.md)), creating the `muster` system user, `/opt/muster` and `/var/lib/muster`, and installing `muster-surreal.service` ([Operations](operations.md#install-and-update)). One step is by hand in the Tailscale admin console instead: disabling key expiry for the PC and the Mac, whose keys expire on 2027-04-04.
 - [ ] 3\. **Codex and the network.** Could Codex workers be allowed network access to the PC alone, so they run `muster` directly instead of through the watcher's `DONE` and `BLOCKED` markers?
 - [ ] 4\. **Review before close.** Should some projects require the orchestrator to approve a close (`close --needs-review`, and a `review` status), or do workers close their own tasks everywhere?
 - [ ] 5\. **First projects.** Which project goes first? Candidates: uwb-positioning, the greenfield server roadmap, MacCU's handoff list. Each has a markdown plan to import.
