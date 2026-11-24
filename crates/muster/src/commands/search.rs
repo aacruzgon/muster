@@ -1,8 +1,9 @@
 //! `muster search`: full-text search, one line per task, best first.
 //!
 //! The text goes to the server as it is; the store decides the matching
-//! (docs/cli-and-api.md, "Search"). Empty or blank text never gets here: `SearchText`
-//! refuses it while the command line is parsed.
+//! (docs/cli-and-api.md, "Search"). Text with no letter or digit in it (empty, blank or
+//! only punctuation) never gets here: `SearchText` refuses it while the command line is
+//! parsed.
 
 use muster_api::SearchResults;
 
@@ -112,6 +113,14 @@ mod tests {
         assert_eq!(ids("relay nonsense").len(), 0);
         // Punctuation and quotes are the store's to read, not the CLI's to strip.
         assert_eq!(ids("\"relay\" ; drop table task").len(), 0);
+    }
+
+    #[test]
+    fn a_punctuation_word_among_real_words_is_dropped_not_refused() {
+        // Text with no letter or digit at all is refused while the command line is
+        // parsed: the contract golden `errors/1-search-no-word` has it.
+        let out = rig().run(&["--project", "uwb", "search", "relay ?!"]);
+        assert_eq!(out.out().lines().count(), 2);
     }
 
     #[test]

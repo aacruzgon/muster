@@ -437,7 +437,7 @@ fn the_hand_written_schemas_name_exactly_the_fields_serde_writes() {
     // arm is some form's: a field renamed in the type, or a form added, fails here.
     let repos = [
         RepoView::Remote {
-            url: "git@github.com:o/r.git".into(),
+            url: "git@github.com:o/r.git".parse().unwrap(),
         },
         RepoView::Path {
             machine: "mac".parse().unwrap(),
