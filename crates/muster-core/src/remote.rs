@@ -504,6 +504,107 @@ mod tests {
         assert_eq!(set.len(), 3);
     }
 
+    #[test]
+    fn every_form_git_remote_get_url_can_print_is_accepted() {
+        // What `git remote get-url origin` prints for a repository a user can clone,
+        // after any `url.<base>.insteadOf` rewrite (git applies it before the text gets
+        // here, so a rewritten URL is just another URL of these forms).
+        for (text, expected) in [
+            ("git@github.com:org/repo.git", "github.com/org/repo"),
+            ("ssh://git@github.com/org/repo.git", "github.com/org/repo"),
+            ("https://github.com/org/repo.git", "github.com/org/repo"),
+            (
+                "git@gitlab.com:group/sub/repo.git",
+                "gitlab.com/group/sub/repo",
+            ),
+            (
+                "ssh://git@gitlab.com/group/sub/repo.git",
+                "gitlab.com/group/sub/repo",
+            ),
+            (
+                "https://gitlab.com/group/sub/repo.git",
+                "gitlab.com/group/sub/repo",
+            ),
+            ("git@bitbucket.org:team/repo.git", "bitbucket.org/team/repo"),
+            (
+                "ssh://git@bitbucket.org/team/repo.git",
+                "bitbucket.org/team/repo",
+            ),
+            (
+                "https://me@bitbucket.org/team/repo.git",
+                "bitbucket.org/team/repo",
+            ),
+            // A port.
+            (
+                "ssh://git@git.example.com:2222/org/repo.git",
+                "git.example.com/org/repo",
+            ),
+            ("ssh://git@host:2222/org/repo.git", "host/org/repo"),
+            (
+                "https://git.example.com:8443/git/org/repo.git",
+                "git.example.com/git/org/repo",
+            ),
+            (
+                "ssh://git@192.168.1.5:2222/org/repo",
+                "192.168.1.5/org/repo",
+            ),
+            // An ssh config host alias, which is not a host this type can see through.
+            ("git@github-work:org/repo.git", "github-work/org/repo"),
+            ("github-work:org/repo", "github-work/org/repo"),
+            // A self-hosted server on a subdomain, and a host with a dash and digits.
+            (
+                "https://gitea.sub.example.com/org/repo.git",
+                "gitea.sub.example.com/org/repo",
+            ),
+            (
+                "git@git-01.example-corp.com:org/repo.git",
+                "git-01.example-corp.com/org/repo",
+            ),
+            (
+                "https://host_1.example.com/org/repo",
+                "host_1.example.com/org/repo",
+            ),
+            // Azure DevOps, a home directory, a password, a scheme with a `.` and a `+`.
+            (
+                "git@ssh.dev.azure.com:v3/org/proj/repo",
+                "ssh.dev.azure.com/v3/org/proj/repo",
+            ),
+            (
+                "https://dev.azure.com/org/proj/_git/repo",
+                "dev.azure.com/org/proj/_git/repo",
+            ),
+            ("me@host:~/repo.git", "host/~/repo"),
+            ("ssh://git@host/~me/repo", "host/~me/repo"),
+            (
+                "https://x-access-token:ghp_abc@github.com/org/repo.git",
+                "github.com/org/repo",
+            ),
+            ("git+ssh://git@host/org/repo", "host/org/repo"),
+            ("a.b://host/org/repo", "host/org/repo"),
+        ] {
+            assert_eq!(canonical(text), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_password_with_an_at_a_scp_path_with_a_scheme_and_a_scheme_with_a_dot_are_read_whole() {
+        // The user ends at the last `@` of the authority.
+        assert_eq!(
+            canonical("https://user:p@ss@host/org/repo"),
+            "host/org/repo"
+        );
+        // `://` after a `:` is in the path of an scp form, not a scheme.
+        assert_eq!(canonical("host:a://b"), "host/a://b");
+        assert_eq!(canonical("git@host:org/a://b"), "host/org/a://b");
+        // A scheme may hold a `.`, a `+` and a `-`.
+        assert_eq!(canonical("a.b-c+d://host/o/r"), "host/o/r");
+        // An underscore is part of a host name.
+        assert_eq!(
+            canonical("https://a_b.example.com/o/r"),
+            "a_b.example.com/o/r"
+        );
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig {
             cases: 256,
@@ -558,6 +659,44 @@ mod tests {
             ),
         ) {
             let text: String = parts.concat();
+            if let Ok(first) = RepoRemote::new(text.as_str()) {
+                let again = RepoRemote::new(first.canonical())
+                    .map_err(|e| TestCaseError::fail(format!("{text:?} canonical {:?}: {e}", first.canonical())))?;
+                prop_assert_eq!(&again, &first, "{:?}", text);
+                prop_assert_eq!(again.canonical(), first.canonical(), "{:?}", text);
+            }
+        }
+
+        /// The same property over texts that are nearly always remotes: a scheme or an scp
+        /// user, a host with a port, a separator, a path of segments that include `.git`
+        /// and `.GIT`, and a tail of `/` and `.git` in any order. The random-text property
+        /// above accepts too few texts to catch a rule that breaks only on a real remote.
+        #[test]
+        fn every_accepted_remote_of_a_realistic_shape_reparses_to_an_equal_remote(
+            scheme in prop::sample::select(vec![
+                "", "https://", "ssh://", "git://", "ssh://git@", "https://u@", "https://u:p@s@",
+                "git@", "u@", "git+ssh://", "HTTPS://",
+            ]),
+            host in prop::sample::select(vec![
+                "github.com", "GitHub.COM", "gitlab.com", "Bitbucket.org", "Codeberg.org",
+                "git.example.com", "Git.Example.com", "h", "h-1.x_y.org", "192.168.0.1",
+                "github-work",
+            ]),
+            port in prop::sample::select(vec!["", ":22", ":2222"]),
+            sep in prop::sample::select(vec!["/", ":", ":/", "//"]),
+            segments in prop::collection::vec(
+                prop::sample::select(vec![
+                    "org", "Org", "repo", "Repo", ".git", ".GIT", "a.b", "x_y", "-z", "a://b",
+                ]),
+                1..4,
+            ),
+            tail in prop::sample::select(vec![
+                "", ".git", ".GIT", "/", ".git/", "/.git", ".git.git", "//", "/.git/", ".GIT/",
+            ]),
+        ) {
+            // A port belongs to a URL; scp has none.
+            let port = if scheme.contains("://") { port } else { "" };
+            let text = format!("{scheme}{host}{port}{sep}{}{tail}", segments.join("/"));
             if let Ok(first) = RepoRemote::new(text.as_str()) {
                 let again = RepoRemote::new(first.canonical())
                     .map_err(|e| TestCaseError::fail(format!("{text:?} canonical {:?}: {e}", first.canonical())))?;
