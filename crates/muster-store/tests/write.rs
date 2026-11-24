@@ -472,6 +472,77 @@ fn concurrent_creates_in_one_project_get_distinct_numbers() {
     });
 }
 
+/// Twenty creates at once in one project, released together: twenty distinct, consecutive
+/// numbers from 1, each a task with its own title, and the counter one past the last. Every
+/// create writes the project's counter, so they conflict, and a create whose conflict outlasts
+/// the retries is answered `Busy` (exit 5, docs/concurrency.md): it is asked again under the
+/// same key, as a client would, and gets a number then.
+#[test]
+fn twenty_parallel_creates_in_one_project_get_twenty_consecutive_numbers() {
+    run(|| async {
+        let Some((server, store)) = setup().await else {
+            return;
+        };
+        let uwb = seed_project(&server, "uwb").await;
+        let gate = std::sync::Arc::new(tokio::sync::Barrier::new(20));
+        let mut creating = tokio::task::JoinSet::new();
+        for n in 0..20 {
+            let (store, gate, uwb) = (store.clone(), gate.clone(), uwb.clone());
+            creating.spawn(async move {
+                let c = ctx();
+                gate.wait().await;
+                let title = format!("parallel {n}");
+                let mut busy = 0;
+                let task = loop {
+                    match store
+                        .create_task(&c, new_task(&uwb, &title), &response)
+                        .await
+                    {
+                        Ok(written) => break fresh(written),
+                        Err(StoreError::Busy) => {
+                            busy += 1;
+                            assert!(busy < 50, "{title}: busy {busy} times");
+                            tokio::time::sleep(core::time::Duration::from_millis(20)).await;
+                        }
+                        Err(e) => panic!("{title}: {e:?}"),
+                    }
+                };
+                (title, task, busy)
+            });
+        }
+        let mut numbers = BTreeMap::new();
+        let mut busy = 0;
+        while let Some(joined) = creating.join_next().await {
+            let (title, task, b) = joined.unwrap();
+            busy += b;
+            assert_eq!(task.title.as_str(), title);
+            assert!(
+                numbers.insert(task.id.number.get(), title).is_none(),
+                "{} twice",
+                task.id
+            );
+        }
+        assert_eq!(
+            numbers.keys().copied().collect::<Vec<_>>(),
+            (1..=20).collect::<Vec<_>>()
+        );
+        assert_eq!(next_number(&server, &uwb).await, 21);
+        // Each stored record is the task its number was issued to.
+        for (n, title) in &numbers {
+            assert_eq!(
+                one(
+                    &server,
+                    &format!("SELECT VALUE title FROM ONLY task:['uwb', {n}];")
+                )
+                .await,
+                json!(title)
+            );
+        }
+        assert_eq!(task_count(&server).await, 20);
+        eprintln!("twenty parallel creates: {busy} busy answers, retried");
+    });
+}
+
 // The P0.1 store tests (docs/testing.md, "The store tests in detail").
 
 /// Ids are integers only: after the creates, the project's whole key range holds only records
