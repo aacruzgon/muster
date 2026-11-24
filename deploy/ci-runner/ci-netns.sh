@@ -7,9 +7,10 @@
 #
 # Inside, 127.0.0.1 is the namespace's own loopback, so a job can start a
 # server on any port and test it, but cannot reach the services that listen on
-# this server's own loopback (CUPS, the MQTT broker and others). Every other
-# connection leaves through slirp4netns, which opens it on the host as the CI
-# user, so the CI user's nftables rule (setup-runner.sh) applies to it.
+# this server's own loopback (the live SurrealDB, CUPS, the MQTT broker and
+# others). Every other connection leaves through slirp4netns, which opens it
+# on the host as the CI user, so the CI user's nftables rule (setup-runner.sh)
+# applies to it.
 # --disable-host-loopback closes slirp4netns's own way to the host's loopback
 # (10.0.2.2). DNS works through glibc's resolve module, which asks
 # systemd-resolved over a Unix socket.
@@ -19,7 +20,7 @@
 #
 # setup-runner.sh installs a root-owned copy outside the runners' folders.
 # After editing this file, run setup-runner.sh again for each runner
-# (--instance 1 and --instance 2): it reinstalls the copy and restarts that
+# (--instance 1, 2 and 3): it reinstalls the copy and restarts that
 # runner onto it once its current job has finished.
 set -euo pipefail
 

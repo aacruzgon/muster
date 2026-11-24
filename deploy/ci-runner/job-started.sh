@@ -5,10 +5,10 @@
 # fails the job before any of its steps run.
 #
 # This hook is a tripwire, not the security boundary. This runner exists to
-# run code from any branch and any pull request, and a pull request can change ci.yml itself. What contains a job is
-# the sandbox that setup-runner.sh builds: a dedicated user with no sudo and
-# no Docker, a network namespace of its own, the egress rule and the systemd
-# limits. The hook only keeps the runner to the workflows and events it was
+# run code from any branch and any pull request, and a pull request can change
+# ci.yml itself. What contains a job is the sandbox that setup-runner.sh
+# builds: a dedicated user with no sudo and no Docker, a network namespace of
+# its own, the egress rule and the systemd limits. The hook only keeps the runner to the workflows and events it was
 # set up for, and logs every job to the journal (journalctl -t muster-ci).
 #
 # setup-runner.sh installs a root-owned copy outside the runner directory.
