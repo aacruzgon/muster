@@ -20,6 +20,15 @@
 //!   on: an index build that ended in `error` (a `UNIQUE` index whose rows repeat a value, which
 //!   then refuses writes that add to it: review N13), and a verification or undeclared-key check
 //!   that finished with rows that don't fit (S1's audit).
+//! - It judges only what the request it just ran changed. 4.0.1 keeps listing a failed check
+//!   after the rows are fixed and the same `DEFINE FIELD OVERWRITE` is run again (only a
+//!   *different* definition of the field checks again: S1b's audit), so a listed failure of a
+//!   field whose definition the request left as it was, or of a table whose definition and
+//!   fields it left as they were, is from before and isn't this migration's. Running `migrate`
+//!   again after the rows are fixed then resumes it, and a stale entry doesn't block the
+//!   migrations after it. What this can't do is tell, for such a field, whether the rows were
+//!   in fact fixed: a rerun over rows still unfixed records the migration. The failure was
+//!   reported by the run that made it.
 //!
 //! It is also where the schema the binary expects is compared with the database's
 //! ([`schema_drift`]), and the store's startup check of the schema version
@@ -30,7 +39,7 @@
 //! migrations' own, and reads of `INFO` and `schema_migration`.
 
 use core::time::Duration;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::Timestamp;
 use surrealdb::types::{RecordId, SurrealValue, Value};
@@ -243,7 +252,10 @@ pub async fn applied(conn: &Connection) -> Result<Vec<AppliedMigration>, Migrate
     }
     // A read of a table that was never defined is an error, not an empty answer (P0.5, SDK
     // 3), and on a fresh database `schema_migration` doesn't exist yet.
-    if !tables(conn).await?.contains("schema_migration") {
+    if !table_definitions(conn)
+        .await?
+        .contains_key("schema_migration")
+    {
         return Ok(Vec::new());
     }
     let mut res = conn
@@ -334,6 +346,8 @@ async fn apply(
         "applying migration"
     );
     for (request, text) in m.requests().into_iter().enumerate() {
+        // What the request changes is what it is judged on (see the module's notes).
+        let before = definitions(conn).await?;
         conn.run_text(text)
             .await
             .map_err(|e| MigrateError::Statement {
@@ -345,7 +359,7 @@ async fn apply(
         // in the background, so the next request, typically the `DEFINE INDEX` again, waits
         // until it has finished (docs/versioning.md: "the runner waits before it anyway").
         // After the last request this is the wait before the record.
-        settle(conn, m.version(), options).await?;
+        settle(conn, m.version(), &before, options).await?;
     }
     let id = RecordId::new("schema_migration", i64::from(m.version().0));
     conn.run(
@@ -362,11 +376,115 @@ async fn apply(
     Ok(())
 }
 
-/// The names of the database's tables (`INFO FOR DB`).
-async fn tables(conn: &Connection) -> Result<BTreeSet<String>, MigrateError> {
+/// The database's tables and their definitions (`INFO FOR DB`).
+async fn table_definitions(conn: &Connection) -> Result<BTreeMap<String, String>, MigrateError> {
     let mut res = conn.run(Stmt::new("INFO FOR DB")).await?;
     let info: Value = res.take(0)?;
-    Ok(object_keys(&info, "tables"))
+    Ok(object_strings(&info, "tables"))
+}
+
+/// The string values of the object `info[field]`, by key; other values are left out.
+fn object_strings(info: &Value, field: &str) -> BTreeMap<String, String> {
+    match info {
+        Value::Object(o) => match o.get(field) {
+            Some(Value::Object(inner)) => inner
+                .iter()
+                .filter_map(|(k, v)| match v {
+                    Value::String(s) => Some((k.clone(), s.clone())),
+                    _ => None,
+                })
+                .collect(),
+            _ => BTreeMap::new(),
+        },
+        _ => BTreeMap::new(),
+    }
+}
+
+/// What the database's definitions said at one moment: for each table its own definition and
+/// its fields' (`INFO FOR DB`, `INFO FOR TABLE`). The runner takes one before each request and
+/// compares it with what it finds after ([`Scope`]).
+#[derive(Debug, Default)]
+struct Definitions(BTreeMap<String, TableDefinition>);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TableDefinition {
+    /// The table's `DEFINE TABLE` as `INFO FOR DB` gives it.
+    table: String,
+    /// Each field's `DEFINE FIELD`, by name.
+    fields: BTreeMap<String, String>,
+}
+
+impl TableDefinition {
+    fn new(table: String, info: &Value) -> Self {
+        Self {
+            table,
+            fields: object_strings(info, "fields"),
+        }
+    }
+}
+
+async fn definitions(conn: &Connection) -> Result<Definitions, MigrateError> {
+    let mut out = BTreeMap::new();
+    for (name, table) in table_definitions(conn).await? {
+        let mut res = conn
+            .run_text(&format!("INFO FOR TABLE {}", ident(&name)?))
+            .await?;
+        let info: Value = res.take(0)?;
+        out.insert(name, TableDefinition::new(table, &info));
+    }
+    Ok(Definitions(out))
+}
+
+/// Which of a table's listed failures a request is answerable for. 4.0.1 keeps listing a
+/// finished check that failed until a *different* definition replaces it, so a failure the
+/// request couldn't have made is from before (see the module's notes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Scope {
+    /// Everything listed counts.
+    Everything,
+    /// What the request changed.
+    Changed {
+        /// The fields whose definition is new or differs from before.
+        fields: BTreeSet<String>,
+        /// Whether the table's definition or its set of fields differs from before: what
+        /// starts the check for keys no definition declares.
+        table: bool,
+    },
+}
+
+impl Scope {
+    /// The scope of a request that left the table `now`, where it was `before`: `None` for a
+    /// table the request created.
+    fn since(before: Option<&TableDefinition>, now: &TableDefinition) -> Self {
+        let Some(before) = before else {
+            return Self::Everything;
+        };
+        Self::Changed {
+            fields: now
+                .fields
+                .iter()
+                .filter(|(name, def)| before.fields.get(*name) != Some(*def))
+                .map(|(name, _)| name.clone())
+                .collect(),
+            table: before.table != now.table || !before.fields.keys().eq(now.fields.keys()),
+        }
+    }
+
+    /// Whether a failed verification of `field` is this request's.
+    fn judges_field(&self, field: &str) -> bool {
+        match self {
+            Self::Everything => true,
+            Self::Changed { fields, .. } => fields.contains(field),
+        }
+    }
+
+    /// Whether a failed check for undeclared keys is this request's.
+    fn judges_undeclared(&self) -> bool {
+        match self {
+            Self::Everything => true,
+            Self::Changed { table, .. } => *table,
+        }
+    }
 }
 
 /// The keys of the object `info[field]`, or none.
@@ -385,11 +503,12 @@ fn object_keys(info: &Value, field: &str) -> BTreeSet<String> {
 async fn settle(
     conn: &Connection,
     version: SchemaVersion,
+    before: &Definitions,
     options: MigrateOptions,
 ) -> Result<(), MigrateError> {
     let deadline = tokio::time::Instant::now() + options.settle_timeout;
     loop {
-        let Some(table) = busy_table(conn, version).await? else {
+        let Some(table) = busy_table(conn, version, before).await? else {
             return Ok(());
         };
         if tokio::time::Instant::now() >= deadline {
@@ -417,14 +536,19 @@ fn ident(name: &str) -> Result<&str, MigrateError> {
 async fn busy_table(
     conn: &Connection,
     version: SchemaVersion,
+    before: &Definitions,
 ) -> Result<Option<String>, MigrateError> {
     let mut busy = None;
-    for table in tables(conn).await? {
+    for (table, table_definition) in table_definitions(conn).await? {
         let mut res = conn
             .run_text(&format!("INFO FOR TABLE {}", ident(&table)?))
             .await?;
         let info: Value = res.take(0)?;
-        match rewrite_state(&info) {
+        let scope = Scope::since(
+            before.0.get(&table),
+            &TableDefinition::new(table_definition, &info),
+        );
+        match rewrite_state(&info, &scope) {
             Progress::Done => {}
             Progress::Running => {
                 busy.get_or_insert_with(|| table.clone());
@@ -487,14 +611,14 @@ enum Progress {
 }
 
 /// Whether `INFO FOR TABLE` shows a named migration still running, or a check that finished
-/// with failures. Running: its `migrations` object lists an unfinished `verification` entry,
+/// with failures, as far as `scope` makes them the request's. Running: its `migrations` object lists an unfinished `verification` entry,
 /// or a migrated field that isn't yet in `guaranteed` (docs/spikes/p0-6.md: `{"guaranteed":
 /// [], "migrations": [{"field": "report", ...}], "verification": [{"field": "report",
 /// "finished": false, ...}]}` until it completes), or an unfinished `undeclared` check. Failed:
 /// a `verification` entry or the `undeclared` check that is `finished` with `failures` above
 /// zero, which 4.0.1 keeps listing (tested: `DEFINE FIELD OVERWRITE a ON t TYPE int ASSERT
 /// $value > 5` over a row holding 1 gives `{"failures": 1, "field": "a", "finished": true}`).
-fn rewrite_state(info: &Value) -> Progress {
+fn rewrite_state(info: &Value, scope: &Scope) -> Progress {
     let Value::Object(table) = info else {
         return Progress::Done;
     };
@@ -516,6 +640,10 @@ fn rewrite_state(info: &Value) -> Progress {
                             },
                             _ => None,
                         };
+                        if field.as_deref().is_some_and(|f| !scope.judges_field(f)) {
+                            tracing::debug!(?field, failures, "a failed check from before");
+                            continue;
+                        }
                         return Progress::Failed { field, failures };
                     }
                 }
@@ -529,11 +657,14 @@ fn rewrite_state(info: &Value) -> Progress {
         match check_state(check) {
             Check::Running => running = true,
             Check::Passed => {}
-            Check::Failed(failures) => {
+            Check::Failed(failures) if scope.judges_undeclared() => {
                 return Progress::Failed {
                     field: None,
                     failures,
                 };
+            }
+            Check::Failed(failures) => {
+                tracing::debug!(failures, "a failed check for undeclared keys, from before");
             }
         }
     }
@@ -735,6 +866,13 @@ pub async fn schema_drift(conn: &Connection) -> Result<Vec<SchemaDifference>, Mi
 /// The database's schema isn't the one this binary serves: [`crate::SurrealStore::open`]
 /// refuses it as the source of [`crate::StoreError::Unavailable`], so `musterd` exits before it
 /// serves (exit 6 for a CLI that meets it), rather than failing request by request.
+///
+/// **This is fatal, not transient.** docs/operations.md and docs/versioning.md have `musterd`
+/// exit 78 and stay down on it, while every other `Unavailable` from `open` (no route to
+/// SurrealDB, a refused sign-in, a timeout) is retried with backoff. `open` returns both as
+/// `StoreError::Unavailable`, so a caller that retries on that variant would retry a wrong
+/// version forever. Tell them apart with [`WrongSchemaVersion::of`] on `open`'s error, or call
+/// [`check_version`] first (see there).
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum WrongSchemaVersion {
@@ -766,8 +904,39 @@ pub enum WrongSchemaVersion {
     Records(#[source] MigrateError),
 }
 
+impl WrongSchemaVersion {
+    /// The wrong schema version behind `e`, an error of [`crate::SurrealStore::open`] or
+    /// [`crate::SurrealStore::from_connection`], or `None` for any other failure: the
+    /// transient ones, which are retried. It is the typed split between "retry with backoff"
+    /// and "exit 78 and stay down" without changing `open`'s signature or the `Store` trait.
+    #[must_use]
+    pub fn of(e: &crate::StoreError) -> Option<&Self> {
+        match e {
+            crate::StoreError::Unavailable(source) => source.downcast_ref::<Self>(),
+            _ => None,
+        }
+    }
+}
+
 /// Checks that the database records exactly this binary's migrations
 /// ([`schema::MIGRATIONS`]), the newest being [`schema::latest`].
+///
+/// The answer has three parts, and `musterd`'s startup (roadmap D3) must keep them apart:
+///
+/// - `Err(_)`: the check couldn't be made (no connection, a timeout, a failed read). That is
+///   **transient**: retry with backoff.
+/// - `Ok(Err(WrongSchemaVersion))`: the database is at another version than this binary's. That
+///   is **fatal**: exit 78 and stay down (docs/operations.md, docs/versioning.md); retrying
+///   can't fix it, only `musterd admin migrate` or the right binary can.
+/// - `Ok(Ok(()))`: the version is right.
+///
+/// [`crate::SurrealStore::open`] runs this check itself but reports both failures as
+/// `StoreError::Unavailable`. So D3 either calls `check_version` on a connection first (then
+/// builds the store with [`crate::SurrealStore::from_connection`]), or matches `open`'s error
+/// with [`WrongSchemaVersion::of`].
+///
+/// The check has no time bound of its own (`open` bounds it): on a connection that lost its
+/// server it waits for the SDK's reconnect, so a caller wraps it in a timeout.
 ///
 /// # Errors
 ///
@@ -957,7 +1126,7 @@ mod tests {
             let values: Vec<String> = res.take(0).unwrap();
             assert_eq!(values, ["1", "22"]);
             let info: Value = res.take(1).unwrap();
-            assert_eq!(rewrite_state(&info), Progress::Done);
+            assert_eq!(rewrite_state(&info, &Scope::Everything), Progress::Done);
             let info = info.into_json_value();
             assert_eq!(info["migrations"]["guaranteed"], serde_json::json!(["n"]));
             assert!(info["indexes"]["extra_n"].is_string(), "{info}");
@@ -1132,10 +1301,16 @@ mod tests {
         let none = Value::from_t(serde_json::json!({
             "migrations": {"generation": 32, "guaranteed": [], "migrations": []}
         }));
-        assert_eq!(rewrite_state(&running), Progress::Running);
-        assert_eq!(rewrite_state(&unverified), Progress::Running);
-        assert_eq!(rewrite_state(&done), Progress::Done);
-        assert_eq!(rewrite_state(&none), Progress::Done);
+        assert_eq!(
+            rewrite_state(&running, &Scope::Everything),
+            Progress::Running
+        );
+        assert_eq!(
+            rewrite_state(&unverified, &Scope::Everything),
+            Progress::Running
+        );
+        assert_eq!(rewrite_state(&done, &Scope::Everything), Progress::Done);
+        assert_eq!(rewrite_state(&none, &Scope::Everything), Progress::Done);
         // 4.0.1's shapes for checks that finished with rows that don't fit (tested on a real
         // server: a field redefined over a row it refuses, and a table made SCHEMAFULL over a
         // row with an undeclared key).
@@ -1160,21 +1335,27 @@ mod tests {
                            "verification": [{"failures": 0, "field": "a", "finished": true}]}
         }));
         assert_eq!(
-            rewrite_state(&verified_badly),
+            rewrite_state(&verified_badly, &Scope::Everything),
             Progress::Failed {
                 field: Some("a".to_owned()),
                 failures: 1
             }
         );
         assert_eq!(
-            rewrite_state(&undeclared),
+            rewrite_state(&undeclared, &Scope::Everything),
             Progress::Failed {
                 field: None,
                 failures: 3
             }
         );
-        assert_eq!(rewrite_state(&undeclared_running), Progress::Running);
-        assert_eq!(rewrite_state(&verified_well), Progress::Done);
+        assert_eq!(
+            rewrite_state(&undeclared_running, &Scope::Everything),
+            Progress::Running
+        );
+        assert_eq!(
+            rewrite_state(&verified_well, &Scope::Everything),
+            Progress::Done
+        );
 
         let building = Value::from_t(serde_json::json!({"building": {"status": "indexing"}}));
         let ready = Value::from_t(serde_json::json!({"building": {"status": "ready"}}));
@@ -1187,6 +1368,84 @@ mod tests {
             index_state(&failed),
             Build::Failed(Some("Database index `x` already contains 1".to_owned()))
         );
+    }
+
+    /// A failed check that 4.0.1 keeps listing is the request's only if the request changed
+    /// what it checks: the field's definition, or the table's definition or fields for the
+    /// check for undeclared keys.
+    #[test]
+    fn a_failed_check_is_judged_only_when_the_request_changed_what_it_checks() {
+        let info = Value::from_t(serde_json::json!({
+            "migrations": {
+                "guaranteed": [], "migrations": [],
+                "verification": [
+                    {"failures": 1, "field": "a", "finished": true},
+                    {"failures": 2, "field": "b", "finished": true}
+                ],
+                "undeclared": {"failures": 3, "finished": true}
+            }
+        }));
+        let def = |fields: &[(&str, &str)], table: &str| TableDefinition {
+            table: table.to_owned(),
+            fields: fields
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+        };
+        let before = def(&[("a", "TYPE int"), ("b", "TYPE int")], "SCHEMAFULL");
+        let failed = |field: Option<&str>, failures| Progress::Failed {
+            field: field.map(str::to_owned),
+            failures,
+        };
+
+        // Nothing changed: all three are from before.
+        let same = Scope::since(Some(&before), &before.clone());
+        assert_eq!(rewrite_state(&info, &same), Progress::Done);
+
+        // `b` was redefined: its failure is the request's, and the rest are still stale.
+        let redefined = def(
+            &[("a", "TYPE int"), ("b", "TYPE int ASSERT $value > 1")],
+            "SCHEMAFULL",
+        );
+        assert_eq!(
+            rewrite_state(&info, &Scope::since(Some(&before), &redefined)),
+            failed(Some("b"), 2)
+        );
+
+        // A field added: the check for undeclared keys runs again, so its failure is the
+        // request's (the fields are checked first, and they're unchanged).
+        let added = def(
+            &[("a", "TYPE int"), ("b", "TYPE int"), ("c", "TYPE int")],
+            "SCHEMAFULL",
+        );
+        assert_eq!(
+            rewrite_state(&info, &Scope::since(Some(&before), &added)),
+            failed(None, 3)
+        );
+
+        // So is the table's own definition changing.
+        let altered = def(
+            &[("a", "TYPE int"), ("b", "TYPE int")],
+            "SCHEMAFULL COMMENT 'x'",
+        );
+        assert_eq!(
+            rewrite_state(&info, &Scope::since(Some(&before), &altered)),
+            failed(None, 3)
+        );
+
+        // A table the request created has everything judged.
+        assert_eq!(Scope::since(None, &before), Scope::Everything);
+        assert_eq!(
+            rewrite_state(&info, &Scope::since(None, &before)),
+            failed(Some("a"), 1)
+        );
+
+        // A running check is waited on whatever the scope.
+        let running = Value::from_t(serde_json::json!({
+            "migrations": {"guaranteed": [], "migrations": [],
+                           "verification": [{"failures": 0, "field": "a", "finished": false}]}
+        }));
+        assert_eq!(rewrite_state(&running, &same), Progress::Running);
     }
 
     /// A migration that leaves rows its new definition refuses fails at once with how many,

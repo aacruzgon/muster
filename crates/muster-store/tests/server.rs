@@ -194,6 +194,70 @@ fn a_wrong_password_is_refused() {
     });
 }
 
+/// D3's split between a wrong schema version, which is fatal (exit 78, stays down), and a
+/// failure that is transient (retried with backoff): `open` reports both as `Unavailable`, and
+/// `WrongSchemaVersion::of` and `check_version` tell them apart.
+#[test]
+fn a_wrong_schema_version_is_told_from_a_transient_failure() {
+    run(|| async {
+        let Some((mut server, admin)) = server().await else {
+            return;
+        };
+        let musterd = server.musterd().unwrap().clone();
+        let wrong_version = |e: &StoreError| WrongSchemaVersion::of(e).is_some();
+
+        // Unmigrated: wrong, from `open`, and from `check_version` on a connection.
+        let e = SurrealStore::open(as_user(&server, &musterd))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                WrongSchemaVersion::of(&e),
+                Some(WrongSchemaVersion::NotMigrated { .. })
+            ),
+            "{e:?}"
+        );
+        let conn = Connection::open(&as_user(&server, &musterd)).await.unwrap();
+        assert!(matches!(
+            migrate::check_version(&conn).await,
+            Ok(Err(WrongSchemaVersion::NotMigrated { .. }))
+        ));
+
+        // Newer: wrong too.
+        let _ = migrate::migrate(&admin).await.unwrap();
+        assert!(matches!(migrate::check_version(&conn).await, Ok(Ok(()))));
+        server
+            .sql("CREATE schema_migration:2 SET name = '0002_future', applied_at = time::now();")
+            .await
+            .unwrap();
+        let e = SurrealStore::open(as_user(&server, &musterd))
+            .await
+            .unwrap_err();
+        assert!(wrong_version(&e), "{e:?}");
+
+        // A wrong password is `Unavailable` too, and not a wrong version.
+        let wrong = Login {
+            username: "musterd".to_owned(),
+            password: "wrong-pass".to_owned(),
+        };
+        let e = SurrealStore::open(as_user(&server, &wrong))
+            .await
+            .unwrap_err();
+        assert!(matches!(e, StoreError::Unavailable(_)), "{e:?}");
+        assert!(!wrong_version(&e), "{e:?}");
+
+        // A server that is gone is transient: `open` is `Unavailable` with no wrong version.
+        // (`check_version` has no bound of its own, so on a connection that has lost its
+        // server it waits for the SDK's reconnect: a caller bounds it, as `open` does.)
+        server.kill().unwrap();
+        let e = SurrealStore::open(as_user(&server, &musterd))
+            .await
+            .unwrap_err();
+        assert!(matches!(e, StoreError::Unavailable(_)), "{e:?}");
+        assert!(!wrong_version(&e), "{e:?}");
+    });
+}
+
 /// A named `ALTER FIELD ... MIGRATE` on a table with rows returns while the server is still
 /// rewriting them. The runner waits for that before the next request (docs/versioning.md,
 /// "the runner waits before it anyway"), so a later request never starts on half-rewritten
@@ -319,6 +383,90 @@ fn a_migration_that_fails_part_way_resumes_on_the_server() {
             .map(|m| m.name)
             .collect();
         assert_eq!(names, ["0001_init", "0002_extra"]);
+    });
+}
+
+/// A migration whose rewrite fails on rows that don't fit, then the rows fixed and `migrate`
+/// run again (docs/versioning.md: "running `migrate` again after the cause is fixed resumes
+/// it"). 4.0.1 keeps listing the failed check after the rows are fixed and the same
+/// `DEFINE FIELD OVERWRITE` is run again, and the runner scans every table, so it used to fail
+/// again, and block every migration after it (S1b's audit). It judges only what a request
+/// changed, so the rerun resumes.
+#[test]
+fn a_rewrite_that_failed_on_rows_resumes_once_they_are_fixed() {
+    use muster_store::migrate::MigrateOptions;
+    use muster_store::schema::Migration;
+
+    const TIGHTEN: Migration = Migration::new(
+        SchemaVersion(2),
+        "0002_tighten",
+        "DEFINE FIELD OVERWRITE n ON tight TYPE int ASSERT $value > 5;\n",
+    );
+    const LATER: Migration = Migration::new(
+        SchemaVersion(3),
+        "0003_later",
+        "DEFINE TABLE IF NOT EXISTS later SCHEMAFULL;\n\
+         DEFINE FIELD IF NOT EXISTS m ON later TYPE int;\n",
+    );
+    run(|| async {
+        let Some((server, admin)) = server().await else {
+            return;
+        };
+        let options = MigrateOptions {
+            settle_timeout: core::time::Duration::from_secs(30),
+            poll_every: core::time::Duration::from_millis(20),
+        };
+        let all = [MIGRATIONS[0], TIGHTEN, LATER];
+        let _ = migrate::migrate_with(&admin, &all[..1], options)
+            .await
+            .unwrap();
+        // One row holds 1, which `> 5` refuses.
+        server
+            .sql(
+                "DEFINE TABLE tight SCHEMAFULL; DEFINE FIELD n ON tight TYPE int; \
+                 CREATE tight:a SET n = 1; CREATE tight:b SET n = 22;",
+            )
+            .await
+            .unwrap();
+
+        // The first run fails on the row, naming the field, and records neither migration.
+        let e = migrate::migrate_with(&admin, &all, options)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                &e,
+                MigrateError::RowsDoNotFit { version: SchemaVersion(2), table, field: Some(f), failures: 1 }
+                    if table == "tight" && f == "n"
+            ),
+            "{e:?}"
+        );
+        assert_eq!(migrate::applied(&admin).await.unwrap().len(), 1);
+
+        // The row fixed. The server still lists the failed check, which is what blocked the
+        // rerun, so the scenario is the real one.
+        server.sql("UPDATE tight:a SET n = 10;").await.unwrap();
+        let info = &server.sql("INFO FOR TABLE tight").await.unwrap()[0];
+        let listed = &info["migrations"]["verification"];
+        assert_eq!(listed[0]["failures"], 1, "{info}");
+
+        // Running `migrate` again resumes: 0002 is recorded, and 0003, which a stale entry
+        // used to block, is applied after it.
+        let report = migrate::migrate_with(&admin, &all, options)
+            .await
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        assert_eq!(report.before, Some(SchemaVersion(1)));
+        assert_eq!(report.applied, [SchemaVersion(2), SchemaVersion(3)]);
+        let defined = &server.sql("INFO FOR TABLE tight").await.unwrap()[0];
+        assert!(
+            defined["fields"]["n"]
+                .as_str()
+                .unwrap()
+                .contains("$value > 5"),
+            "{defined}"
+        );
+        let again = migrate::migrate_with(&admin, &all, options).await.unwrap();
+        assert_eq!(again.applied, []);
     });
 }
 
