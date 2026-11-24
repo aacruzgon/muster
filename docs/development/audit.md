@@ -37,7 +37,8 @@ Doc auditors don't edit the docs; they report. The orchestrator applies the find
 ## Rules for every audit
 
 - Read-only unless the brief says to fix on a branch. Never touch the live database on the PC.
-- Don't rename the Rex session, don't spawn agents, never `pkill` or `killall`.
+- Don't rename the Rex session, never `pkill` or `killall`.
+- No Rex workers (`rex-agent spawn`) and no workflows. One subagent at a time is allowed, for example to read documentation or search widely; the `rex-agent` hooks enforce both.
 - No AI attribution in commits.
 
 ## Report

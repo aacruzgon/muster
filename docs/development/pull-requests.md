@@ -45,7 +45,7 @@ Actions are pinned to commit hashes, and [Dependabot](#dependabot) keeps them an
 
 ## Dependabot
 
-- **Alerts and security updates** are on in the repository's settings. An advisory against a dependency in `Cargo.lock` raises an alert and a pull request at once, whatever the schedule. CI's `deny` job also fails on any advisory, and it runs weekly against an unchanged lock file.
+- **Alerts and security updates** are on in the repository's settings. An advisory against a dependency in `Cargo.lock` raises an alert and a pull request at once, whatever the schedule. CI's `deny` job also fails on a vulnerability advisory or a yanked crate (cargo-deny's defaults govern unmaintained and unsound advisories, which `deny.toml` doesn't set), and it runs weekly against an unchanged lock file.
 - **Version updates** (`.github/dependabot.yml`): GitHub Actions and Cargo, monthly, one grouped pull request for each. A release is proposed only once it is 7 days old (`cooldown`), so a compromised or broken release has time to be noticed and pulled. Security updates skip the cooldown.
 - **Their pull requests** carry `dependencies`, a `type:` label and `audit: needed`, run CI on the self-hosted runners like any other, and are squash-merged by the orchestrator once audited.
 - **Auditing a bump:**
@@ -54,7 +54,7 @@ Actions are pinned to commit hashes, and [Dependabot](#dependabot) keeps them an
   - For an action, check that the new commit hash is the tagged release's.
   - A lock-file-only patch bump with green CI may be audited by a `quick` worker; anything else gets a `deep` one, as code does.
 
-Dependabot's own update jobs run on GitHub's infrastructure, not on the self-hosted runners: they need Docker, which the CI user deliberately lacks.
+Dependabot's own update jobs run on GitHub's infrastructure, not on the self-hosted runners: Dependabot uses a self-hosted runner only if one carries the `dependabot` label, and none does (such a runner would also need Docker, which the CI user deliberately lacks). They run despite the account's Actions billing problem: the first ones succeeded on 2026-11-24.
 
 ## Who does what
 
