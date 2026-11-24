@@ -4,9 +4,10 @@
 //! even for the task `MUSTER_TASK` names. Runs the real binary, since the environment
 //! is read by the process.
 //!
-//! The commands send nothing yet, so what is observed from outside is acceptance and
-//! the messages; that the parsed command holds no token under `--force` is checked on
-//! the arguments, in `cli.rs`.
+//! The commands run against a server that records every request (`support`). Until
+//! C2 builds them they send nothing, and what is observed from outside is acceptance
+//! and the messages; that the parsed command holds no token under `--force` is checked
+//! on the arguments, in `cli.rs`. Once they send, the same assertions check the wire.
 
 mod support;
 
@@ -31,9 +32,10 @@ fn force_works_whether_or_not_muster_token_is_set() {
             &[("MUSTER_TASK", "uwb-1"), ("MUSTER_TOKEN", "")],
         ] {
             let run = m.run(args, env);
-            assert!(run.built_yet(), "{args:?} with {env:?}: {run:?}");
+            assert!(run.ran(), "{args:?} with {env:?}: {run:?}");
             // Under `--force` the environment's token is the caller's own claim, not
             // the forced task's, so it is never sent, and nothing echoes it.
+            assert!(!run.sent(TOKEN), "{args:?}: {run:?}");
             assert!(!run.stderr.contains(TOKEN), "{args:?}: {run:?}");
         }
     }
@@ -48,7 +50,8 @@ fn an_explicit_token_with_force_is_still_refused_as_bad_input() {
         ],
         &[],
     );
-    assert!(!run.built_yet(), "{run:?}");
+    assert!(!run.ran(), "{run:?}");
+    assert!(!run.sent(OTHER), "{run:?}");
     assert!(run.stderr.contains("cannot be used with"), "{run:?}");
     assert_eq!(run.code, Some(1), "{run:?}");
 }

@@ -1,129 +1,105 @@
 //! What the real binary does before a command runs: how it exits when its settings
 //! are wrong (docs/cli-and-api.md, "Output and exit codes"), how it prints an error
 //! with `--json`, and that it starts in under 20 ms (requirement N9).
+//!
+//! The binary runs against a local server that answers at once (`support`), so these
+//! hold both while the commands are stubs and once they send requests.
 
-use std::os::unix::fs::PermissionsExt as _;
-use std::path::Path;
-use std::process::Command;
+mod support;
+
 use std::time::{Duration, Instant};
 
 use muster_api::Problem;
 use muster_core::ExitCode;
-
-const MACHINE_TOKEN: &str = "machine-token-0123456789abcdef";
-
-/// A config directory in a throwaway home.
-struct Home {
-    dir: tempfile::TempDir,
-}
-
-impl Home {
-    /// A home with no `muster` directory at all.
-    fn bare() -> Self {
-        Self {
-            dir: tempfile::tempdir().unwrap(),
-        }
-    }
-
-    /// A home with a good configuration and a token file of `mode`, if any.
-    fn with_token(mode: Option<u32>) -> Self {
-        let home = Self::bare();
-        let config = home.dir.path().join("muster");
-        std::fs::create_dir(&config).unwrap();
-        std::fs::write(
-            config.join("config.toml"),
-            "server = \"http://127.0.0.1:1\"\nmachine = \"mac\"\n",
-        )
-        .unwrap();
-        if let Some(mode) = mode {
-            let token = config.join("token");
-            std::fs::write(&token, MACHINE_TOKEN).unwrap();
-            std::fs::set_permissions(&token, std::fs::Permissions::from_mode(mode)).unwrap();
-        }
-        home
-    }
-
-    fn command(&self, args: &[&str]) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_muster"));
-        cmd.args(args)
-            .env_clear()
-            .env("XDG_CONFIG_HOME", self.dir.path())
-            .env("HOME", self.dir.path());
-        cmd
-    }
-
-    /// The exit code and stderr of a run.
-    fn run(&self, args: &[&str]) -> (Option<i32>, String) {
-        let out = self.command(args).output().unwrap();
-        (out.status.code(), String::from_utf8(out.stderr).unwrap())
-    }
-}
+use support::{MACHINE_TOKEN, Muster, set_mode};
 
 #[test]
 fn a_missing_config_file_is_bad_input() {
-    let (code, stderr) = Home::bare().run(&["ready"]);
-    assert_eq!(code, Some(1), "{stderr}");
-    assert!(stderr.contains("cannot read the config file"), "{stderr}");
+    let m = Muster::configured();
+    std::fs::remove_file(m.config_dir().join("config.toml")).unwrap();
+    let run = m.run(&["ready"], &[]);
+    assert_eq!(run.code, Some(1), "{run:?}");
+    assert!(
+        run.stderr.contains("cannot read the config file"),
+        "{run:?}"
+    );
+    assert!(run.requests.is_empty(), "{run:?}");
 }
 
 #[test]
 fn a_missing_token_file_is_not_authorized() {
-    let (code, stderr) = Home::with_token(None).run(&["ready"]);
-    assert_eq!(code, Some(8), "{stderr}");
-    assert!(stderr.contains("cannot read the token file"), "{stderr}");
+    let m = Muster::configured();
+    std::fs::remove_file(m.config_dir().join("token")).unwrap();
+    let run = m.run(&["ready"], &[]);
+    assert_eq!(run.code, Some(8), "{run:?}");
+    assert!(run.stderr.contains("cannot read the token file"), "{run:?}");
+    assert!(run.requests.is_empty(), "{run:?}");
 }
 
 #[test]
 fn a_token_file_others_can_read_is_refused_as_not_authorized() {
+    let m = Muster::configured();
+    let token = m.config_dir().join("token");
     for mode in [0o644, 0o640, 0o604] {
-        let (code, stderr) = Home::with_token(Some(mode)).run(&["ready"]);
-        assert_eq!(code, Some(8), "{mode:o}: {stderr}");
+        set_mode(&token, mode);
+        let run = m.run(&["ready"], &[]);
+        assert_eq!(run.code, Some(8), "{mode:o}: {run:?}");
         assert!(
-            stderr.contains("accessible to others"),
-            "{mode:o}: {stderr}"
+            run.stderr.contains("accessible to others"),
+            "{mode:o}: {run:?}"
         );
-        assert!(!stderr.contains(MACHINE_TOKEN), "{mode:o}: {stderr}");
+        assert!(!run.stderr.contains(MACHINE_TOKEN), "{mode:o}: {run:?}");
+        // Refused before anything is sent.
+        assert!(!run.ran() && !run.sent(MACHINE_TOKEN), "{mode:o}: {run:?}");
     }
-    let (code, stderr) = Home::with_token(Some(0o600)).run(&["ready"]);
-    assert!(stderr.contains("isn't built yet"), "{code:?} {stderr}");
+    set_mode(&token, 0o600);
+    let run = m.run(&["ready"], &[]);
+    assert!(run.ran(), "{run:?}");
 }
 
 #[test]
 fn with_json_an_error_is_the_problem_object_on_stderr() {
-    let (code, stderr) = Home::with_token(Some(0o644)).run(&["--json", "ready"]);
+    let m = Muster::configured();
+    set_mode(&m.config_dir().join("token"), 0o644);
+    let run = m.run(&["--json", "ready"], &[]);
     let problem: Problem =
-        serde_json::from_str(stderr.trim()).unwrap_or_else(|e| panic!("{e}: {stderr}"));
+        serde_json::from_str(run.stderr.trim()).unwrap_or_else(|e| panic!("{e}: {run:?}"));
     assert_eq!(problem.code(), ExitCode::Unauthorized);
-    assert_eq!(code, Some(i32::from(problem.code().code())));
+    assert_eq!(run.code, Some(i32::from(problem.code().code())));
     assert_eq!(problem.status(), 401);
 }
 
 #[test]
 fn a_command_line_that_doesnt_parse_is_exit_1_and_help_and_version_are_exit_0() {
-    let home = Home::bare();
-    assert_eq!(home.run(&["frobnicate"]).0, Some(1));
-    assert_eq!(home.run(&["show", "uwb-017"]).0, Some(1));
-    assert_eq!(home.run(&["claim", "uwb-1", "--lease", "-5m"]).0, Some(1));
-    assert_eq!(home.run(&["--help"]).0, Some(0));
-    assert_eq!(home.run(&["--version"]).0, Some(0));
+    let m = Muster::configured();
+    let code = |args: &[&str]| m.run(args, &[]).code;
+    assert_eq!(code(&["frobnicate"]), Some(1));
+    assert_eq!(code(&["show", "uwb-017"]), Some(1));
+    assert_eq!(code(&["claim", "uwb-1", "--lease", "-5m"]), Some(1));
+    assert_eq!(code(&["--help"]), Some(0));
+    assert_eq!(code(&["--version"]), Some(0));
 }
 
 #[test]
 fn schema_is_answered_without_any_settings() {
     // No config directory at all: `schema` never reads one.
-    let (code, stderr) = Home::bare().run(&["schema", "task"]);
+    let m = Muster::configured();
+    std::fs::remove_dir_all(m.config_dir()).unwrap();
+    let run = m.run(&["schema", "task"], &[]);
+    assert!(!run.stderr.contains("config file"), "{run:?}");
     assert!(
-        stderr.contains("schema isn't built yet"),
-        "{code:?} {stderr}"
+        run.code == Some(0) || run.stderr.contains("schema isn't built yet"),
+        "{run:?}"
     );
+    assert!(run.requests.is_empty(), "{run:?}");
 }
 
 /// The shortest of `runs` runs of `args`, from spawn to exit.
-fn fastest(home: &Home, args: &[&str], runs: u32) -> Duration {
+fn fastest(m: &Muster, args: &[&str], runs: u32) -> Duration {
     (0..runs)
         .map(|_| {
             let start = Instant::now();
-            let _ = home.command(args).output().unwrap();
+            let _ = m.command(args, &[]).output().unwrap();
             start.elapsed()
         })
         .min()
@@ -134,32 +110,31 @@ fn fastest(home: &Home, args: &[&str], runs: u32) -> Duration {
 fn the_cli_starts_in_under_20_ms() {
     // N9. The fastest of many runs, so that a loaded machine can only make this pass
     // late, never fail: what it measures is the work the CLI itself does before it
-    // sends a request: process start, the command line, `config.toml`, the token
-    // file, the client.
-    let home = Home::with_token(Some(0o600));
+    // has an answer: process start, the command line, `config.toml`, the token file,
+    // the client, and, once `ready` is built, one request to a local server that
+    // answers at once. `--project` keeps the repo-mapping lookup out of it.
+    let m = Muster::configured();
+    let ready = ["--project", "uwb", "ready"];
     // A first run warms the file cache and the dynamic loader.
-    let _ = home.run(&["ready"]);
-    let configured = fastest(&home, &["ready"], 30);
-    let bare = fastest(&home, &["--version"], 30);
+    assert!(m.run(&ready, &[]).ran());
+    let configured = fastest(&m, &ready, 30);
+    let bare = fastest(&m, &["--version"], 30);
     eprintln!("start-up: {configured:?} with settings, {bare:?} for --version");
     assert!(configured < Duration::from_millis(20), "{configured:?}");
     assert!(bare < Duration::from_millis(20), "{bare:?}");
-    assert!(Path::new(env!("CARGO_BIN_EXE_muster")).exists());
 }
 
 #[test]
 fn with_json_a_command_line_that_doesnt_parse_is_a_problem_object_too() {
-    let (code, stderr) = Home::bare().run(&["--json", "show", "uwb-017"]);
+    let m = Muster::configured();
+    let run = m.run(&["--json", "show", "uwb-017"], &[]);
     let problem: Problem =
-        serde_json::from_str(stderr.trim()).unwrap_or_else(|e| panic!("{e}: {stderr}"));
+        serde_json::from_str(run.stderr.trim()).unwrap_or_else(|e| panic!("{e}: {run:?}"));
     assert_eq!(problem.code(), ExitCode::BadInput);
-    assert_eq!(code, Some(1));
+    assert_eq!(run.code, Some(1));
     assert!(problem.detail().contains("uwb-017"), "{}", problem.detail());
     // Help isn't an error: it is printed as help, on stdout, and exits 0.
-    let out = Home::bare()
-        .command(&["--json", "--help"])
-        .output()
-        .unwrap();
+    let out = m.command(&["--json", "--help"], &[]).output().unwrap();
     assert_eq!(out.status.code(), Some(0));
     assert!(String::from_utf8(out.stdout).unwrap().contains("Usage:"));
 }
