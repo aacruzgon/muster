@@ -1,0 +1,39 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+publish = false
+
+[workspace.dependencies]
+muster-core = { path = "crates/muster-core" }
+muster-store = { path = "crates/muster-store" }
+muster-api = { path = "crates/muster-api" }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+thiserror = "2.0.21"
+jiff = { version = "1.0.2", features = ["serde"] }
+clap = { version = "4.6.9", features = ["derive", "env"] }
+utoipa = "6.0.0"
+
+# Lints (docs/development/rust-style.md, rule 2). One table for the whole workspace:
+# Muster's crates ship together, so the uwb-positioning reason for per-crate tables
+# (moving a library out) doesn't apply.
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+unreachable_pub = "warn"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+must_use_candidate = "allow"
+module_name_repetitions = "allow"
+use_self = "warn"
+# `#[expect(lint, reason = "...")]`, never `#[allow]`, so a suppression that no
+# longer fires is reported.
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"

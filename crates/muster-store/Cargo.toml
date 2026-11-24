@@ -1,0 +1,16 @@
+[package]
+name = "muster-store"
+description = "The Store trait: every read and write musterd makes, and the one place SurrealDB will be named."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+muster-core.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+jiff.workspace = true
+
+[lints]
+workspace = true

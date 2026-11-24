@@ -1,0 +1,13 @@
+[package]
+name = "muster-testkit"
+description = "Test support: starts SurrealDB, the fault proxy and fake workers."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+muster-core.workspace = true
+
+[lints]
+workspace = true

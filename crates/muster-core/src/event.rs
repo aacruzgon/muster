@@ -1,0 +1,78 @@
+//! The append-only history (docs/data-model.md). Commit order comes from the change
+//! feed, not from these records (ADR 0004).
+
+use jiff::Timestamp;
+use serde::{Deserialize, Serialize};
+
+use crate::ids::{AgentId, TaskId};
+
+/// What happened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum EventVerb {
+    /// A task was created.
+    Created,
+    /// Fields other than status changed.
+    Edited,
+    /// A task was claimed.
+    Claimed,
+    /// A claim was given back.
+    Released,
+    /// The reaper ended a lease, or a claim took over an expired one.
+    Expired,
+    /// A task was closed.
+    Closed,
+    /// A task was blocked.
+    Blocked,
+    /// A task was unblocked.
+    Unblocked,
+    /// A closed task was reopened.
+    Reopened,
+    /// A task was deferred.
+    Deferred,
+    /// An edge was added.
+    Linked,
+    /// An edge was removed.
+    Unlinked,
+    /// A note was added.
+    NoteAdded,
+}
+
+/// Something `musterd` does on its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum SystemActor {
+    /// The lease reaper.
+    Reaper,
+    /// `muster admin`: migrations, restores, `expire-all`.
+    Admin,
+}
+
+/// Who made a change.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Actor {
+    /// An agent, by id.
+    Agent(AgentId),
+    /// `musterd` itself.
+    System(SystemActor),
+}
+
+/// One change, as recorded.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Event {
+    /// The task it concerns, if any.
+    pub task: Option<TaskId>,
+    /// Who made it.
+    pub actor: Actor,
+    /// What happened.
+    pub verb: EventVerb,
+    /// The changed fields before, as JSON.
+    pub before: Option<serde_json::Value>,
+    /// The changed fields after, as JSON.
+    pub after: Option<serde_json::Value>,
+    /// `musterd`'s time of the change.
+    pub at: Timestamp,
+}
