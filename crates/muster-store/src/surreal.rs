@@ -2311,9 +2311,15 @@ pub(crate) mod tests {
                 source.downcast_ref::<TransactionTimedOut>().is_some(),
                 "{source:?}"
             );
+            // Fewer than the four a per-attempt bound would run (on a loaded machine the first
+            // attempt alone can outrun the bound), and ended near the bound.
             let attempts = attempts.load(Ordering::SeqCst);
-            assert!((2..4).contains(&attempts), "{attempts} attempts");
-            assert!(started.elapsed() < deadline * 3, "{:?}", started.elapsed());
+            assert!((1..4).contains(&attempts), "{attempts} attempts");
+            assert!(
+                started.elapsed() < deadline + Duration::from_millis(500),
+                "{:?}",
+                started.elapsed()
+            );
         });
     }
 
