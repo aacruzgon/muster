@@ -1,0 +1,1821 @@
+//! S4's claims against a real `surreal start` (4.0.1), T1's `ScratchServer` provisioned as
+//! production is: `claim` (by id and of the next ready task), `renew`, `release`,
+//! `expire_leases` and `expire_all`, each documented behaviour and error; the scenarios of
+//! docs/testing.md, "The concurrency tests in detail", that S4 owns, each made deterministic;
+//! and a short version of P0.5's 20-way claim race on one task.
+//!
+//! The store signs in as `musterd`. Root, through `ScratchServer::sql`, reads what landed and
+//! seeds what no landed method writes yet: projects (S6), and closed, blocked or deferred
+//! tasks (S5).
+//!
+//! **Pausing a transaction.** `respond` runs inside the write's transaction, after its decision
+//! and its writes and before its commit ([`muster_store::Respond`]). A test that needs a race
+//! in a given order hands a write a `respond` that pauses its first call ([`Pause`]): the write
+//! has read its snapshot and written, and holds both open, while the test runs the other write
+//! to its commit; then it lets the paused one commit, which conflicts, and its retry reads the
+//! other's commit. Each test asserts that the pause was reached and that the paused write ran
+//! again (`respond` called twice), so it shows the race happened before it judges the answer
+//! (rule 17).
+//!
+//! Each test skips, with a message, when there is no `surreal` binary, unless
+//! `MUSTER_REQUIRE_SURREAL=1`, and then it fails.
+
+#![expect(
+    clippy::many_single_char_names,
+    reason = "a, b, c, d are the tasks and agents docs/testing.md's scenarios name"
+)]
+
+#[path = "support/runtime.rs"]
+mod runtime;
+
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::collections::BTreeSet;
+use std::sync::{Arc, Barrier};
+use std::time::Duration;
+
+use jiff::{SignedDuration, Timestamp};
+use muster_core::{
+    AgentId, ClaimEnd, ClaimEpoch, ClaimMode, ClaimToken, ExitCode, IdempotencyKey, LastClaim,
+    Lease, LeaseLost, Link, LinkKind, NotReady, NoteKind, Priority, ProjectKey, RenewMode, Repeat,
+    Status, Task, TaskId, TaskKind, Title,
+};
+use muster_store::migrate;
+use muster_store::{
+    ClaimGranted, ClaimRequest, ClaimTarget, ConnectOptions, Connection, Credentials, Missing,
+    NewNote, NewTask, Password, ReadyQuery, RequestHash, Store, StoreError, StoredResponse,
+    SurrealStore, WriteContext, Written,
+};
+use muster_testkit::proxy::FaultProxy;
+use muster_testkit::surreal::{DATABASE, Login, NAMESPACE, ScratchServer, Storage};
+use runtime::run;
+use serde_json::{Value, json};
+
+const A: &str = "mac:w-build-3";
+const B: &str = "debian:w-other-1";
+
+// ---------------------------------------------------------------------------------------------
+// The server, the store, and root's view of the database
+// ---------------------------------------------------------------------------------------------
+
+fn as_user(address: &str, login: &Login) -> ConnectOptions {
+    ConnectOptions::new(
+        format!("ws://{address}"),
+        NAMESPACE,
+        DATABASE,
+        Credentials::Database {
+            username: login.username.clone(),
+            password: Password::new(login.password.clone()),
+        },
+    )
+}
+
+/// A migrated server on `storage`, with project `uwb`, and a store on it as `musterd`; `None`
+/// to skip.
+async fn setup_on(storage: Storage) -> Option<(ScratchServer, SurrealStore)> {
+    let server = ScratchServer::start_or_skip(storage).await?;
+    let admin = Connection::open(&as_user(&server.address(), server.muster_admin().unwrap()))
+        .await
+        .unwrap();
+    let _ = migrate::migrate(&admin).await.unwrap();
+    let store = SurrealStore::open(as_user(&server.address(), server.musterd().unwrap()))
+        .await
+        .unwrap();
+    // S6 owns `create_project`; until it lands, root makes the project.
+    server
+        .sql("CREATE project:uwb SET name = 'uwb';")
+        .await
+        .unwrap();
+    Some((server, store))
+}
+
+async fn setup() -> Option<(ScratchServer, SurrealStore)> {
+    setup_on(Storage::Memory).await
+}
+
+/// The first statement's result of `query`, run as root.
+async fn one(server: &ScratchServer, query: &str) -> Value {
+    server.sql(query).await.unwrap().swap_remove(0)
+}
+
+fn record(id: &TaskId) -> String {
+    format!("task:['{}', {}]", id.project, id.number)
+}
+
+/// The task record as stored.
+async fn stored(server: &ScratchServer, id: &TaskId) -> Value {
+    one(server, &format!("SELECT * FROM ONLY {};", record(id))).await
+}
+
+async fn rev(server: &ScratchServer, id: &TaskId) -> u64 {
+    stored(server, id).await["rev"].as_u64().unwrap()
+}
+
+/// Every event about `id`, in its history's order.
+async fn events(server: &ScratchServer, id: &TaskId) -> Vec<Value> {
+    one(
+        server,
+        &format!(
+            "SELECT verb, task_rev, task_seq, actor, machine, before, after, at FROM event \
+             WHERE task = {} ORDER BY task_rev, task_seq;",
+            record(id)
+        ),
+    )
+    .await
+    .as_array()
+    .unwrap()
+    .clone()
+}
+
+async fn event_count(server: &ScratchServer) -> usize {
+    one(server, "SELECT VALUE id FROM event;")
+        .await
+        .as_array()
+        .unwrap()
+        .len()
+}
+
+/// The whole of a table, as JSON text, to look for a token in.
+async fn table_text(server: &ScratchServer, table: &str) -> String {
+    one(server, &format!("SELECT * FROM {table};"))
+        .await
+        .to_string()
+}
+
+fn t(s: &str) -> TaskId {
+    s.parse().unwrap()
+}
+
+fn agent(s: &str) -> AgentId {
+    s.parse().unwrap()
+}
+
+fn uwb() -> ProjectKey {
+    "uwb".parse().unwrap()
+}
+
+fn secs(n: i64) -> SignedDuration {
+    SignedDuration::from_secs(n)
+}
+
+fn lease(n: i64) -> Lease {
+    Lease::new(secs(n)).unwrap()
+}
+
+/// A fixed instant every test's clock starts from, to the second, so a lease's end is exact.
+fn t0() -> Timestamp {
+    "2026-11-24T12:00:00Z".parse().unwrap()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Requests
+// ---------------------------------------------------------------------------------------------
+
+/// A request from `who` at `now`, with a key no other request in the process uses.
+fn at(who: &str, now: Timestamp) -> WriteContext {
+    static KEYS: AtomicU32 = AtomicU32::new(0);
+    let n = KEYS.fetch_add(1, Ordering::Relaxed);
+    WriteContext {
+        agent: agent(who),
+        idempotency: IdempotencyKey::new(format!("k-{n:06}")).unwrap(),
+        request_hash: RequestHash([7; 32]),
+        now,
+    }
+}
+
+fn response<T>(_: &T) -> StoredResponse {
+    StoredResponse {
+        status: 200,
+        content_type: "application/json".to_owned(),
+        body: b"{}".to_vec(),
+    }
+}
+
+/// A claim's answer as `musterd` keeps it: the token, which a repeat of the request gets back.
+fn granted(g: &ClaimGranted) -> StoredResponse {
+    StoredResponse {
+        status: 200,
+        content_type: "application/json".to_owned(),
+        body: g.token.expose().as_bytes().to_vec(),
+    }
+}
+
+fn fresh<T: core::fmt::Debug>(written: Written<T>) -> T {
+    match written {
+        Written::Fresh(value) => value,
+        Written::Replayed(r) => panic!("replayed, not written: {r:?}"),
+    }
+}
+
+fn by_id(id: &TaskId, n: i64) -> ClaimRequest {
+    ClaimRequest {
+        target: ClaimTarget::Task(id.clone()),
+        lease: lease(n),
+    }
+}
+
+fn next_ready(project: Option<ProjectKey>, labels: &[&str]) -> ClaimRequest {
+    ClaimRequest {
+        target: ClaimTarget::NextReady(ReadyQuery {
+            project,
+            labels: labels.iter().map(|l| (*l).to_owned()).collect(),
+            limit: core::num::NonZeroU32::MIN,
+        }),
+        lease: lease(60),
+    }
+}
+
+fn new_task(title: &str) -> NewTask {
+    NewTask {
+        project: uwb(),
+        title: Title::new(title).unwrap(),
+        body: String::new(),
+        kind: TaskKind::Task,
+        priority: Priority::DEFAULT,
+        labels: BTreeSet::new(),
+        acceptance: Vec::new(),
+        files: Vec::new(),
+        blocks: Vec::new(),
+        parent: None,
+    }
+}
+
+async fn create(store: &SurrealStore, title: &str) -> TaskId {
+    create_with(store, new_task(title)).await
+}
+
+async fn create_with(store: &SurrealStore, task: NewTask) -> TaskId {
+    fresh(
+        store
+            .create_task(&at(A, t0()), task, &response)
+            .await
+            .unwrap(),
+    )
+    .id
+}
+
+async fn link(store: &SurrealStore, kind: LinkKind, from: &TaskId, to: &TaskId) {
+    let edge = Link::new(kind, from.clone(), to.clone()).unwrap();
+    let _ = fresh(store.link(&at(A, t0()), edge, &response).await.unwrap());
+}
+
+async fn claim(
+    store: &SurrealStore,
+    who: &str,
+    now: Timestamp,
+    id: &TaskId,
+    n: i64,
+) -> ClaimGranted {
+    fresh(
+        store
+            .claim(&at(who, now), by_id(id, n), &granted)
+            .await
+            .unwrap(),
+    )
+}
+
+async fn claim_err(
+    store: &SurrealStore,
+    who: &str,
+    now: Timestamp,
+    request: ClaimRequest,
+) -> StoreError {
+    store
+        .claim(&at(who, now), request, &granted)
+        .await
+        .unwrap_err()
+}
+
+async fn renew(
+    store: &SurrealStore,
+    who: &str,
+    now: Timestamp,
+    id: &TaskId,
+    token: &ClaimToken,
+    n: i64,
+) -> Result<muster_store::Renewed, StoreError> {
+    store
+        .renew(&at(who, now), id, token, lease(n), &response)
+        .await
+        .map(fresh)
+}
+
+async fn release(
+    store: &SurrealStore,
+    who: &str,
+    now: Timestamp,
+    id: &TaskId,
+    token: &ClaimToken,
+) -> Result<Task, StoreError> {
+    store
+        .release(&at(who, now), id, token, None, &response)
+        .await
+        .map(fresh)
+}
+
+fn lost(e: &StoreError) -> LeaseLost {
+    match e {
+        StoreError::LeaseLost(why) => *why,
+        other => panic!("not lease lost: {other:?}"),
+    }
+}
+
+fn epoch(n: u32) -> ClaimEpoch {
+    (0..n).fold(ClaimEpoch::NEVER, |e, _| e.next().unwrap())
+}
+
+fn stranger() -> ClaimToken {
+    ClaimToken::from_hex("0f".repeat(32)).unwrap()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pausing a write inside its transaction
+// ---------------------------------------------------------------------------------------------
+
+/// Pauses the first call of the `respond` it is given to: that call meets the test at
+/// [`Pause::reached`], then waits for [`Pause::release`]. Later calls, the write's retries,
+/// pass straight through. [`Pause::calls`] counts every call.
+#[derive(Clone)]
+struct Pause {
+    barrier: Arc<Barrier>,
+    fired: Arc<AtomicBool>,
+    calls: Arc<AtomicU32>,
+}
+
+impl Pause {
+    fn new() -> Self {
+        Self {
+            barrier: Arc::new(Barrier::new(2)),
+            fired: Arc::new(AtomicBool::new(false)),
+            calls: Arc::new(AtomicU32::new(0)),
+        }
+    }
+
+    /// Called from `respond`, inside the write's transaction.
+    fn hold(&self) {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if !self.fired.swap(true, Ordering::SeqCst) {
+            tokio::task::block_in_place(|| {
+                self.barrier.wait();
+                self.barrier.wait();
+            });
+        }
+    }
+
+    async fn meet(&self) {
+        let barrier = Arc::clone(&self.barrier);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || {
+                barrier.wait();
+            }),
+        )
+        .await
+        .expect("the paused write reached its respond")
+        .unwrap();
+    }
+
+    /// Waits until the paused write has read, decided and written, and holds its transaction.
+    async fn reached(&self) {
+        self.meet().await;
+    }
+
+    /// Lets the paused write go on to its commit.
+    async fn release(&self) {
+        self.meet().await;
+    }
+
+    fn calls(&self) -> u32 {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// claim
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn a_claim_takes_an_open_task_with_a_new_token_and_the_next_epoch() {
+    run(|| async {
+        let Some((server, store)) = setup().await else {
+            return;
+        };
+        let id = create(&store, "relay").await;
+        let c = at(A, t0());
+        let g = fresh(store.claim(&c, by_id(&id, 900), &granted).await.unwrap());
+        assert_eq!(g.task, id);
+        assert_eq!(g.epoch, epoch(1));
+        assert_eq!(g.lease_until, t0() + secs(900));
+        assert_eq!(g.mode, ClaimMode::Fresh);
+        assert_eq!(g.repeat, Repeat::New);
+        let hex = g.token.expose();
+        assert_eq!(hex.len(), 64);
+        assert!(
+            hex.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')),
+            "{hex}"
+        );
+
+        // As stored: in progress, the claim the answer describes, the epoch moved, one rev.
+        let task = store.task(&id).await.unwrap();
+        assert_eq!(task.status(), Status::InProgress);
+        let held = task.claim().unwrap();
+        assert_eq!(held.agent, agent(A));
+        assert_eq!(held.token, g.token);
+        assert_eq!(held.epoch, epoch(1));
+        assert_eq!(held.claimed_at, t0());
+        assert_eq!(held.lease_until, t0() + secs(900));
+        assert_eq!(task.claim_epoch(), epoch(1));
+        assert_eq!(task.last_claim(), None);
+        assert_eq!(task.rev.get(), 2);
+
+        // One `claimed` event, after the `created` one, by the claimer, without the token.
+        let history = events(&server, &id).await;
+        assert_eq!(history.len(), 2, "{history:#?}");
+        let e = &history[1];
+        assert_eq!(e["verb"], "claimed");
+        assert_eq!(
+            (e["task_rev"].as_u64(), e["task_seq"].as_u64()),
+            (Some(2), Some(0))
+        );
+        assert_eq!(e["actor"], A);
+        assert_eq!(e["machine"], "mac");
+        assert_eq!(e["before"], json!({"status": "open"}));
+        assert_eq!(
+            e["after"],
+            json!({"status": "in_progress", "claim": {"agent": A, "epoch": 1,
+                   "lease_until": (t0() + secs(900)).to_string()}})
+        );
+        assert_eq!(
+            e["at"].as_str().unwrap().parse::<Timestamp>().unwrap(),
+            t0()
+        );
+
+        // The token is in the task's claim and the claim's idempotency record, and nowhere
+        // else: no event and no note holds it.
+        assert_eq!(stored(&server, &id).await["claim"]["token"], hex);
+        match store.claim(&c, by_id(&id, 900), &granted).await.unwrap() {
+            Written::Replayed(r) => assert_eq!(r.body, hex.as_bytes(), "kept with the request"),
+            Written::Fresh(g) => panic!("claimed again: {:?}", g.task),
+        }
+        assert!(!table_text(&server, "event").await.contains(hex));
+        assert!(!table_text(&server, "note").await.contains(hex));
+        // Nor does the error or `Debug` of anything the store returns.
+        assert!(!format!("{g:?}").contains(hex));
+
+        // Two claims never get one token.
+        let other = create(&store, "other").await;
+        let g2 = claim(&store, A, t0(), &other, 900).await;
+        assert_ne!(g2.token, g.token);
+    });
+}
+
+#[test]
+fn a_claim_by_another_agent_of_a_live_lease_is_already_claimed_and_writes_nothing() {
+    run(|| async {
+        let Some((server, store)) = setup().await else {
+            return;
+        };
+        let id = create(&store, "relay").await;
+        let _ = claim(&store, A, t0(), &id, 10).await;
+        let (before, n) = (rev(&server, &id).await, event_count(&server).await);
+        // One nanosecond before the lease ends, it is still live.
+        let e = claim_err(
+            &store,
+            B,
+            t0() + secs(10) - SignedDuration::from_nanos(1),
+            by_id(&id, 60),
+        )
+        .await;
+        assert!(
+            matches!(&e, StoreError::AlreadyClaimed { holder } if *holder == agent(A)),
+            "{e:?}"
+        );
+        assert_eq!(e.exit_code(), ExitCode::AlreadyClaimed);
+        assert_eq!(rev(&server, &id).await, before);
+        assert_eq!(event_count(&server).await, n);
+        // The refused claim stored no idempotency record: only the winner's is there.
+        let requests = one(&server, "SELECT VALUE id FROM request;").await;
+        assert_eq!(
+            requests.as_array().unwrap().len(),
+            2,
+            "the create and the claim"
+        );
+    });
+}
+
+#[test]
+fn a_claim_refuses_what_isnt_ready_and_a_task_that_doesnt_exist() {
+    run(|| async {
+        let Some((server, store)) = setup().await else {
+            return;
+        };
+        let mut epic = new_task("epic");
+        epic.kind = TaskKind::Epic;
+        let epic = create_with(&store, epic).await;
+        let blocker = create(&store, "blocker").await;
+        let waiting = create(&store, "waiting").await;
+        link(&store, LinkKind::Blocks, &blocker, &waiting).await;
+        let closed = create(&store, "closed").await;
+        let on_hold = create(&store, "blocked").await;
+        let deferred = create(&store, "deferred").await;
+        let parent = create(&store, "parent").await;
+        let child = create(&store, "child").await;
+        link(&store, LinkKind::ParentOf, &parent, &child).await;
+        // S5 writes closures, blocks and deferrals; until it lands, root does.
+        let until = t0() + secs(3600);
+        server
+            .sql(&format!(
+                "UPDATE {} SET status = 'closed', outcome = 'done'; \
+                 UPDATE {} SET status = 'blocked', blocked = {{ reason: 'why', on: 'person', \
+                     since: d'{t0}' }}; \
+                 UPDATE {} SET defer_until = d'{until}'; \
+                 UPDATE {} SET defer_until = d'{until}';",
+                record(&closed),
+                record(&on_hold),
+                record(&deferred),
+                record(&parent),
+                t0 = t0(),
+            ))
+            .await
+            .unwrap();
+        let n = event_count(&server).await;
+        let cases = [
+            (epic, NotReady::Epic),
+            (waiting, NotReady::WaitingOnBlockers { open: 1 }),
+            (closed, NotReady::Closed),
+            (on_hold, NotReady::Blocked),
+            (deferred.clone(), NotReady::Deferred { until }),
+            (child, NotReady::ParentDeferred { until }),
+        ];
+        for (id, want) in cases {
+            let e = claim_err(&store, A, t0(), by_id(&id, 60)).await;
+            assert!(
+                matches!(&e, StoreError::NotReady(why) if *why == want),
+                "{id}: {e:?}"
+            );
+            assert_eq!(e.exit_code(), ExitCode::BadInput);
+        }
+        // A deferral ends at its instant: then the task is ready.
+        let g = claim(&store, A, until, &deferred, 60).await;
+        assert_eq!(g.epoch, epoch(1));
+
+        let e = claim_err(&store, A, t0(), by_id(&t("uwb-999"), 60)).await;
+        assert!(
+            matches!(&e, StoreError::NotFound(Missing::Task(id)) if *id == t("uwb-999")),
+            "{e:?}"
+        );
+        assert_eq!(
+            event_count(&server).await,
+            n + 1,
+            "only the deferred task's claim"
+        );
+    });
+}
+
+#[test]
+fn a_claim_takes_over_a_lease_at_the_instant_it_ends() {
+    run(|| async {
+        let Some((server, store)) = setup().await else {
+            return;
+        };
+        let id = create(&store, "relay").await;
+        let first = claim(&store, A, t0(), &id, 1).await;
+        // At `lease_until`, not after it, the lease has run out.
+        let now = t0() + secs(1);
+        let g = claim(&store, B, now, &id, 30).await;
+        assert_eq!(g.mode, ClaimMode::TakeOverExpired);
+        assert_eq!(g.repeat, Repeat::New);
+        assert_eq!(g.epoch, epoch(2));
+        assert_ne!(g.token, first.token);
+
+        let task = store.task(&id).await.unwrap();
+        assert_eq!(task.claim().unwrap().agent, agent(B));
+        assert_eq!(task.claim_epoch(), epoch(2));
+        assert_eq!(
+            task.last_claim(),
+            Some(&LastClaim {
+                agent: agent(A),
+                token: first.token.clone(),
+                epoch: epoch(1),
+                ended: ClaimEnd::Expired,
+            })
+        );
+
+        // An `expired` event, then the `claimed` one, both the claimer's, in one commit.
+        let history = events(&server, &id).await;
+        let [.., expired, claimed] = history.as_slice() else {
+            panic!("{history:#?}");
+        };
+        assert_eq!(expired["verb"], "expired");
+        assert_eq!(claimed["verb"], "claimed");
+        for (e, seq) in [(expired, 0), (claimed, 1)] {
+            assert_eq!(e["actor"], B);
+            assert_eq!(e["machine"], "debian");
+            assert_eq!(e["task_rev"], 3);
+            assert_eq!(e["task_seq"], seq);
+        }
+        let a_claim = json!({"agent": A, "epoch": 1, "lease_until": now.to_string()});
+        let b_claim = json!({"agent": B, "epoch": 2, "lease_until": (now + secs(30)).to_string()});
+        assert_eq!(
+            expired["before"],
+            json!({"status": "in_progress", "claim": a_claim})
+        );
+        assert_eq!(
+            expired["after"],
+            json!({"status": "in_progress", "claim": b_claim})
+        );
+        assert_eq!(claimed["before"], json!({"status": "in_progress"}));
+        assert!(
+            !table_text(&server, "event")
+                .await
+                .contains(first.token.expose())
+        );
+    });
+}
+
+#[test]
+fn a_holders_repeat_claim_renews_its_lease_and_returns_its_token() {
+    run(|| async {
+        let Some((server, store)) = setup().await else {
+            return;
+        };
+        let id = create(&store, "relay").await;
+        let first = claim(&store, A, t0(), &id, 10).await;
+        let n = event_count(&server).await;
+
+        // Live: renewed from now, the same token and epoch, no event.
+        let now = t0() + secs(5);
+        let again = claim(&store, A, now, &id, 600).await;
+        assert_eq!(again.token, first.token);
+        assert_eq!(again.epoch, first.epoch);
+        assert_eq!(again.lease_until, now + secs(600));
+        assert_eq!(again.mode, ClaimMode::Fresh);
+        assert_eq!(again.repeat, Repeat::AlreadyYours);
+        assert_eq!(event_count(&server).await, n);
+        let task = store.task(&id).await.unwrap();
+        assert_eq!(task.claim().unwrap().lease_until, now + secs(600));
+        assert_eq!(task.claim().unwrap().claimed_at, t0());
+        assert_eq!(task.claim_epoch(), epoch(1));
+        assert_eq!(task.rev.get(), 3, "the lease's write bumps rev");
+
+        // Run out but not reaped: still the holder's, not taken over.
+        let late = now + secs(601);
+        let again = claim(&store, A, late, &id, 60).await;
+        assert_eq!(again.token, first.token);
+        assert_eq!(again.repeat, Repeat::AlreadyYours);
+        assert_eq!(again.lease_until, late + secs(60));
+
+        // Run out while the task stopped being claimable: refused, not renewed.
+        let blocker = create(&store, "blocker").await;
+        link(&store, LinkKind::Blocks, &blocker, &id).await;
+        let e = claim_err(&store, A, late + secs(60), by_id(&id, 60)).await;
+        assert!(
+            matches!(
+                e,
+                StoreError::NotReady(NotReady::WaitingOnBlockers { open: 1 })
+            ),
+            "{e:?}"
+        );
+    });
+}
+
+#[test]
+fn a_claim_of_the_next_ready_task_takes_the_top_one_by_priority_then_age() {
+    run(|| async {
+        let Some((server, store)) = setup().await else {
+            return;
+        };
+        let with = |title: &str, priority: u8, labels: &[&str]| {
+            let mut n = new_task(title);
+            n.priority = Priority::try_from(priority).unwrap();
+            n.labels = labels.iter().map(|l| (*l).to_owned()).collect();
+            n
+        };
+        let low = create_with(&store, with("low", 3, &["relay"])).await;
+        let first = create_with(&store, with("first", 1, &["relay"])).await;
+        let second = create_with(&store, with("second", 1, &[])).await;
+        let mut epic = with("epic", 0, &["relay"]);
+        epic.kind = TaskKind::Epic;
+        let _epic = create_with(&store, epic).await;
+        let blocker = create_with(&store, with("blocker", 4, &[])).await;
+        let waiting = create_with(&store, with("waiting", 0, &["relay"])).await;
+        link(&store, LinkKind::Blocks, &blocker, &waiting).await;
+        // Another project's task, more urgent than any: one project's claim never takes it.
+        server
+            .sql("CREATE project:ops SET name = 'ops';")
+            .await
+            .unwrap();
+        let mut elsewhere = with("elsewhere", 0, &["relay"]);
+        elsewhere.project = "ops".parse().unwrap();
+        let elsewhere = create_with(&store, elsewhere).await;
+
+        let next = |labels: &'static [&'static str]| next_ready(Some(uwb()), labels);
+        let got = |w: Written<ClaimGranted>| fresh(w).task;
+        assert_eq!(
+            got(store
+                .claim(&at(A, t0()), next(&["relay"]), &granted)
+                .await
+                .unwrap()),
+            first
+        );
+        assert_eq!(
+            got(store
+                .claim(&at(A, t0()), next(&[]), &granted)
+                .await
+                .unwrap()),
+            second
+        );
+        assert_eq!(
+            got(store
+                .claim(&at(A, t0()), next(&[]), &granted)
+                .await
+                .unwrap()),
+            low
+        );
+        // The blocker, priority 4, is the last ready task in uwb.
+        assert_eq!(
+            got(store
+                .claim(&at(A, t0()), next(&[]), &granted)
+                .await
+                .unwrap()),
+            blocker
+        );
+        let e = claim_err(&store, A, t0(), next(&[])).await;
+        assert!(
+            matches!(e, StoreError::NotFound(Missing::ReadyTask)),
+            "{e:?}"
+        );
+        assert_eq!(e.exit_code(), ExitCode::NotFound);
+
+        // Any project: the other project's task.
+        let any = store
+            .claim(&at(A, t0()), next_ready(None, &[]), &granted)
+            .await
+            .unwrap();
+        assert_eq!(got(any), elsewhere);
+
+        // A project that doesn't exist is not found, never "nothing ready".
+        let nope: ProjectKey = "nope".parse().unwrap();
+        let e = claim_err(&store, A, t0(), next_ready(Some(nope.clone()), &[])).await;
+        assert!(
+            matches!(&e, StoreError::NotFound(Missing::Project(k)) if *k == nope),
+            "{e:?}"
+        );
+
+        // A lease that ran out is ready again: the next claim takes it over.
+        let g = fresh(
+            store
+                .claim(&at(B, t0() + secs(60)), next(&["relay"]), &granted)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(g.task, first);
+        assert_eq!(g.mode, ClaimMode::TakeOverExpired);
+    });
+}
+
+#[test]
+fn a_claim_of_the_next_ready_task_moves_on_past_one_lost_to_a_race() {
+    run(|| async {
+        let Some((server, store)) = setup().await else {
+            return;
+        };
+        let mut top = new_task("top");
+        top.priority = Priority::URGENT;
+        let top = create_with(&store, top).await;
+        let other = create(&store, "other").await;
+
+        // A's claim of the next ready task picks `top`, writes, and holds its transaction.
+        let pause = Pause::new();
+        let p = pause.clone();
+        let s = store.clone();
+        let a = tokio::spawn(async move {
+            let respond = move |g: &ClaimGranted| {
+                p.hold();
+                granted(g)
+            };
+            s.claim(&at(A, t0()), next_ready(Some(uwb()), &[]), &respond)
+                .await
+        });
+        pause.reached().await;
+        // B takes `top` by id and commits first.
+        let b = claim(&store, B, t0(), &top, 60).await;
+        assert_eq!(b.task, top);
+        pause.release().await;
+        let a = fresh(a.await.unwrap().unwrap());
+        // A's commit conflicted, and its retry moved on to the next ready task.
+        assert_eq!(pause.calls(), 2, "the paused claim ran again");
+        assert_eq!(a.task, other);
+        assert_eq!(
+            store.task(&top).await.unwrap().claim().unwrap().agent,
+            agent(B)
+        );
+        assert_eq!(rev(&server, &other).await, 2);
+    });
+}
+
+// ---------------------------------------------------------------------------------------------
+// renew
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn a_renewal_extends_a_live_lease_and_writes_no_event() {
+    run(|| async {
+        let Some((server, store)) = setup().await else {
+            return;
+        };
+        let id = create(&store, "relay").await;
+        let g = claim(&store, A, t0(), &id, 10).await;
+        let n = event_count(&server).await;
+        let now = t0() + secs(9);
+        let r = renew(&store, A, now, &id, &g.token, 300).await.unwrap();
+        assert_eq!(r.mode, RenewMode::Extended);
+        assert_eq!(r.lease_until, now + secs(300));
+        let task = store.task(&id).await.unwrap();
+        let held = task.claim().unwrap();
+        assert_eq!(held.lease_until, now + secs(300));
+        assert_eq!(held.claimed_at, t0());
+        assert_eq!(held.token, g.token);
+        assert_eq!(task.claim_epoch(), epoch(1));
+        assert_eq!(task.rev.get(), 3);
+        assert_eq!(event_count(&server).await, n);
+
+        // Run out but not reaped, and still claimable: extended too, from now.
+        let late = now + secs(400);
+        let r = renew(&store, A, late, &id, &g.token, 60).await.unwrap();
+        assert_eq!(r.mode, RenewMode::Extended);
+        assert_eq!(r.lease_until, late + secs(60));
+    });
+}
+
+#[test]
+fn a_renewal_with_the_wrong_token_or_none_that_ever_held_is_lease_lost() {
+    run(|| async {
+        let Some((server, store)) = setup().await else {
+            return;
+        };
+        let id = create(&store, "relay").await;
+        // Never claimed: the token matches nothing.
+        let e = renew(&store, A, t0(), &id, &stranger(), 60)
+            .await
+            .unwrap_err();
+        assert_eq!(lost(&e), LeaseLost::UnknownToken);
+        assert_eq!(e.exit_code(), ExitCode::LeaseLost);
+
+        let _ = claim(&store, A, t0(), &id, 60).await;
+        let before = rev(&server, &id).await;
+        let e = renew(&store, B, t0(), &id, &stranger(), 60)
+            .await
+            .unwrap_err();
+        assert_eq!(lost(&e), LeaseLost::HeldByAnother);
+        assert_eq!(rev(&server, &id).await, before, "a refusal writes nothing");
+
+        let e = renew(&store, A, t0(), &t("uwb-404"), &stranger(), 60)
+            .await
+            .unwrap_err();
+        assert!(matches!(e, StoreError::NotFound(Missing::Task(_))), "{e:?}");
+    });
+}
+
+#[test]
+fn a_renewal_after_the_reaper_revives_the_claim_with_its_token_and_epoch() {
+    run(|| async {
+        let Some((server, store)) = setup().await else {
+            return;
+        };
+        let id = create(&store, "relay").await;
+        let g = claim(&store, A, t0(), &id, 1).await;
+        let reaped = store.expire_leases(t0() + secs(1)).await.unwrap();
+        assert_eq!(reaped.len(), 1);
+
+        let now = t0() + secs(30);
+        let r = renew(&store, A, now, &id, &g.token, 120).await.unwrap();
+        assert_eq!(r.mode, RenewMode::Revived);
+        assert_eq!(r.lease_until, now + secs(120));
+        let task = store.task(&id).await.unwrap();
+        let held = task.claim().unwrap();
+        assert_eq!(task.status(), Status::InProgress);
+        assert_eq!(held.token, g.token);
+        assert_eq!(held.epoch, epoch(1));
+        assert_eq!(held.claimed_at, now, "a revive's claimed_at is its own now");
+        assert_eq!(task.claim_epoch(), epoch(1));
+        assert_eq!(
+            task.last_claim(),
+            None,
+            "the last claim is the live one again"
+        );
+        assert!(stored(&server, &id).await.get("last_claim").is_none());
+
+        let history = events(&server, &id).await;
+        let revived = history.last().unwrap();
+        assert_eq!(revived["verb"], "revived");
+        assert_eq!(revived["actor"], A);
+        assert_eq!(revived["before"], json!({"status": "open"}));
+        assert_eq!(
+            revived["after"],
+            json!({"status": "in_progress", "claim": {"agent": A, "epoch": 1,
+                   "lease_until": (now + secs(120)).to_string()}})
+        );
+    });
+}
+
+#[test]
+fn a_reaped_holder_whose_task_stopped_being_claimable_is_refused_not_revived() {
+    run(|| async {
+        let Some((server, store)) = setup().await else {
+            return;
+        };
+        let id = create(&store, "relay").await;
+        let g = claim(&store, A, t0(), &id, 1).await;
+        let _ = store.expire_leases(t0() + secs(1)).await.unwrap();
+        let blocker = create(&store, "blocker").await;
+        link(&store, LinkKind::Blocks, &blocker, &id).await;
+        let before = rev(&server, &id).await;
+        let e = renew(&store, A, t0() + secs(5), &id, &g.token, 60)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            lost(&e),
+            LeaseLost::NoLongerClaimable {
+                why: NotReady::WaitingOnBlockers { open: 1 }
+            }
+        );
+        assert_eq!(rev(&server, &id).await, before);
+    });
+}
+
+// ---------------------------------------------------------------------------------------------
+// release
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn a_release_opens_the_task_and_kills_the_token() {
+    run(|| async {
+        let Some((server, store)) = setup().await else {
+            return;
+        };
+        let id = create(&store, "relay").await;
+        let g = claim(&store, A, t0(), &id, 60).await;
+        let now = t0() + secs(10);
+        let task = release(&store, A, now, &id, &g.token).await.unwrap();
+        assert_eq!(task.status(), Status::Open);
+        assert_eq!(task.claim(), None);
+        assert_eq!(task.claim_epoch(), epoch(1));
+        assert_eq!(
+            task.last_claim(),
+            Some(&LastClaim {
+                agent: agent(A),
+                token: g.token.clone(),
+                epoch: epoch(1),
+                ended: ClaimEnd::Released,
+            })
+        );
+        assert_eq!(
+            task,
+            store.task(&id).await.unwrap(),
+            "the answer is the task as stored"
+        );
+        assert!(stored(&server, &id).await.get("claim").is_none());
+
+        let history = events(&server, &id).await;
+        let e = history.last().unwrap();
+        assert_eq!(e["verb"], "released");
+        assert_eq!(e["actor"], A);
+        assert_eq!(e["after"], json!({"status": "open"}));
+        assert_eq!(
+            e["before"]["claim"],
+            json!({"agent": A, "epoch": 1, "lease_until": (t0() + secs(60)).to_string()})
+        );
+
+        // Released twice: the token is dead.
+        let e = release(&store, A, now, &id, &g.token).await.unwrap_err();
+        assert_eq!(lost(&e), LeaseLost::Released);
+        // A token that matches no claim, once a claim has ended, is "claimed since".
+        let e = release(&store, A, now, &id, &stranger()).await.unwrap_err();
+        assert_eq!(lost(&e), LeaseLost::ClaimedSince);
+    });
+}
+
+#[test]
+fn a_release_with_a_note_writes_it_in_the_same_commit() {
+    run(|| async {
+        let Some((server, store)) = setup().await else {
+            return;
+        };
+        let id = create(&store, "relay").await;
+        let g = claim(&store, A, t0(), &id, 60).await;
+        let note = NewNote {
+            kind: NoteKind::Report,
+            body: "merged as #12".to_owned(),
+        };
+        let now = t0() + secs(3);
+        let task = fresh(
+            store
+                .release(&at(A, now), &id, &g.token, Some(note), &response)
+                .await
+                .unwrap(),
+        );
+        let notes = store.notes(&id).await.unwrap();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].kind, NoteKind::Report);
+        assert_eq!(notes[0].body, "merged as #12");
+        assert_eq!(notes[0].author, agent(A));
+        assert_eq!(notes[0].created_at, now);
+
+        // The release and the note are one commit: one rev, two places.
+        let history = events(&server, &id).await;
+        let [.., released, added] = history.as_slice() else {
+            panic!("{history:#?}");
+        };
+        assert_eq!(released["verb"], "released");
+        assert_eq!(added["verb"], "note_added");
+        assert_eq!(released["task_rev"], u64::from(task.rev.get()));
+        assert_eq!(added["task_rev"], u64::from(task.rev.get()));
+        assert_eq!(
+            (released["task_seq"].as_u64(), added["task_seq"].as_u64()),
+            (Some(0), Some(1))
+        );
+        assert!(added["before"].is_null());
+        assert_eq!(added["after"], json!({"kind": "report", "author": A}));
+    });
+}
+
+#[test]
+fn a_release_by_another_agent_or_of_a_task_never_claimed_is_lease_lost() {
+    run(|| async {
+        let Some((server, store)) = setup().await else {
+            return;
+        };
+        let id = create(&store, "relay").await;
+        let e = release(&store, A, t0(), &id, &stranger())
+            .await
+            .unwrap_err();
+        assert_eq!(lost(&e), LeaseLost::UnknownToken);
+        let _ = claim(&store, A, t0(), &id, 60).await;
+        let before = rev(&server, &id).await;
+        let e = release(&store, B, t0(), &id, &stranger())
+            .await
+            .unwrap_err();
+        assert_eq!(lost(&e), LeaseLost::HeldByAnother);
+        assert_eq!(rev(&server, &id).await, before);
+        assert_eq!(store.task(&id).await.unwrap().status(), Status::InProgress);
+    });
+}
+
+#[test]
+fn a_release_of_a_claim_the_reaper_ended_marks_it_released() {
+    run(|| async {
+        let Some((server, store)) = setup().await else {
+            return;
+        };
+        let id = create(&store, "relay").await;
+        let g = claim(&store, A, t0(), &id, 1).await;
+        let _ = store.expire_leases(t0() + secs(1)).await.unwrap();
+        let before = rev(&server, &id).await;
+        let task = release(&store, A, t0() + secs(2), &id, &g.token)
+            .await
+            .unwrap();
+        assert_eq!(task.status(), Status::Open);
+        assert_eq!(task.last_claim().unwrap().ended, ClaimEnd::Released);
+        assert_eq!(task.last_claim().unwrap().token, g.token);
+        assert_eq!(u64::from(task.rev.get()), before + 1, "it writes the task");
+        let history = events(&server, &id).await;
+        let e = history.last().unwrap();
+        assert_eq!(e["verb"], "released");
+        assert_eq!(
+            (&e["before"], &e["after"]),
+            (&json!({"status": "open"}), &json!({"status": "open"}))
+        );
+        // The token is dead now: a renewal can't revive it.
+        let e = renew(&store, A, t0() + secs(3), &id, &g.token, 60)
+            .await
+            .unwrap_err();
+        assert_eq!(lost(&e), LeaseLost::Released);
+    });
+}
+
+// ---------------------------------------------------------------------------------------------
+// expire_leases and expire_all
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn the_reaper_ends_the_leases_that_ran_out_in_task_id_order() {
+    run(|| async {
+        let Some((server, store)) = setup().await else {
+            return;
+        };
+        let mut ids = Vec::new();
+        for n in 1..=11 {
+            ids.push(create(&store, &format!("task {n}")).await);
+        }
+        // uwb-10 and uwb-9 run out (uwb-9 at the very instant of the pass), uwb-2 too, and
+        // uwb-3 is live. Claimed out of order, so the answer's order is the store's.
+        let now = t0() + secs(10);
+        let _ = claim(&store, A, t0(), &ids[9], 5).await;
+        let _ = claim(&store, B, t0(), &ids[8], 10).await;
+        let _ = claim(&store, A, t0(), &ids[1], 1).await;
+        let live = claim(&store, B, t0(), &ids[2], 11).await;
+        let live_rev = rev(&server, &ids[2]).await;
+
+        let ended = store.expire_leases(now).await.unwrap();
+        let got: Vec<(TaskId, AgentId)> = ended.into_iter().map(|e| (e.task, e.holder)).collect();
+        assert_eq!(
+            got,
+            [
+                (t("uwb-2"), agent(A)),
+                (t("uwb-9"), agent(B)),
+                (t("uwb-10"), agent(A)),
+            ]
+        );
+        for id in ["uwb-2", "uwb-9", "uwb-10"].map(t) {
+            let task = store.task(&id).await.unwrap();
+            assert_eq!(task.status(), Status::Open, "{id}");
+            assert_eq!(task.claim_epoch(), epoch(1), "{id}: the epoch stays");
+            assert_eq!(task.last_claim().unwrap().ended, ClaimEnd::Expired, "{id}");
+            let history = events(&server, &id).await;
+            let e = history.last().unwrap();
+            assert_eq!(e["verb"], "expired");
+            assert_eq!(e["actor"], "reaper");
+            assert_eq!(e["machine"], "musterd");
+            assert_eq!(e["after"], json!({"status": "open"}));
+            assert_eq!(e["at"].as_str().unwrap().parse::<Timestamp>().unwrap(), now);
+            assert_eq!(e["task_rev"], u64::from(task.rev.get()));
+        }
+        // The live lease is untouched.
+        assert_eq!(rev(&server, &ids[2]).await, live_rev);
+        assert_eq!(
+            store.task(&ids[2]).await.unwrap().claim().unwrap().token,
+            live.token
+        );
+        // Nothing more to end.
+        assert_eq!(store.expire_leases(now).await.unwrap(), []);
+    });
+}
+
+#[test]
+fn expire_all_ends_every_claim_live_or_not_in_one_pass_as_admin() {
+    run(|| async {
+        let Some((server, store)) = setup().await else {
+            return;
+        };
+        assert!(
+            store.expire_all(t0()).await.unwrap().is_empty(),
+            "nobody held a task"
+        );
+        let ids = [
+            create(&store, "a").await,
+            create(&store, "b").await,
+            create(&store, "c").await,
+        ];
+        let live = claim(&store, A, t0(), &ids[2], 3600).await;
+        let _ = claim(&store, B, t0(), &ids[0], 1).await;
+        let open_rev = rev(&server, &ids[1]).await;
+        let now = t0() + secs(5);
+        let ended = store.expire_all(now).await.unwrap();
+        let got: Vec<(TaskId, AgentId)> = ended.into_iter().map(|e| (e.task, e.holder)).collect();
+        assert_eq!(
+            got,
+            [(ids[0].clone(), agent(B)), (ids[2].clone(), agent(A))]
+        );
+        for id in [&ids[0], &ids[2]] {
+            let task = store.task(id).await.unwrap();
+            assert_eq!(task.status(), Status::Open);
+            assert_eq!(task.last_claim().unwrap().ended, ClaimEnd::Expired);
+            assert_eq!(task.claim_epoch(), epoch(1));
+            let e = events(&server, id).await.pop().unwrap();
+            assert_eq!(e["verb"], "expired");
+            assert_eq!(e["actor"], "admin");
+            assert_eq!(e["machine"], "musterd");
+        }
+        assert_eq!(
+            rev(&server, &ids[1]).await,
+            open_rev,
+            "an open task isn't written"
+        );
+
+        // A worker still alive revives its claim by renewing.
+        let r = renew(&store, A, now, &ids[2], &live.token, 60)
+            .await
+            .unwrap();
+        assert_eq!(r.mode, RenewMode::Revived);
+    });
+}
+
+// ---------------------------------------------------------------------------------------------
+// The scenarios of docs/testing.md
+// ---------------------------------------------------------------------------------------------
+
+/// A holds `t`; its lease expires; B claims and releases `t`; then A renews: "lease lost",
+/// because `last_claim` is now B's and the epoch moved.
+#[test]
+fn renewal_after_an_intervening_claim_is_lease_lost() {
+    run(|| async {
+        let Some((_server, store)) = setup().await else {
+            return;
+        };
+        let id = create(&store, "relay").await;
+        let a = claim(&store, A, t0(), &id, 1).await;
+        let b = claim(&store, B, t0() + secs(2), &id, 60).await;
+        assert_eq!(b.mode, ClaimMode::TakeOverExpired);
+        let _ = release(&store, B, t0() + secs(3), &id, &b.token)
+            .await
+            .unwrap();
+        let task = store.task(&id).await.unwrap();
+        assert_eq!(task.last_claim().unwrap().agent, agent(B));
+        assert_eq!(task.claim_epoch(), epoch(2));
+        let e = renew(&store, A, t0() + secs(4), &id, &a.token, 60)
+            .await
+            .unwrap_err();
+        assert_eq!(lost(&e), LeaseLost::ClaimedSince);
+
+        // The same when B still holds it: "held by another".
+        let b2 = claim(&store, B, t0() + secs(5), &id, 60).await;
+        let e = renew(&store, A, t0() + secs(6), &id, &a.token, 60)
+            .await
+            .unwrap_err();
+        assert_eq!(lost(&e), LeaseLost::HeldByAnother);
+        assert_eq!(b2.epoch, epoch(3));
+    });
+}
+
+/// A holds `t` and releases it (or `rex-agent` does, with A's token); then A renews: "lease
+/// lost", though nobody claimed `t` since. (`--force`'s block is S5's.)
+#[test]
+fn a_released_token_is_dead() {
+    run(|| async {
+        let Some((server, store)) = setup().await else {
+            return;
+        };
+        let id = create(&store, "relay").await;
+        let a = claim(&store, A, t0(), &id, 60).await;
+        // `rex-agent` releases on the worker's behalf, as another agent, with its token.
+        let _ = release(&store, "mac:alancruz-ad", t0() + secs(1), &id, &a.token)
+            .await
+            .unwrap();
+        let before = rev(&server, &id).await;
+        for later in [secs(2), secs(120)] {
+            let e = renew(&store, A, t0() + later, &id, &a.token, 60)
+                .await
+                .unwrap_err();
+            assert_eq!(lost(&e), LeaseLost::Released);
+        }
+        assert_eq!(rev(&server, &id).await, before);
+        assert_eq!(store.task(&id).await.unwrap().claim_epoch(), epoch(1));
+    });
+}
+
+/// A's lease on `t` expires and the reaper ends it. The orchestrator takes `t` back (`block
+/// --force` then `unblock`, or `close` then `reopen`), which leaves A's `last_claim` released;
+/// then A renews: "lease lost". S5 writes the take-back; until it lands, root writes what it
+/// leaves.
+#[test]
+fn a_take_back_stops_a_reaped_holder() {
+    run(|| async {
+        let Some((server, store)) = setup().await else {
+            return;
+        };
+        let id = create(&store, "relay").await;
+        let a = claim(&store, A, t0(), &id, 1).await;
+        let reaped = store.expire_leases(t0() + secs(2)).await.unwrap();
+        assert_eq!(reaped.len(), 1);
+        // Before the take-back, A could still revive: the stand-in is what makes it fail.
+        assert_eq!(
+            store.task(&id).await.unwrap().last_claim().unwrap().ended,
+            ClaimEnd::Expired
+        );
+        server
+            .sql(&format!(
+                "UPDATE {} SET last_claim.ended = 'released', rev += 2;",
+                record(&id)
+            ))
+            .await
+            .unwrap();
+        let e = renew(&store, A, t0() + secs(3), &id, &a.token, 60)
+            .await
+            .unwrap_err();
+        assert_eq!(lost(&e), LeaseLost::Released);
+        assert_eq!(store.task(&id).await.unwrap().status(), Status::Open);
+    });
+}
+
+/// A's lease on `t` expires and the reaper ends it; `rex-agent` releases A's claim while A's
+/// renewal is in flight. Either order ends with `t` open and A's `last_claim` released.
+#[test]
+fn a_release_races_a_renewal_and_either_order_ends_released() {
+    run(|| async {
+        let Some((server, store)) = setup().await else {
+            return;
+        };
+        for renewal_first in [false, true] {
+            let id = create(&store, "relay").await;
+            let a = claim(&store, A, t0(), &id, 1).await;
+            let _ = store.expire_leases(t0() + secs(1)).await.unwrap();
+            let now = t0() + secs(2);
+
+            let pause = Pause::new();
+            let p = pause.clone();
+            let (s, token, task) = (store.clone(), a.token.clone(), id.clone());
+            if renewal_first {
+                // The release has read and written, and waits; the renewal revives and
+                // commits; the release's commit conflicts, and its retry ends the revived
+                // claim.
+                let releasing = tokio::spawn(async move {
+                    let respond = move |t: &Task| {
+                        p.hold();
+                        response(t)
+                    };
+                    s.release(&at("mac:alancruz-ad", now), &task, &token, None, &respond)
+                        .await
+                });
+                pause.reached().await;
+                let r = renew(&store, A, now, &id, &a.token, 60).await.unwrap();
+                assert_eq!(r.mode, RenewMode::Revived);
+                pause.release().await;
+                let _ = fresh(releasing.await.unwrap().unwrap());
+                let history = events(&server, &id).await;
+                let verbs: Vec<&str> = history
+                    .iter()
+                    .map(|e| e["verb"].as_str().unwrap())
+                    .collect();
+                assert!(
+                    verbs.ends_with(&["expired", "revived", "released"]),
+                    "{verbs:?}"
+                );
+            } else {
+                // The renewal has read and written its revive, and waits; the release
+                // commits; the renewal's commit conflicts, and its retry finds the token dead.
+                let renewing = tokio::spawn(async move {
+                    let respond = move |r: &muster_store::Renewed| {
+                        p.hold();
+                        response(r)
+                    };
+                    s.renew(&at(A, now), &task, &token, lease(60), &respond)
+                        .await
+                });
+                pause.reached().await;
+                let _ = release(&store, "mac:alancruz-ad", now, &id, &a.token)
+                    .await
+                    .unwrap();
+                pause.release().await;
+                let e = renewing.await.unwrap().unwrap_err();
+                assert_eq!(lost(&e), LeaseLost::Released);
+                let history = events(&server, &id).await;
+                let verbs: Vec<&str> = history
+                    .iter()
+                    .map(|e| e["verb"].as_str().unwrap())
+                    .collect();
+                assert!(verbs.ends_with(&["expired", "released"]), "{verbs:?}");
+            }
+            // The paused write had decided (a release, or a revive) and written; its commit
+            // conflicted, and its retry answered from the other's commit: a second release
+            // that ends the revived claim, or a refusal, which calls no `respond`.
+            let calls = if renewal_first { 2 } else { 1 };
+            assert_eq!(pause.calls(), calls, "the paused write ran again");
+            let task = store.task(&id).await.unwrap();
+            assert_eq!(task.status(), Status::Open);
+            let last = task.last_claim().unwrap();
+            assert_eq!(
+                (last.agent.clone(), last.ended),
+                (agent(A), ClaimEnd::Released)
+            );
+            assert_eq!(last.token, a.token);
+        }
+    });
+}
+
+/// A's lease on `t` expires and isn't reaped; A claims `t` again and gets its own token back,
+/// renewed, while B's claim of `t` at the same moment is refused.
+#[test]
+fn a_holder_repeats_its_claim_while_another_agent_is_refused() {
+    run(|| async {
+        let Some((server, store)) = setup().await else {
+            return;
+        };
+        let id = create(&store, "relay").await;
+        let a = claim(&store, A, t0(), &id, 1).await;
+        let now = t0() + secs(5);
+
+        // B has read the expired lease and written a takeover, and waits; A's repeat commits
+        // first; B's commit conflicts, and its retry finds A's live lease.
+        let pause = Pause::new();
+        let p = pause.clone();
+        let (s, task) = (store.clone(), id.clone());
+        let b = tokio::spawn(async move {
+            let respond = move |g: &ClaimGranted| {
+                p.hold();
+                granted(g)
+            };
+            s.claim(&at(B, now), by_id(&task, 60), &respond).await
+        });
+        pause.reached().await;
+        let again = claim(&store, A, now, &id, 60).await;
+        pause.release().await;
+        let e = b.await.unwrap().unwrap_err();
+        assert_eq!(
+            pause.calls(),
+            1,
+            "B decided a takeover once, and its retry refused"
+        );
+        assert!(
+            matches!(&e, StoreError::AlreadyClaimed { holder } if *holder == agent(A)),
+            "{e:?}"
+        );
+        assert_eq!(again.token, a.token);
+        assert_eq!(again.repeat, Repeat::AlreadyYours);
+        assert_eq!(again.lease_until, now + secs(60));
+        let task = store.task(&id).await.unwrap();
+        assert_eq!(task.claim().unwrap().agent, agent(A));
+        assert_eq!(task.claim_epoch(), epoch(1));
+        let verbs: Vec<Value> = events(&server, &id)
+            .await
+            .into_iter()
+            .map(|e| e["verb"].clone())
+            .collect();
+        assert_eq!(verbs, [json!("created"), json!("claimed")]);
+    });
+}
+
+/// The connection is cut after a claim commits. The retry with the same key returns the
+/// original token, and a fresh claim by the same agent returns it too.
+#[test]
+fn a_lost_answer_is_answered_again_with_the_same_token() {
+    run(|| async {
+        let Some((server, _store)) = setup().await else {
+            return;
+        };
+        let proxy = FaultProxy::start(server.addr()).await.unwrap();
+        let store = SurrealStore::open(as_user(&proxy.address(), server.musterd().unwrap()))
+            .await
+            .unwrap();
+        let measure = create(&store, "measure").await;
+        let id = create(&store, "relay").await;
+        assert_eq!(id.number.get(), measure.number.get() + 1);
+        store.check_clock().await.unwrap();
+
+        // Measure a claim of the same size: a task number of as many digits, a key of as many
+        // characters, the same agent and time.
+        let sent = proxy.bytes_from_client();
+        let _ = claim(&store, A, t0(), &measure, 60).await;
+        let size = proxy.bytes_from_client() - sent;
+        assert!(size > 0);
+
+        let c = at(A, t0());
+        proxy.cut_next_after(usize::try_from(size).unwrap());
+        let cut = store.claim(&c, by_id(&id, 60), &granted).await;
+        assert_eq!(proxy.cuts(), 1, "the cut fired: {cut:?}");
+        assert!(cut.is_err(), "the answer was lost: {cut:?}");
+
+        // The claim committed.
+        let mut token = None;
+        for _ in 0..100 {
+            if let Some(hex) = stored(&server, &id).await["claim"]["token"].as_str() {
+                token = Some(ClaimToken::from_hex(hex).unwrap());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let token = token.expect("the claim whose answer was lost committed");
+
+        // The CLI's retry, with the same key: the first answer, with the token.
+        match store.claim(&c, by_id(&id, 60), &granted).await.unwrap() {
+            Written::Replayed(r) => assert_eq!(r.body, token.expose().as_bytes()),
+            Written::Fresh(g) => panic!("written again: {:?}", g.task),
+        }
+        // A fresh claim by the same agent: its own claim, the same token.
+        let again = claim(&store, A, t0() + secs(1), &id, 60).await;
+        assert_eq!(again.token, token);
+        assert_eq!(again.repeat, Repeat::AlreadyYours);
+        assert_eq!(store.task(&id).await.unwrap().claim_epoch(), epoch(1));
+    });
+}
+
+// ---------------------------------------------------------------------------------------------
+// A claim against a new blocker
+// ---------------------------------------------------------------------------------------------
+
+/// `link a blocks b` commits while a claim of `b` holds its snapshot: the claim conflicts, and
+/// its retry is refused. In the other order the claim commits first, and the link's retry
+/// still links: `b` keeps its claim.
+#[test]
+fn a_claim_never_commits_after_a_link_that_made_its_task_unready() {
+    run(|| async {
+        let Some((server, store)) = setup().await else {
+            return;
+        };
+        // The link commits first.
+        let a = create(&store, "a").await;
+        let b = create(&store, "b").await;
+        let pause = Pause::new();
+        let p = pause.clone();
+        let (s, task) = (store.clone(), b.clone());
+        let claiming = tokio::spawn(async move {
+            let respond = move |g: &ClaimGranted| {
+                p.hold();
+                granted(g)
+            };
+            s.claim(&at(A, t0()), by_id(&task, 60), &respond).await
+        });
+        pause.reached().await;
+        link(&store, LinkKind::Blocks, &a, &b).await;
+        pause.release().await;
+        let e = claiming.await.unwrap().unwrap_err();
+        assert_eq!(
+            pause.calls(),
+            1,
+            "the claim decided once, and its retry refused"
+        );
+        assert!(
+            matches!(
+                e,
+                StoreError::NotReady(NotReady::WaitingOnBlockers { open: 1 })
+            ),
+            "{e:?}"
+        );
+        assert_eq!(store.task(&b).await.unwrap().status(), Status::Open);
+
+        // The claim commits first.
+        let c = create(&store, "c").await;
+        let d = create(&store, "d").await;
+        let pause = Pause::new();
+        let p = pause.clone();
+        let (s, edge) = (
+            store.clone(),
+            Link::new(LinkKind::Blocks, c.clone(), d.clone()).unwrap(),
+        );
+        let linking = tokio::spawn(async move {
+            let respond = move |l: &Link| {
+                p.hold();
+                response(l)
+            };
+            s.link(&at(B, t0()), edge, &respond).await
+        });
+        pause.reached().await;
+        let g = claim(&store, A, t0(), &d, 60).await;
+        pause.release().await;
+        let _ = fresh(linking.await.unwrap().unwrap());
+        assert_eq!(
+            pause.calls(),
+            2,
+            "the link's commit conflicted and it ran again"
+        );
+        let task = store.task(&d).await.unwrap();
+        assert_eq!(
+            task.claim().unwrap().token,
+            g.token,
+            "the claim came first, and stands"
+        );
+        let verbs: Vec<Value> = events(&server, &d)
+            .await
+            .into_iter()
+            .map(|e| e["verb"].clone())
+            .collect();
+        assert_eq!(verbs, [json!("created"), json!("claimed"), json!("linked")]);
+    });
+}
+
+/// What S5's `reopen a` writes, for a task `a` that blocks `b`: `a` open again, `b`'s `rev`
+/// bumped, in one transaction. `bump` false is the control without the dependant's bump.
+fn reopen_stand_in(a: &TaskId, b: &TaskId, bump: bool) -> String {
+    let dependant = if bump {
+        format!("UPDATE {} SET rev += 1;", record(b))
+    } else {
+        String::new()
+    };
+    format!(
+        "BEGIN; UPDATE {} SET status = 'open', outcome = NONE, rev += 1; {dependant} COMMIT;",
+        record(a)
+    )
+}
+
+/// `reopen a` commits while a claim of `b`, which `a` blocks, holds its snapshot: with the
+/// dependant's `rev` bump the claim conflicts and its retry is refused; the control without the
+/// bump commits the claim of a task whose blocker is open, so the test can see the skew.
+#[test]
+fn a_claim_never_commits_after_a_reopen_that_made_its_task_unready() {
+    run(|| async {
+        let Some((server, store)) = setup().await else {
+            return;
+        };
+        for bump in [true, false] {
+            let a = create(&store, "a").await;
+            let b = create(&store, "b").await;
+            link(&store, LinkKind::Blocks, &a, &b).await;
+            // S5 closes tasks; until it lands, root does.
+            server
+                .sql(&format!(
+                    "UPDATE {} SET status = 'closed', outcome = 'done';",
+                    record(&a)
+                ))
+                .await
+                .unwrap();
+
+            let pause = Pause::new();
+            let p = pause.clone();
+            let (s, task) = (store.clone(), b.clone());
+            let claiming = tokio::spawn(async move {
+                let respond = move |g: &ClaimGranted| {
+                    p.hold();
+                    granted(g)
+                };
+                s.claim(&at(A, t0()), by_id(&task, 60), &respond).await
+            });
+            pause.reached().await;
+            server.sql(&reopen_stand_in(&a, &b, bump)).await.unwrap();
+            assert_eq!(
+                stored(&server, &a).await["status"],
+                "open",
+                "the reopen committed while the claim held its snapshot"
+            );
+            pause.release().await;
+            let result = claiming.await.unwrap();
+            let status = store.task(&b).await.unwrap().status();
+            if bump {
+                let e = result.unwrap_err();
+                assert!(
+                    matches!(
+                        e,
+                        StoreError::NotReady(NotReady::WaitingOnBlockers { open: 1 })
+                    ),
+                    "{e:?}"
+                );
+                assert_eq!(status, Status::Open);
+            } else {
+                // Without the bump the two wrote different records, so both committed: the
+                // claim was granted on a snapshot whose blocker was closed.
+                let _ = fresh(result.unwrap());
+                assert_eq!(status, Status::InProgress, "the control shows the skew");
+            }
+        }
+    });
+}
+
+/// `block a` bumps `b`'s `rev` too, so a claim of `b` holding its snapshot conflicts with it,
+/// and its retry reads `a` blocked: still a blocker, so still not ready.
+#[test]
+fn a_claim_conflicts_with_a_block_of_its_blocker() {
+    run(|| async {
+        let Some((server, store)) = setup().await else {
+            return;
+        };
+        let a = create(&store, "a").await;
+        let b = create(&store, "b").await;
+        let parent = create(&store, "parent").await;
+        link(&store, LinkKind::ParentOf, &parent, &b).await;
+        link(&store, LinkKind::Blocks, &a, &b).await;
+        server
+            .sql(&format!(
+                "UPDATE {} SET status = 'closed', outcome = 'done';",
+                record(&a)
+            ))
+            .await
+            .unwrap();
+        let pause = Pause::new();
+        let p = pause.clone();
+        let (s, task) = (store.clone(), b.clone());
+        let claiming = tokio::spawn(async move {
+            let respond = move |g: &ClaimGranted| {
+                p.hold();
+                granted(g)
+            };
+            s.claim(&at(A, t0()), by_id(&task, 60), &respond).await
+        });
+        pause.reached().await;
+        // What S5's `block` of the parent writes: the parent blocked, each child bumped. A
+        // parent's block doesn't change its child's readiness, so the claim's retry claims.
+        server
+            .sql(&format!(
+                "BEGIN; UPDATE {} SET status = 'blocked', blocked = {{ reason: 'r', on: 'person', \
+                 since: d'{}' }}, rev += 1; UPDATE {} SET rev += 1; COMMIT;",
+                record(&parent),
+                t0(),
+                record(&b)
+            ))
+            .await
+            .unwrap();
+        pause.release().await;
+        let g = fresh(claiming.await.unwrap().unwrap());
+        assert_eq!(
+            pause.calls(),
+            2,
+            "the claim's commit conflicted with the block and ran again"
+        );
+        assert_eq!(g.task, b);
+    });
+}
+
+// ---------------------------------------------------------------------------------------------
+// P0.5's 20-way claim race on one task, the short version
+// ---------------------------------------------------------------------------------------------
+
+const RACERS: usize = 20;
+const RACES: u32 = 40;
+
+/// How one race went.
+struct Race {
+    winners: Vec<String>,
+    refused: Vec<AgentId>,
+    /// Racers that decided to take the task and wrote it: each reached its commit.
+    decided: u32,
+}
+
+/// Twenty agents claim one fresh task at once. With `after_read`, each holds its transaction
+/// after reading `open` and writing its claim until all twenty have, so every snapshot read
+/// `open` before anyone committed; otherwise they are released together before `begin`.
+async fn race(store: &SurrealStore, after_read: bool) -> Race {
+    let id = create(store, "race").await;
+    let start = Arc::new(tokio::sync::Barrier::new(RACERS));
+    let read = Arc::new(Barrier::new(RACERS));
+    let decided = Arc::new(AtomicU32::new(0));
+    let mut racers = Vec::new();
+    for n in 0..RACERS {
+        let (s, id, start, read, decided) = (
+            store.clone(),
+            id.clone(),
+            Arc::clone(&start),
+            Arc::clone(&read),
+            Arc::clone(&decided),
+        );
+        racers.push(tokio::spawn(async move {
+            let who = format!("mac:racer-{n:02}");
+            let first = AtomicBool::new(true);
+            let respond = move |g: &ClaimGranted| {
+                decided.fetch_add(1, Ordering::SeqCst);
+                if after_read && first.swap(false, Ordering::SeqCst) {
+                    tokio::task::block_in_place(|| {
+                        read.wait();
+                    });
+                }
+                granted(g)
+            };
+            start.wait().await;
+            let result = s.claim(&at(&who, t0()), by_id(&id, 60), &respond).await;
+            (who, result)
+        }));
+    }
+    let mut outcome = Race {
+        winners: Vec::new(),
+        refused: Vec::new(),
+        decided: 0,
+    };
+    for racer in racers {
+        let (who, result) = racer.await.unwrap();
+        match result {
+            Ok(Written::Fresh(_)) => outcome.winners.push(who),
+            Err(StoreError::AlreadyClaimed { holder }) => outcome.refused.push(holder),
+            other => panic!("{who}: {other:?}"),
+        }
+    }
+    outcome.decided = decided.load(Ordering::SeqCst);
+    let task = store.task(&id).await.unwrap();
+    assert_eq!(task.claim_epoch(), epoch(1), "one claim committed");
+    outcome
+}
+
+#[test]
+fn twenty_racers_released_before_begin_give_one_winner_every_time() {
+    run(|| async {
+        let Some((_server, store)) = setup_on(Storage::SurrealKv).await else {
+            return;
+        };
+        let mut overlapped = 0;
+        for _ in 0..RACES {
+            let r = race(&store, false).await;
+            assert_eq!(r.winners.len(), 1, "{:?}", r.winners);
+            let winner = agent(&r.winners[0]);
+            assert_eq!(r.refused.len(), RACERS - 1);
+            assert!(
+                r.refused.iter().all(|h| *h == winner),
+                "every loser names the winner"
+            );
+            if r.decided > 1 {
+                overlapped += 1;
+            }
+        }
+        // The race happened: in most runs, more than one racer read `open`, wrote its claim
+        // and reached its commit.
+        assert!(
+            overlapped * 2 > RACES,
+            "only {overlapped} of {RACES} races overlapped"
+        );
+    });
+}
+
+#[test]
+fn twenty_racers_that_all_read_open_before_anyone_writes_give_one_winner_every_time() {
+    run(|| async {
+        let Some((_server, store)) = setup_on(Storage::SurrealKv).await else {
+            return;
+        };
+        for _ in 0..RACES {
+            let r = race(&store, true).await;
+            // Every racer read `open`, wrote its claim and reached its commit.
+            assert!(r.decided >= u32::try_from(RACERS).unwrap(), "{}", r.decided);
+            assert_eq!(r.winners.len(), 1, "{:?}", r.winners);
+            let winner = agent(&r.winners[0]);
+            assert_eq!(r.refused.len(), RACERS - 1);
+            assert!(
+                r.refused.iter().all(|h| *h == winner),
+                "every loser names the winner"
+            );
+        }
+    });
+}
