@@ -3515,8 +3515,9 @@ pub(crate) mod tests {
             for sql in [
                 r#"RETURN r"a:[(DEFINE\nTABLE x)]""#,
                 r#"RETURN r"a:[(r'b:[(DEFINE TABLE x)]')]""#,
-                "RETURN function() { return 1; }; DEFINE TABLE x",
-                "RETURN function /* a */ () { return `'`; }; DEFINE TABLE x; RETURN '",
+                // In a script, `--` and `#` are no comments, so the rest of the line is read.
+                "RETURN function() { let i = 1; i--; return i; }; DEFINE TABLE x",
+                "RETURN FUNCTION /* a */ () { class A { #n } return 1; }; DEFINE TABLE x",
             ] {
                 assert_eq!(schema_statement(sql), Some(("DEFINE", "TABLE")), "{sql}");
             }
@@ -3548,6 +3549,19 @@ pub(crate) mod tests {
             "RETURN 'defined tables'; RETURN 'removes the index'",
             "RETURN ['DEFINE', 'TABLE', 'remove', 'event']",
         ];
+
+        /// A parameter is never a keyword, whatever its name and whatever follows it. No query
+        /// the database takes puts a target right after one, so the check alone reads these.
+        #[test]
+        fn a_parameter_named_like_a_verb_is_a_parameter() {
+            for sql in [
+                "$remove table",
+                "$DEFINE field",
+                "RETURN $alter /* a */ index",
+            ] {
+                assert_eq!(schema_statement(sql), None, "{sql}");
+            }
+        }
 
         #[test]
         fn words_that_make_no_statement_are_accepted() {
