@@ -1,0 +1,593 @@
+//! `musterd.toml`: the server's configuration (docs/operations.md, "Configuration").
+//!
+//! The file is `~/.config/muster/musterd.toml`. It holds the bind address, the Tailscale
+//! nodes allowed to connect, the machine-token hash file, the database URL and user, the
+//! `[leases]` table and the notifier's batch window. Unknown keys are refused, so a typo
+//! never silently leaves a setting at its default. Backup settings aren't here:
+//! `muster-backup.timer` owns the exports.
+
+use std::net::{Ipv4Addr, SocketAddrV4};
+use std::path::{Path, PathBuf};
+
+use jiff::SignedDuration;
+use muster_core::{Lease, LeasePolicy};
+use serde::Deserialize;
+
+/// Where the configuration lives when `--config` isn't given.
+pub const DEFAULT_CONFIG_PATH: &str = "~/.config/muster/musterd.toml";
+
+/// The machine-token hash file when the file doesn't name one: `musterd`'s state directory
+/// (docs/operations.md, "Services on the PC").
+pub const DEFAULT_MACHINE_TOKENS: &str = "~/.local/state/musterd/machine-tokens.toml";
+
+/// The notifier's batch window when the file doesn't set one (5 seconds).
+pub const DEFAULT_NOTIFIER_BATCH: SignedDuration = SignedDuration::from_secs(5);
+
+/// `musterd.toml`. Every key but `machine_tokens`, `leases` and `notifier_batch` is required:
+/// there is no documented default for an address, a peer list or a credential.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    /// The tailnet address to serve the API on, such as `100.99.23.103:7070`. Only IPv4 is
+    /// bound, and the address must be in Tailscale's range or be `127.0.0.1`
+    /// ([`check_bind_address`]).
+    pub bind: SocketAddrV4,
+    /// The Tailscale nodes allowed to connect, by `Node.ComputedName`, such as
+    /// `alans-macbook-pro` and `acruzdebian`. Never empty.
+    pub allowed_peers: Vec<String>,
+    /// The file of machine-token hashes, by default [`DEFAULT_MACHINE_TOKENS`] (the unit's
+    /// `StateDirectory=`: `~/.config/muster` is read-only to `musterd`). A leading `~/` is
+    /// the home directory.
+    #[serde(default = "default_machine_tokens")]
+    pub machine_tokens: PathBuf,
+    /// SurrealDB's address on loopback, such as `ws://127.0.0.1:8000`.
+    pub database_url: String,
+    /// The database user; its password comes from systemd's `LoadCredential=`.
+    pub database_user: String,
+    /// Lease lengths and intervals; each defaults on its own.
+    #[serde(default)]
+    pub leases: LeasePolicy,
+    /// How long the notifier batches changes.
+    #[serde(default = "default_notifier_batch")]
+    pub notifier_batch: SignedDuration,
+}
+
+fn default_machine_tokens() -> PathBuf {
+    PathBuf::from(DEFAULT_MACHINE_TOKENS)
+}
+
+const fn default_notifier_batch() -> SignedDuration {
+    DEFAULT_NOTIFIER_BATCH
+}
+
+/// Why a configuration can't be used.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum ConfigError {
+    /// The file couldn't be read.
+    #[error("can't read {}", .path.display())]
+    Read {
+        /// The file.
+        path: PathBuf,
+        /// What the operating system said.
+        #[source]
+        source: std::io::Error,
+    },
+    /// The file isn't valid `musterd.toml`: bad syntax, an unknown key, a missing key or
+    /// a value of the wrong type.
+    #[error("invalid configuration in {}", .path.display())]
+    Parse {
+        /// The file.
+        path: PathBuf,
+        /// What is wrong, with its place in the file.
+        #[source]
+        source: toml::de::Error,
+    },
+    /// `allowed_peers` is empty, so no peer could connect.
+    #[error("allowed_peers is empty")]
+    NoAllowedPeers,
+    /// `bind` is not an address `musterd` may listen on.
+    #[error(transparent)]
+    BindAddress(#[from] BindAddressError),
+    /// A path starts with `~/` and there is no home directory to expand it with.
+    #[error("{} starts with ~/ but HOME isn't set", .0.display())]
+    NoHome(PathBuf),
+    /// A duration that can't work: `leases.lease` outside a lease's bounds
+    /// ([`Lease::MIN`] to [`Lease::MAX`]), or an interval or batch window that isn't
+    /// longer than zero.
+    #[error("{key} is {value}: {rule}")]
+    Duration {
+        /// The key, such as `leases.reaper_interval`.
+        key: &'static str,
+        /// Its value.
+        value: SignedDuration,
+        /// The rule it breaks.
+        rule: DurationRule,
+    },
+}
+
+/// The rule a configured duration breaks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum DurationRule {
+    /// A default lease must be one a claimer could ask for, from [`Lease::MIN`] to
+    /// [`Lease::MAX`].
+    #[error("a lease is from 1s to 24h")]
+    LeaseBounds,
+    /// An interval or a batch window must be longer than zero.
+    #[error("it must be longer than zero")]
+    NotPositive,
+    /// The renewal interval must be shorter than the lease, or a worker that renews on
+    /// time still loses its claim between renewals.
+    #[error("it must be shorter than leases.lease")]
+    NotShorterThanLease,
+}
+
+impl Config {
+    /// Parses `text` and validates it. `home` expands a leading `~/` in `machine_tokens`.
+    ///
+    /// # Errors
+    /// When the text isn't valid configuration, the bind address is refused, no peer is
+    /// allowed, or a `~/` path has no home to expand with.
+    pub fn parse(text: &str, path: &Path, home: Option<&Path>) -> Result<Self, ConfigError> {
+        let mut config: Self = toml::from_str(text).map_err(|source| ConfigError::Parse {
+            path: path.to_owned(),
+            source,
+        })?;
+        if config.allowed_peers.is_empty() {
+            return Err(ConfigError::NoAllowedPeers);
+        }
+        check_bind_address(*config.bind.ip())?;
+        config.check_durations()?;
+        config.machine_tokens = expand_home(&config.machine_tokens, home)?;
+        Ok(config)
+    }
+
+    /// Refuses durations the server can't run with: a default lease that no claimer could
+    /// ask for, a zero or negative interval (a reaper or notifier that never waits), and a
+    /// renewal interval as long as the lease or longer.
+    fn check_durations(&self) -> Result<(), ConfigError> {
+        if Lease::new(self.leases.lease).is_err() {
+            return Err(ConfigError::Duration {
+                key: "leases.lease",
+                value: self.leases.lease,
+                rule: DurationRule::LeaseBounds,
+            });
+        }
+        for (key, value) in [
+            ("leases.renew_every", self.leases.renew_every),
+            ("leases.reaper_interval", self.leases.reaper_interval),
+            ("notifier_batch", self.notifier_batch),
+        ] {
+            if !value.is_positive() {
+                return Err(ConfigError::Duration {
+                    key,
+                    value,
+                    rule: DurationRule::NotPositive,
+                });
+            }
+        }
+        if self.leases.renew_every >= self.leases.lease {
+            return Err(ConfigError::Duration {
+                key: "leases.renew_every",
+                value: self.leases.renew_every,
+                rule: DurationRule::NotShorterThanLease,
+            });
+        }
+        Ok(())
+    }
+
+    /// Reads and validates the file at `path` (a leading `~/` is the home directory, from
+    /// `$HOME`).
+    ///
+    /// # Errors
+    /// When the file can't be read or [`Config::parse`] refuses it.
+    pub fn load(path: &Path) -> Result<Self, ConfigError> {
+        let home = home_dir();
+        let path = expand_home(path, home.as_deref())?;
+        let text = std::fs::read_to_string(&path).map_err(|source| ConfigError::Read {
+            path: path.clone(),
+            source,
+        })?;
+        Self::parse(&text, &path, home.as_deref())
+    }
+}
+
+/// `$HOME`, if it is set and not empty.
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
+}
+
+/// `path` with a leading `~/` replaced by `home`.
+///
+/// # Errors
+/// [`ConfigError::NoHome`] when `path` starts with `~/` and `home` is `None`.
+pub fn expand_home(path: &Path, home: Option<&Path>) -> Result<PathBuf, ConfigError> {
+    match path.strip_prefix("~") {
+        Ok(rest) => match home {
+            Some(home) => Ok(home.join(rest)),
+            None => Err(ConfigError::NoHome(path.to_owned())),
+        },
+        Err(_) => Ok(path.to_owned()),
+    }
+}
+
+/// An address `musterd` refuses to listen on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+#[error("{0} is neither in Tailscale's range 100.64.0.0/10 nor 127.0.0.1")]
+pub struct BindAddressError(pub Ipv4Addr);
+
+/// Refuses an address that isn't in Tailscale's range, `100.64.0.0/10`, or `127.0.0.1` (for
+/// tests). `IP_FREEBIND` binds any IPv4 address without an error, a typo included, so the
+/// check is what keeps a mistyped address from binding silently while nothing connects
+/// (docs/topology.md, "Addresses and ports"; spike P0.9). `0.0.0.0` is refused: `musterd`
+/// never listens on every interface.
+///
+/// # Errors
+/// [`BindAddressError`] for any other address.
+pub fn check_bind_address(ip: Ipv4Addr) -> Result<(), BindAddressError> {
+    let [first, second, ..] = ip.octets();
+    // 100.64.0.0/10 is 100.64.0.0 to 100.127.255.255.
+    let tailnet = first == 100 && (64..=127).contains(&second);
+    if tailnet || ip == Ipv4Addr::LOCALHOST {
+        Ok(())
+    } else {
+        Err(BindAddressError(ip))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+    use proptest::test_runner::{Config as ProptestConfig, RngAlgorithm, RngSeed};
+
+    const FULL: &str = r#"
+bind = "100.99.23.103:7070"
+allowed_peers = ["alans-macbook-pro", "acruzdebian"]
+machine_tokens = "/home/acruzgon/.local/state/musterd/machine-tokens.toml"
+database_url = "ws://127.0.0.1:8000"
+database_user = "musterd"
+notifier_batch = "PT10S"
+
+[leases]
+lease = "PT20M"
+"#;
+
+    fn parse(text: &str) -> Result<Config, ConfigError> {
+        Config::parse(text, Path::new("musterd.toml"), Some(Path::new("/home/me")))
+    }
+
+    #[test]
+    fn a_complete_file_is_read_and_a_partial_leases_table_keeps_its_other_defaults() {
+        let c = parse(FULL).unwrap();
+        assert_eq!(c.bind, "100.99.23.103:7070".parse().unwrap());
+        assert_eq!(c.allowed_peers, ["alans-macbook-pro", "acruzdebian"]);
+        assert_eq!(
+            c.machine_tokens,
+            Path::new("/home/acruzgon/.local/state/musterd/machine-tokens.toml")
+        );
+        assert_eq!(c.database_url, "ws://127.0.0.1:8000");
+        assert_eq!(c.database_user, "musterd");
+        assert_eq!(c.notifier_batch, SignedDuration::from_secs(10));
+        assert_eq!(c.leases.lease, SignedDuration::from_mins(20));
+        // docs/operations.md: renewal every 5 minutes, reaper every 30 seconds.
+        assert_eq!(c.leases.renew_every, SignedDuration::from_mins(5));
+        assert_eq!(c.leases.reaper_interval, SignedDuration::from_secs(30));
+    }
+
+    #[test]
+    fn leases_and_the_notifier_batch_default_when_absent() {
+        let text = FULL
+            .replace("notifier_batch = \"PT10S\"\n", "")
+            .replace("[leases]\nlease = \"PT20M\"\n", "");
+        let c = parse(&text).unwrap();
+        assert_eq!(c.leases, LeasePolicy::default());
+        assert_eq!(c.leases.lease, SignedDuration::from_mins(15));
+        assert_eq!(c.notifier_batch, SignedDuration::from_secs(5));
+    }
+
+    #[test]
+    fn unknown_keys_are_refused_at_the_top_and_in_leases() {
+        let top = format!("{FULL}\nbackup_dir = \"/x\"\n");
+        let err = parse(&top).unwrap_err();
+        assert!(matches!(&err, ConfigError::Parse { .. }), "{err:?}");
+        assert!(
+            std::error::Error::source(&err)
+                .unwrap()
+                .to_string()
+                .contains("backup_dir")
+        );
+
+        let nested = FULL.replace(
+            "lease = \"PT20M\"",
+            "lease = \"PT20M\"\nlease_time = \"PT1M\"",
+        );
+        let err = parse(&nested).unwrap_err();
+        assert!(
+            std::error::Error::source(&err)
+                .unwrap()
+                .to_string()
+                .contains("lease_time")
+        );
+    }
+
+    #[test]
+    fn each_required_key_is_required() {
+        for key in ["bind", "allowed_peers", "database_url", "database_user"] {
+            let text = FULL
+                .lines()
+                .filter(|line| !line.starts_with(key))
+                .collect::<Vec<_>>()
+                .join(
+                    "
+",
+                );
+            let err = parse(&text).unwrap_err();
+            assert!(matches!(err, ConfigError::Parse { .. }), "{key}: {err:?}");
+            let why = std::error::Error::source(&err).unwrap().to_string();
+            assert!(why.contains(key), "{key}: {why}");
+        }
+    }
+
+    #[test]
+    fn a_duration_the_server_cant_run_with_is_refused() {
+        for (key, line, want) in [
+            (
+                "leases.lease",
+                "lease = \"PT0S\"",
+                DurationRule::LeaseBounds,
+            ),
+            (
+                "leases.lease",
+                "lease = \"-PT20M\"",
+                DurationRule::LeaseBounds,
+            ),
+            (
+                "leases.lease",
+                "lease = \"PT25H\"",
+                DurationRule::LeaseBounds,
+            ),
+            (
+                "leases.renew_every",
+                "renew_every = \"PT0S\"",
+                DurationRule::NotPositive,
+            ),
+            (
+                "leases.reaper_interval",
+                "reaper_interval = \"PT0S\"",
+                DurationRule::NotPositive,
+            ),
+            (
+                "leases.reaper_interval",
+                "reaper_interval = \"-PT30S\"",
+                DurationRule::NotPositive,
+            ),
+        ] {
+            let text = FULL.replace("lease = \"PT20M\"", line);
+            let err = parse(&text).unwrap_err();
+            let ConfigError::Duration { key: got, rule, .. } = &err else {
+                panic!("{line}: {err:?}");
+            };
+            assert_eq!((*got, *rule), (key, want), "{line}");
+            assert!(err.to_string().starts_with(&format!("{key} is ")), "{err}");
+        }
+        for batch in ["PT0S", "-PT5S"] {
+            let text = FULL.replace("\"PT10S\"", &format!("\"{batch}\""));
+            assert!(
+                matches!(
+                    parse(&text),
+                    Err(ConfigError::Duration {
+                        key: "notifier_batch",
+                        ..
+                    })
+                ),
+                "{batch}"
+            );
+        }
+        // The bounds themselves are allowed.
+        for line in [
+            "lease = \"PT1S\"\nrenew_every = \"PT0.5S\"",
+            "lease = \"PT24H\"",
+        ] {
+            parse(&FULL.replace("lease = \"PT20M\"", line)).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_renewal_interval_must_be_shorter_than_the_lease() {
+        for line in [
+            // As long as the lease.
+            "lease = \"PT20M\"\nrenew_every = \"PT20M\"",
+            // Longer.
+            "lease = \"PT20M\"\nrenew_every = \"PT21M\"",
+            // A short lease with the default renewal, 5 minutes.
+            "lease = \"PT4M\"",
+        ] {
+            let err = parse(&FULL.replace("lease = \"PT20M\"", line)).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ConfigError::Duration {
+                        key: "leases.renew_every",
+                        rule: DurationRule::NotShorterThanLease,
+                        ..
+                    }
+                ),
+                "{line}: {err:?}"
+            );
+        }
+        let just = FULL.replace(
+            "lease = \"PT20M\"",
+            "lease = \"PT20M\"\nrenew_every = \"PT19M59S\"",
+        );
+        assert_eq!(
+            parse(&just).unwrap().leases.renew_every,
+            SignedDuration::from_secs(19 * 60 + 59)
+        );
+    }
+
+    #[test]
+    fn the_machine_token_file_defaults_to_the_state_directory() {
+        let text = FULL
+            .lines()
+            .filter(|line| !line.starts_with("machine_tokens"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            parse(&text).unwrap().machine_tokens,
+            Path::new("/home/me/.local/state/musterd/machine-tokens.toml")
+        );
+        // With no home to expand it with, the default can't be used.
+        assert!(matches!(
+            Config::parse(&text, Path::new("musterd.toml"), None),
+            Err(ConfigError::NoHome(_))
+        ));
+    }
+
+    #[test]
+    fn no_allowed_peer_is_refused() {
+        let text = FULL.replace(r#"["alans-macbook-pro", "acruzdebian"]"#, "[]");
+        assert!(matches!(parse(&text), Err(ConfigError::NoAllowedPeers)));
+    }
+
+    #[test]
+    fn only_an_ipv4_socket_address_is_a_bind() {
+        for bind in [
+            "[fd7a::1]:7070",
+            "\"100.99.23.103\"",
+            "7070",
+            "\"acruzdebian:7070\"",
+        ] {
+            let text = FULL.replace("\"100.99.23.103:7070\"", bind);
+            let err = parse(&text).unwrap_err();
+            assert!(matches!(err, ConfigError::Parse { .. }), "{bind}: {err:?}");
+        }
+        let v6 = FULL.replace("\"100.99.23.103:7070\"", "\"[fd7a::1]:7070\"");
+        assert!(matches!(parse(&v6), Err(ConfigError::Parse { .. })));
+    }
+
+    #[test]
+    fn a_bind_outside_the_tailnet_is_refused_when_the_file_is_read() {
+        for bad in ["0.0.0.0:7070", "192.168.1.20:7070", "1.2.3.4:7070"] {
+            let text = FULL.replace("100.99.23.103:7070", bad);
+            let err = parse(&text).unwrap_err();
+            let ConfigError::BindAddress(BindAddressError(ip)) = err else {
+                panic!("{bad}: {err:?}");
+            };
+            assert_eq!(
+                ip,
+                bad.split(':').next().unwrap().parse::<Ipv4Addr>().unwrap()
+            );
+        }
+        let local = FULL.replace("100.99.23.103:7070", "127.0.0.1:0");
+        assert_eq!(parse(&local).unwrap().bind.port(), 0);
+    }
+
+    fn in_range(ip: Ipv4Addr) -> bool {
+        // 100.64.0.0/10 by its mask, an independent statement of the same rule.
+        u32::from(ip) & 0xFFC0_0000 == u32::from(Ipv4Addr::new(100, 64, 0, 0))
+    }
+
+    #[test]
+    fn the_address_check_at_the_range_edges() {
+        for (ip, ok) in [
+            ("100.64.0.0", true),
+            ("100.99.23.103", true),
+            ("100.127.255.255", true),
+            ("100.63.255.255", false),
+            ("100.128.0.0", false),
+            ("101.64.0.0", false),
+            ("99.64.0.0", false),
+            ("127.0.0.1", true),
+            ("127.0.0.2", false),
+            ("0.0.0.0", false),
+            ("255.255.255.255", false),
+            ("10.0.0.1", false),
+            ("192.168.1.1", false),
+        ] {
+            let ip: Ipv4Addr = ip.parse().unwrap();
+            assert_eq!(check_bind_address(ip).is_ok(), ok, "{ip}");
+            if !ok {
+                assert_eq!(check_bind_address(ip), Err(BindAddressError(ip)));
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 2048,
+            rng_algorithm: RngAlgorithm::ChaCha,
+            rng_seed: RngSeed::Fixed(0x00D1),
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
+        /// For every IPv4 address: accepted exactly when it is in 100.64.0.0/10 or 127.0.0.1.
+        #[test]
+        fn the_address_check_accepts_exactly_the_tailnet_range_and_loopback(bits in any::<u32>()) {
+            let ip = Ipv4Addr::from(bits);
+            prop_assert_eq!(
+                check_bind_address(ip).is_ok(),
+                in_range(ip) || ip == Ipv4Addr::LOCALHOST
+            );
+        }
+
+        /// The range itself, which random 32-bit values rarely hit.
+        #[test]
+        fn every_address_in_the_tailnet_range_is_accepted(low in 0u32..(1 << 22)) {
+            let ip = Ipv4Addr::from(u32::from(Ipv4Addr::new(100, 64, 0, 0)) | low);
+            prop_assert!(in_range(ip));
+            prop_assert!(check_bind_address(ip).is_ok());
+        }
+    }
+
+    #[test]
+    fn a_leading_tilde_is_the_home_directory_and_only_a_leading_one() {
+        let home = Some(Path::new("/home/me"));
+        assert_eq!(
+            expand_home(Path::new("~/.config/muster/musterd.toml"), home).unwrap(),
+            Path::new("/home/me/.config/muster/musterd.toml")
+        );
+        assert_eq!(
+            expand_home(Path::new("/etc/~/x"), home).unwrap(),
+            Path::new("/etc/~/x")
+        );
+        // `~user` isn't expanded.
+        assert_eq!(
+            expand_home(Path::new("~other/x"), home).unwrap(),
+            Path::new("~other/x")
+        );
+        assert!(matches!(
+            expand_home(Path::new("~/x"), None),
+            Err(ConfigError::NoHome(_))
+        ));
+        // The configuration's own path is expanded with the same rule.
+        let text = FULL.replace(
+            "/home/acruzgon/.local/state/musterd/machine-tokens.toml",
+            "~/.local/state/musterd/machine-tokens.toml",
+        );
+        assert_eq!(
+            parse(&text).unwrap().machine_tokens,
+            Path::new("/home/me/.local/state/musterd/machine-tokens.toml")
+        );
+    }
+
+    #[test]
+    fn a_file_is_read_from_disk_and_a_missing_one_names_its_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("musterd.toml");
+        std::fs::write(&path, FULL).unwrap();
+        assert_eq!(Config::load(&path).unwrap(), parse(FULL).unwrap());
+
+        let missing = dir.path().join("absent.toml");
+        let err = Config::load(&missing).unwrap_err();
+        assert!(
+            matches!(&err, ConfigError::Read { path, .. } if *path == missing),
+            "{err:?}"
+        );
+    }
+}

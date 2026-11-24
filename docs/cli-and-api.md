@@ -52,7 +52,7 @@ Administration runs on the PC as `musterd admin`, since `musterd` already links 
 | --- | --- | --- |
 | `musterd admin migrate` | Takes an export, then applies the missing schema migrations in order | direct, as `muster_admin` |
 | `musterd admin verify --manifest M` | Counts match the manifest; every field has its type and enum value, and every required or defaulted field is set, which an import doesn't check; every edge points at a task; no task is in progress without a claim ([Backup](backup-and-recovery.md#restore)) | direct, as `muster_admin` |
-| `musterd admin expire-all [--direct]` | Expires every claim | socket; `--direct` while `musterd` is stopped, as `muster_admin` |
+| `musterd admin expire-all [--direct]` | Ends every claim, live leases included, as expired, in one transaction (`muster_core::decide_expire_all`), so a worker still alive revives its claim by renewing ([Concurrency](concurrency.md#leases)) | socket; `--direct` while `musterd` is stopped, as `muster_admin` |
 | `musterd admin restore-test FILE --manifest M` | Imports a plaintext export into an in-memory SurrealDB and runs `verify` | in-memory SurrealDB |
 | `musterd admin define-users` | Defines the `musterd`, `muster_admin` and `muster_backup` users from their password files: at setup and after every restore | direct, as root |
 | `musterd admin token rotate MACHINE` | Issues a new machine token and writes its hash to `~/.local/state/musterd/machine-tokens.toml` (the unit's state directory; `~/.config/muster` is read-only to `musterd`); the old one stops working at once | socket |
