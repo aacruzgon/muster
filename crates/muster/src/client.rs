@@ -566,8 +566,9 @@ mod tests {
     use core::cell::RefCell;
     use core::fmt::Write as _;
     use std::collections::BTreeMap;
-    use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+    use std::io::{BufRead, BufReader, Write as _};
     use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     const TOKEN: &str = "machine-token-secret";
@@ -607,20 +608,26 @@ mod tests {
         }
     }
 
-    /// A server that does `script`, one act per connection, and records every request.
+    /// A server that does `script`, one act per connection, and records every request
+    /// that arrived whole. A connection closed part-way through its request, as a client
+    /// closes it when its deadline lands mid-send, is counted apart and recorded as
+    /// nothing: it was no request, and has no headers to assert on.
     struct TestServer {
+        addr: std::net::SocketAddr,
         url: ServerUrl,
         seen: Arc<Mutex<Vec<Seen>>>,
+        partial: Arc<AtomicUsize>,
     }
 
     impl TestServer {
         fn start(script: Vec<Act>) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let url = format!("http://{}", listener.local_addr().unwrap())
-                .parse()
-                .unwrap();
+            let addr = listener.local_addr().unwrap();
+            let url = format!("http://{addr}").parse().unwrap();
             let seen = Arc::new(Mutex::new(Vec::new()));
+            let partial = Arc::new(AtomicUsize::new(0));
             let log = Arc::clone(&seen);
+            let cut = Arc::clone(&partial);
             // One thread per connection, so a stalled one doesn't hold up the next. The
             // acts go to connections in the order they arrive; past the script, a
             // connection hangs up.
@@ -630,30 +637,54 @@ mod tests {
                         return;
                     };
                     let log = Arc::clone(&log);
+                    let cut = Arc::clone(&cut);
                     std::thread::spawn(move || {
-                        let _ = serve(stream, &act, &log);
+                        let _ = serve(stream, &act, &log, &cut);
                     });
                 }
             });
-            Self { url, seen }
+            Self {
+                addr,
+                url,
+                seen,
+                partial,
+            }
         }
 
+        /// The requests that arrived whole, in the order they did.
         fn seen(&self) -> Vec<Seen> {
             self.seen.lock().unwrap().clone()
         }
+
+        /// How many connections closed part-way through a request.
+        fn partial(&self) -> usize {
+            self.partial.load(Ordering::SeqCst)
+        }
     }
 
-    fn serve(stream: TcpStream, act: &Act, log: &Mutex<Vec<Seen>>) -> std::io::Result<()> {
-        let mut reader = BufReader::new(stream.try_clone()?);
+    /// One line of a request into `line`, which must end in `\n`: a line cut off by the
+    /// end of the connection is no line.
+    fn read_line(reader: &mut impl BufRead, line: &mut String) -> std::io::Result<()> {
+        line.clear();
+        reader.read_line(line)?;
+        if line.ends_with('\n') {
+            Ok(())
+        } else {
+            Err(std::io::ErrorKind::UnexpectedEof.into())
+        }
+    }
+
+    /// One request, read whole: the request line, every header up to the blank line, and
+    /// the body `content-length` gives.
+    fn read_request(reader: &mut impl BufRead) -> std::io::Result<Seen> {
         let mut line = String::new();
-        reader.read_line(&mut line)?;
+        read_line(reader, &mut line)?;
         let mut parts = line.split_whitespace();
         let method = parts.next().unwrap_or_default().to_owned();
         let target = parts.next().unwrap_or_default().to_owned();
         let mut headers = BTreeMap::new();
         loop {
-            line.clear();
-            reader.read_line(&mut line)?;
+            read_line(reader, &mut line)?;
             let l = line.trim_end();
             if l.is_empty() {
                 break;
@@ -668,12 +699,28 @@ mod tests {
             .unwrap_or(0);
         let mut body = vec![0; len];
         reader.read_exact(&mut body)?;
-        log.lock().unwrap().push(Seen {
+        Ok(Seen {
             method,
             target,
             headers,
             body,
-        });
+        })
+    }
+
+    fn serve(
+        stream: TcpStream,
+        act: &Act,
+        log: &Mutex<Vec<Seen>>,
+        partial: &AtomicUsize,
+    ) -> std::io::Result<()> {
+        let mut reader = BufReader::new(stream.try_clone()?);
+        match read_request(&mut reader) {
+            Ok(seen) => log.lock().unwrap().push(seen),
+            Err(e) => {
+                partial.fetch_add(1, Ordering::SeqCst);
+                return Err(e);
+            }
+        }
         let mut out = stream;
         match act {
             Act::Hang => Ok(()),
@@ -891,6 +938,41 @@ mod tests {
             seen[0].headers["idempotency-key"],
             seen[1].headers["idempotency-key"]
         );
+    }
+
+    #[test]
+    fn the_test_server_records_only_requests_that_arrived_whole() {
+        // A client that gives up part-way through a request, as one does at its deadline,
+        // closes the connection after a part of it: nothing, the request line and some
+        // headers, or the headers and part of the body.
+        let server = TestServer::start(vec![Act::Hang, Act::Hang, Act::Hang, ok("{}")]);
+        for part in [
+            "",
+            "POST /v1/tasks HTTP/1.1\r\nhost: x\r\n",
+            "POST /v1/tasks HTTP/1.1\r\ncontent-length: 10\r\nidempotency-key: k\r\n\r\n{}",
+        ] {
+            let mut stream = TcpStream::connect(server.addr).unwrap();
+            stream.write_all(part.as_bytes()).unwrap();
+            drop(stream);
+        }
+        // Each is counted once its connection ends.
+        let start = Instant::now();
+        while server.partial() < 3 && start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(server.partial(), 3);
+        let _: serde_json::Value = client(&server)
+            .write(Method::Post, "/tasks", &serde_json::json!({}))
+            .unwrap();
+        // Only the client's own request is recorded, whole.
+        let seen = server.seen();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert_eq!(
+            (seen[0].method.as_str(), seen[0].target.as_str()),
+            ("POST", "/v1/tasks")
+        );
+        assert!(seen[0].headers.contains_key("idempotency-key"));
+        assert_eq!(seen[0].body, b"{}");
     }
 
     #[test]
