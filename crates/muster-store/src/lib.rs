@@ -280,9 +280,10 @@ pub struct ChangeSet {
     pub entries: Vec<HistoryEntry>,
 }
 
-/// One task with everything `muster show` prints, read in one snapshot ([`Store::show`]).
+/// One task with everything `muster show` prints, read in one snapshot ([`Store::show`]);
+/// `musterd` answers it as `muster_api::TaskDetail`.
 #[derive(Debug, Clone, PartialEq)]
-pub struct TaskDetail {
+pub struct TaskSnapshot {
     /// The task.
     pub task: Task,
     /// Its edges, both directions, one hop out, in the order [`Store::links`] gives.
@@ -674,7 +675,7 @@ pub trait Store: Send + Sync {
     /// [`Store::links`] at depth 1, [`Store::notes`] and [`Store::events`] as one read. A
     /// task that doesn't exist is [`Missing::Task`]; a bad record is reported as by
     /// [`Store::task`].
-    fn show(&self, id: &TaskId) -> impl Future<Output = StoreResult<TaskDetail>> + Send;
+    fn show(&self, id: &TaskId) -> impl Future<Output = StoreResult<TaskSnapshot>> + Send;
 
     /// Creates a task, numbering it from its project. Its `blocks` and `parent` edges
     /// follow the rules of [`Store::link`].

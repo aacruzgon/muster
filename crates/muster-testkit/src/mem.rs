@@ -67,8 +67,8 @@ use muster_core::{
 use muster_store::{
     AgentReport, BlockRequest, ChangeSet, ClaimGranted, ClaimRequest, ClaimTarget, CloseRequest,
     DatabaseStatus, EditGuard, ExpiredLease, Missing, NewNote, NewTask, ReadyQuery, Renewed,
-    Respond, SchemaVersion, SearchHit, Store, StoreError, StoreResult, StoredResponse, TaskDetail,
-    TaskFilter, TaskPatch, WriteContext, Written,
+    Respond, SchemaVersion, SearchHit, Store, StoreError, StoreResult, StoredResponse, TaskFilter,
+    TaskPatch, TaskSnapshot, WriteContext, Written,
 };
 use serde_json::{Map, Value, json};
 
@@ -1328,10 +1328,10 @@ impl Store for MemStore {
         Ok(st.events_of(id))
     }
 
-    async fn show(&self, id: &TaskId) -> StoreResult<TaskDetail> {
+    async fn show(&self, id: &TaskId) -> StoreResult<TaskSnapshot> {
         // One lock: the four parts are one snapshot.
         let st = self.lock();
-        Ok(TaskDetail {
+        Ok(TaskSnapshot {
             task: st.read_task(id)?.clone(),
             links: st.links_around(id, NonZeroU32::MIN),
             notes: st.notes_of(id),

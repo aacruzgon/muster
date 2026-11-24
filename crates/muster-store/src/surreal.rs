@@ -52,7 +52,7 @@ use tokio::time::{Instant, timeout, timeout_at};
 use crate::{
     AgentReport, BlockRequest, ChangeSet, ClaimGranted, ClaimRequest, CloseRequest, DatabaseStatus,
     EditGuard, ExpiredLease, NewNote, NewTask, PendingTask, ReadyQuery, Renewed, Respond,
-    SearchHit, Store, StoreError, StoreResult, TaskDetail, TaskFilter, TaskPatch, WriteContext,
+    SearchHit, Store, StoreError, StoreResult, TaskFilter, TaskPatch, TaskSnapshot, WriteContext,
     Written, claim, feed, lifecycle, meta, not_implemented, read, request, write,
 };
 
@@ -1340,7 +1340,7 @@ impl Store for SurrealStore {
         read::events(self, id).await
     }
 
-    async fn show(&self, id: &TaskId) -> StoreResult<TaskDetail> {
+    async fn show(&self, id: &TaskId) -> StoreResult<TaskSnapshot> {
         read::show(self, id).await
     }
 

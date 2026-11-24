@@ -37,8 +37,8 @@ use surrealdb::types::{Array, RecordId, SurrealValue, Value};
 
 use crate::surreal::{Fail, Param, Stmt, SurrealStore, Tx, to_datetime};
 use crate::{
-    DatabaseStatus, Missing, ReadyQuery, SchemaVersion, StoreError, StoreResult, TaskDetail,
-    TaskFilter,
+    DatabaseStatus, Missing, ReadyQuery, SchemaVersion, StoreError, StoreResult, TaskFilter,
+    TaskSnapshot,
 };
 
 const ID: Param = Param::new("id");
@@ -595,7 +595,7 @@ async fn events_in(tx: &Tx, id: &TaskId) -> Result<Vec<HistoryEntry>, Fail> {
 /// [`crate::Store::show`]: the task, its edges one hop out, its notes and its events, in one
 /// read-only transaction, so they are one snapshot: a write between them can't make the
 /// notes or events disagree with the task's `rev`.
-pub(crate) async fn show(store: &SurrealStore, id: &TaskId) -> StoreResult<TaskDetail> {
+pub(crate) async fn show(store: &SurrealStore, id: &TaskId) -> StoreResult<TaskSnapshot> {
     store
         .read(|tx| async move {
             let result = async {
@@ -605,7 +605,7 @@ pub(crate) async fn show(store: &SurrealStore, id: &TaskId) -> StoreResult<TaskD
                     .next()
                     .ok_or_else(|| not_found(Missing::Task(id.clone())))?;
                 let task = stored_task(row)?;
-                Ok(TaskDetail {
+                Ok(TaskSnapshot {
                     task,
                     links: links_in(&tx, id, NonZeroU32::MIN).await?,
                     notes: notes_in(&tx, id).await?,
