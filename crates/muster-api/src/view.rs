@@ -8,8 +8,8 @@ use jiff::Timestamp;
 use muster_core::{
     Actor, AgentId, BlockedOn, ClaimEnd, ClaimEpoch, EventId, EventVerb, HistoryEntry, Link,
     LinkKind, Machine, Note, NoteKind, NoticeKind, Outcome, Priority, Project, ProjectKey,
-    RepoMatch, Revision, Status, Subscription, SystemActor, Task, TaskId, TaskKind, TaskNumber,
-    Title,
+    ProjectName, RepoMatch, Revision, Status, Subscription, SystemActor, Task, TaskId, TaskKind,
+    TaskNumber, Title,
 };
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -362,8 +362,9 @@ pub struct ProjectView {
     /// The key and task-id prefix, which are the same.
     #[schema(schema_with = schema::project_key)]
     pub key: ProjectKey,
-    /// A readable name.
-    pub name: String,
+    /// A readable name, 1 to 100 characters, with no control characters.
+    #[schema(schema_with = schema::project_name)]
+    pub name: ProjectName,
     /// The repositories that map to it.
     pub repos: Vec<RepoView>,
     /// The number the next task will get.

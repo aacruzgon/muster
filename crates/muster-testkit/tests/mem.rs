@@ -10,16 +10,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use jiff::{SignedDuration, Timestamp};
 use muster_core::{
     Actor, AgentId, AgentKind, BlockedOn, ClaimEpoch, ClaimMode, ClaimToken, Credential, EventVerb,
-    LeaseLost, Link, LinkKind, NotReady, NoteKind, NoticeKind, Outcome, Priority, ProjectKey,
-    RenewMode, Repeat, RepoMatch, RuleViolation, SearchField, SearchText, Status, Subscription,
-    SystemActor, Task, TaskId, TaskKind, Title, Versionstamp,
+    Lease, LeaseLost, Link, LinkKind, NotReady, NoteKind, NoticeKind, Outcome, Priority,
+    ProjectKey, ProjectName, RenewMode, Repeat, RepoMatch, RuleViolation, SearchField, SearchText,
+    Status, Subscription, SystemActor, Task, TaskId, TaskKind, Title, Versionstamp,
 };
 use muster_store::{
     AgentReport, BlockRequest, ClaimGranted, ClaimRequest, ClaimTarget, CloseRequest, EditGuard,
-    Missing, NewTask, ReadyQuery, RequestHash, Store, StoreError, StoreResult, StoredResponse,
-    TaskFilter, TaskPatch, WriteContext, Written,
+    Missing, NewNote, NewTask, ReadyQuery, RequestHash, Store, StoreError, StoreResult,
+    StoredResponse, TaskFilter, TaskPatch, WriteContext, Written,
 };
 use muster_testkit::mem::{MemClock, MemStore};
+use serde_json::json;
 
 fn t0() -> Timestamp {
     "2026-11-24T00:00:00Z".parse().unwrap()
@@ -39,6 +40,14 @@ fn key(s: &str) -> ProjectKey {
 
 fn secs(n: i64) -> SignedDuration {
     SignedDuration::from_secs(n)
+}
+
+fn lease(n: i64) -> Lease {
+    Lease::new(secs(n)).unwrap()
+}
+
+fn name(s: &str) -> ProjectName {
+    s.parse().unwrap()
 }
 
 fn one() -> NonZeroU32 {
@@ -111,7 +120,7 @@ impl Fx {
         let ctx = fx.ctx("mac:setup");
         let w = fx
             .store
-            .create_project(&ctx, key("pj"), "Project".into(), &rsp)
+            .create_project(&ctx, key("pj"), name("Project"), &rsp)
             .await
             .unwrap();
         let _ = fresh(w);
@@ -156,10 +165,10 @@ impl Fx {
         }
     }
 
-    async fn claim(&self, who: &str, task: &str, lease: i64) -> StoreResult<ClaimGranted> {
+    async fn claim(&self, who: &str, task: &str, n: i64) -> StoreResult<ClaimGranted> {
         let request = ClaimRequest {
             target: ClaimTarget::Task(id(task)),
-            lease: secs(lease),
+            lease: lease(n),
         };
         Ok(fresh(
             self.store.claim(&self.ctx(who), request, &rsp).await?,
@@ -169,7 +178,7 @@ impl Fx {
     async fn claim_next(&self, who: &str, q: ReadyQuery) -> StoreResult<ClaimGranted> {
         let request = ClaimRequest {
             target: ClaimTarget::NextReady(q),
-            lease: secs(900),
+            lease: lease(900),
         };
         Ok(fresh(
             self.store.claim(&self.ctx(who), request, &rsp).await?,
@@ -181,11 +190,11 @@ impl Fx {
         who: &str,
         task: &str,
         token: &ClaimToken,
-        lease: i64,
+        n: i64,
     ) -> StoreResult<muster_store::Renewed> {
         let w = self
             .store
-            .renew(&self.ctx(who), &id(task), token, secs(lease), &rsp)
+            .renew(&self.ctx(who), &id(task), token, lease(n), &rsp)
             .await?;
         Ok(fresh(w))
     }
@@ -203,7 +212,10 @@ impl Fx {
                 &self.ctx(who),
                 &id(task),
                 token,
-                note.map(str::to_owned),
+                note.map(|body| NewNote {
+                    kind: NoteKind::Progress,
+                    body: body.to_owned(),
+                }),
                 &rsp,
             )
             .await?;
@@ -295,7 +307,7 @@ async fn tasks_are_numbered_per_project_from_one_and_start_at_revision_one() {
     let ctx = fx.ctx("mac:a");
     let _ = fresh(
         fx.store
-            .create_project(&ctx, key("other"), "Other".into(), &rsp)
+            .create_project(&ctx, key("other"), name("Other"), &rsp)
             .await
             .unwrap(),
     );
@@ -454,6 +466,57 @@ async fn edit_respects_another_agents_claim_unless_forced() {
     assert_eq!(forced.status(), Status::InProgress);
 }
 
+#[tokio::test]
+async fn a_claim_whose_lease_ran_out_but_the_reaper_hasnt_ended_still_refuses_others_edits() {
+    let fx = Fx::new().await;
+    fx.tasks(&["t"]).await;
+    let _ = fx.claim("mac:holder", "pj-1", 60).await.unwrap();
+    fx.advance(120);
+    let lapsed = fx.get("pj-1").await;
+    assert!(
+        lapsed.claim().unwrap().is_expired(fx.now()),
+        "the lease ran out"
+    );
+    let patch = TaskPatch {
+        body: Some("changed".into()),
+        ..TaskPatch::default()
+    };
+    let err = fx
+        .store
+        .edit_task(
+            &fx.ctx("mac:other"),
+            &id("pj-1"),
+            patch.clone(),
+            EditGuard::RespectClaim,
+            &rsp,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, StoreError::AlreadyClaimed { holder } if *holder == agent("mac:holder")),
+        "{err}"
+    );
+    assert_eq!(
+        fx.get("pj-1").await,
+        lapsed,
+        "a refused edit writes nothing"
+    );
+    // Once the reaper ends the claim, nobody holds the task, and the edit goes through.
+    fx.store.expire_leases(fx.now()).await.unwrap();
+    let w = fx
+        .store
+        .edit_task(
+            &fx.ctx("mac:other"),
+            &id("pj-1"),
+            patch,
+            EditGuard::RespectClaim,
+            &rsp,
+        )
+        .await
+        .unwrap();
+    assert_eq!(fresh(w).body, "changed");
+}
+
 // ---------------------------------------------------------------------------------
 // Idempotency
 // ---------------------------------------------------------------------------------
@@ -586,7 +649,7 @@ async fn a_replayed_claim_returns_the_response_with_the_token_and_does_not_claim
     fx.tasks(&["t"]).await;
     let request = || ClaimRequest {
         target: ClaimTarget::Task(id("pj-1")),
-        lease: secs(900),
+        lease: lease(900),
     };
     let ctx = fx.ctx_with("mac:a", "claim-1", "POST claim");
     let granted = fresh(
@@ -654,22 +717,36 @@ async fn link_bumps_both_ends_and_the_graph_counter_and_unlink_does_too() {
     assert_eq!(fx.get("pj-1").await.rev.get(), 2);
     assert_eq!(fx.get("pj-2").await.rev.get(), 2);
     assert_eq!(fx.get("pj-3").await.rev.get(), 1);
-    // One `linked` event, about the edge's `from` end.
-    assert_eq!(
-        fx.verbs("pj-1").await,
-        [EventVerb::Created, EventVerb::Linked]
-    );
-    assert_eq!(fx.verbs("pj-2").await, [EventVerb::Created]);
+    // One `linked` event about each end, at that end's new revision, and the
+    // untouched task has none.
+    for end in ["pj-1", "pj-2"] {
+        assert_eq!(fx.verbs(end).await, [EventVerb::Created, EventVerb::Linked]);
+        let linked = &fx.store.events(&id(end)).await.unwrap()[1];
+        assert_eq!(
+            linked.after,
+            Some(json!({"kind": "blocks", "from": "pj-1", "to": "pj-2"}))
+        );
+        assert_eq!(linked.task.as_ref().unwrap().position.task_rev.get(), 2);
+    }
+    assert_eq!(fx.verbs("pj-3").await, [EventVerb::Created]);
     fx.unlink("mac:a", LinkKind::Blocks, "pj-1", "pj-2")
         .await
         .unwrap();
     assert_eq!(fx.store.graph_counter(), 2);
     assert_eq!(fx.get("pj-1").await.rev.get(), 3);
     assert_eq!(fx.get("pj-2").await.rev.get(), 3);
-    assert_eq!(
-        fx.verbs("pj-1").await,
-        [EventVerb::Created, EventVerb::Linked, EventVerb::Unlinked]
-    );
+    for end in ["pj-1", "pj-2"] {
+        assert_eq!(
+            fx.verbs(end).await,
+            [EventVerb::Created, EventVerb::Linked, EventVerb::Unlinked]
+        );
+        let unlinked = &fx.store.events(&id(end)).await.unwrap()[2];
+        assert_eq!(
+            unlinked.before,
+            Some(json!({"kind": "blocks", "from": "pj-1", "to": "pj-2"}))
+        );
+        assert_eq!(unlinked.after, None);
+    }
     assert_eq!(fx.store.links(&id("pj-1"), many()).await.unwrap().len(), 0);
 }
 
@@ -977,6 +1054,17 @@ async fn a_lease_ends_at_lease_until_and_the_next_claim_takes_over_an_expired_on
         })
         .collect();
     assert_eq!(places, [(1, 0), (2, 0), (3, 0), (3, 1)]);
+    // The `expired` event is the claimer's, whose request ended the old claim, and
+    // shows the task going straight from the old holder to the new one.
+    let expired = &events[2];
+    assert_eq!(expired.actor, Actor::Agent(agent("mac:b")));
+    assert_eq!(fx.store.event_machine(&expired.id).unwrap().as_str(), "mac");
+    assert_eq!(expired.before.as_ref().unwrap()["claim"]["agent"], "mac:a");
+    let after = expired.after.as_ref().unwrap();
+    assert_eq!(after["status"], "in_progress");
+    assert_eq!(after["claim"]["agent"], "mac:b");
+    assert_eq!(after["claim"]["epoch"], 2);
+    assert_eq!(events[3].before, Some(json!({"status": "in_progress"})));
     // The first holder's token can no longer revive anything: the epoch moved.
     let err = fx.renew("mac:a", "pj-1", &a.token, 900).await.unwrap_err();
     assert!(
@@ -995,12 +1083,15 @@ async fn claiming_again_as_the_holder_renews_and_returns_the_same_token() {
     assert_eq!(again.token, first.token);
     assert_eq!(again.epoch, first.epoch);
     assert_eq!(again.repeat, Repeat::AlreadyYours);
+    // Nothing was taken over, so the mode is fresh; `repeat` marks the repeat.
+    assert_eq!(again.mode, ClaimMode::Fresh);
     assert_eq!(again.lease_until, fx.now() + secs(600));
     // The same holds for its own expired, unreaped lease, which a takeover would end.
     fx.advance(700);
     let expired = fx.claim("mac:a", "pj-1", 600).await.unwrap();
     assert_eq!(expired.token, first.token);
     assert_eq!(expired.repeat, Repeat::AlreadyYours);
+    assert_eq!(expired.mode, ClaimMode::Fresh);
     let task = fx.get("pj-1").await;
     assert_eq!(task.claim_epoch().get(), 1);
     assert_eq!(
@@ -1050,7 +1141,7 @@ async fn a_claim_with_no_id_honours_the_project_and_labels() {
     let fx = Fx::new().await;
     let _ = fresh(
         fx.store
-            .create_project(&fx.ctx("mac:a"), key("other"), "Other".into(), &rsp)
+            .create_project(&fx.ctx("mac:a"), key("other"), name("Other"), &rsp)
             .await
             .unwrap(),
     );
@@ -1136,6 +1227,9 @@ async fn an_expired_claim_the_reaper_ended_is_revived_by_its_holder() {
         (g.token.clone(), g.epoch)
     );
     assert_eq!(claim.lease_until, fx.now() + secs(600));
+    // `claimed_at` is when the claim was taken or last revived: the revive's `now`.
+    assert_eq!(claim.claimed_at, fx.now());
+    assert_ne!(claim.claimed_at, t0());
     assert!(
         task.last_claim().is_none(),
         "the record is the live claim again"
@@ -1182,7 +1276,7 @@ async fn a_released_token_is_dead_though_nobody_claimed_since() {
     );
     assert!(matches!(
         fx.store
-            .renew(&fx.ctx("mac:a"), &id("pj-9"), &g.token, secs(5), &rsp)
+            .renew(&fx.ctx("mac:a"), &id("pj-9"), &g.token, lease(5), &rsp)
             .await,
         Err(StoreError::NotFound(_))
     ));
@@ -1233,6 +1327,7 @@ async fn release_gives_the_task_back_marks_the_claim_released_and_keeps_a_note()
     let notes = fx.store.notes(&id("pj-1")).await.unwrap();
     assert_eq!(notes.len(), 1);
     assert_eq!(notes[0].body, "ran out of time");
+    assert_eq!(notes[0].kind, NoteKind::Progress);
     assert_eq!(notes[0].author, agent("mac:a"));
     // The release and its note are one commit: one revision, places 0 and 1.
     let events = fx.store.events(&id("pj-1")).await.unwrap();
@@ -1254,6 +1349,36 @@ async fn release_gives_the_task_back_marks_the_claim_released_and_keeps_a_note()
         fx.release("mac:a", "pj-1", &g.token, None).await,
         Err(StoreError::LeaseLost(LeaseLost::HeldByAnother))
     ));
+}
+
+#[tokio::test]
+async fn release_leaves_its_note_with_the_kind_the_request_names() {
+    // `rex-agent close` releases "with the last report as a note"
+    // (docs/rex-agent-integration.md), so a release can leave a `report` note.
+    let fx = Fx::new().await;
+    fx.tasks(&["t"]).await;
+    let g = fx.claim("mac:a", "pj-1", 600).await.unwrap();
+    let note = NewNote {
+        kind: NoteKind::Report,
+        body: "the last report".into(),
+    };
+    let w = fx
+        .store
+        .release(&fx.ctx("mac:a"), &id("pj-1"), &g.token, Some(note), &rsp)
+        .await
+        .unwrap();
+    assert_eq!(fresh(w).status(), Status::Open);
+    let notes = fx.store.notes(&id("pj-1")).await.unwrap();
+    assert_eq!(
+        notes
+            .iter()
+            .map(|n| (n.kind, n.body.as_str()))
+            .collect::<Vec<_>>(),
+        [(NoteKind::Report, "the last report")]
+    );
+    let added = fx.store.events(&id("pj-1")).await.unwrap().pop().unwrap();
+    assert_eq!(added.verb, EventVerb::NoteAdded);
+    assert_eq!(added.after.unwrap()["kind"], "report");
 }
 
 #[tokio::test]
@@ -1441,6 +1566,39 @@ async fn a_holder_whose_lease_the_reaper_ended_can_still_close_the_task() {
         closed.last_claim().unwrap().ended,
         muster_core::ClaimEnd::Released
     );
+    // The revived claim ends in the same commit and its lease isn't known, so the
+    // `revived` event shows no `lease_until`, and the close starts from it.
+    let events = fx.store.events(&id("pj-1")).await.unwrap();
+    let revived = json!({"status": "in_progress", "claim": {"agent": "mac:a", "epoch": 1}});
+    assert_eq!(events[3].after.as_ref(), Some(&revived));
+    assert_eq!(events[4].before.as_ref(), Some(&revived));
+}
+
+#[tokio::test]
+async fn a_holder_whose_lease_the_reaper_ended_can_still_block_and_its_revive_shows_no_lease() {
+    let fx = Fx::new().await;
+    fx.tasks(&["t"]).await;
+    let g = fx.claim("mac:a", "pj-1", 60).await.unwrap();
+    fx.advance(61);
+    fx.store.expire_leases(fx.now()).await.unwrap();
+    fx.advance(5);
+    let blocked = fx.block("mac:a", "pj-1", token(&g)).await.unwrap();
+    assert_eq!(blocked.status(), Status::Blocked);
+    let events = fx.store.events(&id("pj-1")).await.unwrap();
+    let tail: Vec<_> = events[3..].iter().map(|e| e.verb).collect();
+    assert_eq!(tail, [EventVerb::Revived, EventVerb::Blocked]);
+    let revived = events[3].after.as_ref().unwrap();
+    assert_eq!(revived["claim"]["agent"], "mac:a");
+    assert_eq!(revived["claim"]["epoch"], 1);
+    assert!(
+        revived["claim"].get("lease_until").is_none(),
+        "no made-up lease: {revived}"
+    );
+    assert_eq!(events[4].before.as_ref(), Some(revived));
+    assert_eq!(
+        blocked.last_claim().unwrap().ended,
+        muster_core::ClaimEnd::Released
+    );
 }
 
 #[tokio::test]
@@ -1625,13 +1783,17 @@ async fn reopen_clears_the_outcome_keeps_the_reason_as_a_note_and_bumps_dependan
 }
 
 #[tokio::test]
-async fn defer_hides_a_task_until_its_instant_and_bumps_children() {
+async fn defer_hides_a_task_until_its_instant_and_bumps_children_not_dependants() {
     let fx = Fx::new().await;
-    fx.tasks(&["parent", "child"]).await;
+    fx.tasks(&["parent", "child", "dependant"]).await;
     fx.link("mac:a", LinkKind::ParentOf, "pj-1", "pj-2")
         .await
         .unwrap();
+    fx.link("mac:a", LinkKind::Blocks, "pj-1", "pj-3")
+        .await
+        .unwrap();
     let child_rev = fx.get("pj-2").await.rev.get();
+    let dependant_rev = fx.get("pj-3").await.rev.get();
     let until = t0() + secs(100);
     let deferred = fresh(
         fx.store
@@ -1641,6 +1803,9 @@ async fn defer_hides_a_task_until_its_instant_and_bumps_children() {
     );
     assert_eq!(deferred.defer_until, Some(until));
     assert_eq!(fx.get("pj-2").await.rev.get(), child_rev + 1);
+    // A deferred task is still open, so it blocks its dependants exactly as before:
+    // their readiness doesn't change, and neither does their `rev`.
+    assert_eq!(fx.get("pj-3").await.rev.get(), dependant_rev);
     let ready = |now| {
         let store = &fx.store;
         async move {
@@ -1803,6 +1968,29 @@ async fn the_reapers_events_name_the_reaper_and_the_machine_musterd() {
 }
 
 #[tokio::test]
+async fn the_reaper_returns_what_it_ended_in_task_id_order_and_bumps_each_rev() {
+    let fx = Fx::new().await;
+    let titles: Vec<String> = (1..=11).map(|n| format!("t{n}")).collect();
+    let titles: Vec<&str> = titles.iter().map(String::as_str).collect();
+    fx.tasks(&titles).await;
+    // Claimed from the last to the first, so neither claim order nor text order
+    // (`pj-10` < `pj-9`) is id order.
+    for n in [11, 10, 9, 2, 1] {
+        let _ = fx.claim("mac:a", &format!("pj-{n}"), 60).await.unwrap();
+    }
+    let revs = futures_revs(&fx, &["pj-1", "pj-2", "pj-9", "pj-10", "pj-11"]).await;
+    fx.advance(60);
+    let ended = fx.store.expire_leases(fx.now()).await.unwrap();
+    assert_eq!(
+        ended.iter().map(|e| e.task.to_string()).collect::<Vec<_>>(),
+        ["pj-1", "pj-2", "pj-9", "pj-10", "pj-11"]
+    );
+    assert!(ended.iter().all(|e| e.holder == agent("mac:a")));
+    let after = futures_revs(&fx, &["pj-1", "pj-2", "pj-9", "pj-10", "pj-11"]).await;
+    assert_eq!(after, revs.iter().map(|r| r + 1).collect::<Vec<_>>());
+}
+
+#[tokio::test]
 async fn the_reaper_skips_a_lease_renewed_since_and_ends_each_task_in_its_own_commit() {
     let fx = Fx::new().await;
     fx.tasks(&["a", "b", "c"]).await;
@@ -1962,7 +2150,7 @@ async fn every_commit_gets_a_stamp_above_the_last_even_when_the_clock_stands_sti
     // Writes that touch no task (a project) are not in the feed.
     let _ = fresh(
         fx.store
-            .create_project(&fx.ctx("mac:a"), key("other"), "Other".into(), &rsp)
+            .create_project(&fx.ctx("mac:a"), key("other"), name("Other"), &rsp)
             .await
             .unwrap(),
     );
@@ -1981,7 +2169,7 @@ async fn changes_since_includes_its_start_orders_by_stamp_and_limits_commits() {
     let fx = Fx::new().await;
     fx.tasks(&["a", "b", "c", "d"]).await;
     fx.advance(1);
-    // One commit with three events: create, link and link.
+    // One commit with five events: the create, and each link's event about both ends.
     let mut sub = new_task("with edges");
     sub.blocks = vec![id("pj-1")];
     sub.parent = Some(id("pj-2"));
@@ -1994,7 +2182,13 @@ async fn changes_since_includes_its_start_orders_by_stamp_and_limits_commits() {
     assert_eq!(all.len(), 5);
     assert_eq!(
         all[4].entries.iter().map(|e| e.verb).collect::<Vec<_>>(),
-        [EventVerb::Created, EventVerb::Linked, EventVerb::Linked]
+        [
+            EventVerb::Created,
+            EventVerb::Linked,
+            EventVerb::Linked,
+            EventVerb::Linked,
+            EventVerb::Linked
+        ]
     );
     let from = all[2].versionstamp;
     let rest = fx.store.changes_since(from, many()).await.unwrap();
@@ -2093,11 +2287,69 @@ async fn deferrals_ended_finds_open_tasks_whose_own_or_parents_deferral_ended_in
 // ---------------------------------------------------------------------------------
 
 #[tokio::test]
+async fn every_read_of_an_unknown_project_is_not_found_not_an_empty_list() {
+    let fx = Fx::new().await;
+    fx.tasks(&["relay"]).await;
+    let typo = key("pjj");
+    let missing =
+        |e: StoreError| matches!(&e, StoreError::NotFound(Missing::Project(p)) if *p == typo);
+    let ready = ReadyQuery {
+        project: Some(typo.clone()),
+        ..query()
+    };
+    assert!(missing(fx.store.ready(&ready, fx.now()).await.unwrap_err()));
+    let filter = TaskFilter {
+        project: Some(typo.clone()),
+        ..TaskFilter::default()
+    };
+    assert!(missing(fx.store.tasks(&filter).await.unwrap_err()));
+    let text = SearchText::new("relay").unwrap();
+    assert!(missing(
+        fx.store
+            .search(Some(&typo), &text, many())
+            .await
+            .unwrap_err()
+    ));
+    assert!(missing(fx.store.project(&typo).await.unwrap_err()));
+    let err = fx.claim_next("mac:a", ready.clone()).await.unwrap_err();
+    assert!(missing(err));
+    // A known project with nothing to show is an empty list, and a claim of its next
+    // task finds no ready task.
+    let empty = fx
+        .store
+        .create_project(&fx.ctx("mac:a"), key("empty"), name("Empty"), &rsp)
+        .await
+        .unwrap();
+    let _ = fresh(empty);
+    let ready = ReadyQuery {
+        project: Some(key("empty")),
+        ..query()
+    };
+    assert_eq!(fx.store.ready(&ready, fx.now()).await.unwrap(), []);
+    let filter = TaskFilter {
+        project: Some(key("empty")),
+        ..TaskFilter::default()
+    };
+    assert_eq!(fx.store.tasks(&filter).await.unwrap(), []);
+    assert_eq!(
+        fx.store
+            .search(Some(&key("empty")), &text, many())
+            .await
+            .unwrap(),
+        []
+    );
+    assert!(matches!(
+        fx.claim_next("mac:a", ready).await.unwrap_err(),
+        StoreError::NotFound(Missing::ReadyTask)
+    ));
+}
+
+#[tokio::test]
 async fn tasks_lists_in_id_order_through_the_filters() {
     let fx = Fx::new().await;
     let _ = fresh(
         fx.store
-            .create_project(&fx.ctx("mac:a"), key("aaa"), "A".into(), &rsp)
+            .create_project(&fx.ctx("mac:a"), key("aaa"), name("A"), &rsp)
             .await
             .unwrap(),
     );
@@ -2277,6 +2529,12 @@ async fn search_ranks_title_then_body_then_notes_then_score_then_id() {
     );
     let one_hit = fx.store.search(None, &text, one()).await.unwrap();
     assert_eq!(one_hit.len(), 1);
+    let other = fx
+        .store
+        .create_project(&fx.ctx("mac:a"), key("elsewhere"), name("Elsewhere"), &rsp)
+        .await
+        .unwrap();
+    let _ = fresh(other);
     let none = fx
         .store
         .search(Some(&key("elsewhere")), &text, many())
@@ -2321,7 +2579,7 @@ async fn projects_are_created_once_and_map_repositories() {
     let fx = Fx::new().await;
     let err = fx
         .store
-        .create_project(&fx.ctx("mac:a"), key("pj"), "again".into(), &rsp)
+        .create_project(&fx.ctx("mac:a"), key("pj"), name("again"), &rsp)
         .await
         .unwrap_err();
     assert!(matches!(err, StoreError::ProjectExists(k) if k == key("pj")));

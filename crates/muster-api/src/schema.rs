@@ -7,8 +7,8 @@ use utoipa::openapi::schema::{ArrayBuilder, Object, ObjectBuilder, Type};
 use utoipa::openapi::{KnownFormat, SchemaFormat};
 
 use muster_core::{
-    BlockedOn, ClaimEnd, ClaimMode, EventVerb, LinkKind, NoteKind, NoticeKind, Outcome, RenewMode,
-    Repeat, SearchField, Status, SystemActor, TaskKind,
+    BlockedOn, ClaimEnd, ClaimMode, EventVerb, LinkKind, NoteKind, NoticeKind, Outcome,
+    ProjectName, RenewMode, Repeat, SearchField, Status, SystemActor, TaskKind,
 };
 
 /// The wire names of `values`, in order.
@@ -120,6 +120,14 @@ pub(crate) fn link_kind() -> Object {
 pub(crate) fn note_kind() -> Object {
     one_of(&NOTE_KINDS, "What a note records")
 }
+pub(crate) fn release_note_kind() -> Object {
+    ObjectBuilder::from(one_of(
+        &NOTE_KINDS,
+        "What a release's note records; progress when absent",
+    ))
+    .default(serde_json::to_value(NoteKind::Progress).ok())
+    .build()
+}
 pub(crate) fn notices() -> ArrayBuilder {
     ArrayBuilder::new()
         .items(one_of(&NOTICE_KINDS, "What a subscriber is told"))
@@ -199,6 +207,16 @@ pub(crate) fn title() -> Object {
         .min_length(Some(1))
         .max_length(Some(200))
         .description(Some("A title, 1 to 200 characters"))
+        .build()
+}
+pub(crate) fn project_name() -> Object {
+    ObjectBuilder::new()
+        .schema_type(Type::String)
+        .min_length(Some(1))
+        .max_length(Some(ProjectName::MAX_CHARS))
+        .description(Some(
+            "A project's name, 1 to 100 characters, not only whitespace, with no control characters",
+        ))
         .build()
 }
 pub(crate) fn timestamp() -> Object {
