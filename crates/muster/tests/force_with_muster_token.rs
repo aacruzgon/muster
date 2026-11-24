@@ -1,16 +1,22 @@
-//! `--force` with `MUSTER_TOKEN` in the environment, as `rex-agent` sets it for every
-//! worker: the command line must parse, so an orchestrating worker can take a task
-//! back. Runs the real binary, since clap reads the environment itself.
+//! `--force` with `MUSTER_TOKEN` in the environment, as `rex-agent` sets it, with
+//! `MUSTER_TASK`, for a worker spawned from a task: the command line must parse, so
+//! an orchestrating worker can take a task back, and the token must not be sent, even
+//! for the task `MUSTER_TASK` names. Runs the real binary, since clap reads the
+//! environment itself.
 
 use std::process::Command;
 
 const TOKEN: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
+/// Runs `muster` with `MUSTER_TOKEN` set to `token`, if any, for `uwb-1`, the task
+/// the commands below force.
 fn muster(args: &[&str], token: Option<&str>) -> (Option<i32>, String) {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_muster"));
-    cmd.args(args).env_remove("MUSTER_TOKEN");
+    cmd.args(args)
+        .env_remove("MUSTER_TOKEN")
+        .env_remove("MUSTER_TASK");
     if let Some(t) = token {
-        cmd.env("MUSTER_TOKEN", t);
+        cmd.env("MUSTER_TOKEN", t).env("MUSTER_TASK", "uwb-1");
     }
     let out = cmd.output().unwrap();
     (out.status.code(), String::from_utf8(out.stderr).unwrap())
@@ -34,6 +40,9 @@ fn force_works_whether_or_not_muster_token_is_set() {
                 parsed(&stderr),
                 "{args:?} with {token:?}: {code:?} {stderr}"
             );
+            // Under `--force` the environment's token is the caller's own claim, not
+            // the forced task's, so it is never sent.
+            assert!(!stderr.contains(TOKEN), "{args:?}: {stderr}");
         }
     }
 }
