@@ -542,22 +542,33 @@ fn ids_are_never_reused() {
 /// `UPSERT` on a task, and the control finds one that does.
 #[test]
 fn no_store_query_deletes_or_upserts_a_task() {
+    /// Each `DELETE` or `UPSERT` whose target, past `ONLY` and `FROM`, is the `task` table,
+    /// a `task:` record, a parameter named for a task, or `type::record('task', ...)`.
     fn offences(text: &str) -> Vec<String> {
         let words: Vec<&str> = text
             .split(|c: char| c.is_whitespace() || c == '"' || c == '(' || c == ';')
             .filter(|w| !w.is_empty())
             .collect();
-        words
-            .windows(2)
-            .filter(|w| {
-                ["DELETE", "UPSERT"].contains(&w[0].to_ascii_uppercase().as_str())
-                    && (w[1] == "task"
-                        || w[1].starts_with("task:")
-                        || w[1].starts_with("$task")
-                        || w[1].starts_with("type::record('task'"))
-            })
-            .map(|w| format!("{} {}", w[0], w[1]))
-            .collect()
+        let mut found = Vec::new();
+        for (i, verb) in words.iter().enumerate() {
+            if !["DELETE", "UPSERT"].contains(&verb.to_ascii_uppercase().as_str()) {
+                continue;
+            }
+            let mut rest = words[i + 1..]
+                .iter()
+                .skip_while(|w| ["ONLY", "FROM"].contains(&w.to_ascii_uppercase().as_str()));
+            let (Some(target), next) = (rest.next(), rest.next()) else {
+                continue;
+            };
+            let a_task = *target == "task"
+                || target.starts_with("task:")
+                || (target.starts_with('$') && target.contains("task"))
+                || (*target == "type::record" && next.is_some_and(|n| n.starts_with("'task'")));
+            if a_task {
+                found.push(format!("{verb} {target}"));
+            }
+        }
+        found
     }
     let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut found = Vec::new();
@@ -571,9 +582,23 @@ fn no_store_query_deletes_or_upserts_a_task() {
         }
     }
     assert_eq!(found, Vec::<String>::new());
+    // The control: every way of naming a task is found, and an edge or a counter is not.
     assert_eq!(
-        offences(r#"run("DELETE task:['uwb', 1]"); run("upsert $task SET x = 1")"#),
-        ["DELETE task:['uwb',", "upsert $task"]
+        offences(
+            r#"run("DELETE task:['uwb', 1]"); run("upsert $task SET x = 1");
+               run("DELETE ONLY $task"); run("DELETE FROM task WHERE x");
+               run("UPSERT ONLY type::record('task', [$key, 1]) SET x = 1");
+               run("DELETE $from_task"); run("DELETE blocks WHERE in = $from_task");
+               run("UPSERT counter:graph SET n += 1")"#
+        ),
+        [
+            "DELETE task:['uwb',",
+            "upsert $task",
+            "DELETE $task",
+            "DELETE task",
+            "UPSERT type::record",
+            "DELETE $from_task",
+        ]
     );
 }
 
