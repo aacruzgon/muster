@@ -193,6 +193,15 @@ cases! {
         r.json(&["project", "map", "uwb"]);
         r.run(&["--json", "project", "map", "web"])
     }
+    error_bad_input_bad_remote: "errors/1-project-map-bad-remote", "problem", 1, |r| {
+        r.add_project("uwb");
+        r.init_repo("file:///srv/git/uwb.git");
+        r.run(&["--json", "project", "map", "uwb"])
+    }
+    error_bad_input_search_no_word: "errors/1-search-no-word", "problem", 1, |r| {
+        r.add_project("uwb");
+        r.run(&["--json", "--project", "uwb", "search", "?!"])
+    }
     error_bad_input_command_line: "errors/1-command-line", "problem", 1, |r| {
         r.run(&["--json", "show"])
     }

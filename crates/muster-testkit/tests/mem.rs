@@ -12,7 +12,8 @@ use muster_core::{
     Actor, AgentId, AgentKind, BlockedOn, ClaimEpoch, ClaimMode, ClaimToken, Credential, EventVerb,
     Lease, LeaseLost, Link, LinkKind, NotReady, NoteKind, NoticeKind, Outcome, Priority, Project,
     ProjectKey, ProjectName, RenewMode, Repeat, RepoMatch, RuleViolation, SearchField, SearchText,
-    Status, Subscription, SystemActor, Task, TaskId, TaskKind, Title, Versionstamp,
+    SearchTextError, Status, Subscription, SystemActor, Task, TaskId, TaskKind, Title,
+    Versionstamp,
 };
 use muster_store::{
     AgentReport, BlockRequest, ClaimGranted, ClaimRequest, ClaimTarget, CloseRequest, EditGuard,
@@ -2572,7 +2573,7 @@ async fn search_ranks_by_the_sum_over_words_and_fields_then_by_id() {
 }
 
 #[tokio::test]
-async fn search_is_limited_to_a_project_and_a_blank_query_finds_nothing() {
+async fn search_is_limited_to_a_project() {
     let fx = Fx::new().await;
     fx.create("mac:a", mk("relay packets", "")).await.unwrap();
     let other = fx
@@ -2589,8 +2590,36 @@ async fn search_is_limited_to_a_project_and_a_blank_query_finds_nothing() {
         .await
         .unwrap();
     assert_eq!(none, []);
-    // Text with no word in it, such as punctuation, matches nothing.
-    assert_eq!(found(&fx, "?! --").await, []);
+}
+
+#[tokio::test]
+async fn text_with_no_word_is_refused_and_a_punctuation_word_among_words_is_dropped() {
+    use SearchField::Title;
+    let fx = Fx::new().await;
+    fx.create("mac:a", mk("relay packets", "")).await.unwrap();
+    fx.create("mac:a", mk("other", "")).await.unwrap();
+    // Text with no letter or digit has no word to look for: it never reaches the store.
+    for text in ["?! --", "?!", "..."] {
+        assert_eq!(
+            SearchText::new(text),
+            Err(SearchTextError::NoWord),
+            "{text:?}"
+        );
+    }
+    // A word of punctuation among real words is dropped, as the analyzer drops it, so
+    // the real words alone decide: it neither matches everything nor nothing.
+    let relay = vec![("pj-1".to_owned(), vec![Title])];
+    for text in [
+        "relay",
+        "relay ?!",
+        "?! relay",
+        "relay -- ?! packets",
+        "\"relay\"",
+        "(relay)",
+    ] {
+        assert_eq!(found(&fx, text).await, relay, "{text:?}");
+    }
+    assert_eq!(found(&fx, "relay ?! nonsense").await, []);
 }
 
 #[tokio::test]
@@ -2631,7 +2660,7 @@ async fn projects_are_created_once_and_map_repositories() {
         .unwrap_err();
     assert!(matches!(err, StoreError::ProjectExists(k) if k == key("pj")));
     let remote = RepoMatch::Remote {
-        url: "git@example.com:a/b.git".into(),
+        url: "git@example.com:a/b.git".parse().unwrap(),
     };
     let path = RepoMatch::Path {
         machine: "mac".parse().unwrap(),
@@ -2683,7 +2712,9 @@ async fn with_other(fx: &Fx) {
 }
 
 fn remote(url: &str) -> RepoMatch {
-    RepoMatch::Remote { url: url.into() }
+    RepoMatch::Remote {
+        url: url.parse().unwrap(),
+    }
 }
 
 fn path(machine: &str, path: &str) -> RepoMatch {
