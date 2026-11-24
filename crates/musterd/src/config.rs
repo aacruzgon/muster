@@ -117,6 +117,10 @@ pub enum DurationRule {
     /// An interval or a batch window must be longer than zero.
     #[error("it must be longer than zero")]
     NotPositive,
+    /// The renewal interval must be shorter than the lease, or a worker that renews on
+    /// time still loses its claim between renewals.
+    #[error("it must be shorter than leases.lease")]
+    NotShorterThanLease,
 }
 
 impl Config {
@@ -140,7 +144,8 @@ impl Config {
     }
 
     /// Refuses durations the server can't run with: a default lease that no claimer could
-    /// ask for, and a zero or negative interval (a reaper or notifier that never waits).
+    /// ask for, a zero or negative interval (a reaper or notifier that never waits), and a
+    /// renewal interval as long as the lease or longer.
     fn check_durations(&self) -> Result<(), ConfigError> {
         if Lease::new(self.leases.lease).is_err() {
             return Err(ConfigError::Duration {
@@ -161,6 +166,13 @@ impl Config {
                     rule: DurationRule::NotPositive,
                 });
             }
+        }
+        if self.leases.renew_every >= self.leases.lease {
+            return Err(ConfigError::Duration {
+                key: "leases.renew_every",
+                value: self.leases.renew_every,
+                rule: DurationRule::NotShorterThanLease,
+            });
         }
         Ok(())
     }
@@ -383,6 +395,39 @@ lease = "PT20M"
         ] {
             parse(&FULL.replace("lease = \"PT20M\"", line)).unwrap();
         }
+    }
+
+    #[test]
+    fn the_renewal_interval_must_be_shorter_than_the_lease() {
+        for line in [
+            // As long as the lease.
+            "lease = \"PT20M\"\nrenew_every = \"PT20M\"",
+            // Longer.
+            "lease = \"PT20M\"\nrenew_every = \"PT21M\"",
+            // A short lease with the default renewal, 5 minutes.
+            "lease = \"PT4M\"",
+        ] {
+            let err = parse(&FULL.replace("lease = \"PT20M\"", line)).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ConfigError::Duration {
+                        key: "leases.renew_every",
+                        rule: DurationRule::NotShorterThanLease,
+                        ..
+                    }
+                ),
+                "{line}: {err:?}"
+            );
+        }
+        let just = FULL.replace(
+            "lease = \"PT20M\"",
+            "lease = \"PT20M\"\nrenew_every = \"PT19M59S\"",
+        );
+        assert_eq!(
+            parse(&just).unwrap().leases.renew_every,
+            SignedDuration::from_secs(19 * 60 + 59)
+        );
     }
 
     #[test]
