@@ -35,7 +35,7 @@ pub use link::{Link, LinkError, LinkKind};
 pub use note::{Note, NoteKind};
 pub use project::{Project, ProjectName, ProjectNameError, RepoMatch};
 pub use readiness::{NotReady, Readiness, ReadinessFacts, assess};
-pub use remote::RepoRemote;
+pub use remote::{RemoteError, RepoRemote};
 pub use search::{SearchField, SearchText, SearchTextError};
 pub use subscription::{NoticeKind, Subscription};
 pub use task::{

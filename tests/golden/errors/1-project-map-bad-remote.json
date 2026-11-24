@@ -1,0 +1,7 @@
+{
+  "code": 1,
+  "detail": "the repository's `origin` remote `file:///srv/git/uwb.git` can't be mapped (use --path to map its path instead): remote has no host",
+  "status": 422,
+  "title": "Bad input or a refused rule",
+  "type": "https://muster.local/errors/bad-input"
+}

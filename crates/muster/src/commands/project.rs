@@ -6,7 +6,7 @@
 
 use jiff::Timestamp;
 use muster_api::{CreateProjectBody, MapRepoBody, ProjectList, ProjectView, RepoView};
-use muster_core::ProjectName;
+use muster_core::{ProjectName, RepoRemote};
 
 use super::Context;
 use super::shared::{self, CommandError, Host, format, repo};
@@ -53,9 +53,13 @@ pub(super) fn execute(
                     path: checkout.root,
                 }
             } else {
-                RepoView::Remote {
-                    url: checkout.origin.ok_or(CommandError::NoOrigin)?,
-                }
+                let origin = checkout.origin.ok_or(CommandError::NoOrigin)?;
+                let url =
+                    RepoRemote::new(origin.as_str()).map_err(|source| CommandError::BadRemote {
+                        url: origin,
+                        source,
+                    })?;
+                RepoView::Remote { url }
             };
             let body = MapRepoBody { repo: repo_view };
             let project: ProjectView = shared::post(ctx, &format!("/projects/{key}/repos"), &body)?;
@@ -136,7 +140,7 @@ mod tests {
         assert_eq!(
             p.repos,
             [RepoView::Remote {
-                url: "git@github.com:aacruzgon/uwb.git".to_owned()
+                url: "git@github.com:aacruzgon/uwb.git".parse().unwrap()
             }]
         );
         let p: ProjectView = rig
@@ -169,5 +173,31 @@ mod tests {
             rig.run(&["project", "map", "nope", "--path"]).code(),
             ExitCode::NotFound
         );
+    }
+
+    #[test]
+    fn an_origin_that_is_not_a_remote_url_is_bad_input_and_maps_nothing() {
+        for origin in [
+            "/srv/git/uwb.git",
+            "file:///srv/git/uwb.git",
+            "https://github.com",
+            "a b",
+        ] {
+            let rig = Rig::new();
+            rig.add_project("uwb");
+            rig.init_repo(Some(origin));
+            let out = rig.run(&["project", "map", "uwb"]);
+            assert_eq!(out.code(), ExitCode::BadInput, "{origin}");
+            let problem = out.problem();
+            let detail = problem.detail();
+            assert!(
+                detail.contains(origin) && detail.contains("--path"),
+                "{detail}"
+            );
+            let list: ProjectList = rig.run(&["--json", "project", "list"]).json();
+            assert_eq!(list.projects[0].repos, [], "{origin}");
+            // The path still maps such a repository.
+            rig.run(&["project", "map", "uwb", "--path"]).out();
+        }
     }
 }

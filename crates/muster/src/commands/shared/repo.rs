@@ -94,14 +94,19 @@ pub(in crate::commands) fn project_of(
     repo: &Repo,
     machine: &Machine,
 ) -> Option<ProjectKey> {
-    let by_remote = repo.origin.as_deref().and_then(|origin| {
-        let origin = RepoRemote::new(origin);
-        projects.iter().find(|p| {
-            p.repos
-                .iter()
-                .any(|r| matches!(r, RepoView::Remote { url } if RepoRemote::new(url) == origin))
-        })
-    });
+    // An `origin` that isn't a remote URL maps nothing by its remote, as an ssh alias
+    // doesn't: the path still does.
+    let by_remote = repo
+        .origin
+        .as_deref()
+        .and_then(|origin| RepoRemote::new(origin).ok())
+        .and_then(|origin| {
+            projects.iter().find(|p| {
+                p.repos
+                    .iter()
+                    .any(|r| matches!(r, RepoView::Remote { url } if *url == origin))
+            })
+        });
     by_remote
         .or_else(|| {
             projects.iter().find(|p| {
@@ -244,7 +249,7 @@ mod tests {
 
     fn remote(url: &str) -> RepoView {
         RepoView::Remote {
-            url: url.to_owned(),
+            url: url.parse().unwrap(),
         }
     }
 

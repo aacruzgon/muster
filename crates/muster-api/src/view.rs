@@ -8,8 +8,8 @@ use jiff::Timestamp;
 use muster_core::{
     Actor, AgentId, BlockedOn, ClaimEnd, ClaimEpoch, EventId, EventVerb, HistoryEntry, Link,
     LinkKind, Machine, Note, NoteKind, NoticeKind, Outcome, Priority, Project, ProjectKey,
-    ProjectName, RepoMatch, Revision, Status, Subscription, SystemActor, Task, TaskId, TaskKind,
-    TaskNumber, Title,
+    ProjectName, RepoMatch, RepoRemote, Revision, Status, Subscription, SystemActor, Task, TaskId,
+    TaskKind, TaskNumber, Title,
 };
 use serde::{Deserialize, Serialize};
 use utoipa::openapi::RefOr;
@@ -352,8 +352,9 @@ impl TryFrom<&HistoryEntry> for HistoryView {
 pub enum RepoView {
     /// The `origin` remote URL.
     Remote {
-        /// The URL.
-        url: String,
+        /// The URL. Read when the body is, so text that isn't a remote is refused
+        /// (exit 1), and the server and the CLI compare remotes by one rule.
+        url: RepoRemote,
     },
     /// A path on one machine.
     Path {
@@ -392,7 +393,15 @@ impl PartialSchema for RepoView {
         OneOfBuilder::new()
             .item(
                 form("remote", "The `origin` remote URL.")
-                    .property("url", string("The URL."))
+                    .property(
+                        "url",
+                        string(
+                            "The URL as `git remote get-url origin` prints it: `https://host/org/repo`, \
+                             `ssh://git@host:22/org/repo.git` or scp-style `git@host:org/repo.git`, \
+                             or `host/org/repo`. Text with no host, no path or a space in it is \
+                             refused (exit 1).",
+                        ),
+                    )
                     .required("url")
                     .build(),
             )

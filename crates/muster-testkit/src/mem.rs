@@ -59,10 +59,10 @@ use muster_core::{
     ClaimToken, Closure, Credential, EventId, EventTask, EventVerb, ExpiryDecision, HistoryEntry,
     HistoryPosition, HolderAction, HolderDecision, IdError, IdempotencyKey, LastClaim, Lease,
     LeaseLost, LeasePolicy, Link, LinkKind, Machine, Note, NoteKind, Outcome, Project, ProjectKey,
-    ProjectName, Readiness, ReadinessFacts, RenewDecision, RenewMode, Repeat, RepoMatch,
-    RepoRemote, Revision, SearchField, SearchText, Status, Subscription, SystemActor, Task, TaskId,
-    TaskParts, TaskState, Versionstamp, assess, decide_claim, decide_edit, decide_expire_all,
-    decide_expiry, decide_holder_action, decide_renewal, transition,
+    ProjectName, Readiness, ReadinessFacts, RenewDecision, RenewMode, Repeat, RepoMatch, Revision,
+    SearchField, SearchText, Status, Subscription, SystemActor, Task, TaskId, TaskParts, TaskState,
+    Versionstamp, assess, decide_claim, decide_edit, decide_expire_all, decide_expiry,
+    decide_holder_action, decide_renewal, transition,
 };
 use muster_store::{
     AgentReport, BlockRequest, ChangeSet, ClaimGranted, ClaimRequest, ClaimTarget, CloseRequest,
@@ -126,17 +126,6 @@ impl From<Internal> for StoreError {
 
 fn not_found_task(id: &TaskId) -> StoreError {
     StoreError::NotFound(Missing::Task(id.clone()))
-}
-
-/// Whether two mappings are one: remotes under [`RepoRemote`]'s rule, paths on one machine
-/// exactly.
-fn same_repo(a: &RepoMatch, b: &RepoMatch) -> bool {
-    match (a, b) {
-        (RepoMatch::Remote { url: a }, RepoMatch::Remote { url: b }) => {
-            RepoRemote::new(a) == RepoRemote::new(b)
-        }
-        _ => a == b,
-    }
 }
 
 /// What the policy a request's own lease makes: the lease asked for, the rest as
@@ -967,7 +956,8 @@ fn widen(n: usize) -> u64 {
 }
 
 /// The query's words: split at whitespace, each into its terms, a repeated word once.
-/// A word with no term in it (punctuation alone) is dropped.
+/// A word with no term in it (punctuation alone) is dropped, which is the store's rule;
+/// [`SearchText`] guarantees that some word is left.
 fn words(text: &str) -> Vec<Vec<String>> {
     text.split_whitespace()
         .map(terms)
@@ -1652,7 +1642,7 @@ impl Store for MemStore {
         self.lock()
             .projects
             .values()
-            .find(|p| p.repos.iter().any(|r| same_repo(r, repo)))
+            .find(|p| p.repos.contains(repo))
             .cloned()
             .ok_or(StoreError::NotFound(Missing::RepoProject))
     }
@@ -1696,7 +1686,7 @@ impl Store for MemStore {
                 .st
                 .projects
                 .values()
-                .find(|p| p.key != *key && p.repos.iter().any(|r| same_repo(r, &repo)))
+                .find(|p| p.key != *key && p.repos.contains(&repo))
             {
                 return Err(StoreError::RepoMapped(holder.key.clone()));
             }
@@ -1705,7 +1695,7 @@ impl Store for MemStore {
                 .projects
                 .get_mut(key)
                 .ok_or_else(|| StoreError::NotFound(Missing::Project(key.clone())))?;
-            if !project.repos.iter().any(|r| same_repo(r, &repo)) {
+            if !project.repos.contains(&repo) {
                 project.repos.push(repo);
             }
             Ok(project.clone())
