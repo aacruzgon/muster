@@ -1,5 +1,31 @@
 #![doc = include_str!("../README.md")]
 
+// The modules of every store task are declared here, so S2 to S6 fill their own files and
+// never edit this one or `surreal.rs` (docs/roadmap.md, "One owner per crate root").
+mod claim;
+mod feed;
+mod lifecycle;
+mod meta;
+pub mod migrate;
+mod read;
+mod request;
+pub mod schema;
+mod surreal;
+mod write;
+
+// The integration tests' support, shared with the unit tests.
+#[cfg(test)]
+#[path = "../tests/support/runtime.rs"]
+mod test_runtime;
+#[cfg(test)]
+#[path = "../tests/support/server.rs"]
+mod test_server;
+
+pub use surreal::{
+    ClockReading, ConnectOptions, Connection, Credentials, Password, RetryPolicy, SERVER_MACHINE,
+    SessionPolicy, SurrealStore,
+};
+
 use core::future::Future;
 use core::num::NonZeroU32;
 use std::collections::BTreeSet;
@@ -409,6 +435,53 @@ impl From<HolderRefusal> for StoreError {
             _ => Self::Rule(RuleViolation::DoneNeedsClaim),
         }
     }
+}
+
+/// The store task that will implement an operation, for [`NotImplemented`]. Each names a
+/// row of docs/roadmap.md's Phase 1 table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum PendingTask {
+    /// Reads.
+    S2,
+    /// Creates, edits and links.
+    S3,
+    /// Claims, renewals, releases and expiry.
+    S4,
+    /// Close, block, unblock, reopen, defer and notes.
+    S5,
+    /// Search, the change feed, projects, subscriptions and agents.
+    S6,
+}
+
+impl core::fmt::Display for PendingTask {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::S2 => "S2",
+            Self::S3 => "S3",
+            Self::S4 => "S4",
+            Self::S5 => "S5",
+            Self::S6 => "S6",
+        })
+    }
+}
+
+/// A [`SurrealStore`] operation whose roadmap task hasn't landed yet. It reaches callers as
+/// the source of [`StoreError::Unavailable`], the one variant that carries a cause without a
+/// change to the trait's error type, so `musterd` answers it as a failure of the store, never
+/// as a refusal of the request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("not implemented ({task}): {operation}")]
+pub struct NotImplemented {
+    /// The task that will implement it.
+    pub task: PendingTask,
+    /// The [`Store`] method, by name.
+    pub operation: &'static str,
+}
+
+/// The error a stub returns until its task lands.
+pub(crate) fn not_implemented(task: PendingTask, operation: &'static str) -> StoreError {
+    StoreError::Unavailable(Box::new(NotImplemented { task, operation }))
 }
 
 /// Every read and write `musterd` makes. Each write is one transaction: it first
