@@ -7,9 +7,9 @@ Every change reaches `main` through a pull request: code, docs, the orchestrator
 A repository ruleset on `main` (named `main`, with no bypass list), so it holds for every account and token, the orchestrator's included:
 
 - **No direct pushes.** Changes arrive by pull request only; no force pushes, no deletion.
-- **Signed commits.** Every commit on `main` carries a verified signature. Squash merges are made and signed by GitHub, so a branch's own commits needn't be signed to merge. They are signed anyway: git signs with each machine's SSH key (`commit.gpgsign`).
+- **Signed commits.** Every commit on `main` carries a verified signature. A merge commit keeps a pull request's own commits as they are, so each must be signed: git signs with each machine's SSH key (`commit.gpgsign`), and an unsigned commit on the branch blocks the merge. GitHub signs the merge commit it makes, and the commits of Dependabot's pull requests.
 - **Required checks:** `check`, `deny` and `links` from [CI](#ci), and `audit`, a commit status the auditor sets ([below](#the-audit-status)). The three CI checks must come from GitHub Actions (integration id 15368), so a status posted through the API can't stand in for them. `audit` accepts a status from any source.
-- **Squash merges only, linear history.** The pull request's title becomes the commit subject on `main`, so it follows [house style rule 20](rust-style.md#commits): `feat(store): ...`, `docs(lifecycle): ...`. The branch's commits, by concern, become the commit body. The branch is deleted after the merge.
+- **Merge commits, or rebase merges; never squash.** A pull request's commits, made by concern, stay separate on `main`, so `git log` and `git blame` show each concern on its own. The orchestrator merges with a merge commit (`gh pr merge <n> --merge`), whose subject is the pull request's title and whose body is its description, so the title follows [house style rule 20](rust-style.md#commits): `feat(store): ...`, `docs(lifecycle): ...`. A rebase merge is allowed but not used: GitHub adds a rebased commit to the base branch without signature verification, so it would put unverified commits on `main`. History on `main` isn't linear; `git log --first-parent main` lists one merge per pull request. The branch is deleted after the merge.
 - **Branches needn't be up to date with `main` to merge** (`strict` is off). Lanes own separate files ([roadmap](../roadmap.md#how-parallel-work-is-organised)), so most branches never conflict, and requiring a rebase before every merge would reset the `audit` status each time. CI runs again on `main` after every merge; a red `main` is fixed before anything else merges.
 
 A GitHub merge queue would test each merge against the latest `main`, but merge queues are only offered to organisation repositories.
@@ -25,7 +25,7 @@ The labels are defined in `.github/labels.tsv`; `.github/sync-labels.sh --prune`
 - an **`audit:`** label for where its audit stands: `audit: needed` when it is opened, `audit: changes` while must-fix findings are open, `audit: passed` once the `audit` status is set;
 - **`agent: claude`** or **`agent: codex`** when a worker built it.
 
-Add `contract` to a change to a shared contract (core types, the `Store` trait, the API), which merges before the lanes rebase. Add `breaking` to anything that breaks `/v1`, the schema or the CLI's JSON. Add `decision` to work that waits on the user. Findings filed as issues carry a `finding:` label for their severity. Workers set labels with `gh pr create --label` and `gh pr edit --add-label/--remove-label`.
+Add `contract` to a change to a shared contract (core types, the `Store` trait, the API), which merges before the lanes catch up with `main`. Add `breaking` to anything that breaks `/v1`, the schema or the CLI's JSON. Add `decision` to work that waits on the user. Findings filed as issues carry a `finding:` label for their severity. Workers set labels with `gh pr create --label` and `gh pr edit --add-label/--remove-label`.
 
 ## CI
 
@@ -47,7 +47,7 @@ Actions are pinned to commit hashes, and [Dependabot](#dependabot) keeps them an
 
 - **Alerts and security updates** are on in the repository's settings. An advisory against a dependency in `Cargo.lock` raises an alert and a pull request at once, whatever the schedule. CI's `deny` job also fails on a vulnerability advisory or a yanked crate (cargo-deny's defaults govern unmaintained and unsound advisories, which `deny.toml` doesn't set), and it runs weekly against an unchanged lock file.
 - **Version updates** (`.github/dependabot.yml`): GitHub Actions and Cargo, monthly, one grouped pull request for each. A release is proposed only once it is 7 days old (`cooldown`), so a compromised or broken release has time to be noticed and pulled. Security updates skip the cooldown.
-- **Their pull requests** carry `dependencies`, a `type:` label and `audit: needed`, run CI on the self-hosted runners like any other, and are squash-merged by the orchestrator once audited.
+- **Their pull requests** carry `dependencies`, a `type:` label and `audit: needed`, run CI on the self-hosted runners like any other, and are merged by the orchestrator once audited.
 - **Auditing a bump:**
   - Read each updated crate's or action's changelog between the two versions, for breaking changes, new `unsafe`, new build scripts or proc macros, and new transitive dependencies.
   - `deny` covers licences and advisories.
@@ -63,7 +63,7 @@ Dependabot's own update jobs run on GitHub's infrastructure, not on the self-hos
 1. Commits by concern and runs the [checks](rust-style.md#checks) locally.
 2. Pushes the branch and opens a pull request: `gh pr create --base main --title "<type>(<scope>): <summary>" --body-file <file> --label "type: <type>" --label "lane: <lane>" --label "phase: <n>" --label "audit: needed" --label "agent: claude"`, filling in the template (`.github/pull_request_template.md`). The title follows rule 20; the labels follow [Labels](#labels).
 3. Reports the pull request's number to the orchestrator, and stops. It never merges, never pushes to `main`, and never pushes to another task's branch.
-4. If asked to rebase onto `main` (a conflict, or a contract change landed), it rebases, re-runs the checks and pushes with `--force-with-lease`. A rebase that resolves conflicts in code needs a new audit.
+4. If its branch must catch up with `main` (a conflict, or a contract change landed), it merges `origin/main` into the branch with a signed merge commit, re-runs the checks and pushes; no rebase and no force-push. A merge that resolves conflicts in code needs a new audit.
 
 **Auditor**, a separate `deep` worker ([audit procedure](audit.md)):
 
@@ -74,7 +74,7 @@ Dependabot's own update jobs run on GitHub's infrastructure, not on the self-hos
 
 **Orchestrator**, the session that spawned them:
 
-- Sequences the lanes, merges one pull request at a time with `gh pr merge <n> --squash`, and watches `main`'s CI after each merge.
+- Sequences the lanes, merges one pull request at a time with `gh pr merge <n> --merge`, and watches `main`'s CI after each merge.
 - Applies doc-audit findings through a pull request of its own, audited like any other.
 
 ## The audit status
