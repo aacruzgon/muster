@@ -457,10 +457,19 @@ fn every_read_answers_as_memstore_does_for_the_same_data() {
                     .await;
                 }
             }
-            for n in mem.store.notes(&t.id).await.unwrap() {
-                seed::note(&server, &n).await;
+            // Each note's place is its `note_added` event's: the notes and those events are
+            // both in commit order, so they pair off one for one.
+            let events = mem.store.events(&t.id).await.unwrap();
+            let places = events
+                .iter()
+                .filter(|e| e.verb == muster_core::EventVerb::NoteAdded)
+                .map(|e| e.task.as_ref().unwrap().position);
+            let notes = mem.store.notes(&t.id).await.unwrap();
+            assert_eq!(places.clone().count(), notes.len(), "{}", t.id);
+            for (n, at) in notes.iter().zip(places) {
+                seed::note(&server, n, at).await;
             }
-            for e in mem.store.events(&t.id).await.unwrap() {
+            for e in events {
                 let machine = mem.store.event_machine(&e.id).unwrap();
                 seed::event(&server, &e, machine.as_str()).await;
             }
@@ -502,6 +511,13 @@ fn every_read_answers_as_memstore_does_for_the_same_data() {
                 "{} events",
                 t.id
             );
+            let (mut got, mut want) = (
+                store.show(&t.id).await.unwrap(),
+                mem.store.show(&t.id).await.unwrap(),
+            );
+            got.task = timeless(&got.task);
+            want.task = timeless(&want.task);
+            assert_eq!(got, want, "{} show", t.id);
         }
         for missing in ["pj-99", "nope-1"] {
             let id = tid(missing);
@@ -516,6 +532,10 @@ fn every_read_answers_as_memstore_does_for_the_same_data() {
             assert_eq!(
                 store.events(&id).await.unwrap_err().to_string(),
                 mem.store.events(&id).await.unwrap_err().to_string()
+            );
+            assert_eq!(
+                store.show(&id).await.unwrap_err().to_string(),
+                mem.store.show(&id).await.unwrap_err().to_string()
             );
             assert_eq!(
                 store
