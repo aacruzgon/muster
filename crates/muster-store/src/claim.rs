@@ -12,10 +12,12 @@
 //!   reads the winner's commit (docs/concurrency.md). A claim reads the task's blockers and its
 //!   parent in its own transaction, so a `link a blocks b`, `reopen a` or `block a`, which bump
 //!   `b`'s `rev`, conflicts with a claim of `b`, and the claim's retry sees the new blocker.
-//! - **The token.** A new claim's token is 64 hex digits, the SHA-256 of a random string
-//!   SurrealDB draws from its thread-local CSPRNG (`rand::string`), read back in the claim's
-//!   transaction. It is stored as `task.claim.token` (and `last_claim.token` once the claim
-//!   ends) and returned to the claimer, whose answer `musterd` keeps in the idempotency record;
+//! - **The token.** A new claim's token is 32 bytes from the operating system's CSPRNG
+//!   (`getrandom`), written as 64 lowercase hex digits: `musterd` generates it, as
+//!   [`ClaimToken`] says, not SurrealDB, whose `rand::*` functions turn predictable when its
+//!   server runs with `SURREAL_RAND_SEED` set. It is stored as `task.claim.token` (and
+//!   `last_claim.token` once the claim ends) and returned to the claimer, whose answer
+//!   `musterd` keeps in the idempotency record;
 //!   no event, log line, error or `Debug` carries it ([`ClaimToken`]'s `Debug` is redacted). It
 //!   binds as `$claim_token`, never `$token` ([`crate::surreal`]'s `Param`).
 //! - **Events.** Each commit's events about a task carry the task's new `rev` as `task_rev`
@@ -103,10 +105,6 @@ const DUE: &str = "SELECT record::id(id) AS key FROM task \
 /// Every task that holds a claim, for expire-all, with its key.
 const HELD: &str = "SELECT *, record::id(id) AS key FROM task \
     WHERE status = 'in_progress' ORDER BY id";
-
-/// A new claim's token: 64 hex digits, the SHA-256 of 64 random alphanumerics (about 381 bits)
-/// from SurrealDB's CSPRNG.
-const FRESH_TOKEN: &str = "RETURN crypto::sha256(rand::string(64))";
 
 const PROJECT_EXISTS: &str = "SELECT VALUE id FROM ONLY $project";
 
@@ -338,7 +336,7 @@ async fn claim_one(
                 .claim_epoch()
                 .next()
                 .ok_or(ClaimFailure::Exhausted("claim epochs"))?;
-            let token = fresh_token(tx).await?;
+            let token = fresh_token()?;
             let lease_until = later(by.now, lease.get())?;
             let claim = Claim {
                 agent: claimant.clone(),
@@ -772,11 +770,16 @@ fn last_claim_value(last: Option<&LastClaim>) -> Result<Value, Fail> {
     Ok(Value::Object(o))
 }
 
-/// A new claim token, drawn by SurrealDB in the claim's transaction.
-async fn fresh_token(tx: &Tx) -> Result<ClaimToken, Fail> {
-    let mut res = tx.run(Stmt::new(FRESH_TOKEN)).await?;
-    let hex: Option<String> = res.take(0)?;
-    let hex = hex.ok_or(ClaimFailure::Token)?;
+/// A new claim token: 32 bytes from the operating system's CSPRNG, as 64 lowercase hex digits.
+fn fresh_token() -> Result<ClaimToken, Fail> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut bytes = [0_u8; 32];
+    getrandom::fill(&mut bytes).map_err(ClaimFailure::Randomness)?;
+    let hex: String = bytes
+        .iter()
+        .flat_map(|b| [HEX[usize::from(b >> 4)], HEX[usize::from(b & 0x0f)]])
+        .map(char::from)
+        .collect();
     Ok(ClaimToken::from_hex(hex).map_err(|_| ClaimFailure::Token)?)
 }
 
@@ -939,8 +942,11 @@ enum ClaimFailure {
     /// A counter ran past its type: claim epochs, revisions, event places, or time.
     #[error("{0} ran out")]
     Exhausted(&'static str),
-    /// SurrealDB drew no token, or one that isn't 64 hex digits.
-    #[error("the database drew no claim token")]
+    /// The operating system had no randomness for a claim token.
+    #[error("the operating system has no randomness for a claim token")]
+    Randomness(#[source] getrandom::Error),
+    /// A new token wasn't 64 hex digits: a bug.
+    #[error("a new claim token isn't 64 hex digits")]
     Token,
     /// A row's key isn't a task's.
     #[error("a record key that isn't a task's")]
