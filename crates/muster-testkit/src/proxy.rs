@@ -17,8 +17,12 @@
 //!   write that was sent in full gets no answer.
 //!
 //! A cut closes the client's side immediately and keeps the server's side open for a short
-//! grace, discarding what the server says, so a server that was handed a whole request can
-//! finish it: the client loses the answer, not the write.
+//! grace (300 ms), discarding what the server says, so a server that was handed a whole
+//! request can finish it: the client loses the answer, not the write. Only within the grace:
+//! SurrealDB 4.0.1 cancels a request still running when its WebSocket closes, so a write that
+//! takes longer is not committed (measured in T1's audit: a request that took 250 ms
+//! committed, one that took 400 ms did not). A test of a lost answer checks that the write
+//! committed before it judges the retry.
 //!
 //! The proxy and its connections stop when the handle is dropped.
 
