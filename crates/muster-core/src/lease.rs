@@ -312,6 +312,12 @@ pub enum HolderDecision {
     },
     /// Restore the expired last claim (same token and epoch, a `revived` event),
     /// then apply the action, in one transaction; the task moves to `to`.
+    ///
+    /// The revived claim ends in the same commit, so it is never stored, and its lease
+    /// isn't known: [`LastClaim`] doesn't keep the holder's last lease, and no default
+    /// stands in for it. The `revived` event's `after` therefore carries the claim's
+    /// agent and epoch and no `lease_until`, and the action's event takes that as its
+    /// `before`.
     Revive {
         /// The new status.
         to: Status,
@@ -536,6 +542,55 @@ pub fn decide_claim(
             },
         },
         Readiness::NotReady(why) => ClaimDecision::Refuse(why),
+    }
+}
+
+/// Whether an edit respects another agent's claim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum EditGuard {
+    /// Refuse while another agent holds the task.
+    RespectClaim,
+    /// Edit anyway (`muster edit --force`).
+    Force,
+}
+
+/// Why an edit is refused.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum EditRefusal {
+    /// Another agent holds the task, and the edit didn't ask for `--force` (exit 3).
+    #[error("already claimed by {holder}")]
+    HeldBy {
+        /// The holder.
+        holder: AgentId,
+    },
+    /// The lifecycle doesn't allow the edit.
+    #[error(transparent)]
+    Rule(#[from] RuleViolation),
+}
+
+/// Decides whether `editor` may edit `task` (docs/lifecycle.md: an edit is "refused
+/// while another agent holds the claim, unless `--force`").
+///
+/// A claim counts as held until it ends, by its holder, `--force`, a takeover or the
+/// reaper: a claim whose lease ran out but which the reaper hasn't ended yet still
+/// refuses another agent's edit. This follows [`decide_claim`], which treats an
+/// unreaped holder's claim as still that holder's ([`ClaimDecision::AlreadyYours`]),
+/// and an edit, unlike a claim, doesn't end it. So the decision reads no clock time.
+/// The holder's own edit, and any edit with [`EditGuard::Force`], go through. An edit
+/// changes no status, so it never changes `last_claim`.
+///
+/// # Errors
+/// Why the edit is refused.
+pub fn decide_edit(editor: &AgentId, guard: EditGuard, task: &Task) -> Result<(), EditRefusal> {
+    transition(task.status(), Action::Edit)?;
+    match (guard, task.claim()) {
+        (EditGuard::RespectClaim, Some(c)) if c.agent != *editor => Err(EditRefusal::HeldBy {
+            holder: c.agent.clone(),
+        }),
+        _ => Ok(()),
     }
 }
 
@@ -1559,6 +1614,95 @@ mod tests {
         assert!(
             held > 1000 && live > 500 && held < 9000,
             "{held} held, {live} live"
+        );
+    }
+
+    #[test]
+    fn an_edit_is_refused_only_while_another_agent_holds_the_task() {
+        let me: AgentId = "mac:a".parse().unwrap();
+        let other: AgentId = "debian:b".parse().unwrap();
+        let live = task(
+            TaskState::InProgress(claim('a', 1, "2026-11-24T02:00:00Z")),
+            1,
+            None,
+        );
+        // The holder edits its own task; another agent is refused, unless it forces.
+        assert_eq!(decide_edit(&me, EditGuard::RespectClaim, &live), Ok(()));
+        assert_eq!(
+            decide_edit(&other, EditGuard::RespectClaim, &live),
+            Err(EditRefusal::HeldBy { holder: me.clone() })
+        );
+        assert_eq!(decide_edit(&other, EditGuard::Force, &live), Ok(()));
+        // Nobody holds an open, blocked or closed task, whatever its last claim.
+        for unheld in [
+            task(TaskState::Open, 0, None),
+            task(TaskState::Open, 1, Some(last('a', 1, ClaimEnd::Expired))),
+            task(
+                TaskState::Closed(crate::task::Closure {
+                    outcome: Outcome::Done,
+                    report: None,
+                }),
+                1,
+                Some(last('a', 1, ClaimEnd::Released)),
+            ),
+        ] {
+            assert_eq!(
+                decide_edit(&other, EditGuard::RespectClaim, &unheld),
+                Ok(()),
+                "{unheld:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unreaped_claim_whose_lease_ran_out_still_refuses_another_agents_edit() {
+        let other: AgentId = "debian:b".parse().unwrap();
+        // The lease ended long before now, and the reaper hasn't ended the claim.
+        let lapsed = task(
+            TaskState::InProgress(claim('a', 1, "2026-11-24T00:00:01Z")),
+            1,
+            None,
+        );
+        assert!(lapsed.claim().unwrap().is_expired(t(NOW)));
+        assert_eq!(
+            decide_edit(&other, EditGuard::RespectClaim, &lapsed),
+            Err(EditRefusal::HeldBy {
+                holder: "mac:a".parse().unwrap()
+            })
+        );
+        assert_eq!(decide_edit(&other, EditGuard::Force, &lapsed), Ok(()));
+    }
+
+    #[test]
+    fn an_edit_is_refused_if_and_only_if_another_agent_holds_the_task_without_force() {
+        let mut rng = Rng(0xD1B5_4A32_D192_ED03);
+        let (mut refused, mut allowed_held) = (0, 0);
+        for _ in 0..10_000 {
+            let task = any_task(&mut rng);
+            let editor: AgentId = rng.pick(&["mac:a", "debian:b"]).parse().unwrap();
+            let guard = rng.pick(&[EditGuard::RespectClaim, EditGuard::Force]);
+            let decision = decide_edit(&editor, guard, &task);
+            match task.claim() {
+                Some(c) if c.agent != editor && guard == EditGuard::RespectClaim => {
+                    refused += 1;
+                    assert_eq!(
+                        decision,
+                        Err(EditRefusal::HeldBy {
+                            holder: c.agent.clone()
+                        }),
+                        "{task:?}"
+                    );
+                }
+                held => {
+                    allowed_held += usize::from(held.is_some());
+                    assert_eq!(decision, Ok(()), "{task:?} by {editor} with {guard:?}");
+                }
+            }
+        }
+        // The generator reached both refusals and held tasks that were let through.
+        assert!(
+            refused > 500 && allowed_held > 500,
+            "{refused} refused, {allowed_held} held and allowed"
         );
     }
 

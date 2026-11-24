@@ -11,8 +11,8 @@ use std::collections::BTreeSet;
 use jiff::{SignedDuration, Timestamp};
 use muster_core::{
     AgentId, AgentKind, BlockedOn, ClaimToken, ClockCheck, Credential, ExitCode, IdempotencyKey,
-    Link, LinkKind, NoteKind, NoticeKind, Outcome, Priority, ProjectKey, RepoMatch, SearchText,
-    Subscription, TaskId, TaskKind, Title, Versionstamp,
+    Lease, Link, LinkKind, NoteKind, NoticeKind, Outcome, Priority, ProjectKey, ProjectName,
+    RepoMatch, SearchText, Subscription, TaskId, TaskKind, Title, Versionstamp,
 };
 use muster_store::PendingTask::{S2, S3, S4, S5, S6};
 use muster_store::migrate::{self, MigrationReport};
@@ -116,7 +116,7 @@ fn every_store_method_names_the_task_that_implements_it() {
             run: None,
         };
         let text = SearchText::new("relay").unwrap();
-        let lease = SignedDuration::from_mins(15);
+        let lease = Lease::new(SignedDuration::from_mins(15)).unwrap();
 
         let got = [
             (pending(s.ready(&ready, now).await), S2, "ready"),
@@ -251,7 +251,7 @@ fn every_store_method_names_the_task_that_implements_it() {
             ),
             (
                 pending(
-                    s.create_project(&c, key.clone(), "uwb".to_owned(), &response)
+                    s.create_project(&c, key.clone(), ProjectName::new("uwb").unwrap(), &response)
                         .await,
                 ),
                 S6,

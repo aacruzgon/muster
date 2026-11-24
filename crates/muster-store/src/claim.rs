@@ -9,12 +9,12 @@
 //! read, [`SurrealStore::write_once`] for a keyed write), with a body that refuses with
 //! [`crate::NotImplemented`], so nothing is written.
 
-use jiff::{SignedDuration, Timestamp};
-use muster_core::{ClaimToken, Task, TaskId};
+use jiff::Timestamp;
+use muster_core::{ClaimToken, Lease, Task, TaskId};
 
 use crate::surreal::{SurrealStore, pending};
 use crate::{
-    ClaimGranted, ClaimRequest, ExpiredLease, PendingTask, Renewed, Respond, StoreResult,
+    ClaimGranted, ClaimRequest, ExpiredLease, NewNote, PendingTask, Renewed, Respond, StoreResult,
     WriteContext, Written,
 };
 
@@ -38,7 +38,7 @@ pub(crate) async fn renew(
     ctx: &WriteContext,
     _task: &TaskId,
     _token: &ClaimToken,
-    _lease: SignedDuration,
+    _lease: Lease,
     respond: Respond<'_, Renewed>,
 ) -> StoreResult<Written<Renewed>> {
     store
@@ -54,7 +54,7 @@ pub(crate) async fn release(
     ctx: &WriteContext,
     _task: &TaskId,
     _token: &ClaimToken,
-    _note: Option<String>,
+    _note: Option<NewNote>,
     respond: Respond<'_, Task>,
 ) -> StoreResult<Written<Task>> {
     store

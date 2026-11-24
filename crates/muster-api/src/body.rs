@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use jiff::Timestamp;
 use muster_core::{
     AgentId, BlockedOn, ClaimToken, Credential, Lease, LinkKind, NoteKind, NoticeKind, Outcome,
-    Priority, ProjectKey, TaskId, TaskKind, Title,
+    Priority, ProjectKey, ProjectName, TaskId, TaskKind, Title,
 };
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -134,9 +134,26 @@ pub struct ReleaseBody {
     /// The claim token.
     #[schema(schema_with = schema::token)]
     pub token: ClaimToken,
-    /// A note to leave.
+    /// A note to leave, written in the release's commit.
     #[serde(default)]
     pub note: Option<String>,
+    /// The note's kind; `progress` when absent. `rex-agent close` leaves the worker's
+    /// last report as a `report` note (docs/rex-agent-integration.md).
+    #[serde(default = "progress")]
+    #[schema(schema_with = schema::release_note_kind, required = false)]
+    pub note_kind: NoteKind,
+}
+
+/// The kind of a release's note when the request names none.
+const fn progress() -> NoteKind {
+    NoteKind::Progress
+}
+
+impl ReleaseBody {
+    /// The note to leave, with its kind, if the body gives one.
+    pub fn note(&self) -> Option<(NoteKind, &str)> {
+        self.note.as_deref().map(|body| (self.note_kind, body))
+    }
 }
 
 /// A body that gives both a token and `force`.
@@ -260,8 +277,9 @@ pub struct CreateProjectBody {
     /// The key and task-id prefix.
     #[schema(schema_with = schema::project_key)]
     pub key: ProjectKey,
-    /// A readable name.
-    pub name: String,
+    /// A readable name, 1 to 100 characters, with no control characters.
+    #[schema(schema_with = schema::project_name)]
+    pub name: ProjectName,
 }
 
 /// `POST /v1/projects/{key}/repos`.

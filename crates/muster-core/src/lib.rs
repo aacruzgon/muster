@@ -24,15 +24,15 @@ pub use ids::{
     TaskNumber,
 };
 pub use lease::{
-    ClaimDecision, Credential, ExpiryDecision, HolderAction, HolderDecision, HolderRefusal,
-    Holding, Lease, LeaseError, LeaseLost, LeasePolicy, RenewDecision, RenewMode, Repeat,
-    check_holder, decide_claim, decide_expire_all, decide_expiry, decide_holder_action,
-    decide_renewal,
+    ClaimDecision, Credential, EditGuard, EditRefusal, ExpiryDecision, HolderAction,
+    HolderDecision, HolderRefusal, Holding, Lease, LeaseError, LeaseLost, LeasePolicy,
+    RenewDecision, RenewMode, Repeat, check_holder, decide_claim, decide_edit, decide_expire_all,
+    decide_expiry, decide_holder_action, decide_renewal,
 };
 pub use lifecycle::{Action, ClaimMode, RuleViolation, transition};
 pub use link::{Link, LinkError, LinkKind};
 pub use note::{Note, NoteKind};
-pub use project::{Project, RepoMatch};
+pub use project::{Project, ProjectName, ProjectNameError, RepoMatch};
 pub use readiness::{NotReady, Readiness, ReadinessFacts, assess};
 pub use search::{SearchField, SearchText, SearchTextError};
 pub use subscription::{NoticeKind, Subscription};

@@ -23,10 +23,10 @@ use core::time::Duration;
 use std::borrow::Cow;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
-use jiff::{SignedDuration, Timestamp};
+use jiff::Timestamp;
 use muster_core::{
-    ClaimToken, ClockCheck, HistoryEntry, Link, Note, NoteKind, Project, ProjectKey, RepoMatch,
-    SearchText, Subscription, Task, TaskId, Versionstamp, check_clock,
+    ClaimToken, ClockCheck, HistoryEntry, Lease, Link, Note, NoteKind, Project, ProjectKey,
+    ProjectName, RepoMatch, SearchText, Subscription, Task, TaskId, Versionstamp, check_clock,
 };
 use surrealdb::Surreal;
 use surrealdb::engine::any::{self, Any};
@@ -37,9 +37,9 @@ use tokio::time::Instant;
 
 use crate::{
     AgentReport, BlockRequest, ChangeSet, ClaimGranted, ClaimRequest, CloseRequest, DatabaseStatus,
-    EditGuard, ExpiredLease, NewTask, PendingTask, ReadyQuery, Renewed, Respond, SearchHit, Store,
-    StoreError, StoreResult, TaskFilter, TaskPatch, WriteContext, Written, claim, feed, lifecycle,
-    meta, not_implemented, read, request, write,
+    EditGuard, ExpiredLease, NewNote, NewTask, PendingTask, ReadyQuery, Renewed, Respond,
+    SearchHit, Store, StoreError, StoreResult, TaskFilter, TaskPatch, WriteContext, Written, claim,
+    feed, lifecycle, meta, not_implemented, read, request, write,
 };
 
 /// The machine recorded on events `musterd` makes itself, with no request behind them: the
@@ -1054,7 +1054,7 @@ impl Store for SurrealStore {
         ctx: &WriteContext,
         task: &TaskId,
         token: &ClaimToken,
-        lease: SignedDuration,
+        lease: Lease,
         respond: Respond<'_, Renewed>,
     ) -> StoreResult<Written<Renewed>> {
         claim::renew(self, ctx, task, token, lease, respond).await
@@ -1065,7 +1065,7 @@ impl Store for SurrealStore {
         ctx: &WriteContext,
         task: &TaskId,
         token: &ClaimToken,
-        note: Option<String>,
+        note: Option<NewNote>,
         respond: Respond<'_, Task>,
     ) -> StoreResult<Written<Task>> {
         claim::release(self, ctx, task, token, note, respond).await
@@ -1173,7 +1173,7 @@ impl Store for SurrealStore {
         &self,
         ctx: &WriteContext,
         key: ProjectKey,
-        name: String,
+        name: ProjectName,
         respond: Respond<'_, Project>,
     ) -> StoreResult<Written<Project>> {
         meta::create_project(self, ctx, key, name, respond).await

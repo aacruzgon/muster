@@ -172,7 +172,9 @@ pub struct Claim {
     pub token: ClaimToken,
     /// The task's claim epoch when this claim was made.
     pub epoch: ClaimEpoch,
-    /// When the claim was made.
+    /// When the claim was taken or last revived. A revive sets it to the revive's
+    /// `now`: [`LastClaim`] doesn't keep the original time, so no store could restore
+    /// it.
     pub claimed_at: Timestamp,
     /// When the lease runs out unless renewed.
     pub lease_until: Timestamp,

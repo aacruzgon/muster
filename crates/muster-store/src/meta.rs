@@ -6,7 +6,7 @@
 //! [`crate::NotImplemented`], so nothing is written.
 
 use jiff::Timestamp;
-use muster_core::{AgentId, Project, ProjectKey, RepoMatch, Subscription};
+use muster_core::{AgentId, Project, ProjectKey, ProjectName, RepoMatch, Subscription};
 
 use crate::surreal::{SurrealStore, pending};
 use crate::{AgentReport, PendingTask, Respond, StoreResult, WriteContext, Written};
@@ -40,7 +40,7 @@ pub(crate) async fn create_project(
     store: &SurrealStore,
     ctx: &WriteContext,
     _key: ProjectKey,
-    _name: String,
+    _name: ProjectName,
     respond: Respond<'_, Project>,
 ) -> StoreResult<Written<Project>> {
     store

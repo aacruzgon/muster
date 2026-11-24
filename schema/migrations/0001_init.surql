@@ -9,7 +9,7 @@
 
 -- project:uwb
 DEFINE TABLE IF NOT EXISTS project SCHEMAFULL;
-DEFINE FIELD IF NOT EXISTS name        ON project TYPE string ASSERT string::len($value) >= 1;
+DEFINE FIELD IF NOT EXISTS name        ON project TYPE string ASSERT string::len($value) >= 1 AND string::len($value) <= 100;
 DEFINE FIELD IF NOT EXISTS repos       ON project TYPE array<object> DEFAULT [];
 DEFINE FIELD IF NOT EXISTS repos.*.by      ON project TYPE 'remote' | 'path';
 DEFINE FIELD IF NOT EXISTS repos.*.url     ON project TYPE option<string>;  -- by remote
