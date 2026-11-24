@@ -56,8 +56,9 @@ pub struct ListParams {
 #[serde(deny_unknown_fields)]
 #[into_params(parameter_in = Query)]
 pub struct SearchParams {
-    /// The words to find in titles, bodies and notes. Empty or blank text is refused
-    /// (exit 1).
+    /// The words to find in titles, bodies and notes: a task matches only when every
+    /// word appears somewhere in it, in any combination of those fields. Empty or
+    /// blank text is refused (exit 1).
     #[param(value_type = String, min_length = 1)]
     pub q: SearchText,
     /// One project, or every project.
@@ -114,8 +115,9 @@ pub struct ImportParams {
     pub from: ImportFormat,
 }
 
-/// `GET /v1/search`'s answer: one hit per task, ranked by where it matched (title,
-/// then body, then notes only), then by score within that, then by id.
+/// `GET /v1/search`'s answer: one hit per task that has every word of the query
+/// somewhere in its title, body or notes, ranked by its summed BM25 score, highest
+/// first, then by id. The ranking is tested only against SurrealDB (roadmap S6).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SearchResults {
@@ -125,6 +127,7 @@ pub struct SearchResults {
 
 /// One task a search found. A task found only through its notes is shown as the
 /// task, once, however many of its notes matched, with `matched` saying so.
+/// `matched` lists the fields in which any word was found.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SearchHitView {

@@ -1,16 +1,124 @@
-//! `muster search`: full-text search.
+//! `muster search`: full-text search, one line per task, best first.
 //!
-//! A stub: C2 builds it (docs/roadmap.md). Its arguments are declared in
-//! [`crate::cli`]; this file is all that task edits.
+//! The text goes to the server as it is; the store decides the matching
+//! (docs/cli-and-api.md, "Search"). Empty or blank text never gets here: `SearchText`
+//! refuses it while the command line is parsed.
+
+use muster_api::SearchResults;
 
 use super::Context;
+use super::shared::{self, Host, format};
 use crate::cli::SearchArgs;
 use crate::error::CliError;
 
 /// Runs the command.
 ///
 /// # Errors
-/// Until C2 builds it, always [`CliError::NotBuilt`].
-pub fn run(_ctx: &Context, _args: &SearchArgs) -> Result<(), CliError> {
-    Err(CliError::NotBuilt { command: "search" })
+/// What the request fails with.
+pub fn run(ctx: &Context, args: &SearchArgs) -> Result<(), CliError> {
+    shared::with_process(|host| execute(ctx, args, host))
+}
+
+pub(super) fn execute(
+    ctx: &Context,
+    args: &SearchArgs,
+    host: &mut Host<'_>,
+) -> Result<(), CliError> {
+    let mut query = vec![
+        ("q", args.text.as_str().to_owned()),
+        ("limit", args.limit.to_string()),
+    ];
+    if let Some(project) = shared::optional_project(ctx, host)? {
+        query.push(("project", project.to_string()));
+    }
+    let results: SearchResults = shared::get(ctx, "/search", &query)?;
+    host.emit(ctx.json, &results, |out| {
+        format::search_hits(out, &results.hits)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use muster_api::SearchResults;
+    use muster_core::SearchField;
+
+    use crate::commands::shared::testing::{Env, Rig};
+
+    fn rig() -> Rig {
+        let rig = Rig::new();
+        rig.add_project("uwb");
+        rig.run(&[
+            "--project",
+            "uwb",
+            "create",
+            "Relay drops frames",
+            "--body",
+            "see the log",
+        ])
+        .out();
+        rig.run(&["--project", "uwb", "create", "Unrelated"]).out();
+        rig.run_in(
+            &["note", "uwb-2", "--kind", "finding"],
+            "the relay is the cause",
+            &Env::default(),
+        )
+        .out();
+        rig
+    }
+
+    #[test]
+    fn finds_tasks_by_title_and_by_note_and_says_where() {
+        let rig = rig();
+        let found: SearchResults = rig
+            .run(&["--json", "--project", "uwb", "search", "relay"])
+            .json();
+        let hits: Vec<_> = found
+            .hits
+            .iter()
+            .map(|h| (h.task.id.to_string(), h.matched.clone()))
+            .collect();
+        assert_eq!(hits.len(), 2, "{hits:?}");
+        assert_eq!(hits[0].0, "uwb-1");
+        assert!(hits[0].1.contains(&SearchField::Title));
+        assert_eq!(hits[1].0, "uwb-2");
+        assert_eq!(
+            hits[1].1.iter().copied().collect::<Vec<_>>(),
+            [SearchField::Notes]
+        );
+    }
+
+    #[test]
+    fn human_output_marks_a_hit_found_only_in_a_note() {
+        let out = rig().run(&["--project", "uwb", "search", "relay"]);
+        let lines: Vec<&str> = out.out().lines().collect();
+        assert_eq!(lines[0], "uwb-1  p2  open         Relay drops frames");
+        assert_eq!(lines[1], "uwb-2  p2  open         Unrelated  (in a note)");
+    }
+
+    #[test]
+    fn every_word_must_appear_and_the_text_is_sent_as_it_is() {
+        let rig = rig();
+        let ids = |text: &str| {
+            let found: SearchResults = rig
+                .run(&["--json", "--project", "uwb", "search", text])
+                .json();
+            found
+                .hits
+                .iter()
+                .map(|h| h.task.id.to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids("relay frames"), ["uwb-1"]);
+        assert_eq!(ids("relay nonsense").len(), 0);
+        // Punctuation and quotes are the store's to read, not the CLI's to strip.
+        assert_eq!(ids("\"relay\" ; drop table task").len(), 0);
+    }
+
+    #[test]
+    fn the_limit_caps_the_hits_and_nothing_found_prints_nothing() {
+        let rig = rig();
+        let out = rig.run(&["--project", "uwb", "search", "relay", "--limit", "1"]);
+        assert_eq!(out.out().lines().count(), 1);
+        assert_eq!(rig.run(&["--project", "uwb", "search", "zzzz"]).out(), "");
+    }
 }

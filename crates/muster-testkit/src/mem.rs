@@ -16,9 +16,12 @@
 //! there are no commit conflicts, no [`StoreError::Busy`] and no write skew to test
 //! (docs/testing.md). That is T2's job, against SurrealDB.
 //!
-//! Its search approximates SurrealDB's `words` analyzer and BM25 ranking, as the trait
-//! allows ([`Store::search`]): a test against it may rely on which tasks match a plain
-//! word and on the order of fields, never on scores or stems.
+//! Its search approximates SurrealDB's `words` analyzer and its summed BM25 ranking, as
+//! the trait allows ([`Store::search`]): a task is a hit when every word appears
+//! somewhere in it (title, body or a note), as there, and hits are ranked by a score of
+//! its own summed over the words. A test against it may rely on which tasks match and on
+//! where each matched, never on the order of hits beyond ties by id, on scores or on
+//! stems.
 //!
 //! # Time
 //!
@@ -943,15 +946,68 @@ fn terms(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// How well `text` matches `query`, when it contains every query term: more occurrences
-/// rank higher, and among equals the shorter text, as BM25 does.
-fn match_score(query: &[String], text: &str) -> Option<(usize, core::cmp::Reverse<usize>)> {
-    let words = terms(text);
-    if query.iter().any(|q| !words.contains(q)) {
-        return None;
+/// The scale of [`field_score`], so that integer division keeps its ordering.
+const SCORE_SCALE: u64 = 1_000_000;
+
+/// A count widened for a score; saturating, which only a text of more than 2^64 words
+/// could reach.
+fn widen(n: usize) -> u64 {
+    u64::try_from(n).unwrap_or(u64::MAX)
+}
+
+/// The query's words: split at whitespace, each into its terms, a repeated word once.
+/// A word with no term in it (punctuation alone) is dropped.
+fn words(text: &str) -> Vec<Vec<String>> {
+    text.split_whitespace()
+        .map(terms)
+        .filter(|w| !w.is_empty())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+/// How well one field, as its `terms`, matches one `word` (all of its terms, as one
+/// word may be split by the analyzer): `None` when it doesn't. More occurrences rank
+/// higher, and among equals the shorter field, as BM25 does; the score is above zero.
+fn field_score(word: &[String], field: &[String]) -> Option<u64> {
+    let occurrences = word
+        .iter()
+        .map(|t| field.iter().filter(|f| *f == t).count())
+        .min()
+        .filter(|n| *n > 0)?;
+    Some(widen(occurrences).saturating_mul(SCORE_SCALE) / (widen(field.len()) + 4))
+}
+
+/// A task's search result: its score, summed over the words and fields, and the fields
+/// in which any word matched; `None` unless every word matched somewhere.
+fn task_search(
+    words: &[Vec<String>],
+    title: &[String],
+    body: &[String],
+    notes: &[Vec<String>],
+) -> Option<(u64, BTreeSet<SearchField>)> {
+    let mut total = 0_u64;
+    let mut matched = BTreeSet::new();
+    for word in words {
+        let note = notes.iter().filter_map(|n| field_score(word, n)).max();
+        let scores = [
+            (SearchField::Title, field_score(word, title)),
+            (SearchField::Body, field_score(word, body)),
+            (SearchField::Notes, note),
+        ];
+        let mut found = false;
+        for (field, score) in scores {
+            if let Some(score) = score {
+                found = true;
+                matched.insert(field);
+                total = total.saturating_add(score);
+            }
+        }
+        if !found {
+            return None;
+        }
     }
-    let occurrences = words.iter().filter(|w| query.contains(w)).count();
-    Some((occurrences, core::cmp::Reverse(words.len())))
+    (!words.is_empty()).then_some((total, matched))
 }
 
 fn count(n: u32) -> StoreResult<usize> {
@@ -1009,44 +1065,34 @@ impl Store for MemStore {
     ) -> StoreResult<Vec<SearchHit>> {
         let st = self.lock();
         st.known(project)?;
-        let query = terms(text.as_str());
+        let query = words(text.as_str());
         let mut hits = Vec::new();
         for task in st
             .tasks
             .values()
             .filter(|t| project.is_none_or(|p| t.id.project == *p))
         {
-            let title = match_score(&query, task.title.as_str());
-            let body = match_score(&query, &task.body);
-            let notes = st
+            let notes: Vec<Vec<String>> = st
                 .notes
                 .iter()
                 .filter(|n| n.task == task.id)
-                .filter_map(|n| match_score(&query, &n.body))
-                .max();
-            let matched: BTreeSet<SearchField> = [
-                (SearchField::Title, title),
-                (SearchField::Body, body),
-                (SearchField::Notes, notes),
-            ]
-            .into_iter()
-            .filter_map(|(f, s)| s.map(|_| f))
-            .collect();
-            // Ranked by the first field that matched, then that field's score.
-            let ranked = match matched.first() {
-                Some(SearchField::Title) => title,
-                Some(SearchField::Body) => body,
-                _ => notes,
-            };
-            if let (Some(first), Some(score)) = (matched.first().copied(), ranked) {
-                hits.push((first, core::cmp::Reverse(score), task.id.clone(), matched));
+                .map(|n| terms(&n.body))
+                .collect();
+            if let Some((score, matched)) = task_search(
+                &query,
+                &terms(task.title.as_str()),
+                &terms(&task.body),
+                &notes,
+            ) {
+                // Highest summed score first, then by id, as the trait promises.
+                hits.push((core::cmp::Reverse(score), task.id.clone(), matched));
             }
         }
         hits.sort();
         Ok(hits
             .into_iter()
             .take(count(limit.get())?)
-            .map(|(_, _, task, matched)| SearchHit { task, matched })
+            .map(|(_, task, matched)| SearchHit { task, matched })
             .collect())
     }
 

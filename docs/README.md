@@ -34,10 +34,17 @@ Start with the [overview](overview.md). The docs were first written as one desig
 | [0002](decisions/0002-openapi-3-2-contract.md) | The HTTP API is an OpenAPI 3.2 contract, generated from the Rust types |
 | [0003](decisions/0003-claims-are-leases-with-epochs.md) | Claims are leases with a token and an epoch |
 | [0004](decisions/0004-notifications-from-the-change-feed.md) | Notifications are read from SurrealDB's change feed |
+| [0005](decisions/0005-surrealdb-review-decisions.md) | What the SurrealDB documentation review changed: the editor role stated and guarded, the root user from the unit, a `STRICT` database with guards, all-words search, deploys that stop `musterd`, bounded memory and transactions |
 
 ## Phase 0 spikes
 
 Nine checks run against SurrealDB 4.0.1, systemd and Tailscale before any code, each with its commands and output: [P0.1](spikes/p0-1.md) to [P0.9](spikes/p0-9.md), listed with their verdicts in the [roadmap](roadmap.md#phase-0-spikes), and [Gate 0's load of the completed schema sketch](spikes/gate-0-schema.md).
+
+## Reviews
+
+| Review | Covers |
+| --- | --- |
+| [SurrealDB documentation](reviews/surrealdb-docs.md) | The official manual read against every SurrealDB claim in the design, with tests on 4.0.1; its decisions are [ADR 0005](decisions/0005-surrealdb-review-decisions.md) |
 
 ## Development
 

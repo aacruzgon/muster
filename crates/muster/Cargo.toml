@@ -30,6 +30,7 @@ path = "src/main.rs"
 
 [dev-dependencies]
 muster-testkit = { workspace = true, features = ["embedded"] }
+musterd = { path = "../musterd" }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 proptest.workspace = true
 insta.workspace = true

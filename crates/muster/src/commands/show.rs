@@ -1,16 +1,143 @@
 //! `muster show`: one task with its links, claim, notes and history.
-//!
-//! A stub: C2 builds it (docs/roadmap.md). Its arguments are declared in
-//! [`crate::cli`]; this file is all that task edits.
+
+use muster_api::TaskDetail;
 
 use super::Context;
+use super::shared::{self, Host, format};
 use crate::cli::ShowArgs;
 use crate::error::CliError;
 
 /// Runs the command.
 ///
 /// # Errors
-/// Until C2 builds it, always [`CliError::NotBuilt`].
-pub fn run(_ctx: &Context, _args: &ShowArgs) -> Result<(), CliError> {
-    Err(CliError::NotBuilt { command: "show" })
+/// What the request fails with: exit 2 for a task that doesn't exist.
+pub fn run(ctx: &Context, args: &ShowArgs) -> Result<(), CliError> {
+    shared::with_process(|host| execute(ctx, args, host))
+}
+
+pub(super) fn execute(ctx: &Context, args: &ShowArgs, host: &mut Host<'_>) -> Result<(), CliError> {
+    let mut query = Vec::new();
+    if args.events {
+        query.push(("events", "true".to_owned()));
+    }
+    if args.notes {
+        query.push(("notes", "true".to_owned()));
+    }
+    let detail: TaskDetail = shared::get(ctx, &shared::task_path(&args.id, ""), &query)?;
+    host.emit(ctx.json, &detail, |out| format::detail(out, &detail))
+}
+
+#[cfg(test)]
+mod tests {
+    use muster_api::{LinkView, TaskDetail};
+    use muster_core::{EventVerb, ExitCode, LinkKind, NoteKind};
+
+    use crate::commands::shared::testing::{Env, Rig};
+
+    fn rig_with_task() -> Rig {
+        let rig = Rig::new();
+        rig.add_project("uwb");
+        rig.run(&[
+            "--project",
+            "uwb",
+            "create",
+            "Fix the relay",
+            "--body",
+            "It drops frames.",
+            "--label",
+            "relay",
+            "--acceptance",
+            "no drops",
+            "--file",
+            "src/relay.rs",
+            "-p",
+            "1",
+        ])
+        .out();
+        rig
+    }
+
+    #[test]
+    fn shows_the_task_in_full_and_json_parses_back_into_the_view() {
+        let rig = rig_with_task();
+        let d: TaskDetail = rig.run(&["--json", "show", "uwb-1"]).json();
+        assert_eq!(d.task.title.as_str(), "Fix the relay");
+        assert_eq!(d.task.priority.get(), 1);
+        assert_eq!(d.task.acceptance, ["no drops"]);
+        assert!(d.notes.is_none() && d.events.is_none());
+
+        let text = rig.run(&["show", "uwb-1"]);
+        let text = text.out();
+        for expected in [
+            "uwb-1  Fix the relay",
+            "status    open",
+            "priority  1",
+            "labels    relay",
+            "It drops frames.",
+            "- no drops",
+            "- src/relay.rs",
+        ] {
+            assert!(text.contains(expected), "{expected}: {text}");
+        }
+    }
+
+    #[test]
+    fn links_notes_and_events_come_when_asked_for() {
+        let rig = rig_with_task();
+        rig.create("uwb", "second");
+        rig.run(&["link", "uwb-1", "blocks", "uwb-2"]).out();
+        rig.run_in(
+            &["note", "uwb-1", "--kind", "finding"],
+            "found it",
+            &Env::default(),
+        )
+        .out();
+        let d: TaskDetail = rig
+            .run(&["--json", "show", "uwb-1", "--notes", "--events"])
+            .json();
+        assert_eq!(
+            d.links,
+            [LinkView {
+                kind: LinkKind::Blocks,
+                from: "uwb-1".parse().unwrap(),
+                to: "uwb-2".parse().unwrap()
+            }]
+        );
+        let notes = d.notes.unwrap();
+        assert_eq!(
+            (notes[0].kind, notes[0].body.as_str()),
+            (NoteKind::Finding, "found it")
+        );
+        assert!(
+            d.events
+                .unwrap()
+                .iter()
+                .any(|e| e.verb == EventVerb::Created)
+        );
+
+        let text = rig.run(&["show", "uwb-1", "--notes", "--events"]);
+        let text = text.out();
+        assert!(text.contains("uwb-1 blocks uwb-2"), "{text}");
+        assert!(text.contains("mac:human (finding):"), "{text}");
+        assert!(text.contains("    found it"), "{text}");
+        assert!(text.contains("events"), "{text}");
+    }
+
+    #[test]
+    fn a_task_that_doesnt_exist_is_exit_2() {
+        let rig = rig_with_task();
+        assert_eq!(rig.run(&["show", "uwb-9"]).code(), ExitCode::NotFound);
+    }
+
+    #[test]
+    fn a_claimed_task_shows_its_holder_and_never_a_token() {
+        let rig = rig_with_task();
+        let claim = rig.claim_as("w-1", &"uwb-1".parse().unwrap());
+        let out = rig.run(&["show", "uwb-1"]);
+        let json = rig.run(&["--json", "show", "uwb-1"]);
+        for text in [out.out(), json.out()] {
+            assert!(text.contains("mac:w-1"), "{text}");
+            assert!(!text.contains(claim.token.expose()), "{text}");
+        }
+    }
 }

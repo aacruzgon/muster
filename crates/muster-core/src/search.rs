@@ -67,9 +67,12 @@ impl fmt::Display for SearchText {
     }
 }
 
-/// Where a search hit matched. Ordered as hits are ranked: a task whose title matched
-/// comes before one matched only in its body, and that before one matched only in its
-/// notes.
+/// Where a search hit matched: the fields in which any word of the search text was
+/// found. A task is a hit only when every word appears somewhere in it, so a hit's
+/// fields together cover every word, and one hit may name several fields. The order
+/// of the variants (title, body, notes) is only the order a set of them is listed in;
+/// it is not a ranking. Hits are ranked by their summed BM25 scores, which the store
+/// tests only against SurrealDB (roadmap S6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
@@ -109,7 +112,7 @@ mod tests {
     }
 
     #[test]
-    fn fields_rank_title_then_body_then_notes() {
+    fn fields_list_as_title_body_notes() {
         assert!(SearchField::Title < SearchField::Body);
         assert!(SearchField::Body < SearchField::Notes);
         assert_eq!(

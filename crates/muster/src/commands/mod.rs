@@ -11,7 +11,7 @@ use muster_core::{AgentId, AgentKind, ProjectKey};
 
 use crate::cli::{Cli, Command, Globals};
 use crate::client::Client;
-use crate::config::{Environment, Settings, agent_id, resolve_project};
+use crate::config::{Environment, ServerUrl, Settings, agent_id, resolve_project};
 use crate::error::CliError;
 
 pub mod block;
@@ -48,6 +48,7 @@ pub struct Context {
     pub client: Client,
     /// `--json`: print one JSON document on stdout.
     pub json: bool,
+    server: ServerUrl,
     project: Option<ProjectKey>,
     environment: Environment,
 }
@@ -66,6 +67,7 @@ impl Context {
         // terminal; a named agent's kind isn't known to the CLI.
         let kind = globals.agent.is_none().then_some(AgentKind::Human);
         Ok(Self {
+            server: settings.server.clone(),
             client: Client::new(settings.server, settings.token, identity, kind),
             json: globals.json,
             project: globals.project.clone(),
@@ -76,6 +78,12 @@ impl Context {
     /// The agent this invocation acts as: `<machine>:<name>`.
     pub const fn agent(&self) -> &AgentId {
         self.client.agent()
+    }
+
+    /// The server the client talks to, as `config.toml` names it: what keys anything
+    /// the CLI keeps between runs, such as the project cache.
+    pub const fn server(&self) -> &ServerUrl {
+        &self.server
     }
 
     /// The project, in the documented order: `--project`, then the current repo's

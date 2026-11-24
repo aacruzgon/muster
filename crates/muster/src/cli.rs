@@ -303,6 +303,9 @@ pub struct ReleaseArgs {
     /// A note to leave; `-` reads it from stdin.
     #[arg(long)]
     pub note: Option<String>,
+    /// The note's kind; `rex-agent close` leaves the worker's last report as a `report`.
+    #[arg(long, value_enum, default_value_t = NoteKindArg::Progress, requires = "note")]
+    pub note_kind: NoteKindArg,
 }
 
 /// The claim token while you hold the task, or `--force` to act on a task another

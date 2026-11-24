@@ -5,6 +5,7 @@ The largest risk is the storage engine itself. SurrealKV became the only on-disk
 | Risk | Impact | Mitigation |
 | --- | --- | --- |
 | A SurrealKV bug corrupts the database | Lost or wrong task state | Exports checked by `restore-test` every hour; the nightly fault tests; restore runbook |
+| A bug in `musterd` sends a schema statement: the editor role it signs in as can redefine or drop any table, `task` with its records included | The schema or every task lost or rewritten | No `DEFINE`, `ALTER` or `REMOVE` in the store's queries, checked by a test; the schema checked against the binary at startup and by `muster doctor`; database guards for tasks and events; the hourly export as the recovery ([Security](security.md#surrealdb-credentials)) |
 | A SurrealDB release changes behaviour Muster relies on | Upgrade breaks claims or queries | Pinned versions; CI runs the suite on the newest release nightly; upgrades only by the procedure in [Versioning](versioning.md) |
 | The PC is down for a long time | No agent can claim work | Manual fallback to the Mac from the last export ([Topology](topology.md)) |
 | Mac sleep expires leases and work gets done twice | Wasted agent time | Old holders may revive an untaken expired lease; a worker told "lease lost" stops at once |
@@ -18,7 +19,7 @@ The largest risk is the storage engine itself. SurrealKV became the only on-disk
 ## Open questions
 
 - [ ] 1\. **Name.** "Muster" is a working name. The repository exists now, but nothing depends on the name yet, so changing it costs only a rename of the repository, the crates and the binaries.
-- [ ] 2\. **Sudo steps on the PC.** You run: `loginctl enable-linger acruzgon` (off today, [P0.7](spikes/p0-7.md)), creating the `muster` system user, `/opt/muster` and `/var/lib/muster`, and installing `muster-surreal.service` ([Operations](operations.md#install-and-update)). One step is by hand in the Tailscale admin console instead: disabling key expiry for the PC and the Mac, whose keys expire on 2027-04-04.
+- [ ] 2\. **Sudo steps on the PC.** You run: `loginctl enable-linger acruzgon` (off today, [P0.7](spikes/p0-7.md)), creating the `muster` system user, `/opt/muster`, `/var/lib/muster` and `/etc/muster/root.pass`, and installing `muster-surreal.service` with its wrapper ([Operations](operations.md#install-and-update)). One step is by hand in the Tailscale admin console instead: disabling key expiry for the PC and the Mac, whose keys expire on 2027-04-04.
 - [ ] 3\. **Codex and the network.** Could Codex workers be allowed network access to the PC alone, so they run `muster` directly instead of through the watcher's `DONE` and `BLOCKED` markers?
 - [ ] 4\. **Review before close.** Should some projects require the orchestrator to approve a close (`close --needs-review`, and a `review` status), or do workers close their own tasks everywhere?
 - [ ] 5\. **First projects.** Which project goes first? Candidates: uwb-positioning, the greenfield server roadmap, MacCU's handoff list. Each has a markdown plan to import.
