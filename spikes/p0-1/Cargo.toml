@@ -1,0 +1,14 @@
+[package]
+name = "p0-1-array-ids"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Phase 0 spike P0.1: array record ids and range scans on SurrealDB 4.0.1"
+
+[dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
+surrealdb = "=4.0.1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+# A standalone project: it stays out of the muster workspace.
+[workspace]
