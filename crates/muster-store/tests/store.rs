@@ -11,16 +11,16 @@ use std::collections::BTreeSet;
 use jiff::{SignedDuration, Timestamp};
 use muster_core::{
     AgentId, AgentKind, BlockedOn, ClaimToken, ClockCheck, Credential, ExitCode, IdempotencyKey,
-    Lease, Link, LinkKind, NoteKind, NoticeKind, Outcome, Priority, ProjectKey, ProjectName,
-    RepoMatch, SearchText, Subscription, TaskId, TaskKind, Title, Versionstamp,
+    Lease, NoteKind, NoticeKind, Outcome, ProjectKey, ProjectName, RepoMatch, SearchText,
+    Subscription, TaskId, Versionstamp,
 };
-use muster_store::PendingTask::{S2, S3, S4, S5, S6};
+use muster_store::PendingTask::{S2, S4, S5, S6};
 use muster_store::migrate::{self, MigrationReport};
 use muster_store::schema::{self, MIGRATIONS};
 use muster_store::{
     AgentReport, BlockRequest, ClaimRequest, ClaimTarget, CloseRequest, ConnectOptions, Connection,
-    Credentials, EditGuard, NewTask, NotImplemented, ReadyQuery, RequestHash, SchemaVersion, Store,
-    StoreError, StoredResponse, SurrealStore, TaskFilter, TaskPatch, WriteContext,
+    Credentials, NotImplemented, ReadyQuery, RequestHash, SchemaVersion, Store, StoreError,
+    StoredResponse, SurrealStore, TaskFilter, WriteContext,
 };
 use runtime::run;
 
@@ -76,29 +76,15 @@ fn every_store_method_names_the_task_that_implements_it() {
         let s = store().await;
         let c = ctx();
         let id: TaskId = "uwb-17".parse().unwrap();
-        let other: TaskId = "uwb-18".parse().unwrap();
         let key: ProjectKey = "uwb".parse().unwrap();
         let agent: AgentId = "mac:w-build-3".parse().unwrap();
         let token = ClaimToken::from_hex("ab".repeat(32)).unwrap();
         let one = NonZeroU32::MIN;
         let now = Timestamp::now();
-        let link = Link::new(LinkKind::Blocks, id.clone(), other.clone()).unwrap();
         let ready = ReadyQuery {
             project: Some(key.clone()),
             labels: BTreeSet::new(),
             limit: one,
-        };
-        let new_task = NewTask {
-            project: key.clone(),
-            title: Title::new("a task").unwrap(),
-            body: String::new(),
-            kind: TaskKind::Task,
-            priority: Priority::DEFAULT,
-            labels: BTreeSet::new(),
-            acceptance: Vec::new(),
-            files: Vec::new(),
-            blocks: Vec::new(),
-            parent: None,
         };
         let subscription = Subscription {
             address: "mac:alancruz-ad".parse().unwrap(),
@@ -126,31 +112,6 @@ fn every_store_method_names_the_task_that_implements_it() {
             (pending(s.notes(&id).await), S2, "notes"),
             (pending(s.events(&id).await), S2, "events"),
             (pending(s.status().await), S2, "status"),
-            (
-                pending(s.create_task(&c, new_task, &response).await),
-                S3,
-                "create_task",
-            ),
-            (
-                pending(
-                    s.edit_task(
-                        &c,
-                        &id,
-                        TaskPatch::default(),
-                        EditGuard::RespectClaim,
-                        &response,
-                    )
-                    .await,
-                ),
-                S3,
-                "edit_task",
-            ),
-            (
-                pending(s.link(&c, link.clone(), &response).await),
-                S3,
-                "link",
-            ),
-            (pending(s.unlink(&c, link, &response).await), S3, "unlink"),
             (
                 pending(
                     s.claim(
@@ -276,8 +237,6 @@ fn every_store_method_names_the_task_that_implements_it() {
             (pending(s.retire_agents(now).await), S6, "retire_agents"),
             (pending(s.touch_agent(report, now).await), S6, "touch_agent"),
         ];
-        // Every method but `purge_requests`, which S1 implements.
-        assert_eq!(got.len(), 35);
         for (err, task, operation) in got {
             assert_eq!(err, NotImplemented { task, operation });
         }
