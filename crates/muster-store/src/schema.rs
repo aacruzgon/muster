@@ -140,8 +140,14 @@ mod tests {
             "{first}"
         );
         let file = MIGRATIONS[0].text();
-        let body = &file[file.find("-- project:uwb").unwrap()..];
+        let (header, body) = file.split_at(file.find("-- project:uwb").unwrap());
         assert_eq!(body.trim(), rest.trim());
+        // The header above the sketch's part is comments only, so no statement escapes the
+        // comparison.
+        for line in header.lines() {
+            let line = line.trim();
+            assert!(line.is_empty() || line.starts_with("--"), "{line}");
+        }
         // Every definition can run twice.
         for line in body.lines().filter(|l| l.starts_with("DEFINE")) {
             assert!(line.contains(" IF NOT EXISTS "), "{line}");
