@@ -875,6 +875,37 @@ mod tests {
         }
     }
 
+    #[test]
+    fn busy_with_retry_after_is_the_callers_to_repeat_not_retried_here() {
+        // docs/concurrency.md: `musterd` has already retried its conflict; the CLI
+        // retries only a transport error or a timeout, and exit 5 tells the agent to
+        // try again after a second.
+        let busy = serde_json::to_string(&Problem::new(ExitCode::Busy, "busy").unwrap()).unwrap();
+        let server = TestServer::start(vec![
+            Act::Answer {
+                status: 503,
+                headers: vec![
+                    ("Content-Type", "application/problem+json".into()),
+                    ("Retry-After", "1".into()),
+                ],
+                body: busy,
+            },
+            ok("{}"),
+        ]);
+        let start = Instant::now();
+        let e = client(&server)
+            .write::<_, serde_json::Value>(
+                Method::Post,
+                "/tasks/uwb-1/close",
+                &serde_json::json!({}),
+            )
+            .unwrap_err();
+        assert_eq!(e.exit_code(), ExitCode::Busy, "{e}");
+        assert!(matches!(e, ClientError::Server(_)), "{e}");
+        assert_eq!(server.seen().len(), 1);
+        assert!(start.elapsed() < Duration::from_millis(500));
+    }
+
     fn reply(status: u16, body: &str) -> Reply {
         Reply {
             status,
