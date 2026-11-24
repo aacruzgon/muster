@@ -732,6 +732,100 @@ mod tests {
     }
 
     #[test]
+    fn an_expired_last_claim_from_an_older_epoch_is_claimed_since_not_revived() {
+        // The task was claimed again (epoch 2) without that claim reaching last_claim:
+        // the epoch guard alone stands between A's old token and a revive.
+        let moved_on = task(TaskState::Open, 2, Some(last('a', 1, ClaimEnd::Expired)));
+        assert_eq!(
+            decide_renewal(&tok('a'), &moved_on, READY, t(NOW), &LeasePolicy::default()),
+            RenewDecision::Lost(LeaseLost::ClaimedSince)
+        );
+        assert_eq!(
+            decide_holder_action(
+                HolderAction::Close(Outcome::Done),
+                &Credential::Token(tok('a')),
+                &moved_on,
+                READY,
+                t(NOW)
+            ),
+            Err(HolderRefusal::LeaseLost(LeaseLost::ClaimedSince))
+        );
+    }
+
+    #[test]
+    fn force_on_a_task_nobody_holds_follows_the_lifecycle() {
+        let open = task(TaskState::Open, 0, None);
+        assert_eq!(
+            decide_holder_action(
+                HolderAction::Close(Outcome::Done),
+                &Credential::Force,
+                &open,
+                READY,
+                t(NOW)
+            ),
+            Err(HolderRefusal::Rule(RuleViolation::DoneNeedsClaim))
+        );
+        assert_eq!(
+            decide_holder_action(
+                HolderAction::Block,
+                &Credential::Force,
+                &open,
+                READY,
+                t(NOW)
+            ),
+            Ok(HolderDecision::Apply {
+                to: Status::Blocked
+            })
+        );
+        let closed = task(
+            TaskState::Closed(crate::task::Closure {
+                outcome: Outcome::Wontfix,
+                report: None,
+            }),
+            0,
+            None,
+        );
+        assert_eq!(
+            decide_holder_action(
+                HolderAction::Block,
+                &Credential::Force,
+                &closed,
+                Readiness::NotReady(NotReady::Closed),
+                t(NOW)
+            ),
+            Err(HolderRefusal::Rule(RuleViolation::NotAllowedFrom {
+                action: Action::Block,
+                from: Status::Closed
+            }))
+        );
+    }
+
+    #[test]
+    fn a_holder_repeating_its_claim_on_its_own_expired_lease_is_refused_once_it_cant_be_claimed() {
+        let mine = claim('a', 1, "2026-11-24T00:15:00Z");
+        let facts = ReadinessFacts {
+            status: Status::InProgress,
+            kind: TaskKind::Task,
+            claim: Some(&mine),
+            blocker_statuses: &[Status::Open],
+            defer_until: None,
+            parent_defer_until: None,
+            now: t(NOW),
+        };
+        let holder: AgentId = "mac:a".parse().unwrap();
+        assert_eq!(
+            decide_claim(&holder, &facts),
+            ClaimDecision::Refuse(NotReady::WaitingOnBlockers { open: 1 })
+        );
+        // While the lease is live, the holder gets its claim back whatever the blockers.
+        let live = ReadinessFacts {
+            now: t("2026-11-24T00:10:00Z"),
+            ..facts
+        };
+        assert_eq!(decide_claim(&holder, &live), ClaimDecision::AlreadyYours);
+    }
+
+    #[test]
     fn a_holder_repeating_its_claim_on_its_own_expired_lease_keeps_its_token() {
         let mine = claim('a', 1, "2026-11-24T00:15:00Z");
         let facts = ReadinessFacts {

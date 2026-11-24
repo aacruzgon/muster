@@ -811,6 +811,11 @@ mod tests {
                 "status and claim",
             ),
             ("status", serde_json::json!("blocked"), "status and blocked"),
+            (
+                "blocked",
+                serde_json::json!({"reason": "r", "on": "person", "since": "2026-11-24T00:00:00Z"}),
+                "status and blocked",
+            ),
             ("outcome", serde_json::json!("done"), "status and outcome"),
             ("report", serde_json::json!("x"), "status and outcome"),
         ];
@@ -845,5 +850,24 @@ mod tests {
             assert_eq!(Task::new(p), Err(want));
         }
         assert!(Task::new(parts(TaskState::Open, 1, Some(last(1, ClaimEnd::Expired)))).is_ok());
+    }
+
+    #[test]
+    fn json_that_breaks_the_epoch_rules_is_refused_on_the_way_in() {
+        let held = serde_json::to_value(
+            Task::new(parts(TaskState::InProgress(a_claim(2)), 2, None)).unwrap(),
+        )
+        .unwrap();
+        let mut stale_claim = held.clone();
+        stale_claim["claim_epoch"] = 3.into();
+        let mut late_last = held;
+        late_last["last_claim"] = serde_json::to_value(last(2, ClaimEnd::Expired)).unwrap();
+        for (j, want) in [
+            (stale_claim, "claim epoch differs"),
+            (late_last, "last claim's epoch"),
+        ] {
+            let err = serde_json::from_value::<Task>(j).unwrap_err().to_string();
+            assert!(err.contains(want), "{err}");
+        }
     }
 }
