@@ -50,9 +50,11 @@ use crate::error::ApiError;
 /// API"). They still come from an allowed peer.
 pub const OPEN_PATHS: [&str; 2] = ["/healthz", "/readyz"];
 
-/// How long a `WhoIs` question may take before the daemon counts as unreachable. A refusal
-/// takes about 365 ms (spike P0.8).
-const WHOIS_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a `WhoIs` question may take before the daemon counts as unreachable (exit 6).
+/// A known peer's answer takes about 0.5 ms and a refusal about 365 ms (spike P0.8), and
+/// the CLI gives up after 3 s (docs/topology.md, "When something is down"), so the server
+/// stops waiting before the client has gone.
+const WHOIS_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// The `LocalAPI`'s answer is a few kilobytes; more than this is not a `WhoIs` answer.
 const WHOIS_MAX_BYTES: usize = 256 * 1024;
@@ -1314,6 +1316,26 @@ mod tests {
             SocketWhoIs::new(socket).whois(peer).await,
             Err(WhoIsError::Malformed(_))
         ));
+
+        // A daemon that accepts the connection and never answers: unreachable once the
+        // timeout has passed, and before the CLI's own 3 s.
+        let dir = tempfile::tempdir().unwrap();
+        let silent = dir.path().join("silent.sock");
+        let listener = tokio::net::UnixListener::bind(&silent).unwrap();
+        let held = tokio::spawn(async move {
+            let mut open = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                open.push(stream);
+            }
+        });
+        let started = std::time::Instant::now();
+        let err = SocketWhoIs::new(&silent).whois(peer).await.unwrap_err();
+        let waited = started.elapsed();
+        assert!(matches!(err, WhoIsError::Unreachable(_)), "{err:?}");
+        assert_eq!(WHOIS_TIMEOUT, Duration::from_secs(2));
+        assert!(waited >= WHOIS_TIMEOUT, "gave up after {waited:?}");
+        assert!(waited < Duration::from_secs(3), "gave up after {waited:?}");
+        held.abort();
 
         // No daemon at all.
         let gone = SocketWhoIs::new(dir.path().join("absent.sock"));
