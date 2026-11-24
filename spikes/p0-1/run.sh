@@ -1,18 +1,18 @@
 #!/usr/bin/env bash
-# Reproduces Phase 0 spike P0.1 (docs/spikes/P0.1.md) against a scratch SurrealDB
+# Reproduces Phase 0 spike P0.1 (docs/spikes/p0-1.md) against a scratch SurrealDB
 # 4.0.1 on 127.0.0.1. It starts the server on $PORT (default 18001) with its data
-# under /tmp/muster-P0.1, runs the SurrealQL checks, seeds 50,000 tasks, runs the
+# under /tmp/muster-p0-1, runs the SurrealQL checks, seeds 50,000 tasks, runs the
 # timing program, writes the transcript to results.txt beside this script, then
 # stops its own server and deletes its scratch directory.
 set -euo pipefail
 
-ID=P0.1
+ID=p0-1
 PORT=${PORT:-18001}
 SURREAL=${SURREAL:-$HOME/.local/opt/surreal-4.0.1/surreal}
 PASS="root-$ID"
-SCRATCH=/tmp/muster-$ID
+SCRATCH=${SCRATCH:-/tmp/muster-$ID}
 HERE=$(cd "$(dirname "$0")" && pwd)
-RESULTS=$HERE/results.txt
+RESULTS=${RESULTS:-$HERE/results.txt}
 SQL="$SURREAL sql --endpoint ws://127.0.0.1:$PORT --username root --password $PASS --hide-welcome --json"
 SERVER_PID=
 

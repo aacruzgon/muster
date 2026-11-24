@@ -5,7 +5,7 @@
 //! in numeric order with `ORDER BY id`, measures how a plain range scan (no
 //! `ORDER BY`) orders the same rows, times both through the SurrealDB Rust SDK,
 //! and runs the counter-and-create transaction as one query. `run.sh` starts the
-//! server and calls this; see `docs/spikes/P0.1.md`.
+//! server and calls this; see `docs/spikes/p0-1.md`.
 
 use std::error::Error;
 use std::time::{Duration, Instant};
@@ -52,7 +52,7 @@ async fn main() -> Result<(), BoxError> {
     let endpoint = std::env::args()
         .nth(1)
         .unwrap_or_else(|| "127.0.0.1:18001".to_owned());
-    let password = std::env::var("P0_1_PASS").unwrap_or_else(|_| "root-P0.1".to_owned());
+    let password = std::env::var("P0_1_PASS").unwrap_or_else(|_| "root-p0-1".to_owned());
 
     let db = Surreal::new::<Ws>(endpoint.as_str()).await?;
     db.signin(Root {
