@@ -1,0 +1,456 @@
+//! Each write's success path: what the store is asked, what the answer shows, and who the
+//! event names.
+
+use axum::http::StatusCode;
+use muster_api::Method;
+use muster_core::ExitCode;
+use serde_json::{Value, json};
+
+use super::{App, Req, id, t0};
+
+fn status_of(task: &Value) -> &str {
+    task["status"].as_str().unwrap()
+}
+
+#[tokio::test]
+async fn a_project_is_added_listed_and_mapped_to_a_repository() {
+    let app = App::new();
+    let added = app
+        .post(
+            "/projects",
+            &json!({"key": "uwb", "name": "UWB positioning"}),
+        )
+        .await;
+    added.expect(StatusCode::CREATED);
+    assert_eq!(
+        added.json(),
+        json!({
+            "key": "uwb", "name": "UWB positioning", "repos": [],
+            "next_number": 1, "created_at": (t0() + jiff::SignedDuration::from_millis(10)).to_string()
+        })
+    );
+    let mapped = app
+        .post(
+            "/projects/uwb/repos",
+            &json!({"repo": {"by": "remote", "url": "git@github.com:aacruzgon/uwb.git"}}),
+        )
+        .await;
+    mapped.expect(StatusCode::OK);
+    let mapped_path = app
+        .post(
+            "/projects/uwb/repos",
+            &json!({"repo": {"by": "path", "machine": "mac", "path": "/Users/a/uwb"}}),
+        )
+        .await;
+    mapped_path.expect(StatusCode::OK);
+    assert_eq!(mapped_path.json()["repos"].as_array().unwrap().len(), 2);
+    let listed = app.get("/projects").await;
+    listed.expect(StatusCode::OK);
+    assert_eq!(listed.json()["projects"][0]["key"], "uwb");
+    assert_eq!(listed.json()["projects"][0]["repos"][1]["machine"], "mac");
+}
+
+#[tokio::test]
+async fn a_task_is_created_with_every_field_and_its_edges() {
+    let app = App::new();
+    app.project().await;
+    let epic = app
+        .post(
+            "/tasks",
+            &json!({"project": "uwb", "title": "Epic", "kind": "epic"}),
+        )
+        .await;
+    epic.expect(StatusCode::CREATED);
+    let blocked = app.task("Blocked by the new one").await;
+    let created = app
+        .post(
+            "/tasks",
+            &json!({
+                "project": "uwb", "title": "Ranging", "body": "Do the ranging.",
+                "kind": "bug", "priority": 1, "labels": ["rf", "mac"],
+                "acceptance": ["it ranges"], "files": ["src/range.rs"],
+                "blocks": [blocked.to_string()], "parent": "uwb-1"
+            }),
+        )
+        .await;
+    created.expect(StatusCode::CREATED);
+    let task = created.json();
+    assert_eq!(task["schema"], "muster.task/1");
+    assert_eq!(task["id"], "uwb-3");
+    assert_eq!(task["kind"], "bug");
+    assert_eq!(task["priority"], 1);
+    assert_eq!(task["labels"], json!(["mac", "rf"]));
+    assert_eq!(status_of(&task), "open");
+    assert!(task.get("claim").is_none());
+    let shown = app.get("/tasks/uwb-3").await;
+    let links = shown.json()["links"].clone();
+    assert_eq!(links.as_array().unwrap().len(), 2, "{links}");
+}
+
+#[tokio::test]
+async fn a_task_is_edited_and_a_holder_refuses_another_agents_edit() {
+    let app = App::new();
+    app.project().await;
+    let task = app.task("Old title").await;
+    let edited = app
+        .patch(
+            &format!("/tasks/{task}"),
+            &json!({"title": "New title", "priority": 0, "add_labels": ["a"], "acceptance": ["x"]}),
+        )
+        .await;
+    edited.expect(StatusCode::OK);
+    assert_eq!(edited.json()["title"], "New title");
+    assert_eq!(edited.json()["labels"], json!(["a"]));
+
+    app.claim("mac:holder", &task).await;
+    let refused = app
+        .send(
+            Req::write(
+                Method::Patch,
+                &format!("/tasks/{task}"),
+                &json!({"title": "Hijack"}),
+            )
+            .agent("mac:other")
+            .key("\"e1\""),
+        )
+        .await;
+    let problem = refused.expect_problem(ExitCode::AlreadyClaimed);
+    assert!(
+        problem.detail().contains("mac:holder"),
+        "{}",
+        problem.detail()
+    );
+    let forced = app
+        .send(
+            Req::write(
+                Method::Patch,
+                &format!("/tasks/{task}"),
+                &json!({"title": "Forced", "force": true}),
+            )
+            .agent("mac:other")
+            .key("\"e2\""),
+        )
+        .await;
+    forced.expect(StatusCode::OK);
+    assert_eq!(forced.json()["title"], "Forced");
+}
+
+#[tokio::test]
+async fn an_edge_is_added_and_removed() {
+    let app = App::new();
+    app.project().await;
+    let (a, b) = (app.task("a").await, app.task("b").await);
+    let linked = app
+        .post(
+            &format!("/tasks/{a}/links"),
+            &json!({"kind": "blocks", "to": b.to_string()}),
+        )
+        .await;
+    linked.expect(StatusCode::CREATED);
+    assert_eq!(
+        linked.json(),
+        json!({"kind": "blocks", "from": a.to_string(), "to": b.to_string()})
+    );
+    let unlinked = app.delete(&format!("/tasks/{a}/links/blocks/{b}")).await;
+    unlinked.expect(StatusCode::NO_CONTENT);
+    assert_eq!(unlinked.text(), "");
+    assert_eq!(
+        app.get(&format!("/tasks/{a}")).await.json()["links"],
+        json!([])
+    );
+}
+
+#[tokio::test]
+async fn claim_renew_release_close_and_the_token_in_between() {
+    let app = App::new();
+    app.project().await;
+    let task = app.task("Work").await;
+    let claimed = app
+        .post(&format!("/tasks/{task}/claim"), &json!({"lease": "10m"}))
+        .await;
+    claimed.expect(StatusCode::OK);
+    let claim = claimed.json();
+    let token = claim["token"].as_str().unwrap().to_owned();
+    assert_eq!(claim["task"], task.to_string());
+    assert_eq!(claim["mode"], "fresh");
+    assert_eq!(claim["repeat"], "new");
+    assert_eq!(claim["epoch"], 1);
+    assert_eq!(
+        claim["lease_until"],
+        (app.clock.now() + jiff::SignedDuration::from_mins(10)).to_string()
+    );
+
+    // No other answer carries the token.
+    let shown = app
+        .get(&format!("/tasks/{task}?events=true&notes=true"))
+        .await;
+    assert!(!shown.text().contains(&token), "{}", shown.text());
+    let listed = app.get("/tasks").await;
+    assert!(!listed.text().contains(&token));
+    assert_eq!(shown.json()["task"]["claim"]["agent"], "mac:w1");
+
+    let renewed = app
+        .post(
+            &format!("/tasks/{task}/renew"),
+            &json!({"token": token, "lease": "20m"}),
+        )
+        .await;
+    renewed.expect(StatusCode::OK);
+    assert_eq!(renewed.json()["mode"], "extended");
+    assert_eq!(
+        renewed.json()["lease_until"],
+        (app.clock.now() + jiff::SignedDuration::from_mins(20)).to_string()
+    );
+
+    let released = app
+        .post(
+            &format!("/tasks/{task}/release"),
+            &json!({"token": token, "note": "back to you", "note_kind": "report"}),
+        )
+        .await;
+    released.expect(StatusCode::OK);
+    assert_eq!(status_of(&released.json()), "open");
+    let notes = app.get(&format!("/tasks/{task}?notes=true")).await.json();
+    assert_eq!(notes["notes"][0]["kind"], "report");
+    assert_eq!(notes["notes"][0]["body"], "back to you");
+    assert_eq!(notes["notes"][0]["author"], "mac:w1");
+
+    let token = app.claim("mac:w1", &task).await;
+    let closed = app
+        .post(
+            &format!("/tasks/{task}/close"),
+            &json!({"token": token, "outcome": "done", "report": "all done"}),
+        )
+        .await;
+    closed.expect(StatusCode::OK);
+    let closed = closed.json();
+    assert_eq!(status_of(&closed), "closed");
+    assert_eq!(closed["outcome"], "done");
+    assert_eq!(closed["report"], "all done");
+}
+
+#[tokio::test]
+async fn claim_with_no_id_takes_the_top_ready_task_and_never_an_epic() {
+    let app = App::new();
+    app.project().await;
+    app.post(
+        "/tasks",
+        &json!({"project": "uwb", "title": "Epic", "kind": "epic", "priority": 0}),
+    )
+    .await
+    .expect(StatusCode::CREATED);
+    let task = app.task("Ordinary").await;
+    let claimed = app
+        .post("/claims", &json!({"project": "uwb", "lease": "5m"}))
+        .await;
+    claimed.expect(StatusCode::OK);
+    assert_eq!(claimed.json()["task"], task.to_string());
+    // Nothing else is ready: the epic is never handed out.
+    let nothing = app.post("/claims", &json!({})).await;
+    nothing.expect_problem(ExitCode::NotFound);
+    assert_eq!(nothing.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_task_is_blocked_unblocked_deferred_closed_and_reopened() {
+    let app = App::new();
+    app.project().await;
+    let task = app.task("Work").await;
+    let blocked = app
+        .post(
+            &format!("/tasks/{task}/block"),
+            &json!({"on": "person", "reason": "waiting for an answer"}),
+        )
+        .await;
+    blocked.expect(StatusCode::OK);
+    assert_eq!(status_of(&blocked.json()), "blocked");
+    assert_eq!(blocked.json()["blocked"]["on"], "person");
+    let unblocked = app
+        .post(&format!("/tasks/{task}/unblock"), &json!({}))
+        .await;
+    unblocked.expect(StatusCode::OK);
+    assert_eq!(status_of(&unblocked.json()), "open");
+
+    let deferred = app
+        .post(
+            &format!("/tasks/{task}/defer"),
+            &json!({"until": "2027-01-01T00:00:00Z"}),
+        )
+        .await;
+    deferred.expect(StatusCode::OK);
+    assert_eq!(deferred.json()["defer_until"], "2027-01-01T00:00:00Z");
+    let ready = app.get("/ready").await.json();
+    assert!(ready["tasks"].as_array().unwrap().is_empty(), "{ready}");
+    let cleared = app
+        .post(&format!("/tasks/{task}/defer"), &json!({"until": null}))
+        .await;
+    cleared.expect(StatusCode::OK);
+    assert!(cleared.json().get("defer_until").is_none());
+
+    let closed = app
+        .post(
+            &format!("/tasks/{task}/close"),
+            &json!({"outcome": "wontfix", "report": "no"}),
+        )
+        .await;
+    closed.expect(StatusCode::OK);
+    let reopened = app
+        .post(
+            &format!("/tasks/{task}/reopen"),
+            &json!({"why": "it matters after all"}),
+        )
+        .await;
+    reopened.expect(StatusCode::OK);
+    assert_eq!(status_of(&reopened.json()), "open");
+    let notes = app.get(&format!("/tasks/{task}?notes=true")).await.json();
+    let bodies: Vec<_> = notes["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["body"].as_str().unwrap())
+        .collect();
+    assert!(bodies.contains(&"it matters after all"), "{bodies:?}");
+}
+
+#[tokio::test]
+async fn a_note_is_added_by_the_caller() {
+    let app = App::new();
+    app.project().await;
+    let task = app.task("Work").await;
+    let note = app
+        .send(
+            Req::write(
+                Method::Post,
+                &format!("/tasks/{task}/notes"),
+                &json!({"kind": "finding", "body": "the sky is blue"}),
+            )
+            .agent("mac:noter")
+            .key("\"n1\""),
+        )
+        .await;
+    note.expect(StatusCode::CREATED);
+    assert_eq!(
+        note.json(),
+        json!({
+            "task": task.to_string(), "author": "mac:noter", "kind": "finding",
+            "body": "the sky is blue", "created_at": note.json()["created_at"]
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_subscription_is_added_replaced_and_removed() {
+    let app = App::new();
+    app.project().await;
+    let subscribed = app
+        .post(
+            "/subscriptions",
+            &json!({"address": "mac:alancruz-ad", "project": "uwb"}),
+        )
+        .await;
+    subscribed.expect(StatusCode::OK);
+    // No notices asked for means all four.
+    assert_eq!(
+        subscribed.json()["notices"],
+        json!(["ready", "blocked", "closed", "expired"])
+    );
+    let replaced = app
+        .post(
+            "/subscriptions",
+            &json!({"address": "mac:alancruz-ad", "project": "uwb", "notices": ["closed"],
+                    "expires_at": "2027-01-01T00:00:00Z"}),
+        )
+        .await;
+    replaced.expect(StatusCode::OK);
+    assert_eq!(replaced.json()["notices"], json!(["closed"]));
+    let removed = app
+        .delete("/subscriptions/mac%3Aalancruz-ad?project=uwb")
+        .await;
+    removed.expect(StatusCode::NO_CONTENT);
+    let again = app
+        .delete("/subscriptions/mac%3Aalancruz-ad?project=uwb")
+        .await;
+    again.expect(StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn an_event_names_the_caller_and_its_machine_never_the_body() {
+    let app = App::new();
+    app.project().await;
+    let created = app
+        .send(
+            Req::write(
+                Method::Post,
+                "/tasks",
+                &json!({"project": "uwb", "title": "From the PC"}),
+            )
+            .debian("debian:builder")
+            .key("\"d1\""),
+        )
+        .await;
+    created.expect(StatusCode::CREATED);
+    let task = id("uwb-1");
+    let events = app.get(&format!("/tasks/{task}?events=true")).await.json()["events"].clone();
+    assert_eq!(events[0]["verb"], "created");
+    assert_eq!(events[0]["actor"], json!({"agent": "debian:builder"}));
+    let event = events[0]["id"].as_str().unwrap().parse().unwrap();
+    assert_eq!(
+        app.store.event_machine(&event),
+        Some("debian".parse().unwrap())
+    );
+
+    // A body can't name an actor or a machine: the field isn't there to send.
+    for forged in [
+        json!({"actor": "mac:boss"}),
+        json!({"machine": "mac"}),
+        json!({"agent": "mac:boss"}),
+    ] {
+        let mut body = json!({"project": "uwb", "title": "Forged"});
+        body.as_object_mut()
+            .unwrap()
+            .extend(forged.as_object().unwrap().clone());
+        app.post("/tasks", &body)
+            .await
+            .expect_problem(ExitCode::BadInput);
+    }
+}
+
+#[tokio::test]
+async fn an_agent_is_recorded_on_its_first_request_with_what_it_reports() {
+    let app = App::new();
+    app.project().await;
+    app.send(
+        Req::get("/projects")
+            .agent("mac:w-build-3")
+            .header("muster-agent-kind", "codex")
+            .header("muster-agent-model", "gpt-5.6")
+            .header("muster-agent-run", "run-7"),
+    )
+    .await
+    .expect(StatusCode::OK);
+    let recorded = app.store.agent(&"mac:w-build-3".parse().unwrap()).unwrap();
+    assert_eq!(recorded.kind, muster_core::AgentKind::Codex);
+    assert_eq!(recorded.model.as_deref(), Some("gpt-5.6"));
+    assert_eq!(recorded.rex_agent_run.as_deref(), Some("run-7"));
+    // A request that names no kind comes from a person or a script.
+    app.send(Req::get("/projects").agent("mac:someone")).await;
+    assert_eq!(
+        app.store
+            .agent(&"mac:someone".parse().unwrap())
+            .unwrap()
+            .kind,
+        muster_core::AgentKind::Human
+    );
+}
+
+#[tokio::test]
+async fn export_and_import_say_they_are_not_built_rather_than_pretend() {
+    let app = App::new();
+    let export = app.get("/export").await;
+    export.expect_problem(ExitCode::Unreachable);
+    assert_eq!(export.status, StatusCode::SERVICE_UNAVAILABLE);
+    let import = app
+        .send(Req::write(Method::Post, "/import", &json!({})).key("\"i1\""))
+        .await;
+    import.expect_problem(ExitCode::Unreachable);
+}
