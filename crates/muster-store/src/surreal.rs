@@ -2213,19 +2213,21 @@ pub(crate) mod tests {
             let sent_before_second = AtomicU64::new(0);
             let (proxy, sent) = (&proxy, &sent_before_second);
             let started = Instant::now();
-            let e = store
-                .write(|tx| async move {
-                    let result = async {
-                        tx.run(Stmt::new("UPDATE counter:c SET n = 5")).await?;
-                        proxy.drop_traffic();
-                        sent.store(proxy.bytes_from_client(), Ordering::SeqCst);
-                        tx.run(Stmt::new("UPDATE counter:c SET n = 6")).await?;
-                        Ok(())
-                    }
-                    .await;
-                    (tx, result)
-                })
+            // Bounded from outside too, so a store without its deadline fails here, not hangs.
+            let call = store.write(|tx| async move {
+                let result = async {
+                    tx.run(Stmt::new("UPDATE counter:c SET n = 5")).await?;
+                    proxy.drop_traffic();
+                    sent.store(proxy.bytes_from_client(), Ordering::SeqCst);
+                    tx.run(Stmt::new("UPDATE counter:c SET n = 6")).await?;
+                    Ok(())
+                }
+                .await;
+                (tx, result)
+            });
+            let e = timeout(TRANSACTION_TIMEOUT * 5, call)
                 .await
+                .expect("the store gave up by itself")
                 .unwrap_err();
             let elapsed = started.elapsed();
             assert!(

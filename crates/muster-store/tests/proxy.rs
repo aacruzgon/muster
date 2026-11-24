@@ -139,7 +139,11 @@ fn a_stalled_server_ends_a_write_at_the_deadline_uncommitted() {
         proxy.drop_traffic();
         let before = proxy.bytes_from_client();
         let started = Instant::now();
-        let e = store.purge_requests(cutoff()).await.unwrap_err();
+        // Bounded from outside too, so a store without its deadline fails here, not hangs.
+        let e = tokio::time::timeout(TRANSACTION_TIMEOUT * 5, store.purge_requests(cutoff()))
+            .await
+            .expect("the store gave up by itself")
+            .unwrap_err();
         let elapsed = started.elapsed();
         assert!(
             elapsed >= TRANSACTION_TIMEOUT
