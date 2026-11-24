@@ -16,6 +16,7 @@ mod s6;
 
 use core::fmt::Write as _;
 use core::num::NonZeroU32;
+use core::sync::atomic::{AtomicU32, Ordering};
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
@@ -67,14 +68,16 @@ fn rid(id: &TaskId) -> String {
     format!("task:['{}', {}]", id.project, id.number)
 }
 
-/// Writes a note as root.
+/// Writes a note as root, at a place of its own in its task's history.
 async fn note(server: &ScratchServer, task: &TaskId, body: &str) {
+    static PLACES: AtomicU32 = AtomicU32::new(1000);
     server
         .sql(&format!(
             "CREATE note CONTENT {{ task: {}, author: 'mac:w-build-3', kind: 'progress', \
-             body: {}, created_at: time::now() }};",
+             body: {}, created_at: time::now(), task_rev: {}, task_seq: 0 }};",
             rid(task),
-            Value::from(body)
+            Value::from(body),
+            PLACES.fetch_add(1, Ordering::Relaxed)
         ))
         .await
         .unwrap();
@@ -733,7 +736,8 @@ async fn load(server: &ScratchServer, projects: u32) {
                 if n % 2 == 0 {
                     notes.push(format!(
                         "{{ task: task:['p{p}', {n}], author: 'mac:w-build-3', \
-                         kind: 'progress', body: '{}relay', created_at: time::now() }}",
+                         kind: 'progress', body: '{}relay', created_at: time::now(), \
+                         task_rev: 2, task_seq: 0 }}",
                         words(20)
                     ));
                 }
