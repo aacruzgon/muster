@@ -5,7 +5,7 @@
 //! `task.created_at` is `VALUE time::now() READONLY`, so the database, not the test, picks it;
 //! [`put`] reads it back and returns the task as stored.
 
-use muster_core::{HistoryEntry, LinkKind, Note, Task, TaskId};
+use muster_core::{HistoryEntry, HistoryPosition, LinkKind, Note, Task, TaskId};
 use muster_store::migrate;
 use muster_store::{ConnectOptions, Connection, Credentials, Password, SurrealStore};
 use muster_testkit::surreal::{DATABASE, Login, NAMESPACE, ScratchServer, Storage};
@@ -101,17 +101,25 @@ pub(crate) async fn relate(server: &ScratchServer, kind: LinkKind, from: &str, t
         .unwrap();
 }
 
-/// Writes a note.
-pub(crate) async fn note(server: &ScratchServer, n: &Note) {
+/// Writes a note at its place in its task's history (`task_rev`, `task_seq`: its
+/// `note_added` event's), under a random id.
+pub(crate) async fn note(server: &ScratchServer, n: &Note, place: HistoryPosition) {
+    note_as(server, "note", n, place).await;
+}
+
+/// Writes a note as the record `rid` (`note` for a random id, `note:⟨a⟩` for a chosen one).
+pub(crate) async fn note_as(server: &ScratchServer, rid: &str, n: &Note, place: HistoryPosition) {
     server
         .sql(&format!(
-            "CREATE note CONTENT {{ task: {}, author: '{}', kind: '{}', body: {}, \
-             created_at: d\"{}\" }};",
-            rid(&n.task),
+            "CREATE {rid} CONTENT {{ task: {}, author: '{}', kind: '{}', body: {}, \
+             created_at: d\"{}\", task_rev: {}, task_seq: {} }};",
+            self::rid(&n.task),
             n.author,
             serde_json::to_value(n.kind).unwrap().as_str().unwrap(),
             serde_json::to_string(&n.body).unwrap(),
-            n.created_at
+            n.created_at,
+            place.task_rev.get(),
+            place.seq,
         ))
         .await
         .unwrap();
