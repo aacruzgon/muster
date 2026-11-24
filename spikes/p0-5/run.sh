@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # P0.5: claim conflicts under 20 concurrent writers, through the surrealdb
 # 4.0.1 SDK's client-side transactions, against a scratch SurrealDB 4.0.1
-# server on 127.0.0.1:18005 (SurrealKV under /tmp/muster-P0.5).
+# server on 127.0.0.1:18005 (SurrealKV under /tmp/muster-p0-5).
 #
 #   ./run.sh                 everything: latency, auth, isolation, names, race, skew, throughput
 #   ./run.sh race            one part (latency, auth, isolation, names, race, skew, throughput)
@@ -14,8 +14,8 @@ set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 surreal="${SURREAL:-$HOME/.local/opt/surreal-4.0.1/surreal}"
 port=18005
-pass='root-P0.5'
-scratch=/tmp/muster-P0.5
+pass='root-p0-5'
+scratch=/tmp/muster-p0-5
 
 "$surreal" version
 uname -r

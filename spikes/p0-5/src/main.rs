@@ -1416,7 +1416,7 @@ fn ok_or<T>(r: &surrealdb::Result<T>) -> String {
 async fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let addr = args.next().unwrap_or_else(|| "127.0.0.1:18005".into());
-    let pass = args.next().unwrap_or_else(|| "root-P0.5".into());
+    let pass = args.next().unwrap_or_else(|| "root-p0-5".into());
     let what = args.next().unwrap_or_else(|| "all".into());
     let cfg = Cfg {
         addr,
