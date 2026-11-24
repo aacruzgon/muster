@@ -35,6 +35,10 @@ Start with the [overview](overview.md). The docs were first written as one desig
 | [0003](decisions/0003-claims-are-leases-with-epochs.md) | Claims are leases with a token and an epoch |
 | [0004](decisions/0004-notifications-from-the-change-feed.md) | Notifications are read from SurrealDB's change feed |
 
+## Phase 0 spikes
+
+Nine checks run against SurrealDB 4.0.1, systemd and Tailscale before any code, each with its commands and output: [P0.1](spikes/p0-1.md) to [P0.9](spikes/p0-9.md), listed with their verdicts in the [roadmap](roadmap.md#phase-0-spikes), and [Gate 0's load of the completed schema sketch](spikes/gate-0-schema.md).
+
 ## Development
 
 | Document | Covers |
@@ -45,4 +49,4 @@ Start with the [overview](overview.md). The docs were first written as one desig
 
 ## Code and docs
 
-The docs describe; the code declares. Type names in these docs are declared in the crates: `muster-core` (identifiers, `Task`, `TaskState`, `Status`, the `transition`, `assess`, `decide_claim`, `check_holder`, `decide_renewal`, `decide_expiry` and `decide_holder_action` rules, `ExitCode`), `muster-store` (the `Store` trait), `muster-api` (every request, response, view and problem type, and `OPERATIONS`), `muster` (the CLI's commands) and `musterd` (`musterd admin`). Where a doc and a declaration disagree, that is a finding for the next audit.
+The docs describe; the code declares. Type names in these docs are declared in the crates: `muster-core` (identifiers, `Task`, `TaskState`, `Status`, the `transition`, `assess`, `decide_claim`, `check_holder`, `decide_renewal`, `decide_expiry` and `decide_holder_action` rules, `check_clock`, `Versionstamp`, `SearchText`, `ExitCode`), `muster-store` (the `Store` trait), `muster-api` (every request, response, view and problem type, and `OPERATIONS`), `muster` (the CLI's commands) and `musterd` (`musterd admin`). Where a doc and a declaration disagree, that is a finding for the next audit.
