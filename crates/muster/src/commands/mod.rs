@@ -1,0 +1,133 @@
+//! The commands: one module per command, each holding its `run`.
+//!
+//! This file declares them all and routes to them, so the tasks that build the commands
+//! (docs/roadmap.md: C2, C3, and the later tasks that own `watch`, `export` and
+//! `doctor`) each edit only their own module. A command gets the [`Context`]: the
+//! client, who is acting, `--json` and the project's sources. Its arguments are the
+//! ones [`crate::cli`] declares.
+
+use muster_core::{AgentId, AgentKind, ProjectKey};
+
+use crate::cli::{Cli, Command, Globals};
+use crate::client::Client;
+use crate::config::{Environment, Settings, agent_id, resolve_project};
+use crate::error::CliError;
+
+pub mod block;
+pub mod claim;
+pub mod close;
+pub mod create;
+pub mod defer;
+pub mod doctor;
+pub mod edit;
+pub mod export;
+pub mod graph;
+pub mod import;
+pub mod link;
+pub mod list;
+pub mod note;
+pub mod project;
+pub mod ready;
+pub mod release;
+pub mod renew;
+pub mod reopen;
+pub mod schema;
+pub mod search;
+pub mod show;
+pub mod status;
+pub mod unblock;
+pub mod unlink;
+pub mod watch;
+
+/// What a command that talks to `musterd` is given.
+#[derive(Debug)]
+pub struct Context {
+    /// The client of `musterd`, acting as [`Context::agent`].
+    pub client: Client,
+    /// `--json`: print one JSON document on stdout.
+    pub json: bool,
+    project: Option<ProjectKey>,
+    environment: Environment,
+}
+
+impl Context {
+    /// Reads the settings and builds the client. Nothing is sent yet, so a command
+    /// that fails on its own arguments never waits for the network.
+    ///
+    /// # Errors
+    /// When `config.toml` or the token file can't be used ([`crate::config`]).
+    pub fn load(globals: &Globals, environment: &Environment) -> Result<Self, CliError> {
+        let settings = Settings::load(environment)?;
+        let identity = agent_id(settings.machine, globals.agent.as_deref())
+            .map_err(crate::config::ConfigError::BadAgent)?;
+        // With neither `--agent` nor `MUSTER_AGENT`, the agent is the human at the
+        // terminal; a named agent's kind isn't known to the CLI.
+        let kind = globals.agent.is_none().then_some(AgentKind::Human);
+        Ok(Self {
+            client: Client::new(settings.server, settings.token, identity, kind),
+            json: globals.json,
+            project: globals.project.clone(),
+            environment: environment.clone(),
+        })
+    }
+
+    /// The agent this invocation acts as: `<machine>:<name>`.
+    pub const fn agent(&self) -> &AgentId {
+        self.client.agent()
+    }
+
+    /// The project, in the documented order: `--project`, then the current repo's
+    /// mapping, then `MUSTER_PROJECT`. A command that needs a project and finds none
+    /// fails; it never guesses.
+    ///
+    /// `mapped` is the repo-mapping step: it looks the current repository up (by its
+    /// `origin` remote, then its path on this machine) and is called only when
+    /// `--project` is absent.
+    ///
+    /// # Errors
+    /// When no source names a project, one that is present isn't a project key, or
+    /// `mapped` fails.
+    pub fn project(
+        &self,
+        mapped: impl FnOnce() -> Result<Option<ProjectKey>, CliError>,
+    ) -> Result<ProjectKey, CliError> {
+        resolve_project(self.project.as_ref(), mapped, &self.environment)
+    }
+}
+
+/// Runs the command `cli` names.
+///
+/// # Errors
+/// What the command fails with.
+pub fn run(cli: &Cli, environment: &Environment) -> Result<(), CliError> {
+    // Each arm loads the settings itself: `schema` is answered from this binary alone,
+    // so it needs none.
+    let ctx = || Context::load(&cli.globals, environment);
+    match &cli.command {
+        Command::Ready(a) => ready::run(&ctx()?, a),
+        Command::Show(a) => show::run(&ctx()?, a),
+        Command::List(a) => list::run(&ctx()?, a),
+        Command::Search(a) => search::run(&ctx()?, a),
+        Command::Graph(a) => graph::run(&ctx()?, a),
+        Command::Create(a) => create::run(&ctx()?, a),
+        Command::Edit(a) => edit::run(&ctx()?, a),
+        Command::Link(a) => link::run(&ctx()?, a),
+        Command::Unlink(a) => unlink::run(&ctx()?, a),
+        Command::Claim(a) => claim::run(&ctx()?, a),
+        Command::Renew(a) => renew::run(&ctx()?, a),
+        Command::Release(a) => release::run(&ctx()?, a),
+        Command::Close(a) => close::run(&ctx()?, a),
+        Command::Block(a) => block::run(&ctx()?, a),
+        Command::Unblock(a) => unblock::run(&ctx()?, a),
+        Command::Reopen(a) => reopen::run(&ctx()?, a),
+        Command::Defer(a) => defer::run(&ctx()?, a),
+        Command::Note(a) => note::run(&ctx()?, a),
+        Command::Watch(a) => watch::run(&ctx()?, a),
+        Command::Project(a) => project::run(&ctx()?, a),
+        Command::Import(a) => import::run(&ctx()?, a),
+        Command::Export => export::run(&ctx()?),
+        Command::Status => status::run(&ctx()?),
+        Command::Doctor => doctor::run(&ctx()?),
+        Command::Schema(a) => schema::run(a),
+    }
+}
