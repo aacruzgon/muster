@@ -87,8 +87,8 @@ pub(crate) fn check(name: &str, got: &Value) {
 }
 
 /// `value` with what differs from run to run replaced by the same constants every time:
-/// claim tokens, event ids, the port of a loopback server and the cause an unreachable
-/// server's last attempt ended in.
+/// claim tokens, event ids, the port of a loopback server and the operating system's
+/// number for an error.
 ///
 /// Instants are kept: the rig's clock is stopped and moved on by the same 10 ms before
 /// every run, so they are the same on every run, and they are what some goldens are for
@@ -125,7 +125,7 @@ fn redact_text(text: &str, key: Option<&str>) -> String {
     } else if is_event_id {
         EVENT_ID.to_owned()
     } else {
-        without_cause(&without_port(text))
+        without_os_error_number(&without_port(text))
     }
 }
 
@@ -147,17 +147,28 @@ fn without_port(text: &str) -> String {
     out
 }
 
-/// What a server that never answered ends in, which is the last attempt's own failure:
-/// `... within 3s: io: Connection refused (os error 61)` on one run, `...: timeout:
-/// global` on the next, and another number on Linux. The deadline is what is promised.
-fn without_cause(text: &str) -> String {
-    match text.strip_prefix("no answer from ") {
-        Some(rest) => match rest.split_once("s: ") {
-            Some((before, _)) => format!("no answer from {before}s: <cause>"),
-            None => text.to_owned(),
-        },
-        None => text.to_owned(),
+/// The operating system's number for an error, `(os error 61)` on macOS and `(os error
+/// 111)` on Linux for the same `Connection refused`, as `(os error N)`. The cause itself
+/// stays in the golden: exit 6 reports one cause, which is a refusal for a port nothing
+/// listens on, never `timeout: global`.
+fn without_os_error_number(text: &str) -> String {
+    const OPEN: &str = "(os error ";
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find(OPEN) {
+        let (before, after) = rest.split_at(at + OPEN.len());
+        out.push_str(before);
+        let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+        match after.as_bytes().get(digits) {
+            Some(b')') if digits > 0 => {
+                out.push('N');
+                rest = &after[digits..];
+            }
+            _ => rest = after,
+        }
     }
+    out.push_str(rest);
+    out
 }
 
 #[cfg(test)]
@@ -176,6 +187,7 @@ mod tests {
             "history": [{"id": "9f8a", "at": "2026-11-24T01:02:03Z"}],
             "title": "2026-11-24 is a date, not an instant",
             "detail": "no answer from http://127.0.0.1:41533 within 3s: io: Connection refused (os error 61)",
+            "cause": "Connection refused (os error 111) and (os error x) and (os error )",
             "other_token": token,
         }));
         assert_eq!(
@@ -186,7 +198,8 @@ mod tests {
                 "created_at": "2026-11-24T00:00:00.030Z",
                 "history": [{"id": EVENT_ID, "at": "2026-11-24T01:02:03Z"}],
                 "title": "2026-11-24 is a date, not an instant",
-                "detail": "no answer from http://127.0.0.1:PORT within 3s: <cause>",
+                "detail": "no answer from http://127.0.0.1:PORT within 3s: io: Connection refused (os error N)",
+                "cause": "Connection refused (os error N) and (os error x) and (os error )",
                 "other_token": token,
             })
         );

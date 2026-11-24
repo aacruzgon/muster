@@ -183,8 +183,14 @@ impl Client {
     }
 
     /// Sends `request` until the server answers, or the deadline passes.
+    ///
+    /// When it gives up, it reports one cause: the last failure that wasn't the
+    /// deadline's own timeout (see [`cut_short`]), or that timeout if nothing else failed.
+    /// An attempt cut to the few milliseconds the deadline had left would otherwise
+    /// replace `Connection refused` with `timeout: global`, on some runs and not others.
     fn retrying(&self, request: &Prepared) -> Result<Reply, ClientError> {
         let start = Instant::now();
+        let mut cause = None;
         loop {
             let remaining = self.policy.deadline.saturating_sub(start.elapsed());
             let failure = match self.attempt(request, remaining.min(self.policy.attempt)) {
@@ -192,13 +198,17 @@ impl Client {
                 Err(e) if is_transport(&e) => e,
                 Err(e) => return Err(ClientError::Request(e)),
             };
+            let cut = cut_short(&failure, remaining, self.policy.attempt);
             let pause = jitter(self.policy.backoff);
             if start.elapsed() + pause >= self.policy.deadline {
                 return Err(ClientError::Unreachable {
                     server: self.server.clone(),
                     deadline: self.policy.deadline,
-                    source: failure,
+                    source: reported(cause, failure, cut),
                 });
+            }
+            if !cut {
+                cause = Some(failure);
             }
             std::thread::sleep(pause);
         }
@@ -315,6 +325,25 @@ const fn is_transport(e: &ureq::Error) -> bool {
             | ureq::Error::ConnectionFailed
             | ureq::Error::Protocol(_)
     )
+}
+
+/// Whether `failure` is the deadline's own timeout: an attempt that was given less than
+/// a full attempt's time because the deadline was near, and ran out of it. That says time
+/// ran out, not why the server didn't answer. A timeout of a full-length attempt is the
+/// server's silence, and is a cause.
+fn cut_short(failure: &ureq::Error, remaining: Duration, attempt: Duration) -> bool {
+    matches!(failure, ureq::Error::Timeout(_)) && remaining < attempt
+}
+
+/// The failure to report when the deadline ends the retries: `failure`, the last one,
+/// unless it was cut short and an earlier attempt failed for a reason of its own, which
+/// is `cause`, the last such failure.
+fn reported(cause: Option<ureq::Error>, failure: ureq::Error, cut: bool) -> ureq::Error {
+    if cut {
+        cause.unwrap_or(failure)
+    } else {
+        failure
+    }
 }
 
 /// `base` jittered by half either way, so retries from many agents don't align.
@@ -453,7 +482,8 @@ pub enum ClientError {
         server: ServerUrl,
         /// The deadline.
         deadline: Duration,
-        /// The last attempt's failure.
+        /// The last failure that wasn't the deadline's own timeout, or that timeout if
+        /// nothing else failed.
         #[source]
         source: ureq::Error,
     },
@@ -910,6 +940,82 @@ mod tests {
         );
         // The secret stays out of every message.
         assert!(!format!("{e} {e:?}").contains(TOKEN));
+    }
+
+    fn timeout() -> ureq::Error {
+        ureq::Error::Timeout(ureq::Timeout::Global)
+    }
+
+    #[test]
+    fn a_timeout_cut_short_by_the_deadline_is_not_a_cause() {
+        let attempt = Duration::from_secs(1);
+        let cut = |e: &ureq::Error, remaining_ms: u64| {
+            cut_short(e, Duration::from_millis(remaining_ms), attempt)
+        };
+        // Time left is less than an attempt's: its timeout is the deadline's own.
+        assert!(cut(&timeout(), 3));
+        assert!(cut(&timeout(), 999));
+        // A full attempt's timeout is the server's silence.
+        assert!(!cut(&timeout(), 1000));
+        assert!(!cut(&timeout(), 2500));
+        // Another failure is a cause however little time was left.
+        assert!(!cut(&ureq::Error::ConnectionFailed, 3));
+        assert!(!cut(&ureq::Error::HostNotFound, 3));
+    }
+
+    #[test]
+    fn exit_6_reports_the_last_failure_that_wasnt_the_deadlines_own_timeout() {
+        let text = |e: ureq::Error| e.to_string();
+        let refused = || ureq::Error::ConnectionFailed;
+        // A last attempt cut short gives way to the cause before it...
+        assert_eq!(
+            text(reported(Some(refused()), timeout(), true)),
+            text(refused())
+        );
+        // ...and is the answer only when nothing else failed.
+        assert_eq!(text(reported(None, timeout(), true)), text(timeout()));
+        // A last failure that is a cause is reported, whatever came before.
+        assert_eq!(
+            text(reported(Some(timeout()), refused(), false)),
+            text(refused())
+        );
+        assert_eq!(
+            text(reported(Some(refused()), ureq::Error::HostNotFound, false)),
+            text(ureq::Error::HostNotFound)
+        );
+        assert_ne!(text(refused()), text(timeout()));
+    }
+
+    #[test]
+    fn a_refused_connection_ends_in_connection_refused_whatever_the_last_attempt_had_left() {
+        let url: ServerUrl = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", l.local_addr().unwrap())
+                .parse()
+                .unwrap()
+        };
+        // An attempt may take longer than the deadline leaves, so the last one is cut
+        // short, as it is in a real run; every run still ends in the refusal.
+        let policy = Policy {
+            attempt: Duration::from_millis(250),
+            deadline: Duration::from_millis(60),
+            backoff: Duration::from_millis(4),
+        };
+        for run in 0..30 {
+            let c = Client::with_policy(
+                url.clone(),
+                MachineToken::from_text_for_test(TOKEN),
+                "mac:human".parse().unwrap(),
+                None,
+                policy,
+            );
+            let e = c.read::<serde_json::Value>("/status", &[]).unwrap_err();
+            let ClientError::Unreachable { source, .. } = &e else {
+                panic!("run {run}: {e}");
+            };
+            assert!(!matches!(source, ureq::Error::Timeout(_)), "run {run}: {e}");
+            assert!(e.to_string().contains("no answer from"), "{e}");
+        }
     }
 
     #[test]
