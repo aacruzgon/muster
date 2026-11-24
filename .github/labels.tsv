@@ -27,7 +27,7 @@ audit: passed	0e8a16	Audited; the audit status is set on the head
 finding: must-fix	b60205	Audit finding that blocks the merge or the gate
 finding: should-fix	e99695	Audit finding to fix before the gate closes
 finding: note	f3f3f3	Audit note, no action required
-contract	b60205	Changes a shared contract: core types, the Store trait or the API; merged first, lanes rebase
+contract	b60205	Changes a shared contract: core types, the Store trait or the API; merged first; lanes catch up
 breaking	b60205	Breaks /v1, the schema or the CLI's JSON: needs a version decision
 security	ee0701	Security-relevant
 blocked	000000	Waiting on something outside the pull request
