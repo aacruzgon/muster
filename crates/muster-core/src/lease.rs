@@ -1,14 +1,19 @@
 //! Leases and renewal (docs/concurrency.md "Leases", ADR 0003).
 
+use core::fmt;
+
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
-use crate::ids::{ClaimEpoch, ClaimToken};
-use crate::readiness::{NotReady, Readiness};
-use crate::task::{Claim, LastClaim};
+use crate::ids::{AgentId, ClaimToken};
+use crate::lifecycle::{Action, ClaimMode, RuleViolation, transition};
+use crate::readiness::{NotReady, Readiness, ReadinessFacts, assess};
+use crate::task::{Claim, ClaimEnd, LastClaim, Outcome, Status, Task};
 
-/// How long leases last and how often they are renewed and reaped.
+/// How long leases last and how often they are renewed and reaped. Each field
+/// missing from `[leases]` in `musterd.toml` takes its default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct LeasePolicy {
     /// A lease's length when the claimer doesn't ask for another.
     pub lease: SignedDuration,
@@ -28,7 +33,101 @@ impl Default for LeasePolicy {
     }
 }
 
-/// Why a renewal failed: the CLI's exit code 4, "lease lost".
+/// A lease length asked for by a claimer or renewer: humantime text such as `15m`
+/// on the wire, from [`Lease::MIN`] to [`Lease::MAX`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Lease(SignedDuration);
+
+/// A lease length that can't be used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum LeaseError {
+    /// The text isn't a duration.
+    #[error("lease isn't a duration such as 15m")]
+    NotADuration,
+    /// Shorter than [`Lease::MIN`], zero and negative included.
+    #[error("lease is shorter than 1s")]
+    TooShort,
+    /// Longer than [`Lease::MAX`].
+    #[error("lease is longer than 24h")]
+    TooLong,
+}
+
+impl Lease {
+    /// The shortest lease: the concurrency tests use 1-second leases.
+    pub const MIN: SignedDuration = SignedDuration::from_secs(1);
+    /// The longest lease: a day.
+    pub const MAX: SignedDuration = SignedDuration::from_hours(24);
+
+    /// Checks a duration against the bounds.
+    ///
+    /// # Errors
+    /// When it is out of bounds.
+    pub fn new(d: SignedDuration) -> Result<Self, LeaseError> {
+        if d < Self::MIN {
+            Err(LeaseError::TooShort)
+        } else if d > Self::MAX {
+            Err(LeaseError::TooLong)
+        } else {
+            Ok(Self(d))
+        }
+    }
+
+    /// The duration.
+    pub const fn get(self) -> SignedDuration {
+        self.0
+    }
+}
+
+impl core::str::FromStr for Lease {
+    type Err = LeaseError;
+    fn from_str(s: &str) -> Result<Self, LeaseError> {
+        Self::new(s.parse().map_err(|_| LeaseError::NotADuration)?)
+    }
+}
+
+impl TryFrom<String> for Lease {
+    type Error = LeaseError;
+    fn try_from(s: String) -> Result<Self, LeaseError> {
+        s.parse()
+    }
+}
+
+impl From<Lease> for String {
+    fn from(l: Lease) -> Self {
+        format!("{:#}", l.0)
+    }
+}
+
+impl fmt::Display for Lease {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:#}", self.0)
+    }
+}
+
+/// How a renewal kept a claim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RenewMode {
+    /// The live (or expired, unreaped) lease was extended.
+    Extended,
+    /// An expired claim was revived.
+    Revived,
+}
+
+/// Whether a claim was new or the caller's own, returned again (claim step 5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Repeat {
+    /// A new claim, with a new token.
+    New,
+    /// The caller already held the task; its claim was renewed and its existing token
+    /// returned.
+    AlreadyYours,
+}
+
+/// Why a holder lost its task: the CLI's exit code 4, "lease lost".
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "because")]
 #[non_exhaustive]
@@ -36,12 +135,83 @@ pub enum LeaseLost {
     /// Another agent holds the task now.
     HeldByAnother,
     /// The task was claimed since, by anyone, even if released again: the epoch moved.
+    /// Also the answer for a token that matches no claim while a last claim exists,
+    /// since an older holder's token can't be told from a wrong one.
     ClaimedSince,
-    /// The token matches no claim of this task.
+    /// The token matches no claim of this task, which has never had one end.
     UnknownToken,
+    /// The claim was released (by its holder, a close, a block or `--force`), and a
+    /// released token is dead: only an expired claim can be revived.
+    Released,
     /// The lease ran out and the task can't be claimed any more (closed, blocked,
-    /// deferred, or a blocker reopened).
-    NoLongerClaimable(NotReady),
+    /// deferred, or a blocker reopened). A struct variant, so `why` keeps its own
+    /// `because` tag instead of repeating this one's.
+    NoLongerClaimable {
+        /// Why the task can't be claimed.
+        why: NotReady,
+    },
+}
+
+impl fmt::Display for LeaseLost {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::HeldByAnother => f.write_str("another agent holds the task"),
+            Self::ClaimedSince => f.write_str("the task was claimed since"),
+            Self::UnknownToken => f.write_str("the token matches no claim of the task"),
+            Self::Released => f.write_str("the claim was released"),
+            Self::NoLongerClaimable { why } => {
+                write!(f, "the task can't be claimed any more: {why}")
+            }
+        }
+    }
+}
+
+/// Where the presenter of a claim token stands on a task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum Holding {
+    /// The token is the live claim's: the lease is live, or it ran out but nobody
+    /// took the task and it could still be claimed.
+    Current,
+    /// The token is the last claim's, that claim expired, nobody claimed the task
+    /// since, and it can still be claimed: the claim can be revived.
+    Revivable,
+    /// The presenter has lost the task.
+    Lost(LeaseLost),
+}
+
+/// Decides where the presenter of `token` stands on `task` at `now`.
+///
+/// `readiness` is [`crate::assess`]'s answer for the task as stored. A holder whose
+/// lease ran out keeps or revives its claim only while the task could still be
+/// claimed: if a blocker reopened meanwhile, it is refused, not revived.
+pub fn check_holder(
+    token: &ClaimToken,
+    task: &Task,
+    readiness: Readiness,
+    now: Timestamp,
+) -> Holding {
+    let claimable = |then: Holding| match readiness {
+        Readiness::Ready(_) => then,
+        Readiness::NotReady(why) => Holding::Lost(LeaseLost::NoLongerClaimable { why }),
+    };
+    match (task.claim(), task.last_claim()) {
+        (Some(c), _) if c.token != *token => Holding::Lost(LeaseLost::HeldByAnother),
+        (Some(c), _) if !c.is_expired(now) => Holding::Current,
+        // Expired but not yet reaped.
+        (Some(_), _) => claimable(Holding::Current),
+        (None, Some(last)) if last.token == *token => match last.ended {
+            ClaimEnd::Released => Holding::Lost(LeaseLost::Released),
+            // Every ended claim fills `last_claim`, so the epoch check is a second
+            // guard behind the token check.
+            ClaimEnd::Expired if last.epoch != task.claim_epoch() => {
+                Holding::Lost(LeaseLost::ClaimedSince)
+            }
+            ClaimEnd::Expired => claimable(Holding::Revivable),
+        },
+        (None, Some(_)) => Holding::Lost(LeaseLost::ClaimedSince),
+        (None, None) => Holding::Lost(LeaseLost::UnknownToken),
+    }
 }
 
 /// The outcome of a renewal request.
@@ -54,7 +224,8 @@ pub enum RenewDecision {
         /// The new end of the lease.
         until: Timestamp,
     },
-    /// A released or reaped claim is restored, with the same token and epoch.
+    /// An expired claim is restored, with the same token and epoch, and a `revived`
+    /// event is written.
     Revive {
         /// The new end of the lease.
         until: Timestamp,
@@ -63,52 +234,294 @@ pub enum RenewDecision {
     Lost(LeaseLost),
 }
 
-/// Decides a renewal by the holder of `token`.
-///
-/// `epoch` is the task's current claim epoch and `readiness` its readiness now,
-/// assessed as if unclaimed is irrelevant: pass [`crate::assess`]'s answer for the
-/// task as stored.
+/// Decides a renewal by the presenter of `token`; see [`check_holder`].
 pub fn decide_renewal(
     token: &ClaimToken,
-    claim: Option<&Claim>,
-    last_claim: Option<&LastClaim>,
-    epoch: ClaimEpoch,
+    task: &Task,
     readiness: Readiness,
     now: Timestamp,
     policy: &LeasePolicy,
 ) -> RenewDecision {
     let until = now + policy.lease;
-    match (claim, last_claim) {
-        (Some(c), _) if c.token != *token => RenewDecision::Lost(LeaseLost::HeldByAnother),
-        (Some(c), _) if !c.is_expired(now) => RenewDecision::Extend { until },
-        // Expired but not yet reaped: renewable while the task could still be claimed.
-        (Some(_), _) => match readiness {
-            Readiness::Ready(_) => RenewDecision::Extend { until },
-            Readiness::NotReady(why) => RenewDecision::Lost(LeaseLost::NoLongerClaimable(why)),
+    match check_holder(token, task, readiness, now) {
+        Holding::Current => RenewDecision::Extend { until },
+        Holding::Revivable => RenewDecision::Revive { until },
+        Holding::Lost(why) => RenewDecision::Lost(why),
+    }
+}
+
+/// What a caller presents to act on a task that may be claimed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Credential {
+    /// Nothing: allowed only on a task nobody holds.
+    NoToken,
+    /// A claim token: the holder's, or one it held before.
+    Token(ClaimToken),
+    /// `--force`: an orchestrator or you blocking or closing a task another agent
+    /// holds, or closing one nobody holds, with any outcome, `done` included. The claim ends as released, so it
+    /// can't be revived, and the holder gets "lease lost" on its next call; the event
+    /// names the caller as its actor and the holder in `before`.
+    Force,
+}
+
+/// The actions a claim token, or `--force`, matters for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HolderAction {
+    /// Extend or revive the lease.
+    Renew,
+    /// Give the task back.
+    Release,
+    /// Finish the task.
+    Close(Outcome),
+    /// Wait on something Muster can't see.
+    Block,
+}
+
+impl From<HolderAction> for Action {
+    fn from(a: HolderAction) -> Self {
+        match a {
+            HolderAction::Renew => Self::Renew,
+            HolderAction::Release => Self::Release,
+            HolderAction::Close(o) => Self::Close(o),
+            HolderAction::Block => Self::Block,
+        }
+    }
+}
+
+/// What the store writes for a [`HolderAction`]. Each write carries the task's
+/// `last_claim` afterwards, which the store writes as given: a claim that ends moves
+/// there as [`ClaimEnd::Released`], and when a block or close finds an expired
+/// `last_claim` (a claim the reaper ended), it is marked released too, so its token
+/// can't revive the task after an `unblock` or `reopen`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
+pub enum HolderDecision {
+    /// Apply the action to the task as it is; it moves to `to`.
+    Apply {
+        /// The new status.
+        to: Status,
+        /// The task's `last_claim` afterwards.
+        last_claim: Option<LastClaim>,
+    },
+    /// Restore the expired last claim (same token and epoch, a `revived` event),
+    /// then apply the action, in one transaction; the task moves to `to`.
+    Revive {
+        /// The new status.
+        to: Status,
+        /// The task's `last_claim` afterwards: none while the revived claim is live
+        /// again, since it was that record, or the revived claim as released once
+        /// the action ends it.
+        last_claim: Option<LastClaim>,
+    },
+    /// End `holder`'s claim without its token and apply the action; the event's
+    /// actor is the caller, and `before` names the holder.
+    Force {
+        /// The new status.
+        to: Status,
+        /// The agent whose claim ends.
+        holder: AgentId,
+        /// The holder's claim, as released.
+        last_claim: LastClaim,
+    },
+    /// The holder releases a claim the reaper already ended: the task stays as it
+    /// is, and its `last_claim` becomes this, the expired claim as released, so the
+    /// token is dead and a renewal still in flight can't revive it. The write touches
+    /// the task record, so it conflicts with that renewal (docs/concurrency.md), and
+    /// a `released` event is written.
+    ReleaseExpired {
+        /// The task's `last_claim` afterwards.
+        last_claim: LastClaim,
+    },
+}
+
+/// `last_claim` once a task whose live claim is `claim` (if any) and whose
+/// `last_claim` is `last` moves to `to`. A claim that ends is released. A task
+/// nobody holds that is blocked or closed marks its last claim released, so an
+/// expired one can't be revived: the caller has taken the task back from that holder.
+fn last_claim_after(
+    claim: Option<&Claim>,
+    last: Option<&LastClaim>,
+    to: Status,
+) -> Option<LastClaim> {
+    if to.holds_claim() {
+        return last.cloned();
+    }
+    Some(match claim {
+        Some(c) => LastClaim::of(c, ClaimEnd::Released),
+        None => LastClaim {
+            ended: ClaimEnd::Released,
+            ..last?.clone()
         },
-        (None, Some(last)) if last.token == *token => {
-            if last.epoch == epoch {
-                match readiness {
-                    Readiness::Ready(_) => RenewDecision::Revive { until },
-                    Readiness::NotReady(why) => {
-                        RenewDecision::Lost(LeaseLost::NoLongerClaimable(why))
-                    }
-                }
-            } else {
-                RenewDecision::Lost(LeaseLost::ClaimedSince)
+    })
+}
+
+/// Why a [`HolderAction`] is refused.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum HolderRefusal {
+    /// The caller's lease is gone (exit 4).
+    #[error("lease lost: {0}")]
+    LeaseLost(LeaseLost),
+    /// Another agent holds the task, and the caller presented neither its token nor
+    /// `--force` (exit 3).
+    #[error("{holder} holds the task")]
+    HeldBy {
+        /// The holder.
+        holder: AgentId,
+    },
+    /// Renewing and releasing always need a token.
+    #[error("{action} needs a claim token")]
+    TokenRequired {
+        /// The action.
+        action: Action,
+    },
+    /// `--force` blocks or closes; it never renews or releases.
+    #[error("--force can't {action}")]
+    ForceNotAllowed {
+        /// The action.
+        action: Action,
+    },
+    /// The lifecycle doesn't allow the action.
+    #[error(transparent)]
+    Rule(#[from] RuleViolation),
+}
+
+/// Decides an action that may need a claim token, on `task` as stored at `now`.
+///
+/// A token that is stale but revivable revives the claim and the action applies to
+/// it, so a holder whose lease the reaper ended while it slept can still close its
+/// task. A release of it marks it released instead, whether or not the task could be
+/// claimed now. Any other stale token is "lease lost" (exit 4), never a rule error.
+///
+/// # Errors
+/// Why the action is refused.
+pub fn decide_holder_action(
+    action: HolderAction,
+    credential: &Credential,
+    task: &Task,
+    readiness: Readiness,
+    now: Timestamp,
+) -> Result<HolderDecision, HolderRefusal> {
+    let claimed = |a: HolderAction| transition(Status::InProgress, a.into());
+    // Giving a claim up doesn't depend on whether the task could be claimed again: a
+    // holder releases its own expired claim even after a blocker reopened, so the
+    // token dies instead of staying revivable for later.
+    let release_any = |r: Readiness| match action {
+        HolderAction::Release => Readiness::Ready(ClaimMode::Fresh),
+        _ => r,
+    };
+    let unclaimed = transition(task.status(), action.into());
+    let unheld = |to: Result<Status, RuleViolation>| -> Result<HolderDecision, HolderRefusal> {
+        let to = to?;
+        Ok(HolderDecision::Apply {
+            to,
+            last_claim: last_claim_after(None, task.last_claim(), to),
+        })
+    };
+    match credential {
+        Credential::Force => {
+            if matches!(action, HolderAction::Renew | HolderAction::Release) {
+                return Err(HolderRefusal::ForceNotAllowed {
+                    action: action.into(),
+                });
+            }
+            match task.claim() {
+                // `--force` takes the holder's place, so it may close as done too.
+                Some(c) => Ok(HolderDecision::Force {
+                    to: claimed(action)?,
+                    holder: c.agent.clone(),
+                    last_claim: LastClaim::of(c, ClaimEnd::Released),
+                }),
+                // `--force` stands in for the claim that closing as done needs, so a
+                // dead worker's merged task can be closed as done once its lease ran out.
+                None => unheld(match unclaimed {
+                    Err(RuleViolation::DoneNeedsClaim) => Ok(Status::Closed),
+                    to => to,
+                }),
             }
         }
-        // `last_claim` only keeps the most recent claim: an older holder's token
-        // matching nothing means someone claimed the task after it.
-        (None, Some(_)) => RenewDecision::Lost(LeaseLost::ClaimedSince),
-        (None, None) => RenewDecision::Lost(LeaseLost::UnknownToken),
+        Credential::NoToken => match (task.claim(), action) {
+            (_, HolderAction::Renew | HolderAction::Release) => Err(HolderRefusal::TokenRequired {
+                action: action.into(),
+            }),
+            (Some(c), _) => Err(HolderRefusal::HeldBy {
+                holder: c.agent.clone(),
+            }),
+            (None, _) => unheld(unclaimed),
+        },
+        Credential::Token(token) => match check_holder(token, task, release_any(readiness), now) {
+            Holding::Current => {
+                let to = claimed(action)?;
+                Ok(HolderDecision::Apply {
+                    to,
+                    last_claim: last_claim_after(task.claim(), task.last_claim(), to),
+                })
+            }
+            Holding::Revivable if action == HolderAction::Release => match task.last_claim() {
+                Some(l) => Ok(HolderDecision::ReleaseExpired {
+                    last_claim: LastClaim {
+                        ended: ClaimEnd::Released,
+                        ..l.clone()
+                    },
+                }),
+                // `Revivable` is answered only for a token matching `last_claim`.
+                None => Err(HolderRefusal::LeaseLost(LeaseLost::UnknownToken)),
+            },
+            Holding::Revivable => {
+                let to = claimed(action)?;
+                let last_claim = match task.last_claim() {
+                    Some(l) if !to.holds_claim() => Some(LastClaim {
+                        ended: ClaimEnd::Released,
+                        ..l.clone()
+                    }),
+                    _ => None,
+                };
+                Ok(HolderDecision::Revive { to, last_claim })
+            }
+            Holding::Lost(why) => Err(HolderRefusal::LeaseLost(why)),
+        },
+    }
+}
+
+/// How a claim request is answered (docs/concurrency.md, claim steps 1 and 5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum ClaimDecision {
+    /// Take the task, in this mode: a new token, the epoch incremented.
+    Take(ClaimMode),
+    /// The claimant already holds the task: its claim is renewed, as by `renew`, and
+    /// its existing token returned. This holds for its own expired, unreaped lease
+    /// too, which a takeover would otherwise end.
+    AlreadyYours,
+    /// The task can't be claimed now.
+    Refuse(NotReady),
+}
+
+/// Decides a claim by `claimant` of the task the facts describe.
+pub fn decide_claim(claimant: &AgentId, facts: &ReadinessFacts<'_>) -> ClaimDecision {
+    let readiness = assess(facts);
+    if let Some(c) = facts.claim
+        && c.agent == *claimant
+    {
+        return match (c.is_expired(facts.now), readiness) {
+            (false, _) | (true, Readiness::Ready(_)) => ClaimDecision::AlreadyYours,
+            (true, Readiness::NotReady(why)) => ClaimDecision::Refuse(why),
+        };
+    }
+    match readiness {
+        Readiness::Ready(mode) => ClaimDecision::Take(mode),
+        Readiness::NotReady(why) => ClaimDecision::Refuse(why),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lifecycle::ClaimMode;
+    use crate::ids::ClaimEpoch;
+    use crate::task::{
+        Claim, LastClaim, Priority, Revision, TaskKind, TaskParts, TaskState, Title,
+    };
+    use std::collections::BTreeSet;
 
     fn t(s: &str) -> Timestamp {
         s.parse().unwrap()
@@ -128,63 +541,690 @@ mod tests {
             lease_until: t(until),
         }
     }
+    fn last(token: char, e: u32, ended: ClaimEnd) -> LastClaim {
+        LastClaim {
+            agent: "mac:a".parse().unwrap(),
+            token: tok(token),
+            epoch: epoch(e),
+            ended,
+        }
+    }
+    fn task(state: TaskState, e: u32, last_claim: Option<LastClaim>) -> Task {
+        Task::new(TaskParts {
+            id: "uwb-17".parse().unwrap(),
+            title: Title::new("t").unwrap(),
+            body: String::new(),
+            kind: TaskKind::Task,
+            priority: Priority::DEFAULT,
+            state,
+            labels: BTreeSet::new(),
+            acceptance: Vec::new(),
+            files: Vec::new(),
+            last_claim,
+            claim_epoch: epoch(e),
+            defer_until: None,
+            rev: Revision::FIRST,
+            created_at: t("2026-11-24T00:00:00Z"),
+            updated_at: t("2026-11-24T00:00:00Z"),
+        })
+        .unwrap()
+    }
+    fn reaped(token: char) -> Task {
+        task(TaskState::Open, 1, Some(last(token, 1, ClaimEnd::Expired)))
+    }
     const READY: Readiness = Readiness::Ready(ClaimMode::Fresh);
+    const NOW: &str = "2026-11-24T01:00:00Z";
 
     #[test]
     fn a_live_lease_is_extended_by_its_holder_only() {
         let p = LeasePolicy::default();
         let now = t("2026-11-24T00:10:00Z");
-        let c = claim('a', 1, "2026-11-24T00:15:00Z");
+        let held = task(
+            TaskState::InProgress(claim('a', 1, "2026-11-24T00:15:00Z")),
+            1,
+            None,
+        );
+        let not_ready = Readiness::NotReady(NotReady::Claimed {
+            lease_until: t("2026-11-24T00:15:00Z"),
+        });
         assert_eq!(
-            decide_renewal(&tok('a'), Some(&c), None, epoch(1), READY, now, &p),
+            decide_renewal(&tok('a'), &held, not_ready, now, &p),
             RenewDecision::Extend {
                 until: now + p.lease
             }
         );
         assert_eq!(
-            decide_renewal(&tok('b'), Some(&c), None, epoch(1), READY, now, &p),
+            decide_renewal(&tok('b'), &held, not_ready, now, &p),
             RenewDecision::Lost(LeaseLost::HeldByAnother)
         );
     }
 
     #[test]
-    fn a_reaped_lease_revives_only_if_nobody_claimed_since() {
+    fn an_expired_unreaped_lease_is_extended_while_the_task_could_be_claimed() {
         let p = LeasePolicy::default();
-        let now = t("2026-11-24T01:00:00Z");
-        let last = LastClaim {
-            agent: "mac:a".parse().unwrap(),
-            token: tok('a'),
-            epoch: epoch(1),
-        };
+        let held = task(
+            TaskState::InProgress(claim('a', 1, "2026-11-24T00:15:00Z")),
+            1,
+            None,
+        );
+        let takeover = Readiness::Ready(ClaimMode::TakeOverExpired);
         assert_eq!(
-            decide_renewal(&tok('a'), None, Some(&last), epoch(1), READY, now, &p),
+            decide_renewal(&tok('a'), &held, takeover, t(NOW), &p),
+            RenewDecision::Extend {
+                until: t(NOW) + p.lease
+            }
+        );
+    }
+
+    #[test]
+    fn an_expired_claim_revives_only_if_nobody_claimed_since() {
+        let p = LeasePolicy::default();
+        assert_eq!(
+            decide_renewal(&tok('a'), &reaped('a'), READY, t(NOW), &p),
             RenewDecision::Revive {
-                until: now + p.lease
+                until: t(NOW) + p.lease
             }
         );
         // B claimed (epoch 2) and released: last_claim is now B's, so A's token is unknown.
-        let b_last = LastClaim {
-            agent: "mac:b".parse().unwrap(),
-            token: tok('b'),
-            epoch: epoch(2),
-        };
+        let after_b = task(TaskState::Open, 2, Some(last('b', 2, ClaimEnd::Released)));
         assert_eq!(
-            decide_renewal(&tok('a'), None, Some(&b_last), epoch(2), READY, now, &p),
+            decide_renewal(&tok('a'), &after_b, READY, t(NOW), &p),
             RenewDecision::Lost(LeaseLost::ClaimedSince)
         );
     }
 
     #[test]
-    fn an_expired_lease_on_a_task_that_cant_be_claimed_is_lost() {
-        let p = LeasePolicy::default();
-        let now = t("2026-11-24T01:00:00Z");
-        let c = claim('a', 1, "2026-11-24T00:15:00Z");
-        let not_ready = Readiness::NotReady(NotReady::WaitingOnBlockers { open: 1 });
+    fn a_released_claim_is_dead() {
+        let released = task(TaskState::Open, 1, Some(last('a', 1, ClaimEnd::Released)));
         assert_eq!(
-            decide_renewal(&tok('a'), Some(&c), None, epoch(1), not_ready, now, &p),
-            RenewDecision::Lost(LeaseLost::NoLongerClaimable(NotReady::WaitingOnBlockers {
-                open: 1
+            decide_renewal(&tok('a'), &released, READY, t(NOW), &LeasePolicy::default()),
+            RenewDecision::Lost(LeaseLost::Released)
+        );
+    }
+
+    #[test]
+    fn an_expired_holder_whose_task_cant_be_claimed_is_refused_not_revived() {
+        let p = LeasePolicy::default();
+        let blocker_reopened = Readiness::NotReady(NotReady::WaitingOnBlockers { open: 1 });
+        let lost = RenewDecision::Lost(LeaseLost::NoLongerClaimable {
+            why: NotReady::WaitingOnBlockers { open: 1 },
+        });
+        let held = task(
+            TaskState::InProgress(claim('a', 1, "2026-11-24T00:15:00Z")),
+            1,
+            None,
+        );
+        assert_eq!(
+            decide_renewal(&tok('a'), &held, blocker_reopened, t(NOW), &p),
+            lost
+        );
+        assert_eq!(
+            decide_renewal(&tok('a'), &reaped('a'), blocker_reopened, t(NOW), &p),
+            lost
+        );
+        for why in [NotReady::Blocked, NotReady::Closed] {
+            assert_eq!(
+                decide_renewal(
+                    &tok('a'),
+                    &reaped('a'),
+                    Readiness::NotReady(why),
+                    t(NOW),
+                    &p
+                ),
+                RenewDecision::Lost(LeaseLost::NoLongerClaimable { why })
+            );
+        }
+    }
+
+    #[test]
+    fn a_token_for_a_task_that_never_had_a_claim_is_unknown() {
+        assert_eq!(
+            decide_renewal(
+                &tok('a'),
+                &task(TaskState::Open, 0, None),
+                READY,
+                t(NOW),
+                &LeasePolicy::default()
+            ),
+            RenewDecision::Lost(LeaseLost::UnknownToken)
+        );
+    }
+
+    #[test]
+    fn a_reaped_holder_can_still_close_and_a_stale_one_gets_lease_lost_not_a_rule_error() {
+        let close = HolderAction::Close(Outcome::Done);
+        let a = Credential::Token(tok('a'));
+        // The reaper released A's lease while the Mac slept; nobody took the task.
+        assert_eq!(
+            decide_holder_action(close, &a, &reaped('a'), READY, t(NOW)),
+            Ok(HolderDecision::Revive {
+                to: Status::Closed,
+                last_claim: Some(last('a', 1, ClaimEnd::Released))
+            })
+        );
+        assert_eq!(
+            decide_holder_action(HolderAction::Block, &a, &reaped('a'), READY, t(NOW)),
+            Ok(HolderDecision::Revive {
+                to: Status::Blocked,
+                last_claim: Some(last('a', 1, ClaimEnd::Released))
+            })
+        );
+        // A renewal revives the claim, which leaves `last_claim` empty: it was that
+        // record.
+        assert_eq!(
+            decide_holder_action(HolderAction::Renew, &a, &reaped('a'), READY, t(NOW)),
+            Ok(HolderDecision::Revive {
+                to: Status::InProgress,
+                last_claim: None
+            })
+        );
+        assert_eq!(
+            decide_holder_action(HolderAction::Release, &a, &reaped('a'), READY, t(NOW)),
+            Ok(HolderDecision::ReleaseExpired {
+                last_claim: last('a', 1, ClaimEnd::Released)
+            })
+        );
+        // Someone else claimed and released it since, or closed it (which marks A's
+        // claim released): exit 4, not exit 1.
+        let after_b = task(TaskState::Open, 2, Some(last('b', 2, ClaimEnd::Released)));
+        let closed = task(
+            TaskState::Closed(crate::task::Closure {
+                outcome: Outcome::Wontfix,
+                report: None,
+            }),
+            1,
+            Some(last('a', 1, ClaimEnd::Released)),
+        );
+        let not_claimable = Readiness::NotReady(NotReady::Closed);
+        for (stale, readiness) in [(after_b, READY), (closed, not_claimable)] {
+            for action in [
+                close,
+                HolderAction::Release,
+                HolderAction::Block,
+                HolderAction::Renew,
+            ] {
+                assert!(
+                    matches!(
+                        decide_holder_action(action, &a, &stale, readiness, t(NOW)),
+                        Err(HolderRefusal::LeaseLost(_))
+                    ),
+                    "{action:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn force_ends_another_agents_claim_as_a_block_or_any_close() {
+        let live_claim = claim('a', 1, "2026-11-24T02:00:00Z");
+        let released = LastClaim::of(&live_claim, ClaimEnd::Released);
+        let held = task(TaskState::InProgress(live_claim), 1, None);
+        let live = Readiness::NotReady(NotReady::Claimed {
+            lease_until: t("2026-11-24T02:00:00Z"),
+        });
+        let holder: AgentId = "mac:a".parse().unwrap();
+        assert_eq!(
+            decide_holder_action(HolderAction::Block, &Credential::Force, &held, live, t(NOW)),
+            Ok(HolderDecision::Force {
+                to: Status::Blocked,
+                holder: holder.clone(),
+                last_claim: released.clone()
+            })
+        );
+        // Every outcome, `done` included: `--force` takes the holder's place.
+        for outcome in [
+            Outcome::Done,
+            Outcome::Wontfix,
+            Outcome::Duplicate,
+            Outcome::Superseded,
+        ] {
+            assert_eq!(
+                decide_holder_action(
+                    HolderAction::Close(outcome),
+                    &Credential::Force,
+                    &held,
+                    live,
+                    t(NOW)
+                ),
+                Ok(HolderDecision::Force {
+                    to: Status::Closed,
+                    holder: holder.clone(),
+                    last_claim: released.clone()
+                }),
+                "{outcome:?}"
+            );
+        }
+        for action in [HolderAction::Renew, HolderAction::Release] {
+            assert!(matches!(
+                decide_holder_action(action, &Credential::Force, &held, live, t(NOW)),
+                Err(HolderRefusal::ForceNotAllowed { .. })
+            ));
+        }
+        // Without token or force, a held task is refused as held (exit 3).
+        assert_eq!(
+            decide_holder_action(
+                HolderAction::Block,
+                &Credential::NoToken,
+                &held,
+                live,
+                t(NOW)
+            ),
+            Err(HolderRefusal::HeldBy { holder })
+        );
+        // Unclaimed tasks need neither.
+        assert_eq!(
+            decide_holder_action(
+                HolderAction::Close(Outcome::Wontfix),
+                &Credential::NoToken,
+                &task(TaskState::Open, 0, None),
+                READY,
+                t(NOW)
+            ),
+            Ok(HolderDecision::Apply {
+                to: Status::Closed,
+                last_claim: None
+            })
+        );
+    }
+
+    /// The task as the store leaves it after `decision`: the status the decision
+    /// names, with the `last_claim` it carries.
+    fn apply(task: &Task, decision: HolderDecision) -> Task {
+        let (to, last_claim) = match decision {
+            HolderDecision::Apply { to, last_claim }
+            | HolderDecision::Revive { to, last_claim } => (to, last_claim),
+            HolderDecision::Force { to, last_claim, .. } => (to, Some(last_claim)),
+            HolderDecision::ReleaseExpired { last_claim } => (task.status(), Some(last_claim)),
+        };
+        let state = match to {
+            Status::Open => TaskState::Open,
+            Status::Blocked => TaskState::Blocked(crate::task::Blocked {
+                reason: "hung".into(),
+                on: crate::task::BlockedOn::Person,
+                since: t(NOW),
+            }),
+            Status::Closed => TaskState::Closed(crate::task::Closure {
+                outcome: Outcome::Wontfix,
+                report: None,
+            }),
+            Status::InProgress => panic!("no claim to restore in this helper"),
+        };
+        let mut parts = task.clone().into_parts();
+        parts.state = state;
+        parts.last_claim = last_claim;
+        Task::new(parts).unwrap()
+    }
+
+    /// An `unblock` or a `reopen`, which leave `last_claim` alone.
+    fn back_to_open(task: Task) -> Task {
+        let mut parts = task.into_parts();
+        parts.state = TaskState::Open;
+        Task::new(parts).unwrap()
+    }
+
+    #[test]
+    fn a_block_or_close_of_a_reaped_task_kills_its_token_for_good() {
+        let p = LeasePolicy::default();
+        let close = HolderAction::Close(Outcome::Wontfix);
+        // Block then unblock, and close then reopen, with or without `--force`.
+        for credential in [Credential::Force, Credential::NoToken] {
+            for action in [HolderAction::Block, close] {
+                let decision =
+                    decide_holder_action(action, &credential, &reaped('a'), READY, t(NOW)).unwrap();
+                assert!(
+                    matches!(
+                        &decision,
+                        HolderDecision::Apply { last_claim: Some(l), .. }
+                            if l.ended == ClaimEnd::Released && l.token == tok('a')
+                    ),
+                    "{credential:?} {action:?}: {decision:?}"
+                );
+                let open_again = back_to_open(apply(&reaped('a'), decision));
+                assert_eq!(
+                    decide_renewal(&tok('a'), &open_again, READY, t(NOW), &p),
+                    RenewDecision::Lost(LeaseLost::Released),
+                    "{credential:?} {action:?}"
+                );
+            }
+        }
+        // A block or close of a task whose last claim was already released, or that
+        // never had one, keeps `last_claim` as it is.
+        let released = task(TaskState::Open, 1, Some(last('a', 1, ClaimEnd::Released)));
+        for t0 in [released, task(TaskState::Open, 0, None)] {
+            let want = t0.last_claim().cloned();
+            assert_eq!(
+                decide_holder_action(
+                    HolderAction::Block,
+                    &Credential::NoToken,
+                    &t0,
+                    READY,
+                    t(NOW)
+                ),
+                Ok(HolderDecision::Apply {
+                    to: Status::Blocked,
+                    last_claim: want
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn force_block_then_unblock_takes_a_task_back_from_a_worker_whose_lease_lapsed() {
+        let p = LeasePolicy::default();
+        // The worker's Mac slept: its lease ran out, reaped or not yet.
+        let lapsed = task(
+            TaskState::InProgress(claim('a', 1, "2026-11-24T00:15:00Z")),
+            1,
+            None,
+        );
+        let takeover = Readiness::Ready(ClaimMode::TakeOverExpired);
+        for (stale, readiness) in [(lapsed, takeover), (reaped('a'), READY)] {
+            let decision = decide_holder_action(
+                HolderAction::Block,
+                &Credential::Force,
+                &stale,
+                readiness,
+                t(NOW),
+            )
+            .unwrap();
+            let taken_back = back_to_open(apply(&stale, decision));
+            // The worker wakes and carries on: every call is "lease lost".
+            assert_eq!(
+                decide_renewal(&tok('a'), &taken_back, READY, t(NOW), &p),
+                RenewDecision::Lost(LeaseLost::Released)
+            );
+            for action in [
+                HolderAction::Close(Outcome::Done),
+                HolderAction::Block,
+                HolderAction::Release,
+            ] {
+                assert_eq!(
+                    decide_holder_action(
+                        action,
+                        &Credential::Token(tok('a')),
+                        &taken_back,
+                        READY,
+                        t(NOW)
+                    ),
+                    Err(HolderRefusal::LeaseLost(LeaseLost::Released)),
+                    "{action:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn force_closes_a_task_nobody_holds_as_done_and_kills_a_reaped_token() {
+        let p = LeasePolicy::default();
+        let done = HolderAction::Close(Outcome::Done);
+        // The worker's PR merged and it died before closing: its lease expired,
+        // reaped or not, or the task was never claimed, or it is blocked.
+        let blocked = task(
+            TaskState::Blocked(crate::task::Blocked {
+                reason: "r".into(),
+                on: crate::task::BlockedOn::Person,
+                since: t(NOW),
+            }),
+            1,
+            Some(last('a', 1, ClaimEnd::Released)),
+        );
+        for (unheld, readiness) in [
+            (reaped('a'), READY),
+            (task(TaskState::Open, 0, None), READY),
+            (blocked, Readiness::NotReady(NotReady::Blocked)),
+        ] {
+            let decision =
+                decide_holder_action(done, &Credential::Force, &unheld, readiness, t(NOW));
+            let want = unheld.last_claim().map(|l| LastClaim {
+                ended: ClaimEnd::Released,
+                ..l.clone()
+            });
+            assert_eq!(
+                decision,
+                Ok(HolderDecision::Apply {
+                    to: Status::Closed,
+                    last_claim: want
+                }),
+                "{unheld:?}"
+            );
+            let reopened = back_to_open(apply(&unheld, decision.unwrap()));
+            if unheld.last_claim().is_some() {
+                assert_eq!(
+                    decide_renewal(&tok('a'), &reopened, READY, t(NOW), &p),
+                    RenewDecision::Lost(LeaseLost::Released)
+                );
+            }
+        }
+        // Without `--force`, done still needs a claim.
+        assert_eq!(
+            decide_holder_action(done, &Credential::NoToken, &reaped('a'), READY, t(NOW)),
+            Err(HolderRefusal::Rule(RuleViolation::DoneNeedsClaim))
+        );
+    }
+
+    #[test]
+    fn a_holders_release_of_a_reaped_claim_kills_its_token() {
+        let p = LeasePolicy::default();
+        let a = Credential::Token(tok('a'));
+        // rex-agent releases a dead worker's claim after the reaper ended it, and a
+        // renewal already in flight arrives afterwards; so too when the task can't
+        // be claimed now, since giving a claim up doesn't depend on that.
+        let blocker_reopened = Readiness::NotReady(NotReady::WaitingOnBlockers { open: 1 });
+        for readiness in [READY, blocker_reopened] {
+            let decision =
+                decide_holder_action(HolderAction::Release, &a, &reaped('a'), readiness, t(NOW))
+                    .unwrap();
+            let after = apply(&reaped('a'), decision);
+            assert_eq!(after.status(), Status::Open);
+            assert_eq!(after.last_claim(), Some(&last('a', 1, ClaimEnd::Released)));
+            assert_eq!(
+                decide_renewal(&tok('a'), &after, READY, t(NOW), &p),
+                RenewDecision::Lost(LeaseLost::Released)
+            );
+        }
+        // A token that matches nothing is still "lease lost".
+        for (stale, why) in [
+            (reaped('b'), LeaseLost::ClaimedSince),
+            (task(TaskState::Open, 0, None), LeaseLost::UnknownToken),
+        ] {
+            assert_eq!(
+                decide_holder_action(HolderAction::Release, &a, &stale, READY, t(NOW)),
+                Err(HolderRefusal::LeaseLost(why))
+            );
+        }
+    }
+
+    #[test]
+    fn a_holder_ending_its_own_claim_releases_it_and_a_renewal_keeps_last_claim() {
+        let mine = claim('a', 2, "2026-11-24T02:00:00Z");
+        let older = last('b', 1, ClaimEnd::Expired);
+        let held = task(TaskState::InProgress(mine.clone()), 2, Some(older.clone()));
+        let live = Readiness::NotReady(NotReady::Claimed {
+            lease_until: mine.lease_until,
+        });
+        let a = Credential::Token(tok('a'));
+        for (action, to) in [
+            (HolderAction::Close(Outcome::Done), Status::Closed),
+            (HolderAction::Block, Status::Blocked),
+            (HolderAction::Release, Status::Open),
+        ] {
+            assert_eq!(
+                decide_holder_action(action, &a, &held, live, t(NOW)),
+                Ok(HolderDecision::Apply {
+                    to,
+                    last_claim: Some(LastClaim::of(&mine, ClaimEnd::Released))
+                })
+            );
+        }
+        assert_eq!(
+            decide_holder_action(HolderAction::Renew, &a, &held, live, t(NOW)),
+            Ok(HolderDecision::Apply {
+                to: Status::InProgress,
+                last_claim: Some(older)
+            })
+        );
+    }
+
+    #[test]
+    fn an_expired_last_claim_from_an_older_epoch_is_claimed_since_not_revived() {
+        // The task was claimed again (epoch 2) without that claim reaching last_claim:
+        // the epoch guard alone stands between A's old token and a revive.
+        let moved_on = task(TaskState::Open, 2, Some(last('a', 1, ClaimEnd::Expired)));
+        assert_eq!(
+            decide_renewal(&tok('a'), &moved_on, READY, t(NOW), &LeasePolicy::default()),
+            RenewDecision::Lost(LeaseLost::ClaimedSince)
+        );
+        assert_eq!(
+            decide_holder_action(
+                HolderAction::Close(Outcome::Done),
+                &Credential::Token(tok('a')),
+                &moved_on,
+                READY,
+                t(NOW)
+            ),
+            Err(HolderRefusal::LeaseLost(LeaseLost::ClaimedSince))
+        );
+    }
+
+    #[test]
+    fn force_on_a_task_nobody_holds_follows_the_lifecycle_but_may_close_as_done() {
+        let open = task(TaskState::Open, 0, None);
+        assert_eq!(
+            decide_holder_action(
+                HolderAction::Close(Outcome::Done),
+                &Credential::Force,
+                &open,
+                READY,
+                t(NOW)
+            ),
+            Ok(HolderDecision::Apply {
+                to: Status::Closed,
+                last_claim: None
+            })
+        );
+        assert_eq!(
+            decide_holder_action(
+                HolderAction::Block,
+                &Credential::Force,
+                &open,
+                READY,
+                t(NOW)
+            ),
+            Ok(HolderDecision::Apply {
+                to: Status::Blocked,
+                last_claim: None
+            })
+        );
+        let closed = task(
+            TaskState::Closed(crate::task::Closure {
+                outcome: Outcome::Wontfix,
+                report: None,
+            }),
+            0,
+            None,
+        );
+        assert_eq!(
+            decide_holder_action(
+                HolderAction::Block,
+                &Credential::Force,
+                &closed,
+                Readiness::NotReady(NotReady::Closed),
+                t(NOW)
+            ),
+            Err(HolderRefusal::Rule(RuleViolation::NotAllowedFrom {
+                action: Action::Block,
+                from: Status::Closed
             }))
         );
+    }
+
+    #[test]
+    fn a_holder_repeating_its_claim_on_its_own_expired_lease_is_refused_once_it_cant_be_claimed() {
+        let mine = claim('a', 1, "2026-11-24T00:15:00Z");
+        let facts = ReadinessFacts {
+            status: Status::InProgress,
+            kind: TaskKind::Task,
+            claim: Some(&mine),
+            blocker_statuses: &[Status::Open],
+            defer_until: None,
+            parent_defer_until: None,
+            now: t(NOW),
+        };
+        let holder: AgentId = "mac:a".parse().unwrap();
+        assert_eq!(
+            decide_claim(&holder, &facts),
+            ClaimDecision::Refuse(NotReady::WaitingOnBlockers { open: 1 })
+        );
+        // While the lease is live, the holder gets its claim back whatever the blockers.
+        let live = ReadinessFacts {
+            now: t("2026-11-24T00:10:00Z"),
+            ..facts
+        };
+        assert_eq!(decide_claim(&holder, &live), ClaimDecision::AlreadyYours);
+    }
+
+    #[test]
+    fn a_holder_repeating_its_claim_on_its_own_expired_lease_keeps_its_token() {
+        let mine = claim('a', 1, "2026-11-24T00:15:00Z");
+        let facts = ReadinessFacts {
+            status: Status::InProgress,
+            kind: TaskKind::Task,
+            claim: Some(&mine),
+            blocker_statuses: &[],
+            defer_until: None,
+            parent_defer_until: None,
+            now: t(NOW),
+        };
+        let holder: AgentId = "mac:a".parse().unwrap();
+        let other: AgentId = "mac:b".parse().unwrap();
+        // assess alone says TakeOverExpired, which would mint a new token and kill A's.
+        assert_eq!(assess(&facts), Readiness::Ready(ClaimMode::TakeOverExpired));
+        assert_eq!(decide_claim(&holder, &facts), ClaimDecision::AlreadyYours);
+        assert_eq!(
+            decide_claim(&other, &facts),
+            ClaimDecision::Take(ClaimMode::TakeOverExpired)
+        );
+    }
+
+    #[test]
+    fn lease_lost_round_trips_through_json() {
+        let lost = LeaseLost::NoLongerClaimable {
+            why: NotReady::WaitingOnBlockers { open: 1 },
+        };
+        let json = serde_json::to_string(&lost).unwrap();
+        assert_eq!(
+            json,
+            r#"{"because":"no_longer_claimable","why":{"because":"waiting_on_blockers","open":1}}"#
+        );
+        assert_eq!(serde_json::from_str::<LeaseLost>(&json).unwrap(), lost);
+        for lost in [
+            LeaseLost::HeldByAnother,
+            LeaseLost::ClaimedSince,
+            LeaseLost::UnknownToken,
+            LeaseLost::Released,
+        ] {
+            let json = serde_json::to_string(&lost).unwrap();
+            assert_eq!(serde_json::from_str::<LeaseLost>(&json).unwrap(), lost);
+        }
+    }
+
+    #[test]
+    fn leases_are_humantime_text_within_bounds() {
+        let l: Lease = "15m".parse().unwrap();
+        assert_eq!(l.get(), SignedDuration::from_mins(15));
+        assert_eq!(serde_json::to_string(&l).unwrap(), r#""15m""#);
+        assert_eq!(serde_json::from_str::<Lease>(r#""15m""#).unwrap(), l);
+        assert_eq!("1s".parse::<Lease>().map(Lease::get), Ok(Lease::MIN));
+        assert_eq!("0s".parse::<Lease>(), Err(LeaseError::TooShort));
+        assert_eq!("-5m".parse::<Lease>(), Err(LeaseError::TooShort));
+        assert_eq!("25h".parse::<Lease>(), Err(LeaseError::TooLong));
+        assert_eq!("soon".parse::<Lease>(), Err(LeaseError::NotADuration));
+    }
+
+    #[test]
+    fn a_partial_leases_table_takes_the_defaults() {
+        let p: LeasePolicy = serde_json::from_str(r#"{"lease":"PT20M"}"#).unwrap();
+        assert_eq!(p.lease, SignedDuration::from_mins(20));
+        assert_eq!(p.reaper_interval, LeasePolicy::default().reaper_interval);
     }
 }

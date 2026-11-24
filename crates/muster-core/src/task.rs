@@ -1,5 +1,6 @@
 //! Tasks (docs/data-model.md) and the invariants that tie their fields together.
 
+use core::fmt;
 use std::collections::BTreeSet;
 
 use jiff::Timestamp;
@@ -74,7 +75,9 @@ impl From<Priority> for u8 {
 
 /// A task's status (docs/lifecycle.md). Readiness isn't a status: it is computed
 /// ([`crate::assess`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
     /// Waiting for an agent; ready when every blocker is closed and it isn't deferred.
@@ -86,6 +89,17 @@ pub enum Status {
     Blocked,
     /// Finished, with an outcome.
     Closed,
+}
+
+impl fmt::Display for Status {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Open => "open",
+            Self::InProgress => "in_progress",
+            Self::Blocked => "blocked",
+            Self::Closed => "closed",
+        })
+    }
 }
 
 impl Status {
@@ -104,6 +118,7 @@ impl Status {
 /// How a task was closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Outcome {
     /// The work was done.
     Done,
@@ -126,10 +141,12 @@ impl Outcome {
 /// What a blocked task waits on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum BlockedOn {
     /// A person's answer or action.
     Person,
-    /// Another task, outside the `blocks` graph (for example in another tracker).
+    /// A task Muster doesn't track, such as an issue in another tracker. A Muster
+    /// task is waited on with a `blocks` edge instead.
     Task,
     /// Anything outside: a review, a service, hardware.
     External,
@@ -169,8 +186,21 @@ impl Claim {
     }
 }
 
-/// The claim a task had before its lease expired or was released, kept so the old
-/// holder can renew if nobody claimed the task since (ADR 0003).
+/// How a claim ended. Only an expired claim can be revived by its holder; a
+/// released one is dead (ADR 0003).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClaimEnd {
+    /// The lease ran out: the reaper ended it, or a new claim took it over.
+    Expired,
+    /// The claim was given up: released, closed or blocked by its holder, or ended
+    /// by `--force`.
+    Released,
+}
+
+/// The claim a task had before it ended, kept so the old holder of an expired lease
+/// can renew if nobody claimed the task since (ADR 0003), and so a released token is
+/// recognised as dead.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LastClaim {
     /// The former holder.
@@ -179,6 +209,81 @@ pub struct LastClaim {
     pub token: ClaimToken,
     /// The epoch of that claim.
     pub epoch: ClaimEpoch,
+    /// How it ended.
+    pub ended: ClaimEnd,
+}
+
+impl LastClaim {
+    /// The record a claim leaves behind when it ends.
+    pub fn of(claim: &Claim, ended: ClaimEnd) -> Self {
+        Self {
+            agent: claim.agent.clone(),
+            token: claim.token.clone(),
+            epoch: claim.epoch,
+            ended,
+        }
+    }
+}
+
+/// How a task was closed, and the closing report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Closure {
+    /// The outcome.
+    pub outcome: Outcome,
+    /// The closing report.
+    pub report: Option<String>,
+}
+
+/// A task's status with the data that status carries, so a status and its data
+/// can't disagree (rule 6): only `in_progress` has a claim, only `blocked` a reason,
+/// only `closed` an outcome.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum TaskState {
+    /// Waiting for an agent.
+    #[default]
+    Open,
+    /// Claimed, under this lease.
+    InProgress(Claim),
+    /// Waiting on something Muster can't see.
+    Blocked(Blocked),
+    /// Finished.
+    Closed(Closure),
+}
+
+impl TaskState {
+    /// The status alone.
+    pub const fn status(&self) -> Status {
+        match self {
+            Self::Open => Status::Open,
+            Self::InProgress(_) => Status::InProgress,
+            Self::Blocked(_) => Status::Blocked,
+            Self::Closed(_) => Status::Closed,
+        }
+    }
+
+    /// The live claim, if the task is in progress.
+    pub const fn claim(&self) -> Option<&Claim> {
+        match self {
+            Self::InProgress(c) => Some(c),
+            _ => None,
+        }
+    }
+
+    /// The reason, if the task is blocked.
+    pub const fn blocked(&self) -> Option<&Blocked> {
+        match self {
+            Self::Blocked(b) => Some(b),
+            _ => None,
+        }
+    }
+
+    /// The outcome and report, if the task is closed.
+    pub const fn closure(&self) -> Option<&Closure> {
+        match self {
+            Self::Closed(c) => Some(c),
+            _ => None,
+        }
+    }
 }
 
 /// A task's title: 1 to 200 characters.
@@ -258,8 +363,49 @@ impl Revision {
     }
 }
 
-/// A task as stored (docs/data-model.md).
+/// Every field of a [`Task`], for building one; [`Task::new`] checks the rules that
+/// tie the claim epoch to the claims.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskParts {
+    /// `uwb-17`.
+    pub id: TaskId,
+    /// The title.
+    pub title: Title,
+    /// The brief.
+    pub body: String,
+    /// What sort of work it is.
+    pub kind: TaskKind,
+    /// How urgent it is.
+    pub priority: Priority,
+    /// Its status and the data the status carries.
+    pub state: TaskState,
+    /// Free labels.
+    pub labels: BTreeSet<String>,
+    /// Acceptance criteria, each a line the worker must satisfy.
+    pub acceptance: Vec<String>,
+    /// Files the work is expected to touch, as hints.
+    pub files: Vec<String>,
+    /// The claim before the current one, or the last one if none is live.
+    pub last_claim: Option<LastClaim>,
+    /// How many times the task has been claimed.
+    pub claim_epoch: ClaimEpoch,
+    /// Hidden from `ready` until this time.
+    pub defer_until: Option<Timestamp>,
+    /// The record's revision.
+    pub rev: Revision,
+    /// When it was created.
+    pub created_at: Timestamp,
+    /// When it last changed.
+    pub updated_at: Timestamp,
+}
+
+/// A task as stored (docs/data-model.md). Its status, claim, blocked reason and
+/// outcome are one [`TaskState`]; the claim epoch and last claim are private, so the
+/// epoch rules hold for every `Task` that exists. The JSON is the flat record of
+/// docs/data-model.md (`status`, `claim`, `blocked`, `outcome`, `report`), checked on
+/// the way in.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "TaskWire", into = "TaskWire")]
 pub struct Task {
     /// `uwb-17`.
     pub id: TaskId,
@@ -271,76 +417,248 @@ pub struct Task {
     pub kind: TaskKind,
     /// How urgent it is.
     pub priority: Priority,
-    /// Where it is in its lifecycle.
-    pub status: Status,
     /// Free labels.
     pub labels: BTreeSet<String>,
     /// Acceptance criteria, each a line the worker must satisfy.
     pub acceptance: Vec<String>,
     /// Files the work is expected to touch, as hints.
     pub files: Vec<String>,
-    /// The live claim; present exactly when `status` is `in_progress`.
-    pub claim: Option<Claim>,
-    /// The claim before the last expiry or release.
-    pub last_claim: Option<LastClaim>,
-    /// How many times the task has been claimed.
-    pub claim_epoch: ClaimEpoch,
-    /// Why it is blocked; present exactly when `status` is `blocked`.
-    pub blocked: Option<Blocked>,
     /// Hidden from `ready` until this time.
     pub defer_until: Option<Timestamp>,
-    /// How it was closed; present exactly when `status` is `closed`.
-    pub outcome: Option<Outcome>,
-    /// The closing report.
-    pub report: Option<String>,
     /// The record's revision.
     pub rev: Revision,
     /// When it was created.
     pub created_at: Timestamp,
     /// When it last changed.
     pub updated_at: Timestamp,
+    state: TaskState,
+    last_claim: Option<LastClaim>,
+    claim_epoch: ClaimEpoch,
 }
 
 /// A task record whose fields contradict each other.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum InvariantViolation {
-    /// `in_progress` without a claim, or a claim on any other status.
+    /// In the JSON: `in_progress` without a claim, or a claim on any other status.
     #[error("status and claim disagree")]
     StatusAndClaim,
-    /// `blocked` without a reason, or a reason on any other status.
+    /// In the JSON: `blocked` without a reason, or a reason on any other status.
     #[error("status and blocked reason disagree")]
     StatusAndBlocked,
-    /// `closed` without an outcome, or an outcome on any other status.
+    /// In the JSON: `closed` without an outcome, or an outcome or report on any other
+    /// status.
     #[error("status and outcome disagree")]
     StatusAndOutcome,
-    /// A claim whose epoch isn't the task's current epoch.
+    /// A live claim whose epoch isn't the task's current epoch, or is zero.
     #[error("claim epoch differs from the task's epoch")]
     ClaimEpoch,
+    /// A last claim from after the task's current epoch, or not before a live claim.
+    #[error("last claim's epoch is later than the task's")]
+    LastClaimEpoch,
 }
 
 impl Task {
-    /// Checks the invariants that tie a task's fields together (docs/data-model.md,
-    /// "Rules the schema can't express"). `musterd` checks every task it writes.
+    /// Builds a task, checking the epoch rules: a live claim's epoch is the task's
+    /// epoch (and not zero), and the last claim's epoch is before a live claim's, or
+    /// at most the task's when none is live.
     ///
     /// # Errors
-    /// The first invariant the record breaks.
-    pub fn check_invariants(&self) -> Result<(), InvariantViolation> {
-        if self.status.holds_claim() != self.claim.is_some() {
-            return Err(InvariantViolation::StatusAndClaim);
-        }
-        if (self.status == Status::Blocked) != self.blocked.is_some() {
-            return Err(InvariantViolation::StatusAndBlocked);
-        }
-        if (self.status == Status::Closed) != self.outcome.is_some() {
-            return Err(InvariantViolation::StatusAndOutcome);
-        }
-        if let Some(claim) = &self.claim
-            && claim.epoch != self.claim_epoch
+    /// The first rule the parts break.
+    pub fn new(parts: TaskParts) -> Result<Self, InvariantViolation> {
+        let epoch = parts.claim_epoch;
+        if let Some(claim) = parts.state.claim()
+            && (claim.epoch != epoch || claim.epoch == ClaimEpoch::NEVER)
         {
             return Err(InvariantViolation::ClaimEpoch);
         }
-        Ok(())
+        if let Some(last) = &parts.last_claim {
+            let ok = match parts.state.claim() {
+                Some(_) => last.epoch < epoch,
+                None => last.epoch <= epoch,
+            };
+            if !ok {
+                return Err(InvariantViolation::LastClaimEpoch);
+            }
+        }
+        Ok(Self {
+            id: parts.id,
+            title: parts.title,
+            body: parts.body,
+            kind: parts.kind,
+            priority: parts.priority,
+            labels: parts.labels,
+            acceptance: parts.acceptance,
+            files: parts.files,
+            defer_until: parts.defer_until,
+            rev: parts.rev,
+            created_at: parts.created_at,
+            updated_at: parts.updated_at,
+            state: parts.state,
+            last_claim: parts.last_claim,
+            claim_epoch: parts.claim_epoch,
+        })
+    }
+
+    /// Every field, for changing the task and building it again with [`Task::new`].
+    pub fn into_parts(self) -> TaskParts {
+        TaskParts {
+            id: self.id,
+            title: self.title,
+            body: self.body,
+            kind: self.kind,
+            priority: self.priority,
+            state: self.state,
+            labels: self.labels,
+            acceptance: self.acceptance,
+            files: self.files,
+            last_claim: self.last_claim,
+            claim_epoch: self.claim_epoch,
+            defer_until: self.defer_until,
+            rev: self.rev,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+        }
+    }
+
+    /// Its status and the data the status carries.
+    pub const fn state(&self) -> &TaskState {
+        &self.state
+    }
+
+    /// Its status.
+    pub const fn status(&self) -> Status {
+        self.state.status()
+    }
+
+    /// The live claim, if it is in progress.
+    pub const fn claim(&self) -> Option<&Claim> {
+        self.state.claim()
+    }
+
+    /// The claim before the current one, or the last one if none is live.
+    pub const fn last_claim(&self) -> Option<&LastClaim> {
+        self.last_claim.as_ref()
+    }
+
+    /// How many times it has been claimed.
+    pub const fn claim_epoch(&self) -> ClaimEpoch {
+        self.claim_epoch
+    }
+}
+
+/// The flat record of docs/data-model.md, as stored and as JSON.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TaskWire {
+    id: TaskId,
+    title: Title,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    kind: TaskKind,
+    #[serde(default)]
+    priority: Priority,
+    status: Status,
+    #[serde(default)]
+    labels: BTreeSet<String>,
+    #[serde(default)]
+    acceptance: Vec<String>,
+    #[serde(default)]
+    files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    claim: Option<Claim>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_claim: Option<LastClaim>,
+    claim_epoch: ClaimEpoch,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    blocked: Option<Blocked>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    defer_until: Option<Timestamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    outcome: Option<Outcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    report: Option<String>,
+    rev: Revision,
+    created_at: Timestamp,
+    updated_at: Timestamp,
+}
+
+impl TryFrom<TaskWire> for Task {
+    type Error = InvariantViolation;
+    fn try_from(w: TaskWire) -> Result<Self, InvariantViolation> {
+        use InvariantViolation::{StatusAndBlocked, StatusAndClaim, StatusAndOutcome};
+        let claimed = w.status.holds_claim();
+        if claimed != w.claim.is_some() {
+            return Err(StatusAndClaim);
+        }
+        if (w.status == Status::Blocked) != w.blocked.is_some() {
+            return Err(StatusAndBlocked);
+        }
+        let closed = w.status == Status::Closed;
+        if closed != w.outcome.is_some() || (!closed && w.report.is_some()) {
+            return Err(StatusAndOutcome);
+        }
+        let state = match (w.status, w.claim, w.blocked, w.outcome) {
+            (Status::InProgress, Some(claim), _, _) => TaskState::InProgress(claim),
+            (Status::Blocked, _, Some(blocked), _) => TaskState::Blocked(blocked),
+            (Status::Closed, _, _, Some(outcome)) => TaskState::Closed(Closure {
+                outcome,
+                report: w.report,
+            }),
+            (Status::Open, ..) => TaskState::Open,
+            _ => return Err(StatusAndClaim),
+        };
+        Self::new(TaskParts {
+            id: w.id,
+            title: w.title,
+            body: w.body,
+            kind: w.kind,
+            priority: w.priority,
+            state,
+            labels: w.labels,
+            acceptance: w.acceptance,
+            files: w.files,
+            last_claim: w.last_claim,
+            claim_epoch: w.claim_epoch,
+            defer_until: w.defer_until,
+            rev: w.rev,
+            created_at: w.created_at,
+            updated_at: w.updated_at,
+        })
+    }
+}
+
+impl From<Task> for TaskWire {
+    fn from(t: Task) -> Self {
+        let status = t.state.status();
+        let (claim, blocked, outcome, report) = match t.state {
+            TaskState::Open => (None, None, None, None),
+            TaskState::InProgress(c) => (Some(c), None, None, None),
+            TaskState::Blocked(b) => (None, Some(b), None, None),
+            TaskState::Closed(c) => (None, None, Some(c.outcome), c.report),
+        };
+        Self {
+            id: t.id,
+            title: t.title,
+            body: t.body,
+            kind: t.kind,
+            priority: t.priority,
+            status,
+            labels: t.labels,
+            acceptance: t.acceptance,
+            files: t.files,
+            claim,
+            last_claim: t.last_claim,
+            claim_epoch: t.claim_epoch,
+            blocked,
+            defer_until: t.defer_until,
+            outcome,
+            report,
+            rev: t.rev,
+            created_at: t.created_at,
+            updated_at: t.updated_at,
+        }
     }
 }
 
@@ -383,5 +701,173 @@ mod tests {
         assert_eq!(Title::new("  "), Err(TitleError::Empty));
         assert!(Title::new("é".repeat(200)).is_ok());
         assert_eq!(Title::new("é".repeat(201)), Err(TitleError::TooLong));
+    }
+
+    fn epoch(n: u32) -> ClaimEpoch {
+        (0..n).fold(ClaimEpoch::NEVER, |e, _| e.next().unwrap())
+    }
+
+    fn t0() -> Timestamp {
+        "2026-11-24T00:00:00Z".parse().unwrap()
+    }
+
+    fn a_claim(e: u32) -> Claim {
+        Claim {
+            agent: "mac:w1".parse().unwrap(),
+            token: ClaimToken::from_hex("ab".repeat(32)).unwrap(),
+            epoch: epoch(e),
+            claimed_at: t0(),
+            lease_until: t0() + jiff::SignedDuration::from_mins(15),
+        }
+    }
+
+    fn last(e: u32, ended: ClaimEnd) -> LastClaim {
+        LastClaim {
+            agent: "mac:w0".parse().unwrap(),
+            token: ClaimToken::from_hex("cd".repeat(32)).unwrap(),
+            epoch: epoch(e),
+            ended,
+        }
+    }
+
+    fn parts(state: TaskState, claim_epoch: u32, last_claim: Option<LastClaim>) -> TaskParts {
+        TaskParts {
+            id: "uwb-17".parse().unwrap(),
+            title: Title::new("Fix the parser").unwrap(),
+            body: String::new(),
+            kind: TaskKind::Task,
+            priority: Priority::DEFAULT,
+            state,
+            labels: BTreeSet::new(),
+            acceptance: Vec::new(),
+            files: Vec::new(),
+            last_claim,
+            claim_epoch: epoch(claim_epoch),
+            defer_until: None,
+            rev: Revision::FIRST,
+            created_at: t0(),
+            updated_at: t0(),
+        }
+    }
+
+    #[test]
+    fn every_state_round_trips_through_the_documented_flat_json() {
+        let states = [
+            (TaskState::Open, 0, None),
+            (
+                TaskState::InProgress(a_claim(2)),
+                2,
+                Some(last(1, ClaimEnd::Expired)),
+            ),
+            (
+                TaskState::Blocked(Blocked {
+                    reason: "needs a key".into(),
+                    on: BlockedOn::Person,
+                    since: t0(),
+                }),
+                1,
+                Some(last(1, ClaimEnd::Released)),
+            ),
+            (
+                TaskState::Closed(Closure {
+                    outcome: Outcome::Done,
+                    report: Some("done".into()),
+                }),
+                1,
+                Some(last(1, ClaimEnd::Released)),
+            ),
+        ];
+        for (state, e, last_claim) in states {
+            let task = Task::new(parts(state, e, last_claim)).unwrap();
+            let json = serde_json::to_value(&task).unwrap();
+            assert_eq!(json["status"], serde_json::to_value(task.status()).unwrap());
+            assert_eq!(json.get("claim").is_some(), task.claim().is_some());
+            assert_eq!(
+                json.get("blocked").is_some(),
+                task.state().blocked().is_some()
+            );
+            assert_eq!(
+                json.get("outcome").is_some(),
+                task.state().closure().is_some()
+            );
+            let back: Task = serde_json::from_value(json).unwrap();
+            assert_eq!(back, task);
+        }
+    }
+
+    #[test]
+    fn json_whose_status_and_data_disagree_is_refused() {
+        let open =
+            serde_json::to_value(Task::new(parts(TaskState::Open, 1, None)).unwrap()).unwrap();
+        let cases = [
+            (
+                "status",
+                serde_json::json!("in_progress"),
+                "status and claim",
+            ),
+            (
+                "claim",
+                serde_json::to_value(a_claim(1)).unwrap(),
+                "status and claim",
+            ),
+            ("status", serde_json::json!("blocked"), "status and blocked"),
+            (
+                "blocked",
+                serde_json::json!({"reason": "r", "on": "person", "since": "2026-11-24T00:00:00Z"}),
+                "status and blocked",
+            ),
+            ("outcome", serde_json::json!("done"), "status and outcome"),
+            ("report", serde_json::json!("x"), "status and outcome"),
+        ];
+        for (field, value, want) in cases {
+            let mut j = open.clone();
+            j[field] = value;
+            let err = serde_json::from_value::<Task>(j).unwrap_err().to_string();
+            assert!(err.contains(want), "{field}: {err}");
+        }
+    }
+
+    #[test]
+    fn the_epoch_rules_hold_for_every_task_that_exists() {
+        use InvariantViolation::{ClaimEpoch as Epoch, LastClaimEpoch};
+        let cases = [
+            (parts(TaskState::InProgress(a_claim(1)), 2, None), Epoch),
+            (parts(TaskState::InProgress(a_claim(0)), 0, None), Epoch),
+            (
+                parts(
+                    TaskState::InProgress(a_claim(2)),
+                    2,
+                    Some(last(2, ClaimEnd::Expired)),
+                ),
+                LastClaimEpoch,
+            ),
+            (
+                parts(TaskState::Open, 1, Some(last(2, ClaimEnd::Released))),
+                LastClaimEpoch,
+            ),
+        ];
+        for (p, want) in cases {
+            assert_eq!(Task::new(p), Err(want));
+        }
+        assert!(Task::new(parts(TaskState::Open, 1, Some(last(1, ClaimEnd::Expired)))).is_ok());
+    }
+
+    #[test]
+    fn json_that_breaks_the_epoch_rules_is_refused_on_the_way_in() {
+        let held = serde_json::to_value(
+            Task::new(parts(TaskState::InProgress(a_claim(2)), 2, None)).unwrap(),
+        )
+        .unwrap();
+        let mut stale_claim = held.clone();
+        stale_claim["claim_epoch"] = 3.into();
+        let mut late_last = held;
+        late_last["last_claim"] = serde_json::to_value(last(2, ClaimEnd::Expired)).unwrap();
+        for (j, want) in [
+            (stale_claim, "claim epoch differs"),
+            (late_last, "last claim's epoch"),
+        ] {
+            let err = serde_json::from_value::<Task>(j).unwrap_err().to_string();
+            assert!(err.contains(want), "{err}");
+        }
     }
 }

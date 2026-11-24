@@ -9,7 +9,7 @@ It joins three things that exist today only in separate tools: a dependency grap
 ### Goals
 
 - One source of truth for agent work across both machines. A claim made on the Mac is seen at once on the PC.
-- `muster ready` answers "what can be started now" in under 50 ms from either machine.
+- `muster ready` answers "what can be started now" in under 50 ms from either machine at home.
 - Workers get their brief from the task, and their report lands back on the task.
 - No stale claims. A claim lives only as long as the agent holding it keeps renewing it.
 - Every change is recorded, so the history of a task can be replayed.
@@ -52,13 +52,13 @@ flowchart LR
   mbackup -- "verify, keep" --> p7
 ```
 
-Agents on either machine run the `muster` CLI, which calls `musterd` over Tailscale. Only `musterd` touches SurrealDB. It also releases expired leases, sends notices through `rex-agent tell`, and writes the hourly exports, which the Mac copies to the P7 each night.
+Agents on either machine run the `muster` CLI, which calls `musterd` over Tailscale. Only `musterd` touches SurrealDB (its `musterd admin` commands included), apart from `surreal export`, which `muster-backup.timer` runs on the PC each hour; the Mac copies the exports to the P7 each night. `musterd` also releases expired leases and sends notices through `rex-agent tell`.
 
 ### One claim, end to end
 
 1. A worker on the Mac runs `muster claim uwb-17 --json`, or `rex-agent spawn --task` runs it for the worker.
-2. The CLI sends `POST /v1/tasks/uwb-17/claim` with the Mac's token, the agent's name and an idempotency key.
+2. The CLI sends `POST /v1/tasks/uwb-17/claim` with the Mac's token, the agent's name (from `MUSTER_AGENT`, which `rex-agent` sets) and an idempotency key.
 3. `musterd` checks the peer with Tailscale and the token, then asks `muster-core` whether the claim is allowed.
 4. In one SurrealDB transaction, `musterd` rechecks readiness, writes the claim and status, and appends a `claimed` event.
-5. The commit succeeds, or conflicts and is retried ([Concurrency](concurrency.md)). The answer, with the claim token, goes back as JSON with exit code 0 or 3.
+5. The commit succeeds, or conflicts and is retried ([Concurrency](concurrency.md)). The answer, with the claim token, goes back as JSON with exit code 0; otherwise the CLI exits with the reason, such as 3 (already claimed), 5 (busy) or 6 (unreachable).
 6. The notifier sees the event and tells subscribers, batched with other changes from the same 5 seconds.

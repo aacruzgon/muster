@@ -1,6 +1,6 @@
 # Testing strategy
 
-The tests that matter most prove claims stay atomic under real concurrency against a real SurrealDB server (N1). Everything else supports them. Each layer runs against real SurrealDB, never a mock of it, because the engine's conflict behaviour is the thing being relied on.
+The tests that matter most prove claims stay atomic under real concurrency against a real SurrealDB server (N1). Everything else supports them. Every test of the store, of claims and of faults runs against real SurrealDB, never a mock of it, because the engine's conflict behaviour is the thing being relied on. The domain tests need no database, and T0's `MemStore` is a stand-in that lets the server and CLI lanes start before the real store lands ([Roadmap](roadmap.md)); no claim of atomicity is tested on it.
 
 | Layer | What it proves | Runs against | When |
 | --- | --- | --- | --- |
@@ -9,7 +9,7 @@ The tests that matter most prove claims stay atomic under real concurrency again
 | API contract tests | Every command's `--json` output and exit code match their snapshots | `musterd` over embedded SurrealDB | every commit |
 | Concurrency tests | Exactly one winner per claim; no lost updates; no cycles from racing links; capacity limits hold | `surreal start` server, many processes | every commit (short), nightly (long) |
 | Fault injection | Kill or stall `musterd` or SurrealDB mid-write; nothing half-applied, and idempotency keys stop double writes | server, with a proxy that delays and drops | nightly |
-| `rex-agent` integration | Spawn, renew, close, release and death of a worker change the task as the integration table says | a fake worker that fires real hooks | every commit |
+| `rex-agent` integration | Spawn, renew, close, release and death of a worker change the task as the integration table says | a fake worker that fires real hooks | nightly on the PC, and before each change to `rex-agent`'s Muster code (it lives outside this repository) |
 | Upgrade matrix | The whole suite on the pinned SurrealDB and on the newest release | both server versions | nightly |
 | Load test | N2, N3, N4 and N9 targets met at full scale | the PC, from the Mac | before each release |
 
@@ -20,8 +20,12 @@ The tests that matter most prove claims stay atomic under real concurrency again
 - **Racing links.** The case from Concurrency: `a->b` and `c->d` added at once while `b->c` and `d->a` exist. Exactly one of the two links succeeds, every time, across 10,000 runs.
 - **Lease expiry under load.** Leases of 1 second, renewals randomly withheld. Each task is either held by a renewing holder or back in ready within the reaper interval, never both.
 - **Sleep and wake.** A holder stops renewing past its lease, then renews: it succeeds if no one claimed the task in between, and gets exit 4 otherwise.
-- **Claim against a new blocker.** One process claims `b` while another runs `link a blocks b`, `reopen a` or `block a`. `b` never ends up in progress with an open blocker.
-- **Renewal after an intervening claim.** A holds `t`; its lease expires; B claims and releases `t`; then A renews. A must get "lease lost", because the epoch moved.
+- **Claim against a new blocker.** One process claims `b` while another runs `link a blocks b`, `reopen a` or `block a`. In commit order, either the claim came first (and `b` keeps it, with the orchestrator told), or the claim was refused. A claim never commits after the change that made `b` unready.
+- **Renewal after an intervening claim.** A holds `t`; its lease expires; B claims and releases `t`; then A renews. A must get "lease lost", because `last_claim` is now B's and the epoch moved.
+- **A released token is dead.** A holds `t` and releases it (or `rex-agent` does, or `--force` blocks it); then A renews. A gets "lease lost", though nobody claimed `t` since.
+- **A take-back stops a reaped holder.** A's lease on `t` expires and the reaper ends it. The orchestrator runs `block --force` then `unblock` (or `close --outcome wontfix` then `reopen`); then A renews. A gets "lease lost", because the block or close marked its `last_claim` released.
+- **A release races a renewal.** A's lease on `t` expires and the reaper ends it. `rex-agent` releases A's claim while A's renewal is in flight. Either the renewal commits first and the release ends the revived claim, or the release commits first and the renewal gets "lease lost"; afterwards `t` is open with A's `last_claim` released, every time.
+- **A holder repeats its claim.** A's lease on `t` expires and isn't reaped; A claims `t` again and gets its own token back, renewed, while B's claim of `t` at the same moment is refused.
 - **Lost answer.** The connection is cut after a claim commits. The CLI's retry with the same key returns the original token, and a fresh claim by the same agent returns it too.
 
 ## Fault injection
@@ -32,4 +36,6 @@ A small TCP proxy sits between `musterd` and SurrealDB and can delay, drop or cu
 - cut the connection after a write was sent but before its answer, and check that the client's retry, carrying the same idempotency key, returns the first answer and writes nothing twice;
 - restart `musterd` with claims live, and check leases, the reaper and the notifier resume correctly.
 
-**Where tests run.** CI runs the per-commit layers on Linux and macOS. The nightly layers run on the PC from a systemd timer, against a separate test namespace on a separate SurrealDB port, never the live database.
+**Where tests run.** CI runs the per-commit layers on Linux, on the PC's self-hosted runners; nothing runs on macOS in CI yet, so the CLI's Mac build is checked locally before a push ([Pull requests and CI](development/pull-requests.md#ci)). The nightly layers run on the PC from a systemd timer, against a separate test namespace on a separate SurrealDB port, never the live database.
+
+**Contract snapshots.** Besides the `--json` goldens, `muster-api` checks the `/v1/stream` item's schemas against a committed snapshot, because oasdiff doesn't classify changes inside an `itemSchema` (oasdiff #1167; [ADR 0002](decisions/0002-openapi-3-2-contract.md)).

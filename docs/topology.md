@@ -8,7 +8,7 @@ Both machines reach one `musterd` on the PC over Tailscale, and only `musterd` r
 | --- | --- | --- |
 | SurrealDB (`surreal start`) | `127.0.0.1:8000` on the PC | `musterd` only |
 | `musterd` API | `100.99.23.103:7070`, the PC's tailnet address | `muster` on both machines, as `http://acruzdebian:7070` |
-| `musterd` admin | a Unix socket, `$XDG_RUNTIME_DIR/musterd/admin.sock` (created through systemd's `RuntimeDirectory=`) | `muster admin` on the PC |
+| `musterd` admin | a Unix socket, `$XDG_RUNTIME_DIR/musterd/admin.sock` (created through systemd's `RuntimeDirectory=`) | `musterd admin` on the PC ([CLI and API](cli-and-api.md#administration)) |
 
 `musterd` binds only the tailnet address, never `0.0.0.0`, so nothing on the home LAN or the internet can reach it. Tailscale encrypts the traffic between machines with WireGuard, which is why `musterd` serves plain HTTP. The Mac reaches the PC directly on the LAN at home, and through Tailscale's relays elsewhere.
 
@@ -25,4 +25,7 @@ Both machines reach one `musterd` on the PC over Tailscale, and only `musterd` r
 
 The CLI never queues a write for later and never answers from a cache when the server is unreachable. An agent that gets exit 6 reports it and stops claiming, which keeps "one source of truth" literally true.
 
-**Fallback host.** If the PC is gone for days, the Mac can run `musterd` and SurrealDB from the last export, and both machines' configs point at it with one change (`server = "http://alans-macbook-pro:7070"`). This is a manual, documented step, not automatic failover: two live servers would recreate the very split that one server exists to avoid.
+**Fallback host.** If the PC is gone for days, the Mac can run `musterd` and SurrealDB from the last export (under launchd, `deploy/launchd/`), and both machines' configs point at it with one change (`server = "http://alans-macbook-pro:7070"`). This is a manual, documented step, not automatic failover: two live servers would recreate the very split that one server exists to avoid. Two things work differently on macOS, and the fallback steps cover both:
+
+- `IP_FREEBIND` exists only on Linux, so on the Mac `musterd` retries the bind until Tailscale has brought the address up.
+- The Tailscale app's local API is a TCP port with a same-user token, not a socket any user can read, so `musterd` asks for WhoIs through the local client (`tailscale whois --json`) instead.

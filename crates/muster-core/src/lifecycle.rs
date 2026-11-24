@@ -1,6 +1,8 @@
 //! The task lifecycle (docs/lifecycle.md) as one pure function: a status and an
 //! action in, the next status or the rule it breaks out.
 
+use core::fmt;
+
 use serde::{Deserialize, Serialize};
 
 use crate::task::{Outcome, Status};
@@ -23,7 +25,7 @@ pub enum ClaimMode {
 pub enum Action {
     /// Take the task.
     Claim(ClaimMode),
-    /// Extend a lease, or revive an expired or released one (ADR 0003).
+    /// Extend a lease, or revive an expired one (ADR 0003).
     Renew,
     /// Give the task back.
     Release,
@@ -37,15 +39,33 @@ pub enum Action {
     Unblock,
     /// Undo a close.
     Reopen,
-    /// Hide the task from `ready` until a date.
+    /// Hide the task from `ready` until a date, or clear that. Only from `open`.
     Defer,
     /// Change fields other than status.
     Edit,
 }
 
+impl fmt::Display for Action {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Claim(_) => "claim",
+            Self::Renew => "renew",
+            Self::Release => "release",
+            Self::Expire => "expire",
+            Self::Close(_) => "close",
+            Self::Block => "block",
+            Self::Unblock => "unblock",
+            Self::Reopen => "reopen",
+            Self::Defer => "defer",
+            Self::Edit => "edit",
+        })
+    }
+}
+
 impl Action {
-    /// Whether, from `from`, the action needs the claim token: renewing and
-    /// releasing always, closing or blocking only while the task is claimed.
+    /// Whether, from `from`, the action needs the claim token (or `--force`, for
+    /// closing and blocking): renewing and releasing always, closing or blocking only
+    /// while the task is claimed. [`crate::decide_holder_action`] applies this.
     pub const fn needs_token(self, from: Status) -> bool {
         match self {
             Self::Renew | Self::Release => true,
@@ -65,15 +85,18 @@ impl Action {
 #[non_exhaustive]
 pub enum RuleViolation {
     /// The action isn't allowed from this status.
-    #[error("{action:?} isn't allowed on a task that is {from:?}")]
+    #[error("{action} isn't allowed on a task that is {from}")]
     NotAllowedFrom {
         /// The action attempted.
         action: Action,
         /// The task's status.
         from: Status,
     },
-    /// Only the claim holder closes a task as `done`; without a claim the outcome
-    /// must be `wontfix`, `duplicate` or `superseded`.
+    /// Closing as `done` needs a claim or `--force`: only the holder, or `--force`,
+    /// closes a task as `done`. Without either, the outcome must be `wontfix`,
+    /// `duplicate` or `superseded`. [`transition`] checks statuses only, so it reports
+    /// this for `open` and `blocked`, and [`crate::decide_holder_action`] lets
+    /// `--force` through.
     #[error("closing as done needs a claim")]
     DoneNeedsClaim,
 }
@@ -81,8 +104,8 @@ pub enum RuleViolation {
 /// The status a task moves to when `action` is applied to it in status `from`.
 ///
 /// This is the whole lifecycle table of docs/lifecycle.md. It checks statuses only;
-/// readiness, leases and tokens are checked by [`crate::assess`] and
-/// [`crate::decide_renewal`].
+/// readiness, leases, tokens and `--force` are checked by [`crate::assess`],
+/// [`crate::decide_claim`] and [`crate::decide_holder_action`].
 ///
 /// # Errors
 /// The rule the action breaks.
@@ -203,6 +226,15 @@ mod tests {
         assert_eq!(
             transition(Blocked, Action::Close(Outcome::Done)),
             Err(RuleViolation::DoneNeedsClaim)
+        );
+    }
+
+    #[test]
+    fn violations_read_in_wire_spelling() {
+        let v = transition(InProgress, Action::Claim(ClaimMode::Fresh)).unwrap_err();
+        assert_eq!(
+            v.to_string(),
+            "claim isn't allowed on a task that is in_progress"
         );
     }
 

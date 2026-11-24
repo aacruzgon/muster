@@ -1,0 +1,307 @@
+//! Request bodies of `/v1`'s writes. Every write also carries an `Idempotency-Key`
+//! header ([`crate::HEADER_IDEMPOTENCY_KEY`]).
+
+use std::collections::BTreeSet;
+
+use jiff::Timestamp;
+use muster_core::{
+    AgentId, BlockedOn, ClaimToken, Credential, Lease, LinkKind, NoteKind, NoticeKind, Outcome,
+    Priority, ProjectKey, TaskId, TaskKind, Title,
+};
+use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
+
+use crate::schema;
+use crate::view::RepoView;
+
+/// `POST /v1/tasks`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CreateTaskBody {
+    /// The project's key.
+    #[schema(schema_with = schema::project_key)]
+    pub project: ProjectKey,
+    /// The title, 1 to 200 characters.
+    #[schema(schema_with = schema::title)]
+    pub title: Title,
+    /// The brief.
+    #[serde(default)]
+    pub body: String,
+    /// The kind.
+    #[serde(default)]
+    #[schema(schema_with = schema::kind, required = false)]
+    pub kind: TaskKind,
+    /// The priority, 0 to 4.
+    #[serde(default)]
+    #[schema(schema_with = schema::priority, required = false)]
+    pub priority: Priority,
+    /// Labels.
+    #[serde(default)]
+    pub labels: BTreeSet<String>,
+    /// Acceptance criteria.
+    #[serde(default)]
+    pub acceptance: Vec<String>,
+    /// File hints.
+    #[serde(default)]
+    pub files: Vec<String>,
+    /// Tasks the new one blocks; added under the same rules as `link`.
+    #[serde(default)]
+    #[schema(value_type = Vec<String>)]
+    pub blocks: Vec<TaskId>,
+    /// The parent epic; added under the same rules as `link`.
+    #[serde(default)]
+    #[schema(schema_with = schema::task_id, required = false)]
+    pub parent: Option<TaskId>,
+}
+
+/// `PATCH /v1/tasks/{id}`. Absent fields are left as they are.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EditTaskBody {
+    /// A new title.
+    #[serde(default)]
+    #[schema(schema_with = schema::title, required = false)]
+    pub title: Option<Title>,
+    /// A new brief.
+    #[serde(default)]
+    pub body: Option<String>,
+    /// A new priority.
+    #[serde(default)]
+    #[schema(schema_with = schema::priority, required = false)]
+    pub priority: Option<Priority>,
+    /// Labels to add.
+    #[serde(default)]
+    pub add_labels: BTreeSet<String>,
+    /// Labels to remove.
+    #[serde(default)]
+    pub remove_labels: BTreeSet<String>,
+    /// New acceptance criteria.
+    #[serde(default)]
+    pub acceptance: Option<Vec<String>>,
+    /// New file hints.
+    #[serde(default)]
+    pub files: Option<Vec<String>>,
+    /// Edit even while another agent holds the task (`muster edit --force`).
+    #[serde(default)]
+    pub force: bool,
+}
+
+/// `POST /v1/tasks/{id}/claim`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ClaimBody {
+    /// The lease asked for; the server's default when absent.
+    #[serde(default)]
+    #[schema(schema_with = schema::lease, required = false)]
+    pub lease: Option<Lease>,
+}
+
+/// `POST /v1/claims`: claim the top ready task, moving past ones lost to a race.
+/// Epics are never handed out.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NextClaimBody {
+    /// One project, or every project.
+    #[serde(default)]
+    #[schema(schema_with = schema::project_key, required = false)]
+    pub project: Option<ProjectKey>,
+    /// Only tasks with all of these labels.
+    #[serde(default)]
+    pub labels: BTreeSet<String>,
+    /// The lease asked for; the server's default when absent.
+    #[serde(default)]
+    #[schema(schema_with = schema::lease, required = false)]
+    pub lease: Option<Lease>,
+}
+
+/// `POST /v1/tasks/{id}/renew`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RenewBody {
+    /// The claim token.
+    #[schema(schema_with = schema::token)]
+    pub token: ClaimToken,
+    /// The lease asked for; the server's default when absent.
+    #[serde(default)]
+    #[schema(schema_with = schema::lease, required = false)]
+    pub lease: Option<Lease>,
+}
+
+/// `POST /v1/tasks/{id}/release`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaseBody {
+    /// The claim token.
+    #[schema(schema_with = schema::token)]
+    pub token: ClaimToken,
+    /// A note to leave.
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+/// A body that gives both a token and `force`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("give a claim token or force, not both")]
+pub struct TokenAndForce;
+
+fn credential(token: Option<&ClaimToken>, force: bool) -> Result<Credential, TokenAndForce> {
+    match (token, force) {
+        (Some(_), true) => Err(TokenAndForce),
+        (Some(t), false) => Ok(Credential::Token(t.clone())),
+        (None, true) => Ok(Credential::Force),
+        (None, false) => Ok(Credential::NoToken),
+    }
+}
+
+/// `POST /v1/tasks/{id}/close`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CloseBody {
+    /// The claim token, while the caller holds the task.
+    #[serde(default)]
+    #[schema(schema_with = schema::token, required = false)]
+    pub token: Option<ClaimToken>,
+    /// Close a task another agent holds, without its token (`--force`): never as
+    /// `done`. The holder's claim ends as released.
+    #[serde(default)]
+    pub force: bool,
+    /// How it ends.
+    #[schema(schema_with = schema::outcome)]
+    pub outcome: Outcome,
+    /// The report.
+    #[serde(default)]
+    pub report: Option<String>,
+}
+
+impl CloseBody {
+    /// What the caller presents.
+    ///
+    /// # Errors
+    /// When the body gives both a token and `force`.
+    pub fn credential(&self) -> Result<Credential, TokenAndForce> {
+        credential(self.token.as_ref(), self.force)
+    }
+}
+
+/// `POST /v1/tasks/{id}/block`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BlockBody {
+    /// The claim token, while the caller holds the task.
+    #[serde(default)]
+    #[schema(schema_with = schema::token, required = false)]
+    pub token: Option<ClaimToken>,
+    /// Block a task another agent holds, without its token (`--force`). The holder's
+    /// claim ends as released.
+    #[serde(default)]
+    pub force: bool,
+    /// What it waits on.
+    #[schema(schema_with = schema::blocked_on)]
+    pub on: BlockedOn,
+    /// Why.
+    pub reason: String,
+}
+
+impl BlockBody {
+    /// What the caller presents.
+    ///
+    /// # Errors
+    /// When the body gives both a token and `force`.
+    pub fn credential(&self) -> Result<Credential, TokenAndForce> {
+        credential(self.token.as_ref(), self.force)
+    }
+}
+
+/// `POST /v1/tasks/{id}/reopen`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReopenBody {
+    /// Why; kept as a note.
+    pub why: String,
+}
+
+/// `POST /v1/tasks/{id}/defer`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DeferBody {
+    /// Hide the task from `ready` until then; `null` clears the deferral. Only an
+    /// `open` task can be deferred.
+    #[schema(schema_with = schema::timestamp)]
+    pub until: Option<Timestamp>,
+}
+
+/// `POST /v1/tasks/{id}/links`: an edge from the task in the path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LinkBody {
+    /// `blocks`, `parent_of`, `relates_to` or `duplicates`.
+    #[schema(schema_with = schema::link_kind)]
+    pub kind: LinkKind,
+    /// The other task; never the same one.
+    #[schema(schema_with = schema::task_id)]
+    pub to: TaskId,
+}
+
+/// `POST /v1/tasks/{id}/notes`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NoteBody {
+    /// What the note records.
+    #[schema(schema_with = schema::note_kind)]
+    pub kind: NoteKind,
+    /// The text.
+    pub body: String,
+}
+
+/// `POST /v1/projects`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CreateProjectBody {
+    /// The key and task-id prefix.
+    #[schema(schema_with = schema::project_key)]
+    pub key: ProjectKey,
+    /// A readable name.
+    pub name: String,
+}
+
+/// `POST /v1/projects/{key}/repos`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MapRepoBody {
+    /// The repository.
+    pub repo: RepoView,
+}
+
+/// `POST /v1/subscriptions`: adds or replaces the subscription for an address and
+/// project.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SubscribeBody {
+    /// The `rex-agent` address to tell.
+    #[schema(schema_with = schema::agent_id)]
+    pub address: AgentId,
+    /// One project, or every project.
+    #[serde(default)]
+    #[schema(schema_with = schema::project_key, required = false)]
+    pub project: Option<ProjectKey>,
+    /// The notices wanted; all four when empty.
+    #[serde(default)]
+    #[schema(schema_with = schema::notices)]
+    pub notices: BTreeSet<NoticeKind>,
+    /// When it lapses; never, when absent. A client's time, which only bounds a
+    /// convenience, never a lease.
+    #[serde(default)]
+    #[schema(schema_with = schema::timestamp, required = false)]
+    pub expires_at: Option<Timestamp>,
+}
+
+/// The formats `POST /v1/import` reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ImportFormat {
+    /// Muster's own export lines ([`crate::ExportLine`]).
+    #[default]
+    Muster,
+    /// A Beads `issues.jsonl`.
+    Beads,
+}

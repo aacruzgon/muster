@@ -1,13 +1,32 @@
 #![doc = include_str!("../README.md")]
 
-mod dto;
+mod body;
+mod operation;
 mod problem;
+mod response;
+mod schema;
+mod view;
 
-pub use dto::{
-    BlockBody, ClaimBody, ClaimResponse, CloseBody, CreateTaskBody, LinkBody, NoteBody,
-    ReleaseBody, RenewBody, RenewResponse, TaskList,
+pub use body::{
+    BlockBody, ClaimBody, CloseBody, CreateProjectBody, CreateTaskBody, DeferBody, EditTaskBody,
+    ImportFormat, LinkBody, MapRepoBody, NextClaimBody, NoteBody, ReleaseBody, RenewBody,
+    ReopenBody, SubscribeBody, TokenAndForce,
 };
-pub use problem::Problem;
+pub use operation::{Method, OPERATIONS, Operation};
+pub use problem::{NotAProblem, Problem, ProblemError};
+pub use response::{
+    CheckLevel, CheckResult, ClaimResponse, DoctorCheck, DoctorReport, EventPage, EventsParams,
+    ExportLine, Graph, GraphParams, ImportParams, ImportReport, ListParams, ProjectList,
+    ReadyParams, RenewResponse, SearchParams, ServerStatus, ShowParams, StreamItem, TaskDetail,
+    TaskList,
+};
+pub use view::{
+    ActorView, BlockedView, ClaimView, HistoryView, LastClaimView, LinkView, NoteView, ProjectView,
+    RepoView, SubscriptionView, TaskShape, TaskView,
+};
+
+use utoipa::OpenApi;
+use utoipa::openapi::OpenApiVersion;
 
 /// The API's major version: the `/v1` prefix. Breaking changes need a new one (ADR 0002).
 pub const API_VERSION: u16 = 1;
@@ -16,9 +35,88 @@ pub const API_VERSION: u16 = 1;
 pub const HEADER_API_VERSION: &str = "Muster-API-Version";
 /// Response header carrying the database schema version.
 pub const HEADER_SCHEMA_VERSION: &str = "Muster-Schema-Version";
-/// Request header carrying a write's idempotency key.
+/// Response header carrying the oldest CLI version the server supports; an older CLI
+/// exits 7.
+pub const HEADER_MIN_CLI_VERSION: &str = "Muster-Min-CLI-Version";
+/// Request header carrying the CLI's version.
+pub const HEADER_CLI_VERSION: &str = "Muster-CLI-Version";
+/// Request header carrying a write's idempotency key: a Structured Field String, so
+/// its value is quoted (IETF draft -09).
 pub const HEADER_IDEMPOTENCY_KEY: &str = "Idempotency-Key";
-/// Request header naming the agent, `machine:name`.
+/// Request header naming the agent, `machine:name`, whose machine must be the
+/// token's. The CLI takes the name from `--agent`, then `MUSTER_AGENT`, then `human`.
 pub const HEADER_AGENT: &str = "Muster-Agent";
+/// Request header carrying the agent's kind: `claude`, `codex` or `human`.
+pub const HEADER_AGENT_KIND: &str = "Muster-Agent-Kind";
+/// Request header carrying the model the agent runs, if it reports one.
+pub const HEADER_AGENT_MODEL: &str = "Muster-Agent-Model";
+/// Request header carrying the agent's `rex-agent` run, for a worker.
+pub const HEADER_AGENT_RUN: &str = "Muster-Agent-Run";
 /// The media type of problem details.
 pub const PROBLEM_JSON: &str = "application/problem+json";
+/// The OpenAPI version the contract is written in (decision 12 of Gate A).
+pub const OPENAPI_VERSION: &str = "3.2.0";
+
+/// The schemas of every `/v1` type. Paths are added by `musterd`'s routes (D2) and
+/// written out by `cargo xtask openapi` (D4).
+#[derive(OpenApi)]
+#[openapi(components(schemas(
+    TaskShape,
+    TaskView,
+    ClaimView,
+    LastClaimView,
+    BlockedView,
+    LinkView,
+    NoteView,
+    ActorView,
+    HistoryView,
+    RepoView,
+    ProjectView,
+    SubscriptionView,
+    CreateTaskBody,
+    EditTaskBody,
+    ClaimBody,
+    NextClaimBody,
+    RenewBody,
+    ReleaseBody,
+    CloseBody,
+    BlockBody,
+    ReopenBody,
+    DeferBody,
+    LinkBody,
+    NoteBody,
+    CreateProjectBody,
+    MapRepoBody,
+    SubscribeBody,
+    ImportFormat,
+    TaskList,
+    TaskDetail,
+    Graph,
+    EventPage,
+    StreamItem,
+    ClaimResponse,
+    RenewResponse,
+    ProjectList,
+    ImportReport,
+    ExportLine,
+    ServerStatus,
+    CheckLevel,
+    DoctorCheck,
+    CheckResult,
+    DoctorReport,
+    problem::ProblemWire,
+)))]
+struct Schemas;
+
+/// The OpenAPI 3.2.0 document of `/v1`'s schemas (`OpenApiVersion::Version32`;
+/// utoipa 6 writes 3.1.0 unless told).
+pub fn openapi() -> utoipa::openapi::OpenApi {
+    let mut doc = Schemas::openapi();
+    doc.openapi = OpenApiVersion::Version32;
+    doc.info.title = "Muster".into();
+    doc.info.version = format!("{API_VERSION}");
+    doc
+}
+
+#[cfg(test)]
+mod tests;

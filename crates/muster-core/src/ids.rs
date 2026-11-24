@@ -20,6 +20,12 @@ pub enum IdError {
         /// The longest length allowed.
         max: usize,
     },
+    /// The string isn't the identifier's fixed length.
+    #[error("identifier must be exactly {expected} characters")]
+    WrongLength {
+        /// The length required.
+        expected: usize,
+    },
     /// The string has a character the identifier doesn't allow.
     #[error("identifier contains {found:?}, which isn't allowed")]
     BadCharacter {
@@ -35,7 +41,7 @@ pub enum IdError {
         /// The separator expected between the parts.
         separator: char,
     },
-    /// A task number isn't a positive integer.
+    /// A task number isn't a positive integer written without a sign or leading zero.
     #[error("task number isn't a positive integer")]
     BadNumber,
 }
@@ -143,6 +149,25 @@ string_id!(
     }
 );
 
+string_id!(
+    /// An event's record id, assigned by `musterd`: 1 to 64 lowercase letters and
+    /// digits. Notices carry it, so a receiver can drop a notice it has already seen
+    /// (ADR 0004: delivery is at least once).
+    EventId,
+    |s| {
+        if s.is_empty() {
+            return Err(IdError::Empty);
+        }
+        if s.len() > 64 {
+            return Err(IdError::TooLong { max: 64 });
+        }
+        match s.chars().find(|c| !(c.is_ascii_lowercase() || c.is_ascii_digit())) {
+            Some(found) => Err(IdError::BadCharacter { found }),
+            None => Ok(()),
+        }
+    }
+);
+
 /// A task's number within its project, from 1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -191,8 +216,13 @@ impl FromStr for TaskId {
         let (project, number) = s
             .rsplit_once('-')
             .ok_or(IdError::MissingSeparator { separator: '-' })?;
-        let n: u32 = number.parse().map_err(|_| IdError::BadNumber)?;
-        let n = NonZeroU32::new(n).ok_or(IdError::BadNumber)?;
+        // One spelling (rule 16): `[1-9][0-9]*`, so no sign and no leading zero.
+        let canonical = number.starts_with(|c: char| matches!(c, '1'..='9'))
+            && number.bytes().all(|b| b.is_ascii_digit());
+        if !canonical {
+            return Err(IdError::BadNumber);
+        }
+        let n: NonZeroU32 = number.parse().map_err(|_| IdError::BadNumber)?;
         Ok(Self {
             project: ProjectKey::new(project)?,
             number: TaskNumber::new(n),
@@ -305,7 +335,7 @@ impl ClaimToken {
     pub fn from_hex(s: impl Into<String>) -> Result<Self, IdError> {
         let s = s.into();
         if s.len() != 64 {
-            return Err(IdError::TooLong { max: 64 });
+            return Err(IdError::WrongLength { expected: 64 });
         }
         if let Some(found) = s.chars().find(|c| !matches!(c, '0'..='9' | 'a'..='f')) {
             return Err(IdError::BadCharacter { found });
@@ -384,6 +414,25 @@ mod tests {
         assert_eq!("uwb-0".parse::<TaskId>(), Err(IdError::BadNumber));
         assert_eq!("uwb-x".parse::<TaskId>(), Err(IdError::BadNumber));
         assert_eq!("Uwb-1".parse::<TaskId>(), Err(IdError::MustStartWithLetter));
+    }
+
+    #[test]
+    fn a_task_number_has_one_spelling() {
+        for bad in ["uwb-+17", "uwb-017", "uwb- 17", "uwb-17 ", "uwb-"] {
+            assert_eq!(bad.parse::<TaskId>(), Err(IdError::BadNumber), "{bad:?}");
+        }
+        assert_eq!("uwb-10".parse::<TaskId>().unwrap().number.get(), 10);
+    }
+
+    #[test]
+    fn a_short_token_is_reported_as_the_wrong_length() {
+        for len in [0, 10, 63, 65] {
+            assert_eq!(
+                ClaimToken::from_hex("a".repeat(len)),
+                Err(IdError::WrongLength { expected: 64 }),
+                "{len}"
+            );
+        }
     }
 
     #[test]

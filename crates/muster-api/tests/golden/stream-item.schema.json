@@ -1,0 +1,107 @@
+{
+  "ActorView": {
+    "additionalProperties": false,
+    "description": "Who made a change: an agent, or `musterd` itself. Exactly one field is present.",
+    "properties": {
+      "agent": {
+        "description": "An agent, machine:name, such as mac:w-build-3",
+        "pattern": "^[a-z][a-z0-9-]{0,31}:[A-Za-z0-9][A-Za-z0-9._-]{0,47}$",
+        "type": "string"
+      },
+      "system": {
+        "description": "Something musterd does on its own",
+        "enum": [
+          "reaper",
+          "admin"
+        ],
+        "type": "string"
+      }
+    },
+    "type": "object"
+  },
+  "HistoryView": {
+    "additionalProperties": false,
+    "description": "One change in a task's history. `before` and `after` never carry a token.",
+    "properties": {
+      "actor": {
+        "$ref": "#/components/schemas/ActorView",
+        "description": "Who made it."
+      },
+      "after": {
+        "description": "The changed fields after.",
+        "type": [
+          "object",
+          "null"
+        ]
+      },
+      "at": {
+        "description": "An instant, RFC 3339, from musterd's clock",
+        "format": "date-time",
+        "type": "string"
+      },
+      "before": {
+        "description": "The changed fields before.",
+        "type": [
+          "object",
+          "null"
+        ]
+      },
+      "id": {
+        "description": "An event's record id",
+        "pattern": "^[a-z0-9]{1,64}$",
+        "type": "string"
+      },
+      "task": {
+        "description": "A task id, such as uwb-17",
+        "pattern": "^[a-z][a-z0-9-]{0,15}-[1-9][0-9]*$",
+        "type": "string"
+      },
+      "verb": {
+        "description": "What happened",
+        "enum": [
+          "created",
+          "edited",
+          "claimed",
+          "revived",
+          "released",
+          "expired",
+          "closed",
+          "blocked",
+          "unblocked",
+          "reopened",
+          "deferred",
+          "linked",
+          "unlinked",
+          "note_added"
+        ],
+        "type": "string"
+      }
+    },
+    "required": [
+      "id",
+      "actor",
+      "verb",
+      "at"
+    ],
+    "type": "object"
+  },
+  "StreamItem": {
+    "additionalProperties": false,
+    "description": "One item of `GET /v1/stream` (`text/event-stream`). The SSE `id` is the event's\nid, and `cursor` resumes the stream (`Last-Event-ID`).",
+    "properties": {
+      "cursor": {
+        "description": "Where the change feed stands after this change.",
+        "type": "string"
+      },
+      "entry": {
+        "$ref": "#/components/schemas/HistoryView",
+        "description": "The change."
+      }
+    },
+    "required": [
+      "cursor",
+      "entry"
+    ],
+    "type": "object"
+  }
+}

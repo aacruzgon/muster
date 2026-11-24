@@ -4,7 +4,7 @@
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
-use crate::ids::{AgentId, TaskId};
+use crate::ids::{AgentId, EventId, TaskId};
 
 /// What happened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -17,6 +17,9 @@ pub enum EventVerb {
     Edited,
     /// A task was claimed.
     Claimed,
+    /// An expired claim was restored to its holder by a renewal (ADR 0003): the
+    /// task went back to `in_progress` with the same token and epoch.
+    Revived,
     /// A claim was given back.
     Released,
     /// The reaper ended a lease, or a claim took over an expired one.
@@ -46,13 +49,14 @@ pub enum EventVerb {
 pub enum SystemActor {
     /// The lease reaper.
     Reaper,
-    /// `muster admin`: migrations, restores, `expire-all`.
+    /// `musterd admin`: migrations, restores, `expire-all`.
     Admin,
 }
 
 /// Who made a change.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Actor {
     /// An agent, by id.
     Agent(AgentId),
@@ -60,9 +64,13 @@ pub enum Actor {
     System(SystemActor),
 }
 
-/// One change, as recorded.
+/// One change, as recorded in the `event` table. Named apart from the SSE event of
+/// `/v1/stream` (rule 12). `before` and `after` never carry a claim token: a claim
+/// appears as its agent, epoch and lease end only.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Event {
+pub struct HistoryEntry {
+    /// The event's record id.
+    pub id: EventId,
     /// The task it concerns, if any.
     pub task: Option<TaskId>,
     /// Who made it.

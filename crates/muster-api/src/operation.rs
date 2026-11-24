@@ -1,0 +1,291 @@
+//! Every `/v1` operation: its method, path, `operationId`, the CLI command it serves,
+//! and its body and response types. `musterd`'s routes (roadmap D2) and the CLI's
+//! client (C2) both follow this table, and the generated `openapi.yaml` (D4) is
+//! checked against it.
+
+/// An HTTP method `/v1` uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Method {
+    /// A read.
+    Get,
+    /// A write that creates or acts.
+    Post,
+    /// A write that changes fields.
+    Patch,
+    /// A write that removes.
+    Delete,
+}
+
+/// One `/v1` operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Operation {
+    /// The `operationId`, named for the CLI command it serves.
+    pub id: &'static str,
+    /// The method.
+    pub method: Method,
+    /// The path, under `/v1`.
+    pub path: &'static str,
+    /// The CLI command.
+    pub command: &'static str,
+    /// The request body's type, if any.
+    pub body: Option<&'static str>,
+    /// The success response's type, if any (`204 No Content` otherwise).
+    pub response: Option<&'static str>,
+}
+
+impl Operation {
+    /// Whether the operation writes, and so takes an `Idempotency-Key`.
+    pub const fn writes(&self) -> bool {
+        !matches!(self.method, Method::Get)
+    }
+}
+
+const fn op(
+    id: &'static str,
+    method: Method,
+    path: &'static str,
+    command: &'static str,
+    body: Option<&'static str>,
+    response: Option<&'static str>,
+) -> Operation {
+    Operation {
+        id,
+        method,
+        path,
+        command,
+        body,
+        response,
+    }
+}
+
+use Method::{Delete, Get, Patch, Post};
+
+/// Every `/v1` operation.
+pub const OPERATIONS: &[Operation] = &[
+    op("readyTasks", Get, "/ready", "ready", None, Some("TaskList")),
+    op("listTasks", Get, "/tasks", "list", None, Some("TaskList")),
+    op(
+        "searchTasks",
+        Get,
+        "/search",
+        "search",
+        None,
+        Some("TaskList"),
+    ),
+    op(
+        "showTask",
+        Get,
+        "/tasks/{id}",
+        "show",
+        None,
+        Some("TaskDetail"),
+    ),
+    op(
+        "graphTask",
+        Get,
+        "/tasks/{id}/graph",
+        "graph",
+        None,
+        Some("Graph"),
+    ),
+    op(
+        "createTask",
+        Post,
+        "/tasks",
+        "create",
+        Some("CreateTaskBody"),
+        Some("TaskView"),
+    ),
+    op(
+        "editTask",
+        Patch,
+        "/tasks/{id}",
+        "edit",
+        Some("EditTaskBody"),
+        Some("TaskView"),
+    ),
+    op(
+        "linkTask",
+        Post,
+        "/tasks/{id}/links",
+        "link",
+        Some("LinkBody"),
+        Some("LinkView"),
+    ),
+    op(
+        "unlinkTask",
+        Delete,
+        "/tasks/{id}/links/{kind}/{to}",
+        "unlink",
+        None,
+        None,
+    ),
+    op(
+        "claimTask",
+        Post,
+        "/tasks/{id}/claim",
+        "claim",
+        Some("ClaimBody"),
+        Some("ClaimResponse"),
+    ),
+    op(
+        "claimNext",
+        Post,
+        "/claims",
+        "claim",
+        Some("NextClaimBody"),
+        Some("ClaimResponse"),
+    ),
+    op(
+        "renewTask",
+        Post,
+        "/tasks/{id}/renew",
+        "renew",
+        Some("RenewBody"),
+        Some("RenewResponse"),
+    ),
+    op(
+        "releaseTask",
+        Post,
+        "/tasks/{id}/release",
+        "release",
+        Some("ReleaseBody"),
+        Some("TaskView"),
+    ),
+    op(
+        "closeTask",
+        Post,
+        "/tasks/{id}/close",
+        "close",
+        Some("CloseBody"),
+        Some("TaskView"),
+    ),
+    op(
+        "blockTask",
+        Post,
+        "/tasks/{id}/block",
+        "block",
+        Some("BlockBody"),
+        Some("TaskView"),
+    ),
+    op(
+        "unblockTask",
+        Post,
+        "/tasks/{id}/unblock",
+        "unblock",
+        None,
+        Some("TaskView"),
+    ),
+    op(
+        "reopenTask",
+        Post,
+        "/tasks/{id}/reopen",
+        "reopen",
+        Some("ReopenBody"),
+        Some("TaskView"),
+    ),
+    op(
+        "deferTask",
+        Post,
+        "/tasks/{id}/defer",
+        "defer",
+        Some("DeferBody"),
+        Some("TaskView"),
+    ),
+    op(
+        "addNote",
+        Post,
+        "/tasks/{id}/notes",
+        "note",
+        Some("NoteBody"),
+        Some("NoteView"),
+    ),
+    op(
+        "listEvents",
+        Get,
+        "/events",
+        "show --events",
+        None,
+        Some("EventPage"),
+    ),
+    op(
+        "streamEvents",
+        Get,
+        "/stream",
+        "watch",
+        None,
+        Some("StreamItem"),
+    ),
+    op(
+        "listProjects",
+        Get,
+        "/projects",
+        "project list",
+        None,
+        Some("ProjectList"),
+    ),
+    op(
+        "addProject",
+        Post,
+        "/projects",
+        "project add",
+        Some("CreateProjectBody"),
+        Some("ProjectView"),
+    ),
+    op(
+        "mapRepo",
+        Post,
+        "/projects/{key}/repos",
+        "project map",
+        Some("MapRepoBody"),
+        Some("ProjectView"),
+    ),
+    op(
+        "subscribe",
+        Post,
+        "/subscriptions",
+        "watch",
+        Some("SubscribeBody"),
+        Some("SubscriptionView"),
+    ),
+    op(
+        "unsubscribe",
+        Delete,
+        "/subscriptions/{address}",
+        "watch --off",
+        None,
+        None,
+    ),
+    op(
+        "importTasks",
+        Post,
+        "/import",
+        "import",
+        Some("ExportLine"),
+        Some("ImportReport"),
+    ),
+    op(
+        "exportTasks",
+        Get,
+        "/export",
+        "export",
+        None,
+        Some("ExportLine"),
+    ),
+    op(
+        "serverStatus",
+        Get,
+        "/status",
+        "status",
+        None,
+        Some("ServerStatus"),
+    ),
+    op(
+        "doctor",
+        Get,
+        "/doctor",
+        "doctor",
+        None,
+        Some("DoctorReport"),
+    ),
+];

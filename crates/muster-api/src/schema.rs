@@ -1,0 +1,215 @@
+//! Schemas for the `muster-core` types the API carries. `muster-core` doesn't depend
+//! on utoipa (rule 1), so each of its types is described here once, and every enum's
+//! values are taken from the core type's own serde names, so they can't drift.
+
+use serde::Serialize;
+use utoipa::openapi::schema::{ArrayBuilder, Object, ObjectBuilder, Type};
+use utoipa::openapi::{KnownFormat, SchemaFormat};
+
+use muster_core::{
+    BlockedOn, ClaimEnd, ClaimMode, EventVerb, LinkKind, NoteKind, NoticeKind, Outcome, RenewMode,
+    Repeat, Status, SystemActor, TaskKind,
+};
+
+/// The wire names of `values`, in order.
+pub(crate) fn names<T: Serialize>(values: &[T]) -> Vec<String> {
+    values
+        .iter()
+        .filter_map(|v| match serde_json::to_value(v) {
+            Ok(serde_json::Value::String(s)) => Some(s),
+            _ => None,
+        })
+        .collect()
+}
+
+fn one_of<T: Serialize>(values: &[T], description: &str) -> Object {
+    ObjectBuilder::new()
+        .schema_type(Type::String)
+        .enum_values(Some(names(values)))
+        .description(Some(description))
+        .build()
+}
+
+fn text(description: &str, pattern: Option<&str>) -> Object {
+    ObjectBuilder::new()
+        .schema_type(Type::String)
+        .pattern(pattern)
+        .description(Some(description))
+        .build()
+}
+
+/// Every task status.
+pub(crate) const STATUSES: [Status; 4] = [
+    Status::Open,
+    Status::InProgress,
+    Status::Blocked,
+    Status::Closed,
+];
+/// Every task kind.
+pub(crate) const KINDS: [TaskKind; 5] = [
+    TaskKind::Task,
+    TaskKind::Bug,
+    TaskKind::Epic,
+    TaskKind::Chore,
+    TaskKind::Question,
+];
+/// Every outcome.
+pub(crate) const OUTCOMES: [Outcome; 4] = [
+    Outcome::Done,
+    Outcome::Wontfix,
+    Outcome::Duplicate,
+    Outcome::Superseded,
+];
+/// Everything a blocked task can wait on.
+pub(crate) const BLOCKED_ON: [BlockedOn; 3] =
+    [BlockedOn::Person, BlockedOn::Task, BlockedOn::External];
+/// Every edge kind.
+pub(crate) const LINK_KINDS: [LinkKind; 4] = [
+    LinkKind::Blocks,
+    LinkKind::ParentOf,
+    LinkKind::RelatesTo,
+    LinkKind::Duplicates,
+];
+/// Every note kind.
+pub(crate) const NOTE_KINDS: [NoteKind; 4] = [
+    NoteKind::Progress,
+    NoteKind::Finding,
+    NoteKind::Question,
+    NoteKind::Report,
+];
+/// Every notice kind.
+pub(crate) const NOTICE_KINDS: [NoticeKind; 4] = NoticeKind::DEFAULT;
+/// Every event verb.
+pub(crate) const EVENT_VERBS: [EventVerb; 14] = [
+    EventVerb::Created,
+    EventVerb::Edited,
+    EventVerb::Claimed,
+    EventVerb::Revived,
+    EventVerb::Released,
+    EventVerb::Expired,
+    EventVerb::Closed,
+    EventVerb::Blocked,
+    EventVerb::Unblocked,
+    EventVerb::Reopened,
+    EventVerb::Deferred,
+    EventVerb::Linked,
+    EventVerb::Unlinked,
+    EventVerb::NoteAdded,
+];
+/// Every system actor.
+pub(crate) const SYSTEM_ACTORS: [SystemActor; 2] = [SystemActor::Reaper, SystemActor::Admin];
+
+pub(crate) fn status() -> Object {
+    one_of(&STATUSES, "A task's status")
+}
+pub(crate) fn kind() -> Object {
+    one_of(&KINDS, "What sort of work a task is")
+}
+pub(crate) fn outcome() -> Object {
+    one_of(&OUTCOMES, "How a task was closed")
+}
+pub(crate) fn blocked_on() -> Object {
+    one_of(&BLOCKED_ON, "What a blocked task waits on")
+}
+pub(crate) fn link_kind() -> Object {
+    one_of(&LINK_KINDS, "An edge's kind")
+}
+pub(crate) fn note_kind() -> Object {
+    one_of(&NOTE_KINDS, "What a note records")
+}
+pub(crate) fn notices() -> ArrayBuilder {
+    ArrayBuilder::new()
+        .items(one_of(&NOTICE_KINDS, "What a subscriber is told"))
+        .unique_items(true)
+        .description(Some("Notices, each at most once"))
+}
+pub(crate) fn event_verb() -> Object {
+    one_of(&EVENT_VERBS, "What happened")
+}
+pub(crate) fn system_actor() -> Object {
+    one_of(&SYSTEM_ACTORS, "Something musterd does on its own")
+}
+pub(crate) fn claim_mode() -> Object {
+    one_of(
+        &[ClaimMode::Fresh, ClaimMode::TakeOverExpired],
+        "Whether a claim took an open task or an expired lease",
+    )
+}
+pub(crate) fn claim_end() -> Object {
+    one_of(
+        &[ClaimEnd::Expired, ClaimEnd::Released],
+        "How a claim ended; only an expired one can be revived",
+    )
+}
+pub(crate) fn renew_mode() -> Object {
+    one_of(
+        &[RenewMode::Extended, RenewMode::Revived],
+        "Whether a renewal extended a lease or revived an expired claim",
+    )
+}
+pub(crate) fn repeat() -> Object {
+    one_of(
+        &[Repeat::New, Repeat::AlreadyYours],
+        "Whether a claim was new or the caller's own, returned again",
+    )
+}
+pub(crate) fn task_id() -> Object {
+    text(
+        "A task id, such as uwb-17",
+        Some("^[a-z][a-z0-9-]{0,15}-[1-9][0-9]*$"),
+    )
+}
+pub(crate) fn project_key() -> Object {
+    text("A project key, such as uwb", Some("^[a-z][a-z0-9-]{0,15}$"))
+}
+pub(crate) fn machine() -> Object {
+    text("A machine, such as mac", Some("^[a-z][a-z0-9-]{0,31}$"))
+}
+pub(crate) fn agent_id() -> Object {
+    text(
+        "An agent, machine:name, such as mac:w-build-3",
+        Some("^[a-z][a-z0-9-]{0,31}:[A-Za-z0-9][A-Za-z0-9._-]{0,47}$"),
+    )
+}
+pub(crate) fn token() -> Object {
+    text(
+        "A claim token: 64 lowercase hex digits",
+        Some("^[0-9a-f]{64}$"),
+    )
+}
+pub(crate) fn event_id() -> Object {
+    text("An event's record id", Some("^[a-z0-9]{1,64}$"))
+}
+pub(crate) fn lease() -> Object {
+    text("A lease, humantime text from 1s to 24h, such as 15m", None)
+}
+pub(crate) fn title() -> Object {
+    ObjectBuilder::new()
+        .schema_type(Type::String)
+        .min_length(Some(1))
+        .max_length(Some(200))
+        .description(Some("A title, 1 to 200 characters"))
+        .build()
+}
+pub(crate) fn timestamp() -> Object {
+    ObjectBuilder::new()
+        .schema_type(Type::String)
+        .format(Some(SchemaFormat::KnownFormat(KnownFormat::DateTime)))
+        .description(Some("An instant, RFC 3339, from musterd's clock"))
+        .build()
+}
+pub(crate) fn priority() -> Object {
+    ObjectBuilder::new()
+        .schema_type(Type::Integer)
+        .minimum(Some(0))
+        .maximum(Some(4))
+        .description(Some("Priority, 0 (urgent) to 4"))
+        .build()
+}
+pub(crate) fn count() -> Object {
+    ObjectBuilder::new()
+        .schema_type(Type::Integer)
+        .minimum(Some(0))
+        .description(Some("A count"))
+        .build()
+}

@@ -1,24 +1,29 @@
 //! Whether a task can be claimed now (docs/lifecycle.md, docs/concurrency.md claim
 //! step 1). `ready` lists exactly the tasks [`assess`] calls ready.
 
+use core::fmt;
+
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::lifecycle::ClaimMode;
-use crate::task::{Claim, Status};
+use crate::task::{Claim, Status, TaskKind};
 
 /// The facts readiness depends on, gathered by the store in one snapshot.
 #[derive(Debug, Clone, Copy)]
 pub struct ReadinessFacts<'a> {
     /// The task's status.
     pub status: Status,
+    /// The task's kind: an epic is never ready.
+    pub kind: TaskKind,
     /// The task's live claim, if any.
     pub claim: Option<&'a Claim>,
     /// The status of every task that `blocks` this one.
     pub blocker_statuses: &'a [Status],
     /// The task's own deferral.
     pub defer_until: Option<Timestamp>,
-    /// Its parent's deferral, if it has a parent.
+    /// Its parent's deferral, if it has a parent. Only the direct parent's deferral
+    /// counts, not a grandparent's.
     pub parent_defer_until: Option<Timestamp>,
     /// `musterd`'s clock.
     pub now: Timestamp,
@@ -53,6 +58,27 @@ pub enum NotReady {
         /// Until when.
         until: Timestamp,
     },
+    /// An epic: epics are never ready, never handed out by a claim with no id, and
+    /// are closed by hand.
+    Epic,
+    /// The record breaks an invariant (`in_progress` without a claim), so it is
+    /// never handed out; `musterd` reports it.
+    Inconsistent,
+}
+
+impl fmt::Display for NotReady {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Claimed { lease_until } => write!(f, "claimed until {lease_until}"),
+            Self::Blocked => f.write_str("blocked"),
+            Self::Closed => f.write_str("closed"),
+            Self::WaitingOnBlockers { open } => write!(f, "waiting on {open} open blockers"),
+            Self::Deferred { until } => write!(f, "deferred until {until}"),
+            Self::ParentDeferred { until } => write!(f, "its parent is deferred until {until}"),
+            Self::Epic => f.write_str("an epic"),
+            Self::Inconsistent => f.write_str("in_progress without a claim"),
+        }
+    }
 }
 
 /// Whether a task can be claimed now, and how.
@@ -76,14 +102,15 @@ pub fn assess(f: &ReadinessFacts<'_>) -> Readiness {
                 lease_until: c.lease_until,
             });
         }
-        // An in_progress task without a claim breaks an invariant; treat it as
-        // claimed so it is never handed out twice. `musterd` reports it.
-        (Status::InProgress, None) => {
-            return Readiness::NotReady(NotReady::Claimed { lease_until: f.now });
-        }
+        // An in_progress task without a claim breaks an invariant; it is never
+        // handed out, and no lease end is made up for it (rule 10).
+        (Status::InProgress, None) => return Readiness::NotReady(NotReady::Inconsistent),
         (Status::Blocked, _) => return Readiness::NotReady(NotReady::Blocked),
         (Status::Closed, _) => return Readiness::NotReady(NotReady::Closed),
     };
+    if f.kind == TaskKind::Epic {
+        return Readiness::NotReady(NotReady::Epic);
+    }
     let open = f
         .blocker_statuses
         .iter()
@@ -118,6 +145,7 @@ mod tests {
     ) -> ReadinessFacts<'a> {
         ReadinessFacts {
             status,
+            kind: TaskKind::Task,
             claim,
             blocker_statuses: blockers,
             defer_until: None,
@@ -167,6 +195,21 @@ mod tests {
             assess(&facts(Status::InProgress, Some(&live), &[])),
             Readiness::NotReady(NotReady::Claimed { .. })
         ));
+    }
+
+    #[test]
+    fn in_progress_without_a_claim_is_reported_as_inconsistent_not_given_a_made_up_lease() {
+        assert_eq!(
+            assess(&facts(Status::InProgress, None, &[])),
+            Readiness::NotReady(NotReady::Inconsistent)
+        );
+    }
+
+    #[test]
+    fn an_open_epic_is_never_ready() {
+        let mut f = facts(Status::Open, None, &[]);
+        f.kind = TaskKind::Epic;
+        assert_eq!(assess(&f), Readiness::NotReady(NotReady::Epic));
     }
 
     #[test]
