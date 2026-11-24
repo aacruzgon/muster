@@ -610,8 +610,13 @@ mod query_text {
                         .collect()
                 })
                 .unwrap_or_default();
-            let last = keys.last().map(|k| k.trim_end_matches(','));
-            if last != Some("id") && !(last == Some("DESC") && keys.len() >= 2) {
+            // The last key of the list, without its `ASC` or `DESC`.
+            let joined = keys.join(" ");
+            let last = joined
+                .rsplit(',')
+                .next()
+                .and_then(|k| k.split_whitespace().next());
+            if last != Some("id") {
                 bad.push(stmt.trim().to_owned());
             }
         }
@@ -645,8 +650,8 @@ mod query_text {
     }
 
     /// The control: the check must catch a query that lost its `ORDER BY id`, one ordered by
-    /// something that isn't id, and one whose `ORDER BY` is on another statement, and pass the
-    /// right ones.
+    /// something that isn't id (with or without a direction), and one whose `ORDER BY` is on
+    /// another statement, and pass the right ones.
     #[test]
     fn the_check_catches_a_query_without_its_order() {
         for bad in [
@@ -655,6 +660,8 @@ mod query_text {
             "SELECT * FROM note WHERE task = $id ORDER BY created_at",
             "SELECT a FROM $ids->blocks ORDER BY id; SELECT b FROM $ids<-blocks",
             "select * from task order by id desc, priority",
+            "SELECT * FROM task ORDER BY created_at DESC",
+            "SELECT * FROM note WHERE task = $id ORDER BY created_at ASC LIMIT 5",
         ] {
             assert_eq!(unordered(bad).len(), 1, "{bad}");
         }
@@ -664,6 +671,8 @@ mod query_text {
             "SELECT * FROM note ORDER BY created_at, id",
             "SELECT a FROM $ids->blocks ORDER BY id; SELECT b FROM $ids<-blocks ORDER BY id",
             "SELECT * FROM event WHERE task = $id ORDER BY task_rev, task_seq",
+            "SELECT * FROM task ORDER BY id DESC",
+            "SELECT * FROM note ORDER BY created_at DESC, id ASC LIMIT 1",
         ] {
             assert_eq!(unordered(good), Vec::<String>::new(), "{good}");
         }
