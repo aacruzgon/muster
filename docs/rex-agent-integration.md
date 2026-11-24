@@ -6,7 +6,7 @@
 
 - `rex-agent spawn --task uwb-17 --role build` claims `uwb-17` as `mac:<worker name>`, then spawns the worker. A spawn that got exit 6 retries under the same worker name, so a claim that did commit is returned rather than refused.
 - `rex-agent spawn --next --project uwb` claims the top ready task. Epics are never handed out; exit 2 means nothing is ready.
-- The claim token is stored in the run's `meta.json` and passed to the worker as `MUSTER_TASK` and `MUSTER_TOKEN`, with its name as `MUSTER_AGENT`, so the worker can add notes and close the task itself. The CLI reads `MUSTER_AGENT` for the agent name and `MUSTER_TOKEN` for the claim token, so the worker needs neither flag ([CLI and API](cli-and-api.md#commands)).
+- The claim token is stored in the run's `meta.json` and passed to the worker as `MUSTER_TASK` and `MUSTER_TOKEN`, with its name as `MUSTER_AGENT`, so the worker can add notes and close the task itself. The CLI reads `MUSTER_AGENT` for the agent name and `MUSTER_TOKEN` for the claim token, so the worker needs neither flag ([CLI and API](cli-and-api.md#commands)). A worker that orchestrates others can still take a task back with `--force`, which ignores its own `MUSTER_TOKEN`.
 - The brief is built from the task: title, body, acceptance criteria, file hints, the last notes, and what it blocks. Instructions are added for closing it (`muster close $MUSTER_TASK --report -`) once the acceptance criteria pass, or blocking it with a reason.
 - A spawn whose claim fails doesn't start a worker. Exit 3 means someone else has the task.
 

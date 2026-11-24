@@ -33,7 +33,7 @@ Every command takes the global flags `--json`, `--project P` and `--agent NAME`.
 
 - **The project** comes from `--project`, then the current repo's mapping, then `MUSTER_PROJECT`, in that order. A command that needs a project and finds none fails; it never guesses.
 - **The agent** is `<machine>:<name>`. The machine comes from `config.toml`; the name from `--agent`, then `MUSTER_AGENT`, which `rex-agent` sets for every worker. With neither, the agent is the human at the terminal: `<machine>:human`. The CLI sends it as `Muster-Agent` with every request ([Security](security.md)).
-- **The claim token** comes from `--token`, then `MUSTER_TOKEN`, which `rex-agent` sets for its workers. `close` and `block` need it only while the task is claimed; `--force` and a token exclude each other.
+- **The claim token** comes from `--token`, then `MUSTER_TOKEN`, which `rex-agent` sets for its workers. `close` and `block` need it only while the task is claimed. `--force` works whether or not `MUSTER_TOKEN` is set: under `--force` the environment's token is ignored, since it is the calling worker's claim on its own task, not on the one being forced. An explicit `--token` with `--force` is refused (exit 1).
 
 ## Administration
 
