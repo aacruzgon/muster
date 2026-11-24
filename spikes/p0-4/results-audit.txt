@@ -1,0 +1,357 @@
+
+######## env
+4.0.1 for linux on x86_64
+6.12.117+deb13-amd64
+Python 3.13.5
+
+######## basic
+>>> schema
+{"result": null, "status": "OK", "time": "454.614\u00b5s", "type": null}
+>>> SHOW CHANGES FOR TABLE task SINCE 0 LIMIT 1000  (versionstamp hex, changes)
+  117670226424102912  0x01a20c728ea60000  [('define_table', 'define_table')]
+  117670226425282560  0x01a20c728eb80000  [('update', 'task:[0, 0]')]
+  117670226426134528  0x01a20c728ec50000  [('update', 'task:[0, 1]')]
+  117670226427052032  0x01a20c728ed30000  [('update', 'task:[0, 2]')]
+  117670226427904000  0x01a20c728ee00000  [('update', 'task:[0, 3]')]
+  117670226428821504  0x01a20c728eee0000  [('update', 'task:[0, 4]')]
+  117670226429804544  0x01a20c728efd0000  [('update', 'task:[0, 5, 0]'), ('update', 'task:[0, 5, 1]'), ('update', 'task:[0, 5, 2]')]
+  117670226430722048  0x01a20c728f0b0000  [('update', 'task:[0, 0]')]
+strictly increasing: True
+>>> SINCE includes n: read SINCE vs[3], then vs[3]+1
+  SINCE vs[3]   first: True  count 5
+  SINCE vs[3]+1 first: True  count 4
+>>> LIMIT counts commits: the 3-record commit under LIMIT 1
+  LIMIT 1 -> 1 change set with 3 changes
+  LIMIT 2 -> 2 change sets with [3, 1] changes
+  LIMIT 0 -> {'result': [], 'status': 'OK', 'time': '36.149µs', 'type': None}
+>>> one commit over two tables: same versionstamp in both feeds?
+  last task vs  117670226430722048 
+  last event vs 117670226430722048 
+  equal: True
+>>> cursor: SINCE last+1 returns nothing; SINCE a future stamp?
+  SINCE last+1  -> []
+  SINCE 2^62    -> {'result': [], 'status': 'OK', 'time': '46.409µs', 'type': None}
+  SINCE 'now'   -> {'result': [], 'status': 'OK', 'time': '45.546µs', 'type': None}
+  SINCE 0, no LIMIT, count: 8
+  after 150 more commits, SINCE 0 with no LIMIT returns 100 change sets
+  with LIMIT 1000 returns 158
+  with LIMIT 1001: OK 158 change sets (see the probe scenario for the 1000 cap)
+
+######## probe
+>>> 1200 auto-commit statements in one request, then page sizes
+  no LIMIT       -> 100 change sets
+  LIMIT 1000   -> 1000 change sets
+  LIMIT 1001   -> 1000 change sets
+  LIMIT 5000   -> 1000 change sets
+>>> change kinds
+   {"changes": [{"update": {"i": 0, "id": "task:[2, 0]", "k": "changed", "n": 0, "w": 2}}], "versionstamp": 117670226642141184}
+   {"changes": [{"delete": {"id": "task:[2, 1]"}}], "versionstamp": 117670226642206720}
+>>> 'start at the feed's current end' without reading the feed
+  cursor = unix ms << 16 taken from the clock: before a new commit 0 sets, after 1 set(s): ['task:[3, 0]']
+  SINCE a datetime 3 s ago -> OK 5 change sets
+>>> read to the end instead: last versionstamp + 1
+  last = 117670226647580672 -> cursor 117670226647580673
+
+######## restart
+read 30 change sets, saved cursor 117670226707611649 (= last 117670226707611648 + 1)
+>>> stopping the server with SIGTERM (pid 78854 )
+>>> restarted on the same data
+resuming from saved cursor 117670226707611649
+task commits seen: 60  expected 60; exactly 0..59 in order: True
+versionstamps strictly increasing across the restart: True
+last before restart 117670226707611648  first after 117670226720653312  (+13041664)
+full feed from 0 equals what the cursor loop saw: True
+a repeated page when resuming from the old cursor + 0 (the 'last vs' itself):
+  first vs == last_before: True (so +1 is needed)
+
+######## longtxn
+notifier read ['task:[9, 1]'] and saved cursor 117670226837962753
+long txn: BEGIN at +0 ms, COMMIT acknowledged at +3017 ms; all statements OK: True
+  versionstamp 117670226837962752 = +1014 ms after the long txn's BEGIN: ['task:[9, 1]']
+  versionstamp 117670226969231360 = +3017 ms after the long txn's BEGIN: ['task:[9, 0]']
+short txn ran from +1000 to +1014 ms
+reading from the saved cursor now returns: ['task:[9, 0]'] (the long commit is found: its stamp was taken at COMMIT, not at BEGIN)
+
+######## load-8w-h0-seed1
+
+=== 8309 attempts in 60.0s: {'committed': 8125, 'conflict': 184}
+committed throughput 135 commits/s (191 task rows/s)
+commit latency ms p50 57.2 p99 82.8 max 137.6
+
+--- task feed: follower read 8126 change sets in 1027 pages (0 read errors); full re-read from 0: 8126
+  repeated versionstamps: 0; strictly increasing in read order: True; missed by the follower: 0; seen but not in final feed: 0
+  committed changes expected 11477, seen 11477: LOST 0, REPEATED 0, UNEXPECTED 0, from conflicted txns 0, from unknown-outcome txns 0
+  commits whose changes were spread over >1 change set: 0
+
+--- event feed: follower read 8126 change sets in 1028 pages (0 read errors); full re-read from 0: 8126
+  repeated versionstamps: 0; strictly increasing in read order: True; missed by the follower: 0; seen but not in final feed: 0
+  committed changes expected 8125, seen 8125: LOST 0, REPEATED 0, UNEXPECTED 0, from conflicted txns 0, from unknown-outcome txns 0
+  commits whose changes were spread over >1 change set: 0
+
+--- the task commit and its event commit share a versionstamp: 8125/8125
+--- real-time order: 0 violations in 8125 commits (X acknowledged before Y was sent, yet X's versionstamp is higher)
+--- each writer's own commits in versionstamp order: 0 violations
+--- hot record: 1539 changes in feed order, counter goes 1,2,3,... without a step back or a skip: True; final c=1539, committed C txns=1539
+--- feed visible after ack, ms: p50 29.5 p99 69.4 max 127.5; seen before the writer's ack: 60
+--- watchdogs (1949 re-reads of a 300-commit window behind the newest stamp): late-visible lower versionstamps: 0
+--- age of a change set when first seen (stamp -> visible, ms): p50 44.1 p99 84.9 p99.9 108.7 max 138.2
+
+RESULT cursor loop (lost, repeated, out of order): PASS
+RESULT raw feed: 0 late-visible lower versionstamp(s) seen by the watchdogs (both tables; a commit that touches both is counted twice)
+
+######## load-8w-h0-seed2
+
+=== 8508 attempts in 60.0s: {'committed': 8363, 'conflict': 145}
+committed throughput 139 commits/s (194 task rows/s)
+commit latency ms p50 56.3 p99 72.5 max 121.0
+
+--- task feed: follower read 8364 change sets in 1046 pages (0 read errors); full re-read from 0: 8364
+  repeated versionstamps: 0; strictly increasing in read order: True; missed by the follower: 0; seen but not in final feed: 0
+  committed changes expected 11653, seen 11653: LOST 0, REPEATED 0, UNEXPECTED 0, from conflicted txns 0, from unknown-outcome txns 0
+  commits whose changes were spread over >1 change set: 0
+
+--- event feed: follower read 8364 change sets in 1049 pages (0 read errors); full re-read from 0: 8364
+  repeated versionstamps: 0; strictly increasing in read order: True; missed by the follower: 0; seen but not in final feed: 0
+  committed changes expected 8363, seen 8363: LOST 0, REPEATED 0, UNEXPECTED 0, from conflicted txns 0, from unknown-outcome txns 0
+  commits whose changes were spread over >1 change set: 0
+
+--- the task commit and its event commit share a versionstamp: 8363/8363
+--- real-time order: 0 violations in 8363 commits (X acknowledged before Y was sent, yet X's versionstamp is higher)
+--- each writer's own commits in versionstamp order: 0 violations
+--- hot record: 1554 changes in feed order, counter goes 1,2,3,... without a step back or a skip: True; final c=1554, committed C txns=1554
+--- feed visible after ack, ms: p50 29.9 p99 66.3 max 80.0; seen before the writer's ack: 40
+--- watchdogs (1984 re-reads of a 300-commit window behind the newest stamp): late-visible lower versionstamps: 0
+--- age of a change set when first seen (stamp -> visible, ms): p50 43.6 p99 82.8 p99.9 89.2 max 96.2
+
+RESULT cursor loop (lost, repeated, out of order): PASS
+RESULT raw feed: 0 late-visible lower versionstamp(s) seen by the watchdogs (both tables; a commit that touches both is counted twice)
+
+######## load-8w-h0-seed3
+
+=== 8496 attempts in 60.0s: {'committed': 8319, 'conflict': 177}
+committed throughput 139 commits/s (195 task rows/s)
+commit latency ms p50 56.3 p99 75.0 max 103.5
+
+--- task feed: follower read 8320 change sets in 1050 pages (0 read errors); full re-read from 0: 8320
+  repeated versionstamps: 0; strictly increasing in read order: True; missed by the follower: 0; seen but not in final feed: 0
+  committed changes expected 11715, seen 11715: LOST 0, REPEATED 0, UNEXPECTED 0, from conflicted txns 0, from unknown-outcome txns 0
+  commits whose changes were spread over >1 change set: 0
+
+--- event feed: follower read 8320 change sets in 1047 pages (0 read errors); full re-read from 0: 8320
+  repeated versionstamps: 0; strictly increasing in read order: True; missed by the follower: 0; seen but not in final feed: 0
+  committed changes expected 8319, seen 8319: LOST 0, REPEATED 0, UNEXPECTED 0, from conflicted txns 0, from unknown-outcome txns 0
+  commits whose changes were spread over >1 change set: 0
+
+--- the task commit and its event commit share a versionstamp: 8319/8319
+--- real-time order: 0 violations in 8319 commits (X acknowledged before Y was sent, yet X's versionstamp is higher)
+--- each writer's own commits in versionstamp order: 0 violations
+--- hot record: 1542 changes in feed order, counter goes 1,2,3,... without a step back or a skip: True; final c=1542, committed C txns=1542
+--- feed visible after ack, ms: p50 29.2 p99 66.0 max 96.1; seen before the writer's ack: 24
+--- watchdogs (1985 re-reads of a 300-commit window behind the newest stamp): late-visible lower versionstamps: 0
+--- age of a change set when first seen (stamp -> visible, ms): p50 43.4 p99 83.0 p99.9 95.0 max 108.4
+
+RESULT cursor loop (lost, repeated, out of order): PASS
+RESULT raw feed: 0 late-visible lower versionstamp(s) seen by the watchdogs (both tables; a commit that touches both is counted twice)
+
+######## load-8w-h1000-seed1
+
+=== 8309 attempts in 60.0s: {'committed': 8137, 'conflict': 172}
+committed throughput 136 commits/s (191 task rows/s)
+commit latency ms p50 57.4 p99 78.2 max 157.2
+
+--- task feed: follower read 8138 change sets in 1033 pages (0 read errors); full re-read from 0: 8138
+  repeated versionstamps: 0; strictly increasing in read order: True; missed by the follower: 0; seen but not in final feed: 0
+  committed changes expected 11487, seen 11487: LOST 0, REPEATED 0, UNEXPECTED 0, from conflicted txns 0, from unknown-outcome txns 0
+  commits whose changes were spread over >1 change set: 0
+
+--- event feed: follower read 8138 change sets in 1049 pages (0 read errors); full re-read from 0: 8138
+  repeated versionstamps: 0; strictly increasing in read order: True; missed by the follower: 0; seen but not in final feed: 0
+  committed changes expected 8137, seen 8137: LOST 0, REPEATED 0, UNEXPECTED 0, from conflicted txns 0, from unknown-outcome txns 0
+  commits whose changes were spread over >1 change set: 0
+
+--- the task commit and its event commit share a versionstamp: 8137/8137
+--- real-time order: 0 violations in 8137 commits (X acknowledged before Y was sent, yet X's versionstamp is higher)
+--- each writer's own commits in versionstamp order: 0 violations
+--- hot record: 1550 changes in feed order, counter goes 1,2,3,... without a step back or a skip: True; final c=1550, committed C txns=1550
+--- feed visible after ack, ms: p50 1027.4 p99 1065.8 max 1082.7; seen before the writer's ack: 0
+--- watchdogs (2027 re-reads of a 300-commit window behind the newest stamp): late-visible lower versionstamps: 0
+--- age of a change set when first seen (stamp -> visible, ms): p50 44.8 p99 85.4 p99.9 99.3 max 104.3
+
+RESULT cursor loop (lost, repeated, out of order): PASS
+RESULT raw feed: 0 late-visible lower versionstamp(s) seen by the watchdogs (both tables; a commit that touches both is counted twice)
+
+######## load-8w-h1000-seed2
+
+=== 7706 attempts in 60.0s: {'committed': 7541, 'conflict': 165}
+committed throughput 126 commits/s (176 task rows/s)
+commit latency ms p50 59.7 p99 110.2 max 158.3
+
+--- task feed: follower read 7542 change sets in 966 pages (0 read errors); full re-read from 0: 7542
+  repeated versionstamps: 0; strictly increasing in read order: True; missed by the follower: 0; seen but not in final feed: 0
+  committed changes expected 10539, seen 10539: LOST 0, REPEATED 0, UNEXPECTED 0, from conflicted txns 0, from unknown-outcome txns 0
+  commits whose changes were spread over >1 change set: 0
+
+--- event feed: follower read 7542 change sets in 984 pages (0 read errors); full re-read from 0: 7542
+  repeated versionstamps: 0; strictly increasing in read order: True; missed by the follower: 0; seen but not in final feed: 0
+  committed changes expected 7541, seen 7541: LOST 0, REPEATED 0, UNEXPECTED 0, from conflicted txns 0, from unknown-outcome txns 0
+  commits whose changes were spread over >1 change set: 0
+
+--- the task commit and its event commit share a versionstamp: 7541/7541
+--- real-time order: 0 violations in 7541 commits (X acknowledged before Y was sent, yet X's versionstamp is higher)
+--- each writer's own commits in versionstamp order: 0 violations
+--- hot record: 1389 changes in feed order, counter goes 1,2,3,... without a step back or a skip: True; final c=1389, committed C txns=1389
+--- feed visible after ack, ms: p50 1029.4 p99 1082.3 max 1148.8; seen before the writer's ack: 0
+--- watchdogs (1913 re-reads of a 300-commit window behind the newest stamp): late-visible lower versionstamps: 0
+--- age of a change set when first seen (stamp -> visible, ms): p50 47.4 p99 106.9 p99.9 142.8 max 174.8
+
+RESULT cursor loop (lost, repeated, out of order): PASS
+RESULT raw feed: 0 late-visible lower versionstamp(s) seen by the watchdogs (both tables; a commit that touches both is counted twice)
+
+######## load-8w-h1000-seed3
+
+=== 8577 attempts in 60.0s: {'committed': 8410, 'conflict': 167}
+committed throughput 140 commits/s (197 task rows/s)
+commit latency ms p50 55.6 p99 80.1 max 178.7
+
+--- task feed: follower read 8411 change sets in 1053 pages (0 read errors); full re-read from 0: 8411
+  repeated versionstamps: 0; strictly increasing in read order: True; missed by the follower: 0; seen but not in final feed: 0
+  committed changes expected 11846, seen 11846: LOST 0, REPEATED 0, UNEXPECTED 0, from conflicted txns 0, from unknown-outcome txns 0
+  commits whose changes were spread over >1 change set: 0
+
+--- event feed: follower read 8411 change sets in 1073 pages (0 read errors); full re-read from 0: 8411
+  repeated versionstamps: 0; strictly increasing in read order: True; missed by the follower: 0; seen but not in final feed: 0
+  committed changes expected 8410, seen 8410: LOST 0, REPEATED 0, UNEXPECTED 0, from conflicted txns 0, from unknown-outcome txns 0
+  commits whose changes were spread over >1 change set: 0
+
+--- the task commit and its event commit share a versionstamp: 8410/8410
+--- real-time order: 0 violations in 8410 commits (X acknowledged before Y was sent, yet X's versionstamp is higher)
+--- each writer's own commits in versionstamp order: 0 violations
+--- hot record: 1570 changes in feed order, counter goes 1,2,3,... without a step back or a skip: True; final c=1570, committed C txns=1570
+--- feed visible after ack, ms: p50 1027.0 p99 1065.9 max 1132.5; seen before the writer's ack: 0
+--- watchdogs (2088 re-reads of a 300-commit window behind the newest stamp): late-visible lower versionstamps: 0
+--- age of a change set when first seen (stamp -> visible, ms): p50 43.2 p99 84.1 p99.9 130.0 max 174.0
+
+RESULT cursor loop (lost, repeated, out of order): PASS
+RESULT raw feed: 0 late-visible lower versionstamp(s) seen by the watchdogs (both tables; a commit that touches both is counted twice)
+
+######## load-32w-h0
+
+=== 10746 attempts in 60.2s: {'committed': 10293, 'conflict': 453}
+committed throughput 171 commits/s (244 task rows/s)
+commit latency ms p50 157.8 p99 720.7 max 1874.8
+  MISSED vs 117670254984626176: position 9744 of 10294 in the final feed, neighbours' stamp deltas [-917504, 1], follower cursor ended at 117670255271280641
+  MISSED vs 117670255181168640: position 10113 of 10294 in the final feed, neighbours' stamp deltas [-589824, 65536], follower cursor ended at 117670255271280641
+
+--- task feed: follower read 10292 change sets in 412 pages (0 read errors); full re-read from 0: 10294
+  repeated versionstamps: 0; strictly increasing in read order: True; missed by the follower: 2; seen but not in final feed: 0
+  committed changes expected 14679, seen 14677: LOST 2, REPEATED 0, UNEXPECTED 0, from conflicted txns 0, from unknown-outcome txns 0
+  commits whose changes were spread over >1 change set: 0
+  MISSED vs 117670254221721602: position 7835 of 10294 in the final feed, neighbours' stamp deltas [-1, 131070], follower cursor ended at 117670255271280641
+
+--- event feed: follower read 10293 change sets in 402 pages (0 read errors); full re-read from 0: 10294
+  repeated versionstamps: 0; strictly increasing in read order: True; missed by the follower: 1; seen but not in final feed: 0
+  committed changes expected 10293, seen 10292: LOST 1, REPEATED 0, UNEXPECTED 0, from conflicted txns 0, from unknown-outcome txns 0
+  commits whose changes were spread over >1 change set: 0
+
+--- the task commit and its event commit share a versionstamp: 10290/10293
+--- real-time order: 0 violations in 10291 commits (X acknowledged before Y was sent, yet X's versionstamp is higher)
+--- each writer's own commits in versionstamp order: 0 violations
+--- hot record: 1733 changes in feed order, counter goes 1,2,3,... without a step back or a skip: True; final c=1733, committed C txns=1733
+--- feed visible after ack, ms: p50 69.6 p99 222.8 max 308.8; seen before the writer's ack: 521
+--- watchdogs (751 re-reads of a 300-commit window behind the newest stamp): late-visible lower versionstamps: 3
+    late: 117670254267924480, 0.0 ms below the newest stamp seen (117670254267924481), which had been visible 78.8 ms
+    late: 117670254984626176, 0.0 ms below the newest stamp seen (117670254984626177), which had been visible 133.2 ms
+    late: 117670255190933504, 9.0 ms below the newest stamp seen (117670255191523328), which had been visible 198.7 ms
+--- age of a change set when first seen (stamp -> visible, ms): p50 107.8 p99 276.1 p99.9 341.2 max 394.3
+
+RESULT cursor loop (lost, repeated, out of order): FAIL
+RESULT raw feed: 3 late-visible lower versionstamp(s) seen by the watchdogs (both tables; a commit that touches both is counted twice)
+
+######## load-32w-h1000
+
+=== 10622 attempts in 60.1s: {'committed': 10200, 'conflict': 422}
+committed throughput 170 commits/s (242 task rows/s)
+commit latency ms p50 159.5 p99 755.1 max 2116.8
+
+--- task feed: follower read 10201 change sets in 430 pages (0 read errors); full re-read from 0: 10201
+  repeated versionstamps: 0; strictly increasing in read order: True; missed by the follower: 0; seen but not in final feed: 0
+  committed changes expected 14540, seen 14540: LOST 0, REPEATED 0, UNEXPECTED 0, from conflicted txns 0, from unknown-outcome txns 0
+  commits whose changes were spread over >1 change set: 0
+
+--- event feed: follower read 10201 change sets in 436 pages (0 read errors); full re-read from 0: 10201
+  repeated versionstamps: 0; strictly increasing in read order: True; missed by the follower: 0; seen but not in final feed: 0
+  committed changes expected 10200, seen 10200: LOST 0, REPEATED 0, UNEXPECTED 0, from conflicted txns 0, from unknown-outcome txns 0
+  commits whose changes were spread over >1 change set: 0
+
+--- the task commit and its event commit share a versionstamp: 10200/10200
+--- real-time order: 0 violations in 10200 commits (X acknowledged before Y was sent, yet X's versionstamp is higher)
+--- each writer's own commits in versionstamp order: 0 violations
+--- hot record: 1740 changes in feed order, counter goes 1,2,3,... without a step back or a skip: True; final c=1740, committed C txns=1740
+--- feed visible after ack, ms: p50 1065.2 p99 1225.1 max 1326.3; seen before the writer's ack: 0
+--- watchdogs (833 re-reads of a 300-commit window behind the newest stamp): late-visible lower versionstamps: 2
+    late: 117670257765449728, 2.0 ms below the newest stamp seen (117670257765580800), which had been visible 223.7 ms
+    late: 117670257536860160, 0.0 ms below the newest stamp seen (117670257536860161), which had been visible 137.8 ms
+--- age of a change set when first seen (stamp -> visible, ms): p50 110.7 p99 306.6 p99.9 418.0 max 472.4
+
+RESULT cursor loop (lost, repeated, out of order): PASS
+RESULT raw feed: 2 late-visible lower versionstamp(s) seen by the watchdogs (both tables; a commit that touches both is counted twice)
+
+######## kill9-h1000
+[  8.0s] SIGKILL the server (pid 109095)
+[  8.8s] restarted on the same data
+
+=== 2985 attempts in 20.0s: {'committed': 2823, 'conflict': 58, 'unknown': 104}
+committed throughput 141 commits/s (194 task rows/s)
+commit latency ms p50 53.8 p99 69.5 max 80.5
+
+--- task feed: follower read 2825 change sets in 396 pages (13 read errors); full re-read from 0: 2825
+  repeated versionstamps: 0; strictly increasing in read order: True; missed by the follower: 0; seen but not in final feed: 0
+  committed changes expected 3889, seen 3890: LOST 0, REPEATED 0, UNEXPECTED 0, from conflicted txns 0, from unknown-outcome txns 1
+  commits whose changes were spread over >1 change set: 0
+  unknown-outcome transactions (connection lost at the SIGKILL): 104, of which the feed shows as committed: 1
+
+--- event feed: follower read 2825 change sets in 403 pages (13 read errors); full re-read from 0: 2825
+  repeated versionstamps: 0; strictly increasing in read order: True; missed by the follower: 0; seen but not in final feed: 0
+  committed changes expected 2823, seen 2824: LOST 0, REPEATED 0, UNEXPECTED 0, from conflicted txns 0, from unknown-outcome txns 1
+  commits whose changes were spread over >1 change set: 0
+
+--- the task commit and its event commit share a versionstamp: 2823/2823
+--- real-time order: 0 violations in 2823 commits (X acknowledged before Y was sent, yet X's versionstamp is higher)
+--- each writer's own commits in versionstamp order: 0 violations
+--- hot record: 528 changes in feed order, counter goes 1,2,3,... without a step back or a skip: True; final c=528, committed C txns=527
+--- feed visible after ack, ms: p50 1027.0 p99 1550.3 max 1744.3; seen before the writer's ack: 0
+--- watchdogs (791 re-reads of a 300-commit window behind the newest stamp): late-visible lower versionstamps: 0
+--- age of a change set when first seen (stamp -> visible, ms): p50 39.9 p99 79.0 p99.9 772.3 max 788.3
+
+RESULT cursor loop (lost, repeated, out of order): PASS
+RESULT raw feed: 0 late-visible lower versionstamp(s) seen by the watchdogs (both tables; a commit that touches both is counted twice)
+
+######## kill9-h0
+[  8.0s] SIGKILL the server (pid 109891)
+[  8.8s] restarted on the same data
+
+=== 2911 attempts in 20.0s: {'committed': 2761, 'conflict': 46, 'unknown': 104}
+committed throughput 138 commits/s (194 task rows/s)
+commit latency ms p50 55.2 p99 72.4 max 98.7
+
+--- task feed: follower read 2762 change sets in 357 pages (13 read errors); full re-read from 0: 2762
+  repeated versionstamps: 0; strictly increasing in read order: True; missed by the follower: 0; seen but not in final feed: 0
+  committed changes expected 3879, seen 3879: LOST 0, REPEATED 0, UNEXPECTED 0, from conflicted txns 0, from unknown-outcome txns 0
+  commits whose changes were spread over >1 change set: 0
+  unknown-outcome transactions (connection lost at the SIGKILL): 104, of which the feed shows as committed: 0
+
+--- event feed: follower read 2762 change sets in 358 pages (13 read errors); full re-read from 0: 2762
+  repeated versionstamps: 0; strictly increasing in read order: True; missed by the follower: 0; seen but not in final feed: 0
+  committed changes expected 2761, seen 2761: LOST 0, REPEATED 0, UNEXPECTED 0, from conflicted txns 0, from unknown-outcome txns 0
+  commits whose changes were spread over >1 change set: 0
+
+--- the task commit and its event commit share a versionstamp: 2761/2761
+--- real-time order: 0 violations in 2761 commits (X acknowledged before Y was sent, yet X's versionstamp is higher)
+--- each writer's own commits in versionstamp order: 0 violations
+--- hot record: 498 changes in feed order, counter goes 1,2,3,... without a step back or a skip: True; final c=498, committed C txns=498
+--- feed visible after ack, ms: p50 29.9 p99 67.4 max 780.8; seen before the writer's ack: 7
+--- watchdogs (695 re-reads of a 300-commit window behind the newest stamp): late-visible lower versionstamps: 0
+--- age of a change set when first seen (stamp -> visible, ms): p50 41.8 p99 79.9 p99.9 111.4 max 744.4
+
+RESULT cursor loop (lost, repeated, out of order): PASS
+RESULT raw feed: 0 late-visible lower versionstamp(s) seen by the watchdogs (both tables; a commit that touches both is counted twice)
