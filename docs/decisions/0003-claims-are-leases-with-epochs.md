@@ -11,11 +11,11 @@ Agents crash, Rex servers restart and the Mac sleeps. A claim that lives until s
 
 - A claim is a lease: 15 minutes by default, renewed by `rex-agent` hooks and timers ([rex-agent integration](../rex-agent-integration.md)).
 - Every claim carries a random **token**; renew, release, close and block of a claimed task must present it. A stale token is always "lease lost" (exit 4).
-- Every claim increments the task's **`claim_epoch`**. When a claim ends, it moves to **`last_claim`** (agent, token, epoch) with how it **ended**: `expired` when the reaper ends it or a claim takes it over, `released` when it is released, closed, blocked or ended by `--force`. A block or close of a task nobody holds marks an expired `last_claim` released too, so an orchestrator's take-back also stops a holder whose lease had lapsed.
+- Every claim increments the task's **`claim_epoch`**. When a claim ends, it moves to **`last_claim`** (agent, token, epoch) with how it **ended**: `expired` when the reaper ends it or a claim takes it over, `released` when it is released, closed, blocked or ended by `--force`. A block or close of a task nobody holds marks an expired `last_claim` released too, so an orchestrator's take-back also stops a holder whose lease had lapsed, and so does the holder's own release of a claim the reaper already ended.
 - A holder may renew an **expired** claim only if its token matches `claim` or an expired `last_claim`, the epoch is unchanged, and the task is still claimable (a reopened blocker refuses it). A released token is dead.
 - A new claim may take over an expired lease directly; the reaper (every 30 s) is a cleanup, not a gate.
 - A repeated claim by the agent that already holds the task renews it and returns its existing token, even when its lease expired and wasn't reaped yet.
-- An orchestrator or you may block or close (with any outcome, `done` included) a task another agent holds with `--force`. The claim ends as released, the event records who forced it, and the holder gets "lease lost" on its next call.
+- An orchestrator or you may block or close (with any outcome, `done` included) a task another agent holds with `--force`, and may close a task nobody holds as `done` with it. The claim ends as released, the event records who forced it, and the holder gets "lease lost" on its next call.
 
 The rules are `muster_core::decide_claim`, `check_holder`, `decide_renewal` and `decide_holder_action` ([Concurrency](../concurrency.md#leases)).
 
