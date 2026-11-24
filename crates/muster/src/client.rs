@@ -1087,47 +1087,49 @@ mod tests {
         )
     }
 
-    /// A listener comes for `addr` before the client calls it, and would answer 401 as a
-    /// `musterd` does to a token it doesn't know. What the listener got, and how the call
-    /// ended.
-    fn call_after_a_listener_came(addr: SocketAddr) -> (std::io::Result<()>, ClientError) {
+    /// A listener comes for `addr`, and would answer 401 as a `musterd` does to a token it
+    /// doesn't know: another test's, had it been given the port.
+    fn a_listener_comes_for(addr: SocketAddr) -> std::io::Result<()> {
         let problem = Problem::new(ExitCode::Unauthorized, "unknown token").unwrap();
         let unauthorized = Act::Answer {
             status: problem.status(),
             headers: vec![("Content-Type", "application/problem+json".into())],
             body: serde_json::to_string(&problem).unwrap(),
         };
-        let came =
-            listen_on(addr).map(|listener| drop(TestServer::on(listener, vec![unauthorized])));
-        let e = client_at(addr, fast())
+        listen_on(addr).map(|listener| drop(TestServer::on(listener, vec![unauthorized])))
+    }
+
+    /// How a call of whatever is at `addr` ended.
+    fn call(addr: SocketAddr) -> ClientError {
+        client_at(addr, fast())
             .read::<serde_json::Value>("/status", &[])
-            .unwrap_err();
-        (came, e)
+            .unwrap_err()
     }
 
     #[test]
     fn a_listener_that_comes_at_once_gets_a_freed_port_and_never_a_held_one() {
         // The control, so the test can see the race: a port bound and freed. The listener
         // gets it, and the call ends in its answer, not in exit 6. Another test may get
-        // in between the two, so a few ports are tried.
-        let (came, e) = (0..8)
+        // in between the two, so a few ports are tried; one another test took is never
+        // called, since what answers there is that test's server.
+        let freed = (0..8)
             .map(|_| {
-                let freed = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
                     .unwrap()
                     .local_addr()
-                    .unwrap();
-                call_after_a_listener_came(freed)
+                    .unwrap()
             })
-            .find(|(came, _)| came.is_ok())
+            .find(|&freed| a_listener_comes_for(freed).is_ok())
             .expect("a freed port can be bound again");
-        came.unwrap();
+        let e = call(freed);
         assert_eq!(e.exit_code(), ExitCode::Unauthorized, "{e}");
         // A held port: the listener is turned away, and the connection is still refused.
         let held = RefusingPort::hold();
-        let (came, e) = call_after_a_listener_came(held.addr);
+        let came = a_listener_comes_for(held.addr);
+        assert_eq!(came.map_err(|e| e.kind()), Err(ErrorKind::AddrInUse));
+        let e = call(held.addr);
         assert_eq!(e.exit_code(), ExitCode::Unreachable, "{e}");
         assert!(is_refusal(&e), "{e:?}");
-        assert_eq!(came.map_err(|e| e.kind()), Err(ErrorKind::AddrInUse));
     }
 
     #[test]
