@@ -1,9 +1,10 @@
--- 0001_init: every table, field, index and analyzer of docs/data-model.md's schema sketch.
+-- 0001_init: every table, field, index, event and analyzer of docs/data-model.md's schema
+-- sketch, its two guards included (## Database guards there).
 --
 -- Every DEFINE is IF NOT EXISTS, so the file runs twice cleanly (docs/versioning.md). The
 -- namespace and database are not named here: the connection that applies the file has already
--- selected them (`muster`/`main` in production, a test namespace in tests), and root creates
--- them at setup (docs/security.md), since `muster_admin` is a database-level user that can't.
+-- selected them (`muster`/`main`), and root creates them at setup, the database STRICT
+-- (docs/security.md), since `muster_admin` is a database-level user that can't.
 -- A `-- muster: next request` line, which this file doesn't need, would end one request and
 -- start another (schema/README.md).
 
@@ -52,6 +53,7 @@ DEFINE FIELD IF NOT EXISTS rev         ON task TYPE u32 DEFAULT 1;    -- bumped 
 DEFINE FIELD IF NOT EXISTS created_at  ON task TYPE datetime VALUE time::now() READONLY;
 DEFINE FIELD IF NOT EXISTS updated_at  ON task TYPE datetime VALUE time::now();
 DEFINE INDEX IF NOT EXISTS task_status ON task FIELDS project, status, priority;
+DEFINE EVENT IF NOT EXISTS no_task_delete ON task WHEN $event = 'DELETE' THEN { THROW 'tasks are never deleted' };
 
 -- Edges, task to task, each pair at most once
 DEFINE TABLE IF NOT EXISTS blocks TYPE RELATION FROM task TO task ENFORCED SCHEMAFULL;
@@ -94,6 +96,10 @@ DEFINE FIELD IF NOT EXISTS before  ON event TYPE option<object> FLEXIBLE;  -- th
 DEFINE FIELD IF NOT EXISTS after   ON event TYPE option<object> FLEXIBLE;
 DEFINE FIELD IF NOT EXISTS at      ON event TYPE datetime;  -- musterd's clock
 DEFINE INDEX IF NOT EXISTS event_task ON event FIELDS task, task_rev, task_seq UNIQUE;  -- a task's history, in order
+-- never updated; deleted only past the 365-day retention, by the archive job (docs/backup-and-recovery.md)
+DEFINE EVENT IF NOT EXISTS append_only ON event
+  WHEN $event = 'UPDATE' OR ($event = 'DELETE' AND $before.at > time::now() - 365d)
+  THEN { THROW 'events are append-only' };
 
 -- subscription:['mac:alancruz-ad', project:uwb], or [address, NONE] for every project
 DEFINE TABLE IF NOT EXISTS subscription SCHEMAFULL;
