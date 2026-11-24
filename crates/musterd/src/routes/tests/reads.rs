@@ -171,65 +171,6 @@ async fn show_gives_the_task_and_its_links_and_notes_and_events_only_when_asked(
 }
 
 #[tokio::test]
-async fn graph_shows_blocks_and_parent_edges_within_the_depth_and_no_others() {
-    let app = App::new();
-    app.project().await;
-    let ids: Vec<_> = {
-        let mut ids = Vec::new();
-        for title in ["a", "b", "c", "d", "e"] {
-            ids.push(app.task(title).await);
-        }
-        ids
-    };
-    for (kind, from, to) in [
-        ("blocks", 0, 1),
-        ("blocks", 1, 2),
-        ("blocks", 2, 3),
-        ("relates_to", 0, 4),
-    ] {
-        app.post(
-            &format!("/tasks/{}/links", ids[from]),
-            &json!({"kind": kind, "to": ids[to].to_string()}),
-        )
-        .await
-        .expect(StatusCode::CREATED);
-    }
-    let graph = app.get(&format!("/tasks/{}/graph?depth=2", ids[0])).await;
-    graph.expect(StatusCode::OK);
-    let graph = graph.json();
-    assert_eq!(graph["root"], "uwb-1");
-    let edges: Vec<_> = graph["links"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|l| {
-            (
-                l["kind"].as_str().unwrap(),
-                l["from"].as_str().unwrap(),
-                l["to"].as_str().unwrap(),
-            )
-        })
-        .collect();
-    assert!(
-        edges.iter().all(|(kind, _, _)| *kind == "blocks"),
-        "{edges:?}"
-    );
-    assert!(edges.contains(&("blocks", "uwb-1", "uwb-2")));
-    assert!(
-        !edges.contains(&("blocks", "uwb-3", "uwb-4")),
-        "past the depth: {edges:?}"
-    );
-    let deeper = app.get(&format!("/tasks/{}/graph", ids[0])).await.json();
-    assert!(deeper["links"].as_array().unwrap().len() > edges.len());
-    app.get("/tasks/uwb-99/graph")
-        .await
-        .expect_problem(ExitCode::NotFound);
-    app.get(&format!("/tasks/{}/graph?depth=0", ids[0]))
-        .await
-        .expect_problem(ExitCode::BadInput);
-}
-
-#[tokio::test]
 async fn status_reports_the_versions_and_the_servers_own_clock() {
     let app = App::new();
     let status = app.get("/status").await;
@@ -250,45 +191,4 @@ async fn status_reports_the_versions_and_the_servers_own_clock() {
     app.get("/status?x=1")
         .await
         .expect_problem(ExitCode::BadInput);
-}
-
-#[tokio::test]
-async fn graph_reaches_edges_only_through_blocks_and_parent_edges() {
-    // a relates_to b, and b blocks c: c neither blocks a nor is blocked by it, so b's edge
-    // isn't in a's graph, though the store's walk of every kind reaches it in two hops.
-    let app = App::new();
-    app.project().await;
-    let mut ids = Vec::new();
-    for title in ["a", "b", "c", "d"] {
-        ids.push(app.task(title).await);
-    }
-    for (kind, from, to) in [("relates_to", 0, 1), ("blocks", 1, 2), ("blocks", 3, 0)] {
-        app.post(
-            &format!("/tasks/{}/links", ids[from]),
-            &json!({"kind": kind, "to": ids[to].to_string()}),
-        )
-        .await
-        .expect(StatusCode::CREATED);
-    }
-    let graph = app
-        .get(&format!("/tasks/{}/graph?depth=3", ids[0]))
-        .await
-        .json();
-    let edges: Vec<_> = graph["links"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|l| {
-            (
-                l["kind"].as_str().unwrap().to_owned(),
-                l["from"].as_str().unwrap().to_owned(),
-                l["to"].as_str().unwrap().to_owned(),
-            )
-        })
-        .collect();
-    assert_eq!(
-        edges,
-        [("blocks".to_owned(), ids[3].to_string(), ids[0].to_string())],
-        "only d blocks a: {edges:?}"
-    );
 }

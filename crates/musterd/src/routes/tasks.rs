@@ -1,18 +1,15 @@
-//! Tasks: the lists and searches, one task with its history, its graph, and creating and
-//! editing one.
+//! Tasks: the lists and searches, one task with its history, and creating and editing one.
 
 use core::num::NonZeroU32;
-use std::collections::BTreeSet;
 
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::Response;
 use muster_api::{
-    CreateTaskBody, EditTaskBody, Graph, GraphParams, HistoryView, LinkView, ListParams, NoteView,
-    ReadyParams, SearchHitView, SearchParams, SearchResults, ShowParams, TaskDetail, TaskList,
-    TaskView,
+    CreateTaskBody, EditTaskBody, HistoryView, LinkView, ListParams, NoteView, ReadyParams,
+    SearchHitView, SearchParams, SearchResults, ShowParams, TaskDetail, TaskList, TaskView,
 };
-use muster_core::{Link, LinkKind, Task, TaskId};
+use muster_core::Task;
 use muster_store::{EditGuard, NewTask, ReadyQuery, Store, TaskFilter, TaskPatch};
 
 use super::support::{Query, Seen, TaskPath, Write, json, reply, stored, task_view};
@@ -21,8 +18,6 @@ use crate::error::ApiResult;
 
 /// How many tasks `ready` and `search` list when the request names no limit.
 const DEFAULT_LIMIT: NonZeroU32 = NonZeroU32::new(20).unwrap();
-/// How many hops `graph` follows when the request names no depth.
-const DEFAULT_DEPTH: NonZeroU32 = NonZeroU32::new(3).unwrap();
 
 fn views(tasks: &[Task]) -> Vec<TaskView> {
     tasks.iter().map(TaskView::from).collect()
@@ -66,14 +61,6 @@ fn show_params(mut q: Query) -> ApiResult<ShowParams> {
     let params = ShowParams {
         events: q.flag("events")?,
         notes: q.flag("notes")?,
-    };
-    q.finish()?;
-    Ok(params)
-}
-
-fn graph_params(mut q: Query) -> ApiResult<GraphParams> {
-    let params = GraphParams {
-        depth: q.count("depth")?,
     };
     q.finish()?;
     Ok(params)
@@ -176,58 +163,6 @@ pub(super) async fn show<S: Store + 'static>(
         links: links.iter().map(LinkView::from).collect(),
         notes,
         events,
-    })
-}
-
-/// The `blocks` and `parent_of` edges reached from `root` through such edges alone, within
-/// `depth` hops. The store's walk follows every kind, so an edge it reached through a
-/// `relates_to` or `duplicates` hop is dropped here, not just the hop itself; no walk that
-/// stays on these two kinds is longer than the store's, so none is missed.
-fn graph_edges(root: &TaskId, links: &[Link], depth: NonZeroU32) -> Vec<Link> {
-    let tree: Vec<&Link> = links
-        .iter()
-        .filter(|link| matches!(link.kind(), LinkKind::Blocks | LinkKind::ParentOf))
-        .collect();
-    let mut seen = BTreeSet::from([root.clone()]);
-    let mut frontier = vec![root.clone()];
-    let mut kept = BTreeSet::new();
-    for _ in 0..depth.get() {
-        let mut next = Vec::new();
-        for (i, link) in tree.iter().enumerate() {
-            let ends = [link.from(), link.to()];
-            if ends.iter().any(|end| frontier.contains(end)) {
-                kept.insert(i);
-                for end in ends {
-                    if seen.insert(end.clone()) {
-                        next.push(end.clone());
-                    }
-                }
-            }
-        }
-        if next.is_empty() {
-            break;
-        }
-        frontier = next;
-    }
-    kept.into_iter().map(|i| tree[i].clone()).collect()
-}
-
-/// `GET /v1/tasks/{id}/graph`: the `blocks` and `parent_of` edges within the depth.
-pub(super) async fn graph<S: Store + 'static>(
-    State(state): State<AppState<S>>,
-    _: Seen,
-    TaskPath(id): TaskPath,
-    query: Query,
-) -> ApiResult<Response> {
-    let params = graph_params(query)?;
-    let depth = params.depth.unwrap_or(DEFAULT_DEPTH);
-    let links = state.store().links(&id, depth).await?;
-    json(&Graph {
-        links: graph_edges(&id, &links, depth)
-            .iter()
-            .map(LinkView::from)
-            .collect(),
-        root: id,
     })
 }
 

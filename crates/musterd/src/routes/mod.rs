@@ -75,7 +75,7 @@ fn handler<S: Store + 'static>(op: &Operation) -> MethodRouter<AppState<S>> {
         "listTasks" => bind(op.method, tasks::list::<S>),
         "searchTasks" => bind(op.method, tasks::search::<S>),
         "showTask" => bind(op.method, tasks::show::<S>),
-        "graphTask" => bind(op.method, tasks::graph::<S>),
+        "graphTask" => bind(op.method, later::graph),
         "createTask" => bind(op.method, tasks::create::<S>),
         "editTask" => bind(op.method, tasks::edit::<S>),
         "linkTask" => bind(op.method, links::link::<S>),

@@ -444,8 +444,16 @@ async fn an_agent_is_recorded_on_its_first_request_with_what_it_reports() {
 }
 
 #[tokio::test]
-async fn export_import_and_events_say_they_are_not_built_rather_than_pretend() {
+async fn export_import_events_and_graph_say_they_are_not_built_rather_than_pretend() {
     let app = App::new();
+    // Phase 4 builds the graph.
+    let graph = app.get("/tasks/uwb-1/graph?depth=2").await;
+    graph.expect_problem(ExitCode::Unreachable);
+    assert!(
+        graph.problem().detail().contains("Phase 4"),
+        "{}",
+        graph.text()
+    );
     // R4 serves the event feed from the notifier's read (ADR 0004).
     let events = app.get("/events?limit=5").await;
     events.expect_problem(ExitCode::Unreachable);
