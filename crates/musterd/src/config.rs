@@ -16,11 +16,15 @@ use serde::Deserialize;
 /// Where the configuration lives when `--config` isn't given.
 pub const DEFAULT_CONFIG_PATH: &str = "~/.config/muster/musterd.toml";
 
+/// The machine-token hash file when the file doesn't name one: `musterd`'s state directory
+/// (docs/operations.md, "Services on the PC").
+pub const DEFAULT_MACHINE_TOKENS: &str = "~/.local/state/musterd/machine-tokens.toml";
+
 /// The notifier's batch window when the file doesn't set one (5 seconds).
 pub const DEFAULT_NOTIFIER_BATCH: SignedDuration = SignedDuration::from_secs(5);
 
-/// `musterd.toml`. Every key but `leases` and `notifier_batch` is required: there is no
-/// documented default for an address, a peer list, a path or a credential.
+/// `musterd.toml`. Every key but `machine_tokens`, `leases` and `notifier_batch` is required:
+/// there is no documented default for an address, a peer list or a credential.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -31,9 +35,10 @@ pub struct Config {
     /// The Tailscale nodes allowed to connect, by `Node.ComputedName`, such as
     /// `alans-macbook-pro` and `acruzdebian`. Never empty.
     pub allowed_peers: Vec<String>,
-    /// The file of machine-token hashes, `~/.local/state/musterd/machine-tokens.toml` (the
-    /// unit's `StateDirectory=`: `~/.config/muster` is read-only to `musterd`). A leading
-    /// `~/` is the home directory.
+    /// The file of machine-token hashes, by default [`DEFAULT_MACHINE_TOKENS`] (the unit's
+    /// `StateDirectory=`: `~/.config/muster` is read-only to `musterd`). A leading `~/` is
+    /// the home directory.
+    #[serde(default = "default_machine_tokens")]
     pub machine_tokens: PathBuf,
     /// SurrealDB's address on loopback, such as `ws://127.0.0.1:8000`.
     pub database_url: String,
@@ -45,6 +50,10 @@ pub struct Config {
     /// How long the notifier batches changes.
     #[serde(default = "default_notifier_batch")]
     pub notifier_batch: SignedDuration,
+}
+
+fn default_machine_tokens() -> PathBuf {
+    PathBuf::from(DEFAULT_MACHINE_TOKENS)
 }
 
 const fn default_notifier_batch() -> SignedDuration {
@@ -296,13 +305,7 @@ lease = "PT20M"
 
     #[test]
     fn each_required_key_is_required() {
-        for key in [
-            "bind",
-            "allowed_peers",
-            "machine_tokens",
-            "database_url",
-            "database_user",
-        ] {
+        for key in ["bind", "allowed_peers", "database_url", "database_user"] {
             let text = FULL
                 .lines()
                 .filter(|line| !line.starts_with(key))
@@ -374,9 +377,30 @@ lease = "PT20M"
             );
         }
         // The bounds themselves are allowed.
-        for line in ["lease = \"PT1S\"", "lease = \"PT24H\""] {
+        for line in [
+            "lease = \"PT1S\"\nrenew_every = \"PT0.5S\"",
+            "lease = \"PT24H\"",
+        ] {
             parse(&FULL.replace("lease = \"PT20M\"", line)).unwrap();
         }
+    }
+
+    #[test]
+    fn the_machine_token_file_defaults_to_the_state_directory() {
+        let text = FULL
+            .lines()
+            .filter(|line| !line.starts_with("machine_tokens"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            parse(&text).unwrap().machine_tokens,
+            Path::new("/home/me/.local/state/musterd/machine-tokens.toml")
+        );
+        // With no home to expand it with, the default can't be used.
+        assert!(matches!(
+            Config::parse(&text, Path::new("musterd.toml"), None),
+            Err(ConfigError::NoHome(_))
+        ));
     }
 
     #[test]
