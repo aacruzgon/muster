@@ -87,6 +87,18 @@ pub enum CommandError {
     /// A command that maps the remote, in a repository without one.
     #[error("the repository has no `origin` remote; use --path to map its path instead")]
     NoOrigin,
+    /// The `origin` remote isn't a remote URL (no host, no path or a space in it), so it
+    /// can't be mapped; `source` says why.
+    #[error(
+        "the repository's `origin` remote `{url}` can't be mapped (use --path to map its path instead)"
+    )]
+    BadRemote {
+        /// The remote as `git` printed it.
+        url: String,
+        /// What is wrong with it.
+        #[source]
+        source: muster_core::RemoteError,
+    },
     /// A body read from standard input that isn't text.
     #[error("standard input isn't UTF-8 text")]
     NotText(#[source] io::Error),
@@ -486,7 +498,7 @@ mod tests {
         assert_eq!(
             p.repos,
             [muster_api::RepoView::Remote {
-                url: "git@github.com:aacruzgon/uwb".to_owned()
+                url: "git@github.com:aacruzgon/uwb".parse().unwrap()
             }]
         );
         let other = Rig::new();
