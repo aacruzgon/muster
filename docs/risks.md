@@ -1,6 +1,6 @@
 # Risks and open questions
 
-The largest risk is the storage engine itself. SurrealKV became the only engine in 4.0's standard binary when RocksDB was removed (TiKV lives on as a separate `surreal-tikv` binary), so it has less mileage than the rest of the stack. Verified hourly exports and the narrow `Store` trait are the answer to it.
+The largest risk is the storage engine itself. SurrealKV became the only on-disk engine in 4.0's standard binary when RocksDB was removed (TiKV lives on as a separate `surreal-tikv` binary), so it has less mileage than the rest of the stack. Verified hourly exports and the narrow `Store` trait are the answer to it.
 
 | Risk | Impact | Mitigation |
 | --- | --- | --- |

@@ -1,6 +1,6 @@
 # Concurrency and consistency
 
-Every state change is one short transaction that writes the task record itself. SurrealDB's commit-time conflict check then makes claims atomic without locks. SurrealKV, the only engine in 4.0's standard binary, runs transactions under snapshot isolation and refuses `SERIALIZABLE` outright, so the design never relies on serializable isolation.
+Every state change is one short transaction that writes the task record itself. SurrealDB's commit-time conflict check then makes claims atomic without locks. SurrealKV, the only on-disk engine in 4.0's standard binary (beside the in-memory one), runs transactions under snapshot isolation and refuses `SERIALIZABLE` outright, so the design never relies on serializable isolation.
 
 ## How a claim stays atomic
 

@@ -562,7 +562,8 @@ pub trait Store: Send + Sync {
         now: Timestamp,
     ) -> impl Future<Output = StoreResult<Vec<ExpiredLease>>> + Send;
     /// Changes from `cursor` (or from the start of the feed), in commit order, at most
-    /// `limit` (SurrealDB returns 1000 at most).
+    /// `limit` commits' worth (SurrealDB's `LIMIT` counts change sets, one per commit,
+    /// 1000 at most).
     fn changes_since(
         &self,
         cursor: Option<&ChangeCursor>,

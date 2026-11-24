@@ -24,7 +24,7 @@ A major version whose data conversion is one-way, as 3.x to 4.0 was, goes throug
 
 - Migrations are numbered SurrealQL files: `schema/migrations/0001_init.surql`, `0002_subscriptions.surql`, and so on. `musterd admin migrate` applies the missing ones in order and records each in `schema_migration`.
 - Every migration is safe to run twice: `DEFINE ... IF NOT EXISTS` or `OVERWRITE`, and for type changes a named migration, `ALTER FIELD <field> ON <table> TYPE <kind> MIGRATE EXISTING ROWS AS <name> USING <expr> [FALLBACK <value>]`, which 4.0 records by name and completes in the background (`musterd admin migrate` waits for it). Re-running a named migration does nothing; reusing its name with a different transform is an error (4.0.1's language tests).
-- A field that an index reads can't be migrated: the migration removes the index, migrates, then defines the index again. On `task` that covers `project`, `status`, `priority`, `title` and `body`.
+- A field that an index reads can't be migrated: the migration removes the index, migrates, then defines the index again, in a later transaction once the migration has completed (4.0.1 refuses to define an index in the transaction that runs a migration). On `task` that covers `project`, `status`, `priority`, `title` and `body`.
 - Migrations only go forward. Undoing one means restoring the export taken just before it, which `musterd admin migrate` takes automatically.
 - The database is created at 4.0's compatibility level, so a schemaful table with records asks for a migration whenever a change might not fit them.
 

@@ -1,6 +1,6 @@
 # Sources
 
-- [SurrealDB `doc/UPGRADING.md` at v4.0.1](https://github.com/surrealdb/surrealdb/blob/v4.0.1/doc/UPGRADING.md), the primary release notes (the GitHub release bodies are empty): SurrealKV as the only engine in the standard binary, TiKV moved to `surreal-tikv`, serializable isolation refused by SurrealKV, `ALTER FIELD … MIGRATE`, compatibility levels, 4.0.1 fixes
+- [SurrealDB `doc/UPGRADING.md` at v4.0.1](https://github.com/surrealdb/surrealdb/blob/v4.0.1/doc/UPGRADING.md), the primary release notes (the GitHub release bodies are empty): SurrealKV as the only embedded engine, TiKV moved to `surreal-tikv`, serializable isolation refused by SurrealKV, `ALTER FIELD … MIGRATE`, compatibility levels, 4.0.1 fixes
 - [SurrealDB source at v4.0.1](https://github.com/surrealdb/surrealdb/tree/v4.0.1): the parser (one field per `FULLTEXT` index, no `BETWEEN`), the language tests (nested fields in `SCHEMAFULL` objects, named migrations, isolation levels), export roles, `SHOW CHANGES` limits, the capability flags
 - [SurrealDB transactions and isolation](https://surrealdb.com/docs/transactions-and-isolation): snapshot isolation, write-write conflicts at commit, retries
 - [SurrealDB license](https://github.com/surrealdb/surrealdb/blob/main/LICENSE): BSL 1.1, no database-as-a-service use, Change Date 2030-11-03
