@@ -18,7 +18,7 @@ The edge tables are named for the link kinds, and the CLI and API spell the kind
 
 A sixth main table, `subscription`, records who is told about which changes: an address such as `mac:alancruz-ad`, a project, the notices it wants (`ready`, `blocked`, `closed`, `expired`), and an expiry ([rex-agent integration](rex-agent-integration.md)). Its record id is `[address, project]`, with `NONE` for every project, so an address has one subscription per project: a `UNIQUE` index over an optional field doesn't stop two rows whose project is `NONE` ([checked on 4.0.1](spikes/gate-0-schema.md)). Three support tables hold no task data:
 
-- `request`: idempotency records, one per agent and key (`request:[agent, key]`), holding a hash of the request's method, path, agent and body and the response first sent (status, content type, body), kept 24 hours ([Concurrency](concurrency.md));
+- `request`: idempotency records, one per agent and key (`request:[agent, key]`), holding a hash of the request's method, path, query, agent and body and the response first sent (status, content type, body), kept 24 hours ([Concurrency](concurrency.md)). A claim's stored response holds its token, in plaintext, as `task.claim.token` does, so a claimer whose answer was lost asks again with the same key and gets the token back ([Testing](testing.md#the-concurrency-tests-in-detail));
 - `counter`: the global link counter, `counter:graph`;
 - `schema_migration`: the migrations applied, with their times.
 
