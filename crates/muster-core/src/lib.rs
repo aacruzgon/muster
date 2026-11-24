@@ -21,9 +21,9 @@ pub use ids::{
     TaskNumber,
 };
 pub use lease::{
-    ClaimDecision, Credential, HolderAction, HolderDecision, HolderRefusal, Holding, Lease,
-    LeaseError, LeaseLost, LeasePolicy, RenewDecision, RenewMode, Repeat, check_holder,
-    decide_claim, decide_holder_action, decide_renewal,
+    ClaimDecision, Credential, ExpiryDecision, HolderAction, HolderDecision, HolderRefusal,
+    Holding, Lease, LeaseError, LeaseLost, LeasePolicy, RenewDecision, RenewMode, Repeat,
+    check_holder, decide_claim, decide_expiry, decide_holder_action, decide_renewal,
 };
 pub use lifecycle::{Action, ClaimMode, RuleViolation, transition};
 pub use link::{Link, LinkError, LinkKind};

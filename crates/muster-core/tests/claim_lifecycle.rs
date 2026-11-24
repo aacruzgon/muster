@@ -5,7 +5,9 @@
 //! closing; and the clock moving on.
 //!
 //! A model of the store applies each decision as docs/concurrency.md says, writing
-//! the `last_claim` the decision carries as given. Beside it, the test keeps its own
+//! the `last_claim` the decision carries as given: a claim's, a renewal's, the
+//! reaper's and every holder action's. For a claim, a revive and the reaper, it also
+//! checks that value against the one the docs give. Beside it, the test keeps its own
 //! account of every token — live, revivable (its claim expired, nothing since) or
 //! dead — from the rules in docs/lifecycle.md and ADR 0003, and checks after every
 //! step that:
@@ -25,9 +27,10 @@ use std::collections::BTreeSet;
 use jiff::{SignedDuration, Timestamp};
 use muster_core::{
     AgentId, Blocked, BlockedOn, ClaimDecision, ClaimEnd, ClaimEpoch, ClaimMode, ClaimToken,
-    Closure, Credential, HolderAction, HolderDecision, HolderRefusal, LastClaim, LeasePolicy,
-    Outcome, Priority, Readiness, ReadinessFacts, RenewDecision, Revision, Status, Task, TaskKind,
-    TaskParts, TaskState, Title, assess, decide_claim, decide_holder_action, decide_renewal,
+    Closure, Credential, ExpiryDecision, HolderAction, HolderDecision, HolderRefusal, LastClaim,
+    LeasePolicy, Outcome, Priority, Readiness, ReadinessFacts, RenewDecision, Revision, Status,
+    Task, TaskKind, TaskParts, TaskState, Title, assess, decide_claim, decide_expiry,
+    decide_holder_action, decide_renewal,
 };
 
 /// Every sequence of this many steps runs.
@@ -261,20 +264,7 @@ impl World {
             Step::Block(w) => self.holder(self.latest(w), HolderAction::Block, Outcome::Done),
             Step::OrchClose(o, force) => self.orchestrator(HolderAction::Close(o), o, force),
             Step::OrchBlock(force) => self.orchestrator(HolderAction::Block, Outcome::Done, force),
-            Step::Reap => {
-                if let Some(c) = self.task.claim().cloned()
-                    && c.is_expired(self.now)
-                {
-                    self.set(&c.token, Truth::Revivable);
-                    let epoch = self.task.claim_epoch();
-                    self.write(
-                        TaskState::Open,
-                        Some(LastClaim::of(&c, ClaimEnd::Expired)),
-                        epoch,
-                    );
-                }
-                Ok(())
-            }
+            Step::Reap => self.reap(),
             Step::Unblock | Step::Reopen => {
                 let from = if s == Step::Unblock {
                     Status::Blocked
@@ -323,8 +313,8 @@ impl World {
             parent_defer_until: None,
             now: self.now,
         };
-        match decide_claim(&agent(w), &facts) {
-            ClaimDecision::Take(mode) => {
+        match decide_claim(&agent(w), &facts, self.task.last_claim()) {
+            ClaimDecision::Take { mode, last_claim } => {
                 let old = self.task.claim().cloned();
                 if (mode == ClaimMode::TakeOverExpired) != old.is_some() {
                     return Err(format!("{mode:?} with claim {old:?}"));
@@ -337,10 +327,15 @@ impl World {
                 self.kill_all();
                 let token = self.mint();
                 let epoch = self.task.claim_epoch().next().unwrap();
-                let last = match &old {
+                // A takeover moves the old claim to `last_claim` as expired; a fresh
+                // claim keeps it as it was.
+                let docs = match &old {
                     Some(c) => Some(LastClaim::of(c, ClaimEnd::Expired)),
                     None => self.task.last_claim().cloned(),
                 };
+                if last_claim != docs {
+                    return Err(format!("{mode:?} left last_claim {last_claim:?}"));
+                }
                 let claim = muster_core::Claim {
                     agent: agent(w),
                     token: token.clone(),
@@ -348,7 +343,7 @@ impl World {
                     claimed_at: self.now,
                     lease_until: self.now + policy().lease,
                 };
-                self.write(TaskState::InProgress(claim), last, epoch);
+                self.write(TaskState::InProgress(claim), last_claim, epoch);
                 self.tokens[slot(w)].push(token);
                 Ok(())
             }
@@ -368,6 +363,40 @@ impl World {
                 Ok(())
             }
             ClaimDecision::Refuse(_) => Ok(()),
+        }
+    }
+
+    /// The reaper, deciding with [`decide_expiry`].
+    fn reap(&mut self) -> Result<(), String> {
+        let lapsed = self
+            .task
+            .claim()
+            .filter(|c| c.is_expired(self.now))
+            .cloned();
+        match (decide_expiry(&self.task, self.now), lapsed) {
+            (
+                ExpiryDecision::Expire {
+                    to,
+                    holder,
+                    last_claim,
+                },
+                Some(c),
+            ) => {
+                if to != Status::Open || holder != c.agent {
+                    return Err(format!("expired to {to:?} for {holder}"));
+                }
+                // The claim moves to `last_claim` as expired, so it stays revivable.
+                if last_claim != LastClaim::of(&c, ClaimEnd::Expired) {
+                    return Err(format!("the reaper left last_claim {last_claim:?}"));
+                }
+                self.set(&c.token, Truth::Revivable);
+                let epoch = self.task.claim_epoch();
+                let state = self.state_for(to, Outcome::Done);
+                self.write(state, Some(last_claim), epoch);
+                Ok(())
+            }
+            (ExpiryDecision::Keep, None) => Ok(()),
+            (d, lapsed) => Err(format!("{d:?} with lapsed claim {lapsed:?}")),
         }
     }
 
@@ -402,9 +431,13 @@ impl World {
                 self.write(TaskState::InProgress(c), last, epoch);
                 Ok(())
             }
-            RenewDecision::Revive { until } => {
+            RenewDecision::Revive { until, last_claim } => {
                 if truth != Truth::Revivable {
                     return Err(format!("a {truth:?} token revived the task"));
+                }
+                // The record was the revived claim, so none is left.
+                if last_claim.is_some() {
+                    return Err(format!("a revive left last_claim {last_claim:?}"));
                 }
                 let last = self
                     .task
@@ -420,7 +453,7 @@ impl World {
                 };
                 self.set(&token, Truth::Live);
                 let epoch = self.task.claim_epoch();
-                self.write(TaskState::InProgress(claim), None, epoch);
+                self.write(TaskState::InProgress(claim), last_claim, epoch);
                 Ok(())
             }
             RenewDecision::Lost(why) if live_lease => {
