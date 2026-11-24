@@ -52,6 +52,12 @@ This matters on the Mac. A worker paused by sleep wakes after its lease ran out,
 - **The CLI does the retrying.** A transport error or timeout is retried with the same key until the 3-second deadline (N7); only then does the CLI exit 6. When `rex-agent spawn --task` gets exit 6, it starts no worker. A later spawn for the task retries under the same worker name: if the claim did commit, asking again as the same agent returns the existing token (step 5); otherwise the lease expires on its own.
 - **Reads run as `BEGIN READ ONLY` transactions,** so a bug in a read path can never write.
 
+## Commit order, visibility and the clock
+
+A commit's versionstamp is its place in commit order: P0.4 found no real-time order violation in about 64,000 commits, and the counter on a contended record never stepped back. Visibility doesn't follow that order. SurrealDB takes the stamp when a commit starts and shows the changes when it finishes, so a reader can see a higher stamp before a lower one. Nothing in Muster reads by stamp except the notifier (and the stream and event pages it serves), and it re-reads an overlap and drops the stamps it has delivered, so a late commit is still delivered ([ADR 0004](decisions/0004-notifications-from-the-change-feed.md)).
+
+Stamps are the PC's wall clock, so they are only as monotonic as the clock. A step back while SurrealDB runs stalls writes until the clock catches up; a step back followed by a SurrealDB restart would mint stamps below ones already delivered. `musterd` therefore refuses writes (exit 5) while its clock is behind the newest stamp in the feed (`muster_core::check_clock`), and SurrealDB starts only after time sync. The residual risks are in the ADR's consequences.
+
 ## What clients see
 
 All access goes through `musterd`. A read sees one snapshot of the database, never half a transaction. Client caches are allowed only for data that rarely changes, such as the project list, and expire after 60 seconds.
