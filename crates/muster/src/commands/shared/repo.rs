@@ -86,9 +86,16 @@ fn git(dir: &Path, args: &[&str]) -> Option<String> {
     (out.status.success() && !text.is_empty()).then(|| text.to_owned())
 }
 
+/// The hosts known to treat the path of a repository as case-insensitive: `Org/Repo` and
+/// `org/repo` are one repository there. Any other host, a self-hosted server above all,
+/// may be case-sensitive, so its paths are compared as they are.
+const CASE_INSENSITIVE_PATHS: [&str; 4] =
+    ["github.com", "gitlab.com", "codeberg.org", "bitbucket.org"];
+
 /// A remote URL in one spelling, so that the Mac's `git@host:org/repo.git` and the PC's
-/// `https://host/org/repo` name the same repository: no scheme, no user, no port, the
-/// host and path in lower case, `/` between them, and no trailing `/` or `.git`.
+/// `https://host/org/repo` name the same repository: no scheme, no user, no port, `/`
+/// between host and path, and no trailing `/` or `.git`. The host is in lower case
+/// always, and the path only on a host in [`CASE_INSENSITIVE_PATHS`].
 ///
 /// An ssh host alias (`git@github-work:org/repo`, where `~/.ssh/config` says which host
 /// `github-work` is) has no spelling this function can see through: it isn't the host's
@@ -122,15 +129,23 @@ pub(in crate::commands) fn canonical_remote(url: &str) -> String {
             None => (rest, ""),
         }
     };
-    // Host names and the hosts' paths ignore case (GitHub's `Aacruzgon/Muster` is
-    // `aacruzgon/muster`), so the form does too.
-    let path = path.trim_end_matches('/').to_lowercase();
+    // A host name ignores case. A path does only where the host is known to treat it so
+    // (GitHub's `Aacruzgon/Muster` is `aacruzgon/muster`); on any other host, `Repo` and
+    // `repo` may be two repositories.
+    let host = host.to_lowercase();
+    let path = path.trim_end_matches('/');
+    let path = if CASE_INSENSITIVE_PATHS.contains(&host.as_str()) {
+        path.to_lowercase()
+    } else {
+        path.to_owned()
+    };
     let path = path.strip_suffix(".git").unwrap_or(&path);
-    format!("{}/{path}", host.to_lowercase())
+    format!("{host}/{path}")
 }
 
 /// The project a repo maps to on `machine`: by its `origin` remote first, then by its
-/// path. Two projects can't map one remote or one path, so the first match is the one.
+/// path. A remote maps to one project and a path to one project per machine (the store
+/// refuses a second), so the first match is the only one.
 pub(in crate::commands) fn project_of(
     projects: &[ProjectView],
     repo: &Repo,
@@ -318,7 +333,7 @@ mod tests {
             "https://github.com:443/aacruzgon/muster",
             "git@github.com:aacruzgon/muster.git",
             " git@github.com:aacruzgon/muster \n",
-            // Case is ignored in the host and in the path.
+            // Case is ignored in the host, and in the path on a host known to ignore it.
             "https://github.com/AACruzgon/Muster",
             "git@GitHub.com:aacruzgon/MUSTER.GIT",
         ];
@@ -344,6 +359,53 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_path_of_a_remote_ignores_case_only_on_the_hosts_known_to_ignore_it() {
+        for host in ["github.com", "gitlab.com", "codeberg.org", "bitbucket.org"] {
+            assert_eq!(
+                canonical_remote(&format!("git@{host}:Org/Repo.git")),
+                canonical_remote(&format!("https://{}/org/repo", host.to_uppercase())),
+                "{host}"
+            );
+        }
+        // A self-hosted server may be case-sensitive: the host still ignores case, the
+        // path does not, and `.git` is cut only as it is written.
+        assert_eq!(
+            canonical_remote("git@Git.Example.com:Org/Repo.git"),
+            "git.example.com/Org/Repo"
+        );
+        assert_eq!(
+            canonical_remote("https://git.example.com/Org/Repo"),
+            canonical_remote("ssh://git@GIT.EXAMPLE.COM:22/Org/Repo.git")
+        );
+        assert_ne!(
+            canonical_remote("https://git.example.com/Org/Repo"),
+            canonical_remote("https://git.example.com/org/repo")
+        );
+        // A host that only contains a known one is not it.
+        assert_ne!(
+            canonical_remote("https://notgithub.com/Org/Repo"),
+            canonical_remote("https://notgithub.com/org/repo")
+        );
+        assert_ne!(
+            canonical_remote("https://github.com.example.com/Org/Repo"),
+            canonical_remote("https://github.com.example.com/org/repo")
+        );
+    }
+
+    #[test]
+    fn a_remote_on_a_case_sensitive_host_maps_only_the_path_spelled_exactly() {
+        let projects = [project(
+            "uwb",
+            vec![remote("git@git.example.com:Org/Repo.git")],
+        )];
+        let mac: Machine = "mac".parse().unwrap();
+        let key = |url: &str| project_of(&projects, &repo("/x", Some(url)), &mac);
+        assert!(key("https://GIT.example.com/Org/Repo").is_some());
+        assert!(key("https://git.example.com/org/repo").is_none());
+        assert!(key("https://git.example.com/ORG/REPO").is_none());
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig {
             cases: 256,
@@ -353,7 +415,8 @@ mod tests {
             ..ProptestConfig::default()
         })]
 
-        /// For any host, owner and repository: every spelling of the same remote is one
+        /// For any host, owner and repository: every spelling of the same remote, in the
+        /// transport, the user, the port, a trailing `/` or `.git` and the host's case, is one
         /// canonical form, and a different repository is another.
         #[test]
         fn every_spelling_of_a_remote_is_one_form(
@@ -371,12 +434,59 @@ mod tests {
                 format!("ssh://git@{host}:2222/{owner}/{name}.git"),
                 format!("git@{host}:{owner}/{name}.git"),
                 format!("git@{}:{owner}/{name}", host.to_uppercase()),
-                format!("https://{host}/{}/{}.GIT", owner.to_uppercase(), name.to_uppercase()),
             ] {
                 prop_assert_eq!(&canonical_remote(&url), &canonical, "{}", url);
             }
             prop_assume!(other != name);
             prop_assert_ne!(canonical_remote(&format!("git@{host}:{owner}/{other}.git")), canonical);
+        }
+
+        /// Two remotes match if and only if they are equal under their host's rule: the
+        /// host ignoring case, the path ignoring it only on a host known to. The second
+        /// remote is the first with its case toggled (and, sometimes, one letter
+        /// changed), spelled in any transport, so both outcomes are common.
+        #[test]
+        fn two_remotes_match_iff_they_are_equal_under_their_hosts_rule(
+            host in prop::sample::select(vec![
+                "github.com", "GitHub.com", "gitlab.com", "codeberg.org", "bitbucket.org",
+                "git.example.com", "Git.Example.com", "notgithub.com", "github.com.example.com",
+            ]),
+            other_host in prop::sample::select(vec!["github.com", "git.example.com", "GIT.EXAMPLE.COM"]),
+            change_host in any::<bool>(),
+            owner in "[a-z]{1,3}",
+            name in "[a-z]{1,3}",
+            mask in prop::collection::vec(any::<bool>(), 8),
+            replace in prop::option::of(0usize..8),
+            from in 0usize..3,
+            to in 0usize..3,
+        ) {
+            let path = format!("{owner}/{name}");
+            let toggled: String = path
+                .chars()
+                .zip(mask.iter().cycle())
+                .enumerate()
+                .map(|(i, (c, up))| match c {
+                    '/' => '/',
+                    _ if replace == Some(i) => if c == 'z' { 'a' } else { char::from(c as u8 + 1) },
+                    _ if *up => c.to_ascii_uppercase(),
+                    _ => c,
+                })
+                .collect();
+            let other = if change_host { other_host } else { host };
+            let spell = |kind: usize, host: &str, path: &str| match kind {
+                0 => format!("https://{host}/{path}.git"),
+                1 => format!("git@{host}:{path}"),
+                _ => format!("ssh://git@{host}:22/{path}/"),
+            };
+            let a = spell(from, host, &path);
+            let b = spell(to, other, &toggled);
+            let known = CASE_INSENSITIVE_PATHS.contains(&host.to_lowercase().as_str());
+            let same_path = if known { path.to_lowercase() == toggled.to_lowercase() } else { path == toggled };
+            let expected = host.to_lowercase() == other.to_lowercase() && same_path;
+            prop_assert_eq!(canonical_remote(&a) == canonical_remote(&b), expected, "{} / {}", a, b);
+            let projects = [project("uwb", vec![remote(&a)])];
+            let found = project_of(&projects, &repo("/x", Some(&b)), &"mac".parse().unwrap());
+            prop_assert_eq!(found.is_some(), expected, "{} / {}", a, b);
         }
     }
 
