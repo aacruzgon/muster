@@ -174,21 +174,36 @@ fn a_stalled_server_ends_a_write_at_the_deadline_uncommitted() {
     });
 }
 
-/// Every connection cut: the store's call fails at once, never hangs, and a new store
-/// through the proxy works.
+/// Every connection cut: the store's next call never hangs. It fails with `Unavailable`, or,
+/// if the SDK has already reconnected (it does so on its own, and replays the session's
+/// sign-in and namespace), it succeeds. Either way the same store works again without being
+/// reopened, and so does a new one.
 #[test]
-fn cut_all_fails_a_store_call_and_a_new_store_works() {
+fn cut_all_never_hangs_a_store_call_and_the_store_recovers() {
     run(|| async {
         let Some((server, proxy, store)) = proxied().await else {
             return;
         };
         store.check_clock().await.unwrap();
+        let connections = proxy.connections();
         proxy.cut_all();
-        let started = Instant::now();
-        let e = store.check_clock().await.unwrap_err();
-        assert!(matches!(e, StoreError::Unavailable(_)), "{e:?}");
-        assert!(started.elapsed() <= TRANSACTION_TIMEOUT + Duration::from_millis(500));
+        let next = tokio::time::timeout(TRANSACTION_TIMEOUT * 2, store.check_clock())
+            .await
+            .expect("the call never hangs");
+        if let Err(e) = &next {
+            assert!(matches!(e, StoreError::Unavailable(_)), "{e:?}");
+        }
         assert!(proxy.cuts() >= 1);
+        let mut recovered = false;
+        for _ in 0..50 {
+            if store.check_clock().await.is_ok() {
+                recovered = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(recovered, "the same store works again");
+        assert!(proxy.connections() > connections, "over a new connection");
         let fresh = SurrealStore::open(options(&proxy.address(), server.musterd().unwrap()))
             .await
             .unwrap();
