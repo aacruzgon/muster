@@ -2,6 +2,10 @@
 
 [graph]
 all-features = true
+# The two targets Muster builds for (docs/operations.md, "Repository and builds"). Without this,
+# cargo deny also checks crates only other targets compile, such as `rsa` and `crypto-bigint`,
+# which `jsonwebtoken` pulls in for SurrealDB on wasm alone.
+targets = ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu"]
 
 [advisories]
 version = 2
@@ -9,17 +13,12 @@ yanked = "deny"
 # Advisories that reach us only through the `surrealdb` dependency and have no fix we can apply.
 # Each is reviewed when SurrealDB is upgraded; remove the entry when the advisory stops matching.
 ignore = [
-    # `jsonwebtoken` (surrealdb-core) pulls in `rsa` 0.9 and `crypto-bigint` 0.5. Muster signs or
-    # decrypts nothing with RSA or the elliptic-curve code, so the timing side channels need an
-    # operation it never performs. No patched `rsa` exists; `crypto-bigint` is held at 0.5 by
-    # `elliptic-curve` 0.13.
-    { id = "RUSTSEC-2023-0071", reason = "rsa, via surrealdb-core's jsonwebtoken; Muster does no RSA operations" },
-    { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5, via surrealdb-core's jsonwebtoken; held back by elliptic-curve 0.13" },
     # Unmaintained crates inside SurrealDB (bincode in its memory engine, chrono in its types,
-    # humantime in its object store and RPC). Muster's own code uses none of them.
+    # humantime in its object store and RPC), with no maintained release to move to. Muster's own
+    # code uses none of them.
     { id = "RUSTSEC-2025-0141", reason = "bincode, via surrealmx in surrealdb's memory engine" },
-    { id = "RUSTSEC-2026-0543", reason = "chrono, via surrealdb-core" },
-    { id = "RUSTSEC-2026-0542", reason = "humantime, via surrealdb-core; Muster parses durations with jiff instead" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono, via surrealdb-types and surrealdb-core" },
+    { id = "RUSTSEC-2026-0542", reason = "humantime, via surrealdb-rpc and surrealdb-core; Muster parses durations with jiff instead" },
 ]
 
 [licenses]
