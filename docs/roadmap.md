@@ -44,21 +44,28 @@ Before any code beyond the declared contracts. Four read-only `deep` auditors ru
 
 ## Phase 0: spikes
 
-Nine independent checks ([open question 7](risks.md)), one small worker each, all at once. Each writes its finding to `docs/spikes/<id>.md` with the commands run and their output; none touches the live system. Gate A's audit already answered several of them from SurrealDB 4.0.1's source and language tests; the spikes confirm those answers by running the binary.
+**Done (2026-11-24).** Nine independent checks ([open question 7](risks.md)), one small worker each, all at once. Each wrote its finding to `docs/spikes/<id>.md` with the commands run and their output, touched no live system, and was audited before it merged (the audit comments on pull requests #10 to #18). Where an audit and its spike disagreed, the audit's finding was applied.
 
-| Id | Check | Where | Role |
+| Id | Check | Verdict | Finding |
 | --- | --- | --- | --- |
-| P0.1 | Array record ids `task:['uwb', 17]` and range scans | SurrealDB 4.0.1 in a scratch dir | quick |
-| P0.2 | Two `FULLTEXT` indexes, on `title` and on `body`, searched with `title @1@ $q OR body @2@ $q`, and one on notes | scratch SurrealDB | quick |
-| P0.3 | `surreal export --users false` as a database viewer, and a restore that defines the users again as root; also whether an export that includes the users imports at all | scratch SurrealDB | quick |
-| P0.4 | `CHANGEFEED`, `SHOW CHANGES ... SINCE ... LIMIT` from a saved versionstamp + 1, across a restart and under concurrent writers: no gaps, and cursor order is commit order | scratch SurrealDB | build |
-| P0.5 | One-record commit conflicts under 20 concurrent writers, through the Rust SDK's client-side transactions | scratch SurrealDB, the PC | deep |
-| P0.6 | Load the whole schema sketch (typed sub-fields, `u8`, `u32`, `set<>`, the indexes), run `BEGIN READ ONLY`, and a named `ALTER FIELD ... MIGRATE` twice and on an indexed field | scratch SurrealDB | quick |
-| P0.7 | `LoadCredential=` in a systemd user unit | the PC, a test unit | build |
-| P0.8 | Tailscale WhoIs from a non-root process | the PC | quick |
-| P0.9 | Binding the tailnet address with `IP_FREEBIND` before Tailscale is up | the PC, a test program | build |
+| P0.1 | Array record ids `task:['uwb', 17]` and range scans | partly: ids and ranges hold, but a range has no order | [p0-1](spikes/p0-1.md) |
+| P0.2 | Two `FULLTEXT` indexes, on `title` and on `body`, searched with `title @1@ $q OR body @2@ $q`, and one on notes | partly: search holds; the sketch's `note` was created schemaless | [p0-2](spikes/p0-2.md) |
+| P0.3 | `surreal export --users false` as a database viewer, and a restore that defines the users again as root; also whether an export that includes the users imports at all | confirmed, with gaps: the `http://` endpoint, the import's role, all three users | [p0-3](spikes/p0-3.md) |
+| P0.4 | `CHANGEFEED`, `SHOW CHANGES ... SINCE ... LIMIT` from a saved versionstamp + 1, across a restart and under concurrent writers | partly: the cursor holds, but a lower versionstamp can become visible after a higher one | [p0-4](spikes/p0-4.md) |
+| P0.5 | One-record commit conflicts under 20 concurrent writers, through the Rust SDK's client-side transactions | confirmed: one winner in 400 of 400; three SDK rules for `muster-store` | [p0-5](spikes/p0-5.md) |
+| P0.6 | Load the whole schema sketch, run `BEGIN READ ONLY`, and a named `ALTER FIELD ... MIGRATE` twice and on an indexed field | partly: the sketch loads, but not twice, and `event` refused every field | [p0-6](spikes/p0-6.md) |
+| P0.7 | `LoadCredential=` in a systemd user unit | partly: it works; `ProtectHome=yes` breaks it | [p0-7](spikes/p0-7.md) |
+| P0.8 | Tailscale WhoIs from a non-root process | confirmed; nodes are named by `ComputedName` and the owner's user ID | [p0-8](spikes/p0-8.md) |
+| P0.9 | Binding the tailnet address with `IP_FREEBIND` before Tailscale is up | confirmed; the Mac's fallback retries only on `EADDRNOTAVAIL` | [p0-9](spikes/p0-9.md) |
 
 **Gate 0 passes** when each spike's finding is recorded and any design change it forces is applied to the docs (and re-audited if it touches a contract).
+
+**Gate 0's status.** Every finding is recorded, and the design changes, with the user's four decisions (the change feed's overlap and clock guard, lingering, Tailscale key expiry, `StateDirectory=musterd`), are applied in one pull request, "docs: apply the Phase 0 findings (Gate 0)". It also completed the schema sketch and loaded it into 4.0.1 ([check](spikes/gate-0-schema.md)). It changes three contracts, so it is re-audited before Phase 1 starts: `muster_core::Versionstamp` and `check_clock`, with `Store::changes_since` returning `ChangeSet`s; `muster_core::SearchText` and `SearchField`, with `Store::search` returning `SearchHit`s; and `GET /v1/search` answering `SearchResults`. Gate 0 passes when that audit has no must-fix finding left.
+
+**Tests the spikes hand to Phase 1.** Each spike's program is the shape of a test to port, not code to keep:
+
+- **P0.4's load test** (`spikes/p0-4/p04.py load`: writers that log every attempt, a follower, a watchdog for late stamps, and the audit of lost and repeated changes) goes to S6 (`changes_since`) and R4 (the notifier), against the real store with the overlap, expecting 0 skips. R4's port also restarts SurrealDB with the clock behind the newest stamp, expecting `musterd` to refuse writes until the clock passes it, and measures stamp-to-visible time on the PC's own disk, where SurrealKV syncs every commit (the spike ran on tmpfs).
+- **P0.5's race and write-skew tests** go to T2's concurrency suite (`crates/muster-store/tests/concurrency.rs`): the 20-way claim race with the barrier before `begin` and with the barrier after every racer's read, the racing links with `counter:graph`, and the claim against `link a blocks b` and against `reopen a`, each beside a control without its bump, so a test that can't see the skew fails loudly ([Testing](testing.md#the-concurrency-tests-in-detail)).
 
 ## Phase 1: server and CLI core
 
@@ -66,17 +73,17 @@ Four lanes, after one workspace task. Their tasks and what each depends on:
 
 | Id | Lane | Task | Depends on | Owns | Role |
 | --- | --- | --- | --- | --- | --- |
-| W0 | workspace | Every Phase 1 dependency in the workspace and crate manifests; `muster-testkit` depends on `muster-store`. `muster-testkit/src/lib.rs` declares T0's, T1's and T2's modules up front (`mem`, `surreal`, `proxy`, `history`), each an empty file, so those tasks never edit it | Gate 0 | root `Cargo.toml`, `Cargo.lock`, `crates/*/Cargo.toml`, `crates/muster-testkit/src/lib.rs` | quick |
+| W0 | workspace | Every Phase 1 dependency in the workspace and crate manifests, `socket2` with its `all` feature for D1's bind included; `muster-testkit` depends on `muster-store`. `muster-testkit/src/lib.rs` declares T0's, T1's and T2's modules up front (`mem`, `surreal`, `proxy`, `history`), each an empty file, so those tasks never edit it | Gate 0 | root `Cargo.toml`, `Cargo.lock`, `crates/*/Cargo.toml`, `crates/muster-testkit/src/lib.rs` | quick |
 | T0 | tests | In-memory `Store` (`MemStore`) that follows the core's rules, idempotent replay included, for the server and CLI lanes | W0 | `crates/muster-testkit/src/mem.rs` | build |
-| S1 | store | Schema `0001_init.surql`, the migration runner (`musterd admin migrate`, store side), the `request` table, and a full `impl Store` in `surreal.rs` whose methods call per-module functions that start as stubs | W0 | `schema/`, `crates/muster-store/src/{lib,surreal,schema,migrate,request}.rs` | deep |
+| S1 | store | Schema `0001_init.surql` from the [data model's sketch](data-model.md), the migration runner (`musterd admin migrate`, store side, with [versioning's rules](versioning.md#schema-migrations)), the `request` table, the connection (token sessions, the clock guard's read on each new connection: [Concurrency](concurrency.md#how-muster-store-talks-to-surrealdb)), and a full `impl Store` in `surreal.rs` whose methods call per-module functions that start as stubs | W0 | `schema/`, `crates/muster-store/src/{lib,surreal,schema,migrate,request}.rs` | deep |
 | S2 | store | Reads: `ready`, `task`, `tasks`, `links`, `notes`, `events`, `status` | S1 | `crates/muster-store/src/read.rs` | build |
 | S3 | store | Creates, edits, links: numbering, cycle check, `counter:graph`, both ends' `rev` | S1 | `crates/muster-store/src/write.rs` | deep |
 | S4 | store | Claims: claim, renew, release, expiry; `claim_epoch`, `last_claim` and how it ended | S3 | `crates/muster-store/src/claim.rs` | deep |
 | S5 | store | Close, block (with `--force`), unblock, reopen, defer, notes; dependant `rev` bumps | S4 | `crates/muster-store/src/lifecycle.rs` | deep |
-| S6 | store | `search`, `changes_since`, `deferrals_ended`, projects, subscriptions, agents | S2 | `crates/muster-store/src/{feed,meta}.rs` | build |
-| D1 | server | `musterd` skeleton, as a library with a thin binary: config, auth (token file, Tailscale peer), headers, problem mapping, the bind (`IP_FREEBIND`), `/healthz`, `/readyz`. Declares the `routes`, `reaper`, `cleanup` and `admin` modules (and the `admin` subcommand's dispatch), and Phase 2's `doctor` and `metrics`, as stubs, so D2, D5 and O2 never edit `lib.rs` or `main.rs`, and D3 edits only their startup wiring ([one owner per crate root](#how-parallel-work-is-organised)) | W0 | `crates/musterd/src/{lib,main,config,auth,error}.rs` | build |
+| S6 | store | `search` (ranked hits, [CLI and API](cli-and-api.md#search)), `changes_since` by versionstamp, with P0.4's load test, `deferrals_ended`, projects, subscriptions, agents | S2 | `crates/muster-store/src/{feed,meta}.rs` | build |
+| D1 | server | `musterd` skeleton, as a library with a thin binary: config, auth (token file, Tailscale peer by `ComputedName` and owner: [Security](security.md#who-can-reach-what)), headers, problem mapping, the bind (`IP_FREEBIND` through `socket2`, the address check, the Mac's retry: [Topology](topology.md#addresses-and-ports)), `/healthz`, `/readyz`. Declares the `routes`, `reaper`, `cleanup` and `admin` modules (and the `admin` subcommand's dispatch), and Phase 2's `doctor` and `metrics`, as stubs, so D2, D5 and O2 never edit `lib.rs` or `main.rs`, and D3 edits only their startup wiring ([one owner per crate root](#how-parallel-work-is-organised)) | W0 | `crates/musterd/src/{lib,main,config,auth,error}.rs` | build |
 | D2 | server | `/v1` routes over the `Store` trait, following `muster_api::OPERATIONS`, idempotency keys and replay, against T0 | D1, T0 | `crates/musterd/src/routes/` | build |
-| D3 | server | The reaper (its decision is `muster_core::decide_expiry`), `request` row cleanup after 24 hours, agent retirement after 30 days, and `musterd` on the real store: D1's startup wiring in `lib.rs` and `main.rs`, and nothing else in those files, with no other task editing them meanwhile | D2, S4, S5, S6 | `crates/musterd/src/{reaper,cleanup}.rs`; the startup wiring in `crates/musterd/src/{lib,main}.rs` | build |
+| D3 | server | The reaper (its decision is `muster_core::decide_expiry`), `request` row cleanup after 24 hours, agent retirement after 30 days, the clock guard (writes refused while the clock is behind the change feed: [ADR 0004](decisions/0004-notifications-from-the-change-feed.md)), and `musterd` on the real store: D1's startup wiring in `lib.rs` and `main.rs`, and nothing else in those files, with no other task editing them meanwhile | D2, S4, S5, S6 | `crates/musterd/src/{reaper,cleanup}.rs`; the startup wiring in `crates/musterd/src/{lib,main}.rs` | build |
 | D4 | server | `cargo xtask openapi`, the committed `openapi.yaml`, and CI's drift, `openapi: 3.2.0` and oasdiff checks | D2 | `xtask/`, `openapi.yaml`, CI | build |
 | D5 | server | `musterd admin`: the admin socket, `migrate` (the `musterd` side: the subcommand, its connection as `muster_admin` and its output; the runner is S1's), `expire-all` (its decision a contract change in `muster-core`: it ends live leases too, which `decide_expiry` never does), `verify`, `restore-test`, `define-users`, machine-token storage and `token rotate` | D1, S1 | `crates/musterd/src/admin/` | build |
 | C1 | CLI | Config, agent name, HTTP client, retries with idempotency keys, exit codes; `main.rs`'s dispatch to `commands`, whose `mod.rs` declares one stub module per command, Phase 2's `export` and `doctor` included | W0 | `crates/muster/src/{main,config,client}.rs`, `crates/muster/src/commands/mod.rs` | build |
@@ -99,8 +106,8 @@ Three lanes:
 | B1 | backup | Hourly export as `muster_backup`, `restore-test`, encryption, manifests, retention; `muster export`, `GET /v1/export` and the store's export (a contract change), for the daily JSONL copy | Gate 1 | `deploy/backup/`, `deploy/systemd/muster-backup.*`, `crates/muster-store/src/export.rs`, `crates/musterd/src/routes/export.rs`, `crates/muster/src/commands/export.rs` | build |
 | B2 | backup | The P7 copy job (launchd) with its receipts, the weekly decrypt drill, the restore runbook | B1 | `deploy/launchd/com.alancruz.muster-backup.plist`, `deploy/backup/p7*`, `docs/runbook.md` | build |
 | B3 | backup | Event archive and retention job, with the store's archive operation (a contract change) | B1 | `deploy/backup/archive*`, `crates/muster-store/src/archive.rs` | quick |
-| O1 | ops | systemd units, `cargo xtask deploy`, setup with `musterd admin define-users`, the fallback launchd units | Gate 1 | `deploy/systemd/muster-surreal.service`, `deploy/systemd/musterd.service`, `deploy/launchd/com.alancruz.musterd.plist`, `xtask/src/deploy.rs` | build |
-| O2 | ops | `muster doctor` and `GET /v1/doctor`, `/metrics` | Gate 1 | `crates/musterd/src/{doctor,metrics}.rs`, `crates/muster/src/commands/doctor.rs` | build |
+| O1 | ops | systemd units (`muster-surreal` after time sync, with a stop timeout; `musterd` hardened as [Operations](operations.md#services-on-the-pc) says, `StateDirectory=musterd`), the install steps (lingering included), `cargo xtask deploy`, setup with `musterd admin define-users`, the fallback launchd units | Gate 1 | `deploy/systemd/muster-surreal.service`, `deploy/systemd/musterd.service`, `deploy/launchd/com.alancruz.musterd.plist`, `xtask/src/deploy.rs` | build |
+| O2 | ops | `muster doctor` and `GET /v1/doctor` (the Gate 0 checks included: lingering, `243/CREDENTIALS`, the clock against the feed, Tailscale key expiry), `/metrics` | Gate 1 | `crates/musterd/src/{doctor,metrics}.rs`, `crates/muster/src/commands/doctor.rs` | build |
 | X1 | safety | The fault-injection suite ([Testing](testing.md#fault-injection)) | Gate 1 | `crates/musterd/tests/faults.rs` | deep |
 
 **Gate 2 passes** when the fault-injection suite passes and the first restore onto the Mac has been done by hand.
@@ -114,7 +121,7 @@ Three lanes:
 | R1 | `spawn --task` and `--next`; `MUSTER_AGENT`, and `MUSTER_TASK` with `MUSTER_TOKEN`, since the CLI sends the token only for that task ([CLI and API](cli-and-api.md#commands)); the brief built from the task (its template a contract change in `muster-core`) | Gate 2 | `rex-agent` | build |
 | R2 | Renewal from hooks and timers; release on close and on worker death; revive | R1 | `rex-agent` | build |
 | R3 | The Codex watcher: `DONE` and `BLOCKED` markers, lease renewal | R2 | `rex-agent` | build |
-| R4 | The notifier (change feed, cursor, batching as a `muster-core` rule, the "became ready" scan), subscriptions and `muster watch`, `GET /v1/stream` | Gate 2 | `crates/musterd/src/{notifier,stream}.rs`, `crates/muster/src/commands/watch.rs` | deep |
+| R4 | The notifier (change feed with the overlap and the set of delivered stamps, cursor, batching as a `muster-core` rule, the "became ready" scan), subscriptions and `muster watch`, `GET /v1/stream`; P0.4's load test with a restart on a clock that is behind, and the stamp-to-visible measurement on the PC's disk | Gate 2 | `crates/musterd/src/{notifier,stream}.rs`, `crates/muster/src/commands/watch.rs` | deep |
 | R5 | A task column in `rex-agent status` and `peers`, dropping repeated notices by event id; the skill updated on both machines | R3, R4 | `rex-agent`, the skill | quick |
 
 **Gate 3 passes** when one real project has run end to end with three workers across both machines.
