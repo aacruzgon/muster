@@ -566,8 +566,8 @@ mod tests {
     use core::cell::RefCell;
     use core::fmt::Write as _;
     use std::collections::BTreeMap;
-    use std::io::{BufRead, BufReader, Write as _};
-    use std::net::{TcpListener, TcpStream};
+    use std::io::{BufRead, BufReader, ErrorKind, Write as _};
+    use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
@@ -621,7 +621,11 @@ mod tests {
 
     impl TestServer {
         fn start(script: Vec<Act>) -> Self {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            Self::on(TcpListener::bind("127.0.0.1:0").unwrap(), script)
+        }
+
+        /// As [`TestServer::start`], on a listener the caller has bound.
+        fn on(listener: TcpListener, script: Vec<Act>) -> Self {
             let addr = listener.local_addr().unwrap();
             let url = format!("http://{addr}").parse().unwrap();
             let seen = Arc::new(Mutex::new(Vec::new()));
@@ -997,24 +1001,143 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_refused_connection_is_retried_until_the_deadline_then_exit_6() {
-        let url: ServerUrl = {
-            let l = TcpListener::bind("127.0.0.1:0").unwrap();
-            format!("http://{}", l.local_addr().unwrap())
-                .parse()
-                .unwrap()
-        };
-        let c = Client::with_policy(
-            url,
+    /// A loopback port that refuses connections, and is held for as long as this lives,
+    /// so that no other test's listener is given it. A port that was bound and then freed
+    /// isn't refused for sure: under load another listener takes it, and answers.
+    struct RefusingPort {
+        addr: SocketAddr,
+        _held: Held,
+    }
+
+    /// A socket that is bound to the port and never listens.
+    #[cfg(not(target_os = "macos"))]
+    type Held = tokio::net::TcpSocket;
+
+    /// Both ends of a connection, one of which has the port, and doesn't listen on it. A
+    /// socket that is only bound won't do on macOS, which drops a connection to one
+    /// instead of refusing it.
+    #[cfg(target_os = "macos")]
+    type Held = (TcpStream, TcpStream);
+
+    impl RefusingPort {
+        #[cfg(not(target_os = "macos"))]
+        fn hold() -> Self {
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+            Self {
+                addr: socket.local_addr().unwrap(),
+                _held: socket,
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        fn hold() -> Self {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let near = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (far, _) = listener.accept().unwrap();
+            Self {
+                addr: near.local_addr().unwrap(),
+                _held: (near, far),
+            }
+        }
+    }
+
+    /// A listener on exactly `addr`: another test's, had it been given that port.
+    #[cfg(not(target_os = "macos"))]
+    fn listen_on(addr: SocketAddr) -> std::io::Result<TcpListener> {
+        TcpListener::bind(addr)
+    }
+
+    /// A listener on exactly `addr`: another test's, had it been given that port. Without
+    /// `SO_REUSEADDR`: on macOS a socket that sets it and names the port can listen beside
+    /// the connection that holds it. No test here names a port; each asks for port 0,
+    /// which never gives out a held one.
+    #[cfg(target_os = "macos")]
+    fn listen_on(addr: SocketAddr) -> std::io::Result<TcpListener> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()?;
+        let _entered = runtime.enter();
+        let socket = tokio::net::TcpSocket::new_v4()?;
+        socket.bind(addr)?;
+        let listener = socket.listen(16)?.into_std()?;
+        listener.set_nonblocking(false)?;
+        Ok(listener)
+    }
+
+    /// A client of whatever is at `addr`, with the tests' policy.
+    fn client_at(addr: SocketAddr, policy: Policy) -> Client {
+        Client::with_policy(
+            format!("http://{addr}").parse().unwrap(),
             MachineToken::from_text_for_test(TOKEN),
             "mac:human".parse().unwrap(),
             None,
-            fast(),
-        );
+            policy,
+        )
+    }
+
+    /// Whether `e` is exit 6 with a refused connection as its cause.
+    fn is_refusal(e: &ClientError) -> bool {
+        matches!(
+            e,
+            ClientError::Unreachable {
+                source: ureq::Error::Io(io),
+                ..
+            } if io.kind() == ErrorKind::ConnectionRefused
+        )
+    }
+
+    /// A listener comes for `addr` before the client calls it, and would answer 401 as a
+    /// `musterd` does to a token it doesn't know. What the listener got, and how the call
+    /// ended.
+    fn call_after_a_listener_came(addr: SocketAddr) -> (std::io::Result<()>, ClientError) {
+        let problem = Problem::new(ExitCode::Unauthorized, "unknown token").unwrap();
+        let unauthorized = Act::Answer {
+            status: problem.status(),
+            headers: vec![("Content-Type", "application/problem+json".into())],
+            body: serde_json::to_string(&problem).unwrap(),
+        };
+        let came =
+            listen_on(addr).map(|listener| drop(TestServer::on(listener, vec![unauthorized])));
+        let e = client_at(addr, fast())
+            .read::<serde_json::Value>("/status", &[])
+            .unwrap_err();
+        (came, e)
+    }
+
+    #[test]
+    fn a_listener_that_comes_at_once_gets_a_freed_port_and_never_a_held_one() {
+        // The control, so the test can see the race: a port bound and freed. The listener
+        // gets it, and the call ends in its answer, not in exit 6. Another test may get
+        // in between the two, so a few ports are tried.
+        let (came, e) = (0..8)
+            .map(|_| {
+                let freed = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                    .unwrap()
+                    .local_addr()
+                    .unwrap();
+                call_after_a_listener_came(freed)
+            })
+            .find(|(came, _)| came.is_ok())
+            .expect("a freed port can be bound again");
+        came.unwrap();
+        assert_eq!(e.exit_code(), ExitCode::Unauthorized, "{e}");
+        // A held port: the listener is turned away, and the connection is still refused.
+        let held = RefusingPort::hold();
+        let (came, e) = call_after_a_listener_came(held.addr);
+        assert_eq!(e.exit_code(), ExitCode::Unreachable, "{e}");
+        assert!(is_refusal(&e), "{e:?}");
+        assert_eq!(came.map_err(|e| e.kind()), Err(ErrorKind::AddrInUse));
+    }
+
+    #[test]
+    fn a_refused_connection_is_retried_until_the_deadline_then_exit_6() {
+        let port = RefusingPort::hold();
+        let c = client_at(port.addr, fast());
         let start = Instant::now();
         let e = c.read::<serde_json::Value>("/status", &[]).unwrap_err();
         assert_eq!(e.exit_code(), ExitCode::Unreachable, "{e}");
+        assert!(is_refusal(&e), "{e:?}");
         let took = start.elapsed();
         assert!(
             took >= Duration::from_millis(800) && took < Duration::from_millis(1500),
@@ -1070,12 +1193,7 @@ mod tests {
 
     #[test]
     fn a_refused_connection_ends_in_connection_refused_whatever_the_last_attempt_had_left() {
-        let url: ServerUrl = {
-            let l = TcpListener::bind("127.0.0.1:0").unwrap();
-            format!("http://{}", l.local_addr().unwrap())
-                .parse()
-                .unwrap()
-        };
+        let port = RefusingPort::hold();
         // An attempt may take longer than the deadline leaves, so the last one is cut
         // short, as it is in a real run; every run still ends in the refusal.
         let policy = Policy {
@@ -1084,18 +1202,10 @@ mod tests {
             backoff: Duration::from_millis(4),
         };
         for run in 0..30 {
-            let c = Client::with_policy(
-                url.clone(),
-                MachineToken::from_text_for_test(TOKEN),
-                "mac:human".parse().unwrap(),
-                None,
-                policy,
-            );
+            let c = client_at(port.addr, policy);
             let e = c.read::<serde_json::Value>("/status", &[]).unwrap_err();
-            let ClientError::Unreachable { source, .. } = &e else {
-                panic!("run {run}: {e}");
-            };
-            assert!(!matches!(source, ureq::Error::Timeout(_)), "run {run}: {e}");
+            // The refusal, and so never the deadline's own timeout.
+            assert!(is_refusal(&e), "run {run}: {e:?}");
             assert!(e.to_string().contains("no answer from"), "{e}");
         }
     }
