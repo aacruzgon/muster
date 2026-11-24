@@ -755,10 +755,16 @@ struct Session {
 pub struct ClockReading {
     /// `musterd`'s clock when it read.
     pub at: Timestamp,
-    /// The newest change-feed stamp at or after `at`, in `task` or `event`, if any: present
-    /// exactly when the clock is behind the feed, and the stamp the clock must pass, so
-    /// [`ClockCheck::Behind`]'s lag is the whole wait (ADR 0004).
+    /// A change-feed stamp at or after `at`, in `task` or `event`, if any: present exactly
+    /// when the clock is behind the feed. It is the newest such stamp, so
+    /// [`ClockCheck::Behind`]'s lag is the whole wait (ADR 0004), unless
+    /// [`ClockReading::lag_is_lower_bound`].
     pub stamp: Option<Versionstamp>,
+    /// Whether the read stopped paging (at 32 pages of 1,000 change sets for each table) before the end of the feed, so
+    /// `stamp` is the newest it reached, not the newest there is, and the lag is at least
+    /// what [`ClockCheck::Behind`] says. The verdict is exact either way: one stamp at or
+    /// after the clock is enough to be behind.
+    pub lag_is_lower_bound: bool,
     /// The verdict ([`muster_core::check_clock`]).
     pub check: ClockCheck,
     /// The session it was read on, counting from 1.
@@ -789,25 +795,67 @@ struct StampRow {
 /// The most change sets one page of the clock guard's read asks for: `SHOW CHANGES`' cap.
 const STAMP_PAGE: NonZeroU32 = NonZeroU32::new(1000).expect("not zero");
 
+/// The most pages the clock guard reads of one table's feed. A page costs about 11 ms over a
+/// WebSocket, and the whole read must fit the transaction's 2 s bound, which about 170,000
+/// change sets past the clock would exceed and fail `open` as unavailable instead of
+/// reporting [`ClockCheck::Behind`]. With this cap the read costs under 0.8 s for both
+/// tables, and a longer lag is reported as a lower bound ([`ClockReading::lag_is_lower_bound`]).
+const MAX_STAMP_PAGES: u32 = 32;
+
+/// How the clock guard pages through a table's feed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Paging {
+    /// The most change sets one page asks for.
+    page: NonZeroU32,
+    /// The most pages it reads of one table.
+    max_pages: u32,
+}
+
+/// The clock guard's paging.
+const CLOCK_PAGING: Paging = Paging {
+    page: STAMP_PAGE,
+    max_pages: MAX_STAMP_PAGES,
+};
+
+/// What the clock guard's read of the feed found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct NewestStamp {
+    /// The newest stamp at or after the clock that the read reached, if any.
+    stamp: Option<Versionstamp>,
+    /// Whether the read reached the end of both feeds; if not, `stamp` is a lower bound.
+    complete: bool,
+    /// The pages it read, of both tables.
+    pages: u32,
+}
+
 /// The newest change-feed stamp at or after `at` in `task` and `event`, read in one read-only
 /// transaction on `conn` before `deadline`: the clock guard's read (ADR 0004, "Startup clock
 /// guard"). Its verdict needs only whether there is one; the lag it reports is to the newest,
-/// so the read pages through every change set from `at` on.
+/// so the read pages through the change sets from `at` on, at most `paging.max_pages` pages of
+/// each table, and says when it stopped short.
 async fn newest_stamp_at_or_after(
     conn: &Connection,
     at: Timestamp,
     deadline: Deadline,
-) -> Result<Option<Versionstamp>, Fail> {
+    paging: Paging,
+) -> Result<NewestStamp, Fail> {
     // An instant before the epoch is behind every stamp: read from the start of the feed.
     let start = Versionstamp::at(at).unwrap_or(Versionstamp::ZERO);
     conn.once(Access::ReadOnly, deadline, |tx| async move {
         let result = async {
             let mut newest: Option<Versionstamp> = None;
+            let mut complete = true;
+            let mut read = 0_u32;
             for table in FeedTable::ALL {
                 let mut since = start;
+                let mut pages = 0_u32;
                 loop {
-                    let mut res = tx.run(Stmt::show_changes(table, since, STAMP_PAGE)).await?;
+                    let mut res = tx
+                        .run(Stmt::show_changes(table, since, paging.page))
+                        .await?;
                     let rows: Vec<StampRow> = res.take(0)?;
+                    pages += 1;
+                    read += 1;
                     // A table's first entry is its own `define_table`, which is a commit too:
                     // a stamp at or after `at` is one either way.
                     let page = rows
@@ -817,16 +865,24 @@ async fn newest_stamp_at_or_after(
                     if let Some(v) = page {
                         newest = Some(newest.map_or(v, |n| n.max(v)));
                     }
-                    let full = u32::try_from(rows.len()).is_ok_and(|n| n >= STAMP_PAGE.get());
+                    let full = u32::try_from(rows.len()).is_ok_and(|n| n >= paging.page.get());
                     match page {
                         Some(v) if full && v.get() < u64::MAX => {
+                            if pages >= paging.max_pages {
+                                complete = false;
+                                break;
+                            }
                             since = Versionstamp::from_raw(v.get() + 1);
                         }
                         _ => break,
                     }
                 }
             }
-            Ok(newest)
+            Ok(NewestStamp {
+                stamp: newest,
+                complete,
+                pages: read,
+            })
         }
         .await;
         (tx, result)
@@ -840,16 +896,31 @@ async fn read_clock(
     generation: u64,
     deadline: Deadline,
 ) -> Result<ClockReading, Fail> {
-    let at = Timestamp::now();
-    let stamp = newest_stamp_at_or_after(conn, at, deadline).await?;
+    read_clock_at(conn, Timestamp::now(), generation, deadline, CLOCK_PAGING).await
+}
+
+/// [`read_clock`] with `musterd`'s clock reading `at`, paging by `paging`.
+async fn read_clock_at(
+    conn: &Connection,
+    at: Timestamp,
+    generation: u64,
+    deadline: Deadline,
+    paging: Paging,
+) -> Result<ClockReading, Fail> {
+    let found = newest_stamp_at_or_after(conn, at, deadline, paging).await?;
     let reading = ClockReading {
         at,
-        stamp,
-        check: check_clock(at, stamp),
+        stamp: found.stamp,
+        lag_is_lower_bound: found.stamp.is_some() && !found.complete,
+        check: check_clock(at, found.stamp),
         generation,
     };
     if let ClockCheck::Behind { by } = reading.check {
-        tracing::warn!(%by, "the clock is behind the change feed; writes must wait");
+        tracing::warn!(
+            %by,
+            lag_is_lower_bound = reading.lag_is_lower_bound,
+            "the clock is behind the change feed; writes must wait"
+        );
     }
     Ok(reading)
 }
@@ -942,7 +1013,16 @@ impl SurrealStore {
     /// sign-in, fails a read or doesn't answer in time ([`TransactionTimedOut`]), or when the
     /// database's recorded schema version isn't [`crate::schema::latest`]: missing, older or
     /// newer, or records that disagree with this binary's migrations. The source is then a
-    /// [`migrate::WrongSchemaVersion`], which `musterd` matches to refuse to start.
+    /// [`migrate::WrongSchemaVersion`].
+    ///
+    /// **A wrong schema version is fatal, every other `Unavailable` is transient.** `musterd`
+    /// retries a failed connection with backoff (docs/operations.md) but must exit 78 and stay
+    /// down on a wrong version (docs/versioning.md), and both come back as `Unavailable`.
+    /// Tell them apart with [`migrate::WrongSchemaVersion::of`] on the error, which is `Some`
+    /// only for the wrong version, or call [`migrate::check_version`] on a [`Connection`]
+    /// first (`Err` is transient, `Ok(Err(_))` is wrong) and build the store with
+    /// [`SurrealStore::from_connection`]. `open` keeps its signature, so the `Store` trait and
+    /// its other callers stay as they are.
     pub async fn open(options: ConnectOptions) -> StoreResult<Self> {
         let deadline = Deadline::starting_now(options.transaction_timeout);
         let conn = timeout_at(deadline.at, Connection::open(&options))
@@ -1956,9 +2036,11 @@ pub(crate) mod tests {
                 &raw(&store),
                 before,
                 Deadline::starting_now(TRANSACTION_TIMEOUT),
+                CLOCK_PAGING,
             )
             .await
             .unwrap()
+            .stamp
             .expect("the event's commit is at or after `before`");
             assert!(stamp >= Versionstamp::at(before).unwrap());
             let lag = i128::from(stamp.unix_millis()) - i128::from(before.as_millisecond());
@@ -1997,10 +2079,12 @@ pub(crate) mod tests {
                 newest_stamp_at_or_after(
                     &raw(&store),
                     before,
-                    Deadline::starting_now(TRANSACTION_TIMEOUT)
+                    Deadline::starting_now(TRANSACTION_TIMEOUT),
+                    CLOCK_PAGING,
                 )
                 .await
                 .unwrap()
+                .stamp
                 .is_some()
             );
         });
@@ -2118,11 +2202,16 @@ pub(crate) mod tests {
             let rows: Vec<StampRow> = res.take(0).unwrap();
             let all = rows.len();
             assert_eq!(all, 1000, "more change sets than one page holds");
-            let stamp =
-                newest_stamp_at_or_after(&raw, before, Deadline::starting_now(TRANSACTION_TIMEOUT))
-                    .await
-                    .unwrap()
-                    .unwrap();
+            let found = newest_stamp_at_or_after(
+                &raw,
+                before,
+                Deadline::starting_now(TRANSACTION_TIMEOUT),
+                CLOCK_PAGING,
+            )
+            .await
+            .unwrap();
+            assert!(found.complete);
+            let stamp = found.stamp.unwrap();
             // The newest is the last create's, past the first page and 50 ms after the rest.
             let first_page_newest = rows
                 .iter()
@@ -2136,6 +2225,121 @@ pub(crate) mod tests {
                 panic!("behind");
             };
             assert!(by.as_millis() >= 50, "{by:?}");
+        });
+    }
+
+    /// A lag too long to page through is still `Behind`, with the lag a stated lower bound:
+    /// the read stops at its page cap, reports `complete` as false, and its stamp is one the
+    /// clock is behind but not the newest (ADR 0004; S1b's audit: at about 170,000 change sets
+    /// the unbounded read ran past the 2 s bound and failed `open` as unavailable instead).
+    #[test]
+    fn a_lag_too_long_to_page_is_reported_as_a_lower_bound() {
+        run(|| async {
+            let store = mem_store().await;
+            let before = Timestamp::now();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            // 2,100 commits: three pages of 1,000 in `event`, and `task` has none.
+            let create = "CREATE event SET actor = 'admin', machine = 'musterd', \
+                          verb = 'expired', at = time::now();";
+            let raw = raw(&store);
+            raw.run_text(&create.repeat(2_099)).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            raw.run_text(create).await.unwrap();
+            let deadline = || Deadline::starting_now(TRANSACTION_TIMEOUT);
+
+            let pages = |max_pages| Paging {
+                page: STAMP_PAGE,
+                max_pages,
+            };
+            let all = newest_stamp_at_or_after(&raw, before, deadline(), pages(3))
+                .await
+                .unwrap();
+            assert!(all.complete, "three pages reach the end");
+            let capped = newest_stamp_at_or_after(&raw, before, deadline(), pages(2))
+                .await
+                .unwrap();
+            assert!(!capped.complete, "two pages stop short");
+            let (all, capped) = (all.stamp.unwrap(), capped.stamp.unwrap());
+            assert!(capped < all, "{capped:?} is short of {all:?}");
+            // Either way the verdict is behind, and the capped lag is the shorter.
+            let behind = |stamp| match check_clock(before, Some(stamp)) {
+                ClockCheck::Behind { by } => by,
+                other => panic!("{other:?}"),
+            };
+            assert!(behind(capped) > jiff::SignedDuration::ZERO);
+            assert!(behind(capped) < behind(all));
+            // An empty feed past the clock is complete, and the production cap is no lower
+            // than the 1,000-per-page the lower bound is stated in.
+            let none = newest_stamp_at_or_after(&raw, Timestamp::MAX, deadline(), pages(1))
+                .await
+                .unwrap();
+            assert_eq!(
+                none,
+                NewestStamp {
+                    stamp: None,
+                    complete: true,
+                    pages: 2
+                }
+            );
+        });
+    }
+
+    /// The guard's own cap: its read stops after [`MAX_STAMP_PAGES`] pages of a table, still
+    /// `Behind` and saying its lag is a lower bound, and one page more reaches the end. Pages
+    /// of one change set stand in for the production 1,000, which would take 32,001 commits.
+    /// The cap keeps the read inside the transaction's bound at S1b's measured 11 ms a page.
+    #[test]
+    fn the_clock_guard_stops_at_its_page_cap() {
+        assert_eq!(CLOCK_PAGING.page, STAMP_PAGE);
+        let per_page = Duration::from_millis(11);
+        assert!(per_page * CLOCK_PAGING.max_pages * 2 < TRANSACTION_TIMEOUT / 2);
+        run(|| async {
+            let store = mem_store().await;
+            let before = Timestamp::now();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            let create = "CREATE event SET actor = 'admin', machine = 'musterd', \
+                          verb = 'expired', at = time::now();";
+            let raw = raw(&store);
+            let past_the_cap = usize::try_from(MAX_STAMP_PAGES + 1).unwrap();
+            raw.run_text(&create.repeat(past_the_cap)).await.unwrap();
+            let deadline = || Deadline::starting_now(TRANSACTION_TIMEOUT);
+            let small = |max_pages| Paging {
+                page: NonZeroU32::MIN,
+                max_pages,
+            };
+
+            let capped = newest_stamp_at_or_after(&raw, before, deadline(), small(MAX_STAMP_PAGES))
+                .await
+                .unwrap();
+            // `task` has no change set after `before`: one page. `event` stops at the cap.
+            assert_eq!(capped.pages, 1 + MAX_STAMP_PAGES, "{capped:?}");
+            assert!(!capped.complete);
+            let more =
+                newest_stamp_at_or_after(&raw, before, deadline(), small(MAX_STAMP_PAGES + 2))
+                    .await
+                    .unwrap();
+            assert!(more.complete, "{more:?}");
+            assert!(more.stamp > capped.stamp);
+
+            let reading = read_clock_at(&raw, before, 7, deadline(), small(MAX_STAMP_PAGES))
+                .await
+                .unwrap();
+            assert!(reading.lag_is_lower_bound, "{reading:?}");
+            assert_eq!(reading.stamp, capped.stamp);
+            assert!(
+                matches!(reading.check, ClockCheck::Behind { .. }),
+                "{reading:?}"
+            );
+            let reading = read_clock_at(&raw, before, 7, deadline(), small(MAX_STAMP_PAGES + 2))
+                .await
+                .unwrap();
+            assert!(!reading.lag_is_lower_bound, "{reading:?}");
+            // With the clock past the feed there's no stamp, so nothing to bound.
+            let ahead = read_clock_at(&raw, Timestamp::now(), 7, deadline(), CLOCK_PAGING)
+                .await
+                .unwrap();
+            assert!(!ahead.lag_is_lower_bound);
+            assert_eq!(ahead.check, ClockCheck::Ahead);
         });
     }
 
@@ -2643,9 +2847,11 @@ pub(crate) mod tests {
                 &raw(&store),
                 before,
                 Deadline::starting_now(TRANSACTION_TIMEOUT),
+                CLOCK_PAGING,
             )
             .await
             .unwrap()
+            .stamp
             .expect("the event's commit");
             assert!(matches!(
                 check_clock(before, Some(stamp)),

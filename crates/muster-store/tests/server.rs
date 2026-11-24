@@ -194,6 +194,70 @@ fn a_wrong_password_is_refused() {
     });
 }
 
+/// D3's split between a wrong schema version, which is fatal (exit 78, stays down), and a
+/// failure that is transient (retried with backoff): `open` reports both as `Unavailable`, and
+/// `WrongSchemaVersion::of` and `check_version` tell them apart.
+#[test]
+fn a_wrong_schema_version_is_told_from_a_transient_failure() {
+    run(|| async {
+        let Some((mut server, admin)) = server().await else {
+            return;
+        };
+        let musterd = server.musterd().unwrap().clone();
+        let wrong_version = |e: &StoreError| WrongSchemaVersion::of(e).is_some();
+
+        // Unmigrated: wrong, from `open`, and from `check_version` on a connection.
+        let e = SurrealStore::open(as_user(&server, &musterd))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                WrongSchemaVersion::of(&e),
+                Some(WrongSchemaVersion::NotMigrated { .. })
+            ),
+            "{e:?}"
+        );
+        let conn = Connection::open(&as_user(&server, &musterd)).await.unwrap();
+        assert!(matches!(
+            migrate::check_version(&conn).await,
+            Ok(Err(WrongSchemaVersion::NotMigrated { .. }))
+        ));
+
+        // Newer: wrong too.
+        let _ = migrate::migrate(&admin).await.unwrap();
+        assert!(matches!(migrate::check_version(&conn).await, Ok(Ok(()))));
+        server
+            .sql("CREATE schema_migration:2 SET name = '0002_future', applied_at = time::now();")
+            .await
+            .unwrap();
+        let e = SurrealStore::open(as_user(&server, &musterd))
+            .await
+            .unwrap_err();
+        assert!(wrong_version(&e), "{e:?}");
+
+        // A wrong password is `Unavailable` too, and not a wrong version.
+        let wrong = Login {
+            username: "musterd".to_owned(),
+            password: "wrong-pass".to_owned(),
+        };
+        let e = SurrealStore::open(as_user(&server, &wrong))
+            .await
+            .unwrap_err();
+        assert!(matches!(e, StoreError::Unavailable(_)), "{e:?}");
+        assert!(!wrong_version(&e), "{e:?}");
+
+        // A server that is gone is transient: `open` is `Unavailable` with no wrong version.
+        // (`check_version` has no bound of its own, so on a connection that has lost its
+        // server it waits for the SDK's reconnect: a caller bounds it, as `open` does.)
+        server.kill().unwrap();
+        let e = SurrealStore::open(as_user(&server, &musterd))
+            .await
+            .unwrap_err();
+        assert!(matches!(e, StoreError::Unavailable(_)), "{e:?}");
+        assert!(!wrong_version(&e), "{e:?}");
+    });
+}
+
 /// A named `ALTER FIELD ... MIGRATE` on a table with rows returns while the server is still
 /// rewriting them. The runner waits for that before the next request (docs/versioning.md,
 /// "the runner waits before it anyway"), so a later request never starts on half-rewritten
@@ -319,6 +383,234 @@ fn a_migration_that_fails_part_way_resumes_on_the_server() {
             .map(|m| m.name)
             .collect();
         assert_eq!(names, ["0001_init", "0002_extra"]);
+    });
+}
+
+/// A migration whose rewrite fails on rows that don't fit, then the rows fixed and `migrate`
+/// run again (docs/versioning.md: "running `migrate` again after the cause is fixed resumes
+/// it"). 4.0.1 keeps listing the failed check after the rows are fixed and the same
+/// `DEFINE FIELD OVERWRITE` is run again, and the runner scans every table, so it used to fail
+/// again, and block every migration after it (S1b's audit). It judges only what a request
+/// changed, so the rerun resumes.
+#[test]
+fn a_rewrite_that_failed_on_rows_resumes_once_they_are_fixed() {
+    use muster_store::migrate::MigrateOptions;
+    use muster_store::schema::Migration;
+
+    const TIGHTEN: Migration = Migration::new(
+        SchemaVersion(2),
+        "0002_tighten",
+        "DEFINE FIELD OVERWRITE n ON tight TYPE int ASSERT $value > 5;\n",
+    );
+    const LATER: Migration = Migration::new(
+        SchemaVersion(3),
+        "0003_later",
+        "DEFINE TABLE IF NOT EXISTS later SCHEMAFULL;\n\
+         DEFINE FIELD IF NOT EXISTS m ON later TYPE int;\n",
+    );
+    run(|| async {
+        let Some((server, admin)) = server().await else {
+            return;
+        };
+        let options = MigrateOptions {
+            settle_timeout: core::time::Duration::from_secs(30),
+            poll_every: core::time::Duration::from_millis(20),
+        };
+        let all = [MIGRATIONS[0], TIGHTEN, LATER];
+        let _ = migrate::migrate_with(&admin, &all[..1], options)
+            .await
+            .unwrap();
+        // One row holds 1, which `> 5` refuses.
+        server
+            .sql(
+                "DEFINE TABLE tight SCHEMAFULL; DEFINE FIELD n ON tight TYPE int; \
+                 CREATE tight:a SET n = 1; CREATE tight:b SET n = 22;",
+            )
+            .await
+            .unwrap();
+
+        // The first run fails on the row, naming the field, and records neither migration.
+        let e = migrate::migrate_with(&admin, &all, options)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                &e,
+                MigrateError::RowsDoNotFit { version: SchemaVersion(2), table, field: Some(f), failures: 1 }
+                    if table == "tight" && f == "n"
+            ),
+            "{e:?}"
+        );
+        assert_eq!(migrate::applied(&admin).await.unwrap().len(), 1);
+
+        // The row fixed. The server still lists the failed check, which is what blocked the
+        // rerun, so the scenario is the real one.
+        server.sql("UPDATE tight:a SET n = 10;").await.unwrap();
+        let info = &server.sql("INFO FOR TABLE tight").await.unwrap()[0];
+        let listed = &info["migrations"]["verification"];
+        assert_eq!(listed[0]["failures"], 1, "{info}");
+
+        // Running `migrate` again resumes: 0002 is recorded, and 0003, which a stale entry
+        // used to block, is applied after it.
+        let report = migrate::migrate_with(&admin, &all, options)
+            .await
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        assert_eq!(report.before, Some(SchemaVersion(1)));
+        assert_eq!(report.applied, [SchemaVersion(2), SchemaVersion(3)]);
+        let defined = &server.sql("INFO FOR TABLE tight").await.unwrap()[0];
+        assert!(
+            defined["fields"]["n"]
+                .as_str()
+                .unwrap()
+                .contains("$value > 5"),
+            "{defined}"
+        );
+        let again = migrate::migrate_with(&admin, &all, options).await.unwrap();
+        assert_eq!(again.applied, []);
+    });
+}
+
+/// A failing check of the rerun test below.
+struct RerunCase {
+    /// What makes the rows that don't fit, as root.
+    setup: &'static str,
+    /// The migration whose check fails on them.
+    migration: muster_store::schema::Migration,
+    /// The field the failure names, or `None` for keys no definition declares.
+    field: Option<&'static str>,
+    /// How many rows don't fit.
+    failures: u64,
+    /// What fixes them, as root.
+    fix: &'static str,
+}
+
+/// The checks 4.0.1 lists as failed, each with rows that don't fit and how to fix them.
+fn rerun_cases() -> [RerunCase; 4] {
+    use muster_store::schema::Migration;
+
+    [
+        // A field's `ASSERT` tightened.
+        RerunCase {
+            setup: "DEFINE TABLE tight SCHEMAFULL; DEFINE FIELD n ON tight TYPE int; \
+                    CREATE tight:a SET n = 1; CREATE tight:b SET n = 22;",
+            migration: Migration::new(
+                SchemaVersion(2),
+                "0002_tighten",
+                "DEFINE FIELD OVERWRITE n ON tight TYPE int ASSERT $value > 5;\n",
+            ),
+            field: Some("n"),
+            failures: 1,
+            fix: "UPDATE tight:a SET n = 10;",
+        },
+        // Values of the wrong type. A narrower type on a `SCHEMAFULL` table with rows needs
+        // `MIGRATE EXISTING ROWS`, whose `FALLBACK` fits every row, but a `SCHEMALESS` table
+        // doesn't enforce its fields' types on rows written before them, and making it
+        // `SCHEMAFULL` verifies every field.
+        RerunCase {
+            setup: "DEFINE TABLE typed SCHEMALESS; CREATE typed:a SET s = 1; \
+                    CREATE typed:b SET s = 2; CREATE typed:c SET s = 'x'; \
+                    DEFINE FIELD s ON typed TYPE string;",
+            migration: Migration::new(
+                SchemaVersion(2),
+                "0002_strings",
+                "DEFINE TABLE OVERWRITE typed SCHEMAFULL;\n",
+            ),
+            field: Some("s"),
+            failures: 2,
+            fix: "UPDATE typed:a SET s = '1'; UPDATE typed:b SET s = '2';",
+        },
+        // An object field that isn't `FLEXIBLE`, with no definitions beneath it, on a table
+        // made `SCHEMAFULL`: such a table admits no key in it, so `{a: 1}` doesn't fit.
+        RerunCase {
+            setup: "DEFINE TABLE shaped SCHEMALESS; CREATE shaped:a SET o = {a: 1}; \
+                    CREATE shaped:b SET o = {}; CREATE shaped:c; \
+                    DEFINE FIELD o ON shaped TYPE option<object>;",
+            migration: Migration::new(
+                SchemaVersion(2),
+                "0002_shaped",
+                "DEFINE TABLE OVERWRITE shaped SCHEMAFULL;\n",
+            ),
+            field: Some("o"),
+            failures: 1,
+            fix: "UPDATE shaped:a SET o = {};",
+        },
+        // A table made `SCHEMAFULL` over a row with a key no definition declares.
+        RerunCase {
+            setup: "DEFINE TABLE loose SCHEMALESS; DEFINE FIELD a ON loose TYPE int; \
+                    CREATE loose:a SET a = 1, extra = 2; CREATE loose:b SET a = 3;",
+            migration: Migration::new(
+                SchemaVersion(2),
+                "0002_strict",
+                "DEFINE TABLE OVERWRITE loose SCHEMAFULL;\n",
+            ),
+            field: None,
+            failures: 1,
+            fix: "UPDATE loose:a UNSET extra;",
+        },
+    ]
+}
+
+/// A migration that failed on rows that don't fit, then run again over the same rows,
+/// unfixed: the rerun fails too and records nothing, for each kind of check 4.0.1 lists.
+/// 4.0.1 keeps the first run's failure listed, and the rerun's `DEFINE ... OVERWRITE` leaves
+/// the definition as it was, so the server checks nothing again; were the runner to skip
+/// that failure as from before, it would record a schema version over rows that break it.
+/// Each case also fixes the rows and checks that the next run resumes.
+#[test]
+fn a_rerun_over_rows_that_still_dont_fit_records_nothing() {
+    use muster_store::migrate::MigrateOptions;
+
+    let cases = rerun_cases();
+    run(|| async {
+        for case in cases {
+            let Some((server, admin)) = server().await else {
+                return;
+            };
+            let options = MigrateOptions {
+                settle_timeout: core::time::Duration::from_secs(30),
+                poll_every: core::time::Duration::from_millis(20),
+            };
+            let all = [MIGRATIONS[0], case.migration];
+            let _ = migrate::migrate_with(&admin, &all[..1], options)
+                .await
+                .unwrap();
+            server.sql(case.setup).await.unwrap();
+            let refused = |e: &MigrateError| {
+                matches!(
+                    e,
+                    MigrateError::RowsDoNotFit { version: SchemaVersion(2), field, failures, .. }
+                        if field.as_deref() == case.field && *failures == case.failures
+                )
+            };
+
+            // The first run fails on the rows, and so does a second over the same rows. Each
+            // leaves the definitions as the migration wrote them: checking again changes none.
+            let mut drift = None;
+            for run in ["first", "rerun"] {
+                let name = case.migration.name();
+                let e = match migrate::migrate_with(&admin, &all, options).await {
+                    Ok(report) => panic!("{name}: {run} recorded it: {report:?}"),
+                    Err(e) => e,
+                };
+                assert!(refused(&e), "{name}: {run}: {e:?}");
+                assert_eq!(
+                    migrate::applied(&admin).await.unwrap().len(),
+                    1,
+                    "{}: {run} recorded the migration over rows that break it",
+                    case.migration.name()
+                );
+                let now = migrate::schema_drift(&admin).await.unwrap();
+                assert_eq!(drift.get_or_insert_with(|| now.clone()), &now, "{run}");
+            }
+
+            // Fixed, the next run resumes and records it, and the definitions are the same.
+            server.sql(case.fix).await.unwrap();
+            let report = migrate::migrate_with(&admin, &all, options)
+                .await
+                .unwrap_or_else(|e| panic!("{}: {e:?}", case.migration.name()));
+            assert_eq!(report.applied, [SchemaVersion(2)]);
+            assert_eq!(Some(migrate::schema_drift(&admin).await.unwrap()), drift);
+        }
     });
 }
 
