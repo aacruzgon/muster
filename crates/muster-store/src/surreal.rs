@@ -2265,40 +2265,55 @@ pub(crate) mod tests {
         });
     }
 
-    /// The deadline bounds the whole call, conflict retries included, not each attempt: with
-    /// every attempt conflicting and the bound shorter than the retries' waits, the call ends at
-    /// the bound, not after four attempts.
+    /// The deadline bounds the whole call, conflict retries included, not each attempt: every
+    /// attempt conflicts and takes 20 ms, well inside the 50 ms bound on its own, but the call
+    /// is cut at 50 ms, in its third attempt. Bounded per attempt, all four would run and the
+    /// call would end `Busy`.
     #[test]
     fn the_deadline_bounds_the_retries_too() {
         run(|| async {
-            let deadline = Duration::from_millis(30);
+            let deadline = Duration::from_millis(50);
             let options = ConnectOptions {
                 transaction_timeout: deadline,
                 retry: RetryPolicy {
                     retries: 3,
-                    base: Duration::from_millis(20),
+                    base: Duration::from_micros(200),
                 },
                 ..mem_options()
             };
             let store = migrated(options).await;
             set_counter(&store, 0).await;
+            let outside = raw(&store);
             let attempts = AtomicU32::new(0);
+            let (outside, attempts) = (&outside, &attempts);
             let started = Instant::now();
-            let e = increment(&store, &attempts, |_| true).await.unwrap_err();
-            assert!(
-                started.elapsed() < Duration::from_millis(200),
-                "{:?}",
-                started.elapsed()
-            );
+            let e = store
+                .write(|tx| async move {
+                    let result = async {
+                        attempts.fetch_add(1, Ordering::SeqCst);
+                        tx.run(Stmt::new("UPDATE counter:c SET n += 1")).await?;
+                        // Another session's commit on the same record: this attempt conflicts.
+                        outside
+                            .run(Stmt::new("UPDATE counter:c SET n += 100"))
+                            .await?;
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        Ok(())
+                    }
+                    .await;
+                    (tx, result)
+                })
+                .await
+                .unwrap_err();
             let StoreError::Unavailable(source) = &e else {
-                panic!("{e:?}");
+                panic!("not cut by the deadline: {e:?}");
             };
             assert!(
                 source.downcast_ref::<TransactionTimedOut>().is_some(),
                 "{source:?}"
             );
             let attempts = attempts.load(Ordering::SeqCst);
-            assert!((1..4).contains(&attempts), "{attempts} attempts");
+            assert!((2..4).contains(&attempts), "{attempts} attempts");
+            assert!(started.elapsed() < deadline * 3, "{:?}", started.elapsed());
         });
     }
 
