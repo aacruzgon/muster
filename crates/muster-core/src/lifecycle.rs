@@ -92,8 +92,8 @@ pub enum RuleViolation {
         /// The task's status.
         from: Status,
     },
-    /// Only the claim holder closes a task as `done`; without a claim the outcome
-    /// must be `wontfix`, `duplicate` or `superseded`.
+    /// Only the claim holder, or `--force` in its place, closes a task as `done`;
+    /// without a claim the outcome must be `wontfix`, `duplicate` or `superseded`.
     #[error("closing as done needs a claim")]
     DoneNeedsClaim,
 }

@@ -296,7 +296,7 @@ struct HolderArgs {
     #[arg(long, env = "MUSTER_TOKEN")]
     token: Option<String>,
     /// Act on a task another agent holds, without its token: its claim ends as
-    /// released, and the holder gets "lease lost" (exit 4). Never closes as `done`.
+    /// released, and the holder gets "lease lost" (exit 4). Closes with any outcome.
     #[arg(long, conflicts_with = "token")]
     force: bool,
 }

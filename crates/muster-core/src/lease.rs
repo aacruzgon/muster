@@ -258,8 +258,9 @@ pub enum Credential {
     /// A claim token: the holder's, or one it held before.
     Token(ClaimToken),
     /// `--force`: an orchestrator or you blocking or closing a task another agent
-    /// holds. The claim ends as released, so it can't be revived, and the holder gets
-    /// "lease lost" on its next call.
+    /// holds, with any outcome, `done` included. The claim ends as released, so it
+    /// can't be revived, and the holder gets "lease lost" on its next call; the event
+    /// names the caller as its actor and the holder in `before`.
     Force,
 }
 
@@ -409,19 +410,12 @@ pub fn decide_holder_action(
                 });
             }
             match task.claim() {
-                Some(c) => {
-                    // `--force` takes the holder's place, not its right to close as done.
-                    if let HolderAction::Close(o) = action
-                        && !o.closes_without_claim()
-                    {
-                        return Err(RuleViolation::DoneNeedsClaim.into());
-                    }
-                    Ok(HolderDecision::Force {
-                        to: claimed(action)?,
-                        holder: c.agent.clone(),
-                        last_claim: LastClaim::of(c, ClaimEnd::Released),
-                    })
-                }
+                // `--force` takes the holder's place, so it may close as done too.
+                Some(c) => Ok(HolderDecision::Force {
+                    to: claimed(action)?,
+                    holder: c.agent.clone(),
+                    last_claim: LastClaim::of(c, ClaimEnd::Released),
+                }),
                 None => unheld(action),
             }
         }
@@ -722,7 +716,7 @@ mod tests {
     }
 
     #[test]
-    fn force_ends_another_agents_claim_as_a_block_or_a_non_done_close() {
+    fn force_ends_another_agents_claim_as_a_block_or_any_close() {
         let live_claim = claim('a', 1, "2026-11-24T02:00:00Z");
         let released = LastClaim::of(&live_claim, ClaimEnd::Released);
         let held = task(TaskState::InProgress(live_claim), 1, None);
@@ -738,17 +732,13 @@ mod tests {
                 last_claim: released.clone()
             })
         );
-        assert_eq!(
-            decide_holder_action(
-                HolderAction::Close(Outcome::Done),
-                &Credential::Force,
-                &held,
-                live,
-                t(NOW)
-            ),
-            Err(HolderRefusal::Rule(RuleViolation::DoneNeedsClaim))
-        );
-        for outcome in [Outcome::Wontfix, Outcome::Duplicate, Outcome::Superseded] {
+        // Every outcome, `done` included: `--force` takes the holder's place.
+        for outcome in [
+            Outcome::Done,
+            Outcome::Wontfix,
+            Outcome::Duplicate,
+            Outcome::Superseded,
+        ] {
             assert_eq!(
                 decide_holder_action(
                     HolderAction::Close(outcome),
