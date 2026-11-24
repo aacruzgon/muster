@@ -1,0 +1,2 @@
+-- Transaction 1: update task 1 and read in the same transaction, then commit.
+BEGIN TRANSACTION; UPDATE task:['uwb', 1] SET title = 'Retire the old service', body = 'Shut the old service down.'; LET $q = 'relay'; SELECT id FROM task WHERE title @1@ $q OR body @2@ $q; LET $q = 'retire'; SELECT id FROM task WHERE title @1@ $q OR body @2@ $q; LET $q = 'deploy'; SELECT id FROM task WHERE title @1@ $q OR body @2@ $q; COMMIT TRANSACTION;
