@@ -1840,3 +1840,382 @@ fn twenty_racers_that_all_read_open_before_anyone_writes_give_one_winner_every_t
         }
     });
 }
+
+// ---------------------------------------------------------------------------------------------
+// Harder races: every answer is one some one-at-a-time order would give
+// ---------------------------------------------------------------------------------------------
+
+/// How many times each of the races below runs.
+const SHAPE_RUNS: u32 = 30;
+
+/// Holds `n` racing writes inside their transactions until all `n` have decided and written,
+/// so every racer's snapshot was taken before anyone committed: the race is certain, not
+/// likely. Each racer holds on its own first `respond` only; its retries pass straight through.
+/// It counts every call.
+#[derive(Clone)]
+struct AllWrote {
+    n: u32,
+    arrived: Arc<(std::sync::Mutex<u32>, std::sync::Condvar)>,
+    calls: Arc<AtomicU32>,
+}
+
+/// One racer's hold on an [`AllWrote`].
+struct Racer {
+    all: AllWrote,
+    first: AtomicBool,
+    calls: AtomicU32,
+}
+
+impl AllWrote {
+    fn new(n: u32) -> Self {
+        Self {
+            n,
+            arrived: Arc::new((std::sync::Mutex::new(0), std::sync::Condvar::new())),
+            calls: Arc::new(AtomicU32::new(0)),
+        }
+    }
+
+    fn racer(&self) -> Arc<Racer> {
+        Arc::new(Racer {
+            all: self.clone(),
+            first: AtomicBool::new(true),
+            calls: AtomicU32::new(0),
+        })
+    }
+
+    fn calls(&self) -> u32 {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+impl Racer {
+    /// Called from `respond`, inside the racer's transaction.
+    fn hold(&self) {
+        self.all.calls.fetch_add(1, Ordering::SeqCst);
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if !self.first.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        tokio::task::block_in_place(|| {
+            let (count, all_here) = &*self.all.arrived;
+            let mut here = count.lock().unwrap();
+            *here += 1;
+            all_here.notify_all();
+            let (here, waited) = all_here
+                .wait_timeout_while(here, Duration::from_secs(5), |h| *h < self.all.n)
+                .unwrap();
+            assert!(
+                !waited.timed_out(),
+                "only {} of {} racers decided and wrote",
+                *here,
+                self.all.n
+            );
+        });
+    }
+
+    fn calls(&self) -> u32 {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+/// A's lease on `t` ran out and nobody reaped it. At one instant A claims `t` again, and B and
+/// C each claim it, a takeover; all three decide and write before any commits. One order or
+/// another: if A commits first, it keeps its claim and token and B and C are refused naming
+/// A; if B (or C) commits first, it takes `t` over at epoch 2 with A's claim as expired, and
+/// the other two are refused naming it. Exactly one holder, and A's renewal after a takeover
+/// is "lease lost".
+#[test]
+fn a_takeover_racing_another_and_the_holders_repeat_leaves_one_holder() {
+    run(|| async {
+        let Some((server, store)) = setup_on(Storage::SurrealKv).await else {
+            return;
+        };
+        let third = "mac:w-third-2";
+        let mut winners: std::collections::BTreeMap<String, u32> =
+            std::collections::BTreeMap::new();
+        for _ in 0..SHAPE_RUNS {
+            let id = create(&store, "shape").await;
+            let a = claim(&store, A, t0(), &id, 1).await;
+            let now = t0() + secs(5);
+            let all = AllWrote::new(3);
+            let mut racers = Vec::new();
+            for who in [A, B, third] {
+                let (s, id, racer) = (store.clone(), id.clone(), all.racer());
+                racers.push(tokio::spawn(async move {
+                    let r = Arc::clone(&racer);
+                    let respond = move |g: &ClaimGranted| {
+                        r.hold();
+                        granted(g)
+                    };
+                    let result = s.claim(&at(who, now), by_id(&id, 60), &respond).await;
+                    (who, result, racer.calls())
+                }));
+            }
+            let mut won = Vec::new();
+            let mut refused = Vec::new();
+            for racer in racers {
+                let (who, result, calls) = racer.await.unwrap();
+                match result {
+                    Ok(w) => won.push((who, fresh(w), calls)),
+                    Err(StoreError::AlreadyClaimed { holder }) => refused.push((who, holder)),
+                    Err(e) => panic!("{who}: {e:?}"),
+                }
+            }
+            // The race happened: all three decided and wrote before anyone committed.
+            assert!(all.calls() >= 3);
+            assert_eq!(won.len(), 1, "one winner");
+            let (winner, g, _) = won.pop().unwrap();
+            assert!(
+                refused.iter().all(|(_, h)| *h == agent(winner)),
+                "{refused:?}"
+            );
+            let task = store.task(&id).await.unwrap();
+            assert_eq!(task.claim().unwrap().agent, agent(winner));
+            assert_eq!(task.claim().unwrap().token, g.token);
+            let verbs: Vec<String> = events(&server, &id)
+                .await
+                .iter()
+                .map(|e| e["verb"].as_str().unwrap().to_owned())
+                .collect();
+            if winner == A {
+                assert_eq!(g.repeat, Repeat::AlreadyYours);
+                assert_eq!(g.token, a.token);
+                assert_eq!(task.claim_epoch(), epoch(1));
+                assert_eq!(task.last_claim(), None);
+                assert_eq!(verbs, ["created", "claimed"]);
+            } else {
+                assert_eq!(
+                    (g.repeat, g.mode),
+                    (Repeat::New, ClaimMode::TakeOverExpired)
+                );
+                assert_eq!(task.claim_epoch(), epoch(2));
+                let last = task.last_claim().unwrap();
+                assert_eq!(
+                    (&last.agent, &last.token, last.epoch, last.ended),
+                    (&agent(A), &a.token, epoch(1), ClaimEnd::Expired)
+                );
+                assert_eq!(verbs, ["created", "claimed", "expired", "claimed"]);
+                // No renewal succeeds after a takeover.
+                let e = renew(&store, A, now, &id, &a.token, 60).await.unwrap_err();
+                assert_eq!(lost(&e), LeaseLost::HeldByAnother);
+            }
+            *winners.entry(winner.to_owned()).or_default() += 1;
+        }
+        eprintln!("winners: {winners:?}");
+    });
+}
+
+/// A's lease on `t` ran out. A's renewal has read the unreaped lease and written its
+/// extension, and holds its transaction, while the reaper's pass ends the claim and commits.
+/// The renewal's commit conflicts, and its retry revives the claim: the order "reaper, then
+/// renewal". A holds `t` at epoch 1 with its own token either way.
+#[test]
+fn a_renewal_racing_the_reaper_revives_what_the_reaper_ended() {
+    run(|| async {
+        let Some((server, store)) = setup().await else {
+            return;
+        };
+        let id = create(&store, "shape").await;
+        let a = claim(&store, A, t0(), &id, 1).await;
+        let now = t0() + secs(2);
+        let pause = Pause::new();
+        let p = pause.clone();
+        let (s, task, token) = (store.clone(), id.clone(), a.token.clone());
+        let renewing = tokio::spawn(async move {
+            let respond = move |r: &muster_store::Renewed| {
+                p.hold();
+                response(r)
+            };
+            s.renew(&at(A, now), &task, &token, lease(60), &respond)
+                .await
+        });
+        pause.reached().await;
+        let reaped = store.expire_leases(now).await.unwrap();
+        assert_eq!(
+            reaped.len(),
+            1,
+            "the reaper ended the claim the renewal had read"
+        );
+        pause.release().await;
+        let r = fresh(renewing.await.unwrap().unwrap());
+        assert_eq!(
+            pause.calls(),
+            2,
+            "the renewal's commit conflicted and it ran again"
+        );
+        assert_eq!(r.mode, RenewMode::Revived);
+        let task = store.task(&id).await.unwrap();
+        let held = task.claim().unwrap();
+        assert_eq!(
+            (&held.agent, &held.token, held.epoch),
+            (&agent(A), &a.token, epoch(1))
+        );
+        assert_eq!(task.last_claim(), None);
+        let verbs: Vec<Value> = events(&server, &id)
+            .await
+            .into_iter()
+            .map(|e| e["verb"].clone())
+            .collect();
+        assert_eq!(
+            verbs,
+            [
+                json!("created"),
+                json!("claimed"),
+                json!("expired"),
+                json!("revived")
+            ]
+        );
+    });
+}
+
+/// A's lease on `t` ran out and nobody reaped it. A releases `t` while B claims it, a
+/// takeover; both decide and write before either commits. Either the release commits first
+/// (B's retry claims an open task, fresh, with A's claim released) or B's takeover does (A's
+/// retry finds B holding `t`: "lease lost"). Exactly one holder, B, at epoch 2.
+#[test]
+fn a_release_racing_a_takeover_answers_as_one_order() {
+    run(|| async {
+        let Some((server, store)) = setup_on(Storage::SurrealKv).await else {
+            return;
+        };
+        let mut orders: std::collections::BTreeMap<&str, u32> = std::collections::BTreeMap::new();
+        for _ in 0..SHAPE_RUNS {
+            let id = create(&store, "shape").await;
+            let a = claim(&store, A, t0(), &id, 1).await;
+            let now = t0() + secs(5);
+            let all = AllWrote::new(2);
+            let (s, task, token, racer) = (store.clone(), id.clone(), a.token.clone(), all.racer());
+            let releasing = tokio::spawn(async move {
+                let r = Arc::clone(&racer);
+                let respond = move |t: &Task| {
+                    r.hold();
+                    response(t)
+                };
+                let result = s.release(&at(A, now), &task, &token, None, &respond).await;
+                (result, racer.calls())
+            });
+            let (s, task, racer) = (store.clone(), id.clone(), all.racer());
+            let claiming = tokio::spawn(async move {
+                let r = Arc::clone(&racer);
+                let respond = move |g: &ClaimGranted| {
+                    r.hold();
+                    granted(g)
+                };
+                let result = s.claim(&at(B, now), by_id(&task, 60), &respond).await;
+                (result, racer.calls())
+            });
+            let (released, release_calls) = releasing.await.unwrap();
+            let (claimed, claim_calls) = claiming.await.unwrap();
+            assert!(all.calls() >= 2, "both decided and wrote");
+            let g = fresh(claimed.unwrap());
+            let task = store.task(&id).await.unwrap();
+            assert_eq!(task.claim().unwrap().agent, agent(B));
+            assert_eq!(task.claim().unwrap().token, g.token);
+            assert_eq!((g.epoch, task.claim_epoch()), (epoch(2), epoch(2)));
+            let last = task.last_claim().unwrap();
+            assert_eq!((&last.agent, &last.token), (&agent(A), &a.token));
+            let verbs: Vec<String> = events(&server, &id)
+                .await
+                .iter()
+                .map(|e| e["verb"].as_str().unwrap().to_owned())
+                .collect();
+            let order = match released {
+                Ok(w) => {
+                    let _ = fresh(w);
+                    // The release committed first; the claim's commit conflicted, and its
+                    // retry claimed the open task.
+                    assert_eq!((release_calls, claim_calls), (1, 2));
+                    assert_eq!((g.mode, last.ended), (ClaimMode::Fresh, ClaimEnd::Released));
+                    assert_eq!(verbs, ["created", "claimed", "released", "claimed"]);
+                    "release first"
+                }
+                Err(e) => {
+                    // The takeover committed first; the release's retry found B holding.
+                    assert_eq!(lost(&e), LeaseLost::HeldByAnother);
+                    assert_eq!((release_calls, claim_calls), (1, 1));
+                    assert_eq!(
+                        (g.mode, last.ended),
+                        (ClaimMode::TakeOverExpired, ClaimEnd::Expired)
+                    );
+                    assert_eq!(verbs, ["created", "claimed", "expired", "claimed"]);
+                    "takeover first"
+                }
+            };
+            *orders.entry(order).or_default() += 1;
+        }
+        eprintln!("orders: {orders:?}");
+    });
+}
+
+/// Two claims of the next ready task over three ready tasks: both read the same candidates,
+/// pick the top one and write it before either commits. The second to commit conflicts, and
+/// its retry moves on to the next: one task each, the third still open, as running them one
+/// after the other would leave it.
+#[test]
+fn two_claims_of_the_next_ready_task_over_three_take_one_each() {
+    run(|| async {
+        let Some((server, store)) = setup_on(Storage::SurrealKv).await else {
+            return;
+        };
+        for _ in 0..SHAPE_RUNS {
+            let ids = [
+                create(&store, "one").await,
+                create(&store, "two").await,
+                create(&store, "three").await,
+            ];
+            let all = AllWrote::new(2);
+            let firsts = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mut racers = Vec::new();
+            for who in [A, B] {
+                let (s, racer, firsts) = (store.clone(), all.racer(), Arc::clone(&firsts));
+                racers.push(tokio::spawn(async move {
+                    let r = Arc::clone(&racer);
+                    let respond = move |g: &ClaimGranted| {
+                        if r.calls() == 0 {
+                            firsts.lock().unwrap().push(g.task.clone());
+                        }
+                        r.hold();
+                        granted(g)
+                    };
+                    let result = s
+                        .claim(&at(who, t0()), next_ready(Some(uwb()), &[]), &respond)
+                        .await;
+                    (who, fresh(result.unwrap()), racer.calls())
+                }));
+            }
+            let mut got = Vec::new();
+            for racer in racers {
+                got.push(racer.await.unwrap());
+            }
+            // The race happened: both picked the top task on the same snapshot and wrote it.
+            assert_eq!(*firsts.lock().unwrap(), [ids[0].clone(), ids[0].clone()]);
+            got.sort_by_key(|(_, _, calls)| *calls);
+            let [(w1, g1, 1), (w2, g2, 2)] = &got[..] else {
+                panic!("one claim committed first and the other ran again: {got:?}");
+            };
+            assert_eq!((&g1.task, &g2.task), (&ids[0], &ids[1]));
+            for (who, g) in [(w1, g1), (w2, g2)] {
+                let task = store.task(&g.task).await.unwrap();
+                assert_eq!(task.claim().unwrap().agent, agent(who));
+                assert_eq!(task.claim_epoch(), epoch(1));
+            }
+            assert_eq!(store.task(&ids[2]).await.unwrap().status(), Status::Open);
+            // Clear this run's claims, so the next run's candidates are its own.
+            let _ = store.expire_all(t0()).await.unwrap();
+            for id in &ids {
+                server_defer(&server, id).await;
+            }
+        }
+    });
+}
+
+/// Takes `id` out of the next runs' candidates: deferred far past every test's clock.
+async fn server_defer(server: &ScratchServer, id: &TaskId) {
+    server
+        .sql(&format!(
+            "UPDATE {} SET defer_until = d'2100-01-01T00:00:00Z', rev += 1;",
+            record(id)
+        ))
+        .await
+        .unwrap();
+}
