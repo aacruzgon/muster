@@ -16,6 +16,18 @@
 //!   table lists an unfinished `verification` (a named `ALTER FIELD ... MIGRATE` still
 //!   rewriting rows, which reads can't show) and every index is `ready`. So the next request
 //!   starts on finished rows, and the migration is recorded only once its last one is done.
+//! - What the database finished but couldn't do is a failure, reported at once and never waited
+//!   on: an index build that ended in `error` (a `UNIQUE` index whose rows repeat a value, which
+//!   then refuses writes that add to it: review N13), and a verification or undeclared-key check
+//!   that finished with rows that don't fit (S1's audit).
+//!
+//! It is also where the schema the binary expects is compared with the database's
+//! ([`schema_drift`]), and the store's startup check of the schema version
+//! ([`check_version`]) reads the records through [`applied`].
+//!
+//! This module is a child of `surreal.rs`, the only code that may run a statement outside a
+//! transaction (`Connection::run` and `run_text` are private to it): its statements are the
+//! migrations' own, and reads of `INFO` and `schema_migration`.
 
 use core::time::Duration;
 use std::collections::BTreeSet;
@@ -24,7 +36,7 @@ use jiff::Timestamp;
 use surrealdb::types::{RecordId, SurrealValue, Value};
 
 use crate::SchemaVersion;
-use crate::schema::{self, Migration};
+use crate::schema::{self, Migration, SchemaDifference, SchemaSnapshot};
 use crate::surreal::{Connection, Param, Stmt, from_datetime, to_datetime};
 
 const ID: Param = Param::new("id");
@@ -88,6 +100,33 @@ pub enum MigrateError {
         version: SchemaVersion,
         /// A table still rewriting rows or building an index.
         table: String,
+    },
+    /// An index build ended in `error` rather than `ready`, such as a `UNIQUE` index over rows
+    /// that repeat a value. While it stays so, a `UNIQUE` index refuses writes that add to it,
+    /// so the migration has failed and must be fixed, not waited on (review N13). The
+    /// database's own message is logged.
+    #[error("migration {version:?}: the build of index {index} on table {table} failed")]
+    IndexBuildFailed {
+        /// The migration.
+        version: SchemaVersion,
+        /// The table.
+        table: String,
+        /// The index.
+        index: String,
+    },
+    /// A check the database ran over a table's rows after a definition changed finished with
+    /// rows that don't fit: a field's verification (`field` is the field), or the check for
+    /// keys no definition declares (`field` is `None`). The migration isn't recorded.
+    #[error("migration {version:?}: {failures} rows of table {table} don't fit its definitions")]
+    RowsDoNotFit {
+        /// The migration.
+        version: SchemaVersion,
+        /// The table.
+        table: String,
+        /// The field whose verification failed, or `None` for undeclared keys.
+        field: Option<String>,
+        /// How many rows didn't fit.
+        failures: u64,
     },
     /// `INFO FOR DB` or `INFO FOR TABLE` named a table or index that isn't a plain
     /// identifier, which no migration of Muster's defines.
@@ -172,28 +211,9 @@ pub async fn migrate_with(
     options: MigrateOptions,
 ) -> Result<MigrationReport, MigrateError> {
     check_list(migrations)?;
-    let binary = migrations.last().map(Migration::version);
     let recorded = applied(conn).await?;
     let before = recorded.last().map(|m| m.version);
-    for (i, m) in recorded.iter().enumerate() {
-        let want = version_at(i)?;
-        if m.version != want {
-            return Err(MigrateError::Gap { missing: want });
-        }
-        let Some(ours) = migrations.get(i) else {
-            return Err(MigrateError::DatabaseNewer {
-                database: before.unwrap_or(m.version),
-                binary: binary.unwrap_or(SchemaVersion(0)),
-            });
-        };
-        if m.name != ours.name() {
-            return Err(MigrateError::NameMismatch {
-                version: m.version,
-                recorded: m.name.clone(),
-                expected: ours.name(),
-            });
-        }
-    }
+    check_records(&recorded, migrations)?;
     let mut report = MigrationReport {
         before,
         applied: Vec::new(),
@@ -259,6 +279,37 @@ fn version_at(i: usize) -> Result<SchemaVersion, MigrateError> {
         .and_then(|i| i.checked_add(1))
         .map(SchemaVersion)
         .ok_or(MigrateError::BadList { index: i })
+}
+
+/// Whether the records are `migrations`' first ones, numbered from 1 with no gap, each under
+/// its own name, and none beyond them.
+fn check_records(
+    recorded: &[AppliedMigration],
+    migrations: &[Migration],
+) -> Result<(), MigrateError> {
+    let newest = recorded.last().map(|m| m.version);
+    for (i, m) in recorded.iter().enumerate() {
+        let want = version_at(i)?;
+        if m.version != want {
+            return Err(MigrateError::Gap { missing: want });
+        }
+        let Some(ours) = migrations.get(i) else {
+            return Err(MigrateError::DatabaseNewer {
+                database: newest.unwrap_or(m.version),
+                binary: migrations
+                    .last()
+                    .map_or(SchemaVersion(0), Migration::version),
+            });
+        };
+        if m.name != ours.name() {
+            return Err(MigrateError::NameMismatch {
+                version: m.version,
+                recorded: m.name.clone(),
+                expected: ours.name(),
+            });
+        }
+    }
+    Ok(())
 }
 
 fn check_list(migrations: &[Migration]) -> Result<(), MigrateError> {
@@ -330,7 +381,7 @@ fn object_keys(info: &Value, field: &str) -> BTreeSet<String> {
 }
 
 /// Waits until no table is still rewriting rows for a named migration and every index is
-/// `ready`, or the wait runs out.
+/// `ready`, or the wait runs out. A build or check that finished badly ends the wait at once.
 async fn settle(
     conn: &Connection,
     version: SchemaVersion,
@@ -338,7 +389,7 @@ async fn settle(
 ) -> Result<(), MigrateError> {
     let deadline = tokio::time::Instant::now() + options.settle_timeout;
     loop {
-        let Some(table) = busy_table(conn).await? else {
+        let Some(table) = busy_table(conn, version).await? else {
             return Ok(());
         };
         if tokio::time::Instant::now() >= deadline {
@@ -362,15 +413,30 @@ fn ident(name: &str) -> Result<&str, MigrateError> {
     }
 }
 
-/// A table still finishing a migration, if any.
-async fn busy_table(conn: &Connection) -> Result<Option<String>, MigrateError> {
+/// A table still finishing a migration, if any; the first failure found, as an error.
+async fn busy_table(
+    conn: &Connection,
+    version: SchemaVersion,
+) -> Result<Option<String>, MigrateError> {
+    let mut busy = None;
     for table in tables(conn).await? {
         let mut res = conn
             .run_text(&format!("INFO FOR TABLE {}", ident(&table)?))
             .await?;
         let info: Value = res.take(0)?;
-        if verifying(&info) {
-            return Ok(Some(table));
+        match rewrite_state(&info) {
+            Progress::Done => {}
+            Progress::Running => {
+                busy.get_or_insert_with(|| table.clone());
+            }
+            Progress::Failed { field, failures } => {
+                return Err(MigrateError::RowsDoNotFit {
+                    version,
+                    table,
+                    field,
+                    failures,
+                });
+            }
         }
         for index in object_keys(&info, "indexes") {
             let mut res = conn
@@ -381,30 +447,98 @@ async fn busy_table(conn: &Connection) -> Result<Option<String>, MigrateError> {
                 ))
                 .await?;
             let info: Value = res.take(0)?;
-            if !index_ready(&info) {
-                return Ok(Some(table));
+            match index_state(&info) {
+                Build::Ready => {}
+                Build::Building => {
+                    busy.get_or_insert_with(|| table.clone());
+                }
+                Build::Failed(why) => {
+                    tracing::error!(
+                        table,
+                        index,
+                        error = why.as_deref(),
+                        "an index build failed"
+                    );
+                    return Err(MigrateError::IndexBuildFailed {
+                        version,
+                        table,
+                        index,
+                    });
+                }
             }
         }
     }
-    Ok(None)
+    Ok(busy)
 }
 
-/// Whether `INFO FOR TABLE` shows a named migration still running: its `migrations` object
-/// lists a `verification` entry, or a migrated field that isn't yet in `guaranteed`
-/// (docs/spikes/p0-6.md: `{"guaranteed": [], "migrations": [{"field": "report", ...}],
-/// "verification": [{"field": "report", "finished": false, ...}]}` until it completes).
-fn verifying(info: &Value) -> bool {
+/// Where a table's migrations and checks stand, from `INFO FOR TABLE`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Progress {
+    /// Nothing running, nothing failed.
+    Done,
+    /// A named migration is still rewriting rows, or a check is still running.
+    Running,
+    /// A check finished with rows that don't fit: a field's verification, or the
+    /// undeclared-key check (`field` is `None`).
+    Failed {
+        field: Option<String>,
+        failures: u64,
+    },
+}
+
+/// Whether `INFO FOR TABLE` shows a named migration still running, or a check that finished
+/// with failures. Running: its `migrations` object lists an unfinished `verification` entry,
+/// or a migrated field that isn't yet in `guaranteed` (docs/spikes/p0-6.md: `{"guaranteed":
+/// [], "migrations": [{"field": "report", ...}], "verification": [{"field": "report",
+/// "finished": false, ...}]}` until it completes), or an unfinished `undeclared` check. Failed:
+/// a `verification` entry or the `undeclared` check that is `finished` with `failures` above
+/// zero, which 4.0.1 keeps listing (tested: `DEFINE FIELD OVERWRITE a ON t TYPE int ASSERT
+/// $value > 5` over a row holding 1 gives `{"failures": 1, "field": "a", "finished": true}`).
+fn rewrite_state(info: &Value) -> Progress {
     let Value::Object(table) = info else {
-        return false;
+        return Progress::Done;
     };
     let Some(Value::Object(migrations)) = table.get("migrations") else {
-        return false;
+        return Progress::Done;
     };
+    let mut running = false;
     match migrations.get("verification") {
-        Some(Value::Array(entries)) if !entries.is_empty() => return true,
-        Some(Value::Array(_) | Value::None | Value::Null) | None => {}
+        Some(Value::Array(entries)) => {
+            for entry in entries {
+                match check_state(entry) {
+                    Check::Running => running = true,
+                    Check::Passed => {}
+                    Check::Failed(failures) => {
+                        let field = match entry {
+                            Value::Object(o) => match o.get("field") {
+                                Some(Value::String(f)) => Some(f.clone()),
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                        return Progress::Failed { field, failures };
+                    }
+                }
+            }
+        }
+        Some(Value::None | Value::Null) | None => {}
         // A shape this runner doesn't know: wait rather than record too early.
-        Some(_) => return true,
+        Some(_) => running = true,
+    }
+    if let Some(check) = migrations.get("undeclared") {
+        match check_state(check) {
+            Check::Running => running = true,
+            Check::Passed => {}
+            Check::Failed(failures) => {
+                return Progress::Failed {
+                    field: None,
+                    failures,
+                };
+            }
+        }
+    }
+    if running {
+        return Progress::Running;
     }
     let guaranteed: BTreeSet<&str> = match migrations.get("guaranteed") {
         Some(Value::Array(fields)) => fields
@@ -416,7 +550,7 @@ fn verifying(info: &Value) -> bool {
             .collect(),
         _ => BTreeSet::new(),
     };
-    match migrations.get("migrations") {
+    let unguaranteed = match migrations.get("migrations") {
         Some(Value::Array(entries)) => entries.iter().any(|entry| match entry {
             Value::Object(entry) => match entry.get("field") {
                 Some(Value::String(field)) => !guaranteed.contains(field.as_str()),
@@ -425,19 +559,199 @@ fn verifying(info: &Value) -> bool {
             _ => false,
         }),
         _ => false,
+    };
+    if unguaranteed {
+        Progress::Running
+    } else {
+        Progress::Done
     }
 }
 
-/// Whether `INFO FOR INDEX` says the index is `ready`.
-fn index_ready(info: &Value) -> bool {
-    match info {
-        Value::Object(o) => match o.get("building") {
-            Some(Value::Object(b)) => {
-                matches!(b.get("status"), Some(Value::String(s)) if s == "ready")
-            }
-            _ => true,
-        },
-        _ => true,
+/// One check's state: `{failures, finished}`.
+enum Check {
+    Running,
+    Passed,
+    Failed(u64),
+}
+
+fn check_state(entry: &Value) -> Check {
+    let Value::Object(o) = entry else {
+        // A shape this runner doesn't know: wait.
+        return Check::Running;
+    };
+    let finished = matches!(o.get("finished"), Some(Value::Bool(true)));
+    let failures = match o.get("failures") {
+        Some(Value::Number(n)) => n.to_int().and_then(|n| u64::try_from(n).ok()),
+        None => Some(0),
+        _ => None,
+    };
+    match (finished, failures) {
+        (false, _) => Check::Running,
+        (true, Some(0)) => Check::Passed,
+        (true, Some(n)) => Check::Failed(n),
+        // A count that isn't a count: report it as a failure rather than wait or pass it.
+        (true, None) => Check::Failed(u64::MAX),
+    }
+}
+
+/// An index build, from `INFO FOR INDEX`'s `building`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Build {
+    /// `ready`, or no build reported.
+    Ready,
+    /// Any other status: still building.
+    Building,
+    /// `error`, with the database's message if it gave one.
+    Failed(Option<String>),
+}
+
+fn index_state(info: &Value) -> Build {
+    let Value::Object(o) = info else {
+        return Build::Ready;
+    };
+    let Some(Value::Object(b)) = o.get("building") else {
+        return Build::Ready;
+    };
+    match b.get("status") {
+        Some(Value::String(s)) if s == "ready" => Build::Ready,
+        Some(Value::String(s)) if s == "error" => Build::Failed(match b.get("error") {
+            Some(Value::String(e)) => Some(e.clone()),
+            _ => None,
+        }),
+        _ => Build::Building,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The schema the database holds
+// ---------------------------------------------------------------------------------------------
+
+/// The database's definitions, as `INFO FOR DB` and `INFO FOR TABLE` (for each table) give
+/// them, in SurrealDB's normalised spelling ([`SchemaSnapshot::from_info`]). A table whose name
+/// isn't a plain identifier, which no migration defines, is kept with its definition and no
+/// table info: it is drift either way.
+///
+/// # Errors
+///
+/// [`MigrateError::Unavailable`] when a read fails.
+pub async fn read_schema(conn: &Connection) -> Result<SchemaSnapshot, MigrateError> {
+    let mut res = conn.run(Stmt::new("INFO FOR DB")).await?;
+    let db: Value = res.take(0)?;
+    let db = db.into_json_value();
+    let names: Vec<String> = db
+        .get("tables")
+        .and_then(serde_json::Value::as_object)
+        .map(|t| t.keys().filter(|n| ident(n).is_ok()).cloned().collect())
+        .unwrap_or_default();
+    let mut tables = Vec::with_capacity(names.len());
+    if !names.is_empty() {
+        let mut text = String::new();
+        for n in &names {
+            text.push_str("INFO FOR TABLE ");
+            text.push_str(n);
+            text.push(';');
+        }
+        let mut res = conn.run_text(&text).await?;
+        for (i, name) in names.into_iter().enumerate() {
+            let info: Value = res.take(i)?;
+            tables.push((name, info.into_json_value()));
+        }
+    }
+    Ok(SchemaSnapshot::from_info(&db, tables))
+}
+
+/// How the database's definitions differ from the ones this binary's schema version expects
+/// ([`SchemaSnapshot::expected`]): empty when they match. `musterd` refuses to start on any
+/// difference, and `muster doctor` reports them (docs/operations.md). The database's schema
+/// version is checked first, by [`check_version`]: at another version every difference is
+/// expected.
+///
+/// # Errors
+///
+/// [`MigrateError::Unavailable`] when a read fails.
+pub async fn schema_drift(conn: &Connection) -> Result<Vec<SchemaDifference>, MigrateError> {
+    let found = read_schema(conn).await?;
+    Ok(SchemaSnapshot::expected().differences(&found))
+}
+
+// ---------------------------------------------------------------------------------------------
+// The startup check of the schema version
+// ---------------------------------------------------------------------------------------------
+
+/// The database's schema isn't the one this binary serves: [`crate::SurrealStore::open`]
+/// refuses it as the source of [`crate::StoreError::Unavailable`], so `musterd` exits before it
+/// serves (exit 6 for a CLI that meets it), rather than failing request by request.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum WrongSchemaVersion {
+    /// No migration is recorded: the database was never migrated.
+    #[error("the database records no schema migration; this binary needs {binary:?}")]
+    NotMigrated {
+        /// The version this binary needs.
+        binary: SchemaVersion,
+    },
+    /// The database is at an older version: its migration hasn't run.
+    #[error("the database is at schema {database:?}, older than this binary's {binary:?}")]
+    Older {
+        /// The database's version.
+        database: SchemaVersion,
+        /// This binary's.
+        binary: SchemaVersion,
+    },
+    /// The database is at a newer version: a newer `musterd` migrated it.
+    #[error("the database is at schema {database:?}, newer than this binary's {binary:?}")]
+    Newer {
+        /// The database's version.
+        database: SchemaVersion,
+        /// This binary's.
+        binary: SchemaVersion,
+    },
+    /// The records disagree with this binary's migrations: a gap, a renamed migration or a
+    /// record that isn't a migration number.
+    #[error("the database's schema records don't match this binary's migrations")]
+    Records(#[source] MigrateError),
+}
+
+/// Checks that the database records exactly this binary's migrations
+/// ([`schema::MIGRATIONS`]), the newest being [`schema::latest`].
+///
+/// # Errors
+///
+/// [`MigrateError::Unavailable`] when the read fails, else `Ok(Err(_))` with why the version
+/// is refused.
+pub async fn check_version(
+    conn: &Connection,
+) -> Result<Result<(), WrongSchemaVersion>, MigrateError> {
+    let recorded = match applied(conn).await {
+        Ok(r) => r,
+        Err(e @ MigrateError::BadRecord) => return Ok(Err(WrongSchemaVersion::Records(e))),
+        Err(e) => return Err(e),
+    };
+    Ok(version_verdict(&recorded, schema::MIGRATIONS))
+}
+
+/// The verdict on `recorded` for a binary carrying `migrations`.
+fn version_verdict(
+    recorded: &[AppliedMigration],
+    migrations: &[Migration],
+) -> Result<(), WrongSchemaVersion> {
+    let binary = migrations
+        .last()
+        .map_or(SchemaVersion(0), Migration::version);
+    match check_records(recorded, migrations) {
+        Ok(()) => {}
+        Err(MigrateError::DatabaseNewer { database, binary }) => {
+            return Err(WrongSchemaVersion::Newer { database, binary });
+        }
+        Err(e) => return Err(WrongSchemaVersion::Records(e)),
+    }
+    match recorded.last() {
+        None => Err(WrongSchemaVersion::NotMigrated { binary }),
+        Some(m) if m.version < binary => Err(WrongSchemaVersion::Older {
+            database: m.version,
+            binary,
+        }),
+        Some(_) => Ok(()),
     }
 }
 
@@ -589,7 +903,7 @@ mod tests {
             let values: Vec<String> = res.take(0).unwrap();
             assert_eq!(values, ["1", "22"]);
             let info: Value = res.take(1).unwrap();
-            assert!(!verifying(&info));
+            assert_eq!(rewrite_state(&info), Progress::Done);
             let info = info.into_json_value();
             assert_eq!(info["migrations"]["guaranteed"], serde_json::json!(["n"]));
             assert!(info["indexes"]["extra_n"].is_string(), "{info}");
@@ -764,13 +1078,308 @@ mod tests {
         let none = Value::from_t(serde_json::json!({
             "migrations": {"generation": 32, "guaranteed": [], "migrations": []}
         }));
-        assert!(verifying(&running));
-        assert!(verifying(&unverified));
-        assert!(!verifying(&done));
-        assert!(!verifying(&none));
+        assert_eq!(rewrite_state(&running), Progress::Running);
+        assert_eq!(rewrite_state(&unverified), Progress::Running);
+        assert_eq!(rewrite_state(&done), Progress::Done);
+        assert_eq!(rewrite_state(&none), Progress::Done);
+        // 4.0.1's shapes for checks that finished with rows that don't fit (tested on a real
+        // server: a field redefined over a row it refuses, and a table made SCHEMAFULL over a
+        // row with an undeclared key).
+        let verified_badly = Value::from_t(serde_json::json!({
+            "migrations": {
+                "generation": 2, "guaranteed": [], "migrations": [],
+                "verification": [{"failures": 1, "field": "a", "finished": true}]
+            }
+        }));
+        let undeclared = Value::from_t(serde_json::json!({
+            "migrations": {
+                "generation": 2, "guaranteed": ["a"], "migrations": [],
+                "undeclared": {"failures": 3, "finished": true}
+            }
+        }));
+        let undeclared_running = Value::from_t(serde_json::json!({
+            "migrations": {"guaranteed": [], "migrations": [],
+                           "undeclared": {"failures": 0, "finished": false}}
+        }));
+        let verified_well = Value::from_t(serde_json::json!({
+            "migrations": {"guaranteed": ["a"], "migrations": [],
+                           "verification": [{"failures": 0, "field": "a", "finished": true}]}
+        }));
+        assert_eq!(
+            rewrite_state(&verified_badly),
+            Progress::Failed {
+                field: Some("a".to_owned()),
+                failures: 1
+            }
+        );
+        assert_eq!(
+            rewrite_state(&undeclared),
+            Progress::Failed {
+                field: None,
+                failures: 3
+            }
+        );
+        assert_eq!(rewrite_state(&undeclared_running), Progress::Running);
+        assert_eq!(rewrite_state(&verified_well), Progress::Done);
+
         let building = Value::from_t(serde_json::json!({"building": {"status": "indexing"}}));
         let ready = Value::from_t(serde_json::json!({"building": {"status": "ready"}}));
-        assert!(!index_ready(&building));
-        assert!(index_ready(&ready));
+        let failed = Value::from_t(serde_json::json!({
+            "building": {"status": "error", "error": "Database index `x` already contains 1"}
+        }));
+        assert_eq!(index_state(&building), Build::Building);
+        assert_eq!(index_state(&ready), Build::Ready);
+        assert_eq!(
+            index_state(&failed),
+            Build::Failed(Some("Database index `x` already contains 1".to_owned()))
+        );
+    }
+
+    /// A migration that leaves rows its new definition refuses fails at once with how many,
+    /// rather than waiting out the settle timeout and calling it unfinished (S1's audit).
+    #[test]
+    fn rows_that_dont_fit_a_new_definition_fail_the_migration_at_once() {
+        const TIGHTEN: Migration = Migration::new(
+            SchemaVersion(3),
+            "0003_tighten",
+            "DEFINE FIELD OVERWRITE n ON extra TYPE int ASSERT $value > 5;\n",
+        );
+        run(|| async {
+            let conn = conn().await;
+            // Rows with n = 1 and n = 22: one of them doesn't fit `> 5`.
+            let _ = migrate_with(&conn, &[INIT, EXTRA], quick()).await.unwrap();
+            let started = tokio::time::Instant::now();
+            let e = migrate_with(&conn, &[INIT, EXTRA, TIGHTEN], MigrateOptions::default())
+                .await
+                .unwrap_err();
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "it didn't wait"
+            );
+            assert!(
+                matches!(
+                    &e,
+                    MigrateError::RowsDoNotFit { version: SchemaVersion(3), table, field: Some(f), failures: 1 }
+                        if table == "extra" && f == "n"
+                ),
+                "{e:?}"
+            );
+            assert_eq!(
+                applied(&conn).await.unwrap().len(),
+                2,
+                "0003 isn't recorded"
+            );
+        });
+    }
+
+    /// An index build that ends in `error`, here a `UNIQUE` index over a repeated value built
+    /// `CONCURRENTLY`, fails the migration at once (review N13).
+    #[test]
+    fn an_index_build_that_fails_fails_the_migration_at_once() {
+        const UNIQUE: Migration = Migration::new(
+            SchemaVersion(3),
+            "0003_unique",
+            "UPSERT extra:c SET n = 22;\n\
+             DEFINE INDEX IF NOT EXISTS extra_n_unique ON extra FIELDS n UNIQUE CONCURRENTLY;\n",
+        );
+        run(|| async {
+            let conn = conn().await;
+            let _ = migrate_with(&conn, &[INIT, EXTRA], quick()).await.unwrap();
+            let started = tokio::time::Instant::now();
+            let e = migrate_with(&conn, &[INIT, EXTRA, UNIQUE], MigrateOptions::default())
+                .await
+                .unwrap_err();
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "it didn't wait"
+            );
+            assert!(
+                matches!(
+                    &e,
+                    MigrateError::IndexBuildFailed { version: SchemaVersion(3), table, index }
+                        if table == "extra" && index == "extra_n_unique"
+                ),
+                "{e:?}"
+            );
+            assert_eq!(
+                applied(&conn).await.unwrap().len(),
+                2,
+                "0003 isn't recorded"
+            );
+        });
+    }
+
+    fn recorded(versions: &[u32]) -> Vec<AppliedMigration> {
+        versions
+            .iter()
+            .map(|&v| AppliedMigration {
+                version: SchemaVersion(v),
+                name: [INIT, EXTRA, TO_TEXT]
+                    .get(usize::try_from(v).unwrap() - 1)
+                    .map_or("0009_future", |m| m.name())
+                    .to_owned(),
+                applied_at: Timestamp::UNIX_EPOCH,
+            })
+            .collect()
+    }
+
+    /// The startup check's verdict: only exactly this binary's migrations pass.
+    #[test]
+    fn only_the_binarys_own_version_passes_the_startup_check() {
+        let binary = [INIT, EXTRA];
+        assert!(version_verdict(&recorded(&[1, 2]), &binary).is_ok());
+        assert!(matches!(
+            version_verdict(&recorded(&[]), &binary),
+            Err(WrongSchemaVersion::NotMigrated {
+                binary: SchemaVersion(2)
+            })
+        ));
+        assert!(matches!(
+            version_verdict(&recorded(&[1]), &binary),
+            Err(WrongSchemaVersion::Older {
+                database: SchemaVersion(1),
+                binary: SchemaVersion(2)
+            })
+        ));
+        assert!(matches!(
+            version_verdict(&recorded(&[1, 2, 3]), &binary),
+            Err(WrongSchemaVersion::Newer {
+                database: SchemaVersion(3),
+                binary: SchemaVersion(2)
+            })
+        ));
+        assert!(matches!(
+            version_verdict(&recorded(&[1, 3]), &binary),
+            Err(WrongSchemaVersion::Records(MigrateError::Gap {
+                missing: SchemaVersion(2)
+            }))
+        ));
+        let mut renamed = recorded(&[1, 2]);
+        renamed[1].name = "0002_other".to_owned();
+        assert!(matches!(
+            version_verdict(&renamed, &binary),
+            Err(WrongSchemaVersion::Records(
+                MigrateError::NameMismatch { .. }
+            ))
+        ));
+    }
+
+    /// The golden of the definitions the binary expects is what its migrations define, read
+    /// back from the embedded engine. `MUSTER_UPDATE_GOLDENS=1` rewrites it: the one writer
+    /// (docs/development/rust-style.md, rule 19).
+    #[test]
+    fn the_expected_schema_is_what_the_migrations_define() {
+        run(|| async {
+            let conn = conn().await;
+            let _ = migrate(&conn).await.unwrap();
+            let found = read_schema(&conn).await.unwrap();
+            let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../schema/expected.json");
+            let text = serde_json::to_string_pretty(&found).unwrap() + "\n";
+            if std::env::var_os("MUSTER_UPDATE_GOLDENS").is_some() {
+                std::fs::write(path, &text).unwrap();
+                return;
+            }
+            assert_eq!(
+                schema::EXPECTED,
+                text,
+                "schema/expected.json is stale: rewrite it with \
+                 MUSTER_UPDATE_GOLDENS=1 cargo test -p muster-store --all-features"
+            );
+            assert_eq!(SchemaSnapshot::expected(), &found);
+            assert_eq!(schema_drift(&conn).await.unwrap(), []);
+            // Every table the schema defines is in it, with its fields, and the guards.
+            assert_eq!(SchemaSnapshot::expected().table_names().count(), 13);
+        });
+    }
+
+    /// The check sees a definition added, removed or changed, as the editor role could, in
+    /// each kind it compares, and reports each as one difference.
+    #[test]
+    fn the_schema_check_sees_drift() {
+        use crate::schema::{Change, DefinitionKind};
+        run(|| async {
+            for (statement, kind, table, name, change) in [
+                (
+                    "DEFINE FIELD sneaky ON task TYPE option<string>",
+                    DefinitionKind::Field,
+                    Some("task"),
+                    "sneaky",
+                    "extra",
+                ),
+                (
+                    "REMOVE INDEX task_status ON task",
+                    DefinitionKind::Index,
+                    Some("task"),
+                    "task_status",
+                    "missing",
+                ),
+                (
+                    "REMOVE EVENT append_only ON event",
+                    DefinitionKind::Event,
+                    Some("event"),
+                    "append_only",
+                    "missing",
+                ),
+                (
+                    "DEFINE TABLE OVERWRITE agent SCHEMALESS",
+                    DefinitionKind::Table,
+                    None,
+                    "agent",
+                    "changed",
+                ),
+                (
+                    "DEFINE TABLE editor_made SCHEMALESS",
+                    DefinitionKind::Table,
+                    None,
+                    "editor_made",
+                    "extra",
+                ),
+                (
+                    "ALTER FIELD title ON task DROP ASSERT",
+                    DefinitionKind::Field,
+                    Some("task"),
+                    "title",
+                    "changed",
+                ),
+                (
+                    "DEFINE FUNCTION fn::editor_fn() { RETURN 1 }",
+                    DefinitionKind::Function,
+                    None,
+                    "editor_fn",
+                    "extra",
+                ),
+                (
+                    "DEFINE PARAM $editor_param VALUE 1",
+                    DefinitionKind::Param,
+                    None,
+                    "editor_param",
+                    "extra",
+                ),
+                (
+                    "DEFINE ANALYZER OVERWRITE words TOKENIZERS blank",
+                    DefinitionKind::Analyzer,
+                    None,
+                    "words",
+                    "changed",
+                ),
+            ] {
+                let conn = conn().await;
+                let _ = migrate(&conn).await.unwrap();
+                assert_eq!(schema_drift(&conn).await.unwrap(), [], "clean first");
+                conn.run_text(statement).await.unwrap();
+                let drift = schema_drift(&conn).await.unwrap();
+                assert_eq!(drift.len(), 1, "{statement}: {drift:#?}");
+                let d = &drift[0];
+                assert_eq!(d.kind, kind, "{statement}");
+                assert_eq!(d.table.as_deref(), table, "{statement}");
+                assert!(d.name.contains(name), "{statement}: {}", d.name);
+                let got = match d.change {
+                    Change::Missing { .. } => "missing",
+                    Change::Extra { .. } => "extra",
+                    Change::Changed { .. } => "changed",
+                };
+                assert_eq!(got, change, "{statement}: {d}");
+            }
+        });
     }
 }

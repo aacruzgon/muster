@@ -2,6 +2,12 @@
 //! `schema/migrations/`, compiled in (docs/versioning.md, "Schema migrations").
 //! [`crate::migrate::migrate`] applies the ones a database lacks.
 
+use core::fmt;
+use std::collections::BTreeMap;
+use std::sync::LazyLock;
+
+use serde::{Deserialize, Serialize};
+
 use crate::SchemaVersion;
 
 /// A line that ends one request of a migration file and starts the next. 4.0.1 refuses some
@@ -91,6 +97,278 @@ pub const fn latest() -> SchemaVersion {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// The schema the binary expects
+// ---------------------------------------------------------------------------------------------
+
+/// The definitions [`latest`]'s schema holds, as SurrealDB 4.0.1 reads them back: the golden
+/// file `schema/expected.json`, which one test writes from the migrations (`MUSTER_UPDATE_GOLDENS=1
+/// cargo test -p muster-store`) and checks, on the embedded engine and on a real server. It is
+/// regenerated with each new migration and ships in the binary (docs/versioning.md).
+pub const EXPECTED: &str = include_str!("../../../schema/expected.json");
+
+/// `INFO FOR DB`'s sections that aren't the schema: users are setup's (`define-users`), and
+/// neither they nor access methods can be changed by the editor role (docs/security.md).
+const NOT_SCHEMA_DB: [&str; 2] = ["users", "accesses"];
+/// `INFO FOR TABLE`'s sections that aren't definitions: live queries, and the state of the
+/// table's migrations.
+const NOT_SCHEMA_TABLE: [&str; 2] = ["lives", "migrations"];
+
+/// A database's definitions, as `INFO FOR DB` and `INFO FOR TABLE` give them: each statement in
+/// SurrealDB's normalised spelling (`DEFINE FIELD actor ON event TYPE string PERMISSIONS FULL`,
+/// `365d` read back as `1y`), by section and name. Comparing two of these compares what the
+/// server stores, never the migration's own spelling, so two definitions that differ only in how
+/// they were written are equal.
+///
+/// Every section is kept but users, access methods (`INFO FOR DB`), live queries and the
+/// migrations' state (`INFO FOR TABLE`), so a kind of definition a later SurrealDB adds is
+/// compared too.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SchemaSnapshot {
+    /// `INFO FOR DB`: section (`tables`, `analyzers`, `functions`, `params`, ...), then name,
+    /// then the definition.
+    database: BTreeMap<String, BTreeMap<String, String>>,
+    /// `INFO FOR TABLE`, per table: section (`fields`, `indexes`, `events`, `tables`), then
+    /// name, then the definition.
+    tables: BTreeMap<String, BTreeMap<String, BTreeMap<String, String>>>,
+}
+
+/// What kind of definition differs: the `INFO` section it is in.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[non_exhaustive]
+pub enum DefinitionKind {
+    /// A table (`INFO FOR DB`'s `tables`).
+    Table,
+    /// An analyzer.
+    Analyzer,
+    /// A function.
+    Function,
+    /// A param.
+    Param,
+    /// A field of a table (`INFO FOR TABLE`'s `fields`).
+    Field,
+    /// An index of a table.
+    Index,
+    /// An event of a table.
+    Event,
+    /// Another section of `INFO FOR DB`, or of `INFO FOR TABLE` when the difference names a
+    /// table: its name, such as `sequences`.
+    Other(String),
+}
+
+impl DefinitionKind {
+    fn of(section: &str, in_table: bool) -> Self {
+        match (in_table, section) {
+            (false, "tables") => Self::Table,
+            (false, "analyzers") => Self::Analyzer,
+            (false, "functions") => Self::Function,
+            (false, "params") => Self::Param,
+            (true, "fields") => Self::Field,
+            (true, "indexes") => Self::Index,
+            (true, "events") => Self::Event,
+            (_, other) => Self::Other(other.to_owned()),
+        }
+    }
+}
+
+impl fmt::Display for DefinitionKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Table => "table",
+            Self::Analyzer => "analyzer",
+            Self::Function => "function",
+            Self::Param => "param",
+            Self::Field => "field",
+            Self::Index => "index",
+            Self::Event => "event",
+            Self::Other(section) => section,
+        })
+    }
+}
+
+/// How one definition differs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Change {
+    /// Expected and not in the database, such as a removed index or guard.
+    Missing {
+        /// The definition expected.
+        expected: String,
+    },
+    /// In the database and not expected, such as a field the editor defined.
+    Extra {
+        /// The definition found.
+        found: String,
+    },
+    /// In both, defined differently.
+    Changed {
+        /// The definition expected.
+        expected: String,
+        /// The definition found.
+        found: String,
+    },
+}
+
+/// One definition that differs between the schema the binary expects and the database's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SchemaDifference {
+    /// Its kind.
+    pub kind: DefinitionKind,
+    /// The table it belongs to, for a field, index, event or other table section.
+    pub table: Option<String>,
+    /// Its name.
+    pub name: String,
+    /// How it differs.
+    pub change: Change,
+}
+
+impl fmt::Display for SchemaDifference {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} ", self.kind)?;
+        if let Some(table) = &self.table {
+            write!(f, "{table}.")?;
+        }
+        write!(f, "{} ", self.name)?;
+        match &self.change {
+            Change::Missing { expected } => write!(f, "is missing (expected `{expected}`)"),
+            Change::Extra { found } => write!(f, "is not expected (found `{found}`)"),
+            Change::Changed { expected, found } => {
+                write!(f, "differs (expected `{expected}`, found `{found}`)")
+            }
+        }
+    }
+}
+
+/// The sections of an `INFO` object that hold definitions: every object-valued one not in
+/// `skip`, with its string-valued entries.
+fn sections(info: &serde_json::Value, skip: &[&str]) -> BTreeMap<String, BTreeMap<String, String>> {
+    let Some(info) = info.as_object() else {
+        return BTreeMap::new();
+    };
+    info.iter()
+        .filter(|(name, _)| !skip.contains(&name.as_str()))
+        .filter_map(|(name, section)| {
+            let section = section.as_object()?;
+            let defs = section
+                .iter()
+                .map(|(k, v)| {
+                    let def = v.as_str().map_or_else(|| v.to_string(), str::to_owned);
+                    (k.clone(), def)
+                })
+                .collect();
+            Some((name.clone(), defs))
+        })
+        .collect()
+}
+
+/// Compares two section maps, adding a difference for each definition missing, extra or
+/// changed.
+fn compare(
+    expected: &BTreeMap<String, BTreeMap<String, String>>,
+    found: &BTreeMap<String, BTreeMap<String, String>>,
+    table: Option<&str>,
+    out: &mut Vec<SchemaDifference>,
+) {
+    let empty = BTreeMap::new();
+    let names: std::collections::BTreeSet<&String> = expected.keys().chain(found.keys()).collect();
+    for section in names {
+        let want = expected.get(section).unwrap_or(&empty);
+        let have = found.get(section).unwrap_or(&empty);
+        let kind = DefinitionKind::of(section, table.is_some());
+        let mut push = |name: &String, change| {
+            out.push(SchemaDifference {
+                kind: kind.clone(),
+                table: table.map(str::to_owned),
+                name: name.clone(),
+                change,
+            });
+        };
+        for (name, def) in want {
+            match have.get(name) {
+                None => push(
+                    name,
+                    Change::Missing {
+                        expected: def.clone(),
+                    },
+                ),
+                Some(other) if other != def => push(
+                    name,
+                    Change::Changed {
+                        expected: def.clone(),
+                        found: other.clone(),
+                    },
+                ),
+                Some(_) => {}
+            }
+        }
+        for (name, def) in have {
+            if !want.contains_key(name) {
+                push(name, Change::Extra { found: def.clone() });
+            }
+        }
+    }
+}
+
+impl SchemaSnapshot {
+    /// A snapshot from the JSON of `INFO FOR DB` and of `INFO FOR TABLE` for each table.
+    pub fn from_info(
+        database: &serde_json::Value,
+        tables: impl IntoIterator<Item = (String, serde_json::Value)>,
+    ) -> Self {
+        Self {
+            database: sections(database, &NOT_SCHEMA_DB),
+            tables: tables
+                .into_iter()
+                .map(|(name, info)| (name, sections(&info, &NOT_SCHEMA_TABLE)))
+                .collect(),
+        }
+    }
+
+    /// The schema this binary's [`latest`] version holds: [`EXPECTED`], parsed once.
+    ///
+    /// # Panics
+    ///
+    /// If [`EXPECTED`] isn't a snapshot, which a test rules out before the binary is built.
+    pub fn expected() -> &'static Self {
+        static EXPECTED_SNAPSHOT: LazyLock<SchemaSnapshot> = LazyLock::new(|| {
+            serde_json::from_str(EXPECTED).expect("schema/expected.json is a schema snapshot")
+        });
+        &EXPECTED_SNAPSHOT
+    }
+
+    /// The tables it defines.
+    pub fn table_names(&self) -> impl Iterator<Item = &str> {
+        self.database
+            .get("tables")
+            .into_iter()
+            .flat_map(|t| t.keys().map(String::as_str))
+    }
+
+    /// How `found` differs from this snapshot, taken as the one expected: every definition
+    /// missing, extra or changed, in the order of `INFO`'s sections and names. A table missing
+    /// or extra is one difference, not one per field. Empty when they match.
+    pub fn differences(&self, found: &Self) -> Vec<SchemaDifference> {
+        let mut out = Vec::new();
+        compare(&self.database, &found.database, None, &mut out);
+        let empty = BTreeMap::new();
+        let expected_tables = self.database.get("tables");
+        let found_tables = found.database.get("tables");
+        for table in self.table_names() {
+            if found_tables.is_some_and(|t| t.contains_key(table))
+                && expected_tables.is_some_and(|t| t.contains_key(table))
+            {
+                compare(
+                    self.tables.get(table).unwrap_or(&empty),
+                    found.tables.get(table).unwrap_or(&empty),
+                    Some(table),
+                    &mut out,
+                );
+            }
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -126,17 +404,26 @@ mod tests {
     }
 
     /// `0001_init.surql` is the data model's sketch, statement for statement, apart from the
-    /// sketch's first line, which names the namespace and database: the connection selects
-    /// them instead.
+    /// sketch's setup line, which names the namespace and the `STRICT` database: root runs it
+    /// at setup, and the connection selects them instead.
     #[test]
     fn the_first_migration_is_the_data_models_sketch() {
         let doc = std::fs::read_to_string(repo_root().join("docs/data-model.md")).unwrap();
         let start = doc.find("```sql\n").unwrap() + "```sql\n".len();
         let end = start + doc[start..].find("```").unwrap();
         let sketch = &doc[start..end];
-        let (first, rest) = sketch.split_once('\n').unwrap();
+        // Comments, then the setup line, then the schema.
+        let mut rest = sketch;
+        let first = loop {
+            let (line, after) = rest.split_once('\n').unwrap();
+            rest = after;
+            if !line.trim_start().starts_with("--") {
+                break line;
+            }
+        };
         assert!(
-            first.starts_with("DEFINE NAMESPACE IF NOT EXISTS muster;"),
+            first.starts_with("DEFINE NAMESPACE IF NOT EXISTS muster;")
+                && first.contains("DEFINE DATABASE IF NOT EXISTS main STRICT;"),
             "{first}"
         );
         let file = MIGRATIONS[0].text();
