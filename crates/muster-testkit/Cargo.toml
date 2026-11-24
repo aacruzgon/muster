@@ -8,6 +8,16 @@ publish.workspace = true
 
 [dependencies]
 muster-core.workspace = true
+muster-store.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+jiff.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "net", "process", "fs", "io-util"] }
+proptest.workspace = true
+insta.workspace = true
+tempfile.workspace = true
+fastrand.workspace = true
 
 [lints]
 workspace = true

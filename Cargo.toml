@@ -19,6 +19,41 @@ jiff = { version = "1.0.2", features = ["serde"] }
 clap = { version = "4.6.9", features = ["derive", "env"] }
 utoipa = "6.0.0"
 
+# Phase 1's dependencies, declared here once (roadmap W0) so no lane edits a manifest.
+# Exact pin for surrealdb only (docs/versioning.md); everything else is a caret version.
+
+# Store. P0.5's feature set (WebSocket, client-side transactions), plus the embedded engines
+# the store tests run on (docs/testing.md: `mem://` and a temporary `surrealkv://`).
+surrealdb = { version = "=4.0.1", default-features = false, features = ["protocol-ws", "kv-mem", "kv-surrealkv"] }
+tokio = { version = "1.54.1", default-features = false }
+tracing = "0.1.44"
+fastrand = "2.5.0"
+
+# Server.
+axum = "0.8.9"
+tower = "0.5.3"
+tower-http = { version = "0.7.1", default-features = false, features = ["request-id", "trace"] }
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "json", "env-filter"] }
+metrics = "0.24.6"
+metrics-exporter-prometheus = { version = "0.18.3", default-features = false }
+socket2 = { version = "0.6.5", features = ["all"] }
+toml = "1.2.2"
+# Machine-token hashes and the request hash are SHA-256 (docs/security.md, docs/data-model.md).
+sha2 = "0.11.1"
+subtle = "2.6.1"
+getrandom = "0.4.3"
+hex = "0.4.3"
+anyhow = "1.0.105"
+
+# CLI: blocking HTTP with no TLS, since musterd is plain HTTP on the tailnet (N9: under 20 ms).
+ureq = { version = "3.5.2", default-features = false, features = ["json"] }
+
+# Tests.
+proptest = "1.12.0"
+insta = "1.49.0"
+tempfile = "3.27.0"
+http-body-util = "0.1.5"
+
 # Lints (docs/development/rust-style.md, rule 2). One table for the whole workspace:
 # Muster's crates ship together, so the uwb-positioning reason for per-crate tables
 # (moving a library out) doesn't apply.

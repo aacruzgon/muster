@@ -11,6 +11,18 @@ muster-core.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 jiff.workspace = true
+serde_json.workspace = true
+surrealdb.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time"] }
+tracing.workspace = true
+fastrand.workspace = true
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+muster-testkit = { path = "../muster-testkit" }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "fs"] }
+proptest.workspace = true
+insta.workspace = true
+tempfile.workspace = true
