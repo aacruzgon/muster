@@ -55,7 +55,7 @@ Administration runs on the PC as `musterd admin`, since `musterd` already links 
 | `musterd admin expire-all [--direct]` | Expires every claim | socket; `--direct` while `musterd` is stopped, as `muster_admin` |
 | `musterd admin restore-test FILE --manifest M` | Imports a plaintext export into an in-memory SurrealDB and runs `verify` | in-memory SurrealDB |
 | `musterd admin define-users` | Defines the `musterd`, `muster_admin` and `muster_backup` users from their password files: at setup and after every restore | direct, as root |
-| `musterd admin token rotate MACHINE` | Issues a new machine token; the old one stops working at once | socket |
+| `musterd admin token rotate MACHINE` | Issues a new machine token and writes its hash to `~/.local/state/musterd/machine-tokens.toml` (the unit's state directory; `~/.config/muster` is read-only to `musterd`); the old one stops working at once | socket |
 
 Builds and deploys run from the Mac with `cargo xtask deploy` ([Operations](operations.md#install-and-update)).
 

@@ -22,7 +22,8 @@ struct Config {
     /// The Tailscale nodes allowed to connect, such as `alans-macbook-pro` and
     /// `acruzdebian`.
     allowed_peers: Vec<String>,
-    /// The file of machine-token hashes, `~/.config/muster/machine-tokens.toml`.
+    /// The file of machine-token hashes, `~/.local/state/musterd/machine-tokens.toml`
+    /// (the unit's `StateDirectory=`: `~/.config/muster` is read-only to `musterd`).
     machine_tokens: PathBuf,
     /// SurrealDB's address on loopback.
     database_url: String,
@@ -143,7 +144,7 @@ mod tests {
         let toml_like = serde_json::json!({
             "bind": "100.99.23.103:7070",
             "allowed_peers": ["alans-macbook-pro", "acruzdebian"],
-            "machine_tokens": "/home/acruzgon/.config/muster/machine-tokens.toml",
+            "machine_tokens": "/home/acruzgon/.local/state/musterd/machine-tokens.toml",
             "database_url": "ws://127.0.0.1:8000",
             "database_user": "musterd",
             "leases": { "lease": "PT20M" },

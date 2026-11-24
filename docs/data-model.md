@@ -22,7 +22,7 @@ A sixth main table, `subscription`, records who is told about which changes: an 
 - `counter`: the global link counter, `counter:graph`;
 - `schema_migration`: the migrations applied, with their times.
 
-Machine tokens aren't in the database: their hashes are in a file beside `musterd`'s configuration ([Security](security.md)).
+Machine tokens aren't in the database: their hashes are in a file in `musterd`'s state directory, `~/.local/state/musterd/machine-tokens.toml` ([Security](security.md#who-can-reach-what)).
 
 A task's record id is the array `[project, number]`. A project's tasks are then one contiguous key range, `task:['uwb', NONE]..=['uwb', ..]`, which makes `ready` for one project a range scan ([spike P0.1](spikes/p0-1.md): exactly uwb's 10,000 of 50,000 tasks, as a `RecordIdScan`; prefixes such as `uw` and `uwb1` stay out). Three rules keep the ids sound:
 
