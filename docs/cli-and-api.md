@@ -57,7 +57,7 @@ Every command takes `--json` and prints one JSON document on stdout; errors go t
 | Exit | Meaning | Agent should |
 | --- | --- | --- |
 | 0 | Done | Carry on |
-| 1 | Bad input or refused rule (cycle, bad status, an idempotency key reused for another request) | Fix the command |
+| 1 | Bad input or refused rule (a command line that doesn't parse, a cycle, a bad status, an idempotency key reused for another request) | Fix the command |
 | 2 | Not found, including "no ready task" for `claim` with no id | Check the id, or wait |
 | 3 | Already claimed by someone else, including an edit, close or block of a task another agent holds | Pick another task |
 | 4 | Lease lost: expired and taken, claimed since, released, or ended by `--force` | Stop and report |
