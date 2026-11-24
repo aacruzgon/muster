@@ -71,11 +71,14 @@ async fn two_servers_get_different_ports_and_passwords() {
     };
     assert_ne!(a.addr().port(), b.addr().port());
     assert_ne!(a.root().password, b.root().password);
-    // A's root password is not B's: the servers don't share credentials.
-    assert!(matches!(
-        b.sql_as(a.root(), "RETURN 1").await,
-        Err(SurrealError::Answer { .. } | SurrealError::Query { .. })
-    ));
+    // A's root login doesn't open B, and B's own does: the servers don't share credentials.
+    let signin = |login: &muster_testkit::surreal::Login| Root {
+        username: login.username.clone(),
+        password: login.password.clone(),
+    };
+    let db = Surreal::new::<Ws>(b.address()).await.unwrap();
+    assert!(db.signin(signin(a.root())).await.is_err());
+    db.signin(signin(b.root())).await.unwrap();
 }
 
 #[tokio::test]
@@ -249,13 +252,30 @@ async fn each_database_user_has_only_its_role() {
             .unwrap(),
         vec![json!([1])]
     );
-    // SurrealDB 4.0.1 refuses a viewer's write by creating nothing, with or without an error;
-    // what matters is that nothing was written.
-    let attempt = server.sql_as(&backup, "CREATE probe:2 SET n = 2").await;
-    assert!(attempt.is_err() || attempt.unwrap() == vec![json!([])]);
+    // SurrealDB 4.0.1 refuses a viewer's write to an existing table silently: the statement
+    // succeeds and changes nothing. Only a write that would create a table is an error. An
+    // upgrade that changes either shows here.
+    for write in [
+        "CREATE probe:2 SET n = 2",
+        "INSERT INTO probe { id: 3, n: 3 }",
+        "UPSERT probe:4 SET n = 4",
+        "UPDATE probe:1 SET n = 99",
+        "DELETE probe:1",
+    ] {
+        assert_eq!(
+            server.sql_as(&backup, write).await.unwrap(),
+            vec![json!([])],
+            "{write}"
+        );
+    }
+    assert!(matches!(
+        server.sql_as(&backup, "CREATE elsewhere:1 SET n = 1").await,
+        Err(SurrealError::Query { index: 0, reported }) if reported.contains("permissions")
+    ));
     assert_eq!(
         server.sql("SELECT VALUE n FROM probe").await.unwrap(),
-        vec![json!([1])]
+        vec![json!([1])],
+        "nothing the viewer sent was written"
     );
     // A database user is bound to its namespace and database.
     let other = Surreal::new::<Ws>(server.address()).await.unwrap();

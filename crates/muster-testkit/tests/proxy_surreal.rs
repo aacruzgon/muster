@@ -195,7 +195,8 @@ async fn a_write_sent_in_full_commits_but_its_answer_is_lost() {
     );
     let mut committed = false;
     for _ in 0..100 {
-        if count_rows(&server, "probe").await == 2 {
+        let lost_row = server.sql("SELECT VALUE n FROM probe:bbbb").await.unwrap();
+        if lost_row == vec![json!([2])] {
             committed = true;
             break;
         }
