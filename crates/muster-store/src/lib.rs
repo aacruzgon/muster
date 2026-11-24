@@ -503,16 +503,18 @@ pub trait Store: Send + Sync {
         note: Option<String>,
         respond: Respond<'_, Task>,
     ) -> impl Future<Output = StoreResult<Written<Task>>> + Send;
-    /// Closes a task ([`muster_core::decide_holder_action`]); a claim it ends moves to
-    /// `last_claim` as released. Bumps `rev` on each direct dependant.
+    /// Closes a task ([`muster_core::decide_holder_action`]), writing the
+    /// `last_claim` the decision carries: a claim it ends, or an expired last claim,
+    /// becomes released. Bumps `rev` on each direct dependant.
     fn close(
         &self,
         ctx: &WriteContext,
         request: CloseRequest,
         respond: Respond<'_, Task>,
     ) -> impl Future<Output = StoreResult<Written<Task>>> + Send;
-    /// Blocks a task, ending any claim as released. Bumps `rev` on each direct
-    /// dependant and child.
+    /// Blocks a task ([`muster_core::decide_holder_action`]), writing the
+    /// `last_claim` the decision carries: a claim it ends, or an expired last claim,
+    /// becomes released. Bumps `rev` on each direct dependant and child.
     fn block(
         &self,
         ctx: &WriteContext,
