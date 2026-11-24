@@ -17,6 +17,9 @@ pub enum EventVerb {
     Edited,
     /// A task was claimed.
     Claimed,
+    /// An expired claim was restored to its holder by a renewal (ADR 0003): the
+    /// task went back to `in_progress` with the same token and epoch.
+    Revived,
     /// A claim was given back.
     Released,
     /// The reaper ended a lease, or a claim took over an expired one.

@@ -4,9 +4,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::ids::TaskId;
 
-/// The kinds of edge between two tasks.
+/// The kinds of edge between two tasks. The wire spelling is the edge table's name
+/// (`parent_of`), one spelling everywhere (rule 16).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum LinkKind {
     /// `from` must close before `to` is ready.
     Blocks,
@@ -26,13 +28,83 @@ impl LinkKind {
     }
 }
 
-/// An edge from one task to another.
+/// A link that can't exist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum LinkError {
+    /// Both ends are the same task.
+    #[error("a task can't link to itself")]
+    ToItself,
+}
+
+/// An edge from one task to another; never from a task to itself.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "RawLink")]
 pub struct Link {
+    kind: LinkKind,
+    from: TaskId,
+    to: TaskId,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawLink {
+    kind: LinkKind,
+    from: TaskId,
+    to: TaskId,
+}
+
+impl TryFrom<RawLink> for Link {
+    type Error = LinkError;
+    fn try_from(r: RawLink) -> Result<Self, LinkError> {
+        Self::new(r.kind, r.from, r.to)
+    }
+}
+
+impl Link {
+    /// An edge of `kind` from `from` to `to`.
+    ///
+    /// # Errors
+    /// When `from` and `to` are the same task.
+    pub fn new(kind: LinkKind, from: TaskId, to: TaskId) -> Result<Self, LinkError> {
+        if from == to {
+            return Err(LinkError::ToItself);
+        }
+        Ok(Self { kind, from, to })
+    }
+
     /// What the edge means.
-    pub kind: LinkKind,
+    pub const fn kind(&self) -> LinkKind {
+        self.kind
+    }
+
     /// Where it starts.
-    pub from: TaskId,
+    pub const fn from(&self) -> &TaskId {
+        &self.from
+    }
+
     /// Where it ends.
-    pub to: TaskId,
+    pub const fn to(&self) -> &TaskId {
+        &self.to
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_task_cant_link_to_itself_in_rust_or_in_json() {
+        let a: TaskId = "uwb-1".parse().unwrap();
+        assert_eq!(
+            Link::new(LinkKind::Blocks, a.clone(), a),
+            Err(LinkError::ToItself)
+        );
+        let err = serde_json::from_str::<Link>(r#"{"kind":"blocks","from":"uwb-1","to":"uwb-1"}"#)
+            .unwrap_err();
+        assert!(err.to_string().contains("itself"), "{err}");
+        let ok: Link =
+            serde_json::from_str(r#"{"kind":"parent_of","from":"uwb-1","to":"uwb-2"}"#).unwrap();
+        assert_eq!(ok.kind(), LinkKind::ParentOf);
+    }
 }

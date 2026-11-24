@@ -20,14 +20,17 @@ pub use ids::{
     AgentId, ClaimEpoch, ClaimToken, IdError, IdempotencyKey, Machine, ProjectKey, TaskId,
     TaskNumber,
 };
-pub use lease::{LeaseLost, LeasePolicy, RenewDecision, decide_renewal};
+pub use lease::{
+    ClaimDecision, Credential, HolderAction, HolderDecision, HolderRefusal, Holding, LeaseLost,
+    LeasePolicy, RenewDecision, check_holder, decide_claim, decide_holder_action, decide_renewal,
+};
 pub use lifecycle::{Action, ClaimMode, RuleViolation, transition};
-pub use link::{Link, LinkKind};
+pub use link::{Link, LinkError, LinkKind};
 pub use note::{Note, NoteKind};
 pub use project::{Project, RepoMatch};
 pub use readiness::{NotReady, Readiness, ReadinessFacts, assess};
 pub use subscription::Subscription;
 pub use task::{
-    Blocked, BlockedOn, Claim, InvariantViolation, LastClaim, Outcome, Priority,
-    PriorityOutOfRange, Revision, Status, Task, TaskKind, Title, TitleError,
+    Blocked, BlockedOn, Claim, ClaimEnd, Closure, InvariantViolation, LastClaim, Outcome, Priority,
+    PriorityOutOfRange, Revision, Status, Task, TaskKind, TaskParts, TaskState, Title, TitleError,
 };
