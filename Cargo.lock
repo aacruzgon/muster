@@ -221,6 +221,7 @@ dependencies = [
  "muster-core",
  "serde",
  "serde_json",
+ "thiserror",
  "utoipa",
 ]
 
@@ -255,11 +256,13 @@ dependencies = [
 name = "musterd"
 version = "0.1.0"
 dependencies = [
+ "clap",
  "jiff",
  "muster-api",
  "muster-core",
  "muster-store",
  "serde",
+ "serde_json",
 ]
 
 [[package]]

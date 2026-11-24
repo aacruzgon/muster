@@ -1,6 +1,6 @@
 [package]
 name = "musterd"
-description = "The Muster server: HTTP API, lease reaper, notifier and backup jobs."
+description = "The Muster server: HTTP API, lease reaper and notifier; `musterd admin` for migrations, restores and tokens."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,6 +12,7 @@ muster-store.workspace = true
 muster-api.workspace = true
 serde.workspace = true
 jiff.workspace = true
+clap.workspace = true
 
 [lints]
 workspace = true
@@ -19,3 +20,6 @@ workspace = true
 [[bin]]
 name = "musterd"
 path = "src/main.rs"
+
+[dev-dependencies]
+serde_json.workspace = true
