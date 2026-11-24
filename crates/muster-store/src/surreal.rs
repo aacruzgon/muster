@@ -916,7 +916,11 @@ async fn read_clock_at(
         generation,
     };
     if let ClockCheck::Behind { by } = reading.check {
-        tracing::warn!(%by, "the clock is behind the change feed; writes must wait");
+        tracing::warn!(
+            %by,
+            lag_is_lower_bound = reading.lag_is_lower_bound,
+            "the clock is behind the change feed; writes must wait"
+        );
     }
     Ok(reading)
 }
