@@ -110,21 +110,83 @@ fn an_edit_with_nothing_to_change_is_exit_1_and_nothing_is_sent() {
     assert_eq!(stub.requests(), 1);
 }
 
+/// Points the checkout's `origin` at `url`.
+fn set_origin(r: &Rig, url: &str) {
+    let status = std::process::Command::new("git")
+        .arg("-C")
+        .arg(r.work())
+        .args(["remote", "set-url", "origin", url])
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+#[test]
+fn a_remote_on_a_self_hosted_server_keeps_the_case_of_its_path() {
+    let r = Rig::new();
+    r.add_project("uwb");
+    r.add_project("web");
+    r.init_repo("git@git.example.com:Org/Repo.git");
+    r.json(&["project", "map", "uwb"]);
+    // The host ignores case; the path, on a host not known to, does not.
+    set_origin(&r, "https://GIT.Example.com/Org/Repo");
+    assert_eq!(r.json(&["create", "t"])["id"], "uwb-1");
+    set_origin(&r, "https://git.example.com/org/repo");
+    let run = r.run(&["--json", "create", "t"]);
+    assert_eq!(run.code, 1, "{run:?}");
+    assert!(
+        run.problem()["detail"]
+            .as_str()
+            .unwrap()
+            .contains("project")
+    );
+    // It is another repository, which another project can map.
+    r.json(&["project", "map", "web"]);
+    assert_eq!(r.json(&["create", "t"])["id"], "web-1");
+    // GitHub ignores case in the path, so the same two spellings are one repository there.
+    set_origin(&r, "git@github.com:Org/Repo.git");
+    r.json(&["project", "map", "uwb"]);
+    set_origin(&r, "https://github.com/org/repo");
+    let run = r.run(&["--json", "project", "map", "web"]);
+    assert_eq!(run.code, 1, "{run:?}");
+    assert!(run.problem()["detail"].as_str().unwrap().contains("uwb"));
+}
+
+#[test]
+fn a_remote_a_project_maps_is_refused_to_another_and_a_repeat_maps_nothing_new() {
+    let r = Rig::new();
+    r.add_project("uwb");
+    r.add_project("web");
+    r.init_repo("git@github.com:aacruzgon/uwb.git");
+    r.json(&["project", "map", "uwb"]);
+    // The same project again, in another spelling: still one repo.
+    set_origin(&r, "https://GitHub.com/AACruzgon/UWB");
+    r.json(&["project", "map", "uwb"]);
+    let repos = r.json(&["project", "list"]);
+    let uwb = repos["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["key"] == "uwb")
+        .unwrap();
+    assert_eq!(uwb["repos"].as_array().unwrap().len(), 1, "{repos}");
+    // Another project is refused, and says which holds it.
+    let run = r.run(&["--json", "project", "map", "web"]);
+    assert_eq!(run.code, 1, "{run:?}");
+    assert!(run.problem()["detail"].as_str().unwrap().contains("uwb"));
+    // A path is one project's per machine and path.
+    r.json(&["project", "map", "uwb", "--path"]);
+    let run = r.run(&["--json", "project", "map", "web", "--path"]);
+    assert_eq!(run.code, 1, "{run:?}");
+}
+
 #[test]
 fn a_remote_matches_whatever_its_case_and_an_ssh_host_alias_needs_a_path_mapping() {
     let r = Rig::new();
     r.add_project("uwb");
     r.init_repo("git@GitHub.com:AACruzgon/Muster.git");
     r.json(&["project", "map", "uwb"]);
-    let set_origin = |url: &str| {
-        let status = std::process::Command::new("git")
-            .arg("-C")
-            .arg(r.work())
-            .args(["remote", "set-url", "origin", url])
-            .status()
-            .unwrap();
-        assert!(status.success());
-    };
+    let set_origin = |url: &str| set_origin(&r, url);
     set_origin("https://github.com/aacruzgon/muster");
     assert_eq!(r.json(&["create", "t"])["id"], "uwb-1");
     // An ssh host alias is no host name: the remote maps nothing, and the command says so.

@@ -186,6 +186,13 @@ cases! {
         r.add_project("uwb");
         r.run(&["--json", "create", "Which project?"])
     }
+    error_bad_input_repo_mapped: "errors/1-project-map-held", "problem", 1, |r| {
+        r.add_project("uwb");
+        r.add_project("web");
+        r.init_repo("git@github.com:aacruzgon/uwb.git");
+        r.json(&["project", "map", "uwb"]);
+        r.run(&["--json", "project", "map", "web"])
+    }
     error_bad_input_command_line: "errors/1-command-line", "problem", 1, |r| {
         r.run(&["--json", "show"])
     }
