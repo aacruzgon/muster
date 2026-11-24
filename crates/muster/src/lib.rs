@@ -26,6 +26,7 @@ use muster_api::Problem;
 use muster_core::ExitCode;
 
 use crate::cli::{Cli, parse_error_exit};
+use crate::commands::Output;
 use crate::config::Environment;
 
 /// Runs `muster` with `args` (the program's name first) in `env`, prints what the
@@ -39,24 +40,25 @@ pub fn run(
     env: &Environment,
 ) -> ExitCode {
     let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
+    let output = |json: bool| if json { Output::Json } else { Output::Human };
     let cli = match Cli::parse_with_claim(args.iter().cloned(), &env.claim) {
         Ok(cli) => cli,
-        Err(e) => return refuse(&e, args.iter().any(|a| a == "--json")),
+        Err(e) => return refuse(&e, output(args.iter().any(|a| a == "--json"))),
     };
     match commands::run(&cli, env) {
         Ok(()) => ExitCode::Ok,
         Err(e) => {
             let problem = e.problem();
-            print_problem(&problem, cli.globals.json);
+            print_problem(&problem, output(cli.globals.json));
             problem.code()
         }
     }
 }
 
 /// Reports a command line clap stopped at, and the exit code it ends in.
-fn refuse(e: &clap::Error, json: bool) -> ExitCode {
+fn refuse(e: &clap::Error, output: Output) -> ExitCode {
     let code = parse_error_exit(e);
-    let problem = (json && code != ExitCode::Ok)
+    let problem = (output == Output::Json && code != ExitCode::Ok)
         .then(|| {
             // clap's text is `error: <what>`, a blank line, then usage.
             let text = e.render().to_string();
@@ -66,7 +68,7 @@ fn refuse(e: &clap::Error, json: bool) -> ExitCode {
         })
         .flatten();
     match problem {
-        Some(p) => print_problem(&p, true),
+        Some(p) => print_problem(&p, Output::Json),
         // clap prints help and version on stdout and refusals on stderr.
         None => {
             let _ = e.print();
@@ -76,14 +78,13 @@ fn refuse(e: &clap::Error, json: bool) -> ExitCode {
 }
 
 /// Prints a problem on stderr: the object on one line, or `muster: <detail>`.
-fn print_problem(problem: &Problem, json: bool) {
+fn print_problem(problem: &Problem, output: Output) {
     let mut stderr = std::io::stderr().lock();
     // Nothing to do if stderr itself is gone.
-    let _ = if json {
-        serde_json::to_writer(&mut stderr, problem)
+    let _ = match output {
+        Output::Json => serde_json::to_writer(&mut stderr, problem)
             .map_err(std::io::Error::from)
-            .and_then(|()| writeln!(stderr))
-    } else {
-        writeln!(stderr, "muster: {}", problem.detail())
+            .and_then(|()| writeln!(stderr)),
+        Output::Human => writeln!(stderr, "muster: {}", problem.detail()),
     };
 }
