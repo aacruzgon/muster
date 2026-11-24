@@ -41,6 +41,12 @@ metrics = "0.24.6"
 metrics-exporter-prometheus = { version = "0.18.3", default-features = false }
 socket2 = { version = "0.6.5", features = ["all"] }
 toml = "1.2.2"
+# HTTP over a Unix socket: D1 asks tailscaled's LocalAPI for WhoIs on Linux
+# (docs/security.md, "Who can reach what"), and the server tests read response bodies. All three
+# are already in the graph through axum.
+hyper = { version = "1.13.0", default-features = false, features = ["client", "http1"] }
+hyper-util = { version = "0.1.21", default-features = false, features = ["tokio"] }
+http-body-util = "0.1.5"
 # Machine-token hashes and the request hash are SHA-256 (docs/security.md, docs/data-model.md).
 sha2 = "0.11.1"
 subtle = "2.6.1"
@@ -55,7 +61,6 @@ ureq = { version = "3.5.2", default-features = false, features = ["json"] }
 proptest = "1.12.0"
 insta = "1.49.0"
 tempfile = "3.27.0"
-http-body-util = "0.1.5"
 
 # Lints (docs/development/rust-style.md, rule 2). One table for the whole workspace:
 # Muster's crates ship together, so the uwb-positioning reason for per-crate tables
