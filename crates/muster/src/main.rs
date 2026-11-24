@@ -290,15 +290,66 @@ struct TokenArgs {
 
 /// The claim token while you hold the task, or `--force` to act on a task another
 /// agent holds.
+///
+/// `MUSTER_TOKEN` isn't read by clap here: clap counts a value from the environment
+/// as given, so `--force` would conflict with the token `rex-agent` sets for every
+/// worker. [`HolderArgs::with_env_token`] reads it instead, and only without `--force`.
 #[derive(Debug, Args)]
 struct HolderArgs {
-    /// The claim token, while you hold the task; `rex-agent` sets `MUSTER_TOKEN`.
-    #[arg(long, env = "MUSTER_TOKEN")]
+    /// The claim token, while you hold the task; `MUSTER_TOKEN` when absent, which
+    /// `rex-agent` sets for its workers.
+    #[arg(long)]
     token: Option<String>,
     /// Act on a task another agent holds, without its token: its claim ends as
     /// released, and the holder gets "lease lost" (exit 4). Closes with any outcome.
+    /// Refused with `--token`; a `MUSTER_TOKEN` in the environment is ignored.
     #[arg(long, conflicts_with = "token")]
     force: bool,
+}
+
+impl HolderArgs {
+    /// Fills the token from `MUSTER_TOKEN` (`env`) when neither `--token` nor
+    /// `--force` was given. Under `--force` the environment's token is ignored: it is
+    /// the calling worker's claim on its own task, not on the one being forced.
+    fn with_env_token(mut self, env: Option<String>) -> Self {
+        if !self.force && self.token.is_none() {
+            self.token = env;
+        }
+        self
+    }
+}
+
+impl Cli {
+    /// The command line with `MUSTER_TOKEN` (`env`) applied where clap doesn't read
+    /// it ([`HolderArgs`]).
+    fn with_env_token(mut self, env: Option<String>) -> Self {
+        self.command = match self.command {
+            Command::Close {
+                id,
+                holder,
+                outcome,
+                report,
+            } => Command::Close {
+                id,
+                holder: holder.with_env_token(env),
+                outcome,
+                report,
+            },
+            Command::Block {
+                id,
+                holder,
+                on,
+                reason,
+            } => Command::Block {
+                id,
+                holder: holder.with_env_token(env),
+                on,
+                reason,
+            },
+            other => other,
+        };
+        self
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -402,7 +453,7 @@ fn parse_error_exit(e: &clap::Error) -> muster_core::ExitCode {
 
 fn main() -> std::process::ExitCode {
     let cli = match Cli::try_parse() {
-        Ok(cli) => cli,
+        Ok(cli) => cli.with_env_token(std::env::var("MUSTER_TOKEN").ok()),
         Err(e) => {
             let _ = e.print();
             return std::process::ExitCode::from(parse_error_exit(&e).code());
@@ -482,6 +533,41 @@ mod tests {
         }
         assert_eq!(refused(&["--help"]), muster_core::ExitCode::Ok);
         assert_eq!(refused(&["--version"]), muster_core::ExitCode::Ok);
+    }
+
+    #[test]
+    fn muster_token_fills_a_missing_token_except_under_force() {
+        let holder = |args: &[&str], env: Option<&str>| {
+            let cli = Cli::try_parse_from(std::iter::once("muster").chain(args.iter().copied()))
+                .unwrap()
+                .with_env_token(env.map(str::to_owned));
+            match cli.command {
+                Command::Block { holder, .. } | Command::Close { holder, .. } => {
+                    (holder.token, holder.force)
+                }
+                other => panic!("{other:?}"),
+            }
+        };
+        let block = ["block", "uwb-1", "--on", "person", "--reason", "r"];
+        let forced = [
+            "block", "uwb-1", "--force", "--on", "person", "--reason", "r",
+        ];
+        let explicit = ["close", "uwb-1", "--token", "mine"];
+        assert_eq!(holder(&block, Some("env")), (Some("env".to_owned()), false));
+        assert_eq!(holder(&block, None), (None, false));
+        assert_eq!(holder(&forced, Some("env")), (None, true));
+        assert_eq!(
+            holder(&explicit, Some("env")),
+            (Some("mine".to_owned()), false)
+        );
+        // clap itself must not read MUSTER_TOKEN for these, or `--force` conflicts.
+        let cmd = Cli::command();
+        let block_cmd = cmd.find_subcommand("block").unwrap();
+        let token = block_cmd
+            .get_arguments()
+            .find(|a| a.get_id() == "token")
+            .unwrap();
+        assert_eq!(token.get_env(), None);
     }
 
     #[test]
