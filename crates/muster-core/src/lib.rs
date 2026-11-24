@@ -11,6 +11,7 @@ mod link;
 mod note;
 mod project;
 mod readiness;
+mod search;
 mod subscription;
 mod task;
 
@@ -32,6 +33,7 @@ pub use link::{Link, LinkError, LinkKind};
 pub use note::{Note, NoteKind};
 pub use project::{Project, RepoMatch};
 pub use readiness::{NotReady, Readiness, ReadinessFacts, assess};
+pub use search::{SearchField, SearchText, SearchTextError};
 pub use subscription::{NoticeKind, Subscription};
 pub use task::{
     Blocked, BlockedOn, Claim, ClaimEnd, Closure, InvariantViolation, LastClaim, Outcome, Priority,
