@@ -82,6 +82,7 @@ DEFINE FIELD IF NOT EXISTS rev         ON task TYPE u32 DEFAULT 1;    -- bumped 
 DEFINE FIELD IF NOT EXISTS created_at  ON task TYPE datetime VALUE time::now() READONLY;
 DEFINE FIELD IF NOT EXISTS updated_at  ON task TYPE datetime VALUE time::now();
 DEFINE INDEX IF NOT EXISTS task_status ON task FIELDS project, status, priority;
+DEFINE EVENT IF NOT EXISTS no_task_delete ON task WHEN $event = 'DELETE' THEN { THROW 'tasks are never deleted' };
 
 -- Edges, task to task, each pair at most once
 DEFINE TABLE IF NOT EXISTS blocks TYPE RELATION FROM task TO task ENFORCED SCHEMAFULL;
@@ -124,6 +125,10 @@ DEFINE FIELD IF NOT EXISTS before  ON event TYPE option<object> FLEXIBLE;  -- th
 DEFINE FIELD IF NOT EXISTS after   ON event TYPE option<object> FLEXIBLE;
 DEFINE FIELD IF NOT EXISTS at      ON event TYPE datetime;  -- musterd's clock
 DEFINE INDEX IF NOT EXISTS event_task ON event FIELDS task, task_rev, task_seq UNIQUE;  -- a task's history, in order
+-- never updated; deleted only past the 365-day retention, by the archive job (docs/backup-and-recovery.md)
+DEFINE EVENT IF NOT EXISTS append_only ON event
+  WHEN $event = 'UPDATE' OR ($event = 'DELETE' AND $before.at > time::now() - 365d)
+  THEN { THROW 'events are append-only' };
 
 -- subscription:['mac:alancruz-ad', project:uwb], or [address, NONE] for every project
 DEFINE TABLE IF NOT EXISTS subscription SCHEMAFULL;
@@ -185,7 +190,7 @@ DEFINE EVENT IF NOT EXISTS append_only ON event
   THEN { THROW 'events are append-only' };
 ```
 
-S1b adds both to `0001_init.surql` and to the sketch above in one change ([Roadmap](roadmap.md#phase-1-server-and-cli-core)): S1's test keeps the sketch and the file statement for statement alike, so neither can carry them alone.
+Both are in `0001_init.surql` and in the sketch above, added together by S1b ([Roadmap](roadmap.md#phase-1-server-and-cli-core)): S1's test keeps the sketch and the file statement for statement alike, so neither can carry them alone.
 
 - **No task is ever deleted.** `DELETE task:['uwb', 1]` fails with "tasks are never deleted", and inside `BEGIN` the `COMMIT` fails.
 - **Events are append-only, apart from the archive.** Every update of an event is refused, by `UPDATE`, `UPSERT`, `MERGE` and `INSERT ... ON DUPLICATE KEY UPDATE` alike, whatever its age. A delete is refused unless the event is older than 365 days, the retention [Backup](backup-and-recovery.md#event-retention) sets: the guard's `365d` must equal it, so a change to the retention changes the guard in the same migration, and the archive job deletes only events past it. One young event in a delete refuses the whole delete. `INFO FOR TABLE` reads the duration back as `1y`.
