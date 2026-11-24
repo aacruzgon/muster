@@ -10,12 +10,15 @@
 //! no `musterd` build carries.
 //!
 //! What it reads, and what it can't:
-//! - Each literal alone, and each `concat!(...)` of literals and of `const NAME: &str = "..."`s
-//!   declared in the same file, joined, so `concat!("DEFINE ", "TABLE x")` is caught.
-//! - Not caught: a keyword built at run time (`format!`, `push_str`, `String` joins), a
-//!   `concat!` argument that is anything but a literal or a `&str` const of the same file (a
-//!   const from another file, a macro), and text read from a file. It guards against accident,
-//!   not a determined editor: the editor role is what limits `musterd` in the end
+//! - Each literal alone, with its escapes read (`\n`, `\x20`, `\u{20}`, a line continuation),
+//!   and each `concat!(...)` of literals and nested `concat!`s, joined, so `concat!("DEFINE ",
+//!   "TABLE x")` is caught. Rust's `concat!` takes only literals, so a const can't be split
+//!   into one; the joining of same-file `&str` consts in [`concat_at`] never meets compiling
+//!   code.
+//! - Not caught: a keyword built at run time (`format!`, `push_str`, `String` joins), one
+//!   split by another macro inside `concat!` (`stringify!`) or by a SurrealQL comment
+//!   (`DEFINE /* */ TABLE`), and text read from a file. It guards against accident, not a
+//!   determined editor: the editor role is what limits `musterd` in the end
 //!   (docs/security.md), and review reads the queries.
 
 use std::path::{Path, PathBuf};
@@ -334,10 +337,7 @@ fn skip_item(tokens: &[Token], mut i: usize) -> usize {
 fn schema_statements(text: &str) -> Vec<String> {
     // Escapes are left as written, so `\n` is a backslash and an `n`: read it as the space it is,
     // or `;\nDEFINE` would read as the word `nDEFINE`.
-    let text = text
-        .replace("\\n", " ")
-        .replace("\\t", " ")
-        .replace("\\r", " ");
+    let text = unescaped(text);
     let words: Vec<String> = text
         .split(|c: char| !(c.is_alphanumeric() || c == '_'))
         .filter(|w| !w.is_empty())
@@ -348,6 +348,46 @@ fn schema_statements(text: &str) -> Vec<String> {
         .filter(|w| VERBS.contains(&w[0].as_str()) && TARGETS.contains(&w[1].as_str()))
         .map(|w| format!("{} {}", w[0], w[1]))
         .collect()
+}
+
+/// `text`, a literal as written, with its escapes read as what they write: `\n`, `\t`, `\r` and
+/// `\0` as a space, `\xHH` and `\u{...}` as their character (`DEFINE\x20TABLE` is `DEFINE
+/// TABLE`), a line continuation as a space, and `\\`, `\"` and `\'` as themselves. A raw
+/// string is read the same way, which can only find more.
+fn unescaped(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('x') => {
+                let hex: String = chars.by_ref().take(2).collect();
+                out.push(
+                    u32::from_str_radix(&hex, 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                        .unwrap_or(' '),
+                );
+            }
+            Some('u') if chars.peek() == Some(&'{') => {
+                let hex: String = chars.by_ref().skip(1).take_while(|c| *c != '}').collect();
+                let hex = hex.replace('_', "");
+                out.push(
+                    u32::from_str_radix(&hex, 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                        .unwrap_or(' '),
+                );
+            }
+            Some(c @ ('\\' | '"' | '\'')) => out.push(c),
+            // `\n`, `\t`, `\r`, `\0`, a continuation, and anything else: a separator.
+            _ => out.push(' '),
+        }
+    }
+    out
 }
 
 /// Every `.rs` file under `dir`.
@@ -497,12 +537,34 @@ fn the_check_catches_a_keyword_split_across_literals_in_concat() {
     );
 }
 
-/// An escaped newline or tab before a keyword is whitespace, not part of the word.
+/// An escaped newline or tab before a keyword is whitespace, not part of the word, and so is
+/// a space or newline written as a hex or Unicode escape, or a line continuation.
 #[test]
 fn a_keyword_after_an_escape_is_still_a_keyword() {
     let caught = r#"
         const A: &str = "SELECT 1;\nDEFINE TABLE x";
         const B: &str = "SELECT 1;\tremove index i on t";
+        const C: &str = "SELECT 1;DEFINE\x20TABLE x";
+        const D: &str = "SELECT 1;\u{a}ALTER\u{0020}FIELD x ON t";
+        const E: &str = "SELECT 1;REMOVE\
+                         EVENT e ON t";
     "#;
-    assert_eq!(findings(caught), ["2: DEFINE TABLE", "3: REMOVE INDEX"]);
+    assert_eq!(
+        findings(caught),
+        [
+            "2: DEFINE TABLE",
+            "3: REMOVE INDEX",
+            "4: DEFINE TABLE",
+            "5: ALTER FIELD",
+            "6: REMOVE EVENT"
+        ]
+    );
+    // An escaped letter is still a letter, and an escaped quote or backslash a separator.
+    assert_eq!(unescaped(r"DEF\x49NE"), "DEFINE");
+    assert_eq!(unescaped(r#"a\"b\\c\'d"#), r#"a"b\c'd"#);
+    let missed = r#"
+        const F: &str = "SELECT \"define\" FROM task";
+        const G: &str = "SELECT 1;\\nDEFINE_TABLE";
+    "#;
+    assert_eq!(findings(missed), Vec::<String>::new());
 }
