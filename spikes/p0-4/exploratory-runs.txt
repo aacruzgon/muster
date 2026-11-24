@@ -1,0 +1,44 @@
+# Earlier runs of the same program (before the settle-window option and the final report format), 8 writers, 60 s unless noted. Kept for the tally in the report.
+## load60
+committed throughput 124 commits/s (175 task rows/s)
+  repeated versionstamps: 0; strictly increasing in read order: True; missed by the follower: 0; seen but not in final feed: 0
+  repeated versionstamps: 0; strictly increasing in read order: True; missed by the follower: 1; seen but not in final feed: 0
+  committed changes expected 7422, seen 7421: LOST 1, REPEATED 0, UNEXPECTED 0, from conflicted txns 0, from unknown-outcome txns 0
+RESULT: FAIL
+## rep1
+committed throughput 79 commits/s (109 task rows/s)
+  repeated versionstamps: 0; strictly increasing in read order: True; missed by the follower: 0; seen but not in final feed: 0
+  repeated versionstamps: 0; strictly increasing in read order: True; missed by the follower: 0; seen but not in final feed: 0
+    late: 117670045065936896 newest seen then: 117670045066330112
+RESULT: FAIL
+## rep2
+committed throughput 67 commits/s (95 task rows/s)
+  repeated versionstamps: 0; strictly increasing in read order: True; missed by the follower: 0; seen but not in final feed: 0
+  repeated versionstamps: 0; strictly increasing in read order: True; missed by the follower: 0; seen but not in final feed: 0
+RESULT: PASS
+## rep3
+committed throughput 69 commits/s (99 task rows/s)
+  repeated versionstamps: 0; strictly increasing in read order: True; missed by the follower: 0; seen but not in final feed: 0
+  repeated versionstamps: 0; strictly increasing in read order: True; missed by the follower: 0; seen but not in final feed: 0
+    late: 117670051763781632 newest seen then: 117670051763781633
+    late: 117670051763781632 newest seen then: 117670051763781633
+RESULT: FAIL
+## rep4
+committed throughput 98 commits/s (137 task rows/s)
+  repeated versionstamps: 0; strictly increasing in read order: True; missed by the follower: 0; seen but not in final feed: 0
+  MISSED vs 117670056430206977: position 1721 of 5864 in the final feed, neighbours' stamp deltas [-1, 1179647], follower cursor ended at 117670058773905409
+  repeated versionstamps: 0; strictly increasing in read order: True; missed by the follower: 1; seen but not in final feed: 0
+  committed changes expected 5863, seen 5862: LOST 1, REPEATED 0, UNEXPECTED 0, from conflicted txns 0, from unknown-outcome txns 0
+    late: 117670058583457792 newest seen then: 117670058583916544
+RESULT: FAIL
+## rep5
+committed throughput 118 commits/s (166 task rows/s)
+  repeated versionstamps: 0; strictly increasing in read order: True; missed by the follower: 0; seen but not in final feed: 0
+  repeated versionstamps: 0; strictly increasing in read order: True; missed by the follower: 0; seen but not in final feed: 0
+    late: 117670059628691456 newest seen then: 117670059628888064
+RESULT: FAIL
+## h0
+committed throughput 121 commits/s (172 task rows/s)
+  repeated versionstamps: 0; strictly increasing in read order: True; missed by the follower: 0; seen but not in final feed: 0
+  repeated versionstamps: 0; strictly increasing in read order: True; missed by the follower: 0; seen but not in final feed: 0
+RESULT: PASS
