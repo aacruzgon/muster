@@ -88,12 +88,24 @@ fn the_admin_migrates_and_the_schema_applies_twice_cleanly() {
             .unwrap();
         assert_eq!(store.clock().check, ClockCheck::Ahead);
         assert_eq!(store.schema_drift().await.unwrap(), []);
-        // The golden was written from the embedded engine; the server reads the schema back
-        // the same way.
-        assert_eq!(
-            &migrate::read_schema(&admin).await.unwrap(),
-            muster_store::schema::SchemaSnapshot::expected()
-        );
+        // The golden of the definitions the binary expects, `schema/expected.json`, is what
+        // the migrations leave on a real server. This is its one writer:
+        // `MUSTER_UPDATE_GOLDENS=1 cargo test -p muster-store --all-features --test server`
+        // rewrites it (docs/development/rust-style.md, rule 19). The embedded engine reads it
+        // back the same way (`migrate`'s unit tests).
+        let found = migrate::read_schema(&admin).await.unwrap();
+        if std::env::var_os("MUSTER_UPDATE_GOLDENS").is_some() {
+            let text = serde_json::to_string_pretty(&found).unwrap() + "\n";
+            let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../schema/expected.json");
+            std::fs::write(path, text).unwrap();
+        } else {
+            assert_eq!(
+                &found,
+                muster_store::schema::SchemaSnapshot::expected(),
+                "schema/expected.json is stale: rewrite it with MUSTER_UPDATE_GOLDENS=1 \
+                 cargo test -p muster-store --all-features --test server"
+            );
+        }
     });
 }
 

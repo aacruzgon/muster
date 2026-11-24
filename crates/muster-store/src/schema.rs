@@ -102,9 +102,10 @@ pub const fn latest() -> SchemaVersion {
 // ---------------------------------------------------------------------------------------------
 
 /// The definitions [`latest`]'s schema holds, as SurrealDB 4.0.1 reads them back: the golden
-/// file `schema/expected.json`, which one test writes from the migrations (`MUSTER_UPDATE_GOLDENS=1
-/// cargo test -p muster-store`) and checks, on the embedded engine and on a real server. It is
-/// regenerated with each new migration and ships in the binary (docs/versioning.md).
+/// file `schema/expected.json`, which one test writes by applying the migrations to a scratch
+/// server (`MUSTER_UPDATE_GOLDENS=1 cargo test -p muster-store --all-features --test server`),
+/// and which the embedded engine is checked against too. It is regenerated with each new
+/// migration and ships in the binary (docs/versioning.md).
 pub const EXPECTED: &str = include_str!("../../../schema/expected.json");
 
 /// `INFO FOR DB`'s sections that aren't the schema: users are setup's (`define-users`), and

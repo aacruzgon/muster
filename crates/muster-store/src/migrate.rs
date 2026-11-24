@@ -1265,25 +1265,20 @@ mod tests {
     }
 
     /// The golden of the definitions the binary expects is what its migrations define, read
-    /// back from the embedded engine. `MUSTER_UPDATE_GOLDENS=1` rewrites it: the one writer
-    /// (docs/development/rust-style.md, rule 19).
+    /// back from the embedded engine too, byte for byte as its writer, the server test in
+    /// `tests/server.rs`, writes it.
     #[test]
     fn the_expected_schema_is_what_the_migrations_define() {
         run(|| async {
             let conn = conn().await;
             let _ = migrate(&conn).await.unwrap();
             let found = read_schema(&conn).await.unwrap();
-            let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../schema/expected.json");
             let text = serde_json::to_string_pretty(&found).unwrap() + "\n";
-            if std::env::var_os("MUSTER_UPDATE_GOLDENS").is_some() {
-                std::fs::write(path, &text).unwrap();
-                return;
-            }
             assert_eq!(
                 schema::EXPECTED,
                 text,
                 "schema/expected.json is stale: rewrite it with \
-                 MUSTER_UPDATE_GOLDENS=1 cargo test -p muster-store --all-features"
+                 MUSTER_UPDATE_GOLDENS=1 cargo test -p muster-store --all-features --test server"
             );
             assert_eq!(SchemaSnapshot::expected(), &found);
             assert_eq!(schema_drift(&conn).await.unwrap(), []);
