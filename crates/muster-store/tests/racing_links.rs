@@ -19,7 +19,7 @@ mod runtime;
 
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::Timestamp;
 use muster_core::{IdempotencyKey, Link, LinkKind, TaskId};
@@ -179,10 +179,26 @@ fn response<T>(_: &T) -> StoredResponse {
 // Through the store
 // ---------------------------------------------------------------------------------------------
 
+/// Installs [`ConflictCounter`], this process's only subscriber, once.
+fn count_conflicts() {
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| tracing::subscriber::set_global_default(ConflictCounter).unwrap());
+}
+
+/// Held by each test that counts the store's conflicts, for its whole run, so the conflicts
+/// it counts are its own.
+static COUNTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn counting() -> std::sync::MutexGuard<'static, ()> {
+    count_conflicts();
+    COUNTING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 #[test]
 fn racing_links_through_the_store_never_close_a_cycle() {
-    // This process's only subscriber: it counts the store's conflict retries.
-    tracing::subscriber::set_global_default(ConflictCounter).unwrap();
+    let _counting = counting();
     run(|| async {
         let Some(server) = migrated().await else {
             return;
@@ -387,5 +403,290 @@ fn without_the_counter_bump_racing_links_close_the_cycle() {
             .map(|(_, n)| n)
             .sum();
         assert_eq!(one_won, RUNS, "{outcomes:?}");
+    });
+}
+
+// ---------------------------------------------------------------------------------------------
+// Harder shapes: three racers, answered as some order of the three would answer them
+// ---------------------------------------------------------------------------------------------
+
+/// An edge between a run's four tasks: its kind, and its ends as indexes into them.
+type Edge = (LinkKind, usize, usize);
+
+/// What a link is answered, by the store or by the model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Answer {
+    Linked,
+    Exists,
+    SecondParent,
+    Cycle,
+}
+
+/// Whether following `kind`'s edges from `start` reaches `goal`.
+fn model_reaches(edges: &[Edge], kind: LinkKind, start: usize, goal: usize) -> bool {
+    let mut seen = [false; 4];
+    let mut stack = vec![start];
+    while let Some(at) = stack.pop() {
+        if at == goal {
+            return true;
+        }
+        if !core::mem::replace(&mut seen[at], true) {
+            stack.extend(
+                edges
+                    .iter()
+                    .filter(|(k, from, _)| *k == kind && *from == at)
+                    .map(|(_, _, to)| *to),
+            );
+        }
+    }
+    false
+}
+
+/// The model's answer to `new`, by `Store::link`'s rules in its order, adding the edge when it
+/// is linked.
+fn model_link(edges: &mut Vec<Edge>, new: Edge) -> Answer {
+    let (kind, from, to) = new;
+    let answer = if edges.contains(&new) {
+        Answer::Exists
+    } else if kind == LinkKind::ParentOf && edges.iter().any(|(k, _, t)| *k == kind && *t == to) {
+        Answer::SecondParent
+    } else if kind.is_acyclic() && model_reaches(edges, kind, to, from) {
+        Answer::Cycle
+    } else {
+        Answer::Linked
+    };
+    if answer == Answer::Linked {
+        edges.push(new);
+    }
+    answer
+}
+
+/// For each order of the three racers, the answers it gives them, in the racers' order, and
+/// the edges it ends with.
+fn serial_answers(initial: &[Edge], racers: &[Edge; 3]) -> Vec<([Answer; 3], BTreeSet<Edge>)> {
+    const ORDERS: [[usize; 3]; 6] = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+    ORDERS
+        .iter()
+        .map(|order| {
+            let mut edges = initial.to_vec();
+            let mut answers = [Answer::Linked; 3];
+            for &i in order {
+                answers[i] = model_link(&mut edges, racers[i]);
+            }
+            (answers, edges.into_iter().collect())
+        })
+        .collect()
+}
+
+/// Run `run`'s four tasks, with `initial`'s edges, written by root.
+async fn four_tasks(server: &ScratchServer, run: u32, initial: &[Edge]) -> [TaskId; 4] {
+    let ids: [TaskId; 4] = core::array::from_fn(|i| {
+        format!("race-{}", run * 4 + 1 + u32::try_from(i).unwrap())
+            .parse()
+            .unwrap()
+    });
+    let rec = |t: &TaskId| format!("task:['race', {}]", t.number);
+    let mut sql = String::new();
+    for t in &ids {
+        write!(
+            sql,
+            "CREATE {} SET project = project:race, title = '{t}';",
+            rec(t)
+        )
+        .unwrap();
+    }
+    for (kind, from, to) in initial {
+        write!(
+            sql,
+            "RELATE {}->{kind}->{};",
+            rec(&ids[*from]),
+            rec(&ids[*to])
+        )
+        .unwrap();
+    }
+    server.sql(&sql).await.unwrap();
+    ids
+}
+
+/// The edges of every kind out of `ids`, as indexes into them.
+async fn stored_edges(server: &ScratchServer, ids: &[TaskId; 4]) -> BTreeSet<Edge> {
+    let list = ids
+        .iter()
+        .map(|t| format!("task:['race', {}]", t.number))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let index = |n: u64| {
+        ids.iter()
+            .position(|t| u64::from(t.number.get()) == n)
+            .unwrap()
+    };
+    let mut stored = BTreeSet::new();
+    for kind in [
+        LinkKind::Blocks,
+        LinkKind::ParentOf,
+        LinkKind::RelatesTo,
+        LinkKind::Duplicates,
+    ] {
+        let found = server
+            .sql(&format!(
+                "SELECT record::id(in)[1] AS f, record::id(out)[1] AS t FROM {kind} \
+                 WHERE in IN [{list}];"
+            ))
+            .await
+            .unwrap();
+        for e in found[0].as_array().unwrap() {
+            stored.insert((
+                kind,
+                index(e["f"].as_u64().unwrap()),
+                index(e["t"].as_u64().unwrap()),
+            ));
+        }
+    }
+    stored
+}
+
+/// `RUNS` races of three concurrent `store.link` calls over `initial`'s edges, from run
+/// `base` on. Each run's answers, and the edges it leaves, must be those of some order of
+/// the three, so no run leaves a cycle or refuses a link no order would. Returns how often
+/// each set of answers came, and how many runs had a conflict.
+async fn race_three(
+    server: &ScratchServer,
+    store: &SurrealStore,
+    base: u32,
+    initial: &[Edge],
+    racers: [Edge; 3],
+) -> (BTreeMap<[Answer; 3], u32>, u32) {
+    let serial = serial_answers(initial, &racers);
+    let mut outcomes = BTreeMap::new();
+    let mut overlapped = 0;
+    for run in base..base + RUNS {
+        let ids = four_tasks(server, run, initial).await;
+        let gate = std::sync::Arc::new(Barrier::new(3));
+        let before = CONFLICTS.load(Ordering::SeqCst);
+        let mut racing = tokio::task::JoinSet::new();
+        for (i, (kind, from, to)) in racers.into_iter().enumerate() {
+            let (store, gate) = (store.clone(), gate.clone());
+            let link = Link::new(kind, ids[from].clone(), ids[to].clone()).unwrap();
+            racing.spawn(async move {
+                let c = ctx();
+                gate.wait().await;
+                (i, store.link(&c, link, &response).await)
+            });
+        }
+        let mut answers = [None; 3];
+        while let Some(joined) = racing.join_next().await {
+            let (i, got) = joined.unwrap();
+            answers[i] = Some(match got {
+                Ok(Written::Fresh(_)) => Answer::Linked,
+                Err(StoreError::LinkExists) => Answer::Exists,
+                Err(StoreError::SecondParent) => Answer::SecondParent,
+                Err(StoreError::Cycle) => Answer::Cycle,
+                other => panic!("run {run}, racer {i}: {other:?}"),
+            });
+        }
+        let answers = answers.map(Option::unwrap);
+        if CONFLICTS.load(Ordering::SeqCst) > before {
+            overlapped += 1;
+        }
+        let stored = stored_edges(server, &ids).await;
+        assert!(
+            serial.iter().any(|(a, e)| *a == answers && *e == stored),
+            "run {run}: {answers:?} leaving {stored:?} is no order's answer: {serial:?}"
+        );
+        let stored: Vec<Edge> = stored.into_iter().collect();
+        assert!(
+            stored
+                .iter()
+                .all(|(k, f, t)| !k.is_acyclic() || !model_reaches(&stored, *k, *t, *f)),
+            "run {run}: a cycle in {stored:?}"
+        );
+        *outcomes.entry(answers).or_default() += 1;
+    }
+    (outcomes, overlapped)
+}
+
+async fn store_on(server: &ScratchServer) -> SurrealStore {
+    SurrealStore::open(as_user(server, server.musterd().unwrap()))
+        .await
+        .unwrap()
+}
+
+/// docs/concurrency.md's square, `b->c` and `d->a`, with the racing pair `a->b` and `c->d`,
+/// and a third racer, `a->c`, which closes a cycle with `c->d` as well.
+#[test]
+fn three_racing_blocks_links_answer_as_some_order_of_them_would() {
+    let _counting = counting();
+    run(|| async {
+        let Some(server) = migrated().await else {
+            return;
+        };
+        let store = store_on(&server).await;
+        let b = LinkKind::Blocks;
+        let (outcomes, overlapped) = race_three(
+            &server,
+            &store,
+            0,
+            &[(b, 1, 2), (b, 3, 0)],
+            [(b, 0, 1), (b, 2, 3), (b, 0, 2)],
+        )
+        .await;
+        eprintln!("three racing blocks links: {outcomes:?}, {overlapped} runs conflicted");
+        assert!(overlapped > 0, "no run's links overlapped");
+    });
+}
+
+/// The square in `parent_of`, `b->c` and `d->a`, with the racing pair `a->b` and `c->d`, and
+/// a third racer, `c->b`: a second parent of `b` once `a->b` is in, and otherwise the cycle
+/// `b->c->b`, so the order of the store's refusals is raced too.
+#[test]
+fn three_racing_parent_links_answer_as_some_order_of_them_would() {
+    let _counting = counting();
+    run(|| async {
+        let Some(server) = migrated().await else {
+            return;
+        };
+        let store = store_on(&server).await;
+        let p = LinkKind::ParentOf;
+        let (outcomes, overlapped) = race_three(
+            &server,
+            &store,
+            0,
+            &[(p, 1, 2), (p, 3, 0)],
+            [(p, 0, 1), (p, 2, 3), (p, 2, 1)],
+        )
+        .await;
+        eprintln!("three racing parent links: {outcomes:?}, {overlapped} runs conflicted");
+        assert!(overlapped > 0, "no run's links overlapped");
+    });
+}
+
+/// Three parents race for one child: one links, and the other two are second parents.
+#[test]
+fn three_parents_racing_for_one_child_give_it_one() {
+    let _counting = counting();
+    run(|| async {
+        let Some(server) = migrated().await else {
+            return;
+        };
+        let store = store_on(&server).await;
+        let p = LinkKind::ParentOf;
+        let (outcomes, overlapped) =
+            race_three(&server, &store, 0, &[], [(p, 0, 3), (p, 1, 3), (p, 2, 3)]).await;
+        eprintln!("three parents for one child: {outcomes:?}, {overlapped} runs conflicted");
+        assert!(overlapped > 0, "no run's links overlapped");
+        for answers in outcomes.keys() {
+            assert_eq!(
+                answers.iter().filter(|a| **a == Answer::Linked).count(),
+                1,
+                "{answers:?}"
+            );
+        }
     });
 }
