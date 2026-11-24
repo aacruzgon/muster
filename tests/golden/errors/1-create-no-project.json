@@ -1,0 +1,7 @@
+{
+  "code": 1,
+  "detail": "no project: give --project, map this repo, or set MUSTER_PROJECT",
+  "status": 422,
+  "title": "Bad input or a refused rule",
+  "type": "https://muster.local/errors/bad-input"
+}

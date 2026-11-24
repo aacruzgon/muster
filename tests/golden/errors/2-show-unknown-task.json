@@ -1,0 +1,8 @@
+{
+  "code": 2,
+  "detail": "not found: task uwb-99",
+  "status": 404,
+  "task": "uwb-99",
+  "title": "Not found",
+  "type": "https://muster.local/errors/not-found"
+}

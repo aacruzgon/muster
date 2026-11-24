@@ -1,0 +1,8 @@
+{
+  "api_version": 1,
+  "min_cli_version": "0.1.0",
+  "now": "2026-01-01T00:00:00Z",
+  "schema_version": 1,
+  "server_version": "0.1.0",
+  "surrealdb_version": "memstore"
+}

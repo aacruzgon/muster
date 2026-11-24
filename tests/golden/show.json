@@ -1,0 +1,79 @@
+{
+  "events": [
+    {
+      "actor": {
+        "agent": "mac:human"
+      },
+      "after": {
+        "kind": "task",
+        "labels": [],
+        "priority": 2,
+        "status": "open",
+        "title": "Fix the relay"
+      },
+      "at": "2026-01-01T00:00:00Z",
+      "id": "event",
+      "task": "uwb-1",
+      "verb": "created"
+    },
+    {
+      "actor": {
+        "agent": "mac:human"
+      },
+      "after": {
+        "from": "uwb-1",
+        "kind": "blocks",
+        "to": "uwb-2"
+      },
+      "at": "2026-01-01T00:00:00Z",
+      "id": "event",
+      "task": "uwb-1",
+      "verb": "linked"
+    },
+    {
+      "actor": {
+        "agent": "mac:human"
+      },
+      "after": {
+        "author": "mac:human",
+        "kind": "finding"
+      },
+      "at": "2026-01-01T00:00:00Z",
+      "id": "event",
+      "task": "uwb-1",
+      "verb": "note_added"
+    }
+  ],
+  "links": [
+    {
+      "from": "uwb-1",
+      "kind": "blocks",
+      "to": "uwb-2"
+    }
+  ],
+  "notes": [
+    {
+      "author": "mac:human",
+      "body": "It drops frames.",
+      "created_at": "2026-01-01T00:00:00Z",
+      "kind": "finding",
+      "task": "uwb-1"
+    }
+  ],
+  "task": {
+    "acceptance": [],
+    "body": "",
+    "claim_epoch": 0,
+    "created_at": "2026-01-01T00:00:00Z",
+    "files": [],
+    "id": "uwb-1",
+    "kind": "task",
+    "labels": [],
+    "priority": 2,
+    "rev": 3,
+    "schema": "muster.task/1",
+    "status": "open",
+    "title": "Fix the relay",
+    "updated_at": "2026-01-01T00:00:00Z"
+  }
+}
