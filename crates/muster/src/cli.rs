@@ -434,7 +434,7 @@ pub enum ProjectCommand {
     /// Create a project.
     Add {
         /// Its key and task-id prefix, such as `uwb`.
-        key: String,
+        key: ProjectKey,
         /// A readable name.
         #[arg(long)]
         name: String,
@@ -445,7 +445,7 @@ pub enum ProjectCommand {
     /// path on this machine.
     Map {
         /// The project's key.
-        key: String,
+        key: ProjectKey,
         /// Map this checkout's path on this machine instead of its remote.
         #[arg(long)]
         path: bool,
@@ -708,6 +708,10 @@ mod tests {
         assert!(!parses(&["graph", "uwb-1", "--depth", "0"]));
         assert!(!parses(&["create", "t", "-p", "5"]));
         assert!(!parses(&["ready", "--project", "Bad"]));
+        assert!(parses(&["project", "add", "uwb", "--name", "UWB"]));
+        assert!(!parses(&["project", "add", "Bad", "--name", "UWB"]));
+        assert!(parses(&["project", "map", "uwb"]));
+        assert!(!parses(&["project", "map", "1x", "--path"]));
     }
 
     #[test]
