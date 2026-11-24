@@ -1,0 +1,1190 @@
+//! The blocking HTTP client of `musterd`'s `/v1` API (docs/cli-and-api.md, "The HTTP
+//! API"; docs/concurrency.md, "Retries and timeouts").
+//!
+//! - **Plain HTTP, no TLS, no proxy:** `musterd` is on the tailnet (docs/topology.md),
+//!   and `HTTP_PROXY` in a worker's environment must not carry the machine token
+//!   somewhere else. Redirects aren't followed, for the same reason.
+//! - **The CLI does the retrying.** A transport error or a timeout is retried until
+//!   the deadline (3 s, requirement N7), and only then is the server unreachable
+//!   (exit 6). A write carries one idempotency key, made when the write starts and
+//!   sent again with every retry, so a request the server did see is never applied
+//!   twice. An answer from the server, a problem included, ends the loop: `musterd`
+//!   retries its own conflicts, and "busy" (exit 5) is the caller's to repeat.
+//! - **Problems become errors.** An error response's `application/problem+json`
+//!   body is a `muster_api::Problem`; its code is the exit code.
+
+use core::time::Duration;
+use std::time::Instant;
+
+use muster_api::{
+    API_VERSION, HEADER_AGENT, HEADER_AGENT_KIND, HEADER_API_VERSION, HEADER_CLI_VERSION,
+    HEADER_IDEMPOTENCY_KEY, HEADER_MIN_CLI_VERSION, Method, Problem,
+};
+use muster_core::{AgentId, AgentKind, ExitCode, IdempotencyKey};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use ureq::http;
+
+use crate::config::{MachineToken, ServerUrl};
+
+/// This CLI's version, sent as `Muster-CLI-Version`.
+const CLI_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// How long a request may take, and how it is retried.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Policy {
+    /// The longest one attempt may take.
+    pub attempt: Duration,
+    /// The longest a request may take in all, retries included (N7: 3 s).
+    pub deadline: Duration,
+    /// The pause between attempts, jittered by half either way.
+    pub backoff: Duration,
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        Self {
+            attempt: Duration::from_secs(1),
+            deadline: Duration::from_secs(3),
+            backoff: Duration::from_millis(100),
+        }
+    }
+}
+
+/// A client of one `musterd`, acting as one agent.
+#[derive(Debug)]
+pub struct Client {
+    agent: ureq::Agent,
+    server: ServerUrl,
+    token: MachineToken,
+    identity: AgentId,
+    kind: Option<AgentKind>,
+    policy: Policy,
+}
+
+impl Client {
+    /// A client for `server`, authorised by this machine's `token`, naming `identity`
+    /// as the agent (`Muster-Agent`) and `kind` as what it is, when that is known.
+    pub fn new(
+        server: ServerUrl,
+        token: MachineToken,
+        identity: AgentId,
+        kind: Option<AgentKind>,
+    ) -> Self {
+        Self::with_policy(server, token, identity, kind, Policy::default())
+    }
+
+    /// As [`Client::new`], with another timeout and retry policy.
+    pub fn with_policy(
+        server: ServerUrl,
+        token: MachineToken,
+        identity: AgentId,
+        kind: Option<AgentKind>,
+        policy: Policy,
+    ) -> Self {
+        let config = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .max_redirects_will_error(false)
+            .proxy(None)
+            .user_agent(format!("muster/{CLI_VERSION}"))
+            .build();
+        Self {
+            agent: ureq::Agent::new_with_config(config),
+            server,
+            token,
+            identity,
+            kind,
+            policy,
+        }
+    }
+
+    /// The agent this client acts as.
+    pub const fn agent(&self) -> &AgentId {
+        &self.identity
+    }
+
+    /// `GET /v1{path}?{query}`, and its answer.
+    ///
+    /// `path` starts with `/` and holds only what needs no escaping: ids, which are
+    /// slugs. `query` pairs are escaped here.
+    ///
+    /// # Errors
+    /// [`ClientError`]: a problem from the server, or no answer before the deadline.
+    pub fn read<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+    ) -> Result<T, ClientError> {
+        self.send(Method::Get, path, query, None)
+    }
+
+    /// A write with a JSON `body`, and its answer. It takes a new idempotency key,
+    /// which every retry of this write repeats.
+    ///
+    /// # Errors
+    /// As [`Client::read`].
+    pub fn write<B: Serialize, T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: &B,
+    ) -> Result<T, ClientError> {
+        let body = serde_json::to_vec(body).map_err(ResponseError::Unencodable)?;
+        self.send(method, path, &[], Some(body))
+    }
+
+    /// A write without a body (`unblock`, an unlink), and its answer.
+    ///
+    /// # Errors
+    /// As [`Client::read`].
+    pub fn write_empty<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+    ) -> Result<T, ClientError> {
+        self.send(method, path, &[], None)
+    }
+
+    fn send<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        query: &[(&str, &str)],
+        body: Option<Vec<u8>>,
+    ) -> Result<T, ClientError> {
+        debug_assert!(path.starts_with('/'), "{path}");
+        let key = match method {
+            Method::Get => None,
+            _ => Some(new_key().map_err(ClientError::Key)?),
+        };
+        let request = Prepared {
+            method,
+            uri: format!("{}/v1{path}{}", self.server, query_string(query)),
+            body,
+            key,
+        };
+        interpret(&self.retrying(&request)?)
+    }
+
+    /// Sends `request` until the server answers, or the deadline passes.
+    fn retrying(&self, request: &Prepared) -> Result<Reply, ClientError> {
+        let start = Instant::now();
+        loop {
+            let remaining = self.policy.deadline.saturating_sub(start.elapsed());
+            let failure = match self.attempt(request, remaining.min(self.policy.attempt)) {
+                Ok(reply) => return Ok(reply),
+                Err(e) if is_transport(&e) => e,
+                Err(e) => return Err(ClientError::Request(e)),
+            };
+            let pause = jitter(self.policy.backoff);
+            if start.elapsed() + pause >= self.policy.deadline {
+                return Err(ClientError::Unreachable {
+                    server: self.server.clone(),
+                    deadline: self.policy.deadline,
+                    source: failure,
+                });
+            }
+            std::thread::sleep(pause);
+        }
+    }
+
+    /// One attempt: the request out, the whole answer in, within `timeout`.
+    fn attempt(&self, request: &Prepared, timeout: Duration) -> Result<Reply, ureq::Error> {
+        let mut builder = http::Request::builder()
+            .method(http_method(request.method))
+            .uri(&request.uri)
+            .header(
+                http::header::AUTHORIZATION,
+                format!("Bearer {}", self.token.expose()),
+            )
+            .header(http::header::ACCEPT, "application/json")
+            .header(HEADER_AGENT, self.identity.to_string())
+            .header(HEADER_CLI_VERSION, CLI_VERSION);
+        if let Some(kind) = self.kind.and_then(kind_text) {
+            builder = builder.header(HEADER_AGENT_KIND, kind);
+        }
+        if let Some(key) = &request.key {
+            // A Structured Field String, so quoted (IETF draft -09).
+            builder = builder.header(HEADER_IDEMPOTENCY_KEY, format!("\"{key}\""));
+        }
+        let mut response = if let Some(body) = &request.body {
+            let http = builder
+                .header(http::header::CONTENT_TYPE, "application/json")
+                .body(body.as_slice())?;
+            self.agent.run(
+                self.agent
+                    .configure_request(http)
+                    .timeout_global(Some(timeout))
+                    .build(),
+            )?
+        } else {
+            let http = builder.body(())?;
+            self.agent.run(
+                self.agent
+                    .configure_request(http)
+                    .timeout_global(Some(timeout))
+                    .build(),
+            )?
+        };
+        let header = |name: &str| {
+            response
+                .headers()
+                .get(name)
+                .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
+        };
+        let versions = Versions {
+            api: header(HEADER_API_VERSION),
+            min_cli: header(HEADER_MIN_CLI_VERSION),
+        };
+        let status = response.status().as_u16();
+        let body = response.body_mut().read_to_vec()?;
+        Ok(Reply {
+            status,
+            versions,
+            body,
+        })
+    }
+}
+
+/// A request ready to send: the same bytes, headers and key on every attempt.
+#[derive(Debug)]
+struct Prepared {
+    method: Method,
+    uri: String,
+    body: Option<Vec<u8>>,
+    key: Option<IdempotencyKey>,
+}
+
+/// What a server answered, read whole.
+#[derive(Debug)]
+struct Reply {
+    status: u16,
+    versions: Versions,
+    body: Vec<u8>,
+}
+
+/// The version headers of a response, as sent.
+#[derive(Debug, Default)]
+struct Versions {
+    api: Option<String>,
+    min_cli: Option<String>,
+}
+
+const fn http_method(m: Method) -> http::Method {
+    match m {
+        Method::Get => http::Method::GET,
+        Method::Post => http::Method::POST,
+        Method::Patch => http::Method::PATCH,
+        Method::Delete => http::Method::DELETE,
+    }
+}
+
+const fn kind_text(kind: AgentKind) -> Option<&'static str> {
+    match kind {
+        AgentKind::Claude => Some("claude"),
+        AgentKind::Codex => Some("codex"),
+        AgentKind::Human => Some("human"),
+        _ => None,
+    }
+}
+
+/// Whether an attempt failed on the way, so that a retry may succeed. Anything else
+/// (a malformed request, a refused redirect) fails the same way again.
+const fn is_transport(e: &ureq::Error) -> bool {
+    matches!(
+        e,
+        ureq::Error::Io(_)
+            | ureq::Error::Timeout(_)
+            | ureq::Error::HostNotFound
+            | ureq::Error::ConnectionFailed
+            | ureq::Error::Protocol(_)
+    )
+}
+
+/// `base` jittered by half either way, so retries from many agents don't align.
+fn jitter(base: Duration) -> Duration {
+    let ms = u64::try_from(base.as_millis()).unwrap_or(u64::MAX);
+    Duration::from_millis(fastrand::u64(ms / 2..=ms.saturating_add(ms / 2)))
+}
+
+/// A new idempotency key: 128 random bits as 32 lowercase hex digits.
+///
+/// # Errors
+/// When the operating system has no randomness to give.
+pub fn new_key() -> Result<IdempotencyKey, KeyError> {
+    let mut bytes = [0_u8; 16];
+    getrandom::fill(&mut bytes).map_err(KeyError::NoRandomness)?;
+    IdempotencyKey::new(hex::encode(bytes)).map_err(KeyError::NotAKey)
+}
+
+/// Why no idempotency key could be made.
+#[derive(Debug, thiserror::Error)]
+pub enum KeyError {
+    /// The operating system has no randomness to give.
+    #[error("the operating system has no randomness")]
+    NoRandomness(#[source] getrandom::Error),
+    /// 32 hex digits aren't a valid key. They always are; this is a bug if it happens.
+    #[error("32 hex digits aren't an idempotency key")]
+    NotAKey(#[source] muster_core::IdError),
+}
+
+/// `?k=v&k=v` with both sides escaped, or nothing for no pairs.
+fn query_string(pairs: &[(&str, &str)]) -> String {
+    let mut out = String::new();
+    for (i, (k, v)) in pairs.iter().enumerate() {
+        out.push(if i == 0 { '?' } else { '&' });
+        escape(k, &mut out);
+        out.push('=');
+        escape(v, &mut out);
+    }
+    out
+}
+
+/// Percent-encodes everything but RFC 3986's unreserved characters.
+fn escape(s: &str, out: &mut String) {
+    use core::fmt::Write as _;
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(b));
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+}
+
+/// Turns an answer into the value the caller wanted, or the error it ends in.
+fn interpret<T: DeserializeOwned>(reply: &Reply) -> Result<T, ClientError> {
+    check_versions(&reply.versions)?;
+    if (200..300).contains(&reply.status) {
+        // 204, and any success with nothing to say, is `null`: a `()`.
+        return if reply.body.is_empty() {
+            serde_json::from_value(serde_json::Value::Null)
+        } else {
+            serde_json::from_slice(&reply.body)
+        }
+        .map_err(|e| ResponseError::Unreadable(e).into());
+    }
+    match serde_json::from_slice::<Problem>(&reply.body) {
+        Ok(problem) => Err(ClientError::Server(problem)),
+        Err(_) => Err(ClientError::Status(reply.status)),
+    }
+}
+
+/// Refuses a server with a newer major API version, or one that no longer supports
+/// this CLI (exit 7).
+///
+/// Both headers are required. `musterd` sends them on every response, problems and
+/// refusals included (docs/cli-and-api.md, "Versions"), so an answer without one
+/// isn't from a `musterd` this CLI can trust to be compatible: letting it through
+/// would pass the check in exactly the case it is for.
+fn check_versions(v: &Versions) -> Result<(), VersionError> {
+    fn present<'a>(value: Option<&'a str>, header: &'static str) -> Result<&'a str, VersionError> {
+        value.map(str::trim).ok_or(VersionError::Missing { header })
+    }
+    let api = present(v.api.as_deref(), HEADER_API_VERSION)?;
+    let min = present(v.min_cli.as_deref(), HEADER_MIN_CLI_VERSION)?;
+    let api: u16 = api.parse().map_err(|_| VersionError::Unreadable {
+        header: HEADER_API_VERSION,
+    })?;
+    if api > API_VERSION {
+        return Err(VersionError::ServerNewer { server: api });
+    }
+    let min = SemVer::parse(min).ok_or(VersionError::Unreadable {
+        header: HEADER_MIN_CLI_VERSION,
+    })?;
+    let ours = SemVer::parse(CLI_VERSION).expect("CARGO_PKG_VERSION is a version");
+    if min > ours {
+        return Err(VersionError::CliTooOld {
+            min: min.to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// `major.minor.patch`; a pre-release or build suffix is ignored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct SemVer(u64, u64, u64);
+
+impl SemVer {
+    fn parse(s: &str) -> Option<Self> {
+        let core = s.trim().split(['-', '+']).next()?;
+        let mut parts = core.split('.');
+        let version = Self(
+            parts.next()?.parse().ok()?,
+            parts.next()?.parse().ok()?,
+            parts.next()?.parse().ok()?,
+        );
+        parts.next().is_none().then_some(version)
+    }
+}
+
+impl core::fmt::Display for SemVer {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{}.{}.{}", self.0, self.1, self.2)
+    }
+}
+
+/// Why a request failed.
+#[derive(Debug, thiserror::Error)]
+pub enum ClientError {
+    /// The server answered with a problem.
+    #[error("the server refused the request")]
+    Server(Problem),
+    /// No answer before the deadline.
+    #[error("no answer from {server} within {deadline:?}")]
+    Unreachable {
+        /// The server.
+        server: ServerUrl,
+        /// The deadline.
+        deadline: Duration,
+        /// The last attempt's failure.
+        #[source]
+        source: ureq::Error,
+    },
+    /// The server and this CLI can't work together.
+    #[error(transparent)]
+    Version(#[from] VersionError),
+    /// The server's answer isn't one this CLI understands.
+    #[error(transparent)]
+    Response(#[from] ResponseError),
+    /// An error status without a problem object.
+    #[error("the server answered HTTP {0} without a problem object")]
+    Status(u16),
+    /// The request couldn't be made, for a reason a retry won't change.
+    #[error("the request couldn't be made")]
+    Request(#[source] ureq::Error),
+    /// No idempotency key could be made.
+    #[error("no idempotency key")]
+    Key(#[source] KeyError),
+}
+
+impl ClientError {
+    /// The exit code: a problem's own, 6 for no answer, 7 for a version mismatch, and
+    /// for an answer without a problem object, the status's meaning. 9 for the rest.
+    pub fn exit_code(&self) -> ExitCode {
+        match self {
+            Self::Server(p) => p.code(),
+            Self::Unreachable { .. } | Self::Status(502..=504) => ExitCode::Unreachable,
+            Self::Version(_) | Self::Status(426) => ExitCode::VersionMismatch,
+            Self::Status(401 | 403) => ExitCode::Unauthorized,
+            Self::Status(_) | Self::Response(_) | Self::Request(_) | Self::Key(_) => {
+                ExitCode::Internal
+            }
+        }
+    }
+}
+
+/// A version mismatch between this CLI and the server (exit 7).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum VersionError {
+    /// The server's API major version is newer than this CLI's.
+    #[error("the server speaks API version {server}, newer than this CLI's {API_VERSION}")]
+    ServerNewer {
+        /// The server's.
+        server: u16,
+    },
+    /// The server no longer supports this CLI.
+    #[error("the server needs CLI {min} or newer, and this is {CLI_VERSION}")]
+    CliTooOld {
+        /// The oldest CLI the server supports.
+        min: String,
+    },
+    /// The answer has no version header: it isn't from a `musterd`.
+    #[error("the server's answer has no {header} header")]
+    Missing {
+        /// The header.
+        header: &'static str,
+    },
+    /// A version header that isn't a version.
+    #[error("the server's {header} header isn't a version")]
+    Unreadable {
+        /// The header.
+        header: &'static str,
+    },
+}
+
+/// A body that can't be encoded, or an answer that can't be decoded.
+#[derive(Debug, thiserror::Error)]
+pub enum ResponseError {
+    /// The request body couldn't be written as JSON.
+    #[error("the request body couldn't be encoded")]
+    Unencodable(#[source] serde_json::Error),
+    /// The answer isn't the type the operation returns.
+    #[error("the server's answer isn't what the operation returns")]
+    Unreadable(#[source] serde_json::Error),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::cell::RefCell;
+    use core::fmt::Write as _;
+    use std::collections::BTreeMap;
+    use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::{Arc, Mutex};
+
+    const TOKEN: &str = "machine-token-secret";
+
+    /// One request, as the test server saw it.
+    #[derive(Debug, Clone)]
+    struct Seen {
+        method: String,
+        target: String,
+        headers: BTreeMap<String, String>,
+        body: Vec<u8>,
+    }
+
+    /// What the test server does with one connection.
+    #[derive(Debug, Clone)]
+    enum Act {
+        /// Reads the request, then answers.
+        Answer {
+            status: u16,
+            headers: Vec<(&'static str, String)>,
+            body: String,
+        },
+        /// Reads the request, then answers 200 with this body and no version headers,
+        /// as something other than `musterd` would.
+        Unversioned(&'static str),
+        /// Reads the request, then closes without a word: the answer was lost.
+        Hang,
+        /// Reads the request, then says nothing for this long.
+        Stall(Duration),
+    }
+
+    fn ok(body: &str) -> Act {
+        Act::Answer {
+            status: 200,
+            headers: Vec::new(),
+            body: body.to_owned(),
+        }
+    }
+
+    /// A server that does `script`, one act per connection, and records every request.
+    struct TestServer {
+        url: ServerUrl,
+        seen: Arc<Mutex<Vec<Seen>>>,
+    }
+
+    impl TestServer {
+        fn start(script: Vec<Act>) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap())
+                .parse()
+                .unwrap();
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let log = Arc::clone(&seen);
+            // One thread per connection, so a stalled one doesn't hold up the next. The
+            // acts go to connections in the order they arrive; past the script, a
+            // connection hangs up.
+            std::thread::spawn(move || {
+                for act in script.into_iter().chain(std::iter::repeat(Act::Hang)) {
+                    let Ok((stream, _)) = listener.accept() else {
+                        return;
+                    };
+                    let log = Arc::clone(&log);
+                    std::thread::spawn(move || {
+                        let _ = serve(stream, &act, &log);
+                    });
+                }
+            });
+            Self { url, seen }
+        }
+
+        fn seen(&self) -> Vec<Seen> {
+            self.seen.lock().unwrap().clone()
+        }
+    }
+
+    fn serve(stream: TcpStream, act: &Act, log: &Mutex<Vec<Seen>>) -> std::io::Result<()> {
+        let mut reader = BufReader::new(stream.try_clone()?);
+        let mut line = String::new();
+        reader.read_line(&mut line)?;
+        let mut parts = line.split_whitespace();
+        let method = parts.next().unwrap_or_default().to_owned();
+        let target = parts.next().unwrap_or_default().to_owned();
+        let mut headers = BTreeMap::new();
+        loop {
+            line.clear();
+            reader.read_line(&mut line)?;
+            let l = line.trim_end();
+            if l.is_empty() {
+                break;
+            }
+            if let Some((k, v)) = l.split_once(':') {
+                headers.insert(k.to_ascii_lowercase(), v.trim().to_owned());
+            }
+        }
+        let len = headers
+            .get("content-length")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let mut body = vec![0; len];
+        reader.read_exact(&mut body)?;
+        log.lock().unwrap().push(Seen {
+            method,
+            target,
+            headers,
+            body,
+        });
+        let mut out = stream;
+        match act {
+            Act::Hang => Ok(()),
+            Act::Stall(d) => {
+                std::thread::sleep(*d);
+                Ok(())
+            }
+            Act::Unversioned(body) => write!(
+                out,
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+            Act::Answer {
+                status,
+                headers,
+                body,
+            } => {
+                let mut head = format!(
+                    "HTTP/1.1 {status} X\r\nConnection: close\r\nContent-Length: {}\r\n",
+                    body.len()
+                );
+                // `musterd`'s version headers, which every response carries.
+                let _ = write!(
+                    head,
+                    "{HEADER_API_VERSION}: {API_VERSION}\r\n{HEADER_MIN_CLI_VERSION}: {CLI_VERSION}\r\n"
+                );
+                for (k, v) in headers {
+                    let _ = write!(head, "{k}: {v}\r\n");
+                }
+                head.push_str("\r\n");
+                out.write_all(head.as_bytes())?;
+                out.write_all(body.as_bytes())
+            }
+        }
+    }
+
+    fn fast() -> Policy {
+        Policy {
+            attempt: Duration::from_millis(250),
+            deadline: Duration::from_millis(900),
+            backoff: Duration::from_millis(20),
+        }
+    }
+
+    fn client(server: &TestServer) -> Client {
+        Client::with_policy(
+            server.url.clone(),
+            MachineToken::from_text_for_test(TOKEN),
+            "mac:w-build-3".parse().unwrap(),
+            None,
+            fast(),
+        )
+    }
+
+    fn value(v: &serde_json::Value) -> String {
+        v.to_string()
+    }
+
+    #[test]
+    fn a_read_names_the_agent_and_the_machine_and_sends_no_key() {
+        let server = TestServer::start(vec![ok(r#"{"a":1}"#)]);
+        let c = Client::with_policy(
+            server.url.clone(),
+            MachineToken::from_text_for_test(TOKEN),
+            "mac:w-build-3".parse().unwrap(),
+            Some(AgentKind::Claude),
+            fast(),
+        );
+        let got: serde_json::Value = c
+            .read("/ready", &[("label", "a b&c"), ("limit", "20")])
+            .unwrap();
+        assert_eq!(value(&got), r#"{"a":1}"#);
+        let seen = server.seen();
+        assert_eq!(seen.len(), 1);
+        let s = &seen[0];
+        assert_eq!(
+            (s.method.as_str(), s.target.as_str()),
+            ("GET", "/v1/ready?label=a%20b%26c&limit=20")
+        );
+        let h = |k: &str| s.headers.get(k).map(String::as_str);
+        assert_eq!(h("authorization"), Some("Bearer machine-token-secret"));
+        assert_eq!(h("muster-agent"), Some("mac:w-build-3"));
+        assert_eq!(h("muster-agent-kind"), Some("claude"));
+        assert_eq!(h("muster-cli-version"), Some(CLI_VERSION));
+        assert_eq!(h("idempotency-key"), None);
+    }
+
+    #[test]
+    fn a_write_carries_a_quoted_key_and_its_json_body() {
+        let server = TestServer::start(vec![ok(r#"{"ok":true}"#)]);
+        let got: serde_json::Value = client(&server)
+            .write(
+                Method::Post,
+                "/tasks/uwb-1/notes",
+                &serde_json::json!({"text": "hi"}),
+            )
+            .unwrap();
+        assert_eq!(got["ok"], true);
+        let s = &server.seen()[0];
+        assert_eq!(
+            (s.method.as_str(), s.target.as_str()),
+            ("POST", "/v1/tasks/uwb-1/notes")
+        );
+        assert_eq!(s.headers["content-type"], "application/json");
+        assert_eq!(s.body, br#"{"text":"hi"}"#);
+        let key = &s.headers["idempotency-key"];
+        let inner = key
+            .strip_prefix('"')
+            .and_then(|k| k.strip_suffix('"'))
+            .unwrap();
+        assert!(
+            inner.len() == 32
+                && inner
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+            "{key}"
+        );
+    }
+
+    #[test]
+    fn a_write_without_a_body_still_carries_a_key() {
+        let server = TestServer::start(vec![Act::Answer {
+            status: 204,
+            headers: Vec::new(),
+            body: String::new(),
+        }]);
+        client(&server)
+            .write_empty::<()>(Method::Delete, "/tasks/uwb-1/links/blocks/uwb-2")
+            .unwrap();
+        let s = &server.seen()[0];
+        assert_eq!(s.method, "DELETE");
+        assert!(s.headers.contains_key("idempotency-key"));
+        assert!(!s.headers.contains_key("content-type"));
+    }
+
+    #[test]
+    fn a_lost_answer_is_retried_with_the_same_key_and_the_same_request() {
+        let server = TestServer::start(vec![Act::Hang, Act::Hang, ok("{}")]);
+        let _: serde_json::Value = client(&server)
+            .write(
+                Method::Post,
+                "/tasks/uwb-1/claim",
+                &serde_json::json!({"lease": "15m"}),
+            )
+            .unwrap();
+        let seen = server.seen();
+        // The stimulus really arrived, three times, and every time as the same request.
+        assert_eq!(seen.len(), 3);
+        let key = &seen[0].headers["idempotency-key"];
+        for s in &seen {
+            assert_eq!(&s.headers["idempotency-key"], key);
+            assert_eq!(s.body, seen[0].body);
+            assert_eq!((&s.method, &s.target), (&seen[0].method, &seen[0].target));
+        }
+    }
+
+    #[test]
+    fn a_timeout_is_retried_with_the_same_key() {
+        let server = TestServer::start(vec![Act::Stall(Duration::from_millis(700)), ok("{}")]);
+        let _: serde_json::Value = client(&server)
+            .write(Method::Post, "/tasks/uwb-1/close", &serde_json::json!({}))
+            .unwrap();
+        let seen = server.seen();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(
+            seen[0].headers["idempotency-key"],
+            seen[1].headers["idempotency-key"]
+        );
+    }
+
+    #[test]
+    fn two_writes_take_two_keys() {
+        let server = TestServer::start(vec![ok("{}"), ok("{}")]);
+        let c = client(&server);
+        for _ in 0..2 {
+            let _: serde_json::Value = c
+                .write(Method::Post, "/tasks", &serde_json::json!({}))
+                .unwrap();
+        }
+        let seen = server.seen();
+        assert_ne!(
+            seen[0].headers["idempotency-key"],
+            seen[1].headers["idempotency-key"]
+        );
+    }
+
+    #[test]
+    fn a_server_that_never_answers_is_unreachable_at_the_deadline_after_retries() {
+        let server = TestServer::start(vec![Act::Hang; 64]);
+        let start = Instant::now();
+        let e = client(&server)
+            .write::<_, serde_json::Value>(Method::Post, "/tasks", &serde_json::json!({}))
+            .unwrap_err();
+        let took = start.elapsed();
+        assert!(matches!(e, ClientError::Unreachable { .. }), "{e}");
+        assert_eq!(e.exit_code(), ExitCode::Unreachable);
+        assert!(
+            took >= Duration::from_millis(800) && took < Duration::from_millis(1500),
+            "{took:?}"
+        );
+        let seen = server.seen();
+        assert!(seen.len() >= 3, "{} attempts", seen.len());
+        assert!(
+            seen.iter()
+                .all(|s| s.headers["idempotency-key"] == seen[0].headers["idempotency-key"])
+        );
+    }
+
+    #[test]
+    fn a_refused_connection_is_retried_until_the_deadline_then_exit_6() {
+        let url: ServerUrl = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", l.local_addr().unwrap())
+                .parse()
+                .unwrap()
+        };
+        let c = Client::with_policy(
+            url,
+            MachineToken::from_text_for_test(TOKEN),
+            "mac:human".parse().unwrap(),
+            None,
+            fast(),
+        );
+        let start = Instant::now();
+        let e = c.read::<serde_json::Value>("/status", &[]).unwrap_err();
+        assert_eq!(e.exit_code(), ExitCode::Unreachable, "{e}");
+        let took = start.elapsed();
+        assert!(
+            took >= Duration::from_millis(800) && took < Duration::from_millis(1500),
+            "{took:?}"
+        );
+        // The secret stays out of every message.
+        assert!(!format!("{e} {e:?}").contains(TOKEN));
+    }
+
+    #[test]
+    fn a_problem_is_final_and_ends_in_its_exit_code() {
+        let problem = serde_json::to_string(
+            &Problem::new(ExitCode::AlreadyClaimed, "already claimed by mac:w-build-3")
+                .unwrap()
+                .with_task("uwb-17".parse().unwrap()),
+        )
+        .unwrap();
+        let server = TestServer::start(vec![
+            Act::Answer {
+                status: 409,
+                headers: vec![("Content-Type", "application/problem+json".into())],
+                body: problem,
+            },
+            ok("{}"),
+        ]);
+        let e = client(&server)
+            .write::<_, serde_json::Value>(
+                Method::Post,
+                "/tasks/uwb-17/claim",
+                &serde_json::json!({}),
+            )
+            .unwrap_err();
+        assert_eq!(e.exit_code(), ExitCode::AlreadyClaimed);
+        // One request: the problem wasn't retried.
+        assert_eq!(server.seen().len(), 1);
+        match e {
+            ClientError::Server(p) => {
+                assert_eq!(p.task().map(ToString::to_string).as_deref(), Some("uwb-17"));
+                assert_eq!(p.detail(), "already claimed by mac:w-build-3");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn busy_with_retry_after_is_the_callers_to_repeat_not_retried_here() {
+        // docs/concurrency.md: `musterd` has already retried its conflict; the CLI
+        // retries only a transport error or a timeout, and exit 5 tells the agent to
+        // try again after a second.
+        let busy = serde_json::to_string(&Problem::new(ExitCode::Busy, "busy").unwrap()).unwrap();
+        let server = TestServer::start(vec![
+            Act::Answer {
+                status: 503,
+                headers: vec![
+                    ("Content-Type", "application/problem+json".into()),
+                    ("Retry-After", "1".into()),
+                ],
+                body: busy,
+            },
+            ok("{}"),
+        ]);
+        let start = Instant::now();
+        let e = client(&server)
+            .write::<_, serde_json::Value>(
+                Method::Post,
+                "/tasks/uwb-1/close",
+                &serde_json::json!({}),
+            )
+            .unwrap_err();
+        assert_eq!(e.exit_code(), ExitCode::Busy, "{e}");
+        assert!(matches!(e, ClientError::Server(_)), "{e}");
+        assert_eq!(server.seen().len(), 1);
+        assert!(start.elapsed() < Duration::from_millis(500));
+    }
+
+    /// The version headers `musterd` sends on every response.
+    fn current() -> Versions {
+        Versions {
+            api: Some(API_VERSION.to_string()),
+            min_cli: Some(CLI_VERSION.to_owned()),
+        }
+    }
+
+    fn reply(status: u16, body: &str) -> Reply {
+        Reply {
+            status,
+            versions: current(),
+            body: body.as_bytes().to_vec(),
+        }
+    }
+
+    #[test]
+    fn every_problem_ends_in_its_own_exit_code() {
+        for code in ExitCode::ALL.into_iter().skip(1) {
+            let p = Problem::new(code, "x").unwrap();
+            let r = reply(p.status(), &serde_json::to_string(&p).unwrap());
+            let e = interpret::<serde_json::Value>(&r).unwrap_err();
+            assert_eq!(e.exit_code(), code);
+            assert!(matches!(e, ClientError::Server(_)));
+        }
+    }
+
+    #[test]
+    fn any_problem_survives_the_wire_to_the_same_exit_code_and_text() {
+        use proptest::prelude::*;
+        use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
+        let codes = prop::sample::select(ExitCode::ALL[1..].to_vec());
+        let strategy = (codes, ".{0,60}", prop::option::of(1_u32..9999));
+        let mut runner = TestRunner::new_with_rng(
+            Config {
+                cases: 256,
+                ..Config::default()
+            },
+            TestRng::from_seed(RngAlgorithm::ChaCha, &[7; 32]),
+        );
+        runner
+            .run(&strategy, |(code, detail, task)| {
+                let mut p = Problem::new(code, detail.clone()).unwrap();
+                if let Some(n) = task {
+                    p = p.with_task(format!("uwb-{n}").parse().unwrap());
+                }
+                let r = reply(p.status(), &serde_json::to_string(&p).unwrap());
+                match interpret::<serde_json::Value>(&r) {
+                    Err(ClientError::Server(got)) => {
+                        prop_assert_eq!(got.code(), code);
+                        prop_assert_eq!(got.detail(), detail.as_str());
+                        prop_assert_eq!(got, p);
+                    }
+                    other => prop_assert!(false, "{other:?}"),
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn an_error_status_without_a_problem_still_gets_the_right_exit_code() {
+        let code = |status, body: &str| {
+            interpret::<serde_json::Value>(&reply(status, body))
+                .unwrap_err()
+                .exit_code()
+        };
+        assert_eq!(code(401, ""), ExitCode::Unauthorized);
+        assert_eq!(code(403, "forbidden"), ExitCode::Unauthorized);
+        assert_eq!(code(426, ""), ExitCode::VersionMismatch);
+        assert_eq!(code(502, "<html>bad gateway</html>"), ExitCode::Unreachable);
+        assert_eq!(code(503, ""), ExitCode::Unreachable);
+        assert_eq!(code(504, ""), ExitCode::Unreachable);
+        assert_eq!(code(500, ""), ExitCode::Internal);
+        assert_eq!(code(404, "not json"), ExitCode::Internal);
+        assert_eq!(code(302, ""), ExitCode::Internal);
+        // A problem whose type, title or status disagrees with its code is no problem.
+        let mut j = serde_json::to_value(Problem::new(ExitCode::NotFound, "x").unwrap()).unwrap();
+        j["status"] = 200.into();
+        assert_eq!(code(404, &j.to_string()), ExitCode::Internal);
+    }
+
+    #[test]
+    fn a_success_that_isnt_what_the_operation_returns_is_internal() {
+        #[derive(Debug, serde::Deserialize)]
+        struct Wants {
+            _n: u32,
+        }
+        let e = interpret::<Wants>(&reply(200, r#"{"n": "x"}"#)).unwrap_err();
+        assert_eq!(e.exit_code(), ExitCode::Internal);
+        assert!(matches!(
+            e,
+            ClientError::Response(ResponseError::Unreadable(_))
+        ));
+        assert!(interpret::<()>(&reply(204, "")).is_ok());
+        let e = interpret::<Wants>(&reply(204, "")).unwrap_err();
+        assert_eq!(e.exit_code(), ExitCode::Internal);
+    }
+
+    fn with_versions(api: Option<&str>, min: Option<&str>) -> Result<(), ClientError> {
+        let r = Reply {
+            status: 200,
+            versions: Versions {
+                api: api.map(str::to_owned),
+                min_cli: min.map(str::to_owned),
+            },
+            body: b"{}".to_vec(),
+        };
+        interpret::<serde_json::Value>(&r).map(|_| ())
+    }
+
+    #[test]
+    fn a_newer_api_or_a_server_that_dropped_this_cli_is_exit_7() {
+        assert!(with_versions(Some("1"), Some("0.1.0")).is_ok());
+        assert!(with_versions(Some("1"), Some(CLI_VERSION)).is_ok());
+        for (api, min) in [
+            // A response without either header isn't one `musterd` sent.
+            (None, None),
+            (Some("1"), None),
+            (None, Some(CLI_VERSION)),
+            (Some("2"), None),
+            (Some("1"), Some("99.0.0")),
+            (Some("1"), Some("0.99.0")),
+            (Some("one"), None),
+            (Some("1"), Some("1.0")),
+            (None, Some("")),
+        ] {
+            let e = with_versions(api, min).unwrap_err();
+            assert_eq!(e.exit_code(), ExitCode::VersionMismatch, "{api:?} {min:?}");
+            assert!(matches!(e, ClientError::Version(_)), "{api:?} {min:?}");
+        }
+        // Checked before the body is read, so a problem in a newer format is still exit 7.
+        let r = Reply {
+            status: 500,
+            versions: Versions {
+                api: Some("9".into()),
+                min_cli: Some(CLI_VERSION.to_owned()),
+            },
+            body: b"\x00 not even json".to_vec(),
+        };
+        assert_eq!(
+            interpret::<()>(&r).unwrap_err().exit_code(),
+            ExitCode::VersionMismatch
+        );
+    }
+
+    #[test]
+    fn an_answer_without_version_headers_is_exit_7_and_final() {
+        let server = TestServer::start(vec![Act::Unversioned(r#"{"a":1}"#), ok("{}")]);
+        let e = client(&server)
+            .read::<serde_json::Value>("/ready", &[])
+            .unwrap_err();
+        assert!(
+            matches!(
+                e,
+                ClientError::Version(VersionError::Missing {
+                    header: HEADER_API_VERSION
+                })
+            ),
+            "{e}"
+        );
+        assert_eq!(e.exit_code(), ExitCode::VersionMismatch);
+        assert_eq!(server.seen().len(), 1);
+    }
+
+    #[test]
+    fn versions_compare_by_number_not_by_text() {
+        let v = |s| SemVer::parse(s).unwrap();
+        assert!(v("0.10.0") > v("0.9.0"));
+        assert_eq!(v("1.0.0-rc.1"), v("1.0.0"));
+        assert!(SemVer::parse("1.2").is_none());
+        assert!(SemVer::parse("1.2.3.4").is_none());
+        assert!(SemVer::parse("a.b.c").is_none());
+    }
+
+    #[test]
+    fn keys_are_128_random_bits_as_32_lowercase_hex_digits() {
+        use proptest::prelude::*;
+        use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
+        let seen = RefCell::new(std::collections::HashSet::new());
+        let mut runner = TestRunner::new_with_rng(
+            Config {
+                cases: 512,
+                ..Config::default()
+            },
+            TestRng::from_seed(RngAlgorithm::ChaCha, &[3; 32]),
+        );
+        // The strategy is only a case counter: the keys come from the system's randomness.
+        runner
+            .run(&any::<u8>(), |_| {
+                let key = new_key().unwrap();
+                let s = key.as_str();
+                prop_assert_eq!(s.len(), 32);
+                prop_assert!(s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+                prop_assert!(seen.borrow_mut().insert(s.to_owned()), "repeated key {}", s);
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn query_values_are_escaped_so_that_they_decode_to_what_was_given() {
+        use proptest::prelude::*;
+        use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
+        fn unescape(s: &str) -> String {
+            let b = s.as_bytes();
+            let mut out = Vec::new();
+            let mut i = 0;
+            while i < b.len() {
+                if b[i] == b'%' {
+                    out.push(u8::from_str_radix(&s[i + 1..i + 3], 16).unwrap());
+                    i += 3;
+                } else {
+                    out.push(b[i]);
+                    i += 1;
+                }
+            }
+            String::from_utf8(out).unwrap()
+        }
+        let mut runner = TestRunner::new_with_rng(
+            Config {
+                cases: 256,
+                ..Config::default()
+            },
+            TestRng::from_seed(RngAlgorithm::ChaCha, &[5; 32]),
+        );
+        runner
+            .run(&(".{0,40}", ".{0,40}"), |(k, v)| {
+                let q = query_string(&[(&k, &v)]);
+                let (key, value) = q.strip_prefix('?').unwrap().split_once('=').unwrap();
+                // Nothing that would end a pair or a URL is left in the text.
+                prop_assert!(!value.contains(['&', '=', '#', ' ', '?']));
+                prop_assert_eq!(unescape(key), k);
+                prop_assert_eq!(unescape(value), v);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(query_string(&[]), "");
+        assert_eq!(query_string(&[("a", "1"), ("b", "2")]), "?a=1&b=2");
+    }
+
+    #[test]
+    fn a_redirect_is_an_unexpected_answer_not_followed() {
+        let server = TestServer::start(vec![
+            Act::Answer {
+                status: 307,
+                headers: vec![("Location", "http://127.0.0.1:1/".into())],
+                body: String::new(),
+            },
+            ok("{}"),
+        ]);
+        let e = client(&server)
+            .read::<serde_json::Value>("/status", &[])
+            .unwrap_err();
+        assert!(matches!(e, ClientError::Status(307)), "{e}");
+        assert_eq!(server.seen().len(), 1);
+    }
+}

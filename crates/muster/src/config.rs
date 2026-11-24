@@ -1,0 +1,800 @@
+//! Where the CLI finds its settings, and what wins when two places disagree
+//! (docs/cli-and-api.md, "Commands"; docs/operations.md, "Configuration").
+//!
+//! - **The file**, `~/.config/muster/config.toml`, holds the server's address, this
+//!   machine's name and the path of its machine token. `XDG_CONFIG_HOME` moves the
+//!   directory, as for any XDG program.
+//! - **The agent** is `<machine>:<name>`: the machine from the file, the name from
+//!   `--agent`, then `MUSTER_AGENT`, else `human`.
+//! - **The project** is `--project`, then the current repo's mapping, then
+//!   `MUSTER_PROJECT`.
+//! - **The claim token** is `--token`, then `MUSTER_TOKEN`, but `MUSTER_TOKEN` only
+//!   for the task `MUSTER_TASK` names ([`EnvClaim`]).
+//!
+//! The process environment is read once, into an [`Environment`], so the rules above
+//! are tested on plain values.
+
+use core::fmt;
+use std::ffi::OsString;
+use std::io::{self, Read as _};
+use std::path::{Path, PathBuf};
+
+use muster_core::{AgentId, ClaimToken, ExitCode, IdError, Machine, ProjectKey, TaskId};
+use serde::Deserialize;
+
+use crate::error::CliError;
+
+/// The agent name when neither `--agent` nor `MUSTER_AGENT` gives one: the human at
+/// the terminal.
+const HUMAN: &str = "human";
+
+/// The environment variables the CLI reads, as they were at start-up.
+#[derive(Debug, Default, Clone)]
+pub struct Environment {
+    /// `HOME`.
+    pub home: Option<PathBuf>,
+    /// `XDG_CONFIG_HOME`.
+    pub xdg_config_home: Option<PathBuf>,
+    /// `MUSTER_PROJECT`, as given.
+    pub project: Option<String>,
+    /// `MUSTER_TASK` and `MUSTER_TOKEN`.
+    pub claim: EnvClaim,
+}
+
+impl Environment {
+    /// Reads the process's environment.
+    pub fn from_process() -> Self {
+        let text = |name: &str| {
+            std::env::var_os(name).map(|v| {
+                // A value that isn't Unicode can't be an id or a token: the lossy text
+                // fails their parsers, and is never sent.
+                v.into_string()
+                    .unwrap_or_else(|raw: OsString| raw.to_string_lossy().into_owned())
+            })
+        };
+        Self {
+            home: std::env::var_os("HOME").map(PathBuf::from),
+            xdg_config_home: std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from),
+            project: text("MUSTER_PROJECT"),
+            claim: EnvClaim::new(text("MUSTER_TASK"), text("MUSTER_TOKEN")),
+        }
+    }
+
+    /// The directory of `config.toml` and the token: `$XDG_CONFIG_HOME/muster`, or
+    /// `~/.config/muster`. A relative `XDG_CONFIG_HOME` is ignored, as the XDG
+    /// specification says.
+    ///
+    /// # Errors
+    /// When neither `XDG_CONFIG_HOME` nor `HOME` gives an absolute directory.
+    pub fn config_dir(&self) -> Result<PathBuf, ConfigError> {
+        if let Some(dir) = self.xdg_config_home.as_ref().filter(|p| p.is_absolute()) {
+            return Ok(dir.join("muster"));
+        }
+        let home = self
+            .home
+            .as_ref()
+            .filter(|p| p.is_absolute())
+            .ok_or(ConfigError::NoConfigDir)?;
+        Ok(home.join(".config").join("muster"))
+    }
+}
+
+/// The claim `rex-agent` hands a worker spawned from a task: `MUSTER_TASK` names the
+/// task and `MUSTER_TOKEN` is the claim's token.
+///
+/// The token is sent only for that task. A worker that closes or blocks another task,
+/// such as a duplicate it found, would otherwise send its own claim's token there and
+/// get "lease lost" or "unknown token" back instead of the answer for that task.
+#[derive(Default, Clone)]
+pub struct EnvClaim {
+    /// The task `MUSTER_TASK` names; `None` when it is unset or isn't a task id.
+    task: Option<TaskId>,
+    /// `MUSTER_TOKEN`, as given, parsed only when it is going to be sent.
+    token: Option<String>,
+}
+
+impl fmt::Debug for EnvClaim {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Whether a token is set, never what it is.
+        f.debug_struct("EnvClaim")
+            .field("task", &self.task)
+            .field("token", &self.token.as_ref().map(|_| ".."))
+            .finish()
+    }
+}
+
+/// A `MUSTER_TOKEN` that can't be sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum EnvTokenError {
+    /// It is set, to nothing. An empty token is never sent.
+    #[error("MUSTER_TOKEN is empty")]
+    Empty,
+    /// It isn't a claim token. The value is left out: it is a secret.
+    #[error("MUSTER_TOKEN isn't a claim token (64 lowercase hex digits)")]
+    Malformed,
+}
+
+impl EnvClaim {
+    /// A claim from the two variables' values. A `MUSTER_TASK` that isn't a task id
+    /// names no task, so its token is sent for none.
+    pub fn new(task: Option<String>, token: Option<String>) -> Self {
+        Self {
+            task: task.and_then(|s| s.parse().ok()),
+            token,
+        }
+    }
+
+    /// `MUSTER_TOKEN` if it is the claim on `id`: `None` when `MUSTER_TASK` names
+    /// another task, or none, or `MUSTER_TOKEN` is unset.
+    ///
+    /// # Errors
+    /// When it is the claim on `id` but is empty or isn't a claim token. That is the
+    /// environment's mistake and is refused, not sent as `""` or ignored.
+    pub fn token_for(&self, id: &TaskId) -> Result<Option<ClaimToken>, EnvTokenError> {
+        if self.task.as_ref() != Some(id) {
+            return Ok(None);
+        }
+        let Some(raw) = &self.token else {
+            return Ok(None);
+        };
+        if raw.is_empty() {
+            return Err(EnvTokenError::Empty);
+        }
+        ClaimToken::from_hex(raw.as_str())
+            .map(Some)
+            .map_err(|_: IdError| EnvTokenError::Malformed)
+    }
+}
+
+/// The settings `config.toml` and the token file give.
+#[derive(Debug)]
+pub struct Settings {
+    /// Where `musterd` listens.
+    pub server: ServerUrl,
+    /// This machine.
+    pub machine: Machine,
+    /// This machine's token, sent as `Authorization: Bearer`.
+    pub token: MachineToken,
+}
+
+/// The file's text. Unknown keys are errors, so a misspelling isn't silently ignored.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileConfig {
+    /// The server, such as `http://acruzdebian:7070`.
+    server: String,
+    /// This machine, such as `mac`.
+    machine: Machine,
+    /// The token file; `~/.config/muster/token` when absent. A `~/` prefix is this
+    /// user's home, and another relative path is relative to the config directory.
+    token_path: Option<PathBuf>,
+}
+
+impl Settings {
+    /// Reads `config.toml` and the token file it names.
+    ///
+    /// # Errors
+    /// When the file is missing or doesn't parse, its server isn't a plain `http`
+    /// address, or the token file is missing, empty or readable by others.
+    pub fn load(env: &Environment) -> Result<Self, ConfigError> {
+        let dir = env.config_dir()?;
+        let path = dir.join("config.toml");
+        let text = std::fs::read_to_string(&path).map_err(|source| ConfigError::ReadConfig {
+            path: path.clone(),
+            source,
+        })?;
+        Self::from_text(&text, &path, &dir, env.home.as_deref())
+    }
+
+    /// Parses the file's `text`, read from `path`, and reads the token it names.
+    fn from_text(
+        text: &str,
+        path: &Path,
+        dir: &Path,
+        home: Option<&Path>,
+    ) -> Result<Self, ConfigError> {
+        let file: FileConfig = toml::from_str(text).map_err(|source| ConfigError::ParseConfig {
+            path: path.to_owned(),
+            source,
+        })?;
+        let server = file.server.parse().map_err(|source| ConfigError::Server {
+            value: file.server,
+            source,
+        })?;
+        let token_path = match file.token_path {
+            None => dir.join("token"),
+            Some(p) => match (p.strip_prefix("~"), home) {
+                (Ok(rest), Some(home)) => home.join(rest),
+                _ => dir.join(p),
+            },
+        };
+        Ok(Self {
+            server,
+            machine: file.machine,
+            token: MachineToken::read(&token_path)?,
+        })
+    }
+}
+
+/// `musterd`'s address: `http://host:port`, nothing else. The server speaks plain HTTP
+/// on the tailnet (docs/topology.md), and the CLI has no TLS.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerUrl(String);
+
+/// A server address that isn't `http://host[:port]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum ServerUrlError {
+    /// Not a URL at all.
+    #[error("not a URL")]
+    NotAUrl,
+    /// A scheme other than `http`: the CLI has no TLS.
+    #[error("not an http address")]
+    NotHttp,
+    /// A path, query or credentials after the host.
+    #[error("has more than a host and port")]
+    MoreThanAuthority,
+}
+
+impl core::str::FromStr for ServerUrl {
+    type Err = ServerUrlError;
+
+    fn from_str(s: &str) -> Result<Self, ServerUrlError> {
+        let uri: ureq::http::Uri = s.parse().map_err(|_| ServerUrlError::NotAUrl)?;
+        if uri.scheme_str() != Some("http") {
+            return Err(if uri.scheme().is_some() {
+                ServerUrlError::NotHttp
+            } else {
+                ServerUrlError::NotAUrl
+            });
+        }
+        let authority = uri.authority().ok_or(ServerUrlError::NotAUrl)?;
+        if authority.as_str().contains('@')
+            || uri.query().is_some()
+            || !matches!(uri.path(), "" | "/")
+        {
+            return Err(ServerUrlError::MoreThanAuthority);
+        }
+        Ok(Self(format!("http://{authority}")))
+    }
+}
+
+impl ServerUrl {
+    /// The address without a trailing slash.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for ServerUrl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// This machine's token for `musterd`. `Debug` never prints it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct MachineToken(String);
+
+impl fmt::Debug for MachineToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("MachineToken(..)")
+    }
+}
+
+impl MachineToken {
+    /// A token from the file's text: surrounding whitespace is dropped, and what is
+    /// left must be visible ASCII, so it can be a header's value.
+    ///
+    /// # Errors
+    /// When nothing is left, or what is left isn't one word of visible ASCII.
+    fn from_text(text: &str, path: &Path) -> Result<Self, ConfigError> {
+        let t = text.trim();
+        if t.is_empty() {
+            return Err(ConfigError::EmptyToken {
+                path: path.to_owned(),
+            });
+        }
+        if !t.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(ConfigError::BadToken {
+                path: path.to_owned(),
+            });
+        }
+        Ok(Self(t.to_owned()))
+    }
+
+    /// Reads the token file, refusing one that anyone but its owner can use.
+    fn read(path: &Path) -> Result<Self, ConfigError> {
+        let read = |source| ConfigError::ReadToken {
+            path: path.to_owned(),
+            source,
+        };
+        let mut file = std::fs::File::open(path).map_err(read)?;
+        // The file's own metadata, not the path's: no swap between check and read.
+        let meta = file.metadata().map_err(read)?;
+        if !meta.is_file() {
+            return Err(read(io::Error::other("not a regular file")));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = meta.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                return Err(ConfigError::TokenFileOpen {
+                    path: path.to_owned(),
+                    mode,
+                });
+            }
+        }
+        // A token is 64 characters: a file far larger than that isn't one.
+        let mut text = String::new();
+        (&mut file)
+            .take(4096)
+            .read_to_string(&mut text)
+            .map_err(read)?;
+        Self::from_text(&text, path)
+    }
+
+    /// A token for a test, from its text.
+    ///
+    /// # Panics
+    /// When the text isn't one word of visible ASCII.
+    #[cfg(test)]
+    pub fn from_text_for_test(text: &str) -> Self {
+        Self::from_text(text, Path::new("token")).expect("a test token is one word")
+    }
+
+    /// The token, for the `Authorization` header.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Why the settings can't be used.
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    /// Neither `XDG_CONFIG_HOME` nor `HOME` names a directory.
+    #[error("no config directory: HOME and XDG_CONFIG_HOME are unset or relative")]
+    NoConfigDir,
+    /// `config.toml` can't be read.
+    #[error("cannot read the config file {}", path.display())]
+    ReadConfig {
+        /// The file.
+        path: PathBuf,
+        /// Why.
+        #[source]
+        source: io::Error,
+    },
+    /// `config.toml` isn't what it should be.
+    #[error("the config file {} is invalid", path.display())]
+    ParseConfig {
+        /// The file.
+        path: PathBuf,
+        /// What is wrong.
+        #[source]
+        source: toml::de::Error,
+    },
+    /// The file's `server` isn't `http://host[:port]`.
+    #[error("the server {value:?} in the config file is invalid")]
+    Server {
+        /// As written.
+        value: String,
+        /// What is wrong.
+        #[source]
+        source: ServerUrlError,
+    },
+    /// The token file can't be read.
+    #[error("cannot read the token file {}", path.display())]
+    ReadToken {
+        /// The file.
+        path: PathBuf,
+        /// Why.
+        #[source]
+        source: io::Error,
+    },
+    /// Anyone but the owner can use the token file.
+    #[error("the token file {} is accessible to others (mode {mode:03o})", path.display())]
+    TokenFileOpen {
+        /// The file.
+        path: PathBuf,
+        /// Its permission bits.
+        mode: u32,
+    },
+    /// The token file has no token.
+    #[error("the token file {} is empty", path.display())]
+    EmptyToken {
+        /// The file.
+        path: PathBuf,
+    },
+    /// The token file holds more than one word of visible ASCII.
+    #[error("the token file {} doesn't hold a token", path.display())]
+    BadToken {
+        /// The file.
+        path: PathBuf,
+    },
+    /// The machine's and the agent's names don't make an agent id.
+    #[error("the agent name isn't valid")]
+    BadAgent(#[source] IdError),
+    /// `MUSTER_PROJECT` isn't a project key.
+    #[error("MUSTER_PROJECT isn't a project key")]
+    BadProject(#[source] IdError),
+    /// A command that needs a project found none; it never guesses.
+    #[error("no project: give --project, map this repo, or set MUSTER_PROJECT")]
+    NoProject,
+}
+
+impl ConfigError {
+    /// The exit code: a missing or unusable token is "not authorized" (8), anything
+    /// else wrong with the settings is bad input (1).
+    pub const fn exit_code(&self) -> ExitCode {
+        match self {
+            Self::ReadToken { .. }
+            | Self::TokenFileOpen { .. }
+            | Self::EmptyToken { .. }
+            | Self::BadToken { .. } => ExitCode::Unauthorized,
+            _ => ExitCode::BadInput,
+        }
+    }
+}
+
+/// The agent this invocation acts as: `<machine>:<name>`, where the name is `--agent`
+/// or `MUSTER_AGENT` (clap reads both into `name`), else `human`.
+///
+/// # Errors
+/// When the name isn't one an agent can have. clap checks `--agent` and
+/// `MUSTER_AGENT` first, so this is the machine's name and the name together.
+pub fn agent_id(machine: Machine, name: Option<&str>) -> Result<AgentId, IdError> {
+    AgentId::new(machine, name.unwrap_or(HUMAN))
+}
+
+/// The project, in the documented order: `--project`, then the current repo's mapping
+/// (`mapped`, which asks the server and is called only when `--project` is absent),
+/// then `MUSTER_PROJECT`.
+///
+/// A source that is present but isn't a project key is an error, not a reason to try
+/// the next: a mistyped `--project` must not fall back to another project.
+///
+/// # Errors
+/// [`ConfigError::NoProject`] when no source names one, and whatever `mapped` fails
+/// with.
+pub fn resolve_project(
+    flag: Option<&ProjectKey>,
+    mapped: impl FnOnce() -> Result<Option<ProjectKey>, CliError>,
+    env: &Environment,
+) -> Result<ProjectKey, CliError> {
+    if let Some(key) = flag {
+        return Ok(key.clone());
+    }
+    if let Some(key) = mapped()? {
+        return Ok(key);
+    }
+    match env.project.as_deref() {
+        Some(text) => ProjectKey::new(text).map_err(|e| ConfigError::BadProject(e).into()),
+        None => Err(ConfigError::NoProject.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::cell::Cell;
+
+    const TOKEN: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    fn id(s: &str) -> TaskId {
+        s.parse().unwrap()
+    }
+
+    fn claim(task: Option<&str>, token: Option<&str>) -> EnvClaim {
+        EnvClaim::new(task.map(str::to_owned), token.map(str::to_owned))
+    }
+
+    #[test]
+    fn muster_token_is_the_claim_on_muster_task_only() {
+        let c = claim(Some("uwb-1"), Some(TOKEN));
+        let t = c.token_for(&id("uwb-1")).unwrap().unwrap();
+        assert_eq!(t.expose(), TOKEN);
+        assert_eq!(c.token_for(&id("uwb-2")).unwrap(), None);
+        // Without a task, or with one that isn't a task id, the token is for none.
+        assert_eq!(
+            claim(None, Some(TOKEN)).token_for(&id("uwb-1")).unwrap(),
+            None
+        );
+        assert_eq!(
+            claim(Some("uwb-01"), Some(TOKEN))
+                .token_for(&id("uwb-1"))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            claim(Some("uwb-1"), None).token_for(&id("uwb-1")).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn an_empty_or_malformed_muster_token_is_refused_for_its_task_not_sent() {
+        let empty = claim(Some("uwb-1"), Some(""));
+        assert_eq!(empty.token_for(&id("uwb-1")), Err(EnvTokenError::Empty));
+        // It names no claim on another task, so it doesn't matter there.
+        assert_eq!(empty.token_for(&id("uwb-2")), Ok(None));
+        for bad in [" ", "abc", &TOKEN.to_uppercase(), &format!("{TOKEN}a")] {
+            assert_eq!(
+                claim(Some("uwb-1"), Some(bad)).token_for(&id("uwb-1")),
+                Err(EnvTokenError::Malformed),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_refusal_never_contains_the_token() {
+        let e = claim(Some("uwb-1"), Some(&format!("{TOKEN}a")))
+            .token_for(&id("uwb-1"))
+            .unwrap_err();
+        assert!(!e.to_string().contains(TOKEN));
+    }
+
+    #[test]
+    fn the_config_directory_follows_xdg_then_home() {
+        let mut env = Environment::default();
+        assert!(matches!(env.config_dir(), Err(ConfigError::NoConfigDir)));
+        env.home = Some("/home/a".into());
+        assert_eq!(
+            env.config_dir().unwrap(),
+            Path::new("/home/a/.config/muster")
+        );
+        env.xdg_config_home = Some("/x".into());
+        assert_eq!(env.config_dir().unwrap(), Path::new("/x/muster"));
+        // A relative XDG_CONFIG_HOME is ignored.
+        env.xdg_config_home = Some("rel".into());
+        assert_eq!(
+            env.config_dir().unwrap(),
+            Path::new("/home/a/.config/muster")
+        );
+        env.home = Some("rel".into());
+        assert!(matches!(env.config_dir(), Err(ConfigError::NoConfigDir)));
+    }
+
+    #[test]
+    fn the_server_is_a_plain_http_address() {
+        let ok = |s: &str| s.parse::<ServerUrl>().map(|u| u.0);
+        assert_eq!(
+            ok("http://acruzdebian:7070"),
+            Ok("http://acruzdebian:7070".into())
+        );
+        assert_eq!(
+            ok("http://acruzdebian:7070/"),
+            Ok("http://acruzdebian:7070".into())
+        );
+        assert_eq!(ok("http://127.0.0.1:1"), Ok("http://127.0.0.1:1".into()));
+        assert_eq!(ok("https://h:1"), Err(ServerUrlError::NotHttp));
+        assert_eq!(ok("h:7070"), Err(ServerUrlError::NotAUrl));
+        assert_eq!(ok("ftp://h:7070"), Err(ServerUrlError::NotHttp));
+        assert_eq!(ok("acruzdebian"), Err(ServerUrlError::NotAUrl));
+        assert_eq!(ok(""), Err(ServerUrlError::NotAUrl));
+        assert_eq!(ok("http://h:1/v1"), Err(ServerUrlError::MoreThanAuthority));
+        assert_eq!(
+            ok("http://h:1/?a=b"),
+            Err(ServerUrlError::MoreThanAuthority)
+        );
+        assert_eq!(ok("http://u:p@h:1"), Err(ServerUrlError::MoreThanAuthority));
+    }
+
+    #[test]
+    fn the_agent_is_the_machine_and_the_name_or_human() {
+        let mac: Machine = "mac".parse().unwrap();
+        assert_eq!(
+            agent_id(mac.clone(), Some("w-build-3"))
+                .unwrap()
+                .to_string(),
+            "mac:w-build-3"
+        );
+        assert_eq!(
+            agent_id(mac.clone(), None).unwrap().to_string(),
+            "mac:human"
+        );
+        assert!(agent_id(mac, Some("-bad")).is_err());
+    }
+
+    fn key(s: &str) -> ProjectKey {
+        ProjectKey::new(s).unwrap()
+    }
+
+    fn project(
+        flag: Option<&str>,
+        mapped: Option<&str>,
+        env: Option<&str>,
+    ) -> (Result<ProjectKey, CliError>, bool) {
+        let asked = Cell::new(false);
+        let env = Environment {
+            project: env.map(str::to_owned),
+            ..Environment::default()
+        };
+        let flag = flag.map(key);
+        let got = resolve_project(
+            flag.as_ref(),
+            || {
+                asked.set(true);
+                Ok(mapped.map(key))
+            },
+            &env,
+        );
+        (got, asked.get())
+    }
+
+    #[test]
+    fn the_project_is_the_flag_then_the_repo_mapping_then_the_environment() {
+        assert_eq!(
+            project(Some("a"), Some("b"), Some("c")).0.unwrap(),
+            key("a")
+        );
+        assert_eq!(project(None, Some("b"), Some("c")).0.unwrap(), key("b"));
+        assert_eq!(project(None, None, Some("c")).0.unwrap(), key("c"));
+        // The flag settles it without asking the server.
+        assert!(!project(Some("a"), Some("b"), None).1);
+        assert!(project(None, None, Some("c")).1);
+    }
+
+    #[test]
+    fn a_command_that_needs_a_project_and_finds_none_fails() {
+        let (got, _) = project(None, None, None);
+        assert!(matches!(got, Err(CliError::Config(ConfigError::NoProject))));
+        assert_eq!(got.unwrap_err().exit_code(), ExitCode::BadInput);
+    }
+
+    #[test]
+    fn a_muster_project_that_isnt_a_key_is_an_error_not_a_guess() {
+        for bad in ["", "Uwb", "1x"] {
+            let (got, _) = project(None, None, Some(bad));
+            assert!(
+                matches!(got, Err(CliError::Config(ConfigError::BadProject(_)))),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_mapping_that_fails_stops_the_lookup() {
+        let env = Environment {
+            project: Some("c".into()),
+            ..Environment::default()
+        };
+        let got = resolve_project(None, || Err(CliError::NotBuilt { command: "x" }), &env);
+        assert!(matches!(got, Err(CliError::NotBuilt { .. })));
+    }
+
+    #[cfg(unix)]
+    mod files {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        fn write(dir: &Path, name: &str, text: &str, mode: u32) -> PathBuf {
+            let path = dir.join(name);
+            std::fs::write(&path, text).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            path
+        }
+
+        fn env_in(dir: &Path) -> Environment {
+            Environment {
+                xdg_config_home: Some(dir.to_owned()),
+                ..Environment::default()
+            }
+        }
+
+        /// A config directory with the given `config.toml` and token file.
+        fn setup(config: &str, token: Option<(&str, u32)>) -> (tempfile::TempDir, Environment) {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().join("muster");
+            std::fs::create_dir(&dir).unwrap();
+            write(&dir, "config.toml", config, 0o644);
+            if let Some((text, mode)) = token {
+                write(&dir, "token", text, mode);
+            }
+            let env = env_in(tmp.path());
+            (tmp, env)
+        }
+
+        const CONFIG: &str = "server = \"http://acruzdebian:7070\"\nmachine = \"mac\"\n";
+
+        #[test]
+        fn the_file_names_the_server_the_machine_and_the_default_token() {
+            let (_tmp, env) = setup(CONFIG, Some((&format!("{TOKEN}\n"), 0o600)));
+            let s = Settings::load(&env).unwrap();
+            assert_eq!(s.server.as_str(), "http://acruzdebian:7070");
+            assert_eq!(s.machine.as_str(), "mac");
+            assert_eq!(s.token.expose(), TOKEN);
+            assert_eq!(format!("{:?}", s.token), "MachineToken(..)");
+        }
+
+        #[test]
+        fn token_path_moves_the_token_and_tilde_is_the_home_directory() {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().join("muster");
+            std::fs::create_dir(&dir).unwrap();
+            write(tmp.path(), "elsewhere", TOKEN, 0o600);
+            let at = |path: &str| format!("{CONFIG}token_path = \"{path}\"\n");
+            let mut env = env_in(tmp.path());
+            env.home = Some(tmp.path().to_owned());
+            // `~/` is the home directory; a relative path starts in the config directory.
+            for path in [
+                "~/elsewhere",
+                "../elsewhere",
+                &tmp.path().join("elsewhere").display().to_string(),
+            ] {
+                write(&dir, "config.toml", &at(path), 0o644);
+                let s = Settings::load(&env).unwrap_or_else(|e| panic!("{path}: {e}"));
+                assert_eq!(s.token.expose(), TOKEN, "{path}");
+            }
+        }
+
+        #[test]
+        fn a_token_file_anyone_else_can_use_is_refused_as_not_authorized() {
+            for mode in [0o640, 0o604, 0o660, 0o666, 0o700 | 0o010] {
+                let (_tmp, env) = setup(CONFIG, Some((TOKEN, mode)));
+                let e = Settings::load(&env).unwrap_err();
+                assert!(
+                    matches!(e, ConfigError::TokenFileOpen { mode: m, .. } if m == mode),
+                    "{mode:o}: {e}"
+                );
+                assert_eq!(e.exit_code(), ExitCode::Unauthorized);
+                assert!(!e.to_string().contains(TOKEN));
+            }
+            for mode in [0o600, 0o400] {
+                let (_tmp, env) = setup(CONFIG, Some((TOKEN, mode)));
+                assert!(Settings::load(&env).is_ok(), "{mode:o}");
+            }
+        }
+
+        #[test]
+        fn a_missing_empty_or_odd_token_file_is_not_authorized() {
+            let (_tmp, env) = setup(CONFIG, None);
+            let e = Settings::load(&env).unwrap_err();
+            assert!(matches!(e, ConfigError::ReadToken { .. }), "{e}");
+            assert_eq!(e.exit_code(), ExitCode::Unauthorized);
+            for (text, empty) in [
+                ("", true),
+                (" \n", true),
+                ("two words", false),
+                ("tok\u{e9}n", false),
+            ] {
+                let (_tmp, env) = setup(CONFIG, Some((text, 0o600)));
+                let e = Settings::load(&env).unwrap_err();
+                assert_eq!(
+                    matches!(e, ConfigError::EmptyToken { .. }),
+                    empty,
+                    "{text:?}: {e}"
+                );
+                assert_eq!(e.exit_code(), ExitCode::Unauthorized);
+            }
+        }
+
+        #[test]
+        fn a_missing_or_wrong_config_file_is_bad_input() {
+            let tmp = tempfile::tempdir().unwrap();
+            let e = Settings::load(&env_in(tmp.path())).unwrap_err();
+            assert!(matches!(e, ConfigError::ReadConfig { .. }), "{e}");
+            assert_eq!(e.exit_code(), ExitCode::BadInput);
+            for text in [
+                "",
+                "server = \"http://h:1\"",
+                "machine = \"mac\"",
+                "server = \"https://h:1\"\nmachine = \"mac\"",
+                "server = \"http://h:1\"\nmachine = \"Mac\"",
+                "server = \"http://h:1\"\nmachine = \"mac\"\ntoken = \"x\"",
+                "server = ",
+            ] {
+                let (_tmp, env) = setup(text, Some((TOKEN, 0o600)));
+                let e = Settings::load(&env).unwrap_err();
+                assert!(
+                    matches!(
+                        e,
+                        ConfigError::ParseConfig { .. } | ConfigError::Server { .. }
+                    ),
+                    "{text:?}: {e}"
+                );
+                assert_eq!(e.exit_code(), ExitCode::BadInput, "{text:?}");
+            }
+        }
+    }
+}

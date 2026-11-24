@@ -46,7 +46,12 @@ Two services run on the PC: SurrealDB as a hardened system service, and `musterd
 
 ## Configuration
 
-- Clients: `~/.config/muster/config.toml` on each machine, holding the server URL, this machine's name and the token path. `muster` refuses to run if the token file is readable by anyone but you.
+- Clients: `config.toml` on each machine, in `$XDG_CONFIG_HOME/muster/`, which is `~/.config/muster/` when `XDG_CONFIG_HOME` is unset or relative. It has three keys, and any other key is an error, so a misspelling isn't ignored:
+  - `server`: where `musterd` listens, as `http://host:port` and nothing more (`http://acruzdebian:7070`, [Topology](topology.md#addresses-and-ports)). The CLI has no TLS, and refuses a path, a query or credentials in the address.
+  - `machine`: this machine's name, such as `mac`: the `<machine>` of every agent id it sends ([CLI and API](cli-and-api.md#commands)).
+  - `token_path`, optional: the machine-token file, `token` beside `config.toml` when absent. A leading `~/` is your home directory, and any other relative path starts in the config directory.
+
+  A missing or invalid `config.toml` is bad input (exit 1). A token file that is missing or empty, or that anyone but you can use (any group or other permission bit), makes `muster` refuse to run as not authorized (exit 8).
 - Server: `~/.config/muster/musterd.toml`, holding the bind address, the Tailscale nodes allowed to connect, the machine-token hash file, the database URL and user, the `[leases]` table (default lease 15 minutes, renewal every 5, reaper every 30 seconds; each field defaults on its own, and the renewal interval must be shorter than the lease) and the notifier batch window (5 seconds).
 - Backups: `~/.config/muster/backup.env`, read by `muster-backup.service` (`EnvironmentFile=`): the export directory, the age recipient and the retention counts.
 

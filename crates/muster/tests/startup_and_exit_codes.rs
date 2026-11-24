@@ -1,0 +1,140 @@
+//! What the real binary does before a command runs: how it exits when its settings
+//! are wrong (docs/cli-and-api.md, "Output and exit codes"), how it prints an error
+//! with `--json`, and that it starts in under 20 ms (requirement N9).
+//!
+//! The binary runs against a local server that answers at once (`support`), so these
+//! hold both while the commands are stubs and once they send requests.
+
+mod support;
+
+use std::time::{Duration, Instant};
+
+use muster_api::Problem;
+use muster_core::ExitCode;
+use support::{MACHINE_TOKEN, Muster, set_mode};
+
+#[test]
+fn a_missing_config_file_is_bad_input() {
+    let m = Muster::configured();
+    std::fs::remove_file(m.config_dir().join("config.toml")).unwrap();
+    let run = m.run(&["ready"], &[]);
+    assert_eq!(run.code, Some(1), "{run:?}");
+    assert!(
+        run.stderr.contains("cannot read the config file"),
+        "{run:?}"
+    );
+    assert!(run.requests.is_empty(), "{run:?}");
+}
+
+#[test]
+fn a_missing_token_file_is_not_authorized() {
+    let m = Muster::configured();
+    std::fs::remove_file(m.config_dir().join("token")).unwrap();
+    let run = m.run(&["ready"], &[]);
+    assert_eq!(run.code, Some(8), "{run:?}");
+    assert!(run.stderr.contains("cannot read the token file"), "{run:?}");
+    assert!(run.requests.is_empty(), "{run:?}");
+}
+
+#[test]
+fn a_token_file_others_can_read_is_refused_as_not_authorized() {
+    let m = Muster::configured();
+    let token = m.config_dir().join("token");
+    for mode in [0o644, 0o640, 0o604] {
+        set_mode(&token, mode);
+        let run = m.run(&["ready"], &[]);
+        assert_eq!(run.code, Some(8), "{mode:o}: {run:?}");
+        assert!(
+            run.stderr.contains("accessible to others"),
+            "{mode:o}: {run:?}"
+        );
+        assert!(!run.stderr.contains(MACHINE_TOKEN), "{mode:o}: {run:?}");
+        // Refused before anything is sent.
+        assert!(!run.ran() && !run.sent(MACHINE_TOKEN), "{mode:o}: {run:?}");
+    }
+    set_mode(&token, 0o600);
+    let run = m.run(&["ready"], &[]);
+    assert!(run.ran(), "{run:?}");
+}
+
+#[test]
+fn with_json_an_error_is_the_problem_object_on_stderr() {
+    let m = Muster::configured();
+    set_mode(&m.config_dir().join("token"), 0o644);
+    let run = m.run(&["--json", "ready"], &[]);
+    let problem: Problem =
+        serde_json::from_str(run.stderr.trim()).unwrap_or_else(|e| panic!("{e}: {run:?}"));
+    assert_eq!(problem.code(), ExitCode::Unauthorized);
+    assert_eq!(run.code, Some(i32::from(problem.code().code())));
+    assert_eq!(problem.status(), 401);
+}
+
+#[test]
+fn a_command_line_that_doesnt_parse_is_exit_1_and_help_and_version_are_exit_0() {
+    let m = Muster::configured();
+    let code = |args: &[&str]| m.run(args, &[]).code;
+    assert_eq!(code(&["frobnicate"]), Some(1));
+    assert_eq!(code(&["show", "uwb-017"]), Some(1));
+    assert_eq!(code(&["claim", "uwb-1", "--lease", "-5m"]), Some(1));
+    assert_eq!(code(&["--help"]), Some(0));
+    assert_eq!(code(&["--version"]), Some(0));
+}
+
+#[test]
+fn schema_is_answered_without_any_settings() {
+    // No config directory at all: `schema` never reads one.
+    let m = Muster::configured();
+    std::fs::remove_dir_all(m.config_dir()).unwrap();
+    let run = m.run(&["schema", "task"], &[]);
+    assert!(!run.stderr.contains("config file"), "{run:?}");
+    assert!(
+        run.code == Some(0) || run.stderr.contains("schema isn't built yet"),
+        "{run:?}"
+    );
+    assert!(run.requests.is_empty(), "{run:?}");
+}
+
+/// The shortest of `runs` runs of `args`, from spawn to exit.
+fn fastest(m: &Muster, args: &[&str], runs: u32) -> Duration {
+    (0..runs)
+        .map(|_| {
+            let start = Instant::now();
+            let _ = m.command(args, &[]).output().unwrap();
+            start.elapsed()
+        })
+        .min()
+        .unwrap()
+}
+
+#[test]
+fn the_cli_starts_in_under_20_ms() {
+    // N9. The fastest of many runs, so that a loaded machine can only make this pass
+    // late, never fail: what it measures is the work the CLI itself does before it
+    // has an answer: process start, the command line, `config.toml`, the token file,
+    // the client, and, once `ready` is built, one request to a local server that
+    // answers at once. `--project` keeps the repo-mapping lookup out of it.
+    let m = Muster::configured();
+    let ready = ["--project", "uwb", "ready"];
+    // A first run warms the file cache and the dynamic loader.
+    assert!(m.run(&ready, &[]).ran());
+    let configured = fastest(&m, &ready, 30);
+    let bare = fastest(&m, &["--version"], 30);
+    eprintln!("start-up: {configured:?} with settings, {bare:?} for --version");
+    assert!(configured < Duration::from_millis(20), "{configured:?}");
+    assert!(bare < Duration::from_millis(20), "{bare:?}");
+}
+
+#[test]
+fn with_json_a_command_line_that_doesnt_parse_is_a_problem_object_too() {
+    let m = Muster::configured();
+    let run = m.run(&["--json", "show", "uwb-017"], &[]);
+    let problem: Problem =
+        serde_json::from_str(run.stderr.trim()).unwrap_or_else(|e| panic!("{e}: {run:?}"));
+    assert_eq!(problem.code(), ExitCode::BadInput);
+    assert_eq!(run.code, Some(1));
+    assert!(problem.detail().contains("uwb-017"), "{}", problem.detail());
+    // Help isn't an error: it is printed as help, on stdout, and exits 0.
+    let out = m.command(&["--json", "--help"], &[]).output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert!(String::from_utf8(out.stdout).unwrap().contains("Usage:"));
+}

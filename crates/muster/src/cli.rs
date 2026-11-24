@@ -1,0 +1,933 @@
+//! The command line: every command, flag and argument of `muster`
+//! (docs/cli-and-api.md), and how the environment's claim fills the claim token.
+//!
+//! This declares the whole surface, so the command tasks only fill in
+//! [`crate::commands`]: each command's arguments are here, and none of them is
+//! changed by building the command.
+
+use core::num::NonZeroU32;
+use std::ffi::OsStr;
+use std::path::PathBuf;
+
+use clap::builder::TypedValueParser;
+use clap::{ArgGroup, Args, CommandFactory as _, Parser, Subcommand, ValueEnum};
+use muster_core::{
+    AgentId, ClaimToken, ExitCode, IdError, Lease, Machine, ProjectKey, SearchText, TaskId,
+};
+
+use crate::config::EnvClaim;
+
+/// The agent name an `--agent` or `MUSTER_AGENT` gives, checked against the naming
+/// rule; the machine comes from `config.toml`.
+fn agent_name(s: &str) -> Result<String, IdError> {
+    let any: Machine = "m".parse()?;
+    AgentId::new(any, s).map(|_| s.to_owned())
+}
+
+/// A claim token on the command line. Its error doesn't repeat the text, which may be
+/// a real token with a typo: clap's own error for a value parser's failure quotes the
+/// value, so this parser builds the error itself.
+#[derive(Debug, Clone, Copy)]
+struct ClaimTokenParser;
+
+impl TypedValueParser for ClaimTokenParser {
+    type Value = ClaimToken;
+
+    fn parse_ref(
+        &self,
+        cmd: &clap::Command,
+        arg: Option<&clap::Arg>,
+        value: &OsStr,
+    ) -> Result<ClaimToken, clap::Error> {
+        value
+            .to_str()
+            .and_then(|s| ClaimToken::from_hex(s).ok())
+            .ok_or_else(|| {
+                let name = arg.and_then(clap::Arg::get_long).unwrap_or("token");
+                cmd.clone().error(
+                    clap::error::ErrorKind::InvalidValue,
+                    format!("the value of --{name} isn't a claim token (64 lowercase hex digits)"),
+                )
+            })
+    }
+}
+
+/// Muster: a shared task queue for coding agents.
+#[derive(Debug, Parser)]
+#[command(name = "muster", version)]
+pub struct Cli {
+    /// The flags every command takes.
+    #[command(flatten)]
+    pub globals: Globals,
+    /// What to do.
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+/// The global flags: `--json`, `--project` and `--agent`.
+#[derive(Debug, Args)]
+pub struct Globals {
+    /// Print one JSON document on stdout, and problem details on stderr.
+    #[arg(long, global = true)]
+    pub json: bool,
+    /// The project; otherwise the current repo's mapping, then `MUSTER_PROJECT`,
+    /// read in that order by the CLI itself.
+    #[arg(long, global = true)]
+    pub project: Option<ProjectKey>,
+    /// This agent's name on this machine, such as `w-build-3`; `rex-agent` sets
+    /// `MUSTER_AGENT` for every worker. With neither, the agent is `<machine>:human`.
+    #[arg(long, global = true, env = "MUSTER_AGENT", value_parser = agent_name)]
+    pub agent: Option<String>,
+}
+
+/// A `muster` command.
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Ready tasks, by priority then age. Epics are never ready.
+    Ready(ReadyArgs),
+    /// One task with its links, claim, notes and history.
+    Show(ShowArgs),
+    /// Filtered task list.
+    List(ListArgs),
+    /// Full-text search over titles, bodies and notes.
+    Search(SearchArgs),
+    /// What blocks a task and what it blocks, as a tree.
+    Graph(GraphArgs),
+    /// Create a task.
+    Create(CreateArgs),
+    /// Change a task's fields.
+    Edit(EditArgs),
+    /// Add an edge between tasks.
+    Link(LinkArgs),
+    /// Remove an edge between tasks.
+    Unlink(LinkArgs),
+    /// Claim a task, or the top ready task; prints the claim token.
+    Claim(ClaimArgs),
+    /// Extend a lease, or revive an expired one.
+    Renew(RenewArgs),
+    /// Give a task back to ready.
+    Release(ReleaseArgs),
+    /// Close a task.
+    Close(CloseArgs),
+    /// Block a task on something Muster can't see; a claim on it ends.
+    Block(BlockArgs),
+    /// Unblock a task.
+    Unblock(UnblockArgs),
+    /// Reopen a closed task.
+    Reopen(ReopenArgs),
+    /// Hide an open task from ready until a date, or clear that.
+    Defer(DeferArgs),
+    /// Attach a note; the body is read from stdin.
+    Note(NoteArgs),
+    /// Subscribe a `rex-agent` address to notices, or remove its subscription.
+    Watch(WatchArgs),
+    /// Manage projects and the repo-to-project mapping.
+    #[command(subcommand)]
+    Project(ProjectCommand),
+    /// Import tasks from JSONL.
+    Import(ImportArgs),
+    /// Export tasks as JSONL.
+    Export,
+    /// Server reachability and versions.
+    Status,
+    /// Health checks: versions, clock skew, stale claims, backups.
+    Doctor,
+    /// Print the JSON Schema of a command's `--json` output.
+    Schema(SchemaArgs),
+}
+
+/// `muster ready`.
+#[derive(Debug, Args)]
+pub struct ReadyArgs {
+    /// Only tasks with these labels.
+    #[arg(long)]
+    pub label: Vec<String>,
+    /// At most this many.
+    #[arg(long, default_value = "20")]
+    pub limit: NonZeroU32,
+}
+
+/// `muster show`.
+#[derive(Debug, Args)]
+pub struct ShowArgs {
+    /// The task, such as `uwb-17`.
+    pub id: TaskId,
+    /// Include its events.
+    #[arg(long)]
+    pub events: bool,
+    /// Include its notes.
+    #[arg(long)]
+    pub notes: bool,
+}
+
+/// `muster list`.
+#[derive(Debug, Args)]
+pub struct ListArgs {
+    /// Only these statuses.
+    #[arg(long, value_enum)]
+    pub status: Vec<StatusArg>,
+    /// Only tasks this agent holds.
+    #[arg(long)]
+    pub mine: bool,
+    /// Only tasks with these labels.
+    #[arg(long)]
+    pub label: Vec<String>,
+}
+
+/// `muster search`.
+#[derive(Debug, Args)]
+pub struct SearchArgs {
+    /// The words to find; empty or blank text is refused (exit 1).
+    pub text: SearchText,
+    /// At most this many.
+    #[arg(long, default_value = "20")]
+    pub limit: NonZeroU32,
+}
+
+/// `muster graph`.
+#[derive(Debug, Args)]
+pub struct GraphArgs {
+    /// The task.
+    pub id: TaskId,
+    /// How many hops.
+    #[arg(long, default_value = "3")]
+    pub depth: NonZeroU32,
+}
+
+/// `muster create`.
+#[derive(Debug, Args)]
+pub struct CreateArgs {
+    /// The title.
+    pub title: String,
+    /// The brief; `-` reads it from stdin.
+    #[arg(long)]
+    pub body: Option<String>,
+    /// The kind.
+    #[arg(long, value_enum, default_value_t = KindArg::Task)]
+    pub kind: KindArg,
+    /// The priority, 0 (urgent) to 4.
+    #[arg(short = 'p', long, default_value_t = 2, value_parser = clap::value_parser!(u8).range(0..=4))]
+    pub priority: u8,
+    /// Labels.
+    #[arg(long)]
+    pub label: Vec<String>,
+    /// Acceptance criteria, one per flag.
+    #[arg(long)]
+    pub acceptance: Vec<String>,
+    /// Files the work is expected to touch, as hints.
+    #[arg(long)]
+    pub file: Vec<String>,
+    /// Tasks the new one blocks.
+    #[arg(long)]
+    pub blocks: Vec<TaskId>,
+    /// The parent epic.
+    #[arg(long)]
+    pub parent: Option<TaskId>,
+}
+
+/// `muster edit`.
+#[derive(Debug, Args)]
+pub struct EditArgs {
+    /// The task.
+    pub id: TaskId,
+    /// A new title.
+    #[arg(long)]
+    pub title: Option<String>,
+    /// A new brief; `-` reads it from stdin.
+    #[arg(long)]
+    pub body: Option<String>,
+    /// A new priority.
+    #[arg(short = 'p', long, value_parser = clap::value_parser!(u8).range(0..=4))]
+    pub priority: Option<u8>,
+    /// `+label` adds, `-label` removes.
+    #[arg(long, allow_hyphen_values = true)]
+    pub label: Vec<String>,
+    /// Edit even while another agent holds the task.
+    #[arg(long)]
+    pub force: bool,
+}
+
+/// `muster link` and `muster unlink`.
+#[derive(Debug, Args)]
+pub struct LinkArgs {
+    /// The edge's start.
+    pub from: TaskId,
+    /// The edge's kind.
+    #[arg(value_enum)]
+    pub kind: LinkKindArg,
+    /// The edge's end; never the same task.
+    pub to: TaskId,
+}
+
+/// `muster claim`.
+#[derive(Debug, Args)]
+pub struct ClaimArgs {
+    /// The task; the top ready task when absent.
+    pub id: Option<TaskId>,
+    /// The lease, 1s to 24h; 15m when absent.
+    #[arg(long)]
+    pub lease: Option<Lease>,
+}
+
+/// The task and claim token of `renew` and `release`, which always need a token.
+///
+/// `MUSTER_TOKEN` isn't read by clap: `Cli::parse_with_claim` reads it, and only for
+/// the task `MUSTER_TASK` names ([`EnvClaim`]).
+#[derive(Debug, Args)]
+pub struct TokenArgs {
+    /// The task.
+    pub id: TaskId,
+    /// The claim token; when absent, `MUSTER_TOKEN` if `MUSTER_TASK` names this task,
+    /// as `rex-agent` sets both for a worker spawned from a task.
+    #[arg(long, value_parser = ClaimTokenParser)]
+    pub token: Option<ClaimToken>,
+}
+
+/// `muster renew`.
+#[derive(Debug, Args)]
+pub struct RenewArgs {
+    /// The task and its token.
+    #[command(flatten)]
+    pub token: TokenArgs,
+    /// The lease, 1s to 24h; 15m when absent.
+    #[arg(long)]
+    pub lease: Option<Lease>,
+}
+
+/// `muster release`.
+#[derive(Debug, Args)]
+pub struct ReleaseArgs {
+    /// The task and its token.
+    #[command(flatten)]
+    pub token: TokenArgs,
+    /// A note to leave; `-` reads it from stdin.
+    #[arg(long)]
+    pub note: Option<String>,
+}
+
+/// The claim token while you hold the task, or `--force` to act on a task another
+/// agent holds.
+///
+/// `MUSTER_TOKEN` isn't read by clap here: clap counts a value from the environment
+/// as given, so `--force` would conflict with the token `rex-agent` sets for every
+/// worker. `Cli::parse_with_claim` reads it instead, only without `--force`
+/// and only for the task `MUSTER_TASK` names ([`EnvClaim`]).
+#[derive(Debug, Args)]
+pub struct HolderArgs {
+    /// The claim token, while you hold the task; when absent, `MUSTER_TOKEN` if
+    /// `MUSTER_TASK` names this task, as `rex-agent` sets both for its workers.
+    #[arg(long, value_parser = ClaimTokenParser)]
+    pub token: Option<ClaimToken>,
+    /// Act on a task another agent holds, without its token: its claim ends as
+    /// released, and the holder gets "lease lost" (exit 4). Closes with any outcome.
+    /// Refused with `--token`; a `MUSTER_TOKEN` in the environment is ignored.
+    #[arg(long, conflicts_with = "token")]
+    pub force: bool,
+}
+
+impl HolderArgs {
+    /// Fills the token from `env`, the environment's token for this task, when
+    /// neither `--token` nor `--force` was given. Under `--force` the environment's
+    /// token is ignored: it is the calling worker's claim on its own task, not on the
+    /// one being forced.
+    fn with_env_token(mut self, env: Option<ClaimToken>) -> Self {
+        if !self.force && self.token.is_none() {
+            self.token = env;
+        }
+        self
+    }
+}
+
+/// `muster close`.
+#[derive(Debug, Args)]
+pub struct CloseArgs {
+    /// The task.
+    pub id: TaskId,
+    /// The claim token, or `--force`.
+    #[command(flatten)]
+    pub holder: HolderArgs,
+    /// How it ends.
+    #[arg(long, value_enum, default_value_t = OutcomeArg::Done)]
+    pub outcome: OutcomeArg,
+    /// The report; `-` reads it from stdin.
+    #[arg(long)]
+    pub report: Option<String>,
+}
+
+/// `muster block`.
+#[derive(Debug, Args)]
+pub struct BlockArgs {
+    /// The task.
+    pub id: TaskId,
+    /// The claim token, or `--force`.
+    #[command(flatten)]
+    pub holder: HolderArgs,
+    /// What it waits on.
+    #[arg(long, value_enum)]
+    pub on: BlockedOnArg,
+    /// Why.
+    #[arg(long)]
+    pub reason: String,
+}
+
+/// `muster unblock`.
+#[derive(Debug, Args)]
+pub struct UnblockArgs {
+    /// The task.
+    pub id: TaskId,
+}
+
+/// `muster reopen`.
+#[derive(Debug, Args)]
+pub struct ReopenArgs {
+    /// The task.
+    pub id: TaskId,
+    /// Why; kept as a note.
+    #[arg(long)]
+    pub why: String,
+}
+
+/// `muster defer`.
+#[derive(Debug, Args)]
+#[command(group(ArgGroup::new("when").required(true).args(["until", "clear"])))]
+pub struct DeferArgs {
+    /// The task.
+    pub id: TaskId,
+    /// Until when (RFC 3339 or a date).
+    #[arg(long)]
+    pub until: Option<String>,
+    /// Clear the deferral.
+    #[arg(long)]
+    pub clear: bool,
+}
+
+/// `muster note`.
+#[derive(Debug, Args)]
+pub struct NoteArgs {
+    /// The task.
+    pub id: TaskId,
+    /// What it records.
+    #[arg(long, value_enum, default_value_t = NoteKindArg::Progress)]
+    pub kind: NoteKindArg,
+}
+
+/// `muster watch`.
+#[derive(Debug, Args)]
+pub struct WatchArgs {
+    /// The address to tell, such as `mac:alancruz-ad`.
+    #[arg(long)]
+    pub notify: AgentId,
+    /// The notices wanted; ready, blocked, closed and expired when absent.
+    #[arg(long, value_enum)]
+    pub notice: Vec<NoticeArg>,
+    /// When the subscription lapses (RFC 3339 or a date); never when absent.
+    #[arg(long)]
+    pub until: Option<String>,
+    /// Remove the subscription instead.
+    #[arg(long, conflicts_with_all = ["notice", "until"])]
+    pub off: bool,
+}
+
+/// `muster project`.
+#[derive(Debug, Subcommand)]
+pub enum ProjectCommand {
+    /// Create a project.
+    Add {
+        /// Its key and task-id prefix, such as `uwb`.
+        key: ProjectKey,
+        /// A readable name.
+        #[arg(long)]
+        name: String,
+    },
+    /// List projects.
+    List,
+    /// Map the current repository to a project: by its `origin` remote, or by its
+    /// path on this machine.
+    Map {
+        /// The project's key.
+        key: ProjectKey,
+        /// Map this checkout's path on this machine instead of its remote.
+        #[arg(long)]
+        path: bool,
+    },
+}
+
+/// `muster import`.
+#[derive(Debug, Args)]
+pub struct ImportArgs {
+    /// The file.
+    pub file: PathBuf,
+    /// The file's format.
+    #[arg(long, value_enum, default_value_t = ImportFormat::Muster)]
+    pub from: ImportFormat,
+}
+
+/// `muster schema`.
+#[derive(Debug, Args)]
+pub struct SchemaArgs {
+    /// The output's name, such as `task`.
+    pub name: String,
+}
+
+/// A task status, as `--status` spells it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum StatusArg {
+    /// Waiting to be claimed.
+    Open,
+    /// Claimed.
+    #[value(name = "in_progress")]
+    InProgress,
+    /// Waiting on something Muster can't see.
+    Blocked,
+    /// Finished.
+    Closed,
+}
+
+/// A task kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum KindArg {
+    /// A task.
+    Task,
+    /// A bug.
+    Bug,
+    /// An epic.
+    Epic,
+    /// A chore.
+    Chore,
+    /// A question.
+    Question,
+}
+
+/// How a task was closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum OutcomeArg {
+    /// Done.
+    Done,
+    /// Won't be fixed.
+    Wontfix,
+    /// A duplicate of another task.
+    Duplicate,
+    /// Superseded by another task.
+    Superseded,
+}
+
+/// What a blocked task waits on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum BlockedOnArg {
+    /// A person.
+    Person,
+    /// Another task.
+    Task,
+    /// Something outside.
+    External,
+}
+
+/// A note's kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum NoteKindArg {
+    /// Progress.
+    Progress,
+    /// A finding.
+    Finding,
+    /// A question.
+    Question,
+    /// A report.
+    Report,
+}
+
+/// A notice a subscription asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum NoticeArg {
+    /// A task became ready.
+    Ready,
+    /// A task was blocked.
+    Blocked,
+    /// A task was closed.
+    Closed,
+    /// A lease expired.
+    Expired,
+}
+
+/// An edge's kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum LinkKindArg {
+    /// The start blocks the end.
+    Blocks,
+    /// The start is the end's parent.
+    #[value(name = "parent_of")]
+    ParentOf,
+    /// The two are related.
+    #[value(name = "relates_to")]
+    RelatesTo,
+    /// The start duplicates the end.
+    Duplicates,
+}
+
+/// An import file's format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ImportFormat {
+    /// Muster's own export.
+    Muster,
+    /// A Beads `issues.jsonl`.
+    Beads,
+}
+
+impl Cli {
+    /// Parses a command line, then fills in the environment's claim ([`EnvClaim`])
+    /// where clap doesn't read it: `close` and `block` ([`HolderArgs`]), `renew` and
+    /// `release` ([`TokenArgs`]).
+    ///
+    /// # Errors
+    /// What clap refuses, an empty or malformed `MUSTER_TOKEN` for the task it is
+    /// going to be sent for, and a `renew` or `release` left without a token:
+    /// neither `--token` nor a `MUSTER_TOKEN` for this task.
+    pub fn parse_with_claim(
+        args: impl IntoIterator<Item = impl Into<std::ffi::OsString> + Clone>,
+        env: &EnvClaim,
+    ) -> Result<Self, clap::Error> {
+        Self::try_parse_from(args)?.with_env_claim(env)
+    }
+
+    fn with_env_claim(mut self, env: &EnvClaim) -> Result<Self, clap::Error> {
+        let from_env = |id: &TaskId| {
+            env.token_for(id)
+                .map_err(|e| Self::command().error(clap::error::ErrorKind::InvalidValue, e))
+        };
+        self.command = match self.command {
+            Command::Close(mut a) => {
+                if !a.holder.force && a.holder.token.is_none() {
+                    a.holder = a.holder.with_env_token(from_env(&a.id)?);
+                }
+                Command::Close(a)
+            }
+            Command::Block(mut a) => {
+                if !a.holder.force && a.holder.token.is_none() {
+                    a.holder = a.holder.with_env_token(from_env(&a.id)?);
+                }
+                Command::Block(a)
+            }
+            Command::Renew(mut a) => {
+                a.token.with_env_token(env, "renew")?;
+                Command::Renew(a)
+            }
+            Command::Release(mut a) => {
+                a.token.with_env_token(env, "release")?;
+                Command::Release(a)
+            }
+            other => other,
+        };
+        Ok(self)
+    }
+}
+
+impl TokenArgs {
+    /// Fills the token from the environment's claim when `--token` wasn't given.
+    ///
+    /// # Errors
+    /// When there is still no token, since `verb` needs one, or the environment's is
+    /// empty or malformed.
+    fn with_env_token(&mut self, env: &EnvClaim, verb: &str) -> Result<(), clap::Error> {
+        if self.token.is_none() {
+            self.token = env
+                .token_for(&self.id)
+                .map_err(|e| Cli::command().error(clap::error::ErrorKind::InvalidValue, e))?;
+        }
+        if self.token.is_none() {
+            return Err(Cli::command().error(
+                clap::error::ErrorKind::MissingRequiredArgument,
+                format!(
+                    "`{verb} {id}` needs a claim token: `--token`, or `MUSTER_TOKEN` with \
+                     `MUSTER_TASK` set to `{id}`",
+                    id = self.id
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The exit code for a command line clap stops at. clap's own code for a usage error
+/// is 2, which is Muster's "not found", so every refusal is bad input (exit 1) instead;
+/// `--help` and `--version` are done (exit 0).
+pub fn parse_error_exit(e: &clap::Error) -> ExitCode {
+    use clap::error::ErrorKind;
+    match e.kind() {
+        ErrorKind::DisplayHelp | ErrorKind::DisplayVersion => ExitCode::Ok,
+        _ => ExitCode::BadInput,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TOKEN: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const OTHER: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    fn parses(args: &[&str]) -> bool {
+        Cli::try_parse_from(std::iter::once("muster").chain(args.iter().copied())).is_ok()
+    }
+
+    #[test]
+    fn the_command_surface_is_consistent() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn muster_project_is_read_after_the_repo_mapping_not_by_clap() {
+        let cmd = Cli::command();
+        let project = cmd
+            .get_arguments()
+            .find(|a| a.get_id() == "project")
+            .unwrap();
+        assert_eq!(project.get_env(), None);
+    }
+
+    #[test]
+    fn the_agent_name_comes_from_the_flag_or_muster_agent() {
+        let cmd = Cli::command();
+        let agent = cmd.get_arguments().find(|a| a.get_id() == "agent").unwrap();
+        assert_eq!(agent.get_env(), Some(std::ffi::OsStr::new("MUSTER_AGENT")));
+        assert!(parses(&["--agent", "w-build-3", "ready"]));
+        assert!(!parses(&["--agent", "-bad", "ready"]));
+    }
+
+    #[test]
+    fn values_have_their_wire_spelling() {
+        assert!(parses(&["list", "--status", "in_progress"]));
+        assert!(!parses(&["list", "--status", "in-progress"]));
+        assert!(parses(&["link", "uwb-1", "parent_of", "uwb-2"]));
+        assert!(parses(&["note", "uwb-1", "--kind", "report"]));
+    }
+
+    #[test]
+    fn ids_leases_and_numbers_are_parsed_at_the_boundary() {
+        assert!(!parses(&["show", "uwb-017"]));
+        assert!(!parses(&["claim", "uwb-1", "--lease", "0s"]));
+        assert!(parses(&["claim", "uwb-1", "--lease", "15m"]));
+        assert!(!parses(&["graph", "uwb-1", "--depth", "0"]));
+        assert!(!parses(&["create", "t", "-p", "5"]));
+        assert!(!parses(&["ready", "--project", "Bad"]));
+        assert!(parses(&["project", "add", "uwb", "--name", "UWB"]));
+        assert!(!parses(&["project", "add", "Bad", "--name", "UWB"]));
+        assert!(parses(&["project", "map", "uwb"]));
+        assert!(!parses(&["project", "map", "1x", "--path"]));
+    }
+
+    #[test]
+    fn a_lease_outside_one_second_to_a_day_is_refused_even_when_a_duration_parses() {
+        // jiff's `SignedDuration` accepts `-5m`; `muster_core::Lease` doesn't.
+        for lease in ["-5m", "-1s", "0s", "500ms", "24h1s", "25h", "2d"] {
+            assert!(!parses(&["claim", "uwb-1", "--lease", lease]), "{lease}");
+            assert!(
+                !parses(&["renew", "uwb-1", "--token", TOKEN, "--lease", lease]),
+                "{lease}"
+            );
+        }
+        for lease in ["1s", "15m", "24h"] {
+            assert!(parses(&["claim", "uwb-1", "--lease", lease]), "{lease}");
+        }
+    }
+
+    #[test]
+    fn a_command_line_that_doesnt_parse_is_bad_input_not_not_found() {
+        let refused = |args: &[&str]| {
+            let e = Cli::try_parse_from(std::iter::once("muster").chain(args.iter().copied()))
+                .unwrap_err();
+            parse_error_exit(&e)
+        };
+        for args in [
+            &["show", "uwb-017"][..],
+            &["claim", "uwb-1", "--lease", "0s"],
+            &["frobnicate"],
+            &[],
+            &["search", ""],
+            &["search", "   "],
+            &["close", "uwb-1", "--token", "short"],
+        ] {
+            assert_eq!(refused(args), ExitCode::BadInput, "{args:?}");
+        }
+        assert!(parses(&["search", "relay"]));
+        assert_eq!(refused(&["--help"]), ExitCode::Ok);
+        assert_eq!(refused(&["--version"]), ExitCode::Ok);
+    }
+
+    fn env(task: Option<&str>, token: Option<&str>) -> EnvClaim {
+        EnvClaim::new(task.map(str::to_owned), token.map(str::to_owned))
+    }
+
+    /// The environment `rex-agent` gives a worker spawned from `uwb-1`.
+    fn env_for_uwb_1() -> EnvClaim {
+        env(Some("uwb-1"), Some(TOKEN))
+    }
+
+    fn with_env(args: &[&str], env: &EnvClaim) -> Result<Cli, clap::Error> {
+        Cli::parse_with_claim(std::iter::once("muster").chain(args.iter().copied()), env)
+    }
+
+    /// The token a `close` or `block` is going to send, and whether it forces.
+    fn holder(args: &[&str], env: &EnvClaim) -> (Option<String>, bool) {
+        let h = match with_env(args, env).unwrap().command {
+            Command::Block(BlockArgs { holder, .. }) | Command::Close(CloseArgs { holder, .. }) => {
+                holder
+            }
+            other => panic!("{other:?}"),
+        };
+        (h.token.map(|t| t.expose().to_owned()), h.force)
+    }
+
+    #[test]
+    fn muster_token_fills_a_missing_token_for_muster_task_except_under_force() {
+        let e = env_for_uwb_1();
+        let block = |id| ["block", id, "--on", "person", "--reason", "r"];
+        let forced = [
+            "block", "uwb-1", "--force", "--on", "person", "--reason", "r",
+        ];
+        let explicit = ["close", "uwb-2", "--token", OTHER];
+        let some = |t: &str| Some(t.to_owned());
+        assert_eq!(holder(&block("uwb-1"), &e), (some(TOKEN), false));
+        assert_eq!(holder(&block("uwb-2"), &e), (None, false));
+        assert_eq!(holder(&block("uwb-1"), &EnvClaim::default()), (None, false));
+        assert_eq!(
+            holder(&block("uwb-1"), &env(None, Some(TOKEN))),
+            (None, false)
+        );
+        assert_eq!(
+            holder(&block("uwb-1"), &env(Some("uwb-01"), Some(TOKEN))),
+            (None, false)
+        );
+        assert_eq!(holder(&forced, &e), (None, true));
+        // An explicit token is sent as given, for any task, and the environment's isn't.
+        assert_eq!(holder(&explicit, &e), (some(OTHER), false));
+        assert_eq!(
+            holder(&["close", "uwb-1", "--token", OTHER], &e),
+            (some(OTHER), false)
+        );
+    }
+
+    #[test]
+    fn closing_another_task_as_a_duplicate_sends_no_token() {
+        let args = ["close", "uwb-2", "--outcome", "duplicate"];
+        assert_eq!(holder(&args, &env_for_uwb_1()), (None, false));
+    }
+
+    #[test]
+    fn clap_itself_never_reads_muster_token() {
+        // Or `--force` would conflict with it, and it would go to every task.
+        let cmd = Cli::command();
+        for verb in ["block", "close", "renew", "release"] {
+            let token = cmd
+                .find_subcommand(verb)
+                .unwrap()
+                .get_arguments()
+                .find(|a| a.get_id() == "token")
+                .unwrap();
+            assert_eq!(token.get_env(), None, "{verb}");
+        }
+    }
+
+    #[test]
+    fn an_empty_muster_token_for_its_task_is_refused_not_sent() {
+        for (args, empty) in [
+            (&["close", "uwb-1"][..], env(Some("uwb-1"), Some(""))),
+            (
+                &["block", "uwb-1", "--on", "task", "--reason", "r"],
+                env(Some("uwb-1"), Some("")),
+            ),
+            (&["renew", "uwb-1"], env(Some("uwb-1"), Some(""))),
+            (&["release", "uwb-1"], env(Some("uwb-1"), Some(""))),
+        ] {
+            let e = with_env(args, &empty).unwrap_err();
+            assert_eq!(parse_error_exit(&e), ExitCode::BadInput, "{args:?}");
+            assert!(
+                e.to_string().contains("MUSTER_TOKEN is empty"),
+                "{args:?}: {e}"
+            );
+        }
+        // It names no claim on another task, and `--force` and `--token` set it aside.
+        let empty = env(Some("uwb-1"), Some(""));
+        assert_eq!(holder(&["close", "uwb-2"], &empty), (None, false));
+        assert_eq!(holder(&["close", "uwb-1", "--force"], &empty), (None, true));
+        assert_eq!(
+            holder(&["close", "uwb-1", "--token", OTHER], &empty),
+            (Some(OTHER.to_owned()), false)
+        );
+    }
+
+    #[test]
+    fn a_malformed_muster_token_is_refused_without_repeating_it() {
+        let secret = format!("{TOKEN}x");
+        let e = with_env(&["close", "uwb-1"], &env(Some("uwb-1"), Some(&secret))).unwrap_err();
+        assert_eq!(parse_error_exit(&e), ExitCode::BadInput);
+        assert!(!e.to_string().contains(&secret), "{e}");
+        assert!(e.to_string().contains("isn't a claim token"), "{e}");
+    }
+
+    #[test]
+    fn a_malformed_token_flag_is_refused_without_repeating_it() {
+        // One digit off a real token is nearly the secret itself.
+        let near = format!("{}Z", &TOKEN[..63]);
+        for args in [
+            &["close", "uwb-1", "--token", &near][..],
+            &[
+                "block", "uwb-1", "--token", &near, "--on", "task", "--reason", "r",
+            ],
+            &["renew", "uwb-1", "--token", &near],
+            &["release", "uwb-1", "--token", &near],
+        ] {
+            let e = Cli::try_parse_from(std::iter::once("muster").chain(args.iter().copied()))
+                .unwrap_err();
+            assert_eq!(parse_error_exit(&e), ExitCode::BadInput, "{args:?}");
+            let text = e.render().to_string();
+            assert!(!text.contains(&near), "{args:?}: {text}");
+            assert!(text.contains("--token"), "{args:?}: {text}");
+            assert!(text.contains("isn't a claim token"), "{args:?}: {text}");
+        }
+    }
+
+    #[test]
+    fn a_claim_token_in_a_debug_print_is_redacted() {
+        let cli = with_env(&["close", "uwb-1"], &env_for_uwb_1()).unwrap();
+        let printed = format!("{cli:?}");
+        assert!(!printed.contains(TOKEN), "{printed}");
+        assert!(printed.contains("ClaimToken(..)"), "{printed}");
+    }
+
+    #[test]
+    fn renew_and_release_need_a_token_for_their_own_task() {
+        let token = |args: &[&str]| match with_env(args, &env_for_uwb_1()).map(|c| c.command) {
+            Ok(
+                Command::Renew(RenewArgs { token, .. })
+                | Command::Release(ReleaseArgs { token, .. }),
+            ) => Ok(token.token.map(|t| t.expose().to_owned())),
+            Ok(other) => panic!("{other:?}"),
+            Err(e) => Err(parse_error_exit(&e)),
+        };
+        for verb in ["renew", "release"] {
+            assert_eq!(token(&[verb, "uwb-1"]), Ok(Some(TOKEN.to_owned())));
+            assert_eq!(token(&[verb, "uwb-2"]), Err(ExitCode::BadInput));
+            assert_eq!(
+                token(&[verb, "uwb-2", "--token", OTHER]),
+                Ok(Some(OTHER.to_owned()))
+            );
+        }
+    }
+
+    #[test]
+    fn force_and_a_token_exclude_each_other_and_defer_needs_a_choice() {
+        assert!(parses(&[
+            "block", "uwb-1", "--force", "--on", "person", "--reason", "hung"
+        ]));
+        assert!(!parses(&[
+            "close",
+            "uwb-1",
+            "--force",
+            "--token",
+            TOKEN,
+            "--outcome",
+            "wontfix"
+        ]));
+        assert!(parses(&["defer", "uwb-1", "--clear"]));
+        assert!(!parses(&["defer", "uwb-1"]));
+    }
+}
