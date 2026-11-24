@@ -956,7 +956,7 @@ fn widen(n: usize) -> u64 {
 }
 
 /// The query's words: split at whitespace, each into its terms, a repeated word once.
-/// A word with no term in it (punctuation alone) is dropped, as the analyzer drops it;
+/// A word with no term in it (punctuation alone) is dropped, which is the store's rule;
 /// [`SearchText`] guarantees that some word is left.
 fn words(text: &str) -> Vec<Vec<String>> {
     text.split_whitespace()

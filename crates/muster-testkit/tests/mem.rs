@@ -2606,7 +2606,7 @@ async fn text_with_no_word_is_refused_and_a_punctuation_word_among_words_is_drop
             "{text:?}"
         );
     }
-    // A word of punctuation among real words is dropped, as the analyzer drops it, so
+    // A word of punctuation among real words is dropped by the store, so
     // the real words alone decide: it neither matches everything nor nothing.
     let relay = vec![("pj-1".to_owned(), vec![Title])];
     for text in [

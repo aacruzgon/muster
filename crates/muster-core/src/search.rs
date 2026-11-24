@@ -8,12 +8,16 @@ use serde::{Deserialize, Serialize};
 
 /// The words `muster search` looks for: at least one letter or digit, so never empty,
 /// only whitespace or only punctuation. A query with no word in it would find nothing,
-/// which can't be told from "nothing matches", and the store's analyzer drops every
-/// character that isn't a letter or a digit, so `?!` has no word to look for. It is bad
-/// input (exit 1) before the database is asked.
+/// which can't be told from "nothing matches", and punctuation alone is no word to look
+/// for. It is bad input (exit 1) before the database is asked.
 ///
-/// A word of only punctuation *among* real words is not refused: it is dropped, as the
-/// analyzer drops it, so `relay ?!` searches for `relay`.
+/// This is this crate's rule, not the analyzer's: the `words` analyzer (the `blank` and
+/// `class` tokenizers) keeps a run of ASCII punctuation as a term of its own (`?!` is the
+/// term `?!`) and drops only the symbols it can't classify (`—`, an emoji). One rule for
+/// all punctuation is simpler than one that follows the analyzer's character classes.
+///
+/// A word of only punctuation *among* real words is not refused: the store drops it, so
+/// `relay ?!` searches for `relay`.
 ///
 /// ```
 /// use muster_core::{SearchText, SearchTextError};
