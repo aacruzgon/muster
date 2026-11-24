@@ -2,7 +2,8 @@
 //!
 //! This file declares them all and routes to them, so the tasks that build the commands
 //! (docs/roadmap.md: C2, C3, and the later tasks that own `watch`, `export` and
-//! `doctor`) each edit only their own module. A command gets the [`Context`]: the
+//! `doctor`) each edit only their own module, and [`shared`] for code several of them
+//! use. A command gets the [`Context`]: the
 //! client, who is acting, `--json` and the project's sources. Its arguments are the
 //! ones [`crate::cli`] declares.
 
@@ -33,6 +34,7 @@ pub mod renew;
 pub mod reopen;
 pub mod schema;
 pub mod search;
+pub mod shared;
 pub mod show;
 pub mod status;
 pub mod unblock;
