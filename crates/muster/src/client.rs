@@ -146,6 +146,21 @@ impl Client {
         self.send(method, path, &[], None)
     }
 
+    /// A write without a body whose target a query narrows, such as `unsubscribe`'s
+    /// `?project=`, and its answer. The query is part of the request the idempotency
+    /// key stands for, so every retry sends it unchanged.
+    ///
+    /// # Errors
+    /// As [`Client::read`].
+    pub fn write_empty_with_query<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        query: &[(&str, &str)],
+    ) -> Result<T, ClientError> {
+        self.send(method, path, query, None)
+    }
+
     fn send<T: DeserializeOwned>(
         &self,
         method: Method,
@@ -762,6 +777,39 @@ mod tests {
         assert_eq!(s.method, "DELETE");
         assert!(s.headers.contains_key("idempotency-key"));
         assert!(!s.headers.contains_key("content-type"));
+    }
+
+    #[test]
+    fn a_write_without_a_body_can_name_its_target_in_the_query() {
+        let server = TestServer::start(vec![
+            Act::Hang,
+            Act::Answer {
+                status: 204,
+                headers: Vec::new(),
+                body: String::new(),
+            },
+        ]);
+        client(&server)
+            .write_empty_with_query::<()>(
+                Method::Delete,
+                "/subscriptions/mac:alancruz-ad",
+                &[("project", "uwb")],
+            )
+            .unwrap();
+        let seen = server.seen();
+        assert_eq!(seen.len(), 2);
+        for s in &seen {
+            assert_eq!(
+                (s.method.as_str(), s.target.as_str()),
+                ("DELETE", "/v1/subscriptions/mac:alancruz-ad?project=uwb")
+            );
+            assert!(!s.headers.contains_key("content-type"));
+        }
+        // The retry is the same request under the same key.
+        assert_eq!(
+            seen[0].headers["idempotency-key"],
+            seen[1].headers["idempotency-key"]
+        );
     }
 
     #[test]
