@@ -5,7 +5,13 @@
 # deploy/ci-runner/): GitHub-hosted runners don't start this account's jobs. To run on
 # GitHub-hosted runners instead, set the repository variable CI_RUNS_ON to "ubuntu-24.04",
 # with the quotes. Each runner keeps its own CARGO_HOME, RUSTUP_HOME and CARGO_TARGET_DIR
-# (set in its systemd unit), so builds are incremental without a cache action.
+# (set in its systemd unit), so crates that haven't changed stay built between jobs without a
+# cache action. CARGO_INCREMENTAL=0 rebuilds a changed crate whole instead of keeping
+# incremental-compilation state, which would grow the kept target directories on every job.
+#
+# Pull request runs share a group per pull request, and a new push cancels the old run. Pushes
+# to main, the weekly run and manual runs are grouped by commit, so a merge that lands while
+# main's CI is still running doesn't cancel the run for the merge before it.
 name: CI
 
 on:
@@ -20,7 +26,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}
+  group: ci-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
