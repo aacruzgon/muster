@@ -2330,6 +2330,139 @@ pub(crate) mod tests {
         });
     }
 
+    /// A store on `server` as `musterd` through a fault proxy of its own, with `policy` and
+    /// `musterd`'s token lasting `token`.
+    async fn proxied_store(
+        token: &str,
+        policy: SessionPolicy,
+        transaction_timeout: Duration,
+    ) -> Option<(
+        ScratchServer,
+        muster_testkit::proxy::FaultProxy,
+        SurrealStore,
+    )> {
+        let (server, _direct) = server_store(token, policy).await?;
+        let proxy = muster_testkit::proxy::FaultProxy::start(server.addr())
+            .await
+            .unwrap();
+        let mut options = as_user(&server, server.musterd().unwrap());
+        options.endpoint = format!("ws://{}", proxy.address());
+        options.session = policy;
+        options.transaction_timeout = transaction_timeout;
+        let store = SurrealStore::open(options).await.unwrap();
+        Some((server, proxy, store))
+    }
+
+    /// Waits until the store's own session answers again after a cut: the SDK reconnects by
+    /// itself, about a second later at most.
+    async fn until_reconnected(store: &SurrealStore) {
+        for _ in 0..100 {
+            if raw(store).run_text("RETURN 1").await.is_ok() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("the SDK never reconnected");
+    }
+
+    /// The SDK reconnects on its own after a cut (seen in S1b), replaying each session's
+    /// `authenticate(token)` and `use`. What that does to the store (X1): the reconnected
+    /// session is still `musterd`'s, with its token, never a guest and never more than the
+    /// editor; and a transaction open across the cut is gone with the old connection, so its
+    /// next statement fails, the call ends `Unavailable` and nothing it wrote is committed.
+    #[test]
+    fn a_reconnected_session_keeps_musterds_token_and_loses_its_transaction() {
+        run(|| async {
+            let Some((server, proxy, store)) =
+                proxied_store("1h", SessionPolicy::default(), Duration::from_secs(15)).await
+            else {
+                return;
+            };
+            set_counter(&store, 0).await;
+            let connections = proxy.connections();
+            let (proxy, store_ref) = (&proxy, &store);
+            let reached_second = AtomicU32::new(0);
+            let reached_second = &reached_second;
+            let e = store
+                .write(|tx| async move {
+                    let result = async {
+                        tx.run(Stmt::new("UPDATE counter:c SET n = 5")).await?;
+                        proxy.cut_all();
+                        until_reconnected(store_ref).await;
+                        reached_second.fetch_add(1, Ordering::SeqCst);
+                        tx.run(Stmt::new("UPSERT counter:d SET n = 6")).await?;
+                        Ok(())
+                    }
+                    .await;
+                    (tx, result)
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(reached_second.load(Ordering::SeqCst), 1, "{e:?}");
+            assert!(matches!(e, StoreError::Unavailable(_)), "{e:?}");
+            assert!(proxy.cuts() >= 1 && proxy.connections() > connections);
+            let rows = server.sql("SELECT id, n FROM counter").await.unwrap();
+            assert_eq!(
+                rows,
+                [serde_json::json!([{"id": "counter:c", "n": 0}])],
+                "neither statement committed"
+            );
+
+            // The reconnected session is the editor's: it reads what only a signed-in user can
+            // (every table is PERMISSIONS NONE, and guests can't query at all), and it still
+            // can't define a user, as root or an owner could.
+            let conn = raw(&store);
+            let mut res = conn
+                .run(Stmt::new("SELECT VALUE name FROM schema_migration"))
+                .await
+                .unwrap();
+            let names: Vec<String> = res.take(0).unwrap();
+            assert_eq!(names, ["0001_init"]);
+            let denied = conn
+                .run_text("DEFINE USER intruder ON DATABASE PASSWORD 'x' ROLES OWNER")
+                .await;
+            assert!(
+                denied.is_err(),
+                "the reconnected session is more than the editor"
+            );
+            // It is the SDK's reconnect, not a new store session, and store calls work on it.
+            assert_eq!(store.generation(), 1);
+            increment(&store, &AtomicU32::new(0), |_| false)
+                .await
+                .unwrap();
+            assert_eq!(counter_c(&store).await, 1);
+        });
+    }
+
+    /// A reconnect after the token expired replays an expired token, which the server refuses,
+    /// so the SDK fails that session for good (its error is `Internal`, not an auth expiry, so
+    /// the expired-token path can't see it). The store's own replacement, due before the token
+    /// expires when the session policy matches the user's `DURATION FOR TOKEN` (review N20),
+    /// still opens a new session, and the next call goes through.
+    #[test]
+    fn after_a_reconnect_with_an_expired_token_the_store_replaces_its_session() {
+        run(|| async {
+            let policy = SessionPolicy {
+                token_lifetime: Duration::from_secs(3),
+                renew_before: Duration::from_secs(1),
+            };
+            let Some((_server, proxy, store)) =
+                proxied_store("3s", policy, TRANSACTION_TIMEOUT).await
+            else {
+                return;
+            };
+            set_counter(&store, 0).await;
+            tokio::time::sleep(Duration::from_millis(3500)).await;
+            proxy.cut_all();
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            increment(&store, &AtomicU32::new(0), |_| false)
+                .await
+                .unwrap();
+            assert_eq!(store.generation(), 2);
+            assert_eq!(counter_c(&store).await, 1);
+        });
+    }
+
     /// The deadline bounds the whole call, conflict retries included, not each attempt: every
     /// attempt conflicts and takes 20 ms, well inside the 50 ms bound on its own, but the call
     /// is cut at 50 ms, in its third attempt. Bounded per attempt, all four would run and the
