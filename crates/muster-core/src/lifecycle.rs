@@ -11,7 +11,9 @@ use crate::task::{Outcome, Status};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ClaimMode {
-    /// The task is `open`.
+    /// The task is `open`: nothing is taken over. A repeat claim by the holder
+    /// reports this mode too, with [`crate::Repeat::AlreadyYours`] marking the repeat
+    /// (claim step 5), since it takes nothing over either.
     Fresh,
     /// The task is `in_progress` but its lease has expired and the reaper hasn't
     /// released it yet (docs/concurrency.md, claim step 1).
