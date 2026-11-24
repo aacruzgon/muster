@@ -18,7 +18,8 @@ use muster_core::{
 use muster_store::{
     AgentReport, BlockRequest, ChangeSet, ClaimGranted, ClaimRequest, CloseRequest, DatabaseStatus,
     EditGuard, ExpiredLease, NewNote, NewTask, ReadyQuery, Renewed, Respond, SchemaVersion,
-    SearchHit, Store, StoreError, StoreResult, TaskFilter, TaskPatch, WriteContext, Written,
+    SearchHit, Store, StoreError, StoreResult, TaskDetail, TaskFilter, TaskPatch, WriteContext,
+    Written,
 };
 use tower::ServiceExt;
 
@@ -99,6 +100,9 @@ impl Store for StatusOnly {
         self.other()
     }
     async fn events(&self, _: &TaskId) -> StoreResult<Vec<HistoryEntry>> {
+        self.other()
+    }
+    async fn show(&self, _: &TaskId) -> StoreResult<TaskDetail> {
         self.other()
     }
     async fn create_task(

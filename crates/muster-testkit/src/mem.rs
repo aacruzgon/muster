@@ -60,15 +60,15 @@ use muster_core::{
     HistoryPosition, HolderAction, HolderDecision, IdError, IdempotencyKey, LastClaim, Lease,
     LeaseLost, LeasePolicy, Link, LinkKind, Machine, Note, NoteKind, Outcome, Project, ProjectKey,
     ProjectName, Readiness, ReadinessFacts, RenewDecision, RenewMode, Repeat, RepoMatch, Revision,
-    SearchField, SearchText, Status, Subscription, SystemActor, Task, TaskId, TaskParts, TaskState,
-    Versionstamp, assess, decide_claim, decide_edit, decide_expire_all, decide_expiry,
-    decide_holder_action, decide_renewal, transition,
+    SearchField, SearchText, Status, Subscription, SystemActor, Task, TaskId, TaskParts,
+    TaskRecord, TaskState, Versionstamp, assess, decide_claim, decide_edit, decide_expire_all,
+    decide_expiry, decide_holder_action, decide_renewal, transition,
 };
 use muster_store::{
     AgentReport, BlockRequest, ChangeSet, ClaimGranted, ClaimRequest, ClaimTarget, CloseRequest,
     DatabaseStatus, EditGuard, ExpiredLease, Missing, NewNote, NewTask, ReadyQuery, Renewed,
-    Respond, SchemaVersion, SearchHit, Store, StoreError, StoreResult, StoredResponse, TaskFilter,
-    TaskPatch, WriteContext, Written,
+    Respond, SchemaVersion, SearchHit, Store, StoreError, StoreResult, StoredResponse, TaskDetail,
+    TaskFilter, TaskPatch, WriteContext, Written,
 };
 use serde_json::{Map, Value, json};
 
@@ -116,6 +116,10 @@ enum Internal {
     Exhausted(&'static str),
     #[error("a generated id was refused")]
     BadId(#[from] IdError),
+    #[error("a stored record doesn't decode")]
+    BadRecord(#[source] serde_json::Error),
+    #[error("a planted record names no task id")]
+    PlantedId,
 }
 
 impl From<Internal> for StoreError {
@@ -145,6 +149,52 @@ struct StoredEvent {
     machine: Machine,
 }
 
+/// A note with its `note_added` event's place in the task's history, and the order it
+/// was written in, which stands in for SurrealDB's random note id as the last key.
+#[derive(Debug, Clone)]
+struct StoredNote {
+    note: Note,
+    place: HistoryPosition,
+    seq: u64,
+}
+
+/// The error the SurrealDB store gives for a task record `muster-core` refuses: a row that
+/// doesn't decode is [`StoreError::Unavailable`], one that breaks an invariant
+/// [`StoreError::Invariant`].
+fn fault(record: &Value) -> StoreError {
+    match serde_json::from_value::<TaskRecord>(record.clone()) {
+        Err(e) => Internal::BadRecord(e).into(),
+        Ok(r) => match Task::try_from(r) {
+            Err(v) => StoreError::Invariant(v),
+            // `plant_record` stores a record that converts as the task it is.
+            Ok(_) => Internal::Exhausted("planted faults").into(),
+        },
+    }
+}
+
+/// Whether a filter of `tasks` keeps a planted record, read from its stored fields as the
+/// SurrealDB store's `WHERE` reads them, before the row is decoded.
+fn raw_kept(filter: &TaskFilter, id: &TaskId, record: &Value) -> bool {
+    let text = |v: &Value| v.as_str().map(str::to_owned);
+    let status = text(&record["status"]);
+    let labels: BTreeSet<String> = record["labels"]
+        .as_array()
+        .map(|a| a.iter().filter_map(text).collect())
+        .unwrap_or_default();
+    let holder = text(&record["claim"]["agent"]);
+    filter.project.as_ref().is_none_or(|p| id.project == *p)
+        && (filter.statuses.is_empty()
+            || filter
+                .statuses
+                .iter()
+                .any(|s| status.as_deref() == Some(&*s.to_string())))
+        && filter.labels.is_subset(&labels)
+        && filter
+            .claimed_by
+            .as_ref()
+            .is_none_or(|a| holder.as_deref() == Some(&*a.to_string()))
+}
+
 /// The `request:[agent, key]` record.
 #[derive(Debug, Clone)]
 struct RequestRecord {
@@ -157,8 +207,11 @@ struct RequestRecord {
 struct State {
     projects: BTreeMap<ProjectKey, Project>,
     tasks: BTreeMap<TaskId, Task>,
+    /// Records `muster-core` refuses, stored over the task their id names
+    /// ([`MemStore::plant_record`]).
+    planted: BTreeMap<TaskId, Value>,
     links: Vec<Link>,
-    notes: Vec<Note>,
+    notes: Vec<StoredNote>,
     events: Vec<StoredEvent>,
     feed: Vec<ChangeSet>,
     requests: BTreeMap<(AgentId, IdempotencyKey), RequestRecord>,
@@ -176,6 +229,7 @@ impl State {
         Self {
             projects: BTreeMap::new(),
             tasks: BTreeMap::new(),
+            planted: BTreeMap::new(),
             links: Vec::new(),
             notes: Vec::new(),
             events: Vec::new(),
@@ -238,9 +292,79 @@ impl State {
         self.links
             .iter()
             .filter(|l| l.kind() == LinkKind::Blocks && l.to() == id)
-            .filter_map(|l| self.tasks.get(l.from()))
-            .map(Task::status)
+            .filter_map(|l| self.status_of(l.from()))
             .collect()
+    }
+
+    /// A task's status as stored: a planted record's own, or `open` when its status doesn't
+    /// decode, so it blocks its dependants as the record a bug left would.
+    fn status_of(&self, id: &TaskId) -> Option<Status> {
+        match self.planted.get(id) {
+            Some(record) => {
+                Some(serde_json::from_value(record["status"].clone()).unwrap_or(Status::Open))
+            }
+            None => self.tasks.get(id).map(Task::status),
+        }
+    }
+
+    /// The task, or the error its planted record reads as.
+    fn read_task(&self, id: &TaskId) -> StoreResult<&Task> {
+        if let Some(record) = self.planted.get(id) {
+            return Err(fault(record));
+        }
+        self.tasks.get(id).ok_or_else(|| not_found_task(id))
+    }
+
+    /// The edges with an end within `depth` hops of `id`, each once, in order of kind, then
+    /// `from`, then `to`.
+    fn links_around(&self, id: &TaskId, depth: NonZeroU32) -> Vec<Link> {
+        let mut seen = BTreeSet::from([id.clone()]);
+        let mut frontier = vec![id.clone()];
+        let mut found = BTreeMap::new();
+        for _ in 0..depth.get() {
+            let mut next = Vec::new();
+            for link in &self.links {
+                for end in [link.from(), link.to()] {
+                    if frontier.contains(end) {
+                        found.insert(
+                            (link.kind(), link.from().clone(), link.to().clone()),
+                            link.clone(),
+                        );
+                        for other in [link.from(), link.to()] {
+                            if seen.insert(other.clone()) {
+                                next.push(other.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            if next.is_empty() {
+                break;
+            }
+            frontier = next;
+        }
+        found.into_values().collect()
+    }
+
+    /// A task's notes in commit order: by their `note_added` event's place, then the order
+    /// they were written in (SurrealDB's `ORDER BY task_rev, task_seq, id`).
+    fn notes_of(&self, id: &TaskId) -> Vec<Note> {
+        let mut found: Vec<&StoredNote> =
+            self.notes.iter().filter(|n| n.note.task == *id).collect();
+        found.sort_by_key(|n| (n.place, n.seq));
+        found.into_iter().map(|n| n.note.clone()).collect()
+    }
+
+    /// A task's events in commit order.
+    fn events_of(&self, id: &TaskId) -> Vec<HistoryEntry> {
+        let mut found: Vec<HistoryEntry> = self
+            .events
+            .iter()
+            .filter(|e| e.entry.task.as_ref().is_some_and(|t| t.id == *id))
+            .map(|e| e.entry.clone())
+            .collect();
+        found.sort_by_key(|e| e.task.as_ref().map(|t| t.position));
+        found
     }
 
     /// The deferral of `id`'s parent, if it has one.
@@ -280,6 +404,9 @@ impl State {
             .values()
             .filter(|t| query.project.as_ref().is_none_or(|p| t.id.project == *p))
             .filter(|t| query.labels.is_subset(&t.labels))
+            // A planted record is never handed out (`NotReady::Inconsistent`); the rest of
+            // the list stands, as the trait says.
+            .filter(|t| !self.planted.contains_key(&t.id))
             .filter(|t| matches!(self.readiness(t, now), Readiness::Ready(_)))
             .collect();
         found.sort_by(|a, b| {
@@ -333,6 +460,40 @@ impl MemStore {
     /// An agent as `touch_agent` recorded it.
     pub fn agent(&self, id: &AgentId) -> Option<Agent> {
         self.lock().agents.get(id).cloned()
+    }
+
+    /// Stores `record`, the flat JSON of a task ([`TaskRecord`]), over the task its `id`
+    /// names, unchecked, as a bug or a hand edit could leave it in the database. A record
+    /// that `muster-core` accepts simply replaces the task. One it refuses is read as the
+    /// SurrealDB store reads it (the trait's "Records that break a rule"): `task`, `tasks`,
+    /// `show` and any write that reads it fail, with [`StoreError::Unavailable`] for a
+    /// record that doesn't decode and [`StoreError::Invariant`] for one that breaks an
+    /// invariant; `ready` skips it; it blocks its dependants by its stored status (`open`
+    /// if that doesn't decode); and a write that only bumps its `rev` bumps it where it
+    /// lies.
+    ///
+    /// # Errors
+    /// [`StoreError::NotFound`] when the task doesn't exist, [`StoreError::Unavailable`]
+    /// when the record has no task id.
+    pub fn plant_record(&self, record: Value) -> StoreResult<()> {
+        let id: TaskId = record["id"]
+            .as_str()
+            .and_then(|s| s.parse().ok())
+            .ok_or(Internal::PlantedId)?;
+        let mut st = self.lock();
+        if !st.tasks.contains_key(&id) {
+            return Err(not_found_task(&id));
+        }
+        match serde_json::from_value::<TaskRecord>(record.clone()).map(Task::try_from) {
+            Ok(Ok(task)) => {
+                st.planted.remove(&id);
+                st.tasks.insert(id, task);
+            }
+            _ => {
+                st.planted.insert(id, record);
+            }
+        }
+        Ok(())
     }
 
     /// How many idempotency records are kept.
@@ -447,7 +608,26 @@ impl<'a> Tx<'a> {
     }
 
     fn task(&self, id: &TaskId) -> StoreResult<&Task> {
-        self.st.tasks.get(id).ok_or_else(|| not_found_task(id))
+        self.st.read_task(id)
+    }
+
+    /// Refuses a task that doesn't exist, without reading it: a planted record exists.
+    fn exists(&self, id: &TaskId) -> StoreResult<()> {
+        if self.st.tasks.contains_key(id) {
+            Ok(())
+        } else {
+            Err(not_found_task(id))
+        }
+    }
+
+    /// A task's `rev` as stored, a planted record's included.
+    fn rev_of(&self, id: &TaskId) -> StoreResult<Revision> {
+        match self.st.planted.get(id) {
+            Some(record) => {
+                Ok(serde_json::from_value(record["rev"].clone()).map_err(Internal::BadRecord)?)
+            }
+            None => Ok(self.task(id)?.rev),
+        }
     }
 
     /// Changes a task: `change` edits its parts, the first change in the commit bumps
@@ -468,6 +648,15 @@ impl<'a> Tx<'a> {
 
     /// Writes a task only to bump its `rev`: a link's end, a dependant, a child.
     fn touch(&mut self, id: &TaskId) -> StoreResult<()> {
+        // A planted record is bumped where it lies, unread, as `rev += 1` would bump it.
+        if let Some(record) = self.st.planted.get_mut(id) {
+            if self.bumped.insert(id.clone()) {
+                let rev = record["rev"].as_u64().unwrap_or(0).saturating_add(1);
+                record["rev"] = rev.into();
+            }
+            self.wrote_task = true;
+            return Ok(());
+        }
         self.modify(id, |_| {})
     }
 
@@ -487,7 +676,7 @@ impl<'a> Tx<'a> {
         after: Option<Value>,
     ) -> StoreResult<()> {
         self.touch(id)?;
-        let task_rev = self.task(id)?.rev;
+        let task_rev = self.rev_of(id)?;
         let seq = {
             let next = self.seqs.entry(id.clone()).or_insert(0);
             let this = *next;
@@ -560,8 +749,10 @@ impl<'a> Tx<'a> {
 
     /// Adds an edge by the rules of [`Store::link`], and writes its events.
     fn add_link(&mut self, link: Link) -> StoreResult<()> {
-        self.task(link.from())?;
-        self.task(link.to())?;
+        // Existence only, as the SurrealDB store checks it: an edge to a bad record is
+        // written, and the record is bumped where it lies.
+        self.exists(link.from())?;
+        self.exists(link.to())?;
         if self.st.links.contains(&link) {
             return Err(StoreError::LinkExists);
         }
@@ -1032,16 +1223,20 @@ impl Store for MemStore {
     }
 
     async fn task(&self, id: &TaskId) -> StoreResult<Task> {
-        self.lock()
-            .tasks
-            .get(id)
-            .cloned()
-            .ok_or_else(|| not_found_task(id))
+        self.lock().read_task(id).cloned()
     }
 
     async fn tasks(&self, filter: &TaskFilter) -> StoreResult<Vec<Task>> {
         let st = self.lock();
         st.known(filter.project.as_ref())?;
+        // One planted record the filter keeps fails the whole list, as the trait says.
+        if let Some((_, record)) = st
+            .planted
+            .iter()
+            .find(|(id, record)| raw_kept(filter, id, record))
+        {
+            return Err(fault(record));
+        }
         Ok(st
             .tasks
             .values()
@@ -1076,8 +1271,8 @@ impl Store for MemStore {
             let notes: Vec<Vec<String>> = st
                 .notes
                 .iter()
-                .filter(|n| n.task == task.id)
-                .map(|n| terms(&n.body))
+                .filter(|n| n.note.task == task.id)
+                .map(|n| terms(&n.note.body))
                 .collect();
             if let Some((score, matched)) = task_search(
                 &query,
@@ -1102,32 +1297,7 @@ impl Store for MemStore {
         if !st.tasks.contains_key(id) {
             return Err(not_found_task(id));
         }
-        let mut seen = BTreeSet::from([id.clone()]);
-        let mut frontier = vec![id.clone()];
-        let mut found = BTreeMap::new();
-        for _ in 0..depth.get() {
-            let mut next = Vec::new();
-            for link in &st.links {
-                for end in [link.from(), link.to()] {
-                    if frontier.contains(end) {
-                        found.insert(
-                            (link.kind(), link.from().clone(), link.to().clone()),
-                            link.clone(),
-                        );
-                        for other in [link.from(), link.to()] {
-                            if seen.insert(other.clone()) {
-                                next.push(other.clone());
-                            }
-                        }
-                    }
-                }
-            }
-            if next.is_empty() {
-                break;
-            }
-            frontier = next;
-        }
-        Ok(found.into_values().collect())
+        Ok(st.links_around(id, depth))
     }
 
     async fn notes(&self, id: &TaskId) -> StoreResult<Vec<Note>> {
@@ -1135,7 +1305,7 @@ impl Store for MemStore {
         if !st.tasks.contains_key(id) {
             return Err(not_found_task(id));
         }
-        Ok(st.notes.iter().filter(|n| n.task == *id).cloned().collect())
+        Ok(st.notes_of(id))
     }
 
     async fn events(&self, id: &TaskId) -> StoreResult<Vec<HistoryEntry>> {
@@ -1143,14 +1313,18 @@ impl Store for MemStore {
         if !st.tasks.contains_key(id) {
             return Err(not_found_task(id));
         }
-        let mut found: Vec<HistoryEntry> = st
-            .events
-            .iter()
-            .filter(|e| e.entry.task.as_ref().is_some_and(|t| t.id == *id))
-            .map(|e| e.entry.clone())
-            .collect();
-        found.sort_by_key(|e| e.task.as_ref().map(|t| t.position));
-        Ok(found)
+        Ok(st.events_of(id))
+    }
+
+    async fn show(&self, id: &TaskId) -> StoreResult<TaskDetail> {
+        // One lock: the four parts are one snapshot.
+        let st = self.lock();
+        Ok(TaskDetail {
+            task: st.read_task(id)?.clone(),
+            links: st.links_around(id, NonZeroU32::MIN),
+            notes: st.notes_of(id),
+            events: st.events_of(id),
+        })
     }
 
     async fn create_task(
@@ -1811,12 +1985,25 @@ fn add_note(tx: &mut Tx<'_>, task: &TaskId, kind: NoteKind, body: String) -> Sto
         body,
         created_at: tx.now,
     };
-    tx.st.notes.push(note.clone());
     tx.event(
         task,
         EventVerb::NoteAdded,
         None,
         Some(json!({"kind": kind, "author": note.author})),
     )?;
+    // The note takes its `note_added` event's place, so notes read back in commit order
+    // whatever the clock did (docs/data-model.md).
+    let place = tx
+        .entries
+        .last()
+        .and_then(|e| e.task.as_ref())
+        .map(|t| t.position)
+        .ok_or(Internal::Exhausted("event places"))?;
+    let seq = u64::try_from(tx.st.notes.len()).map_err(|_| Internal::Exhausted("note ids"))?;
+    tx.st.notes.push(StoredNote {
+        note: note.clone(),
+        place,
+        seq,
+    });
     Ok(note)
 }

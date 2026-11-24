@@ -31,6 +31,7 @@ use muster_core::{
 use serde_json::{Map, Value as Json, json};
 use surrealdb::types::{Array, Datetime, RecordId, SurrealValue, Value};
 
+use crate::read::stored_task;
 use crate::surreal::{Fail, Param, Stmt, SurrealStore, Tx, to_datetime};
 use crate::{
     EditGuard, Missing, NewTask, Respond, StoreError, StoreResult, TaskPatch, WriteContext, Written,
@@ -606,32 +607,19 @@ async fn exists(tx: &Tx, id: &TaskId) -> Result<(), Fail> {
     found.map(drop).ok_or_else(|| not_found(id))
 }
 
-/// Reads a task in the write's transaction, as `muster-core` checks it on the way in: the
-/// record's fields are the flat JSON [`Task`] reads, apart from its id, which is written
-/// `uwb-17`, and its `project`, which the id holds.
+/// Reads a task in the write's transaction through the store's one task reader
+/// ([`crate::read::stored_task`]): a row that doesn't decode is [`StoreError::Unavailable`],
+/// one that breaks an invariant [`StoreError::Invariant`] (exit 9), as for every read.
 async fn load(tx: &Tx, id: &TaskId) -> Result<Option<Task>, Fail> {
     let mut res = tx
-        .run(Stmt::new("SELECT * OMIT id, project FROM ONLY $task").bind(TASK, task_record(id)))
+        .run(
+            Stmt::new("SELECT *, record::id(id) AS key FROM ONLY $task")
+                .bind(TASK, task_record(id)),
+        )
         .await?;
     let row: Option<Json> = res.take(0)?;
-    let Some(row) = row else {
-        return Ok(None);
-    };
-    let unreadable = |source| {
-        Fail::Store(StoreError::Unavailable(Box::new(
-            WriteFailure::Unreadable {
-                id: id.clone(),
-                source,
-            },
-        )))
-    };
-    let Json::Object(mut fields) = row else {
-        return Err(unreadable(None));
-    };
-    fields.insert("id".into(), Json::String(id.to_string()));
-    serde_json::from_value(Json::Object(fields))
-        .map(Some)
-        .map_err(|e| unreadable(Some(e)))
+    row.map(|row| stored_task(row).map_err(Fail::from))
+        .transpose()
 }
 
 /// A closed-set value (a kind, a verb) in its wire spelling, the one the schema's literal
@@ -657,13 +645,4 @@ enum WriteFailure {
     /// A value that doesn't serialize.
     #[error("a value didn't encode")]
     Encode(#[source] serde_json::Error),
-    /// A task record `muster-core` refuses: a bug, reported loudly.
-    #[error("task {id} holds a record that isn't a task")]
-    Unreadable {
-        /// The task.
-        id: TaskId,
-        /// Why it was refused; none when the record wasn't an object.
-        #[source]
-        source: Option<serde_json::Error>,
-    },
 }

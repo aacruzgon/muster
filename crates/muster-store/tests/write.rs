@@ -1419,3 +1419,79 @@ fn random_link_sequences_never_make_a_cycle_and_refuse_only_real_ones() {
         assert!(cycles_refused > 10, "{cycles_refused} cycles refused");
     });
 }
+
+// ---------------------------------------------------------------------------------------------
+// Records that break a rule (K8)
+// ---------------------------------------------------------------------------------------------
+
+/// A write reads its task through the store's one task reader, so a record that breaks an
+/// invariant is exit 9 there as in a read, and a row that doesn't decode is `Unavailable`
+/// (exit 6) in both. Nothing is written either way.
+#[test]
+fn a_write_that_reads_a_bad_record_answers_as_a_read_does() {
+    run(|| async {
+        let Some((server, store)) = setup().await else {
+            return;
+        };
+        let uwb = seed_project(&server, "uwb").await;
+        // `open` with an outcome: decodes, and breaks an invariant.
+        // A title of only spaces: the schema takes it, `Title` refuses it.
+        server
+            .sql(
+                "CREATE task:['uwb', 1] SET project = project:uwb, title = 'bad', \
+                 outcome = 'done', rev = 1; \
+                 CREATE task:['uwb', 2] SET project = project:uwb, title = '   ', rev = 1; \
+                 UPDATE project:uwb SET next_number = 3;",
+            )
+            .await
+            .unwrap();
+        let healthy = create(&store, &uwb, "healthy").await;
+        let events_before = event_count(&server).await;
+        let patch = || TaskPatch {
+            body: Some("edited".to_owned()),
+            ..TaskPatch::default()
+        };
+        for (bad, exit) in [
+            ("uwb-1", muster_core::ExitCode::Internal),
+            ("uwb-2", muster_core::ExitCode::Unreachable),
+        ] {
+            let bad = id(bad);
+            let read = store.task(&bad).await.unwrap_err();
+            let edit = store
+                .edit_task(&ctx(), &bad, patch(), EditGuard::Force, &response)
+                .await
+                .unwrap_err();
+            // `unlink` reads its `from` end to check for a closed duplicate.
+            server
+                .sql(&format!(
+                    "RELATE {}->relates_to->{};",
+                    record(&bad),
+                    record(&healthy.id)
+                ))
+                .await
+                .unwrap();
+            let unlink = store
+                .unlink(
+                    &ctx(),
+                    link(LinkKind::RelatesTo, &bad, &healthy.id),
+                    &response,
+                )
+                .await
+                .unwrap_err();
+            for e in [&read, &edit, &unlink] {
+                assert_eq!(e.exit_code(), exit, "{bad}: {e:?}");
+            }
+            if exit == muster_core::ExitCode::Internal {
+                assert!(
+                    matches!(
+                        edit,
+                        StoreError::Invariant(muster_core::InvariantViolation::StatusAndOutcome)
+                    ),
+                    "{edit:?}"
+                );
+            }
+        }
+        assert_eq!(event_count(&server).await, events_before);
+        assert_eq!(rev(&server, &healthy.id).await, 1);
+    });
+}
