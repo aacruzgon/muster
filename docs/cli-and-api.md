@@ -51,7 +51,7 @@ Administration runs on the PC as `musterd admin`, since `musterd` already links 
 
 | Command | Does | Connects |
 | --- | --- | --- |
-| `musterd admin migrate` | Takes an export, then applies the missing schema migrations in order, with `musterd` stopped ([Operations](operations.md#install-and-update)) | direct, as `muster_admin` |
+| `musterd admin migrate` | Takes an export, then applies the missing schema migrations in order, with `musterd` stopped: it refuses (exit 1, "stop `musterd` first") while `musterd`'s admin socket answers ([Operations](operations.md#install-and-update)) | direct, as `muster_admin` |
 | `musterd admin verify --manifest M` | Counts match the manifest; every field has its type and enum value, and every required or defaulted field is set, which an import doesn't check; every edge points at a task; no task is in progress without a claim ([Backup](backup-and-recovery.md#restore)) | direct, as `muster_admin` |
 | `musterd admin expire-all [--direct]` | Ends every claim, live leases included, as expired, in one transaction (`muster_core::decide_expire_all`), so a worker still alive revives its claim by renewing ([Concurrency](concurrency.md#leases)) | socket; `--direct` while `musterd` is stopped, as `muster_admin` |
 | `musterd admin restore-test FILE --manifest M` | Starts a throwaway in-memory SurrealDB, imports a plaintext export into it with the `surreal import` CLI as its root, and runs `verify`; an import that exits non-zero fails the test ([Backup](backup-and-recovery.md#how-an-export-is-made)) | a throwaway `surreal start memory` |
