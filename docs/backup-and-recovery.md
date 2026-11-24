@@ -32,6 +32,8 @@ A launchd job on the Mac (`com.alancruz.muster-backup`) runs daily at 03:00 (`St
 
 Onto the Mac instead (fallback host, Topology): the same steps, with SurrealDB and `musterd` run from the Mac.
 
+The machine-token hashes (`~/.local/state/musterd/machine-tokens.toml`) aren't in an export, since they aren't in the database. A restore on the same PC leaves the file where it is, and every machine's token still works. On a rebuilt PC, or the Mac as fallback host, the file is gone, and every machine's token stops working: issue each machine a new one with `musterd admin token rotate MACHINE`, and copy it to that machine's `~/.config/muster/token`.
+
 ## Drills
 
 Each drill runs where the key it needs is. The PC can't decrypt its own exports, since it holds only the public key.
