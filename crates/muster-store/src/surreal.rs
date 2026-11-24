@@ -3523,6 +3523,44 @@ pub(crate) mod tests {
             }
         }
 
+        /// What the check can't read, a statement the database would build from a value while
+        /// it runs the query, is refused by the server as production starts it: `eval::surql`
+        /// isn't allowed, scripting is denied, and a string cast to a record is read as a value,
+        /// whose key runs nothing. If a flag or an upgrade changes that, this fails.
+        #[test]
+        fn what_the_check_leaves_to_the_server_the_server_refuses() {
+            run(|| async {
+                let Some((_server, store)) = server_store("1h", SessionPolicy::default()).await
+                else {
+                    return;
+                };
+                let outside = raw(&store);
+                for (i, form) in [
+                    "RETURN eval::surql('DEF' + 'INE TABLE «»')",
+                    "LET $q = 'DEF' + 'INE TABLE «»'; RETURN eval::surql($q)",
+                    "RETURN function() { return surrealdb.query('DEF' + 'INE TABLE «»'); }",
+                    "RETURN <record>'a:[(DEF' + 'INE TABLE «»)]'",
+                    "RETURN type::record('a:[(DEF' + 'INE TABLE «»)]')",
+                    "RETURN ('a:[(DEF' + 'INE TABLE «»)]').to_record()",
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let probe = format!("probe_{i}");
+                    let sql = form.replace("«»", &probe);
+                    assert_eq!(schema_statement(&sql), None, "{sql}");
+                    let e = outside.run_text(&sql).await.expect_err(&sql);
+                    assert!(!tables(&outside).await.contains(&probe), "{sql}: {e}");
+                }
+                // The control: the same session defines a table when the statement is written.
+                outside
+                    .run_text("DEFINE TABLE probe_control")
+                    .await
+                    .unwrap();
+                assert!(tables(&outside).await.contains("probe_control"));
+            });
+        }
+
         /// Words that make no statement: in strings, comments, escaped names and parameters,
         /// and as names. Each runs through [`Tx::run`], and defines nothing.
         const WORDS: [&str; 22] = [
