@@ -15,7 +15,7 @@ use crate::error::CliError;
 /// # Errors
 /// What the request fails with: exit 4 when the lease was lost.
 pub fn run(ctx: &Context, args: &RenewArgs) -> Result<(), CliError> {
-    shared::with_process(|host| execute(ctx, args, host))
+    shared::with_process(ctx, |host| execute(ctx, args, host))
 }
 
 pub(super) fn execute(
@@ -29,7 +29,7 @@ pub(super) fn execute(
     };
     let renewed: RenewResponse =
         shared::post(ctx, &shared::task_path(&args.token.id, "/renew"), &body)?;
-    host.emit(ctx.json, &renewed, |out| {
+    host.emit(ctx.output, &renewed, |out| {
         format::renewed(out, &args.token.id, &renewed)
     })
 }

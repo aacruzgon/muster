@@ -18,7 +18,7 @@ use crate::error::CliError;
 /// # Errors
 /// What the request fails with; exit 1 for a refused name, or `map` outside a repository.
 pub fn run(ctx: &Context, command: &ProjectCommand) -> Result<(), CliError> {
-    shared::with_process(|host| execute(ctx, command, host))
+    shared::with_process(ctx, |host| execute(ctx, command, host))
 }
 
 pub(super) fn execute(
@@ -34,14 +34,16 @@ pub(super) fn execute(
             };
             let project: ProjectView = shared::post(ctx, "/projects", &body)?;
             repo::forget(ctx, host);
-            host.emit(ctx.json, &project, |out| {
+            host.emit(ctx.output, &project, |out| {
                 format::project(out, "added", &project)
             })
         }
         ProjectCommand::List => {
             let projects = repo::fetch_projects(ctx, host, Timestamp::now())?;
             let list = ProjectList { projects };
-            host.emit(ctx.json, &list, |out| format::projects(out, &list.projects))
+            host.emit(ctx.output, &list, |out| {
+                format::projects(out, &list.projects)
+            })
         }
         ProjectCommand::Map { key, path } => {
             let checkout = repo::discover(host.dir).ok_or(CommandError::NotInRepo)?;
@@ -58,7 +60,7 @@ pub(super) fn execute(
             let body = MapRepoBody { repo: repo_view };
             let project: ProjectView = shared::post(ctx, &format!("/projects/{key}/repos"), &body)?;
             repo::forget(ctx, host);
-            host.emit(ctx.json, &project, |out| {
+            host.emit(ctx.output, &project, |out| {
                 format::project(out, "mapped", &project)
             })
         }

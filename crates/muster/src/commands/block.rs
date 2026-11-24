@@ -17,7 +17,7 @@ use crate::error::CliError;
 /// What the request fails with: exit 3 when another agent holds the task and `--force`
 /// wasn't given, exit 4 when the lease was lost.
 pub fn run(ctx: &Context, args: &BlockArgs) -> Result<(), CliError> {
-    shared::with_process(|host| execute(ctx, args, host))
+    shared::with_process(ctx, |host| execute(ctx, args, host))
 }
 
 const fn on(o: BlockedOnArg) -> BlockedOn {
@@ -40,7 +40,7 @@ pub(super) fn execute(
         reason: args.reason.clone(),
     };
     let task: TaskView = shared::post(ctx, &shared::task_path(&args.id, "/block"), &body)?;
-    host.emit(ctx.json, &task, |out| format::done(out, "blocked", &task))
+    host.emit(ctx.output, &task, |out| format::done(out, "blocked", &task))
 }
 
 #[cfg(test)]

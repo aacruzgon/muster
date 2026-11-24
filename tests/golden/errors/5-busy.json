@@ -1,0 +1,7 @@
+{
+  "code": 5,
+  "detail": "the store is busy",
+  "status": 503,
+  "title": "Busy, retry later",
+  "type": "https://muster.local/errors/busy"
+}

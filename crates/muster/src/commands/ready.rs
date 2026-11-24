@@ -15,7 +15,7 @@ use crate::error::CliError;
 /// # Errors
 /// What the request fails with.
 pub fn run(ctx: &Context, args: &ReadyArgs) -> Result<(), CliError> {
-    shared::with_process(|host| execute(ctx, args, host))
+    shared::with_process(ctx, |host| execute(ctx, args, host))
 }
 
 pub(super) fn execute(
@@ -29,7 +29,7 @@ pub(super) fn execute(
     }
     query.extend(args.label.iter().map(|l| ("label", l.clone())));
     let list: TaskList = shared::get(ctx, "/ready", &query)?;
-    host.emit(ctx.json, &list, |out| format::task_list(out, &list.tasks))
+    host.emit(ctx.output, &list, |out| format::task_list(out, &list.tasks))
 }
 
 #[cfg(test)]

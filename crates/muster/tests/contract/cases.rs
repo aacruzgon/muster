@@ -1,0 +1,278 @@
+//! See `main.rs`.
+
+use serde_json::Value;
+
+use super::golden;
+use super::rig::{MACHINE_TOKEN, Rig, Run, Stub};
+use super::validate::validate;
+
+/// The golden of `muster schema`, which is not a server's answer and has no schema of its
+/// own.
+pub(super) const SCHEMA_GOLDEN: &str = "schema";
+
+/// Every golden but that: its name, the schema its document has, and the exit code.
+pub(super) const GOLDENS: &[(&str, &str, i32)] = &GOLDEN_TABLE;
+
+/// Runs `case` on a fresh rig, and checks what it printed: the exit code, the document
+/// against its schema and against its golden.
+#[track_caller]
+fn check(name: &str, schema: &str, exit: i32, case: impl FnOnce(&Rig) -> Run) {
+    let rig = Rig::new();
+    let run = case(&rig);
+    assert_eq!(run.code, exit, "{run:?}");
+    let live = if exit == 0 {
+        run.document()
+    } else {
+        run.problem()
+    };
+    // The document, as printed, is what the schema describes.
+    let doc = muster::commands::schema::document(schema).unwrap();
+    validate(
+        &doc,
+        &doc["$ref"]
+            .as_str()
+            .map(|r| serde_json::json!({"$ref": r}))
+            .unwrap(),
+        &live,
+    )
+    .unwrap_or_else(|e| panic!("{name} against `muster schema {schema}`: {e}\n{live}"));
+    if exit != 0 {
+        assert_eq!(live["code"], exit, "the problem's code is the exit code");
+    }
+    golden::check(name, &golden::redact(&live));
+}
+
+macro_rules! cases {
+    ($( $test:ident: $name:literal, $schema:literal, $exit:literal, |$rig:ident| $body:block )*) => {
+        const GOLDEN_TABLE: [(&str, &str, i32); { [$($name),*].len() }] = [$(($name, $schema, $exit)),*];
+        $(
+            #[test]
+            fn $test() {
+                check($name, $schema, $exit, |$rig| $body);
+            }
+        )*
+    };
+}
+
+/// A project with one task, `uwb-1`, and a second, `uwb-2`.
+fn two_tasks(r: &Rig) {
+    r.add_project("uwb");
+    r.create("uwb", "Fix the relay");
+    r.create("uwb", "Tune the filter");
+}
+
+cases! {
+    ready: "ready", "ready", 0, |r| {
+        // No `--project`, and no repo: every project's ready tasks.
+        two_tasks(r);
+        r.add_project("web");
+        r.create("web", "Ship the page");
+        r.run(&["--json", "ready"])
+    }
+    show: "show", "show", 0, |r| {
+        two_tasks(r);
+        r.run(&["--json", "link", "uwb-1", "blocks", "uwb-2"]);
+        r.run_with(&["--json", "note", "uwb-1", "--kind", "finding"], "It drops frames.", &[]);
+        r.run(&["--json", "show", "uwb-1", "--notes", "--events"])
+    }
+    list: "list", "list", 0, |r| {
+        two_tasks(r);
+        r.run(&["--json", "--project", "uwb", "list", "--status", "open"])
+    }
+    search: "search", "search", 0, |r| {
+        two_tasks(r);
+        r.run(&["--json", "search", "relay"])
+    }
+    create: "create", "create", 0, |r| {
+        r.add_project("uwb");
+        r.run_with(
+            &["--json", "--project", "uwb", "create", "Fix the relay", "--body", "-", "--kind", "bug",
+              "-p", "1", "--label", "relay", "--acceptance", "no drops"],
+            "It drops frames.",
+            &[],
+        )
+    }
+    edit: "edit", "edit", 0, |r| {
+        two_tasks(r);
+        r.run(&["--json", "edit", "uwb-1", "--title", "Fix the relay", "-p", "0", "--label", "+ui"])
+    }
+    link: "link", "link", 0, |r| {
+        two_tasks(r);
+        r.run(&["--json", "link", "uwb-1", "blocks", "uwb-2"])
+    }
+    unlink: "unlink", "unlink", 0, |r| {
+        two_tasks(r);
+        r.json(&["link", "uwb-1", "blocks", "uwb-2"]);
+        r.run(&["--json", "unlink", "uwb-1", "blocks", "uwb-2"])
+    }
+    claim: "claim", "claim", 0, |r| {
+        two_tasks(r);
+        r.run(&["--json", "--agent", "w-1", "claim", "uwb-2", "--lease", "15m"])
+    }
+    claim_next: "claim-next", "claim", 0, |r| {
+        // No id, no project: the top ready task of any project.
+        two_tasks(r);
+        r.run(&["--json", "--agent", "w-1", "claim"])
+    }
+    renew: "renew", "renew", 0, |r| {
+        two_tasks(r);
+        let token = r.claim("w-1", "uwb-1");
+        r.run(&["--json", "--agent", "w-1", "renew", "uwb-1", "--token", &token, "--lease", "30m"])
+    }
+    release: "release", "release", 0, |r| {
+        two_tasks(r);
+        let token = r.claim("w-1", "uwb-1");
+        r.run_with(&["--json", "--agent", "w-1", "release", "uwb-1", "--token", &token, "--note", "-"], "Handing back.", &[])
+    }
+    close: "close", "close", 0, |r| {
+        two_tasks(r);
+        let token = r.claim("w-1", "uwb-1");
+        r.run_with(
+            &["--json", "--agent", "w-1", "close", "uwb-1", "--token", &token, "--outcome", "done", "--report", "-"],
+            "Done, with tests.",
+            &[],
+        )
+    }
+    block: "block", "block", 0, |r| {
+        two_tasks(r);
+        r.run(&["--json", "block", "uwb-1", "--on", "external", "--reason", "waiting for the vendor"])
+    }
+    unblock: "unblock", "unblock", 0, |r| {
+        two_tasks(r);
+        r.json(&["block", "uwb-1", "--on", "person", "--reason", "r"]);
+        r.run(&["--json", "unblock", "uwb-1"])
+    }
+    reopen: "reopen", "reopen", 0, |r| {
+        two_tasks(r);
+        r.json(&["close", "uwb-1", "--force", "--outcome", "wontfix"]);
+        r.run(&["--json", "reopen", "uwb-1", "--why", "it came back"])
+    }
+    defer: "defer", "defer", 0, |r| {
+        two_tasks(r);
+        r.run(&["--json", "defer", "uwb-1", "--until", "2027-01-01"])
+    }
+    note: "note", "note", 0, |r| {
+        two_tasks(r);
+        r.run_with(&["--json", "note", "uwb-1", "--kind", "question"], "Which relay?", &[])
+    }
+    project_add: "project-add", "project-add", 0, |r| {
+        r.run(&["--json", "project", "add", "uwb", "--name", "UWB"])
+    }
+    project_list: "project-list", "project-list", 0, |r| {
+        r.add_project("uwb");
+        r.add_project("web");
+        r.run(&["--json", "project", "list"])
+    }
+    project_map: "project-map", "project-map", 0, |r| {
+        r.add_project("uwb");
+        r.init_repo("git@github.com:aacruzgon/uwb.git");
+        r.run(&["--json", "project", "map", "uwb"])
+    }
+    status: "status", "status", 0, |r| {
+        two_tasks(r);
+        r.run(&["--json", "status"])
+    }
+
+    error_bad_input_nothing_to_change: "errors/1-edit-nothing-to-change", "problem", 1, |r| {
+        two_tasks(r);
+        r.run(&["--json", "edit", "uwb-1"])
+    }
+    error_bad_input_cycle: "errors/1-link-cycle", "problem", 1, |r| {
+        two_tasks(r);
+        r.json(&["link", "uwb-1", "blocks", "uwb-2"]);
+        r.run(&["--json", "link", "uwb-2", "blocks", "uwb-1"])
+    }
+    error_bad_input_no_project: "errors/1-create-no-project", "problem", 1, |r| {
+        r.add_project("uwb");
+        r.run(&["--json", "create", "Which project?"])
+    }
+    error_bad_input_repo_mapped: "errors/1-project-map-held", "problem", 1, |r| {
+        r.add_project("uwb");
+        r.add_project("web");
+        r.init_repo("git@github.com:aacruzgon/uwb.git");
+        r.json(&["project", "map", "uwb"]);
+        r.run(&["--json", "project", "map", "web"])
+    }
+    error_bad_input_command_line: "errors/1-command-line", "problem", 1, |r| {
+        r.run(&["--json", "show"])
+    }
+    error_not_found_task: "errors/2-show-unknown-task", "problem", 2, |r| {
+        two_tasks(r);
+        r.run(&["--json", "show", "uwb-99"])
+    }
+    error_not_found_no_ready_task: "errors/2-claim-no-ready-task", "problem", 2, |r| {
+        r.add_project("uwb");
+        r.run(&["--json", "--agent", "w-1", "claim"])
+    }
+    error_already_claimed: "errors/3-claim-held", "problem", 3, |r| {
+        two_tasks(r);
+        r.claim("w-1", "uwb-1");
+        r.run(&["--json", "--agent", "w-2", "claim", "uwb-1"])
+    }
+    error_lease_lost: "errors/4-renew-released", "problem", 4, |r| {
+        two_tasks(r);
+        let token = r.claim("w-1", "uwb-1");
+        r.json(&["--agent", "w-1", "release", "uwb-1", "--token", &token]);
+        r.run(&["--json", "--agent", "w-1", "renew", "uwb-1", "--token", &token])
+    }
+    error_busy: "errors/5-busy", "problem", 5, |r| {
+        let stub = Stub::answering("503 Service Unavailable", &problem_headers(&[("Retry-After", "1")]), &problem_body(5, "the store is busy"));
+        r.point_at(&stub.url, MACHINE_TOKEN);
+        r.run(&["--json", "status"])
+    }
+    error_unreachable: "errors/6-unreachable", "problem", 6, |r| {
+        // A port nothing listens on.
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        r.point_at(&format!("http://127.0.0.1:{port}"), MACHINE_TOKEN);
+        r.run(&["--json", "status"])
+    }
+    error_version_mismatch: "errors/7-newer-api", "problem", 7, |r| {
+        let stub = Stub::answering(
+            "200 OK",
+            &[("Content-Type", "application/json"), ("Muster-API-Version", "2"), ("Muster-Min-CLI-Version", "0.1.0")],
+            "{}",
+        );
+        r.point_at(&stub.url, MACHINE_TOKEN);
+        r.run(&["--json", "status"])
+    }
+    error_unauthorized: "errors/8-wrong-machine-token", "problem", 8, |r| {
+        r.point_at(r.server(), "not-this-machines-token");
+        r.run(&["--json", "status"])
+    }
+    error_internal: "errors/9-internal", "problem", 9, |r| {
+        let stub = Stub::answering(
+            "500 Internal Server Error",
+            &problem_headers(&[]),
+            &problem_body(9, "status and claim disagree"),
+        );
+        r.point_at(&stub.url, MACHINE_TOKEN);
+        r.run(&["--json", "status"])
+    }
+}
+
+/// `muster schema` is the one command that prints no server data: its golden is the
+/// document itself.
+#[test]
+fn schema() {
+    let rig = Rig::new();
+    let run = rig.run(&["schema", "claim"]);
+    assert_eq!(run.code, 0, "{run:?}");
+    let doc: Value = serde_json::from_str(&run.stdout).unwrap();
+    assert_eq!(doc, muster::commands::schema::document("claim").unwrap());
+    golden::check(SCHEMA_GOLDEN, &doc);
+}
+
+fn problem_headers(more: &[(&'static str, &'static str)]) -> Vec<(&'static str, &'static str)> {
+    let mut headers = vec![
+        ("Content-Type", "application/problem+json"),
+        ("Muster-API-Version", "1"),
+        ("Muster-Min-CLI-Version", "0.1.0"),
+    ];
+    headers.extend_from_slice(more);
+    headers
+}
+
+fn problem_body(code: u8, detail: &str) -> String {
+    let code = muster_core::ExitCode::try_from(code).unwrap();
+    serde_json::to_string(&muster_api::Problem::new(code, detail).unwrap()).unwrap()
+}

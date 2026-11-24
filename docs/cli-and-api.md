@@ -12,7 +12,7 @@ The CLI (`muster`) is a thin client of one versioned HTTP API (`/v1`) served by 
 | `muster search TEXT [--limit 20]` | Full-text search over titles, bodies and notes, one line per task, best first ([below](#search)); empty or blank `TEXT` is bad input (exit 1) | no |
 | `muster graph ID [--depth 3]` | What blocks the task and what it blocks, as a tree | no |
 | `muster create TITLE [--body -] [--kind K] [-p N] [--label L] [--acceptance A] [--file F] [--blocks ID] [--parent ID]` | New task; `-` reads the body from stdin | yes |
-| `muster edit ID [--title T] [--body -] [-p N] [--label +L/-L] [--force]` | Change fields; refused while another agent holds the claim (exit 3), unless `--force` | yes |
+| `muster edit ID [--title T] [--body -] [-p N] [--label +L/-L] [--force]` | Change fields; refused while another agent holds the claim (exit 3), unless `--force`. With no field to change it is bad input (exit 1) and nothing is sent | yes |
 | `muster link A blocks\|parent_of\|relates_to\|duplicates B` / `unlink` (same arguments) | Add or remove an edge; refused if it would make a cycle or join a task to itself | yes |
 | `muster claim [ID] [--lease 15m]` | Claim the task, or the top ready task when no id is given; prints the claim token, the only command that does: with `--json`, the claim's answer as the API gives it (`ClaimResponse`, the token in `token` as 64 lowercase hexadecimal digits), which is what `rex-agent` reads; otherwise `claimed ID until T (epoch N)`, then `token: <hex>` on a line of its own | yes |
 | `muster renew ID [--token T] [--lease 15m]` | Extend the lease, or revive an expired claim | yes |
@@ -21,19 +21,29 @@ The CLI (`muster`) is a thin client of one versioned HTTP API (`/v1`) served by 
 | `muster block ID [--token T \| --force] --on person\|task\|external --reason TEXT` | Set blocked; a claim on the task ends; `--force` blocks a task another agent holds | yes |
 | `muster unblock ID` | Back to open | yes |
 | `muster reopen ID --why TEXT` | Reopen a closed task; the reason is kept as a note | yes |
-| `muster defer ID --until DATE` / `--clear` | Hide an open task from ready until a date, or clear that | yes |
+| `muster defer ID --until DATE` / `--clear` | Hide an open task from ready until a date, or clear that; `DATE` is [read as below](#dates) | yes |
 | `muster note ID [--kind progress\|finding\|question\|report]` | Attach a note, read from stdin | yes |
-| `muster watch --notify ADDR [--notice K] [--until DATE]` / `--off` | Subscribe an address to notices (`ready`, `blocked`, `closed`, `expired`; all four by default), or remove the subscription | yes |
+| `muster watch --notify ADDR [--notice K] [--until DATE]` / `--off` | Subscribe an address to notices (`ready`, `blocked`, `closed`, `expired`; all four by default), or remove the subscription; `DATE` is [read as for `defer`](#dates) | yes |
 | `muster project add KEY --name N` / `list` / `map KEY [--path]` | Manage projects, and map the current repo by its `origin` remote, or by its path on this machine | yes |
 | `muster import FILE.jsonl [--from muster\|beads]` / `export` | JSONL in and out | import only |
 | `muster status` / `doctor` | Server reachability, versions, lease and backup health | no |
-| `muster schema NAME` | The JSON Schema of a command's `--json` output | no |
+| `muster schema NAME` | The JSON Schema of a command's `--json` output, a document of its own with every `$ref` inside it ([below](#json-schemas)); an unknown `NAME` is bad input (exit 1) and lists the names | no |
 
 Every command takes the global flags `--json`, `--project P` and `--agent NAME`.
 
-- **The project** comes from `--project`, then the current repo's mapping, then `MUSTER_PROJECT`, in that order. A command that needs a project and finds none fails; it never guesses.
+- **The project** comes from `--project`, then the current repo's mapping, then `MUSTER_PROJECT`, in that order. A command that needs a project and finds none fails; it never guesses. `ready`, `list`, `search` and `claim` with no id don't need one: when no project is given and no repo is mapped, they span every project, and `claim` with no id takes the top ready task of any project. (`rex-agent` always passes `--project`, so a worker's claim stays in its project.)
+- **The repo mapping** names the project of the current repository: by its `origin` remote (as `git remote get-url origin` gives it, `url.<base>.insteadOf` rewrites applied), then by its path on this machine. Two spellings of a remote are one repository when they differ only in the transport, the user, the port, a trailing `/` or `.git`, or case. **The host always ignores case. The path ignores it only on `github.com`, `gitlab.com`, `codeberg.org` and `bitbucket.org`**: `git@GitHub.com:Org/Repo.git` and `https://github.com/org/repo` match, but on `git.example.com`, a server that may be case-sensitive, `Org/Repo` and `org/repo` are two repositories and only the host's case is ignored. An **ssh host alias** (`git@github-work:org/repo`, where `~/.ssh/config` says which host `github-work` is) is a name only that machine knows, so it matches nothing; map such a repository by its path instead, `muster project map KEY --path`. A path is compared as it is, case included.
+- **A remote maps to one project**, and so does a path on one machine. `muster project map KEY` for a remote that another project already maps, in any spelling that matches by the rule above, is refused with exit 1 and names the project that holds it (the same exit code as a project that exists); mapping it again to the project that holds it changes nothing. A path is unique per machine and path: the same path on another machine is another path.
 - **The agent** is `<machine>:<name>`. The machine comes from `config.toml` ([Operations](operations.md#configuration)); the name from `--agent`, then `MUSTER_AGENT`, which `rex-agent` sets for every worker. With neither, the agent is the human at the terminal: `<machine>:human`. The CLI sends it as `Muster-Agent` with every request ([Security](security.md)).
 - **The claim token** comes from `--token`, then `MUSTER_TOKEN`, but `MUSTER_TOKEN` only for the task that `MUSTER_TASK` names. `rex-agent` sets both for a worker spawned from a task: the token is that worker's claim on its own task, so `renew`, `release`, `close` and `block` of any other task, or with `MUSTER_TASK` unset or not a task id, send no token from the environment. A worker that closes another task as a duplicate, or blocks one, then gets that task's own answer (exit 0, or exit 3 while another agent holds it), not "lease lost". An explicit `--token` is sent as given, for any task, and the server judges it as usual: a wrong token is still refused. `renew` and `release` always need a token, so without either they are bad input (exit 1). `close` and `block` need one only while the task is claimed. `--force` works whether or not `MUSTER_TOKEN` is set: under `--force` the environment's token is ignored, even for `MUSTER_TASK`. An explicit `--token` with `--force` is refused (exit 1).
+
+## Dates
+
+`muster defer --until` and `muster watch --until` read the same text, `muster`'s one parser:
+
+- **A date**, `YYYY-MM-DD`, is the start of that day, **midnight UTC**: `musterd`'s own clock, so both machines mean the same instant whatever their time zones. `--until 2027-01-01` is `2027-01-01T00:00:00Z`, which is 16:00 the day before in Los Angeles.
+- **A time** is RFC 3339, with `Z` or an offset: `2027-01-01T09:30:00+02:00`. A time with no offset (`2027-01-01T09:30:00`) is refused.
+- Anything else is bad input (exit 1), and nothing is sent.
 
 ## Search
 
@@ -62,20 +72,20 @@ Builds and deploys run from the Mac with `cargo xtask deploy` ([Operations](oper
 
 ## Output and exit codes
 
-Every command takes `--json` and prints one JSON document on stdout; errors go to stderr as the API's RFC 9457 problem object, for example `{"type": "https://muster.local/errors/already-claimed", "title": "Already claimed", "status": 409, "code": 3, "task": "uwb-17", "detail": "already claimed by mac:w-build-3"}`. Task documents carry their shape version, `"schema": "muster.task/1"`. The JSON shapes are versioned with the API and covered by snapshot tests, because agents parse them.
+Every command takes `--json` and prints one JSON document on stdout; errors go to stderr as the API's RFC 9457 problem object, for example `{"type": "https://muster.local/errors/already-claimed", "title": "Already claimed", "status": 409, "code": 3, "task": "uwb-17", "detail": "already claimed by mac:w-build-3"}`. Task documents carry their shape version, `"schema": "muster.task/1"`. The JSON shapes are versioned with the API and covered by golden files, `tests/golden/`: one per command (`claim.json`) and one per documented exit code (`errors/3-claim-held.json`), checked byte for byte with the claim tokens and event ids redacted the same way every time, because agents parse them. Instants are kept: the tests run on a stopped clock, so they are the same on every run.
 
 | Exit | Meaning | Agent should |
 | --- | --- | --- |
 | 0 | Done | Carry on |
-| 1 | Bad input or refused rule (a command line that doesn't parse, a cycle, a bad status, an idempotency key reused for another request) | Fix the command |
+| 1 | Bad input or refused rule (a command line that doesn't parse, a cycle, a bad status, an idempotency key reused for another request, a project key or a repository that is already taken) | Fix the command |
 | 2 | Not found, including "no ready task" for `claim` with no id | Check the id, or wait |
 | 3 | Already claimed by someone else, including an edit, close or block of a task another agent holds | Pick another task |
 | 4 | Lease lost: expired and taken, claimed since, released, or ended by `--force` | Stop and report |
 | 5 | Busy: a conflict outlasted the retries | Retry after a second |
-| 6 | Server unreachable or timed out | Report; don't work around it |
+| 6 | Server unreachable or timed out. When the CLI gives up after its 3-second deadline, the problem's `detail` names one cause: the last failure that wasn't the deadline's own timeout (such as `Connection refused`), or the timeout only if nothing else failed | Report; don't work around it |
 | 7 | Version mismatch between CLI and server | Update the CLI |
 | 8 | Not authorized: a missing or wrong machine token, a refused Tailscale peer, or an agent whose machine isn't the token's | Report; don't work around it |
-| 9 | Internal error: the server found a record that breaks an invariant, a bug in Muster rather than the caller's fault. Not retryable | Report it; don't change the command |
+| 9 | Internal error: an invariant is broken on the server (it found a record that doesn't add up), or a local I/O failure the CLI can't recover from (reading standard input, writing standard output, finding the working directory). A bug or a broken environment, not the caller's fault; not retryable | Report it; don't change the command |
 
 ## The HTTP API
 
@@ -94,4 +104,22 @@ The API is defined by an [OpenAPI 3.2](https://spec.openapis.org/oas/v3.2) docum
 - **`GET /v1/stream`** is a server-sent event stream of task changes. OpenAPI 3.2 can describe each event's schema (`itemSchema` under `text/event-stream`), which 3.1 couldn't. Each item's SSE `id` is its event id.
 - **Health and metrics** are outside `/v1` and outside the contract: `GET /healthz`, `GET /readyz`, and `GET /metrics` for Prometheus ([Operations](operations.md)).
 - **Versions.** The API version, the schema version and the oldest CLI version the server supports come back on every response (`Muster-API-Version`, `Muster-Schema-Version`, `Muster-Min-CLI-Version`). The CLI refuses a server with a newer major API version, or one that no longer supports it (exit 7), and an answer without `Muster-API-Version` or `Muster-Min-CLI-Version`, which `musterd` sends on every response, problems and refusals included, so the check never passes for want of a header.
-- **The CLI's `--json` output reuses the spec's schemas.** `muster schema <name>` prints the JSON Schema of any output, so an agent or script can validate what it parses.
+- **The CLI's `--json` output reuses the spec's schemas.** `muster schema <name>` prints the JSON Schema of any output, so an agent or script can validate what it parses ([below](#json-schemas)).
+
+## JSON schemas
+
+`muster schema NAME` prints one JSON document on stdout, whether or not `--json` is given: a JSON Schema (2020-12; OpenAPI 3.1's and 3.2's schema objects are that dialect) made of a `$ref` to the output's schema and `components.schemas`, which holds that schema and every one it reaches, so each `$ref` resolves inside the document. The schemas are `muster-api`'s own, the ones `openapi.yaml` is generated from. `NAME` is the command, or `task` for a task as every command that prints one gives it, or `problem` for what goes to stderr with `--json`:
+
+| Name | Schema | | Name | Schema |
+| --- | --- | --- | --- | --- |
+| `ready`, `list` | `TaskList` | | `claim` | `ClaimResponse` |
+| `search` | `SearchResults` | | `renew` | `RenewResponse` |
+| `show` | `TaskDetail` | | `note` | `NoteView` |
+| `graph` | `Graph` | | `watch` | `SubscriptionView` |
+| `create`, `edit`, `release`, `close`, `block`, `unblock`, `reopen`, `defer`, `task` | `TaskView` | | `project-add`, `project-map` | `ProjectView` |
+| `link`, `unlink` | `LinkView` | | `project-list` | `ProjectList` |
+| `status` | `ServerStatus` | | `doctor` | `DoctorReport` |
+| `import` | `ImportReport` | | `export` | `ExportLine` |
+| `problem` | `Problem` | | | |
+
+`unlink` is named although the API answers it with 204 and no body: the CLI prints the link it removed, a `LinkView`. A test checks every golden against its schema.

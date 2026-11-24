@@ -1,0 +1,18 @@
+//! The API contract tests (docs/testing.md): every command's `--json` output and exit
+//! code, and every documented error's problem object, against golden files in
+//! `tests/golden/`, with the real `muster` binary run against `musterd`'s real router over
+//! `MemStore`.
+//!
+//! - `cases` is the goldens: one test per command and per documented error.
+//! - `schemas` checks every golden against the schema `muster schema` prints, and that
+//!   the check can fail.
+//! - `coverage` fails when a command has no golden, or a golden no case.
+//! - `follow_ups` is what C3 settled after C2's audit.
+
+mod cases;
+mod coverage;
+mod follow_ups;
+mod golden;
+mod rig;
+mod schemas;
+mod validate;

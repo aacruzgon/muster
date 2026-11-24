@@ -3,6 +3,8 @@
 //!
 //! - **output formatting** ([`mod@format`]): the text form of a task, a task list, a claim or
 //!   a project, and the `--json` document a command prints on stdout ([`Host::emit`]);
+//! - **`--until`** ([`mod@until`]): a date as midnight UTC, or an RFC 3339 time, read the
+//!   same by `defer` and `watch`;
 //! - **the repo-mapping lookup and the 60 s project cache** ([`mod@repo`]): the current
 //!   repository's project, by its `origin` remote, then its path on this machine, which
 //!   [`super::Context::project`] takes as its `mapped` step (docs/cli-and-api.md,
@@ -16,7 +18,7 @@
 //! `MemStore` (the `testing` module).
 
 use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use jiff::Timestamp;
 use muster_api::Method;
@@ -24,7 +26,7 @@ use muster_core::{ClaimToken, ExitCode, ProjectKey, TitleError};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use super::Context;
+use super::{Context, Output};
 use crate::config::ConfigError;
 use crate::error::CliError;
 
@@ -32,6 +34,7 @@ pub mod format;
 pub mod repo;
 #[cfg(test)]
 pub mod testing;
+pub mod until;
 
 /// What a command does that isn't a request: a command line it can't act on, or a stream
 /// it can't read or write.
@@ -66,6 +69,12 @@ pub enum CommandError {
     /// An `edit` with nothing to set.
     #[error("nothing to change: give --title, --body, --priority or --label")]
     NothingToChange,
+    /// A `muster schema` name that names no output.
+    #[error("`{name}` names no output; the names are: {}", super::schema::names().join(", "))]
+    UnknownSchema {
+        /// What was given.
+        name: String,
+    },
     /// A command that needs a claim token and has none.
     #[error("`{verb}` needs a claim token: --token, or MUSTER_TOKEN with MUSTER_TASK set")]
     NoToken {
@@ -130,16 +139,29 @@ impl core::fmt::Debug for Host<'_> {
     }
 }
 
-/// Runs `command` with the process's own standard input and output, its current
-/// directory, and `$XDG_CACHE_HOME/muster` (else `~/.cache/muster`) for the cache.
+/// Runs `command` with the process's own standard input and output and its current
+/// directory, and the cache directory `ctx`'s environment names
+/// ([`Context::cache_dir`]).
 ///
 /// # Errors
 /// What `command` fails with, or that the current directory can't be found.
 pub fn with_process(
+    ctx: &Context,
+    command: impl FnOnce(&mut Host<'_>) -> Result<(), CliError>,
+) -> Result<(), CliError> {
+    with_stdio(ctx.cache_dir().as_deref(), command)
+}
+
+/// As [`with_process`], for a command that needs no [`Context`] and keeps nothing
+/// between runs (`muster schema`): `cache` is the directory of the project cache, if any.
+///
+/// # Errors
+/// What `command` fails with, or that the current directory can't be found.
+pub fn with_stdio(
+    cache: Option<&Path>,
     command: impl FnOnce(&mut Host<'_>) -> Result<(), CliError>,
 ) -> Result<(), CliError> {
     let dir = std::env::current_dir().map_err(CommandError::NoDirectory)?;
-    let cache = cache_dir();
     let stdin = io::stdin();
     let stdout = io::stdout();
     let (mut input, mut output) = (stdin.lock(), stdout.lock());
@@ -147,23 +169,10 @@ pub fn with_process(
         stdin: &mut input,
         stdout: &mut output,
         dir: &dir,
-        cache: cache.as_deref(),
+        cache,
     };
     command(&mut host)?;
     host.flush()
-}
-
-/// `$XDG_CACHE_HOME/muster`, or `~/.cache/muster`; a relative directory is ignored, as the
-/// XDG specification says.
-fn cache_dir() -> Option<PathBuf> {
-    let absolute = |name: &str| {
-        std::env::var_os(name)
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-    };
-    absolute("XDG_CACHE_HOME")
-        .or_else(|| absolute("HOME").map(|home| home.join(".cache")))
-        .map(|dir| dir.join("muster"))
 }
 
 /// Whether a write failed only because whoever reads the output has gone (`muster ready
@@ -173,22 +182,21 @@ fn reader_gone(e: &io::Error) -> bool {
 }
 
 impl Host<'_> {
-    /// Prints the answer: `value` as one line of JSON with `--json`, else `human`.
+    /// Prints the answer: `value` as one line of JSON for [`Output::Json`], else `human`.
     ///
     /// # Errors
     /// When the output can't be written.
     pub fn emit<T: Serialize>(
         &mut self,
-        json: bool,
+        output: Output,
         value: &T,
         human: impl FnOnce(&mut dyn Write) -> io::Result<()>,
     ) -> Result<(), CliError> {
-        let written = if json {
-            serde_json::to_writer(&mut *self.stdout, value)
+        let written = match output {
+            Output::Json => serde_json::to_writer(&mut *self.stdout, value)
                 .map_err(io::Error::from)
-                .and_then(|()| writeln!(self.stdout))
-        } else {
-            human(&mut *self.stdout)
+                .and_then(|()| writeln!(self.stdout)),
+            Output::Human => human(&mut *self.stdout),
         };
         written
             .or_else(|e| if reader_gone(&e) { Ok(()) } else { Err(e) })
@@ -357,7 +365,7 @@ mod tests {
         }
     }
 
-    fn emit_to(kind: io::ErrorKind, json: bool) -> Result<(), CliError> {
+    fn emit_to(kind: io::ErrorKind, how: Output) -> Result<(), CliError> {
         let mut input = &b""[..];
         let mut output = Closed(kind);
         let dir = std::env::temp_dir();
@@ -367,23 +375,29 @@ mod tests {
             dir: &dir,
             cache: None,
         };
-        host.emit(json, &1, |out| writeln!(out, "one"))?;
+        host.emit(how, &1, |out| writeln!(out, "one"))?;
         host.flush()
     }
 
     #[test]
     fn a_reader_that_went_away_is_not_an_error_and_a_broken_output_is_internal() {
-        for json in [false, true] {
-            emit_to(io::ErrorKind::BrokenPipe, json).unwrap();
-            let e = emit_to(io::ErrorKind::PermissionDenied, json).unwrap_err();
+        for how in [Output::Human, Output::Json] {
+            emit_to(io::ErrorKind::BrokenPipe, how).unwrap();
+            let e = emit_to(io::ErrorKind::PermissionDenied, how).unwrap_err();
             assert_eq!(e.exit_code(), ExitCode::Internal);
         }
     }
 
     #[test]
+    fn a_command_is_given_the_cache_directory_its_environment_names() {
+        let rig = Rig::new();
+        assert_eq!(rig.context().cache_dir(), Some(rig.cache()));
+    }
+
+    #[test]
     fn json_is_one_compact_line_ending_in_a_newline() {
         let (r, out) = host_with(b"", |h| {
-            h.emit(true, &serde_json::json!({"a": [1, 2]}), |_| Ok(()))
+            h.emit(Output::Json, &serde_json::json!({"a": [1, 2]}), |_| Ok(()))
         });
         r.unwrap();
         assert_eq!(out, b"{\"a\":[1,2]}\n");
@@ -481,6 +495,38 @@ mod tests {
         other.run(&["project", "map", "uwb"]).out();
         rig.point_at_server_of(&other);
         assert_eq!(created_in(&rig, &Env::default()), "uwb-1");
+    }
+
+    #[test]
+    fn a_remote_matches_whatever_the_case_and_an_ssh_host_alias_never_does() {
+        let rig = Rig::new();
+        rig.add_project("uwb");
+        rig.init_repo(Some("git@GitHub.com:AACruzgon/UWB.git"));
+        rig.run(&["project", "map", "uwb"]).out();
+        let other = Rig::new();
+        other.add_project("uwb");
+        other.init_repo(Some("https://github.com/aacruzgon/uwb"));
+        other.run(&["project", "map", "uwb"]).out();
+        // Mapped on this server as `AACruzgon/UWB`, looked up as `aacruzgon/uwb`.
+        rig.point_at_server_of(&other);
+        assert_eq!(created_in(&rig, &Env::default()), "uwb-1");
+        // An alias names no host: the remote maps nothing, so no project is found.
+        let git = std::process::Command::new("git")
+            .arg("-C")
+            .arg(rig.work())
+            .args([
+                "remote",
+                "set-url",
+                "origin",
+                "git@github-work:aacruzgon/uwb",
+            ])
+            .status()
+            .unwrap();
+        assert!(git.success());
+        assert_eq!(rig.run(&["create", "t"]).code(), ExitCode::BadInput);
+        // The path maps it instead.
+        rig.run(&["project", "map", "uwb", "--path"]).out();
+        assert_eq!(created_in(&rig, &Env::default()), "uwb-2");
     }
 
     #[test]

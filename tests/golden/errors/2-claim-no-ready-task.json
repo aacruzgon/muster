@@ -1,0 +1,7 @@
+{
+  "code": 2,
+  "detail": "not found: a ready task",
+  "status": 404,
+  "title": "Not found",
+  "type": "https://muster.local/errors/not-found"
+}

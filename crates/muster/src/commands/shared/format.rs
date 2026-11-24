@@ -9,8 +9,8 @@ use core::fmt::Write as _;
 use std::io::{self, Write};
 
 use muster_api::{
-    ClaimResponse, HistoryView, LinkView, NoteView, ProjectView, RenewResponse, RepoView,
-    SearchHitView, ServerStatus, TaskDetail, TaskView,
+    ActorView, ClaimResponse, HistoryView, LinkView, NoteView, ProjectView, RenewResponse,
+    RepoView, SearchHitView, ServerStatus, TaskDetail, TaskView,
 };
 use muster_core::{ClaimMode, RenewMode, Repeat, SearchField, TaskId};
 
@@ -196,10 +196,9 @@ fn note_block(out: &mut dyn Write, n: &NoteView) -> io::Result<()> {
 }
 
 fn event_line(out: &mut dyn Write, e: &HistoryView) -> io::Result<()> {
-    let who = match (&e.actor.agent, &e.actor.system) {
-        (Some(agent), _) => agent.to_string(),
-        (None, Some(system)) => serde_text(system),
-        (None, None) => "unknown".to_owned(),
+    let who = match &e.actor {
+        ActorView::Agent(agent) => agent.to_string(),
+        ActorView::System(system) => serde_text(system),
     };
     writeln!(out, "  {}  {}  {who}", e.at, serde_text(&e.verb))
 }

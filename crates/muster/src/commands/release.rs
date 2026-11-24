@@ -16,7 +16,7 @@ use crate::error::CliError;
 /// # Errors
 /// What the request fails with: exit 4 when the lease was lost.
 pub fn run(ctx: &Context, args: &ReleaseArgs) -> Result<(), CliError> {
-    shared::with_process(|host| execute(ctx, args, host))
+    shared::with_process(ctx, |host| execute(ctx, args, host))
 }
 
 pub(super) fn execute(
@@ -30,7 +30,9 @@ pub(super) fn execute(
         note_kind: kind(args.note_kind),
     };
     let task: TaskView = shared::post(ctx, &shared::task_path(&args.token.id, "/release"), &body)?;
-    host.emit(ctx.json, &task, |out| format::done(out, "released", &task))
+    host.emit(ctx.output, &task, |out| {
+        format::done(out, "released", &task)
+    })
 }
 
 #[cfg(test)]

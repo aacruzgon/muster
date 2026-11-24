@@ -1,0 +1,61 @@
+{
+  "$id": "https://muster.local/schema/claim",
+  "$ref": "#/components/schemas/ClaimResponse",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "components": {
+    "schemas": {
+      "ClaimResponse": {
+        "additionalProperties": false,
+        "description": "A granted claim: the only response that carries a token, and only to the claimer.",
+        "properties": {
+          "epoch": {
+            "description": "The claim's epoch.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "lease_until": {
+            "description": "An instant, RFC 3339, from musterd's clock",
+            "format": "date-time",
+            "type": "string"
+          },
+          "mode": {
+            "description": "Whether a claim took an open task or an expired lease",
+            "enum": [
+              "fresh",
+              "take_over_expired"
+            ],
+            "type": "string"
+          },
+          "repeat": {
+            "description": "Whether a claim was new or the caller's own, returned again",
+            "enum": [
+              "new",
+              "already_yours"
+            ],
+            "type": "string"
+          },
+          "task": {
+            "description": "A task id, such as uwb-17",
+            "pattern": "^[a-z][a-z0-9-]{0,15}-[1-9][0-9]*$",
+            "type": "string"
+          },
+          "token": {
+            "description": "A claim token: 64 lowercase hex digits",
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "task",
+          "token",
+          "epoch",
+          "lease_until",
+          "mode",
+          "repeat"
+        ],
+        "type": "object"
+      }
+    }
+  }
+}

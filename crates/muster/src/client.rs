@@ -183,8 +183,14 @@ impl Client {
     }
 
     /// Sends `request` until the server answers, or the deadline passes.
+    ///
+    /// When it gives up, it reports one cause: the last failure that wasn't the
+    /// deadline's own timeout (see [`cut_short`]), or that timeout if nothing else failed.
+    /// An attempt cut to the few milliseconds the deadline had left would otherwise
+    /// replace `Connection refused` with `timeout: global`, on some runs and not others.
     fn retrying(&self, request: &Prepared) -> Result<Reply, ClientError> {
         let start = Instant::now();
+        let mut cause = None;
         loop {
             let remaining = self.policy.deadline.saturating_sub(start.elapsed());
             let failure = match self.attempt(request, remaining.min(self.policy.attempt)) {
@@ -192,13 +198,17 @@ impl Client {
                 Err(e) if is_transport(&e) => e,
                 Err(e) => return Err(ClientError::Request(e)),
             };
+            let cut = cut_short(&failure, remaining, self.policy.attempt);
             let pause = jitter(self.policy.backoff);
             if start.elapsed() + pause >= self.policy.deadline {
                 return Err(ClientError::Unreachable {
                     server: self.server.clone(),
                     deadline: self.policy.deadline,
-                    source: failure,
+                    source: reported(cause, failure, cut),
                 });
+            }
+            if !cut {
+                cause = Some(failure);
             }
             std::thread::sleep(pause);
         }
@@ -315,6 +325,25 @@ const fn is_transport(e: &ureq::Error) -> bool {
             | ureq::Error::ConnectionFailed
             | ureq::Error::Protocol(_)
     )
+}
+
+/// Whether `failure` is the deadline's own timeout: an attempt that was given less than
+/// a full attempt's time because the deadline was near, and ran out of it. That says time
+/// ran out, not why the server didn't answer. A timeout of a full-length attempt is the
+/// server's silence, and is a cause.
+fn cut_short(failure: &ureq::Error, remaining: Duration, attempt: Duration) -> bool {
+    matches!(failure, ureq::Error::Timeout(_)) && remaining < attempt
+}
+
+/// The failure to report when the deadline ends the retries: `failure`, the last one,
+/// unless it was cut short and an earlier attempt failed for a reason of its own, which
+/// is `cause`, the last such failure.
+fn reported(cause: Option<ureq::Error>, failure: ureq::Error, cut: bool) -> ureq::Error {
+    if cut {
+        cause.unwrap_or(failure)
+    } else {
+        failure
+    }
 }
 
 /// `base` jittered by half either way, so retries from many agents don't align.
@@ -453,7 +482,8 @@ pub enum ClientError {
         server: ServerUrl,
         /// The deadline.
         deadline: Duration,
-        /// The last attempt's failure.
+        /// The last failure that wasn't the deadline's own timeout, or that timeout if
+        /// nothing else failed.
         #[source]
         source: ureq::Error,
     },
@@ -536,8 +566,9 @@ mod tests {
     use core::cell::RefCell;
     use core::fmt::Write as _;
     use std::collections::BTreeMap;
-    use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+    use std::io::{BufRead, BufReader, Write as _};
     use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     const TOKEN: &str = "machine-token-secret";
@@ -577,20 +608,26 @@ mod tests {
         }
     }
 
-    /// A server that does `script`, one act per connection, and records every request.
+    /// A server that does `script`, one act per connection, and records every request
+    /// that arrived whole. A connection closed part-way through its request, as a client
+    /// closes it when its deadline lands mid-send, is counted apart and recorded as
+    /// nothing: it was no request, and has no headers to assert on.
     struct TestServer {
+        addr: std::net::SocketAddr,
         url: ServerUrl,
         seen: Arc<Mutex<Vec<Seen>>>,
+        partial: Arc<AtomicUsize>,
     }
 
     impl TestServer {
         fn start(script: Vec<Act>) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let url = format!("http://{}", listener.local_addr().unwrap())
-                .parse()
-                .unwrap();
+            let addr = listener.local_addr().unwrap();
+            let url = format!("http://{addr}").parse().unwrap();
             let seen = Arc::new(Mutex::new(Vec::new()));
+            let partial = Arc::new(AtomicUsize::new(0));
             let log = Arc::clone(&seen);
+            let cut = Arc::clone(&partial);
             // One thread per connection, so a stalled one doesn't hold up the next. The
             // acts go to connections in the order they arrive; past the script, a
             // connection hangs up.
@@ -600,30 +637,54 @@ mod tests {
                         return;
                     };
                     let log = Arc::clone(&log);
+                    let cut = Arc::clone(&cut);
                     std::thread::spawn(move || {
-                        let _ = serve(stream, &act, &log);
+                        let _ = serve(stream, &act, &log, &cut);
                     });
                 }
             });
-            Self { url, seen }
+            Self {
+                addr,
+                url,
+                seen,
+                partial,
+            }
         }
 
+        /// The requests that arrived whole, in the order they did.
         fn seen(&self) -> Vec<Seen> {
             self.seen.lock().unwrap().clone()
         }
+
+        /// How many connections closed part-way through a request.
+        fn partial(&self) -> usize {
+            self.partial.load(Ordering::SeqCst)
+        }
     }
 
-    fn serve(stream: TcpStream, act: &Act, log: &Mutex<Vec<Seen>>) -> std::io::Result<()> {
-        let mut reader = BufReader::new(stream.try_clone()?);
+    /// One line of a request into `line`, which must end in `\n`: a line cut off by the
+    /// end of the connection is no line.
+    fn read_line(reader: &mut impl BufRead, line: &mut String) -> std::io::Result<()> {
+        line.clear();
+        reader.read_line(line)?;
+        if line.ends_with('\n') {
+            Ok(())
+        } else {
+            Err(std::io::ErrorKind::UnexpectedEof.into())
+        }
+    }
+
+    /// One request, read whole: the request line, every header up to the blank line, and
+    /// the body `content-length` gives.
+    fn read_request(reader: &mut impl BufRead) -> std::io::Result<Seen> {
         let mut line = String::new();
-        reader.read_line(&mut line)?;
+        read_line(reader, &mut line)?;
         let mut parts = line.split_whitespace();
         let method = parts.next().unwrap_or_default().to_owned();
         let target = parts.next().unwrap_or_default().to_owned();
         let mut headers = BTreeMap::new();
         loop {
-            line.clear();
-            reader.read_line(&mut line)?;
+            read_line(reader, &mut line)?;
             let l = line.trim_end();
             if l.is_empty() {
                 break;
@@ -638,12 +699,28 @@ mod tests {
             .unwrap_or(0);
         let mut body = vec![0; len];
         reader.read_exact(&mut body)?;
-        log.lock().unwrap().push(Seen {
+        Ok(Seen {
             method,
             target,
             headers,
             body,
-        });
+        })
+    }
+
+    fn serve(
+        stream: TcpStream,
+        act: &Act,
+        log: &Mutex<Vec<Seen>>,
+        partial: &AtomicUsize,
+    ) -> std::io::Result<()> {
+        let mut reader = BufReader::new(stream.try_clone()?);
+        match read_request(&mut reader) {
+            Ok(seen) => log.lock().unwrap().push(seen),
+            Err(e) => {
+                partial.fetch_add(1, Ordering::SeqCst);
+                return Err(e);
+            }
+        }
         let mut out = stream;
         match act {
             Act::Hang => Ok(()),
@@ -864,6 +941,41 @@ mod tests {
     }
 
     #[test]
+    fn the_test_server_records_only_requests_that_arrived_whole() {
+        // A client that gives up part-way through a request, as one does at its deadline,
+        // closes the connection after a part of it: nothing, the request line and some
+        // headers, or the headers and part of the body.
+        let server = TestServer::start(vec![Act::Hang, Act::Hang, Act::Hang, ok("{}")]);
+        for part in [
+            "",
+            "POST /v1/tasks HTTP/1.1\r\nhost: x\r\n",
+            "POST /v1/tasks HTTP/1.1\r\ncontent-length: 10\r\nidempotency-key: k\r\n\r\n{}",
+        ] {
+            let mut stream = TcpStream::connect(server.addr).unwrap();
+            stream.write_all(part.as_bytes()).unwrap();
+            drop(stream);
+        }
+        // Each is counted once its connection ends.
+        let start = Instant::now();
+        while server.partial() < 3 && start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(server.partial(), 3);
+        let _: serde_json::Value = client(&server)
+            .write(Method::Post, "/tasks", &serde_json::json!({}))
+            .unwrap();
+        // Only the client's own request is recorded, whole.
+        let seen = server.seen();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert_eq!(
+            (seen[0].method.as_str(), seen[0].target.as_str()),
+            ("POST", "/v1/tasks")
+        );
+        assert!(seen[0].headers.contains_key("idempotency-key"));
+        assert_eq!(seen[0].body, b"{}");
+    }
+
+    #[test]
     fn a_server_that_never_answers_is_unreachable_at_the_deadline_after_retries() {
         let server = TestServer::start(vec![Act::Hang; 64]);
         let start = Instant::now();
@@ -910,6 +1022,82 @@ mod tests {
         );
         // The secret stays out of every message.
         assert!(!format!("{e} {e:?}").contains(TOKEN));
+    }
+
+    fn timeout() -> ureq::Error {
+        ureq::Error::Timeout(ureq::Timeout::Global)
+    }
+
+    #[test]
+    fn a_timeout_cut_short_by_the_deadline_is_not_a_cause() {
+        let attempt = Duration::from_secs(1);
+        let cut = |e: &ureq::Error, remaining_ms: u64| {
+            cut_short(e, Duration::from_millis(remaining_ms), attempt)
+        };
+        // Time left is less than an attempt's: its timeout is the deadline's own.
+        assert!(cut(&timeout(), 3));
+        assert!(cut(&timeout(), 999));
+        // A full attempt's timeout is the server's silence.
+        assert!(!cut(&timeout(), 1000));
+        assert!(!cut(&timeout(), 2500));
+        // Another failure is a cause however little time was left.
+        assert!(!cut(&ureq::Error::ConnectionFailed, 3));
+        assert!(!cut(&ureq::Error::HostNotFound, 3));
+    }
+
+    #[test]
+    fn exit_6_reports_the_last_failure_that_wasnt_the_deadlines_own_timeout() {
+        let text = |e: ureq::Error| e.to_string();
+        let refused = || ureq::Error::ConnectionFailed;
+        // A last attempt cut short gives way to the cause before it...
+        assert_eq!(
+            text(reported(Some(refused()), timeout(), true)),
+            text(refused())
+        );
+        // ...and is the answer only when nothing else failed.
+        assert_eq!(text(reported(None, timeout(), true)), text(timeout()));
+        // A last failure that is a cause is reported, whatever came before.
+        assert_eq!(
+            text(reported(Some(timeout()), refused(), false)),
+            text(refused())
+        );
+        assert_eq!(
+            text(reported(Some(refused()), ureq::Error::HostNotFound, false)),
+            text(ureq::Error::HostNotFound)
+        );
+        assert_ne!(text(refused()), text(timeout()));
+    }
+
+    #[test]
+    fn a_refused_connection_ends_in_connection_refused_whatever_the_last_attempt_had_left() {
+        let url: ServerUrl = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", l.local_addr().unwrap())
+                .parse()
+                .unwrap()
+        };
+        // An attempt may take longer than the deadline leaves, so the last one is cut
+        // short, as it is in a real run; every run still ends in the refusal.
+        let policy = Policy {
+            attempt: Duration::from_millis(250),
+            deadline: Duration::from_millis(60),
+            backoff: Duration::from_millis(4),
+        };
+        for run in 0..30 {
+            let c = Client::with_policy(
+                url.clone(),
+                MachineToken::from_text_for_test(TOKEN),
+                "mac:human".parse().unwrap(),
+                None,
+                policy,
+            );
+            let e = c.read::<serde_json::Value>("/status", &[]).unwrap_err();
+            let ClientError::Unreachable { source, .. } = &e else {
+                panic!("run {run}: {e}");
+            };
+            assert!(!matches!(source, ureq::Error::Timeout(_)), "run {run}: {e}");
+            assert!(e.to_string().contains("no answer from"), "{e}");
+        }
     }
 
     #[test]

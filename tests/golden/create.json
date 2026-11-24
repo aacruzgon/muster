@@ -1,0 +1,20 @@
+{
+  "acceptance": [
+    "no drops"
+  ],
+  "body": "It drops frames.",
+  "claim_epoch": 0,
+  "created_at": "2026-11-24T00:00:00.02Z",
+  "files": [],
+  "id": "uwb-1",
+  "kind": "bug",
+  "labels": [
+    "relay"
+  ],
+  "priority": 1,
+  "rev": 1,
+  "schema": "muster.task/1",
+  "status": "open",
+  "title": "Fix the relay",
+  "updated_at": "2026-11-24T00:00:00.02Z"
+}
