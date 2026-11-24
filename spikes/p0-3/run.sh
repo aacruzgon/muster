@@ -1,18 +1,18 @@
 #!/usr/bin/env bash
 # P0.3: `surreal export --users false` as a database viewer, and a restore as root,
 # against SurrealDB 4.0.1. Every server is a scratch server on 127.0.0.1:$PORT with its
-# data under $SCRATCH. Nothing else is touched. The finding is in docs/spikes/P0.3.md.
+# data under $SCRATCH. Nothing else is touched. The finding is in docs/spikes/p0-3.md.
 #
-#   bash spikes/P0.3/run.sh            # runs everything, deletes $SCRATCH at the end
-#   KEEP=1 bash spikes/P0.3/run.sh     # keeps $SCRATCH (exports, logs, password files)
+#   bash spikes/p0-3/run.sh            # runs everything, deletes $SCRATCH at the end
+#   KEEP=1 bash spikes/p0-3/run.sh     # keeps $SCRATCH (exports, logs, password files)
 set -u
 
 SURREAL=${SURREAL:-$HOME/.local/opt/surreal-4.0.1/surreal}
 PORT=${PORT:-18003}
-SCRATCH=${SCRATCH:-/tmp/muster-P0.3}
+SCRATCH=${SCRATCH:-/tmp/muster-p0-3}
 KEEP=${KEEP:-0}
 EP=http://127.0.0.1:$PORT
-ROOT_PASS=root-P0.3
+ROOT_PASS=root-p0-3
 PW=$SCRATCH/pw
 SERVER_PID=
 
