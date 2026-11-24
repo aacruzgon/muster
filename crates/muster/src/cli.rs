@@ -6,8 +6,10 @@
 //! changed by building the command.
 
 use core::num::NonZeroU32;
+use std::ffi::OsStr;
 use std::path::PathBuf;
 
+use clap::builder::TypedValueParser;
 use clap::{ArgGroup, Args, CommandFactory as _, Parser, Subcommand, ValueEnum};
 use muster_core::{
     AgentId, ClaimToken, ExitCode, IdError, Lease, Machine, ProjectKey, SearchText, TaskId,
@@ -22,16 +24,33 @@ fn agent_name(s: &str) -> Result<String, IdError> {
     AgentId::new(any, s).map(|_| s.to_owned())
 }
 
-/// A claim token on the command line. The error doesn't repeat the text, which may be
-/// a real token with a typo.
-fn claim_token(s: &str) -> Result<ClaimToken, ClaimTokenArgError> {
-    ClaimToken::from_hex(s).map_err(|_| ClaimTokenArgError)
-}
+/// A claim token on the command line. Its error doesn't repeat the text, which may be
+/// a real token with a typo: clap's own error for a value parser's failure quotes the
+/// value, so this parser builds the error itself.
+#[derive(Debug, Clone, Copy)]
+struct ClaimTokenParser;
 
-/// Text that isn't a claim token.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("not a claim token (64 lowercase hex digits)")]
-pub struct ClaimTokenArgError;
+impl TypedValueParser for ClaimTokenParser {
+    type Value = ClaimToken;
+
+    fn parse_ref(
+        &self,
+        cmd: &clap::Command,
+        arg: Option<&clap::Arg>,
+        value: &OsStr,
+    ) -> Result<ClaimToken, clap::Error> {
+        value
+            .to_str()
+            .and_then(|s| ClaimToken::from_hex(s).ok())
+            .ok_or_else(|| {
+                let name = arg.and_then(clap::Arg::get_long).unwrap_or("token");
+                cmd.clone().error(
+                    clap::error::ErrorKind::InvalidValue,
+                    format!("the value of --{name} isn't a claim token (64 lowercase hex digits)"),
+                )
+            })
+    }
+}
 
 /// Muster: a shared task queue for coding agents.
 #[derive(Debug, Parser)]
@@ -260,7 +279,7 @@ pub struct TokenArgs {
     pub id: TaskId,
     /// The claim token; when absent, `MUSTER_TOKEN` if `MUSTER_TASK` names this task,
     /// as `rex-agent` sets both for a worker spawned from a task.
-    #[arg(long, value_parser = claim_token)]
+    #[arg(long, value_parser = ClaimTokenParser)]
     pub token: Option<ClaimToken>,
 }
 
@@ -297,7 +316,7 @@ pub struct ReleaseArgs {
 pub struct HolderArgs {
     /// The claim token, while you hold the task; when absent, `MUSTER_TOKEN` if
     /// `MUSTER_TASK` names this task, as `rex-agent` sets both for its workers.
-    #[arg(long, value_parser = claim_token)]
+    #[arg(long, value_parser = ClaimTokenParser)]
     pub token: Option<ClaimToken>,
     /// Act on a task another agent holds, without its token: its claim ends as
     /// released, and the holder gets "lease lost" (exit 4). Closes with any outcome.
@@ -838,6 +857,28 @@ mod tests {
         assert_eq!(parse_error_exit(&e), ExitCode::BadInput);
         assert!(!e.to_string().contains(&secret), "{e}");
         assert!(e.to_string().contains("isn't a claim token"), "{e}");
+    }
+
+    #[test]
+    fn a_malformed_token_flag_is_refused_without_repeating_it() {
+        // One digit off a real token is nearly the secret itself.
+        let near = format!("{}Z", &TOKEN[..63]);
+        for args in [
+            &["close", "uwb-1", "--token", &near][..],
+            &[
+                "block", "uwb-1", "--token", &near, "--on", "task", "--reason", "r",
+            ],
+            &["renew", "uwb-1", "--token", &near],
+            &["release", "uwb-1", "--token", &near],
+        ] {
+            let e = Cli::try_parse_from(std::iter::once("muster").chain(args.iter().copied()))
+                .unwrap_err();
+            assert_eq!(parse_error_exit(&e), ExitCode::BadInput, "{args:?}");
+            let text = e.render().to_string();
+            assert!(!text.contains(&near), "{args:?}: {text}");
+            assert!(text.contains("--token"), "{args:?}: {text}");
+            assert!(text.contains("isn't a claim token"), "{args:?}: {text}");
+        }
     }
 
     #[test]
