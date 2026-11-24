@@ -22,8 +22,112 @@ const ANNOTATIONS: &[&str] = &[
 /// # Errors
 /// Where and how it doesn't.
 pub(crate) fn validate(document: &Value, schema: &Value, instance: &Value) -> Result<(), String> {
+    // Every schema is read whole before the instance is: a keyword under a property the
+    // instance lacks, or in a `oneOf` alternative that fails anyway, is never reached by
+    // the check, so the check alone could pass a schema it can't read.
+    lint(document, schema, "$")?;
+    for (name, each) in document["components"]["schemas"]
+        .as_object()
+        .into_iter()
+        .flatten()
+    {
+        lint(document, each, &format!("#/components/schemas/{name}"))?;
+    }
     check(document, schema, instance, "$")
 }
+
+/// The formats the validator reads: `date-time` is checked; a number's format is a hint.
+const FORMATS: &[&str] = &["date-time", "int32", "int64"];
+
+/// That `schema` uses only keywords the validator knows, each in a shape it can read.
+fn lint(document: &Value, schema: &Value, at: &str) -> Result<(), String> {
+    let Some(map) = schema.as_object() else {
+        return Err(format!("{at}: a schema that isn't an object: {schema}"));
+    };
+    let fail = |what: &str| Err(format!("{at}: {what}"));
+    for (keyword, value) in map {
+        let here = format!("{at}/{keyword}");
+        let need = |ok: bool| {
+            if ok {
+                Ok(())
+            } else {
+                Err(format!(
+                    "{here}: {value} isn't a {keyword} the validator reads"
+                ))
+            }
+        };
+        match keyword.as_str() {
+            k if ANNOTATIONS.contains(&k) => {}
+            "$ref" => {
+                let name = value
+                    .as_str()
+                    .and_then(|t| t.strip_prefix("#/components/schemas/"))
+                    .ok_or_else(|| format!("{here}: {value} isn't a $ref into the document"))?;
+                if document["components"]["schemas"].get(name).is_none() {
+                    return fail(&format!("the document has no schema `{name}`"));
+                }
+            }
+            "type" => {
+                let names = match value {
+                    Value::String(_) => vec![value],
+                    Value::Array(names) if !names.is_empty() => names.iter().collect(),
+                    _ => return fail(&format!("a type of {value}")),
+                };
+                for name in names {
+                    if !name.as_str().is_some_and(|n| TYPES.contains(&n)) {
+                        return fail(&format!("a type of {name}"));
+                    }
+                }
+            }
+            "enum" => need(value.is_array())?,
+            "required" => need(
+                value
+                    .as_array()
+                    .is_some_and(|names| names.iter().all(Value::is_string)),
+            )?,
+            "pattern" => {
+                let pattern = value.as_str().ok_or_else(|| format!("{here}: not text"))?;
+                matches(pattern, "").map_err(|e| format!("{here}: {e}"))?;
+            }
+            "format" => {
+                if !value.as_str().is_some_and(|f| FORMATS.contains(&f)) {
+                    return fail(&format!("the validator doesn't know the format {value}"));
+                }
+            }
+            "minLength" | "maxLength" | "minItems" => need(value.is_u64())?,
+            "minimum" | "maximum" => need(value.is_number())?,
+            "uniqueItems" => need(value.is_boolean())?,
+            "properties" => {
+                let properties = value
+                    .as_object()
+                    .ok_or_else(|| format!("{here}: not an object"))?;
+                for (name, each) in properties {
+                    lint(document, each, &format!("{here}/{name}"))?;
+                }
+            }
+            "additionalProperties" if value.is_boolean() => {}
+            "additionalProperties" | "items" => lint(document, value, &here)?,
+            "oneOf" | "allOf" => {
+                let list = value
+                    .as_array()
+                    .filter(|l| !l.is_empty())
+                    .ok_or_else(|| format!("{here}: not a list"))?;
+                for (i, each) in list.iter().enumerate() {
+                    lint(document, each, &format!("{here}/{i}"))?;
+                }
+            }
+            other => {
+                return fail(&format!("the validator doesn't know the keyword `{other}`"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The types JSON Schema names.
+const TYPES: &[&str] = &[
+    "string", "boolean", "null", "object", "array", "number", "integer",
+];
 
 fn check(document: &Value, schema: &Value, instance: &Value, at: &str) -> Result<(), String> {
     let Some(schema) = schema.as_object() else {
@@ -71,10 +175,11 @@ fn check(document: &Value, schema: &Value, instance: &Value, at: &str) -> Result
                 // and `maximum`. A string's must be one the validator checks.
                 if let Some(text) = instance.as_str() {
                     match value.as_str() {
-                        Some("date-time") => {
-                            text.parse::<jiff::Timestamp>()
-                                .map_err(|e| format!("{at}: `{text}` isn't a date-time: {e}"))?;
-                        }
+                        Some("date-time") => date_time(text)
+                            .map_err(|e| format!("{at}: `{text}` isn't a date-time: {e}"))?,
+                        // A number's format, on text: the type says whether text is
+                        // allowed at all.
+                        Some("int32" | "int64") => {}
                         other => return Err(format!("{at}: unknown format {other:?}")),
                     }
                 }
@@ -222,6 +327,32 @@ fn array_keyword(
     Ok(())
 }
 
+/// RFC 3339's `date-time`, which JSON Schema's `date-time` format is: `jiff` alone reads
+/// more (`20261201T093000Z`, `2026-12-01 09:30Z`, `2026-12-01T09Z`), so the shape is
+/// checked first and `jiff` then checks the ranges.
+fn date_time(text: &str) -> Result<(), String> {
+    let shape = "^[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}";
+    let (Some(head), Some(mut rest)) = (text.get(..19), text.get(19..)) else {
+        return Err("not YYYY-MM-DDTHH:MM:SS".to_owned());
+    };
+    if !matches(&format!("{shape}$"), head)? {
+        return Err("not YYYY-MM-DDTHH:MM:SS".to_owned());
+    }
+    if let Some(fraction) = rest.strip_prefix('.') {
+        let digits = fraction.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 {
+            return Err("a `.` with no digits".to_owned());
+        }
+        rest = &fraction[digits..];
+    }
+    if !(rest.eq_ignore_ascii_case("z") || matches("^[+-][0-9]{2}:[0-9]{2}$", rest)?) {
+        return Err(format!("`{rest}` is not Z or an offset"));
+    }
+    text.parse::<jiff::Timestamp>()
+        .map(drop)
+        .map_err(|e| e.to_string())
+}
+
 fn has_type(instance: &Value, name: &str) -> bool {
     match name {
         "string" => instance.is_string(),
@@ -268,6 +399,11 @@ fn parse(body: &str) -> Option<Vec<Piece>> {
             '[' => {
                 let end = chars[i..].iter().position(|c| *c == ']')? + i;
                 let inside = &chars[i + 1..end];
+                // A negated class, or an escape in one (`[\d]`), would be read as the
+                // characters themselves: refuse them rather than misread them.
+                if inside.is_empty() || inside[0] == '^' || inside.contains(&'\\') {
+                    return None;
+                }
                 let mut set = Vec::new();
                 let mut j = 0;
                 while j < inside.len() {
@@ -283,12 +419,16 @@ fn parse(body: &str) -> Option<Vec<Piece>> {
                 set
             }
             '\\' => {
+                // `\.` is a dot, but `\d`, `\w`, `\s`, `\b` and the like are classes or
+                // anchors: only punctuation is read as itself.
                 let c = *chars.get(i + 1)?;
+                if c.is_ascii_alphanumeric() || !c.is_ascii() {
+                    return None;
+                }
                 i += 2;
                 vec![(c, c)]
             }
-            c @ ('(' | ')' | '|' | '.' | '^' | '$') => {
-                let _ = c;
+            '(' | ')' | '|' | '.' | '^' | '$' | '*' | '+' | '?' | '{' | '}' | ']' => {
                 return None;
             }
             c => {
@@ -361,6 +501,99 @@ mod tests {
         assert!(matches("^a\\.b$", "a.b").unwrap());
         assert!(matches("^(a|b)$", "a").is_err());
         assert!(matches("a", "a").is_err());
+    }
+
+    /// What the reader can't read it refuses, rather than read as literal characters.
+    #[test]
+    fn a_pattern_it_would_misread_is_refused() {
+        for pattern in [
+            "^[^a]$",
+            "^\\d$",
+            "^\\w+$",
+            "^[\\d]$",
+            "^[a-z]{2,}$",
+            "^*a$",
+            "^a{1}{2}$",
+            "^[]$",
+        ] {
+            assert!(matches(pattern, "a").is_err(), "{pattern}");
+        }
+        assert!(matches("^a\\-b$", "a-b").unwrap());
+    }
+
+    /// A keyword the instance never reaches is still one the validator must know: under a
+    /// property the instance lacks, or in a `oneOf` alternative that fails on other
+    /// grounds. Before the lint, each of these passed.
+    #[test]
+    fn a_keyword_it_doesnt_know_fails_wherever_it_is_in_the_document() {
+        let doc = json!({"components": {"schemas": {
+            "Hidden": {"type": "string", "contentEncoding": "base64"}
+        }}});
+        let root = json!({"type": "object"});
+        assert!(
+            validate(&doc, &root, &json!({}))
+                .unwrap_err()
+                .contains("contentEncoding")
+        );
+        let doc = json!({"components": {"schemas": {}}});
+        for (schema, instance, word) in [
+            (
+                json!({"oneOf": [{"type": "string", "contains": {}}, {"type": "string"}]}),
+                json!("x"),
+                "contains",
+            ),
+            (
+                json!({"type": "object", "properties": {"a": {"const": "y"}}}),
+                json!({}),
+                "const",
+            ),
+            (
+                json!({"type": "array", "items": {"type": "string", "format": "uuid"}}),
+                json!([]),
+                "uuid",
+            ),
+            (json!({"type": ["string", 5]}), json!("x"), "type"),
+            (json!({"pattern": "^[^a]$"}), json!(1), "pattern"),
+            (
+                json!({"$ref": "#/components/schemas/Gone"}),
+                json!(1),
+                "Gone",
+            ),
+        ] {
+            let e = validate(&doc, &schema, &instance).unwrap_err();
+            assert!(e.contains(word), "{schema}: {e}");
+        }
+    }
+
+    /// RFC 3339 and no more, which `jiff` alone isn't.
+    #[test]
+    fn a_date_time_is_rfc_3339() {
+        for good in [
+            "2026-12-01T09:30:00Z",
+            "2026-12-01t09:30:00z",
+            "2026-12-01T09:30:00.123Z",
+            "2026-12-01T09:30:00+02:00",
+            "2026-12-01T09:30:00-05:30",
+        ] {
+            date_time(good).unwrap_or_else(|e| panic!("{good}: {e}"));
+        }
+        for bad in [
+            "20261201T093000Z",
+            "2026-12-01 09:30:00Z",
+            "2026-12-01T09:30Z",
+            "2026-12-01T09Z",
+            "2026-12-01T09:30:00",
+            "2026-12-01T09:30:00+0200",
+            "2026-12-01T09:30:00+02:00[Europe/Paris]",
+            "2026-12-01T09:30:00.Z",
+            "2026-13-01T09:30:00Z",
+            "2026-12-01T09:30:00\u{e9}",
+            "2026-12-01T09:30:0\u{e9}",
+            "2026-12-0\u{e9}T09:30:00Z",
+            "",
+        ] {
+            assert!(date_time(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
