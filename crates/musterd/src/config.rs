@@ -10,7 +10,7 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 
 use jiff::SignedDuration;
-use muster_core::LeasePolicy;
+use muster_core::{Lease, LeasePolicy};
 use serde::Deserialize;
 
 /// Where the configuration lives when `--config` isn't given.
@@ -83,6 +83,31 @@ pub enum ConfigError {
     /// A path starts with `~/` and there is no home directory to expand it with.
     #[error("{} starts with ~/ but HOME isn't set", .0.display())]
     NoHome(PathBuf),
+    /// A duration that can't work: `leases.lease` outside a lease's bounds
+    /// ([`Lease::MIN`] to [`Lease::MAX`]), or an interval or batch window that isn't
+    /// longer than zero.
+    #[error("{key} is {value}: {rule}")]
+    Duration {
+        /// The key, such as `leases.reaper_interval`.
+        key: &'static str,
+        /// Its value.
+        value: SignedDuration,
+        /// The rule it breaks.
+        rule: DurationRule,
+    },
+}
+
+/// The rule a configured duration breaks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum DurationRule {
+    /// A default lease must be one a claimer could ask for, from [`Lease::MIN`] to
+    /// [`Lease::MAX`].
+    #[error("a lease is from 1s to 24h")]
+    LeaseBounds,
+    /// An interval or a batch window must be longer than zero.
+    #[error("it must be longer than zero")]
+    NotPositive,
 }
 
 impl Config {
@@ -100,8 +125,35 @@ impl Config {
             return Err(ConfigError::NoAllowedPeers);
         }
         check_bind_address(*config.bind.ip())?;
+        config.check_durations()?;
         config.machine_tokens = expand_home(&config.machine_tokens, home)?;
         Ok(config)
+    }
+
+    /// Refuses durations the server can't run with: a default lease that no claimer could
+    /// ask for, and a zero or negative interval (a reaper or notifier that never waits).
+    fn check_durations(&self) -> Result<(), ConfigError> {
+        if Lease::new(self.leases.lease).is_err() {
+            return Err(ConfigError::Duration {
+                key: "leases.lease",
+                value: self.leases.lease,
+                rule: DurationRule::LeaseBounds,
+            });
+        }
+        for (key, value) in [
+            ("leases.renew_every", self.leases.renew_every),
+            ("leases.reaper_interval", self.leases.reaper_interval),
+            ("notifier_batch", self.notifier_batch),
+        ] {
+            if !value.is_positive() {
+                return Err(ConfigError::Duration {
+                    key,
+                    value,
+                    rule: DurationRule::NotPositive,
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Reads and validates the file at `path` (a leading `~/` is the home directory, from
@@ -263,6 +315,67 @@ lease = "PT20M"
             assert!(matches!(err, ConfigError::Parse { .. }), "{key}: {err:?}");
             let why = std::error::Error::source(&err).unwrap().to_string();
             assert!(why.contains(key), "{key}: {why}");
+        }
+    }
+
+    #[test]
+    fn a_duration_the_server_cant_run_with_is_refused() {
+        for (key, line, want) in [
+            (
+                "leases.lease",
+                "lease = \"PT0S\"",
+                DurationRule::LeaseBounds,
+            ),
+            (
+                "leases.lease",
+                "lease = \"-PT20M\"",
+                DurationRule::LeaseBounds,
+            ),
+            (
+                "leases.lease",
+                "lease = \"PT25H\"",
+                DurationRule::LeaseBounds,
+            ),
+            (
+                "leases.renew_every",
+                "renew_every = \"PT0S\"",
+                DurationRule::NotPositive,
+            ),
+            (
+                "leases.reaper_interval",
+                "reaper_interval = \"PT0S\"",
+                DurationRule::NotPositive,
+            ),
+            (
+                "leases.reaper_interval",
+                "reaper_interval = \"-PT30S\"",
+                DurationRule::NotPositive,
+            ),
+        ] {
+            let text = FULL.replace("lease = \"PT20M\"", line);
+            let err = parse(&text).unwrap_err();
+            let ConfigError::Duration { key: got, rule, .. } = &err else {
+                panic!("{line}: {err:?}");
+            };
+            assert_eq!((*got, *rule), (key, want), "{line}");
+            assert!(err.to_string().starts_with(&format!("{key} is ")), "{err}");
+        }
+        for batch in ["PT0S", "-PT5S"] {
+            let text = FULL.replace("\"PT10S\"", &format!("\"{batch}\""));
+            assert!(
+                matches!(
+                    parse(&text),
+                    Err(ConfigError::Duration {
+                        key: "notifier_batch",
+                        ..
+                    })
+                ),
+                "{batch}"
+            );
+        }
+        // The bounds themselves are allowed.
+        for line in ["lease = \"PT1S\"", "lease = \"PT24H\""] {
+            parse(&FULL.replace("lease = \"PT20M\"", line)).unwrap();
         }
     }
 
