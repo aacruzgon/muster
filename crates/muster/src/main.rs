@@ -389,8 +389,25 @@ enum ImportFormat {
     Beads,
 }
 
+/// The exit code for a command line clap stops at. clap's own code for a usage error
+/// is 2, which is Muster's "not found", so every refusal is bad input (exit 1) instead;
+/// `--help` and `--version` are done (exit 0).
+fn parse_error_exit(e: &clap::Error) -> muster_core::ExitCode {
+    use clap::error::ErrorKind;
+    match e.kind() {
+        ErrorKind::DisplayHelp | ErrorKind::DisplayVersion => muster_core::ExitCode::Ok,
+        _ => muster_core::ExitCode::BadInput,
+    }
+}
+
 fn main() -> std::process::ExitCode {
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(e) => {
+            let _ = e.print();
+            return std::process::ExitCode::from(parse_error_exit(&e).code());
+        }
+    };
     eprintln!(
         "muster: {:?} isn't built yet; see docs/roadmap.md",
         cli.command
@@ -446,6 +463,25 @@ mod tests {
         assert!(parses(&["claim", "uwb-1", "--lease", "15m"]));
         assert!(!parses(&["graph", "uwb-1", "--depth", "0"]));
         assert!(!parses(&["create", "t", "-p", "5"]));
+    }
+
+    #[test]
+    fn a_command_line_that_doesnt_parse_is_bad_input_not_not_found() {
+        let refused = |args: &[&str]| {
+            let e = Cli::try_parse_from(std::iter::once("muster").chain(args.iter().copied()))
+                .unwrap_err();
+            parse_error_exit(&e)
+        };
+        for args in [
+            &["show", "uwb-017"][..],
+            &["claim", "uwb-1", "--lease", "0s"],
+            &["frobnicate"],
+            &[],
+        ] {
+            assert_eq!(refused(args), muster_core::ExitCode::BadInput, "{args:?}");
+        }
+        assert_eq!(refused(&["--help"]), muster_core::ExitCode::Ok);
+        assert_eq!(refused(&["--version"]), muster_core::ExitCode::Ok);
     }
 
     #[test]
