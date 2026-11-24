@@ -12,7 +12,7 @@ usage: run-sql.py FILE [--max N]
 - An INFO FOR DB result prints only its tables. A line "-- show: name1,name2" inside a request
   makes an INFO FOR TABLE result print only the migrations, the indexes and those field
   definitions, not the whole table.
-- Connection: SPIKE_PORT (default 18006), SPIKE_PASS (default root-P0.6), user root, 127.0.0.1.
+- Connection: SPIKE_PORT (default 18006), SPIKE_PASS (default root-p0-6), user root, 127.0.0.1.
 
 Standard library only. Exit status 0 unless the server cannot be reached.
 """
@@ -139,7 +139,7 @@ def main(argv):
         return 2
     path = rest[0]
     port = int(os.environ.get("SPIKE_PORT", "18006"))
-    password = os.environ.get("SPIKE_PASS", "root-P0.6")
+    password = os.environ.get("SPIKE_PASS", "root-p0-6")
     with open(path, encoding="utf-8") as fh:
         text = fh.read()
     chunks, current = [], []

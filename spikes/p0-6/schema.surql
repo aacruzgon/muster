@@ -1,7 +1,7 @@
 -- P0.6 spike: the schema sketch from docs/data-model.md, loaded into SurrealDB 4.0.1.
 -- spikes/p0-6/as-written.surql is the sketch verbatim. Loaded once, it has no errors. A second run
 -- fails on every DEFINE, the event table refuses every field it is given, and note, relates_to and
--- duplicates are created schemaless. Each change below is marked "P0.6 F<n>"; docs/spikes/P0.6.md has
+-- duplicates are created schemaless. Each change below is marked "P0.6 F<n>"; docs/spikes/p0-6.md has
 -- the error text.
 --   F1  every DEFINE is IF NOT EXISTS, so a second run is a no-op (versioning.md: "safe to run twice").
 --   F2  event gets the fields its prose names. before and after are FLEXIBLE: a plain object in a

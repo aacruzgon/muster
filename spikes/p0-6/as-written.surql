@@ -1,5 +1,5 @@
 -- P0.6: the schema sketch from docs/data-model.md ("Schema sketch"), verbatim, at commit 520666d.
--- run.sh loads it first to reproduce the errors in docs/spikes/P0.6.md. Do not edit: the fixes are in schema.surql.
+-- run.sh loads it first to reproduce the errors in docs/spikes/p0-6.md. Do not edit: the fixes are in schema.surql.
 
 DEFINE NAMESPACE muster; USE NS muster; DEFINE DATABASE main; USE DB main;
 

@@ -1,15 +1,15 @@
 #!/bin/sh
-# P0.6: load the schema sketch into SurrealDB 4.0.1 and run the checks in docs/spikes/P0.6.md.
+# P0.6: load the schema sketch into SurrealDB 4.0.1 and run the checks in docs/spikes/p0-6.md.
 # Starts its own scratch server on 127.0.0.1 (SPIKE_PORT, default 18006), with data under
-# SPIKE_DIR (default /tmp/muster-P0.6), and stops that server and deletes the directory on exit.
+# SPIKE_DIR (default /tmp/muster-p0-6), and stops that server and deletes the directory on exit.
 # Needs the 4.0.1 binary (SURREAL, default ~/.local/opt/surreal-4.0.1/surreal), curl and python3.
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
 surreal=${SURREAL:-$HOME/.local/opt/surreal-4.0.1/surreal}
 port=${SPIKE_PORT:-18006}
-dir=${SPIKE_DIR:-/tmp/muster-P0.6}
-export SPIKE_PORT=$port SPIKE_PASS=root-P0.6
+dir=${SPIKE_DIR:-/tmp/muster-p0-6}
+export SPIKE_PORT=$port SPIKE_PASS=root-p0-6
 
 # Refuse to run over something that is already there: a server on the port, or a directory of
 # data. Nothing here removes a directory it did not create.
@@ -20,7 +20,7 @@ if [ -e "$dir" ]; then
   echo "$dir already exists; move it aside or set SPIKE_DIR"; exit 1
 fi
 mkdir "$dir"
-"$surreal" start --user root --pass root-P0.6 --bind "127.0.0.1:$port" "surrealkv:$dir/db" >"$dir/server.log" 2>&1 &
+"$surreal" start --user root --pass root-p0-6 --bind "127.0.0.1:$port" "surrealkv:$dir/db" >"$dir/server.log" 2>&1 &
 pid=$!
 trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; rm -rf "$dir"' EXIT   # only the directory this run created
 
@@ -69,16 +69,16 @@ run --max 1200 "$here/migrations.surql"
 
 echo; echo "== 10. the surreal CLI: import schema.surql into the running database"
 { echo "OPTION IMPORT;"; cat "$here/schema.surql"; } >"$dir/schema-import.surql"
-if "$surreal" import --endpoint "http://127.0.0.1:$port" --username root --password root-P0.6 \
+if "$surreal" import --endpoint "http://127.0.0.1:$port" --username root --password root-p0-6 \
   --namespace muster --database main "$here/schema.surql"; then
   echo "UNEXPECTED: the file as written was imported"
 else
   echo "import of the file as written: refused, as expected"
 fi
-"$surreal" import --endpoint "http://127.0.0.1:$port" --username root --password root-P0.6 \
+"$surreal" import --endpoint "http://127.0.0.1:$port" --username root --password root-p0-6 \
   --namespace muster --database main "$dir/schema-import.surql"
 echo "import with OPTION IMPORT first: exit 0"
-"$surreal" import --endpoint "http://127.0.0.1:$port" --username root --password root-P0.6 \
+"$surreal" import --endpoint "http://127.0.0.1:$port" --username root --password root-p0-6 \
   --namespace muster --database main "$here/import.surql"
 echo "import of priority 5 under OPTION IMPORT: exit 0"
 run "$here/after-import.surql"
