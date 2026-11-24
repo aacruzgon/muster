@@ -755,10 +755,16 @@ struct Session {
 pub struct ClockReading {
     /// `musterd`'s clock when it read.
     pub at: Timestamp,
-    /// The newest change-feed stamp at or after `at`, in `task` or `event`, if any: present
-    /// exactly when the clock is behind the feed, and the stamp the clock must pass, so
-    /// [`ClockCheck::Behind`]'s lag is the whole wait (ADR 0004).
+    /// A change-feed stamp at or after `at`, in `task` or `event`, if any: present exactly
+    /// when the clock is behind the feed. It is the newest such stamp, so
+    /// [`ClockCheck::Behind`]'s lag is the whole wait (ADR 0004), unless
+    /// [`ClockReading::lag_is_lower_bound`].
     pub stamp: Option<Versionstamp>,
+    /// Whether the read stopped paging (at 32 pages of 1,000 change sets for each table) before the end of the feed, so
+    /// `stamp` is the newest it reached, not the newest there is, and the lag is at least
+    /// what [`ClockCheck::Behind`] says. The verdict is exact either way: one stamp at or
+    /// after the clock is enough to be behind.
+    pub lag_is_lower_bound: bool,
     /// The verdict ([`muster_core::check_clock`]).
     pub check: ClockCheck,
     /// The session it was read on, counting from 1.
@@ -789,25 +795,46 @@ struct StampRow {
 /// The most change sets one page of the clock guard's read asks for: `SHOW CHANGES`' cap.
 const STAMP_PAGE: NonZeroU32 = NonZeroU32::new(1000).expect("not zero");
 
+/// The most pages the clock guard reads of one table's feed. A page costs about 11 ms over a
+/// WebSocket, and the whole read must fit the transaction's 2 s bound, which about 170,000
+/// change sets past the clock would exceed and fail `open` as unavailable instead of
+/// reporting [`ClockCheck::Behind`]. With this cap the read costs under 0.8 s for both
+/// tables, and a longer lag is reported as a lower bound ([`ClockReading::lag_is_lower_bound`]).
+const MAX_STAMP_PAGES: u32 = 32;
+
+/// What the clock guard's read of the feed found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct NewestStamp {
+    /// The newest stamp at or after the clock that the read reached, if any.
+    stamp: Option<Versionstamp>,
+    /// Whether the read reached the end of both feeds; if not, `stamp` is a lower bound.
+    complete: bool,
+}
+
 /// The newest change-feed stamp at or after `at` in `task` and `event`, read in one read-only
 /// transaction on `conn` before `deadline`: the clock guard's read (ADR 0004, "Startup clock
 /// guard"). Its verdict needs only whether there is one; the lag it reports is to the newest,
-/// so the read pages through every change set from `at` on.
+/// so the read pages through the change sets from `at` on, at most `max_pages` pages of each
+/// table, and says when it stopped short.
 async fn newest_stamp_at_or_after(
     conn: &Connection,
     at: Timestamp,
     deadline: Deadline,
-) -> Result<Option<Versionstamp>, Fail> {
+    max_pages: u32,
+) -> Result<NewestStamp, Fail> {
     // An instant before the epoch is behind every stamp: read from the start of the feed.
     let start = Versionstamp::at(at).unwrap_or(Versionstamp::ZERO);
     conn.once(Access::ReadOnly, deadline, |tx| async move {
         let result = async {
             let mut newest: Option<Versionstamp> = None;
+            let mut complete = true;
             for table in FeedTable::ALL {
                 let mut since = start;
+                let mut pages = 0_u32;
                 loop {
                     let mut res = tx.run(Stmt::show_changes(table, since, STAMP_PAGE)).await?;
                     let rows: Vec<StampRow> = res.take(0)?;
+                    pages += 1;
                     // A table's first entry is its own `define_table`, which is a commit too:
                     // a stamp at or after `at` is one either way.
                     let page = rows
@@ -820,13 +847,20 @@ async fn newest_stamp_at_or_after(
                     let full = u32::try_from(rows.len()).is_ok_and(|n| n >= STAMP_PAGE.get());
                     match page {
                         Some(v) if full && v.get() < u64::MAX => {
+                            if pages >= max_pages {
+                                complete = false;
+                                break;
+                            }
                             since = Versionstamp::from_raw(v.get() + 1);
                         }
                         _ => break,
                     }
                 }
             }
-            Ok(newest)
+            Ok(NewestStamp {
+                stamp: newest,
+                complete,
+            })
         }
         .await;
         (tx, result)
@@ -841,11 +875,12 @@ async fn read_clock(
     deadline: Deadline,
 ) -> Result<ClockReading, Fail> {
     let at = Timestamp::now();
-    let stamp = newest_stamp_at_or_after(conn, at, deadline).await?;
+    let found = newest_stamp_at_or_after(conn, at, deadline, MAX_STAMP_PAGES).await?;
     let reading = ClockReading {
         at,
-        stamp,
-        check: check_clock(at, stamp),
+        stamp: found.stamp,
+        lag_is_lower_bound: found.stamp.is_some() && !found.complete,
+        check: check_clock(at, found.stamp),
         generation,
     };
     if let ClockCheck::Behind { by } = reading.check {
@@ -942,7 +977,16 @@ impl SurrealStore {
     /// sign-in, fails a read or doesn't answer in time ([`TransactionTimedOut`]), or when the
     /// database's recorded schema version isn't [`crate::schema::latest`]: missing, older or
     /// newer, or records that disagree with this binary's migrations. The source is then a
-    /// [`migrate::WrongSchemaVersion`], which `musterd` matches to refuse to start.
+    /// [`migrate::WrongSchemaVersion`].
+    ///
+    /// **A wrong schema version is fatal, every other `Unavailable` is transient.** `musterd`
+    /// retries a failed connection with backoff (docs/operations.md) but must exit 78 and stay
+    /// down on a wrong version (docs/versioning.md), and both come back as `Unavailable`.
+    /// Tell them apart with [`migrate::WrongSchemaVersion::of`] on the error, which is `Some`
+    /// only for the wrong version, or call [`migrate::check_version`] on a [`Connection`]
+    /// first (`Err` is transient, `Ok(Err(_))` is wrong) and build the store with
+    /// [`SurrealStore::from_connection`]. `open` keeps its signature, so the `Store` trait and
+    /// its other callers stay as they are.
     pub async fn open(options: ConnectOptions) -> StoreResult<Self> {
         let deadline = Deadline::starting_now(options.transaction_timeout);
         let conn = timeout_at(deadline.at, Connection::open(&options))
@@ -1956,9 +2000,11 @@ pub(crate) mod tests {
                 &raw(&store),
                 before,
                 Deadline::starting_now(TRANSACTION_TIMEOUT),
+                MAX_STAMP_PAGES,
             )
             .await
             .unwrap()
+            .stamp
             .expect("the event's commit is at or after `before`");
             assert!(stamp >= Versionstamp::at(before).unwrap());
             let lag = i128::from(stamp.unix_millis()) - i128::from(before.as_millisecond());
@@ -1997,10 +2043,12 @@ pub(crate) mod tests {
                 newest_stamp_at_or_after(
                     &raw(&store),
                     before,
-                    Deadline::starting_now(TRANSACTION_TIMEOUT)
+                    Deadline::starting_now(TRANSACTION_TIMEOUT),
+                    MAX_STAMP_PAGES,
                 )
                 .await
                 .unwrap()
+                .stamp
                 .is_some()
             );
         });
@@ -2118,11 +2166,16 @@ pub(crate) mod tests {
             let rows: Vec<StampRow> = res.take(0).unwrap();
             let all = rows.len();
             assert_eq!(all, 1000, "more change sets than one page holds");
-            let stamp =
-                newest_stamp_at_or_after(&raw, before, Deadline::starting_now(TRANSACTION_TIMEOUT))
-                    .await
-                    .unwrap()
-                    .unwrap();
+            let found = newest_stamp_at_or_after(
+                &raw,
+                before,
+                Deadline::starting_now(TRANSACTION_TIMEOUT),
+                MAX_STAMP_PAGES,
+            )
+            .await
+            .unwrap();
+            assert!(found.complete);
+            let stamp = found.stamp.unwrap();
             // The newest is the last create's, past the first page and 50 ms after the rest.
             let first_page_newest = rows
                 .iter()
@@ -2136,6 +2189,57 @@ pub(crate) mod tests {
                 panic!("behind");
             };
             assert!(by.as_millis() >= 50, "{by:?}");
+        });
+    }
+
+    /// A lag too long to page through is still `Behind`, with the lag a stated lower bound:
+    /// the read stops at its page cap, reports `complete` as false, and its stamp is one the
+    /// clock is behind but not the newest (ADR 0004; S1b's audit: at about 170,000 change sets
+    /// the unbounded read ran past the 2 s bound and failed `open` as unavailable instead).
+    #[test]
+    fn a_lag_too_long_to_page_is_reported_as_a_lower_bound() {
+        run(|| async {
+            let store = mem_store().await;
+            let before = Timestamp::now();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            // 2,100 commits: three pages of 1,000 in `event`, and `task` has none.
+            let create = "CREATE event SET actor = 'admin', machine = 'musterd', \
+                          verb = 'expired', at = time::now();";
+            let raw = raw(&store);
+            raw.run_text(&create.repeat(2_099)).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            raw.run_text(create).await.unwrap();
+            let deadline = || Deadline::starting_now(TRANSACTION_TIMEOUT);
+
+            let all = newest_stamp_at_or_after(&raw, before, deadline(), 3)
+                .await
+                .unwrap();
+            assert!(all.complete, "three pages reach the end");
+            let capped = newest_stamp_at_or_after(&raw, before, deadline(), 2)
+                .await
+                .unwrap();
+            assert!(!capped.complete, "two pages stop short");
+            let (all, capped) = (all.stamp.unwrap(), capped.stamp.unwrap());
+            assert!(capped < all, "{capped:?} is short of {all:?}");
+            // Either way the verdict is behind, and the capped lag is the shorter.
+            let behind = |stamp| match check_clock(before, Some(stamp)) {
+                ClockCheck::Behind { by } => by,
+                other => panic!("{other:?}"),
+            };
+            assert!(behind(capped) > jiff::SignedDuration::ZERO);
+            assert!(behind(capped) < behind(all));
+            // An empty feed past the clock is complete, and the production cap is no lower
+            // than the 1,000-per-page the lower bound is stated in.
+            let none = newest_stamp_at_or_after(&raw, Timestamp::MAX, deadline(), 1)
+                .await
+                .unwrap();
+            assert_eq!(
+                none,
+                NewestStamp {
+                    stamp: None,
+                    complete: true
+                }
+            );
         });
     }
 
@@ -2643,9 +2747,11 @@ pub(crate) mod tests {
                 &raw(&store),
                 before,
                 Deadline::starting_now(TRANSACTION_TIMEOUT),
+                MAX_STAMP_PAGES,
             )
             .await
             .unwrap()
+            .stamp
             .expect("the event's commit");
             assert!(matches!(
                 check_clock(before, Some(stamp)),
