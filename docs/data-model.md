@@ -118,7 +118,7 @@ DEFINE FIELD IF NOT EXISTS task     ON event TYPE option<record<task>>;  -- the 
 DEFINE FIELD IF NOT EXISTS task_rev ON event TYPE option<u32>;  -- the task's rev after this commit; set exactly when task is
 DEFINE FIELD IF NOT EXISTS task_seq ON event TYPE option<u16>;  -- the event's place among this commit's events about the task, from 0
 DEFINE FIELD IF NOT EXISTS actor   ON event TYPE string;   -- 'mac:w-build-3', or musterd itself: 'reaper', 'admin'
-DEFINE FIELD IF NOT EXISTS machine ON event TYPE string;   -- the machine whose token made the request
+DEFINE FIELD IF NOT EXISTS machine ON event TYPE string;   -- the machine whose token made the request; 'musterd', reserved, for events musterd makes itself (actor 'reaper' or 'admin')
 DEFINE FIELD IF NOT EXISTS verb    ON event TYPE 'created' | 'edited' | 'claimed' | 'revived' | 'released' | 'expired' | 'closed' | 'blocked' | 'unblocked' | 'reopened' | 'deferred' | 'linked' | 'unlinked' | 'note_added';
 DEFINE FIELD IF NOT EXISTS before  ON event TYPE option<object> FLEXIBLE;  -- the changed fields; never a claim token
 DEFINE FIELD IF NOT EXISTS after   ON event TYPE option<object> FLEXIBLE;
