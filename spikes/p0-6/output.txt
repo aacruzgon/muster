@@ -1,0 +1,1094 @@
+== environment
+4.0.1 for linux on x86_64
+6.12.117+deb13-amd64
+sha256 2d4794d97b154a91d0a67ebd0c9051a66a6eb11afb838f8300d38b2c8a67185b
+
+== 1. the sketch as written, first load
+# as-written.surql: 1 request(s)
+
+## request 1: P0.6: the schema sketch from docs/data-model.md ("Schema sketch"), verbatim, at commit 520666d.
+[00] OK  DEFINE NAMESPACE muster
+        => null
+[01] OK  USE NS muster
+        => {"database": null, "namespace": "muster"}
+[02] OK  DEFINE DATABASE main
+        => null
+[03] OK  USE DB main
+        => {"database": "main", "namespace": "muster"}
+[04] OK  DEFINE TABLE task SCHEMAFULL CHANGEFEED 30d
+        => null
+[05] OK  DEFINE FIELD project ON task TYPE record<project>
+        => null
+[06] OK  DEFINE FIELD title ON task TYPE string ASSERT string::len($value) >= 1 AND string::len($value) <= 200
+        => null
+[07] OK  DEFINE FIELD body ON task TYPE string DEFAULT ''
+        => null
+[08] OK  DEFINE FIELD kind ON task TYPE 'task' | 'bug' | 'epic' | 'chore' | 'question' DEFAULT 'task'
+        => null
+[09] OK  DEFINE FIELD priority ON task TYPE u8 ASSERT $value <= 4 DEFAULT 2
+        => null
+[10] OK  DEFINE FIELD status ON task TYPE 'open' | 'in_progress' | 'blocked' | 'closed' DEFAULT 'open'
+        => null
+[11] OK  DEFINE FIELD labels ON task TYPE set<string> DEFAULT []
+        => null
+[12] OK  DEFINE FIELD acceptance ON task TYPE array<string> DEFAULT []
+        => null
+[13] OK  DEFINE FIELD files ON task TYPE array<string> DEFAULT []
+        => null
+[14] OK  DEFINE FIELD claim ON task TYPE option<object>
+        => null
+[15] OK  DEFINE FIELD claim.agent ON task TYPE string
+        => null
+[16] OK  DEFINE FIELD claim.token ON task TYPE string ASSERT string::len($value) = 64
+        => null
+[17] OK  DEFINE FIELD claim.epoch ON task TYPE u32
+        => null
+[18] OK  DEFINE FIELD claim.claimed_at ON task TYPE datetime
+        => null
+[19] OK  DEFINE FIELD claim.lease_until ON task TYPE datetime
+        => null
+[20] OK  DEFINE FIELD last_claim ON task TYPE option<object>
+        => null
+[21] OK  DEFINE FIELD last_claim.agent ON task TYPE string
+        => null
+[22] OK  DEFINE FIELD last_claim.token ON task TYPE string ASSERT string::len($value) = 64
+        => null
+[23] OK  DEFINE FIELD last_claim.epoch ON task TYPE u32
+        => null
+[24] OK  DEFINE FIELD last_claim.ended ON task TYPE 'expired' | 'released'
+        => null
+[25] OK  DEFINE FIELD claim_epoch ON task TYPE u32 DEFAULT 0
+        => null
+[26] OK  DEFINE FIELD blocked ON task TYPE option<object>
+        => null
+[27] OK  DEFINE FIELD blocked.reason ON task TYPE string
+        => null
+[28] OK  DEFINE FIELD blocked.on ON task TYPE 'person' | 'task' | 'external'
+        => null
+[29] OK  DEFINE FIELD blocked.since ON task TYPE datetime
+        => null
+[30] OK  DEFINE FIELD defer_until ON task TYPE option<datetime>
+        => null
+[31] OK  DEFINE FIELD outcome ON task TYPE option<'done' | 'wontfix' | 'duplicate' | 'superseded'>
+        => null
+[32] OK  DEFINE FIELD report ON task TYPE option<string>
+        => null
+[33] OK  DEFINE FIELD rev ON task TYPE u32 DEFAULT 1
+        => null
+[34] OK  DEFINE FIELD created_at ON task TYPE datetime VALUE time::now() READONLY
+        => null
+[35] OK  DEFINE FIELD updated_at ON task TYPE datetime VALUE time::now()
+        => null
+[36] OK  DEFINE INDEX task_status ON task FIELDS project, status, priority
+        => null
+[37] OK  DEFINE TABLE blocks TYPE RELATION FROM task TO task ENFORCED SCHEMAFULL
+        => null
+[38] OK  DEFINE INDEX blocks_pair ON blocks FIELDS in, out UNIQUE
+        => null
+[39] OK  DEFINE TABLE parent_of TYPE RELATION FROM task TO task ENFORCED SCHEMAFULL
+        => null
+[40] OK  DEFINE INDEX parent_pair ON parent_of FIELDS in, out UNIQUE
+        => null
+[41] OK  DEFINE INDEX one_parent ON parent_of FIELDS out UNIQUE
+        => null
+[42] OK  DEFINE TABLE event SCHEMAFULL CHANGEFEED 30d
+        => null
+[43] OK  DEFINE ANALYZER words TOKENIZERS blank, class FILTERS lowercase, snowball(english)
+        => null
+[44] OK  DEFINE INDEX task_title ON task FIELDS title FULLTEXT ANALYZER words BM25
+        => null
+[45] OK  DEFINE INDEX task_body ON task FIELDS body FULLTEXT ANALYZER words BM25
+        => null
+[46] OK  DEFINE INDEX note_text ON note FIELDS body FULLTEXT ANALYZER words BM25
+        => null
+
+== 2. the sketch as written, second load
+# as-written.surql: 1 request(s)
+
+## request 1: P0.6: the schema sketch from docs/data-model.md ("Schema sketch"), verbatim, at commit 520666d.
+[00] ERR DEFINE NAMESPACE muster
+        !! The namespace 'muster' already exists
+[01] OK  USE NS muster
+        => {"database": null, "namespace": "muster"}
+[02] ERR DEFINE DATABASE main
+        !! The database 'main' already exists
+[03] OK  USE DB main
+        => {"database": "main", "namespace": "muster"}
+[04] ERR DEFINE TABLE task SCHEMAFULL CHANGEFEED 30d
+        !! The table 'task' already exists
+[05] ERR DEFINE FIELD project ON task TYPE record<project>
+        !! The field 'project' already exists
+[06] ERR DEFINE FIELD title ON task TYPE string ASSERT string::len($value) >= 1 AND string::len($value) <= 200
+        !! The field 'title' already exists
+[07] ERR DEFINE FIELD body ON task TYPE string DEFAULT ''
+        !! The field 'body' already exists
+[08] ERR DEFINE FIELD kind ON task TYPE 'task' | 'bug' | 'epic' | 'chore' | 'question' DEFAULT 'task'
+        !! The field 'kind' already exists
+[09] ERR DEFINE FIELD priority ON task TYPE u8 ASSERT $value <= 4 DEFAULT 2
+        !! The field 'priority' already exists
+[10] ERR DEFINE FIELD status ON task TYPE 'open' | 'in_progress' | 'blocked' | 'closed' DEFAULT 'open'
+        !! The field 'status' already exists
+[11] ERR DEFINE FIELD labels ON task TYPE set<string> DEFAULT []
+        !! The field 'labels' already exists
+[12] ERR DEFINE FIELD acceptance ON task TYPE array<string> DEFAULT []
+        !! The field 'acceptance' already exists
+[13] ERR DEFINE FIELD files ON task TYPE array<string> DEFAULT []
+        !! The field 'files' already exists
+[14] ERR DEFINE FIELD claim ON task TYPE option<object>
+        !! The field 'claim' already exists
+[15] ERR DEFINE FIELD claim.agent ON task TYPE string
+        !! The field 'claim.agent' already exists
+[16] ERR DEFINE FIELD claim.token ON task TYPE string ASSERT string::len($value) = 64
+        !! The field 'claim.token' already exists
+[17] ERR DEFINE FIELD claim.epoch ON task TYPE u32
+        !! The field 'claim.epoch' already exists
+[18] ERR DEFINE FIELD claim.claimed_at ON task TYPE datetime
+        !! The field 'claim.claimed_at' already exists
+[19] ERR DEFINE FIELD claim.lease_until ON task TYPE datetime
+        !! The field 'claim.lease_until' already exists
+[20] ERR DEFINE FIELD last_claim ON task TYPE option<object>
+        !! The field 'last_claim' already exists
+[21] ERR DEFINE FIELD last_claim.agent ON task TYPE string
+        !! The field 'last_claim.agent' already exists
+[22] ERR DEFINE FIELD last_claim.token ON task TYPE string ASSERT string::len($value) = 64
+        !! The field 'last_claim.token' already exists
+[23] ERR DEFINE FIELD last_claim.epoch ON task TYPE u32
+        !! The field 'last_claim.epoch' already exists
+[24] ERR DEFINE FIELD last_claim.ended ON task TYPE 'expired' | 'released'
+        !! The field 'last_claim.ended' already exists
+[25] ERR DEFINE FIELD claim_epoch ON task TYPE u32 DEFAULT 0
+        !! The field 'claim_epoch' already exists
+[26] ERR DEFINE FIELD blocked ON task TYPE option<object>
+        !! The field 'blocked' already exists
+[27] ERR DEFINE FIELD blocked.reason ON task TYPE string
+        !! The field 'blocked.reason' already exists
+[28] ERR DEFINE FIELD blocked.on ON task TYPE 'person' | 'task' | 'external'
+        !! The field 'blocked.on' already exists
+[29] ERR DEFINE FIELD blocked.since ON task TYPE datetime
+        !! The field 'blocked.since' already exists
+[30] ERR DEFINE FIELD defer_until ON task TYPE option<datetime>
+        !! The field 'defer_until' already exists
+[31] ERR DEFINE FIELD outcome ON task TYPE option<'done' | 'wontfix' | 'duplicate' | 'superseded'>
+        !! The field 'outcome' already exists
+[32] ERR DEFINE FIELD report ON task TYPE option<string>
+        !! The field 'report' already exists
+[33] ERR DEFINE FIELD rev ON task TYPE u32 DEFAULT 1
+        !! The field 'rev' already exists
+[34] ERR DEFINE FIELD created_at ON task TYPE datetime VALUE time::now() READONLY
+        !! The field 'created_at' already exists
+[35] ERR DEFINE FIELD updated_at ON task TYPE datetime VALUE time::now()
+        !! The field 'updated_at' already exists
+[36] ERR DEFINE INDEX task_status ON task FIELDS project, status, priority
+        !! The index 'task_status' already exists
+[37] ERR DEFINE TABLE blocks TYPE RELATION FROM task TO task ENFORCED SCHEMAFULL
+        !! The table 'blocks' already exists
+[38] ERR DEFINE INDEX blocks_pair ON blocks FIELDS in, out UNIQUE
+        !! The index 'blocks_pair' already exists
+[39] ERR DEFINE TABLE parent_of TYPE RELATION FROM task TO task ENFORCED SCHEMAFULL
+        !! The table 'parent_of' already exists
+[40] ERR DEFINE INDEX parent_pair ON parent_of FIELDS in, out UNIQUE
+        !! The index 'parent_pair' already exists
+[41] ERR DEFINE INDEX one_parent ON parent_of FIELDS out UNIQUE
+        !! The index 'one_parent' already exists
+[42] ERR DEFINE TABLE event SCHEMAFULL CHANGEFEED 30d
+        !! The table 'event' already exists
+[43] ERR DEFINE ANALYZER words TOKENIZERS blank, class FILTERS lowercase, snowball(english)
+        !! The analyzer 'words' already exists
+[44] ERR DEFINE INDEX task_title ON task FIELDS title FULLTEXT ANALYZER words BM25
+        !! The index 'task_title' already exists
+[45] ERR DEFINE INDEX task_body ON task FIELDS body FULLTEXT ANALYZER words BM25
+        !! The index 'task_body' already exists
+[46] ERR DEFINE INDEX note_text ON note FIELDS body FULLTEXT ANALYZER words BM25
+        !! The index 'note_text' already exists
+
+== 3. probes on the sketch as written (then the probe rows are deleted)
+# gaps.surql: 1 request(s)
+
+## request 1: gaps: probes run against the sketch as written, before schema.surql is applied
+[00] OK  USE NS muster
+        => {"database": null, "namespace": "muster"}
+[01] OK  USE DB main
+        => {"database": "main", "namespace": "muster"}
+[02] OK  CREATE task:['uwb', 1] SET project = project:uwb, title = 'first task'
+        => [{"acceptance": [], "body": "", "claim_epoch": 0, "created_at": "2026-11-24T06:51:45.832902461Z", "files": [], "id": "task:['uwb', 1]", "kind": "task", "labels": [], "priority": 2, "project": "project:uwb", "rev": 1, "status": "open", "title": "first task", "updated_at": "2026-11-24T06:51:45.832902461Z"}]
+[03] OK  CREATE task:['uwb', 2] SET project = project:uwb, title = 'second task'
+        => [{"acceptance": [], "body": "", "claim_epoch": 0, "created_at": "2026-11-24T06:51:45.849441475Z", "files": [], "id": "task:['uwb', 2]", "kind": "task", "labels": [], "priority": 2, "project": "project:uwb", "rev": 1, "status": "open", "title": "second task", "updated_at": "2026-11-24T06:51:45.849441475Z"}]
+[04] ERR CREATE event SET verb = 'create'
+        !! Found field 'verb', but no such field exists for table 'event'
+[05] OK  CREATE note SET task = task:['uwb', 1], kind = 'progress', body = 'a note the sketch does not type'
+        => [{"body": "a note the sketch does not type", "id": "note:so2xtjnx91a9dvgotg3d", "kind": "progress", "task": "task:['uwb', 1]"}]
+[06] OK  RELATE task:['uwb', 1]->relates_to->task:['uwb', 2]
+        => [{"id": "relates_to:ay1af76b67tipayesjco", "in": "task:['uwb', 1]", "out": "task:['uwb', 2]"}]
+[07] OK  RELATE task:['uwb', 1]->duplicates->task:['uwb', 2]
+        => [{"id": "duplicates:0ibw0zloevmbu0zqhrxk", "in": "task:['uwb', 1]", "out": "task:['uwb', 2]"}]
+[08] OK  DEFINE TABLE IF NOT EXISTS note SCHEMAFULL
+        => null
+[09] OK  INFO FOR DB
+        => {"tables": {"blocks": "DEFINE TABLE blocks TYPE RELATION IN task OUT task ENFORCED SCHEMAFULL PERMISSIONS NONE", "duplicates": "DEFINE TABLE duplicates TYPE ANY SCHEMALESS PERMISSIONS NONE", "event": "DEFINE TABLE event TYPE NORMAL SCHEMAFULL CHANGEFEED 4w2d PERMISSIONS NONE", "note": "DEFINE TABLE note TYPE ANY SCHEMALESS PERMISSIONS NONE", "parent_of": "DEFINE TABLE parent_of TYPE RELATION IN task OUT task ENFORCED SCHEMAFULL PERMISSIONS NONE", "relates_to": "DEFINE TABLE relates_to TYPE ANY SCHEMALESS PERMISSIONS NONE", "task": "DEFINE TABLE task TYPE NORMAL SCHEMAFULL CHANGEFEED 4w2d PERMISSIONS NONE"}}
+[10] OK  DELETE relates_to
+        => []
+[11] OK  DELETE duplicates
+        => []
+[12] OK  DELETE note
+        => []
+[13] OK  DELETE event
+        => []
+[14] OK  DELETE task:['uwb', 1]
+        => []
+[15] OK  DELETE task:['uwb', 2]
+        => []
+
+== 4. schema.surql applied over the sketch
+# schema.surql: 1 request(s)
+
+## request 1: P0.6 spike: the schema sketch from docs/data-model.md, loaded into SurrealDB 4.0.1.
+[00] OK  DEFINE NAMESPACE IF NOT EXISTS muster
+        => null
+[01] OK  USE NS muster
+        => {"database": null, "namespace": "muster"}
+[02] OK  DEFINE DATABASE IF NOT EXISTS main
+        => null
+[03] OK  USE DB main
+        => {"database": "main", "namespace": "muster"}
+[04] OK  DEFINE TABLE IF NOT EXISTS task SCHEMAFULL CHANGEFEED 30d
+        => null
+[05] OK  DEFINE FIELD IF NOT EXISTS project ON task TYPE record<project>
+        => null
+[06] OK  DEFINE FIELD IF NOT EXISTS title ON task TYPE string ASSERT string::len($value) >= 1 AND string::len($value) <= 200
+        => null
+[07] OK  DEFINE FIELD IF NOT EXISTS body ON task TYPE string DEFAULT ''
+        => null
+[08] OK  DEFINE FIELD IF NOT EXISTS kind ON task TYPE 'task' | 'bug' | 'epic' | 'chore' | 'question' DEFAULT 'task'
+        => null
+[09] OK  DEFINE FIELD IF NOT EXISTS priority ON task TYPE u8 ASSERT $value <= 4 DEFAULT 2
+        => null
+[10] OK  DEFINE FIELD IF NOT EXISTS status ON task TYPE 'open' | 'in_progress' | 'blocked' | 'closed' DEFAULT 'open'
+        => null
+[11] OK  DEFINE FIELD IF NOT EXISTS labels ON task TYPE set<string> DEFAULT []
+        => null
+[12] OK  DEFINE FIELD IF NOT EXISTS acceptance ON task TYPE array<string> DEFAULT []
+        => null
+[13] OK  DEFINE FIELD IF NOT EXISTS files ON task TYPE array<string> DEFAULT []
+        => null
+[14] OK  DEFINE FIELD IF NOT EXISTS claim ON task TYPE option<object>
+        => null
+[15] OK  DEFINE FIELD IF NOT EXISTS claim.agent ON task TYPE string
+        => null
+[16] OK  DEFINE FIELD IF NOT EXISTS claim.token ON task TYPE string ASSERT string::len($value) = 64
+        => null
+[17] OK  DEFINE FIELD IF NOT EXISTS claim.epoch ON task TYPE u32
+        => null
+[18] OK  DEFINE FIELD IF NOT EXISTS claim.claimed_at ON task TYPE datetime
+        => null
+[19] OK  DEFINE FIELD IF NOT EXISTS claim.lease_until ON task TYPE datetime
+        => null
+[20] OK  DEFINE FIELD IF NOT EXISTS last_claim ON task TYPE option<object>
+        => null
+[21] OK  DEFINE FIELD IF NOT EXISTS last_claim.agent ON task TYPE string
+        => null
+[22] OK  DEFINE FIELD IF NOT EXISTS last_claim.token ON task TYPE string ASSERT string::len($value) = 64
+        => null
+[23] OK  DEFINE FIELD IF NOT EXISTS last_claim.epoch ON task TYPE u32
+        => null
+[24] OK  DEFINE FIELD IF NOT EXISTS last_claim.ended ON task TYPE 'expired' | 'released'
+        => null
+[25] OK  DEFINE FIELD IF NOT EXISTS claim_epoch ON task TYPE u32 DEFAULT 0
+        => null
+[26] OK  DEFINE FIELD IF NOT EXISTS blocked ON task TYPE option<object>
+        => null
+[27] OK  DEFINE FIELD IF NOT EXISTS blocked.reason ON task TYPE string
+        => null
+[28] OK  DEFINE FIELD IF NOT EXISTS blocked.on ON task TYPE 'person' | 'task' | 'external'
+        => null
+[29] OK  DEFINE FIELD IF NOT EXISTS blocked.since ON task TYPE datetime
+        => null
+[30] OK  DEFINE FIELD IF NOT EXISTS defer_until ON task TYPE option<datetime>
+        => null
+[31] OK  DEFINE FIELD IF NOT EXISTS outcome ON task TYPE option<'done' | 'wontfix' | 'duplicate' | 'superseded'>
+        => null
+[32] OK  DEFINE FIELD IF NOT EXISTS report ON task TYPE option<string>
+        => null
+[33] OK  DEFINE FIELD IF NOT EXISTS rev ON task TYPE u32 DEFAULT 1
+        => null
+[34] OK  DEFINE FIELD IF NOT EXISTS created_at ON task TYPE datetime VALUE time::now() READONLY
+        => null
+[35] OK  DEFINE FIELD IF NOT EXISTS updated_at ON task TYPE datetime VALUE time::now()
+        => null
+[36] OK  DEFINE INDEX IF NOT EXISTS task_status ON task FIELDS project, status, priority
+        => null
+[37] OK  DEFINE TABLE IF NOT EXISTS blocks TYPE RELATION FROM task TO task ENFORCED SCHEMAFULL
+        => null
+[38] OK  DEFINE INDEX IF NOT EXISTS blocks_pair ON blocks FIELDS in, out UNIQUE
+        => null
+[39] OK  DEFINE TABLE IF NOT EXISTS parent_of TYPE RELATION FROM task TO task ENFORCED SCHEMAFULL
+        => null
+[40] OK  DEFINE INDEX IF NOT EXISTS parent_pair ON parent_of FIELDS in, out UNIQUE
+        => null
+[41] OK  DEFINE INDEX IF NOT EXISTS one_parent ON parent_of FIELDS out UNIQUE
+        => null
+[42] OK  DEFINE TABLE OVERWRITE relates_to TYPE RELATION FROM task TO task ENFORCED SCHEMAFULL
+        => null
+[43] OK  DEFINE INDEX IF NOT EXISTS relates_to_pair ON relates_to FIELDS in, out UNIQUE
+        => null
+[44] OK  DEFINE TABLE OVERWRITE duplicates TYPE RELATION FROM task TO task ENFORCED SCHEMAFULL
+        => null
+[45] OK  DEFINE INDEX IF NOT EXISTS duplicates_pair ON duplicates FIELDS in, out UNIQUE
+        => null
+[46] OK  DEFINE TABLE IF NOT EXISTS event SCHEMAFULL CHANGEFEED 30d
+        => null
+[47] OK  DEFINE FIELD IF NOT EXISTS actor ON event TYPE string
+        => null
+[48] OK  DEFINE FIELD IF NOT EXISTS machine ON event TYPE string
+        => null
+[49] OK  DEFINE FIELD IF NOT EXISTS verb ON event TYPE string
+        => null
+[50] OK  DEFINE FIELD IF NOT EXISTS before ON event TYPE option<object> FLEXIBLE
+        => null
+[51] OK  DEFINE FIELD IF NOT EXISTS after ON event TYPE option<object> FLEXIBLE
+        => null
+[52] OK  DEFINE TABLE OVERWRITE note SCHEMAFULL
+        => null
+[53] OK  DEFINE FIELD IF NOT EXISTS task ON note TYPE record<task>
+        => null
+[54] OK  DEFINE FIELD IF NOT EXISTS kind ON note TYPE 'progress' | 'finding' | 'question' | 'report'
+        => null
+[55] OK  DEFINE FIELD IF NOT EXISTS body ON note TYPE string
+        => null
+[56] OK  DEFINE ANALYZER IF NOT EXISTS words TOKENIZERS blank, class FILTERS lowercase, snowball(english)
+        => null
+[57] OK  DEFINE INDEX IF NOT EXISTS task_title ON task FIELDS title FULLTEXT ANALYZER words BM25
+        => null
+[58] OK  DEFINE INDEX IF NOT EXISTS task_body ON task FIELDS body FULLTEXT ANALYZER words BM25
+        => null
+[59] OK  DEFINE INDEX IF NOT EXISTS note_text ON note FIELDS body FULLTEXT ANALYZER words BM25
+        => null
+
+== 5. tables after applying schema.surql
+# after-apply.surql: 1 request(s)
+
+## request 1: after-apply: the table kinds once schema.surql has been applied over the sketch
+[00] OK  USE NS muster
+        => {"database": null, "namespace": "muster"}
+[01] OK  USE DB main
+        => {"database": "main", "namespace": "muster"}
+[02] OK  INFO FOR DB
+        => {"tables": {"blocks": "DEFINE TABLE blocks TYPE RELATION IN task OUT task ENFORCED SCHEMAFULL PERMISSIONS NONE", "duplicates": "DEFINE TABLE duplicates TYPE RELATION IN task OUT task ENFORCED SCHEMAFULL PERMISSIONS NONE", "event": "DEFINE TABLE event TYPE NORMAL SCHEMAFULL CHANGEFEED 4w2d PERMISSIONS NONE", "note": "DEFINE TABLE note TYPE NORMAL SCHEMAFULL PERMISSIONS NONE", "parent_of": "DEFINE TABLE parent_of TYPE RELATION IN task OUT task ENFORCED SCHEMAFULL PERMISSIONS NONE", "relates_to": "DEFINE TABLE relates_to TYPE RELATION IN task OUT task ENFORCED SCHEMAFULL PERMISSIONS NONE", "task": "DEFINE TABLE task TYPE NORMAL SCHEMAFULL CHANGEFEED 4w2d PERMISSIONS NONE"}}
+
+== 6. schema.surql, second load
+# schema.surql: 1 request(s)
+
+## request 1: P0.6 spike: the schema sketch from docs/data-model.md, loaded into SurrealDB 4.0.1.
+[00] OK  DEFINE NAMESPACE IF NOT EXISTS muster
+        => null
+[01] OK  USE NS muster
+        => {"database": null, "namespace": "muster"}
+[02] OK  DEFINE DATABASE IF NOT EXISTS main
+        => null
+[03] OK  USE DB main
+        => {"database": "main", "namespace": "muster"}
+[04] OK  DEFINE TABLE IF NOT EXISTS task SCHEMAFULL CHANGEFEED 30d
+        => null
+[05] OK  DEFINE FIELD IF NOT EXISTS project ON task TYPE record<project>
+        => null
+[06] OK  DEFINE FIELD IF NOT EXISTS title ON task TYPE string ASSERT string::len($value) >= 1 AND string::len($value) <= 200
+        => null
+[07] OK  DEFINE FIELD IF NOT EXISTS body ON task TYPE string DEFAULT ''
+        => null
+[08] OK  DEFINE FIELD IF NOT EXISTS kind ON task TYPE 'task' | 'bug' | 'epic' | 'chore' | 'question' DEFAULT 'task'
+        => null
+[09] OK  DEFINE FIELD IF NOT EXISTS priority ON task TYPE u8 ASSERT $value <= 4 DEFAULT 2
+        => null
+[10] OK  DEFINE FIELD IF NOT EXISTS status ON task TYPE 'open' | 'in_progress' | 'blocked' | 'closed' DEFAULT 'open'
+        => null
+[11] OK  DEFINE FIELD IF NOT EXISTS labels ON task TYPE set<string> DEFAULT []
+        => null
+[12] OK  DEFINE FIELD IF NOT EXISTS acceptance ON task TYPE array<string> DEFAULT []
+        => null
+[13] OK  DEFINE FIELD IF NOT EXISTS files ON task TYPE array<string> DEFAULT []
+        => null
+[14] OK  DEFINE FIELD IF NOT EXISTS claim ON task TYPE option<object>
+        => null
+[15] OK  DEFINE FIELD IF NOT EXISTS claim.agent ON task TYPE string
+        => null
+[16] OK  DEFINE FIELD IF NOT EXISTS claim.token ON task TYPE string ASSERT string::len($value) = 64
+        => null
+[17] OK  DEFINE FIELD IF NOT EXISTS claim.epoch ON task TYPE u32
+        => null
+[18] OK  DEFINE FIELD IF NOT EXISTS claim.claimed_at ON task TYPE datetime
+        => null
+[19] OK  DEFINE FIELD IF NOT EXISTS claim.lease_until ON task TYPE datetime
+        => null
+[20] OK  DEFINE FIELD IF NOT EXISTS last_claim ON task TYPE option<object>
+        => null
+[21] OK  DEFINE FIELD IF NOT EXISTS last_claim.agent ON task TYPE string
+        => null
+[22] OK  DEFINE FIELD IF NOT EXISTS last_claim.token ON task TYPE string ASSERT string::len($value) = 64
+        => null
+[23] OK  DEFINE FIELD IF NOT EXISTS last_claim.epoch ON task TYPE u32
+        => null
+[24] OK  DEFINE FIELD IF NOT EXISTS last_claim.ended ON task TYPE 'expired' | 'released'
+        => null
+[25] OK  DEFINE FIELD IF NOT EXISTS claim_epoch ON task TYPE u32 DEFAULT 0
+        => null
+[26] OK  DEFINE FIELD IF NOT EXISTS blocked ON task TYPE option<object>
+        => null
+[27] OK  DEFINE FIELD IF NOT EXISTS blocked.reason ON task TYPE string
+        => null
+[28] OK  DEFINE FIELD IF NOT EXISTS blocked.on ON task TYPE 'person' | 'task' | 'external'
+        => null
+[29] OK  DEFINE FIELD IF NOT EXISTS blocked.since ON task TYPE datetime
+        => null
+[30] OK  DEFINE FIELD IF NOT EXISTS defer_until ON task TYPE option<datetime>
+        => null
+[31] OK  DEFINE FIELD IF NOT EXISTS outcome ON task TYPE option<'done' | 'wontfix' | 'duplicate' | 'superseded'>
+        => null
+[32] OK  DEFINE FIELD IF NOT EXISTS report ON task TYPE option<string>
+        => null
+[33] OK  DEFINE FIELD IF NOT EXISTS rev ON task TYPE u32 DEFAULT 1
+        => null
+[34] OK  DEFINE FIELD IF NOT EXISTS created_at ON task TYPE datetime VALUE time::now() READONLY
+        => null
+[35] OK  DEFINE FIELD IF NOT EXISTS updated_at ON task TYPE datetime VALUE time::now()
+        => null
+[36] OK  DEFINE INDEX IF NOT EXISTS task_status ON task FIELDS project, status, priority
+        => null
+[37] OK  DEFINE TABLE IF NOT EXISTS blocks TYPE RELATION FROM task TO task ENFORCED SCHEMAFULL
+        => null
+[38] OK  DEFINE INDEX IF NOT EXISTS blocks_pair ON blocks FIELDS in, out UNIQUE
+        => null
+[39] OK  DEFINE TABLE IF NOT EXISTS parent_of TYPE RELATION FROM task TO task ENFORCED SCHEMAFULL
+        => null
+[40] OK  DEFINE INDEX IF NOT EXISTS parent_pair ON parent_of FIELDS in, out UNIQUE
+        => null
+[41] OK  DEFINE INDEX IF NOT EXISTS one_parent ON parent_of FIELDS out UNIQUE
+        => null
+[42] OK  DEFINE TABLE OVERWRITE relates_to TYPE RELATION FROM task TO task ENFORCED SCHEMAFULL
+        => null
+[43] OK  DEFINE INDEX IF NOT EXISTS relates_to_pair ON relates_to FIELDS in, out UNIQUE
+        => null
+[44] OK  DEFINE TABLE OVERWRITE duplicates TYPE RELATION FROM task TO task ENFORCED SCHEMAFULL
+        => null
+[45] OK  DEFINE INDEX IF NOT EXISTS duplicates_pair ON duplicates FIELDS in, out UNIQUE
+        => null
+[46] OK  DEFINE TABLE IF NOT EXISTS event SCHEMAFULL CHANGEFEED 30d
+        => null
+[47] OK  DEFINE FIELD IF NOT EXISTS actor ON event TYPE string
+        => null
+[48] OK  DEFINE FIELD IF NOT EXISTS machine ON event TYPE string
+        => null
+[49] OK  DEFINE FIELD IF NOT EXISTS verb ON event TYPE string
+        => null
+[50] OK  DEFINE FIELD IF NOT EXISTS before ON event TYPE option<object> FLEXIBLE
+        => null
+[51] OK  DEFINE FIELD IF NOT EXISTS after ON event TYPE option<object> FLEXIBLE
+        => null
+[52] OK  DEFINE TABLE OVERWRITE note SCHEMAFULL
+        => null
+[53] OK  DEFINE FIELD IF NOT EXISTS task ON note TYPE record<task>
+        => null
+[54] OK  DEFINE FIELD IF NOT EXISTS kind ON note TYPE 'progress' | 'finding' | 'question' | 'report'
+        => null
+[55] OK  DEFINE FIELD IF NOT EXISTS body ON note TYPE string
+        => null
+[56] OK  DEFINE ANALYZER IF NOT EXISTS words TOKENIZERS blank, class FILTERS lowercase, snowball(english)
+        => null
+[57] OK  DEFINE INDEX IF NOT EXISTS task_title ON task FIELDS title FULLTEXT ANALYZER words BM25
+        => null
+[58] OK  DEFINE INDEX IF NOT EXISTS task_body ON task FIELDS body FULLTEXT ANALYZER words BM25
+        => null
+[59] OK  DEFINE INDEX IF NOT EXISTS note_text ON note FIELDS body FULLTEXT ANALYZER words BM25
+        => null
+
+== 7. write checks on the fixed schema
+# writes.surql: 1 request(s)
+
+## request 1: writes: constraint checks on the fixed schema. Each ERR is a refusal the schema must make.
+[00] OK  USE NS muster
+        => {"database": null, "namespace": "muster"}
+[01] OK  USE DB main
+        => {"database": "main", "namespace": "muster"}
+[02] OK  CREATE task:['uwb', 1] SET project = project:uwb, title = 'first task'
+        => [{"acceptance": [], "body": "", "claim_epoch": 0, "created_at": "2026-11-24T06:51:47.178584187Z", "files": [], "id": "task:['uwb', 1]", "kind": "task", "labels": [], "priority": 2, "project": "project:uwb", "rev": 1, "st…
+[03] ERR CREATE task:['uwb', 2] SET project = project:uwb, title = ''
+        !! Found '' for field `title`, with record `task:['uwb', 2]`, but field must conform to: string::len($value) >= 1 AND string::len($value) <= 200
+[04] ERR CREATE task:['uwb', 3] SET project = project:uwb, title = string::repeat('x', 201)
+        !! Found 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx' for field `title`, with record `task:['uwb', 3]`, but field must conform to: string::len($value) >= 1 AND string::len($value) <= 200
+[05] OK  CREATE task:['uwb', 4] SET project = project:uwb, title = string::repeat('x', 200)
+        => [{"acceptance": [], "body": "", "claim_epoch": 0, "created_at": "2026-11-24T06:51:47.189690221Z", "files": [], "id": "task:['uwb', 4]", "kind": "task", "labels": [], "priority": 2, "project": "project:uwb", "rev": 1, "st…
+[06] ERR CREATE task:['uwb', 5] SET project = project:uwb, title = 't', kind = 'feature'
+        !! Couldn't coerce value for field `kind` of `task:['uwb', 5]`: Expected `'task' | 'bug' | 'epic' | 'chore' | 'question'` but found `'feature'`
+[07] OK  CREATE task:['uwb', 6] SET project = project:uwb, title = 't', status = 'closed'
+        => [{"acceptance": [], "body": "", "claim_epoch": 0, "created_at": "2026-11-24T06:51:47.206718600Z", "files": [], "id": "task:['uwb', 6]", "kind": "task", "labels": [], "priority": 2, "project": "project:uwb", "rev": 1, "st…
+[08] ERR CREATE task:['uwb', 7] SET project = project:uwb, title = 't', status = 'done'
+        !! Couldn't coerce value for field `status` of `task:['uwb', 7]`: Expected `'open' | 'in_progress' | 'blocked' | 'closed'` but found `'done'`
+[09] OK  CREATE task:['uwb', 8] SET project = project:uwb, title = 't', priority = 4
+        => [{"acceptance": [], "body": "", "claim_epoch": 0, "created_at": "2026-11-24T06:51:47.220802924Z", "files": [], "id": "task:['uwb', 8]", "kind": "task", "labels": [], "priority": 4, "project": "project:uwb", "rev": 1, "st…
+[10] ERR CREATE task:['uwb', 9] SET project = project:uwb, title = 't', priority = 5
+        !! Found 5u8 for field `priority`, with record `task:['uwb', 9]`, but field must conform to: $value <= 4
+[11] ERR CREATE task:['uwb', 10] SET project = project:uwb, title = 't', priority = 256
+        !! Couldn't coerce value for field `priority` of `task:['uwb', 10]`: Expected `u8` but found `256`
+[12] ERR CREATE task:['uwb', 11] SET project = project:uwb, title = 't', priority = -1
+        !! Couldn't coerce value for field `priority` of `task:['uwb', 11]`: Expected `u8` but found `-1`
+[13] ERR CREATE task:['uwb', 12] SET project = project:uwb, title = 't', priority = 2.5
+        !! Couldn't coerce value for field `priority` of `task:['uwb', 12]`: Expected `u8` but found `2.5f`
+[14] ERR CREATE task:['uwb', 13] SET project = project:uwb, title = 't', priority = '2'
+        !! Couldn't coerce value for field `priority` of `task:['uwb', 13]`: Expected `u8` but found `'2'`
+[15] OK  CREATE task:['uwb', 14] SET project = project:uwb, title = 't', status = 'in_progress', claim = { agent: 'mac:w-build-3', token: string::repeat('a', 64), epoch: 1, claimed_at: time::now(), lease_until: time::now() + 15m …
+        => [{"acceptance": [], "body": "", "claim": {"agent": "mac:w-build-3", "claimed_at": "2026-11-24T06:51:47.243207876Z", "epoch": 1, "lease_until": "2026-11-24T07:06:47.243207876Z", "token": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa…
+[16] ERR CREATE task:['uwb', 15] SET project = project:uwb, title = 't', claim = { agent: 'a', token: string::repeat('a', 64), epoch: -1, claimed_at: time::now(), lease_until: time::now() }
+        !! Couldn't coerce value for field `claim.epoch` of `task:['uwb', 15]`: Expected `u32` but found `-1`
+[17] ERR CREATE task:['uwb', 16] SET project = project:uwb, title = 't', claim = { agent: 'a', token: string::repeat('a', 64), epoch: 4294967296, claimed_at: time::now(), lease_until: time::now() }
+        !! Couldn't coerce value for field `claim.epoch` of `task:['uwb', 16]`: Expected `u32` but found `4294967296`
+[18] OK  CREATE task:['uwb', 17] SET project = project:uwb, title = 't', claim = { agent: 'a', token: string::repeat('a', 64), epoch: 4294967295, claimed_at: time::now(), lease_until: time::now() }
+        => [{"acceptance": [], "body": "", "claim": {"agent": "a", "claimed_at": "2026-11-24T06:51:47.257663161Z", "epoch": 4294967295, "lease_until": "2026-11-24T06:51:47.257663161Z", "token": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa…
+[19] ERR CREATE task:['uwb', 18] SET project = project:uwb, title = 't', claim = { agent: 'a', token: string::repeat('a', 63), epoch: 1, claimed_at: time::now(), lease_until: time::now() }
+        !! Found 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' for field `claim.token`, with record `task:['uwb', 18]`, but field must conform to: string::len($value) = 64
+[20] ERR CREATE task:['uwb', 19] SET project = project:uwb, title = 't', claim = { agent: 'a', token: string::repeat('a', 64), epoch: 1, claimed_at: time::now(), lease_until: time::now(), extra: 1 }
+        !! Found field 'claim.extra', but no such field exists for table 'task'
+[21] ERR CREATE task:['uwb', 20] SET project = project:uwb, title = 't', claim = { agent: 'a', token: string::repeat('a', 64), epoch: 1, claimed_at: time::now() }
+        !! Couldn't coerce value for field `claim.lease_until` of `task:['uwb', 20]`: Expected `datetime` but found `NONE`
+[22] ERR CREATE task:['uwb', 30] SET project = project:uwb, title = 't', last_claim = { agent: 'a', token: string::repeat('a', 64), epoch: 1, ended: 'stolen' }
+        !! Couldn't coerce value for field `last_claim.ended` of `task:['uwb', 30]`: Expected `'expired' | 'released'` but found `'stolen'`
+[23] OK  CREATE task:['uwb', 31] SET project = project:uwb, title = 't', last_claim = { agent: 'a', token: string::repeat('a', 64), epoch: 1, ended: 'expired' }
+        => [{"acceptance": [], "body": "", "claim_epoch": 0, "created_at": "2026-11-24T06:51:47.274172509Z", "files": [], "id": "task:['uwb', 31]", "kind": "task", "labels": [], "last_claim": {"agent": "a", "ended": "expired", "epo…
+[24] OK  CREATE task:['uwb', 21] SET project = project:uwb, title = 't', labels = ['a', 'b', 'a'], acceptance = ['x', 'x']
+        => [{"acceptance": ["x", "x"], "body": "", "claim_epoch": 0, "created_at": "2026-11-24T06:51:47.278611862Z", "files": [], "id": "task:['uwb', 21]", "kind": "task", "labels": ["a", "b"], "priority": 2, "project": "project:uw…
+[25] ERR CREATE task:['uwb', 22] SET project = project:uwb, title = 't', labels = ['a', 1]
+        !! Couldn't coerce value for field `labels` of `task:['uwb', 22]`: Expected `string` but found `1` when coercing element at index 0 of `set<string>`
+[26] ERR CREATE task:['uwb', 24] SET project = project:uwb, title = 't', blocked = { reason: 'r', on: 'robot', since: time::now() }
+        !! Couldn't coerce value for field `blocked.on` of `task:['uwb', 24]`: Expected `'person' | 'task' | 'external'` but found `'robot'`
+[27] ERR CREATE task:['uwb', 25] SET project = project:uwb, title = 't', outcome = 'closed'
+        !! Couldn't coerce value for field `outcome` of `task:['uwb', 25]`: Expected `none | 'done' | 'wontfix' | 'duplicate' | 'superseded'` but found `'closed'`
+[28] OK  CREATE task:['uwb', 26] SET project = project:uwb, title = 't', status = 'blocked', blocked = { reason: 'r', on: 'person', since: time::now() }
+        => [{"acceptance": [], "blocked": {"on": "person", "reason": "r", "since": "2026-11-24T06:51:47.297856811Z"}, "body": "", "claim_epoch": 0, "created_at": "2026-11-24T06:51:47.297856811Z", "files": [], "id": "task:['uwb', 26…
+[29] OK  CREATE task:['uwb', 27] SET project = project:uwb, title = 't', created_at = d'2000-01-01T00:00:00Z', updated_at = d'2000-01-01T00:00:00Z'
+        => [{"acceptance": [], "body": "", "claim_epoch": 0, "created_at": "2026-11-24T06:51:47.302860469Z", "files": [], "id": "task:['uwb', 27]", "kind": "task", "labels": [], "priority": 2, "project": "project:uwb", "rev": 1, "s…
+[30] OK  SELECT rev, claim_epoch, priority, labels, body, kind, status, created_at, updated_at FROM task:['uwb', 27]
+        => [{"body": "", "claim_epoch": 0, "created_at": "2026-11-24T06:51:47.302860469Z", "kind": "task", "labels": [], "priority": 2, "rev": 1, "status": "open", "updated_at": "2026-11-24T06:51:47.302860469Z"}]
+[31] ERR UPDATE task:['uwb', 27] SET created_at = time::now()
+        !! Found changed value for field `created_at`, with record `task:['uwb', 27]`, but field is readonly
+[32] OK  UPDATE task:['uwb', 27] SET rev = 2
+        => [{"acceptance": [], "body": "", "claim_epoch": 0, "created_at": "2026-11-24T06:51:47.302860469Z", "files": [], "id": "task:['uwb', 27]", "kind": "task", "labels": [], "priority": 2, "project": "project:uwb", "rev": 2, "s…
+[33] ERR CREATE task:['uwb', 28] SET title = 't'
+        !! Couldn't coerce value for field `project` of `task:['uwb', 28]`: Expected `record<project>` but found `NONE`
+[34] ERR CREATE task:['uwb', 29] SET project = agent:['mac', 'x'], title = 't'
+        !! Couldn't coerce value for field `project` of `task:['uwb', 29]`: Expected `record<project>` but found `agent:['mac', 'x']`
+[35] OK  RELATE task:['uwb', 1]->blocks->task:['uwb', 8]
+        => [{"id": "blocks:uerlt1fbjs5bvjolpwqe", "in": "task:['uwb', 1]", "out": "task:['uwb', 8]"}]
+[36] ERR RELATE task:['uwb', 1]->blocks->task:['uwb', 8]
+        !! Database index `blocks_pair` already contains [task:['uwb', 1], task:['uwb', 8]], with record `blocks:uerlt1fbjs5bvjolpwqe`
+[37] ERR RELATE task:['uwb', 1]->blocks->task:['uwb', 999]
+        !! The record 'task:['uwb', 999]' does not exist
+[38] ERR RELATE project:uwb->blocks->task:['uwb', 8]
+        !! Couldn't coerce value for field `in` of `blocks:0xzn3kzdjwwzy6vhw17j`: Expected `record<task>` but found `project:uwb`
+[39] OK  RELATE task:['uwb', 4]->blocks->task:['uwb', 4]
+        => [{"id": "blocks:mvhdlh0ipa3xw4mdkyhx", "in": "task:['uwb', 4]", "out": "task:['uwb', 4]"}]
+[40] OK  RELATE task:['uwb', 8]->parent_of->task:['uwb', 1]
+        => [{"id": "parent_of:juy3c4o415oq4ottb081", "in": "task:['uwb', 8]", "out": "task:['uwb', 1]"}]
+[41] ERR RELATE task:['uwb', 6]->parent_of->task:['uwb', 1]
+        !! Database index `one_parent` already contains task:['uwb', 1], with record `parent_of:juy3c4o415oq4ottb081`
+[42] OK  RELATE task:['uwb', 6]->relates_to->task:['uwb', 1]
+        => [{"id": "relates_to:xa6y1j1ardch7l7fx5fj", "in": "task:['uwb', 6]", "out": "task:['uwb', 1]"}]
+[43] ERR RELATE task:['uwb', 6]->relates_to->task:['uwb', 1]
+        !! Database index `relates_to_pair` already contains [task:['uwb', 6], task:['uwb', 1]], with record `relates_to:xa6y1j1ardch7l7fx5fj`
+[44] OK  RELATE task:['uwb', 1]->duplicates->task:['uwb', 8]
+        => [{"id": "duplicates:uszvj1ay2pqks6y88q50", "in": "task:['uwb', 1]", "out": "task:['uwb', 8]"}]
+[45] ERR RELATE task:['uwb', 1]->duplicates->task:['uwb', 999]
+        !! The record 'task:['uwb', 999]' does not exist
+[46] OK  CREATE event SET actor = 'mac:alancruz-ad', machine = 'mac', verb = 'claim', before = NONE, after = { id: "task:['uwb', 1]", status: 'in_progress', claim: { agent: 'mac:alancruz-ad', epoch: 1 } }
+        => [{"actor": "mac:alancruz-ad", "after": {"claim": {"agent": "mac:alancruz-ad", "epoch": 1}, "id": "task:['uwb', 1]", "status": "in_progress"}, "id": "event:b0hycvxiz0fjoz513aoh", "machine": "mac", "verb": "claim"}]
+[47] ERR CREATE event SET verb = 'create'
+        !! Couldn't coerce value for field `actor` of `event:i8r1mvqh39452iuz28kj`: Expected `string` but found `NONE`
+[48] ERR CREATE event SET actor = 'mac:alancruz-ad', machine = 'mac', verb = 'x', before = 5
+        !! Couldn't coerce value for field ``before`` of `event:gbxa5sxipt1vxoh4qi1k`: Expected `none | object` but found `5`
+[49] OK  CREATE note SET task = task:['uwb', 1], kind = 'progress', body = 'first progress note'
+        => [{"body": "first progress note", "id": "note:dbker7blzo8ovjph1j1z", "kind": "progress", "task": "task:['uwb', 1]"}]
+[50] ERR CREATE note SET task = task:['uwb', 1], kind = 'gossip', body = 'x'
+        !! Couldn't coerce value for field `kind` of `note:k5ym3we1r2oenbjfsr8u`: Expected `'progress' | 'finding' | 'question' | 'report'` but found `'gossip'`
+[51] OK  SELECT id, kind FROM note WHERE body @1@ 'progress'
+        => [{"id": "note:dbker7blzo8ovjph1j1z", "kind": "progress"}]
+[52] OK  DEFINE TABLE objtest SCHEMAFULL
+        => null
+[53] OK  DEFINE FIELD plain ON objtest TYPE option<object>
+        => null
+[54] OK  DEFINE FIELD flex ON objtest TYPE option<object> FLEXIBLE
+        => null
+[55] ERR CREATE objtest:1 SET plain = { a: 1 }
+        !! Found field 'plain.a', but no such field exists for table 'objtest'
+[56] OK  CREATE objtest:2 SET flex = { a: 1, b: { deep: [1, 2] } }
+        => [{"flex": {"a": 1, "b": {"deep": [1, 2]}}, "id": "objtest:2"}]
+[57] OK  SELECT id FROM task WHERE title @1@ 'first' OR body @2@ 'first'
+        => [{"id": "task:['uwb', 1]"}]
+[58] OK  EXPLAIN SELECT id FROM task WHERE project = project:uwb AND status = 'open' ORDER BY priority
+        => "SelectProject [ctx: Db] [projections: id]\n    IndexScan [ctx: Db] [table: task, index: task_status, access: [project:uwb, 'open'], direction: Forward]\n"
+
+== 8. BEGIN READ ONLY
+# readonly.surql: 1 request(s)
+
+## request 1: readonly: BEGIN READ ONLY refuses every write; a plain transaction is the control
+[00] OK  USE NS muster
+        => {"database": null, "namespace": "muster"}
+[01] OK  USE DB main
+        => {"database": "main", "namespace": "muster"}
+[02] OK  UPSERT task:['uwb', 1] SET project = project:uwb, title = 'first task'
+        => [{"acceptance": [], "body": "", "claim_epoch": 0, "created_at": "2026-11-24T06:51:47.178584187Z", "files": [], "id": "task:['uwb', 1]", "kind": "task", "labels": [], "priority": 2, "project": "project:uwb", "rev": 1, "st…
+[03] OK  BEGIN READ ONLY
+        => {"age": "0ns", "position": null, "stale": false}
+[04] OK  SELECT count() AS n FROM task GROUP ALL
+        => [{"n": 10}]
+[05] OK  COMMIT
+        => null
+[06] OK  BEGIN READ ONLY
+        => {"age": "0ns", "position": null, "stale": false}
+[07] ERR CREATE task:['uwb', 40] SET project = project:uwb, title = 'ro write'
+        !! Invalid statement: Cannot run CREATE on a read only transaction
+[08] ERR COMMIT
+        !! Cannot COMMIT: the transaction was aborted due to a prior error
+[09] OK  SELECT * FROM task:['uwb', 40]
+        => []
+[10] OK  BEGIN READ ONLY
+        => {"age": "0ns", "position": null, "stale": false}
+[11] ERR UPDATE task:['uwb', 1] SET title = 'changed under read only'
+        !! Invalid statement: Cannot run UPDATE on a read only transaction
+[12] ERR COMMIT
+        !! Cannot COMMIT: the transaction was aborted due to a prior error
+[13] OK  BEGIN READ ONLY
+        => {"age": "0ns", "position": null, "stale": false}
+[14] ERR DELETE task:['uwb', 1]
+        !! Invalid statement: Cannot run DELETE on a read only transaction
+[15] ERR COMMIT
+        !! Cannot COMMIT: the transaction was aborted due to a prior error
+[16] OK  SELECT id, title FROM task:['uwb', 1]
+        => [{"id": "task:['uwb', 1]", "title": "first task"}]
+[17] OK  BEGIN READ ONLY
+        => {"age": "0ns", "position": null, "stale": false}
+[18] ERR RELATE task:['uwb', 1]->relates_to->task:['uwb', 1]
+        !! Invalid statement: Cannot run RELATE on a read only transaction
+[19] ERR COMMIT
+        !! Cannot COMMIT: the transaction was aborted due to a prior error
+[20] OK  BEGIN
+        => null
+[21] OK  CREATE task:['uwb', 41] SET project = project:uwb, title = 'rw write'
+        => [{"acceptance": [], "body": "", "claim_epoch": 0, "created_at": "2026-11-24T06:51:47.716069370Z", "files": [], "id": "task:['uwb', 41]", "kind": "task", "labels": [], "priority": 2, "project": "project:uwb", "rev": 1, "s…
+[22] OK  COMMIT
+        => null
+[23] OK  SELECT id, title FROM task:['uwb', 41]
+        => [{"id": "task:['uwb', 41]", "title": "rw write"}]
+
+== 9. migrations: scratch database migr, from schema.surql
+# migr-setup.surql: 1 request(s)
+
+## request 1: P0.6 F1 (task)
+[00] OK  USE NS muster
+        => {"database": null, "namespace": "muster"}
+[01] OK  DEFINE DATABASE IF NOT EXISTS migr
+        => null
+[02] OK  USE DB migr
+        => {"database": "migr", "namespace": "muster"}
+[03] OK  DEFINE TABLE IF NOT EXISTS task SCHEMAFULL CHANGEFEED 30d
+        => null
+[04] OK  DEFINE FIELD IF NOT EXISTS project ON task TYPE record<project>
+        => null
+[05] OK  DEFINE FIELD IF NOT EXISTS title ON task TYPE string ASSERT string::len($value) >= 1 AND string::len($value) <= 200
+        => null
+[06] OK  DEFINE FIELD IF NOT EXISTS body ON task TYPE string DEFAULT ''
+        => null
+[07] OK  DEFINE FIELD IF NOT EXISTS kind ON task TYPE 'task' | 'bug' | 'epic' | 'chore' | 'question' DEFAULT 'task'
+        => null
+[08] OK  DEFINE FIELD IF NOT EXISTS priority ON task TYPE u8 ASSERT $value <= 4 DEFAULT 2
+        => null
+[09] OK  DEFINE FIELD IF NOT EXISTS status ON task TYPE 'open' | 'in_progress' | 'blocked' | 'closed' DEFAULT 'open'
+        => null
+[10] OK  DEFINE FIELD IF NOT EXISTS labels ON task TYPE set<string> DEFAULT []
+        => null
+[11] OK  DEFINE FIELD IF NOT EXISTS acceptance ON task TYPE array<string> DEFAULT []
+        => null
+[12] OK  DEFINE FIELD IF NOT EXISTS files ON task TYPE array<string> DEFAULT []
+        => null
+[13] OK  DEFINE FIELD IF NOT EXISTS claim ON task TYPE option<object>
+        => null
+[14] OK  DEFINE FIELD IF NOT EXISTS claim.agent ON task TYPE string
+        => null
+[15] OK  DEFINE FIELD IF NOT EXISTS claim.token ON task TYPE string ASSERT string::len($value) = 64
+        => null
+[16] OK  DEFINE FIELD IF NOT EXISTS claim.epoch ON task TYPE u32
+        => null
+[17] OK  DEFINE FIELD IF NOT EXISTS claim.claimed_at ON task TYPE datetime
+        => null
+[18] OK  DEFINE FIELD IF NOT EXISTS claim.lease_until ON task TYPE datetime
+        => null
+[19] OK  DEFINE FIELD IF NOT EXISTS last_claim ON task TYPE option<object>
+        => null
+[20] OK  DEFINE FIELD IF NOT EXISTS last_claim.agent ON task TYPE string
+        => null
+[21] OK  DEFINE FIELD IF NOT EXISTS last_claim.token ON task TYPE string ASSERT string::len($value) = 64
+        => null
+[22] OK  DEFINE FIELD IF NOT EXISTS last_claim.epoch ON task TYPE u32
+        => null
+[23] OK  DEFINE FIELD IF NOT EXISTS last_claim.ended ON task TYPE 'expired' | 'released'
+        => null
+[24] OK  DEFINE FIELD IF NOT EXISTS claim_epoch ON task TYPE u32 DEFAULT 0
+        => null
+[25] OK  DEFINE FIELD IF NOT EXISTS blocked ON task TYPE option<object>
+        => null
+[26] OK  DEFINE FIELD IF NOT EXISTS blocked.reason ON task TYPE string
+        => null
+[27] OK  DEFINE FIELD IF NOT EXISTS blocked.on ON task TYPE 'person' | 'task' | 'external'
+        => null
+[28] OK  DEFINE FIELD IF NOT EXISTS blocked.since ON task TYPE datetime
+        => null
+[29] OK  DEFINE FIELD IF NOT EXISTS defer_until ON task TYPE option<datetime>
+        => null
+[30] OK  DEFINE FIELD IF NOT EXISTS outcome ON task TYPE option<'done' | 'wontfix' | 'duplicate' | 'superseded'>
+        => null
+[31] OK  DEFINE FIELD IF NOT EXISTS report ON task TYPE option<string>
+        => null
+[32] OK  DEFINE FIELD IF NOT EXISTS rev ON task TYPE u32 DEFAULT 1
+        => null
+[33] OK  DEFINE FIELD IF NOT EXISTS created_at ON task TYPE datetime VALUE time::now() READONLY
+        => null
+[34] OK  DEFINE FIELD IF NOT EXISTS updated_at ON task TYPE datetime VALUE time::now()
+        => null
+[35] OK  DEFINE INDEX IF NOT EXISTS task_status ON task FIELDS project, status, priority
+        => null
+[36] OK  DEFINE TABLE IF NOT EXISTS blocks TYPE RELATION FROM task TO task ENFORCED SCHEMAFULL
+        => null
+[37] OK  DEFINE INDEX IF NOT EXISTS blocks_pair ON blocks FIELDS in, out UNIQUE
+        => null
+[38] OK  DEFINE TABLE IF NOT EXISTS parent_of TYPE RELATION FROM task TO task ENFORCED SCHEMAFULL
+        => null
+[39] OK  DEFINE INDEX IF NOT EXISTS parent_pair ON parent_of FIELDS in, out UNIQUE
+        => null
+[40] OK  DEFINE INDEX IF NOT EXISTS one_parent ON parent_of FIELDS out UNIQUE
+        => null
+[41] OK  DEFINE TABLE OVERWRITE relates_to TYPE RELATION FROM task TO task ENFORCED SCHEMAFULL
+        => null
+[42] OK  DEFINE INDEX IF NOT EXISTS relates_to_pair ON relates_to FIELDS in, out UNIQUE
+        => null
+[43] OK  DEFINE TABLE OVERWRITE duplicates TYPE RELATION FROM task TO task ENFORCED SCHEMAFULL
+        => null
+[44] OK  DEFINE INDEX IF NOT EXISTS duplicates_pair ON duplicates FIELDS in, out UNIQUE
+        => null
+[45] OK  DEFINE TABLE IF NOT EXISTS event SCHEMAFULL CHANGEFEED 30d
+        => null
+[46] OK  DEFINE FIELD IF NOT EXISTS actor ON event TYPE string
+        => null
+[47] OK  DEFINE FIELD IF NOT EXISTS machine ON event TYPE string
+        => null
+[48] OK  DEFINE FIELD IF NOT EXISTS verb ON event TYPE string
+        => null
+[49] OK  DEFINE FIELD IF NOT EXISTS before ON event TYPE option<object> FLEXIBLE
+        => null
+[50] OK  DEFINE FIELD IF NOT EXISTS after ON event TYPE option<object> FLEXIBLE
+        => null
+[51] OK  DEFINE TABLE OVERWRITE note SCHEMAFULL
+        => null
+[52] OK  DEFINE FIELD IF NOT EXISTS task ON note TYPE record<task>
+        => null
+[53] OK  DEFINE FIELD IF NOT EXISTS kind ON note TYPE 'progress' | 'finding' | 'question' | 'report'
+        => null
+[54] OK  DEFINE FIELD IF NOT EXISTS body ON note TYPE string
+        => null
+[55] OK  DEFINE ANALYZER IF NOT EXISTS words TOKENIZERS blank, class FILTERS lowercase, snowball(english)
+        => null
+[56] OK  DEFINE INDEX IF NOT EXISTS task_title ON task FIELDS title FULLTEXT ANALYZER words BM25
+        => null
+[57] OK  DEFINE INDEX IF NOT EXISTS task_body ON task FIELDS body FULLTEXT ANALYZER words BM25
+        => null
+[58] OK  DEFINE INDEX IF NOT EXISTS note_text ON note FIELDS body FULLTEXT ANALYZER words BM25
+        => null
+# migrations.surql: 27 request(s)
+
+## request 1: migrations: named ALTER FIELD ... MIGRATE EXISTING ROWS, run in the scratch database migr, which
+[00] OK  USE NS muster
+        => {"database": null, "namespace": "muster"}
+[01] OK  USE DB migr
+        => {"database": "migr", "namespace": "muster"}
+[02] OK  CREATE task:['uwb', 1] SET project = project:uwb, title = 'a', priority = 0, rev = 1
+        => [{"acceptance": [], "body": "", "claim_epoch": 0, "created_at": "2026-11-24T06:51:48.827678037Z", "files": [], "id": "task:['uwb', 1]", "kind": "task", "labels": [], "priority": 0, "project": "project:uwb", "rev": 1, "status": "open", "title": "a", "updated_at": "2026-11-24T06:51:48.827678037Z"}]
+[03] OK  CREATE task:['uwb', 2] SET project = project:uwb, title = 'b', priority = 1, rev = 2
+        => [{"acceptance": [], "body": "", "claim_epoch": 0, "created_at": "2026-11-24T06:51:48.839478613Z", "files": [], "id": "task:['uwb', 2]", "kind": "task", "labels": [], "priority": 1, "project": "project:uwb", "rev": 2, "status": "open", "title": "b", "updated_at": "2026-11-24T06:51:48.839478613Z"}]
+[04] OK  CREATE task:['uwb', 3] SET project = project:uwb, title = 'c', priority = 2, rev = 3
+        => [{"acceptance": [], "body": "", "claim_epoch": 0, "created_at": "2026-11-24T06:51:48.844784062Z", "files": [], "id": "task:['uwb', 3]", "kind": "task", "labels": [], "priority": 2, "project": "project:uwb", "rev": 3, "status": "open", "title": "c", "updated_at": "2026-11-24T06:51:48.844784062Z"}]
+[05] OK  CREATE task:['uwb', 4] SET project = project:uwb, title = 'd', priority = 3, rev = 4
+        => [{"acceptance": [], "body": "", "claim_epoch": 0, "created_at": "2026-11-24T06:51:48.848427960Z", "files": [], "id": "task:['uwb', 4]", "kind": "task", "labels": [], "priority": 3, "project": "project:uwb", "rev": 4, "status": "open", "title": "d", "updated_at": "2026-11-24T06:51:48.848427960Z"}]
+[06] OK  CREATE task:['uwb', 5] SET project = project:uwb, title = 'e', priority = 4, rev = 5
+        => [{"acceptance": [], "body": "", "claim_epoch": 0, "created_at": "2026-11-24T06:51:48.862020855Z", "files": [], "id": "task:['uwb', 5]", "kind": "task", "labels": [], "priority": 4, "project": "project:uwb", "rev": 5, "status": "open", "title": "e", "updated_at": "2026-11-24T06:51:48.862020855Z"}]
+[07] OK  UPDATE task:['uwb', 1] SET report = ' shipped '
+        => [{"acceptance": [], "body": "", "claim_epoch": 0, "created_at": "2026-11-24T06:51:48.827678037Z", "files": [], "id": "task:['uwb', 1]", "kind": "task", "labels": [], "priority": 0, "project": "project:uwb", "report": "  shipped  ", "rev": 1, "status": "open", "title": "a", "updated_at": "2026-11-24T06:51:48.869967207Z"}]
+[08] OK  UPDATE task:['uwb', 2] SET report = 'plain'
+        => [{"acceptance": [], "body": "", "claim_epoch": 0, "created_at": "2026-11-24T06:51:48.839478613Z", "files": [], "id": "task:['uwb', 2]", "kind": "task", "labels": [], "priority": 1, "project": "project:uwb", "report": "plain", "rev": 2, "status": "open", "title": "b", "updated_at": "2026-11-24T06:51:48.878026761Z"}]
+
+## request 2: A1: report is option<string>; string::trim can fail on NONE, so FALLBACK is required
+[00] OK  USE NS muster
+        => {"database": null, "namespace": "muster"}
+[01] OK  USE DB migr
+        => {"database": "migr", "namespace": "muster"}
+[02] ERR ALTER FIELD report ON task TYPE option<string> MIGRATE EXISTING ROWS AS report_trim USING string::trim($value)
+        !! Cannot migrate field `report` of table `task`: FALLBACK may be left out only when the transform cannot fail and its result always passes the field's definition
+[03] OK  INFO FOR TABLE task
+        => {"migrations": {"generation": 32, "guaranteed": [], "migrations": []}, "indexes": ["task_body", "task_status", "task_title"], "field report": "DEFINE FIELD report ON task TYPE none | string PERMISSIONS FULL"}
+
+## request 3: A1 with FALLBACK NONE
+[00] OK  USE NS muster
+        => {"database": null, "namespace": "muster"}
+[01] OK  USE DB migr
+        => {"database": "migr", "namespace": "muster"}
+[02] OK  ALTER FIELD report ON task TYPE option<string> MIGRATE EXISTING ROWS AS report_trim USING string::trim($value) FALLBACK NONE
+        => null
+[03] OK  SELECT id, report FROM task WHERE report != NONE ORDER BY id
+        => [{"id": "task:['uwb', 1]", "report": "shipped"}, {"id": "task:['uwb', 2]", "report": "plain"}]
+[04] OK  INFO FOR TABLE task
+        => {"migrations": {"generation": 33, "guaranteed": [], "migrations": [{"field": "report", "generation": 33, "name": "report_trim"}], "progress": {"fallbacks": 0, "lap": 2, "rewritten": 0, "scanned": 0}, "verification": [{"failures": 0, "field": "report", "finished": false}]}, "indexes": ["task_body", "task_status", "task_title"], "field report": "DEFINE FIELD report ON task TYPE none | string PERMISSIONS FULL"}
+
+## request 4: A1, three seconds later: has the background work finished?
+[00] OK  USE NS muster
+        => {"database": null, "namespace": "muster"}
+[01] OK  USE DB migr
+        => {"database": "migr", "namespace": "muster"}
+[02] OK  INFO FOR TABLE task
+        => {"migrations": {"generation": 33, "guaranteed": ["report"], "migrations": [{"field": "report", "generation": 33, "name": "report_trim"}]}, "indexes": ["task_body", "task_status", "task_title"], "field report": "DEFINE FIELD report ON task TYPE none | string PERMISSIONS FULL"}
+
+## request 5: A2: the same name and transform, run again. Task 3 is written with spaces first: a run that
+[00] OK  USE NS muster
+        => {"database": null, "namespace": "muster"}
+[01] OK  USE DB migr
+        => {"database": "migr", "namespace": "muster"}
+[02] OK  UPDATE task:['uwb', 3] SET report = ' written after the migration '
+        => [{"acceptance": [], "body": "", "claim_epoch": 0, "created_at": "2026-11-24T06:51:48.844784062Z", "files": [], "id": "task:['uwb', 3]", "kind": "task", "labels": [], "priority": 2, "project": "project:uwb", "report": "  written after the migration  ", "rev": 3, "status": "open", "title": "c", "updated_at": "2026-11-24T06:51:52.243321855Z"}]
+[03] OK  ALTER FIELD report ON task TYPE option<string> MIGRATE EXISTING ROWS AS report_trim USING string::trim($value) FALLBACK NONE
+        => null
+[04] OK  SELECT id, report FROM task WHERE report != NONE ORDER BY id
+        => [{"id": "task:['uwb', 1]", "report": "shipped"}, {"id": "task:['uwb', 2]", "report": "plain"}, {"id": "task:['uwb', 3]", "report": "  written after the migration  "}]
+
+## request 6: A3: the same name with a different transform
+[00] OK  USE NS muster
+        => {"database": null, "namespace": "muster"}
+[01] OK  USE DB migr
+        => {"database": "migr", "namespace": "muster"}
+[02] ERR ALTER FIELD report ON task TYPE option<string> MIGRATE EXISTING ROWS AS report_trim USING string::uppercase($value) FALLBACK NONE
+        !! Cannot migrate field `report` of table `task`: the table has already run a different migration named `report_trim`
+
+## request 7: C1: a required field added to a table that has rows (compatibility level 4)
+[00] OK  USE NS muster
+        => {"database": null, "namespace": "muster"}
+[01] OK  USE DB migr
+        => {"database": "migr", "namespace": "muster"}
+[02] ERR DEFINE FIELD owner ON task TYPE string
+        !! Cannot change field `owner` of table `task`: the table is SCHEMAFULL in a database at compatibility level 4 and has rows, and the field's TYPE does not accept NONE: add MIGRATE EXISTING ROWS to say what existing rows hold
+
+## request 8: C2: the same field as option<string>
+[00] OK  USE NS muster
+        => {"database": null, "namespace": "muster"}
+[01] OK  USE DB migr
+        => {"database": "migr", "namespace": "muster"}
+[02] OK  DEFINE FIELD owner ON task TYPE option<string>
+        => null
+
+## request 9: B1: priority is read by the index task_status and by its own ASSERT ($value <= 4)
+[00] OK  USE NS muster
+        => {"database": null, "namespace": "muster"}
+[01] OK  USE DB migr
+        => {"database": "migr", "namespace": "muster"}
+[02] ERR ALTER FIELD priority ON task TYPE int MIGRATE EXISTING ROWS AS priority_int USING $value
+        !! Cannot change field `priority` of table `task`: its ASSERT reads `$value`: restate or drop it with the new TYPE
+
+## request 10: B1a: the ASSERT restated with the new TYPE; the index task_status still reads priority
+[00] OK  USE NS muster
+        => {"database": null, "namespace": "muster"}
+[01] OK  USE DB migr
+        => {"database": "migr", "namespace": "muster"}
+[02] ERR ALTER FIELD priority ON task TYPE int ASSERT $value <= 4 MIGRATE EXISTING ROWS AS priority_int USING $value
+        !! Cannot migrate field `priority` of table `task`: the index `task_status` reads it: remove the index, migrate, then define it again
+
+## request 11: B2 step 1 (documented): remove the index, in its own request
+[00] OK  USE NS muster
+        => {"database": null, "namespace": "muster"}
+[01] OK  USE DB migr
+        => {"database": "migr", "namespace": "muster"}
+[02] OK  REMOVE INDEX task_status ON task
+        => null
+
+## request 12: B2 step 2, refused: the migration and the index define in one transaction
+[00] OK  USE NS muster
+        => {"database": null, "namespace": "muster"}
+[01] OK  USE DB migr
+        => {"database": "migr", "namespace": "muster"}
+[02] OK  BEGIN
+        => null
+[03] ERR ALTER FIELD priority ON task TYPE int ASSERT $value <= 4 MIGRATE EXISTING ROWS AS priority_int_txn USING $value FALLBACK 2
+        !! The query was not executed due to a failed transaction
+[04] ERR DEFINE INDEX task_status ON task FIELDS project, status, priority
+        !! Cannot define an index on table `task` in the transaction that runs migration `priority_int_txn`: the index is built from the rows as committed, before the migration. Commit the migration first
+[05] ERR COMMIT
+        !! Cannot COMMIT: the transaction was aborted due to a prior error
+
+## request 13: B3 step 2 without FALLBACK: refused, although the transform is $value
+[00] OK  USE NS muster
+        => {"database": null, "namespace": "muster"}
+[01] OK  USE DB migr
+        => {"database": "migr", "namespace": "muster"}
+[02] ERR ALTER FIELD priority ON task TYPE int ASSERT $value <= 4 MIGRATE EXISTING ROWS AS priority_int USING $value
+        !! Cannot migrate field `priority` of table `task`: FALLBACK may be left out only when the transform cannot fail and its result always passes the field's definition
+
+## request 14: B3 step 2 (documented): migrate, with the index removed
+[00] OK  USE NS muster
+        => {"database": null, "namespace": "muster"}
+[01] OK  USE DB migr
+        => {"database": "migr", "namespace": "muster"}
+[02] OK  ALTER FIELD priority ON task TYPE int ASSERT $value <= 4 MIGRATE EXISTING ROWS AS priority_int USING $value FALLBACK 2
+        => null
+[03] OK  SELECT id, priority FROM task ORDER BY id
+        => [{"id": "task:['uwb', 1]", "priority": 0}, {"id": "task:['uwb', 2]", "priority": 1}, {"id": "task:['uwb', 3]", "priority": 2}, {"id": "task:['uwb', 4]", "priority": 3}, {"id": "task:['uwb', 5]", "priority": 4}]
+[04] OK  INFO FOR TABLE task
+        => {"migrations": {"generation": 36, "guaranteed": [], "migrations": [{"field": "report", "generation": 33, "name": "report_trim"}, {"field": "priority", "generation": 35, "name": "priority_int"}], "progress": {"fallbacks": 0, "lap": 2, "rewritten": 0, "scanned": 0}, "verification": [{"failures": 0, "field": "priority", "finished": false}]}, "indexes": ["task_body", "task_title"], "field priority": "DEFINE FIELD priority ON task TYPE int DEFAULT 2 ASSERT $value <= 4 PERMISSIONS FULL"}
+
+## request 15: B3 step 3 (documented), in a later request: define the index again
+[00] OK  USE NS muster
+        => {"database": null, "namespace": "muster"}
+[01] OK  USE DB migr
+        => {"database": "migr", "namespace": "muster"}
+[02] OK  DEFINE INDEX task_status ON task FIELDS project, status, priority
+        => null
+[03] OK  EXPLAIN SELECT id FROM task WHERE project = project:uwb AND status = 'open' ORDER BY priority
+        => "SelectProject [ctx: Db] [projections: id]\n    IndexScan [ctx: Db] [table: task, index: task_status, access: [project:uwb, 'open'], direction: Forward]\n"
+
+## request 16: B4: the index defined again, then the applied migration run again with the same name
+[00] OK  USE NS muster
+        => {"database": null, "namespace": "muster"}
+[01] OK  USE DB migr
+        => {"database": "migr", "namespace": "muster"}
+[02] ERR ALTER FIELD priority ON task TYPE int ASSERT $value <= 4 MIGRATE EXISTING ROWS AS priority_int USING $value FALLBACK 2
+        !! Cannot migrate field `priority` of table `task`: the index `task_status` reads it: remove the index, migrate, then define it again
+
+## request 17: B5: the whole remove, migrate, define sequence run a second time, with the same name
+[00] OK  USE NS muster
+        => {"database": null, "namespace": "muster"}
+[01] OK  USE DB migr
+        => {"database": "migr", "namespace": "muster"}
+[02] OK  REMOVE INDEX task_status ON task
+        => null
+[03] OK  ALTER FIELD priority ON task TYPE int ASSERT $value <= 4 MIGRATE EXISTING ROWS AS priority_int USING $value FALLBACK 2
+        => null
+
+## request 18: B5 step 3
+[00] OK  USE NS muster
+        => {"database": null, "namespace": "muster"}
+[01] OK  USE DB migr
+        => {"database": "migr", "namespace": "muster"}
+[02] OK  DEFINE INDEX task_status ON task FIELDS project, status, priority
+        => null
+
+## request 19: bulk seed: 20,000 rows with padded text
+[00] OK  USE NS muster
+        => {"database": null, "namespace": "muster"}
+[01] OK  USE DB migr
+        => {"database": "migr", "namespace": "muster"}
+[02] OK  DEFINE TABLE bulk SCHEMAFULL
+        => null
+[03] OK  DEFINE FIELD note ON bulk TYPE option<string>
+        => null
+[04] OK  FOR $i IN 0..20000 { CREATE bulk SET note = ' x '; }
+        => null
+
+## request 20: bulk: the migration, then the rows checked in the next request
+[00] OK  USE NS muster
+        => {"database": null, "namespace": "muster"}
+[01] OK  USE DB migr
+        => {"database": "migr", "namespace": "muster"}
+[02] OK  ALTER FIELD note ON bulk TYPE option<string> MIGRATE EXISTING ROWS AS note_trim USING string::trim($value) FALLBACK NONE
+        => null
+
+## request 21: bulk: the state straight after the migration returned
+[00] OK  USE NS muster
+        => {"database": null, "namespace": "muster"}
+[01] OK  USE DB migr
+        => {"database": "migr", "namespace": "muster"}
+[02] OK  SELECT count() AS untrimmed FROM bulk WHERE note = ' x ' GROUP ALL
+        => [{"untrimmed": 0}]
+[03] OK  INFO FOR TABLE bulk
+        => {"migrations": {"generation": 3, "guaranteed": [], "migrations": [{"field": "note", "generation": 3, "name": "note_trim"}], "progress": {"fallbacks": 0, "lap": 2, "rewritten": 7424, "scanned": 7424}, "verification": [{"failures": 0, "field": "note", "finished": false}]}, "indexes": [], "field note": "DEFINE FIELD note ON bulk TYPE none | string PERMISSIONS FULL"}
+
+## request 22: bulk: the same state, two seconds later
+[00] OK  USE NS muster
+        => {"database": null, "namespace": "muster"}
+[01] OK  USE DB migr
+        => {"database": "migr", "namespace": "muster"}
+[02] OK  SELECT count() AS untrimmed FROM bulk WHERE note = ' x ' GROUP ALL
+        => [{"untrimmed": 0}]
+[03] OK  INFO FOR TABLE bulk
+        => {"migrations": {"generation": 3, "guaranteed": ["note"], "migrations": [{"field": "note", "generation": 3, "name": "note_trim"}]}, "indexes": [], "field note": "DEFINE FIELD note ON bulk TYPE none | string PERMISSIONS FULL"}
+
+## request 23: bulk: the same state, ten seconds later
+[00] OK  USE NS muster
+        => {"database": null, "namespace": "muster"}
+[01] OK  USE DB migr
+        => {"database": "migr", "namespace": "muster"}
+[02] OK  SELECT count() AS untrimmed FROM bulk WHERE note = ' x ' GROUP ALL
+        => [{"untrimmed": 0}]
+[03] OK  SELECT count() AS trimmed FROM bulk WHERE note = 'x' GROUP ALL
+        => [{"trimmed": 20000}]
+[04] OK  INFO FOR TABLE bulk
+        => {"migrations": {"generation": 3, "guaranteed": ["note"], "migrations": [{"field": "note", "generation": 3, "name": "note_trim"}]}, "indexes": [], "field note": "DEFINE FIELD note ON bulk TYPE none | string PERMISSIONS FULL"}
+
+## request 24: D: a full-text index whose analyzer does not exist: the index is committed, and the statement is an error
+[00] OK  USE NS muster
+        => {"database": null, "namespace": "muster"}
+[01] OK  USE DB migr
+        => {"database": "migr", "namespace": "muster"}
+[02] ERR DEFINE INDEX bulk_note_text ON bulk FIELDS note FULLTEXT ANALYZER nowhere BM25
+        !! The analyzer 'nowhere' does not exist
+
+## request 25: D, next request: the index exists now, and the message says to look at it rather than run it again
+[00] OK  USE NS muster
+        => {"database": null, "namespace": "muster"}
+[01] OK  USE DB migr
+        => {"database": "migr", "namespace": "muster"}
+[02] ERR DEFINE INDEX bulk_note_text ON bulk FIELDS note FULLTEXT ANALYZER nowhere BM25
+        !! The analyzer 'nowhere' does not exist
+[03] ERR INFO FOR INDEX bulk_note_text ON bulk
+        !! The index 'bulk_note_text' does not exist
+
+## request 26: D2: the same on an empty table: the outcome differs from a table with rows, so check it
+[00] OK  USE NS muster
+        => {"database": null, "namespace": "muster"}
+[01] OK  USE DB migr
+        => {"database": "migr", "namespace": "muster"}
+[02] OK  DEFINE TABLE empty_t SCHEMAFULL
+        => null
+[03] OK  DEFINE FIELD body ON empty_t TYPE string
+        => null
+[04] ERR DEFINE INDEX empty_t_text ON empty_t FIELDS body FULLTEXT ANALYZER nowhere BM25
+        !! The index was committed and is ready, but the wait for its pending updates to be folded in stopped: The analyzer 'nowhere' does not exist. Background compaction folds them: follow it with `INFO FOR INDEX` rather than running the statement again
+
+## request 27: D2, next request
+[00] OK  USE NS muster
+        => {"database": null, "namespace": "muster"}
+[01] OK  USE DB migr
+        => {"database": "migr", "namespace": "muster"}
+[02] OK  INFO FOR INDEX empty_t_text ON empty_t
+        => {"building": {"active": false, "armed_shards": 0, "compacting": false, "initial": 0, "pending": 0, "queued": true, "status": "ready", "updated": 0}}
+
+== 10. the surreal CLI: import schema.surql into the running database
+2026-11-24T06:52:07.496184Z ERROR surrealdb_server::cli::import: Surreal import failed, import might only be partially completed or have failed entirely.
+2026-11-24T06:52:07.496310Z ERROR surrealdb_server::cli: HTTP error: 
+{
+  "code": 400,
+  "description": "There is a problem with your request. Refer to the documentation for further information.",
+  "details": "Request problems detected",
+  "information": "Invalid statement: Import requires `OPTION IMPORT;` as the first statement. This disables events, live queries, field processing, and result output for optimal import performance. To execute queries with full side effects, use the /sql endpoint instead."
+}
+import of the file as written: refused, as expected
+2026-11-24T06:52:07.778013Z  INFO surrealdb_server::cli::import: Import executed with no errors
+import with OPTION IMPORT first: exit 0
+2026-11-24T06:52:07.998964Z  INFO surrealdb_server::cli::import: Import executed with no errors
+import of priority 5 under OPTION IMPORT: exit 0
+# after-import.surql: 1 request(s)
+
+## request 1: after-import: the record the import wrote
+[00] OK  USE NS muster
+        => {"database": null, "namespace": "muster"}
+[01] OK  USE DB main
+        => {"database": "main", "namespace": "muster"}
+[02] OK  SELECT id, priority FROM task:['uwb', 900]
+        => [{"id": "task:['uwb', 900]", "priority": 5}]
