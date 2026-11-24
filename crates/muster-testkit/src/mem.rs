@@ -41,7 +41,9 @@
 //! - A close with a report also keeps it as a `report` note, in the same commit, so it
 //!   outlives a reopen (docs/lifecycle.md); `release`'s note has the kind its request
 //!   names, and `reopen`'s reason is a `progress` note.
-//! - No event, and no stored response, carries a claim token.
+//! - No event carries a claim token, and no stored response does but a claim's: the
+//!   claimer's answer holds its token, so a repeat of the claim gets it back
+//!   (docs/data-model.md).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};

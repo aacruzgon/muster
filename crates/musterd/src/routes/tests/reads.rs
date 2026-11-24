@@ -1,0 +1,194 @@
+//! Each read: its parameters, its answer and its errors.
+
+use axum::http::StatusCode;
+use muster_core::ExitCode;
+use serde_json::{Value, json};
+
+use super::App;
+
+fn ids(list: &Value) -> Vec<&str> {
+    list["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["id"].as_str().unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn ready_lists_by_priority_with_label_and_limit_and_names_a_missing_project() {
+    let app = App::new();
+    app.project().await;
+    for (title, priority, labels) in [
+        ("low", 3, json!(["rf"])),
+        ("high", 0, json!(["rf", "mac"])),
+        ("mid", 2, json!([])),
+    ] {
+        app.post(
+            "/tasks",
+            &json!({"project": "uwb", "title": title, "priority": priority, "labels": labels}),
+        )
+        .await
+        .expect(StatusCode::CREATED);
+    }
+    let all = app.get("/ready").await;
+    all.expect(StatusCode::OK);
+    assert_eq!(ids(&all.json()), ["uwb-2", "uwb-3", "uwb-1"]);
+    let limited = app.get("/ready?limit=2&project=uwb").await.json();
+    assert_eq!(ids(&limited), ["uwb-2", "uwb-3"]);
+    let labelled = app.get("/ready?label=rf&label=mac").await.json();
+    assert_eq!(ids(&labelled), ["uwb-2"]);
+    let missing = app.get("/ready?project=nope").await;
+    missing.expect_problem(ExitCode::NotFound);
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn list_filters_by_status_label_and_holder() {
+    let app = App::new();
+    app.project().await;
+    let (a, b, _c) = (
+        app.task("a").await,
+        app.task("b").await,
+        app.task("c").await,
+    );
+    app.patch(&format!("/tasks/{b}"), &json!({"add_labels": ["x"]}))
+        .await;
+    app.claim("mac:holder", &a).await;
+    let open = app.get("/tasks?status=open").await.json();
+    assert_eq!(ids(&open), ["uwb-2", "uwb-3"]);
+    let both = app
+        .get("/tasks?status=open&status=in_progress")
+        .await
+        .json();
+    assert_eq!(ids(&both), ["uwb-1", "uwb-2", "uwb-3"]);
+    assert_eq!(ids(&app.get("/tasks?label=x").await.json()), ["uwb-2"]);
+    assert_eq!(
+        ids(&app.get("/tasks?claimed_by=mac%3Aholder").await.json()),
+        ["uwb-1"]
+    );
+    assert_eq!(ids(&app.get("/tasks?project=uwb").await.json()).len(), 3);
+    app.get("/tasks?project=nope")
+        .await
+        .expect_problem(ExitCode::NotFound);
+}
+
+#[tokio::test]
+async fn search_finds_a_task_once_and_says_where() {
+    let app = App::new();
+    app.project().await;
+    let task = app.task("Calibrate the antenna").await;
+    app.post(
+        &format!("/tasks/{task}/notes"),
+        &json!({"kind": "finding", "body": "the antenna drifts"}),
+    )
+    .await
+    .expect(StatusCode::CREATED);
+    app.task("Unrelated").await;
+    let found = app.get("/search?q=antenna").await;
+    found.expect(StatusCode::OK);
+    let hits = found.json()["hits"].clone();
+    assert_eq!(hits.as_array().unwrap().len(), 1, "{hits}");
+    assert_eq!(hits[0]["task"]["id"], task.to_string());
+    assert_eq!(hits[0]["matched"], json!(["title", "notes"]));
+    assert_eq!(
+        app.get("/search?q=antenna&project=uwb&limit=1")
+            .await
+            .json()["hits"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(app.get("/search?q=zebra").await.json()["hits"], json!([]));
+}
+
+#[tokio::test]
+async fn search_refuses_blank_text_and_a_missing_project() {
+    let app = App::new();
+    app.project().await;
+    for path in [
+        "/search?q=",
+        "/search?q=%20%20",
+        "/search",
+        "/search?q=a&limit=0",
+    ] {
+        app.get(path).await.expect_problem(ExitCode::BadInput);
+    }
+    app.get("/search?q=a&project=nope")
+        .await
+        .expect_problem(ExitCode::NotFound);
+}
+
+#[tokio::test]
+async fn show_gives_the_task_and_its_links_and_notes_and_events_only_when_asked() {
+    let app = App::new();
+    app.project().await;
+    let (a, b) = (app.task("a").await, app.task("b").await);
+    app.post(
+        &format!("/tasks/{a}/links"),
+        &json!({"kind": "blocks", "to": b.to_string()}),
+    )
+    .await;
+    app.post(
+        &format!("/tasks/{a}/notes"),
+        &json!({"kind": "progress", "body": "x"}),
+    )
+    .await;
+    let plain = app.get(&format!("/tasks/{a}")).await;
+    plain.expect(StatusCode::OK);
+    let plain = plain.json();
+    assert_eq!(plain["task"]["id"], a.to_string());
+    assert_eq!(plain["links"].as_array().unwrap().len(), 1);
+    assert!(plain.get("notes").is_none() && plain.get("events").is_none());
+    // From the other end, the edge shows too.
+    assert_eq!(
+        app.get(&format!("/tasks/{b}")).await.json()["links"][0]["from"],
+        a.to_string()
+    );
+    let full = app
+        .get(&format!("/tasks/{a}?notes=true&events=true"))
+        .await
+        .json();
+    assert_eq!(full["notes"].as_array().unwrap().len(), 1);
+    let verbs: Vec<_> = full["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["verb"].as_str().unwrap())
+        .collect();
+    assert_eq!(verbs, ["created", "linked", "note_added"]);
+
+    let missing = app.get("/tasks/uwb-99").await;
+    let problem = missing.expect_problem(ExitCode::NotFound);
+    assert_eq!(problem.task(), Some(&"uwb-99".parse().unwrap()));
+    app.get("/tasks/not-an-id")
+        .await
+        .expect_problem(ExitCode::BadInput);
+    app.get(&format!("/tasks/{a}?notes=maybe"))
+        .await
+        .expect_problem(ExitCode::BadInput);
+}
+
+#[tokio::test]
+async fn status_reports_the_versions_and_the_servers_own_clock() {
+    let app = App::new();
+    let status = app.get("/status").await;
+    status.expect(StatusCode::OK);
+    let status = status.json();
+    assert_eq!(status["api_version"], 1);
+    assert_eq!(status["min_cli_version"], crate::MIN_CLI_VERSION);
+    assert_eq!(status["server_version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(status["now"], app.clock.now().to_string());
+    assert!(status["schema_version"].is_number());
+    assert!(status["surrealdb_version"].is_string());
+    // What it read is what the version headers carry from now on.
+    let next = app.get("/projects").await;
+    assert_eq!(
+        next.headers["muster-schema-version"],
+        status["schema_version"].to_string().as_str()
+    );
+    app.get("/status?x=1")
+        .await
+        .expect_problem(ExitCode::BadInput);
+}
