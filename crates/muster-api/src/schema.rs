@@ -139,7 +139,9 @@ pub(crate) fn search_fields() -> ArrayBuilder {
         .items(one_of(&SEARCH_FIELDS, "Where a search hit matched"))
         .unique_items(true)
         .min_items(Some(1))
-        .description(Some("Where it matched, in rank order: title, body, notes"))
+        .description(Some(
+            "The fields in which any word of the query was found: title, body, notes",
+        ))
 }
 pub(crate) fn event_verb() -> Object {
     one_of(&EVENT_VERBS, "What happened")
