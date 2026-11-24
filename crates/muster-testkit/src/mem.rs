@@ -33,6 +33,9 @@
 //!   event.
 //! - Events `musterd` makes itself (the reaper's expiry, `expire-all`) have the actor
 //!   `reaper` or `admin` and the machine `musterd` ([`MemStore::event_machine`]).
+//! - A close with a report also keeps it as a `report` note, in the same commit, so it
+//!   outlives a reopen (docs/lifecycle.md); `release`'s note and `reopen`'s reason are
+//!   `progress` notes.
 //! - No event, and no stored response, carries a claim token.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -1368,10 +1371,16 @@ impl Store for MemStore {
                 &request.task,
                 &HolderOp::Close {
                     outcome: request.outcome,
-                    report: request.report,
+                    report: request.report.clone(),
                 },
                 &request.credential,
-            )
+            )?;
+            // The report is kept as a `report` note too, so it outlives a reopen, which
+            // clears it from the task (docs/lifecycle.md, "Reopening").
+            if let Some(report) = request.report {
+                add_note(tx, &request.task, NoteKind::Report, report)?;
+            }
+            Ok(tx.task(&request.task)?.clone())
         })
     }
 

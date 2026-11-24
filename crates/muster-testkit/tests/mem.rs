@@ -1313,8 +1313,10 @@ async fn close_by_the_holder_records_outcome_and_report_and_bumps_dependants() {
     assert_eq!(fx.get("pj-2").await.rev.get(), dependant.get() + 1);
     assert_eq!(fx.get("pj-3").await.rev, other);
     let e = fx.store.events(&id("pj-1")).await.unwrap();
-    let last = e.last().unwrap();
-    assert_eq!(last.verb, EventVerb::Closed);
+    // The close's commit ends with the report kept as a note.
+    let verbs: Vec<_> = e[e.len() - 2..].iter().map(|e| e.verb).collect();
+    assert_eq!(verbs, [EventVerb::Closed, EventVerb::NoteAdded]);
+    let last = &e[e.len() - 2];
     assert_eq!(last.after.as_ref().unwrap()["outcome"], "done");
     assert_eq!(last.after.as_ref().unwrap()["report"], "merged");
     // The dependant is ready now that its blocker is closed.
@@ -1369,7 +1371,7 @@ async fn closing_as_done_needs_a_claim_or_force_and_a_stale_token_is_lease_lost(
         muster_core::ClaimEnd::Released
     );
     let e = fx.store.events(&id("pj-1")).await.unwrap();
-    let closed = e.last().unwrap();
+    let closed = e.iter().rfind(|e| e.verb == EventVerb::Closed).unwrap();
     assert_eq!(closed.actor, Actor::Agent(agent("mac:o")));
     assert_eq!(
         closed.before.as_ref().unwrap()["claim"]["agent"],
@@ -1439,6 +1441,60 @@ async fn a_holder_whose_lease_the_reaper_ended_can_still_close_the_task() {
         closed.last_claim().unwrap().ended,
         muster_core::ClaimEnd::Released
     );
+}
+
+#[tokio::test]
+async fn a_closing_report_is_also_kept_as_a_report_note_that_outlives_a_reopen() {
+    // docs/lifecycle.md: reopening clears `outcome` and `report`, and "both stay in the
+    // `closed` event and as a `report` note". The note is the close's, in its commit
+    // (docs/data-model.md numbers a reopen's own events 0 and 1, so it writes none).
+    let fx = Fx::new().await;
+    fx.tasks(&["t", "untold"]).await;
+    let g = fx.claim("mac:a", "pj-1", 60).await.unwrap();
+    fx.close("mac:a", "pj-1", token(&g), Outcome::Done, Some("merged"))
+        .await
+        .unwrap();
+    let notes = fx.store.notes(&id("pj-1")).await.unwrap();
+    assert_eq!(
+        notes
+            .iter()
+            .map(|n| (n.kind, n.body.as_str(), n.author.to_string()))
+            .collect::<Vec<_>>(),
+        [(NoteKind::Report, "merged", "mac:a".to_owned())]
+    );
+    let events = fx.store.events(&id("pj-1")).await.unwrap();
+    let tail: Vec<_> = events[events.len() - 2..]
+        .iter()
+        .map(|e| {
+            let p = e.task.as_ref().unwrap().position;
+            (e.verb, p.task_rev, p.seq)
+        })
+        .collect();
+    let rev = fx.get("pj-1").await.rev;
+    assert_eq!(
+        tail,
+        [(EventVerb::Closed, rev, 0), (EventVerb::NoteAdded, rev, 1)]
+    );
+    // The reopen clears the closure; the report is still a note, beside the reason.
+    let reopened = fx.reopen("mac:a", "pj-1").await.unwrap();
+    assert!(reopened.state().closure().is_none());
+    let notes = fx.store.notes(&id("pj-1")).await.unwrap();
+    assert_eq!(
+        notes
+            .iter()
+            .map(|n| (n.kind, n.body.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            (NoteKind::Report, "merged"),
+            (NoteKind::Progress, "it came back")
+        ]
+    );
+    // A close with no report writes no note.
+    fx.close("mac:a", "pj-2", Credential::NoToken, Outcome::Wontfix, None)
+        .await
+        .unwrap();
+    let untold = fx.store.notes(&id("pj-2")).await.unwrap();
+    assert_eq!(untold.len(), 0, "{untold:?}");
 }
 
 #[tokio::test]
@@ -1544,7 +1600,8 @@ async fn reopen_clears_the_outcome_keeps_the_reason_as_a_note_and_bumps_dependan
     let notes = fx.store.notes(&id("pj-1")).await.unwrap();
     assert_eq!(
         notes.iter().map(|n| n.body.as_str()).collect::<Vec<_>>(),
-        ["it came back"]
+        ["no", "it came back"],
+        "the closing report, kept as a note, then the reason"
     );
     // The reopen and its note are places 0 and 1 of one revision.
     let events = fx.store.events(&id("pj-1")).await.unwrap();
