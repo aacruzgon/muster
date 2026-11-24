@@ -128,8 +128,6 @@ fn not_found_task(id: &TaskId) -> StoreError {
     StoreError::NotFound(Missing::Task(id.clone()))
 }
 
-/// What the policy a request's own lease makes: the lease asked for, the rest as
-/// configured by default.
 /// The hosts known to treat the path of a repository as case-insensitive. Any other host,
 /// a self-hosted server above all, may be case-sensitive, so its paths are compared as
 /// they are.
@@ -195,6 +193,8 @@ fn same_repo(a: &RepoMatch, b: &RepoMatch) -> bool {
     }
 }
 
+/// What the policy a request's own lease makes: the lease asked for, the rest as
+/// configured by default.
 fn policy(lease: Lease) -> LeasePolicy {
     LeasePolicy {
         lease: lease.get(),
