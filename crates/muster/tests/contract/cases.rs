@@ -3,7 +3,7 @@
 use serde_json::Value;
 
 use super::golden;
-use super::rig::{MACHINE_TOKEN, Rig, Run, Stub};
+use super::rig::{MACHINE_TOKEN, RefusingPort, Rig, Run, Stub};
 use super::validate::validate;
 
 /// The golden of `muster schema`, which is not a server's answer and has no schema of its
@@ -230,9 +230,9 @@ cases! {
         r.run(&["--json", "status"])
     }
     error_unreachable: "errors/6-unreachable", "problem", 6, |r| {
-        // A port nothing listens on.
-        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        r.point_at(&format!("http://127.0.0.1:{port}"), MACHINE_TOKEN);
+        // A port nothing listens on, held until the run has ended.
+        let port = RefusingPort::hold();
+        r.point_at(&port.url(), MACHINE_TOKEN);
         r.run(&["--json", "status"])
     }
     error_version_mismatch: "errors/7-newer-api", "problem", 7, |r| {
