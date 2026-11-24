@@ -582,19 +582,23 @@ pub trait Store: Send + Sync {
     /// Tasks matching a filter, in id order (`ORDER BY id`: project, then number). An
     /// unknown project in the filter is [`Missing::Project`].
     fn tasks(&self, filter: &TaskFilter) -> impl Future<Output = StoreResult<Vec<Task>>> + Send;
-    /// Full-text search over titles, bodies and notes (`title @1@ $q OR body @2@ $q`
-    /// on `task`, `body @1@ $q` on `note`), one hit per task. Hits are ranked by where
-    /// they matched, the first of [`SearchHit::matched`] in [`SearchField`]'s order
-    /// (title, then body, then notes only); within that, by the BM25 score
-    /// (`search::score`) of that field, the best of its notes for a notes-only hit,
-    /// highest first; then by task id (`ORDER BY id`). An unknown project is
-    /// [`Missing::Project`].
+    /// Full-text search over titles, bodies and notes, one hit per task. A task is a
+    /// hit only when **every word** of `text` appears somewhere in it: in its title,
+    /// its body or one of its notes, in any combination, so a task titled "Relay
+    /// restart" whose body says "after the outage" is a hit for `relay outage`. Words
+    /// are split at whitespace, a repeated word counts once, and the order of the words
+    /// doesn't matter. Each hit says where its words matched ([`SearchHit::matched`]).
     ///
-    /// The ranking within a field, and what the `words` analyzer matches (stemming,
-    /// tokenizing), are tested only against SurrealDB (roadmap S6). Another store, such
-    /// as the testkit's in-memory one, may approximate them, so a test against it
-    /// relies only on which tasks match a plain word and on the order of fields, never
-    /// on scores or stems.
+    /// Hits are ranked by their summed BM25 score (`search::score`), highest first:
+    /// for each word, the scores of its title, its body and its best-scoring note,
+    /// added over the words; then by task id (`ORDER BY id`). `limit` applies after
+    /// the ranking. An unknown project is [`Missing::Project`].
+    ///
+    /// The ranking, and what the `words` analyzer matches (stemming, tokenizing), are
+    /// tested only against SurrealDB (roadmap S6). Another store, such as the testkit's
+    /// in-memory one, may approximate them, so a test against it relies only on which
+    /// tasks match (every word, anywhere in the task) and on where each hit matched,
+    /// never on the order of hits beyond that, on scores or on stems.
     fn search(
         &self,
         project: Option<&ProjectKey>,

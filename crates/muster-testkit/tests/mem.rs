@@ -2458,92 +2458,139 @@ async fn ready_lists_what_a_claim_could_take_by_priority_then_age_up_to_the_limi
     assert_eq!(ids(query()).await, ["pj-2", "pj-3", "pj-4", "pj-1"]);
 }
 
+/// A task with a title and a body.
+fn mk(title: &str, body: &str) -> NewTask {
+    let mut t = new_task(title);
+    t.body = body.into();
+    t
+}
+
+async fn note(fx: &Fx, task: &str, body: &str) {
+    let _ = fresh(
+        fx.store
+            .add_note(
+                &fx.ctx("mac:a"),
+                &id(task),
+                NoteKind::Finding,
+                body.into(),
+                &rsp,
+            )
+            .await
+            .unwrap(),
+    );
+}
+
+/// The hits for `text` as `(task, where it matched)`.
+async fn found(fx: &Fx, text: &str) -> Vec<(String, Vec<SearchField>)> {
+    let text = SearchText::new(text).unwrap();
+    fx.store
+        .search(None, &text, many())
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|h| (h.task.to_string(), h.matched.into_iter().collect()))
+        .collect()
+}
+
 #[tokio::test]
-async fn search_ranks_title_then_body_then_notes_then_score_then_id() {
+async fn search_finds_a_task_whose_words_are_split_between_its_fields() {
     use SearchField::{Body, Notes, Title};
     let fx = Fx::new().await;
-    let mk = |title: &'static str, body: &'static str| {
-        let mut t = new_task(title);
-        t.body = body.into();
-        t
-    };
-    fx.create("mac:a", mk("relay packets", "")).await.unwrap(); // 1: title only
-    fx.create("mac:a", mk("unrelated", "the relay is slow"))
+    // The review's case (Q4): "relay" in the title, "outage" in the body.
+    fx.create("mac:a", mk("Relay restart", "after the outage"))
         .await
-        .unwrap(); // 2: body only
-    fx.create("mac:a", mk("quiet", "nothing")).await.unwrap(); // 3: notes only
-    fx.create("mac:a", mk("relay", "relay relay relay"))
+        .unwrap(); // 1
+    fx.create("mac:a", mk("Relay restart", "after the upgrade"))
         .await
-        .unwrap(); // 4: title and body
-    fx.create(
-        "mac:a",
-        mk("unrelated too", "relay relay and more words here"),
-    )
-    .await
-    .unwrap(); // 5
-    fx.create("mac:a", mk("nothing", "nothing")).await.unwrap(); // 6
-    let _ = fresh(
-        fx.store
-            .add_note(
-                &fx.ctx("mac:a"),
-                &id("pj-3"),
-                NoteKind::Finding,
-                "found the relay".into(),
-                &rsp,
-            )
-            .await
-            .unwrap(),
+        .unwrap(); // 2: one word only
+    fx.create("mac:a", mk("Relay restart", "")).await.unwrap(); // 3: one word, and a note
+    note(&fx, "pj-3", "there was an outage").await;
+    fx.create("mac:a", mk("Disk", "the relay was slow"))
+        .await
+        .unwrap(); // 4: words in the body and in two notes
+    note(&fx, "pj-4", "an outage").await;
+    note(&fx, "pj-4", "unrelated").await;
+    fx.create("mac:a", mk("Relay outage", "")).await.unwrap(); // 5: both in the title
+    fx.create("mac:a", mk("Quiet", "nothing")).await.unwrap(); // 6
+    note(&fx, "pj-6", "the relay").await; // only one word, in a note
+    note(&fx, "pj-6", "the outage").await; // the other, in another note
+
+    let got = found(&fx, "relay outage").await;
+    let mut ids: Vec<_> = got.iter().map(|(t, _)| t.as_str()).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, ["pj-1", "pj-3", "pj-4", "pj-5", "pj-6"]);
+    let matched = |task: &str| got.iter().find(|(t, _)| t == task).unwrap().1.clone();
+    assert_eq!(matched("pj-1"), [Title, Body]);
+    assert_eq!(matched("pj-3"), [Title, Notes]);
+    assert_eq!(matched("pj-4"), [Body, Notes]);
+    assert_eq!(matched("pj-5"), [Title]);
+    assert_eq!(matched("pj-6"), [Notes]);
+
+    // The order of the words, their case, a plural and a repeated word change nothing.
+    for same in [
+        "outage relay",
+        "RELAY   Outage",
+        "relays outages",
+        "relay outage relay",
+    ] {
+        let mut again: Vec<_> = found(&fx, same).await.into_iter().map(|h| h.0).collect();
+        again.sort_unstable();
+        assert_eq!(again, ids, "{same}");
+    }
+    // A word nowhere in the task is no hit, whatever else it has.
+    assert_eq!(found(&fx, "relay outage missing").await, []);
+    // One word: every task that has it, wherever.
+    assert_eq!(found(&fx, "outage").await.len(), 6 - 1);
+}
+
+#[tokio::test]
+async fn search_ranks_by_the_sum_over_words_and_fields_then_by_id() {
+    use SearchField::{Body, Title};
+    let fx = Fx::new().await;
+    fx.create("mac:a", mk("relay", "")).await.unwrap(); // 1
+    fx.create("mac:a", mk("relay", "")).await.unwrap(); // 2: ties with 1
+    fx.create("mac:a", mk("relay", "relay relay and other words here"))
+        .await
+        .unwrap(); // 3: two fields
+    fx.create("mac:a", mk("other", "relay")).await.unwrap(); // 4: one short field
+    fx.create("mac:a", mk("other", "nothing")).await.unwrap(); // 5: no hit
+    let got = found(&fx, "relay").await;
+    // A word in two fields scores in both; equal scores go by id; the limit applies
+    // after the ranking. Which of the one-field hits ranks first is an approximation.
+    assert_eq!(got[0], ("pj-3".to_owned(), vec![Title, Body]));
+    let rest: Vec<_> = got[1..].iter().map(|h| h.0.as_str()).collect();
+    assert_eq!(rest.len(), 3);
+    let (a, b) = (
+        rest.iter().position(|t| *t == "pj-1").unwrap(),
+        rest.iter().position(|t| *t == "pj-2").unwrap(),
     );
-    let _ = fresh(
-        fx.store
-            .add_note(
-                &fx.ctx("mac:a"),
-                &id("pj-3"),
-                NoteKind::Finding,
-                "relay again, relay".into(),
-                &rsp,
-            )
-            .await
-            .unwrap(),
-    );
-    let text = SearchText::new("Relays").unwrap();
-    let hits = fx.store.search(None, &text, many()).await.unwrap();
-    let got: Vec<_> = hits
-        .iter()
-        .map(|h| {
-            (
-                h.task.to_string(),
-                h.matched.iter().copied().collect::<Vec<_>>(),
-            )
-        })
-        .collect();
-    assert_eq!(
-        got,
-        [
-            ("pj-4".to_owned(), vec![Title, Body]), // title matches, one occurrence in the shorter field
-            ("pj-1".to_owned(), vec![Title]),
-            ("pj-5".to_owned(), vec![Body]), // two occurrences beat one
-            ("pj-2".to_owned(), vec![Body]),
-            ("pj-3".to_owned(), vec![Notes]),
-        ]
-    );
-    let one_hit = fx.store.search(None, &text, one()).await.unwrap();
-    assert_eq!(one_hit.len(), 1);
+    assert!(a < b, "a tie goes by id: {rest:?}");
+    let text = SearchText::new("relay").unwrap();
+    let top = fx.store.search(None, &text, one()).await.unwrap();
+    assert_eq!(top.len(), 1);
+    assert_eq!(top[0].task, id("pj-3"));
+}
+
+#[tokio::test]
+async fn search_is_limited_to_a_project_and_a_blank_query_finds_nothing() {
+    let fx = Fx::new().await;
+    fx.create("mac:a", mk("relay packets", "")).await.unwrap();
     let other = fx
         .store
         .create_project(&fx.ctx("mac:a"), key("elsewhere"), name("Elsewhere"), &rsp)
         .await
         .unwrap();
     let _ = fresh(other);
+    let text = SearchText::new("relay packets").unwrap();
+    assert_eq!(fx.store.search(None, &text, many()).await.unwrap().len(), 1);
     let none = fx
         .store
         .search(Some(&key("elsewhere")), &text, many())
         .await
         .unwrap();
-    assert_eq!(none.len(), 0);
-    // Every query word must match.
-    let both = SearchText::new("relay packets").unwrap();
-    assert_eq!(fx.store.search(None, &both, many()).await.unwrap().len(), 1);
+    assert_eq!(none, []);
+    // Text with no word in it, such as punctuation, matches nothing.
+    assert_eq!(found(&fx, "?! --").await, []);
 }
 
 #[tokio::test]
