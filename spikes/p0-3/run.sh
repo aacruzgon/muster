@@ -155,8 +155,13 @@ EOF
 say "A. Source server, with the capability flags docs/security.md gives"
 start_server "$SCRATCH/src" --deny-net --deny-scripting --deny-arbitrary-query=guest,record
 
-say "A1. Namespace and database, written as docs/data-model.md writes them"
-rc=0; printf '%s\n' 'DEFINE NAMESPACE muster;' 'USE NS muster;' 'DEFINE DATABASE main;' 'USE DB main;' \
+say "A1. Namespace and database, written as docs/data-model.md writes them: one line, so one request"
+rc=0; printf '%s\n' 'DEFINE NAMESPACE muster; USE NS muster; DEFINE DATABASE main; USE DB main;' \
+  | sql root - - || rc=$?
+note "exit=$rc"
+
+say "A1b. The same four statements sent one per request, as surreal sql sends lines (a second namespace)"
+rc=0; printf '%s\n' 'DEFINE NAMESPACE muster_split;' 'USE NS muster_split;' 'DEFINE DATABASE main;' 'USE DB main;' \
   | sql root - - || rc=$?
 note "exit=$rc"
 
@@ -294,12 +299,15 @@ note "exit=$rc; IAM errors in output: $(grep -c 'IAM error' "$SCRATCH/viewer-sql
 stop_server
 
 # --- 5. the sketch's setup line, and ws:// on a plain server (no capability flags) ---------------
-say "5. data-model.md's setup line, and two variants of it, on a plain server"
+say "5. data-model.md's setup line: as one request, one statement per request, and two variants, on a plain server"
 start_server "$SCRATCH/plain"
-note "as written: USE NS creates the default database main, so DEFINE DATABASE main is refused"
-printf '%s\n' 'DEFINE NAMESPACE sketch_a;' 'USE NS sketch_a;' 'DEFINE DATABASE main;' | sql root - - >/dev/null 2>&1
-note "exit=$?"
-note "variant 1: USE NS, then DEFINE DATABASE IF NOT EXISTS main:"
+note "as written, one request (the whole line):"
+rc=0; printf '%s\n' 'DEFINE NAMESPACE sketch_a; USE NS sketch_a; DEFINE DATABASE main; USE DB main;' | sql root - - >/dev/null 2>&1 || rc=$?
+note "exit=$rc"
+note "one statement per request: the session's default database main is created by the request after USE NS, so DEFINE DATABASE main is refused"
+rc=0; printf '%s\n' 'DEFINE NAMESPACE sketch_a2;' 'USE NS sketch_a2;' 'DEFINE DATABASE main;' | sql root - - >/dev/null 2>&1 || rc=$?
+note "exit=$rc"
+note "variant 1: one statement per request, DEFINE DATABASE IF NOT EXISTS main:"
 rc=0; printf '%s\n' 'DEFINE NAMESPACE sketch_b;' 'USE NS sketch_b;' 'DEFINE DATABASE IF NOT EXISTS main;' \
   | sql root - - || rc=$?
 note "exit=$rc"
