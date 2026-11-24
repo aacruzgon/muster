@@ -230,59 +230,6 @@ async fn graph_shows_blocks_and_parent_edges_within_the_depth_and_no_others() {
 }
 
 #[tokio::test]
-async fn events_come_in_commit_order_a_page_at_a_time() {
-    let app = App::new();
-    app.project().await;
-    for title in ["a", "b", "c", "d", "e"] {
-        app.task(title).await;
-    }
-    let everything = app.get("/events").await;
-    everything.expect(StatusCode::OK);
-    let everything = everything.json();
-    let all = everything["events"].as_array().unwrap().clone();
-    assert!(all.len() >= 5, "{everything}");
-    assert!(everything.get("next").is_none(), "{everything}");
-
-    let mut collected = Vec::new();
-    let mut path = "/events?limit=2".to_owned();
-    let mut pages = 0;
-    loop {
-        let page = app.get(&path).await.json();
-        let events = page["events"].as_array().unwrap();
-        assert!(
-            events.len() <= 2,
-            "a page holds at most limit events: {page}"
-        );
-        collected.extend(events.iter().cloned());
-        pages += 1;
-        match page.get("next") {
-            Some(next) => path = format!("/events?limit=2&after={}", next.as_str().unwrap()),
-            None => break,
-        }
-        assert!(pages < 50, "paging never ended");
-    }
-    assert_eq!(
-        collected, all,
-        "the pages add up to the whole feed, none twice"
-    );
-    assert!(pages >= 3, "{pages}");
-}
-
-#[tokio::test]
-async fn events_refuse_a_bad_cursor_and_a_limit_over_the_maximum() {
-    let app = App::new();
-    for path in [
-        "/events?after=zzz",
-        "/events?limit=0",
-        "/events?limit=1001",
-        "/events?after=1&after=2",
-    ] {
-        app.get(path).await.expect_problem(ExitCode::BadInput);
-    }
-    app.get("/events?limit=1000").await.expect(StatusCode::OK);
-}
-
-#[tokio::test]
 async fn status_reports_the_versions_and_the_servers_own_clock() {
     let app = App::new();
     let status = app.get("/status").await;

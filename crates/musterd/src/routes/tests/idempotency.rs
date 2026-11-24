@@ -19,16 +19,26 @@ fn create(app_key: &str, title: &str) -> Req {
     .key(app_key)
 }
 
+/// How many commits the whole change feed holds.
+async fn feed_len(app: &App) -> usize {
+    use muster_store::Store as _;
+    app.store
+        .changes_since(
+            muster_core::Versionstamp::ZERO,
+            core::num::NonZeroU32::new(1000).unwrap(),
+        )
+        .await
+        .unwrap()
+        .len()
+}
+
 #[tokio::test]
 async fn a_repeat_of_a_write_gets_the_first_answer_back_unchanged_and_writes_nothing() {
     let app = App::new();
     app.project().await;
     let first = app.send(create("\"same\"", "Once")).await;
     first.expect(StatusCode::CREATED);
-    let events_before = app.get("/events").await.json()["events"]
-        .as_array()
-        .unwrap()
-        .len();
+    let events_before = feed_len(&app).await;
     let again = app.send(create("\"same\"", "Once")).await;
     assert_eq!(again.status, first.status);
     assert_eq!(again.bytes, first.bytes, "byte for byte");
@@ -43,13 +53,7 @@ async fn a_repeat_of_a_write_gets_the_first_answer_back_unchanged_and_writes_not
             .len(),
         1
     );
-    assert_eq!(
-        app.get("/events").await.json()["events"]
-            .as_array()
-            .unwrap()
-            .len(),
-        events_before
-    );
+    assert_eq!(feed_len(&app).await, events_before);
 }
 
 #[tokio::test]

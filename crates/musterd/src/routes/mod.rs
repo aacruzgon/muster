@@ -90,7 +90,7 @@ fn handler<S: Store + 'static>(op: &Operation) -> MethodRouter<AppState<S>> {
         "reopenTask" => bind(op.method, claims::reopen::<S>),
         "deferTask" => bind(op.method, claims::defer::<S>),
         "addNote" => bind(op.method, claims::add_note::<S>),
-        "listEvents" => bind(op.method, meta::events::<S>),
+        "listEvents" => bind(op.method, later::events),
         "listProjects" => bind(op.method, projects::list::<S>),
         "addProject" => bind(op.method, projects::add::<S>),
         "mapRepo" => bind(op.method, projects::map_repo::<S>),

@@ -444,8 +444,16 @@ async fn an_agent_is_recorded_on_its_first_request_with_what_it_reports() {
 }
 
 #[tokio::test]
-async fn export_and_import_say_they_are_not_built_rather_than_pretend() {
+async fn export_import_and_events_say_they_are_not_built_rather_than_pretend() {
     let app = App::new();
+    // R4 serves the event feed from the notifier's read (ADR 0004).
+    let events = app.get("/events?limit=5").await;
+    events.expect_problem(ExitCode::Unreachable);
+    assert!(
+        events.problem().detail().contains("R4"),
+        "{}",
+        events.text()
+    );
     let export = app.get("/export").await;
     export.expect_problem(ExitCode::Unreachable);
     assert_eq!(export.status, StatusCode::SERVICE_UNAVAILABLE);
