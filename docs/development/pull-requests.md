@@ -1,6 +1,6 @@
 # Pull requests and CI
 
-Every change reaches `main` through a pull request: code, docs, the orchestrator's own fixes and dependency bumps alike. Parallel `rex-agent` workers each open their own pull request, an auditor that didn't write the change reviews it, and the orchestrator merges. GitHub enforces the parts it can; the `rex-agent` guard hook enforces the rest on the workers.
+Every change reaches `main` through a pull request: code, docs, the orchestrator's own fixes and dependency bumps alike. Parallel `rex-agent` workers each open their own pull request, an auditor that didn't write the change reviews it, and the orchestrator merges. GitHub enforces the parts it can; the `rex-agent` guard hook enforces the rest on Claude workers ([below](#what-the-guard-hook-enforces)).
 
 ## What protects `main`
 
@@ -97,6 +97,6 @@ gh api repos/aacruzgon/muster/commits/<head sha>/statuses \
 
 ## What the guard hook enforces
 
-GitHub can't tell the workers from the orchestrator, since they share an account, so `rex-agent`'s guard hook does. In a repository with a `.rex-agent-pr-only` file at its root, a worker's `gh pr merge`, a `git push` naming `main`, and a merge through `gh api` are refused, with a message pointing here. The ruleset refuses the push to `main` anyway; the hook stops the merge, which the ruleset would allow.
+GitHub can't tell the workers from the orchestrator, since they share an account, so `rex-agent`'s guard hook does, for Claude workers: `rex-agent` gives its hooks only to the Claude workers it spawns. A Codex worker has no hooks, so only its brief keeps it from merging; the ruleset still refuses its push to `main`. In a repository with a `.rex-agent-pr-only` file at its root, a Claude worker's `gh pr merge`, a `git push` naming `main`, and a merge through `gh api` are refused, with a message pointing here. The ruleset refuses the push to `main` anyway; the hook stops the merge, which the ruleset would allow.
 
 The hook matches the text of the command, in the repository the worker's shell is in, so it guards against mistakes, not against a worker set on merging. A merge it misses, such as `gh pr --repo <repo> merge`, a GraphQL `mergePullRequest`, or a command run from outside the repository, still goes through. It also refuses commands whose text mentions a push to `main` or `gh pr merge`, such as a commit message or a heredoc, so workers write messages and reports to a file with their editor tool and pass `-F` or `--body-file`.
