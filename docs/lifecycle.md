@@ -1,16 +1,23 @@
 # Task lifecycle
 
-A task has four statuses, and only `in_progress` holds a claim. Readiness isn't a status. It's computed at read time: an `open` task is **ready** when every task that blocks it is closed and it isn't deferred.
+A task has four statuses, and only `in_progress` holds a claim. Readiness isn't a status. It's computed at read time: a task is **ready** when it can be claimed now, which means
+
+- it is `open`, or `in_progress` with a lease that ran out and that the reaper hasn't released yet (a claim can take it over: [Concurrency](concurrency.md));
+- every task that blocks it is closed;
+- neither it nor its parent is deferred;
+- it isn't an epic.
 
 ```mermaid
 stateDiagram-v2
   [*] --> open: create
-  open --> in_progress: claim
+  open --> in_progress: claim, or revive an expired claim
+  in_progress --> in_progress: renew, or take over an expired lease
   in_progress --> open: release, lease expiry
-  in_progress --> closed: close
-  in_progress --> blocked: block (claim given up)
+  in_progress --> closed: close (holder, or --force)
+  in_progress --> blocked: block (holder, or --force)
   open --> blocked: block
   blocked --> open: unblock
+  open --> open: defer
   open --> closed: close as wontfix, duplicate or superseded
   blocked --> closed: close directly
   closed --> open: reopen
@@ -21,17 +28,30 @@ Work flows left to right. A claim takes a ready task to `in_progress`; closing i
 | Transition | Who may make it | Needs |
 | --- | --- | --- |
 | open → in\_progress (`claim`) | any agent | the task is ready |
+| in\_progress → in\_progress (`claim`, takeover) | any agent | the lease ran out; the old claim ends as expired |
+| in\_progress → in\_progress (`renew`) | the claim holder | the claim token; the lease is live, or ran out with the task still claimable |
+| open → in\_progress (`renew`, revive) | the last holder | its token; its claim **expired** (a released claim can't be revived), nobody claimed the task since, and the task is still claimable |
 | in\_progress → open (`release`) | the claim holder, or `rex-agent` when the worker closes or dies | the claim token |
 | in\_progress → open (expiry) | the reaper in `musterd` | the lease ran out and wasn't renewed |
 | in\_progress → closed (`close`) | the claim holder | the claim token, an outcome, a report |
+| in\_progress → closed (`close --force`) | an orchestrator or you | outcome `wontfix`, `duplicate` or `superseded` |
 | open or blocked → closed (`close`) | an orchestrator or you | outcome `wontfix`, `duplicate` or `superseded`; no claim exists |
-| in\_progress or open → blocked (`block`) | the holder, an orchestrator or you | a reason and what it waits on (`person`, `task`, `external`) |
+| in\_progress → blocked (`block`) | the claim holder | the claim token, a reason and what it waits on (`person`, `task`, `external`) |
+| in\_progress → blocked (`block --force`) | an orchestrator or you | a reason and what it waits on |
+| open → blocked (`block`) | anyone | a reason and what it waits on |
 | blocked → open (`unblock`) | an orchestrator or you | — |
 | closed → open (`reopen`) | an orchestrator or you | a note saying why |
+| open → open (`defer`) | anyone | a date, or `--clear`; only an `open` task can be deferred |
+| any → same (`edit`) | anyone | refused while another agent holds the claim, unless `--force` |
 
-- **Deferral** isn't a status either. A task with `defer_until` in the future stays `open` but isn't ready. Deferring a parent hides its subtasks from `ready` too.
-- **Waiting on another task** isn't `blocked`. That is what a `blocks` edge expresses, and readiness already accounts for it. `blocked` is for waiting on something Muster can't see: a person's answer, a review, an outside service.
-- **Epics** close when their last subtask closes, if they were created with `--auto-close`. Otherwise the orchestrator closes them.
-- **Duplicates.** Closing a task as `duplicate` requires a `duplicates` edge to the task it duplicates, so the history always points at the surviving task.
+A claim that ends by release, close, block or `--force` moves to `last_claim` as **released**; one the reaper ends, or a claim takes over, moves there as **expired**. A stale token is always "lease lost" (exit 4), never a rule error: a holder whose lease the reaper ended while it slept can still renew, close or block if nobody took the task, and a release of it succeeds without changing anything ([Concurrency](concurrency.md#leases)).
+
+"Who may make it" is a convention between agents. The server can't tell an orchestrator from a worker: it enforces only the machine token, the claim token and `--force` ([Security](security.md)).
+
+- **Deferral** isn't a status either. A task with `defer_until` in the future stays `open` but isn't ready. Deferring a parent hides its subtasks from `ready` too; only the direct parent's deferral counts, not a grandparent's. `muster defer ID --clear` removes a deferral.
+- **Waiting on another task** isn't `blocked`. That is what a `blocks` edge expresses, and readiness already accounts for it. `blocked` is for waiting on something Muster can't see: a person's answer, a review, an outside service. `--on task` means a task Muster doesn't track, such as an issue in another tracker.
+- **Epics** are never ready, so `ready`, `muster claim` with no id and `rex-agent spawn --next` never hand one out. The orchestrator or you close an epic by hand. Closing an epic automatically when its last subtask closes (`--auto-close`) is left for Phase 4 ([Roadmap](roadmap.md#phase-4-scale-and-convenience)).
+- **Duplicates.** Closing a task as `duplicate` requires a `duplicates` edge to the task it duplicates, so the history always points at the surviving task. That edge can't be unlinked while the duplicate stays closed.
 - **Closing a blocked task.** An orchestrator or you can close a blocked task directly, with outcome `wontfix`, `duplicate` or `superseded`. Its former holder can't, since a blocked task has no claim.
+- **Taking a task back.** A worker that is hung but still renewing keeps its claim. An orchestrator or you take the task back with `muster block ID --force --on person --reason ...`, then `muster unblock ID`: the claim ends as released, the event records who forced it, and the worker gets "lease lost" (exit 4) on its next call.
 - **Reopening** clears `outcome` and `report`. Both stay in the `closed` event and as a `report` note, so nothing is lost.

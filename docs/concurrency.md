@@ -1,14 +1,14 @@
 # Concurrency and consistency
 
-Every state change is one short transaction that writes the task record itself. SurrealDB's commit-time conflict check then makes claims atomic without locks. SurrealKV, 4.0's only on-disk engine, runs transactions under snapshot isolation and refuses `SERIALIZABLE` outright, so the design never relies on serializable isolation.
+Every state change is one short transaction that writes the task record itself. SurrealDB's commit-time conflict check then makes claims atomic without locks. SurrealKV, the only engine in 4.0's standard binary, runs transactions under snapshot isolation and refuses `SERIALIZABLE` outright, so the design never relies on serializable isolation.
 
 ## How a claim stays atomic
 
-1. In one transaction, `musterd` reads the task and checks that it can be claimed. The status must be `open`, or `in_progress` with an expired lease. Every blocker must be `closed`, and neither the task nor its parent may be deferred.
-2. It writes `status = 'in_progress'` and a new `claim` (agent, token, epoch, claimed at, lease until), increments `claim_epoch`, bumps `rev`, and appends a `claimed` event. When it takes over an expired lease, an `expired` event goes first.
+1. In one transaction, `musterd` reads the task and checks that it can be claimed (`muster_core::decide_claim`). The status must be `open`, or `in_progress` with an expired lease. The task must not be an epic, every blocker must be `closed`, and neither the task nor its parent may be deferred.
+2. It writes `status = 'in_progress'` and a new `claim` (agent, token, epoch, claimed at, lease until), increments `claim_epoch`, bumps `rev`, and appends a `claimed` event. When it takes over an expired lease, the old claim moves to `last_claim` as expired and an `expired` event goes first.
 3. At commit, if another transaction committed a write to the same record after this one began, SurrealDB fails this commit with a conflict.
-4. `musterd` retries under the single retry policy (Retries and timeouts, below). The retry sees the winner's claim and answers "already claimed by `mac:w-build-3`" (exit 3). `muster claim` with no id instead moves on to the next ready task, trying up to 5 before giving up (exit 5).
-5. A claim from the agent that already holds the task returns its existing token. A client whose answer was lost can then simply ask again.
+4. `musterd` retries under the single retry policy (Retries and timeouts, below). The retry sees the winner's claim and answers "already claimed by `mac:w-build-3`" (exit 3). `muster claim` with no id instead moves on to the next ready task, trying up to 5 before giving up (exit 5); when nothing is ready at all, it answers "not found: a ready task" (exit 2).
+5. A claim from the agent that already holds the task renews it, as `renew` would, and returns its existing token. That holds for its own expired lease the reaper hasn't released yet too, which would otherwise be taken over and its token killed. A client whose answer was lost can then simply ask again.
 
 Twenty agents racing for one task produce one winner and nineteen fast, correct refusals. That is requirement N1, tested in [Testing](testing.md).
 
@@ -19,30 +19,37 @@ Snapshot isolation lets two transactions each read a state the other is about to
 | Rule | Risk under snapshot isolation | How it's made safe |
 | --- | --- | --- |
 | One claim per task | None: both claimers write the task | Conflict on the task record |
-| A task isn't claimed while a blocker is open | `link a blocks b`, `reopen a` or `block a` commits while `b` is being claimed, and neither writes `b` | Linking and unlinking bump `b`'s `rev`. Reopening, blocking or deferring a task bumps `rev` on each direct dependant and child, so each conflicts with a claim of any of them. A task already in progress when a blocker reopens keeps its claim, and the orchestrator is told |
+| A task isn't claimed while a blocker is open | `link a blocks b`, `create a --blocks b`, `reopen a` or `block a` commits while `b` is being claimed, and neither writes `b` | Linking and unlinking bump `rev` on both ends, and `create` adds its edges by the same rule. Reopening, blocking or deferring a task bumps `rev` on each direct dependant and child, so each conflicts with a claim of any of them. A task already in progress when a blocker reopens keeps its claim, and the orchestrator is told |
+| A new edge meets a reopen | `link a blocks c`, `reopen a` and `claim c` all at once: the reopen reads `a`'s dependants without `c` | The link bumps both `a` and `c`, so it conflicts with the reopen (on `a`) and with the claim (on `c`) |
 | No cycles in `blocks` or `parent_of` | `a->b` and `c->d` added at once close a cycle when `b->c` and `d->a` exist, even across projects | Every link change bumps one global record, `counter:graph`, so all link changes conflict and run one at a time. Links are rare, so this costs nothing |
-| Per-project limit on tasks in progress (optional) | Two claims of different tasks both see room for one more | Each claim bumps a separate counter record, `counter:inprog_<project>`, kept apart from the project record so creates and links don't contend with claims |
-| Task numbers unique | Two creates read the same `next_seq` | Both write the project record; one retries |
+| A duplicate keeps its edge | `close a --outcome duplicate` and `unlink a duplicates b` at once | Unlinking bumps `a`, so the two conflict; once `a` is closed as a duplicate, unlinking that edge is refused |
+| Task numbers unique | Two creates read the same `next_number` | Both write the project record; one retries |
 
 ## Leases
 
-A claim is a lease of 15 minutes by default (`--lease`). The holder renews it with `muster renew`, which `rex-agent` runs from the worker's hooks on every turn, plus a timer while a turn runs long. Every claim carries a random `token`. Renewing, releasing or closing must present it, so a worker whose lease expired and was re-claimed can't close the new holder's task. That write fails with "lease lost" (exit code 4).
+A claim is a lease of 15 minutes by default (`--lease`, from 1 second to 24 hours). The holder renews it with `muster renew`, which `rex-agent` runs from the worker's hooks on every turn, plus a timer while a turn runs long. Every claim carries a random `token`. Renewing, releasing, closing and blocking a claimed task must present it (`muster_core::decide_holder_action`), so a worker whose lease expired and was re-claimed can't close the new holder's task. That write fails with "lease lost" (exit 4). A stale token always gets exit 4, never a rule error (exit 1).
 
-A reaper in `musterd` runs every 30 seconds and releases expired claims. It sets `status` back to `open`, moves the claim to `last_claim` (agent, token, epoch), writes an `expired` event, and tells the orchestrator. A claim attempt can also take over an expired lease directly (step 1), so a slow reaper never hides work.
+Without the token, an orchestrator or you can close (never as `done`) or block a task another agent holds with `--force`. The claim ends as released, the event records who forced it, and the holder gets exit 4 on its next call. This is also how a task is taken back from a worker that hangs but still renews ([Lifecycle](lifecycle.md)).
 
-An expired lease can be renewed by its old holder, with its old token, if the task hasn't been claimed since. Every claim increments the task's `claim_epoch`, so "not claimed since" can be checked exactly:
+A reaper in `musterd` runs every 30 seconds and releases expired claims, one transaction per task, so one conflict never undoes the whole pass. It sets `status` back to `open`, moves the claim to `last_claim` (agent, token, epoch, `ended: expired`), writes an `expired` event, and tells the orchestrator. A claim attempt can also take over an expired lease directly (step 1), so a slow reaper never hides work.
 
-- the token matches `claim` or `last_claim`;
+An expired lease can be renewed by its old holder, with its old token, if the task hasn't been claimed since (`muster_core::check_holder`):
+
+- the token matches `claim`, or `last_claim` with `ended: expired`; a **released** claim is dead, whether its holder, `rex-agent`, a close, a block or `--force` released it;
 - the epoch is unchanged;
-- the task can still be claimed: not closed, blocked or deferred, and every blocker closed.
+- the task can still be claimed: not closed, blocked or deferred, and every blocker closed. A holder whose blocker reopened while its lease was expired is refused, not revived, though a holder whose lease is still live keeps its claim.
 
-This matters on the Mac. A worker paused by sleep wakes after its lease ran out, and usually it simply carries on. If another agent claimed the task in between, even one that has since released it, the epoch has moved and renewing fails with "lease lost".
+Every claim that ends fills `last_claim`, so the token check decides almost every case; the epoch is a second guard. A token that matches neither `claim` nor `last_claim` is reported as "claimed since", since an older holder's token can't be told from a wrong one.
+
+A renewal from `open` revives the claim: the task goes back to `in_progress` with the same token and epoch, and a `revived` event is written, so the history and the notifier see it. Renewals that extend a live lease write no event. A holder whose lease the reaper ended can also close or block the task directly: the claim is revived and the action applied in one transaction. Its release succeeds and changes nothing.
+
+This matters on the Mac. A worker paused by sleep wakes after its lease ran out, and usually it simply carries on. If another agent claimed the task in between, even one that has since released it, the token and epoch have moved and renewing fails with "lease lost".
 
 ## Retries and timeouts
 
-- **One retry policy for every write.** `musterd` retries a commit conflict up to 3 times with jittered backoff, within 200 ms in all. A conflict that outlasts them is exit 5 (busy, safe to retry). The one exception, `claim` with no id, is described above.
-- **Idempotency is stored with the write.** Every write carries a client-chosen key. In the same transaction as the write, `musterd` stores a `request` record holding the machine, the key, a hash of the request and the response, kept for 24 hours. A repeated key with the same body returns the stored response. The same key with a different body is refused (exit 1). Because the record commits with the write, no crash can separate them.
-- **The CLI does the retrying.** A transport error or timeout is retried with the same key until the 3-second deadline (N7); only then does the CLI exit 6. When `rex-agent spawn --task` gets exit 6, it starts no worker. If the claim did commit, asking again as the same agent returns the existing token (step 5); otherwise the lease expires on its own.
+- **One retry policy for every write.** `musterd` retries a commit conflict up to 3 times with jittered backoff, within 200 ms in all. A conflict that outlasts them is exit 5 (busy, safe to retry), sent with `Retry-After: 1`. The one exception, `claim` with no id, is described above.
+- **Idempotency is stored with the write.** Every write carries a client-chosen key (the `Idempotency-Key` header). The record's id is `request:[agent, key]`, so two agents, or two machines, never share one, and it holds a hash of the request's method, path, agent and body, and the response first sent: its status, content type and body. In the write's transaction, `musterd` first reads that record. A repeated key with the same hash gets the stored response back unchanged and writes nothing; the same key with a different request is refused (exit 1, HTTP 422). Two concurrent requests with one key both write the record, so one conflicts, and its retry finds the stored response. Because the record commits with the write, no crash can separate them. Records are kept 24 hours.
+- **The CLI does the retrying.** A transport error or timeout is retried with the same key until the 3-second deadline (N7); only then does the CLI exit 6. When `rex-agent spawn --task` gets exit 6, it starts no worker. A later spawn for the task retries under the same worker name: if the claim did commit, asking again as the same agent returns the existing token (step 5); otherwise the lease expires on its own.
 - **Reads run as `BEGIN READ ONLY` transactions,** so a bug in a read path can never write.
 
 ## What clients see

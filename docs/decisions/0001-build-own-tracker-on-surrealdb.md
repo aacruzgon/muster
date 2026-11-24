@@ -27,7 +27,7 @@ We build our own tracker on SurrealDB, served from the Debian PC. That was decid
 - **One server serves both machines.** Claims are atomic because there is exactly one copy of the data.
 - **Change feeds list every committed change in commit order**, so notices need no polling and pick up where they stopped after a restart.
 - **Rust-native.** The same SDK runs embedded in tests and against the server in production.
-- **Schema changes can carry data along.** In 4.0, a named `ALTER FIELD … MIGRATE EXISTING ROWS` runs once, so a schema file can be re-applied safely.
+- **Schema changes can carry data along.** In 4.0, a named `ALTER FIELD … MIGRATE EXISTING ROWS` runs once: re-running it does nothing, and reusing its name with another transform is an error (4.0.1's language tests, checked at Gate A), so a schema file can be re-applied safely. A field an index reads can't be migrated until the index is removed ([Versioning](../versioning.md#schema-migrations)).
 
 The cost is upkeep. SurrealDB shipped 3.0 and 4.0 in the same year, and you've accepted maintaining Muster as it moves. Its license is BSL 1.1 (no offering it as a hosted database service), and 4.0 becomes Apache 2.0 on 2030-11-03. Personal use is unaffected.
 
