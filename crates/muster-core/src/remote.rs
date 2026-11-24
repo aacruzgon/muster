@@ -234,6 +234,28 @@ mod tests {
     }
 
     #[test]
+    fn a_leading_slash_run_and_a_colon_that_is_not_a_port_are_read_as_they_are() {
+        // `https://host//org/repo` names the path `org/repo`.
+        assert_eq!(
+            RepoRemote::new("https://github.com//Org/Repo"),
+            RepoRemote::new("https://github.com/org/repo")
+        );
+        assert_eq!(
+            RepoRemote::new("git@github.com:/Org/Repo.git"),
+            RepoRemote::new("https://github.com/org/repo")
+        );
+        // Only digits make a port: any other `:text` is part of the host's name.
+        assert_ne!(
+            RepoRemote::new("https://github.com:abc/org/repo"),
+            RepoRemote::new("https://github.com/org/repo")
+        );
+        assert_eq!(
+            canonical("https://github.com:abc/org/repo"),
+            "github.com:abc/org/repo"
+        );
+    }
+
+    #[test]
     fn a_remote_keeps_the_text_it_was_given_for_display_and_storage() {
         let given = "git@GitHub.com:Aacruzgon/Muster.git";
         let remote = RepoRemote::new(given);
@@ -332,7 +354,9 @@ mod tests {
             };
             let a = spell(from, host, &path);
             let b = spell(to, other, &toggled);
-            let known = CASE_INSENSITIVE_PATHS.contains(&host.to_lowercase().as_str());
+            // The oracle names the four hosts itself: it must not read the list under test.
+            let known = ["github.com", "gitlab.com", "codeberg.org", "bitbucket.org"]
+                .contains(&host.to_lowercase().as_str());
             let same_path = if known { path.to_lowercase() == toggled.to_lowercase() } else { path == toggled };
             let expected = host.to_lowercase() == other.to_lowercase() && same_path;
             let (a, b) = (RepoRemote::new(a), RepoRemote::new(b));
