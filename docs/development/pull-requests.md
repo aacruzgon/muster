@@ -4,14 +4,28 @@ Every change reaches `main` through a pull request: code, docs, the orchestrator
 
 ## What protects `main`
 
-A repository ruleset on `main`, so it holds for every account and token, the orchestrator's included:
+A repository ruleset on `main` (named `main`, with no bypass list), so it holds for every account and token, the orchestrator's included:
 
 - **No direct pushes.** Changes arrive by pull request only; no force pushes, no deletion.
-- **Required checks:** `check`, `deny` and `links` from [CI](#ci), and `audit`, a commit status the auditor sets ([below](#the-audit-status)).
+- **Signed commits.** Every commit on `main` carries a verified signature. Squash merges are made and signed by GitHub, so a branch's own commits needn't be signed to merge. They are signed anyway: git signs with each machine's SSH key (`commit.gpgsign`).
+- **Required checks:** `check`, `deny` and `links` from [CI](#ci), and `audit`, a commit status the auditor sets ([below](#the-audit-status)). The three CI checks must come from GitHub Actions, so a status posted through the API can't stand in for them.
 - **Squash merges only, linear history.** The pull request's title becomes the commit subject on `main`, so it follows [house style rule 20](rust-style.md#commits): `feat(store): ...`, `docs(lifecycle): ...`. The branch's commits, by concern, become the commit body. The branch is deleted after the merge.
 - **Branches needn't be up to date with `main` to merge.** Lanes own separate files ([roadmap](../roadmap.md#how-parallel-work-is-organised)), so most branches never conflict, and requiring a rebase before every merge would reset the `audit` status each time. CI runs again on `main` after every merge; a red `main` is fixed before anything else merges.
 
 A GitHub merge queue would test each merge against the latest `main`, but merge queues are only offered to organisation repositories.
+
+To change the ruleset, edit it under Settings > Rules > Rulesets, or with `gh api repos/aacruzgon/muster/rulesets/27960457`. If the runners are down and something must merge, switch CI to GitHub-hosted runners ([`deploy/ci-runner/`](../../deploy/ci-runner/README.md#switching-to-github-hosted-runners)) rather than turn the ruleset off.
+
+## Labels
+
+The labels are defined in `.github/labels.tsv`; `.github/sync-labels.sh --prune` makes the repository match it. Every pull request gets:
+
+- one **`type:`** label, matching its title's Conventional Commit type;
+- its **`lane:`** and **`phase:`** labels, from the roadmap task;
+- an **`audit:`** label for where its audit stands: `audit: needed` when it is opened, `audit: changes` while must-fix findings are open, `audit: passed` once the `audit` status is set;
+- **`agent: claude`** or **`agent: codex`** when a worker built it.
+
+Add `contract` to a change to a shared contract (core types, the `Store` trait, the API), which merges before the lanes rebase. Add `breaking` to anything that breaks `/v1`, the schema or the CLI's JSON. Add `decision` to work that waits on the user. Findings filed as issues carry a `finding:` label for their severity. Workers set labels with `gh pr create --label` and `gh pr edit --add-label/--remove-label`.
 
 ## CI
 
@@ -32,7 +46,7 @@ Actions are pinned to commit hashes, and Dependabot proposes updates to them and
 **Implementation worker**, on `agent/<task-id>` in its own worktree:
 
 1. Commits by concern and runs the [checks](rust-style.md#checks) locally.
-2. Pushes the branch and opens a pull request: `gh pr create --base main --title "<type>(<scope>): <summary>" --body-file <file>`, filling in the template (`.github/pull_request_template.md`). The title follows rule 20.
+2. Pushes the branch and opens a pull request: `gh pr create --base main --title "<type>(<scope>): <summary>" --body-file <file> --label "type: <type>" --label "lane: <lane>" --label "phase: <n>" --label "audit: needed" --label "agent: claude"`, filling in the template (`.github/pull_request_template.md`). The title follows rule 20; the labels follow [Labels](#labels).
 3. Reports the pull request's number to the orchestrator, and stops. It never merges, never pushes to `main`, and never pushes to another task's branch.
 4. If asked to rebase onto `main` (a conflict, or a contract change landed), it rebases, re-runs the checks and pushes with `--force-with-lease`. A rebase that resolves conflicts in code needs a new audit.
 
@@ -41,7 +55,7 @@ Actions are pinned to commit hashes, and Dependabot proposes updates to them and
 1. Audits the pull request's head: `gh pr checkout <n>` in its own worktree, `gh pr diff <n>`, the docs that specify the change, and the CI results.
 2. Pushes its fixes, each with a test that fails first, to the same branch.
 3. Posts its report as a comment on the pull request: `gh pr comment <n> --body-file <report>`.
-4. If no must-fix finding remains, sets the `audit` status on the head it audited ([below](#the-audit-status)). If any remains, it sets `failure` and the orchestrator sends the branch back to its author.
+4. If no must-fix finding remains, sets the `audit` status on the head it audited ([below](#the-audit-status)) and swaps `audit: needed` for `audit: passed`. If any remains, it sets `failure` and `audit: changes`, and the orchestrator sends the branch back to its author.
 
 **Orchestrator**, the session that spawned them:
 

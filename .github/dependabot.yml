@@ -6,6 +6,7 @@ updates:
       interval: monthly
     commit-message:
       prefix: ci
+    labels: ["dependencies", "type: ci", "audit: needed"]
   - package-ecosystem: cargo
     directory: /
     schedule:
@@ -13,6 +14,7 @@ updates:
     commit-message:
       prefix: chore
       include: scope
+    labels: ["dependencies", "type: chore", "audit: needed"]
     groups:
       cargo:
         patterns: ["*"]
