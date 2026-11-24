@@ -276,13 +276,30 @@ mod tests {
                 .unwrap()
         };
         let (a, b) = tokio::join!(racer(), racer());
-        // Both ran their write; one committed it.
-        assert_eq!(bodies.load(Ordering::SeqCst), 2);
+        // Both ran their write (the barrier proves they overlapped); one committed it.
+        //
+        // A body can run a third time, harmlessly. SurrealKV validates a commit in its commit
+        // ring before its flusher makes it visible, and the commit returns only once it is
+        // visible. So the loser's retry can begin while the winner's commit is validated but not
+        // yet visible: its lookup finds no record, its body runs again, and its commit conflicts
+        // with the winner's, exactly as the first did; the next retry finds the record and
+        // replays. Traced in S1b (1 run in about 1,000 under load): the retry's lookup ran
+        // 29 ms before the winner's commit returned, and its commit conflicted 0.4 ms before it
+        // did. A retry never misses a commit that has returned, and every attempt but one
+        // conflicts, so what must hold is the outcome below, not the count of bodies.
+        assert!(bodies.load(Ordering::SeqCst) >= 2);
         let mut outcomes = [a, b];
         outcomes.sort_by_key(|w| matches!(w, Written::Replayed(_)));
         assert_eq!(outcomes[0], Written::Fresh(1));
         assert_eq!(outcomes[1], Written::Replayed(respond(&1)));
+        // One write committed, and one request record, holding its response.
         assert_eq!(replays(&store).await, 1);
+        let mut res = raw(&store)
+            .run(Stmt::new("SELECT VALUE response.status FROM request"))
+            .await
+            .unwrap();
+        let stored: Vec<i64> = res.take(0).unwrap();
+        assert_eq!(stored, [201]);
     }
 
     /// The same race with bodies that write different records, so the only record both
@@ -321,7 +338,10 @@ mod tests {
                 racer("UPSERT counter:a SET n += 1"),
                 racer("UPSERT counter:b SET n += 1")
             );
-            assert_eq!(bodies.load(Ordering::SeqCst), 2);
+            // Both ran (the barrier proves it); a third run is possible and harmless, as in
+            // `concurrent_requests_with_one_key_write_once`: what must hold is one Fresh, one
+            // Replayed and one committed write.
+            assert!(bodies.load(Ordering::SeqCst) >= 2);
             let mut outcomes = [a, b];
             outcomes.sort_by_key(|w| matches!(w, Written::Replayed(_)));
             assert_eq!(outcomes[0], Written::Fresh(1));
