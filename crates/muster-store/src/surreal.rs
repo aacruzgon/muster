@@ -193,10 +193,16 @@ impl Default for SessionPolicy {
 /// The single retry policy for commit conflicts (docs/concurrency.md, "Retries and timeouts"):
 /// up to 3 retries, the `n`th after a jittered wait of `base << (n - 1)` to five times that,
 /// so 5–25, 10–50 and 20–100 ms, 175 ms at most, inside the 200 ms budget.
+///
+/// The one exception is a claim of the next ready task, which moves on to the next candidate
+/// on each conflict and tries up to 5 (docs/concurrency.md, "How a claim stays atomic", step
+/// 4): 4 retries, the fourth after 40–200 ms, so 375 ms of waiting at most.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RetryPolicy {
     /// Retries after the first attempt.
     pub retries: u32,
+    /// Retries after the first attempt of a claim of the next ready task.
+    pub next_ready_retries: u32,
     /// The shortest wait before the first retry.
     pub base: Duration,
 }
@@ -215,6 +221,7 @@ impl Default for RetryPolicy {
     fn default() -> Self {
         Self {
             retries: 3,
+            next_ready_retries: 4,
             base: Duration::from_millis(5),
         }
     }
@@ -960,6 +967,11 @@ impl Retries {
         }
     }
 
+    /// The policy's state over one call that retries a conflict up to `retries` times.
+    fn up_to(policy: RetryPolicy, retries: u32) -> Self {
+        Self::new(RetryPolicy { retries, ..policy })
+    }
+
     /// After a failed attempt on session `generation`: `Ok` to try again (having waited, or
     /// replaced the session), or the error the call ends with. A conflict retries up to
     /// [`RetryPolicy::retries`] times, then is [`StoreError::Busy`]; an expired token or
@@ -1257,6 +1269,38 @@ impl SurrealStore {
         &self,
         ctx: &WriteContext,
         respond: Respond<'_, T>,
+        body: F,
+    ) -> StoreResult<Written<T>>
+    where
+        F: FnMut(Tx) -> Fut,
+        Fut: Future<Output = Step<T>>,
+    {
+        let retries = self.shared.options.retry.retries;
+        self.write_once_retrying(ctx, respond, retries, body).await
+    }
+
+    /// [`Self::write_once`] for a claim of the next ready task, which retries a conflict up to
+    /// [`RetryPolicy::next_ready_retries`] times, each retry reading the candidates again.
+    pub(crate) async fn write_once_next_ready<T, F, Fut>(
+        &self,
+        ctx: &WriteContext,
+        respond: Respond<'_, T>,
+        body: F,
+    ) -> StoreResult<Written<T>>
+    where
+        F: FnMut(Tx) -> Fut,
+        Fut: Future<Output = Step<T>>,
+    {
+        let retries = self.shared.options.retry.next_ready_retries;
+        self.write_once_retrying(ctx, respond, retries, body).await
+    }
+
+    /// [`Self::write_once`], retrying a conflict up to `retries` times.
+    async fn write_once_retrying<T, F, Fut>(
+        &self,
+        ctx: &WriteContext,
+        respond: Respond<'_, T>,
+        retries: u32,
         mut body: F,
     ) -> StoreResult<Written<T>>
     where
@@ -1264,7 +1308,7 @@ impl SurrealStore {
         Fut: Future<Output = Step<T>>,
     {
         let deadline = self.deadline();
-        let mut retries = Retries::new(self.shared.options.retry);
+        let mut retries = Retries::up_to(self.shared.options.retry, retries);
         loop {
             let session = self.session(deadline).await?;
             let attempt = session
@@ -1969,11 +2013,14 @@ pub(crate) mod tests {
     fn the_default_policies_match_the_docs() {
         let retry = RetryPolicy::default();
         assert_eq!(retry.retries, 3);
-        let worst: Duration = (1..=retry.retries)
-            .map(|n| retry.base * (5 << (n - 1)))
-            .sum();
+        let worst =
+            |retries: u32| -> Duration { (1..=retries).map(|n| retry.base * (5 << (n - 1))).sum() };
         // 25 + 50 + 100 ms: inside the 200 ms budget (docs/concurrency.md).
-        assert_eq!(worst, Duration::from_millis(175));
+        assert_eq!(worst(retry.retries), Duration::from_millis(175));
+        // A claim of the next ready task tries up to 5 candidates, and waits 175 + 200 ms at
+        // most, inside the 2-second deadline.
+        assert_eq!(retry.next_ready_retries, 4);
+        assert_eq!(worst(retry.next_ready_retries), Duration::from_millis(375));
         let session = SessionPolicy::default();
         assert_eq!(session.token_lifetime, Duration::from_secs(3600));
         assert!(session.renew_after() < session.token_lifetime);
@@ -2003,7 +2050,7 @@ pub(crate) mod tests {
 
         /// Retry `n` waits between `base << (n - 1)` and five times that, whatever the jitter.
         #[test]
-        fn the_backoff_stays_in_its_window(n in 1u32..=3, seed in any::<u64>()) {
+        fn the_backoff_stays_in_its_window(n in 1u32..=4, seed in any::<u64>()) {
             fastrand::seed(seed);
             let policy = RetryPolicy::default();
             let low = policy.base * (1 << (n - 1));
@@ -2691,6 +2738,7 @@ pub(crate) mod tests {
                 retry: RetryPolicy {
                     retries: 3,
                     base: Duration::from_micros(200),
+                    ..RetryPolicy::default()
                 },
                 ..mem_options()
             };

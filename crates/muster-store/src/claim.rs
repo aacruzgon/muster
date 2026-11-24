@@ -140,25 +140,29 @@ pub(crate) async fn claim(
     respond: Respond<'_, ClaimGranted>,
 ) -> StoreResult<Written<ClaimGranted>> {
     let request = &request;
-    store
-        .write_once(ctx, respond, |tx| async move {
-            let result = async {
-                let by = Commit::agent(ctx)?;
-                match &request.target {
-                    ClaimTarget::Task(id) => {
-                        let loaded = load(&tx, id).await?;
-                        claim_one(&tx, &by, &ctx.agent, loaded, request.lease).await
-                    }
-                    ClaimTarget::NextReady(query) => {
-                        let loaded = first_ready(&tx, query, ctx.now).await?;
-                        claim_one(&tx, &by, &ctx.agent, loaded, request.lease).await
-                    }
+    let body = |tx: Tx| async move {
+        let result = async {
+            let by = Commit::agent(ctx)?;
+            match &request.target {
+                ClaimTarget::Task(id) => {
+                    let loaded = load(&tx, id).await?;
+                    claim_one(&tx, &by, &ctx.agent, loaded, request.lease).await
+                }
+                ClaimTarget::NextReady(query) => {
+                    let loaded = first_ready(&tx, query, ctx.now).await?;
+                    claim_one(&tx, &by, &ctx.agent, loaded, request.lease).await
                 }
             }
-            .await;
-            (tx, result)
-        })
-        .await
+        }
+        .await;
+        (tx, result)
+    };
+    // A claim of the next ready task moves on to the next candidate on each conflict, and
+    // tries up to 5 (docs/concurrency.md, step 4); a claim by id has the one retry policy.
+    match request.target {
+        ClaimTarget::Task(_) => store.write_once(ctx, respond, body).await,
+        ClaimTarget::NextReady(_) => store.write_once_next_ready(ctx, respond, body).await,
+    }
 }
 
 /// [`crate::Store::renew`]: decided by [`decide_renewal`] with the lease the request asks for.

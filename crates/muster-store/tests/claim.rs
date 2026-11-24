@@ -2219,3 +2219,57 @@ async fn server_defer(server: &ScratchServer, id: &TaskId) {
         .await
         .unwrap();
 }
+
+/// A claim of the next ready task tries up to 5 candidates (docs/concurrency.md, step 4): six
+/// ready tasks, and each attempt's pick is taken from it (deferred, by root) after it wrote
+/// and before it commits, so each commit conflicts. With four attempts lost the fifth claims
+/// the fifth task; with five lost, the claim gives up, busy.
+#[test]
+fn a_claim_of_the_next_ready_task_tries_up_to_five() {
+    run(|| async {
+        let Some((server, store)) = setup().await else {
+            return;
+        };
+        for lose in [4_u32, 5] {
+            let ids: Vec<TaskId> = {
+                let mut ids = Vec::new();
+                for n in 0..6 {
+                    ids.push(create(&store, &format!("candidate {n}")).await);
+                }
+                ids
+            };
+            let calls = Arc::new(AtomicU32::new(0));
+            let picked = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let (c, p, srv) = (Arc::clone(&calls), Arc::clone(&picked), &server);
+            let respond = move |g: &ClaimGranted| {
+                let n = c.fetch_add(1, Ordering::SeqCst) + 1;
+                p.lock().unwrap().push(g.task.clone());
+                if n <= lose {
+                    let handle = tokio::runtime::Handle::current();
+                    tokio::task::block_in_place(|| {
+                        handle.block_on(async { server_defer(srv, &g.task).await });
+                    });
+                }
+                granted(g)
+            };
+            let result = store
+                .claim(&at(A, t0()), next_ready(Some(uwb()), &[]), &respond)
+                .await;
+            let picked = picked.lock().unwrap().clone();
+            if lose == 4 {
+                let g = fresh(result.unwrap());
+                assert_eq!(calls.load(Ordering::SeqCst), 5);
+                assert_eq!(picked, ids[..5]);
+                assert_eq!(g.task, ids[4]);
+                let _ = store.expire_all(t0()).await.unwrap();
+            } else {
+                assert!(matches!(result, Err(StoreError::Busy)), "{result:?}");
+                assert_eq!(calls.load(Ordering::SeqCst), 5, "five candidates tried");
+                assert_eq!(picked, ids[..5]);
+            }
+            for id in &ids {
+                server_defer(&server, id).await;
+            }
+        }
+    });
+}
