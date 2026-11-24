@@ -514,8 +514,8 @@ pub enum AuthError {
     /// The daemon couldn't tell who the peer or the server's own node is.
     #[error(transparent)]
     WhoIs(WhoIsError),
-    /// The server's own node has no owner in the daemon's answer, so there is no owner
-    /// to compare peers with.
+    /// The daemon doesn't know the server's own address, or its answer for it has no
+    /// owner, so there is no owner to compare peers with.
     #[error("the server's own node has no owner")]
     NoOwner,
     /// No `Authorization: Bearer` header.
@@ -644,11 +644,17 @@ impl<W: WhoIs> Auth<W> {
     async fn owner(&self) -> Result<UserId, AuthError> {
         self.owner
             .get_or_try_init(|| async {
+                // The daemon not knowing the server's own address is the server's
+                // misconfiguration (a bind that isn't this node's), not a refusal of the
+                // caller.
                 let own = self
                     .whois
                     .whois(self.own_address)
                     .await
-                    .map_err(AuthError::WhoIs)?;
+                    .map_err(|e| match e {
+                        WhoIsError::UnknownPeer => AuthError::NoOwner,
+                        other => AuthError::WhoIs(other),
+                    })?;
                 own.user.ok_or(AuthError::NoOwner)
             })
             .await
@@ -1040,10 +1046,12 @@ mod tests {
         );
         assert_eq!(err.exit_code(), ExitCode::Unreachable);
 
-        // The server's own node can't be asked: no owner, so even an allowed peer fails.
+        // The daemon doesn't know the server's own address (a bind that isn't this node's):
+        // no owner, so even an allowed peer fails, as the server's fault, not the caller's.
         let blind = auth_with(FixedPeers::new().with(ip(53), "alans-macbook-pro", Some(OWNER)));
         let err = blind.check_peer(peer(53)).await.unwrap_err();
-        assert_eq!(err.exit_code(), ExitCode::Unauthorized, "{err:?}");
+        assert!(matches!(err, AuthError::NoOwner), "{err:?}");
+        assert_eq!(err.exit_code(), ExitCode::Unreachable, "{err:?}");
         let broken = auth_with(
             FixedPeers::new()
                 .with(ip(53), "alans-macbook-pro", Some(OWNER))
