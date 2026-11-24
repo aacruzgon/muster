@@ -396,10 +396,13 @@ fn a_history_entry_shows_who_made_it() {
         after: None,
         at: "2026-11-24T00:00:00Z".parse().unwrap(),
     };
-    let by_agent = HistoryView::from(&entry(muster_core::Actor::Agent("mac:w1".parse().unwrap())));
-    let by_reaper = HistoryView::from(&entry(muster_core::Actor::System(
+    let by_agent =
+        HistoryView::try_from(&entry(muster_core::Actor::Agent("mac:w1".parse().unwrap())))
+            .unwrap();
+    let by_reaper = HistoryView::try_from(&entry(muster_core::Actor::System(
         muster_core::SystemActor::Reaper,
-    )));
+    )))
+    .unwrap();
     assert_eq!(by_agent.actor, ActorView::Agent("mac:w1".parse().unwrap()));
     assert_eq!(
         by_reaper.actor,

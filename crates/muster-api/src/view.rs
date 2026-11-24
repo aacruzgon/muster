@@ -318,19 +318,29 @@ pub struct HistoryView {
     pub at: Timestamp,
 }
 
-impl From<&HistoryEntry> for HistoryView {
-    fn from(e: &HistoryEntry) -> Self {
-        Self {
+/// A history entry made by a kind of actor that [`ActorView`] has no form for.
+///
+/// `Actor` is `non_exhaustive`, so this crate's match on it needs an arm for a kind
+/// added later; within one build there is none. Showing such an entry as some other
+/// actor would misattribute the change, so it is refused instead: a record this API
+/// version can't show is a bug in Muster, which `musterd` answers as exit code 9.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("event {0} was made by a kind of actor this API version can't show")]
+pub struct UnknownActor(pub EventId);
+
+impl TryFrom<&HistoryEntry> for HistoryView {
+    type Error = UnknownActor;
+
+    fn try_from(e: &HistoryEntry) -> Result<Self, Self::Error> {
+        Ok(Self {
             id: e.id.clone(),
             task: e.task.as_ref().map(|t| t.id.clone()),
-            // `Actor` is non_exhaustive; a kind this version doesn't know is shown as
-            // `admin`, the system actor for what no agent did, rather than as nobody.
-            actor: ActorView::of(&e.actor).unwrap_or(ActorView::System(SystemActor::Admin)),
+            actor: ActorView::of(&e.actor).ok_or_else(|| UnknownActor(e.id.clone()))?,
             verb: e.verb,
             before: e.before.clone(),
             after: e.after.clone(),
             at: e.at,
-        }
+        })
     }
 }
 

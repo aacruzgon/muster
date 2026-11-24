@@ -22,7 +22,7 @@ pub use response::{
 };
 pub use view::{
     ActorView, BlockedView, ClaimView, HistoryView, LastClaimView, LinkView, NoteView, ProjectView,
-    RepoView, SubscriptionView, TaskShape, TaskView,
+    RepoView, SubscriptionView, TaskShape, TaskView, UnknownActor,
 };
 
 use utoipa::OpenApi;
