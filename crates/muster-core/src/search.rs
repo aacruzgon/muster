@@ -6,9 +6,21 @@ use core::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
-/// The words `muster search` looks for: never empty or only whitespace. An empty
-/// query would find nothing, which can't be told from "nothing matches", so it is bad
+/// The words `muster search` looks for: at least one letter or digit, so never empty,
+/// only whitespace or only punctuation. A query with no word in it would find nothing,
+/// which can't be told from "nothing matches", and the store's analyzer drops every
+/// character that isn't a letter or a digit, so `?!` has no word to look for. It is bad
 /// input (exit 1) before the database is asked.
+///
+/// A word of only punctuation *among* real words is not refused: it is dropped, as the
+/// analyzer drops it, so `relay ?!` searches for `relay`.
+///
+/// ```
+/// use muster_core::{SearchText, SearchTextError};
+///
+/// assert!(SearchText::new("relay ?!").is_ok());
+/// assert_eq!(SearchText::new("?!"), Err(SearchTextError::NoWord));
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct SearchText(String);
@@ -20,17 +32,24 @@ pub enum SearchTextError {
     /// The text is empty or only whitespace.
     #[error("search text is empty")]
     Blank,
+    /// The text has no letter or digit, so there is no word to look for.
+    #[error("search text has no letter or digit")]
+    NoWord,
 }
 
 impl SearchText {
     /// Validates search text.
     ///
     /// # Errors
-    /// When the text is empty or only whitespace.
+    /// When the text is empty or only whitespace ([`SearchTextError::Blank`]), or has no
+    /// letter or digit in it ([`SearchTextError::NoWord`]).
     pub fn new(s: impl Into<String>) -> Result<Self, SearchTextError> {
         let s = s.into();
         if s.trim().is_empty() {
             return Err(SearchTextError::Blank);
+        }
+        if !s.chars().any(char::is_alphanumeric) {
+            return Err(SearchTextError::NoWord);
         }
         Ok(Self(s))
     }
@@ -87,13 +106,89 @@ pub enum SearchField {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+    use proptest::test_runner::{Config as ProptestConfig, RngAlgorithm, RngSeed};
+
     use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 256,
+            rng_algorithm: RngAlgorithm::ChaCha,
+            rng_seed: RngSeed::Fixed(0x0C7),
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
+        /// Text is search text if and only if a letter or digit is in it; the text is kept
+        /// as given, and refused text says whether it was blank or only punctuation.
+        #[test]
+        fn text_is_search_text_iff_it_has_a_letter_or_digit(
+            parts in prop::collection::vec(
+                prop::sample::select(vec![
+                    " ", "\t", "?", "!", "-", "\"", ";", "(", "*", "relay", "7", "caf\u{e9}",
+                    "\u{4e2d}", "\u{2014}", "_", "\u{b2}", "a",
+                ]),
+                0..8,
+            ),
+        ) {
+            let text: String = parts.concat();
+            let has_word = text.chars().any(char::is_alphanumeric);
+            match SearchText::new(text.as_str()) {
+                Ok(t) => {
+                    prop_assert!(has_word, "{:?}", text);
+                    prop_assert_eq!(t.as_str(), text.as_str());
+                }
+                Err(e) => {
+                    prop_assert!(!has_word, "{:?}", text);
+                    let expected = if text.trim().is_empty() {
+                        SearchTextError::Blank
+                    } else {
+                        SearchTextError::NoWord
+                    };
+                    prop_assert_eq!(e, expected, "{:?}", text);
+                }
+            }
+        }
+    }
 
     #[test]
     fn blank_text_is_refused() {
         for s in ["", " ", "\t\n", "   "] {
             assert_eq!(SearchText::new(s), Err(SearchTextError::Blank), "{s:?}");
             assert_eq!(s.parse::<SearchText>(), Err(SearchTextError::Blank));
+        }
+    }
+
+    #[test]
+    fn text_with_no_letter_or_digit_is_refused() {
+        for s in [
+            "?!", "!", "...", " - ", "\"\"", "; --", "()", "\u{2014}", "*",
+        ] {
+            assert_eq!(SearchText::new(s), Err(SearchTextError::NoWord), "{s:?}");
+            assert_eq!(
+                s.parse::<SearchText>(),
+                Err(SearchTextError::NoWord),
+                "{s:?}"
+            );
+            assert!(
+                serde_json::from_value::<SearchText>(s.into()).is_err(),
+                "{s:?}"
+            );
+        }
+        // One letter or digit is enough, wherever it is, and in any script; a punctuation
+        // word among real words is kept as given (the store drops it).
+        for s in [
+            "a",
+            "7",
+            "?a?",
+            "relay ?!",
+            "?! relay",
+            "caf\u{e9}",
+            "\u{4e2d}",
+            "!!1",
+        ] {
+            assert_eq!(SearchText::new(s).unwrap().as_str(), s);
         }
     }
 
@@ -107,6 +202,7 @@ mod tests {
     #[test]
     fn serde_refuses_blank_text() {
         assert!(serde_json::from_str::<SearchText>(r#""  ""#).is_err());
+        assert!(serde_json::from_str::<SearchText>(r#""?!""#).is_err());
         let t: SearchText = serde_json::from_str(r#""relay""#).unwrap();
         assert_eq!(serde_json::to_string(&t).unwrap(), r#""relay""#);
     }
