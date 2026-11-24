@@ -215,20 +215,24 @@ pub fn check_holder(
 }
 
 /// The outcome of a renewal request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "decision")]
 #[must_use]
 pub enum RenewDecision {
-    /// The live claim is extended to `until`.
+    /// The live claim is extended to `until`. Only the lease's end changes: the task's
+    /// status and `last_claim` stay as they are.
     Extend {
         /// The new end of the lease.
         until: Timestamp,
     },
     /// An expired claim is restored, with the same token and epoch, and a `revived`
-    /// event is written.
+    /// event is written. The store writes `last_claim` as given.
     Revive {
         /// The new end of the lease.
         until: Timestamp,
+        /// The task's `last_claim` afterwards: none, since the record it held is the
+        /// live claim again.
+        last_claim: Option<LastClaim>,
     },
     /// The holder has lost the task and must stop.
     Lost(LeaseLost),
@@ -245,7 +249,10 @@ pub fn decide_renewal(
     let until = now + policy.lease;
     match check_holder(token, task, readiness, now) {
         Holding::Current => RenewDecision::Extend { until },
-        Holding::Revivable => RenewDecision::Revive { until },
+        Holding::Revivable => RenewDecision::Revive {
+            until,
+            last_claim: None,
+        },
         Holding::Lost(why) => RenewDecision::Lost(why),
     }
 }
@@ -484,11 +491,18 @@ pub fn decide_holder_action(
 }
 
 /// How a claim request is answered (docs/concurrency.md, claim steps 1 and 5).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[must_use]
 pub enum ClaimDecision {
-    /// Take the task, in this mode: a new token, the epoch incremented.
-    Take(ClaimMode),
+    /// Take the task, in this mode: a new token, the epoch incremented. The store
+    /// writes `last_claim` as given.
+    Take {
+        /// Fresh, or a takeover of an expired lease.
+        mode: ClaimMode,
+        /// The task's `last_claim` afterwards: the claim taken over, as expired, or
+        /// for a fresh claim the task's `last_claim` as it was.
+        last_claim: Option<LastClaim>,
+    },
     /// The claimant already holds the task: its claim is renewed, as by `renew`, and
     /// its existing token returned. This holds for its own expired, unreaped lease
     /// too, which a takeover would otherwise end.
@@ -497,8 +511,13 @@ pub enum ClaimDecision {
     Refuse(NotReady),
 }
 
-/// Decides a claim by `claimant` of the task the facts describe.
-pub fn decide_claim(claimant: &AgentId, facts: &ReadinessFacts<'_>) -> ClaimDecision {
+/// Decides a claim by `claimant` of the task the facts describe, whose `last_claim`
+/// is `last_claim`.
+pub fn decide_claim(
+    claimant: &AgentId,
+    facts: &ReadinessFacts<'_>,
+    last_claim: Option<&LastClaim>,
+) -> ClaimDecision {
     let readiness = assess(facts);
     if let Some(c) = facts.claim
         && c.agent == *claimant
@@ -509,8 +528,48 @@ pub fn decide_claim(claimant: &AgentId, facts: &ReadinessFacts<'_>) -> ClaimDeci
         };
     }
     match readiness {
-        Readiness::Ready(mode) => ClaimDecision::Take(mode),
+        Readiness::Ready(mode) => ClaimDecision::Take {
+            mode,
+            last_claim: match (mode, facts.claim) {
+                (ClaimMode::TakeOverExpired, Some(c)) => Some(LastClaim::of(c, ClaimEnd::Expired)),
+                _ => last_claim.cloned(),
+            },
+        },
         Readiness::NotReady(why) => ClaimDecision::Refuse(why),
+    }
+}
+
+/// What the reaper does with a task whose lease it found run out
+/// (docs/concurrency.md, "Leases").
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
+pub enum ExpiryDecision {
+    /// End the claim: the task moves to `to`, an `expired` event names `holder`, and
+    /// the store writes `last_claim` as given.
+    Expire {
+        /// The new status, `open`.
+        to: Status,
+        /// The agent whose lease ran out.
+        holder: AgentId,
+        /// The task's `last_claim` afterwards: the claim, as expired, so its holder
+        /// can revive it if nobody claims the task first.
+        last_claim: LastClaim,
+    },
+    /// Nothing to reap, since the reaper looked: nobody holds the task, or its lease
+    /// is live again (renewed).
+    Keep,
+}
+
+/// Decides whether the reaper ends `task`'s claim at `now`. A lease ends at, not
+/// after, `lease_until`.
+pub fn decide_expiry(task: &Task, now: Timestamp) -> ExpiryDecision {
+    match (task.claim(), transition(task.status(), Action::Expire)) {
+        (Some(c), Ok(to)) if c.is_expired(now) => ExpiryDecision::Expire {
+            to,
+            holder: c.agent.clone(),
+            last_claim: LastClaim::of(c, ClaimEnd::Expired),
+        },
+        _ => ExpiryDecision::Keep,
     }
 }
 
@@ -622,7 +681,8 @@ mod tests {
         assert_eq!(
             decide_renewal(&tok('a'), &reaped('a'), READY, t(NOW), &p),
             RenewDecision::Revive {
-                until: t(NOW) + p.lease
+                until: t(NOW) + p.lease,
+                last_claim: None
             }
         );
         // B claimed (epoch 2) and released: last_claim is now B's, so A's token is unknown.
@@ -1152,7 +1212,7 @@ mod tests {
         };
         let holder: AgentId = "mac:a".parse().unwrap();
         assert_eq!(
-            decide_claim(&holder, &facts),
+            decide_claim(&holder, &facts, None),
             ClaimDecision::Refuse(NotReady::WaitingOnBlockers { open: 1 })
         );
         // While the lease is live, the holder gets its claim back whatever the blockers.
@@ -1160,7 +1220,10 @@ mod tests {
             now: t("2026-11-24T00:10:00Z"),
             ..facts
         };
-        assert_eq!(decide_claim(&holder, &live), ClaimDecision::AlreadyYours);
+        assert_eq!(
+            decide_claim(&holder, &live, None),
+            ClaimDecision::AlreadyYours
+        );
     }
 
     #[test]
@@ -1179,11 +1242,88 @@ mod tests {
         let other: AgentId = "mac:b".parse().unwrap();
         // assess alone says TakeOverExpired, which would mint a new token and kill A's.
         assert_eq!(assess(&facts), Readiness::Ready(ClaimMode::TakeOverExpired));
-        assert_eq!(decide_claim(&holder, &facts), ClaimDecision::AlreadyYours);
         assert_eq!(
-            decide_claim(&other, &facts),
-            ClaimDecision::Take(ClaimMode::TakeOverExpired)
+            decide_claim(&holder, &facts, None),
+            ClaimDecision::AlreadyYours
         );
+        assert_eq!(
+            decide_claim(&other, &facts, None),
+            ClaimDecision::Take {
+                mode: ClaimMode::TakeOverExpired,
+                last_claim: Some(LastClaim::of(&mine, ClaimEnd::Expired))
+            }
+        );
+    }
+
+    #[test]
+    fn a_claim_decides_last_claim_a_takeover_moves_the_old_claim_there_as_expired() {
+        let other: AgentId = "mac:b".parse().unwrap();
+        let older = last('c', 1, ClaimEnd::Released);
+        let open = ReadinessFacts {
+            status: Status::Open,
+            kind: TaskKind::Task,
+            claim: None,
+            blocker_statuses: &[],
+            defer_until: None,
+            parent_defer_until: None,
+            now: t(NOW),
+        };
+        // A fresh claim keeps the last claim as it was, released or expired.
+        for kept in [
+            None,
+            Some(older.clone()),
+            Some(last('c', 1, ClaimEnd::Expired)),
+        ] {
+            assert_eq!(
+                decide_claim(&other, &open, kept.as_ref()),
+                ClaimDecision::Take {
+                    mode: ClaimMode::Fresh,
+                    last_claim: kept.clone()
+                }
+            );
+        }
+        // A takeover replaces it with the claim it ends, as expired, at the expiry
+        // instant too.
+        let mine = claim('a', 2, NOW);
+        let lapsed = ReadinessFacts {
+            status: Status::InProgress,
+            claim: Some(&mine),
+            ..open
+        };
+        assert_eq!(
+            decide_claim(&other, &lapsed, Some(&older)),
+            ClaimDecision::Take {
+                mode: ClaimMode::TakeOverExpired,
+                last_claim: Some(LastClaim::of(&mine, ClaimEnd::Expired))
+            }
+        );
+    }
+
+    #[test]
+    fn the_reaper_ends_a_lease_at_its_end_and_moves_it_to_last_claim_as_expired() {
+        let mine = claim('a', 2, NOW);
+        let held = task(
+            TaskState::InProgress(mine.clone()),
+            2,
+            Some(last('c', 1, ClaimEnd::Released)),
+        );
+        let ends = ExpiryDecision::Expire {
+            to: Status::Open,
+            holder: mine.agent.clone(),
+            last_claim: LastClaim::of(&mine, ClaimEnd::Expired),
+        };
+        // At `lease_until` and after, the lease has run out.
+        assert_eq!(decide_expiry(&held, t(NOW)), ends);
+        assert_eq!(decide_expiry(&held, t("2026-11-24T02:00:00Z")), ends);
+        // A moment before, it is live: a renewal committed after the reaper looked.
+        assert_eq!(
+            decide_expiry(&held, t("2026-11-24T00:59:59.999Z")),
+            ExpiryDecision::Keep
+        );
+        // Nobody holds the task: released, closed or reaped since.
+        for unheld in [reaped('a'), task(TaskState::Open, 0, None)] {
+            assert_eq!(decide_expiry(&unheld, t(NOW)), ExpiryDecision::Keep);
+        }
     }
 
     #[test]
