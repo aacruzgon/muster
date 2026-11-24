@@ -69,6 +69,12 @@ pub enum CommandError {
     /// An `edit` with nothing to set.
     #[error("nothing to change: give --title, --body, --priority or --label")]
     NothingToChange,
+    /// A `muster schema` name that names no output.
+    #[error("`{name}` names no output; the names are: {}", super::schema::names().join(", "))]
+    UnknownSchema {
+        /// What was given.
+        name: String,
+    },
     /// A command that needs a claim token and has none.
     #[error("`{verb}` needs a claim token: --token, or MUSTER_TOKEN with MUSTER_TASK set")]
     NoToken {
@@ -143,8 +149,19 @@ pub fn with_process(
     ctx: &Context,
     command: impl FnOnce(&mut Host<'_>) -> Result<(), CliError>,
 ) -> Result<(), CliError> {
+    with_stdio(ctx.cache_dir().as_deref(), command)
+}
+
+/// As [`with_process`], for a command that needs no [`Context`] and keeps nothing
+/// between runs (`muster schema`): `cache` is the directory of the project cache, if any.
+///
+/// # Errors
+/// What `command` fails with, or that the current directory can't be found.
+pub fn with_stdio(
+    cache: Option<&Path>,
+    command: impl FnOnce(&mut Host<'_>) -> Result<(), CliError>,
+) -> Result<(), CliError> {
     let dir = std::env::current_dir().map_err(CommandError::NoDirectory)?;
-    let cache = ctx.cache_dir();
     let stdin = io::stdin();
     let stdout = io::stdout();
     let (mut input, mut output) = (stdin.lock(), stdout.lock());
@@ -152,7 +169,7 @@ pub fn with_process(
         stdin: &mut input,
         stdout: &mut output,
         dir: &dir,
-        cache: cache.as_deref(),
+        cache,
     };
     command(&mut host)?;
     host.flush()
@@ -497,7 +514,12 @@ mod tests {
         let git = std::process::Command::new("git")
             .arg("-C")
             .arg(rig.work())
-            .args(["remote", "set-url", "origin", "git@github-work:aacruzgon/uwb"])
+            .args([
+                "remote",
+                "set-url",
+                "origin",
+                "git@github-work:aacruzgon/uwb",
+            ])
             .status()
             .unwrap();
         assert!(git.success());

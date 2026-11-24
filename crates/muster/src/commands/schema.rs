@@ -1,15 +1,233 @@
-//! `muster schema`: the JSON Schema of a command's `--json` output.
+//! `muster schema NAME`: the JSON Schema of a command's `--json` output.
 //!
-//! A stub: C3 builds it (docs/roadmap.md). Its arguments are declared in
-//! [`crate::cli`]; this file is all that task edits.
+//! The schemas are `muster-api`'s own, the ones `openapi.yaml` is generated from
+//! ([`muster_api::openapi`]), so what a script validates against is what the server
+//! promises. `NAME` is the command whose output it is (`claim`, `project-list`), `task`
+//! for a task as every command that prints one gives it, or `problem` for what goes to
+//! stderr with `--json`.
+//!
+//! The document is a JSON Schema (2020-12) of its own: a `$ref` to the output's schema,
+//! and the `components.schemas` it reaches, so every `$ref` in it resolves within it.
 
+use std::collections::BTreeSet;
+
+use serde_json::{Map, Value, json};
+
+use super::Output;
+use super::shared::{self, CommandError, Host};
 use crate::cli::SchemaArgs;
 use crate::error::CliError;
+
+/// The dialect the printed documents are written in. OpenAPI 3.1's and 3.2's schema
+/// objects are JSON Schema 2020-12.
+pub const DIALECT: &str = "https://json-schema.org/draft/2020-12/schema";
+
+/// Where a `$ref` to a schema starts.
+const REF_PREFIX: &str = "#/components/schemas/";
+
+/// Every name `muster schema` takes, and the `muster-api` schema it prints. A command's
+/// name is the command line without its flags, joined by `-`: `project-list`.
+///
+/// `unlink` is here although the API answers it with 204 (no body): the CLI prints the
+/// link it removed, a [`LinkView`](muster_api::LinkView).
+const NAMES: &[(&str, &str)] = &[
+    ("ready", "TaskList"),
+    ("list", "TaskList"),
+    ("search", "SearchResults"),
+    ("show", "TaskDetail"),
+    ("graph", "Graph"),
+    ("create", "TaskView"),
+    ("edit", "TaskView"),
+    ("link", "LinkView"),
+    ("unlink", "LinkView"),
+    ("claim", "ClaimResponse"),
+    ("renew", "RenewResponse"),
+    ("release", "TaskView"),
+    ("close", "TaskView"),
+    ("block", "TaskView"),
+    ("unblock", "TaskView"),
+    ("reopen", "TaskView"),
+    ("defer", "TaskView"),
+    ("note", "NoteView"),
+    ("watch", "SubscriptionView"),
+    ("project-add", "ProjectView"),
+    ("project-list", "ProjectList"),
+    ("project-map", "ProjectView"),
+    ("import", "ImportReport"),
+    ("export", "ExportLine"),
+    ("status", "ServerStatus"),
+    ("doctor", "DoctorReport"),
+    ("task", "TaskView"),
+    ("problem", "Problem"),
+];
+
+/// Every name `muster schema` takes, in the order the documentation lists them.
+pub fn names() -> Vec<&'static str> {
+    NAMES.iter().map(|(name, _)| *name).collect()
+}
+
+/// The name of the `muster-api` schema `name` prints, if `name` is one.
+pub fn component(name: &str) -> Option<&'static str> {
+    NAMES.iter().find(|(n, _)| *n == name).map(|(_, c)| *c)
+}
+
+/// The schema document for `name`: a `$ref` to its component, and the components it
+/// reaches.
+///
+/// # Errors
+/// [`CommandError::UnknownSchema`] when `name` is not one of [`names`].
+///
+/// # Panics
+/// When `muster-api` has no schema a name in the table points at: a bug the tests catch.
+pub fn document(name: &str) -> Result<Value, CommandError> {
+    let root = component(name).ok_or_else(|| CommandError::UnknownSchema {
+        name: name.to_owned(),
+    })?;
+    let api = serde_json::to_value(muster_api::openapi()).expect("the spec is JSON");
+    let all = api["components"]["schemas"]
+        .as_object()
+        .expect("the spec has schemas");
+    let mut reached = BTreeSet::new();
+    let mut todo = vec![root.to_owned()];
+    while let Some(next) = todo.pop() {
+        if reached.insert(next.clone()) {
+            let schema = all
+                .get(&next)
+                .unwrap_or_else(|| panic!("muster-api has no schema `{next}`"));
+            references(schema, &mut todo);
+        }
+    }
+    let schemas: Map<String, Value> = reached
+        .into_iter()
+        .map(|n| {
+            let schema = all[&n].clone();
+            (n, schema)
+        })
+        .collect();
+    Ok(json!({
+        "$schema": DIALECT,
+        "$id": format!("https://muster.local/schema/{name}"),
+        "$ref": format!("{REF_PREFIX}{root}"),
+        "components": { "schemas": schemas },
+    }))
+}
+
+/// Every schema `value` refers to.
+fn references(value: &Value, into: &mut Vec<String>) {
+    match value {
+        Value::Object(map) => {
+            for (key, inner) in map {
+                match inner {
+                    Value::String(target) if key == "$ref" => {
+                        into.extend(target.strip_prefix(REF_PREFIX).map(str::to_owned));
+                    }
+                    _ => references(inner, into),
+                }
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|i| references(i, into)),
+        _ => {}
+    }
+}
 
 /// Runs the command.
 ///
 /// # Errors
-/// Until C3 builds it, always [`CliError::NotBuilt`].
-pub fn run(_args: &SchemaArgs) -> Result<(), CliError> {
-    Err(CliError::NotBuilt { command: "schema" })
+/// Exit 1 for a name that names no output.
+pub fn run(args: &SchemaArgs) -> Result<(), CliError> {
+    shared::with_stdio(None, |host| execute(args, host))
+}
+
+pub(super) fn execute(args: &SchemaArgs, host: &mut Host<'_>) -> Result<(), CliError> {
+    let document = document(&args.name)?;
+    // A schema is JSON whether or not `--json` was given.
+    host.emit(Output::Json, &document, |_| Ok(()))
+}
+
+#[cfg(test)]
+mod tests {
+    use muster_api::OPERATIONS;
+    use muster_core::ExitCode;
+
+    use super::*;
+
+    fn printed(name: &str) -> Result<Value, CliError> {
+        let mut out = Vec::new();
+        let mut input = &b""[..];
+        let dir = std::env::temp_dir();
+        let mut host = Host {
+            stdin: &mut input,
+            stdout: &mut out,
+            dir: &dir,
+            cache: None,
+        };
+        execute(
+            &SchemaArgs {
+                name: name.to_owned(),
+            },
+            &mut host,
+        )?;
+        let text = String::from_utf8(out).unwrap();
+        assert!(
+            text.ends_with('\n') && text.matches('\n').count() == 1,
+            "{text:?}"
+        );
+        Ok(serde_json::from_str(&text).unwrap())
+    }
+
+    #[test]
+    fn every_name_prints_a_document_whose_refs_all_resolve_inside_it() {
+        for name in names() {
+            let doc = printed(name).unwrap();
+            let schemas = doc["components"]["schemas"].as_object().unwrap();
+            let mut refs = Vec::new();
+            references(&doc, &mut refs);
+            assert!(!refs.is_empty(), "{name}");
+            for r in refs {
+                assert!(
+                    schemas.contains_key(&r),
+                    "{name}: `{r}` is not in the document"
+                );
+            }
+            let root = doc["$ref"].as_str().unwrap();
+            assert_eq!(root, format!("{REF_PREFIX}{}", component(name).unwrap()));
+        }
+    }
+
+    #[test]
+    fn a_name_that_names_nothing_is_bad_input_and_lists_the_names() {
+        let e = printed("claims").unwrap_err();
+        assert_eq!(e.exit_code(), ExitCode::BadInput);
+        let detail = e.problem().detail().to_owned();
+        assert!(detail.contains("`claims`"), "{detail}");
+        for name in names() {
+            assert!(detail.contains(name), "{name}: {detail}");
+        }
+    }
+
+    /// The table can't drift from the API: every operation's response is the schema of
+    /// its command's name, and the one operation with no body (`unlink`) is named.
+    #[test]
+    fn every_operation_of_the_api_has_its_commands_name() {
+        for op in OPERATIONS {
+            // `show --events` and `watch --off` are flags of a command named by its words.
+            let words: Vec<&str> = op
+                .command
+                .split(' ')
+                .take_while(|w| !w.starts_with("--"))
+                .collect();
+            let name = words.join("-");
+            let known = component(&name);
+            match op.response {
+                // `show --events` folds the events into the task's `TaskDetail`, and
+                // `watch` prints the stream's items, not the subscription it makes.
+                Some(_) if matches!(op.id, "listEvents" | "streamEvents") => {
+                    assert!(known.is_some(), "{name}");
+                }
+                Some(response) => assert_eq!(known, Some(response), "{} ({name})", op.id),
+                None => assert!(known.is_some(), "{} ({name}) prints something", op.id),
+            }
+        }
+        assert_eq!(component("unlink"), Some("LinkView"));
+    }
 }
