@@ -1,0 +1,13 @@
+[package]
+name = "p0-5"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+surrealdb = { version = "=4.0.1", default-features = false, features = ["protocol-ws"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+serde = { version = "1", features = ["derive"] }
+anyhow = "1"

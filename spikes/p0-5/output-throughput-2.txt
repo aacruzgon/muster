@@ -1,0 +1,23 @@
+ 02:03:49 up 6 days,  2:04,  3 users,  load average: 25.17, 19.68, 15.81
+4.0.1 for linux on x86_64
+6.12.117+deb13-amd64
+cargo 1.99.1 (5f94df478 2026-08-27)
+    Finished `release` profile [optimized] target(s) in 0.19s
+server version (via SDK): 4.0.1
+workers 20, runs 200, skew runs 500, tasks 100, secs 30, retries 3, worker auth token
+
+== 3. throughput: 20 workers over 100 tasks for 30 s (claim a random task; on a win, release it)
+  elapsed: 30.1 s
+  claim transactions: 19830, conflicts: 1088 (5.49 %)
+  claims won: 16857 (560 claims/s), refused as held: 1885, busy after 3 retries: 0
+  releases: 16857 (560/s), release conflicts: 0
+  claim answer time (all outcomes, retries included): p50 16.62445ms, p95 38.008431ms, p99 64.970041ms, max 214.761084ms
+  all committed transactions (claims + releases): 1121/s
+  history: 33714 events, 16857 claims, sum of claim_epoch Some(16857), violations 0
+  errors seen (throughput):
+      1088 x at Commit (conflict=true): There was a problem with the key-value store: Transaction conflict: Transaction write conflict. This transaction can be retried
+           Debug: Error { code: -32009, message: "There was a problem with the key-value store: Transaction conflict: Transaction write conflict. This transaction can be retried", details: Query(Some(TransactionConflict)), cause: Some(Error { code: -32000, message: "Transaction conflict: Transaction write conflict. This transaction can be retried", details: Internal, cause: None }) }
+  RESULT: PASS
+
+OVERALL: PASS
+ 02:04:21 up 6 days,  2:04,  3 users,  load average: 24.56, 20.17, 16.12
