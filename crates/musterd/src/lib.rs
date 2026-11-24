@@ -1,0 +1,632 @@
+//! `musterd`: the Muster server on the Debian PC (docs/operations.md), and `musterd admin`,
+//! the administration commands that need the store (docs/cli-and-api.md, "Administration").
+//!
+//! Everything is here, in the library; `main.rs` only parses the command line and calls
+//! [`run`]. The server runs over any [`Store`]: [`router`] builds it from a store, a
+//! configuration and the authentication checks, with no socket, so tests drive it with
+//! `tower::ServiceExt::oneshot` or serve it on a loopback listener ([`serve`]).
+//!
+//! # Where the tasks plug in
+//!
+//! D1 (this file, `config`, `auth`, `error`) declares every module, so the tasks after it
+//! never edit `lib.rs` or `main.rs`:
+//!
+//! - [`routes`], the `/v1` handlers, D2;
+//! - [`reaper`] and [`cleanup`], D3, which also writes the startup wiring marked in
+//!   `serve_command`: open the real store, then call [`serve_with_store`];
+//! - [`admin`], D5, behind `musterd admin`;
+//! - [`doctor`] and [`metrics`], O2 in Phase 2.
+//!
+//! # The request path
+//!
+//! Outermost first: a request id (`X-Request-Id`, set if absent and echoed), one access log
+//! line per request, the version headers (`Muster-API-Version`, `Muster-Schema-Version`,
+//! `Muster-Min-CLI-Version`) on every response, and [`auth::authenticate`] (the Tailscale
+//! peer on every request, the machine token off the health checks). Every error is
+//! `application/problem+json` ([`error::ApiError`]).
+
+pub mod admin;
+pub mod auth;
+pub mod cleanup;
+pub mod config;
+pub mod doctor;
+pub mod error;
+pub mod metrics;
+pub mod reaper;
+pub mod routes;
+
+use std::future::Future;
+use std::io;
+use std::net::{SocketAddr, SocketAddrV4};
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use anyhow::Context;
+use axum::extract::{Request, State};
+use axum::http::{HeaderMap, HeaderName, HeaderValue};
+use axum::middleware::{self, Next};
+use axum::response::Response;
+use axum::routing::get;
+use axum::{Json, Router};
+use clap::{Parser, Subcommand};
+use jiff::Timestamp;
+use muster_api::{API_VERSION, HEADER_API_VERSION, HEADER_MIN_CLI_VERSION, HEADER_SCHEMA_VERSION};
+use muster_core::ExitCode as Exit;
+use muster_store::{SchemaVersion, Store};
+use serde::Serialize;
+use socket2::{Domain, Protocol, Socket, Type};
+use tokio::net::TcpListener;
+use tower_http::request_id::{
+    MakeRequestId, PropagateRequestIdLayer, RequestId, SetRequestIdLayer,
+};
+
+use crate::auth::{Auth, Caller, MachineTokens, WhoIs};
+use crate::config::{BindAddressError, Config, check_bind_address};
+use crate::error::{ApiError, ApiResult};
+
+/// The oldest `muster` CLI this server supports, sent as `Muster-Min-CLI-Version` on every
+/// response: an older CLI exits 7 (docs/cli-and-api.md, "The HTTP API").
+pub const MIN_CLI_VERSION: &str = "0.1.0";
+
+/// How long `/readyz` waits for the database before it fails (docs/operations.md).
+pub const READYZ_TIMEOUT: Duration = Duration::from_millis(500);
+
+// ---- The command line ---------------------------------------------------------------
+
+/// The Muster server.
+#[derive(Debug, Parser)]
+#[command(name = "musterd", version)]
+pub struct Cli {
+    /// The configuration file.
+    #[arg(long, global = true, default_value = config::DEFAULT_CONFIG_PATH)]
+    pub config: PathBuf,
+    /// What to do.
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+/// What `musterd` does.
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Serve the API, run the reaper and the notifier (the systemd unit's command).
+    Serve,
+    /// Administration on the PC.
+    #[command(subcommand)]
+    Admin(admin::Admin),
+}
+
+/// Runs the command and says how it ended. Errors go to stderr, once, with their causes.
+pub fn run(cli: Cli) -> ExitCode {
+    init_tracing();
+    match execute(cli) {
+        Ok(code) => code,
+        Err(error) => {
+            eprintln!("musterd: {error:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Structured JSON log lines on stderr, which journald collects
+/// (`journalctl --user -u musterd`); `RUST_LOG` sets the level, `info` by default.
+fn init_tracing() {
+    use tracing_subscriber::EnvFilter;
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    // A second call (a test binary that runs `run` twice) keeps the first subscriber.
+    let _ = tracing_subscriber::fmt()
+        .json()
+        .with_env_filter(filter)
+        .with_writer(io::stderr)
+        .try_init();
+}
+
+fn execute(cli: Cli) -> anyhow::Result<ExitCode> {
+    match cli.command {
+        Command::Serve => tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .context("starting the async runtime")?
+            .block_on(serve_command(&cli.config)),
+        Command::Admin(command) => admin::run(&command, &cli.config),
+    }
+}
+
+/// `musterd serve`.
+#[expect(
+    clippy::unused_async,
+    reason = "D3's startup wiring awaits the store's connection here"
+)]
+async fn serve_command(config_path: &std::path::Path) -> anyhow::Result<ExitCode> {
+    let config = Config::load(config_path).context("reading the configuration")?;
+    let tokens =
+        MachineTokens::load(&config.machine_tokens).context("reading the machine-token file")?;
+
+    // D3 (docs/roadmap.md): the startup wiring onto the real store goes here, and only
+    // here. Connect to SurrealDB as `config.database_user` (the password from
+    // `$CREDENTIALS_DIRECTORY/musterd.pass`), retrying with backoff until it answers,
+    // start the reaper and the cleanup, then:
+    //
+    //     let store = Arc::new(store);
+    //     serve_with_store(store, config, auth::local_whois(), tokens).await?;
+    //     return Ok(ExitCode::SUCCESS);
+    //
+    // Until then the server runs over any `Store` it is given, as the tests do.
+    let _ = (tokens, config);
+    anyhow::bail!("musterd isn't connected to its store yet (roadmap task D3)")
+}
+
+// ---- The application ----------------------------------------------------------------
+
+/// Whether `musterd`'s clock has passed the newest versionstamp in the change feed. While it
+/// hasn't, writes are refused (exit 5) and `/readyz` fails (docs/topology.md, "When
+/// something is down"; ADR 0004). The clock guard (D3) sets it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ClockState {
+    /// The clock is ahead of the feed: all is well.
+    InStep,
+    /// The clock is behind the newest versionstamp.
+    BehindFeed,
+}
+
+/// What the running server knows about itself, shared by every request: the schema version
+/// last read from the database (for `Muster-Schema-Version`) and the clock guard's verdict.
+#[derive(Debug)]
+pub struct Vitals {
+    schema: Mutex<Option<SchemaVersion>>,
+    clock: AtomicU8,
+}
+
+impl Default for Vitals {
+    fn default() -> Self {
+        Self {
+            schema: Mutex::new(None),
+            clock: AtomicU8::new(Self::IN_STEP),
+        }
+    }
+}
+
+impl Vitals {
+    const IN_STEP: u8 = 0;
+    const BEHIND: u8 = 1;
+
+    /// The schema version the database last reported, if it has been read.
+    pub fn schema_version(&self) -> Option<SchemaVersion> {
+        *self.schema.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Records the schema version the database reported.
+    pub fn set_schema_version(&self, version: SchemaVersion) {
+        *self.schema.lock().unwrap_or_else(PoisonError::into_inner) = Some(version);
+    }
+
+    /// The clock guard's last verdict.
+    pub fn clock(&self) -> ClockState {
+        match self.clock.load(Ordering::Acquire) {
+            Self::BEHIND => ClockState::BehindFeed,
+            _ => ClockState::InStep,
+        }
+    }
+
+    /// Records the clock guard's verdict.
+    pub fn set_clock(&self, state: ClockState) {
+        let value = match state {
+            ClockState::BehindFeed => Self::BEHIND,
+            _ => Self::IN_STEP,
+        };
+        self.clock.store(value, Ordering::Release);
+    }
+}
+
+/// `musterd`'s clock: every lease, event and deferral takes its time from here, never from a
+/// client (docs/operations.md). Tests substitute their own.
+pub type Clock = Arc<dyn Fn() -> Timestamp + Send + Sync>;
+
+/// What every handler shares: the store, the configuration, the clock and the vitals.
+pub struct AppState<S> {
+    store: Arc<S>,
+    config: Arc<Config>,
+    clock: Clock,
+    vitals: Arc<Vitals>,
+}
+
+impl<S> Clone for AppState<S> {
+    fn clone(&self) -> Self {
+        Self {
+            store: Arc::clone(&self.store),
+            config: Arc::clone(&self.config),
+            clock: Arc::clone(&self.clock),
+            vitals: Arc::clone(&self.vitals),
+        }
+    }
+}
+
+impl<S> std::fmt::Debug for AppState<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppState")
+            .field("config", &self.config)
+            .field("vitals", &self.vitals)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<S> AppState<S> {
+    /// State over a store, with the system clock.
+    pub fn new(store: Arc<S>, config: Config) -> Self {
+        Self {
+            store,
+            config: Arc::new(config),
+            clock: Arc::new(Timestamp::now),
+            vitals: Arc::new(Vitals::default()),
+        }
+    }
+
+    /// The same state with another clock, for tests that need a time they control.
+    #[must_use]
+    pub fn with_clock(mut self, clock: Clock) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// The store.
+    pub fn store(&self) -> &S {
+        &self.store
+    }
+
+    /// The configuration.
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    /// `musterd`'s clock now.
+    pub fn now(&self) -> Timestamp {
+        (self.clock)()
+    }
+
+    /// The shared vitals.
+    pub fn vitals(&self) -> &Arc<Vitals> {
+        &self.vitals
+    }
+}
+
+/// The whole server as a router, with no socket: the `/v1` routes ([`routes::router`]), the
+/// health checks, the problem fallbacks and the layers of the request path. It needs the
+/// request's peer address in its extensions (`ConnectInfo<SocketAddr>`), which [`serve`]
+/// supplies; a test inserts it.
+pub fn router<S, W>(state: AppState<S>, auth: Arc<Auth<W>>) -> Router
+where
+    S: Store + 'static,
+    W: WhoIs + 'static,
+{
+    let vitals = Arc::clone(&state.vitals);
+    Router::new()
+        .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz::<S>))
+        .merge(routes::router::<S>())
+        .fallback(not_found)
+        .method_not_allowed_fallback(method_not_allowed)
+        .layer(middleware::from_fn_with_state(
+            auth,
+            auth::authenticate::<W>,
+        ))
+        .layer(middleware::from_fn_with_state(vitals, version_headers))
+        .layer(middleware::from_fn(access_log))
+        .layer(PropagateRequestIdLayer::x_request_id())
+        .layer(SetRequestIdLayer::x_request_id(RandomRequestId))
+        .with_state(state)
+}
+
+/// Serves `router` on `listener` until `shutdown` completes, then lets in-flight requests
+/// finish. Each connection's peer address goes to the peer check.
+///
+/// # Errors
+/// When the listener fails.
+pub async fn serve<S, W>(
+    listener: TcpListener,
+    state: AppState<S>,
+    auth: Arc<Auth<W>>,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> io::Result<()>
+where
+    S: Store + 'static,
+    W: WhoIs + 'static,
+{
+    axum::serve(
+        listener,
+        router(state, auth).into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown)
+    .await
+}
+
+/// Binds the configured address and serves over `store` until `SIGTERM` or `SIGINT`: what
+/// `musterd serve` does once D3 has opened the real store.
+///
+/// # Errors
+/// When the address can't be bound or the server fails.
+pub async fn serve_with_store<S, W>(
+    store: Arc<S>,
+    config: Config,
+    whois: W,
+    tokens: MachineTokens,
+) -> anyhow::Result<()>
+where
+    S: Store + 'static,
+    W: WhoIs + 'static,
+{
+    let auth = Arc::new(Auth::new(
+        whois,
+        &config.allowed_peers,
+        config.bind,
+        Arc::new(tokens),
+    ));
+    let listener = bind_listener(config.bind, Retry::for_platform(), Backoff::DEFAULT).await?;
+    tracing::info!(address = %config.bind, "listening");
+    let state = AppState::new(store, config);
+    serve(listener, state, auth, shutdown_signal()).await?;
+    tracing::info!("stopped");
+    Ok(())
+}
+
+/// Completes on `SIGTERM` (systemd's stop) or `SIGINT` (Ctrl-C).
+async fn shutdown_signal() {
+    use tokio::signal::unix::{SignalKind, signal};
+    let term = signal(SignalKind::terminate());
+    let interrupt = signal(SignalKind::interrupt());
+    match (term, interrupt) {
+        (Ok(mut term), Ok(mut interrupt)) => {
+            tokio::select! {
+                _ = term.recv() => {}
+                _ = interrupt.recv() => {}
+            }
+        }
+        // Without signal handlers the server could never be stopped cleanly: run until
+        // killed, and say so.
+        (term, interrupt) => {
+            tracing::error!(?term, ?interrupt, "can't listen for stop signals");
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+// ---- The layers and the health checks -----------------------------------------------
+
+/// Random 64-bit request ids, as hex.
+#[derive(Debug, Clone, Copy)]
+struct RandomRequestId;
+
+impl MakeRequestId for RandomRequestId {
+    fn make_request_id<B>(&mut self, _request: &axum::http::Request<B>) -> Option<RequestId> {
+        let mut bytes = [0u8; 8];
+        getrandom::fill(&mut bytes).ok()?;
+        HeaderValue::from_str(&hex::encode(bytes))
+            .ok()
+            .map(RequestId::new)
+    }
+}
+
+const REQUEST_ID: &str = "x-request-id";
+
+/// One log line per request, with its id, agent, method, path, status and latency
+/// (docs/operations.md, "Health and observability").
+async fn access_log(request: Request, next: Next) -> Response {
+    let started = Instant::now();
+    let method = request.method().clone();
+    let path = request.uri().path().to_owned();
+    let request_id = header_text(request.headers(), REQUEST_ID).map(str::to_owned);
+    let response = next.run(request).await;
+    let agent = response
+        .extensions()
+        .get::<Caller>()
+        .and_then(|caller| caller.agent.as_ref())
+        .map(ToString::to_string);
+    tracing::info!(
+        request_id,
+        agent,
+        %method,
+        path,
+        status = response.status().as_u16(),
+        latency_us = started.elapsed().as_micros(),
+        "request"
+    );
+    response
+}
+
+fn header_text<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers.get(name).and_then(|value| value.to_str().ok())
+}
+
+/// `Muster-API-Version`, `Muster-Schema-Version` (once the database has been read) and
+/// `Muster-Min-CLI-Version` on every response, errors included.
+async fn version_headers(
+    State(vitals): State<Arc<Vitals>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    let mut put = |name: &'static str, value: HeaderValue| {
+        // The names are constants, which are valid header names.
+        if let Ok(name) = HeaderName::from_bytes(name.as_bytes()) {
+            headers.insert(name, value);
+        }
+    };
+    put(HEADER_API_VERSION, HeaderValue::from(API_VERSION));
+    put(
+        HEADER_MIN_CLI_VERSION,
+        HeaderValue::from_static(MIN_CLI_VERSION),
+    );
+    if let Some(schema) = vitals.schema_version() {
+        put(HEADER_SCHEMA_VERSION, HeaderValue::from(schema.0));
+    }
+    response
+}
+
+/// An unknown path: not found, as a problem.
+async fn not_found() -> ApiError {
+    ApiError::new(Exit::NotFound, "no such route")
+}
+
+/// A known path with the wrong method: a refused request, as a problem.
+async fn method_not_allowed() -> ApiError {
+    ApiError::new(Exit::BadInput, "method not allowed")
+}
+
+/// `GET /healthz`: 200 while the process runs.
+async fn healthz() -> &'static str {
+    "ok"
+}
+
+/// What `/readyz` says when the database answers.
+#[derive(Debug, Serialize)]
+struct ReadyReport {
+    status: &'static str,
+    surrealdb_version: String,
+    schema_version: u32,
+}
+
+/// `GET /readyz`: 200 only when the database answers a read within [`READYZ_TIMEOUT`] and
+/// the clock is ahead of the change feed.
+async fn readyz<S: Store + 'static>(
+    State(state): State<AppState<S>>,
+) -> ApiResult<Json<ReadyReport>> {
+    if state.vitals.clock() == ClockState::BehindFeed {
+        return Err(ApiError::new(
+            Exit::Busy,
+            "the clock is behind the change feed; writes are refused",
+        ));
+    }
+    let status = tokio::time::timeout(READYZ_TIMEOUT, state.store.status())
+        .await
+        .map_err(|_| ApiError::new(Exit::Unreachable, "the database didn't answer in time"))??;
+    state.vitals.set_schema_version(status.schema_version);
+    Ok(Json(ReadyReport {
+        status: "ready",
+        surrealdb_version: status.surrealdb_version,
+        schema_version: status.schema_version.0,
+    }))
+}
+
+// ---- The bind -----------------------------------------------------------------------
+
+/// How long to wait between bind attempts that fail with "address not available": from
+/// `first`, doubling, up to `max` (docs/topology.md).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Backoff {
+    /// The first wait.
+    pub first: Duration,
+    /// The longest wait.
+    pub max: Duration,
+}
+
+impl Backoff {
+    /// 1 second, doubling to 10.
+    pub const DEFAULT: Self = Self {
+        first: Duration::from_secs(1),
+        max: Duration::from_secs(10),
+    };
+}
+
+/// Whether a bind that fails with `EADDRNOTAVAIL` is retried.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Retry {
+    /// Wait and try again, until Tailscale has brought the address up (macOS, which has no
+    /// `IP_FREEBIND`). Any other error is still fatal.
+    OnAddressNotAvailable,
+    /// Fail at once (Linux: `IP_FREEBIND` makes the bind succeed whatever the address).
+    Never,
+}
+
+impl Retry {
+    /// What this platform needs.
+    pub const fn for_platform() -> Self {
+        if cfg!(target_os = "linux") {
+            Self::Never
+        } else {
+            Self::OnAddressNotAvailable
+        }
+    }
+}
+
+/// Why the listener couldn't be built.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum BindError {
+    /// The address isn't one `musterd` listens on.
+    #[error(transparent)]
+    Address(#[from] BindAddressError),
+    /// The operating system refused the bind or the listen.
+    #[error("can't listen on {addr}")]
+    Io {
+        /// The address.
+        addr: SocketAddrV4,
+        /// What the operating system said.
+        #[source]
+        source: io::Error,
+    },
+}
+
+/// One bind attempt: IPv4, `SO_REUSEADDR`, and on Linux `IP_FREEBIND`, so the bind succeeds
+/// before Tailscale has brought the address up and the listener keeps working when the
+/// address leaves and returns (spike P0.9). The socket is non-blocking, for tokio.
+fn bind_once(addr: SocketAddrV4) -> io::Result<std::net::TcpListener> {
+    let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
+    socket.set_reuse_address(true)?;
+    #[cfg(target_os = "linux")]
+    socket.set_freebind_v4(true)?;
+    socket.bind(&addr.into())?;
+    socket.listen(1024)?;
+    socket.set_nonblocking(true)?;
+    Ok(socket.into())
+}
+
+/// Builds the listener for `addr`: checks the address ([`check_bind_address`]), then binds
+/// it, retrying as `retry` says, with `backoff` between attempts and each failure logged at
+/// `warn` with the address. It never falls back to another address, `0.0.0.0` least of all.
+///
+/// # Errors
+/// [`BindError::Address`] for an address outside Tailscale's range and `127.0.0.1`;
+/// [`BindError::Io`] for any error that isn't retried, such as `EADDRINUSE` or `EACCES`.
+pub async fn bind_listener(
+    addr: SocketAddrV4,
+    retry: Retry,
+    backoff: Backoff,
+) -> Result<TcpListener, BindError> {
+    bind_with(addr, retry, backoff, bind_once).await
+}
+
+async fn bind_with(
+    addr: SocketAddrV4,
+    retry: Retry,
+    backoff: Backoff,
+    mut attempt: impl FnMut(SocketAddrV4) -> io::Result<std::net::TcpListener>,
+) -> Result<TcpListener, BindError> {
+    check_bind_address(*addr.ip())?;
+    let mut wait = backoff.first;
+    loop {
+        match attempt(addr).and_then(TcpListener::from_std) {
+            Ok(listener) => return Ok(listener),
+            Err(source)
+                if source.kind() == io::ErrorKind::AddrNotAvailable
+                    && retry == Retry::OnAddressNotAvailable =>
+            {
+                tracing::warn!(
+                    address = %addr,
+                    error = %source,
+                    retry_in = ?wait,
+                    "can't bind yet: the address isn't available"
+                );
+                tokio::time::sleep(wait).await;
+                wait = wait.saturating_mul(2).min(backoff.max);
+            }
+            Err(source) => return Err(BindError::Io { addr, source }),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
