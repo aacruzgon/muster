@@ -29,7 +29,7 @@ name = "muster"
 path = "src/main.rs"
 
 [dev-dependencies]
-muster-testkit = { path = "../muster-testkit" }
+muster-testkit = { workspace = true, features = ["embedded"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 proptest.workspace = true
 insta.workspace = true

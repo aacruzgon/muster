@@ -19,5 +19,10 @@ insta.workspace = true
 tempfile.workspace = true
 fastrand.workspace = true
 
+[features]
+# Lets the store open `mem://` and `surrealkv://` (docs/testing.md). Every crate's tests enable
+# it on their dev-dependency, so it never reaches a release binary.
+embedded = ["muster-store/embedded"]
+
 [lints]
 workspace = true

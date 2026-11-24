@@ -39,7 +39,7 @@ name = "musterd"
 path = "src/main.rs"
 
 [dev-dependencies]
-muster-testkit = { path = "../muster-testkit" }
+muster-testkit = { workspace = true, features = ["embedded"] }
 serde_json.workspace = true
 tower = { workspace = true, features = ["util"] }
 http-body-util.workspace = true

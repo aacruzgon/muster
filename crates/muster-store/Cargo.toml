@@ -17,11 +17,17 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "ti
 tracing.workspace = true
 fastrand.workspace = true
 
+[features]
+# The embedded engines, `mem://` and `surrealkv://`, for the store and contract tests
+# (docs/testing.md). Production talks to SurrealDB over WebSocket only, so a release build of
+# `musterd` leaves them out; tests turn them on through `muster-testkit`'s `embedded` feature.
+embedded = ["surrealdb/kv-mem", "surrealdb/kv-surrealkv"]
+
 [lints]
 workspace = true
 
 [dev-dependencies]
-muster-testkit = { path = "../muster-testkit" }
+muster-testkit = { workspace = true, features = ["embedded"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "fs"] }
 proptest.workspace = true
 insta.workspace = true

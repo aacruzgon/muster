@@ -12,6 +12,7 @@ publish = false
 muster-core = { path = "crates/muster-core" }
 muster-store = { path = "crates/muster-store" }
 muster-api = { path = "crates/muster-api" }
+muster-testkit = { path = "crates/muster-testkit" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 thiserror = "2.0.21"
@@ -22,9 +23,11 @@ utoipa = "6.0.0"
 # Phase 1's dependencies, declared here once (roadmap W0) so no lane edits a manifest.
 # Exact pin for surrealdb only (docs/versioning.md); everything else is a caret version.
 
-# Store. P0.5's feature set (WebSocket, client-side transactions), plus the embedded engines
-# the store tests run on (docs/testing.md: `mem://` and a temporary `surrealkv://`).
-surrealdb = { version = "=4.0.1", default-features = false, features = ["protocol-ws", "kv-mem", "kv-surrealkv"] }
+# Store. P0.5's feature set (WebSocket, client-side transactions): in production `musterd`
+# talks to `surreal start` on 127.0.0.1:8000 and nothing else (docs/topology.md). The embedded
+# engines the tests run on (docs/testing.md: `mem://` and a temporary `surrealkv://`) are
+# `muster-store`'s `embedded` feature, which only test builds turn on, through `muster-testkit`.
+surrealdb = { version = "=4.0.1", default-features = false, features = ["protocol-ws"] }
 tokio = { version = "1.54.1", default-features = false }
 tracing = "0.1.44"
 fastrand = "2.5.0"
