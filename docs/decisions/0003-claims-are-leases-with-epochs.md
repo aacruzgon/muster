@@ -17,7 +17,7 @@ Agents crash, Rex servers restart and the Mac sleeps. A claim that lives until s
 - A repeated claim by the agent that already holds the task renews it and returns its existing token, even when its lease expired and wasn't reaped yet.
 - An orchestrator or you may block or close (with any outcome, `done` included) a task another agent holds with `--force`, and may close a task nobody holds as `done` with it. The claim ends as released, the event records who forced it, and the holder gets "lease lost" on its next call.
 
-The rules are `muster_core::decide_claim`, `check_holder`, `decide_renewal` and `decide_holder_action` ([Concurrency](../concurrency.md#leases)).
+The rules are `muster_core::decide_claim`, `check_holder`, `decide_renewal`, `decide_expiry` (the reaper) and `decide_holder_action` ([Concurrency](../concurrency.md#leases)). Each decision that changes `last_claim` carries its new value, including a takeover, a revive and an expiry, and the store writes it as given: no rule about `last_claim` lives in the store.
 
 ## Consequences
 
