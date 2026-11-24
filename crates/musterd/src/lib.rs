@@ -14,8 +14,9 @@
 //! - [`routes`], the `/v1` handlers, D2;
 //! - [`reaper`] and [`cleanup`], D3, which also writes the startup wiring marked in
 //!   `serve_command`: open the real store, then call [`serve_with_store`];
-//! - [`admin`], D5, behind `musterd admin`;
-//! - [`doctor`] and [`metrics`], O2 in Phase 2.
+//! - [`admin`], D5, behind `musterd admin`, and the admin socket the server runs
+//!   ([`admin::serve_socket`]);
+//! - [`doctor`] and [`metrics`], O2 in Phase 2: [`router`] merges their routes beside D2's.
 //!
 //! # The request path
 //!
@@ -292,8 +293,8 @@ impl<S> AppState<S> {
     }
 }
 
-/// The whole server as a router, with no socket: the `/v1` routes ([`routes::router`]), the
-/// health checks, the problem fallbacks and the layers of the request path. It needs the
+/// The whole server as a router, with no socket: the `/v1` routes ([`routes::router`]),
+/// `/v1/doctor` ([`doctor::router`]), `/metrics` ([`metrics::router`]), the health checks, the problem fallbacks and the layers of the request path. It needs the
 /// request's peer address in its extensions (`ConnectInfo<SocketAddr>`), which [`serve`]
 /// supplies; a test inserts it.
 pub fn router<S, W>(state: AppState<S>, auth: Arc<Auth<W>>) -> Router
@@ -306,6 +307,8 @@ where
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz::<S>))
         .merge(routes::router::<S>())
+        .merge(doctor::router::<S>())
+        .merge(metrics::router::<S>())
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
         .layer(middleware::from_fn_with_state(
@@ -342,11 +345,12 @@ where
     .await
 }
 
-/// Binds the configured address and serves over `store` until `SIGTERM` or `SIGINT`: what
-/// `musterd serve` does once D3 has opened the real store.
+/// Binds the configured address and serves over `store` until `SIGTERM` or `SIGINT`, with
+/// the admin socket ([`admin::serve_socket`]) beside it: what `musterd serve` does once D3
+/// has opened the real store.
 ///
 /// # Errors
-/// When the address can't be bound or the server fails.
+/// When the address can't be bound, the server fails or the admin socket fails.
 pub async fn serve_with_store<S, W>(
     store: Arc<S>,
     config: Config,
@@ -366,7 +370,11 @@ where
     let listener = bind_listener(config.bind, Retry::for_platform(), Backoff::DEFAULT).await?;
     tracing::info!(address = %config.bind, "listening");
     let state = AppState::new(store, config);
-    serve(listener, state, auth, shutdown_signal()).await?;
+    let admin = admin::serve_socket(state.clone(), Arc::clone(auth.tokens()));
+    tokio::select! {
+        served = serve(listener, state, auth, shutdown_signal()) => served?,
+        failed = admin => failed.context("the admin socket failed")?,
+    }
     tracing::info!("stopped");
     Ok(())
 }
