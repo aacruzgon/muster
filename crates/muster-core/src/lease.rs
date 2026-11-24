@@ -33,6 +33,100 @@ impl Default for LeasePolicy {
     }
 }
 
+/// A lease length asked for by a claimer or renewer: humantime text such as `15m`
+/// on the wire, from [`Lease::MIN`] to [`Lease::MAX`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Lease(SignedDuration);
+
+/// A lease length that can't be used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum LeaseError {
+    /// The text isn't a duration.
+    #[error("lease isn't a duration such as 15m")]
+    NotADuration,
+    /// Shorter than [`Lease::MIN`], zero and negative included.
+    #[error("lease is shorter than 1s")]
+    TooShort,
+    /// Longer than [`Lease::MAX`].
+    #[error("lease is longer than 24h")]
+    TooLong,
+}
+
+impl Lease {
+    /// The shortest lease: the concurrency tests use 1-second leases.
+    pub const MIN: SignedDuration = SignedDuration::from_secs(1);
+    /// The longest lease: a day.
+    pub const MAX: SignedDuration = SignedDuration::from_hours(24);
+
+    /// Checks a duration against the bounds.
+    ///
+    /// # Errors
+    /// When it is out of bounds.
+    pub fn new(d: SignedDuration) -> Result<Self, LeaseError> {
+        if d < Self::MIN {
+            Err(LeaseError::TooShort)
+        } else if d > Self::MAX {
+            Err(LeaseError::TooLong)
+        } else {
+            Ok(Self(d))
+        }
+    }
+
+    /// The duration.
+    pub const fn get(self) -> SignedDuration {
+        self.0
+    }
+}
+
+impl core::str::FromStr for Lease {
+    type Err = LeaseError;
+    fn from_str(s: &str) -> Result<Self, LeaseError> {
+        Self::new(s.parse().map_err(|_| LeaseError::NotADuration)?)
+    }
+}
+
+impl TryFrom<String> for Lease {
+    type Error = LeaseError;
+    fn try_from(s: String) -> Result<Self, LeaseError> {
+        s.parse()
+    }
+}
+
+impl From<Lease> for String {
+    fn from(l: Lease) -> Self {
+        format!("{:#}", l.0)
+    }
+}
+
+impl fmt::Display for Lease {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:#}", self.0)
+    }
+}
+
+/// How a renewal kept a claim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RenewMode {
+    /// The live (or expired, unreaped) lease was extended.
+    Extended,
+    /// An expired claim was revived.
+    Revived,
+}
+
+/// Whether a claim was new or the caller's own, returned again (claim step 5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Repeat {
+    /// A new claim, with a new token.
+    New,
+    /// The caller already held the task; its claim was renewed and its existing token
+    /// returned.
+    AlreadyYours,
+}
+
 /// Why a holder lost its task: the CLI's exit code 4, "lease lost".
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "because")]
@@ -680,6 +774,19 @@ mod tests {
             let json = serde_json::to_string(&lost).unwrap();
             assert_eq!(serde_json::from_str::<LeaseLost>(&json).unwrap(), lost);
         }
+    }
+
+    #[test]
+    fn leases_are_humantime_text_within_bounds() {
+        let l: Lease = "15m".parse().unwrap();
+        assert_eq!(l.get(), SignedDuration::from_mins(15));
+        assert_eq!(serde_json::to_string(&l).unwrap(), r#""15m""#);
+        assert_eq!(serde_json::from_str::<Lease>(r#""15m""#).unwrap(), l);
+        assert_eq!("1s".parse::<Lease>().map(Lease::get), Ok(Lease::MIN));
+        assert_eq!("0s".parse::<Lease>(), Err(LeaseError::TooShort));
+        assert_eq!("-5m".parse::<Lease>(), Err(LeaseError::TooShort));
+        assert_eq!("25h".parse::<Lease>(), Err(LeaseError::TooLong));
+        assert_eq!("soon".parse::<Lease>(), Err(LeaseError::NotADuration));
     }
 
     #[test]

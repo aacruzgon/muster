@@ -1,5 +1,7 @@
 //! Edges between tasks (docs/data-model.md).
 
+use core::fmt;
+
 use serde::{Deserialize, Serialize};
 
 use crate::ids::TaskId;
@@ -18,6 +20,17 @@ pub enum LinkKind {
     RelatesTo,
     /// `from` duplicates `to`.
     Duplicates,
+}
+
+impl fmt::Display for LinkKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Blocks => "blocks",
+            Self::ParentOf => "parent_of",
+            Self::RelatesTo => "relates_to",
+            Self::Duplicates => "duplicates",
+        })
+    }
 }
 
 impl LinkKind {

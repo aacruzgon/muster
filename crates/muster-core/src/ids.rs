@@ -149,6 +149,25 @@ string_id!(
     }
 );
 
+string_id!(
+    /// An event's record id, assigned by `musterd`: 1 to 64 lowercase letters and
+    /// digits. Notices carry it, so a receiver can drop a notice it has already seen
+    /// (ADR 0004: delivery is at least once).
+    EventId,
+    |s| {
+        if s.is_empty() {
+            return Err(IdError::Empty);
+        }
+        if s.len() > 64 {
+            return Err(IdError::TooLong { max: 64 });
+        }
+        match s.chars().find(|c| !(c.is_ascii_lowercase() || c.is_ascii_digit())) {
+            Some(found) => Err(IdError::BadCharacter { found }),
+            None => Ok(()),
+        }
+    }
+);
+
 /// A task's number within its project, from 1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]

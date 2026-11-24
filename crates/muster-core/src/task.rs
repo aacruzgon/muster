@@ -75,7 +75,9 @@ impl From<Priority> for u8 {
 
 /// A task's status (docs/lifecycle.md). Readiness isn't a status: it is computed
 /// ([`crate::assess`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
     /// Waiting for an agent; ready when every blocker is closed and it isn't deferred.
