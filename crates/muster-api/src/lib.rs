@@ -17,8 +17,8 @@ pub use problem::{NotAProblem, Problem, ProblemError};
 pub use response::{
     CheckLevel, CheckResult, ClaimResponse, DoctorCheck, DoctorReport, EventPage, EventsParams,
     ExportLine, Graph, GraphParams, ImportParams, ImportReport, ListParams, ProjectList,
-    ReadyParams, RenewResponse, SearchParams, ServerStatus, ShowParams, StreamItem, TaskDetail,
-    TaskList,
+    ReadyParams, RenewResponse, SearchHitView, SearchParams, SearchResults, ServerStatus,
+    ShowParams, StreamItem, TaskDetail, TaskList,
 };
 pub use view::{
     ActorView, BlockedView, ClaimView, HistoryView, LastClaimView, LinkView, NoteView, ProjectView,
@@ -90,6 +90,8 @@ pub const OPENAPI_VERSION: &str = "3.2.0";
     SubscribeBody,
     ImportFormat,
     TaskList,
+    SearchResults,
+    SearchHitView,
     TaskDetail,
     Graph,
     EventPage,

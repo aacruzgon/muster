@@ -8,7 +8,7 @@ use utoipa::openapi::{KnownFormat, SchemaFormat};
 
 use muster_core::{
     BlockedOn, ClaimEnd, ClaimMode, EventVerb, LinkKind, NoteKind, NoticeKind, Outcome, RenewMode,
-    Repeat, Status, SystemActor, TaskKind,
+    Repeat, SearchField, Status, SystemActor, TaskKind,
 };
 
 /// The wire names of `values`, in order.
@@ -96,6 +96,9 @@ pub(crate) const EVENT_VERBS: [EventVerb; 14] = [
     EventVerb::Unlinked,
     EventVerb::NoteAdded,
 ];
+/// Everywhere a search can match, in rank order.
+pub(crate) const SEARCH_FIELDS: [SearchField; 3] =
+    [SearchField::Title, SearchField::Body, SearchField::Notes];
 /// Every system actor.
 pub(crate) const SYSTEM_ACTORS: [SystemActor; 2] = [SystemActor::Reaper, SystemActor::Admin];
 
@@ -122,6 +125,13 @@ pub(crate) fn notices() -> ArrayBuilder {
         .items(one_of(&NOTICE_KINDS, "What a subscriber is told"))
         .unique_items(true)
         .description(Some("Notices, each at most once"))
+}
+pub(crate) fn search_fields() -> ArrayBuilder {
+    ArrayBuilder::new()
+        .items(one_of(&SEARCH_FIELDS, "Where a search hit matched"))
+        .unique_items(true)
+        .min_items(Some(1))
+        .description(Some("Where it matched, in rank order: title, body, notes"))
 }
 pub(crate) fn event_verb() -> Object {
     one_of(&EVENT_VERBS, "What happened")

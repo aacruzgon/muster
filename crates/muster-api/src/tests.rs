@@ -153,3 +153,42 @@ fn the_stream_item_schemas_match_their_snapshot() {
         "the stream item schemas changed; see the doc comment"
     );
 }
+
+#[test]
+fn a_blank_search_is_refused_before_the_database() {
+    for q in ["", "   "] {
+        let params = serde_json::json!({ "q": q });
+        assert!(
+            serde_json::from_value::<SearchParams>(params).is_err(),
+            "{q:?}"
+        );
+    }
+    let ok: SearchParams = serde_json::from_value(serde_json::json!({ "q": "relay" })).unwrap();
+    assert_eq!(ok.q.as_str(), "relay");
+}
+
+#[test]
+fn a_note_hit_is_shown_as_its_task_with_where_it_matched() {
+    let hit = SearchHitView {
+        task: TaskView::from(&held_task()),
+        matched: [muster_core::SearchField::Notes].into(),
+    };
+    let json = serde_json::to_value(SearchResults { hits: vec![hit] }).unwrap();
+    assert_eq!(json["hits"][0]["task"]["id"], "uwb-17");
+    assert_eq!(json["hits"][0]["matched"], serde_json::json!(["notes"]));
+    // No hit carries a claim token, any more than a task list does.
+    assert!(!json.to_string().contains(TOKEN));
+}
+
+#[test]
+fn search_hits_list_where_they_matched_in_rank_order() {
+    let doc = serde_json::to_value(openapi()).unwrap();
+    let matched = &doc["components"]["schemas"]["SearchHitView"]["properties"]["matched"];
+    assert_eq!(
+        matched["items"]["enum"],
+        serde_json::json!(["title", "body", "notes"])
+    );
+    assert_eq!(matched["minItems"], 1);
+    let search = OPERATIONS.iter().find(|op| op.id == "searchTasks").unwrap();
+    assert_eq!(search.response, Some("SearchResults"));
+}

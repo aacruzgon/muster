@@ -4,7 +4,10 @@ use core::num::NonZeroU32;
 use std::collections::BTreeSet;
 
 use jiff::Timestamp;
-use muster_core::{AgentId, ClaimEpoch, ClaimMode, ClaimToken, RenewMode, Repeat, Status, TaskId};
+use muster_core::{
+    AgentId, ClaimEpoch, ClaimMode, ClaimToken, RenewMode, Repeat, SearchField, SearchText, Status,
+    TaskId,
+};
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 
@@ -53,8 +56,10 @@ pub struct ListParams {
 #[serde(deny_unknown_fields)]
 #[into_params(parameter_in = Query)]
 pub struct SearchParams {
-    /// The words to find in titles, bodies and notes.
-    pub q: String,
+    /// The words to find in titles, bodies and notes. Empty or blank text is refused
+    /// (exit 1).
+    #[param(value_type = String, min_length = 1)]
+    pub q: SearchText,
     /// One project, or every project.
     #[param(value_type = Option<String>)]
     pub project: Option<muster_core::ProjectKey>,
@@ -109,7 +114,28 @@ pub struct ImportParams {
     pub from: ImportFormat,
 }
 
-/// A list of tasks: `ready`, `list` and `search`.
+/// `GET /v1/search`'s answer: one hit per task, ranked by where it matched (title,
+/// then body, then notes only), then by score within that, then by id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SearchResults {
+    /// The hits, best first.
+    pub hits: Vec<SearchHitView>,
+}
+
+/// One task a search found. A task found only through its notes is shown as the
+/// task, once, however many of its notes matched, with `matched` saying so.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SearchHitView {
+    /// The task, without its claim token.
+    pub task: TaskView,
+    /// Where it matched.
+    #[schema(schema_with = schema::search_fields)]
+    pub matched: BTreeSet<SearchField>,
+}
+
+/// A list of tasks: `ready` and `list`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TaskList {

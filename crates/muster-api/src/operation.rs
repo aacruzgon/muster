@@ -70,7 +70,7 @@ pub const OPERATIONS: &[Operation] = &[
         "/search",
         "search",
         None,
-        Some("TaskList"),
+        Some("SearchResults"),
     ),
     op(
         "showTask",

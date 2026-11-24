@@ -9,7 +9,8 @@ use muster_core::{
     AgentId, AgentKind, BlockedOn, ClaimEpoch, ClaimMode, ClaimToken, Credential, ExitCode,
     HistoryEntry, HolderRefusal, IdempotencyKey, InvariantViolation, LeaseLost, Link, NotReady,
     Note, NoteKind, Outcome, Priority, Project, ProjectKey, RenewMode, Repeat, RepoMatch,
-    RuleViolation, Status, Subscription, Task, TaskId, TaskKind, Title, Versionstamp,
+    RuleViolation, SearchField, SearchText, Status, Subscription, Task, TaskId, TaskKind, Title,
+    Versionstamp,
 };
 use serde::{Deserialize, Serialize};
 
@@ -224,6 +225,15 @@ pub struct ExpiredLease {
     pub task: TaskId,
     /// Who held it.
     pub holder: AgentId,
+}
+
+/// One task that `search` found, and where it matched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchHit {
+    /// The task. A task found through several of its notes is one hit.
+    pub task: TaskId,
+    /// Where it matched: its title, its body, its notes, or several. Never empty.
+    pub matched: BTreeSet<SearchField>,
 }
 
 /// One commit read from the change feed: its versionstamp and the events it wrote,
@@ -452,13 +462,18 @@ pub trait Store: Send + Sync {
     fn task(&self, id: &TaskId) -> impl Future<Output = StoreResult<Task>> + Send;
     /// Tasks matching a filter, in id order (`ORDER BY id`: project, then number).
     fn tasks(&self, filter: &TaskFilter) -> impl Future<Output = StoreResult<Vec<Task>>> + Send;
-    /// Full-text search over titles, bodies and notes.
+    /// Full-text search over titles, bodies and notes (`title @1@ $q OR body @2@ $q`
+    /// on `task`, `body @1@ $q` on `note`), one hit per task. Hits are ranked by where
+    /// they matched, the first of [`SearchHit::matched`] in [`SearchField`]'s order
+    /// (title, then body, then notes only); within that, by the BM25 score
+    /// (`search::score`) of that field, the best of its notes for a notes-only hit,
+    /// highest first; then by task id (`ORDER BY id`).
     fn search(
         &self,
         project: Option<&ProjectKey>,
-        text: &str,
+        text: &SearchText,
         limit: NonZeroU32,
-    ) -> impl Future<Output = StoreResult<Vec<TaskId>>> + Send;
+    ) -> impl Future<Output = StoreResult<Vec<SearchHit>>> + Send;
     /// The edges around a task, to `depth` hops.
     fn links(
         &self,
