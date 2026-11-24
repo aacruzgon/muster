@@ -208,6 +208,48 @@ async fn a_write_sent_in_full_commits_but_its_answer_is_lost() {
     );
 }
 
+/// The cut keeps the server's side open for its grace, so a write that takes a while to run
+/// still commits. SurrealDB cancels a request whose connection closes, so without the grace
+/// this write would be lost, not committed (T1's audit: removing the grace failed no other
+/// test).
+#[tokio::test]
+async fn a_slow_write_whose_answer_is_lost_still_commits_within_the_grace() {
+    let Some((server, proxy)) = server_and_proxy().await else {
+        return;
+    };
+    let db = connect(&server, &proxy.address()).await;
+    db.query("RETURN 0").await.unwrap().check().unwrap();
+
+    // 100 ms of work, well inside the 300 ms grace.
+    let ((), size) = client_bytes_during(&proxy, async {
+        db.query("SLEEP 100ms; CREATE probe:aaaa SET n = 1")
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+    })
+    .await;
+    proxy.cut_next_after(usize::try_from(size).unwrap());
+    let lost = tokio::time::timeout(
+        Duration::from_secs(10),
+        db.query("SLEEP 100ms; CREATE probe:bbbb SET n = 2"),
+    )
+    .await
+    .unwrap();
+    assert!(lost.is_err(), "the answer was lost");
+    assert_eq!(proxy.cuts(), 1);
+
+    let mut committed = false;
+    for _ in 0..40 {
+        if server.sql("SELECT VALUE n FROM probe:bbbb").await.unwrap() == vec![json!([2])] {
+            committed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(committed, "the slow write committed within the grace");
+}
+
 #[tokio::test]
 async fn a_write_cut_short_is_not_applied() {
     let Some((server, proxy)) = server_and_proxy().await else {
