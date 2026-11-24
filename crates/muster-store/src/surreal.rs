@@ -2265,6 +2265,71 @@ pub(crate) mod tests {
         });
     }
 
+    /// A transaction that runs out of time is released on the server, not left open: each
+    /// store transaction runs on a `clone()` of the session, an attached session of its own,
+    /// and a WebSocket connection takes at most 256 of them (`SURREAL_WEBSOCKET_MAX_ATTACHED_SESSIONS`,
+    /// review N11). 270 timed-out transactions in a row, each with a write in it (a call whose
+    /// deadline passes in `begin` doesn't count), are more than that, so if a timed-out transaction kept its session (neither cancelled nor
+    /// dropped) the next clone couldn't attach and the store would fail until its session was
+    /// replaced; here the same session goes on working, and nothing was committed.
+    #[test]
+    fn timed_out_transactions_are_released_on_the_server() {
+        run(|| async {
+            let Some((server, _direct)) = server_store("1h", SessionPolicy::default()).await else {
+                return;
+            };
+            let mut options = as_user(&server, server.musterd().unwrap());
+            let conn = Connection::open(&options).await.unwrap();
+            options.transaction_timeout = Duration::from_millis(60);
+            let store = SurrealStore::from_connection(conn, options).await.unwrap();
+            set_counter(&store, 0).await;
+            let wrote = AtomicU32::new(0);
+            let wrote = &wrote;
+            let mut calls = 0;
+            while wrote.load(Ordering::SeqCst) < 270 {
+                calls += 1;
+                assert!(
+                    calls < 2000,
+                    "only {} of {calls} calls wrote",
+                    wrote.load(Ordering::SeqCst)
+                );
+                let e = store
+                    .write(|tx| async move {
+                        let result = async {
+                            tx.run(Stmt::new("UPDATE counter:c SET n = 5")).await?;
+                            wrote.fetch_add(1, Ordering::SeqCst);
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                            Ok(())
+                        }
+                        .await;
+                        (tx, result)
+                    })
+                    .await
+                    .unwrap_err();
+                let StoreError::Unavailable(source) = &e else {
+                    panic!("call {calls}: {e:?}");
+                };
+                assert!(
+                    source.downcast_ref::<TransactionTimedOut>().is_some(),
+                    "call {calls}: {source:?}"
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            increment(&store, &AtomicU32::new(0), |_| false)
+                .await
+                .unwrap();
+            assert_eq!(store.generation(), 1, "on the same session");
+            assert_eq!(
+                server
+                    .sql("SELECT VALUE n FROM ONLY counter:c")
+                    .await
+                    .unwrap(),
+                [serde_json::json!(1)],
+                "no timed-out write committed"
+            );
+        });
+    }
+
     /// The deadline bounds the whole call, conflict retries included, not each attempt: every
     /// attempt conflicts and takes 20 ms, well inside the 50 ms bound on its own, but the call
     /// is cut at 50 ms, in its third attempt. Bounded per attempt, all four would run and the
