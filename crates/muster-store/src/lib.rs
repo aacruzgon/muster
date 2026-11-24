@@ -492,9 +492,11 @@ pub trait Store: Send + Sync {
         lease: SignedDuration,
         respond: Respond<'_, Renewed>,
     ) -> impl Future<Output = StoreResult<Written<Renewed>>> + Send;
-    /// Gives a claimed task back, with an optional note; the claim moves to
-    /// `last_claim` as released. Releasing a claim the reaper already ended changes
-    /// nothing and succeeds.
+    /// Gives a claimed task back, with an optional note
+    /// ([`muster_core::decide_holder_action`]); the claim moves to `last_claim` as
+    /// released. Releasing a claim the reaper already ended succeeds and marks that
+    /// `last_claim` released, so a renewal still in flight can't revive it; a token
+    /// that matches no claim is "lease lost".
     fn release(
         &self,
         ctx: &WriteContext,
