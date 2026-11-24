@@ -96,7 +96,7 @@ pub(crate) const EVENT_VERBS: [EventVerb; 14] = [
     EventVerb::Unlinked,
     EventVerb::NoteAdded,
 ];
-/// Everywhere a search can match, in rank order.
+/// Everywhere a search can match, in the order `matched` lists them.
 pub(crate) const SEARCH_FIELDS: [SearchField; 3] =
     [SearchField::Title, SearchField::Body, SearchField::Notes];
 /// Every system actor.
