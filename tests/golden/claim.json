@@ -1,6 +1,6 @@
 {
   "epoch": 1,
-  "lease_until": "2026-01-01T00:00:00Z",
+  "lease_until": "2026-11-24T00:15:00.04Z",
   "mode": "fresh",
   "repeat": "new",
   "task": "uwb-2",

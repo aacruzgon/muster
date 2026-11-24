@@ -70,7 +70,7 @@ Builds and deploys run from the Mac with `cargo xtask deploy` ([Operations](oper
 
 ## Output and exit codes
 
-Every command takes `--json` and prints one JSON document on stdout; errors go to stderr as the API's RFC 9457 problem object, for example `{"type": "https://muster.local/errors/already-claimed", "title": "Already claimed", "status": 409, "code": 3, "task": "uwb-17", "detail": "already claimed by mac:w-build-3"}`. Task documents carry their shape version, `"schema": "muster.task/1"`. The JSON shapes are versioned with the API and covered by golden files, `tests/golden/`: one per command (`claim.json`) and one per documented exit code (`errors/3-claim-held.json`), checked byte for byte with the instants, claim tokens and event ids redacted the same way every time, because agents parse them.
+Every command takes `--json` and prints one JSON document on stdout; errors go to stderr as the API's RFC 9457 problem object, for example `{"type": "https://muster.local/errors/already-claimed", "title": "Already claimed", "status": 409, "code": 3, "task": "uwb-17", "detail": "already claimed by mac:w-build-3"}`. Task documents carry their shape version, `"schema": "muster.task/1"`. The JSON shapes are versioned with the API and covered by golden files, `tests/golden/`: one per command (`claim.json`) and one per documented exit code (`errors/3-claim-held.json`), checked byte for byte with the claim tokens and event ids redacted the same way every time, because agents parse them. Instants are kept: the tests run on a stopped clock, so they are the same on every run.
 
 | Exit | Meaning | Agent should |
 | --- | --- | --- |

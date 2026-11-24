@@ -3,11 +3,11 @@
   "blocked": {
     "on": "external",
     "reason": "waiting for the vendor",
-    "since": "2026-01-01T00:00:00Z"
+    "since": "2026-11-24T00:00:00.04Z"
   },
   "body": "",
   "claim_epoch": 0,
-  "created_at": "2026-01-01T00:00:00Z",
+  "created_at": "2026-11-24T00:00:00.02Z",
   "files": [],
   "id": "uwb-1",
   "kind": "task",
@@ -17,5 +17,5 @@
   "schema": "muster.task/1",
   "status": "blocked",
   "title": "Fix the relay",
-  "updated_at": "2026-01-01T00:00:00Z"
+  "updated_at": "2026-11-24T00:00:00.04Z"
 }

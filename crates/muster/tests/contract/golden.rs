@@ -15,8 +15,6 @@ use serde_json::Value;
 /// The environment variable that makes a test write its golden instead of comparing.
 const UPDATE: &str = "MUSTER_UPDATE_GOLDENS";
 
-/// What a redacted instant is.
-pub(crate) const TIMESTAMP: &str = "2026-01-01T00:00:00Z";
 /// What a redacted claim token is: 64 hexadecimal digits, as a real one is.
 pub(crate) const TOKEN: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 /// What a redacted event id is.
@@ -89,8 +87,13 @@ pub(crate) fn check(name: &str, got: &Value) {
 }
 
 /// `value` with what differs from run to run replaced by the same constants every time:
-/// instants, claim tokens, event ids, the port of a loopback server and the cause an
-/// unreachable server's last attempt ended in.
+/// claim tokens, event ids, the port of a loopback server and the cause an unreachable
+/// server's last attempt ended in.
+///
+/// Instants are kept: the rig's clock is stopped and moved on by the same 10 ms before
+/// every run, so they are the same on every run, and they are what some goldens are for
+/// (`defer --until 2027-01-01` is `2027-01-01T00:00:00Z`; a 15-minute lease ends 15
+/// minutes after the claim).
 pub(crate) fn redact(value: &Value) -> Value {
     redact_at(value, None)
 }
@@ -121,8 +124,6 @@ fn redact_text(text: &str, key: Option<&str>) -> String {
         TOKEN.to_owned()
     } else if is_event_id {
         EVENT_ID.to_owned()
-    } else if text.parse::<jiff::Timestamp>().is_ok() && text.contains('T') {
-        TIMESTAMP.to_owned()
     } else {
         without_cause(&without_port(text))
     }
@@ -182,8 +183,8 @@ mod tests {
             json!({
                 "token": TOKEN,
                 "id": "uwb-3",
-                "created_at": TIMESTAMP,
-                "history": [{"id": EVENT_ID, "at": TIMESTAMP}],
+                "created_at": "2026-11-24T00:00:00.030Z",
+                "history": [{"id": EVENT_ID, "at": "2026-11-24T01:02:03Z"}],
                 "title": "2026-11-24 is a date, not an instant",
                 "detail": "no answer from http://127.0.0.1:PORT within 3s: <cause>",
                 "other_token": token,
