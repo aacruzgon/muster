@@ -1446,23 +1446,44 @@ fn a_lost_answer_is_answered_again_with_the_same_token() {
         let store = SurrealStore::open(as_user(&proxy.address(), server.musterd().unwrap()))
             .await
             .unwrap();
-        let measure = create(&store, "measure").await;
-        let id = create(&store, "relay").await;
-        assert_eq!(id.number.get(), measure.number.get() + 1);
-        store.check_clock().await.unwrap();
+        // The cut counts bytes, so it lands after the commit only if the claim sends what the
+        // measured one did. Under load the bytes can differ (a frame of the SDK's own inside
+        // the claim, such as a ping), and the cut lands before the commit: the store then
+        // retries on a new connection and answers, which is right, but isn't this scenario.
+        // Such a run is tried again with a new task.
+        let mut lost = None;
+        for _ in 0..10 {
+            let measure = create(&store, "measure").await;
+            let id = create(&store, "relay").await;
+            assert_eq!(id.number.get(), measure.number.get() + 1);
+            store.check_clock().await.unwrap();
 
-        // Measure a claim of the same size: a task number of as many digits, a key of as many
-        // characters, the same agent and time.
-        let sent = proxy.bytes_from_client();
-        let _ = claim(&store, A, t0(), &measure, 60).await;
-        let size = proxy.bytes_from_client() - sent;
-        assert!(size > 0);
+            // Measure a claim of the same size: a task number of as many digits, a key of as
+            // many characters, the same agent and time.
+            let sent = proxy.bytes_from_client();
+            let _ = claim(&store, A, t0(), &measure, 60).await;
+            let size = proxy.bytes_from_client() - sent;
+            assert!(size > 0);
 
-        let c = at(A, t0());
-        proxy.cut_next_after(usize::try_from(size).unwrap());
-        let cut = store.claim(&c, by_id(&id, 60), &granted).await;
-        assert_eq!(proxy.cuts(), 1, "the cut fired: {cut:?}");
-        assert!(cut.is_err(), "the answer was lost: {cut:?}");
+            let c = at(A, t0());
+            let cuts = proxy.cuts();
+            proxy.cut_next_after(usize::try_from(size).unwrap());
+            let cut = store.claim(&c, by_id(&id, 60), &granted).await;
+            assert_eq!(proxy.cuts(), cuts + 1, "the cut fired: {cut:?}");
+            match cut {
+                Err(_) => {
+                    lost = Some((id, c));
+                    break;
+                }
+                Ok(w) => {
+                    // The cut came before the commit: the claim was made once, on the retry.
+                    let g = fresh(w);
+                    assert_eq!(g.epoch, epoch(1));
+                    eprintln!("the cut came before the commit; trying again");
+                }
+            }
+        }
+        let (id, c) = lost.expect("a run whose answer was lost");
 
         // The claim committed.
         let mut token = None;
