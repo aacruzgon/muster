@@ -12,11 +12,14 @@
 //! never edit `lib.rs` or `main.rs`:
 //!
 //! - [`routes`], the `/v1` handlers, D2;
-//! - [`reaper`] and [`cleanup`], D3, which also writes the startup wiring marked in
+//! - [`reaper`] and [`cleanup`], D3, whose [`reaper::run`] and [`cleanup::run`]
+//!   [`serve_with_store`] runs beside the API. D3 also writes the startup wiring marked in
 //!   `serve_command`: open the real store, then call [`serve_with_store`];
 //! - [`admin`], D5, behind `musterd admin`, and the admin socket the server runs
 //!   ([`admin::serve_socket`]);
-//! - [`doctor`] and [`metrics`], O2 in Phase 2: [`router`] merges their routes beside D2's.
+//! - [`doctor`] and [`metrics`], O2 in Phase 2: [`router`] merges their routes beside D2's;
+//! - [`notifier`] and [`stream`], R4 in Phase 3: [`serve_with_store`] runs
+//!   [`notifier::run`] beside the reaper, and [`router`] merges the stream's route.
 //!
 //! # The request path
 //!
@@ -33,8 +36,10 @@ pub mod config;
 pub mod doctor;
 pub mod error;
 pub mod metrics;
+pub mod notifier;
 pub mod reaper;
 pub mod routes;
+pub mod stream;
 
 use std::future::Future;
 use std::io;
@@ -147,8 +152,8 @@ async fn serve_command(config_path: &std::path::Path) -> anyhow::Result<ExitCode
 
     // D3 (docs/roadmap.md): the startup wiring onto the real store goes here, and only
     // here. Connect to SurrealDB as `config.database_user` (the password from
-    // `$CREDENTIALS_DIRECTORY/musterd.pass`), retrying with backoff until it answers,
-    // start the reaper and the cleanup, then:
+    // `$CREDENTIALS_DIRECTORY/musterd.pass`), retrying with backoff until it answers, then
+    // (`serve_with_store` starts the reaper, the cleanup and the notifier):
     //
     //     let store = Arc::new(store);
     //     serve_with_store(store, config, auth::local_whois(), tokens).await?;
@@ -294,9 +299,10 @@ impl<S> AppState<S> {
 }
 
 /// The whole server as a router, with no socket: the `/v1` routes ([`routes::router`]),
-/// `/v1/doctor` ([`doctor::router`]), `/metrics` ([`metrics::router`]), the health checks, the problem fallbacks and the layers of the request path. It needs the
-/// request's peer address in its extensions (`ConnectInfo<SocketAddr>`), which [`serve`]
-/// supplies; a test inserts it.
+/// `/v1/doctor` ([`doctor::router`]), `/v1/stream` ([`stream::router`]), `/metrics`
+/// ([`metrics::router`]), the health checks, the problem fallbacks and the layers of the
+/// request path. It needs the request's peer address in its
+/// extensions (`ConnectInfo<SocketAddr>`), which [`serve`] supplies; a test inserts it.
 pub fn router<S, W>(state: AppState<S>, auth: Arc<Auth<W>>) -> Router
 where
     S: Store + 'static,
@@ -309,6 +315,7 @@ where
         .merge(routes::router::<S>())
         .merge(doctor::router::<S>())
         .merge(metrics::router::<S>())
+        .merge(stream::router::<S>())
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
         .layer(middleware::from_fn_with_state(
@@ -346,11 +353,14 @@ where
 }
 
 /// Binds the configured address and serves over `store` until `SIGTERM` or `SIGINT`, with
-/// the admin socket ([`admin::serve_socket`]) beside it: what `musterd serve` does once D3
-/// has opened the real store.
+/// the background tasks beside it from the start: the admin socket
+/// ([`admin::serve_socket`]), the reaper ([`reaper::run`]), the cleanup ([`cleanup::run`])
+/// and the notifier ([`notifier::run`]). They are dropped when the API stops; any of them
+/// returning first stops the server. This is what `musterd serve` does once D3 has opened
+/// the real store.
 ///
 /// # Errors
-/// When the address can't be bound, the server fails or the admin socket fails.
+/// When the address can't be bound, the server fails, or a background task fails or stops.
 pub async fn serve_with_store<S, W>(
     store: Arc<S>,
     config: Config,
@@ -367,16 +377,36 @@ where
         config.bind,
         Arc::new(tokens),
     ));
-    let listener = bind_listener(config.bind, Retry::for_platform(), Backoff::DEFAULT).await?;
-    tracing::info!(address = %config.bind, "listening");
+    let bind = config.bind;
     let state = AppState::new(store, config);
     let admin = admin::serve_socket(state.clone(), Arc::clone(auth.tokens()));
+    let reaper = reaper::run(state.clone());
+    let cleanup = cleanup::run(state.clone());
+    let notifier = notifier::run(state.clone());
+    let api = async move {
+        let listener = bind_listener(bind, Retry::for_platform(), Backoff::DEFAULT).await?;
+        tracing::info!(address = %bind, "listening");
+        serve(listener, state, auth, shutdown_signal()).await?;
+        anyhow::Ok(())
+    };
     tokio::select! {
-        served = serve(listener, state, auth, shutdown_signal()) => served?,
-        failed = admin => failed.context("the admin socket failed")?,
+        served = api => served?,
+        ended = admin => return Err(stopped("the admin socket", ended)),
+        ended = reaper => return Err(stopped("the reaper", ended)),
+        ended = cleanup => return Err(stopped("the cleanup", ended)),
+        ended = notifier => return Err(stopped("the notifier", ended)),
     }
     tracing::info!("stopped");
     Ok(())
+}
+
+/// Why the server stops when a background task ended while the API still ran: its error,
+/// or that it stopped at all, which it never should.
+fn stopped(task: &str, ended: anyhow::Result<()>) -> anyhow::Error {
+    match ended {
+        Ok(()) => anyhow::anyhow!("{task} stopped while the server ran"),
+        Err(error) => error.context(format!("{task} failed")),
+    }
 }
 
 /// Completes on `SIGTERM` (systemd's stop) or `SIGINT` (Ctrl-C).

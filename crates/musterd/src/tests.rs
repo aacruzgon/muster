@@ -755,6 +755,55 @@ fn the_clock_is_replaceable_and_the_vitals_start_in_step() {
     assert_eq!(state.vitals().schema_version(), Some(SchemaVersion(2)));
 }
 
+// ---- The background tasks -----------------------------------------------------------
+
+#[test]
+fn a_background_task_that_ends_stops_the_server_with_a_reason() {
+    // Returning at all is wrong for a task that runs as long as the server: an `Ok` is
+    // still an error, naming the task.
+    let err = stopped("the reaper", Ok(()));
+    assert_eq!(err.to_string(), "the reaper stopped while the server ran");
+    // A failure keeps its cause beneath the task's name.
+    let err = stopped(
+        "the notifier",
+        Err(anyhow::anyhow!("cursor file unreadable")),
+    );
+    assert_eq!(err.to_string(), "the notifier failed");
+    assert_eq!(
+        err.chain().nth(1).map(ToString::to_string).as_deref(),
+        Some("cursor file unreadable")
+    );
+}
+
+#[tokio::test]
+async fn the_background_task_stubs_wait_until_the_server_stops() {
+    let state = AppState::new(Arc::new(StatusOnly::new(StatusIs::Down)), config());
+    let tokens = Arc::new(tokens());
+    let wait = Duration::from_millis(50);
+    assert!(
+        tokio::time::timeout(wait, admin::serve_socket(state.clone(), tokens))
+            .await
+            .is_err()
+    );
+    assert!(
+        tokio::time::timeout(wait, reaper::run(state.clone()))
+            .await
+            .is_err()
+    );
+    assert!(
+        tokio::time::timeout(wait, cleanup::run(state.clone()))
+            .await
+            .is_err()
+    );
+    assert!(
+        tokio::time::timeout(wait, notifier::run(state.clone()))
+            .await
+            .is_err()
+    );
+    // None touched the store.
+    assert_eq!(state.store().other_calls.load(Ordering::SeqCst), 0);
+}
+
 // ---- The bind -----------------------------------------------------------------------
 
 fn loopback(port: u16) -> SocketAddrV4 {
