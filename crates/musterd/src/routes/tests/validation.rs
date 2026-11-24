@@ -268,3 +268,59 @@ async fn query_parameters_are_checked_and_unknown_ones_refused() {
         reply.expect_problem(ExitCode::BadInput);
     }
 }
+
+#[tokio::test]
+async fn a_write_that_takes_no_body_refuses_one_with_fields() {
+    // `unblock`, `unlink` and `unsubscribe` have no body in `OPERATIONS`: a field sent to one
+    // is a mistake, such as a `force` the caller thinks counts, and is refused, not ignored.
+    let app = App::new();
+    app.project().await;
+    let a = app.task("a").await;
+    let b = app.task("b").await;
+    app.post(
+        &format!("/tasks/{a}/links"),
+        &json!({"kind": "blocks", "to": b.to_string()}),
+    )
+    .await
+    .expect(StatusCode::CREATED);
+    app.post(
+        &format!("/tasks/{a}/block"),
+        &json!({"on": "person", "reason": "waiting"}),
+    )
+    .await
+    .expect(StatusCode::OK);
+    let with_field = json!({"force": true});
+    for (method, path) in [
+        (Method::Post, format!("/tasks/{a}/unblock")),
+        (Method::Delete, format!("/tasks/{a}/links/blocks/{b}")),
+        (Method::Delete, "/subscriptions/mac%3Aw1".to_owned()),
+    ] {
+        let reply = app
+            .send(Req::write(method, &path, &with_field).key(&app.fresh_key()))
+            .await;
+        assert!(bad(&reply).contains("force"), "{path}: {}", reply.text());
+        for body in ["[1]", "\"x\"", "3"] {
+            let reply = app
+                .send(Req::new(method, &path).raw(body).key(&app.fresh_key()))
+                .await;
+            bad(&reply);
+        }
+    }
+    // Nothing happened; an empty body, or `{}`, is what they take.
+    let task = app.get(&format!("/tasks/{a}")).await.json();
+    assert_eq!(task["task"]["status"], "blocked", "{task}");
+    assert_eq!(task["links"].as_array().unwrap().len(), 1, "{task}");
+    app.send(Req::new(Method::Post, &format!("/tasks/{a}/unblock")).key(&app.fresh_key()))
+        .await
+        .expect(StatusCode::OK);
+    app.send(
+        Req::write(
+            Method::Delete,
+            &format!("/tasks/{a}/links/blocks/{b}"),
+            &json!({}),
+        )
+        .key(&app.fresh_key()),
+    )
+    .await
+    .expect(StatusCode::NO_CONTENT);
+}

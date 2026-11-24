@@ -254,13 +254,33 @@ impl<S: Send + Sync> FromRequestParts<S> for LinkPath {
 
 // ---- Writes -------------------------------------------------------------------------
 
-/// A body that is read and ignored, for the writes that take none.
+/// The body of a write that takes none: nothing, or `{}`. A field is refused, as
+/// `deny_unknown_fields` refuses one in a real body, so a caller who sends `force` to
+/// `unblock` learns it doesn't count.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct NoBody;
 
 impl<'de> serde::Deserialize<'de> for NoBody {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        serde::de::IgnoredAny::deserialize(d).map(|_| Self)
+        struct Empty;
+        impl<'de> serde::de::Visitor<'de> for Empty {
+            type Value = NoBody;
+            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str("no body, or an empty object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<NoBody, A::Error> {
+                match map.next_key::<String>()? {
+                    None => Ok(NoBody),
+                    Some(key) => Err(serde::de::Error::custom(format!(
+                        "this write takes no body, and {key} isn't a field"
+                    ))),
+                }
+            }
+        }
+        d.deserialize_map(Empty)
     }
 }
 
