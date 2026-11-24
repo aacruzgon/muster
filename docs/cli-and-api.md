@@ -65,6 +65,7 @@ Every command takes `--json` and prints one JSON document on stdout; errors go t
 | 6 | Server unreachable or timed out | Report; don't work around it |
 | 7 | Version mismatch between CLI and server | Update the CLI |
 | 8 | Not authorized: a missing or wrong machine token, a refused Tailscale peer, or an agent whose machine isn't the token's | Report; don't work around it |
+| 9 | Internal error: the server found a record that breaks an invariant, a bug in Muster rather than the caller's fault. Not retryable | Report it; don't change the command |
 
 ## The HTTP API
 
@@ -75,7 +76,7 @@ The API is defined by an [OpenAPI 3.2](https://spec.openapis.org/oas/v3.2) docum
 - **Responses are checked too.** The API contract tests ([Testing](testing.md)) validate every response body against its schema in the spec, besides the snapshot tests.
 - **Resources.** `muster_api::OPERATIONS` lists every operation with its method, path, `operationId` (named for the CLI command it serves, such as `claimTask`), body and response types: `/ready`, `/tasks`, `/tasks/{id}` (show, `PATCH` edit), `/tasks/{id}/graph`, `/tasks/{id}/links` (and `DELETE /tasks/{id}/links/{kind}/{to}`), `/tasks/{id}/claim`, `/claims` (the top ready task), `/tasks/{id}/renew`, `/release`, `/close`, `/block`, `/unblock`, `/reopen`, `/defer`, `/notes`, `/search`, `/events`, `/stream`, `/projects`, `/projects/{key}/repos`, `/subscriptions`, `/import`, `/export`, `/status` and `/doctor`. `openapi.yaml` is the complete reference.
 - **No claim token in task responses.** Tasks are sent as `TaskView`, which shows a claim's agent, epoch and lease end but never its token. Only the answer to a claim carries a token, to the claimer.
-- **Errors** follow [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) problem details (`application/problem+json`): `type`, `title`, `status` and `detail`, plus `code` (the CLI's exit code) and `task`. The CLI prints the same object on stderr with `--json`. Busy answers carry `Retry-After: 1`.
+- **Errors** follow [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) problem details (`application/problem+json`): `type`, `title`, `status` and `detail`, plus `code` (the CLI's exit code, 1 to 9) and `task`. Each exit code has one problem type and HTTP status (`muster_api::Problem`); exit 9 is `internal`, 500. The CLI prints the same object on stderr with `--json`. Busy answers carry `Retry-After: 1`.
 - **Writes** take an `Idempotency-Key` header, following the IETF draft (-09), which makes its value a Structured Field String, so it is quoted: `Idempotency-Key: "6f1c…"`. It is the idempotency key of [Concurrency](concurrency.md#retries-and-timeouts): a repeat by the same agent with the same request gets the first response back unchanged; the same key with a different request is refused with 422 (exit 1).
 - **Request headers.** `Muster-Agent` names the agent (`mac:w-build-3`), and its machine must be the token's. `Muster-Agent-Kind` (`claude`, `codex`, `human`), `Muster-Agent-Model` and `Muster-Agent-Run` (the `rex-agent` run) describe it; `Muster-CLI-Version` gives the CLI's version.
 - **Auth** is a bearer security scheme (the machine token), declared once in the spec and required on every operation, and on `/metrics`; only the health checks are open.
