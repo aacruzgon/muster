@@ -10,6 +10,9 @@
 //! project list, which rarely changes, and only a fresh copy is used: a copy older than
 //! 60 seconds is fetched again, and a server that can't be reached is never answered
 //! from the cache (docs/topology.md). `project add` and `project map` throw it away.
+//!
+//! Each server has its own file, and the file names the server it came from, so a CLI
+//! pointed at another `musterd` never reads the first one's projects.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -21,13 +24,32 @@ use serde::{Deserialize, Serialize};
 
 use super::Host;
 use crate::commands::Context;
+use crate::config::ServerUrl;
 use crate::error::CliError;
 
 /// How long a fetched project list is used.
 const FRESH_FOR: SignedDuration = SignedDuration::from_secs(60);
 
-/// The cache's file name, in the cache directory.
-const CACHE_FILE: &str = "projects.json";
+/// The start of a cache file's name, in the cache directory: `projects-<server>.json`.
+const CACHE_PREFIX: &str = "projects-";
+
+/// The cache file's name for `server`: its host and port, with anything but letters,
+/// digits, `.` and `-` written `_` (`projects-100.99.23.103_7070.json`). The file also
+/// names the server in full, so two that spell alike are still told apart.
+pub(in crate::commands) fn cache_file(server: &ServerUrl) -> String {
+    let authority = server.as_str().trim_start_matches("http://");
+    let safe: String = authority
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("{CACHE_PREFIX}{safe}.json")
+}
 
 /// A checkout: its root on this machine, and its `origin` remote, if it has one.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -107,37 +129,45 @@ pub(in crate::commands) fn project_of(
         .map(|p| p.key.clone())
 }
 
-/// The cached list and when it was fetched.
+/// The cached list, which server it came from, and when it was fetched.
 #[derive(Debug, Serialize, Deserialize)]
 struct Cached {
+    server: String,
     fetched_at: Timestamp,
     projects: Vec<ProjectView>,
 }
 
-fn cache_path(host: &Host<'_>) -> Option<PathBuf> {
-    host.cache.map(|dir| dir.join(CACHE_FILE))
+fn cache_path(ctx: &Context, host: &Host<'_>) -> Option<PathBuf> {
+    host.cache.map(|dir| dir.join(cache_file(ctx.server())))
 }
 
-/// The cached list, if there is one no older than 60 seconds at `now`. A file that is
-/// missing, unreadable, from the future (a clock set back) or not a cache is no cache.
-fn read_cache(path: &Path, now: Timestamp) -> Option<Vec<ProjectView>> {
+/// `server`'s cached list, if there is one no older than 60 seconds at `now`. A file
+/// that is missing, unreadable, from the future (a clock set back), another server's or
+/// not a cache is no cache.
+fn read_cache(path: &Path, server: &ServerUrl, now: Timestamp) -> Option<Vec<ProjectView>> {
     let cached: Cached = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
     let age = now.duration_since(cached.fetched_at);
-    (SignedDuration::ZERO <= age && age < FRESH_FOR).then_some(cached.projects)
+    (cached.server == server.as_str() && SignedDuration::ZERO <= age && age < FRESH_FOR)
+        .then_some(cached.projects)
 }
 
 /// Keeps `projects`, written beside the cache and moved into place, so a reader never
 /// sees half a file. A cache that can't be written is only a cache that isn't there.
-fn write_cache(path: &Path, now: Timestamp, projects: &[ProjectView]) {
+fn write_cache(path: &Path, server: &ServerUrl, now: Timestamp, projects: &[ProjectView]) {
     let cached = Cached {
+        server: server.as_str().to_owned(),
         fetched_at: now,
         projects: projects.to_vec(),
     };
     let Ok(bytes) = serde_json::to_vec(&cached) else {
         return;
     };
-    let Some(dir) = path.parent() else { return };
-    let temporary = dir.join(format!("{CACHE_FILE}.{}", std::process::id()));
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        return;
+    };
+    let mut temporary = name.to_owned();
+    temporary.push(format!(".{}", std::process::id()));
+    let temporary = dir.join(temporary);
     let written = std::fs::create_dir_all(dir)
         .and_then(|()| std::fs::write(&temporary, bytes))
         .and_then(|()| std::fs::rename(&temporary, path));
@@ -146,9 +176,9 @@ fn write_cache(path: &Path, now: Timestamp, projects: &[ProjectView]) {
     }
 }
 
-/// Throws the cached list away, after a write that changes it.
-pub(in crate::commands) fn forget(host: &Host<'_>) {
-    if let Some(path) = cache_path(host) {
+/// Throws the server's cached list away, after a write that changes it.
+pub(in crate::commands) fn forget(ctx: &Context, host: &Host<'_>) {
+    if let Some(path) = cache_path(ctx, host) {
         let _ = std::fs::remove_file(path);
     }
 }
@@ -162,13 +192,16 @@ pub(in crate::commands) fn projects(
     host: &Host<'_>,
     now: Timestamp,
 ) -> Result<Vec<ProjectView>, CliError> {
-    let path = cache_path(host);
-    if let Some(fresh) = path.as_deref().and_then(|p| read_cache(p, now)) {
+    let path = cache_path(ctx, host);
+    if let Some(fresh) = path
+        .as_deref()
+        .and_then(|p| read_cache(p, ctx.server(), now))
+    {
         return Ok(fresh);
     }
     let list: ProjectList = ctx.client.read("/projects", &[])?;
     if let Some(path) = &path {
-        write_cache(path, now, &list.projects);
+        write_cache(path, ctx.server(), now, &list.projects);
     }
     Ok(list.projects)
 }
@@ -183,8 +216,8 @@ pub(in crate::commands) fn fetch_projects(
     now: Timestamp,
 ) -> Result<Vec<ProjectView>, CliError> {
     let list: ProjectList = ctx.client.read("/projects", &[])?;
-    if let Some(path) = cache_path(host) {
-        write_cache(&path, now, &list.projects);
+    if let Some(path) = cache_path(ctx, host) {
+        write_cache(&path, ctx.server(), now, &list.projects);
     }
     Ok(list.projects)
 }
@@ -343,10 +376,14 @@ mod tests {
         "2026-11-24T12:00:00Z".parse().unwrap()
     }
 
+    fn server() -> ServerUrl {
+        "http://100.99.23.103:7070".parse().unwrap()
+    }
+
     fn cache_with(fetched_at: Timestamp) -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("nested").join(CACHE_FILE);
-        write_cache(&file, fetched_at, &[project("uwb", vec![])]);
+        let file = dir.path().join("nested").join(cache_file(&server()));
+        write_cache(&file, &server(), fetched_at, &[project("uwb", vec![])]);
         (dir, file)
     }
 
@@ -362,38 +399,53 @@ mod tests {
             (3600, false),
         ] {
             let (_dir, file) = cache_with(at(age));
-            assert_eq!(read_cache(&file, now()).is_some(), fresh, "{age} s old");
+            assert_eq!(
+                read_cache(&file, &server(), now()).is_some(),
+                fresh,
+                "{age} s old"
+            );
         }
         // Written at a time that hasn't come (the clock was set back): not trusted.
         let (_dir, file) = cache_with(now() + SignedDuration::from_secs(5));
-        assert!(read_cache(&file, now()).is_none());
+        assert!(read_cache(&file, &server(), now()).is_none());
     }
 
     #[test]
     fn a_cache_that_is_missing_or_garbage_is_no_cache_and_a_write_that_fails_is_ignored() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(read_cache(&dir.path().join("none.json"), now()).is_none());
+        assert!(read_cache(&dir.path().join("none.json"), &server(), now()).is_none());
         let garbage = dir.path().join("garbage.json");
         std::fs::write(&garbage, "{\"fetched_at\": 1").unwrap();
-        assert!(read_cache(&garbage, now()).is_none());
+        assert!(read_cache(&garbage, &server(), now()).is_none());
         // A cache directory that is a file: nothing is written, nothing fails.
         let blocked = dir.path().join("blocked");
         std::fs::write(&blocked, "x").unwrap();
-        write_cache(&blocked.join(CACHE_FILE), now(), &[]);
+        write_cache(&blocked.join(cache_file(&server())), &server(), now(), &[]);
         assert!(blocked.is_file());
     }
 
     #[test]
     fn a_cache_is_rewritten_whole_and_leaves_no_temporary_file() {
         let (dir, file) = cache_with(now());
-        write_cache(&file, now(), &[project("web", vec![])]);
-        let list = read_cache(&file, now()).unwrap();
+        write_cache(&file, &server(), now(), &[project("web", vec![])]);
+        let list = read_cache(&file, &server(), now()).unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].key.to_string(), "web");
         let names: Vec<_> = std::fs::read_dir(dir.path().join("nested"))
             .unwrap()
             .map(|e| e.unwrap().file_name())
             .collect();
-        assert_eq!(names, [std::ffi::OsString::from(CACHE_FILE)]);
+        assert_eq!(names, [std::ffi::OsString::from(cache_file(&server()))]);
+    }
+
+    #[test]
+    fn each_server_has_its_own_cache_and_never_reads_anothers() {
+        let other: ServerUrl = "http://127.0.0.1:7070".parse().unwrap();
+        assert_eq!(cache_file(&server()), "projects-100.99.23.103_7070.json");
+        assert_ne!(cache_file(&server()), cache_file(&other));
+        // Another server's list, even under this server's file name, is no cache.
+        let (_dir, file) = cache_with(now());
+        assert!(read_cache(&file, &other, now()).is_none());
+        assert!(read_cache(&file, &server(), now()).is_some());
     }
 }

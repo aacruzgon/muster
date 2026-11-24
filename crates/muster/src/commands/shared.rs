@@ -466,7 +466,7 @@ mod tests {
     #[test]
     fn the_project_list_is_cached_for_60_seconds_and_forgotten_by_a_write() {
         let rig = mapped_rig();
-        let cache = rig.cache().join("projects.json");
+        let cache = rig.cache().join(repo::cache_file(rig.context().server()));
         // `project map` forgot the cache; the first lookup writes it.
         assert!(!cache.exists());
         assert_eq!(created_in(&rig, &Env::default()), "uwb-1");
@@ -500,6 +500,24 @@ mod tests {
         // `project list` always asks, and keeps the answer.
         rig.run(&["project", "list"]).out();
         assert!(cache.is_file());
+    }
+
+    #[test]
+    fn a_cli_pointed_at_another_server_never_reads_the_first_ones_cache() {
+        // This machine's repo maps to `uwb` on the first server, and the same remote to
+        // `web` on the second.
+        let rig = mapped_rig();
+        assert_eq!(created_in(&rig, &Env::default()), "uwb-1");
+        let other = Rig::new();
+        other.add_project("web");
+        other.init_repo(Some("git@github.com:aacruzgon/uwb.git"));
+        other.run(&["project", "map", "web"]).out();
+        // Within the 60 s, `config.toml` now names the second server: its own mapping
+        // answers, not the first server's cached list.
+        rig.point_at_server_of(&other);
+        assert_eq!(created_in(&rig, &Env::default()), "web-1");
+        let files = std::fs::read_dir(rig.cache()).unwrap().count();
+        assert_eq!(files, 2, "one cache file per server");
     }
 
     #[test]

@@ -33,7 +33,7 @@ pub(super) fn execute(
                 name: ProjectName::new(name.as_str()).map_err(CommandError::ProjectName)?,
             };
             let project: ProjectView = shared::post(ctx, "/projects", &body)?;
-            repo::forget(host);
+            repo::forget(ctx, host);
             host.emit(ctx.json, &project, |out| {
                 format::project(out, "added", &project)
             })
@@ -57,7 +57,7 @@ pub(super) fn execute(
             };
             let body = MapRepoBody { repo: repo_view };
             let project: ProjectView = shared::post(ctx, &format!("/projects/{key}/repos"), &body)?;
-            repo::forget(host);
+            repo::forget(ctx, host);
             host.emit(ctx.json, &project, |out| {
                 format::project(out, "mapped", &project)
             })
