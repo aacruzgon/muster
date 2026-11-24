@@ -33,7 +33,7 @@ Add `contract` to a change to a shared contract (core types, the `Store` trait, 
 
 | Job | Runs | Required |
 | --- | --- | --- |
-| `check` | `cargo fmt --check`, clippy with `-D warnings`, the tests, `cargo doc` with `-D warnings` ([checks](rust-style.md#checks)), all `--locked`, on Linux | yes |
+| `check` | `cargo fmt --check`, clippy with `-D warnings`, the tests, `cargo doc` with `-D warnings` ([checks](rust-style.md#checks)), all `--locked`, on Linux. Before the tests it installs SurrealDB 4.0.1 from its GitHub release, checked against a SHA-256 recorded in `ci.yml`, and sets `MUSTER_SURREAL_BIN` and `MUSTER_REQUIRE_SURREAL=1`, so the tests that need a server fail, not skip, if it is missing ([testing](../testing.md#fault-injection)) | yes |
 | `deny` | `cargo deny`: advisories, licences, duplicate crates, sources (`deny.toml`) | yes |
 | `links` | every relative link and anchor in the Markdown, offline (lychee) | yes |
 
