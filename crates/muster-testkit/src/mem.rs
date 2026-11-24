@@ -59,10 +59,10 @@ use muster_core::{
     ClaimToken, Closure, Credential, EventId, EventTask, EventVerb, ExpiryDecision, HistoryEntry,
     HistoryPosition, HolderAction, HolderDecision, IdError, IdempotencyKey, LastClaim, Lease,
     LeaseLost, LeasePolicy, Link, LinkKind, Machine, Note, NoteKind, Outcome, Project, ProjectKey,
-    ProjectName, Readiness, ReadinessFacts, RenewDecision, RenewMode, Repeat, RepoMatch, Revision,
-    SearchField, SearchText, Status, Subscription, SystemActor, Task, TaskId, TaskParts, TaskState,
-    Versionstamp, assess, decide_claim, decide_edit, decide_expire_all, decide_expiry,
-    decide_holder_action, decide_renewal, transition,
+    ProjectName, Readiness, ReadinessFacts, RenewDecision, RenewMode, Repeat, RepoMatch,
+    RepoRemote, Revision, SearchField, SearchText, Status, Subscription, SystemActor, Task, TaskId,
+    TaskParts, TaskState, Versionstamp, assess, decide_claim, decide_edit, decide_expire_all,
+    decide_expiry, decide_holder_action, decide_renewal, transition,
 };
 use muster_store::{
     AgentReport, BlockRequest, ChangeSet, ClaimGranted, ClaimRequest, ClaimTarget, CloseRequest,
@@ -128,67 +128,13 @@ fn not_found_task(id: &TaskId) -> StoreError {
     StoreError::NotFound(Missing::Task(id.clone()))
 }
 
-/// The hosts known to treat the path of a repository as case-insensitive. Any other host,
-/// a self-hosted server above all, may be case-sensitive, so its paths are compared as
-/// they are.
-const CASE_INSENSITIVE_PATHS: [&str; 4] =
-    ["github.com", "gitlab.com", "codeberg.org", "bitbucket.org"];
-
-/// A remote URL in one spelling: no scheme, user or port, `/` between the host and the
-/// path, no trailing `/` or `.git`, the host in lower case and the path in lower case
-/// only on a host in [`CASE_INSENSITIVE_PATHS`].
-///
-/// The CLI's `canonical_remote` (`crates/muster/src/commands/shared/repo.rs`) is the same
-/// rule, and a test there holds the two equal ([`same_remote`]). It is repeated here
-/// because the CLI doesn't depend on a store and the store doesn't depend on the API
-/// crate. SurrealDB's store (S6) has to apply the same rule.
-fn canonical_remote(url: &str) -> String {
-    let url = url.trim();
-    let (scheme, rest) = url
-        .split_once("://")
-        .map_or((false, url), |(_, rest)| (true, rest));
-    let rest = match rest.split_once('@') {
-        Some((user, after)) if !user.contains('/') => after,
-        _ => rest,
-    };
-    let (host, path) = if scheme {
-        let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
-        let host = match host.rsplit_once(':') {
-            Some((name, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
-                name
-            }
-            _ => host,
-        };
-        (host, path.trim_start_matches('/'))
-    } else {
-        match rest.find(['/', ':']) {
-            Some(at) => (&rest[..at], rest[at + 1..].trim_start_matches('/')),
-            None => (rest, ""),
-        }
-    };
-    let host = host.to_lowercase();
-    let path = path.trim_end_matches('/');
-    let path = if CASE_INSENSITIVE_PATHS.contains(&host.as_str()) {
-        path.to_lowercase()
-    } else {
-        path.to_owned()
-    };
-    let path = path.strip_suffix(".git").unwrap_or(&path);
-    format!("{host}/{path}")
-}
-
-/// Whether two remote URLs name one repository under its host's rule: the host ignores
-/// case, the path only on `github.com`, `gitlab.com`, `codeberg.org` and `bitbucket.org`,
-/// and the transport, user, port, a trailing `/` and `.git` never matter.
-pub fn same_remote(a: &str, b: &str) -> bool {
-    canonical_remote(a) == canonical_remote(b)
-}
-
-/// Whether two mappings are one: remotes under [`same_remote`], paths on one machine
+/// Whether two mappings are one: remotes under [`RepoRemote`]'s rule, paths on one machine
 /// exactly.
 fn same_repo(a: &RepoMatch, b: &RepoMatch) -> bool {
     match (a, b) {
-        (RepoMatch::Remote { url: a }, RepoMatch::Remote { url: b }) => same_remote(a, b),
+        (RepoMatch::Remote { url: a }, RepoMatch::Remote { url: b }) => {
+            RepoRemote::new(a) == RepoRemote::new(b)
+        }
         _ => a == b,
     }
 }

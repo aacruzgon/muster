@@ -972,8 +972,6 @@ proptest! {
         let known = CASE_INSENSITIVE.contains(&host.to_lowercase().as_str());
         let same_path = if known { path.to_lowercase() == toggled.to_lowercase() } else { path == toggled };
         let expected = host.to_lowercase() == other.to_lowercase() && same_path;
-        prop_assert_eq!(muster_testkit::mem::same_remote(&a, &b), expected, "{} / {}", a, b);
-
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
         let refused = rt.block_on(async {
             let clock = MemClock::new(t0());
