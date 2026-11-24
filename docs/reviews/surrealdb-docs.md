@@ -2,7 +2,7 @@
 
 The design rests on SurrealDB 4.0.1, its upgrade notes, its source and six Phase 0 spikes, but until now it cited one page of the official manual ([Sources](../sources.md)). This review reads the manual against every SurrealDB claim in `docs/`, the ADRs, the spikes and their audits, `schema/` and `crates/muster-store/` (on `main`, and on `agent/s1` at `1201c47`, PR #32), and tests on 4.0.1 wherever the manual and the design disagree or the manual is unclear.
 
-**Result:** 2 must-fix findings, 7 design questions, 21 notes, and 38 groups of claims confirmed. The must-fix findings: the `EDITOR` role that `musterd` signs in as can redefine and drop every table (S1's audit was right, and it goes further than defining tables), and a restore onto an empty data directory has no root user to import with unless the SurrealDB unit creates one.
+**Result:** 2 must-fix findings, 7 design questions, 22 notes, and 38 groups of claims confirmed. The must-fix findings: the `EDITOR` role that `musterd` signs in as can redefine and drop every table (S1's audit was right, and it goes further than defining tables), and a restore onto an empty data directory has no root user to import with unless the SurrealDB unit creates one.
 
 ## How this was done
 
@@ -16,15 +16,15 @@ The design rests on SurrealDB 4.0.1, its upgrade notes, its source and six Phase
 | --- | --- | --- | --- |
 | [M1](#m1-the-editor-role-can-redefine-and-drop-every-table) | must-fix | `musterd` (`EDITOR`) can define, alter and remove tables, fields, indexes, events and analyzers, `REMOVE TABLE task` included | S1, D3, D5, O1, B1 |
 | [M2](#m2-a-fresh-data-directory-has-no-root-user) | must-fix | A restore starts SurrealDB on an empty directory, which has no root user unless the unit passes initial credentials | O1, B2, D5 |
-| [Q1](#q1-select--for-update-instead-of-the-dependants-rev-bumps) | design question | `SELECT ... FOR UPDATE` (3.3+) could replace the reopen, block and defer bumps of every dependant's `rev` | S4, S5, T2 |
+| [Q1](#q1-select--for-update-instead-of-the-dependants-rev-bumps) | design question | `SELECT ... FOR UPDATE` (3.3+), on both sides, could replace the reopen, block and defer bumps of every dependant's `rev` | S4, S5, T2 |
 | [Q2](#q2-a-strict-database) | design question | `DEFINE DATABASE main STRICT` refuses writes to undefined tables, which would have caught P0.2's and P0.6's silent schemaless tables | S1, D5, B1 |
 | [Q3](#q3-database-level-guards-for-events-and-tasks) | design question | Synchronous `DEFINE EVENT`s can refuse an update or delete of an event and a delete of a task, even from `musterd` | S1, B3 |
 | [Q4](#q4-what-a-multi-word-search-matches) | design question | `@@` needs every word in one field, so words split between title and body match nothing | S6, C2 |
 | [Q5](#q5-migrations-while-musterd-is-running) | design question | `cargo xtask deploy` migrates while the old `musterd` still writes; 4.0 index builds make those writes wait or conflict | D5, O1 |
 | [Q6](#q6-surrealkvs-memory-defaults-and-n9) | design question | On the PC, SurrealKV's defaults are a 32.6 GB block cache and a 1 GiB memtable, against N9's 1 GB | O1 |
-| [Q7](#q7-timeouts-on-musterds-connection) | design question | Neither the server nor the store sets a query or transaction timeout | S1, D3 |
+| [Q7](#q7-timeouts-on-musterds-connection) | design question | Neither the server nor the store sets a query or transaction timeout; over `ws://`, only the store's own timeout bounds a client-side transaction | S1, D3 |
 
-Notes N1–N21 and the confirmed claims follow the design questions.
+Notes N1–N22 and the confirmed claims follow the design questions. Lines that begin "audit:", and N22, were added by the audit of PR #35, which reran the tests independently.
 
 ## Must-fix
 
@@ -96,7 +96,19 @@ BEGIN READ ONLY; SELECT * FROM ONLY t:a FOR UPDATE   -> ERR "Couldn't write to a
 SELECT * FROM t WHERE status = 'open' FOR UPDATE     -> ERR "SELECT ... FOR UPDATE requires record ids as targets"
 ```
 
-**Verdict: design question.** A claim that reads each blocker and the parent `FOR UPDATE` conflicts with a reopen, block or defer of any of them, so those transitions would stop writing every dependant (fewer conflicts, no `rev` bumps without an event, no change-feed entries for untouched tasks). It doesn't cover a new edge: the claim finds its blockers through a predicate over `blocks`, so `link a blocks b` must still bump `b`. The bumps are proven at P0.5's scale and `FOR UPDATE` isn't; T2's controls would have to show it the same way. **Affects:** S4, S5, T2, `docs/concurrency.md`.
+**Verdict: design question.** A claim that reads each blocker and the parent `FOR UPDATE` conflicts with a reopen, block or defer of any of them that commits first. In the other order it doesn't: a reopen that began before the claim and commits after it succeeds, and its snapshot showed the dependant still `open`, so the rule that "a task already in progress when a blocker reopens keeps its claim, and the orchestrator is told" ([`docs/concurrency.md:22`](../concurrency.md)) would lose the notice. The transition must therefore also read each dependant and child `FOR UPDATE`, which it already reads to find them. With both sides locked, those transitions would stop writing every dependant (fewer conflicts, no `rev` bumps without an event, no change-feed entries for untouched tasks). It doesn't cover a new edge: the claim finds its blockers through a predicate over `blocks`, so `link a blocks b` must still bump `b`. The bumps are proven at P0.5's scale and `FOR UPDATE` isn't; T2's controls would have to show it the same way, in both commit orders. **Affects:** S4, S5, T2, `docs/concurrency.md`.
+
+audit: rerun on 4.0.1 with `t:a` closed, `t:b` open, two runs per case. The claim reads `t:a` and writes `t:b`, and the reopen writes `t:a`. One transaction sleeps 800 ms, and the other starts 300 ms in and commits first:
+
+```
+plain read,              reopen commits first: both commit; t:a open, t:b in_progress   <- the write skew
+plain read,              claim commits first:  both commit; t:a open, t:b in_progress
+claim FOR UPDATE,        reopen commits first: claim ERR "Transaction write conflict"; t:b open
+claim FOR UPDATE,        claim commits first:  both commit; t:a open, t:b in_progress   <- the reopen saw t:b open
+both FOR UPDATE,         reopen commits first: claim ERR "Transaction write conflict"; t:b open
+both FOR UPDATE,         claim commits first:  reopen ERR "Transaction write conflict"; t:a closed, t:b in_progress
+("both": the reopen also reads t:b FOR UPDATE)
+```
 
 ### Q2. A `STRICT` database
 
@@ -114,11 +126,13 @@ viewer export: exit 0; it carries "DEFINE DATABASE OVERWRITE $session.db STRICT 
 surreal import of it as root into a fresh server: exit 0, compatibility 4, STRICT kept
 ```
 
-**Verdict: design question.** It costs one keyword at setup and catches the class of mistake two spikes found. The restore already imports as root, so the `OVERWRITE` line changes nothing there; `muster_admin` alone could no longer import such a dump. **Affects:** S1 or D5 (whoever defines the database), B1, `docs/data-model.md`.
+**Verdict: design question.** It costs one keyword at setup and catches the class of mistake two spikes found. The restore already imports as root, so the `OVERWRITE` line changes nothing there; `muster_admin` alone could no longer import such a dump cleanly. **Affects:** S1 or D5 (whoever defines the database), B1, `docs/data-model.md`.
+
+audit: rerun with the design's export command (`--users false`). The misspelled `CREATE`, `DEFINE INDEX` and `RELATE` were refused, as was `SELECT * FROM nosuch`. The viewer's export carried `DEFINE DATABASE OVERWRITE $session.db STRICT COMPATIBILITY 4`, and root imported it into a fresh server with exit 0, 2 of 2 tasks and `STRICT` kept. As `muster_admin`, the import refused the `OVERWRITE` line with `IAM error: Not enough permissions` and exited 1, but still imported the rest (N2). An export with `--database-definition false` leaves the line out, and `muster_admin` then imported it with exit 0. A `STRICT` database doesn't stop `musterd` defining a table of its own (`DEFINE TABLE ed_new` succeeded: M1).
 
 ### Q3. Database-level guards for events and tasks
 
-**The design.** "Events are written only, never updated" and "No task is ever deleted" are rules of the store's code and tests ([`docs/data-model.md:30`](../data-model.md), [`:170`](../data-model.md)).
+**The design.** "Events are written only, never updated" and "No task is ever deleted" are rules of the store's code and tests ([`docs/data-model.md:170`](../data-model.md), [`:30`](../data-model.md)).
 
 **The manual.** [DEFINE EVENT](https://surrealdb.com/docs/reference/query-language/statements/define/event#async-events): a synchronous event "runs inside transaction 1 ... so if the event fails the write rolls back too". [Export, `OPTION IMPORT`](https://surrealdb.com/docs/reference/cli/db/commands/export#option-import-keyword): an import disables events.
 
@@ -133,6 +147,28 @@ REMOVE EVENT append_only ON event -> OK   (M1: the editor can remove the guard)
 ```
 
 **Verdict: design question.** It turns two code rules into database rules that hold against a bug, not against M1's worst case. B3's monthly job deletes old events, so the guard would need to allow that (`WHEN $event = 'UPDATE' OR ($event = 'DELETE' AND $before.at > time::now() - 365d)`) or the job would remove and redefine it (that condition is untested). Each event costs a little on every write. **Affects:** S1 (the schema), B3.
+
+audit: the archive exception works as written. Defined as `muster_admin`:
+
+```
+DEFINE EVENT append_only ON event
+  WHEN $event = 'UPDATE' OR ($event = 'DELETE' AND $before.at > time::now() - 365d)
+  THEN { THROW 'events are append-only' };
+```
+
+`INFO FOR TABLE` reads it back with `- 1y`. Then, as `musterd`:
+
+```
+UPDATE event:new SET ..., UPSERT, INSERT ... ON DUPLICATE KEY UPDATE, UPDATE ... MERGE -> ERR "events are append-only"
+UPDATE of an event 400 days old                                                     -> ERR (UPDATE is always refused)
+DELETE of an event at now, now - 364d, now + 1d                                     -> ERR
+DELETE of an event at now - 366d (also inside BEGIN ... COMMIT)                     -> OK
+DELETE event WHERE at < time::now() - 365d   (the archive job's delete)             -> OK, every old event gone
+DELETE event   (old and new together)                                               -> ERR, nothing deleted
+DELETE task:['uwb', 1] with no_task_delete                                          -> ERR; inside BEGIN, the COMMIT fails
+```
+
+`event.at` is `musterd`'s clock, and `time::now()` is SurrealDB's. Both run on the PC. The job computes its cut-off before the guard evaluates `time::now()`, so every event the job selects is also older than the guard's cut-off. The guard's cut-off must not be later than the job's: with 365 days in both, it isn't.
 
 ### Q4. What a multi-word search matches
 
@@ -157,11 +193,11 @@ title @OR@ 'relay outage'    -> tasks 1 and 2
 
 **The design.** "`cargo xtask deploy` ... runs `musterd admin migrate` there, restarts `musterd`" ([`docs/operations.md:90`](../operations.md)), so the old `musterd` serves agents while the schema changes.
 
-**The manual.** [Transactions, write conflicts and retries](https://surrealdb.com/docs/learn/querying/concepts-and-guides/transactions#write-conflicts-and-retries): "Defining or rebuilding an index can also cause a retryable conflict ... a build waits for the write transactions that began before the index was defined or rebuilt, for up to 60 seconds", and while a transaction that defined an index is open, "writes to that table from other sessions on the same node wait for it to end, for at most 60 seconds". [3.x to 4.0](https://surrealdb.com/docs/operate/upgrading/3x-to-4x#a-blocking-define-index-commits-before-its-build): a `DEFINE INDEX OVERWRITE` "builds inside its own transaction". [DEFINE FIELD, while a migration runs](https://surrealdb.com/docs/reference/query-language/statements/define/field#while-a-migration-runs): a write that conflicts with the rewrite job's batch "fails with a retryable error".
+**The manual.** [Transactions, write conflicts and retries](https://surrealdb.com/docs/learn/querying/concepts-and-guides/transactions#write-conflicts-and-retries): "Defining or rebuilding an index can also cause a retryable conflict ... a build waits for the write transactions that began before the index was defined or rebuilt, for up to 60 seconds", and while a transaction that defined an index is open, "writes to that table from other sessions on the same node wait for it to end, for at most 60 seconds". [3.x to 4.0](https://surrealdb.com/docs/operate/upgrading/3x-to-4x#a-blocking-define-index-commits-before-its-build): a `DEFINE INDEX` run as a statement of its own "now commits and then waits for its build, instead of holding one transaction open for the whole build", but "while a transaction that has built a new index inside itself is open, such as a `DEFINE INDEX` inside `BEGIN ... COMMIT` or a `DEFINE INDEX OVERWRITE` that replaces an index, writes to the table from other sessions on the same node wait for it, for at most 60 seconds". [DEFINE FIELD, while a migration runs](https://surrealdb.com/docs/reference/query-language/statements/define/field#while-a-migration-runs): a write that conflicts with the rewrite job's batch "fails with a retryable error".
 
 **Not tested.** It is the manual's own statement, and P0.6 ran migrations with no concurrent writer.
 
-**Verdict: design question.** With a 200 ms retry budget, agents get exit 5 (or exit 6, if a write waits longer than the CLI's 3 s) while an index builds, and the old binary keeps writing rows the new schema may refuse until the restart. Stopping `musterd` for the migration (stop, migrate, start, `/readyz`) makes a deploy a short, clean outage instead; building new indexes `CONCURRENTLY` is the other way. **Affects:** O1 (`cargo xtask deploy`), D5 (`migrate`), `docs/versioning.md`.
+**Verdict: design question.** A new index defined in a request of its own, as [`docs/versioning.md:29`](../versioning.md) requires, commits first and doesn't hold writers. But a `DEFINE INDEX OVERWRITE` that replaces an index holds `musterd`'s writes to that table while it builds. With a 200 ms retry budget, agents then get exit 5, or exit 6 if a write waits longer than the CLI's 3 s. Meanwhile the old binary keeps writing rows the new schema may refuse until the restart. Stopping `musterd` for the migration (stop, migrate, start, `/readyz`) makes a deploy a short, clean outage instead; building new indexes `CONCURRENTLY` is the other way. **Affects:** O1 (`cargo xtask deploy`), D5 (`migrate`), `docs/versioning.md`.
 
 ### Q6. SurrealKV's memory defaults and N9
 
@@ -173,13 +209,44 @@ title @OR@ 'relay outage'    -> tasks 1 and 2
 
 **Verdict: design question.** The memtable alone may reach 1 GiB before it flushes, and the cache can grow to the data's size, so nothing in the design holds N9 today. Choose `MemoryMax=` on `muster-surreal` (which also sizes the caches) or explicit path settings, and measure it in Phase 4's load test. **Affects:** O1.
 
+audit: `MemoryMax=` does shrink both defaults on 4.0.1. Tested on the PC with `systemd-run --user --scope -p MemoryMax=...` (the process's cgroup showed the scope, and `memory.max` the limit):
+
+```
+no limit (62 GB host):  max memtable 1073741824 (1 GiB)  block cache 32602456064 (30.4 GiB)
+MemoryMax=768M:         max memtable   67108864 (64 MiB) block cache    16777216 (16 MiB)
+MemoryMax=2G:           max memtable  134217728 (128 MiB) block cache   16777216 (16 MiB)
+?block_cache_capacity=67108864&max_memtable_size=33554432 on the path, or the two
+SURREAL_SURREALKV_* variables:  memtable 32 MiB, cache 64 MiB
+```
+
+These follow the manual's table: the memtable is 64 MiB below 1 GiB and 128 MiB below 4 GiB, and the cache is `max(limit / 2 - 1 GiB, 16 MiB)`. So any limit up to 2 GiB leaves the block cache at its 16 MiB floor. Resident memory just after start was about 250 MB in every case. For N9, set `MemoryMax=` as the hard bound and the two sizes explicitly (on the path or in the unit's environment), so the cache isn't left at its floor by accident.
+
 ### Q7. Timeouts on `musterd`'s connection
 
 **The design.** Writes retry conflicts within 200 ms and the CLI gives up after 3 s ([`docs/concurrency.md:64-69`](../concurrency.md)), but nothing bounds how long `musterd` waits for SurrealDB. S1's `Connection::open` ([`crates/muster-store/src/surreal.rs:518-553` on `agent/s1`](https://github.com/aacruzgon/muster/blob/agent/s1/crates/muster-store/src/surreal.rs)) connects with no `Config`.
 
 **The manual.** [Environment variables](https://surrealdb.com/docs/reference/cli/db/environment-variables): `SURREAL_QUERY_TIMEOUT` and `SURREAL_TRANSACTION_TIMEOUT` both default to none, and "the `begin`, `commit` and `cancel` RPC methods are exempt" from the query timeout. The SDK's [`Config`](https://docs.rs/surrealdb/4.0.1/surrealdb/opt/struct.Config.html) has `query_timeout` and `transaction_timeout` ("Maximum time a transaction may stay open for", [new()](https://surrealdb.com/docs/reference/rust/methods/new)); neither page says whether they bind a remote `ws://` connection or only an embedded engine.
 
-**Verdict: design question.** A SurrealDB that stops answering (P0.4 saw a stop hang; every commit also waits for its disk sync, N4) holds a `musterd` task and, for a transaction, an open server-side transaction, with no limit; the reaper and the notifier would stall the same way. Decide a per-call timeout in the store (a `tokio::time::timeout` around each transaction, cancelling on expiry) and a server-side `--transaction-timeout`, and test whether the SDK's `Config` applies over `ws://` before relying on it. **Affects:** S1, D3.
+**Verdict: design question.** A SurrealDB that stops answering (P0.4 saw a stop hang; every commit also waits for its disk sync, N4) holds a `musterd` task and, for a transaction, an open server-side transaction, with no limit; the reaper and the notifier would stall the same way. Decide a per-call timeout in the store: a `tokio::time::timeout` around each transaction, cancelling on expiry. The audit below shows that this is the only bound on a client-side transaction. A server-side `--query-timeout` is a second bound on each statement. **Affects:** S1, D3.
+
+audit: tested with a small Rust program on the PC, using `surrealdb = "=4.0.1"` with `protocol-ws` only, as the workspace has it, over `ws://`, and timeouts of 1 s:
+
+```
+                                          no flags,     no flags,      server             server
+                                          no Config     Config 1 s     --query-timeout 1s --transaction-timeout 1s
+query "sleep(3s)"                         OK 3.0 s      OK 3.0 s       ERR 1.0 s          ERR 1.0 s
+query "BEGIN; sleep(3s); CREATE; COMMIT"  OK 3.0 s      OK 3.0 s       ERR 1.0 s          ERR 1.0 s
+SDK begin(), client idle 3 s, CREATE,     committed     committed      committed 3.0 s    committed 3.0 s
+  commit()
+SDK begin(), "sleep(3s); CREATE",         committed     committed      ERR 1.0 s          committed 3.0 s
+  commit()
+```
+
+- **The SDK's `Config` timeouts don't apply over `ws://`.** In the 4.0.1 crate's source, only the local engines (`engine/local/mod.rs`) and gRPC (`engine/remote/grpc.rs`) read `query_timeout` and `transaction_timeout`, and the WebSocket engine never does.
+- **`--transaction-timeout` is real on 4.0.1** (`surreal start --help`, env `SURREAL_TRANSACTION_TIMEOUT`). It bounds a query's own transaction and a `BEGIN ... COMMIT` sent as one query. It doesn't bound a client-side transaction opened with the SDK's `begin()`, idle or busy, despite the manual's "any single transaction", so it wouldn't bound `muster-store`'s transactions.
+- **`--query-timeout` bounds each call inside a client-side transaction,** as the manual says, but not the idle time between calls.
+- **An export isn't cut by it:** a 108 MB viewer export took 0.88 s under `--query-timeout 250ms` and exited 0.
+- **An index build is, by the manual:** "the query timeout, the transaction timeout and cancelling the query stop the wait" ([3.x to 4.0](https://surrealdb.com/docs/operate/upgrading/3x-to-4x#a-blocking-define-index-commits-before-its-build)). So a server-wide value must leave room for a migration's index builds.
 
 ## Notes
 
@@ -190,10 +257,10 @@ title @OR@ 'relay outage'    -> tasks 1 and 2
 - **N5. The manual promises more about versionstamps than 4.0.1 keeps.** [SHOW](https://surrealdb.com/docs/reference/query-language/statements/show): "Versionstamps monotonically increase." P0.4's audit found a clock step back followed by a restart mints lower stamps (`LAST_TIMESTAMP` is per process). Keep ADR 0004's clock guard; don't cite the manual for monotonicity. **Affects:** R4, ADR 0004.
 - **N6. The manual contradicts itself on scan order; the design follows the right page.** [Record IDs, sort order](https://surrealdb.com/docs/reference/query-language/language-primitives/data-types/record-ids#sort-order-of-record-ids): "a query that reads a whole table returns them in that order"; [3.x to 4.0, results without `ORDER BY`](https://surrealdb.com/docs/operate/upgrading/3x-to-4x#results-without-order-by): "a statement without `ORDER BY` returns its records in no particular order ... A `LIMIT` or `START` without `ORDER BY` returns some of the matching records, not the first ones". P0.1 agrees with the second, and [`docs/data-model.md:29`](../data-model.md)'s rule stands. **Affects:** S2.
 - **N7. A `TYPE` on `id` refuses strings, not floats (tested).** [DEFINE FIELD, a `TYPE` for the `id` field](https://surrealdb.com/docs/reference/query-language/statements/define/field#defining-a-type-for-the-id-field) (4.0 adds per-part definitions and names). With `DEFINE FIELD id ON task TYPE [string, int]`, `task:['uwb', '17']` and `task:['uwb', 3, 'x']` were refused, but `task:['uwb', 17.0]` was stored as `17f` and `task:['uwb', 2u32]` as `2u32`. It can't replace [`docs/data-model.md:30`](../data-model.md)'s rule or its test; it could be added to catch strings. **Affects:** S1, S3.
-- **N8. `/mcp` is on by default.** [Capabilities, MCP tools](https://surrealdb.com/docs/learn/security/authorization/capabilities#mcp-tools): `surreal db start` serves an MCP server at `/mcp`, "every tool is allowed by default". Tested with Muster's flags: an unauthenticated MCP session initialised (200) and listed its tools, and `tools/call query` got `Capabilities denied this query for the current subject`, because `--deny-arbitrary-query guest,record` covers it. `--deny-http mcp,graphql,gql,key,signup,api,bucket` would close surfaces Muster never uses; the `export`, `import` and `sql` routes and the WebSocket `/rpc` stay. **Affects:** O1.
+- **N8. `/mcp` is on by default.** [Capabilities, MCP tools](https://surrealdb.com/docs/learn/security/authorization/capabilities#mcp-tools): `surreal db start` serves an MCP server at `/mcp`, "every tool is allowed by default". Tested with Muster's flags: an unauthenticated MCP session initialised (200) and listed its tools, and `tools/call query` got `Capabilities denied this query for the current subject`, because `--deny-arbitrary-query guest,record` covers it. `--deny-http mcp,graphql,gql,key,signup,api,bucket` would close surfaces Muster never uses; the `export`, `import` and `sql` routes and the WebSocket `/rpc` stay. **Affects:** O1. audit: the MCP server lists 14 tools (`create`, `delete`, `info`, `insert`, `query`, `select`, `update`, `upsert`, `use` and others). An unauthenticated session's `info`, `select`, `create` and `delete` were refused with the same capabilities error, `use` with `Not allowed to switch namespace/database`, and no record changed. With `--deny-http=mcp,...` (the `=` is needed before a value list ahead of the path), `/mcp` answered 403.
 - **N9. Outside `BEGIN`, 4.0 retries a conflicting statement itself.** [Transactions](https://surrealdb.com/docs/learn/querying/concepts-and-guides/transactions#write-conflicts-and-retries): "up to 10 attempts ... The server does not run a statement again when it is part of a `BEGIN` ... `COMMIT` block". Muster's transactions still retry in the store; S1's migration runner, which sends statements outside any transaction, benefits. **Affects:** S1.
 - **N10. A dropped `Transaction` rolls back in the background.** [Rust, transactions](https://surrealdb.com/docs/reference/rust/concepts/transactions) and [docs.rs `Transaction`](https://docs.rs/surrealdb/4.0.1/surrealdb/method/struct.Transaction.html): "Dropping a transaction without doing either rolls it back, on a task the drop cannot await ... Call `cancel` to wait for it." S1's loop cancels explicitly, which is the right choice. **Affects:** S1.
-- **N11. The WebSocket's limits fit Muster's scale.** [Environment variables, WebSocket](https://surrealdb.com/docs/reference/cli/db/environment-variables#websocket-config): 64 open client transactions per attached session (and on the default session), and `SURREAL_WEBSOCKET_MAX_ATTACHED_SESSIONS` 256 per connection; each `clone()` is an attached session ([Rust, multiple sessions](https://surrealdb.com/docs/reference/rust/concepts/multiple-sessions)). So one store connection carries at most 256 transactions at once, beyond N4's 20 agents; past it, a `begin` fails. **Affects:** S1, D3.
+- **N11. The WebSocket's limits fit Muster's scale.** [Environment variables, WebSocket](https://surrealdb.com/docs/reference/cli/db/environment-variables#websocket-config): 64 open client transactions per attached session (and on the default session), and `SURREAL_WEBSOCKET_MAX_ATTACHED_SESSIONS` 256 per connection; each `clone()` is an attached session ([Rust, multiple sessions](https://surrealdb.com/docs/reference/rust/concepts/multiple-sessions)). So one store connection carries at most 256 transactions at once, one per clone, beyond N4's 20 agents. Past it, the next clone can't attach. **Affects:** S1, D3.
 - **N12. A changed analyzer needs `REBUILD INDEX`.** [3.x to 4.0](https://surrealdb.com/docs/operate/upgrading/3x-to-4x#an-unchanged-define-index-overwrite-keeps-its-index): "an unchanged `OVERWRITE` no longer applies a changed analyzer to a full-text index: after `DEFINE ANALYZER OVERWRITE`, run `REBUILD INDEX`." A future migration of `words` must rebuild `task_title`, `task_body` and `note_text`. **Affects:** S6, `docs/versioning.md`.
 - **N13. A failed `UNIQUE` build blocks writes.** [DEFINE INDEX, `CONCURRENTLY`](https://surrealdb.com/docs/reference/query-language/statements/define/indexes#using-concurrently-clause): "while a `UNIQUE` index is in this state, a write that adds a value to it is refused". A migration that redefines `event_task`, `blocks_pair` or `one_parent` and fails leaves writes refused until it is rebuilt or removed; S1's runner reads `building.status` and should report `error` as a failure, not wait for `ready`. **Affects:** S1, D5.
 - **N14. A versioned SurrealKV keeps old values.** [SELECT, `VERSION`](https://surrealdb.com/docs/reference/query-language/statements/select#the-version-clause) and [start](https://surrealdb.com/docs/reference/cli/db/commands/start#supported-parameters-for-surrealkv-1) (`?versioned=true&retention=30d`); [REMOVE](https://surrealdb.com/docs/reference/query-language/statements/remove): on a versioned datastore "a `REMOVE TABLE` deletes only the current version of the table's data". It would let a bad write, or M1's `REMOVE TABLE`, be read back from before it, inside the retention, at the cost of disk; an export can't carry versions (`--versions` is refused). Not proposed; recorded for O1 and B1 if N6's hour ever looks too long. **Affects:** O1, B1.
@@ -204,6 +271,7 @@ title @OR@ 'relay outage'    -> tasks 1 and 2
 - **N19. A new datastore creates `main/main`.** [start](https://surrealdb.com/docs/reference/cli/db/commands/start): `--default-namespace` and `--default-database` default to `main`, "the namespace to create when the datastore is new"; `--no-defaults` creates none. Harmless (P0.3 met it as the session's default database); `--no-defaults` keeps `INFO FOR ROOT` to Muster's own namespace. **Affects:** O1.
 - **N20. The token lifetime is a choice.** [Users, expiration](https://surrealdb.com/docs/learn/security/authentication/users#expiration): "Tokens issued by SurrealDB have a default duration of one hour", and a session made with a token "ends when the token expires". S1's `SessionPolicy` assumes 1 h ([`surreal.rs:139-164` on `agent/s1`](https://github.com/aacruzgon/muster/blob/agent/s1/crates/muster-store/src/surreal.rs)); D5's `define-users` should write `DURATION FOR TOKEN` explicitly, so the user and the store can't drift apart. A longer token would cut replacements but not remove the need for them. **Affects:** D5, S1.
 - **N21. Size limits.** [RPC protocol, message size limits](https://surrealdb.com/docs/reference/protocols/rpc-protocol#message-size-limits): 128 MiB per WebSocket message on the server, and "the Rust SDK defaults to 64 MiB per message". The schema bounds `title` only; `body`, `report` and a note's `body` are unbounded, so D2 should cap request bodies well below that. Separately, the SDK's `export()` and `import()` are "only supported by HTTP and the local engines" ([docs.rs `Surreal`](https://docs.rs/surrealdb/4.0.1/surrealdb/struct.Surreal.html)), and the workspace's `surrealdb` has `protocol-ws` only (`Cargo.toml:30`), so D5's `restore-test` either runs the `surreal import` CLI against its throwaway server or adds `protocol-http`. **Affects:** D2, D5, W0.
+- **N22. Security says the export holds the users; Backup leaves them out (audit, tested).** [`docs/security.md:21`](../security.md): "A viewer's export writes each user with a redacted password hash, so a restored database has no usable users until `define-users` runs". [`docs/backup-and-recovery.md:13`](../backup-and-recovery.md) exports with `--users false`, because a redacted export can't be imported. Backup is right. On 4.0.1, a viewer's export without `--users false` held `PASSSCRAM '[REDACTED]'` lines. Its import as root failed before applying anything, with exit 1 and `Parse error: Invalid SCRAM verifier`, leaving no `task` table. The sentence in Security should say the export leaves the users out. **Affects:** `docs/security.md`, B1.
 
 ## Confirmed
 
@@ -221,7 +289,7 @@ Each claim was checked against the manual page named (and, where marked, by the 
 - Snapshot isolation, taken at the start of the transaction; write-write conflicts fail the later commit; write skew is allowed ([`concurrency.md:3,9,17`](../concurrency.md); [Transactions](https://surrealdb.com/docs/learn/querying/concepts-and-guides/transactions#snapshot-isolation)).
 - SurrealKV refuses `SERIALIZABLE` ([`concurrency.md:3`](../concurrency.md); [isolation by storage engine](https://surrealdb.com/docs/learn/querying/concepts-and-guides/transactions#isolation-by-storage-engine): SurrealKV "No"). The in-memory engine does offer it, so a `mem://` test is not a stand-in for the server's isolation ([`testing.md:8`](../testing.md) already keeps concurrency tests on the server).
 - Two concurrent `CREATE`s of one id, or of one `UNIQUE` value, conflict at commit ([`concurrency.md:67`](../concurrency.md), the `request` record; [unique indexes under concurrent writes](https://surrealdb.com/docs/learn/querying/concepts-and-guides/transactions#unique-indexes-under-concurrent-writes)).
-- A conflict is a kind: `Query` with detail `TransactionConflict`, wire code `-32009`; `TokenExpired` and `SessionExpired` are `NotAllowed(Auth(...))` ([`concurrency.md:56,58`](../concurrency.md); [Errors](https://surrealdb.com/docs/reference/protocols/errors#error-details): "Match on the error's kind rather than on its message").
+- A conflict is a kind: `Query` with detail `TransactionConflict`, wire code `-32009`; `TokenExpired` and `SessionExpired` are `NotAllowed(Auth(...))` ([`concurrency.md:56,58`](../concurrency.md); [Errors](https://surrealdb.com/docs/reference/protocols/errors#error-details); [Rust, error handling](https://surrealdb.com/docs/reference/rust/concepts/error-handling): "match on the error's kind rather than on its message").
 - A statement error doesn't fail the call; it must be read with `.check()` or `.take_errors()` before committing ([`concurrency.md:57`](../concurrency.md); [Rust, transactions](https://surrealdb.com/docs/reference/rust/concepts/transactions); [Rust, error handling](https://surrealdb.com/docs/reference/rust/concepts/error-handling)).
 - `Surreal::clone()` is a new session that replays the attach, sign-in and `USE` over a remote connection ([`concurrency.md:58`](../concurrency.md); [Rust, multiple sessions](https://surrealdb.com/docs/reference/rust/concepts/multiple-sessions): "every clone costs a series of network round trips").
 - `BEGIN READ ONLY` refuses every write ([`concurrency.md:69`](../concurrency.md); [BEGIN, read-only](https://surrealdb.com/docs/reference/query-language/statements/begin#read-only-transactions)).
