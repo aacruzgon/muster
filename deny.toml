@@ -1,0 +1,38 @@
+# cargo deny: licenses, advisories, duplicate crates and sources, checked in CI (docs/repository.md).
+
+[graph]
+all-features = true
+
+[advisories]
+version = 2
+yanked = "deny"
+
+[licenses]
+version = 2
+confidence-threshold = 0.9
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Zlib",
+]
+# SurrealDB is BSL 1.1, an accepted exception (docs/repository.md). Add it here together with
+# the `surrealdb` dependency in muster-store, naming the crates the licence applies to.
+exceptions = []
+
+[licenses.private]
+# The workspace's own crates are `publish = false` and carry no licence.
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

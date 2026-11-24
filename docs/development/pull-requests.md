@@ -1,0 +1,64 @@
+# Pull requests and CI
+
+Every change reaches `main` through a pull request: code, docs, the orchestrator's own fixes and dependency bumps alike. Parallel `rex-agent` workers each open their own pull request, an auditor that didn't write the change reviews it, and the orchestrator merges. GitHub enforces the parts it can; the `rex-agent` guard hook enforces the rest on the workers.
+
+## What protects `main`
+
+A repository ruleset on `main`, so it holds for every account and token, the orchestrator's included:
+
+- **No direct pushes.** Changes arrive by pull request only; no force pushes, no deletion.
+- **Required checks:** `check`, `deny` and `links` from [CI](#ci), and `audit`, a commit status the auditor sets ([below](#the-audit-status)).
+- **Squash merges only, linear history.** The pull request's title becomes the commit subject on `main`, so it follows [house style rule 20](rust-style.md#commits): `feat(store): ...`, `docs(lifecycle): ...`. The branch's commits, by concern, become the commit body. The branch is deleted after the merge.
+- **Branches needn't be up to date with `main` to merge.** Lanes own separate files ([roadmap](../roadmap.md#how-parallel-work-is-organised)), so most branches never conflict, and requiring a rebase before every merge would reset the `audit` status each time. CI runs again on `main` after every merge; a red `main` is fixed before anything else merges.
+
+A GitHub merge queue would test each merge against the latest `main`, but merge queues are only offered to organisation repositories.
+
+## CI
+
+`.github/workflows/ci.yml` runs on every pull request, on every push to `main`, and weekly, on three sandboxed self-hosted runners on the Debian PC ([`deploy/ci-runner/`](../../deploy/ci-runner/README.md)), one job per runner:
+
+| Job | Runs | Required |
+| --- | --- | --- |
+| `check` | `cargo fmt --check`, clippy with `-D warnings`, the tests, `cargo doc` with `-D warnings` ([checks](rust-style.md#checks)), all `--locked`, on Linux | yes |
+| `deny` | `cargo deny`: advisories, licences, duplicate crates, sources (`deny.toml`) | yes |
+| `links` | every relative link and anchor in the Markdown, offline (lychee) | yes |
+
+Nothing runs on macOS yet: GitHub-hosted runners don't start this account's jobs, and the Mac has no runner. The CLI's Mac build is checked by building it there (`cargo test` before a push).
+
+Actions are pinned to commit hashes, and Dependabot proposes updates to them and to the Cargo dependencies monthly; those pull requests are audited like any other. Later phases add jobs here: the OpenAPI drift and `oasdiff` checks (roadmap D4), and the concurrency suite against SurrealDB ([testing](../testing.md)).
+
+## Who does what
+
+**Implementation worker**, on `agent/<task-id>` in its own worktree:
+
+1. Commits by concern and runs the [checks](rust-style.md#checks) locally.
+2. Pushes the branch and opens a pull request: `gh pr create --base main --title "<type>(<scope>): <summary>" --body-file <file>`, filling in the template (`.github/pull_request_template.md`). The title follows rule 20.
+3. Reports the pull request's number to the orchestrator, and stops. It never merges, never pushes to `main`, and never pushes to another task's branch.
+4. If asked to rebase onto `main` (a conflict, or a contract change landed), it rebases, re-runs the checks and pushes with `--force-with-lease`. A rebase that resolves conflicts in code needs a new audit.
+
+**Auditor**, a separate `deep` worker ([audit procedure](audit.md)):
+
+1. Audits the pull request's head: `gh pr checkout <n>` in its own worktree, `gh pr diff <n>`, the docs that specify the change, and the CI results.
+2. Pushes its fixes, each with a test that fails first, to the same branch.
+3. Posts its report as a comment on the pull request: `gh pr comment <n> --body-file <report>`.
+4. If no must-fix finding remains, sets the `audit` status on the head it audited ([below](#the-audit-status)). If any remains, it sets `failure` and the orchestrator sends the branch back to its author.
+
+**Orchestrator**, the session that spawned them:
+
+- Sequences the lanes, merges one pull request at a time with `gh pr merge <n> --squash`, and watches `main`'s CI after each merge.
+- Applies doc-audit findings through a pull request of its own, audited like any other.
+
+## The audit status
+
+GitHub doesn't let an account approve its own pull request, and every worker uses the same account, so review approval can't be required. The audit is recorded as a commit status on the exact commit that was audited:
+
+```sh
+gh api repos/aacruzgon/muster/statuses/"$(gh pr view <n> --json headRefOid -q .headRefOid)" \
+  -f state=success -f context=audit -f description="<auditor>: no must-fix findings"
+```
+
+A status belongs to one commit, so any later push to the branch leaves the new head without one: the pull request can't merge until that head is audited too. Only auditors set this status, and only on a head they audited.
+
+## What the guard hook enforces
+
+GitHub can't tell the workers from the orchestrator, since they share an account, so `rex-agent`'s guard hook does. In a repository with a `.rex-agent-pr-only` file at its root, a worker's `gh pr merge`, a `git push` naming `main`, and a merge through `gh api` are refused, with a message pointing here. The ruleset refuses the push to `main` anyway; the hook stops the merge, which the ruleset would allow.
