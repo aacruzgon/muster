@@ -1,0 +1,2 @@
+rex-agent workers in this repository open pull requests; they never merge or push to main.
+See docs/development/pull-requests.md.

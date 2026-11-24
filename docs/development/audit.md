@@ -19,7 +19,8 @@ The brief names the scope (`git diff main...<branch>`), the working copy, the do
 5. **Writes new tests** for what is uncovered: edge cases, adversarial inputs, and a property test with a fixed seed where a rule holds for all inputs.
 6. **Mutation-tests by hand.** Break a key line (flip a comparison, drop an epoch bump, skip a `rev` write), confirm a test fails, restore.
 7. **Fixes clear-cut bugs** on its own branch, each with a test that fails before and passes after. Judgment calls (design, API shape, tuning) are listed for the user, not changed.
-8. **Commits by concern** ([house style rule 20](rust-style.md#commits)): `fix(<crate>): ...`, `test(<crate>): ...`. It doesn't merge, push or touch other crates' code beyond its scope.
+8. **Commits by concern** ([house style rule 20](rust-style.md#commits)): `fix(<crate>): ...`, `test(<crate>): ...`, pushed to the pull request's branch. It doesn't merge, push to `main` or touch other crates' code beyond its scope.
+9. **Reports on the pull request** and sets the `audit` status on the head it audited: `success` if no must-fix finding remains, `failure` otherwise ([pull requests and CI](pull-requests.md#the-audit-status)).
 
 ## Doc audits
 

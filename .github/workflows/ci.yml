@@ -1,0 +1,90 @@
+# The checks every pull request must pass before it merges (docs/development/pull-requests.md).
+# The job names `check`, `deny` and `links` are the required status checks on `main`.
+#
+# Every job runs on the three sandboxed self-hosted runners on the Debian PC (label muster-ci,
+# deploy/ci-runner/): GitHub-hosted runners don't start this account's jobs. To run on
+# GitHub-hosted runners instead, set the repository variable CI_RUNS_ON to "ubuntu-24.04",
+# with the quotes. Each runner keeps its own CARGO_HOME, RUSTUP_HOME and CARGO_TARGET_DIR
+# (set in its systemd unit), so crates that haven't changed stay built between jobs without a
+# cache action. CARGO_INCREMENTAL=0 rebuilds a changed crate whole instead of keeping
+# incremental-compilation state, which would grow the kept target directories on every job.
+#
+# Pull request runs share a group per pull request, and a new push cancels the old run. Pushes
+# to main, the weekly run and manual runs are grouped by commit, so a merge that lands while
+# main's CI is still running doesn't cancel the run for the merge before it.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 6 * * 1" # Mondays: new advisories against an unchanged lock file
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  check:
+    name: check
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","muster-ci"]') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install the pinned toolchain
+        run: rustup toolchain install # reads rust-toolchain.toml, with its components
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - name: Test
+        run: cargo test --workspace --all-features --locked
+      - name: Docs
+        run: cargo doc --workspace --no-deps --all-features --locked
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+  deny:
+    name: deny
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","muster-ci"]') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install the pinned toolchain
+        run: rustup toolchain install
+      # A prebuilt, checksummed binary: cargo-deny-action runs in Docker, which the CI user
+      # can't use.
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: cargo-deny@0.22.0
+      - name: cargo deny
+        run: cargo deny --locked check advisories bans licenses sources
+
+  links:
+    name: links
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","muster-ci"]') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # lychee itself, not lychee-action: v2.9.0's install step expects the binary at the top of
+      # the archive, and lychee 0.24 puts it in a folder. The checksum is GitHub's asset digest.
+      - name: Install lychee
+        env:
+          LYCHEE_VERSION: "0.24.2"
+          LYCHEE_SHA256: 1f4e0ef7f6554a6ed33dd7ac144fb2e1bbed98598e7af973042fc5cd43951c9a
+        run: |
+          dir="$RUNNER_TEMP/lychee"
+          mkdir -p "$dir"
+          curl -fsSL -o "$dir/lychee.tar.gz" \
+            "https://github.com/lycheeverse/lychee/releases/download/lychee-v$LYCHEE_VERSION/lychee-x86_64-unknown-linux-gnu.tar.gz"
+          echo "$LYCHEE_SHA256  $dir/lychee.tar.gz" | sha256sum --check --strict
+          tar -xzf "$dir/lychee.tar.gz" -C "$dir" --strip-components=1 lychee-x86_64-unknown-linux-gnu/lychee
+          echo "$dir" >> "$GITHUB_PATH"
+      - name: Relative links and anchors in the Markdown
+        run: lychee --offline --include-fragments --no-progress './**/*.md'

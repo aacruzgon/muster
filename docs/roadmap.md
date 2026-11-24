@@ -19,12 +19,12 @@ flowchart LR
 
 ## How parallel work is organised
 
-- **One task, one worker, one branch.** `rex-agent spawn --worktree --role <role>` with the task's brief. Branches are `agent/<task-id>`, for example `agent/s4-claim`.
+- **One task, one worker, one branch.** `rex-agent spawn --worktree --role <role>` with the task's brief. Branches are `agent/<task-id>`, for example `agent/s4-claim`. Each task ends in a pull request; nothing is pushed to `main` ([pull requests and CI](development/pull-requests.md)).
 - **Lanes own files.** A lane's tasks touch only that lane's files (the "Owns" column), so parallel branches don't conflict. A task that must touch another lane's file says so in its brief, and the orchestrator sequences it.
 - **Contracts first.** The types in `muster-core`, the `Store` trait in `muster-store` and the API types in `muster-api` are declared and audited before Phase 1 ([Gate A](#gate-a-the-docs-are-audited)). Lanes build against them, so the server and CLI lanes don't wait for the database: they use **T0**, an in-memory `Store`, until S6 lands.
 - **A contract change is its own task.** Changing a shared type or the `Store` trait mid-phase is a small task of its own, merged first; the lanes then rebase.
 - **Roles** ([below](#roles)): `deep` (Opus, high) for the store's transactions, concurrency, audits and design-heavy tasks; `build` (Sonnet, high) for well-specified server, CLI and test work; `quick` (Haiku, xhigh) for mechanical work (fixtures, goldens, renames).
-- **Every merge is audited.** The audit is a separate `deep` worker that didn't write the code. Must-fix findings are fixed on the branch and re-audited before the orchestrator merges.
+- **Every merge is audited.** The audit is a separate `deep` worker that didn't write the code. It posts its report on the pull request and sets the required `audit` status on the head it audited. Must-fix findings are fixed on the branch and re-audited before the orchestrator merges, one pull request at a time.
 - **At most 4 implementation workers at once**, plus their auditors, so reviews keep up and the machines aren't saturated by parallel `cargo` builds.
 
 ## Gate A: the docs are audited

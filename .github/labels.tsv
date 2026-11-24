@@ -1,0 +1,39 @@
+# name	color	description  (tab-separated; .github/sync-labels.sh applies this file)
+type: feat	1d76db	A new capability (feat:)
+type: fix	d73a4a	A bug fix (fix:)
+type: docs	0075ca	Documentation only (docs:)
+type: test	5319e7	Tests only (test:)
+type: refactor	c5def5	No behaviour change (refactor:)
+type: perf	fbca04	Performance (perf:)
+type: ci	bfd4f2	CI, runners, repository settings (ci:)
+type: chore	ededed	Build, dependencies, housekeeping (chore:)
+lane: store	0e8a16	muster-store: the Store trait and SurrealDB
+lane: server	0e8a16	musterd: HTTP routes, reaper, notifier
+lane: cli	0e8a16	muster: the CLI
+lane: tests	0e8a16	muster-testkit, MemStore, the test suites
+lane: backup	0e8a16	Exports, the P7 copy, restore
+lane: ops	0e8a16	systemd, deploy, doctor, metrics
+lane: safety	0e8a16	Fault injection
+lane: rex-agent	0e8a16	rex-agent integration (one lane: one Python file)
+phase: gate-a	f9d0c4	Gate A: the docs audit
+phase: 0	f9d0c4	Phase 0: spikes against SurrealDB 4.0.1
+phase: 1	f9d0c4	Phase 1: store, server, CLI, tests
+phase: 2	f9d0c4	Phase 2: leases, safety, backups
+phase: 3	f9d0c4	Phase 3: rex-agent integration
+phase: 4	f9d0c4	Phase 4: scale and convenience
+audit: needed	fbca04	Waiting for an auditor
+audit: changes	d93f0b	Must-fix findings to address on the branch
+audit: passed	0e8a16	Audited; the audit status is set on the head
+finding: must-fix	b60205	Audit finding that blocks the merge or the gate
+finding: should-fix	e99695	Audit finding to fix before the gate closes
+finding: note	f3f3f3	Audit note, no action required
+contract	b60205	Changes a shared contract: core types, the Store trait or the API; merged first, lanes rebase
+breaking	b60205	Breaks /v1, the schema or the CLI's JSON: needs a version decision
+security	ee0701	Security-relevant
+blocked	000000	Waiting on something outside the pull request
+decision	d4c5f9	Needs a decision from the user
+agent: claude	cc8e63	Built by a Claude Code worker
+agent: codex	10a37f	Built by a Codex worker
+dependencies	0366d6	Dependency updates (Dependabot)
+duplicate	cfd3d7	Already covered elsewhere
+wontfix	ffffff	Will not be done

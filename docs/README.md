@@ -41,6 +41,7 @@ Start with the [overview](overview.md). The docs were first written as one desig
 | --- | --- |
 | [Rust house style](development/rust-style.md) | The rules every crate follows, adapted from uwb-positioning |
 | [Audit procedure](development/audit.md) | How code and doc audits run as `rex-agent` workers, and their reports |
+| [Pull requests and CI](development/pull-requests.md) | How every change reaches `main`: the ruleset, the CI jobs, who opens, audits and merges |
 
 ## Code and docs
 

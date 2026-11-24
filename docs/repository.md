@@ -13,7 +13,9 @@ muster/
 │  └─ muster-testkit/   starts SurrealDB, the fault proxy and fake workers for tests
 ├─ schema/migrations/   0001_init.surql, ...
 ├─ deploy/              systemd units, launchd plist, config examples
-├─ docs/                the design, ADRs (decisions/), development/ (house style, audits)
+├─ docs/                the design, ADRs (decisions/), development/ (house style, audits, pull requests)
+├─ .github/             CI workflow, pull request template, Dependabot
+├─ deny.toml            cargo deny: licences, advisories, sources
 └─ xtask/               build, deploy, release
 ```
 
@@ -32,5 +34,5 @@ muster/
 - **The `Store` trait is narrow**, with methods such as `claim`, `ready` and `link`, not general queries. Swapping or upgrading the engine means reimplementing one trait, and the same test suite checks the result.
 - **The CLI never links SurrealDB.** It speaks only `muster-api` over HTTP, which keeps it small and fast, and unaffected by SurrealDB's protocol changes.
 - **`rex-agent` stays Python** and calls the `muster` CLI with `--json`, as it calls `rex` today.
-- **Toolchain.** Rust 2024 edition, with a stable toolchain (1.99.1) pinned in `rust-toolchain.toml`, and the lints of the [house style](development/rust-style.md), and `cargo deny` checking licenses and advisories in CI. SurrealDB's BSL is recorded there as an accepted exception.
+- **Toolchain.** Rust 2024 edition, with a stable toolchain (1.99.1) pinned in `rust-toolchain.toml`, and the lints of the [house style](development/rust-style.md), and `cargo deny` checking licenses and advisories in CI ([pull requests and CI](development/pull-requests.md)). SurrealDB's BSL is recorded there as an accepted exception.
 - **The docs** were split from the original design document into `docs/` when the repository was created, and are kept there alongside the code.
