@@ -1,0 +1,18 @@
+4.0.1 for linux on x86_64
+6.12.117+deb13-amd64
+cargo 1.99.1 (5f94df478 2026-08-27)
+    Finished `release` profile [optimized] target(s) in 0.07s
+server version (via SDK): 4.0.1
+workers 20, runs 200, skew runs 500, tasks 100, secs 30, retries 3, worker auth token
+
+== 5. protected parameter names, and a database user's default durations
+  bind $token        -> Err(conflict=false: 'token' is a protected variable and cannot be set)
+  bind $auth         -> Err(conflict=false: 'auth' is a protected variable and cannot be set)
+  bind $session      -> Err(conflict=false: 'session' is a protected variable and cannot be set)
+  bind $access       -> Err(conflict=false: 'access' is a protected variable and cannot be set)
+  bind $tok          -> ok
+  bind $claim_token  -> ok
+  INFO FOR USER musterd ON DATABASE -> DEFINE USER musterd ON DATABASE PASSHASH '[REDACTED]' PASSSCRAM '[REDACTED]' ROLES EDITOR DURATION FOR TOKEN 1h, FOR SESSION NONE
+
+OVERALL: PASS
+exit 0
