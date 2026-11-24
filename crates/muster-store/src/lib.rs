@@ -612,11 +612,27 @@ pub trait Store: Send + Sync {
         subscription: Subscription,
         respond: Respond<'_, Subscription>,
     ) -> impl Future<Output = StoreResult<Written<Subscription>>> + Send;
+    /// Removes the subscription for an address and project.
+    fn unsubscribe(
+        &self,
+        ctx: &WriteContext,
+        address: &AgentId,
+        project: Option<&ProjectKey>,
+        respond: Respond<'_, ()>,
+    ) -> impl Future<Output = StoreResult<Written<()>>> + Send;
     /// Every live subscription.
     fn subscriptions(
         &self,
         now: Timestamp,
     ) -> impl Future<Output = StoreResult<Vec<Subscription>>> + Send;
+    /// Deletes `request` records written before `before` (24 hours ago); returns how
+    /// many.
+    fn purge_requests(&self, before: Timestamp) -> impl Future<Output = StoreResult<u64>> + Send;
+    /// Marks retired the agents unseen since `before` (30 days ago); their rows stay.
+    fn retire_agents(
+        &self,
+        before: Timestamp,
+    ) -> impl Future<Output = StoreResult<Vec<AgentId>>> + Send;
     /// Records an agent on its first request and refreshes `last_seen` at most every
     /// minute.
     fn touch_agent(

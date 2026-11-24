@@ -85,7 +85,7 @@ Four lanes, after one workspace task. Their tasks and what each depends on:
 | T2 | tests | The concurrency suite ([Testing](testing.md#the-concurrency-tests-in-detail)) and its linearizability checker | T1, S5, C2, D3 | `crates/muster-store/tests/concurrency.rs`, `crates/muster-testkit/src/history.rs` | deep |
 | T3 | tests | API contract tests against `openapi.yaml` | D3, D4 | `crates/musterd/tests/contract.rs` | build |
 
-Up to four workers run at once: after W0, S1, D1, C1 and T0 (or T1). The store lane is the critical path (S1 to S5), so its tasks get `deep` workers and are audited as soon as each one finishes. `doctor` is O2's, `watch` and the stream R4's, and `import`, `export` and `graph` Phase 4's.
+Up to four workers run at once: after W0, S1, D1, C1 and T0 (or T1). The store lane is the critical path (S1 to S5), so its tasks get `deep` workers and are audited as soon as each one finishes. `doctor` is O2's, `export` B1's, `watch` and the stream R4's, and `import` and `graph` Phase 4's.
 
 **Gate 1 passes** when the claim-race and racing-link tests pass against the real server (T2), and N2 and N3 latency are met from the Mac, against `musterd` and SurrealDB started by hand on the PC on a test namespace and port (the systemd units come in O1).
 
@@ -95,9 +95,9 @@ Three lanes:
 
 | Id | Lane | Task | Depends on | Owns | Role |
 | --- | --- | --- | --- | --- | --- |
-| B1 | backup | Hourly export as `muster_backup`, `restore-test`, encryption, manifests, retention, the daily JSONL export | Gate 1 | `deploy/backup/`, `deploy/systemd/muster-backup.*` | build |
+| B1 | backup | Hourly export as `muster_backup`, `restore-test`, encryption, manifests, retention; `muster export`, `GET /v1/export` and the store's export (a contract change), for the daily JSONL copy | Gate 1 | `deploy/backup/`, `deploy/systemd/muster-backup.*`, `crates/muster-store/src/export.rs`, `crates/musterd/src/routes/export.rs`, `crates/muster/src/commands/export.rs` | build |
 | B2 | backup | The P7 copy job (launchd) with its receipts, the weekly decrypt drill, the restore runbook | B1 | `deploy/launchd/com.alancruz.muster-backup.plist`, `deploy/backup/p7*`, `docs/runbook.md` | build |
-| B3 | backup | Event archive and retention job | B1 | `deploy/backup/archive*` | quick |
+| B3 | backup | Event archive and retention job, with the store's archive operation (a contract change) | B1 | `deploy/backup/archive*`, `crates/muster-store/src/archive.rs` | quick |
 | O1 | ops | systemd units, `cargo xtask deploy`, setup with `musterd admin define-users`, the fallback launchd units | Gate 1 | `deploy/systemd/muster-surreal.service`, `deploy/systemd/musterd.service`, `deploy/launchd/com.alancruz.musterd.plist`, `xtask/src/deploy.rs` | build |
 | O2 | ops | `muster doctor` and `GET /v1/doctor`, `/metrics` | Gate 1 | `crates/musterd/src/{doctor,metrics}.rs`, `crates/muster/src/commands/doctor.rs` | build |
 | X1 | safety | The fault-injection suite ([Testing](testing.md#fault-injection)) | Gate 1 | `crates/musterd/tests/faults.rs` | deep |
@@ -120,7 +120,7 @@ Three lanes:
 
 ## Phase 4: scale and convenience
 
-Independent tasks, run in parallel as capacity allows: `import` and `export`, from Beads and from markdown plans, `graph`, `rex-agent fanout`, the Rex agent picker's task title, and the load test at full scale. **Gate 4 passes** when N4 and N9 are met.
+Independent tasks, run in parallel as capacity allows: `import`, from Muster's export, from Beads and from markdown plans, `graph`, `rex-agent fanout`, the Rex agent picker's task title, and the load test at full scale. **Gate 4 passes** when N4 and N9 are met.
 
 Open items, deferred from v1 at Gate A and decided here, not before ([Risks](risks.md#open-questions)):
 
