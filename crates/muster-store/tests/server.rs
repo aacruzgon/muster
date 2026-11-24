@@ -1,89 +1,76 @@
-//! The schema and the migration runner against a real `surreal start` (4.0.1), signed in as
-//! the database users docs/security.md defines: `muster_admin` (owner) migrates, `musterd`
-//! (editor) serves. Root, on its own connection, checks what landed.
+//! The schema, its guards, the schema check and the migration runner against a real
+//! `surreal start` (4.0.1), T1's `ScratchServer`, provisioned as production is: `muster`/`main`
+//! defined `STRICT`, and the database users docs/security.md defines, `muster_admin` (owner)
+//! to migrate and `musterd` (editor) to serve. Root, through `ScratchServer::sql`, checks what
+//! landed.
 //!
-//! `#[ignore]`d because CI's runners have no SurrealDB binary; run them with
-//! `cargo test -p muster-store --all-features -- --ignored`.
+//! Each test skips, with a message, when there is no `surreal` binary (`MUSTER_SURREAL_BIN`,
+//! then `PATH`), unless `MUSTER_REQUIRE_SURREAL=1`, which CI sets, and then it fails.
 
 #[path = "support/runtime.rs"]
 mod runtime;
-#[path = "support/server.rs"]
-mod server;
 
 use muster_core::ClockCheck;
-use muster_store::migrate::{self, MigrateError};
-use muster_store::schema::MIGRATIONS;
+use muster_store::migrate::{self, MigrateError, WrongSchemaVersion};
+use muster_store::schema::{Change, DefinitionKind, MIGRATIONS};
 use muster_store::{
     ConnectOptions, Connection, Credentials, Password, SchemaVersion, StoreError, SurrealStore,
 };
+use muster_testkit::surreal::{DATABASE, Login, NAMESPACE, ScratchServer, Storage, SurrealError};
 use runtime::run;
-use server::{Server, User};
+use serde_json::json;
 
-const NS: &str = "muster_test";
-const DB: &str = "main";
-
-async fn users(server: &Server) {
-    server
-        .define_users(
-            NS,
-            DB,
-            &[
-                User {
-                    name: "muster_admin",
-                    password: "admin-pass",
-                    role: "OWNER",
-                    token: "1h",
-                },
-                User {
-                    name: "musterd",
-                    password: "musterd-pass",
-                    role: "EDITOR",
-                    token: "1h",
-                },
-            ],
-        )
-        .await;
-}
-
-fn as_user(server: &Server, name: &str, password: &str) -> ConnectOptions {
+fn as_user(server: &ScratchServer, login: &Login) -> ConnectOptions {
     ConnectOptions::new(
-        server.endpoint(),
-        NS,
-        DB,
+        format!("ws://{}", server.address()),
+        NAMESPACE,
+        DATABASE,
         Credentials::Database {
-            username: name.to_owned(),
-            password: Password::new(password),
+            username: login.username.clone(),
+            password: Password::new(login.password.clone()),
         },
     )
 }
 
+/// A server, and `muster_admin`'s connection to it; `None` to skip.
+async fn server() -> Option<(ScratchServer, Connection)> {
+    let server = ScratchServer::start_or_skip(Storage::Memory).await?;
+    let admin = Connection::open(&as_user(&server, server.muster_admin().unwrap()))
+        .await
+        .unwrap();
+    Some((server, admin))
+}
+
+/// A server migrated by `muster_admin`, and `musterd`'s login.
+async fn migrated() -> Option<(ScratchServer, Connection, Login)> {
+    let (server, admin) = server().await?;
+    let _ = migrate::migrate(&admin).await.unwrap();
+    let musterd = server.musterd().unwrap().clone();
+    Some((server, admin, musterd))
+}
+
 #[test]
-#[ignore = "needs SurrealDB 4.0.1 (MUSTER_SURREAL or ~/.local/opt/surreal-4.0.1/surreal)"]
 fn the_admin_migrates_and_the_schema_applies_twice_cleanly() {
     run(|| async {
-        let server = Server::start();
-        users(&server).await;
-        let admin = Connection::open(&as_user(&server, "muster_admin", "admin-pass"))
-            .await
-            .unwrap();
+        let Some((server, admin)) = server().await else {
+            return;
+        };
         let report = migrate::migrate(&admin).await.unwrap();
         assert_eq!(report.applied, [SchemaVersion(1)]);
         let report = migrate::migrate(&admin).await.unwrap();
         assert_eq!(report.applied, []);
         assert_eq!(report.before, Some(SchemaVersion(1)));
 
-        // The file itself, a second time, through root: every statement succeeds.
-        let root = server.root(NS, DB).await;
-        let results = root.query(MIGRATIONS[0].text()).await.unwrap();
-        assert_eq!(results.num_statements(), 98);
-        results.check().unwrap();
+        // The file itself, a second time, through root, into the STRICT database: every
+        // statement succeeds (`sql` fails on the first that doesn't).
+        let results = server.sql(MIGRATIONS[0].text()).await.unwrap();
+        assert_eq!(results.len(), 100);
 
-        let mut res = root
-            .query("INFO FOR DB; SELECT VALUE name FROM schema_migration ORDER BY id;")
+        let res = server
+            .sql("INFO FOR DB; SELECT VALUE name FROM schema_migration ORDER BY id;")
             .await
             .unwrap();
-        let info: surrealdb::types::Value = res.take(0).unwrap();
-        let info = info.into_json_value();
+        let info = &res[0];
         let tables = info["tables"].as_object().unwrap();
         assert_eq!(tables.len(), 13);
         assert!(
@@ -92,32 +79,46 @@ fn the_admin_migrates_and_the_schema_applies_twice_cleanly() {
                 .all(|d| d.as_str().unwrap().contains(" SCHEMAFULL ")),
             "{tables:?}"
         );
-        let names: Vec<String> = res.take(1).unwrap();
-        assert_eq!(names, ["0001_init"]);
+        assert_eq!(res[1], json!(["0001_init"]));
 
-        // The editor serves on it; its clock guard reads the feed.
-        let store = SurrealStore::open(as_user(&server, "musterd", "musterd-pass"))
+        // The editor serves on it; its clock guard reads the feed, and the schema is the one
+        // this binary expects.
+        let store = SurrealStore::open(as_user(&server, server.musterd().unwrap()))
             .await
             .unwrap();
         assert_eq!(store.clock().check, ClockCheck::Ahead);
+        assert_eq!(store.schema_drift().await.unwrap(), []);
+        // The golden of the definitions the binary expects, `schema/expected.json`, is what
+        // the migrations leave on a real server. This is its one writer:
+        // `MUSTER_UPDATE_GOLDENS=1 cargo test -p muster-store --all-features --test server`
+        // rewrites it (docs/development/rust-style.md, rule 19). The embedded engine reads it
+        // back the same way (`migrate`'s unit tests).
+        let found = migrate::read_schema(&admin).await.unwrap();
+        if std::env::var_os("MUSTER_UPDATE_GOLDENS").is_some() {
+            let text = serde_json::to_string_pretty(&found).unwrap() + "\n";
+            let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../schema/expected.json");
+            std::fs::write(path, text).unwrap();
+        } else {
+            assert_eq!(
+                &found,
+                muster_store::schema::SchemaSnapshot::expected(),
+                "schema/expected.json is stale: rewrite it with MUSTER_UPDATE_GOLDENS=1 \
+                 cargo test -p muster-store --all-features --test server"
+            );
+        }
     });
 }
 
 #[test]
-#[ignore = "needs SurrealDB 4.0.1 (MUSTER_SURREAL or ~/.local/opt/surreal-4.0.1/surreal)"]
 fn a_database_migrated_by_a_newer_musterd_is_refused() {
     run(|| async {
-        let server = Server::start();
-        users(&server).await;
-        let admin = Connection::open(&as_user(&server, "muster_admin", "admin-pass"))
-            .await
-            .unwrap();
-        let _ = migrate::migrate(&admin).await.unwrap();
+        let Some((server, admin, musterd)) = migrated().await else {
+            return;
+        };
         // A newer binary's migration, recorded.
-        let root = server.root(NS, DB).await;
-        root.query("CREATE schema_migration:2 SET name = '0002_future', applied_at = time::now();")
+        server
+            .sql("CREATE schema_migration:2 SET name = '0002_future', applied_at = time::now();")
             .await
-            .and_then(surrealdb::IndexedResults::check)
             .unwrap();
         let e = migrate::migrate(&admin).await.unwrap_err();
         assert!(
@@ -130,16 +131,63 @@ fn a_database_migrated_by_a_newer_musterd_is_refused() {
             ),
             "{e:?}"
         );
+        // And `musterd` refuses to serve on it (exit 6), naming why.
+        let e = SurrealStore::open(as_user(&server, &musterd))
+            .await
+            .unwrap_err();
+        assert_eq!(e.exit_code(), muster_core::ExitCode::Unreachable);
+        let StoreError::Unavailable(source) = &e else {
+            panic!("{e:?}");
+        };
+        assert!(
+            matches!(
+                source.downcast_ref::<WrongSchemaVersion>(),
+                Some(WrongSchemaVersion::Newer {
+                    database: SchemaVersion(2),
+                    binary: SchemaVersion(1)
+                })
+            ),
+            "{source:?}"
+        );
+    });
+}
+
+/// `musterd` refuses a database no migration ran on: setup defined it, `migrate` didn't run.
+#[test]
+fn an_unmigrated_database_is_refused() {
+    run(|| async {
+        let Some((server, _admin)) = server().await else {
+            return;
+        };
+        let e = SurrealStore::open(as_user(&server, server.musterd().unwrap()))
+            .await
+            .unwrap_err();
+        let StoreError::Unavailable(source) = &e else {
+            panic!("{e:?}");
+        };
+        assert!(
+            matches!(
+                source.downcast_ref::<WrongSchemaVersion>(),
+                Some(WrongSchemaVersion::NotMigrated {
+                    binary: SchemaVersion(1)
+                })
+            ),
+            "{source:?}"
+        );
     });
 }
 
 #[test]
-#[ignore = "needs SurrealDB 4.0.1 (MUSTER_SURREAL or ~/.local/opt/surreal-4.0.1/surreal)"]
 fn a_wrong_password_is_refused() {
     run(|| async {
-        let server = Server::start();
-        users(&server).await;
-        let e = Connection::open(&as_user(&server, "musterd", "wrong-pass"))
+        let Some((server, _admin)) = server().await else {
+            return;
+        };
+        let wrong = Login {
+            username: "musterd".to_owned(),
+            password: "wrong-pass".to_owned(),
+        };
+        let e = Connection::open(&as_user(&server, &wrong))
             .await
             .unwrap_err();
         assert!(matches!(e, StoreError::Unavailable(_)), "{e:?}");
@@ -151,7 +199,6 @@ fn a_wrong_password_is_refused() {
 /// "the runner waits before it anyway"), so a later request never starts on half-rewritten
 /// rows: here the second request throws if the rewrite is still listed as unfinished.
 #[test]
-#[ignore = "needs SurrealDB 4.0.1 (MUSTER_SURREAL or ~/.local/opt/surreal-4.0.1/surreal)"]
 fn the_next_request_of_a_migration_waits_for_the_rewrite() {
     use muster_store::migrate::MigrateOptions;
     use muster_store::schema::Migration;
@@ -166,11 +213,9 @@ fn the_next_request_of_a_migration_waits_for_the_rewrite() {
          IF array::len($unfinished) > 0 { THROW 'the rewrite is still running' };\n",
     );
     run(|| async {
-        let server = Server::start();
-        users(&server).await;
-        let admin = Connection::open(&as_user(&server, "muster_admin", "admin-pass"))
-            .await
-            .unwrap();
+        let Some((server, admin)) = server().await else {
+            return;
+        };
         let options = MigrateOptions {
             settle_timeout: core::time::Duration::from_secs(120),
             poll_every: core::time::Duration::from_millis(20),
@@ -179,24 +224,22 @@ fn the_next_request_of_a_migration_waits_for_the_rewrite() {
             .await
             .unwrap();
         // Enough rows that the rewrite outlasts the request that started it.
-        let root = server.root(NS, DB).await;
-        root.query(
-            "DEFINE TABLE big SCHEMAFULL; DEFINE FIELD n ON big TYPE int; \
-             FOR $i IN 0..30000 { CREATE big SET n = $i; };",
-        )
-        .await
-        .and_then(surrealdb::IndexedResults::check)
-        .unwrap();
+        server
+            .sql(
+                "DEFINE TABLE big SCHEMAFULL; DEFINE FIELD n ON big TYPE int; \
+                 FOR $i IN 0..30000 { CREATE big SET n = $i; };",
+            )
+            .await
+            .unwrap();
         let report = migrate::migrate_with(&admin, &[MIGRATIONS[0], REWRITE], options)
             .await
             .unwrap_or_else(|e| panic!("{e:?}: {:?}", core::error::Error::source(&e)));
         assert_eq!(report.applied, [SchemaVersion(2)]);
-        let mut res = root
-            .query("SELECT count() FROM big WHERE type::is_string(n) GROUP ALL")
+        let res = server
+            .sql("SELECT VALUE count() FROM big WHERE type::is_string(n) GROUP ALL")
             .await
             .unwrap();
-        let n: Option<i64> = res.take("count").unwrap();
-        assert_eq!(n, Some(30000));
+        assert_eq!(res[0], json!([30000]));
     });
 }
 
@@ -204,7 +247,6 @@ fn the_next_request_of_a_migration_waits_for_the_rewrite() {
 /// lands, its second fails, it isn't recorded, and the fixed binary's run resumes and
 /// records it.
 #[test]
-#[ignore = "needs SurrealDB 4.0.1 (MUSTER_SURREAL or ~/.local/opt/surreal-4.0.1/surreal)"]
 fn a_migration_that_fails_part_way_resumes_on_the_server() {
     use muster_store::migrate::MigrateOptions;
     use muster_store::schema::Migration;
@@ -234,11 +276,9 @@ fn a_migration_that_fails_part_way_resumes_on_the_server() {
     );
     assert!(BROKEN.text().starts_with(FIRST));
     run(|| async {
-        let server = Server::start();
-        users(&server).await;
-        let admin = Connection::open(&as_user(&server, "muster_admin", "admin-pass"))
-            .await
-            .unwrap();
+        let Some((server, admin)) = server().await else {
+            return;
+        };
         let options = MigrateOptions::default();
         let e = migrate::migrate_with(&admin, &[MIGRATIONS[0], BROKEN], options)
             .await
@@ -263,10 +303,7 @@ fn a_migration_that_fails_part_way_resumes_on_the_server() {
             .map(|m| m.version)
             .collect();
         assert_eq!(recorded, [SchemaVersion(1)]);
-        let root = server.root(NS, DB).await;
-        let mut res = root.query("INFO FOR TABLE extra").await.unwrap();
-        let info: surrealdb::types::Value = res.take(0).unwrap();
-        let info = info.into_json_value();
+        let info = &server.sql("INFO FOR TABLE extra").await.unwrap()[0];
         assert!(info["fields"]["n"].is_string(), "{info}");
 
         // The fixed binary resumes: everything runs again, IF NOT EXISTS, and is recorded.
@@ -282,5 +319,286 @@ fn a_migration_that_fails_part_way_resumes_on_the_server() {
             .map(|m| m.name)
             .collect();
         assert_eq!(names, ["0001_init", "0002_extra"]);
+    });
+}
+
+/// The ways 4.0.1 refuses a statement, as `ScratchServer::sql_as` reports them.
+fn refused(result: Result<Vec<serde_json::Value>, SurrealError>, why: &str) {
+    match result {
+        Err(SurrealError::Query { reported, .. }) => {
+            assert!(reported.contains(why), "{reported}");
+        }
+        other => panic!("not refused with {why:?}: {other:?}"),
+    }
+}
+
+/// The schema's guards hold against `musterd` itself, as the editor role signs in
+/// (docs/data-model.md, "Database guards"; review Q3).
+#[test]
+fn the_guards_refuse_musterd_a_task_delete_and_an_event_update_or_early_delete() {
+    run(|| async {
+        let Some((server, _admin, musterd)) = migrated().await else {
+            return;
+        };
+        let as_musterd = |q: &'static str| server.sql_as(&musterd, q);
+        as_musterd(
+            "CREATE project:uwb SET name = 'uwb'; \
+             CREATE task:['uwb', 1] SET project = project:uwb, title = 'kept';",
+        )
+        .await
+        .unwrap();
+        let event = |id: &str, at: &str| {
+            format!(
+                "CREATE event:{id} SET actor = 'admin', machine = 'musterd', verb = 'expired', \
+                 at = {at};"
+            )
+        };
+        let mut setup = String::new();
+        for (id, at) in [
+            ("now", "time::now()"),
+            ("young", "time::now() - 364d"),
+            ("future", "time::now() + 1d"),
+            ("old", "time::now() - 366d"),
+            ("old2", "time::now() - 400d"),
+        ] {
+            setup.push_str(&event(id, at));
+        }
+        server.sql_as(&musterd, &setup).await.unwrap();
+
+        // No task is deleted, on its own or inside a transaction.
+        refused(
+            as_musterd("DELETE task:['uwb', 1]").await,
+            "tasks are never deleted",
+        );
+        refused(
+            as_musterd("BEGIN; DELETE task:['uwb', 1]; COMMIT;").await,
+            "tasks are never deleted",
+        );
+        // No event is updated, however the update is spelled, and whatever its age.
+        for update in [
+            "UPDATE event:now SET verb = 'closed'",
+            "UPDATE event:old SET verb = 'closed'",
+            "UPSERT event:now SET verb = 'closed'",
+            "UPDATE event:now MERGE { verb: 'closed' }",
+            "INSERT INTO event { id: 'now', actor: 'admin', machine: 'musterd', verb: 'closed', \
+             at: time::now() } ON DUPLICATE KEY UPDATE verb = 'closed'",
+        ] {
+            refused(
+                server.sql_as(&musterd, update).await,
+                "events are append-only",
+            );
+        }
+        // A young event's delete is refused, and so is a delete that takes young and old.
+        for delete in [
+            "DELETE event:now",
+            "DELETE event:young",
+            "DELETE event:future",
+            "DELETE event",
+        ] {
+            refused(
+                server.sql_as(&musterd, delete).await,
+                "events are append-only",
+            );
+        }
+        // Everything is still there.
+        let left = server
+            .sql("SELECT VALUE id FROM event; SELECT VALUE title FROM task")
+            .await
+            .unwrap();
+        assert_eq!(left[0].as_array().unwrap().len(), 5, "{left:?}");
+        assert_eq!(left[1], json!(["kept"]));
+        let verbs = server.sql("SELECT VALUE verb FROM event").await.unwrap();
+        assert!(verbs[0].as_array().unwrap().iter().all(|v| v == "expired"));
+
+        // An event past the retention is deleted, alone or as the archive job deletes them.
+        as_musterd("DELETE event:old").await.unwrap();
+        as_musterd("DELETE event WHERE at < time::now() - 365d")
+            .await
+            .unwrap();
+        let left = server
+            .sql("SELECT VALUE record::id(id) FROM event ORDER BY id")
+            .await
+            .unwrap();
+        assert_eq!(left[0], json!(["future", "now", "young"]));
+    });
+}
+
+/// The database is `STRICT`, as setup defines production's: the schema file loads into it,
+/// and a write, an index or an edge on a misspelled table is refused, not a new schemaless
+/// table (review Q2).
+#[test]
+fn a_strict_database_takes_the_schema_and_refuses_a_misspelled_table() {
+    run(|| async {
+        let Some((server, _admin, musterd)) = migrated().await else {
+            return;
+        };
+        let ns = &server.sql("INFO FOR NS").await.unwrap()[0];
+        assert!(
+            ns["databases"][DATABASE]
+                .as_str()
+                .unwrap()
+                .contains(" STRICT"),
+            "{ns}"
+        );
+        server
+            .sql_as(
+                &musterd,
+                "CREATE project:uwb SET name = 'uwb'; \
+                 CREATE task:['uwb', 1] SET project = project:uwb, title = 'a'; \
+                 CREATE task:['uwb', 2] SET project = project:uwb, title = 'b';",
+            )
+            .await
+            .unwrap();
+        for misspelled in [
+            "CREATE tsak:1 SET x = 1",
+            "DEFINE INDEX ghost_idx ON ghost FIELDS body",
+            "RELATE task:['uwb', 1]->blcoks->task:['uwb', 2]",
+            "SELECT * FROM nosuch",
+        ] {
+            refused(server.sql_as(&musterd, misspelled).await, "does not exist");
+        }
+        let tables = &server.sql("INFO FOR DB").await.unwrap()[0]["tables"];
+        assert_eq!(tables.as_object().unwrap().len(), 13, "{tables}");
+        // The correctly spelled edge works.
+        server
+            .sql_as(&musterd, "RELATE task:['uwb', 1]->blocks->task:['uwb', 2]")
+            .await
+            .unwrap();
+    });
+}
+
+/// Each change the editor role can make, run as `musterd`, with the statement that undoes it,
+/// and the difference the schema check must report: its kind, table, name and change.
+type DriftCase = (
+    &'static str,
+    &'static str,
+    DefinitionKind,
+    Option<&'static str>,
+    &'static str,
+    &'static str,
+);
+
+fn drift_cases() -> Vec<DriftCase> {
+    vec![
+        (
+            "DEFINE FIELD sneaky ON task TYPE option<string>",
+            "REMOVE FIELD sneaky ON task",
+            DefinitionKind::Field,
+            Some("task"),
+            "sneaky",
+            "extra",
+        ),
+        (
+            "REMOVE INDEX task_status ON task",
+            "DEFINE INDEX task_status ON task FIELDS project, status, priority",
+            DefinitionKind::Index,
+            Some("task"),
+            "task_status",
+            "missing",
+        ),
+        (
+            "REMOVE EVENT append_only ON event",
+            "DEFINE EVENT append_only ON event WHEN $event = 'UPDATE' OR \
+             ($event = 'DELETE' AND $before.at > time::now() - 365d) \
+             THEN { THROW 'events are append-only' }",
+            DefinitionKind::Event,
+            Some("event"),
+            "append_only",
+            "missing",
+        ),
+        (
+            "DEFINE TABLE OVERWRITE task SCHEMALESS CHANGEFEED 30d",
+            "DEFINE TABLE OVERWRITE task SCHEMAFULL CHANGEFEED 30d",
+            DefinitionKind::Table,
+            None,
+            "task",
+            "changed",
+        ),
+        (
+            "DEFINE TABLE editor_made SCHEMALESS",
+            "REMOVE TABLE editor_made",
+            DefinitionKind::Table,
+            None,
+            "editor_made",
+            "extra",
+        ),
+        (
+            "ALTER FIELD title ON task DROP ASSERT",
+            "DEFINE FIELD OVERWRITE title ON task TYPE string \
+             ASSERT string::len($value) >= 1 AND string::len($value) <= 200",
+            DefinitionKind::Field,
+            Some("task"),
+            "title",
+            "changed",
+        ),
+        (
+            "DEFINE FUNCTION fn::sneaky() { RETURN 1 }",
+            "REMOVE FUNCTION fn::sneaky",
+            DefinitionKind::Function,
+            None,
+            "sneaky",
+            "extra",
+        ),
+        (
+            "DEFINE PARAM $sneaky VALUE 1",
+            "REMOVE PARAM $sneaky",
+            DefinitionKind::Param,
+            None,
+            "sneaky",
+            "extra",
+        ),
+        (
+            "DEFINE ANALYZER sneaky TOKENIZERS blank",
+            "REMOVE ANALYZER sneaky",
+            DefinitionKind::Analyzer,
+            None,
+            "sneaky",
+            "extra",
+        ),
+        // The index stays listed, and plain `INFO FOR TABLE` reads it back unchanged, but
+        // it is no longer maintained: `one_parent` would let a task take a second parent.
+        (
+            "ALTER INDEX one_parent ON parent_of PREPARE REMOVE",
+            "REMOVE INDEX one_parent ON parent_of; \
+             DEFINE INDEX one_parent ON parent_of FIELDS out UNIQUE",
+            DefinitionKind::Index,
+            Some("parent_of"),
+            "one_parent",
+            "changed",
+        ),
+    ]
+}
+
+/// The startup schema check, on the real server: clean after the migration, and each change
+/// the editor role can make, run as `musterd`, is reported (docs/testing.md).
+#[test]
+fn the_schema_check_sees_what_musterd_changed() {
+    run(|| async {
+        let Some((server, _admin, musterd)) = migrated().await else {
+            return;
+        };
+        let store = SurrealStore::open(as_user(&server, &musterd))
+            .await
+            .unwrap();
+        assert_eq!(store.schema_drift().await.unwrap(), [], "clean");
+        for (statement, undo, kind, table, name, change) in drift_cases() {
+            server.sql_as(&musterd, statement).await.unwrap();
+            let drift = store.schema_drift().await.unwrap();
+            assert_eq!(drift.len(), 1, "{statement}: {drift:#?}");
+            let d = &drift[0];
+            assert_eq!(
+                (&d.kind, d.table.as_deref(), d.name.as_str()),
+                (&kind, table, name)
+            );
+            let got = match d.change {
+                Change::Missing { .. } => "missing",
+                Change::Extra { .. } => "extra",
+                Change::Changed { .. } => "changed",
+                _ => "another change",
+            };
+            assert_eq!(got, change, "{statement}: {d}");
+            server.sql_as(&musterd, undo).await.unwrap();
+            assert_eq!(store.schema_drift().await.unwrap(), [], "undone: {undo}");
+        }
     });
 }

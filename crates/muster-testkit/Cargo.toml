@@ -27,7 +27,6 @@ embedded = ["muster-store/embedded"]
 [lints]
 workspace = true
 
-[dev-dependencies]
-# The proxy and server tests drive a real server through the SDK, as `muster-store` will
-# (spike P0.5's feature set: WebSocket only).
-surrealdb.workspace = true
+# No `surrealdb` here, not even for tests: only `muster-store` names it (rule 1). The tests
+# that drive the SDK through the fault proxy live in `muster-store/tests/proxy.rs`; this
+# crate's own reach a server over HTTP.

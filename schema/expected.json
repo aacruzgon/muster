@@ -1,0 +1,233 @@
+{
+  "database": {
+    "analyzers": {
+      "words": "DEFINE ANALYZER words TOKENIZERS BLANK,CLASS FILTERS LOWERCASE, SNOWBALL(ENGLISH)"
+    },
+    "apis": {},
+    "buckets": {},
+    "configs": {},
+    "extensions": {},
+    "functions": {},
+    "models": {},
+    "params": {},
+    "sequences": {},
+    "tables": {
+      "agent": "DEFINE TABLE agent TYPE NORMAL SCHEMAFULL PERMISSIONS NONE",
+      "blocks": "DEFINE TABLE blocks TYPE RELATION IN task OUT task ENFORCED SCHEMAFULL PERMISSIONS NONE",
+      "counter": "DEFINE TABLE counter TYPE NORMAL SCHEMAFULL PERMISSIONS NONE",
+      "duplicates": "DEFINE TABLE duplicates TYPE RELATION IN task OUT task ENFORCED SCHEMAFULL PERMISSIONS NONE",
+      "event": "DEFINE TABLE event TYPE NORMAL SCHEMAFULL CHANGEFEED 4w2d PERMISSIONS NONE",
+      "note": "DEFINE TABLE note TYPE NORMAL SCHEMAFULL PERMISSIONS NONE",
+      "parent_of": "DEFINE TABLE parent_of TYPE RELATION IN task OUT task ENFORCED SCHEMAFULL PERMISSIONS NONE",
+      "project": "DEFINE TABLE project TYPE NORMAL SCHEMAFULL PERMISSIONS NONE",
+      "relates_to": "DEFINE TABLE relates_to TYPE RELATION IN task OUT task ENFORCED SCHEMAFULL PERMISSIONS NONE",
+      "request": "DEFINE TABLE request TYPE NORMAL SCHEMAFULL PERMISSIONS NONE",
+      "schema_migration": "DEFINE TABLE schema_migration TYPE NORMAL SCHEMAFULL PERMISSIONS NONE",
+      "subscription": "DEFINE TABLE subscription TYPE NORMAL SCHEMAFULL PERMISSIONS NONE",
+      "task": "DEFINE TABLE task TYPE NORMAL SCHEMAFULL CHANGEFEED 4w2d PERMISSIONS NONE"
+    },
+    "types": {}
+  },
+  "tables": {
+    "agent": {
+      "events": {},
+      "fields": {
+        "first_seen": "DEFINE FIELD first_seen ON agent TYPE datetime PERMISSIONS FULL",
+        "kind": "DEFINE FIELD kind ON agent TYPE 'claude' | 'codex' | 'human' PERMISSIONS FULL",
+        "last_seen": "DEFINE FIELD last_seen ON agent TYPE datetime PERMISSIONS FULL",
+        "model": "DEFINE FIELD model ON agent TYPE none | string PERMISSIONS FULL",
+        "retired_at": "DEFINE FIELD retired_at ON agent TYPE none | datetime PERMISSIONS FULL",
+        "rex_agent_run": "DEFINE FIELD rex_agent_run ON agent TYPE none | string PERMISSIONS FULL"
+      },
+      "indexes": {},
+      "tables": {}
+    },
+    "blocks": {
+      "events": {},
+      "fields": {
+        "in": "DEFINE FIELD in ON blocks TYPE record<task> PERMISSIONS FULL",
+        "out": "DEFINE FIELD out ON blocks TYPE record<task> PERMISSIONS FULL"
+      },
+      "indexes": {
+        "blocks_pair": "DEFINE INDEX blocks_pair ON blocks FIELDS in, out UNIQUE"
+      },
+      "tables": {}
+    },
+    "counter": {
+      "events": {},
+      "fields": {
+        "n": "DEFINE FIELD n ON counter TYPE int DEFAULT 0 PERMISSIONS FULL"
+      },
+      "indexes": {},
+      "tables": {}
+    },
+    "duplicates": {
+      "events": {},
+      "fields": {
+        "in": "DEFINE FIELD in ON duplicates TYPE record<task> PERMISSIONS FULL",
+        "out": "DEFINE FIELD out ON duplicates TYPE record<task> PERMISSIONS FULL"
+      },
+      "indexes": {
+        "duplicates_pair": "DEFINE INDEX duplicates_pair ON duplicates FIELDS in, out UNIQUE"
+      },
+      "tables": {}
+    },
+    "event": {
+      "events": {
+        "append_only": "DEFINE EVENT append_only ON event WHEN $event = 'UPDATE' OR $event = 'DELETE' AND $before.at > time::now() - 1y THEN { THROW 'events are append-only' }"
+      },
+      "fields": {
+        "actor": "DEFINE FIELD actor ON event TYPE string PERMISSIONS FULL",
+        "after": "DEFINE FIELD `after` ON event TYPE none | object FLEXIBLE PERMISSIONS FULL",
+        "at": "DEFINE FIELD at ON event TYPE datetime PERMISSIONS FULL",
+        "before": "DEFINE FIELD `before` ON event TYPE none | object FLEXIBLE PERMISSIONS FULL",
+        "machine": "DEFINE FIELD machine ON event TYPE string PERMISSIONS FULL",
+        "task": "DEFINE FIELD task ON event TYPE none | record<task> PERMISSIONS FULL",
+        "task_rev": "DEFINE FIELD task_rev ON event TYPE none | u32 PERMISSIONS FULL",
+        "task_seq": "DEFINE FIELD task_seq ON event TYPE none | u16 PERMISSIONS FULL",
+        "verb": "DEFINE FIELD verb ON event TYPE 'created' | 'edited' | 'claimed' | 'revived' | 'released' | 'expired' | 'closed' | 'blocked' | 'unblocked' | 'reopened' | 'deferred' | 'linked' | 'unlinked' | 'note_added' PERMISSIONS FULL"
+      },
+      "indexes": {
+        "event_task": "DEFINE INDEX event_task ON event FIELDS task, task_rev, task_seq UNIQUE"
+      },
+      "tables": {}
+    },
+    "note": {
+      "events": {},
+      "fields": {
+        "author": "DEFINE FIELD author ON note TYPE string PERMISSIONS FULL",
+        "body": "DEFINE FIELD body ON note TYPE string PERMISSIONS FULL",
+        "created_at": "DEFINE FIELD created_at ON note TYPE datetime PERMISSIONS FULL",
+        "kind": "DEFINE FIELD kind ON note TYPE 'progress' | 'finding' | 'question' | 'report' PERMISSIONS FULL",
+        "task": "DEFINE FIELD task ON note TYPE record<task> PERMISSIONS FULL"
+      },
+      "indexes": {
+        "note_task": "DEFINE INDEX note_task ON note FIELDS task",
+        "note_text": "DEFINE INDEX note_text ON note FIELDS body FULLTEXT ANALYZER words BM25(1.2,0.75)"
+      },
+      "tables": {}
+    },
+    "parent_of": {
+      "events": {},
+      "fields": {
+        "in": "DEFINE FIELD in ON parent_of TYPE record<task> PERMISSIONS FULL",
+        "out": "DEFINE FIELD out ON parent_of TYPE record<task> PERMISSIONS FULL"
+      },
+      "indexes": {
+        "one_parent": "DEFINE INDEX one_parent ON parent_of FIELDS out UNIQUE",
+        "parent_pair": "DEFINE INDEX parent_pair ON parent_of FIELDS in, out UNIQUE"
+      },
+      "tables": {}
+    },
+    "project": {
+      "events": {},
+      "fields": {
+        "created_at": "DEFINE FIELD created_at ON project TYPE datetime READONLY VALUE time::now() PERMISSIONS FULL",
+        "name": "DEFINE FIELD name ON project TYPE string ASSERT string::len($value) >= 1 AND string::len($value) <= 100 PERMISSIONS FULL",
+        "next_number": "DEFINE FIELD next_number ON project TYPE int DEFAULT 1 ASSERT $value >= 1 AND $value <= 4294967295 PERMISSIONS FULL",
+        "repos": "DEFINE FIELD repos ON project TYPE array<object> DEFAULT [] PERMISSIONS FULL",
+        "repos.*": "DEFINE FIELD repos.* ON project TYPE object PERMISSIONS FULL",
+        "repos.*.by": "DEFINE FIELD repos.*.by ON project TYPE 'remote' | 'path' PERMISSIONS FULL",
+        "repos.*.machine": "DEFINE FIELD repos.*.machine ON project TYPE none | string PERMISSIONS FULL",
+        "repos.*.path": "DEFINE FIELD repos.*.path ON project TYPE none | string PERMISSIONS FULL",
+        "repos.*.url": "DEFINE FIELD repos.*.url ON project TYPE none | string PERMISSIONS FULL"
+      },
+      "indexes": {},
+      "tables": {}
+    },
+    "relates_to": {
+      "events": {},
+      "fields": {
+        "in": "DEFINE FIELD in ON relates_to TYPE record<task> PERMISSIONS FULL",
+        "out": "DEFINE FIELD out ON relates_to TYPE record<task> PERMISSIONS FULL"
+      },
+      "indexes": {
+        "relates_to_pair": "DEFINE INDEX relates_to_pair ON relates_to FIELDS in, out UNIQUE"
+      },
+      "tables": {}
+    },
+    "request": {
+      "events": {},
+      "fields": {
+        "created_at": "DEFINE FIELD created_at ON request TYPE datetime PERMISSIONS FULL",
+        "hash": "DEFINE FIELD hash ON request TYPE string ASSERT string::len($value) = 64 PERMISSIONS FULL",
+        "response": "DEFINE FIELD response ON request TYPE object PERMISSIONS FULL",
+        "response.body": "DEFINE FIELD response.body ON request TYPE bytes PERMISSIONS FULL",
+        "response.content_type": "DEFINE FIELD response.content_type ON request TYPE string PERMISSIONS FULL",
+        "response.status": "DEFINE FIELD response.status ON request TYPE int ASSERT $value >= 100 AND $value <= 599 PERMISSIONS FULL"
+      },
+      "indexes": {
+        "request_age": "DEFINE INDEX request_age ON request FIELDS created_at"
+      },
+      "tables": {}
+    },
+    "schema_migration": {
+      "events": {},
+      "fields": {
+        "applied_at": "DEFINE FIELD applied_at ON schema_migration TYPE datetime PERMISSIONS FULL",
+        "name": "DEFINE FIELD name ON schema_migration TYPE string PERMISSIONS FULL"
+      },
+      "indexes": {},
+      "tables": {}
+    },
+    "subscription": {
+      "events": {},
+      "fields": {
+        "address": "DEFINE FIELD address ON subscription TYPE string PERMISSIONS FULL",
+        "expires_at": "DEFINE FIELD expires_at ON subscription TYPE none | datetime PERMISSIONS FULL",
+        "notices": "DEFINE FIELD notices ON subscription TYPE set<'ready' | 'blocked' | 'closed' | 'expired'> PERMISSIONS FULL",
+        "notices.*": "DEFINE FIELD notices.* ON subscription TYPE 'ready' | 'blocked' | 'closed' | 'expired' PERMISSIONS FULL",
+        "project": "DEFINE FIELD project ON subscription TYPE none | record<project> PERMISSIONS FULL"
+      },
+      "indexes": {},
+      "tables": {}
+    },
+    "task": {
+      "events": {
+        "no_task_delete": "DEFINE EVENT no_task_delete ON task WHEN $event = 'DELETE' THEN { THROW 'tasks are never deleted' }"
+      },
+      "fields": {
+        "acceptance": "DEFINE FIELD acceptance ON task TYPE array<string> DEFAULT [] PERMISSIONS FULL",
+        "acceptance.*": "DEFINE FIELD acceptance.* ON task TYPE string PERMISSIONS FULL",
+        "blocked": "DEFINE FIELD blocked ON task TYPE none | object PERMISSIONS FULL",
+        "blocked.on": "DEFINE FIELD blocked.on ON task TYPE 'person' | 'task' | 'external' PERMISSIONS FULL",
+        "blocked.reason": "DEFINE FIELD blocked.reason ON task TYPE string PERMISSIONS FULL",
+        "blocked.since": "DEFINE FIELD blocked.since ON task TYPE datetime PERMISSIONS FULL",
+        "body": "DEFINE FIELD body ON task TYPE string DEFAULT '' PERMISSIONS FULL",
+        "claim": "DEFINE FIELD claim ON task TYPE none | object PERMISSIONS FULL",
+        "claim.agent": "DEFINE FIELD claim.agent ON task TYPE string PERMISSIONS FULL",
+        "claim.claimed_at": "DEFINE FIELD claim.claimed_at ON task TYPE datetime PERMISSIONS FULL",
+        "claim.epoch": "DEFINE FIELD claim.epoch ON task TYPE u32 PERMISSIONS FULL",
+        "claim.lease_until": "DEFINE FIELD claim.lease_until ON task TYPE datetime PERMISSIONS FULL",
+        "claim.token": "DEFINE FIELD claim.token ON task TYPE string ASSERT string::len($value) = 64 PERMISSIONS FULL",
+        "claim_epoch": "DEFINE FIELD claim_epoch ON task TYPE u32 DEFAULT 0 PERMISSIONS FULL",
+        "created_at": "DEFINE FIELD created_at ON task TYPE datetime READONLY VALUE time::now() PERMISSIONS FULL",
+        "defer_until": "DEFINE FIELD defer_until ON task TYPE none | datetime PERMISSIONS FULL",
+        "files": "DEFINE FIELD files ON task TYPE array<string> DEFAULT [] PERMISSIONS FULL",
+        "files.*": "DEFINE FIELD files.* ON task TYPE string PERMISSIONS FULL",
+        "kind": "DEFINE FIELD kind ON task TYPE 'task' | 'bug' | 'epic' | 'chore' | 'question' DEFAULT 'task' PERMISSIONS FULL",
+        "labels": "DEFINE FIELD labels ON task TYPE set<string> DEFAULT [] PERMISSIONS FULL",
+        "labels.*": "DEFINE FIELD labels.* ON task TYPE string PERMISSIONS FULL",
+        "last_claim": "DEFINE FIELD last_claim ON task TYPE none | object PERMISSIONS FULL",
+        "last_claim.agent": "DEFINE FIELD last_claim.agent ON task TYPE string PERMISSIONS FULL",
+        "last_claim.ended": "DEFINE FIELD last_claim.ended ON task TYPE 'expired' | 'released' PERMISSIONS FULL",
+        "last_claim.epoch": "DEFINE FIELD last_claim.epoch ON task TYPE u32 PERMISSIONS FULL",
+        "last_claim.token": "DEFINE FIELD last_claim.token ON task TYPE string ASSERT string::len($value) = 64 PERMISSIONS FULL",
+        "outcome": "DEFINE FIELD outcome ON task TYPE none | 'done' | 'wontfix' | 'duplicate' | 'superseded' PERMISSIONS FULL",
+        "priority": "DEFINE FIELD priority ON task TYPE u8 DEFAULT 2 ASSERT $value <= 4 PERMISSIONS FULL",
+        "project": "DEFINE FIELD project ON task TYPE record<project> PERMISSIONS FULL",
+        "report": "DEFINE FIELD report ON task TYPE none | string PERMISSIONS FULL",
+        "rev": "DEFINE FIELD rev ON task TYPE u32 DEFAULT 1 PERMISSIONS FULL",
+        "status": "DEFINE FIELD status ON task TYPE 'open' | 'in_progress' | 'blocked' | 'closed' DEFAULT 'open' PERMISSIONS FULL",
+        "title": "DEFINE FIELD title ON task TYPE string ASSERT string::len($value) >= 1 AND string::len($value) <= 200 PERMISSIONS FULL",
+        "updated_at": "DEFINE FIELD updated_at ON task TYPE datetime VALUE time::now() PERMISSIONS FULL"
+      },
+      "indexes": {
+        "task_body": "DEFINE INDEX task_body ON task FIELDS body FULLTEXT ANALYZER words BM25(1.2,0.75)",
+        "task_status": "DEFINE INDEX task_status ON task FIELDS project, status, priority",
+        "task_title": "DEFINE INDEX task_title ON task FIELDS title FULLTEXT ANALYZER words BM25(1.2,0.75)"
+      },
+      "tables": {}
+    }
+  }
+}

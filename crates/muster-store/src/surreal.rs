@@ -11,10 +11,24 @@
 //! - one password sign-in gives a token, the working connection authenticates with it, each
 //!   transaction runs on a `clone()` of that token session, and a new connection with a fresh
 //!   token replaces it before the token expires, or when it is found expired;
-//! - no parameter is named `$token`, `$auth`, `$session` or `$access` ([`Param`]).
+//! - no parameter is named `$token`, `$auth`, `$session` or `$access` ([`Param`]);
+//! - every store call has a deadline, [`ConnectOptions::transaction_timeout`] (2 seconds), over
+//!   its transaction and conflict retries; a transaction still running when it passes is
+//!   cancelled, and the call ends in [`StoreError::Unavailable`] (docs/concurrency.md, "Retries
+//!   and timeouts");
+//! - a store opens only on a database at this binary's schema version
+//!   ([`migrate::WrongSchemaVersion`]).
+//!
+//! Only this module and its child [`migrate`] run statements outside a transaction
+//! (`Connection::run` and `Connection::run_text` are private to it), so the store tasks' modules,
+//! which get a [`SurrealStore`] and never a [`Connection`], can't bypass the read-only and
+//! cancel-on-error rules.
 //!
 //! `impl Store` calls one function per method, in the module of the task that fills it in
 //! (docs/roadmap.md, "One owner per crate root"), so those tasks never edit this file.
+
+#[path = "migrate.rs"]
+pub mod migrate;
 
 use core::fmt;
 use core::future::Future;
@@ -33,7 +47,7 @@ use surrealdb::engine::any::{self, Any};
 use surrealdb::method::Transaction;
 use surrealdb::opt::auth;
 use surrealdb::types::{AuthError, Datetime, NotAllowedError, QueryError, SurrealValue, Value};
-use tokio::time::Instant;
+use tokio::time::{Instant, timeout, timeout_at};
 
 use crate::{
     AgentReport, BlockRequest, ChangeSet, ClaimGranted, ClaimRequest, CloseRequest, DatabaseStatus,
@@ -47,6 +61,11 @@ use crate::{
 /// actor is the [`muster_core::SystemActor`] that made them. Reserved: no client machine has
 /// this name.
 pub const SERVER_MACHINE: &str = "musterd";
+
+/// How long one store call may take, from its first `begin` to its last `commit`, conflict
+/// retries and reads included (docs/concurrency.md, "Every transaction has a deadline"): under
+/// the CLI's 3-second deadline, far above a healthy transaction.
+pub const TRANSACTION_TIMEOUT: Duration = Duration::from_secs(2);
 
 // ---------------------------------------------------------------------------------------------
 // Options
@@ -68,6 +87,13 @@ pub struct ConnectOptions {
     pub session: SessionPolicy,
     /// How commit conflicts are retried.
     pub retry: RetryPolicy,
+    /// How long one store call may take, its transaction from `begin` to `commit` and every
+    /// conflict retry included: [`TRANSACTION_TIMEOUT`] by default. It bounds the opening of a
+    /// new session too, and each step of [`SurrealStore::open`]. A transaction still running
+    /// when it passes is cancelled, and the call ends in [`StoreError::Unavailable`], with
+    /// [`TransactionTimedOut`] as its source. Migrations aren't bounded by it: an index build
+    /// may take longer.
+    pub transaction_timeout: Duration,
 }
 
 impl ConnectOptions {
@@ -86,6 +112,7 @@ impl ConnectOptions {
             credentials,
             session: SessionPolicy::default(),
             retry: RetryPolicy::default(),
+            transaction_timeout: TRANSACTION_TIMEOUT,
         }
     }
 }
@@ -242,6 +269,52 @@ impl From<surrealdb::Error> for Fail {
 impl From<StoreError> for Fail {
     fn from(e: StoreError) -> Self {
         Self::Store(e)
+    }
+}
+
+/// A store call, its transaction, its retries or the opening of a session, ran past
+/// [`ConnectOptions::transaction_timeout`]: SurrealDB didn't answer in time. The source of
+/// [`StoreError::Unavailable`], which `musterd` answers as 503, exit 6. The transaction was
+/// cancelled, unless its commit had been sent, in which case it may have committed: an
+/// idempotent write's retry then gets the first answer back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("no answer from the database within {after:?}")]
+pub struct TransactionTimedOut {
+    /// The bound that ran out.
+    pub after: Duration,
+}
+
+fn timed_out(after: Duration) -> Fail {
+    Fail::Store(StoreError::Unavailable(Box::new(TransactionTimedOut {
+        after,
+    })))
+}
+
+/// When one store call must be done by: [`ConnectOptions::transaction_timeout`] from its
+/// start. It bounds the whole call, its conflict retries, their waits and the opening of a new
+/// session included (docs/concurrency.md, "Every transaction has a deadline").
+#[derive(Debug, Clone, Copy)]
+struct Deadline {
+    at: Instant,
+    after: Duration,
+}
+
+impl Deadline {
+    fn starting_now(after: Duration) -> Self {
+        Self {
+            at: Instant::now() + after,
+            after,
+        }
+    }
+
+    /// `work`, or [`TransactionTimedOut`] if the deadline passes first.
+    async fn bound<T, E: From<Fail>>(
+        self,
+        work: impl Future<Output = Result<T, E>>,
+    ) -> Result<T, E> {
+        timeout_at(self.at, work)
+            .await
+            .unwrap_or_else(|_| Err(E::from(timed_out(self.after))))
     }
 }
 
@@ -420,20 +493,44 @@ impl Stmt {
 }
 
 /// A client-side transaction on a clone of the token session.
+///
+/// The SDK's transaction sits in a slot the transaction loop shares, so when the deadline runs
+/// out while a body holds the `Tx`, the loop can still take the transaction and cancel it.
 #[derive(Debug)]
 pub(crate) struct Tx {
-    inner: Transaction<Any>,
+    slot: Arc<tokio::sync::Mutex<Option<Transaction<Any>>>>,
 }
 
+/// The transaction was already taken to be committed or cancelled: a body that keeps using
+/// its `Tx` after handing it back. Never expected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the transaction has ended")]
+pub(crate) struct Ended;
+
 impl Tx {
+    fn new(inner: Transaction<Any>) -> Self {
+        Self {
+            slot: Arc::new(tokio::sync::Mutex::new(Some(inner))),
+        }
+    }
+
     /// Runs a statement and checks every result in it: any statement error is returned, and
     /// the transaction loop then cancels the transaction.
     pub(crate) async fn run(&self, stmt: Stmt) -> Result<surrealdb::IndexedResults, Fail> {
-        let mut q = self.inner.query(stmt.sql);
+        let slot = self.slot.lock().await;
+        let inner = slot
+            .as_ref()
+            .ok_or(Fail::Store(StoreError::Unavailable(Box::new(Ended))))?;
+        let mut q = inner.query(stmt.sql);
         for (param, value) in stmt.vars {
             q = q.bind((param.name(), value));
         }
         Ok(q.await?.check()?)
+    }
+
+    /// The SDK's transaction, to commit or cancel; `None` once taken.
+    async fn take(&self) -> Option<Transaction<Any>> {
+        self.slot.lock().await.take()
     }
 }
 
@@ -466,7 +563,11 @@ pub(crate) enum Access {
 async fn finish<T>(tx: Tx, result: Result<T, Fail>, access: Access) -> Result<T, Fail> {
     match (result, access) {
         (Ok(value), Access::ReadWrite) => {
-            tx.inner.commit().await?;
+            let inner = tx
+                .take()
+                .await
+                .ok_or(Fail::Store(StoreError::Unavailable(Box::new(Ended))))?;
+            inner.commit().await?;
             Ok(value)
         }
         (Ok(value), Access::ReadOnly) => {
@@ -484,9 +585,27 @@ async fn finish<T>(tx: Tx, result: Result<T, Fail>, access: Access) -> Result<T,
 /// that led here is the one that matters, and the server rolls back a transaction its session
 /// abandons.
 async fn cancel(tx: Tx) {
-    if let Err(e) = tx.inner.cancel().await {
+    if let Some(inner) = tx.take().await
+        && let Err(e) = inner.cancel().await
+    {
         tracing::debug!(error = %e, "cancelling a transaction failed");
     }
+}
+
+/// Cancels the transaction in `slot` after its deadline ran out, on a task of its own and
+/// bounded by `bound` too, since a server that didn't answer the transaction may not answer the
+/// cancel either. If the commit had already taken it, its fate is the server's.
+fn abandon(slot: Arc<tokio::sync::Mutex<Option<Transaction<Any>>>>, bound: Duration) {
+    tokio::spawn(async move {
+        let Some(inner) = slot.lock().await.take() else {
+            return;
+        };
+        match timeout(bound, inner.cancel()).await {
+            Ok(Ok(_)) => tracing::debug!("cancelled a transaction that ran out of time"),
+            Ok(Err(e)) => tracing::debug!(error = %e, "cancelling a timed-out transaction failed"),
+            Err(_) => tracing::debug!("cancelling a timed-out transaction got no answer"),
+        }
+    });
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -559,24 +678,51 @@ impl Connection {
             Access::ReadOnly => begin.read_only().await?,
             Access::ReadWrite => begin.await?,
         };
-        Ok(Tx { inner })
+        Ok(Tx::new(inner))
     }
 
-    /// Runs `body` in one transaction, once: commits on success for [`Access::ReadWrite`],
-    /// cancels on any error and for [`Access::ReadOnly`].
-    async fn once<T, F, Fut>(&self, access: Access, body: F) -> Result<T, Fail>
+    /// Runs `work` on a new transaction before `deadline`, from `begin` to whatever `work`
+    /// ends with (it commits or cancels). If the deadline passes first, the transaction is
+    /// cancelled ([`abandon`]) and the attempt is [`TransactionTimedOut`].
+    async fn bounded<T, F, Fut>(
+        &self,
+        access: Access,
+        deadline: Deadline,
+        work: F,
+    ) -> Result<T, Fail>
+    where
+        F: FnOnce(Tx) -> Fut,
+        Fut: Future<Output = Result<T, Fail>>,
+    {
+        let tx = deadline.bound(self.begin(access)).await?;
+        let slot = Arc::clone(&tx.slot);
+        if let Ok(result) = timeout_at(deadline.at, work(tx)).await {
+            result
+        } else {
+            tracing::warn!(after = ?deadline.after, "a transaction ran out of time; cancelling it");
+            abandon(slot, deadline.after);
+            Err(timed_out(deadline.after))
+        }
+    }
+
+    /// Runs `body` in one transaction, once, before `deadline`: commits on success for
+    /// [`Access::ReadWrite`], cancels on any error and for [`Access::ReadOnly`].
+    async fn once<T, F, Fut>(&self, access: Access, deadline: Deadline, body: F) -> Result<T, Fail>
     where
         F: FnOnce(Tx) -> Fut,
         Fut: Future<Output = Step<T>>,
     {
-        let tx = self.begin(access).await?;
-        let (tx, result) = body(tx).await;
-        finish(tx, result, access).await
+        self.bounded(access, deadline, |tx| async move {
+            let (tx, result) = body(tx).await;
+            finish(tx, result, access).await
+        })
+        .await
     }
 
     /// Runs one statement outside any client-side transaction: the migration runner's reads
-    /// and records. Every statement is checked.
-    pub(crate) async fn run(&self, stmt: Stmt) -> surrealdb::Result<surrealdb::IndexedResults> {
+    /// and records. Every statement is checked. Private to this module and [`migrate`], so no
+    /// store task's code can write outside a transaction.
+    async fn run(&self, stmt: Stmt) -> surrealdb::Result<surrealdb::IndexedResults> {
         let mut q = self.db.query(stmt.sql);
         for (param, value) in stmt.vars {
             q = q.bind((param.name(), value));
@@ -584,10 +730,10 @@ impl Connection {
         q.await?.check()
     }
 
-    /// Runs a query text that is not a literal, a migration file's request, outside any
-    /// client-side transaction: 4.0.1 refuses some definitions inside one
-    /// (docs/versioning.md). Every statement is checked.
-    pub(crate) async fn run_text(&self, sql: &str) -> surrealdb::Result<surrealdb::IndexedResults> {
+    /// Runs a query text that is not a literal, a migration file's request or an `INFO` naming
+    /// a table, outside any client-side transaction: 4.0.1 refuses some definitions inside one
+    /// (docs/versioning.md). Every statement is checked. Private like [`Connection::run`].
+    async fn run_text(&self, sql: &str) -> surrealdb::Result<surrealdb::IndexedResults> {
         self.db.query(sql.to_owned()).await?.check()
     }
 }
@@ -609,8 +755,9 @@ struct Session {
 pub struct ClockReading {
     /// `musterd`'s clock when it read.
     pub at: Timestamp,
-    /// The first change-feed stamp at or after `at`, in `task` or `event`, if any: present
-    /// exactly when the clock is behind the feed.
+    /// The newest change-feed stamp at or after `at`, in `task` or `event`, if any: present
+    /// exactly when the clock is behind the feed, and the stamp the clock must pass, so
+    /// [`ClockCheck::Behind`]'s lag is the whole wait (ADR 0004).
     pub stamp: Option<Versionstamp>,
     /// The verdict ([`muster_core::check_clock`]).
     pub check: ClockCheck,
@@ -639,30 +786,47 @@ struct StampRow {
     versionstamp: u64,
 }
 
-/// The first change-feed stamp at or after `at` in `task` and `event`, read in one
-/// read-only transaction on `conn`: the clock guard's read (ADR 0004, "Startup clock guard").
-async fn first_stamp_at_or_after(
+/// The most change sets one page of the clock guard's read asks for: `SHOW CHANGES`' cap.
+const STAMP_PAGE: NonZeroU32 = NonZeroU32::new(1000).expect("not zero");
+
+/// The newest change-feed stamp at or after `at` in `task` and `event`, read in one read-only
+/// transaction on `conn` before `deadline`: the clock guard's read (ADR 0004, "Startup clock
+/// guard"). Its verdict needs only whether there is one; the lag it reports is to the newest,
+/// so the read pages through every change set from `at` on.
+async fn newest_stamp_at_or_after(
     conn: &Connection,
     at: Timestamp,
+    deadline: Deadline,
 ) -> Result<Option<Versionstamp>, Fail> {
     // An instant before the epoch is behind every stamp: read from the start of the feed.
-    let since = Versionstamp::at(at).unwrap_or(Versionstamp::ZERO);
-    conn.once(Access::ReadOnly, |tx| async move {
+    let start = Versionstamp::at(at).unwrap_or(Versionstamp::ZERO);
+    conn.once(Access::ReadOnly, deadline, |tx| async move {
         let result = async {
-            let mut first: Option<Versionstamp> = None;
+            let mut newest: Option<Versionstamp> = None;
             for table in FeedTable::ALL {
-                let mut res = tx
-                    .run(Stmt::show_changes(table, since, NonZeroU32::MIN))
-                    .await?;
-                let rows: Vec<StampRow> = res.take(0)?;
-                for row in rows {
+                let mut since = start;
+                loop {
+                    let mut res = tx.run(Stmt::show_changes(table, since, STAMP_PAGE)).await?;
+                    let rows: Vec<StampRow> = res.take(0)?;
                     // A table's first entry is its own `define_table`, which is a commit too:
                     // a stamp at or after `at` is one either way.
-                    let v = Versionstamp::from_raw(row.versionstamp);
-                    first = Some(first.map_or(v, |f| f.min(v)));
+                    let page = rows
+                        .iter()
+                        .map(|row| Versionstamp::from_raw(row.versionstamp))
+                        .max();
+                    if let Some(v) = page {
+                        newest = Some(newest.map_or(v, |n| n.max(v)));
+                    }
+                    let full = u32::try_from(rows.len()).is_ok_and(|n| n >= STAMP_PAGE.get());
+                    match page {
+                        Some(v) if full && v.get() < u64::MAX => {
+                            since = Versionstamp::from_raw(v.get() + 1);
+                        }
+                        _ => break,
+                    }
                 }
             }
-            Ok(first)
+            Ok(newest)
         }
         .await;
         (tx, result)
@@ -670,10 +834,14 @@ async fn first_stamp_at_or_after(
     .await
 }
 
-/// Reads the clock guard on `conn` now, as session `generation`.
-async fn read_clock(conn: &Connection, generation: u64) -> Result<ClockReading, Fail> {
+/// Reads the clock guard on `conn` now, as session `generation`, before `deadline`.
+async fn read_clock(
+    conn: &Connection,
+    generation: u64,
+    deadline: Deadline,
+) -> Result<ClockReading, Fail> {
     let at = Timestamp::now();
-    let stamp = first_stamp_at_or_after(conn, at).await?;
+    let stamp = newest_stamp_at_or_after(conn, at, deadline).await?;
     let reading = ClockReading {
         at,
         stamp,
@@ -715,7 +883,15 @@ impl Retries {
     /// [`RetryPolicy::retries`] times, then is [`StoreError::Busy`]; an expired token or
     /// session opens a new connection and retries, once per call; any other database error is
     /// [`StoreError::Unavailable`], and a [`Fail::Store`] is returned as it is.
-    async fn after(&mut self, store: &SurrealStore, generation: u64, e: Fail) -> StoreResult<()> {
+    ///
+    /// The wait and the new session are bounded by the call's `deadline`.
+    async fn after(
+        &mut self,
+        store: &SurrealStore,
+        generation: u64,
+        e: Fail,
+        deadline: Deadline,
+    ) -> StoreResult<()> {
         let e = match e {
             Fail::Store(e) => return Err(e),
             Fail::Db(e) => e,
@@ -724,42 +900,75 @@ impl Retries {
             ErrorKind::Conflict if self.conflicts < self.policy.retries => {
                 self.conflicts += 1;
                 tracing::debug!(conflicts = self.conflicts, "commit conflict; retrying");
-                tokio::time::sleep(self.policy.backoff(self.conflicts)).await;
+                let wait = Instant::now() + self.policy.backoff(self.conflicts);
+                if wait >= deadline.at {
+                    return Err(fail_to_store(timed_out(deadline.after)));
+                }
+                tokio::time::sleep_until(wait).await;
                 Ok(())
             }
             ErrorKind::Conflict => Err(StoreError::Busy),
             ErrorKind::Expired if !self.renewed => {
                 self.renewed = true;
                 tracing::debug!(generation, "session expired; opening a new one");
-                store.replace(generation).await.map(drop)
+                store.replace(generation, deadline).await.map(drop)
             }
             ErrorKind::Expired | ErrorKind::Other => Err(unavailable(e)),
         }
     }
 }
 
+/// Checks the schema version on `conn` before `deadline` ([`migrate::check_version`]).
+async fn check_schema_version(conn: &Connection, deadline: Deadline) -> StoreResult<()> {
+    match timeout_at(deadline.at, migrate::check_version(conn)).await {
+        Err(_) => Err(fail_to_store(timed_out(deadline.after))),
+        Ok(Err(e)) => Err(StoreError::Unavailable(Box::new(e))),
+        Ok(Ok(Err(wrong))) => {
+            tracing::error!(error = %wrong, "refusing the database's schema version");
+            Err(StoreError::Unavailable(Box::new(wrong)))
+        }
+        Ok(Ok(Ok(()))) => Ok(()),
+    }
+}
+
 impl SurrealStore {
-    /// Connects as `options` says and runs the clock guard's read on the new connection.
+    /// Connects as `options` says, refuses a database at another schema version than this
+    /// binary's, and runs the clock guard's read on the new connection. Each step is bounded by
+    /// [`ConnectOptions::transaction_timeout`].
     ///
     /// # Errors
     ///
-    /// [`StoreError::Unavailable`] when SurrealDB can't be reached, refuses the sign-in, or
-    /// fails the read.
+    /// [`StoreError::Unavailable`] (exit 6) when SurrealDB can't be reached, refuses the
+    /// sign-in, fails a read or doesn't answer in time ([`TransactionTimedOut`]), or when the
+    /// database's recorded schema version isn't [`crate::schema::latest`]: missing, older or
+    /// newer, or records that disagree with this binary's migrations. The source is then a
+    /// [`migrate::WrongSchemaVersion`], which `musterd` matches to refuse to start.
     pub async fn open(options: ConnectOptions) -> StoreResult<Self> {
-        let conn = Connection::open(&options).await?;
+        let deadline = Deadline::starting_now(options.transaction_timeout);
+        let conn = timeout_at(deadline.at, Connection::open(&options))
+            .await
+            .map_err(|_| fail_to_store(timed_out(deadline.after)))??;
         Self::from_connection(conn, options).await
     }
 
     /// A store on a connection already open, such as one that was just migrated: the
-    /// session is counted from now, so pass a connection opened moments before. It runs the
-    /// clock guard's read on it. New connections, when they are due, are opened with
-    /// `options`.
+    /// session is counted from now, so pass a connection opened moments before. It refuses a
+    /// database at another schema version, as [`SurrealStore::open`] does, and runs the clock
+    /// guard's read on it. New connections, when they are due, are opened with `options`.
     ///
     /// # Errors
     ///
-    /// [`StoreError::Unavailable`] when the clock guard's read fails.
+    /// [`StoreError::Unavailable`] when the schema version is refused, or the version's or the
+    /// clock guard's read fails or runs out of time.
     pub async fn from_connection(conn: Connection, options: ConnectOptions) -> StoreResult<Self> {
-        let clock = read_clock(&conn, 1).await.map_err(fail_to_store)?;
+        check_schema_version(&conn, Deadline::starting_now(options.transaction_timeout)).await?;
+        let clock = read_clock(
+            &conn,
+            1,
+            Deadline::starting_now(options.transaction_timeout),
+        )
+        .await
+        .map_err(fail_to_store)?;
         let renew_at = conn
             .expires
             .then(|| Instant::now() + options.session.renew_after());
@@ -775,6 +984,28 @@ impl SurrealStore {
                 clock: Mutex::new(clock),
             }),
         })
+    }
+
+    /// How the database's definitions differ from the ones this binary's schema version
+    /// expects ([`migrate::schema_drift`]), read on the store's session within
+    /// [`ConnectOptions::transaction_timeout`]: empty when they match. `musterd` calls it at
+    /// startup and refuses to serve on any difference; `muster doctor` reports them.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Unavailable`] when the reads fail or run out of time.
+    pub async fn schema_drift(&self) -> StoreResult<Vec<crate::schema::SchemaDifference>> {
+        let deadline = self.deadline();
+        let session = self.session(deadline).await?;
+        match timeout_at(deadline.at, migrate::schema_drift(&session.conn)).await {
+            Err(_) => Err(fail_to_store(timed_out(deadline.after))),
+            Ok(result) => result.map_err(|e| StoreError::Unavailable(Box::new(e))),
+        }
+    }
+
+    /// A new call's deadline.
+    fn deadline(&self) -> Deadline {
+        Deadline::starting_now(self.shared.options.transaction_timeout)
     }
 
     /// What the clock guard read on the newest connection, or by the latest
@@ -794,15 +1025,16 @@ impl SurrealStore {
     ///
     /// [`StoreError::Unavailable`] when the read fails.
     pub async fn check_clock(&self) -> StoreResult<ClockReading> {
+        let deadline = self.deadline();
         let mut retries = Retries::new(self.shared.options.retry);
         loop {
-            let session = self.session().await?;
-            match read_clock(&session.conn, session.generation).await {
+            let session = self.session(deadline).await?;
+            match read_clock(&session.conn, session.generation, deadline).await {
                 Ok(reading) => {
                     self.record_clock(reading);
                     return Ok(reading);
                 }
-                Err(e) => retries.after(self, session.generation, e).await?,
+                Err(e) => retries.after(self, session.generation, e, deadline).await?,
             }
         }
     }
@@ -835,11 +1067,12 @@ impl SurrealStore {
         )
     }
 
-    /// The session to run on: the current one, or a new one if it is due.
-    async fn session(&self) -> StoreResult<Arc<Session>> {
+    /// The session to run on: the current one, or a new one if it is due, opened before the
+    /// deadline.
+    async fn session(&self, deadline: Deadline) -> StoreResult<Arc<Session>> {
         let current = self.current();
         match current.renew_at {
-            Some(at) if Instant::now() >= at => self.replace(current.generation).await,
+            Some(at) if Instant::now() >= at => self.replace(current.generation, deadline).await,
             _ => Ok(current),
         }
     }
@@ -847,7 +1080,13 @@ impl SurrealStore {
     /// Replaces session `stale` with a new connection and a fresh token, unless another
     /// caller already has, and runs the clock guard's read on it. Transactions running on the
     /// old session finish on it; its connection closes when the last of them drops it.
-    async fn replace(&self, stale: u64) -> StoreResult<Arc<Session>> {
+    async fn replace(&self, stale: u64, deadline: Deadline) -> StoreResult<Arc<Session>> {
+        timeout_at(deadline.at, self.replace_unbounded(stale, deadline))
+            .await
+            .map_err(|_| fail_to_store(timed_out(deadline.after)))?
+    }
+
+    async fn replace_unbounded(&self, stale: u64, deadline: Deadline) -> StoreResult<Arc<Session>> {
         let _guard = self.shared.reconnecting.lock().await;
         let current = self.current();
         if current.generation != stale {
@@ -859,7 +1098,9 @@ impl SurrealStore {
             .expires
             .then(|| Instant::now() + options.session.renew_after());
         let generation = stale + 1;
-        let clock = read_clock(&conn, generation).await.map_err(fail_to_store)?;
+        let clock = read_clock(&conn, generation, deadline)
+            .await
+            .map_err(fail_to_store)?;
         let session = Arc::new(Session {
             conn,
             generation,
@@ -877,18 +1118,20 @@ impl SurrealStore {
 
     /// Runs `body` as one transaction under the retry policy ([`Retries::after`]):
     /// committed when it returns `Ok` (for a write), cancelled on any error, retried whole on
-    /// a conflict.
+    /// a conflict. The whole call, retries included, has one deadline; a transaction still
+    /// running when it passes is cancelled, and the call ends in [`TransactionTimedOut`].
     async fn transact<T, F, Fut>(&self, access: Access, mut body: F) -> StoreResult<T>
     where
         F: FnMut(Tx) -> Fut,
         Fut: Future<Output = Step<T>>,
     {
+        let deadline = self.deadline();
         let mut retries = Retries::new(self.shared.options.retry);
         loop {
-            let session = self.session().await?;
-            match session.conn.once(access, &mut body).await {
+            let session = self.session(deadline).await?;
+            match session.conn.once(access, deadline, &mut body).await {
                 Ok(value) => return Ok(value),
-                Err(e) => retries.after(self, session.generation, e).await?,
+                Err(e) => retries.after(self, session.generation, e, deadline).await?,
             }
         }
     }
@@ -929,36 +1172,40 @@ impl SurrealStore {
         F: FnMut(Tx) -> Fut,
         Fut: Future<Output = Step<T>>,
     {
+        let deadline = self.deadline();
         let mut retries = Retries::new(self.shared.options.retry);
         loop {
-            let session = self.session().await?;
-            let attempt = async {
-                let tx = session.conn.begin(Access::ReadWrite).await?;
-                let found = request::lookup(&tx, ctx).await;
-                let (tx, result) = match found {
-                    Err(e) => (tx, Err(e)),
-                    Ok(request::Lookup::Reused) => (tx, Err(Fail::Store(StoreError::KeyReused))),
-                    Ok(request::Lookup::Replay(stored)) => {
-                        // Nothing is written: cancel, and answer as the first time.
-                        cancel(tx).await;
-                        return Ok(Written::Replayed(stored));
-                    }
-                    Ok(request::Lookup::New) => {
-                        let (tx, result) = body(tx).await;
-                        let result = match result {
-                            Ok(value) => request::store(&tx, ctx, &respond(&value))
-                                .await
-                                .map(|()| Written::Fresh(value)),
-                            Err(e) => Err(e),
-                        };
-                        (tx, result)
-                    }
-                };
-                finish(tx, result, Access::ReadWrite).await
-            };
+            let session = self.session(deadline).await?;
+            let attempt = session
+                .conn
+                .bounded(Access::ReadWrite, deadline, |tx| async {
+                    let found = request::lookup(&tx, ctx).await;
+                    let (tx, result) = match found {
+                        Err(e) => (tx, Err(e)),
+                        Ok(request::Lookup::Reused) => {
+                            (tx, Err(Fail::Store(StoreError::KeyReused)))
+                        }
+                        Ok(request::Lookup::Replay(stored)) => {
+                            // Nothing is written: cancel, and answer as the first time.
+                            cancel(tx).await;
+                            return Ok(Written::Replayed(stored));
+                        }
+                        Ok(request::Lookup::New) => {
+                            let (tx, result) = body(tx).await;
+                            let result = match result {
+                                Ok(value) => request::store(&tx, ctx, &respond(&value))
+                                    .await
+                                    .map(|()| Written::Fresh(value)),
+                                Err(e) => Err(e),
+                            };
+                            (tx, result)
+                        }
+                    };
+                    finish(tx, result, Access::ReadWrite).await
+                });
             match attempt.await {
                 Ok(written) => return Ok(written),
-                Err(e) => retries.after(self, session.generation, e).await?,
+                Err(e) => retries.after(self, session.generation, e, deadline).await?,
             }
         }
     }
@@ -1234,10 +1481,11 @@ pub(crate) mod tests {
     use proptest::test_runner::{Config, RngSeed};
     use surrealdb::types::ErrorDetails;
 
+    use muster_testkit::surreal::{ScratchServer, Storage, USER_DURATIONS};
+
     use super::*;
     use crate::RequestHash;
     use crate::test_runtime::run;
-    use crate::test_server::{Server, User};
 
     pub(crate) fn mem_options() -> ConnectOptions {
         ConnectOptions::new("mem://", "muster", "main", Credentials::Unauthenticated)
@@ -1255,9 +1503,42 @@ pub(crate) mod tests {
         migrated(mem_options()).await
     }
 
-    /// The store's own session, for writes made outside a transaction.
-    pub(crate) fn raw(store: &SurrealStore) -> Connection {
-        store.current().conn.clone()
+    /// The store's own session, for the tests' writes and reads made outside a transaction.
+    /// Test code only: outside this module and [`migrate`], nothing else can run a statement
+    /// outside a transaction.
+    #[derive(Debug, Clone)]
+    pub(crate) struct Raw(Connection);
+
+    impl core::ops::Deref for Raw {
+        type Target = Connection;
+
+        fn deref(&self) -> &Connection {
+            &self.0
+        }
+    }
+
+    impl Raw {
+        /// [`Connection::run`], for a test.
+        pub(crate) async fn run(&self, stmt: Stmt) -> surrealdb::Result<surrealdb::IndexedResults> {
+            self.0.run(stmt).await
+        }
+
+        /// [`Connection::run_text`], for a test.
+        pub(crate) async fn run_text(
+            &self,
+            sql: &str,
+        ) -> surrealdb::Result<surrealdb::IndexedResults> {
+            self.0.run_text(sql).await
+        }
+    }
+
+    pub(crate) fn raw(store: &SurrealStore) -> Raw {
+        Raw(store.current().conn.clone())
+    }
+
+    /// A connection of the tests' own, outside any store, for the same.
+    pub(crate) fn raw_conn(conn: &Connection) -> Raw {
+        Raw(conn.clone())
     }
 
     pub(crate) fn ctx(agent: &str, key: &str, hash: u8, now: Timestamp) -> WriteContext {
@@ -1369,59 +1650,61 @@ pub(crate) mod tests {
         run(|| async { a_conflict_that_outlasts_the_retries_is_busy(mem_store().await).await });
     }
 
-    /// A store on a throwaway server, signed in as `musterd`, the editor, after `muster_admin`
-    /// migrated the database.
-    async fn server_store(server: &Server, token: &str, session: SessionPolicy) -> SurrealStore {
+    /// The throwaway server's endpoint, for the store.
+    pub(crate) fn endpoint(server: &ScratchServer) -> String {
+        format!("ws://{}", server.address())
+    }
+
+    /// Options for `server`'s `muster`/`main` as one of its database users.
+    pub(crate) fn as_user(
+        server: &ScratchServer,
+        login: &muster_testkit::surreal::Login,
+    ) -> ConnectOptions {
+        ConnectOptions::new(
+            endpoint(server),
+            muster_testkit::surreal::NAMESPACE,
+            muster_testkit::surreal::DATABASE,
+            Credentials::Database {
+                username: login.username.clone(),
+                password: Password::new(login.password.clone()),
+            },
+        )
+    }
+
+    /// A store on a throwaway server (T1's `ScratchServer`, provisioned like production),
+    /// signed in as `musterd`, the editor, after `muster_admin` migrated the database.
+    /// `musterd`'s token lasts `token` (SurrealQL, such as `2s`): it is defined again, as root,
+    /// with that duration. `None` when there is no `surreal` binary and it isn't required.
+    async fn server_store(
+        token: &str,
+        session: SessionPolicy,
+    ) -> Option<(ScratchServer, SurrealStore)> {
+        let server = ScratchServer::start_or_skip(Storage::Memory).await?;
+        let musterd = server.musterd().unwrap().clone();
+        let durations = USER_DURATIONS.replace("TOKEN 1h", &format!("TOKEN {token}"));
         server
-            .define_users(
-                "muster",
-                "main",
-                &[
-                    User {
-                        name: "musterd",
-                        password: "musterd-pass",
-                        role: "EDITOR",
-                        token,
-                    },
-                    User {
-                        name: "muster_admin",
-                        password: "admin-pass",
-                        role: "OWNER",
-                        token: "1h",
-                    },
-                ],
-            )
-            .await;
-        let admin = ConnectOptions::new(
-            server.endpoint(),
-            "muster",
-            "main",
-            Credentials::Database {
-                username: "muster_admin".into(),
-                password: Password::new("admin-pass"),
-            },
-        );
-        let conn = Connection::open(&admin).await.unwrap();
-        let _ = crate::migrate::migrate(&conn).await.unwrap();
-        let mut options = ConnectOptions::new(
-            server.endpoint(),
-            "muster",
-            "main",
-            Credentials::Database {
-                username: "musterd".into(),
-                password: Password::new("musterd-pass"),
-            },
-        );
+            .sql(&format!(
+                "DEFINE USER OVERWRITE musterd ON DATABASE PASSWORD '{}' ROLES EDITOR {durations};",
+                musterd.password
+            ))
+            .await
+            .unwrap();
+        let admin = Connection::open(&as_user(&server, server.muster_admin().unwrap()))
+            .await
+            .unwrap();
+        let _ = migrate::migrate(&admin).await.unwrap();
+        let mut options = as_user(&server, &musterd);
         options.session = session;
-        SurrealStore::open(options).await.unwrap()
+        let store = SurrealStore::open(options).await.unwrap();
+        Some((server, store))
     }
 
     #[test]
-    #[ignore = "needs SurrealDB 4.0.1 (MUSTER_SURREAL or ~/.local/opt/surreal-4.0.1/surreal)"]
     fn a_conflict_is_retried_whole_on_the_server() {
         run(|| async {
-            let server = Server::start();
-            let store = server_store(&server, "1h", SessionPolicy::default()).await;
+            let Some((_server, store)) = server_store("1h", SessionPolicy::default()).await else {
+                return;
+            };
             conflict_is_retried_whole(store.clone()).await;
             a_conflict_that_outlasts_the_retries_is_busy(store.clone()).await;
             // Retried as conflicts, on the same session: never taken for an expiry, whose
@@ -1669,10 +1952,14 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
             // A clock reading `before` is behind that commit's stamp.
-            let stamp = first_stamp_at_or_after(&raw(&store), before)
-                .await
-                .unwrap()
-                .expect("the event's commit is at or after `before`");
+            let stamp = newest_stamp_at_or_after(
+                &raw(&store),
+                before,
+                Deadline::starting_now(TRANSACTION_TIMEOUT),
+            )
+            .await
+            .unwrap()
+            .expect("the event's commit is at or after `before`");
             assert!(stamp >= Versionstamp::at(before).unwrap());
             let lag = i128::from(stamp.unix_millis()) - i128::from(before.as_millisecond());
             assert!(
@@ -1707,24 +1994,530 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
             assert!(
-                first_stamp_at_or_after(&raw(&store), before)
-                    .await
-                    .unwrap()
-                    .is_some()
+                newest_stamp_at_or_after(
+                    &raw(&store),
+                    before,
+                    Deadline::starting_now(TRANSACTION_TIMEOUT)
+                )
+                .await
+                .unwrap()
+                .is_some()
             );
         });
     }
 
-    /// `SHOW CHANGES` on a table that was never defined answers with no change sets, not an
-    /// error (unlike a `SELECT`), so a store opens on a database without the schema and its
-    /// clock guard finds an empty feed. Refusing such a database is the schema version's job
-    /// (`Store::status`, `musterd admin migrate`), not the clock guard's.
+    /// The wrong schema version's refusal, as `open` reports it: `Unavailable` (exit 6) with
+    /// the version's verdict as its source.
+    fn refusal(e: &StoreError) -> &migrate::WrongSchemaVersion {
+        assert_eq!(e.exit_code(), muster_core::ExitCode::Unreachable);
+        let StoreError::Unavailable(source) = e else {
+            panic!("{e:?}");
+        };
+        source
+            .downcast_ref::<migrate::WrongSchemaVersion>()
+            .unwrap_or_else(|| panic!("{source:?}"))
+    }
+
+    /// A store refuses a database no migration ran on, rather than failing request by request:
+    /// `SHOW CHANGES` on an undefined table answers with no change sets, so the clock guard
+    /// alone wouldn't notice.
     #[test]
-    fn the_clock_guard_on_a_database_without_the_schema_finds_an_empty_feed() {
+    fn a_store_refuses_a_database_that_was_never_migrated() {
         run(|| async {
-            let store = SurrealStore::open(mem_options()).await.unwrap();
-            assert_eq!(store.clock().stamp, None);
-            assert_eq!(store.clock().check, ClockCheck::Ahead);
+            let e = SurrealStore::open(mem_options()).await.unwrap_err();
+            assert!(
+                matches!(
+                    refusal(&e),
+                    migrate::WrongSchemaVersion::NotMigrated {
+                        binary
+                    } if *binary == crate::schema::latest()
+                ),
+                "{e:?}"
+            );
+        });
+    }
+
+    /// A store refuses a database a newer `musterd` migrated, and one whose records disagree
+    /// with this binary's migrations; from the same connection, once the records are right
+    /// again, it opens.
+    #[test]
+    fn a_store_refuses_a_newer_or_inconsistent_database() {
+        run(|| async {
+            let conn = Connection::open(&mem_options()).await.unwrap();
+            let _ = migrate::migrate(&conn).await.unwrap();
+            let raw = raw_conn(&conn);
+            raw.run(Stmt::new(
+                "CREATE schema_migration:2 SET name = '0002_future', applied_at = time::now()",
+            ))
+            .await
+            .unwrap();
+            let e = SurrealStore::from_connection(conn.clone(), mem_options())
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    refusal(&e),
+                    migrate::WrongSchemaVersion::Newer {
+                        database: crate::SchemaVersion(2),
+                        binary: crate::SchemaVersion(1),
+                    }
+                ),
+                "{e:?}"
+            );
+            raw.run(Stmt::new(
+                "DELETE schema_migration:2; UPDATE schema_migration:1 SET name = '0001_other'",
+            ))
+            .await
+            .unwrap();
+            let e = SurrealStore::from_connection(conn.clone(), mem_options())
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    refusal(&e),
+                    migrate::WrongSchemaVersion::Records(
+                        migrate::MigrateError::NameMismatch { .. }
+                    )
+                ),
+                "{e:?}"
+            );
+            raw.run(Stmt::new(
+                "UPDATE schema_migration:1 SET name = '0001_init'",
+            ))
+            .await
+            .unwrap();
+            SurrealStore::from_connection(conn, mem_options())
+                .await
+                .unwrap();
+        });
+    }
+
+    /// The clock guard reports its lag to the newest stamp after the clock, not the first
+    /// (ADR 0004), and pages past `SHOW CHANGES`' 1000 change sets to find it.
+    #[test]
+    fn the_clock_guard_reports_the_lag_to_the_newest_stamp() {
+        run(|| async {
+            let store = mem_store().await;
+            let before = Timestamp::now();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            // 1,100 commits, one per statement, the last some 50 ms after the first.
+            let create = "CREATE event SET actor = 'admin', machine = 'musterd', \
+                          verb = 'expired', at = time::now();";
+            let first: String = create.repeat(1_099);
+            let raw = raw(&store);
+            raw.run_text(&first).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            raw.run_text(create).await.unwrap();
+            let mut res = raw
+                .run(Stmt::new(
+                    "SHOW CHANGES FOR TABLE event SINCE 0 LIMIT 1000; \
+                     SHOW CHANGES FOR TABLE event SINCE 0 LIMIT 1000",
+                ))
+                .await
+                .unwrap();
+            let rows: Vec<StampRow> = res.take(0).unwrap();
+            let all = rows.len();
+            assert_eq!(all, 1000, "more change sets than one page holds");
+            let stamp =
+                newest_stamp_at_or_after(&raw, before, Deadline::starting_now(TRANSACTION_TIMEOUT))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            // The newest is the last create's, past the first page and 50 ms after the rest.
+            let first_page_newest = rows
+                .iter()
+                .map(|r| Versionstamp::from_raw(r.versionstamp))
+                .max()
+                .unwrap();
+            assert!(stamp > first_page_newest, "{stamp:?} {first_page_newest:?}");
+            let gap = i128::from(stamp.unix_millis()) - i128::from(first_page_newest.unix_millis());
+            assert!(gap >= 40, "the last commit's stamp: {gap} ms later");
+            let ClockCheck::Behind { by } = check_clock(before, Some(stamp)) else {
+                panic!("behind");
+            };
+            assert!(by.as_millis() >= 50, "{by:?}");
+        });
+    }
+
+    /// A transaction that outlasts the deadline is cancelled and ends in `Unavailable`, with
+    /// [`TransactionTimedOut`] as its source, within the deadline and a margin; it isn't
+    /// retried, and what it wrote isn't committed.
+    #[test]
+    fn a_transaction_past_its_deadline_is_cancelled() {
+        run(|| async {
+            let deadline = Duration::from_millis(200);
+            let options = ConnectOptions {
+                transaction_timeout: deadline,
+                ..mem_options()
+            };
+            let store = migrated(options).await;
+            set_counter(&store, 0).await;
+            let attempts = AtomicU32::new(0);
+            let attempts = &attempts;
+            let started = Instant::now();
+            let e = store
+                .write(|tx| async move {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    let result = async {
+                        tx.run(Stmt::new("UPDATE counter:c SET n = 5")).await?;
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        Ok(())
+                    }
+                    .await;
+                    (tx, result)
+                })
+                .await
+                .unwrap_err();
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed >= deadline && elapsed < deadline * 3,
+                "gave up after {elapsed:?}"
+            );
+            assert_eq!(e.exit_code(), muster_core::ExitCode::Unreachable);
+            let StoreError::Unavailable(source) = &e else {
+                panic!("{e:?}");
+            };
+            assert_eq!(
+                source.downcast_ref::<TransactionTimedOut>(),
+                Some(&TransactionTimedOut { after: deadline })
+            );
+            assert_eq!(attempts.load(Ordering::SeqCst), 1, "not retried");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(counter_c(&store).await, 0, "the UPDATE was not committed");
+            // The store goes on working.
+            increment(&store, &AtomicU32::new(0), |_| false)
+                .await
+                .unwrap();
+            assert_eq!(counter_c(&store).await, 1);
+        });
+    }
+
+    /// The deadline against a server that stops answering mid-transaction (Q7): through T1's
+    /// fault proxy, the transaction's first statement lands, then traffic stops, and its second
+    /// statement reaches the proxy and goes no further. The call gives up within the 2-second
+    /// bound and a margin with `Unavailable`, and the transaction isn't committed, then or once
+    /// traffic flows again.
+    #[test]
+    fn a_transaction_stalled_mid_way_ends_at_the_deadline_uncommitted() {
+        use core::sync::atomic::AtomicU64;
+        use muster_testkit::proxy::FaultProxy;
+        run(|| async {
+            let Some((server, _direct)) = server_store("1h", SessionPolicy::default()).await else {
+                return;
+            };
+            let proxy = FaultProxy::start(server.addr()).await.unwrap();
+            let mut options = as_user(&server, server.musterd().unwrap());
+            options.endpoint = format!("ws://{}", proxy.address());
+            let store = SurrealStore::open(options).await.unwrap();
+            set_counter(&store, 0).await;
+            let sent_before_second = AtomicU64::new(0);
+            let (proxy, sent) = (&proxy, &sent_before_second);
+            let started = Instant::now();
+            // Bounded from outside too, so a store without its deadline fails here, not hangs.
+            let call = store.write(|tx| async move {
+                let result = async {
+                    tx.run(Stmt::new("UPDATE counter:c SET n = 5")).await?;
+                    proxy.drop_traffic();
+                    sent.store(proxy.bytes_from_client(), Ordering::SeqCst);
+                    tx.run(Stmt::new("UPDATE counter:c SET n = 6")).await?;
+                    Ok(())
+                }
+                .await;
+                (tx, result)
+            });
+            let e = timeout(TRANSACTION_TIMEOUT * 5, call)
+                .await
+                .expect("the store gave up by itself")
+                .unwrap_err();
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed >= TRANSACTION_TIMEOUT
+                    && elapsed < TRANSACTION_TIMEOUT + Duration::from_secs(1),
+                "gave up after {elapsed:?}"
+            );
+            let StoreError::Unavailable(source) = &e else {
+                panic!("{e:?}");
+            };
+            assert_eq!(
+                source.downcast_ref::<TransactionTimedOut>(),
+                Some(&TransactionTimedOut {
+                    after: TRANSACTION_TIMEOUT
+                })
+            );
+            // The fault was applied: the second statement reached the proxy, and was held.
+            assert!(proxy.bytes_from_client() > sent.load(Ordering::SeqCst));
+            let n = || async {
+                server
+                    .sql("SELECT VALUE n FROM ONLY counter:c")
+                    .await
+                    .unwrap()
+            };
+            assert_eq!(n().await, [serde_json::json!(0)], "nothing committed");
+            // Traffic flows again: the held statement and the cancel arrive; still nothing.
+            proxy.forward();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert_eq!(n().await, [serde_json::json!(0)], "nothing committed after");
+            // And the store works on.
+            increment(&store, &AtomicU32::new(0), |_| false)
+                .await
+                .unwrap();
+            assert_eq!(n().await, [serde_json::json!(1)]);
+        });
+    }
+
+    /// A transaction that runs out of time is released on the server, not left open: each
+    /// store transaction runs on a `clone()` of the session, an attached session of its own,
+    /// and a WebSocket connection takes at most 256 of them (`SURREAL_WEBSOCKET_MAX_ATTACHED_SESSIONS`,
+    /// review N11). 270 timed-out transactions in a row, each with a write in it (a call whose
+    /// deadline passes in `begin` doesn't count), are more than that, so if a timed-out transaction kept its session (neither cancelled nor
+    /// dropped) the next clone couldn't attach and the store would fail until its session was
+    /// replaced; here the same session goes on working, and nothing was committed.
+    #[test]
+    fn timed_out_transactions_are_released_on_the_server() {
+        run(|| async {
+            let Some((server, _direct)) = server_store("1h", SessionPolicy::default()).await else {
+                return;
+            };
+            let mut options = as_user(&server, server.musterd().unwrap());
+            let conn = Connection::open(&options).await.unwrap();
+            options.transaction_timeout = Duration::from_millis(60);
+            let store = SurrealStore::from_connection(conn, options).await.unwrap();
+            set_counter(&store, 0).await;
+            let wrote = AtomicU32::new(0);
+            let wrote = &wrote;
+            let mut calls = 0;
+            while wrote.load(Ordering::SeqCst) < 270 {
+                calls += 1;
+                assert!(
+                    calls < 2000,
+                    "only {} of {calls} calls wrote",
+                    wrote.load(Ordering::SeqCst)
+                );
+                let e = store
+                    .write(|tx| async move {
+                        let result = async {
+                            tx.run(Stmt::new("UPDATE counter:c SET n = 5")).await?;
+                            wrote.fetch_add(1, Ordering::SeqCst);
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                            Ok(())
+                        }
+                        .await;
+                        (tx, result)
+                    })
+                    .await
+                    .unwrap_err();
+                let StoreError::Unavailable(source) = &e else {
+                    panic!("call {calls}: {e:?}");
+                };
+                assert!(
+                    source.downcast_ref::<TransactionTimedOut>().is_some(),
+                    "call {calls}: {source:?}"
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            increment(&store, &AtomicU32::new(0), |_| false)
+                .await
+                .unwrap();
+            assert_eq!(store.generation(), 1, "on the same session");
+            assert_eq!(
+                server
+                    .sql("SELECT VALUE n FROM ONLY counter:c")
+                    .await
+                    .unwrap(),
+                [serde_json::json!(1)],
+                "no timed-out write committed"
+            );
+        });
+    }
+
+    /// A store on `server` as `musterd` through a fault proxy of its own, with `policy` and
+    /// `musterd`'s token lasting `token`.
+    async fn proxied_store(
+        token: &str,
+        policy: SessionPolicy,
+        transaction_timeout: Duration,
+    ) -> Option<(
+        ScratchServer,
+        muster_testkit::proxy::FaultProxy,
+        SurrealStore,
+    )> {
+        let (server, _direct) = server_store(token, policy).await?;
+        let proxy = muster_testkit::proxy::FaultProxy::start(server.addr())
+            .await
+            .unwrap();
+        let mut options = as_user(&server, server.musterd().unwrap());
+        options.endpoint = format!("ws://{}", proxy.address());
+        options.session = policy;
+        options.transaction_timeout = transaction_timeout;
+        let store = SurrealStore::open(options).await.unwrap();
+        Some((server, proxy, store))
+    }
+
+    /// Waits until the store's own session answers again after a cut: the SDK reconnects by
+    /// itself, about a second later at most.
+    async fn until_reconnected(store: &SurrealStore) {
+        for _ in 0..100 {
+            if raw(store).run_text("RETURN 1").await.is_ok() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("the SDK never reconnected");
+    }
+
+    /// The SDK reconnects on its own after a cut (seen in S1b), replaying each session's
+    /// `authenticate(token)` and `use`. What that does to the store (X1): the reconnected
+    /// session is still `musterd`'s, with its token, never a guest and never more than the
+    /// editor; and a transaction open across the cut is gone with the old connection, so its
+    /// next statement fails, the call ends `Unavailable` and nothing it wrote is committed.
+    #[test]
+    fn a_reconnected_session_keeps_musterds_token_and_loses_its_transaction() {
+        run(|| async {
+            let Some((server, proxy, store)) =
+                proxied_store("1h", SessionPolicy::default(), Duration::from_secs(15)).await
+            else {
+                return;
+            };
+            set_counter(&store, 0).await;
+            let connections = proxy.connections();
+            let (proxy, store_ref) = (&proxy, &store);
+            let reached_second = AtomicU32::new(0);
+            let reached_second = &reached_second;
+            let e = store
+                .write(|tx| async move {
+                    let result = async {
+                        tx.run(Stmt::new("UPDATE counter:c SET n = 5")).await?;
+                        proxy.cut_all();
+                        until_reconnected(store_ref).await;
+                        reached_second.fetch_add(1, Ordering::SeqCst);
+                        tx.run(Stmt::new("UPSERT counter:d SET n = 6")).await?;
+                        Ok(())
+                    }
+                    .await;
+                    (tx, result)
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(reached_second.load(Ordering::SeqCst), 1, "{e:?}");
+            assert!(matches!(e, StoreError::Unavailable(_)), "{e:?}");
+            assert!(proxy.cuts() >= 1 && proxy.connections() > connections);
+            let rows = server.sql("SELECT id, n FROM counter").await.unwrap();
+            assert_eq!(
+                rows,
+                [serde_json::json!([{"id": "counter:c", "n": 0}])],
+                "neither statement committed"
+            );
+
+            // The reconnected session is the editor's: it reads what only a signed-in user can
+            // (every table is PERMISSIONS NONE, and guests can't query at all), and it still
+            // can't define a user, as root or an owner could.
+            let conn = raw(&store);
+            let mut res = conn
+                .run(Stmt::new("SELECT VALUE name FROM schema_migration"))
+                .await
+                .unwrap();
+            let names: Vec<String> = res.take(0).unwrap();
+            assert_eq!(names, ["0001_init"]);
+            let denied = conn
+                .run_text("DEFINE USER intruder ON DATABASE PASSWORD 'x' ROLES OWNER")
+                .await;
+            assert!(
+                denied.is_err(),
+                "the reconnected session is more than the editor"
+            );
+            // It is the SDK's reconnect, not a new store session, and store calls work on it.
+            assert_eq!(store.generation(), 1);
+            increment(&store, &AtomicU32::new(0), |_| false)
+                .await
+                .unwrap();
+            assert_eq!(counter_c(&store).await, 1);
+        });
+    }
+
+    /// A reconnect after the token expired replays an expired token, which the server refuses,
+    /// so the SDK fails that session for good (its error is `Internal`, not an auth expiry, so
+    /// the expired-token path can't see it). The store's own replacement, due before the token
+    /// expires when the session policy matches the user's `DURATION FOR TOKEN` (review N20),
+    /// still opens a new session, and the next call goes through.
+    #[test]
+    fn after_a_reconnect_with_an_expired_token_the_store_replaces_its_session() {
+        run(|| async {
+            let policy = SessionPolicy {
+                token_lifetime: Duration::from_secs(3),
+                renew_before: Duration::from_secs(1),
+            };
+            let Some((_server, proxy, store)) =
+                proxied_store("3s", policy, TRANSACTION_TIMEOUT).await
+            else {
+                return;
+            };
+            set_counter(&store, 0).await;
+            tokio::time::sleep(Duration::from_millis(3500)).await;
+            proxy.cut_all();
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            increment(&store, &AtomicU32::new(0), |_| false)
+                .await
+                .unwrap();
+            assert_eq!(store.generation(), 2);
+            assert_eq!(counter_c(&store).await, 1);
+        });
+    }
+
+    /// The deadline bounds the whole call, conflict retries included, not each attempt: every
+    /// attempt conflicts and takes 20 ms, well inside the 50 ms bound on its own, but the call
+    /// is cut at 50 ms, in its third attempt. Bounded per attempt, all four would run and the
+    /// call would end `Busy`.
+    #[test]
+    fn the_deadline_bounds_the_retries_too() {
+        run(|| async {
+            let deadline = Duration::from_millis(50);
+            let options = ConnectOptions {
+                transaction_timeout: deadline,
+                retry: RetryPolicy {
+                    retries: 3,
+                    base: Duration::from_micros(200),
+                },
+                ..mem_options()
+            };
+            let store = migrated(options).await;
+            set_counter(&store, 0).await;
+            let outside = raw(&store);
+            let attempts = AtomicU32::new(0);
+            let (outside, attempts) = (&outside, &attempts);
+            let started = Instant::now();
+            let e = store
+                .write(|tx| async move {
+                    let result = async {
+                        attempts.fetch_add(1, Ordering::SeqCst);
+                        tx.run(Stmt::new("UPDATE counter:c SET n += 1")).await?;
+                        // Another session's commit on the same record: this attempt conflicts.
+                        outside
+                            .run(Stmt::new("UPDATE counter:c SET n += 100"))
+                            .await?;
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        Ok(())
+                    }
+                    .await;
+                    (tx, result)
+                })
+                .await
+                .unwrap_err();
+            let StoreError::Unavailable(source) = &e else {
+                panic!("not cut by the deadline: {e:?}");
+            };
+            assert!(
+                source.downcast_ref::<TransactionTimedOut>().is_some(),
+                "{source:?}"
+            );
+            // Fewer than the four a per-attempt bound would run (on a loaded machine the first
+            // attempt alone can outrun the bound), and ended near the bound.
+            let attempts = attempts.load(Ordering::SeqCst);
+            assert!((1..4).contains(&attempts), "{attempts} attempts");
+            assert!(
+                started.elapsed() < deadline + Duration::from_millis(500),
+                "{:?}",
+                started.elapsed()
+            );
         });
     }
 
@@ -1748,15 +2541,15 @@ pub(crate) mod tests {
     /// With the token lasting 2 s and the store told so, the store replaces its session
     /// before the token expires, and transactions keep working across the replacement.
     #[test]
-    #[ignore = "needs SurrealDB 4.0.1 (MUSTER_SURREAL or ~/.local/opt/surreal-4.0.1/surreal)"]
     fn a_session_is_replaced_before_its_token_expires() {
         run(|| async {
-            let server = Server::start();
             let policy = SessionPolicy {
                 token_lifetime: Duration::from_secs(2),
                 renew_before: Duration::from_secs(1),
             };
-            let store = server_store(&server, "2s", policy).await;
+            let Some((_server, store)) = server_store("2s", policy).await else {
+                return;
+            };
             set_counter(&store, 0).await;
             let attempts = AtomicU32::new(0);
             for round in 0..4 {
@@ -1778,15 +2571,15 @@ pub(crate) mod tests {
     /// whole seconds), already runs on a new session. Without the early replacement only the
     /// expired-token path would ever replace it, and only after 6 s.
     #[test]
-    #[ignore = "needs SurrealDB 4.0.1 (MUSTER_SURREAL or ~/.local/opt/surreal-4.0.1/surreal)"]
     fn a_session_is_replaced_while_its_token_is_still_good() {
         run(|| async {
-            let server = Server::start();
             let policy = SessionPolicy {
                 token_lifetime: Duration::from_secs(6),
                 renew_before: Duration::from_secs(5),
             };
-            let store = server_store(&server, "6s", policy).await;
+            let Some((_server, store)) = server_store("6s", policy).await else {
+                return;
+            };
             set_counter(&store, 0).await;
             let attempts = AtomicU32::new(0);
             increment(&store, &attempts, |_| false).await.unwrap();
@@ -1804,11 +2597,11 @@ pub(crate) mod tests {
     /// With the token lasting 2 s but the store expecting an hour, a transaction finds the
     /// token expired, by kind; the store opens a new connection and retries it, once.
     #[test]
-    #[ignore = "needs SurrealDB 4.0.1 (MUSTER_SURREAL or ~/.local/opt/surreal-4.0.1/surreal)"]
     fn an_expired_token_opens_a_new_session_and_retries() {
         run(|| async {
-            let server = Server::start();
-            let store = server_store(&server, "2s", SessionPolicy::default()).await;
+            let Some((_server, store)) = server_store("2s", SessionPolicy::default()).await else {
+                return;
+            };
             set_counter(&store, 0).await;
             tokio::time::sleep(Duration::from_secs(3)).await;
             // The working session's token has expired; the write still goes through.
@@ -1831,11 +2624,11 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[ignore = "needs SurrealDB 4.0.1 (MUSTER_SURREAL or ~/.local/opt/surreal-4.0.1/surreal)"]
     fn the_clock_guard_reads_on_the_server() {
         run(|| async {
-            let server = Server::start();
-            let store = server_store(&server, "1h", SessionPolicy::default()).await;
+            let Some((_server, store)) = server_store("1h", SessionPolicy::default()).await else {
+                return;
+            };
             assert_eq!(store.clock().check, ClockCheck::Ahead);
             let before = Timestamp::now();
             tokio::time::sleep(Duration::from_millis(5)).await;
@@ -1846,10 +2639,14 @@ pub(crate) mod tests {
                 ))
                 .await
                 .unwrap();
-            let stamp = first_stamp_at_or_after(&raw(&store), before)
-                .await
-                .unwrap()
-                .expect("the event's commit");
+            let stamp = newest_stamp_at_or_after(
+                &raw(&store),
+                before,
+                Deadline::starting_now(TRANSACTION_TIMEOUT),
+            )
+            .await
+            .unwrap()
+            .expect("the event's commit");
             assert!(matches!(
                 check_clock(before, Some(stamp)),
                 ClockCheck::Behind { .. }

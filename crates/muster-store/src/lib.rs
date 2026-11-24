@@ -6,7 +6,6 @@ mod claim;
 mod feed;
 mod lifecycle;
 mod meta;
-pub mod migrate;
 mod read;
 mod request;
 pub mod schema;
@@ -17,13 +16,10 @@ mod write;
 #[cfg(test)]
 #[path = "../tests/support/runtime.rs"]
 mod test_runtime;
-#[cfg(test)]
-#[path = "../tests/support/server.rs"]
-mod test_server;
 
 pub use surreal::{
     ClockReading, ConnectOptions, Connection, Credentials, Password, RetryPolicy, SERVER_MACHINE,
-    SessionPolicy, SurrealStore,
+    SessionPolicy, SurrealStore, TRANSACTION_TIMEOUT, TransactionTimedOut, migrate,
 };
 
 use core::future::Future;
@@ -44,10 +40,12 @@ use serde::{Deserialize, Serialize};
 /// A store result.
 pub type StoreResult<T> = Result<T, StoreError>;
 
-/// A SHA-256 over a write request's method, path, agent and body, stored with its
-/// idempotency key so the same key reused for a different request is refused
-/// (docs/concurrency.md, "Retries and timeouts"). The record's id is
-/// `request:[agent, key]`, so two agents, or two machines, never share one.
+/// A SHA-256 over a write request's method, its path, its query string decoded and sorted,
+/// its agent and its parsed body, stored with its idempotency key so the same key reused for
+/// a different request is refused (docs/concurrency.md, "Retries and timeouts"; `musterd`
+/// computes it, roadmap D2). Two requests that differ only in how their query or body is
+/// spelled hash the same. The record's id is `request:[agent, key]`, so two agents, or two
+/// machines, never share one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct RequestHash(pub [u8; 32]);
 
@@ -58,7 +56,8 @@ pub struct WriteContext {
     pub agent: AgentId,
     /// The client's idempotency key.
     pub idempotency: IdempotencyKey,
-    /// The hash of the request's method, path, agent and body.
+    /// The hash of the request's method, path, decoded and sorted query, agent and parsed
+    /// body ([`RequestHash`]).
     pub request_hash: RequestHash,
     /// `musterd`'s clock when the request arrived.
     pub now: Timestamp,

@@ -276,13 +276,30 @@ mod tests {
                 .unwrap()
         };
         let (a, b) = tokio::join!(racer(), racer());
-        // Both ran their write; one committed it.
-        assert_eq!(bodies.load(Ordering::SeqCst), 2);
+        // Both ran their write (the barrier proves they overlapped); one committed it.
+        //
+        // A body can run a third time, harmlessly. SurrealKV validates a commit in its commit
+        // ring before its flusher makes it visible, and the commit returns only once it is
+        // visible. So the loser's retry can begin while the winner's commit is validated but not
+        // yet visible: its lookup finds no record, its body runs again, and its commit conflicts
+        // with the winner's, exactly as the first did; the next retry finds the record and
+        // replays. Traced in S1b (1 run in about 1,000 under load): the retry's lookup ran
+        // 29 ms before the winner's commit returned, and its commit conflicted 0.4 ms before it
+        // did. A retry never misses a commit that has returned, and every attempt but one
+        // conflicts, so what must hold is the outcome below, not the count of bodies.
+        assert!(bodies.load(Ordering::SeqCst) >= 2);
         let mut outcomes = [a, b];
         outcomes.sort_by_key(|w| matches!(w, Written::Replayed(_)));
         assert_eq!(outcomes[0], Written::Fresh(1));
         assert_eq!(outcomes[1], Written::Replayed(respond(&1)));
+        // One write committed, and one request record, holding its response.
         assert_eq!(replays(&store).await, 1);
+        let mut res = raw(&store)
+            .run(Stmt::new("SELECT VALUE response.status FROM request"))
+            .await
+            .unwrap();
+        let stored: Vec<i64> = res.take(0).unwrap();
+        assert_eq!(stored, [201]);
     }
 
     /// The same race with bodies that write different records, so the only record both
@@ -321,7 +338,10 @@ mod tests {
                 racer("UPSERT counter:a SET n += 1"),
                 racer("UPSERT counter:b SET n += 1")
             );
-            assert_eq!(bodies.load(Ordering::SeqCst), 2);
+            // Both ran (the barrier proves it); a third run is possible and harmless, as in
+            // `concurrent_requests_with_one_key_write_once`: what must hold is one Fresh, one
+            // Replayed and one committed write.
+            assert!(bodies.load(Ordering::SeqCst) >= 2);
             let mut outcomes = [a, b];
             outcomes.sort_by_key(|w| matches!(w, Written::Replayed(_)));
             assert_eq!(outcomes[0], Written::Fresh(1));
@@ -349,6 +369,122 @@ mod tests {
             let options =
                 ConnectOptions::new(endpoint, "muster", "main", Credentials::Unauthenticated);
             concurrent_requests_with_one_key_write_once(migrated(options).await).await;
+        });
+    }
+
+    /// Four requests with one key at once, `rounds` times, each on a key and a record of its
+    /// own: every first attempt waits at a barrier until all four have read the request record
+    /// and found nothing, each retry waits a random 0–30 ms before its body, and each body a
+    /// random 0–15 ms before its commit, so commits, retries and lookups interleave every way.
+    /// Whatever the order, one answer is `Fresh`, every other replays its response (or, if the
+    /// winner's commit stays invisible past every retry, is `Busy`), and exactly one write is
+    /// committed: a retry that misses a commit not yet visible conflicts with it (S1b's trace).
+    async fn many_requests_with_one_key_write_once(store: &SurrealStore, rounds: u32) {
+        const RACERS: usize = 4;
+        for round in 0..rounds {
+            let context = ctx("mac:w1", &format!("key-many-{round}"), 5, Timestamp::now());
+            let own = RecordId::new("counter", format!("many{round}"));
+            let barrier = Barrier::new(RACERS);
+            let (context, own, barrier) = (&context, &own, &barrier);
+            let racer = || async move {
+                let attempts = AtomicU32::new(0);
+                let attempts = &attempts;
+                store
+                    .write_once(context, &respond, |tx| async move {
+                        if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                            tokio::time::timeout(Duration::from_secs(10), barrier.wait())
+                                .await
+                                .expect("every racer reached its write");
+                        } else {
+                            tokio::time::sleep(Duration::from_millis(fastrand::u64(0..30))).await;
+                        }
+                        let result = async {
+                            let mut res = tx
+                                .run(
+                                    Stmt::new("UPSERT $id SET n += 1 RETURN VALUE n")
+                                        .bind(ID, own.clone()),
+                                )
+                                .await?;
+                            let n: Option<i64> = res.take(0)?;
+                            Ok(n.unwrap_or_default())
+                        }
+                        .await;
+                        tokio::time::sleep(Duration::from_millis(fastrand::u64(0..15))).await;
+                        (tx, result)
+                    })
+                    .await
+            };
+            let outcomes = tokio::join!(racer(), racer(), racer(), racer());
+            let (mut fresh, mut others) = (0, 0);
+            for outcome in [outcomes.0, outcomes.1, outcomes.2, outcomes.3] {
+                match outcome {
+                    Ok(Written::Fresh(n)) => {
+                        assert_eq!(n, 1, "round {round}");
+                        fresh += 1;
+                    }
+                    Ok(Written::Replayed(r)) => {
+                        assert_eq!(r, respond(&1), "round {round}");
+                        others += 1;
+                    }
+                    Err(StoreError::Busy) => others += 1,
+                    Err(e) => panic!("round {round}: {e:?}"),
+                }
+            }
+            assert_eq!((fresh, others), (1, RACERS - 1), "round {round}");
+            let mut res = raw(store)
+                .run(Stmt::new("SELECT VALUE n FROM ONLY $id").bind(ID, own.clone()))
+                .await
+                .unwrap();
+            let committed: Option<i64> = res.take(0).unwrap();
+            assert_eq!(committed, Some(1), "round {round}: one write committed");
+        }
+        let mut res = raw(store)
+            .run(Stmt::new(
+                "SELECT VALUE count() FROM request WHERE string::starts_with(record::id(id)[1], \
+                 'key-many-') GROUP ALL",
+            ))
+            .await
+            .unwrap();
+        let records: Vec<i64> = res.take(0).unwrap();
+        assert_eq!(records, [i64::from(rounds)], "one request record per key");
+    }
+
+    #[test]
+    fn many_requests_with_one_key_write_once_on_mem() {
+        run(|| async { many_requests_with_one_key_write_once(&mem_store().await, 30).await });
+    }
+
+    #[test]
+    fn many_requests_with_one_key_write_once_on_surrealkv() {
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = format!("surrealkv://{}", dir.path().join("db").display());
+        run(move || async move {
+            let options =
+                ConnectOptions::new(endpoint, "muster", "main", Credentials::Unauthenticated);
+            many_requests_with_one_key_write_once(&migrated(options).await, 30).await;
+        });
+    }
+
+    /// The same against production's engine and protocol: a `surreal start` on `surrealkv`,
+    /// over WebSocket, as `musterd`.
+    #[test]
+    fn many_requests_with_one_key_write_once_on_a_surrealkv_server() {
+        use muster_testkit::surreal::{ScratchServer, Storage};
+
+        use crate::surreal::Connection;
+        use crate::surreal::tests::as_user;
+        run(|| async {
+            let Some(server) = ScratchServer::start_or_skip(Storage::SurrealKv).await else {
+                return;
+            };
+            let admin = Connection::open(&as_user(&server, server.muster_admin().unwrap()))
+                .await
+                .unwrap();
+            let _ = crate::migrate::migrate(&admin).await.unwrap();
+            let store = SurrealStore::open(as_user(&server, server.musterd().unwrap()))
+                .await
+                .unwrap();
+            many_requests_with_one_key_write_once(&store, 30).await;
         });
     }
 

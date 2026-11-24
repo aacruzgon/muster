@@ -10,9 +10,6 @@ use muster_testkit::surreal::{
     DATABASE, NAMESPACE, Provision, ScratchConfig, ScratchServer, Storage, SurrealError,
 };
 use serde_json::json;
-use surrealdb::Surreal;
-use surrealdb::engine::remote::ws::Ws;
-use surrealdb::opt::auth::{Database, Root};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -72,13 +69,11 @@ async fn two_servers_get_different_ports_and_passwords() {
     assert_ne!(a.addr().port(), b.addr().port());
     assert_ne!(a.root().password, b.root().password);
     // A's root login doesn't open B, and B's own does: the servers don't share credentials.
-    let signin = |login: &muster_testkit::surreal::Login| Root {
-        username: login.username.clone(),
-        password: login.password.clone(),
-    };
-    let db = Surreal::new::<Ws>(b.address()).await.unwrap();
-    assert!(db.signin(signin(a.root())).await.is_err());
-    db.signin(signin(b.root())).await.unwrap();
+    assert!(matches!(
+        b.signin_root(a.root()).await,
+        Err(SurrealError::Answer { .. })
+    ));
+    b.signin_root(b.root()).await.unwrap();
 }
 
 #[tokio::test]
@@ -87,8 +82,9 @@ async fn a_committed_write_survives_sigkill_and_a_restart_on_the_same_data() {
         return;
     };
     let (port, data) = (server.addr().port(), server.data_dir().unwrap());
+    // The database is STRICT, as production's is, so the table is defined first.
     server
-        .sql("CREATE note:kept SET body = 'acknowledged'")
+        .sql("DEFINE TABLE note SCHEMALESS; CREATE note:kept SET body = 'acknowledged'")
         .await
         .unwrap();
     let before = server.pid().unwrap();
@@ -187,41 +183,29 @@ async fn token_sessions_work_as_they_do_against_production() {
     };
     let musterd = server.musterd().unwrap().clone();
 
-    // As S1's connection does: sign in as the database user, then authenticate other
-    // connections with its token.
-    let first = Surreal::new::<Ws>(server.address()).await.unwrap();
-    let token = first
-        .signin(Database {
-            namespace: NAMESPACE.to_owned(),
-            database: DATABASE.to_owned(),
-            username: musterd.username.clone(),
-            password: musterd.password.clone(),
-        })
+    server.sql("DEFINE TABLE task SCHEMALESS").await.unwrap();
+
+    // As S1's connection does: sign in as the database user, then work with its token
+    // (`sql_as` signs in over `/signin` and sends the token as a bearer).
+    server
+        .sql_as(&musterd, "CREATE task:1 SET title = 'written by musterd'")
         .await
         .unwrap();
-    let second = Surreal::new::<Ws>(server.address()).await.unwrap();
-    second.authenticate(token).await.unwrap();
-    second.use_ns(NAMESPACE).use_db(DATABASE).await.unwrap();
-    second
-        .query("CREATE task:1 SET title = 'written by musterd'")
-        .await
-        .unwrap()
-        .check()
-        .unwrap();
-    let seen: Option<String> = second
-        .query("SELECT VALUE title FROM ONLY task:1")
-        .await
-        .unwrap()
-        .take(0)
-        .unwrap();
-    assert_eq!(seen.as_deref(), Some("written by musterd"));
+    assert_eq!(
+        server
+            .sql_as(&musterd, "SELECT VALUE title FROM ONLY task:1")
+            .await
+            .unwrap(),
+        vec![json!("written by musterd")]
+    );
 
     // The editor role can't define users, so a server that lost the role would show here.
-    let denied = second
-        .query("DEFINE USER intruder ON DATABASE PASSWORD 'x' ROLES OWNER")
-        .await
-        .unwrap()
-        .check();
+    let denied = server
+        .sql_as(
+            &musterd,
+            "DEFINE USER intruder ON DATABASE PASSWORD 'x' ROLES OWNER",
+        )
+        .await;
     assert!(denied.is_err(), "the editor must not define users");
 }
 
@@ -268,9 +252,11 @@ async fn each_database_user_has_only_its_role() {
             "{write}"
         );
     }
+    // The database is STRICT, so a write to an undefined table is refused before the role is
+    // asked, for the viewer as for anyone.
     assert!(matches!(
         server.sql_as(&backup, "CREATE elsewhere:1 SET n = 1").await,
-        Err(SurrealError::Query { index: 0, reported }) if reported.contains("permissions")
+        Err(SurrealError::Query { index: 0, reported }) if reported.contains("does not exist")
     ));
     assert_eq!(
         server.sql("SELECT VALUE n FROM probe").await.unwrap(),
@@ -278,18 +264,16 @@ async fn each_database_user_has_only_its_role() {
         "nothing the viewer sent was written"
     );
     // A database user is bound to its namespace and database.
-    let other = Surreal::new::<Ws>(server.address()).await.unwrap();
-    assert!(
-        other
-            .signin(Database {
-                namespace: "elsewhere".to_owned(),
-                database: DATABASE.to_owned(),
-                username: musterd.username,
-                password: musterd.password,
-            })
-            .await
-            .is_err()
-    );
+    assert!(matches!(
+        server
+            .signin_database("elsewhere", DATABASE, &musterd)
+            .await,
+        Err(SurrealError::Answer { .. })
+    ));
+    server
+        .signin_database(NAMESPACE, DATABASE, &musterd)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -301,13 +285,10 @@ async fn bare_provisioning_defines_nothing_beyond_root() {
     };
     assert!(server.musterd().is_none() && server.muster_admin().is_none());
     assert!(server.muster_backup().is_none());
-    let db = Surreal::new::<Ws>(server.address()).await.unwrap();
-    db.signin(Root {
-        username: server.root().username.clone(),
-        password: server.root().password.clone(),
-    })
-    .await
-    .unwrap();
+    server.signin_root(server.root()).await.unwrap();
+    // With `--no-defaults` and nothing provisioned, the datastore holds no namespace at all.
+    let namespaces = server.sql("INFO FOR ROOT").await.unwrap();
+    assert_eq!(namespaces[0]["namespaces"], json!({}), "{namespaces:?}");
 }
 
 #[tokio::test]
@@ -319,4 +300,42 @@ async fn dropping_a_killed_server_still_removes_its_data() {
     server.kill().unwrap();
     drop(server);
     assert!(!scratch.exists());
+}
+
+/// The server runs as production's unit runs it (docs/operations.md): its flags, the root
+/// password only in its environment, a `STRICT` database, and users whose token and session
+/// durations are written out.
+#[tokio::test]
+async fn the_server_is_configured_as_production_is() {
+    let Some(server) = ScratchServer::start_or_skip(Storage::Memory).await else {
+        return;
+    };
+    let pid = server.pid().unwrap();
+    let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap();
+    let args: Vec<String> = cmdline
+        .split(|b| *b == 0)
+        .map(|a| String::from_utf8_lossy(a).into_owned())
+        .collect();
+    for flag in muster_testkit::surreal::SERVER_FLAGS {
+        assert!(args.iter().any(|a| a == flag), "{flag} missing: {args:?}");
+    }
+    assert!(
+        !args.iter().any(|a| a.contains(&server.root().password)),
+        "the root password is on the command line: {args:?}"
+    );
+    // It works, so it was given: the sign-in above `start` used it.
+    server.signin_root(server.root()).await.unwrap();
+
+    let info = server.sql("INFO FOR NS; INFO FOR DB").await.unwrap();
+    let database = info[0]["databases"][DATABASE].as_str().unwrap();
+    assert!(database.contains(" STRICT"), "{database}");
+    let users = info[1]["users"].as_object().unwrap();
+    assert_eq!(users.len(), 3, "{users:?}");
+    for (name, definition) in users {
+        let definition = definition.as_str().unwrap();
+        assert!(
+            definition.contains(muster_testkit::surreal::USER_DURATIONS),
+            "{name}: {definition}"
+        );
+    }
 }
