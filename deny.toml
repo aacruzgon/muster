@@ -2,10 +2,24 @@
 
 [graph]
 all-features = true
+# The two targets Muster builds for (docs/operations.md, "Repository and builds"). Without this,
+# cargo deny also checks crates only other targets compile, such as `rsa` and `crypto-bigint`,
+# which `jsonwebtoken` pulls in for SurrealDB on wasm alone.
+targets = ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu"]
 
 [advisories]
 version = 2
 yanked = "deny"
+# Advisories that reach us only through the `surrealdb` dependency and have no fix we can apply.
+# Each is reviewed when SurrealDB is upgraded; remove the entry when the advisory stops matching.
+ignore = [
+    # Unmaintained crates inside SurrealDB (bincode in its memory engine, chrono in its types,
+    # humantime in its object store and RPC), with no maintained release to move to. Muster's own
+    # code uses none of them.
+    { id = "RUSTSEC-2025-0141", reason = "bincode, via surrealmx in surrealdb's memory engine" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono, via surrealdb-types and surrealdb-core" },
+    { id = "RUSTSEC-2026-0542", reason = "humantime, via surrealdb-rpc and surrealdb-core; Muster parses durations with jiff instead" },
+]
 
 [licenses]
 version = 2
@@ -19,10 +33,181 @@ allow = [
     "MIT",
     "Unicode-3.0",
     "Zlib",
+    # Permissive: xxhash-rust (BSL-1.0, not the Business Source License) and webpki-root-certs.
+    "BSL-1.0",
+    "CDLA-Permissive-2.0",
 ]
-# SurrealDB is BSL 1.1, an accepted exception (docs/repository.md). Add it here together with
-# the `surrealdb` dependency in muster-store, naming the crates the licence applies to.
-exceptions = []
+# SurrealDB is BSL 1.1, an accepted exception (docs/repository.md; ADR 0001: 4.0 becomes
+# Apache 2.0 on 2030-11-03). Only `muster-store` depends on it, so the exception names exactly
+# the crates the `surrealdb` dependency brings in, which ship the BSL text in a LICENSE file
+# and no `license` field (clarified below). A new SurrealDB crate, after an upgrade or a new
+# engine feature, fails `cargo deny` until it is added here on purpose.
+exceptions = [
+    { allow = ["BUSL-1.1"], crate = "surrealdb" },
+    { allow = ["BUSL-1.1"], crate = "surrealdb-catalog" },
+    { allow = ["BUSL-1.1"], crate = "surrealdb-cnf" },
+    { allow = ["BUSL-1.1"], crate = "surrealdb-collections" },
+    { allow = ["BUSL-1.1"], crate = "surrealdb-common" },
+    { allow = ["BUSL-1.1"], crate = "surrealdb-core" },
+    { allow = ["BUSL-1.1"], crate = "surrealdb-datastore" },
+    { allow = ["BUSL-1.1"], crate = "surrealdb-engine-api" },
+    { allow = ["BUSL-1.1"], crate = "surrealdb-engine-local" },
+    { allow = ["BUSL-1.1"], crate = "surrealdb-expr" },
+    { allow = ["BUSL-1.1"], crate = "surrealdb-iam" },
+    { allow = ["BUSL-1.1"], crate = "surrealdb-idx" },
+    { allow = ["BUSL-1.1"], crate = "surrealdb-keyspace-macro" },
+    { allow = ["BUSL-1.1"], crate = "surrealdb-kvs" },
+    { allow = ["BUSL-1.1"], crate = "surrealdb-kvs-any" },
+    { allow = ["BUSL-1.1"], crate = "surrealdb-kvs-mem" },
+    { allow = ["BUSL-1.1"], crate = "surrealdb-kvs-surrealkv" },
+    { allow = ["BUSL-1.1"], crate = "surrealdb-observe" },
+    { allow = ["BUSL-1.1"], crate = "surrealdb-parse-common" },
+    { allow = ["BUSL-1.1"], crate = "surrealdb-parser-next" },
+    { allow = ["BUSL-1.1"], crate = "surrealdb-rpc" },
+    { allow = ["BUSL-1.1"], crate = "surrealdb-runtime" },
+    { allow = ["BUSL-1.1"], crate = "surrealdb-stored-derive" },
+    { allow = ["BUSL-1.1"], crate = "surrealdb-strand" },
+    { allow = ["BUSL-1.1"], crate = "surrealdb-types" },
+    { allow = ["BUSL-1.1"], crate = "surrealdb-types-derive" },
+    # Transitive dependencies of surrealdb-core and surrealdb-runtime, under copyleft or
+    # public-domain terms that the allow list above doesn't grant to everything.
+    { allow = ["MPL-2.0"], crate = "cssparser" },
+    { allow = ["MPL-2.0"], crate = "dtoa-short" },
+    { allow = ["Unlicense"], crate = "ext-sort" },
+]
+
+# The SurrealDB crates carry no `license` field; their LICENSE file is the BSL 1.1 text
+# (cargo deny matches it at 0.87, below the confidence threshold).
+
+[[licenses.clarify]]
+crate = "surrealdb"
+expression = "BUSL-1.1"
+license-files = [{ path = "LICENSE", hash = 0xd8f74b3a }]
+
+[[licenses.clarify]]
+crate = "surrealdb-catalog"
+expression = "BUSL-1.1"
+license-files = [{ path = "LICENSE", hash = 0xd8f74b3a }]
+
+[[licenses.clarify]]
+crate = "surrealdb-cnf"
+expression = "BUSL-1.1"
+license-files = [{ path = "LICENSE", hash = 0xd8f74b3a }]
+
+[[licenses.clarify]]
+crate = "surrealdb-collections"
+expression = "BUSL-1.1"
+license-files = [{ path = "LICENSE", hash = 0xd8f74b3a }]
+
+[[licenses.clarify]]
+crate = "surrealdb-common"
+expression = "BUSL-1.1"
+license-files = [{ path = "LICENSE", hash = 0xd8f74b3a }]
+
+[[licenses.clarify]]
+crate = "surrealdb-core"
+expression = "BUSL-1.1"
+license-files = [{ path = "LICENSE", hash = 0xd8f74b3a }]
+
+[[licenses.clarify]]
+crate = "surrealdb-datastore"
+expression = "BUSL-1.1"
+license-files = [{ path = "LICENSE", hash = 0xd8f74b3a }]
+
+[[licenses.clarify]]
+crate = "surrealdb-engine-api"
+expression = "BUSL-1.1"
+license-files = [{ path = "LICENSE", hash = 0xd8f74b3a }]
+
+[[licenses.clarify]]
+crate = "surrealdb-engine-local"
+expression = "BUSL-1.1"
+license-files = [{ path = "LICENSE", hash = 0xd8f74b3a }]
+
+[[licenses.clarify]]
+crate = "surrealdb-expr"
+expression = "BUSL-1.1"
+license-files = [{ path = "LICENSE", hash = 0xd8f74b3a }]
+
+[[licenses.clarify]]
+crate = "surrealdb-iam"
+expression = "BUSL-1.1"
+license-files = [{ path = "LICENSE", hash = 0xd8f74b3a }]
+
+[[licenses.clarify]]
+crate = "surrealdb-idx"
+expression = "BUSL-1.1"
+license-files = [{ path = "LICENSE", hash = 0xd8f74b3a }]
+
+[[licenses.clarify]]
+crate = "surrealdb-keyspace-macro"
+expression = "BUSL-1.1"
+license-files = [{ path = "LICENSE", hash = 0xd8f74b3a }]
+
+[[licenses.clarify]]
+crate = "surrealdb-kvs"
+expression = "BUSL-1.1"
+license-files = [{ path = "LICENSE", hash = 0xd8f74b3a }]
+
+[[licenses.clarify]]
+crate = "surrealdb-kvs-any"
+expression = "BUSL-1.1"
+license-files = [{ path = "LICENSE", hash = 0xd8f74b3a }]
+
+[[licenses.clarify]]
+crate = "surrealdb-kvs-mem"
+expression = "BUSL-1.1"
+license-files = [{ path = "LICENSE", hash = 0xd8f74b3a }]
+
+[[licenses.clarify]]
+crate = "surrealdb-kvs-surrealkv"
+expression = "BUSL-1.1"
+license-files = [{ path = "LICENSE", hash = 0xd8f74b3a }]
+
+[[licenses.clarify]]
+crate = "surrealdb-observe"
+expression = "BUSL-1.1"
+license-files = [{ path = "LICENSE", hash = 0xd8f74b3a }]
+
+[[licenses.clarify]]
+crate = "surrealdb-parse-common"
+expression = "BUSL-1.1"
+license-files = [{ path = "LICENSE", hash = 0xd8f74b3a }]
+
+[[licenses.clarify]]
+crate = "surrealdb-parser-next"
+expression = "BUSL-1.1"
+license-files = [{ path = "LICENSE", hash = 0xd8f74b3a }]
+
+[[licenses.clarify]]
+crate = "surrealdb-rpc"
+expression = "BUSL-1.1"
+license-files = [{ path = "LICENSE", hash = 0xd8f74b3a }]
+
+[[licenses.clarify]]
+crate = "surrealdb-runtime"
+expression = "BUSL-1.1"
+license-files = [{ path = "LICENSE", hash = 0xd8f74b3a }]
+
+[[licenses.clarify]]
+crate = "surrealdb-stored-derive"
+expression = "BUSL-1.1"
+license-files = [{ path = "LICENSE", hash = 0xd8f74b3a }]
+
+[[licenses.clarify]]
+crate = "surrealdb-strand"
+expression = "BUSL-1.1"
+license-files = [{ path = "LICENSE", hash = 0xd8f74b3a }]
+
+[[licenses.clarify]]
+crate = "surrealdb-types"
+expression = "BUSL-1.1"
+license-files = [{ path = "LICENSE", hash = 0xd8f74b3a }]
+
+[[licenses.clarify]]
+crate = "surrealdb-types-derive"
+expression = "BUSL-1.1"
+license-files = [{ path = "LICENSE", hash = 0xd8f74b3a }]
 
 [licenses.private]
 # The workspace's own crates are `publish = false` and carry no licence.

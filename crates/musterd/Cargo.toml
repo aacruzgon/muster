@@ -11,8 +11,28 @@ muster-core.workspace = true
 muster-store.workspace = true
 muster-api.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 jiff.workspace = true
 clap.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "net", "signal", "process", "fs", "io-util"] }
+axum.workspace = true
+tower.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+metrics.workspace = true
+metrics-exporter-prometheus.workspace = true
+socket2.workspace = true
+toml.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http-body-util.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+getrandom.workspace = true
+hex.workspace = true
 
 [lints]
 workspace = true
@@ -22,4 +42,9 @@ name = "musterd"
 path = "src/main.rs"
 
 [dev-dependencies]
+muster-testkit = { workspace = true, features = ["embedded"] }
 serde_json.workspace = true
+tower = { workspace = true, features = ["util"] }
+proptest.workspace = true
+insta.workspace = true
+tempfile.workspace = true

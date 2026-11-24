@@ -10,6 +10,16 @@ publish.workspace = true
 muster-core.workspace = true
 muster-api.workspace = true
 clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+jiff.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+ureq.workspace = true
+toml.workspace = true
+getrandom.workspace = true
+hex.workspace = true
+fastrand.workspace = true
 
 [lints]
 workspace = true
@@ -17,3 +27,10 @@ workspace = true
 [[bin]]
 name = "muster"
 path = "src/main.rs"
+
+[dev-dependencies]
+muster-testkit = { workspace = true, features = ["embedded"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+proptest.workspace = true
+insta.workspace = true
+tempfile.workspace = true
