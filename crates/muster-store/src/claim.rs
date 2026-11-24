@@ -42,6 +42,7 @@ use muster_core::{
 use serde_json::{Map, Value as Json, json};
 use surrealdb::types::{Array, Datetime, Object, RecordId, SurrealValue, Value};
 
+use crate::read::{BadRecord, BadTask, stored_task};
 use crate::surreal::{Fail, Param, SERVER_MACHINE, Stmt, SurrealStore, Tx, to_datetime};
 use crate::{
     ClaimGranted, ClaimRequest, ClaimTarget, ExpiredLease, Missing, NewNote, ReadyQuery, Renewed,
@@ -77,7 +78,7 @@ const BODY: Param = Param::new("body");
 /// A task with the facts readiness needs beside it: the statuses of the tasks that block it
 /// (`<-blocks<-task`) and its parent's deferral (`<-parent_of<-task`, at most one), read in
 /// the same statement, so in the same snapshot.
-const LOAD: &str = "SELECT *, <-blocks<-task.status AS blocker_statuses, \
+const LOAD: &str = "SELECT *, record::id(id) AS key, <-blocks<-task.status AS blocker_statuses, \
     <-parent_of<-task.defer_until AS parent_defer FROM ONLY $task";
 
 /// The candidates of a claim of the next ready task, a page at a time, in `ready`'s order:
@@ -124,8 +125,10 @@ const EVENT: &str = "CREATE event SET task = $task, task_rev = $task_rev, task_s
     actor = $actor, machine = $machine, verb = $verb, before = $before_fields, \
     after = $after_fields, at = $at RETURN NONE";
 
+/// A note, at its `note_added` event's place in the task's history (`task_rev`, `task_seq`),
+/// which orders a task's notes.
 const NOTE: &str = "CREATE note SET task = $task, author = $author, kind = $kind, body = $body, \
-    created_at = $at RETURN NONE";
+    created_at = $at, task_rev = $task_rev, task_seq = $task_seq RETURN NONE";
 
 // ---------------------------------------------------------------------------------------------
 // The operations
@@ -275,8 +278,7 @@ pub(crate) async fn expire_all(
                 let rows: Vec<Json> = res.take(0)?;
                 let mut ended = Vec::new();
                 for row in rows {
-                    let id = key_of(&row)?;
-                    let task = decode_task(&id, row)?.task;
+                    let task = decode_task(row)?.task;
                     let decision = decide_expire_all(&task);
                     ended.extend(expire(&tx, &by, &task, decision).await?);
                 }
@@ -560,7 +562,7 @@ async fn expire(
 }
 
 /// Attaches `note` by `author` to the task `place` is about, with its `note_added` event, in
-/// the commit that wrote the task.
+/// the commit that wrote the task. The note takes the event's place: the next one in `place`.
 async fn add_note(
     tx: &Tx,
     by: &Commit,
@@ -574,7 +576,9 @@ async fn add_note(
             .bind(AUTHOR, author.to_string())
             .bind(KIND, wire(&note.kind)?)
             .bind(BODY, note.body.clone())
-            .bind(AT, by.at),
+            .bind(AT, by.at)
+            .bind(TASK_REV, place.rev)
+            .bind(TASK_SEQ, place.seq),
     )
     .await?;
     by.event(
@@ -618,14 +622,14 @@ async fn load(tx: &Tx, id: &TaskId) -> Result<Loaded, Fail> {
     let mut res = tx.run(Stmt::new(LOAD).bind(TASK, task_record(id))).await?;
     let row: Option<Json> = res.take(0)?;
     let row = row.ok_or_else(|| Fail::Store(StoreError::NotFound(Missing::Task(id.clone()))))?;
-    decode_task(id, row)
+    Ok(decode_task(row)?)
 }
 
 /// The first task of `query` that [`assess`] calls ready at `now`, read a page at a time in
 /// `ready`'s order inside the write's transaction. An unknown project is [`Missing::Project`],
-/// and nothing ready is [`Missing::ReadyTask`]. A candidate whose record isn't a task is
-/// reported and passed over, as `ready` passes it over, so one bad record can't stop every
-/// claim.
+/// and nothing ready is [`Missing::ReadyTask`]. A candidate whose record doesn't decode or
+/// breaks an invariant is logged and passed over, as `ready` passes it over, so one bad record
+/// can't stop every claim.
 async fn first_ready(tx: &Tx, query: &ReadyQuery, now: Timestamp) -> Result<Loaded, Fail> {
     let labels: Vec<String> = query.labels.iter().cloned().collect();
     if let Some(project) = &query.project {
@@ -652,14 +656,18 @@ async fn first_ready(tx: &Tx, query: &ReadyQuery, now: Timestamp) -> Result<Load
         let rows: Vec<Json> = res.take(0)?;
         let full = i64::try_from(rows.len()).is_ok_and(|n| n >= CANDIDATE_PAGE);
         for row in rows {
-            let id = key_of(&row)?;
-            let loaded = match decode_task(&id, row) {
+            let key = row["key"].to_string();
+            let loaded = match decode_task(row) {
                 Ok(loaded) => loaded,
-                Err(Fail::Store(StoreError::Unavailable(e))) => {
-                    tracing::error!(task = %id, error = %e, "a task record isn't a task; not claimable");
+                Err(BadTask::Invariant(violation)) => {
+                    tracing::error!(%key, %violation, "a task record breaks an invariant; not claimable");
                     continue;
                 }
-                Err(e) => return Err(e),
+                Err(BadTask::Decode(bad)) => {
+                    let error: &dyn core::error::Error = &bad;
+                    tracing::error!(%key, error, "a task record doesn't decode; not claimable");
+                    continue;
+                }
             };
             if matches!(assess(&loaded.facts(now)), Readiness::Ready(_)) {
                 return Ok(loaded);
@@ -683,35 +691,25 @@ fn key_of(row: &Json) -> Result<TaskId, Fail> {
     })
 }
 
-/// A row of [`LOAD`], the candidates' queries or [`HELD`] as a task and its facts. The record's
-/// fields are the flat JSON [`Task`] reads, apart from its id, which is written `uwb-17`, its
-/// `project`, which the id holds, and the extra fields beside them.
-fn decode_task(id: &TaskId, row: Json) -> Result<Loaded, Fail> {
-    let unreadable = |source| {
-        Fail::from(ClaimFailure::Unreadable {
-            id: id.clone(),
-            source,
-        })
-    };
+/// A row of [`LOAD`], the candidates' queries or [`HELD`] as a task and its facts: the facts
+/// beside it are taken off, and the rest is read by the store's one task reader,
+/// [`stored_task`], so a row that doesn't decode is [`BadTask::Decode`] and one that breaks an
+/// invariant [`BadTask::Invariant`] (exit 9).
+fn decode_task(row: Json) -> Result<Loaded, BadTask> {
     let Json::Object(mut fields) = row else {
-        return Err(unreadable(None));
+        return Err(BadRecord::NotObject.into());
     };
-    for gone in ["id", "project", "key"] {
-        fields.remove(gone);
-    }
-    let blocker_statuses: Vec<Status> = match fields.remove("blocker_statuses") {
-        Some(v) => serde_json::from_value(v).map_err(|e| unreadable(Some(e)))?,
-        None => Vec::new(),
+    let mut extra = |name: &str| {
+        fields
+            .remove(name)
+            .unwrap_or_else(|| Json::Array(Vec::new()))
     };
-    let parent_defer: Vec<Option<Timestamp>> = match fields.remove("parent_defer") {
-        Some(v) => serde_json::from_value(v).map_err(|e| unreadable(Some(e)))?,
-        None => Vec::new(),
-    };
-    fields.insert("id".into(), Json::String(id.to_string()));
-    let task: Task =
-        serde_json::from_value(Json::Object(fields)).map_err(|e| unreadable(Some(e)))?;
+    let blocker_statuses: Vec<Status> =
+        serde_json::from_value(extra("blocker_statuses")).map_err(BadRecord::Fields)?;
+    let parent_defer: Vec<Option<Timestamp>> =
+        serde_json::from_value(extra("parent_defer")).map_err(BadRecord::Fields)?;
     Ok(Loaded {
-        task,
+        task: stored_task(Json::Object(fields))?,
         blocker_statuses,
         parent_defer_until: parent_defer.into_iter().flatten().next(),
     })
@@ -961,15 +959,6 @@ enum ClaimFailure {
     /// A value that doesn't serialize.
     #[error("a value didn't encode")]
     Encode(#[source] serde_json::Error),
-    /// A task record `muster-core` refuses: a bug, reported loudly.
-    #[error("task {id} holds a record that isn't a task")]
-    Unreadable {
-        /// The task.
-        id: TaskId,
-        /// Why it was refused; none when the record wasn't an object.
-        #[source]
-        source: Option<serde_json::Error>,
-    },
 }
 
 impl From<ClaimFailure> for Fail {

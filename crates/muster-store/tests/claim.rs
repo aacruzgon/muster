@@ -502,6 +502,61 @@ fn a_claim_by_another_agent_of_a_live_lease_is_already_claimed_and_writes_nothin
     });
 }
 
+/// A stored task that breaks an invariant (`in_progress` with no claim, which the schema takes)
+/// is a bug, reported as [`StoreError::Invariant`] (exit 9) by a claim of it, a renewal and a
+/// release, with nothing written; a claim of the next ready task passes it over, as `ready`
+/// does, and claims the next one.
+#[test]
+fn a_record_that_breaks_an_invariant_is_invariant_and_passed_over() {
+    run(|| async {
+        let Some((server, store)) = setup().await else {
+            return;
+        };
+        let mut top = new_task("broken");
+        top.priority = Priority::URGENT;
+        let bad = create_with(&store, top).await;
+        let good = create(&store, "good").await;
+        server
+            .sql(&format!(
+                "UPDATE {} SET status = 'in_progress';",
+                record(&bad)
+            ))
+            .await
+            .unwrap();
+        let before = (rev(&server, &bad).await, event_count(&server).await);
+        let errors = [
+            claim_err(&store, A, t0(), by_id(&bad, 60)).await,
+            renew(&store, A, t0(), &bad, &stranger(), 60)
+                .await
+                .unwrap_err(),
+            release(&store, A, t0(), &bad, &stranger())
+                .await
+                .unwrap_err(),
+        ];
+        for e in &errors {
+            assert!(
+                matches!(
+                    e,
+                    StoreError::Invariant(muster_core::InvariantViolation::StatusAndClaim)
+                ),
+                "{e:?}"
+            );
+            assert_eq!(e.exit_code(), ExitCode::Internal);
+        }
+        assert_eq!(
+            (rev(&server, &bad).await, event_count(&server).await),
+            before
+        );
+        let g = fresh(
+            store
+                .claim(&at(A, t0()), next_ready(Some(uwb()), &[]), &granted)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(g.task, good);
+    });
+}
+
 #[test]
 fn a_claim_refuses_what_isnt_ready_and_a_task_that_doesnt_exist() {
     run(|| async {
@@ -1036,6 +1091,19 @@ fn a_release_with_a_note_writes_it_in_the_same_commit() {
         );
         assert!(added["before"].is_null());
         assert_eq!(added["after"], json!({"kind": "report", "author": A}));
+        // The note takes its `note_added` event's place.
+        let stored_note = one(
+            &server,
+            &format!(
+                "SELECT task_rev, task_seq FROM ONLY note WHERE task = {} LIMIT 1;",
+                record(&id)
+            ),
+        )
+        .await;
+        assert_eq!(
+            (&stored_note["task_rev"], &stored_note["task_seq"]),
+            (&added["task_rev"], &added["task_seq"])
+        );
     });
 }
 
