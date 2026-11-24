@@ -40,8 +40,12 @@ pub enum LeaseLost {
     /// The token matches no claim of this task.
     UnknownToken,
     /// The lease ran out and the task can't be claimed any more (closed, blocked,
-    /// deferred, or a blocker reopened).
-    NoLongerClaimable(NotReady),
+    /// deferred, or a blocker reopened). A struct variant, so `why` keeps its own
+    /// `because` tag instead of repeating this one's.
+    NoLongerClaimable {
+        /// Why the task can't be claimed.
+        why: NotReady,
+    },
 }
 
 /// The outcome of a renewal request.
@@ -84,14 +88,14 @@ pub fn decide_renewal(
         // Expired but not yet reaped: renewable while the task could still be claimed.
         (Some(_), _) => match readiness {
             Readiness::Ready(_) => RenewDecision::Extend { until },
-            Readiness::NotReady(why) => RenewDecision::Lost(LeaseLost::NoLongerClaimable(why)),
+            Readiness::NotReady(why) => RenewDecision::Lost(LeaseLost::NoLongerClaimable { why }),
         },
         (None, Some(last)) if last.token == *token => {
             if last.epoch == epoch {
                 match readiness {
                     Readiness::Ready(_) => RenewDecision::Revive { until },
                     Readiness::NotReady(why) => {
-                        RenewDecision::Lost(LeaseLost::NoLongerClaimable(why))
+                        RenewDecision::Lost(LeaseLost::NoLongerClaimable { why })
                     }
                 }
             } else {
@@ -182,9 +186,26 @@ mod tests {
         let not_ready = Readiness::NotReady(NotReady::WaitingOnBlockers { open: 1 });
         assert_eq!(
             decide_renewal(&tok('a'), Some(&c), None, epoch(1), not_ready, now, &p),
-            RenewDecision::Lost(LeaseLost::NoLongerClaimable(NotReady::WaitingOnBlockers {
-                open: 1
-            }))
+            RenewDecision::Lost(LeaseLost::NoLongerClaimable {
+                why: NotReady::WaitingOnBlockers { open: 1 }
+            })
         );
+    }
+
+    #[test]
+    fn lease_lost_round_trips_through_json() {
+        let lost = LeaseLost::NoLongerClaimable {
+            why: NotReady::WaitingOnBlockers { open: 1 },
+        };
+        let json = serde_json::to_string(&lost).unwrap();
+        assert_eq!(
+            json,
+            r#"{"because":"no_longer_claimable","why":{"because":"waiting_on_blockers","open":1}}"#
+        );
+        assert_eq!(serde_json::from_str::<LeaseLost>(&json).unwrap(), lost);
+        for lost in [LeaseLost::HeldByAnother, LeaseLost::ClaimedSince] {
+            let json = serde_json::to_string(&lost).unwrap();
+            assert_eq!(serde_json::from_str::<LeaseLost>(&json).unwrap(), lost);
+        }
     }
 }
