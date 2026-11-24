@@ -4,13 +4,13 @@
 
 ## Spawning from a task
 
-- `rex-agent spawn --task uwb-17 --role build` claims `uwb-17` as `mac:<worker name>`, then spawns the worker.
-- `rex-agent spawn --next --project uwb` claims the top ready task.
-- The claim token is stored in the run's `meta.json` and passed to the worker as `MUSTER_TASK` and `MUSTER_TOKEN`, so the worker can add notes and close the task itself.
+- `rex-agent spawn --task uwb-17 --role build` claims `uwb-17` as `mac:<worker name>`, then spawns the worker. A spawn that got exit 6 retries under the same worker name, so a claim that did commit is returned rather than refused.
+- `rex-agent spawn --next --project uwb` claims the top ready task. Epics are never handed out; exit 2 means nothing is ready.
+- The claim token is stored in the run's `meta.json` and passed to the worker as `MUSTER_TASK` and `MUSTER_TOKEN`, with its name as `MUSTER_AGENT`, so the worker can add notes and close the task itself. The CLI reads `MUSTER_AGENT` for the agent name and `MUSTER_TOKEN` for the claim token, so the worker needs neither flag ([CLI and API](cli-and-api.md#commands)).
 - The brief is built from the task: title, body, acceptance criteria, file hints, the last notes, and what it blocks. Instructions are added for closing it (`muster close $MUSTER_TASK --report -`) once the acceptance criteria pass, or blocking it with a reason.
 - A spawn whose claim fails doesn't start a worker. Exit 3 means someone else has the task.
 
-**Codex workers.** Codex's sandbox usually has no network, so a Codex worker can't run `muster` itself. Its watcher, which already runs outside the sandbox, acts for it. A final message whose first line is `DONE`, or `BLOCKED: <reason>`, becomes `muster close` or `muster block` with the message as the report. Any other final message becomes a `report` note, and the task stays in progress. The watcher also renews the Codex worker's lease, on every turn event and every 5 minutes while a turn runs.
+**Codex workers.** Codex's sandbox usually has no network, so a Codex worker can't run `muster` itself. Its watcher, which already runs outside the sandbox, acts for it. A final message whose first line is `DONE`, or `BLOCKED: <reason>`, becomes `muster close` or `muster block --on person --reason <reason>` with the message as the report. Any other final message becomes a `report` note (`muster note --kind report`), and the task stays in progress. The watcher also renews the Codex worker's lease, on every turn event and every 5 minutes while a turn runs.
 
 ## What each worker event does
 
@@ -21,15 +21,17 @@
 | Turn finished (Stop hook) | The report becomes a `report` note; `renew` |
 | Worker ran `muster close` | Task closed; `rex-agent` tells the orchestrator, as today |
 | Worker ran `muster block` | Task blocked with its reason; the orchestrator is told |
-| `rex-agent close NAME` | `release`, with the last report as a note, unless `--done` (then `close`) or `--blocked REASON` |
+| `rex-agent close NAME` | `release`, with the last report as a note, unless `--done` (then `close`) or `--blocked REASON` (then `block --on person`) |
 | Pane gone or program exited (found by `status`, `wait` or `revive`) | `release`, with a note that the worker died |
 | Mac asleep, or anything else that stops the worker silently | Nothing runs; the lease expires and the reaper releases the task, unless the worker wakes first ([Concurrency](concurrency.md)) |
-| `rex-agent revive` after a Rex restart | `renew` with the stored token; if the lease was lost, the revived worker is told to stop |
+| `rex-agent revive` after a Rex restart | `renew` with the stored token; exit 4 (the lease was taken, released or ended by `--force`) tells the revived worker to stop |
+| A worker hangs but keeps renewing | The orchestrator takes the task back: `muster block ID --force`, then `unblock`; the worker gets exit 4 on its next call |
 
 ## Notifications
 
-- `muster watch --project uwb --notify mac:alancruz-ad` adds a subscription: by default to tasks becoming ready, blocked, closed or expired. `rex-agent spawn --task` subscribes its own orchestrator automatically.
-- The notifier in `musterd` tails SurrealDB's change feed from a cursor it saves after each batch, so a restart neither loses nor repeats notices, and runs `rex-agent tell <address> "[muster] uwb-18 is ready: unblocked by uwb-17"` on the PC. The `HOST:NAME` routing built on 2026-11-23 carries it to either machine.
+- `muster watch --project uwb --notify mac:alancruz-ad` adds a subscription: by default to tasks becoming ready, blocked, closed or expired (`--notice` picks some, `--until` makes it lapse, `--off` removes it). `rex-agent spawn --task` subscribes its own orchestrator automatically.
+- The notifier in `musterd` tails SurrealDB's change feed from a cursor it saves after each delivered batch (the last versionstamp read, plus one: [ADR 0004](decisions/0004-notifications-from-the-change-feed.md)), and runs `rex-agent tell <address> "[muster] uwb-18 is ready: unblocked by uwb-17"` on the PC. The `HOST:NAME` routing built on 2026-11-23 carries it to either machine. Readiness isn't an event, so the notifier reads a closed blocker's dependants, and scans for deferrals that ended, to find tasks that became ready.
+- Delivery is at least once: a restart loses nothing but may repeat the last batch. Every notice carries its event id, and `rex-agent` drops one it has already seen.
 - Changes are batched for 5 seconds, so closing an epic's last subtask gives one message, not ten.
 - A notice that can't be delivered (the Mac asleep) is logged and dropped. The task state is always in the database, and `muster ready` is the source of truth; notices are only a convenience.
 

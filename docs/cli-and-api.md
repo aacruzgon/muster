@@ -1,59 +1,85 @@
 # CLI and API
 
-The CLI (`muster`) is a thin client of one versioned HTTP API (`/v1`) served by `musterd`. Agents, `rex-agent` and scripts all use the CLI. Nothing but `musterd` talks to SurrealDB, so a SurrealDB upgrade never changes what clients see.
+The CLI (`muster`) is a thin client of one versioned HTTP API (`/v1`) served by `musterd`. Agents, `rex-agent` and scripts all use the CLI. Nothing but `musterd` talks to SurrealDB (administration included: it is `musterd admin`), so a SurrealDB upgrade never changes what clients see.
 
 ## Commands
 
 | Command | Does | Writes |
 | --- | --- | --- |
-| `muster ready [--project P] [--label L] [--limit N]` | Ready tasks, by priority then age | no |
+| `muster ready [--label L] [--limit 20]` | Ready tasks, by priority then age; never epics | no |
 | `muster show ID [--events] [--notes]` | One task with its links, claim, notes and history | no |
-| `muster list [--status S] [--mine] [--label L]` | Filtered task list | no |
-| `muster search TEXT` | Full-text search over titles, bodies and notes | no |
-| `muster graph ID [--depth N]` | What blocks the task and what it blocks, as a tree | no |
-| `muster create TITLE [--body -] [--kind K] [-p N] [--label L] [--blocks ID] [--parent ID]` | New task; `-` reads the body from stdin | yes |
-| `muster edit ID [--title] [--body -] [-p N] [--label +L/-L]` | Change fields; refused while another agent holds the claim, unless `--force` | yes |
-| `muster link A blocks\|parent-of\|relates-to\|duplicates B` / `unlink` | Add or remove an edge; refused if it would make a cycle | yes |
+| `muster list [--status S] [--mine] [--label L]` | Filtered task list; statuses `open`, `in_progress`, `blocked`, `closed` | no |
+| `muster search TEXT [--limit 20]` | Full-text search over titles, bodies and notes | no |
+| `muster graph ID [--depth 3]` | What blocks the task and what it blocks, as a tree | no |
+| `muster create TITLE [--body -] [--kind K] [-p N] [--label L] [--acceptance A] [--file F] [--blocks ID] [--parent ID]` | New task; `-` reads the body from stdin | yes |
+| `muster edit ID [--title T] [--body -] [-p N] [--label +L/-L] [--force]` | Change fields; refused while another agent holds the claim (exit 3), unless `--force` | yes |
+| `muster link A blocks\|parent_of\|relates_to\|duplicates B` / `unlink` (same arguments) | Add or remove an edge; refused if it would make a cycle or join a task to itself | yes |
 | `muster claim [ID] [--lease 15m]` | Claim the task, or the top ready task when no id is given; prints the claim token | yes |
-| `muster renew ID --token T` | Extend the lease | yes |
-| `muster release ID --token T [--note -]` | Give the task back to ready | yes |
-| `muster close ID --token T [--outcome done] [--report -]` | Close with an outcome and the report | yes |
-| `muster block ID --on person\|task\|external --reason TEXT` | Set blocked; a claim on the task is given up | yes |
-| `muster reopen ID` / `defer ID --until DATE` | Back to open / hide from ready until a date | yes |
-| `muster note ID [--kind progress\|finding\|question] -` | Attach a note | yes |
-| `muster project add\|list\|map` | Manage projects and the repo-to-project mapping | yes |
-| `muster import FILE.jsonl [--from beads]` / `export` | JSONL in and out | import only |
+| `muster renew ID [--token T] [--lease 15m]` | Extend the lease, or revive an expired claim | yes |
+| `muster release ID [--token T] [--note -]` | Give the task back to ready | yes |
+| `muster close ID [--token T \| --force] [--outcome done] [--report -]` | Close with an outcome and the report; `--force` closes a task another agent holds, never as `done` | yes |
+| `muster block ID [--token T \| --force] --on person\|task\|external --reason TEXT` | Set blocked; a claim on the task ends; `--force` blocks a task another agent holds | yes |
+| `muster unblock ID` | Back to open | yes |
+| `muster reopen ID --why TEXT` | Reopen a closed task; the reason is kept as a note | yes |
+| `muster defer ID --until DATE` / `--clear` | Hide an open task from ready until a date, or clear that | yes |
+| `muster note ID [--kind progress\|finding\|question\|report]` | Attach a note, read from stdin | yes |
+| `muster watch --notify ADDR [--notice K] [--until DATE]` / `--off` | Subscribe an address to notices (`ready`, `blocked`, `closed`, `expired`; all four by default), or remove the subscription | yes |
+| `muster project add KEY --name N` / `list` / `map KEY [--path]` | Manage projects, and map the current repo by its `origin` remote, or by its path on this machine | yes |
+| `muster import FILE.jsonl [--from muster\|beads]` / `export` | JSONL in and out | import only |
 | `muster status` / `doctor` | Server reachability, versions, lease and backup health | no |
+| `muster schema NAME` | The JSON Schema of a command's `--json` output | no |
 
-The project comes from `--project`, then the current repo's mapping, then `MUSTER_PROJECT`. A command that needs a project and finds none fails; it never guesses.
+Every command takes the global flags `--json`, `--project P` and `--agent NAME`.
+
+- **The project** comes from `--project`, then the current repo's mapping, then `MUSTER_PROJECT`, in that order. A command that needs a project and finds none fails; it never guesses.
+- **The agent** is `<machine>:<name>`. The machine comes from `config.toml`; the name from `--agent`, then `MUSTER_AGENT`, which `rex-agent` sets for every worker. With neither, the agent is the human at the terminal: `<machine>:human`. The CLI sends it as `Muster-Agent` with every request ([Security](security.md)).
+- **The claim token** comes from `--token`, then `MUSTER_TOKEN`, which `rex-agent` sets for its workers. `close` and `block` need it only while the task is claimed; `--force` and a token exclude each other.
+
+## Administration
+
+Administration runs on the PC as `musterd admin`, since `musterd` already links the store. Commands marked "socket" talk to the running `musterd` over `$XDG_RUNTIME_DIR/musterd/admin.sock`; the others connect to SurrealDB directly.
+
+| Command | Does | Connects |
+| --- | --- | --- |
+| `musterd admin migrate` | Takes an export, then applies the missing schema migrations in order | direct, as `muster_admin` |
+| `musterd admin verify --manifest M` | Counts match the manifest, every edge points at a task, no task is in progress without a claim | direct, as `muster_admin` |
+| `musterd admin expire-all [--direct]` | Expires every claim | socket; `--direct` while `musterd` is stopped, as `muster_admin` |
+| `musterd admin restore-test FILE --manifest M` | Imports a plaintext export into an in-memory SurrealDB and runs `verify` | in-memory SurrealDB |
+| `musterd admin define-users` | Defines the `musterd`, `muster_admin` and `muster_backup` users from their password files: at setup and after every restore | direct, as root |
+| `musterd admin token rotate MACHINE` | Issues a new machine token; the old one stops working at once | socket |
+
+Builds and deploys run from the Mac with `cargo xtask deploy` ([Operations](operations.md#install-and-update)).
 
 ## Output and exit codes
 
-Every command takes `--json` and prints one JSON document on stdout; errors go to stderr as the API's RFC 9457 problem object, for example `{"type": "https://muster.local/errors/already-claimed", "status": 409, "code": 3, "task": "uwb-17", "detail": "claimed by mac:w-build-3"}`. The JSON shapes are versioned with the API and covered by snapshot tests, because agents parse them.
+Every command takes `--json` and prints one JSON document on stdout; errors go to stderr as the API's RFC 9457 problem object, for example `{"type": "https://muster.local/errors/already-claimed", "title": "Already claimed", "status": 409, "code": 3, "task": "uwb-17", "detail": "already claimed by mac:w-build-3"}`. Task documents carry their shape version, `"schema": "muster.task/1"`. The JSON shapes are versioned with the API and covered by snapshot tests, because agents parse them.
 
 | Exit | Meaning | Agent should |
 | --- | --- | --- |
 | 0 | Done | Carry on |
-| 1 | Bad input or refused rule (cycle, bad status) | Fix the command |
-| 2 | Not found | Check the id |
-| 3 | Already claimed by someone else | Pick another task |
-| 4 | Lease lost (expired or re-claimed) | Stop and report |
+| 1 | Bad input or refused rule (cycle, bad status, an idempotency key reused for another request) | Fix the command |
+| 2 | Not found, including "no ready task" for `claim` with no id | Check the id, or wait |
+| 3 | Already claimed by someone else, including an edit, close or block of a task another agent holds | Pick another task |
+| 4 | Lease lost: expired and taken, claimed since, released, or ended by `--force` | Stop and report |
 | 5 | Busy: a conflict outlasted the retries | Retry after a second |
 | 6 | Server unreachable or timed out | Report; don't work around it |
 | 7 | Version mismatch between CLI and server | Update the CLI |
+| 8 | Not authorized: a missing or wrong machine token, a refused Tailscale peer, or an agent whose machine isn't the token's | Report; don't work around it |
 
 ## The HTTP API
 
 The API is defined by an [OpenAPI 3.2](https://spec.openapis.org/oas/v3.2) document, `openapi.yaml`, generated from the Rust types in `muster-api`. That document is the contract. The CLI, tests and any later client are checked against it, so the server and its clients can't drift apart unnoticed.
 
-- **Code first, committed.** The request and response types in `muster-api` derive their schemas with [utoipa](https://github.com/juhaku/utoipa) 6, which supports 3.2. `cargo xtask openapi` writes `openapi.yaml` into the repo, and CI fails if the committed file differs from what the code generates.
-- **"`/v1` only grows", enforced.** CI runs [oasdiff](https://github.com/oasdiff/oasdiff) between the last release's spec and the new one, and fails on any breaking change under `/v1`: a removed field, a narrowed type, a new required parameter.
+- **Code first, committed.** The request and response types in `muster-api` derive their schemas with [utoipa](https://github.com/juhaku/utoipa) 6. utoipa writes OpenAPI 3.1.0 unless told otherwise, so the document is built with `OpenApiVersion::Version32` and targets **3.2.0**. `cargo xtask openapi` writes `openapi.yaml` into the repo, and CI fails if the committed file differs from what the code generates, or doesn't start with `openapi: 3.2.0`.
+- **"`/v1` only grows", enforced.** CI runs [oasdiff](https://github.com/oasdiff/oasdiff) between the last release's spec and the new one, and fails on any breaking change under `/v1`: a removed field, a narrowed type, a new required parameter. **The gap:** oasdiff issue #1167 (open at v1.39.0) says it doesn't classify changes inside an `itemSchema`, so a breaking change to a `/v1/stream` item would pass it. Until it is fixed, a snapshot test checks the stream item's schemas byte for byte.
 - **Responses are checked too.** The API contract tests ([Testing](testing.md)) validate every response body against its schema in the spec, besides the snapshot tests.
-- **Resources.** `/projects`, `/tasks`, `/tasks/{id}/claim`, `/tasks/{id}/links`, `/tasks/{id}/notes`, `/events`. Each operation has an `operationId` that names the CLI command it serves, such as `claimTask`.
-- **Errors** follow [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) problem details (`application/problem+json`): `type`, `title`, `status` and `detail`, plus `code` (the CLI's exit code) and `task`. The CLI prints the same object on stderr with `--json`.
-- **Writes** take an `Idempotency-Key` header (the `request_id` in [Concurrency](concurrency.md)), following the IETF draft for that header. A repeated key returns the first answer.
-- **Auth** is a bearer security scheme (the machine token), declared once in the spec and required on every operation except the health checks.
-- **`GET /v1/stream`** is a server-sent event stream of task changes. OpenAPI 3.2 can describe each event's schema (`itemSchema` under `text/event-stream`), which 3.1 couldn't.
+- **Resources.** `muster_api::OPERATIONS` lists every operation with its method, path, `operationId` (named for the CLI command it serves, such as `claimTask`), body and response types: `/ready`, `/tasks`, `/tasks/{id}` (show, `PATCH` edit), `/tasks/{id}/graph`, `/tasks/{id}/links` (and `DELETE /tasks/{id}/links/{kind}/{to}`), `/tasks/{id}/claim`, `/claims` (the top ready task), `/tasks/{id}/renew`, `/release`, `/close`, `/block`, `/unblock`, `/reopen`, `/defer`, `/notes`, `/search`, `/events`, `/stream`, `/projects`, `/projects/{key}/repos`, `/subscriptions`, `/import`, `/export`, `/status` and `/doctor`. `openapi.yaml` is the complete reference.
+- **No claim token in task responses.** Tasks are sent as `TaskView`, which shows a claim's agent, epoch and lease end but never its token. Only the answer to a claim carries a token, to the claimer.
+- **Errors** follow [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) problem details (`application/problem+json`): `type`, `title`, `status` and `detail`, plus `code` (the CLI's exit code) and `task`. The CLI prints the same object on stderr with `--json`. Busy answers carry `Retry-After: 1`.
+- **Writes** take an `Idempotency-Key` header, following the IETF draft (-09), which makes its value a Structured Field String, so it is quoted: `Idempotency-Key: "6f1c…"`. It is the idempotency key of [Concurrency](concurrency.md#retries-and-timeouts): a repeat by the same agent with the same request gets the first response back unchanged; the same key with a different request is refused with 422 (exit 1).
+- **Request headers.** `Muster-Agent` names the agent (`mac:w-build-3`), and its machine must be the token's. `Muster-Agent-Kind` (`claude`, `codex`, `human`), `Muster-Agent-Model` and `Muster-Agent-Run` (the `rex-agent` run) describe it; `Muster-CLI-Version` gives the CLI's version.
+- **Auth** is a bearer security scheme (the machine token), declared once in the spec and required on every operation, and on `/metrics`; only the health checks are open.
+- **`GET /v1/stream`** is a server-sent event stream of task changes. OpenAPI 3.2 can describe each event's schema (`itemSchema` under `text/event-stream`), which 3.1 couldn't. Each item's SSE `id` is its event id.
 - **Health and metrics** are outside `/v1` and outside the contract: `GET /healthz`, `GET /readyz`, and `GET /metrics` for Prometheus ([Operations](operations.md)).
-- **Versions.** The API version and the schema version come back on every response (`Muster-API-Version`, `Muster-Schema-Version`). The CLI refuses a server with a newer major API version (exit 7).
+- **Versions.** The API version, the schema version and the oldest CLI version the server supports come back on every response (`Muster-API-Version`, `Muster-Schema-Version`, `Muster-Min-CLI-Version`). The CLI refuses a server with a newer major API version, or one that no longer supports it (exit 7).
 - **The CLI's `--json` output reuses the spec's schemas.** `muster schema <name>` prints the JSON Schema of any output, so an agent or script can validate what it parses.

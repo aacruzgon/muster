@@ -9,17 +9,17 @@ The hard requirement is atomic claims across both machines; every other requirem
 | F1 | Projects group tasks. A repo maps to a project by its `origin` remote or path, a mapping held by the server (`muster project map`) so both machines share it, and cached by the CLI for 60 seconds. Nothing is committed into the repo. |
 | F2 | A task has a title, a body (the brief), a kind (task, bug, epic, chore, question), a priority from 0 (urgent) to 4, labels, acceptance criteria and optional file hints. |
 | F3 | Tasks link to each other: blocks, parent of (epics and subtasks), relates to, duplicates. |
-| F4 | `ready` lists the open tasks whose blockers are all closed and that aren't deferred, themselves or through their parent,, by priority, then age. |
+| F4 | `ready` lists the tasks that can be claimed now, by priority, then age: open tasks (and in-progress tasks whose lease ran out and wasn't released yet) whose blockers are all closed, that aren't deferred, themselves or through their parent, and that aren't epics. |
 | F5 | A claim is atomic. Of any number of agents claiming one task at once, exactly one wins, and the others get a clear "already claimed" error. |
 | F6 | A claim is a lease. It expires unless renewed, and expiry returns the task to ready. |
 | F7 | Closing a task records its outcome and the worker's report, and unblocks whatever waited on it. |
 | F8 | A task can be set to blocked with a reason: waiting on a person, on another task, or on something outside. |
 | F9 | Notes attach to a task: progress, findings, questions. |
-| F10 | Every change is an event: who, when, what changed, from which machine. |
+| F10 | Every change is an event: who, when, what changed, from which machine. Renewals that only extend a live lease are the exception; a renewal that revives an expired claim is an event. |
 | F11 | Full-text search over titles, bodies and notes. |
 | F12 | Every command has `--json` output with a stable shape and documented exit codes. |
-| F13 | Import from and export to JSONL, including from a Beads `issues.jsonl`. |
-| F14 | The orchestrator is told when a task becomes ready, blocked or closed, through `rex-agent tell`. |
+| F13 | Import from and export to JSONL, including from a Beads `issues.jsonl`, and (Phase 4) from a markdown plan. |
+| F14 | The orchestrator is told when a task becomes ready, blocked or closed, or its lease expires, through `rex-agent tell`. |
 | F15 | `rex-agent spawn --task ID` claims the task, builds the brief from it, and ties the claim to the worker. |
 
 ## Non-functional
