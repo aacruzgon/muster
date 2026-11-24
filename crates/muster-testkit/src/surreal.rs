@@ -2,9 +2,10 @@
 //! when dropped (docs/testing.md).
 //!
 //! [`ScratchServer`] runs the pinned `surreal start` the way production does (loopback only,
-//! the capability flags of docs/security.md), with a random root password, and by default
-//! defines the same namespace, database and users as production (`muster`/`main`, `musterd`,
-//! `muster_admin`, `muster_backup`), so token sessions work against it as they do for real.
+//! the flags of docs/security.md, [`SERVER_FLAGS`]), with a random root password given through
+//! the environment, and by default defines the same namespace, `STRICT` database and users as
+//! production (`muster`/`main`, `musterd`, `muster_admin`, `muster_backup`, with explicit token
+//! durations), so token sessions work against it as they do for real.
 //!
 //! The binary comes from `MUSTER_SURREAL_BIN`, then from `surreal` on `PATH`. A test that
 //! needs a server calls [`ScratchServer::start_or_skip`]: with no binary it prints why and
@@ -40,6 +41,22 @@ pub const VERSION_ENV: &str = "MUSTER_SURREAL_VERSION";
 pub const NAMESPACE: &str = "muster";
 /// The database production uses (docs/security.md).
 pub const DATABASE: &str = "main";
+
+/// The flags production's `muster-surreal` unit gives `surreal start`, besides its address and
+/// data path (docs/security.md, docs/operations.md): no default namespace or database, the
+/// network functions and scripting refused, arbitrary queries refused to guests and record
+/// users, and the HTTP routes Muster never uses closed. A value list takes its `=`.
+pub const SERVER_FLAGS: [&str; 5] = [
+    "--no-defaults",
+    "--deny-net",
+    "--deny-scripting",
+    "--deny-arbitrary-query=guest,record",
+    "--deny-http=mcp,graphql,gql,key,signup,api,bucket",
+];
+
+/// The token and session durations `musterd admin define-users` writes for every user, the
+/// lifetime `muster-store`'s session policy assumes (docs/security.md, review N20).
+pub const USER_DURATIONS: &str = "DURATION FOR TOKEN 1h, FOR SESSION NONE";
 
 /// How long a started server may take to answer before the start is given up.
 const READY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -79,8 +96,9 @@ pub enum Storage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Provision {
-    /// `muster`/`main`, with `musterd` (editor), `muster_admin` (owner) and `muster_backup`
-    /// (viewer), as docs/security.md describes.
+    /// `muster`/`main`, the database `STRICT`, with `musterd` (editor), `muster_admin` (owner)
+    /// and `muster_backup` (viewer), each with [`USER_DURATIONS`], as `musterd admin
+    /// define-users` defines them in production (docs/security.md).
     Muster,
     /// Nothing beyond the root user.
     Bare,
@@ -496,12 +514,50 @@ impl ScratchServer {
     ///
     /// As [`ScratchServer::sql`].
     pub async fn sql_as(&self, login: &Login, query: &str) -> Result<Vec<Value>, SurrealError> {
-        let token = database_token(self.addr, login).await?;
+        let token = self.signin_database(NAMESPACE, DATABASE, login).await?;
         sql_over_http(
             self.addr,
             format!("Bearer {token}"),
             Some((NAMESPACE, DATABASE)),
             query,
+        )
+        .await
+    }
+
+    /// Signs `login` in as a root user over `/signin` and returns its token: how a test shows
+    /// which root logins this server accepts.
+    ///
+    /// # Errors
+    ///
+    /// [`SurrealError::Answer`] when the sign-in is refused, or the transport's error.
+    pub async fn signin_root(&self, login: &Login) -> Result<String, SurrealError> {
+        signin(
+            self.addr,
+            serde_json::json!({"user": login.username, "pass": login.password}),
+        )
+        .await
+    }
+
+    /// Signs `login` in as a database user of `namespace`/`database` over `/signin` and
+    /// returns its token, as `musterd`'s connection does.
+    ///
+    /// # Errors
+    ///
+    /// As [`ScratchServer::signin_root`].
+    pub async fn signin_database(
+        &self,
+        namespace: &str,
+        database: &str,
+        login: &Login,
+    ) -> Result<String, SurrealError> {
+        signin(
+            self.addr,
+            serde_json::json!({
+                "ns": namespace,
+                "db": database,
+                "user": login.username,
+                "pass": login.password,
+            }),
         )
         .await
     }
@@ -522,20 +578,13 @@ impl ScratchServer {
                 Storage::Memory => "memory".to_owned(),
                 Storage::SurrealKv => format!("surrealkv:{}", self.dir.path().join("db").display()),
             };
+            // The root login goes in through the environment, as production's unit gives it
+            // (docs/security.md), never on the command line, where any local user can read it.
             let child = Command::new(&self.binary)
-                .args([
-                    "start",
-                    "--user",
-                    &self.root.username,
-                    "--pass",
-                    &self.root.password,
-                ])
-                .args(["--bind", &addr.to_string(), "--log", "info"])
-                .args([
-                    "--deny-net",
-                    "--deny-scripting",
-                    "--deny-arbitrary-query=guest,record",
-                ])
+                .env("SURREAL_USER", &self.root.username)
+                .env("SURREAL_PASS", &self.root.password)
+                .args(["start", "--bind", &addr.to_string(), "--log", "info"])
+                .args(SERVER_FLAGS)
                 .arg(path_arg)
                 .stdin(Stdio::null())
                 .stdout(log_file.try_clone()?)
@@ -604,11 +653,11 @@ impl ScratchServer {
             },
         };
         let query = format!(
-            "DEFINE NAMESPACE {NAMESPACE}; USE NS {NAMESPACE}; DEFINE DATABASE {DATABASE}; \
+            "DEFINE NAMESPACE {NAMESPACE}; USE NS {NAMESPACE}; DEFINE DATABASE {DATABASE} STRICT; \
              USE DB {DATABASE}; \
-             DEFINE USER musterd ON DATABASE PASSWORD '{}' ROLES EDITOR; \
-             DEFINE USER muster_admin ON DATABASE PASSWORD '{}' ROLES OWNER; \
-             DEFINE USER muster_backup ON DATABASE PASSWORD '{}' ROLES VIEWER;",
+             DEFINE USER musterd ON DATABASE PASSWORD '{}' ROLES EDITOR {USER_DURATIONS}; \
+             DEFINE USER muster_admin ON DATABASE PASSWORD '{}' ROLES OWNER {USER_DURATIONS}; \
+             DEFINE USER muster_backup ON DATABASE PASSWORD '{}' ROLES VIEWER {USER_DURATIONS};",
             users.musterd.password, users.muster_admin.password, users.muster_backup.password,
         );
         sql_over_http(self.addr, basic(&self.root), None, &query).await?;
@@ -754,15 +803,9 @@ fn basic(login: &Login) -> String {
     )
 }
 
-/// Signs a database user in over `/signin` and returns its token. Basic authentication is
-/// root's alone; a database user holds a token, as `musterd` does.
-async fn database_token(addr: SocketAddr, login: &Login) -> Result<String, SurrealError> {
-    let credentials = serde_json::json!({
-        "ns": NAMESPACE,
-        "db": DATABASE,
-        "user": login.username,
-        "pass": login.password,
-    });
+/// Posts `credentials` to `/signin` and returns the token. Basic authentication is root's
+/// alone; a database user holds a token, as `musterd` does.
+async fn signin(addr: SocketAddr, credentials: Value) -> Result<String, SurrealError> {
     let headers = [
         ("Accept", "application/json".to_owned()),
         ("Content-Type", "application/json".to_owned()),
@@ -770,6 +813,7 @@ async fn database_token(addr: SocketAddr, login: &Login) -> Result<String, Surre
     let (status, body) = http(addr, "POST", "/signin", &headers, &credentials.to_string()).await?;
     serde_json::from_str::<Value>(&body)
         .ok()
+        .filter(|_| status == 200)
         .and_then(|v| v.get("token").and_then(Value::as_str).map(str::to_owned))
         .ok_or(SurrealError::Answer { status, body })
 }
