@@ -615,17 +615,14 @@ fn a_forced_race_of_two_mappings_of_one_remote_leaves_one_every_run() {
                     Err(e) => panic!("run {n}, writer {w}: {e:?}"),
                 }
             }
-            match winner {
-                Some((w, won)) => {
-                    if let Some(by) = refused {
-                        assert_eq!(by, won, "run {n}");
-                    }
-                    wins[w] += 1;
+            if let Some((w, won)) = winner {
+                if let Some(by) = refused {
+                    assert_eq!(by, won, "run {n}");
                 }
-                None => {
-                    assert_eq!(refused, None, "run {n}: refused with no winner");
-                    no_winner += 1;
-                }
+                wins[w] += 1;
+            } else {
+                assert_eq!(refused, None, "run {n}: refused with no winner");
+                no_winner += 1;
             }
         }
         let all = store.projects().await.unwrap();
