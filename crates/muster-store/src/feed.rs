@@ -25,8 +25,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::Timestamp;
 use muster_core::{
-    Actor, AgentId, EventId, EventTask, EventVerb, HistoryEntry, HistoryPosition, ProjectKey,
-    SearchField, SearchText, SystemActor, TaskId, TaskNumber, Versionstamp,
+    EventId, EventTask, EventVerb, HistoryEntry, HistoryPosition, ProjectKey, SearchField,
+    SearchText, TaskId, TaskNumber, Versionstamp,
 };
 use serde::Deserialize;
 use serde::de::IntoDeserializer;
@@ -34,6 +34,7 @@ use serde::de::value::Error as WireError;
 use surrealdb::types::{Datetime, RecordId, RecordIdKey, SurrealValue, Value};
 
 use crate::meta::known_project;
+use crate::read::stored_actor;
 use crate::surreal::{Fail, FeedTable, Param, Stmt, SurrealStore, Tx, from_datetime, to_datetime};
 use crate::{ChangeSet, SearchHit, StoreError, StoreResult};
 
@@ -333,14 +334,7 @@ impl EventRecord {
             // The schema's rule: a place exactly when there is a task.
             _ => return Err(BadFeed::Event("place in its task's history")),
         };
-        let actor = match self.actor.as_str() {
-            "reaper" => Actor::System(SystemActor::Reaper),
-            "admin" => Actor::System(SystemActor::Admin),
-            name => Actor::Agent(
-                name.parse::<AgentId>()
-                    .map_err(|_| BadFeed::Event("actor"))?,
-            ),
-        };
+        let actor = stored_actor(&self.actor).ok_or(BadFeed::Event("actor"))?;
         Ok(HistoryEntry {
             id: EventId::new(key).map_err(|_| BadFeed::Event("id"))?,
             task,

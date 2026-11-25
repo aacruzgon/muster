@@ -537,15 +537,13 @@ struct EventRow {
     at: Timestamp,
 }
 
-/// Who an event's `actor` names: an agent, or `musterd` itself.
-fn actor(name: &str) -> Result<Actor, BadRecord> {
+/// Who an event's stored `actor` names: an agent, or `musterd` itself; `None` for text that is
+/// neither. The one decoder, for `events` and the change feed.
+pub(crate) fn stored_actor(name: &str) -> Option<Actor> {
     match name {
-        "reaper" => Ok(Actor::System(SystemActor::Reaper)),
-        "admin" => Ok(Actor::System(SystemActor::Admin)),
-        _ => name
-            .parse::<AgentId>()
-            .map(Actor::Agent)
-            .map_err(|_| BadRecord::Actor),
+        "reaper" => Some(Actor::System(SystemActor::Reaper)),
+        "admin" => Some(Actor::System(SystemActor::Admin)),
+        _ => name.parse::<AgentId>().ok().map(Actor::Agent),
     }
 }
 
@@ -582,7 +580,7 @@ async fn events_in(tx: &Tx, id: &TaskId) -> Result<Vec<HistoryEntry>, Fail> {
                     id: id.clone(),
                     position: HistoryPosition { task_rev, seq },
                 }),
-                actor: actor(&e.actor)?,
+                actor: stored_actor(&e.actor).ok_or(BadRecord::Actor)?,
                 verb: e.verb,
                 before: e.before,
                 after: e.after,
