@@ -1628,60 +1628,60 @@ fn a_revival_in_passing_never_commits_after_a_blocker_reopens() {
             return;
         };
         for bump in [true, false] {
-            let a = create(&store, "a").await;
-            let b = create(&store, "b").await;
-            link(&store, LinkKind::Blocks, &a, &b).await;
+            let blocker = create(&store, "blocker").await;
+            let held = create(&store, "held").await;
+            link(&store, LinkKind::Blocks, &blocker, &held).await;
             let _ = close(
                 &store,
                 ORCH,
                 t0(),
-                closing(&a, Credential::NoToken, Outcome::Wontfix, None),
+                closing(&blocker, Credential::NoToken, Outcome::Wontfix, None),
             )
             .await
             .unwrap();
-            let g = claim(&store, A, t0(), &b, 1).await;
+            let granted = claim(&store, A, t0(), &held, 1).await;
             assert_eq!(store.expire_leases(t0() + secs(1)).await.unwrap().len(), 1);
 
             let now = t0() + secs(5);
             let pause = Pause::new();
-            let p = pause.clone();
-            let (s, task, token) = (store.clone(), b.clone(), g.token.clone());
+            let gate = pause.clone();
+            let (st, task, token) = (store.clone(), held.clone(), granted.token.clone());
             let closing_task = tokio::spawn(async move {
-                let respond = move |t: &Task| {
-                    p.hold();
-                    response(t)
+                let respond = move |written: &Task| {
+                    gate.hold();
+                    response(written)
                 };
                 let request = closing(&task, Credential::Token(token), Outcome::Done, Some("done"));
-                s.close(&at(A, now), request, &respond).await
+                st.close(&at(A, now), request, &respond).await
             });
             pause.reached().await;
             if bump {
-                let _ = reopen(&store, now, &a).await.unwrap();
+                let _ = reopen(&store, now, &blocker).await.unwrap();
             } else {
                 server
-                    .sql(&by_hand(&a, "status = 'open', outcome = NONE"))
+                    .sql(&by_hand(&blocker, "status = 'open', outcome = NONE"))
                     .await
                     .unwrap();
             }
             assert_eq!(
-                stored(&server, &a).await["status"],
+                stored(&server, &blocker).await["status"],
                 "open",
                 "the reopen committed while the close held its snapshot"
             );
             pause.release().await;
             let result = closing_task.await.unwrap();
             assert_eq!(pause.calls(), 1, "bump {bump}: the close decided once");
-            let task = store.task(&b).await.unwrap();
+            let task = store.task(&held).await.unwrap();
             if bump {
-                let e = result.unwrap_err();
+                let err = result.unwrap_err();
                 assert!(
                     matches!(
-                        e,
+                        err,
                         StoreError::LeaseLost(LeaseLost::NoLongerClaimable {
                             why: NotReady::WaitingOnBlockers { open: 1 }
                         })
                     ),
-                    "{e:?}"
+                    "{err:?}"
                 );
                 assert_eq!(task.status(), Status::Open);
                 assert_eq!(task.last_claim().unwrap().ended, ClaimEnd::Expired);
@@ -1705,47 +1705,47 @@ fn a_revival_never_commits_after_its_parent_is_deferred() {
         };
         let until = t0() + secs(3600);
         for bump in [true, false] {
-            let p = create(&store, "p").await;
-            let c = create(&store, "c").await;
-            link(&store, LinkKind::ParentOf, &p, &c).await;
-            let g = claim(&store, A, t0(), &c, 1).await;
+            let parent = create(&store, "parent").await;
+            let child = create(&store, "child").await;
+            link(&store, LinkKind::ParentOf, &parent, &child).await;
+            let granted = claim(&store, A, t0(), &child, 1).await;
             assert_eq!(store.expire_leases(t0() + secs(1)).await.unwrap().len(), 1);
 
             let now = t0() + secs(5);
             let pause = Pause::new();
             let held = pause.clone();
-            let (s, task, token) = (store.clone(), c.clone(), g.token.clone());
+            let (st, task, token) = (store.clone(), child.clone(), granted.token.clone());
             let renewing = tokio::spawn(async move {
-                let respond = move |r: &muster_store::Renewed| {
+                let respond = move |renewed: &muster_store::Renewed| {
                     held.hold();
-                    response(r)
+                    response(renewed)
                 };
-                s.renew(&at(A, now), &task, &token, lease(60), &respond)
+                st.renew(&at(A, now), &task, &token, lease(60), &respond)
                     .await
             });
             pause.reached().await;
             if bump {
-                let _ = defer(&store, now, &p, Some(until)).await.unwrap();
+                let _ = defer(&store, now, &parent, Some(until)).await.unwrap();
             } else {
                 server
-                    .sql(&by_hand(&p, &format!("defer_until = d'{until}'")))
+                    .sql(&by_hand(&parent, &format!("defer_until = d'{until}'")))
                     .await
                     .unwrap();
             }
             pause.release().await;
             let result = renewing.await.unwrap();
             assert_eq!(pause.calls(), 1, "bump {bump}: the renewal decided once");
-            let task = store.task(&c).await.unwrap();
+            let task = store.task(&child).await.unwrap();
             if bump {
-                let e = result.unwrap_err();
+                let err = result.unwrap_err();
                 assert!(
                     matches!(
-                        e,
+                        err,
                         StoreError::LeaseLost(LeaseLost::NoLongerClaimable {
-                            why: NotReady::ParentDeferred { until: u }
-                        }) if u == until
+                            why: NotReady::ParentDeferred { until: when }
+                        }) if when == until
                     ),
-                    "{e:?}"
+                    "{err:?}"
                 );
                 assert_eq!(task.status(), Status::Open);
             } else {
