@@ -1,7 +1,8 @@
 //! `SurrealStore` through its public API, on an embedded `mem://` database: every `Store`
 //! method reaches its task's module and, until that task lands, refuses with its typed
-//! "not implemented" error, writing nothing. The reads (S2) and the creates, edits and links
-//! (S3) have landed; `tests/read.rs`, `tests/write.rs` and `tests/racing_links.rs` test them.
+//! "not implemented" error, writing nothing. The reads (S2), the creates, edits and links
+//! (S3) and the claims (S4) have landed; `tests/read.rs`, `tests/write.rs`,
+//! `tests/racing_links.rs`, `tests/claim.rs` and `tests/claim_matches_mem.rs` test them.
 
 #[path = "support/runtime.rs"]
 mod runtime;
@@ -9,19 +10,19 @@ mod runtime;
 use core::num::NonZeroU32;
 use std::collections::BTreeSet;
 
-use jiff::{SignedDuration, Timestamp};
+use jiff::Timestamp;
 use muster_core::{
-    AgentId, AgentKind, BlockedOn, ClaimToken, ClockCheck, Credential, ExitCode, IdempotencyKey,
-    Lease, NoteKind, NoticeKind, Outcome, ProjectKey, ProjectName, RepoMatch, SearchText,
-    Subscription, TaskId, Versionstamp,
+    AgentId, AgentKind, BlockedOn, ClockCheck, Credential, ExitCode, IdempotencyKey, NoteKind,
+    NoticeKind, Outcome, ProjectKey, ProjectName, RepoMatch, SearchText, Subscription, TaskId,
+    Versionstamp,
 };
-use muster_store::PendingTask::{S4, S5, S6};
+use muster_store::PendingTask::{S5, S6};
 use muster_store::migrate::{self, MigrationReport};
 use muster_store::schema::{self, MIGRATIONS};
 use muster_store::{
-    AgentReport, BlockRequest, ClaimRequest, ClaimTarget, CloseRequest, ConnectOptions, Connection,
-    Credentials, NotImplemented, RequestHash, SchemaVersion, Store, StoreError, StoredResponse,
-    SurrealStore, WriteContext,
+    AgentReport, BlockRequest, CloseRequest, ConnectOptions, Connection, Credentials,
+    NotImplemented, RequestHash, SchemaVersion, Store, StoreError, StoredResponse, SurrealStore,
+    WriteContext,
 };
 use runtime::run;
 
@@ -79,7 +80,6 @@ fn every_store_method_names_the_task_that_implements_it() {
         let id: TaskId = "uwb-17".parse().unwrap();
         let key: ProjectKey = "uwb".parse().unwrap();
         let agent: AgentId = "mac:w-build-3".parse().unwrap();
-        let token = ClaimToken::from_hex("ab".repeat(32)).unwrap();
         let one = NonZeroU32::MIN;
         let now = Timestamp::now();
         let subscription = Subscription {
@@ -98,36 +98,8 @@ fn every_store_method_names_the_task_that_implements_it() {
             run: None,
         };
         let text = SearchText::new("relay").unwrap();
-        let lease = Lease::new(SignedDuration::from_mins(15)).unwrap();
 
         let got = [
-            (
-                pending(
-                    s.claim(
-                        &c,
-                        ClaimRequest {
-                            target: ClaimTarget::Task(id.clone()),
-                            lease,
-                        },
-                        &response,
-                    )
-                    .await,
-                ),
-                S4,
-                "claim",
-            ),
-            (
-                pending(s.renew(&c, &id, &token, lease, &response).await),
-                S4,
-                "renew",
-            ),
-            (
-                pending(s.release(&c, &id, &token, None, &response).await),
-                S4,
-                "release",
-            ),
-            (pending(s.expire_leases(now).await), S4, "expire_leases"),
-            (pending(s.expire_all(now).await), S4, "expire_all"),
             (
                 pending(
                     s.close(
@@ -230,10 +202,10 @@ fn every_store_method_names_the_task_that_implements_it() {
             assert_eq!(err, NotImplemented { task, operation });
         }
         let e = NotImplemented {
-            task: S4,
-            operation: "claim",
+            task: S5,
+            operation: "close",
         };
-        assert_eq!(e.to_string(), "not implemented (S4): claim");
+        assert_eq!(e.to_string(), "not implemented (S5): close");
 
         // The keyed writes stored no idempotency record: nothing was written, so the same
         // key again is still refused as not implemented, not replayed.

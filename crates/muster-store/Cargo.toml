@@ -16,6 +16,7 @@ surrealdb.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time"] }
 tracing.workspace = true
 fastrand.workspace = true
+getrandom.workspace = true
 
 [features]
 # The embedded engines, `mem://` and `surrealkv://`, for the store and contract tests

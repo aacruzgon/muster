@@ -64,7 +64,7 @@ fn the_admin_migrates_and_the_schema_applies_twice_cleanly() {
         // The file itself, a second time, through root, into the STRICT database: every
         // statement succeeds (`sql` fails on the first that doesn't).
         let results = server.sql(MIGRATIONS[0].text()).await.unwrap();
-        assert_eq!(results.len(), 100);
+        assert_eq!(results.len(), 102);
 
         let res = server
             .sql("INFO FOR DB; SELECT VALUE name FROM schema_migration ORDER BY id;")
@@ -87,7 +87,11 @@ fn the_admin_migrates_and_the_schema_applies_twice_cleanly() {
             .await
             .unwrap();
         assert_eq!(store.clock().check, ClockCheck::Ahead);
-        assert_eq!(store.schema_drift().await.unwrap(), []);
+        // The drift check compares with the golden compiled in, which is stale while the
+        // writer below rewrites it; the next run, compiled with the new golden, checks it.
+        if std::env::var_os("MUSTER_UPDATE_GOLDENS").is_none() {
+            assert_eq!(store.schema_drift().await.unwrap(), []);
+        }
         // The golden of the definitions the binary expects, `schema/expected.json`, is what
         // the migrations leave on a real server. This is its one writer:
         // `MUSTER_UPDATE_GOLDENS=1 cargo test -p muster-store --all-features --test server`

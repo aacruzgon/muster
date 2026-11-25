@@ -130,7 +130,7 @@ pub(super) async fn search<S: Store + 'static>(
 }
 
 /// `GET /v1/tasks/{id}`: the task, its edges in both directions, and its notes and events
-/// when asked for.
+/// when asked for, all from one read ([`Store::show`]).
 pub(super) async fn show<S: Store + 'static>(
     State(state): State<AppState<S>>,
     _: Seen,
@@ -138,19 +138,15 @@ pub(super) async fn show<S: Store + 'static>(
     query: Query,
 ) -> ApiResult<Response> {
     let params = show_params(query)?;
-    let store = state.store();
-    let task = store.task(&id).await?;
-    let links = store.links(&id, NonZeroU32::MIN).await?;
-    let notes = if params.notes {
-        Some(store.notes(&id).await?.iter().map(NoteView::from).collect())
-    } else {
-        None
-    };
+    // One read, one snapshot: the task, its edges, notes and events can't disagree.
+    let detail = state.store().show(&id).await?;
+    let notes = params
+        .notes
+        .then(|| detail.notes.iter().map(NoteView::from).collect());
     let events = if params.events {
         Some(
-            store
-                .events(&id)
-                .await?
+            detail
+                .events
                 .iter()
                 .map(HistoryView::try_from)
                 .collect::<Result<_, _>>()
@@ -160,8 +156,8 @@ pub(super) async fn show<S: Store + 'static>(
         None
     };
     json(&TaskDetail {
-        task: TaskView::from(&task),
-        links: links.iter().map(LinkView::from).collect(),
+        task: TaskView::from(&detail.task),
+        links: detail.links.iter().map(LinkView::from).collect(),
         notes,
         events,
     })

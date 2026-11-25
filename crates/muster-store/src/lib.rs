@@ -280,6 +280,20 @@ pub struct ChangeSet {
     pub entries: Vec<HistoryEntry>,
 }
 
+/// One task with everything `muster show` prints, read in one snapshot ([`Store::show`]);
+/// `musterd` answers it as `muster_api::TaskDetail`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TaskSnapshot {
+    /// The task.
+    pub task: Task,
+    /// Its edges, both directions, one hop out, in the order [`Store::links`] gives.
+    pub links: Vec<Link>,
+    /// Its notes, in commit order, as [`Store::notes`] gives them.
+    pub notes: Vec<Note>,
+    /// Its events, in commit order, as [`Store::events`] gives them.
+    pub events: Vec<HistoryEntry>,
+}
+
 /// The schema version: the newest migration applied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -538,6 +552,26 @@ pub(crate) fn not_implemented(task: PendingTask, operation: &'static str) -> Sto
 /// exist, never an empty list: a typo in `--project` would otherwise read as "nothing
 /// ready", and tell an orchestrator to wait.
 ///
+/// # Records that break a rule
+///
+/// A stored task is decoded into `muster-core`'s flat [`muster_core::TaskRecord`], then
+/// converted to a [`Task`]. A row that doesn't decode (a field that doesn't fit its type,
+/// such as a title of only spaces or an agent id that doesn't parse) is
+/// [`StoreError::Unavailable`]; a record that decodes and breaks an invariant (`in_progress`
+/// with no claim, a claim from another epoch) is [`StoreError::Invariant`] (exit 9). Both are
+/// bugs, reported loudly, and the rule is the same in reads and writes: [`Store::task`],
+/// [`Store::tasks`], [`Store::show`] and any write that reads the task return the error.
+/// [`Store::ready`] alone skips and logs such a record, and lists the rest: it is never
+/// handed out ([`NotReady::Inconsistent`]), and one bad record can't hide all the work.
+///
+/// # Whose clock
+///
+/// Every timestamp that matters comes from `musterd`'s clock ([`WriteContext::now`]), with
+/// one exception: a task's `created_at` and `updated_at` are the database's,
+/// `VALUE time::now()` in the schema, set by SurrealDB on every write of the record
+/// (docs/development/rust-style.md, rule 8). `MemStore`'s clock stands in for it. Both
+/// clocks are the one PC's, so they agree.
+///
 /// # Validated input
 ///
 /// Lease lengths come in as [`Lease`] (1 second to 24 hours) and project names as
@@ -575,16 +609,22 @@ pub(crate) fn not_implemented(task: PendingTask, operation: &'static str) -> Sto
 /// rule 15).
 pub trait Store: Send + Sync {
     /// Tasks that can be claimed now, by priority, then age. An unknown project in the
-    /// query is [`Missing::Project`].
+    /// query is [`Missing::Project`]. A record that breaks an invariant or doesn't decode is
+    /// skipped and logged, never listed and never counted against the limit (see "Records
+    /// that break a rule" above). The SurrealDB store prunes tasks deferred past `now` in its
+    /// query, since [`muster_core::assess`] refuses them anyway.
     fn ready(
         &self,
         query: &ReadyQuery,
         now: Timestamp,
     ) -> impl Future<Output = StoreResult<Vec<Task>>> + Send;
-    /// One task.
+    /// One task. A record that breaks an invariant is [`StoreError::Invariant`], one that
+    /// doesn't decode [`StoreError::Unavailable`].
     fn task(&self, id: &TaskId) -> impl Future<Output = StoreResult<Task>> + Send;
     /// Tasks matching a filter, in id order (`ORDER BY id`: project, then number). An
-    /// unknown project in the filter is [`Missing::Project`].
+    /// unknown project in the filter is [`Missing::Project`]. One record the filter keeps
+    /// that breaks an invariant, or doesn't decode, fails the whole call, as for
+    /// [`Store::task`].
     fn tasks(&self, filter: &TaskFilter) -> impl Future<Output = StoreResult<Vec<Task>>> + Send;
     /// Full-text search over titles, bodies and notes, one hit per task. A task is a
     /// hit only when **every word** of `text` appears somewhere in it: in its title,
@@ -621,12 +661,21 @@ pub trait Store: Send + Sync {
         id: &TaskId,
         depth: NonZeroU32,
     ) -> impl Future<Output = StoreResult<Vec<Link>>> + Send;
-    /// A task's notes, oldest first.
+    /// A task's notes, in commit order: each note has its `note_added` event's place in
+    /// the task's history (`task_rev`, `task_seq`), and notes are read
+    /// `ORDER BY task_rev, task_seq, id`, so the order holds when the clock stands still or
+    /// steps back, and for two notes of one commit.
     fn notes(&self, id: &TaskId) -> impl Future<Output = StoreResult<Vec<Note>>> + Send;
     /// A task's events, in commit order: by the task's revision after each commit,
     /// then by their place in the commit (`ORDER BY task_rev, task_seq`, through the
     /// `event_task` index; [`muster_core::HistoryPosition`]).
     fn events(&self, id: &TaskId) -> impl Future<Output = StoreResult<Vec<HistoryEntry>>> + Send;
+    /// A task with its edges one hop out, its notes and its events, read in **one
+    /// read-only transaction**, so they are one snapshot: [`Store::task`],
+    /// [`Store::links`] at depth 1, [`Store::notes`] and [`Store::events`] as one read. A
+    /// task that doesn't exist is [`Missing::Task`]; a bad record is reported as by
+    /// [`Store::task`].
+    fn show(&self, id: &TaskId) -> impl Future<Output = StoreResult<TaskSnapshot>> + Send;
 
     /// Creates a task, numbering it from its project. Its `blocks` and `parent` edges
     /// follow the rules of [`Store::link`].
@@ -812,9 +861,8 @@ pub trait Store: Send + Sync {
     /// alive revives it by renewing), `claim_epoch` unchanged, a bumped `rev`, and an
     /// `expired` event naming the holder, at `now`, with
     /// [`muster_core::SystemActor::Admin`] as its actor and `musterd` as its machine
-    /// (`updated_at` is the schema's
-    /// `VALUE time::now()`, as for every write). A task the decision keeps is not
-    /// written.
+    /// (`updated_at` is the schema's `VALUE time::now()`, the database's clock, as for
+    /// every write: see "Whose clock" above). A task the decision keeps is not written.
     ///
     /// All-or-nothing, unlike [`Store::expire_leases`]: its job is that no claim
     /// survives, so either every claim the snapshot held ends or none does, and a

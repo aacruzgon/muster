@@ -125,6 +125,14 @@ fn task_of(p: muster_core::TaskParts) -> Task {
     Task::new(p).unwrap()
 }
 
+/// A place in a task's history: its `rev` after a commit, and a place in that commit.
+fn place(rev: u32, seq: u16) -> HistoryPosition {
+    HistoryPosition {
+        task_rev: revision(rev),
+        seq,
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // task, tasks
 // ---------------------------------------------------------------------------------------------
@@ -439,8 +447,8 @@ fn a_project_lists_its_tasks_in_id_order_whatever_the_order_they_were_created_in
     });
 }
 
-/// The same for notes (oldest first, then by id) and for a task's links, whatever order their
-/// rows were created in.
+/// The same for notes (in commit order, by their place, then by id) and for a task's links,
+/// whatever order their rows were created in.
 #[test]
 fn notes_and_links_come_back_in_their_order_whatever_the_order_they_were_created_in() {
     run(|| async {
@@ -452,7 +460,8 @@ fn notes_and_links_come_back_in_their_order_whatever_the_order_they_were_created
             put(&server, &task_of(parts(&format!("uwb-{n}")))).await;
         }
         let mut rng = fastrand::Rng::with_seed(0x0000_7317);
-        // Notes: ten, written in a shuffled order, with two sharing a time.
+        // Notes: ten, written in a shuffled order, with two sharing a time, each the next
+        // commit's.
         let mut order: Vec<i64> = (0..10).collect();
         rng.shuffle(&mut order);
         for i in order {
@@ -466,6 +475,7 @@ fn notes_and_links_come_back_in_their_order_whatever_the_order_they_were_created
                     body: format!("note {i}"),
                     created_at: at,
                 },
+                place(u32::try_from(i).unwrap() + 2, 0),
             )
             .await;
         }
@@ -473,7 +483,7 @@ fn notes_and_links_come_back_in_their_order_whatever_the_order_they_were_created
             let notes = store.notes(&tid("uwb-1")).await.unwrap();
             assert_eq!(notes.len(), 10);
             let times: Vec<Timestamp> = notes.iter().map(|n| n.created_at).collect();
-            assert!(times.is_sorted(), "oldest first: {times:?}");
+            assert!(times.is_sorted(), "in commit order: {times:?}");
         }
         // Links: edges of every kind, created shuffled, come back by kind, from, to.
         let mut edges = vec![
@@ -1272,11 +1282,12 @@ fn notes_are_a_tasks_own_oldest_first_and_an_unknown_task_is_not_found() {
         ];
         // Written out of order, with another task's note among them.
         for i in [2, 0, 3, 1] {
-            note(&server, &wanted[i]).await;
+            note(&server, &wanted[i], place(u32::try_from(i).unwrap() + 2, 0)).await;
         }
         note(
             &server,
             &mk("uwb-2", "elsewhere", NoteKind::Progress, 1, "mac:w1"),
+            place(2, 0),
         )
         .await;
         assert_eq!(store.notes(&tid("uwb-1")).await.unwrap(), wanted);
@@ -1404,4 +1415,315 @@ fn status_reports_the_servers_version_and_the_newest_schema_version() {
         assert_eq!(status.surrealdb_version, want);
         assert_eq!(status.schema_version, SchemaVersion(1));
     });
+}
+
+// ---------------------------------------------------------------------------------------------
+// K8: show, notes in commit order, records that break a rule, ready's deferral prune
+// ---------------------------------------------------------------------------------------------
+
+/// Notes come back in commit order, by their `note_added` event's place, not by their time
+/// or their id: two notes of one commit share a `rev` and are told apart by `task_seq`, and
+/// a stopped clock, or one that stepped back, changes nothing. Each note's id sorts against
+/// its place, and the times all tie but one, which is earlier than the rest, so ordering by
+/// `created_at, id` (the old query) would answer `m, a, x, y, z`.
+#[test]
+fn notes_come_back_in_commit_order_within_a_commit_and_whatever_the_clock_did() {
+    run(|| async {
+        let Some((server, store)) = env().await else {
+            return;
+        };
+        project(&server, "uwb").await;
+        put(&server, &task_of(parts("uwb-1"))).await;
+        let n = |body: &str, at: Timestamp| Note {
+            task: tid("uwb-1"),
+            author: "mac:w1".parse().unwrap(),
+            kind: NoteKind::Progress,
+            body: body.to_owned(),
+            created_at: at,
+        };
+        let stopped = now();
+        let wanted = [
+            (
+                "note:⟨z⟩",
+                n("z: first of one commit", stopped),
+                place(2, 0),
+            ),
+            (
+                "note:⟨y⟩",
+                n("y: second of that commit", stopped),
+                place(2, 1),
+            ),
+            ("note:⟨x⟩", n("x: the next commit", stopped), place(3, 0)),
+            (
+                "note:⟨m⟩",
+                n("m: the clock stepped back", stopped - secs(60)),
+                place(4, 0),
+            ),
+            ("note:⟨a⟩", n("a: the last commit", stopped), place(5, 0)),
+        ];
+        for i in [4, 1, 3, 0, 2] {
+            let (rid, note, at) = &wanted[i];
+            seed::note_as(&server, rid, note, *at).await;
+        }
+        let want: Vec<Note> = wanted.iter().map(|(_, n, _)| n.clone()).collect();
+        assert_eq!(store.notes(&tid("uwb-1")).await.unwrap(), want);
+        assert_eq!(store.show(&tid("uwb-1")).await.unwrap().notes, want);
+        // The schema keeps two notes from one place, as it does for events.
+        let e = server
+            .sql(&format!(
+                "CREATE note CONTENT {{ task: task:['uwb', 1], author: 'mac:w1', \
+                 kind: 'progress', body: 'twin', created_at: d\"{stopped}\", task_rev: 2, \
+                 task_seq: 1 }};"
+            ))
+            .await;
+        assert!(e.is_err(), "a second note at (2, 1) was stored");
+    });
+}
+
+/// `show` answers what `task`, `links` at depth 1, `notes` and `events` answer, and their
+/// errors: not found, and a record that breaks an invariant.
+#[test]
+fn show_answers_the_task_its_links_notes_and_events_as_the_four_reads_do() {
+    run(|| async {
+        let Some((server, store)) = env().await else {
+            return;
+        };
+        project(&server, "uwb").await;
+        for n in 1..=4 {
+            put(&server, &task_of(parts(&format!("uwb-{n}")))).await;
+        }
+        relate(&server, LinkKind::Blocks, "uwb-2", "uwb-1").await;
+        relate(&server, LinkKind::RelatesTo, "uwb-1", "uwb-3").await;
+        // Two hops out: not in `show`'s links.
+        relate(&server, LinkKind::Blocks, "uwb-4", "uwb-2").await;
+        let note_one = Note {
+            task: tid("uwb-1"),
+            author: "mac:w1".parse().unwrap(),
+            kind: NoteKind::Finding,
+            body: "found it".to_owned(),
+            created_at: now(),
+        };
+        note(&server, &note_one, place(2, 0)).await;
+        seed::event(
+            &server,
+            &entry(
+                "uwb-1",
+                2,
+                0,
+                Actor::Agent("mac:w1".parse().unwrap()),
+                EventVerb::NoteAdded,
+            ),
+            "mac",
+        )
+        .await;
+        let id = tid("uwb-1");
+        let detail = store.show(&id).await.unwrap();
+        assert_eq!(detail.task, store.task(&id).await.unwrap());
+        assert_eq!(detail.links, store.links(&id, limit(1)).await.unwrap());
+        assert_eq!(detail.links.len(), 2);
+        assert_eq!(detail.notes, [note_one]);
+        assert_eq!(detail.events, store.events(&id).await.unwrap());
+        assert_eq!(detail.events.len(), 1);
+
+        let e = store.show(&tid("uwb-9")).await.unwrap_err();
+        assert!(
+            matches!(&e, StoreError::NotFound(Missing::Task(t)) if t.to_string() == "uwb-9"),
+            "{e:?}"
+        );
+        server
+            .sql(
+                "CREATE task:['uwb', 5] SET project = project:uwb, title = 'bad', \
+                 status = 'open', outcome = 'done', rev = 1;",
+            )
+            .await
+            .unwrap();
+        let e = store.show(&tid("uwb-5")).await.unwrap_err();
+        assert!(
+            matches!(
+                e,
+                StoreError::Invariant(InvariantViolation::StatusAndOutcome)
+            ),
+            "{e:?}"
+        );
+        assert_eq!(e.exit_code(), ExitCode::Internal);
+    });
+}
+
+/// `show` is one snapshot: while edits land, each one a commit with one event, every answer's
+/// events end at the task's own `rev`. Four reads in a row would see an edit between the task
+/// and its events now and then.
+#[test]
+fn show_is_one_snapshot_while_writes_land() {
+    run(|| async {
+        let Some((server, store)) = env().await else {
+            return;
+        };
+        project(&server, "uwb").await;
+        let ctx = |n: u32| muster_store::WriteContext {
+            agent: "mac:w1".parse().unwrap(),
+            idempotency: muster_core::IdempotencyKey::new(format!("k8-{n}")).unwrap(),
+            request_hash: muster_store::RequestHash([3; 32]),
+            now: Timestamp::now(),
+        };
+        let respond = |_: &Task| muster_store::StoredResponse {
+            status: 200,
+            content_type: "application/json".to_owned(),
+            body: Vec::new(),
+        };
+        let new = muster_store::NewTask {
+            project: key("uwb"),
+            title: Title::new("watched").unwrap(),
+            body: String::new(),
+            kind: TaskKind::Task,
+            priority: Priority::DEFAULT,
+            labels: BTreeSet::new(),
+            acceptance: Vec::new(),
+            files: Vec::new(),
+            blocks: Vec::new(),
+            parent: None,
+        };
+        let created = match store.create_task(&ctx(0), new, &respond).await.unwrap() {
+            muster_store::Written::Fresh(t) => t,
+            muster_store::Written::Replayed(r) => panic!("{r:?}"),
+        };
+        let id = created.id.clone();
+        let writer = {
+            let (store, id) = (store.clone(), id.clone());
+            tokio::spawn(async move {
+                for n in 1..=40 {
+                    let patch = muster_store::TaskPatch {
+                        body: Some(format!("edit {n}")),
+                        ..muster_store::TaskPatch::default()
+                    };
+                    let _ = store
+                        .edit_task(
+                            &ctx(n),
+                            &id,
+                            patch,
+                            muster_core::EditGuard::RespectClaim,
+                            &respond,
+                        )
+                        .await
+                        .unwrap();
+                }
+            })
+        };
+        let mut seen = BTreeSet::new();
+        while !writer.is_finished() {
+            let d = store.show(&id).await.unwrap();
+            let last = d.events.last().unwrap().task.as_ref().unwrap().position;
+            assert_eq!(last.task_rev, d.task.rev, "events past the task's rev");
+            assert_eq!(
+                d.events.len(),
+                usize::try_from(d.task.rev.get()).unwrap(),
+                "one event per commit"
+            );
+            seen.insert(d.task.rev);
+        }
+        writer.await.unwrap();
+        // The reads really overlapped the writes: they saw more than the first and last revs.
+        assert!(seen.len() > 2, "saw only {seen:?}");
+        drop(server);
+    });
+}
+
+/// A record that breaks an invariant is exit 9 from every read that returns it, and from a
+/// write that reads it (see `tests/write.rs`); a row that doesn't decode is
+/// `Unavailable` from them, and `ready` skips both and lists the rest.
+#[test]
+fn a_row_that_doesnt_decode_is_skipped_by_ready_and_refused_by_task() {
+    run(|| async {
+        let Some((server, store)) = env().await else {
+            return;
+        };
+        project(&server, "uwb").await;
+        // Both accepted by the schema, refused by `muster-core`'s types: a title of only
+        // spaces, and a claim whose agent isn't an agent id. Both urgent, so they sort first.
+        server
+            .sql(&format!(
+                "CREATE task:['uwb', 1] SET project = project:uwb, title = '   ', priority = 0, \
+                 rev = 1; \
+                 CREATE task:['uwb', 2] SET project = project:uwb, title = 'held', priority = 0, \
+                 status = 'in_progress', claim_epoch = 1, rev = 1, claim = {{ \
+                 agent: 'not an agent', token: '{}', epoch: 1, \
+                 claimed_at: d'2026-11-24T00:00:00Z', lease_until: d'2026-11-24T00:15:00Z' }};",
+                "ab".repeat(32)
+            ))
+            .await
+            .unwrap();
+        put(&server, &task_of(parts("uwb-3"))).await;
+        let ready = store.ready(&ready_in("uwb", &[], 10), now()).await.unwrap();
+        assert_eq!(ids(&ready), ["uwb-3"]);
+        // Never counted against the limit either.
+        let one = store.ready(&ready_in("uwb", &[], 1), now()).await.unwrap();
+        assert_eq!(ids(&one), ["uwb-3"]);
+        for bad in ["uwb-1", "uwb-2"] {
+            for e in [
+                store.task(&tid(bad)).await.unwrap_err(),
+                store.show(&tid(bad)).await.unwrap_err(),
+            ] {
+                assert!(matches!(e, StoreError::Unavailable(_)), "{bad}: {e:?}");
+                assert_eq!(e.exit_code(), ExitCode::Unreachable);
+            }
+        }
+        let e = store.tasks(&TaskFilter::default()).await.unwrap_err();
+        assert!(matches!(e, StoreError::Unavailable(_)), "{e:?}");
+        // A filter that leaves the bad rows out reads fine.
+        let open_only = TaskFilter {
+            statuses: [Status::Open].into(),
+            labels: labels(&["none-has-it"]),
+            ..TaskFilter::default()
+        };
+        assert_eq!(store.tasks(&open_only).await.unwrap(), []);
+    });
+}
+
+/// `ready`'s query prunes a task deferred past `now`, and only that: at the instant its
+/// deferral ends it is listed, as `assess` lists it, so the prune drops nothing `assess`
+/// would hand out.
+#[test]
+fn ready_prunes_tasks_deferred_past_now_and_lists_them_when_the_deferral_ends() {
+    run(|| async {
+        let Some((server, store)) = env().await else {
+            return;
+        };
+        project(&server, "uwb").await;
+        let deferrals = [
+            ("uwb-1", None),
+            ("uwb-2", Some(now() - secs(1))),
+            ("uwb-3", Some(now())),
+            ("uwb-4", Some(now() + SignedDuration::from_nanos(1))),
+            ("uwb-5", Some(now() + secs(3600))),
+        ];
+        for (id, until) in deferrals {
+            let mut p = parts(id);
+            p.defer_until = until;
+            put(&server, &task_of(p)).await;
+        }
+        let ready = store.ready(&ready_in("uwb", &[], 10), now()).await.unwrap();
+        assert_eq!(ids(&ready), ["uwb-1", "uwb-2", "uwb-3"]);
+        let later = store
+            .ready(&ready_in("uwb", &[], 10), now() + secs(3600))
+            .await
+            .unwrap();
+        assert_eq!(ids(&later).len(), 5);
+    });
+}
+
+/// The prune is in the query, not left to `assess`: both of `ready`'s queries say it.
+#[test]
+fn both_ready_queries_prune_the_deferred() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/read.rs");
+    let source = std::fs::read_to_string(path).unwrap();
+    let ready: Vec<&str> = source
+        .split("const ")
+        .filter(|c| c.starts_with("READY_IN_PROJECT") || c.starts_with("READY_EVERYWHERE"))
+        .collect();
+    assert_eq!(ready.len(), 2);
+    for q in ready {
+        assert!(
+            q.contains("(defer_until = NONE OR defer_until <= $now)"),
+            "{q}"
+        );
+    }
 }
