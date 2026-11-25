@@ -13,8 +13,8 @@
 //!
 //! - [`routes`], the `/v1` handlers, D2;
 //! - [`reaper`] and [`cleanup`], D3, whose [`reaper::run`] and [`cleanup::run`]
-//!   [`serve_with_store`] runs beside the API. D3 also writes the startup wiring marked in
-//!   `serve_command`: open the real store, then call [`serve_with_store`];
+//!   [`serve_with_store`] runs beside the API. D3 also wrote the startup wiring in
+//!   `serve_command`: open the real store ([`start_store`]), then call [`serve_with_store`];
 //! - [`admin`], D5, behind `musterd admin`, and the admin socket the server runs
 //!   ([`admin::serve_socket`]);
 //! - [`doctor`] and [`metrics`], O2 in Phase 2: [`router`] merges their routes beside D2's,
@@ -62,7 +62,11 @@ use clap::{Parser, Subcommand};
 use jiff::Timestamp;
 use muster_api::{API_VERSION, HEADER_API_VERSION, HEADER_MIN_CLI_VERSION, HEADER_SCHEMA_VERSION};
 use muster_core::ExitCode as Exit;
-use muster_store::{SchemaVersion, Store};
+use muster_store::migrate::WrongSchemaVersion;
+use muster_store::schema::SchemaDifference;
+use muster_store::{
+    ConnectOptions, Credentials, Password, SchemaVersion, Store, StoreError, SurrealStore,
+};
 use serde::Serialize;
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::TcpListener;
@@ -141,28 +145,210 @@ fn execute(cli: Cli) -> anyhow::Result<ExitCode> {
     }
 }
 
-/// `musterd serve`.
-#[expect(
-    clippy::unused_async,
-    reason = "D3's startup wiring awaits the store's connection here"
-)]
+/// `musterd serve`: reads the configuration, the machine tokens and the database password,
+/// opens the store ([`start_store`]: connect with backoff, then the schema check), and
+/// serves over it ([`serve_with_store`]). A drifted schema or a database at another schema
+/// version ends it with status 78, which the unit doesn't restart; the store failing to
+/// answer in time during the start, with status 6 ([`StartupError::exit_code`]).
 async fn serve_command(config_path: &std::path::Path) -> anyhow::Result<ExitCode> {
     let config = Config::load(config_path).context("reading the configuration")?;
     let tokens =
         MachineTokens::load(&config.machine_tokens).context("reading the machine-token file")?;
+    let credentials = std::env::var_os(CREDENTIALS_DIRECTORY)
+        .map(PathBuf::from)
+        .context("$CREDENTIALS_DIRECTORY isn't set: start musterd from its systemd unit")?;
+    let password = read_password(&credentials)?;
+    let options = connect_options(&config, password);
+    let store = match start_store(options, Backoff::DEFAULT).await {
+        Ok(store) => store,
+        Err(error) => {
+            log_startup_failure(&error);
+            return Ok(ExitCode::from(error.exit_code()));
+        }
+    };
+    // Once serving, a store call that times out fails its request with exit 6 and is tried
+    // again by the reaper's and the cleanup's next pass; it never stops the server.
+    serve_with_store(Arc::new(store), config, auth::local_whois(), tokens).await?;
+    Ok(ExitCode::SUCCESS)
+}
 
-    // D3 (docs/roadmap.md): the startup wiring onto the real store goes here, and only
-    // here. Connect to SurrealDB as `config.database_user` (the password from
-    // `$CREDENTIALS_DIRECTORY/musterd.pass`), retrying with backoff until it answers, then
-    // (`serve_with_store` starts the reaper, the cleanup and the notifier):
-    //
-    //     let store = Arc::new(store);
-    //     serve_with_store(store, config, auth::local_whois(), tokens).await?;
-    //     return Ok(ExitCode::SUCCESS);
-    //
-    // Until then the server runs over any `Store` it is given, as the tests do.
-    let _ = (tokens, config);
-    anyhow::bail!("musterd isn't connected to its store yet (roadmap task D3)")
+// ---- The startup wiring: `musterd` on the real store (D3) ----------------------------
+
+/// The exit status for a database whose schema isn't this binary's (`EX_CONFIG` in
+/// sysexits): the unit's `RestartPreventExitStatus=78` leaves `musterd` down, since a restart
+/// can't cure it (docs/operations.md, "Services on the PC").
+pub const EXIT_SCHEMA: u8 = 78;
+
+/// The SurrealDB namespace `musterd` serves.
+pub const NAMESPACE: &str = "muster";
+
+/// The SurrealDB database `musterd` serves.
+pub const DATABASE: &str = "main";
+
+/// The variable systemd's `LoadCredential=` names the credentials directory in.
+pub const CREDENTIALS_DIRECTORY: &str = "CREDENTIALS_DIRECTORY";
+
+/// The credential holding the `musterd` database user's password
+/// (docs/security.md, "SurrealDB credentials").
+pub const PASSWORD_CREDENTIAL: &str = "musterd.pass";
+
+/// Reads the `musterd` user's password from [`PASSWORD_CREDENTIAL`] in `credentials`, the
+/// directory systemd's `LoadCredential=` fills. A line ending at its end is not part of it.
+///
+/// # Errors
+/// When the file can't be read, isn't UTF-8 or holds no password.
+pub fn read_password(credentials: &std::path::Path) -> anyhow::Result<Password> {
+    let path = credentials.join(PASSWORD_CREDENTIAL);
+    let text = std::fs::read_to_string(&path)
+        .with_context(|| format!("reading the database password from {}", path.display()))?;
+    let secret = text.trim_end_matches(['\n', '\r']);
+    anyhow::ensure!(!secret.is_empty(), "{} holds no password", path.display());
+    Ok(Password::new(secret))
+}
+
+/// How `musterd` connects: to `config.database_url`, namespace [`NAMESPACE`] and database
+/// [`DATABASE`], as `config.database_user`, with the store's default session, retry and
+/// timeout policies.
+pub fn connect_options(config: &Config, password: Password) -> ConnectOptions {
+    ConnectOptions::new(
+        config.database_url.as_str(),
+        NAMESPACE,
+        DATABASE,
+        Credentials::Database {
+            username: config.database_user.clone(),
+            password,
+        },
+    )
+}
+
+/// Why `musterd` can't serve over the store.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum StartupError {
+    /// The database records another schema version than this binary's
+    /// ([`WrongSchemaVersion`], the error's source).
+    #[error("the database's schema version isn't this binary's")]
+    WrongVersion(#[source] StoreError),
+    /// The database's definitions differ from the ones this binary's schema version
+    /// expects; each difference is logged.
+    #[error("the database's schema differs from this binary's in {} definitions", .0.len())]
+    Drift(Vec<SchemaDifference>),
+    /// The store didn't answer in time, or failed, after it had connected.
+    #[error("the database didn't answer")]
+    Unavailable(#[source] StoreError),
+}
+
+impl StartupError {
+    /// The status `musterd` exits with: [`EXIT_SCHEMA`] (78) for a schema a restart can't
+    /// cure, and 6 ([`muster_core::ExitCode::Unreachable`]) for a store that didn't answer,
+    /// which the unit restarts.
+    pub fn exit_code(&self) -> u8 {
+        match self {
+            Self::WrongVersion(_) | Self::Drift(_) => EXIT_SCHEMA,
+            Self::Unavailable(_) => Exit::Unreachable.code(),
+        }
+    }
+}
+
+/// Opens the store and checks its schema before anything is served: [`open_store`], then
+/// [`check_schema`].
+///
+/// # Errors
+/// As those two.
+pub async fn start_store(
+    options: ConnectOptions,
+    backoff: Backoff,
+) -> Result<SurrealStore, StartupError> {
+    let store = open_store(options, backoff).await?;
+    check_schema(&store).await?;
+    Ok(store)
+}
+
+/// Connects to SurrealDB, retrying with `backoff` (each failure logged at `warn`) until it
+/// answers: `musterd`'s user unit can't be ordered after SurrealDB's system unit, so it waits
+/// for it here (docs/operations.md). Every failure but a wrong schema version is retried: an
+/// unreachable server, a refused sign-in, a read that timed out.
+///
+/// # Errors
+/// [`StartupError::WrongVersion`] when the database is at another schema version than this
+/// binary's ([`WrongSchemaVersion::of`]), which no retry cures.
+pub async fn open_store(
+    options: ConnectOptions,
+    backoff: Backoff,
+) -> Result<SurrealStore, StartupError> {
+    let mut wait = backoff.first;
+    let mut attempts = 0_u32;
+    loop {
+        attempts = attempts.saturating_add(1);
+        match SurrealStore::open(options.clone()).await {
+            Ok(store) => {
+                tracing::info!(
+                    endpoint = options.endpoint,
+                    attempts,
+                    "connected to SurrealDB"
+                );
+                return Ok(store);
+            }
+            Err(error) if WrongSchemaVersion::of(&error).is_some() => {
+                return Err(StartupError::WrongVersion(error));
+            }
+            Err(error) => {
+                tracing::warn!(
+                    endpoint = options.endpoint,
+                    error = with_causes(&error),
+                    retry_in = ?wait,
+                    "can't connect to SurrealDB yet"
+                );
+                tokio::time::sleep(wait).await;
+                wait = wait.saturating_mul(2).min(backoff.max);
+            }
+        }
+    }
+}
+
+/// S1b's schema check: compares the database's definitions with the ones this binary's
+/// schema version expects ([`SurrealStore::schema_drift`]).
+///
+/// # Errors
+/// [`StartupError::Drift`] with every difference; [`StartupError::Unavailable`] when the
+/// read fails or runs out of time.
+pub async fn check_schema(store: &SurrealStore) -> Result<(), StartupError> {
+    let drift = store
+        .schema_drift()
+        .await
+        .map_err(StartupError::Unavailable)?;
+    if drift.is_empty() {
+        Ok(())
+    } else {
+        Err(StartupError::Drift(drift))
+    }
+}
+
+/// Logs why the start failed, once, with each difference of a drifted schema on a line of
+/// its own, which `muster doctor` reads back from the journal.
+fn log_startup_failure(error: &StartupError) {
+    if let StartupError::Drift(drift) = error {
+        for difference in drift {
+            tracing::error!(%difference, "schema drift");
+        }
+    }
+    tracing::error!(
+        error = with_causes(error),
+        status = error.exit_code(),
+        "musterd can't serve"
+    );
+}
+
+/// An error and its causes on one line, as `{:#}` shows an `anyhow::Error`.
+fn with_causes(error: &dyn core::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        text.push_str(": ");
+        text.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    text
 }
 
 // ---- The application ----------------------------------------------------------------
@@ -358,8 +544,8 @@ where
 /// the background tasks beside it from the start: the admin socket
 /// ([`admin::serve_socket`]), the reaper ([`reaper::run`]), the cleanup ([`cleanup::run`])
 /// and the notifier ([`notifier::run`]). They are dropped when the API stops; any of them
-/// returning first stops the server. This is what `musterd serve` does once D3 has opened
-/// the real store.
+/// returning first stops the server. This is what `musterd serve` does once it has opened
+/// the real store ([`start_store`]).
 ///
 /// # Errors
 /// When the address can't be bound, the server fails, or a background task fails or stops.
