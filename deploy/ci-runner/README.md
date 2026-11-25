@@ -59,6 +59,21 @@ Add the label **before** a `ci.yml` that requires it reaches any branch: until a
 
 Each runner keeps its target directory (`~/target[-N]`) between jobs, and it grows with every branch and every change to `Cargo.lock`. The pre-job hook deletes it when it is over 40 GiB (`prune_target_above_gb` in [`job-started.sh`](job-started.sh)), before the job's first step, and that job then builds from scratch. A runner runs one job at a time, so nothing is using the directory then. The hook measures it with `du`: 0.1 s for 48 GiB in 26,146 files with the metadata cached, as it usually is after the runner's last job, 1.2 s without, and 3.5 to 6 s while builds were thrashing the disk. It gives up after 30 seconds. It renames the directory, which is instant, and deletes it in the background at idle I/O priority while the job starts: deleting 8.8 GiB took 7.6 s under load. cargo never sees a half-deleted directory, and if the runner's cleanup at the end of a short job stops the delete, the next job's hook deletes the rest. Every prune and every failure to prune is logged (`journalctl -t muster-ci`), and a failure never fails the job.
 
+## No shared compiler cache
+
+A shared sccache, so that a dependency one runner has built is not built again by the other two, was measured on the PC on 2026-11-24 and left out. The test was sccache 0.20.1 (checksummed release), a local disk cache and CI's settings (`CARGO_INCREMENTAL=0`, line-tables-only, 4 build jobs), with cold builds of the workspace's tests (`cargo test --workspace --all-features --no-run`) from two checkouts in different directories:
+
+| Cold build | Time | Cache hits |
+| --- | --- | --- |
+| No sccache | 393 s | |
+| sccache, empty cache (first checkout) | 442 s | 0 |
+| Second checkout, its own cargo home, `SCCACHE_BASEDIRS` | 522 s | 81% (Rust 64%) |
+| Second checkout, the first one's cargo home, `SCCACHE_BASEDIRS` | 352 s | 97% (Rust 94%) |
+
+The PC's disk load varied between the runs (I/O pressure 20 to 70%), so the times are rough. sccache's keys include absolute paths unless `SCCACHE_BASEDIRS` strips them, as its documentation says, so every run above but the first set it. With it, but with a cargo home per runner as now, the crates that miss are the expensive ones: `surrealdb_core` and the crates built on it. With one shared cargo home, the surrealdb family still misses, and the gain is about 10% of a cold build. sccache never caches what dominates `check` anyway: links, proc macros, and clippy's check-only builds, which emit no object code. A runner's kept target directory already spares it the dependencies between jobs, so sccache would help only a runner's first build after a prune or a reset.
+
+It would also add risks. sccache's documentation says that its local disk cache supports one server at a time, and each runner's namespace would run its own. Its source shows what goes wrong: a server reads the cache's index once when it starts, so it doesn't see what the other servers add. When it starts, it deletes their half-written entries, and it evicts entries by its own count alone. Making the cache safe would take one server shared over a Unix socket, which is a new service that all three runners depend on.
+
 ## Switching to GitHub-hosted runners
 
 Set the repository variable `CI_RUNS_ON` to `"ubuntu-24.04"`, with the quotes (Settings > Secrets and variables > Actions > Variables), and every job runs there; delete it to come back. Do this if the PC will be off for a while: until then, jobs wait for a runner for up to 24 hours and then fail. It needs the account's Actions billing to work again.
