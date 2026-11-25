@@ -46,10 +46,12 @@ reject() {
 # and the job goes on: an oversized target directory costs disk, not results.
 #
 # The directory is renamed, which is instant, and deleted in the background at
-# idle I/O priority while the job starts: deleting 8.8 GiB took 7.6 s on the PC
-# under load, so 40 GiB could hold the job up for a minute. If the runner's
-# cleanup at the end of a short job stops the delete, the next job's hook
-# deletes the rest. cargo never sees a half-deleted target directory.
+# the lowest CPU priority while the job starts: deleting 8.8 GiB took 7.6 s on
+# the PC under load, so 40 GiB could hold the job up for a minute. Its idle I/O
+# class does nothing on the PC's NVMe, whose none scheduler ignores I/O
+# priorities (HOST-CI-BUDGET.md, "Disk priority"). If the runner's cleanup at
+# the end of a short job stops the delete, the next job's hook deletes the
+# rest. cargo never sees a half-deleted target directory.
 #
 # du is quick on a target directory whose metadata is cached, as it usually
 # is right after the runner's last job, and takes seconds under heavy disk
