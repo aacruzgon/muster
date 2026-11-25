@@ -50,7 +50,7 @@ pub struct CreateTaskBody {
     pub blocks: Vec<TaskId>,
     /// The parent epic; added under the same rules as `link`.
     #[serde(default)]
-    #[schema(schema_with = schema::task_id, required = false)]
+    #[schema(schema_with = schema::task_id_or_null, required = false)]
     pub parent: Option<TaskId>,
 }
 
@@ -60,14 +60,14 @@ pub struct CreateTaskBody {
 pub struct EditTaskBody {
     /// A new title.
     #[serde(default)]
-    #[schema(schema_with = schema::title, required = false)]
+    #[schema(schema_with = schema::title_or_null, required = false)]
     pub title: Option<Title>,
     /// A new brief.
     #[serde(default)]
     pub body: Option<String>,
     /// A new priority.
     #[serde(default)]
-    #[schema(schema_with = schema::priority, required = false)]
+    #[schema(schema_with = schema::priority_or_null, required = false)]
     pub priority: Option<Priority>,
     /// Labels to add.
     #[serde(default)]
@@ -92,7 +92,7 @@ pub struct EditTaskBody {
 pub struct ClaimBody {
     /// The lease asked for; the server's default when absent.
     #[serde(default)]
-    #[schema(schema_with = schema::lease, required = false)]
+    #[schema(schema_with = schema::lease_or_null, required = false)]
     pub lease: Option<Lease>,
 }
 
@@ -103,14 +103,14 @@ pub struct ClaimBody {
 pub struct NextClaimBody {
     /// One project, or every project.
     #[serde(default)]
-    #[schema(schema_with = schema::project_key, required = false)]
+    #[schema(schema_with = schema::project_key_or_null, required = false)]
     pub project: Option<ProjectKey>,
     /// Only tasks with all of these labels.
     #[serde(default)]
     pub labels: BTreeSet<String>,
     /// The lease asked for; the server's default when absent.
     #[serde(default)]
-    #[schema(schema_with = schema::lease, required = false)]
+    #[schema(schema_with = schema::lease_or_null, required = false)]
     pub lease: Option<Lease>,
 }
 
@@ -123,7 +123,7 @@ pub struct RenewBody {
     pub token: ClaimToken,
     /// The lease asked for; the server's default when absent.
     #[serde(default)]
-    #[schema(schema_with = schema::lease, required = false)]
+    #[schema(schema_with = schema::lease_or_null, required = false)]
     pub lease: Option<Lease>,
 }
 
@@ -176,7 +176,7 @@ fn credential(token: Option<&ClaimToken>, force: bool) -> Result<Credential, Tok
 pub struct CloseBody {
     /// The claim token, while the caller holds the task.
     #[serde(default)]
-    #[schema(schema_with = schema::token, required = false)]
+    #[schema(schema_with = schema::token_or_null, required = false)]
     pub token: Option<ClaimToken>,
     /// Close a task another agent holds, without its token (`--force`): never as
     /// `done`. The holder's claim ends as released.
@@ -206,7 +206,7 @@ impl CloseBody {
 pub struct BlockBody {
     /// The claim token, while the caller holds the task.
     #[serde(default)]
-    #[schema(schema_with = schema::token, required = false)]
+    #[schema(schema_with = schema::token_or_null, required = false)]
     pub token: Option<ClaimToken>,
     /// Block a task another agent holds, without its token (`--force`). The holder's
     /// claim ends as released.
@@ -241,9 +241,9 @@ pub struct ReopenBody {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DeferBody {
-    /// Hide the task from `ready` until then; `null` clears the deferral. Only an
-    /// `open` task can be deferred.
-    #[schema(schema_with = schema::timestamp)]
+    /// Hide the task from `ready` until then; `null`, or no `until`, clears the
+    /// deferral. Only an `open` task can be deferred.
+    #[schema(schema_with = schema::timestamp_or_null)]
     pub until: Option<Timestamp>,
 }
 
@@ -286,7 +286,9 @@ pub struct CreateProjectBody {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct MapRepoBody {
-    /// The repository.
+    /// The repository, read closed: a field its form doesn't declare is refused.
+    #[serde(deserialize_with = "RepoView::deserialize_closed")]
+    #[schema(schema_with = RepoView::closed_schema)]
     pub repo: RepoView,
 }
 
@@ -300,7 +302,7 @@ pub struct SubscribeBody {
     pub address: AgentId,
     /// One project, or every project.
     #[serde(default)]
-    #[schema(schema_with = schema::project_key, required = false)]
+    #[schema(schema_with = schema::project_key_or_null, required = false)]
     pub project: Option<ProjectKey>,
     /// The notices wanted; all four when empty.
     #[serde(default)]
@@ -309,7 +311,7 @@ pub struct SubscribeBody {
     /// When it lapses; never, when absent. A client's time, which only bounds a
     /// convenience, never a lease.
     #[serde(default)]
-    #[schema(schema_with = schema::timestamp, required = false)]
+    #[schema(schema_with = schema::timestamp_or_null, required = false)]
     pub expires_at: Option<Timestamp>,
 }
 

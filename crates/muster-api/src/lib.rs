@@ -18,7 +18,7 @@ pub use response::{
     CheckLevel, CheckResult, ClaimResponse, DoctorCheck, DoctorReport, EventPage, EventsParams,
     ExportLine, Graph, GraphParams, ImportParams, ImportReport, ListParams, ProjectList,
     ReadyParams, RenewResponse, SearchHitView, SearchParams, SearchResults, ServerStatus,
-    ShowParams, StreamItem, TaskDetail, TaskList,
+    ShowParams, StreamItem, TaskDetail, TaskList, UnsubscribeParams,
 };
 pub use view::{
     ActorView, BlockedView, ClaimView, HistoryView, LastClaimView, LinkView, NoteView, ProjectView,

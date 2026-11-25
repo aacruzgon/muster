@@ -32,7 +32,6 @@ pub enum TaskShape {
 
 /// A live claim as anyone may see it: everything but the token.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
 pub struct ClaimView {
     /// The holder.
     #[schema(schema_with = schema::agent_id)]
@@ -50,7 +49,6 @@ pub struct ClaimView {
 
 /// The last claim that ended, without its token.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
 pub struct LastClaimView {
     /// The former holder.
     #[schema(schema_with = schema::agent_id)]
@@ -65,7 +63,6 @@ pub struct LastClaimView {
 
 /// Why and since when a task is blocked.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
 pub struct BlockedView {
     /// The reason.
     pub reason: String,
@@ -79,7 +76,6 @@ pub struct BlockedView {
 
 /// A task as the API shows it: the stored record's flat shape, without tokens.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
 pub struct TaskView {
     /// `muster.task/1`.
     pub schema: TaskShape,
@@ -183,7 +179,6 @@ impl From<&Task> for TaskView {
 
 /// An edge.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
 pub struct LinkView {
     /// What it means.
     #[schema(schema_with = schema::link_kind)]
@@ -208,7 +203,6 @@ impl From<&Link> for LinkView {
 
 /// A note.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
 pub struct NoteView {
     /// The task.
     #[schema(schema_with = schema::task_id)]
@@ -291,7 +285,6 @@ impl ActorView {
 
 /// One change in a task's history. `before` and `after` never carry a token.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
 pub struct HistoryView {
     /// The event's id; a notice carries it too, so repeats can be dropped.
     #[schema(schema_with = schema::event_id)]
@@ -345,10 +338,13 @@ impl TryFrom<&HistoryEntry> for HistoryView {
 }
 
 /// How a repository maps to a project: by its `origin` remote, or by a checkout's
-/// path on one machine. `by` says which; the other fields follow it, and no other field
-/// is allowed.
+/// path on one machine. `by` says which, and the other fields follow it.
+///
+/// As a view it is open, as every response view is: a field it doesn't declare is
+/// ignored (docs/versioning.md). Where a request carries one, in [`crate::MapRepoBody`],
+/// it is read closed, refusing a field its form doesn't declare.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", tag = "by", deny_unknown_fields)]
+#[serde(rename_all = "snake_case", tag = "by")]
 pub enum RepoView {
     /// The `origin` remote URL.
     Remote {
@@ -365,11 +361,30 @@ pub enum RepoView {
     },
 }
 
-impl PartialSchema for RepoView {
-    /// A `oneOf` of the two forms, each closed: utoipa's derive can't say
-    /// `additionalProperties: false` for an internally tagged enum's variants, and the
-    /// type refuses undeclared fields as the other views do.
-    fn schema() -> RefOr<Schema> {
+/// [`RepoView`] as a request reads it: the same forms, each refusing a field it doesn't
+/// declare, a remote with a path's field among them.
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case", tag = "by", deny_unknown_fields)]
+enum ClosedRepo {
+    Remote { url: RepoRemote },
+    Path { machine: Machine, path: String },
+}
+
+impl RepoView {
+    /// Reads a [`RepoView`] closed, for a request body.
+    pub(crate) fn deserialize_closed<'de, D: serde::Deserializer<'de>>(
+        d: D,
+    ) -> Result<Self, D::Error> {
+        Ok(match ClosedRepo::deserialize(d)? {
+            ClosedRepo::Remote { url } => Self::Remote { url },
+            ClosedRepo::Path { machine, path } => Self::Path { machine, path },
+        })
+    }
+
+    /// A `oneOf` of the two forms, each requiring what it declares, and closed when
+    /// `closed`: utoipa's derive can't say `additionalProperties: false` for an internally
+    /// tagged enum's variants.
+    fn forms(closed: bool) -> RefOr<Schema> {
         let form = |by: &str, description: &str| {
             ObjectBuilder::new()
                 .schema_type(Type::Object)
@@ -381,7 +396,7 @@ impl PartialSchema for RepoView {
                         .build(),
                 )
                 .required("by")
-                .additional_properties(Some(AdditionalProperties::FreeForm(false)))
+                .additional_properties(closed.then_some(AdditionalProperties::FreeForm(false)))
                 .description(Some(description))
         };
         let string = |description: &str| {
@@ -419,6 +434,18 @@ impl PartialSchema for RepoView {
             ))
             .into()
     }
+
+    /// The schema of a [`RepoView`] in a request body: each form closed.
+    pub(crate) fn closed_schema() -> RefOr<Schema> {
+        Self::forms(true)
+    }
+}
+
+impl PartialSchema for RepoView {
+    /// A `oneOf` of the two forms, each open, as a view is.
+    fn schema() -> RefOr<Schema> {
+        Self::forms(false)
+    }
 }
 
 impl ToSchema for RepoView {}
@@ -449,7 +476,6 @@ impl RepoView {
 
 /// A project.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
 pub struct ProjectView {
     /// The key and task-id prefix, which are the same.
     #[schema(schema_with = schema::project_key)]
@@ -481,7 +507,6 @@ impl From<&Project> for ProjectView {
 
 /// A subscription.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
 pub struct SubscriptionView {
     /// The `rex-agent` address told.
     #[schema(schema_with = schema::agent_id)]

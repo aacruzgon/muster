@@ -307,8 +307,22 @@ fn arms(name: &str) -> Vec<serde_json::Value> {
         .clone()
 }
 
+/// Whether every arm of a `oneOf` requires exactly what it declares, and is closed.
+fn arm_shape(arm: &serde_json::Value) -> bool {
+    let declared: BTreeSet<_> = arm["properties"].as_object().unwrap().keys().collect();
+    let required: BTreeSet<_> = arm["required"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(declared.len(), required.len(), "{arm}");
+    assert!(declared.iter().all(|d| required.contains(*d)), "{arm}");
+    arm["additionalProperties"] == false
+}
+
 #[test]
-fn a_repo_view_refuses_fields_it_doesnt_declare() {
+fn a_repo_view_is_read_open_in_a_response_and_closed_in_a_request() {
     let valid = [
         serde_json::json!({"by": "remote", "url": "git@github.com:o/r.git"}),
         serde_json::json!({"by": "path", "machine": "mac", "path": "/work/r"}),
@@ -316,28 +330,44 @@ fn a_repo_view_refuses_fields_it_doesnt_declare() {
     for json in valid {
         let view: RepoView = serde_json::from_value(json.clone()).unwrap();
         assert_eq!(serde_json::to_value(&view).unwrap(), json);
+        let body: MapRepoBody = serde_json::from_value(serde_json::json!({"repo": json})).unwrap();
+        assert_eq!(body.repo, view);
+        // A field a newer server adds is ignored by the view...
         let mut extra = json;
         extra["extra"] = serde_json::json!(1);
-        assert!(serde_json::from_value::<RepoView>(extra.clone()).is_err());
+        assert_eq!(
+            serde_json::from_value::<RepoView>(extra.clone()).unwrap(),
+            view
+        );
+        // ...and refused in a request, as every request body refuses one.
+        let e =
+            serde_json::from_value::<MapRepoBody>(serde_json::json!({"repo": extra})).unwrap_err();
+        assert!(e.to_string().contains("unknown field `extra`"), "{e}");
     }
-    // A remote with a path's field, and a path with a remote's, are refused too.
-    let mixed = serde_json::json!({"by": "remote", "url": "u", "path": "/p"});
-    assert!(serde_json::from_value::<RepoView>(mixed).is_err());
-    // The schema says the same: every arm is closed, and requires what it declares.
-    let arms = arms("RepoView");
-    assert_eq!(arms.len(), 2);
-    for arm in arms {
-        assert_eq!(arm["additionalProperties"], false, "{arm}");
-        let declared: BTreeSet<_> = arm["properties"].as_object().unwrap().keys().collect();
-        let required: BTreeSet<_> = arm["required"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v.as_str().unwrap().to_owned())
-            .collect();
-        assert_eq!(declared.len(), required.len(), "{arm}");
-        assert!(declared.iter().all(|d| required.contains(*d)), "{arm}");
+    // A remote with a path's field, and a path with a remote's, are refused in a request.
+    for mixed in [
+        serde_json::json!({"by": "remote", "url": "git@github.com:o/r.git", "path": "/p"}),
+        serde_json::json!({"by": "path", "machine": "mac", "path": "/p", "url": "u"}),
+    ] {
+        let e =
+            serde_json::from_value::<MapRepoBody>(serde_json::json!({"repo": mixed})).unwrap_err();
+        assert!(e.to_string().contains("unknown field"), "{e}");
     }
+    // A request's repo is still checked as the view's is: a bad remote is refused.
+    let bad = serde_json::json!({"repo": {"by": "remote", "url": "no host"}});
+    assert!(serde_json::from_value::<MapRepoBody>(bad).is_err());
+    // The schemas say the same: the view's arms are open, the request's closed, and each
+    // requires what it declares.
+    let open = arms("RepoView");
+    assert_eq!(open.len(), 2);
+    assert!(open.iter().all(|arm| !arm_shape(arm)));
+    let doc = serde_json::to_value(openapi()).unwrap();
+    let closed = doc["components"]["schemas"]["MapRepoBody"]["properties"]["repo"]["oneOf"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(closed.len(), 2);
+    assert!(closed.iter().all(arm_shape));
 }
 
 #[test]
@@ -356,7 +386,7 @@ fn an_actor_view_is_an_agent_or_the_system_and_nothing_else() {
         let back: ActorView = serde_json::from_value(serde_json::to_value(&view).unwrap()).unwrap();
         assert_eq!(back, view);
     }
-    // Neither, both, and an extra field are all refused: the type can't hold them.
+    // Neither, both, and an extra field are all refused: an actor's one field is its form.
     for bad in [
         serde_json::json!({}),
         serde_json::json!({"agent": "mac:w1", "system": "reaper"}),
@@ -472,4 +502,573 @@ fn the_hand_written_schemas_name_exactly_the_fields_serde_writes() {
             "{system}"
         );
     }
+}
+
+// ---- What `/v1` promises as it grows (docs/versioning.md) ------------------------------
+
+use serde_json::{Value, json};
+
+fn t0() -> jiff::Timestamp {
+    "2026-11-24T00:00:00Z".parse().unwrap()
+}
+
+/// Reads `json` as `T` and writes it back, as a client that passes an answer on does.
+fn reread<T: serde::de::DeserializeOwned + serde::Serialize>(json: Value) -> Result<Value, String> {
+    serde_json::from_value::<T>(json)
+        .map(|t| serde_json::to_value(t).unwrap())
+        .map_err(|e| e.to_string())
+}
+
+/// How a client reads one kind of answer.
+type Reader = fn(Value) -> Result<Value, String>;
+
+/// One of each answer `/v1` gives, every optional field filled, as `musterd` writes it;
+/// and how a client reads it.
+#[expect(clippy::too_many_lines, reason = "one of each answer, written out")]
+fn every_response() -> Vec<(&'static str, Value, Reader)> {
+    let held = TaskView::from(&held_task());
+    let mut closed = held.clone();
+    closed.status = muster_core::Status::Closed;
+    closed.claim = None;
+    closed.outcome = Some(muster_core::Outcome::Done);
+    closed.report = Some("fixed".into());
+    closed.defer_until = Some(t0());
+    let mut blocked = held.clone();
+    blocked.status = muster_core::Status::Blocked;
+    blocked.claim = None;
+    blocked.blocked = Some(BlockedView {
+        reason: "waits on the PC".into(),
+        on: muster_core::BlockedOn::External,
+        since: t0(),
+    });
+    let link = LinkView {
+        kind: muster_core::LinkKind::Blocks,
+        from: "uwb-17".parse().unwrap(),
+        to: "uwb-18".parse().unwrap(),
+    };
+    let note = NoteView {
+        task: "uwb-17".parse().unwrap(),
+        author: "mac:w1".parse().unwrap(),
+        kind: muster_core::NoteKind::Finding,
+        body: "it drops frames".into(),
+        created_at: t0(),
+    };
+    let by_agent = HistoryView {
+        id: "ev1".parse().unwrap(),
+        task: Some("uwb-17".parse().unwrap()),
+        actor: ActorView::Agent("mac:w1".parse().unwrap()),
+        verb: muster_core::EventVerb::Edited,
+        before: Some(json!({"title": "old"})),
+        after: Some(json!({"title": "new"})),
+        at: t0(),
+    };
+    let by_reaper = HistoryView {
+        actor: ActorView::System(muster_core::SystemActor::Reaper),
+        verb: muster_core::EventVerb::Expired,
+        ..by_agent.clone()
+    };
+    let project = ProjectView {
+        key: "uwb".parse().unwrap(),
+        name: "UWB".parse().unwrap(),
+        repos: vec![
+            RepoView::Remote {
+                url: "git@github.com:o/r.git".parse().unwrap(),
+            },
+            RepoView::Path {
+                machine: "mac".parse().unwrap(),
+                path: "/work/r".into(),
+            },
+        ],
+        next_number: muster_core::TaskNumber::FIRST,
+        created_at: t0(),
+    };
+    let subscription = SubscriptionView {
+        address: "mac:alancruz-ad".parse().unwrap(),
+        project: Some("uwb".parse().unwrap()),
+        notices: muster_core::NoticeKind::DEFAULT.into(),
+        expires_at: Some(t0()),
+    };
+    let doctor = DoctorReport {
+        checks: vec![CheckResult {
+            check: DoctorCheck::Database,
+            level: CheckLevel::Ok,
+            detail: "4.0.1".into(),
+        }],
+    };
+    vec![
+        ("TaskView", v(&held), reread::<TaskView>),
+        ("TaskView", v(&closed), reread::<TaskView>),
+        ("TaskView", v(&blocked), reread::<TaskView>),
+        (
+            "TaskList",
+            v(&TaskList {
+                tasks: vec![held.clone(), closed.clone()],
+            }),
+            reread::<TaskList>,
+        ),
+        (
+            "SearchResults",
+            v(&SearchResults {
+                hits: vec![SearchHitView {
+                    task: held.clone(),
+                    matched: [
+                        muster_core::SearchField::Title,
+                        muster_core::SearchField::Notes,
+                    ]
+                    .into(),
+                }],
+            }),
+            reread::<SearchResults>,
+        ),
+        (
+            "TaskDetail",
+            v(&TaskDetail {
+                task: held.clone(),
+                links: vec![link.clone()],
+                notes: Some(vec![note.clone()]),
+                events: Some(vec![by_agent.clone(), by_reaper.clone()]),
+            }),
+            reread::<TaskDetail>,
+        ),
+        (
+            "Graph",
+            v(&Graph {
+                root: "uwb-17".parse().unwrap(),
+                links: vec![link.clone()],
+            }),
+            reread::<Graph>,
+        ),
+        (
+            "EventPage",
+            v(&EventPage {
+                events: vec![by_agent.clone()],
+                next: Some("c1".into()),
+            }),
+            reread::<EventPage>,
+        ),
+        (
+            "StreamItem",
+            v(&StreamItem {
+                cursor: "c1".into(),
+                entry: by_reaper,
+            }),
+            reread::<StreamItem>,
+        ),
+        (
+            "ClaimResponse",
+            v(&ClaimResponse {
+                task: "uwb-17".parse().unwrap(),
+                token: ClaimToken::from_hex(TOKEN).unwrap(),
+                epoch: ClaimEpoch::NEVER.next().unwrap(),
+                lease_until: t0(),
+                mode: muster_core::ClaimMode::Fresh,
+                repeat: muster_core::Repeat::New,
+            }),
+            reread::<ClaimResponse>,
+        ),
+        (
+            "RenewResponse",
+            v(&RenewResponse {
+                lease_until: t0(),
+                mode: muster_core::RenewMode::Extended,
+            }),
+            reread::<RenewResponse>,
+        ),
+        ("LinkView", v(&link), reread::<LinkView>),
+        ("NoteView", v(&note), reread::<NoteView>),
+        ("ProjectView", v(&project), reread::<ProjectView>),
+        (
+            "ProjectList",
+            v(&ProjectList {
+                projects: vec![project.clone()],
+            }),
+            reread::<ProjectList>,
+        ),
+        (
+            "SubscriptionView",
+            v(&subscription),
+            reread::<SubscriptionView>,
+        ),
+        (
+            "ImportReport",
+            v(&ImportReport {
+                tasks: 2,
+                links: 1,
+                notes: 1,
+            }),
+            reread::<ImportReport>,
+        ),
+        (
+            "ExportLine",
+            v(&ExportLine::Project(project)),
+            reread::<ExportLine>,
+        ),
+        (
+            "ExportLine",
+            v(&ExportLine::Task(Box::new(closed))),
+            reread::<ExportLine>,
+        ),
+        (
+            "ExportLine",
+            v(&ExportLine::Link(link)),
+            reread::<ExportLine>,
+        ),
+        (
+            "ExportLine",
+            v(&ExportLine::Note(note)),
+            reread::<ExportLine>,
+        ),
+        (
+            "ServerStatus",
+            v(&ServerStatus {
+                api_version: API_VERSION,
+                schema_version: 1,
+                server_version: "0.1.0".into(),
+                surrealdb_version: "4.0.1".into(),
+                min_cli_version: "0.1.0".into(),
+                now: t0(),
+            }),
+            reread::<ServerStatus>,
+        ),
+        ("DoctorReport", v(&doctor), reread::<DoctorReport>),
+        (
+            "Problem",
+            v(&Problem::new(muster_core::ExitCode::AlreadyClaimed, "held")
+                .unwrap()
+                .with_task("uwb-17".parse().unwrap())),
+            reread::<Problem>,
+        ),
+    ]
+}
+
+/// `value` as JSON.
+fn v<T: serde::Serialize>(value: &T) -> Value {
+    serde_json::to_value(value).unwrap()
+}
+
+/// `json` with a field nobody declares added to every object in it, but an actor (whose
+/// one field is its form) and an event's `before` and `after` (which hold whatever
+/// changed, and keep it). How many were added.
+fn add_unknown_fields(json: &mut Value, at: &str) -> usize {
+    let mut added = 0;
+    match json {
+        Value::Object(map) => {
+            for (key, inner) in map.iter_mut() {
+                if !matches!(key.as_str(), "before" | "after" | "actor") {
+                    added += add_unknown_fields(inner, key);
+                }
+            }
+            if at != "actor" {
+                map.insert("added_later".into(), json!({"by": "a newer musterd"}));
+                added += 1;
+            }
+        }
+        Value::Array(items) => {
+            for inner in items {
+                added += add_unknown_fields(inner, at);
+            }
+        }
+        _ => {}
+    }
+    added
+}
+
+#[test]
+fn an_old_client_reads_an_answer_with_fields_it_doesnt_know() {
+    let mut seen = BTreeSet::new();
+    for (name, json, read) in every_response() {
+        seen.insert(name);
+        assert_eq!(read(json.clone()).as_ref(), Ok(&json), "{name}: round trip");
+        let mut newer = json.clone();
+        let added = add_unknown_fields(&mut newer, "");
+        assert!(added > 0, "{name}");
+        // Read, the new fields are dropped and everything else is as it was.
+        assert_eq!(
+            read(newer).as_ref(),
+            Ok(&json),
+            "{name} with {added} new fields"
+        );
+    }
+    // Every answer an operation gives is in the table.
+    for op in OPERATIONS {
+        if let Some(response) = op.response {
+            assert!(
+                seen.contains(response),
+                "{}: no {response} in the table",
+                op.id
+            );
+        }
+    }
+}
+
+/// A request body with every required field, for each body an operation takes.
+fn every_request_body() -> Vec<(&'static str, Value, Reader)> {
+    let token = TOKEN;
+    vec![
+        (
+            "CreateTaskBody",
+            json!({"project": "uwb", "title": "Fix it"}),
+            reread::<CreateTaskBody>,
+        ),
+        ("EditTaskBody", json!({}), reread::<EditTaskBody>),
+        ("ClaimBody", json!({}), reread::<ClaimBody>),
+        ("NextClaimBody", json!({}), reread::<NextClaimBody>),
+        ("RenewBody", json!({"token": token}), reread::<RenewBody>),
+        (
+            "ReleaseBody",
+            json!({"token": token}),
+            reread::<ReleaseBody>,
+        ),
+        ("CloseBody", json!({"outcome": "done"}), reread::<CloseBody>),
+        (
+            "BlockBody",
+            json!({"on": "person", "reason": "hung"}),
+            reread::<BlockBody>,
+        ),
+        (
+            "ReopenBody",
+            json!({"why": "not done"}),
+            reread::<ReopenBody>,
+        ),
+        ("DeferBody", json!({}), reread::<DeferBody>),
+        (
+            "LinkBody",
+            json!({"kind": "blocks", "to": "uwb-2"}),
+            reread::<LinkBody>,
+        ),
+        (
+            "NoteBody",
+            json!({"kind": "finding", "body": "x"}),
+            reread::<NoteBody>,
+        ),
+        (
+            "CreateProjectBody",
+            json!({"key": "uwb", "name": "UWB"}),
+            reread::<CreateProjectBody>,
+        ),
+        (
+            "MapRepoBody",
+            json!({"repo": {"by": "path", "machine": "mac", "path": "/r"}}),
+            reread::<MapRepoBody>,
+        ),
+        (
+            "SubscribeBody",
+            json!({"address": "mac:alancruz-ad"}),
+            reread::<SubscribeBody>,
+        ),
+    ]
+}
+
+#[test]
+fn every_request_body_still_refuses_a_field_it_doesnt_declare() {
+    let mut seen = BTreeSet::new();
+    for (name, json, read) in every_request_body() {
+        seen.insert(name);
+        read(json.clone()).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let mut extra = json;
+        extra["undeclared"] = json!(1);
+        let e = read(extra).unwrap_err();
+        assert!(e.contains("unknown field `undeclared`"), "{name}: {e}");
+    }
+    // Every body an operation takes is in the table, but an import's lines, which are
+    // the export's views.
+    for op in OPERATIONS {
+        if let Some(body) = op.body.filter(|b| *b != "ExportLine") {
+            assert!(seen.contains(body), "{}: no {body} in the table", op.id);
+        }
+    }
+}
+
+/// Every schema `name` reaches through `$ref`, `name` included.
+fn reached(doc: &Value, name: &str) -> BTreeSet<String> {
+    fn refs(v: &Value, into: &mut Vec<String>) {
+        match v {
+            Value::Object(map) => {
+                for (k, inner) in map {
+                    match (k.as_str(), inner.as_str()) {
+                        ("$ref", Some(r)) => {
+                            into.push(r.trim_start_matches("#/components/schemas/").to_owned());
+                        }
+                        _ => refs(inner, into),
+                    }
+                }
+            }
+            Value::Array(items) => items.iter().for_each(|i| refs(i, into)),
+            _ => {}
+        }
+    }
+    let mut seen = BTreeSet::new();
+    let mut todo = vec![name.to_owned()];
+    while let Some(next) = todo.pop() {
+        if seen.insert(next.clone()) {
+            refs(&doc["components"]["schemas"][&next], &mut todo);
+        }
+    }
+    seen
+}
+
+/// Every place in `schema` that says `additionalProperties: false`, as a path.
+fn closed_places(schema: &Value, at: &str, into: &mut Vec<String>) {
+    match schema {
+        Value::Object(map) => {
+            if map.get("additionalProperties") == Some(&Value::Bool(false)) {
+                into.push(at.to_owned());
+            }
+            for (k, inner) in map {
+                closed_places(inner, &format!("{at}/{k}"), into);
+            }
+        }
+        Value::Array(items) => {
+            for (i, inner) in items.iter().enumerate() {
+                closed_places(inner, &format!("{at}/{i}"), into);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn the_document_leaves_answers_open_and_closes_request_bodies() {
+    let doc = serde_json::to_value(openapi()).unwrap();
+    let schemas = &doc["components"]["schemas"];
+    for op in OPERATIONS {
+        for name in op.response.iter().flat_map(|r| reached(&doc, r)) {
+            let mut closed = Vec::new();
+            closed_places(&schemas[&name], &name, &mut closed);
+            // An actor's forms are closed: its one field says which it is.
+            closed.retain(|at| !at.starts_with("ActorView/oneOf/"));
+            assert!(closed.is_empty(), "{}: {closed:?} closed", op.id);
+        }
+        if let Some(body) = op.body.filter(|b| *b != "ExportLine") {
+            assert_eq!(
+                schemas[body]["additionalProperties"], false,
+                "{}: {body} is open",
+                op.id
+            );
+        }
+    }
+}
+
+#[test]
+fn an_optional_request_field_may_be_null_or_absent() {
+    let doc = serde_json::to_value(openapi()).unwrap();
+    let s = &doc["components"]["schemas"];
+    let fields = [
+        ("ClaimBody", "lease"),
+        ("NextClaimBody", "project"),
+        ("NextClaimBody", "lease"),
+        ("RenewBody", "lease"),
+        ("CloseBody", "token"),
+        ("BlockBody", "token"),
+        ("DeferBody", "until"),
+        ("CreateTaskBody", "parent"),
+        ("EditTaskBody", "title"),
+        ("EditTaskBody", "priority"),
+        ("SubscribeBody", "project"),
+        ("SubscribeBody", "expires_at"),
+        // Those utoipa's derive describes itself.
+        ("EditTaskBody", "body"),
+        ("EditTaskBody", "acceptance"),
+        ("EditTaskBody", "files"),
+        ("ReleaseBody", "note"),
+        ("CloseBody", "report"),
+    ];
+    let bodies = every_request_body();
+    for (body, field) in fields {
+        let schema = &s[body]["properties"][field];
+        let types = schema["type"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{body}.{field}: {schema}"));
+        assert!(types.contains(&json!("null")), "{body}.{field}: {schema}");
+        assert!(
+            !s[body]["required"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|r| r == field),
+            "{body}.{field} is required"
+        );
+        // serde reads `null` as it reads the field's absence.
+        let (_, base, read) = bodies.iter().find(|(n, ..)| *n == body).unwrap();
+        let mut with_null = base.clone();
+        with_null[field] = Value::Null;
+        assert_eq!(read(with_null), read(base.clone()), "{body}.{field}");
+    }
+    // `null` clears a deferral, as no `until` does.
+    let clear: DeferBody = serde_json::from_value(json!({"until": null})).unwrap();
+    assert_eq!(clear.until, None);
+}
+
+/// The schema of `name` among `P`'s query parameters, and whether it is required.
+fn param<P: utoipa::IntoParams>(name: &str) -> (Value, bool) {
+    let all = P::into_params(|| None);
+    let p = all
+        .iter()
+        .find(|p| p.name == name)
+        .unwrap_or_else(|| panic!("no parameter {name}"));
+    let json = serde_json::to_value(p).unwrap();
+    assert!(
+        json["description"].as_str().is_some_and(|d| !d.is_empty()),
+        "{name} has no description: {json}"
+    );
+    assert_eq!(json["in"], "query", "{name}");
+    (json["schema"].clone(), json["required"] == true)
+}
+
+#[test]
+fn query_parameters_keep_the_core_types_constraints() {
+    let key = schema::project_key().pattern;
+    let agent = schema::agent_id().pattern;
+    for (schema, _) in [
+        param::<ReadyParams>("project"),
+        param::<ListParams>("project"),
+        param::<SearchParams>("project"),
+        param::<UnsubscribeParams>("project"),
+    ] {
+        assert_eq!(schema["type"], "string", "{schema}");
+        assert_eq!(schema["pattern"].as_str(), key.as_deref(), "{schema}");
+    }
+    let (claimed_by, required) = param::<ListParams>("claimed_by");
+    assert_eq!(claimed_by["pattern"].as_str(), agent.as_deref());
+    assert!(!required);
+    let (status, required) = param::<ListParams>("status");
+    assert_eq!(status["type"], "array", "{status}");
+    assert_eq!(
+        status["items"]["enum"],
+        json!(["open", "in_progress", "blocked", "closed"])
+    );
+    assert!(!required);
+    let (from, required) = param::<ImportParams>("from");
+    assert_eq!(from["enum"], json!(["muster", "beads"]), "{from}");
+    assert!(!required);
+    let (q, required) = param::<SearchParams>("q");
+    assert_eq!(
+        (q["type"].clone(), q["minLength"].clone()),
+        (json!("string"), json!(1))
+    );
+    assert!(required);
+    // A parameter given a core type's schema is not nullable: a query has no `null`.
+    assert!(param::<ReadyParams>("project").0["type"].is_string());
+}
+
+#[test]
+fn each_operation_that_reads_a_query_names_its_parameters() {
+    for (id, _) in operation::QUERIES {
+        let op = OPERATIONS.iter().find(|op| op.id == *id);
+        assert!(op.is_some(), "no operation {id}");
+    }
+    let names = |id: &str| -> Vec<String> {
+        let op = OPERATIONS.iter().find(|op| op.id == id).unwrap();
+        op.query_parameters()
+            .iter()
+            .map(|p| p.name.clone())
+            .collect()
+    };
+    assert_eq!(
+        names("listTasks"),
+        ["project", "status", "label", "claimed_by"]
+    );
+    assert_eq!(names("unsubscribe"), ["project"]);
+    assert_eq!(names("importTasks"), ["from"]);
+    assert_eq!(names("createTask"), Vec::<String>::new());
 }
