@@ -609,3 +609,121 @@ async fn an_rpc_target_never_matches_plain_http() {
     assert_eq!(ask(&mut client, &request).await, b"ok");
     assert!(proxy.cut_is_armed());
 }
+
+// ---- SurrealDB 4.0.1's own framing: pings, fragments, text --------------------------------
+
+/// `{"id": id, "result": h'00…'}` with `n` bytes of result, in CBOR: the keys in the order
+/// SurrealDB 4.0.1 writes them (a `BTreeMap`, so `id` before `result`).
+fn rpc_answer_id_first(id: u8, n: u8) -> Vec<u8> {
+    let mut m = vec![0xa2, 0x62, b'i', b'd', 0x18, id, 0x66];
+    m.extend_from_slice(b"result");
+    m.extend_from_slice(&[0x58, n]);
+    m.extend(std::iter::repeat_n(0_u8, usize::from(n)));
+    m
+}
+
+/// A server that accepts a WebSocket upgrade, waits for the client's first frame bytes, then
+/// writes `script` in pieces of `piece` bytes, each its own write, so the proxy reads it split
+/// anywhere.
+async fn scripted_server(script: Vec<u8>, piece: usize) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let Ok((mut stream, _)) = listener.accept().await else {
+            return;
+        };
+        stream.set_nodelay(true).unwrap();
+        let mut head = Vec::new();
+        let mut byte = [0_u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            if stream.read_exact(&mut byte).await.is_err() {
+                return;
+            }
+            head.push(byte[0]);
+        }
+        let up = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
+        if stream.write_all(up).await.is_err() || stream.read_exact(&mut byte).await.is_err() {
+            return;
+        }
+        for chunk in script.chunks(piece) {
+            if stream.write_all(chunk).await.is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        // Hold the connection open; the proxy's cut ends it.
+        let mut sink = Vec::new();
+        stream.read_to_end(&mut sink).await.ok();
+    });
+    addr
+}
+
+/// The server sends its own empty pings, between frames and between the fragments of one
+/// message, and fragments a message over 64 KiB (SurrealDB 4.0.1's `server/src/rpc/socket.rs`).
+/// The answer to the commit is cut at its first fragment, wherever the reads split it; what
+/// came before it, a ping and another RPC's answer, is forwarded whole, and nothing after.
+#[tokio::test]
+async fn an_answer_in_fragments_is_cut_at_its_first_and_pings_around_it_are_no_answer() {
+    let answer = rpc_answer_id_first(7, 40);
+    let (first, rest) = answer.split_at(10);
+    let ping = [0x89_u8, 0x00];
+    let mut before = ping.to_vec();
+    before.extend(ws_frame(&rpc_answer(8), false));
+    let mut lost = vec![0x02, u8::try_from(first.len()).unwrap()]; // binary, not final
+    lost.extend_from_slice(first);
+    lost.extend(ping); // a ping between the fragments
+    lost.extend([0x80, u8::try_from(rest.len()).unwrap()]); // continuation, final
+    lost.extend_from_slice(rest);
+    let mut script = before.clone();
+    script.extend(&lost);
+
+    for piece in [1, 2, 3, 5, 8, script.len()] {
+        let proxy = FaultProxy::start(scripted_server(script.clone(), piece).await)
+            .await
+            .unwrap();
+        let mut client = TcpStream::connect(proxy.addr()).await.unwrap();
+        client.write_all(UPGRADE).await.unwrap();
+        read_head(&mut client).await;
+        proxy.lose_answer(Request::surreal_rpc("commit"));
+        // The commit in two fragments, its id and method in the first, masked as a client's.
+        let request = rpc_request(7, "commit");
+        let mut sent = ws_frame(&request, true);
+        sent[0] = 0x02; // binary, not final
+        sent.extend([0x80, 0x80 | 1, 1, 2, 3, 4, 0x80 ^ 1]); // a final continuation of one byte
+        client.write_all(&sent).await.unwrap();
+        let got = until_closed(&mut client, SECOND).await.expect("cut");
+        assert_eq!(
+            got, before,
+            "pieces of {piece}: the ping and the other answer only"
+        );
+        assert_eq!(proxy.cuts(), 1, "pieces of {piece}");
+        let kept = proxy.lost_answers();
+        assert_eq!(kept.len(), 1);
+        assert!(
+            lost.starts_with(&kept[0]) && kept[0].len() >= 2 + first.len(),
+            "pieces of {piece}: the first fragment, at least, was lost: {:?}",
+            kept[0]
+        );
+    }
+}
+
+/// An RPC sent as JSON in a text frame, as an SDK that changed its format might: no cut is
+/// claimed, so a test that checks its cut fired fails, rather than passing on a cut that
+/// landed somewhere else.
+#[tokio::test]
+async fn an_rpc_in_a_text_frame_claims_no_cut() {
+    let upstream = rpc_server().await;
+    let proxy = FaultProxy::start(upstream).await.unwrap();
+    let mut client = TcpStream::connect(proxy.addr()).await.unwrap();
+    client.write_all(UPGRADE).await.unwrap();
+    read_head(&mut client).await;
+    proxy.lose_answer(Request::surreal_rpc("commit"));
+    let json = br#"{"id":7,"method":"commit"}"#;
+    let mut frame = ws_frame(json, true);
+    frame[0] = 0x81; // text
+    client.write_all(&frame).await.unwrap();
+    // The server reads it as a request (its id byte is garbage, which doesn't matter here).
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(proxy.cut_is_armed(), "nothing matched");
+    assert_eq!(proxy.cuts(), 0);
+}
