@@ -1,9 +1,10 @@
 //! See `main.rs`.
 
+use muster_testkit::net::RefusingPort;
 use serde_json::Value;
 
 use super::golden;
-use super::rig::{MACHINE_TOKEN, RefusingPort, Rig, Run, Stub};
+use super::rig::{MACHINE_TOKEN, Rig, Run, Stub};
 use super::validate::validate;
 
 /// The golden of `muster schema`, which is not a server's answer and has no schema of its
