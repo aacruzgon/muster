@@ -413,11 +413,17 @@ fn random_claim_sequences_answer_as_memstore_does() {
         for case in 0..CASES {
             let sequence = strategy.new_tree(&mut runner).unwrap().current();
             let key: ProjectKey = format!("p{case}").parse().unwrap();
-            // S6 owns `create_project`; until it lands, root makes SurrealDB's project.
-            server
-                .sql(&format!("CREATE project:{key} SET name = '{key}';"))
-                .await
-                .unwrap();
+            let _ = fresh(
+                surreal
+                    .create_project(
+                        &ctx("mac:orch", t0()),
+                        key.clone(),
+                        ProjectName::new(key.as_str()).unwrap(),
+                        &response,
+                    )
+                    .await
+                    .unwrap(),
+            );
             let mem = MemStore::with_seed(MemClock::new(t0()), u64::from(case));
             let _ = fresh(
                 mem.create_project(
