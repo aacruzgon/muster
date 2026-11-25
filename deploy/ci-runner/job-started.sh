@@ -45,6 +45,12 @@ reject() {
 # first step, so nothing is using the directory now. Every failure is logged
 # and the job goes on: an oversized target directory costs disk, not results.
 #
+# The directory is renamed, which is instant, and deleted in the background at
+# idle I/O priority while the job starts: deleting 8.8 GiB took 7.6 s on the PC
+# under load, so 40 GiB could hold the job up for a minute. If the runner's
+# cleanup at the end of a short job stops the delete, the next job's hook
+# deletes the rest. cargo never sees a half-deleted target directory.
+#
 # du is quick on a target directory whose metadata is cached, as it usually
 # is right after the runner's last job, and takes seconds under heavy disk
 # load. Measured on the PC on 2026-11-24: 0.1 s for 48 GiB in 26,146 files
@@ -52,7 +58,7 @@ reject() {
 # 21,650 files while three builds were thrashing the disk. The timeout keeps a
 # hook on a stalled disk from holding the job up for long.
 prune_target() {
-  local dir="${CARGO_TARGET_DIR:-}" size_kib started
+  local dir="${CARGO_TARGET_DIR:-}" size_kib
   [[ -n "$dir" && -d "$dir" ]] || return 0
   # CARGO_TARGET_DIR comes from the runner's environment; a mistake there must
   # not delete anything but a cargo target directory in the runner's home.
@@ -61,23 +67,28 @@ prune_target() {
     logger -t muster-ci "PRUNE SKIPPED ($dir is not a runner's target directory) $summary" || true
     return 0
   fi
-  # A delete that stopped half way, in an earlier job.
-  if [[ -e "$dir.pruning" ]]; then rm -rf -- "$dir.pruning" || true; fi
-  started=$SECONDS
+  # Deletes in the background, detached from the hook's output, which the
+  # runner reads until it closes.
+  delete_quietly() {
+    nice -n 19 ionice -t -c 3 rm -rf -- "$@" </dev/null >/dev/null 2>&1 &
+    disown
+  }
+  # Deletes that an earlier job's cleanup stopped half way.
+  local leftovers=("$dir".pruning.*)
+  if [[ -e "${leftovers[0]}" ]]; then delete_quietly "${leftovers[@]}"; fi
   if ! size_kib="$(timeout 30 du -s -k -x -- "$dir" | cut -f1)" || [[ ! "$size_kib" =~ ^[0-9]+$ ]]; then
     logger -t muster-ci "PRUNE SKIPPED (du of $dir failed or took over 30 s) $summary" || true
     return 0
   fi
   (( size_kib > prune_target_above_gb * 1024 * 1024 )) || return 0
-  # Renamed first, so that a delete that fails half way leaves no half-deleted
-  # target directory for cargo, only $dir.pruning for the next job to delete.
-  if ! mv -- "$dir" "$dir.pruning"; then
+  local doomed="$dir.pruning.$$"
+  if ! mv -T -- "$dir" "$doomed"; then
     logger -t muster-ci "PRUNE FAILED (could not rename $dir) $summary" || true
     return 0
   fi
-  rm -rf -- "$dir.pruning" || true
-  echo "CI runner: deleted its target directory ($(( size_kib / 1024 / 1024 )) GiB, over ${prune_target_above_gb} GiB); this job builds from scratch."
-  logger -t muster-ci "PRUNED $dir ($(( size_kib / 1024 / 1024 )) GiB, over $prune_target_above_gb GiB, in $(( SECONDS - started )) s) $summary" || true
+  delete_quietly "$doomed"
+  echo "CI runner: deleting its target directory ($(( size_kib / 1024 / 1024 )) GiB, over ${prune_target_above_gb} GiB); this job builds from scratch."
+  logger -t muster-ci "PRUNED $dir ($(( size_kib / 1024 / 1024 )) GiB, over $prune_target_above_gb GiB), deleting it as $doomed $summary" || true
 }
 
 [[ "${GITHUB_REPOSITORY:-}" == "$repo" ]] || reject "wrong repository"
