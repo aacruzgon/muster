@@ -143,6 +143,16 @@ If growth ever calls for it:
 
 - **Long-closed tasks:** keep them out of the search index (still shown by id), or archive them like events. It would be a deliberate change to "tasks are never deleted", decided then.
 
+Seven ideas from Jira and Linear, approved by the user on 2026-11-24 as open items, each a contract change to decide in this phase:
+
+- **Triage:** a task an agent creates starts as `proposed` until the orchestrator accepts it. Creating a task also gives duplicate hints: similar open or closed tasks, found by search.
+- **Routing:** a task's `requires:` tags (a machine or a capability), which `claim --next` honours (today `muster claim` with no id). `ready` also holds back a task whose file hints overlap those of a task in progress.
+- **`muster ask` and `muster answer`:** a worker asks a question on its task and the orchestrator answers it. The question shows as waiting.
+- **Owner and holder:** who asked for a task (the owner) is kept apart from who holds its lease (the holder), so notices go to the owner.
+- **Close gates:** closing a task can create its audit task automatically and require evidence. Decided: `musterd` never calls GitHub; the orchestrator records the evidence after a merge (`merge-when-valid.sh` runs `muster close <id> --evidence pr=<n>,merge=<sha>`), and Muster checks only the evidence's shape.
+- **A "no progress" notice,** separate from lease expiry: for a worker that renews its lease but records nothing for a set time.
+- **Budgets:** a time budget and a token budget per task, and the actual cost recorded at close.
+
 ## Roles
 
 `rex-agent models` prints the current guide. Muster's defaults: `deep` = Opus 5.5 at high effort; `build` = Sonnet 5.5 at high effort; `quick` = Haiku 5.5 at xhigh effort.

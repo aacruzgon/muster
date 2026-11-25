@@ -38,3 +38,11 @@ The largest risk is the storage engine itself. SurrealKV became the only on-disk
   The capability flags ([Security](security.md)) were already checked against the 4.0.1 source.
 - [ ] 8\. **Deferred from v1 (Gate A).** Epics that close themselves when their last subtask closes (`--auto-close`), and a per-project limit on tasks in progress. Both are Phase 4 open items ([Roadmap](roadmap.md#phase-4-scale-and-convenience)).
 - [ ] 9\. **Long-closed tasks.** If growth ever calls for it ([N4](requirements.md#non-functional) counts every task ever created), keep them out of the search index (still shown by id), or archive them like events? It would be a deliberate change to "tasks are never deleted", decided then. A Phase 4 open item ([Roadmap](roadmap.md#phase-4-scale-and-convenience)).
+- [ ] 10\. **Seven ideas from Jira and Linear** (approved by the user on 2026-11-24 as open items). Each is a contract change to decide in Phase 4 ([Roadmap](roadmap.md#phase-4-scale-and-convenience)):
+  - [ ] **Triage:** a task an agent creates starts as `proposed` until the orchestrator accepts it. Creating a task also gives duplicate hints: similar open or closed tasks, found by search.
+  - [ ] **Routing:** a task's `requires:` tags (a machine or a capability), which `claim --next` honours (today `muster claim` with no id). `ready` also holds back a task whose file hints overlap those of a task in progress.
+  - [ ] **`muster ask` and `muster answer`:** a worker asks a question on its task and the orchestrator answers it. The question shows as waiting.
+  - [ ] **Owner and holder:** who asked for a task (the owner) is kept apart from who holds its lease (the holder), so notices go to the owner.
+  - [ ] **Close gates:** closing a task can create its audit task automatically and require evidence. Decided: `musterd` never calls GitHub; the orchestrator records the evidence after a merge (`merge-when-valid.sh` runs `muster close <id> --evidence pr=<n>,merge=<sha>`), and Muster checks only the evidence's shape.
+  - [ ] **A "no progress" notice,** separate from lease expiry: for a worker that renews its lease but records nothing for a set time.
+  - [ ] **Budgets:** a time budget and a token budget per task, and the actual cost recorded at close.
