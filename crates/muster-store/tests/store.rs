@@ -1,28 +1,24 @@
 //! `SurrealStore` through its public API, on an embedded `mem://` database: every `Store`
 //! method reaches its task's module and, until that task lands, refuses with its typed
 //! "not implemented" error, writing nothing. The reads (S2), the creates, edits and links
-//! (S3) and the claims (S4) have landed; `tests/read.rs`, `tests/write.rs`,
-//! `tests/racing_links.rs`, `tests/claim.rs` and `tests/claim_matches_mem.rs` test them.
+//! (S3), the claims (S4), and search, the change feed, projects, subscriptions and agents
+//! (S6) have landed; `tests/read.rs`, `tests/write.rs`, `tests/racing_links.rs`,
+//! `tests/claim.rs`, `tests/claim_matches_mem.rs`, `tests/search.rs`, `tests/feed.rs`,
+//! `tests/feed_load.rs`, `tests/meta.rs` and `tests/meta_matches_mem.rs` test them.
 
 #[path = "support/runtime.rs"]
 mod runtime;
 
-use core::num::NonZeroU32;
-use std::collections::BTreeSet;
-
 use jiff::Timestamp;
 use muster_core::{
-    AgentId, AgentKind, BlockedOn, ClockCheck, Credential, ExitCode, IdempotencyKey, NoteKind,
-    NoticeKind, Outcome, ProjectKey, ProjectName, RepoMatch, SearchText, Subscription, TaskId,
-    Versionstamp,
+    BlockedOn, ClockCheck, Credential, ExitCode, IdempotencyKey, NoteKind, Outcome, TaskId,
 };
-use muster_store::PendingTask::{S5, S6};
+use muster_store::PendingTask::S5;
 use muster_store::migrate::{self, MigrationReport};
 use muster_store::schema::{self, MIGRATIONS};
 use muster_store::{
-    AgentReport, BlockRequest, CloseRequest, ConnectOptions, Connection, Credentials,
-    NotImplemented, RequestHash, SchemaVersion, Store, StoreError, StoredResponse, SurrealStore,
-    WriteContext,
+    BlockRequest, CloseRequest, ConnectOptions, Connection, Credentials, NotImplemented,
+    RequestHash, SchemaVersion, Store, StoreError, StoredResponse, SurrealStore, WriteContext,
 };
 use runtime::run;
 
@@ -69,35 +65,12 @@ fn pending<T: core::fmt::Debug>(result: Result<T, StoreError>) -> NotImplemented
 }
 
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one table of every Store method, so a missing one is plain to see"
-)]
 fn every_store_method_names_the_task_that_implements_it() {
     run(|| async {
         let s = store().await;
         let c = ctx();
         let id: TaskId = "uwb-17".parse().unwrap();
-        let key: ProjectKey = "uwb".parse().unwrap();
-        let agent: AgentId = "mac:w-build-3".parse().unwrap();
-        let one = NonZeroU32::MIN;
         let now = Timestamp::now();
-        let subscription = Subscription {
-            address: "mac:alancruz-ad".parse().unwrap(),
-            project: None,
-            notices: BTreeSet::from([NoticeKind::Ready]),
-            expires_at: None,
-        };
-        let repo = RepoMatch::Remote {
-            url: "git@github.com:aacruzgon/muster.git".parse().unwrap(),
-        };
-        let report = AgentReport {
-            agent: &agent,
-            kind: AgentKind::Claude,
-            model: None,
-            run: None,
-        };
-        let text = SearchText::new("relay").unwrap();
 
         let got = [
             (
@@ -153,50 +126,6 @@ fn every_store_method_names_the_task_that_implements_it() {
                 S5,
                 "add_note",
             ),
-            (pending(s.search(None, &text, one).await), S6, "search"),
-            (
-                pending(s.changes_since(Versionstamp::ZERO, one).await),
-                S6,
-                "changes_since",
-            ),
-            (
-                pending(s.deferrals_ended(now, now).await),
-                S6,
-                "deferrals_ended",
-            ),
-            (pending(s.projects().await), S6, "projects"),
-            (pending(s.project(&key).await), S6, "project"),
-            (
-                pending(s.project_for_repo(&repo).await),
-                S6,
-                "project_for_repo",
-            ),
-            (
-                pending(
-                    s.create_project(&c, key.clone(), ProjectName::new("uwb").unwrap(), &response)
-                        .await,
-                ),
-                S6,
-                "create_project",
-            ),
-            (
-                pending(s.map_repo(&c, &key, repo.clone(), &response).await),
-                S6,
-                "map_repo",
-            ),
-            (
-                pending(s.subscribe(&c, subscription, &response).await),
-                S6,
-                "subscribe",
-            ),
-            (
-                pending(s.unsubscribe(&c, &agent, None, &response).await),
-                S6,
-                "unsubscribe",
-            ),
-            (pending(s.subscriptions(now).await), S6, "subscriptions"),
-            (pending(s.retire_agents(now).await), S6, "retire_agents"),
-            (pending(s.touch_agent(report, now).await), S6, "touch_agent"),
         ];
         for (err, task, operation) in got {
             assert_eq!(err, NotImplemented { task, operation });

@@ -36,8 +36,8 @@ use std::time::Duration;
 use jiff::{SignedDuration, Timestamp};
 use muster_core::{
     AgentId, ClaimEnd, ClaimEpoch, ClaimMode, ClaimToken, ExitCode, IdempotencyKey, LastClaim,
-    Lease, LeaseLost, Link, LinkKind, NotReady, NoteKind, Priority, ProjectKey, RenewMode, Repeat,
-    Status, Task, TaskId, TaskKind, Title,
+    Lease, LeaseLost, Link, LinkKind, NotReady, NoteKind, Priority, ProjectKey, ProjectName,
+    RenewMode, Repeat, Status, Task, TaskId, TaskKind, Title,
 };
 use muster_store::migrate;
 use muster_store::{
@@ -80,11 +80,7 @@ async fn setup_on(storage: Storage) -> Option<(ScratchServer, SurrealStore)> {
     let store = SurrealStore::open(as_user(&server.address(), server.musterd().unwrap()))
         .await
         .unwrap();
-    // S6 owns `create_project`; until it lands, root makes the project.
-    server
-        .sql("CREATE project:uwb SET name = 'uwb';")
-        .await
-        .unwrap();
+    create_project(&store, "uwb").await;
     Some((server, store))
 }
 
@@ -197,6 +193,21 @@ fn granted(g: &ClaimGranted) -> StoredResponse {
         content_type: "application/json".to_owned(),
         body: g.token.expose().as_bytes().to_vec(),
     }
+}
+
+/// Creates project `key`, named after it, through the store.
+async fn create_project(store: &SurrealStore, key: &str) {
+    let _ = fresh(
+        store
+            .create_project(
+                &at("mac:orch", Timestamp::now()),
+                key.parse().unwrap(),
+                ProjectName::new(key).unwrap(),
+                &response,
+            )
+            .await
+            .unwrap(),
+    );
 }
 
 fn fresh<T: core::fmt::Debug>(written: Written<T>) -> T {
@@ -492,12 +503,13 @@ fn a_claim_by_another_agent_of_a_live_lease_is_already_claimed_and_writes_nothin
         assert_eq!(e.exit_code(), ExitCode::AlreadyClaimed);
         assert_eq!(rev(&server, &id).await, before);
         assert_eq!(event_count(&server).await, n);
-        // The refused claim stored no idempotency record: only the winner's is there.
+        // The refused claim stored no idempotency record: only the winner's is there, beside
+        // the setup's project and the create.
         let requests = one(&server, "SELECT VALUE id FROM request;").await;
         assert_eq!(
             requests.as_array().unwrap().len(),
-            2,
-            "the create and the claim"
+            3,
+            "the project, the create and the claim"
         );
     });
 }
@@ -736,7 +748,7 @@ fn a_holders_repeat_claim_renews_its_lease_and_returns_its_token() {
 #[test]
 fn a_claim_of_the_next_ready_task_takes_the_top_one_by_priority_then_age() {
     run(|| async {
-        let Some((server, store)) = setup().await else {
+        let Some((_server, store)) = setup().await else {
             return;
         };
         let with = |title: &str, priority: u8, labels: &[&str]| {
@@ -755,10 +767,7 @@ fn a_claim_of_the_next_ready_task_takes_the_top_one_by_priority_then_age() {
         let waiting = create_with(&store, with("waiting", 0, &["relay"])).await;
         link(&store, LinkKind::Blocks, &blocker, &waiting).await;
         // Another project's task, more urgent than any: one project's claim never takes it.
-        server
-            .sql("CREATE project:ops SET name = 'ops';")
-            .await
-            .unwrap();
+        create_project(&store, "ops").await;
         let mut elsewhere = with("elsewhere", 0, &["relay"]);
         elsewhere.project = "ops".parse().unwrap();
         let elsewhere = create_with(&store, elsewhere).await;

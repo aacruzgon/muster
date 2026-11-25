@@ -10,11 +10,13 @@
 #[path = "support/runtime.rs"]
 mod runtime;
 
-use muster_core::ClockCheck;
+use jiff::Timestamp;
+use muster_core::{ClockCheck, IdempotencyKey, Project, ProjectName};
 use muster_store::migrate::{self, MigrateError, WrongSchemaVersion};
 use muster_store::schema::{Change, DefinitionKind, MIGRATIONS};
 use muster_store::{
-    ConnectOptions, Connection, Credentials, Password, SchemaVersion, StoreError, SurrealStore,
+    ConnectOptions, Connection, Credentials, Password, RequestHash, SchemaVersion, Store,
+    StoreError, StoredResponse, SurrealStore, WriteContext, Written,
 };
 use muster_testkit::surreal::{DATABASE, Login, NAMESPACE, ScratchServer, Storage, SurrealError};
 use runtime::run;
@@ -39,6 +41,34 @@ async fn server() -> Option<(ScratchServer, Connection)> {
         .await
         .unwrap();
     Some((server, admin))
+}
+
+/// Creates project `key` through the store, as `musterd`.
+async fn create_project(server: &ScratchServer, key: &str) {
+    let store = SurrealStore::open(as_user(server, server.musterd().unwrap()))
+        .await
+        .unwrap();
+    let ctx = WriteContext {
+        agent: "mac:orch".parse().unwrap(),
+        idempotency: IdempotencyKey::new(format!("project-{key}")).unwrap(),
+        request_hash: RequestHash([3; 32]),
+        now: Timestamp::now(),
+    };
+    let response = |_: &Project| StoredResponse {
+        status: 201,
+        content_type: "application/json".to_owned(),
+        body: b"{}".to_vec(),
+    };
+    let created = store
+        .create_project(
+            &ctx,
+            key.parse().unwrap(),
+            ProjectName::new(key).unwrap(),
+            &response,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(created, Written::Fresh(_)), "{created:?}");
 }
 
 /// A server migrated by `muster_admin`, and `musterd`'s login.
@@ -637,12 +667,10 @@ fn the_guards_refuse_musterd_a_task_delete_and_an_event_update_or_early_delete()
             return;
         };
         let as_musterd = |q: &'static str| server.sql_as(&musterd, q);
-        as_musterd(
-            "CREATE project:uwb SET name = 'uwb'; \
-             CREATE task:['uwb', 1] SET project = project:uwb, title = 'kept';",
-        )
-        .await
-        .unwrap();
+        create_project(&server, "uwb").await;
+        as_musterd("CREATE task:['uwb', 1] SET project = project:uwb, title = 'kept';")
+            .await
+            .unwrap();
         let event = |id: &str, at: &str| {
             format!(
                 "CREATE event:{id} SET actor = 'admin', machine = 'musterd', verb = 'expired', \

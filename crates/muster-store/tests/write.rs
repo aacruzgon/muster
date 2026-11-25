@@ -4,9 +4,9 @@
 //! integers only, ids are never reused, the counter is one query), and a fixed-seed property
 //! test of the cycle check.
 //!
-//! The store signs in as `musterd`; root, through `ScratchServer::sql`, seeds what S3 has no
-//! method for (projects, until S6, and claims and closures, until S4 and S5) and reads what
-//! landed, since the reads are S2's.
+//! The store signs in as `musterd`, which makes the projects through `create_project`; root,
+//! through `ScratchServer::sql`, seeds what S3 has no method for (claims and closures, until S4
+//! and S5) and reads what landed, since the reads are S2's.
 //!
 //! Each test skips, with a message, when there is no `surreal` binary, unless
 //! `MUSTER_REQUIRE_SURREAL=1`, and then it fails.
@@ -19,8 +19,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::Timestamp;
 use muster_core::{
-    AgentId, EditGuard, IdempotencyKey, Link, LinkKind, Priority, ProjectKey, Status, Task, TaskId,
-    TaskKind, Title,
+    AgentId, EditGuard, IdempotencyKey, Link, LinkKind, Priority, ProjectKey, ProjectName, Status,
+    Task, TaskId, TaskKind, Title,
 };
 use muster_store::migrate;
 use muster_store::{
@@ -43,35 +43,46 @@ const OTHER: &str = "debian:w-other-1";
 /// A server migrated by `muster_admin`, and a store on it as `musterd`; `None` to skip.
 async fn setup() -> Option<(ScratchServer, SurrealStore)> {
     let server = ScratchServer::start_or_skip(Storage::SurrealKv).await?;
-    let as_user = |login: &muster_testkit::surreal::Login| {
-        ConnectOptions::new(
-            format!("ws://{}", server.address()),
-            NAMESPACE,
-            DATABASE,
-            Credentials::Database {
-                username: login.username.clone(),
-                password: Password::new(login.password.clone()),
-            },
-        )
-    };
-    let admin = Connection::open(&as_user(server.muster_admin().unwrap()))
+    let admin = Connection::open(&as_user(&server, server.muster_admin().unwrap()))
         .await
         .unwrap();
     let _ = migrate::migrate(&admin).await.unwrap();
-    let store = SurrealStore::open(as_user(server.musterd().unwrap()))
-        .await
-        .unwrap();
+    let store = musterd_store(&server).await;
     Some((server, store))
 }
 
-/// Creates project `key`. S6 owns `create_project`; until it lands, this is the one place the
-/// tests make a project, so switching to it is one change.
-async fn seed_project(server: &ScratchServer, key: &str) -> ProjectKey {
-    server
-        .sql(&format!("CREATE project:{key} SET name = '{key}';"))
+/// Options for `server` as `login`.
+fn as_user(server: &ScratchServer, login: &muster_testkit::surreal::Login) -> ConnectOptions {
+    ConnectOptions::new(
+        format!("ws://{}", server.address()),
+        NAMESPACE,
+        DATABASE,
+        Credentials::Database {
+            username: login.username.clone(),
+            password: Password::new(login.password.clone()),
+        },
+    )
+}
+
+/// A store on `server`, signed in as `musterd`.
+async fn musterd_store(server: &ScratchServer) -> SurrealStore {
+    SurrealStore::open(as_user(server, server.musterd().unwrap()))
         .await
-        .unwrap();
-    key.parse().unwrap()
+        .unwrap()
+}
+
+/// Creates project `key`, through `create_project`.
+async fn seed_project(server: &ScratchServer, key: &str) -> ProjectKey {
+    let key: ProjectKey = key.parse().unwrap();
+    let name = ProjectName::new(key.as_str()).unwrap();
+    let _ = fresh(
+        musterd_store(server)
+            .await
+            .create_project(&ctx(), key.clone(), name, &response)
+            .await
+            .unwrap(),
+    );
+    key
 }
 
 /// The first statement's result of `query`, run as root.

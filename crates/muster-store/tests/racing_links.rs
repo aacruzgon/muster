@@ -22,7 +22,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::Timestamp;
-use muster_core::{IdempotencyKey, Link, LinkKind, TaskId};
+use muster_core::{IdempotencyKey, Link, LinkKind, ProjectName, TaskId};
 use muster_store::migrate;
 use muster_store::{
     ConnectOptions, Connection, Credentials, Password, RequestHash, Store, StoreError,
@@ -101,11 +101,17 @@ async fn migrated() -> Option<ScratchServer> {
         .await
         .unwrap();
     let _ = migrate::migrate(&admin).await.unwrap();
-    // S6 owns `create_project`; until it lands, root makes the project.
-    server
-        .sql("CREATE project:race SET name = 'race';")
+    let created = store_on(&server)
+        .await
+        .create_project(
+            &ctx(),
+            "race".parse().unwrap(),
+            ProjectName::new("race").unwrap(),
+            &response,
+        )
         .await
         .unwrap();
+    assert!(matches!(created, Written::Fresh(_)), "{created:?}");
     Some(server)
 }
 
