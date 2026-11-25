@@ -20,7 +20,7 @@ use muster_store::{
     ConnectOptions, Connection, Credentials, Password, SchemaVersion, Store, StoreError,
     SurrealStore, TRANSACTION_TIMEOUT, TransactionTimedOut,
 };
-use muster_testkit::proxy::FaultProxy;
+use muster_testkit::proxy::{FaultProxy, Request};
 use muster_testkit::surreal::{DATABASE, Login, NAMESPACE, ScratchServer, Storage};
 use runtime::run;
 use serde_json::json;
@@ -213,7 +213,9 @@ fn cut_all_never_hangs_a_store_call_and_the_store_recovers() {
 
 /// The whole transaction reached the server, its commit included, and the answer to the
 /// commit was lost: the write committed and the store reports a failure. This is what the
-/// idempotency record is for (X1).
+/// idempotency record is for (X1). The proxy cuts the connection when the commit's answer
+/// arrives, before any of it is forwarded, so the commit was made before the cut, whatever else
+/// the connection sent.
 #[test]
 fn a_write_sent_in_full_commits_but_its_answer_is_lost() {
     run(|| async {
@@ -221,34 +223,16 @@ fn a_write_sent_in_full_commits_but_its_answer_is_lost() {
             return;
         };
         store.check_clock().await.unwrap(); // warm up
-
-        // What one purge of one record costs on the wire; the second purge has the same
-        // cutoff, so the same bytes.
         old_request(&server, "aaaa").await;
-        let (n, size) = client_bytes_during(&proxy, store.purge_requests(cutoff())).await;
-        assert_eq!(n.unwrap(), 1);
-        assert!(size > 0, "the first purge crossed the proxy");
-
-        old_request(&server, "bbbb").await;
-        proxy.cut_next_after(usize::try_from(size).unwrap());
-        let sent = proxy.bytes_from_client();
+        proxy.lose_answer(Request::surreal_rpc("commit"));
         let lost = store.purge_requests(cutoff()).await;
         assert!(lost.is_err(), "the answer was lost: {lost:?}");
         assert_eq!(proxy.cuts(), 1);
+        assert_eq!(proxy.lost_answers().len(), 1, "the commit's answer");
         assert!(!proxy.cut_is_armed());
-        // The whole transaction crossed before the cut; after it the SDK reconnects and
-        // replays its session (sign-in, namespace), which the proxy counts too.
-        assert!(proxy.bytes_from_client() - sent >= size);
-        let mut committed = false;
-        for _ in 0..100 {
-            if requests(&server).await == 0 {
-                committed = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        assert!(
-            committed,
+        assert_eq!(
+            requests(&server).await,
+            0,
             "the write the store never heard about was committed"
         );
     });

@@ -45,7 +45,7 @@ use muster_store::{
     Connection, Credentials, Missing, NewNote, NewTask, Password, ReadyQuery, RequestHash, Store,
     StoreError, StoredResponse, SurrealStore, WriteContext, Written,
 };
-use muster_testkit::proxy::FaultProxy;
+use muster_testkit::proxy::{FaultProxy, Request};
 use muster_testkit::surreal::{DATABASE, Login, NAMESPACE, ScratchServer, Storage};
 use runtime::run;
 use serde_json::{Value, json};
@@ -1567,20 +1567,25 @@ fn a_holder_repeats_its_claim_while_another_agent_is_refused() {
     });
 }
 
-/// The token of the claim `id` holds, waiting up to 5 seconds for a commit still in flight;
-/// `None` if no claim committed.
-async fn committed_claim(server: &ScratchServer, id: &TaskId) -> Option<ClaimToken> {
+/// Waits until the store answers again, after a cut: the SDK reconnects on its own and replays
+/// the session. A read writes nothing, so it can be tried as often as it takes.
+async fn until_reconnected(store: &SurrealStore) {
     for _ in 0..100 {
-        if let Some(hex) = stored(server, id).await["claim"]["token"].as_str() {
-            return Some(ClaimToken::from_hex(hex).unwrap());
+        if store.check_clock().await.is_ok() {
+            return;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    None
+    panic!("the store never reconnected");
 }
 
-/// The connection is cut after a claim commits. The retry with the same key returns the
-/// original token, and a fresh claim by the same agent returns it too.
+/// The connection is cut when the server answers the claim's commit, before any of the answer
+/// reaches the store: the claim committed, and the store never heard. The retry with the same
+/// key returns the original token, and a fresh claim by the same agent returns it too.
+///
+/// The proxy keys the cut on the commit itself ([`Request::surreal_rpc`]), so what else the
+/// connection sends (the SDK's pings, a reconnect) can't move it, and the commit was answered,
+/// so committed, before the cut: SurrealDB never cancels it.
 #[test]
 fn a_lost_answer_is_answered_again_with_the_same_token() {
     run(|| async {
@@ -1591,73 +1596,41 @@ fn a_lost_answer_is_answered_again_with_the_same_token() {
         let store = SurrealStore::open(as_user(&proxy.address(), server.musterd().unwrap()))
             .await
             .unwrap();
-        // The cut counts bytes, so it lands after the commit only if the claim sends what the
-        // measured one did. Under load the bytes can differ (a frame of the SDK's own inside
-        // the claim, such as a ping), and the cut lands before the commit: the store then
-        // retries on a new connection and answers, which is right, but isn't this scenario.
-        // Such a run is tried again with a new task.
-        let mut lost = None;
-        for _ in 0..5 {
-            let measure = create(&store, "measure").await;
-            let id = create(&store, "relay").await;
-            assert_eq!(id.number.get(), measure.number.get() + 1);
-            // What the task holds before its claim, read as root, before the measure, so
-            // nothing comes between the measured claim and the cut one.
-            let (rev_before, events_before) = (rev(&server, &id).await, events(&server, &id).await);
-            store.check_clock().await.unwrap();
+        let id = create(&store, "relay").await;
+        let (rev_before, events_before) = (rev(&server, &id).await, events(&server, &id).await);
 
-            // Measure a claim of the same size: a task number of as many digits, a key of as
-            // many characters, the same agent and time.
-            let sent = proxy.bytes_from_client();
-            let _ = claim(&store, A, t0(), &measure, 60).await;
-            let size = proxy.bytes_from_client() - sent;
-            assert!(size > 0);
+        let c = at(A, t0());
+        proxy.lose_answer(Request::surreal_rpc("commit"));
+        let cut = store.claim(&c, by_id(&id, 60), &granted).await;
+        // The answer never reached the store: the cut came with it, and the claim failed.
+        assert!(matches!(cut, Err(StoreError::Unavailable(_))), "{cut:?}");
+        assert_eq!(proxy.cuts(), 1);
+        let lost = proxy.lost_answers();
+        assert_eq!(lost.len(), 1, "one answer was lost");
+        assert!(
+            lost[0].windows(7).any(|w| w == b"\x66result"),
+            "the lost answer is the commit's success: {:?}",
+            lost[0]
+        );
+        // The first attempt committed: the claim, its rev and its event are there now.
+        let claimed = stored(&server, &id).await;
+        let token = ClaimToken::from_hex(claimed["claim"]["token"].as_str().unwrap()).unwrap();
+        assert_eq!(claimed["rev"].as_u64().unwrap(), rev_before + 1);
+        let after = events(&server, &id).await;
+        assert_eq!(after.len(), events_before.len() + 1);
+        assert_eq!(after.last().unwrap()["verb"], "claimed");
 
-            let c = at(A, t0());
-            let cuts = proxy.cuts();
-            proxy.cut_next_after(usize::try_from(size).unwrap());
-            let cut = store.claim(&c, by_id(&id, 60), &granted).await;
-            assert_eq!(proxy.cuts(), cuts + 1, "the cut fired: {cut:?}");
-            match cut {
-                Err(_) => {
-                    // The answer was lost; the claim committed only if the server finished
-                    // it before the proxy closed its side. Under load SurrealDB can still be
-                    // committing then, and it cancels a request whose connection closed
-                    // (docs/testing.md, "The throwaway server and the proxy"), so a claim that
-                    // never committed is tried again with a new task too.
-                    if let Some(token) = committed_claim(&server, &id).await {
-                        lost = Some((id, c, token));
-                        break;
-                    }
-                    // Tried again only if the cancelled claim wrote nothing at all: a claim
-                    // that committed and lost its answer is the case this test is for.
-                    assert_eq!(
-                        rev(&server, &id).await,
-                        rev_before,
-                        "the cancelled claim wrote"
-                    );
-                    assert_eq!(
-                        events(&server, &id).await,
-                        events_before,
-                        "the cancelled claim wrote an event"
-                    );
-                    eprintln!("the cut came before the claim committed; trying again");
-                }
-                Ok(w) => {
-                    // The cut came before the commit: the claim was made once, on the retry.
-                    let g = fresh(w);
-                    assert_eq!(g.epoch, epoch(1));
-                    eprintln!("the cut came before the commit; trying again");
-                }
-            }
-        }
-        let (id, c, token) = lost.expect("a run whose answer was lost after its claim committed");
-
-        // The CLI's retry, with the same key: the first answer, with the token.
+        // The CLI's retry, with the same key, never cut: the first answer, with the token, and
+        // nothing written.
+        proxy.disarm();
+        until_reconnected(&store).await;
         match store.claim(&c, by_id(&id, 60), &granted).await.unwrap() {
             Written::Replayed(r) => assert_eq!(r.body, token.expose().as_bytes()),
             Written::Fresh(g) => panic!("written again: {:?}", g.task),
         }
+        assert_eq!(proxy.cuts(), 1, "the retry wasn't cut");
+        assert_eq!(rev(&server, &id).await, rev_before + 1);
+        assert_eq!(events(&server, &id).await, after);
         // A fresh claim by the same agent: its own claim, the same token.
         let again = claim(&store, A, t0() + secs(1), &id, 60).await;
         assert_eq!(again.token, token);
