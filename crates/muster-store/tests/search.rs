@@ -753,11 +753,14 @@ fn plain_words_find_what_the_in_memory_store_finds() {
 
 /// Tasks per project, N4's scale.
 const PER_PROJECT: u32 = 10_000;
+/// Tasks a root request loads: small enough that no request outlasts root's 30-second bound on a
+/// loaded machine as the indexes grow (500 did, at N4's scale).
+const BATCH: usize = 100;
 /// Projects loaded unless `MUSTER_SEARCH_SCALE_PROJECTS` says otherwise (50 is N4's).
 const PROJECTS: u32 = 2;
 
 /// Loads `projects` projects of [`PER_PROJECT`] tasks, with a note on every other task, as
-/// root, in batches: a few words each from a vocabulary of 2,000, `relay` in every body, `radio`
+/// root, [`BATCH`] at a time: a few words each from a vocabulary of 2,000, `relay` in every body, `radio`
 /// in every tenth title and `needle` in one task a thousand.
 async fn load(server: &ScratchServer, projects: u32) {
     let mut random = fastrand::Rng::with_seed(0x5_6005);
@@ -776,10 +779,10 @@ async fn load(server: &ScratchServer, projects: u32) {
             ))
             .await
             .unwrap();
-        for first in (1..=PER_PROJECT).step_by(500) {
+        for first in (1..=PER_PROJECT).step_by(BATCH) {
             let mut tasks = Vec::new();
             let mut notes = Vec::new();
-            for n in first..first + 500 {
+            for n in first..first + u32::try_from(BATCH).unwrap() {
                 let radio = if n % 10 == 0 { "radio" } else { "" };
                 let needle = if n % 1000 == 0 { "needle" } else { "" };
                 tasks.push(format!(

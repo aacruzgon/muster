@@ -330,10 +330,13 @@ fn a_page_holds_at_most_a_thousand_commits() {
         let Some((server, store)) = setup().await else {
             return;
         };
-        // 1,500 commits, one a statement.
+        // 1,500 commits, one a statement, sent 100 at a time so that no one request outlasts
+        // root's 30-second bound on a loaded machine.
         let create = "CREATE event SET actor = 'admin', machine = 'musterd', verb = 'expired', \
                       at = time::now();";
-        server.sql(&create.repeat(1500)).await.unwrap();
+        for _ in 0..15 {
+            server.sql(&create.repeat(100)).await.unwrap();
+        }
         for n in [1000, 1001, u32::MAX] {
             let page = store
                 .changes_since(Versionstamp::ZERO, limit(n))
