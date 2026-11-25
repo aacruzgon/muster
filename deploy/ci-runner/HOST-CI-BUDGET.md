@@ -26,7 +26,7 @@ Page cache counts too. Near either limit, the kernel evicts the cached files tha
 
 ### Disk priority
 
-**`IOWeight=` has no effect on the PC's disk today**, on `ci.slice`, on the child slices and on the units in them. The NVMe (`nvme0n1`) uses the `none` I/O scheduler and has no io.cost model, so nothing acts on the weights: CI's use of the disk is not de-prioritised, and its reads and writes compete as equals with the user's work and everything else on that disk. Making disk priority work is follow-up CI5, which is being measured. To see the two settings: `cat /sys/block/nvme0n1/queue/scheduler` and `cat /sys/fs/cgroup/io.cost.model` (empty).
+**`IOWeight=` has no effect on the PC's disk today**, on `ci.slice`, on the child slices and on the units in them. The NVMe (`nvme0n1`) uses the `none` I/O scheduler and has no io.cost model, so nothing acts on the weights: CI's use of the disk is not de-prioritised, and its reads and writes compete as equals with the user's work and everything else on that disk. Making disk priority work is follow-up CI5, which is being measured. To see the two settings: `cat /sys/block/nvme0n1/queue/scheduler` and `cat /sys/fs/cgroup/io.cost.model` (empty). The idle I/O class that Muster's pre-job hook gives its deletes (`ionice -c 3` in [`job-started.sh`](job-started.sh)) does nothing there either: only the BFQ and mq-deadline schedulers honour I/O priority classes ([ioprio.rst](https://github.com/torvalds/linux/blob/v6.12/Documentation/block/ioprio.rst)).
 
 ### Changing the budget
 
@@ -64,7 +64,7 @@ The drop-in (`/etc/systemd/system/ci.slice.d/override.conf`) applies at once, to
 
 ### Rootless Docker
 
-A project whose CI uses rootless Docker under systemd can't move that user's manager into `ci.slice`. runc decides that it is rootless from the bus's `OwnerUID`, which systemd derives only from a `user-<UID>.slice` path. Under `ci.slice`, polkit refuses the container's scope.
+A project whose CI uses rootless Docker under systemd can't move that user's manager into `ci.slice`: hfs-Cassandra-CS4411's orchestrator found that polkit then refuses the containers' scopes. Its explanation: runc, as root in RootlessKit's user namespace, takes the user it runs for from the user bus's `OwnerUID` ([`DetectUID`](https://github.com/opencontainers/cgroups/blob/v0.1.1/systemd/user.go#L55-L88), called from [runc](https://github.com/opencontainers/runc/blob/v1.5.3/rootless_linux.go#L13-L52)), which systemd derives only from a `user-<UID>.slice` in the bus's cgroup path ([`cg_path_get_owner_uid`](https://github.com/systemd/systemd/blob/v262.2/src/basic/cgroup-util.c#L1134-L1157)). A slice under `ci.slice` is named `ci-…`, so there is none, runc takes itself for root and asks the system manager for the scope, and the system manager's `StartTransientUnit` asks polkit ([dbus-manager.c](https://github.com/systemd/systemd/blob/v262.2/src/core/dbus-manager.c#L1205-L1237)). Each step matches those sources, but `DetectUID` reads `OwnerUID` only when `ROOTLESSKIT_PARENT_EUID`, which RootlessKit sets for its child, is missing, and whether Docker's runc gets that variable wasn't checked: the rule below rests on what HFS saw.
 
 Cap the user slice instead, with `MemoryMax=` and no swap:
 
