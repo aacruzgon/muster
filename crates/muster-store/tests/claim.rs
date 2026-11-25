@@ -1790,10 +1790,11 @@ fn a_claim_never_commits_after_a_reopen_that_made_its_task_unready() {
     });
 }
 
-/// `block a` bumps `b`'s `rev` too, so a claim of `b` holding its snapshot conflicts with it,
-/// and its retry reads `a` blocked: still a blocker, so still not ready.
+/// A block of `b`'s parent bumps `b`'s `rev` (it bumps each child), so a claim of `b` holding
+/// its snapshot conflicts with it and runs again. A parent's status doesn't decide its child's
+/// readiness, so the retry claims `b`.
 #[test]
-fn a_claim_conflicts_with_a_block_of_its_blocker() {
+fn a_claim_conflicts_with_a_block_of_its_parent() {
     run(|| async {
         let Some((_server, store)) = setup().await else {
             return;
