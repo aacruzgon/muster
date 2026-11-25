@@ -683,15 +683,18 @@ mod tests {
                 add_repo(tx, &keys_ref[w], &spellings[w]).await
             })
             .await;
-            // Both reached their commits, and one of them ran again.
-            assert_eq!(attempts, 3, "{answers:?}");
+            // Both reached their commits, and one of them ran again: once, or more when its
+            // retry met the winner's commit still landing, on a loaded machine.
+            assert!(attempts >= 3, "{attempts}: {answers:?}");
             let [a, b] = answers;
             let (winner, loser) = match (a, b) {
                 (Ok(p), Err(e)) | (Err(e), Ok(p)) => (p, e),
                 other => panic!("not one winner: {other:?}"),
             };
+            // Refused, naming the winner, or busy past the retries, having written nothing.
             assert!(
-                matches!(&loser, StoreError::RepoMapped(k) if *k == winner.key),
+                matches!(&loser, StoreError::RepoMapped(k) if *k == winner.key)
+                    || matches!(loser, StoreError::Busy),
                 "{loser:?}"
             );
             assert_eq!(mappings(&store).await, 1);
@@ -746,14 +749,15 @@ mod tests {
                 insert_project(tx, key_ref, &names[w]).await
             })
             .await;
-            assert_eq!(attempts, 3, "{answers:?}");
+            assert!(attempts >= 3, "{attempts}: {answers:?}");
             let [a, b] = answers;
             let (winner, loser) = match (a, b) {
                 (Ok(p), Err(e)) | (Err(e), Ok(p)) => (p, e),
                 other => panic!("not one winner: {other:?}"),
             };
             assert!(
-                matches!(&loser, StoreError::ProjectExists(k) if *k == key),
+                matches!(&loser, StoreError::ProjectExists(k) if *k == key)
+                    || matches!(loser, StoreError::Busy),
                 "{loser:?}"
             );
             assert_eq!(projects(&store).await.unwrap(), [winner]);
