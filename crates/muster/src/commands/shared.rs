@@ -320,8 +320,9 @@ pub fn require_token(
 
 #[cfg(test)]
 mod tests {
-    use muster_api::{ClaimResponse, TaskDetail, TaskView};
+    use muster_api::{ClaimResponse, NoteView, TaskDetail, TaskView};
     use muster_core::{ClaimToken, ExitCode};
+    use muster_testkit::proxy::Request;
 
     use super::testing::{Env, Rig};
     use super::*;
@@ -734,33 +735,31 @@ mod tests {
         let rig = Rig::behind_proxy();
         rig.add_project("uwb");
         rig.create("uwb", "t");
-        // The first note shows how many bytes a note takes; the second note is the same
-        // size, so the proxy cuts it exactly when the whole request has gone through.
         let note = |text: &str| rig.run_in(&["--json", "note", "uwb-1"], text, &Env::default());
-        let (sent, answered) = (
-            rig.proxy().bytes_from_client(),
-            rig.proxy().bytes_from_server(),
-        );
         note("aaaa").out();
-        let size = usize::try_from(rig.proxy().bytes_from_client() - sent).unwrap();
-        let answer = rig.proxy().bytes_from_server() - answered;
-        let (cuts, answered) = (rig.proxy().cuts(), rig.proxy().bytes_from_server());
-        // Every chunk waits a little before it is forwarded, so the server's answer to the
-        // cut request is never ready to go when the cut lands. The proxy picks at random
-        // between a cut and a chunk that are both ready, and an in-memory server answers
-        // within a millisecond: undelayed, the client got that answer about one run in a
-        // thousand under load, and never retried.
-        rig.proxy().delay(std::time::Duration::from_millis(50));
-        rig.proxy().cut_next_after(size);
-        note("bbbb").out();
-        assert_eq!(rig.proxy().cuts(), cuts + 1, "the connection was cut");
-        // The server answered the first attempt too, into the void, and then the retry: two
-        // answers, so the first attempt was applied and the retry was a replay.
-        let both = rig.proxy().bytes_from_server() - answered;
+        let (records, connections) = (rig.store.request_count(), rig.proxy().connections());
+        // The proxy cuts the connection when the server's answer to the note arrives, before
+        // any of it reaches the CLI, which sends the note again.
+        rig.proxy()
+            .lose_answer(Request::containing("POST /v1/tasks/uwb-1/notes "));
+        let sent = note("bbbb");
+        let written: NoteView = sent.json();
+        // The first attempt was applied: the server answered it, and the CLI never saw that.
+        let lost = rig.proxy().lost_answers();
+        assert_eq!(lost.len(), 1, "one answer was lost");
         assert!(
-            both > answer + answer / 2,
-            "{both} bytes for answers of {answer}"
+            lost[0].starts_with(b"HTTP/1.1 201 "),
+            "{}",
+            String::from_utf8_lossy(&lost[0])
         );
+        assert_eq!(rig.proxy().cuts(), 1, "only the first attempt was cut");
+        assert!(
+            rig.proxy().connections() >= connections + 2,
+            "it was sent again"
+        );
+        // The retry was a replay under the same key: one idempotency record and one note for
+        // both attempts, and the answer is the first attempt's note.
+        assert_eq!(rig.store.request_count(), records + 1);
         let notes = rig
             .run(&["--json", "show", "uwb-1", "--notes"])
             .json::<TaskDetail>()
@@ -768,6 +767,8 @@ mod tests {
             .unwrap();
         let bodies: Vec<&str> = notes.iter().map(|n| n.body.as_str()).collect();
         assert_eq!(bodies, ["aaaa", "bbbb"]);
+        assert_eq!(written.body, "bbbb");
+        assert_eq!(written.created_at, notes[1].created_at);
     }
 
     #[test]
