@@ -205,20 +205,29 @@ fn a_word_the_analyzer_splits_matches_as_a_whole_in_one_field() {
             "not {split}"
         );
 
-        // Punctuation joined to a word is a term of the word, which must be in the field too.
+        // Punctuation is dropped, joined to a word or alone, so it never has to be in the field.
         let asked = task(&store, &uwb, "Why does the relay fail?", "nothing").await;
         let told = task(&store, &uwb, "The relay fails", "nothing").await;
+        let both = BTreeMap::from([
+            (asked, BTreeSet::from([InTitle])),
+            (told, BTreeSet::from([InTitle])),
+        ]);
+        for text in [
+            "fail?",
+            "fail ?",
+            "fail?!",
+            "(fail)",
+            "\u{201c}fail\u{201d}",
+        ] {
+            assert_eq!(by_task(&search(&store, None, text).await), both, "{text:?}");
+        }
+        // A word's punctuation goes, and its other terms must still share one field.
+        let dashed = task(&store, &uwb, "relay p0 2", "nothing").await;
         assert_eq!(
-            by_task(&search(&store, None, "fail?").await),
-            BTreeMap::from([(asked.clone(), BTreeSet::from([InTitle]))])
-        );
-        assert_eq!(
-            by_task(&search(&store, None, "fail ?").await),
-            BTreeMap::from([
-                (asked, BTreeSet::from([InTitle])),
-                (told, BTreeSet::from([InTitle])),
-            ]),
-            "alone, the punctuation word is dropped"
+            by_task(&search(&store, None, "p0-2?").await)
+                .get(&dashed)
+                .cloned(),
+            Some(BTreeSet::from([InTitle]))
         );
     });
 }
@@ -306,8 +315,25 @@ fn the_words_analyzer_reads_words_as_the_search_relies_on() {
             .filter(|w| w.chars().any(char::is_alphanumeric))
             .collect();
         assert!(words.len() > 300);
-        for (word, terms) in words.iter().zip(analyze(&server, &words).await) {
+        let terms = analyze(&server, &words).await;
+        for (word, terms) in words.iter().zip(&terms) {
             assert!(!terms.is_empty(), "{word:?} has no term");
+        }
+
+        // The store drops a word's punctuation by making each character that is neither a
+        // letter nor a digit a space: what the analyzer reads then is exactly the word's terms,
+        // less those with no letter or digit, in any script and mixed with symbols.
+        let spaced: Vec<String> = words
+            .iter()
+            .map(|word| word.replace(|c: char| !c.is_alphanumeric(), " "))
+            .collect();
+        for ((word, terms), without) in words.iter().zip(terms).zip(analyze(&server, &spaced).await)
+        {
+            let kept: Vec<String> = terms
+                .into_iter()
+                .filter(|t| t.chars().any(char::is_alphanumeric))
+                .collect();
+            assert_eq!(without, kept, "{word:?}");
         }
     });
 }
@@ -567,13 +593,20 @@ fn random_searches_match_and_rank_as_the_rule_says() {
                 let Ok(search_text) = SearchText::new(text.as_str()) else {
                     continue;
                 };
-                // The store's words: those with a letter or digit, each analysis once.
-                let mut words: BTreeMap<Vec<String>, &str> = BTreeMap::new();
+                // The store's words: each word's terms with a letter or digit, a word with none
+                // dropped, each analysis once; the store asks for the word without its
+                // punctuation.
+                let mut words: BTreeMap<Vec<String>, String> = BTreeMap::new();
                 for w in query {
-                    if VOCABULARY[*w].chars().any(char::is_alphanumeric) {
-                        let mut t = word_terms[*w].clone();
-                        t.sort();
-                        words.entry(t).or_insert(VOCABULARY[*w]);
+                    let mut t: Vec<String> = word_terms[*w]
+                        .iter()
+                        .filter(|t| t.chars().any(char::is_alphanumeric))
+                        .cloned()
+                        .collect();
+                    t.sort();
+                    if !t.is_empty() {
+                        let asked = VOCABULARY[*w].replace(|c: char| !c.is_alphanumeric(), " ");
+                        words.entry(t).or_insert(asked);
                     }
                 }
                 // Which tasks match, and where, by the analyzer alone.

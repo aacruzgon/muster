@@ -145,16 +145,24 @@ impl Found {
     }
 }
 
-/// The words to search `text` for: split at whitespace, a word with no letter or digit dropped
-/// (the store's rule: the analyzer would keep `?!` as a term), and a word the analyzer reads as
-/// an earlier one, such as `Relays` after `relay`, counted once. In the order of their terms, so
-/// that a query's words in any order sum their scores alike.
+/// The words to search `text` for: split at whitespace, each word's punctuation dropped, a word
+/// left with no letter or digit dropped, and a word the analyzer reads as an earlier one, such
+/// as `Relays` after `relay`, counted once. In the order of their terms, so that a query's words
+/// in any order sum their scores alike.
+///
+/// The punctuation goes as the `words` analyzer's tokenizers would split it off: `blank` and
+/// `class` make a term of each run of letters, of digits and of ASCII punctuation, and drop
+/// whitespace and every other character, so each character that is neither a letter nor a digit
+/// becomes a space. What the analyzer then reads is the word's terms without its punctuation
+/// terms, so `fail?` asks for `fail`, and `p0-2` for `p`, `0` and `2`, all in one field (the
+/// store's rule, as in the in-memory store: a punctuation term would match only text with the
+/// same punctuation in the same field).
 async fn words(tx: &Tx, text: &SearchText) -> Result<Vec<String>, Fail> {
     let split: Vec<String> = text
         .as_str()
         .split_whitespace()
-        .filter(|word| word.chars().any(char::is_alphanumeric))
-        .map(str::to_owned)
+        .map(without_punctuation)
+        .filter(|word| !word.is_empty())
         .collect();
     let mut res = tx
         .run(Stmt::new(ANALYZE).bind(WORDS, split.clone()))
@@ -170,6 +178,15 @@ async fn words(tx: &Tx, text: &SearchText) -> Result<Vec<String>, Fail> {
         }
     }
     Ok(distinct.into_values().collect())
+}
+
+/// `word`'s letters and digits, each run of anything else a single space between them: the
+/// terms the `words` analyzer's tokenizers make of it, less those with no letter or digit.
+fn without_punctuation(word: &str) -> String {
+    word.split(|c: char| !c.is_alphanumeric())
+        .filter(|run| !run.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// The tasks that `word` matches, in their titles, bodies or notes.

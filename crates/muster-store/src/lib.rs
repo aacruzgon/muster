@@ -636,10 +636,11 @@ pub trait Store: Send + Sync {
     /// doesn't matter. Each hit says where its words matched ([`SearchHit::matched`]).
     ///
     /// `text` has at least one letter or digit ([`SearchText`]), so there is always a
-    /// word to look for. A word of only punctuation among real words is dropped by the
-    /// store (the `words` analyzer would keep an ASCII one, such as `?!`, as a term of its
-    /// own, so this is the store's rule), so `relay ?!` searches for `relay` alone and the
-    /// punctuation never makes a task fail to match.
+    /// word to look for. Punctuation is dropped by the store, as the `words` analyzer's
+    /// tokenizers split it off (they would keep an ASCII run, such as `?!`, as a term of its
+    /// own, so this is the store's rule): a word of only punctuation among real words is
+    /// dropped, so `relay ?!` searches for `relay` alone, and a word's own punctuation too,
+    /// so `fail?` finds "The relay fails". Punctuation never makes a task fail to match.
     ///
     /// Hits are ranked by their summed BM25 score (`search::score`), highest first:
     /// for each word, the scores of its title, its body and its best-scoring note,
