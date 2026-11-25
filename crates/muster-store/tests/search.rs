@@ -367,7 +367,29 @@ fn a_search_in_a_project_finds_its_tasks_only_and_an_unknown_project_is_not_foun
         let noted1 = task(&store, &uwb1, "quiet", "").await;
         note(&server, &noted, "relay").await;
         note(&server, &noted1, "relay").await;
-        for (project, want) in [(&uwb, [&titled, &noted]), (&uwb1, [&titled1, &noted1])] {
+        // Keys on either side of `uwb` and inside its bounds' reach, and a task with the
+        // highest number, whose notes the project's bounds must still hold.
+        let uw = project(&store, "uw").await;
+        let uwc = project(&store, "uwc").await;
+        let noted_uw = task(&store, &uw, "quiet", "").await;
+        let noted_uwc = task(&store, &uwc, "quiet", "").await;
+        note(&server, &noted_uw, "relay").await;
+        note(&server, &noted_uwc, "relay").await;
+        server
+            .sql(
+                "CREATE task:['uwb', 4294967295] SET project = project:uwb, title = 'quiet', \
+                 body = '';",
+            )
+            .await
+            .unwrap();
+        let last: TaskId = "uwb-4294967295".parse().unwrap();
+        note(&server, &last, "relay").await;
+        for (project, want) in [
+            (&uwb, vec![&titled, &noted, &last]),
+            (&uwb1, vec![&titled1, &noted1]),
+            (&uw, vec![&noted_uw]),
+            (&uwc, vec![&noted_uwc]),
+        ] {
             let got: BTreeSet<TaskId> = search(&store, Some(project), "relay")
                 .await
                 .into_iter()
@@ -375,7 +397,7 @@ fn a_search_in_a_project_finds_its_tasks_only_and_an_unknown_project_is_not_foun
                 .collect();
             assert_eq!(got, want.into_iter().cloned().collect(), "{project}");
         }
-        assert_eq!(search(&store, None, "relay").await.len(), 4);
+        assert_eq!(search(&store, None, "relay").await.len(), 7);
     });
 }
 

@@ -31,7 +31,7 @@ use muster_core::{
 use serde::Deserialize;
 use serde::de::IntoDeserializer;
 use serde::de::value::Error as WireError;
-use surrealdb::types::{Datetime, RecordId, RecordIdKey, SurrealValue, Value};
+use surrealdb::types::{Array, Datetime, Number, RecordId, RecordIdKey, SurrealValue, Value};
 
 use crate::meta::known_project;
 use crate::read::stored_actor;
@@ -79,7 +79,23 @@ fn task_id(record: &RecordId) -> Result<TaskId, BadFeed> {
 const WORDS: Param = Param::new("words");
 const WORD: Param = Param::new("word");
 const PROJECT: Param = Param::new("project");
-const KEY: Param = Param::new("key");
+const FIRST: Param = Param::new("first");
+const PAST: Param = Param::new("past");
+
+/// Below every task number: `task:[key, 0]` and `task:[key, 2^32]` bound exactly the project's
+/// tasks.
+const BELOW_FIRST: i64 = 0;
+const PAST_LAST: i64 = 1 << 32;
+
+/// `task:[key, number]`, for a bound of the project's tasks: `number` needn't be a task's.
+fn task_bound(project: &ProjectKey, number: i64) -> RecordId {
+    let key: Array = vec![
+        Value::String(project.as_str().to_owned()),
+        Value::Number(Number::Int(number)),
+    ]
+    .into();
+    RecordId::new("task", key)
+}
 
 /// Each word as the `words` analyzer reads it: its terms.
 const ANALYZE: &str = "RETURN array::map($words, |$word| search::analyze('words', $word))";
@@ -90,14 +106,19 @@ const WORD_EVERYWHERE: &str = "\
     SELECT id AS found, search::score(1) AS score FROM task WHERE title @1@ $word; \
     SELECT id AS found, search::score(1) AS score FROM task WHERE body @1@ $word; \
     SELECT task AS found, search::score(1) AS score FROM note WHERE body @1@ $word";
-// A note's project is its task's, which the task's id holds, so no task record is fetched.
+// A task's project is matched through `task_status`, whose first field it is, and a note's
+// through `note_task`: the note's task lies between `task:[key, 0]` and `task:[key, 2^32]`,
+// which holds exactly the project's tasks, since a task number is a `u32` above zero and the
+// key is compared first. Both bounds are index ranges that 4.0.1 intersects with the full-text
+// hits (a `BitmapAnd`), so neither filter waits for every project's hits; on 100,000 tasks a
+// note filter on `record::id(task)[0]` ran after them and cost a project's search ~0.3 s.
 const WORD_IN_PROJECT: &str = "\
     SELECT id AS found, search::score(1) AS score FROM task \
     WHERE title @1@ $word AND project = $project; \
     SELECT id AS found, search::score(1) AS score FROM task \
     WHERE body @1@ $word AND project = $project; \
     SELECT task AS found, search::score(1) AS score FROM note \
-    WHERE body @1@ $word AND record::id(task)[0] = $key";
+    WHERE body @1@ $word AND task > $first AND task < $past";
 
 /// One row of a word's query: a task, and one field's score for it.
 #[derive(Debug, SurrealValue)]
@@ -198,7 +219,8 @@ async fn word_hits(
     let stmt = match project {
         Some(project) => Stmt::new(WORD_IN_PROJECT)
             .bind(PROJECT, crate::meta::project_record(project))
-            .bind(KEY, project.as_str().to_owned()),
+            .bind(FIRST, task_bound(project, BELOW_FIRST))
+            .bind(PAST, task_bound(project, PAST_LAST)),
         None => Stmt::new(WORD_EVERYWHERE),
     };
     let mut res = tx.run(stmt.bind(WORD, word.to_owned())).await?;
