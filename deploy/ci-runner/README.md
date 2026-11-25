@@ -5,12 +5,12 @@ Muster's CI ([`ci.yml`](../../.github/workflows/ci.yml)) runs on three self-host
 | | |
 |---|---|
 | Runner names | `debian-muster-ci`, `debian-muster-ci-2`, `debian-muster-ci-3` |
-| Labels | `self-hosted`, `Linux`, `X64`, `muster-ci` |
+| Labels | `self-hosted`, `Linux`, `X64`, `muster-ci`; instances 1 and 2 also `heavy` ([below](#heavy-and-light-runners)) |
 | User | `muster-ci`, its own group only: no sudo, no Docker, not the `muster` user that owns the live database |
-| Services | `actions.runner.aacruzgon-muster.debian-muster-ci[-N].service`, all in `system-musterci.slice` |
+| Services | `actions.runner.aacruzgon-muster.debian-muster-ci[-N].service`, all in `ci-muster.slice`, a child of the host's CI budget, `ci.slice` ([HOST-CI-BUDGET.md](HOST-CI-BUDGET.md)) |
 | Egress rule | `muster-ci-egress.service`, nftables table `inet muster_ci` |
 | Per runner | its own folder (`~/actions-runner[-N]`), cargo and rustup homes (`~/.cargo[-N]`, `~/.rustup[-N]`) and target directory (`~/target[-N]`) |
-| Jobs at a time | Three, one per runner: a CI run's three jobs (`check`, `deny`, `links`) run at once |
+| Jobs at a time | Three, one per runner, of which at most two are `check` |
 
 ## What a job can't reach
 
@@ -18,7 +18,7 @@ A job runs code from any branch or pull request, so it is contained rather than 
 
 - **The live database.** Each runner, and so each job, has a network namespace of its own: `127.0.0.1` in a job is the job's own loopback, so a test can start its own SurrealDB or `musterd` there, but the live SurrealDB on the PC's loopback (port 8000) is unreachable. The egress rule blocks the PC's own addresses, the home network, the tailnet (so `musterd` on 7070 too) and all IPv6. SurrealDB's data (`/var/lib/muster`) and the database's root password (`/etc/muster`) are inaccessible ([operations](../../docs/operations.md#services-on-the-pc), [security](../../docs/security.md)). `musterd`'s state, configuration, tokens and admin socket are in `acruzgon`'s home and `/run/user`, hidden with the other homes.
 - **Other projects' runners and the user's files.** `/home` shows only `muster-ci`'s home; other users' processes are invisible; the Docker sockets are unusable.
-- **The user's work.** All three runners together are capped at 16 GB of memory with no swap, each at 12 GB, with CPU and I/O weight 20 (the default is 100), so CI uses idle capacity and yields to everything else. The CPU (8 cores, 16 threads) is shared with `cs4471-dynamism`'s three runners: when both projects run CI at once, each job takes longer.
+- **The user's work.** All three runners together are capped at 16 GB of memory with no swap, each at 12 GB, with CPU and I/O weight 20 (the default is 100), so CI uses idle capacity and yields to everything else. Every project's CI on the PC shares one budget above that, `ci.slice`: it reclaims from 40 GB and stops at 44 GB ([HOST-CI-BUDGET.md](HOST-CI-BUDGET.md)). The CPU (8 cores, 16 threads) is shared with the other projects' runners: when they run CI at once, each job takes longer.
 
 `setup-runner.sh` checks each of these from inside the sandbox, with the unit's own settings, before it starts a runner, and fails if any of them doesn't hold. `/var/lib/muster` and `/etc/muster` don't exist until Muster is installed on the PC ([risks](../../docs/risks.md), item 2), and a runner started before they existed doesn't hide them: **run `setup-runner.sh` again for each instance after creating them**. It then checks them too, and restarts each runner onto them.
 
@@ -40,7 +40,24 @@ done
 ssh -t acruzdebian 'cd ~/muster-ci-setup && for i in 1 2 3; do sudo bash setup-runner.sh --instance $i token-$i || break; done'
 ```
 
-`sudo` asks once. The script deletes each token file as it reads it. It can be run again at any time, per instance, without a token while the runner stays registered: it reinstalls the hook, the wrapper, the egress rule, the slice and the unit, repeats every check, and restarts a runner only when its unit or `ci-netns.sh` changed, after its current job. Run it again after editing a file here, after a firewall change, after the PC's network changes, and after creating Muster's paths on the PC.
+`sudo` asks once. The script deletes each token file as it reads it. It can be run again at any time, per instance, without a token while the runner stays registered: it reinstalls the hook, the wrapper, the egress rule, Muster's slice and the unit, repeats every check, and restarts a runner only when its unit or `ci-netns.sh` changed, after its current job. It installs `ci.slice` only if it is missing, and never rewrites it. Run on an install from before `ci.slice`, it moves each runner from `system-musterci.slice` into `ci-muster.slice` as it restarts it, and the run for the last instance stops and deletes the old slice once it is empty. Run it again after editing a file here, after a firewall change, after the PC's network changes, and after creating Muster's paths on the PC.
+
+## Heavy and light runners
+
+`check` builds and tests the whole workspace, and is what fills memory: up to 4 compiles and links at once (`CARGO_BUILD_JOBS` in [`ci.yml`](../../.github/workflows/ci.yml)), each up to about 0.7 GB for a binary that links SurrealDB. It runs only on a runner with the label `heavy`, which instances 1 and 2 carry, so at most two builds run at once. `deny` and `links` need only `muster-ci` and run on any of the three, instance 3 included.
+
+`setup-runner.sh` gives instances 1 and 2 the label when it registers them. A runner registered before the label existed gets it from a repository admin: find the runners' ids, then add the label to `debian-muster-ci` and `debian-muster-ci-2`:
+
+```sh
+gh api repos/aacruzgon/muster/actions/runners --jq '.runners[] | [.id, .name, ([.labels[].name] | join(","))] | @tsv'
+gh api -X POST repos/aacruzgon/muster/actions/runners/<id>/labels -f 'labels[]=heavy'
+```
+
+Add the label **before** a `ci.yml` that requires it reaches any branch: until a runner carries `heavy`, every `check` job waits for one, for up to 24 hours. The label takes effect for the next job a runner picks up, with no restart. To go back to three builds at once, add `heavy` to `debian-muster-ci-3` too.
+
+## Pruning the target directories
+
+Each runner keeps its target directory (`~/target[-N]`) between jobs, and it grows with every branch and every change to `Cargo.lock`. The pre-job hook deletes it when it is over 40 GiB (`prune_target_above_gb` in [`job-started.sh`](job-started.sh)), before the job's first step, and that job then builds from scratch. A runner runs one job at a time, so nothing is using the directory then. The hook measures it with `du`: 0.1 s for 48 GiB in 26,146 files with the metadata cached, as it usually is after the runner's last job, 1.2 s without, and 3.5 to 6 s while builds were thrashing the disk. It gives up after 30 seconds. It renames the directory before deleting it, so a delete that fails half way leaves nothing for cargo to trip on. Every prune and every failure to prune is logged (`journalctl -t muster-ci`), and a failure never fails the job.
 
 ## Switching to GitHub-hosted runners
 
@@ -51,11 +68,13 @@ Set the repository variable `CI_RUNS_ON` to `"ubuntu-24.04"`, with the quotes (S
 ```sh
 journalctl -u 'actions.runner.aacruzgon-muster.*' -f     # runner logs
 journalctl -t muster-ci                                   # jobs accepted and refused
-systemctl status system-musterci.slice                    # all runners and their memory
+systemctl status ci-muster.slice                          # all runners and their memory
+systemctl status ci.slice                                 # every project's CI, against the host's budget
+journalctl -t muster-ci -g PRUNE                          # target directories the hook deleted
 sudo nft list table inet muster_ci                        # egress rule and its counter
 du -sh ~muster-ci/target*                                 # build output, kept between jobs
 ```
 
-The target directories grow as branches come and go. To reset what jobs can leave behind (and so what a job could have tampered with), stop the three services, delete `~muster-ci/target*`, `.cargo*`, `.rustup*` and `actions-runner*/_work`, and run `setup-runner.sh --instance N` for each.
+The target directories grow as branches come and go, until the hook [prunes](#pruning-the-target-directories) one. To reset what jobs can leave behind (and so what a job could have tampered with), stop the three services, delete `~muster-ci/target*`, `.cargo*`, `.rustup*` and `actions-runner*/_work`, and run `setup-runner.sh --instance N` for each.
 
-To remove them: stop and disable the three runner services and `muster-ci-egress.service`, delete their unit files, `system-musterci.slice` and `/usr/local/libexec/muster-ci`, remove the runners in the repository's settings (Actions > Runners), and delete the user with `userdel -r muster-ci`.
+To remove them: stop and disable the three runner services and `muster-ci-egress.service`, delete their unit files, `ci-muster.slice` (not `ci.slice`, which the other projects share) and `/usr/local/libexec/muster-ci`, remove the runners in the repository's settings (Actions > Runners), and delete the user with `userdel -r muster-ci`.

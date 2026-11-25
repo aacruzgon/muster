@@ -29,11 +29,11 @@ Add `contract` to a change to a shared contract (core types, the `Store` trait, 
 
 ## CI
 
-`.github/workflows/ci.yml` runs on every pull request, on every push to `main`, and weekly, on three sandboxed self-hosted runners on the Debian PC ([`deploy/ci-runner/`](../../deploy/ci-runner/README.md)), one job per runner:
+`.github/workflows/ci.yml` runs on every pull request, on every push to `main`, and weekly, on three sandboxed self-hosted runners on the Debian PC ([`deploy/ci-runner/`](../../deploy/ci-runner/README.md)), one job per runner. `check` runs only on the two runners labelled `heavy`, so at most two builds of the workspace run at once; `deny` and `links` run on any of the three ([heavy and light runners](../../deploy/ci-runner/README.md#heavy-and-light-runners)). The runners' memory is capped inside a budget that every project's CI on the PC shares ([`HOST-CI-BUDGET.md`](../../deploy/ci-runner/HOST-CI-BUDGET.md)), and a runner's kept target directory is deleted before a job once it passes 40 GiB ([pruning](../../deploy/ci-runner/README.md#pruning-the-target-directories)).
 
 | Job | Runs | Required |
 | --- | --- | --- |
-| `check` | `cargo fmt --check`, clippy with `-D warnings`, the tests, `cargo doc` with `-D warnings` ([checks](rust-style.md#checks)), all `--locked`, on Linux. Before the tests it installs SurrealDB 4.0.1 from its GitHub release, checked against a SHA-256 recorded in `ci.yml`, and sets `MUSTER_SURREAL_BIN` and `MUSTER_REQUIRE_SURREAL=1`, so the tests that need a server fail, not skip, if it is missing ([testing](../testing.md#fault-injection)). Cargo builds 4 crates or binaries at a time, with line-tables-only debug info, to keep three CI jobs at once inside the runners' shared 16 GiB ([`ci.yml`](../../.github/workflows/ci.yml)) | yes |
+| `check` | `cargo fmt --check`, clippy with `-D warnings`, the tests, `cargo doc` with `-D warnings` ([checks](rust-style.md#checks)), all `--locked`, on Linux. Before the tests it installs SurrealDB 4.0.1 from its GitHub release, checked against a SHA-256 recorded in `ci.yml`, and sets `MUSTER_SURREAL_BIN` and `MUSTER_REQUIRE_SURREAL=1`, so the tests that need a server fail, not skip, if it is missing ([testing](../testing.md#fault-injection)). Cargo builds 4 crates or binaries at a time, with line-tables-only debug info, to keep two `check` jobs at once inside the runners' shared 16 GiB ([`ci.yml`](../../.github/workflows/ci.yml)) | yes |
 | `deny` | `cargo deny`: advisories, licences, duplicate crates, sources (`deny.toml`) | yes |
 | `links` | every relative link and anchor in the Markdown, offline (lychee) | yes |
 
