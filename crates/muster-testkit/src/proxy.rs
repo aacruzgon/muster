@@ -15,6 +15,9 @@
 //!   the [`Request`] is cut when the server's answer to it arrives, before any of it is
 //!   forwarded: the server finished the request, and the client never hears of it. This is the
 //!   lost answer of docs/testing.md, by construction, whatever else the connection sends.
+//! - [`FaultProxy::cut_after`]: the connection that sends the [`Request`] is closed as soon as
+//!   the request has been forwarded in full, and nothing it sends after it is: a byte cut keyed
+//!   on the request, so what else the connection sends can't move it.
 //! - [`FaultProxy::cut_next_after`]: the next connection to send data is closed after `bytes`
 //!   bytes of what its client sends, counted from the first byte it sends once armed. Those
 //!   bytes reach the server and nothing after them does; the client is closed at once, so a
@@ -32,8 +35,9 @@
 //! request can finish it: the client loses the answer, not the write. Only within the grace:
 //! SurrealDB 4.0.1 cancels a request still running when its WebSocket closes, so a write that
 //! takes longer is not committed (measured in T1's audit: a request that took 250 ms
-//! committed, one that took 400 ms did not). That matters to [`FaultProxy::cut_next_after`]
-//! only: an answer lost by [`FaultProxy::lose_answer`] was already sent.
+//! committed, one that took 400 ms did not). That matters to [`FaultProxy::cut_after`] and
+//! [`FaultProxy::cut_next_after`] only: an answer lost by [`FaultProxy::lose_answer`] was
+//! already sent.
 //!
 //! The proxy and its connections stop when the handle is dropped.
 
@@ -62,15 +66,19 @@ const CHUNK: usize = 16 * 1024;
 /// split across two reads is still found. Longer needles are refused.
 const WINDOW: usize = 1024;
 
-/// The request whose answer [`FaultProxy::lose_answer`] loses: the first one a connection sends
-/// after the arming that matches.
+/// The request a [`FaultProxy::lose_answer`] or a [`FaultProxy::cut_after`] targets: the first
+/// one a connection sends after the arming that matches.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request(Target);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Target {
     Containing(Vec<u8>),
-    SurrealRpc(String),
+    SurrealRpc {
+        method: String,
+        /// Bytes the request's frame must carry, as well.
+        text: Option<Vec<u8>>,
+    },
 }
 
 impl Request {
@@ -97,7 +105,28 @@ impl Request {
     /// `id`; what the server sends before it, such as the answer to the SDK's own `health`
     /// ping, is forwarded.
     pub fn surreal_rpc(method: &str) -> Self {
-        Self(Target::SurrealRpc(method.to_owned()))
+        Self(Target::SurrealRpc {
+            method: method.to_owned(),
+            text: None,
+        })
+    }
+
+    /// A SurrealDB `query` RPC whose frame carries `text`, a part of its query as written: a
+    /// migration's request, say, told apart from the reads the runner sends around it. The
+    /// text must lie in the first 4 KiB of the frame.
+    ///
+    /// # Panics
+    ///
+    /// When `text` is empty or longer than 1 KiB.
+    pub fn surreal_query(text: &str) -> Self {
+        assert!(
+            !text.is_empty() && text.len() <= WINDOW,
+            "a text of 1 to {WINDOW} bytes"
+        );
+        Self(Target::SurrealRpc {
+            method: "query".to_owned(),
+            text: Some(text.as_bytes().to_vec()),
+        })
     }
 }
 
@@ -115,6 +144,7 @@ struct Control {
 enum Cut {
     AfterBytes(usize),
     Answer(Target),
+    AfterRequest(Target),
 }
 
 /// The armed cut, and the serial of the latest arming or disarming: a connection that claimed a
@@ -229,6 +259,16 @@ impl FaultProxy {
     /// an armed cut that hasn't fired.
     pub fn lose_answer(&self, request: Request) {
         self.shared.arm(Some(Cut::Answer(request.0)));
+    }
+
+    /// Arms a cut after a request: the first connection to send `request` (a new one, or one
+    /// already open) is closed as soon as all of it has been forwarded, before anything it
+    /// sends after it. For a [`Request::surreal_rpc`] or a [`Request::surreal_query`] that is
+    /// the end of its frame; for a [`Request::containing`], the needle's last byte. The server
+    /// is handed the whole request and keeps its side for the grace; the client gets no
+    /// answer. Arming again replaces an armed cut that hasn't fired.
+    pub fn cut_after(&self, request: Request) {
+        self.shared.arm(Some(Cut::AfterRequest(request.0)));
     }
 
     /// Arms one cut: the next connection to send data (a new one, or one already open) is
@@ -409,6 +449,8 @@ struct Upstream {
     frames: Frames,
     /// The last bytes sent, up to [`WINDOW`].
     window: Vec<u8>,
+    /// How many bytes came before the chunk being planned.
+    fed: u64,
 }
 
 impl Upstream {
@@ -417,6 +459,7 @@ impl Upstream {
             victim: None,
             frames: Frames::new(),
             window: Vec::new(),
+            fed: 0,
         }
     }
 
@@ -437,6 +480,7 @@ impl Upstream {
         self.window = window;
         let drop = self.window.len().saturating_sub(WINDOW);
         self.window.drain(..drop);
+        self.fed += chunk.len() as u64;
         plan
     }
 
@@ -466,31 +510,25 @@ impl Upstream {
                     self.victim = Some((arming.serial, *n));
                     true
                 }
-                Some(Cut::Answer(Target::Containing(needle))) => {
-                    // Only a match that ends in this chunk: one wholly in earlier bytes was
-                    // sent before the arming.
-                    let from = seen.saturating_sub(needle.len() - 1);
-                    let found = contains(&window[from..], needle);
-                    if found {
+                Some(Cut::Answer(target)) => {
+                    let found = self.find(target, frames, window, seen);
+                    if let Some(found) = found {
                         *lock(awaited) = Some(Awaited {
                             serial: arming.serial,
-                            id: None,
+                            id: found.id,
                         });
                     }
-                    found
+                    found.is_some()
                 }
-                Some(Cut::Answer(Target::SurrealRpc(method))) => {
-                    let id = frames.iter().find_map(|f| match rpc_fields(&f.payload) {
-                        (Some(id), Some(m)) if m == *method => Some(id),
-                        _ => None,
-                    });
-                    if let Some(id) = id {
-                        *lock(awaited) = Some(Awaited {
-                            serial: arming.serial,
-                            id: Some(id),
-                        });
-                    }
-                    id.is_some()
+                Some(Cut::AfterRequest(target)) => {
+                    let Some(found) = self.find(target, frames, window, seen) else {
+                        return all;
+                    };
+                    arming.armed = None;
+                    return Plan {
+                        forward: found.through.min(len),
+                        cut: true,
+                    };
                 }
             };
             if claimed {
@@ -507,6 +545,47 @@ impl Upstream {
                     cut: *left == 0,
                 }
             }
+        }
+    }
+}
+
+/// A targeted request found in a chunk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Found {
+    /// How many bytes of the chunk, from its start, run to the request's end.
+    through: usize,
+    /// The RPC id of the request; `None` for a [`Request::containing`].
+    id: Option<i64>,
+}
+
+impl Upstream {
+    /// The first request matching `target` that ends in the chunk being planned. `window` is
+    /// the bytes kept from before it (`seen` of them) and the chunk; `frames` are the frames
+    /// the chunk completed.
+    fn find(&self, target: &Target, frames: &[Frame], window: &[u8], seen: usize) -> Option<Found> {
+        match target {
+            Target::Containing(needle) => {
+                // Only a match that ends in this chunk: one wholly in earlier bytes was sent
+                // before the arming.
+                let from = seen.saturating_sub(needle.len() - 1);
+                let at = window[from..]
+                    .windows(needle.len())
+                    .position(|w| w == needle)?;
+                Some(Found {
+                    through: from + at + needle.len() - seen,
+                    id: None,
+                })
+            }
+            Target::SurrealRpc { method, text } => frames.iter().find_map(|f| {
+                let (Some(id), Some(m)) = rpc_fields(&f.payload) else {
+                    return None;
+                };
+                let carries = text.as_ref().is_none_or(|t| contains(&f.payload, t));
+                (m == *method && carries).then(|| Found {
+                    through: usize::try_from(f.end.saturating_sub(self.fed)).unwrap_or(usize::MAX),
+                    id: Some(id),
+                })
+            }),
         }
     }
 }
@@ -808,8 +887,81 @@ mod tests {
     fn surreal_rpc_targets_are_their_own() {
         assert_eq!(
             Request::surreal_rpc("commit"),
-            Request(Target::SurrealRpc("commit".to_owned()))
+            Request(Target::SurrealRpc {
+                method: "commit".to_owned(),
+                text: None
+            })
         );
+    }
+
+    /// A client's binary frame of `payload`, masked with a zero mask, so its bytes read as
+    /// they are.
+    fn client_frame(payload: &[u8]) -> Vec<u8> {
+        let mut f = vec![
+            0x82,
+            0x80 | u8::try_from(payload.len()).unwrap(),
+            0,
+            0,
+            0,
+            0,
+        ];
+        f.extend_from_slice(payload);
+        f
+    }
+
+    /// `{"id": id, "method": method, "params": [text]}` in CBOR.
+    fn rpc(id: u8, method: &str, text: &str) -> Vec<u8> {
+        let mut m = vec![0xa3, 0x62, b'i', b'd', 0x18, id, 0x66];
+        m.extend_from_slice(b"method");
+        m.push(0x60 | u8::try_from(method.len()).unwrap());
+        m.extend_from_slice(method.as_bytes());
+        m.push(0x66);
+        m.extend_from_slice(b"params");
+        m.extend_from_slice(&[0x81, 0x78, u8::try_from(text.len()).unwrap()]);
+        m.extend_from_slice(text.as_bytes());
+        m
+    }
+
+    const UPGRADE: &[u8] = b"GET /rpc HTTP/1.1\r\nUpgrade: websocket\r\n\r\n";
+
+    #[test]
+    fn a_cut_after_an_rpc_forwards_through_its_frame_and_nothing_after() {
+        let Request(target) = Request::surreal_query("CREATE probe");
+        let mut a = armed(Cut::AfterRequest(target));
+        let mut up = Upstream::new();
+        // The upgrade, then a read, a ping and the query in one chunk with a commit after it.
+        let read = client_frame(&rpc(1, "query", "SELECT * FROM probe"));
+        let ping = client_frame(&rpc(2, "health", ""));
+        let query = client_frame(&rpc(3, "query", "SLEEP 1s; CREATE probe"));
+        let commit = client_frame(&rpc(4, "commit", ""));
+        assert_eq!(
+            plan(&mut a, &mut up, UPGRADE),
+            forward(UPGRADE.len(), false)
+        );
+        let mut chunk = read.clone();
+        chunk.extend(&ping);
+        assert_eq!(plan(&mut a, &mut up, &chunk), forward(chunk.len(), false));
+        assert!(
+            a.armed.is_some(),
+            "neither the read nor the ping is the query"
+        );
+        let mut chunk = query.clone();
+        chunk.extend(&commit);
+        // Split anywhere inside the query: the chunk that ends it is cut at its end.
+        let (head, tail) = chunk.split_at(5);
+        assert_eq!(plan(&mut a, &mut up, head), forward(5, false));
+        assert_eq!(plan(&mut a, &mut up, tail), forward(query.len() - 5, true));
+        assert!(a.armed.is_none(), "claimed");
+    }
+
+    #[test]
+    fn a_cut_after_a_needle_forwards_through_its_last_byte() {
+        let Request(target) = Request::containing("POST /v1");
+        let mut a = armed(Cut::AfterRequest(target));
+        let mut up = Upstream::new();
+        let first = b"GET / x\r\n\r\nPOS";
+        assert_eq!(plan(&mut a, &mut up, first), forward(first.len(), false));
+        assert_eq!(plan(&mut a, &mut up, b"T /v1/x HTTP/1.1"), forward(5, true));
     }
 
     fn frame(start: u64, end: u64, id: u8) -> Frame {

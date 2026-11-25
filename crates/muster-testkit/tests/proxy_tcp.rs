@@ -727,3 +727,50 @@ async fn an_rpc_in_a_text_frame_claims_no_cut() {
     assert!(proxy.cut_is_armed(), "nothing matched");
     assert_eq!(proxy.cuts(), 0);
 }
+
+/// `{"id": id, "method": "query", "params": [text]}` in CBOR, as the SDK sends a query.
+fn rpc_query(id: u8, text: &str) -> Vec<u8> {
+    let mut m = rpc_request(id, "query");
+    m[0] = 0xa3;
+    m.push(0x66);
+    m.extend_from_slice(b"params");
+    m.extend_from_slice(&[0x81, 0x78, u8::try_from(text.len()).unwrap()]);
+    m.extend_from_slice(text.as_bytes());
+    m
+}
+
+/// A cut after a request is keyed on the request, not on what came before it: a ping and a
+/// read on the same connection, sent after the arming, don't move it. The server gets the
+/// whole query and nothing after it, and the client is closed with no answer.
+#[tokio::test]
+async fn cut_after_a_query_forwards_it_whole_and_nothing_after_whatever_came_before() {
+    let (upstream, seen) = recording_server().await;
+    let proxy = FaultProxy::start(upstream).await.unwrap();
+    let mut client = TcpStream::connect(proxy.addr()).await.unwrap();
+    assert_eq!(ask(&mut client, UPGRADE).await, b"ok");
+    proxy.cut_after(Request::surreal_query("CREATE probe:slow"));
+
+    let mut before = ws_frame(&rpc_request(1, "health"), true);
+    before.extend(ws_frame(&rpc_query(2, "SELECT * FROM probe"), true));
+    assert_eq!(ask(&mut client, &before).await, b"ok");
+    assert!(proxy.cut_is_armed(), "neither is the query");
+    let query = ws_frame(&rpc_query(3, "SLEEP 100ms; CREATE probe:slow"), true);
+    let mut rest = query.clone();
+    rest.extend(ws_frame(&rpc_request(4, "health"), true));
+    client.write_all(&rest).await.unwrap();
+    assert_eq!(
+        until_closed(&mut client, SECOND).await.as_deref(),
+        Some(&b""[..])
+    );
+    let mut expected = UPGRADE.to_vec();
+    expected.extend(&before);
+    expected.extend(&query);
+    eventually("the server to receive the query", || {
+        *seen.lock().unwrap() == expected
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(*seen.lock().unwrap(), expected, "nothing after the query");
+    assert_eq!(proxy.cuts(), 1);
+    assert!(!proxy.cut_is_armed());
+}
