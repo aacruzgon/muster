@@ -438,8 +438,9 @@ pub struct Task {
     claim_epoch: ClaimEpoch,
 }
 
-/// Something Muster never writes, found as it is read: a bug (exit 9). A task record whose
-/// fields contradict each other, or a project that stores a remote no `RepoRemote` parses.
+/// Something Muster never does, found as it happens: a bug (exit 9). A task record whose
+/// fields contradict each other, a project that stores a remote no `RepoRemote` parses, or a
+/// query of the store's that would change the schema.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum InvariantViolation {
@@ -463,6 +464,10 @@ pub enum InvariantViolation {
     /// A last claim from after the task's current epoch, or not before a live claim.
     #[error("last claim's epoch is later than the task's")]
     LastClaimEpoch,
+    /// A query with a `DEFINE`, `ALTER` or `REMOVE` statement, which the store refuses
+    /// before sending it: only migrations change the schema.
+    #[error("a store query holds a schema statement")]
+    SchemaStatement,
 }
 
 impl Task {
