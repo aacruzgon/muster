@@ -1,0 +1,86 @@
+# The host's CI budget
+
+The Debian PC (`acruzdebian`, 62 GB, 8 cores and 16 threads) runs the self-hosted CI runners of several repositories, as well as the user's own work: the Rex agents' cargo builds, `musterd` and SurrealDB. GitHub schedules each repository's jobs on its own and never coordinates them across repositories, so caps set per project only add up. On 2026-11-24 they added up to more than the machine. This note is for whoever sets up CI runners on the PC, in any repository. It describes the one budget they all share.
+
+## The slices
+
+```text
+-.slice
+├── system.slice
+├── user.slice                    the user's sessions and agents
+└── ci.slice                      every project's CI: MemoryHigh=40G, MemoryMax=44G, CPUWeight=20, IOWeight=20
+    ├── ci-muster.slice           aacruzgon/muster: 20G for its three runners
+    └── ci-<project>.slice        one per project, with optional caps of its own
+```
+
+- **`ci.slice`** is the parent, and its caps hold for every CI runner on the host together. It is installed by the first setup that needs it (Muster's [`setup-runner.sh`](setup-runner.sh)) only if `/etc/systemd/system/ci.slice` is missing. No setup rewrites it: the file says so in its header. Its CPU and I/O weights of 20 against the default 100 of `system.slice` and `user.slice` mean CI uses idle capacity and yields to everything else.
+- **A child per project**, named `ci-<project>.slice`. A dash in a slice name is a level of the tree ([systemd.slice(5)](https://www.freedesktop.org/software/systemd/man/latest/systemd.slice.html)), so `ci-muster.slice` is a child of `ci.slice`. Keep `<project>` free of dashes: `ci-cs4470-ed.slice` would be a grandchild, under an implicit `ci-cs4470.slice`. Use one word, such as `ci-cs4470.slice` or `ci-hfs.slice`.
+- **A child's own caps are optional.** A child with a `MemoryMax=` of its own keeps one project's runners from taking the whole budget. A child without one shares the parent's. Weights in a child are relative to its siblings only, so equal weights share CI's part of the CPU evenly between projects.
+
+### Why `MemoryHigh` sits below `MemoryMax`
+
+`MemoryHigh=` is a soft limit. Once the slice's processes use more than that, the kernel reclaims their memory hard and throttles their allocations, so CI slows down. `MemoryMax=` is the hard limit. There the kernel's OOM killer kills a process in the slice, and that fails a job. The 4 GB between them let a burst, such as two big links landing at once, slow CI instead of failing it, and the user's work outside `ci.slice` keeps its memory either way. The two caps leave 18 GB of the 62 GB for everything else.
+
+Page cache counts too. Near either limit, the kernel evicts the cached files that CI's own processes are reading. On 2026-11-24 that is what stalled Muster's links for hours: three jobs each ran 16 compiles and links inside a 16 GB slice, and the kernel evicted the linkers' input files as fast as they were read. A cap keeps CI from taking the machine. It doesn't make an overcommitted CI fast. That needs fewer builds at once, which is what the ledger below is for.
+
+### Changing the budget
+
+On the host:
+
+```sh
+sudo systemctl edit ci.slice        # e.g. [Slice] MemoryHigh=36G and MemoryMax=40G, in a drop-in
+systemctl show -p MemoryHigh -p MemoryMax -p CPUWeight -p IOWeight ci.slice
+cat /sys/fs/cgroup/ci.slice/memory.high /sys/fs/cgroup/ci.slice/memory.max
+```
+
+The drop-in (`/etc/systemd/system/ci.slice.d/override.conf`) applies at once, to running jobs too, and outlives every project's setup script, because none of them touches it. Tell the other projects' orchestrators when you change it, and update the ledger.
+
+## Adding a project's runners
+
+1. **`ci.slice`.** If `/etc/systemd/system/ci.slice` is missing, install it with the contents that Muster's `setup-runner.sh` writes (step 7), header included. Never overwrite an existing one.
+2. **The child slice**, `/etc/systemd/system/ci-<project>.slice`, with the project's own caps if it wants any:
+
+   ```ini
+   [Unit]
+   Description=CI runners for <owner>/<repo>
+   Before=slices.target
+
+   [Slice]
+   MemoryMax=16G
+   MemorySwapMax=0
+   TasksMax=8192
+   ```
+
+3. **Register the runner** as usual: `config.sh --url https://github.com/<owner>/<repo> --name <name> --labels <labels>`, with a registration token from `gh api -X POST repos/<owner>/<repo>/actions/runners/registration-token --jq .token`.
+4. **Put its unit in the child**: `Slice=ci-<project>.slice` in the unit's `[Service]` section. If your setup writes the unit itself, write the line there. For a unit made by the runner's `svc.sh install`, use a drop-in, since `svc.sh` rewrites its own file: `sudo systemctl edit actions.runner.<owner>-<repo>.<name>.service`, then add `[Service]` and `Slice=ci-<project>.slice`.
+   A runner whose jobs run their containers through a rootless Docker daemon has two places to move. The containers run under that daemon, in the runner user's own systemd instance (`user@<uid>.service`, in `user-<uid>.slice` under `user.slice`), not in the runner's unit, so `Slice=` on the unit doesn't move them, and their memory counts in `user-<uid>.slice`, outside `ci.slice`. `systemd-cgls -u user-<uid>.slice` shows the daemon's `docker.service` and its containers.
+5. `sudo systemctl daemon-reload`, then `sudo systemctl restart <unit>`, and check: `systemctl show -p Slice <unit>` names the child, and `systemd-cgls /ci.slice` shows the runner under it.
+6. **Add the project's row to the ledger** below, through a pull request in aacruzgon/muster, or by asking its orchestrator.
+
+### Moving a runner that is already running
+
+The same steps 1, 2 and 4, then `sudo systemctl daemon-reload` (`systemctl edit` does it for you) and restart the runner, but only once its current job has finished: without the reload, the restart starts the unit on its old settings, in its old slice. Restarting a runner cancels its job. While a job runs, its `Runner.Worker` process is in the unit's cgroup (`systemctl show -p ControlGroup <unit>`). A unit keeps running in its old slice until it is restarted. Once no process is left in the old slice (`systemd-cgls` shows it empty), `sudo systemctl stop <old>.slice`, delete its file if it had one, and `sudo systemctl daemon-reload`. Stopping a slice stops every unit still in it, so check that it is empty first. Muster's `setup-runner.sh` does all of this for its own runners (steps 7, 9 and 10).
+
+## Removing a project's runners
+
+1. On the host, for each runner: `sudo systemctl stop <unit>`. Then, in the runner's folder, `sudo ./svc.sh uninstall` if `svc.sh` installed the unit. Otherwise disable the unit and delete its file and drop-ins.
+2. Unregister it: `./config.sh remove --token <token>`, as the runner's user, with a removal token from `gh api -X POST repos/<owner>/<repo>/actions/runners/remove-token --jq .token`. You can also remove it in the repository's settings (Actions > Runners).
+3. Once none of the project's units is left, delete `/etc/systemd/system/ci-<project>.slice` and run `sudo systemctl daemon-reload`.
+4. Delete the project's row from the ledger.
+
+`ci.slice` and the other projects' children are unaffected: removing a child changes neither the parent's caps nor anyone else's. Leave `ci.slice` in place, even when the last project goes. It costs nothing empty, and the next setup expects it.
+
+## The ledger
+
+One row per project with runners on the PC. **Rule of thumb:** add up, over every project, the heavy runners times the build jobs each of their jobs runs at once (`CARGO_BUILD_JOBS`, `make -j` and so on). Each of those processes can take 1 GB or more: a rustc of a big crate, or a linker of a binary that links SurrealDB, at about 0.7 GB with line-tables-only debug info. The total should fit in `ci.slice`'s `MemoryHigh` (40 GB) with room to spare, and stay near the 16 threads. GitHub doesn't coordinate jobs across repositories, so this sum is the only thing that keeps every project's CI from peaking at once past the budget.
+
+**Muster's numbers.** A cold `check` was measured on the PC on 2026-11-24, with CI's settings (4 build jobs, line-tables-only debug info, no incremental compilation), sampled every half second. clippy peaked at 4.5 GiB of anonymous memory (6.2 GiB with page cache), and the test build at 6.8 GiB (9.9 GiB). The two run one after the other, so a job peaks at the test build. One rustc, on `surrealdb_core`, reaches about 6.3 GiB by itself, so `CARGO_BUILD_JOBS` bounds the number of processes, not their size. Two heavy runners building from cold at once come to about 13.6 GiB of anonymous memory, plus well under 1 GiB for `deny` or `links` on the third runner. That would fit in 16G, but would leave under 2 GiB for the linkers' inputs in the page cache, which is how the 2026-11-24 stall began. So `ci-muster.slice` is 20G: 2 × 9.9 GiB, the two cold jobs with their page cache, and still well inside `ci.slice`. Each runner's own 12G covers one job's 9.9 GiB. To change it, edit `SLICE_MEMORY_MAX` in `setup-runner.sh` and run the script again. A drop-in from `systemctl edit ci-muster.slice` wouldn't last, because the script sets Muster's slice back to its own value on every run.
+
+The rows other than Muster's show what runs on the PC now, read with `systemctl show` on 2026-11-24, and are for those projects' orchestrators to complete as they move under `ci.slice`.
+
+| Project | Runner services (`actions.runner.<owner>-<repo>.*`) | Child slice and caps | Heavy runners | Build jobs per job | Heavy × jobs |
+| --- | --- | --- | --- | --- | --- |
+| aacruzgon/muster | `debian-muster-ci`, `-2`, `-3` (user `muster-ci`) | `ci-muster.slice`: `MemoryMax=20G` for all three (above), `MemorySwapMax=0`, `TasksMax=8192`; 12G per runner | 2 (instances 1 and 2, label `heavy`, which `check` requires) | `CARGO_BUILD_JOBS=4` | 8 |
+| aacruzgon/cs4471-dynamism | `alan-debian-ci`, `-ci-2`, `-ci-3` (user `dynamism-ci`) in `system-dynamismci.slice` (`MemoryMax=24G`, 12G per runner); `alan-debian-host-b` (`dynamism-runner`) and `alan-debian-images` (`dynamism-images`) in `system.slice`, 2G each; their users' rootless Docker daemons run in `user-1006.slice` (`MemoryMax=4G`) and `user-1008.slice` (`MemoryMax=8G`) | not moved yet | to fill | to fill | to fill |
+| aacruzgon/hfs-Cassandra-CS4411 | `acruzdebian`, `acruzdebian-2` (user `gh-runner`) in `system.slice`, `MemoryMax=20G` each; `gh-runner`'s rootless Docker runs in `user-1005.slice`, uncapped | not moved yet | to fill | to fill | to fill |
+| aacruzgon/cs4470-ed-simulation | `debian-cs4470-1`, `-2` (user `cs4470-ci`) in `system.slice`, uncapped | not moved yet | to fill | to fill | to fill |
