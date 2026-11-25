@@ -939,6 +939,62 @@ fn a_block_records_why_and_since_and_ends_the_claim() {
     });
 }
 
+/// A reaped holder blocks with its token while nobody claimed the task since: the claim is
+/// revived and ended in one commit, a `revived` event with the claim's agent and epoch and no
+/// `lease_until`, then the `blocked` event, which takes it as its `before`. The claim ends
+/// released, so after an unblock the token is dead: a renewal is "lease lost".
+#[test]
+fn a_reaped_holder_blocks_reviving_its_claim_in_passing() {
+    run(|| async {
+        let Some((server, store)) = setup().await else {
+            return;
+        };
+        let id = create(&store, "relay").await;
+        let g = claim(&store, A, t0(), &id, 1).await;
+        assert_eq!(store.expire_leases(t0() + secs(1)).await.unwrap().len(), 1);
+        let task = block(
+            &store,
+            A,
+            t0() + secs(5),
+            blocking(&id, Credential::Token(g.token.clone())),
+        )
+        .await
+        .unwrap();
+        assert_eq!(task.status(), Status::Blocked);
+        let last = task.last_claim().unwrap();
+        assert_eq!(
+            (last.agent.clone(), last.ended, last.epoch),
+            (agent(A), ClaimEnd::Released, g.epoch)
+        );
+        let history = events(&server, &id).await;
+        assert_eq!(
+            verbs(&history),
+            ["created", "claimed", "expired", "revived", "blocked"]
+        );
+        let (revived, blocked) = (&history[3], &history[4]);
+        let want = json!({"status": "in_progress", "claim": {"agent": A, "epoch": 1}});
+        assert_eq!(revived["before"], json!({"status": "open"}));
+        assert_eq!(
+            revived["after"], want,
+            "no lease_until: its lease isn't known"
+        );
+        assert_eq!(blocked["before"], want);
+        assert_eq!(blocked["actor"], A);
+        assert_eq!(
+            (&revived["task_seq"], &blocked["task_seq"]),
+            (&json!(0), &json!(1))
+        );
+        assert_eq!(blocked["task_rev"], revived["task_rev"]);
+
+        let _ = unblock(&store, t0() + secs(6), &id).await.unwrap();
+        let e = store
+            .renew(&at(A, t0() + secs(7)), &id, &g.token, lease(60), &response)
+            .await
+            .unwrap_err();
+        assert_eq!(lost(&e), LeaseLost::Released);
+    });
+}
+
 /// `block --force` of a task another agent holds: the event names the caller, `before` the
 /// holder, the claim ends as released, and without `--force` the caller is "already claimed".
 #[test]
@@ -1554,6 +1610,150 @@ fn a_claim_of_a_child_conflicts_with_a_block_or_reopen_of_its_parent() {
                     pause.calls(),
                     want,
                     "reopening {reopening}, bump {bump}: the claim ran {want} times"
+                );
+            }
+        }
+    });
+}
+
+/// A reaped holder closes its task with its token, which revives the claim in passing, while
+/// `reopen a` commits, and `a` blocks the task: the reopen bumps the task, so the close
+/// conflicts, and its retry reads `a` open and answers "lease lost", the task no longer
+/// claimable. The control, the reopen written without the bump, lets the close revive a claim
+/// on a task whose blocker is open.
+#[test]
+fn a_revival_in_passing_never_commits_after_a_blocker_reopens() {
+    run(|| async {
+        let Some((server, store)) = setup().await else {
+            return;
+        };
+        for bump in [true, false] {
+            let a = create(&store, "a").await;
+            let b = create(&store, "b").await;
+            link(&store, LinkKind::Blocks, &a, &b).await;
+            let _ = close(
+                &store,
+                ORCH,
+                t0(),
+                closing(&a, Credential::NoToken, Outcome::Wontfix, None),
+            )
+            .await
+            .unwrap();
+            let g = claim(&store, A, t0(), &b, 1).await;
+            assert_eq!(store.expire_leases(t0() + secs(1)).await.unwrap().len(), 1);
+
+            let now = t0() + secs(5);
+            let pause = Pause::new();
+            let p = pause.clone();
+            let (s, task, token) = (store.clone(), b.clone(), g.token.clone());
+            let closing_task = tokio::spawn(async move {
+                let respond = move |t: &Task| {
+                    p.hold();
+                    response(t)
+                };
+                let request = closing(&task, Credential::Token(token), Outcome::Done, Some("done"));
+                s.close(&at(A, now), request, &respond).await
+            });
+            pause.reached().await;
+            if bump {
+                let _ = reopen(&store, now, &a).await.unwrap();
+            } else {
+                server
+                    .sql(&by_hand(&a, "status = 'open', outcome = NONE"))
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(
+                stored(&server, &a).await["status"],
+                "open",
+                "the reopen committed while the close held its snapshot"
+            );
+            pause.release().await;
+            let result = closing_task.await.unwrap();
+            assert_eq!(pause.calls(), 1, "bump {bump}: the close decided once");
+            let task = store.task(&b).await.unwrap();
+            if bump {
+                let e = result.unwrap_err();
+                assert!(
+                    matches!(
+                        e,
+                        StoreError::LeaseLost(LeaseLost::NoLongerClaimable {
+                            why: NotReady::WaitingOnBlockers { open: 1 }
+                        })
+                    ),
+                    "{e:?}"
+                );
+                assert_eq!(task.status(), Status::Open);
+                assert_eq!(task.last_claim().unwrap().ended, ClaimEnd::Expired);
+            } else {
+                let _ = fresh(result.unwrap());
+                assert_eq!(task.status(), Status::Closed, "the control shows the skew");
+            }
+        }
+    });
+}
+
+/// A reaped holder renews, which revives its claim, while `defer p` of its task's parent
+/// commits: the deferral bumps the child, so the renewal conflicts, and its retry reads the
+/// parent deferred and answers "lease lost". The control, the deferral written without the
+/// bump, lets the renewal revive a claim on a task whose parent is deferred.
+#[test]
+fn a_revival_never_commits_after_its_parent_is_deferred() {
+    run(|| async {
+        let Some((server, store)) = setup().await else {
+            return;
+        };
+        let until = t0() + secs(3600);
+        for bump in [true, false] {
+            let p = create(&store, "p").await;
+            let c = create(&store, "c").await;
+            link(&store, LinkKind::ParentOf, &p, &c).await;
+            let g = claim(&store, A, t0(), &c, 1).await;
+            assert_eq!(store.expire_leases(t0() + secs(1)).await.unwrap().len(), 1);
+
+            let now = t0() + secs(5);
+            let pause = Pause::new();
+            let held = pause.clone();
+            let (s, task, token) = (store.clone(), c.clone(), g.token.clone());
+            let renewing = tokio::spawn(async move {
+                let respond = move |r: &muster_store::Renewed| {
+                    held.hold();
+                    response(r)
+                };
+                s.renew(&at(A, now), &task, &token, lease(60), &respond)
+                    .await
+            });
+            pause.reached().await;
+            if bump {
+                let _ = defer(&store, now, &p, Some(until)).await.unwrap();
+            } else {
+                server
+                    .sql(&by_hand(&p, &format!("defer_until = d'{until}'")))
+                    .await
+                    .unwrap();
+            }
+            pause.release().await;
+            let result = renewing.await.unwrap();
+            assert_eq!(pause.calls(), 1, "bump {bump}: the renewal decided once");
+            let task = store.task(&c).await.unwrap();
+            if bump {
+                let e = result.unwrap_err();
+                assert!(
+                    matches!(
+                        e,
+                        StoreError::LeaseLost(LeaseLost::NoLongerClaimable {
+                            why: NotReady::ParentDeferred { until: u }
+                        }) if u == until
+                    ),
+                    "{e:?}"
+                );
+                assert_eq!(task.status(), Status::Open);
+            } else {
+                let _ = fresh(result.unwrap());
+                assert_eq!(
+                    task.status(),
+                    Status::InProgress,
+                    "the control shows the skew"
                 );
             }
         }
