@@ -503,12 +503,13 @@ fn a_claim_by_another_agent_of_a_live_lease_is_already_claimed_and_writes_nothin
         assert_eq!(e.exit_code(), ExitCode::AlreadyClaimed);
         assert_eq!(rev(&server, &id).await, before);
         assert_eq!(event_count(&server).await, n);
-        // The refused claim stored no idempotency record: only the winner's is there.
+        // The refused claim stored no idempotency record: only the winner's is there, beside
+        // the setup's project and the create.
         let requests = one(&server, "SELECT VALUE id FROM request;").await;
         assert_eq!(
             requests.as_array().unwrap().len(),
-            2,
-            "the create and the claim"
+            3,
+            "the project, the create and the claim"
         );
     });
 }
