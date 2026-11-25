@@ -11,6 +11,7 @@ use muster_core::{
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 
+use crate::Growing;
 use crate::body::ImportFormat;
 use crate::schema;
 use crate::view::{HistoryView, LinkView, NoteView, ProjectView, TaskView};
@@ -144,7 +145,7 @@ pub struct SearchHitView {
     pub task: TaskView,
     /// Where it matched.
     #[schema(schema_with = schema::search_fields)]
-    pub matched: BTreeSet<SearchField>,
+    pub matched: BTreeSet<Growing<SearchField>>,
 }
 
 /// A list of tasks: `ready` and `list`.
@@ -257,7 +258,9 @@ pub struct ImportReport {
 
 /// One line of `GET /v1/export` (`application/x-ndjson`), and of a Muster import: a view
 /// with a `record` field naming which. The view is open, as every view is, so a line from
-/// a newer Muster reads here with the fields this version doesn't know ignored.
+/// a newer Muster reads here with the fields this version doesn't know ignored, and a
+/// value of a set that grew kept as [`Growing::Unknown`], which an import (Phase 4) can't
+/// store and must refuse.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case", tag = "record")]
 pub enum ExportLine {
@@ -333,7 +336,8 @@ pub enum DoctorCheck {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct CheckResult {
     /// The check.
-    pub check: DoctorCheck,
+    #[schema(value_type = DoctorCheck)]
+    pub check: Growing<DoctorCheck>,
     /// How it came out.
     pub level: CheckLevel,
     /// What was found, in words.

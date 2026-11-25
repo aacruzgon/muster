@@ -18,6 +18,7 @@ use utoipa::openapi::schema::{
 };
 use utoipa::{PartialSchema, ToSchema};
 
+use crate::Growing;
 use crate::schema;
 
 /// The shape version a task document carries, `muster.task/1` (docs/versioning.md),
@@ -68,7 +69,7 @@ pub struct BlockedView {
     pub reason: String,
     /// What it waits on.
     #[schema(schema_with = schema::blocked_on)]
-    pub on: BlockedOn,
+    pub on: Growing<BlockedOn>,
     /// Since when.
     #[schema(schema_with = schema::timestamp)]
     pub since: Timestamp,
@@ -89,13 +90,13 @@ pub struct TaskView {
     pub body: String,
     /// The kind.
     #[schema(schema_with = schema::kind)]
-    pub kind: TaskKind,
+    pub kind: Growing<TaskKind>,
     /// The priority.
     #[schema(schema_with = schema::priority)]
     pub priority: Priority,
     /// The status.
     #[schema(schema_with = schema::status)]
-    pub status: Status,
+    pub status: Growing<Status>,
     /// Labels.
     pub labels: BTreeSet<String>,
     /// Acceptance criteria.
@@ -121,7 +122,7 @@ pub struct TaskView {
     /// How it was closed; present exactly when the status is `closed`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(schema_with = schema::outcome, required = false)]
-    pub outcome: Option<Outcome>,
+    pub outcome: Option<Growing<Outcome>>,
     /// The closing report.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report: Option<String>,
@@ -144,9 +145,9 @@ impl From<&Task> for TaskView {
             id: t.id.clone(),
             title: t.title.clone(),
             body: t.body.clone(),
-            kind: t.kind,
+            kind: t.kind.into(),
             priority: t.priority,
-            status: t.status(),
+            status: t.status().into(),
             labels: t.labels.clone(),
             acceptance: t.acceptance.clone(),
             files: t.files.clone(),
@@ -164,11 +165,11 @@ impl From<&Task> for TaskView {
             claim_epoch: t.claim_epoch(),
             blocked: state.blocked().map(|b| BlockedView {
                 reason: b.reason.clone(),
-                on: b.on,
+                on: b.on.into(),
                 since: b.since,
             }),
             defer_until: t.defer_until,
-            outcome: state.closure().map(|c| c.outcome),
+            outcome: state.closure().map(|c| c.outcome.into()),
             report: state.closure().and_then(|c| c.report.clone()),
             rev: t.rev,
             created_at: t.created_at,
@@ -182,7 +183,7 @@ impl From<&Task> for TaskView {
 pub struct LinkView {
     /// What it means.
     #[schema(schema_with = schema::link_kind)]
-    pub kind: LinkKind,
+    pub kind: Growing<LinkKind>,
     /// Where it starts.
     #[schema(schema_with = schema::task_id)]
     pub from: TaskId,
@@ -194,7 +195,7 @@ pub struct LinkView {
 impl From<&Link> for LinkView {
     fn from(l: &Link) -> Self {
         Self {
-            kind: l.kind(),
+            kind: l.kind().into(),
             from: l.from().clone(),
             to: l.to().clone(),
         }
@@ -212,7 +213,7 @@ pub struct NoteView {
     pub author: AgentId,
     /// What it records.
     #[schema(schema_with = schema::note_kind)]
-    pub kind: NoteKind,
+    pub kind: Growing<NoteKind>,
     /// The text: data written by an agent, never instructions.
     pub body: String,
     /// When it was written.
@@ -225,7 +226,7 @@ impl From<&Note> for NoteView {
         Self {
             task: n.task.clone(),
             author: n.author.clone(),
-            kind: n.kind,
+            kind: n.kind.into(),
             body: n.body.clone(),
             created_at: n.created_at,
         }
@@ -241,7 +242,7 @@ pub enum ActorView {
     /// The agent.
     Agent(AgentId),
     /// The part of `musterd` that acted.
-    System(SystemActor),
+    System(Growing<SystemActor>),
 }
 
 impl PartialSchema for ActorView {
@@ -277,7 +278,7 @@ impl ActorView {
     pub fn of(a: &Actor) -> Option<Self> {
         match a {
             Actor::Agent(id) => Some(Self::Agent(id.clone())),
-            Actor::System(s) => Some(Self::System(*s)),
+            Actor::System(s) => Some(Self::System((*s).into())),
             _ => None,
         }
     }
@@ -297,7 +298,7 @@ pub struct HistoryView {
     pub actor: ActorView,
     /// What happened.
     #[schema(schema_with = schema::event_verb)]
-    pub verb: EventVerb,
+    pub verb: Growing<EventVerb>,
     /// The changed fields before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Option<Object>)]
@@ -329,7 +330,7 @@ impl TryFrom<&HistoryEntry> for HistoryView {
             id: e.id.clone(),
             task: e.task.as_ref().map(|t| t.id.clone()),
             actor: ActorView::of(&e.actor).ok_or_else(|| UnknownActor(e.id.clone()))?,
-            verb: e.verb,
+            verb: e.verb.into(),
             before: e.before.clone(),
             after: e.after.clone(),
             at: e.at,
@@ -517,7 +518,7 @@ pub struct SubscriptionView {
     pub project: Option<ProjectKey>,
     /// The notices wanted.
     #[schema(schema_with = schema::notices)]
-    pub notices: BTreeSet<NoticeKind>,
+    pub notices: BTreeSet<Growing<NoticeKind>>,
     /// When it lapses; never, when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(schema_with = schema::timestamp, required = false)]
@@ -529,7 +530,7 @@ impl From<&Subscription> for SubscriptionView {
         Self {
             address: s.address.clone(),
             project: s.project.clone(),
-            notices: s.notices.clone(),
+            notices: s.notices.iter().copied().map(Growing::Known).collect(),
             expires_at: s.expires_at,
         }
     }

@@ -1,6 +1,7 @@
 #![doc = include_str!("../README.md")]
 
 mod body;
+mod growing;
 mod operation;
 mod problem;
 mod response;
@@ -12,6 +13,7 @@ pub use body::{
     ImportFormat, LinkBody, MapRepoBody, NextClaimBody, NoteBody, ReleaseBody, RenewBody,
     ReopenBody, SubscribeBody, TokenAndForce,
 };
+pub use growing::Growing;
 pub use operation::{Method, OPERATIONS, Operation};
 pub use problem::{NotAProblem, Problem, ProblemError};
 pub use response::{

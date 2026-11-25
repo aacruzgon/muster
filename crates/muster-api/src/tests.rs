@@ -171,7 +171,7 @@ fn a_blank_search_is_refused_before_the_database() {
 fn a_note_hit_is_shown_as_its_task_with_where_it_matched() {
     let hit = SearchHitView {
         task: TaskView::from(&held_task()),
-        matched: [muster_core::SearchField::Notes].into(),
+        matched: [muster_core::SearchField::Notes.into()].into(),
     };
     let json = serde_json::to_value(SearchResults { hits: vec![hit] }).unwrap();
     assert_eq!(json["hits"][0]["task"]["id"], "uwb-17");
@@ -373,7 +373,7 @@ fn a_repo_view_is_read_open_in_a_response_and_closed_in_a_request() {
 #[test]
 fn an_actor_view_is_an_agent_or_the_system_and_nothing_else() {
     let agent = ActorView::Agent("mac:w1".parse().unwrap());
-    let system = ActorView::System(muster_core::SystemActor::Reaper);
+    let system = ActorView::System(muster_core::SystemActor::Reaper.into());
     assert_eq!(
         serde_json::to_value(&agent).unwrap(),
         serde_json::json!({"agent": "mac:w1"})
@@ -386,13 +386,20 @@ fn an_actor_view_is_an_agent_or_the_system_and_nothing_else() {
         let back: ActorView = serde_json::from_value(serde_json::to_value(&view).unwrap()).unwrap();
         assert_eq!(back, view);
     }
+    // A part of `musterd` added after this build is kept by name.
+    let newer: ActorView =
+        serde_json::from_value(serde_json::json!({"system": "notifier"})).unwrap();
+    assert_eq!(
+        newer,
+        ActorView::System(Growing::Unknown("notifier".into()))
+    );
     // Neither, both, and an extra field are all refused: an actor's one field is its form.
     for bad in [
         serde_json::json!({}),
         serde_json::json!({"agent": "mac:w1", "system": "reaper"}),
         serde_json::json!({"agent": "mac:w1", "extra": 1}),
         serde_json::json!({"system": "reaper", "extra": 1}),
-        serde_json::json!({"system": "nobody"}),
+        serde_json::json!({"system": 7}),
     ] {
         assert!(
             serde_json::from_value::<ActorView>(bad.clone()).is_err(),
@@ -436,7 +443,7 @@ fn a_history_entry_shows_who_made_it() {
     assert_eq!(by_agent.actor, ActorView::Agent("mac:w1".parse().unwrap()));
     assert_eq!(
         by_reaper.actor,
-        ActorView::System(muster_core::SystemActor::Reaper)
+        ActorView::System(muster_core::SystemActor::Reaper.into())
     );
 }
 
@@ -481,7 +488,7 @@ fn the_hand_written_schemas_name_exactly_the_fields_serde_writes() {
     assert_eq!(fitted.len(), arms("RepoView").len());
     let actors = [
         ActorView::Agent("mac:w1".parse().unwrap()),
-        ActorView::System(muster_core::SystemActor::Reaper),
+        ActorView::System(muster_core::SystemActor::Reaper.into()),
     ];
     let fitted: BTreeSet<_> = actors
         .iter()
@@ -528,28 +535,28 @@ type Reader = fn(Value) -> Result<Value, String>;
 fn every_response() -> Vec<(&'static str, Value, Reader)> {
     let held = TaskView::from(&held_task());
     let mut closed = held.clone();
-    closed.status = muster_core::Status::Closed;
+    closed.status = muster_core::Status::Closed.into();
     closed.claim = None;
-    closed.outcome = Some(muster_core::Outcome::Done);
+    closed.outcome = Some(muster_core::Outcome::Done.into());
     closed.report = Some("fixed".into());
     closed.defer_until = Some(t0());
     let mut blocked = held.clone();
-    blocked.status = muster_core::Status::Blocked;
+    blocked.status = muster_core::Status::Blocked.into();
     blocked.claim = None;
     blocked.blocked = Some(BlockedView {
         reason: "waits on the PC".into(),
-        on: muster_core::BlockedOn::External,
+        on: muster_core::BlockedOn::External.into(),
         since: t0(),
     });
     let link = LinkView {
-        kind: muster_core::LinkKind::Blocks,
+        kind: muster_core::LinkKind::Blocks.into(),
         from: "uwb-17".parse().unwrap(),
         to: "uwb-18".parse().unwrap(),
     };
     let note = NoteView {
         task: "uwb-17".parse().unwrap(),
         author: "mac:w1".parse().unwrap(),
-        kind: muster_core::NoteKind::Finding,
+        kind: muster_core::NoteKind::Finding.into(),
         body: "it drops frames".into(),
         created_at: t0(),
     };
@@ -557,14 +564,14 @@ fn every_response() -> Vec<(&'static str, Value, Reader)> {
         id: "ev1".parse().unwrap(),
         task: Some("uwb-17".parse().unwrap()),
         actor: ActorView::Agent("mac:w1".parse().unwrap()),
-        verb: muster_core::EventVerb::Edited,
+        verb: muster_core::EventVerb::Edited.into(),
         before: Some(json!({"title": "old"})),
         after: Some(json!({"title": "new"})),
         at: t0(),
     };
     let by_reaper = HistoryView {
-        actor: ActorView::System(muster_core::SystemActor::Reaper),
-        verb: muster_core::EventVerb::Expired,
+        actor: ActorView::System(muster_core::SystemActor::Reaper.into()),
+        verb: muster_core::EventVerb::Expired.into(),
         ..by_agent.clone()
     };
     let project = ProjectView {
@@ -585,12 +592,12 @@ fn every_response() -> Vec<(&'static str, Value, Reader)> {
     let subscription = SubscriptionView {
         address: "mac:alancruz-ad".parse().unwrap(),
         project: Some("uwb".parse().unwrap()),
-        notices: muster_core::NoticeKind::DEFAULT.into(),
+        notices: muster_core::NoticeKind::DEFAULT.map(Growing::Known).into(),
         expires_at: Some(t0()),
     };
     let doctor = DoctorReport {
         checks: vec![CheckResult {
-            check: DoctorCheck::Database,
+            check: DoctorCheck::Database.into(),
             level: CheckLevel::Ok,
             detail: "4.0.1".into(),
         }],
@@ -612,8 +619,8 @@ fn every_response() -> Vec<(&'static str, Value, Reader)> {
                 hits: vec![SearchHitView {
                     task: held.clone(),
                     matched: [
-                        muster_core::SearchField::Title,
-                        muster_core::SearchField::Notes,
+                        muster_core::SearchField::Title.into(),
+                        muster_core::SearchField::Notes.into(),
                     ]
                     .into(),
                 }],
@@ -950,6 +957,129 @@ fn the_document_leaves_answers_open_and_closes_request_bodies() {
 }
 
 #[test]
+fn a_value_a_newer_server_added_is_kept_by_name() {
+    let mut task = serde_json::to_value(TaskView::from(&held_task())).unwrap();
+    task["status"] = json!("frozen");
+    task["kind"] = json!("spike");
+    task["outcome"] = json!("merged");
+    task["blocked"] = json!({"reason": "r", "on": "a_machine", "since": "2026-11-24T00:00:00Z"});
+    let view: TaskView = serde_json::from_value(task.clone()).unwrap();
+    assert_eq!(view.status, Growing::Unknown("frozen".into()));
+    assert_eq!(view.kind, Growing::Unknown("spike".into()));
+    assert_eq!(view.outcome, Some(Growing::Unknown("merged".into())));
+    assert_eq!(
+        view.blocked.as_ref().unwrap().on,
+        Growing::Unknown("a_machine".into())
+    );
+    // Passed on, the names are as the server sent them.
+    assert_eq!(serde_json::to_value(&view).unwrap(), task);
+    assert_eq!(view.status.to_string(), "frozen (unknown)");
+    assert_eq!(view.claim_epoch.get(), 2);
+
+    let event = json!({
+        "id": "ev1", "actor": {"system": "notifier"}, "verb": "archived",
+        "at": "2026-11-24T00:00:00Z"
+    });
+    let read: HistoryView = serde_json::from_value(event.clone()).unwrap();
+    assert_eq!(read.verb, Growing::Unknown("archived".into()));
+    assert_eq!(
+        read.actor,
+        ActorView::System(Growing::Unknown("notifier".into()))
+    );
+    assert_eq!(serde_json::to_value(&read).unwrap(), event);
+
+    for (json, read) in [
+        (
+            json!({"kind": "mirrors", "from": "uwb-1", "to": "uwb-2"}),
+            reread::<LinkView> as Reader,
+        ),
+        (
+            json!({"task": "uwb-1", "author": "mac:w1", "kind": "plan", "body": "b",
+                   "created_at": "2026-11-24T00:00:00Z"}),
+            reread::<NoteView>,
+        ),
+        (
+            json!({"address": "mac:w1", "notices": ["ready", "digest"]}),
+            reread::<SubscriptionView>,
+        ),
+        (
+            json!({"task": task, "matched": ["title", "labels"]}),
+            reread::<SearchHitView>,
+        ),
+        (
+            json!({"checks": [{"check": "backup_age", "level": "warn", "detail": "d"}]}),
+            reread::<DoctorReport>,
+        ),
+    ] {
+        assert_eq!(read(json.clone()).as_ref(), Ok(&json));
+    }
+
+    // The sets that don't grow in `/v1` still refuse a value they don't know: the claim
+    // protocol's answers, a check's level, which decides `muster doctor`'s exit, and the
+    // task document's shape, which a parser checks.
+    let mut shape = serde_json::to_value(TaskView::from(&held_task())).unwrap();
+    shape["schema"] = json!("muster.task/2");
+    assert!(serde_json::from_value::<TaskView>(shape).is_err());
+    let mut ended = serde_json::to_value(TaskView::from(&held_task())).unwrap();
+    ended["last_claim"]["ended"] = json!("abandoned");
+    assert!(serde_json::from_value::<TaskView>(ended).is_err());
+    let level = json!({"check": "database", "level": "meh", "detail": "d"});
+    assert!(serde_json::from_value::<CheckResult>(level).is_err());
+    let renew = json!({"lease_until": "2026-11-24T00:00:00Z", "mode": "stretched"});
+    assert!(serde_json::from_value::<RenewResponse>(renew).is_err());
+    // A request still takes only the values this build knows.
+    let note = json!({"kind": "plan", "body": "b"});
+    assert!(serde_json::from_value::<NoteBody>(note).is_err());
+    // And a value that isn't a name at all is refused, grown set or not.
+    let mut not_a_name = serde_json::to_value(TaskView::from(&held_task())).unwrap();
+    not_a_name["status"] = json!(3);
+    assert!(serde_json::from_value::<TaskView>(not_a_name).is_err());
+}
+
+#[test]
+fn a_grown_fields_schema_is_its_sets() {
+    let doc = serde_json::to_value(openapi()).unwrap();
+    let s = &doc["components"]["schemas"];
+    let names = |values: Vec<String>| json!(values);
+    for (got, want) in [
+        (
+            &s["TaskView"]["properties"]["kind"]["enum"],
+            names(schema::names(&schema::KINDS)),
+        ),
+        (
+            &s["TaskView"]["properties"]["outcome"]["enum"],
+            names(schema::names(&schema::OUTCOMES)),
+        ),
+        (
+            &s["BlockedView"]["properties"]["on"]["enum"],
+            names(schema::names(&schema::BLOCKED_ON)),
+        ),
+        (
+            &s["LinkView"]["properties"]["kind"]["enum"],
+            names(schema::names(&schema::LINK_KINDS)),
+        ),
+        (
+            &s["NoteView"]["properties"]["kind"]["enum"],
+            names(schema::names(&schema::NOTE_KINDS)),
+        ),
+        (
+            &s["HistoryView"]["properties"]["verb"]["enum"],
+            names(schema::names(&schema::EVENT_VERBS)),
+        ),
+        (
+            &s["SubscriptionView"]["properties"]["notices"]["items"]["enum"],
+            names(schema::names(&schema::NOTICE_KINDS)),
+        ),
+        (
+            &s["CheckResult"]["properties"]["check"]["$ref"],
+            json!("#/components/schemas/DoctorCheck"),
+        ),
+    ] {
+        assert_eq!(got, &want);
+    }
+}
+
+#[test]
 fn an_optional_request_field_may_be_null_or_absent() {
     let doc = serde_json::to_value(openapi()).unwrap();
     let s = &doc["components"]["schemas"];
@@ -1049,6 +1179,40 @@ fn query_parameters_keep_the_core_types_constraints() {
     assert!(required);
     // A parameter given a core type's schema is not nullable: a query has no `null`.
     assert!(param::<ReadyParams>("project").0["type"].is_string());
+}
+
+mod growing_names {
+    use proptest::prelude::*;
+    use proptest::test_runner::{Config as ProptestConfig, RngAlgorithm, RngSeed};
+
+    use crate::Growing;
+    use crate::schema::{EVENT_VERBS, names};
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 256,
+            rng_algorithm: RngAlgorithm::ChaCha,
+            rng_seed: RngSeed::Fixed(0x0A10),
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
+        /// Any name reads as a known verb exactly when it is one of the verbs' wire names,
+        /// and is written back as it came.
+        #[test]
+        fn a_name_is_known_iff_it_is_the_sets_and_is_written_back_unchanged(
+            name in prop_oneof![
+                prop::sample::select(names(&EVENT_VERBS)),
+                "[a-z_]{0,12}",
+                ".{0,8}",
+            ],
+        ) {
+            let read: Growing<muster_core::EventVerb> =
+                serde_json::from_value(serde_json::Value::String(name.clone())).unwrap();
+            prop_assert_eq!(read.known().is_some(), names(&EVENT_VERBS).contains(&name));
+            prop_assert_eq!(serde_json::to_value(&read).unwrap(), serde_json::Value::String(name));
+        }
+    }
 }
 
 #[test]

@@ -2,6 +2,9 @@
 //! claim, a project. `--json` prints the `muster_api` view itself, so this is only for
 //! people; nothing parses it.
 //!
+//! A value of a set that grew since this CLI was built (a status, a kind, a verb) is
+//! shown by its name, marked `(unknown)` ([`muster_api::Growing`]).
+//!
 //! Times are `musterd`'s, in UTC, as RFC 3339. Nothing here prints a claim token except
 //! `claimed`, which is the one place the docs have a command print it.
 
@@ -99,21 +102,19 @@ pub(in crate::commands) fn detail(out: &mut dyn Write, d: &TaskDetail) -> io::Re
         writeln!(
             out,
             "  blocked   on {} since {}: {}",
-            serde_text(&blocked.on),
-            blocked.since,
-            blocked.reason
+            blocked.on, blocked.since, blocked.reason
         )?;
     }
     if let Some(until) = t.defer_until {
         writeln!(out, "  deferred  until {until}")?;
     }
     if let Some(outcome) = &t.outcome {
-        writeln!(out, "  outcome   {}", serde_text(outcome))?;
+        writeln!(out, "  outcome   {outcome}")?;
     }
     writeln!(
         out,
         "  kind      {}\n  priority  {}",
-        serde_text(&t.kind),
+        t.kind,
         t.priority.get()
     )?;
     if !t.labels.is_empty() {
@@ -185,27 +186,21 @@ fn list_section(out: &mut dyn Write, title: &str, items: &[String]) -> io::Resul
 }
 
 fn note_block(out: &mut dyn Write, n: &NoteView) -> io::Result<()> {
-    writeln!(
-        out,
-        "  {} {} ({}):",
-        n.created_at,
-        n.author,
-        serde_text(&n.kind)
-    )?;
+    writeln!(out, "  {} {} ({}):", n.created_at, n.author, n.kind)?;
     n.body.lines().try_for_each(|l| writeln!(out, "    {l}"))
 }
 
 fn event_line(out: &mut dyn Write, e: &HistoryView) -> io::Result<()> {
     let who = match &e.actor {
         ActorView::Agent(agent) => agent.to_string(),
-        ActorView::System(system) => serde_text(system),
+        ActorView::System(system) => system.to_string(),
     };
-    writeln!(out, "  {}  {}  {who}", e.at, serde_text(&e.verb))
+    writeln!(out, "  {}  {}  {who}", e.at, e.verb)
 }
 
 /// `uwb-1 blocks uwb-2`.
 pub(in crate::commands) fn link_text(l: &LinkView) -> String {
-    format!("{} {} {}", l.from, serde_text(&l.kind), l.to)
+    format!("{} {} {}", l.from, l.kind, l.to)
 }
 
 /// What a claim answered: the task, until when, and the token, which is the one thing a
@@ -326,6 +321,44 @@ mod tests {
         let mut out = Vec::new();
         f(&mut out).unwrap();
         String::from_utf8(out).unwrap()
+    }
+
+    /// What a newer server sends, which this CLI can't name, is shown by its name and
+    /// marked, never refused and never shown as something else.
+    #[test]
+    fn a_value_this_cli_doesnt_know_is_shown_as_unknown() {
+        let json = serde_json::json!({
+            "task": {
+                "schema": "muster.task/1", "id": "uwb-1", "title": "Fix it", "body": "",
+                "kind": "spike", "priority": 2, "status": "frozen", "labels": [],
+                "acceptance": [], "files": [], "claim_epoch": 0, "rev": 1,
+                "outcome": "merged", "added_later": true,
+                "blocked": {"reason": "r", "on": "a_machine", "since": "2026-11-24T00:00:00Z"},
+                "created_at": "2026-11-24T00:00:00Z", "updated_at": "2026-11-24T00:00:00Z"
+            },
+            "links": [{"kind": "mirrors", "from": "uwb-1", "to": "uwb-2"}],
+            "notes": [{"task": "uwb-1", "author": "mac:w1", "kind": "plan", "body": "b",
+                       "created_at": "2026-11-24T00:00:00Z"}],
+            "events": [{"id": "ev1", "actor": {"system": "notifier"}, "verb": "archived",
+                        "at": "2026-11-24T00:00:00Z"}]
+        });
+        let d: TaskDetail = serde_json::from_value(json).unwrap();
+        let shown = text(|o| detail(o, &d));
+        for marked in [
+            "status    frozen (unknown)",
+            "on a_machine (unknown) since",
+            "outcome   merged (unknown)",
+            "kind      spike (unknown)",
+            "uwb-1 mirrors (unknown) uwb-2",
+            "(plan (unknown)):",
+            "archived (unknown)  notifier (unknown)",
+        ] {
+            assert!(shown.contains(marked), "{marked:?} in\n{shown}");
+        }
+        assert!(
+            text(|o| task_list(o, std::slice::from_ref(&d.task))).contains("frozen (unknown)"),
+            "{shown}"
+        );
     }
 
     #[test]
