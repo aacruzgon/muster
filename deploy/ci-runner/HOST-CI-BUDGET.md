@@ -13,7 +13,7 @@ The Debian PC (`acruzdebian`, 62 GB, 8 cores and 16 threads) runs the self-hoste
     └── ci-<project>.slice        one per project, with optional caps of its own
 ```
 
-- **`ci.slice`** is the parent, and its caps hold for every CI runner on the host together. It is installed by the first setup that needs it (Muster's [`setup-runner.sh`](setup-runner.sh)) only if `/etc/systemd/system/ci.slice` is missing. No setup rewrites it: the file says so in its header. Its CPU and I/O weights of 20 against the default 100 of `system.slice` and `user.slice` mean CI uses idle capacity and yields to everything else.
+- **`ci.slice`** is the parent, and its caps hold for every CI runner on the host together. It is installed by the first setup that needs it (Muster's [`setup-runner.sh`](setup-runner.sh)) only if `/etc/systemd/system/ci.slice` is missing. No setup rewrites it: the file says so in its header. Its CPU weight of 20 against the default 100 of `system.slice` and `user.slice` means CI uses idle CPU and yields to everything else. Its I/O weight of 20 does nothing on the PC today ([Disk priority](#disk-priority)).
 - **A child per project**, named `ci-<project>.slice`. A dash in a slice name is a level of the tree ([systemd.slice(5)](https://www.freedesktop.org/software/systemd/man/latest/systemd.slice.html)), so `ci-muster.slice` is a child of `ci.slice`. Keep `<project>` free of dashes: `ci-cs4470-ed.slice` would be a grandchild, under an implicit `ci-cs4470.slice`. Use one word, such as `ci-cs4470.slice` or `ci-hfs.slice`.
 - **A child's own caps are optional.** A child with a `MemoryMax=` of its own keeps one project's runners from taking the whole budget. A child without one shares the parent's. Weights in a child are relative to its siblings only, so equal weights share CI's part of the CPU evenly between projects.
 
@@ -22,6 +22,10 @@ The Debian PC (`acruzdebian`, 62 GB, 8 cores and 16 threads) runs the self-hoste
 `MemoryHigh=` is a soft limit. Once the slice's processes use more than that, the kernel reclaims their memory hard and throttles their allocations, so CI slows down. `MemoryMax=` is the hard limit. There the kernel's OOM killer kills a process in the slice, and that fails a job. The 4 GB between them let a burst, such as two big links landing at once, slow CI instead of failing it, and the user's work outside `ci.slice` keeps its memory either way. The two caps leave 18 GB of the 62 GB for everything else.
 
 Page cache counts too. Near either limit, the kernel evicts the cached files that CI's own processes are reading. On 2026-11-24 that is what stalled Muster's links for hours: three jobs each ran 16 compiles and links inside a 16 GB slice, and the kernel evicted the linkers' input files as fast as they were read. A cap keeps CI from taking the machine. It doesn't make an overcommitted CI fast. That needs fewer builds at once, which is what the ledger below is for.
+
+### Disk priority
+
+**`IOWeight=` has no effect on the PC's disk today**, on `ci.slice`, on the child slices and on the units in them. The NVMe (`nvme0n1`) uses the `none` I/O scheduler and has no io.cost model, so nothing acts on the weights: CI's use of the disk is not de-prioritised, and its reads and writes compete as equals with the user's work and everything else on that disk. Making disk priority work is follow-up CI5, which is being measured. To see the two settings: `cat /sys/block/nvme0n1/queue/scheduler` and `cat /sys/fs/cgroup/io.cost.model` (empty).
 
 ### Changing the budget
 

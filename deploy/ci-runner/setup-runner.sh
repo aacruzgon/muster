@@ -39,8 +39,10 @@
 #   - systemd sandboxing: /home shows only the CI user's own home, Muster's
 #     state and configuration (/var/lib/muster, /etc/muster) are inaccessible,
 #     no privilege gain, a private /tmp, read-only system folders, other users'
-#     processes hidden, and caps on memory, CPU and I/O, for each runner and
-#     for all three together, so that the user's own work comes first
+#     processes hidden, and memory caps and CPU and I/O weights, for each
+#     runner and for all three together, so that the user's own work comes
+#     first (for the disk it doesn't: the I/O weights have no effect on this
+#     PC's NVMe today, HOST-CI-BUDGET.md "Disk priority")
 #   - a pre-job hook (job-started.sh) that logs every job and refuses other
 #     workflows and events; it is a tripwire, not the boundary
 #
@@ -105,7 +107,10 @@ HOST_TAILNET_IP6="fd7a:115c:a1e0::6439:1768"
 # The server has 62 GB and 16 threads. A cargo build of the workspace stays
 # well under this; a job that needs more fails instead of slowing the user's work.
 RUNNER_MEMORY_MAX="12G"
-# Weights, not limits: CI uses idle CPU and disk freely, but yields to the user.
+# Weights, not limits: CI uses idle CPU freely, but yields to the user. The I/O
+# weight is set too, but has no effect on this PC's NVMe today (the none
+# scheduler and no io.cost model), so CI's use of the disk is not
+# de-prioritised: follow-up CI5 (HOST-CI-BUDGET.md, "Disk priority").
 RUNNER_CPU_WEIGHT="20"
 RUNNER_IO_WEIGHT="20"
 # The host's CI budget: one slice for every project's CI runners on this PC,
