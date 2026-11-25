@@ -17,8 +17,8 @@ use std::sync::Arc;
 
 use jiff::{SignedDuration, Timestamp};
 use muster_core::{
-    Agent, AgentId, AgentKind, ExitCode, NoticeKind, Priority, Project, ProjectKey, ProjectName,
-    RemoteError, RepoMatch, Subscription, TaskKind, TaskNumber, Title,
+    Agent, AgentId, AgentKind, ExitCode, InvariantViolation, NoticeKind, Priority, Project,
+    ProjectKey, ProjectName, RepoMatch, Subscription, TaskKind, TaskNumber, Title,
 };
 use muster_store::{
     AgentReport, Missing, NewTask, RequestHash, Store, StoreError, SurrealStore, Written,
@@ -555,7 +555,8 @@ fn a_stored_remote_that_isnt_one_is_reported_naming_it() {
             .await
             .unwrap();
 
-        // Every call that returns the project fails, naming it and the text.
+        // Every call that returns the project fails as a broken invariant (exit 9); the log
+        // names the project and the text.
         let reads = [
             store.project(&key("bad")).await.map(drop),
             store.projects().await.map(drop),
@@ -569,19 +570,10 @@ fn a_stored_remote_that_isnt_one_is_reported_naming_it() {
         ];
         for read in reads {
             let e = read.unwrap_err();
-            assert_eq!(e.exit_code(), ExitCode::Unreachable, "{e:?}");
-            let StoreError::Unavailable(source) = &e else {
-                panic!("{e:?}");
-            };
-            assert_eq!(
-                source.to_string(),
-                "project bad stores a remote that isn't a remote url: \"/home/me/repo\""
-            );
-            let why = source.source().unwrap();
-            assert_eq!(
-                why.downcast_ref::<RemoteError>(),
-                Some(&RemoteError::NoHost),
-                "{why:?}"
+            assert_eq!(e.exit_code(), ExitCode::Internal, "{e:?}");
+            assert!(
+                matches!(e, StoreError::Invariant(InvariantViolation::StoredRemote)),
+                "{e:?}"
             );
         }
         // It matches nothing, so the rest goes on: lookups, and mappings elsewhere, which

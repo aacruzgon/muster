@@ -14,8 +14,8 @@
 //!   (docs/concurrency.md, "Write skew"): of two that overlap, one conflicts, and its retry
 //!   sees the other's mapping.
 //! - **A stored remote that isn't one** (written by hand, or kept from before a stricter rule)
-//!   fails every call that returns its project with [`BadMeta::Remote`], which names the
-//!   project and the text. It can equal no remote, so lookups and mappings of other
+//!   fails every call that returns its project with [`InvariantViolation::StoredRemote`]
+//!   (exit 9), logged as [`BadMeta::Remote`], which names the project and the text. It can equal no remote, so lookups and mappings of other
 //!   repositories go on past it, with a log line.
 //! - **Clocks.** A project's `created_at` is the schema's `VALUE time::now()`, the database's
 //!   clock. An agent's times are `musterd`'s: `touch_agent`'s `now`, and the time
@@ -23,8 +23,8 @@
 
 use jiff::Timestamp;
 use muster_core::{
-    Agent, AgentId, Machine, Project, ProjectKey, ProjectName, ProjectNameError, RemoteError,
-    RepoMatch, RepoRemote, Subscription, TaskNumber,
+    Agent, AgentId, InvariantViolation, Machine, Project, ProjectKey, ProjectName,
+    ProjectNameError, RemoteError, RepoMatch, RepoRemote, Subscription, TaskNumber,
 };
 use serde::{Deserialize, Serialize};
 use surrealdb::types::{Array, Datetime, RecordId, Value};
@@ -128,7 +128,14 @@ pub(crate) enum BadMeta {
 }
 
 impl From<BadMeta> for Fail {
+    /// A stored remote that isn't one is [`InvariantViolation::StoredRemote`], since every write
+    /// parses its remote, logged with the project and the text it holds, which the variant can't
+    /// carry; the rest is [`StoreError::Unavailable`].
     fn from(e: BadMeta) -> Self {
+        if let BadMeta::Remote { source, .. } = &e {
+            tracing::error!(error = %e, cause = %source, "a stored remote isn't one");
+            return Self::Store(StoreError::Invariant(InvariantViolation::StoredRemote));
+        }
         Self::Store(StoreError::Unavailable(Box::new(e)))
     }
 }
