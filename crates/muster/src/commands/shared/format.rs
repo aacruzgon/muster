@@ -239,7 +239,7 @@ pub(in crate::commands) fn renewed(
 
 /// A note that was added.
 pub(in crate::commands) fn noted(out: &mut dyn Write, n: &NoteView) -> io::Result<()> {
-    writeln!(out, "noted {} ({})", n.task, serde_text(&n.kind))
+    writeln!(out, "noted {} ({})", n.task, n.kind)
 }
 
 /// One project per line: key, name, and what maps to it.
@@ -359,6 +359,8 @@ mod tests {
             text(|o| task_list(o, std::slice::from_ref(&d.task))).contains("frozen (unknown)"),
             "{shown}"
         );
+        let note = &d.notes.as_ref().unwrap()[0];
+        assert_eq!(text(|o| noted(o, note)), "noted uwb-1 (plan (unknown))\n");
     }
 
     #[test]
