@@ -1,8 +1,9 @@
 //! `SurrealStore` through its public API, on an embedded `mem://` database: every `Store`
 //! method reaches its task's module and, until that task lands, refuses with its typed
 //! "not implemented" error, writing nothing. The reads (S2), the creates, edits and links
-//! (S3) and the claims (S4) have landed; `tests/read.rs`, `tests/write.rs`,
-//! `tests/racing_links.rs`, `tests/claim.rs` and `tests/claim_matches_mem.rs` test them.
+//! (S3), the claims (S4) and the lifecycle and notes (S5) have landed; `tests/read.rs`,
+//! `tests/write.rs`, `tests/racing_links.rs`, `tests/claim.rs`, `tests/claim_matches_mem.rs`,
+//! `tests/lifecycle.rs` and `tests/lifecycle_matches_mem.rs` test them.
 
 #[path = "support/runtime.rs"]
 mod runtime;
@@ -12,17 +13,15 @@ use std::collections::BTreeSet;
 
 use jiff::Timestamp;
 use muster_core::{
-    AgentId, AgentKind, BlockedOn, ClockCheck, Credential, ExitCode, IdempotencyKey, NoteKind,
-    NoticeKind, Outcome, ProjectKey, ProjectName, RepoMatch, SearchText, Subscription, TaskId,
-    Versionstamp,
+    AgentId, AgentKind, ClockCheck, ExitCode, IdempotencyKey, NoticeKind, ProjectKey, ProjectName,
+    RepoMatch, SearchText, Subscription, Versionstamp,
 };
-use muster_store::PendingTask::{S5, S6};
+use muster_store::PendingTask::S6;
 use muster_store::migrate::{self, MigrationReport};
 use muster_store::schema::{self, MIGRATIONS};
 use muster_store::{
-    AgentReport, BlockRequest, CloseRequest, ConnectOptions, Connection, Credentials,
-    NotImplemented, RequestHash, SchemaVersion, Store, StoreError, StoredResponse, SurrealStore,
-    WriteContext,
+    AgentReport, ConnectOptions, Connection, Credentials, NotImplemented, RequestHash,
+    SchemaVersion, Store, StoreError, StoredResponse, SurrealStore, WriteContext,
 };
 use runtime::run;
 
@@ -69,15 +68,10 @@ fn pending<T: core::fmt::Debug>(result: Result<T, StoreError>) -> NotImplemented
 }
 
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one table of every Store method, so a missing one is plain to see"
-)]
 fn every_store_method_names_the_task_that_implements_it() {
     run(|| async {
         let s = store().await;
         let c = ctx();
-        let id: TaskId = "uwb-17".parse().unwrap();
         let key: ProjectKey = "uwb".parse().unwrap();
         let agent: AgentId = "mac:w-build-3".parse().unwrap();
         let one = NonZeroU32::MIN;
@@ -100,59 +94,6 @@ fn every_store_method_names_the_task_that_implements_it() {
         let text = SearchText::new("relay").unwrap();
 
         let got = [
-            (
-                pending(
-                    s.close(
-                        &c,
-                        CloseRequest {
-                            task: id.clone(),
-                            credential: Credential::Force,
-                            outcome: Outcome::Done,
-                            report: None,
-                        },
-                        &response,
-                    )
-                    .await,
-                ),
-                S5,
-                "close",
-            ),
-            (
-                pending(
-                    s.block(
-                        &c,
-                        BlockRequest {
-                            task: id.clone(),
-                            credential: Credential::NoToken,
-                            on: BlockedOn::Person,
-                            reason: "why".to_owned(),
-                        },
-                        &response,
-                    )
-                    .await,
-                ),
-                S5,
-                "block",
-            ),
-            (pending(s.unblock(&c, &id, &response).await), S5, "unblock"),
-            (
-                pending(s.reopen(&c, &id, "why".to_owned(), &response).await),
-                S5,
-                "reopen",
-            ),
-            (
-                pending(s.defer(&c, &id, None, &response).await),
-                S5,
-                "defer",
-            ),
-            (
-                pending(
-                    s.add_note(&c, &id, NoteKind::Progress, "a note".to_owned(), &response)
-                        .await,
-                ),
-                S5,
-                "add_note",
-            ),
             (pending(s.search(None, &text, one).await), S6, "search"),
             (
                 pending(s.changes_since(Versionstamp::ZERO, one).await),
@@ -202,18 +143,18 @@ fn every_store_method_names_the_task_that_implements_it() {
             assert_eq!(err, NotImplemented { task, operation });
         }
         let e = NotImplemented {
-            task: S5,
-            operation: "close",
+            task: S6,
+            operation: "search",
         };
-        assert_eq!(e.to_string(), "not implemented (S5): close");
+        assert_eq!(e.to_string(), "not implemented (S6): search");
 
         // The keyed writes stored no idempotency record: nothing was written, so the same
         // key again is still refused as not implemented, not replayed.
         assert_eq!(
-            pending(s.unblock(&c, &id, &response).await),
+            pending(s.unsubscribe(&c, &agent, None, &response).await),
             NotImplemented {
-                task: S5,
-                operation: "unblock"
+                task: S6,
+                operation: "unsubscribe"
             }
         );
         // `purge_requests` is real: there is nothing to purge.
