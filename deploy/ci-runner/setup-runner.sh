@@ -714,7 +714,8 @@ echo "in $SLICE (all runners: $SLICE_MEMORY_MAX), this runner capped at $RUNNER_
 # An install from before ci.slice ran the runners in $OLD_SLICE. Each runner
 # leaves it when step 9 restarts it onto the new unit. Stopping a slice stops
 # every unit in it, so it is stopped and deleted only once no process is left
-# in it: after this script has run for the last of the three instances.
+# in it and no runner's unit names it: after this script has run for the last
+# of the three instances.
 old_cgroup="/sys/fs/cgroup/system.slice/$OLD_SLICE"
 if [[ -e "/etc/systemd/system/$OLD_SLICE" || -d "$old_cgroup" ]]; then
   step "Old slice $OLD_SLICE"
@@ -722,12 +723,16 @@ if [[ -e "/etc/systemd/system/$OLD_SLICE" || -d "$old_cgroup" ]]; then
   if [[ -d "$old_cgroup" ]]; then
     old_procs="$(find "$old_cgroup" -name cgroup.procs -exec cat {} + 2>/dev/null || true)"
   fi
-  if [[ -n "$old_procs" ]]; then
-    still_there=()
-    for unit in $(systemctl list-units --all --plain --no-legend --type=service \
-        "actions.runner.${REPO//\//-}.*" | awk '{ print $1 }'); do
-      if [[ "$(systemctl show -p Slice --value "$unit")" == "$OLD_SLICE" ]]; then still_there+=("$unit"); fi
-    done
+  # A runner unit still set to the old slice counts even while it isn't
+  # running (stopped, failed, or waiting to restart): started after the
+  # slice's file is gone, it would run in an implicit slice with no caps.
+  # list-unit-files lists units that aren't loaded too.
+  still_there=()
+  for unit in $(systemctl list-unit-files --no-legend --plain --type=service \
+      "actions.runner.${REPO//\//-}.*" | awk '{ print $1 }'); do
+    if [[ "$(systemctl show -p Slice --value "$unit")" == "$OLD_SLICE" ]]; then still_there+=("$unit"); fi
+  done
+  if [[ -n "$old_procs" || ${#still_there[@]} -gt 0 ]]; then
     echo "still in use by: ${still_there[*]:-processes outside the runner units}"
     echo "run this script for the other instances; the last run stops and deletes it"
   else
