@@ -791,22 +791,26 @@ async fn the_background_task_stubs_wait_until_the_server_stops() {
             .is_err()
     );
     assert!(
-        tokio::time::timeout(wait, reaper::run(state.clone()))
-            .await
-            .is_err()
-    );
-    assert!(
-        tokio::time::timeout(wait, cleanup::run(state.clone()))
-            .await
-            .is_err()
-    );
-    assert!(
         tokio::time::timeout(wait, notifier::run(state.clone()))
             .await
             .is_err()
     );
     // None touched the store.
     assert_eq!(state.store().other_calls.load(Ordering::SeqCst), 0);
+    // The reaper and the cleanup (D3) are built: they read the store, and keep running
+    // while it is down. The guard's reading failed, so writes stay refused.
+    assert!(
+        tokio::time::timeout(wait, reaper::run(state.clone()))
+            .await
+            .is_err()
+    );
+    assert!(state.store().other_calls.load(Ordering::SeqCst) > 0);
+    assert_eq!(state.vitals().clock(), ClockState::BehindFeed);
+    assert!(
+        tokio::time::timeout(wait, cleanup::run(state.clone()))
+            .await
+            .is_err()
+    );
 }
 
 // ---- The bind -----------------------------------------------------------------------

@@ -1,20 +1,195 @@
 //! The lease reaper (its decision is `muster_core::decide_expiry`) and the clock guard
 //! (writes refused while the clock is behind the change feed, ADR 0004): task D3
-//! (docs/roadmap.md). D3 fills this file, and edits only the startup wiring in `lib.rs` and
-//! `main.rs`.
+//! (docs/roadmap.md).
+//!
+//! # The clock guard
+//!
+//! A versionstamp is the PC's wall clock, so after a clock step back and a SurrealDB
+//! restart new commits could get stamps below ones the notifier already delivered, and be
+//! skipped for good. `musterd` therefore makes no write while its clock is behind the
+//! newest stamp in the change feed ([`muster_core::check_clock`]): every request write is
+//! refused with exit 5 (the routes read [`Vitals::clock`](crate::Vitals::clock)), `/readyz`
+//! fails, and the reaper and the cleanup hold their passes. The guard reads the feed
+//! every [`GUARD_INTERVAL`] ([`check_clock`]) and lets writes through again once the clock
+//! has passed every stamp.
+//!
+//! The `Store` trait doesn't say when the store opens a new connection, so rather than
+//! checking on each one (ADR 0004), the guard checks every second, which covers a new
+//! connection within a second, and a step back the notifier hasn't seen yet as well.
+//!
+//! Until its first reading the guard counts the clock as behind, so no write slips in
+//! between the start of the API and the first reading.
+//!
+//! # The reaper
+//!
+//! Every `leases.reaper_interval` (30 seconds by default) it ends the leases that ran out
+//! by `musterd`'s clock ([`Store::expire_leases`], one transaction per task, each deciding
+//! with [`muster_core::decide_expiry`] on the task as it reads it then), so a lease renewed
+//! since the pass began is kept. A failed pass is logged and tried again on the next one
+//! (docs/concurrency.md, "Retries and timeouts").
 
-use muster_store::Store;
+use core::num::NonZeroU32;
+use core::time::Duration;
 
-use crate::AppState;
+use anyhow::Context;
+use muster_core::{ClockCheck, Versionstamp};
+use muster_store::{ExpiredLease, Store, StoreError, StoreResult};
+use tokio::time::MissedTickBehavior;
 
-/// The reaper, every `leases.reaper_interval`, and the clock guard: D3.
-/// [`crate::serve_with_store`] runs it beside the API from the start, and drops it when the
-/// API stops, so every `await` in it must be safe to stop at. It never returns while the
-/// server runs: if it does, with an error or without, the server stops too.
+use crate::{AppState, ClockState};
+
+/// How often the clock guard reads the change feed.
+pub const GUARD_INTERVAL: Duration = Duration::from_secs(1);
+
+/// The most change sets one page of the guard's read asks for. A clock in step finds only
+/// the commits made while the read ran, a handful; a clock behind finds one at least.
+const GUARD_PAGE: NonZeroU32 = NonZeroU32::new(100).expect("not zero");
+
+/// The most pages one reading reads before it judges by what it has. Ten full pages are a
+/// thousand commits made while the read ran, which the PC doesn't reach.
+const GUARD_PAGES: u32 = 10;
+
+/// The reaper and the clock guard, beside the API from the start (see the module's
+/// documentation). [`crate::serve_with_store`] drops it when the API stops: every `await` in
+/// it is a timer tick or a store call, and dropping it there loses nothing, since each
+/// pass starts again from the store's state. It never returns while the server runs.
 ///
 /// # Errors
-/// Until it is built, never: it waits until the server stops.
+/// When `leases.reaper_interval` can't be a timer's period; [`crate::config::Config`] has
+/// already refused one that isn't positive.
 pub async fn run<S: Store + 'static>(state: AppState<S>) -> anyhow::Result<()> {
-    let _ = state;
-    std::future::pending().await
+    let period = Duration::try_from(state.config().leases.reaper_interval)
+        .context("the reaper interval isn't a positive duration")?;
+    anyhow::ensure!(!period.is_zero(), "the reaper interval is zero");
+    // No write until the guard's first reading says the clock is in step.
+    state.vitals().set_clock(ClockState::BehindFeed);
+    let mut guard = tokio::time::interval(GUARD_INTERVAL);
+    guard.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut reaper = tokio::time::interval(period);
+    reaper.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        // Both fire at once at the start: the guard's reading goes first, so the first pass
+        // isn't held by the cautious start above.
+        tokio::select! {
+            biased;
+            _ = guard.tick() => {
+                if let Err(error) = check_clock(&state).await {
+                    tracing::warn!(
+                        error = %error,
+                        clock = ?state.vitals().clock(),
+                        "the clock guard couldn't read the change feed; keeping its last verdict"
+                    );
+                }
+            }
+            _ = reaper.tick() => log_pass(reap(&state).await),
+        }
+    }
 }
+
+/// One reading of the clock guard: is `musterd`'s clock past every stamp in the change
+/// feed? It records the verdict in the vitals ([`Vitals::set_clock`](crate::Vitals::set_clock))
+/// and logs each change of verdict.
+///
+/// It reads the change sets at or after the clock ([`Store::changes_since`] from
+/// [`Versionstamp::at`]`(now)`), and judges by the clock read again once the read is done
+/// ([`muster_core::check_clock`] with the newest stamp it found). A clock in step can only
+/// find the commits made while the read ran, which that second reading of the clock has
+/// passed, so they don't count as the clock being behind; a stamp past it can only come
+/// from a clock that was ahead of this one. The verdict is exact as long as the clock
+/// moves on at least a millisecond between a commit and the end of the read.
+///
+/// # Errors
+/// The store's, when the read fails; the vitals keep their last verdict.
+pub async fn check_clock<S: Store>(state: &AppState<S>) -> StoreResult<ClockCheck> {
+    let start = state.now();
+    // An instant before the epoch is behind every stamp: read from the start of the feed.
+    let mut since = Versionstamp::at(start).unwrap_or(Versionstamp::ZERO);
+    let mut newest = None;
+    for _ in 0..GUARD_PAGES {
+        let page = state.store().changes_since(since, GUARD_PAGE).await?;
+        let full = u32::try_from(page.len()).is_ok_and(|n| n >= GUARD_PAGE.get());
+        let Some(last) = page.iter().map(|set| set.versionstamp).max() else {
+            break;
+        };
+        newest = Some(newest.map_or(last, |n: Versionstamp| n.max(last)));
+        match last.next() {
+            Some(next) if full => since = next,
+            _ => break,
+        }
+    }
+    let now = state.now();
+    let check = muster_core::check_clock(now, newest);
+    let verdict = match check {
+        ClockCheck::Ahead => ClockState::InStep,
+        // A verdict the core adds later is not one to write by.
+        _ => ClockState::BehindFeed,
+    };
+    let before = state.vitals().clock();
+    state.vitals().set_clock(verdict);
+    match (before, check) {
+        (ClockState::InStep, ClockCheck::Behind { by }) => tracing::error!(
+            %by,
+            %now,
+            stamp = ?newest,
+            "the clock is behind the change feed; refusing writes until it passes it"
+        ),
+        (ClockState::BehindFeed, ClockCheck::Ahead) => {
+            tracing::info!(%now, "the clock is ahead of the change feed; writes go ahead");
+        }
+        _ => {}
+    }
+    Ok(check)
+}
+
+/// What one pass of the reaper did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
+#[non_exhaustive]
+pub enum ReaperPass {
+    /// Nothing was read or written: the clock is behind the change feed, or not yet
+    /// checked.
+    Held,
+    /// The claims whose leases had run out at the pass's `now` were ended, in task id
+    /// order; empty when none had.
+    Expired(Vec<ExpiredLease>),
+}
+
+/// One pass of the reaper, at `musterd`'s clock now: ends every lease that ran out
+/// ([`Store::expire_leases`], which decides each task with
+/// [`muster_core::decide_expiry`]: a lease ends at, not after, its `lease_until`, and one
+/// renewed since the pass looked is kept). Held while the clock guard's verdict is
+/// [`ClockState::BehindFeed`].
+///
+/// # Errors
+/// The store's; the pass may have ended some leases before it failed, and the next pass
+/// carries on from there.
+pub async fn reap<S: Store>(state: &AppState<S>) -> StoreResult<ReaperPass> {
+    if state.vitals().clock() == ClockState::BehindFeed {
+        return Ok(ReaperPass::Held);
+    }
+    let now = state.now();
+    let expired = state.store().expire_leases(now).await?;
+    Ok(ReaperPass::Expired(expired))
+}
+
+/// Logs a pass: each ended claim at `info`, a failure at `warn` when the next pass may
+/// cure it and at `error` when it is a bug.
+fn log_pass(pass: StoreResult<ReaperPass>) {
+    match pass {
+        Ok(ReaperPass::Held) => {
+            tracing::debug!("the reaper's pass is held: the clock is behind the change feed");
+        }
+        Ok(ReaperPass::Expired(expired)) => {
+            for lease in expired {
+                tracing::info!(task = %lease.task, holder = %lease.holder, "lease expired");
+            }
+        }
+        Err(error @ (StoreError::Busy | StoreError::Unavailable(_))) => {
+            tracing::warn!(error = %error, "the reaper's pass failed; the next one tries again");
+        }
+        Err(error) => tracing::error!(error = %error, "the reaper's pass failed"),
+    }
+}
+
+#[cfg(test)]
+mod tests;

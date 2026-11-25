@@ -1,0 +1,578 @@
+//! The reaper and the clock guard against T0's `MemStore`, with a `MemClock` that the test
+//! moves on at least a millisecond between writes, as SurrealDB's stamps would.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use jiff::{SignedDuration, Timestamp};
+use muster_core::{ClaimToken, ClockCheck, Lease, Priority, Status, TaskId, TaskKind, Title};
+use muster_store::{
+    ClaimGranted, ClaimRequest, ClaimTarget, NewTask, RequestHash, Store, StoredResponse,
+    TaskFilter, WriteContext, Written,
+};
+use muster_testkit::mem::{MemClock, MemStore};
+use proptest::prelude::*;
+use proptest::test_runner::RngSeed;
+
+use super::{ReaperPass, check_clock, reap, run};
+use crate::config::Config;
+use crate::{AppState, ClockState};
+
+fn t0() -> Timestamp {
+    "2026-11-24T00:00:00Z".parse().unwrap()
+}
+
+fn ms(n: i64) -> SignedDuration {
+    SignedDuration::from_millis(n)
+}
+
+/// The production configuration, with the reaper every `reaper_interval`.
+fn config(reaper_interval: &str) -> Config {
+    Config::parse(
+        &format!(
+            r#"
+bind = "100.99.23.103:7070"
+allowed_peers = ["alans-macbook-pro", "acruzdebian"]
+machine_tokens = "/home/acruzgon/.local/state/musterd/machine-tokens.toml"
+database_url = "ws://127.0.0.1:8000"
+database_user = "musterd"
+
+[leases]
+reaper_interval = "{reaper_interval}"
+"#
+        ),
+        std::path::Path::new("musterd.toml"),
+        None,
+    )
+    .unwrap()
+}
+
+fn rsp<T: std::fmt::Debug>(t: &T) -> StoredResponse {
+    StoredResponse {
+        status: 200,
+        content_type: "text/plain".into(),
+        body: format!("{t:?}").into_bytes(),
+    }
+}
+
+/// A server's state over a `MemStore` with one project, `pj`, and the clock it shares.
+struct Fixture {
+    store: Arc<MemStore>,
+    clock: MemClock,
+    state: AppState<MemStore>,
+    keys: u64,
+}
+
+impl Fixture {
+    async fn new(reaper_interval: &str) -> Self {
+        let clock = MemClock::new(t0());
+        let store = Arc::new(MemStore::new(clock.clone()));
+        let now = clock.clone();
+        let state = AppState::new(Arc::clone(&store), config(reaper_interval))
+            .with_clock(Arc::new(move || now.now()));
+        let mut fx = Self {
+            store,
+            clock,
+            state,
+            keys: 0,
+        };
+        let ctx = fx.ctx("mac:orch");
+        let _ = fx
+            .store
+            .create_project(
+                &ctx,
+                "pj".parse().unwrap(),
+                "Project".parse().unwrap(),
+                &rsp,
+            )
+            .await
+            .unwrap();
+        fx.tick();
+        fx
+    }
+
+    /// Moves the clock on by `by`.
+    fn advance(&self, by: SignedDuration) {
+        self.clock.advance(by).unwrap();
+    }
+
+    /// Moves the clock on a millisecond, past the last write's stamp.
+    fn tick(&self) {
+        self.advance(ms(1));
+    }
+
+    fn ctx(&mut self, agent: &str) -> WriteContext {
+        self.keys += 1;
+        let mut hash = [0_u8; 32];
+        hash[..8].copy_from_slice(&self.keys.to_be_bytes());
+        WriteContext {
+            agent: agent.parse().unwrap(),
+            idempotency: format!("key-{}", self.keys).parse().unwrap(),
+            request_hash: RequestHash(hash),
+            now: self.clock.now(),
+        }
+    }
+
+    async fn task(&mut self) -> TaskId {
+        let ctx = self.ctx("mac:orch");
+        let new = NewTask {
+            project: "pj".parse().unwrap(),
+            title: Title::new("a task").unwrap(),
+            body: String::new(),
+            kind: TaskKind::Task,
+            priority: Priority::DEFAULT,
+            labels: std::collections::BTreeSet::new(),
+            acceptance: Vec::new(),
+            files: Vec::new(),
+            blocks: Vec::new(),
+            parent: None,
+        };
+        let Written::Fresh(task) = self.store.create_task(&ctx, new, &rsp).await.unwrap() else {
+            panic!("a fresh task");
+        };
+        self.tick();
+        task.id.clone()
+    }
+
+    /// `agent` claims `task` for `lease`; the clock then moves on a millisecond.
+    async fn claim(&mut self, agent: &str, task: &TaskId, lease: SignedDuration) -> ClaimGranted {
+        let ctx = self.ctx(agent);
+        let request = ClaimRequest {
+            target: ClaimTarget::Task(task.clone()),
+            lease: Lease::new(lease).unwrap(),
+        };
+        let Written::Fresh(granted) = self.store.claim(&ctx, request, &rsp).await.unwrap() else {
+            panic!("a fresh claim");
+        };
+        self.tick();
+        granted
+    }
+
+    async fn renew(
+        &mut self,
+        agent: &str,
+        task: &TaskId,
+        token: &ClaimToken,
+        lease: SignedDuration,
+    ) {
+        let ctx = self.ctx(agent);
+        let _ = self
+            .store
+            .renew(&ctx, task, token, Lease::new(lease).unwrap(), &rsp)
+            .await
+            .unwrap();
+        self.tick();
+    }
+
+    async fn status(&self, task: &TaskId) -> Status {
+        self.store.task(task).await.unwrap().status()
+    }
+}
+
+// ---- The clock guard ----------------------------------------------------------------
+
+#[tokio::test]
+async fn an_empty_feed_is_passed_by_any_clock_after_the_epoch() {
+    let clock = MemClock::new(t0());
+    let store = Arc::new(MemStore::new(clock.clone()));
+    let state = AppState::new(store, config("PT30S")).with_clock(Arc::new(move || clock.now()));
+    state.vitals().set_clock(ClockState::BehindFeed);
+    assert_eq!(check_clock(&state).await.unwrap(), ClockCheck::Ahead);
+    assert_eq!(state.vitals().clock(), ClockState::InStep);
+}
+
+#[tokio::test]
+async fn a_clock_in_step_is_ahead_once_it_moves_past_the_last_write() {
+    let fx = Fixture::new("PT30S").await;
+    // `Fixture::new` moved the clock on a millisecond past its write.
+    assert_eq!(check_clock(&fx.state).await.unwrap(), ClockCheck::Ahead);
+    assert_eq!(fx.state.vitals().clock(), ClockState::InStep);
+}
+
+#[tokio::test]
+async fn a_write_in_the_clocks_own_millisecond_is_not_yet_passed() {
+    // The edge: a commit stamped in the millisecond the clock reads now (`task` moves the
+    // clock on a millisecond after it; this takes it back).
+    let mut fx = Fixture::new("PT30S").await;
+    let _ = fx.task().await;
+    fx.advance(ms(-1));
+    assert_eq!(
+        check_clock(&fx.state).await.unwrap(),
+        ClockCheck::Behind { by: ms(1) }
+    );
+    assert_eq!(fx.state.vitals().clock(), ClockState::BehindFeed);
+    fx.tick();
+    assert_eq!(check_clock(&fx.state).await.unwrap(), ClockCheck::Ahead);
+    assert_eq!(fx.state.vitals().clock(), ClockState::InStep);
+}
+
+#[tokio::test]
+async fn a_clock_stepped_back_is_behind_until_it_passes_the_newest_stamp() {
+    let mut fx = Fixture::new("PT30S").await;
+    let _ = fx.task().await;
+    let newest = fx.clock.now() - ms(1);
+    // A step back of 10 seconds.
+    fx.clock.set(newest - SignedDuration::from_secs(10));
+    assert_eq!(
+        check_clock(&fx.state).await.unwrap(),
+        ClockCheck::Behind {
+            by: SignedDuration::from_secs(10) + ms(1)
+        }
+    );
+    assert_eq!(fx.state.vitals().clock(), ClockState::BehindFeed);
+    // Still behind on the newest stamp's own millisecond...
+    fx.clock.set(newest);
+    assert!(matches!(
+        check_clock(&fx.state).await.unwrap(),
+        ClockCheck::Behind { .. }
+    ));
+    assert_eq!(fx.state.vitals().clock(), ClockState::BehindFeed);
+    // ...and in step a millisecond later.
+    fx.tick();
+    assert_eq!(check_clock(&fx.state).await.unwrap(), ClockCheck::Ahead);
+    assert_eq!(fx.state.vitals().clock(), ClockState::InStep);
+}
+
+#[tokio::test]
+async fn the_guard_judges_by_the_newest_stamp_past_many_pages() {
+    // 250 commits a millisecond apart, more than two of the guard's pages, then the clock
+    // back before all of them: the lag it reports is to the last one.
+    let mut fx = Fixture::new("PT30S").await;
+    let start = fx.clock.now();
+    for _ in 0..250 {
+        let _ = fx.task().await;
+    }
+    let newest = fx.clock.now() - ms(1);
+    fx.clock.set(start - SignedDuration::from_secs(1));
+    let by = newest.duration_since(fx.clock.now()) + ms(1);
+    assert_eq!(
+        check_clock(&fx.state).await.unwrap(),
+        ClockCheck::Behind { by }
+    );
+}
+
+// ---- The reaper ---------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_lease_ends_at_its_lease_until_and_not_a_millisecond_before() {
+    let mut fx = Fixture::new("PT30S").await;
+    let task = fx.task().await;
+    let granted = fx
+        .claim("mac:a", &task, SignedDuration::from_secs(60))
+        .await;
+
+    fx.clock.set(granted.lease_until - ms(1));
+    assert_eq!(reap(&fx.state).await.unwrap(), ReaperPass::Expired(vec![]));
+    assert_eq!(fx.status(&task).await, Status::InProgress);
+
+    fx.clock.set(granted.lease_until);
+    let ReaperPass::Expired(expired) = reap(&fx.state).await.unwrap() else {
+        panic!("the pass ran");
+    };
+    assert_eq!(expired.len(), 1);
+    assert_eq!(expired[0].task, task);
+    assert_eq!(expired[0].holder.to_string(), "mac:a");
+    assert_eq!(fx.status(&task).await, Status::Open);
+    // Ended once: the next pass finds nothing.
+    fx.tick();
+    assert_eq!(reap(&fx.state).await.unwrap(), ReaperPass::Expired(vec![]));
+}
+
+#[tokio::test]
+async fn a_renewed_lease_is_kept() {
+    let mut fx = Fixture::new("PT30S").await;
+    let task = fx.task().await;
+    let granted = fx
+        .claim("mac:a", &task, SignedDuration::from_secs(60))
+        .await;
+    fx.clock
+        .set(granted.lease_until - SignedDuration::from_secs(1));
+    fx.renew(
+        "mac:a",
+        &task,
+        &granted.token,
+        SignedDuration::from_secs(60),
+    )
+    .await;
+    fx.clock
+        .set(granted.lease_until + SignedDuration::from_secs(1));
+    assert_eq!(reap(&fx.state).await.unwrap(), ReaperPass::Expired(vec![]));
+    assert_eq!(fx.status(&task).await, Status::InProgress);
+}
+
+#[tokio::test]
+async fn the_reaper_is_held_while_the_clock_is_behind_the_feed() {
+    let mut fx = Fixture::new("PT30S").await;
+    let task = fx.task().await;
+    let granted = fx.claim("mac:a", &task, SignedDuration::from_secs(1)).await;
+    fx.clock
+        .set(granted.lease_until + SignedDuration::from_secs(5));
+    fx.state.vitals().set_clock(ClockState::BehindFeed);
+    assert_eq!(reap(&fx.state).await.unwrap(), ReaperPass::Held);
+    // The lease ran out, and nothing was written.
+    assert_eq!(fx.status(&task).await, Status::InProgress);
+    fx.state.vitals().set_clock(ClockState::InStep);
+    let ReaperPass::Expired(expired) = reap(&fx.state).await.unwrap() else {
+        panic!("the pass ran");
+    };
+    assert_eq!(expired.len(), 1);
+    assert_eq!(fx.status(&task).await, Status::Open);
+}
+
+// ---- The loop -----------------------------------------------------------------------
+
+/// Waits up to `within` for `done`, polling every 10 ms.
+async fn eventually(within: Duration, mut done: impl AsyncFnMut() -> bool) -> bool {
+    let deadline = tokio::time::Instant::now() + within;
+    while tokio::time::Instant::now() < deadline {
+        if done().await {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    done().await
+}
+
+#[tokio::test]
+async fn the_loop_reaps_on_its_interval_once_the_guard_has_read_the_clock() {
+    let mut fx = Fixture::new("PT0.02S").await;
+    let task = fx.task().await;
+    let granted = fx.claim("mac:a", &task, SignedDuration::from_secs(1)).await;
+    fx.clock.set(granted.lease_until);
+    let reaper = tokio::spawn(run(fx.state.clone()));
+    assert!(
+        eventually(Duration::from_millis(500), async || fx.status(&task).await
+            == Status::Open)
+        .await
+    );
+    assert_eq!(fx.state.vitals().clock(), ClockState::InStep);
+    // A second lease runs out while it runs: a later pass ends it.
+    let other = fx.task().await;
+    let granted = fx
+        .claim("mac:b", &other, SignedDuration::from_secs(1))
+        .await;
+    fx.clock.set(granted.lease_until);
+    assert!(
+        eventually(Duration::from_millis(500), async || fx.status(&other).await
+            == Status::Open)
+        .await
+    );
+    assert!(!reaper.is_finished());
+    reaper.abort();
+}
+
+#[tokio::test]
+async fn the_loop_refuses_writes_from_its_start_until_the_clock_passes_the_feed() {
+    let mut fx = Fixture::new("PT0.02S").await;
+    let task = fx.task().await;
+    let granted = fx.claim("mac:a", &task, SignedDuration::from_secs(1)).await;
+    let newest = fx.clock.now() - ms(1);
+    // A step back to before the claim's own commit.
+    fx.clock.set(newest - ms(5));
+    let reaper = tokio::spawn(run(fx.state.clone()));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(fx.state.vitals().clock(), ClockState::BehindFeed);
+    // The clock passes the feed, and the lease's end: the next reading lets writes on,
+    // and the reaper ends the lease.
+    fx.clock.set(granted.lease_until);
+    assert!(
+        eventually(Duration::from_secs(3), async || fx.state.vitals().clock()
+            == ClockState::InStep)
+        .await
+    );
+    assert!(
+        eventually(Duration::from_millis(500), async || fx.status(&task).await
+            == Status::Open)
+        .await
+    );
+    reaper.abort();
+}
+
+#[tokio::test]
+async fn the_loop_refuses_an_interval_it_cant_wait_on() {
+    // `Config` refuses a zero or negative interval from a file; one built in code is caught
+    // here, as an error that stops the server, not a loop that spins.
+    let fx = Fixture::new("PT30S").await;
+    let mut config = config("PT30S");
+    config.leases.reaper_interval = SignedDuration::ZERO;
+    let state = AppState::new(Arc::clone(&fx.store), config);
+    let ended = tokio::time::timeout(Duration::from_secs(1), run(state))
+        .await
+        .expect("it returns at once");
+    assert!(ended.is_err());
+}
+
+// ---- The property: the reaper never ends a live lease -------------------------------
+
+/// One random step.
+#[derive(Debug, Clone, Copy)]
+enum Step {
+    /// An agent claims a task, for one of [`LEASES`].
+    Claim {
+        agent: usize,
+        task: usize,
+        lease: usize,
+    },
+    /// A holder renews, for one of [`LEASES`].
+    Renew { task: usize, lease: usize },
+    /// The clock moves on by one of [`TICKS`] milliseconds.
+    Advance(usize),
+    /// The clock steps back by one of [`TICKS`] milliseconds, and the guard reads it.
+    Back(usize),
+    /// The guard reads the clock.
+    Guard,
+    /// The reaper runs a pass.
+    Reap,
+}
+
+const AGENTS: [&str; 3] = ["mac:a", "mac:b", "debian:c"];
+const TASKS: usize = 4;
+/// Lease lengths, in seconds.
+const LEASES: [i64; 4] = [1, 2, 5, 60];
+/// Clock moves, in milliseconds: around a second, the shortest lease, and a minute. A
+/// claim moves the clock on 1 ms after it, so 998 more is 1 ms before a 1-second lease ends
+/// and 999 is its end.
+const TICKS: [i64; 12] = [
+    1, 2, 998, 999, 1_000, 1_001, 1_998, 1_999, 2_000, 4_999, 5_000, 60_000,
+];
+
+fn step() -> impl Strategy<Value = Step> {
+    prop_oneof![
+        3 => (0..AGENTS.len(), 0..TASKS, 0..LEASES.len())
+            .prop_map(|(agent, task, lease)| Step::Claim { agent, task, lease }),
+        2 => (0..TASKS, 0..LEASES.len()).prop_map(|(task, lease)| Step::Renew { task, lease }),
+        3 => (0..TICKS.len()).prop_map(Step::Advance),
+        1 => (0..TICKS.len()).prop_map(Step::Back),
+        1 => Just(Step::Guard),
+        3 => Just(Step::Reap),
+    ]
+}
+
+/// What the store holds of a task's claim, read before a pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Held {
+    holder: String,
+    token: ClaimToken,
+    lease_until: Timestamp,
+}
+
+async fn claims(store: &MemStore) -> BTreeMap<TaskId, Held> {
+    store
+        .tasks(&TaskFilter::default())
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|task| {
+            let claim = task.claim()?;
+            Some((
+                task.id.clone(),
+                Held {
+                    holder: claim.agent.to_string(),
+                    token: claim.token.clone(),
+                    lease_until: claim.lease_until,
+                },
+            ))
+        })
+        .collect()
+}
+
+async fn simulate(steps: Vec<Step>) {
+    let mut fx = Fixture::new("PT30S").await;
+    let mut tasks = Vec::new();
+    for _ in 0..TASKS {
+        tasks.push(fx.task().await);
+    }
+    let mut tokens: BTreeMap<usize, (usize, ClaimToken)> = BTreeMap::new();
+    for step in steps {
+        match step {
+            Step::Claim { agent, task, lease } => {
+                let ctx = fx.ctx(AGENTS[agent]);
+                let request = ClaimRequest {
+                    target: ClaimTarget::Task(tasks[task].clone()),
+                    lease: Lease::new(SignedDuration::from_secs(LEASES[lease])).unwrap(),
+                };
+                if let Ok(Written::Fresh(granted)) = fx.store.claim(&ctx, request, &rsp).await {
+                    tokens.insert(task, (agent, granted.token));
+                }
+                fx.tick();
+            }
+            Step::Renew { task, lease } => {
+                if let Some((agent, token)) = tokens.get(&task).cloned() {
+                    let ctx = fx.ctx(AGENTS[agent]);
+                    let lease = Lease::new(SignedDuration::from_secs(LEASES[lease])).unwrap();
+                    let _ = fx
+                        .store
+                        .renew(&ctx, &tasks[task], &token, lease, &rsp)
+                        .await;
+                    fx.tick();
+                }
+            }
+            Step::Advance(n) => fx.advance(ms(TICKS[n])),
+            Step::Back(n) => {
+                fx.advance(ms(-TICKS[n]));
+                let _ = check_clock(&fx.state).await.unwrap();
+            }
+            Step::Guard => {
+                let _ = check_clock(&fx.state).await.unwrap();
+            }
+            Step::Reap => {
+                let now = fx.clock.now();
+                let before = claims(&fx.store).await;
+                let behind = fx.state.vitals().clock() == ClockState::BehindFeed;
+                let pass = reap(&fx.state).await.unwrap();
+                let after = claims(&fx.store).await;
+                match pass {
+                    ReaperPass::Held => {
+                        assert!(behind, "held only while the clock is behind");
+                        assert_eq!(before, after, "a held pass writes nothing");
+                    }
+                    ReaperPass::Expired(expired) => {
+                        assert!(!behind, "a pass while the clock is behind");
+                        for lease in &expired {
+                            let held = &before[&lease.task];
+                            assert!(
+                                held.lease_until <= now,
+                                "ended a live lease: {held:?} at {now}"
+                            );
+                            assert_eq!(held.holder, lease.holder.to_string());
+                        }
+                        for (task, held) in &before {
+                            let ended = expired.iter().any(|lease| lease.task == *task);
+                            if held.lease_until > now {
+                                // Live: kept, with the same holder, token and lease.
+                                assert_eq!(after.get(task), Some(held), "{task} at {now}");
+                            } else {
+                                // Run out: ended by this pass.
+                                assert!(ended, "{task} ran out at {now} and was kept");
+                                assert_eq!(after.get(task), None);
+                            }
+                        }
+                    }
+                }
+                fx.tick();
+            }
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 128,
+        rng_seed: RngSeed::Fixed(0x7265_6170_6572_0d03),
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
+
+    /// Random claims, renewals, clock moves (forward and back), guard readings and passes:
+    /// a pass ends exactly the leases that ran out by its clock, never a live one, and a
+    /// pass the guard holds writes nothing.
+    #[test]
+    fn the_reaper_never_ends_a_live_lease(steps in prop::collection::vec(step(), 1..60)) {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(simulate(steps));
+    }
+}
