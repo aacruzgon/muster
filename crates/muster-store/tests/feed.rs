@@ -21,10 +21,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::{SignedDuration, Timestamp};
 use muster_core::{
-    Actor, EditGuard, ExitCode, HistoryEntry, Link, LinkKind, Priority, ProjectKey, ProjectName,
-    SystemActor, TaskId, TaskKind, Title, Versionstamp,
+    Actor, EditGuard, HistoryEntry, Link, LinkKind, Priority, ProjectKey, ProjectName, SystemActor,
+    TaskId, TaskKind, Title, Versionstamp,
 };
-use muster_store::{ChangeSet, NewTask, Store, StoreError, TaskPatch};
+use muster_store::{ChangeSet, NewTask, Store, TaskPatch};
 use muster_testkit::mem::{MemClock, MemStore};
 use muster_testkit::surreal::ScratchServer;
 use proptest::prelude::*;
@@ -289,31 +289,38 @@ fn the_clock_guards_read_is_empty_once_the_clock_passes_the_feed() {
     });
 }
 
+/// One event that doesn't decode is skipped and logged, never a failed read: the notifier would
+/// stall on it while it stays in the read window. The rest of its commit, and every commit after
+/// it, are delivered.
 #[test]
-fn an_event_that_doesnt_decode_fails_the_read() {
+fn an_event_that_doesnt_decode_is_skipped_and_the_feed_goes_on() {
     run(|| async {
         let Some((server, store)) = setup().await else {
             return;
         };
         server
             .sql(
-                "CREATE event:a1 SET actor = 'nobody', machine = 'musterd', verb = 'expired', \
-                 at = time::now();",
+                "BEGIN; \
+                 CREATE event:a1 SET actor = 'nobody', machine = 'musterd', verb = 'expired', \
+                 at = time::now(); \
+                 CREATE event:a2 SET actor = 'admin', machine = 'musterd', verb = 'expired', \
+                 at = time::now(); \
+                 COMMIT;",
             )
             .await
             .unwrap();
-        let e = store
+        let key = project(&store, "after").await;
+        let later = create(&store, new_task(&key, "after the bad event")).await;
+        let feed = store
             .changes_since(Versionstamp::ZERO, limit(10))
             .await
-            .unwrap_err();
-        assert_eq!(e.exit_code(), ExitCode::Unreachable, "{e:?}");
-        let StoreError::Unavailable(source) = &e else {
-            panic!("{e:?}");
-        };
-        assert_eq!(
-            source.to_string(),
-            "an event in the change feed that doesn't decode: its actor"
-        );
+            .unwrap();
+        assert_eq!(feed.len(), 2, "{feed:#?}");
+        let ids: Vec<String> = feed[0].entries.iter().map(|e| e.id.to_string()).collect();
+        assert_eq!(ids, ["a2"], "the good event of the bad one's commit");
+        assert_eq!(feed[0].entries[0].actor, Actor::System(SystemActor::Admin));
+        let task = feed[1].entries[0].task.as_ref().unwrap();
+        assert_eq!(task.id, later);
     });
 }
 

@@ -38,7 +38,7 @@ use crate::surreal::{Fail, FeedTable, Param, Stmt, SurrealStore, Tx, from_dateti
 use crate::{ChangeSet, SearchHit, StoreError, StoreResult};
 
 /// A record this module reads that doesn't decode: a bug, reported loudly as the source of
-/// [`StoreError::Unavailable`].
+/// [`StoreError::Unavailable`], except in the change feed, which skips and logs it.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum BadFeed {
     /// A record id that isn't a task's `[project, number]`.
@@ -355,20 +355,39 @@ impl EventRecord {
 
 /// The events one change set of `event`'s feed wrote, in the order written. A delete, which only
 /// the archive makes, wrote none.
-fn entries(changes: Vec<Value>) -> Result<Vec<HistoryEntry>, Fail> {
+///
+/// A change that doesn't decode is a bug, but it is skipped and logged, as `ready` skips a bad
+/// task, and the rest of the commit is kept: failing the read would stall the notifier on that
+/// commit for as long as it lies in the read window, and hold back every notice after it.
+fn entries(stamp: u64, changes: Vec<Value>) -> Vec<HistoryEntry> {
     let mut written = Vec::new();
     for change in changes {
-        let Value::Object(mut change) = change else {
-            return Err(BadFeed::Change.into());
-        };
-        if let Some(record) = change.remove("update") {
-            let record = EventRecord::from_value(record).map_err(|_| BadFeed::Event("fields"))?;
-            written.push(record.entry()?);
-        } else if !change.contains_key("delete") && !change.contains_key("define_table") {
-            return Err(BadFeed::Change.into());
+        match entry(change) {
+            Ok(Some(entry)) => written.push(entry),
+            Ok(None) => {}
+            Err(e) => tracing::error!(
+                versionstamp = stamp,
+                error = %e,
+                "a change in the feed doesn't decode; skipped"
+            ),
         }
     }
-    Ok(written)
+    written
+}
+
+/// The event one change wrote: `None` for a delete or a table's definition.
+fn entry(change: Value) -> Result<Option<HistoryEntry>, BadFeed> {
+    let Value::Object(mut change) = change else {
+        return Err(BadFeed::Change);
+    };
+    if let Some(record) = change.remove("update") {
+        let record = EventRecord::from_value(record).map_err(|_| BadFeed::Event("fields"))?;
+        Ok(Some(record.entry()?))
+    } else if change.contains_key("delete") || change.contains_key("define_table") {
+        Ok(None)
+    } else {
+        Err(BadFeed::Change)
+    }
 }
 
 /// One page of one table's feed.
@@ -425,7 +444,7 @@ async fn change_sets(
         for (stamp, changes) in commits {
             found.push(ChangeSet {
                 versionstamp: Versionstamp::from_raw(stamp),
-                entries: entries(changes)?,
+                entries: entries(stamp, changes),
             });
             if found.len() >= wanted {
                 return Ok(found);

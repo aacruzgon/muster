@@ -561,8 +561,10 @@ pub(crate) fn not_implemented(task: PendingTask, operation: &'static str) -> Sto
 /// with no claim, a claim from another epoch) is [`StoreError::Invariant`] (exit 9). Both are
 /// bugs, reported loudly, and the rule is the same in reads and writes: [`Store::task`],
 /// [`Store::tasks`], [`Store::show`] and any write that reads the task return the error.
-/// [`Store::ready`] alone skips and logs such a record, and lists the rest: it is never
+/// [`Store::ready`] skips and logs such a record, and lists the rest: it is never
 /// handed out ([`NotReady::Inconsistent`]), and one bad record can't hide all the work.
+/// [`Store::changes_since`] skips and logs an event that doesn't decode, and keeps the rest
+/// of its change set: one bad event can't stall the notifier.
 ///
 /// # Whose clock
 ///
@@ -893,6 +895,10 @@ pub trait Store: Send + Sync {
     /// and drops stamps it has delivered (ADR 0004). The same call is the startup
     /// clock guard's read: a change set at or after [`Versionstamp::at`]`(now)` means
     /// the clock is behind the feed ([`muster_core::check_clock`]).
+    ///
+    /// An event that doesn't decode is skipped and logged, and its change set is returned
+    /// with the rest of its entries, so the notifier's cursor moves past it (see "Records
+    /// that break a rule" above).
     fn changes_since(
         &self,
         since: Versionstamp,
