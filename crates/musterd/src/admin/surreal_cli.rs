@@ -336,6 +336,18 @@ impl ThrowawayServer {
         Endpoint::loopback(self.port)
     }
 
+    /// Its port.
+    #[cfg(test)]
+    pub(crate) fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// Its process id.
+    #[cfg(test)]
+    pub(crate) fn pid(&self) -> Option<u32> {
+        self.child.id()
+    }
+
     /// Its root user's password.
     pub(crate) fn root_password(&self) -> &str {
         &self.root.0

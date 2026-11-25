@@ -1,0 +1,627 @@
+//! `verify` on a database the store wrote, which passes, and on one with bad records that an
+//! import lets in, each of which it names (docs/backup-and-recovery.md, "Restore", step 6).
+
+use std::path::Path;
+
+use jiff::{SignedDuration, Timestamp};
+use muster_core::{
+    AgentKind, BlockedOn, Credential, ExitCode, Lease, Link, LinkKind, NoteKind, NoticeKind,
+    Outcome, ProjectKey, RepoMatch, Subscription, TaskId,
+};
+use muster_store::{
+    AgentReport, BlockRequest, ClaimRequest, ClaimTarget, CloseRequest, Store, SurrealStore,
+};
+use muster_testkit::surreal::ScratchServer;
+use serde_json::json;
+
+use super::{
+    agent, answered, by, chain, claim, fresh, migrated, new_task, project, rows, store, task,
+};
+use crate::admin::error::AdminError;
+use crate::admin::surreal_cli::{self, Login};
+use crate::admin::verify::VerifyError;
+use crate::admin::{Admin, sql::Endpoint};
+
+/// Writes through the store at least one of everything the schema holds: every table, every
+/// edge kind, every optional field both set and absent.
+pub(super) async fn everything(store: &SurrealStore) {
+    let uwb = projects(store).await;
+    let tasks = tasks_in_every_state(store, &uwb).await;
+    edges(store, &tasks).await;
+    subscriptions_and_agents(store, &uwb).await;
+}
+
+/// Two projects, the first mapped by a remote and by a path.
+async fn projects(store: &SurrealStore) -> [ProjectKey; 2] {
+    let keys = [project(store, "uwb").await, project(store, "other").await];
+    let maps = [
+        RepoMatch::Remote {
+            url: "git@github.com:org/repo.git".parse().unwrap(),
+        },
+        RepoMatch::Path {
+            machine: "mac".parse().unwrap(),
+            path: "/Users/me/uwb".to_owned(),
+        },
+    ];
+    for map in maps {
+        fresh(
+            store
+                .map_repo(&by("mac:orch"), &keys[0], map, &answered)
+                .await
+                .unwrap(),
+        );
+    }
+    keys
+}
+
+/// The tasks the edges join.
+struct Joined {
+    /// Held, and related to `child`.
+    held: TaskId,
+    /// A child that blocks its parent, deferred.
+    child: TaskId,
+    /// Blocked, and the task `closed` duplicates.
+    blocked: TaskId,
+    /// To be closed as a duplicate.
+    closed: TaskId,
+}
+
+/// Tasks that are a parent and a child, claimed with a note, released and blocked.
+async fn tasks_in_every_state(store: &SurrealStore, [uwb, other]: &[ProjectKey; 2]) -> Joined {
+    let epic = task(store, new_task(uwb, "an epic")).await;
+    let mut child = new_task(uwb, "a child that blocks");
+    child.parent = Some(epic.clone());
+    child.blocks = vec![epic];
+    let child = task(store, child).await;
+    let held = task(store, new_task(uwb, "held")).await;
+    claim(store, "mac:w1", &held).await;
+    fresh(
+        store
+            .add_note(
+                &by("mac:w1"),
+                &held,
+                NoteKind::Finding,
+                "found".to_owned(),
+                &answered,
+            )
+            .await
+            .unwrap(),
+    );
+    release(store, &task(store, new_task(uwb, "released")).await).await;
+    let blocked = task(store, new_task(other, "blocked")).await;
+    let request = BlockRequest {
+        task: blocked.clone(),
+        credential: Credential::NoToken,
+        on: BlockedOn::Person,
+        reason: "a question".to_owned(),
+    };
+    fresh(
+        store
+            .block(&by("mac:orch"), request, &answered)
+            .await
+            .unwrap(),
+    );
+    let closed = task(store, new_task(other, "closed")).await;
+    Joined {
+        held,
+        child,
+        blocked,
+        closed,
+    }
+}
+
+/// Claims `id` and gives it back, leaving a `last_claim`.
+async fn release(store: &SurrealStore, id: &TaskId) {
+    let request = ClaimRequest {
+        target: ClaimTarget::Task(id.clone()),
+        lease: Lease::new(SignedDuration::from_mins(5)).unwrap(),
+    };
+    let granted = fresh(
+        store
+            .claim(&by("mac:w2"), request, &answered)
+            .await
+            .unwrap(),
+    );
+    fresh(
+        store
+            .release(&by("mac:w2"), id, &granted.token, None, &answered)
+            .await
+            .unwrap(),
+    );
+}
+
+/// The edge kinds `create_task` didn't make, a close with a report, and a deferral.
+async fn edges(store: &SurrealStore, tasks: &Joined) {
+    for (kind, from, to) in [
+        (LinkKind::Duplicates, &tasks.closed, &tasks.blocked),
+        (LinkKind::RelatesTo, &tasks.child, &tasks.held),
+    ] {
+        let link = Link::new(kind, from.clone(), to.clone()).unwrap();
+        fresh(store.link(&by("mac:orch"), link, &answered).await.unwrap());
+    }
+    let request = CloseRequest {
+        task: tasks.closed.clone(),
+        credential: Credential::NoToken,
+        outcome: Outcome::Duplicate,
+        report: Some("the same as the other".to_owned()),
+    };
+    fresh(
+        store
+            .close(&by("mac:orch"), request, &answered)
+            .await
+            .unwrap(),
+    );
+    let until = Timestamp::now() + SignedDuration::from_hours(24);
+    fresh(
+        store
+            .defer(&by("mac:orch"), &tasks.child, Some(until), &answered)
+            .await
+            .unwrap(),
+    );
+}
+
+/// A subscription to one project and one to all, and an agent seen, then retired.
+async fn subscriptions_and_agents(store: &SurrealStore, [uwb, _]: &[ProjectKey; 2]) {
+    for (project, expires_at) in [
+        (Some(uwb.clone()), None),
+        (None, Some(Timestamp::now() + SignedDuration::from_hours(1))),
+    ] {
+        let subscription = Subscription {
+            address: agent("mac:orch"),
+            project,
+            notices: [NoticeKind::Ready, NoticeKind::Closed].into(),
+            expires_at,
+        };
+        fresh(
+            store
+                .subscribe(&by("mac:orch"), subscription, &answered)
+                .await
+                .unwrap(),
+        );
+    }
+    let worker = agent("mac:w1");
+    let report = AgentReport {
+        agent: &worker,
+        kind: AgentKind::Claude,
+        model: Some("opus"),
+        run: None,
+    };
+    store.touch_agent(report, Timestamp::now()).await.unwrap();
+    store
+        .retire_agents(Timestamp::now() + SignedDuration::from_secs(1))
+        .await
+        .unwrap();
+}
+
+/// How many tasks and events the database holds.
+pub(super) async fn counts(server: &ScratchServer) -> (u64, u64) {
+    let count = |table: &'static str| async move {
+        rows(
+            server,
+            &format!("SELECT count() AS n FROM {table} GROUP ALL"),
+        )
+        .await[0]["n"]
+            .as_u64()
+            .unwrap_or(0)
+    };
+    (count("task").await, count("event").await)
+}
+
+fn verify(manifest: &Path) -> Admin {
+    Admin::Verify {
+        manifest: manifest.to_owned(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_database_the_store_wrote_passes() {
+    let Some((server, rig)) = migrated().await else {
+        return;
+    };
+    everything(&store(&rig, &server).await).await;
+    // The rows really are there: every table has at least one.
+    let info = rows(&server, "INFO FOR DB").await;
+    for table in info["tables"].as_object().unwrap().keys() {
+        let found = rows(&server, &format!("SELECT * FROM {table} LIMIT 1")).await;
+        assert_eq!(found.as_array().unwrap().len(), 1, "{table} is empty");
+    }
+    let (tasks, events) = counts(&server).await;
+    assert!(tasks >= 6 && events > tasks, "{tasks} {events}");
+    let out = rig.run(verify(&rig.manifest(tasks, events))).await.ok();
+    assert_eq!(
+        out,
+        format!("verify passed: {tasks} tasks, {events} events\n")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn counts_that_differ_from_the_manifest_fail() {
+    let Some((server, rig)) = migrated().await else {
+        return;
+    };
+    everything(&store(&rig, &server).await).await;
+    let (tasks, events) = counts(&server).await;
+    for (manifest, line) in [
+        (
+            rig.manifest(tasks + 1, events),
+            format!(
+                "verify: task: the manifest counts {}, the database holds {tasks}\n",
+                tasks + 1
+            ),
+        ),
+        (
+            rig.manifest(tasks, events - 1),
+            format!(
+                "verify: event: the manifest counts {}, the database holds {events}\n",
+                events - 1
+            ),
+        ),
+    ] {
+        let ran = rig.run(verify(&manifest)).await;
+        assert_eq!(ran.out, line);
+        let error = ran.err();
+        assert!(
+            matches!(error, AdminError::ChecksFailed { findings: 1 }),
+            "{error}"
+        );
+        assert_eq!(error.exit_code(), ExitCode::Internal);
+    }
+}
+
+/// A task row as SurrealQL, with `changes` taking the place of its valid values; an empty
+/// value leaves the field out.
+fn task_row(number: u32, changes: &[(&str, &str)]) -> String {
+    let time = "d'2026-11-25T10:00:00Z'";
+    let id = format!("task:['uwb', {number}]");
+    let mut fields: Vec<(&str, &str)> = vec![
+        ("id", &id),
+        ("project", "project:uwb"),
+        ("title", "'crafted'"),
+        ("body", "''"),
+        ("kind", "'task'"),
+        ("priority", "2u8"),
+        ("status", "'open'"),
+        ("labels", "{,}"),
+        ("acceptance", "[]"),
+        ("files", "[]"),
+        ("claim_epoch", "0u32"),
+        ("rev", "1u32"),
+        ("created_at", time),
+        ("updated_at", time),
+    ];
+    for (name, value) in changes {
+        match fields.iter_mut().find(|(field, _)| field == name) {
+            Some(field) => field.1 = value,
+            None => fields.push((name, value)),
+        }
+    }
+    let body: Vec<String> = fields
+        .iter()
+        .filter(|(_, value)| !value.is_empty())
+        .map(|(name, value)| format!("{name}: {value}"))
+        .collect();
+    format!("INSERT [ {{ {} }} ];", body.join(", "))
+}
+
+/// A claim object, with `changes` taking the place of its valid values.
+fn claim_object(changes: &[(&str, &str)]) -> String {
+    let token = format!("'{}'", "c".repeat(64));
+    let mut fields: Vec<(&str, &str)> = vec![
+        ("agent", "'mac:w9'"),
+        ("token", &token),
+        ("epoch", "1u32"),
+        ("claimed_at", "d'2026-11-25T10:00:00Z'"),
+        ("lease_until", "d'2026-11-25T11:00:00Z'"),
+    ];
+    for (name, value) in changes {
+        let field = fields.iter_mut().find(|(field, _)| field == name).unwrap();
+        field.1 = value;
+    }
+    let body: Vec<String> = fields
+        .iter()
+        .map(|(name, value)| format!("{name}: {value}"))
+        .collect();
+    format!("{{ {} }}", body.join(", "))
+}
+
+/// A crafted record and the one check it is made to fail.
+struct Bad {
+    /// The statement that inserts it.
+    statement: String,
+    /// Its table.
+    table: &'static str,
+    /// The field that doesn't fit; `None` for the edge check and the claim check.
+    field: Option<&'static str>,
+    /// Its record id.
+    id: String,
+}
+
+/// Tasks each with one thing wrong.
+fn bad_tasks() -> Vec<Bad> {
+    let short = claim_object(&[("token", "'ab'")]);
+    let epoch = claim_object(&[("epoch", "'1'")]);
+    let ended = format!(
+        "{{ agent: 'mac:w9', token: '{}', epoch: 1u32, ended: 'lost' }}",
+        "d".repeat(64)
+    );
+    let changes: [(&str, &str, &str); 21] = [
+        ("priority", "priority", "5u8"),
+        ("status", "status", "'done'"),
+        ("kind", "kind", "'story'"),
+        ("title", "title", ""),
+        ("title", "title", "7"),
+        ("title", "title", "''"),
+        ("body", "body", ""),
+        ("labels", "labels", "['a', 'a']"),
+        ("files.*", "files", "[1]"),
+        ("rev", "rev", "-1"),
+        ("claim_epoch", "claim_epoch", "4294967296"),
+        ("created_at", "created_at", "'2026-11-25'"),
+        ("project", "project", "task:['uwb', 1]"),
+        ("defer_until", "defer_until", "NULL"),
+        ("outcome", "outcome", "'fixed'"),
+        ("claim.token", "claim", &short),
+        ("claim.epoch", "claim", &epoch),
+        ("claim", "claim", "'mac:w9'"),
+        ("last_claim.ended", "last_claim", &ended),
+        ("blocked.since", "blocked", "{ reason: 'r', on: 'person' }"),
+        (
+            "blocked.on",
+            "blocked",
+            "{ reason: 'r', on: 'someone', since: d'2026-11-25T10:00:00Z' }",
+        ),
+    ];
+    let mut bad: Vec<Bad> = (101..)
+        .zip(changes)
+        .map(|(number, (field, changed, value))| Bad {
+            statement: task_row(number, &[(changed, value)]),
+            table: "task",
+            field: Some(field),
+            id: format!("task:['uwb', {number}]"),
+        })
+        .collect();
+    // In progress without a claim is its own check.
+    bad.push(Bad {
+        statement: task_row(130, &[("status", "'in_progress'")]),
+        table: "task",
+        field: None,
+        id: "task:['uwb', 130]".to_owned(),
+    });
+    bad
+}
+
+/// Edges that don't join two existing tasks.
+fn bad_edges() -> Vec<Bad> {
+    [
+        ("blocks", "dangling", "task:['uwb', 1]", "task:['uwb', 999]"),
+        (
+            "parent_of",
+            "orphan",
+            "task:['uwb', 999]",
+            "task:['uwb', 3]",
+        ),
+    ]
+    .into_iter()
+    .map(|(table, id, from, to)| Bad {
+        statement: format!("INSERT RELATION [ {{ id: {table}:{id}, in: {from}, out: {to} }} ];"),
+        table,
+        field: None,
+        id: format!("{table}:{id}"),
+    })
+    .collect()
+}
+
+/// A bad row in each of the other tables that hold values.
+fn bad_rows() -> Vec<Bad> {
+    let time = "d'2026-11-25T10:00:00Z'";
+    let token = "e".repeat(64);
+    [
+        (
+            "note",
+            "body",
+            "note:nobody",
+            format!(
+                "task: task:['uwb', 1], author: 'mac:a', kind: 'progress', \
+                 created_at: {time}, task_rev: 90u32, task_seq: 0u16"
+            ),
+        ),
+        (
+            "event",
+            "task_seq",
+            "event:seq",
+            format!(
+                "task: task:['uwb', 1], task_rev: 91u32, task_seq: 70000, actor: 'mac:a', \
+                 machine: 'mac', verb: 'edited', at: {time}"
+            ),
+        ),
+        (
+            "event",
+            "verb",
+            "event:verb",
+            format!("actor: 'mac:a', machine: 'mac', verb: 'removed', at: {time}"),
+        ),
+        (
+            "project",
+            "repos.*.by",
+            "project:bad",
+            format!("name: 'bad', next_number: 1, repos: [{{ by: 'url' }}], created_at: {time}"),
+        ),
+        (
+            "subscription",
+            "notices.*",
+            "subscription:bad",
+            "address: 'mac:a', notices: {'ready', 'opened'}".to_owned(),
+        ),
+        (
+            "request",
+            "hash",
+            "request:short",
+            format!(
+                "hash: 'abc', response: {{ status: 200, content_type: 'a', body: b\"00\" }}, \
+                 created_at: {time}"
+            ),
+        ),
+        (
+            "request",
+            "response.body",
+            "request:text",
+            format!(
+                "hash: '{token}', response: {{ status: 200, content_type: 'a', body: 'text' }}, \
+                 created_at: {time}"
+            ),
+        ),
+        (
+            "agent",
+            "kind",
+            "agent:odd",
+            format!("kind: 'robot', first_seen: {time}, last_seen: {time}"),
+        ),
+        ("counter", "n", "counter:odd", "n: 'many'".to_owned()),
+    ]
+    .into_iter()
+    .map(|(table, field, id, rest)| Bad {
+        statement: format!("INSERT [ {{ id: {id}, {rest} }} ];"),
+        table,
+        field: Some(field),
+        id: id.to_owned(),
+    })
+    .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_bad_record_an_import_lets_in_is_named_by_the_check_it_fails() {
+    let Some((server, rig)) = migrated().await else {
+        return;
+    };
+    everything(&store(&rig, &server).await).await;
+    let (tasks, events) = counts(&server).await;
+    let bad: Vec<Bad> = [bad_tasks(), bad_edges(), bad_rows()]
+        .into_iter()
+        .flatten()
+        .collect();
+    let file = rig.dir.path().join("bad.surql");
+    let statements: Vec<&str> = bad.iter().map(|b| b.statement.as_str()).collect();
+    std::fs::write(
+        &file,
+        format!("OPTION IMPORT;\n{}\n", statements.join("\n")),
+    )
+    .unwrap();
+    // The import takes every one of them: the schema's checks don't run.
+    surreal_cli::import(
+        &surreal_cli::binary(&rig.env),
+        &Endpoint::parse(&rig.loaded().database_url).unwrap(),
+        Login::Root {
+            password: &server.root().password,
+        },
+        &file,
+    )
+    .await
+    .unwrap();
+
+    let added = |table: &str| u64::try_from(bad.iter().filter(|b| b.table == table).count());
+    let (added, added_events) = (added("task").unwrap(), added("event").unwrap());
+    let ran = rig
+        .run(verify(&rig.manifest(tasks + added, events + added_events)))
+        .await;
+    let lines: Vec<&str> = ran.out.lines().collect();
+    // Each check that has a bad record is one finding, which counts and names its records;
+    // nothing else is reported.
+    let mut expected = std::collections::BTreeMap::<String, Vec<&str>>::new();
+    for Bad {
+        table, field, id, ..
+    } in &bad
+    {
+        let check = match field {
+            Some(field) => format!("verify: {table}.{field} doesn't fit "),
+            None if *table == "task" => "verify: task: in_progress with no claim, ".to_owned(),
+            None => format!("verify: {table}: edges that don't join two existing tasks, "),
+        };
+        expected.entry(check).or_default().push(id);
+    }
+    // A field's type covers its elements', so these two records fail the field above too.
+    for (check, id) in [
+        ("task.files", "task:['uwb', 109]"),
+        ("subscription.notices", "subscription:bad"),
+    ] {
+        let check = format!("verify: {check} doesn't fit ");
+        assert!(expected.insert(check, vec![id]).is_none());
+    }
+    for (check, ids) in &expected {
+        let found: Vec<&&str> = lines.iter().filter(|l| l.starts_with(check)).collect();
+        let [line] = found.as_slice() else {
+            panic!("{check}: {found:?}\n{}", ran.out);
+        };
+        assert!(
+            line.contains(&format!("{} record(s): ", ids.len())),
+            "{line}"
+        );
+        for id in ids.iter().take(5) {
+            assert!(line.contains(id), "{line} lacks {id}");
+        }
+    }
+    assert_eq!(lines.len(), expected.len(), "{}", ran.out);
+    let error = ran.err();
+    assert!(
+        matches!(error, AdminError::ChecksFailed { findings } if findings == expected.len()),
+        "{error}"
+    );
+    assert_eq!(error.exit_code(), ExitCode::Internal);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_missing_table_and_a_missing_migration_record_are_findings() {
+    let Some((server, rig)) = migrated().await else {
+        return;
+    };
+    server
+        .sql("REMOVE TABLE counter; DELETE schema_migration")
+        .await
+        .unwrap();
+    let ran = rig.run(verify(&rig.manifest(0, 0))).await;
+    assert_eq!(
+        ran.out,
+        "verify: table counter is missing\n\
+         verify: the database records no schema migration, the manifest 1\n"
+    );
+    assert!(ran.result.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_manifest_of_another_schema_cant_be_checked() {
+    let Some((_server, rig)) = migrated().await else {
+        return;
+    };
+    let manifest = rig.dir.path().join("newer.json");
+    std::fs::write(
+        &manifest,
+        json!({"schema_version": 2, "tasks": 0, "events": 0}).to_string(),
+    )
+    .unwrap();
+    let error = rig.run(verify(&manifest)).await.err();
+    assert!(
+        matches!(error, AdminError::Verify(VerifyError::OtherSchema { .. })),
+        "{error}"
+    );
+    assert_eq!(error.exit_code(), ExitCode::BadInput);
+    assert!(chain(error).contains("schema 2"));
+}
+
+/// The ids a store gives are read back, so a finding names the record a person can look up.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finding_names_a_task_by_its_record_id() {
+    let Some((server, rig)) = migrated().await else {
+        return;
+    };
+    let store = store(&rig, &server).await;
+    let key = project(&store, "uwb").await;
+    let id: TaskId = task(&store, new_task(&key, "claimed, then broken")).await;
+    claim(&store, "mac:w1", &id).await;
+    // A root write that the schema takes, so only the claim check can see it.
+    rows(&server, "UPDATE task:['uwb', 1] SET claim = NONE").await;
+    let (tasks, events) = counts(&server).await;
+    let ran = rig.run(verify(&rig.manifest(tasks, events))).await;
+    assert_eq!(
+        ran.out,
+        "verify: task: in_progress with no claim, 1 record(s): task:['uwb', 1]\n"
+    );
+}

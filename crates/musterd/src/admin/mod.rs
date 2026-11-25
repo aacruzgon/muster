@@ -31,6 +31,9 @@ mod surreal_cli;
 mod tokens;
 mod verify;
 
+#[cfg(test)]
+mod tests;
+
 use std::fmt;
 use std::io::Write;
 use std::path::{Path, PathBuf};
