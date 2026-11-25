@@ -21,7 +21,8 @@ use muster_core::{
     ProjectKey, ProjectName, RepoMatch, Subscription, TaskKind, TaskNumber, Title,
 };
 use muster_store::{
-    AgentReport, Missing, NewTask, RequestHash, Store, StoreError, SurrealStore, Written,
+    AgentReport, ConnectOptions, Missing, NewTask, RequestHash, Store, StoreError, SurrealStore,
+    Written,
 };
 use muster_testkit::surreal::{ScratchServer, Storage};
 use runtime::run;
@@ -538,8 +539,114 @@ fn racing_mappings_and_creates_each_have_one_winner() {
     });
 }
 
+/// Holds a write in its transaction: its first `respond` call, made after its reads and writes
+/// and before its commit, waits until both writes of a run have made theirs.
+fn held(gate: &std::sync::Barrier, held: &core::sync::atomic::AtomicBool) {
+    if !held.swap(true, Ordering::SeqCst) {
+        tokio::task::block_in_place(|| {
+            gate.wait();
+        });
+    }
+}
+
+/// `counter:repos` under a forced race, run after run (`MUSTER_REPO_RACE_RUNS`, 50 by default;
+/// the audit ran 500): two spellings of one remote mapped to two projects, each write held
+/// after it has read every project's mappings and added its own until the other has too, so
+/// the two really overlap in every run. At most one commits, and the other's retry sees it and
+/// is refused naming the winner: no run leaves the remote in two projects. A writer may instead
+/// be busy, its conflicts outlasting the retry policy when both retries collide again on a
+/// loaded machine; it wrote nothing. The racers' calls have a minute, not 2 seconds, so that a
+/// hold doesn't end them first. The control, the same race without the bump committing both, is `meta.rs`'s unit test
+/// `without_the_counter_overlapping_mappings_both_commit`.
 #[test]
-fn a_stored_remote_that_isnt_one_is_reported_naming_it() {
+fn a_forced_race_of_two_mappings_of_one_remote_leaves_one_every_run() {
+    let runs: usize = std::env::var("MUSTER_REPO_RACE_RUNS")
+        .ok()
+        .map_or(50, |n| n.parse().expect("a number of runs"));
+    run(move || async move {
+        let Some((server, store)) = setup_on(Storage::SurrealKv).await else {
+            return;
+        };
+        create_project(&store, "aaa", "a").await;
+        create_project(&store, "bbb", "b").await;
+        let patient = || async {
+            let options = ConnectOptions {
+                transaction_timeout: core::time::Duration::from_mins(1),
+                ..s6::as_user(&server, server.musterd().unwrap())
+            };
+            SurrealStore::open(options).await.unwrap()
+        };
+        let racers = [patient().await, patient().await];
+        let mut wins = [0_usize; 2];
+        let (mut busy, mut no_winner) = (0, 0);
+        for n in 0..runs {
+            let gate = Arc::new(std::sync::Barrier::new(2));
+            let spellings = [
+                format!("git@github.com:org/race{n}.git"),
+                format!("https://github.com/Org/Race{n}"),
+            ];
+            let mut racing = tokio::task::JoinSet::new();
+            for (w, (store, url)) in racers.iter().cloned().zip(spellings).enumerate() {
+                let gate = Arc::clone(&gate);
+                racing.spawn(async move {
+                    let once = core::sync::atomic::AtomicBool::new(false);
+                    let respond = |p: &Project| {
+                        held(&gate, &once);
+                        response(p)
+                    };
+                    let project = key(["aaa", "bbb"][w]);
+                    let answer = store
+                        .map_repo(&ctx(), &project, remote(&url), &respond)
+                        .await;
+                    (w, once.load(Ordering::SeqCst), answer)
+                });
+            }
+            let mut winner = None;
+            let mut refused = None;
+            for (w, reached, answer) in racing.join_all().await {
+                assert!(reached, "run {n}: writer {w} never reached its commit");
+                match answer {
+                    Ok(written) => {
+                        assert!(winner.is_none(), "run {n}: two winners");
+                        winner = Some((w, fresh(written).key));
+                    }
+                    Err(StoreError::RepoMapped(by)) => refused = Some(by),
+                    Err(StoreError::Busy) => busy += 1,
+                    Err(e) => panic!("run {n}, writer {w}: {e:?}"),
+                }
+            }
+            match winner {
+                Some((w, won)) => {
+                    if let Some(by) = refused {
+                        assert_eq!(by, won, "run {n}");
+                    }
+                    wins[w] += 1;
+                }
+                None => {
+                    assert_eq!(refused, None, "run {n}: refused with no winner");
+                    no_winner += 1;
+                }
+            }
+        }
+        let all = store.projects().await.unwrap();
+        assert_eq!(
+            all.iter().map(|p| p.repos.len()).sum::<usize>(),
+            wins[0] + wins[1],
+            "one mapping a run that had a winner"
+        );
+        assert!(
+            no_winner * 2 < runs,
+            "{no_winner} of {runs} runs had no winner"
+        );
+        eprintln!(
+            "{runs} forced races of two mappings: writer wins {wins:?}, {busy} busy, \
+             {no_winner} runs with no winner, none with two"
+        );
+    });
+}
+
+#[test]
+fn a_stored_remote_that_isnt_one_is_a_broken_invariant() {
     run(|| async {
         let Some((server, store)) = setup().await else {
             return;
