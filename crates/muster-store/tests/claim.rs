@@ -5,8 +5,8 @@
 //! and a short version of P0.5's 20-way claim race on one task.
 //!
 //! The store signs in as `musterd`. Root, through `ScratchServer::sql`, reads what landed and
-//! seeds what no landed method writes yet: projects (S6), and closed, blocked or deferred
-//! tasks (S5).
+//! seeds what no landed method writes yet: projects (S6). Closed, blocked and deferred tasks,
+//! and the take-backs, are S5's methods; root writes only the no-bump control of a reopen.
 //!
 //! **Pausing a transaction.** `respond` runs inside the write's transaction, after its decision
 //! and its writes and before its commit ([`muster_store::Respond`]). A test that needs a race
@@ -35,15 +35,15 @@ use std::time::Duration;
 
 use jiff::{SignedDuration, Timestamp};
 use muster_core::{
-    AgentId, ClaimEnd, ClaimEpoch, ClaimMode, ClaimToken, ExitCode, IdempotencyKey, LastClaim,
-    Lease, LeaseLost, Link, LinkKind, NotReady, NoteKind, Priority, ProjectKey, RenewMode, Repeat,
-    Status, Task, TaskId, TaskKind, Title,
+    AgentId, BlockedOn, ClaimEnd, ClaimEpoch, ClaimMode, ClaimToken, Credential, ExitCode,
+    IdempotencyKey, LastClaim, Lease, LeaseLost, Link, LinkKind, NotReady, NoteKind, Outcome,
+    Priority, ProjectKey, RenewMode, Repeat, Status, Task, TaskId, TaskKind, Title,
 };
 use muster_store::migrate;
 use muster_store::{
-    ClaimGranted, ClaimRequest, ClaimTarget, ConnectOptions, Connection, Credentials, Missing,
-    NewNote, NewTask, Password, ReadyQuery, RequestHash, Store, StoreError, StoredResponse,
-    SurrealStore, WriteContext, Written,
+    BlockRequest, ClaimGranted, ClaimRequest, ClaimTarget, CloseRequest, ConnectOptions,
+    Connection, Credentials, Missing, NewNote, NewTask, Password, ReadyQuery, RequestHash, Store,
+    StoreError, StoredResponse, SurrealStore, WriteContext, Written,
 };
 use muster_testkit::proxy::FaultProxy;
 use muster_testkit::surreal::{DATABASE, Login, NAMESPACE, ScratchServer, Storage};
@@ -327,6 +327,55 @@ fn stranger() -> ClaimToken {
     ClaimToken::from_hex("0f".repeat(32)).unwrap()
 }
 
+/// The orchestrator, which takes tasks back.
+const ORCH: &str = "mac:alancruz-ad";
+
+/// Closes `id` as `wontfix`, which needs no claim, as the orchestrator.
+async fn close_wontfix(store: &SurrealStore, id: &TaskId) {
+    let request = CloseRequest {
+        task: id.clone(),
+        credential: Credential::NoToken,
+        outcome: Outcome::Wontfix,
+        report: None,
+    };
+    let _ = fresh(
+        store
+            .close(&at(ORCH, t0()), request, &response)
+            .await
+            .unwrap(),
+    );
+}
+
+/// Blocks `id` as the orchestrator, presenting `credential`.
+async fn block_as_orchestrator(
+    store: &SurrealStore,
+    now: Timestamp,
+    id: &TaskId,
+    credential: Credential,
+) {
+    let request = BlockRequest {
+        task: id.clone(),
+        credential,
+        on: BlockedOn::Person,
+        reason: "taken back".to_owned(),
+    };
+    let _ = fresh(
+        store
+            .block(&at(ORCH, now), request, &response)
+            .await
+            .unwrap(),
+    );
+}
+
+async fn defer_until(store: &SurrealStore, id: &TaskId, until: Timestamp) {
+    let _ = fresh(
+        store
+            .defer(&at(ORCH, t0()), id, Some(until), &response)
+            .await
+            .unwrap(),
+    );
+}
+
 // ---------------------------------------------------------------------------------------------
 // Pausing a write inside its transaction
 // ---------------------------------------------------------------------------------------------
@@ -575,23 +624,11 @@ fn a_claim_refuses_what_isnt_ready_and_a_task_that_doesnt_exist() {
         let parent = create(&store, "parent").await;
         let child = create(&store, "child").await;
         link(&store, LinkKind::ParentOf, &parent, &child).await;
-        // S5 writes closures, blocks and deferrals; until it lands, root does.
         let until = t0() + secs(3600);
-        server
-            .sql(&format!(
-                "UPDATE {} SET status = 'closed', outcome = 'done'; \
-                 UPDATE {} SET status = 'blocked', blocked = {{ reason: 'why', on: 'person', \
-                     since: d'{t0}' }}; \
-                 UPDATE {} SET defer_until = d'{until}'; \
-                 UPDATE {} SET defer_until = d'{until}';",
-                record(&closed),
-                record(&on_hold),
-                record(&deferred),
-                record(&parent),
-                t0 = t0(),
-            ))
-            .await
-            .unwrap();
+        close_wontfix(&store, &closed).await;
+        block_as_orchestrator(&store, t0(), &on_hold, Credential::NoToken).await;
+        defer_until(&store, &deferred, until).await;
+        defer_until(&store, &parent, until).await;
         let n = event_count(&server).await;
         let cases = [
             (epic, NotReady::Epic),
@@ -1332,36 +1369,55 @@ fn a_released_token_is_dead() {
 }
 
 /// A's lease on `t` expires and the reaper ends it. The orchestrator takes `t` back (`block
-/// --force` then `unblock`, or `close` then `reopen`), which leaves A's `last_claim` released;
-/// then A renews: "lease lost". S5 writes the take-back; until it lands, root writes what it
-/// leaves.
+/// --force` then `unblock`, or `close --outcome wontfix` then `reopen`), which leaves A's
+/// `last_claim` released; then A renews: "lease lost", though `t` is open and nobody claimed it.
 #[test]
 fn a_take_back_stops_a_reaped_holder() {
     run(|| async {
-        let Some((server, store)) = setup().await else {
+        let Some((_server, store)) = setup().await else {
             return;
         };
-        let id = create(&store, "relay").await;
-        let a = claim(&store, A, t0(), &id, 1).await;
-        let reaped = store.expire_leases(t0() + secs(2)).await.unwrap();
-        assert_eq!(reaped.len(), 1);
-        // Before the take-back, A could still revive: the stand-in is what makes it fail.
-        assert_eq!(
-            store.task(&id).await.unwrap().last_claim().unwrap().ended,
-            ClaimEnd::Expired
-        );
-        server
-            .sql(&format!(
-                "UPDATE {} SET last_claim.ended = 'released', rev += 2;",
-                record(&id)
-            ))
-            .await
-            .unwrap();
-        let e = renew(&store, A, t0() + secs(3), &id, &a.token, 60)
-            .await
-            .unwrap_err();
-        assert_eq!(lost(&e), LeaseLost::Released);
-        assert_eq!(store.task(&id).await.unwrap().status(), Status::Open);
+        for by_close in [false, true] {
+            let id = create(&store, "relay").await;
+            let a = claim(&store, A, t0(), &id, 1).await;
+            let reaped = store.expire_leases(t0() + secs(2)).await.unwrap();
+            assert_eq!(reaped.len(), 1);
+            // Before the take-back, A could still revive: the take-back is what makes it fail.
+            assert_eq!(
+                store.task(&id).await.unwrap().last_claim().unwrap().ended,
+                ClaimEnd::Expired
+            );
+            if by_close {
+                close_wontfix(&store, &id).await;
+                let _ = fresh(
+                    store
+                        .reopen(
+                            &at(ORCH, t0() + secs(2)),
+                            &id,
+                            "back to work".to_owned(),
+                            &response,
+                        )
+                        .await
+                        .unwrap(),
+                );
+            } else {
+                block_as_orchestrator(&store, t0() + secs(2), &id, Credential::Force).await;
+                let _ = fresh(
+                    store
+                        .unblock(&at(ORCH, t0() + secs(2)), &id, &response)
+                        .await
+                        .unwrap(),
+                );
+            }
+            let task = store.task(&id).await.unwrap();
+            assert_eq!(task.status(), Status::Open);
+            assert_eq!(task.last_claim().unwrap().ended, ClaimEnd::Released);
+            let e = renew(&store, A, t0() + secs(3), &id, &a.token, 60)
+                .await
+                .unwrap_err();
+            assert_eq!(lost(&e), LeaseLost::Released, "by close {by_close}");
+            assert_eq!(store.task(&id).await.unwrap().status(), Status::Open);
+        }
     });
 }
 
@@ -1661,16 +1717,11 @@ fn a_claim_never_commits_after_a_link_that_made_its_task_unready() {
     });
 }
 
-/// What S5's `reopen a` writes, for a task `a` that blocks `b`: `a` open again, `b`'s `rev`
-/// bumped, in one transaction. `bump` false is the control without the dependant's bump.
-fn reopen_stand_in(a: &TaskId, b: &TaskId, bump: bool) -> String {
-    let dependant = if bump {
-        format!("UPDATE {} SET rev += 1;", record(b))
-    } else {
-        String::new()
-    };
+/// The no-bump control of `reopen a`, for a task `a` that blocks `b`: `a` open again in one
+/// transaction, written by hand without `b`'s `rev` bump.
+fn reopen_without_the_bump(a: &TaskId) -> String {
     format!(
-        "BEGIN; UPDATE {} SET status = 'open', outcome = NONE, rev += 1; {dependant} COMMIT;",
+        "BEGIN; UPDATE {} SET status = 'open', outcome = NONE, rev += 1; COMMIT;",
         record(a)
     )
 }
@@ -1688,14 +1739,7 @@ fn a_claim_never_commits_after_a_reopen_that_made_its_task_unready() {
             let a = create(&store, "a").await;
             let b = create(&store, "b").await;
             link(&store, LinkKind::Blocks, &a, &b).await;
-            // S5 closes tasks; until it lands, root does.
-            server
-                .sql(&format!(
-                    "UPDATE {} SET status = 'closed', outcome = 'done';",
-                    record(&a)
-                ))
-                .await
-                .unwrap();
+            close_wontfix(&store, &a).await;
 
             let pause = Pause::new();
             let p = pause.clone();
@@ -1708,7 +1752,16 @@ fn a_claim_never_commits_after_a_reopen_that_made_its_task_unready() {
                 s.claim(&at(A, t0()), by_id(&task, 60), &respond).await
             });
             pause.reached().await;
-            server.sql(&reopen_stand_in(&a, &b, bump)).await.unwrap();
+            if bump {
+                let _ = fresh(
+                    store
+                        .reopen(&at(ORCH, t0()), &a, "regressed".to_owned(), &response)
+                        .await
+                        .unwrap(),
+                );
+            } else {
+                server.sql(&reopen_without_the_bump(&a)).await.unwrap();
+            }
             assert_eq!(
                 stored(&server, &a).await["status"],
                 "open",
@@ -1742,7 +1795,7 @@ fn a_claim_never_commits_after_a_reopen_that_made_its_task_unready() {
 #[test]
 fn a_claim_conflicts_with_a_block_of_its_blocker() {
     run(|| async {
-        let Some((server, store)) = setup().await else {
+        let Some((_server, store)) = setup().await else {
             return;
         };
         let a = create(&store, "a").await;
@@ -1750,13 +1803,7 @@ fn a_claim_conflicts_with_a_block_of_its_blocker() {
         let parent = create(&store, "parent").await;
         link(&store, LinkKind::ParentOf, &parent, &b).await;
         link(&store, LinkKind::Blocks, &a, &b).await;
-        server
-            .sql(&format!(
-                "UPDATE {} SET status = 'closed', outcome = 'done';",
-                record(&a)
-            ))
-            .await
-            .unwrap();
+        close_wontfix(&store, &a).await;
         let pause = Pause::new();
         let p = pause.clone();
         let (s, task) = (store.clone(), b.clone());
@@ -1768,18 +1815,9 @@ fn a_claim_conflicts_with_a_block_of_its_blocker() {
             s.claim(&at(A, t0()), by_id(&task, 60), &respond).await
         });
         pause.reached().await;
-        // What S5's `block` of the parent writes: the parent blocked, each child bumped. A
-        // parent's block doesn't change its child's readiness, so the claim's retry claims.
-        server
-            .sql(&format!(
-                "BEGIN; UPDATE {} SET status = 'blocked', blocked = {{ reason: 'r', on: 'person', \
-                 since: d'{}' }}, rev += 1; UPDATE {} SET rev += 1; COMMIT;",
-                record(&parent),
-                t0(),
-                record(&b)
-            ))
-            .await
-            .unwrap();
+        // The block of the parent bumps each child. A parent's block doesn't change its
+        // child's readiness, so the claim's retry claims.
+        block_as_orchestrator(&store, t0(), &parent, Credential::NoToken).await;
         pause.release().await;
         let g = fresh(claiming.await.unwrap().unwrap());
         assert_eq!(
