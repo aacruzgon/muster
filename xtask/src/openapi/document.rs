@@ -77,7 +77,10 @@ const QUERIES: [(&str, Query); 8] = [
     ("graphTask", |_| Ok(query::<GraphParams>())),
     ("listEvents", |_| Ok(query::<EventsParams>())),
     ("importTasks", |_| Ok(query::<ImportParams>())),
-    // `muster-api` declares no parameter type for it: `musterd` reads `project` itself.
+    // The one parameter declared here by hand, and only for now: `muster-api` declares no
+    // parameter type for it (`musterd` reads `project` itself), so it takes the project
+    // key's schema. When `muster-api` gains one, this entry becomes a `query` like the
+    // others.
     ("unsubscribe", |components| {
         Ok(vec![parameter(
             "project",
