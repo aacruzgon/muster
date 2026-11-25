@@ -37,3 +37,4 @@ The largest risk is the storage engine itself. SurrealKV became the only on-disk
 
   The capability flags ([Security](security.md)) were already checked against the 4.0.1 source.
 - [ ] 8\. **Deferred from v1 (Gate A).** Epics that close themselves when their last subtask closes (`--auto-close`), and a per-project limit on tasks in progress. Both are Phase 4 open items ([Roadmap](roadmap.md#phase-4-scale-and-convenience)).
+- [ ] 9\. **Long-closed tasks.** If growth ever calls for it ([N4](requirements.md#non-functional) counts every task ever created), keep them out of the search index (still shown by id), or archive them like events? It would be a deliberate change to "tasks are never deleted", decided then. A Phase 4 open item ([Roadmap](roadmap.md#phase-4-scale-and-convenience)).
