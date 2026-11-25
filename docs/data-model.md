@@ -151,7 +151,7 @@ DEFINE FIELD IF NOT EXISTS response.body         ON request TYPE bytes;
 DEFINE FIELD IF NOT EXISTS created_at ON request TYPE datetime;
 DEFINE INDEX IF NOT EXISTS request_age ON request FIELDS created_at;
 
--- counter:graph, bumped by every link change; counter:repos, by every mapping map_repo adds
+-- counter:graph, bumped by every link change
 DEFINE TABLE IF NOT EXISTS counter SCHEMAFULL;
 DEFINE FIELD IF NOT EXISTS n ON counter TYPE int DEFAULT 0;
 
