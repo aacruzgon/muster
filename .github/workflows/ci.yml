@@ -9,6 +9,15 @@
 # cache action. CARGO_INCREMENTAL=0 rebuilds a changed crate whole instead of keeping
 # incremental-compilation state, which would grow the kept target directories on every job.
 #
+# The three runners share one 16 GiB memory cap (system-musterci.slice, setup-runner.sh). By
+# default each job runs one rustc or linker per thread, 16 at once, and every test binary of a
+# crate that depends on SurrealDB links it, at about 0.7 GB per linker. On 2026-11-24 three
+# `check` jobs at once filled the cap, and the kernel evicted the linkers' input files from the
+# page cache as fast as they read them. The links stalled for hours and kept the whole disk busy
+# re-reading them. CARGO_BUILD_JOBS=4 keeps three jobs at 12 compiles and links between them
+# (it doesn't limit how many tests or doctests run at once), and line-tables-only debug info
+# shrinks the objects and the linkers' memory, while test backtraces still show file and line.
+#
 # Pull request runs share a group per pull request, and a new push cancels the old run. Pushes
 # to main, the weekly run and manual runs are grouped by commit, so a merge that lands while
 # main's CI is still running doesn't cancel the run for the merge before it.
@@ -32,6 +41,8 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
+  CARGO_BUILD_JOBS: "4"
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 jobs:
   check:
