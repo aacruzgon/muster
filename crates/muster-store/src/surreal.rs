@@ -55,9 +55,9 @@ use tokio::time::{Instant, timeout, timeout_at};
 
 use crate::{
     AgentReport, BlockRequest, ChangeSet, ClaimGranted, ClaimRequest, CloseRequest, DatabaseStatus,
-    EditGuard, ExpiredLease, NewNote, NewTask, PendingTask, ReadyQuery, Renewed, Respond,
-    SearchHit, Store, StoreError, StoreResult, TaskFilter, TaskPatch, TaskSnapshot, WriteContext,
-    Written, claim, feed, lifecycle, meta, not_implemented, read, request, write,
+    EditGuard, ExpiredLease, NewNote, NewTask, ReadyQuery, Renewed, Respond, SearchHit, Store,
+    StoreError, StoreResult, TaskFilter, TaskPatch, TaskSnapshot, WriteContext, Written, claim,
+    feed, lifecycle, meta, read, request, write,
 };
 
 /// The machine recorded on events `musterd` makes itself, with no request behind them: the
@@ -327,11 +327,6 @@ impl Deadline {
             .await
             .unwrap_or_else(|_| Err(E::from(timed_out(self.after))))
     }
-}
-
-/// A stub's refusal: the operation's task hasn't landed ([`crate::NotImplemented`]).
-pub(crate) fn pending(task: PendingTask, operation: &'static str) -> Fail {
-    Fail::Store(not_implemented(task, operation))
 }
 
 /// An SDK error that isn't retried, as the trait reports it.

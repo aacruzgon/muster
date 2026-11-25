@@ -514,11 +514,6 @@ pub struct NotImplemented {
     pub operation: &'static str,
 }
 
-/// The error a stub returns until its task lands.
-pub(crate) fn not_implemented(task: PendingTask, operation: &'static str) -> StoreError {
-    StoreError::Unavailable(Box::new(NotImplemented { task, operation }))
-}
-
 /// Every read and write `musterd` makes. Each write is one transaction: it first
 /// reads the `request:[agent, key]` record (a repeat with the same hash returns
 /// [`Written::Replayed`]; a different hash is [`StoreError::KeyReused`]), then reads
