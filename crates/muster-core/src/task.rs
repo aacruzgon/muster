@@ -438,7 +438,8 @@ pub struct Task {
     claim_epoch: ClaimEpoch,
 }
 
-/// A task record whose fields contradict each other.
+/// Something Muster never writes, found as it is read: a bug (exit 9). A task record whose
+/// fields contradict each other, or a project that stores a remote no `RepoRemote` parses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum InvariantViolation {
@@ -452,6 +453,10 @@ pub enum InvariantViolation {
     /// status.
     #[error("status and outcome disagree")]
     StatusAndOutcome,
+    /// A project's stored repository mapping whose remote isn't a remote url, which
+    /// [`crate::RepoRemote`] refuses on every write. The store logs the project and the text.
+    #[error("a project stores a remote that isn't a remote url")]
+    StoredRemote,
     /// A live claim whose epoch isn't the task's current epoch, or is zero.
     #[error("claim epoch differs from the task's epoch")]
     ClaimEpoch,
