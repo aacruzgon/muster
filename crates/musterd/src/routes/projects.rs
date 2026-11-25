@@ -5,6 +5,7 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use muster_api::{
     CreateProjectBody, MapRepoBody, ProjectList, ProjectView, SubscribeBody, SubscriptionView,
+    UnsubscribeParams,
 };
 use muster_core::{NoticeKind, Project, RepoMatch, Subscription};
 use muster_store::Store;
@@ -92,12 +93,14 @@ pub(super) async fn unsubscribe<S: Store + 'static>(
         body: super::support::NoBody,
     }: Write<super::support::NoBody>,
 ) -> ApiResult<Response> {
-    let project = query.one("project")?;
+    let params = UnsubscribeParams {
+        project: query.one("project")?,
+    };
     query.finish()?;
     let respond = no_content();
     let written = state
         .store()
-        .unsubscribe(&ctx, &address, project.as_ref(), &respond)
+        .unsubscribe(&ctx, &address, params.project.as_ref(), &respond)
         .await?;
     Ok(reply(written, &respond))
 }

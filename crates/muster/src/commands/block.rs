@@ -45,6 +45,7 @@ pub(super) fn execute(
 
 #[cfg(test)]
 mod tests {
+    use muster_api::Growing;
     use muster_api::TaskView;
     use muster_core::{BlockedOn, ExitCode, Status};
 
@@ -83,7 +84,7 @@ mod tests {
         let b = t.blocked.unwrap();
         assert_eq!(
             (b.on, b.reason.as_str()),
-            (BlockedOn::Person, "needs a decision")
+            (Growing::Known(BlockedOn::Person), "needs a decision")
         );
         assert!(t.claim.is_none());
         assert_eq!(

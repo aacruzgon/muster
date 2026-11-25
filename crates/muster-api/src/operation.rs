@@ -3,6 +3,14 @@
 //! client (C2) both follow this table, and the generated `openapi.yaml` (D4) is
 //! checked against it.
 
+use utoipa::IntoParams;
+use utoipa::openapi::path::{Parameter, ParameterIn};
+
+use crate::{
+    EventsParams, GraphParams, ImportParams, ListParams, ReadyParams, SearchParams, ShowParams,
+    UnsubscribeParams,
+};
+
 /// An HTTP method `/v1` uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Method {
@@ -38,7 +46,36 @@ impl Operation {
     pub const fn writes(&self) -> bool {
         !matches!(self.method, Method::Get)
     }
+
+    /// The query parameters the operation reads, as the document declares them: those
+    /// of its `*Params` type, or none.
+    pub fn query_parameters(&self) -> Vec<Parameter> {
+        QUERIES
+            .iter()
+            .find(|(id, _)| *id == self.id)
+            .map_or_else(Vec::new, |(_, params)| params())
+    }
 }
+
+/// The parameters of a `*Params` type, in the query.
+fn query<P: IntoParams>() -> Vec<Parameter> {
+    P::into_params(|| Some(ParameterIn::Query))
+}
+
+/// What gives an operation's query parameters.
+type Query = fn() -> Vec<Parameter>;
+
+/// Each operation that reads a query, and its parameters.
+pub(crate) const QUERIES: &[(&str, Query)] = &[
+    ("readyTasks", query::<ReadyParams>),
+    ("listTasks", query::<ListParams>),
+    ("searchTasks", query::<SearchParams>),
+    ("showTask", query::<ShowParams>),
+    ("graphTask", query::<GraphParams>),
+    ("listEvents", query::<EventsParams>),
+    ("importTasks", query::<ImportParams>),
+    ("unsubscribe", query::<UnsubscribeParams>),
+];
 
 const fn op(
     id: &'static str,

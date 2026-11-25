@@ -55,6 +55,7 @@ const fn kind(k: KindArg) -> TaskKind {
 
 #[cfg(test)]
 mod tests {
+    use muster_api::Growing;
     use muster_api::TaskView;
     use muster_core::{ExitCode, Status, TaskKind};
 
@@ -103,7 +104,11 @@ mod tests {
         assert_eq!(t.id.to_string(), "uwb-3");
         assert_eq!(
             (t.kind, t.priority.get(), t.status),
-            (TaskKind::Bug, 0, Status::Open)
+            (
+                Growing::Known(TaskKind::Bug),
+                0,
+                Growing::Known(Status::Open)
+            )
         );
         assert_eq!(t.body, "drops frames");
         assert_eq!(

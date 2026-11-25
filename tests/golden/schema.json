@@ -5,7 +5,6 @@
   "components": {
     "schemas": {
       "ClaimResponse": {
-        "additionalProperties": false,
         "description": "A granted claim: the only response that carries a token, and only to the claimer.",
         "properties": {
           "epoch": {

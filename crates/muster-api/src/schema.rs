@@ -3,8 +3,10 @@
 //! values are taken from the core type's own serde names, so they can't drift.
 
 use serde::Serialize;
-use utoipa::openapi::schema::{ArrayBuilder, Object, ObjectBuilder, Type};
-use utoipa::openapi::{KnownFormat, SchemaFormat};
+use serde_json::Value;
+use utoipa::openapi::schema::{ArrayBuilder, Object, ObjectBuilder, Schema, SchemaType, Type};
+use utoipa::openapi::{KnownFormat, RefOr, SchemaFormat};
+use utoipa::{PartialSchema, ToSchema};
 
 use muster_core::{
     BlockedOn, ClaimEnd, ClaimMode, EventVerb, LinkKind, NoteKind, NoticeKind, Outcome,
@@ -242,4 +244,78 @@ pub(crate) fn count() -> Object {
         .minimum(Some(0))
         .description(Some("A count"))
         .build()
+}
+
+/// `schema`, admitting `null` too: an optional request field, where `null` and absence
+/// mean the same, as serde reads both as `None`. An enum's values gain `null` as well,
+/// since JSON Schema checks `enum` apart from `type`.
+pub(crate) fn or_null(mut schema: Object) -> Object {
+    schema.schema_type = match schema.schema_type {
+        SchemaType::Type(Type::Null) => SchemaType::Type(Type::Null),
+        SchemaType::Type(t) => SchemaType::Array(vec![t, Type::Null]),
+        SchemaType::Array(mut types) => {
+            if !types.contains(&Type::Null) {
+                types.push(Type::Null);
+            }
+            SchemaType::Array(types)
+        }
+        SchemaType::AnyValue => SchemaType::AnyValue,
+    };
+    if let Some(values) = schema.enum_values.as_mut()
+        && !values.contains(&Value::Null)
+    {
+        values.push(Value::Null);
+    }
+    schema
+}
+
+// The nullable schemas of the optional request fields: `schema_with` takes a function's
+// path, not a call.
+pub(crate) fn lease_or_null() -> Object {
+    or_null(lease())
+}
+pub(crate) fn project_key_or_null() -> Object {
+    or_null(project_key())
+}
+pub(crate) fn token_or_null() -> Object {
+    or_null(token())
+}
+pub(crate) fn timestamp_or_null() -> Object {
+    or_null(timestamp())
+}
+pub(crate) fn task_id_or_null() -> Object {
+    or_null(task_id())
+}
+pub(crate) fn title_or_null() -> Object {
+    or_null(title())
+}
+pub(crate) fn priority_or_null() -> Object {
+    or_null(priority())
+}
+
+/// Stand-ins for core types in query parameters. A parameter's `schema_with` drops its
+/// description and whether it is required, so `IntoParams` is given a type instead, with
+/// `inline`, and each of these is a type whose schema is one of the functions above.
+macro_rules! param_schemas {
+    ($($(#[$doc:meta])* $name:ident => $schema:ident;)*) => {$(
+        $(#[$doc])*
+        pub(crate) struct $name;
+
+        impl PartialSchema for $name {
+            fn schema() -> RefOr<Schema> {
+                RefOr::T(Schema::Object($schema()))
+            }
+        }
+
+        impl ToSchema for $name {}
+    )*};
+}
+
+param_schemas! {
+    /// A project key's schema.
+    ProjectKeyParam => project_key;
+    /// An agent's schema.
+    AgentIdParam => agent_id;
+    /// A status's schema.
+    StatusParam => status;
 }

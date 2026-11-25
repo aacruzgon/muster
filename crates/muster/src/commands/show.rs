@@ -29,6 +29,7 @@ pub(super) fn execute(ctx: &Context, args: &ShowArgs, host: &mut Host<'_>) -> Re
 
 #[cfg(test)]
 mod tests {
+    use muster_api::Growing;
     use muster_api::{LinkView, TaskDetail};
     use muster_core::{EventVerb, ExitCode, LinkKind, NoteKind};
 
@@ -98,15 +99,15 @@ mod tests {
         assert_eq!(
             d.links,
             [LinkView {
-                kind: LinkKind::Blocks,
+                kind: LinkKind::Blocks.into(),
                 from: "uwb-1".parse().unwrap(),
                 to: "uwb-2".parse().unwrap()
             }]
         );
         let notes = d.notes.unwrap();
         assert_eq!(
-            (notes[0].kind, notes[0].body.as_str()),
-            (NoteKind::Finding, "found it")
+            (notes[0].kind.clone(), notes[0].body.as_str()),
+            (Growing::Known(NoteKind::Finding), "found it")
         );
         assert!(
             d.events

@@ -30,6 +30,7 @@ pub(super) fn execute(
 
 #[cfg(test)]
 mod tests {
+    use muster_api::Growing;
     use muster_api::TaskView;
     use muster_core::{ExitCode, Status};
 
@@ -44,7 +45,7 @@ mod tests {
         rig.run(&["block", "uwb-1", "--on", "person", "--reason", "r"])
             .out();
         let t: TaskView = rig.run(&["--json", "unblock", "uwb-1"]).json();
-        assert_eq!((t.status, t.blocked), (Status::Open, None));
+        assert_eq!((t.status, t.blocked), (Growing::Known(Status::Open), None));
         assert_eq!(rig.run(&["unblock", "uwb-9"]).code(), ExitCode::NotFound);
     }
 
