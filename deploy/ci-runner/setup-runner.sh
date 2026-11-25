@@ -102,10 +102,11 @@ RUNNER_IO_WEIGHT="20"
 # not reservations), so Muster's CI takes less than cs4471-dynamism's 24 GB:
 # its workspace is smaller, and musterd and SurrealDB share the machine. The
 # CPU (8 cores, 16 threads) is shared with the other runners. ci.yml sets
-# CARGO_BUILD_JOBS=4, so three jobs at once stay inside this slice's memory: at
+# CARGO_BUILD_JOBS=4 to keep three jobs at once inside this slice's memory: at
 # 16 rustc and linker processes per job they filled it on 2026-11-24, and the
-# links stalled while the page cache was evicted under them. Not "muster-ci.slice": a dash in a slice name is a level
-# of the tree, so that would be a child of muster.slice (systemd.slice(5)).
+# links stalled while the page cache was evicted under them. Not
+# "muster-ci.slice": a dash in a slice name is a level of the tree, so that
+# would be a child of muster.slice (systemd.slice(5)).
 SLICE="system-musterci.slice"
 SLICE_MEMORY_MAX="16G"
 SLICE_TASKS_MAX="8192"
