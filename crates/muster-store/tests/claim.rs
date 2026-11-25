@@ -1558,6 +1558,18 @@ fn a_holder_repeats_its_claim_while_another_agent_is_refused() {
     });
 }
 
+/// The token of the claim `id` holds, waiting up to 5 seconds for a commit still in flight;
+/// `None` if no claim committed.
+async fn committed_claim(server: &ScratchServer, id: &TaskId) -> Option<ClaimToken> {
+    for _ in 0..100 {
+        if let Some(hex) = stored(server, id).await["claim"]["token"].as_str() {
+            return Some(ClaimToken::from_hex(hex).unwrap());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    None
+}
+
 /// The connection is cut after a claim commits. The retry with the same key returns the
 /// original token, and a fresh claim by the same agent returns it too.
 #[test]
@@ -1576,10 +1588,13 @@ fn a_lost_answer_is_answered_again_with_the_same_token() {
         // retries on a new connection and answers, which is right, but isn't this scenario.
         // Such a run is tried again with a new task.
         let mut lost = None;
-        for _ in 0..10 {
+        for _ in 0..5 {
             let measure = create(&store, "measure").await;
             let id = create(&store, "relay").await;
             assert_eq!(id.number.get(), measure.number.get() + 1);
+            // What the task holds before its claim, read as root, before the measure, so
+            // nothing comes between the measured claim and the cut one.
+            let (rev_before, events_before) = (rev(&server, &id).await, events(&server, &id).await);
             store.check_clock().await.unwrap();
 
             // Measure a claim of the same size: a task number of as many digits, a key of as
@@ -1596,8 +1611,28 @@ fn a_lost_answer_is_answered_again_with_the_same_token() {
             assert_eq!(proxy.cuts(), cuts + 1, "the cut fired: {cut:?}");
             match cut {
                 Err(_) => {
-                    lost = Some((id, c));
-                    break;
+                    // The answer was lost; the claim committed only if the server finished
+                    // it before the proxy closed its side. Under load SurrealDB can still be
+                    // committing then, and it cancels a request whose connection closed
+                    // (docs/testing.md, "The throwaway server and the proxy"), so a claim that
+                    // never committed is tried again with a new task too.
+                    if let Some(token) = committed_claim(&server, &id).await {
+                        lost = Some((id, c, token));
+                        break;
+                    }
+                    // Tried again only if the cancelled claim wrote nothing at all: a claim
+                    // that committed and lost its answer is the case this test is for.
+                    assert_eq!(
+                        rev(&server, &id).await,
+                        rev_before,
+                        "the cancelled claim wrote"
+                    );
+                    assert_eq!(
+                        events(&server, &id).await,
+                        events_before,
+                        "the cancelled claim wrote an event"
+                    );
+                    eprintln!("the cut came before the claim committed; trying again");
                 }
                 Ok(w) => {
                     // The cut came before the commit: the claim was made once, on the retry.
@@ -1607,18 +1642,7 @@ fn a_lost_answer_is_answered_again_with_the_same_token() {
                 }
             }
         }
-        let (id, c) = lost.expect("a run whose answer was lost");
-
-        // The claim committed.
-        let mut token = None;
-        for _ in 0..100 {
-            if let Some(hex) = stored(&server, &id).await["claim"]["token"].as_str() {
-                token = Some(ClaimToken::from_hex(hex).unwrap());
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        let token = token.expect("the claim whose answer was lost committed");
+        let (id, c, token) = lost.expect("a run whose answer was lost after its claim committed");
 
         // The CLI's retry, with the same key: the first answer, with the token.
         match store.claim(&c, by_id(&id, 60), &granted).await.unwrap() {
