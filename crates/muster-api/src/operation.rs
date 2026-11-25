@@ -220,7 +220,7 @@ pub const OPERATIONS: &[Operation] = &[
         "listProjects",
         Get,
         "/projects",
-        "project ls",
+        "project list",
         None,
         Some("ProjectList"),
     ),
