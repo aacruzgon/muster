@@ -745,6 +745,12 @@ mod tests {
         let size = usize::try_from(rig.proxy().bytes_from_client() - sent).unwrap();
         let answer = rig.proxy().bytes_from_server() - answered;
         let (cuts, answered) = (rig.proxy().cuts(), rig.proxy().bytes_from_server());
+        // Every chunk waits a little before it is forwarded, so the server's answer to the
+        // cut request is never ready to go when the cut lands. The proxy picks at random
+        // between a cut and a chunk that are both ready, and an in-memory server answers
+        // within a millisecond: undelayed, the client got that answer about one run in a
+        // thousand under load, and never retried.
+        rig.proxy().delay(std::time::Duration::from_millis(50));
         rig.proxy().cut_next_after(size);
         note("bbbb").out();
         assert_eq!(rig.proxy().cuts(), cuts + 1, "the connection was cut");
