@@ -189,13 +189,15 @@ struct Delivered {
 }
 
 /// Pages from `since` to the end of the feed, each change set to `each`; `false` when a read
-/// failed.
+/// failed. Within one poll, across its pages, stamps strictly rise: a change set read twice is
+/// one the next poll's overlap reads again, never one a page repeats.
 async fn poll(
     store: &SurrealStore,
     mut since: Versionstamp,
     page: NonZeroU32,
     mut each: impl FnMut(ChangeSet),
 ) -> bool {
+    let mut last: Option<Versionstamp> = None;
     loop {
         let found = match store.changes_since(since, page).await {
             Ok(found) => found,
@@ -205,7 +207,15 @@ async fn poll(
         };
         let full = found.len() >= usize::try_from(page.get()).unwrap();
         let next = found.last().and_then(|c| c.versionstamp.next());
-        found.into_iter().for_each(&mut each);
+        for set in found {
+            assert!(
+                last.is_none_or(|l| set.versionstamp > l),
+                "a poll read {:?} again, after {last:?}",
+                set.versionstamp
+            );
+            last = Some(set.versionstamp);
+            each(set);
+        }
         match next.filter(|_| full) {
             Some(next) => since = next,
             None => return true,
