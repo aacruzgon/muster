@@ -569,7 +569,7 @@ impl ScratchServer {
         for _ in 0..START_ATTEMPTS {
             let port = match port {
                 Some(port) => port,
-                None => free_port()?,
+                None => server_port()?,
             };
             let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
             let log = self.dir.path().join("server.log");
@@ -676,11 +676,47 @@ impl Drop for ScratchServer {
     }
 }
 
-/// A port the operating system just gave out on loopback. The listener is closed before the
-/// server binds it, so another process could take it in between; `spawn` retries then.
-fn free_port() -> Result<u16, io::Error> {
-    let listener = StdTcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-    Ok(listener.local_addr()?.port())
+/// Where [`server_port`] looks: below the operating systems' ephemeral ranges (Linux's starts
+/// at 32768, macOS's at 49152), where a bind of port 0 never lands.
+const SERVER_PORTS: core::ops::Range<u16> = 20_000..32_768;
+
+/// A free loopback port for a server, from [`SERVER_PORTS`] (cut below Linux's ephemeral range
+/// where that is configured lower).
+///
+/// The port is freed again before `surreal` binds it, since `surreal` can't take a listener
+/// handed to it or report a port 0 gave it. Choosing it outside the ephemeral range is what
+/// holds it: every other listener in the tests (a [`FaultProxy`](crate::proxy::FaultProxy), a
+/// rig's server, a [`RefusingPort`](crate::net::RefusingPort)) binds port 0, so none can be
+/// given this port in the gap, and a poll of it never reaches another test's proxy and takes
+/// that proxy's armed cut (#51's audit). Only another `ScratchServer` can take it in between;
+/// this one then fails to bind, and `wait_ready` never mistakes the other one
+/// for it, since only this one knows its root password.
+fn server_port() -> Result<u16, io::Error> {
+    let ports = SERVER_PORTS.start..SERVER_PORTS.end.min(first_ephemeral_port());
+    if ports.is_empty() {
+        // An unusual ephemeral range: take the old way, a port 0 gave out.
+        let listener = StdTcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        return Ok(listener.local_addr()?.port());
+    }
+    for _ in 0..64 {
+        let port = fastrand::u16(ports.clone());
+        if StdTcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok() {
+            return Ok(port);
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AddrInUse,
+        "no free port below the ephemeral range",
+    ))
+}
+
+/// The first port of Linux's ephemeral range, or `u16::MAX` where there is no such file (on
+/// macOS the range starts at 49152, above [`SERVER_PORTS`]).
+fn first_ephemeral_port() -> u16 {
+    std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
+        .ok()
+        .and_then(|text| text.split_whitespace().next()?.parse().ok())
+        .unwrap_or(u16::MAX)
 }
 
 fn random_password() -> String {
