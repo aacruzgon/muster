@@ -1,0 +1,6635 @@
+[
+  {
+    "id": 0,
+    "words": 1,
+    "freq": "rare",
+    "text": "fabugu",
+    "project": "p35",
+    "df": [
+      0.000542
+    ]
+  },
+  {
+    "id": 1,
+    "words": 1,
+    "freq": "rare",
+    "text": "pumaga",
+    "project": "p23",
+    "df": [
+      0.000732
+    ]
+  },
+  {
+    "id": 2,
+    "words": 1,
+    "freq": "rare",
+    "text": "mukofa",
+    "project": "p29",
+    "df": [
+      0.001086
+    ]
+  },
+  {
+    "id": 3,
+    "words": 1,
+    "freq": "rare",
+    "text": "zukugo",
+    "project": "p12",
+    "df": [
+      0.000652
+    ]
+  },
+  {
+    "id": 4,
+    "words": 1,
+    "freq": "rare",
+    "text": "gologa",
+    "project": "p39",
+    "df": [
+      0.000706
+    ]
+  },
+  {
+    "id": 5,
+    "words": 1,
+    "freq": "rare",
+    "text": "dogaga",
+    "project": "p15",
+    "df": [
+      0.000684
+    ]
+  },
+  {
+    "id": 6,
+    "words": 1,
+    "freq": "rare",
+    "text": "duvabo",
+    "project": "p13",
+    "df": [
+      0.003548
+    ]
+  },
+  {
+    "id": 7,
+    "words": 1,
+    "freq": "rare",
+    "text": "nomabo",
+    "project": "p27",
+    "df": [
+      0.00476
+    ]
+  },
+  {
+    "id": 8,
+    "words": 1,
+    "freq": "rare",
+    "text": "forobo",
+    "project": "p35",
+    "df": [
+      0.004108
+    ]
+  },
+  {
+    "id": 9,
+    "words": 1,
+    "freq": "rare",
+    "text": "vapubu",
+    "project": "p37",
+    "df": [
+      0.002532
+    ]
+  },
+  {
+    "id": 10,
+    "words": 1,
+    "freq": "rare",
+    "text": "gakubo",
+    "project": "p10",
+    "df": [
+      0.00498
+    ]
+  },
+  {
+    "id": 11,
+    "words": 1,
+    "freq": "rare",
+    "text": "tuvubu",
+    "project": "p34",
+    "df": [
+      0.002354
+    ]
+  },
+  {
+    "id": 12,
+    "words": 1,
+    "freq": "rare",
+    "text": "mamaga",
+    "project": "p24",
+    "df": [
+      0.000692
+    ]
+  },
+  {
+    "id": 13,
+    "words": 1,
+    "freq": "rare",
+    "text": "palodu",
+    "project": "p10",
+    "df": [
+      0.001298
+    ]
+  },
+  {
+    "id": 14,
+    "words": 1,
+    "freq": "rare",
+    "text": "salobo",
+    "project": "p0",
+    "df": [
+      0.004766
+    ]
+  },
+  {
+    "id": 15,
+    "words": 1,
+    "freq": "rare",
+    "text": "godolo",
+    "project": "p0",
+    "df": [
+      0.000436
+    ]
+  },
+  {
+    "id": 16,
+    "words": 1,
+    "freq": "rare",
+    "text": "dogudu",
+    "project": "p13",
+    "df": [
+      0.001268
+    ]
+  },
+  {
+    "id": 17,
+    "words": 1,
+    "freq": "rare",
+    "text": "zagodu",
+    "project": "p2",
+    "df": [
+      0.001296
+    ]
+  },
+  {
+    "id": 18,
+    "words": 1,
+    "freq": "rare",
+    "text": "fudufu",
+    "project": "p31",
+    "df": [
+      0.000828
+    ]
+  },
+  {
+    "id": 19,
+    "words": 1,
+    "freq": "rare",
+    "text": "zubola",
+    "project": "p20",
+    "df": [
+      0.000442
+    ]
+  },
+  {
+    "id": 20,
+    "words": 1,
+    "freq": "rare",
+    "text": "mupuko",
+    "project": "p4",
+    "df": [
+      0.000494
+    ]
+  },
+  {
+    "id": 21,
+    "words": 1,
+    "freq": "rare",
+    "text": "doludu",
+    "project": "p31",
+    "df": [
+      0.001172
+    ]
+  },
+  {
+    "id": 22,
+    "words": 1,
+    "freq": "rare",
+    "text": "mupabu",
+    "project": "p41",
+    "df": [
+      0.002718
+    ]
+  },
+  {
+    "id": 23,
+    "words": 1,
+    "freq": "rare",
+    "text": "zopado",
+    "project": "p31",
+    "df": [
+      0.001468
+    ]
+  },
+  {
+    "id": 24,
+    "words": 1,
+    "freq": "rare",
+    "text": "kogola",
+    "project": "p33",
+    "df": [
+      0.000432
+    ]
+  },
+  {
+    "id": 25,
+    "words": 1,
+    "freq": "rare",
+    "text": "korubo",
+    "project": "p35",
+    "df": [
+      0.004002
+    ]
+  },
+  {
+    "id": 26,
+    "words": 1,
+    "freq": "rare",
+    "text": "kosufo",
+    "project": "p15",
+    "df": [
+      0.000928
+    ]
+  },
+  {
+    "id": 27,
+    "words": 1,
+    "freq": "rare",
+    "text": "latobu",
+    "project": "p35",
+    "df": [
+      0.002372
+    ]
+  },
+  {
+    "id": 28,
+    "words": 1,
+    "freq": "rare",
+    "text": "topubo",
+    "project": "p46",
+    "df": [
+      0.004102
+    ]
+  },
+  {
+    "id": 29,
+    "words": 1,
+    "freq": "rare",
+    "text": "raludu",
+    "project": "p1",
+    "df": [
+      0.001222
+    ]
+  },
+  {
+    "id": 30,
+    "words": 1,
+    "freq": "rare",
+    "text": "morado",
+    "project": "p22",
+    "df": [
+      0.00155
+    ]
+  },
+  {
+    "id": 31,
+    "words": 1,
+    "freq": "rare",
+    "text": "pufudo",
+    "project": "p45",
+    "df": [
+      0.001672
+    ]
+  },
+  {
+    "id": 32,
+    "words": 1,
+    "freq": "rare",
+    "text": "ranudo",
+    "project": "p32",
+    "df": [
+      0.001448
+    ]
+  },
+  {
+    "id": 33,
+    "words": 1,
+    "freq": "rare",
+    "text": "sonabo",
+    "project": "p30",
+    "df": [
+      0.004566
+    ]
+  },
+  {
+    "id": 34,
+    "words": 1,
+    "freq": "rare",
+    "text": "gafabu",
+    "project": "p7",
+    "df": [
+      0.003074
+    ]
+  },
+  {
+    "id": 35,
+    "words": 1,
+    "freq": "rare",
+    "text": "zamobu",
+    "project": "p4",
+    "df": [
+      0.002806
+    ]
+  },
+  {
+    "id": 36,
+    "words": 1,
+    "freq": "rare",
+    "text": "lopula",
+    "project": "p18",
+    "df": [
+      0.000454
+    ]
+  },
+  {
+    "id": 37,
+    "words": 1,
+    "freq": "rare",
+    "text": "pafubu",
+    "project": "p28",
+    "df": [
+      0.003048
+    ]
+  },
+  {
+    "id": 38,
+    "words": 1,
+    "freq": "rare",
+    "text": "polodu",
+    "project": "p20",
+    "df": [
+      0.001264
+    ]
+  },
+  {
+    "id": 39,
+    "words": 1,
+    "freq": "rare",
+    "text": "gupadu",
+    "project": "p22",
+    "df": [
+      0.001316
+    ]
+  },
+  {
+    "id": 40,
+    "words": 1,
+    "freq": "rare",
+    "text": "tanobo",
+    "project": "p36",
+    "df": [
+      0.004502
+    ]
+  },
+  {
+    "id": 41,
+    "words": 1,
+    "freq": "rare",
+    "text": "vuzofu",
+    "project": "p20",
+    "df": [
+      0.00076
+    ]
+  },
+  {
+    "id": 42,
+    "words": 1,
+    "freq": "rare",
+    "text": "famabu",
+    "project": "p8",
+    "df": [
+      0.002888
+    ]
+  },
+  {
+    "id": 43,
+    "words": 1,
+    "freq": "rare",
+    "text": "sodudo",
+    "project": "p25",
+    "df": [
+      0.001578
+    ]
+  },
+  {
+    "id": 44,
+    "words": 1,
+    "freq": "rare",
+    "text": "kudabu",
+    "project": "p23",
+    "df": [
+      0.003344
+    ]
+  },
+  {
+    "id": 45,
+    "words": 1,
+    "freq": "rare",
+    "text": "vadudu",
+    "project": "p35",
+    "df": [
+      0.001404
+    ]
+  },
+  {
+    "id": 46,
+    "words": 1,
+    "freq": "rare",
+    "text": "sabogu",
+    "project": "p42",
+    "df": [
+      0.000658
+    ]
+  },
+  {
+    "id": 47,
+    "words": 1,
+    "freq": "rare",
+    "text": "suzada",
+    "project": "p45",
+    "df": [
+      0.00175
+    ]
+  },
+  {
+    "id": 48,
+    "words": 1,
+    "freq": "rare",
+    "text": "damufu",
+    "project": "p2",
+    "df": [
+      0.00087
+    ]
+  },
+  {
+    "id": 49,
+    "words": 1,
+    "freq": "rare",
+    "text": "dagado",
+    "project": "p4",
+    "df": [
+      0.00156
+    ]
+  },
+  {
+    "id": 50,
+    "words": 1,
+    "freq": "rare",
+    "text": "savofo",
+    "project": "p26",
+    "df": [
+      0.00085
+    ]
+  },
+  {
+    "id": 51,
+    "words": 1,
+    "freq": "rare",
+    "text": "tubogu",
+    "project": "p27",
+    "df": [
+      0.000596
+    ]
+  },
+  {
+    "id": 52,
+    "words": 1,
+    "freq": "rare",
+    "text": "fofugu",
+    "project": "p23",
+    "df": [
+      0.000596
+    ]
+  },
+  {
+    "id": 53,
+    "words": 1,
+    "freq": "rare",
+    "text": "datubo",
+    "project": "p45",
+    "df": [
+      0.00373
+    ]
+  },
+  {
+    "id": 54,
+    "words": 1,
+    "freq": "rare",
+    "text": "naduda",
+    "project": "p9",
+    "df": [
+      0.002156
+    ]
+  },
+  {
+    "id": 55,
+    "words": 1,
+    "freq": "rare",
+    "text": "tavadu",
+    "project": "p5",
+    "df": [
+      0.001124
+    ]
+  },
+  {
+    "id": 56,
+    "words": 1,
+    "freq": "rare",
+    "text": "zudubu",
+    "project": "p46",
+    "df": [
+      0.003236
+    ]
+  },
+  {
+    "id": 57,
+    "words": 1,
+    "freq": "rare",
+    "text": "zozoko",
+    "project": "p42",
+    "df": [
+      0.000516
+    ]
+  },
+  {
+    "id": 58,
+    "words": 1,
+    "freq": "rare",
+    "text": "sazabo",
+    "project": "p16",
+    "df": [
+      0.003658
+    ]
+  },
+  {
+    "id": 59,
+    "words": 1,
+    "freq": "rare",
+    "text": "kamafu",
+    "project": "p0",
+    "df": [
+      0.000756
+    ]
+  },
+  {
+    "id": 60,
+    "words": 1,
+    "freq": "rare",
+    "text": "pazubu",
+    "project": "p13",
+    "df": [
+      0.002232
+    ]
+  },
+  {
+    "id": 61,
+    "words": 1,
+    "freq": "rare",
+    "text": "posubu",
+    "project": "p40",
+    "df": [
+      0.002338
+    ]
+  },
+  {
+    "id": 62,
+    "words": 1,
+    "freq": "rare",
+    "text": "vovada",
+    "project": "p25",
+    "df": [
+      0.001746
+    ]
+  },
+  {
+    "id": 63,
+    "words": 1,
+    "freq": "rare",
+    "text": "lulubo",
+    "project": "p26",
+    "df": [
+      0.004808
+    ]
+  },
+  {
+    "id": 64,
+    "words": 1,
+    "freq": "rare",
+    "text": "ranabo",
+    "project": "p11",
+    "df": [
+      0.00421
+    ]
+  },
+  {
+    "id": 65,
+    "words": 1,
+    "freq": "rare",
+    "text": "sanuda",
+    "project": "p36",
+    "df": [
+      0.001924
+    ]
+  },
+  {
+    "id": 66,
+    "words": 1,
+    "freq": "rare",
+    "text": "banoga",
+    "project": "p17",
+    "df": [
+      0.00065
+    ]
+  },
+  {
+    "id": 67,
+    "words": 1,
+    "freq": "mixed",
+    "text": "sogaba",
+    "project": "p26",
+    "df": [
+      0.028528
+    ]
+  },
+  {
+    "id": 68,
+    "words": 1,
+    "freq": "mixed",
+    "text": "muguba",
+    "project": "p40",
+    "df": [
+      0.024318
+    ]
+  },
+  {
+    "id": 69,
+    "words": 1,
+    "freq": "mixed",
+    "text": "sabuba",
+    "project": "p13",
+    "df": [
+      0.096416
+    ]
+  },
+  {
+    "id": 70,
+    "words": 1,
+    "freq": "mixed",
+    "text": "sufuba",
+    "project": "p37",
+    "df": [
+      0.03201
+    ]
+  },
+  {
+    "id": 71,
+    "words": 1,
+    "freq": "mixed",
+    "text": "ruroba",
+    "project": "p38",
+    "df": [
+      0.010002
+    ]
+  },
+  {
+    "id": 72,
+    "words": 1,
+    "freq": "mixed",
+    "text": "koguba",
+    "project": "p35",
+    "df": [
+      0.025046
+    ]
+  },
+  {
+    "id": 73,
+    "words": 1,
+    "freq": "mixed",
+    "text": "zopoba",
+    "project": "p7",
+    "df": [
+      0.010986
+    ]
+  },
+  {
+    "id": 74,
+    "words": 1,
+    "freq": "mixed",
+    "text": "luloba",
+    "project": "p1",
+    "df": [
+      0.017488
+    ]
+  },
+  {
+    "id": 75,
+    "words": 1,
+    "freq": "mixed",
+    "text": "gofaba",
+    "project": "p25",
+    "df": [
+      0.044472
+    ]
+  },
+  {
+    "id": 76,
+    "words": 1,
+    "freq": "mixed",
+    "text": "lapuba",
+    "project": "p41",
+    "df": [
+      0.010726
+    ]
+  },
+  {
+    "id": 77,
+    "words": 1,
+    "freq": "mixed",
+    "text": "lapoba",
+    "project": "p31",
+    "df": [
+      0.011298
+    ]
+  },
+  {
+    "id": 78,
+    "words": 1,
+    "freq": "mixed",
+    "text": "muduba",
+    "project": "p13",
+    "df": [
+      0.049972
+    ]
+  },
+  {
+    "id": 79,
+    "words": 1,
+    "freq": "mixed",
+    "text": "mofaba",
+    "project": "p0",
+    "df": [
+      0.042864
+    ]
+  },
+  {
+    "id": 80,
+    "words": 1,
+    "freq": "mixed",
+    "text": "lokuba",
+    "project": "p45",
+    "df": [
+      0.019376
+    ]
+  },
+  {
+    "id": 81,
+    "words": 1,
+    "freq": "mixed",
+    "text": "kofaba",
+    "project": "p42",
+    "df": [
+      0.043686
+    ]
+  },
+  {
+    "id": 82,
+    "words": 1,
+    "freq": "mixed",
+    "text": "dadoba",
+    "project": "p5",
+    "df": [
+      0.067264
+    ]
+  },
+  {
+    "id": 83,
+    "words": 1,
+    "freq": "mixed",
+    "text": "bufoba",
+    "project": "p35",
+    "df": [
+      0.039156
+    ]
+  },
+  {
+    "id": 84,
+    "words": 1,
+    "freq": "mixed",
+    "text": "nofoba",
+    "project": "p38",
+    "df": [
+      0.036618
+    ]
+  },
+  {
+    "id": 85,
+    "words": 1,
+    "freq": "mixed",
+    "text": "nunuba",
+    "project": "p22",
+    "df": [
+      0.011974
+    ]
+  },
+  {
+    "id": 86,
+    "words": 1,
+    "freq": "mixed",
+    "text": "dagoba",
+    "project": "p14",
+    "df": [
+      0.027772
+    ]
+  },
+  {
+    "id": 87,
+    "words": 1,
+    "freq": "mixed",
+    "text": "fufaba",
+    "project": "p27",
+    "df": [
+      0.044896
+    ]
+  },
+  {
+    "id": 88,
+    "words": 1,
+    "freq": "mixed",
+    "text": "mamoba",
+    "project": "p1",
+    "df": [
+      0.014444
+    ]
+  },
+  {
+    "id": 89,
+    "words": 1,
+    "freq": "mixed",
+    "text": "rabuba",
+    "project": "p10",
+    "df": [
+      0.099684
+    ]
+  },
+  {
+    "id": 90,
+    "words": 1,
+    "freq": "mixed",
+    "text": "zokoba",
+    "project": "p26",
+    "df": [
+      0.020116
+    ]
+  },
+  {
+    "id": 91,
+    "words": 1,
+    "freq": "mixed",
+    "text": "dapuba",
+    "project": "p15",
+    "df": [
+      0.010718
+    ]
+  },
+  {
+    "id": 92,
+    "words": 1,
+    "freq": "mixed",
+    "text": "pufaba",
+    "project": "p25",
+    "df": [
+      0.041878
+    ]
+  },
+  {
+    "id": 93,
+    "words": 1,
+    "freq": "mixed",
+    "text": "rufoba",
+    "project": "p5",
+    "df": [
+      0.03578
+    ]
+  },
+  {
+    "id": 94,
+    "words": 1,
+    "freq": "mixed",
+    "text": "gukoba",
+    "project": "p16",
+    "df": [
+      0.021048
+    ]
+  },
+  {
+    "id": 95,
+    "words": 1,
+    "freq": "mixed",
+    "text": "tanuba",
+    "project": "p16",
+    "df": [
+      0.012014
+    ]
+  },
+  {
+    "id": 96,
+    "words": 1,
+    "freq": "mixed",
+    "text": "ladoba",
+    "project": "p9",
+    "df": [
+      0.061982
+    ]
+  },
+  {
+    "id": 97,
+    "words": 1,
+    "freq": "mixed",
+    "text": "tudoba",
+    "project": "p13",
+    "df": [
+      0.055452
+    ]
+  },
+  {
+    "id": 98,
+    "words": 1,
+    "freq": "mixed",
+    "text": "bokuba",
+    "project": "p20",
+    "df": [
+      0.020092
+    ]
+  },
+  {
+    "id": 99,
+    "words": 1,
+    "freq": "mixed",
+    "text": "famoba",
+    "project": "p47",
+    "df": [
+      0.01469
+    ]
+  },
+  {
+    "id": 100,
+    "words": 1,
+    "freq": "mixed",
+    "text": "dudoba",
+    "project": "p7",
+    "df": [
+      0.065728
+    ]
+  },
+  {
+    "id": 101,
+    "words": 1,
+    "freq": "mixed",
+    "text": "poluba",
+    "project": "p33",
+    "df": [
+      0.01625
+    ]
+  },
+  {
+    "id": 102,
+    "words": 1,
+    "freq": "mixed",
+    "text": "safaba",
+    "project": "p11",
+    "df": [
+      0.041154
+    ]
+  },
+  {
+    "id": 103,
+    "words": 1,
+    "freq": "mixed",
+    "text": "mafaba",
+    "project": "p44",
+    "df": [
+      0.043724
+    ]
+  },
+  {
+    "id": 104,
+    "words": 1,
+    "freq": "mixed",
+    "text": "pufuba",
+    "project": "p9",
+    "df": [
+      0.032332
+    ]
+  },
+  {
+    "id": 105,
+    "words": 1,
+    "freq": "mixed",
+    "text": "vaguba",
+    "project": "p10",
+    "df": [
+      0.023786
+    ]
+  },
+  {
+    "id": 106,
+    "words": 1,
+    "freq": "mixed",
+    "text": "kanaba",
+    "project": "p8",
+    "df": [
+      0.013554
+    ]
+  },
+  {
+    "id": 107,
+    "words": 1,
+    "freq": "mixed",
+    "text": "daloba",
+    "project": "p17",
+    "df": [
+      0.017362
+    ]
+  },
+  {
+    "id": 108,
+    "words": 1,
+    "freq": "mixed",
+    "text": "loloba",
+    "project": "p48",
+    "df": [
+      0.01715
+    ]
+  },
+  {
+    "id": 109,
+    "words": 1,
+    "freq": "mixed",
+    "text": "vofuba",
+    "project": "p18",
+    "df": [
+      0.031042
+    ]
+  },
+  {
+    "id": 110,
+    "words": 1,
+    "freq": "mixed",
+    "text": "godaba",
+    "project": "p37",
+    "df": [
+      0.082194
+    ]
+  },
+  {
+    "id": 111,
+    "words": 1,
+    "freq": "mixed",
+    "text": "bupuba",
+    "project": "p10",
+    "df": [
+      0.011074
+    ]
+  },
+  {
+    "id": 112,
+    "words": 1,
+    "freq": "mixed",
+    "text": "kudaba",
+    "project": "p24",
+    "df": [
+      0.08063
+    ]
+  },
+  {
+    "id": 113,
+    "words": 1,
+    "freq": "mixed",
+    "text": "vofoba",
+    "project": "p43",
+    "df": [
+      0.035324
+    ]
+  },
+  {
+    "id": 114,
+    "words": 1,
+    "freq": "mixed",
+    "text": "gulaba",
+    "project": "p46",
+    "df": [
+      0.018392
+    ]
+  },
+  {
+    "id": 115,
+    "words": 1,
+    "freq": "mixed",
+    "text": "ludaba",
+    "project": "p2",
+    "df": [
+      0.079242
+    ]
+  },
+  {
+    "id": 116,
+    "words": 1,
+    "freq": "mixed",
+    "text": "moloba",
+    "project": "p17",
+    "df": [
+      0.01755
+    ]
+  },
+  {
+    "id": 117,
+    "words": 1,
+    "freq": "mixed",
+    "text": "gonaba",
+    "project": "p35",
+    "df": [
+      0.013474
+    ]
+  },
+  {
+    "id": 118,
+    "words": 1,
+    "freq": "mixed",
+    "text": "mupoba",
+    "project": "p38",
+    "df": [
+      0.011096
+    ]
+  },
+  {
+    "id": 119,
+    "words": 1,
+    "freq": "mixed",
+    "text": "pumaba",
+    "project": "p10",
+    "df": [
+      0.015492
+    ]
+  },
+  {
+    "id": 120,
+    "words": 1,
+    "freq": "mixed",
+    "text": "romoba",
+    "project": "p18",
+    "df": [
+      0.01445
+    ]
+  },
+  {
+    "id": 121,
+    "words": 1,
+    "freq": "mixed",
+    "text": "loduba",
+    "project": "p20",
+    "df": [
+      0.05161
+    ]
+  },
+  {
+    "id": 122,
+    "words": 1,
+    "freq": "mixed",
+    "text": "robuba",
+    "project": "p10",
+    "df": [
+      0.098672
+    ]
+  },
+  {
+    "id": 123,
+    "words": 1,
+    "freq": "mixed",
+    "text": "ludoba",
+    "project": "p45",
+    "df": [
+      0.062488
+    ]
+  },
+  {
+    "id": 124,
+    "words": 1,
+    "freq": "mixed",
+    "text": "folaba",
+    "project": "p14",
+    "df": [
+      0.018532
+    ]
+  },
+  {
+    "id": 125,
+    "words": 1,
+    "freq": "mixed",
+    "text": "lamuba",
+    "project": "p2",
+    "df": [
+      0.01372
+    ]
+  },
+  {
+    "id": 126,
+    "words": 1,
+    "freq": "mixed",
+    "text": "rogaba",
+    "project": "p9",
+    "df": [
+      0.028852
+    ]
+  },
+  {
+    "id": 127,
+    "words": 1,
+    "freq": "mixed",
+    "text": "zodaba",
+    "project": "p49",
+    "df": [
+      0.067994
+    ]
+  },
+  {
+    "id": 128,
+    "words": 1,
+    "freq": "mixed",
+    "text": "pakaba",
+    "project": "p36",
+    "df": [
+      0.022538
+    ]
+  },
+  {
+    "id": 129,
+    "words": 1,
+    "freq": "mixed",
+    "text": "sadaba",
+    "project": "p43",
+    "df": [
+      0.071948
+    ]
+  },
+  {
+    "id": 130,
+    "words": 1,
+    "freq": "mixed",
+    "text": "numuba",
+    "project": "p35",
+    "df": [
+      0.01398
+    ]
+  },
+  {
+    "id": 131,
+    "words": 1,
+    "freq": "mixed",
+    "text": "naduba",
+    "project": "p40",
+    "df": [
+      0.050002
+    ]
+  },
+  {
+    "id": 132,
+    "words": 1,
+    "freq": "mixed",
+    "text": "noraba",
+    "project": "p13",
+    "df": [
+      0.010344
+    ]
+  },
+  {
+    "id": 133,
+    "words": 1,
+    "freq": "mixed",
+    "text": "maduba",
+    "project": "p45",
+    "df": [
+      0.050814
+    ]
+  },
+  {
+    "id": 134,
+    "words": 1,
+    "freq": "common",
+    "text": "bababa",
+    "project": "p24",
+    "df": [
+      0.994986
+    ]
+  },
+  {
+    "id": 135,
+    "words": 1,
+    "freq": "common",
+    "text": "tobaba",
+    "project": "p28",
+    "df": [
+      0.27444
+    ]
+  },
+  {
+    "id": 136,
+    "words": 1,
+    "freq": "common",
+    "text": "nobaba",
+    "project": "p16",
+    "df": [
+      0.3801
+    ]
+  },
+  {
+    "id": 137,
+    "words": 1,
+    "freq": "common",
+    "text": "bobaba",
+    "project": "p45",
+    "df": [
+      0.967752
+    ]
+  },
+  {
+    "id": 138,
+    "words": 1,
+    "freq": "common",
+    "text": "mubaba",
+    "project": "p46",
+    "df": [
+      0.405622
+    ]
+  },
+  {
+    "id": 139,
+    "words": 1,
+    "freq": "common",
+    "text": "bubaba",
+    "project": "p29",
+    "df": [
+      0.926986
+    ]
+  },
+  {
+    "id": 140,
+    "words": 1,
+    "freq": "common",
+    "text": "gababa",
+    "project": "p6",
+    "df": [
+      0.634468
+    ]
+  },
+  {
+    "id": 141,
+    "words": 1,
+    "freq": "common",
+    "text": "gubaba",
+    "project": "p43",
+    "df": [
+      0.577062
+    ]
+  },
+  {
+    "id": 142,
+    "words": 1,
+    "freq": "common",
+    "text": "robaba",
+    "project": "p1",
+    "df": [
+      0.319064
+    ]
+  },
+  {
+    "id": 143,
+    "words": 1,
+    "freq": "common",
+    "text": "mobaba",
+    "project": "p16",
+    "df": [
+      0.418276
+    ]
+  },
+  {
+    "id": 144,
+    "words": 1,
+    "freq": "common",
+    "text": "rababa",
+    "project": "p22",
+    "df": [
+      0.328804
+    ]
+  },
+  {
+    "id": 145,
+    "words": 1,
+    "freq": "common",
+    "text": "fobaba",
+    "project": "p23",
+    "df": [
+      0.703302
+    ]
+  },
+  {
+    "id": 146,
+    "words": 1,
+    "freq": "common",
+    "text": "gobaba",
+    "project": "p36",
+    "df": [
+      0.604214
+    ]
+  },
+  {
+    "id": 147,
+    "words": 1,
+    "freq": "common",
+    "text": "kobaba",
+    "project": "p47",
+    "df": [
+      0.528646
+    ]
+  },
+  {
+    "id": 148,
+    "words": 1,
+    "freq": "common",
+    "text": "tababa",
+    "project": "p1",
+    "df": [
+      0.28188
+    ]
+  },
+  {
+    "id": 149,
+    "words": 1,
+    "freq": "common",
+    "text": "fubaba",
+    "project": "p40",
+    "df": [
+      0.668304
+    ]
+  },
+  {
+    "id": 150,
+    "words": 1,
+    "freq": "common",
+    "text": "pababa",
+    "project": "p38",
+    "df": [
+      0.357828
+    ]
+  },
+  {
+    "id": 151,
+    "words": 1,
+    "freq": "common",
+    "text": "sobaba",
+    "project": "p15",
+    "df": [
+      0.296052
+    ]
+  },
+  {
+    "id": 152,
+    "words": 1,
+    "freq": "common",
+    "text": "dubaba",
+    "project": "p38",
+    "df": [
+      0.78635
+    ]
+  },
+  {
+    "id": 153,
+    "words": 1,
+    "freq": "common",
+    "text": "nubaba",
+    "project": "p42",
+    "df": [
+      0.368402
+    ]
+  },
+  {
+    "id": 154,
+    "words": 1,
+    "freq": "common",
+    "text": "fababa",
+    "project": "p8",
+    "df": [
+      0.74356
+    ]
+  },
+  {
+    "id": 155,
+    "words": 1,
+    "freq": "common",
+    "text": "lababa",
+    "project": "p17",
+    "df": [
+      0.485348
+    ]
+  },
+  {
+    "id": 156,
+    "words": 1,
+    "freq": "common",
+    "text": "dababa",
+    "project": "p31",
+    "df": [
+      0.879112
+    ]
+  },
+  {
+    "id": 157,
+    "words": 1,
+    "freq": "common",
+    "text": "kubaba",
+    "project": "p9",
+    "df": [
+      0.505206
+    ]
+  },
+  {
+    "id": 158,
+    "words": 1,
+    "freq": "common",
+    "text": "dobaba",
+    "project": "p40",
+    "df": [
+      0.831694
+    ]
+  },
+  {
+    "id": 159,
+    "words": 1,
+    "freq": "common",
+    "text": "lubaba",
+    "project": "p21",
+    "df": [
+      0.450276
+    ]
+  },
+  {
+    "id": 160,
+    "words": 1,
+    "freq": "common",
+    "text": "rubaba",
+    "project": "p39",
+    "df": [
+      0.311724
+    ]
+  },
+  {
+    "id": 161,
+    "words": 1,
+    "freq": "common",
+    "text": "vababa",
+    "project": "p10",
+    "df": [
+      0.264516
+    ]
+  },
+  {
+    "id": 162,
+    "words": 1,
+    "freq": "common",
+    "text": "mababa",
+    "project": "p38",
+    "df": [
+      0.434158
+    ]
+  },
+  {
+    "id": 163,
+    "words": 1,
+    "freq": "common",
+    "text": "kababa",
+    "project": "p6",
+    "df": [
+      0.551652
+    ]
+  },
+  {
+    "id": 164,
+    "words": 1,
+    "freq": "common",
+    "text": "subaba",
+    "project": "p9",
+    "df": [
+      0.289002
+    ]
+  },
+  {
+    "id": 165,
+    "words": 1,
+    "freq": "common",
+    "text": "sababa",
+    "project": "p17",
+    "df": [
+      0.304174
+    ]
+  },
+  {
+    "id": 166,
+    "words": 1,
+    "freq": "common",
+    "text": "pubaba",
+    "project": "p37",
+    "df": [
+      0.337222
+    ]
+  },
+  {
+    "id": 167,
+    "words": 1,
+    "freq": "common",
+    "text": "bababa",
+    "project": "p16",
+    "df": [
+      0.994986
+    ]
+  },
+  {
+    "id": 168,
+    "words": 1,
+    "freq": "common",
+    "text": "vubaba",
+    "project": "p14",
+    "df": [
+      0.252882
+    ]
+  },
+  {
+    "id": 169,
+    "words": 1,
+    "freq": "common",
+    "text": "pobaba",
+    "project": "p46",
+    "df": [
+      0.347772
+    ]
+  },
+  {
+    "id": 170,
+    "words": 1,
+    "freq": "common",
+    "text": "nababa",
+    "project": "p37",
+    "df": [
+      0.392308
+    ]
+  },
+  {
+    "id": 171,
+    "words": 1,
+    "freq": "common",
+    "text": "lobaba",
+    "project": "p5",
+    "df": [
+      0.467338
+    ]
+  },
+  {
+    "id": 172,
+    "words": 1,
+    "freq": "common",
+    "text": "tubaba",
+    "project": "p0",
+    "df": [
+      0.270256
+    ]
+  },
+  {
+    "id": 173,
+    "words": 1,
+    "freq": "common",
+    "text": "bababa",
+    "project": "p25",
+    "df": [
+      0.994986
+    ]
+  },
+  {
+    "id": 174,
+    "words": 1,
+    "freq": "common",
+    "text": "vobaba",
+    "project": "p29",
+    "df": [
+      0.257598
+    ]
+  },
+  {
+    "id": 175,
+    "words": 1,
+    "freq": "common",
+    "text": "dubaba",
+    "project": "p18",
+    "df": [
+      0.78635
+    ]
+  },
+  {
+    "id": 176,
+    "words": 1,
+    "freq": "common",
+    "text": "bababa",
+    "project": "p43",
+    "df": [
+      0.994986
+    ]
+  },
+  {
+    "id": 177,
+    "words": 1,
+    "freq": "common",
+    "text": "mubaba",
+    "project": "p12",
+    "df": [
+      0.405622
+    ]
+  },
+  {
+    "id": 178,
+    "words": 1,
+    "freq": "common",
+    "text": "rababa",
+    "project": "p35",
+    "df": [
+      0.328804
+    ]
+  },
+  {
+    "id": 179,
+    "words": 1,
+    "freq": "common",
+    "text": "bababa",
+    "project": "p7",
+    "df": [
+      0.994986
+    ]
+  },
+  {
+    "id": 180,
+    "words": 1,
+    "freq": "common",
+    "text": "nubaba",
+    "project": "p27",
+    "df": [
+      0.368402
+    ]
+  },
+  {
+    "id": 181,
+    "words": 1,
+    "freq": "common",
+    "text": "bababa",
+    "project": "p44",
+    "df": [
+      0.994986
+    ]
+  },
+  {
+    "id": 182,
+    "words": 1,
+    "freq": "common",
+    "text": "bababa",
+    "project": "p1",
+    "df": [
+      0.994986
+    ]
+  },
+  {
+    "id": 183,
+    "words": 1,
+    "freq": "common",
+    "text": "gobaba",
+    "project": "p45",
+    "df": [
+      0.604214
+    ]
+  },
+  {
+    "id": 184,
+    "words": 1,
+    "freq": "common",
+    "text": "bababa",
+    "project": "p11",
+    "df": [
+      0.994986
+    ]
+  },
+  {
+    "id": 185,
+    "words": 1,
+    "freq": "common",
+    "text": "bababa",
+    "project": "p30",
+    "df": [
+      0.994986
+    ]
+  },
+  {
+    "id": 186,
+    "words": 1,
+    "freq": "common",
+    "text": "fababa",
+    "project": "p49",
+    "df": [
+      0.74356
+    ]
+  },
+  {
+    "id": 187,
+    "words": 1,
+    "freq": "common",
+    "text": "sababa",
+    "project": "p20",
+    "df": [
+      0.304174
+    ]
+  },
+  {
+    "id": 188,
+    "words": 1,
+    "freq": "common",
+    "text": "bababa",
+    "project": "p21",
+    "df": [
+      0.994986
+    ]
+  },
+  {
+    "id": 189,
+    "words": 1,
+    "freq": "common",
+    "text": "bubaba",
+    "project": "p49",
+    "df": [
+      0.926986
+    ]
+  },
+  {
+    "id": 190,
+    "words": 1,
+    "freq": "common",
+    "text": "bubaba",
+    "project": "p23",
+    "df": [
+      0.926986
+    ]
+  },
+  {
+    "id": 191,
+    "words": 1,
+    "freq": "common",
+    "text": "bababa",
+    "project": "p18",
+    "df": [
+      0.994986
+    ]
+  },
+  {
+    "id": 192,
+    "words": 1,
+    "freq": "common",
+    "text": "dobaba",
+    "project": "p19",
+    "df": [
+      0.831694
+    ]
+  },
+  {
+    "id": 193,
+    "words": 1,
+    "freq": "common",
+    "text": "rababa",
+    "project": "p31",
+    "df": [
+      0.328804
+    ]
+  },
+  {
+    "id": 194,
+    "words": 1,
+    "freq": "common",
+    "text": "bababa",
+    "project": "p3",
+    "df": [
+      0.994986
+    ]
+  },
+  {
+    "id": 195,
+    "words": 1,
+    "freq": "common",
+    "text": "fababa",
+    "project": "p16",
+    "df": [
+      0.74356
+    ]
+  },
+  {
+    "id": 196,
+    "words": 1,
+    "freq": "common",
+    "text": "nababa",
+    "project": "p44",
+    "df": [
+      0.392308
+    ]
+  },
+  {
+    "id": 197,
+    "words": 1,
+    "freq": "common",
+    "text": "bababa",
+    "project": "p22",
+    "df": [
+      0.994986
+    ]
+  },
+  {
+    "id": 198,
+    "words": 1,
+    "freq": "common",
+    "text": "dababa",
+    "project": "p44",
+    "df": [
+      0.879112
+    ]
+  },
+  {
+    "id": 199,
+    "words": 1,
+    "freq": "common",
+    "text": "bababa",
+    "project": "p46",
+    "df": [
+      0.994986
+    ]
+  },
+  {
+    "id": 200,
+    "words": 1,
+    "freq": "common",
+    "text": "bababa",
+    "project": "p12",
+    "df": [
+      0.994986
+    ]
+  },
+  {
+    "id": 201,
+    "words": 2,
+    "freq": "rare",
+    "text": "kobugu tovufa",
+    "project": "p36",
+    "df": [
+      0.000678,
+      0.000936
+    ]
+  },
+  {
+    "id": 202,
+    "words": 2,
+    "freq": "rare",
+    "text": "vafubu gudula",
+    "project": "p39",
+    "df": [
+      0.003034,
+      0.00043
+    ]
+  },
+  {
+    "id": 203,
+    "words": 2,
+    "freq": "rare",
+    "text": "futobu toroda",
+    "project": "p5",
+    "df": [
+      0.002236,
+      0.001854
+    ]
+  },
+  {
+    "id": 204,
+    "words": 2,
+    "freq": "rare",
+    "text": "runugu gufofo",
+    "project": "p29",
+    "df": [
+      0.000572,
+      0.00092
+    ]
+  },
+  {
+    "id": 205,
+    "words": 2,
+    "freq": "rare",
+    "text": "pukubu vupufo",
+    "project": "p7",
+    "df": [
+      0.002906,
+      0.000876
+    ]
+  },
+  {
+    "id": 206,
+    "words": 2,
+    "freq": "rare",
+    "text": "gatabo zubodu",
+    "project": "p36",
+    "df": [
+      0.003772,
+      0.001316
+    ]
+  },
+  {
+    "id": 207,
+    "words": 2,
+    "freq": "rare",
+    "text": "kapoda dologa",
+    "project": "p20",
+    "df": [
+      0.001878,
+      0.000802
+    ]
+  },
+  {
+    "id": 208,
+    "words": 2,
+    "freq": "rare",
+    "text": "famado rutabo",
+    "project": "p45",
+    "df": [
+      0.00156,
+      0.003852
+    ]
+  },
+  {
+    "id": 209,
+    "words": 2,
+    "freq": "rare",
+    "text": "notufa zanubo",
+    "project": "p42",
+    "df": [
+      0.001032,
+      0.004234
+    ]
+  },
+  {
+    "id": 210,
+    "words": 2,
+    "freq": "rare",
+    "text": "paroka gonuda",
+    "project": "p20",
+    "df": [
+      0.000562,
+      0.001984
+    ]
+  },
+  {
+    "id": 211,
+    "words": 2,
+    "freq": "rare",
+    "text": "dolado sababu",
+    "project": "p47",
+    "df": [
+      0.001556,
+      0.003316
+    ]
+  },
+  {
+    "id": 212,
+    "words": 2,
+    "freq": "rare",
+    "text": "lobubu guzudu",
+    "project": "p43",
+    "df": [
+      0.003364,
+      0.00112
+    ]
+  },
+  {
+    "id": 213,
+    "words": 2,
+    "freq": "rare",
+    "text": "kubodo zutofo",
+    "project": "p7",
+    "df": [
+      0.001694,
+      0.000894
+    ]
+  },
+  {
+    "id": 214,
+    "words": 2,
+    "freq": "rare",
+    "text": "forabo tubaka",
+    "project": "p43",
+    "df": [
+      0.003988,
+      0.000552
+    ]
+  },
+  {
+    "id": 215,
+    "words": 2,
+    "freq": "rare",
+    "text": "govobo zudada",
+    "project": "p46",
+    "df": [
+      0.003402,
+      0.002188
+    ]
+  },
+  {
+    "id": 216,
+    "words": 2,
+    "freq": "rare",
+    "text": "mamado vozabo",
+    "project": "p25",
+    "df": [
+      0.00158,
+      0.003552
+    ]
+  },
+  {
+    "id": 217,
+    "words": 2,
+    "freq": "rare",
+    "text": "vomofu fafoda",
+    "project": "p22",
+    "df": [
+      0.000832,
+      0.002116
+    ]
+  },
+  {
+    "id": 218,
+    "words": 2,
+    "freq": "rare",
+    "text": "mozuku tukubo",
+    "project": "p14",
+    "df": [
+      0.000426,
+      0.00498
+    ]
+  },
+  {
+    "id": 219,
+    "words": 2,
+    "freq": "rare",
+    "text": "fazabo kodofu",
+    "project": "p40",
+    "df": [
+      0.003456,
+      0.000834
+    ]
+  },
+  {
+    "id": 220,
+    "words": 2,
+    "freq": "rare",
+    "text": "lumafa mopodo",
+    "project": "p37",
+    "df": [
+      0.00106,
+      0.001626
+    ]
+  },
+  {
+    "id": 221,
+    "words": 2,
+    "freq": "rare",
+    "text": "tomudu fanudo",
+    "project": "p21",
+    "df": [
+      0.001154,
+      0.001404
+    ]
+  },
+  {
+    "id": 222,
+    "words": 2,
+    "freq": "rare",
+    "text": "narabo dolodu",
+    "project": "p30",
+    "df": [
+      0.004144,
+      0.001202
+    ]
+  },
+  {
+    "id": 223,
+    "words": 2,
+    "freq": "rare",
+    "text": "savudu zufabu",
+    "project": "p8",
+    "df": [
+      0.001066,
+      0.003122
+    ]
+  },
+  {
+    "id": 224,
+    "words": 2,
+    "freq": "rare",
+    "text": "guvofo tumofu",
+    "project": "p22",
+    "df": [
+      0.000856,
+      0.000872
+    ]
+  },
+  {
+    "id": 225,
+    "words": 2,
+    "freq": "rare",
+    "text": "solada kaloga",
+    "project": "p12",
+    "df": [
+      0.002022,
+      0.000714
+    ]
+  },
+  {
+    "id": 226,
+    "words": 2,
+    "freq": "rare",
+    "text": "nomubo pagafo",
+    "project": "p23",
+    "df": [
+      0.00445,
+      0.00087
+    ]
+  },
+  {
+    "id": 227,
+    "words": 2,
+    "freq": "rare",
+    "text": "dolagu futufu",
+    "project": "p15",
+    "df": [
+      0.000624,
+      0.000746
+    ]
+  },
+  {
+    "id": 228,
+    "words": 2,
+    "freq": "rare",
+    "text": "konuda ruguda",
+    "project": "p7",
+    "df": [
+      0.00196,
+      0.001984
+    ]
+  },
+  {
+    "id": 229,
+    "words": 2,
+    "freq": "rare",
+    "text": "basabo lutaga",
+    "project": "p2",
+    "df": [
+      0.00384,
+      0.000714
+    ]
+  },
+  {
+    "id": 230,
+    "words": 2,
+    "freq": "rare",
+    "text": "zafufu lobogu",
+    "project": "p45",
+    "df": [
+      0.000882,
+      0.000614
+    ]
+  },
+  {
+    "id": 231,
+    "words": 2,
+    "freq": "rare",
+    "text": "losago funabu",
+    "project": "p5",
+    "df": [
+      0.000746,
+      0.002828
+    ]
+  },
+  {
+    "id": 232,
+    "words": 2,
+    "freq": "rare",
+    "text": "dogofu lavubo",
+    "project": "p34",
+    "df": [
+      0.000782,
+      0.003592
+    ]
+  },
+  {
+    "id": 233,
+    "words": 2,
+    "freq": "rare",
+    "text": "romadu tumabu",
+    "project": "p15",
+    "df": [
+      0.0012,
+      0.002654
+    ]
+  },
+  {
+    "id": 234,
+    "words": 2,
+    "freq": "rare",
+    "text": "fafobu zagabu",
+    "project": "p44",
+    "df": [
+      0.00312,
+      0.002946
+    ]
+  },
+  {
+    "id": 235,
+    "words": 2,
+    "freq": "rare",
+    "text": "nuloda bamubo",
+    "project": "p37",
+    "df": [
+      0.001994,
+      0.004714
+    ]
+  },
+  {
+    "id": 236,
+    "words": 2,
+    "freq": "rare",
+    "text": "sorogu tovoko",
+    "project": "p23",
+    "df": [
+      0.000598,
+      0.00047
+    ]
+  },
+  {
+    "id": 237,
+    "words": 2,
+    "freq": "rare",
+    "text": "govabo tutufa",
+    "project": "p5",
+    "df": [
+      0.003814,
+      0.001008
+    ]
+  },
+  {
+    "id": 238,
+    "words": 2,
+    "freq": "rare",
+    "text": "mazufa nobada",
+    "project": "p10",
+    "df": [
+      0.000914,
+      0.00218
+    ]
+  },
+  {
+    "id": 239,
+    "words": 2,
+    "freq": "rare",
+    "text": "bababu taruka",
+    "project": "p10",
+    "df": [
+      0.003422,
+      0.000578
+    ]
+  },
+  {
+    "id": 240,
+    "words": 2,
+    "freq": "rare",
+    "text": "patado vugodu",
+    "project": "p25",
+    "df": [
+      0.001412,
+      0.001274
+    ]
+  },
+  {
+    "id": 241,
+    "words": 2,
+    "freq": "rare",
+    "text": "kapabu zufoku",
+    "project": "p29",
+    "df": [
+      0.002656,
+      0.000494
+    ]
+  },
+  {
+    "id": 242,
+    "words": 2,
+    "freq": "rare",
+    "text": "pudufa nobado",
+    "project": "p24",
+    "df": [
+      0.001052,
+      0.001634
+    ]
+  },
+  {
+    "id": 243,
+    "words": 2,
+    "freq": "rare",
+    "text": "nugabu kakabu",
+    "project": "p45",
+    "df": [
+      0.002922,
+      0.00285
+    ]
+  },
+  {
+    "id": 244,
+    "words": 2,
+    "freq": "rare",
+    "text": "rukaka bomoga",
+    "project": "p23",
+    "df": [
+      0.000568,
+      0.00074
+    ]
+  },
+  {
+    "id": 245,
+    "words": 2,
+    "freq": "rare",
+    "text": "sozubo lokaku",
+    "project": "p29",
+    "df": [
+      0.003278,
+      0.000514
+    ]
+  },
+  {
+    "id": 246,
+    "words": 2,
+    "freq": "rare",
+    "text": "moboda sopolo",
+    "project": "p34",
+    "df": [
+      0.002222,
+      0.000418
+    ]
+  },
+  {
+    "id": 247,
+    "words": 2,
+    "freq": "rare",
+    "text": "pavado kuduka",
+    "project": "p38",
+    "df": [
+      0.001452,
+      0.000638
+    ]
+  },
+  {
+    "id": 248,
+    "words": 2,
+    "freq": "rare",
+    "text": "basabo sadaga",
+    "project": "p39",
+    "df": [
+      0.00384,
+      0.0008
+    ]
+  },
+  {
+    "id": 249,
+    "words": 2,
+    "freq": "rare",
+    "text": "sukodo kogufo",
+    "project": "p42",
+    "df": [
+      0.001548,
+      0.000912
+    ]
+  },
+  {
+    "id": 250,
+    "words": 2,
+    "freq": "rare",
+    "text": "molago vababu",
+    "project": "p37",
+    "df": [
+      0.000666,
+      0.003384
+    ]
+  },
+  {
+    "id": 251,
+    "words": 2,
+    "freq": "rare",
+    "text": "zuluga fumudo",
+    "project": "p27",
+    "df": [
+      0.000756,
+      0.001536
+    ]
+  },
+  {
+    "id": 252,
+    "words": 2,
+    "freq": "rare",
+    "text": "galobo gomodu",
+    "project": "p18",
+    "df": [
+      0.004906,
+      0.001302
+    ]
+  },
+  {
+    "id": 253,
+    "words": 2,
+    "freq": "rare",
+    "text": "tovada gasuda",
+    "project": "p32",
+    "df": [
+      0.00177,
+      0.001832
+    ]
+  },
+  {
+    "id": 254,
+    "words": 2,
+    "freq": "rare",
+    "text": "fopabo sonubo",
+    "project": "p16",
+    "df": [
+      0.004298,
+      0.00436
+    ]
+  },
+  {
+    "id": 255,
+    "words": 2,
+    "freq": "rare",
+    "text": "luloda latada",
+    "project": "p43",
+    "df": [
+      0.002018,
+      0.0017
+    ]
+  },
+  {
+    "id": 256,
+    "words": 2,
+    "freq": "rare",
+    "text": "fufugo lavabo",
+    "project": "p0",
+    "df": [
+      0.000634,
+      0.003666
+    ]
+  },
+  {
+    "id": 257,
+    "words": 2,
+    "freq": "rare",
+    "text": "puroka fogofo",
+    "project": "p27",
+    "df": [
+      0.00058,
+      0.00094
+    ]
+  },
+  {
+    "id": 258,
+    "words": 2,
+    "freq": "rare",
+    "text": "zupoka kavuda",
+    "project": "p14",
+    "df": [
+      0.000536,
+      0.00174
+    ]
+  },
+  {
+    "id": 259,
+    "words": 2,
+    "freq": "rare",
+    "text": "pazufa lodogo",
+    "project": "p47",
+    "df": [
+      0.00094,
+      0.000596
+    ]
+  },
+  {
+    "id": 260,
+    "words": 2,
+    "freq": "rare",
+    "text": "rutado tugugu",
+    "project": "p41",
+    "df": [
+      0.001354,
+      0.000596
+    ]
+  },
+  {
+    "id": 261,
+    "words": 2,
+    "freq": "rare",
+    "text": "muzulo tovobo",
+    "project": "p1",
+    "df": [
+      0.00041,
+      0.003508
+    ]
+  },
+  {
+    "id": 262,
+    "words": 2,
+    "freq": "rare",
+    "text": "bonudo fusofa",
+    "project": "p44",
+    "df": [
+      0.00143,
+      0.000956
+    ]
+  },
+  {
+    "id": 263,
+    "words": 2,
+    "freq": "rare",
+    "text": "rafodu puvoko",
+    "project": "p45",
+    "df": [
+      0.001308,
+      0.000514
+    ]
+  },
+  {
+    "id": 264,
+    "words": 2,
+    "freq": "rare",
+    "text": "vazodu bofufo",
+    "project": "p16",
+    "df": [
+      0.00115,
+      0.00096
+    ]
+  },
+  {
+    "id": 265,
+    "words": 2,
+    "freq": "rare",
+    "text": "mapaku rorubu",
+    "project": "p23",
+    "df": [
+      0.000486,
+      0.002632
+    ]
+  },
+  {
+    "id": 266,
+    "words": 2,
+    "freq": "rare",
+    "text": "bavobu sumobu",
+    "project": "p40",
+    "df": [
+      0.002314,
+      0.002792
+    ]
+  },
+  {
+    "id": 267,
+    "words": 2,
+    "freq": "rare",
+    "text": "maruda kovobu",
+    "project": "p48",
+    "df": [
+      0.001828,
+      0.002318
+    ]
+  },
+  {
+    "id": 268,
+    "words": 2,
+    "freq": "mixed",
+    "text": "zodudo dobaba",
+    "project": "p46",
+    "df": [
+      0.001668,
+      0.831694
+    ]
+  },
+  {
+    "id": 269,
+    "words": 2,
+    "freq": "mixed",
+    "text": "lagada dobaba",
+    "project": "p15",
+    "df": [
+      0.002072,
+      0.831694
+    ]
+  },
+  {
+    "id": 270,
+    "words": 2,
+    "freq": "mixed",
+    "text": "rugobu bubaba",
+    "project": "p18",
+    "df": [
+      0.002998,
+      0.926986
+    ]
+  },
+  {
+    "id": 271,
+    "words": 2,
+    "freq": "mixed",
+    "text": "nomudo rababa",
+    "project": "p46",
+    "df": [
+      0.00156,
+      0.328804
+    ]
+  },
+  {
+    "id": 272,
+    "words": 2,
+    "freq": "mixed",
+    "text": "novubo subaba",
+    "project": "p6",
+    "df": [
+      0.0036,
+      0.289002
+    ]
+  },
+  {
+    "id": 273,
+    "words": 2,
+    "freq": "mixed",
+    "text": "panobu subaba",
+    "project": "p8",
+    "df": [
+      0.002648,
+      0.289002
+    ]
+  },
+  {
+    "id": 274,
+    "words": 2,
+    "freq": "mixed",
+    "text": "bunada kobaba",
+    "project": "p3",
+    "df": [
+      0.001828,
+      0.528646
+    ]
+  },
+  {
+    "id": 275,
+    "words": 2,
+    "freq": "mixed",
+    "text": "darada gobaba",
+    "project": "p25",
+    "df": [
+      0.001816,
+      0.604214
+    ]
+  },
+  {
+    "id": 276,
+    "words": 2,
+    "freq": "mixed",
+    "text": "notufo mababa",
+    "project": "p20",
+    "df": [
+      0.00084,
+      0.434158
+    ]
+  },
+  {
+    "id": 277,
+    "words": 2,
+    "freq": "mixed",
+    "text": "sukada gubaba",
+    "project": "p2",
+    "df": [
+      0.002054,
+      0.577062
+    ]
+  },
+  {
+    "id": 278,
+    "words": 2,
+    "freq": "mixed",
+    "text": "zonogu fubaba",
+    "project": "p48",
+    "df": [
+      0.000532,
+      0.668304
+    ]
+  },
+  {
+    "id": 279,
+    "words": 2,
+    "freq": "mixed",
+    "text": "lupubo mobaba",
+    "project": "p23",
+    "df": [
+      0.00438,
+      0.418276
+    ]
+  },
+  {
+    "id": 280,
+    "words": 2,
+    "freq": "mixed",
+    "text": "gorabo fobaba",
+    "project": "p33",
+    "df": [
+      0.004064,
+      0.703302
+    ]
+  },
+  {
+    "id": 281,
+    "words": 2,
+    "freq": "mixed",
+    "text": "nosubo fubaba",
+    "project": "p39",
+    "df": [
+      0.003954,
+      0.668304
+    ]
+  },
+  {
+    "id": 282,
+    "words": 2,
+    "freq": "mixed",
+    "text": "zusufo dobaba",
+    "project": "p44",
+    "df": [
+      0.000918,
+      0.831694
+    ]
+  },
+  {
+    "id": 283,
+    "words": 2,
+    "freq": "mixed",
+    "text": "mubofo lubaba",
+    "project": "p21",
+    "df": [
+      0.000868,
+      0.450276
+    ]
+  },
+  {
+    "id": 284,
+    "words": 2,
+    "freq": "mixed",
+    "text": "fapubo nubaba",
+    "project": "p0",
+    "df": [
+      0.0041,
+      0.368402
+    ]
+  },
+  {
+    "id": 285,
+    "words": 2,
+    "freq": "mixed",
+    "text": "munulo sobaba",
+    "project": "p8",
+    "df": [
+      0.000364,
+      0.296052
+    ]
+  },
+  {
+    "id": 286,
+    "words": 2,
+    "freq": "mixed",
+    "text": "lavugo kubaba",
+    "project": "p11",
+    "df": [
+      0.000624,
+      0.505206
+    ]
+  },
+  {
+    "id": 287,
+    "words": 2,
+    "freq": "mixed",
+    "text": "rodofa gubaba",
+    "project": "p36",
+    "df": [
+      0.001168,
+      0.577062
+    ]
+  },
+  {
+    "id": 288,
+    "words": 2,
+    "freq": "mixed",
+    "text": "ronubo fubaba",
+    "project": "p35",
+    "df": [
+      0.004374,
+      0.668304
+    ]
+  },
+  {
+    "id": 289,
+    "words": 2,
+    "freq": "mixed",
+    "text": "foroda pababa",
+    "project": "p1",
+    "df": [
+      0.001836,
+      0.357828
+    ]
+  },
+  {
+    "id": 290,
+    "words": 2,
+    "freq": "mixed",
+    "text": "vovoda bababa",
+    "project": "p17",
+    "df": [
+      0.001776,
+      0.994986
+    ]
+  },
+  {
+    "id": 291,
+    "words": 2,
+    "freq": "mixed",
+    "text": "vomubo vobaba",
+    "project": "p28",
+    "df": [
+      0.00445,
+      0.257598
+    ]
+  },
+  {
+    "id": 292,
+    "words": 2,
+    "freq": "mixed",
+    "text": "totuda fobaba",
+    "project": "p14",
+    "df": [
+      0.001834,
+      0.703302
+    ]
+  },
+  {
+    "id": 293,
+    "words": 2,
+    "freq": "mixed",
+    "text": "gamabu gababa",
+    "project": "p49",
+    "df": [
+      0.002704,
+      0.634468
+    ]
+  },
+  {
+    "id": 294,
+    "words": 2,
+    "freq": "mixed",
+    "text": "vuvuga fobaba",
+    "project": "p21",
+    "df": [
+      0.000698,
+      0.703302
+    ]
+  },
+  {
+    "id": 295,
+    "words": 2,
+    "freq": "mixed",
+    "text": "fomubo dababa",
+    "project": "p17",
+    "df": [
+      0.004576,
+      0.879112
+    ]
+  },
+  {
+    "id": 296,
+    "words": 2,
+    "freq": "mixed",
+    "text": "rorudo gobaba",
+    "project": "p30",
+    "df": [
+      0.001476,
+      0.604214
+    ]
+  },
+  {
+    "id": 297,
+    "words": 2,
+    "freq": "mixed",
+    "text": "kurobo gubaba",
+    "project": "p36",
+    "df": [
+      0.004122,
+      0.577062
+    ]
+  },
+  {
+    "id": 298,
+    "words": 2,
+    "freq": "mixed",
+    "text": "bulobu dababa",
+    "project": "p40",
+    "df": [
+      0.002836,
+      0.879112
+    ]
+  },
+  {
+    "id": 299,
+    "words": 2,
+    "freq": "mixed",
+    "text": "dorobo lababa",
+    "project": "p19",
+    "df": [
+      0.00422,
+      0.485348
+    ]
+  },
+  {
+    "id": 300,
+    "words": 2,
+    "freq": "mixed",
+    "text": "vanobu sababa",
+    "project": "p3",
+    "df": [
+      0.002688,
+      0.304174
+    ]
+  },
+  {
+    "id": 301,
+    "words": 2,
+    "freq": "mixed",
+    "text": "razako gobaba",
+    "project": "p42",
+    "df": [
+      0.000412,
+      0.604214
+    ]
+  },
+  {
+    "id": 302,
+    "words": 2,
+    "freq": "mixed",
+    "text": "zomabo bubaba",
+    "project": "p17",
+    "df": [
+      0.004658,
+      0.926986
+    ]
+  },
+  {
+    "id": 303,
+    "words": 2,
+    "freq": "mixed",
+    "text": "vozubo dababa",
+    "project": "p44",
+    "df": [
+      0.00332,
+      0.879112
+    ]
+  },
+  {
+    "id": 304,
+    "words": 2,
+    "freq": "mixed",
+    "text": "sulobo bubaba",
+    "project": "p45",
+    "df": [
+      0.004922,
+      0.926986
+    ]
+  },
+  {
+    "id": 305,
+    "words": 2,
+    "freq": "mixed",
+    "text": "pububu gubaba",
+    "project": "p0",
+    "df": [
+      0.003258,
+      0.577062
+    ]
+  },
+  {
+    "id": 306,
+    "words": 2,
+    "freq": "mixed",
+    "text": "lubobu kobaba",
+    "project": "p42",
+    "df": [
+      0.003326,
+      0.528646
+    ]
+  },
+  {
+    "id": 307,
+    "words": 2,
+    "freq": "mixed",
+    "text": "gonugo mobaba",
+    "project": "p5",
+    "df": [
+      0.000654,
+      0.418276
+    ]
+  },
+  {
+    "id": 308,
+    "words": 2,
+    "freq": "mixed",
+    "text": "polodu tubaba",
+    "project": "p4",
+    "df": [
+      0.001264,
+      0.270256
+    ]
+  },
+  {
+    "id": 309,
+    "words": 2,
+    "freq": "mixed",
+    "text": "novabu gubaba",
+    "project": "p27",
+    "df": [
+      0.00237,
+      0.577062
+    ]
+  },
+  {
+    "id": 310,
+    "words": 2,
+    "freq": "mixed",
+    "text": "kuroda subaba",
+    "project": "p13",
+    "df": [
+      0.001886,
+      0.289002
+    ]
+  },
+  {
+    "id": 311,
+    "words": 2,
+    "freq": "mixed",
+    "text": "fogudo bobaba",
+    "project": "p13",
+    "df": [
+      0.001582,
+      0.967752
+    ]
+  },
+  {
+    "id": 312,
+    "words": 2,
+    "freq": "mixed",
+    "text": "gofafa rubaba",
+    "project": "p31",
+    "df": [
+      0.001104,
+      0.311724
+    ]
+  },
+  {
+    "id": 313,
+    "words": 2,
+    "freq": "mixed",
+    "text": "kosoda tobaba",
+    "project": "p24",
+    "df": [
+      0.001832,
+      0.27444
+    ]
+  },
+  {
+    "id": 314,
+    "words": 2,
+    "freq": "mixed",
+    "text": "vagofa fababa",
+    "project": "p31",
+    "df": [
+      0.001026,
+      0.74356
+    ]
+  },
+  {
+    "id": 315,
+    "words": 2,
+    "freq": "mixed",
+    "text": "favabu dubaba",
+    "project": "p13",
+    "df": [
+      0.002324,
+      0.78635
+    ]
+  },
+  {
+    "id": 316,
+    "words": 2,
+    "freq": "mixed",
+    "text": "lopada dobaba",
+    "project": "p14",
+    "df": [
+      0.00182,
+      0.831694
+    ]
+  },
+  {
+    "id": 317,
+    "words": 2,
+    "freq": "mixed",
+    "text": "vadoda bababa",
+    "project": "p27",
+    "df": [
+      0.00221,
+      0.994986
+    ]
+  },
+  {
+    "id": 318,
+    "words": 2,
+    "freq": "mixed",
+    "text": "gunubo bubaba",
+    "project": "p39",
+    "df": [
+      0.004326,
+      0.926986
+    ]
+  },
+  {
+    "id": 319,
+    "words": 2,
+    "freq": "mixed",
+    "text": "gobafu gobaba",
+    "project": "p26",
+    "df": [
+      0.000846,
+      0.604214
+    ]
+  },
+  {
+    "id": 320,
+    "words": 2,
+    "freq": "mixed",
+    "text": "povubo dababa",
+    "project": "p39",
+    "df": [
+      0.003474,
+      0.879112
+    ]
+  },
+  {
+    "id": 321,
+    "words": 2,
+    "freq": "mixed",
+    "text": "zusogo kababa",
+    "project": "p29",
+    "df": [
+      0.000652,
+      0.551652
+    ]
+  },
+  {
+    "id": 322,
+    "words": 2,
+    "freq": "mixed",
+    "text": "vosado vubaba",
+    "project": "p36",
+    "df": [
+      0.00141,
+      0.252882
+    ]
+  },
+  {
+    "id": 323,
+    "words": 2,
+    "freq": "mixed",
+    "text": "tafofu mababa",
+    "project": "p11",
+    "df": [
+      0.000832,
+      0.434158
+    ]
+  },
+  {
+    "id": 324,
+    "words": 2,
+    "freq": "mixed",
+    "text": "lobobu pobaba",
+    "project": "p10",
+    "df": [
+      0.003288,
+      0.347772
+    ]
+  },
+  {
+    "id": 325,
+    "words": 2,
+    "freq": "mixed",
+    "text": "romofo bababa",
+    "project": "p43",
+    "df": [
+      0.00098,
+      0.994986
+    ]
+  },
+  {
+    "id": 326,
+    "words": 2,
+    "freq": "mixed",
+    "text": "garafo gobaba",
+    "project": "p47",
+    "df": [
+      0.00091,
+      0.604214
+    ]
+  },
+  {
+    "id": 327,
+    "words": 2,
+    "freq": "mixed",
+    "text": "mududo gobaba",
+    "project": "p13",
+    "df": [
+      0.001638,
+      0.604214
+    ]
+  },
+  {
+    "id": 328,
+    "words": 2,
+    "freq": "mixed",
+    "text": "kagagu dubaba",
+    "project": "p20",
+    "df": [
+      0.00057,
+      0.78635
+    ]
+  },
+  {
+    "id": 329,
+    "words": 2,
+    "freq": "mixed",
+    "text": "nobuda bababa",
+    "project": "p5",
+    "df": [
+      0.002182,
+      0.994986
+    ]
+  },
+  {
+    "id": 330,
+    "words": 2,
+    "freq": "mixed",
+    "text": "loduka rubaba",
+    "project": "p44",
+    "df": [
+      0.000574,
+      0.311724
+    ]
+  },
+  {
+    "id": 331,
+    "words": 2,
+    "freq": "mixed",
+    "text": "farabo bubaba",
+    "project": "p20",
+    "df": [
+      0.004148,
+      0.926986
+    ]
+  },
+  {
+    "id": 332,
+    "words": 2,
+    "freq": "mixed",
+    "text": "gunafa fobaba",
+    "project": "p9",
+    "df": [
+      0.001068,
+      0.703302
+    ]
+  },
+  {
+    "id": 333,
+    "words": 2,
+    "freq": "mixed",
+    "text": "bofaga dababa",
+    "project": "p8",
+    "df": [
+      0.000718,
+      0.879112
+    ]
+  },
+  {
+    "id": 334,
+    "words": 2,
+    "freq": "mixed",
+    "text": "kugodu kobaba",
+    "project": "p36",
+    "df": [
+      0.001256,
+      0.528646
+    ]
+  },
+  {
+    "id": 335,
+    "words": 2,
+    "freq": "common",
+    "text": "bababa fubaba",
+    "project": "p29",
+    "df": [
+      0.994986,
+      0.668304
+    ]
+  },
+  {
+    "id": 336,
+    "words": 2,
+    "freq": "common",
+    "text": "tubaba bababa",
+    "project": "p23",
+    "df": [
+      0.270256,
+      0.994986
+    ]
+  },
+  {
+    "id": 337,
+    "words": 2,
+    "freq": "common",
+    "text": "lababa bobaba",
+    "project": "p37",
+    "df": [
+      0.485348,
+      0.967752
+    ]
+  },
+  {
+    "id": 338,
+    "words": 2,
+    "freq": "common",
+    "text": "bababa dubaba",
+    "project": "p8",
+    "df": [
+      0.994986,
+      0.78635
+    ]
+  },
+  {
+    "id": 339,
+    "words": 2,
+    "freq": "common",
+    "text": "fubaba rababa",
+    "project": "p13",
+    "df": [
+      0.668304,
+      0.328804
+    ]
+  },
+  {
+    "id": 340,
+    "words": 2,
+    "freq": "common",
+    "text": "gubaba bababa",
+    "project": "p16",
+    "df": [
+      0.577062,
+      0.994986
+    ]
+  },
+  {
+    "id": 341,
+    "words": 2,
+    "freq": "common",
+    "text": "bababa mobaba",
+    "project": "p28",
+    "df": [
+      0.994986,
+      0.418276
+    ]
+  },
+  {
+    "id": 342,
+    "words": 2,
+    "freq": "common",
+    "text": "tobaba bababa",
+    "project": "p9",
+    "df": [
+      0.27444,
+      0.994986
+    ]
+  },
+  {
+    "id": 343,
+    "words": 2,
+    "freq": "common",
+    "text": "fubaba gababa",
+    "project": "p36",
+    "df": [
+      0.668304,
+      0.634468
+    ]
+  },
+  {
+    "id": 344,
+    "words": 2,
+    "freq": "common",
+    "text": "bababa bubaba",
+    "project": "p23",
+    "df": [
+      0.994986,
+      0.926986
+    ]
+  },
+  {
+    "id": 345,
+    "words": 2,
+    "freq": "common",
+    "text": "vobaba bubaba",
+    "project": "p20",
+    "df": [
+      0.257598,
+      0.926986
+    ]
+  },
+  {
+    "id": 346,
+    "words": 2,
+    "freq": "common",
+    "text": "nababa bobaba",
+    "project": "p5",
+    "df": [
+      0.392308,
+      0.967752
+    ]
+  },
+  {
+    "id": 347,
+    "words": 2,
+    "freq": "common",
+    "text": "bababa pababa",
+    "project": "p29",
+    "df": [
+      0.994986,
+      0.357828
+    ]
+  },
+  {
+    "id": 348,
+    "words": 2,
+    "freq": "common",
+    "text": "vobaba gobaba",
+    "project": "p41",
+    "df": [
+      0.257598,
+      0.604214
+    ]
+  },
+  {
+    "id": 349,
+    "words": 2,
+    "freq": "common",
+    "text": "nababa dubaba",
+    "project": "p2",
+    "df": [
+      0.392308,
+      0.78635
+    ]
+  },
+  {
+    "id": 350,
+    "words": 2,
+    "freq": "common",
+    "text": "bababa subaba",
+    "project": "p15",
+    "df": [
+      0.994986,
+      0.289002
+    ]
+  },
+  {
+    "id": 351,
+    "words": 2,
+    "freq": "common",
+    "text": "mobaba bubaba",
+    "project": "p5",
+    "df": [
+      0.418276,
+      0.926986
+    ]
+  },
+  {
+    "id": 352,
+    "words": 2,
+    "freq": "common",
+    "text": "gababa fababa",
+    "project": "p48",
+    "df": [
+      0.634468,
+      0.74356
+    ]
+  },
+  {
+    "id": 353,
+    "words": 2,
+    "freq": "common",
+    "text": "bababa bobaba",
+    "project": "p23",
+    "df": [
+      0.994986,
+      0.967752
+    ]
+  },
+  {
+    "id": 354,
+    "words": 2,
+    "freq": "common",
+    "text": "dababa fobaba",
+    "project": "p13",
+    "df": [
+      0.879112,
+      0.703302
+    ]
+  },
+  {
+    "id": 355,
+    "words": 2,
+    "freq": "common",
+    "text": "rababa dababa",
+    "project": "p12",
+    "df": [
+      0.328804,
+      0.879112
+    ]
+  },
+  {
+    "id": 356,
+    "words": 2,
+    "freq": "common",
+    "text": "bababa lababa",
+    "project": "p14",
+    "df": [
+      0.994986,
+      0.485348
+    ]
+  },
+  {
+    "id": 357,
+    "words": 2,
+    "freq": "common",
+    "text": "nobaba fababa",
+    "project": "p13",
+    "df": [
+      0.3801,
+      0.74356
+    ]
+  },
+  {
+    "id": 358,
+    "words": 2,
+    "freq": "common",
+    "text": "rababa lubaba",
+    "project": "p13",
+    "df": [
+      0.328804,
+      0.450276
+    ]
+  },
+  {
+    "id": 359,
+    "words": 2,
+    "freq": "common",
+    "text": "bababa dobaba",
+    "project": "p28",
+    "df": [
+      0.994986,
+      0.831694
+    ]
+  },
+  {
+    "id": 360,
+    "words": 2,
+    "freq": "common",
+    "text": "sobaba dubaba",
+    "project": "p44",
+    "df": [
+      0.296052,
+      0.78635
+    ]
+  },
+  {
+    "id": 361,
+    "words": 2,
+    "freq": "common",
+    "text": "sababa dobaba",
+    "project": "p38",
+    "df": [
+      0.304174,
+      0.831694
+    ]
+  },
+  {
+    "id": 362,
+    "words": 2,
+    "freq": "common",
+    "text": "bababa nubaba",
+    "project": "p1",
+    "df": [
+      0.994986,
+      0.368402
+    ]
+  },
+  {
+    "id": 363,
+    "words": 2,
+    "freq": "common",
+    "text": "tababa bobaba",
+    "project": "p6",
+    "df": [
+      0.28188,
+      0.967752
+    ]
+  },
+  {
+    "id": 364,
+    "words": 2,
+    "freq": "common",
+    "text": "bobaba rababa",
+    "project": "p23",
+    "df": [
+      0.967752,
+      0.328804
+    ]
+  },
+  {
+    "id": 365,
+    "words": 2,
+    "freq": "common",
+    "text": "bababa lubaba",
+    "project": "p7",
+    "df": [
+      0.994986,
+      0.450276
+    ]
+  },
+  {
+    "id": 366,
+    "words": 2,
+    "freq": "common",
+    "text": "subaba kubaba",
+    "project": "p16",
+    "df": [
+      0.289002,
+      0.505206
+    ]
+  },
+  {
+    "id": 367,
+    "words": 2,
+    "freq": "common",
+    "text": "rababa vababa",
+    "project": "p20",
+    "df": [
+      0.328804,
+      0.264516
+    ]
+  },
+  {
+    "id": 368,
+    "words": 2,
+    "freq": "common",
+    "text": "bababa pubaba",
+    "project": "p8",
+    "df": [
+      0.994986,
+      0.337222
+    ]
+  },
+  {
+    "id": 369,
+    "words": 2,
+    "freq": "common",
+    "text": "kababa kobaba",
+    "project": "p44",
+    "df": [
+      0.551652,
+      0.528646
+    ]
+  },
+  {
+    "id": 370,
+    "words": 2,
+    "freq": "common",
+    "text": "robaba kobaba",
+    "project": "p40",
+    "df": [
+      0.319064,
+      0.528646
+    ]
+  },
+  {
+    "id": 371,
+    "words": 2,
+    "freq": "common",
+    "text": "bababa dababa",
+    "project": "p12",
+    "df": [
+      0.994986,
+      0.879112
+    ]
+  },
+  {
+    "id": 372,
+    "words": 2,
+    "freq": "common",
+    "text": "fubaba lubaba",
+    "project": "p39",
+    "df": [
+      0.668304,
+      0.450276
+    ]
+  },
+  {
+    "id": 373,
+    "words": 2,
+    "freq": "common",
+    "text": "fababa pobaba",
+    "project": "p15",
+    "df": [
+      0.74356,
+      0.347772
+    ]
+  },
+  {
+    "id": 374,
+    "words": 2,
+    "freq": "common",
+    "text": "bababa kobaba",
+    "project": "p30",
+    "df": [
+      0.994986,
+      0.528646
+    ]
+  },
+  {
+    "id": 375,
+    "words": 2,
+    "freq": "common",
+    "text": "gubaba dababa",
+    "project": "p14",
+    "df": [
+      0.577062,
+      0.879112
+    ]
+  },
+  {
+    "id": 376,
+    "words": 2,
+    "freq": "common",
+    "text": "pobaba mababa",
+    "project": "p21",
+    "df": [
+      0.347772,
+      0.434158
+    ]
+  },
+  {
+    "id": 377,
+    "words": 2,
+    "freq": "common",
+    "text": "bababa gubaba",
+    "project": "p38",
+    "df": [
+      0.994986,
+      0.577062
+    ]
+  },
+  {
+    "id": 378,
+    "words": 2,
+    "freq": "common",
+    "text": "fobaba bobaba",
+    "project": "p5",
+    "df": [
+      0.703302,
+      0.967752
+    ]
+  },
+  {
+    "id": 379,
+    "words": 2,
+    "freq": "common",
+    "text": "subaba dababa",
+    "project": "p2",
+    "df": [
+      0.289002,
+      0.879112
+    ]
+  },
+  {
+    "id": 380,
+    "words": 2,
+    "freq": "common",
+    "text": "bababa fababa",
+    "project": "p29",
+    "df": [
+      0.994986,
+      0.74356
+    ]
+  },
+  {
+    "id": 381,
+    "words": 2,
+    "freq": "common",
+    "text": "lobaba fubaba",
+    "project": "p2",
+    "df": [
+      0.467338,
+      0.668304
+    ]
+  },
+  {
+    "id": 382,
+    "words": 2,
+    "freq": "common",
+    "text": "pababa dubaba",
+    "project": "p18",
+    "df": [
+      0.357828,
+      0.78635
+    ]
+  },
+  {
+    "id": 383,
+    "words": 2,
+    "freq": "common",
+    "text": "bababa nababa",
+    "project": "p5",
+    "df": [
+      0.994986,
+      0.392308
+    ]
+  },
+  {
+    "id": 384,
+    "words": 2,
+    "freq": "common",
+    "text": "kababa rubaba",
+    "project": "p46",
+    "df": [
+      0.551652,
+      0.311724
+    ]
+  },
+  {
+    "id": 385,
+    "words": 2,
+    "freq": "common",
+    "text": "lababa nababa",
+    "project": "p3",
+    "df": [
+      0.485348,
+      0.392308
+    ]
+  },
+  {
+    "id": 386,
+    "words": 2,
+    "freq": "common",
+    "text": "bababa sobaba",
+    "project": "p26",
+    "df": [
+      0.994986,
+      0.296052
+    ]
+  },
+  {
+    "id": 387,
+    "words": 2,
+    "freq": "common",
+    "text": "nobaba dababa",
+    "project": "p31",
+    "df": [
+      0.3801,
+      0.879112
+    ]
+  },
+  {
+    "id": 388,
+    "words": 2,
+    "freq": "common",
+    "text": "lubaba dubaba",
+    "project": "p1",
+    "df": [
+      0.450276,
+      0.78635
+    ]
+  },
+  {
+    "id": 389,
+    "words": 2,
+    "freq": "common",
+    "text": "bababa fobaba",
+    "project": "p41",
+    "df": [
+      0.994986,
+      0.703302
+    ]
+  },
+  {
+    "id": 390,
+    "words": 2,
+    "freq": "common",
+    "text": "kababa gubaba",
+    "project": "p24",
+    "df": [
+      0.551652,
+      0.577062
+    ]
+  },
+  {
+    "id": 391,
+    "words": 2,
+    "freq": "common",
+    "text": "mobaba fobaba",
+    "project": "p8",
+    "df": [
+      0.418276,
+      0.703302
+    ]
+  },
+  {
+    "id": 392,
+    "words": 2,
+    "freq": "common",
+    "text": "bababa kubaba",
+    "project": "p14",
+    "df": [
+      0.994986,
+      0.505206
+    ]
+  },
+  {
+    "id": 393,
+    "words": 2,
+    "freq": "common",
+    "text": "bobaba fubaba",
+    "project": "p28",
+    "df": [
+      0.967752,
+      0.668304
+    ]
+  },
+  {
+    "id": 394,
+    "words": 2,
+    "freq": "common",
+    "text": "subaba pubaba",
+    "project": "p32",
+    "df": [
+      0.289002,
+      0.337222
+    ]
+  },
+  {
+    "id": 395,
+    "words": 2,
+    "freq": "common",
+    "text": "bababa mababa",
+    "project": "p29",
+    "df": [
+      0.994986,
+      0.434158
+    ]
+  },
+  {
+    "id": 396,
+    "words": 2,
+    "freq": "common",
+    "text": "kubaba bobaba",
+    "project": "p7",
+    "df": [
+      0.505206,
+      0.967752
+    ]
+  },
+  {
+    "id": 397,
+    "words": 2,
+    "freq": "common",
+    "text": "fababa dababa",
+    "project": "p43",
+    "df": [
+      0.74356,
+      0.879112
+    ]
+  },
+  {
+    "id": 398,
+    "words": 2,
+    "freq": "common",
+    "text": "bababa vobaba",
+    "project": "p38",
+    "df": [
+      0.994986,
+      0.257598
+    ]
+  },
+  {
+    "id": 399,
+    "words": 2,
+    "freq": "common",
+    "text": "fababa bobaba",
+    "project": "p33",
+    "df": [
+      0.74356,
+      0.967752
+    ]
+  },
+  {
+    "id": 400,
+    "words": 2,
+    "freq": "common",
+    "text": "tobaba bubaba",
+    "project": "p44",
+    "df": [
+      0.27444,
+      0.926986
+    ]
+  },
+  {
+    "id": 401,
+    "words": 2,
+    "freq": "common",
+    "text": "bababa pobaba",
+    "project": "p24",
+    "df": [
+      0.994986,
+      0.347772
+    ]
+  },
+  {
+    "id": 402,
+    "words": 3,
+    "freq": "rare",
+    "text": "sonobo nopoda gulobu",
+    "project": "p3",
+    "df": [
+      0.004354,
+      0.001834,
+      0.002904
+    ]
+  },
+  {
+    "id": 403,
+    "words": 3,
+    "freq": "rare",
+    "text": "runabu nanabu rotada",
+    "project": "p37",
+    "df": [
+      0.002696,
+      0.00269,
+      0.001842
+    ]
+  },
+  {
+    "id": 404,
+    "words": 3,
+    "freq": "rare",
+    "text": "lokobu kanoka rogabu",
+    "project": "p24",
+    "df": [
+      0.002912,
+      0.000568,
+      0.003046
+    ]
+  },
+  {
+    "id": 405,
+    "words": 3,
+    "freq": "rare",
+    "text": "vozobu solabo radafo",
+    "project": "p43",
+    "df": [
+      0.002342,
+      0.004998,
+      0.001002
+    ]
+  },
+  {
+    "id": 406,
+    "words": 3,
+    "freq": "rare",
+    "text": "gopoda bazobu pumubu",
+    "project": "p4",
+    "df": [
+      0.00185,
+      0.00247,
+      0.00284
+    ]
+  },
+  {
+    "id": 407,
+    "words": 3,
+    "freq": "rare",
+    "text": "nakubu zododo pumufo",
+    "project": "p46",
+    "df": [
+      0.003052,
+      0.001666,
+      0.000874
+    ]
+  },
+  {
+    "id": 408,
+    "words": 3,
+    "freq": "rare",
+    "text": "gunufa ganoga paludo",
+    "project": "p48",
+    "df": [
+      0.000992,
+      0.000722,
+      0.001658
+    ]
+  },
+  {
+    "id": 409,
+    "words": 3,
+    "freq": "rare",
+    "text": "zozobo pasabu rudofo",
+    "project": "p41",
+    "df": [
+      0.003358,
+      0.002544,
+      0.000984
+    ]
+  },
+  {
+    "id": 410,
+    "words": 3,
+    "freq": "rare",
+    "text": "somuka nuzubo fofodo",
+    "project": "p44",
+    "df": [
+      0.000544,
+      0.003432,
+      0.00168
+    ]
+  },
+  {
+    "id": 411,
+    "words": 3,
+    "freq": "rare",
+    "text": "korolo fumudo gupabu",
+    "project": "p10",
+    "df": [
+      0.000444,
+      0.001536,
+      0.002588
+    ]
+  },
+  {
+    "id": 412,
+    "words": 3,
+    "freq": "rare",
+    "text": "movobo koragu vobodu",
+    "project": "p3",
+    "df": [
+      0.003576,
+      0.000596,
+      0.001314
+    ]
+  },
+  {
+    "id": 413,
+    "words": 3,
+    "freq": "rare",
+    "text": "tukufu fozogo gumubu",
+    "project": "p21",
+    "df": [
+      0.00084,
+      0.000582,
+      0.002744
+    ]
+  },
+  {
+    "id": 414,
+    "words": 3,
+    "freq": "rare",
+    "text": "zovofo lusabu vuzodo",
+    "project": "p30",
+    "df": [
+      0.000836,
+      0.002594,
+      0.001354
+    ]
+  },
+  {
+    "id": 415,
+    "words": 3,
+    "freq": "rare",
+    "text": "gasalo porako gakogo",
+    "project": "p14",
+    "df": [
+      0.000436,
+      0.00052,
+      0.000584
+    ]
+  },
+  {
+    "id": 416,
+    "words": 3,
+    "freq": "rare",
+    "text": "funafa mukulo lozaka",
+    "project": "p43",
+    "df": [
+      0.00102,
+      0.000376,
+      0.000524
+    ]
+  },
+  {
+    "id": 417,
+    "words": 3,
+    "freq": "rare",
+    "text": "burubu vovubu molobo",
+    "project": "p10",
+    "df": [
+      0.002554,
+      0.002352,
+      0.004842
+    ]
+  },
+  {
+    "id": 418,
+    "words": 3,
+    "freq": "rare",
+    "text": "motudu sanobo rakudo",
+    "project": "p33",
+    "df": [
+      0.00117,
+      0.0043,
+      0.001574
+    ]
+  },
+  {
+    "id": 419,
+    "words": 3,
+    "freq": "rare",
+    "text": "nufugu palobo fasada",
+    "project": "p3",
+    "df": [
+      0.000596,
+      0.004706,
+      0.001846
+    ]
+  },
+  {
+    "id": 420,
+    "words": 3,
+    "freq": "rare",
+    "text": "padugu gorudu nunafu",
+    "project": "p7",
+    "df": [
+      0.000596,
+      0.001124,
+      0.000716
+    ]
+  },
+  {
+    "id": 421,
+    "words": 3,
+    "freq": "rare",
+    "text": "ranado sulabo fafafo",
+    "project": "p37",
+    "df": [
+      0.001584,
+      0.004964,
+      0.000924
+    ]
+  },
+  {
+    "id": 422,
+    "words": 3,
+    "freq": "rare",
+    "text": "nagoka nukubu dakodu",
+    "project": "p3",
+    "df": [
+      0.000594,
+      0.002772,
+      0.001324
+    ]
+  },
+  {
+    "id": 423,
+    "words": 3,
+    "freq": "rare",
+    "text": "dapudo vubofa movobo",
+    "project": "p35",
+    "df": [
+      0.001514,
+      0.00106,
+      0.003576
+    ]
+  },
+  {
+    "id": 424,
+    "words": 3,
+    "freq": "rare",
+    "text": "zofubu paruda tagado",
+    "project": "p7",
+    "df": [
+      0.002926,
+      0.00178,
+      0.001516
+    ]
+  },
+  {
+    "id": 425,
+    "words": 3,
+    "freq": "rare",
+    "text": "kusuda vabago guloko",
+    "project": "p17",
+    "df": [
+      0.001756,
+      0.000678,
+      0.00055
+    ]
+  },
+  {
+    "id": 426,
+    "words": 3,
+    "freq": "rare",
+    "text": "pazufo nudada zuvabo",
+    "project": "p45",
+    "df": [
+      0.000856,
+      0.002254,
+      0.003618
+    ]
+  },
+  {
+    "id": 427,
+    "words": 3,
+    "freq": "rare",
+    "text": "kalubo ronuga gukofa",
+    "project": "p31",
+    "df": [
+      0.004804,
+      0.000656,
+      0.001004
+    ]
+  },
+  {
+    "id": 428,
+    "words": 3,
+    "freq": "rare",
+    "text": "ramubu lobubu barodu",
+    "project": "p14",
+    "df": [
+      0.002816,
+      0.003364,
+      0.00121
+    ]
+  },
+  {
+    "id": 429,
+    "words": 3,
+    "freq": "rare",
+    "text": "guradu gumubo numabo",
+    "project": "p9",
+    "df": [
+      0.001224,
+      0.00461,
+      0.004796
+    ]
+  },
+  {
+    "id": 430,
+    "words": 3,
+    "freq": "rare",
+    "text": "vabaku munabo ropafo",
+    "project": "p13",
+    "df": [
+      0.000496,
+      0.004702,
+      0.000866
+    ]
+  },
+  {
+    "id": 431,
+    "words": 3,
+    "freq": "rare",
+    "text": "nabufa latuda vanado",
+    "project": "p21",
+    "df": [
+      0.001122,
+      0.001846,
+      0.00149
+    ]
+  },
+  {
+    "id": 432,
+    "words": 3,
+    "freq": "rare",
+    "text": "sagogo robuda donuda",
+    "project": "p36",
+    "df": [
+      0.00063,
+      0.002174,
+      0.002056
+    ]
+  },
+  {
+    "id": 433,
+    "words": 3,
+    "freq": "rare",
+    "text": "gonabo nutubu sarubo",
+    "project": "p4",
+    "df": [
+      0.004506,
+      0.00241,
+      0.00394
+    ]
+  },
+  {
+    "id": 434,
+    "words": 3,
+    "freq": "rare",
+    "text": "subofu fugoga dabufa",
+    "project": "p1",
+    "df": [
+      0.000872,
+      0.000728,
+      0.00113
+    ]
+  },
+  {
+    "id": 435,
+    "words": 3,
+    "freq": "rare",
+    "text": "labofu rovada lupado",
+    "project": "p44",
+    "df": [
+      0.000916,
+      0.001856,
+      0.001488
+    ]
+  },
+  {
+    "id": 436,
+    "words": 3,
+    "freq": "rare",
+    "text": "gazofa dapabu zarudo",
+    "project": "p27",
+    "df": [
+      0.000986,
+      0.00259,
+      0.001452
+    ]
+  },
+  {
+    "id": 437,
+    "words": 3,
+    "freq": "rare",
+    "text": "zasada tubado govaka",
+    "project": "p33",
+    "df": [
+      0.001782,
+      0.001662,
+      0.000504
+    ]
+  },
+  {
+    "id": 438,
+    "words": 3,
+    "freq": "rare",
+    "text": "mokola rusuko pafufa",
+    "project": "p1",
+    "df": [
+      0.000424,
+      0.000528,
+      0.001096
+    ]
+  },
+  {
+    "id": 439,
+    "words": 3,
+    "freq": "rare",
+    "text": "sububu fasafa fadaka",
+    "project": "p41",
+    "df": [
+      0.003344,
+      0.001084,
+      0.000572
+    ]
+  },
+  {
+    "id": 440,
+    "words": 3,
+    "freq": "rare",
+    "text": "makodo purubo vobada",
+    "project": "p2",
+    "df": [
+      0.001566,
+      0.00396,
+      0.002196
+    ]
+  },
+  {
+    "id": 441,
+    "words": 3,
+    "freq": "rare",
+    "text": "ludaka luguda mogafo",
+    "project": "p12",
+    "df": [
+      0.000652,
+      0.002026,
+      0.000886
+    ]
+  },
+  {
+    "id": 442,
+    "words": 3,
+    "freq": "rare",
+    "text": "sudobu gosubo labafa",
+    "project": "p44",
+    "df": [
+      0.003284,
+      0.00385,
+      0.00116
+    ]
+  },
+  {
+    "id": 443,
+    "words": 3,
+    "freq": "rare",
+    "text": "kurodu suradu mutudu",
+    "project": "p32",
+    "df": [
+      0.001204,
+      0.001238,
+      0.00108
+    ]
+  },
+  {
+    "id": 444,
+    "words": 3,
+    "freq": "rare",
+    "text": "mazudo ramafu mogolo",
+    "project": "p15",
+    "df": [
+      0.001394,
+      0.000792,
+      0.000422
+    ]
+  },
+  {
+    "id": 445,
+    "words": 3,
+    "freq": "rare",
+    "text": "zurofa lusoga farobo",
+    "project": "p12",
+    "df": [
+      0.001006,
+      0.00069,
+      0.004104
+    ]
+  },
+  {
+    "id": 446,
+    "words": 3,
+    "freq": "rare",
+    "text": "lusobo todudo bamofa",
+    "project": "p23",
+    "df": [
+      0.003928,
+      0.00165,
+      0.00109
+    ]
+  },
+  {
+    "id": 447,
+    "words": 3,
+    "freq": "rare",
+    "text": "munufa kogofo gapabo",
+    "project": "p33",
+    "df": [
+      0.001054,
+      0.000996,
+      0.004352
+    ]
+  },
+  {
+    "id": 448,
+    "words": 3,
+    "freq": "rare",
+    "text": "rorodu buzubo sozobo",
+    "project": "p7",
+    "df": [
+      0.001162,
+      0.003408,
+      0.003434
+    ]
+  },
+  {
+    "id": 449,
+    "words": 3,
+    "freq": "rare",
+    "text": "fakaku sazado sobafa",
+    "project": "p22",
+    "df": [
+      0.00055,
+      0.001376,
+      0.001154
+    ]
+  },
+  {
+    "id": 450,
+    "words": 3,
+    "freq": "rare",
+    "text": "ravuda vasogu votubo",
+    "project": "p6",
+    "df": [
+      0.001824,
+      0.000576,
+      0.003698
+    ]
+  },
+  {
+    "id": 451,
+    "words": 3,
+    "freq": "rare",
+    "text": "kusabu zarabu fatabu",
+    "project": "p41",
+    "df": [
+      0.002442,
+      0.002546,
+      0.002556
+    ]
+  },
+  {
+    "id": 452,
+    "words": 3,
+    "freq": "rare",
+    "text": "vuloku fuloda vumodu",
+    "project": "p49",
+    "df": [
+      0.000486,
+      0.00204,
+      0.00133
+    ]
+  },
+  {
+    "id": 453,
+    "words": 3,
+    "freq": "rare",
+    "text": "runabu dududa funubo",
+    "project": "p21",
+    "df": [
+      0.002696,
+      0.00226,
+      0.004422
+    ]
+  },
+  {
+    "id": 454,
+    "words": 3,
+    "freq": "rare",
+    "text": "gozabo ponobu zavobu",
+    "project": "p29",
+    "df": [
+      0.003432,
+      0.002776,
+      0.00233
+    ]
+  },
+  {
+    "id": 455,
+    "words": 3,
+    "freq": "rare",
+    "text": "fugofo zakubu bofado",
+    "project": "p35",
+    "df": [
+      0.000968,
+      0.002976,
+      0.001682
+    ]
+  },
+  {
+    "id": 456,
+    "words": 3,
+    "freq": "rare",
+    "text": "robaka vomabo taloda",
+    "project": "p6",
+    "df": [
+      0.000552,
+      0.004736,
+      0.001938
+    ]
+  },
+  {
+    "id": 457,
+    "words": 3,
+    "freq": "rare",
+    "text": "rukuka bomubu narobu",
+    "project": "p26",
+    "df": [
+      0.000586,
+      0.00288,
+      0.002442
+    ]
+  },
+  {
+    "id": 458,
+    "words": 3,
+    "freq": "rare",
+    "text": "romabo fanuga gamabo",
+    "project": "p13",
+    "df": [
+      0.004612,
+      0.000682,
+      0.004734
+    ]
+  },
+  {
+    "id": 459,
+    "words": 3,
+    "freq": "rare",
+    "text": "zupuda musofo nosufo",
+    "project": "p30",
+    "df": [
+      0.001884,
+      0.000868,
+      0.000904
+    ]
+  },
+  {
+    "id": 460,
+    "words": 3,
+    "freq": "rare",
+    "text": "zupofu dugubu lasafa",
+    "project": "p7",
+    "df": [
+      0.000744,
+      0.002948,
+      0.001084
+    ]
+  },
+  {
+    "id": 461,
+    "words": 3,
+    "freq": "rare",
+    "text": "nubudo tovobo katufo",
+    "project": "p7",
+    "df": [
+      0.001596,
+      0.003508,
+      0.000894
+    ]
+  },
+  {
+    "id": 462,
+    "words": 3,
+    "freq": "rare",
+    "text": "komabu kufobu kufofa",
+    "project": "p33",
+    "df": [
+      0.002746,
+      0.003192,
+      0.00117
+    ]
+  },
+  {
+    "id": 463,
+    "words": 3,
+    "freq": "rare",
+    "text": "gofofa vupadu nusafo",
+    "project": "p13",
+    "df": [
+      0.00112,
+      0.001308,
+      0.000912
+    ]
+  },
+  {
+    "id": 464,
+    "words": 3,
+    "freq": "rare",
+    "text": "rovafa raguka bufudu",
+    "project": "p26",
+    "df": [
+      0.001054,
+      0.00055,
+      0.001292
+    ]
+  },
+  {
+    "id": 465,
+    "words": 3,
+    "freq": "rare",
+    "text": "dabulo mataku kotagu",
+    "project": "p35",
+    "df": [
+      0.000428,
+      0.000426,
+      0.000526
+    ]
+  },
+  {
+    "id": 466,
+    "words": 3,
+    "freq": "rare",
+    "text": "lovubo kolofa nododa",
+    "project": "p4",
+    "df": [
+      0.003572,
+      0.001124,
+      0.002246
+    ]
+  },
+  {
+    "id": 467,
+    "words": 3,
+    "freq": "rare",
+    "text": "natobu mutobu guvuko",
+    "project": "p11",
+    "df": [
+      0.00244,
+      0.00227,
+      0.000488
+    ]
+  },
+  {
+    "id": 468,
+    "words": 3,
+    "freq": "rare",
+    "text": "kuradu nafoda nafudo",
+    "project": "p15",
+    "df": [
+      0.00115,
+      0.002022,
+      0.00162
+    ]
+  },
+  {
+    "id": 469,
+    "words": 3,
+    "freq": "mixed",
+    "text": "zudada nogaba bobaba",
+    "project": "p14",
+    "df": [
+      0.002188,
+      0.029156,
+      0.967752
+    ]
+  },
+  {
+    "id": 470,
+    "words": 3,
+    "freq": "mixed",
+    "text": "galudo saduba fubaba",
+    "project": "p40",
+    "df": [
+      0.001506,
+      0.04817,
+      0.668304
+    ]
+  },
+  {
+    "id": 471,
+    "words": 3,
+    "freq": "mixed",
+    "text": "vadafo nafuba mababa",
+    "project": "p32",
+    "df": [
+      0.000916,
+      0.032676,
+      0.434158
+    ]
+  },
+  {
+    "id": 472,
+    "words": 3,
+    "freq": "mixed",
+    "text": "bogada naluba nababa",
+    "project": "p12",
+    "df": [
+      0.00218,
+      0.016166,
+      0.392308
+    ]
+  },
+  {
+    "id": 473,
+    "words": 3,
+    "freq": "mixed",
+    "text": "barubu lodoba bobaba",
+    "project": "p25",
+    "df": [
+      0.002504,
+      0.061938,
+      0.967752
+    ]
+  },
+  {
+    "id": 474,
+    "words": 3,
+    "freq": "mixed",
+    "text": "purala kapoba pobaba",
+    "project": "p30",
+    "df": [
+      0.000404,
+      0.011282,
+      0.347772
+    ]
+  },
+  {
+    "id": 475,
+    "words": 3,
+    "freq": "mixed",
+    "text": "galogu nugaba dababa",
+    "project": "p16",
+    "df": [
+      0.000666,
+      0.028956,
+      0.879112
+    ]
+  },
+  {
+    "id": 476,
+    "words": 3,
+    "freq": "mixed",
+    "text": "kamodu maraba fobaba",
+    "project": "p8",
+    "df": [
+      0.001318,
+      0.010602,
+      0.703302
+    ]
+  },
+  {
+    "id": 477,
+    "words": 3,
+    "freq": "mixed",
+    "text": "robudo takaba nubaba",
+    "project": "p35",
+    "df": [
+      0.00162,
+      0.02146,
+      0.368402
+    ]
+  },
+  {
+    "id": 478,
+    "words": 3,
+    "freq": "mixed",
+    "text": "somadu vagoba bubaba",
+    "project": "p38",
+    "df": [
+      0.00123,
+      0.025954,
+      0.926986
+    ]
+  },
+  {
+    "id": 479,
+    "words": 3,
+    "freq": "mixed",
+    "text": "bavoka funuba sababa",
+    "project": "p12",
+    "df": [
+      0.00054,
+      0.012216,
+      0.304174
+    ]
+  },
+  {
+    "id": 480,
+    "words": 3,
+    "freq": "mixed",
+    "text": "pomadu buluba bababa",
+    "project": "p41",
+    "df": [
+      0.001238,
+      0.016514,
+      0.994986
+    ]
+  },
+  {
+    "id": 481,
+    "words": 3,
+    "freq": "mixed",
+    "text": "nuloko nodaba mobaba",
+    "project": "p36",
+    "df": [
+      0.000502,
+      0.075744,
+      0.418276
+    ]
+  },
+  {
+    "id": 482,
+    "words": 3,
+    "freq": "mixed",
+    "text": "vasoda gamaba dobaba",
+    "project": "p10",
+    "df": [
+      0.001786,
+      0.01544,
+      0.831694
+    ]
+  },
+  {
+    "id": 483,
+    "words": 3,
+    "freq": "mixed",
+    "text": "robabu poguba tubaba",
+    "project": "p39",
+    "df": [
+      0.0034,
+      0.024526,
+      0.270256
+    ]
+  },
+  {
+    "id": 484,
+    "words": 3,
+    "freq": "mixed",
+    "text": "sumobu dufaba dobaba",
+    "project": "p8",
+    "df": [
+      0.002792,
+      0.04487,
+      0.831694
+    ]
+  },
+  {
+    "id": 485,
+    "words": 3,
+    "freq": "mixed",
+    "text": "ralufa muluba nubaba",
+    "project": "p47",
+    "df": [
+      0.00104,
+      0.016228,
+      0.368402
+    ]
+  },
+  {
+    "id": 486,
+    "words": 3,
+    "freq": "mixed",
+    "text": "madola godoba fobaba",
+    "project": "p18",
+    "df": [
+      0.000454,
+      0.063664,
+      0.703302
+    ]
+  },
+  {
+    "id": 487,
+    "words": 3,
+    "freq": "mixed",
+    "text": "fozako zoduba mababa",
+    "project": "p3",
+    "df": [
+      0.000458,
+      0.045996,
+      0.434158
+    ]
+  },
+  {
+    "id": 488,
+    "words": 3,
+    "freq": "mixed",
+    "text": "pazubo vofaba rubaba",
+    "project": "p24",
+    "df": [
+      0.003334,
+      0.040158,
+      0.311724
+    ]
+  },
+  {
+    "id": 489,
+    "words": 3,
+    "freq": "mixed",
+    "text": "madaku rububa fubaba",
+    "project": "p13",
+    "df": [
+      0.000488,
+      0.097824,
+      0.668304
+    ]
+  },
+  {
+    "id": 490,
+    "words": 3,
+    "freq": "mixed",
+    "text": "gunobo rodoba vubaba",
+    "project": "p43",
+    "df": [
+      0.004384,
+      0.058518,
+      0.252882
+    ]
+  },
+  {
+    "id": 491,
+    "words": 3,
+    "freq": "mixed",
+    "text": "movobu budoba dobaba",
+    "project": "p30",
+    "df": [
+      0.002452,
+      0.066714,
+      0.831694
+    ]
+  },
+  {
+    "id": 492,
+    "words": 3,
+    "freq": "mixed",
+    "text": "zunubo taloba bobaba",
+    "project": "p4",
+    "df": [
+      0.004216,
+      0.016968,
+      0.967752
+    ]
+  },
+  {
+    "id": 493,
+    "words": 3,
+    "freq": "mixed",
+    "text": "nokugu podaba mubaba",
+    "project": "p19",
+    "df": [
+      0.000614,
+      0.074188,
+      0.405622
+    ]
+  },
+  {
+    "id": 494,
+    "words": 3,
+    "freq": "mixed",
+    "text": "lofufu nokuba lobaba",
+    "project": "p39",
+    "df": [
+      0.000778,
+      0.019278,
+      0.467338
+    ]
+  },
+  {
+    "id": 495,
+    "words": 3,
+    "freq": "mixed",
+    "text": "ponabu sofoba lubaba",
+    "project": "p8",
+    "df": [
+      0.002566,
+      0.03617,
+      0.450276
+    ]
+  },
+  {
+    "id": 496,
+    "words": 3,
+    "freq": "mixed",
+    "text": "vosufu fugaba kobaba",
+    "project": "p32",
+    "df": [
+      0.000754,
+      0.030528,
+      0.528646
+    ]
+  },
+  {
+    "id": 497,
+    "words": 3,
+    "freq": "mixed",
+    "text": "zupudu pudoba mobaba",
+    "project": "p31",
+    "df": [
+      0.001228,
+      0.059672,
+      0.418276
+    ]
+  },
+  {
+    "id": 498,
+    "words": 3,
+    "freq": "mixed",
+    "text": "gonoda buduba vobaba",
+    "project": "p37",
+    "df": [
+      0.001892,
+      0.054324,
+      0.257598
+    ]
+  },
+  {
+    "id": 499,
+    "words": 3,
+    "freq": "mixed",
+    "text": "bafudo koluba dababa",
+    "project": "p45",
+    "df": [
+      0.001592,
+      0.016516,
+      0.879112
+    ]
+  },
+  {
+    "id": 500,
+    "words": 3,
+    "freq": "mixed",
+    "text": "lasubu furaba lubaba",
+    "project": "p6",
+    "df": [
+      0.002462,
+      0.010556,
+      0.450276
+    ]
+  },
+  {
+    "id": 501,
+    "words": 3,
+    "freq": "mixed",
+    "text": "batobu gudoba pobaba",
+    "project": "p17",
+    "df": [
+      0.002298,
+      0.063592,
+      0.347772
+    ]
+  },
+  {
+    "id": 502,
+    "words": 3,
+    "freq": "mixed",
+    "text": "rurubo luguba pobaba",
+    "project": "p11",
+    "df": [
+      0.003912,
+      0.024848,
+      0.347772
+    ]
+  },
+  {
+    "id": 503,
+    "words": 3,
+    "freq": "mixed",
+    "text": "golubo kadoba tubaba",
+    "project": "p13",
+    "df": [
+      0.004818,
+      0.063524,
+      0.270256
+    ]
+  },
+  {
+    "id": 504,
+    "words": 3,
+    "freq": "mixed",
+    "text": "ratubu nufaba dobaba",
+    "project": "p10",
+    "df": [
+      0.002416,
+      0.042708,
+      0.831694
+    ]
+  },
+  {
+    "id": 505,
+    "words": 3,
+    "freq": "mixed",
+    "text": "gusuga sanaba dubaba",
+    "project": "p31",
+    "df": [
+      0.000652,
+      0.013146,
+      0.78635
+    ]
+  },
+  {
+    "id": 506,
+    "words": 3,
+    "freq": "mixed",
+    "text": "lolubu vufoba bubaba",
+    "project": "p32",
+    "df": [
+      0.00278,
+      0.03497,
+      0.926986
+    ]
+  },
+  {
+    "id": 507,
+    "words": 3,
+    "freq": "mixed",
+    "text": "turuga ragaba tababa",
+    "project": "p16",
+    "df": [
+      0.000694,
+      0.028478,
+      0.28188
+    ]
+  },
+  {
+    "id": 508,
+    "words": 3,
+    "freq": "mixed",
+    "text": "tufada lopoba tobaba",
+    "project": "p41",
+    "df": [
+      0.002246,
+      0.01115,
+      0.27444
+    ]
+  },
+  {
+    "id": 509,
+    "words": 3,
+    "freq": "mixed",
+    "text": "posabo nuraba bubaba",
+    "project": "p24",
+    "df": [
+      0.003952,
+      0.010444,
+      0.926986
+    ]
+  },
+  {
+    "id": 510,
+    "words": 3,
+    "freq": "mixed",
+    "text": "nagado dagaba sobaba",
+    "project": "p23",
+    "df": [
+      0.001698,
+      0.030336,
+      0.296052
+    ]
+  },
+  {
+    "id": 511,
+    "words": 3,
+    "freq": "mixed",
+    "text": "lapobo moduba mubaba",
+    "project": "p44",
+    "df": [
+      0.004216,
+      0.050148,
+      0.405622
+    ]
+  },
+  {
+    "id": 512,
+    "words": 3,
+    "freq": "mixed",
+    "text": "kubada mudaba dubaba",
+    "project": "p19",
+    "df": [
+      0.002294,
+      0.077204,
+      0.78635
+    ]
+  },
+  {
+    "id": 513,
+    "words": 3,
+    "freq": "mixed",
+    "text": "komobo bufoba lababa",
+    "project": "p22",
+    "df": [
+      0.004806,
+      0.039156,
+      0.485348
+    ]
+  },
+  {
+    "id": 514,
+    "words": 3,
+    "freq": "mixed",
+    "text": "lupudu tuduba kubaba",
+    "project": "p22",
+    "df": [
+      0.0012,
+      0.047352,
+      0.505206
+    ]
+  },
+  {
+    "id": 515,
+    "words": 3,
+    "freq": "mixed",
+    "text": "zabogo galaba gobaba",
+    "project": "p0",
+    "df": [
+      0.000646,
+      0.018564,
+      0.604214
+    ]
+  },
+  {
+    "id": 516,
+    "words": 3,
+    "freq": "mixed",
+    "text": "sorodo vabuba dababa",
+    "project": "p14",
+    "df": [
+      0.00145,
+      0.09283,
+      0.879112
+    ]
+  },
+  {
+    "id": 517,
+    "words": 3,
+    "freq": "mixed",
+    "text": "zanabo ladaba mobaba",
+    "project": "p45",
+    "df": [
+      0.004548,
+      0.07962,
+      0.418276
+    ]
+  },
+  {
+    "id": 518,
+    "words": 3,
+    "freq": "mixed",
+    "text": "lofako bamoba bababa",
+    "project": "p6",
+    "df": [
+      0.000476,
+      0.014914,
+      0.994986
+    ]
+  },
+  {
+    "id": 519,
+    "words": 3,
+    "freq": "mixed",
+    "text": "lamabo rafoba bababa",
+    "project": "p20",
+    "df": [
+      0.004746,
+      0.036268,
+      0.994986
+    ]
+  },
+  {
+    "id": 520,
+    "words": 3,
+    "freq": "mixed",
+    "text": "vulaga lakaba dobaba",
+    "project": "p28",
+    "df": [
+      0.000754,
+      0.02284,
+      0.831694
+    ]
+  },
+  {
+    "id": 521,
+    "words": 3,
+    "freq": "mixed",
+    "text": "ruvado kudoba robaba",
+    "project": "p47",
+    "df": [
+      0.001386,
+      0.062804,
+      0.319064
+    ]
+  },
+  {
+    "id": 522,
+    "words": 3,
+    "freq": "mixed",
+    "text": "ganubo tobuba mababa",
+    "project": "p46",
+    "df": [
+      0.004406,
+      0.094672,
+      0.434158
+    ]
+  },
+  {
+    "id": 523,
+    "words": 3,
+    "freq": "mixed",
+    "text": "rupudu fodaba mubaba",
+    "project": "p26",
+    "df": [
+      0.001228,
+      0.084256,
+      0.405622
+    ]
+  },
+  {
+    "id": 524,
+    "words": 3,
+    "freq": "mixed",
+    "text": "komado zodoba vubaba",
+    "project": "p1",
+    "df": [
+      0.001544,
+      0.055298,
+      0.252882
+    ]
+  },
+  {
+    "id": 525,
+    "words": 3,
+    "freq": "mixed",
+    "text": "kumubu vapoba rababa",
+    "project": "p41",
+    "df": [
+      0.002678,
+      0.010824,
+      0.328804
+    ]
+  },
+  {
+    "id": 526,
+    "words": 3,
+    "freq": "mixed",
+    "text": "datobu bukoba bobaba",
+    "project": "p35",
+    "df": [
+      0.002388,
+      0.021654,
+      0.967752
+    ]
+  },
+  {
+    "id": 527,
+    "words": 3,
+    "freq": "mixed",
+    "text": "zokulo bofaba pababa",
+    "project": "p18",
+    "df": [
+      0.000458,
+      0.046182,
+      0.357828
+    ]
+  },
+  {
+    "id": 528,
+    "words": 3,
+    "freq": "mixed",
+    "text": "fakado tafuba pubaba",
+    "project": "p17",
+    "df": [
+      0.001602,
+      0.031224,
+      0.337222
+    ]
+  },
+  {
+    "id": 529,
+    "words": 3,
+    "freq": "mixed",
+    "text": "kunobu fufoba dubaba",
+    "project": "p4",
+    "df": [
+      0.00276,
+      0.038396,
+      0.78635
+    ]
+  },
+  {
+    "id": 530,
+    "words": 3,
+    "freq": "mixed",
+    "text": "nomubo pudoba dababa",
+    "project": "p45",
+    "df": [
+      0.00445,
+      0.059672,
+      0.879112
+    ]
+  },
+  {
+    "id": 531,
+    "words": 3,
+    "freq": "mixed",
+    "text": "bumugu vomuba bubaba",
+    "project": "p45",
+    "df": [
+      0.000576,
+      0.01335,
+      0.926986
+    ]
+  },
+  {
+    "id": 532,
+    "words": 3,
+    "freq": "mixed",
+    "text": "bumuga sububa tubaba",
+    "project": "p34",
+    "df": [
+      0.000676,
+      0.095332,
+      0.270256
+    ]
+  },
+  {
+    "id": 533,
+    "words": 3,
+    "freq": "mixed",
+    "text": "kutafu kupoba bababa",
+    "project": "p41",
+    "df": [
+      0.000794,
+      0.011092,
+      0.994986
+    ]
+  },
+  {
+    "id": 534,
+    "words": 3,
+    "freq": "mixed",
+    "text": "namobu modoba bobaba",
+    "project": "p49",
+    "df": [
+      0.002756,
+      0.060572,
+      0.967752
+    ]
+  },
+  {
+    "id": 535,
+    "words": 3,
+    "freq": "mixed",
+    "text": "valago zonoba tubaba",
+    "project": "p33",
+    "df": [
+      0.000718,
+      0.012376,
+      0.270256
+    ]
+  },
+  {
+    "id": 536,
+    "words": 3,
+    "freq": "common",
+    "text": "bababa bobaba vababa",
+    "project": "p6",
+    "df": [
+      0.994986,
+      0.967752,
+      0.264516
+    ]
+  },
+  {
+    "id": 537,
+    "words": 3,
+    "freq": "common",
+    "text": "bababa tobaba dubaba",
+    "project": "p49",
+    "df": [
+      0.994986,
+      0.27444,
+      0.78635
+    ]
+  },
+  {
+    "id": 538,
+    "words": 3,
+    "freq": "common",
+    "text": "sobaba kobaba kababa",
+    "project": "p19",
+    "df": [
+      0.296052,
+      0.528646,
+      0.551652
+    ]
+  },
+  {
+    "id": 539,
+    "words": 3,
+    "freq": "common",
+    "text": "bababa kobaba lobaba",
+    "project": "p20",
+    "df": [
+      0.994986,
+      0.528646,
+      0.467338
+    ]
+  },
+  {
+    "id": 540,
+    "words": 3,
+    "freq": "common",
+    "text": "sobaba bobaba bababa",
+    "project": "p20",
+    "df": [
+      0.296052,
+      0.967752,
+      0.994986
+    ]
+  },
+  {
+    "id": 541,
+    "words": 3,
+    "freq": "common",
+    "text": "fubaba dobaba pobaba",
+    "project": "p16",
+    "df": [
+      0.668304,
+      0.831694,
+      0.347772
+    ]
+  },
+  {
+    "id": 542,
+    "words": 3,
+    "freq": "common",
+    "text": "bababa sobaba pobaba",
+    "project": "p13",
+    "df": [
+      0.994986,
+      0.296052,
+      0.347772
+    ]
+  },
+  {
+    "id": 543,
+    "words": 3,
+    "freq": "common",
+    "text": "gababa fobaba nubaba",
+    "project": "p15",
+    "df": [
+      0.634468,
+      0.703302,
+      0.368402
+    ]
+  },
+  {
+    "id": 544,
+    "words": 3,
+    "freq": "common",
+    "text": "gababa fobaba tobaba",
+    "project": "p48",
+    "df": [
+      0.634468,
+      0.703302,
+      0.27444
+    ]
+  },
+  {
+    "id": 545,
+    "words": 3,
+    "freq": "common",
+    "text": "bababa dababa lubaba",
+    "project": "p23",
+    "df": [
+      0.994986,
+      0.879112,
+      0.450276
+    ]
+  },
+  {
+    "id": 546,
+    "words": 3,
+    "freq": "common",
+    "text": "rababa pobaba subaba",
+    "project": "p16",
+    "df": [
+      0.328804,
+      0.347772,
+      0.289002
+    ]
+  },
+  {
+    "id": 547,
+    "words": 3,
+    "freq": "common",
+    "text": "vobaba fubaba rubaba",
+    "project": "p40",
+    "df": [
+      0.257598,
+      0.668304,
+      0.311724
+    ]
+  },
+  {
+    "id": 548,
+    "words": 3,
+    "freq": "common",
+    "text": "bababa dubaba rababa",
+    "project": "p28",
+    "df": [
+      0.994986,
+      0.78635,
+      0.328804
+    ]
+  },
+  {
+    "id": 549,
+    "words": 3,
+    "freq": "common",
+    "text": "dobaba kubaba bobaba",
+    "project": "p6",
+    "df": [
+      0.831694,
+      0.505206,
+      0.967752
+    ]
+  },
+  {
+    "id": 550,
+    "words": 3,
+    "freq": "common",
+    "text": "gubaba dubaba kababa",
+    "project": "p47",
+    "df": [
+      0.577062,
+      0.78635,
+      0.551652
+    ]
+  },
+  {
+    "id": 551,
+    "words": 3,
+    "freq": "common",
+    "text": "bababa bubaba pubaba",
+    "project": "p49",
+    "df": [
+      0.994986,
+      0.926986,
+      0.337222
+    ]
+  },
+  {
+    "id": 552,
+    "words": 3,
+    "freq": "common",
+    "text": "nubaba gababa bobaba",
+    "project": "p14",
+    "df": [
+      0.368402,
+      0.634468,
+      0.967752
+    ]
+  },
+  {
+    "id": 553,
+    "words": 3,
+    "freq": "common",
+    "text": "dubaba fababa gababa",
+    "project": "p21",
+    "df": [
+      0.78635,
+      0.74356,
+      0.634468
+    ]
+  },
+  {
+    "id": 554,
+    "words": 3,
+    "freq": "common",
+    "text": "bababa tobaba gababa",
+    "project": "p10",
+    "df": [
+      0.994986,
+      0.27444,
+      0.634468
+    ]
+  },
+  {
+    "id": 555,
+    "words": 3,
+    "freq": "common",
+    "text": "rababa dababa bobaba",
+    "project": "p14",
+    "df": [
+      0.328804,
+      0.879112,
+      0.967752
+    ]
+  },
+  {
+    "id": 556,
+    "words": 3,
+    "freq": "common",
+    "text": "dubaba vobaba gababa",
+    "project": "p11",
+    "df": [
+      0.78635,
+      0.257598,
+      0.634468
+    ]
+  },
+  {
+    "id": 557,
+    "words": 3,
+    "freq": "common",
+    "text": "bababa bobaba vobaba",
+    "project": "p12",
+    "df": [
+      0.994986,
+      0.967752,
+      0.257598
+    ]
+  },
+  {
+    "id": 558,
+    "words": 3,
+    "freq": "common",
+    "text": "rababa pababa kobaba",
+    "project": "p3",
+    "df": [
+      0.328804,
+      0.357828,
+      0.528646
+    ]
+  },
+  {
+    "id": 559,
+    "words": 3,
+    "freq": "common",
+    "text": "bobaba fobaba dubaba",
+    "project": "p35",
+    "df": [
+      0.967752,
+      0.703302,
+      0.78635
+    ]
+  },
+  {
+    "id": 560,
+    "words": 3,
+    "freq": "common",
+    "text": "bababa fobaba rubaba",
+    "project": "p2",
+    "df": [
+      0.994986,
+      0.703302,
+      0.311724
+    ]
+  },
+  {
+    "id": 561,
+    "words": 3,
+    "freq": "common",
+    "text": "bubaba vobaba vababa",
+    "project": "p12",
+    "df": [
+      0.926986,
+      0.257598,
+      0.264516
+    ]
+  },
+  {
+    "id": 562,
+    "words": 3,
+    "freq": "common",
+    "text": "tobaba kubaba sababa",
+    "project": "p25",
+    "df": [
+      0.27444,
+      0.505206,
+      0.304174
+    ]
+  },
+  {
+    "id": 563,
+    "words": 3,
+    "freq": "common",
+    "text": "bababa robaba bubaba",
+    "project": "p31",
+    "df": [
+      0.994986,
+      0.319064,
+      0.926986
+    ]
+  },
+  {
+    "id": 564,
+    "words": 3,
+    "freq": "common",
+    "text": "mababa dubaba bubaba",
+    "project": "p15",
+    "df": [
+      0.434158,
+      0.78635,
+      0.926986
+    ]
+  },
+  {
+    "id": 565,
+    "words": 3,
+    "freq": "common",
+    "text": "nubaba gubaba mababa",
+    "project": "p44",
+    "df": [
+      0.368402,
+      0.577062,
+      0.434158
+    ]
+  },
+  {
+    "id": 566,
+    "words": 3,
+    "freq": "common",
+    "text": "bababa sobaba pubaba",
+    "project": "p18",
+    "df": [
+      0.994986,
+      0.296052,
+      0.337222
+    ]
+  },
+  {
+    "id": 567,
+    "words": 3,
+    "freq": "common",
+    "text": "dababa bobaba dobaba",
+    "project": "p11",
+    "df": [
+      0.879112,
+      0.967752,
+      0.831694
+    ]
+  },
+  {
+    "id": 568,
+    "words": 3,
+    "freq": "common",
+    "text": "bababa mababa subaba",
+    "project": "p42",
+    "df": [
+      0.994986,
+      0.434158,
+      0.289002
+    ]
+  },
+  {
+    "id": 569,
+    "words": 3,
+    "freq": "common",
+    "text": "bababa lobaba tubaba",
+    "project": "p25",
+    "df": [
+      0.994986,
+      0.467338,
+      0.270256
+    ]
+  },
+  {
+    "id": 570,
+    "words": 3,
+    "freq": "common",
+    "text": "tubaba sobaba lubaba",
+    "project": "p36",
+    "df": [
+      0.270256,
+      0.296052,
+      0.450276
+    ]
+  },
+  {
+    "id": 571,
+    "words": 3,
+    "freq": "common",
+    "text": "fubaba tubaba gubaba",
+    "project": "p36",
+    "df": [
+      0.668304,
+      0.270256,
+      0.577062
+    ]
+  },
+  {
+    "id": 572,
+    "words": 3,
+    "freq": "common",
+    "text": "bababa kababa nobaba",
+    "project": "p10",
+    "df": [
+      0.994986,
+      0.551652,
+      0.3801
+    ]
+  },
+  {
+    "id": 573,
+    "words": 3,
+    "freq": "common",
+    "text": "dubaba mobaba vubaba",
+    "project": "p9",
+    "df": [
+      0.78635,
+      0.418276,
+      0.252882
+    ]
+  },
+  {
+    "id": 574,
+    "words": 3,
+    "freq": "common",
+    "text": "bubaba nubaba vubaba",
+    "project": "p28",
+    "df": [
+      0.926986,
+      0.368402,
+      0.252882
+    ]
+  },
+  {
+    "id": 575,
+    "words": 3,
+    "freq": "common",
+    "text": "bababa dubaba fababa",
+    "project": "p45",
+    "df": [
+      0.994986,
+      0.78635,
+      0.74356
+    ]
+  },
+  {
+    "id": 576,
+    "words": 3,
+    "freq": "common",
+    "text": "gababa dubaba bubaba",
+    "project": "p19",
+    "df": [
+      0.634468,
+      0.78635,
+      0.926986
+    ]
+  },
+  {
+    "id": 577,
+    "words": 3,
+    "freq": "common",
+    "text": "dobaba dababa fobaba",
+    "project": "p26",
+    "df": [
+      0.831694,
+      0.879112,
+      0.703302
+    ]
+  },
+  {
+    "id": 578,
+    "words": 3,
+    "freq": "common",
+    "text": "bababa nubaba vababa",
+    "project": "p7",
+    "df": [
+      0.994986,
+      0.368402,
+      0.264516
+    ]
+  },
+  {
+    "id": 579,
+    "words": 3,
+    "freq": "common",
+    "text": "gubaba tobaba dababa",
+    "project": "p9",
+    "df": [
+      0.577062,
+      0.27444,
+      0.879112
+    ]
+  },
+  {
+    "id": 580,
+    "words": 3,
+    "freq": "common",
+    "text": "dobaba bubaba sababa",
+    "project": "p35",
+    "df": [
+      0.831694,
+      0.926986,
+      0.304174
+    ]
+  },
+  {
+    "id": 581,
+    "words": 3,
+    "freq": "common",
+    "text": "bababa fababa pubaba",
+    "project": "p48",
+    "df": [
+      0.994986,
+      0.74356,
+      0.337222
+    ]
+  },
+  {
+    "id": 582,
+    "words": 3,
+    "freq": "common",
+    "text": "bababa bubaba kobaba",
+    "project": "p42",
+    "df": [
+      0.994986,
+      0.926986,
+      0.528646
+    ]
+  },
+  {
+    "id": 583,
+    "words": 3,
+    "freq": "common",
+    "text": "bobaba dababa nababa",
+    "project": "p43",
+    "df": [
+      0.967752,
+      0.879112,
+      0.392308
+    ]
+  },
+  {
+    "id": 584,
+    "words": 3,
+    "freq": "common",
+    "text": "bababa lobaba dobaba",
+    "project": "p44",
+    "df": [
+      0.994986,
+      0.467338,
+      0.831694
+    ]
+  },
+  {
+    "id": 585,
+    "words": 3,
+    "freq": "common",
+    "text": "fababa dobaba bobaba",
+    "project": "p25",
+    "df": [
+      0.74356,
+      0.831694,
+      0.967752
+    ]
+  },
+  {
+    "id": 586,
+    "words": 3,
+    "freq": "common",
+    "text": "gobaba bobaba bababa",
+    "project": "p34",
+    "df": [
+      0.604214,
+      0.967752,
+      0.994986
+    ]
+  },
+  {
+    "id": 587,
+    "words": 3,
+    "freq": "common",
+    "text": "bababa fubaba dababa",
+    "project": "p6",
+    "df": [
+      0.994986,
+      0.668304,
+      0.879112
+    ]
+  },
+  {
+    "id": 588,
+    "words": 3,
+    "freq": "common",
+    "text": "bubaba kababa pababa",
+    "project": "p18",
+    "df": [
+      0.926986,
+      0.551652,
+      0.357828
+    ]
+  },
+  {
+    "id": 589,
+    "words": 3,
+    "freq": "common",
+    "text": "mababa gababa pubaba",
+    "project": "p7",
+    "df": [
+      0.434158,
+      0.634468,
+      0.337222
+    ]
+  },
+  {
+    "id": 590,
+    "words": 3,
+    "freq": "common",
+    "text": "bababa dababa pubaba",
+    "project": "p7",
+    "df": [
+      0.994986,
+      0.879112,
+      0.337222
+    ]
+  },
+  {
+    "id": 591,
+    "words": 3,
+    "freq": "common",
+    "text": "gababa lobaba bobaba",
+    "project": "p28",
+    "df": [
+      0.634468,
+      0.467338,
+      0.967752
+    ]
+  },
+  {
+    "id": 592,
+    "words": 3,
+    "freq": "common",
+    "text": "dubaba bubaba rababa",
+    "project": "p25",
+    "df": [
+      0.78635,
+      0.926986,
+      0.328804
+    ]
+  },
+  {
+    "id": 593,
+    "words": 3,
+    "freq": "common",
+    "text": "bababa sababa rubaba",
+    "project": "p4",
+    "df": [
+      0.994986,
+      0.304174,
+      0.311724
+    ]
+  },
+  {
+    "id": 594,
+    "words": 3,
+    "freq": "common",
+    "text": "fababa mubaba dubaba",
+    "project": "p37",
+    "df": [
+      0.74356,
+      0.405622,
+      0.78635
+    ]
+  },
+  {
+    "id": 595,
+    "words": 3,
+    "freq": "common",
+    "text": "dababa nubaba bobaba",
+    "project": "p28",
+    "df": [
+      0.879112,
+      0.368402,
+      0.967752
+    ]
+  },
+  {
+    "id": 596,
+    "words": 3,
+    "freq": "common",
+    "text": "bababa bubaba fubaba",
+    "project": "p20",
+    "df": [
+      0.994986,
+      0.926986,
+      0.668304
+    ]
+  },
+  {
+    "id": 597,
+    "words": 3,
+    "freq": "common",
+    "text": "gababa dababa gobaba",
+    "project": "p27",
+    "df": [
+      0.634468,
+      0.879112,
+      0.604214
+    ]
+  },
+  {
+    "id": 598,
+    "words": 3,
+    "freq": "common",
+    "text": "bababa vubaba gobaba",
+    "project": "p30",
+    "df": [
+      0.994986,
+      0.252882,
+      0.604214
+    ]
+  },
+  {
+    "id": 599,
+    "words": 3,
+    "freq": "common",
+    "text": "bababa gobaba kobaba",
+    "project": "p45",
+    "df": [
+      0.994986,
+      0.604214,
+      0.528646
+    ]
+  },
+  {
+    "id": 600,
+    "words": 3,
+    "freq": "common",
+    "text": "gababa fababa fubaba",
+    "project": "p21",
+    "df": [
+      0.634468,
+      0.74356,
+      0.668304
+    ]
+  },
+  {
+    "id": 601,
+    "words": 3,
+    "freq": "common",
+    "text": "dobaba mubaba mobaba",
+    "project": "p12",
+    "df": [
+      0.831694,
+      0.405622,
+      0.418276
+    ]
+  },
+  {
+    "id": 602,
+    "words": 3,
+    "freq": "common",
+    "text": "bababa lobaba vababa",
+    "project": "p43",
+    "df": [
+      0.994986,
+      0.467338,
+      0.264516
+    ]
+  }
+]

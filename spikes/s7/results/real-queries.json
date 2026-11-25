@@ -1,0 +1,6635 @@
+[
+  {
+    "id": 0,
+    "words": 1,
+    "freq": "rare",
+    "text": "distinct",
+    "project": "p35",
+    "df": [
+      0.00486
+    ]
+  },
+  {
+    "id": 1,
+    "words": 1,
+    "freq": "rare",
+    "text": "intersecting",
+    "project": "p23",
+    "df": [
+      0.000964
+    ]
+  },
+  {
+    "id": 2,
+    "words": 1,
+    "freq": "rare",
+    "text": "mangling",
+    "project": "p29",
+    "df": [
+      0.00129
+    ]
+  },
+  {
+    "id": 3,
+    "words": 1,
+    "freq": "rare",
+    "text": "whereas",
+    "project": "p12",
+    "df": [
+      0.00459
+    ]
+  },
+  {
+    "id": 4,
+    "words": 1,
+    "freq": "rare",
+    "text": "rid",
+    "project": "p39",
+    "df": [
+      0.004682
+    ]
+  },
+  {
+    "id": 5,
+    "words": 1,
+    "freq": "rare",
+    "text": "enterguard",
+    "project": "p15",
+    "df": [
+      0.000368
+    ]
+  },
+  {
+    "id": 6,
+    "words": 1,
+    "freq": "rare",
+    "text": "hatch",
+    "project": "p9",
+    "df": [
+      0.000532
+    ]
+  },
+  {
+    "id": 7,
+    "words": 1,
+    "freq": "rare",
+    "text": "told",
+    "project": "p24",
+    "df": [
+      0.002398
+    ]
+  },
+  {
+    "id": 8,
+    "words": 1,
+    "freq": "rare",
+    "text": "tsconfig",
+    "project": "p9",
+    "df": [
+      0.000218
+    ]
+  },
+  {
+    "id": 9,
+    "words": 1,
+    "freq": "rare",
+    "text": "hirdatabase",
+    "project": "p42",
+    "df": [
+      0.001482
+    ]
+  },
+  {
+    "id": 10,
+    "words": 1,
+    "freq": "rare",
+    "text": "registration",
+    "project": "p34",
+    "df": [
+      0.003018
+    ]
+  },
+  {
+    "id": 11,
+    "words": 1,
+    "freq": "rare",
+    "text": "clang",
+    "project": "p24",
+    "df": [
+      0.001968
+    ]
+  },
+  {
+    "id": 12,
+    "words": 1,
+    "freq": "rare",
+    "text": "homepage",
+    "project": "p10",
+    "df": [
+      0.001684
+    ]
+  },
+  {
+    "id": 13,
+    "words": 1,
+    "freq": "rare",
+    "text": "safety",
+    "project": "p0",
+    "df": [
+      0.004578
+    ]
+  },
+  {
+    "id": 14,
+    "words": 1,
+    "freq": "rare",
+    "text": "intoiterator",
+    "project": "p0",
+    "df": [
+      0.001338
+    ]
+  },
+  {
+    "id": 15,
+    "words": 1,
+    "freq": "rare",
+    "text": "faulty",
+    "project": "p13",
+    "df": [
+      0.000464
+    ]
+  },
+  {
+    "id": 16,
+    "words": 1,
+    "freq": "rare",
+    "text": "zed",
+    "project": "p2",
+    "df": [
+      0.002302
+    ]
+  },
+  {
+    "id": 17,
+    "words": 1,
+    "freq": "rare",
+    "text": "bitten",
+    "project": "p31",
+    "df": [
+      0.000436
+    ]
+  },
+  {
+    "id": 18,
+    "words": 1,
+    "freq": "rare",
+    "text": "upsert",
+    "project": "p20",
+    "df": [
+      0.002242
+    ]
+  },
+  {
+    "id": 19,
+    "words": 1,
+    "freq": "rare",
+    "text": "flycheck",
+    "project": "p4",
+    "df": [
+      0.003698
+    ]
+  },
+  {
+    "id": 20,
+    "words": 1,
+    "freq": "rare",
+    "text": "ban",
+    "project": "p31",
+    "df": [
+      0.000592
+    ]
+  },
+  {
+    "id": 21,
+    "words": 1,
+    "freq": "rare",
+    "text": "fly",
+    "project": "p41",
+    "df": [
+      0.001816
+    ]
+  },
+  {
+    "id": 22,
+    "words": 1,
+    "freq": "rare",
+    "text": "useless",
+    "project": "p31",
+    "df": [
+      0.003496
+    ]
+  },
+  {
+    "id": 23,
+    "words": 1,
+    "freq": "rare",
+    "text": "navigate",
+    "project": "p17",
+    "df": [
+      0.003726
+    ]
+  },
+  {
+    "id": 24,
+    "words": 1,
+    "freq": "rare",
+    "text": "electron",
+    "project": "p35",
+    "df": [
+      0.002554
+    ]
+  },
+  {
+    "id": 25,
+    "words": 1,
+    "freq": "rare",
+    "text": "renovatebot",
+    "project": "p46",
+    "df": [
+      0.00165
+    ]
+  },
+  {
+    "id": 26,
+    "words": 1,
+    "freq": "rare",
+    "text": "fnonce",
+    "project": "p1",
+    "df": [
+      0.004522
+    ]
+  },
+  {
+    "id": 27,
+    "words": 1,
+    "freq": "rare",
+    "text": "linkerd",
+    "project": "p22",
+    "df": [
+      0.000342
+    ]
+  },
+  {
+    "id": 28,
+    "words": 1,
+    "freq": "rare",
+    "text": "libdir",
+    "project": "p45",
+    "df": [
+      0.000614
+    ]
+  },
+  {
+    "id": 29,
+    "words": 1,
+    "freq": "rare",
+    "text": "traffic",
+    "project": "p34",
+    "df": [
+      0.001248
+    ]
+  },
+  {
+    "id": 30,
+    "words": 1,
+    "freq": "rare",
+    "text": "dictionary",
+    "project": "p36",
+    "df": [
+      0.000602
+    ]
+  },
+  {
+    "id": 31,
+    "words": 1,
+    "freq": "rare",
+    "text": "doubt",
+    "project": "p5",
+    "df": [
+      0.002822
+    ]
+  },
+  {
+    "id": 32,
+    "words": 1,
+    "freq": "rare",
+    "text": "reexporting",
+    "project": "p17",
+    "df": [
+      0.002348
+    ]
+  },
+  {
+    "id": 33,
+    "words": 1,
+    "freq": "rare",
+    "text": "idioms",
+    "project": "p25",
+    "df": [
+      0.002912
+    ]
+  },
+  {
+    "id": 34,
+    "words": 1,
+    "freq": "rare",
+    "text": "unambiguously",
+    "project": "p26",
+    "df": [
+      0.000608
+    ]
+  },
+  {
+    "id": 35,
+    "words": 1,
+    "freq": "rare",
+    "text": "sigabrt",
+    "project": "p22",
+    "df": [
+      0.000642
+    ]
+  },
+  {
+    "id": 36,
+    "words": 1,
+    "freq": "rare",
+    "text": "idiom",
+    "project": "p45",
+    "df": [
+      0.002912
+    ]
+  },
+  {
+    "id": 37,
+    "words": 1,
+    "freq": "rare",
+    "text": "asymmetric",
+    "project": "p42",
+    "df": [
+      0.00035
+    ]
+  },
+  {
+    "id": 38,
+    "words": 1,
+    "freq": "rare",
+    "text": "interruption",
+    "project": "p4",
+    "df": [
+      0.00216
+    ]
+  },
+  {
+    "id": 39,
+    "words": 1,
+    "freq": "rare",
+    "text": "gnome",
+    "project": "p45",
+    "df": [
+      0.000756
+    ]
+  },
+  {
+    "id": 40,
+    "words": 1,
+    "freq": "rare",
+    "text": "preselecting",
+    "project": "p22",
+    "df": [
+      0.000228
+    ]
+  },
+  {
+    "id": 41,
+    "words": 1,
+    "freq": "rare",
+    "text": "marketplace",
+    "project": "p42",
+    "df": [
+      0.002604
+    ]
+  },
+  {
+    "id": 42,
+    "words": 1,
+    "freq": "rare",
+    "text": "april",
+    "project": "p45",
+    "df": [
+      0.000896
+    ]
+  },
+  {
+    "id": 43,
+    "words": 1,
+    "freq": "rare",
+    "text": "apr",
+    "project": "p2",
+    "df": [
+      0.002186
+    ]
+  },
+  {
+    "id": 44,
+    "words": 1,
+    "freq": "rare",
+    "text": "ross",
+    "project": "p0",
+    "df": [
+      0.00026
+    ]
+  },
+  {
+    "id": 45,
+    "words": 1,
+    "freq": "rare",
+    "text": "href",
+    "project": "p36",
+    "df": [
+      0.002492
+    ]
+  },
+  {
+    "id": 46,
+    "words": 1,
+    "freq": "rare",
+    "text": "delegate",
+    "project": "p46",
+    "df": [
+      0.003984
+    ]
+  },
+  {
+    "id": 47,
+    "words": 1,
+    "freq": "rare",
+    "text": "unmergeable",
+    "project": "p5",
+    "df": [
+      0.00387
+    ]
+  },
+  {
+    "id": 48,
+    "words": 1,
+    "freq": "rare",
+    "text": "orthogonal",
+    "project": "p9",
+    "df": [
+      0.001142
+    ]
+  },
+  {
+    "id": 49,
+    "words": 1,
+    "freq": "rare",
+    "text": "tokenstream",
+    "project": "p5",
+    "df": [
+      0.002294
+    ]
+  },
+  {
+    "id": 50,
+    "words": 1,
+    "freq": "rare",
+    "text": "vfs",
+    "project": "p46",
+    "df": [
+      0.003954
+    ]
+  },
+  {
+    "id": 51,
+    "words": 1,
+    "freq": "rare",
+    "text": "unavoidable",
+    "project": "p42",
+    "df": [
+      0.00032
+    ]
+  },
+  {
+    "id": 52,
+    "words": 1,
+    "freq": "rare",
+    "text": "shortens",
+    "project": "p16",
+    "df": [
+      0.00123
+    ]
+  },
+  {
+    "id": 53,
+    "words": 1,
+    "freq": "rare",
+    "text": "intra",
+    "project": "p0",
+    "df": [
+      0.001636
+    ]
+  },
+  {
+    "id": 54,
+    "words": 1,
+    "freq": "rare",
+    "text": "straightforward",
+    "project": "p13",
+    "df": [
+      0.00334
+    ]
+  },
+  {
+    "id": 55,
+    "words": 1,
+    "freq": "rare",
+    "text": "descriptors",
+    "project": "p40",
+    "df": [
+      0.003032
+    ]
+  },
+  {
+    "id": 56,
+    "words": 1,
+    "freq": "rare",
+    "text": "promises",
+    "project": "p25",
+    "df": [
+      0.002904
+    ]
+  },
+  {
+    "id": 57,
+    "words": 1,
+    "freq": "rare",
+    "text": "frontend",
+    "project": "p26",
+    "df": [
+      0.001942
+    ]
+  },
+  {
+    "id": 58,
+    "words": 1,
+    "freq": "rare",
+    "text": "red",
+    "project": "p11",
+    "df": [
+      0.003654
+    ]
+  },
+  {
+    "id": 59,
+    "words": 1,
+    "freq": "rare",
+    "text": "atomicusize",
+    "project": "p17",
+    "df": [
+      0.001028
+    ]
+  },
+  {
+    "id": 60,
+    "words": 1,
+    "freq": "rare",
+    "text": "mdman",
+    "project": "p26",
+    "df": [
+      0.000474
+    ]
+  },
+  {
+    "id": 61,
+    "words": 1,
+    "freq": "rare",
+    "text": "bridge",
+    "project": "p40",
+    "df": [
+      0.002692
+    ]
+  },
+  {
+    "id": 62,
+    "words": 1,
+    "freq": "rare",
+    "text": "reality",
+    "project": "p13",
+    "df": [
+      0.001266
+    ]
+  },
+  {
+    "id": 63,
+    "words": 1,
+    "freq": "rare",
+    "text": "loom",
+    "project": "p37",
+    "df": [
+      0.004698
+    ]
+  },
+  {
+    "id": 64,
+    "words": 1,
+    "freq": "rare",
+    "text": "paragraph",
+    "project": "p38",
+    "df": [
+      0.001656
+    ]
+  },
+  {
+    "id": 65,
+    "words": 1,
+    "freq": "rare",
+    "text": "pathbuf",
+    "project": "p35",
+    "df": [
+      0.001624
+    ]
+  },
+  {
+    "id": 66,
+    "words": 1,
+    "freq": "rare",
+    "text": "happily",
+    "project": "p45",
+    "df": [
+      0.00113
+    ]
+  },
+  {
+    "id": 67,
+    "words": 1,
+    "freq": "mixed",
+    "text": "linux",
+    "project": "p26",
+    "df": [
+      0.082732
+    ]
+  },
+  {
+    "id": 68,
+    "words": 1,
+    "freq": "mixed",
+    "text": "setup",
+    "project": "p8",
+    "df": [
+      0.019548
+    ]
+  },
+  {
+    "id": 69,
+    "words": 1,
+    "freq": "mixed",
+    "text": "motivation",
+    "project": "p23",
+    "df": [
+      0.094502
+    ]
+  },
+  {
+    "id": 70,
+    "words": 1,
+    "freq": "mixed",
+    "text": "core",
+    "project": "p16",
+    "df": [
+      0.059258
+    ]
+  },
+  {
+    "id": 71,
+    "words": 1,
+    "freq": "mixed",
+    "text": "acceptable",
+    "project": "p26",
+    "df": [
+      0.026372
+    ]
+  },
+  {
+    "id": 72,
+    "words": 1,
+    "freq": "mixed",
+    "text": "thread",
+    "project": "p16",
+    "df": [
+      0.075058
+    ]
+  },
+  {
+    "id": 73,
+    "words": 1,
+    "freq": "mixed",
+    "text": "review",
+    "project": "p26",
+    "df": [
+      0.091532
+    ]
+  },
+  {
+    "id": 74,
+    "words": 1,
+    "freq": "mixed",
+    "text": "auth",
+    "project": "p19",
+    "df": [
+      0.014764
+    ]
+  },
+  {
+    "id": 75,
+    "words": 1,
+    "freq": "mixed",
+    "text": "rebuilding",
+    "project": "p4",
+    "df": [
+      0.012136
+    ]
+  },
+  {
+    "id": 76,
+    "words": 1,
+    "freq": "mixed",
+    "text": "prs",
+    "project": "p3",
+    "df": [
+      0.010314
+    ]
+  },
+  {
+    "id": 77,
+    "words": 1,
+    "freq": "mixed",
+    "text": "query",
+    "project": "p20",
+    "df": [
+      0.05343
+    ]
+  },
+  {
+    "id": 78,
+    "words": 1,
+    "freq": "mixed",
+    "text": "full",
+    "project": "p19",
+    "df": [
+      0.042778
+    ]
+  },
+  {
+    "id": 79,
+    "words": 1,
+    "freq": "mixed",
+    "text": "match",
+    "project": "p4",
+    "df": [
+      0.061666
+    ]
+  },
+  {
+    "id": 80,
+    "words": 1,
+    "freq": "mixed",
+    "text": "cannot",
+    "project": "p12",
+    "df": [
+      0.04616
+    ]
+  },
+  {
+    "id": 81,
+    "words": 1,
+    "freq": "mixed",
+    "text": "considered",
+    "project": "p25",
+    "df": [
+      0.043858
+    ]
+  },
+  {
+    "id": 82,
+    "words": 1,
+    "freq": "mixed",
+    "text": "means",
+    "project": "p33",
+    "df": [
+      0.05496
+    ]
+  },
+  {
+    "id": 83,
+    "words": 1,
+    "freq": "mixed",
+    "text": "context",
+    "project": "p44",
+    "df": [
+      0.041342
+    ]
+  },
+  {
+    "id": 84,
+    "words": 1,
+    "freq": "mixed",
+    "text": "upstream",
+    "project": "p11",
+    "df": [
+      0.012814
+    ]
+  },
+  {
+    "id": 85,
+    "words": 1,
+    "freq": "mixed",
+    "text": "later",
+    "project": "p5",
+    "df": [
+      0.025596
+    ]
+  },
+  {
+    "id": 86,
+    "words": 1,
+    "freq": "mixed",
+    "text": "clarify",
+    "project": "p12",
+    "df": [
+      0.011556
+    ]
+  },
+  {
+    "id": 87,
+    "words": 1,
+    "freq": "mixed",
+    "text": "input",
+    "project": "p24",
+    "df": [
+      0.02051
+    ]
+  },
+  {
+    "id": 88,
+    "words": 1,
+    "freq": "mixed",
+    "text": "feat",
+    "project": "p9",
+    "df": [
+      0.0232
+    ]
+  },
+  {
+    "id": 89,
+    "words": 1,
+    "freq": "mixed",
+    "text": "cover",
+    "project": "p29",
+    "df": [
+      0.01843
+    ]
+  },
+  {
+    "id": 90,
+    "words": 1,
+    "freq": "mixed",
+    "text": "githubusercontent",
+    "project": "p21",
+    "df": [
+      0.044436
+    ]
+  },
+  {
+    "id": 91,
+    "words": 1,
+    "freq": "mixed",
+    "text": "without",
+    "project": "p45",
+    "df": [
+      0.090502
+    ]
+  },
+  {
+    "id": 92,
+    "words": 1,
+    "freq": "mixed",
+    "text": "init",
+    "project": "p32",
+    "df": [
+      0.013328
+    ]
+  },
+  {
+    "id": 93,
+    "words": 1,
+    "freq": "mixed",
+    "text": "ubuntu",
+    "project": "p3",
+    "df": [
+      0.070244
+    ]
+  },
+  {
+    "id": 94,
+    "words": 1,
+    "freq": "mixed",
+    "text": "leading",
+    "project": "p5",
+    "df": [
+      0.020412
+    ]
+  },
+  {
+    "id": 95,
+    "words": 1,
+    "freq": "mixed",
+    "text": "nightly",
+    "project": "p6",
+    "df": [
+      0.087716
+    ]
+  },
+  {
+    "id": 96,
+    "words": 1,
+    "freq": "mixed",
+    "text": "directory",
+    "project": "p27",
+    "df": [
+      0.04793
+    ]
+  },
+  {
+    "id": 97,
+    "words": 1,
+    "freq": "mixed",
+    "text": "rules",
+    "project": "p32",
+    "df": [
+      0.019226
+    ]
+  },
+  {
+    "id": 98,
+    "words": 1,
+    "freq": "mixed",
+    "text": "macos",
+    "project": "p24",
+    "df": [
+      0.072242
+    ]
+  },
+  {
+    "id": 99,
+    "words": 1,
+    "freq": "mixed",
+    "text": "didn",
+    "project": "p35",
+    "df": [
+      0.043292
+    ]
+  },
+  {
+    "id": 100,
+    "words": 1,
+    "freq": "mixed",
+    "text": "bump",
+    "project": "p42",
+    "df": [
+      0.023372
+    ]
+  },
+  {
+    "id": 101,
+    "words": 1,
+    "freq": "mixed",
+    "text": "etc",
+    "project": "p10",
+    "df": [
+      0.031378
+    ]
+  },
+  {
+    "id": 102,
+    "words": 1,
+    "freq": "mixed",
+    "text": "strategy",
+    "project": "p3",
+    "df": [
+      0.058762
+    ]
+  },
+  {
+    "id": 103,
+    "words": 1,
+    "freq": "mixed",
+    "text": "information",
+    "project": "p25",
+    "df": [
+      0.06566
+    ]
+  },
+  {
+    "id": 104,
+    "words": 1,
+    "freq": "mixed",
+    "text": "skips",
+    "project": "p41",
+    "df": [
+      0.016944
+    ]
+  },
+  {
+    "id": 105,
+    "words": 1,
+    "freq": "mixed",
+    "text": "struct",
+    "project": "p29",
+    "df": [
+      0.070922
+    ]
+  },
+  {
+    "id": 106,
+    "words": 1,
+    "freq": "mixed",
+    "text": "detected",
+    "project": "p10",
+    "df": [
+      0.022136
+    ]
+  },
+  {
+    "id": 107,
+    "words": 1,
+    "freq": "mixed",
+    "text": "generics",
+    "project": "p4",
+    "df": [
+      0.022228
+    ]
+  },
+  {
+    "id": 108,
+    "words": 1,
+    "freq": "mixed",
+    "text": "usual",
+    "project": "p18",
+    "df": [
+      0.016376
+    ]
+  },
+  {
+    "id": 109,
+    "words": 1,
+    "freq": "mixed",
+    "text": "write",
+    "project": "p47",
+    "df": [
+      0.06575
+    ]
+  },
+  {
+    "id": 110,
+    "words": 1,
+    "freq": "mixed",
+    "text": "cfg",
+    "project": "p16",
+    "df": [
+      0.035806
+    ]
+  },
+  {
+    "id": 111,
+    "words": 1,
+    "freq": "mixed",
+    "text": "array",
+    "project": "p6",
+    "df": [
+      0.020496
+    ]
+  },
+  {
+    "id": 112,
+    "words": 1,
+    "freq": "mixed",
+    "text": "great",
+    "project": "p31",
+    "df": [
+      0.030508
+    ]
+  },
+  {
+    "id": 113,
+    "words": 1,
+    "freq": "mixed",
+    "text": "rustup",
+    "project": "p19",
+    "df": [
+      0.030194
+    ]
+  },
+  {
+    "id": 114,
+    "words": 1,
+    "freq": "mixed",
+    "text": "since",
+    "project": "p17",
+    "df": [
+      0.099854
+    ]
+  },
+  {
+    "id": 115,
+    "words": 1,
+    "freq": "mixed",
+    "text": "described",
+    "project": "p22",
+    "df": [
+      0.071048
+    ]
+  },
+  {
+    "id": 116,
+    "words": 1,
+    "freq": "mixed",
+    "text": "mod",
+    "project": "p28",
+    "df": [
+      0.033626
+    ]
+  },
+  {
+    "id": 117,
+    "words": 1,
+    "freq": "mixed",
+    "text": "important",
+    "project": "p32",
+    "df": [
+      0.049132
+    ]
+  },
+  {
+    "id": 118,
+    "words": 1,
+    "freq": "mixed",
+    "text": "future",
+    "project": "p18",
+    "df": [
+      0.061088
+    ]
+  },
+  {
+    "id": 119,
+    "words": 1,
+    "freq": "mixed",
+    "text": "standalone",
+    "project": "p27",
+    "df": [
+      0.03124
+    ]
+  },
+  {
+    "id": 120,
+    "words": 1,
+    "freq": "mixed",
+    "text": "accepts",
+    "project": "p14",
+    "df": [
+      0.026372
+    ]
+  },
+  {
+    "id": 121,
+    "words": 1,
+    "freq": "mixed",
+    "text": "hint",
+    "project": "p15",
+    "df": [
+      0.01982
+    ]
+  },
+  {
+    "id": 122,
+    "words": 1,
+    "freq": "mixed",
+    "text": "utm",
+    "project": "p23",
+    "df": [
+      0.042694
+    ]
+  },
+  {
+    "id": 123,
+    "words": 1,
+    "freq": "mixed",
+    "text": "panic",
+    "project": "p45",
+    "df": [
+      0.048852
+    ]
+  },
+  {
+    "id": 124,
+    "words": 1,
+    "freq": "mixed",
+    "text": "minor",
+    "project": "p21",
+    "df": [
+      0.031726
+    ]
+  },
+  {
+    "id": 125,
+    "words": 1,
+    "freq": "mixed",
+    "text": "maintainable",
+    "project": "p41",
+    "df": [
+      0.01686
+    ]
+  },
+  {
+    "id": 126,
+    "words": 1,
+    "freq": "mixed",
+    "text": "unwrap",
+    "project": "p28",
+    "df": [
+      0.028714
+    ]
+  },
+  {
+    "id": 127,
+    "words": 1,
+    "freq": "mixed",
+    "text": "hello",
+    "project": "p22",
+    "df": [
+      0.022746
+    ]
+  },
+  {
+    "id": 128,
+    "words": 1,
+    "freq": "mixed",
+    "text": "item",
+    "project": "p20",
+    "df": [
+      0.049664
+    ]
+  },
+  {
+    "id": 129,
+    "words": 1,
+    "freq": "mixed",
+    "text": "therefore",
+    "project": "p34",
+    "df": [
+      0.011246
+    ]
+  },
+  {
+    "id": 130,
+    "words": 1,
+    "freq": "mixed",
+    "text": "old",
+    "project": "p23",
+    "df": [
+      0.026894
+    ]
+  },
+  {
+    "id": 131,
+    "words": 1,
+    "freq": "mixed",
+    "text": "line",
+    "project": "p12",
+    "df": [
+      0.078692
+    ]
+  },
+  {
+    "id": 132,
+    "words": 1,
+    "freq": "mixed",
+    "text": "well",
+    "project": "p16",
+    "df": [
+      0.075516
+    ]
+  },
+  {
+    "id": 133,
+    "words": 1,
+    "freq": "mixed",
+    "text": "variants",
+    "project": "p32",
+    "df": [
+      0.019028
+    ]
+  },
+  {
+    "id": 134,
+    "words": 1,
+    "freq": "common",
+    "text": "builds",
+    "project": "p9",
+    "df": [
+      0.280062
+    ]
+  },
+  {
+    "id": 135,
+    "words": 1,
+    "freq": "common",
+    "text": "fix",
+    "project": "p5",
+    "df": [
+      0.30303
+    ]
+  },
+  {
+    "id": 136,
+    "words": 1,
+    "freq": "common",
+    "text": "this",
+    "project": "p31",
+    "df": [
+      0.639232
+    ]
+  },
+  {
+    "id": 137,
+    "words": 1,
+    "freq": "common",
+    "text": "when",
+    "project": "p38",
+    "df": [
+      0.297982
+    ]
+  },
+  {
+    "id": 138,
+    "words": 1,
+    "freq": "common",
+    "text": "you",
+    "project": "p41",
+    "df": [
+      0.29388
+    ]
+  },
+  {
+    "id": 139,
+    "words": 1,
+    "freq": "common",
+    "text": "the",
+    "project": "p17",
+    "df": [
+      0.742196
+    ]
+  },
+  {
+    "id": 140,
+    "words": 1,
+    "freq": "common",
+    "text": "https",
+    "project": "p27",
+    "df": [
+      0.545992
+    ]
+  },
+  {
+    "id": 141,
+    "words": 1,
+    "freq": "common",
+    "text": "rust",
+    "project": "p4",
+    "df": [
+      0.551752
+    ]
+  },
+  {
+    "id": 142,
+    "words": 1,
+    "freq": "common",
+    "text": "com",
+    "project": "p42",
+    "df": [
+      0.492954
+    ]
+  },
+  {
+    "id": 143,
+    "words": 1,
+    "freq": "common",
+    "text": "for",
+    "project": "p18",
+    "df": [
+      0.585914
+    ]
+  },
+  {
+    "id": 144,
+    "words": 1,
+    "freq": "common",
+    "text": "run",
+    "project": "p15",
+    "df": [
+      0.250816
+    ]
+  },
+  {
+    "id": 145,
+    "words": 1,
+    "freq": "common",
+    "text": "test",
+    "project": "p3",
+    "df": [
+      0.30449
+    ]
+  },
+  {
+    "id": 146,
+    "words": 1,
+    "freq": "common",
+    "text": "and",
+    "project": "p1",
+    "df": [
+      0.558238
+    ]
+  },
+  {
+    "id": 147,
+    "words": 1,
+    "freq": "common",
+    "text": "from",
+    "project": "p46",
+    "df": [
+      0.300568
+    ]
+  },
+  {
+    "id": 148,
+    "words": 1,
+    "freq": "common",
+    "text": "should",
+    "project": "p26",
+    "df": [
+      0.252684
+    ]
+  },
+  {
+    "id": 149,
+    "words": 1,
+    "freq": "common",
+    "text": "github",
+    "project": "p11",
+    "df": [
+      0.477224
+    ]
+  },
+  {
+    "id": 150,
+    "words": 1,
+    "freq": "common",
+    "text": "analyzer",
+    "project": "p16",
+    "df": [
+      0.27511
+    ]
+  },
+  {
+    "id": 151,
+    "words": 1,
+    "freq": "common",
+    "text": "tests",
+    "project": "p32",
+    "df": [
+      0.30449
+    ]
+  },
+  {
+    "id": 152,
+    "words": 1,
+    "freq": "common",
+    "text": "are",
+    "project": "p19",
+    "df": [
+      0.288096
+    ]
+  },
+  {
+    "id": 153,
+    "words": 1,
+    "freq": "common",
+    "text": "but",
+    "project": "p8",
+    "df": [
+      0.333492
+    ]
+  },
+  {
+    "id": 154,
+    "words": 1,
+    "freq": "common",
+    "text": "with",
+    "project": "p45",
+    "df": [
+      0.441704
+    ]
+  },
+  {
+    "id": 155,
+    "words": 1,
+    "freq": "common",
+    "text": "cargo",
+    "project": "p9",
+    "df": [
+      0.348356
+    ]
+  },
+  {
+    "id": 156,
+    "words": 1,
+    "freq": "common",
+    "text": "tested",
+    "project": "p15",
+    "df": [
+      0.30449
+    ]
+  },
+  {
+    "id": 157,
+    "words": 1,
+    "freq": "common",
+    "text": "not",
+    "project": "p45",
+    "df": [
+      0.399324
+    ]
+  },
+  {
+    "id": 158,
+    "words": 1,
+    "freq": "common",
+    "text": "version",
+    "project": "p23",
+    "df": [
+      0.264268
+    ]
+  },
+  {
+    "id": 159,
+    "words": 1,
+    "freq": "common",
+    "text": "fixed",
+    "project": "p8",
+    "df": [
+      0.30303
+    ]
+  },
+  {
+    "id": 160,
+    "words": 1,
+    "freq": "common",
+    "text": "that",
+    "project": "p12",
+    "df": [
+      0.450968
+    ]
+  },
+  {
+    "id": 161,
+    "words": 1,
+    "freq": "common",
+    "text": "work",
+    "project": "p11",
+    "df": [
+      0.259496
+    ]
+  },
+  {
+    "id": 162,
+    "words": 1,
+    "freq": "common",
+    "text": "build",
+    "project": "p36",
+    "df": [
+      0.280062
+    ]
+  },
+  {
+    "id": 163,
+    "words": 1,
+    "freq": "common",
+    "text": "issues",
+    "project": "p5",
+    "df": [
+      0.33641
+    ]
+  },
+  {
+    "id": 164,
+    "words": 1,
+    "freq": "common",
+    "text": "fixes",
+    "project": "p42",
+    "df": [
+      0.30303
+    ]
+  },
+  {
+    "id": 165,
+    "words": 1,
+    "freq": "common",
+    "text": "use",
+    "project": "p5",
+    "df": [
+      0.413904
+    ]
+  },
+  {
+    "id": 166,
+    "words": 1,
+    "freq": "common",
+    "text": "have",
+    "project": "p4",
+    "df": [
+      0.332812
+    ]
+  },
+  {
+    "id": 167,
+    "words": 1,
+    "freq": "common",
+    "text": "runs",
+    "project": "p6",
+    "df": [
+      0.250816
+    ]
+  },
+  {
+    "id": 168,
+    "words": 1,
+    "freq": "common",
+    "text": "code",
+    "project": "p38",
+    "df": [
+      0.252626
+    ]
+  },
+  {
+    "id": 169,
+    "words": 1,
+    "freq": "common",
+    "text": "having",
+    "project": "p7",
+    "df": [
+      0.332812
+    ]
+  },
+  {
+    "id": 170,
+    "words": 1,
+    "freq": "common",
+    "text": "running",
+    "project": "p25",
+    "df": [
+      0.250816
+    ]
+  },
+  {
+    "id": 171,
+    "words": 1,
+    "freq": "common",
+    "text": "uses",
+    "project": "p7",
+    "df": [
+      0.413904
+    ]
+  },
+  {
+    "id": 172,
+    "words": 1,
+    "freq": "common",
+    "text": "issue",
+    "project": "p30",
+    "df": [
+      0.33641
+    ]
+  },
+  {
+    "id": 173,
+    "words": 1,
+    "freq": "common",
+    "text": "used",
+    "project": "p32",
+    "df": [
+      0.413904
+    ]
+  },
+  {
+    "id": 174,
+    "words": 1,
+    "freq": "common",
+    "text": "can",
+    "project": "p33",
+    "df": [
+      0.277164
+    ]
+  },
+  {
+    "id": 175,
+    "words": 1,
+    "freq": "common",
+    "text": "analyze",
+    "project": "p40",
+    "df": [
+      0.27511
+    ]
+  },
+  {
+    "id": 176,
+    "words": 1,
+    "freq": "common",
+    "text": "using",
+    "project": "p18",
+    "df": [
+      0.413904
+    ]
+  },
+  {
+    "id": 177,
+    "words": 1,
+    "freq": "common",
+    "text": "testing",
+    "project": "p32",
+    "df": [
+      0.30449
+    ]
+  },
+  {
+    "id": 178,
+    "words": 1,
+    "freq": "common",
+    "text": "working",
+    "project": "p42",
+    "df": [
+      0.259496
+    ]
+  },
+  {
+    "id": 179,
+    "words": 1,
+    "freq": "common",
+    "text": "works",
+    "project": "p36",
+    "df": [
+      0.259496
+    ]
+  },
+  {
+    "id": 180,
+    "words": 1,
+    "freq": "common",
+    "text": "useful",
+    "project": "p38",
+    "df": [
+      0.413904
+    ]
+  },
+  {
+    "id": 181,
+    "words": 1,
+    "freq": "common",
+    "text": "versions",
+    "project": "p45",
+    "df": [
+      0.264268
+    ]
+  },
+  {
+    "id": 182,
+    "words": 1,
+    "freq": "common",
+    "text": "the",
+    "project": "p43",
+    "df": [
+      0.742196
+    ]
+  },
+  {
+    "id": 183,
+    "words": 1,
+    "freq": "common",
+    "text": "building",
+    "project": "p33",
+    "df": [
+      0.280062
+    ]
+  },
+  {
+    "id": 184,
+    "words": 1,
+    "freq": "common",
+    "text": "worked",
+    "project": "p21",
+    "df": [
+      0.259496
+    ]
+  },
+  {
+    "id": 185,
+    "words": 1,
+    "freq": "common",
+    "text": "fixing",
+    "project": "p18",
+    "df": [
+      0.30303
+    ]
+  },
+  {
+    "id": 186,
+    "words": 1,
+    "freq": "common",
+    "text": "from",
+    "project": "p26",
+    "df": [
+      0.300568
+    ]
+  },
+  {
+    "id": 187,
+    "words": 1,
+    "freq": "common",
+    "text": "issued",
+    "project": "p28",
+    "df": [
+      0.33641
+    ]
+  },
+  {
+    "id": 188,
+    "words": 1,
+    "freq": "common",
+    "text": "the",
+    "project": "p18",
+    "df": [
+      0.742196
+    ]
+  },
+  {
+    "id": 189,
+    "words": 1,
+    "freq": "common",
+    "text": "coded",
+    "project": "p1",
+    "df": [
+      0.252626
+    ]
+  },
+  {
+    "id": 190,
+    "words": 1,
+    "freq": "common",
+    "text": "versioned",
+    "project": "p17",
+    "df": [
+      0.264268
+    ]
+  },
+  {
+    "id": 191,
+    "words": 1,
+    "freq": "common",
+    "text": "cargos",
+    "project": "p5",
+    "df": [
+      0.348356
+    ]
+  },
+  {
+    "id": 192,
+    "words": 1,
+    "freq": "common",
+    "text": "analyzed",
+    "project": "p39",
+    "df": [
+      0.27511
+    ]
+  },
+  {
+    "id": 193,
+    "words": 1,
+    "freq": "common",
+    "text": "codes",
+    "project": "p34",
+    "df": [
+      0.252626
+    ]
+  },
+  {
+    "id": 194,
+    "words": 1,
+    "freq": "common",
+    "text": "the",
+    "project": "p0",
+    "df": [
+      0.742196
+    ]
+  },
+  {
+    "id": 195,
+    "words": 1,
+    "freq": "common",
+    "text": "and",
+    "project": "p5",
+    "df": [
+      0.558238
+    ]
+  },
+  {
+    "id": 196,
+    "words": 1,
+    "freq": "common",
+    "text": "coding",
+    "project": "p22",
+    "df": [
+      0.252626
+    ]
+  },
+  {
+    "id": 197,
+    "words": 1,
+    "freq": "common",
+    "text": "the",
+    "project": "p21",
+    "df": [
+      0.742196
+    ]
+  },
+  {
+    "id": 198,
+    "words": 1,
+    "freq": "common",
+    "text": "com",
+    "project": "p24",
+    "df": [
+      0.492954
+    ]
+  },
+  {
+    "id": 199,
+    "words": 1,
+    "freq": "common",
+    "text": "and",
+    "project": "p10",
+    "df": [
+      0.558238
+    ]
+  },
+  {
+    "id": 200,
+    "words": 1,
+    "freq": "common",
+    "text": "this",
+    "project": "p33",
+    "df": [
+      0.639232
+    ]
+  },
+  {
+    "id": 201,
+    "words": 2,
+    "freq": "rare",
+    "text": "purge filetextquery",
+    "project": "p33",
+    "df": [
+      0.000832,
+      0.000472
+    ]
+  },
+  {
+    "id": 202,
+    "words": 2,
+    "freq": "rare",
+    "text": "dummy ala",
+    "project": "p47",
+    "df": [
+      0.003826,
+      0.000738
+    ]
+  },
+  {
+    "id": 203,
+    "words": 2,
+    "freq": "rare",
+    "text": "semi homepage",
+    "project": "p47",
+    "df": [
+      0.002022,
+      0.001684
+    ]
+  },
+  {
+    "id": 204,
+    "words": 2,
+    "freq": "rare",
+    "text": "elsewhere rev",
+    "project": "p39",
+    "df": [
+      0.004426,
+      0.004298
+    ]
+  },
+  {
+    "id": 205,
+    "words": 2,
+    "freq": "rare",
+    "text": "inspecting studio",
+    "project": "p47",
+    "df": [
+      0.004896,
+      0.003882
+    ]
+  },
+  {
+    "id": 206,
+    "words": 2,
+    "freq": "rare",
+    "text": "librustc typeck",
+    "project": "p32",
+    "df": [
+      0.00156,
+      0.001012
+    ]
+  },
+  {
+    "id": 207,
+    "words": 2,
+    "freq": "rare",
+    "text": "lspconfig overridden",
+    "project": "p9",
+    "df": [
+      0.000896,
+      0.002342
+    ]
+  },
+  {
+    "id": 208,
+    "words": 2,
+    "freq": "rare",
+    "text": "opposed ambiguous",
+    "project": "p25",
+    "df": [
+      0.003668,
+      0.004462
+    ]
+  },
+  {
+    "id": 209,
+    "words": 2,
+    "freq": "rare",
+    "text": "kpp afaik",
+    "project": "p44",
+    "df": [
+      0.000658,
+      0.004016
+    ]
+  },
+  {
+    "id": 210,
+    "words": 2,
+    "freq": "rare",
+    "text": "unicode servo",
+    "project": "p12",
+    "df": [
+      0.00471,
+      0.004906
+    ]
+  },
+  {
+    "id": 211,
+    "words": 2,
+    "freq": "rare",
+    "text": "fly snake",
+    "project": "p16",
+    "df": [
+      0.001816,
+      0.001876
+    ]
+  },
+  {
+    "id": 212,
+    "words": 2,
+    "freq": "rare",
+    "text": "disclosure guidance",
+    "project": "p22",
+    "df": [
+      0.003148,
+      0.003432
+    ]
+  },
+  {
+    "id": 213,
+    "words": 2,
+    "freq": "rare",
+    "text": "payload readonly",
+    "project": "p23",
+    "df": [
+      0.002322,
+      0.001226
+    ]
+  },
+  {
+    "id": 214,
+    "words": 2,
+    "freq": "rare",
+    "text": "nonblocking jwt",
+    "project": "p13",
+    "df": [
+      0.001378,
+      0.001828
+    ]
+  },
+  {
+    "id": 215,
+    "words": 2,
+    "freq": "rare",
+    "text": "groundwork cdylibs",
+    "project": "p26",
+    "df": [
+      0.000354,
+      0.003062
+    ]
+  },
+  {
+    "id": 216,
+    "words": 2,
+    "freq": "rare",
+    "text": "baseline asyncreadext",
+    "project": "p3",
+    "df": [
+      0.001784,
+      0.002014
+    ]
+  },
+  {
+    "id": 217,
+    "words": 2,
+    "freq": "rare",
+    "text": "incoming intercepted",
+    "project": "p19",
+    "df": [
+      0.002552,
+      0.000922
+    ]
+  },
+  {
+    "id": 218,
+    "words": 2,
+    "freq": "rare",
+    "text": "arlosi ehuss",
+    "project": "p0",
+    "df": [
+      0.000236,
+      0.002966
+    ]
+  },
+  {
+    "id": 219,
+    "words": 2,
+    "freq": "rare",
+    "text": "concat stringify",
+    "project": "p45",
+    "df": [
+      0.003138,
+      0.00121
+    ]
+  },
+  {
+    "id": 220,
+    "words": 2,
+    "freq": "rare",
+    "text": "flaky rework",
+    "project": "p29",
+    "df": [
+      0.003314,
+      0.001734
+    ]
+  },
+  {
+    "id": 221,
+    "words": 2,
+    "freq": "rare",
+    "text": "lucio franco",
+    "project": "p2",
+    "df": [
+      0.000384,
+      0.00027
+    ]
+  },
+  {
+    "id": 222,
+    "words": 2,
+    "freq": "rare",
+    "text": "uefi tied",
+    "project": "p2",
+    "df": [
+      0.00029,
+      0.002854
+    ]
+  },
+  {
+    "id": 223,
+    "words": 2,
+    "freq": "rare",
+    "text": "hole claim",
+    "project": "p19",
+    "df": [
+      0.001176,
+      0.004484
+    ]
+  },
+  {
+    "id": 224,
+    "words": 2,
+    "freq": "rare",
+    "text": "histogram idk",
+    "project": "p3",
+    "df": [
+      0.000604,
+      0.001112
+    ]
+  },
+  {
+    "id": 225,
+    "words": 2,
+    "freq": "rare",
+    "text": "delegate syntaxeditor",
+    "project": "p18",
+    "df": [
+      0.003984,
+      0.001778
+    ]
+  },
+  {
+    "id": 226,
+    "words": 2,
+    "freq": "rare",
+    "text": "variety unpack",
+    "project": "p26",
+    "df": [
+      0.001298,
+      0.00243
+    ]
+  },
+  {
+    "id": 227,
+    "words": 2,
+    "freq": "rare",
+    "text": "pats overkill",
+    "project": "p10",
+    "df": [
+      0.0045,
+      0.000872
+    ]
+  },
+  {
+    "id": 228,
+    "words": 2,
+    "freq": "rare",
+    "text": "predicates soft",
+    "project": "p5",
+    "df": [
+      0.003492,
+      0.001066
+    ]
+  },
+  {
+    "id": 229,
+    "words": 2,
+    "freq": "rare",
+    "text": "doubt restore",
+    "project": "p48",
+    "df": [
+      0.002822,
+      0.004072
+    ]
+  },
+  {
+    "id": 230,
+    "words": 2,
+    "freq": "rare",
+    "text": "zfeatures elegant",
+    "project": "p26",
+    "df": [
+      0.000472,
+      0.001132
+    ]
+  },
+  {
+    "id": 231,
+    "words": 2,
+    "freq": "rare",
+    "text": "tuneful fun",
+    "project": "p0",
+    "df": [
+      0.001534,
+      0.00384
+    ]
+  },
+  {
+    "id": 232,
+    "words": 2,
+    "freq": "rare",
+    "text": "community grpc",
+    "project": "p19",
+    "df": [
+      0.004162,
+      0.001106
+    ]
+  },
+  {
+    "id": 233,
+    "words": 2,
+    "freq": "rare",
+    "text": "android rarely",
+    "project": "p37",
+    "df": [
+      0.002498,
+      0.004814
+    ]
+  },
+  {
+    "id": 234,
+    "words": 2,
+    "freq": "rare",
+    "text": "href shorthand",
+    "project": "p42",
+    "df": [
+      0.002492,
+      0.00211
+    ]
+  },
+  {
+    "id": 235,
+    "words": 2,
+    "freq": "rare",
+    "text": "zulip gains",
+    "project": "p21",
+    "df": [
+      0.004444,
+      0.003164
+    ]
+  },
+  {
+    "id": 236,
+    "words": 2,
+    "freq": "rare",
+    "text": "wakelist safety",
+    "project": "p35",
+    "df": [
+      0.00022,
+      0.004578
+    ]
+  },
+  {
+    "id": 237,
+    "words": 2,
+    "freq": "rare",
+    "text": "compilefilter destructure",
+    "project": "p2",
+    "df": [
+      0.000358,
+      0.00188
+    ]
+  },
+  {
+    "id": 238,
+    "words": 2,
+    "freq": "rare",
+    "text": "interval act",
+    "project": "p15",
+    "df": [
+      0.003756,
+      0.00328
+    ]
+  },
+  {
+    "id": 239,
+    "words": 2,
+    "freq": "rare",
+    "text": "unhandled wheel",
+    "project": "p13",
+    "df": [
+      0.000624,
+      0.00202
+    ]
+  },
+  {
+    "id": 240,
+    "words": 2,
+    "freq": "rare",
+    "text": "sbeckeriv dirty",
+    "project": "p18",
+    "df": [
+      0.000214,
+      0.00499
+    ]
+  },
+  {
+    "id": 241,
+    "words": 2,
+    "freq": "rare",
+    "text": "tend messy",
+    "project": "p27",
+    "df": [
+      0.003796,
+      0.00168
+    ]
+  },
+  {
+    "id": 242,
+    "words": 2,
+    "freq": "rare",
+    "text": "vsix askbeforedownload",
+    "project": "p15",
+    "df": [
+      0.001422,
+      0.000778
+    ]
+  },
+  {
+    "id": 243,
+    "words": 2,
+    "freq": "rare",
+    "text": "harder misspellings",
+    "project": "p27",
+    "df": [
+      0.004862,
+      0.000622
+    ]
+  },
+  {
+    "id": 244,
+    "words": 2,
+    "freq": "rare",
+    "text": "joinmap leveraged",
+    "project": "p26",
+    "df": [
+      0.000702,
+      0.002092
+    ]
+  },
+  {
+    "id": 245,
+    "words": 2,
+    "freq": "rare",
+    "text": "curlopt worthy",
+    "project": "p39",
+    "df": [
+      0.000206,
+      0.000504
+    ]
+  },
+  {
+    "id": 246,
+    "words": 2,
+    "freq": "rare",
+    "text": "correlated cow",
+    "project": "p14",
+    "df": [
+      0.000832,
+      0.00093
+    ]
+  },
+  {
+    "id": 247,
+    "words": 2,
+    "freq": "rare",
+    "text": "hung worthwhile",
+    "project": "p9",
+    "df": [
+      0.000936,
+      0.001362
+    ]
+  },
+  {
+    "id": 248,
+    "words": 2,
+    "freq": "rare",
+    "text": "valgrind beforehand",
+    "project": "p4",
+    "df": [
+      0.000998,
+      0.000736
+    ]
+  },
+  {
+    "id": 249,
+    "words": 2,
+    "freq": "rare",
+    "text": "exceeds sem",
+    "project": "p18",
+    "df": [
+      0.003004,
+      0.000318
+    ]
+  },
+  {
+    "id": 250,
+    "words": 2,
+    "freq": "rare",
+    "text": "saturating fixup",
+    "project": "p46",
+    "df": [
+      0.00119,
+      0.001422
+    ]
+  },
+  {
+    "id": 251,
+    "words": 2,
+    "freq": "rare",
+    "text": "compose absent",
+    "project": "p10",
+    "df": [
+      0.002894,
+      0.00097
+    ]
+  },
+  {
+    "id": 252,
+    "words": 2,
+    "freq": "rare",
+    "text": "kbd sans",
+    "project": "p31",
+    "df": [
+      0.004514,
+      0.000368
+    ]
+  },
+  {
+    "id": 253,
+    "words": 2,
+    "freq": "rare",
+    "text": "collapsed gitignore",
+    "project": "p28",
+    "df": [
+      0.001734,
+      0.004088
+    ]
+  },
+  {
+    "id": 254,
+    "words": 2,
+    "freq": "rare",
+    "text": "yew intellij",
+    "project": "p34",
+    "df": [
+      0.000272,
+      0.004358
+    ]
+  },
+  {
+    "id": 255,
+    "words": 2,
+    "freq": "rare",
+    "text": "chromium pid",
+    "project": "p30",
+    "df": [
+      0.001886,
+      0.002908
+    ]
+  },
+  {
+    "id": 256,
+    "words": 2,
+    "freq": "rare",
+    "text": "cryptic metal",
+    "project": "p21",
+    "df": [
+      0.00073,
+      0.000662
+    ]
+  },
+  {
+    "id": 257,
+    "words": 2,
+    "freq": "rare",
+    "text": "foreach basis",
+    "project": "p34",
+    "df": [
+      0.000274,
+      0.002596
+    ]
+  },
+  {
+    "id": 258,
+    "words": 2,
+    "freq": "rare",
+    "text": "smolstr cumbersome",
+    "project": "p33",
+    "df": [
+      0.00061,
+      0.00141
+    ]
+  },
+  {
+    "id": 259,
+    "words": 2,
+    "freq": "rare",
+    "text": "fst fuzzy",
+    "project": "p8",
+    "df": [
+      0.000284,
+      0.001484
+    ]
+  },
+  {
+    "id": 260,
+    "words": 2,
+    "freq": "rare",
+    "text": "dec decimal",
+    "project": "p27",
+    "df": [
+      0.003888,
+      0.001988
+    ]
+  },
+  {
+    "id": 261,
+    "words": 2,
+    "freq": "rare",
+    "text": "intrusive waiters",
+    "project": "p41",
+    "df": [
+      0.001652,
+      0.00218
+    ]
+  },
+  {
+    "id": 262,
+    "words": 2,
+    "freq": "rare",
+    "text": "hindsight inhibit",
+    "project": "p0",
+    "df": [
+      0.000296,
+      0.00028
+    ]
+  },
+  {
+    "id": 263,
+    "words": 2,
+    "freq": "rare",
+    "text": "azure pipelines",
+    "project": "p25",
+    "df": [
+      0.002222,
+      0.00409
+    ]
+  },
+  {
+    "id": 264,
+    "words": 2,
+    "freq": "rare",
+    "text": "discovery elaboration",
+    "project": "p40",
+    "df": [
+      0.00252,
+      0.00353
+    ]
+  },
+  {
+    "id": 265,
+    "words": 2,
+    "freq": "rare",
+    "text": "shorter unneeded",
+    "project": "p26",
+    "df": [
+      0.00168,
+      0.001122
+    ]
+  },
+  {
+    "id": 266,
+    "words": 2,
+    "freq": "rare",
+    "text": "anyhow stab",
+    "project": "p48",
+    "df": [
+      0.004592,
+      0.001608
+    ]
+  },
+  {
+    "id": 267,
+    "words": 2,
+    "freq": "rare",
+    "text": "micha vries",
+    "project": "p28",
+    "df": [
+      0.001464,
+      0.000988
+    ]
+  },
+  {
+    "id": 268,
+    "words": 2,
+    "freq": "mixed",
+    "text": "act from",
+    "project": "p0",
+    "df": [
+      0.00328,
+      0.300568
+    ]
+  },
+  {
+    "id": 269,
+    "words": 2,
+    "freq": "mixed",
+    "text": "asm issue",
+    "project": "p41",
+    "df": [
+      0.001646,
+      0.33641
+    ]
+  },
+  {
+    "id": 270,
+    "words": 2,
+    "freq": "mixed",
+    "text": "sema runs",
+    "project": "p22",
+    "df": [
+      0.000682,
+      0.250816
+    ]
+  },
+  {
+    "id": 271,
+    "words": 2,
+    "freq": "mixed",
+    "text": "period fixed",
+    "project": "p8",
+    "df": [
+      0.00444,
+      0.30303
+    ]
+  },
+  {
+    "id": 272,
+    "words": 2,
+    "freq": "mixed",
+    "text": "idiom testing",
+    "project": "p3",
+    "df": [
+      0.002912,
+      0.30449
+    ]
+  },
+  {
+    "id": 273,
+    "words": 2,
+    "freq": "mixed",
+    "text": "firstname working",
+    "project": "p47",
+    "df": [
+      0.000398,
+      0.259496
+    ]
+  },
+  {
+    "id": 274,
+    "words": 2,
+    "freq": "mixed",
+    "text": "dotnet have",
+    "project": "p48",
+    "df": [
+      0.000314,
+      0.332812
+    ]
+  },
+  {
+    "id": 275,
+    "words": 2,
+    "freq": "mixed",
+    "text": "moreover https",
+    "project": "p38",
+    "df": [
+      0.000866,
+      0.545992
+    ]
+  },
+  {
+    "id": 276,
+    "words": 2,
+    "freq": "mixed",
+    "text": "vscodium analyzer",
+    "project": "p23",
+    "df": [
+      0.001858,
+      0.27511
+    ]
+  },
+  {
+    "id": 277,
+    "words": 2,
+    "freq": "mixed",
+    "text": "nov using",
+    "project": "p41",
+    "df": [
+      0.0024,
+      0.413904
+    ]
+  },
+  {
+    "id": 278,
+    "words": 2,
+    "freq": "mixed",
+    "text": "constraint not",
+    "project": "p13",
+    "df": [
+      0.004628,
+      0.399324
+    ]
+  },
+  {
+    "id": 279,
+    "words": 2,
+    "freq": "mixed",
+    "text": "predicates analyzer",
+    "project": "p32",
+    "df": [
+      0.003492,
+      0.27511
+    ]
+  },
+  {
+    "id": 280,
+    "words": 2,
+    "freq": "mixed",
+    "text": "red with",
+    "project": "p46",
+    "df": [
+      0.003654,
+      0.441704
+    ]
+  },
+  {
+    "id": 281,
+    "words": 2,
+    "freq": "mixed",
+    "text": "jumps should",
+    "project": "p7",
+    "df": [
+      0.004954,
+      0.252684
+    ]
+  },
+  {
+    "id": 282,
+    "words": 2,
+    "freq": "mixed",
+    "text": "cargoworkspace working",
+    "project": "p48",
+    "df": [
+      0.000326,
+      0.259496
+    ]
+  },
+  {
+    "id": 283,
+    "words": 2,
+    "freq": "mixed",
+    "text": "wakeup issue",
+    "project": "p16",
+    "df": [
+      0.002486,
+      0.33641
+    ]
+  },
+  {
+    "id": 284,
+    "words": 2,
+    "freq": "mixed",
+    "text": "mtime use",
+    "project": "p28",
+    "df": [
+      0.002066,
+      0.413904
+    ]
+  },
+  {
+    "id": 285,
+    "words": 2,
+    "freq": "mixed",
+    "text": "seq cargo",
+    "project": "p41",
+    "df": [
+      0.00084,
+      0.348356
+    ]
+  },
+  {
+    "id": 286,
+    "words": 2,
+    "freq": "mixed",
+    "text": "rst github",
+    "project": "p7",
+    "df": [
+      0.000238,
+      0.477224
+    ]
+  },
+  {
+    "id": 287,
+    "words": 2,
+    "freq": "mixed",
+    "text": "idk version",
+    "project": "p14",
+    "df": [
+      0.001112,
+      0.264268
+    ]
+  },
+  {
+    "id": 288,
+    "words": 2,
+    "freq": "mixed",
+    "text": "plausible that",
+    "project": "p29",
+    "df": [
+      0.001744,
+      0.450968
+    ]
+  },
+  {
+    "id": 289,
+    "words": 2,
+    "freq": "mixed",
+    "text": "fusedfuture https",
+    "project": "p38",
+    "df": [
+      0.000274,
+      0.545992
+    ]
+  },
+  {
+    "id": 290,
+    "words": 2,
+    "freq": "mixed",
+    "text": "embed can",
+    "project": "p44",
+    "df": [
+      0.002916,
+      0.277164
+    ]
+  },
+  {
+    "id": 291,
+    "words": 2,
+    "freq": "mixed",
+    "text": "osx with",
+    "project": "p14",
+    "df": [
+      0.00283,
+      0.441704
+    ]
+  },
+  {
+    "id": 292,
+    "words": 2,
+    "freq": "mixed",
+    "text": "stringify and",
+    "project": "p37",
+    "df": [
+      0.00121,
+      0.558238
+    ]
+  },
+  {
+    "id": 293,
+    "words": 2,
+    "freq": "mixed",
+    "text": "tends cargo",
+    "project": "p20",
+    "df": [
+      0.003796,
+      0.348356
+    ]
+  },
+  {
+    "id": 294,
+    "words": 2,
+    "freq": "mixed",
+    "text": "unauthorized can",
+    "project": "p26",
+    "df": [
+      0.000342,
+      0.277164
+    ]
+  },
+  {
+    "id": 295,
+    "words": 2,
+    "freq": "mixed",
+    "text": "deltas used",
+    "project": "p41",
+    "df": [
+      0.002022,
+      0.413904
+    ]
+  },
+  {
+    "id": 296,
+    "words": 2,
+    "freq": "mixed",
+    "text": "sudo this",
+    "project": "p15",
+    "df": [
+      0.002066,
+      0.639232
+    ]
+  },
+  {
+    "id": 297,
+    "words": 2,
+    "freq": "mixed",
+    "text": "mir analyzer",
+    "project": "p44",
+    "df": [
+      0.00375,
+      0.27511
+    ]
+  },
+  {
+    "id": 298,
+    "words": 2,
+    "freq": "mixed",
+    "text": "planner with",
+    "project": "p2",
+    "df": [
+      0.00288,
+      0.441704
+    ]
+  },
+  {
+    "id": 299,
+    "words": 2,
+    "freq": "mixed",
+    "text": "speculative are",
+    "project": "p33",
+    "df": [
+      0.000896,
+      0.288096
+    ]
+  },
+  {
+    "id": 300,
+    "words": 2,
+    "freq": "mixed",
+    "text": "scale cargo",
+    "project": "p21",
+    "df": [
+      0.004032,
+      0.348356
+    ]
+  },
+  {
+    "id": 301,
+    "words": 2,
+    "freq": "mixed",
+    "text": "wont run",
+    "project": "p46",
+    "df": [
+      0.001536,
+      0.250816
+    ]
+  },
+  {
+    "id": 302,
+    "words": 2,
+    "freq": "mixed",
+    "text": "slot not",
+    "project": "p3",
+    "df": [
+      0.004364,
+      0.399324
+    ]
+  },
+  {
+    "id": 303,
+    "words": 2,
+    "freq": "mixed",
+    "text": "uncomment not",
+    "project": "p16",
+    "df": [
+      0.00138,
+      0.399324
+    ]
+  },
+  {
+    "id": 304,
+    "words": 2,
+    "freq": "mixed",
+    "text": "unmodified code",
+    "project": "p13",
+    "df": [
+      0.000484,
+      0.252626
+    ]
+  },
+  {
+    "id": 305,
+    "words": 2,
+    "freq": "mixed",
+    "text": "shadowing rust",
+    "project": "p2",
+    "df": [
+      0.002434,
+      0.551752
+    ]
+  },
+  {
+    "id": 306,
+    "words": 2,
+    "freq": "mixed",
+    "text": "rip and",
+    "project": "p7",
+    "df": [
+      0.000522,
+      0.558238
+    ]
+  },
+  {
+    "id": 307,
+    "words": 2,
+    "freq": "mixed",
+    "text": "textedit build",
+    "project": "p8",
+    "df": [
+      0.000904,
+      0.280062
+    ]
+  },
+  {
+    "id": 308,
+    "words": 2,
+    "freq": "mixed",
+    "text": "dist that",
+    "project": "p39",
+    "df": [
+      0.003242,
+      0.450968
+    ]
+  },
+  {
+    "id": 309,
+    "words": 2,
+    "freq": "mixed",
+    "text": "throughput work",
+    "project": "p30",
+    "df": [
+      0.002252,
+      0.259496
+    ]
+  },
+  {
+    "id": 310,
+    "words": 2,
+    "freq": "mixed",
+    "text": "redesign for",
+    "project": "p36",
+    "df": [
+      0.000692,
+      0.585914
+    ]
+  },
+  {
+    "id": 311,
+    "words": 2,
+    "freq": "mixed",
+    "text": "predict working",
+    "project": "p28",
+    "df": [
+      0.001852,
+      0.259496
+    ]
+  },
+  {
+    "id": 312,
+    "words": 2,
+    "freq": "mixed",
+    "text": "straight not",
+    "project": "p37",
+    "df": [
+      0.002662,
+      0.399324
+    ]
+  },
+  {
+    "id": 313,
+    "words": 2,
+    "freq": "mixed",
+    "text": "cdn https",
+    "project": "p22",
+    "df": [
+      0.000288,
+      0.545992
+    ]
+  },
+  {
+    "id": 314,
+    "words": 2,
+    "freq": "mixed",
+    "text": "geometry the",
+    "project": "p24",
+    "df": [
+      0.001284,
+      0.742196
+    ]
+  },
+  {
+    "id": 315,
+    "words": 2,
+    "freq": "mixed",
+    "text": "alongside with",
+    "project": "p11",
+    "df": [
+      0.00297,
+      0.441704
+    ]
+  },
+  {
+    "id": 316,
+    "words": 2,
+    "freq": "mixed",
+    "text": "wasting with",
+    "project": "p46",
+    "df": [
+      0.003234,
+      0.441704
+    ]
+  },
+  {
+    "id": 317,
+    "words": 2,
+    "freq": "mixed",
+    "text": "decrementing the",
+    "project": "p26",
+    "df": [
+      0.000972,
+      0.742196
+    ]
+  },
+  {
+    "id": 318,
+    "words": 2,
+    "freq": "mixed",
+    "text": "malformed github",
+    "project": "p23",
+    "df": [
+      0.001638,
+      0.477224
+    ]
+  },
+  {
+    "id": 319,
+    "words": 2,
+    "freq": "mixed",
+    "text": "fns and",
+    "project": "p29",
+    "df": [
+      0.002528,
+      0.558238
+    ]
+  },
+  {
+    "id": 320,
+    "words": 2,
+    "freq": "mixed",
+    "text": "browsing usefully",
+    "project": "p18",
+    "df": [
+      0.001492,
+      0.413904
+    ]
+  },
+  {
+    "id": 321,
+    "words": 2,
+    "freq": "mixed",
+    "text": "freebsd you",
+    "project": "p7",
+    "df": [
+      0.00365,
+      0.29388
+    ]
+  },
+  {
+    "id": 322,
+    "words": 2,
+    "freq": "mixed",
+    "text": "blanket that",
+    "project": "p26",
+    "df": [
+      0.001478,
+      0.450968
+    ]
+  },
+  {
+    "id": 323,
+    "words": 2,
+    "freq": "mixed",
+    "text": "suspicion using",
+    "project": "p48",
+    "df": [
+      0.000732,
+      0.413904
+    ]
+  },
+  {
+    "id": 324,
+    "words": 2,
+    "freq": "mixed",
+    "text": "subtree rust",
+    "project": "p40",
+    "df": [
+      0.002018,
+      0.551752
+    ]
+  },
+  {
+    "id": 325,
+    "words": 2,
+    "freq": "mixed",
+    "text": "grab version",
+    "project": "p49",
+    "df": [
+      0.001856,
+      0.264268
+    ]
+  },
+  {
+    "id": 326,
+    "words": 2,
+    "freq": "mixed",
+    "text": "securetransport github",
+    "project": "p30",
+    "df": [
+      0.003388,
+      0.477224
+    ]
+  },
+  {
+    "id": 327,
+    "words": 2,
+    "freq": "mixed",
+    "text": "knn not",
+    "project": "p11",
+    "df": [
+      0.001012,
+      0.399324
+    ]
+  },
+  {
+    "id": 328,
+    "words": 2,
+    "freq": "mixed",
+    "text": "asyncread when",
+    "project": "p42",
+    "df": [
+      0.004454,
+      0.297982
+    ]
+  },
+  {
+    "id": 329,
+    "words": 2,
+    "freq": "mixed",
+    "text": "orchestrates when",
+    "project": "p32",
+    "df": [
+      0.000314,
+      0.297982
+    ]
+  },
+  {
+    "id": 330,
+    "words": 2,
+    "freq": "mixed",
+    "text": "utf for",
+    "project": "p30",
+    "df": [
+      0.004058,
+      0.585914
+    ]
+  },
+  {
+    "id": 331,
+    "words": 2,
+    "freq": "mixed",
+    "text": "elaboration the",
+    "project": "p17",
+    "df": [
+      0.00353,
+      0.742196
+    ]
+  },
+  {
+    "id": 332,
+    "words": 2,
+    "freq": "mixed",
+    "text": "watcher the",
+    "project": "p28",
+    "df": [
+      0.00204,
+      0.742196
+    ]
+  },
+  {
+    "id": 333,
+    "words": 2,
+    "freq": "mixed",
+    "text": "lucio for",
+    "project": "p6",
+    "df": [
+      0.000384,
+      0.585914
+    ]
+  },
+  {
+    "id": 334,
+    "words": 2,
+    "freq": "mixed",
+    "text": "diffing can",
+    "project": "p43",
+    "df": [
+      0.000442,
+      0.277164
+    ]
+  },
+  {
+    "id": 335,
+    "words": 2,
+    "freq": "common",
+    "text": "com https",
+    "project": "p22",
+    "df": [
+      0.492954,
+      0.545992
+    ]
+  },
+  {
+    "id": 336,
+    "words": 2,
+    "freq": "common",
+    "text": "can github",
+    "project": "p21",
+    "df": [
+      0.277164,
+      0.477224
+    ]
+  },
+  {
+    "id": 337,
+    "words": 2,
+    "freq": "common",
+    "text": "com issues",
+    "project": "p37",
+    "df": [
+      0.492954,
+      0.33641
+    ]
+  },
+  {
+    "id": 338,
+    "words": 2,
+    "freq": "common",
+    "text": "the cargo",
+    "project": "p30",
+    "df": [
+      0.742196,
+      0.348356
+    ]
+  },
+  {
+    "id": 339,
+    "words": 2,
+    "freq": "common",
+    "text": "that are",
+    "project": "p21",
+    "df": [
+      0.450968,
+      0.288096
+    ]
+  },
+  {
+    "id": 340,
+    "words": 2,
+    "freq": "common",
+    "text": "and the",
+    "project": "p17",
+    "df": [
+      0.558238,
+      0.742196
+    ]
+  },
+  {
+    "id": 341,
+    "words": 2,
+    "freq": "common",
+    "text": "the with",
+    "project": "p30",
+    "df": [
+      0.742196,
+      0.441704
+    ]
+  },
+  {
+    "id": 342,
+    "words": 2,
+    "freq": "common",
+    "text": "have are",
+    "project": "p44",
+    "df": [
+      0.332812,
+      0.288096
+    ]
+  },
+  {
+    "id": 343,
+    "words": 2,
+    "freq": "common",
+    "text": "code the",
+    "project": "p44",
+    "df": [
+      0.252626,
+      0.742196
+    ]
+  },
+  {
+    "id": 344,
+    "words": 2,
+    "freq": "common",
+    "text": "the test",
+    "project": "p4",
+    "df": [
+      0.742196,
+      0.30449
+    ]
+  },
+  {
+    "id": 345,
+    "words": 2,
+    "freq": "common",
+    "text": "for rust",
+    "project": "p38",
+    "df": [
+      0.585914,
+      0.551752
+    ]
+  },
+  {
+    "id": 346,
+    "words": 2,
+    "freq": "common",
+    "text": "version test",
+    "project": "p40",
+    "df": [
+      0.264268,
+      0.30449
+    ]
+  },
+  {
+    "id": 347,
+    "words": 2,
+    "freq": "common",
+    "text": "build and",
+    "project": "p6",
+    "df": [
+      0.280062,
+      0.558238
+    ]
+  },
+  {
+    "id": 348,
+    "words": 2,
+    "freq": "common",
+    "text": "the com",
+    "project": "p22",
+    "df": [
+      0.742196,
+      0.492954
+    ]
+  },
+  {
+    "id": 349,
+    "words": 2,
+    "freq": "common",
+    "text": "cargo run",
+    "project": "p30",
+    "df": [
+      0.348356,
+      0.250816
+    ]
+  },
+  {
+    "id": 350,
+    "words": 2,
+    "freq": "common",
+    "text": "the from",
+    "project": "p48",
+    "df": [
+      0.742196,
+      0.300568
+    ]
+  },
+  {
+    "id": 351,
+    "words": 2,
+    "freq": "common",
+    "text": "should are",
+    "project": "p4",
+    "df": [
+      0.252684,
+      0.288096
+    ]
+  },
+  {
+    "id": 352,
+    "words": 2,
+    "freq": "common",
+    "text": "with the",
+    "project": "p40",
+    "df": [
+      0.441704,
+      0.742196
+    ]
+  },
+  {
+    "id": 353,
+    "words": 2,
+    "freq": "common",
+    "text": "the are",
+    "project": "p40",
+    "df": [
+      0.742196,
+      0.288096
+    ]
+  },
+  {
+    "id": 354,
+    "words": 2,
+    "freq": "common",
+    "text": "work issue",
+    "project": "p6",
+    "df": [
+      0.259496,
+      0.33641
+    ]
+  },
+  {
+    "id": 355,
+    "words": 2,
+    "freq": "common",
+    "text": "https github",
+    "project": "p13",
+    "df": [
+      0.545992,
+      0.477224
+    ]
+  },
+  {
+    "id": 356,
+    "words": 2,
+    "freq": "common",
+    "text": "the tests",
+    "project": "p20",
+    "df": [
+      0.742196,
+      0.30449
+    ]
+  },
+  {
+    "id": 357,
+    "words": 2,
+    "freq": "common",
+    "text": "have the",
+    "project": "p32",
+    "df": [
+      0.332812,
+      0.742196
+    ]
+  },
+  {
+    "id": 358,
+    "words": 2,
+    "freq": "common",
+    "text": "but that",
+    "project": "p18",
+    "df": [
+      0.333492,
+      0.450968
+    ]
+  },
+  {
+    "id": 359,
+    "words": 2,
+    "freq": "common",
+    "text": "the works",
+    "project": "p6",
+    "df": [
+      0.742196,
+      0.259496
+    ]
+  },
+  {
+    "id": 360,
+    "words": 2,
+    "freq": "common",
+    "text": "with and",
+    "project": "p8",
+    "df": [
+      0.441704,
+      0.558238
+    ]
+  },
+  {
+    "id": 361,
+    "words": 2,
+    "freq": "common",
+    "text": "com not",
+    "project": "p26",
+    "df": [
+      0.492954,
+      0.399324
+    ]
+  },
+  {
+    "id": 362,
+    "words": 2,
+    "freq": "common",
+    "text": "the have",
+    "project": "p11",
+    "df": [
+      0.742196,
+      0.332812
+    ]
+  },
+  {
+    "id": 363,
+    "words": 2,
+    "freq": "common",
+    "text": "testing you",
+    "project": "p21",
+    "df": [
+      0.30449,
+      0.29388
+    ]
+  },
+  {
+    "id": 364,
+    "words": 2,
+    "freq": "common",
+    "text": "code and",
+    "project": "p16",
+    "df": [
+      0.252626,
+      0.558238
+    ]
+  },
+  {
+    "id": 365,
+    "words": 2,
+    "freq": "common",
+    "text": "the github",
+    "project": "p42",
+    "df": [
+      0.742196,
+      0.477224
+    ]
+  },
+  {
+    "id": 366,
+    "words": 2,
+    "freq": "common",
+    "text": "use with",
+    "project": "p29",
+    "df": [
+      0.413904,
+      0.441704
+    ]
+  },
+  {
+    "id": 367,
+    "words": 2,
+    "freq": "common",
+    "text": "that you",
+    "project": "p25",
+    "df": [
+      0.450968,
+      0.29388
+    ]
+  },
+  {
+    "id": 368,
+    "words": 2,
+    "freq": "common",
+    "text": "the analyzer",
+    "project": "p6",
+    "df": [
+      0.742196,
+      0.27511
+    ]
+  },
+  {
+    "id": 369,
+    "words": 2,
+    "freq": "common",
+    "text": "that code",
+    "project": "p23",
+    "df": [
+      0.450968,
+      0.252626
+    ]
+  },
+  {
+    "id": 370,
+    "words": 2,
+    "freq": "common",
+    "text": "com you",
+    "project": "p21",
+    "df": [
+      0.492954,
+      0.29388
+    ]
+  },
+  {
+    "id": 371,
+    "words": 2,
+    "freq": "common",
+    "text": "the for",
+    "project": "p22",
+    "df": [
+      0.742196,
+      0.585914
+    ]
+  },
+  {
+    "id": 372,
+    "words": 2,
+    "freq": "common",
+    "text": "com github",
+    "project": "p33",
+    "df": [
+      0.492954,
+      0.477224
+    ]
+  },
+  {
+    "id": 373,
+    "words": 2,
+    "freq": "common",
+    "text": "com used",
+    "project": "p41",
+    "df": [
+      0.492954,
+      0.413904
+    ]
+  },
+  {
+    "id": 374,
+    "words": 2,
+    "freq": "common",
+    "text": "the and",
+    "project": "p2",
+    "df": [
+      0.742196,
+      0.558238
+    ]
+  },
+  {
+    "id": 375,
+    "words": 2,
+    "freq": "common",
+    "text": "runs build",
+    "project": "p26",
+    "df": [
+      0.250816,
+      0.280062
+    ]
+  },
+  {
+    "id": 376,
+    "words": 2,
+    "freq": "common",
+    "text": "use the",
+    "project": "p7",
+    "df": [
+      0.413904,
+      0.742196
+    ]
+  },
+  {
+    "id": 377,
+    "words": 2,
+    "freq": "common",
+    "text": "the this",
+    "project": "p12",
+    "df": [
+      0.742196,
+      0.639232
+    ]
+  },
+  {
+    "id": 378,
+    "words": 2,
+    "freq": "common",
+    "text": "with this",
+    "project": "p9",
+    "df": [
+      0.441704,
+      0.639232
+    ]
+  },
+  {
+    "id": 379,
+    "words": 2,
+    "freq": "common",
+    "text": "issues https",
+    "project": "p7",
+    "df": [
+      0.33641,
+      0.545992
+    ]
+  },
+  {
+    "id": 380,
+    "words": 2,
+    "freq": "common",
+    "text": "the https",
+    "project": "p33",
+    "df": [
+      0.742196,
+      0.545992
+    ]
+  },
+  {
+    "id": 381,
+    "words": 2,
+    "freq": "common",
+    "text": "for with",
+    "project": "p11",
+    "df": [
+      0.585914,
+      0.441704
+    ]
+  },
+  {
+    "id": 382,
+    "words": 2,
+    "freq": "common",
+    "text": "analyzer build",
+    "project": "p13",
+    "df": [
+      0.27511,
+      0.280062
+    ]
+  },
+  {
+    "id": 383,
+    "words": 2,
+    "freq": "common",
+    "text": "the but",
+    "project": "p31",
+    "df": [
+      0.742196,
+      0.333492
+    ]
+  },
+  {
+    "id": 384,
+    "words": 2,
+    "freq": "common",
+    "text": "when are",
+    "project": "p1",
+    "df": [
+      0.297982,
+      0.288096
+    ]
+  },
+  {
+    "id": 385,
+    "words": 2,
+    "freq": "common",
+    "text": "test running",
+    "project": "p7",
+    "df": [
+      0.30449,
+      0.250816
+    ]
+  },
+  {
+    "id": 386,
+    "words": 2,
+    "freq": "common",
+    "text": "the rust",
+    "project": "p6",
+    "df": [
+      0.742196,
+      0.551752
+    ]
+  },
+  {
+    "id": 387,
+    "words": 2,
+    "freq": "common",
+    "text": "https build",
+    "project": "p19",
+    "df": [
+      0.545992,
+      0.280062
+    ]
+  },
+  {
+    "id": 388,
+    "words": 2,
+    "freq": "common",
+    "text": "are com",
+    "project": "p45",
+    "df": [
+      0.288096,
+      0.492954
+    ]
+  },
+  {
+    "id": 389,
+    "words": 2,
+    "freq": "common",
+    "text": "analyzer from",
+    "project": "p41",
+    "df": [
+      0.27511,
+      0.300568
+    ]
+  },
+  {
+    "id": 390,
+    "words": 2,
+    "freq": "common",
+    "text": "have that",
+    "project": "p11",
+    "df": [
+      0.332812,
+      0.450968
+    ]
+  },
+  {
+    "id": 391,
+    "words": 2,
+    "freq": "common",
+    "text": "not from",
+    "project": "p27",
+    "df": [
+      0.399324,
+      0.300568
+    ]
+  },
+  {
+    "id": 392,
+    "words": 2,
+    "freq": "common",
+    "text": "the can",
+    "project": "p3",
+    "df": [
+      0.742196,
+      0.277164
+    ]
+  },
+  {
+    "id": 393,
+    "words": 2,
+    "freq": "common",
+    "text": "test fix",
+    "project": "p33",
+    "df": [
+      0.30449,
+      0.30303
+    ]
+  },
+  {
+    "id": 394,
+    "words": 2,
+    "freq": "common",
+    "text": "https from",
+    "project": "p5",
+    "df": [
+      0.545992,
+      0.300568
+    ]
+  },
+  {
+    "id": 395,
+    "words": 2,
+    "freq": "common",
+    "text": "the fixed",
+    "project": "p6",
+    "df": [
+      0.742196,
+      0.30303
+    ]
+  },
+  {
+    "id": 396,
+    "words": 2,
+    "freq": "common",
+    "text": "and com",
+    "project": "p38",
+    "df": [
+      0.558238,
+      0.492954
+    ]
+  },
+  {
+    "id": 397,
+    "words": 2,
+    "freq": "common",
+    "text": "version that",
+    "project": "p7",
+    "df": [
+      0.264268,
+      0.450968
+    ]
+  },
+  {
+    "id": 398,
+    "words": 2,
+    "freq": "common",
+    "text": "the when",
+    "project": "p9",
+    "df": [
+      0.742196,
+      0.297982
+    ]
+  },
+  {
+    "id": 399,
+    "words": 2,
+    "freq": "common",
+    "text": "are you",
+    "project": "p14",
+    "df": [
+      0.288096,
+      0.29388
+    ]
+  },
+  {
+    "id": 400,
+    "words": 2,
+    "freq": "common",
+    "text": "works but",
+    "project": "p33",
+    "df": [
+      0.259496,
+      0.333492
+    ]
+  },
+  {
+    "id": 401,
+    "words": 2,
+    "freq": "common",
+    "text": "the that",
+    "project": "p20",
+    "df": [
+      0.742196,
+      0.450968
+    ]
+  },
+  {
+    "id": 402,
+    "words": 3,
+    "freq": "rare",
+    "text": "onto seanmonstar lazily",
+    "project": "p41",
+    "df": [
+      0.004576,
+      0.001612,
+      0.00167
+    ]
+  },
+  {
+    "id": 403,
+    "words": 3,
+    "freq": "rare",
+    "text": "comfortable power ing",
+    "project": "p49",
+    "df": [
+      0.001128,
+      0.003182,
+      0.003434
+    ]
+  },
+  {
+    "id": 404,
+    "words": 3,
+    "freq": "rare",
+    "text": "onto hoc itertools",
+    "project": "p36",
+    "df": [
+      0.004576,
+      0.00153,
+      0.00131
+    ]
+  },
+  {
+    "id": 405,
+    "words": 3,
+    "freq": "rare",
+    "text": "nvim coc axum",
+    "project": "p15",
+    "df": [
+      0.004414,
+      0.003924,
+      0.001444
+    ]
+  },
+  {
+    "id": 406,
+    "words": 3,
+    "freq": "rare",
+    "text": "markdown candidate flesh",
+    "project": "p5",
+    "df": [
+      0.003974,
+      0.00468,
+      0.000634
+    ]
+  },
+  {
+    "id": 407,
+    "words": 3,
+    "freq": "rare",
+    "text": "game unreachable cancellationtoken",
+    "project": "p39",
+    "df": [
+      0.002294,
+      0.004772,
+      0.001322
+    ]
+  },
+  {
+    "id": 408,
+    "words": 3,
+    "freq": "rare",
+    "text": "safety crud john",
+    "project": "p3",
+    "df": [
+      0.004578,
+      0.001682,
+      0.001268
+    ]
+  },
+  {
+    "id": 409,
+    "words": 3,
+    "freq": "rare",
+    "text": "rewritten subcrates atm",
+    "project": "p48",
+    "df": [
+      0.00181,
+      0.00328,
+      0.001032
+    ]
+  },
+  {
+    "id": 410,
+    "words": 3,
+    "freq": "rare",
+    "text": "cheaper wasted defmap",
+    "project": "p32",
+    "df": [
+      0.00029,
+      0.003234,
+      0.00118
+    ]
+  },
+  {
+    "id": 411,
+    "words": 3,
+    "freq": "rare",
+    "text": "communication differential intervening",
+    "project": "p48",
+    "df": [
+      0.00418,
+      0.001792,
+      0.000202
+    ]
+  },
+  {
+    "id": 412,
+    "words": 3,
+    "freq": "rare",
+    "text": "transferred trick harder",
+    "project": "p10",
+    "df": [
+      0.002278,
+      0.003956,
+      0.004862
+    ]
+  },
+  {
+    "id": 413,
+    "words": 3,
+    "freq": "rare",
+    "text": "exceed llm loc",
+    "project": "p49",
+    "df": [
+      0.003004,
+      0.003496,
+      0.00086
+    ]
+  },
+  {
+    "id": 414,
+    "words": 3,
+    "freq": "rare",
+    "text": "responded dhghomon undefined",
+    "project": "p27",
+    "df": [
+      0.003882,
+      0.00179,
+      0.00425
+    ]
+  },
+  {
+    "id": 415,
+    "words": 3,
+    "freq": "rare",
+    "text": "apr quicker bookworm",
+    "project": "p21",
+    "df": [
+      0.002186,
+      0.001008,
+      0.00038
+    ]
+  },
+  {
+    "id": 416,
+    "words": 3,
+    "freq": "rare",
+    "text": "julian makefiles triple",
+    "project": "p3",
+    "df": [
+      0.000238,
+      0.003778,
+      0.003946
+    ]
+  },
+  {
+    "id": 417,
+    "words": 3,
+    "freq": "rare",
+    "text": "tech jarring underline",
+    "project": "p48",
+    "df": [
+      0.004028,
+      0.00022,
+      0.00199
+    ]
+  },
+  {
+    "id": 418,
+    "words": 3,
+    "freq": "rare",
+    "text": "aspirecomps lucy ekwuno",
+    "project": "p39",
+    "df": [
+      0.001734,
+      0.00167,
+      0.000204
+    ]
+  },
+  {
+    "id": 419,
+    "words": 3,
+    "freq": "rare",
+    "text": "exponential thorough subqueries",
+    "project": "p29",
+    "df": [
+      0.000942,
+      0.001932,
+      0.00261
+    ]
+  },
+  {
+    "id": 420,
+    "words": 3,
+    "freq": "rare",
+    "text": "garbage writers held",
+    "project": "p45",
+    "df": [
+      0.001436,
+      0.003798,
+      0.002722
+    ]
+  },
+  {
+    "id": 421,
+    "words": 3,
+    "freq": "rare",
+    "text": "gguillemas javascript modification",
+    "project": "p6",
+    "df": [
+      0.000942,
+      0.004478,
+      0.00468
+    ]
+  },
+  {
+    "id": 422,
+    "words": 3,
+    "freq": "rare",
+    "text": "cloexec grpc subprocess",
+    "project": "p21",
+    "df": [
+      0.000488,
+      0.001106,
+      0.00103
+    ]
+  },
+  {
+    "id": 423,
+    "words": 3,
+    "freq": "rare",
+    "text": "emmanuel monitor notion",
+    "project": "p13",
+    "df": [
+      0.001604,
+      0.002136,
+      0.000958
+    ]
+  },
+  {
+    "id": 424,
+    "words": 3,
+    "freq": "rare",
+    "text": "pidfd reaper absent",
+    "project": "p25",
+    "df": [
+      0.000358,
+      0.000202,
+      0.00097
+    ]
+  },
+  {
+    "id": 425,
+    "words": 3,
+    "freq": "rare",
+    "text": "wave tuta magic",
+    "project": "p23",
+    "df": [
+      0.000238,
+      0.00021,
+      0.00342
+    ]
+  },
+  {
+    "id": 426,
+    "words": 3,
+    "freq": "rare",
+    "text": "sadly malformed incomplete",
+    "project": "p27",
+    "df": [
+      0.003566,
+      0.001638,
+      0.00328
+    ]
+  },
+  {
+    "id": 427,
+    "words": 3,
+    "freq": "rare",
+    "text": "mtime charm symlink",
+    "project": "p36",
+    "df": [
+      0.002066,
+      0.000528,
+      0.00418
+    ]
+  },
+  {
+    "id": 428,
+    "words": 3,
+    "freq": "rare",
+    "text": "lazily pay registration",
+    "project": "p34",
+    "df": [
+      0.00167,
+      0.001396,
+      0.003018
+    ]
+  },
+  {
+    "id": 429,
+    "words": 3,
+    "freq": "rare",
+    "text": "his exceeded tenant",
+    "project": "p2",
+    "df": [
+      0.001692,
+      0.003004,
+      0.000524
+    ]
+  },
+  {
+    "id": 430,
+    "words": 3,
+    "freq": "rare",
+    "text": "ssh xxx android",
+    "project": "p44",
+    "df": [
+      0.004586,
+      0.002824,
+      0.002498
+    ]
+  },
+  {
+    "id": 431,
+    "words": 3,
+    "freq": "rare",
+    "text": "math article calc",
+    "project": "p24",
+    "df": [
+      0.003346,
+      0.002344,
+      0.000298
+    ]
+  },
+  {
+    "id": 432,
+    "words": 3,
+    "freq": "rare",
+    "text": "overlapped losing pos",
+    "project": "p49",
+    "df": [
+      0.003326,
+      0.004958,
+      0.00088
+    ]
+  },
+  {
+    "id": 433,
+    "words": 3,
+    "freq": "rare",
+    "text": "markdown intra anchor",
+    "project": "p15",
+    "df": [
+      0.003974,
+      0.001636,
+      0.001614
+    ]
+  },
+  {
+    "id": 434,
+    "words": 3,
+    "freq": "rare",
+    "text": "expired agent surrealist",
+    "project": "p34",
+    "df": [
+      0.002644,
+      0.0031,
+      0.003844
+    ]
+  },
+  {
+    "id": 435,
+    "words": 3,
+    "freq": "rare",
+    "text": "abbreviation upper studio",
+    "project": "p37",
+    "df": [
+      0.000352,
+      0.002194,
+      0.003882
+    ]
+  },
+  {
+    "id": 436,
+    "words": 3,
+    "freq": "rare",
+    "text": "ing framework harness",
+    "project": "p48",
+    "df": [
+      0.003434,
+      0.003548,
+      0.003132
+    ]
+  },
+  {
+    "id": 437,
+    "words": 3,
+    "freq": "rare",
+    "text": "yaml website ekwuno",
+    "project": "p27",
+    "df": [
+      0.001976,
+      0.002778,
+      0.000204
+    ]
+  },
+  {
+    "id": 438,
+    "words": 3,
+    "freq": "rare",
+    "text": "cdn died percentage",
+    "project": "p15",
+    "df": [
+      0.000288,
+      0.001912,
+      0.000612
+    ]
+  },
+  {
+    "id": 439,
+    "words": 3,
+    "freq": "rare",
+    "text": "approx arrayvec unreachable",
+    "project": "p25",
+    "df": [
+      0.000524,
+      0.000388,
+      0.004772
+    ]
+  },
+  {
+    "id": 440,
+    "words": 3,
+    "freq": "rare",
+    "text": "realistically delivery fed",
+    "project": "p49",
+    "df": [
+      0.000938,
+      0.000464,
+      0.001078
+    ]
+  },
+  {
+    "id": 441,
+    "words": 3,
+    "freq": "rare",
+    "text": "stdio decls pats",
+    "project": "p30",
+    "df": [
+      0.00339,
+      0.002086,
+      0.0045
+    ]
+  },
+  {
+    "id": 442,
+    "words": 3,
+    "freq": "rare",
+    "text": "tick interval joinset",
+    "project": "p36",
+    "df": [
+      0.004766,
+      0.003756,
+      0.001656
+    ]
+  },
+  {
+    "id": 443,
+    "words": 3,
+    "freq": "rare",
+    "text": "nix domain ancillary",
+    "project": "p34",
+    "df": [
+      0.004824,
+      0.00274,
+      0.00024
+    ]
+  },
+  {
+    "id": 444,
+    "words": 3,
+    "freq": "rare",
+    "text": "frameworks libtest jenkins",
+    "project": "p17",
+    "df": [
+      0.003548,
+      0.001278,
+      0.000254
+    ]
+  },
+  {
+    "id": 445,
+    "words": 3,
+    "freq": "rare",
+    "text": "checklist stablization ease",
+    "project": "p17",
+    "df": [
+      0.00036,
+      0.000272,
+      0.00143
+    ]
+  },
+  {
+    "id": 446,
+    "words": 3,
+    "freq": "rare",
+    "text": "shut graceful signin",
+    "project": "p3",
+    "df": [
+      0.003844,
+      0.003218,
+      0.00279
+    ]
+  },
+  {
+    "id": 447,
+    "words": 3,
+    "freq": "rare",
+    "text": "ram unresponsive button",
+    "project": "p16",
+    "df": [
+      0.003064,
+      0.000666,
+      0.0039
+    ]
+  },
+  {
+    "id": 448,
+    "words": 3,
+    "freq": "rare",
+    "text": "tcpsocket rawfd route",
+    "project": "p4",
+    "df": [
+      0.001282,
+      0.000726,
+      0.004854
+    ]
+  },
+  {
+    "id": 449,
+    "words": 3,
+    "freq": "rare",
+    "text": "messy hood tied",
+    "project": "p42",
+    "df": [
+      0.00168,
+      0.0016,
+      0.002854
+    ]
+  },
+  {
+    "id": 450,
+    "words": 3,
+    "freq": "rare",
+    "text": "red phantom merely",
+    "project": "p45",
+    "df": [
+      0.003654,
+      0.000522,
+      0.0017
+    ]
+  },
+  {
+    "id": 451,
+    "words": 3,
+    "freq": "rare",
+    "text": "meet met irc",
+    "project": "p30",
+    "df": [
+      0.004098,
+      0.001116,
+      0.002196
+    ]
+  },
+  {
+    "id": 452,
+    "words": 3,
+    "freq": "rare",
+    "text": "dunno nasty middle",
+    "project": "p6",
+    "df": [
+      0.000438,
+      0.000692,
+      0.003446
+    ]
+  },
+  {
+    "id": 453,
+    "words": 3,
+    "freq": "rare",
+    "text": "unpredictable safety java",
+    "project": "p40",
+    "df": [
+      0.000556,
+      0.004578,
+      0.00171
+    ]
+  },
+  {
+    "id": 454,
+    "words": 3,
+    "freq": "rare",
+    "text": "enhanced erroneously onenter",
+    "project": "p17",
+    "df": [
+      0.003624,
+      0.002484,
+      0.000728
+    ]
+  },
+  {
+    "id": 455,
+    "words": 3,
+    "freq": "rare",
+    "text": "fuzzy subjective flyimport",
+    "project": "p49",
+    "df": [
+      0.001484,
+      0.002622,
+      0.001226
+    ]
+  },
+  {
+    "id": 456,
+    "words": 3,
+    "freq": "rare",
+    "text": "hackmd contrib zulip",
+    "project": "p45",
+    "df": [
+      0.000354,
+      0.002514,
+      0.004444
+    ]
+  },
+  {
+    "id": 457,
+    "words": 3,
+    "freq": "rare",
+    "text": "idle waiter unlock",
+    "project": "p19",
+    "df": [
+      0.004588,
+      0.00218,
+      0.001332
+    ]
+  },
+  {
+    "id": 458,
+    "words": 3,
+    "freq": "rare",
+    "text": "hashmap overkill fnv",
+    "project": "p47",
+    "df": [
+      0.004954,
+      0.000872,
+      0.000518
+    ]
+  },
+  {
+    "id": 459,
+    "words": 3,
+    "freq": "rare",
+    "text": "mit schannel wgpu",
+    "project": "p35",
+    "df": [
+      0.001898,
+      0.002488,
+      0.000498
+    ]
+  },
+  {
+    "id": 460,
+    "words": 3,
+    "freq": "rare",
+    "text": "mktemp printf afterward",
+    "project": "p26",
+    "df": [
+      0.000324,
+      0.001332,
+      0.004058
+    ]
+  },
+  {
+    "id": 461,
+    "words": 3,
+    "freq": "rare",
+    "text": "laid late openbsd",
+    "project": "p23",
+    "df": [
+      0.000474,
+      0.003578,
+      0.000656
+    ]
+  },
+  {
+    "id": 462,
+    "words": 3,
+    "freq": "rare",
+    "text": "manipulate emulators vulnerability",
+    "project": "p36",
+    "df": [
+      0.001796,
+      0.001968,
+      0.002446
+    ]
+  },
+  {
+    "id": 463,
+    "words": 3,
+    "freq": "rare",
+    "text": "elsewhere transparently meaningless",
+    "project": "p3",
+    "df": [
+      0.004426,
+      0.001802,
+      0.00045
+    ]
+  },
+  {
+    "id": 464,
+    "words": 3,
+    "freq": "rare",
+    "text": "whatsoever filesystem bikeshedding",
+    "project": "p4",
+    "df": [
+      0.000688,
+      0.004536,
+      0.000686
+    ]
+  },
+  {
+    "id": 465,
+    "words": 3,
+    "freq": "rare",
+    "text": "admin overview retrieved",
+    "project": "p35",
+    "df": [
+      0.002302,
+      0.002506,
+      0.004182
+    ]
+  },
+  {
+    "id": 466,
+    "words": 3,
+    "freq": "rare",
+    "text": "area uname resistant",
+    "project": "p25",
+    "df": [
+      0.003386,
+      0.003406,
+      0.000408
+    ]
+  },
+  {
+    "id": 467,
+    "words": 3,
+    "freq": "rare",
+    "text": "prompts research typecheck",
+    "project": "p46",
+    "df": [
+      0.003902,
+      0.001776,
+      0.000626
+    ]
+  },
+  {
+    "id": 468,
+    "words": 3,
+    "freq": "rare",
+    "text": "mwe light commas",
+    "project": "p24",
+    "df": [
+      0.000342,
+      0.002716,
+      0.00408
+    ]
+  },
+  {
+    "id": 469,
+    "words": 3,
+    "freq": "mixed",
+    "text": "refine internal https",
+    "project": "p2",
+    "df": [
+      0.001178,
+      0.06635,
+      0.545992
+    ]
+  },
+  {
+    "id": 470,
+    "words": 3,
+    "freq": "mixed",
+    "text": "visitor returns use",
+    "project": "p29",
+    "df": [
+      0.00082,
+      0.089194,
+      0.413904
+    ]
+  },
+  {
+    "id": 471,
+    "words": 3,
+    "freq": "mixed",
+    "text": "jemallocator medium github",
+    "project": "p20",
+    "df": [
+      0.001376,
+      0.044032,
+      0.477224
+    ]
+  },
+  {
+    "id": 472,
+    "words": 3,
+    "freq": "mixed",
+    "text": "quiet necessary that",
+    "project": "p18",
+    "df": [
+      0.002324,
+      0.030404,
+      0.450968
+    ]
+  },
+  {
+    "id": 473,
+    "words": 3,
+    "freq": "mixed",
+    "text": "september token code",
+    "project": "p19",
+    "df": [
+      0.001052,
+      0.033886,
+      0.252626
+    ]
+  },
+  {
+    "id": 474,
+    "words": 3,
+    "freq": "mixed",
+    "text": "comprehensive script useful",
+    "project": "p9",
+    "df": [
+      0.001818,
+      0.038874,
+      0.413904
+    ]
+  },
+  {
+    "id": 475,
+    "words": 3,
+    "freq": "mixed",
+    "text": "lspconfig require have",
+    "project": "p3",
+    "df": [
+      0.000896,
+      0.0966,
+      0.332812
+    ]
+  },
+  {
+    "id": 476,
+    "words": 3,
+    "freq": "mixed",
+    "text": "rev coming this",
+    "project": "p34",
+    "df": [
+      0.004298,
+      0.033376,
+      0.639232
+    ]
+  },
+  {
+    "id": 477,
+    "words": 3,
+    "freq": "mixed",
+    "text": "anyhow typescript use",
+    "project": "p31",
+    "df": [
+      0.004592,
+      0.066254,
+      0.413904
+    ]
+  },
+  {
+    "id": 478,
+    "words": 3,
+    "freq": "mixed",
+    "text": "ext highlight with",
+    "project": "p24",
+    "df": [
+      0.003414,
+      0.019794,
+      0.441704
+    ]
+  },
+  {
+    "id": 479,
+    "words": 3,
+    "freq": "mixed",
+    "text": "shadowed their fix",
+    "project": "p16",
+    "df": [
+      0.002434,
+      0.043594,
+      0.30303
+    ]
+  },
+  {
+    "id": 480,
+    "words": 3,
+    "freq": "mixed",
+    "text": "tryfrom too rust",
+    "project": "p33",
+    "df": [
+      0.000816,
+      0.056658,
+      0.551752
+    ]
+  },
+  {
+    "id": 481,
+    "words": 3,
+    "freq": "mixed",
+    "text": "advisories track have",
+    "project": "p44",
+    "df": [
+      0.001966,
+      0.033464,
+      0.332812
+    ]
+  },
+  {
+    "id": 482,
+    "words": 3,
+    "freq": "mixed",
+    "text": "linkedprojects understanding cargo",
+    "project": "p7",
+    "df": [
+      0.001976,
+      0.033638,
+      0.348356
+    ]
+  },
+  {
+    "id": 483,
+    "words": 3,
+    "freq": "mixed",
+    "text": "oops extracting you",
+    "project": "p31",
+    "df": [
+      0.00322,
+      0.016062,
+      0.29388
+    ]
+  },
+  {
+    "id": 484,
+    "words": 3,
+    "freq": "mixed",
+    "text": "servo buildbot you",
+    "project": "p38",
+    "df": [
+      0.004906,
+      0.015848,
+      0.29388
+    ]
+  },
+  {
+    "id": 485,
+    "words": 3,
+    "freq": "mixed",
+    "text": "archived maintainers the",
+    "project": "p24",
+    "df": [
+      0.003786,
+      0.01686,
+      0.742196
+    ]
+  },
+  {
+    "id": 486,
+    "words": 3,
+    "freq": "mixed",
+    "text": "issuer validation you",
+    "project": "p38",
+    "df": [
+      0.000478,
+      0.030964,
+      0.29388
+    ]
+  },
+  {
+    "id": 487,
+    "words": 3,
+    "freq": "mixed",
+    "text": "displaybacktrace core code",
+    "project": "p45",
+    "df": [
+      0.002806,
+      0.059258,
+      0.252626
+    ]
+  },
+  {
+    "id": 488,
+    "words": 3,
+    "freq": "mixed",
+    "text": "indexscan summary and",
+    "project": "p10",
+    "df": [
+      0.000446,
+      0.029794,
+      0.558238
+    ]
+  },
+  {
+    "id": 489,
+    "words": 3,
+    "freq": "mixed",
+    "text": "keybinding binding with",
+    "project": "p24",
+    "df": [
+      0.000716,
+      0.01584,
+      0.441704
+    ]
+  },
+  {
+    "id": 490,
+    "words": 3,
+    "freq": "mixed",
+    "text": "domain submitting for",
+    "project": "p25",
+    "df": [
+      0.00274,
+      0.053158,
+      0.585914
+    ]
+  },
+  {
+    "id": 491,
+    "words": 3,
+    "freq": "mixed",
+    "text": "reusable guess rust",
+    "project": "p36",
+    "df": [
+      0.002622,
+      0.03102,
+      0.551752
+    ]
+  },
+  {
+    "id": 492,
+    "words": 3,
+    "freq": "mixed",
+    "text": "kicking rename should",
+    "project": "p49",
+    "df": [
+      0.001536,
+      0.02725,
+      0.252684
+    ]
+  },
+  {
+    "id": 493,
+    "words": 3,
+    "freq": "mixed",
+    "text": "subdirectory lot with",
+    "project": "p15",
+    "df": [
+      0.002696,
+      0.039666,
+      0.441704
+    ]
+  },
+  {
+    "id": 494,
+    "words": 3,
+    "freq": "mixed",
+    "text": "deterministic std com",
+    "project": "p13",
+    "df": [
+      0.004096,
+      0.074704,
+      0.492954
+    ]
+  },
+  {
+    "id": 495,
+    "words": 3,
+    "freq": "mixed",
+    "text": "assoc fully for",
+    "project": "p6",
+    "df": [
+      0.004124,
+      0.012026,
+      0.585914
+    ]
+  },
+  {
+    "id": 496,
+    "words": 3,
+    "freq": "mixed",
+    "text": "abuse open this",
+    "project": "p40",
+    "df": [
+      0.00074,
+      0.071276,
+      0.639232
+    ]
+  },
+  {
+    "id": 497,
+    "words": 3,
+    "freq": "mixed",
+    "text": "zed flags should",
+    "project": "p13",
+    "df": [
+      0.002302,
+      0.053354,
+      0.252684
+    ]
+  },
+  {
+    "id": 498,
+    "words": 3,
+    "freq": "mixed",
+    "text": "rebuilt printed should",
+    "project": "p36",
+    "df": [
+      0.002818,
+      0.03388,
+      0.252684
+    ]
+  },
+  {
+    "id": 499,
+    "words": 3,
+    "freq": "mixed",
+    "text": "asyncfd nice that",
+    "project": "p28",
+    "df": [
+      0.002264,
+      0.03825,
+      0.450968
+    ]
+  },
+  {
+    "id": 500,
+    "words": 3,
+    "freq": "mixed",
+    "text": "accomplishing output builds",
+    "project": "p17",
+    "df": [
+      0.001638,
+      0.092078,
+      0.280062
+    ]
+  },
+  {
+    "id": 501,
+    "words": 3,
+    "freq": "mixed",
+    "text": "consideration const use",
+    "project": "p25",
+    "df": [
+      0.00443,
+      0.022284,
+      0.413904
+    ]
+  },
+  {
+    "id": 502,
+    "words": 3,
+    "freq": "mixed",
+    "text": "inspect macro but",
+    "project": "p29",
+    "df": [
+      0.004896,
+      0.089658,
+      0.333492
+    ]
+  },
+  {
+    "id": 503,
+    "words": 3,
+    "freq": "mixed",
+    "text": "kept return have",
+    "project": "p33",
+    "df": [
+      0.00475,
+      0.089194,
+      0.332812
+    ]
+  },
+  {
+    "id": 504,
+    "words": 3,
+    "freq": "mixed",
+    "text": "anyhow unused code",
+    "project": "p1",
+    "df": [
+      0.004592,
+      0.019648,
+      0.252626
+    ]
+  },
+  {
+    "id": 505,
+    "words": 3,
+    "freq": "mixed",
+    "text": "outcome them but",
+    "project": "p11",
+    "df": [
+      0.002036,
+      0.08923,
+      0.333492
+    ]
+  },
+  {
+    "id": 506,
+    "words": 3,
+    "freq": "mixed",
+    "text": "permutations backport fix",
+    "project": "p10",
+    "df": [
+      0.000426,
+      0.011996,
+      0.30303
+    ]
+  },
+  {
+    "id": 507,
+    "words": 3,
+    "freq": "mixed",
+    "text": "constructor ide from",
+    "project": "p8",
+    "df": [
+      0.004096,
+      0.026768,
+      0.300568
+    ]
+  },
+  {
+    "id": 508,
+    "words": 3,
+    "freq": "mixed",
+    "text": "doesnt sys and",
+    "project": "p36",
+    "df": [
+      0.001956,
+      0.035454,
+      0.558238
+    ]
+  },
+  {
+    "id": 509,
+    "words": 3,
+    "freq": "mixed",
+    "text": "disallowed prints with",
+    "project": "p34",
+    "df": [
+      0.002522,
+      0.03388,
+      0.441704
+    ]
+  },
+  {
+    "id": 510,
+    "words": 3,
+    "freq": "mixed",
+    "text": "accomplished determine uses",
+    "project": "p42",
+    "df": [
+      0.001638,
+      0.012216,
+      0.413904
+    ]
+  },
+  {
+    "id": 511,
+    "words": 3,
+    "freq": "mixed",
+    "text": "broadcast panic work",
+    "project": "p29",
+    "df": [
+      0.003542,
+      0.048852,
+      0.259496
+    ]
+  },
+  {
+    "id": 512,
+    "words": 3,
+    "freq": "mixed",
+    "text": "indefinitely execute but",
+    "project": "p3",
+    "df": [
+      0.002532,
+      0.046292,
+      0.333492
+    ]
+  },
+  {
+    "id": 513,
+    "words": 3,
+    "freq": "mixed",
+    "text": "exhaustiveness missing can",
+    "project": "p15",
+    "df": [
+      0.004824,
+      0.06063,
+      0.277164
+    ]
+  },
+  {
+    "id": 514,
+    "words": 3,
+    "freq": "mixed",
+    "text": "ought relevant use",
+    "project": "p45",
+    "df": [
+      0.001236,
+      0.049306,
+      0.413904
+    ]
+  },
+  {
+    "id": 515,
+    "words": 3,
+    "freq": "mixed",
+    "text": "lol nightly should",
+    "project": "p30",
+    "df": [
+      0.001352,
+      0.087716,
+      0.252684
+    ]
+  },
+  {
+    "id": 516,
+    "words": 3,
+    "freq": "mixed",
+    "text": "ambiguous attempt for",
+    "project": "p31",
+    "df": [
+      0.004462,
+      0.029498,
+      0.585914
+    ]
+  },
+  {
+    "id": 517,
+    "words": 3,
+    "freq": "mixed",
+    "text": "sum searched and",
+    "project": "p2",
+    "df": [
+      0.002374,
+      0.06052,
+      0.558238
+    ]
+  },
+  {
+    "id": 518,
+    "words": 3,
+    "freq": "mixed",
+    "text": "smooth through this",
+    "project": "p3",
+    "df": [
+      0.00145,
+      0.046942,
+      0.639232
+    ]
+  },
+  {
+    "id": 519,
+    "words": 3,
+    "freq": "mixed",
+    "text": "dtolnay activity but",
+    "project": "p36",
+    "df": [
+      0.002106,
+      0.018352,
+      0.333492
+    ]
+  },
+  {
+    "id": 520,
+    "words": 3,
+    "freq": "mixed",
+    "text": "jpg githubusercontent for",
+    "project": "p39",
+    "df": [
+      0.00094,
+      0.044436,
+      0.585914
+    ]
+  },
+  {
+    "id": 521,
+    "words": 3,
+    "freq": "mixed",
+    "text": "perm ago but",
+    "project": "p6",
+    "df": [
+      0.000306,
+      0.010328,
+      0.333492
+    ]
+  },
+  {
+    "id": 522,
+    "words": 3,
+    "freq": "mixed",
+    "text": "ing wrapped com",
+    "project": "p20",
+    "df": [
+      0.003434,
+      0.015822,
+      0.492954
+    ]
+  },
+  {
+    "id": 523,
+    "words": 3,
+    "freq": "mixed",
+    "text": "employed our rust",
+    "project": "p24",
+    "df": [
+      0.000978,
+      0.040592,
+      0.551752
+    ]
+  },
+  {
+    "id": 524,
+    "words": 3,
+    "freq": "mixed",
+    "text": "svg lands com",
+    "project": "p34",
+    "df": [
+      0.00328,
+      0.012106,
+      0.492954
+    ]
+  },
+  {
+    "id": 525,
+    "words": 3,
+    "freq": "mixed",
+    "text": "cfgs json rust",
+    "project": "p4",
+    "df": [
+      0.002004,
+      0.044082,
+      0.551752
+    ]
+  },
+  {
+    "id": 526,
+    "words": 3,
+    "freq": "mixed",
+    "text": "ehuss custom have",
+    "project": "p4",
+    "df": [
+      0.002966,
+      0.031462,
+      0.332812
+    ]
+  },
+  {
+    "id": 527,
+    "words": 3,
+    "freq": "mixed",
+    "text": "jan simple you",
+    "project": "p22",
+    "df": [
+      0.00305,
+      0.028876,
+      0.29388
+    ]
+  },
+  {
+    "id": 528,
+    "words": 3,
+    "freq": "mixed",
+    "text": "asyncfd methods for",
+    "project": "p21",
+    "df": [
+      0.002264,
+      0.085548,
+      0.585914
+    ]
+  },
+  {
+    "id": 529,
+    "words": 3,
+    "freq": "mixed",
+    "text": "srv bit this",
+    "project": "p40",
+    "df": [
+      0.003276,
+      0.06853,
+      0.639232
+    ]
+  },
+  {
+    "id": 530,
+    "words": 3,
+    "freq": "mixed",
+    "text": "anybody may not",
+    "project": "p5",
+    "df": [
+      0.001242,
+      0.08449,
+      0.399324
+    ]
+  },
+  {
+    "id": 531,
+    "words": 3,
+    "freq": "mixed",
+    "text": "nonexistant macro this",
+    "project": "p2",
+    "df": [
+      0.001126,
+      0.089658,
+      0.639232
+    ]
+  },
+  {
+    "id": 532,
+    "words": 3,
+    "freq": "mixed",
+    "text": "noop appveyor for",
+    "project": "p14",
+    "df": [
+      0.001222,
+      0.017418,
+      0.585914
+    ]
+  },
+  {
+    "id": 533,
+    "words": 3,
+    "freq": "mixed",
+    "text": "bugfix encounters https",
+    "project": "p15",
+    "df": [
+      0.003238,
+      0.011316,
+      0.545992
+    ]
+  },
+  {
+    "id": 534,
+    "words": 3,
+    "freq": "mixed",
+    "text": "accident two with",
+    "project": "p26",
+    "df": [
+      0.002082,
+      0.068492,
+      0.441704
+    ]
+  },
+  {
+    "id": 535,
+    "words": 3,
+    "freq": "mixed",
+    "text": "newline part test",
+    "project": "p18",
+    "df": [
+      0.003574,
+      0.0618,
+      0.30449
+    ]
+  },
+  {
+    "id": 536,
+    "words": 3,
+    "freq": "common",
+    "text": "the rust that",
+    "project": "p45",
+    "df": [
+      0.742196,
+      0.551752,
+      0.450968
+    ]
+  },
+  {
+    "id": 537,
+    "words": 3,
+    "freq": "common",
+    "text": "used com when",
+    "project": "p32",
+    "df": [
+      0.413904,
+      0.492954,
+      0.297982
+    ]
+  },
+  {
+    "id": 538,
+    "words": 3,
+    "freq": "common",
+    "text": "and can https",
+    "project": "p15",
+    "df": [
+      0.558238,
+      0.277164,
+      0.545992
+    ]
+  },
+  {
+    "id": 539,
+    "words": 3,
+    "freq": "common",
+    "text": "the rust should",
+    "project": "p26",
+    "df": [
+      0.742196,
+      0.551752,
+      0.252684
+    ]
+  },
+  {
+    "id": 540,
+    "words": 3,
+    "freq": "common",
+    "text": "you have with",
+    "project": "p17",
+    "df": [
+      0.29388,
+      0.332812,
+      0.441704
+    ]
+  },
+  {
+    "id": 541,
+    "words": 3,
+    "freq": "common",
+    "text": "issue and com",
+    "project": "p17",
+    "df": [
+      0.33641,
+      0.558238,
+      0.492954
+    ]
+  },
+  {
+    "id": 542,
+    "words": 3,
+    "freq": "common",
+    "text": "the with this",
+    "project": "p26",
+    "df": [
+      0.742196,
+      0.441704,
+      0.639232
+    ]
+  },
+  {
+    "id": 543,
+    "words": 3,
+    "freq": "common",
+    "text": "build rust with",
+    "project": "p3",
+    "df": [
+      0.280062,
+      0.551752,
+      0.441704
+    ]
+  },
+  {
+    "id": 544,
+    "words": 3,
+    "freq": "common",
+    "text": "that codes for",
+    "project": "p46",
+    "df": [
+      0.450968,
+      0.252626,
+      0.585914
+    ]
+  },
+  {
+    "id": 545,
+    "words": 3,
+    "freq": "common",
+    "text": "rust fixes com",
+    "project": "p43",
+    "df": [
+      0.551752,
+      0.30303,
+      0.492954
+    ]
+  },
+  {
+    "id": 546,
+    "words": 3,
+    "freq": "common",
+    "text": "from can and",
+    "project": "p41",
+    "df": [
+      0.300568,
+      0.277164,
+      0.558238
+    ]
+  },
+  {
+    "id": 547,
+    "words": 3,
+    "freq": "common",
+    "text": "this for not",
+    "project": "p33",
+    "df": [
+      0.639232,
+      0.585914,
+      0.399324
+    ]
+  },
+  {
+    "id": 548,
+    "words": 3,
+    "freq": "common",
+    "text": "the rust code",
+    "project": "p0",
+    "df": [
+      0.742196,
+      0.551752,
+      0.252626
+    ]
+  },
+  {
+    "id": 549,
+    "words": 3,
+    "freq": "common",
+    "text": "the and with",
+    "project": "p49",
+    "df": [
+      0.742196,
+      0.558238,
+      0.441704
+    ]
+  },
+  {
+    "id": 550,
+    "words": 3,
+    "freq": "common",
+    "text": "and that but",
+    "project": "p7",
+    "df": [
+      0.558238,
+      0.450968,
+      0.333492
+    ]
+  },
+  {
+    "id": 551,
+    "words": 3,
+    "freq": "common",
+    "text": "the running with",
+    "project": "p38",
+    "df": [
+      0.742196,
+      0.250816,
+      0.441704
+    ]
+  },
+  {
+    "id": 552,
+    "words": 3,
+    "freq": "common",
+    "text": "cargo are not",
+    "project": "p5",
+    "df": [
+      0.348356,
+      0.288096,
+      0.399324
+    ]
+  },
+  {
+    "id": 553,
+    "words": 3,
+    "freq": "common",
+    "text": "but the this",
+    "project": "p14",
+    "df": [
+      0.333492,
+      0.742196,
+      0.639232
+    ]
+  },
+  {
+    "id": 554,
+    "words": 3,
+    "freq": "common",
+    "text": "the com https",
+    "project": "p40",
+    "df": [
+      0.742196,
+      0.492954,
+      0.545992
+    ]
+  },
+  {
+    "id": 555,
+    "words": 3,
+    "freq": "common",
+    "text": "run but when",
+    "project": "p8",
+    "df": [
+      0.250816,
+      0.333492,
+      0.297982
+    ]
+  },
+  {
+    "id": 556,
+    "words": 3,
+    "freq": "common",
+    "text": "analyzer rust github",
+    "project": "p1",
+    "df": [
+      0.27511,
+      0.551752,
+      0.477224
+    ]
+  },
+  {
+    "id": 557,
+    "words": 3,
+    "freq": "common",
+    "text": "the that and",
+    "project": "p38",
+    "df": [
+      0.742196,
+      0.450968,
+      0.558238
+    ]
+  },
+  {
+    "id": 558,
+    "words": 3,
+    "freq": "common",
+    "text": "and com github",
+    "project": "p8",
+    "df": [
+      0.558238,
+      0.492954,
+      0.477224
+    ]
+  },
+  {
+    "id": 559,
+    "words": 3,
+    "freq": "common",
+    "text": "com for you",
+    "project": "p49",
+    "df": [
+      0.492954,
+      0.585914,
+      0.29388
+    ]
+  },
+  {
+    "id": 560,
+    "words": 3,
+    "freq": "common",
+    "text": "the fixed versions",
+    "project": "p0",
+    "df": [
+      0.742196,
+      0.30303,
+      0.264268
+    ]
+  },
+  {
+    "id": 561,
+    "words": 3,
+    "freq": "common",
+    "text": "that rust code",
+    "project": "p36",
+    "df": [
+      0.450968,
+      0.551752,
+      0.252626
+    ]
+  },
+  {
+    "id": 562,
+    "words": 3,
+    "freq": "common",
+    "text": "this using https",
+    "project": "p17",
+    "df": [
+      0.639232,
+      0.413904,
+      0.545992
+    ]
+  },
+  {
+    "id": 563,
+    "words": 3,
+    "freq": "common",
+    "text": "the but issue",
+    "project": "p1",
+    "df": [
+      0.742196,
+      0.333492,
+      0.33641
+    ]
+  },
+  {
+    "id": 564,
+    "words": 3,
+    "freq": "common",
+    "text": "the but https",
+    "project": "p38",
+    "df": [
+      0.742196,
+      0.333492,
+      0.545992
+    ]
+  },
+  {
+    "id": 565,
+    "words": 3,
+    "freq": "common",
+    "text": "should for are",
+    "project": "p15",
+    "df": [
+      0.252684,
+      0.585914,
+      0.288096
+    ]
+  },
+  {
+    "id": 566,
+    "words": 3,
+    "freq": "common",
+    "text": "the this issue",
+    "project": "p13",
+    "df": [
+      0.742196,
+      0.639232,
+      0.33641
+    ]
+  },
+  {
+    "id": 567,
+    "words": 3,
+    "freq": "common",
+    "text": "build github use",
+    "project": "p42",
+    "df": [
+      0.280062,
+      0.477224,
+      0.413904
+    ]
+  },
+  {
+    "id": 568,
+    "words": 3,
+    "freq": "common",
+    "text": "tests this cargo",
+    "project": "p11",
+    "df": [
+      0.30449,
+      0.639232,
+      0.348356
+    ]
+  },
+  {
+    "id": 569,
+    "words": 3,
+    "freq": "common",
+    "text": "rust when fixes",
+    "project": "p19",
+    "df": [
+      0.551752,
+      0.297982,
+      0.30303
+    ]
+  },
+  {
+    "id": 570,
+    "words": 3,
+    "freq": "common",
+    "text": "runs com analyzer",
+    "project": "p19",
+    "df": [
+      0.250816,
+      0.492954,
+      0.27511
+    ]
+  },
+  {
+    "id": 571,
+    "words": 3,
+    "freq": "common",
+    "text": "code that https",
+    "project": "p17",
+    "df": [
+      0.252626,
+      0.450968,
+      0.545992
+    ]
+  },
+  {
+    "id": 572,
+    "words": 3,
+    "freq": "common",
+    "text": "version when https",
+    "project": "p7",
+    "df": [
+      0.264268,
+      0.297982,
+      0.545992
+    ]
+  },
+  {
+    "id": 573,
+    "words": 3,
+    "freq": "common",
+    "text": "the https analyzer",
+    "project": "p27",
+    "df": [
+      0.742196,
+      0.545992,
+      0.27511
+    ]
+  },
+  {
+    "id": 574,
+    "words": 3,
+    "freq": "common",
+    "text": "this rust but",
+    "project": "p24",
+    "df": [
+      0.639232,
+      0.551752,
+      0.333492
+    ]
+  },
+  {
+    "id": 575,
+    "words": 3,
+    "freq": "common",
+    "text": "the that have",
+    "project": "p7",
+    "df": [
+      0.742196,
+      0.450968,
+      0.332812
+    ]
+  },
+  {
+    "id": 576,
+    "words": 3,
+    "freq": "common",
+    "text": "fixes running that",
+    "project": "p39",
+    "df": [
+      0.30303,
+      0.250816,
+      0.450968
+    ]
+  },
+  {
+    "id": 577,
+    "words": 3,
+    "freq": "common",
+    "text": "analyzer and the",
+    "project": "p1",
+    "df": [
+      0.27511,
+      0.558238,
+      0.742196
+    ]
+  },
+  {
+    "id": 578,
+    "words": 3,
+    "freq": "common",
+    "text": "the code you",
+    "project": "p5",
+    "df": [
+      0.742196,
+      0.252626,
+      0.29388
+    ]
+  },
+  {
+    "id": 579,
+    "words": 3,
+    "freq": "common",
+    "text": "and have cargo",
+    "project": "p2",
+    "df": [
+      0.558238,
+      0.332812,
+      0.348356
+    ]
+  },
+  {
+    "id": 580,
+    "words": 3,
+    "freq": "common",
+    "text": "version work issues",
+    "project": "p1",
+    "df": [
+      0.264268,
+      0.259496,
+      0.33641
+    ]
+  },
+  {
+    "id": 581,
+    "words": 3,
+    "freq": "common",
+    "text": "the this issues",
+    "project": "p38",
+    "df": [
+      0.742196,
+      0.639232,
+      0.33641
+    ]
+  },
+  {
+    "id": 582,
+    "words": 3,
+    "freq": "common",
+    "text": "rust github are",
+    "project": "p49",
+    "df": [
+      0.551752,
+      0.477224,
+      0.288096
+    ]
+  },
+  {
+    "id": 583,
+    "words": 3,
+    "freq": "common",
+    "text": "with should this",
+    "project": "p29",
+    "df": [
+      0.441704,
+      0.252684,
+      0.639232
+    ]
+  },
+  {
+    "id": 584,
+    "words": 3,
+    "freq": "common",
+    "text": "for rust github",
+    "project": "p16",
+    "df": [
+      0.585914,
+      0.551752,
+      0.477224
+    ]
+  },
+  {
+    "id": 585,
+    "words": 3,
+    "freq": "common",
+    "text": "for the this",
+    "project": "p35",
+    "df": [
+      0.585914,
+      0.742196,
+      0.639232
+    ]
+  },
+  {
+    "id": 586,
+    "words": 3,
+    "freq": "common",
+    "text": "can not work",
+    "project": "p22",
+    "df": [
+      0.277164,
+      0.399324,
+      0.259496
+    ]
+  },
+  {
+    "id": 587,
+    "words": 3,
+    "freq": "common",
+    "text": "cargo version from",
+    "project": "p10",
+    "df": [
+      0.348356,
+      0.264268,
+      0.300568
+    ]
+  },
+  {
+    "id": 588,
+    "words": 3,
+    "freq": "common",
+    "text": "the that for",
+    "project": "p30",
+    "df": [
+      0.742196,
+      0.450968,
+      0.585914
+    ]
+  },
+  {
+    "id": 589,
+    "words": 3,
+    "freq": "common",
+    "text": "from https this",
+    "project": "p39",
+    "df": [
+      0.300568,
+      0.545992,
+      0.639232
+    ]
+  },
+  {
+    "id": 590,
+    "words": 3,
+    "freq": "common",
+    "text": "the that used",
+    "project": "p34",
+    "df": [
+      0.742196,
+      0.450968,
+      0.413904
+    ]
+  },
+  {
+    "id": 591,
+    "words": 3,
+    "freq": "common",
+    "text": "should are have",
+    "project": "p27",
+    "df": [
+      0.252684,
+      0.288096,
+      0.332812
+    ]
+  },
+  {
+    "id": 592,
+    "words": 3,
+    "freq": "common",
+    "text": "can for and",
+    "project": "p23",
+    "df": [
+      0.277164,
+      0.585914,
+      0.558238
+    ]
+  },
+  {
+    "id": 593,
+    "words": 3,
+    "freq": "common",
+    "text": "the not from",
+    "project": "p33",
+    "df": [
+      0.742196,
+      0.399324,
+      0.300568
+    ]
+  },
+  {
+    "id": 594,
+    "words": 3,
+    "freq": "common",
+    "text": "rust running from",
+    "project": "p2",
+    "df": [
+      0.551752,
+      0.250816,
+      0.300568
+    ]
+  },
+  {
+    "id": 595,
+    "words": 3,
+    "freq": "common",
+    "text": "the https rust",
+    "project": "p41",
+    "df": [
+      0.742196,
+      0.545992,
+      0.551752
+    ]
+  },
+  {
+    "id": 596,
+    "words": 3,
+    "freq": "common",
+    "text": "the have not",
+    "project": "p29",
+    "df": [
+      0.742196,
+      0.332812,
+      0.399324
+    ]
+  },
+  {
+    "id": 597,
+    "words": 3,
+    "freq": "common",
+    "text": "use the that",
+    "project": "p48",
+    "df": [
+      0.413904,
+      0.742196,
+      0.450968
+    ]
+  },
+  {
+    "id": 598,
+    "words": 3,
+    "freq": "common",
+    "text": "this https rust",
+    "project": "p7",
+    "df": [
+      0.639232,
+      0.545992,
+      0.551752
+    ]
+  },
+  {
+    "id": 599,
+    "words": 3,
+    "freq": "common",
+    "text": "the work fixes",
+    "project": "p45",
+    "df": [
+      0.742196,
+      0.259496,
+      0.30303
+    ]
+  },
+  {
+    "id": 600,
+    "words": 3,
+    "freq": "common",
+    "text": "from are for",
+    "project": "p13",
+    "df": [
+      0.300568,
+      0.288096,
+      0.585914
+    ]
+  },
+  {
+    "id": 601,
+    "words": 3,
+    "freq": "common",
+    "text": "for version and",
+    "project": "p20",
+    "df": [
+      0.585914,
+      0.264268,
+      0.558238
+    ]
+  },
+  {
+    "id": 602,
+    "words": 3,
+    "freq": "common",
+    "text": "the are but",
+    "project": "p19",
+    "df": [
+      0.742196,
+      0.288096,
+      0.333492
+    ]
+  }
+]
