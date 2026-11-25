@@ -127,15 +127,17 @@ PARENT_MEMORY_MAX="44G"
 PARENT_CPU_WEIGHT="20"
 PARENT_IO_WEIGHT="20"
 # Muster's runners, all three, in their own child of ci.slice. Its caps hold
-# for them together: three jobs at once get 16 GB between them, not 36.
-# Muster's CI takes less than cs4471-dynamism's 24 GB: its workspace is
-# smaller, and musterd and SurrealDB share the machine. The CPU (8 cores, 16
-# threads) is shared with the other runners. ci.yml sets CARGO_BUILD_JOBS=4 to
-# keep the jobs inside this slice's memory: at 16 rustc and linker processes
-# per job, three jobs filled it on 2026-11-24, and the links stalled while the
-# page cache was evicted under them.
+# for them together: three jobs at once get 20 GB between them, not 36. A cold
+# check peaks at 6.8 GiB of anonymous memory, 9.9 GiB with the page cache its
+# linkers read (measured on the PC, 2026-11-24), and two run at once on the
+# heavy runners: 20G holds both with their page cache, where 16G left the
+# linkers under 2 GiB of it. The CPU (8 cores, 16 threads) is shared with the
+# other runners. ci.yml sets CARGO_BUILD_JOBS=4 to keep the jobs inside this
+# slice's memory: at 16 rustc and linker processes per job, three jobs filled
+# the old 16G slice on 2026-11-24, and the links stalled while the page cache
+# was evicted under them (HOST-CI-BUDGET.md).
 SLICE="ci-muster.slice"
-SLICE_MEMORY_MAX="16G"
+SLICE_MEMORY_MAX="20G"
 SLICE_TASKS_MAX="8192"
 # Where the runners ran before ci.slice: in system.slice, on their own. A rerun
 # moves each runner out of it, and stops and deletes it once it is empty.
