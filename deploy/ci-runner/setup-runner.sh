@@ -14,11 +14,15 @@
 #   gh api -X POST repos/aacruzgon/muster/actions/runners/registration-token --jq .token
 #
 # A runner takes one job at a time, so there are three, all as the same user
-# and with the same label. --instance 1 (the default) is debian-muster-ci in
-# ~/actions-runner; --instance N (2 or 3) is debian-muster-ci-N in
-# ~/actions-runner-N. Each has its own systemd unit, network namespace, /tmp,
-# cargo home and rustup home, and all run in one slice whose caps hold for
-# them together.
+# and with the label muster-ci. --instance 1 (the default) is debian-muster-ci
+# in ~/actions-runner; --instance N (2 or 3) is debian-muster-ci-N in
+# ~/actions-runner-N. Instances 1 and 2 also carry the label heavy, which
+# ci.yml's check job requires, so at most two builds of the workspace run at
+# once; deny and links run on any of the three. Each has its own systemd unit,
+# network namespace, /tmp, cargo home and rustup home, and all run in one
+# slice, ci-muster.slice, whose caps hold for them together. That slice is a
+# child of ci.slice, the budget that every project's CI on this host shares
+# (HOST-CI-BUDGET.md).
 #
 # The runners run code from every branch and every pull request, so the job
 # itself is not trusted, and the machine is protected around it:
@@ -69,11 +73,19 @@ case "$INSTANCE" in
   3) SUFFIX="-3" ;;
   *) usage ;;
 esac
+# ci.yml's check job, the workspace's build and tests, runs only on a runner
+# labelled heavy; deny and links run on any. Two heavy runners keep the
+# number of Muster builds at once, and so its share of the host's CI budget,
+# at two (HOST-CI-BUDGET.md).
+HEAVY_INSTANCES=(1 2)
 
 REPO="aacruzgon/muster"
 RUNNER_USER="muster-ci"
 RUNNER_NAME="debian-muster-ci$SUFFIX"
 RUNNER_LABELS="muster-ci"
+for heavy in "${HEAVY_INSTANCES[@]}"; do
+  if [[ "$INSTANCE" == "$heavy" ]]; then RUNNER_LABELS="muster-ci,heavy"; fi
+done
 RUNNER_VERSION="2.338.2"
 RUNNER_SHA256="baebf204307bac6193480852732f0aba2ae97b6c5597c244f4d5558390147c40"
 # rustup for the CI user. Jobs install the toolchain that rust-toolchain.toml
@@ -337,6 +349,12 @@ if [[ ! -f "$RUNNER_DIR/.runner" ]]; then
 else
   echo "already registered"
   if [[ -n "$TOKEN_FILE" ]]; then rm -f "$TOKEN_FILE"; fi
+  # A runner gets its labels when it registers. One registered before the
+  # heavy label existed gets it from a repository admin instead (README.md,
+  # Heavy and light runners).
+  if [[ "$RUNNER_LABELS" == *heavy* ]]; then
+    echo "it should carry the labels $RUNNER_LABELS: if heavy is missing, add it (README.md)"
+  fi
 fi
 # runsvc.sh sets PATH from .path. The cargo folder comes first, as on a
 # GitHub-hosted runner, so rustup's cargo and rustc win over any system copy.

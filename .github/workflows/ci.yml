@@ -2,11 +2,12 @@
 # The job names `check`, `deny` and `links` are the required status checks on `main`.
 #
 # Every job runs on the three sandboxed self-hosted runners on the Debian PC (label muster-ci,
-# deploy/ci-runner/): GitHub-hosted runners don't start this account's jobs. To run on
-# GitHub-hosted runners instead, set the repository variable CI_RUNS_ON to "ubuntu-24.04",
-# with the quotes. Each runner keeps its own CARGO_HOME, RUSTUP_HOME and CARGO_TARGET_DIR
-# (set in its systemd unit), so crates that haven't changed stay built between jobs without a
-# cache action. CARGO_INCREMENTAL=0 rebuilds a changed crate whole instead of keeping
+# deploy/ci-runner/): GitHub-hosted runners don't start this account's jobs. `check` builds the
+# workspace and needs the label heavy too, which two of the three carry; `deny` and `links` run on
+# any of them. To run on GitHub-hosted runners instead, set the repository variable CI_RUNS_ON
+# to "ubuntu-24.04", with the quotes. Each runner keeps its own CARGO_HOME, RUSTUP_HOME and
+# CARGO_TARGET_DIR (set in its systemd unit), so crates that haven't changed stay built between
+# jobs without a cache action. CARGO_INCREMENTAL=0 rebuilds a changed crate whole instead of keeping
 # incremental-compilation state, which would grow the kept target directories on every job.
 #
 # The three runners share one 16 GiB memory cap (ci-muster.slice, setup-runner.sh), inside the
@@ -15,8 +16,8 @@
 # crate that depends on SurrealDB links it, at about 0.7 GB per linker. On 2026-11-24 three
 # `check` jobs at once filled the cap, and the kernel evicted the linkers' input files from the
 # page cache as fast as they read them. The links stalled for hours and kept the whole disk busy
-# re-reading them. CARGO_BUILD_JOBS=4 keeps three jobs at 12 compiles and links between them
-# (it doesn't limit how many tests or doctests run at once), and line-tables-only debug info
+# re-reading them. CARGO_BUILD_JOBS=4 keeps the two `check` jobs at 8 compiles and links between
+# them (it doesn't limit how many tests or doctests run at once), and line-tables-only debug info
 # shrinks the objects and the linkers' memory, while test backtraces still show file and line.
 #
 # Pull request runs share a group per pull request, and a new push cancels the old run. Pushes
@@ -48,7 +49,8 @@ env:
 jobs:
   check:
     name: check
-    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","muster-ci"]') }}
+    # Only the two runners labelled heavy build the workspace, so at most two builds run at once.
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","muster-ci","heavy"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install the pinned toolchain
