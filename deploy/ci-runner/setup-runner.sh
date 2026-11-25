@@ -14,11 +14,15 @@
 #   gh api -X POST repos/aacruzgon/muster/actions/runners/registration-token --jq .token
 #
 # A runner takes one job at a time, so there are three, all as the same user
-# and with the same label. --instance 1 (the default) is debian-muster-ci in
-# ~/actions-runner; --instance N (2 or 3) is debian-muster-ci-N in
-# ~/actions-runner-N. Each has its own systemd unit, network namespace, /tmp,
-# cargo home and rustup home, and all run in one slice whose caps hold for
-# them together.
+# and with the label muster-ci. --instance 1 (the default) is debian-muster-ci
+# in ~/actions-runner; --instance N (2 or 3) is debian-muster-ci-N in
+# ~/actions-runner-N. Instances 1 and 2 also carry the label heavy, which
+# ci.yml's check job requires, so at most two builds of the workspace run at
+# once; deny and links run on any of the three. Each has its own systemd unit,
+# network namespace, /tmp, cargo home and rustup home, and all run in one
+# slice, ci-muster.slice, whose caps hold for them together. That slice is a
+# child of ci.slice, the budget that every project's CI on this host shares
+# (HOST-CI-BUDGET.md).
 #
 # The runners run code from every branch and every pull request, so the job
 # itself is not trusted, and the machine is protected around it:
@@ -49,7 +53,8 @@
 # The script can be run again: finished steps are skipped, and the hook, the
 # wrapper and the systemd settings are reinstalled. The runner is restarted
 # only when its unit or the wrapper changed, and then only once its current
-# job has finished.
+# job has finished. ci.slice is the exception: it is installed only if it is
+# missing, and never rewritten.
 set -euo pipefail
 
 usage() { echo "usage: sudo bash setup-runner.sh [--instance 1|2|3] [TOKEN_FILE]" >&2; exit 2; }
@@ -68,11 +73,19 @@ case "$INSTANCE" in
   3) SUFFIX="-3" ;;
   *) usage ;;
 esac
+# ci.yml's check job, the workspace's build and tests, runs only on a runner
+# labelled heavy; deny and links run on any. Two heavy runners keep the
+# number of Muster builds at once, and so its share of the host's CI budget,
+# at two (HOST-CI-BUDGET.md).
+HEAVY_INSTANCES=(1 2)
 
 REPO="aacruzgon/muster"
 RUNNER_USER="muster-ci"
 RUNNER_NAME="debian-muster-ci$SUFFIX"
 RUNNER_LABELS="muster-ci"
+for heavy in "${HEAVY_INSTANCES[@]}"; do
+  if [[ "$INSTANCE" == "$heavy" ]]; then RUNNER_LABELS="muster-ci,heavy"; fi
+done
 RUNNER_VERSION="2.338.2"
 RUNNER_SHA256="baebf204307bac6193480852732f0aba2ae97b6c5597c244f4d5558390147c40"
 # rustup for the CI user. Jobs install the toolchain that rust-toolchain.toml
@@ -95,21 +108,40 @@ RUNNER_MEMORY_MAX="12G"
 # Weights, not limits: CI uses idle CPU and disk freely, but yields to the user.
 RUNNER_CPU_WEIGHT="20"
 RUNNER_IO_WEIGHT="20"
-# All runners run in this slice, under system.slice like the other runners'
-# services. Its caps hold for them together: three jobs at once get 16 GB
-# between them, not 36. The server has 62 GB, and the other projects' runners
-# and services already have caps that add up to more than that (they are caps,
-# not reservations), so Muster's CI takes less than cs4471-dynamism's 24 GB:
-# its workspace is smaller, and musterd and SurrealDB share the machine. The
-# CPU (8 cores, 16 threads) is shared with the other runners. ci.yml sets
-# CARGO_BUILD_JOBS=4 to keep three jobs at once inside this slice's memory: at
-# 16 rustc and linker processes per job they filled it on 2026-11-24, and the
-# links stalled while the page cache was evicted under them. Not
-# "muster-ci.slice": a dash in a slice name is a level of the tree, so that
-# would be a child of muster.slice (systemd.slice(5)).
-SLICE="system-musterci.slice"
-SLICE_MEMORY_MAX="16G"
+# The host's CI budget: one slice for every project's CI runners on this PC,
+# with a child slice per project. A dash in a slice name is a level of the
+# tree (systemd.slice(5)), so ci-muster.slice is a child of ci.slice, and its
+# memory counts in ci.slice's too. GitHub schedules each repository's jobs on
+# its own, so without a shared parent the projects' caps only add up: on
+# 2026-11-24 they came to more than the PC's 62 GB.
+#
+# ci.slice is shared, so this script installs it only if it is missing and
+# never rewrites it: the budget is changed on the host with
+# "systemctl edit ci.slice", and the other projects' setups use the same
+# parent. MemoryHigh= is where the kernel starts reclaiming and throttling the
+# slice's processes; MemoryMax= is the hard cap, where it kills one. The gap
+# lets a burst slow CI down instead of failing a job (HOST-CI-BUDGET.md).
+PARENT_SLICE="ci.slice"
+PARENT_MEMORY_HIGH="40G"
+PARENT_MEMORY_MAX="44G"
+PARENT_CPU_WEIGHT="20"
+PARENT_IO_WEIGHT="20"
+# Muster's runners, all three, in their own child of ci.slice. Its caps hold
+# for them together: three jobs at once get 20 GB between them, not 36. A cold
+# check peaks at 6.8 GiB of anonymous memory, 9.9 GiB with the page cache its
+# linkers read (measured on the PC, 2026-11-24), and two run at once on the
+# heavy runners: 20G holds both with their page cache, where 16G left the
+# linkers under 2 GiB of it. The CPU (8 cores, 16 threads) is shared with the
+# other runners. ci.yml sets CARGO_BUILD_JOBS=4 to keep the jobs inside this
+# slice's memory: at 16 rustc and linker processes per job, three jobs filled
+# the old 16G slice on 2026-11-24, and the links stalled while the page cache
+# was evicted under them (HOST-CI-BUDGET.md).
+SLICE="ci-muster.slice"
+SLICE_MEMORY_MAX="20G"
 SLICE_TASKS_MAX="8192"
+# Where the runners ran before ci.slice: in system.slice, on their own. A rerun
+# moves each runner out of it, and stops and deletes it once it is empty.
+OLD_SLICE="system-musterci.slice"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -319,6 +351,12 @@ if [[ ! -f "$RUNNER_DIR/.runner" ]]; then
 else
   echo "already registered"
   if [[ -n "$TOKEN_FILE" ]]; then rm -f "$TOKEN_FILE"; fi
+  # A runner gets its labels when it registers. One registered before the
+  # heavy label existed gets it from a repository admin instead (README.md,
+  # Heavy and light runners).
+  if [[ "$RUNNER_LABELS" == *heavy* ]]; then
+    echo "it should carry the labels $RUNNER_LABELS: if heavy is missing, add it (README.md)"
+  fi
 fi
 # runsvc.sh sets PATH from .path. The cargo folder comes first, as on a
 # GitHub-hosted runner, so rustup's cargo and rustc win over any system copy.
@@ -338,13 +376,45 @@ for path in "$HOOK_PATH" "$NETNS_PATH"; do
   mv -f "$path.new" "$path"
 done
 
-# 7. Slice --------------------------------------------------------------------
-# A unit's MemoryMax= holds inside its slice's: cgroup v2 counts a unit's
-# memory in its slice too, and systemd reports the lower of the two as the
-# unit's EffectiveMemoryMax= (systemd.resource-control(5)).
-step "Slice $SLICE for all runners"
+# 7. Slices -------------------------------------------------------------------
+# A unit's MemoryMax= holds inside its slice's, and a slice's inside its
+# parent's: cgroup v2 counts a unit's memory in every slice above it, and
+# systemd reports the lowest cap as the unit's EffectiveMemoryMax=
+# (systemd.resource-control(5)).
+step "Slice $PARENT_SLICE for the host's CI, and $SLICE for Muster's runners"
+parent_file="/etc/systemd/system/$PARENT_SLICE"
+if [[ -e "$parent_file" ]]; then
+  echo "$PARENT_SLICE: already installed, left as it is"
+else
+  cat > "$parent_file.new" <<EOF
+# The CI budget of this whole host, shared by every project's CI runners.
+# Each project's runners run in a child slice, ci-<project>.slice, which may
+# have caps of its own; together they stay inside these.
+#
+# Installed once by aacruzgon/muster's deploy/ci-runner/setup-runner.sh, which
+# never rewrites it, and no other project's setup should either. Change the
+# budget on the host with:   sudo systemctl edit ci.slice
+# See deploy/ci-runner/HOST-CI-BUDGET.md in aacruzgon/muster.
+[Unit]
+Description=CI runners of every project on this host
+Before=slices.target
+
+[Slice]
+# The kernel reclaims and throttles from MemoryHigh, so a burst slows CI
+# down; it kills a process only at MemoryMax.
+MemoryHigh=$PARENT_MEMORY_HIGH
+MemoryMax=$PARENT_MEMORY_MAX
+CPUWeight=$PARENT_CPU_WEIGHT
+IOWeight=$PARENT_IO_WEIGHT
+EOF
+  chmod 0644 "$parent_file.new"
+  mv -f "$parent_file.new" "$parent_file"
+  echo "$PARENT_SLICE: installed"
+fi
+
 cat > "/etc/systemd/system/$SLICE" <<EOF
 # Written by muster deploy/ci-runner/setup-runner.sh
+# A child of $PARENT_SLICE, the host's CI budget (HOST-CI-BUDGET.md).
 [Unit]
 Description=CI runners for $REPO ($RUNNER_USER)
 Before=slices.target
@@ -359,7 +429,7 @@ EOF
 chmod 0644 "/etc/systemd/system/$SLICE"
 systemctl daemon-reload
 systemctl start "$SLICE"
-SLICE_CGROUP="/sys/fs/cgroup/system.slice/$SLICE"
+SLICE_CGROUP="/sys/fs/cgroup/$PARENT_SLICE/$SLICE"
 slice_memory_max="$(numfmt --from=iec "$SLICE_MEMORY_MAX")"
 # The cap the kernel applies. Until a unit runs in the slice, it may have no
 # cgroup yet; it then gets the file's caps when the first runner starts.
@@ -367,13 +437,17 @@ slice_capped() {
   [[ -r "$SLICE_CGROUP/memory.max" && "$(<"$SLICE_CGROUP/memory.max")" == "$slice_memory_max" ]]
 }
 # If a reload left the running slice on older caps, apply the file's values
-# now; --runtime writes nothing that outlives a reboot.
+# now; --runtime writes nothing that outlives a reboot. Only Muster's own
+# slice: ci.slice's values are the host's, whatever they are now.
 if [[ -d "$SLICE_CGROUP" ]] && ! slice_capped; then
   systemctl set-property --runtime "$SLICE" "MemoryMax=$SLICE_MEMORY_MAX" MemorySwapMax=0 \
     "TasksMax=$SLICE_TASKS_MAX" "CPUWeight=$RUNNER_CPU_WEIGHT" "IOWeight=$RUNNER_IO_WEIGHT"
   slice_capped || die "$SLICE is not capped at $SLICE_MEMORY_MAX"
 fi
-echo "capped at $SLICE_MEMORY_MAX for all runners together, CPU and I/O weight $RUNNER_CPU_WEIGHT"
+[[ "$(systemctl show -p Slice --value "$SLICE")" == "$PARENT_SLICE" ]] \
+  || die "$SLICE is not a child of $PARENT_SLICE"
+echo "$SLICE: capped at $SLICE_MEMORY_MAX for all runners together, CPU and I/O weight $RUNNER_CPU_WEIGHT"
+echo "$PARENT_SLICE: $(systemctl show -p MemoryHigh -p MemoryMax -p CPUWeight -p IOWeight "$PARENT_SLICE" | paste -sd ' ')"
 
 # 8. Sandbox ------------------------------------------------------------------
 # One list of settings for the unit and for the checks below, so that the
@@ -636,13 +710,47 @@ systemctl is-active --quiet "$UNIT" \
 slice_capped || die "$SLICE is not capped at $SLICE_MEMORY_MAX"
 echo "in $SLICE (all runners: $SLICE_MEMORY_MAX), this runner capped at $RUNNER_MEMORY_MAX"
 
+# 10. The slice before ci.slice ----------------------------------------------
+# An install from before ci.slice ran the runners in $OLD_SLICE. Each runner
+# leaves it when step 9 restarts it onto the new unit. Stopping a slice stops
+# every unit in it, so it is stopped and deleted only once no process is left
+# in it and no runner's unit names it: after this script has run for the last
+# of the three instances.
+old_cgroup="/sys/fs/cgroup/system.slice/$OLD_SLICE"
+if [[ -e "/etc/systemd/system/$OLD_SLICE" || -d "$old_cgroup" ]]; then
+  step "Old slice $OLD_SLICE"
+  old_procs=""
+  if [[ -d "$old_cgroup" ]]; then
+    old_procs="$(find "$old_cgroup" -name cgroup.procs -exec cat {} + 2>/dev/null || true)"
+  fi
+  # A runner unit still set to the old slice counts even while it isn't
+  # running (stopped, failed, or waiting to restart): started after the
+  # slice's file is gone, it would run in an implicit slice with no caps.
+  # list-unit-files lists units that aren't loaded too.
+  still_there=()
+  for unit in $(systemctl list-unit-files --no-legend --plain --type=service \
+      "actions.runner.${REPO//\//-}.*" | awk '{ print $1 }'); do
+    if [[ "$(systemctl show -p Slice --value "$unit")" == "$OLD_SLICE" ]]; then still_there+=("$unit"); fi
+  done
+  if [[ -n "$old_procs" || ${#still_there[@]} -gt 0 ]]; then
+    echo "still in use by: ${still_there[*]:-processes outside the runner units}"
+    echo "run this script for the other instances; the last run stops and deletes it"
+  else
+    systemctl stop "$OLD_SLICE" 2>/dev/null || true
+    rm -f "/etc/systemd/system/$OLD_SLICE"
+    systemctl daemon-reload
+    echo "empty: stopped and deleted"
+  fi
+fi
+
 step "Done"
 cat <<EOF
-Runner "$RUNNER_NAME" (instance $INSTANCE) runs as $RUNNER_USER with the label $RUNNER_LABELS.
+Runner "$RUNNER_NAME" (instance $INSTANCE) runs as $RUNNER_USER with the labels $RUNNER_LABELS.
 Check it at https://github.com/$REPO/settings/actions/runners (admin only).
 
 Service log:      journalctl -u $UNIT -f
 Hook decisions:   journalctl -t muster-ci
 Egress rule:      nft list table inet $NFT_TABLE
 All runners:      systemctl status $SLICE
+Host CI budget:   systemctl status $PARENT_SLICE    (change it: systemctl edit $PARENT_SLICE)
 EOF

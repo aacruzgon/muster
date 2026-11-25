@@ -562,14 +562,17 @@ pub(crate) fn not_implemented(task: PendingTask, operation: &'static str) -> Sto
 /// with no claim, a claim from another epoch) is [`StoreError::Invariant`] (exit 9). Both are
 /// bugs, reported loudly, and the rule is the same in reads and writes: [`Store::task`],
 /// [`Store::tasks`], [`Store::show`] and any write that reads the task return the error.
-/// [`Store::ready`] alone skips and logs such a record, and lists the rest: it is never
+/// [`Store::ready`] skips and logs such a record, and lists the rest: it is never
 /// handed out ([`NotReady::Inconsistent`]), and one bad record can't hide all the work.
+/// [`Store::changes_since`] skips and logs an event that doesn't decode, and keeps the rest
+/// of its change set: one bad event can't stall the notifier.
 ///
 /// # Whose clock
 ///
 /// Every timestamp that matters comes from `musterd`'s clock ([`WriteContext::now`]), with
-/// one exception: a task's `created_at` and `updated_at` are the database's,
-/// `VALUE time::now()` in the schema, set by SurrealDB on every write of the record
+/// two exceptions, both the database's, `VALUE time::now()` in the schema: a task's
+/// `created_at` and `updated_at`, set by SurrealDB on every write of the record, and a
+/// project's `created_at`, set when [`Store::create_project`] writes it
 /// (docs/development/rust-style.md, rule 8). `MemStore`'s clock stands in for it. Both
 /// clocks are the one PC's, so they agree.
 ///
@@ -635,10 +638,11 @@ pub trait Store: Send + Sync {
     /// doesn't matter. Each hit says where its words matched ([`SearchHit::matched`]).
     ///
     /// `text` has at least one letter or digit ([`SearchText`]), so there is always a
-    /// word to look for. A word of only punctuation among real words is dropped by the
-    /// store (the `words` analyzer would keep an ASCII one, such as `?!`, as a term of its
-    /// own, so this is the store's rule), so `relay ?!` searches for `relay` alone and the
-    /// punctuation never makes a task fail to match.
+    /// word to look for. Punctuation is dropped by the store, as the `words` analyzer's
+    /// tokenizers split it off (they would keep an ASCII run, such as `?!`, as a term of its
+    /// own, so this is the store's rule): a word of only punctuation among real words is
+    /// dropped, so `relay ?!` searches for `relay` alone, and a word's own punctuation too,
+    /// so `fail?` finds "The relay fails". Punctuation never makes a task fail to match.
     ///
     /// Hits are ranked by their summed BM25 score (`search::score`), highest first:
     /// for each word, the scores of its title, its body and its best-scoring note,
@@ -894,6 +898,10 @@ pub trait Store: Send + Sync {
     /// and drops stamps it has delivered (ADR 0004). The same call is the startup
     /// clock guard's read: a change set at or after [`Versionstamp::at`]`(now)` means
     /// the clock is behind the feed ([`muster_core::check_clock`]).
+    ///
+    /// An event that doesn't decode is skipped and logged, and its change set is returned
+    /// with the rest of its entries, so the notifier's cursor moves past it (see "Records
+    /// that break a rule" above).
     fn changes_since(
         &self,
         since: Versionstamp,
@@ -959,6 +967,10 @@ pub trait Store: Send + Sync {
         respond: Respond<'_, Project>,
     ) -> impl Future<Output = StoreResult<Written<Project>>> + Send;
     /// Adds or replaces the subscription for its address and project.
+    ///
+    /// # Errors
+    /// [`StoreError::NotFound`]`(`[`Missing::Project`]`)` when it names a project that
+    /// doesn't exist; a subscription to every project names none.
     fn subscribe(
         &self,
         ctx: &WriteContext,

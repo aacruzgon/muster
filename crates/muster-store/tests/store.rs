@@ -1,28 +1,19 @@
-//! `SurrealStore` through its public API, on an embedded `mem://` database: every `Store`
-//! method reaches its task's module and, until that task lands, refuses with its typed
-//! "not implemented" error, writing nothing. The reads (S2), the creates, edits and links
-//! (S3), the claims (S4) and the lifecycle and notes (S5) have landed; `tests/read.rs`,
-//! `tests/write.rs`, `tests/racing_links.rs`, `tests/claim.rs`, `tests/claim_matches_mem.rs`,
-//! `tests/lifecycle.rs` and `tests/lifecycle_matches_mem.rs` test them.
+//! `SurrealStore` through its public API, on an embedded `mem://` database. Every `Store`
+//! method has landed: the reads (S2), the creates, edits and links (S3), the claims (S4), the
+//! lifecycle and notes (S5), and search, the change feed, projects, subscriptions and agents
+//! (S6); `tests/read.rs`, `tests/write.rs`, `tests/racing_links.rs`, `tests/claim.rs`,
+//! `tests/claim_matches_mem.rs`, `tests/lifecycle.rs`, `tests/lifecycle_matches_mem.rs`,
+//! `tests/search.rs`, `tests/feed.rs`, `tests/feed_load.rs`, `tests/meta.rs` and
+//! `tests/meta_matches_mem.rs` test them.
 
 #[path = "support/runtime.rs"]
 mod runtime;
 
-use core::num::NonZeroU32;
-use std::collections::BTreeSet;
-
 use jiff::Timestamp;
-use muster_core::{
-    AgentId, AgentKind, ClockCheck, ExitCode, IdempotencyKey, NoticeKind, ProjectKey, ProjectName,
-    RepoMatch, SearchText, Subscription, Versionstamp,
-};
-use muster_store::PendingTask::S6;
+use muster_core::ClockCheck;
 use muster_store::migrate::{self, MigrationReport};
 use muster_store::schema::{self, MIGRATIONS};
-use muster_store::{
-    AgentReport, ConnectOptions, Connection, Credentials, NotImplemented, RequestHash,
-    SchemaVersion, Store, StoreError, StoredResponse, SurrealStore, WriteContext,
-};
+use muster_store::{ConnectOptions, Connection, Credentials, SchemaVersion, Store, SurrealStore};
 use runtime::run;
 
 fn mem() -> ConnectOptions {
@@ -38,127 +29,12 @@ async fn store() -> SurrealStore {
     SurrealStore::from_connection(conn, options).await.unwrap()
 }
 
-fn ctx() -> WriteContext {
-    WriteContext {
-        agent: "mac:w-build-3".parse().unwrap(),
-        idempotency: IdempotencyKey::new("k-1").unwrap(),
-        request_hash: RequestHash([3; 32]),
-        now: Timestamp::now(),
-    }
-}
-
-fn response<T>(_: &T) -> StoredResponse {
-    StoredResponse {
-        status: 200,
-        content_type: "application/json".to_owned(),
-        body: b"{}".to_vec(),
-    }
-}
-
-/// The task and operation a stub's error names, or a panic saying what came instead.
-fn pending<T: core::fmt::Debug>(result: Result<T, StoreError>) -> NotImplemented {
-    let e = result.unwrap_err();
-    assert_eq!(e.exit_code(), ExitCode::Unreachable, "{e:?}");
-    let StoreError::Unavailable(source) = &e else {
-        panic!("not a stub's error: {e:?}");
-    };
-    *source
-        .downcast_ref::<NotImplemented>()
-        .unwrap_or_else(|| panic!("not a stub's error: {source:?}"))
-}
-
+/// `purge_requests` on a new store: there is nothing to purge.
 #[test]
-fn every_store_method_names_the_task_that_implements_it() {
+fn a_new_store_has_no_requests_to_purge() {
     run(|| async {
         let s = store().await;
-        let c = ctx();
-        let key: ProjectKey = "uwb".parse().unwrap();
-        let agent: AgentId = "mac:w-build-3".parse().unwrap();
-        let one = NonZeroU32::MIN;
-        let now = Timestamp::now();
-        let subscription = Subscription {
-            address: "mac:alancruz-ad".parse().unwrap(),
-            project: None,
-            notices: BTreeSet::from([NoticeKind::Ready]),
-            expires_at: None,
-        };
-        let repo = RepoMatch::Remote {
-            url: "git@github.com:aacruzgon/muster.git".parse().unwrap(),
-        };
-        let report = AgentReport {
-            agent: &agent,
-            kind: AgentKind::Claude,
-            model: None,
-            run: None,
-        };
-        let text = SearchText::new("relay").unwrap();
-
-        let got = [
-            (pending(s.search(None, &text, one).await), S6, "search"),
-            (
-                pending(s.changes_since(Versionstamp::ZERO, one).await),
-                S6,
-                "changes_since",
-            ),
-            (
-                pending(s.deferrals_ended(now, now).await),
-                S6,
-                "deferrals_ended",
-            ),
-            (pending(s.projects().await), S6, "projects"),
-            (pending(s.project(&key).await), S6, "project"),
-            (
-                pending(s.project_for_repo(&repo).await),
-                S6,
-                "project_for_repo",
-            ),
-            (
-                pending(
-                    s.create_project(&c, key.clone(), ProjectName::new("uwb").unwrap(), &response)
-                        .await,
-                ),
-                S6,
-                "create_project",
-            ),
-            (
-                pending(s.map_repo(&c, &key, repo.clone(), &response).await),
-                S6,
-                "map_repo",
-            ),
-            (
-                pending(s.subscribe(&c, subscription, &response).await),
-                S6,
-                "subscribe",
-            ),
-            (
-                pending(s.unsubscribe(&c, &agent, None, &response).await),
-                S6,
-                "unsubscribe",
-            ),
-            (pending(s.subscriptions(now).await), S6, "subscriptions"),
-            (pending(s.retire_agents(now).await), S6, "retire_agents"),
-            (pending(s.touch_agent(report, now).await), S6, "touch_agent"),
-        ];
-        for (err, task, operation) in got {
-            assert_eq!(err, NotImplemented { task, operation });
-        }
-        let e = NotImplemented {
-            task: S6,
-            operation: "search",
-        };
-        assert_eq!(e.to_string(), "not implemented (S6): search");
-
-        // The keyed writes stored no idempotency record: nothing was written, so the same
-        // key again is still refused as not implemented, not replayed.
-        assert_eq!(
-            pending(s.unsubscribe(&c, &agent, None, &response).await),
-            NotImplemented {
-                task: S6,
-                operation: "unsubscribe"
-            }
-        );
-        // `purge_requests` is real: there is nothing to purge.
-        assert_eq!(s.purge_requests(now).await.unwrap(), 0);
+        assert_eq!(s.purge_requests(Timestamp::now()).await.unwrap(), 0);
     });
 }
 

@@ -6,27 +6,31 @@
 //! `schema/migrations/`, applied as `muster_admin`, may say them; they are files, not literals,
 //! and the source names them only by path.
 //!
+//! This test reads the source, so it fails before any query runs. A query's finished text,
+//! however it was built, is checked again at run time: `Tx::run`, which the store's queries go
+//! through, refuses a schema statement before sending it (`src/surreal.rs`, with its tests).
+//! The migration runner's own queries (`src/migrate.rs`) don't go through it.
+//!
 //! Test code is left out (`#[cfg(test)]` items): its fixtures are migrations and setup, which
 //! no `musterd` build carries.
 //!
-//! What it reads, and what it can't:
+//! What this test reads, and what it can't:
 //! - Each literal alone, with its escapes read (`\n`, `\x20`, `\u{20}`, a line continuation),
-//!   and each `concat!(...)` of literals and nested `concat!`s, joined, so `concat!("DEFINE ",
-//!   "TABLE x")` is caught. Rust's `concat!` takes only literals, so a const can't be split
-//!   into one; the joining of same-file `&str` consts in [`concat_at`] never meets compiling
-//!   code.
-//! - Not caught: a keyword built at run time (`format!`, `push_str`, `String` joins), one
-//!   split by another macro inside `concat!` (`stringify!`) or by a SurrealQL comment
-//!   (`DEFINE /* */ TABLE`), and text read from a file. It guards against accident, not a
-//!   determined editor: the editor role is what limits `musterd` in the end
-//!   (docs/security.md), and review reads the queries.
+//!   and each `concat!(...)` of string literals and nested `concat!`s, joined, so
+//!   `concat!("DEFINE ", "TABLE x")` is caught.
+//! - Not seen here: a keyword built at run time (`format!`, `push_str`, `String` joins, a
+//!   const of another file), one split by another macro inside `concat!` (`stringify!`) or by
+//!   a SurrealQL comment (`DEFINE /* */ TABLE`), and text read from a file. `Tx::run` sees
+//!   what each of these builds. Both guard against accident, not a determined editor: the
+//!   editor role is what limits `musterd` in the end (docs/security.md), and review reads the
+//!   queries.
 
 use std::path::{Path, PathBuf};
 
 /// The SurrealQL keywords that change the schema, each followed, in a statement, by what it
 /// defines, alters or removes.
 const VERBS: [&str; 3] = ["DEFINE", "ALTER", "REMOVE"];
-const TARGETS: [&str; 21] = [
+const TARGETS: [&str; 26] = [
     "TABLE",
     "FIELD",
     "INDEX",
@@ -48,6 +52,11 @@ const TARGETS: [&str; 21] = [
     "SCOPE",
     "TYPE",
     "OVERWRITE",
+    "NS",
+    "DB",
+    "TB",
+    "SYSTEM",
+    "EXTENSION",
 ];
 
 /// A string literal found in Rust source, with the line it starts on.
@@ -58,10 +67,9 @@ struct Literal {
 }
 
 /// What a scan of one file found: its string literals outside test code, and each
-/// `concat!` of literals and same-file `&str` consts, joined.
+/// `concat!` of string literals, joined.
 fn literals(source: &str) -> Vec<Literal> {
     let tokens = tokenize(source);
-    let consts = string_consts(&tokens);
     let mut out = Vec::new();
     let mut i = 0;
     while i < tokens.len() {
@@ -77,7 +85,7 @@ fn literals(source: &str) -> Vec<Literal> {
                 i += 1;
             }
             Token::Word(_, w) if w == "concat" => {
-                if let Some((joined, end)) = concat_at(&tokens, i, &consts) {
+                if let Some((joined, end)) = concat_at(&tokens, i) {
                     // Its parts are inside the joined text.
                     out.push(joined);
                     i = end;
@@ -92,39 +100,10 @@ fn literals(source: &str) -> Vec<Literal> {
     out
 }
 
-/// The `&str` consts of a file with a literal for a value: `const NAME: &str = "...";`,
-/// `pub(crate) const` and `static` too.
-fn string_consts(tokens: &[Token]) -> std::collections::BTreeMap<String, String> {
-    let mut out = std::collections::BTreeMap::new();
-    for (i, t) in tokens.iter().enumerate() {
-        let (Token::Word(_, kw), Some(Token::Word(_, name))) = (t, tokens.get(i + 1)) else {
-            continue;
-        };
-        if kw != "const" && kw != "static" {
-            continue;
-        }
-        // Up to the `=` of this item, then a literal and the `;`.
-        let mut j = i + 2;
-        while j < tokens.len() && tokens[j] != Token::Punct('=') && tokens[j] != Token::Semi {
-            j += 1;
-        }
-        if let (Some(Token::Punct('=')), Some(Token::Str(_, text)), Some(Token::Semi)) =
-            (tokens.get(j), tokens.get(j + 1), tokens.get(j + 2))
-        {
-            out.insert(name.clone(), text.clone());
-        }
-    }
-    out
-}
-
-/// The text of the `concat!(...)` whose name is at `i`, and the index after its `)`, when every argument is a literal, a
-/// `&str` const of the file or a nested `concat!`; `None` for any other argument, which the
-/// check can't read.
-fn concat_at(
-    tokens: &[Token],
-    i: usize,
-    consts: &std::collections::BTreeMap<String, String>,
-) -> Option<(Literal, usize)> {
+/// The text of the `concat!(...)` whose name is at `i`, and the index after its `)`, when every
+/// argument is a string literal or such a `concat!`; `None` for any other argument, such as
+/// `env!(...)` or a number.
+fn concat_at(tokens: &[Token], i: usize) -> Option<(Literal, usize)> {
     if tokens.get(i + 1) != Some(&Token::Punct('!'))
         || tokens.get(i + 2) != Some(&Token::Punct('('))
     {
@@ -139,12 +118,8 @@ fn concat_at(
     while j < tokens.len() && depth > 0 {
         match &tokens[j] {
             Token::Str(_, s) => text.push_str(s),
-            Token::Word(_, w) => match consts.get(w) {
-                Some(s) => text.push_str(s),
-                // A nested `concat` and its `!` and `(`: its arguments join into ours.
-                None if w == "concat" => {}
-                None => return None,
-            },
+            // A nested `concat`, with its `!` and `(`: its arguments join into ours.
+            Token::Word(_, w) if w == "concat" => {}
             Token::Punct('(') => depth += 1,
             Token::Punct(')') => depth -= 1,
             Token::Punct(',' | '!') => {}
@@ -463,6 +438,7 @@ fn the_check_catches_a_schema_statement() {
         fn h() { run(format!("DEFINE INDEX {} ON task FIELDS a", name)); }
         fn i() { let c = '"'; let q = '\''; let s = "REMOVE EVENT append_only ON event"; }
         fn j<'a>(x: &'a str) { run(b"DEFINE   TABLE x"); }
+        const K: &str = "remove tb x; define db y; alter system compact";
     "##;
     assert_eq!(
         findings(caught),
@@ -473,6 +449,9 @@ fn the_check_catches_a_schema_statement() {
             "6: DEFINE INDEX",
             "7: REMOVE EVENT",
             "8: DEFINE TABLE",
+            "9: REMOVE TB",
+            "9: DEFINE DB",
+            "9: ALTER SYSTEM",
         ]
     );
     let missed = r#"
@@ -494,17 +473,13 @@ fn the_check_catches_a_schema_statement() {
     assert_eq!(literals(missed).last().unwrap().text, "SELECT * FROM task");
 }
 
-/// The control for a keyword split across literals: `concat!` of literals, of consts of the
-/// same file and nested, is joined and caught; the gap that remains (run-time joins, a const
-/// from elsewhere) is the one the file's header states, and the join of text that is no
-/// statement is not a finding.
+/// The control for a keyword split across literals: `concat!` of literals, flat and nested,
+/// is joined and caught, and the join of text that is no statement is not a finding. What the
+/// join can't see is in the file's header.
 #[test]
 fn the_check_catches_a_keyword_split_across_literals_in_concat() {
     let caught = r#"
         const Q: &str = concat!("DEFINE ", "TABLE x");
-        const HEAD: &str = "ALTER ";
-        pub(crate) const TAIL: &str = "FIELD y ON z";
-        const R: &str = concat!(HEAD, TAIL);
         fn f() { run(concat!("select 1; ", concat!("remove", " ", "index i on t"))); }
         fn g() { run(concat!(
             "SELECT 1;\n",
@@ -514,12 +489,7 @@ fn the_check_catches_a_keyword_split_across_literals_in_concat() {
     "#;
     assert_eq!(
         findings(caught),
-        [
-            "2: DEFINE TABLE",
-            "5: ALTER FIELD",
-            "6: REMOVE INDEX",
-            "7: DEFINE EVENT",
-        ]
+        ["2: DEFINE TABLE", "3: REMOVE INDEX", "4: DEFINE EVENT",]
     );
     // Harmless joins, and arguments the check can't read, find nothing and don't panic.
     let missed = r#"
