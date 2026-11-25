@@ -1,0 +1,188 @@
+//! Why an admin command failed, and the exit code it ends in (docs/cli-and-api.md, "Output
+//! and exit codes"). The codes mean what they mean for `muster`: 1 bad input or a refused
+//! rule, 5 busy, 6 something that must be running can't be reached, 9 records that don't add
+//! up.
+
+use std::io;
+use std::path::PathBuf;
+
+use muster_core::ExitCode;
+use muster_store::StoreError;
+use muster_store::migrate::MigrateError;
+
+use crate::admin::define_users::PasswordFileError;
+use crate::admin::socket::SocketError;
+use crate::admin::sql::SqlError;
+use crate::admin::surreal_cli::SurrealCliError;
+use crate::admin::verify::VerifyError;
+use crate::config::ConfigError;
+
+/// An admin command's failure.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub(crate) enum AdminError {
+    /// `musterd.toml` can't be used.
+    #[error("reading the configuration")]
+    Config(#[from] ConfigError),
+    /// A password file can't be used.
+    #[error(transparent)]
+    Password(#[from] PasswordFileError),
+    /// The admin socket can't be used, or what it answered.
+    #[error(transparent)]
+    Socket(#[from] SocketError),
+    /// The command needs `musterd` stopped, and its admin socket answers.
+    #[error("musterd's admin socket {} answers: stop `musterd` first", .socket.display())]
+    MusterdRunning {
+        /// The socket.
+        socket: PathBuf,
+    },
+    /// `musterd`, asked over its socket, refused or failed.
+    #[error("musterd refused: {message}")]
+    Refused {
+        /// The exit code it gave.
+        code: ExitCode,
+        /// Why.
+        message: String,
+    },
+    /// A request to SurrealDB's HTTP API failed.
+    #[error(transparent)]
+    Sql(#[from] SqlError),
+    /// The `surreal` command failed.
+    #[error(transparent)]
+    Surreal(#[from] SurrealCliError),
+    /// A store call failed.
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    /// The clock is behind the change feed, so nothing may be written (ADR 0004).
+    #[error("the clock is behind the change feed; writes are refused until it passes it")]
+    ClockBehind,
+    /// There is no `$HOME` to put the pre-migration export under.
+    #[error("HOME isn't set, so there is nowhere to write the export")]
+    NoHome,
+    /// The export `restore-test` was given can't be read.
+    #[error("can't read the export {}", .path.display())]
+    Export {
+        /// The file.
+        path: PathBuf,
+        /// What the operating system said.
+        #[source]
+        source: io::Error,
+    },
+    /// The directory for the export can't be made, or the export put in it.
+    #[error("can't write the export at {}", .path.display())]
+    ExportFile {
+        /// The file or directory.
+        path: PathBuf,
+        /// What the operating system said.
+        #[source]
+        source: io::Error,
+    },
+    /// A migration run stopped. The export taken before it holds the database as it was.
+    #[error("the migration failed; the export taken before it is at {}", .export.display())]
+    Migrate {
+        /// The export.
+        export: PathBuf,
+        /// Why the runner stopped.
+        #[source]
+        source: MigrateError,
+    },
+    /// The database can't be checked.
+    #[error(transparent)]
+    Verify(#[from] VerifyError),
+    /// The database failed its checks, which have been printed.
+    #[error("verify found {findings} problem(s)")]
+    ChecksFailed {
+        /// How many checks failed.
+        findings: usize,
+    },
+    /// The command's output couldn't be written.
+    #[error("can't write the output")]
+    Output(#[source] io::Error),
+}
+
+impl AdminError {
+    /// The exit code the command ends in.
+    pub(crate) fn exit_code(&self) -> ExitCode {
+        match self {
+            Self::Socket(e) => e.exit_code(),
+            Self::Refused { code, .. } => *code,
+            Self::Sql(e) => e.exit_code(),
+            Self::Store(e) => e.exit_code(),
+            Self::ClockBehind => ExitCode::Busy,
+            Self::Migrate { source, .. } => match source {
+                MigrateError::Unavailable(_) => ExitCode::Unreachable,
+                _ => ExitCode::BadInput,
+            },
+            Self::Verify(e) => e.exit_code(),
+            Self::ChecksFailed { .. } | Self::Output(_) => ExitCode::Internal,
+            Self::Config(_)
+            | Self::Password(_)
+            | Self::MusterdRunning { .. }
+            | Self::Surreal(_)
+            | Self::NoHome
+            | Self::Export { .. }
+            | Self::ExportFile { .. } => ExitCode::BadInput,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_failure_ends_in_its_exit_code() {
+        let socket = PathBuf::from("/run/user/1000/musterd/admin.sock");
+        let table = [
+            (
+                AdminError::MusterdRunning {
+                    socket: socket.clone(),
+                },
+                ExitCode::BadInput,
+            ),
+            (
+                AdminError::Refused {
+                    code: ExitCode::Busy,
+                    message: "later".to_owned(),
+                },
+                ExitCode::Busy,
+            ),
+            (AdminError::Store(StoreError::Busy), ExitCode::Busy),
+            (
+                AdminError::Store(StoreError::Unavailable("down".into())),
+                ExitCode::Unreachable,
+            ),
+            (AdminError::ClockBehind, ExitCode::Busy),
+            (
+                AdminError::Migrate {
+                    export: socket.clone(),
+                    source: MigrateError::BadRecord,
+                },
+                ExitCode::BadInput,
+            ),
+            (
+                AdminError::Migrate {
+                    export: socket,
+                    source: MigrateError::Unavailable("down".into()),
+                },
+                ExitCode::Unreachable,
+            ),
+            (AdminError::ChecksFailed { findings: 1 }, ExitCode::Internal),
+            (AdminError::NoHome, ExitCode::BadInput),
+        ];
+        for (error, code) in table {
+            assert_eq!(error.exit_code(), code, "{error}");
+        }
+    }
+
+    #[test]
+    fn a_refusal_to_migrate_says_to_stop_musterd_first() {
+        let error = AdminError::MusterdRunning {
+            socket: PathBuf::from("/x/admin.sock"),
+        };
+        assert!(
+            error.to_string().contains("stop `musterd` first"),
+            "{error}"
+        );
+    }
+}

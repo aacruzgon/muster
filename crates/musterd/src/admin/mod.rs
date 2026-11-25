@@ -5,26 +5,70 @@
 //! D1 declares the subcommands and their dispatch, so D5 fills [`run`] and this directory
 //! without editing `lib.rs` or `main.rs`. D5 may add subcommands here and in its own
 //! modules.
+//!
+//! | Command | Module | Connects |
+//! | --- | --- | --- |
+//! | `migrate` | `migrate` | as `muster_admin`, with `musterd` stopped |
+//! | `verify` | `verify` | as `muster_admin` |
+//! | `expire-all` | `expire` | the socket, or `--direct` as `muster_admin` |
+//! | `restore-test` | `restore_test` | a throwaway server of its own |
+//! | `define-users` | `define_users` | as root |
+//! | `token rotate` | `tokens` | the socket |
+//!
+//! A command ends in the exit code `muster` gives the same trouble: 0, 1 for bad input or a
+//! refused rule, 5 busy, 6 for a server that can't be reached (`musterd` or SurrealDB), and
+//! 9 when records don't add up, a failed `verify` included.
 
+mod define_users;
+mod env;
+mod error;
+mod expire;
+mod migrate;
+mod restore_test;
+mod socket;
+mod sql;
+mod surreal_cli;
+mod tokens;
+mod verify;
+
+use std::fmt;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use anyhow::Context;
 use clap::Subcommand;
-use muster_core::Machine;
-use muster_store::Store;
+use muster_core::{ExitCode as Exit, Machine};
+use muster_store::{ConnectOptions, Credentials, Password, Store};
+
+pub use tokens::load_machine_tokens;
+pub use verify::Manifest;
 
 use crate::AppState;
 use crate::auth::MachineTokens;
+use crate::config::{Config, expand_home};
+use define_users::{DatabaseUser, PasswordFileError, Secret};
+use env::Env;
+use error::AdminError;
+use sql::Endpoint;
+
+/// The namespace Muster's database is in (docs/security.md).
+const NAMESPACE: &str = "muster";
+/// Muster's database.
+const DATABASE: &str = "main";
+/// SurrealDB's root user, as the unit creates it (docs/operations.md).
+const ROOT_USER: &str = "root";
 
 /// `musterd admin`.
 #[derive(Debug, Subcommand)]
 pub enum Admin {
     /// Apply the missing schema migrations in order, after taking an export (direct,
-    /// as `muster_admin`).
+    /// as `muster_admin`). Refused while `musterd` runs.
     Migrate,
-    /// Check a restored database: counts match the manifest, every edge points at a
-    /// task, no task is in progress without a claim (direct, as `muster_admin`).
+    /// Check a restored database: counts match the manifest, every field fits the schema,
+    /// every edge points at a task, no task is in progress without a claim (direct, as
+    /// `muster_admin`).
     Verify {
         /// The export's manifest.
         #[arg(long)]
@@ -48,6 +92,9 @@ pub enum Admin {
     /// Define the `musterd`, `muster_admin` and `muster_backup` database users from
     /// their password files, as root: at setup, and after every restore (direct, as
     /// root, with `/etc/muster/root.pass`).
+    ///
+    /// Run it with `sudo`, and name your `musterd.toml` with `--config`: `musterd.pass`,
+    /// `admin.pass` and `backup.pass` are read from its directory.
     DefineUsers,
     /// Machine tokens.
     #[command(subcommand)]
@@ -58,45 +105,162 @@ pub enum Admin {
 #[derive(Debug, Subcommand)]
 pub enum TokenCommand {
     /// Issue a new token for a machine; the old one stops working at once (socket).
+    ///
+    /// The token is printed alone on standard output, and nowhere else.
     Rotate {
         /// The machine, such as `mac`.
         machine: Machine,
     },
 }
 
+/// What the direct commands read from `musterd.toml` and its directory.
+#[derive(Debug)]
+struct Setup {
+    config: Config,
+    /// The configuration file's directory, where the password files are.
+    directory: PathBuf,
+}
+
+impl Setup {
+    fn load(path: &Path, env: &Env) -> Result<Self, AdminError> {
+        let path = expand_home(path, env.home.as_deref())?;
+        let config = Config::load(&path)?;
+        let directory = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new("."))
+            .to_owned();
+        Ok(Self { config, directory })
+    }
+
+    /// Where SurrealDB listens.
+    fn endpoint(&self) -> Result<Endpoint, AdminError> {
+        Ok(Endpoint::parse(&self.config.database_url).map_err(sql::SqlError::from)?)
+    }
+
+    /// `user`'s password, from its file beside the configuration.
+    fn password(&self, user: DatabaseUser) -> Result<Secret, PasswordFileError> {
+        define_users::read_password(&self.directory.join(user.password_file))
+    }
+
+    /// How the store connects to Muster's database as `user`.
+    fn connect_options(&self, user: DatabaseUser, password: &Secret) -> ConnectOptions {
+        ConnectOptions::new(
+            self.config.database_url.as_str(),
+            NAMESPACE,
+            DATABASE,
+            Credentials::Database {
+                username: user.name.to_owned(),
+                password: Password::new(password.expose()),
+            },
+        )
+    }
+}
+
+/// Writes one line of a command's output.
+fn write_line(out: &mut impl Write, line: fmt::Arguments<'_>) -> Result<(), AdminError> {
+    writeln!(out, "{line}").map_err(AdminError::Output)
+}
+
+/// Refuses while `musterd` runs, which its admin socket answering shows.
+async fn require_stopped(env: &Env) -> Result<(), AdminError> {
+    let socket = socket::path_in(env)?;
+    match socket::probe(&socket).await? {
+        socket::Probe::Silent => Ok(()),
+        socket::Probe::Answers => Err(AdminError::MusterdRunning { socket }),
+    }
+}
+
+/// Carries `command` out in `env`, writing its output to `out` and what isn't output to
+/// `notes`.
+async fn execute(
+    command: &Admin,
+    config: &Path,
+    env: &Env,
+    out: &mut impl Write,
+    notes: &mut impl Write,
+) -> Result<(), AdminError> {
+    let setup = || Setup::load(config, env);
+    match command {
+        Admin::Migrate => migrate::run(&setup()?, env, out).await,
+        Admin::Verify { manifest } => verify::command(&setup()?, manifest, out).await,
+        Admin::ExpireAll { direct: true } => expire::direct(&setup()?, env, out).await,
+        Admin::ExpireAll { direct: false } => expire::over_socket(env, out).await,
+        Admin::RestoreTest { file, manifest } => restore_test::run(env, file, manifest, out).await,
+        Admin::DefineUsers => define_users::run(&setup()?, env, out).await,
+        Admin::Token(TokenCommand::Rotate { machine }) => {
+            tokens::command(env, machine, out, notes).await
+        }
+    }
+}
+
 /// Runs an admin command. `config` is the path of `musterd.toml`.
 ///
+/// A command that fails with exit code 1 is the returned error, which `musterd` prints; one
+/// that fails with another code is printed here and ends in it.
+///
 /// # Errors
-/// Until D5, always: the commands aren't built.
+/// When the command fails with bad input or a refused rule, or the runtime can't start.
 pub fn run(command: &Admin, config: &Path) -> anyhow::Result<ExitCode> {
-    let _ = config;
-    anyhow::bail!("`musterd admin` isn't built yet (roadmap task D5): {command:?}")
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("starting the async runtime")?;
+    let result = runtime.block_on(execute(
+        command,
+        config,
+        &Env::from_process(),
+        &mut std::io::stdout(),
+        &mut std::io::stderr(),
+    ));
+    ended(result)
+}
+
+/// How the process ends after a command.
+fn ended(result: Result<(), AdminError>) -> anyhow::Result<ExitCode> {
+    match result {
+        Ok(()) => Ok(ExitCode::SUCCESS),
+        Err(error) => match error.exit_code() {
+            Exit::BadInput => Err(error.into()),
+            code => {
+                eprintln!("musterd: {:#}", anyhow::Error::new(error));
+                Ok(ExitCode::from(code.code()))
+            }
+        },
+    }
 }
 
 /// The admin socket, `$XDG_RUNTIME_DIR/musterd/admin.sock`, served by the running
 /// `musterd` beside the API (docs/topology.md, "Addresses and ports"): `expire-all` over
 /// the store, and `token rotate`, which swaps a hash in `tokens` (the API's own, so the old
 /// token stops working at once) and in the file. [`crate::serve_with_store`] runs it beside
-/// the API and drops it when the API stops; if it returns first, with an error or without,
-/// the server stops too. D5 fills it.
+/// the API and drops it when the API stops, which removes the socket; if it returns first,
+/// with an error or without, the server stops too.
+///
+/// Without `XDG_RUNTIME_DIR`, which systemd sets for every user unit, there is nowhere to
+/// put the socket: it logs an error and waits, and the server runs without one, so the
+/// socket commands fail and `migrate` refuses, since it can't tell whether `musterd` runs.
+/// While another process listens on the socket, it waits for it to stop.
 ///
 /// # Errors
-/// Until D5, never: there is no socket yet, and it waits until the server stops.
+/// When the socket can't be set up.
 pub async fn serve_socket<S: Store + 'static>(
     state: AppState<S>,
     tokens: Arc<MachineTokens>,
 ) -> anyhow::Result<()> {
-    let _ = (state, tokens);
-    std::future::pending().await
+    serve_socket_in(&Env::from_process(), state, tokens).await
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_command_that_isnt_built_says_so_and_fails() {
-        let err = run(&Admin::Migrate, Path::new("musterd.toml")).unwrap_err();
-        assert!(err.to_string().contains("D5"), "{err}");
+async fn serve_socket_in<S: Store + 'static>(
+    env: &Env,
+    state: AppState<S>,
+    tokens: Arc<MachineTokens>,
+) -> anyhow::Result<()> {
+    match socket::path_in(env) {
+        Ok(path) => Ok(socket::serve(&path, state, tokens).await?),
+        Err(error) => {
+            tracing::error!(%error, "serving no admin socket");
+            std::future::pending().await
+        }
     }
 }

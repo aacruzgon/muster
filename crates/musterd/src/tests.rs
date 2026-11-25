@@ -414,12 +414,23 @@ fn the_command_surface_is_declared_and_parses() {
 
 #[test]
 fn admin_commands_dispatch_into_the_admin_module() {
-    let cli = Cli::try_parse_from(["musterd", "admin", "migrate"]).unwrap();
+    let config = "/nonexistent/musterd.toml";
+    let args = [
+        "musterd",
+        "--config",
+        config,
+        "admin",
+        "verify",
+        "--manifest",
+        "m.json",
+    ];
+    let cli = Cli::try_parse_from(args).unwrap();
     let Command::Admin(command) = cli.command else {
         panic!("not an admin command");
     };
+    // The command reached the admin module, which reads the configuration first.
     let err = admin::run(&command, &cli.config).unwrap_err();
-    assert!(err.to_string().contains("D5"), "{err}");
+    assert!(format!("{err:#}").contains(config), "{err:#}");
 }
 
 // ---- The health checks --------------------------------------------------------------
