@@ -1,101 +1,567 @@
 //! Close, block (with `--force`), unblock, reopen, defer and notes, with the dependants' and
-//! children's `rev` bumps (docs/concurrency.md, "Write skew"). Roadmap task **S5** fills
-//! these in; each is a stub until then.
+//! children's `rev` bumps (docs/concurrency.md, "Write skew"). Roadmap task **S5**.
 //!
-//! Until then each stub runs its operation's transaction, as S5 will (a read-only one for a
-//! read, [`SurrealStore::write_once`] for a keyed write), with a body that refuses with
-//! [`crate::NotImplemented`], so nothing is written.
+//! Each operation reads the task inside its own transaction through the store's one task
+//! reader ([`stored_task`]), so a record that breaks an invariant is [`StoreError::Invariant`]
+//! (exit 9). It asks `muster-core` for the decision ([`decide_holder_action`] for a close or a
+//! block, [`transition`] for the rest), writes what the decision says, `last_claim` included,
+//! as given, and records its events: this module holds no lifecycle rule.
+//!
+//! - **The task record.** Every write here writes the task with its next `rev`, so it conflicts
+//!   with any other write of the task: a claim, a renewal, an edit, a link of it.
+//! - **Dependants and children.** Close bumps `rev` on each direct dependant (`blocks` edges
+//!   out of the task); block and reopen on each direct dependant and child (`parent_of` edges
+//!   out of it); defer on each direct child only, since a deferred task is still `open` and
+//!   blocks its dependants as before. A claim of any of them read the task's status, or its
+//!   deferral, in its snapshot, so the bump makes the two conflict and the claim's retry reads
+//!   the new state (P0.5). A task that is both a dependant and a child is bumped once.
+//! - **Revive in passing.** A holder whose expired claim the reaper hasn't seen taken over can
+//!   still close or block ([`HolderDecision::Revive`]): a `revived` event, whose `after` names
+//!   the claim's agent and epoch and no `lease_until` (its lease isn't known), comes before the
+//!   action's event, which takes it as its `before`. The revived claim ends in the same commit,
+//!   so it is never stored.
+//! - **`--force`** takes a claim back: the decision carries the holder's claim as released, the
+//!   event names the caller, and `before` names the holder.
+//! - **Notes.** A note takes its `note_added` event's place, the same `task_rev` and `task_seq`,
+//!   so a task's notes read back in commit order whatever the clock did. A close writes its
+//!   report as a [`NoteKind::Report`] note, and a reopen its reason as a [`NoteKind::Progress`]
+//!   note, each the commit's last event about the task.
+//! - **Events.** `before` and `after` are each built as one `serde_json::Value` and bound whole,
+//!   so a JSON `null` (a deferral cleared, or one set where there was none) is stored as `NULL`
+//!   and keeps its key; a snapshot names a claim by its agent, epoch and lease end, never its
+//!   token.
+//!
+//! The task's facts, its next revision, its `last_claim` and its events and notes are written
+//! by the helpers in [`crate::commit`], which the claims share.
 
 use jiff::Timestamp;
-use muster_core::{Note, NoteKind, Task, TaskId};
+use muster_core::{
+    Action, AgentId, Blocked, BlockedOn, Closure, Credential, EventVerb, HolderAction,
+    HolderDecision, InvariantViolation, LeaseLost, Note, NoteKind, Outcome, Status, Task, TaskId,
+    TaskState, assess, decide_holder_action, transition,
+};
+use serde_json::{Value as Json, json};
+use surrealdb::types::{Object, RecordId, SurrealValue, Value};
 
-use crate::surreal::{SurrealStore, pending};
-use crate::{BlockRequest, CloseRequest, PendingTask, Respond, StoreResult, WriteContext, Written};
+use crate::commit::{
+    Commit, Loaded, Place, changed, last_claim_value, load, state_json, task_record, wire,
+};
+use crate::read::stored_task;
+use crate::surreal::{Fail, Param, Stmt, SurrealStore, Tx, to_datetime};
+use crate::{
+    BlockRequest, CloseRequest, Missing, Respond, StoreError, StoreResult, WriteContext, Written,
+};
 
-/// [`crate::Store::close`]. Stub until **S5**.
+const TASK: Param = Param::new("task");
+const STATUS: Param = Param::new("status");
+const BLOCKED: Param = Param::new("blocked");
+const OUTCOME: Param = Param::new("outcome");
+const REPORT: Param = Param::new("report");
+const LAST_CLAIM: Param = Param::new("last_claim");
+const DEFER_UNTIL: Param = Param::new("defer_until");
+const REV: Param = Param::new("rev");
+
+/// A task alone, for the writes whose decision needs only its status.
+const READ: &str = "SELECT *, record::id(id) AS key FROM ONLY $task";
+
+/// The task's status and what the status carries, after a close, a block, an unblock or a
+/// reopen: none of them leaves a claim.
+const SETTLE: &str = "UPDATE ONLY $task SET status = $status, claim = NONE, blocked = $blocked, \
+    outcome = $outcome, report = $report, last_claim = $last_claim, rev = $rev RETURN NONE";
+
+/// The task's deferral, set or cleared.
+const DEFER: &str = "UPDATE ONLY $task SET defer_until = $defer_until, rev = $rev RETURN NONE";
+
+/// Only the task's `rev`: a note attached.
+const TOUCH: &str = "UPDATE ONLY $task SET rev = $rev RETURN NONE";
+
+/// The `duplicates` edges that leave the task, read through the graph so only its own edges
+/// are read.
+const DUPLICATE_EDGE: &str = "SELECT VALUE id FROM $task->duplicates LIMIT 1";
+
+/// The `rev` bumps on the tasks whose readiness the task's change can decide. `$task->blocks->task`
+/// are its direct dependants, `$task->parent_of->task` its direct children; the union is bumped
+/// once each.
+const BUMP_DEPENDANTS: &str = "LET $bumped = array::distinct($task->blocks->task); \
+    UPDATE $bumped SET rev += 1 RETURN NONE;";
+const BUMP_DEPENDANTS_AND_CHILDREN: &str = "LET $bumped = array::distinct(\
+    array::concat($task->blocks->task, $task->parent_of->task)); \
+    UPDATE $bumped SET rev += 1 RETURN NONE;";
+const BUMP_CHILDREN: &str = "LET $bumped = array::distinct($task->parent_of->task); \
+    UPDATE $bumped SET rev += 1 RETURN NONE;";
+
+// ---------------------------------------------------------------------------------------------
+// The operations
+// ---------------------------------------------------------------------------------------------
+
+/// [`crate::Store::close`]: decided by [`decide_holder_action`]; the report, if any, is also a
+/// [`NoteKind::Report`] note in the same commit, and each direct dependant's `rev` is bumped.
 pub(crate) async fn close(
     store: &SurrealStore,
     ctx: &WriteContext,
-    _request: CloseRequest,
+    request: CloseRequest,
     respond: Respond<'_, Task>,
 ) -> StoreResult<Written<Task>> {
+    let request = &request;
     store
         .write_once(ctx, respond, |tx| async move {
-            (tx, Err(pending(PendingTask::S5, "close")))
+            let result = async {
+                let by = Commit::agent(ctx)?;
+                let loaded = load(&tx, &request.task).await?;
+                let op = HolderOp::Close {
+                    outcome: request.outcome,
+                    report: request.report.clone(),
+                };
+                let mut place = holder_action(&tx, &by, &loaded, &op, &request.credential).await?;
+                if let Some(report) = &request.report {
+                    let _ = write_note(&tx, &by, &mut place, &ctx.agent, NoteKind::Report, report)
+                        .await?;
+                }
+                read(&tx, &request.task).await
+            }
+            .await;
+            (tx, result)
         })
         .await
 }
 
-/// [`crate::Store::block`]. Stub until **S5**.
+/// [`crate::Store::block`]: decided by [`decide_holder_action`]; each direct dependant's and
+/// child's `rev` is bumped.
 pub(crate) async fn block(
     store: &SurrealStore,
     ctx: &WriteContext,
-    _request: BlockRequest,
+    request: BlockRequest,
     respond: Respond<'_, Task>,
 ) -> StoreResult<Written<Task>> {
+    let request = &request;
     store
         .write_once(ctx, respond, |tx| async move {
-            (tx, Err(pending(PendingTask::S5, "block")))
+            let result = async {
+                let by = Commit::agent(ctx)?;
+                let loaded = load(&tx, &request.task).await?;
+                let op = HolderOp::Block {
+                    on: request.on,
+                    reason: request.reason.clone(),
+                };
+                let _ = holder_action(&tx, &by, &loaded, &op, &request.credential).await?;
+                read(&tx, &request.task).await
+            }
+            .await;
+            (tx, result)
         })
         .await
 }
 
-/// [`crate::Store::unblock`]. Stub until **S5**.
+/// [`crate::Store::unblock`]: `blocked` back to `open`, its `last_claim` as it was.
 pub(crate) async fn unblock(
     store: &SurrealStore,
     ctx: &WriteContext,
-    _task: &TaskId,
+    task: &TaskId,
     respond: Respond<'_, Task>,
 ) -> StoreResult<Written<Task>> {
     store
         .write_once(ctx, respond, |tx| async move {
-            (tx, Err(pending(PendingTask::S5, "unblock")))
+            let result = async {
+                let by = Commit::agent(ctx)?;
+                let old = read(&tx, task).await?;
+                let _ = reopen_as(&tx, &by, &old, Action::Unblock, EventVerb::Unblocked).await?;
+                read(&tx, task).await
+            }
+            .await;
+            (tx, result)
         })
         .await
 }
 
-/// [`crate::Store::reopen`]. Stub until **S5**.
+/// [`crate::Store::reopen`]: `closed` back to `open`, its outcome and report cleared, `why` a
+/// [`NoteKind::Progress`] note, and each direct dependant's and child's `rev` bumped.
 pub(crate) async fn reopen(
     store: &SurrealStore,
     ctx: &WriteContext,
-    _task: &TaskId,
-    _why: String,
+    task: &TaskId,
+    why: String,
     respond: Respond<'_, Task>,
 ) -> StoreResult<Written<Task>> {
+    let why = &why;
     store
         .write_once(ctx, respond, |tx| async move {
-            (tx, Err(pending(PendingTask::S5, "reopen")))
+            let result = async {
+                let by = Commit::agent(ctx)?;
+                let old = read(&tx, task).await?;
+                let mut place =
+                    reopen_as(&tx, &by, &old, Action::Reopen, EventVerb::Reopened).await?;
+                let _ =
+                    write_note(&tx, &by, &mut place, &ctx.agent, NoteKind::Progress, why).await?;
+                Bump::DependantsAndChildren.run(&tx, task).await?;
+                read(&tx, task).await
+            }
+            .await;
+            (tx, result)
         })
         .await
 }
 
-/// [`crate::Store::defer`]. Stub until **S5**.
+/// [`crate::Store::defer`]: an `open` task's deferral set, or cleared with `None`, and each
+/// direct child's `rev` bumped.
 pub(crate) async fn defer(
     store: &SurrealStore,
     ctx: &WriteContext,
-    _task: &TaskId,
-    _until: Option<Timestamp>,
+    task: &TaskId,
+    until: Option<Timestamp>,
     respond: Respond<'_, Task>,
 ) -> StoreResult<Written<Task>> {
     store
         .write_once(ctx, respond, |tx| async move {
-            (tx, Err(pending(PendingTask::S5, "defer")))
+            let result = async {
+                let by = Commit::agent(ctx)?;
+                let old = read(&tx, task).await?;
+                let _ = transition(old.status(), Action::Defer).map_err(StoreError::from)?;
+                let new = changed(&old, |p| p.defer_until = until)?;
+                let defer_until = match until {
+                    Some(t) => to_datetime(t)?.into_value(),
+                    None => Value::None,
+                };
+                tx.run(
+                    Stmt::new(DEFER)
+                        .bind(TASK, task_record(task))
+                        .bind(DEFER_UNTIL, defer_until)
+                        .bind(REV, new.rev.get()),
+                )
+                .await?;
+                let mut place = Place::of(&new);
+                // `null`, never an absent key, for no deferral: the event shows what changed.
+                by.event(
+                    &tx,
+                    &mut place,
+                    EventVerb::Deferred,
+                    Some(json!({"defer_until": old.defer_until})),
+                    Some(json!({"defer_until": until})),
+                )
+                .await?;
+                Bump::Children.run(&tx, task).await?;
+                read(&tx, task).await
+            }
+            .await;
+            (tx, result)
         })
         .await
 }
 
-/// [`crate::Store::add_note`]. Stub until **S5**.
+/// [`crate::Store::add_note`]: the note, by the requesting agent, with its `note_added` event,
+/// the task's `rev` bumped.
 pub(crate) async fn add_note(
     store: &SurrealStore,
     ctx: &WriteContext,
-    _task: &TaskId,
-    _kind: NoteKind,
-    _body: String,
+    task: &TaskId,
+    kind: NoteKind,
+    body: String,
     respond: Respond<'_, Note>,
 ) -> StoreResult<Written<Note>> {
+    let body = &body;
     store
         .write_once(ctx, respond, |tx| async move {
-            (tx, Err(pending(PendingTask::S5, "add_note")))
+            let result = async {
+                let by = Commit::agent(ctx)?;
+                let old = read(&tx, task).await?;
+                let new = changed(&old, |_| {})?;
+                tx.run(
+                    Stmt::new(TOUCH)
+                        .bind(TASK, task_record(task))
+                        .bind(REV, new.rev.get()),
+                )
+                .await?;
+                let mut place = Place::of(&new);
+                write_note(&tx, &by, &mut place, &ctx.agent, kind, body).await
+            }
+            .await;
+            (tx, result)
         })
         .await
+}
+
+// ---------------------------------------------------------------------------------------------
+// The decisions, applied
+// ---------------------------------------------------------------------------------------------
+
+/// What a close or a block does, apart from who may do it.
+enum HolderOp {
+    Close {
+        outcome: Outcome,
+        report: Option<String>,
+    },
+    Block {
+        on: BlockedOn,
+        reason: String,
+    },
+}
+
+impl HolderOp {
+    const fn action(&self) -> HolderAction {
+        match self {
+            Self::Close { outcome, .. } => HolderAction::Close(*outcome),
+            Self::Block { .. } => HolderAction::Block,
+        }
+    }
+
+    const fn verb(&self) -> EventVerb {
+        match self {
+            Self::Close { .. } => EventVerb::Closed,
+            Self::Block { .. } => EventVerb::Blocked,
+        }
+    }
+
+    /// Whose `rev` the action bumps beside the task's.
+    const fn bump(&self) -> Bump {
+        match self {
+            Self::Close { .. } => Bump::Dependants,
+            Self::Block { .. } => Bump::DependantsAndChildren,
+        }
+    }
+
+    /// The state the action leaves, once its decision says the task moves to `to`.
+    fn state(&self, to: Status, now: Timestamp) -> Result<TaskState, Fail> {
+        match (self, to) {
+            (Self::Close { outcome, report }, Status::Closed) => Ok(TaskState::Closed(Closure {
+                outcome: *outcome,
+                report: report.clone(),
+            })),
+            (Self::Block { on, reason }, Status::Blocked) => Ok(TaskState::Blocked(Blocked {
+                reason: reason.clone(),
+                on: *on,
+                since: now,
+            })),
+            _ => Err(LifecycleFailure::Decision.into()),
+        }
+    }
+}
+
+/// Applies [`decide_holder_action`]'s decision for a close or a block of `loaded`, presenting
+/// `credential`, and returns where the commit's next event about the task goes. A close as
+/// `duplicate` needs a `duplicates` edge from the task.
+async fn holder_action(
+    tx: &Tx,
+    by: &Commit,
+    loaded: &Loaded,
+    op: &HolderOp,
+    credential: &Credential,
+) -> Result<Place, Fail> {
+    let old = &loaded.task;
+    let readiness = assess(&loaded.facts(by.now));
+    let decision = decide_holder_action(op.action(), credential, old, readiness, by.now)
+        .map_err(StoreError::from)?;
+    if matches!(
+        op,
+        HolderOp::Close {
+            outcome: Outcome::Duplicate,
+            ..
+        }
+    ) && !has_duplicate_edge(tx, &old.id).await?
+    {
+        return Err(StoreError::DuplicateWithoutEdge.into());
+    }
+    let (before, to, last_claim, revived) = match decision {
+        HolderDecision::Apply { to, last_claim } => (state_json(old), to, last_claim, None),
+        // The holder is named by `before`, which carries the claim being ended.
+        HolderDecision::Force { to, last_claim, .. } => {
+            (state_json(old), to, Some(last_claim), None)
+        }
+        HolderDecision::Revive { to, last_claim } => {
+            let Some(last) = old.last_claim() else {
+                return Err(StoreError::LeaseLost(LeaseLost::UnknownToken).into());
+            };
+            let revived = json!({
+                "status": Status::InProgress,
+                "claim": {"agent": last.agent, "epoch": last.epoch},
+            });
+            (revived.clone(), to, last_claim, Some(revived))
+        }
+        // Only a release ends a claim the reaper already ended without acting.
+        HolderDecision::ReleaseExpired { .. } => return Err(LifecycleFailure::Decision.into()),
+    };
+    let state = op.state(to, by.now)?;
+    let new = changed(old, |p| {
+        p.state = state;
+        p.last_claim = last_claim;
+    })?;
+    settle(tx, &new).await?;
+    let mut place = Place::of(&new);
+    if let Some(revived) = revived {
+        by.event(
+            tx,
+            &mut place,
+            EventVerb::Revived,
+            Some(state_json(old)),
+            Some(revived),
+        )
+        .await?;
+    }
+    by.event(
+        tx,
+        &mut place,
+        op.verb(),
+        Some(before),
+        Some(state_json(&new)),
+    )
+    .await?;
+    op.bump().run(tx, &old.id).await?;
+    Ok(place)
+}
+
+/// Moves `old` back to `open` by `action` (an unblock or a reopen, which [`transition`]
+/// judges), its `last_claim` as it was, with the event `verb`; returns where the commit's next
+/// event about the task goes.
+async fn reopen_as(
+    tx: &Tx,
+    by: &Commit,
+    old: &Task,
+    action: Action,
+    verb: EventVerb,
+) -> Result<Place, Fail> {
+    let to = transition(old.status(), action).map_err(StoreError::from)?;
+    if to != Status::Open {
+        return Err(LifecycleFailure::Decision.into());
+    }
+    let new = changed(old, |p| p.state = TaskState::Open)?;
+    settle(tx, &new).await?;
+    let mut place = Place::of(&new);
+    by.event(
+        tx,
+        &mut place,
+        verb,
+        Some(state_json(old)),
+        Some(state_json(&new)),
+    )
+    .await?;
+    Ok(place)
+}
+
+/// Attaches a note by `author` to the task `place` is about, with its `note_added` event, in
+/// the commit that wrote the task, and returns it. The note takes the event's place: the next
+/// one in `place`.
+async fn write_note(
+    tx: &Tx,
+    by: &Commit,
+    place: &mut Place,
+    author: &AgentId,
+    kind: NoteKind,
+    body: &str,
+) -> Result<Note, Fail> {
+    by.note(tx, place, author, kind, body).await?;
+    Ok(Note {
+        task: place.task.clone(),
+        author: author.clone(),
+        kind,
+        body: body.to_owned(),
+        created_at: by.now,
+    })
+}
+
+/// Whose `rev` a change of a task bumps beside its own (docs/concurrency.md, "Write skew").
+#[derive(Debug, Clone, Copy)]
+enum Bump {
+    /// Each direct dependant: a close.
+    Dependants,
+    /// Each direct dependant and child: a block or a reopen.
+    DependantsAndChildren,
+    /// Each direct child: a deferral.
+    Children,
+}
+
+impl Bump {
+    async fn run(self, tx: &Tx, id: &TaskId) -> Result<(), Fail> {
+        let sql = match self {
+            Self::Dependants => BUMP_DEPENDANTS,
+            Self::DependantsAndChildren => BUMP_DEPENDANTS_AND_CHILDREN,
+            Self::Children => BUMP_CHILDREN,
+        };
+        tx.run(Stmt::new(sql).bind(TASK, task_record(id))).await?;
+        Ok(())
+    }
+}
+
+async fn has_duplicate_edge(tx: &Tx, id: &TaskId) -> Result<bool, Fail> {
+    let mut res = tx
+        .run(Stmt::new(DUPLICATE_EDGE).bind(TASK, task_record(id)))
+        .await?;
+    let found: Vec<RecordId> = res.take(0)?;
+    Ok(!found.is_empty())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Reading the task
+// ---------------------------------------------------------------------------------------------
+
+/// Reads `id` in the write's transaction; [`Missing::Task`] if it doesn't exist.
+async fn read(tx: &Tx, id: &TaskId) -> Result<Task, Fail> {
+    let mut res = tx.run(Stmt::new(READ).bind(TASK, task_record(id))).await?;
+    let row: Option<Json> = res.take(0)?;
+    let row = row.ok_or_else(|| not_found(id))?;
+    Ok(stored_task(row)?)
+}
+
+fn not_found(id: &TaskId) -> Fail {
+    Fail::Store(StoreError::NotFound(Missing::Task(id.clone())))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Writing the task
+// ---------------------------------------------------------------------------------------------
+
+/// Writes `new`'s status and what it carries, its `last_claim` and its `rev`. `new` holds no
+/// claim; `updated_at` is the schema's `VALUE time::now()`.
+async fn settle(tx: &Tx, new: &Task) -> Result<(), Fail> {
+    if new.claim().is_some() {
+        return Err(StoreError::Invariant(InvariantViolation::StatusAndClaim).into());
+    }
+    let blocked = match new.state().blocked() {
+        Some(b) => {
+            let mut o = Object::new();
+            o.insert("reason", b.reason.clone());
+            o.insert("on", wire(&b.on)?);
+            o.insert("since", to_datetime(b.since)?);
+            Value::Object(o)
+        }
+        None => Value::None,
+    };
+    let (outcome, report) = match new.state().closure() {
+        Some(c) => (
+            wire(&c.outcome)?.into_value(),
+            c.report
+                .clone()
+                .map_or(Value::None, SurrealValue::into_value),
+        ),
+        None => (Value::None, Value::None),
+    };
+    tx.run(
+        Stmt::new(SETTLE)
+            .bind(TASK, task_record(&new.id))
+            .bind(STATUS, wire(&new.status())?)
+            .bind(BLOCKED, blocked)
+            .bind(OUTCOME, outcome)
+            .bind(REPORT, report)
+            .bind(LAST_CLAIM, last_claim_value(new.last_claim())?)
+            .bind(REV, new.rev.get()),
+    )
+    .await?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Small pieces
+// ---------------------------------------------------------------------------------------------
+
+/// What can't happen unless the database or a type disagrees with the schema, or a decision
+/// disagrees with its action: the source of a [`StoreError::Unavailable`], never a refusal of
+/// the request.
+#[derive(Debug, thiserror::Error)]
+enum LifecycleFailure {
+    /// A decision that doesn't fit its action, such as a close that leaves a task open.
+    #[error("a lifecycle decision that doesn't fit its action")]
+    Decision,
+}
+
+impl From<LifecycleFailure> for Fail {
+    fn from(e: LifecycleFailure) -> Self {
+        Self::Store(StoreError::Unavailable(Box::new(e)))
+    }
 }

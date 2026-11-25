@@ -1,25 +1,19 @@
-//! `SurrealStore` through its public API, on an embedded `mem://` database: every `Store`
-//! method reaches its task's module and, until that task lands, refuses with its typed
-//! "not implemented" error, writing nothing. The reads (S2), the creates, edits and links
-//! (S3), the claims (S4), and search, the change feed, projects, subscriptions and agents
-//! (S6) have landed; `tests/read.rs`, `tests/write.rs`, `tests/racing_links.rs`,
-//! `tests/claim.rs`, `tests/claim_matches_mem.rs`, `tests/search.rs`, `tests/feed.rs`,
-//! `tests/feed_load.rs`, `tests/meta.rs` and `tests/meta_matches_mem.rs` test them.
+//! `SurrealStore` through its public API, on an embedded `mem://` database. Every `Store`
+//! method has landed: the reads (S2), the creates, edits and links (S3), the claims (S4), the
+//! lifecycle and notes (S5), and search, the change feed, projects, subscriptions and agents
+//! (S6); `tests/read.rs`, `tests/write.rs`, `tests/racing_links.rs`, `tests/claim.rs`,
+//! `tests/claim_matches_mem.rs`, `tests/lifecycle.rs`, `tests/lifecycle_matches_mem.rs`,
+//! `tests/search.rs`, `tests/feed.rs`, `tests/feed_load.rs`, `tests/meta.rs` and
+//! `tests/meta_matches_mem.rs` test them.
 
 #[path = "support/runtime.rs"]
 mod runtime;
 
 use jiff::Timestamp;
-use muster_core::{
-    BlockedOn, ClockCheck, Credential, ExitCode, IdempotencyKey, NoteKind, Outcome, TaskId,
-};
-use muster_store::PendingTask::S5;
+use muster_core::ClockCheck;
 use muster_store::migrate::{self, MigrationReport};
 use muster_store::schema::{self, MIGRATIONS};
-use muster_store::{
-    BlockRequest, CloseRequest, ConnectOptions, Connection, Credentials, NotImplemented,
-    RequestHash, SchemaVersion, Store, StoreError, StoredResponse, SurrealStore, WriteContext,
-};
+use muster_store::{ConnectOptions, Connection, Credentials, SchemaVersion, Store, SurrealStore};
 use runtime::run;
 
 fn mem() -> ConnectOptions {
@@ -35,118 +29,12 @@ async fn store() -> SurrealStore {
     SurrealStore::from_connection(conn, options).await.unwrap()
 }
 
-fn ctx() -> WriteContext {
-    WriteContext {
-        agent: "mac:w-build-3".parse().unwrap(),
-        idempotency: IdempotencyKey::new("k-1").unwrap(),
-        request_hash: RequestHash([3; 32]),
-        now: Timestamp::now(),
-    }
-}
-
-fn response<T>(_: &T) -> StoredResponse {
-    StoredResponse {
-        status: 200,
-        content_type: "application/json".to_owned(),
-        body: b"{}".to_vec(),
-    }
-}
-
-/// The task and operation a stub's error names, or a panic saying what came instead.
-fn pending<T: core::fmt::Debug>(result: Result<T, StoreError>) -> NotImplemented {
-    let e = result.unwrap_err();
-    assert_eq!(e.exit_code(), ExitCode::Unreachable, "{e:?}");
-    let StoreError::Unavailable(source) = &e else {
-        panic!("not a stub's error: {e:?}");
-    };
-    *source
-        .downcast_ref::<NotImplemented>()
-        .unwrap_or_else(|| panic!("not a stub's error: {source:?}"))
-}
-
+/// `purge_requests` on a new store: there is nothing to purge.
 #[test]
-fn every_store_method_names_the_task_that_implements_it() {
+fn a_new_store_has_no_requests_to_purge() {
     run(|| async {
         let s = store().await;
-        let c = ctx();
-        let id: TaskId = "uwb-17".parse().unwrap();
-        let now = Timestamp::now();
-
-        let got = [
-            (
-                pending(
-                    s.close(
-                        &c,
-                        CloseRequest {
-                            task: id.clone(),
-                            credential: Credential::Force,
-                            outcome: Outcome::Done,
-                            report: None,
-                        },
-                        &response,
-                    )
-                    .await,
-                ),
-                S5,
-                "close",
-            ),
-            (
-                pending(
-                    s.block(
-                        &c,
-                        BlockRequest {
-                            task: id.clone(),
-                            credential: Credential::NoToken,
-                            on: BlockedOn::Person,
-                            reason: "why".to_owned(),
-                        },
-                        &response,
-                    )
-                    .await,
-                ),
-                S5,
-                "block",
-            ),
-            (pending(s.unblock(&c, &id, &response).await), S5, "unblock"),
-            (
-                pending(s.reopen(&c, &id, "why".to_owned(), &response).await),
-                S5,
-                "reopen",
-            ),
-            (
-                pending(s.defer(&c, &id, None, &response).await),
-                S5,
-                "defer",
-            ),
-            (
-                pending(
-                    s.add_note(&c, &id, NoteKind::Progress, "a note".to_owned(), &response)
-                        .await,
-                ),
-                S5,
-                "add_note",
-            ),
-        ];
-        for (err, task, operation) in got {
-            assert_eq!(err, NotImplemented { task, operation });
-        }
-        let e = NotImplemented {
-            task: S5,
-            operation: "close",
-        };
-        assert_eq!(e.to_string(), "not implemented (S5): close");
-
-        // The keyed writes stored no idempotency record: nothing was written, so the same
-        // key again is still refused as not implemented, not replayed.
-        assert_eq!(
-            pending(s.unblock(&c, &id, &response).await),
-            NotImplemented {
-                task: S5,
-                operation: "unblock"
-            }
-        );
-        // `purge_requests` is real: there is nothing to purge.
-        assert_eq!(s.purge_requests(now).await.unwrap(), 0);
+        assert_eq!(s.purge_requests(Timestamp::now()).await.unwrap(), 0);
     });
 }
 

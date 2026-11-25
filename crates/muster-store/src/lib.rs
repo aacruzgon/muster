@@ -3,6 +3,7 @@
 // The modules of every store task are declared here, so S2 to S6 fill their own files and
 // never edit this one or `surreal.rs` (docs/roadmap.md, "One owner per crate root").
 mod claim;
+mod commit;
 mod feed;
 mod lifecycle;
 mod meta;
@@ -511,11 +512,6 @@ pub struct NotImplemented {
     pub task: PendingTask,
     /// The [`Store`] method, by name.
     pub operation: &'static str,
-}
-
-/// The error a stub returns until its task lands.
-pub(crate) fn not_implemented(task: PendingTask, operation: &'static str) -> StoreError {
-    StoreError::Unavailable(Box::new(NotImplemented { task, operation }))
 }
 
 /// Every read and write `musterd` makes. Each write is one transaction: it first

@@ -34,16 +34,18 @@
 use jiff::{SignedDuration, Timestamp};
 use muster_core::{
     Claim, ClaimDecision, ClaimMode, ClaimToken, Credential, EventVerb, ExpiryDecision,
-    HolderAction, HolderDecision, LastClaim, Lease, LeaseLost, LeasePolicy, NotReady, ProjectKey,
-    Readiness, ReadinessFacts, RenewDecision, RenewMode, Repeat, Status, SystemActor, Task, TaskId,
-    TaskNumber, TaskState, assess, decide_claim, decide_expire_all, decide_expiry,
-    decide_holder_action, decide_renewal,
+    HolderAction, HolderDecision, Lease, LeaseLost, LeasePolicy, NotReady, ProjectKey, Readiness,
+    RenewDecision, RenewMode, Repeat, Status, SystemActor, Task, TaskId, TaskNumber, TaskState,
+    assess, decide_claim, decide_expire_all, decide_expiry, decide_holder_action, decide_renewal,
 };
-use serde_json::{Map, Value as Json, json};
-use surrealdb::types::{Array, Datetime, Object, RecordId, SurrealValue, Value};
+use serde_json::{Value as Json, json};
+use surrealdb::types::RecordId;
 
-use crate::read::{BadRecord, BadTask, stored_task};
-use crate::surreal::{Fail, Param, SERVER_MACHINE, Stmt, SurrealStore, Tx, to_datetime};
+use crate::commit::{
+    Commit, Loaded, Place, changed, decode_loaded, last_claim_value, load, state_json, task_record,
+};
+use crate::read::BadTask;
+use crate::surreal::{Fail, Param, Stmt, SurrealStore, Tx, to_datetime};
 use crate::{
     ClaimGranted, ClaimRequest, ClaimTarget, ExpiredLease, Missing, NewNote, ReadyQuery, Renewed,
     Respond, StoreError, StoreResult, WriteContext, Written,
@@ -63,23 +65,6 @@ const LEASE_UNTIL: Param = Param::new("lease_until");
 const LAST_CLAIM: Param = Param::new("last_claim");
 const CLAIM_EPOCH: Param = Param::new("claim_epoch");
 const REV: Param = Param::new("rev");
-const TASK_REV: Param = Param::new("task_rev");
-const TASK_SEQ: Param = Param::new("task_seq");
-const ACTOR: Param = Param::new("actor");
-const MACHINE: Param = Param::new("machine");
-const VERB: Param = Param::new("verb");
-const BEFORE_FIELDS: Param = Param::new("before_fields");
-const AFTER_FIELDS: Param = Param::new("after_fields");
-const AT: Param = Param::new("at");
-const AUTHOR: Param = Param::new("author");
-const KIND: Param = Param::new("kind");
-const BODY: Param = Param::new("body");
-
-/// A task with the facts readiness needs beside it: the statuses of the tasks that block it
-/// (`<-blocks<-task`) and its parent's deferral (`<-parent_of<-task`, at most one), read in
-/// the same statement, so in the same snapshot.
-const LOAD: &str = "SELECT *, record::id(id) AS key, <-blocks<-task.status AS blocker_statuses, \
-    <-parent_of<-task.defer_until AS parent_defer FROM ONLY $task";
 
 /// The candidates of a claim of the next ready task, a page at a time, in `ready`'s order:
 /// what [`assess`] could call ready (statuses `open` and `in_progress`, no epics, every label),
@@ -120,15 +105,6 @@ const FREE: &str = "UPDATE ONLY $task SET status = 'open', claim = NONE, \
 /// Only `last_claim` changed: the holder released a claim the reaper had already ended.
 const MARK: &str = "UPDATE ONLY $task SET last_claim = $last_claim, claim_epoch = $claim_epoch, \
     rev = $rev RETURN NONE";
-
-const EVENT: &str = "CREATE event SET task = $task, task_rev = $task_rev, task_seq = $task_seq, \
-    actor = $actor, machine = $machine, verb = $verb, before = $before_fields, \
-    after = $after_fields, at = $at RETURN NONE";
-
-/// A note, at its `note_added` event's place in the task's history (`task_rev`, `task_seq`),
-/// which orders a task's notes.
-const NOTE: &str = "CREATE note SET task = $task, author = $author, kind = $kind, body = $body, \
-    created_at = $at, task_rev = $task_rev, task_seq = $task_seq RETURN NONE";
 
 // ---------------------------------------------------------------------------------------------
 // The operations
@@ -208,7 +184,8 @@ pub(crate) async fn release(
                 let loaded = load(&tx, task).await?;
                 let mut place = release_one(&tx, &by, loaded, token).await?;
                 if let Some(note) = note {
-                    add_note(&tx, &by, &mut place, &ctx.agent, note).await?;
+                    by.note(&tx, &mut place, &ctx.agent, note.kind, &note.body)
+                        .await?;
                 }
                 Ok(load(&tx, task).await?.task)
             }
@@ -278,7 +255,7 @@ pub(crate) async fn expire_all(
                 let rows: Vec<Json> = res.take(0)?;
                 let mut ended = Vec::new();
                 for row in rows {
-                    let task = decode_task(row)?.task;
+                    let task = decode_loaded(row)?.task;
                     let decision = decide_expire_all(&task);
                     ended.extend(expire(&tx, &by, &task, decision).await?);
                 }
@@ -561,69 +538,9 @@ async fn expire(
     }))
 }
 
-/// Attaches `note` by `author` to the task `place` is about, with its `note_added` event, in
-/// the commit that wrote the task. The note takes the event's place: the next one in `place`.
-async fn add_note(
-    tx: &Tx,
-    by: &Commit,
-    place: &mut Place,
-    author: &muster_core::AgentId,
-    note: &NewNote,
-) -> Result<(), Fail> {
-    tx.run(
-        Stmt::new(NOTE)
-            .bind(TASK, task_record(&place.task))
-            .bind(AUTHOR, author.to_string())
-            .bind(KIND, wire(&note.kind)?)
-            .bind(BODY, note.body.clone())
-            .bind(AT, by.at)
-            .bind(TASK_REV, place.rev)
-            .bind(TASK_SEQ, place.seq),
-    )
-    .await?;
-    by.event(
-        tx,
-        place,
-        EventVerb::NoteAdded,
-        None,
-        Some(json!({"kind": note.kind, "author": author})),
-    )
-    .await
-}
-
 // ---------------------------------------------------------------------------------------------
 // Reading the task and its facts
 // ---------------------------------------------------------------------------------------------
-
-/// A task as stored, with the facts readiness needs, read in one snapshot.
-struct Loaded {
-    task: Task,
-    blocker_statuses: Vec<Status>,
-    parent_defer_until: Option<Timestamp>,
-}
-
-impl Loaded {
-    /// The facts [`assess`] and [`decide_claim`] judge, at `now`.
-    fn facts(&self, now: Timestamp) -> ReadinessFacts<'_> {
-        ReadinessFacts {
-            status: self.task.status(),
-            kind: self.task.kind,
-            claim: self.task.claim(),
-            blocker_statuses: &self.blocker_statuses,
-            defer_until: self.task.defer_until,
-            parent_defer_until: self.parent_defer_until,
-            now,
-        }
-    }
-}
-
-/// Reads `id` and its facts in the write's transaction; [`Missing::Task`] if it doesn't exist.
-async fn load(tx: &Tx, id: &TaskId) -> Result<Loaded, Fail> {
-    let mut res = tx.run(Stmt::new(LOAD).bind(TASK, task_record(id))).await?;
-    let row: Option<Json> = res.take(0)?;
-    let row = row.ok_or_else(|| Fail::Store(StoreError::NotFound(Missing::Task(id.clone()))))?;
-    Ok(decode_task(row)?)
-}
 
 /// The first task of `query` that [`assess`] calls ready at `now`, read a page at a time in
 /// `ready`'s order inside the write's transaction. An unknown project is [`Missing::Project`],
@@ -657,7 +574,7 @@ async fn first_ready(tx: &Tx, query: &ReadyQuery, now: Timestamp) -> Result<Load
         let full = i64::try_from(rows.len()).is_ok_and(|n| n >= CANDIDATE_PAGE);
         for row in rows {
             let key = row["key"].to_string();
-            let loaded = match decode_task(row) {
+            let loaded = match decode_loaded(row) {
                 Ok(loaded) => loaded,
                 Err(BadTask::Invariant(violation)) => {
                     tracing::error!(%key, %violation, "a task record breaks an invariant; not claimable");
@@ -691,45 +608,9 @@ fn key_of(row: &Json) -> Result<TaskId, Fail> {
     })
 }
 
-/// A row of [`LOAD`], the candidates' queries or [`HELD`] as a task and its facts: the facts
-/// beside it are taken off, and the rest is read by the store's one task reader,
-/// [`stored_task`], so a row that doesn't decode is [`BadTask::Decode`] and one that breaks an
-/// invariant [`BadTask::Invariant`] (exit 9).
-fn decode_task(row: Json) -> Result<Loaded, BadTask> {
-    let Json::Object(mut fields) = row else {
-        return Err(BadRecord::NotObject.into());
-    };
-    let mut extra = |name: &str| {
-        fields
-            .remove(name)
-            .unwrap_or_else(|| Json::Array(Vec::new()))
-    };
-    let blocker_statuses: Vec<Status> =
-        serde_json::from_value(extra("blocker_statuses")).map_err(BadRecord::Fields)?;
-    let parent_defer: Vec<Option<Timestamp>> =
-        serde_json::from_value(extra("parent_defer")).map_err(BadRecord::Fields)?;
-    Ok(Loaded {
-        task: stored_task(Json::Object(fields))?,
-        blocker_statuses,
-        parent_defer_until: parent_defer.into_iter().flatten().next(),
-    })
-}
-
 // ---------------------------------------------------------------------------------------------
 // Writing the task
 // ---------------------------------------------------------------------------------------------
-
-/// `old` changed by `change`, at its next revision, checked by [`Task::new`], so a decision
-/// applied wrongly is refused before anything is written.
-fn changed(old: &Task, change: impl FnOnce(&mut muster_core::TaskParts)) -> Result<Task, Fail> {
-    let mut parts = old.clone().into_parts();
-    change(&mut parts);
-    parts.rev = parts
-        .rev
-        .next()
-        .ok_or(ClaimFailure::Exhausted("revisions"))?;
-    Ok(Task::new(parts)?)
-}
 
 /// Writes the claim fields of `new` over `old`: the status and claim, `last_claim`,
 /// `claim_epoch` and the bumped `rev`. `updated_at` is the schema's `VALUE time::now()`.
@@ -759,19 +640,6 @@ async fn put(tx: &Tx, old: &Task, new: &Task) -> Result<(), Fail> {
     Ok(())
 }
 
-/// `last_claim` as the schema's object, or `NONE` when there is none, so the field is absent.
-fn last_claim_value(last: Option<&LastClaim>) -> Result<Value, Fail> {
-    let Some(last) = last else {
-        return Ok(Value::None);
-    };
-    let mut o = Object::new();
-    o.insert("agent", last.agent.to_string());
-    o.insert("token", last.token.expose().to_owned());
-    o.insert("epoch", last.epoch.get());
-    o.insert("ended", wire(&last.ended)?);
-    Ok(Value::Object(o))
-}
-
 /// A new claim token: 32 bytes from the operating system's CSPRNG, as 64 lowercase hex digits.
 fn fresh_token() -> Result<ClaimToken, Fail> {
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -783,118 +651,6 @@ fn fresh_token() -> Result<ClaimToken, Fail> {
         .map(char::from)
         .collect();
     Ok(ClaimToken::from_hex(hex).map_err(|_| ClaimFailure::Token)?)
-}
-
-// ---------------------------------------------------------------------------------------------
-// Events
-// ---------------------------------------------------------------------------------------------
-
-/// Who a commit's events name, and when.
-struct Commit {
-    actor: String,
-    machine: String,
-    now: Timestamp,
-    at: Datetime,
-}
-
-impl Commit {
-    /// The requesting agent's commit, at the request's `now`.
-    fn agent(ctx: &WriteContext) -> Result<Self, Fail> {
-        Ok(Self {
-            actor: ctx.agent.to_string(),
-            machine: ctx.agent.machine().to_string(),
-            now: ctx.now,
-            at: to_datetime(ctx.now)?,
-        })
-    }
-
-    /// A commit `musterd` makes itself, as `actor`, on the machine [`SERVER_MACHINE`].
-    fn system(actor: SystemActor, now: Timestamp) -> Result<Self, Fail> {
-        let Json::String(actor) = wire(&actor)? else {
-            return Err(ClaimFailure::Actor.into());
-        };
-        Ok(Self {
-            actor,
-            machine: SERVER_MACHINE.to_owned(),
-            now,
-            at: to_datetime(now)?,
-        })
-    }
-
-    /// Records an event about the task `place` is about, at its next place in the commit.
-    async fn event(
-        &self,
-        tx: &Tx,
-        place: &mut Place,
-        verb: EventVerb,
-        before: Option<Json>,
-        after: Option<Json>,
-    ) -> Result<(), Fail> {
-        let seq = place.seq;
-        place.seq = seq
-            .checked_add(1)
-            .ok_or(ClaimFailure::Exhausted("event places"))?;
-        let whole = |v: Option<Json>| v.map_or(Value::None, SurrealValue::into_value);
-        tx.run(
-            Stmt::new(EVENT)
-                .bind(TASK, task_record(&place.task))
-                .bind(TASK_REV, place.rev)
-                .bind(TASK_SEQ, seq)
-                .bind(ACTOR, self.actor.clone())
-                .bind(MACHINE, self.machine.clone())
-                .bind(VERB, wire(&verb)?)
-                .bind(BEFORE_FIELDS, whole(before))
-                .bind(AFTER_FIELDS, whole(after))
-                .bind(AT, self.at),
-        )
-        .await?;
-        Ok(())
-    }
-}
-
-/// Where a commit's next event about a task goes: the task's `rev` after the commit, and the
-/// next `task_seq`.
-struct Place {
-    task: TaskId,
-    rev: u32,
-    seq: u16,
-}
-
-impl Place {
-    /// The first place in the commit that wrote `task`.
-    fn of(task: &Task) -> Self {
-        Self {
-            task: task.id.clone(),
-            rev: task.rev.get(),
-            seq: 0,
-        }
-    }
-}
-
-/// A task's status and what the status carries, for an event: a claim by its agent, epoch
-/// and lease end, never its token.
-fn state_json(task: &Task) -> Json {
-    let mut m = Map::new();
-    m.insert("status".into(), json!(task.status()));
-    if let Some(c) = task.claim() {
-        m.insert(
-            "claim".into(),
-            json!({"agent": c.agent, "epoch": c.epoch, "lease_until": c.lease_until}),
-        );
-    }
-    if let Some(b) = task.state().blocked() {
-        m.insert(
-            "blocked".into(),
-            json!({"reason": b.reason, "on": b.on, "since": b.since}),
-        );
-    }
-    if let Some(c) = task.state().closure() {
-        m.insert("outcome".into(), json!(c.outcome));
-        if let Some(report) = &c.report {
-            m.insert("report".into(), json!(report));
-        }
-    }
-    Json::Object(m)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -916,32 +672,16 @@ fn later(now: Timestamp, lease: SignedDuration) -> Result<Timestamp, Fail> {
         .map_err(|_| ClaimFailure::Exhausted("time").into())
 }
 
-/// `task:[project, number]`, the number an `int`.
-fn task_record(id: &TaskId) -> RecordId {
-    let key: Array = vec![
-        Value::String(id.project.as_str().to_owned()),
-        i64::from(id.number.get()).into_value(),
-    ]
-    .into();
-    RecordId::new("task", key)
-}
-
 /// `project:<key>`.
 fn project_record(key: &ProjectKey) -> RecordId {
     RecordId::new("project", key.as_str().to_owned())
-}
-
-/// A closed-set value (a verb, a kind, how a claim ended) in its wire spelling, the one the
-/// schema's literal types hold.
-fn wire<T: serde::Serialize>(value: &T) -> Result<Json, Fail> {
-    serde_json::to_value(value).map_err(|e| ClaimFailure::Encode(e).into())
 }
 
 /// What can't happen unless the database or a type disagrees with the schema: the source of
 /// a [`StoreError::Unavailable`], never a refusal of the request. None carries a token.
 #[derive(Debug, thiserror::Error)]
 enum ClaimFailure {
-    /// A counter ran past its type: claim epochs, revisions, event places, or time.
+    /// A counter ran past its type: claim epochs, or time.
     #[error("{0} ran out")]
     Exhausted(&'static str),
     /// The operating system had no randomness for a claim token.
@@ -953,12 +693,6 @@ enum ClaimFailure {
     /// A row's key isn't a task's.
     #[error("a record key that isn't a task's")]
     Key,
-    /// A system actor with no wire name.
-    #[error("a system actor with no name")]
-    Actor,
-    /// A value that doesn't serialize.
-    #[error("a value didn't encode")]
-    Encode(#[source] serde_json::Error),
 }
 
 impl From<ClaimFailure> for Fail {
