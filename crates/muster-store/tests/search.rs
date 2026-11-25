@@ -800,16 +800,51 @@ async fn load(server: &ScratchServer, projects: u32) {
                     ));
                 }
             }
-            server
-                .sql(&format!(
-                    "INSERT INTO task [{}] RETURN NONE; INSERT INTO note [{}] RETURN NONE;",
-                    tasks.join(", "),
-                    notes.join(", ")
-                ))
-                .await
-                .unwrap();
+            let last = first + u32::try_from(BATCH).unwrap() - 1;
+            let range = format!("task:['p{p}', {first}]..=['p{p}', {last}]");
+            let insert = |table: &str, rows: &[String]| {
+                format!("INSERT INTO {table} [{}] RETURN NONE;", rows.join(", "))
+            };
+            send_once(
+                server,
+                &insert("task", &tasks),
+                &format!("SELECT VALUE count() FROM {range} GROUP ALL;"),
+            )
+            .await;
+            send_once(
+                server,
+                &insert("note", &notes),
+                &format!(
+                    "SELECT VALUE count() FROM note WHERE task >= task:['p{p}', {first}] \
+                     AND task <= task:['p{p}', {last}] GROUP ALL;"
+                ),
+            )
+            .await;
         }
     }
+}
+
+/// Sends one statement, which commits whole or not at all. A request that outlasts root's
+/// 30-second bound, as on a loaded machine, may have committed or not: `probe` (a count, `0`
+/// before the statement ran) says which, and the statement is sent again only if it didn't.
+async fn send_once(server: &ScratchServer, statement: &str, probe: &str) {
+    for _ in 0..10 {
+        if server.sql(statement).await.is_ok() {
+            return;
+        }
+        let landed = loop {
+            if let Ok(found) = server.sql(probe).await {
+                break found[0].as_array().is_some_and(|counts| !counts.is_empty());
+            }
+        };
+        if landed {
+            return;
+        }
+    }
+    panic!(
+        "not loaded after 10 tries: {}",
+        &statement[..80.min(statement.len())]
+    );
 }
 
 /// What a search costs within one project of 10,000 tasks and across all of them
