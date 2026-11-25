@@ -571,6 +571,8 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
+    use muster_testkit::net::RefusingPort;
+
     const TOKEN: &str = "machine-token-secret";
 
     /// One request, as the test server saw it.
@@ -1001,47 +1003,6 @@ mod tests {
         );
     }
 
-    /// A loopback port that refuses connections, and is held for as long as this lives,
-    /// so that no other test's listener is given it. A port that was bound and then freed
-    /// isn't refused for sure: under load another listener takes it, and answers.
-    struct RefusingPort {
-        addr: SocketAddr,
-        _held: Held,
-    }
-
-    /// A socket that is bound to the port and never listens.
-    #[cfg(not(target_os = "macos"))]
-    type Held = tokio::net::TcpSocket;
-
-    /// Both ends of a connection, one of which has the port, and doesn't listen on it. A
-    /// socket that is only bound won't do on macOS, which drops a connection to one
-    /// instead of refusing it.
-    #[cfg(target_os = "macos")]
-    type Held = (TcpStream, TcpStream);
-
-    impl RefusingPort {
-        #[cfg(not(target_os = "macos"))]
-        fn hold() -> Self {
-            let socket = tokio::net::TcpSocket::new_v4().unwrap();
-            socket.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
-            Self {
-                addr: socket.local_addr().unwrap(),
-                _held: socket,
-            }
-        }
-
-        #[cfg(target_os = "macos")]
-        fn hold() -> Self {
-            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-            let near = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-            let (far, _) = listener.accept().unwrap();
-            Self {
-                addr: near.local_addr().unwrap(),
-                _held: (near, far),
-            }
-        }
-    }
-
     /// A listener on exactly `addr`: another test's, had it been given that port.
     #[cfg(not(target_os = "macos"))]
     fn listen_on(addr: SocketAddr) -> std::io::Result<TcpListener> {
@@ -1125,9 +1086,9 @@ mod tests {
         assert_eq!(e.exit_code(), ExitCode::Unauthorized, "{e}");
         // A held port: the listener is turned away, and the connection is still refused.
         let held = RefusingPort::hold();
-        let came = a_listener_comes_for(held.addr);
+        let came = a_listener_comes_for(held.addr());
         assert_eq!(came.map_err(|e| e.kind()), Err(ErrorKind::AddrInUse));
-        let e = call(held.addr);
+        let e = call(held.addr());
         assert_eq!(e.exit_code(), ExitCode::Unreachable, "{e}");
         assert!(is_refusal(&e), "{e:?}");
     }
@@ -1135,7 +1096,7 @@ mod tests {
     #[test]
     fn a_refused_connection_is_retried_until_the_deadline_then_exit_6() {
         let port = RefusingPort::hold();
-        let c = client_at(port.addr, fast());
+        let c = client_at(port.addr(), fast());
         let start = Instant::now();
         let e = c.read::<serde_json::Value>("/status", &[]).unwrap_err();
         assert_eq!(e.exit_code(), ExitCode::Unreachable, "{e}");
@@ -1211,7 +1172,7 @@ mod tests {
             let runs: Vec<_> = (0..30)
                 .map(|_| {
                     s.spawn(|| {
-                        client_at(port.addr, policy)
+                        client_at(port.addr(), policy)
                             .read::<serde_json::Value>("/status", &[])
                             .unwrap_err()
                     })

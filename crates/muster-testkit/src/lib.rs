@@ -4,5 +4,6 @@
 // this one (docs/roadmap.md, "One owner per crate root").
 pub mod history;
 pub mod mem;
+pub mod net;
 pub mod proxy;
 pub mod surreal;

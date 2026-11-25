@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use muster_testkit::proxy::FaultProxy;
+use muster_testkit::proxy::{FaultProxy, Request};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
@@ -333,4 +333,444 @@ async fn a_dead_upstream_closes_the_client() {
     let proxy = FaultProxy::start(upstream).await.unwrap();
     let mut client = TcpStream::connect(proxy.addr()).await.unwrap();
     assert!(is_closed(&mut client, SECOND).await);
+}
+
+/// Writes `message` to a [`recording_server`] through the proxy and reads its `ok`.
+async fn ask(stream: &mut TcpStream, message: &[u8]) -> Vec<u8> {
+    stream.write_all(message).await.unwrap();
+    let mut back = vec![0_u8; 2];
+    tokio::time::timeout(SECOND, stream.read_exact(&mut back))
+        .await
+        .expect("the answer arrived in time")
+        .unwrap();
+    back
+}
+
+/// What `stream` receives until it closes, within `within`: `None` if it never closed.
+async fn until_closed(stream: &mut TcpStream, within: Duration) -> Option<Vec<u8>> {
+    let mut got = Vec::new();
+    let read = tokio::time::timeout(within, stream.read_to_end(&mut got)).await;
+    match read {
+        Ok(_) => Some(got),
+        Err(_) => None,
+    }
+}
+
+#[tokio::test]
+async fn a_byte_cut_is_never_beaten_by_a_quick_answer() {
+    // The server answers each read at once; the cut is marked before the last bytes go, so
+    // the answer to them never arrives first, run after run.
+    let (upstream, _seen) = recording_server().await;
+    let proxy = FaultProxy::start(upstream).await.unwrap();
+    for run in 0..300 {
+        proxy.cut_next_after(4);
+        let mut client = TcpStream::connect(proxy.addr()).await.unwrap();
+        client.write_all(b"ping").await.unwrap();
+        let got = until_closed(&mut client, SECOND).await;
+        assert_eq!(got.as_deref(), Some(&b""[..]), "run {run}");
+    }
+    assert_eq!(proxy.cuts(), 300);
+}
+
+#[tokio::test]
+async fn lose_answer_cuts_when_the_answer_comes_and_forwards_none_of_it() {
+    let (upstream, seen) = recording_server().await;
+    let proxy = FaultProxy::start(upstream).await.unwrap();
+    let mut client = TcpStream::connect(proxy.addr()).await.unwrap();
+    // A request before the arming, and one after that doesn't match, are answered.
+    assert_eq!(ask(&mut client, b"GET /a").await, b"ok");
+    proxy.lose_answer(Request::containing("POST /b"));
+    assert!(proxy.cut_is_armed());
+    let mut bystander = TcpStream::connect(proxy.addr()).await.unwrap();
+    assert_eq!(ask(&mut bystander, b"POST /c").await, b"ok");
+    assert_eq!(ask(&mut client, b"GET /d").await, b"ok");
+
+    // The matching request reaches the server whole; its answer never reaches the client.
+    client.write_all(b"POST /b").await.unwrap();
+    assert_eq!(
+        until_closed(&mut client, SECOND).await.as_deref(),
+        Some(&b""[..])
+    );
+    eventually("the server to receive the request", || {
+        seen.lock().unwrap().ends_with(b"POST /b")
+    })
+    .await;
+    assert_eq!(proxy.cuts(), 1);
+    assert_eq!(proxy.lost_answers(), [b"ok".to_vec()]);
+    assert!(!proxy.cut_is_armed(), "the cut was claimed");
+    // It fired once: the bystander is answered still.
+    assert_eq!(ask(&mut bystander, b"POST /b").await, b"ok");
+}
+
+#[tokio::test]
+async fn lose_answer_finds_a_needle_split_across_writes() {
+    let (upstream, _seen) = recording_server().await;
+    let proxy = FaultProxy::start(upstream).await.unwrap();
+    proxy.lose_answer(Request::containing("POST /b"));
+    let mut client = TcpStream::connect(proxy.addr()).await.unwrap();
+    // The first half is answered, since it isn't the request yet.
+    assert_eq!(ask(&mut client, b"xx POS").await, b"ok");
+    client.write_all(b"T /b").await.unwrap();
+    assert_eq!(
+        until_closed(&mut client, SECOND).await.as_deref(),
+        Some(&b""[..])
+    );
+    assert_eq!(proxy.lost_answers().len(), 1);
+}
+
+#[tokio::test]
+async fn disarm_stops_a_cut_of_either_kind() {
+    let (upstream, _seen) = recording_server().await;
+    let proxy = FaultProxy::start(upstream).await.unwrap();
+    let mut client = TcpStream::connect(proxy.addr()).await.unwrap();
+
+    proxy.cut_next_after(3);
+    proxy.disarm();
+    assert!(!proxy.cut_is_armed());
+    assert_eq!(ask(&mut client, b"abcdef").await, b"ok");
+
+    proxy.lose_answer(Request::containing("POST"));
+    proxy.disarm();
+    assert_eq!(ask(&mut client, b"POST /x").await, b"ok");
+
+    // A byte cut a connection has claimed and not reached yet is stopped too.
+    proxy.cut_next_after(10);
+    assert_eq!(ask(&mut client, b"12345").await, b"ok");
+    assert!(!proxy.cut_is_armed(), "claimed");
+    proxy.disarm();
+    assert_eq!(ask(&mut client, b"6789012345").await, b"ok");
+    assert_eq!(proxy.cuts(), 0);
+}
+
+// ---- a SurrealDB-like RPC over WebSocket ----------------------------------------------------
+
+/// A binary WebSocket frame of `payload`, masked as a client's are, or not, as a server's.
+fn ws_frame(payload: &[u8], masked: bool) -> Vec<u8> {
+    let mask = [0x37, 0xfa, 0x21, 0x3d];
+    let mut f = vec![0x82];
+    let bit = if masked { 0x80 } else { 0 };
+    let len = payload.len();
+    if len < 126 {
+        f.push(bit | u8::try_from(len).unwrap());
+    } else {
+        f.push(bit | 0x7e);
+        f.extend_from_slice(&u16::try_from(len).unwrap().to_be_bytes());
+    }
+    if masked {
+        f.extend_from_slice(&mask);
+        f.extend(payload.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
+    } else {
+        f.extend_from_slice(payload);
+    }
+    f
+}
+
+/// `{"id": id, "method": method}` in CBOR, as the SDK writes a request.
+fn rpc_request(id: u8, method: &str) -> Vec<u8> {
+    let mut m = vec![0xa2, 0x62, b'i', b'd', 0x18, id, 0x66];
+    m.extend_from_slice(b"method");
+    m.push(0x60 | u8::try_from(method.len()).unwrap());
+    m.extend_from_slice(method.as_bytes());
+    m
+}
+
+/// `{"result": null, "id": id}` in CBOR, as the server writes an answer.
+fn rpc_answer(id: u8) -> Vec<u8> {
+    let mut m = vec![0xa2, 0x66];
+    m.extend_from_slice(b"result");
+    m.extend_from_slice(&[0xf6, 0x62, b'i', b'd', 0x18, id]);
+    m
+}
+
+/// A server that accepts a WebSocket upgrade, then reads request frames two at a time and
+/// answers each pair in the other order, each answer a frame of its own: SurrealDB answers the
+/// requests of one connection in any order.
+async fn rpc_server() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                let mut byte = [0_u8; 1];
+                while !head.ends_with(b"\r\n\r\n") {
+                    if stream.read_exact(&mut byte).await.is_err() {
+                        return;
+                    }
+                    head.push(byte[0]);
+                }
+                let up = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
+                if stream.write_all(up).await.is_err() {
+                    return;
+                }
+                // Each request: a 2-byte header (short, masked), the mask, the payload; its id
+                // is at payload byte 5.
+                let mut ids = Vec::new();
+                loop {
+                    let mut h = [0_u8; 2];
+                    if stream.read_exact(&mut h).await.is_err() {
+                        return;
+                    }
+                    let len = usize::from(h[1] & 0x7f);
+                    let mut rest = vec![0_u8; 4 + len];
+                    if stream.read_exact(&mut rest).await.is_err() {
+                        return;
+                    }
+                    let (mask, payload) = rest.split_at(4);
+                    let id = payload[5] ^ mask[5 % 4];
+                    ids.push(id);
+                    if ids.len() == 2 {
+                        for &id in ids.iter().rev() {
+                            if stream
+                                .write_all(&ws_frame(&rpc_answer(id), false))
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                        }
+                        ids.clear();
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
+
+const UPGRADE: &[u8] =
+    b"GET /rpc HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
+
+/// Reads the server's upgrade answer, up to its blank line.
+async fn read_head(stream: &mut TcpStream) {
+    let mut head = Vec::new();
+    let mut byte = [0_u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        stream.read_exact(&mut byte).await.unwrap();
+        head.push(byte[0]);
+    }
+}
+
+#[tokio::test]
+async fn lose_answer_to_an_rpc_cuts_at_its_own_answer_and_forwards_the_others() {
+    let upstream = rpc_server().await;
+    let proxy = FaultProxy::start(upstream).await.unwrap();
+    let mut client = TcpStream::connect(proxy.addr()).await.unwrap();
+    client.write_all(UPGRADE).await.unwrap();
+    read_head(&mut client).await;
+    proxy.lose_answer(Request::surreal_rpc("commit"));
+
+    // A commit, then a ping: the server answers the ping first, which comes through, and the
+    // commit's answer is lost.
+    let mut both = ws_frame(&rpc_request(7, "commit"), true);
+    both.extend(ws_frame(&rpc_request(8, "health"), true));
+    client.write_all(&both).await.unwrap();
+    let got = until_closed(&mut client, SECOND).await.expect("cut");
+    assert_eq!(
+        got,
+        ws_frame(&rpc_answer(8), false),
+        "the ping's answer only"
+    );
+    assert_eq!(proxy.lost_answers(), [ws_frame(&rpc_answer(7), false)]);
+    assert_eq!(proxy.cuts(), 1);
+}
+
+#[tokio::test]
+async fn an_rpc_before_the_targeted_one_is_answered_and_the_target_is_cut() {
+    let upstream = rpc_server().await;
+    let proxy = FaultProxy::start(upstream).await.unwrap();
+    let mut client = TcpStream::connect(proxy.addr()).await.unwrap();
+    client.write_all(UPGRADE).await.unwrap();
+    read_head(&mut client).await;
+    proxy.lose_answer(Request::surreal_rpc("commit"));
+
+    // A ping, then a commit, answered commit first: the cut comes with the commit's answer,
+    // and the ping's, after it, is lost with the connection.
+    let mut both = ws_frame(&rpc_request(1, "health"), true);
+    both.extend(ws_frame(&rpc_request(2, "commit"), true));
+    client.write_all(&both).await.unwrap();
+    let got = until_closed(&mut client, SECOND).await.expect("cut");
+    assert_eq!(got, b"");
+    assert_eq!(proxy.lost_answers(), [ws_frame(&rpc_answer(2), false)]);
+}
+
+#[tokio::test]
+async fn an_rpc_target_never_matches_plain_http() {
+    let (upstream, _seen) = recording_server().await;
+    let proxy = FaultProxy::start(upstream).await.unwrap();
+    proxy.lose_answer(Request::surreal_rpc("commit"));
+    let mut client = TcpStream::connect(proxy.addr()).await.unwrap();
+    let mut request = b"POST /rpc HTTP/1.1\r\n\r\n".to_vec();
+    request.extend(ws_frame(&rpc_request(3, "commit"), true));
+    assert_eq!(ask(&mut client, &request).await, b"ok");
+    assert!(proxy.cut_is_armed());
+}
+
+// ---- SurrealDB 4.0.1's own framing: pings, fragments, text --------------------------------
+
+/// `{"id": id, "result": h'00…'}` with `n` bytes of result, in CBOR: the keys in the order
+/// SurrealDB 4.0.1 writes them (a `BTreeMap`, so `id` before `result`).
+fn rpc_answer_id_first(id: u8, n: u8) -> Vec<u8> {
+    let mut m = vec![0xa2, 0x62, b'i', b'd', 0x18, id, 0x66];
+    m.extend_from_slice(b"result");
+    m.extend_from_slice(&[0x58, n]);
+    m.extend(std::iter::repeat_n(0_u8, usize::from(n)));
+    m
+}
+
+/// A server that accepts a WebSocket upgrade, waits for the client's first frame bytes, then
+/// writes `script` in pieces of `piece` bytes, each its own write, so the proxy reads it split
+/// anywhere.
+async fn scripted_server(script: Vec<u8>, piece: usize) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let Ok((mut stream, _)) = listener.accept().await else {
+            return;
+        };
+        stream.set_nodelay(true).unwrap();
+        let mut head = Vec::new();
+        let mut byte = [0_u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            if stream.read_exact(&mut byte).await.is_err() {
+                return;
+            }
+            head.push(byte[0]);
+        }
+        let up = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
+        if stream.write_all(up).await.is_err() || stream.read_exact(&mut byte).await.is_err() {
+            return;
+        }
+        for chunk in script.chunks(piece) {
+            if stream.write_all(chunk).await.is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        // Hold the connection open; the proxy's cut ends it.
+        let mut sink = Vec::new();
+        stream.read_to_end(&mut sink).await.ok();
+    });
+    addr
+}
+
+/// The server sends its own empty pings, between frames and between the fragments of one
+/// message, and fragments a message over 64 KiB (SurrealDB 4.0.1's `server/src/rpc/socket.rs`).
+/// The answer to the commit is cut at its first fragment, wherever the reads split it; what
+/// came before it, a ping and another RPC's answer, is forwarded whole, and nothing after.
+#[tokio::test]
+async fn an_answer_in_fragments_is_cut_at_its_first_and_pings_around_it_are_no_answer() {
+    let answer = rpc_answer_id_first(7, 40);
+    let (first, rest) = answer.split_at(10);
+    let ping = [0x89_u8, 0x00];
+    let mut before = ping.to_vec();
+    before.extend(ws_frame(&rpc_answer(8), false));
+    let mut lost = vec![0x02, u8::try_from(first.len()).unwrap()]; // binary, not final
+    lost.extend_from_slice(first);
+    lost.extend(ping); // a ping between the fragments
+    lost.extend([0x80, u8::try_from(rest.len()).unwrap()]); // continuation, final
+    lost.extend_from_slice(rest);
+    let mut script = before.clone();
+    script.extend(&lost);
+
+    for piece in [1, 2, 3, 5, 8, script.len()] {
+        let proxy = FaultProxy::start(scripted_server(script.clone(), piece).await)
+            .await
+            .unwrap();
+        let mut client = TcpStream::connect(proxy.addr()).await.unwrap();
+        client.write_all(UPGRADE).await.unwrap();
+        read_head(&mut client).await;
+        proxy.lose_answer(Request::surreal_rpc("commit"));
+        // The commit in two fragments, its id and method in the first, masked as a client's.
+        let request = rpc_request(7, "commit");
+        let mut sent = ws_frame(&request, true);
+        sent[0] = 0x02; // binary, not final
+        sent.extend([0x80, 0x80 | 1, 1, 2, 3, 4, 0x80 ^ 1]); // a final continuation of one byte
+        client.write_all(&sent).await.unwrap();
+        let got = until_closed(&mut client, SECOND).await.expect("cut");
+        assert_eq!(
+            got, before,
+            "pieces of {piece}: the ping and the other answer only"
+        );
+        assert_eq!(proxy.cuts(), 1, "pieces of {piece}");
+        let kept = proxy.lost_answers();
+        assert_eq!(kept.len(), 1);
+        assert!(
+            lost.starts_with(&kept[0]) && kept[0].len() >= 2 + first.len(),
+            "pieces of {piece}: the first fragment, at least, was lost: {:?}",
+            kept[0]
+        );
+    }
+}
+
+/// An RPC sent as JSON in a text frame, as an SDK that changed its format might: no cut is
+/// claimed, so a test that checks its cut fired fails, rather than passing on a cut that
+/// landed somewhere else.
+#[tokio::test]
+async fn an_rpc_in_a_text_frame_claims_no_cut() {
+    let upstream = rpc_server().await;
+    let proxy = FaultProxy::start(upstream).await.unwrap();
+    let mut client = TcpStream::connect(proxy.addr()).await.unwrap();
+    client.write_all(UPGRADE).await.unwrap();
+    read_head(&mut client).await;
+    proxy.lose_answer(Request::surreal_rpc("commit"));
+    let json = br#"{"id":7,"method":"commit"}"#;
+    let mut frame = ws_frame(json, true);
+    frame[0] = 0x81; // text
+    client.write_all(&frame).await.unwrap();
+    // The server reads it as a request (its id byte is garbage, which doesn't matter here).
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(proxy.cut_is_armed(), "nothing matched");
+    assert_eq!(proxy.cuts(), 0);
+}
+
+/// `{"id": id, "method": "query", "params": [text]}` in CBOR, as the SDK sends a query.
+fn rpc_query(id: u8, text: &str) -> Vec<u8> {
+    let mut m = rpc_request(id, "query");
+    m[0] = 0xa3;
+    m.push(0x66);
+    m.extend_from_slice(b"params");
+    m.extend_from_slice(&[0x81, 0x78, u8::try_from(text.len()).unwrap()]);
+    m.extend_from_slice(text.as_bytes());
+    m
+}
+
+/// A cut after a request is keyed on the request, not on what came before it: a ping and a
+/// read on the same connection, sent after the arming, don't move it. The server gets the
+/// whole query and nothing after it, and the client is closed with no answer.
+#[tokio::test]
+async fn cut_after_a_query_forwards_it_whole_and_nothing_after_whatever_came_before() {
+    let (upstream, seen) = recording_server().await;
+    let proxy = FaultProxy::start(upstream).await.unwrap();
+    let mut client = TcpStream::connect(proxy.addr()).await.unwrap();
+    assert_eq!(ask(&mut client, UPGRADE).await, b"ok");
+    proxy.cut_after(Request::surreal_query("CREATE probe:slow"));
+
+    let mut before = ws_frame(&rpc_request(1, "health"), true);
+    before.extend(ws_frame(&rpc_query(2, "SELECT * FROM probe"), true));
+    assert_eq!(ask(&mut client, &before).await, b"ok");
+    assert!(proxy.cut_is_armed(), "neither is the query");
+    let query = ws_frame(&rpc_query(3, "SLEEP 100ms; CREATE probe:slow"), true);
+    let mut rest = query.clone();
+    rest.extend(ws_frame(&rpc_request(4, "health"), true));
+    client.write_all(&rest).await.unwrap();
+    assert_eq!(
+        until_closed(&mut client, SECOND).await.as_deref(),
+        Some(&b""[..])
+    );
+    let mut expected = UPGRADE.to_vec();
+    expected.extend(&before);
+    expected.extend(&query);
+    eventually("the server to receive the query", || {
+        *seen.lock().unwrap() == expected
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(*seen.lock().unwrap(), expected, "nothing after the query");
+    assert_eq!(proxy.cuts(), 1);
+    assert!(!proxy.cut_is_armed());
 }

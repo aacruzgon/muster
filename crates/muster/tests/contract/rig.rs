@@ -288,52 +288,6 @@ database_user = "musterd"
     addr
 }
 
-/// A loopback port that refuses connections, and is held for as long as this lives, so
-/// that no other test's listener is given it. `client.rs`'s tests have their own, with
-/// the test of the race it closes.
-pub(crate) struct RefusingPort {
-    addr: SocketAddr,
-    _held: Held,
-}
-
-/// A socket that is bound to the port and never listens.
-#[cfg(not(target_os = "macos"))]
-type Held = tokio::net::TcpSocket;
-
-/// Both ends of a connection, one of which has the port, and doesn't listen on it. A
-/// socket that is only bound won't do on macOS, which drops a connection to one instead
-/// of refusing it.
-#[cfg(target_os = "macos")]
-type Held = (TcpStream, TcpStream);
-
-impl RefusingPort {
-    #[cfg(not(target_os = "macos"))]
-    pub(crate) fn hold() -> Self {
-        let socket = tokio::net::TcpSocket::new_v4().unwrap();
-        socket.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
-        Self {
-            addr: socket.local_addr().unwrap(),
-            _held: socket,
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    pub(crate) fn hold() -> Self {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let near = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let (far, _) = listener.accept().unwrap();
-        Self {
-            addr: near.local_addr().unwrap(),
-            _held: (near, far),
-        }
-    }
-
-    /// Where a server would be, `http://127.0.0.1:PORT`.
-    pub(crate) fn url(&self) -> String {
-        format!("http://{}", self.addr)
-    }
-}
-
 /// A server that answers every request with the same canned response: for what the real
 /// one never says (busy, an internal error, a newer API version).
 pub(crate) struct Stub {
@@ -391,20 +345,4 @@ fn read_request(stream: &TcpStream) -> std::io::Result<()> {
     }
     let mut body = vec![0; length];
     reader.read_exact(&mut body)
-}
-
-#[cfg(test)]
-mod tests {
-    use std::io::ErrorKind;
-
-    use super::*;
-
-    #[test]
-    fn a_refusing_port_cant_be_bound_while_it_is_held() {
-        let port = RefusingPort::hold();
-        // Without `SO_REUSEADDR`, which is as much as macOS holds a port against.
-        let other = tokio::net::TcpSocket::new_v4().unwrap();
-        let e = other.bind(port.addr).unwrap_err();
-        assert_eq!(e.kind(), ErrorKind::AddrInUse, "{e}");
-    }
 }

@@ -20,7 +20,7 @@ use muster_store::{
     ConnectOptions, Connection, Credentials, Password, SchemaVersion, Store, StoreError,
     SurrealStore, TRANSACTION_TIMEOUT, TransactionTimedOut,
 };
-use muster_testkit::proxy::FaultProxy;
+use muster_testkit::proxy::{FaultProxy, Request};
 use muster_testkit::surreal::{DATABASE, Login, NAMESPACE, ScratchServer, Storage};
 use runtime::run;
 use serde_json::json;
@@ -75,13 +75,6 @@ async fn requests(server: &ScratchServer) -> usize {
         .as_array()
         .unwrap()
         .len()
-}
-
-/// The bytes the proxy reads from the client while `work` runs.
-async fn client_bytes_during<F: Future>(proxy: &FaultProxy, work: F) -> (F::Output, u64) {
-    let before = proxy.bytes_from_client();
-    let out = work.await;
-    (out, proxy.bytes_from_client() - before)
 }
 
 #[test]
@@ -213,7 +206,9 @@ fn cut_all_never_hangs_a_store_call_and_the_store_recovers() {
 
 /// The whole transaction reached the server, its commit included, and the answer to the
 /// commit was lost: the write committed and the store reports a failure. This is what the
-/// idempotency record is for (X1).
+/// idempotency record is for (X1). The proxy cuts the connection when the commit's answer
+/// arrives, before any of it is forwarded, so the commit was made before the cut, whatever else
+/// the connection sent.
 #[test]
 fn a_write_sent_in_full_commits_but_its_answer_is_lost() {
     run(|| async {
@@ -221,34 +216,16 @@ fn a_write_sent_in_full_commits_but_its_answer_is_lost() {
             return;
         };
         store.check_clock().await.unwrap(); // warm up
-
-        // What one purge of one record costs on the wire; the second purge has the same
-        // cutoff, so the same bytes.
         old_request(&server, "aaaa").await;
-        let (n, size) = client_bytes_during(&proxy, store.purge_requests(cutoff())).await;
-        assert_eq!(n.unwrap(), 1);
-        assert!(size > 0, "the first purge crossed the proxy");
-
-        old_request(&server, "bbbb").await;
-        proxy.cut_next_after(usize::try_from(size).unwrap());
-        let sent = proxy.bytes_from_client();
+        proxy.lose_answer(Request::surreal_rpc("commit"));
         let lost = store.purge_requests(cutoff()).await;
         assert!(lost.is_err(), "the answer was lost: {lost:?}");
         assert_eq!(proxy.cuts(), 1);
+        assert_eq!(proxy.lost_answers().len(), 1, "the commit's answer");
         assert!(!proxy.cut_is_armed());
-        // The whole transaction crossed before the cut; after it the SDK reconnects and
-        // replays its session (sign-in, namespace), which the proxy counts too.
-        assert!(proxy.bytes_from_client() - sent >= size);
-        let mut committed = false;
-        for _ in 0..100 {
-            if requests(&server).await == 0 {
-                committed = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        assert!(
-            committed,
+        assert_eq!(
+            requests(&server).await,
+            0,
             "the write the store never heard about was committed"
         );
     });
@@ -258,21 +235,20 @@ fn a_write_sent_in_full_commits_but_its_answer_is_lost() {
 /// commits. SurrealDB cancels a request whose connection closes, so without the grace this one
 /// would be lost (T1's audit). The request is a migration's: the runner sends it outside any
 /// transaction, as one request.
+///
+/// The cut is keyed on the request itself ([`FaultProxy::cut_after`]), so another request on
+/// the connection can't move it: a read beside it, as the SDK's own ping might be, is sent
+/// inside the cut's window on purpose. With the byte count this test used before, measured
+/// from an earlier request, that read made the cut land inside the slow request every time,
+/// and the request never ran.
 #[test]
 fn a_slow_request_whose_answer_is_lost_still_commits_within_the_grace() {
-    // Two requests of the same length: one that fails, to measure the bytes up to and
-    // including it, and one that sleeps 100 ms, well inside the 300 ms grace, then writes.
-    const FAILS: Migration = Migration::new(
-        SchemaVersion(2),
-        "0002_slow",
-        "SLEEP 100ms; THROW 'measuring the request';\n",
-    );
+    // It sleeps 100 ms, well inside the 300 ms grace, then writes.
     const SLOW: Migration = Migration::new(
         SchemaVersion(2),
         "0002_slow",
         "SLEEP 100ms; CREATE probe:slow SET n = 222;\n",
     );
-    assert_eq!(FAILS.text().len(), SLOW.text().len());
     run(|| async {
         let Some(server) = ScratchServer::start_or_skip(Storage::Memory).await else {
             return;
@@ -290,22 +266,16 @@ fn a_slow_request_whose_answer_is_lost_still_commits_within_the_grace() {
             .unwrap();
         server.sql("DEFINE TABLE probe SCHEMALESS").await.unwrap();
 
-        // The runner reads the records, then sends the request; the failing one stops there.
-        let (failed, size) = client_bytes_during(
-            &proxy,
-            migrate::migrate_with(&admin, &[MIGRATIONS[0], FAILS], quick),
-        )
-        .await;
-        assert!(
-            matches!(
-                failed,
-                Err(migrate::MigrateError::Statement { request: 0, .. })
-            ),
-            "{failed:?}"
+        // The runner reads the records, then sends the request; the cut comes as soon as the
+        // request has gone, so the store gets no answer, and the read beside it may get none.
+        proxy.cut_after(Request::surreal_query("CREATE probe:slow"));
+        let slow = [MIGRATIONS[0], SLOW];
+        let (lost, _) = tokio::join!(
+            migrate::migrate_with(&admin, &slow, quick),
+            migrate::applied(&admin),
         );
-        proxy.cut_next_after(usize::try_from(size).unwrap());
-        let lost = migrate::migrate_with(&admin, &[MIGRATIONS[0], SLOW], quick).await;
         assert_eq!(proxy.cuts(), 1, "the cut fired: {lost:?}");
+        assert!(!proxy.cut_is_armed());
         assert!(lost.is_err(), "the answer was lost: {lost:?}");
 
         let mut committed = false;
