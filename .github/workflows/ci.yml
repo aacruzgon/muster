@@ -177,16 +177,20 @@ jobs:
               base="$(git rev-parse --verify 'FETCH_HEAD^{commit}')"
               ;;
           esac
+          dir="$RUNNER_TEMP/oasdiff"
+          # With no document on the base (before the first openapi.yaml lands on main), the
+          # new one is compared with itself: that finds nothing, but still runs the flags
+          # and the levels file, which oasdiff refuses if a rule id is unknown.
           listed="$(git ls-tree --name-only "$base" -- openapi.yaml)"
           if [ -z "$listed" ]; then
-            echo "::notice::$base has no openapi.yaml, so there is nothing to compare with"
-            exit 0
+            echo "::notice::$base has no openapi.yaml, so openapi.yaml is compared with itself"
+            cp openapi.yaml "$dir/base.yaml"
+          else
+            git show "$base:openapi.yaml" > "$dir/base.yaml"
+            echo "comparing openapi.yaml with $base's"
           fi
-          dir="$RUNNER_TEMP/oasdiff"
-          git show "$base:openapi.yaml" > "$dir/base.yaml"
           cp openapi.yaml "$dir/revision.yaml"
           cp .github/oasdiff-levels.txt "$dir/levels.txt"
-          echo "comparing openapi.yaml with $base's"
           cd "$dir" || exit 1
           ./oasdiff breaking base.yaml revision.yaml --fail-on WARN --severity-levels levels.txt \
             --match-path '^/v1/' --allow-external-refs=false
