@@ -569,8 +569,9 @@ pub(crate) fn not_implemented(task: PendingTask, operation: &'static str) -> Sto
 /// # Whose clock
 ///
 /// Every timestamp that matters comes from `musterd`'s clock ([`WriteContext::now`]), with
-/// one exception: a task's `created_at` and `updated_at` are the database's,
-/// `VALUE time::now()` in the schema, set by SurrealDB on every write of the record
+/// two exceptions, both the database's, `VALUE time::now()` in the schema: a task's
+/// `created_at` and `updated_at`, set by SurrealDB on every write of the record, and a
+/// project's `created_at`, set when [`Store::create_project`] writes it
 /// (docs/development/rust-style.md, rule 8). `MemStore`'s clock stands in for it. Both
 /// clocks are the one PC's, so they agree.
 ///
@@ -965,6 +966,10 @@ pub trait Store: Send + Sync {
         respond: Respond<'_, Project>,
     ) -> impl Future<Output = StoreResult<Written<Project>>> + Send;
     /// Adds or replaces the subscription for its address and project.
+    ///
+    /// # Errors
+    /// [`StoreError::NotFound`]`(`[`Missing::Project`]`)` when it names a project that
+    /// doesn't exist; a subscription to every project names none.
     fn subscribe(
         &self,
         ctx: &WriteContext,
