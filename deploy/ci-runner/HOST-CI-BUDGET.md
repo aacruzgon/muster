@@ -70,6 +70,22 @@ The same steps 1, 2 and 4, then `sudo systemctl daemon-reload` (`systemctl edit`
 
 `ci.slice` and the other projects' children are unaffected: removing a child changes neither the parent's caps nor anyone else's. Leave `ci.slice` in place, even when the last project goes. It costs nothing empty, and the next setup expects it.
 
+## Ports
+
+Every project's tests and CI on the PC bind loopback ports, and two that pick the same fixed port collide: the second one's server fails to start, or a test connects to the other project's server. Linux hands out ports from 32768 to 60999 (`/proc/sys/net/ipv4/ip_local_port_range`), both for a bind of port 0 and for the source port of an outgoing connection, so a fixed port belongs below 32768. macOS's ephemeral range is 49152 to 65535, so a block below 32768 is also free there. A runner in a network namespace of its own (Muster's, and cs4471-dynamism's `ci.yml`, through `ci-netns.sh`) can't collide with the host. A runner on the host's network can, and so can a container port Docker publishes on the host, and the tests that agents and the user run outside CI.
+
+**Before adding a fixed port**, check this table, and add your project's row in the same pull request. Port 0 needs no row. The table was read from each project's active workflows and the scripts they run, on 2026-11-25; `.github/disabled-workflows` doesn't count until a workflow there is enabled again.
+
+| Project | Range | What binds it |
+| --- | --- | --- |
+| aacruzgon/muster | 23000–24499 | `muster-testkit`'s `ScratchServer`: one `surreal start` per test that needs a server, on a random free port of the block, in CI (in its namespace) and in every local test run on the host |
+| aacruzgon/muster | 8000 (127.0.0.1), 7070 (the tailnet address) | the live SurrealDB and `musterd` ([Topology](../../docs/topology.md)) |
+| aacruzgon/hfs-Cassandra-CS4411 | 29142–29232, 29242–29332, 29442–29532, 29842–29932 | a Cassandra container published on 127.0.0.1 at `CASSANDRA_BASE_PORT + 10 × HFS_CI_SLOT` (slot 0 to 9), from `fmt-clippy-cassandra.yml` (29142), `cassandra-coverage.yml` and `fhir-versions.yml` (29242), `cassandra-flaky.yml` (29442) and `cassandra-mutants.yml` (29842); the slot step refuses a port of 32768 or more |
+| aacruzgon/hfs-Cassandra-CS4411 | 29642–29644 | the three-node Cassandra cluster of `cassandra-three-node.yml` |
+| aacruzgon/hfs-Cassandra-CS4411 | 18080–19500, in places | `release-smoke.sh` (18080), `fhir-bench` (`BASE_PORT=18400` + 0 to 3, `BENCH_PORT=18471` and `BENCH_PORT + 100`) and the `crates/hfs/tests/bulk_submit` scripts (18432 to 19457); only disabled workflows run them now, and they come back with them |
+| aacruzgon/cs4471-dynamism | 18080–18295 | `scripts/pr2-demo.sh`'s `free_port 18080` and `free_port 18096`, each searching 200 ports, in `ci.yml`'s `system` job; inside the runner's namespace, so not on the host's loopback |
+| aacruzgon/cs4470-ed-simulation | none | nothing in its active workflows binds a fixed port; its runners are on the host's network, so a port it adds lands there |
+
 ## The ledger
 
 One row per project with runners on the PC. **Rule of thumb:** add up, over every project, the heavy runners times the build jobs each of their jobs runs at once (`CARGO_BUILD_JOBS`, `make -j` and so on). Each of those processes can take 1 GB or more: a rustc of a big crate, or a linker of a binary that links SurrealDB, at about 0.7 GB with line-tables-only debug info. The total should fit in `ci.slice`'s `MemoryHigh` (40 GB) with room to spare, and stay near the 16 threads. GitHub doesn't coordinate jobs across repositories, so this sum is the only thing that keeps every project's CI from peaking at once past the budget.
