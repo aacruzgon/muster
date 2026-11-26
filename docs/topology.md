@@ -21,7 +21,7 @@ Both machines reach one `musterd` on the PC over Tailscale, and only `musterd` r
 | Failure | What agents see | What happens to the work |
 | --- | --- | --- |
 | The PC is off or rebooting | Every command exits 6 within 3 s: "Muster server unreachable" | Claims stop renewing. A worker keeps working, and its renewal succeeds once the PC returns if no one took the task ([Concurrency](concurrency.md)) |
-| The Mac is asleep | Nothing on the PC changes | Mac workers' leases may expire; their tasks return to ready, and Debian workers can take them |
+| The Mac is asleep | Nothing on the PC changes; pushes to Mac agents fail and are logged | Mac workers' leases may expire; their tasks return to ready, and Debian workers can take them. Notices to Mac agents wait in their inboxes ([Notices](notices.md)) |
 | Tailscale is down on one machine | That machine's commands exit 6; the other is unaffected | As above, for that machine's workers |
 | `musterd` crashed | Exit 6 until systemd restarts it, within 5 s | Nothing is lost; every write either committed or never happened |
 | SurrealDB crashed | `musterd`'s `/readyz` fails and commands exit 6 | SurrealKV replays its log on restart; committed writes survive (N5) |

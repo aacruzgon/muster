@@ -19,8 +19,9 @@ The hard requirement is atomic claims across both machines; every other requirem
 | F11 | Full-text search over titles, bodies and notes. |
 | F12 | Every command has `--json` output with a stable shape and documented exit codes. |
 | F13 | Import from and export to JSONL, including from a Beads `issues.jsonl`, and (Phase 4) from a markdown plan. |
-| F14 | The orchestrator is told when a task becomes ready, blocked or closed, or its lease expires, through `rex-agent tell`. |
+| F14 | Agents are told what concerns them, through notices ([Notices](notices.md)). The agent holding a claim is told, with no subscription, when its lease is about to run out, when the claim is taken back or expires, and when another agent adds a note to its task. A subscriber is told when a task in the projects it watches is claimed, becomes ready, is blocked or closed, or its lease expires. Every notice goes into the recipient's inbox, where it waits until fetched or 30 days pass, and is also pushed to the recipient if it has set a push target. |
 | F15 | `rex-agent spawn --task ID` claims the task, builds the brief from it, and ties the claim to the worker. |
+| F16 | Notices don't depend on any one terminal or tool. Any agent can fetch its inbox with the CLI or the API, from any terminal; push goes through adapters (`rex-agent tell`, a webhook), none of which is required. |
 
 ## Non-functional
 

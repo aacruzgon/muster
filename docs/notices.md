@@ -1,0 +1,101 @@
+# Notices
+
+A notice tells an agent that something happened to a task it cares about: its lease is about to run out, a task it watches became ready. Every notice is written into its recipient's **inbox** in the database, where the agent fetches it from any terminal or tool; an agent that asks for it also has the notice **pushed** to it, through `rex-agent tell` or a webhook. Nothing in this depends on Rex: Rex is one push adapter, the best supported ([rex-agent integration](rex-agent-integration.md#notifications) says what `rex-agent` adds). The decision is [ADR 0006](decisions/0006-notices-inbox-and-push-adapters.md); how the notifier finds changes is [ADR 0004](decisions/0004-notifications-from-the-change-feed.md).
+
+Notices are a convenience. The task state is always in the database, and `muster ready` is the source of truth for what can be started.
+
+## Who is told
+
+There are two kinds of recipient, and both are agents (`<machine>:<name>`, [CLI and API](cli-and-api.md#commands)).
+
+- **The holder, automatically.** While an agent holds a claim, `musterd` sends it the holder notices for that task, with no subscription: the claim already names the agent (`claim.agent`). They start with the claim and end with it, after the notice that ends it (`taken_back` or `expired`). A revive starts them again, since the claim is live again; an agent that takes over an expired claim gets them from its own claim on.
+- **Subscribers.** `muster watch` subscribes the calling agent to a project's notices, or to every project's ([CLI and API](cli-and-api.md#commands)). The subscription belongs to that agent: its record id is `[agent, project]`, with `NONE` for every project, so an agent has one subscription per project and one for every project ([Data model](data-model.md)). `--notice` picks the kinds, `--until` makes it lapse, `--off` removes it. `rex-agent spawn --task` subscribes the orchestrator, which runs it as itself, and sets the orchestrator's push target to `rex` only if it has none ([rex-agent integration](rex-agent-integration.md#notifications)).
+
+An agent that is both the holder and a subscriber gets one notice for a change that concerns it both ways (an `expired`, say), not two.
+
+## Notice kinds
+
+All kinds are one set, `NoticeKind`, which grows in `/v1` ([Versioning](versioning.md#cli-and-server-compatibility)): a client built before a kind was added shows it by its name, marked `(unknown)`.
+
+| Kind | To | Sent when |
+| --- | --- | --- |
+| `lease_expiring` | the holder | The lease has less than `[leases] warn_before` left (default one renewal interval, 5 minutes), because renewals stopped arriving. The reaper finds these on each pass, as it finds expired leases. One per lease end: a renewal that extends the lease and then stops again warns again |
+| `taken_back` | the holder | The claim was ended by an agent other than the holder: `block --force`, `close --force`, or a release or close made by the orchestrator. In the data model's terms, the claim ended as `released` by an actor that isn't `claim.agent` ([Data model](data-model.md)) |
+| `expired` | the holder, and subscribers | The claim ended as `expired`: the reaper expired its lease, `musterd admin expire-all` ended it, or a claim took it over |
+| `note_added` | the holder | Another agent added a note to the task. The holder's own notes tell it nothing |
+| `ready` | subscribers | A task became ready: its last blocker closed, a deferral ended, or it was unblocked, reopened or created ready |
+| `blocked` | subscribers | A task was blocked |
+| `closed` | subscribers | A task was closed |
+| `claimed` | subscribers | A task in the project was claimed, fresh or over an expired claim. A revive isn't a new claim, so it sends none |
+
+A subscription names subscriber kinds only, and by default the four it always had, `ready`, `blocked`, `closed` and `expired`; `claimed` is sent only to a subscription that names it (`--notice claimed`), since every spawn makes one. The holder-only kinds, `lease_expiring`, `taken_back` and `note_added`, can't be subscribed to (exit 1): they follow the claim.
+
+**A commit's holder notices** go to the agent that held the claim when the commit began, so a note another agent adds in the commit that ends the claim (a release with `--note`) reaches the holder with the `taken_back`.
+
+**Later kinds.** Two Phase 4 open items will deliver through the inbox when they are decided: `muster ask` and `answer`, as an `answered` notice to the asker, and the "no progress" notice, as a `no_progress` notice to subscribers. Each is added to the set then ([Roadmap](roadmap.md#phase-4-scale-and-convenience)).
+
+## The inbox
+
+Every notice is a row of the `notice` table ([Data model](data-model.md)): the recipient agent, its kind, the task, the event it came from (none for `lease_expiring`, and for a `ready` found when a deferral ended, which no event records), and when it was created. A notice's id is its recipient and its **number**, `notice:['mac:w-build-3', 1843]`; numbers come from one counter, `counter:notices`, so each agent's notices are numbered in the order they were written, and one agent's inbox is one key range.
+
+- **Who writes it.** The notifier, from the change feed, as ADR 0004 describes: the overlap, the set of delivered stamps and the cursor are unchanged. For each batch it works out the recipients: the holder of the claim each commit began with (from the task's record in the same change set, or, for a commit that ends the claim, from its event's `before`) and the subscribers from their subscriptions. It writes the batch's notices in one transaction. What the reaper's `lease_expiring` scan and the notifier's own deferral scan find goes through the same write. Then it pushes ([below](#push-adapters)), then saves the cursor.
+- **Written once.** A notice's source (the event it came from; for `lease_expiring`, the lease end it warns of, the claim's `lease_until`; for a deferral's `ready`, the deferral's end) is unique per recipient, kind and task, so the overlap re-reading a change, or a restart repeating a batch, finds the notice already there and writes no second one ([Data model](data-model.md)). A scan's source is the instant its notice is about, never the instant the scan ran: the reaper's next pass, 30 seconds later, finds the same `lease_until` and writes nothing, while a lease renewed and then left to run out again has a new `lease_until` and warns again.
+- **The read position.** Each agent's record holds the number of the last notice it read (`inbox_read`). It only moves forward.
+- **Kept 30 days.** The reaper's cleanup removes notices older than 30 days, as it removes `request` rows after 24 hours. A notice to an agent that is away, a sleeping Mac's or a stopped session's, waits in its inbox until then instead of being dropped.
+
+## Fetching
+
+Any agent can fetch its own notices, from any terminal or tool, through the CLI or the API.
+
+- **`muster inbox [--wait DURATION] [--peek] [--json]`** prints the unread notices, oldest first, one line each (`#1843 lease_expiring uwb-17: the lease ends in 4m`), and advances the read position through the last one shown. `--peek` shows them and leaves the position where it was. `--wait 30s` waits up to that long for the first notice when there is none; up to 60 seconds, and more is bad input (exit 1). An empty inbox is exit 0. One answer holds at most 100 notices; the rest stay unread for the next call.
+- **`GET /v1/inbox`** answers the caller's notices after `after` (default: its read position), up to 100, oldest first, with whether more remain. `wait` long-polls: with nothing to answer, the request is held until the notifier writes a notice for the caller or the wait (at most 60 seconds) runs out. **`POST /v1/inbox/read`** advances the read position through a number, its own operation, so a client can look without marking anything read ([CLI and API](cli-and-api.md#the-http-api)).
+- **`GET /v1/stream`** stays a stream of task changes. It doesn't carry notices: the inbox is the one place they are read from.
+
+### For Claude Code in any terminal
+
+An agent that `rex-agent` didn't start can have its notices added to its context by a Claude Code hook (Claude Code's own hooks, not the terminal's). On `UserPromptSubmit` and `SessionStart`, Claude Code adds a command hook's standard output to the context Claude sees ([Claude Code hooks](https://code.claude.com/docs/en/hooks)). With `MUSTER_AGENT` set in the environment Claude Code starts from, so `muster` knows which agent it is, add to `.claude/settings.json`:
+
+```json
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      { "hooks": [ { "type": "command", "command": "muster inbox 2>/dev/null || true" } ] }
+    ],
+    "SessionStart": [
+      { "hooks": [ { "type": "command", "command": "muster inbox 2>/dev/null || true" } ] }
+    ]
+  }
+}
+```
+
+Each prompt then starts with whatever arrived since the last one, and the read position moves past it. Claude Code adds the output only when the hook exits 0, and reads it as plain text, which `muster inbox`'s lines are; output over 10,000 characters is saved to a file and replaced by its path and a preview, which 100 one-line notices stay under. `|| true` matters: a `UserPromptSubmit` hook that exits 2 rejects the prompt, and exit 2 is `muster`'s "not found"; any other non-zero exit (6, an unreachable server) is a non-blocking error that adds nothing. Leave out `--wait`: a `UserPromptSubmit` hook holds the prompt until it finishes, and a command hook there times out after 30 seconds by default, its output discarded (a `SessionStart` command hook's default is 600 seconds).
+
+**Codex workers** have no network inside their sandbox, so they can't run `muster inbox`. Their watcher, outside the sandbox (R3), fetches the inbox for them and relays it (R5). Claude workers that `rex-agent` starts get the recipe above from `rex-agent`'s own hooks, so they need no settings of their own ([rex-agent integration](rex-agent-integration.md#notifications)).
+
+## Push adapters
+
+Push is optional. An agent may set one push target, kept on its `agent` record:
+
+- `muster push rex` or `muster push webhook:<name>` sets it; `muster push --off` clears it. Each agent sets its own: the API sets only the caller's, though the caller's name inside a machine is taken at its word, as for the inbox ([below](#who-can-read-an-inbox)).
+- With no push target, notices only wait in the inbox.
+
+**`rex`.** `musterd` runs `rex-agent tell <the agent's own id> "<notices>"` on the PC. An agent id such as `mac:w-build-3` is already a `rex-agent` address, and the `HOST:NAME` routing carries it to either machine. The target is always the agent itself, so no caller can make `musterd` message another session. Each notice is one line, `[muster #1843] uwb-17: the lease ends in 4m`, its number first so `rex-agent` can drop a repeat. This adapter is why `musterd` runs as `acruzgon` ([Operations](operations.md)).
+
+**`webhook:<name>`.** An HTTP `POST` to a webhook defined in `musterd.toml` (`[push.webhook.<name>]`, with `url` and `secret`; [Operations](operations.md#configuration)). The body is JSON, `NoticeBatch`: the recipient and its notices, each as `GET /v1/inbox` gives it. The header `Muster-Signature: sha256=<hex>` is the HMAC-SHA256 of the exact body, keyed with the webhook's secret (its UTF-8 bytes), in lowercase hexadecimal, so a receiver checks it, comparing in constant time, before trusting the body. It signs the body alone, with no timestamp, so a recorded push can be sent again and still verify; a receiver that drops numbers it has seen ignores such a replay as it ignores any repeat. Any 2xx answer is success. `musterd` follows no redirect: a 3xx answer is a failed push, so a receiver can't send a push on to an address the config doesn't name. A webhook is named in logs and metrics by its name, never by its `url`, which can itself hold a token, nor by its secret, and neither is ever in the API or the database. Webhooks are defined only in the server's config, never through the API, so no caller can point `musterd` at an arbitrary URL; `muster push webhook:<name>` with a name the config doesn't define is bad input (exit 1). A push to a webhook that a later config no longer defines fails, and is logged.
+
+**How a push goes.**
+
+- Notices are batched per recipient over the notifier's 5-second window, so closing an epic's last subtask is one push, not ten.
+- The inbox write comes first, and pushes never hold it up. Pushes to different recipients run at the same time, and each has a 10-second timeout; the cursor is saved once every push of the batch has finished or timed out.
+- A push that fails or times out (the Mac asleep, a webhook down) is logged and counted ([Operations](operations.md#health-and-observability)), and not retried: the notice is still in the inbox.
+
+## Delivery guarantees
+
+- **Into the inbox: every notice the change feed yields, once.** A restart loses no change within the feed's 30 days, and a repeated read writes nothing twice. A change that becomes visible later than the overlap is the one ADR 0004 can't see, and its notice is never written.
+- **By push: at least once to a recipient that answers.** A push that fails or times out isn't tried again, so a recipient that was away gets nothing more by push and reads the notice from its inbox. The cursor is saved after the pushes, so a crash between a push and the save pushes that batch again, and after a restart the overlap pushes again what it re-reads. The notifier pushes the notice it already wrote, with the same number, and recipients drop a number they have already seen: `rex-agent` does (R5), and a webhook receiver should.
+- **Fetching: at least once.** `muster inbox` advances the read position after it has the notices, so a crash between the two shows them again; `--peek` and an explicit `after` show them as often as asked.
+- **After a restore,** the notifier starts without a cursor, at the clock, and raises `counter:notices` to `musterd`'s clock in Unix milliseconds, so no notice number issued between the export and the loss is issued again for a new notice. Inboxes and read positions are as exported, so an agent may see again a notice it had read since ([Backup](backup-and-recovery.md#restore)). The restore's `expire-all --direct` runs before the notifier starts, so its `expired` notices are never written; how agents learn of those claims is R4's to decide (issue #25).
+
+## Who can read an inbox
+
+Agent names inside a machine are taken at their word ([Security](security.md)), so any agent on a machine can name another agent of that machine and read its inbox, as a Codex worker's watcher does for it. Notices hold task ids, kinds and summaries, which any agent can already read with `muster show`. What an agent can't do is reach outside Muster through it: `rex` only ever tells the agent itself, and webhooks come only from the server's config.
