@@ -1,6 +1,6 @@
 # Muster documentation
 
-Muster is a shared task queue for the Claude Code and Codex agents on the Mac and the Debian PC: one SurrealDB server on the PC, atomic claims from either machine, and claims tied to the life of a `rex-agent` worker.
+Muster is a shared task queue for coding agents: one SurrealDB server, on any Linux or macOS host, atomic claims from any machine that reaches it, and claims kept alive by whatever runs the agent, `rex-agent` most deeply. No guarantee depends on Rex, on Tailscale or on one host ([Muster without Rex](without-rex.md)). This deployment runs it for the Claude Code and Codex agents on the Mac and the Debian PC, with the server on the PC, reached over Tailscale.
 
 Start with the [overview](overview.md). The docs were first written as one design document on 2026-11-23 and split into these files when the repository was created; from then on they are kept here, beside the code.
 
@@ -9,15 +9,16 @@ Start with the [overview](overview.md). The docs were first written as one desig
 | Document | Covers |
 | --- | --- |
 | [Overview](overview.md) | Goals, non-goals, the parts and one claim end to end |
-| [Requirements](requirements.md) | Functional (F1–F16) and non-functional (N1–N9) requirements |
+| [Requirements](requirements.md) | Functional (F1–F18) and non-functional (N1–N9) requirements |
 | [Data model](data-model.md) | Tables, edges, the schema sketch, rules the schema can't express |
 | [Task lifecycle](lifecycle.md) | Statuses, transitions, who may make each |
 | [Concurrency and consistency](concurrency.md) | Atomic claims, write skew, leases, retries, idempotency |
 | [CLI and API](cli-and-api.md) | Commands, exit codes, the OpenAPI contract |
 | [Notices](notices.md) | Who is told what: the holder and subscribers, notice kinds, the inbox, fetching, push adapters, delivery guarantees |
 | [rex-agent integration](rex-agent-integration.md) | Spawning from tasks, worker events, what `rex-agent` does with notices |
-| [Multi-machine topology](topology.md) | Addresses, ports, what happens when something is down |
-| [Security](security.md) | Trust boundary, tokens, SurrealDB credentials, data |
+| [Muster without Rex](without-rex.md) | A quick start on one machine, claiming and renewing by hand, `muster run`, Claude Code hooks, Codex, and what is lost without Rex |
+| [Multi-machine topology](topology.md) | The peer-check modes and their binds, this deployment's addresses and ports, what happens when something is down |
+| [Security](security.md) | Trust boundary, each peer-check mode's threat model, tokens, compressed bodies, SurrealDB credentials, data |
 | [Deployment and operations](operations.md) | Services, configuration, health, install |
 | [Backup and recovery](backup-and-recovery.md) | Exports, the P7 copy, restore, drills, retention |
 | [Versioning and migrations](versioning.md) | SurrealDB upgrades, schema migrations, API compatibility |
@@ -37,6 +38,7 @@ Start with the [overview](overview.md). The docs were first written as one desig
 | [0004](decisions/0004-notifications-from-the-change-feed.md) | Notifications are read from SurrealDB's change feed |
 | [0005](decisions/0005-surrealdb-review-decisions.md) | What the SurrealDB documentation review changed: the editor role stated and guarded, the root user from the unit, a `STRICT` database with guards, all-words search, deploys that stop `musterd`, bounded memory and transactions |
 | [0006](decisions/0006-notices-inbox-and-push-adapters.md) | Notices go to an inbox in the database; the holder is told automatically; push is optional, through the `rex` and webhook adapters |
+| [0007](decisions/0007-muster-outside-this-setup.md) | No guarantee depends on Rex, Tailscale or one host: any Linux or macOS host, `muster run`, neutral agent names, peer-check modes; the API compresses both ways, zstd first; `/v1` ships at Gate 3 |
 
 ## Phase 0 spikes
 

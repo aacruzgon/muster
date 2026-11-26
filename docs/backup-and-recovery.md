@@ -2,6 +2,8 @@
 
 There are two layers. Hourly encrypted exports on the PC undo a bad write within the hour. A nightly copy to the P7 survives the loss of the PC's disk. Each layer is restored and checked automatically, because an untested backup is a hope, not a backup.
 
+The hourly export on the server's host is the product's (N6). The rest of this page is **this deployment's**: the PC as the server's host, and the Mac copying to the P7. Another deployment keeps the hourly export and its check, and chooses its own off-host copy.
+
 | Layer | Where | When | Kept | Protects against |
 | --- | --- | --- | --- | --- |
 | Live database | PC, `/var/lib/muster/surreal` | continuous | — | Crashes and power loss (SurrealKV's log) |
