@@ -19,22 +19,22 @@
 | Spawned (`spawn --task`) | `claim`, lease 15 minutes |
 | Prompt submitted, and a timer every 5 minutes while a turn runs | `renew` |
 | Turn finished (Stop hook) | The report becomes a `report` note; `renew` |
-| Worker ran `muster close` | Task closed; `rex-agent` tells the orchestrator, as today |
-| Worker ran `muster block` | Task blocked with its reason; the orchestrator is told |
+| Worker ran `muster close` | Task closed; the orchestrator gets a `closed` notice ([below](#notifications)) |
+| Worker ran `muster block` | Task blocked with its reason; the orchestrator gets a `blocked` notice |
 | `rex-agent close NAME` | `release`, with the last report as a note, unless `--done` (then `close`) or `--blocked REASON` (then `block --on person`) |
 | Pane gone or program exited (found by `status`, `wait` or `revive`) | `release`, with a note that the worker died |
-| Mac asleep, or anything else that stops the worker silently | Nothing runs; the lease expires and the reaper releases the task, unless the worker wakes first ([Concurrency](concurrency.md)) |
+| Mac asleep, or anything else that stops the worker silently | Nothing runs; the worker's `lease_expiring` and `expired` notices wait in its inbox; the lease expires and the reaper releases the task, unless the worker wakes first ([Concurrency](concurrency.md)) |
 | `rex-agent revive` after a Rex restart | `renew` with the stored token; exit 4 (the lease was taken, released or ended by `--force`) tells the revived worker to stop |
-| A worker hangs but keeps renewing | The orchestrator takes the task back: `muster block ID --force`, then `unblock`; the worker gets exit 4 on its next call |
+| A worker hangs but keeps renewing | The orchestrator takes the task back: `muster block ID --force`, then `unblock`; the worker gets a `taken_back` notice, and exit 4 on its next call |
 
 ## Notifications
 
-- `muster watch --project uwb --notify mac:alancruz-ad` adds a subscription: by default to tasks becoming ready, blocked, closed or expired (`--notice` picks some, `--until` makes it lapse, `--off` removes it). `rex-agent spawn --task` subscribes its own orchestrator automatically.
-- The notifier in `musterd` tails SurrealDB's change feed ([ADR 0004](decisions/0004-notifications-from-the-change-feed.md)). It delivers each change set as soon as it reads it, and each poll re-reads an overlap of the last 5 seconds, measured in versionstamp terms, dropping the stamps it has already delivered: a commit's changes can become visible after a newer commit's, so a plain cursor could pass one before it appears. It saves its cursor after each delivered batch (the last versionstamp delivered, plus one), and runs `rex-agent tell <address> "[muster] uwb-18 is ready: unblocked by uwb-17"` on the PC. The `HOST:NAME` routing built on 2026-11-23 carries it to either machine. Readiness isn't an event, so the notifier reads a closed blocker's dependants, and scans for deferrals that ended, to find tasks that became ready.
-- Delivery is at least once: a restart loses nothing but may repeat the last batch and the overlap before it. Every notice carries its event id, and `rex-agent` drops one it has already seen.
-- While the PC's clock is behind the newest versionstamp in the feed, as after a clock step back and a SurrealDB restart, `musterd` refuses writes (exit 5), so no commit can get a stamp the notifier has already passed ([ADR 0004](decisions/0004-notifications-from-the-change-feed.md#decision)).
-- Changes are batched for 5 seconds, so closing an epic's last subtask gives one message, not ten.
-- A notice that can't be delivered (the Mac asleep) is logged and dropped. The task state is always in the database, and `muster ready` is the source of truth; notices are only a convenience.
+Notices are Muster's own and don't need Rex: every notice goes into its recipient's inbox, and push is optional, through adapters ([Notices](notices.md), [ADR 0006](decisions/0006-notices-inbox-and-push-adapters.md)). What `rex-agent` adds:
+
+- **The orchestrator is subscribed.** `rex-agent spawn --task` runs `muster watch --project <the task's project>` as the orchestrator, so it hears of tasks in that project becoming ready, blocked, closed or expired, and it sets the orchestrator's push target to `rex` (`muster push rex`), so those notices reach it as `rex-agent tell` messages, as before.
+- **Each worker is pushed to.** `rex-agent spawn` runs `muster push rex` as each worker it starts. The worker, as its task's holder, gets the holder notices with no subscription: `lease_expiring`, `taken_back`, `expired` and `note_added` ([Notices](notices.md#notice-kinds)). `musterd` runs `rex-agent tell <the worker's id> "[muster #1843] uwb-17: the lease ends in 4m"` on the PC, and the `HOST:NAME` routing built on 2026-11-23 carries it to either machine. A push to a sleeping Mac fails and is logged; the notice waits in the worker's inbox, which the worker reads with `muster inbox` when it wakes.
+- **Repeats are dropped.** Push is at least once, and every notice carries its number; `rex-agent` drops a notice whose number it has already delivered to that agent, whichever way it came (R5).
+- **The Codex watcher fetches for its worker.** A Codex worker's sandbox has no network, so it can't run `muster inbox`. Its watcher, which already runs outside the sandbox and renews the lease, runs `muster inbox --agent <the worker's id>` at the end of each turn and relays what is unread into the worker's next turn, advancing the read position (R3).
 
 **Later: a fan-out loop.** `rex-agent fanout --project uwb --max 4 --role build` keeps up to 4 workers busy: each time one closes or releases a task, it claims the next ready task and spawns another worker. It is built from the pieces above, so it comes last ([Roadmap](roadmap.md)).
 
