@@ -2,6 +2,7 @@
 
 `musterd` and SurrealDB are two processes on one server host, Linux or macOS, under whatever service manager it has (systemd or launchd). **This deployment** runs them on the Debian PC as two services: SurrealDB as a hardened system service, and `musterd` as a user service. `musterd` runs as your user (`acruzgon`) because its `rex` push adapter runs `rex-agent tell`, which needs your SSH keys and your Claude Code session sockets ([Notices](notices.md#push-adapters)). The webhook adapter and the inbox need neither, but `rex` stays the best-supported way to push a notice, so the user stays.
 
+
 ## Services on the PC
 
 This deployment's units. Another host keeps their substance (the pinned SurrealDB, the bounded memory, the credentials never on the command line, the schema check and exit 78, the restart policy) in its own service manager's terms.
@@ -71,12 +72,12 @@ This deployment's units. Another host keeps their substance (the pinned SurrealD
 ## Configuration
 
 - Clients: `config.toml` on each machine, in `$XDG_CONFIG_HOME/muster/`, which is `~/.config/muster/` when `XDG_CONFIG_HOME` is unset or relative. It has three keys, and any other key is an error, so a misspelling isn't ignored:
-  - `server`: where `musterd` listens, as `http://host:port` and nothing more (`http://acruzdebian:7070`, [Topology](topology.md#addresses-and-ports)). The CLI has no TLS, and refuses a path, a query or credentials in the address.
+  - `server`: where `musterd` listens, as `http://host:port` and nothing more (this deployment's is `http://acruzdebian:7070`, [Topology](topology.md#addresses-and-ports)), or `https://host:port` for a TLS reverse proxy in front of `token` mode, or the path of `local` mode's Unix socket (absolute, or starting `~/`; [Topology](topology.md#peer-check-modes)). The CLI refuses a path, a query or credentials in a URL. Today's CLI takes only `http://`; `https://`, checked against the operating system's certificate store, and the socket's path come with D6 ([Roadmap](roadmap.md#phase-3-rex-agent-integration)).
   - `machine`: this machine's name, such as `mac`: the `<machine>` of every agent id it sends ([CLI and API](cli-and-api.md#commands)).
   - `token_path`, optional: the machine-token file, `token` beside `config.toml` when absent. A leading `~/` is your home directory, and any other relative path starts in the config directory.
 
   A missing or invalid `config.toml` is bad input (exit 1). A token file that is missing or empty, or that anyone but you can use (any group or other permission bit), makes `muster` refuse to run as not authorized (exit 8).
-- Server: `~/.config/muster/musterd.toml`, holding the bind address, the Tailscale nodes allowed to connect, the machine-token hash file, the database URL and user, the `[leases]` table (default lease 15 minutes, renewal every 5, reaper every 30 seconds, and `warn_before`, how much lease is left when the holder gets a `lease_expiring` notice, by default one renewal interval, 5 minutes; each field defaults on its own, the renewal interval must be shorter than the lease, and `warn_before` must be longer than zero and shorter than the lease less one renewal interval, so a lease renewed on time never warns), the notifier batch window (5 seconds), and the push webhooks, one `[push.webhook.<name>]` table each, with its `url` (`http://` or `https://`) and its `secret`, the HMAC-SHA256 key that signs each push ([Notices](notices.md#push-adapters)):
+- Server: `~/.config/muster/musterd.toml`, holding the peer-check mode and its listeners (below), the Tailscale nodes allowed to connect (in `tailscale` mode), the machine-token hash file, the database URL and user, the `[leases]` table (default lease 15 minutes, renewal every 5, reaper every 30 seconds, and `warn_before`, how much lease is left when the holder gets a `lease_expiring` notice, by default one renewal interval, 5 minutes; each field defaults on its own, the renewal interval must be shorter than the lease, and `warn_before` must be longer than zero and shorter than the lease less one renewal interval, so a lease renewed on time never warns), the notifier batch window (5 seconds), and the push webhooks, one `[push.webhook.<name>]` table each, with its `url` (`http://` or `https://`) and its `secret`, the HMAC-SHA256 key that signs each push ([Notices](notices.md#push-adapters)):
 
   ```toml
   [push.webhook.phone]
@@ -84,15 +85,36 @@ This deployment's units. Another host keeps their substance (the pinned SurrealD
   secret = "…"   # a long random string, such as 64 hexadecimal digits; its UTF-8 bytes are the HMAC key
   ```
 
+  The peer check ([Security](security.md#peer-check-modes)) is `peer_check`, one of `tailscale` (the default, and this deployment's: exactly today's check), `local` or `token`. Each mode takes its own keys and refuses the others', so a key that would be ignored is an error ([Topology](topology.md#peer-check-modes) has the bind rules):
+
+  ```toml
+  # tailscale, this deployment's
+  bind = "100.99.23.103:7070"
+  allowed_peers = ["alans-macbook-pro", "acruzdebian"]
+
+  # local: one machine; either listener, or both
+  peer_check = "local"
+  bind = "127.0.0.1:7070"
+  socket = "~/.local/state/musterd/api.sock"
+
+  # token: behind your own VPN (or bind 127.0.0.1 behind a TLS reverse proxy, without allow_plain_http)
+  peer_check = "token"
+  bind = "10.8.0.1:7070"
+  allow_plain_http = true
+  ```
+
+  Today's `musterd.toml` has no `peer_check`, `socket` or `allow_plain_http`, and requires `allowed_peers`; D6 adds them ([Roadmap](roadmap.md#phase-3-rex-agent-integration)).
+
   Webhooks are defined only here, never through the API, so an agent can choose one by name (`muster push webhook:phone`) but can't add one. Since the file holds the webhooks' secrets, it is mode 600. `musterd` reads it at start, so a new webhook, or a secret rotated after a leak, takes a restart (`systemctl --user restart musterd`), and the receiver must take the new secret at the same time.
+- **`musterd`'s database password outside systemd.** `musterd` reads it from `$CREDENTIALS_DIRECTORY/musterd.pass`, which systemd's `LoadCredential=` provides. Under another service manager, or started by hand, set `CREDENTIALS_DIRECTORY` to a directory only you can enter (mode 700) holding `musterd.pass` (mode 600): the launchd fallback does this, and so does the single-machine quick start ([Muster without Rex](without-rex.md#a-quick-start-on-one-machine)).
 - Backups: `~/.config/muster/backup.env`, read by `muster-backup.service` (`EnvironmentFile=`): the export directory, the age recipient and the retention counts.
 
 ## Health and observability
 
-- `GET /healthz` returns 200 while the process runs, and `GET /readyz` only when SurrealDB answers a read within 500 ms. Neither needs a machine token, but both answer only an allowed Tailscale peer ([Security](security.md#who-can-reach-what)): a refused peer gets 401 (exit 8), and while the Tailscale daemon can't be asked they answer 503 (exit 6).
+- `GET /healthz` returns 200 while the process runs, and `GET /readyz` only when SurrealDB answers a read within 500 ms. Neither needs a machine token. In `tailscale` mode both answer only an allowed Tailscale peer ([Security](security.md#who-can-reach-what)): a refused peer gets 401 (exit 8), and while the Tailscale daemon can't be asked they answer 503 (exit 6). In `local` and `token` modes they answer whoever reaches the listener; they say nothing but whether the server and its database are up.
 - Logs are structured JSON lines to journald (`journalctl --user -u musterd`), one per request, with request id, agent, command, latency and result.
 - `GET /metrics` serves Prometheus counters and histograms: requests by command and result, claim conflicts and retries, lease renewals and expiries, notices written by kind, pushes and push failures per adapter (`rex`, `webhook`), and transaction latency. It needs the machine token, like `/v1`. No Prometheus server is needed at first; `muster doctor` reads the endpoint.
-- `muster doctor` runs every check below. A **warn** is printed and still exits 0; any **fail** exits 1. The checks marked "server" come from `GET /v1/doctor` (`DoctorCheck` in `muster-api`).
+- `muster doctor` runs every check below. A **warn** is printed and still exits 0; any **fail** exits 1. A check that reads something a host may not have (systemd and its lingering, the P7 job's receipts, Tailscale) runs only where it has it: on a host or in a mode without it, the check isn't run and isn't listed, so the set of checks a report holds varies and no check level is added ([Versioning](versioning.md#cli-and-server-compatibility)). The Tailscale node keys are checked only in `tailscale` mode. The checks marked "server" come from `GET /v1/doctor` (`DoctorCheck` in `muster-api`).
 
 | Check | Source | Warns when | Fails when |
 | --- | --- | --- | --- |
