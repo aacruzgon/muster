@@ -6,22 +6,24 @@ This guide is for running Muster without them: on one machine, in any terminal, 
 
 ## A quick start on one machine
 
+**Not yet working.** These are the intended steps, and they can't be followed yet: they need `musterd admin` (D5), `local` mode (D6) and, for the rest of this guide, `muster run` (C4) and the launcher variables (K12), besides the Phase 1 and 2 tasks still open that build the server and the CLI ([Roadmap](roadmap.md)).
+
 One Linux or macOS machine, with SurrealDB, `musterd` and `muster` on it, no Rex and no Tailscale. `musterd` runs in `local` mode: it listens on `127.0.0.1` (or a Unix socket), and the machine token keeps out every other user on the machine ([Security](security.md#peer-check-modes)).
 
 1. **Install** SurrealDB 4.0.1, the version Muster pins ([Versioning](versioning.md)), and the `muster` and `musterd` binaries, in `~/.local/bin` or anywhere on your `PATH`.
 2. **Write the passwords** as the deployment does ([Security](security.md#surrealdb-credentials)): `~/.config/muster/musterd.pass`, `admin.pass` and `backup.pass`, each a long random string, mode 600, in a directory only you can enter, and the root password in `/etc/muster/root.pass` (mode 600, owned by root).
-3. **Start SurrealDB on loopback**, with the same capability flags as the deployment's unit ([Operations](operations.md#services-on-the-pc)) and its root user from the environment, never `--pass` on the command line:
+3. **Start SurrealDB on loopback**, with the same capability flags as the deployment's unit, the same bounds on its memory on the data path ([Operations](operations.md#services-on-the-pc); left alone, SurrealKV's block cache takes half the machine's memory less 1 GiB), and its root user from the environment, never `--pass` on the command line:
 
    ```sh
+   mkdir -p ~/.local/share/muster
    SURREAL_USER=root SURREAL_PASS="$(sudo cat /etc/muster/root.pass)" \
      surreal start --bind 127.0.0.1:8000 --no-defaults \
        --deny-net --deny-scripting --deny-arbitrary-query=guest,record \
        --deny-http=mcp,graphql,gql,key,signup,api,bucket \
-       "surrealkv://$HOME/.local/share/muster/surreal"
+       "surrealkv://$HOME/.local/share/muster/surreal?block_cache_capacity=134217728&max_memtable_size=67108864"
    ```
 
-4. **Set up the database once:** `musterd admin define-users`, then `musterd admin migrate`, as for the deployment ([Operations](operations.md#install-and-update)).
-5. **Make the machine token.** Choose a name for the machine (`laptop` here); the CLI reads the token, and the server keeps only its SHA-256, in lowercase hexadecimal ([Security](security.md#who-can-reach-what)):
+4. **Make the machine token.** Choose a name for the machine (`laptop` here); the CLI reads the token, and the server keeps only its SHA-256, in lowercase hexadecimal ([Security](security.md#who-can-reach-what)):
 
    ```sh
    umask 077
@@ -31,7 +33,7 @@ One Linux or macOS machine, with SurrealDB, `musterd` and `muster` on it, no Rex
      > ~/.local/state/musterd/machine-tokens.toml
    ```
 
-6. **Configure `musterd`**, in `~/.config/muster/musterd.toml` ([Operations](operations.md#configuration)):
+5. **Configure `musterd`**, in `~/.config/muster/musterd.toml` ([Operations](operations.md#configuration)), before anything runs it, since `musterd admin` reads it too:
 
    ```toml
    peer_check = "local"
@@ -40,17 +42,18 @@ One Linux or macOS machine, with SurrealDB, `musterd` and `muster` on it, no Rex
    database_user = "musterd"
    ```
 
-   and start it with its password, which it reads from `$CREDENTIALS_DIRECTORY/musterd.pass` ([Operations](operations.md#configuration)): `CREDENTIALS_DIRECTORY=~/.config/muster musterd`. To keep it running, give the same command to the machine's service manager, a systemd user unit or a launchd agent; the deployment's units are examples ([Operations](operations.md#services-on-the-pc)), and only three of their settings are there for Rex ([Operations](operations.md#deployment-and-operations)).
-7. **Configure the CLI**, in `~/.config/muster/config.toml`:
+6. **Set up the database once:** `musterd admin define-users`, then `musterd admin migrate`, as for the deployment ([Operations](operations.md#install-and-update)).
+7. **Start `musterd`** with its password, which it reads from `$CREDENTIALS_DIRECTORY/musterd.pass` ([Operations](operations.md#configuration)): `CREDENTIALS_DIRECTORY=~/.config/muster musterd`. To keep it running, give the same command to the machine's service manager, a systemd user unit or a launchd agent; the deployment's units are examples ([Operations](operations.md#services-on-the-pc)), and only three of their settings are there for Rex ([Operations](operations.md#deployment-and-operations)).
+8. **Configure the CLI**, in `~/.config/muster/config.toml`:
 
    ```toml
    server = "http://127.0.0.1:7070"
    machine = "laptop"
    ```
 
-8. **Check it:** `muster status`, then `muster project add demo --name Demo` and `muster create "First task" --project demo`.
+9. **Check it:** `muster status`, then `muster project add demo --name Demo` and `muster create "First task" --project demo`.
 
-To keep other users on the machine from reaching the API at all, add `socket = "~/.local/state/musterd/api.sock"` to `musterd.toml` and point `server` at that path, or use the socket alone ([Topology](topology.md#peer-check-modes)). To reach this server from a second machine without Tailscale, use `token` mode behind your own VPN or a TLS reverse proxy ([Security](security.md#peer-check-modes)).
+To keep other users on the machine from reaching the API at all, add `socket = "~/.local/state/musterd/api/musterd.sock"` to `musterd.toml` and point `server` at that path, or use the socket alone ([Topology](topology.md#peer-check-modes)). To reach this server from a second machine without Tailscale, use `token` mode behind your own VPN or a TLS reverse proxy ([Security](security.md#peer-check-modes)).
 
 ## Claiming and renewing by hand
 
@@ -83,7 +86,7 @@ The command gets `MUSTER_AGENT`, `MUSTER_TASK`, `MUSTER_TOKEN` and `MUSTER_PROJE
 
 ## Claude Code hooks
 
-A Claude Code session started under `muster run` needs no hooks to keep its lease. One that holds a task some other way, claimed by hand with `MUSTER_TASK` and `MUSTER_TOKEN` exported before Claude Code starts, can renew from Claude Code's own hooks, as `rex-agent`'s hooks do for its workers. A small script keeps the renewals to at most one a minute, since `PostToolUse` runs on every tool call, and always exits 0: a `Stop` hook that exits 2 keeps Claude from stopping, and a `UserPromptSubmit` hook that exits 2 rejects the prompt ([Claude Code hooks](https://code.claude.com/docs/en/hooks)). On a prompt it also tells Claude when the renewal failed, since a `UserPromptSubmit` hook's output is added to Claude's context:
+A Claude Code session started under `muster run` needs no hooks to keep its lease. One that holds a task some other way, claimed by hand with `MUSTER_TASK` and `MUSTER_TOKEN` exported before Claude Code starts, can renew from Claude Code's own hooks, as `rex-agent`'s hooks do for its workers. A small script keeps the renewals to at most one a minute, since `PostToolUse` runs after every tool call that succeeds (with no matcher, it matches every tool), and always exits 0: a `Stop` hook that exits 2 keeps Claude from stopping, and a `UserPromptSubmit` hook that exits 2 rejects the prompt ([Claude Code hooks](https://code.claude.com/docs/en/hooks)). On a prompt it also tells Claude when the renewal failed, since a `UserPromptSubmit` hook's output is added to Claude's context:
 
 ```sh
 #!/bin/sh
@@ -107,6 +110,8 @@ exit 0
   }
 }
 ```
+
+Hooks fire only while Claude works: a session that waits for a prompt for longer than its lease lets the lease expire, and the next prompt's renewal revives it if nobody took the task meanwhile, or gets exit 4 if somebody did ([Concurrency](concurrency.md#leases)). `muster run`'s timer has no such gap. A hook times out after 30 seconds on `UserPromptSubmit` and 600 on the others, well past `muster renew`'s 3-second deadline.
 
 For the inbox, so that the session's notices reach it on every prompt, add the recipe in [Notices](notices.md#for-claude-code-in-any-terminal) beside these.
 
