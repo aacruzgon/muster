@@ -1,6 +1,6 @@
 # Multi-machine topology
 
-Both machines reach one `musterd` on the PC over Tailscale, and only `musterd` reaches SurrealDB, on the PC's loopback. There is no copy of the data anywhere else, so there is nothing to sync or reconcile.
+Every agent reaches one `musterd`, on one server host, Linux or macOS, and only `musterd` reaches SurrealDB, on that host's loopback. There is no copy of the data anywhere else, so there is nothing to sync or reconcile. How `musterd` decides who may connect, and so what it may bind, is its peer-check mode ([below](#peer-check-modes)). **This deployment** runs the server on the Debian PC in `tailscale` mode, and both machines reach it over Tailscale: the addresses below are its own.
 
 ## Addresses and ports
 

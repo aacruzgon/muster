@@ -1,6 +1,6 @@
 # Requirements
 
-The hard requirement is atomic claims across both machines; every other requirement can bend before that one does. Each requirement has an id, so later sections and tests can name it.
+The hard requirement is atomic claims across every machine that reaches the server; every other requirement can bend before that one does. Each requirement has an id, so later sections and tests can name it. The requirements are the product's; where a target names a machine (the Mac, the PC, the P7), it is **this deployment's** target, measured on its hosts.
 
 ## Functional
 
@@ -22,6 +22,8 @@ The hard requirement is atomic claims across both machines; every other requirem
 | F14 | Agents are told what concerns them, through notices ([Notices](notices.md)). The agent holding a claim is told, with no subscription, when its lease is about to run out, when the claim is taken back or expires, and when another agent adds a note to its task. A subscriber is told when a task in the projects it watches is claimed, becomes ready, is blocked or closed, or its lease expires. Every notice goes into the recipient's inbox, where it waits until fetched or 30 days pass, and is also pushed to the recipient if it has set a push target. |
 | F15 | `rex-agent spawn --task ID` claims the task, builds the brief from it, and ties the claim to the worker. |
 | F16 | Notices don't depend on any one terminal or tool. Any agent can fetch its inbox with the CLI or the API, from any terminal; push goes through adapters (`rex-agent tell`, a webhook), none of which is required. |
+| F17 | `muster run --task ID -- COMMAND` does for any command, in any terminal, what `rex-agent spawn --task` does for a worker: it claims the task, gives the command its claim, renews the lease while it runs, and closes, blocks or releases the task when it exits ([CLI and API](cli-and-api.md#muster-run)). |
+| F18 | The server runs on any Linux or macOS host, with or without Tailscale: how it checks a connecting peer is a setting, `tailscale`, `local` or `token`, each with its own bind rules ([Security](security.md#peer-check-modes)). No guarantee in F1 to F17 or N1 to N9 depends on Rex, on Tailscale or on one host. |
 
 ## Non-functional
 
@@ -31,8 +33,8 @@ The hard requirement is atomic claims across both machines; every other requirem
 | N2 | Read latency, `ready` and `show` | Under 50 ms at p95 from either machine at home; under 250 ms over Tailscale away from home |
 | N3 | Write latency, claim and close | Under 100 ms at p95 at home |
 | N4 | Scale | 50 projects, 10,000 tasks per project, 20 agents at once, 5 writes per second at peak. The tasks counted are every one ever created: tasks are never deleted ([`no_task_delete`](data-model.md#database-guards)), and search covers closed ones |
-| N5 | Durability | A committed write survives a power loss on the PC |
-| N6 | Recovery point | At most 1 hour of loss from a bad write or bug (hourly exports on the PC); if the PC's disk dies, everything since the last copy to the P7: normally under 25 hours, longer while the Mac is away from the P7 (`muster doctor` warns at 26 hours) |
-| N7 | Availability | Whatever the PC's is. No second server; when it is unreachable, commands fail within 3 s with a clear error |
+| N5 | Durability | A committed write survives a power loss on the server's host |
+| N6 | Recovery point | At most 1 hour of loss from a bad write or bug (hourly exports on the server's host); in this deployment, if the PC's disk dies, everything since the last copy to the P7: normally under 25 hours, longer while the Mac is away from the P7 (`muster doctor` warns at 26 hours) |
+| N7 | Availability | Whatever the server host's is. No second server; when it is unreachable, commands fail within 3 s with a clear error |
 | N8 | Upkeep | A SurrealDB upgrade touches one storage crate and the schema file, nothing else |
 | N9 | Footprint | Server under 2 GB (2 × 10⁹ bytes) of RAM at the scale in N4, SurrealDB and `musterd` together, each unit holding its share with `MemoryMax=` ([Operations](operations.md#services-on-the-pc)): SurrealDB's 768 MiB for now, with its cache sizes set (its final share and cache are decided with the search method, the S7 spike, paused), and `musterd`'s the rest, about 1.2 GB; Phase 4's load test measures both; CLI starts in under 20 ms |

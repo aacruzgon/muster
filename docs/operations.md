@@ -1,8 +1,10 @@
 # Deployment and operations
 
-Two services run on the PC: SurrealDB as a hardened system service, and `musterd` as a user service. `musterd` runs as your user (`acruzgon`) because its `rex` push adapter runs `rex-agent tell`, which needs your SSH keys and your Claude Code session sockets ([Notices](notices.md#push-adapters)). The webhook adapter and the inbox need neither, but `rex` stays the best-supported way to push a notice, so the user stays.
+`musterd` and SurrealDB are two processes on one server host, Linux or macOS, under whatever service manager it has (systemd or launchd). **This deployment** runs them on the Debian PC as two services: SurrealDB as a hardened system service, and `musterd` as a user service. `musterd` runs as your user (`acruzgon`) because its `rex` push adapter runs `rex-agent tell`, which needs your SSH keys and your Claude Code session sockets ([Notices](notices.md#push-adapters)). The webhook adapter and the inbox need neither, but `rex` stays the best-supported way to push a notice, so the user stays.
 
 ## Services on the PC
+
+This deployment's units. Another host keeps their substance (the pinned SurrealDB, the bounded memory, the credentials never on the command line, the schema check and exit 78, the restart policy) in its own service manager's terms.
 
 | Unit | Kind | Runs as | Data and state |
 | --- | --- | --- | --- |
