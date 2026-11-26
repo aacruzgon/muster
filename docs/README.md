@@ -9,7 +9,7 @@ Start with the [overview](overview.md). The docs were first written as one desig
 | Document | Covers |
 | --- | --- |
 | [Overview](overview.md) | Goals, non-goals, the parts and one claim end to end |
-| [Requirements](requirements.md) | Functional (F1–F18) and non-functional (N1–N9) requirements |
+| [Requirements](requirements.md) | Functional (F1–F19) and non-functional (N1–N9) requirements |
 | [Data model](data-model.md) | Tables, edges, the schema sketch, rules the schema can't express |
 | [Task lifecycle](lifecycle.md) | Statuses, transitions, who may make each |
 | [Concurrency and consistency](concurrency.md) | Atomic claims, write skew, leases, retries, idempotency |
