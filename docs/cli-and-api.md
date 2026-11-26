@@ -16,6 +16,7 @@ The CLI (`muster`) is a thin client of one versioned HTTP API (`/v1`) served by 
 | `muster link A blocks\|parent_of\|relates_to\|duplicates B` / `unlink` (same arguments) | Add or remove an edge; refused if it would make a cycle or join a task to itself. `unlink` keeps the `duplicates` edge of a task closed as `duplicate` (exit 1): it names the task the duplicate points to ([Lifecycle](lifecycle.md)) | yes |
 | `muster claim [ID] [--lease 15m]` | Claim the task, or the top ready task when no id is given; prints the claim token, the only command that does: with `--json`, the claim's answer as the API gives it (`ClaimResponse`, the token in `token` as 64 lowercase hexadecimal digits), which is what `rex-agent` reads; otherwise `claimed ID until T (epoch N)`, then `token: <hex>` on a line of its own | yes |
 | `muster renew ID [--token T] [--lease 15m]` | Extend the lease, or revive an expired claim | yes |
+| `muster run --task ID \| --next [--lease 15m] [--close-on-success] [--block-on CODE] -- COMMAND [ARG...]` | Claim the task, or the top ready task, run `COMMAND` with the claim, renew the lease while it runs, and close, block or release the task when it exits: the terminal-neutral `rex-agent spawn --task` ([below](#muster-run)) | yes |
 | `muster release ID [--token T] [--note - [--note-kind K]]` | Give the task back to ready, with a note if given: `progress` unless `--note-kind` says `finding`, `question` or `report` (`rex-agent close` leaves the worker's last report as a `report`); `--note-kind` needs `--note` | yes |
 | `muster close ID [--token T \| --force] [--outcome done] [--report -]` | Close with an outcome and the report; `--force` closes with any outcome, `done` included, whether another agent holds the task or nobody does | yes |
 | `muster block ID [--token T \| --force] --on person\|task\|external --reason TEXT` | Set blocked; a claim on the task ends; `--force` blocks a task another agent holds | yes |
@@ -47,6 +48,34 @@ Every command takes the global flags `--json`, `--project P` and `--agent NAME`.
 - **A date**, `YYYY-MM-DD`, is the start of that day, **midnight UTC**: `musterd`'s own clock, so both machines mean the same instant whatever their time zones. `--until 2027-01-01` is `2027-01-01T00:00:00Z`, which is 16:00 the day before in Los Angeles.
 - **A time** is RFC 3339, with `Z` or an offset: `2027-01-01T09:30:00+02:00`. A time with no offset (`2027-01-01T09:30:00`) is refused.
 - Anything else is bad input (exit 1), and nothing is sent.
+
+## muster run
+
+`muster run` is a launcher for any command in any terminal, with no Rex: it does for one command what `rex-agent spawn --task` and its hooks do for a worker ([rex-agent integration](rex-agent-integration.md)). It is roadmap task C4 ([Roadmap](roadmap.md#phase-3-rex-agent-integration)); [Muster without Rex](without-rex.md#muster-run) shows it in use.
+
+```sh
+muster run --task uwb-17 --agent build-1 --close-on-success -- claude -p "$(muster show uwb-17)"
+muster run --next --project uwb --agent build-2 --block-on 3 -- ./do-the-work.sh
+```
+
+- **Its agent is named.** The agent comes from `--agent`, then `MUSTER_AGENT`, as for every command, but `muster run` refuses to fall back to `<machine>:human` (exit 1): the command it runs is an agent of its own, whose lease and notices aren't the person's.
+- **It claims first.** `--task ID` claims that task, `--next` the top ready task of the project (`--project`, the repo mapping or `MUSTER_PROJECT`, as for `claim`), with `--lease` (default 15 minutes). If the claim fails, the command never starts, and `muster run` exits with the claim's code: 2 (nothing ready), 3 (held), 6 (unreachable, after the CLI's retries under one idempotency key, so a claim that did commit is returned, not refused).
+- **The command gets the claim.** It is started directly, not through a shell, with the terminal, standard input and output as they are, so an interactive program works, and with `MUSTER_AGENT`, `MUSTER_TASK`, `MUSTER_TOKEN` and `MUSTER_PROJECT` set, so its own `muster` calls act as the holder of its task ([Commands](#commands)); `MUSTER_LAUNCHER` is `muster-run`, `MUSTER_RUN` the run's id (16 random lowercase hexadecimal digits) and `MUSTER_REPORT` the path of a report file in a new directory of mode 700, which the command may write and `muster run` reads when it exits. No brief is built: the command reads its task with `muster show "$MUSTER_TASK"`. Nothing is subscribed and no push target is set; the agent's notices wait in its inbox ([Notices](notices.md)).
+- **It renews on a timer,** every third of the lease (5 minutes for 15). A renewal that fails with exit 5 or 6 is tried again at the next turn, and revives the claim if nobody took the task meanwhile ([Concurrency](concurrency.md#leases)). A renewal that gets exit 4 (lease lost) sends the command `SIGTERM`, then `SIGKILL` 10 seconds later if it is still running, records nothing, and exits 4.
+- **When the command exits,** `muster run` records how, with the report file's text if the command wrote one:
+
+  | The command | `muster run` |
+  | --- | --- |
+  | exits 0, with `--close-on-success` | `close --outcome done`, the report file as the report (or `COMMAND exited 0` if there is none) |
+  | exits 0, without it | `release`, with the report file as a `report` note if there is one |
+  | exits with `--block-on`'s code (not 0) | `block --on person`, the reason the report file's first line (or `COMMAND exited N`) |
+  | exits with any other code, or is killed by a signal | `release`, with a note saying how it ended (`COMMAND exited N`, `COMMAND was killed by signal S`), then the report file's text: a `report` note if there is one, a `progress` note if not |
+
+  Then it removes the report file's directory and exits with the command's own status (128 plus the signal's number for a signal), so a script sees what the command did. If the write that records it fails, it prints the problem on stderr and exits with that code instead: 4 (the task was taken meanwhile), or 6 (unreachable after the CLI's retries; the lease then runs out as usual).
+- **Signals.** `SIGTERM` and `SIGHUP` sent to `muster run` are passed to the command, and `muster run` then waits for it and records its exit as above. `SIGINT` and `SIGQUIT` it ignores itself: the command stays in its process group and keeps the terminal, so the terminal's Ctrl-C and Ctrl-\ already reach it, and passing them on would deliver them twice.
+- **If `muster run` itself dies** (`SIGKILL`, a crash, the machine), nothing is recorded: the lease expires as usual, at most one lease after the last renewal, and the task returns to ready. A command left running keeps its `MUSTER_TOKEN`, so its own `muster` calls work until another agent takes the task, and then get exit 4.
+- **Output.** Standard output is the command's: `muster run` writes only to stderr, one line when it has claimed (`muster run: claimed uwb-17 until T (epoch N), run 3f9c…`) and one when it has recorded the exit, and its problems, as JSON with `--json`. It has no `muster schema` entry, since it prints no document.
+- **Unix only**, like the rest of Muster ([Overview](overview.md#non-goals)): it relies on Unix signals and process groups.
 
 ## Search
 

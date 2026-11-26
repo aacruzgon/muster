@@ -1,6 +1,6 @@
 # rex-agent integration
 
-`rex-agent` ties every claim to a live worker. A worker gets its task when it is spawned, renews the lease while it runs, and gives the task back if it dies, so a claim never outlives the agent that made it.
+`rex-agent` ties every claim to a live worker. A worker gets its task when it is spawned, renews the lease while it runs, and gives the task back if it dies, so a claim never outlives the agent that made it. It is Muster's first-class launcher, with the deepest integration, but nothing here is required: without Rex, `muster run` does the same for one command in any terminal, releasing its task the moment the command exits; an agent that no launcher watches gives its task back only when its lease expires; and there is no fan-out and no task column ([Muster without Rex](without-rex.md)).
 
 ## Spawning from a task
 
