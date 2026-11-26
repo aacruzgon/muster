@@ -23,15 +23,16 @@ The hard requirement is atomic claims across every machine that reaches the serv
 | F15 | `rex-agent spawn --task ID` claims the task, builds the brief from it, and ties the claim to the worker. |
 | F16 | Notices don't depend on any one terminal or tool. Any agent can fetch its inbox with the CLI or the API, from any terminal; push goes through adapters (`rex-agent tell`, a webhook), none of which is required. |
 | F17 | `muster run --task ID -- COMMAND` does for any command, in any terminal, what `rex-agent spawn --task` does for a worker: it claims the task, gives the command its claim, renews the lease while it runs, and closes, blocks or releases the task when it exits ([CLI and API](cli-and-api.md#muster-run)). |
-| F18 | The server runs on any Linux or macOS host, with or without Tailscale: how it checks a connecting peer is a setting, `tailscale`, `local` or `token`, each with its own bind rules ([Security](security.md#peer-check-modes)). Apart from F15, which is Rex's own, no guarantee in F1 to F17 or N1 to N9 depends on Rex, on Tailscale or on one host. |
+| F18 | The server runs on any Linux or macOS host, with or without Tailscale: how it checks a connecting peer is a setting, `tailscale`, `local` or `token`, each with its own bind rules ([Security](security.md#peer-check-modes)). Apart from F15, which is Rex's own, no guarantee in F1 to F17, F19 or N1 to N9 depends on Rex, on Tailscale or on one host. |
+| F19 | Failures are reported, not only queryable. `musterd` measures its latency, its notifier, its inboxes, its reaper, its store's deadline, its memory and its backups, `muster doctor` checks each, and when a server check changes level (to `warn` or `fail`, or back to `ok`) a `health` notice goes to every agent subscribed to it ([Operations](operations.md#health-and-observability), [Notices](notices.md#health-notices)). |
 
 ## Non-functional
 
 | Id | Requirement | Target |
 | --- | --- | --- |
 | N1 | Correct claims across machines | Zero double claims under the concurrency tests in [Testing](testing.md) |
-| N2 | Read latency, `ready` and `show` | Under 50 ms at p95 from either machine at home; under 250 ms over Tailscale away from home |
-| N3 | Write latency, claim and close | Under 100 ms at p95 at home |
+| N2 | Read latency, `ready` and `show` | Under 50 ms at p95 from either machine at home; under 250 ms over Tailscale away from home. Measured live at the server, over the last hour, by `muster doctor`, a lower bound since it leaves out the network ([Operations](operations.md#latency-against-n2-and-n3)) |
+| N3 | Write latency, claim and close | Under 100 ms at p95 at home; measured live at the server as N2 is |
 | N4 | Scale | 50 projects, 10,000 tasks per project, 20 agents at once, 5 writes per second at peak. The tasks counted are every one ever created: tasks are never deleted ([`no_task_delete`](data-model.md#database-guards)), and search covers closed ones |
 | N5 | Durability | A committed write survives a power loss on the server's host |
 | N6 | Recovery point | At most 1 hour of loss from a bad write or bug (hourly exports on the server's host); in this deployment, if the PC's disk dies, everything since the last copy to the P7: normally under 25 hours, longer while the Mac is away from the P7 (`muster doctor` warns at 26 hours) |

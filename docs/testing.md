@@ -7,11 +7,12 @@ The tests that matter most prove claims stay atomic under real concurrency again
 | Domain unit and property tests | State transitions, readiness and brief rendering obey the lifecycle rules for any sequence of operations | pure Rust, no database | every commit |
 | Store tests | Every query and write does what it says; migrations apply from empty and from each earlier schema; the guards, the schema check and the transaction deadline hold | embedded SurrealDB (`mem://` and a temporary `surrealkv://`), and T1's `ScratchServer` where a test needs users, roles or a network: the guards as `musterd`, token sessions, the deadline through the proxy | every commit |
 | API contract tests | Every command's `--json` output and exit code match their snapshots | `musterd` over embedded SurrealDB | every commit |
+| Observability tests | The doctor checks at their thresholds, the p95 judged at a bucket edge, the hour window, the health timer's notices on a change of level only ([roadmap O2](roadmap.md#phase-2-leases-safety-and-backups) and [O3](roadmap.md#phase-3-rex-agent-integration)) | pure Rust on a fixed clock, and `musterd` over T0 | every commit |
 | Concurrency tests | Exactly one winner per claim; no lost updates; no cycles from racing links; capacity limits hold | `surreal start` server, many processes | every commit (short), nightly (long) |
 | Fault injection | Kill or stall `musterd` or SurrealDB mid-write; nothing half-applied, and idempotency keys stop double writes | server, with a proxy that delays and drops | nightly |
 | `rex-agent` integration | Spawn, renew, close, release and death of a worker change the task as the integration table says | a fake worker that fires real hooks | nightly on the PC, and before each change to `rex-agent`'s Muster code (it lives outside this repository) |
 | Upgrade matrix | The whole suite on the pinned SurrealDB and on the newest release | both server versions | nightly |
-| Load test | N2, N3, N4 and N9 targets met at full scale | the PC, from the Mac | before each release |
+| Load test | N2, N3, N4 and N9 targets met at full scale, from the client's side; `musterd`'s own latency histograms, a lower bound, are read beside them ([Operations](operations.md#latency-against-n2-and-n3)) | the PC, from the Mac | before each release |
 
 ## The concurrency tests in detail
 
