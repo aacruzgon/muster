@@ -23,7 +23,7 @@ The hard requirement is atomic claims across every machine that reaches the serv
 | F15 | `rex-agent spawn --task ID` claims the task, builds the brief from it, and ties the claim to the worker. |
 | F16 | Notices don't depend on any one terminal or tool. Any agent can fetch its inbox with the CLI or the API, from any terminal; push goes through adapters (`rex-agent tell`, a webhook), none of which is required. |
 | F17 | `muster run --task ID -- COMMAND` does for any command, in any terminal, what `rex-agent spawn --task` does for a worker: it claims the task, gives the command its claim, renews the lease while it runs, and closes, blocks or releases the task when it exits ([CLI and API](cli-and-api.md#muster-run)). |
-| F18 | The server runs on any Linux or macOS host, with or without Tailscale: how it checks a connecting peer is a setting, `tailscale`, `local` or `token`, each with its own bind rules ([Security](security.md#peer-check-modes)). No guarantee in F1 to F17 or N1 to N9 depends on Rex, on Tailscale or on one host. |
+| F18 | The server runs on any Linux or macOS host, with or without Tailscale: how it checks a connecting peer is a setting, `tailscale`, `local` or `token`, each with its own bind rules ([Security](security.md#peer-check-modes)). Apart from F15, which is Rex's own, no guarantee in F1 to F17 or N1 to N9 depends on Rex, on Tailscale or on one host. |
 
 ## Non-functional
 

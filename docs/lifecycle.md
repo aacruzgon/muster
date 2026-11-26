@@ -31,7 +31,7 @@ Work flows left to right. A claim takes a ready task to `in_progress`; closing i
 | in\_progress → in\_progress (`claim`, takeover) | any agent | the lease ran out; the old claim ends as expired |
 | in\_progress → in\_progress (`renew`) | the claim holder | the claim token; the lease is live, or ran out with the task still claimable |
 | open → in\_progress (`renew`, revive) | the last holder | its token; its claim **expired** (a released claim can't be revived), nobody claimed the task since, and the task is still claimable |
-| in\_progress → open (`release`) | the claim holder, or `rex-agent` when the worker closes or dies | the claim token |
+| in\_progress → open (`release`) | the claim holder, or its launcher (`rex-agent`, `muster run`) when the worker closes or dies | the claim token |
 | in\_progress → open (expiry) | the reaper in `musterd` | the lease ran out and wasn't renewed |
 | in\_progress → open (`expire-all`) | `musterd admin` | after a restore: any claim, live lease or not; it ends as expired |
 | in\_progress → closed (`close`) | the claim holder | the claim token, an outcome, a report |
