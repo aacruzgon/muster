@@ -6,7 +6,7 @@ Seven main tables, three support tables and four edge types, all `SCHEMAFULL` in
 | --- | --- | --- | --- |
 | `project` | normal | Name, key (which is also the task-id prefix), the repos that map to it (by `origin` remote, or by path on one machine), the next task number | `project:uwb` |
 | `task` | normal | Everything in F2, plus status, claim, last claim (and how it ended), claim epoch, deferral, outcome, report, revision | `task:['uwb', 17]`, shown as `uwb-17` |
-| `agent` | normal | Machine, name, kind (claude, codex, human), model, `rex-agent` run, last seen, its push target and its inbox's read position | `agent:['mac', 'w-build-3']` |
+| `agent` | normal | Machine, name, kind (claude, codex, human, other), model, the launcher that started it and its run there (`rex-agent` and its run, `muster run` and its own), last seen, its push target and its inbox's read position. The sketch's `rex_agent_run` gives way to `launcher` and `run` in a later migration ([below](#the-agents-migration)) | `agent:['mac', 'w-build-3']` |
 | `note` | normal | A progress update, finding, question or report on one task (`--kind progress\|finding\|question\|report`): its task, author, kind, body and time | random id |
 | `event` | normal, append-only | One row per change: the task it concerns and the event's place in that task's history (`task_rev`, `task_seq`), actor, machine, verb, before and after (never a claim token), and `musterd`'s time | random id, which notices carry; commit order comes from the change feed |
 | `blocks` | edge, task → task | "in" must close before "out" is ready | random id, unique pair |
@@ -224,6 +224,21 @@ DEFINE INDEX IF NOT EXISTS notice_age  ON notice FIELDS created_at;
 - `inbox_read` is a new required field on a table with rows, so the migration says what existing agents hold (0, with `MIGRATE EXISTING ROWS`), as Versioning requires.
 - A subscription's `address` is removed and `agent` takes its place, holding the same agent id; `notices` widens to take `claimed`. The record id keeps its shape, `[agent id, project]`, so an existing subscription keeps its id and its `agent` is its old `address`. The migration copies each row's `address` into `agent` and then unsets `address` on every row, not only its definition: whether 4.0.1's `REMOVE FIELD` clears the stored values is unchecked, and a row that still held an undeclared field would make a later export fail to import, which refuses undeclared fields ([Backup](backup-and-recovery.md#restore)). R4 checks this on 4.0.1, with rows in the table: `musterd` has served `subscribe` since D2, so the PC's database may hold some.
 - The new kinds are values the growing sets already allow for ([Versioning](versioning.md#cli-and-server-compatibility)); `notice` has no change feed of its own, since the notifier writes it and nothing reads its changes.
+
+## The agents migration
+
+An agent's record names Rex in the sketch: `rex_agent_run`, and a kind that is `claude`, `codex` or `human`. Before `/v1` ships, K12 makes both neutral ([Roadmap](roadmap.md#phase-3-rex-agent-integration)): an agent records the **launcher** that started it and its **run** there, whichever launcher that is, and its kind may be `other`, for an agent that is none of the three. It comes as the migration after the notices', `0003_agents.surql`, by [Versioning's rules](versioning.md#schema-migrations), since the sketch stays `0001_init.surql`. What it leaves, written as definitions:
+
+```sql
+-- agent: what runs behind the id, and what started it
+DEFINE FIELD OVERWRITE kind     ON agent TYPE 'claude' | 'codex' | 'human' | 'other';
+DEFINE FIELD IF NOT EXISTS launcher ON agent TYPE option<string>;  -- 'rex-agent', 'muster-run', or another launcher's own name
+DEFINE FIELD IF NOT EXISTS run      ON agent TYPE option<string>;  -- the launcher's id for the run, such as a rex-agent run's name
+```
+
+- The migration sets `launcher = 'rex-agent'` and copies `rex_agent_run` into `run` on each row that has one, then unsets `rex_agent_run` on every row and removes its definition, as the notices migration does for a subscription's `address`, and for the same reason: a row that still held an undeclared field would make a later export fail to import.
+- `kind` only widens, so every stored value still fits. Whether 4.0's compatibility level still asks for a named migration for a widened literal type is unchecked; K12 checks it on 4.0.1, with rows in the table.
+- An agent's kind is sent in a request header and shown in no response, so it isn't one of `/v1`'s growing sets ([Versioning](versioning.md#cli-and-server-compatibility)).
 
 ## Database guards
 
