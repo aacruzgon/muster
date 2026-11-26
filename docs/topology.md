@@ -1,6 +1,6 @@
 # Multi-machine topology
 
-Every agent reaches one `musterd`, on one server host, Linux or macOS, and only `musterd` reaches SurrealDB, on that host's loopback. There is no copy of the data anywhere else, so there is nothing to sync or reconcile. How `musterd` decides who may connect, and so what it may bind, is its peer-check mode ([below](#peer-check-modes)). **This deployment** runs the server on the Debian PC in `tailscale` mode, and both machines reach it over Tailscale: the addresses below are its own.
+Every agent reaches one `musterd`, on one server host, Linux or macOS, and only `musterd` reaches SurrealDB, on that host's loopback. There is no copy of the data anywhere else, so there is nothing to sync or reconcile. How `musterd` decides who may connect, and so what it may bind, is its peer-check mode ([below](#peer-check-modes), [ADR 0007](decisions/0007-muster-outside-this-setup.md)). **This deployment** runs the server on the Debian PC in `tailscale` mode, and both machines reach it over Tailscale: the addresses below are its own.
 
 ## Peer-check modes
 
@@ -9,7 +9,7 @@ Every agent reaches one `musterd`, on one server host, Linux or macOS, and only 
 | Mode | Listens on | Refused |
 | --- | --- | --- |
 | `tailscale` (the default) | `bind`, an address in Tailscale's range, `100.64.0.0/10`, or `127.0.0.1` for tests, which a fake WhoIs serves (a real daemon doesn't know a loopback caller). `allowed_peers` is required and not empty | `socket`, `allow_plain_http` |
-| `local` | `bind`, which must be `127.0.0.1`, and `socket`, a Unix socket's path: at least one of the two, or both. `musterd` creates the socket mode 600, in a directory it creates mode 700, and refuses to start if that directory exists and any other user may enter it. So the socket gets a directory of its own (`~/.local/state/musterd/api/`), not the state directory itself, which systemd's `StateDirectory=` makes mode 755 | `allowed_peers`, `allow_plain_http`; a `bind` other than `127.0.0.1` |
+| `local` | `bind`, which must be `127.0.0.1`, and `socket`, a Unix socket's path: at least one of the two, or both. `musterd` creates the socket mode 600, in a directory it creates mode 700, and refuses to start if that directory exists and any other user may enter it. So the socket gets a directory of its own (`~/.local/state/musterd/api/`), not the state directory itself, which systemd's `StateDirectory=` makes mode 755. A socket file left by an earlier `musterd` is removed at startup if nothing answers on it; if something does, `musterd` refuses to start | `allowed_peers`, `allow_plain_http`; a `bind` other than `127.0.0.1` |
 | `token` | `bind`, any IPv4 address but `0.0.0.0`: `127.0.0.1` behind a TLS reverse proxy on the same host, or the address of the user's own VPN. A non-loopback address needs `allow_plain_http = true` | `allowed_peers`, `socket`; a non-loopback `bind` without `allow_plain_http = true` |
 
 - **The bind itself is the same in every mode.** On Linux, `IP_FREEBIND` lets `musterd` bind a non-loopback address before its interface is up (a VPN's, as Tailscale's); on macOS it retries on `EADDRNOTAVAIL` ([below](#addresses-and-ports)). In `token` mode no range check can catch a typo, so a mistyped address binds and nobody reaches it; the clients' exit 6 and `muster doctor` show it.
