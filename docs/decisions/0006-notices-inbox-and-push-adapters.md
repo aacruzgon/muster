@@ -1,6 +1,6 @@
 # 0006. Notices go to an inbox; the holder is told automatically; push is an adapter
 
-- **Status:** accepted
+- **Status:** accepted; on 2026-11-26 [ADR 0008](0008-observability-and-health-notices.md) added a subscriber kind, `health`, which names no task and which a subscription gets only by naming it. The rest stands
 - **Date:** 2026-11-26
 
 ## Context

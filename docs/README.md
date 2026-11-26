@@ -39,6 +39,7 @@ Start with the [overview](overview.md). The docs were first written as one desig
 | [0005](decisions/0005-surrealdb-review-decisions.md) | What the SurrealDB documentation review changed: the editor role stated and guarded, the root user from the unit, a `STRICT` database with guards, all-words search, deploys that stop `musterd`, bounded memory and transactions |
 | [0006](decisions/0006-notices-inbox-and-push-adapters.md) | Notices go to an inbox in the database; the holder is told automatically; push is optional, through the `rex` and webhook adapters |
 | [0007](decisions/0007-muster-outside-this-setup.md) | No guarantee depends on Rex, Tailscale or one host: any Linux or macOS host, `muster run`, neutral agent names, peer-check modes; the API compresses both ways, zstd first; `/v1` ships at Gate 3 |
+| [0008](decisions/0008-observability-and-health-notices.md) | Latency measured against N2 and N3, metrics and checks for quiet failures, and `health` notices from a timer in `musterd`; no Prometheus server, no tracing |
 
 ## Phase 0 spikes
 
