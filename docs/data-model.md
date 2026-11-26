@@ -20,10 +20,10 @@ The edge tables are named for the link kinds, and the CLI and API spell the kind
 
 Two more main tables carry notices ([Notices](notices.md)):
 
-- `subscription` records which agent is told about which changes: the agent that made it (the caller of `muster watch`, such as `mac:alancruz-ad`), a project, the notices it wants (`ready`, `blocked`, `closed`, `expired`, `claimed`), and an expiry. Its record id is `[agent, project]`, with `NONE` for every project, so an agent has one subscription per project: a `UNIQUE` index over an optional field doesn't stop two rows whose project is `NONE` ([checked on 4.0.1](spikes/gate-0-schema.md)). The holder of a claim needs no subscription: its notices follow the claim.
-- `notice` is the inboxes: one row per notice to one agent, holding the recipient, the kind, the task, the event it came from (none for `lease_expiring`, and for a `ready` found when a deferral ended) and when it was created. Its record id is `[agent, number]`, so one agent's inbox is one key range, read in number order; the numbers come from `counter:notices`. The notifier alone writes it, and the reaper's cleanup deletes rows older than 30 days.
+- `subscription` records which agent is told about which changes: the agent that made it (the caller of `muster watch`, such as `mac:alancruz-ad`), a project, the notices it wants (`ready`, `blocked`, `closed`, `expired`, `claimed`, `health`), and an expiry. Its record id is `[agent, project]`, with `NONE` for every project, so an agent has one subscription per project: a `UNIQUE` index over an optional field doesn't stop two rows whose project is `NONE` ([checked on 4.0.1](spikes/gate-0-schema.md)). The holder of a claim needs no subscription: its notices follow the claim.
+- `notice` is the inboxes: one row per notice to one agent, holding the recipient, the kind, the task (none for `health`), the event it came from (none for `lease_expiring`, for a `ready` found when a deferral ended, and for `health`) and when it was created; a `health` notice also holds its check, its level, the level it left and the check's detail. Its record id is `[agent, number]`, so one agent's inbox is one key range, read in number order; the numbers come from `counter:notices`. The notifier's write alone adds rows, the reaper's `lease_expiring` scan and the health timer's notices going through it, and the reaper's cleanup deletes rows older than 30 days.
 
-The notice kinds are one set, which grows in `/v1` ([Versioning](versioning.md#cli-and-server-compatibility)): to the holder `lease_expiring`, `taken_back`, `expired` and `note_added`; to subscribers `ready`, `blocked`, `closed`, `expired` and `claimed` ([Notices](notices.md#notice-kinds)). An agent's push target is `rex` or `webhook:<name>`, or none.
+The notice kinds are one set, which grows in `/v1` ([Versioning](versioning.md#cli-and-server-compatibility)): to the holder `lease_expiring`, `taken_back`, `expired` and `note_added`; to subscribers `ready`, `blocked`, `closed`, `expired` and `claimed`, and `health`, with no task, to subscribers that name it ([Notices](notices.md#notice-kinds)). An agent's push target is `rex` or `webhook:<name>`, or none.
 
 Three support tables hold no task data:
 
@@ -205,15 +205,20 @@ DEFINE FIELD IF NOT EXISTS inbox_read ON agent TYPE int DEFAULT 0;  -- the numbe
 
 -- subscription:['mac:alancruz-ad', project:uwb], or [agent, NONE] for every project; address gives way to agent
 DEFINE FIELD IF NOT EXISTS agent      ON subscription TYPE string;  -- 'mac:alancruz-ad', the agent that subscribed
-DEFINE FIELD IF NOT EXISTS notices    ON subscription TYPE set<'ready' | 'blocked' | 'closed' | 'expired' | 'claimed'>;
+DEFINE FIELD IF NOT EXISTS notices    ON subscription TYPE set<'ready' | 'blocked' | 'closed' | 'expired' | 'claimed' | 'health'>;
 
 -- notice:['mac:w-build-3', 1843]: one agent's inbox is one key range, in number order; kept 30 days
 DEFINE TABLE IF NOT EXISTS notice SCHEMAFULL;
 DEFINE FIELD IF NOT EXISTS agent      ON notice TYPE string;   -- the recipient, 'mac:w-build-3'
-DEFINE FIELD IF NOT EXISTS kind       ON notice TYPE 'lease_expiring' | 'taken_back' | 'expired' | 'note_added' | 'ready' | 'blocked' | 'closed' | 'claimed';
-DEFINE FIELD IF NOT EXISTS task       ON notice TYPE record<task>;
-DEFINE FIELD IF NOT EXISTS event      ON notice TYPE option<record<event>>;  -- the event it came from; none for lease_expiring and a deferral's ready
-DEFINE FIELD IF NOT EXISTS source     ON notice TYPE string;   -- the event's id; for lease_expiring the lease_until it warns of; for a deferral's ready the deferral's end
+DEFINE FIELD IF NOT EXISTS kind       ON notice TYPE 'lease_expiring' | 'taken_back' | 'expired' | 'note_added' | 'ready' | 'blocked' | 'closed' | 'claimed' | 'health';
+DEFINE FIELD IF NOT EXISTS task       ON notice TYPE option<record<task>>;  -- none only for health
+DEFINE FIELD IF NOT EXISTS event      ON notice TYPE option<record<event>>;  -- the event it came from; none for lease_expiring, a deferral's ready and health
+DEFINE FIELD IF NOT EXISTS source     ON notice TYPE string;   -- the event's id; for lease_expiring the lease_until it warns of; for a deferral's ready the deferral's end; for health the check and the pass's instant
+DEFINE FIELD IF NOT EXISTS health        ON notice TYPE option<object>;  -- health only
+DEFINE FIELD IF NOT EXISTS health.check  ON notice TYPE string;   -- a DoctorCheck, 'notifier_lag'
+DEFINE FIELD IF NOT EXISTS health.level  ON notice TYPE 'ok' | 'warn' | 'fail';
+DEFINE FIELD IF NOT EXISTS health.was    ON notice TYPE 'ok' | 'warn' | 'fail';
+DEFINE FIELD IF NOT EXISTS health.detail ON notice TYPE string;
 DEFINE FIELD IF NOT EXISTS created_at ON notice TYPE datetime; -- musterd's clock
 DEFINE INDEX IF NOT EXISTS notice_once ON notice FIELDS agent, kind, task, source UNIQUE;  -- a repeated read writes no second notice
 DEFINE INDEX IF NOT EXISTS notice_age  ON notice FIELDS created_at;
@@ -223,6 +228,7 @@ DEFINE INDEX IF NOT EXISTS notice_age  ON notice FIELDS created_at;
 
 - `inbox_read` is a new required field on a table with rows, so the migration says what existing agents hold (0, with `MIGRATE EXISTING ROWS`), as Versioning requires.
 - A subscription's `address` is removed and `agent` takes its place, holding the same agent id; `notices` widens to take `claimed`. The record id keeps its shape, `[agent id, project]`, so an existing subscription keeps its id and its `agent` is its old `address`. The migration copies each row's `address` into `agent` and then unsets `address` on every row, not only its definition: whether 4.0.1's `REMOVE FIELD` clears the stored values is unchecked, and a row that still held an undeclared field would make a later export fail to import, which refuses undeclared fields ([Backup](backup-and-recovery.md#restore)). R4 checks this on 4.0.1, with rows in the table: `musterd` has served `subscribe` since D2, so the PC's database may hold some.
+- **A `health` notice has no task**, so `task` is optional, and `notice_once` doesn't hold for it: a `UNIQUE` index doesn't stop two rows whose field is `NONE` ([checked on 4.0.1](spikes/gate-0-schema.md)). Its one writer, the health timer, sends each change once and never re-reads one, so it needs none ([Notices](notices.md#health-notices)). `health` is set exactly when the kind is `health`, which the notifier's write keeps.
 - The new kinds are values the growing sets already allow for ([Versioning](versioning.md#cli-and-server-compatibility)); `notice` has no change feed of its own, since the notifier writes it and nothing reads its changes.
 
 ## The agents migration
