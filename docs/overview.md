@@ -10,7 +10,7 @@ It joins three things that exist today only in separate tools: a dependency grap
 
 - One source of truth for agent work across every machine. A claim made on one machine is seen at once on the others.
 - `muster ready` answers "what can be started now" in under 50 ms (N2, measured in this deployment).
-- **No guarantee depends on Rex, on Tailscale or on one host.** Rex gets the deepest integration (`rex-agent spawn --task` and `--next`, renewal from worker hooks, release the moment a worker dies, the Codex watcher, `fanout`, the `status` task column, the `rex` push adapter), Tailscale is this deployment's peer check, and the PC is this deployment's server. Muster's own model (agents, claims, notices, hosts) names none of them: without them you lose convenience, not correctness ([Muster without Rex](without-rex.md)).
+- **No guarantee depends on Rex, on Tailscale or on one host.** Rex gets the deepest integration (`rex-agent spawn --task` and `--next`, renewal from worker hooks, release the moment a worker dies, the Codex watcher, `fanout`, the `status` task column, the `rex` push adapter), Tailscale is this deployment's peer check, and the PC is this deployment's server. Muster's own model (agents, claims, notices, hosts) names none of them: without them you lose convenience, not correctness ([Muster without Rex](without-rex.md), [ADR 0007](decisions/0007-muster-outside-this-setup.md)).
 - Workers get their brief from the task, and their report lands back on the task.
 - No stale claims. A claim lives only as long as the agent holding it keeps renewing it.
 - Every change is recorded, so the history of a task can be replayed.

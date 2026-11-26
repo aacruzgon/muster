@@ -51,7 +51,7 @@ Every command takes the global flags `--json`, `--project P` and `--agent NAME`.
 
 ## muster run
 
-`muster run` is a launcher for any command in any terminal, with no Rex: it does for one command what `rex-agent spawn --task` and its hooks do for a worker ([rex-agent integration](rex-agent-integration.md)). It is roadmap task C4 ([Roadmap](roadmap.md#phase-3-rex-agent-integration)); [Muster without Rex](without-rex.md#muster-run) shows it in use.
+`muster run` is a launcher for any command in any terminal, with no Rex: it does for one command what `rex-agent spawn --task` and its hooks do for a worker ([rex-agent integration](rex-agent-integration.md)). It is roadmap task C4 ([Roadmap](roadmap.md#phase-3-rex-agent-integration), [ADR 0007](decisions/0007-muster-outside-this-setup.md)); [Muster without Rex](without-rex.md#muster-run) shows it in use.
 
 ```sh
 muster run --task uwb-17 --agent build-1 --close-on-success -- claude -p "$(muster show uwb-17)"
@@ -142,7 +142,7 @@ The API is defined by an [OpenAPI 3.2](https://spec.openapis.org/oas/v3.2) docum
 
 ## Compression
 
-The API compresses in both directions, and only when the other side asks: a client that sends no `Accept-Encoding` and no `Content-Encoding` sends and gets the same bytes as without it, so compression changes nothing in `/v1` for it ([Versioning](versioning.md#cli-and-server-compatibility)). It is roadmap task D7, with K13's two problem types ([Roadmap](roadmap.md#phase-3-rex-agent-integration)); today's server and CLI compress nothing.
+The API compresses in both directions, and only when the other side asks: a client that sends no `Accept-Encoding` and no `Content-Encoding` sends and gets the same bytes as without it, so compression changes nothing in `/v1` for it ([Versioning](versioning.md#cli-and-server-compatibility)). It is roadmap task D7, with K13's two problem types ([Roadmap](roadmap.md#phase-3-rex-agent-integration), [ADR 0007](decisions/0007-muster-outside-this-setup.md)); today's server and CLI compress nothing.
 
 - **Responses.** `musterd` compresses a response whose body is over 1 KiB (1,024 bytes) when the request's `Accept-Encoding` offers `zstd` or `gzip`. It prefers zstd: whenever zstd is offered (with a q-value above 0), it uses zstd; it uses gzip only for a client that offers gzip and not zstd (curl, scripts, generated clients). A compressed answer carries `Content-Encoding` and `Vary: Accept-Encoding`. Two kinds of answer are never compressed, whatever their size or the request asks: **the claim's answer** (`claimTask` and `claimNext`, their idempotent replays included), which carries the claim token, so that no compressed length ever depends on a token; and **`GET /v1/stream`**, whose events must leave as they happen, not when a compressor's buffer fills.
 - **Request bodies.** `musterd` accepts `Content-Encoding: zstd` and `gzip`, and `identity`, which is the same as none. Any other encoding, or more than one coding in the header, is refused with 415 (`unsupported-encoding`, exit 1) before the body is read; the 415 carries `Accept-Encoding: zstd, gzip`, the codings it does take ([RFC 7694](https://www.rfc-editor.org/rfc/rfc7694)). A body is decompressed only as its handler reads it, after the peer check and the machine token have passed, so a caller that isn't authorized costs no decompression.

@@ -227,7 +227,7 @@ DEFINE INDEX IF NOT EXISTS notice_age  ON notice FIELDS created_at;
 
 ## The agents migration
 
-An agent's record names Rex in the sketch: `rex_agent_run`, and a kind that is `claude`, `codex` or `human`. Before `/v1` ships, K12 makes both neutral ([Roadmap](roadmap.md#phase-3-rex-agent-integration)): an agent records the **launcher** that started it and its **run** there, whichever launcher that is, and its kind may be `other`, for an agent that is none of the three. It comes as the migration after the notices', `0003_agents.surql`, by [Versioning's rules](versioning.md#schema-migrations), since the sketch stays `0001_init.surql`. What it leaves, written as definitions:
+An agent's record names Rex in the sketch: `rex_agent_run`, and a kind that is `claude`, `codex` or `human`. Before `/v1` ships at Gate 3, K12 makes both neutral ([Roadmap](roadmap.md#phase-3-rex-agent-integration), [ADR 0007](decisions/0007-muster-outside-this-setup.md)): an agent records the **launcher** that started it and its **run** there, whichever launcher that is, and its kind may be `other`, for an agent that is none of the three. It comes as the migration after the notices', `0003_agents.surql`, by [Versioning's rules](versioning.md#schema-migrations), since the sketch stays `0001_init.surql`. What it leaves, written as definitions:
 
 ```sql
 -- agent: what runs behind the id, and what started it
