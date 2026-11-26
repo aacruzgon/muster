@@ -213,7 +213,7 @@ DEFINE FIELD IF NOT EXISTS agent      ON notice TYPE string;   -- the recipient,
 DEFINE FIELD IF NOT EXISTS kind       ON notice TYPE 'lease_expiring' | 'taken_back' | 'expired' | 'note_added' | 'ready' | 'blocked' | 'closed' | 'claimed';
 DEFINE FIELD IF NOT EXISTS task       ON notice TYPE record<task>;
 DEFINE FIELD IF NOT EXISTS event      ON notice TYPE option<record<event>>;  -- the event it came from; none for lease_expiring and a deferral's ready
-DEFINE FIELD IF NOT EXISTS source     ON notice TYPE string;   -- the event's id, or for a scan the task and the instant it found
+DEFINE FIELD IF NOT EXISTS source     ON notice TYPE string;   -- the event's id; for lease_expiring the lease_until it warns of; for a deferral's ready the deferral's end
 DEFINE FIELD IF NOT EXISTS created_at ON notice TYPE datetime; -- musterd's clock
 DEFINE INDEX IF NOT EXISTS notice_once ON notice FIELDS agent, kind, task, source UNIQUE;  -- a repeated read writes no second notice
 DEFINE INDEX IF NOT EXISTS notice_age  ON notice FIELDS created_at;
@@ -222,7 +222,7 @@ DEFINE INDEX IF NOT EXISTS notice_age  ON notice FIELDS created_at;
 ```
 
 - `inbox_read` is a new required field on a table with rows, so the migration says what existing agents hold (0, with `MIGRATE EXISTING ROWS`), as Versioning requires.
-- A subscription's `address` is removed and `agent` takes its place, holding the same agent id; `notices` widens to take `claimed`. The record id keeps its shape, `[agent id, project]`, so an existing subscription keeps its id and its `agent` is its old `address`.
+- A subscription's `address` is removed and `agent` takes its place, holding the same agent id; `notices` widens to take `claimed`. The record id keeps its shape, `[agent id, project]`, so an existing subscription keeps its id and its `agent` is its old `address`. The migration copies each row's `address` into `agent` and then unsets `address` on every row, not only its definition: whether 4.0.1's `REMOVE FIELD` clears the stored values is unchecked, and a row that still held an undeclared field would make a later export fail to import, which refuses undeclared fields ([Backup](backup-and-recovery.md#restore)). R4 checks this on 4.0.1, with rows in the table: `musterd` has served `subscribe` since D2, so the PC's database may hold some.
 - The new kinds are values the growing sets already allow for ([Versioning](versioning.md#cli-and-server-compatibility)); `notice` has no change feed of its own, since the notifier writes it and nothing reads its changes.
 
 ## Database guards
