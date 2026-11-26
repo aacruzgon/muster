@@ -19,7 +19,12 @@ Decided by the user on 2026-11-26. [Operations](../operations.md#health-and-obse
 2. **Metrics for quiet failures,** each with a doctor check: the notifier's lag from a commit's versionstamp to its notice in the inbox, and how far its cursor is behind; unread inbox depth per agent, with its labels bounded; the reaper's last successful pass; store calls that hit the 2-second deadline; each process's memory against its N9 share; and the ages of the last export and of the last passed restore test.
 3. **Alerting through notices.** A check that changes level becomes a `health` notice, a new subscriber kind with no task, delivered by the inbox and the push adapters like any notice ([Notices](../notices.md#health-notices)).
 4. **Not added:** a Prometheus server or Grafana on the PC, since memory and disk there are already over-committed (`/metrics` stays the standard text format, so anyone can scrape it); and OpenTelemetry or distributed tracing, since with one server and one database the request ids in the logs answer the same questions.
-5. **A UI is a Phase 4 open item** ([Roadmap](../roadmap.md#phase-4-scale-and-convenience)).
+5. **A UI is a Phase 4 open item** ([Roadmap](../roadmap.md#phase-4-scale-and-convenience)): first a native Rust graphical app drawing in a Rex pane through kitty graphics, after a spike; as the fallback an AppKit or SwiftUI app on the Mac beside Rex; and a web UI served by `musterd` only if other people need one.
+6. **After the audit,** also decided on 2026-11-26:
+   - **Restarts:** `muster doctor` warns when `musterd` or `muster-surreal` restarted itself within the hour, from systemd's `NRestarts` and `ExecMainStartTimestamp`, and names an out-of-memory kill from the journal ([Operations](../operations.md#restarts)). Under systemd only.
+   - **Push failures:** a warn when over 10% of a webhook's pushes failed in the hour, with at least 10 pushes; `rex` targets aren't checked.
+   - **The notifier's lag** isn't judged on fewer than 20 notices in the hour.
+   - **No watchdog outside `musterd`** for now; it is revisited at Gate 3 ([Roadmap](../roadmap.md#phase-3-rex-agent-integration)).
 
 Where the user left a detail open, these were chosen, as the simplest consistent options:
 
