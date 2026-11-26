@@ -21,7 +21,7 @@ Can a native Rust program, with no browser and no GPU required, draw Muster's UI
 | Toolchain | cargo and rustc 1.99.1 |
 | Load | the machine was shared with about 15 other agent sessions |
 
-Rex embeds libghostty, so its terminal capabilities are Ghostty's: [Ghostty's features](https://ghostty.org/docs/features) list the kitty graphics protocol, the kitty keyboard protocol and synchronized rendering, and [libghostty's C API](https://libghostty.tip.ghostty.org/group__kitty__graphics.html) documents kitty graphics for embedders (off until the embedder sets an image storage limit). The protocol itself is [kitty's specification](https://sw.kovidgoyal.net/kitty/graphics-protocol/). The program's output is parsed by Rex's **server** and drawn by Rex's **app**. Every timing below ends at the server: a frame counts as done when the server answers the `CSI 6n` sent after it, which proves it has parsed the frame and read its pixels (shared memory or zlib included), not that the app has drawn them.
+Rex embeds libghostty, so its terminal capabilities are Ghostty's: [Ghostty's features](https://ghostty.org/docs/features) list the kitty graphics protocol, the kitty keyboard protocol and synchronized rendering, and libghostty's C API gives embedders kitty graphics: at the revision Rex builds against it is on by default with a 10 MB image storage limit ([`Terminal.zig`](https://github.com/ghostty-org/ghostty/blob/36ec90a07fcb58e3033296c06c82438bf30d2e42/src/terminal/Terminal.zig)), and the file, temporary-file and shared-memory media are off until the embedder turns each on ([`terminal.h`](https://github.com/ghostty-org/ghostty/blob/36ec90a07fcb58e3033296c06c82438bf30d2e42/include/ghostty/vt/terminal.h)). The protocol itself is [kitty's specification](https://sw.kovidgoyal.net/kitty/graphics-protocol/). The program's output is parsed by Rex's **server** and drawn by Rex's **app**. Apart from render-bench's, every timing below ends at the server: a frame counts as done when the server answers the `CSI 6n` sent after it, which proves it has parsed the frame and read its pixels (shared memory or zlib included), not that the app has drawn them.
 
 ## Method
 
@@ -34,7 +34,7 @@ One binary, `spike`, with five subcommands:
 - **`demo`** is the interactive app: the scene in a Rex pane, with mouse input through 1003, 1006 and 1016, the kitty keyboard protocol, and the stats in a ratatui text panel. Every input event and frame is logged as JSON lines. Its scripted mode (`demo-bench`) drives a synthetic pointer through four scenarios: idle 5 s (the charts tick at 10 Hz), hover 5 s, drag 6 s and wheel zoom 5 s (8 steps a second), and ignores the real mouse.
 - **`input-rate`** measured how often Rex forwards mouse motion.
 
-The work ran in two rounds. **Round 1** built the four renderers, the three transports and the first demo, measured them, and gave the user a demo to try. **Round 2** made every frame fit one refresh at the user's pane size. The worker's own runs used hidden panes sized with `--size 4578x2688`, which time only the server (checked against round 1's visible-pane numbers at 2254×2688: within about 15%, slightly optimistic); `--refresh 120` there is a budget simulated on a 60 Hz display. Each configuration ran three times, interleaved before and after, and the tables give the median run with the worst run's p99.
+The work ran in two rounds. **Round 1** built the four renderers, the three transports and the first demo, measured them, and gave the user a demo to try. **Round 2** made every frame fit one refresh at the user's pane size. The worker's own runs used hidden panes sized with `--size 4578x2688`, which time only the server (checked against round 1's visible-pane numbers at 2254×2688: within about 15%, slightly optimistic); `--refresh 120` there is a budget simulated on a 60 Hz display. Each configuration ran three times, interleaved before and after, and the tables give the median of each figure over the three runs, with the worst run's p99.
 
 **The user's runs** close it: the scripted scenarios in a visible, full-screen pane on each display, and two manual sessions of about 9.5 minutes each, dragging, hovering and zooming by hand.
 
@@ -56,14 +56,15 @@ render-bench, ms p50 (CPU ms per frame in brackets):
 | --- | --- | --- | --- | --- | --- |
 | A tiny-skia + cosmic-text | 9.9 (10.0) | 4.6 | 21.3 (21.5) | 3.4 | 49 MB |
 | B vello_cpu, 1 thread | 3.5 (3.6) | 1.5 | 6.6 (6.7) | 1.0 | 53 MB |
-| C vello_cpu ×2 / ×4 / ×5 / ×8 | 1.9 / 1.2 / 1.2 / 1.3 (4.7–7.2) | 0.9–1.4 | 3.5 / 2.4 / 2.3 / 2.1 (7.9–11.6) | 0.8–1.2 | 98–116 MB |
+| C vello_cpu ×2 / ×4 / ×5 / ×8 | 1.9 / 1.2 / 1.2 / 1.3 (4.5–7.2) | 0.9–1.4 | 3.5 / 2.4 / 2.3 / 2.1 (7.9–11.6) | 0.8–1.2 | 98–116 MB |
 | D vello GPU, single-buffered | 2.8 (1.1) | 1.1 | 2.2 (1.4) | 1.1 | 156 MB |
 | D vello GPU, double-buffered | 1.4 (1.1) | 1.1 | 2.2 (1.4) | 1.0 | 179 MB |
 
-At the image the demo draws in the user's 4578×2688 pane (3248×2436), round 2 measured B, C5 and D (A was not re-measured there):
+At the image the demo draws in the user's 4578×2688 pane (3248×2436), round 2 measured A, B, C5 and D again (120 frames after 15 warm-up):
 
 | ms p50 at 3248×2436 | full frame | dirty region (8.8 tiles) |
 | --- | --- | --- |
+| A tiny-skia + cosmic-text | 34.0 | 4.13 |
 | B vello_cpu, 1 thread | 9.6 | 1.08 |
 | C5 vello_cpu, 5 threads | 4.5 | 1.68 |
 | D vello GPU | 7.7 | 2.65 |
@@ -140,11 +141,11 @@ The whole-image first frame, reported apart from the rows and streamed in chunks
 | display | pane | frames | p50 | p95 | p99 | max | over budget |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | built-in, 120 Hz | 2478×1764 | 7,341 | 0.6 | 6.0 | 9.7 | 76.1 | 1.4% over 8.3 ms |
-| Studio Display, 60 Hz | 2436×1708 | 6,753 | 0.6 | 7.0 | 12.2 | 76.3 | 0.5% over 16.7 ms |
+| Studio Display, 60 Hz | 4578×2688 for 97% of frames (resized several times in the first 33 s, from 2436×1708) | 6,753 | 0.6 | 7.0 | 12.2 | 76.3 | 0.5% over 16.7 ms |
 
-These are the spike worker's figures from the logs, over every frame except the whole-image re-sends after a resize or a mode change (the 120 Hz session had 6 resizes and 44 focus events, the 60 Hz one 13 and 39). Counting the re-sends, p99 is 10.1 and 13.0 ms. The orchestrating session's computation from the same logs, by a slightly different method, gave p99 10.6 ms (1.7% over) and 14.1 ms (0.6% over); this document uses the worker's, which states what it excludes. Either way, about one frame in 70 misses at 120 Hz and one in 200 at 60 Hz.
+These are the spike worker's figures from the logs, over every frame except the whole-image re-sends after a resize or a mode change (the 120 Hz session had 6 resizes and 44 focus events, the 60 Hz one 13 and 39). Counting the re-sends, p99 is 10.1 and 13.0 ms. The orchestrating session's computation from the same logs, by a slightly different method, gave p99 10.6 ms (1.7% over) and 14.1 ms (0.6% over); this document uses the worker's, which states what it excludes. By the worker's figures about one frame in 70 misses at 120 Hz and one in 200 at 60 Hz; by the orchestrating session's, one in 60 and one in 170.
 
-**Mouse rate.** Motion now arrives every 8.3 ms (p50), about 120 events a second, on both screens. Before the Rex app was restarted with the ProMotion display active, with the Studio Display alone, it was ~78 a second, reads 16.2 ms apart. That suggests Rex's app loop, which forwards motion once per tick, runs at 120 Hz. The app's binary (`/Applications/Rex.app/Contents/MacOS/Rex`, preview.34) also uses the macOS display-link API (`displayLinkWithTarget:selector:`, a `CADisplayLink` from the view or screen), sets `preferredFrameRateRange` and reads `maximumFramesPerSecond`: the standard way an app opts in to ProMotion. Neither proves that it presents at 120 Hz.
+**Mouse rate.** Motion now arrives every 8.3 ms (p50), about 120 events a second, on both screens. Before the Rex app was restarted with the ProMotion display active, with the Studio Display alone, it was ~78 a second, reads 16.2 ms apart. That suggests Rex's app loop, which forwards motion once per tick, runs at 120 Hz. The app's binary (`/Applications/Rex.app/Contents/MacOS/Rex`; checked with `strings` on preview.35, which replaced preview.34 on disk after the runs) also uses the macOS display-link API (`displayLinkWithTarget:selector:`, a `CADisplayLink` from the view or screen), sets `preferredFrameRateRange` and reads `maximumFramesPerSecond`: the standard way an app opts in to ProMotion. Neither proves that it presents at 120 Hz.
 
 ### What still misses
 
@@ -170,7 +171,7 @@ The demo's defaults at the end of round 2:
 - **Every wait for a reply is bounded** (an acknowledgement 2 s, `CSI 14t`/`16t`/`18t` 500 ms, DECRQM 300 ms), and every timeout is logged.
 - **The clock is never blocked by input or by a reply.** Neither the scene's clock nor a scripted scenario's waits on stdin; loop stalls are logged by phase, and a watchdog catches a hang that never ends.
 - **A new pane starts at 80×24.** Until the first SIGWINCH (~0.37 s), every size report is the server's default, so the app waits for it before laying out when the size is 80×24 and 640×384 px.
-- **Measure on arrival, and measure the tail.** Replies are timestamped when they arrive, not when the loop reaches them; otherwise pipelining inflates the acknowledgement by the app's own render time. Because the server is slow after idling, the occasional update is the slow one: report p99 and the misses, not the mean. On a shared machine, interleave runs and report the median run and the worst.
+- **Measure on arrival, and measure the tail.** Replies are timestamped when they arrive, not when the loop reaches them; otherwise pipelining inflates the acknowledgement by the app's own render time. Because the server is slow after idling, the occasional update is the slow one: report p99 and the misses, not the mean. On a shared machine, interleave runs and report the median over the runs and the worst.
 
 ## What is not verified
 
