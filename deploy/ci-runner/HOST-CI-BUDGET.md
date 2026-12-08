@@ -62,6 +62,26 @@ The drop-in (`/etc/systemd/system/ci.slice.d/override.conf`) applies at once, to
 5. `sudo systemctl daemon-reload`, then `sudo systemctl restart <unit>`, and check: `systemctl show -p Slice <unit>` names the child, and `systemd-cgls /ci.slice` shows the runner under it.
 6. **Add the project's row to the ledger** below, through a pull request in aacruzgon/muster, or by asking its orchestrator.
 
+Every runner also has to [hide the host's tailscaled socket](#hiding-the-hosts-tailscaled-socket).
+
+### Hiding the host's tailscaled socket
+
+`/run/tailscale/tailscaled.sock` is world-writable, and `tailscaled` makes connections as root for any caller of its LocalAPI, with no further permission check. Since 1.100 (the PC runs 1.106.3) it connects only to the addresses it routes: the user's tailnet, and a subnet route's or an exit node's addresses if the host uses one (the PC uses neither); before that, to any address. A job that can open the socket therefore gets past its runner's egress rules and network namespace, to the tailnet, as the host. Every runner hides the folder, in its unit or, for a unit that `svc.sh` made, in a drop-in:
+
+```ini
+[Unit]
+After=tailscaled.service
+
+[Service]
+InaccessiblePaths=-/run/tailscale
+```
+
+- **`After=`** is there because the `-` skips a path that is missing when the runner starts, and `tailscaled` creates the folder only as it starts. On 2026-11-28 every runner on the PC got the `InaccessiblePaths=` line, without `After=`, in a drop-in named `70-hide-tailscaled.conf`.
+- **After a restart of `tailscaled`**, a package upgrade's included, restart every runner, once its job has finished. `tailscaled`'s unit removes the folder when it stops and creates a new one when it starts, and a runner that was already running sees the new one.
+- **The folder's permissions are the second layer**, and hold through that. Since 2026-11-28 a drop-in on the host, `/etc/systemd/system/tailscaled.service.d/50-socket-access.conf`, makes it `root:acruzgon`, mode 0750, on every start of `tailscaled`, so a runner user outside the group `acruzgon` can't enter it. No setup script writes that drop-in.
+- **Check each running unit**; this prints `hidden` when it holds: `sudo nsenter -t "$(systemctl show -p MainPID --value <unit>)" -m test ! -e /run/tailscale/tailscaled.sock && echo hidden`.
+- **The setting covers only the unit's own processes.** A [rootless Docker](#rootless-docker) daemon runs outside the runner's unit, so this doesn't cover its containers; only the folder's permissions do.
+
 ### Rootless Docker
 
 A project whose CI uses rootless Docker under systemd can't move that user's manager into `ci.slice`: hfs-Cassandra-CS4411's orchestrator found that polkit then refuses the containers' scopes. Its explanation: runc, as root in RootlessKit's user namespace, takes the user it runs for from the user bus's `OwnerUID` ([`DetectUID`](https://github.com/opencontainers/cgroups/blob/v0.1.1/systemd/user.go#L55-L88), called from [runc](https://github.com/opencontainers/runc/blob/v1.5.3/rootless_linux.go#L13-L52)), which systemd derives only from a `user-<UID>.slice` in the bus's cgroup path ([`cg_path_get_owner_uid`](https://github.com/systemd/systemd/blob/v262.2/src/basic/cgroup-util.c#L1134-L1157)). A slice under `ci.slice` is named `ci-…`, so there is none, runc takes itself for root and asks the system manager for the scope, and the system manager's `StartTransientUnit` asks polkit ([dbus-manager.c](https://github.com/systemd/systemd/blob/v262.2/src/core/dbus-manager.c#L1205-L1237)). Each step matches those sources, but `DetectUID` reads `OwnerUID` only when `ROOTLESSKIT_PARENT_EUID`, which RootlessKit sets for its child, is missing, and whether Docker's runc gets that variable wasn't checked: the rule below rests on what HFS saw.
