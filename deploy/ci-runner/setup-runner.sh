@@ -54,10 +54,10 @@
 # can write there. Root writes the systemd unit itself.
 #
 # The script can be run again: finished steps are skipped, and the hook, the
-# wrapper and the systemd settings are reinstalled. The runner is restarted
-# only when its unit or the wrapper changed, and then only once its current
-# job has finished. ci.slice is the exception: it is installed only if it is
-# missing, and never rewritten.
+# wrapper and the systemd settings are reinstalled. A running runner is
+# restarted when its unit or wrapper changed or its sandbox no longer hides
+# the tailscaled socket, once its current job has finished. ci.slice is
+# installed only if it is missing, and never rewritten.
 set -euo pipefail
 
 usage() { echo "usage: sudo bash setup-runner.sh [--instance 1|2|3] [TOKEN_FILE]" >&2; exit 2; }
@@ -709,11 +709,8 @@ job_running() {
   return 1
 }
 
-if systemctl is-active --quiet "$UNIT" && cmp -s "$new_unit" "$unit_file"; then
-  rm -f "$new_unit"
-  systemctl enable "$UNIT" >/dev/null
-  echo "unchanged and running: left alone"
-else
+restart_runner() {
+  local replacement_unit="${1:-}" waited
   # Stopping the runner cancels its job, so wait for the job to finish. The
   # runner can still take a queued job in the seconds before the restart;
   # that job is cancelled and has to be run again.
@@ -724,16 +721,28 @@ else
       sleep 5
     done
     if job_running; then
-      rm -f "$new_unit"
-      die "$RUNNER_NAME is still running a job; its unit was not updated, run this script again later"
+      if [[ -n "$replacement_unit" ]]; then rm -f "$replacement_unit"; fi
+      die "$RUNNER_NAME is still running a job; run this script again later"
     fi
   fi
-  install -o root -g root -m 0644 "$new_unit" "$unit_file"
-  rm -f "$new_unit"
-  systemctl daemon-reload
-  systemctl enable "$UNIT" >/dev/null
+  if [[ -n "$replacement_unit" ]]; then
+    install -o root -g root -m 0644 "$replacement_unit" "$unit_file"
+    rm -f "$replacement_unit"
+    systemctl daemon-reload
+    systemctl enable "$UNIT" >/dev/null
+  fi
   systemctl restart "$UNIT"
   sleep 5
+}
+
+restarted=false
+if systemctl is-active --quiet "$UNIT" && cmp -s "$new_unit" "$unit_file"; then
+  rm -f "$new_unit"
+  systemctl enable "$UNIT" >/dev/null
+  echo "unchanged and running"
+else
+  restart_runner "$new_unit"
+  restarted=true
 fi
 systemctl --no-pager --lines=5 status "$UNIT" || true
 systemctl is-active --quiet "$UNIT" \
@@ -745,15 +754,25 @@ echo "in $SLICE (all runners: $SLICE_MEMORY_MAX), this runner capped at $RUNNER_
 # step 8 can't speak for it: a unit that was left alone may have started
 # without /run/tailscale there to hide, or tailscaled may have restarted since
 # and made a new folder, which the runner then sees. nsenter failing counts as
-# the socket being visible.
+# the socket being visible. Read MainPID again after a restart.
+tailscaled_socket_hidden() {
+  local main_pid
+  if ! main_pid="$(systemctl show -p MainPID --value "$UNIT")" || [[ ! "$main_pid" =~ ^[1-9][0-9]*$ ]]; then
+    die "$UNIT has no main process to check"
+  fi
+  nsenter --target "$main_pid" --mount -- test ! -e "$TAILSCALED_SOCKET"
+}
 if [[ -e "$TAILSCALED_SOCKET" ]]; then
-  main_pid="$(systemctl show -p MainPID --value "$UNIT")"
-  [[ "$main_pid" =~ ^[1-9][0-9]*$ ]] || die "$UNIT has no main process to check"
-  nsenter --target "$main_pid" --mount -- test ! -e "$TAILSCALED_SOCKET" \
-    || die "could not confirm that $TAILSCALED_SOCKET is hidden inside the running $UNIT (a restart of tailscaled since the runner started uncovers it); once its job has finished, run: systemctl restart $UNIT, then this script again"
+  if ! tailscaled_socket_hidden; then
+    socket_error="could not confirm that $TAILSCALED_SOCKET is hidden inside the running $UNIT (a restart of tailscaled since the runner started uncovers it); once its job has finished, run: systemctl restart $UNIT, then this script again"
+    if "$restarted"; then die "$socket_error"; fi
+    echo "could not confirm that $TAILSCALED_SOCKET is hidden; restarting $UNIT"
+    restart_runner
+    tailscaled_socket_hidden || die "$socket_error"
+  fi
   echo "hidden inside the running unit: $TAILSCALED_SOCKET"
 else
-  echo "not there now: $TAILSCALED_SOCKET; once tailscaled runs, restart $UNIT and run this script again"
+  echo "not there now: $TAILSCALED_SOCKET; run this script again once tailscaled runs"
 fi
 
 # 10. The slice before ci.slice ----------------------------------------------

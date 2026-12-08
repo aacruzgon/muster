@@ -77,7 +77,7 @@ InaccessiblePaths=-/run/tailscale
 ```
 
 - **`After=`** is there because the `-` skips a path that is missing when the runner starts, and `tailscaled` creates the folder only as it starts. On 2026-11-28 every runner on the PC got the `InaccessiblePaths=` line, without `After=`, in a drop-in named `70-hide-tailscaled.conf`.
-- **After a restart of `tailscaled`**, a package upgrade's included, restart every runner, once its job has finished. `tailscaled`'s unit removes the folder when it stops and creates a new one when it starts, and a runner that was already running sees the new one.
+- **After a restart of `tailscaled`**, a package upgrade's included, the daemon's unit replaces the folder and runners already running see the new one. For Muster, run `sudo bash setup-runner.sh --instance N` for each instance. If the script can't confirm the socket is hidden inside a runner, it waits for the current job, restarts the runner and checks again. For the other projects, restart each runner once its job has finished.
 - **The folder's permissions are the second layer**, and hold through that. Since 2026-11-28 a drop-in on the host, `/etc/systemd/system/tailscaled.service.d/50-socket-access.conf`, makes it `root:acruzgon`, mode 0750, on every start of `tailscaled`, so a runner user outside the group `acruzgon` can't enter it. No setup script writes that drop-in.
 - **Check each running unit**; this prints `hidden` when it holds: `sudo nsenter -t "$(systemctl show -p MainPID --value <unit>)" -m test ! -e /run/tailscale/tailscaled.sock && echo hidden`.
 - **The setting covers only the unit's own processes.** A [rootless Docker](#rootless-docker) daemon runs outside the runner's unit, so this doesn't cover its containers; only the folder's permissions do.
