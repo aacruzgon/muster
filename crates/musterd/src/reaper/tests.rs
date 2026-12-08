@@ -178,7 +178,7 @@ async fn an_empty_feed_is_passed_by_any_clock_after_the_epoch() {
     let store = Arc::new(MemStore::new(clock.clone()));
     let state = AppState::new(store, config("PT30S")).with_clock(Arc::new(move || clock.now()));
     state.vitals().set_clock(ClockState::BehindFeed);
-    assert_eq!(check_clock(&state).await.unwrap(), ClockCheck::Ahead);
+    assert_eq!(check_clock(&state).await.unwrap().check, ClockCheck::Ahead);
     assert_eq!(state.vitals().clock(), ClockState::InStep);
 }
 
@@ -186,7 +186,10 @@ async fn an_empty_feed_is_passed_by_any_clock_after_the_epoch() {
 async fn a_clock_in_step_is_ahead_once_it_moves_past_the_last_write() {
     let fx = Fixture::new("PT30S").await;
     // `Fixture::new` moved the clock on a millisecond past its write.
-    assert_eq!(check_clock(&fx.state).await.unwrap(), ClockCheck::Ahead);
+    assert_eq!(
+        check_clock(&fx.state).await.unwrap().check,
+        ClockCheck::Ahead
+    );
     assert_eq!(fx.state.vitals().clock(), ClockState::InStep);
 }
 
@@ -198,12 +201,15 @@ async fn a_write_in_the_clocks_own_millisecond_is_not_yet_passed() {
     let _ = fx.task().await;
     fx.advance(ms(-1));
     assert_eq!(
-        check_clock(&fx.state).await.unwrap(),
+        check_clock(&fx.state).await.unwrap().check,
         ClockCheck::Behind { by: ms(1) }
     );
     assert_eq!(fx.state.vitals().clock(), ClockState::BehindFeed);
     fx.tick();
-    assert_eq!(check_clock(&fx.state).await.unwrap(), ClockCheck::Ahead);
+    assert_eq!(
+        check_clock(&fx.state).await.unwrap().check,
+        ClockCheck::Ahead
+    );
     assert_eq!(fx.state.vitals().clock(), ClockState::InStep);
 }
 
@@ -215,7 +221,7 @@ async fn a_clock_stepped_back_is_behind_until_it_passes_the_newest_stamp() {
     // A step back of 10 seconds.
     fx.clock.set(newest - SignedDuration::from_secs(10));
     assert_eq!(
-        check_clock(&fx.state).await.unwrap(),
+        check_clock(&fx.state).await.unwrap().check,
         ClockCheck::Behind {
             by: SignedDuration::from_secs(10) + ms(1)
         }
@@ -224,13 +230,16 @@ async fn a_clock_stepped_back_is_behind_until_it_passes_the_newest_stamp() {
     // Still behind on the newest stamp's own millisecond...
     fx.clock.set(newest);
     assert!(matches!(
-        check_clock(&fx.state).await.unwrap(),
+        check_clock(&fx.state).await.unwrap().check,
         ClockCheck::Behind { .. }
     ));
     assert_eq!(fx.state.vitals().clock(), ClockState::BehindFeed);
     // ...and in step a millisecond later.
     fx.tick();
-    assert_eq!(check_clock(&fx.state).await.unwrap(), ClockCheck::Ahead);
+    assert_eq!(
+        check_clock(&fx.state).await.unwrap().check,
+        ClockCheck::Ahead
+    );
     assert_eq!(fx.state.vitals().clock(), ClockState::InStep);
 }
 
@@ -246,10 +255,30 @@ async fn the_guard_judges_by_the_newest_stamp_past_many_pages() {
     let newest = fx.clock.now() - ms(1);
     fx.clock.set(start - SignedDuration::from_secs(1));
     let by = newest.duration_since(fx.clock.now()) + ms(1);
-    assert_eq!(
-        check_clock(&fx.state).await.unwrap(),
-        ClockCheck::Behind { by }
-    );
+    let reading = check_clock(&fx.state).await.unwrap();
+    assert_eq!(reading.check, ClockCheck::Behind { by });
+    // It read to the end of the feed: the lag is the whole wait.
+    assert!(!reading.lag_is_lower_bound);
+}
+
+#[tokio::test]
+async fn past_the_guards_last_page_the_lag_is_a_lower_bound() {
+    // More commits past the clock than the guard reads (10 pages of 100): still behind, and
+    // the lag it found is to the last stamp it reached, so it says that it is a lower bound.
+    let mut fx = Fixture::new("PT30S").await;
+    let start = fx.clock.now();
+    for _ in 0..1_050 {
+        let _ = fx.task().await;
+    }
+    let newest = fx.clock.now() - ms(1);
+    fx.clock.set(start - SignedDuration::from_secs(1));
+    let reading = check_clock(&fx.state).await.unwrap();
+    let ClockCheck::Behind { by } = reading.check else {
+        panic!("behind, not {reading:?}");
+    };
+    assert!(reading.lag_is_lower_bound, "{reading:?}");
+    assert!(by < newest.duration_since(fx.clock.now()) + ms(1), "{by}");
+    assert_eq!(fx.state.vitals().clock(), ClockState::BehindFeed);
 }
 
 // ---- The reaper ---------------------------------------------------------------------

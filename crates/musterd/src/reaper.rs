@@ -46,8 +46,27 @@ pub const GUARD_INTERVAL: Duration = Duration::from_secs(1);
 const GUARD_PAGE: NonZeroU32 = NonZeroU32::new(100).expect("not zero");
 
 /// The most pages one reading reads before it judges by what it has. Ten full pages are a
-/// thousand commits made while the read ran, which the PC doesn't reach.
+/// thousand commits made while the read ran, which the PC doesn't reach; a clock stepped
+/// back past more commits than that is still behind, and its lag is reported as a lower
+/// bound ([`GuardReading::lag_is_lower_bound`]).
 const GUARD_PAGES: u32 = 10;
+
+/// What one reading of the clock guard found ([`check_clock`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct GuardReading {
+    /// The verdict ([`muster_core::check_clock`]), by the clock as it read once the read was
+    /// done.
+    pub check: ClockCheck,
+    /// The newest stamp at or after the clock that the read reached, if any.
+    pub newest: Option<Versionstamp>,
+    /// Whether the read stopped paging ([`GUARD_PAGES`]) before the end of the feed, so
+    /// `newest` is the newest it reached, not the newest there is, and the lag is at least
+    /// what [`ClockCheck::Behind`] says, as `muster_store::ClockReading::lag_is_lower_bound`
+    /// says of the store's own reading. The verdict is exact either way: one stamp at or
+    /// after the clock is enough to be behind.
+    pub lag_is_lower_bound: bool,
+}
 
 /// The reaper and the clock guard, beside the API from the start (see the module's
 /// documentation). [`crate::serve_with_store`] drops it when the API stops: every `await` in
@@ -98,25 +117,35 @@ pub async fn run<S: Store + 'static>(state: AppState<S>) -> anyhow::Result<()> {
 /// from a clock that was ahead of this one. The verdict is exact as long as the clock
 /// moves on at least a millisecond between a commit and the end of the read.
 ///
+/// It reads at most [`GUARD_PAGES`] pages; past them the lag is a lower bound
+/// ([`GuardReading::lag_is_lower_bound`]), which the log line that shows the lag carries.
+///
 /// # Errors
 /// The store's, when the read fails; the vitals keep their last verdict.
-pub async fn check_clock<S: Store>(state: &AppState<S>) -> StoreResult<ClockCheck> {
+pub async fn check_clock<S: Store>(state: &AppState<S>) -> StoreResult<GuardReading> {
     let start = state.now();
     // An instant before the epoch is behind every stamp: read from the start of the feed.
     let mut since = Versionstamp::at(start).unwrap_or(Versionstamp::ZERO);
     let mut newest = None;
+    // Whether the read reached the end of the feed; not when it stopped at the page cap.
+    let mut complete = false;
     for _ in 0..GUARD_PAGES {
         let page = state.store().changes_since(since, GUARD_PAGE).await?;
         let full = u32::try_from(page.len()).is_ok_and(|n| n >= GUARD_PAGE.get());
         let Some(last) = page.iter().map(|set| set.versionstamp).max() else {
+            complete = true;
             break;
         };
         newest = Some(newest.map_or(last, |n: Versionstamp| n.max(last)));
         match last.next() {
             Some(next) if full => since = next,
-            _ => break,
+            _ => {
+                complete = true;
+                break;
+            }
         }
     }
+    let lag_is_lower_bound = newest.is_some() && !complete;
     let now = state.now();
     let check = muster_core::check_clock(now, newest);
     let verdict = match check {
@@ -129,6 +158,7 @@ pub async fn check_clock<S: Store>(state: &AppState<S>) -> StoreResult<ClockChec
     match (before, check) {
         (ClockState::InStep, ClockCheck::Behind { by }) => tracing::error!(
             %by,
+            lag_is_lower_bound,
             %now,
             stamp = ?newest,
             "the clock is behind the change feed; refusing writes until it passes it"
@@ -138,7 +168,11 @@ pub async fn check_clock<S: Store>(state: &AppState<S>) -> StoreResult<ClockChec
         }
         _ => {}
     }
-    Ok(check)
+    Ok(GuardReading {
+        check,
+        newest,
+        lag_is_lower_bound,
+    })
 }
 
 /// What one pass of the reaper did.

@@ -479,7 +479,7 @@ fn a_write_is_refused_while_the_clock_is_behind_the_feed_and_served_after() {
 
         // Ten seconds back: behind the task's commit.
         offset.store(-10_000, Ordering::SeqCst);
-        let check = reaper::check_clock(&state).await.unwrap();
+        let check = reaper::check_clock(&state).await.unwrap().check;
         assert!(
             matches!(check, ClockCheck::Behind { by } if by > SignedDuration::from_secs(9)),
             "{check:?}"
@@ -496,7 +496,7 @@ fn a_write_is_refused_while_the_clock_is_behind_the_feed_and_served_after() {
         offset.store(0, Ordering::SeqCst);
         tokio::time::sleep(Duration::from_millis(5)).await;
         assert_eq!(
-            reaper::check_clock(&state).await.unwrap(),
+            reaper::check_clock(&state).await.unwrap().check,
             ClockCheck::Ahead
         );
         assert_eq!(state.vitals().clock(), ClockState::InStep);
