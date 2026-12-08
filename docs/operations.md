@@ -185,9 +185,23 @@ A check over "the last hour" needs the counts of one hour, and `/metrics` holds 
 
 - **What is timed.** `metrics::layer`, around every route, times each request in `musterd` from its arrival to its answer: the peer and token checks, the handler and its store calls. `/v1/stream`, which never ends, and an `inbox` request with `wait`, which is held by design, are counted but not timed.
 - **The buckets** are 5, 10, 20, 30, 40, 50, 60, 75, 100, 125, 150, 200 and 250 ms, then 0.5, 1, 2.5 and 5 s. The p95 checks use edges at 50 ms and 100 ms. The p99 checks use 100 ms and 200 ms, twice the respective p95 targets. The 250 ms edge covers N2 away from home.
-- **How the checks are judged.** The hour's bucket counts give an exact comparison at each threshold. The read p95 is over 50 ms when fewer than 95% of that command's requests finished within the `le="0.05"` bucket. The read p99 uses 99% at `le="0.1"`. The write checks use 95% at `le="0.1"` and 99% at `le="0.2"`. With fewer than 100 requests for a command in the hour, its p95 and p99 are each judged `ok`, with "too few requests to judge" and "too few requests to judge p99", respectively. Each read or write check warns if either of its commands crosses the threshold with enough requests.
-- **What `muster doctor` and `GET /v1/doctor` report.** For each of `ready`, `show`, `claim` and `close`, the check details show the hour's p95 and p99 estimates when there are samples. The estimates are interpolated within their buckets, as Prometheus' `histogram_quantile` does.
+- **How the checks are judged.** The hour's bucket counts give an exact comparison at each threshold. The read p95 is over 50 ms when fewer than 95% of that command's requests finished within the `le="0.05"` bucket. The read p99 uses 99% at `le="0.1"`. The write checks use 95% at `le="0.1"` and 99% at `le="0.2"`. Each read or write check warns if either of its commands crosses the threshold with at least 100 requests in the hour.
 - **The server's numbers are lower bounds.** Both percentiles cover time in `musterd`. Client measurements also include the network, Tailscale and the CLI's own start. A p95 warning means the server alone exceeded the N2 or N3 at-home target. Gate 1 and the load test measure the targets from the client. N2's 250 ms away-from-home target is measured at the client, where the location is known. [Testing](testing.md)
+
+#### Latency and lag check details
+
+`muster doctor` and `GET /v1/doctor` report a level and a detail for each check. Each detail shows the check's own percentile and sample count for each command it checks, or for notifier lag. Below the sample minimum, the detail gives the count and says "too few requests to judge p95" or "too few requests to judge p99" for that command, or uses "notices" for the lag checks. An hour with no samples reports `ok` for all six checks, with the applicable "too few" message and a count of `(0)` for each command and for the notifier.
+
+The displayed estimates are interpolated within their buckets, as Prometheus' `histogram_quantile` does, and can sit above the true server-side percentile. The threshold decisions are exact because the thresholds lie at bucket edges.
+
+| Check | Level | Example detail |
+| --- | --- | --- |
+| `read_latency` | `ok` | `ready p95 24 ms (1520 requests); show: too few requests to judge p95 (37)` |
+| `read_latency_p99` | `ok` | `ready p99 42 ms (1520 requests); show: too few requests to judge p99 (37)` |
+| `write_latency` | `ok` | `claim p95 74 ms (240 requests); close: too few requests to judge p95 (0)` |
+| `write_latency_p99` | `warn` | `claim p99 215 ms (240 requests); close: too few requests to judge p99 (0)` |
+| `notifier_lag` | `ok` | `p95 12 s (120 notices)` |
+| `notifier_lag_p99` | `warn` | `p99 72 s (120 notices)` |
 
 #### Quiet failures
 
