@@ -137,10 +137,14 @@ paths:
       parameters:
       - name: from
         in: query
-        description: The file's format.
+        description: The file's format; `muster` when absent.
         required: false
         schema:
           type: string
+          description: The formats `POST /v1/import` reads.
+          enum:
+          - muster
+          - beads
       - $ref: '#/components/parameters/Muster-Agent'
       - $ref: '#/components/parameters/Muster-Agent-Kind'
       - $ref: '#/components/parameters/Muster-Agent-Model'
@@ -279,6 +283,8 @@ paths:
         required: false
         schema:
           type: string
+          description: A project key, such as uwb
+          pattern: ^[a-z][a-z0-9-]{0,15}$
       - name: label
         in: query
         description: Only tasks with all of these labels; repeat the parameter for each.
@@ -337,6 +343,8 @@ paths:
         required: false
         schema:
           type: string
+          description: A project key, such as uwb
+          pattern: ^[a-z][a-z0-9-]{0,15}$
       - name: limit
         in: query
         description: At most this many; 20 when absent.
@@ -522,6 +530,8 @@ paths:
         required: false
         schema:
           type: string
+          description: A project key, such as uwb
+          pattern: ^[a-z][a-z0-9-]{0,15}$
       - name: status
         in: query
         description: Any of these statuses; every status when absent. Repeat for each.
@@ -530,6 +540,12 @@ paths:
           type: array
           items:
             type: string
+            description: A task's status
+            enum:
+            - open
+            - in_progress
+            - blocked
+            - closed
       - name: label
         in: query
         description: Only tasks with all of these labels; repeat for each.
@@ -544,6 +560,8 @@ paths:
         required: false
         schema:
           type: string
+          description: An agent, machine:name, such as mac:w-build-3
+          pattern: ^[a-z][a-z0-9-]{0,31}:[A-Za-z0-9][A-Za-z0-9._-]{0,47}$
       - $ref: '#/components/parameters/Muster-Agent'
       - $ref: '#/components/parameters/Muster-Agent-Kind'
       - $ref: '#/components/parameters/Muster-Agent-Model'
@@ -1230,7 +1248,9 @@ components:
           type: string
           description: Why.
         token:
-          type: string
+          type:
+          - string
+          - 'null'
           description: 'A claim token: 64 lowercase hex digits'
           pattern: ^[0-9a-f]{64}$
       additionalProperties: false
@@ -1256,7 +1276,6 @@ components:
           type: string
           format: date-time
           description: An instant, RFC 3339, from musterd's clock
-      additionalProperties: false
     CheckLevel:
       type: string
       description: How a doctor check came out.
@@ -1281,13 +1300,14 @@ components:
         level:
           $ref: '#/components/schemas/CheckLevel'
           description: How it came out.
-      additionalProperties: false
     ClaimBody:
       type: object
       description: '`POST /v1/tasks/{id}/claim`.'
       properties:
         lease:
-          type: string
+          type:
+          - string
+          - 'null'
           description: A lease, humantime text from 1s to 24h, such as 15m
       additionalProperties: false
     ClaimResponse:
@@ -1330,7 +1350,6 @@ components:
           type: string
           description: 'A claim token: 64 lowercase hex digits'
           pattern: ^[0-9a-f]{64}$
-      additionalProperties: false
     ClaimView:
       type: object
       description: 'A live claim as anyone may see it: everything but the token.'
@@ -1357,7 +1376,6 @@ components:
           type: string
           format: date-time
           description: An instant, RFC 3339, from musterd's clock
-      additionalProperties: false
     CloseBody:
       type: object
       description: '`POST /v1/tasks/{id}/close`.'
@@ -1383,7 +1401,9 @@ components:
           - 'null'
           description: The report.
         token:
-          type: string
+          type:
+          - string
+          - 'null'
           description: 'A claim token: 64 lowercase hex digits'
           pattern: ^[0-9a-f]{64}$
       additionalProperties: false
@@ -1445,7 +1465,9 @@ components:
           description: Labels.
           uniqueItems: true
         parent:
-          type: string
+          type:
+          - string
+          - 'null'
           description: A task id, such as uwb-17
           pattern: ^[a-z][a-z0-9-]{0,15}-[1-9][0-9]*$
         priority:
@@ -1468,7 +1490,9 @@ components:
       description: '`POST /v1/tasks/{id}/defer`.'
       properties:
         until:
-          type: string
+          type:
+          - string
+          - 'null'
           format: date-time
           description: An instant, RFC 3339, from musterd's clock
       additionalProperties: false
@@ -1499,7 +1523,6 @@ components:
           items:
             $ref: '#/components/schemas/CheckResult'
           description: Every check, in the order of docs/operations.md.
-      additionalProperties: false
     EditTaskBody:
       type: object
       description: '`PATCH /v1/tasks/{id}`. Absent fields are left as they are.'
@@ -1533,7 +1556,9 @@ components:
           type: boolean
           description: Edit even while another agent holds the task (`muster edit --force`).
         priority:
-          type: integer
+          type:
+          - integer
+          - 'null'
           description: Priority, 0 (urgent) to 4
           maximum: 4
           minimum: 0
@@ -1544,7 +1569,9 @@ components:
           description: Labels to remove.
           uniqueItems: true
         title:
-          type: string
+          type:
+          - string
+          - 'null'
           description: A title, 1 to 200 characters
           maxLength: 200
           minLength: 1
@@ -1565,7 +1592,6 @@ components:
           - string
           - 'null'
           description: The cursor to continue from, when there may be more.
-      additionalProperties: false
     ExportLine:
       oneOf:
       - allOf:
@@ -1616,7 +1642,12 @@ components:
               enum:
               - note
         description: A note.
-      description: One line of `GET /v1/export` (`application/x-ndjson`), and of a Muster import.
+      description: |-
+        One line of `GET /v1/export` (`application/x-ndjson`), and of a Muster import: a view
+        with a `record` field naming which. The view is open, as every view is, so a line from
+        a newer Muster reads here with the fields this version doesn't know ignored, and a
+        value of a set that grew kept as [`Growing::Unknown`], which an import (Phase 4) can't
+        store and must refuse.
     Graph:
       type: object
       description: '`GET /v1/tasks/{id}/graph`.'
@@ -1633,7 +1664,6 @@ components:
           type: string
           description: A task id, such as uwb-17
           pattern: ^[a-z][a-z0-9-]{0,15}-[1-9][0-9]*$
-      additionalProperties: false
     HistoryView:
       type: object
       description: One change in a task's history. `before` and `after` never carry a token.
@@ -1686,7 +1716,6 @@ components:
           - linked
           - unlinked
           - note_added
-      additionalProperties: false
     ImportFormat:
       type: string
       description: The formats `POST /v1/import` reads.
@@ -1713,7 +1742,6 @@ components:
           type: integer
           description: A count
           minimum: 0
-      additionalProperties: false
     LastClaimView:
       type: object
       description: The last claim that ended, without its token.
@@ -1737,7 +1765,6 @@ components:
           format: int32
           description: That claim's epoch.
           minimum: 0
-      additionalProperties: false
     LinkBody:
       type: object
       description: '`POST /v1/tasks/{id}/links`: an edge from the task in the path.'
@@ -1782,7 +1809,6 @@ components:
           type: string
           description: A task id, such as uwb-17
           pattern: ^[a-z][a-z0-9-]{0,15}-[1-9][0-9]*$
-      additionalProperties: false
     MapRepoBody:
       type: object
       description: '`POST /v1/projects/{key}/repos`.'
@@ -1790,8 +1816,41 @@ components:
       - repo
       properties:
         repo:
-          $ref: '#/components/schemas/RepoView'
-          description: The repository.
+          oneOf:
+          - type: object
+            description: The `origin` remote URL.
+            required:
+            - by
+            - url
+            properties:
+              by:
+                type: string
+                enum:
+                - remote
+              url:
+                type: string
+                description: 'The URL as `git remote get-url origin` prints it: `https://host/org/repo`, `ssh://git@host:22/org/repo.git` or scp-style `git@host:org/repo.git`, or `host/org/repo`. Text with no host, no path or a space in it is refused (exit 1).'
+            additionalProperties: false
+          - type: object
+            description: A path on one machine.
+            required:
+            - by
+            - machine
+            - path
+            properties:
+              by:
+                type: string
+                enum:
+                - path
+              machine:
+                type: string
+                description: A machine, such as mac
+                pattern: ^[a-z][a-z0-9-]{0,31}$
+              path:
+                type: string
+                description: The absolute path.
+            additionalProperties: false
+          description: 'How a repository maps to a project: by its `origin` remote, or by a checkout''s path on one machine. `by` says which; the other fields follow it.'
       additionalProperties: false
     NextClaimBody:
       type: object
@@ -1806,10 +1865,14 @@ components:
           description: Only tasks with all of these labels.
           uniqueItems: true
         lease:
-          type: string
+          type:
+          - string
+          - 'null'
           description: A lease, humantime text from 1s to 24h, such as 15m
         project:
-          type: string
+          type:
+          - string
+          - 'null'
           description: A project key, such as uwb
           pattern: ^[a-z][a-z0-9-]{0,15}$
       additionalProperties: false
@@ -1865,10 +1928,11 @@ components:
           type: string
           description: A task id, such as uwb-17
           pattern: ^[a-z][a-z0-9-]{0,15}-[1-9][0-9]*$
-      additionalProperties: false
     Problem:
       type: object
-      description: The documented JSON of a problem, and its schema.
+      description: |-
+        The documented JSON of a problem, and its schema. Open, as RFC 9457 allows extension
+        members: a field this version doesn't know is ignored.
       required:
       - type
       - title
@@ -1900,7 +1964,6 @@ components:
         type:
           type: string
           description: A URI naming the problem type, such as `https://muster.local/errors/already-claimed`.
-      additionalProperties: false
     ProjectList:
       type: object
       description: '`GET /v1/projects`.'
@@ -1912,7 +1975,6 @@ components:
           items:
             $ref: '#/components/schemas/ProjectView'
           description: Every project.
-      additionalProperties: false
     ProjectView:
       type: object
       description: A project.
@@ -1946,7 +2008,6 @@ components:
           items:
             $ref: '#/components/schemas/RepoView'
           description: The repositories that map to it.
-      additionalProperties: false
     ReleaseBody:
       type: object
       description: '`POST /v1/tasks/{id}/release`.'
@@ -1979,7 +2040,9 @@ components:
       - token
       properties:
         lease:
-          type: string
+          type:
+          - string
+          - 'null'
           description: A lease, humantime text from 1s to 24h, such as 15m
         token:
           type: string
@@ -2003,7 +2066,6 @@ components:
           enum:
           - extended
           - revived
-      additionalProperties: false
     ReopenBody:
       type: object
       description: '`POST /v1/tasks/{id}/reopen`.'
@@ -2029,7 +2091,6 @@ components:
           url:
             type: string
             description: 'The URL as `git remote get-url origin` prints it: `https://host/org/repo`, `ssh://git@host:22/org/repo.git` or scp-style `git@host:org/repo.git`, or `host/org/repo`. Text with no host, no path or a space in it is refused (exit 1).'
-        additionalProperties: false
       - type: object
         description: A path on one machine.
         required:
@@ -2048,7 +2109,6 @@ components:
           path:
             type: string
             description: The absolute path.
-        additionalProperties: false
       description: 'How a repository maps to a project: by its `origin` remote, or by a checkout''s path on one machine. `by` says which; the other fields follow it.'
     SearchHitView:
       type: object
@@ -2075,7 +2135,6 @@ components:
         task:
           $ref: '#/components/schemas/TaskView'
           description: The task, without its claim token.
-      additionalProperties: false
     SearchResults:
       type: object
       description: |-
@@ -2090,7 +2149,6 @@ components:
           items:
             $ref: '#/components/schemas/SearchHitView'
           description: The hits, best first.
-      additionalProperties: false
     ServerStatus:
       type: object
       description: '`GET /v1/status`.'
@@ -2125,7 +2183,6 @@ components:
         surrealdb_version:
           type: string
           description: SurrealDB's version.
-      additionalProperties: false
     StreamItem:
       type: object
       description: |-
@@ -2141,7 +2198,6 @@ components:
         entry:
           $ref: '#/components/schemas/HistoryView'
           description: The change.
-      additionalProperties: false
     SubscribeBody:
       type: object
       description: |-
@@ -2155,7 +2211,9 @@ components:
           description: An agent, machine:name, such as mac:w-build-3
           pattern: ^[a-z][a-z0-9-]{0,31}:[A-Za-z0-9][A-Za-z0-9._-]{0,47}$
         expires_at:
-          type: string
+          type:
+          - string
+          - 'null'
           format: date-time
           description: An instant, RFC 3339, from musterd's clock
         notices:
@@ -2171,7 +2229,9 @@ components:
           description: Notices, each at most once
           uniqueItems: true
         project:
-          type: string
+          type:
+          - string
+          - 'null'
           description: A project key, such as uwb
           pattern: ^[a-z][a-z0-9-]{0,15}$
       additionalProperties: false
@@ -2206,7 +2266,6 @@ components:
           type: string
           description: A project key, such as uwb
           pattern: ^[a-z][a-z0-9-]{0,15}$
-      additionalProperties: false
     TaskDetail:
       type: object
       description: |-
@@ -2238,7 +2297,6 @@ components:
         task:
           $ref: '#/components/schemas/TaskView'
           description: The task.
-      additionalProperties: false
     TaskList:
       type: object
       description: 'A list of tasks: `ready` and `list`.'
@@ -2250,7 +2308,6 @@ components:
           items:
             $ref: '#/components/schemas/TaskView'
           description: The tasks, without claim tokens.
-      additionalProperties: false
     TaskShape:
       type: string
       description: |-
@@ -2380,7 +2437,6 @@ components:
           type: string
           format: date-time
           description: An instant, RFC 3339, from musterd's clock
-      additionalProperties: false
   responses:
     Problem:
       description: 'An error, as RFC 9457 problem details. `code` is the CLI''s exit code, and the status follows from it: 422 (code 1, Bad input or a refused rule); 404 (code 2, Not found); 409 (code 3, Already claimed); 409 (code 4, Lease lost); 503 (code 5, Busy, retry later); 503 (code 6, Database unreachable); 426 (code 7, Version mismatch); 401 (code 8, Not authorized); 500 (code 9, Internal error).'
