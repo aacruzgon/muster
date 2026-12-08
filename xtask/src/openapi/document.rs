@@ -3,26 +3,25 @@
 //!
 //! Nothing here describes a body or a value on its own. A path, its method and its
 //! `operationId` come from the table; request and response bodies are `$ref`s to the
-//! schema the table names; query parameters are `muster-api`'s parameter types
-//! (`IntoParams`); a path or header parameter takes the schema `muster-api` gives the same
-//! value in a body; and problem statuses come from `muster_core::ExitCode` and
+//! schema the table names; query parameters are the ones `muster-api` gives each
+//! operation ([`Operation::query_parameters`], which the CLI's contract tests check
+//! requests against too); a path or header parameter takes the schema `muster-api` gives
+//! the same value in a body; and problem statuses come from `muster_core::ExitCode` and
 //! [`Problem`].
 //!
 //! The table doesn't say everything the contract does, so a few facts are listed here by
 //! `operationId`, each from the docs or from `musterd`'s routes: which writes answer 201
-//! ([`CREATES`]), which parameter type a read takes ([`QUERIES`]), and the stream's
-//! resume header ([`RESUMES`]). An id listed here that the table no longer has stops the
-//! generation, so a renamed operation can't lose its entry silently.
+//! ([`CREATES`]) and the stream's resume header ([`RESUMES`]). An id listed here that the
+//! table no longer has stops the generation, so a renamed operation can't lose its entry
+//! silently.
 
 use anyhow::{Context as _, bail, ensure};
 use muster_api::{
-    EventsParams, GraphParams, HEADER_AGENT, HEADER_AGENT_KIND, HEADER_AGENT_MODEL,
-    HEADER_AGENT_RUN, HEADER_API_VERSION, HEADER_CLI_VERSION, HEADER_IDEMPOTENCY_KEY,
-    HEADER_MIN_CLI_VERSION, HEADER_SCHEMA_VERSION, ImportParams, ListParams, Method, OPERATIONS,
-    Operation, PROBLEM_JSON, Problem, ReadyParams, SearchParams, ShowParams,
+    HEADER_AGENT, HEADER_AGENT_KIND, HEADER_AGENT_MODEL, HEADER_AGENT_RUN, HEADER_API_VERSION,
+    HEADER_CLI_VERSION, HEADER_IDEMPOTENCY_KEY, HEADER_MIN_CLI_VERSION, HEADER_SCHEMA_VERSION,
+    Method, OPERATIONS, Operation, PROBLEM_JSON, Problem,
 };
 use muster_core::{AgentKind, ExitCode};
-use utoipa::IntoParams;
 use utoipa::openapi::header::HeaderBuilder;
 use utoipa::openapi::path::{
     HttpMethod, Operation as PathOperation, OperationBuilder, Parameter, ParameterBuilder,
@@ -65,38 +64,6 @@ const CREATES: [&str; 4] = ["createTask", "linkTask", "addNote", "addProject"];
 /// The operations that resume a stream with [`LAST_EVENT_ID`].
 const RESUMES: [&str; 1] = ["streamEvents"];
 
-/// What one operation's query holds.
-type Query = fn(&Components) -> anyhow::Result<Vec<Parameter>>;
-
-/// The operations that take query parameters.
-const QUERIES: [(&str, Query); 8] = [
-    ("readyTasks", |_| Ok(query::<ReadyParams>())),
-    ("listTasks", |_| Ok(query::<ListParams>())),
-    ("searchTasks", |_| Ok(query::<SearchParams>())),
-    ("showTask", |_| Ok(query::<ShowParams>())),
-    ("graphTask", |_| Ok(query::<GraphParams>())),
-    ("listEvents", |_| Ok(query::<EventsParams>())),
-    ("importTasks", |_| Ok(query::<ImportParams>())),
-    // The one parameter declared here by hand, and only for now: `muster-api` declares no
-    // parameter type for it (`musterd` reads `project` itself), so it takes the project
-    // key's schema. When `muster-api` gains one, this entry becomes a `query` like the
-    // others.
-    ("unsubscribe", |components| {
-        Ok(vec![parameter(
-            "project",
-            ParameterIn::Query,
-            Required::False,
-            property(components, "ProjectView", "key")?,
-            "The project whose subscription ends; without it, the subscription to every project.",
-        )])
-    }),
-];
-
-/// A `muster-api` parameter type as query parameters.
-fn query<P: IntoParams>() -> Vec<Parameter> {
-    P::into_params(|| Some(ParameterIn::Query))
-}
-
 /// The whole document, for every operation of [`OPERATIONS`].
 ///
 /// # Errors
@@ -112,10 +79,7 @@ pub(super) fn build() -> anyhow::Result<OpenApi> {
 /// doesn't declare, has a path placeholder with no schema, repeats another's method and
 /// path, or an id listed here isn't in the table.
 pub(super) fn build_from(operations: &[Operation]) -> anyhow::Result<OpenApi> {
-    let listed = CREATES
-        .iter()
-        .chain(RESUMES.iter())
-        .chain(QUERIES.iter().map(|(id, _)| id));
+    let listed = CREATES.iter().chain(RESUMES.iter());
     for id in listed {
         ensure!(
             operations.iter().any(|op| op.id == *id),
@@ -183,10 +147,8 @@ fn operation(op: &Operation, components: &Components) -> anyhow::Result<PathOper
     for name in placeholders(op.path) {
         built = built.parameter(path_parameter(components, name)?);
     }
-    if let Some((_, parameters)) = QUERIES.iter().find(|(id, _)| *id == op.id) {
-        for p in parameters(components)? {
-            built = built.parameter(p);
-        }
+    for p in op.query_parameters() {
+        built = built.parameter(p);
     }
     let agent_headers = [
         HEADER_AGENT,

@@ -495,7 +495,7 @@ paths:
           pattern: ^[a-z][a-z0-9-]{0,31}:[A-Za-z0-9][A-Za-z0-9._-]{0,47}$
       - name: project
         in: query
-        description: The project whose subscription ends; without it, the subscription to every project.
+        description: The project whose subscription ends; the one for every project when absent.
         required: false
         schema:
           type: string

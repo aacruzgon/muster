@@ -368,6 +368,26 @@ fn each_operation_takes_its_query_parameters() {
     }
 }
 
+/// The document declares the query parameters `muster-api` gives each operation, as it
+/// gives them: the CLI's contract tests check requests against those, so the two can't
+/// say different things.
+#[test]
+fn the_query_parameters_are_muster_apis() {
+    let document = document();
+    let operations = by_id(&document);
+    for op in OPERATIONS {
+        let declared = serde_json::to_value(op.query_parameters()).unwrap();
+        let in_document: Vec<&Value> = operations[op.id].operation["parameters"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|p| p["in"] == "query")
+            .collect();
+        let declared: Vec<&Value> = declared.as_array().unwrap().iter().collect();
+        assert_eq!(in_document, declared, "{}", op.id);
+    }
+}
+
 #[test]
 fn a_body_with_no_required_field_may_be_left_out() {
     let document = document();
@@ -489,8 +509,9 @@ fn a_table_the_document_cant_follow_is_refused() {
     let twice = changed("listTasks", |op| op.path = "/ready");
     assert!(refusal(&twice).contains("same method and path"));
 
-    // An operation xtask knows by name, renamed in the table, in each of its lists.
-    for id in ["createTask", "streamEvents", "unsubscribe"] {
+    // An operation xtask knows by name, renamed in the table, in each of its lists. (The
+    // query parameters are `muster-api`'s, which checks its own names against the table.)
+    for id in ["createTask", "streamEvents"] {
         let renamed = changed(id, |op| op.id = "renamed");
         assert!(refusal(&renamed).contains(id), "{id}");
     }
