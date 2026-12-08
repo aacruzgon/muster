@@ -281,6 +281,36 @@ async fn past_the_guards_last_page_the_lag_is_a_lower_bound() {
     assert_eq!(fx.state.vitals().clock(), ClockState::BehindFeed);
 }
 
+#[tokio::test]
+async fn a_commit_made_while_the_guard_reads_is_judged_by_the_clock_after_the_read() {
+    // The clock reads the millisecond of a commit when the guard starts, and has moved on a
+    // millisecond by the time its read is done, as a commit landing during the read would
+    // leave it. Judged by the clock before the read, that commit would count as the clock
+    // being behind; judged by the clock after it, the clock is in step.
+    let mut fx = Fixture::new("PT30S").await;
+    let _ = fx.task().await;
+    let commit = fx.clock.now() - ms(1);
+    let calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let seen = Arc::clone(&calls);
+    let state = fx.state.clone().with_clock(Arc::new(move || {
+        if seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            commit
+        } else {
+            commit + ms(1)
+        }
+    }));
+    state.vitals().set_clock(ClockState::BehindFeed);
+    let reading = check_clock(&state).await.unwrap();
+    assert_eq!(reading.check, ClockCheck::Ahead, "{reading:?}");
+    // The read did find the commit: the clock's first reading was its millisecond.
+    assert_eq!(
+        reading.newest.map(muster_core::Versionstamp::unix_millis),
+        u64::try_from(commit.as_millisecond()).ok()
+    );
+    assert_eq!(state.vitals().clock(), ClockState::InStep);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
 // ---- The reaper ---------------------------------------------------------------------
 
 #[tokio::test]
