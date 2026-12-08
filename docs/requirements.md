@@ -31,7 +31,7 @@ The hard requirement is atomic claims across every machine that reaches the serv
 | Id | Requirement | Target |
 | --- | --- | --- |
 | N1 | Correct claims across machines | Zero double claims under the concurrency tests in [Testing](testing.md) |
-| N2 | Read latency, `ready` and `show` | Under 50 ms at p95 from either machine at home; under 250 ms over Tailscale away from home. Measured live at the server, over the last hour, by `muster doctor`, a lower bound since it leaves out the network ([Operations](operations.md#latency-against-n2-and-n3)) |
+| N2 | Read latency, `ready` and `show` | Under 50 ms at p95 from either machine at home and under 250 ms over Tailscale away from home. The live `muster doctor` check compares the last hour's server-side timings with the 50 ms at-home threshold. [Operations](operations.md#latency-against-n2-and-n3) |
 | N3 | Write latency, claim and close | Under 100 ms at p95 at home; measured live at the server as N2 is |
 | N4 | Scale | 50 projects, 10,000 tasks per project, 20 agents at once, 5 writes per second at peak. The tasks counted are every one ever created: tasks are never deleted ([`no_task_delete`](data-model.md#database-guards)), and search covers closed ones |
 | N5 | Durability | A committed write survives a power loss on the server's host |
