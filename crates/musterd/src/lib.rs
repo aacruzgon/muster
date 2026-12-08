@@ -567,6 +567,7 @@ where
     ));
     let bind = config.bind;
     let state = AppState::new(store, config);
+    read_versions_at_start(&state).await;
     let admin = admin::serve_socket(state.clone(), Arc::clone(auth.tokens()));
     let reaper = reaper::run(state.clone());
     let cleanup = cleanup::run(state.clone());
@@ -586,6 +587,27 @@ where
     }
     tracing::info!("stopped");
     Ok(())
+}
+
+/// Reads the database's status once before anything is served, so the schema version is in
+/// the log at the start and `Muster-Schema-Version` is on every response from the first
+/// (docs/cli-and-api.md, "Versions"), not only once `/readyz` or `/v1/status` has read it.
+/// A failed read is logged, and the server starts anyway: `/readyz` reads it again.
+async fn read_versions_at_start<S: Store>(state: &AppState<S>) {
+    match state.store().status().await {
+        Ok(db) => {
+            state.vitals().set_schema_version(db.schema_version);
+            tracing::info!(
+                schema_version = db.schema_version.0,
+                surrealdb_version = db.surrealdb_version,
+                "the database's versions"
+            );
+        }
+        Err(error) => tracing::warn!(
+            error = %error,
+            "can't read the database's schema version at the start; /readyz reads it again"
+        ),
+    }
 }
 
 /// Why the server stops when a background task ended while the API still ran: its error,

@@ -129,16 +129,38 @@ fn block_port() -> u16 {
     panic!("no free port in 23000 to 24499");
 }
 
-/// `GET /readyz` on `addr` over a fresh connection: its status code, if it answered.
-fn readyz(addr: SocketAddr) -> Option<u16> {
+/// `GET path` on `addr` over a fresh connection: the whole reply, if it answered.
+fn get(addr: SocketAddr, path: &str) -> Option<String> {
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(500)).ok()?;
     stream.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
     stream
-        .write_all(b"GET /readyz HTTP/1.1\r\nHost: musterd\r\nConnection: close\r\n\r\n")
+        .write_all(
+            format!("GET {path} HTTP/1.1\r\nHost: musterd\r\nConnection: close\r\n\r\n").as_bytes(),
+        )
         .ok()?;
     let mut reply = String::new();
     let _ = stream.read_to_string(&mut reply);
-    reply.split_whitespace().nth(1)?.parse().ok()
+    (!reply.is_empty()).then_some(reply)
+}
+
+/// `GET /readyz` on `addr` over a fresh connection: its status code, if it answered.
+fn readyz(addr: SocketAddr) -> Option<u16> {
+    get(addr, "/readyz")?
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()
+}
+
+/// The value of `name` in a raw HTTP reply's head, if it has one.
+fn header_of(reply: &str, name: &str) -> Option<String> {
+    let head = reply.split("\r\n\r\n").next()?;
+    head.lines().skip(1).find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        key.trim()
+            .eq_ignore_ascii_case(name)
+            .then(|| value.trim().to_owned())
+    })
 }
 
 // ---- A matching schema ---------------------------------------------------------------
@@ -162,6 +184,18 @@ fn a_matching_schema_opens_and_musterd_serves_readyz() {
                 tokens(),
             ));
             let deadline = Instant::now() + Duration::from_secs(10);
+            // The first answer, before anything has asked for the database's status, already
+            // carries the schema version (#28).
+            let mut first = None;
+            while Instant::now() < deadline && !serving.is_finished() {
+                first = tokio::task::spawn_blocking(move || get(bind, "/healthz"))
+                    .await
+                    .unwrap();
+                if first.is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
             let mut last = None;
             while Instant::now() < deadline && !serving.is_finished() {
                 last = tokio::task::spawn_blocking(move || readyz(bind))
@@ -178,6 +212,12 @@ fn a_matching_schema_opens_and_musterd_serves_readyz() {
                 continue;
             }
             serving.abort();
+            let first = first.expect("/healthz answered");
+            assert_eq!(
+                header_of(&first, "muster-schema-version"),
+                Some(muster_store::schema::latest().0.to_string()),
+                "{first}"
+            );
             assert_eq!(last, Some(200), "/readyz on {bind}");
             return;
         }
