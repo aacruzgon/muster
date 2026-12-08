@@ -66,7 +66,7 @@ Every runner also has to [hide the host's tailscaled socket](#hiding-the-hosts-t
 
 ### Hiding the host's tailscaled socket
 
-`/run/tailscale/tailscaled.sock` is world-writable, and `tailscaled` makes connections as root for callers of its LocalAPI. A job that can open the socket therefore gets past its runner's egress rules and network namespace, to the user's tailnet, the home network and the PC's own services. Every runner hides the folder, in its unit or, for a unit that `svc.sh` made, in a drop-in:
+`/run/tailscale/tailscaled.sock` is world-writable, and `tailscaled` makes connections as root for any caller of its LocalAPI, with no further permission check. Since 1.100 (the PC runs 1.106.3) it connects only to the addresses it routes: the user's tailnet, and a subnet route's or an exit node's addresses if the host uses one (the PC uses neither); before that, to any address. A job that can open the socket therefore gets past its runner's egress rules and network namespace, to the tailnet, as the host. Every runner hides the folder, in its unit or, for a unit that `svc.sh` made, in a drop-in:
 
 ```ini
 [Unit]

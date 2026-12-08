@@ -508,10 +508,12 @@ SANDBOX=(
   # password. musterd's own state, configuration and admin socket are in the
   # user's home and /run/user, which ProtectHome= already hides.
   # /run/tailscale holds the host's tailscaled socket, which is
-  # world-writable. tailscaled makes connections as root for callers of its
-  # LocalAPI, so a job that reaches the socket gets past the egress rule, to
-  # the tailnet, the home network and this server's own services. The network
-  # namespace doesn't keep it out: it is a socket in the filesystem. The PC
+  # world-writable. tailscaled makes connections as root for any caller of its
+  # LocalAPI: since 1.100 to the addresses it routes (the tailnet, and a
+  # subnet route's or an exit node's if this server uses one), before that to
+  # any address. So a job that reaches the socket gets past the egress rule to
+  # the tailnet, as this server. The network namespace doesn't keep it out: it
+  # is a socket in the filesystem. The PC
   # also closes the folder to other users, outside this script (README.md,
   # "What a job can't reach").
   "InaccessiblePaths=-/srv -/run/docker.sock -/run/rex -/var/lib/docker -/var/lib/muster -/etc/muster -/run/tailscale"
