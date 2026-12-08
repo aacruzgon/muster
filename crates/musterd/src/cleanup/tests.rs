@@ -111,7 +111,7 @@ async fn a_request_row_is_kept_24_hours_by_musterds_clock() {
     let mut fx = Fixture::new();
     fx.request().await;
     let written = t0();
-    // A millisecond short of 24 hours: kept.
+    // Exactly 24 hours: kept.
     fx.set(written + REQUEST_RETENTION);
     let cleaned = fx.cleaned().await;
     assert_eq!(cleaned.requests, 0);
