@@ -28,9 +28,14 @@ fn the_check_can_fail() {
     let mut short = claim.clone();
     short["token"] = json!("abc");
     assert!(check("claim", &short).unwrap_err().contains("token"));
+    // A field the schema doesn't declare is valid: a newer server may add one, and the
+    // document an older client has must still accept its answers (docs/versioning.md).
     let mut extra = claim.clone();
     extra["surprise"] = json!(1);
-    assert!(check("claim", &extra).is_err());
+    check("claim", &extra).unwrap();
+    let mut wrong = claim.clone();
+    wrong["epoch"] = json!("two");
+    assert!(check("claim", &wrong).unwrap_err().contains("epoch"));
     let mut missing = claim;
     missing.as_object_mut().unwrap().remove("lease_until");
     assert!(check("claim", &missing).is_err());
@@ -87,9 +92,10 @@ fn open_at(at: &str) -> bool {
 }
 
 /// Every golden, broken one place at a time, fails its schema: a value of the wrong type
-/// anywhere, a field that isn't declared in any object, and a required field missing.
+/// anywhere, and a required field missing. A field added to any object is valid, as a
+/// newer server's would be, but in an actor, whose one field says which it is.
 #[test]
-fn every_golden_broken_in_any_one_place_is_invalid() {
+fn every_golden_broken_in_any_one_place_is_invalid_and_grown_in_one_is_valid() {
     for (name, schema, _) in GOLDENS {
         let golden = golden::read(name);
         let mut all = Vec::new();
@@ -123,10 +129,15 @@ fn every_golden_broken_in_any_one_place_is_invalid() {
                     .as_object_mut()
                     .unwrap()
                     .insert("undeclared".into(), json!(1));
-                assert!(
-                    check(schema, &broken).is_err(),
-                    "{name}: an extra field at {at}"
-                );
+                if at.ends_with("/actor") {
+                    assert!(
+                        check(schema, &broken).is_err(),
+                        "{name}: a second field in the actor at {at}"
+                    );
+                } else {
+                    check(schema, &broken)
+                        .unwrap_or_else(|e| panic!("{name}: a new field at {at}: {e}"));
+                }
             }
         }
         // A required field of the output's own schema, removed.

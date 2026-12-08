@@ -17,9 +17,9 @@ pub struct Problem {
     task: Option<TaskId>,
 }
 
-/// The documented JSON of a problem, and its schema.
+/// The documented JSON of a problem, and its schema. Open, as RFC 9457 allows extension
+/// members: a field this version doesn't know is ignored.
 #[derive(Serialize, Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
 #[schema(as = Problem)]
 pub(crate) struct ProblemWire {
     /// A URI naming the problem type, such as `https://muster.local/errors/already-claimed`.

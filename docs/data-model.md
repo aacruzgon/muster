@@ -1,12 +1,12 @@
 # Data model
 
-Six main tables, three support tables and four edge types, all `SCHEMAFULL` in one namespace (`muster`) and one `STRICT` database (`main`). The claim is a field on the task record, not a separate table: two agents racing for one task then race to write the same record, and SurrealDB lets only one of those commits through ([Concurrency](concurrency.md)).
+Seven main tables, three support tables and four edge types, all `SCHEMAFULL` in one namespace (`muster`) and one `STRICT` database (`main`). The claim is a field on the task record, not a separate table: two agents racing for one task then race to write the same record, and SurrealDB lets only one of those commits through ([Concurrency](concurrency.md)).
 
 | Table | Kind | Holds | Record id |
 | --- | --- | --- | --- |
 | `project` | normal | Name, key (which is also the task-id prefix), the repos that map to it (by `origin` remote, or by path on one machine), the next task number | `project:uwb` |
 | `task` | normal | Everything in F2, plus status, claim, last claim (and how it ended), claim epoch, deferral, outcome, report, revision | `task:['uwb', 17]`, shown as `uwb-17` |
-| `agent` | normal | Machine, name, kind (claude, codex, human), model, `rex-agent` run, last seen | `agent:['mac', 'w-build-3']` |
+| `agent` | normal | Machine, name, kind (claude, codex, human, other), model, the launcher that started it and its run there (`rex-agent` and its run, `muster run` and its own), last seen, its push target and its inbox's read position. The sketch's `rex_agent_run` gives way to `launcher` and `run` in a later migration ([below](#the-agents-migration)) | `agent:['mac', 'w-build-3']` |
 | `note` | normal | A progress update, finding, question or report on one task (`--kind progress\|finding\|question\|report`): its task, author, kind, body and time | random id |
 | `event` | normal, append-only | One row per change: the task it concerns and the event's place in that task's history (`task_rev`, `task_seq`), actor, machine, verb, before and after (never a claim token), and `musterd`'s time | random id, which notices carry; commit order comes from the change feed |
 | `blocks` | edge, task → task | "in" must close before "out" is ready | random id, unique pair |
@@ -18,10 +18,17 @@ Six main tables, three support tables and four edge types, all `SCHEMAFULL` in o
 
 The edge tables are named for the link kinds, and the CLI and API spell the kinds the same way: `blocks`, `parent_of`, `relates_to`, `duplicates`.
 
-A sixth main table, `subscription`, records who is told about which changes: an address such as `mac:alancruz-ad`, a project, the notices it wants (`ready`, `blocked`, `closed`, `expired`), and an expiry ([rex-agent integration](rex-agent-integration.md)). Its record id is `[address, project]`, with `NONE` for every project, so an address has one subscription per project: a `UNIQUE` index over an optional field doesn't stop two rows whose project is `NONE` ([checked on 4.0.1](spikes/gate-0-schema.md)). Three support tables hold no task data:
+Two more main tables carry notices ([Notices](notices.md)):
+
+- `subscription` records which agent is told about which changes: the agent that made it (the caller of `muster watch`, such as `mac:alancruz-ad`), a project, the notices it wants (`ready`, `blocked`, `closed`, `expired`, `claimed`, `health`), and an expiry. Its record id is `[agent, project]`, with `NONE` for every project, so an agent has one subscription per project: a `UNIQUE` index over an optional field doesn't stop two rows whose project is `NONE` ([checked on 4.0.1](spikes/gate-0-schema.md)). The holder of a claim needs no subscription: its notices follow the claim.
+- `notice` is the inboxes: one row per notice to one agent, holding the recipient, the kind, the task (none for `health`), the event it came from (none for `lease_expiring`, for a `ready` found when a deferral ended, and for `health`) and when it was created; a `health` notice also holds its check, its level, the level it left and the check's detail. Its record id is `[agent, number]`, so one agent's inbox is one key range, read in number order; the numbers come from `counter:notices`. The notifier's write alone adds rows, the reaper's `lease_expiring` scan and the health timer's notices going through it, and the reaper's cleanup deletes rows older than 30 days.
+
+The notice kinds are one set, which grows in `/v1` ([Versioning](versioning.md#cli-and-server-compatibility)): to the holder `lease_expiring`, `taken_back`, `expired` and `note_added`; to subscribers `ready`, `blocked`, `closed`, `expired` and `claimed`, and `health`, with no task, to subscribers that name it ([Notices](notices.md#notice-kinds)). An agent's push target is `rex` or `webhook:<name>`, or none.
+
+Three support tables hold no task data:
 
 - `request`: idempotency records, one per agent and key (`request:[agent, key]`), holding a hash of the request's method, path, query, agent and body and the response first sent (status, content type, body), kept 24 hours ([Concurrency](concurrency.md)). A claim's stored response holds its token, in plaintext, as `task.claim.token` does, so a claimer whose answer was lost asks again with the same key and gets the token back ([Testing](testing.md#the-concurrency-tests-in-detail));
-- `counter`: the global link counter, `counter:graph`, and the repository-mapping counter, `counter:repos`, which every `map_repo` that adds a mapping bumps ([Concurrency](concurrency.md#write-skew-and-how-each-rule-avoids-it));
+- `counter`: the global link counter, `counter:graph`, the repository-mapping counter, `counter:repos`, which every `map_repo` that adds a mapping bumps ([Concurrency](concurrency.md#write-skew-and-how-each-rule-avoids-it)), and `counter:notices`, the next notice number, which only the notifier bumps, so it never conflicts;
 - `schema_migration`: the migrations applied, with their times.
 
 Machine tokens aren't in the database: their hashes are in a file in `musterd`'s state directory, `~/.local/state/musterd/machine-tokens.toml` ([Security](security.md#who-can-reach-what)).
@@ -34,7 +41,7 @@ A task's record id is the array `[project, number]`. A project's tasks are then 
 
 Ids stay short and readable (`uwb-17`), which matters because agents quote them in messages and commits. Beads needs hash ids only because it merges copies; with one database there is nothing to merge.
 
-**Schema sketch.** The real file is `schema/migrations/0001_init.surql` ([Versioning](versioning.md)), built from this sketch, which declares all thirteen tables. Its first line is setup's, not the migration's: `musterd admin define-users` runs it as root ([Security](security.md#surrealdb-credentials)), since `muster_admin`, which applies migrations, is a database-level user. The database is **`STRICT`**: a resource that hasn't been defined can't be used, so a misspelled table in a write, a `DEFINE INDEX` or a `RELATE` is refused (`The table 'tsak' does not exist`) instead of silently creating a schemaless table, as P0.2 and P0.6 saw ([review Q2](reviews/surrealdb-docs.md#q2-a-strict-database)). A `STRICT` database is exported with a `DEFINE DATABASE OVERWRITE ... STRICT` line, which a restore imports as root ([Backup](backup-and-recovery.md#restore)). Every `DEFINE` is `IF NOT EXISTS`, so the file can run twice. It was loaded into SurrealDB 4.0.1 at Gate 0, twice, with no error, and every table came out `SCHEMAFULL` ([the check](spikes/gate-0-schema.md)); [spike P0.6](spikes/p0-6.md) had loaded the earlier sketch and found its gaps (no `event` fields, `note`, `relates_to` and `duplicates` created schemaless, six tables undeclared, no second run). A `SCHEMAFULL` table refuses keys that aren't declared, inside objects too, so every object field has typed sub-fields. The exception is `event.before` and `event.after`, task snapshots whose keys vary, which are `FLEXIBLE`.
+**Schema sketch.** The real file is `schema/migrations/0001_init.surql` ([Versioning](versioning.md)), built from this sketch, which declares the thirteen tables of the first schema; the fourteenth, `notice`, comes with the [notices migration](#the-notices-migration). Its first line is setup's, not the migration's: `musterd admin define-users` runs it as root ([Security](security.md#surrealdb-credentials)), since `muster_admin`, which applies migrations, is a database-level user. The database is **`STRICT`**: a resource that hasn't been defined can't be used, so a misspelled table in a write, a `DEFINE INDEX` or a `RELATE` is refused (`The table 'tsak' does not exist`) instead of silently creating a schemaless table, as P0.2 and P0.6 saw ([review Q2](reviews/surrealdb-docs.md#q2-a-strict-database)). A `STRICT` database is exported with a `DEFINE DATABASE OVERWRITE ... STRICT` line, which a restore imports as root ([Backup](backup-and-recovery.md#restore)). Every `DEFINE` is `IF NOT EXISTS`, so the file can run twice. It was loaded into SurrealDB 4.0.1 at Gate 0, twice, with no error, and every table came out `SCHEMAFULL` ([the check](spikes/gate-0-schema.md)); [spike P0.6](spikes/p0-6.md) had loaded the earlier sketch and found its gaps (no `event` fields, `note`, `relates_to` and `duplicates` created schemaless, six tables undeclared, no second run). A `SCHEMAFULL` table refuses keys that aren't declared, inside objects too, so every object field has typed sub-fields. The exception is `event.before` and `event.after`, task snapshots whose keys vary, which are `FLEXIBLE`.
 
 ```sql
 DEFINE NAMESPACE IF NOT EXISTS muster; USE NS muster; DEFINE DATABASE IF NOT EXISTS main STRICT; USE DB main;  -- setup's, as root; not in 0001_init.surql
@@ -176,6 +183,8 @@ DEFINE INDEX IF NOT EXISTS note_text  ON note FIELDS body  FULLTEXT ANALYZER wor
 - Epics are never ready: `ready` and a claim with no id skip kind `epic`, and epics are closed by hand ([Lifecycle](lifecycle.md)).
 - A blocker counts as cleared only when its status is `closed`, whatever the outcome. A blocker closed as `wontfix` or `superseded` unblocks its dependants too; whoever closes it must re-link or block a dependant that can't go ahead without it.
 - Agents are created on their first request, as `[machine, name]` with the kind and model the request names. `last_seen` is updated at most once a minute. An agent with no request for 30 days is marked retired, and its row stays so the history still resolves.
+- **Notices are written once, in number order.** The notifier writes a batch's notices in one transaction that takes their numbers from `counter:notices` and bumps it, and writes a notice only if no row has its recipient, kind, task and source already (`notice_once`), so a change the overlap re-reads, or a batch a restart repeats, adds nothing. A recipient that is both the holder and a subscriber gets one row. Nothing else writes `notice` but the reaper's cleanup, which deletes rows older than 30 days, as it deletes `request` rows after 24 hours. When the notifier starts with no cursor (the first start, and after a restore) it raises `counter:notices` to `musterd`'s clock in Unix milliseconds, so a number issued before the loss is never issued again ([Notices](notices.md#delivery-guarantees)).
+- **The read position only moves forward.** `inbox_read` changes only through the inbox's advance (`POST /v1/inbox/read`), which sets it to the number given if that is higher, and refuses a number no notice has had yet, at or beyond `counter:notices` (exit 1). An agent's push target changes only through `muster push`, as that agent.
 - Events are written only, never updated, and the schema refuses an update ([Database guards](#database-guards)). Events older than 365 days are moved to a dated, encrypted archive export and deleted by a monthly job ([Backup](backup-and-recovery.md#event-retention)); nothing else deletes them, and the schema refuses the delete of a younger one. Renewals that extend a live lease don't write events: they would be most of the table and say nothing a claim and its expiry don't. A renewal that revives an expired claim writes a `revived` event, since the status changes. `before` and `after` never carry a claim token.
 - **An empty field in `before` or `after` is `NULL`, never `NONE`.** A changed field that became empty is stored as `NULL`: `NONE` inside an object drops the key, so `{"defer_until": null}` would read back as `{}` (confirmed on 4.0.1, nested objects too). JSON `null` is stored as `NULL`, through the SDK's `SurrealValue` for `serde_json::Value`, so the store builds `before` and `after` as one `serde_json::Value`, serialised from the core types, and binds it whole. An `Option` bound as a field (`{ defer_until: $x }`), or a derived `SurrealValue` struct with `Option` fields, stores `NONE` and drops the key.
 - Event order is commit order, taken from SurrealDB's change feed (`CHANGEFEED 30d` on `task` and `event`; the database keeps one feed, and its longest table duration applies to all, so a later table with a longer one would lengthen both: [review N17](reviews/surrealdb-docs.md#notes)), not from event ids, which don't follow commit order. A commit's versionstamp gives its place in that order (P0.4), though a commit can become visible after a later one, which the notifier allows for ([ADR 0004](decisions/0004-notifications-from-the-change-feed.md)). Within one task, events carry their own order, since they have no versionstamp and two events of one commit share `at`: every commit that records an event about a task writes the task and bumps its `rev` (`add_note` included), and each event stores the task's new revision as `task_rev`, with `task_seq` numbering that commit's events about the task from 0 (a reopen and the note its reason becomes are 0 and 1). Two commits that write one task conflict, so revisions never tie, and a task's history is read through the `event_task` index, `ORDER BY task_rev, task_seq` (`muster_core::HistoryPosition`). The index is `UNIQUE`, so two events can't claim one place.
@@ -183,6 +192,59 @@ DEFINE INDEX IF NOT EXISTS note_text  ON note FIELDS body  FULLTEXT ANALYZER wor
 - **Whose clock.** Every timestamp that matters is `musterd`'s ([rust-style rule 8](development/rust-style.md#types)), with two exceptions, both the database's (`VALUE time::now()` above): a task's `created_at` and `updated_at`, set by SurrealDB on each write of the record, and a project's `created_at`, set when it is created. A restore keeps them as exported ([Backup](backup-and-recovery.md#restore)). `MemStore`'s clock stands in for SurrealDB's. Both clocks are the one PC's, so they agree.
 - **A record that breaks a rule is a bug, reported loudly.** The store decodes a task row into `muster_core::TaskRecord`, the flat record above, and converts it to a `Task`. A row that doesn't decode (a title of only spaces, an agent id that doesn't parse: the schema takes both) is `StoreError::Unavailable`; one that decodes and breaks an invariant (`in_progress` with no claim) is `StoreError::Invariant`, exit 9. Reads and writes answer alike. `ready` alone skips and logs such a record, so one can't hide the rest of the work (the `Store` trait's "Records that break a rule").
 - The schema's `ENFORCED` edges refuse an edge to a missing task, but not an edge from a task to itself, and the schema accepts a task whose status and claim disagree (P0.6, and Gate 0's load). Those rules, above, are the core's alone.
+
+## The notices migration
+
+The sketch above is `0001_init.surql`, which a store test compares with it statement for statement, so the notices of [ADR 0006](decisions/0006-notices-inbox-and-push-adapters.md) come as the next migration, `0002_notices.surql`, which R4 writes by [Versioning's rules](versioning.md#schema-migrations) ([Roadmap](roadmap.md#phase-3-rex-agent-integration)). What it leaves, written as definitions, not as the migration's own statements:
+
+```sql
+-- agent: its push target and its inbox's read position
+DEFINE FIELD IF NOT EXISTS push       ON agent TYPE option<string>  -- 'rex' or 'webhook:<name>'; none: inbox only
+  ASSERT $value = NONE OR $value = 'rex' OR string::starts_with($value, 'webhook:');
+DEFINE FIELD IF NOT EXISTS inbox_read ON agent TYPE int DEFAULT 0;  -- the number of the last notice it read; only moves forward
+
+-- subscription:['mac:alancruz-ad', project:uwb], or [agent, NONE] for every project; address gives way to agent
+DEFINE FIELD IF NOT EXISTS agent      ON subscription TYPE string;  -- 'mac:alancruz-ad', the agent that subscribed
+DEFINE FIELD IF NOT EXISTS notices    ON subscription TYPE set<'ready' | 'blocked' | 'closed' | 'expired' | 'claimed' | 'health'>;
+
+-- notice:['mac:w-build-3', 1843]: one agent's inbox is one key range, in number order; kept 30 days
+DEFINE TABLE IF NOT EXISTS notice SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS agent      ON notice TYPE string;   -- the recipient, 'mac:w-build-3'
+DEFINE FIELD IF NOT EXISTS kind       ON notice TYPE 'lease_expiring' | 'taken_back' | 'expired' | 'note_added' | 'ready' | 'blocked' | 'closed' | 'claimed' | 'health';
+DEFINE FIELD IF NOT EXISTS task       ON notice TYPE option<record<task>>;  -- none only for health
+DEFINE FIELD IF NOT EXISTS event      ON notice TYPE option<record<event>>;  -- the event it came from; none for lease_expiring, a deferral's ready and health
+DEFINE FIELD IF NOT EXISTS source     ON notice TYPE string;   -- the event's id; for lease_expiring the lease_until it warns of; for a deferral's ready the deferral's end; for health the check and the pass's instant
+DEFINE FIELD IF NOT EXISTS health        ON notice TYPE option<object>;  -- health only
+DEFINE FIELD IF NOT EXISTS health.check  ON notice TYPE string;   -- a DoctorCheck, 'notifier_lag'
+DEFINE FIELD IF NOT EXISTS health.level  ON notice TYPE 'ok' | 'warn' | 'fail';
+DEFINE FIELD IF NOT EXISTS health.was    ON notice TYPE 'ok' | 'warn' | 'fail';
+DEFINE FIELD IF NOT EXISTS health.detail ON notice TYPE string;
+DEFINE FIELD IF NOT EXISTS created_at ON notice TYPE datetime; -- musterd's clock
+DEFINE INDEX IF NOT EXISTS notice_once ON notice FIELDS agent, kind, task, source UNIQUE;  -- a repeated read writes no second notice
+DEFINE INDEX IF NOT EXISTS notice_age  ON notice FIELDS created_at;
+
+-- counter:notices, the next notice number; bumped only by the notifier
+```
+
+- `inbox_read` is a new required field on a table with rows, so the migration says what existing agents hold (0, with `MIGRATE EXISTING ROWS`), as Versioning requires.
+- A subscription's `address` is removed and `agent` takes its place, holding the same agent id; `notices` widens to take `claimed`. The record id keeps its shape, `[agent id, project]`, so an existing subscription keeps its id and its `agent` is its old `address`. The migration copies each row's `address` into `agent` and then unsets `address` on every row, not only its definition: whether 4.0.1's `REMOVE FIELD` clears the stored values is unchecked, and a row that still held an undeclared field would make a later export fail to import, which refuses undeclared fields ([Backup](backup-and-recovery.md#restore)). R4 checks this on 4.0.1, with rows in the table: `musterd` has served `subscribe` since D2, so the PC's database may hold some.
+- **A `health` notice has no task**, so `task` is optional, and `notice_once` doesn't hold for it: a `UNIQUE` index doesn't stop two rows whose field is `NONE` ([checked on 4.0.1](spikes/gate-0-schema.md)). Its one writer, the health timer, sends each change once and never re-reads one, so it needs none ([Notices](notices.md#health-notices)). `health` is set exactly when the kind is `health`, which the notifier's write keeps.
+- The new kinds are values the growing sets already allow for ([Versioning](versioning.md#cli-and-server-compatibility)); `notice` has no change feed of its own, since the notifier writes it and nothing reads its changes.
+
+## The agents migration
+
+An agent's record names Rex in the sketch: `rex_agent_run`, and a kind that is `claude`, `codex` or `human`. Before `/v1` ships at Gate 3, K12 makes both neutral ([Roadmap](roadmap.md#phase-3-rex-agent-integration), [ADR 0007](decisions/0007-muster-outside-this-setup.md)): an agent records the **launcher** that started it and its **run** there, whichever launcher that is, and its kind may be `other`, for an agent that is none of the three. It comes as the migration after the notices', `0003_agents.surql`, by [Versioning's rules](versioning.md#schema-migrations), since the sketch stays `0001_init.surql`. What it leaves, written as definitions:
+
+```sql
+-- agent: what runs behind the id, and what started it
+DEFINE FIELD OVERWRITE kind     ON agent TYPE 'claude' | 'codex' | 'human' | 'other';
+DEFINE FIELD IF NOT EXISTS launcher ON agent TYPE option<string>;  -- 'rex-agent', 'muster-run', or another launcher's own name
+DEFINE FIELD IF NOT EXISTS run      ON agent TYPE option<string>;  -- the launcher's id for the run, such as a rex-agent run's name
+```
+
+- The migration sets `launcher = 'rex-agent'` and copies `rex_agent_run` into `run` on each row that has one, then unsets `rex_agent_run` on every row and removes its definition, as the notices migration does for a subscription's `address`, and for the same reason: a row that still held an undeclared field would make a later export fail to import.
+- `kind` only widens, so every stored value still fits. Whether 4.0's compatibility level still asks for a named migration for a widened literal type is unchecked; K12 checks it on 4.0.1, with rows in the table.
+- An agent's kind is sent in a request header and shown in no response, so it isn't one of `/v1`'s growing sets ([Versioning](versioning.md#cli-and-server-compatibility)).
 
 ## Database guards
 
@@ -222,4 +284,4 @@ The cost grows with the most common word's hits, so S6's tests measure it, withi
 
 ## In the code
 
-The Rust types are declared in `crates/muster-core`: `Task` (built with `Task::new` from `TaskParts`), `TaskState`, `Claim`, `LastClaim`, `ClaimEnd`, `Blocked`, `Closure`, `Status`, `Outcome`, `TaskKind`, `Priority`, `Link`, `LinkKind`, `Agent`, `Note`, `NoteKind`, `HistoryEntry` (with `EventTask` and `HistoryPosition`), `Project`, `RepoMatch`, `Subscription`, `NoticeKind`, and the identifiers (`TaskId`, `ProjectKey`, `AgentId`, `ClaimToken`, `ClaimEpoch`, `EventId`). `Task::new` checks the epoch rules; the stored JSON is the flat record above (`TaskRecord`), checked on the way in by `Task::try_from`, which fails with `InvariantViolation`. The API's token-free view of a task is `TaskView` in `crates/muster-api`.
+The Rust types are declared in `crates/muster-core`: `Task` (built with `Task::new` from `TaskParts`), `TaskState`, `Claim`, `LastClaim`, `ClaimEnd`, `Blocked`, `Closure`, `Status`, `Outcome`, `TaskKind`, `Priority`, `Link`, `LinkKind`, `Agent`, `Note`, `NoteKind`, `HistoryEntry` (with `EventTask` and `HistoryPosition`), `Project`, `RepoMatch`, `Subscription`, `NoticeKind`, `Notice` and `PushTarget` (the last two declared by K11, [Roadmap](roadmap.md#phase-3-rex-agent-integration)), and the identifiers (`TaskId`, `ProjectKey`, `AgentId`, `ClaimToken`, `ClaimEpoch`, `EventId`). `Task::new` checks the epoch rules; the stored JSON is the flat record above (`TaskRecord`), checked on the way in by `Task::try_from`, which fails with `InvariantViolation`. The API's token-free view of a task is `TaskView` in `crates/muster-api`.

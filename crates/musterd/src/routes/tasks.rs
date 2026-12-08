@@ -123,7 +123,7 @@ pub(super) async fn search<S: Store + 'static>(
         let task = state.store().task(&hit.task).await?;
         hits.push(SearchHitView {
             task: TaskView::from(&task),
-            matched: hit.matched,
+            matched: hit.matched.into_iter().map(Into::into).collect(),
         });
     }
     json(&SearchResults { hits })

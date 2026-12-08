@@ -28,7 +28,7 @@ Snapshot isolation lets two transactions each read a state the other is about to
 
 ## Leases
 
-A claim is a lease of 15 minutes by default (`--lease`, from 1 second to 24 hours). The holder renews it with `muster renew`, which `rex-agent` runs from the worker's hooks on every turn, plus a timer while a turn runs long. Every claim carries a random `token`. Renewing, releasing, closing and blocking a claimed task must present it (`muster_core::decide_holder_action`), so a worker whose lease expired and was re-claimed can't close the new holder's task. That write fails with "lease lost" (exit 4). A stale token always gets exit 4, never a rule error (exit 1).
+A claim is a lease of 15 minutes by default (`--lease`, from 1 second to 24 hours). The holder renews it with `muster renew`, or its launcher does: `rex-agent` from the worker's hooks on every turn, plus a timer while a turn runs long, and `muster run` on a timer ([CLI and API](cli-and-api.md#muster-run)). Every claim carries a random `token`. Renewing, releasing, closing and blocking a claimed task must present it (`muster_core::decide_holder_action`), so a worker whose lease expired and was re-claimed can't close the new holder's task. That write fails with "lease lost" (exit 4). A stale token always gets exit 4, never a rule error (exit 1).
 
 Without the token, an orchestrator or you can close (with any outcome, `done` included) or block a task another agent holds with `--force`, and `--force` also closes a task nobody holds as `done`, such as one whose worker died after its pull request merged. The claim ends as released, the event records who forced it, and the holder gets exit 4 on its next call. This is also how a task is taken back from a worker that hangs but still renews ([Lifecycle](lifecycle.md)).
 
@@ -38,7 +38,7 @@ After a restore, `musterd admin expire-all` ends every claim, live leases too, s
 
 An expired lease can be renewed by its old holder, with its old token, if the task hasn't been claimed since (`muster_core::check_holder`):
 
-- the token matches `claim`, or `last_claim` with `ended: expired`; a **released** claim is dead, whether its holder, `rex-agent`, a close, a block or `--force` released it. A block or close of a task nobody holds marks an expired `last_claim` released too, so a reaped holder can't revive the task after an `unblock` or `reopen`;
+- the token matches `claim`, or `last_claim` with `ended: expired`; a **released** claim is dead, whether its holder, its launcher (`rex-agent`, `muster run`), a close, a block or `--force` released it. A block or close of a task nobody holds marks an expired `last_claim` released too, so a reaped holder can't revive the task after an `unblock` or `reopen`;
 - the epoch is unchanged;
 - the task can still be claimed: not closed, blocked or deferred, and every blocker closed. A holder whose blocker reopened while its lease was expired is refused, not revived, though a holder whose lease is still live keeps its claim.
 
@@ -88,7 +88,7 @@ These rules come from P0.5 and its audit. They are `muster-store`'s contract wit
 
 A commit's versionstamp is its place in commit order: P0.4 found no real-time order violation in about 64,000 commits, and the counter on a contended record never stepped back. Visibility doesn't follow that order. SurrealDB takes the stamp when a commit starts and shows the changes when it finishes, so a reader can see a higher stamp before a lower one. Nothing in Muster reads by stamp except the notifier (and the stream and event pages it serves), and it re-reads an overlap and drops the stamps it has delivered, so a late commit is still delivered ([ADR 0004](decisions/0004-notifications-from-the-change-feed.md)).
 
-Stamps are the PC's wall clock, so they are only as monotonic as the clock. A step back while SurrealDB runs stalls writes until the clock catches up; a step back followed by a SurrealDB restart would mint stamps below ones already delivered. `musterd` therefore refuses writes (exit 5) while its clock is behind the newest stamp in the feed (`muster_core::check_clock`): it checks at startup, on every new store connection, and on every notifier poll, since the SDK reconnects through a SurrealDB restart without telling it. SurrealDB starts only after time sync. The residual risks are in the ADR's consequences.
+Stamps are the server host's wall clock (in this deployment, the PC's), so they are only as monotonic as the clock. A step back while SurrealDB runs stalls writes until the clock catches up; a step back followed by a SurrealDB restart would mint stamps below ones already delivered. `musterd` therefore refuses writes (exit 5) while its clock is behind the newest stamp in the feed (`muster_core::check_clock`): it checks at startup, on every new store connection, and on every notifier poll, since the SDK reconnects through a SurrealDB restart without telling it. SurrealDB starts only after time sync. The residual risks are in the ADR's consequences.
 
 ## What clients see
 

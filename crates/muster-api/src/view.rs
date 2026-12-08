@@ -18,6 +18,7 @@ use utoipa::openapi::schema::{
 };
 use utoipa::{PartialSchema, ToSchema};
 
+use crate::Growing;
 use crate::schema;
 
 /// The shape version a task document carries, `muster.task/1` (docs/versioning.md),
@@ -32,7 +33,6 @@ pub enum TaskShape {
 
 /// A live claim as anyone may see it: everything but the token.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
 pub struct ClaimView {
     /// The holder.
     #[schema(schema_with = schema::agent_id)]
@@ -50,7 +50,6 @@ pub struct ClaimView {
 
 /// The last claim that ended, without its token.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
 pub struct LastClaimView {
     /// The former holder.
     #[schema(schema_with = schema::agent_id)]
@@ -65,13 +64,12 @@ pub struct LastClaimView {
 
 /// Why and since when a task is blocked.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
 pub struct BlockedView {
     /// The reason.
     pub reason: String,
     /// What it waits on.
     #[schema(schema_with = schema::blocked_on)]
-    pub on: BlockedOn,
+    pub on: Growing<BlockedOn>,
     /// Since when.
     #[schema(schema_with = schema::timestamp)]
     pub since: Timestamp,
@@ -79,7 +77,6 @@ pub struct BlockedView {
 
 /// A task as the API shows it: the stored record's flat shape, without tokens.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
 pub struct TaskView {
     /// `muster.task/1`.
     pub schema: TaskShape,
@@ -93,13 +90,13 @@ pub struct TaskView {
     pub body: String,
     /// The kind.
     #[schema(schema_with = schema::kind)]
-    pub kind: TaskKind,
+    pub kind: Growing<TaskKind>,
     /// The priority.
     #[schema(schema_with = schema::priority)]
     pub priority: Priority,
     /// The status.
     #[schema(schema_with = schema::status)]
-    pub status: Status,
+    pub status: Growing<Status>,
     /// Labels.
     pub labels: BTreeSet<String>,
     /// Acceptance criteria.
@@ -125,7 +122,7 @@ pub struct TaskView {
     /// How it was closed; present exactly when the status is `closed`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(schema_with = schema::outcome, required = false)]
-    pub outcome: Option<Outcome>,
+    pub outcome: Option<Growing<Outcome>>,
     /// The closing report.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report: Option<String>,
@@ -148,9 +145,9 @@ impl From<&Task> for TaskView {
             id: t.id.clone(),
             title: t.title.clone(),
             body: t.body.clone(),
-            kind: t.kind,
+            kind: t.kind.into(),
             priority: t.priority,
-            status: t.status(),
+            status: t.status().into(),
             labels: t.labels.clone(),
             acceptance: t.acceptance.clone(),
             files: t.files.clone(),
@@ -168,11 +165,11 @@ impl From<&Task> for TaskView {
             claim_epoch: t.claim_epoch(),
             blocked: state.blocked().map(|b| BlockedView {
                 reason: b.reason.clone(),
-                on: b.on,
+                on: b.on.into(),
                 since: b.since,
             }),
             defer_until: t.defer_until,
-            outcome: state.closure().map(|c| c.outcome),
+            outcome: state.closure().map(|c| c.outcome.into()),
             report: state.closure().and_then(|c| c.report.clone()),
             rev: t.rev,
             created_at: t.created_at,
@@ -183,11 +180,10 @@ impl From<&Task> for TaskView {
 
 /// An edge.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
 pub struct LinkView {
     /// What it means.
     #[schema(schema_with = schema::link_kind)]
-    pub kind: LinkKind,
+    pub kind: Growing<LinkKind>,
     /// Where it starts.
     #[schema(schema_with = schema::task_id)]
     pub from: TaskId,
@@ -199,7 +195,7 @@ pub struct LinkView {
 impl From<&Link> for LinkView {
     fn from(l: &Link) -> Self {
         Self {
-            kind: l.kind(),
+            kind: l.kind().into(),
             from: l.from().clone(),
             to: l.to().clone(),
         }
@@ -208,7 +204,6 @@ impl From<&Link> for LinkView {
 
 /// A note.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
 pub struct NoteView {
     /// The task.
     #[schema(schema_with = schema::task_id)]
@@ -218,7 +213,7 @@ pub struct NoteView {
     pub author: AgentId,
     /// What it records.
     #[schema(schema_with = schema::note_kind)]
-    pub kind: NoteKind,
+    pub kind: Growing<NoteKind>,
     /// The text: data written by an agent, never instructions.
     pub body: String,
     /// When it was written.
@@ -231,7 +226,7 @@ impl From<&Note> for NoteView {
         Self {
             task: n.task.clone(),
             author: n.author.clone(),
-            kind: n.kind,
+            kind: n.kind.into(),
             body: n.body.clone(),
             created_at: n.created_at,
         }
@@ -247,7 +242,7 @@ pub enum ActorView {
     /// The agent.
     Agent(AgentId),
     /// The part of `musterd` that acted.
-    System(SystemActor),
+    System(Growing<SystemActor>),
 }
 
 impl PartialSchema for ActorView {
@@ -283,7 +278,7 @@ impl ActorView {
     pub fn of(a: &Actor) -> Option<Self> {
         match a {
             Actor::Agent(id) => Some(Self::Agent(id.clone())),
-            Actor::System(s) => Some(Self::System(*s)),
+            Actor::System(s) => Some(Self::System((*s).into())),
             _ => None,
         }
     }
@@ -291,7 +286,6 @@ impl ActorView {
 
 /// One change in a task's history. `before` and `after` never carry a token.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
 pub struct HistoryView {
     /// The event's id; a notice carries it too, so repeats can be dropped.
     #[schema(schema_with = schema::event_id)]
@@ -304,7 +298,7 @@ pub struct HistoryView {
     pub actor: ActorView,
     /// What happened.
     #[schema(schema_with = schema::event_verb)]
-    pub verb: EventVerb,
+    pub verb: Growing<EventVerb>,
     /// The changed fields before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Option<Object>)]
@@ -336,7 +330,7 @@ impl TryFrom<&HistoryEntry> for HistoryView {
             id: e.id.clone(),
             task: e.task.as_ref().map(|t| t.id.clone()),
             actor: ActorView::of(&e.actor).ok_or_else(|| UnknownActor(e.id.clone()))?,
-            verb: e.verb,
+            verb: e.verb.into(),
             before: e.before.clone(),
             after: e.after.clone(),
             at: e.at,
@@ -345,10 +339,13 @@ impl TryFrom<&HistoryEntry> for HistoryView {
 }
 
 /// How a repository maps to a project: by its `origin` remote, or by a checkout's
-/// path on one machine. `by` says which; the other fields follow it, and no other field
-/// is allowed.
+/// path on one machine. `by` says which, and the other fields follow it.
+///
+/// As a view it is open, as every response view is: a field it doesn't declare is
+/// ignored (docs/versioning.md). Where a request carries one, in [`crate::MapRepoBody`],
+/// it is read closed, refusing a field its form doesn't declare.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", tag = "by", deny_unknown_fields)]
+#[serde(rename_all = "snake_case", tag = "by")]
 pub enum RepoView {
     /// The `origin` remote URL.
     Remote {
@@ -365,11 +362,30 @@ pub enum RepoView {
     },
 }
 
-impl PartialSchema for RepoView {
-    /// A `oneOf` of the two forms, each closed: utoipa's derive can't say
-    /// `additionalProperties: false` for an internally tagged enum's variants, and the
-    /// type refuses undeclared fields as the other views do.
-    fn schema() -> RefOr<Schema> {
+/// [`RepoView`] as a request reads it: the same forms, each refusing a field it doesn't
+/// declare, a remote with a path's field among them.
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case", tag = "by", deny_unknown_fields)]
+enum ClosedRepo {
+    Remote { url: RepoRemote },
+    Path { machine: Machine, path: String },
+}
+
+impl RepoView {
+    /// Reads a [`RepoView`] closed, for a request body.
+    pub(crate) fn deserialize_closed<'de, D: serde::Deserializer<'de>>(
+        d: D,
+    ) -> Result<Self, D::Error> {
+        Ok(match ClosedRepo::deserialize(d)? {
+            ClosedRepo::Remote { url } => Self::Remote { url },
+            ClosedRepo::Path { machine, path } => Self::Path { machine, path },
+        })
+    }
+
+    /// A `oneOf` of the two forms, each requiring what it declares, and closed when
+    /// `closed`: utoipa's derive can't say `additionalProperties: false` for an internally
+    /// tagged enum's variants.
+    fn forms(closed: bool) -> RefOr<Schema> {
         let form = |by: &str, description: &str| {
             ObjectBuilder::new()
                 .schema_type(Type::Object)
@@ -381,7 +397,7 @@ impl PartialSchema for RepoView {
                         .build(),
                 )
                 .required("by")
-                .additional_properties(Some(AdditionalProperties::FreeForm(false)))
+                .additional_properties(closed.then_some(AdditionalProperties::FreeForm(false)))
                 .description(Some(description))
         };
         let string = |description: &str| {
@@ -419,6 +435,18 @@ impl PartialSchema for RepoView {
             ))
             .into()
     }
+
+    /// The schema of a [`RepoView`] in a request body: each form closed.
+    pub(crate) fn closed_schema() -> RefOr<Schema> {
+        Self::forms(true)
+    }
+}
+
+impl PartialSchema for RepoView {
+    /// A `oneOf` of the two forms, each open, as a view is.
+    fn schema() -> RefOr<Schema> {
+        Self::forms(false)
+    }
 }
 
 impl ToSchema for RepoView {}
@@ -449,7 +477,6 @@ impl RepoView {
 
 /// A project.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
 pub struct ProjectView {
     /// The key and task-id prefix, which are the same.
     #[schema(schema_with = schema::project_key)]
@@ -481,7 +508,6 @@ impl From<&Project> for ProjectView {
 
 /// A subscription.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
 pub struct SubscriptionView {
     /// The `rex-agent` address told.
     #[schema(schema_with = schema::agent_id)]
@@ -492,7 +518,7 @@ pub struct SubscriptionView {
     pub project: Option<ProjectKey>,
     /// The notices wanted.
     #[schema(schema_with = schema::notices)]
-    pub notices: BTreeSet<NoticeKind>,
+    pub notices: BTreeSet<Growing<NoticeKind>>,
     /// When it lapses; never, when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(schema_with = schema::timestamp, required = false)]
@@ -504,7 +530,7 @@ impl From<&Subscription> for SubscriptionView {
         Self {
             address: s.address.clone(),
             project: s.project.clone(),
-            notices: s.notices.clone(),
+            notices: s.notices.iter().copied().map(Growing::Known).collect(),
             expires_at: s.expires_at,
         }
     }
