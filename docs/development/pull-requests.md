@@ -46,16 +46,23 @@ Actions are pinned to commit hashes, and [Dependabot](#dependabot) keeps them an
 
 ## Dependabot
 
-- **Alerts and security updates** are on in the repository's settings. An advisory against a dependency in `Cargo.lock` raises an alert and a pull request at once, whatever the schedule. CI's `deny` job also fails on a vulnerability advisory or a yanked crate (cargo-deny's defaults govern unmaintained and unsound advisories, which `deny.toml` doesn't set), and it runs weekly against an unchanged lock file.
-- **Version updates** (`.github/dependabot.yml`): GitHub Actions and Cargo, monthly, one grouped pull request for each. A release is proposed only once it is 7 days old (`cooldown`), so a compromised or broken release has time to be noticed and pulled. Security updates skip the cooldown.
-- **Their pull requests** carry `dependencies`, a `type:` label and `audit: needed`, run CI on the self-hosted runners like any other, and are merged by the orchestrator once audited.
+- **Alerts and security updates** are on in the repository's settings. An advisory against a dependency in `Cargo.lock` that is in the [GitHub Advisory Database](https://github.com/advisories) raises an alert at once, whatever the schedule, and a pull request if a fixed version can be resolved. Advisories for several crates share one pull request. Where this falls short, CI or a person has to act:
+  - **A RustSec advisory may never reach GitHub's database.** RUSTSEC-2026-0649, -0650 and -0659 against `serde_json`, published on 2026-12-06, had no GitHub advisory two days later, so Dependabot raised nothing. CI's `deny` job reads RustSec's database: it fails on a vulnerability advisory or a yanked crate (cargo-deny's defaults govern unmaintained and unsound advisories, which `deny.toml` doesn't set), and it runs weekly against an unchanged lock file.
+  - **No pull request when no fix resolves.** The update job then fails with `security_update_not_possible`, and the alert stays open until someone dismisses it with a reason, or an upgrade removes the crate. `rsa` is such a case: it comes through `jsonwebtoken` from SurrealDB, on wasm targets only, which Muster doesn't build (`deny.toml`).
+  - **Actions pinned to a commit hash raise no alerts:** GitHub raises them only for actions referenced by a version.
+- **Version updates** (`.github/dependabot.yml`): GitHub Actions and Cargo, monthly. A release is proposed only once it is 7 days old (`cooldown`), so a compromised or broken release has time to be noticed and pulled. Security updates skip the cooldown.
+  - Actions come in one grouped pull request. So do Cargo's minor and patch releases; each major release gets its own, with at most 3 Cargo version pull requests open at once. Dependabot follows Cargo's rule before 1.0: `0.8` to `0.9`, like `0.0.3` to `0.0.4`, is a major release, so it gets its own pull request.
+  - Only dependencies the manifests name are updated. The rest of `Cargo.lock` moves when one of those pulls it, when a security update needs it, or by hand.
+  - **SurrealDB is left out** (`ignore`): the SDK moves only with the server, by [the upgrade procedure](../versioning.md#upgrading-surrealdb). A security update can still propose it. Don't merge that pull request as it stands: follow the procedure, and close it. No workflow runs the nightly upgrade matrix ([Testing](../testing.md)) yet, so watch SurrealDB's releases by hand: nothing else announces them.
+  - A month without a pull request is normal when nothing is newer. Each job's log, under Actions > Dependabot Updates, says what it checked and why it proposed nothing. To check now: Insights > Dependency graph > Dependabot > Check for updates.
+- **Their pull requests** carry `dependencies`, the `type:`, `lane: ops` and `phase:` labels, and `audit: needed`, run CI on the self-hosted runners like any other, and are merged by the orchestrator once audited. The `phase:` label is written in `dependabot.yml`, so change it there when a phase's gate passes.
 - **Auditing a bump:**
   - Read each updated crate's or action's changelog between the two versions, for breaking changes, new `unsafe`, new build scripts or proc macros, and new transitive dependencies.
   - `deny` covers licences and advisories.
   - For an action, check that the new commit hash is the tagged release's.
   - A lock-file-only patch bump with green CI may be audited by a `quick` worker; anything else gets a `deep` one, as code does.
 
-Dependabot's own update jobs run on GitHub's infrastructure, not on the self-hosted runners: Dependabot uses a self-hosted runner only if one carries the `dependabot` label, and none does (such a runner would also need Docker, which the CI user deliberately lacks). They run despite the account's Actions billing problem: the first ones succeeded on 2026-11-24.
+Dependabot's own update jobs run on GitHub-hosted runners, not on the self-hosted ones. They run despite the account's Actions billing problem: GitHub doesn't count them against Actions minutes, and the first ones succeeded on 2026-11-24. Leave it so. Dependabot uses a self-hosted runner only once the repository's Dependabot runner type is set to a labelled runner, and that runner needs Docker and open egress to every registry: third-party update code would then run on the PC, with access the [CI sandbox](../../deploy/ci-runner/README.md) is built to deny.
 
 ## Who does what
 
