@@ -1,5 +1,9 @@
-# Version updates (docs/development/pull-requests.md#dependabot). Security updates are turned on
-# in the repository's settings and don't wait for the schedule or the cooldown.
+# Version and security updates (docs/development/pull-requests.md#dependabot). Alerts and security
+# updates are turned on in the repository's settings; security updates don't wait for the schedule
+# or the cooldown, but they take the labels, commit prefix, ignore rules and groups set here.
+# The jobs run on GitHub-hosted runners: no self-hosted runner carries the `dependabot` label.
+#
+# `phase:` is the roadmap's current phase: change it here when a phase's gate passes.
 version: 2
 updates:
   - package-ecosystem: github-actions
@@ -12,7 +16,7 @@ updates:
       default-days: 7
     commit-message:
       prefix: ci
-    labels: ["dependencies", "type: ci", "audit: needed"]
+    labels: ["dependencies", "type: ci", "lane: ops", "phase: 1", "audit: needed"]
     groups:
       actions:
         patterns: ["*"]
@@ -25,7 +29,24 @@ updates:
     commit-message:
       prefix: chore
       include: scope
-    labels: ["dependencies", "type: chore", "audit: needed"]
+    labels: ["dependencies", "type: chore", "lane: ops", "phase: 1", "audit: needed"]
+    # The group below and up to two major bumps: each one is a CI run on the PC and an audit.
+    open-pull-requests-limit: 3
+    # SurrealDB moves only with the server, by docs/versioning.md's upgrade procedure. Listing
+    # every `update-types` value stops version updates and leaves security updates on, so an
+    # advisory still opens a pull request.
+    ignore:
+      - dependency-name: "surrealdb*"
+        update-types:
+          - "version-update:semver-major"
+          - "version-update:semver-minor"
+          - "version-update:semver-patch"
     groups:
+      # Majors are left out, so each gets a pull request of its own.
       cargo:
         patterns: ["*"]
+        update-types: ["minor", "patch"]
+      cargo-security:
+        applies-to: security-updates
+        patterns: ["*"]
+        exclude-patterns: ["surrealdb*"]
