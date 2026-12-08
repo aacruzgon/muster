@@ -29,19 +29,20 @@ Add `contract` to a change to a shared contract (core types, the `Store` trait, 
 
 ## CI
 
-`.github/workflows/ci.yml` runs on every pull request, on every push to `main`, and weekly, on three sandboxed self-hosted runners on the Debian PC ([`deploy/ci-runner/`](../../deploy/ci-runner/README.md)), one job per runner. `check` runs only on the two runners labelled `heavy`, so at most two builds of the workspace run at once; `deny` and `links` run on any of the three ([heavy and light runners](../../deploy/ci-runner/README.md#heavy-and-light-runners)). The runners' memory is capped inside a budget that every project's CI on the PC shares ([`HOST-CI-BUDGET.md`](../../deploy/ci-runner/HOST-CI-BUDGET.md)), and a runner's kept target directory is deleted before a job once it passes 40 GiB ([pruning](../../deploy/ci-runner/README.md#pruning-the-target-directories)).
+`.github/workflows/ci.yml` runs on every pull request, on every push to `main`, and weekly, on three sandboxed self-hosted runners on the Debian PC ([`deploy/ci-runner/`](../../deploy/ci-runner/README.md)), one job per runner. `check` runs only on the two runners labelled `heavy`, so at most two builds of the workspace run at once; `deny`, `links` and `openapi` run on any of the three ([heavy and light runners](../../deploy/ci-runner/README.md#heavy-and-light-runners)). The runners' memory is capped inside a budget that every project's CI on the PC shares ([`HOST-CI-BUDGET.md`](../../deploy/ci-runner/HOST-CI-BUDGET.md)), and a runner's kept target directory is deleted before a job once it passes 40 GiB ([pruning](../../deploy/ci-runner/README.md#pruning-the-target-directories)).
 
 | Job | Runs | Required |
 | --- | --- | --- |
 | `check` | `cargo fmt --check`, clippy with `-D warnings`, the tests, `cargo doc` with `-D warnings` ([checks](rust-style.md#checks)), all `--locked`, on Linux. Before the tests it installs SurrealDB 4.0.1 from its GitHub release, checked against a SHA-256 recorded in `ci.yml`, and sets `MUSTER_SURREAL_BIN` and `MUSTER_REQUIRE_SURREAL=1`, so the tests that need a server fail, not skip, if it is missing ([testing](../testing.md#fault-injection)). Cargo builds 4 crates or binaries at a time, with line-tables-only debug info, to keep two `check` jobs at once inside the runners' shared 20 GiB ([`ci.yml`](../../.github/workflows/ci.yml)) | yes |
 | `deny` | `cargo deny`: advisories, licences, duplicate crates, sources (`deny.toml`) | yes |
 | `links` | every relative link and anchor in the Markdown, offline (lychee) | yes |
+| `openapi` | `cargo xtask openapi --check`: the committed `openapi.yaml` is what the code generates ([CLI and API](../cli-and-api.md#the-http-api)); its first line is `openapi: 3.2.0`; and oasdiff, a pinned release checked against a SHA-256 recorded in `ci.yml`, finds no change under `/v1` that breaks `main`'s `openapi.yaml`. Its warnings fail the job too, and `.github/oasdiff-levels.txt` makes a removed optional response field or header an error. A stale `openapi.yaml` also fails `check`, through `xtask`'s tests | no |
 
 Nothing runs on macOS yet: GitHub-hosted runners don't start this account's jobs, and the Mac has no runner. The CLI's Mac build is checked by building it there (`cargo test` before a push).
 
 A pull request's CI runs the `ci.yml` of the pull request's own branch, so a branch that changes `ci.yml` can make its own checks pass, and can ask for a token with more `permissions:` than `contents: read` (GitHub caps only forks' tokens). An auditor reads every change to `.github/` and `deploy/ci-runner/` as a change to what the checks prove, and fails the audit if it weakens them.
 
-Actions are pinned to commit hashes, and [Dependabot](#dependabot) keeps them and the Cargo dependencies current. Later phases add jobs here: the OpenAPI drift and `oasdiff` checks (roadmap D4), and the concurrency suite against SurrealDB ([testing](../testing.md)).
+Actions are pinned to commit hashes, and [Dependabot](#dependabot) keeps them and the Cargo dependencies current. Later phases add jobs here, such as the concurrency suite against SurrealDB ([testing](../testing.md)).
 
 ## Dependabot
 
