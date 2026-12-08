@@ -2,7 +2,6 @@
 
 - **Status:** accepted
 - **Date:** 2026-11-26
-- **2026-12-08** The user added p99 doctor checks for request latency and notifier lag. [Operations](../operations.md#health-and-observability)
 
 ## Context
 
@@ -24,7 +23,7 @@ Decided by the user on 2026-11-26. [Operations](../operations.md#health-and-obse
 6. **After the audit,** also decided on 2026-11-26:
    - **Restarts:** `muster doctor` warns when `musterd` or `muster-surreal` restarted itself within the hour, from systemd's `NRestarts` and `ExecMainStartTimestamp`, and names an out-of-memory kill from the journal ([Operations](../operations.md#restarts)). Under systemd only.
    - **Push failures:** a warn when over 10% of a webhook's pushes failed in the hour, with at least 10 pushes; `rex` targets aren't checked.
-   - **The notifier's lag** isn't judged on fewer than 20 notices in the hour.
+   - **The notifier's p95 lag** isn't judged on fewer than 20 notices in the hour.
    - **No watchdog outside `musterd`** for now; it is revisited at Gate 3 ([Roadmap](../roadmap.md#phase-3-rex-agent-integration)).
 
 Where the user left a detail open, these were chosen, as the simplest consistent options:
@@ -49,3 +48,7 @@ Where the user left a detail open, these were chosen, as the simplest consistent
 - **Fail only.** Most quiet failures are warns (latency, lag, deadline hits, unread inboxes), so they would stay quiet.
 - **A notice on every pass while a check isn't `ok`.** Sixty notices an hour for one slow disk; a change of level says the same once.
 - **A Prometheus server and Grafana beside Muster.** See above: the PC's memory is committed, and the text format lets them run anywhere else.
+
+## Updates
+
+- **2026-12-08** The user added p99 doctor checks for request latency and notifier lag. [Operations](../operations.md#health-and-observability)
