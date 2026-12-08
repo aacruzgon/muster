@@ -35,7 +35,7 @@ A subscription names subscriber kinds only, and by default the four it always ha
 
 ### Health notices
 
-The health timer in `musterd` runs the server's checks every 60 seconds and sends a `health` notice when a check's level changes ([Operations](operations.md#the-health-timer)).
+The health timer in `musterd` runs the server's checks every 60 seconds and sends a `health` notice when a check's level changes. This includes the p99 checks for read latency, write latency and notifier lag. [Operations](operations.md#the-health-timer)
 
 - **Who gets it.** Every agent with a subscription that names `health`: `muster watch --notice health`, usually with no project, since health isn't a project's. An agent gets one notice for a change, however many of its subscriptions name `health`. `rex-agent spawn` doesn't subscribe the orchestrator to it: an operator subscribes once, as the agent that should hear, and the subscription stays until `--off` or its `--until`. A `muster watch` replaces that subscription's kinds, and `rex-agent spawn --task` runs `muster watch --project <the task's project>` as the orchestrator ([rex-agent integration](rex-agent-integration.md#notifications)), so an operator who is also an orchestrator subscribes to `health` on the every-project subscription, with no repo mapped and no `MUSTER_PROJECT`, which spawn doesn't rewrite; one made for a project that spawn later watches loses `health`. While no live subscription names `health`, `muster doctor` warns, since a change would then tell no one.
 - **When.** On a change of level only, recovery included; a level that holds sends nothing more. A restart of `musterd` sends one notice for each check that isn't `ok` at its first pass.

@@ -39,3 +39,5 @@ The hard requirement is atomic claims across every machine that reaches the serv
 | N7 | Availability | Whatever the server host's is. No second server; when it is unreachable, commands fail within 3 s with a clear error |
 | N8 | Upkeep | A SurrealDB upgrade touches one storage crate and the schema file, nothing else |
 | N9 | Footprint | Server under 2 GB (2 × 10⁹ bytes) of RAM at the scale in N4, SurrealDB and `musterd` together, each unit holding its share with `MemoryMax=` ([Operations](operations.md#services-on-the-pc)): SurrealDB's 768 MiB for now, with its cache sizes set (its final share and cache are decided with the search method, the S7 spike, paused), and `musterd`'s the rest, about 1.2 GB; Phase 4's load test measures both; CLI starts in under 20 ms |
+
+For N2 and N3, `muster doctor` also watches each command's server-side p99 over the last hour. The performance targets above are at p95. [Operations](operations.md#latency-against-n2-and-n3)

@@ -2,6 +2,7 @@
 
 - **Status:** accepted
 - **Date:** 2026-11-26
+- **2026-12-08** The user added p99 doctor checks for request latency and notifier lag. [Operations](../operations.md#health-and-observability)
 
 ## Context
 
