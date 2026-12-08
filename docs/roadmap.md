@@ -117,6 +117,8 @@ Three lanes, and a contract change, K14, merged before O2:
 
 **Gate 2 passes** when the fault-injection suite passes and the first restore onto the Mac has been done by hand.
 
+- [ ] When Gate 2 passes, change both `phase: 2` labels in [`dependabot.yml`](../.github/dependabot.yml) to `phase: 3`.
+
 ## Phase 3: rex-agent integration
 
 `rex-agent` is one Python file, so this phase runs in **one lane** (no parallel edits to it), while the notifier is built beside it. Its first task is a contract change, K11, which brings the contract up to [ADR 0006](decisions/0006-notices-inbox-and-push-adapters.md) (notices in an inbox, holder notices, push adapters) before R4 builds on it. Beside that lane, O3 builds the health timer in the ops lane, and five tasks in other lanes take Muster outside this setup ([below](#outside-this-setup)).
@@ -144,6 +146,8 @@ Decided by the user on 2026-11-26 ([ADR 0007](decisions/0007-muster-outside-this
 | C4 | cli | `muster run` ([CLI and API](cli-and-api.md#muster-run)): the claim (`--task` or `--next`) before the command starts, the command's environment (`MUSTER_AGENT`, `MUSTER_TASK`, `MUSTER_TOKEN`, `MUSTER_PROJECT`, `MUSTER_LAUNCHER=muster-run`, `MUSTER_RUN`, `MUSTER_REPORT`), renewal every third of the lease, the exit mapping, the signals, and its own exit status. Tests: each row of the exit mapping (0 with and without `--close-on-success`, `--block-on`'s code, another code, a signal), a failed claim that never starts the command, renewal on its timer against a short lease, exit 4 on a renewal ending the command, `SIGTERM` passed on and `SIGINT` not passed twice, the report file read and removed, a refused `<machine>:human` | K12 | `crates/muster/src/commands/run.rs`; `run`'s arguments in `crates/muster/src/cli.rs`; its declaration in `crates/muster/src/commands/mod.rs` (C1's, sequenced by the orchestrator) | build |
 
 **Gate 3 passes** when one real project has run end to end with three workers across both machines, and one real project has run on a single machine in `local` mode under `muster run`, with no Rex and no Tailscale ([Muster without Rex](without-rex.md)). K12, K13 and D7 are merged before it passes: `/v1` ships at Gate 3 ([Versioning](versioning.md#cli-and-server-compatibility), [ADR 0007](decisions/0007-muster-outside-this-setup.md)).
+
+- [ ] When Gate 3 passes, change both `phase: 3` labels in [`dependabot.yml`](../.github/dependabot.yml) to `phase: 4`.
 
 **Revisited at Gate 3** (decided 2026-11-26): whether to add a watchdog outside `musterd` for a `musterd` that is down, such as a systemd `OnFailure=` unit or a timer on another host that runs `muster doctor` and tells someone. The health timer can't report its own outage (status 78, `243/CREDENTIALS`), and agents meet it as exit 6 within 3 seconds (N7); none is added before then ([Operations](operations.md#the-health-timer), [Risks](risks.md#open-questions)).
 
