@@ -103,7 +103,8 @@ EGRESS_RULES="/etc/muster-ci/egress.nft"
 EGRESS_UNIT="muster-ci-egress.service"
 NFT_TABLE="muster_ci"
 # The host's own Tailscale daemon (InaccessiblePaths= in step 8 hides it).
-TAILSCALED_SOCKET="/run/tailscale/tailscaled.sock"
+TAILSCALED_DIR="/run/tailscale"
+TAILSCALED_SOCKET="$TAILSCALED_DIR/tailscaled.sock"
 # This server's own addresses in the personal tailnet (not the team tailnet).
 HOST_TAILNET_IP="100.99.23.103"
 HOST_TAILNET_IP6="fd7a:115c:a1e0::6439:1768"
@@ -614,7 +615,15 @@ for path in "${MUSTER_PATHS[@]}"; do
     echo "not created yet: $path; run this script again once it exists"
   fi
 done
-# tailscaled's socket (InaccessiblePaths= above).
+# tailscaled's socket (InaccessiblePaths= above). The folder's mode shows that
+# the setting holds, as for Muster's paths: on the PC the folder's own
+# permissions keep the CI user out as well, so the socket test alone would
+# pass without it.
+if [[ -e "$TAILSCALED_DIR" ]]; then
+  [[ "$(in_sandbox stat -c %a "$TAILSCALED_DIR")" == 0 ]] \
+    || die "$TAILSCALED_DIR is not hidden from a job"
+  echo "unreadable for a job: $TAILSCALED_DIR"
+fi
 in_sandbox test ! -e "$TAILSCALED_SOCKET" \
   || die "a job can see $TAILSCALED_SOCKET, which gets it past the egress rule"
 echo "not there for a job: $TAILSCALED_SOCKET"
