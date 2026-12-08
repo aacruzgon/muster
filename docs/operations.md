@@ -1,8 +1,12 @@
 # Deployment and operations
 
-Two services run on the PC: SurrealDB as a hardened system service, and `musterd` as a user service. `musterd` runs as your user (`acruzgon`) because it sends notices with `rex-agent tell`, which needs your SSH keys and your Claude Code session sockets.
+`musterd` and SurrealDB are two processes on one server host, Linux or macOS, under whatever service manager it has (systemd or launchd). **This deployment** runs them on the Debian PC as two services: SurrealDB as a hardened system service, and `musterd` as a user service. `musterd` runs as your user (`acruzgon`) because its `rex` push adapter runs `rex-agent tell`, which needs your SSH keys and your Claude Code session sockets ([Notices](notices.md#push-adapters)). The webhook adapter and the inbox need neither, but `rex` stays the best-supported way to push a notice, so the user stays.
+
+**What only the `rex` adapter needs.** Three of this deployment's settings are there for `rex-agent tell` alone: `musterd` running as `acruzgon`, no `PrivateTmp=`, and `ReadWritePaths=-%h/.claude/rex-agent` ([below](#services-on-the-pc)). A deployment that doesn't use the `rex` adapter (its agents read their inboxes, or push through webhooks) can tighten all three: run `musterd` as a dedicated user with no SSH keys and no Claude Code sessions, as `muster-surreal` runs as `muster`; set `PrivateTmp=yes`; and drop the `ReadWritePaths=` entry, so `musterd` writes nothing but its state and runtime directories. The rest of the hardening is unchanged. An agent there that sets `muster push rex` anyway gets a push that fails at each batch and is logged and counted; its notices still wait in its inbox ([Notices](notices.md#push-adapters)).
 
 ## Services on the PC
+
+This deployment's units. Another host keeps their substance (the pinned SurrealDB, the bounded memory, the credentials never on the command line, the schema check and exit 78, the restart policy) in its own service manager's terms.
 
 | Unit | Kind | Runs as | Data and state |
 | --- | --- | --- | --- |
@@ -36,7 +40,7 @@ Two services run on the PC: SurrealDB as a hardened system service, and `musterd
   - **It checks the schema before it serves.** Once connected, `musterd` compares `INFO FOR DB`, and `INFO FOR TABLE` for each table, with the definitions the binary's schema version expects (every definition the two list but users and access methods, which the editor role can't change: tables, fields, indexes, events, analyzers, functions, params and any other kind, so a kind the review didn't test is covered too), and on a schema version other than its own, or any definition missing, extra or changed, it logs the difference and exits with status 78 (`EX_CONFIG` in sysexits; outside the CLI's 1 to 9, systemd's 200 to 243 and the signals' 128 and up). `RestartPreventExitStatus=78` keeps the unit from restarting it: a restart can't cure drift, and every 2 seconds it would fill the journal with the same report. The unit stays `failed`, the journal holds the report once, and `muster doctor` names it while the server is down (the fallback row in [Health and observability](#health-and-observability)). The editor role it signs in as can change the schema ([Security](security.md#surrealdb-credentials)), and this is how a change it made by mistake, or a guard it removed, is noticed before it serves again. The cure is a migration, or the last good export, and then `systemctl --user start musterd`, which both the deploy and the restore end with anyway.
   - **Lingering is part of the install**: `loginctl enable-linger acruzgon`, a one-time sudo step, keeps the user manager, and so `musterd`, running with no one logged in. [Spike P0.7](spikes/p0-7.md) found it off on the PC (`Linger=no`); `muster doctor` fails while it is off.
   - **Its hardening** ([P0.7](spikes/p0-7.md) and its audit, systemd 257 on Debian 13): `NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=read-only`, `StateDirectory=musterd`, `RuntimeDirectory=musterd` with `RuntimeDirectoryMode=0700`, `LoadCredential=musterd.pass:%h/.config/muster/musterd.pass`, and `ReadWritePaths=-%h/.claude/rex-agent`, where `rex-agent tell` records a worker's state and reply address. The unit's text carries a comment for each choice, as in the excerpt below. R4 confirms the list by running the notifier under the hardened unit.
-  - **No `PrivateTmp=`.** The unit leaves `/tmp` shared (read-only, under `ProtectSystem=strict`), because `rex-agent tell` finds a Claude Code session through the socket it keeps for it, and a private `/tmp` would hide any socket kept there. On the Mac the sockets are `/tmp/cc-socks/<pid>.sock`. On the PC they are in `/run/user/1000/cc-socks/` (it exists, but held no socket when checked: no session was running), which `PrivateTmp=` wouldn't hide; the unit leaves `/tmp` shared anyway, so a session's socket is found wherever Claude Code keeps it. A socket under `/run/user/1000` needs no `ReadWritePaths=` entry: on the PC, a user unit with this hardening (`ProtectHome=read-only` makes `/run/user/1000` read-only) still `connect()`ed to a Unix socket there, with and without `ReadWritePaths=-/run/user/1000/cc-socks` (audit of PR #20; `connect()` needs no write access to the mount). (`/tmp/claude-1000/` on the PC is the sessions' scratch space, not a socket directory.) R4 checks that a notice to a Claude session on the PC arrives from the hardened unit, and that `ssh` to the Mac still works with `~/.ssh` read-only, since `rex-agent tell` to a `mac:` session goes over it and the hosts are already in `known_hosts`.
+  - **No `PrivateTmp=`**, for the `rex` adapter only ([above](#deployment-and-operations)). The unit leaves `/tmp` shared (read-only, under `ProtectSystem=strict`), because `rex-agent tell` finds a Claude Code session through the socket it keeps for it, and a private `/tmp` would hide any socket kept there. On the Mac the sockets are `/tmp/cc-socks/<pid>.sock`. On the PC they are in `/run/user/1000/cc-socks/` (it exists, but held no socket when checked: no session was running), which `PrivateTmp=` wouldn't hide; the unit leaves `/tmp` shared anyway, so a session's socket is found wherever Claude Code keeps it. A socket under `/run/user/1000` needs no `ReadWritePaths=` entry: on the PC, a user unit with this hardening (`ProtectHome=read-only` makes `/run/user/1000` read-only) still `connect()`ed to a Unix socket there, with and without `ReadWritePaths=-/run/user/1000/cc-socks` (audit of PR #20; `connect()` needs no write access to the mount). (`/tmp/claude-1000/` on the PC is the sessions' scratch space, not a socket directory.) R4 checks that a notice to a Claude session on the PC arrives from the hardened unit, and that `ssh` to the Mac still works with `~/.ssh` read-only, since `rex-agent tell` to a `mac:` session goes over it and the hosts are already in `known_hosts`.
   - **Every `ReadWritePaths=` entry has a `-` prefix**, so a path that doesn't exist can't fail the start with `226/NAMESPACE` ([P0.7](spikes/p0-7.md#the-state-directory-under-protecthomeread-only), case B1). A prefixed entry that is missing is skipped, and stays read-only for that run of the unit. systemd creates `~/.local/state/musterd/` (`StateDirectory=`) and `/run/user/<uid>/musterd/` (`RuntimeDirectory=`) itself, so neither needs an entry. `~/.claude/rex-agent` is created by `rex-agent` on first use, and the install creates it too (`mkdir -p ~/.claude/rex-agent`, in O1's install step), so the entry is there at the first start. If it was ever missing at start, `rex-agent tell` can't write its state until `musterd` is restarted.
   - **`token rotate` writes to the state directory.** `~/.config/muster` is read-only to `musterd`, and a rotation writes a new file and renames it over the old one, so the machine-token hashes live in `~/.local/state/musterd/machine-tokens.toml` (`StateDirectory=`, mode 600), not in `~/.config/muster/`. `musterd.toml`'s `machine_tokens` names that path, and defaults to it.
   - The memory limit and the hardening lines of `musterd.service`, with the comments the unit carries (O1 writes the rest):
@@ -69,20 +73,49 @@ Two services run on the PC: SurrealDB as a hardened system service, and `musterd
 ## Configuration
 
 - Clients: `config.toml` on each machine, in `$XDG_CONFIG_HOME/muster/`, which is `~/.config/muster/` when `XDG_CONFIG_HOME` is unset or relative. It has three keys, and any other key is an error, so a misspelling isn't ignored:
-  - `server`: where `musterd` listens, as `http://host:port` and nothing more (`http://acruzdebian:7070`, [Topology](topology.md#addresses-and-ports)). The CLI has no TLS, and refuses a path, a query or credentials in the address.
+  - `server`: where `musterd` listens, as `http://host:port` and nothing more (this deployment's is `http://acruzdebian:7070`, [Topology](topology.md#addresses-and-ports)), or `https://host:port` for a TLS reverse proxy in front of `token` mode, or the path of `local` mode's Unix socket (absolute, or starting `~/`; [Topology](topology.md#peer-check-modes)). The CLI refuses a path, a query or credentials in a URL. Today's CLI takes only `http://`; `https://`, checked against the operating system's certificate store, and the socket's path come with D6 ([Roadmap](roadmap.md#phase-3-rex-agent-integration)).
   - `machine`: this machine's name, such as `mac`: the `<machine>` of every agent id it sends ([CLI and API](cli-and-api.md#commands)).
   - `token_path`, optional: the machine-token file, `token` beside `config.toml` when absent. A leading `~/` is your home directory, and any other relative path starts in the config directory.
 
   A missing or invalid `config.toml` is bad input (exit 1). A token file that is missing or empty, or that anyone but you can use (any group or other permission bit), makes `muster` refuse to run as not authorized (exit 8).
-- Server: `~/.config/muster/musterd.toml`, holding the bind address, the Tailscale nodes allowed to connect, the machine-token hash file, the database URL and user, the `[leases]` table (default lease 15 minutes, renewal every 5, reaper every 30 seconds; each field defaults on its own, and the renewal interval must be shorter than the lease) and the notifier batch window (5 seconds).
+- Server: `~/.config/muster/musterd.toml`, holding the peer-check mode and its listeners (below), the Tailscale nodes allowed to connect (in `tailscale` mode), the machine-token hash file, the database URL and user, the `[leases]` table (default lease 15 minutes, renewal every 5, reaper every 30 seconds, and `warn_before`, how much lease is left when the holder gets a `lease_expiring` notice, by default one renewal interval, 5 minutes; each field defaults on its own, the renewal interval must be shorter than the lease, and `warn_before` must be longer than zero and shorter than the lease less one renewal interval, so a lease renewed on time never warns, and at least four reaper intervals, so the reaper's check warns before it fails ([below](#health-and-observability))), the notifier batch window (5 seconds), `[health] surreal_cgroup`, where SurrealDB's memory is read on Linux (by default `/sys/fs/cgroup/system.slice/muster-surreal.service`, [Memory](#memory)), and the push webhooks, one `[push.webhook.<name>]` table each, with its `url` (`http://` or `https://`) and its `secret`, the HMAC-SHA256 key that signs each push ([Notices](notices.md#push-adapters)):
+
+  ```toml
+  [push.webhook.phone]
+  url = "https://hooks.example.net/muster"
+  secret = "…"   # a long random string, such as 64 hexadecimal digits; its UTF-8 bytes are the HMAC key
+  ```
+
+  The peer check ([Security](security.md#peer-check-modes)) is `peer_check`, one of `tailscale` (the default, and this deployment's: exactly today's check), `local` or `token`. Each mode takes its own keys and refuses the others', so a key that would be ignored is an error ([Topology](topology.md#peer-check-modes) has the bind rules):
+
+  ```toml
+  # tailscale, this deployment's
+  bind = "100.99.23.103:7070"
+  allowed_peers = ["alans-macbook-pro", "acruzdebian"]
+
+  # local: one machine; either listener, or both
+  peer_check = "local"
+  bind = "127.0.0.1:7070"
+  socket = "~/.local/state/musterd/api/musterd.sock"
+
+  # token: behind your own VPN (or bind 127.0.0.1 behind a TLS reverse proxy, without allow_plain_http)
+  peer_check = "token"
+  bind = "10.8.0.1:7070"
+  allow_plain_http = true
+  ```
+
+  Today's `musterd.toml` has no `peer_check`, `socket` or `allow_plain_http`, and requires `allowed_peers`; D6 adds them ([Roadmap](roadmap.md#phase-3-rex-agent-integration)).
+
+  Webhooks are defined only here, never through the API, so an agent can choose one by name (`muster push webhook:phone`) but can't add one. Since the file holds the webhooks' secrets, it is mode 600. `musterd` reads it at start, so a new webhook, or a secret rotated after a leak, takes a restart (`systemctl --user restart musterd`), and the receiver must take the new secret at the same time.
+- **`musterd`'s database password outside systemd.** `musterd` reads it from `$CREDENTIALS_DIRECTORY/musterd.pass`, which systemd's `LoadCredential=` provides. Under another service manager, or started by hand, set `CREDENTIALS_DIRECTORY` to a directory only you can enter (mode 700) holding `musterd.pass` (mode 600): the launchd fallback does this, and so does the single-machine quick start ([Muster without Rex](without-rex.md#a-quick-start-on-one-machine)). The admin socket's directory, `$XDG_RUNTIME_DIR/musterd`, is made by systemd's `RuntimeDirectory=` with mode 700; where nothing makes it (started by hand, under launchd, and on macOS, which sets no `XDG_RUNTIME_DIR`), D6 has `musterd` choose and create it, mode 700, itself ([Roadmap](roadmap.md#phase-3-rex-agent-integration)).
 - Backups: `~/.config/muster/backup.env`, read by `muster-backup.service` (`EnvironmentFile=`): the export directory, the age recipient and the retention counts.
 
 ## Health and observability
 
-- `GET /healthz` returns 200 while the process runs, and `GET /readyz` only when SurrealDB answers a read within 500 ms. Neither needs a machine token, but both answer only an allowed Tailscale peer ([Security](security.md#who-can-reach-what)): a refused peer gets 401 (exit 8), and while the Tailscale daemon can't be asked they answer 503 (exit 6).
+- `GET /healthz` returns 200 while the process runs, and `GET /readyz` only when SurrealDB answers a read within 500 ms. Neither needs a machine token. In `tailscale` mode both answer only an allowed Tailscale peer ([Security](security.md#who-can-reach-what)): a refused peer gets 401 (exit 8), and while the Tailscale daemon can't be asked they answer 503 (exit 6). In `local` and `token` modes they answer whoever reaches the listener. They say whether the server and its database are up, and, like every response, carry the version headers (`Muster-API-Version`, `Muster-Schema-Version`, `Muster-Min-CLI-Version`: [CLI and API](cli-and-api.md#the-http-api)); nothing about tasks, agents or tokens.
 - Logs are structured JSON lines to journald (`journalctl --user -u musterd`), one per request, with request id, agent, command, latency and result.
-- `GET /metrics` serves Prometheus counters and histograms: requests by command and result, claim conflicts and retries, lease renewals and expiries, notifier deliveries and failures, and transaction latency. It needs the machine token, like `/v1`. No Prometheus server is needed at first; `muster doctor` reads the endpoint.
-- `muster doctor` runs every check below. A **warn** is printed and still exits 0; any **fail** exits 1. The checks marked "server" come from `GET /v1/doctor` (`DoctorCheck` in `muster-api`).
+- `GET /metrics` serves Prometheus metrics in the standard text format ([below](#metrics)). It needs the machine token, like `/v1`. Nothing has to scrape it: `muster doctor` and the health timer read the same numbers inside `musterd` ([below](#the-health-timer)).
+- `muster doctor` runs every check below. A **warn** is printed and still exits 0; any **fail** exits 1. A check that reads something a host may not have (systemd and its lingering, the P7 job's receipts, Tailscale, a cgroup's memory limit) runs only where it has it: on a host or in a mode without it, the check isn't run and isn't listed, so the set of checks a report holds varies and no check level is added ([Versioning](versioning.md#cli-and-server-compatibility)). The Tailscale node keys are checked only in `tailscale` mode. The checks marked "server" come from `GET /v1/doctor` (`DoctorCheck` in `muster-api`), and the health timer runs the same ones every minute, so a change of level reaches its subscribers as a `health` notice without anyone running `muster doctor` ([below](#the-health-timer)).
 
 | Check | Source | Warns when | Fails when |
 | --- | --- | --- | --- |
@@ -93,7 +126,7 @@ Two services run on the PC: SurrealDB as a hardened system service, and `musterd
 | Schema definitions | server: `INFO FOR DB` and `INFO FOR TABLE` against the definitions this `musterd` expects, the startup check repeated | — | any definition missing, extra or changed |
 | Stale claims | server: claims whose agent is retired or unseen for longer than a lease | any | — |
 | Last hourly export | server: the newest manifest | older than 2 h | older than 6 h |
-| Restore test of the last export | server: the newest manifest's `restore-test` result | — | it failed |
+| Restore test of the last export | server: the newest manifest's `restore-test` result, and the newest manifest whose test passed | the last passed test is older than 2 h | it failed, or the last passed test is older than 6 h |
 | Last P7 copy | server: the receipt the P7 job writes back over SSH | older than 26 h | — |
 | Weekly decrypt drill | server: the same receipt | — | not passed in 8 days |
 | Free disk on the PC | server | under 20% | under 5% |
@@ -102,8 +135,99 @@ Two services run on the PC: SurrealDB as a hardened system service, and `musterd
 | `musterd`'s password file | the CLI, on the PC, when the server is unreachable: `systemctl --user show musterd -p SubState -p ExecMainStatus` | — | the unit loops in `auto-restart` with `243/CREDENTIALS`: "`musterd` can't read `~/.config/muster/musterd.pass`" |
 | Clock against the change feed | server: `muster_core::check_clock` | — | the clock is behind the newest versionstamp (writes are refused) |
 | Tailscale node keys | server: the LocalAPI's status, `KeyExpiry` of `acruzdebian` and `alans-macbook-pro` | a node's key has an expiry | — |
-| Conflict rate | server: `/metrics`, the last hour | over 5% of writes | — |
+| Conflict rate | server: the metrics' [hour window](#the-hour-window) | over 5% of writes | — |
 | Secret scan | server: text written since the last scan | a token-shaped string | — |
+| Read latency (N2) | server: `muster_request_duration_seconds` for `ready` and for `show`, over the [hour window](#the-hour-window) | either's p95 is over 50 ms: fewer than 95% of its requests finished within the 50 ms bucket ([below](#latency-against-n2-and-n3)) | — |
+| Write latency (N3) | server: the same, for `claim` (with an id and without) and for `close` | either's p95 is over 100 ms | — |
+| Notifier lag | server: `muster_notifier_lag_seconds`, over the hour window; with fewer than 20 notices in it, `ok` with "too few notices to judge" | p95 over 15 s | p95 over 60 s |
+| Notifier cursor | server: `muster_notifier_cursor_behind_seconds` | a commit has waited over 30 s for the saved cursor to pass it | over 5 min |
+| Unread inboxes | server: `muster_inbox_unread` and each agent's push target and last request | an agent with no push target, seen in the last hour, has over 100 unread notices (more than one `muster inbox` answer holds) | — |
+| Reaper | server: `muster_reaper_last_success_timestamp_seconds` | its last successful pass is older than four reaper intervals (2 min by default) | older than `[leases] warn_before` (5 min by default), so `lease_expiring` notices are going unsent |
+| Store deadline | server: `muster_store_deadline_exceeded_total`, over the hour window | any store call hit the 2-second deadline | 10 or more did |
+| Memory against N9 | server: `muster_memory_working_set_bytes` against `muster_memory_limit_bytes`, for `musterd` and for SurrealDB, where each has a limit ([below](#memory)) | a process over 80% of its share | over 95% of it |
+| Restarts | server, under systemd: `NRestarts` and `ExecMainStartTimestamp` of `musterd` (`systemctl --user show`) and of `muster-surreal` (`systemctl show`), and the journal's `UNIT_RESULT` for the run that ended ([below](#restarts)) | a unit restarted itself within the hour; the detail names an out-of-memory kill (`oom-kill`) where the journal says so | — |
+| Push failures | server: `muster_pushes_total` for each `webhook:<name>` target, over the hour window | over 10% of a webhook's pushes failed or timed out, with at least 10 pushes to it in the hour; `rex` targets aren't checked, since a push to a sleeping Mac fails by design ([Notices](notices.md#push-adapters)) | — |
+| Health subscribers | server: the subscriptions | no live subscription (one not past its `--until`) names `health`, so a change of level would tell no one ([Notices](notices.md#health-notices)) | — |
+
+### Metrics
+
+`/metrics` is the standard Prometheus text format, so anything that speaks it can scrape it, from any host that reaches `musterd` with the machine token. Counters and histograms count from `musterd`'s start, as Prometheus expects; a scraper takes its own windows. Every label has a bounded set of values: a CLI command from `muster_api::OPERATIONS`, a `Store` method, a notice kind, a push target from `musterd.toml`, or at most 50 agents. The metric names are outside `/v1` and its contract ([CLI and API](cli-and-api.md#the-http-api)), and listed here.
+
+| Metric | Type | Labels | What it measures |
+| --- | --- | --- | --- |
+| `muster_requests_total` | counter | `command`, `result` | Requests, by the command they serve (`other` for a path that matches none) and result (`ok`, or the problem's code) |
+| `muster_request_duration_seconds` | histogram | `command` | Request latency at the server ([below](#latency-against-n2-and-n3)) |
+| `muster_store_conflicts_total` | counter | `operation` | Transactions that ended in a commit conflict, by `Store` method |
+| `muster_store_retries_total` | counter | `operation` | Retries after a conflict ([Concurrency](concurrency.md#retries-and-timeouts)) |
+| `muster_store_deadline_exceeded_total` | counter | `operation` | Store calls that hit the 2-second deadline, retries included, and were cancelled (`StoreError::Unavailable`, exit 6) |
+| `muster_transaction_duration_seconds` | histogram | `operation` | Time inside the store, per call |
+| `muster_lease_renewals_total` | counter | `result` | Renewals that extended a live lease, and those that revived an expired claim |
+| `muster_lease_expiries_total` | counter | — | Claims ended as `expired` |
+| `muster_notices_total` | counter | `kind` | Notices written into inboxes |
+| `muster_pushes_total` | counter | `target`, `result` | Pushes, by target (`rex`, or `webhook:<name>` by its name, never its `url`) and result (`ok`, `failed`, `timeout`) |
+| `muster_notifier_lag_seconds` | histogram | — | From a commit's versionstamp to its notice written in the inbox ([below](#quiet-failures)) |
+| `muster_notifier_cursor_behind_seconds` | gauge | — | How long the oldest commit to `task` or `event` that `musterd` made, and the saved cursor hasn't passed, has waited; 0 when there is none ([below](#quiet-failures)) |
+| `muster_inbox_unread` | gauge | `agent` | Unread notices in each inbox |
+| `muster_reaper_last_success_timestamp_seconds` | gauge | — | When the reaper last finished a pass without error, in Unix seconds |
+| `muster_memory_working_set_bytes` | gauge | `process` | `musterd`'s and SurrealDB's memory ([below](#memory)) |
+| `muster_memory_limit_bytes` | gauge | `process` | Each process's share of N9, where it has a limit |
+| `muster_backup_last_export_timestamp_seconds` | gauge | — | The newest hourly export's time, from its manifest |
+| `muster_backup_last_restore_test_timestamp_seconds` | gauge | — | The newest export whose `restore-test` passed, from its manifest |
+
+#### The hour window
+
+A check over "the last hour" needs the counts of one hour, and `/metrics` holds counts since the start. `musterd` keeps, in memory, a copy of every counter and histogram once a minute, for the last 61 minutes; an hour's figure is the newest copy less the one 60 minutes older. `muster doctor` and the health timer read it, so neither waits an hour, and nothing outside `musterd` has to keep a history. The copies go with a restart: until `musterd` has run an hour the window covers the time since its start, and the check says so in its detail ("over the last 12 min, since `musterd` started"). Reading `/metrics` twice, an hour apart, from `muster doctor` was the alternative, and would make every run take an hour.
+
+#### Latency against N2 and N3
+
+- **What is timed.** `metrics::layer`, around every route, times each request in `musterd` from its arrival to its answer: the peer and token checks, the handler and its store calls. `/v1/stream`, which never ends, and an `inbox` request with `wait`, which is held by design, are counted but not timed.
+- **The buckets** are 5, 10, 20, 30, 40, 50, 60, 75, 100, 125, 150, 200 and 250 ms, then 0.5, 1, 2.5 and 5 s. They have edges at 50 ms (N2), 100 ms (N3) and 250 ms (N2 away from home), and are close together around the first two.
+- **How the p95 is judged.** Whether a command's p95 over the hour is above 50 ms is read exactly from the window, because 50 ms is a bucket edge: it is, when fewer than 95% of the hour's requests finished within the `le="0.05"` bucket. The same holds at 100 ms. The p95 the detail shows is interpolated within its bucket, as Prometheus' `histogram_quantile` does, and is only an estimate. A command with fewer than 100 requests in the window is `ok`, with "too few requests to judge" in the detail, so five slow requests on a quiet hour don't warn.
+- **The server's number is a lower bound.** N2 says "from either machine", which includes the network, Tailscale and the CLI's own start, none of which `musterd` sees. A warn means N2 or N3 is missed; no warn doesn't show it is met. That is measured from the clients: at Gate 1 from the Mac, and in the load test ([Testing](testing.md)). N2's 250 ms away from home isn't checked, since the server can't tell where a client is.
+
+#### Quiet failures
+
+What fails without an error anyone sees, each with its check in the table above:
+
+- **The notifier's lag.** For each notice that comes from the change feed, the time from its commit's versionstamp (the wall clock in Unix milliseconds, [ADR 0004](decisions/0004-notifications-from-the-change-feed.md)) to its row written in the inbox; both are the server host's clock. It is normally the batch window, 5 seconds, plus a poll. The scans' notices (`lease_expiring`, a deferral's `ready`) come from no commit and aren't measured. Its buckets are 1, 2.5, 5, 7.5, 10, 15, 20, 30, 60, 120 and 300 s, with edges at the check's 15 s and 60 s, so its p95 is judged at a bucket edge, as latency's is. With fewer than 20 notices in the window the check is `ok`, with "too few notices to judge", so two slow notices on a quiet hour don't warn.
+- **The cursor's age.** How long the oldest commit that the saved cursor hasn't passed has waited, 0 when there is none. `musterd` keeps in memory the instant just before it sends each commit that writes `task` or `event`, the tables with a change feed (a commit's versionstamp is taken at or after that instant, on the same clock), and drops it once a saved cursor passes it. An idle server's cursor doesn't move, because nothing changed, so measuring the cursor against now would take it for a stuck notifier; and measuring it against the newest commit would read the first commit after an idle hour as an hour behind, for the seconds until its batch is delivered. A commit to a table with no change feed (an agent's `last_seen`, a `request` row, an inbox's read position) is never passed by the cursor, so it isn't kept. After a restart `musterd` keeps nothing from before it, and the lag measures what the notifier re-reads.
+- **Unread inboxes.** Counted on each pass of the health timer, one series per agent that isn't retired and has unread notices, the 50 deepest; the rest are summed under `agent="other"`, which no agent id can be, since every id has a `:`. N4 has 20 agents at once, and retired agents are dropped. An agent with a push target is told by push and may never read its inbox, so the check looks only at agents without one.
+- **The reaper's last successful pass.** A reaper that stops returns no expired lease to ready, though `ready` still lists them (F4), and sends no `lease_expiring` notice. Until its first pass after a start, its age counts from `musterd`'s start, so a restart doesn't read as a reaper that never ran.
+- **Store calls that hit the deadline** ([Concurrency](concurrency.md#retries-and-timeouts)): each is an exit 6 that an agent retried or gave up on.
+- **Memory against N9** ([below](#memory)), and a unit the kernel killed at its limit and systemd restarted ([below](#restarts)).
+- **Pushes to a webhook that fail.** A failed push isn't retried, and the notice waits in the inbox, so a dead webhook is otherwise silent.
+- **The backups' ages.** From the manifests in the export directory, which `muster-backup` writes beside each export and `musterd` reads ([Backup](backup-and-recovery.md#how-an-export-is-made)); the P7 copy and the weekly drill keep their receipt in `musterd`'s state directory, as before.
+
+#### Memory
+
+N9 gives each unit a share, its `MemoryMax=` ([above](#services-on-the-pc)), and the check compares each process's working set with it.
+
+- **On Linux,** both come from cgroup v2. `musterd` finds its own cgroup in `/proc/self/cgroup`, and reads SurrealDB's at `/sys/fs/cgroup/system.slice/muster-surreal.service/`, this deployment's, which `musterd.toml`'s `[health] surreal_cgroup` changes. The working set is `memory.current` less `memory.stat`'s `inactive_file`, as Kubernetes' kubelet counts it, so the page cache the kernel would reclaim first doesn't count; the limit is `memory.max`. The three files are readable by any user (checked on the PC, systemd 257: `-r--r--r--`, and `-rw-r--r--` for `memory.max`), and `ProtectSystem=strict` leaves `/sys` readable. The working set never goes below zero, as in cAdvisor, from which kubelet takes it. A cgroup with no limit (`memory.max` is `max`) has no share to compare with: the working set is exported, the limit isn't, and the check isn't run for that process. Where `musterd` isn't in a cgroup of its own, it exports its resident size from `/proc/self/status` (`VmRSS`). Where the `surreal_cgroup` path doesn't exist (SurrealDB isn't that systemd unit), SurrealDB's memory isn't measured, since `musterd` doesn't know its process id; that doesn't stop `musterd` starting.
+- **On macOS** there are no cgroups, and launchd gives neither process a limit like `MemoryMax=`. `musterd` exports its own physical footprint (`proc_pid_rusage`'s `ri_phys_footprint`, the figure Activity Monitor shows), with no limit, so the check isn't run there. SurrealDB's footprint could be read the same way, since both run as the same user, but `musterd` doesn't know its process id, so it isn't measured; `ps -o rss= -p <pid>` gives it by hand. In this deployment the Mac is only the fallback host.
+
+#### Restarts
+
+A unit that the kernel kills at its `MemoryMax=`, or that crashes, is restarted by systemd (`Restart=always` for `musterd`, `Restart=on-failure` for `muster-surreal`), and nothing else shows it.
+
+- **What is read.** Each unit's `NRestarts`, the automatic restarts since its last other start (at boot, by hand, or a deploy's `systemctl start`, each of which resets it), and `ExecMainStartTimestamp`. A unit with `NRestarts` above 0 whose main process started within the hour restarted itself in the hour; that needs no history in `musterd`, so it holds across `musterd`'s own restart, which the health timer's first pass then reports.
+- **Why not `Result`.** systemd sets a unit's `Result` back to `success` on every start, an automatic restart included (`service_start` in systemd's `src/core/service.c`), so after the restart it no longer says `oom-kill`. Nor does the cgroup's `memory.events`: systemd removes the cgroup while the unit waits to restart, and its `oom_kill` count starts again at 0. The cause is in the journal instead, as the entry systemd writes when the run failed, with `UNIT_RESULT=oom-kill`, and the detail names it.
+- **Which journal is readable.** `musterd`'s entries are in your user journal, which `musterd` reads (`journalctl --user -u musterd`). `muster-surreal`'s are in the system journal, which only root and the `systemd-journal` and `adm` groups read, and `acruzgon` is in neither (checked on the PC on 2026-11-26), so for SurrealDB the detail says it restarted and gives `sudo journalctl -u muster-surreal` for the cause.
+- **On macOS,** launchd sets no memory limit like `MemoryMax=`, so there is no out-of-memory kill to name, and the check runs only under systemd: on Linux without it, and on macOS, it isn't run.
+
+### The health timer
+
+`musterd` runs the server's checks itself, every 60 seconds, and turns each change of a check's level into a `health` notice ([Notices](notices.md#health-notices)).
+
+- **Why in `musterd`.** It works the same under systemd, under launchd and started by hand, with nothing else to install, and needs no machine token on the server's host ([ADR 0007](decisions/0007-muster-outside-this-setup.md)). A systemd or launchd timer running `muster doctor` was the alternative: a unit for each service manager, and a CLI with a token on the server's host.
+- **What it sends.** A notice when a check's level changes: from `ok` to `warn` or `fail`, between `warn` and `fail`, and back to `ok`, once. A level that holds sends nothing more, however many passes see it. Warn counts as well as fail, since most quiet failures are warns. The checks over the hour window change level slowly by construction, so a check doesn't flap from pass to pass.
+- **What it remembers.** The last level of each check, in memory. After a restart every check starts at `ok`, so the first pass sends a notice for each check that isn't `ok`, once, with `ok` as the level it left, and nothing for one that is.
+- **What it can't see.** The CLI's own checks (reachability, versions, clock skew) and the rows for a server that is down (status 78, `243/CREDENTIALS`): a `musterd` that isn't running can send nothing. Agents meet those as exit 6 within 3 seconds (N7), and `muster doctor` on the server's host names the cause. A watchdog outside `musterd` (a systemd `OnFailure=` unit, or a timer on another host, that runs `muster doctor` and tells someone) isn't added now: it is an open item to revisit at Gate 3 ([Roadmap](roadmap.md#phase-3-rex-agent-integration)).
+- **What it refreshes.** The gauges that need a read, the unread inboxes, the memory and the backups' ages, are updated on each pass, so a scrape of `/metrics` makes no store read.
+
+### Not added
+
+- **No Prometheus or Grafana on the PC.** They would take memory and disk on a machine that is already over-committed: Muster's 2 GB (N9) sits beside the CI runners' shared budget and the PC's other work. `/metrics` stays the standard text format, so anyone can scrape it from another machine.
+- **No OpenTelemetry or distributed tracing.** There is one server and one database, so a request never crosses services; its `X-Request-Id`, echoed in the answer and written in `musterd`'s one log line for it, answers what a trace would.
 
 ## Install and update
 

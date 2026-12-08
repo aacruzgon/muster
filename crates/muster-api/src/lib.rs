@@ -1,6 +1,7 @@
 #![doc = include_str!("../README.md")]
 
 mod body;
+mod growing;
 mod operation;
 mod problem;
 mod response;
@@ -12,13 +13,14 @@ pub use body::{
     ImportFormat, LinkBody, MapRepoBody, NextClaimBody, NoteBody, ReleaseBody, RenewBody,
     ReopenBody, SubscribeBody, TokenAndForce,
 };
+pub use growing::Growing;
 pub use operation::{Method, OPERATIONS, Operation};
 pub use problem::{NotAProblem, Problem, ProblemError};
 pub use response::{
     CheckLevel, CheckResult, ClaimResponse, DoctorCheck, DoctorReport, EventPage, EventsParams,
     ExportLine, Graph, GraphParams, ImportParams, ImportReport, ListParams, ProjectList,
     ReadyParams, RenewResponse, SearchHitView, SearchParams, SearchResults, ServerStatus,
-    ShowParams, StreamItem, TaskDetail, TaskList,
+    ShowParams, StreamItem, TaskDetail, TaskList, UnsubscribeParams,
 };
 pub use view::{
     ActorView, BlockedView, ClaimView, HistoryView, LastClaimView, LinkView, NoteView, ProjectView,

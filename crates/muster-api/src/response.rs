@@ -11,6 +11,7 @@ use muster_core::{
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 
+use crate::Growing;
 use crate::body::ImportFormat;
 use crate::schema;
 use crate::view::{HistoryView, LinkView, NoteView, ProjectView, TaskView};
@@ -21,7 +22,7 @@ use crate::view::{HistoryView, LinkView, NoteView, ProjectView, TaskView};
 #[into_params(parameter_in = Query)]
 pub struct ReadyParams {
     /// One project, or every project.
-    #[param(value_type = Option<String>)]
+    #[param(value_type = Option<schema::ProjectKeyParam>, inline)]
     pub project: Option<muster_core::ProjectKey>,
     /// Only tasks with all of these labels; repeat the parameter for each.
     #[serde(default)]
@@ -37,17 +38,17 @@ pub struct ReadyParams {
 #[into_params(parameter_in = Query)]
 pub struct ListParams {
     /// One project, or every project.
-    #[param(value_type = Option<String>)]
+    #[param(value_type = Option<schema::ProjectKeyParam>, inline)]
     pub project: Option<muster_core::ProjectKey>,
     /// Any of these statuses; every status when absent. Repeat for each.
     #[serde(default)]
-    #[param(value_type = Vec<String>)]
+    #[param(value_type = Vec<schema::StatusParam>, inline)]
     pub status: BTreeSet<Status>,
     /// Only tasks with all of these labels; repeat for each.
     #[serde(default)]
     pub label: Vec<String>,
     /// Only tasks this agent holds (`muster list --mine` sends its own agent).
-    #[param(value_type = Option<String>)]
+    #[param(value_type = Option<schema::AgentIdParam>, inline)]
     pub claimed_by: Option<AgentId>,
 }
 
@@ -62,7 +63,7 @@ pub struct SearchParams {
     #[param(value_type = String, min_length = 1)]
     pub q: SearchText,
     /// One project, or every project.
-    #[param(value_type = Option<String>)]
+    #[param(value_type = Option<schema::ProjectKeyParam>, inline)]
     pub project: Option<muster_core::ProjectKey>,
     /// At most this many; 20 when absent.
     #[param(value_type = Option<u32>, minimum = 1)]
@@ -109,17 +110,27 @@ pub struct EventsParams {
 #[serde(deny_unknown_fields)]
 #[into_params(parameter_in = Query)]
 pub struct ImportParams {
-    /// The file's format.
+    /// The file's format; `muster` when absent.
     #[serde(default)]
-    #[param(value_type = Option<String>)]
+    #[param(value_type = Option<ImportFormat>, inline)]
     pub from: ImportFormat,
+}
+
+/// `DELETE /v1/subscriptions/{address}`'s query: which of the address's subscriptions
+/// to remove.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, IntoParams)]
+#[serde(deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
+pub struct UnsubscribeParams {
+    /// The project whose subscription ends; the one for every project when absent.
+    #[param(value_type = Option<schema::ProjectKeyParam>, inline)]
+    pub project: Option<muster_core::ProjectKey>,
 }
 
 /// `GET /v1/search`'s answer: one hit per task that has every word of the query
 /// somewhere in its title, body or notes, ranked by its summed BM25 score, highest
 /// first, then by id. The ranking is tested only against SurrealDB (roadmap S6).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
 pub struct SearchResults {
     /// The hits, best first.
     pub hits: Vec<SearchHitView>,
@@ -129,18 +140,16 @@ pub struct SearchResults {
 /// task, once, however many of its notes matched, with `matched` saying so.
 /// `matched` lists the fields in which any word was found.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
 pub struct SearchHitView {
     /// The task, without its claim token.
     pub task: TaskView,
     /// Where it matched.
     #[schema(schema_with = schema::search_fields)]
-    pub matched: BTreeSet<SearchField>,
+    pub matched: BTreeSet<Growing<SearchField>>,
 }
 
 /// A list of tasks: `ready` and `list`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
 pub struct TaskList {
     /// The tasks, without claim tokens.
     pub tasks: Vec<TaskView>,
@@ -149,7 +158,6 @@ pub struct TaskList {
 /// `GET /v1/tasks/{id}`: one task with its links, and its notes and history when
 /// asked for.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
 pub struct TaskDetail {
     /// The task.
     pub task: TaskView,
@@ -165,7 +173,6 @@ pub struct TaskDetail {
 
 /// `GET /v1/tasks/{id}/graph`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
 pub struct Graph {
     /// The task at the root.
     #[schema(schema_with = schema::task_id)]
@@ -176,7 +183,6 @@ pub struct Graph {
 
 /// `GET /v1/events`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
 pub struct EventPage {
     /// The events, in commit order.
     pub events: Vec<HistoryView>,
@@ -188,7 +194,6 @@ pub struct EventPage {
 /// One item of `GET /v1/stream` (`text/event-stream`). The SSE `id` is the event's
 /// id, and `cursor` resumes the stream (`Last-Event-ID`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
 pub struct StreamItem {
     /// Where the change feed stands after this change.
     pub cursor: String,
@@ -198,7 +203,6 @@ pub struct StreamItem {
 
 /// A granted claim: the only response that carries a token, and only to the claimer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
 pub struct ClaimResponse {
     /// The task.
     #[schema(schema_with = schema::task_id)]
@@ -222,7 +226,6 @@ pub struct ClaimResponse {
 
 /// A renewed lease.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
 pub struct RenewResponse {
     /// The new end of the lease.
     #[schema(schema_with = schema::timestamp)]
@@ -234,7 +237,6 @@ pub struct RenewResponse {
 
 /// `GET /v1/projects`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
 pub struct ProjectList {
     /// Every project.
     pub projects: Vec<ProjectView>,
@@ -242,7 +244,6 @@ pub struct ProjectList {
 
 /// `POST /v1/import`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
 pub struct ImportReport {
     /// Tasks created.
     #[schema(schema_with = schema::count)]
@@ -255,7 +256,11 @@ pub struct ImportReport {
     pub notes: u32,
 }
 
-/// One line of `GET /v1/export` (`application/x-ndjson`), and of a Muster import.
+/// One line of `GET /v1/export` (`application/x-ndjson`), and of a Muster import: a view
+/// with a `record` field naming which. The view is open, as every view is, so a line from
+/// a newer Muster reads here with the fields this version doesn't know ignored, and a
+/// value of a set that grew kept as [`Growing::Unknown`], which an import (Phase 4) can't
+/// store and must refuse.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case", tag = "record")]
 pub enum ExportLine {
@@ -271,7 +276,6 @@ pub enum ExportLine {
 
 /// `GET /v1/status`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
 pub struct ServerStatus {
     /// The API's major version.
     pub api_version: u16,
@@ -330,10 +334,10 @@ pub enum DoctorCheck {
 
 /// One doctor result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
 pub struct CheckResult {
     /// The check.
-    pub check: DoctorCheck,
+    #[schema(value_type = DoctorCheck)]
+    pub check: Growing<DoctorCheck>,
     /// How it came out.
     pub level: CheckLevel,
     /// What was found, in words.
@@ -342,7 +346,6 @@ pub struct CheckResult {
 
 /// `GET /v1/doctor`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
 pub struct DoctorReport {
     /// Every check, in the order of docs/operations.md.
     pub checks: Vec<CheckResult>,

@@ -38,7 +38,6 @@
     ]
   },
   "HistoryView": {
-    "additionalProperties": false,
     "description": "One change in a task's history. `before` and `after` never carry a token.",
     "properties": {
       "actor": {
@@ -104,7 +103,6 @@
     "type": "object"
   },
   "StreamItem": {
-    "additionalProperties": false,
     "description": "One item of `GET /v1/stream` (`text/event-stream`). The SSE `id` is the event's\nid, and `cursor` resumes the stream (`Last-Event-ID`).",
     "properties": {
       "cursor": {
