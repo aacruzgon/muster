@@ -60,7 +60,7 @@ pub struct GuardReading {
     pub check: ClockCheck,
     /// The newest stamp at or after the clock that the read reached, if any.
     pub newest: Option<Versionstamp>,
-    /// Whether the read stopped paging ([`GUARD_PAGES`]) before the end of the feed, so
+    /// Whether the read stopped paging (at `GUARD_PAGES` pages) before the end of the feed, so
     /// `newest` is the newest it reached, not the newest there is, and the lag is at least
     /// what [`ClockCheck::Behind`] says, as `muster_store::ClockReading::lag_is_lower_bound`
     /// says of the store's own reading. The verdict is exact either way: one stamp at or
@@ -117,7 +117,7 @@ pub async fn run<S: Store + 'static>(state: AppState<S>) -> anyhow::Result<()> {
 /// from a clock that was ahead of this one. The verdict is exact as long as the clock
 /// moves on at least a millisecond between a commit and the end of the read.
 ///
-/// It reads at most [`GUARD_PAGES`] pages; past them the lag is a lower bound
+/// It reads at most `GUARD_PAGES` pages of `GUARD_PAGE` change sets; past them the lag is a lower bound
 /// ([`GuardReading::lag_is_lower_bound`]), which the log line that shows the lag carries.
 ///
 /// # Errors
