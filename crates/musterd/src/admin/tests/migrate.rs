@@ -1,6 +1,7 @@
 //! `migrate`: from an empty database and an up-to-date one, refused while `musterd` runs,
 //! and every way it fails (docs/versioning.md, "Schema migrations").
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
 use muster_core::ExitCode;
@@ -161,17 +162,30 @@ async fn a_failed_export_migrates_nothing_and_leaves_no_file() {
     let Some((server, mut rig)) = empty().await else {
         return;
     };
-    // A password the server refuses.
+    // A password the server refuses: the sign-in fails before an export is begun, as it
+    // does for every command that connects as `muster_admin`.
     let admin = std::fs::read(rig.dir.path().join("admin.pass")).unwrap();
     rig.password("admin.pass", "wrong");
     let error = rig.run(Admin::Migrate).await.err();
+    assert_eq!(error.exit_code(), ExitCode::Unreachable, "{error}");
+    assert_eq!(rig.exports(), Vec::<PathBuf>::new());
+    assert_eq!(recorded(&server).await, json!([]));
+    std::fs::write(rig.dir.path().join("admin.pass"), admin).unwrap();
+
+    // An export that exits non-zero.
+    let failing = rig.dir.path().join("failing-surreal");
+    std::fs::write(&failing, "#!/bin/sh\necho 'export refused' >&2\nexit 1\n").unwrap();
+    std::fs::set_permissions(&failing, std::fs::Permissions::from_mode(0o755)).unwrap();
+    rig.env.surreal_bin = Some(failing);
+    let error = rig.run(Admin::Migrate).await.err();
+    assert_eq!(error.exit_code(), ExitCode::BadInput);
     let shown = chain(error);
     assert!(shown.contains("`surreal export` failed"), "{shown}");
+    assert!(shown.contains("export refused"), "{shown}");
     assert_eq!(rig.exports(), Vec::<PathBuf>::new());
     assert_eq!(recorded(&server).await, json!([]));
 
     // A binary that isn't there.
-    std::fs::write(rig.dir.path().join("admin.pass"), admin).unwrap();
     rig.env.surreal_bin = Some(rig.dir.path().join("no-surreal"));
     let error = rig.run(Admin::Migrate).await.err();
     assert_eq!(error.exit_code(), ExitCode::BadInput);
@@ -190,4 +204,15 @@ async fn without_a_home_there_is_nowhere_to_export_to() {
     let error = rig.run(Admin::Migrate).await.err();
     assert!(matches!(error, AdminError::NoHome), "{error}");
     assert_eq!(recorded(&server).await, json!([]));
+}
+
+/// SurrealDB not answering is exit 6, as for every other admin command that connects to it,
+/// and no export is begun.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreachable_database_is_exit_6_and_leaves_no_export() {
+    let rig = Rig::new("127.0.0.1:1");
+    rig.password("admin.pass", "anything");
+    let error = rig.run(Admin::Migrate).await.err();
+    assert_eq!(error.exit_code(), ExitCode::Unreachable, "{error}");
+    assert_eq!(rig.exports(), Vec::<PathBuf>::new());
 }

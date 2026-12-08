@@ -1,6 +1,6 @@
 //! `musterd admin migrate`: `musterd`'s side of the migration runner
 //! (`muster_store::migrate`; docs/versioning.md, "Schema migrations"). It refuses while
-//! `musterd` runs, takes an export, connects as `muster_admin` and applies the missing
+//! `musterd` runs, connects as `muster_admin`, takes an export and applies the missing
 //! migrations. A migration only goes forward, so the export, taken just before, is what
 //! undoes one.
 //!
@@ -30,13 +30,15 @@ const EXPORT_DIRECTORY: &str = ".local/share/muster/exports";
 pub(crate) async fn run(setup: &Setup, env: &Env, out: &mut impl Write) -> Result<(), AdminError> {
     require_stopped(env).await?;
     let password = setup.password(MUSTER_ADMIN)?;
+    // Signed in first, so a database that doesn't answer, or refuses the password, is exit
+    // 6 as for the other commands that connect to it, and no export is begun.
+    let options = setup.connect_options(MUSTER_ADMIN, &password);
+    let connection = Connection::open(&options).await?;
     let export = take_export(setup, env, &password).await?;
     write_line(
         out,
         format_args!("exported the database to {}", export.display()),
     )?;
-    let options = setup.connect_options(MUSTER_ADMIN, &password);
-    let connection = Connection::open(&options).await?;
     let report = migrate::migrate(&connection)
         .await
         .map_err(|source| AdminError::Migrate { export, source })?;
