@@ -99,6 +99,8 @@ Up to four workers run at once: after W0, S1, D1, C1 and T0 (or T1). The store l
 
 **Gate 1 passes** when the claim-race and racing-link tests pass against the real server (T2), and N2 and N3 latency are met from the Mac, against `musterd` and SurrealDB started by hand on the PC on a test namespace and port (the systemd units come in O1).
 
+- [ ] When Gate 1 passes, change both `phase: 1` labels in [`dependabot.yml`](../.github/dependabot.yml) to `phase: 2`.
+
 ## Phase 2: leases, safety and backups
 
 Three lanes, and a contract change, K14, merged before O2:
