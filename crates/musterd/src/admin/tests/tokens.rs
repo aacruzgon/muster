@@ -155,6 +155,27 @@ async fn the_first_token_creates_the_file_and_its_directory() {
     );
 }
 
+/// `musterd` is the machine of the events the server makes itself (docs/data-model.md), so
+/// no client may be given a token in its name.
+#[tokio::test]
+async fn the_servers_own_machine_is_never_given_a_token() {
+    let rig = Rig::new("127.0.0.1:1");
+    let path = rig.loaded().machine_tokens;
+    let tokens = written(&path);
+    let before = std::fs::read(&path).unwrap();
+    let _served = rig.serve(state(&rig), Arc::clone(&tokens)).await;
+    let ran = rig.run(rotate_command(muster_store::SERVER_MACHINE)).await;
+    assert_eq!(ran.out, "");
+    let error = ran.err();
+    assert_eq!(error.exit_code(), ExitCode::BadInput, "{error}");
+    assert!(chain(error).contains("reserved"));
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert_eq!(tokens.machines(), [machine("debian"), machine("mac")]);
+    // Nor by the call itself, whoever makes it.
+    assert!(rotate(&path, &tokens, &machine(muster_store::SERVER_MACHINE)).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+}
+
 #[tokio::test]
 async fn a_file_that_cant_be_written_leaves_the_old_token_working() {
     let rig = Rig::new("127.0.0.1:1");

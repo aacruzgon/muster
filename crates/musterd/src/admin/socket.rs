@@ -389,7 +389,7 @@ async fn answer<S: Store + 'static>(
                     tracing::info!(%machine, "rotated a machine token");
                     Reply::Rotated { token }
                 }
-                Err(error) => failed(ExitCode::Internal, &error),
+                Err(error) => failed(error.exit_code(), &error),
             }
         }
     }

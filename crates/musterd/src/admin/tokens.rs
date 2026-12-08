@@ -13,7 +13,7 @@ use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use muster_core::Machine;
+use muster_core::{ExitCode, Machine};
 use serde::{Deserialize, Serialize};
 
 use crate::admin::env::Env;
@@ -70,6 +70,10 @@ pub fn load_machine_tokens(path: &Path) -> Result<MachineTokens, TokenFileError>
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub(crate) enum RotateError {
+    /// The machine is `musterd`, the machine of the events the server makes itself
+    /// (docs/data-model.md), which no client may act as.
+    #[error("the machine name {0} is reserved for musterd's own events")]
+    Reserved(Machine),
     /// The operating system gave no random bytes.
     #[error("can't make a random token")]
     Random(#[source] getrandom::Error),
@@ -87,9 +91,21 @@ pub(crate) enum RotateError {
     },
 }
 
+impl RotateError {
+    /// The exit code `musterd admin` ends in: a reserved name is bad input, and anything
+    /// else is the server's own failure.
+    pub(crate) fn exit_code(&self) -> ExitCode {
+        match self {
+            Self::Reserved(_) => ExitCode::BadInput,
+            Self::Random(_) | Self::File(_) | Self::Write { .. } => ExitCode::Internal,
+        }
+    }
+}
+
 /// Gives `machine` a new token: writes the file at `path` with its hash, then swaps the hash
-/// in `tokens`. A machine with no token yet is added. If the file can't be written, `tokens`
-/// is left as it was, so the file and the server never disagree.
+/// in `tokens`. A machine with no token yet is added, but never `musterd`
+/// ([`muster_store::SERVER_MACHINE`]). If the file can't be written, `tokens` is left as it
+/// was, so the file and the server never disagree.
 ///
 /// It never waits, so a task dropped while it runs can't leave it half done. Two calls on
 /// the same file must not overlap; the admin socket serves one request at a time.
@@ -98,6 +114,9 @@ pub(crate) fn rotate(
     tokens: &MachineTokens,
     machine: &Machine,
 ) -> Result<MachineToken, RotateError> {
+    if machine.as_str() == muster_store::SERVER_MACHINE {
+        return Err(RotateError::Reserved(machine.clone()));
+    }
     let token = MachineToken::generate().map_err(RotateError::Random)?;
     let hash = TokenHash::of(token.expose());
     let next = MachineTokens::parse(&tokens.to_toml()?)?;
