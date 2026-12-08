@@ -1,0 +1,28 @@
+[package]
+name = "xtask"
+description = "Muster's build tasks, run as `cargo xtask <task>`."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+muster-core.workspace = true
+muster-api.workspace = true
+# The document's paths are built with utoipa's types around muster-api's schemas, and
+# `yaml` writes it out.
+utoipa = { workspace = true, features = ["yaml"] }
+serde_json.workspace = true
+clap.workspace = true
+anyhow.workspace = true
+# The diff `openapi --check` prints.
+similar = "2.7.0"
+
+[dev-dependencies]
+# Reads openapi.yaml back; the same YAML crate utoipa writes it with.
+yaml_serde = "0.10.4"
+proptest.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true
