@@ -1,15 +1,139 @@
 # Gate 1: N2 and N3 latency from the Mac
 
-**Verdict after the second run: N3 is met, N2 is not, so Gate 1 still doesn't pass.** The second run ([below](#second-run-after-the-status-index-with-airdrop-off)) measured `e8715df`, with migration 0002's status index, on freshly seeded data at the same N4 scale, with AirDrop set to "No One" on the Mac. From the Mac, the CLI's p95 is now 31 to 33 ms for `show`, 31 to 33 ms for claim and 32 to 35 ms for close, so `show` meets N2 and claim and close meet N3. `ready` is 106 to 107 ms, against N2's 50 ms:
+**Verdict after the third run: N2 and N3 are met from the Mac, so Gate 1 passes.** The third run ([below](#third-run-after-the-equality-pair-rewrite)) measured `fe61ee4`, in which in-project `ready` and `claim --next` seek `task_status` by project and status ([#103](https://github.com/aacruzgon/muster/pull/103)), on freshly seeded data at N4's scale, with AirDrop set to "No One" on the Mac. From the Mac, in two runs, the CLI's p95 is 38.6 and 47.8 ms for `ready` in one project, 32.4 and 27.4 ms for `show`, 30.0 and 31.9 ms for claim, and 35.0 and 35.3 ms for close:
+
+- **In-project `ready` takes 11 to 12 ms in `musterd` at p95,** down from 57 to 61 ms. From the PC, the CLI's p95 is 13.0 ms.
+- **Run 2's `ready` is 2.2 ms inside N2.** `musterd`'s time was the same in both runs; the Mac and its link made the difference ([below](#against-the-targets-third-run)).
+- **N2's `ready` is judged per project,** by the user's decision of 2026-12-09, since agents always pass `--project`. `ready` across every project took 219 ms through the CLI from the Mac. It isn't part of the gate; it is [#102](https://github.com/aacruzgon/muster/issues/102).
+
+The second and first runs are kept below as they were measured.
+
+## Third run: after the equality-pair rewrite
+
+### Conditions and versions (third run)
+
+| | Mac (client) | PC (server, and second client) |
+| --- | --- | --- |
+| Machine | Apple M3 Pro, macOS 27.2.1, Wi-Fi (`en0`), AirDrop set to "No One" (`com.apple.sharingd` `DiscoverableMode` is `Off`) | AMD Ryzen 7 5800X, 62 GB, Debian 13, wired |
+| Software | `muster` built `--release` from `fe61ee4`, rustc 1.99.1, Python 3.15.2 | `musterd` and `muster` built `--release` from `fe61ee4`; SurrealDB `4.0.1 for linux on x86_64`; Python 3.13.5 |
+| Path | Tailscale, direct to `192.168.40.89:41641` (no relay), as in the earlier runs | |
+
+- **The server** was started as before ([the start script](#the-start-script)), under `~/gate1-run3` on ports 18171 and 7171, with `define-users`' statements sent to `/sql` as root. `musterd admin migrate` applied `0001_init` and `0002_task_status_first`, so the database was at schema 2; the rewrite is in the queries, not in a migration. SurrealDB, `musterd`, the seed and the build loop ran under recorded pids, and each was stopped by its pid or had ended. The directory, 5.8 GB, was deleted afterwards.
+- **The data** was made the same way. `latency.py seed` from the PC built `tp01` to `tp04` (500 tasks each), then `lt01` to `lt50` (10,000 each): 1,049,750 writes in 26.2 minutes with 16 workers. The data directory was 4.9 GB, and SurrealDB's resident size was 807 MiB.
+- **The seed's links fell short.** `seed` checks its creates and closes, but not its links or notes. Of its 27,592 link writes, `musterd` answered 9,883 Busy (503) and refused 407 (422). So the database held 15,388 `parent_of` links where the seed asked for about 25,000, and 1,914 `blocks` links of about 2,500; in `lt20`, 34 of the 550 open tasks were blocked rather than 50. The refusals are expected: each epic's ten children are drawn at random from the project, and a task drawn by two epics can't have two parents. The Busy answers come from `counter:graph`, which every link change bumps so that two link changes always conflict ([Concurrency](../concurrency.md#write-skew-and-how-each-rule-avoids-it)): the seed's 16 workers link in different projects, but all of them write that one record. #104's audit reproduced it on a scratch server on `fe61ee4`, with 16 projects of 1,000 tasks and 16 workers: 326 of 880 link writes were answered Busy, and none of the 1,584 note writes made alongside them. With one worker, none of 220 was. With the bump taken out of a throwaway build, none of 880 was. The earlier runs' logs were deleted, so whether their data had the same shortfall isn't known. It doesn't change what was measured: in-project `ready` seeks the project's 550 live tasks either way, and a page holds 20. The audit timed `ready` over HTTP on the PC on a 10,000-task project with every link, then with its links thinned to this run's share (312 `parent_of` of 489, 34 `blocks` of 50): its p95 went from 10.5 to 10.4 ms, while a second project left whole stayed at 10.6 ms.
+- **Projects.** Mac run 1 used `lt01` to `lt06` and run 2 used `lt07` to `lt12`. The PC's run used `lt13` to `lt18`, the information rows `lt19`, and the contention runs `lt21` to `lt27`, each claimer count on a fresh project. `ready` was timed on each run's first project.
+- **The Mac's link.** 600 pings 50 ms apart to the PC's LAN address were sent before and after each Mac run. 0 to 3 of them (0 to 0.5%) came back after more than 20 ms, with a p95 of 6.0 to 7.8 ms and a maximum of 31.8 ms. After the information rows, 13 did (2.2%), all in one burst of 0.9 s with a maximum of 38 ms. AWDL's every-524 ms pattern didn't come back.
+- **Load.** The PC's load was 0.3 to 1.1 during the measurement runs, and the Mac's was 3.4 to 6.7. No CI job (`Runner.Worker`) or cargo build was seen in any 10-second probe of any run, except the deliberate builds of the [loaded contention runs](#claims-under-contention-third-run). A CI job had run on the PC from before 16:27 to 16:31, before `musterd` was built. The clock guard ([#98](https://github.com/aacruzgon/muster/issues/98)) didn't trip in the 55 minutes `musterd` ran.
+- **The tool** gained `measure --ready-limit`, the page `ready` asks for, for the [information rows](#information-rows-not-part-of-the-gate). Everything else ran as in the second run.
+
+### Results (third run)
+
+Each command was run 1,000 times after 50 untimed warm-ups, with the same paths as before: **HTTP** is the request alone, **CLI** is the `muster` process, and **Server** is `musterd`'s `latency_us` for the CLI's requests (from the Mac) or the HTTP ones (from the PC). Times are in ms, as p50 / p95 / p99 / max. Every call succeeded.
+
+**From the Mac.** Run 1 ran from 16:58 to 17:03 and run 2 from 17:04 to 17:09 (America/Toronto, 2026-12-09).
+
+| Command | Path | Run 1 | Run 2 | Target (p95) |
+| --- | --- | --- | --- | --- |
+| `ready` | HTTP | 22.2 / **28.5** / 34.9 / 73.3 | 25.9 / **34.1** / 48.5 / 99.6 | 50 |
+| `ready` | CLI | 32.4 / **38.6** / 51.1 / 118.9 | 37.6 / **47.8** / 60.0 / 145.3 | 50 |
+| `ready` | server | 10.5 / 11.2 / 12.1 / 97.2 | 11.0 / 11.9 / 12.8 / 94.8 | |
+| `show` | HTTP | 13.8 / **21.2** / 28.1 / 121.9 | 14.2 / **20.9** / 30.5 / 94.9 | 50 |
+| `show` | CLI | 20.7 / **32.4** / 66.9 / 107.1 | 20.2 / **27.4** / 34.2 / 105.2 | 50 |
+| `show` | server | 4.9 / 5.2 / 6.0 / 89.9 | 4.8 / 5.2 / 5.4 / 84.2 | |
+| claim | HTTP | 12.6 / **18.0** / 24.0 / 124.2 | 12.7 / **19.3** / 28.1 / 124.2 | 100 |
+| claim | CLI | 23.3 / **30.0** / 37.5 / 111.8 | 23.2 / **31.9** / 42.4 / 118.5 | 100 |
+| claim | server | 3.4 / 3.8 / 5.1 / 87.7 | 3.4 / 3.8 / 5.0 / 87.6 | |
+| close | HTTP | 15.3 / **22.1** / 497.6 / 674.1 | 15.2 / **24.0** / 57.7 / 583.4 | 100 |
+| close | CLI | 25.5 / **35.0** / 47.4 / 145.2 | 25.6 / **35.3** / 47.3 / 68.2 | 100 |
+| close | server | 4.0 / 5.1 / 5.9 / 85.1 | 4.0 / 5.2 / 6.4 / 619.4 | |
+| CLI start (`muster --version`) | | 2.7 / 2.9 / 3.5 / 15.2 | 2.8 / 3.0 / 3.6 / 8.0 | 20 (N9) |
+
+**From the PC.** The run went from 17:09 to 17:11, on the server host.
+
+| Command | HTTP | CLI | Server | Target (p95) |
+| --- | --- | --- | --- | --- |
+| `ready` | 11.0 / **11.6** / 11.9 / 15.3 | 12.5 / **13.0** / 13.1 / 14.2 | 10.8 / 11.3 / 11.7 / 15.1 | 50 |
+| `show` | 4.9 / **5.2** / 5.3 / 6.0 | 6.2 / **6.5** / 6.7 / 48.5 | 4.7 / 5.0 / 5.2 / 6.5 | 50 |
+| claim | 3.3 / **3.5** / 3.6 / 5.0 | 4.7 / **4.9** / 5.0 / 5.4 | 3.1 / 3.3 / 3.5 / 29.6 | 100 |
+| close | 5.6 / **6.7** / 7.1 / 10.8 | 5.4 / **6.4** / 6.7 / 7.4 | 5.4 / 6.5 / 6.9 / 10.6 | 100 |
+| CLI start | | 0.9 / 1.0 / 1.0 / 1.0 | | 20 (N9) |
+
+### The three runs side by side
+
+p95 in ms: two Mac runs each (the first run's runs 1 and 3, then runs 1 and 2), and the PC's one run each.
+
+| Command | Path | First, Mac | Second, Mac | Third, Mac | First, PC | Second, PC | Third, PC | Target |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `ready` | CLI | 160.3, 160.5 | 105.8, 106.6 | **38.6, 47.8** | 50.0 | 62.7 | **13.0** | 50 |
+| `ready` | HTTP | 132.5, 137.0 | 72.9, 83.1 | 28.5, 34.1 | 48.0 | 60.8 | 11.6 | |
+| `ready` | server | 53.7, 49.8 | 56.7, 59.6 | 11.2, 11.9 | 47.6 | 60.5 | 11.3 | |
+| `show` | CLI | 106.6, 105.2 | 31.6, 32.5 | **32.4, 27.4** | 6.6 | 6.5 | 6.5 | 50 |
+| `show` | HTTP | 22.2, 29.7 | 19.7, 22.3 | 21.2, 20.9 | 5.1 | 5.2 | 5.2 | |
+| claim | CLI | 111.5, 107.3 | 31.1, 33.4 | **30.0, 31.9** | 5.0 | 4.9 | 4.9 | 100 |
+| claim | HTTP | 25.3, 24.6 | 18.3, 18.1 | 18.0, 19.3 | 3.4 | 3.5 | 3.5 | |
+| close | CLI | 111.5, 116.0 | 31.7, 35.4 | **35.0, 35.3** | 6.3 | 6.4 | 6.4 | 100 |
+| close | HTTP | 37.3, 102.5 | 23.6, 23.1 | 22.1, 24.0 | 6.5 | 6.7 | 6.7 | |
+| CLI start | | 2.9, 2.9 | 2.9, 2.9 | 2.9, 3.0 | 1.0 | 1.0 | 1.0 | 20 (N9) |
+
+### Against the targets (third run)
+
+| Target | From the Mac (CLI) | From the PC (CLI) |
+| --- | --- | --- |
+| N2 `ready` in one project < 50 ms p95 | met (38.6 and 47.8 ms) | met (13.0 ms) |
+| N2 `show` < 50 ms p95 | met (32.4 and 27.4 ms) | met (6.5 ms) |
+| N3 claim < 100 ms p95 | met (30.0 and 31.9 ms) | met (4.9 ms) |
+| N3 close < 100 ms p95 | met (35.0 and 35.3 ms) | met (6.4 ms) |
+| N9 CLI start < 20 ms | met (2.9 and 3.0 ms) | met (1.0 ms) |
+
+N2 and N3 are met from the Mac in both runs, and T2's half was met by [#91](https://github.com/aacruzgon/muster/pull/91), so Gate 1 passes.
+
+- **`ready` is the row with the least room.** `musterd` took 11.2 and 11.9 ms at p95 in the two runs, so the 9 ms between the CLI's p95s is on the Mac's side: the HTTP row moved by 5.6 ms too. The Mac's own share, the process and its connection over Wi-Fi, is 27 to 36 ms at p95. The same row on `lt19`, ten minutes after run 2, took 40.8 ms ([below](#information-rows-not-part-of-the-gate)), so three measurements of it are 38.6, 47.8 and 40.8 ms.
+- **A page of 10 wouldn't buy room.** It halves the answer, but neither `musterd`'s time nor the CLI's changed measurably ([below](#information-rows-not-part-of-the-gate)).
+- **The second run's estimate held.** It put `ready` from the Mac at about 45 to 50 ms at p95 with the rewrite and from the PC at about 15 ms ([below](#where-readys-time-goes-now)). The query turned out faster than its 8.9 ms probe, which was timed on a different seed: `musterd` spent 11 to 12 ms on the whole request.
+
+### Information rows (not part of the gate)
+
+From the Mac on `lt19`, 1,000 calls after 50 warm-ups each, from 17:12 to 17:21, with the PC's load at 0.2 to 1.1. The answer is the HTTP body's size. Times are in ms, as p50 / p95 / p99 / max, with the server's time for the CLI's requests.
+
+| Command | Answer | HTTP | CLI | Server |
+| --- | --- | --- | --- | --- |
+| `ready --project lt19 --limit 10` | 6,539 bytes (10 tasks) | 22.2 / **30.5** / 42.7 / 148.7 | 32.2 / **39.3** / 54.8 / 275.2 | 10.9 / 11.5 / 13.7 / 94.0 |
+| `ready --project lt19` (20 tasks, the default) | 11,989 bytes | 22.8 / **29.2** / 35.2 / 132.1 | 32.9 / **40.8** / 55.8 / 121.4 | 11.0 / 11.5 / 12.2 / 90.3 |
+| `ready`, every project (20 tasks) | 12,642 bytes | 182.8 / **196.6** / 206.1 / 290.0 | 204.0 / **219.2** / 239.9 / 293.5 | 166.7 / 180.9 / 192.8 / 245.4 |
+
+- **The page size doesn't matter at this scale.** Ten tasks instead of twenty saved 5.4 KB and nothing measurable in time: 1.5 ms at the CLI's p95, the other way at the HTTP p95, and the same in `musterd`.
+- **`ready` across every project costs 181 ms in `musterd` at p95,** where the second run timed its query at 137.5 ms in SurrealDB. `READY_EVERYWHERE` still uses the `IN` form; that is [#102](https://github.com/aacruzgon/muster/issues/102).
+
+### Write stalls, third run
+
+The stalls of [#101](https://github.com/aacruzgon/muster/issues/101) were still there, as in the second run ([below](#write-stalls-are-surrealdb-answering-late)), and weren't investigated further. In each Mac run, 30 and 33 of the HTTP-close group's 2,100 writes took more than 300 ms in `musterd` (at most 665 and 676 ms), the CLI-close groups had one each (492 and 619 ms), and the claim-and-release groups had none. They show in run 1's HTTP close p99 (497.6 ms) and run 2's server close maximum (619 ms), not in any p95 or any CLI row's p99. The PC's run had none in 8,400 writes. In the contention runs, 8 to 27 of each row's 590 to 800 writes stalled.
+
+### Claims under contention, third run
+
+`latency.py contend` was run as before ([below](#claims-under-contention-again)): `muster claim --project <p> --json` from the Mac, each claimer count on a fresh project, 400 claims per row quiet and 300 under release builds of `musterd` run back to back (`CARGO_BUILD_JOBS=8`, a throwaway target directory; three builds ended at 17:24:33, 17:25:11 and 17:25:46, while the loaded rows ran from 17:24:16 to 17:25:07). The rows now take only 5 to 28 seconds each, so the 10-second probes took 2 to 4 samples per row; a cargo build was seen in every probe of the loaded rows. Times are in ms.
+
+| Claimers | PC | Client time | Busy | > 1 s | Server time of the won claims |
+| --- | --- | --- | --- | --- | --- |
+| 1 | quiet (load 0.5 to 0.6) | 32.6 / 42.8 / 503.5 / 508.8 | 0 of 400 | 0 | 8.8 / 10.2 / 482.2 / 488.0 |
+| 2 | quiet (0.6 to 0.8) | 26.9 / 40.5 / 499.9 / 555.5 | 0 of 400 | 0 | 9.0 / 15.5 / 420.4 / 515.1 |
+| 5 | quiet (0.7 to 0.8) | 29.4 / 322.0 / 556.3 / 843.8 | 11 of 400 (2.8%) | 0 | 12.2 / 187.1 / 542.4 / 626.6 |
+| 10 | quiet (0.8 to 1.0) | 49.9 / 331.0 / 381.7 / 537.4 | 42 of 400 (10.5%) | 0 | 31.8 / 287.5 / 338.4 / 487.5 |
+| 1 | builds (load 2.9 to 4.6) | 46.4 / 84.9 / 610.1 / 965.3 | 0 of 300 | 0 | 17.5 / 29.1 / 576.3 / 931.2 |
+| 2 | builds (4.6 to 5.9) | 43.0 / 77.0 / 648.7 / 736.2 | 0 of 300 | 0 | 18.8 / 56.5 / 601.9 / 717.2 |
+| 5 | builds (5.9 to 6.8) | 50.9 / 336.8 / 416.4 / 464.7 | 10 of 300 (3.3%) | 0 | 23.7 / 179.0 / 400.2 / 428.7 |
+
+- **Busy fell to a quarter of the second run's or less.** Quiet, it was 0% with 2 claimers (4.2% in the second run, 0.25% in the first), 2.8% with 5 (19.0%, 11.8%) and 10.5% with 10 (42.2%, 35.5%). Under the builds it was 0% with 2 (4.3%, 4.3%) and 3.3% with 5 (19.7%, 16.7%). Each attempt reads its candidates inside its transaction, and that read now seeks the project's live tasks instead of its whole history, so the window for a conflict is narrower.
+- **An uncontended `claim --next` takes 8.8 ms in `musterd`** at p50 (59 ms in the second run, 47 in the first), and 17.5 ms under the builds (91, 86).
+- **No CLI call took more than 1 s,** quiet or loaded (the second run had 5 of 1,600 and 4 of 900; the first, 3 and 2). A call over 1 s of client time is the only kind whose 1 s attempt could have fired, so this count is an upper bound on the CLI's retries. The slowest claim inside `musterd` took 931 ms, under the builds; the store's 2 s budget was never near.
+- **The p99s of 400 to 650 ms are the write stalls,** now that the read is short: 8 to 27 writes per row took over 300 ms in `musterd`, and an uncontended claim otherwise takes about 10 ms.
+- The PC's load reached 6.8, and the Mac's reached 10.9 with 5 and 10 claimers, from their `muster` processes. [#90](https://github.com/aacruzgon/muster/issues/90)'s 27 to 100 wasn't reproduced.
+
+## Second run: after the status index, with AirDrop off
+
+**Second run's verdict: N3 met, N2 not.** The second run measured `e8715df`, with migration 0002's status index, on freshly seeded data at the same N4 scale, with AirDrop set to "No One" on the Mac. From the Mac, the CLI's p95 was 31 to 33 ms for `show`, 31 to 33 ms for claim and 32 to 35 ms for close, so `show` met N2 and claim and close met N3. `ready` was 106 to 107 ms, against N2's 50 ms:
 
 - **The Mac's Wi-Fi tail is gone.** With AirDrop off, the CLI's p95 for `show`, claim and close fell from 105 to 116 ms to 31 to 35 ms.
 - **In-project `ready` was slower than the first run measured.** At p95, `musterd` spent 57 to 61 ms on it, up from 48 to 54 ms. Both runs used the same seed generator on separate databases. On one database, the audit found the status index neutral or faster. The `IN` form still read every task key in the project. The equality-pair probe took 8.9 ms, and a proxy estimated `ready` from the Mac at about 45 to 50 ms at p95 with the rewrite. [Query plans and timings](#where-readys-time-goes-now)
-
-The equality-pair rewrite has landed for in-project `ready` and `claim --next`. Gate 1's third measurement is pending.
-
-The first run is kept below as it was measured.
-
-## Second run: after the status index, with AirDrop off
 
 ### Conditions and versions
 
@@ -107,7 +231,7 @@ N3 is met and N2 isn't, so Gate 1 doesn't pass, and the roadmap's Gate 1 line st
 
 - **The second run's plan read the whole project's history.** With `status IN [...]` and migration 0002, `EXPLAIN` of `READY_IN_PROJECT` showed a `BitmapAnd` of `task_status` at `[project:lt20]` (all 10,000 project keys) and a `BitmapOr` of `task_status_first` at `['open']` and `['in_progress']` (every project's live keys). Before 0002, the first run's plan read all 10,000 project keys and filtered them. `CANDIDATES_IN_PROJECT` used the same plan in each run.
 - **The equality pairs read only the project's live tasks.** The planner uses a `UnionIndexScan` of `task_status` at `[project:lt20, 'open']` and `[project:lt20, 'in_progress']`. The audit reproduced the new plan and checked that both queries return the same pages as the `IN` form. [#100 audit](https://github.com/aacruzgon/muster/pull/100#issuecomment-7565062557)
-- **The Mac's share once the query is fast.** From the Mac, the CLI's `ready` takes about 50 ms more than `musterd`'s time at p95, and its answer is 12 KB (20 tasks). As a proxy for `ready` with a cheap query, `muster list --project tpNN --status open --json` was timed 1,000 times from the Mac after 50 warm-ups. That answer is 17 KB, from a 500-task project, with 4.5 / 4.9 ms of server time at p50 / p95. It took **31.7 / 39.7 / 64.0 / 179.4 ms**. Adding the rewrite's ~9 ms puts `ready` from the Mac at roughly 45 to 50 ms at p95: within N2, but only just. It would need measuring once the rewrite exists. From the PC it would be about 15 ms.
+- **The Mac's share once the query is fast.** From the Mac, the CLI's `ready` takes about 50 ms more than `musterd`'s time at p95, and its answer is 12 KB (20 tasks). As a proxy for `ready` with a cheap query, `muster list --project tpNN --status open --json` was timed 1,000 times from the Mac after 50 warm-ups. That answer is 17 KB, from a 500-task project, with 4.5 / 4.9 ms of server time at p50 / p95. It took **31.7 / 39.7 / 64.0 / 179.4 ms**. Adding the rewrite's ~9 ms puts `ready` from the Mac at roughly 45 to 50 ms at p95: within N2, but only just. From the PC it would be about 15 ms. The [third run](#third-run-after-the-equality-pair-rewrite) measured it with the rewrite: 38.6 and 47.8 ms from the Mac, and 13.0 ms from the PC.
 
 ### Write stalls are SurrealDB answering late
 

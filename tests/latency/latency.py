@@ -271,38 +271,75 @@ def seed_project(args, token, key, rng):
         writes += 1
         if st not in (200, 201):
             raise RuntimeError(f"close {tid}: {st} {t}")
-    # Children for each epic, from both closed and open tasks.
+    # Children for each epic, from both closed and open tasks. A child drawn by two epics
+    # can't take a second parent, so a few are refused (422) by design.
+    tally = {}
     for e in epics:
         for child in rng.sample(ids, min(len(ids), 10)):
-            st, _, _, _ = api.call("POST", f"/tasks/{e}/links", {"kind": "parent_of", "to": child})
-            writes += 1
+            writes += seed_write(args, api, tally, "parent_of", f"/tasks/{e}/links",
+                                 {"kind": "parent_of", "to": child})
     # A tenth of the open tasks blocked by another open task (a chain never cycles: the
     # blocker is always older).
     for k in range(1, len(open_ids), 10):
-        st, _, _, _ = api.call("POST", f"/tasks/{open_ids[k - 1]}/links",
-                               {"kind": "blocks", "to": open_ids[k]})
-        writes += 1
+        writes += seed_write(args, api, tally, "blocks", f"/tasks/{open_ids[k - 1]}/links",
+                             {"kind": "blocks", "to": open_ids[k]})
     # Notes on one task in ten.
     for tid in rng.sample(ids, len(ids) // 10):
-        api.call("POST", f"/tasks/{tid}/notes",
-                 {"kind": rng.choice(("progress", "finding")), "body": text(rng, rng.randint(8, 40))})
-        writes += 1
-    return key, writes
+        writes += seed_write(args, api, tally, "note", f"/tasks/{tid}/notes",
+                             {"kind": rng.choice(("progress", "finding")),
+                              "body": text(rng, rng.randint(8, 40))})
+    return key, writes, tally
+
+
+def seed_write(args, api, tally, what, path, body):
+    """One link or note write, retried with backoff while it is answered Busy (every link
+    change in the database bumps `counter:graph`, so links from parallel workers conflict
+    even across projects; docs/concurrency.md). Its outcome is counted in `tally[what]`:
+    `ok`, `busy` (still Busy after `--busy-retries`), or the HTTP status it was refused
+    with; `retried` counts the Busy answers that a retry got past. Returns the writes made."""
+    t = tally.setdefault(what, {})
+    for attempt in range(args.busy_retries + 1):
+        st, b, _, _ = api.call("POST", path, body)
+        if 200 <= st < 300:
+            outcome = "ok"
+            break
+        if exit_code_of(st, b) != BUSY:
+            outcome = str(st)
+            break
+        outcome = "busy"
+        if attempt < args.busy_retries:
+            t["retried"] = t.get("retried", 0) + 1
+            time.sleep(random.uniform(0.05, 0.25) * (1 << min(attempt, 4)))
+    t[outcome] = t.get(outcome, 0) + 1
+    return 1
+
+
+def fmt_tally(tally):
+    return "; ".join(f"{what} " + ", ".join(f"{k} {v}" for k, v in sorted(t.items()))
+                     for what, t in sorted(tally.items()))
 
 
 def cmd_seed(args):
     token = read_token(args.token)
     keys = [f"{args.prefix}{i:02d}" for i in range(args.first, args.first + args.projects)]
-    start, done, writes = time.time(), 0, 0
+    start, done, writes, total = time.time(), 0, 0, {}
     with cf.ThreadPoolExecutor(args.workers) as pool:
         futures = [pool.submit(seed_project, args, token, k, random.Random(k)) for k in keys]
         for f in cf.as_completed(futures):
-            key, w = f.result()
+            key, w, tally = f.result()
             done += 1
             writes += w
+            for what, t in tally.items():
+                for k, v in t.items():
+                    total.setdefault(what, {})[k] = total.setdefault(what, {}).get(k, 0) + v
             el = time.time() - start
             print(f"{key} done: {done}/{len(keys)} projects, {writes} writes, "
-                  f"{writes / el:.0f} writes/s, {el:.0f} s", flush=True)
+                  f"{writes / el:.0f} writes/s, {el:.0f} s; {fmt_tally(tally)}", flush=True)
+    print(f"links and notes: {fmt_tally(total)}", flush=True)
+    lost = sum(t.get("busy", 0) for t in total.values())
+    if lost:
+        print(f"WARNING: {lost} link or note writes were still Busy after "
+              f"{args.busy_retries} retries, so the data is short of the mix", flush=True)
 
 
 # ---- measure ----------------------------------------------------------------------------
@@ -336,21 +373,24 @@ def measure_one(args, api, pool, command, via, agent, samples):
     """`samples` timed calls of `command` by `via`. A claim is followed by an untimed release
     (by http) so the next one finds work; a close is preceded by an untimed claim."""
     out, setup_failures = [], []
-    project_query = {"project": args.project[0], "limit": 20}
+    limit = args.ready_limit
+    project_query = {"project": args.project[0], "limit": limit}
+    # The CLI's own default is 20; any other page is passed as `--limit`.
+    limit_args = [] if limit == 20 else ["--limit", str(limit)]
     while len(out) < samples and len(setup_failures) < samples:
         if command == "ready":
             if via == "http":
                 st, b, s, _ = api.call("GET", "/ready", query=project_query)
                 out.append((s, exit_code_of(st, b)))
             else:
-                rc, _, s = run_cli(args, ["ready", "--project", args.project[0]], agent)
+                rc, _, s = run_cli(args, ["ready", "--project", args.project[0], *limit_args], agent)
                 out.append((s, rc))
         elif command == "ready-all":  # no project: every project's ready tasks
             if via == "http":
-                st, b, s, _ = api.call("GET", "/ready", query={"limit": 20})
+                st, b, s, _ = api.call("GET", "/ready", query={"limit": limit})
                 out.append((s, exit_code_of(st, b)))
             else:
-                rc, _, s = run_cli(args, ["ready"], agent)
+                rc, _, s = run_cli(args, ["ready", *limit_args], agent)
                 out.append((s, rc))
         elif command == "show":
             tid = random.choice(pool.any)
@@ -426,6 +466,7 @@ def cmd_measure(args):
                 for _, rc in timed:
                     codes[rc] = codes.get(rc, 0) + 1
                 rec = {"kind": "measure", "run": run_id, "command": command, "via": via,
+                       "ready_limit": args.ready_limit,
                        "agent": f"{args.machine}:{agent}", "server": args.server,
                        "start": t0, "end": t1, "conditions": cond, "exit_codes": codes,
                        "samples_s": [s for s, _ in timed], "stats_ok_ms": stats_ms(ok)}
@@ -433,7 +474,8 @@ def cmd_measure(args):
                 f.flush()
                 results.append(rec)
                 flag = "  DIRTY (CI job seen)" if cond["dirty"] else ""
-                print(fmt_row(f"{command} via {via}", rec["stats_ok_ms"],
+                page = f" --limit {args.ready_limit}" if command.startswith("ready") and args.ready_limit != 20 else ""
+                print(fmt_row(f"{command}{page} via {via}", rec["stats_ok_ms"],
                               f"  codes {codes}  load mac {cond['mac_load']} pc {cond['pc_load']}{flag}"),
                       flush=True)
 
@@ -621,6 +663,8 @@ def main():
     p.add_argument("--tasks", type=int, default=10000, help="per project; N4: 10,000")
     p.add_argument("--open-fraction", type=float, default=0.05, help="tasks left open")
     p.add_argument("--workers", type=int, default=16)
+    p.add_argument("--busy-retries", type=int, default=8,
+                   help="retries of a link or note write answered Busy (0: none)")
     p.set_defaults(func=cmd_seed)
 
     def runs(p):
@@ -639,6 +683,8 @@ def main():
     p.add_argument("--via", default="http,cli")
     p.add_argument("--samples", type=int, default=1000)
     p.add_argument("--warmup", type=int, default=50)
+    p.add_argument("--ready-limit", type=int, default=20,
+                   help="the page `ready` and `ready-all` ask for; the CLI's default is 20")
     p.set_defaults(func=cmd_measure)
 
     p = sub.add_parser("contend")
