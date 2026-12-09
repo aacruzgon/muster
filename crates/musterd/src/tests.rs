@@ -414,12 +414,23 @@ fn the_command_surface_is_declared_and_parses() {
 
 #[test]
 fn admin_commands_dispatch_into_the_admin_module() {
-    let cli = Cli::try_parse_from(["musterd", "admin", "migrate"]).unwrap();
+    let config = "/nonexistent/musterd.toml";
+    let args = [
+        "musterd",
+        "--config",
+        config,
+        "admin",
+        "verify",
+        "--manifest",
+        "m.json",
+    ];
+    let cli = Cli::try_parse_from(args).unwrap();
     let Command::Admin(command) = cli.command else {
         panic!("not an admin command");
     };
+    // The command reached the admin module, which reads the configuration first.
     let err = admin::run(&command, &cli.config).unwrap_err();
-    assert!(err.to_string().contains("D5"), "{err}");
+    assert!(format!("{err:#}").contains(config), "{err:#}");
 }
 
 // ---- The health checks --------------------------------------------------------------
@@ -782,11 +793,15 @@ fn a_background_task_that_ends_stops_the_server_with_a_reason() {
 
 #[tokio::test]
 async fn the_background_task_stubs_wait_until_the_server_stops() {
+    let runtime = tempfile::tempdir().unwrap();
+    let env = admin::Env::from_vars(|name| {
+        (name == "XDG_RUNTIME_DIR").then(|| runtime.path().as_os_str().to_owned())
+    });
     let state = AppState::new(Arc::new(StatusOnly::new(StatusIs::Down)), config());
     let tokens = Arc::new(tokens());
     let wait = Duration::from_millis(50);
     assert!(
-        tokio::time::timeout(wait, admin::serve_socket(state.clone(), tokens))
+        tokio::time::timeout(wait, admin::serve_socket_in(&env, state.clone(), tokens))
             .await
             .is_err()
     );

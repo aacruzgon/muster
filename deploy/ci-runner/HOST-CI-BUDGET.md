@@ -115,7 +115,7 @@ Every project's tests and CI on the PC bind loopback ports, and two that pick th
 
 | Project | Range | What binds it |
 | --- | --- | --- |
-| aacruzgon/muster | 23000–24499 | `muster-testkit`'s `ScratchServer`: one `surreal start` per test that needs a server, on a random free port of the block, in CI (in its namespace) and in every local test run on the host |
+| aacruzgon/muster | 23000–24499 | `muster-testkit`'s `ScratchServer`: one `surreal start` per test that needs a server, in CI (in its namespace) and local tests on the host; also `musterd admin restore-test`'s throwaway `surreal start memory`, including the hourly `muster-backup` job on the PC and the weekly Mac drill. Both choose a random free port of this block |
 | aacruzgon/muster | 8000 (127.0.0.1), 7070 (the tailnet address) | the live SurrealDB and `musterd` ([Topology](../../docs/topology.md)) |
 | aacruzgon/hfs-Cassandra-CS4411 | 29142–29232, 29242–29332, 29442–29532, 29842–29932 | a Cassandra container published on 127.0.0.1 at `CASSANDRA_BASE_PORT + 10 × HFS_CI_SLOT` (slot 0 to 9), from `fmt-clippy-cassandra.yml` (29142), `cassandra-coverage.yml` and `fhir-versions.yml` (29242), `cassandra-flaky.yml` (29442) and `cassandra-mutants.yml` (29842); the slot step refuses a port of 32768 or more |
 | aacruzgon/hfs-Cassandra-CS4411 | 29642–29644 | the three-node Cassandra cluster of `cassandra-three-node.yml` |

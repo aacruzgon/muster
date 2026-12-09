@@ -128,6 +128,9 @@ pub enum TokenFileError {
     /// The file isn't a `[machines]` table of 64-digit hashes.
     #[error("invalid machine-token file")]
     Parse(#[from] toml::de::Error),
+    /// `musterd` names server-generated events and may never authenticate a client.
+    #[error("machine name musterd is reserved for the server")]
+    ReservedMachine,
     /// The hashes couldn't be written as TOML.
     #[error("can't write the machine-token file")]
     Write(#[from] toml::ser::Error),
@@ -153,6 +156,13 @@ impl MachineTokens {
     /// When the text isn't a valid token file.
     pub fn parse(text: &str) -> Result<Self, TokenFileError> {
         let file: TokenFile = toml::from_str(text)?;
+        if file
+            .machines
+            .keys()
+            .any(|machine| machine.as_str() == "musterd")
+        {
+            return Err(TokenFileError::ReservedMachine);
+        }
         Ok(Self::new(file.machines))
     }
 
@@ -919,6 +929,28 @@ mod tests {
         );
         let err = MachineTokens::load(&dir.path().join("absent.toml")).unwrap_err();
         assert!(matches!(err, TokenFileError::Read { .. }));
+    }
+
+    #[test]
+    fn the_reserved_server_machine_refuses_the_entire_token_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("machine-tokens.toml");
+        let text = format!(
+            "[machines]\nmac = \"{}\"\nmusterd = \"{}\"\n",
+            TokenHash::of("mac-token"),
+            TokenHash::of("server-token")
+        );
+        std::fs::write(&path, &text).unwrap();
+        for error in [
+            MachineTokens::parse(&text).unwrap_err(),
+            MachineTokens::load(&path).unwrap_err(),
+        ] {
+            assert!(matches!(error, TokenFileError::ReservedMachine), "{error}");
+            assert_eq!(
+                error.to_string(),
+                "machine name musterd is reserved for the server"
+            );
+        }
     }
 
     proptest! {
