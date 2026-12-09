@@ -604,9 +604,9 @@ check_sandbox_blocked "$gateway" 80
 check_sandbox_blocked "$HOST_TAILNET_IP" 443
 check_sandbox_blocked "$HOST_TAILNET_IP" 7070  # musterd
 
-# The PC's network link drops for a few seconds now and then, and while it is
-# down systemd-resolved has no DNS server and a lookup fails at once
-# (README.md, "DNS"), so both checks retry for about 30 seconds, as CI's
+# The PC's network link drops now and then, and shortly after a drop
+# systemd-resolved has no DNS server for a few seconds and a lookup fails at
+# once (README.md, "DNS"), so both checks retry for about 30 seconds, as CI's
 # downloads do. A lookup that still fails logs resolved's own error.
 resolves=""
 for delay in 1 2 4 8 16 0; do

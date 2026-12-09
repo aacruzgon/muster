@@ -31,9 +31,10 @@
 # finished (HOST-CI-BUDGET.md, "Muster's numbers"). line-tables-only debug info shrinks the
 # objects and the linkers' memory, while test backtraces still show file and line.
 #
-# Every download retries (curl --retry 5 --retry-all-errors: after 1, 2, 4, 8 and 16 seconds).
-# The PC's network link drops for a few seconds now and then, and while it is down the PC has no
-# DNS server, so a name lookup fails at once rather than wait (deploy/ci-runner/README.md, "DNS").
+# Every curl download retries (--retry 5 --retry-all-errors: after 1, 2, 4, 8 and 16 seconds).
+# The PC's network link drops now and then, and shortly after a drop the PC has no DNS server for
+# a few seconds, so a name lookup fails at once rather than wait (deploy/ci-runner/README.md,
+# "DNS", which also lists the network calls that don't retry).
 #
 # Pull request runs share a group per pull request, and a new push cancels the old run. Pushes
 # to main and manual runs are grouped by commit, so a merge that lands while main's CI is still
