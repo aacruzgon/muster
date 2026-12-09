@@ -107,6 +107,21 @@ Run 2 started at 10:50 (close at 10:53), with the PC's load at 0.4 to 1.2. Its c
 
 `EXPLAIN` shows why: `IndexScan` on `task_status` with `access: [project:lt20]`, then a `Filter` with `status INSIDE ['open', 'in_progress'] AND ...`. The planner uses only the index's first column when the second is an `IN`. So every `ready` reads every task the project ever had, and an equality on `status` reads only the open ones. Neither the graph fields nor the sort are the cost. The scan grows with a project's history, since tasks are never deleted, so `ready` gets slower as a project ages. A claim with no id (`claim --next`) reads the same candidates, so it pays the same scan, on every attempt.
 
+Migration `0002_task_status_first` adds the status-led index. The full Gate 1 re-measurement is separate. [Data model](../data-model.md#the-task-status-index)
+
+A local check on the Mac used SurrealDB 4.0.1 with SurrealKV, a 10,000-task project with 500 open, 50 in progress, 50 blocked and 9,400 closed, and a second 2,000-task project with the same proportions. Each cell is median database execution time in milliseconds over 20 runs after four warmups. The index build took about 0.09 s for the 12,000 rows.
+
+| Store query | Before | After |
+| --- | ---: | ---: |
+| `READY_IN_PROJECT` | 22.57 | 6.92 |
+| `READY_EVERYWHERE` | 17.49 | 3.61 |
+| `CANDIDATES_IN_PROJECT` | 21.44 | 4.58 |
+| `CANDIDATES_EVERYWHERE` | 15.91 | 2.21 |
+| `DUE` | 4.44 | 0.30 |
+| `HELD` | 4.53 | 0.45 |
+| `TASKS_IN_PROJECT`, filtered by status | 24.26 | 24.24 |
+| `TASKS_EVERYWHERE`, filtered by status | 21.14 | 21.46 |
+
 ### The Mac's network
 
 Server-side, `show`, claim and close take 5 to 10 ms at p95 from the Mac. The rest of the CLI's 105 to 116 ms is the link:

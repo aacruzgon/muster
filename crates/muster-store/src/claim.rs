@@ -69,12 +69,12 @@ const REV: Param = Param::new("rev");
 /// The candidates of a claim of the next ready task, a page at a time, in `ready`'s order:
 /// what [`assess`] could call ready (statuses `open` and `in_progress`, no epics, every label),
 /// each with its facts and its key.
-const CANDIDATES_IN_PROJECT: &str = "SELECT *, record::id(id) AS key, \
+pub(super) const CANDIDATES_IN_PROJECT: &str = "SELECT *, record::id(id) AS key, \
     <-blocks<-task.status AS blocker_statuses, <-parent_of<-task.defer_until AS parent_defer \
     FROM task WHERE project = $project AND status IN ['open', 'in_progress'] \
     AND kind != 'epic' AND labels CONTAINSALL $labels \
     ORDER BY priority, created_at, id LIMIT $page START $start";
-const CANDIDATES_EVERYWHERE: &str = "SELECT *, record::id(id) AS key, \
+pub(super) const CANDIDATES_EVERYWHERE: &str = "SELECT *, record::id(id) AS key, \
     <-blocks<-task.status AS blocker_statuses, <-parent_of<-task.defer_until AS parent_defer \
     FROM task WHERE status IN ['open', 'in_progress'] \
     AND kind != 'epic' AND labels CONTAINSALL $labels \
@@ -85,11 +85,11 @@ const CANDIDATE_PAGE: i64 = 50;
 
 /// The tasks whose lease ran out by `$now`: the reaper's pass, before it decides each again in
 /// a transaction of its own. A lease ends at, not after, `lease_until`.
-const DUE: &str = "SELECT record::id(id) AS key FROM task \
+pub(super) const DUE: &str = "SELECT record::id(id) AS key FROM task \
     WHERE status = 'in_progress' AND claim.lease_until <= $now ORDER BY id";
 
 /// Every task that holds a claim, for expire-all, with its key.
-const HELD: &str = "SELECT *, record::id(id) AS key FROM task \
+pub(super) const HELD: &str = "SELECT *, record::id(id) AS key FROM task \
     WHERE status = 'in_progress' ORDER BY id";
 
 const PROJECT_EXISTS: &str = "SELECT VALUE id FROM ONLY $project";

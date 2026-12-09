@@ -1947,6 +1947,17 @@ pub(crate) mod tests {
             self.0.run(stmt).await
         }
 
+        /// Explains the statement with its original parameter bindings.
+        pub(crate) async fn explain(&self, mut stmt: Stmt) -> String {
+            stmt.sql = Cow::Owned(format!("EXPLAIN {}", stmt.sql));
+            self.run(stmt)
+                .await
+                .unwrap()
+                .take::<Option<String>>(0)
+                .unwrap()
+                .unwrap()
+        }
+
         /// Any query text, schema statements included, for a test's setup and controls: sent
         /// outside a transaction as it is, and every statement's result checked.
         pub(crate) async fn run_text(
@@ -2505,7 +2516,7 @@ pub(crate) mod tests {
             let _ = migrate::migrate(&conn).await.unwrap();
             let raw = raw_conn(&conn);
             raw.run(Stmt::new(
-                "CREATE schema_migration:2 SET name = '0002_future', applied_at = time::now()",
+                "CREATE schema_migration:3 SET name = '0003_future', applied_at = time::now()",
             ))
             .await
             .unwrap();
@@ -2516,14 +2527,14 @@ pub(crate) mod tests {
                 matches!(
                     refusal(&e),
                     migrate::WrongSchemaVersion::Newer {
-                        database: crate::SchemaVersion(2),
-                        binary: crate::SchemaVersion(1),
+                        database: crate::SchemaVersion(3),
+                        binary: crate::SchemaVersion(2),
                     }
                 ),
                 "{e:?}"
             );
             raw.run(Stmt::new(
-                "DELETE schema_migration:2; UPDATE schema_migration:1 SET name = '0001_other'",
+                "DELETE schema_migration:3; UPDATE schema_migration:1 SET name = '0001_other'",
             ))
             .await
             .unwrap();
@@ -2997,11 +3008,13 @@ pub(crate) mod tests {
             // can't define a user, as root or an owner could.
             let conn = raw(&store);
             let mut res = conn
-                .run(Stmt::new("SELECT VALUE name FROM schema_migration"))
+                .run(Stmt::new(
+                    "SELECT VALUE name FROM schema_migration ORDER BY id",
+                ))
                 .await
                 .unwrap();
             let names: Vec<String> = res.take(0).unwrap();
-            assert_eq!(names, ["0001_init"]);
+            assert_eq!(names, ["0001_init", "0002_task_status_first"]);
             let denied = conn
                 .run_text("DEFINE USER intruder ON DATABASE PASSWORD 'x' ROLES OWNER")
                 .await;

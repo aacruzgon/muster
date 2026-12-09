@@ -193,9 +193,15 @@ DEFINE INDEX IF NOT EXISTS note_text  ON note FIELDS body  FULLTEXT ANALYZER wor
 - **A record that breaks a rule is a bug, reported loudly.** The store decodes a task row into `muster_core::TaskRecord`, the flat record above, and converts it to a `Task`. A row that doesn't decode (a title of only spaces, an agent id that doesn't parse: the schema takes both) is `StoreError::Unavailable`; one that decodes and breaks an invariant (`in_progress` with no claim) is `StoreError::Invariant`, exit 9. Reads and writes answer alike. `ready` alone skips and logs such a record, so one can't hide the rest of the work (the `Store` trait's "Records that break a rule").
 - The schema's `ENFORCED` edges refuse an edge to a missing task, but not an edge from a task to itself, and the schema accepts a task whose status and claim disagree (P0.6, and Gate 0's load). Those rules, above, are the core's alone.
 
+## The task status index
+
+Migration `0002_task_status_first.surql` adds `task_status_first` on `(status, project, priority)`. SurrealDB 4.0.1 reads the `open` and `in_progress` index prefixes for `ready` and `claim --next`. With a project filter it intersects those keys with the project's keys from `task_status`, every status included, so the project-scoped queries still read one index key for every task the project ever had, though no longer the records. On a 50,000-task project, mostly closed, `READY_IN_PROJECT` took 21 ms and `READY_EVERYWHERE` 11 ms. An equality on both columns, `project = $project AND status = 'open'`, seeks `task_status` at `[project, 'open']` and reads only that status's keys. The reaper and `expire-all` read the `in_progress` prefix and apply the lease condition where needed.
+
+`task_status` on `(project, status, priority)` also scopes full-text hits and `tasks` to one project. The optional status predicate in `tasks` is `array::len($statuses) = 0 OR status IN $statuses`. In 4.0.1 it still scans the project when scoped and the task table when unscoped, including when a nonempty status list is supplied.
+
 ## The notices migration
 
-The sketch above is `0001_init.surql`, which a store test compares with it statement for statement, so the notices of [ADR 0006](decisions/0006-notices-inbox-and-push-adapters.md) come as the next migration, `0002_notices.surql`, which R4 writes by [Versioning's rules](versioning.md#schema-migrations) ([Roadmap](roadmap.md#phase-3-rex-agent-integration)). What it leaves, written as definitions, not as the migration's own statements:
+The notices of [ADR 0006](decisions/0006-notices-inbox-and-push-adapters.md) come in `0003_notices.surql`, which R4 writes by [Versioning's rules](versioning.md#schema-migrations) ([Roadmap](roadmap.md#phase-3-rex-agent-integration)). Here are the definitions it leaves.
 
 ```sql
 -- agent: its push target and its inbox's read position
@@ -233,7 +239,7 @@ DEFINE INDEX IF NOT EXISTS notice_age  ON notice FIELDS created_at;
 
 ## The agents migration
 
-An agent's record names Rex in the sketch: `rex_agent_run`, and a kind that is `claude`, `codex` or `human`. Before `/v1` ships at Gate 3, K12 makes both neutral ([Roadmap](roadmap.md#phase-3-rex-agent-integration), [ADR 0007](decisions/0007-muster-outside-this-setup.md)): an agent records the **launcher** that started it and its **run** there, whichever launcher that is, and its kind may be `other`, for an agent that is none of the three. It comes as the migration after the notices', `0003_agents.surql`, by [Versioning's rules](versioning.md#schema-migrations), since the sketch stays `0001_init.surql`. What it leaves, written as definitions:
+An agent's record names Rex in the sketch: `rex_agent_run`, and a kind that is `claude`, `codex` or `human`. Before `/v1` ships at Gate 3, K12 makes both neutral ([Roadmap](roadmap.md#phase-3-rex-agent-integration), [ADR 0007](decisions/0007-muster-outside-this-setup.md)): an agent records the **launcher** that started it and its **run** there, whichever launcher that is, and its kind may be `other`, for an agent that is none of the three. It comes as the migration after the notices', `0004_agents.surql`, by [Versioning's rules](versioning.md#schema-migrations), since the sketch stays `0001_init.surql`. What it leaves, written as definitions:
 
 ```sql
 -- agent: what runs behind the id, and what started it
