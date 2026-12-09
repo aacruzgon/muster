@@ -38,7 +38,7 @@ mod runtime;
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicU32, Ordering};
 use core::time::Duration;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
@@ -659,6 +659,10 @@ fn the_claim_race_over_a_hundred_tasks_is_linearizable() {
 
         // Each task's grants, by epoch, from the history.
         let mut grants: BTreeMap<(TaskId, ClaimEpoch), AgentId> = BTreeMap::new();
+        // Every new claim's token, over all tasks: [`TaskClaims`] doesn't ask for a token it
+        // hasn't seen, so a token given twice would let a dead token release a live claim
+        // unseen.
+        let mut tokens: HashSet<ClaimToken> = HashSet::new();
         let mut unknown: BTreeSet<TaskId> = BTreeSet::new();
         for op in history.operations() {
             let (task, call) = &op.input;
@@ -667,9 +671,9 @@ fn the_claim_race_over_a_hundred_tasks_is_linearizable() {
                     Completion::Returned {
                         output:
                             TaskAnswer::Granted {
+                                token,
                                 epoch,
                                 repeat: Repeat::New,
-                                ..
                             },
                         ..
                     },
@@ -677,6 +681,7 @@ fn the_claim_race_over_a_hundred_tasks_is_linearizable() {
                 ) => {
                     let earlier = grants.insert((task.clone(), *epoch), agent.clone());
                     assert_eq!(earlier, None, "{task} granted twice at {epoch:?}");
+                    assert!(tokens.insert(token.clone()), "{task}: a token given twice");
                 }
                 (Completion::Unknown, _) => {
                     unknown.insert(task.clone());
