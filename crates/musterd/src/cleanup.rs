@@ -1,18 +1,136 @@
 //! `request` row cleanup after 24 hours and agent retirement after 30 days: task D3
-//! (docs/roadmap.md). D3 fills this file.
+//! (docs/roadmap.md; docs/data-model.md).
+//!
+//! Both go by `musterd`'s clock: a `request` row (an idempotency record) written more than
+//! [`REQUEST_RETENTION`] ago is deleted ([`Store::purge_requests`]), and an agent with no
+//! request for [`Agent::RETIRE_AFTER`] is marked retired, its row kept so the history still
+//! resolves ([`Store::retire_agents`]). A pass runs [`CLEANUP_DELAY`] after the start and
+//! then every [`CLEANUP_INTERVAL`]; a pass that fails, or that the clock guard holds, is
+//! tried again after [`CLEANUP_RETRY`].
 
-use muster_store::Store;
+use core::time::Duration;
 
-use crate::AppState;
+use jiff::{SignedDuration, Timestamp};
+use muster_core::{Agent, AgentId};
+use muster_store::{Store, StoreError, StoreResult};
 
-/// The cleanup of `request` rows and the retirement of agents: D3.
-/// [`crate::serve_with_store`] runs it beside the API from the start, and drops it when the
-/// API stops, so every `await` in it must be safe to stop at. It never returns while the
-/// server runs: if it does, with an error or without, the server stops too.
+use crate::{AppState, ClockState};
+
+/// How long an idempotency record is kept (docs/concurrency.md): a repeat of a request
+/// within it gets the first answer back.
+pub const REQUEST_RETENTION: SignedDuration = SignedDuration::from_hours(24);
+
+/// How often a pass runs. Neither cutoff is tight: a record or an agent is at most this
+/// much past it when the pass finds it.
+pub const CLEANUP_INTERVAL: Duration = Duration::from_hours(1);
+
+/// How long after the start the first pass runs: well after the clock guard's first
+/// reading, so the first pass isn't held by its cautious start.
+pub const CLEANUP_DELAY: Duration = Duration::from_secs(60);
+
+/// How long after a failed or held pass the next one runs.
+pub const CLEANUP_RETRY: Duration = Duration::from_secs(60);
+
+/// The cleanup, beside the API from the start (see the module's documentation).
+/// [`crate::serve_with_store`] drops it when the API stops: every `await` in it is a sleep
+/// or a store call, and dropping it there loses nothing, since each pass starts again from
+/// the store's state. It never returns while the server runs.
 ///
 /// # Errors
-/// Until it is built, never: it waits until the server stops.
+/// Never: a failed pass is logged and tried again.
 pub async fn run<S: Store + 'static>(state: AppState<S>) -> anyhow::Result<()> {
-    let _ = state;
-    std::future::pending().await
+    tokio::time::sleep(CLEANUP_DELAY).await;
+    loop {
+        let wait = match clean(&state).await {
+            Ok(CleanupPass::Cleaned(cleaned)) => {
+                log_cleaned(&cleaned);
+                CLEANUP_INTERVAL
+            }
+            Ok(CleanupPass::Held) => {
+                tracing::debug!("the cleanup is held: the clock is behind the change feed");
+                CLEANUP_RETRY
+            }
+            Err(error @ (StoreError::Busy | StoreError::Unavailable(_))) => {
+                tracing::warn!(error = %error, "the cleanup failed; trying again shortly");
+                CLEANUP_RETRY
+            }
+            Err(error) => {
+                tracing::error!(error = %error, "the cleanup failed");
+                CLEANUP_RETRY
+            }
+        };
+        tokio::time::sleep(wait).await;
+    }
 }
+
+/// What one pass of the cleanup did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
+#[non_exhaustive]
+pub enum CleanupPass {
+    /// Nothing was read or written: the clock is behind the change feed, or not yet
+    /// checked.
+    Held,
+    /// The pass ran.
+    Cleaned(Cleaned),
+}
+
+/// What a pass that ran removed and retired.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Cleaned {
+    /// The pass's `now`, `musterd`'s clock.
+    pub at: Timestamp,
+    /// How many `request` rows it deleted.
+    pub requests: u64,
+    /// The agents it marked retired.
+    pub retired: Vec<AgentId>,
+}
+
+/// One pass at `musterd`'s clock now: deletes the `request` rows written before
+/// `now - `[`REQUEST_RETENTION`], then marks retired the agents unseen since
+/// `now - `[`Agent::RETIRE_AFTER`]. Held while the clock guard's verdict is
+/// [`ClockState::BehindFeed`], since both write.
+///
+/// # Errors
+/// The store's, from the first step that fails; the purge may have committed when the
+/// retirement fails, and the next pass does both again.
+pub async fn clean<S: Store>(state: &AppState<S>) -> StoreResult<CleanupPass> {
+    if state.vitals().clock() == ClockState::BehindFeed {
+        return Ok(CleanupPass::Held);
+    }
+    let at = state.now();
+    let requests = state
+        .store()
+        .purge_requests(cutoff(at, REQUEST_RETENTION))
+        .await?;
+    let retired = state
+        .store()
+        .retire_agents(cutoff(at, Agent::RETIRE_AFTER))
+        .await?;
+    Ok(CleanupPass::Cleaned(Cleaned {
+        at,
+        requests,
+        retired,
+    }))
+}
+
+/// `at - age`, or the earliest instant there is when that is out of range: nothing is that
+/// old, so nothing is cleaned.
+fn cutoff(at: Timestamp, age: SignedDuration) -> Timestamp {
+    at.checked_sub(age).unwrap_or(Timestamp::MIN)
+}
+
+fn log_cleaned(cleaned: &Cleaned) {
+    for agent in &cleaned.retired {
+        tracing::info!(%agent, "agent retired after 30 days without a request");
+    }
+    tracing::info!(
+        requests = cleaned.requests,
+        retired = cleaned.retired.len(),
+        "cleanup done"
+    );
+}
+
+#[cfg(test)]
+mod tests;

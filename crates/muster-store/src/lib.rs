@@ -20,7 +20,7 @@ mod test_runtime;
 
 pub use surreal::{
     ClockReading, ConnectOptions, Connection, Credentials, Password, RetryPolicy, SERVER_MACHINE,
-    SessionPolicy, SurrealStore, TRANSACTION_TIMEOUT, TransactionTimedOut, migrate,
+    SessionPolicy, SignInRejected, SurrealStore, TRANSACTION_TIMEOUT, TransactionTimedOut, migrate,
 };
 
 use core::future::Future;

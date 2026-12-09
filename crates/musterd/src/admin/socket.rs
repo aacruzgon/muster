@@ -13,6 +13,7 @@
 //! server that hangs still counts: `migrate` and `expire-all --direct` refuse. A socket file
 //! that nothing listens on, left by a server that was killed, doesn't.
 
+use std::convert::Infallible;
 use std::fs::{self, DirBuilder, Permissions};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
@@ -200,10 +201,28 @@ fn nothing_listens(error: &io::Error) -> bool {
 
 /// Whether something listens on `path`.
 ///
+/// Checks the file type before connecting: a regular file, directory or symlink at `path`
+/// fails with [`SocketError::NotASocket`] on every platform (on macOS `connect()` on a
+/// non-socket fails with an error [`nothing_listens`] doesn't match, rather than
+/// `ECONNREFUSED`).
+///
 /// # Errors
-/// [`SocketError::Unknown`] when the connection fails in a way that doesn't say, such as a
-/// permission refused: a caller that needs `musterd` stopped must not read that as stopped.
+/// [`SocketError::NotASocket`] when `path` exists and isn't a Unix socket;
+/// [`SocketError::Unknown`] when reading metadata or connecting fails in a way that doesn't
+/// say, such as a permission refused: a caller that needs `musterd` stopped must not read
+/// that as stopped.
 pub(crate) async fn probe(path: &Path) -> Result<Probe, SocketError> {
+    match fs::symlink_metadata(path) {
+        Ok(found) if found.file_type().is_socket() => {}
+        Ok(_) => return Err(SocketError::NotASocket(path.to_owned())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Probe::Silent),
+        Err(source) => {
+            return Err(SocketError::Unknown {
+                path: path.to_owned(),
+                source,
+            });
+        }
+    }
     match UnixStream::connect(path).await {
         Ok(_) => Ok(Probe::Answers),
         Err(error) if nothing_listens(&error) => Ok(Probe::Silent),
@@ -292,26 +311,130 @@ async fn claim(path: &Path) -> Result<(UnixListener, SocketFile), SocketError> {
     Ok((listener, file))
 }
 
+/// A bound admin socket, holding both the listener and the [`SocketFile`] guard that
+/// removes the socket on drop unless another file has taken its place.
+#[derive(Debug)]
+pub(crate) struct BoundSocket {
+    listener: UnixListener,
+    _file: SocketFile,
+}
+
+/// Binds the admin socket at `path`, replacing a stale socket and waiting while another
+/// live process holds it.
+///
+/// # Errors
+/// When the socket can't be set up or a non-socket file sits at `path`.
+pub(crate) async fn bind(path: &Path) -> Result<BoundSocket, SocketError> {
+    let (listener, file) = claim(path).await?;
+    tracing::info!(socket = %path.display(), "admin socket listening");
+    Ok(BoundSocket {
+        listener,
+        _file: file,
+    })
+}
+
+impl BoundSocket {
+    /// Serves the socket while `musterd` is still starting (connecting to SurrealDB or
+    /// checking the schema). Probes still see the socket as running; valid requests get
+    /// exit 6 ("starting") and malformed ones still get exit 1. Never returns.
+    pub(crate) async fn serve_starting(&mut self) -> Infallible {
+        loop {
+            match self.listener.accept().await {
+                Ok((stream, _)) => handle_starting(stream).await,
+                Err(error) => {
+                    tracing::warn!(%error, "can't accept an admin connection");
+                    sleep(ACCEPT_RETRY).await;
+                }
+            }
+        }
+    }
+
+    /// Serves full admin requests on the bound socket until dropped, which removes the
+    /// socket file. Requests are served one at a time, so two rotations never write the
+    /// token file at once. Never returns.
+    pub(crate) async fn serve<S: Store + 'static>(
+        self,
+        state: AppState<S>,
+        tokens: Arc<MachineTokens>,
+    ) -> Infallible {
+        loop {
+            match self.listener.accept().await {
+                Ok((stream, _)) => handle(stream, &state, &tokens).await,
+                Err(error) => {
+                    tracing::warn!(%error, "can't accept an admin connection");
+                    sleep(ACCEPT_RETRY).await;
+                }
+            }
+        }
+    }
+}
+
 /// Serves the admin socket at `path` until the future is dropped, which removes the socket.
 /// Requests are served one at a time, so two rotations never write the token file at once.
 ///
 /// # Errors
 /// When the socket can't be set up. Once it listens, it returns only by being dropped.
+#[cfg(test)]
 pub(crate) async fn serve<S: Store + 'static>(
     path: &Path,
     state: AppState<S>,
     tokens: Arc<MachineTokens>,
 ) -> Result<(), SocketError> {
-    let (listener, _file) = claim(path).await?;
-    tracing::info!(socket = %path.display(), "admin socket listening");
-    loop {
-        match listener.accept().await {
-            Ok((stream, _)) => handle(stream, &state, &tokens).await,
-            Err(error) => {
-                tracing::warn!(%error, "can't accept an admin connection");
-                sleep(ACCEPT_RETRY).await;
-            }
+    let bound = bind(path).await?;
+    match bound.serve(state, tokens).await {}
+}
+
+/// Reads one request line from `stream`. Returns `None` for a probe (EOF with no bytes) or
+/// a transport/timeout failure, `Some(Err(reply))` for a malformed or oversized request,
+/// and `Some(Ok(request))` for a valid request.
+async fn read_request(stream: &mut BufReader<UnixStream>) -> Option<Result<Request, Reply>> {
+    let mut line = Vec::new();
+    let read = timeout(
+        CLIENT_TIMEOUT,
+        stream.take(MAX_REQUEST).read_until(b'\n', &mut line),
+    )
+    .await;
+    match read {
+        Ok(Ok(_)) if line.is_empty() => return None,
+        Ok(Ok(_)) => {}
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "can't read an admin request");
+            return None;
         }
+        Err(_) => {
+            tracing::warn!("an admin client sent no whole request in time");
+            return None;
+        }
+    }
+    if line.ends_with(b"\n") {
+        match serde_json::from_slice::<Request>(&line) {
+            Ok(request) => Some(Ok(request)),
+            Err(error) => Some(Err(refused(format!("not an admin request: {error}")))),
+        }
+    } else {
+        Some(Err(refused(format!(
+            "a request is one line of at most {MAX_REQUEST} bytes"
+        ))))
+    }
+}
+
+/// One connection while `musterd` is still starting: a probe gets nothing and sees the
+/// socket as running; a valid request is answered "starting" (exit 6); a malformed request
+/// is still refused with exit 1.
+async fn handle_starting(stream: UnixStream) {
+    let mut stream = BufReader::new(stream);
+    let Some(parsed) = read_request(&mut stream).await else {
+        return;
+    };
+    let reply = match parsed {
+        Ok(Request::ExpireAll {} | Request::RotateToken { .. }) => Reply::Failed {
+            code: ExitCode::Unreachable,
+            message: "musterd is still starting; the database isn't ready yet".to_owned(),
+        },
+        Err(reply) => reply,
+    };
+    if let Err(error) = send(stream.get_mut(), &reply).await {
+        tracing::warn!(%error, "can't send an admin reply");
     }
 }
 
@@ -323,33 +446,12 @@ async fn handle<S: Store + 'static>(
     tokens: &MachineTokens,
 ) {
     let mut stream = BufReader::new(stream);
-    let mut line = Vec::new();
-    let read = timeout(
-        CLIENT_TIMEOUT,
-        (&mut stream).take(MAX_REQUEST).read_until(b'\n', &mut line),
-    )
-    .await;
-    match read {
-        Ok(Ok(_)) if line.is_empty() => return,
-        Ok(Ok(_)) => {}
-        Ok(Err(error)) => {
-            tracing::warn!(%error, "can't read an admin request");
-            return;
-        }
-        Err(_) => {
-            tracing::warn!("an admin client sent no whole request in time");
-            return;
-        }
-    }
-    let reply = if line.ends_with(b"\n") {
-        match serde_json::from_slice::<Request>(&line) {
-            Ok(request) => answer(request, state, tokens).await,
-            Err(error) => refused(format!("not an admin request: {error}")),
-        }
-    } else {
-        refused(format!(
-            "a request is one line of at most {MAX_REQUEST} bytes"
-        ))
+    let Some(parsed) = read_request(&mut stream).await else {
+        return;
+    };
+    let reply = match parsed {
+        Ok(request) => answer(request, state, tokens).await,
+        Err(reply) => reply,
     };
     if let Err(error) = send(stream.get_mut(), &reply).await {
         tracing::warn!(%error, "can't send an admin reply");

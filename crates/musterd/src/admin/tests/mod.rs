@@ -231,14 +231,19 @@ pub(super) async fn wait_until_silent(path: &Path) {
     wait_until(path, Probe::Silent).await;
 }
 
+/// Polls until the probe shows `expected`. A probe error is a state in passing, not a
+/// failure: a listener closed while a child process still holds its descriptor resets the
+/// connection (`ECONNRESET`, seen in CI) instead of refusing it, until the child execs.
 async fn wait_until(path: &Path, expected: Probe) {
+    let mut last = None;
     for _ in 0..500 {
-        if admin_socket::probe(path).await.unwrap() == expected {
-            return;
+        match admin_socket::probe(path).await {
+            Ok(probe) if probe == expected => return,
+            seen => last = Some(seen),
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    panic!("the socket never showed {expected:?}");
+    panic!("the socket never showed {expected:?}; last probe: {last:?}");
 }
 
 /// A file's permission bits.

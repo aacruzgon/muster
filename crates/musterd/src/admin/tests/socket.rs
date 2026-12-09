@@ -19,7 +19,7 @@ use super::{Rig, mode, wait_until_it_answers};
 use crate::admin::env::Env;
 use crate::admin::error::AdminError;
 use crate::admin::socket::{self, MAX_REQUEST, Probe, Reply, Request, SocketError};
-use crate::admin::{Admin, TokenCommand, serve_socket_in};
+use crate::admin::{Admin, AdminSocket, TokenCommand, serve_socket_in};
 use crate::auth::MachineTokens;
 use crate::{AppState, ClockState};
 
@@ -92,11 +92,31 @@ async fn a_file_that_isnt_a_socket_is_left_alone() {
     let path = rig.socket();
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(&path, "not a socket").unwrap();
+    let probe_error = socket::probe(&path).await.unwrap_err();
+    assert!(
+        matches!(probe_error, SocketError::NotASocket(_)),
+        "{probe_error}"
+    );
     let error = socket::serve(&path, state(&rig), tokens())
         .await
         .unwrap_err();
     assert!(matches!(error, SocketError::NotASocket(_)), "{error}");
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "not a socket");
+
+    // A directory and a symlink are refused the same way before connecting.
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    assert!(matches!(
+        socket::probe(&path).await,
+        Err(SocketError::NotASocket(_))
+    ));
+    std::fs::remove_dir(&path).unwrap();
+    std::os::unix::fs::symlink(rig.dir.path(), &path).unwrap();
+    assert!(matches!(
+        socket::probe(&path).await,
+        Err(SocketError::NotASocket(_))
+    ));
+    assert!(path.is_symlink());
 }
 
 #[tokio::test]
@@ -341,4 +361,127 @@ fn a_request_and_a_reply_have_one_spelling_each() {
         serde_json::to_string(&failed).unwrap(),
         r#"{"failed":{"code":5,"message":"later"}}"#
     );
+}
+
+#[tokio::test]
+async fn a_starting_socket_refuses_migrate_and_answers_starting_until_ready() {
+    let rig = Rig::new("127.0.0.1:1");
+    let path = rig.socket();
+    let mut admin = AdminSocket::bind_in(&rig.env).await.unwrap();
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+    let state = state(&rig);
+    let tokens = tokens();
+    let task = tokio::spawn(async move {
+        tokio::select! {
+            _ = ready_rx => {}
+            never = admin.serve_starting() => match never {},
+        }
+        admin.serve(state, tokens).await
+    });
+    wait_until_it_answers(&path).await;
+
+    // Commands that require musterd stopped see it as running (exit 1).
+    for command in [Admin::Migrate, Admin::ExpireAll { direct: true }] {
+        let error = rig.run(command).await.err();
+        assert!(
+            matches!(&error, AdminError::MusterdRunning { socket } if *socket == path),
+            "{error}"
+        );
+        assert_eq!(error.exit_code(), ExitCode::BadInput);
+        assert!(
+            error.to_string().contains("stop `musterd` first"),
+            "{error}"
+        );
+    }
+
+    // Socket commands are answered "starting" (exit 6) without mutating tokens.
+    let rotate = Admin::Token(TokenCommand::Rotate {
+        machine: "mac".parse().unwrap(),
+    });
+    for command in [EXPIRE, rotate] {
+        let ran = rig.run(command).await;
+        assert_eq!(ran.out, "");
+        let error = ran.err();
+        assert!(
+            matches!(
+                &error,
+                AdminError::Refused {
+                    code: ExitCode::Unreachable,
+                    message,
+                } if message.contains("starting")
+            ),
+            "{error}"
+        );
+        assert_eq!(error.exit_code(), ExitCode::Unreachable);
+    }
+    assert!(!rig.loaded().machine_tokens.exists());
+
+    // Malformed requests are still refused with exit 1; empty probes get no reply.
+    let bad = raw(&path, b"hello\n").await;
+    let reply: Reply = serde_json::from_slice(&bad).unwrap();
+    assert!(
+        matches!(
+            reply,
+            Reply::Failed {
+                code: ExitCode::BadInput,
+                ..
+            }
+        ),
+        "{reply:?}"
+    );
+    assert_eq!(raw(&path, b"").await, Vec::<u8>::new());
+
+    // Transition to ready on the same listener with no gap.
+    ready_tx.send(()).unwrap();
+    tokio::task::yield_now().await;
+    rig.run(EXPIRE).await.ok();
+    let rotated = rig
+        .run(Admin::Token(TokenCommand::Rotate {
+            machine: "mac".parse().unwrap(),
+        }))
+        .await
+        .ok();
+    assert_eq!(rotated.strip_suffix('\n').unwrap().len(), 64);
+    assert!(rig.loaded().machine_tokens.exists());
+
+    task.abort();
+    let _ = task.await;
+    assert!(!path.exists());
+}
+
+#[tokio::test]
+async fn a_starting_socket_replaces_a_stale_socket_and_never_takes_a_live_one() {
+    let rig = Rig::new("127.0.0.1:1");
+    let path = rig.socket();
+    // Stale socket is replaced at bind time.
+    rig.stale_socket().await;
+    assert!(path.exists());
+    let mut first = AdminSocket::bind_in(&rig.env).await.unwrap();
+    assert_eq!(mode(&path), 0o600);
+    let first_task = tokio::spawn(async move {
+        let _ = first.serve_starting().await;
+    });
+
+    // A second server starting while the first is still starting waits and never takes it.
+    let env2 = rig.env.clone();
+    let second_bind = tokio::spawn(async move { AdminSocket::bind_in(&env2).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!second_bind.is_finished());
+    let error = rig.run(EXPIRE).await.err();
+    assert_eq!(error.exit_code(), ExitCode::Unreachable, "{error}");
+
+    // Once the first stops, the second finishes binding and takes over.
+    first_task.abort();
+    let _ = first_task.await;
+    let second = timeout(Duration::from_secs(5), second_bind)
+        .await
+        .expect("second binds once first stops")
+        .unwrap()
+        .unwrap();
+    let second_state = state(&rig);
+    let second_task = tokio::spawn(async move { second.serve(second_state, tokens()).await });
+    wait_until_it_answers(&path).await;
+    rig.run(EXPIRE).await.ok();
+    second_task.abort();
+    let _ = second_task.await;
 }
