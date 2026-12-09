@@ -1140,3 +1140,73 @@ async fn over_a_real_socket_a_peer_the_daemon_doesnt_know_is_refused() {
     stop.send(()).unwrap();
     server.await.unwrap().unwrap();
 }
+
+// ---- Password files -----------------------------------------------------------------
+
+fn read_password_text(bytes: &[u8]) -> Result<Secret, PasswordFileError> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(PASSWORD_CREDENTIAL);
+    std::fs::write(&path, bytes).unwrap();
+    read_password(&path)
+}
+
+#[test]
+fn read_password_accepts_no_newline_lf_or_crlf_and_preserves_spaces() {
+    for (label, bytes) in [
+        ("no newline", b"s3cret".as_slice()),
+        ("LF", b"s3cret\n".as_slice()),
+        ("CRLF", b"s3cret\r\n".as_slice()),
+    ] {
+        let secret = read_password_text(bytes).unwrap();
+        assert_eq!(secret.expose(), "s3cret", "{label}");
+        assert_eq!(format!("{secret:?}"), "Secret(<redacted>)");
+        assert_eq!(secret.into_password(), Password::new("s3cret"));
+    }
+    assert_eq!(read_password_text(b" a b \n").unwrap().expose(), " a b ");
+    assert_eq!(
+        read_password_text("é 漢 🎉\r\n".as_bytes())
+            .unwrap()
+            .expose(),
+        "é 漢 🎉"
+    );
+}
+
+#[test]
+fn read_password_refuses_empty_two_newlines_control_characters_and_unreadable_files() {
+    for bytes in [b"".as_slice(), b"\n".as_slice(), b"\r\n".as_slice()] {
+        assert!(
+            matches!(read_password_text(bytes), Err(PasswordFileError::Empty(_))),
+            "{bytes:?}"
+        );
+    }
+    for bytes in [
+        b"s3cret\n\n".as_slice(),
+        b"s3cret\r\n\n".as_slice(),
+        b"s3cret\r\n\r\n".as_slice(),
+        b"s3cret\n\r\n".as_slice(),
+        b"one\ntwo".as_slice(),
+        b"one\r\ntwo\n".as_slice(),
+        b"s3cret\r".as_slice(),
+        b"tab\there".as_slice(),
+        b"nul\0".as_slice(),
+        b"bell\x07".as_slice(),
+        b"esc\x1b".as_slice(),
+        b"del\x7f".as_slice(),
+    ] {
+        assert!(
+            matches!(
+                read_password_text(bytes),
+                Err(PasswordFileError::ControlCharacter(_))
+            ),
+            "{bytes:?}"
+        );
+    }
+    assert!(matches!(
+        read_password_text(&[0xff, 0xfe]),
+        Err(PasswordFileError::Read { .. })
+    ));
+    assert!(matches!(
+        read_password(std::path::Path::new("/nonexistent/musterd.pass")),
+        Err(PasswordFileError::Read { .. })
+    ));
+}

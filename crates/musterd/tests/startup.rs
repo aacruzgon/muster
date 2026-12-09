@@ -768,3 +768,39 @@ fn an_invalid_existing_token_file_still_prevents_startup() {
         "{stderr}"
     );
 }
+
+#[test]
+fn musterd_serve_refuses_invalid_password_files_before_connecting() {
+    for (label, contents, expected) in [
+        ("two newlines", "s3cret\n\n", "control character"),
+        ("control character", "s3c\tret\n", "control character"),
+        ("empty", "\n", "is empty"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let tokens_path = dir.path().join("machine-tokens.toml");
+        let bind = SocketAddr::from((Ipv4Addr::LOCALHOST, block_port()));
+        let config = dir.path().join("musterd.toml");
+        std::fs::write(&config, config_text(bind, "ws://127.0.0.1:1", &tokens_path)).unwrap();
+        let credentials = dir.path().join("credentials");
+        std::fs::create_dir(&credentials).unwrap();
+        std::fs::write(credentials.join("musterd.pass"), contents).unwrap();
+        let runtime_dir = dir.path().join("run");
+
+        let output = Command::new(env!("CARGO_BIN_EXE_musterd"))
+            .arg("--config")
+            .arg(&config)
+            .arg("serve")
+            .env("CREDENTIALS_DIRECTORY", &credentials)
+            .env("XDG_RUNTIME_DIR", &runtime_dir)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{label}: {stderr}");
+        assert!(stderr.contains(expected), "{label}: {stderr}");
+        assert!(
+            !stderr.contains("s3cret") && !stderr.contains("s3c\tret"),
+            "{label}: password leaked in {stderr}"
+        );
+    }
+}

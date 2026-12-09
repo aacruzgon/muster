@@ -10,7 +10,7 @@ use muster_core::ExitCode;
 use muster_store::StoreError;
 use muster_store::migrate::MigrateError;
 
-use crate::admin::define_users::PasswordFileError;
+use crate::PasswordFileError;
 use crate::admin::socket::SocketError;
 use crate::admin::sql::SqlError;
 use crate::admin::surreal_cli::SurrealCliError;

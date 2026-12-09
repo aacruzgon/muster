@@ -18,7 +18,8 @@ use jiff::Timestamp;
 use muster_store::migrate::{self, MigrationReport};
 use muster_store::{Connection, schema};
 
-use crate::admin::define_users::{MUSTER_ADMIN, Secret};
+use crate::Secret;
+use crate::admin::define_users::MUSTER_ADMIN;
 use crate::admin::env::Env;
 use crate::admin::error::AdminError;
 use crate::admin::surreal_cli::{self, Login};

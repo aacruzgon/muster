@@ -11,14 +11,14 @@
 //! runs under `sudo`, with `--config` naming your `musterd.toml`: the users' password files
 //! are read from its directory.
 
-use std::fmt::{self, Write as _};
-use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::fmt::Write as _;
+use std::io::Write;
 
 use crate::admin::env::Env;
 use crate::admin::error::AdminError;
 use crate::admin::sql::{Sql, SqlError};
 use crate::admin::{DATABASE, NAMESPACE, ROOT_USER, Setup, write_line};
+use crate::{Secret, read_password};
 
 /// The lifetimes written on every user: the ones `muster-store`'s session policy assumes
 /// (docs/security.md; review N20).
@@ -55,66 +55,6 @@ pub(crate) const MUSTER_BACKUP: DatabaseUser = DatabaseUser {
 };
 /// The three users `define-users` defines.
 pub(crate) const USERS: [DatabaseUser; 3] = [MUSTERD, MUSTER_ADMIN, MUSTER_BACKUP];
-
-/// A password read from its file. `Debug` never prints it.
-#[derive(Clone, PartialEq, Eq)]
-pub(crate) struct Secret(String);
-
-impl Secret {
-    /// The password, for the one place that sends it.
-    pub(crate) fn expose(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Debug for Secret {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Secret(<redacted>)")
-    }
-}
-
-/// Why a password file can't be used.
-#[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
-pub(crate) enum PasswordFileError {
-    /// The file couldn't be read.
-    #[error("can't read the password file {}", .path.display())]
-    Read {
-        /// The file.
-        path: PathBuf,
-        /// What the operating system said.
-        #[source]
-        source: io::Error,
-    },
-    /// The file holds no password.
-    #[error("the password file {} is empty", .0.display())]
-    Empty(PathBuf),
-    /// The password holds a control character, such as a second line.
-    #[error("the password in {} holds a control character or a second line", .0.display())]
-    ControlCharacter(PathBuf),
-}
-
-/// The password in `path`: the file's text without one newline at its end, `\n` or `\r\n`,
-/// as `musterd` reads its own copy of `musterd.pass`, so the user is defined with the
-/// password `musterd` signs in with. Any other control character, a second newline
-/// included, is refused.
-pub(crate) fn read_password(path: &Path) -> Result<Secret, PasswordFileError> {
-    let text = std::fs::read_to_string(path).map_err(|source| PasswordFileError::Read {
-        path: path.to_owned(),
-        source,
-    })?;
-    let password = text
-        .strip_suffix("\r\n")
-        .or_else(|| text.strip_suffix('\n'))
-        .unwrap_or(&text);
-    if password.is_empty() {
-        return Err(PasswordFileError::Empty(path.to_owned()));
-    }
-    if password.chars().any(char::is_control) {
-        return Err(PasswordFileError::ControlCharacter(path.to_owned()));
-    }
-    Ok(Secret(password.to_owned()))
-}
 
 /// `text` as a SurrealQL string literal. `text` has no control characters.
 fn literal(text: &str) -> String {
@@ -190,49 +130,9 @@ mod tests {
 
     use super::*;
 
-    fn write(text: &str) -> Result<Secret, PasswordFileError> {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("x.pass");
-        std::fs::write(&path, text).unwrap();
-        read_password(&path)
-    }
-
-    #[test]
-    fn a_password_is_its_files_text_without_one_newline_at_the_end() {
-        for text in ["s3cret", "s3cret\n", "s3cret\r\n"] {
-            assert_eq!(write(text).unwrap().expose(), "s3cret", "{text:?}");
-        }
-        assert_eq!(write(" a b \n").unwrap().expose(), " a b ");
-    }
-
-    #[test]
-    fn an_empty_or_two_line_file_and_a_missing_one_are_refused() {
-        for text in ["", "\n", "\r\n"] {
-            assert!(
-                matches!(write(text), Err(PasswordFileError::Empty(_))),
-                "{text:?}"
-            );
-        }
-        for text in [
-            "one\ntwo",
-            "tab\there",
-            "nul\0",
-            "s3cret\n\n",
-            "s3cret\r\n\n",
-            "s3cret\r",
-        ] {
-            assert!(
-                matches!(write(text), Err(PasswordFileError::ControlCharacter(_))),
-                "{text:?}"
-            );
-        }
-        let err = read_password(Path::new("/nonexistent/x.pass")).unwrap_err();
-        assert!(matches!(err, PasswordFileError::Read { .. }), "{err}");
-    }
-
     #[test]
     fn a_password_is_never_printed() {
-        let secret = Secret("hunter2".to_owned());
+        let secret = Secret::new("hunter2");
         assert!(!format!("{secret:?}").contains("hunter2"));
         let users = [(MUSTERD, secret)];
         let error = SqlError::Statement {
@@ -248,7 +148,7 @@ mod tests {
     fn every_user_is_defined_with_its_role_and_the_store_s_durations() {
         let users: Vec<_> = USERS
             .into_iter()
-            .map(|user| (user, Secret("p".to_owned())))
+            .map(|user| (user, Secret::new("p")))
             .collect();
         let query = statements(&users);
         assert!(query.starts_with(

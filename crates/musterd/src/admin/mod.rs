@@ -48,10 +48,10 @@ use muster_store::{ConnectOptions, Credentials, Password, Store};
 pub use tokens::load_machine_tokens;
 pub use verify::Manifest;
 
-use crate::AppState;
 use crate::auth::MachineTokens;
 use crate::config::{Config, expand_home};
-use define_users::{DatabaseUser, PasswordFileError, Secret};
+use crate::{AppState, PasswordFileError, Secret, read_password};
+use define_users::DatabaseUser;
 pub(crate) use env::Env;
 use error::AdminError;
 use sql::Endpoint;
@@ -144,7 +144,7 @@ impl Setup {
 
     /// `user`'s password, from its file beside the configuration.
     fn password(&self, user: DatabaseUser) -> Result<Secret, PasswordFileError> {
-        define_users::read_password(&self.directory.join(user.password_file))
+        read_password(&self.directory.join(user.password_file))
     }
 
     /// How the store connects to Muster's database as `user`.

@@ -157,7 +157,8 @@ async fn serve_command(config_path: &std::path::Path) -> anyhow::Result<ExitCode
     let credentials = std::env::var_os(CREDENTIALS_DIRECTORY)
         .map(PathBuf::from)
         .context("$CREDENTIALS_DIRECTORY isn't set: start musterd from its systemd unit")?;
-    let password = read_password(&credentials)?;
+    let password_path = credentials.join(PASSWORD_CREDENTIAL);
+    let password = read_password(&password_path)?.into_password();
     let options = connect_options(&config, password);
     let store = match start_store(options, Backoff::DEFAULT).await {
         Ok(store) => store,
@@ -165,7 +166,7 @@ async fn serve_command(config_path: &std::path::Path) -> anyhow::Result<ExitCode
             if matches!(error, StartupError::SignInRejected(_)) {
                 tracing::error!(
                     user = %config.database_user,
-                    password_file = %credentials.join(PASSWORD_CREDENTIAL).display(),
+                    password_file = %password_path.display(),
                     "SurrealDB refused the sign-in; check the database user and password file"
                 );
             }
@@ -199,18 +200,79 @@ pub const CREDENTIALS_DIRECTORY: &str = "CREDENTIALS_DIRECTORY";
 /// (docs/security.md, "SurrealDB credentials").
 pub const PASSWORD_CREDENTIAL: &str = "musterd.pass";
 
-/// Reads the `musterd` user's password from [`PASSWORD_CREDENTIAL`] in `credentials`, the
-/// directory systemd's `LoadCredential=` fills. A line ending at its end is not part of it.
+/// A password read from its file. `Debug` never prints it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Secret(String);
+
+impl Secret {
+    #[cfg(test)]
+    pub(crate) fn new(secret: impl Into<String>) -> Self {
+        Self(secret.into())
+    }
+
+    /// The password's text, for the caller that sends it.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+
+    /// Converts the secret into a [`Password`] for [`muster_store`].
+    pub fn into_password(self) -> Password {
+        Password::new(self.0)
+    }
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Secret(<redacted>)")
+    }
+}
+
+/// Why a password file can't be used.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum PasswordFileError {
+    /// The file couldn't be read or isn't UTF-8.
+    #[error("can't read the password file {}", .path.display())]
+    Read {
+        /// The file.
+        path: PathBuf,
+        /// What the operating system said.
+        #[source]
+        source: io::Error,
+    },
+    /// The file holds no password.
+    #[error("the password file {} is empty", .0.display())]
+    Empty(PathBuf),
+    /// The password holds a control character, such as a second line.
+    #[error("the password in {} holds a control character or a second line", .0.display())]
+    ControlCharacter(PathBuf),
+}
+
+/// Reads a password from `path`: the file's text without at most one trailing `\n` or `\r\n`
+/// (docs/security.md, "SurrealDB credentials"). Both `musterd serve` and `musterd admin`
+/// use this reader so every password file follows one rule.
 ///
 /// # Errors
-/// When the file can't be read, isn't UTF-8 or holds no password.
-pub fn read_password(credentials: &std::path::Path) -> anyhow::Result<Password> {
-    let path = credentials.join(PASSWORD_CREDENTIAL);
-    let text = std::fs::read_to_string(&path)
-        .with_context(|| format!("reading the database password from {}", path.display()))?;
-    let secret = text.trim_end_matches(['\n', '\r']);
-    anyhow::ensure!(!secret.is_empty(), "{} holds no password", path.display());
-    Ok(Password::new(secret))
+/// [`PasswordFileError::Read`] when the file can't be read or isn't UTF-8;
+/// [`PasswordFileError::Empty`] when nothing remains after dropping one trailing newline;
+/// [`PasswordFileError::ControlCharacter`] when any control character (including a second
+/// newline or a lone `\r`) remains.
+pub fn read_password(path: &std::path::Path) -> Result<Secret, PasswordFileError> {
+    let text = std::fs::read_to_string(path).map_err(|source| PasswordFileError::Read {
+        path: path.to_owned(),
+        source,
+    })?;
+    let password = text
+        .strip_suffix("\r\n")
+        .or_else(|| text.strip_suffix('\n'))
+        .unwrap_or(&text);
+    if password.is_empty() {
+        return Err(PasswordFileError::Empty(path.to_owned()));
+    }
+    if password.chars().any(char::is_control) {
+        return Err(PasswordFileError::ControlCharacter(path.to_owned()));
+    }
+    Ok(Secret(password.to_owned()))
 }
 
 /// How `musterd` connects: to `config.database_url`, namespace [`NAMESPACE`] and database
