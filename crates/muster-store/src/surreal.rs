@@ -334,6 +334,38 @@ pub(crate) fn unavailable(e: surrealdb::Error) -> StoreError {
     StoreError::Unavailable(Box::new(e))
 }
 
+/// SurrealDB rejected the credentials while opening a connection. The source of
+/// [`StoreError::Unavailable`], distinguished from an unreachable or busy server by the
+/// SDK's typed `AuthError::InvalidAuth` or `AuthError::InvalidPass` details.
+/// `musterd` treats it as a configuration error (exit 78), without retrying.
+#[derive(Debug, thiserror::Error)]
+#[error("SurrealDB rejected the sign-in credentials")]
+pub struct SignInRejected(#[source] surrealdb::Error);
+
+impl SignInRejected {
+    /// The refused sign-in behind an opening error, or `None` for any other failure.
+    pub fn of(error: &StoreError) -> Option<&Self> {
+        match error {
+            StoreError::Unavailable(source) => source.downcast_ref::<Self>(),
+            _ => None,
+        }
+    }
+}
+
+/// Keeps a credential rejection distinct from transient opening failures.
+fn opening_error(error: surrealdb::Error) -> StoreError {
+    if matches!(
+        error.not_allowed_details(),
+        Some(NotAllowedError::Auth(
+            AuthError::InvalidAuth | AuthError::InvalidPass
+        ))
+    ) {
+        StoreError::Unavailable(Box::new(SignInRejected(error)))
+    } else {
+        unavailable(error)
+    }
+}
+
 /// An instant SurrealDB's `datetime` can't hold. jiff's range (years -9999 to 9999) is inside
 /// it, so this is never expected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -909,9 +941,10 @@ impl Connection {
     ///
     /// # Errors
     ///
-    /// [`StoreError::Unavailable`] when SurrealDB can't be reached or refuses the sign-in.
+    /// [`StoreError::Unavailable`] when SurrealDB can't be reached or refuses the sign-in
+    /// (then its source is [`SignInRejected`]).
     pub async fn open(options: &ConnectOptions) -> StoreResult<Self> {
-        Self::open_raw(options).await.map_err(unavailable)
+        Self::open_raw(options).await.map_err(opening_error)
     }
 
     async fn open_raw(options: &ConnectOptions) -> surrealdb::Result<Self> {
@@ -1293,14 +1326,11 @@ impl SurrealStore {
     /// newer, or records that disagree with this binary's migrations. The source is then a
     /// [`migrate::WrongSchemaVersion`].
     ///
-    /// **A wrong schema version is fatal, every other `Unavailable` is transient.** `musterd`
-    /// retries a failed connection with backoff (docs/operations.md) but must exit 78 and stay
-    /// down on a wrong version (docs/versioning.md), and both come back as `Unavailable`.
-    /// Tell them apart with [`migrate::WrongSchemaVersion::of`] on the error, which is `Some`
-    /// only for the wrong version, or call [`migrate::check_version`] on a [`Connection`]
-    /// first (`Err` is transient, `Ok(Err(_))` is wrong) and build the store with
-    /// [`SurrealStore::from_connection`]. `open` keeps its signature, so the `Store` trait and
-    /// its other callers stay as they are.
+    /// **A wrong schema version or refused sign-in is fatal.** `musterd` exits 78 and stays
+    /// down on either, and retries other opening failures with backoff (docs/operations.md).
+    /// All come back as `Unavailable`; distinguish the fatal causes with
+    /// [`migrate::WrongSchemaVersion::of`] and [`SignInRejected::of`]. `open` keeps its
+    /// signature, so the `Store` trait and its other callers stay as they are.
     pub async fn open(options: ConnectOptions) -> StoreResult<Self> {
         let deadline = Deadline::starting_now(options.transaction_timeout);
         let conn = timeout_at(deadline.at, Connection::open(&options))
@@ -2231,6 +2261,32 @@ pub(crate) mod tests {
             ErrorDetails::Internal,
         );
         assert_eq!(classify(&text), ErrorKind::Other);
+    }
+
+    #[test]
+    fn only_typed_credential_rejections_make_opening_fatal() {
+        for auth in [AuthError::InvalidAuth, AuthError::InvalidPass] {
+            let error = opening_error(sdk_error(ErrorDetails::NotAllowed(Some(
+                NotAllowedError::Auth(auth),
+            ))));
+            assert!(SignInRejected::of(&error).is_some(), "{error:?}");
+        }
+        for auth in [
+            AuthError::UnexpectedAuth,
+            AuthError::TokenMakingFailed,
+            AuthError::TokenExpired,
+            AuthError::SessionExpired,
+        ] {
+            let error = opening_error(sdk_error(ErrorDetails::NotAllowed(Some(
+                NotAllowedError::Auth(auth),
+            ))));
+            assert!(SignInRejected::of(&error).is_none(), "{error:?}");
+        }
+        let error = opening_error(surrealdb::Error::from_details(
+            "Authentication failed".into(),
+            ErrorDetails::Internal,
+        ));
+        assert!(SignInRejected::of(&error).is_none());
     }
 
     #[test]

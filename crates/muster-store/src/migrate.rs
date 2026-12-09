@@ -1179,11 +1179,11 @@ pub async fn schema_drift(conn: &Connection) -> Result<Vec<SchemaDifference>, Mi
 /// serves (exit 6 for a CLI that meets it), rather than failing request by request.
 ///
 /// **This is fatal, not transient.** docs/operations.md and docs/versioning.md have `musterd`
-/// exit 78 and stay down on it, while every other `Unavailable` from `open` (no route to
-/// SurrealDB, a refused sign-in, a timeout) is retried with backoff. `open` returns both as
-/// `StoreError::Unavailable`, so a caller that retries on that variant would retry a wrong
-/// version forever. Tell them apart with [`WrongSchemaVersion::of`] on `open`'s error, or call
-/// [`check_version`] first (see there).
+/// exit 78 and stay down on it, as on a refused sign-in ([`super::SignInRejected`]); other
+/// opening failures (no route to SurrealDB, a timeout) are retried with backoff. `open`
+/// returns these as `StoreError::Unavailable`, so a caller that retries on that variant
+/// would retry a wrong version forever. Tell them apart with [`WrongSchemaVersion::of`] on
+/// `open`'s error, or call [`check_version`] first (see there).
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum WrongSchemaVersion {
@@ -1217,9 +1217,8 @@ pub enum WrongSchemaVersion {
 
 impl WrongSchemaVersion {
     /// The wrong schema version behind `e`, an error of [`crate::SurrealStore::open`] or
-    /// [`crate::SurrealStore::from_connection`], or `None` for any other failure: the
-    /// transient ones, which are retried. It is the typed split between "retry with backoff"
-    /// and "exit 78 and stay down" without changing `open`'s signature or the `Store` trait.
+    /// [`crate::SurrealStore::from_connection`], or `None` for any other failure. Callers also
+    /// check [`super::SignInRejected::of`] before retrying opening failures with backoff.
     #[must_use]
     pub fn of(e: &crate::StoreError) -> Option<&Self> {
         match e {

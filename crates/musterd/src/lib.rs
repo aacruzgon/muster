@@ -148,8 +148,8 @@ fn execute(cli: Cli) -> anyhow::Result<ExitCode> {
 /// `musterd serve`: reads the configuration, the machine tokens and the database password,
 /// opens the store ([`start_store`]: connect with backoff, then the schema check), and
 /// serves over it ([`serve_with_store`]). A drifted schema or a database at another schema
-/// version ends it with status 78, which the unit doesn't restart; the store failing to
-/// answer in time during the start, with status 6 ([`StartupError::exit_code`]).
+/// version, or a refused sign-in, ends it with status 78, which the unit doesn't restart;
+/// the store failing to answer in time during the start, with status 6 ([`StartupError::exit_code`]).
 async fn serve_command(config_path: &std::path::Path) -> anyhow::Result<ExitCode> {
     let config = Config::load(config_path).context("reading the configuration")?;
     let tokens =
@@ -162,6 +162,13 @@ async fn serve_command(config_path: &std::path::Path) -> anyhow::Result<ExitCode
     let store = match start_store(options, Backoff::DEFAULT).await {
         Ok(store) => store,
         Err(error) => {
+            if matches!(error, StartupError::SignInRejected(_)) {
+                tracing::error!(
+                    user = %config.database_user,
+                    password_file = %credentials.join(PASSWORD_CREDENTIAL).display(),
+                    "SurrealDB refused the sign-in; check the database user and password file"
+                );
+            }
             log_startup_failure(&error);
             return Ok(ExitCode::from(error.exit_code()));
         }
@@ -174,8 +181,8 @@ async fn serve_command(config_path: &std::path::Path) -> anyhow::Result<ExitCode
 
 // ---- The startup wiring: `musterd` on the real store (D3) ----------------------------
 
-/// The exit status for a database whose schema isn't this binary's (`EX_CONFIG` in
-/// sysexits): the unit's `RestartPreventExitStatus=78` leaves `musterd` down, since a restart
+/// The exit status for a database whose schema isn't this binary's or whose sign-in is
+/// refused (`EX_CONFIG` in sysexits): the unit's `RestartPreventExitStatus=78` leaves `musterd` down, since a restart
 /// can't cure it (docs/operations.md, "Services on the PC").
 pub const EXIT_SCHEMA: u8 = 78;
 
@@ -233,18 +240,21 @@ pub enum StartupError {
     /// expects; each difference is logged.
     #[error("the database's schema differs from this binary's in {} definitions", .0.len())]
     Drift(Vec<SchemaDifference>),
+    /// SurrealDB rejected the configured credentials; retrying cannot fix them.
+    #[error("SurrealDB refused the database user's sign-in")]
+    SignInRejected(#[source] StoreError),
     /// The store didn't answer in time, or failed, after it had connected.
     #[error("the database didn't answer")]
     Unavailable(#[source] StoreError),
 }
 
 impl StartupError {
-    /// The status `musterd` exits with: [`EXIT_SCHEMA`] (78) for a schema a restart can't
-    /// cure, and 6 ([`muster_core::ExitCode::Unreachable`]) for a store that didn't answer,
-    /// which the unit restarts.
+    /// The status `musterd` exits with: [`EXIT_SCHEMA`] (78) for a schema or credential
+    /// configuration a restart can't cure, and 6 ([`muster_core::ExitCode::Unreachable`]) for
+    /// a store that didn't answer, which the unit restarts.
     pub fn exit_code(&self) -> u8 {
         match self {
-            Self::WrongVersion(_) | Self::Drift(_) => EXIT_SCHEMA,
+            Self::WrongVersion(_) | Self::Drift(_) | Self::SignInRejected(_) => EXIT_SCHEMA,
             Self::Unavailable(_) => Exit::Unreachable.code(),
         }
     }
@@ -266,12 +276,13 @@ pub async fn start_store(
 
 /// Connects to SurrealDB, retrying with `backoff` (each failure logged at `warn`) until it
 /// answers: `musterd`'s user unit can't be ordered after SurrealDB's system unit, so it waits
-/// for it here (docs/operations.md). Every failure but a wrong schema version is retried: an
-/// unreachable server, a refused sign-in, a read that timed out.
+/// for it here (docs/operations.md). An unreachable or busy server, or a read that timed
+/// out, is retried; a wrong schema version or refused sign-in is a configuration error.
 ///
 /// # Errors
 /// [`StartupError::WrongVersion`] when the database is at another schema version than this
-/// binary's ([`WrongSchemaVersion::of`]), which no retry cures.
+/// binary's ([`WrongSchemaVersion::of`]), or [`StartupError::SignInRejected`] when SurrealDB
+/// rejects the credentials ([`muster_store::SignInRejected::of`]). Neither is retried.
 pub async fn open_store(
     options: ConnectOptions,
     backoff: Backoff,
@@ -291,6 +302,9 @@ pub async fn open_store(
             }
             Err(error) if WrongSchemaVersion::of(&error).is_some() => {
                 return Err(StartupError::WrongVersion(error));
+            }
+            Err(error) if muster_store::SignInRejected::of(&error).is_some() => {
+                return Err(StartupError::SignInRejected(error));
             }
             Err(error) => {
                 tracing::warn!(

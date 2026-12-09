@@ -4,6 +4,7 @@
 //!
 //! - a matching schema: the store opens, `musterd` serves, and `/readyz` answers 200;
 //! - a drifted schema, or one at another version: exit 78, the drift named in the log;
+//! - a refused sign-in: exit 78, with the user and password file named, without retrying;
 //! - SurrealDB down at the start: the connection is retried until it answers;
 //! - a store call that times out or loses its answer during the start, through the fault
 //!   proxy: exit 6;
@@ -338,6 +339,74 @@ fn the_binary_exits_78_on_a_drifted_schema_and_names_the_drift_in_its_log() {
         assert_eq!(status.code(), Some(78), "{log}");
         assert!(log.contains("schema drift"), "{log}");
         assert!(log.contains("stray"), "{log}");
+    });
+}
+
+// ---- Refused credentials: exit 78 without retrying ------------------------------------
+
+#[test]
+fn a_refused_sign_in_is_status_78_after_one_attempt() {
+    runtime().block_on(async {
+        let Some(server) = migrated(Storage::Memory).await else {
+            return;
+        };
+        let proxy = FaultProxy::start(server.addr()).await.unwrap();
+        let mut options = as_user(&proxy.address(), server.musterd().unwrap());
+        options.credentials = Credentials::Database {
+            username: "musterd".into(),
+            password: Password::new("deliberately-wrong-password"),
+        };
+        let error = tokio::time::timeout(Duration::from_secs(5), open_store(options, FAST))
+            .await
+            .expect("a refused sign-in ends startup instead of retrying")
+            .unwrap_err();
+        assert!(
+            matches!(error, StartupError::SignInRejected(_)),
+            "{error:?}"
+        );
+        assert_eq!(error.exit_code(), 78);
+        assert_eq!(
+            proxy.connections(),
+            1,
+            "only the rejected sign-in connected"
+        );
+    });
+}
+
+#[test]
+fn the_binary_exits_78_on_refused_sign_in_and_names_the_user_and_password_file() {
+    runtime().block_on(async {
+        let Some(server) = migrated(Storage::Memory).await else {
+            return;
+        };
+        let proxy = FaultProxy::start(server.addr()).await.unwrap();
+        let url = format!("ws://{}", proxy.address());
+        let wrong_password = "deliberately-wrong-password";
+        let (status, log) = tokio::task::spawn_blocking(move || run_musterd(&url, wrong_password))
+            .await
+            .unwrap();
+        assert_eq!(status.code(), Some(78), "{log}");
+        assert!(log.contains("SurrealDB refused the sign-in"), "{log}");
+        let refusal = log
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .find(|event| event["fields"]["password_file"].is_string())
+            .expect("the refusal names the password file");
+        assert_eq!(refusal["fields"]["user"], "musterd", "{log}");
+        assert!(
+            refusal["fields"]["password_file"]
+                .as_str()
+                .unwrap()
+                .ends_with("/credentials/musterd.pass"),
+            "{log}"
+        );
+        assert!(
+            !log.contains(wrong_password),
+            "the password must stay secret"
+        );
+        assert!(!log.contains("can't connect to SurrealDB yet"), "{log}");
+        assert!(!log.contains("listening"), "{log}");
+        assert_eq!(proxy.connections(), 1, "no retry: {log}");
     });
 }
 
