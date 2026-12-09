@@ -10,8 +10,8 @@
 //!   the linearization ends in.
 //! - **P0.5's 20-way race on one task**, run many times in two modes: the racers released
 //!   together before `begin`, and every racer held after its read and write until all twenty
-//!   have read `open`, the harder case. One winner every time, nineteen refusals naming it, and
-//!   each race's history linearizable.
+//!   have read `open`, the harder case. One winner every time, nineteen losers that name it in
+//!   a refusal or return Busy, and each race's history linearizable.
 //! - **Racing links.** `a->b` and `c->d` added at once while `b->c` and `d->a` exist, both held
 //!   after their walk of the graph and their write until both have: exactly one links, every
 //!   run, and the two answers are linearizable against a model of the graph. The control,
@@ -45,7 +45,7 @@ use std::time::Instant;
 use jiff::{SignedDuration, Timestamp};
 use muster_core::{
     AgentId, ClaimEpoch, ClaimToken, Credential, IdempotencyKey, Lease, Link, LinkKind, NotReady,
-    Outcome, Priority, ProjectName, Repeat, Status, Task, TaskId, TaskKind, Title,
+    Outcome, Priority, ProjectName, Repeat, Revision, Status, Task, TaskId, TaskKind, Title,
 };
 use muster_store::migrate;
 use muster_store::{
@@ -734,9 +734,9 @@ fn the_claim_race_over_a_hundred_tasks_is_linearizable() {
 
 /// Twenty clients claim a new task at once, released together before `begin`, or, with
 /// `hold`, each held after its read and write until all twenty have. Each race checks one
-/// winner, nineteen refusals naming it, the task as stored, and its events, and records its
-/// calls in `recorder`. Returns how many racers decided to take the task and wrote it, and how
-/// many losers decided again on a retry.
+/// winner, nineteen losers (refused with the winner's name or Busy), the task as stored, and
+/// its events, and records its calls in `recorder`. Returns how many racers decided to take the
+/// task and wrote it, and how many losers decided again on a retry.
 async fn twenty_way(
     server: &ScratchServer,
     store: &SurrealStore,
@@ -776,13 +776,19 @@ async fn twenty_way(
     }
     let mut winners = Vec::new();
     let mut refused = Vec::new();
+    let mut busy = 0;
     let mut decided = 0;
+    let mut again = 0;
     for r in racing {
         let (me, result, calls) = r.await.unwrap();
         decided += calls.min(1);
+        // A loser's retry can begin before the winner's commit is visible and conflict again.
+        again += u32::from(result.is_err() && calls > 1);
         match result {
             Ok(w) => winners.push((me, fresh(w), calls)),
-            Err(StoreError::AlreadyClaimed { holder }) => refused.push((me, holder, calls)),
+            Err(StoreError::AlreadyClaimed { holder }) => refused.push((me, holder)),
+            // A conflict can outlast the retries. Busy is safe to retry (exit 5, docs/cli-and-api.md).
+            Err(StoreError::Busy) => busy += 1,
             Err(e) => panic!("{me}: {e:?}"),
         }
     }
@@ -790,22 +796,21 @@ async fn twenty_way(
     let (winner, g, calls) = &winners[0];
     assert_eq!((g.epoch.get(), g.repeat), (1, Repeat::New));
     assert_eq!(*calls, 1, "the winner committed its first attempt");
-    assert_eq!(refused.len(), racers.len() - 1);
-    let mut again = 0;
-    for (me, holder, calls) in &refused {
+    assert_eq!(refused.len() + busy, racers.len() - 1);
+    for (me, holder) in &refused {
         assert_eq!(holder, winner, "{me} names the winner");
-        // A loser's retry can begin before the winner's commit shows, read `open` and decide
-        // again; its commit then conflicts once more (docs/concurrency.md, "Commit order,
-        // visibility and the clock").
-        if *calls > 1 {
-            again += 1;
-        }
     }
+    // Both kinds of loser must leave the task and event log with just the winner's write.
     let task = store.task(&id).await.unwrap();
     let c = task.claim().unwrap();
     assert_eq!((&c.agent, &c.token), (winner, &g.token));
-    assert_eq!(task.claim_epoch().get(), 1);
-    assert_eq!(verbs(&events(server, &id).await), ["created", "claimed"]);
+    assert_eq!(task.claim_epoch(), g.epoch);
+    assert_eq!(task.rev, Revision::FIRST.next().unwrap());
+    let events = events(server, &id).await;
+    assert_eq!(verbs(&events), ["created", "claimed"]);
+    let after = &events[1].1;
+    assert_eq!(after["claim"]["agent"], winner.to_string());
+    assert_eq!(after["claim"]["epoch"], g.epoch.get());
     (decided, again)
 }
 
