@@ -10,8 +10,10 @@
 //! request that server doesn't know.
 //!
 //! **"Running" means the socket accepts a connection** ([`probe`]), answered or not, so a
-//! server that hangs still counts: `migrate` and `expire-all --direct` refuse. A socket file
-//! that nothing listens on, left by a server that was killed, doesn't.
+//! server that hangs still counts: `migrate` and `expire-all --direct` refuse. So does a
+//! connection reset by a listener closing mid-connect, or refused for a full accept queue
+//! on Linux. A socket file that nothing listens on, left by a server that was killed,
+//! doesn't.
 
 use std::convert::Infallible;
 use std::fs::{self, DirBuilder, Permissions};
@@ -184,7 +186,8 @@ impl SocketError {
 /// Whether something listens on a socket.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Probe {
-    /// A connection was accepted.
+    /// A connection was accepted, or failed in a way that shows a listener was there
+    /// ([`listener_was_there`]).
     Answers,
     /// There is no socket, or nothing listens on it.
     Silent,
@@ -199,12 +202,36 @@ fn nothing_listens(error: &io::Error) -> bool {
     )
 }
 
+/// Whether a connect failure still proves a listener was bound at `path`:
+///
+/// - `ConnectionReset` (`ECONNRESET`): the listener closed before accepting a connection
+///   that `connect()` already queued (tokio's `UnixStream::connect` surfaces the kernel's
+///   `SO_ERROR` after `poll_write_ready`).
+/// - `WouldBlock` (`EAGAIN` on Linux): the listener's accept backlog is full (for example,
+///   a hung server that stopped accepting).
+///
+/// Neither happens when nothing listens (`NotFound`/`ConnectionRefused`), on a non-socket
+/// (caught before connecting), or on a permission failure (`PermissionDenied`). macOS
+/// refuses a connect to a full accept queue with `ECONNREFUSED`, so there a hung server
+/// whose queue has filled reads as [`Probe::Silent`].
+fn listener_was_there(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::ConnectionReset | io::ErrorKind::WouldBlock
+    )
+}
+
 /// Whether something listens on `path`.
 ///
 /// Checks the file type before connecting: a regular file, directory or symlink at `path`
 /// fails with [`SocketError::NotASocket`] on every platform (on macOS `connect()` on a
 /// non-socket fails with an error [`nothing_listens`] doesn't match, rather than
 /// `ECONNREFUSED`).
+///
+/// A peer reset mid-connect (`ECONNRESET`) or full accept backlog (`WouldBlock`) counts as
+/// [`Probe::Answers`]: both prove a listener was bound there, so commands that require
+/// `musterd` stopped keep refusing with "stop `musterd` first" and [`claim`] waits for the
+/// stopping server instead of failing startup.
 ///
 /// # Errors
 /// [`SocketError::NotASocket`] when `path` exists and isn't a Unix socket;
@@ -225,6 +252,7 @@ pub(crate) async fn probe(path: &Path) -> Result<Probe, SocketError> {
     }
     match UnixStream::connect(path).await {
         Ok(_) => Ok(Probe::Answers),
+        Err(error) if listener_was_there(&error) => Ok(Probe::Answers),
         Err(error) if nothing_listens(&error) => Ok(Probe::Silent),
         Err(source) => Err(SocketError::Unknown {
             path: path.to_owned(),
@@ -296,7 +324,12 @@ async fn claim(path: &Path) -> Result<(UnixListener, SocketFile), SocketError> {
         sleep(HELD_RETRY).await;
     }
     match fs::symlink_metadata(path) {
-        Ok(found) if found.file_type().is_socket() => fs::remove_file(path).map_err(setup)?,
+        Ok(found) if found.file_type().is_socket() => match fs::remove_file(path) {
+            Ok(()) => {}
+            // A stopping server's `SocketFile` removed it since the metadata was read.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(setup(error)),
+        },
         Ok(_) => return Err(SocketError::NotASocket(path.to_owned())),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(setup(error)),
@@ -549,6 +582,8 @@ pub(crate) async fn ask(path: &Path, request: &Request) -> Result<Reply, SocketE
         let path = path.to_owned();
         if nothing_listens(&source) {
             SocketError::NotRunning { path, source }
+        } else if listener_was_there(&source) {
+            SocketError::Exchange { path, source }
         } else {
             SocketError::Unknown { path, source }
         }
