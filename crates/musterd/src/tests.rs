@@ -492,6 +492,40 @@ async fn readyz_fails_when_the_database_doesnt_answer_within_500_ms() {
 }
 
 #[tokio::test]
+async fn startup_holds_readiness_and_writes_before_the_guard_is_polled() {
+    let h = harness(StatusIs::Ready(1));
+    // Complete precisely the preparation that serve_with_store awaits before polling any
+    // background future or binding a listener. The reaper hasn't been polled at all.
+    prepare_to_serve(&h.state).await;
+    let response = h
+        .app
+        .clone()
+        .oneshot(request(MAC, "/readyz", &[]))
+        .await
+        .unwrap();
+    let (status, _, problem) = problem_of(response).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(problem.code(), ExitCode::Busy);
+    let mut write = request(
+        MAC,
+        "/v1/projects",
+        &[
+            ("authorization", "Bearer mac-token"),
+            ("muster-agent", "mac:worker"),
+            ("idempotency-key", "\"startup-project\""),
+            ("content-type", "application/json"),
+        ],
+    );
+    *write.method_mut() = axum::http::Method::POST;
+    *write.body_mut() = Body::from(r#"{"key":"test","name":"Test"}"#);
+    let response = h.app.oneshot(write).await.unwrap();
+    let (status, _, problem) = problem_of(response).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(problem.code(), ExitCode::Busy);
+    assert_eq!(h.state.store().other_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn readyz_fails_while_the_clock_is_behind_the_change_feed() {
     let h = harness(StatusIs::Ready(1));
     h.state.vitals().set_clock(ClockState::BehindFeed);
@@ -806,22 +840,26 @@ async fn the_background_task_stubs_wait_until_the_server_stops() {
             .is_err()
     );
     assert!(
-        tokio::time::timeout(wait, reaper::run(state.clone()))
-            .await
-            .is_err()
-    );
-    assert!(
-        tokio::time::timeout(wait, cleanup::run(state.clone()))
-            .await
-            .is_err()
-    );
-    assert!(
         tokio::time::timeout(wait, notifier::run(state.clone()))
             .await
             .is_err()
     );
     // None touched the store.
     assert_eq!(state.store().other_calls.load(Ordering::SeqCst), 0);
+    // The reaper and the cleanup (D3) are built: they read the store, and keep running
+    // while it is down. The guard's reading failed, so writes stay refused.
+    assert!(
+        tokio::time::timeout(wait, reaper::run(state.clone()))
+            .await
+            .is_err()
+    );
+    assert!(state.store().other_calls.load(Ordering::SeqCst) > 0);
+    assert_eq!(state.vitals().clock(), ClockState::BehindFeed);
+    assert!(
+        tokio::time::timeout(wait, cleanup::run(state.clone()))
+            .await
+            .is_err()
+    );
 }
 
 // ---- The bind -----------------------------------------------------------------------
@@ -1101,4 +1139,74 @@ async fn over_a_real_socket_a_peer_the_daemon_doesnt_know_is_refused() {
     assert_eq!(problem.code(), ExitCode::Unauthorized);
     stop.send(()).unwrap();
     server.await.unwrap().unwrap();
+}
+
+// ---- Password files -----------------------------------------------------------------
+
+fn read_password_text(bytes: &[u8]) -> Result<Secret, PasswordFileError> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(PASSWORD_CREDENTIAL);
+    std::fs::write(&path, bytes).unwrap();
+    read_password(&path)
+}
+
+#[test]
+fn read_password_accepts_no_newline_lf_or_crlf_and_preserves_spaces() {
+    for (label, bytes) in [
+        ("no newline", b"s3cret".as_slice()),
+        ("LF", b"s3cret\n".as_slice()),
+        ("CRLF", b"s3cret\r\n".as_slice()),
+    ] {
+        let secret = read_password_text(bytes).unwrap();
+        assert_eq!(secret.expose(), "s3cret", "{label}");
+        assert_eq!(format!("{secret:?}"), "Secret(<redacted>)");
+        assert_eq!(secret.into_password(), Password::new("s3cret"));
+    }
+    assert_eq!(read_password_text(b" a b \n").unwrap().expose(), " a b ");
+    assert_eq!(
+        read_password_text("é 漢 🎉\r\n".as_bytes())
+            .unwrap()
+            .expose(),
+        "é 漢 🎉"
+    );
+}
+
+#[test]
+fn read_password_refuses_empty_two_newlines_control_characters_and_unreadable_files() {
+    for bytes in [b"".as_slice(), b"\n".as_slice(), b"\r\n".as_slice()] {
+        assert!(
+            matches!(read_password_text(bytes), Err(PasswordFileError::Empty(_))),
+            "{bytes:?}"
+        );
+    }
+    for bytes in [
+        b"s3cret\n\n".as_slice(),
+        b"s3cret\r\n\n".as_slice(),
+        b"s3cret\r\n\r\n".as_slice(),
+        b"s3cret\n\r\n".as_slice(),
+        b"one\ntwo".as_slice(),
+        b"one\r\ntwo\n".as_slice(),
+        b"s3cret\r".as_slice(),
+        b"tab\there".as_slice(),
+        b"nul\0".as_slice(),
+        b"bell\x07".as_slice(),
+        b"esc\x1b".as_slice(),
+        b"del\x7f".as_slice(),
+    ] {
+        assert!(
+            matches!(
+                read_password_text(bytes),
+                Err(PasswordFileError::ControlCharacter(_))
+            ),
+            "{bytes:?}"
+        );
+    }
+    assert!(matches!(
+        read_password_text(&[0xff, 0xfe]),
+        Err(PasswordFileError::Read { .. })
+    ));
+    assert!(matches!(
+        read_password(std::path::Path::new("/nonexistent/musterd.pass")),
+        Err(PasswordFileError::Read { .. })
+    ));
 }
