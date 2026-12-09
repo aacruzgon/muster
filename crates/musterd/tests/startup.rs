@@ -837,6 +837,42 @@ fn wait_for_admin_socket(socket_path: &Path, child: &mut ChildGuard) {
     }
 }
 
+fn run_admin_cli(
+    config: &Path,
+    runtime_dir: &Path,
+    home_dir: Option<&Path>,
+    args: &[&str],
+) -> std::process::Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_musterd"));
+    command
+        .arg("--config")
+        .arg(config)
+        .args(args)
+        .env("XDG_RUNTIME_DIR", runtime_dir)
+        .stdin(Stdio::null());
+    if let Some(home) = home_dir {
+        command.env("HOME", home);
+    }
+    command.output().unwrap()
+}
+
+fn wait_for_tcp_listener(bind: SocketAddr, child: &mut ChildGuard) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some(status) = child.0.try_wait().unwrap() {
+            panic!("musterd exited early ({status})");
+        }
+        if TcpStream::connect_timeout(&bind, Duration::from_millis(100)).is_ok() {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "musterd never started listening on {bind}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 #[test]
 fn during_a_slow_start_migrate_is_refused_and_socket_commands_answer_starting() {
     runtime().block_on(async {
@@ -892,90 +928,41 @@ fn during_a_slow_start_migrate_is_refused_and_socket_commands_answer_starting() 
         .await
         .unwrap();
 
-        // `migrate` and `expire-all --direct` see musterd as running and refuse (exit 1).
-        for args in [
-            vec!["admin", "migrate"],
-            vec!["admin", "expire-all", "--direct"],
-        ] {
-            let config = config.clone();
-            let runtime_dir = runtime_dir.clone();
-            let home_dir = home_dir.clone();
-            let output = tokio::task::spawn_blocking(move || {
-                Command::new(env!("CARGO_BIN_EXE_musterd"))
-                    .arg("--config")
-                    .arg(&config)
-                    .args(&args)
-                    .env("XDG_RUNTIME_DIR", &runtime_dir)
-                    .env("HOME", &home_dir)
-                    .stdin(Stdio::null())
-                    .output()
-                    .unwrap()
-            })
-            .await
-            .unwrap();
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            assert_eq!(output.status.code(), Some(1), "{stderr}");
-            assert!(stderr.contains("stop `musterd` first"), "{stderr}");
-        }
-        assert!(
-            !home_dir.join(".local/share/muster/exports").exists(),
-            "refused migrate writes no export"
-        );
-
-        // `expire-all` and `token rotate` get exit 6 ("starting"), writing no token file.
-        for args in [
-            vec!["admin", "expire-all"],
-            vec!["admin", "token", "rotate", "debian"],
-        ] {
-            let config = config.clone();
-            let runtime_dir = runtime_dir.clone();
-            let output = tokio::task::spawn_blocking(move || {
-                Command::new(env!("CARGO_BIN_EXE_musterd"))
-                    .arg("--config")
-                    .arg(&config)
-                    .args(&args)
-                    .env("XDG_RUNTIME_DIR", &runtime_dir)
-                    .stdin(Stdio::null())
-                    .output()
-                    .unwrap()
-            })
-            .await
-            .unwrap();
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            assert_eq!(output.status.code(), Some(6), "{stderr}");
-            assert!(stderr.contains("starting"), "{stderr}");
-        }
+        // Commands needing musterd stopped see it running (exit 1); socket commands get
+        // exit 6 ("starting") without touching exports or machine-tokens.toml.
+        let (cfg, run, home) = (config.clone(), runtime_dir.clone(), home_dir.clone());
+        tokio::task::spawn_blocking(move || {
+            for args in [
+                &["admin", "migrate"][..],
+                &["admin", "expire-all", "--direct"][..],
+            ] {
+                let output = run_admin_cli(&cfg, &run, Some(&home), args);
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert_eq!(output.status.code(), Some(1), "{stderr}");
+                assert!(stderr.contains("stop `musterd` first"), "{stderr}");
+            }
+            for args in [
+                &["admin", "expire-all"][..],
+                &["admin", "token", "rotate", "debian"][..],
+            ] {
+                let output = run_admin_cli(&cfg, &run, None, args);
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert_eq!(output.status.code(), Some(6), "{stderr}");
+                assert!(stderr.contains("starting"), "{stderr}");
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!home_dir.join(".local/share/muster/exports").exists());
         assert!(!tokens_path.exists());
 
         // Bring SurrealDB back: musterd finishes connecting and transitions the same
         // socket to ready so `token rotate` succeeds.
         server.restart().await.unwrap();
-        let config_for_ready = config.clone();
-        let runtime_for_ready = runtime_dir.clone();
+        let (cfg, run) = (config.clone(), runtime_dir.clone());
         child = tokio::task::spawn_blocking(move || {
-            let deadline = Instant::now() + Duration::from_secs(20);
-            loop {
-                if let Some(status) = child.0.try_wait().unwrap() {
-                    let log = child.stop();
-                    panic!("musterd exited after SurrealDB restarted ({status}): {log}");
-                }
-                if TcpStream::connect_timeout(&bind, Duration::from_millis(100)).is_ok() {
-                    break;
-                }
-                if Instant::now() > deadline {
-                    let log = child.stop();
-                    panic!("musterd never finished starting after SurrealDB came up: {log}");
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            let rotate = Command::new(env!("CARGO_BIN_EXE_musterd"))
-                .arg("--config")
-                .arg(&config_for_ready)
-                .args(["admin", "token", "rotate", "debian"])
-                .env("XDG_RUNTIME_DIR", &runtime_for_ready)
-                .stdin(Stdio::null())
-                .output()
-                .unwrap();
+            wait_for_tcp_listener(bind, &mut child);
+            let rotate = run_admin_cli(&cfg, &run, None, &["admin", "token", "rotate", "debian"]);
             let stderr = String::from_utf8_lossy(&rotate.stderr);
             assert!(rotate.status.success(), "{stderr}");
             child

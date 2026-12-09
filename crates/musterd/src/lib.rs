@@ -665,8 +665,9 @@ where
 }
 
 /// Like [`serve_with_store`], using an [`admin::AdminSocket`] already bound before the
-/// store connected. While [`prepare_to_serve`] runs, the socket keeps answering
-/// `"starting"`; once ready, it serves full requests on the same listener with no gap.
+/// store connected. While startup preparation sets the cautious clock state and reads the
+/// initial schema version, the socket keeps answering `"starting"`; once ready, it serves
+/// full requests on the same listener with no gap.
 ///
 /// # Errors
 /// When the address can't be bound, the server fails, or a background task fails or stops.

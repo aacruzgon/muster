@@ -325,9 +325,12 @@ pub(crate) struct BoundSocket {
 /// # Errors
 /// When the socket can't be set up or a non-socket file sits at `path`.
 pub(crate) async fn bind(path: &Path) -> Result<BoundSocket, SocketError> {
-    let (listener, _file) = claim(path).await?;
+    let (listener, file) = claim(path).await?;
     tracing::info!(socket = %path.display(), "admin socket listening");
-    Ok(BoundSocket { listener, _file })
+    Ok(BoundSocket {
+        listener,
+        _file: file,
+    })
 }
 
 impl BoundSocket {
