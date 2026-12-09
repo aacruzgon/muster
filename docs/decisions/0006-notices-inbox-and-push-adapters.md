@@ -48,3 +48,7 @@ Decided by the user on 2026-11-26. [Notices](../notices.md) is the full descript
 - **Workers subscribe themselves.** Each worker would run `muster watch` for its own task when spawned and `--off` when done. The claim already names the holder, so a subscription would only copy it, and a copy can go stale: a worker that dies without unsubscribing, a claim taken over by another agent, a revive after expiry. Holder notices that follow the claim can't drift from it.
 - **Push only through `rex-agent`.** It is what existed, and Rex stays the best-supported path. But it leaves every agent outside Rex with nothing, and a notice to a sleeping Mac is dropped. Storing every notice first and pushing as an option fixes both, and lets Rex be one adapter among others.
 - **Webhook URLs set through the API.** Any agent could then make `musterd`, which runs on the PC inside the tailnet, send requests to any address it can reach, internal services included. Named webhooks in the server's config, chosen by name, keep the set of destinations in the operator's hands; an agent picks one but can't add one.
+
+## Updates
+
+- **2026-12-08**. See [Webhook formats](../notices.md#webhook-formats) and [Webhook filters and quiet hours](../notices.md#webhook-filters-and-quiet-hours) for the expanded webhook contract.

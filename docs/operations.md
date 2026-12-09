@@ -78,13 +78,7 @@ This deployment's units. Another host keeps their substance (the pinned SurrealD
   - `token_path`, optional: the machine-token file, `token` beside `config.toml` when absent. A leading `~/` is your home directory, and any other relative path starts in the config directory.
 
   A missing or invalid `config.toml` is bad input (exit 1). A token file that is missing or empty, or that anyone but you can use (any group or other permission bit), makes `muster` refuse to run as not authorized (exit 8).
-- Server: `~/.config/muster/musterd.toml`, holding the peer-check mode and its listeners (below), the Tailscale nodes allowed to connect (in `tailscale` mode), the machine-token hash file, the database URL and user, the `[leases]` table (default lease 15 minutes, renewal every 5, reaper every 30 seconds, and `warn_before`, how much lease is left when the holder gets a `lease_expiring` notice, by default one renewal interval, 5 minutes; each field defaults on its own, the renewal interval must be shorter than the lease, and `warn_before` must be longer than zero and shorter than the lease less one renewal interval, so a lease renewed on time never warns, and at least four reaper intervals, so the reaper's check warns before it fails ([below](#health-and-observability))), the notifier batch window (5 seconds), `[health] surreal_cgroup`, where SurrealDB's memory is read on Linux (by default `/sys/fs/cgroup/system.slice/muster-surreal.service`, [Memory](#memory)), and the push webhooks, one `[push.webhook.<name>]` table each, with its `url` (`http://` or `https://`) and its `secret`, the HMAC-SHA256 key that signs each push ([Notices](notices.md#push-adapters)):
-
-  ```toml
-  [push.webhook.phone]
-  url = "https://hooks.example.net/muster"
-  secret = "…"   # a long random string, such as 64 hexadecimal digits; its UTF-8 bytes are the HMAC key
-  ```
+- Server: `~/.config/muster/musterd.toml`, holding the peer-check mode and its listeners (below), the Tailscale nodes allowed to connect (in `tailscale` mode), the machine-token hash file, the database URL and user, the `[leases]` table (default lease 15 minutes, renewal every 5, reaper every 30 seconds, and `warn_before`, how much lease is left when the holder gets a `lease_expiring` notice, by default one renewal interval, 5 minutes; each field defaults on its own, the renewal interval must be shorter than the lease, and `warn_before` must be longer than zero and shorter than the lease less one renewal interval, so a lease renewed on time never warns, and at least four reaper intervals, so the reaper's check warns before it fails ([below](#health-and-observability))), the notifier batch window (5 seconds), `[health] surreal_cgroup`, where SurrealDB's memory is read on Linux (by default `/sys/fs/cgroup/system.slice/muster-surreal.service`, [Memory](#memory)), and the push webhooks.
 
   The peer check ([Security](security.md#peer-check-modes)) is `peer_check`, one of `tailscale` (the default, and this deployment's: exactly today's check), `local` or `token`. Each mode takes its own keys and refuses the others', so a key that would be ignored is an error ([Topology](topology.md#peer-check-modes) has the bind rules):
 
@@ -106,7 +100,27 @@ This deployment's units. Another host keeps their substance (the pinned SurrealD
 
   Today's `musterd.toml` has no `peer_check`, `socket` or `allow_plain_http`, and requires `allowed_peers`; D6 adds them ([Roadmap](roadmap.md#phase-3-rex-agent-integration)).
 
-  Webhooks are defined only here, never through the API, so an agent can choose one by name (`muster push webhook:phone`) but can't add one. Since the file holds the webhooks' secrets, it is mode 600. `musterd` reads it at start, so a new webhook, or a secret rotated after a leak, takes a restart (`systemctl --user restart musterd`), and the receiver must take the new secret at the same time.
+  Each webhook has one `[push.webhook.<name>]` table. `url` is required and accepts an absolute `http://` or `https://` URL. Use HTTPS when the request leaves the host or a trusted encrypted network. `format` is `muster`, `slack`, `discord` or `ntfy`. It defaults to `muster`, which requires a nonempty `secret`, the HMAC-SHA256 key. The three provider formats refuse `secret`. Use the incoming webhook URL from Slack or Discord, or the ntfy topic URL. For a protected ntfy topic, the URL can use ntfy's `auth` query parameter. [Webhook formats](notices.md#webhook-formats), [ntfy URL authentication](https://docs.ntfy.sh/publish/#query-param).
+
+  ```toml
+  [push.webhook.receiver]
+  url = "https://hooks.example.net/muster"
+  secret = "replace-with-a-long-random-string"
+
+  [push.webhook.phone]
+  format = "ntfy"
+  url = "https://ntfy.example.net/replace-with-your-topic"
+  kinds = ["health", "blocked"]
+  min_urgency = "urgent"
+  quiet = "23:00-08:00"
+  quiet_timezone = "America/Toronto"
+  quiet_allow_health_fail = true
+  click = "https://tasks.example.net/inbox"
+  ```
+
+  Omit `kinds` for all kinds and `min_urgency` for both urgency levels. Omit `quiet` for continuous delivery. `quiet` takes 24-hour times from `00:00` through `23:59` with distinct start and end times. `quiet_timezone` defaults to `UTC`, and `quiet_allow_health_fail` defaults to `false`. Both quiet-hours options require `quiet` when explicitly set. `click` is an absolute HTTP(S) URL and is accepted only with `ntfy`. Unknown keys, formats, notice kinds, urgency values, time zones and malformed values fail configuration at startup. [Webhook filters and quiet hours](notices.md#webhook-filters-and-quiet-hours).
+
+  Only the server operator defines webhooks. An agent selects one by name (`muster push webhook:phone`). Keep `musterd.toml` at mode 600. `musterd` reads it at startup, so changes and credential rotations take a restart (`systemctl --user restart musterd`). When rotating a `muster` signing key, coordinate the change with the receiver. [Webhook destinations](security.md#webhook-destinations).
 - **`musterd`'s database password outside systemd.** `musterd` reads it from `$CREDENTIALS_DIRECTORY/musterd.pass`, which systemd's `LoadCredential=` provides. Under another service manager, or started by hand, set `CREDENTIALS_DIRECTORY` to a directory only you can enter (mode 700) holding `musterd.pass` (mode 600): the launchd fallback does this, and so does the single-machine quick start ([Muster without Rex](without-rex.md#a-quick-start-on-one-machine)). The admin socket's directory, `$XDG_RUNTIME_DIR/musterd`, is made by systemd's `RuntimeDirectory=` with mode 700; where nothing makes it (started by hand, under launchd, and on macOS, which sets no `XDG_RUNTIME_DIR`), D6 has `musterd` choose and create it, mode 700, itself ([Roadmap](roadmap.md#phase-3-rex-agent-integration)).
 - Backups: `~/.config/muster/backup.env`, read by `muster-backup.service` (`EnvironmentFile=`): the export directory, the age recipient and the retention counts.
 
@@ -164,7 +178,7 @@ This deployment's units. Another host keeps their substance (the pinned SurrealD
 | `muster_lease_renewals_total` | counter | `result` | Renewals that extended a live lease, and those that revived an expired claim |
 | `muster_lease_expiries_total` | counter | — | Claims ended as `expired` |
 | `muster_notices_total` | counter | `kind` | Notices written into inboxes |
-| `muster_pushes_total` | counter | `target`, `result` | Pushes, by target (`rex`, or `webhook:<name>` by its name, never its `url`) and result (`ok`, `failed`, `timeout`) |
+| `muster_pushes_total` | counter | `target`, `result` | Push attempts, by target (`rex` or `webhook:<name>`) and result (`ok`, `failed`, `timeout`). HTTP 429 counts as `failed`. Filters, quiet hours and pauses after rate limits do not count as attempts. [Webhook rate limits](notices.md#webhook-rate-limits) |
 | `muster_notifier_lag_seconds` | histogram | — | From a commit's versionstamp to its notice written in the inbox ([below](#quiet-failures)) |
 | `muster_notifier_cursor_behind_seconds` | gauge | — | How long the oldest commit to `task` or `event` that `musterd` made, and the saved cursor hasn't passed, has waited; 0 when there is none ([below](#quiet-failures)) |
 | `muster_inbox_unread` | gauge | `agent` | Unread notices in each inbox |
