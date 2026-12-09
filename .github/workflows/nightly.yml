@@ -1,0 +1,293 @@
+# The checks that run on a schedule, never on a pull request: they report on main and block no
+# merge (docs/testing.md, "What runs nightly and weekly"; docs/development/pull-requests.md).
+#
+#   - nightly, 02:30 in Toronto: `cargo deny` against a crates.io index fetched that night, and the
+#     store, server and testkit suites against the newest SurrealDB 4.x release;
+#   - weekly, Sundays at 02:30: cargo-mutants on muster-core and muster-store, one shard a week.
+#
+# A separate workflow rather than jobs in ci.yml: ci.yml stays the pull request gate, a red
+# scheduled run shows as "Nightly" in the Actions list instead of as a failed CI run, and the token
+# that opens issues is asked for here and nowhere in ci.yml. The runners' pre-job hook accepts this
+# file by name (deploy/ci-runner/job-started.sh).
+#
+# GitHub reads the cron in the zone named beside it, so 02:30 stays 02:30 through daylight saving
+# time; on the night the clocks go forward, 02:30 doesn't exist and the run starts at 03:00. The
+# minute is off the hour, when GitHub's scheduler is busiest and delays or drops runs. A failing
+# run is shown in the Actions list and on main's head commit, GitHub emails whoever last changed
+# the cron lines, and the report jobs open an issue (or comment on the open one) and close it once
+# the check passes again. A failure here never blocks a merge: the orchestrator reads the open
+# issues before merging (docs/development/pull-requests.md, "Nightly and weekly results").
+#
+# Downloads and the release lookup retry for about 30 seconds, as ci.yml's do: the PC's network
+# link drops for a few seconds now and then (deploy/ci-runner/README.md, "DNS").
+name: Nightly
+
+on:
+  schedule:
+    - cron: "30 2 * * *"
+      timezone: America/Toronto
+    - cron: "30 2 * * 0"
+      timezone: America/Toronto
+  workflow_dispatch:
+    inputs:
+      run:
+        description: Which checks to run
+        type: choice
+        options: [nightly, weekly]
+        default: nightly
+
+permissions:
+  contents: read
+
+# One run of each kind at a time; a second one waits rather than cancel the first.
+concurrency:
+  group: nightly-${{ github.event.schedule || inputs.run }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_BUILD_JOBS: "8"
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+jobs:
+  # Every job below picks its schedule by comparing github.event.schedule with a cron line. GitHub's
+  # docs don't say what that holds when the schedule names a timezone; if it isn't the bare cron
+  # line, every job would be skipped and the run would show green having run nothing. This job
+  # makes that run red instead.
+  schedule-guard:
+    name: schedule-guard
+    if: github.event_name == 'schedule' && github.event.schedule != '30 2 * * *' && github.event.schedule != '30 2 * * 0'
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","muster-ci"]') }}
+    timeout-minutes: 5
+    steps:
+      - name: The schedule matches no job
+        env:
+          SCHEDULE: ${{ github.event.schedule }}
+        run: |
+          echo "::error::github.event.schedule is '$SCHEDULE', which no job's condition names: nothing ran"
+          exit 1
+
+  # ci.yml's deny job, with the index refreshed first, every night against an unchanged lock file.
+  deny-fresh:
+    name: deny-fresh
+    if: github.event.schedule == '30 2 * * *' || inputs.run == 'nightly'
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","muster-ci"]') }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain
+        run: rustup toolchain install
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: cargo-deny@0.22.0
+      # See ci.yml's deny job: cargo deny reads yanks from cargo's index cache, which a build
+      # against a lock file never refreshes.
+      - name: Refresh the crates.io index cache
+        run: cargo update --dry-run
+      - name: cargo deny
+        run: cargo deny --locked check advisories bans licenses sources
+
+  # The upgrade matrix's newest-release half (docs/testing.md): the suites that start a server, on
+  # the newest SurrealDB 4.x release instead of the pin. A failure says that release breaks
+  # something Muster relies on, before anyone upgrades to it (docs/versioning.md, "Upgrading
+  # SurrealDB"); the SDK in Cargo.lock stays the pinned one.
+  surrealdb-newest:
+    name: surrealdb-newest
+    if: github.event.schedule == '30 2 * * *' || inputs.run == 'nightly'
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","muster-ci","heavy"]') }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain
+        run: rustup toolchain install
+      - name: Pick the build folder for this toolchain and Cargo.lock
+        run: .github/scripts/target-dir.sh
+      # The newest release whose tag is v4.<minor>.<patch>, neither a draft nor a prerelease. The
+      # checksum is the one the release publishes: GitHub's SHA-256 digest of the asset, the same
+      # source as ci.yml's pin. A release without a digest fails the job rather than run unchecked.
+      - name: Install the newest SurrealDB 4.x
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          releases="$RUNNER_TEMP/releases.json"
+          for delay in 1 2 4 8 16 0; do
+            gh api 'repos/surrealdb/surrealdb/releases?per_page=100' > "$releases" && break
+            [ "$delay" -gt 0 ] || exit 1
+            sleep "$delay"
+          done
+          tag="$(jq -r '[.[] | select(.draft == false and .prerelease == false) | .tag_name
+            | select(test("^v4\\.[0-9]+\\.[0-9]+$"))]
+            | sort_by(ltrimstr("v") | split(".") | map(tonumber)) | last // empty' "$releases")"
+          [ -n "$tag" ] || { echo "::error::no SurrealDB 4.x release found"; exit 1; }
+          asset="surreal-$tag.linux-amd64.tgz"
+          digest="$(jq -r --arg tag "$tag" --arg asset "$asset" \
+            '.[] | select(.tag_name == $tag) | .assets[] | select(.name == $asset) | .digest // empty' "$releases")"
+          case "$digest" in
+            sha256:*) ;;
+            *) echo "::error::$asset has no published SHA-256 digest"; exit 1 ;;
+          esac
+          dir="$RUNNER_TEMP/surrealdb"
+          rm -rf "$dir"
+          mkdir -p "$dir"
+          curl -fsSL --retry 5 --retry-all-errors -o "$dir/surreal.tgz" \
+            "https://github.com/surrealdb/surrealdb/releases/download/$tag/$asset"
+          echo "${digest#sha256:}  $dir/surreal.tgz" | sha256sum --check --strict
+          tar -xzf "$dir/surreal.tgz" -C "$dir" --no-same-owner surreal
+          bin="$dir/surreal"
+          test -f "$bin" && test -x "$bin"
+          "$bin" version
+          {
+            echo "MUSTER_SURREAL_BIN=$bin"
+            echo "MUSTER_SURREAL_VERSION=${tag#v}"
+            echo "MUSTER_REQUIRE_SURREAL=1"
+          } >> "$GITHUB_ENV"
+          echo "SurrealDB **${tag#v}** (\`$asset\`, ${digest}); the pin is 4.0.1." >> "$GITHUB_STEP_SUMMARY"
+      - name: Store, server and testkit suites
+        run: cargo test --package muster-store --package musterd --package muster-testkit --all-features --locked
+
+  nightly-report:
+    name: nightly-report
+    needs: [deny-fresh, surrealdb-newest]
+    if: always() && (github.event.schedule == '30 2 * * *' || inputs.run == 'nightly')
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","muster-ci"]') }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - name: Open, update or close an issue per check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          DENY: ${{ needs.deny-fresh.result }}
+          SURREAL: ${{ needs.surrealdb-newest.result }}
+        run: |
+          report() { # result title what
+            local body="$RUNNER_TEMP/body.md"
+            case "$1" in
+              success)
+                printf '%s passed on %s: %s\n' "$3" "$GITHUB_SHA" "$RUN_URL" > "$body"
+                .github/scripts/report-issue.sh close "$2" "$body"
+                ;;
+              failure | cancelled)
+                printf '%s: **%s** on main at %s.\n\nRun: %s\n\nThis blocks no merge; fix it or say why not here.\n' \
+                  "$3" "$1" "$GITHUB_SHA" "$RUN_URL" > "$body"
+                .github/scripts/report-issue.sh open "$2" "$body"
+                ;;
+              *) echo "$3: $1, nothing to report" ;;
+            esac
+          }
+          report "$DENY" "Nightly: cargo deny fails on main" "cargo deny with a fresh index (deny-fresh)"
+          report "$SURREAL" "Nightly: the newest SurrealDB 4.x release fails the suites" \
+            "The store, server and testkit suites on the newest SurrealDB 4.x (surrealdb-newest)"
+
+  # cargo-mutants on the two crates whose tests should catch any change to their logic. A
+  # full pass doesn't fit in a night (docs/testing.md, "Mutation testing"), so each crate's
+  # mutants are split into shards and each Sunday runs the shard numbered by the week since 1970:
+  # every mutant is tested once per CORE_SHARDS or STORE_SHARDS weeks. Each crate also has a
+  # wall-clock cap, so the job ends by about 08:00 whatever the shard holds; what was tested by
+  # then is still reported. Surviving mutants and timeouts are reported, not failed on: only a
+  # run that couldn't test (a failing baseline, a usage or internal error) fails the job.
+  mutants:
+    name: mutants
+    if: github.event.schedule == '30 2 * * 0' || inputs.run == 'weekly'
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","muster-ci","heavy"]') }}
+    timeout-minutes: 330
+    outputs:
+      report: ${{ steps.mutants.outputs.report }}
+    env:
+      CORE_SHARDS: "6"
+      CORE_MINUTES: "45"
+      STORE_SHARDS: "20"
+      STORE_MINUTES: "240"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain
+        run: rustup toolchain install
+      # As in ci.yml (deploy/ci-runner/README.md, "Build folders"). The mutated crates are built
+      # from cargo-mutants' copy of the tree, at another path, so cargo keeps them apart from
+      # CI's builds of the same crates; the dependencies are reused from week to week.
+      - name: Pick the build folder for this toolchain and Cargo.lock
+        run: .github/scripts/target-dir.sh
+      # As in ci.yml: the store's tests that need a server get the testkit's throwaway SurrealDB.
+      - name: Install SurrealDB
+        env:
+          SURREAL_VERSION: "4.0.1"
+          SURREAL_SHA256: 9d9d26313bf3f1aeffd066def9493932c79053fc9bca8f1b39f83d511f65577d
+        run: |
+          dir="$RUNNER_TEMP/surrealdb"
+          rm -rf "$dir"
+          mkdir -p "$dir"
+          curl -fsSL --retry 5 --retry-all-errors -o "$dir/surreal.tgz" \
+            "https://github.com/surrealdb/surrealdb/releases/download/v$SURREAL_VERSION/surreal-v$SURREAL_VERSION.linux-amd64.tgz"
+          echo "$SURREAL_SHA256  $dir/surreal.tgz" | sha256sum --check --strict
+          tar -xzf "$dir/surreal.tgz" -C "$dir" --no-same-owner surreal
+          bin="$dir/surreal"
+          test -f "$bin" && test -x "$bin"
+          "$bin" version
+          echo "MUSTER_SURREAL_BIN=$bin" >> "$GITHUB_ENV"
+          echo "MUSTER_REQUIRE_SURREAL=1" >> "$GITHUB_ENV"
+      # The release's prebuilt binary. The checksum is GitHub's asset digest, confirmed by
+      # downloading and hashing it.
+      - name: Install cargo-mutants
+        env:
+          MUTANTS_VERSION: "27.1.0"
+          MUTANTS_SHA256: dfe6dc37d0342c891d2829b5a695aa57c2d0edecef7e7d0399a30cc6e206411e
+        run: |
+          dir="$RUNNER_TEMP/cargo-mutants"
+          rm -rf "$dir"
+          mkdir -p "$dir"
+          curl -fsSL --retry 5 --retry-all-errors -o "$dir/cargo-mutants.tar.gz" \
+            "https://github.com/sourcefrog/cargo-mutants/releases/download/v$MUTANTS_VERSION/cargo-mutants-x86_64-unknown-linux-gnu.tar.gz"
+          echo "$MUTANTS_SHA256  $dir/cargo-mutants.tar.gz" | sha256sum --check --strict
+          tar -xzf "$dir/cargo-mutants.tar.gz" -C "$dir" --no-same-owner
+          bin="$(find "$dir" -type f -name cargo-mutants -perm -u+x | head -n 1)"
+          [ -n "$bin" ] || { echo "::error::no cargo-mutants binary in the release's tarball"; exit 1; }
+          dirname "$bin" >> "$GITHUB_PATH"
+          "$bin" mutants --version
+      - name: Mutants
+        id: mutants
+        run: .github/scripts/mutants.sh
+
+  mutants-report:
+    name: mutants-report
+    needs: [mutants]
+    if: always() && needs.mutants.result != 'skipped'
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","muster-ci"]') }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      # One issue for every week's survivors: opened the first time, then a comment per run.
+      # It is never closed automatically, since each run sees only its own shard.
+      - name: Comment the week's surviving mutants on the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          RESULT: ${{ needs.mutants.result }}
+          REPORT: ${{ needs.mutants.outputs.report }}
+        run: |
+          body="$RUNNER_TEMP/body.md"
+          if [ -n "$REPORT" ]; then
+            printf '%s\n\nRun: %s\n' "$REPORT" "$RUN_URL" > "$body"
+          else
+            printf 'The weekly mutation run ended with **%s** before it reported anything.\n\nRun: %s\n' \
+              "$RESULT" "$RUN_URL" > "$body"
+          fi
+          .github/scripts/report-issue.sh comment "Weekly: surviving mutants in muster-core and muster-store" "$body"

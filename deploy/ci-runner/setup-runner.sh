@@ -109,8 +109,12 @@ TAILSCALED_SOCKET="$TAILSCALED_DIR/tailscaled.sock"
 HOST_TAILNET_IP="100.99.23.103"
 HOST_TAILNET_IP6="fd7a:115c:a1e0::6439:1768"
 # The server has 62 GB and 16 threads. A cargo build of the workspace stays
-# well under this; a job that needs more fails instead of slowing the user's work.
-RUNNER_MEMORY_MAX="12G"
+# under this; a job that needs more fails instead of slowing the user's work.
+# 14G since 2026-12-08, when ci.yml went from 4 build jobs to 8: a cold check
+# peaked at 9.9 GiB with its page cache at 4 (HOST-CI-BUDGET.md), and 8 adds
+# about 4 more linkers or small rustc processes at once, so 12G would leave it
+# no room. Two heavy jobs at 14G fit under the slice's MemoryHigh below.
+RUNNER_MEMORY_MAX="14G"
 # Weights, not limits: CI uses idle CPU freely, but yields to the user. The I/O
 # weight is set too, but has no effect on this PC's NVMe today (the none
 # scheduler and no io.cost model), so CI's use of the disk is not
@@ -136,17 +140,21 @@ PARENT_MEMORY_MAX="44G"
 PARENT_CPU_WEIGHT="20"
 PARENT_IO_WEIGHT="20"
 # Muster's runners, all three, in their own child of ci.slice. Its caps hold
-# for them together: three jobs at once get 20 GB between them, not 36. A cold
+# for them together: three jobs at once get 32 GB between them, not 42. A cold
 # check peaks at 6.8 GiB of anonymous memory, 9.9 GiB with the page cache its
-# linkers read (measured on the PC, 2026-11-24), and two run at once on the
-# heavy runners: 20G holds both with their page cache, where 16G left the
-# linkers under 2 GiB of it. The CPU (8 cores, 16 threads) is shared with the
-# other runners. ci.yml sets CARGO_BUILD_JOBS=4 to keep the jobs inside this
-# slice's memory: at 16 rustc and linker processes per job, three jobs filled
-# the old 16G slice on 2026-11-24, and the links stalled while the page cache
-# was evicted under them (HOST-CI-BUDGET.md).
+# linkers read (measured on the PC with 4 build jobs, 2026-11-24), and two run
+# at once on the heavy runners. ci.yml sets CARGO_BUILD_JOBS=8 since
+# 2026-12-08, once the other projects' CI on the PC had finished: 16 rustc and
+# linker processes between the two heavy jobs, the PC's 16 threads. That is an
+# estimated 13 GiB a job with its page cache, so 32G holds two of them and a
+# light job, where 20G was sized for 4 build jobs. At 16 processes per job,
+# three jobs filled the old 16G slice on 2026-11-24, and the links stalled while
+# the page cache was evicted under them (HOST-CI-BUDGET.md). MemoryHigh keeps
+# ci.slice's ratio (40G of 44G): from 29G the kernel reclaims and slows the
+# jobs down before the cap kills one.
 SLICE="ci-muster.slice"
-SLICE_MEMORY_MAX="20G"
+SLICE_MEMORY_HIGH="29G"
+SLICE_MEMORY_MAX="32G"
 SLICE_TASKS_MAX="8192"
 # Where the runners ran before ci.slice: in system.slice, on their own. A rerun
 # moves each runner out of it, and stops and deletes it once it is empty.
@@ -429,6 +437,7 @@ Description=CI runners for $REPO ($RUNNER_USER)
 Before=slices.target
 
 [Slice]
+MemoryHigh=$SLICE_MEMORY_HIGH
 MemoryMax=$SLICE_MEMORY_MAX
 MemorySwapMax=0
 TasksMax=$SLICE_TASKS_MAX
@@ -440,22 +449,24 @@ systemctl daemon-reload
 systemctl start "$SLICE"
 SLICE_CGROUP="/sys/fs/cgroup/$PARENT_SLICE/$SLICE"
 slice_memory_max="$(numfmt --from=iec "$SLICE_MEMORY_MAX")"
-# The cap the kernel applies. Until a unit runs in the slice, it may have no
+slice_memory_high="$(numfmt --from=iec "$SLICE_MEMORY_HIGH")"
+# The caps the kernel applies. Until a unit runs in the slice, it may have no
 # cgroup yet; it then gets the file's caps when the first runner starts.
 slice_capped() {
-  [[ -r "$SLICE_CGROUP/memory.max" && "$(<"$SLICE_CGROUP/memory.max")" == "$slice_memory_max" ]]
+  [[ -r "$SLICE_CGROUP/memory.max" && "$(<"$SLICE_CGROUP/memory.max")" == "$slice_memory_max" ]] \
+    && [[ -r "$SLICE_CGROUP/memory.high" && "$(<"$SLICE_CGROUP/memory.high")" == "$slice_memory_high" ]]
 }
 # If a reload left the running slice on older caps, apply the file's values
 # now; --runtime writes nothing that outlives a reboot. Only Muster's own
 # slice: ci.slice's values are the host's, whatever they are now.
 if [[ -d "$SLICE_CGROUP" ]] && ! slice_capped; then
-  systemctl set-property --runtime "$SLICE" "MemoryMax=$SLICE_MEMORY_MAX" MemorySwapMax=0 \
-    "TasksMax=$SLICE_TASKS_MAX" "CPUWeight=$RUNNER_CPU_WEIGHT" "IOWeight=$RUNNER_IO_WEIGHT"
-  slice_capped || die "$SLICE is not capped at $SLICE_MEMORY_MAX"
+  systemctl set-property --runtime "$SLICE" "MemoryHigh=$SLICE_MEMORY_HIGH" "MemoryMax=$SLICE_MEMORY_MAX" \
+    MemorySwapMax=0 "TasksMax=$SLICE_TASKS_MAX" "CPUWeight=$RUNNER_CPU_WEIGHT" "IOWeight=$RUNNER_IO_WEIGHT"
+  slice_capped || die "$SLICE is not capped at $SLICE_MEMORY_HIGH/$SLICE_MEMORY_MAX"
 fi
 [[ "$(systemctl show -p Slice --value "$SLICE")" == "$PARENT_SLICE" ]] \
   || die "$SLICE is not a child of $PARENT_SLICE"
-echo "$SLICE: capped at $SLICE_MEMORY_MAX for all runners together, CPU and I/O weight $RUNNER_CPU_WEIGHT"
+echo "$SLICE: reclaims from $SLICE_MEMORY_HIGH, capped at $SLICE_MEMORY_MAX for all runners together, CPU and I/O weight $RUNNER_CPU_WEIGHT"
 echo "$PARENT_SLICE: $(systemctl show -p MemoryHigh -p MemoryMax -p CPUWeight -p IOWeight "$PARENT_SLICE" | paste -sd ' ')"
 
 # 8. Sandbox ------------------------------------------------------------------
@@ -593,8 +604,23 @@ check_sandbox_blocked "$gateway" 80
 check_sandbox_blocked "$HOST_TAILNET_IP" 443
 check_sandbox_blocked "$HOST_TAILNET_IP" 7070  # musterd
 
-in_sandbox getent hosts github.com >/dev/null || die "a job cannot resolve github.com"
-in_sandbox curl -fsS -o /dev/null --max-time 15 https://github.com/ \
+# The PC's network link drops now and then, and shortly after a drop
+# systemd-resolved has no DNS server for a few seconds and a lookup fails at
+# once (README.md, "DNS"), so both checks retry for about 30 seconds, as CI's
+# downloads do. A lookup that still fails logs resolved's own error.
+resolves=""
+for delay in 1 2 4 8 16 0; do
+  if in_sandbox getent hosts github.com >/dev/null; then resolves=1; break; fi
+  (( delay > 0 )) || break
+  echo "a job cannot resolve github.com; trying again in ${delay}s"
+  sleep "$delay"
+done
+if [[ -z "$resolves" ]]; then
+  in_sandbox varlinkctl call /run/systemd/resolve/io.systemd.Resolve \
+    io.systemd.Resolve.ResolveHostname '{"name":"github.com"}' >/dev/null || true
+  die "a job cannot resolve github.com (resolved's answer in $SANDBOX_LOG)"
+fi
+in_sandbox curl -fsS -o /dev/null --max-time 15 --retry 5 --retry-all-errors https://github.com/ \
   || die "a job cannot fetch https://github.com/"
 echo "allowed in a job: DNS and https://github.com/"
 
@@ -748,8 +774,8 @@ systemctl --no-pager --lines=5 status "$UNIT" || true
 systemctl is-active --quiet "$UNIT" \
   || die "the runner service did not start; see: journalctl -u $UNIT"
 [[ "$(systemctl show -p Slice --value "$UNIT")" == "$SLICE" ]] || die "$UNIT is not in $SLICE"
-slice_capped || die "$SLICE is not capped at $SLICE_MEMORY_MAX"
-echo "in $SLICE (all runners: $SLICE_MEMORY_MAX), this runner capped at $RUNNER_MEMORY_MAX"
+slice_capped || die "$SLICE is not capped at $SLICE_MEMORY_HIGH/$SLICE_MEMORY_MAX"
+echo "in $SLICE (all runners: $SLICE_MEMORY_HIGH/$SLICE_MEMORY_MAX), this runner capped at $RUNNER_MEMORY_MAX"
 # The running unit's own mount namespace, which its jobs share. The check in
 # step 8 can't speak for it: a unit that was left alone may have started
 # without /run/tailscale there to hide, or tailscaled may have restarted since

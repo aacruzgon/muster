@@ -12,7 +12,7 @@ Three versions move independently: the SurrealDB version, the schema version and
 ## Upgrading SurrealDB
 
 1. Read the release notes for breaking changes and upgrade notes. 4.0.1's note about approximate vector searches is an example.
-2. Run the full test suite against the candidate version. The nightly suite on the PC runs every test on the pinned version and on the newest release ([Testing](testing.md)), so you learn early.
+2. Run the full test suite against the candidate version. Every night, `surrealdb-newest` runs the store, server and testkit suites on the newest 4.x release ([Testing](testing.md#what-runs-nightly-and-weekly)), so you learn early.
 3. Take a fresh export and check it with `musterd admin restore-test`.
 4. Stop `musterd`. Install the new binary beside the old one at `/opt/muster/surreal-<new>`, point the unit at it, and start it.
 5. Start `musterd`, then run `muster doctor` and the smoke tests, which go through it.
