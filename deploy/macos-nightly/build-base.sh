@@ -42,7 +42,7 @@ commit="$(fetch_main)"
 export_source "$commit" "$export_dir"
 start_vm "$vm" "$export_dir" "$STATE_DIR/logs/build-base.vm.log"
 log "provisioning $vm with main at $commit"
-tart exec -i "$vm" /bin/bash -s < "$SCRIPT_DIR/provision-base.sh"
+tart exec "$vm" /bin/bash -c "$(cat "$SCRIPT_DIR/provision-base.sh")"
 stop_vm "$vm"
 
 if vm_exists "$BASE_VM"; then tart delete "$BASE_VM"; fi

@@ -45,9 +45,14 @@ exec > >(tee -a "$log_file") 2>&1
 vm="$VM_PREFIX$run_id"
 export_dir="$STATE_DIR/export"
 watchdog=""
+# "pending" once set_status has marked the commit pending, "final" once the result is set.
+reported=""
 # shellcheck disable=SC2329 # called by the EXIT trap
 cleanup() {
   if [[ -n "$watchdog" ]]; then kill "$watchdog" 2> /dev/null || true; fi
+  # A run that stops between the pending status and the result (a failed clone, a VM that
+  # didn't boot, a delete that failed) would leave main's head pending for good.
+  if [[ "$reported" == pending ]]; then set_status error "The macOS run stopped before its result; see the Mac's log"; fi
   stop_vm "$vm"
   if vm_exists "$vm"; then tart delete "$vm" || log "could not delete $vm"; fi
   remove_export "$export_dir"
@@ -74,6 +79,7 @@ set_status() { # state description
   fi
 }
 set_status pending "Running on macOS in Tart, started $(date '+%H:%M')"
+reported=pending
 
 export_source "$commit" "$export_dir"
 log "cloning $BASE_VM to $vm"
@@ -91,7 +97,9 @@ watchdog=$!
 
 started="$(date +%s)"
 status=0
-tart exec -i "$vm" /bin/bash -s < "$SCRIPT_DIR/in-vm.sh" || status=$?
+# The script goes in as an argument rather than on stdin (bash -s), so nothing the build runs
+# can read the rest of the script as its input.
+tart exec "$vm" /bin/bash -c "$(cat "$SCRIPT_DIR/in-vm.sh")" || status=$?
 minutes=$((($(date +%s) - started) / 60))
 kill "$watchdog" 2> /dev/null || true
 watchdog=""
@@ -105,6 +113,7 @@ if ((status == 0)); then
 else
   set_status failure "Failed on macOS (exit $status) after $minutes min; see the issue"
 fi
+reported=final
 
 if ((REPORT)); then
   body="$STATE_DIR/logs/$run_id.issue.md"

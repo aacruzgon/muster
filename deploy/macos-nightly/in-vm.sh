@@ -1,7 +1,7 @@
 #!/bin/bash
-# Runs inside the nightly's VM, as its user, fed on stdin by nightly-macos.sh
-# (tart exec -i VM /bin/bash -s). The source is the host's read-only share; it is copied to the
-# VM's own disk and built there, so nothing the build writes reaches the host. The toolchain,
+# Runs inside the nightly's VM, as its user, passed by nightly-macos.sh as the argument of
+# `tart exec VM /bin/bash -c`. The source is the host's read-only share; it is copied to the VM's
+# own disk and built there, so nothing the build writes reaches the host. The toolchain,
 # the crates of main's Cargo.lock as of the image's build, and SurrealDB 4.0.1 come from the base
 # image (provision-base.sh); a toolchain or crate that changed since is downloaded.
 #

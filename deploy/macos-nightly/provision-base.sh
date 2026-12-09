@@ -1,6 +1,6 @@
 #!/bin/bash
-# Runs inside the VM that build-base.sh is turning into the base image, fed on stdin
-# (tart exec -i VM /bin/bash -s), with main's source as the read-only share. Installs, for the VM's
+# Runs inside the VM that build-base.sh is turning into the base image, passed as the argument of
+# `tart exec VM /bin/bash -c`, with main's source as the read-only share. Installs, for the VM's
 # user: rustup, the toolchain that rust-toolchain.toml pins, SurrealDB 4.0.1 (the pin, ADR 0001)
 # in ~/bin, and the crates of main's Cargo.lock in ~/.cargo, so a nightly run downloads only what
 # changed since. Every download is checked against a SHA-256 recorded here.
