@@ -160,7 +160,7 @@ This deployment's units. Another host keeps their substance (the pinned SurrealD
 | Store deadline | server: `muster_store_deadline_exceeded_total`, over the hour window | any store call hit the 2-second deadline | 10 or more did |
 | Memory against N9 | server: `muster_memory_working_set_bytes` against `muster_memory_limit_bytes`, for `musterd` and for SurrealDB, where each has a limit ([below](#memory)) | a process over 80% of its share | over 95% of it |
 | Restarts | server, under systemd: `NRestarts` and `ExecMainStartTimestamp` of `musterd` (`systemctl --user show`) and of `muster-surreal` (`systemctl show`), and the journal's `UNIT_RESULT` for the run that ended ([below](#restarts)) | a unit restarted itself within the hour; the detail names an out-of-memory kill (`oom-kill`) where the journal says so | — |
-| Push failures | server: `muster_pushes_total` for each `webhook:<name>` target, over the hour window | over 10% of a webhook's pushes failed or timed out, with at least 10 pushes to it in the hour; `rex` targets aren't checked, since a push to a sleeping Mac fails by design ([Notices](notices.md#push-adapters)) | — |
+| Push failures (`push_failures`) | server: `muster_pushes_total` for each `webhook:<name>` target, over the hour window | More than 10% of the webhook's batches were `failed`, `timeout` or `paused`, with at least 10 batches across all four outcomes in the hour. The check excludes `rex` targets, since a push to a sleeping Mac fails by design. [Push adapters](notices.md#push-adapters) | — |
 | Health subscribers | server: the subscriptions | no live subscription (one not past its `--until`) names `health`, so a change of level would tell no one ([Notices](notices.md#health-notices)) | — |
 
 ### Metrics
@@ -178,7 +178,7 @@ This deployment's units. Another host keeps their substance (the pinned SurrealD
 | `muster_lease_renewals_total` | counter | `result` | Renewals that extended a live lease, and those that revived an expired claim |
 | `muster_lease_expiries_total` | counter | — | Claims ended as `expired` |
 | `muster_notices_total` | counter | `kind` | Notices written into inboxes |
-| `muster_pushes_total` | counter | `target`, `result` | Push attempts, by target (`rex` or `webhook:<name>`) and result (`ok`, `failed`, `timeout`). HTTP 429 counts as `failed`. Filters, quiet hours and pauses after rate limits do not count as attempts. [Webhook rate limits](notices.md#webhook-rate-limits) |
+| `muster_pushes_total` | counter | `target`, `result` | Recipient batch outcomes by target (`rex` or `webhook:<name>`). Attempts count as `ok`, `failed` or `timeout`, with HTTP 429 counted as `failed`. An eligible batch skipped during the resulting pause counts as `paused`. Batches dropped by filters or quiet hours have no outcome in this counter. [Webhook rate limits](notices.md#webhook-rate-limits) |
 | `muster_notifier_lag_seconds` | histogram | — | From a commit's versionstamp to its notice written in the inbox ([below](#quiet-failures)) |
 | `muster_notifier_cursor_behind_seconds` | gauge | — | How long the oldest commit to `task` or `event` that `musterd` made, and the saved cursor hasn't passed, has waited; 0 when there is none ([below](#quiet-failures)) |
 | `muster_inbox_unread` | gauge | `agent` | Unread notices in each inbox |
@@ -209,7 +209,7 @@ What fails without an error anyone sees, each with its check in the table above:
 - **The reaper's last successful pass.** A reaper that stops returns no expired lease to ready, though `ready` still lists them (F4), and sends no `lease_expiring` notice. Until its first pass after a start, its age counts from `musterd`'s start, so a restart doesn't read as a reaper that never ran.
 - **Store calls that hit the deadline** ([Concurrency](concurrency.md#retries-and-timeouts)): each is an exit 6 that an agent retried or gave up on.
 - **Memory against N9** ([below](#memory)), and a unit the kernel killed at its limit and systemd restarted ([below](#restarts)).
-- **Pushes to a webhook that fail.** A failed push isn't retried, and the notice waits in the inbox, so a dead webhook is otherwise silent.
+- **Webhook batches that stay in the inbox.** Failed and timed-out pushes and batches skipped during a rate-limit pause are logged by target name. The `push_failures` check counts all three outcomes together. Notices in those batches remain available in the inbox. [Webhook rate limits](notices.md#webhook-rate-limits).
 - **The backups' ages.** From the manifests in the export directory, which `muster-backup` writes beside each export and `musterd` reads ([Backup](backup-and-recovery.md#how-an-export-is-made)); the P7 copy and the weekly drill keep their receipt in `musterd`'s state directory, as before.
 
 #### Memory
