@@ -44,6 +44,28 @@ fn restore_test(export: &Path, manifest: &Path) -> Admin {
     }
 }
 
+#[tokio::test]
+async fn an_older_manifest_is_skipped_before_starting_or_importing() {
+    let mut rig = Rig::new("127.0.0.1:1");
+    rig.config = rig.dir.path().join("no-config.toml");
+    rig.env.surreal_bin = Some(rig.dir.path().join("no-surreal"));
+    let manifest = rig.dir.path().join("older.json");
+    std::fs::write(&manifest, r#"{"schema_version":0,"tasks":0,"events":0}"#).unwrap();
+    let export = rig.dir.path().join("absent.surql");
+    let ran = rig.run(restore_test(&export, &manifest)).await;
+    assert!(
+        ran.out.is_empty(),
+        "a skipped export must never say verify passed"
+    );
+    let error = ran.err();
+    assert!(
+        matches!(error, AdminError::Verify(VerifyError::OlderSchema { .. })),
+        "{error}"
+    );
+    assert_eq!(error.exit_code(), ExitCode::VersionMismatch);
+    assert!(chain(error).contains("not verified: skipped older schema 0"));
+}
+
 /// A copy of `export` with `extra` after it.
 fn appended(rig: &Rig, export: &Path, name: &str, extra: &str) -> PathBuf {
     let path = rig.dir.path().join(name);

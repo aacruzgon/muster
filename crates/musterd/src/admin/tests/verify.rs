@@ -15,7 +15,7 @@ use muster_testkit::surreal::ScratchServer;
 use serde_json::json;
 
 use super::{
-    agent, answered, by, chain, claim, fresh, migrated, new_task, project, rows, store, task,
+    Rig, agent, answered, by, chain, claim, fresh, migrated, new_task, project, rows, store, task,
 };
 use crate::admin::error::AdminError;
 use crate::admin::surreal_cli::{self, Login};
@@ -604,6 +604,35 @@ async fn a_manifest_of_another_schema_cant_be_checked() {
     );
     assert_eq!(error.exit_code(), ExitCode::BadInput);
     assert!(chain(error).contains("schema 2"));
+}
+
+#[tokio::test]
+async fn an_older_manifest_is_not_verified_and_returns_exit_7_before_connecting() {
+    let rig = Rig::new("127.0.0.1:1");
+    // There is no password file and no database to contact.
+    let manifest = rig.dir.path().join("older.json");
+    std::fs::write(
+        &manifest,
+        json!({"schema_version": 0, "tasks": 0, "events": 0}).to_string(),
+    )
+    .unwrap();
+    let ran = rig.run(verify(&manifest)).await;
+    assert!(
+        ran.out.is_empty(),
+        "a skipped export must never say verify passed"
+    );
+    let error = ran.err();
+    assert!(
+        matches!(error, AdminError::Verify(VerifyError::OlderSchema { .. })),
+        "{error}"
+    );
+    assert_eq!(error.exit_code(), ExitCode::VersionMismatch);
+    let shown = chain(error);
+    assert!(
+        shown.contains("not verified: skipped older schema 0"),
+        "{shown}"
+    );
+    assert!(shown.contains("this binary checks schema 1"), "{shown}");
 }
 
 /// The ids a store gives are read back, so a finding names the record a person can look up.

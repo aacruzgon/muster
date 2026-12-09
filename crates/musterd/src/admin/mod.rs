@@ -71,7 +71,7 @@ pub enum Admin {
     Migrate,
     /// Check a restored database: counts match the manifest, every field fits the schema,
     /// every edge points at a task, no task is in progress without a claim (direct, as
-    /// `muster_admin`).
+    /// `muster_admin`). An older-schema manifest is skipped, not verified (exit 7).
     Verify {
         /// The export's manifest.
         #[arg(long)]
@@ -85,6 +85,7 @@ pub enum Admin {
         direct: bool,
     },
     /// Import a plaintext export into an in-memory SurrealDB and run `verify` on it.
+    /// An older-schema manifest is skipped, not verified (exit 7).
     RestoreTest {
         /// The export.
         file: PathBuf,
@@ -254,7 +255,7 @@ pub async fn serve_socket<S: Store + 'static>(
     serve_socket_in(&Env::from_process(), state, tokens).await
 }
 
-async fn serve_socket_in<S: Store + 'static>(
+pub(crate) async fn serve_socket_in<S: Store + 'static>(
     env: &Env,
     state: AppState<S>,
     tokens: Arc<MachineTokens>,

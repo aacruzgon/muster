@@ -14,7 +14,8 @@
 //! ([`muster_store::schema::EXPECTED`]), not from the database's own, which a damaged export
 //! may have lost. So a new migration is checked without new code here, and a test fails if
 //! it brings a definition `verify` can't express. A database at another schema version than
-//! the binary's can't be checked.
+//! the binary's can't be checked. Older manifests return a distinct "not verified" skip
+//! (exit 7); newer ones are bad input (exit 1).
 
 mod checks;
 
@@ -76,6 +77,25 @@ pub(crate) enum ManifestError {
 }
 
 impl Manifest {
+    /// Refuses schema versions this binary can't verify before any database is contacted
+    /// or a throwaway server started. An older export is a distinct skipped outcome.
+    pub(crate) fn check_schema(&self) -> Result<(), VerifyError> {
+        let binary = schema::latest();
+        if self.schema_version < binary {
+            return Err(VerifyError::OlderSchema {
+                manifest: self.schema_version,
+                binary,
+            });
+        }
+        if self.schema_version != binary {
+            return Err(VerifyError::OtherSchema {
+                manifest: self.schema_version,
+                binary,
+            });
+        }
+        Ok(())
+    }
+
     /// Reads the manifest at `path`.
     pub(crate) fn load(path: &Path) -> Result<Self, ManifestError> {
         let text = std::fs::read(path).map_err(|source| ManifestError::Read {
@@ -97,6 +117,18 @@ pub(crate) enum VerifyError {
     /// The manifest can't be used.
     #[error(transparent)]
     Manifest(#[from] ManifestError),
+    /// An older export is skipped because this binary only has its own schema's checks.
+    #[error(
+        "not verified: skipped older schema {}; this binary checks schema {}",
+        .manifest.0,
+        .binary.0
+    )]
+    OlderSchema {
+        /// The manifest's.
+        manifest: SchemaVersion,
+        /// This binary's.
+        binary: SchemaVersion,
+    },
     /// The export is of another schema version than this binary's definitions.
     #[error(
         "the manifest is of schema {}, and this binary checks schema {}",
@@ -125,6 +157,7 @@ impl VerifyError {
     pub(crate) fn exit_code(&self) -> ExitCode {
         match self {
             Self::Manifest(_) | Self::OtherSchema { .. } => ExitCode::BadInput,
+            Self::OlderSchema { .. } => ExitCode::VersionMismatch,
             Self::Sql(error) => error.exit_code(),
             Self::Definition(_) | Self::Answer => ExitCode::Internal,
         }
@@ -285,6 +318,7 @@ pub(crate) async fn command(
     out: &mut impl Write,
 ) -> Result<(), AdminError> {
     let manifest = Manifest::load(manifest).map_err(VerifyError::from)?;
+    manifest.check_schema()?;
     let password = setup.password(MUSTER_ADMIN)?;
     let sql = Sql::database(
         &setup.endpoint()?,
@@ -299,13 +333,7 @@ pub(crate) async fn command(
 
 /// Checks the database `sql` is on against `manifest` and the schema.
 pub(crate) async fn verify(sql: &Sql, manifest: &Manifest) -> Result<Report, VerifyError> {
-    let binary = schema::latest();
-    if manifest.schema_version != binary {
-        return Err(VerifyError::OtherSchema {
-            manifest: manifest.schema_version,
-            binary,
-        });
-    }
+    manifest.check_schema()?;
     let checks = table_checks(schema::EXPECTED)?;
     let info = first(sql, "INFO FOR DB").await?;
     let present = info

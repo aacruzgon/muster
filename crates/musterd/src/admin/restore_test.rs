@@ -28,6 +28,7 @@ pub(crate) async fn run(
 ) -> Result<(), AdminError> {
     // Both files are looked at before a server is started for them.
     let manifest = Manifest::load(manifest).map_err(VerifyError::from)?;
+    manifest.check_schema()?;
     File::open(export).map_err(|source| AdminError::Export {
         path: export.to_owned(),
         source,
