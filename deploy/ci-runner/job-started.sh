@@ -21,6 +21,8 @@ set -euo pipefail
 repo="aacruzgon/muster"
 allowed_workflows=(
   ".github/workflows/ci.yml"
+  # Scheduled and manual runs only (its own `on:`); the event check below still applies.
+  ".github/workflows/nightly.yml"
 )
 
 # A runner's target directory (CARGO_TARGET_DIR, set in its unit) is kept

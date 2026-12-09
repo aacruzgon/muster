@@ -25,16 +25,15 @@
 # still show file and line.
 #
 # Pull request runs share a group per pull request, and a new push cancels the old run. Pushes
-# to main, the weekly run and manual runs are grouped by commit, so a merge that lands while
-# main's CI is still running doesn't cancel the run for the merge before it.
+# to main and manual runs are grouped by commit, so a merge that lands while main's CI is still
+# running doesn't cancel the run for the merge before it. Nothing here runs on a schedule: the
+# nightly and weekly checks, `cargo deny` against a fresh index among them, are nightly.yml's.
 name: CI
 
 on:
   pull_request:
   push:
     branches: [main]
-  schedule:
-    - cron: "17 6 * * 1" # Mondays: new advisories against an unchanged lock file
   workflow_dispatch:
 
 permissions:
