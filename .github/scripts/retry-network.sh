@@ -5,7 +5,10 @@ set -euo pipefail
 
 connect_errors="could(n't| not) resolve (host|proxy)|temporary failure in name resolution"
 gh_dial='^(Get|Post|Patch|Put|Delete) "https?://[^"]+": (proxyconnect tcp: )?dial tcp'
-gh_dial_errors="$gh_dial: lookup
+# gh prints a failed name lookup as "error connecting to HOST" alone (net.DNSError), and the
+# dial errors with the URL. Neither has sent a request.
+gh_dial_errors="^error connecting to [^ ]+$
+$gh_dial: lookup
 $gh_dial( .*)?: (connect: (connection refused|connection timed out|network is unreachable|no route to host)|i/o timeout)"
 transfer_errors="failed to connect to |could(n't| not) connect to server|connection reset by peer
 operation timed out|timeout was reached|timeout exceeded
