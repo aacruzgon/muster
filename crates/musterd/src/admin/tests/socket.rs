@@ -495,6 +495,20 @@ async fn a_listener_closing_mid_connect_is_still_seen_as_answering_and_claim_rec
     let path = rig.socket();
     let mut cx = Context::from_waker(Waker::noop());
 
+    // 0. The stimulus arrives: on Linux, a connect queued on a listener that then closes fails
+    //    with `ECONNRESET`. macOS completes the connect instead, so there the steps below
+    //    only cover the accepted path.
+    #[cfg(target_os = "linux")]
+    {
+        let listener = rig.fake_socket();
+        let mut connecting = std::pin::pin!(UnixStream::connect(&path));
+        assert!(connecting.as_mut().poll(&mut cx).is_pending());
+        drop(listener);
+        let error = connecting.await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset, "{error}");
+        std::fs::remove_file(&path).unwrap();
+    }
+
     // 1. `probe` treats a peer reset mid-connect (listener closed before accepting a queued
     //    connection) as answering, never `Unknown`: `migrate` still refuses with "stop
     //    `musterd` first" and `claim` waits.
