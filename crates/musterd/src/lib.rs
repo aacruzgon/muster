@@ -726,6 +726,7 @@ where
 
 /// Holds writes before any background future is polled or listener bound. The reaper's
 /// clock guard releases the hold only after its first successful reading.
+///
 /// Reads the database's status once before anything is served, so the schema version is in
 /// the log at the start and `Muster-Schema-Version` is on every response from the first
 /// (docs/cli-and-api.md, "Versions"), not only once `/readyz` or `/v1/status` has read it.
