@@ -1,6 +1,6 @@
 # 0004. Notifications are read from SurrealDB's change feed, not live queries
 
-- **Status:** accepted; amended at Gate 0 (2026-11-24) after spike [P0.4](../spikes/p0-4.md); on 2026-11-26 [ADR 0006](0006-notices-inbox-and-push-adapters.md) changed who is told and how: notices go into inboxes instead of being dropped when undeliverable, holders are told with no subscription, recipients drop repeats by notice number, and `rex-agent tell` is one push adapter. The change feed, the overlap, the delivered stamps and the cursor stand
+- **Status:** accepted; amended at Gate 0 (2026-11-24) after spike [P0.4](../spikes/p0-4.md); on 2026-11-26 [ADR 0006](0006-notices-inbox-and-push-adapters.md) changed who is told and how: notices go into inboxes instead of being dropped when undeliverable, holders are told with no subscription, recipients drop repeats by notice number, and `rex-agent tell` is one push adapter. The change feed, the overlap, the delivered stamps and the cursor stand; on 2026-12-08 a notifier that finds no cursor was given a first step, `ready` notices for the tasks ready then, before it follows the feed from the clock ([Notices](../notices.md#the-ready-scan-at-a-start-with-no-cursor))
 - **Date:** 2026-11-23
 
 ## Context

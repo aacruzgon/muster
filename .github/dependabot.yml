@@ -1,7 +1,8 @@
 # Version and security updates (docs/development/pull-requests.md#dependabot). Alerts and security
 # updates are turned on in the repository's settings; security updates don't wait for the schedule
 # or the cooldown, but they take the labels, commit prefix, ignore rules and groups set here.
-# The jobs run on GitHub-hosted runners: no self-hosted runner carries the `dependabot` label.
+# Dependabot jobs use standard GitHub-hosted runners. Using a self-hosted runner requires setting
+# the repository's Dependabot Runner type to a labelled runner.
 #
 # `phase:` is the roadmap's current phase: change it here when a phase's gate passes.
 version: 2

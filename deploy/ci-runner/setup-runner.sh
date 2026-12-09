@@ -764,7 +764,9 @@ tailscaled_socket_hidden() {
 }
 if [[ -e "$TAILSCALED_SOCKET" ]]; then
   if ! tailscaled_socket_hidden; then
-    socket_error="could not confirm that $TAILSCALED_SOCKET is hidden inside the running $UNIT (a restart of tailscaled since the runner started uncovers it); once its job has finished, run: systemctl restart $UNIT, then this script again"
+    socket_error="could not confirm that $TAILSCALED_SOCKET is hidden inside $UNIT after this script already restarted it."
+    socket_error+=" tailscaled may have restarted again, or the unit's InaccessiblePaths= setting may not be in effect."
+    socket_error+=" Run 'systemctl show -p InaccessiblePaths $UNIT' and inspect the unit's drop-ins."
     if "$restarted"; then die "$socket_error"; fi
     echo "could not confirm that $TAILSCALED_SOCKET is hidden; restarting $UNIT"
     restart_runner

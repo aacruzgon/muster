@@ -24,7 +24,7 @@
 | `rex-agent close NAME` | `release`, with the last report as a note, unless `--done` (then `close`) or `--blocked REASON` (then `block --on person`) |
 | Pane gone or program exited (found by `status`, `wait` or `revive`) | `release`, with a note that the worker died |
 | Mac asleep, or anything else that stops the worker silently | Nothing runs; the worker's `lease_expiring` and `expired` notices wait in its inbox; the lease expires and the reaper releases the task, unless the worker wakes first ([Concurrency](concurrency.md)) |
-| `rex-agent revive` after a Rex restart | `renew` with the stored token; exit 4 (the lease was taken, released or ended by `--force`) tells the revived worker to stop |
+| A Rex restart: Rex reopens each worker whose Program Resume record (OSC 7577) it trusts, with `rex-agent resume NAME` ([Session Restore](https://www.superlogical.com/rex/docs/features/session-restore)). A worker whose record it didn't trust comes back as a plain shell, and `rex-agent revive` is the fallback that reopens it | `renew` with the stored token, whichever way the worker came back; exit 4 (the lease was taken, released or ended by `--force`) tells the revived worker to stop |
 | A worker hangs but keeps renewing | The orchestrator takes the task back: `muster block ID --force`, then `unblock`; the worker gets a `taken_back` notice, and exit 4 on its next call |
 
 ## Notifications
@@ -37,7 +37,7 @@ Notices are Muster's own and don't need Rex: every notice goes into its recipien
 - **Repeats are dropped.** Push is at least once, and every notice carries its number; `rex-agent` drops a notice whose number it has already delivered to that agent, whichever way it came (R5).
 - **The Codex watcher fetches for its worker.** A Codex worker's sandbox has no network, so it can't run `muster inbox`. Its watcher, which already runs outside the sandbox and renews the lease, runs `muster inbox --agent <the worker's name>` at the end of each turn and relays what is unread into the worker's next turn, advancing the read position (R5).
 
-**Later: a fan-out loop.** `rex-agent fanout --project uwb --max 4 --role build` keeps up to 4 workers busy: each time one closes or releases a task, it claims the next ready task and spawns another worker. It is built from the pieces above, so it comes last ([Roadmap](roadmap.md)).
+**Later: a fan-out loop.** `rex-agent fanout --project uwb --max 4 --role build` keeps up to 4 workers busy: each time one closes or releases a task, it claims the next ready task and spawns another worker. It is built from the pieces above, so it comes last ([Roadmap](roadmap.md)). Its workers are tabs in the orchestrator's session, which Rex caps at 64 windows by default (`rex server run --max-windows`), those already open included.
 
 ## What `rex-agent` shows
 
