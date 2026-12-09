@@ -99,6 +99,8 @@ Up to four workers run at once: after W0, S1, D1, C1 and T0 (or T1). The store l
 
 **Gate 1 passes** when the claim-race and racing-link tests pass against the real server (T2), and N2 and N3 latency are met from the Mac, against `musterd` and SurrealDB started by hand on the PC on a test namespace and port (the systemd units come in O1).
 
+**Gate 1's status.** T2's half is met ([#91](https://github.com/aacruzgon/muster/pull/91)). The latency half is not ([measurement](spikes/gate-1-latency.md), 2026-12-09, at N4's scale). From the Mac the CLI's p95 is 160 ms for `ready` and 105 to 116 ms for `show`, claim and close. From the PC, `show`, claim and close meet their targets and `ready` is at 50.0 ms. Two causes are decisions for the user. The store's `ready` query reads every task in the project (about 45 ms at 10,000 tasks). The Mac's Wi-Fi adds about 100 ms to the tail of every new connection after an idle moment.
+
 - [ ] When Gate 1 passes, change both `phase: 1` labels in [`dependabot.yml`](../.github/dependabot.yml) to `phase: 2`.
 
 ## Phase 2: leases, safety and backups
