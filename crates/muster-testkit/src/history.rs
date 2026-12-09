@@ -158,6 +158,11 @@ impl<I, O> History<I, O> {
     /// The history split into one per object: `split` names each call's object and what it
     /// asked of it. The whole is linearizable exactly when each part is on its own
     /// (linearizability is local), and the parts are far quicker to check.
+    ///
+    /// Locality holds only when every call acts on the one object `split` names, and its
+    /// answer depends on that object alone. A claim of the next ready task, which picks among
+    /// tasks, or a link, which reads and writes the graph across tasks, is not such a call: a
+    /// history with them can't be split this way.
     pub fn split_by<K: Ord, J>(self, split: impl Fn(I) -> (K, J)) -> BTreeMap<K, History<J, O>> {
         let mut parts: BTreeMap<K, History<J, O>> = BTreeMap::new();
         for op in self.operations {
@@ -926,7 +931,7 @@ mod tests {
         assert!(register(vec![w(A, 1, 0, 3), r(B, 0, 4, 5)]).is_err());
     }
 
-    /// Herlihy and Wing's queue histories: concurrent enqueues may be dequeued in either
+    /// Queue histories after Herlihy and Wing's: concurrent enqueues may be dequeued in either
     /// order, ordered ones only in theirs.
     #[test]
     fn herlihy_and_wing_queue_histories() {
@@ -948,8 +953,8 @@ mod tests {
             ])
             .is_err()
         );
-        // The paper's linearizable history: A enq(x), B enq(y), A deq -> x, B deq -> y, with
-        // B's enqueue overlapping A's dequeue.
+        // A enq(x), B enq(y), A deq -> x, B deq -> y, with B's enqueue overlapping A's dequeue
+        // (the paper's own figures are in `herlihy_and_wing_figure_1`).
         assert!(
             queue(vec![
                 enq(A, 1, 0, 2),
@@ -1463,5 +1468,214 @@ mod tests {
         }
         // As one task, the second grant would be a second winner.
         assert!(claims(unsplit).is_err());
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Herlihy and Wing's histories, as the paper draws them
+    // -----------------------------------------------------------------------------------------
+
+    /// Figure 1 of Herlihy and Wing (1990), the FIFO queue histories H1 to H4, with each
+    /// interval's ends in the figure's order. x is 1, y is 2 and z is 3.
+    #[test]
+    fn herlihy_and_wing_figure_1() {
+        // H1, acceptable: B's E(y) lies within A's E(x); B dequeues x, then A dequeues y and
+        // begins E(z), which never returns.
+        assert!(
+            queue(vec![
+                enq(A, 1, 0, 3),
+                enq(B, 2, 1, 2),
+                deq(B, Some(1), 4, 5),
+                deq(A, Some(2), 6, 7),
+                Operation::unknown(A, Q::Enq(3), 8),
+            ])
+            .is_ok()
+        );
+        // H2, not acceptable: E(x) returned before E(y) began, yet y is dequeued first.
+        assert!(
+            queue(vec![
+                enq(A, 1, 0, 1),
+                enq(B, 2, 2, 4),
+                deq(A, Some(2), 3, 5)
+            ])
+            .is_err()
+        );
+        // H3, acceptable: x is dequeued while its enqueue is still pending.
+        assert!(
+            queue(vec![
+                Operation::unknown(A, Q::Enq(1), 0),
+                deq(B, Some(1), 1, 2)
+            ])
+            .is_ok()
+        );
+        // H4, not acceptable: y is dequeued twice.
+        assert!(
+            queue(vec![
+                enq(A, 1, 0, 2),
+                enq(B, 2, 1, 3),
+                deq(A, Some(2), 4, 6),
+                deq(C, Some(2), 5, 7),
+            ])
+            .is_err()
+        );
+    }
+
+    /// Figure 2 of Herlihy and Wing (1990), the register histories H5 and H6 (from Misra):
+    /// B's W(1) overlaps A's R(1) and C's W(0), and C's W(0) follows A's R(1). B's read after
+    /// its write may see 0 (H5), but not 1 (H6), since W(1) took effect before A's R(1) and
+    /// C's W(0) after it.
+    #[test]
+    fn herlihy_and_wing_figure_2() {
+        let h = |last| {
+            vec![
+                w(A, 0, 0, 1),
+                w(B, 1, 2, 7),
+                r(A, 1, 3, 4),
+                w(C, 0, 5, 6),
+                r(B, last, 8, 9),
+            ]
+        };
+        assert!(register(h(0)).is_ok(), "H5");
+        assert!(register(h(1)).is_err(), "H6");
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // The check against the definition, by brute force
+    // -----------------------------------------------------------------------------------------
+
+    /// The definition, by brute force: some order of the calls, each placed only when no call
+    /// still to place returned before it was invoked, explains every answer, with each call
+    /// whose answer is unknown placed once or never.
+    fn brute<M: Model>(model: &M, ops: &[Operation<M::Input, M::Output>]) -> bool {
+        fn go<M: Model>(
+            model: &M,
+            ops: &[Operation<M::Input, M::Output>],
+            placed: u32,
+            state: &M::State,
+        ) -> bool {
+            let left = |i: usize| placed & (1 << i) == 0;
+            if (0..ops.len()).all(|i| !left(i) || ops[i].returned_at().is_none()) {
+                return true;
+            }
+            (0..ops.len()).filter(|i| left(*i)).any(|i| {
+                let may_go = (0..ops.len())
+                    .filter(|j| left(*j))
+                    .all(|j| ops[j].returned_at().is_none_or(|at| at >= ops[i].invoked));
+                may_go
+                    && apply(model, &ops[i], state)
+                        .is_some_and(|next| go(model, ops, placed | (1 << i), &next))
+            })
+        }
+        go(model, ops, 0, &model.init())
+    }
+
+    /// A random history of up to 7 calls on one task, from up to 3 agents, each call in
+    /// flight for a random interval on distinct ticks, its answers those of a real task with
+    /// each call taking effect at a random instant within its interval; then perhaps a call's
+    /// answer lost, and perhaps one answer changed, so about half can't be explained.
+    fn random_claims(rng: &mut fastrand::Rng) -> Vec<Operation<TaskCall, TaskAnswer>> {
+        let n = rng.usize(1..=7);
+        // Every tick distinct: shuffle 0..2n and pair them up as (invoked, returned).
+        let mut ticks: Vec<u64> = (0..2 * n as u64).collect();
+        rng.shuffle(&mut ticks);
+        let mut spans: Vec<(u64, u64, u64)> = ticks
+            .chunks(2)
+            .map(|p| {
+                let (inv, ret) = (p[0].min(p[1]), p[0].max(p[1]));
+                // The effect, in half ticks, strictly inside the interval.
+                (inv, 2 * inv + 1 + rng.u64(0..2 * (ret - inv) - 1), ret)
+            })
+            .collect();
+        spans.sort_by_key(|s| s.1);
+        let mut issued: Vec<(u32, ClaimToken)> = Vec::new();
+        let mut holder: Option<(u32, ClaimToken)> = None;
+        let mut now = ClaimEpoch::NEVER;
+        let mut ops = Vec::new();
+        for (k, (inv, _, ret)) in spans.into_iter().enumerate() {
+            let me = rng.u32(0..3);
+            let (call, answer) = if issued.is_empty() || rng.bool() {
+                let answer = match &holder {
+                    _ if rng.u32(0..8) == 0 => TaskAnswer::Busy,
+                    None => {
+                        now = now.next().unwrap();
+                        let t = token(u32::try_from(issued.len()).unwrap() + 1);
+                        issued.push((me, t.clone()));
+                        holder = Some((me, t.clone()));
+                        granted(&t, now, Repeat::New)
+                    }
+                    Some((h, t)) if *h == me => granted(t, now, Repeat::AlreadyYours),
+                    Some((h, _)) => refused(*h),
+                };
+                (claim(me), answer)
+            } else {
+                // A token this agent was given, or one nobody was.
+                let (who, t) = if rng.u32(0..4) == 0 {
+                    (me, token(99))
+                } else {
+                    issued[rng.usize(0..issued.len())].clone()
+                };
+                let answer = match &holder {
+                    _ if rng.u32(0..8) == 0 => TaskAnswer::Busy,
+                    Some((h, ht)) if *h == who && *ht == t => {
+                        holder = None;
+                        TaskAnswer::Released
+                    }
+                    _ => TaskAnswer::LeaseLost,
+                };
+                (release(who, &t), answer)
+            };
+            let c = Client(u32::try_from(k).unwrap());
+            ops.push(Operation::returned(c, call, inv, ret, answer));
+        }
+        if rng.u32(0..3) == 0 {
+            let k = rng.usize(0..ops.len());
+            ops[k].completion = Completion::Unknown;
+        }
+        if rng.bool() {
+            let k = rng.usize(0..ops.len());
+            if let Completion::Returned { at, .. } = ops[k].completion {
+                let output = match rng.u32(0..6) {
+                    0 => granted(&token(rng.u32(1..4)), epoch(rng.u32(1..4)), Repeat::New),
+                    1 => granted(
+                        &token(rng.u32(1..4)),
+                        epoch(rng.u32(1..4)),
+                        Repeat::AlreadyYours,
+                    ),
+                    2 => refused(rng.u32(0..3)),
+                    3 => TaskAnswer::Released,
+                    4 => TaskAnswer::LeaseLost,
+                    _ => TaskAnswer::Busy,
+                };
+                ops[k].completion = Completion::Returned { at, output };
+            }
+        }
+        rng.shuffle(&mut ops);
+        ops
+    }
+
+    /// The check, its shortcut for calls that change nothing and its memo included, agrees
+    /// with the definition on thousands of small claim histories: it never accepts one that
+    /// no order explains, and never rejects one that some order does.
+    #[test]
+    fn the_check_agrees_with_brute_force_on_small_claim_histories() {
+        let mut rng = fastrand::Rng::with_seed(0x9a11);
+        let (mut ok, mut bad) = (0, 0);
+        for round in 0..5_000 {
+            let ops = random_claims(&mut rng);
+            let history = History::new(ops.clone());
+            let found = check(&TaskClaims, &history);
+            assert_eq!(
+                found.is_ok(),
+                brute(&TaskClaims, &ops),
+                "round {round}: {ops:#?}"
+            );
+            if found.is_ok() {
+                ok += 1;
+            } else {
+                bad += 1;
+            }
+        }
+        // Both verdicts were exercised, often.
+        eprintln!("{ok} explained, {bad} not");
+        assert!(ok > 1500 && bad > 500, "{ok} explained, {bad} not");
     }
 }
