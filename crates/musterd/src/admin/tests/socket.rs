@@ -485,3 +485,79 @@ async fn a_starting_socket_replaces_a_stale_socket_and_never_takes_a_live_one() 
     second_task.abort();
     let _ = second_task.await;
 }
+
+#[tokio::test]
+async fn a_listener_closing_mid_connect_is_still_seen_as_answering_and_claim_recovers() {
+    use std::future::Future;
+    use std::task::{Context, Waker};
+
+    let rig = Rig::new("127.0.0.1:1");
+    let path = rig.socket();
+    let mut cx = Context::from_waker(Waker::noop());
+
+    // 1. `probe` treats a peer reset mid-connect (listener closed before accepting a queued
+    //    connection) as answering, never `Unknown`: `migrate` still refuses with "stop
+    //    `musterd` first" and `claim` waits.
+    let listener = rig.fake_socket();
+    let mut probing = std::pin::pin!(socket::probe(&path));
+    assert!(probing.as_mut().poll(&mut cx).is_pending());
+    drop(listener);
+    assert_eq!(probing.await.unwrap(), Probe::Answers);
+
+    // 2. `bind` (`claim`) waits past a reset probe and takes over once the old listener is
+    //    gone, instead of aborting startup with `SocketError::Unknown`.
+    std::fs::remove_file(&path).unwrap();
+    let listener = rig.fake_socket();
+    let mut binding = std::pin::pin!(socket::bind(&path));
+    assert!(binding.as_mut().poll(&mut cx).is_pending());
+    drop(listener);
+    let bound = timeout(Duration::from_secs(5), binding)
+        .await
+        .expect("bind retries after a reset probe")
+        .unwrap();
+    drop(bound);
+
+    // 3. `ask` treats a peer reset mid-connect as unreachable (exit 6), not bad input
+    //    (exit 1).
+    let listener = rig.fake_socket();
+    let mut asking = std::pin::pin!(socket::ask(&path, &Request::ExpireAll {}));
+    assert!(asking.as_mut().poll(&mut cx).is_pending());
+    drop(listener);
+    let error = asking.await.unwrap_err();
+    assert_eq!(error.exit_code(), ExitCode::Unreachable, "{error}");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn probe_counts_a_full_backlog_as_answering() {
+    let rig = Rig::new("127.0.0.1:1");
+    let path = rig.socket();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let listener =
+        socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None).unwrap();
+    let addr = socket2::SockAddr::unix(&path).unwrap();
+    listener.bind(&addr).unwrap();
+    listener.listen(1).unwrap();
+
+    // Fill the accept queue without accepting, as a hung server's backlog fills up.
+    let mut held = Vec::new();
+    loop {
+        let client =
+            socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None).unwrap();
+        client.set_nonblocking(true).unwrap();
+        match client.connect(&addr) {
+            Ok(()) => held.push(client),
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(err) => panic!("unexpected connect error while filling backlog: {err}"),
+        }
+        assert!(held.len() < 1024, "backlog never filled");
+    }
+
+    assert_eq!(socket::probe(&path).await.unwrap(), Probe::Answers);
+    let error = socket::ask(&path, &Request::ExpireAll {})
+        .await
+        .unwrap_err();
+    assert_eq!(error.exit_code(), ExitCode::Unreachable, "{error}");
+    drop(held);
+    drop(listener);
+}
