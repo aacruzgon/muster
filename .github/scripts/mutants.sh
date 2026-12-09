@@ -17,10 +17,11 @@ out_root="$RUNNER_TEMP/mutants"
 report="$RUNNER_TEMP/mutants-report.md"
 rm -rf "$out_root"
 mkdir -p "$out_root"
-# Its own target directory, deleted with the job's temporary folder: mutated builds of the
-# workspace's crates never land in the runner's kept target directory, at the cost of a cold
-# build of the crate's dependencies for each baseline.
-export CARGO_TARGET_DIR="$RUNNER_TEMP/mutants-target"
+# The build folder target-dir.sh picked, on the PC's runners. Mutated crates are built from
+# cargo-mutants' copy of the tree, at another path, so cargo gives them other names than CI's
+# builds of the same crates and never mixes the two (neither crate has a binary, so no executable
+# a CI test runs is replaced). Elsewhere, a folder of the job's own.
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$RUNNER_TEMP/mutants-target}"
 
 failed=0
 {

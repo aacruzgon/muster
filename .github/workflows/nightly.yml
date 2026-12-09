@@ -85,6 +85,8 @@ jobs:
           persist-credentials: false
       - name: Install the pinned toolchain
         run: rustup toolchain install
+      - name: Pick the build folder for this toolchain and Cargo.lock
+        run: .github/scripts/target-dir.sh
       # The newest release whose tag is v4.<minor>.<patch>, neither a draft nor a prerelease. The
       # checksum is the one the release publishes: GitHub's SHA-256 digest of the asset, the same
       # source as ci.yml's pin. A release without a digest fails the job rather than run unchecked.
@@ -189,6 +191,11 @@ jobs:
           persist-credentials: false
       - name: Install the pinned toolchain
         run: rustup toolchain install
+      # As in ci.yml (deploy/ci-runner/README.md, "Build folders"). The mutated crates are built
+      # from cargo-mutants' copy of the tree, at another path, so cargo keeps them apart from
+      # CI's builds of the same crates; the dependencies are reused from week to week.
+      - name: Pick the build folder for this toolchain and Cargo.lock
+        run: .github/scripts/target-dir.sh
       # As in ci.yml: the store's tests that need a server get the testkit's throwaway SurrealDB.
       - name: Install SurrealDB
         env:
