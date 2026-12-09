@@ -1947,6 +1947,17 @@ pub(crate) mod tests {
             self.0.run(stmt).await
         }
 
+        /// Explains the statement with its original parameter bindings.
+        pub(crate) async fn explain(&self, mut stmt: Stmt) -> String {
+            stmt.sql = Cow::Owned(format!("EXPLAIN {}", stmt.sql));
+            self.run(stmt)
+                .await
+                .unwrap()
+                .take::<Option<String>>(0)
+                .unwrap()
+                .unwrap()
+        }
+
         /// Any query text, schema statements included, for a test's setup and controls: sent
         /// outside a transaction as it is, and every statement's result checked.
         pub(crate) async fn run_text(

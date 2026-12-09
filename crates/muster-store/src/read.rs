@@ -41,6 +41,10 @@ use crate::{
     TaskSnapshot,
 };
 
+#[cfg(test)]
+#[path = "status_index_tests.rs"]
+mod status_index_tests;
+
 const ID: Param = Param::new("id");
 const IDS: Param = Param::new("ids");
 const PROJECT: Param = Param::new("project");
