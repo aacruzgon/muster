@@ -210,6 +210,9 @@ impl Settings {
             path: path.to_owned(),
             source,
         })?;
+        if file.machine.as_str() == "musterd" {
+            return Err(ConfigError::ReservedMachine);
+        }
         let server = file.server.parse().map_err(|source| ConfigError::Server {
             value: file.server,
             source,
@@ -365,6 +368,9 @@ impl MachineToken {
 /// Why the settings can't be used.
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
+    /// `musterd` names server-generated events and may never identify a client.
+    #[error("machine name musterd is reserved for the server")]
+    ReservedMachine,
     /// Neither `XDG_CONFIG_HOME` nor `HOME` names a directory.
     #[error("no config directory: HOME and XDG_CONFIG_HOME are unset or relative")]
     NoConfigDir,
@@ -728,6 +734,19 @@ mod tests {
         }
 
         const CONFIG: &str = "server = \"http://acruzdebian:7070\"\nmachine = \"mac\"\n";
+
+        #[test]
+        fn the_reserved_server_machine_is_bad_input_before_reading_a_token() {
+            let text = CONFIG.replace("machine = \"mac\"", "machine = \"musterd\"");
+            let (_tmp, env) = setup(&text, None);
+            let error = Settings::load(&env).unwrap_err();
+            assert!(matches!(error, ConfigError::ReservedMachine), "{error}");
+            assert_eq!(error.exit_code(), ExitCode::BadInput);
+            assert_eq!(
+                error.to_string(),
+                "machine name musterd is reserved for the server"
+            );
+        }
 
         #[test]
         fn the_file_names_the_server_the_machine_and_the_default_token() {
