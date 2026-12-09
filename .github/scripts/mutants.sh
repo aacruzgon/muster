@@ -35,12 +35,27 @@ count_lines() { if [[ -f "$1" ]]; then grep -c . "$1" || true; else echo 0; fi; 
 run_crate() {
   local crate="$1" shards="$2" minutes="$3"
   local shard=$(( week % shards )) dir="$out_root/$crate" status=0 started elapsed
+  local -a cargo_args=(--cargo-arg=--locked)
+  if [[ "$crate" == "muster-store" ]]; then
+    # The concurrency suite includes a fixed 60-second race. Skip building and running that
+    # target for every mutant. Discover the other integration targets so new tests are included.
+    local test_targets target
+    test_targets="$(cargo metadata --locked --no-deps --format-version=1 | jq -r '
+      .packages[] | select(.name == "muster-store") | .targets[]
+      | select(.kind == ["test"] and .name != "concurrency") | .name')"
+    cargo_args+=(--cargo-arg=--lib)
+    while IFS= read -r target; do
+      if [[ -n "$target" ]]; then
+        cargo_args+=("--cargo-arg=--test=$target")
+      fi
+    done <<< "$test_targets"
+  fi
   started="$(date +%s)"
   echo "::group::cargo mutants --package $crate --shard $shard/$shards (cap $minutes min)"
   # SIGINT is how cargo-mutants is interrupted: it stops the current mutant and keeps the
   # outcomes it has written so far.
   timeout --signal=INT --kill-after=5m "${minutes}m" \
-    cargo mutants --package "$crate" --all-features --cargo-arg=--locked \
+    cargo mutants --package "$crate" --all-features "${cargo_args[@]}" \
       --shard "$shard/$shards" --sharding round-robin --jobs 1 \
       --timeout-multiplier 2 --build-timeout-multiplier 3 \
       --output "$dir" || status=$?
