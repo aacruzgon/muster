@@ -18,8 +18,7 @@
 # the check passes again. A failure here never blocks a merge: the orchestrator reads the open
 # issues before merging (docs/development/pull-requests.md, "Nightly and weekly results").
 #
-# Downloads and the release lookup retry for about 30 seconds, as ci.yml's do: the PC's network
-# link drops for a few seconds now and then (deploy/ci-runner/README.md, "DNS").
+# Network steps retry through the PC's short DNS outages (deploy/ci-runner/README.md, "DNS").
 name: Nightly
 
 on:
@@ -80,7 +79,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install the pinned toolchain
-        run: rustup toolchain install
+        run: .github/scripts/retry-network.sh rustup toolchain install
       - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
           tool: cargo-deny@0.22.0
@@ -107,7 +106,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install the pinned toolchain
-        run: rustup toolchain install
+        run: .github/scripts/retry-network.sh rustup toolchain install
       - name: Pick the build folder for this toolchain and Cargo.lock
         run: .github/scripts/target-dir.sh
       # The newest release whose tag is v4.<minor>.<patch>, neither a draft nor a prerelease. The
@@ -217,7 +216,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install the pinned toolchain
-        run: rustup toolchain install
+        run: .github/scripts/retry-network.sh rustup toolchain install
       # As in ci.yml (deploy/ci-runner/README.md, "Build folders"). The mutated crates are built
       # from cargo-mutants' copy of the tree, at another path, so cargo keeps them apart from
       # CI's builds of the same crates; the dependencies are reused from week to week.

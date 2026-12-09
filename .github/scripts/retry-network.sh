@@ -1,15 +1,23 @@
 #!/usr/bin/env bash
 # Retry transient network failures through the runners' short DNS outages.
-# --connect-only is for writes that could be duplicated after a lost response.
+# --connect-only is for gh writes that could be duplicated after a lost response.
 set -euo pipefail
 
-connect_errors="could(n't| not) resolve (host|proxy)|temporary failure in name resolution|dial tcp[^:]*: (lookup |.*: (connect: (connection refused|connection timed out|network is unreachable|no route to host)|i/o timeout))"
-transfer_errors="failed to connect to |could(n't| not) connect to server|connection reset by peer|operation timed out|timeout was reached|unexpected EOF|early EOF|empty reply from server|HTTP (502|503|504)|returned error: (502|503|504)"
-permanent_errors="authentication failed|could not read (username|password)|permission denied|repository not found|couldn't find remote ref|not our ref|(HTTP |returned error: |got |status code: )(401|403|404)([^0-9]|$)"
+connect_errors="could(n't| not) resolve (host|proxy)|temporary failure in name resolution"
+gh_dial='^(Get|Post|Patch|Put|Delete) "https?://[^"]+": (proxyconnect tcp: )?dial tcp'
+gh_dial_errors="$gh_dial: lookup
+$gh_dial( .*)?: (connect: (connection refused|connection timed out|network is unreachable|no route to host)|i/o timeout)"
+transfer_errors="failed to connect to |could(n't| not) connect to server|connection reset by peer
+operation timed out|timeout was reached|timeout exceeded
+unexpected EOF|early EOF|: EOF$|empty reply from server
+(HTTP |returned error: |got |status code: )(502|503|504)([^0-9]|$)"
+permanent_errors="authentication failed|could not read (username|password)|permission denied
+repository not found|couldn't find remote ref|not our ref
+(HTTP |returned error: |got |status code: )(401|403|404)([^0-9]|$)"
 
-retry_errors="$connect_errors|$transfer_errors"
+retry_errors="$connect_errors"$'\n'"$gh_dial_errors"$'\n'"$transfer_errors"
 if [[ "${1:-}" == --connect-only ]]; then
-  retry_errors="$connect_errors"
+  retry_errors="$gh_dial_errors"
   shift
 fi
 (( $# > 0 )) || { echo "usage: retry-network.sh [--connect-only] COMMAND [ARGS...]" >&2; exit 2; }

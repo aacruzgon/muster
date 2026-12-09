@@ -16,22 +16,24 @@ action="$1" title="$2" body="$3"
 case "$action" in open | comment | close) ;; *) usage ;; esac
 [[ -f "$body" ]] || { echo "report-issue: $body is not a file" >&2; exit 2; }
 repo="${GITHUB_REPOSITORY:?GITHUB_REPOSITORY is not set}"
+retry="$(dirname "${BASH_SOURCE[0]}")/retry-network.sh"
 
 # The search narrows by words; the exact title decides. The oldest match wins if there are two.
-number="$(TITLE="$title" gh issue list --repo "$repo" --state open --limit 100 \
+number="$(TITLE="$title" "$retry" gh issue list --repo "$repo" --state open --limit 100 \
   --search "in:title $title" --json number,title \
   --jq '[.[] | select(.title == env.TITLE) | .number] | sort | first // empty')"
 
 if [[ -n "$number" ]]; then
-  gh issue comment "$number" --repo "$repo" --body-file "$body"
+  # Only retry a write if the connection failed before the request could be sent.
+  "$retry" --connect-only gh issue comment "$number" --repo "$repo" --body-file "$body"
   if [[ "$action" == close ]]; then
-    gh issue close "$number" --repo "$repo"
+    "$retry" --connect-only gh issue close "$number" --repo "$repo"
     echo "closed #$number: $title"
   else
     echo "commented on #$number: $title"
   fi
 elif [[ "$action" != close ]]; then
-  gh issue create --repo "$repo" --title "$title" --body-file "$body"
+  "$retry" --connect-only gh issue create --repo "$repo" --title "$title" --body-file "$body"
 else
   echo "no open issue to close: $title"
 fi
