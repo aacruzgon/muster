@@ -625,7 +625,7 @@ async fn exchange(
 mod tests {
     use std::fs::{File, TryLockError};
 
-    use super::{claim, socket_path};
+    use super::{bind, claim, socket_path};
 
     #[tokio::test]
     async fn dropping_the_guard_unlocks_even_with_a_duplicate_descriptor() {
@@ -643,5 +643,34 @@ mod tests {
         drop(lock);
         independent.try_lock_shared().unwrap();
         drop(inherited);
+    }
+
+    /// A server waiting for the lock must never get it while the old socket file is still
+    /// there: it would then replace that file, and the old server's cleanup could unlink
+    /// the new server's socket. A blocked waiter looks the moment it gets the lock.
+    #[tokio::test]
+    async fn the_lock_is_released_only_after_the_socket_file_is_gone() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = socket_path(directory.path());
+        for _ in 0..200 {
+            let bound = bind(&path).await.unwrap();
+            assert!(path.exists());
+            let waiter = File::open(path.with_added_extension("lock")).unwrap();
+            // The waiter is shut out until the server lets go.
+            assert!(matches!(waiter.try_lock(), Err(TryLockError::WouldBlock)));
+            let (started, start) = std::sync::mpsc::channel();
+            let socket = path.clone();
+            let observer = std::thread::spawn(move || {
+                started.send(()).unwrap();
+                waiter.lock().unwrap();
+                std::fs::symlink_metadata(&socket).is_ok()
+            });
+            start.recv().unwrap();
+            drop(bound);
+            assert!(
+                !observer.join().unwrap(),
+                "the lock was free while the socket file remained"
+            );
+        }
     }
 }
