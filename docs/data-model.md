@@ -195,7 +195,7 @@ DEFINE INDEX IF NOT EXISTS note_text  ON note FIELDS body  FULLTEXT ANALYZER wor
 
 ## The task status index
 
-Migration `0002_task_status_first.surql` adds `task_status_first` on `(status, project, priority)`. SurrealDB 4.0.1 reads the `open` and `in_progress` index prefixes for `ready` and `claim --next`. With a project filter it intersects those keys with the project's keys from `task_status`. The reaper and `expire-all` read the `in_progress` prefix and apply the lease condition where needed.
+Migration `0002_task_status_first.surql` adds `task_status_first` on `(status, project, priority)`. SurrealDB 4.0.1 reads the `open` and `in_progress` index prefixes for `ready` and `claim --next`. With a project filter it intersects those keys with the project's keys from `task_status`, every status included, so the project-scoped queries still read one index key for every task the project ever had, though no longer the records. On a 50,000-task project, mostly closed, `READY_IN_PROJECT` took 21 ms and `READY_EVERYWHERE` 11 ms. An equality on both columns, `project = $project AND status = 'open'`, seeks `task_status` at `[project, 'open']` and reads only that status's keys. The reaper and `expire-all` read the `in_progress` prefix and apply the lease condition where needed.
 
 `task_status` on `(project, status, priority)` also scopes full-text hits and `tasks` to one project. The optional status predicate in `tasks` is `array::len($statuses) = 0 OR status IN $statuses`. In 4.0.1 it still scans the project when scoped and the task table when unscoped, including when a nonempty status list is supplied.
 
