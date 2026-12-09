@@ -2,6 +2,8 @@
 
 Every agent reaches one `musterd`, on one server host, Linux or macOS, and only `musterd` reaches SurrealDB, on that host's loopback. There is no copy of the data anywhere else, so there is nothing to sync or reconcile. How `musterd` decides who may connect, and so what it may bind, is its peer-check mode ([below](#peer-check-modes), [ADR 0007](decisions/0007-muster-outside-this-setup.md)). **This deployment** runs the server on the Debian PC in `tailscale` mode, and both machines reach it over Tailscale: the addresses below are its own.
 
+**Rex in this deployment** (as of 2026-12-08): the Mac runs Rex's stable release, `1.0.1`, and the PC's Rex deliberately stays on the `snapshot` channel (the user's decision). An account's server on the PC keeps the version it started with until its sessions end ([Upgrading](https://www.superlogical.com/rex/docs/linux/upgrading#what-restarts)). `musterd` needs neither; only `rex-agent`, and so the `rex` push adapter, uses Rex.
+
 ## Peer-check modes
 
 `peer_check` in `musterd.toml` ([Operations](operations.md#configuration)) sets how `musterd` checks a connecting peer, and with it what it may listen on; what each mode protects is in [Security](security.md#peer-check-modes). `musterd` checks the listeners against its mode at startup and refuses to start on any it doesn't allow, as for any invalid configuration. Only IPv4 is bound, and no mode binds `0.0.0.0`.

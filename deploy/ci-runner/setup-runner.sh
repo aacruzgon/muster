@@ -37,12 +37,13 @@
 #     addresses, the home network, the tailnet (so not musterd on 7070) and all
 #     IPv6; the namespace's traffic leaves as that user, so the rule covers jobs
 #   - systemd sandboxing: /home shows only the CI user's own home, Muster's
-#     state and configuration (/var/lib/muster, /etc/muster) are inaccessible,
-#     no privilege gain, a private /tmp, read-only system folders, other users'
-#     processes hidden, and memory caps and CPU and I/O weights, for each
-#     runner and for all three together, so that the user's own work comes
-#     first (for the disk it doesn't: the I/O weights have no effect on this
-#     PC's NVMe today, HOST-CI-BUDGET.md "Disk priority")
+#     state and configuration (/var/lib/muster, /etc/muster) and the host's
+#     tailscaled socket (/run/tailscale) are inaccessible, no privilege gain,
+#     a private /tmp, read-only system folders, other users' processes hidden,
+#     and memory caps and CPU and I/O weights, for each runner and for all
+#     three together, so that the user's own work comes first (for the disk it
+#     doesn't: the I/O weights have no effect on this PC's NVMe today,
+#     HOST-CI-BUDGET.md "Disk priority")
 #   - a pre-job hook (job-started.sh) that logs every job and refuses other
 #     workflows and events; it is a tripwire, not the boundary
 #
@@ -53,10 +54,10 @@
 # can write there. Root writes the systemd unit itself.
 #
 # The script can be run again: finished steps are skipped, and the hook, the
-# wrapper and the systemd settings are reinstalled. The runner is restarted
-# only when its unit or the wrapper changed, and then only once its current
-# job has finished. ci.slice is the exception: it is installed only if it is
-# missing, and never rewritten.
+# wrapper and the systemd settings are reinstalled. A running runner is
+# restarted when its unit or wrapper changed or its sandbox no longer hides
+# the tailscaled socket, once its current job has finished. ci.slice is
+# installed only if it is missing, and never rewritten.
 set -euo pipefail
 
 usage() { echo "usage: sudo bash setup-runner.sh [--instance 1|2|3] [TOKEN_FILE]" >&2; exit 2; }
@@ -101,6 +102,9 @@ NETNS_PATH="$LIBEXEC_DIR/ci-netns.sh"
 EGRESS_RULES="/etc/muster-ci/egress.nft"
 EGRESS_UNIT="muster-ci-egress.service"
 NFT_TABLE="muster_ci"
+# The host's own Tailscale daemon (InaccessiblePaths= in step 8 hides it).
+TAILSCALED_DIR="/run/tailscale"
+TAILSCALED_SOCKET="$TAILSCALED_DIR/tailscaled.sock"
 # This server's own addresses in the personal tailnet (not the team tailnet).
 HOST_TAILNET_IP="100.99.23.103"
 HOST_TAILNET_IP6="fd7a:115c:a1e0::6439:1768"
@@ -157,7 +161,7 @@ die() { printf 'Error: %s\n' "$*" >&2; exit 1; }
 for file in job-started.sh ci-netns.sh; do
   [[ -f "$SCRIPT_DIR/$file" ]] || die "$file not found next to this script"
 done
-for program in slirp4netns unshare nft curl git gcc python3 jq systemd-run ss ps; do
+for program in slirp4netns unshare nsenter nft curl git gcc python3 jq systemd-run ss ps; do
   command -v "$program" >/dev/null || die "$program is not installed"
 done
 [[ -c /dev/net/tun ]] || die "/dev/net/tun is missing (needed by slirp4netns)"
@@ -503,7 +507,16 @@ SANDBOX=(
   # system paths (MUSTER_PATHS below): SurrealDB's data and the database's root
   # password. musterd's own state, configuration and admin socket are in the
   # user's home and /run/user, which ProtectHome= already hides.
-  "InaccessiblePaths=-/srv -/run/docker.sock -/run/rex -/var/lib/docker -/var/lib/muster -/etc/muster"
+  # /run/tailscale holds the host's tailscaled socket, which is
+  # world-writable. tailscaled makes connections as root for any caller of its
+  # LocalAPI: since 1.100 to the addresses it routes (the tailnet, and a
+  # subnet route's or an exit node's if this server uses one), before that to
+  # any address. So a job that reaches the socket gets past the egress rule to
+  # the tailnet, as this server. The network namespace doesn't keep it out: it
+  # is a socket in the filesystem. The PC
+  # also closes the folder to other users, outside this script (README.md,
+  # "What a job can't reach").
+  "InaccessiblePaths=-/srv -/run/docker.sock -/run/rex -/var/lib/docker -/var/lib/muster -/etc/muster -/run/tailscale"
   # A memory spike fails the job instead of pushing the user's work into swap.
   # The slice caps all runners together; this caps each one.
   "Slice=$SLICE"
@@ -604,6 +617,18 @@ for path in "${MUSTER_PATHS[@]}"; do
     echo "not created yet: $path; run this script again once it exists"
   fi
 done
+# tailscaled's socket (InaccessiblePaths= above). The folder's mode shows that
+# the setting holds, as for Muster's paths: on the PC the folder's own
+# permissions keep the CI user out as well, so the socket test alone would
+# pass without it.
+if [[ -e "$TAILSCALED_DIR" ]]; then
+  [[ "$(in_sandbox stat -c %a "$TAILSCALED_DIR")" == 0 ]] \
+    || die "$TAILSCALED_DIR is not hidden from a job"
+  echo "unreadable for a job: $TAILSCALED_DIR"
+fi
+in_sandbox test ! -e "$TAILSCALED_SOCKET" \
+  || die "a job can see $TAILSCALED_SOCKET, which gets it past the egress rule"
+echo "not there for a job: $TAILSCALED_SOCKET"
 docker_sockets=(/var/run/docker.sock)
 for user in dynamism-runner dynamism-ci dynamism-images gh-runner; do
   if id "$user" &>/dev/null; then docker_sockets+=("/run/user/$(id -u "$user")/docker.sock"); fi
@@ -637,7 +662,9 @@ fi
 # The unit names the wrapper's checksum, so that a new ci-netns.sh changes the
 # unit and the runner is restarted onto it below. ci-netns.sh is read only
 # when the runner starts. It names Muster's paths that exist for the same
-# reason: InaccessiblePaths= applies only to paths there at the start.
+# reason: InaccessiblePaths= applies only to paths there at the start. That is
+# also why the runner starts after tailscaled, which creates /run/tailscale as
+# it starts (ordering only: the unit doesn't require tailscaled).
 unit_file="/etc/systemd/system/$UNIT"
 new_unit="$(mktemp --tmpdir muster-ci-unit.XXXXXX)"
 {
@@ -648,7 +675,7 @@ new_unit="$(mktemp --tmpdir muster-ci-unit.XXXXXX)"
 [Unit]
 Description=GitHub Actions CI runner for $REPO ($RUNNER_NAME)
 Wants=network-online.target
-After=network-online.target $EGRESS_UNIT
+After=network-online.target tailscaled.service $EGRESS_UNIT
 Requires=$EGRESS_UNIT
 
 [Service]
@@ -682,11 +709,8 @@ job_running() {
   return 1
 }
 
-if systemctl is-active --quiet "$UNIT" && cmp -s "$new_unit" "$unit_file"; then
-  rm -f "$new_unit"
-  systemctl enable "$UNIT" >/dev/null
-  echo "unchanged and running: left alone"
-else
+restart_runner() {
+  local replacement_unit="${1:-}" waited
   # Stopping the runner cancels its job, so wait for the job to finish. The
   # runner can still take a queued job in the seconds before the restart;
   # that job is cancelled and has to be run again.
@@ -697,16 +721,28 @@ else
       sleep 5
     done
     if job_running; then
-      rm -f "$new_unit"
-      die "$RUNNER_NAME is still running a job; its unit was not updated, run this script again later"
+      if [[ -n "$replacement_unit" ]]; then rm -f "$replacement_unit"; fi
+      die "$RUNNER_NAME is still running a job; run this script again later"
     fi
   fi
-  install -o root -g root -m 0644 "$new_unit" "$unit_file"
-  rm -f "$new_unit"
-  systemctl daemon-reload
-  systemctl enable "$UNIT" >/dev/null
+  if [[ -n "$replacement_unit" ]]; then
+    install -o root -g root -m 0644 "$replacement_unit" "$unit_file"
+    rm -f "$replacement_unit"
+    systemctl daemon-reload
+    systemctl enable "$UNIT" >/dev/null
+  fi
   systemctl restart "$UNIT"
   sleep 5
+}
+
+restarted=false
+if systemctl is-active --quiet "$UNIT" && cmp -s "$new_unit" "$unit_file"; then
+  rm -f "$new_unit"
+  systemctl enable "$UNIT" >/dev/null
+  echo "unchanged and running"
+else
+  restart_runner "$new_unit"
+  restarted=true
 fi
 systemctl --no-pager --lines=5 status "$UNIT" || true
 systemctl is-active --quiet "$UNIT" \
@@ -714,6 +750,32 @@ systemctl is-active --quiet "$UNIT" \
 [[ "$(systemctl show -p Slice --value "$UNIT")" == "$SLICE" ]] || die "$UNIT is not in $SLICE"
 slice_capped || die "$SLICE is not capped at $SLICE_MEMORY_MAX"
 echo "in $SLICE (all runners: $SLICE_MEMORY_MAX), this runner capped at $RUNNER_MEMORY_MAX"
+# The running unit's own mount namespace, which its jobs share. The check in
+# step 8 can't speak for it: a unit that was left alone may have started
+# without /run/tailscale there to hide, or tailscaled may have restarted since
+# and made a new folder, which the runner then sees. nsenter failing counts as
+# the socket being visible. Read MainPID again after a restart.
+tailscaled_socket_hidden() {
+  local main_pid
+  if ! main_pid="$(systemctl show -p MainPID --value "$UNIT")" || [[ ! "$main_pid" =~ ^[1-9][0-9]*$ ]]; then
+    die "$UNIT has no main process to check"
+  fi
+  nsenter --target "$main_pid" --mount -- test ! -e "$TAILSCALED_SOCKET"
+}
+if [[ -e "$TAILSCALED_SOCKET" ]]; then
+  if ! tailscaled_socket_hidden; then
+    socket_error="could not confirm that $TAILSCALED_SOCKET is hidden inside $UNIT after this script already restarted it."
+    socket_error+=" tailscaled may have restarted again, or the unit's InaccessiblePaths= setting may not be in effect."
+    socket_error+=" Run 'systemctl show -p InaccessiblePaths $UNIT' and inspect the unit's drop-ins."
+    if "$restarted"; then die "$socket_error"; fi
+    echo "could not confirm that $TAILSCALED_SOCKET is hidden; restarting $UNIT"
+    restart_runner
+    tailscaled_socket_hidden || die "$socket_error"
+  fi
+  echo "hidden inside the running unit: $TAILSCALED_SOCKET"
+else
+  echo "not there now: $TAILSCALED_SOCKET; run this script again once tailscaled runs"
+fi
 
 # 10. The slice before ci.slice ----------------------------------------------
 # An install from before ci.slice ran the runners in $OLD_SLICE. Each runner

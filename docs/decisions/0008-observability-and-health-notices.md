@@ -48,3 +48,7 @@ Where the user left a detail open, these were chosen, as the simplest consistent
 - **Fail only.** Most quiet failures are warns (latency, lag, deadline hits, unread inboxes), so they would stay quiet.
 - **A notice on every pass while a check isn't `ok`.** Sixty notices an hour for one slow disk; a change of level says the same once.
 - **A Prometheus server and Grafana beside Muster.** See above: the PC's memory is committed, and the text format lets them run anywhere else.
+
+## Updates
+
+- **2026-12-08** The user added p99 doctor checks for request latency and notifier lag. The notifier lag's p99 needs at least 100 notices in the hour; its p95 keeps the 20 above. [Operations](../operations.md#health-and-observability)

@@ -78,13 +78,7 @@ This deployment's units. Another host keeps their substance (the pinned SurrealD
   - `token_path`, optional: the machine-token file, `token` beside `config.toml` when absent. A leading `~/` is your home directory, and any other relative path starts in the config directory.
 
   A missing or invalid `config.toml` is bad input (exit 1). A token file that is missing or empty, or that anyone but you can use (any group or other permission bit), makes `muster` refuse to run as not authorized (exit 8).
-- Server: `~/.config/muster/musterd.toml`, holding the peer-check mode and its listeners (below), the Tailscale nodes allowed to connect (in `tailscale` mode), the machine-token hash file, the database URL and user, the `[leases]` table (default lease 15 minutes, renewal every 5, reaper every 30 seconds, and `warn_before`, how much lease is left when the holder gets a `lease_expiring` notice, by default one renewal interval, 5 minutes; each field defaults on its own, the renewal interval must be shorter than the lease, and `warn_before` must be longer than zero and shorter than the lease less one renewal interval, so a lease renewed on time never warns, and at least four reaper intervals, so the reaper's check warns before it fails ([below](#health-and-observability))), the notifier batch window (5 seconds), `[health] surreal_cgroup`, where SurrealDB's memory is read on Linux (by default `/sys/fs/cgroup/system.slice/muster-surreal.service`, [Memory](#memory)), and the push webhooks, one `[push.webhook.<name>]` table each, with its `url` (`http://` or `https://`) and its `secret`, the HMAC-SHA256 key that signs each push ([Notices](notices.md#push-adapters)):
-
-  ```toml
-  [push.webhook.phone]
-  url = "https://hooks.example.net/muster"
-  secret = "…"   # a long random string, such as 64 hexadecimal digits; its UTF-8 bytes are the HMAC key
-  ```
+- Server: `~/.config/muster/musterd.toml`, holding the peer-check mode and its listeners (below), the Tailscale nodes allowed to connect (in `tailscale` mode), the machine-token hash file, the database URL and user, the `[leases]` table (default lease 15 minutes, renewal every 5, reaper every 30 seconds, and `warn_before`, how much lease is left when the holder gets a `lease_expiring` notice, by default one renewal interval, 5 minutes; each field defaults on its own, the renewal interval must be shorter than the lease, and `warn_before` must be longer than zero and shorter than the lease less one renewal interval, so a lease renewed on time never warns, and at least four reaper intervals, so the reaper's check warns before it fails ([below](#health-and-observability))), the notifier batch window (5 seconds), `[health] surreal_cgroup`, where SurrealDB's memory is read on Linux (by default `/sys/fs/cgroup/system.slice/muster-surreal.service`, [Memory](#memory)), and the push webhooks.
 
   The peer check ([Security](security.md#peer-check-modes)) is `peer_check`, one of `tailscale` (the default, and this deployment's: exactly today's check), `local` or `token`. Each mode takes its own keys and refuses the others', so a key that would be ignored is an error ([Topology](topology.md#peer-check-modes) has the bind rules):
 
@@ -106,7 +100,27 @@ This deployment's units. Another host keeps their substance (the pinned SurrealD
 
   Today's `musterd.toml` has no `peer_check`, `socket` or `allow_plain_http`, and requires `allowed_peers`; D6 adds them ([Roadmap](roadmap.md#phase-3-rex-agent-integration)).
 
-  Webhooks are defined only here, never through the API, so an agent can choose one by name (`muster push webhook:phone`) but can't add one. Since the file holds the webhooks' secrets, it is mode 600. `musterd` reads it at start, so a new webhook, or a secret rotated after a leak, takes a restart (`systemctl --user restart musterd`), and the receiver must take the new secret at the same time.
+  Each webhook has one `[push.webhook.<name>]` table. `url` is required and accepts an absolute `http://` or `https://` URL. Use HTTPS when the request leaves the host or a trusted encrypted network. `format` is `muster`, `slack`, `discord` or `ntfy`. It defaults to `muster`, which requires a nonempty `secret`, the HMAC-SHA256 key. The three provider formats refuse `secret`. Use the incoming webhook URL from Slack or Discord, or the ntfy topic URL. For a protected ntfy topic, set ntfy's `auth` query parameter to the authorization header value encoded as URL-safe base64 without padding. [Webhook formats](notices.md#webhook-formats), [ntfy URL authentication](https://docs.ntfy.sh/publish/#query-param).
+
+  ```toml
+  [push.webhook.receiver]
+  url = "https://hooks.example.net/muster"
+  secret = "replace-with-a-long-random-string"
+
+  [push.webhook.phone]
+  format = "ntfy"
+  url = "https://ntfy.example.net/replace-with-your-topic"
+  kinds = ["health", "blocked"]
+  min_urgency = "urgent"
+  quiet = "23:00-08:00"
+  quiet_timezone = "America/Toronto"
+  quiet_allow_health_fail = true
+  click = "https://tasks.example.net/inbox"
+  ```
+
+  Omit `kinds` for all kinds and `min_urgency` for both urgency levels. Omit `quiet` for continuous delivery. `quiet` takes 24-hour times from `00:00` through `23:59` with distinct start and end times and requires `quiet_timezone`, an IANA name such as `America/Toronto`. Without it, `musterd` refuses to start with a message such as `webhook:phone requires quiet_timezone when quiet is set`. `quiet_allow_health_fail` defaults to `false`. Both quiet-hours options require `quiet` when explicitly set. `click` is an absolute HTTP(S) URL and is accepted only with `ntfy`. Unknown keys, formats, notice kinds, urgency values, time zones and malformed values fail configuration at startup. [Webhook filters and quiet hours](notices.md#webhook-filters-and-quiet-hours).
+
+  Only the server operator defines webhooks. An agent selects one by name (`muster push webhook:phone`). Keep `musterd.toml` at mode 600. `musterd` reads it at startup, so changes and credential rotations take a restart (`systemctl --user restart musterd`). When rotating a `muster` signing key, coordinate the change with the receiver. [Webhook destinations](security.md#webhook-destinations).
 - **`musterd`'s database password outside systemd.** `musterd` reads it from `$CREDENTIALS_DIRECTORY/musterd.pass`, which systemd's `LoadCredential=` provides. Under another service manager, or started by hand, set `CREDENTIALS_DIRECTORY` to a directory only you can enter (mode 700) holding `musterd.pass` (mode 600): the launchd fallback does this, and so does the single-machine quick start ([Muster without Rex](without-rex.md#a-quick-start-on-one-machine)). The admin socket is mode `0600` in `$XDG_RUNTIME_DIR/musterd`, mode `0700`. systemd makes the directory with `RuntimeDirectory=`; otherwise `musterd` creates it under the configured runtime directory. For now `XDG_RUNTIME_DIR` must be set to an absolute path for the server and admin commands that use or probe its socket. macOS and launchd do not set it: O1's Mac plist must supply it in `EnvironmentVariables`, using a runtime directory private to the user, and those admin invocations must use the same value. Automatic directory selection belongs to D6 ([Roadmap](roadmap.md#phase-3-rex-agent-integration)).
 - Backups: `~/.config/muster/backup.env`, read by `muster-backup.service` (`EnvironmentFile=`): the export directory, the age recipient and the retention counts.
 
@@ -137,16 +151,19 @@ This deployment's units. Another host keeps their substance (the pinned SurrealD
 | Tailscale node keys | server: the LocalAPI's status, `KeyExpiry` of `acruzdebian` and `alans-macbook-pro` | a node's key has an expiry | — |
 | Conflict rate | server: the metrics' [hour window](#the-hour-window) | over 5% of writes | — |
 | Secret scan | server: text written since the last scan | a token-shaped string | — |
-| Read latency (N2) | server: `muster_request_duration_seconds` for `ready` and for `show`, over the [hour window](#the-hour-window) | either's p95 is over 50 ms: fewer than 95% of its requests finished within the 50 ms bucket ([below](#latency-against-n2-and-n3)) | — |
-| Write latency (N3) | server: the same, for `claim` (with an id and without) and for `close` | either's p95 is over 100 ms | — |
-| Notifier lag | server: `muster_notifier_lag_seconds`, over the hour window; with fewer than 20 notices in it, `ok` with "too few notices to judge" | p95 over 15 s | p95 over 60 s |
+| Read latency p95 (N2) | server: `muster_request_duration_seconds` for `ready` and `show`, over the [hour window](#the-hour-window) | either command's p95 is over 50 ms ([below](#latency-against-n2-and-n3)) | — |
+| Read latency p99 | server: the same hourly counts for `ready` and `show` | either command's p99 is over 100 ms | — |
+| Write latency p95 (N3) | server: the same hourly counts for `claim` (with an id and without) and `close` | either command's p95 is over 100 ms | — |
+| Write latency p99 | server: the same hourly counts for `claim` and `close` | either command's p99 is over 200 ms | — |
+| Notifier lag p95 | server: `muster_notifier_lag_seconds` over the hour window, with at least 20 notices ([below](#quiet-failures)) | p95 over 15 s | p95 over 60 s |
+| Notifier lag p99 | server: the same hourly counts, with at least 100 notices | p99 over 60 s | — |
 | Notifier cursor | server: `muster_notifier_cursor_behind_seconds` | a commit has waited over 30 s for the saved cursor to pass it | over 5 min |
 | Unread inboxes | server: `muster_inbox_unread` and each agent's push target and last request | an agent with no push target, seen in the last hour, has over 100 unread notices (more than one `muster inbox` answer holds) | — |
 | Reaper | server: `muster_reaper_last_success_timestamp_seconds` | its last successful pass is older than four reaper intervals (2 min by default) | older than `[leases] warn_before` (5 min by default), so `lease_expiring` notices are going unsent |
 | Store deadline | server: `muster_store_deadline_exceeded_total`, over the hour window | any store call hit the 2-second deadline | 10 or more did |
 | Memory against N9 | server: `muster_memory_working_set_bytes` against `muster_memory_limit_bytes`, for `musterd` and for SurrealDB, where each has a limit ([below](#memory)) | a process over 80% of its share | over 95% of it |
 | Restarts | server, under systemd: `NRestarts` and `ExecMainStartTimestamp` of `musterd` (`systemctl --user show`) and of `muster-surreal` (`systemctl show`), and the journal's `UNIT_RESULT` for the run that ended ([below](#restarts)) | a unit restarted itself within the hour; the detail names an out-of-memory kill (`oom-kill`) where the journal says so | — |
-| Push failures | server: `muster_pushes_total` for each `webhook:<name>` target, over the hour window | over 10% of a webhook's pushes failed or timed out, with at least 10 pushes to it in the hour; `rex` targets aren't checked, since a push to a sleeping Mac fails by design ([Notices](notices.md#push-adapters)) | — |
+| Push failures (`push_failures`) | server: `muster_pushes_total` for each `webhook:<name>` target, over the hour window | More than 10% of the webhook's batches were `failed`, `timeout` or `paused`, with at least 10 batches across all four outcomes in the hour. The check excludes `rex` targets, since a push to a sleeping Mac fails by design. [Push adapters](notices.md#push-adapters) | — |
 | Health subscribers | server: the subscriptions | no live subscription (one not past its `--until`) names `health`, so a change of level would tell no one ([Notices](notices.md#health-notices)) | — |
 
 ### Metrics
@@ -164,7 +181,7 @@ This deployment's units. Another host keeps their substance (the pinned SurrealD
 | `muster_lease_renewals_total` | counter | `result` | Renewals that extended a live lease, and those that revived an expired claim |
 | `muster_lease_expiries_total` | counter | — | Claims ended as `expired` |
 | `muster_notices_total` | counter | `kind` | Notices written into inboxes |
-| `muster_pushes_total` | counter | `target`, `result` | Pushes, by target (`rex`, or `webhook:<name>` by its name, never its `url`) and result (`ok`, `failed`, `timeout`) |
+| `muster_pushes_total` | counter | `target`, `result` | Recipient batch outcomes by target (`rex` or `webhook:<name>`). Attempts count as `ok`, `failed` or `timeout`, with HTTP 429 counted as `failed`. An eligible batch skipped during the resulting pause counts as `paused`. Batches dropped by filters or quiet hours have no outcome in this counter. [Webhook rate limits](notices.md#webhook-rate-limits) |
 | `muster_notifier_lag_seconds` | histogram | — | From a commit's versionstamp to its notice written in the inbox ([below](#quiet-failures)) |
 | `muster_notifier_cursor_behind_seconds` | gauge | — | How long the oldest commit to `task` or `event` that `musterd` made, and the saved cursor hasn't passed, has waited; 0 when there is none ([below](#quiet-failures)) |
 | `muster_inbox_unread` | gauge | `agent` | Unread notices in each inbox |
@@ -181,21 +198,35 @@ A check over "the last hour" needs the counts of one hour, and `/metrics` holds 
 #### Latency against N2 and N3
 
 - **What is timed.** `metrics::layer`, around every route, times each request in `musterd` from its arrival to its answer: the peer and token checks, the handler and its store calls. `/v1/stream`, which never ends, and an `inbox` request with `wait`, which is held by design, are counted but not timed.
-- **The buckets** are 5, 10, 20, 30, 40, 50, 60, 75, 100, 125, 150, 200 and 250 ms, then 0.5, 1, 2.5 and 5 s. They have edges at 50 ms (N2), 100 ms (N3) and 250 ms (N2 away from home), and are close together around the first two.
-- **How the p95 is judged.** Whether a command's p95 over the hour is above 50 ms is read exactly from the window, because 50 ms is a bucket edge: it is, when fewer than 95% of the hour's requests finished within the `le="0.05"` bucket. The same holds at 100 ms. The p95 the detail shows is interpolated within its bucket, as Prometheus' `histogram_quantile` does, and is only an estimate. A command with fewer than 100 requests in the window is `ok`, with "too few requests to judge" in the detail, so five slow requests on a quiet hour don't warn.
-- **The server's number is a lower bound.** N2 says "from either machine", which includes the network, Tailscale and the CLI's own start, none of which `musterd` sees. A warn means N2 or N3 is missed; no warn doesn't show it is met. That is measured from the clients: at Gate 1 from the Mac, and in the load test ([Testing](testing.md)). N2's 250 ms away from home isn't checked, since the server can't tell where a client is.
+- **The buckets** are 5, 10, 20, 30, 40, 50, 60, 75, 100, 125, 150, 200 and 250 ms, then 0.5, 1, 2.5 and 5 s. The p95 checks use edges at 50 ms and 100 ms. The p99 checks use 100 ms and 200 ms, twice the respective p95 targets.
+- **How the checks are judged.** The hour's bucket counts give an exact comparison at each threshold. The read p95 is over 50 ms when fewer than 95% of that command's requests finished within the `le="0.05"` bucket. The read p99 uses 99% at `le="0.1"`. The write checks use 95% at `le="0.1"` and 99% at `le="0.2"`. Each read or write check warns if either of its commands crosses the threshold with at least 100 requests in the hour.
+- **What a warning means.** The time in `musterd` is a lower bound on what a client sees, which includes the network, Tailscale and the CLI's own start. A p95 warning means the server alone exceeded N2's at-home target or N3's target. An hour without a p95 warning leaves the client-side targets unverified. A p99 warning flags a watched value. N2 and N3 specify p95 targets. Gate 1 and the load test measure latency from the client. N2's 250 ms away-from-home target isn't checked because the server can't tell where the client is. The Phase 4 load test could measure it from a client away from home. [Testing](testing.md)
+
+#### Latency and lag check details
+
+`muster doctor` and `GET /v1/doctor` report a level and a detail for each check. Each detail shows the check's own percentile and sample count for each command it checks, or for notifier lag. Below the sample minimum, the detail gives the count and says "too few requests to judge p95" or "too few requests to judge p99" for that command, or uses "notices" for the lag checks. An hour with no samples reports `ok` for all six checks, with the applicable "too few" message and a count of `(0)` for each command and for the notifier.
+
+The displayed estimates are interpolated within their buckets, as Prometheus' `histogram_quantile` does, and can sit above the true server-side percentile. The threshold decisions are exact because the thresholds lie at bucket edges.
+
+| Check | Level | Example detail |
+| --- | --- | --- |
+| `read_latency` | `ok` | `ready p95 24 ms (1520 requests); show: too few requests to judge p95 (37)` |
+| `read_latency_p99` | `ok` | `ready p99 42 ms (1520 requests); show: too few requests to judge p99 (37)` |
+| `write_latency` | `ok` | `claim p95 74 ms (240 requests); close: too few requests to judge p95 (0)` |
+| `write_latency_p99` | `warn` | `claim p99 215 ms (240 requests); close: too few requests to judge p99 (0)` |
+| `notifier_lag` | `ok` | `p95 12 s (120 notices)` |
+| `notifier_lag_p99` | `warn` | `p99 72 s (120 notices)` |
 
 #### Quiet failures
 
 What fails without an error anyone sees, each with its check in the table above:
 
-- **The notifier's lag.** For each notice that comes from the change feed, the time from its commit's versionstamp (the wall clock in Unix milliseconds, [ADR 0004](decisions/0004-notifications-from-the-change-feed.md)) to its row written in the inbox; both are the server host's clock. It is normally the batch window, 5 seconds, plus a poll. The scans' notices (`lease_expiring`, a deferral's `ready`) come from no commit and aren't measured. Its buckets are 1, 2.5, 5, 7.5, 10, 15, 20, 30, 60, 120 and 300 s, with edges at the check's 15 s and 60 s, so its p95 is judged at a bucket edge, as latency's is. With fewer than 20 notices in the window the check is `ok`, with "too few notices to judge", so two slow notices on a quiet hour don't warn.
-- **The cursor's age.** How long the oldest commit that the saved cursor hasn't passed has waited, 0 when there is none. `musterd` keeps in memory the instant just before it sends each commit that writes `task` or `event`, the tables with a change feed (a commit's versionstamp is taken at or after that instant, on the same clock), and drops it once a saved cursor passes it. An idle server's cursor doesn't move, because nothing changed, so measuring the cursor against now would take it for a stuck notifier; and measuring it against the newest commit would read the first commit after an idle hour as an hour behind, for the seconds until its batch is delivered. A commit to a table with no change feed (an agent's `last_seen`, a `request` row, an inbox's read position) is never passed by the cursor, so it isn't kept. After a restart `musterd` keeps nothing from before it, and the lag measures what the notifier re-reads.
+- **The notifier's lag.** For each notice that comes from the change feed, the time from its commit's versionstamp (the wall clock in Unix milliseconds, [ADR 0004](decisions/0004-notifications-from-the-change-feed.md)) to its row written in the inbox; both are the server host's clock. It is normally the batch window, 5 seconds, plus a poll. The scans' notices (`lease_expiring`, a deferral's `ready`, the `ready` of a start with no cursor) come from no commit and aren't measured. Its buckets are 1, 2.5, 5, 7.5, 10, 15, 20, 30, 60, 120 and 300 s, with edges at 15 s and 60 s for the p95 check and at 60 s for the p99 check. With fewer than 20 notices in the hour, the p95 check reports `ok` with "too few notices to judge p95". With fewer than 100 notices, the p99 check reports `ok` with "too few notices to judge p99".- **The cursor's age.** How long the oldest commit that the saved cursor hasn't passed has waited, 0 when there is none. `musterd` keeps in memory the instant just before it sends each commit that writes `task` or `event`, the tables with a change feed (a commit's versionstamp is taken at or after that instant, on the same clock), and drops it once a saved cursor passes it. An idle server's cursor doesn't move, because nothing changed, so measuring the cursor against now would take it for a stuck notifier; and measuring it against the newest commit would read the first commit after an idle hour as an hour behind, for the seconds until its batch is delivered. A commit to a table with no change feed (an agent's `last_seen`, a `request` row, an inbox's read position) is never passed by the cursor, so it isn't kept. After a restart `musterd` keeps nothing from before it, and the lag measures what the notifier re-reads.
 - **Unread inboxes.** Counted on each pass of the health timer, one series per agent that isn't retired and has unread notices, the 50 deepest; the rest are summed under `agent="other"`, which no agent id can be, since every id has a `:`. N4 has 20 agents at once, and retired agents are dropped. An agent with a push target is told by push and may never read its inbox, so the check looks only at agents without one.
 - **The reaper's last successful pass.** A reaper that stops returns no expired lease to ready, though `ready` still lists them (F4), and sends no `lease_expiring` notice. Until its first pass after a start, its age counts from `musterd`'s start, so a restart doesn't read as a reaper that never ran.
 - **Store calls that hit the deadline** ([Concurrency](concurrency.md#retries-and-timeouts)): each is an exit 6 that an agent retried or gave up on.
 - **Memory against N9** ([below](#memory)), and a unit the kernel killed at its limit and systemd restarted ([below](#restarts)).
-- **Pushes to a webhook that fail.** A failed push isn't retried, and the notice waits in the inbox, so a dead webhook is otherwise silent.
+- **Webhook batches that stay in the inbox.** Failed and timed-out pushes and batches skipped during a rate-limit pause are logged by target name. The `push_failures` check counts all three outcomes together. Notices in those batches remain available in the inbox. [Webhook rate limits](notices.md#webhook-rate-limits).
 - **The backups' ages.** From the manifests in the export directory, which `muster-backup` writes beside each export and `musterd` reads ([Backup](backup-and-recovery.md#how-an-export-is-made)); the P7 copy and the weekly drill keep their receipt in `musterd`'s state directory, as before.
 
 #### Memory

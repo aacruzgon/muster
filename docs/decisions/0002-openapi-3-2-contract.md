@@ -23,3 +23,7 @@ OpenAPI 3.2 (released 2025-09-19) can describe server-sent events per event (`it
 - Contract tests validate every response against the spec, besides snapshot tests ([Testing](../testing.md)).
 - A breaking change needs a `/v2` served beside `/v1` for at least one release.
 - utoipa becomes a dependency of `muster-api` only. Its upgrades are reviewed like SurrealDB's.
+
+## Updates
+
+- **2026-11-25** (roadmap D4): until the first release exists, CI's `oasdiff` compares the new document with `main`'s `openapi.yaml`, and from then on with the last release's. `xtask` depends on utoipa too, with its `yaml` feature, to build the document's paths around `muster-api`'s schemas and write it out.
