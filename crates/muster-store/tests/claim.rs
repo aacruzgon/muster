@@ -2257,7 +2257,10 @@ fn a_release_racing_a_takeover_answers_as_one_order() {
             });
             let (released, release_calls) = releasing.await.unwrap();
             let (claimed, claim_calls) = claiming.await.unwrap();
-            assert!(all.calls() >= 2, "both decided and wrote");
+            assert!(
+                release_calls > 0 && claim_calls > 0,
+                "both the release and the takeover decided and wrote before either committed"
+            );
             let g = fresh(claimed.unwrap());
             let task = store.task(&id).await.unwrap();
             assert_eq!(task.claim().unwrap().agent, agent(B));
@@ -2272,10 +2275,11 @@ fn a_release_racing_a_takeover_answers_as_one_order() {
                 .collect();
             let order = match released {
                 Ok(w) => {
-                    let _ = fresh(w);
-                    // The release committed first; the claim's commit conflicted, and its
-                    // retry claimed the open task.
-                    assert_eq!((release_calls, claim_calls), (1, 2));
+                    assert_eq!(fresh(w).status(), Status::Open);
+                    // The release committed first and the claim retried on the open task.
+                    // SurrealKV checks conflicts against in-flight commits, so retries can
+                    // still see the old snapshot before the winner becomes visible.
+                    assert!(claim_calls >= 2, "the takeover retried as a fresh claim");
                     assert_eq!((g.mode, last.ended), (ClaimMode::Fresh, ClaimEnd::Released));
                     assert_eq!(verbs, ["created", "claimed", "released", "claimed"]);
                     "release first"
@@ -2283,7 +2287,6 @@ fn a_release_racing_a_takeover_answers_as_one_order() {
                 Err(e) => {
                     // The takeover committed first; the release's retry found B holding.
                     assert_eq!(lost(&e), LeaseLost::HeldByAnother);
-                    assert_eq!((release_calls, claim_calls), (1, 1));
                     assert_eq!(
                         (g.mode, last.ended),
                         (ClaimMode::TakeOverExpired, ClaimEnd::Expired)
@@ -2299,9 +2302,9 @@ fn a_release_racing_a_takeover_answers_as_one_order() {
 }
 
 /// Two claims of the next ready task over three ready tasks: both read the same candidates,
-/// pick the top one and write it before either commits. The second to commit conflicts, and
-/// its retry moves on to the next: one task each, the third still open, as running them one
-/// after the other would leave it.
+/// pick the top one and write it before either commits. The other claim can conflict more
+/// than once before the winner becomes visible. Its eventual success takes the next task.
+/// Each agent holds one task and the third stays open, as in a serial run.
 #[test]
 fn two_claims_of_the_next_ready_task_over_three_take_one_each() {
     run(|| async {
@@ -2331,7 +2334,7 @@ fn two_claims_of_the_next_ready_task_over_three_take_one_each() {
                     let result = s
                         .claim(&at(who, t0()), next_ready(Some(uwb()), &[]), &respond)
                         .await;
-                    (who, fresh(result.unwrap()), racer.calls())
+                    (who, fresh(result.unwrap()))
                 }));
             }
             let mut got = Vec::new();
@@ -2340,15 +2343,14 @@ fn two_claims_of_the_next_ready_task_over_three_take_one_each() {
             }
             // The race happened: both picked the top task on the same snapshot and wrote it.
             assert_eq!(*firsts.lock().unwrap(), [ids[0].clone(), ids[0].clone()]);
-            got.sort_by_key(|(_, _, calls)| *calls);
-            let [(w1, g1, 1), (w2, g2, 2)] = &got[..] else {
-                panic!("one claim committed first and the other ran again: {got:?}");
-            };
-            assert_eq!((&g1.task, &g2.task), (&ids[0], &ids[1]));
-            for (who, g) in [(w1, g1), (w2, g2)] {
+            got.sort_by(|(_, left), (_, right)| left.task.cmp(&right.task));
+            assert_eq!([&got[0].1.task, &got[1].1.task], [&ids[0], &ids[1]]);
+            for (who, g) in got {
                 let task = store.task(&g.task).await.unwrap();
-                assert_eq!(task.claim().unwrap().agent, agent(who));
-                assert_eq!(task.claim_epoch(), epoch(1));
+                let held = task.claim().unwrap();
+                assert_eq!(held.agent, agent(who));
+                assert_eq!(held.token, g.token);
+                assert_eq!((g.epoch, task.claim_epoch()), (epoch(1), epoch(1)));
             }
             assert_eq!(store.task(&ids[2]).await.unwrap().status(), Status::Open);
             // Clear this run's claims, so the next run's candidates are its own.
