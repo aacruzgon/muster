@@ -2819,10 +2819,9 @@ fn ndjson_export_item_schema_validates_all_record_kinds_and_rejects_bad_lines() 
         "application/x-ndjson",
         br#"{"record":"unknown","id":"uwb-1"}"#.to_vec(),
     );
-    assert!(
-        CONTRACT
-            .validate_response("exportTasks", &bad_tag, true)
-            .is_err()
+    assert_rejected(
+        CONTRACT.validate_response("exportTasks", &bad_tag, true),
+        "NDJSON line 1: schema validation failed",
     );
 
     // Invalid task id inside ExportLine -> rejected.
@@ -2831,10 +2830,9 @@ fn ndjson_export_item_schema_validates_all_record_kinds_and_rejects_bad_lines() 
         "application/x-ndjson",
         br#"{"record":"link","kind":"blocks","from":"INVALID","to":"uwb-2"}"#.to_vec(),
     );
-    assert!(
-        CONTRACT
-            .validate_response("exportTasks", &bad_item, true)
-            .is_err()
+    assert_rejected(
+        CONTRACT.validate_response("exportTasks", &bad_item, true),
+        "NDJSON line 1: schema validation failed",
     );
 }
 
@@ -2859,10 +2857,9 @@ fn sse_stream_item_schema_and_content_schema_validate_and_reject_bad_events() {
     // Invalid SSE `id` (uppercase violates `^[a-z0-9]{1,64}$`) -> rejected.
     let bad_id = format!("id: BAD-ID\ndata: {valid_data}\n\n");
     let bad_id_reply = synthetic_reply(StatusCode::OK, "text/event-stream", bad_id.into_bytes());
-    assert!(
-        CONTRACT
-            .validate_response("streamEvents", &bad_id_reply, true)
-            .is_err()
+    assert_rejected(
+        CONTRACT.validate_response("streamEvents", &bad_id_reply, true),
+        "does not match",
     );
 
     // Invalid JSON inside `data` -> rejected.
@@ -2872,10 +2869,9 @@ fn sse_stream_item_schema_and_content_schema_validate_and_reject_bad_events() {
         "text/event-stream",
         bad_json.as_bytes().to_vec(),
     );
-    assert!(
-        CONTRACT
-            .validate_response("streamEvents", &bad_json_reply, true)
-            .is_err()
+    assert_rejected(
+        CONTRACT.validate_response("streamEvents", &bad_json_reply, true),
+        "is not valid JSON",
     );
 
     // Valid JSON in `data`, but missing required `cursor` in `StreamItem` -> rejected.
@@ -2890,10 +2886,9 @@ fn sse_stream_item_schema_and_content_schema_validate_and_reject_bad_events() {
     let bad_stream = format!("id: e1\ndata: {missing_cursor}\n\n");
     let bad_stream_reply =
         synthetic_reply(StatusCode::OK, "text/event-stream", bad_stream.into_bytes());
-    assert!(
-        CONTRACT
-            .validate_response("streamEvents", &bad_stream_reply, true)
-            .is_err()
+    assert_rejected(
+        CONTRACT.validate_response("streamEvents", &bad_stream_reply, true),
+        "\"cursor\" is a required property",
     );
 }
 
@@ -2936,11 +2931,9 @@ fn validator_rejects_undeclared_statuses_and_schema_drift() {
         "application/json",
         serde_json::to_vec(&valid_task).unwrap(),
     );
-    assert!(
-        CONTRACT
-            .validate_response("createTask", &wrong_2xx, true)
-            .is_err(),
-        "200 must fail createTask (spec declares 201)"
+    assert_rejected(
+        CONTRACT.validate_response("createTask", &wrong_2xx, true),
+        "HTTP 200 is not declared",
     );
 
     // 2. Undeclared error status: 400 is not in Problem's documented statuses.
@@ -2956,11 +2949,9 @@ fn validator_rejects_undeclared_statuses_and_schema_drift() {
         }))
         .unwrap(),
     );
-    assert!(
-        CONTRACT
-            .validate_response("createTask", &bad_err_status, true)
-            .is_err(),
-        "undeclared 400 must fail"
+    assert_rejected(
+        CONTRACT.validate_response("createTask", &bad_err_status, true),
+        "HTTP 400 is not declared",
     );
 
     // 3. Renamed field: `task_id` instead of required `id`.
@@ -2973,11 +2964,9 @@ fn validator_rejects_undeclared_statuses_and_schema_drift() {
         "application/json",
         serde_json::to_vec(&renamed).unwrap(),
     );
-    assert!(
-        CONTRACT
-            .validate_response("createTask", &renamed_reply, true)
-            .is_err(),
-        "renamed required field must fail"
+    assert_rejected(
+        CONTRACT.validate_response("createTask", &renamed_reply, true),
+        "\"id\" is a required property",
     );
 
     // 4. Invalid `format: date-time`.
@@ -2988,11 +2977,9 @@ fn validator_rejects_undeclared_statuses_and_schema_drift() {
         "application/json",
         serde_json::to_vec(&bad_date).unwrap(),
     );
-    assert!(
-        CONTRACT
-            .validate_response("createTask", &bad_date_reply, true)
-            .is_err(),
-        "invalid date-time format must fail"
+    assert_rejected(
+        CONTRACT.validate_response("createTask", &bad_date_reply, true),
+        "is not a \"date-time\"",
     );
 }
 
@@ -3007,11 +2994,9 @@ fn validator_rejects_bad_headers_content_type_and_problem_violations() {
     // 5. Missing mandatory version header (`Muster-API-Version`).
     let mut missing_hdr = ok.clone();
     missing_hdr.headers.remove("muster-api-version");
-    assert!(
-        CONTRACT
-            .validate_response("createTask", &missing_hdr, true)
-            .is_err(),
-        "missing Muster-API-Version must fail"
+    assert_rejected(
+        CONTRACT.validate_response("createTask", &missing_hdr, true),
+        "missing required declared header Muster-API-Version",
     );
 
     // 6. Non-integer `Muster-API-Version` header.
@@ -3019,29 +3004,23 @@ fn validator_rejects_bad_headers_content_type_and_problem_violations() {
     bad_hdr
         .headers
         .insert("muster-api-version", "v1".parse().unwrap());
-    assert!(
-        CONTRACT
-            .validate_response("createTask", &bad_hdr, true)
-            .is_err(),
-        "non-integer Muster-API-Version must fail"
+    assert_rejected(
+        CONTRACT.validate_response("createTask", &bad_hdr, true),
+        "is not a base-10 integer",
     );
 
     // 7. Wrong Content-Type (`text/plain` on error instead of `application/problem+json`).
     let plain_err = synthetic_reply(StatusCode::NOT_FOUND, "text/plain", b"not found".to_vec());
-    assert!(
-        CONTRACT
-            .validate_response("showTask", &plain_err, true)
-            .is_err(),
-        "text/plain error must fail"
+    assert_rejected(
+        CONTRACT.validate_response("showTask", &plain_err, true),
+        "Content-Type \"text/plain\" not declared",
     );
 
     // 8. Non-empty body on 204 (`unlinkTask`).
     let non_empty_204 = synthetic_reply(StatusCode::NO_CONTENT, "application/json", b"{}".to_vec());
-    assert!(
-        CONTRACT
-            .validate_response("unlinkTask", &non_empty_204, true)
-            .is_err(),
-        "non-empty 204 must fail"
+    assert_rejected(
+        CONTRACT.validate_response("unlinkTask", &non_empty_204, true),
+        "spec declares no content",
     );
 
     // 9. Busy (code 5) missing `Retry-After`.
@@ -3057,11 +3036,9 @@ fn validator_rejects_bad_headers_content_type_and_problem_violations() {
         }))
         .unwrap(),
     );
-    assert!(
-        CONTRACT
-            .validate_response("createTask", &busy_no_retry, true)
-            .is_err(),
-        "code 5 without Retry-After must fail"
+    assert_rejected(
+        CONTRACT.validate_response("createTask", &busy_no_retry, true),
+        "must include Retry-After",
     );
 }
 
@@ -3076,6 +3053,169 @@ fn synthetic_reply(status: StatusCode, content_type: &str, bytes: Vec<u8>) -> Re
         headers,
         bytes,
     }
+}
+
+/// Asserts that the validator refused `result`, and for the reason `needle` names, so a
+/// negative case can't pass on an unrelated failure (rust-style rule 17).
+#[track_caller]
+fn assert_rejected(result: Result<(), String>, needle: &str) {
+    match result {
+        Ok(()) => panic!("expected a rejection mentioning {needle:?}, but it validated"),
+        Err(err) => assert!(
+            err.contains(needle),
+            "rejected, but not for {needle:?}: {err}"
+        ),
+    }
+}
+
+/// The validator follows `$ref`s into `components` and through array items, and applies
+/// closed schemas and `type` arrays with `null` as JSON Schema 2020-12 says, so the live
+/// cases can't pass because a keyword was skipped.
+#[test]
+fn validator_resolves_refs_and_applies_closed_and_nullable_schemas() {
+    // createTask's 201 schema is only a `$ref`: a rejection of a TaskView field proves
+    // the reference was followed.
+    assert_eq!(
+        CONTRACT
+            .doc
+            .pointer("/paths/~1v1~1tasks/post/responses/201/content/application~1json/schema/$ref"),
+        Some(&json!("#/components/schemas/TaskView"))
+    );
+    let mut wrong_type = sample_valid_task();
+    wrong_type["priority"] = json!("high");
+    assert_rejected(
+        CONTRACT.validate_response(
+            "createTask",
+            &synthetic_reply(
+                StatusCode::CREATED,
+                "application/json",
+                serde_json::to_vec(&wrong_type).unwrap(),
+            ),
+            true,
+        ),
+        "\"high\" is not of type \"integer\"",
+    );
+    let mut null_title = sample_valid_task();
+    null_title["title"] = Value::Null;
+    assert_rejected(
+        CONTRACT.validate_response(
+            "createTask",
+            &synthetic_reply(
+                StatusCode::CREATED,
+                "application/json",
+                serde_json::to_vec(&null_title).unwrap(),
+            ),
+            true,
+        ),
+        "null is not of type \"string\"",
+    );
+
+    // Through `items`: a TaskList whose task has a string priority.
+    let list = json!({"tasks": [wrong_type]});
+    assert_rejected(
+        CONTRACT.validate_response(
+            "listTasks",
+            &synthetic_reply(
+                StatusCode::OK,
+                "application/json",
+                serde_json::to_vec(&list).unwrap(),
+            ),
+            true,
+        ),
+        "\"high\" is not of type \"integer\"",
+    );
+
+    // Closed request bodies refuse an undeclared field; `type: [string, "null"]` takes
+    // null but not a number.
+    let typo = json!({"project": "uwb", "title": "t", "titel": "typo"});
+    assert_rejected(
+        CONTRACT.validate_request_body("createTask", "application/json", &typo),
+        "Additional properties are not allowed",
+    );
+    CONTRACT
+        .validate_request_body(
+            "closeTask",
+            "application/json",
+            &json!({"outcome": "done", "token": null}),
+        )
+        .unwrap();
+    assert_rejected(
+        CONTRACT.validate_request_body(
+            "closeTask",
+            "application/json",
+            &json!({"outcome": "done", "token": 5}),
+        ),
+        "5 is not of type",
+    );
+}
+
+/// A stream item off its schema fails: inside the SSE `contentSchema` (`StreamItem` →
+/// `HistoryView` → `ActorView`, a `oneOf` of closed objects) and on an NDJSON line.
+#[test]
+fn validator_rejects_stream_items_off_their_schema() {
+    let item = |actor: Value, at: Value| {
+        json!({
+            "cursor": "00000000000000010000",
+            "entry": {"id": "e1", "task": "uwb-1", "actor": actor, "verb": "created", "at": at}
+        })
+    };
+    let sse = |data: Value| {
+        synthetic_reply(
+            StatusCode::OK,
+            "text/event-stream",
+            format!("id: e1\ndata: {data}\n\n").into_bytes(),
+        )
+    };
+    let at = json!("2026-11-24T00:00:00Z");
+    CONTRACT
+        .validate_response(
+            "streamEvents",
+            &sse(item(json!({"agent": "mac:w1"}), at.clone())),
+            true,
+        )
+        .unwrap();
+    assert_rejected(
+        CONTRACT.validate_response(
+            "streamEvents",
+            &sse(item(json!({"agent": "mac:w1", "extra": 1}), at)),
+            true,
+        ),
+        "data contentSchema: schema validation failed",
+    );
+    assert_rejected(
+        CONTRACT.validate_response(
+            "streamEvents",
+            &sse(item(json!({"agent": "mac:w1"}), json!(5))),
+            true,
+        ),
+        "5 is not of type \"string\"",
+    );
+    let mut task_line = sample_valid_task();
+    task_line["record"] = json!("task");
+    CONTRACT
+        .validate_response(
+            "exportTasks",
+            &synthetic_reply(
+                StatusCode::OK,
+                "application/x-ndjson",
+                format!("{task_line}\n").into_bytes(),
+            ),
+            true,
+        )
+        .unwrap();
+    task_line["priority"] = json!("high");
+    assert_rejected(
+        CONTRACT.validate_response(
+            "exportTasks",
+            &synthetic_reply(
+                StatusCode::OK,
+                "application/x-ndjson",
+                format!("{task_line}\n").into_bytes(),
+            ),
+            true,
+        ),
+        "NDJSON line 1: schema validation failed",
+    );
 }
 
 // ---- Spec-vs-Server Mismatches (Phase 2/3/4 Unimplemented Endpoints) ----------------
