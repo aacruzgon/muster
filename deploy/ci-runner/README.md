@@ -27,6 +27,12 @@ What a job can change is its runner's own state, which outlives the job: the run
 
 The pre-job hook ([`job-started.sh`](job-started.sh)) logs every job and refuses workflows other than `ci.yml` and `nightly.yml`, events other than `pull_request`, `push`, `schedule` and `workflow_dispatch`, and `nightly.yml` on any event but `schedule` and `workflow_dispatch`; it is a tripwire, not the boundary, since a job can turn it off for later jobs.
 
+## DNS
+
+A job resolves names as the PC does: glibc's `resolve` module asks systemd-resolved over its Unix socket ([`ci-netns.sh`](ci-netns.sh)), and resolved asks the router. The PC's wired link (`enp5s0`, `igb` driver) drops now and then, more often under heavy load: on 2026-12-08 its carrier had gone down 23 times in 36 hours, then 4 times in 3 minutes at a load average of 45 to 49. About 18 seconds after a drop, NetworkManager takes the link's DNS server away from resolved and gives it back 1.5 to 3.5 seconds later. In between, resolved has no server for public names and fails every lookup at once (`io.systemd.Resolve.NoNameServers`): glibc reports a temporary failure, `getent hosts` exits with 2 and prints nothing, and `curl` says `Could not resolve host`. That is what failed CI run 48213207459's SurrealDB download and a run of `setup-runner.sh`'s DNS check on 2026-12-08. The namespace isn't the cause: the host's own lookups fail in the same window, and slirp4netns's DNS forwarder (10.0.2.3) passes queries to resolved too and answers `REFUSED` then.
+
+So every download in `ci.yml` and `nightly.yml` retries (`curl --retry 5 --retry-all-errors`, after 1, 2, 4, 8 and 16 seconds), and so do `setup-runner.sh`'s DNS and HTTPS checks; cargo, rustup and `actions/checkout` retry on their own. A step that makes its own network calls needs the same. The drops themselves are the PC's to fix: the kernel log shows why the link goes down (`journalctl -k -g 'igb|enp5s0'`).
+
 ## Setting them up
 
 `sudo` on the PC asks for a password, so this is run by you, from the Mac, with `gh` signed in as the repository's admin. Each instance needs its own registration token (valid for an hour, used once):
