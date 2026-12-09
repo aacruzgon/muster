@@ -36,7 +36,7 @@ Where the user left a detail open, these were chosen, as the simplest consistent
 ## Consequences
 
 - F19, failures are reported and not only queryable, and N2 and N3 are measured live ([Requirements](../requirements.md)).
-- `NoticeKind` gains `health`, and a notice's task becomes optional, with a health payload; K11, not yet built, declares it, and R4's `0002_notices.surql` defines it, so `/v1` has it when it ships at Gate 3. `notice_once` can't cover a notice with no task, and doesn't need to: the timer sends each change once ([Data model](../data-model.md#the-notices-migration)).
+- `NoticeKind` gains `health`, and a notice's task becomes optional, with a health payload; K11, not yet built, declares it, and R4's `0003_notices.surql` defines it, so `/v1` has it when it ships at Gate 3. `notice_once` can't cover a notice with no task, and doesn't need to: the timer sends each change once ([Data model](../data-model.md#the-notices-migration)).
 - `DoctorCheck` gains the new checks (K14), a growing set, so no client breaks.
 - O2 builds the metrics, the hour window and the checks whose sources exist in Phase 2; O3, after R4, builds the notifier's and the inboxes' metrics and the health timer ([Roadmap](../roadmap.md#phase-3-rex-agent-integration)).
 - A `musterd` that is down sends nothing; agents meet it as exit 6 within 3 seconds (N7), and `muster doctor` on the server's host names the cause.

@@ -32,7 +32,7 @@ Decided by the user on 2026-11-26. [Muster without Rex](../without-rex.md) is th
 
 ## Consequences
 
-- Five Phase 3 tasks, beside the `rex-agent` lane: K12 (neutral agent names, and the migration `0003_agents.surql`), K13 (exit 1's `too-large`, 413, and `unsupported-encoding`, 415), D6 (the peer-check modes), D7 (compression) and C4 (`muster run`). K12, K13 and D7 change what `/v1` carries, so they are conditions of Gate 3 ([Roadmap](../roadmap.md#outside-this-setup)).
+- Five Phase 3 tasks, beside the `rex-agent` lane: K12 (neutral agent names, and the migration `0004_agents.surql`), K13 (exit 1's `too-large`, 413, and `unsupported-encoding`, 415), D6 (the peer-check modes), D7 (compression) and C4 (`muster run`). K12, K13 and D7 change what `/v1` carries, so they are conditions of Gate 3 ([Roadmap](../roadmap.md#outside-this-setup)).
 - Requirements F17 (`muster run`) and F18 (host and peer-check neutrality) ([Requirements](../requirements.md)).
 - An agent's kind is a request value, sent in a header and shown in no response, so it isn't one of `/v1`'s growing sets; `other` must exist when `/v1` ships ([Versioning](../versioning.md#cli-and-server-compatibility)).
 - Every server answers an encoding it doesn't take with 415, which the CLI's retry relies on: a server built before D7 would parse compressed bytes as JSON and answer 422. Since `/v1` ships at Gate 3, every `/v1` server has D7.
