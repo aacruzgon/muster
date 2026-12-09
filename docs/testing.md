@@ -12,7 +12,7 @@ The tests that matter most prove claims stay atomic under real concurrency again
 | Fault injection | Kill or stall `musterd` or SurrealDB mid-write; nothing half-applied, and idempotency keys stop double writes | server, with a proxy that delays and drops | nightly |
 | `rex-agent` integration | Spawn, renew, close, release and death of a worker change the task as the integration table says | a fake worker that fires real hooks | nightly on the PC, and before each change to `rex-agent`'s Muster code (it lives outside this repository) |
 | Upgrade matrix | The suites that start a server, on the pinned SurrealDB and on the newest 4.x release | both server versions | every commit (the pin), nightly (the newest: [below](#what-runs-nightly-and-weekly)) |
-| Load test | N2, N3, N4 and N9 targets met at full scale, from the client's side; `musterd`'s own latency histograms, a lower bound, are read beside them ([Operations](operations.md#latency-against-n2-and-n3)) | the PC, from the Mac | before each release |
+| Load test | N2, N3, N4 and N9 targets met at full scale, from the client's side; `musterd`'s own latency histograms, a lower bound, are read beside them ([Operations](operations.md#latency-against-n2-and-n3)); the tool is [below](#client-side-latency) | the PC, from the Mac | before each release |
 
 ## What runs nightly and weekly
 
@@ -66,6 +66,27 @@ Ported from [spike P0.1](spikes/p0-1.md) and its audit, to S2 and S3, against `s
 - **A store call has a deadline.** Through T1's `FaultProxy`, with traffic stopped mid-transaction, the store gives up within its 2-second bound plus a margin with `StoreError::Unavailable`, and the transaction isn't committed ([Concurrency](concurrency.md#retries-and-timeouts)); the test checks the proxy really stopped the traffic first. A second test makes every attempt conflict, with the proxy delaying each one, and the call still ends within the one bound plus the margin, so the retries share it rather than each getting 2 seconds.
 - **Search matches every word, anywhere** (S6). Words split between the title and the body, or the body and a note, match; a task missing one word doesn't; the ranking follows the summed scores ([Data model](data-model.md#search)).
 - **The counter is one query.** A create that fails after the increment leaves `next_number` as it was (P0.1 saw 1 → 2 when the two were separate statements), and the number issued is the counter's value before the increment.
+
+## Client-side latency
+
+[`tests/latency/latency.py`](../tests/latency/latency.py) measures N2 and N3 from a client, as Gate 1 did ([its record](spikes/gate-1-latency.md)) and as the load test will. It is Python 3 with the standard library only, run as `python3 -I`, and it talks to a `musterd` with a machine token, as the CLI does. Every request opens a new TCP connection, as each `muster` process does.
+
+- **`seed`** fills a test database through the API: `--projects` projects of `--tasks` tasks each (N4's 50 and 10,000 by default), one worker per project, since creates in a project contend on its record ([Concurrency](concurrency.md#retries-and-timeouts)). Each project gets a mature project's mix: one epic per 200 tasks with ten children each, the newest 5% of the rest left open (`--open-fraction`) with a tenth of those blocked by another open task, every other task closed with a report, and a note on one task in ten. Gate 1's 1,049,750 writes took 26.5 minutes with 16 workers on the PC.
+- **`measure`** times `ready` (on one project), `show`, claim by id and close, each `--samples` times after `--warmup` untimed calls, by the HTTP request alone (`--via http`) and by the real CLI process (`--via cli`, the end-to-end time a user waits); `startup` times `muster --version`, the CLI's start with no request. A claim is released, untimed, so the next finds work; a close is preceded by an untimed claim. `ready-all` times `ready` across every project.
+- **`contend`** runs 1 to N claimers at once, each `muster claim --project <p> --json` in a loop, closing what it wins, and records each claim's time and exit code: the Busy rate (exit 5) and the claims that took longer than the CLI's 1-second attempt (issues [#90](https://github.com/aacruzgon/muster/issues/90) and [#94](https://github.com/aacruzgon/muster/issues/94)). Each claimer count races on a fresh project.
+- **`serverlog`** reads `musterd`'s access log (one JSON line per request with `latency_us`) and gives the same percentiles for the server's own time, by command, for the agent names a run used: a lower bound on the client's ([Operations](operations.md#latency-against-n2-and-n3)). Until O2's histograms exist, this is the server-side figure.
+- **Conditions.** `--pc-ssh user@host` (or `local` on the server host) samples the server host's load average and whether a CI job (`Runner.Worker`) or a cargo build is running, every 10 seconds, and the client's load beside it. A run that overlapped a CI job is marked `DIRTY` and is redone. Samples go to a JSON Lines file (`--out`), which `report` prints again.
+
+A run against a throwaway server, from the Mac:
+
+```sh
+python3 -I tests/latency/latency.py measure --server http://100.99.23.103:7171 \
+  --token "$XDG_CONFIG_HOME/muster/token" --machine mac --project lt01 --project lt02 \
+  --muster target/release/muster --config-home "$XDG_CONFIG_HOME" --pc-ssh acruzgon@192.168.40.89 \
+  --samples 1000 --warmup 50 --out samples.jsonl
+```
+
+Start the server as [Gate 1's record](spikes/gate-1-latency.md#the-server) does: its own data directory, ports, `XDG_RUNTIME_DIR` and `HOME`, never the deployment's. `seed`, `measure` and `contend` write, so they refuse a `--server` on the deployment's port, 7070, unless given `--allow-deployment-port`. A run with CLI calls needs `--config-home`, and refuses one whose `muster/config.toml` names another server than `--server`, since the CLI reads its server from there.
 
 ## Fault injection
 
