@@ -2,6 +2,7 @@
 
 use muster_testkit::surreal::{ScratchServer, Storage};
 use serde_json::Value as Json;
+use surrealdb::types::Datetime;
 
 use super::*;
 use crate::claim::{CANDIDATES_EVERYWHERE, CANDIDATES_IN_PROJECT, DUE, HELD};
@@ -38,37 +39,110 @@ const SEED: &str = "
     };
 ";
 
+const SEED_CANDIDATES: &str = "
+    FOR $name IN ['first', 'second', 'third'] {
+        LET $project = type::record('project', $name);
+        CREATE $project SET name = $name;
+        FOR $n IN 1..57 {
+            LET $id = type::record('task', [$name, $n]);
+            LET $claim = IF $n > 36 AND $n % 4 = 0 {
+                {
+                    agent: 'mac:worker', token: string::repeat('a', 64), epoch: 1,
+                    claimed_at: d'2026-12-09T00:00:00Z', lease_until: d'2026-12-09T00:30:00Z'
+                }
+            } ELSE { NONE };
+            CREATE $id SET project = $project, title = 'test task', priority = $n % 3,
+                status = IF $claim = NONE { 'open' } ELSE { 'in_progress' }, claim = $claim,
+                claim_epoch = IF $claim = NONE { 0 } ELSE { 1 },
+                kind = IF $n = 37 { 'epic' } ELSE { 'task' },
+                labels = IF $n % 4 = 0 { ['x', 'y'] } ELSE IF $n % 4 = 1 { ['x'] }
+                    ELSE IF $n % 4 = 2 { ['y'] } ELSE { [] },
+                defer_until = IF $n IN [37, 38] { d'2026-12-10T00:00:00Z' }
+                    ELSE IF $n = 39 { d'2026-12-08T00:00:00Z' } ELSE { NONE };
+        };
+        LET $epic = type::record('task', [$name, 37]);
+        LET $parented = type::record('task', [$name, 40]);
+        LET $blocker = type::record('task', [$name, 41]);
+        LET $blocked = type::record('task', [$name, 44]);
+        LET $closed_blocker = type::record('task', [$name, 1]);
+        RELATE $epic->parent_of->$parented;
+        RELATE $blocker->blocks->$blocked;
+        RELATE $closed_blocker->blocks->$blocked;
+    };
+";
+
+// Commit these updates separately so the closed tasks were previously visible as open.
+const CLOSE_OLD_TASKS: &str = "
+    FOR $name IN ['first', 'second', 'third'] {
+        FOR $n IN 1..37 {
+            LET $id = type::record('task', [$name, $n]);
+            UPDATE ONLY $id SET status = 'closed', outcome = 'done', report = 'done', rev = 2;
+        };
+    };
+";
+
+const READY_WITH_IN: &str = "SELECT *, record::id(id) AS key, \
+    <-blocks<-task.status AS blocker_statuses, <-parent_of<-task.defer_until AS parent_defer \
+    FROM task WHERE project = $project AND status IN ['open', 'in_progress'] \
+    AND kind != 'epic' AND labels CONTAINSALL $labels \
+    AND (defer_until = NONE OR defer_until <= $now) \
+    ORDER BY priority, created_at, id LIMIT $page START $start";
+const CANDIDATES_WITH_IN: &str = "SELECT *, record::id(id) AS key, \
+    <-blocks<-task.status AS blocker_statuses, <-parent_of<-task.defer_until AS parent_defer \
+    FROM task WHERE project = $project AND status IN ['open', 'in_progress'] \
+    AND kind != 'epic' AND labels CONTAINSALL $labels \
+    ORDER BY priority, created_at, id LIMIT $page START $start";
+
 struct Case {
     name: &'static str,
     stmt: Stmt,
     rows: usize,
     // Empty for tasks, whose optional-status OR prevents a status lookup in 4.0.1.
-    index_statuses: &'static [&'static str],
+    index_accesses: &'static [&'static str],
+}
+
+fn candidate_page(
+    sql: &'static str,
+    project: &RecordId,
+    now: Datetime,
+    labels: &[String],
+    start: i64,
+) -> Stmt {
+    Stmt::new(sql)
+        .bind(PROJECT, project.clone())
+        .bind(NOW, now)
+        .bind(LABELS, labels.to_vec())
+        .bind(PAGE, 3_i64)
+        .bind(START, start)
 }
 
 fn cases() -> Vec<Case> {
     const READY_STATUSES: &[&str] = &["open", "in_progress"];
+    const PROJECT_LIVE: &[&str] = &[
+        "index: task_status, access: [project:first, 'open']",
+        "index: task_status, access: [project:first, 'in_progress']",
+    ];
+    const ALL_LIVE: &[&str] = &[
+        "index: task_status_first, access: ['open']",
+        "index: task_status_first, access: ['in_progress']",
+    ];
+    const ALL_HELD: &[&str] = &["index: task_status_first, access: ['in_progress']"];
     let project = RecordId::new("project", "first");
     let now = to_datetime("2026-12-09T00:15:00Z".parse().unwrap()).unwrap();
     let mut cases = Vec::new();
     for (labels, all, ready) in [(vec![], 32, 16), (vec!["x".to_owned()], 22, 12)] {
-        for (name, sql) in [
-            ("ready in project", READY_IN_PROJECT),
-            ("ready everywhere", READY_EVERYWHERE),
-            ("claim in project", CANDIDATES_IN_PROJECT),
-            ("claim everywhere", CANDIDATES_EVERYWHERE),
+        for (name, sql, index_accesses) in [
+            ("ready in project", READY_IN_PROJECT, PROJECT_LIVE),
+            ("ready everywhere", READY_EVERYWHERE, ALL_LIVE),
+            ("claim in project", CANDIDATES_IN_PROJECT, PROJECT_LIVE),
+            ("claim everywhere", CANDIDATES_EVERYWHERE, ALL_LIVE),
         ] {
             for start in [0_i64, 3, 6, 100] {
                 cases.push(Case {
                     name,
-                    stmt: Stmt::new(sql)
-                        .bind(PROJECT, project.clone())
-                        .bind(NOW, now)
-                        .bind(LABELS, labels.clone())
-                        .bind(PAGE, 3_i64)
-                        .bind(START, start),
+                    stmt: candidate_page(sql, &project, now, &labels, start),
                     rows: if start == 100 { 0 } else { 3 },
-                    index_statuses: READY_STATUSES,
+                    index_accesses,
                 });
             }
         }
@@ -91,7 +165,7 @@ fn cases() -> Vec<Case> {
                         .bind(LABELS, labels.clone())
                         .bind(CLAIMED_BY, Option::<String>::None),
                     rows: count * projects,
-                    index_statuses: &[],
+                    index_accesses: &[],
                 });
             }
         }
@@ -101,20 +175,67 @@ fn cases() -> Vec<Case> {
             name: "claims due",
             stmt: Stmt::new(DUE).bind(NOW, now),
             rows: 8,
-            index_statuses: &["in_progress"],
+            index_accesses: ALL_HELD,
         },
         Case {
             name: "claims held",
             stmt: Stmt::new(HELD),
             rows: 16,
-            index_statuses: &["in_progress"],
+            index_accesses: ALL_HELD,
         },
     ]);
     cases
 }
 
+#[test]
+fn project_candidate_pages_match_the_status_in_queries() {
+    run(|| async {
+        let Some(server) = ScratchServer::start_or_skip(Storage::SurrealKv).await else {
+            return;
+        };
+        let admin = Connection::open(&as_user(&server, server.muster_admin().unwrap()))
+            .await
+            .unwrap();
+        let report = migrate::migrate(&admin).await.unwrap();
+        assert_eq!(report.after, SchemaVersion(2));
+        server.sql(SEED_CANDIDATES).await.unwrap();
+        server.sql(CLOSE_OLD_TASKS).await.unwrap();
+        let editor = Connection::open(&as_user(&server, server.musterd().unwrap()))
+            .await
+            .unwrap();
+        let conn = raw_conn(&editor);
+        let now = to_datetime("2026-12-09T00:15:00Z".parse().unwrap()).unwrap();
+        for (name, sql, old_sql) in [
+            ("ready", READY_IN_PROJECT, READY_WITH_IN),
+            ("claim", CANDIDATES_IN_PROJECT, CANDIDATES_WITH_IN),
+        ] {
+            for project in ["first", "second", "third"] {
+                let project = RecordId::new("project", project);
+                for labels in [&[][..], &["x"], &["y"], &["x", "y"]] {
+                    let labels: Vec<_> = labels.iter().map(ToString::to_string).collect();
+                    for start in [0, 3, 6, 16, 100] {
+                        let page = |sql| candidate_page(sql, &project, now, &labels, start);
+                        let actual = select_rows(&conn, page(sql)).await;
+                        let expected = select_rows(&conn, page(old_sql)).await;
+                        let context =
+                            format!("{name}, {project:?}, labels {labels:?}, START {start}");
+                        assert_eq!(actual, expected, "{context}");
+                        if start == 0 {
+                            assert_eq!(expected.len(), 3, "{context}");
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
+async fn select_rows(conn: &Raw, stmt: Stmt) -> Vec<Json> {
+    conn.run(stmt).await.unwrap().take(0).unwrap()
+}
+
 async fn query(conn: &Raw, case: &Case) -> Vec<Json> {
-    let rows: Vec<Json> = conn.run(case.stmt.clone()).await.unwrap().take(0).unwrap();
+    let rows = select_rows(conn, case.stmt.clone()).await;
     assert_eq!(rows.len(), case.rows, "{}: {:?}", case.name, case.stmt);
     rows
 }
@@ -154,18 +275,26 @@ fn a_status_index_limits_scans_and_preserves_results_on_an_existing_database() {
                 case.stmt
             );
 
-            if !case.index_statuses.is_empty() {
+            if !case.index_accesses.is_empty() {
                 let plan = conn.explain(case.stmt.clone()).await;
                 assert!(!plan.contains("TableScan"), "{}:\n{plan}", case.name);
-                for status in case.index_statuses {
-                    let access = format!("index: task_status_first, access: ['{status}'");
+                let scans: Vec<_> = plan
+                    .lines()
+                    .filter(|line| line.contains("IndexScan ") && line.contains("access: "))
+                    .collect();
+                for access in case.index_accesses {
                     assert!(
-                        plan.lines()
-                            .any(|line| line.contains("IndexScan ") && line.contains(&access)),
-                        "{} lacks an index scan for {status}:\n{plan}",
+                        scans.iter().any(|line| line.contains(access)),
+                        "{} lacks index access {access}:\n{plan}",
                         case.name
                     );
                 }
+                assert_eq!(
+                    scans.len(),
+                    case.index_accesses.len(),
+                    "{}:\n{plan}",
+                    case.name
+                );
             }
         }
     });
