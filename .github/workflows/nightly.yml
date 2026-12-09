@@ -48,6 +48,23 @@ env:
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 jobs:
+  # Every job below picks its schedule by comparing github.event.schedule with a cron line. GitHub's
+  # docs don't say what that holds when the schedule names a timezone; if it isn't the bare cron
+  # line, every job would be skipped and the run would show green having run nothing. This job
+  # makes that run red instead.
+  schedule-guard:
+    name: schedule-guard
+    if: github.event_name == 'schedule' && github.event.schedule != '30 2 * * *' && github.event.schedule != '30 2 * * 0'
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","muster-ci"]') }}
+    timeout-minutes: 5
+    steps:
+      - name: The schedule matches no job
+        env:
+          SCHEDULE: ${{ github.event.schedule }}
+        run: |
+          echo "::error::github.event.schedule is '$SCHEDULE', which no job's condition names: nothing ran"
+          exit 1
+
   # ci.yml's deny job, with the index refreshed first, every night against an unchanged lock file.
   deny-fresh:
     name: deny-fresh
