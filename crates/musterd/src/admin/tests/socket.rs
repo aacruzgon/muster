@@ -92,11 +92,31 @@ async fn a_file_that_isnt_a_socket_is_left_alone() {
     let path = rig.socket();
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(&path, "not a socket").unwrap();
+    let probe_error = socket::probe(&path).await.unwrap_err();
+    assert!(
+        matches!(probe_error, SocketError::NotASocket(_)),
+        "{probe_error}"
+    );
     let error = socket::serve(&path, state(&rig), tokens())
         .await
         .unwrap_err();
     assert!(matches!(error, SocketError::NotASocket(_)), "{error}");
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "not a socket");
+
+    // A directory and a symlink are refused the same way before connecting.
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    assert!(matches!(
+        socket::probe(&path).await,
+        Err(SocketError::NotASocket(_))
+    ));
+    std::fs::remove_dir(&path).unwrap();
+    std::os::unix::fs::symlink(rig.dir.path(), &path).unwrap();
+    assert!(matches!(
+        socket::probe(&path).await,
+        Err(SocketError::NotASocket(_))
+    ));
+    assert!(path.is_symlink());
 }
 
 #[tokio::test]

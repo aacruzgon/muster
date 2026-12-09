@@ -201,10 +201,28 @@ fn nothing_listens(error: &io::Error) -> bool {
 
 /// Whether something listens on `path`.
 ///
+/// Checks the file type before connecting: a regular file, directory or symlink at `path`
+/// fails with [`SocketError::NotASocket`] on every platform (on macOS `connect()` on a
+/// non-socket fails with an error [`nothing_listens`] doesn't match, rather than
+/// `ECONNREFUSED`).
+///
 /// # Errors
-/// [`SocketError::Unknown`] when the connection fails in a way that doesn't say, such as a
-/// permission refused: a caller that needs `musterd` stopped must not read that as stopped.
+/// [`SocketError::NotASocket`] when `path` exists and isn't a Unix socket;
+/// [`SocketError::Unknown`] when reading metadata or connecting fails in a way that doesn't
+/// say, such as a permission refused: a caller that needs `musterd` stopped must not read
+/// that as stopped.
 pub(crate) async fn probe(path: &Path) -> Result<Probe, SocketError> {
+    match fs::symlink_metadata(path) {
+        Ok(found) if found.file_type().is_socket() => {}
+        Ok(_) => return Err(SocketError::NotASocket(path.to_owned())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Probe::Silent),
+        Err(source) => {
+            return Err(SocketError::Unknown {
+                path: path.to_owned(),
+                source,
+            });
+        }
+    }
     match UnixStream::connect(path).await {
         Ok(_) => Ok(Probe::Answers),
         Err(error) if nothing_listens(&error) => Ok(Probe::Silent),
