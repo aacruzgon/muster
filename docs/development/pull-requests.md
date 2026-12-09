@@ -29,31 +29,46 @@ Add `contract` to a change to a shared contract (core types, the `Store` trait, 
 
 ## CI
 
-`.github/workflows/ci.yml` runs on every pull request, on every push to `main`, and weekly, on three sandboxed self-hosted runners on the Debian PC ([`deploy/ci-runner/`](../../deploy/ci-runner/README.md)), one job per runner. `check` runs only on the two runners labelled `heavy`, so at most two builds of the workspace run at once; `deny`, `links` and `openapi` run on any of the three ([heavy and light runners](../../deploy/ci-runner/README.md#heavy-and-light-runners)). The runners' memory is capped inside a budget that every project's CI on the PC shares ([`HOST-CI-BUDGET.md`](../../deploy/ci-runner/HOST-CI-BUDGET.md)), and a runner's kept target directory is deleted before a job once it passes 40 GiB ([pruning](../../deploy/ci-runner/README.md#pruning-the-target-directories)).
+`.github/workflows/ci.yml` runs on every pull request and on every push to `main`, on three sandboxed self-hosted runners on the Debian PC ([`deploy/ci-runner/`](../../deploy/ci-runner/README.md)), one job per runner. `check` runs only on the two runners labelled `heavy`, so at most two builds of the workspace run at once; `deny`, `links` and `openapi` run on any of the three ([heavy and light runners](../../deploy/ci-runner/README.md#heavy-and-light-runners)). The runners' memory is capped inside a budget that every project's CI on the PC shares ([`HOST-CI-BUDGET.md`](../../deploy/ci-runner/HOST-CI-BUDGET.md)), and a runner's kept target directory is deleted before a job once it passes 40 GiB ([pruning](../../deploy/ci-runner/README.md#pruning-the-target-directories)).
 
 | Job | Runs | Required |
 | --- | --- | --- |
-| `check` | `cargo fmt --check`, clippy with `-D warnings`, the tests, `cargo doc` with `-D warnings` ([checks](rust-style.md#checks)), all `--locked`, on Linux. Before the tests it installs SurrealDB 4.0.1 from its GitHub release, checked against a SHA-256 recorded in `ci.yml`, and sets `MUSTER_SURREAL_BIN` and `MUSTER_REQUIRE_SURREAL=1`, so the tests that need a server fail, not skip, if it is missing ([testing](../testing.md#fault-injection)). Cargo builds 4 crates or binaries at a time, with line-tables-only debug info, to keep two `check` jobs at once inside the runners' shared 20 GiB ([`ci.yml`](../../.github/workflows/ci.yml)) | yes |
-| `deny` | `cargo deny`: advisories, licences, duplicate crates, sources (`deny.toml`) | yes |
+| `check` | `cargo fmt --check`, clippy with `-D warnings`, the tests, `cargo doc` with `-D warnings` ([checks](rust-style.md#checks)), all `--locked`, on Linux. Before the tests it installs SurrealDB 4.0.1 from its GitHub release, checked against a SHA-256 recorded in `ci.yml`, and sets `MUSTER_SURREAL_BIN` and `MUSTER_REQUIRE_SURREAL=1`, so the tests that need a server fail, not skip, if it is missing ([testing](../testing.md#fault-injection)). Cargo builds 8 crates or binaries at a time, with line-tables-only debug info: two `check` jobs at once use the PC's 16 threads and stay inside the runners' shared 32 GiB ([`ci.yml`](../../.github/workflows/ci.yml)) | yes |
+| `deny` | `cargo deny`: advisories, licences, duplicate crates, sources (`deny.toml`), after `cargo update --dry-run` refreshes the crates.io index cache, from which cargo deny reads whether a crate is yanked | yes |
 | `links` | every relative link and anchor in the Markdown, offline (lychee) | yes |
 | `openapi` | `cargo xtask openapi --check`: the committed `openapi.yaml` is what the code generates ([CLI and API](../cli-and-api.md#the-http-api)); its first line is `openapi: 3.2.0`; and oasdiff, a pinned release checked against a SHA-256 recorded in `ci.yml`, finds no change under `/v1` that breaks `main`'s `openapi.yaml`. Its warnings fail the job too, and `.github/oasdiff-levels.txt` makes a removed optional response field or header an error. A stale `openapi.yaml` also fails `check`, through `xtask`'s tests | no |
 
-Nothing runs on macOS yet: GitHub-hosted runners don't start this account's jobs, and the Mac has no runner. The CLI's Mac build is checked by building it there (`cargo test` before a push).
+Nothing in a pull request's CI runs on macOS: GitHub-hosted runners don't start this account's jobs, and the Mac has no runner. The CLI's Mac build is checked by building it there (`cargo test` before a push), and every night on the Mac in a VM ([below](#nightly-and-weekly-results)).
 
 A pull request's CI runs the `ci.yml` of the pull request's own branch, so a branch that changes `ci.yml` can make its own checks pass, and can ask for a token with more `permissions:` than `contents: read` (GitHub caps only forks' tokens). An auditor reads every change to `.github/` and `deploy/ci-runner/` as a change to what the checks prove, and fails the audit if it weakens them.
 
 Actions are pinned to commit hashes, and [Dependabot](#dependabot) keeps them and the Cargo dependencies current. Later phases add jobs here, such as the concurrency suite against SurrealDB ([testing](../testing.md)).
 
+### Nightly and weekly results
+
+Some checks run on a schedule, never on a pull request, and report on `main` without blocking anything ([Testing](../testing.md#what-runs-nightly-and-weekly)): `.github/workflows/nightly.yml` on the same runners at 02:30 Toronto time (`deny-fresh`, `surrealdb-newest`, and on Sundays `mutants`), and the Mac's Tart run at 02:00, which sets the commit status `nightly/macos` on `main`'s head ([`deploy/macos-nightly/`](../../deploy/macos-nightly/README.md)). A failing one opens an issue titled `Nightly: ...` or comments on the one already open, and closes it once it passes again; the weekly mutation run comments its surviving mutants on one `Weekly: ...` issue, which stays open.
+
+**The orchestrator reads them before merging**, once a day, before the first merge:
+
+```sh
+gh run list --workflow nightly.yml --limit 3
+gh issue list --state open --search 'in:title "Nightly:"'
+gh api "repos/aacruzgon/muster/commits/$(gh api repos/aacruzgon/muster/commits/main --jq .sha)/statuses" \
+  --jq '[.[] | select(.context == "nightly/macos")][0] | [.state, .description] | @tsv'
+```
+
+A red nightly blocks no merge by itself, but it is read like a red `main`: a `deny-fresh` failure (a crate yanked or an advisory published against `Cargo.lock`) or a macOS failure is fixed before anything else merges, unless the issue says why it can wait; a `surrealdb-newest` failure is a finding against the next SurrealDB upgrade, not against `main`. `nightly/macos` is not a required check, and only the Mac sets it.
+
 ## Dependabot
 
 - **Alerts and security updates** are on in the repository's settings. An advisory against a dependency in `Cargo.lock` that is in the [GitHub Advisory Database](https://github.com/advisories) raises an alert at once, whatever the schedule, and a pull request if a fixed version can be resolved. Advisories for several crates share one pull request. Where this falls short, CI or a person has to act:
-  - **A RustSec advisory may never reach GitHub's database.** RUSTSEC-2026-0649, -0650 and -0659 against `serde_json`, published on 2026-12-06, had no GitHub advisory two days later, so Dependabot raised nothing. CI's `deny` job reads RustSec's database: it fails on a vulnerability advisory or a yanked crate (cargo-deny's defaults govern unmaintained and unsound advisories, which `deny.toml` doesn't set), and it runs weekly against an unchanged lock file.
+  - **A RustSec advisory may never reach GitHub's database.** RUSTSEC-2026-0649, -0650 and -0659 against `serde_json`, published on 2026-12-06, had no GitHub advisory two days later, so Dependabot raised nothing. CI's `deny` job reads RustSec's database: it fails on a vulnerability advisory or a yanked crate (cargo-deny's defaults govern unmaintained and unsound advisories, which `deny.toml` doesn't set), and `nightly.yml`'s `deny-fresh` runs it every night against an unchanged lock file, with the index refreshed first ([below](#nightly-and-weekly-results)).
   - **No pull request when no fix resolves.** The update job then fails with `security_update_not_possible`, and the alert stays open until the default branch uses a fixed version, an upgrade removes the crate, or someone dismisses the alert with a reason. `rsa` is such a case: it comes through `jsonwebtoken` from SurrealDB, on wasm targets only, which Muster doesn't build (`deny.toml`).
   - **Actions pinned to a commit hash raise no alerts:** GitHub raises them only for actions referenced by a version.
 - **Version updates** (`.github/dependabot.yml`): GitHub Actions and Cargo, monthly. A release is proposed only once it is 7 days old (`cooldown`), so a compromised or broken release has time to be noticed and pulled. Security updates skip the cooldown.
   - Actions come in one grouped pull request. So do Cargo's minor and patch releases; each major release gets its own, with at most 3 Cargo version pull requests open at once. Dependabot follows Cargo's rule before 1.0: `0.8` to `0.9`, like `0.0.3` to `0.0.4`, is a major release, so it gets its own pull request.
   - Only dependencies the manifests name are updated. The rest of `Cargo.lock` moves when one of those pulls it, when a security update needs it, or by hand.
-  - **SurrealDB is left out** (`ignore`): the SDK moves only with the server, by [the upgrade procedure](../versioning.md#upgrading-surrealdb). A security update can still propose it, and another pull request can still change it: the audit below checks for both. No workflow runs the nightly upgrade matrix ([Testing](../testing.md)) yet, so watch SurrealDB's releases by hand: nothing else announces them.
+  - **SurrealDB is left out** (`ignore`): the SDK moves only with the server, by [the upgrade procedure](../versioning.md#upgrading-surrealdb). A security update can still propose it, and another pull request can still change it: the audit below checks for both. `nightly.yml`'s `surrealdb-newest` runs the store, server and testkit suites on each new 4.x release from the night after it is published, and opens an issue if they fail ([Testing](../testing.md#what-runs-nightly-and-weekly)); a release that passes is named only in that job's summary, so the upgrade itself is still started by hand.
   - A month without a pull request is normal when nothing is newer. Each job's log, under Actions > Dependabot Updates, says what it checked and why it proposed nothing. To check now: Insights > Dependency graph > Dependabot > Check for updates.
 - **Their pull requests** carry `dependencies`, the `type:`, `lane: ops` and `phase:` labels, and `audit: needed`, run CI on the self-hosted runners like any other, and are merged by the orchestrator once audited. The `phase:` label is written in `dependabot.yml`, so change it there when a phase's gate passes.
 - **Auditing a bump:**
@@ -84,6 +99,7 @@ Dependabot's own update jobs run on GitHub-hosted runners, not on the self-hoste
 **Orchestrator**, the session that spawned them:
 
 - Sequences the lanes, merges one pull request at a time with `gh pr merge <n> --merge`, and watches `main`'s CI after each merge.
+- Reads the [nightly and weekly results](#nightly-and-weekly-results) before the day's first merge.
 - Applies doc-audit findings through a pull request of its own, audited like any other.
 
 ## The audit status
