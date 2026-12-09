@@ -1372,7 +1372,7 @@ mod tests {
                 assert_eq!(feed, name == "task" || name == "event", "{name}: {def}");
             }
             // The runner applies it over a database that already has it, and records it.
-            let report = migrate(&conn).await.unwrap();
+            let report = migrate_with(&conn, &[INIT], quick()).await.unwrap();
             assert_eq!(report.before, None);
             assert_eq!(report.applied, [SchemaVersion(1)]);
         });
@@ -1451,16 +1451,16 @@ mod tests {
     fn a_database_newer_than_the_binary_is_refused() {
         run(|| async {
             let conn = conn().await;
-            let _ = migrate_with(&conn, &[INIT, EXTRA, TO_TEXT], quick())
-                .await
-                .unwrap();
+            let mut future = schema::MIGRATIONS.to_vec();
+            future.push(Migration::new(SchemaVersion(3), "0003_future", ""));
+            let _ = migrate_with(&conn, &future, quick()).await.unwrap();
             let e = migrate(&conn).await.unwrap_err();
             assert!(
                 matches!(
                     e,
                     MigrateError::DatabaseNewer {
                         database: SchemaVersion(3),
-                        binary: SchemaVersion(1),
+                        binary: SchemaVersion(2),
                     }
                 ),
                 "{e:?}"

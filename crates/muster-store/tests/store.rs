@@ -24,7 +24,7 @@ async fn store() -> SurrealStore {
     let options = mem();
     let conn = Connection::open(&options).await.unwrap();
     let report: MigrationReport = migrate::migrate(&conn).await.unwrap();
-    assert_eq!(report.applied, [SchemaVersion(1)]);
+    assert_eq!(report.applied, [SchemaVersion(1), SchemaVersion(2)]);
     assert_eq!(report.after, schema::latest());
     SurrealStore::from_connection(conn, options).await.unwrap()
 }
@@ -52,7 +52,8 @@ fn a_new_store_reads_the_clock_guard() {
 
 #[test]
 fn the_binary_carries_the_migrations_in_order() {
-    assert_eq!(MIGRATIONS.len(), 1);
+    assert_eq!(MIGRATIONS.len(), 2);
     assert_eq!(MIGRATIONS[0].name(), "0001_init");
-    assert_eq!(schema::latest(), SchemaVersion(1));
+    assert_eq!(MIGRATIONS[1].name(), "0002_task_status_first");
+    assert_eq!(schema::latest(), SchemaVersion(2));
 }

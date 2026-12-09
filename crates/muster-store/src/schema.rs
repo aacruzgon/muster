@@ -82,11 +82,18 @@ fn has_statement(part: &str) -> bool {
 }
 
 /// Every migration this binary carries, in order, numbered from 1 with no gap.
-pub const MIGRATIONS: &[Migration] = &[Migration::new(
-    SchemaVersion(1),
-    "0001_init",
-    include_str!("../../../schema/migrations/0001_init.surql"),
-)];
+pub const MIGRATIONS: &[Migration] = &[
+    Migration::new(
+        SchemaVersion(1),
+        "0001_init",
+        include_str!("../../../schema/migrations/0001_init.surql"),
+    ),
+    Migration::new(
+        SchemaVersion(2),
+        "0002_task_status_first",
+        include_str!("../../../schema/migrations/0002_task_status_first.surql"),
+    ),
+];
 
 /// The newest schema version this binary knows: a database at a newer one was migrated by a
 /// newer `musterd`, and this one refuses it.
@@ -401,7 +408,7 @@ mod tests {
             let on_disk = std::fs::read_to_string(dir.join(file)).unwrap();
             assert_eq!(on_disk, m.text(), "{file} differs from the compiled copy");
         }
-        assert_eq!(latest(), SchemaVersion(1));
+        assert_eq!(latest(), SchemaVersion(2));
     }
 
     /// `0001_init.surql` is the data model's sketch, statement for statement, apart from the

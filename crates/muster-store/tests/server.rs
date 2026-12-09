@@ -86,15 +86,16 @@ fn the_admin_migrates_and_the_schema_applies_twice_cleanly() {
             return;
         };
         let report = migrate::migrate(&admin).await.unwrap();
-        assert_eq!(report.applied, [SchemaVersion(1)]);
+        assert_eq!(report.applied, [SchemaVersion(1), SchemaVersion(2)]);
         let report = migrate::migrate(&admin).await.unwrap();
         assert_eq!(report.applied, []);
-        assert_eq!(report.before, Some(SchemaVersion(1)));
+        assert_eq!(report.before, Some(SchemaVersion(2)));
 
-        // The file itself, a second time, through root, into the STRICT database: every
-        // statement succeeds (`sql` fails on the first that doesn't).
-        let results = server.sql(MIGRATIONS[0].text()).await.unwrap();
-        assert_eq!(results.len(), 102);
+        // Both files themselves, a second time, through root, into the STRICT database.
+        let initial = server.sql(MIGRATIONS[0].text()).await.unwrap();
+        assert_eq!(initial.len(), 102);
+        let status_index = server.sql(MIGRATIONS[1].text()).await.unwrap();
+        assert_eq!(status_index.len(), 1);
 
         let res = server
             .sql("INFO FOR DB; SELECT VALUE name FROM schema_migration ORDER BY id;")
@@ -109,7 +110,7 @@ fn the_admin_migrates_and_the_schema_applies_twice_cleanly() {
                 .all(|d| d.as_str().unwrap().contains(" SCHEMAFULL ")),
             "{tables:?}"
         );
-        assert_eq!(res[1], json!(["0001_init"]));
+        assert_eq!(res[1], json!(["0001_init", "0002_task_status_first"]));
 
         // The editor serves on it; its clock guard reads the feed, and the schema is the one
         // this binary expects.
@@ -151,7 +152,7 @@ fn a_database_migrated_by_a_newer_musterd_is_refused() {
         };
         // A newer binary's migration, recorded.
         server
-            .sql("CREATE schema_migration:2 SET name = '0002_future', applied_at = time::now();")
+            .sql("CREATE schema_migration:3 SET name = '0003_future', applied_at = time::now();")
             .await
             .unwrap();
         let e = migrate::migrate(&admin).await.unwrap_err();
@@ -159,8 +160,8 @@ fn a_database_migrated_by_a_newer_musterd_is_refused() {
             matches!(
                 e,
                 MigrateError::DatabaseNewer {
-                    database: SchemaVersion(2),
-                    binary: SchemaVersion(1),
+                    database: SchemaVersion(3),
+                    binary: SchemaVersion(2),
                 }
             ),
             "{e:?}"
@@ -177,8 +178,8 @@ fn a_database_migrated_by_a_newer_musterd_is_refused() {
             matches!(
                 source.downcast_ref::<WrongSchemaVersion>(),
                 Some(WrongSchemaVersion::Newer {
-                    database: SchemaVersion(2),
-                    binary: SchemaVersion(1)
+                    database: SchemaVersion(3),
+                    binary: SchemaVersion(2)
                 })
             ),
             "{source:?}"
@@ -203,7 +204,7 @@ fn an_unmigrated_database_is_refused() {
             matches!(
                 source.downcast_ref::<WrongSchemaVersion>(),
                 Some(WrongSchemaVersion::NotMigrated {
-                    binary: SchemaVersion(1)
+                    binary: SchemaVersion(2)
                 })
             ),
             "{source:?}"
@@ -261,7 +262,7 @@ fn a_wrong_schema_version_is_told_from_a_transient_failure() {
         let _ = migrate::migrate(&admin).await.unwrap();
         assert!(matches!(migrate::check_version(&conn).await, Ok(Ok(()))));
         server
-            .sql("CREATE schema_migration:2 SET name = '0002_future', applied_at = time::now();")
+            .sql("CREATE schema_migration:3 SET name = '0003_future', applied_at = time::now();")
             .await
             .unwrap();
         let e = SurrealStore::open(as_user(&server, &musterd))

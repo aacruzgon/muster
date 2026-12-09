@@ -19,7 +19,11 @@ async fn recorded(server: &ScratchServer) -> Value {
     if info["tables"].get("schema_migration").is_none() {
         return json!([]);
     }
-    rows(server, "SELECT VALUE name FROM schema_migration").await
+    rows(
+        server,
+        "SELECT VALUE name FROM schema_migration ORDER BY id",
+    )
+    .await
 }
 
 async fn empty() -> Option<(ScratchServer, Rig)> {
@@ -95,10 +99,13 @@ async fn an_empty_database_is_exported_then_migrated() {
     };
     let out = rig.run(Admin::Migrate).await.ok();
     assert!(
-        out.contains("applied 0001_init; the database is at schema 1"),
+        out.contains("applied 0001_init, 0002_task_status_first; the database is at schema 2"),
         "{out}"
     );
-    assert_eq!(recorded(&server).await, json!(["0001_init"]));
+    assert_eq!(
+        recorded(&server).await,
+        json!(["0001_init", "0002_task_status_first"])
+    );
     let exports = rig.exports();
     let [export] = exports.as_slice() else {
         panic!("{exports:?}");
@@ -129,10 +136,13 @@ async fn an_up_to_date_database_is_exported_and_left_as_it_is() {
 
     let out = rig.run(Admin::Migrate).await.ok();
     assert!(
-        out.contains("the database is up to date at schema 1"),
+        out.contains("the database is up to date at schema 2"),
         "{out}"
     );
-    assert_eq!(recorded(&server).await, json!(["0001_init"]));
+    assert_eq!(
+        recorded(&server).await,
+        json!(["0001_init", "0002_task_status_first"])
+    );
     assert_eq!(rows(&server, "INFO FOR DB").await, before);
     let exports = rig.exports();
     assert_eq!(exports.len(), 2, "{exports:?}");
@@ -169,7 +179,10 @@ async fn it_refuses_while_the_admin_socket_lock_is_held() {
     lock.unlock().unwrap();
     assert!(rig.socket().exists());
     rig.run(Admin::Migrate).await.ok();
-    assert_eq!(recorded(&server).await, json!(["0001_init"]));
+    assert_eq!(
+        recorded(&server).await,
+        json!(["0001_init", "0002_task_status_first"])
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
