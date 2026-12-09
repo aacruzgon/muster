@@ -336,21 +336,24 @@ def measure_one(args, api, pool, command, via, agent, samples):
     """`samples` timed calls of `command` by `via`. A claim is followed by an untimed release
     (by http) so the next one finds work; a close is preceded by an untimed claim."""
     out, setup_failures = [], []
-    project_query = {"project": args.project[0], "limit": 20}
+    limit = args.ready_limit
+    project_query = {"project": args.project[0], "limit": limit}
+    # The CLI's own default is 20; any other page is passed as `--limit`.
+    limit_args = [] if limit == 20 else ["--limit", str(limit)]
     while len(out) < samples and len(setup_failures) < samples:
         if command == "ready":
             if via == "http":
                 st, b, s, _ = api.call("GET", "/ready", query=project_query)
                 out.append((s, exit_code_of(st, b)))
             else:
-                rc, _, s = run_cli(args, ["ready", "--project", args.project[0]], agent)
+                rc, _, s = run_cli(args, ["ready", "--project", args.project[0], *limit_args], agent)
                 out.append((s, rc))
         elif command == "ready-all":  # no project: every project's ready tasks
             if via == "http":
-                st, b, s, _ = api.call("GET", "/ready", query={"limit": 20})
+                st, b, s, _ = api.call("GET", "/ready", query={"limit": limit})
                 out.append((s, exit_code_of(st, b)))
             else:
-                rc, _, s = run_cli(args, ["ready"], agent)
+                rc, _, s = run_cli(args, ["ready", *limit_args], agent)
                 out.append((s, rc))
         elif command == "show":
             tid = random.choice(pool.any)
@@ -426,6 +429,7 @@ def cmd_measure(args):
                 for _, rc in timed:
                     codes[rc] = codes.get(rc, 0) + 1
                 rec = {"kind": "measure", "run": run_id, "command": command, "via": via,
+                       "ready_limit": args.ready_limit,
                        "agent": f"{args.machine}:{agent}", "server": args.server,
                        "start": t0, "end": t1, "conditions": cond, "exit_codes": codes,
                        "samples_s": [s for s, _ in timed], "stats_ok_ms": stats_ms(ok)}
@@ -433,7 +437,8 @@ def cmd_measure(args):
                 f.flush()
                 results.append(rec)
                 flag = "  DIRTY (CI job seen)" if cond["dirty"] else ""
-                print(fmt_row(f"{command} via {via}", rec["stats_ok_ms"],
+                page = f" --limit {args.ready_limit}" if command.startswith("ready") and args.ready_limit != 20 else ""
+                print(fmt_row(f"{command}{page} via {via}", rec["stats_ok_ms"],
                               f"  codes {codes}  load mac {cond['mac_load']} pc {cond['pc_load']}{flag}"),
                       flush=True)
 
@@ -639,6 +644,8 @@ def main():
     p.add_argument("--via", default="http,cli")
     p.add_argument("--samples", type=int, default=1000)
     p.add_argument("--warmup", type=int, default=50)
+    p.add_argument("--ready-limit", type=int, default=20,
+                   help="the page `ready` and `ready-all` ask for; the CLI's default is 20")
     p.set_defaults(func=cmd_measure)
 
     p = sub.add_parser("contend")
