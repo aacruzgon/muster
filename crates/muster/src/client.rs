@@ -763,6 +763,7 @@ mod tests {
         }
     }
 
+    /// For a test of the deadline itself: short, so it ends in a second.
     fn fast() -> Policy {
         Policy {
             attempt: Duration::from_millis(250),
@@ -771,13 +772,34 @@ mod tests {
         }
     }
 
+    /// For a test of what the client does with an answer, or with a connection closed
+    /// without one: no attempt's timer can run out before the test server answers.
+    ///
+    /// The test server answers from a thread of its own, so on a loaded host an answer can
+    /// take longer than [`fast`]'s 250 ms to come. The client then rightly takes the attempt
+    /// for lost and sends the request again, the script's next act answers it, and the
+    /// test sees two requests and the wrong answer: under load, 12 tests failed that
+    /// way. They test the answer, not the timer; the 10 seconds only end a test whose
+    /// server never answers.
+    fn patient() -> Policy {
+        Policy {
+            attempt: Duration::from_secs(10),
+            deadline: Duration::from_secs(10),
+            backoff: Duration::from_millis(20),
+        }
+    }
+
     fn client(server: &TestServer) -> Client {
+        client_with(server, patient())
+    }
+
+    fn client_with(server: &TestServer, policy: Policy) -> Client {
         Client::with_policy(
             server.url.clone(),
             MachineToken::from_text_for_test(TOKEN),
             "mac:w-build-3".parse().unwrap(),
             None,
-            fast(),
+            policy,
         )
     }
 
@@ -793,7 +815,7 @@ mod tests {
             MachineToken::from_text_for_test(TOKEN),
             "mac:w-build-3".parse().unwrap(),
             Some(AgentKind::Claude),
-            fast(),
+            patient(),
         );
         let got: serde_json::Value = c
             .read("/ready", &[("label", "a b&c"), ("limit", "20")])
@@ -918,16 +940,31 @@ mod tests {
 
     #[test]
     fn a_timeout_is_retried_with_the_same_key() {
-        let server = TestServer::start(vec![Act::Stall(Duration::from_millis(700)), ok("{}")]);
-        let _: serde_json::Value = client(&server)
+        // The first attempt times out, whatever the host's load: the server says nothing
+        // for far longer than an attempt. Every later connection is answered, and an attempt
+        // that a loaded host makes time out too is retried in its turn, so the test needs
+        // no answer to come within 250 ms; only the deadline is long.
+        let stall = Act::Stall(Duration::from_secs(30));
+        let server = TestServer::start(
+            std::iter::once(stall)
+                .chain(std::iter::repeat_n(ok("{}"), 16))
+                .collect(),
+        );
+        let policy = Policy {
+            deadline: Duration::from_secs(10),
+            ..fast()
+        };
+        let _: serde_json::Value = client_with(&server, policy)
             .write(Method::Post, "/tasks/uwb-1/close", &serde_json::json!({}))
             .unwrap();
         let seen = server.seen();
-        assert_eq!(seen.len(), 2);
-        assert_eq!(
-            seen[0].headers["idempotency-key"],
-            seen[1].headers["idempotency-key"]
-        );
+        assert!(seen.len() >= 2, "{} requests", seen.len());
+        for s in &seen {
+            assert_eq!(
+                s.headers["idempotency-key"],
+                seen[0].headers["idempotency-key"]
+            );
+        }
     }
 
     #[test]
@@ -985,7 +1022,7 @@ mod tests {
     fn a_server_that_never_answers_is_unreachable_at_the_deadline_after_retries() {
         let server = TestServer::start(vec![Act::Hang; 64]);
         let start = Instant::now();
-        let e = client(&server)
+        let e = client_with(&server, fast())
             .write::<_, serde_json::Value>(Method::Post, "/tasks", &serde_json::json!({}))
             .unwrap_err();
         let took = start.elapsed();
@@ -1060,9 +1097,9 @@ mod tests {
         listen_on(addr).map(|listener| drop(TestServer::on(listener, vec![unauthorized])))
     }
 
-    /// How a call of whatever is at `addr` ended.
-    fn call(addr: SocketAddr) -> ClientError {
-        client_at(addr, fast())
+    /// How a call of whatever is at `addr` ended, under `policy`.
+    fn call(addr: SocketAddr, policy: Policy) -> ClientError {
+        client_at(addr, policy)
             .read::<serde_json::Value>("/status", &[])
             .unwrap_err()
     }
@@ -1082,13 +1119,14 @@ mod tests {
             })
             .find(|&freed| a_listener_comes_for(freed).is_ok())
             .expect("a freed port can be bound again");
-        let e = call(freed);
+        // A listener answers, so no timer may run out before it does (see [`patient`]).
+        let e = call(freed, patient());
         assert_eq!(e.exit_code(), ExitCode::Unauthorized, "{e}");
         // A held port: the listener is turned away, and the connection is still refused.
         let held = RefusingPort::hold();
         let came = a_listener_comes_for(held.addr());
         assert_eq!(came.map_err(|e| e.kind()), Err(ErrorKind::AddrInUse));
-        let e = call(held.addr());
+        let e = call(held.addr(), fast());
         assert_eq!(e.exit_code(), ExitCode::Unreachable, "{e}");
         assert!(is_refusal(&e), "{e:?}");
     }
@@ -1250,7 +1288,8 @@ mod tests {
         assert_eq!(e.exit_code(), ExitCode::Busy, "{e}");
         assert!(matches!(e, ClientError::Server(_)), "{e}");
         assert_eq!(server.seen().len(), 1);
-        assert!(start.elapsed() < Duration::from_millis(500));
+        // Waiting out `Retry-After: 1` would take a second at least.
+        assert!(start.elapsed() < Duration::from_secs(1));
     }
 
     /// The version headers `musterd` sends on every response.
