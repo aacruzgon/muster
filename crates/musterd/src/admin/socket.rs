@@ -348,8 +348,10 @@ async fn claim(path: &Path) -> Result<(UnixListener, SocketFile), SocketError> {
 /// removes the socket on drop unless another file has taken its place.
 #[derive(Debug)]
 pub(crate) struct BoundSocket {
-    listener: UnixListener,
+    // Fields drop in declaration order. Unlink while the listener is still open so a
+    // new server can't replace the socket between the old guard's check and unlink.
     _file: SocketFile,
+    listener: UnixListener,
 }
 
 /// Binds the admin socket at `path`, replacing a stale socket and waiting while another
