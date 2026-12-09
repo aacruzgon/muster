@@ -167,12 +167,12 @@ fn write_line(out: &mut impl Write, line: fmt::Arguments<'_>) -> Result<(), Admi
     writeln!(out, "{line}").map_err(AdminError::Output)
 }
 
-/// Refuses while `musterd` runs, which its admin socket answering shows.
-async fn require_stopped(env: &Env) -> Result<(), AdminError> {
+/// Refuses while `musterd` holds its admin socket lock.
+fn require_stopped(env: &Env) -> Result<(), AdminError> {
     let socket = socket::path_in(env)?;
-    match socket::probe(&socket).await? {
-        socket::Probe::Silent => Ok(()),
-        socket::Probe::Answers => Err(AdminError::MusterdRunning { socket }),
+    match socket::probe(&socket)? {
+        socket::Probe::Stopped => Ok(()),
+        socket::Probe::Running => Err(AdminError::MusterdRunning { socket }),
     }
 }
 

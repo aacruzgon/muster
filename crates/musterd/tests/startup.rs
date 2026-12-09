@@ -14,6 +14,7 @@
 //! Ports: SurrealDB's come from the testkit's block (23000 to 24499), as does `musterd`'s
 //! listener here; the proxy's and the refusing port's from the operating system.
 
+use std::fs::{File, TryLockError};
 use std::io::{Read as _, Write as _};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
@@ -986,74 +987,88 @@ fn a_second_musterd_waits_for_a_live_socket_before_connecting_to_surrealdb() {
 
         let dir = tempfile::tempdir().unwrap();
         let tokens_path = dir.path().join("state/machine-tokens.toml");
-        let bind = SocketAddr::from((Ipv4Addr::LOCALHOST, block_port()));
-        let config = dir.path().join("musterd.toml");
-        std::fs::write(&config, config_text(bind, &url, &tokens_path)).unwrap();
         let credentials = dir.path().join("credentials");
         std::fs::create_dir(&credentials).unwrap();
         std::fs::write(credentials.join("musterd.pass"), format!("{password}\n")).unwrap();
         let runtime_dir = dir.path().join("run");
         let socket_path = runtime_dir.join("musterd/admin.sock");
-        std::fs::create_dir_all(socket_path.parent().unwrap()).unwrap();
-
-        // A live listener already holds the admin socket.
-        let live_listener = StdUnixListener::bind(&socket_path).unwrap();
-        let original_inode = std::fs::symlink_metadata(&socket_path).unwrap().ino();
-
-        let mut child = ChildGuard(
-            Command::new(env!("CARGO_BIN_EXE_musterd"))
+        let serve = |config: &Path| {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_musterd"));
+            command
                 .arg("--config")
-                .arg(&config)
+                .arg(config)
                 .arg("serve")
                 .env("CREDENTIALS_DIRECTORY", &credentials)
                 .env("XDG_RUNTIME_DIR", &runtime_dir)
                 .env("RUST_LOG", "info")
                 .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
+                .stdout(Stdio::null());
+            command
+        };
+
+        // A real daemon holds the lock. It connects directly, so the proxy below sees
+        // only the second daemon's connections.
+        let first_bind = SocketAddr::from((Ipv4Addr::LOCALHOST, block_port()));
+        let first_config = dir.path().join("first.toml");
+        let direct_url = format!("ws://{}", server.address());
+        std::fs::write(
+            &first_config,
+            config_text(first_bind, &direct_url, &tokens_path),
+        )
+        .unwrap();
+        let mut first = ChildGuard(serve(&first_config).stderr(Stdio::piped()).spawn().unwrap());
+        wait_for_tcp_listener(first_bind, &mut first);
+        let lock = File::open(socket_path.with_added_extension("lock")).unwrap();
+        assert!(matches!(
+            lock.try_lock_shared(),
+            Err(TryLockError::WouldBlock)
+        ));
+        let original_inode = std::fs::symlink_metadata(&socket_path).unwrap().ino();
+
+        let bind = SocketAddr::from((Ipv4Addr::LOCALHOST, block_port()));
+        let config = dir.path().join("second.toml");
+        std::fs::write(&config, config_text(bind, &url, &tokens_path)).unwrap();
+        let log_path = dir.path().join("second-musterd.log");
+        let mut child = ChildGuard(
+            serve(&config)
+                .stderr(std::fs::File::create(&log_path).unwrap())
                 .spawn()
                 .unwrap(),
         );
 
-        // Wait briefly: musterd must not take the live socket and must not connect yet.
-        tokio::time::sleep(Duration::from_millis(600)).await;
+        // Observe the claim attempt before testing that it could not take the socket.
+        let waiting = "the admin socket lock is held";
+        let log = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let log = std::fs::read_to_string(&log_path).unwrap();
+                if log.contains(waiting) || log.contains("admin socket listening") {
+                    break log;
+                }
+                assert!(child.0.try_wait().unwrap().is_none(), "{log}");
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("musterd never reported its admin socket claim");
+        assert!(first.0.try_wait().unwrap().is_none());
         assert!(child.0.try_wait().unwrap().is_none());
         assert_eq!(
             std::fs::symlink_metadata(&socket_path).unwrap().ino(),
             original_inode,
-            "a live admin socket is never replaced"
+            "a live admin socket is never replaced: {log}"
         );
+        assert!(log.contains(waiting), "{log}");
         assert_eq!(
             proxy.connections(),
             0,
             "musterd waits for the live admin socket before connecting to SurrealDB"
         );
 
-        // Once the live listener drops (leaving a stale socket), musterd claims it,
-        // connects to SurrealDB and serves.
-        drop(live_listener);
-        child = tokio::task::spawn_blocking(move || {
-            let deadline = Instant::now() + Duration::from_secs(15);
-            loop {
-                if let Some(status) = child.0.try_wait().unwrap() {
-                    let log = child.stop();
-                    panic!("musterd exited ({status}): {log}");
-                }
-                if TcpStream::connect_timeout(&bind, Duration::from_millis(100)).is_ok() {
-                    break;
-                }
-                if Instant::now() > deadline {
-                    let log = child.stop();
-                    panic!("musterd never took over after the live socket stopped: {log}");
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            child
-        })
-        .await
-        .unwrap();
+        // Killing the first daemon releases its lock and leaves the stale socket behind.
+        // The second can now take over and connect to SurrealDB.
+        let _log = first.stop();
+        wait_for_tcp_listener(bind, &mut child);
         assert!(proxy.connections() >= 1);
-        let _log = child.stop();
     });
 }
 

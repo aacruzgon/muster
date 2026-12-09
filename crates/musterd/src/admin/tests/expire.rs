@@ -83,13 +83,13 @@ async fn direct_ends_live_leases_as_expired() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn direct_refuses_while_the_admin_socket_answers() {
+async fn direct_refuses_while_the_admin_socket_lock_is_held() {
     let Some((server, rig)) = migrated().await else {
         return;
     };
     let store = store(&rig, &server).await;
     let [one, ..] = claimed(&store).await;
-    let _listener = rig.fake_socket();
+    let _lock = rig.hold_socket_lock();
     let error = rig.run(DIRECT).await.err();
     assert!(
         matches!(error, AdminError::MusterdRunning { .. }),

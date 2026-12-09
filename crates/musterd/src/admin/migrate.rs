@@ -30,7 +30,7 @@ const EXPORT_DIRECTORY: &str = ".local/share/muster/exports";
 
 /// Runs `migrate`.
 pub(crate) async fn run(setup: &Setup, env: &Env, out: &mut impl Write) -> Result<(), AdminError> {
-    require_stopped(env).await?;
+    require_stopped(env)?;
     let password = setup.password(MUSTER_ADMIN)?;
     // Signed in first, so a database that doesn't answer, or refuses the password, is exit
     // 6 as for the other commands that connect to it, and no export is begun.
