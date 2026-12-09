@@ -481,6 +481,40 @@ async fn readyz_fails_when_the_database_doesnt_answer_within_500_ms() {
 }
 
 #[tokio::test]
+async fn startup_holds_readiness_and_writes_before_the_guard_is_polled() {
+    let h = harness(StatusIs::Ready(1));
+    // Complete precisely the preparation that serve_with_store awaits before polling any
+    // background future or binding a listener. The reaper hasn't been polled at all.
+    prepare_to_serve(&h.state).await;
+    let response = h
+        .app
+        .clone()
+        .oneshot(request(MAC, "/readyz", &[]))
+        .await
+        .unwrap();
+    let (status, _, problem) = problem_of(response).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(problem.code(), ExitCode::Busy);
+    let mut write = request(
+        MAC,
+        "/v1/projects",
+        &[
+            ("authorization", "Bearer mac-token"),
+            ("muster-agent", "mac:worker"),
+            ("idempotency-key", "\"startup-project\""),
+            ("content-type", "application/json"),
+        ],
+    );
+    *write.method_mut() = axum::http::Method::POST;
+    *write.body_mut() = Body::from(r#"{"key":"test","name":"Test"}"#);
+    let response = h.app.oneshot(write).await.unwrap();
+    let (status, _, problem) = problem_of(response).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(problem.code(), ExitCode::Busy);
+    assert_eq!(h.state.store().other_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn readyz_fails_while_the_clock_is_behind_the_change_feed() {
     let h = harness(StatusIs::Ready(1));
     h.state.vitals().set_clock(ClockState::BehindFeed);
