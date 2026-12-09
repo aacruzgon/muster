@@ -1,0 +1,3163 @@
+//! API contract tests against `openapi.yaml` (roadmap T3; ADR 0002).
+//!
+//! Every operation declared in the committed OpenAPI 3.2.0 specification is exercised
+//! against a running `musterd` HTTP server over a real loopback TCP socket (`MemStore` +
+//! `MemClock`). Every response — status code, declared headers, media type, body, error
+//! problem details, and streamed item schemas — is validated directly against the parsed
+//! `openapi.yaml` using `jsonschema` (Draft 2020-12, with format assertions enabled).
+//!
+//! # Guarantees
+//!
+//! - **Undeclared responses fail:** a status code not declared on the operation (or an error
+//!   status outside the documented `Problem` set), a wrong `Content-Type`, a non-empty body
+//!   on `204`, a missing version/error header, or any JSON Schema violation fails validation.
+//! - **Completeness:** `every_spec_operation_is_covered_and_validated` enumerates every
+//!   operation in `openapi.yaml` and fails if any operation was not exercised and validated,
+//!   so a newly added endpoint cannot skip contract testing.
+//! - **Spec/server mismatches are explicit:** operations declared in `openapi.yaml` that
+//!   `musterd` does not yet serve (`200` responses for Phase 2/3/4 operations) have their
+//!   live `200` cases marked `#[ignore = "contract mismatch: …"]` rather than silently
+//!   altered, while their auth/error paths and streamed item schemas are still validated.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock};
+
+use axum::body::Body;
+use axum::http::{HeaderMap, Method, Request, StatusCode, header};
+use http_body_util::BodyExt as _;
+use hyper::client::conn::http1;
+use hyper_util::rt::TokioIo;
+use jiff::{SignedDuration, Timestamp};
+use jsonschema::{Registry, Resource, Validator};
+use muster_store::Store as _;
+use muster_testkit::mem::{MemClock, MemStore};
+use musterd::auth::{Auth, FixedPeers, MachineTokens, TokenHash, UserId};
+use musterd::config::Config;
+use musterd::{AppState, ClockState, serve};
+use serde_json::{Map, Value, json};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::oneshot;
+
+/// Synthetic base URI under which the parsed `openapi.yaml` document is registered for
+/// `$ref` resolution in `jsonschema`.
+const SPEC_URI: &str = "urn:muster:openapi";
+
+/// Every HTTP method key an OpenAPI 3.2 Path Item Object may hold.
+const METHOD_KEYS: [&str; 9] = [
+    "get", "put", "post", "delete", "options", "head", "patch", "trace", "query",
+];
+
+/// Operations declared in `openapi.yaml` whose `2xx` handlers are not yet implemented in
+/// `musterd` (Phase 2/3/4). Their live `200` tests are marked `#[ignore = "contract mismatch: …"]`
+/// below; their auth and current `Problem` responses are still validated in the active suite.
+///
+/// Each entry is `(operationId, current_http_status, roadmap_note)`.
+const UNIMPLEMENTED_SUCCESS: [(&str, u16, &str); 6] = [
+    ("doctor", 404, "unrouted in musterd::doctor (roadmap O2)"),
+    ("exportTasks", 503, "stub in routes/later.rs (roadmap B1)"),
+    (
+        "graphTask",
+        503,
+        "stub in routes/later.rs (roadmap Phase 4)",
+    ),
+    (
+        "importTasks",
+        503,
+        "stub in routes/later.rs (roadmap Phase 4)",
+    ),
+    ("listEvents", 503, "stub in routes/later.rs (roadmap R4)"),
+    (
+        "streamEvents",
+        404,
+        "unrouted in musterd::stream (roadmap R4)",
+    ),
+];
+
+/// Valid `(http_status, problem_code, slug, title)` combinations documented in
+/// `components.responses.Problem` and `docs/cli-and-api.md`.
+const PROBLEM_TABLE: [(u16, u64, &str, &str); 9] = [
+    (422, 1, "bad-input", "Bad input or a refused rule"),
+    (404, 2, "not-found", "Not found"),
+    (409, 3, "already-claimed", "Already claimed"),
+    (409, 4, "lease-lost", "Lease lost"),
+    (503, 5, "busy", "Busy, retry later"),
+    (503, 6, "unreachable", "Database unreachable"),
+    (426, 7, "version-mismatch", "Version mismatch"),
+    (401, 8, "unauthorized", "Not authorized"),
+    (500, 9, "internal", "Internal error"),
+];
+
+// ---- OpenAPI 3.2.0 Spec Loader & Validator ------------------------------------------
+
+/// One operation extracted from `openapi.yaml`.
+#[derive(Debug, Clone)]
+struct SpecOperation {
+    method: String,
+    path: String,
+    /// JSON Pointer into `openapi.yaml`, e.g. `/paths/~1v1~1tasks/post`.
+    pointer: String,
+}
+
+/// The parsed `openapi.yaml` document and its compiled JSON Schema 2020-12 validators.
+struct OpenApiContract {
+    doc: Value,
+    operations: BTreeMap<String, SpecOperation>,
+    /// Pre-compiled validators keyed by JSON Pointer inside `openapi.yaml`.
+    validators: BTreeMap<String, Validator>,
+}
+
+static CONTRACT: LazyLock<OpenApiContract> = LazyLock::new(OpenApiContract::load);
+
+impl OpenApiContract {
+    /// Reads and parses the repository's `openapi.yaml` and compiles every response,
+    /// item, content, request-body, and header schema it declares under Draft 2020-12.
+    fn load() -> Self {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../openapi.yaml");
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+        assert_eq!(
+            text.lines().next(),
+            Some("openapi: 3.2.0"),
+            "openapi.yaml must declare OpenAPI 3.2.0 on its first line"
+        );
+        let doc: Value = yaml_serde::from_str(&text)
+            .unwrap_or_else(|e| panic!("failed to parse openapi.yaml as YAML: {e}"));
+        assert_eq!(doc["openapi"], "3.2.0", "openapi version mismatch");
+
+        // Verify the documented Problem status table agrees with `components.responses.Problem`.
+        let problem_desc = doc
+            .pointer("/components/responses/Problem/description")
+            .and_then(Value::as_str)
+            .expect("components.responses.Problem must have a description");
+        for (status, code, _, title) in PROBLEM_TABLE {
+            let entry = format!("{status} (code {code}, {title})");
+            assert!(
+                problem_desc.contains(&entry),
+                "openapi.yaml Problem description missing {entry:?}: {problem_desc}"
+            );
+        }
+
+        // Discover every operation in `paths`.
+        let mut operations = BTreeMap::new();
+        let paths = doc["paths"]
+            .as_object()
+            .expect("openapi.yaml must define paths");
+        for (raw_path, item) in paths {
+            let item_obj = item
+                .as_object()
+                .unwrap_or_else(|| panic!("{raw_path}: path item must be an object"));
+            for (key, op) in item_obj {
+                assert!(
+                    METHOD_KEYS.contains(&key.as_str()),
+                    "{raw_path}: unexpected path item key {key}"
+                );
+                let id = op["operationId"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("{key} {raw_path}: missing operationId"))
+                    .to_owned();
+                let pointer = format!("/paths/{}/{key}", escape_pointer(raw_path));
+                let prev = operations.insert(
+                    id.clone(),
+                    SpecOperation {
+                        method: key.to_ascii_uppercase(),
+                        path: raw_path.clone(),
+                        pointer,
+                    },
+                );
+                assert!(prev.is_none(), "duplicate operationId {id} in openapi.yaml");
+            }
+        }
+
+        let mut contract = Self {
+            doc,
+            operations,
+            validators: BTreeMap::new(),
+        };
+        contract.compile_all_validators();
+        contract
+    }
+
+    fn compile_all_validators(&mut self) {
+        let mut pointers = BTreeSet::new();
+
+        // Component header schemas.
+        if let Some(headers) = self
+            .doc
+            .pointer("/components/headers")
+            .and_then(Value::as_object)
+        {
+            for name in headers.keys() {
+                let ptr = format!("/components/headers/{}/schema", escape_pointer(name));
+                if self.doc.pointer(&ptr).is_some() {
+                    pointers.insert(ptr);
+                }
+            }
+        }
+
+        // Component response content schemas (e.g. `Problem`).
+        if let Some(responses) = self
+            .doc
+            .pointer("/components/responses")
+            .and_then(Value::as_object)
+        {
+            for name in responses.keys() {
+                let resp_ptr = format!("/components/responses/{}", escape_pointer(name));
+                self.collect_response_schema_pointers(&resp_ptr, &mut pointers);
+            }
+        }
+
+        // Every operation's requestBody and responses.
+        let op_pointers: Vec<String> = self
+            .operations
+            .values()
+            .map(|op| op.pointer.clone())
+            .collect();
+        for op_ptr in op_pointers {
+            let req_content_ptr = format!("{op_ptr}/requestBody/content");
+            self.collect_content_schema_pointers(&req_content_ptr, &mut pointers);
+
+            let responses_ptr = format!("{op_ptr}/responses");
+            if let Some(responses) = self.doc.pointer(&responses_ptr).and_then(Value::as_object) {
+                let status_keys: Vec<String> = responses.keys().cloned().collect();
+                for status in status_keys {
+                    let resp_ptr = format!("{responses_ptr}/{}", escape_pointer(&status));
+                    self.collect_response_schema_pointers(&resp_ptr, &mut pointers);
+                }
+            }
+        }
+
+        let registry = Registry::new()
+            .add(SPEC_URI, Resource::from_contents(self.doc.clone()))
+            .expect("register openapi.yaml resource")
+            .prepare()
+            .expect("prepare openapi.yaml registry");
+        for ptr in pointers {
+            let compiled = Self::build_validator(&registry, &ptr);
+            self.validators.insert(ptr, compiled);
+        }
+    }
+
+    fn collect_response_schema_pointers(&self, resp_ptr: &str, out: &mut BTreeSet<String>) {
+        let Some(resp) = self.doc.pointer(resp_ptr) else {
+            return;
+        };
+        let resolved_ptr = match resp["$ref"].as_str() {
+            Some(reference) => reference
+                .strip_prefix('#')
+                .unwrap_or_else(|| panic!("external $ref not supported: {reference}"))
+                .to_owned(),
+            None => resp_ptr.to_owned(),
+        };
+        let content_ptr = format!("{resolved_ptr}/content");
+        self.collect_content_schema_pointers(&content_ptr, out);
+
+        // Inline header schemas on the response (if any).
+        let headers_ptr = format!("{resolved_ptr}/headers");
+        if let Some(headers) = self.doc.pointer(&headers_ptr).and_then(Value::as_object) {
+            for (name, hdr) in headers {
+                if hdr.get("$ref").is_none() {
+                    let ptr = format!("{headers_ptr}/{}/schema", escape_pointer(name));
+                    if self.doc.pointer(&ptr).is_some() {
+                        out.insert(ptr);
+                    }
+                }
+            }
+        }
+    }
+
+    fn collect_content_schema_pointers(&self, content_ptr: &str, out: &mut BTreeSet<String>) {
+        let Some(content) = self.doc.pointer(content_ptr).and_then(Value::as_object) else {
+            return;
+        };
+        for (media, media_obj) in content {
+            let media_ptr = format!("{content_ptr}/{}", escape_pointer(media));
+            if media_obj.get("schema").is_some() {
+                out.insert(format!("{media_ptr}/schema"));
+            }
+            if let Some(item_schema) = media_obj.get("itemSchema") {
+                let item_ptr = format!("{media_ptr}/itemSchema");
+                out.insert(item_ptr.clone());
+                // OpenAPI 3.2 SSE: `itemSchema.properties.<field>.contentSchema`
+                if let Some(props) = item_schema.get("properties").and_then(Value::as_object) {
+                    for (prop_name, prop_schema) in props {
+                        if prop_schema.get("contentSchema").is_some() {
+                            out.insert(format!(
+                                "{item_ptr}/properties/{}/contentSchema",
+                                escape_pointer(prop_name)
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn build_validator(registry: &Registry<'_>, pointer: &str) -> Validator {
+        let fragment = encode_uri_fragment(pointer);
+        let wrapper = json!({ "$ref": format!("{SPEC_URI}#{fragment}") });
+        jsonschema::draft202012::options()
+            .should_validate_formats(true)
+            .with_registry(registry)
+            .build(&wrapper)
+            .unwrap_or_else(|e| panic!("failed to compile Draft 2020-12 schema at {pointer}: {e}"))
+    }
+
+    fn validator(&self, pointer: &str) -> &Validator {
+        self.validators
+            .get(pointer)
+            .unwrap_or_else(|| panic!("no compiled validator for pointer {pointer}"))
+    }
+
+    /// Resolves a `$ref` object (if present) into its JSON Pointer inside `openapi.yaml`.
+    fn resolve_pointer<'a>(&'a self, ptr: &str) -> (String, &'a Value) {
+        let value = self
+            .doc
+            .pointer(ptr)
+            .unwrap_or_else(|| panic!("missing spec node at {ptr}"));
+        if let Some(reference) = value["$ref"].as_str() {
+            let target = reference
+                .strip_prefix('#')
+                .unwrap_or_else(|| panic!("external $ref not supported: {reference}"));
+            let resolved = self
+                .doc
+                .pointer(target)
+                .unwrap_or_else(|| panic!("unresolved $ref {reference}"));
+            (target.to_owned(), resolved)
+        } else {
+            (ptr.to_owned(), value)
+        }
+    }
+
+    /// Asserts that `req`'s HTTP method and path match `op_id`'s declaration in `openapi.yaml`.
+    fn assert_request_matches_operation(&self, op_id: &str, req: &Req) {
+        let op = self
+            .operations
+            .get(op_id)
+            .unwrap_or_else(|| panic!("unknown operationId {op_id}"));
+        assert_eq!(
+            req.method.as_str(),
+            op.method,
+            "{op_id}: request method {} != spec method {}",
+            req.method,
+            op.method
+        );
+        let actual_path = req.uri.split('?').next().unwrap_or(&req.uri);
+        assert!(
+            path_matches_template(actual_path, &op.path),
+            "{op_id}: request path {actual_path:?} does not match spec template {:?}",
+            op.path
+        );
+    }
+
+    /// Validates a JSON request body against an operation's declared `requestBody` schema.
+    fn validate_request_body(&self, op_id: &str, media: &str, body: &Value) -> Result<(), String> {
+        let op = self
+            .operations
+            .get(op_id)
+            .ok_or_else(|| format!("unknown operationId {op_id}"))?;
+        let ptr = format!(
+            "{}/requestBody/content/{}/schema",
+            op.pointer,
+            escape_pointer(media)
+        );
+        validate_json(self.validator(&ptr), body, &format!("{op_id} request body"))
+    }
+
+    /// Validates an HTTP response against `openapi.yaml` for `op_id`.
+    ///
+    /// Checks:
+    /// 1. The HTTP status is explicitly declared on the operation (or, for 4xx/5xx, maps to
+    ///    `default` AND is one of the HTTP statuses documented by `Problem`).
+    /// 2. Declared response headers are present where required and conform to their schemas.
+    /// 3. For `204` / content-less responses, the body is empty.
+    /// 4. For responses with `content`, `Content-Type` matches a declared media type and the
+    ///    body (JSON `schema`, NDJSON `itemSchema`, or SSE `itemSchema` + `contentSchema`)
+    ///    validates against Draft 2020-12 with format assertions.
+    /// 5. For `Problem` responses, `status`, `code`, `type`, `title`, `Retry-After`, and
+    ///    `WWW-Authenticate` all agree with the spec.
+    fn validate_response(
+        &self,
+        op_id: &str,
+        reply: &Reply,
+        expect_schema_version: bool,
+    ) -> Result<(), String> {
+        let op = self
+            .operations
+            .get(op_id)
+            .ok_or_else(|| format!("unknown operationId {op_id}"))?;
+        let status_code = reply.status.as_u16();
+        let status_key = status_code.to_string();
+        let responses_ptr = format!("{}/responses", op.pointer);
+        let responses = self
+            .doc
+            .pointer(&responses_ptr)
+            .and_then(Value::as_object)
+            .ok_or_else(|| format!("{op_id}: spec has no responses object"))?;
+
+        let (resp_ptr, is_default_problem) = if responses.contains_key(&status_key) {
+            (
+                format!("{responses_ptr}/{}", escape_pointer(&status_key)),
+                false,
+            )
+        } else if (400..=599).contains(&status_code) && responses.contains_key("default") {
+            let allowed_error = PROBLEM_TABLE.iter().any(|(s, ..)| *s == status_code);
+            if !allowed_error {
+                return Err(format!(
+                    "{op_id}: HTTP {status_code} is not declared on the operation or in Problem's documented statuses"
+                ));
+            }
+            (format!("{responses_ptr}/default"), true)
+        } else {
+            return Err(format!(
+                "{op_id}: HTTP {status_code} is not declared in openapi.yaml (declared: {:?})",
+                responses.keys().collect::<Vec<_>>()
+            ));
+        };
+
+        let (resolved_resp_ptr, resp_obj) = self.resolve_pointer(&resp_ptr);
+
+        // 1. Validate response headers declared by the spec.
+        self.validate_headers(
+            op_id,
+            status_code,
+            &resolved_resp_ptr,
+            resp_obj,
+            &reply.headers,
+            expect_schema_version,
+        )?;
+
+        // 2. Validate response body & Content-Type.
+        let Some(content_obj) = resp_obj.get("content").and_then(Value::as_object) else {
+            if !reply.bytes.is_empty() {
+                return Err(format!(
+                    "{op_id} HTTP {status_code}: spec declares no content, but body has {} bytes",
+                    reply.bytes.len()
+                ));
+            }
+            return Ok(());
+        };
+
+        let media_type = content_type_essence(&reply.headers).ok_or_else(|| {
+            format!("{op_id} HTTP {status_code}: missing or invalid Content-Type header")
+        })?;
+        let Some(media_obj) = content_obj.get(media_type) else {
+            return Err(format!(
+                "{op_id} HTTP {status_code}: Content-Type {media_type:?} not declared in spec (declared: {:?})",
+                content_obj.keys().collect::<Vec<_>>()
+            ));
+        };
+
+        let media_ptr = format!("{resolved_resp_ptr}/content/{}", escape_pointer(media_type));
+        if media_obj.get("schema").is_some() {
+            let body_json: Value = serde_json::from_slice(&reply.bytes).map_err(|e| {
+                format!(
+                    "{op_id} HTTP {status_code}: body is not valid JSON ({e}): {}",
+                    reply.text()
+                )
+            })?;
+            let schema_ptr = format!("{media_ptr}/schema");
+            validate_json(
+                self.validator(&schema_ptr),
+                &body_json,
+                &format!("{op_id} HTTP {status_code} body"),
+            )?;
+            if is_default_problem || media_type == "application/problem+json" {
+                validate_problem_invariants(op_id, status_code, &reply.headers, &body_json)?;
+            }
+        } else if media_obj.get("itemSchema").is_some() {
+            let item_ptr = format!("{media_ptr}/itemSchema");
+            match media_type {
+                "application/x-ndjson" => {
+                    self.validate_ndjson(op_id, &item_ptr, &reply.bytes)?;
+                }
+                "text/event-stream" => {
+                    self.validate_sse(op_id, &item_ptr, &reply.bytes)?;
+                }
+                other => {
+                    return Err(format!(
+                        "{op_id}: unsupported streamed media type {other:?}"
+                    ));
+                }
+            }
+        } else {
+            return Err(format!(
+                "{op_id} HTTP {status_code}: media type {media_type:?} has neither schema nor itemSchema"
+            ));
+        }
+
+        Ok(())
+    }
+
+    fn validate_headers(
+        &self,
+        op_id: &str,
+        status_code: u16,
+        resolved_resp_ptr: &str,
+        resp_obj: &Value,
+        actual: &HeaderMap,
+        expect_schema_version: bool,
+    ) -> Result<(), String> {
+        let Some(declared_headers) = resp_obj.get("headers").and_then(Value::as_object) else {
+            return Ok(());
+        };
+        for name in declared_headers.keys() {
+            let hdr_ptr = format!("{resolved_resp_ptr}/headers/{}", escape_pointer(name));
+            let (resolved_hdr_ptr, hdr_obj) = self.resolve_pointer(&hdr_ptr);
+
+            // Mandatory version headers on every response (docs/cli-and-api.md, "Versions").
+            let must_be_present = hdr_obj["required"].as_bool().unwrap_or(false)
+                || name.eq_ignore_ascii_case("Muster-API-Version")
+                || name.eq_ignore_ascii_case("Muster-Min-CLI-Version")
+                || (expect_schema_version && name.eq_ignore_ascii_case("Muster-Schema-Version"));
+
+            let values: Vec<_> = actual.get_all(name.as_str()).iter().collect();
+            if values.is_empty() {
+                if must_be_present {
+                    return Err(format!(
+                        "{op_id} HTTP {status_code}: missing required declared header {name}"
+                    ));
+                }
+                continue;
+            }
+            if values.len() > 1 {
+                return Err(format!(
+                    "{op_id} HTTP {status_code}: header {name} appeared {} times",
+                    values.len()
+                ));
+            }
+            let raw = values[0].to_str().map_err(|_| {
+                format!("{op_id} HTTP {status_code}: header {name} is not valid ASCII/UTF-8")
+            })?;
+
+            let schema_ptr = format!("{resolved_hdr_ptr}/schema");
+            if let Some(schema_obj) = self.doc.pointer(&schema_ptr) {
+                let coerced = coerce_header_value(raw, schema_obj).map_err(|e| {
+                    format!("{op_id} HTTP {status_code}: header {name}={raw:?} {e}")
+                })?;
+                validate_json(
+                    self.validator(&schema_ptr),
+                    &coerced,
+                    &format!("{op_id} HTTP {status_code} header {name}"),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_ndjson(&self, op_id: &str, item_ptr: &str, bytes: &[u8]) -> Result<(), String> {
+        let text = std::str::from_utf8(bytes)
+            .map_err(|e| format!("{op_id}: NDJSON body is not UTF-8: {e}"))?;
+        if text.is_empty() {
+            return Ok(());
+        }
+        let validator = self.validator(item_ptr);
+        let trimmed = text.strip_suffix('\n').unwrap_or(text);
+        for (idx, line) in trimmed.split('\n').enumerate() {
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            if line.trim().is_empty() {
+                return Err(format!("{op_id}: blank NDJSON line at line {}", idx + 1));
+            }
+            let item: Value = serde_json::from_str(line)
+                .map_err(|e| format!("{op_id}: invalid JSON on NDJSON line {}: {e}", idx + 1))?;
+            validate_json(
+                validator,
+                &item,
+                &format!("{op_id} NDJSON line {}", idx + 1),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn validate_sse(&self, op_id: &str, item_ptr: &str, bytes: &[u8]) -> Result<(), String> {
+        let text = std::str::from_utf8(bytes)
+            .map_err(|e| format!("{op_id}: SSE stream is not UTF-8: {e}"))?;
+        let item_validator = self.validator(item_ptr);
+        let item_schema = self
+            .doc
+            .pointer(item_ptr)
+            .ok_or_else(|| format!("{op_id}: missing SSE itemSchema at {item_ptr}"))?;
+
+        let events = parse_sse_events(text);
+        for (idx, event_obj) in events.iter().enumerate() {
+            let event_val = Value::Object(event_obj.clone());
+            validate_json(
+                item_validator,
+                &event_val,
+                &format!("{op_id} SSE event {}", idx + 1),
+            )?;
+
+            // Draft 2020-12 treats `contentMediaType` + `contentSchema` as annotations,
+            // so validate embedded JSON content explicitly.
+            if let Some(props) = item_schema.get("properties").and_then(Value::as_object) {
+                for (prop_name, prop_schema) in props {
+                    if prop_schema.get("contentMediaType").and_then(Value::as_str)
+                        == Some("application/json")
+                        && prop_schema.get("contentSchema").is_some()
+                        && let Some(raw_str) = event_obj.get(prop_name).and_then(Value::as_str)
+                    {
+                        let inner: Value = serde_json::from_str(raw_str).map_err(|e| {
+                            format!(
+                                "{op_id} SSE event {}: field {prop_name:?} is not valid JSON ({e}): {raw_str:?}",
+                                idx + 1
+                            )
+                        })?;
+                        let content_ptr = format!(
+                            "{item_ptr}/properties/{}/contentSchema",
+                            escape_pointer(prop_name)
+                        );
+                        validate_json(
+                            self.validator(&content_ptr),
+                            &inner,
+                            &format!("{op_id} SSE event {} {prop_name} contentSchema", idx + 1),
+                        )?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn validate_problem_invariants(
+    op_id: &str,
+    http_status: u16,
+    headers: &HeaderMap,
+    body: &Value,
+) -> Result<(), String> {
+    let body_status = body["status"]
+        .as_u64()
+        .ok_or_else(|| format!("{op_id} HTTP {http_status}: Problem.status must be an integer"))?;
+    if body_status != u64::from(http_status) {
+        return Err(format!(
+            "{op_id} HTTP {http_status}: Problem.status ({body_status}) disagrees with HTTP status ({http_status})"
+        ));
+    }
+    let code = body["code"]
+        .as_u64()
+        .ok_or_else(|| format!("{op_id} HTTP {http_status}: Problem.code must be an integer"))?;
+    let Some(&(want_status, _, want_slug, want_title)) =
+        PROBLEM_TABLE.iter().find(|(_, c, ..)| *c == code)
+    else {
+        return Err(format!(
+            "{op_id} HTTP {http_status}: undocumented Problem.code {code}"
+        ));
+    };
+    let want_type = format!("https://muster.local/errors/{want_slug}");
+    if want_status != http_status {
+        return Err(format!(
+            "{op_id}: Problem.code {code} expects HTTP {want_status}, got {http_status}"
+        ));
+    }
+    if body["type"].as_str() != Some(want_type.as_str()) {
+        return Err(format!(
+            "{op_id} HTTP {http_status}: Problem.type {:?} != expected {want_type:?}",
+            body["type"]
+        ));
+    }
+    if body["title"].as_str() != Some(want_title) {
+        return Err(format!(
+            "{op_id} HTTP {http_status}: Problem.title {:?} != expected {want_title:?}",
+            body["title"]
+        ));
+    }
+
+    // Spec-declared conditional headers on Problem responses.
+    let has_retry_after = headers.contains_key(header::RETRY_AFTER);
+    if code == 5 && !has_retry_after {
+        return Err(format!(
+            "{op_id} HTTP {http_status}: Busy (code 5) must include Retry-After header"
+        ));
+    }
+    if code != 5 && has_retry_after {
+        return Err(format!(
+            "{op_id} HTTP {http_status}: non-Busy (code {code}) must not include Retry-After header"
+        ));
+    }
+
+    let www_auth = headers
+        .get(header::WWW_AUTHENTICATE)
+        .and_then(|v| v.to_str().ok());
+    if code == 8 && www_auth != Some("Bearer") {
+        return Err(format!(
+            "{op_id} HTTP {http_status}: Unauthorized (code 8) must include WWW-Authenticate: Bearer, got {www_auth:?}"
+        ));
+    }
+    if code != 8 && www_auth.is_some() {
+        return Err(format!(
+            "{op_id} HTTP {http_status}: non-Unauthorized (code {code}) must not include WWW-Authenticate"
+        ));
+    }
+
+    Ok(())
+}
+
+fn coerce_header_value(raw: &str, schema: &Value) -> Result<Value, String> {
+    match schema["type"].as_str() {
+        Some("integer") => raw
+            .parse::<i64>()
+            .map(Value::from)
+            .map_err(|_| "is not a base-10 integer".to_owned()),
+        Some("boolean") => match raw {
+            "true" => Ok(Value::Bool(true)),
+            "false" => Ok(Value::Bool(false)),
+            _ => Err("is not a boolean".to_owned()),
+        },
+        _ => Ok(Value::String(raw.to_owned())),
+    }
+}
+
+fn validate_json(validator: &Validator, instance: &Value, context: &str) -> Result<(), String> {
+    let errors: Vec<String> = validator
+        .iter_errors(instance)
+        .map(|err| format!("  - {} (at {})", err, err.instance_path()))
+        .collect();
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "{context}: schema validation failed:\n{}\ninstance: {instance}",
+            errors.join("\n")
+        ))
+    }
+}
+
+fn escape_pointer(segment: &str) -> String {
+    segment.replace('~', "~0").replace('/', "~1")
+}
+
+/// Percent-encodes characters that are not allowed unescaped in a URI fragment (RFC 3986),
+/// such as `{` and `}` in OpenAPI path templates like `/v1/tasks/{id}`.
+fn encode_uri_fragment(pointer: &str) -> String {
+    let mut out = String::with_capacity(pointer.len());
+    for byte in pointer.bytes() {
+        let allowed = byte.is_ascii_alphanumeric()
+            || matches!(
+                byte,
+                b'-' | b'.'
+                    | b'_'
+                    | b'~'
+                    | b'/'
+                    | b'!'
+                    | b'$'
+                    | b'&'
+                    | b'\''
+                    | b'('
+                    | b')'
+                    | b'*'
+                    | b'+'
+                    | b','
+                    | b';'
+                    | b'='
+                    | b':'
+                    | b'@'
+                    | b'?'
+            );
+        if allowed {
+            out.push(char::from(byte));
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+fn path_matches_template(actual: &str, template: &str) -> bool {
+    let actual_segs: Vec<&str> = actual.split('/').collect();
+    let tmpl_segs: Vec<&str> = template.split('/').collect();
+    if actual_segs.len() != tmpl_segs.len() {
+        return false;
+    }
+    actual_segs.iter().zip(tmpl_segs.iter()).all(|(a, t)| {
+        if t.starts_with('{') && t.ends_with('}') {
+            !a.is_empty()
+        } else {
+            a == t
+        }
+    })
+}
+
+fn content_type_essence(headers: &HeaderMap) -> Option<&str> {
+    let raw = headers.get(header::CONTENT_TYPE)?.to_str().ok()?;
+    Some(raw.split(';').next()?.trim())
+}
+
+/// Parses a `text/event-stream` payload into SSE event objects (`id`, `data`, `event`).
+fn parse_sse_events(text: &str) -> Vec<Map<String, Value>> {
+    let normalized = text.replace("\r\n", "\n");
+    let mut events = Vec::new();
+    let mut id: Option<String> = None;
+    let mut event_name: Option<String> = None;
+    let mut data_lines: Vec<String> = Vec::new();
+
+    let flush = |id: &mut Option<String>,
+                 event_name: &mut Option<String>,
+                 data_lines: &mut Vec<String>,
+                 out: &mut Vec<Map<String, Value>>| {
+        if id.is_none() && event_name.is_none() && data_lines.is_empty() {
+            return;
+        }
+        let mut obj = Map::new();
+        if let Some(id_val) = id.take() {
+            obj.insert("id".to_owned(), Value::String(id_val));
+        }
+        if let Some(name) = event_name.take() {
+            obj.insert("event".to_owned(), Value::String(name));
+        }
+        if !data_lines.is_empty() {
+            obj.insert("data".to_owned(), Value::String(data_lines.join("\n")));
+            data_lines.clear();
+        }
+        out.push(obj);
+    };
+
+    for line in normalized.lines() {
+        if line.is_empty() {
+            flush(&mut id, &mut event_name, &mut data_lines, &mut events);
+            continue;
+        }
+        if line.starts_with(':') {
+            continue;
+        }
+        let (field, rest) = match line.split_once(':') {
+            Some((f, r)) => (f, r.strip_prefix(' ').unwrap_or(r)),
+            None => (line, ""),
+        };
+        match field {
+            "id" => id = Some(rest.to_owned()),
+            "event" => event_name = Some(rest.to_owned()),
+            "data" => data_lines.push(rest.to_owned()),
+            _ => {}
+        }
+    }
+    flush(&mut id, &mut event_name, &mut data_lines, &mut events);
+    events
+}
+
+// ---- Running musterd Test Rig (Real TCP + HTTP/1.1) ---------------------------------
+
+const OWNER: UserId = UserId(1001);
+const MAC_TOKEN: &str = "contract-mac-token-0123456789abcdef";
+const DEBIAN_TOKEN: &str = "contract-debian-token-fedcba9876543210";
+
+fn t0() -> Timestamp {
+    "2026-11-24T00:00:00Z".parse().unwrap()
+}
+
+fn test_config(bind: SocketAddr) -> Config {
+    Config::parse(
+        &format!(
+            r#"
+bind = "{bind}"
+allowed_peers = ["alans-macbook-pro", "acruzdebian"]
+machine_tokens = "/nonexistent/machine-tokens.toml"
+database_url = "ws://127.0.0.1:8000"
+database_user = "musterd"
+"#
+        ),
+        Path::new("musterd.toml"),
+        None,
+    )
+    .unwrap()
+}
+
+/// A real running `musterd` server bound to an ephemeral loopback port over `MemStore`.
+struct LiveServer {
+    addr: SocketAddr,
+    store: Arc<MemStore>,
+    clock: MemClock,
+    state: AppState<MemStore>,
+    keys: AtomicU64,
+    expect_schema_version: bool,
+    shutdown: Option<oneshot::Sender<()>>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for LiveServer {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown.take() {
+            let _ = tx.send(());
+        }
+        self.handle.abort();
+    }
+}
+
+impl LiveServer {
+    /// Starts `musterd::serve` on `127.0.0.1:0`, initializing `vitals.schema_version` just
+    /// as `prepare_to_serve` does at real server startup.
+    async fn start() -> Self {
+        Self::start_with(
+            FixedPeers::new().with(IpAddr::V4(Ipv4Addr::LOCALHOST), "acruzdebian", Some(OWNER)),
+            true,
+        )
+        .await
+    }
+
+    async fn start_with(peers: FixedPeers, prime_schema_version: bool) -> Self {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind loopback listener");
+        let addr = listener.local_addr().unwrap();
+        let clock = MemClock::new(t0());
+        let store = Arc::new(MemStore::new(clock.clone()));
+        let config = test_config(addr);
+        let auth = Arc::new(Auth::new(
+            peers,
+            &config.allowed_peers,
+            config.bind,
+            Arc::new(MachineTokens::new([
+                ("mac".parse().unwrap(), TokenHash::of(MAC_TOKEN)),
+                ("debian".parse().unwrap(), TokenHash::of(DEBIAN_TOKEN)),
+            ])),
+        ));
+        let shared_clock = clock.clone();
+        let state = AppState::new(Arc::clone(&store), config)
+            .with_clock(Arc::new(move || shared_clock.now()));
+        if prime_schema_version {
+            let db = store.status().await.unwrap();
+            state.vitals().set_schema_version(db.schema_version);
+        }
+        let (tx, rx) = oneshot::channel::<()>();
+        let server_state = state.clone();
+        let handle = tokio::spawn(async move {
+            let _ = serve(listener, server_state, auth, async move {
+                let _ = rx.await;
+            })
+            .await;
+        });
+        Self {
+            addr,
+            store,
+            clock,
+            state,
+            keys: AtomicU64::new(0),
+            expect_schema_version: prime_schema_version,
+            shutdown: Some(tx),
+            handle,
+        }
+    }
+
+    fn advance(&self, by: SignedDuration) {
+        self.clock.advance(by).unwrap();
+    }
+
+    fn fresh_key(&self) -> String {
+        format!("\"contract-{}\"", self.keys.fetch_add(1, Ordering::SeqCst))
+    }
+
+    /// Sends a real HTTP/1.1 request to the running `musterd` over TCP.
+    async fn send(&self, req: Req) -> Reply {
+        self.advance(SignedDuration::from_millis(10));
+        let stream = TcpStream::connect(self.addr)
+            .await
+            .expect("connect to live musterd");
+        let io = TokioIo::new(stream);
+        let (mut sender, conn) = http1::handshake(io)
+            .await
+            .expect("HTTP/1.1 client handshake");
+        let conn_task = tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let mut builder = Request::builder()
+            .method(req.method)
+            .uri(&req.uri)
+            .header(header::HOST, self.addr.to_string());
+        if let Some(token) = &req.token {
+            builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        if let Some(agent) = &req.agent {
+            builder = builder.header("muster-agent", agent);
+        }
+        for key in &req.keys {
+            builder = builder.header("idempotency-key", key);
+        }
+        for (name, value) in &req.headers {
+            builder = builder.header(*name, value);
+        }
+        let body = match req.body {
+            Some(bytes) => Body::from(bytes),
+            None => Body::empty(),
+        };
+        let http_req = builder.body(body).unwrap();
+        let response = sender
+            .send_request(http_req)
+            .await
+            .expect("HTTP request failed");
+        let (parts, body) = response.into_parts();
+        let bytes = body
+            .collect()
+            .await
+            .expect("read response body")
+            .to_bytes()
+            .to_vec();
+        conn_task.abort();
+        Reply {
+            status: parts.status,
+            headers: parts.headers,
+            bytes,
+        }
+    }
+
+    /// Sends a request, asserts the expected HTTP status, and validates the response against
+    /// `openapi.yaml` for `op_id`.
+    async fn check(
+        &self,
+        op_id: &str,
+        req: Req,
+        expected_status: StatusCode,
+        recorder: Option<&mut CoverageRecorder>,
+    ) -> Reply {
+        CONTRACT.assert_request_matches_operation(op_id, &req);
+        let reply = self.send(req).await;
+        CONTRACT
+            .validate_response(op_id, &reply, self.expect_schema_version)
+            .unwrap_or_else(|err| panic!("{err}"));
+        assert_eq!(
+            reply.status,
+            expected_status,
+            "{op_id}: expected HTTP {}, got HTTP {}: {}",
+            expected_status.as_u16(),
+            reply.status.as_u16(),
+            reply.text()
+        );
+        if let Some(rec) = recorder {
+            rec.record(op_id, reply.status.as_u16());
+        }
+        reply
+    }
+}
+
+/// Request builder for `LiveServer`.
+#[derive(Debug, Clone)]
+struct Req {
+    method: Method,
+    uri: String,
+    token: Option<String>,
+    agent: Option<String>,
+    keys: Vec<String>,
+    headers: Vec<(&'static str, String)>,
+    body: Option<Vec<u8>>,
+}
+
+impl Req {
+    fn new(method: Method, uri: impl Into<String>) -> Self {
+        Self {
+            method,
+            uri: uri.into(),
+            token: Some(MAC_TOKEN.to_owned()),
+            agent: Some("mac:contract".to_owned()),
+            keys: Vec::new(),
+            headers: Vec::new(),
+            body: None,
+        }
+    }
+
+    fn get(uri: impl Into<String>) -> Self {
+        Self::new(Method::GET, uri)
+    }
+
+    fn post(uri: impl Into<String>) -> Self {
+        Self::new(Method::POST, uri)
+    }
+
+    fn patch(uri: impl Into<String>) -> Self {
+        Self::new(Method::PATCH, uri)
+    }
+
+    fn delete(uri: impl Into<String>) -> Self {
+        Self::new(Method::DELETE, uri)
+    }
+
+    fn json(mut self, body: &Value) -> Self {
+        self.headers
+            .push(("content-type", "application/json".to_owned()));
+        self.body = Some(serde_json::to_vec(body).unwrap());
+        self
+    }
+
+    fn raw(mut self, body: impl Into<Vec<u8>>) -> Self {
+        self.body = Some(body.into());
+        self
+    }
+
+    fn key(mut self, key: impl Into<String>) -> Self {
+        self.keys.push(key.into());
+        self
+    }
+
+    fn agent(mut self, agent: impl Into<String>) -> Self {
+        self.agent = Some(agent.into());
+        self
+    }
+
+    fn no_agent(mut self) -> Self {
+        self.agent = None;
+        self
+    }
+
+    fn no_token(mut self) -> Self {
+        self.token = None;
+        self
+    }
+
+    fn token(mut self, token: impl Into<String>) -> Self {
+        self.token = Some(token.into());
+        self
+    }
+
+    fn debian(mut self, agent: impl Into<String>) -> Self {
+        self.token = Some(DEBIAN_TOKEN.to_owned());
+        self.agent = Some(agent.into());
+        self
+    }
+
+    fn header(mut self, name: &'static str, value: impl Into<String>) -> Self {
+        self.headers.push((name, value.into()));
+        self
+    }
+}
+
+/// A captured HTTP response.
+#[derive(Debug, Clone)]
+struct Reply {
+    status: StatusCode,
+    headers: HeaderMap,
+    bytes: Vec<u8>,
+}
+
+impl Reply {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.bytes).into_owned()
+    }
+
+    fn json(&self) -> Value {
+        serde_json::from_slice(&self.bytes)
+            .unwrap_or_else(|e| panic!("response body is not JSON ({e}): {}", self.text()))
+    }
+}
+
+/// Tracks every `(operationId, http_status)` pair actually exercised and validated against
+/// the running server.
+#[derive(Debug, Default)]
+struct CoverageRecorder {
+    seen: BTreeMap<String, BTreeSet<u16>>,
+}
+
+impl CoverageRecorder {
+    fn record(&mut self, op_id: &str, status: u16) {
+        self.seen
+            .entry(op_id.to_owned())
+            .or_default()
+            .insert(status);
+    }
+}
+
+// ---- Completeness & Full-Contract Exercise ------------------------------------------
+
+/// Exercises every single operation in `openapi.yaml` against a running `musterd`,
+/// validates every response (status, headers, media type, body) against the spec, and
+/// fails if any operation in `openapi.yaml` has no contract case.
+#[tokio::test]
+async fn every_spec_operation_is_covered_and_validated() {
+    let srv = LiveServer::start().await;
+    let mut rec = CoverageRecorder::default();
+
+    exercise_status_and_projects(&srv, &mut rec).await;
+    exercise_map_repo(&srv, &mut rec).await;
+    let (main_id, target_id, extra_id) = exercise_create_tasks(&srv, &mut rec).await;
+    exercise_links(&srv, &mut rec, &main_id, &target_id, &extra_id).await;
+    exercise_notes_and_reads(&srv, &mut rec, &main_id).await;
+    exercise_edit_and_defer(&srv, &mut rec, &main_id, &extra_id).await;
+    let token1 = exercise_claim_and_edit_conflicts(&srv, &mut rec, &main_id, &target_id).await;
+    let token_takeover = exercise_renew_and_takeover(&srv, &mut rec, &main_id, &token1).await;
+    exercise_release(&srv, &mut rec, &main_id, &token_takeover).await;
+    let (next_id, next_token) = exercise_claim_next(&srv, &mut rec).await;
+    exercise_block_and_unblock(&srv, &mut rec, &next_id, &next_token).await;
+    exercise_close(&srv, &mut rec, &next_id, &extra_id).await;
+    exercise_duplicate_and_reopen(&srv, &mut rec, &main_id, &next_id).await;
+    exercise_show(&srv, &mut rec, &main_id).await;
+    exercise_subscriptions(&srv, &mut rec).await;
+    exercise_unimplemented_error_paths(&srv, &mut rec, &main_id).await;
+    assert_spec_completeness(&rec);
+}
+
+async fn exercise_status_and_projects(srv: &LiveServer, rec: &mut CoverageRecorder) {
+    // 1. serverStatus: GET /v1/status (200, 422, 401)
+    srv.check(
+        "serverStatus",
+        Req::get("/v1/status"),
+        StatusCode::OK,
+        Some(rec),
+    )
+    .await;
+    srv.check(
+        "serverStatus",
+        Req::get("/v1/status?unknown=1"),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        Some(rec),
+    )
+    .await;
+    srv.check(
+        "serverStatus",
+        Req::get("/v1/status").no_token(),
+        StatusCode::UNAUTHORIZED,
+        Some(rec),
+    )
+    .await;
+
+    // 2. listProjects (empty): GET /v1/projects (200, 401)
+    srv.check(
+        "listProjects",
+        Req::get("/v1/projects"),
+        StatusCode::OK,
+        Some(rec),
+    )
+    .await;
+    srv.check(
+        "listProjects",
+        Req::get("/v1/projects").no_token(),
+        StatusCode::UNAUTHORIZED,
+        Some(rec),
+    )
+    .await;
+
+    // 3. addProject: POST /v1/projects (201, replay 201, 422 duplicate/invalid, 401)
+    let create_proj_body = json!({"key": "uwb", "name": "UWB Positioning"});
+    CONTRACT
+        .validate_request_body("addProject", "application/json", &create_proj_body)
+        .unwrap();
+    let proj_key = srv.fresh_key();
+    let proj_created = srv
+        .check(
+            "addProject",
+            Req::post("/v1/projects")
+                .key(&proj_key)
+                .json(&create_proj_body),
+            StatusCode::CREATED,
+            Some(rec),
+        )
+        .await;
+    let proj_replayed = srv
+        .check(
+            "addProject",
+            Req::post("/v1/projects")
+                .key(&proj_key)
+                .json(&create_proj_body),
+            StatusCode::CREATED,
+            Some(rec),
+        )
+        .await;
+    assert_eq!(proj_created.bytes, proj_replayed.bytes);
+    // Duplicate project key -> 422 (exit 1).
+    srv.check(
+        "addProject",
+        Req::post("/v1/projects")
+            .key(srv.fresh_key())
+            .json(&json!({"key": "uwb", "name": "Duplicate"})),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        Some(rec),
+    )
+    .await;
+    // Second project for cross-project repo collision checks.
+    srv.check(
+        "addProject",
+        Req::post("/v1/projects")
+            .key(srv.fresh_key())
+            .json(&json!({"key": "other", "name": "Other Project"})),
+        StatusCode::CREATED,
+        Some(rec),
+    )
+    .await;
+}
+
+async fn exercise_map_repo(srv: &LiveServer, rec: &mut CoverageRecorder) {
+    // 4. mapRepo: POST /v1/projects/{key}/repos (200 remote & path, 404, 422, 401)
+    let remote_body = json!({"repo": {"by": "remote", "url": "git@github.com:aacruzgon/uwb.git"}});
+    let path_body = json!({"repo": {"by": "path", "machine": "mac", "path": "/Users/a/uwb"}});
+    CONTRACT
+        .validate_request_body("mapRepo", "application/json", &remote_body)
+        .unwrap();
+    CONTRACT
+        .validate_request_body("mapRepo", "application/json", &path_body)
+        .unwrap();
+    srv.check(
+        "mapRepo",
+        Req::post("/v1/projects/uwb/repos")
+            .key(srv.fresh_key())
+            .json(&remote_body),
+        StatusCode::OK,
+        Some(rec),
+    )
+    .await;
+    srv.check(
+        "mapRepo",
+        Req::post("/v1/projects/uwb/repos")
+            .key(srv.fresh_key())
+            .json(&path_body),
+        StatusCode::OK,
+        Some(rec),
+    )
+    .await;
+    // Project not found -> 404.
+    srv.check(
+        "mapRepo",
+        Req::post("/v1/projects/nope/repos")
+            .key(srv.fresh_key())
+            .json(&remote_body),
+        StatusCode::NOT_FOUND,
+        Some(rec),
+    )
+    .await;
+    // Remote already mapped to another project -> 422.
+    srv.check(
+        "mapRepo",
+        Req::post("/v1/projects/other/repos")
+            .key(srv.fresh_key())
+            .json(&json!({"repo": {"by": "remote", "url": "https://github.com/aacruzgon/uwb"}})),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        Some(rec),
+    )
+    .await;
+    // Populated listProjects now carries both RepoView variants.
+    srv.check(
+        "listProjects",
+        Req::get("/v1/projects"),
+        StatusCode::OK,
+        Some(rec),
+    )
+    .await;
+}
+
+async fn exercise_create_tasks(
+    srv: &LiveServer,
+    rec: &mut CoverageRecorder,
+) -> (String, String, String) {
+    // 5. createTask: POST /v1/tasks (201 minimal & full, 404 missing project, 422 invalid)
+    let epic_body = json!({"project": "uwb", "title": "Main Epic", "kind": "epic"});
+    let epic = srv
+        .check(
+            "createTask",
+            Req::post("/v1/tasks").key(srv.fresh_key()).json(&epic_body),
+            StatusCode::CREATED,
+            Some(rec),
+        )
+        .await
+        .json();
+    let epic_id = epic["id"].as_str().unwrap().to_owned();
+
+    let target_task = srv
+        .check(
+            "createTask",
+            Req::post("/v1/tasks")
+                .key(srv.fresh_key())
+                .json(&json!({"project": "uwb", "title": "Relay restart target", "body": "after the outage"})),
+            StatusCode::CREATED,
+            Some(rec),
+        )
+        .await
+        .json();
+    let target_id = target_task["id"].as_str().unwrap().to_owned();
+
+    let full_task_body = json!({
+        "project": "uwb",
+        "title": "Fix relay timeout",
+        "body": "Investigate packet drops on channel 9.",
+        "kind": "bug",
+        "priority": 1,
+        "labels": ["rf", "urgent"],
+        "acceptance": ["passes bench test"],
+        "files": ["src/relay.rs"],
+        "blocks": [target_id],
+        "parent": epic_id
+    });
+    CONTRACT
+        .validate_request_body("createTask", "application/json", &full_task_body)
+        .unwrap();
+    let t_main = srv
+        .check(
+            "createTask",
+            Req::post("/v1/tasks")
+                .key(srv.fresh_key())
+                .json(&full_task_body),
+            StatusCode::CREATED,
+            Some(rec),
+        )
+        .await
+        .json();
+    let main_id = t_main["id"].as_str().unwrap().to_owned();
+
+    let t_extra = srv
+        .check(
+            "createTask",
+            Req::post("/v1/tasks")
+                .key(srv.fresh_key())
+                .json(&json!({"project": "uwb", "title": "Secondary task", "priority": 2, "labels": ["rf"]})),
+            StatusCode::CREATED,
+            Some(rec),
+        )
+        .await
+        .json();
+    let extra_id = t_extra["id"].as_str().unwrap().to_owned();
+
+    srv.check(
+        "createTask",
+        Req::post("/v1/tasks")
+            .key(srv.fresh_key())
+            .json(&json!({"project": "nope", "title": "Missing project"})),
+        StatusCode::NOT_FOUND,
+        Some(rec),
+    )
+    .await;
+    srv.check(
+        "createTask",
+        Req::post("/v1/tasks")
+            .key(srv.fresh_key())
+            .json(&json!({"project": "uwb", "title": "", "priority": 9})),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        Some(rec),
+    )
+    .await;
+
+    (main_id, target_id, extra_id)
+}
+
+async fn exercise_links(
+    srv: &LiveServer,
+    rec: &mut CoverageRecorder,
+    main_id: &str,
+    target_id: &str,
+    extra_id: &str,
+) {
+    // 6. linkTask & 7. unlinkTask: POST /v1/tasks/{id}/links (201, 404, 422) & DELETE (204, 404, 422)
+    let link_body = json!({"kind": "relates_to", "to": extra_id});
+    CONTRACT
+        .validate_request_body("linkTask", "application/json", &link_body)
+        .unwrap();
+    srv.check(
+        "linkTask",
+        Req::post(format!("/v1/tasks/{main_id}/links"))
+            .key(srv.fresh_key())
+            .json(&link_body),
+        StatusCode::CREATED,
+        Some(rec),
+    )
+    .await;
+    // Duplicate edge / cycle / self-link -> 422.
+    srv.check(
+        "linkTask",
+        Req::post(format!("/v1/tasks/{main_id}/links"))
+            .key(srv.fresh_key())
+            .json(&link_body),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        Some(rec),
+    )
+    .await;
+    srv.check(
+        "linkTask",
+        Req::post(format!("/v1/tasks/{target_id}/links"))
+            .key(srv.fresh_key())
+            .json(&json!({"kind": "blocks", "to": main_id})),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        Some(rec),
+    )
+    .await;
+    srv.check(
+        "linkTask",
+        Req::post("/v1/tasks/uwb-999/links")
+            .key(srv.fresh_key())
+            .json(&link_body),
+        StatusCode::NOT_FOUND,
+        Some(rec),
+    )
+    .await;
+
+    srv.check(
+        "unlinkTask",
+        Req::delete(format!("/v1/tasks/{main_id}/links/relates_to/{extra_id}"))
+            .key(srv.fresh_key()),
+        StatusCode::NO_CONTENT,
+        Some(rec),
+    )
+    .await;
+    srv.check(
+        "unlinkTask",
+        Req::delete(format!("/v1/tasks/{main_id}/links/relates_to/{extra_id}"))
+            .key(srv.fresh_key()),
+        StatusCode::NOT_FOUND,
+        Some(rec),
+    )
+    .await;
+    srv.check(
+        "unlinkTask",
+        Req::delete(format!("/v1/tasks/{main_id}/links/notakind/{extra_id}")).key(srv.fresh_key()),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        Some(rec),
+    )
+    .await;
+}
+
+async fn exercise_notes_and_reads(srv: &LiveServer, rec: &mut CoverageRecorder, main_id: &str) {
+    // 8. addNote: POST /v1/tasks/{id}/notes (201, 404, 422)
+    for kind in ["progress", "finding", "question", "report"] {
+        let note_body = json!({"kind": kind, "body": format!("note-{kind} mentions outage")});
+        CONTRACT
+            .validate_request_body("addNote", "application/json", &note_body)
+            .unwrap();
+        srv.check(
+            "addNote",
+            Req::post(format!("/v1/tasks/{main_id}/notes"))
+                .key(srv.fresh_key())
+                .json(&note_body),
+            StatusCode::CREATED,
+            Some(rec),
+        )
+        .await;
+    }
+    srv.check(
+        "addNote",
+        Req::post("/v1/tasks/uwb-999/notes")
+            .key(srv.fresh_key())
+            .json(&json!({"kind": "progress", "body": "missing"})),
+        StatusCode::NOT_FOUND,
+        Some(rec),
+    )
+    .await;
+    srv.check(
+        "addNote",
+        Req::post(format!("/v1/tasks/{main_id}/notes"))
+            .key(srv.fresh_key())
+            .json(&json!({"kind": "invalid", "body": "x"})),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        Some(rec),
+    )
+    .await;
+
+    // 9. readyTasks: GET /v1/ready (200 plain & filtered, 422)
+    srv.check(
+        "readyTasks",
+        Req::get("/v1/ready"),
+        StatusCode::OK,
+        Some(rec),
+    )
+    .await;
+    srv.check(
+        "readyTasks",
+        Req::get("/v1/ready?project=uwb&label=rf&limit=5"),
+        StatusCode::OK,
+        Some(rec),
+    )
+    .await;
+    srv.check(
+        "readyTasks",
+        Req::get("/v1/ready?limit=0"),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        Some(rec),
+    )
+    .await;
+
+    // 10. searchTasks: GET /v1/search (200 matches & empty, 422)
+    srv.check(
+        "searchTasks",
+        Req::get("/v1/search?q=relay%20outage&project=uwb&limit=10"),
+        StatusCode::OK,
+        Some(rec),
+    )
+    .await;
+    srv.check(
+        "searchTasks",
+        Req::get("/v1/search?q=zzzznotfound"),
+        StatusCode::OK,
+        Some(rec),
+    )
+    .await;
+    srv.check(
+        "searchTasks",
+        Req::get("/v1/search"),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        Some(rec),
+    )
+    .await;
+    srv.check(
+        "searchTasks",
+        Req::get("/v1/search?q=%3F%21"),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        Some(rec),
+    )
+    .await;
+}
+
+async fn exercise_edit_and_defer(
+    srv: &LiveServer,
+    rec: &mut CoverageRecorder,
+    main_id: &str,
+    extra_id: &str,
+) {
+    // 11. editTask: PATCH /v1/tasks/{id} (200, 404, 422; 409 checked while claimed below)
+    let edit_body = json!({"title": "Fix relay timeout v2", "add_labels": ["triaged"]});
+    CONTRACT
+        .validate_request_body("editTask", "application/json", &edit_body)
+        .unwrap();
+    srv.check(
+        "editTask",
+        Req::patch(format!("/v1/tasks/{main_id}"))
+            .key(srv.fresh_key())
+            .json(&edit_body),
+        StatusCode::OK,
+        Some(rec),
+    )
+    .await;
+    srv.check(
+        "editTask",
+        Req::patch("/v1/tasks/uwb-999")
+            .key(srv.fresh_key())
+            .json(&edit_body),
+        StatusCode::NOT_FOUND,
+        Some(rec),
+    )
+    .await;
+    srv.check(
+        "editTask",
+        Req::patch(format!("/v1/tasks/{main_id}"))
+            .key(srv.fresh_key())
+            .json(&json!({"unknown_field": 1})),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        Some(rec),
+    )
+    .await;
+
+    // 12. deferTask: POST /v1/tasks/{id}/defer (200 set & clear, 404, 422)
+    let defer_body = json!({"until": "2027-01-01T00:00:00Z"});
+    CONTRACT
+        .validate_request_body("deferTask", "application/json", &defer_body)
+        .unwrap();
+    srv.check(
+        "deferTask",
+        Req::post(format!("/v1/tasks/{extra_id}/defer"))
+            .key(srv.fresh_key())
+            .json(&defer_body),
+        StatusCode::OK,
+        Some(rec),
+    )
+    .await;
+    // List tasks while extra_id is deferred (covers `defer_until` in TaskView).
+    srv.check(
+        "listTasks",
+        Req::get("/v1/tasks"),
+        StatusCode::OK,
+        Some(rec),
+    )
+    .await;
+    // Clear deferral with empty body (`requestBody.required: false`).
+    srv.check(
+        "deferTask",
+        Req::post(format!("/v1/tasks/{extra_id}/defer")).key(srv.fresh_key()),
+        StatusCode::OK,
+        Some(rec),
+    )
+    .await;
+    srv.check(
+        "deferTask",
+        Req::post("/v1/tasks/uwb-999/defer")
+            .key(srv.fresh_key())
+            .json(&json!({"until": null})),
+        StatusCode::NOT_FOUND,
+        Some(rec),
+    )
+    .await;
+    srv.check(
+        "deferTask",
+        Req::post(format!("/v1/tasks/{extra_id}/defer"))
+            .key(srv.fresh_key())
+            .json(&json!({"until": "not-a-timestamp"})),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        Some(rec),
+    )
+    .await;
+}
+
+async fn exercise_claim_and_edit_conflicts(
+    srv: &LiveServer,
+    rec: &mut CoverageRecorder,
+    main_id: &str,
+    target_id: &str,
+) -> String {
+    // 13. claimTask: POST /v1/tasks/{id}/claim (200 empty body, repeat, take_over_expired, 409, 404, 422)
+    let claim1 = srv
+        .check(
+            "claimTask",
+            Req::post(format!("/v1/tasks/{main_id}/claim"))
+                .agent("mac:worker-1")
+                .key(srv.fresh_key()),
+            StatusCode::OK,
+            Some(rec),
+        )
+        .await
+        .json();
+    let token1 = claim1["token"].as_str().unwrap().to_owned();
+    assert_eq!(claim1["mode"], "fresh");
+    assert_eq!(claim1["repeat"], "new");
+
+    // Same agent claiming again -> `repeat: already_yours`.
+    let claim1_again = srv
+        .check(
+            "claimTask",
+            Req::post(format!("/v1/tasks/{main_id}/claim"))
+                .agent("mac:worker-1")
+                .key(srv.fresh_key())
+                .json(&json!({"lease": "10m"})),
+            StatusCode::OK,
+            Some(rec),
+        )
+        .await
+        .json();
+    assert_eq!(claim1_again["repeat"], "already_yours");
+
+    // Rival agent claiming held task -> 409 (code 3: AlreadyClaimed).
+    let conflict = srv
+        .check(
+            "claimTask",
+            Req::post(format!("/v1/tasks/{main_id}/claim"))
+                .agent("mac:rival")
+                .key(srv.fresh_key()),
+            StatusCode::CONFLICT,
+            Some(rec),
+        )
+        .await
+        .json();
+    assert_eq!(conflict["code"], 3);
+
+    // Rival agent editing held task without force -> 409 (code 3), and with force -> 200.
+    srv.check(
+        "editTask",
+        Req::patch(format!("/v1/tasks/{main_id}"))
+            .agent("mac:rival")
+            .key(srv.fresh_key())
+            .json(&json!({"title": "Unauthorized edit"})),
+        StatusCode::CONFLICT,
+        Some(rec),
+    )
+    .await;
+    srv.check(
+        "editTask",
+        Req::patch(format!("/v1/tasks/{main_id}"))
+            .agent("mac:rival")
+            .key(srv.fresh_key())
+            .json(&json!({"title": "Force edit", "force": true})),
+        StatusCode::OK,
+        Some(rec),
+    )
+    .await;
+
+    // Blocked task cannot be claimed -> 422; missing task -> 404.
+    srv.check(
+        "claimTask",
+        Req::post(format!("/v1/tasks/{target_id}/claim")).key(srv.fresh_key()),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        Some(rec),
+    )
+    .await;
+    srv.check(
+        "claimTask",
+        Req::post("/v1/tasks/uwb-999/claim").key(srv.fresh_key()),
+        StatusCode::NOT_FOUND,
+        Some(rec),
+    )
+    .await;
+
+    token1
+}
+
+async fn exercise_renew_and_takeover(
+    srv: &LiveServer,
+    rec: &mut CoverageRecorder,
+    main_id: &str,
+    token1: &str,
+) -> String {
+    // 14. renewTask: POST /v1/tasks/{id}/renew (200 extended, 200 revived after reaper, 409, 404, 422)
+    let renew_body = json!({"token": token1, "lease": "2m"});
+    CONTRACT
+        .validate_request_body("renewTask", "application/json", &renew_body)
+        .unwrap();
+    let extended = srv
+        .check(
+            "renewTask",
+            Req::post(format!("/v1/tasks/{main_id}/renew"))
+                .agent("mac:worker-1")
+                .key(srv.fresh_key())
+                .json(&renew_body),
+            StatusCode::OK,
+            Some(rec),
+        )
+        .await
+        .json();
+    assert_eq!(extended["mode"], "extended");
+
+    // Advance past lease and run the reaper so `last_claim.ended == "expired"` and a
+    // `{"system": "reaper"}` event exist in history, then revive the claim.
+    srv.advance(SignedDuration::from_mins(5));
+    let expired = srv.store.expire_leases(srv.clock.now()).await.unwrap();
+    assert_eq!(expired.len(), 1);
+    let revived = srv
+        .check(
+            "renewTask",
+            Req::post(format!("/v1/tasks/{main_id}/renew"))
+                .agent("mac:worker-1")
+                .key(srv.fresh_key())
+                .json(&json!({"token": token1, "lease": "2m"})),
+            StatusCode::OK,
+            Some(rec),
+        )
+        .await
+        .json();
+    assert_eq!(revived["mode"], "revived");
+
+    // Let the revived lease expire without reaping, and let a rival take it over:
+    // exercises `ClaimResponse.mode == "take_over_expired"`.
+    srv.advance(SignedDuration::from_mins(5));
+    let takeover = srv
+        .check(
+            "claimTask",
+            Req::post(format!("/v1/tasks/{main_id}/claim"))
+                .agent("mac:worker-2")
+                .key(srv.fresh_key())
+                .json(&json!({"lease": "5m"})),
+            StatusCode::OK,
+            Some(rec),
+        )
+        .await
+        .json();
+    assert_eq!(takeover["mode"], "take_over_expired");
+    assert_eq!(takeover["repeat"], "new");
+    let token_takeover = takeover["token"].as_str().unwrap().to_owned();
+
+    // Original holder's stale token -> 409 (code 4: LeaseLost); missing task -> 404; bad lease -> 422.
+    let bad_token = "ab".repeat(32);
+    let lost = srv
+        .check(
+            "renewTask",
+            Req::post(format!("/v1/tasks/{main_id}/renew"))
+                .key(srv.fresh_key())
+                .json(&json!({"token": token1})),
+            StatusCode::CONFLICT,
+            Some(rec),
+        )
+        .await
+        .json();
+    assert_eq!(lost["code"], 4);
+    srv.check(
+        "renewTask",
+        Req::post("/v1/tasks/uwb-999/renew")
+            .key(srv.fresh_key())
+            .json(&json!({"token": bad_token})),
+        StatusCode::NOT_FOUND,
+        Some(rec),
+    )
+    .await;
+    srv.check(
+        "renewTask",
+        Req::post(format!("/v1/tasks/{main_id}/renew"))
+            .key(srv.fresh_key())
+            .json(&json!({"token": token_takeover, "lease": "0s"})),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        Some(rec),
+    )
+    .await;
+
+    token_takeover
+}
+
+async fn exercise_release(
+    srv: &LiveServer,
+    rec: &mut CoverageRecorder,
+    main_id: &str,
+    token_takeover: &str,
+) {
+    // 15. releaseTask: POST /v1/tasks/{id}/release (200 with note, 409, 404, 422)
+    let release_body =
+        json!({"token": token_takeover, "note": "handing off", "note_kind": "report"});
+    CONTRACT
+        .validate_request_body("releaseTask", "application/json", &release_body)
+        .unwrap();
+    srv.check(
+        "releaseTask",
+        Req::post(format!("/v1/tasks/{main_id}/release"))
+            .agent("mac:worker-2")
+            .key(srv.fresh_key())
+            .json(&release_body),
+        StatusCode::OK,
+        Some(rec),
+    )
+    .await;
+    // Releasing again with the dead token -> 409 (code 4).
+    srv.check(
+        "releaseTask",
+        Req::post(format!("/v1/tasks/{main_id}/release"))
+            .key(srv.fresh_key())
+            .json(&json!({"token": token_takeover})),
+        StatusCode::CONFLICT,
+        Some(rec),
+    )
+    .await;
+    srv.check(
+        "releaseTask",
+        Req::post("/v1/tasks/uwb-999/release")
+            .key(srv.fresh_key())
+            .json(&json!({"token": token_takeover})),
+        StatusCode::NOT_FOUND,
+        Some(rec),
+    )
+    .await;
+    srv.check(
+        "releaseTask",
+        Req::post(format!("/v1/tasks/{main_id}/release"))
+            .key(srv.fresh_key())
+            .json(&json!({})),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        Some(rec),
+    )
+    .await;
+}
+
+async fn exercise_claim_next(srv: &LiveServer, rec: &mut CoverageRecorder) -> (String, String) {
+    // 16. claimNext: POST /v1/claims (200 with body & with empty body, 404 no ready task, 422)
+    let next_body = json!({"project": "uwb", "labels": ["rf"], "lease": "5m"});
+    CONTRACT
+        .validate_request_body("claimNext", "application/json", &next_body)
+        .unwrap();
+    let claimed_next = srv
+        .check(
+            "claimNext",
+            Req::post("/v1/claims")
+                .agent("mac:worker-2")
+                .key(srv.fresh_key())
+                .json(&next_body),
+            StatusCode::OK,
+            Some(rec),
+        )
+        .await
+        .json();
+    let next_id = claimed_next["task"].as_str().unwrap().to_owned();
+    let next_token = claimed_next["token"].as_str().unwrap().to_owned();
+
+    // Empty body on claimNext (`requestBody.required: false`) claims another ready task.
+    let claimed_empty = srv
+        .check(
+            "claimNext",
+            Req::post("/v1/claims")
+                .agent("mac:worker-3")
+                .key(srv.fresh_key()),
+            StatusCode::OK,
+            Some(rec),
+        )
+        .await
+        .json();
+    let empty_claimed_id = claimed_empty["task"].as_str().unwrap().to_owned();
+
+    // Force-block a task another agent holds -> 200 (TaskView), then unblock it.
+    let forced_block = srv
+        .check(
+            "blockTask",
+            Req::post(format!("/v1/tasks/{empty_claimed_id}/block"))
+                .agent("mac:orch")
+                .key(srv.fresh_key())
+                .json(&json!({"force": true, "on": "person", "reason": "paused by orchestrator"})),
+            StatusCode::OK,
+            Some(rec),
+        )
+        .await
+        .json();
+    assert!(
+        forced_block.get("token").is_none(),
+        "TaskView must never carry a claim token"
+    );
+    srv.check(
+        "unblockTask",
+        Req::post(format!("/v1/tasks/{empty_claimed_id}/unblock")).key(srv.fresh_key()),
+        StatusCode::OK,
+        Some(rec),
+    )
+    .await;
+
+    // No ready task matching label -> 404 (code 2).
+    srv.check(
+        "claimNext",
+        Req::post("/v1/claims")
+            .key(srv.fresh_key())
+            .json(&json!({"labels": ["nonexistent-label"]})),
+        StatusCode::NOT_FOUND,
+        Some(rec),
+    )
+    .await;
+    srv.check(
+        "claimNext",
+        Req::post("/v1/claims")
+            .key(srv.fresh_key())
+            .json(&json!({"lease": "99h"})),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        Some(rec),
+    )
+    .await;
+
+    (next_id, next_token)
+}
+
+async fn exercise_block_and_unblock(
+    srv: &LiveServer,
+    rec: &mut CoverageRecorder,
+    next_id: &str,
+    next_token: &str,
+) {
+    let bad_token = "ab".repeat(32);
+    // 17. blockTask & 18. unblockTask: POST /v1/tasks/{id}/block & /unblock
+    // Rival cannot block without force/token -> 409 (code 3); wrong token -> 409 (code 4).
+    srv.check(
+        "blockTask",
+        Req::post(format!("/v1/tasks/{next_id}/block"))
+            .agent("mac:rival")
+            .key(srv.fresh_key())
+            .json(&json!({"on": "person", "reason": "need review"})),
+        StatusCode::CONFLICT,
+        Some(rec),
+    )
+    .await;
+    srv.check(
+        "blockTask",
+        Req::post(format!("/v1/tasks/{next_id}/block"))
+            .key(srv.fresh_key())
+            .json(&json!({"token": bad_token, "on": "person", "reason": "wrong token"})),
+        StatusCode::CONFLICT,
+        Some(rec),
+    )
+    .await;
+    let block_body = json!({"token": next_token, "on": "external", "reason": "waiting on vendor"});
+    CONTRACT
+        .validate_request_body("blockTask", "application/json", &block_body)
+        .unwrap();
+    srv.check(
+        "blockTask",
+        Req::post(format!("/v1/tasks/{next_id}/block"))
+            .agent("mac:worker-2")
+            .key(srv.fresh_key())
+            .json(&block_body),
+        StatusCode::OK,
+        Some(rec),
+    )
+    .await;
+    srv.check(
+        "blockTask",
+        Req::post("/v1/tasks/uwb-999/block")
+            .key(srv.fresh_key())
+            .json(&json!({"on": "person", "reason": "missing"})),
+        StatusCode::NOT_FOUND,
+        Some(rec),
+    )
+    .await;
+    srv.check(
+        "blockTask",
+        Req::post(format!("/v1/tasks/{next_id}/block"))
+            .key(srv.fresh_key())
+            .json(&json!({"token": bad_token, "force": true, "on": "person", "reason": "both"})),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        Some(rec),
+    )
+    .await;
+
+    // List blocked tasks (validates `BlockedView` in `TaskList`).
+    srv.check(
+        "listTasks",
+        Req::get("/v1/tasks?status=blocked&project=uwb"),
+        StatusCode::OK,
+        Some(rec),
+    )
+    .await;
+
+    srv.check(
+        "unblockTask",
+        Req::post(format!("/v1/tasks/{next_id}/unblock")).key(srv.fresh_key()),
+        StatusCode::OK,
+        Some(rec),
+    )
+    .await;
+    // Already open -> 422; missing -> 404.
+    srv.check(
+        "unblockTask",
+        Req::post(format!("/v1/tasks/{next_id}/unblock")).key(srv.fresh_key()),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        Some(rec),
+    )
+    .await;
+    srv.check(
+        "unblockTask",
+        Req::post("/v1/tasks/uwb-999/unblock").key(srv.fresh_key()),
+        StatusCode::NOT_FOUND,
+        Some(rec),
+    )
+    .await;
+}
+
+async fn exercise_close(
+    srv: &LiveServer,
+    rec: &mut CoverageRecorder,
+    next_id: &str,
+    extra_id: &str,
+) {
+    let bad_token = "ab".repeat(32);
+    // 19. closeTask & 20. reopenTask: POST /v1/tasks/{id}/close & /reopen
+    let close_claim = srv
+        .check(
+            "claimTask",
+            Req::post(format!("/v1/tasks/{next_id}/claim"))
+                .agent("mac:closer")
+                .key(srv.fresh_key()),
+            StatusCode::OK,
+            Some(rec),
+        )
+        .await
+        .json();
+    let close_token = close_claim["token"].as_str().unwrap().to_owned();
+    // Rival close without force -> 409 (code 3); wrong token -> 409 (code 4).
+    srv.check(
+        "closeTask",
+        Req::post(format!("/v1/tasks/{next_id}/close"))
+            .agent("mac:rival")
+            .key(srv.fresh_key())
+            .json(&json!({"outcome": "wontfix"})),
+        StatusCode::CONFLICT,
+        Some(rec),
+    )
+    .await;
+    srv.check(
+        "closeTask",
+        Req::post(format!("/v1/tasks/{next_id}/close"))
+            .key(srv.fresh_key())
+            .json(&json!({"token": bad_token, "outcome": "done"})),
+        StatusCode::CONFLICT,
+        Some(rec),
+    )
+    .await;
+    let close_body =
+        json!({"token": close_token, "outcome": "done", "report": "Fixed and verified."});
+    CONTRACT
+        .validate_request_body("closeTask", "application/json", &close_body)
+        .unwrap();
+    srv.check(
+        "closeTask",
+        Req::post(format!("/v1/tasks/{next_id}/close"))
+            .agent("mac:closer")
+            .key(srv.fresh_key())
+            .json(&close_body),
+        StatusCode::OK,
+        Some(rec),
+    )
+    .await;
+    srv.check(
+        "closeTask",
+        Req::post("/v1/tasks/uwb-999/close")
+            .key(srv.fresh_key())
+            .json(&json!({"outcome": "wontfix"})),
+        StatusCode::NOT_FOUND,
+        Some(rec),
+    )
+    .await;
+    srv.check(
+        "closeTask",
+        Req::post(format!("/v1/tasks/{extra_id}/close"))
+            .key(srv.fresh_key())
+            .json(&json!({"outcome": "done"})),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        Some(rec),
+    )
+    .await;
+}
+
+async fn exercise_duplicate_and_reopen(
+    srv: &LiveServer,
+    rec: &mut CoverageRecorder,
+    main_id: &str,
+    next_id: &str,
+) {
+    // Close a task as `duplicate` (with a `duplicates` edge) and verify `unlinkTask`
+    // refuses to remove that edge (422, code 1).
+    let dup_task = srv
+        .check(
+            "createTask",
+            Req::post("/v1/tasks")
+                .key(srv.fresh_key())
+                .json(&json!({"project": "uwb", "title": "Duplicate work"})),
+            StatusCode::CREATED,
+            Some(rec),
+        )
+        .await
+        .json();
+    let dup_id = dup_task["id"].as_str().unwrap().to_owned();
+    srv.check(
+        "linkTask",
+        Req::post(format!("/v1/tasks/{dup_id}/links"))
+            .key(srv.fresh_key())
+            .json(&json!({"kind": "duplicates", "to": main_id})),
+        StatusCode::CREATED,
+        Some(rec),
+    )
+    .await;
+    srv.check(
+        "closeTask",
+        Req::post(format!("/v1/tasks/{dup_id}/close"))
+            .key(srv.fresh_key())
+            .json(&json!({"outcome": "duplicate"})),
+        StatusCode::OK,
+        Some(rec),
+    )
+    .await;
+    srv.check(
+        "unlinkTask",
+        Req::delete(format!("/v1/tasks/{dup_id}/links/duplicates/{main_id}")).key(srv.fresh_key()),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        Some(rec),
+    )
+    .await;
+
+    // listTasks on closed task (validates `outcome` & `report` in TaskView), plus 422 filter.
+    srv.check(
+        "listTasks",
+        Req::get("/v1/tasks?status=closed&status=open&project=uwb"),
+        StatusCode::OK,
+        Some(rec),
+    )
+    .await;
+    srv.check(
+        "listTasks",
+        Req::get("/v1/tasks?status=bogus"),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        Some(rec),
+    )
+    .await;
+
+    let reopen_body = json!({"why": "regression observed"});
+    CONTRACT
+        .validate_request_body("reopenTask", "application/json", &reopen_body)
+        .unwrap();
+    srv.check(
+        "reopenTask",
+        Req::post(format!("/v1/tasks/{next_id}/reopen"))
+            .key(srv.fresh_key())
+            .json(&reopen_body),
+        StatusCode::OK,
+        Some(rec),
+    )
+    .await;
+    srv.check(
+        "reopenTask",
+        Req::post(format!("/v1/tasks/{next_id}/reopen"))
+            .key(srv.fresh_key())
+            .json(&reopen_body),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        Some(rec),
+    )
+    .await;
+    srv.check(
+        "reopenTask",
+        Req::post("/v1/tasks/uwb-999/reopen")
+            .key(srv.fresh_key())
+            .json(&reopen_body),
+        StatusCode::NOT_FOUND,
+        Some(rec),
+    )
+    .await;
+}
+
+async fn exercise_show(srv: &LiveServer, rec: &mut CoverageRecorder, main_id: &str) {
+    // 21. showTask: GET /v1/tasks/{id} (200 plain, notes, events with agent & reaper actors, 404, 422)
+    srv.check(
+        "showTask",
+        Req::get(format!("/v1/tasks/{main_id}")),
+        StatusCode::OK,
+        Some(rec),
+    )
+    .await;
+    let detail = srv
+        .check(
+            "showTask",
+            Req::get(format!("/v1/tasks/{main_id}?notes=true&events=true")),
+            StatusCode::OK,
+            Some(rec),
+        )
+        .await
+        .json();
+    let events = detail["events"].as_array().unwrap();
+    assert!(
+        events.iter().any(|e| e["actor"].get("agent").is_some()),
+        "expected an agent actor in history: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e["actor"].get("system") == Some(&json!("reaper"))),
+        "expected a system reaper actor in history: {events:?}"
+    );
+    let missing_show = srv
+        .check(
+            "showTask",
+            Req::get("/v1/tasks/uwb-999"),
+            StatusCode::NOT_FOUND,
+            Some(rec),
+        )
+        .await
+        .json();
+    assert_eq!(missing_show["task"], "uwb-999");
+    srv.check(
+        "showTask",
+        Req::get("/v1/tasks/NOT-AN-ID"),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        Some(rec),
+    )
+    .await;
+}
+
+async fn exercise_subscriptions(srv: &LiveServer, rec: &mut CoverageRecorder) {
+    // 22. subscribe & 23. unsubscribe: POST /v1/subscriptions & DELETE /v1/subscriptions/{address}
+    let sub_body = json!({
+        "address": "mac:watcher",
+        "project": "uwb",
+        "notices": ["ready", "closed"],
+        "expires_at": "2027-06-01T00:00:00Z"
+    });
+    CONTRACT
+        .validate_request_body("subscribe", "application/json", &sub_body)
+        .unwrap();
+    srv.check(
+        "subscribe",
+        Req::post("/v1/subscriptions")
+            .key(srv.fresh_key())
+            .json(&sub_body),
+        StatusCode::OK,
+        Some(rec),
+    )
+    .await;
+    // Default notices, global (no project, no expires_at).
+    srv.check(
+        "subscribe",
+        Req::post("/v1/subscriptions")
+            .key(srv.fresh_key())
+            .json(&json!({"address": "mac:watcher"})),
+        StatusCode::OK,
+        Some(rec),
+    )
+    .await;
+    srv.check(
+        "subscribe",
+        Req::post("/v1/subscriptions")
+            .key(srv.fresh_key())
+            .json(&json!({"address": "bad-address"})),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        Some(rec),
+    )
+    .await;
+
+    srv.check(
+        "unsubscribe",
+        Req::delete("/v1/subscriptions/mac%3Awatcher?project=uwb").key(srv.fresh_key()),
+        StatusCode::NO_CONTENT,
+        Some(rec),
+    )
+    .await;
+    srv.check(
+        "unsubscribe",
+        Req::delete("/v1/subscriptions/mac%3Awatcher").key(srv.fresh_key()),
+        StatusCode::NO_CONTENT,
+        Some(rec),
+    )
+    .await;
+    srv.check(
+        "unsubscribe",
+        Req::delete("/v1/subscriptions/not-an-agent").key(srv.fresh_key()),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        Some(rec),
+    )
+    .await;
+}
+
+async fn exercise_unimplemented_error_paths(
+    srv: &LiveServer,
+    rec: &mut CoverageRecorder,
+    main_id: &str,
+) {
+    // 24–29. Unimplemented Phase 2/3/4 operations: validate their auth (401) and current
+    // Problem responses against `openapi.yaml`. Their `200` contract tests are separate
+    // `#[ignore = "contract mismatch: …"]` tests below.
+    let unimplemented_reqs: [(&str, Req, StatusCode); 6] = [
+        ("doctor", Req::get("/v1/doctor"), StatusCode::NOT_FOUND),
+        (
+            "exportTasks",
+            Req::get("/v1/export"),
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
+            "graphTask",
+            Req::get(format!("/v1/tasks/{main_id}/graph")),
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
+            "importTasks",
+            Req::post("/v1/import")
+                .key(srv.fresh_key())
+                .header("content-type", "application/x-ndjson")
+                .raw(b"".to_vec()),
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
+            "listEvents",
+            Req::get("/v1/events"),
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
+            "streamEvents",
+            Req::get("/v1/stream"),
+            StatusCode::NOT_FOUND,
+        ),
+    ];
+    for (op_id, req, current_status) in unimplemented_reqs {
+        srv.check(
+            op_id,
+            req.clone().no_token(),
+            StatusCode::UNAUTHORIZED,
+            Some(rec),
+        )
+        .await;
+        srv.check(op_id, req, current_status, Some(rec)).await;
+    }
+}
+
+fn assert_spec_completeness(rec: &CoverageRecorder) {
+    // ---- Completeness assertion -----------------------------------------------------
+    // Every operation in `openapi.yaml` must have been exercised and validated above.
+    let spec_ops: BTreeSet<&str> = CONTRACT.operations.keys().map(String::as_str).collect();
+    let covered_ops: BTreeSet<&str> = rec.seen.keys().map(String::as_str).collect();
+    let missing: Vec<&str> = spec_ops.difference(&covered_ops).copied().collect();
+    let extra: Vec<&str> = covered_ops.difference(&spec_ops).copied().collect();
+    assert!(
+        missing.is_empty(),
+        "openapi.yaml operation(s) have no contract test case: {missing:?}"
+    );
+    assert!(
+        extra.is_empty(),
+        "contract test recorded operation(s) absent from openapi.yaml: {extra:?}"
+    );
+
+    // Every implemented operation must have had its declared 2xx success status validated.
+    let unimplemented_ids: BTreeSet<&str> =
+        UNIMPLEMENTED_SUCCESS.iter().map(|(id, ..)| *id).collect();
+    for (op_id, op) in &CONTRACT.operations {
+        let declared_2xx: u16 = CONTRACT
+            .doc
+            .pointer(&format!("{}/responses", op.pointer))
+            .and_then(Value::as_object)
+            .unwrap()
+            .keys()
+            .find_map(|s| {
+                s.parse::<u16>()
+                    .ok()
+                    .filter(|code| (200..300).contains(code))
+            })
+            .unwrap_or_else(|| panic!("{op_id}: no 2xx response declared in openapi.yaml"));
+
+        let statuses = &rec.seen[op_id];
+        if unimplemented_ids.contains(op_id.as_str()) {
+            assert!(
+                !statuses.contains(&declared_2xx),
+                "{op_id} now answers {declared_2xx}: remove it from UNIMPLEMENTED_SUCCESS and un-ignore its 200 contract test"
+            );
+        } else {
+            assert!(
+                statuses.contains(&declared_2xx),
+                "{op_id}: declared success status {declared_2xx} was never validated (saw {statuses:?})"
+            );
+        }
+    }
+}
+
+// ---- Cross-Cutting Auth, Precondition, Busy, and Version Header Contracts -----------
+
+#[tokio::test]
+async fn auth_and_agent_header_errors_conform_to_problem_contract() {
+    let srv = LiveServer::start().await;
+
+    // Missing Authorization -> 401 (code 8) + WWW-Authenticate: Bearer.
+    srv.check(
+        "listTasks",
+        Req::get("/v1/tasks").no_token(),
+        StatusCode::UNAUTHORIZED,
+        None,
+    )
+    .await;
+
+    // Malformed Authorization -> 401 (code 8).
+    srv.check(
+        "listTasks",
+        Req::get("/v1/tasks")
+            .no_token()
+            .header("authorization", "Basic dXNlcjpwYXNz"),
+        StatusCode::UNAUTHORIZED,
+        None,
+    )
+    .await;
+
+    // Unknown bearer token -> 401 (code 8).
+    srv.check(
+        "listTasks",
+        Req::get("/v1/tasks").token("wrong-token"),
+        StatusCode::UNAUTHORIZED,
+        None,
+    )
+    .await;
+
+    // Agent machine != token machine -> 401 (code 8).
+    srv.check(
+        "listTasks",
+        Req::get("/v1/tasks").agent("debian:w1"),
+        StatusCode::UNAUTHORIZED,
+        None,
+    )
+    .await;
+
+    // Matching debian token + debian agent -> 200.
+    srv.check(
+        "listTasks",
+        Req::get("/v1/tasks")
+            .debian("debian:w1")
+            .header("muster-agent-kind", "claude")
+            .header("muster-agent-model", "opus")
+            .header("muster-agent-run", "run-1")
+            .header("muster-cli-version", "0.1.0"),
+        StatusCode::OK,
+        None,
+    )
+    .await;
+
+    // Missing Muster-Agent -> 422 (code 1).
+    srv.check(
+        "listTasks",
+        Req::get("/v1/tasks").no_agent(),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        None,
+    )
+    .await;
+
+    // Malformed Muster-Agent -> 422 (code 1).
+    srv.check(
+        "listTasks",
+        Req::get("/v1/tasks").agent("not-an-agent"),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        None,
+    )
+    .await;
+
+    // Malformed Muster-Agent-Kind -> 422 (code 1).
+    srv.check(
+        "listTasks",
+        Req::get("/v1/tasks").header("muster-agent-kind", "robot"),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        None,
+    )
+    .await;
+
+    // Unallowed Tailscale peer -> 401 (code 8).
+    let refused_peer = LiveServer::start_with(
+        FixedPeers::new().with(IpAddr::V4(Ipv4Addr::LOCALHOST), "intruder", Some(OWNER)),
+        true,
+    )
+    .await;
+    refused_peer
+        .check(
+            "listTasks",
+            Req::get("/v1/tasks"),
+            StatusCode::UNAUTHORIZED,
+            None,
+        )
+        .await;
+
+    // Unknown peer -> 401 (code 8).
+    let unknown_peer = LiveServer::start_with(FixedPeers::new(), true).await;
+    unknown_peer
+        .check(
+            "listTasks",
+            Req::get("/v1/tasks"),
+            StatusCode::UNAUTHORIZED,
+            None,
+        )
+        .await;
+
+    // Unreachable Tailscale WhoIs daemon -> 503 (code 6, Unreachable).
+    let failing_whois = LiveServer::start_with(
+        FixedPeers::new().failing(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+        true,
+    )
+    .await;
+    let unreachable = failing_whois
+        .check(
+            "listTasks",
+            Req::get("/v1/tasks"),
+            StatusCode::SERVICE_UNAVAILABLE,
+            None,
+        )
+        .await;
+    assert_eq!(unreachable.json()["code"], 6);
+}
+
+/// Verifies `openapi.yaml` declares global bearer security (`machineToken`) with no
+/// per-operation opt-out, and that EVERY operation in `openapi.yaml` rejects both missing
+/// and invalid bearer tokens with HTTP 401 + `WWW-Authenticate: Bearer` + valid `Problem`.
+#[tokio::test]
+async fn every_spec_operation_requires_bearer_auth() {
+    assert_eq!(
+        CONTRACT.doc["security"],
+        json!([{"machineToken": []}]),
+        "openapi.yaml must require machineToken globally"
+    );
+    assert_eq!(
+        CONTRACT
+            .doc
+            .pointer("/components/securitySchemes/machineToken/type"),
+        Some(&json!("http"))
+    );
+    assert_eq!(
+        CONTRACT
+            .doc
+            .pointer("/components/securitySchemes/machineToken/scheme"),
+        Some(&json!("bearer"))
+    );
+
+    let srv = LiveServer::start().await;
+    for (op_id, op) in &CONTRACT.operations {
+        let op_node = CONTRACT.doc.pointer(&op.pointer).unwrap();
+        assert!(
+            op_node.get("security").is_none(),
+            "{op_id}: operation must not override global machineToken security"
+        );
+        let method = Method::from_bytes(op.method.as_bytes()).unwrap();
+        let concrete_path = op
+            .path
+            .replace("{id}", "uwb-1")
+            .replace("{kind}", "blocks")
+            .replace("{to}", "uwb-2")
+            .replace("{key}", "uwb")
+            .replace("{address}", "mac%3Aw1");
+        srv.check(
+            op_id,
+            Req::new(method.clone(), &concrete_path).no_token(),
+            StatusCode::UNAUTHORIZED,
+            None,
+        )
+        .await;
+        srv.check(
+            op_id,
+            Req::new(method, &concrete_path).token("invalid-machine-token"),
+            StatusCode::UNAUTHORIZED,
+            None,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn idempotency_key_and_clock_behind_preconditions_conform_to_contract() {
+    let srv = LiveServer::start().await;
+
+    // Missing Idempotency-Key on write -> 422 (code 1).
+    srv.check(
+        "addProject",
+        Req::post("/v1/projects").json(&json!({"key": "uwb", "name": "UWB"})),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        None,
+    )
+    .await;
+
+    // Unquoted Idempotency-Key -> 422 (code 1).
+    srv.check(
+        "addProject",
+        Req::post("/v1/projects")
+            .key("unquoted")
+            .json(&json!({"key": "uwb", "name": "UWB"})),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        None,
+    )
+    .await;
+
+    // Reusing an Idempotency-Key for a different request -> 422 (code 1).
+    let reused_key = srv.fresh_key();
+    srv.check(
+        "addProject",
+        Req::post("/v1/projects")
+            .key(&reused_key)
+            .json(&json!({"key": "uwb", "name": "UWB"})),
+        StatusCode::CREATED,
+        None,
+    )
+    .await;
+    srv.check(
+        "addProject",
+        Req::post("/v1/projects")
+            .key(&reused_key)
+            .json(&json!({"key": "other", "name": "Different"})),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        None,
+    )
+    .await;
+
+    // Clock behind change feed -> 503 Busy (code 5) with Retry-After: 1 on writes,
+    // while reads still answer 200.
+    srv.state.vitals().set_clock(ClockState::BehindFeed);
+    let busy = srv
+        .check(
+            "createTask",
+            Req::post("/v1/tasks")
+                .key(srv.fresh_key())
+                .json(&json!({"project": "uwb", "title": "Blocked by clock"})),
+            StatusCode::SERVICE_UNAVAILABLE,
+            None,
+        )
+        .await;
+    assert_eq!(busy.json()["code"], 5);
+    assert_eq!(busy.headers[header::RETRY_AFTER], "1");
+
+    srv.check("listTasks", Req::get("/v1/tasks"), StatusCode::OK, None)
+        .await;
+}
+
+#[tokio::test]
+async fn schema_version_header_is_optional_before_first_read_and_present_after() {
+    let srv = LiveServer::start_with(
+        FixedPeers::new().with(IpAddr::V4(Ipv4Addr::LOCALHOST), "acruzdebian", Some(OWNER)),
+        false,
+    )
+    .await;
+
+    // Before the store has been queried for status, Muster-Schema-Version is absent,
+    // which openapi.yaml explicitly allows.
+    let before = srv
+        .check(
+            "listProjects",
+            Req::get("/v1/projects"),
+            StatusCode::OK,
+            None,
+        )
+        .await;
+    assert!(before.headers.get("muster-schema-version").is_none());
+
+    // GET /v1/status reads the schema version and populates the header from then on.
+    let status = srv
+        .check("serverStatus", Req::get("/v1/status"), StatusCode::OK, None)
+        .await;
+    assert!(status.headers.get("muster-schema-version").is_some());
+    CONTRACT
+        .validate_response("serverStatus", &status, true)
+        .unwrap();
+}
+
+// ---- Streamed Response Item Schema Validators (NDJSON & SSE) ------------------------
+
+#[test]
+fn ndjson_export_item_schema_validates_all_record_kinds_and_rejects_bad_lines() {
+    let ndjson = [
+        json!({
+            "record": "project",
+            "key": "uwb",
+            "name": "UWB",
+            "repos": [{"by": "remote", "url": "github.com/org/uwb"}],
+            "next_number": 2,
+            "created_at": "2026-11-24T00:00:00Z"
+        }),
+        json!({
+            "record": "task",
+            "schema": "muster.task/1",
+            "id": "uwb-1",
+            "title": "Range",
+            "body": "",
+            "kind": "task",
+            "priority": 2,
+            "status": "open",
+            "labels": [],
+            "acceptance": [],
+            "files": [],
+            "claim_epoch": 0,
+            "rev": 1,
+            "created_at": "2026-11-24T00:00:00Z",
+            "updated_at": "2026-11-24T00:00:00Z"
+        }),
+        json!({
+            "record": "link",
+            "kind": "blocks",
+            "from": "uwb-1",
+            "to": "uwb-2"
+        }),
+        json!({
+            "record": "note",
+            "task": "uwb-1",
+            "author": "mac:w1",
+            "kind": "progress",
+            "body": "ok",
+            "created_at": "2026-11-24T00:00:00Z"
+        }),
+    ]
+    .iter()
+    .map(ToString::to_string)
+    .collect::<Vec<_>>()
+    .join("\n")
+        + "\n";
+
+    let ok_reply = synthetic_reply(StatusCode::OK, "application/x-ndjson", ndjson.into_bytes());
+    CONTRACT
+        .validate_response("exportTasks", &ok_reply, true)
+        .unwrap();
+
+    // Unknown record tag -> rejected.
+    let bad_tag = synthetic_reply(
+        StatusCode::OK,
+        "application/x-ndjson",
+        br#"{"record":"unknown","id":"uwb-1"}"#.to_vec(),
+    );
+    assert!(
+        CONTRACT
+            .validate_response("exportTasks", &bad_tag, true)
+            .is_err()
+    );
+
+    // Invalid task id inside ExportLine -> rejected.
+    let bad_item = synthetic_reply(
+        StatusCode::OK,
+        "application/x-ndjson",
+        br#"{"record":"link","kind":"blocks","from":"INVALID","to":"uwb-2"}"#.to_vec(),
+    );
+    assert!(
+        CONTRACT
+            .validate_response("exportTasks", &bad_item, true)
+            .is_err()
+    );
+}
+
+#[test]
+fn sse_stream_item_schema_and_content_schema_validate_and_reject_bad_events() {
+    let valid_data = json!({
+        "cursor": "00000000000000010000",
+        "entry": {
+            "id": "e0000000000000001",
+            "task": "uwb-1",
+            "actor": {"agent": "mac:w1"},
+            "verb": "created",
+            "at": "2026-11-24T00:00:00Z"
+        }
+    });
+    let sse = format!(": keepalive\n\nid: e0000000000000001\ndata: {valid_data}\n\n");
+    let ok_reply = synthetic_reply(StatusCode::OK, "text/event-stream", sse.into_bytes());
+    CONTRACT
+        .validate_response("streamEvents", &ok_reply, true)
+        .unwrap();
+
+    // Invalid SSE `id` (uppercase violates `^[a-z0-9]{1,64}$`) -> rejected.
+    let bad_id = format!("id: BAD-ID\ndata: {valid_data}\n\n");
+    let bad_id_reply = synthetic_reply(StatusCode::OK, "text/event-stream", bad_id.into_bytes());
+    assert!(
+        CONTRACT
+            .validate_response("streamEvents", &bad_id_reply, true)
+            .is_err()
+    );
+
+    // Invalid JSON inside `data` -> rejected.
+    let bad_json = "id: e1\ndata: {not-json\n\n";
+    let bad_json_reply = synthetic_reply(
+        StatusCode::OK,
+        "text/event-stream",
+        bad_json.as_bytes().to_vec(),
+    );
+    assert!(
+        CONTRACT
+            .validate_response("streamEvents", &bad_json_reply, true)
+            .is_err()
+    );
+
+    // Valid JSON in `data`, but missing required `cursor` in `StreamItem` -> rejected.
+    let missing_cursor = json!({
+        "entry": {
+            "id": "e1",
+            "actor": {"system": "reaper"},
+            "verb": "expired",
+            "at": "2026-11-24T00:00:00Z"
+        }
+    });
+    let bad_stream = format!("id: e1\ndata: {missing_cursor}\n\n");
+    let bad_stream_reply =
+        synthetic_reply(StatusCode::OK, "text/event-stream", bad_stream.into_bytes());
+    assert!(
+        CONTRACT
+            .validate_response("streamEvents", &bad_stream_reply, true)
+            .is_err()
+    );
+}
+
+// ---- Validator Bite Self-Tests (Prove Violations Always Fail) -----------------------
+
+fn sample_valid_task() -> Value {
+    json!({
+        "schema": "muster.task/1",
+        "id": "uwb-1",
+        "title": "Test",
+        "body": "",
+        "kind": "task",
+        "priority": 2,
+        "status": "open",
+        "labels": [],
+        "acceptance": [],
+        "files": [],
+        "claim_epoch": 0,
+        "rev": 1,
+        "created_at": "2026-11-24T00:00:00Z",
+        "updated_at": "2026-11-24T00:00:00Z"
+    })
+}
+
+#[test]
+fn validator_rejects_undeclared_statuses_and_schema_drift() {
+    let valid_task = sample_valid_task();
+
+    // Sanity: valid 201 passes createTask.
+    let ok = synthetic_reply(
+        StatusCode::CREATED,
+        "application/json",
+        serde_json::to_vec(&valid_task).unwrap(),
+    );
+    CONTRACT.validate_response("createTask", &ok, true).unwrap();
+
+    // 1. Undeclared 2xx status: createTask declares 201, not 200.
+    let wrong_2xx = synthetic_reply(
+        StatusCode::OK,
+        "application/json",
+        serde_json::to_vec(&valid_task).unwrap(),
+    );
+    assert!(
+        CONTRACT
+            .validate_response("createTask", &wrong_2xx, true)
+            .is_err(),
+        "200 must fail createTask (spec declares 201)"
+    );
+
+    // 2. Undeclared error status: 400 is not in Problem's documented statuses.
+    let bad_err_status = synthetic_reply(
+        StatusCode::BAD_REQUEST,
+        "application/problem+json",
+        serde_json::to_vec(&json!({
+            "type": "https://muster.local/errors/bad-input",
+            "title": "Bad input or a refused rule",
+            "status": 400,
+            "detail": "wrong status",
+            "code": 1
+        }))
+        .unwrap(),
+    );
+    assert!(
+        CONTRACT
+            .validate_response("createTask", &bad_err_status, true)
+            .is_err(),
+        "undeclared 400 must fail"
+    );
+
+    // 3. Renamed field: `task_id` instead of required `id`.
+    let mut renamed = valid_task.clone();
+    let obj = renamed.as_object_mut().unwrap();
+    let id_val = obj.remove("id").unwrap();
+    obj.insert("task_id".to_owned(), id_val);
+    let renamed_reply = synthetic_reply(
+        StatusCode::CREATED,
+        "application/json",
+        serde_json::to_vec(&renamed).unwrap(),
+    );
+    assert!(
+        CONTRACT
+            .validate_response("createTask", &renamed_reply, true)
+            .is_err(),
+        "renamed required field must fail"
+    );
+
+    // 4. Invalid `format: date-time`.
+    let mut bad_date = valid_task.clone();
+    bad_date["created_at"] = json!("not-a-timestamp");
+    let bad_date_reply = synthetic_reply(
+        StatusCode::CREATED,
+        "application/json",
+        serde_json::to_vec(&bad_date).unwrap(),
+    );
+    assert!(
+        CONTRACT
+            .validate_response("createTask", &bad_date_reply, true)
+            .is_err(),
+        "invalid date-time format must fail"
+    );
+}
+
+#[test]
+fn validator_rejects_bad_headers_content_type_and_problem_violations() {
+    let ok = synthetic_reply(
+        StatusCode::CREATED,
+        "application/json",
+        serde_json::to_vec(&sample_valid_task()).unwrap(),
+    );
+
+    // 5. Missing mandatory version header (`Muster-API-Version`).
+    let mut missing_hdr = ok.clone();
+    missing_hdr.headers.remove("muster-api-version");
+    assert!(
+        CONTRACT
+            .validate_response("createTask", &missing_hdr, true)
+            .is_err(),
+        "missing Muster-API-Version must fail"
+    );
+
+    // 6. Non-integer `Muster-API-Version` header.
+    let mut bad_hdr = ok.clone();
+    bad_hdr
+        .headers
+        .insert("muster-api-version", "v1".parse().unwrap());
+    assert!(
+        CONTRACT
+            .validate_response("createTask", &bad_hdr, true)
+            .is_err(),
+        "non-integer Muster-API-Version must fail"
+    );
+
+    // 7. Wrong Content-Type (`text/plain` on error instead of `application/problem+json`).
+    let plain_err = synthetic_reply(StatusCode::NOT_FOUND, "text/plain", b"not found".to_vec());
+    assert!(
+        CONTRACT
+            .validate_response("showTask", &plain_err, true)
+            .is_err(),
+        "text/plain error must fail"
+    );
+
+    // 8. Non-empty body on 204 (`unlinkTask`).
+    let non_empty_204 = synthetic_reply(StatusCode::NO_CONTENT, "application/json", b"{}".to_vec());
+    assert!(
+        CONTRACT
+            .validate_response("unlinkTask", &non_empty_204, true)
+            .is_err(),
+        "non-empty 204 must fail"
+    );
+
+    // 9. Busy (code 5) missing `Retry-After`.
+    let busy_no_retry = synthetic_reply(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "application/problem+json",
+        serde_json::to_vec(&json!({
+            "type": "https://muster.local/errors/busy",
+            "title": "Busy, retry later",
+            "status": 503,
+            "detail": "busy",
+            "code": 5
+        }))
+        .unwrap(),
+    );
+    assert!(
+        CONTRACT
+            .validate_response("createTask", &busy_no_retry, true)
+            .is_err(),
+        "code 5 without Retry-After must fail"
+    );
+}
+
+fn synthetic_reply(status: StatusCode, content_type: &str, bytes: Vec<u8>) -> Reply {
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CONTENT_TYPE, content_type.parse().unwrap());
+    headers.insert("muster-api-version", "1".parse().unwrap());
+    headers.insert("muster-min-cli-version", "0.1.0".parse().unwrap());
+    headers.insert("muster-schema-version", "1".parse().unwrap());
+    Reply {
+        status,
+        headers,
+        bytes,
+    }
+}
+
+// ---- Spec-vs-Server Mismatches (Phase 2/3/4 Unimplemented Endpoints) ----------------
+
+#[tokio::test]
+#[ignore = "contract mismatch: GET /v1/doctor is declared in openapi.yaml (200 DoctorReport) but unrouted in musterd::doctor and returns 404 (roadmap O2)"]
+async fn mismatch_doctor_returns_200_doctor_report() {
+    let srv = LiveServer::start().await;
+    srv.check("doctor", Req::get("/v1/doctor"), StatusCode::OK, None)
+        .await;
+}
+
+#[tokio::test]
+#[ignore = "contract mismatch: GET /v1/events is declared in openapi.yaml (200 EventPage) but routes/later.rs returns 503 Unreachable (roadmap R4)"]
+async fn mismatch_list_events_returns_200_event_page() {
+    let srv = LiveServer::start().await;
+    srv.check("listEvents", Req::get("/v1/events"), StatusCode::OK, None)
+        .await;
+}
+
+#[tokio::test]
+#[ignore = "contract mismatch: GET /v1/export is declared in openapi.yaml (200 application/x-ndjson ExportLine) but routes/later.rs returns 503 Unreachable (roadmap B1)"]
+async fn mismatch_export_tasks_returns_200_ndjson() {
+    let srv = LiveServer::start().await;
+    srv.check("exportTasks", Req::get("/v1/export"), StatusCode::OK, None)
+        .await;
+}
+
+#[tokio::test]
+#[ignore = "contract mismatch: POST /v1/import is declared in openapi.yaml (200 ImportReport) but routes/later.rs returns 503 Unreachable (roadmap Phase 4)"]
+async fn mismatch_import_tasks_returns_200_import_report() {
+    let srv = LiveServer::start().await;
+    srv.check(
+        "importTasks",
+        Req::post("/v1/import")
+            .key(srv.fresh_key())
+            .header("content-type", "application/x-ndjson")
+            .raw(b"".to_vec()),
+        StatusCode::OK,
+        None,
+    )
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "contract mismatch: GET /v1/tasks/{id}/graph is declared in openapi.yaml (200 Graph) but routes/later.rs returns 503 Unreachable (roadmap Phase 4)"]
+async fn mismatch_graph_task_returns_200_graph() {
+    let srv = LiveServer::start().await;
+    srv.check(
+        "addProject",
+        Req::post("/v1/projects")
+            .key(srv.fresh_key())
+            .json(&json!({"key": "uwb", "name": "UWB"})),
+        StatusCode::CREATED,
+        None,
+    )
+    .await;
+    let task = srv
+        .check(
+            "createTask",
+            Req::post("/v1/tasks")
+                .key(srv.fresh_key())
+                .json(&json!({"project": "uwb", "title": "Root"})),
+            StatusCode::CREATED,
+            None,
+        )
+        .await
+        .json();
+    let id = task["id"].as_str().unwrap();
+    srv.check(
+        "graphTask",
+        Req::get(format!("/v1/tasks/{id}/graph")),
+        StatusCode::OK,
+        None,
+    )
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "contract mismatch: GET /v1/stream is declared in openapi.yaml (200 text/event-stream StreamItem) but unrouted in musterd::stream and returns 404 (roadmap R4)"]
+async fn mismatch_stream_events_returns_200_sse() {
+    let srv = LiveServer::start().await;
+    srv.check("streamEvents", Req::get("/v1/stream"), StatusCode::OK, None)
+        .await;
+}
