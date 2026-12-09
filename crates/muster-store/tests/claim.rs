@@ -1738,12 +1738,17 @@ fn reopen_without_the_bump(a: &TaskId) -> String {
 /// `reopen a` commits while a claim of `b`, which `a` blocks, holds its snapshot: with the
 /// dependant's `rev` bump the claim conflicts and its retry is refused; the control without the
 /// bump commits the claim of a task whose blocker is open, so the test can see the skew.
+///
+/// The control's reopen goes through a [`root_session`], and the check that it committed
+/// through the store, not [`ScratchServer::sql`]: both run while the claim holds its
+/// transaction, inside its 2-second deadline, and a loaded host spent it on the two sign-ins.
 #[test]
 fn a_claim_never_commits_after_a_reopen_that_made_its_task_unready() {
     run(|| async {
         let Some((server, store)) = setup().await else {
             return;
         };
+        let root = root_session(&server).await;
         for bump in [true, false] {
             let a = create(&store, "a").await;
             let b = create(&store, "b").await;
@@ -1769,11 +1774,11 @@ fn a_claim_never_commits_after_a_reopen_that_made_its_task_unready() {
                         .unwrap(),
                 );
             } else {
-                server.sql(&reopen_without_the_bump(&a)).await.unwrap();
+                sql_on(&root, reopen_without_the_bump(&a)).await;
             }
             assert_eq!(
-                stored(&server, &a).await["status"],
-                "open",
+                store.task(&a).await.unwrap().status(),
+                Status::Open,
                 "the reopen committed while the claim held its snapshot"
             );
             pause.release().await;
@@ -2354,15 +2359,24 @@ async fn root_session(server: &ScratchServer) -> Surreal<Any> {
     db
 }
 
+/// Runs `query` on `db`, a [`root_session`], and fails on any statement's error.
+async fn sql_on(db: &Surreal<Any>, query: String) {
+    db.query(query)
+        .await
+        .and_then(surrealdb::IndexedResults::check)
+        .unwrap();
+}
+
 /// As [`server_defer`], on `db`, a [`root_session`].
 async fn defer_on(db: &Surreal<Any>, id: &TaskId) {
-    db.query(format!(
-        "UPDATE {} SET defer_until = d'2100-01-01T00:00:00Z', rev += 1;",
-        record(id)
-    ))
-    .await
-    .and_then(surrealdb::IndexedResults::check)
-    .unwrap();
+    sql_on(
+        db,
+        format!(
+            "UPDATE {} SET defer_until = d'2100-01-01T00:00:00Z', rev += 1;",
+            record(id)
+        ),
+    )
+    .await;
 }
 
 /// A claim of the next ready task tries up to 5 candidates (docs/concurrency.md, step 4): six
