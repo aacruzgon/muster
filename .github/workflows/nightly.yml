@@ -46,6 +46,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_NET_RETRY: "10" # Keep crate downloads and index fetches going through short DNS outages.
   CARGO_INCREMENTAL: "0"
   CARGO_BUILD_JOBS: "8"
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -86,9 +87,11 @@ jobs:
       # See ci.yml's deny job: cargo deny reads yanks from cargo's index cache, which a build
       # against a lock file never refreshes.
       - name: Refresh the crates.io index cache
-        run: cargo update --dry-run
+        run: .github/scripts/retry-network.sh cargo update --dry-run
+      - name: Fetch the advisory database and locked crates
+        run: .github/scripts/retry-network.sh cargo deny --locked fetch db index
       - name: cargo deny
-        run: cargo deny --locked check advisories bans licenses sources
+        run: cargo deny --locked --offline check advisories bans licenses sources
 
   # The upgrade matrix's newest-release half (docs/testing.md): the suites that start a server, on
   # the newest SurrealDB 4.x release instead of the pin. A failure says that release breaks

@@ -57,6 +57,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_NET_RETRY: "10" # Keep crate downloads and index fetches going through short DNS outages.
   CARGO_INCREMENTAL: "0"
   CARGO_BUILD_JOBS: "8"
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -125,12 +126,14 @@ jobs:
       # of the last time cargo resolved it, and a later yank goes unseen: serde 1.0.229, yanked
       # after this cache had it, passed here while a local cargo deny failed on it (2026-12-08).
       # A dry-run update fetches the current entry of every crate in the graph (about 2,800
-      # files, 4 s) and writes no lock file. The advisory database needs nothing: cargo deny
-      # fetches it on every run.
+      # files, 4 s) and writes no lock file. cargo deny fetch index downloads the locked crates
+      # for the offline check. It does not replace this refresh of the yanked flags.
       - name: Refresh the crates.io index cache
-        run: cargo update --dry-run
+        run: .github/scripts/retry-network.sh cargo update --dry-run
+      - name: Fetch the advisory database and locked crates
+        run: .github/scripts/retry-network.sh cargo deny --locked fetch db index
       - name: cargo deny
-        run: cargo deny --locked check advisories bans licenses sources
+        run: cargo deny --locked --offline check advisories bans licenses sources
 
   # The /v1 contract, openapi.yaml (ADR 0002; docs/cli-and-api.md, "The HTTP API").
   openapi:
