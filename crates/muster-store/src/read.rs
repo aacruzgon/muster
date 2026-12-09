@@ -76,9 +76,11 @@ const TASKS_EVERYWHERE: &str = "SELECT *, record::id(id) AS key FROM task \
 // A task deferred past `$now` is pruned here, since `assess` refuses it anyway, so each page
 // carries only tasks it could hand out.
 // `<-blocks<-task` is the tasks that block it, `<-parent_of<-task` its parent.
+// SurrealDB 4.0.1 seeks both columns of `task_status` only with grouped equality pairs
+// (docs/spikes/gate-1-latency.md#where-readys-time-goes-now).
 const READY_IN_PROJECT: &str = "SELECT *, record::id(id) AS key, \
     <-blocks<-task.status AS blocker_statuses, <-parent_of<-task.defer_until AS parent_defer \
-    FROM task WHERE project = $project AND status IN ['open', 'in_progress'] \
+    FROM task WHERE ((project = $project AND status = 'open') OR (project = $project AND status = 'in_progress')) \
     AND kind != 'epic' AND labels CONTAINSALL $labels \
     AND (defer_until = NONE OR defer_until <= $now) \
     ORDER BY priority, created_at, id LIMIT $page START $start";

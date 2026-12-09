@@ -69,9 +69,11 @@ const REV: Param = Param::new("rev");
 /// The candidates of a claim of the next ready task, a page at a time, in `ready`'s order:
 /// what [`assess`] could call ready (statuses `open` and `in_progress`, no epics, every label),
 /// each with its facts and its key.
+/// Grouped equality pairs let SurrealDB 4.0.1 seek both columns of `task_status`
+/// (docs/spikes/gate-1-latency.md#where-readys-time-goes-now).
 pub(super) const CANDIDATES_IN_PROJECT: &str = "SELECT *, record::id(id) AS key, \
     <-blocks<-task.status AS blocker_statuses, <-parent_of<-task.defer_until AS parent_defer \
-    FROM task WHERE project = $project AND status IN ['open', 'in_progress'] \
+    FROM task WHERE ((project = $project AND status = 'open') OR (project = $project AND status = 'in_progress')) \
     AND kind != 'epic' AND labels CONTAINSALL $labels \
     ORDER BY priority, created_at, id LIMIT $page START $start";
 pub(super) const CANDIDATES_EVERYWHERE: &str = "SELECT *, record::id(id) AS key, \
