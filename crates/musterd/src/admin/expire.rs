@@ -24,7 +24,7 @@ pub(crate) async fn direct(
     env: &Env,
     out: &mut impl Write,
 ) -> Result<(), AdminError> {
-    require_stopped(env).await?;
+    require_stopped(env)?;
     let password = setup.password(MUSTER_ADMIN)?;
     let store = SurrealStore::open(setup.connect_options(MUSTER_ADMIN, &password)).await?;
     in_step(store.clock().check)?;

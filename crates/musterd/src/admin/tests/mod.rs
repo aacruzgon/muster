@@ -10,7 +10,8 @@ mod socket;
 mod tokens;
 mod verify;
 
-use std::os::unix::fs::PermissionsExt;
+use std::fs::{self, File};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -34,7 +35,7 @@ use tokio::task::JoinHandle;
 use super::define_users::USERS;
 use super::env::Env;
 use super::error::AdminError;
-use super::socket::{self as admin_socket, Probe};
+use super::socket as admin_socket;
 use super::verify::Manifest;
 use super::{Admin, execute};
 use crate::AppState;
@@ -167,10 +168,30 @@ impl Rig {
         std::os::unix::net::UnixListener::bind(path).unwrap()
     }
 
-    /// A socket file that nothing listens on, as a killed `musterd` leaves one.
-    pub(super) async fn stale_socket(&self) {
-        drop(self.fake_socket());
-        wait_until_silent(&self.socket()).await;
+    /// An independent handle holding the exclusive lock, as a running server does.
+    pub(super) fn hold_socket_lock(&self) -> File {
+        let path = self.socket();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let lock = File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(path.with_added_extension("lock"))
+            .unwrap();
+        lock.try_lock().unwrap();
+        lock
+    }
+
+    /// Leaves a socket file that nothing has listened on.
+    pub(super) fn stale_socket(&self) {
+        let path = self.socket();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let socket =
+            socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None).unwrap();
+        socket
+            .bind(&socket2::SockAddr::unix(path).unwrap())
+            .unwrap();
     }
 
     /// Serves the admin socket over `store` and `tokens`, as `musterd` does, and waits until
@@ -180,12 +201,8 @@ impl Rig {
         state: AppState<S>,
         tokens: Arc<MachineTokens>,
     ) -> Served {
-        let path = self.socket();
-        let task = {
-            let path = path.clone();
-            tokio::spawn(async move { admin_socket::serve(&path, state, tokens).await })
-        };
-        wait_until_it_answers(&path).await;
+        let bound = admin_socket::bind(&self.socket()).await.unwrap();
+        let task = tokio::spawn(async move { match bound.serve(state, tokens).await {} });
         Served { task }
     }
 
@@ -222,28 +239,16 @@ impl Drop for Served {
 }
 
 pub(super) async fn wait_until_it_answers(path: &Path) {
-    wait_until(path, Probe::Answers).await;
-}
-
-/// Waits until nothing listens on `path`. A listener dropped while another test starts a
-/// process stays open until that process has replaced itself.
-pub(super) async fn wait_until_silent(path: &Path) {
-    wait_until(path, Probe::Silent).await;
-}
-
-/// Polls until the probe shows `expected`. A probe error is a state in passing, not a
-/// failure: a listener closed while a child process still holds its descriptor resets the
-/// connection (`ECONNRESET`, seen in CI) instead of refusing it, until the child execs.
-async fn wait_until(path: &Path, expected: Probe) {
-    let mut last = None;
     for _ in 0..500 {
-        match admin_socket::probe(path).await {
-            Ok(probe) if probe == expected => return,
-            seen => last = Some(seen),
+        if tokio::net::UnixStream::connect(path).await.is_ok() {
+            return;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    panic!("the socket never showed {expected:?}; last probe: {last:?}");
+    panic!(
+        "the socket never accepted a connection at {}",
+        path.display()
+    );
 }
 
 /// A file's permission bits.

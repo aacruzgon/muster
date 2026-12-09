@@ -1,11 +1,15 @@
 //! The admin socket: its permissions, who it refuses and what it refuses, and how it comes
 //! and goes.
 
-use std::fs::Permissions;
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-use std::os::unix::net::UnixListener as StdUnixListener;
+use std::fs::{self, File, Permissions, TryLockError};
+use std::future::{Future, poll_fn};
+use std::io::ErrorKind;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::net::{UnixListener as StdUnixListener, UnixStream as StdUnixStream};
 use std::path::Path;
+use std::pin::pin;
 use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use jiff::Timestamp;
@@ -34,12 +38,6 @@ fn tokens() -> Arc<MachineTokens> {
     Arc::new(MachineTokens::default())
 }
 
-/// A task serving the socket at the rig's path.
-fn serving(rig: &Rig) -> tokio::task::JoinHandle<Result<(), SocketError>> {
-    let (path, state) = (rig.socket(), state(rig));
-    tokio::spawn(async move { socket::serve(&path, state, tokens()).await })
-}
-
 /// Sends `bytes`, closes the sending half, and returns all that comes back.
 async fn raw(path: &Path, bytes: &[u8]) -> Vec<u8> {
     let mut stream = UnixStream::connect(path).await.unwrap();
@@ -54,7 +52,7 @@ async fn raw(path: &Path, bytes: &[u8]) -> Vec<u8> {
 }
 
 #[tokio::test]
-async fn the_socket_is_mode_600_in_a_directory_of_mode_700() {
+async fn the_socket_and_its_persistent_lock_are_mode_600() {
     let rig = Rig::new("127.0.0.1:1");
     let path = rig.socket();
     assert_eq!(
@@ -68,21 +66,33 @@ async fn the_socket_is_mode_600_in_a_directory_of_mode_700() {
     std::fs::create_dir_all(directory).unwrap();
     std::fs::set_permissions(directory, Permissions::from_mode(0o755)).unwrap();
     let served = rig.serve(state(&rig), tokens()).await;
+    let lock = path.with_added_extension("lock");
+    let inode = fs::metadata(&lock).unwrap().ino();
     assert_eq!(mode(&path), 0o600);
+    assert_eq!(mode(&lock), 0o600);
     assert_eq!(mode(directory), 0o700);
     assert!(std::fs::metadata(&path).unwrap().file_type().is_socket());
     served.stop().await;
-    // A stopped server takes its socket with it.
+    // The socket is gone but the same lock inode remains available.
     assert!(!path.exists());
+    assert_eq!(fs::metadata(&lock).unwrap().ino(), inode);
+    File::open(&lock).unwrap().try_lock_shared().unwrap();
 }
 
 #[tokio::test]
 async fn a_socket_nothing_listens_on_is_replaced() {
     let rig = Rig::new("127.0.0.1:1");
-    rig.stale_socket().await;
-    assert!(rig.socket().exists());
+    rig.stale_socket();
+    let path = rig.socket();
+    assert!(fs::metadata(&path).unwrap().file_type().is_socket());
+    let error = StdUnixStream::connect(&path).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::ConnectionRefused, "{error}");
+    rig.hold_socket_lock().unlock().unwrap();
+    assert_eq!(socket::probe(&path).unwrap(), Probe::Stopped);
+
     let _served = rig.serve(state(&rig), tokens()).await;
-    assert_eq!(mode(&rig.socket()), 0o600);
+    assert_eq!(socket::probe(&path).unwrap(), Probe::Running);
+    assert_eq!(mode(&path), 0o600);
     rig.run(EXPIRE).await.ok();
 }
 
@@ -92,14 +102,12 @@ async fn a_file_that_isnt_a_socket_is_left_alone() {
     let path = rig.socket();
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(&path, "not a socket").unwrap();
-    let probe_error = socket::probe(&path).await.unwrap_err();
+    let probe_error = socket::probe(&path).unwrap_err();
     assert!(
         matches!(probe_error, SocketError::NotASocket(_)),
         "{probe_error}"
     );
-    let error = socket::serve(&path, state(&rig), tokens())
-        .await
-        .unwrap_err();
+    let error = socket::bind(&path).await.unwrap_err();
     assert!(matches!(error, SocketError::NotASocket(_)), "{error}");
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "not a socket");
 
@@ -107,13 +115,13 @@ async fn a_file_that_isnt_a_socket_is_left_alone() {
     std::fs::remove_file(&path).unwrap();
     std::fs::create_dir(&path).unwrap();
     assert!(matches!(
-        socket::probe(&path).await,
+        socket::probe(&path),
         Err(SocketError::NotASocket(_))
     ));
     std::fs::remove_dir(&path).unwrap();
     std::os::unix::fs::symlink(rig.dir.path(), &path).unwrap();
     assert!(matches!(
-        socket::probe(&path).await,
+        socket::probe(&path),
         Err(SocketError::NotASocket(_))
     ));
     assert!(path.is_symlink());
@@ -127,9 +135,13 @@ async fn a_live_servers_socket_is_waited_for_and_never_taken() {
     let behind = state(&rig);
     behind.vitals().set_clock(ClockState::BehindFeed);
     let first = rig.serve(behind, tokens()).await;
-    let second = serving(&rig);
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(!second.is_finished());
+    let mut second = pin!(socket::bind(&path));
+    assert!(
+        second
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    );
     // The first still answers on its own socket.
     let error = rig.run(EXPIRE).await.err();
     assert!(
@@ -144,9 +156,14 @@ async fn a_live_servers_socket_is_waited_for_and_never_taken() {
     );
     first.stop().await;
     // The second takes over once the first is gone.
-    wait_until_it_answers(&path).await;
+    let second = timeout(Duration::from_secs(5), second)
+        .await
+        .unwrap()
+        .unwrap();
+    let second_state = state(&rig);
+    let task = tokio::spawn(second.serve(second_state, tokens()));
     rig.run(EXPIRE).await.ok();
-    second.abort();
+    task.abort();
 }
 
 #[tokio::test]
@@ -157,7 +174,8 @@ async fn a_stopping_server_leaves_a_socket_that_replaced_its_own() {
     let _other = rig.fake_socket();
     served.stop().await;
     assert!(rig.socket().exists());
-    assert_eq!(socket::probe(&rig.socket()).await.unwrap(), Probe::Answers);
+    assert!(StdUnixStream::connect(rig.socket()).is_ok());
+    assert_eq!(socket::probe(&rig.socket()).unwrap(), Probe::Stopped);
 }
 
 #[tokio::test]
@@ -189,7 +207,7 @@ async fn a_request_that_isnt_one_is_refused() {
             "{reply:?}"
         );
     }
-    // A connection that sends nothing, as a probe does, gets nothing; and the server
+    // A connection that sends nothing, gets nothing; and the server
     // goes on serving.
     assert_eq!(raw(&rig.socket(), b"").await, Vec::<u8>::new());
     rig.run(EXPIRE).await.ok();
@@ -282,7 +300,7 @@ async fn the_commands_say_when_musterd_isnt_running() {
     // No socket, then a stale one.
     for stale in [false, true] {
         if stale {
-            rig.stale_socket().await;
+            rig.stale_socket();
         }
         for command in [EXPIRE, rotate()] {
             let ran = rig.run(command).await;
@@ -416,7 +434,7 @@ async fn a_starting_socket_refuses_migrate_and_answers_starting_until_ready() {
     }
     assert!(!rig.loaded().machine_tokens.exists());
 
-    // Malformed requests are still refused with exit 1; empty probes get no reply.
+    // Malformed requests are still refused with exit 1. Empty connections get no reply.
     let bad = raw(&path, b"hello\n").await;
     let reply: Reply = serde_json::from_slice(&bad).unwrap();
     assert!(
@@ -450,110 +468,125 @@ async fn a_starting_socket_refuses_migrate_and_answers_starting_until_ready() {
 }
 
 #[tokio::test]
-async fn a_starting_socket_replaces_a_stale_socket_and_never_takes_a_live_one() {
+async fn a_held_lock_means_running_even_with_a_missing_or_stale_socket() {
+    for (stale, expected) in [
+        (false, ErrorKind::NotFound),
+        (true, ErrorKind::ConnectionRefused),
+    ] {
+        let rig = Rig::new("127.0.0.1:1");
+        let path = rig.socket();
+        if stale {
+            rig.stale_socket();
+            assert!(fs::metadata(&path).unwrap().file_type().is_socket());
+        } else {
+            assert!(!path.exists());
+        }
+
+        let _lock = rig.hold_socket_lock();
+        let other = File::open(path.with_added_extension("lock")).unwrap();
+        assert!(matches!(
+            other.try_lock_shared(),
+            Err(TryLockError::WouldBlock)
+        ));
+        let error = StdUnixStream::connect(&path).unwrap_err();
+        assert_eq!(error.kind(), expected, "{error}");
+
+        assert_eq!(socket::probe(&path).unwrap(), Probe::Running);
+        let error = socket::ask(&path, &Request::ExpireAll {})
+            .await
+            .unwrap_err();
+        assert!(matches!(error, SocketError::Exchange { .. }), "{error}");
+        assert_eq!(error.exit_code(), ExitCode::Unreachable);
+
+        for command in [Admin::Migrate, Admin::ExpireAll { direct: true }] {
+            let error = rig.run(command).await.err();
+            assert!(
+                matches!(&error, AdminError::MusterdRunning { socket } if *socket == path),
+                "{error}"
+            );
+            assert_eq!(error.exit_code(), ExitCode::BadInput);
+            assert!(
+                error.to_string().contains("stop `musterd` first"),
+                "{error}"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_concurrent_claims_have_one_winner() {
     let rig = Rig::new("127.0.0.1:1");
     let path = rig.socket();
-    // Stale socket is replaced at bind time.
-    rig.stale_socket().await;
-    assert!(path.exists());
-    let mut first = AdminSocket::bind_in(&rig.env).await.unwrap();
-    assert_eq!(mode(&path), 0o600);
-    let first_task = tokio::spawn(async move {
-        let _ = first.serve_starting().await;
-    });
-
-    // A second server starting while the first is still starting waits and never takes it.
-    let env2 = rig.env.clone();
-    let second_bind = tokio::spawn(async move { AdminSocket::bind_in(&env2).await });
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(!second_bind.is_finished());
-    let error = rig.run(EXPIRE).await.err();
-    assert_eq!(error.exit_code(), ExitCode::Unreachable, "{error}");
-
-    // Once the first stops, the second finishes binding and takes over.
-    first_task.abort();
-    let _ = first_task.await;
-    let second = timeout(Duration::from_secs(5), second_bind)
-        .await
-        .expect("second binds once first stops")
-        .unwrap()
-        .unwrap();
-    let second_state = state(&rig);
-    let second_task = tokio::spawn(async move { second.serve(second_state, tokens()).await });
-    wait_until_it_answers(&path).await;
-    rig.run(EXPIRE).await.ok();
-    second_task.abort();
-    let _ = second_task.await;
+    assert!(!path.exists());
+    let start = Arc::new(tokio::sync::Barrier::new(2));
+    let claim_once = || {
+        let path = path.clone();
+        let start = Arc::clone(&start);
+        tokio::spawn(async move {
+            let mut binding = pin!(socket::bind(&path));
+            start.wait().await;
+            // Capture the first poll from both attempts, retaining any winning socket.
+            poll_fn(|cx| Poll::Ready(binding.as_mut().poll(cx))).await
+        })
+    };
+    let (first, second) = tokio::join!(claim_once(), claim_once());
+    let winner = match (first.unwrap(), second.unwrap()) {
+        (Poll::Ready(bound), Poll::Pending) | (Poll::Pending, Poll::Ready(bound)) => bound.unwrap(),
+        results => panic!("expected one successful claim and one waiter, got {results:?}"),
+    };
+    assert_eq!(socket::probe(&path).unwrap(), Probe::Running);
+    assert!(StdUnixStream::connect(&path).is_ok());
+    drop(winner);
+    assert_eq!(socket::probe(&path).unwrap(), Probe::Stopped);
+    assert!(!path.exists());
 }
 
 #[tokio::test]
-async fn a_listener_closing_mid_connect_is_still_seen_as_answering_and_claim_recovers() {
-    use std::future::Future;
-    use std::task::{Context, Waker};
-
+async fn a_listener_closing_mid_connect_makes_a_request_unreachable() {
     let rig = Rig::new("127.0.0.1:1");
     let path = rig.socket();
     let mut cx = Context::from_waker(Waker::noop());
 
-    // 0. The stimulus arrives: on Linux, a connect queued on a listener that then closes fails
-    //    with `ECONNRESET`. macOS completes the connect instead, so there the steps below
-    //    only cover the accepted path.
+    // On Linux, a connect queued on a listener that then closes fails with ECONNRESET.
+    // macOS completes the connect instead, so the request fails during the exchange.
     #[cfg(target_os = "linux")]
     {
         let listener = rig.fake_socket();
-        let mut connecting = std::pin::pin!(UnixStream::connect(&path));
+        let mut connecting = pin!(UnixStream::connect(&path));
         assert!(connecting.as_mut().poll(&mut cx).is_pending());
         drop(listener);
         let error = connecting.await.unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset, "{error}");
-        std::fs::remove_file(&path).unwrap();
+        assert_eq!(error.kind(), ErrorKind::ConnectionReset, "{error}");
+        fs::remove_file(&path).unwrap();
     }
 
-    // 1. `probe` treats a peer reset mid-connect (listener closed before accepting a queued
-    //    connection) as answering, never `Unknown`: `migrate` still refuses with "stop
-    //    `musterd` first" and `claim` waits.
     let listener = rig.fake_socket();
-    let mut probing = std::pin::pin!(socket::probe(&path));
-    assert!(probing.as_mut().poll(&mut cx).is_pending());
-    drop(listener);
-    assert_eq!(probing.await.unwrap(), Probe::Answers);
-
-    // 2. `bind` (`claim`) waits past a reset probe and takes over once the old listener is
-    //    gone, instead of aborting startup with `SocketError::Unknown`.
-    std::fs::remove_file(&path).unwrap();
-    let listener = rig.fake_socket();
-    let mut binding = std::pin::pin!(socket::bind(&path));
-    assert!(binding.as_mut().poll(&mut cx).is_pending());
-    drop(listener);
-    let bound = timeout(Duration::from_secs(5), binding)
-        .await
-        .expect("bind retries after a reset probe")
-        .unwrap();
-    drop(bound);
-
-    // 3. `ask` treats a peer reset mid-connect as unreachable (exit 6), not bad input
-    //    (exit 1).
-    let listener = rig.fake_socket();
-    let mut asking = std::pin::pin!(socket::ask(&path, &Request::ExpireAll {}));
+    let mut asking = pin!(socket::ask(&path, &Request::ExpireAll {}));
     assert!(asking.as_mut().poll(&mut cx).is_pending());
     drop(listener);
     let error = asking.await.unwrap_err();
     assert_eq!(error.exit_code(), ExitCode::Unreachable, "{error}");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
-async fn probe_counts_a_full_backlog_as_answering() {
+async fn a_full_backlog_cannot_hide_the_server_or_let_another_claim_its_socket() {
     let rig = Rig::new("127.0.0.1:1");
     let path = rig.socket();
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let _lock = rig.hold_socket_lock();
     let listener =
         socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None).unwrap();
     let addr = socket2::SockAddr::unix(&path).unwrap();
     listener.bind(&addr).unwrap();
     listener.listen(1).unwrap();
+    let inode = fs::metadata(&path).unwrap().ino();
 
-    // Fill the accept queue without accepting, as a hung server's backlog fills up.
+    // Fill the queue without accepting, then prove the kernel refuses another connect.
+    let expected = if cfg!(target_os = "macos") {
+        ErrorKind::ConnectionRefused
+    } else {
+        ErrorKind::WouldBlock
+    };
     let mut held = Vec::new();
     loop {
         let client =
@@ -561,17 +594,27 @@ async fn probe_counts_a_full_backlog_as_answering() {
         client.set_nonblocking(true).unwrap();
         match client.connect(&addr) {
             Ok(()) => held.push(client),
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
-            Err(err) => panic!("unexpected connect error while filling backlog: {err}"),
+            Err(error) => {
+                assert_eq!(error.kind(), expected, "{error}");
+                break;
+            }
         }
         assert!(held.len() < 1024, "backlog never filled");
     }
+    assert!(!held.is_empty());
 
-    assert_eq!(socket::probe(&path).await.unwrap(), Probe::Answers);
+    assert_eq!(socket::probe(&path).unwrap(), Probe::Running);
+    let mut binding = pin!(socket::bind(&path));
+    assert!(
+        binding
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    );
+    assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
     let error = socket::ask(&path, &Request::ExpireAll {})
         .await
         .unwrap_err();
+    assert!(matches!(error, SocketError::Exchange { .. }), "{error}");
     assert_eq!(error.exit_code(), ExitCode::Unreachable, "{error}");
-    drop(held);
-    drop(listener);
 }

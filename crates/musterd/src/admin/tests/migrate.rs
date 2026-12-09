@@ -8,7 +8,7 @@ use muster_core::ExitCode;
 use muster_testkit::surreal::{Provision, ScratchServer};
 use serde_json::{Value, json};
 
-use super::{Rig, chain, migrated, mode, project, rows, server, store, task, wait_until_silent};
+use super::{Rig, chain, migrated, mode, project, rows, server, store, task};
 use crate::admin::error::AdminError;
 use crate::admin::socket::SocketError;
 use crate::admin::{Admin, tests::new_task};
@@ -145,11 +145,12 @@ async fn an_up_to_date_database_is_exported_and_left_as_it_is() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn it_refuses_while_the_admin_socket_answers() {
+async fn it_refuses_while_the_admin_socket_lock_is_held() {
     let Some((server, rig)) = empty().await else {
         return;
     };
-    let listener = rig.fake_socket();
+    rig.stale_socket();
+    let lock = rig.hold_socket_lock();
     let error = rig.run(Admin::Migrate).await.err();
     assert!(
         matches!(&error, AdminError::MusterdRunning { socket } if *socket == rig.socket()),
@@ -164,9 +165,8 @@ async fn it_refuses_while_the_admin_socket_answers() {
     assert_eq!(rig.exports(), Vec::<PathBuf>::new());
     assert_eq!(recorded(&server).await, json!([]));
 
-    // A socket file nothing listens on is a stopped `musterd`.
-    drop(listener);
-    wait_until_silent(&rig.socket()).await;
+    // Once the lock is free, the same leftover socket doesn't prevent a migration.
+    lock.unlock().unwrap();
     assert!(rig.socket().exists());
     rig.run(Admin::Migrate).await.ok();
     assert_eq!(recorded(&server).await, json!(["0001_init"]));

@@ -1,24 +1,24 @@
 //! The admin socket, `$XDG_RUNTIME_DIR/musterd/admin.sock`, between `musterd admin` and the
 //! running server (docs/cli-and-api.md, "Administration").
 //!
-//! **Who may use it.** The socket is mode 600 in a directory of mode 700, so only the user
-//! `musterd` runs as (and root) can connect. Nothing else authenticates a request.
+//! **Who may use it.** The socket and its lock file are mode 600 in a directory of mode
+//! 700, so only the user `musterd` runs as (and root) can connect. Nothing else
+//! authenticates a request.
 //!
 //! **The protocol** is one JSON line each way: a request ([`Request`]), then a reply
 //! ([`Reply`]), and the connection closes. The two ends are the same binary, so it has no
 //! version of its own: a `musterd admin` newer than the running server gets a refusal for a
 //! request that server doesn't know.
 //!
-//! **"Running" means the socket accepts a connection** ([`probe`]), answered or not, so a
-//! server that hangs still counts: `migrate` and `expire-all --direct` refuse. So does a
-//! connection reset by a listener closing mid-connect, or refused for a full accept queue
-//! on Linux. A socket file that nothing listens on, left by a server that was killed,
-//! doesn't.
+//! **"Running" means `musterd` holds an exclusive lock on `admin.sock.lock`** ([`probe`]).
+//! It takes the lock before binding and holds it through socket cleanup, so `migrate` and
+//! `expire-all --direct` refuse even if the socket is missing or its accept queue is full.
+//! With the lock free, the next server can replace a leftover socket file.
 
 use std::convert::Infallible;
-use std::fs::{self, DirBuilder, Permissions};
+use std::fs::{self, DirBuilder, File, Permissions, TryLockError};
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -49,7 +49,7 @@ const MAX_REPLY: u64 = 16 * 1024 * 1024;
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long `musterd admin` waits for a reply: far above `expire-all`'s store deadline.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(30);
-/// How often a server that found the socket held by another process looks again.
+/// How often a server retries taking the admin socket lock.
 const HELD_RETRY: Duration = Duration::from_secs(1);
 /// The pause after a failed `accept`, such as one for want of file descriptors.
 const ACCEPT_RETRY: Duration = Duration::from_millis(100);
@@ -123,12 +123,12 @@ pub(crate) enum SocketError {
         #[source]
         source: io::Error,
     },
-    /// The connection failed in a way that doesn't say whether a server is there.
-    #[error("can't tell whether musterd listens on {}", .path.display())]
+    /// Checking the lock or connecting failed in a way that leaves the server's state unknown.
+    #[error("can't tell whether musterd is running (admin socket: {})", .path.display())]
     Unknown {
         /// The socket.
         path: PathBuf,
-        /// What the connection failed with.
+        /// What the operating system said.
         #[source]
         source: io::Error,
     },
@@ -183,77 +183,59 @@ impl SocketError {
     }
 }
 
-/// Whether something listens on a socket.
+/// Whether a server holds the admin socket lock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Probe {
-    /// A connection was accepted, or failed in a way that shows a listener was there
-    /// ([`listener_was_there`]).
-    Answers,
-    /// There is no socket, or nothing listens on it.
-    Silent,
+    /// A server holds the lock, regardless of the state of the socket.
+    Running,
+    /// The lock is free or has never been created.
+    Stopped,
 }
 
-/// Whether a connection to `path` shows that no server is there, rather than leaving it
-/// open.
-fn nothing_listens(error: &io::Error) -> bool {
-    matches!(
-        error.kind(),
-        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-    )
+/// Checks the lock path before opening it so a misplaced directory, symlink or FIFO
+/// can't masquerade as the lock file.
+fn lock_file_exists(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(found) if found.is_file() => Ok(true),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the admin lock isn't a regular file",
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
-/// Whether a connect failure still proves a listener was bound at `path`:
-///
-/// - `ConnectionReset` (`ECONNRESET`): the listener closed before accepting a connection
-///   that `connect()` already queued (tokio's `UnixStream::connect` surfaces the kernel's
-///   `SO_ERROR` after `poll_write_ready`).
-/// - `WouldBlock` (`EAGAIN` on Linux): the listener's accept backlog is full (for example,
-///   a hung server that stopped accepting).
-///
-/// Neither happens when nothing listens (`NotFound`/`ConnectionRefused`), on a non-socket
-/// (caught before connecting), or on a permission failure (`PermissionDenied`). macOS
-/// refuses a connect to a full accept queue with `ECONNREFUSED`, so there a hung server
-/// whose queue has filled reads as [`Probe::Silent`].
-fn listener_was_there(error: &io::Error) -> bool {
-    matches!(
-        error.kind(),
-        io::ErrorKind::ConnectionReset | io::ErrorKind::WouldBlock
-    )
-}
-
-/// Whether something listens on `path`.
-///
-/// Checks the file type before connecting: a regular file, directory or symlink at `path`
-/// fails with [`SocketError::NotASocket`] on every platform (on macOS `connect()` on a
-/// non-socket fails with an error [`nothing_listens`] doesn't match, rather than
-/// `ECONNREFUSED`).
-///
-/// A peer reset mid-connect (`ECONNRESET`) or full accept backlog (`WouldBlock`) counts as
-/// [`Probe::Answers`]: both prove a listener was bound there, so commands that require
-/// `musterd` stopped keep refusing with "stop `musterd` first" and [`claim`] waits for the
-/// stopping server instead of failing startup.
+/// Checks for a running server without connecting to its socket or creating a lock file.
 ///
 /// # Errors
-/// [`SocketError::NotASocket`] when `path` exists and isn't a Unix socket;
-/// [`SocketError::Unknown`] when reading metadata or connecting fails in a way that doesn't
-/// say, such as a permission refused: a caller that needs `musterd` stopped must not read
-/// that as stopped.
-pub(crate) async fn probe(path: &Path) -> Result<Probe, SocketError> {
-    match fs::symlink_metadata(path) {
-        Ok(found) if found.file_type().is_socket() => {}
-        Ok(_) => return Err(SocketError::NotASocket(path.to_owned())),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Probe::Silent),
-        Err(source) => {
-            return Err(SocketError::Unknown {
-                path: path.to_owned(),
-                source,
-            });
+/// [`SocketError::Unknown`] when the lock can't be checked, and
+/// [`SocketError::NotASocket`] when the server is stopped and a non-socket occupies `path`.
+pub(crate) fn probe(path: &Path) -> Result<Probe, SocketError> {
+    let unknown = |source| SocketError::Unknown {
+        path: path.to_owned(),
+        source,
+    };
+    let lock_path = path.with_added_extension("lock");
+    if lock_file_exists(&lock_path).map_err(unknown)? {
+        let lock = File::open(lock_path).map_err(unknown)?;
+        // Shared probes don't mistake each other for the server's exclusive lock.
+        match lock.try_lock_shared() {
+            Ok(()) => lock.unlock().map_err(unknown)?,
+            Err(TryLockError::WouldBlock) => return Ok(Probe::Running),
+            Err(TryLockError::Error(source)) => return Err(unknown(source)),
         }
     }
-    match UnixStream::connect(path).await {
-        Ok(_) => Ok(Probe::Answers),
-        Err(error) if listener_was_there(&error) => Ok(Probe::Answers),
-        Err(error) if nothing_listens(&error) => Ok(Probe::Silent),
+    socket_file_exists(path)?;
+    Ok(Probe::Stopped)
+}
+
+/// Checks the socket path without following symlinks or opening a connection.
+fn socket_file_exists(path: &Path) -> Result<bool, SocketError> {
+    match fs::symlink_metadata(path) {
+        Ok(found) if found.file_type().is_socket() => Ok(true),
+        Ok(_) => Err(SocketError::NotASocket(path.to_owned())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(source) => Err(SocketError::Unknown {
             path: path.to_owned(),
             source,
@@ -296,10 +278,19 @@ impl Drop for SocketFile {
     }
 }
 
-/// Binds the socket at `path`, mode 600 in a directory of mode 700, replacing a socket that
-/// nothing listens on. While another process listens there, it waits, looking again every
-/// second: a live server's socket is never taken from it.
-async fn claim(path: &Path) -> Result<(UnixListener, SocketFile), SocketError> {
+/// The exclusive lock, released explicitly in case a fork inherited the open file
+/// description and hasn't reached close-on-exec yet.
+#[derive(Debug)]
+struct SocketLock(File);
+
+impl Drop for SocketLock {
+    fn drop(&mut self) {
+        self.0.unlock().ok();
+    }
+}
+
+/// Takes the exclusive lock before touching the socket, waiting while it is held.
+async fn claim(path: &Path) -> Result<SocketLock, SocketError> {
     let setup = |source| SocketError::Setup {
         path: path.to_owned(),
         source,
@@ -312,59 +303,78 @@ async fn claim(path: &Path) -> Result<(UnixListener, SocketFile), SocketError> {
             .map_err(setup)?;
         fs::set_permissions(directory, Permissions::from_mode(0o700)).map_err(setup)?;
     }
+    let lock_path = path.with_added_extension("lock");
+    lock_file_exists(&lock_path).map_err(setup)?;
+    // Never unlink the lock file. A waiter may already have it open, and unlinking it
+    // would let a new server open and lock a different inode at the same path.
+    let lock = File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(lock_path)
+        .map_err(setup)?;
     let mut warned = false;
-    while probe(path).await? == Probe::Answers {
+    loop {
+        match lock.try_lock() {
+            Ok(()) => {
+                let lock = SocketLock(lock);
+                lock.0
+                    .set_permissions(Permissions::from_mode(0o600))
+                    .map_err(setup)?;
+                return Ok(lock);
+            }
+            Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::Error(source)) => return Err(setup(source)),
+        }
         if !warned {
             tracing::warn!(
                 socket = %path.display(),
-                "another process listens on the admin socket; waiting for it to stop"
+                "the admin socket lock is held; waiting to take it"
             );
             warned = true;
         }
         sleep(HELD_RETRY).await;
     }
-    match fs::symlink_metadata(path) {
-        Ok(found) if found.file_type().is_socket() => match fs::remove_file(path) {
-            Ok(()) => {}
-            // A stopping server's `SocketFile` removed it since the metadata was read.
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(setup(error)),
-        },
-        Ok(_) => return Err(SocketError::NotASocket(path.to_owned())),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(setup(error)),
-    }
-    let listener = UnixListener::bind(path).map_err(setup)?;
-    // The directory already keeps others out between the bind and this.
-    fs::set_permissions(path, Permissions::from_mode(0o600)).map_err(setup)?;
-    let file = SocketFile {
-        identity: SocketFile::identity(path).map_err(setup)?,
-        path: path.to_owned(),
-    };
-    Ok((listener, file))
 }
 
-/// A bound admin socket, holding both the listener and the [`SocketFile`] guard that
-/// removes the socket on drop unless another file has taken its place.
+/// A bound admin socket, holding its listener, socket file and exclusive lock.
 #[derive(Debug)]
 pub(crate) struct BoundSocket {
     // Fields drop in declaration order. Unlink while the listener is still open so a
     // new server can't replace the socket between the old guard's check and unlink.
     _file: SocketFile,
     listener: UnixListener,
+    // A new server may bind only after the socket file and listener are gone.
+    _lock: SocketLock,
 }
 
 /// Binds the admin socket at `path`, replacing a stale socket and waiting while another
-/// live process holds it.
+/// live process holds the lock.
 ///
 /// # Errors
 /// When the socket can't be set up or a non-socket file sits at `path`.
 pub(crate) async fn bind(path: &Path) -> Result<BoundSocket, SocketError> {
-    let (listener, file) = claim(path).await?;
+    let setup = |source| SocketError::Setup {
+        path: path.to_owned(),
+        source,
+    };
+    let lock = claim(path).await?;
+    if socket_file_exists(path)? {
+        fs::remove_file(path).map_err(setup)?;
+    }
+    let listener = UnixListener::bind(path).map_err(setup)?;
+    let file = SocketFile {
+        identity: SocketFile::identity(path).map_err(setup)?,
+        path: path.to_owned(),
+    };
+    // The directory already keeps others out between the bind and this.
+    fs::set_permissions(path, Permissions::from_mode(0o600)).map_err(setup)?;
     tracing::info!(socket = %path.display(), "admin socket listening");
     Ok(BoundSocket {
-        listener,
         _file: file,
+        listener,
+        _lock: lock,
     })
 }
 
@@ -404,21 +414,6 @@ impl BoundSocket {
     }
 }
 
-/// Serves the admin socket at `path` until the future is dropped, which removes the socket.
-/// Requests are served one at a time, so two rotations never write the token file at once.
-///
-/// # Errors
-/// When the socket can't be set up. Once it listens, it returns only by being dropped.
-#[cfg(test)]
-pub(crate) async fn serve<S: Store + 'static>(
-    path: &Path,
-    state: AppState<S>,
-    tokens: Arc<MachineTokens>,
-) -> Result<(), SocketError> {
-    let bound = bind(path).await?;
-    match bound.serve(state, tokens).await {}
-}
-
 /// Reads one request line from `stream`. Returns `None` for a probe (EOF with no bytes) or
 /// a transport/timeout failure, `Some(Err(reply))` for a malformed or oversized request,
 /// and `Some(Ok(request))` for a valid request.
@@ -453,9 +448,8 @@ async fn read_request(stream: &mut BufReader<UnixStream>) -> Option<Result<Reque
     }
 }
 
-/// One connection while `musterd` is still starting: a probe gets nothing and sees the
-/// socket as running; a valid request is answered "starting" (exit 6); a malformed request
-/// is still refused with exit 1.
+/// One connection while `musterd` is still starting: a valid request is answered
+/// "starting" (exit 6) and a malformed request is refused with exit 1.
 async fn handle_starting(stream: UnixStream) {
     let mut stream = BufReader::new(stream);
     let Some(parsed) = read_request(&mut stream).await else {
@@ -473,8 +467,7 @@ async fn handle_starting(stream: UnixStream) {
     }
 }
 
-/// One connection: one request, one reply. A connection that closes without sending
-/// anything is a [`probe`], and gets none.
+/// One connection: one request, one reply. An empty connection gets no reply.
 async fn handle<S: Store + 'static>(
     stream: UnixStream,
     state: &AppState<S>,
@@ -577,22 +570,31 @@ fn failed(code: ExitCode, error: &(dyn std::error::Error + 'static)) -> Reply {
 /// Sends `request` to the server listening on `path` and reads its reply.
 ///
 /// # Errors
-/// [`SocketError::NotRunning`] when nothing listens there; the other variants when the
-/// exchange fails.
+/// [`SocketError::NotRunning`] when the socket is unreachable and the lock is free.
 pub(crate) async fn ask(path: &Path, request: &Request) -> Result<Reply, SocketError> {
-    let stream = UnixStream::connect(path).await.map_err(|source| {
-        let path = path.to_owned();
-        if nothing_listens(&source) {
-            SocketError::NotRunning { path, source }
-        } else if listener_was_there(&source) {
-            SocketError::Exchange { path, source }
-        } else {
-            SocketError::Unknown { path, source }
-        }
-    })?;
+    let stream = UnixStream::connect(path)
+        .await
+        .map_err(|source| connect_error(path, source))?;
     timeout(REPLY_TIMEOUT, exchange(stream, path, request))
         .await
         .map_err(|_| SocketError::TimedOut)?
+}
+
+fn connect_error(socket: &Path, source: io::Error) -> SocketError {
+    let path = socket.to_owned();
+    match source.kind() {
+        // macOS also returns ConnectionRefused when the accept queue is full.
+        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => match probe(socket) {
+            Ok(Probe::Stopped) => SocketError::NotRunning { path, source },
+            Ok(Probe::Running) => SocketError::Exchange { path, source },
+            Err(error) => error,
+        },
+        // The listener closed with our connection queued, or its queue is full on Linux.
+        io::ErrorKind::ConnectionReset | io::ErrorKind::WouldBlock => {
+            SocketError::Exchange { path, source }
+        }
+        _ => SocketError::Unknown { path, source },
+    }
 }
 
 async fn exchange(
@@ -617,4 +619,29 @@ async fn exchange(
         return Err(SocketError::NoReply);
     }
     serde_json::from_slice(&reply).map_err(SocketError::Malformed)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::{File, TryLockError};
+
+    use super::{claim, socket_path};
+
+    #[tokio::test]
+    async fn dropping_the_guard_unlocks_even_with_a_duplicate_descriptor() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = socket_path(directory.path());
+        let lock = claim(&path).await.unwrap();
+        // Like a descriptor inherited across fork, a clone shares the open file description.
+        let inherited = lock.0.try_clone().unwrap();
+        let independent = File::open(path.with_added_extension("lock")).unwrap();
+        assert!(matches!(
+            independent.try_lock_shared(),
+            Err(TryLockError::WouldBlock)
+        ));
+
+        drop(lock);
+        independent.try_lock_shared().unwrap();
+        drop(inherited);
+    }
 }
