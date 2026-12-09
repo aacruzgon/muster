@@ -3,8 +3,9 @@
 #
 #   build-base.sh [IMAGE]
 #
-# IMAGE is a cirruslabs macOS image, by default ghcr.io/cirruslabs/macos-tahoe-base:latest
-# (macOS 26, Homebrew, the Command Line Tools and the Tart Guest Agent). The script pulls it
+# IMAGE is a cirruslabs macOS image, by default ghcr.io/cirruslabs/macos-golden-gate-base:latest
+# (macOS 27, the Mac's own version, with Homebrew and the Tart Guest Agent; Homebrew's installer
+# brings the Command Line Tools, which provision-base.sh checks for). The script pulls it
 # into TART_HOME, clones it, runs provision-base.sh inside the clone with main's source as a
 # read-only share, and once that succeeds, replaces BASE_VM with the clone. Run it again to
 # move to a newer image, or after a change to rust-toolchain.toml or the SurrealDB pin; until
@@ -16,7 +17,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$SCRIPT_DIR/lib.sh"
 
 (($# <= 1)) || { echo "usage: build-base.sh [IMAGE]" >&2; exit 2; }
-IMAGE="${1:-ghcr.io/cirruslabs/macos-tahoe-base:latest}"
+IMAGE="${1:-ghcr.io/cirruslabs/macos-golden-gate-base:latest}"
 
 require_tools tart git gh
 require_p7

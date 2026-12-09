@@ -43,7 +43,7 @@ Run these on the Mac, from a checkout of `main`, after this directory is on `mai
    install -m 0755 deploy/macos-nightly/*.sh ~/.local/libexec/muster-macos-nightly/
    ```
 
-4. **The base image**: pulls `ghcr.io/cirruslabs/macos-tahoe-base:latest` (macOS 26 with Homebrew, the Command Line Tools and the Tart Guest Agent that `tart exec` needs), then installs rustup 1.29.3, the toolchain `rust-toolchain.toml` pins, SurrealDB 4.0.1 and the crates of `main`'s `Cargo.lock`, each download checked against a SHA-256 in [`provision-base.sh`](provision-base.sh). It takes a while the first time:
+4. **The base image**: pulls `ghcr.io/cirruslabs/macos-golden-gate-base:latest`, macOS 27 like the Mac itself, with Homebrew and the Tart Guest Agent that `tart exec` needs. The image is cirruslabs' shared `base.pkr.hcl` template ([macos-image-templates](https://github.com/cirruslabs/macos-image-templates)) on their macOS 27.2 vanilla image. Nothing in it installs the Command Line Tools explicitly: Homebrew's installer does, and it only warns if that fails, so `provision-base.sh` checks for `clang` first and stops with a clear error if they are missing. Then it installs rustup 1.29.3, the toolchain `rust-toolchain.toml` pins, SurrealDB 4.0.1 and the crates of `main`'s `Cargo.lock`, each download checked against a SHA-256 in [`provision-base.sh`](provision-base.sh). It takes a while the first time:
 
    ```sh
    TART_HOME=/Volumes/P7/tart MUSTER_NIGHTLY_DIR=/Volumes/P7/muster-macos-nightly \
@@ -83,5 +83,5 @@ Or run `nightly-macos.sh` directly as in step 5; without `--no-report` it report
 ## Keeping it current
 
 - **After editing a script here**, repeat step 3 once the change is on `main`.
-- **A new toolchain or SurrealDB pin**, or a newer macOS image: run `build-base.sh` again (step 4), optionally with an image, such as `ghcr.io/cirruslabs/macos-tahoe-base:latest`. Until then, each night's run downloads the new toolchain and any changed crates. A new SurrealDB pin changes `SURREAL_VERSION` and `SURREAL_SHA256` in `provision-base.sh` with `ci.yml`'s.
+- **A new toolchain or SurrealDB pin**, or a newer macOS image: run `build-base.sh` again (step 4), optionally with another image as its argument, such as `ghcr.io/cirruslabs/macos-tahoe-base:latest` for macOS 26. Until then, each night's run downloads the new toolchain and any changed crates. A new SurrealDB pin changes `SURREAL_VERSION` and `SURREAL_SHA256` in `provision-base.sh` with `ci.yml`'s.
 - **To stop it**: `launchctl bootout "gui/$(id -u)/local.muster.nightly-macos"`. To remove it all, also delete the plist, `~/.local/libexec/muster-macos-nightly`, the VMs (`tart delete muster-macos-base`) and `/Volumes/P7/muster-macos-nightly`.
