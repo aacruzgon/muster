@@ -14,10 +14,9 @@
 //! - **Completeness:** `every_spec_operation_is_covered_and_validated` enumerates every
 //!   operation in `openapi.yaml` and fails if any operation was not exercised and validated,
 //!   so a newly added endpoint cannot skip contract testing.
-//! - **Spec/server mismatches are explicit:** operations declared in `openapi.yaml` that
-//!   `musterd` does not yet serve (`200` responses for Phase 2/3/4 operations) have their
-//!   live `200` cases marked `#[ignore = "contract mismatch: …"]` rather than silently
-//!   altered, while their auth/error paths and streamed item schemas are still validated.
+//! - **Planned operations:** live `200` cases for future roadmap work are marked
+//!   `#[ignore = "not built yet (roadmap …)"]`. The active suite validates their auth/error
+//!   paths and streamed item schemas.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -51,7 +50,7 @@ const METHOD_KEYS: [&str; 9] = [
 ];
 
 /// Operations declared in `openapi.yaml` whose `2xx` handlers are not yet implemented in
-/// `musterd` (Phase 2/3/4). Their live `200` tests are marked `#[ignore = "contract mismatch: …"]`
+/// `musterd` (Phase 2/3/4). Their live `200` tests are marked `#[ignore = "not built yet (roadmap …)"]`
 /// below; their auth and current `Problem` responses are still validated in the active suite.
 ///
 /// Each entry is `(operationId, current_http_status, roadmap_note)`.
@@ -2387,7 +2386,7 @@ async fn exercise_unimplemented_error_paths(
 ) {
     // 24–29. Unimplemented Phase 2/3/4 operations: validate their auth (401) and current
     // Problem responses against `openapi.yaml`. Their `200` contract tests are separate
-    // `#[ignore = "contract mismatch: …"]` tests below.
+    // `#[ignore = "not built yet (roadmap …)"]` tests below.
     let unimplemented_reqs: [(&str, Req, StatusCode); 6] = [
         ("doctor", Req::get("/v1/doctor"), StatusCode::NOT_FOUND),
         (
@@ -3218,35 +3217,39 @@ fn validator_rejects_stream_items_off_their_schema() {
     );
 }
 
-// ---- Spec-vs-Server Mismatches (Phase 2/3/4 Unimplemented Endpoints) ----------------
+// ---- Success Cases for Planned Operations ------------------------------------------
 
+// O2 turns this case on when it builds the doctor endpoint.
 #[tokio::test]
-#[ignore = "contract mismatch: GET /v1/doctor is declared in openapi.yaml (200 DoctorReport) but unrouted in musterd::doctor and returns 404 (roadmap O2)"]
-async fn mismatch_doctor_returns_200_doctor_report() {
+#[ignore = "not built yet (roadmap O2)"]
+async fn doctor_returns_200_doctor_report() {
     let srv = LiveServer::start().await;
     srv.check("doctor", Req::get("/v1/doctor"), StatusCode::OK, None)
         .await;
 }
 
+// R4 turns this case on when it builds the event feed endpoint.
 #[tokio::test]
-#[ignore = "contract mismatch: GET /v1/events is declared in openapi.yaml (200 EventPage) but routes/later.rs returns 503 Unreachable (roadmap R4)"]
-async fn mismatch_list_events_returns_200_event_page() {
+#[ignore = "not built yet (roadmap R4)"]
+async fn list_events_returns_200_event_page() {
     let srv = LiveServer::start().await;
     srv.check("listEvents", Req::get("/v1/events"), StatusCode::OK, None)
         .await;
 }
 
+// B1 turns this case on when it builds the export endpoint.
 #[tokio::test]
-#[ignore = "contract mismatch: GET /v1/export is declared in openapi.yaml (200 application/x-ndjson ExportLine) but routes/later.rs returns 503 Unreachable (roadmap B1)"]
-async fn mismatch_export_tasks_returns_200_ndjson() {
+#[ignore = "not built yet (roadmap B1)"]
+async fn export_tasks_returns_200_ndjson() {
     let srv = LiveServer::start().await;
     srv.check("exportTasks", Req::get("/v1/export"), StatusCode::OK, None)
         .await;
 }
 
+// The Phase 4 import task turns this case on when it builds the endpoint.
 #[tokio::test]
-#[ignore = "contract mismatch: POST /v1/import is declared in openapi.yaml (200 ImportReport) but routes/later.rs returns 503 Unreachable (roadmap Phase 4)"]
-async fn mismatch_import_tasks_returns_200_import_report() {
+#[ignore = "not built yet (roadmap Phase 4)"]
+async fn import_tasks_returns_200_import_report() {
     let srv = LiveServer::start().await;
     srv.check(
         "importTasks",
@@ -3260,9 +3263,10 @@ async fn mismatch_import_tasks_returns_200_import_report() {
     .await;
 }
 
+// The Phase 4 graph task turns this case on when it builds the endpoint.
 #[tokio::test]
-#[ignore = "contract mismatch: GET /v1/tasks/{id}/graph is declared in openapi.yaml (200 Graph) but routes/later.rs returns 503 Unreachable (roadmap Phase 4)"]
-async fn mismatch_graph_task_returns_200_graph() {
+#[ignore = "not built yet (roadmap Phase 4)"]
+async fn graph_task_returns_200_graph() {
     let srv = LiveServer::start().await;
     srv.check(
         "addProject",
@@ -3294,9 +3298,10 @@ async fn mismatch_graph_task_returns_200_graph() {
     .await;
 }
 
+// R4 turns this case on when it builds the stream endpoint.
 #[tokio::test]
-#[ignore = "contract mismatch: GET /v1/stream is declared in openapi.yaml (200 text/event-stream StreamItem) but unrouted in musterd::stream and returns 404 (roadmap R4)"]
-async fn mismatch_stream_events_returns_200_sse() {
+#[ignore = "not built yet (roadmap R4)"]
+async fn stream_events_returns_200_sse() {
     let srv = LiveServer::start().await;
     srv.check("streamEvents", Req::get("/v1/stream"), StatusCode::OK, None)
         .await;
