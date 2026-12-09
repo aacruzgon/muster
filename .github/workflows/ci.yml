@@ -106,6 +106,16 @@ jobs:
       - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
           tool: cargo-deny@0.22.0
+      # cargo deny reads whether a crate is yanked from cargo's index cache in CARGO_HOME, and
+      # doesn't refresh it (cargo-deny 0.22: "we only load from cache"). A build or test against a
+      # lock file never refreshes it either, so on a runner the cache holds each crate's entry as
+      # of the last time cargo resolved it, and a later yank goes unseen: serde 1.0.229, yanked
+      # after this cache had it, passed here while a local cargo deny failed on it (2026-12-08).
+      # A dry-run update fetches the current entry of every crate in the graph (about 2,800
+      # files, 4 s) and writes no lock file. The advisory database needs nothing: cargo deny
+      # fetches it on every run.
+      - name: Refresh the crates.io index cache
+        run: cargo update --dry-run
       - name: cargo deny
         run: cargo deny --locked check advisories bans licenses sources
 
