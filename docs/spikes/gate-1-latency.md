@@ -1,9 +1,11 @@
 # Gate 1: N2 and N3 latency from the Mac
 
-**Verdict after the second run: N3 is met, N2 is not, so Gate 1 still doesn't pass.** The second run ([below](#second-run-after-the-status-index-with-airdrop-off)) measured `e8715df`, with migration 0002's status index, on the same N4 data, with AirDrop set to "No One" on the Mac. From the Mac, the CLI's p95 is now 31 to 33 ms for `show`, 31 to 33 ms for claim and 32 to 35 ms for close, so `show` meets N2 and claim and close meet N3. `ready` is 106 to 107 ms, against N2's 50 ms:
+**Verdict after the second run: N3 is met, N2 is not, so Gate 1 still doesn't pass.** The second run ([below](#second-run-after-the-status-index-with-airdrop-off)) measured `e8715df`, with migration 0002's status index, on freshly seeded data at the same N4 scale, with AirDrop set to "No One" on the Mac. From the Mac, the CLI's p95 is now 31 to 33 ms for `show`, 31 to 33 ms for claim and 32 to 35 ms for close, so `show` meets N2 and claim and close meet N3. `ready` is 106 to 107 ms, against N2's 50 ms:
 
 - **The Mac's Wi-Fi tail is gone.** With AirDrop off, the CLI's p95 for `show`, claim and close fell from 105 to 116 ms to 31 to 35 ms.
-- **`ready` got slower in the store.** The status index (0002) made in-project `ready` slower at N4: `musterd` spends 57 to 61 ms on it at p95, up from 48 to 54 ms. The planner now intersects the project's 10,000 keys with every open task's key in all 50 projects ([below](#where-readys-time-goes-now)). Rewritten as two equality pairs, the same query takes 8.9 ms instead of 58 ms. That rewrite is decision (a) of [#99's audit](https://github.com/aacruzgon/muster/pull/99#issuecomment-7561494014), which is the user's to make. A proxy estimates `ready` from the Mac at about 45 to 50 ms at p95 once the query takes 9 ms, so even then it would only just meet N2.
+- **In-project `ready` was slower than the first run measured.** At p95, `musterd` spent 57 to 61 ms on it, up from 48 to 54 ms. Both runs used the same seed generator on separate databases. On one database, the audit found the status index neutral or faster. The `IN` form still read every task key in the project. The equality-pair probe took 8.9 ms, and a proxy estimated `ready` from the Mac at about 45 to 50 ms at p95 with the rewrite. [Query plans and timings](#where-readys-time-goes-now)
+
+The equality-pair rewrite has landed for in-project `ready` and `claim --next`. Gate 1's third measurement is pending.
 
 The first run is kept below as it was measured.
 
@@ -93,18 +95,18 @@ N3 is met and N2 isn't, so Gate 1 doesn't pass, and the roadmap's Gate 1 line st
 
 | Query | Rows | Second run | First run |
 | --- | --- | --- | --- |
-| `READY_IN_PROJECT` as written | 200 | **58.0 ms** | 44.3 ms |
+| `READY_IN_PROJECT` with `status IN [...]` | 200 | **58.0 ms** | 44.3 ms |
 | the same without the graph fields | 200 | 54.2 ms | 41.3 ms |
 | `SELECT id ... WHERE project = $project AND status IN ['open', 'in_progress']` | 550 | 53.1 ms | 22.1 ms |
 | `SELECT id ... WHERE project = $project AND status = 'open'` | 550 | 2.6 ms | 2.1 ms |
 | `SELECT id ... WHERE project = $project` (all 10,000) | 10,000 | 31.4 ms | 29.3 ms |
-| `READY_IN_PROJECT` with `(project = $project AND status = 'open') OR (project = $project AND status = 'in_progress')` | 200 | **8.9 ms** | |
-| `CANDIDATES_IN_PROJECT` as written, a page of 5 | 5 | 55.2 ms | |
+| `READY_IN_PROJECT` with `((project = $project AND status = 'open') OR (project = $project AND status = 'in_progress'))` | 200 | **8.9 ms** | |
+| `CANDIDATES_IN_PROJECT` with `status IN [...]`, a page of 5 | 5 | 55.2 ms | |
 | the same with the equality pairs | 5 | 4.4 ms | |
 | `READY_EVERYWHERE` as written | 200 | 137.5 ms | |
 
-- **The plan reads more keys than before.** `EXPLAIN` of `READY_IN_PROJECT` shows a `BitmapAnd` of two sides. One is `task_status` at `[project:lt20]`, every task the project ever had, 10,000 keys. The other is a `BitmapOr` of `task_status_first` at `['open']` and `['in_progress']`: every live task in every project: 25,000 at the seed (500 per project), less the 8,800 or so the runs had closed when this was timed. Before 0002 the plan read the project's 10,000 keys and filtered them. Now it reads those and every open task in the database. So the cost grows with a project's history and with the whole database's backlog, and a database with more live work makes it worse. A claim with no id runs `CANDIDATES_IN_PROJECT`, which has the same plan.
-- **Equality on both columns avoids it.** Written as two equality pairs, the planner uses a `UnionIndexScan` of `task_status` at `[project:lt20, 'open']` and `[project:lt20, 'in_progress']`, which reads only the project's live tasks: 8.9 ms instead of 58.0. This is decision (a) of [#99's audit](https://github.com/aacruzgon/muster/pull/99#issuecomment-7561494014), a change to the query's text, and it's the user's decision. Nothing here changed the code.
+- **The second run's plan read the whole project's history.** With `status IN [...]` and migration 0002, `EXPLAIN` of `READY_IN_PROJECT` showed a `BitmapAnd` of `task_status` at `[project:lt20]` (all 10,000 project keys) and a `BitmapOr` of `task_status_first` at `['open']` and `['in_progress']` (every project's live keys). Before 0002, the first run's plan read all 10,000 project keys and filtered them. `CANDIDATES_IN_PROJECT` used the same plan in each run.
+- **The equality pairs read only the project's live tasks.** The planner uses a `UnionIndexScan` of `task_status` at `[project:lt20, 'open']` and `[project:lt20, 'in_progress']`. The audit reproduced the new plan and checked that both queries return the same pages as the `IN` form. [#100 audit](https://github.com/aacruzgon/muster/pull/100#issuecomment-7565062557)
 - **The Mac's share once the query is fast.** From the Mac, the CLI's `ready` takes about 50 ms more than `musterd`'s time at p95, and its answer is 12 KB (20 tasks). As a proxy for `ready` with a cheap query, `muster list --project tpNN --status open --json` was timed 1,000 times from the Mac after 50 warm-ups. That answer is 17 KB, from a 500-task project, with 4.5 / 4.9 ms of server time at p50 / p95. It took **31.7 / 39.7 / 64.0 / 179.4 ms**. Adding the rewrite's ~9 ms puts `ready` from the Mac at roughly 45 to 50 ms at p95: within N2, but only just. It would need measuring once the rewrite exists. From the PC it would be about 15 ms.
 
 ### Write stalls are SurrealDB answering late
@@ -266,7 +268,7 @@ A local check on the Mac used SurrealDB 4.0.1 with SurrealKV, a 10,000-task proj
 | `TASKS_IN_PROJECT`, filtered by status | 24.26 | 24.24 |
 | `TASKS_EVERYWHERE`, filtered by status | 21.14 | 21.46 |
 
-At N4's 50 projects, the in-project queries came out the other way: `READY_IN_PROJECT` took 58.0 ms with the index, against 44.3 ms without it ([second run](#where-readys-time-goes-now)).
+At N4's 50 projects, the second run measured `READY_IN_PROJECT` at 58.0 ms, slower than the first run's 44.3 ms. Those timings came from separately seeded databases. On the same scratch database with API-like write history, the audit measured 35.4 ms with the index and 34.2 ms without it. On the seed without write history, it measured 11.9 ms with the index and 32.2 ms without it. [Second run](#where-readys-time-goes-now) · [#100 audit](https://github.com/aacruzgon/muster/pull/100#issuecomment-7565062557)
 
 #### The Mac's network
 
