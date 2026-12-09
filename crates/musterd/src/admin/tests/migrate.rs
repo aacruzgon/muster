@@ -28,6 +28,66 @@ async fn empty() -> Option<(ScratchServer, Rig)> {
     Some((server, rig))
 }
 
+/// Four completed exports in the migration's home directory, before any new export.
+fn old_exports(rig: &Rig) -> Vec<PathBuf> {
+    let directory = rig
+        .env
+        .home
+        .as_ref()
+        .unwrap()
+        .join(".local/share/muster/exports");
+    std::fs::create_dir_all(&directory).unwrap();
+    (1..=4)
+        .map(|day| {
+            let path = directory.join(format!("pre-migrate-202601{day:02}T120000.000Z.surql"));
+            std::fs::write(&path, "old export").unwrap();
+            path
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn migrate_keeps_two_old_exports_and_the_new_one() {
+    let Some((_server, rig)) = empty().await else {
+        return;
+    };
+    let old = old_exports(&rig);
+    rig.run(Admin::Migrate).await.ok();
+    let exports = rig.exports();
+    assert_eq!(exports.len(), 3, "{exports:?}");
+    assert_eq!(&exports[..2], &old[2..]);
+    assert!(!old[0].exists());
+    assert!(!old[1].exists());
+    assert!(
+        std::fs::read_to_string(&exports[2])
+            .unwrap()
+            .contains("OPTION IMPORT")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_prune_stops_migrate_before_exporting_or_applying_migrations() {
+    let Some((server, rig)) = empty().await else {
+        return;
+    };
+    let old = old_exports(&rig);
+    let directory = old[0].parent().unwrap();
+    std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let ran = rig.run(Admin::Migrate).await;
+    // Restore permissions before assertions, so the temporary directory can be removed.
+    std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let error = ran.err();
+    assert!(
+        matches!(&error, AdminError::PruneExports { path, source }
+        if path == &old[1] && source.kind() == std::io::ErrorKind::PermissionDenied),
+        "{error}"
+    );
+    assert_eq!(error.exit_code(), ExitCode::BadInput);
+    assert!(chain(error).contains("can't prune pre-migration exports"));
+    assert_eq!(rig.exports(), old);
+    assert_eq!(recorded(&server).await, json!([]));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_empty_database_is_exported_then_migrated() {
     let Some((server, rig)) = empty().await else {

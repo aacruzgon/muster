@@ -77,6 +77,15 @@ pub(crate) enum AdminError {
         #[source]
         source: io::Error,
     },
+    /// Old pre-migration exports couldn't be listed or removed; no new export is begun.
+    #[error("can't prune pre-migration exports at {}", .path.display())]
+    PruneExports {
+        /// The directory or old export.
+        path: PathBuf,
+        /// What the operating system said.
+        #[source]
+        source: io::Error,
+    },
     /// A migration run stopped. The export taken before it holds the database as it was.
     #[error("the migration failed; the export taken before it is at {}", .export.display())]
     Migrate {
@@ -121,7 +130,8 @@ impl AdminError {
             | Self::Surreal(_)
             | Self::NoHome
             | Self::Export { .. }
-            | Self::ExportFile { .. } => ExitCode::BadInput,
+            | Self::ExportFile { .. }
+            | Self::PruneExports { .. } => ExitCode::BadInput,
         }
     }
 }
