@@ -29,10 +29,14 @@ import subprocess
 import sys
 import threading
 import time
+import tomllib
 import urllib.parse
 
 CLI_VERSION = "0.1.0"
 BUSY, UNREACHABLE = 5, 6
+# The deployment's `musterd` port (docs/topology.md, "Addresses and ports"): `seed`,
+# `measure` and `contend` write, so they refuse it unless told otherwise.
+DEPLOYMENT_PORT = 7070
 
 
 # ---- HTTP -------------------------------------------------------------------------------
@@ -553,6 +557,29 @@ def cmd_report(args):
 # ---- main -------------------------------------------------------------------------------
 
 
+def check_target(args):
+    """Refuse a run that could write to the deployment: the deployment's port without
+    `--allow-deployment-port`, or CLI calls whose config names another server than
+    `--server` (the CLI reads its server from `--config-home`, not from `--server`)."""
+    port = urllib.parse.urlsplit(args.server).port or 80
+    if port == DEPLOYMENT_PORT and not args.allow_deployment_port:
+        raise SystemExit(f"{args.server} is on the deployment's port, {DEPLOYMENT_PORT}; "
+                         "run against a throwaway server, or pass --allow-deployment-port")
+    vias = getattr(args, "via", "").split(",")
+    if args.cmd in ("measure", "contend") and "cli" in vias:
+        if not args.config_home:
+            raise SystemExit("--config-home is required for CLI runs: the CLI reads its "
+                             "server from <config-home>/muster/config.toml")
+        path = os.path.join(args.config_home, "muster", "config.toml")
+        try:
+            with open(path, "rb") as f:
+                configured = tomllib.load(f).get("server")
+        except (OSError, tomllib.TOMLDecodeError) as e:
+            raise SystemExit(f"can't read the CLI's server from {path}: {e}")
+        if not isinstance(configured, str) or configured.rstrip("/") != args.server.rstrip("/"):
+            raise SystemExit(f"{path} names server {configured!r}, not --server {args.server}")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -561,6 +588,8 @@ def main():
         p.add_argument("--server", required=True, help="http://host:port, as config.toml's")
         p.add_argument("--token", required=True, help="the machine token file")
         p.add_argument("--machine", required=True, help="the token's machine name")
+        p.add_argument("--allow-deployment-port", action="store_true",
+                       help=f"allow a --server on port {DEPLOYMENT_PORT}, the deployment's")
 
     p = sub.add_parser("seed")
     common(p)
@@ -609,6 +638,8 @@ def main():
     p.set_defaults(func=cmd_report)
 
     args = ap.parse_args()
+    if hasattr(args, "server"):
+        check_target(args)
     args.func(args)
 
 

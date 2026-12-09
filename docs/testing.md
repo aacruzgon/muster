@@ -86,7 +86,7 @@ python3 -I tests/latency/latency.py measure --server http://100.99.23.103:7171 \
   --samples 1000 --warmup 50 --out samples.jsonl
 ```
 
-Start the server as [Gate 1's record](spikes/gate-1-latency.md#the-server) does: its own data directory, ports, `XDG_RUNTIME_DIR` and `HOME`, never the deployment's.
+Start the server as [Gate 1's record](spikes/gate-1-latency.md#the-server) does: its own data directory, ports, `XDG_RUNTIME_DIR` and `HOME`, never the deployment's. `seed`, `measure` and `contend` write, so they refuse a `--server` on the deployment's port, 7070, unless given `--allow-deployment-port`. A run with CLI calls needs `--config-home`, and refuses one whose `muster/config.toml` names another server than `--server`, since the CLI reads its server from there.
 
 ## Fault injection
 
