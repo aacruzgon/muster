@@ -91,13 +91,15 @@ muster run --next --project uwb --agent build-2 --block-on 3 -- ./do-the-work.sh
 
 Administration runs on the PC as `musterd admin`, since `musterd` already links the store. Commands marked "socket" talk to the running `musterd` over `$XDG_RUNTIME_DIR/musterd/admin.sock`; the others connect to SurrealDB directly.
 
-The socket is mode `0600` in a directory mode `0700`. Set `XDG_RUNTIME_DIR` to the same absolute path for the server and commands that use or probe its socket (`migrate`, `expire-all` and `token rotate`). On the Mac, launchd sets no such variable: O1's plist must set it explicitly ([Operations](operations.md#configuration)).
+The socket and its lock file are mode `0600` in a directory mode `0700`. Set `XDG_RUNTIME_DIR` to the same absolute path for the server and commands that use or check its socket (`migrate`, `expire-all` and `token rotate`). On the Mac, launchd sets no such variable: O1's plist must set it explicitly ([Operations](operations.md#configuration)).
 
-`musterd` binds the admin socket before it connects to SurrealDB, replacing a stale socket and waiting for (never taking) a live one. While `musterd` is still starting (connecting to SurrealDB or checking the schema), the socket accepts connections: commands that require `musterd` stopped (`migrate`, `expire-all --direct`) see it as running and refuse (exit 1, "stop `musterd` first"), and socket requests (`expire-all`, `token rotate`) are answered "starting" (exit 6) without writing to the store or the machine-token file. Malformed requests are still refused with exit 1. Once the store is ready, the same listener serves full requests with no gap; if startup fails or `musterd` stops, it removes its socket before exiting.
+`musterd` takes an exclusive lock on `admin.sock.lock` before binding the admin socket and connecting to SurrealDB. If another server holds the lock, startup waits. With the lock free, startup can replace a leftover socket. `migrate` and `expire-all --direct` refuse while the lock is held (exit 1, "stop `musterd` first"), including when the socket is missing or its accept queue is full.
+
+While `musterd` connects to SurrealDB and checks the schema, socket requests (`expire-all`, `token rotate`) get "starting" (exit 6) without writing to the store or the machine-token file. Malformed requests get exit 1. A missing socket or refused connection while the lock is held reports a failed exchange (exit 6). Once the store is ready, the same listener serves full requests. On shutdown or startup failure, `musterd` removes the socket and releases the lock. It leaves the lock file in place.
 
 | Command | Does | Connects |
 | --- | --- | --- |
-| `musterd admin migrate` | Takes an export, then applies the missing schema migrations in order, with `musterd` stopped: it refuses (exit 1, "stop `musterd` first") while `musterd`'s admin socket answers ([Operations](operations.md#install-and-update)) | direct, as `muster_admin` |
+| `musterd admin migrate` | Takes an export, then applies the missing schema migrations in order, with `musterd` stopped: it refuses (exit 1, "stop `musterd` first") while `musterd` holds its admin socket lock ([Operations](operations.md#install-and-update)) | direct, as `muster_admin` |
 | `musterd admin verify --manifest M` | Counts match the manifest; every field has its type and enum value, and every required or defaulted field is set, which an import doesn't check; every edge points at a task; no task is in progress without a claim ([Backup](backup-and-recovery.md#restore)) | direct, as `muster_admin` |
 | `musterd admin expire-all [--direct]` | Ends every claim, live leases included, as expired, in one transaction (`muster_core::decide_expire_all`), so a worker still alive revives its claim by renewing ([Concurrency](concurrency.md#leases)) | socket; `--direct` while `musterd` is stopped, as `muster_admin` |
 | `musterd admin restore-test FILE --manifest M` | Starts a throwaway in-memory SurrealDB, imports a plaintext export into it with the `surreal import` CLI as its root, and runs `verify`; an import that exits non-zero fails the test ([Backup](backup-and-recovery.md#how-an-export-is-made)) | a throwaway `surreal start memory` |
@@ -119,7 +121,7 @@ Admin commands print text; `token rotate` prints only the new token on stdout. T
 | Exit | Admin outcome |
 | --- | --- |
 | 0 | Command completed; verification passed if requested |
-| 1 | Bad input or refusal, including a newer-schema manifest, a live or indeterminate socket (including while `musterd` is starting) for a command that requires `musterd` stopped, or a failed prune, export, migration or import |
+| 1 | Bad input or refusal, including a newer-schema manifest, a held or inaccessible admin socket lock (including while `musterd` is starting) for a command that requires `musterd` stopped, or a failed prune, export, migration or import |
 | 5 | Busy, including a clock behind the change feed; writes are refused until it catches up |
 | 6 | `musterd` or SurrealDB unreachable, `musterd` still starting, or SurrealDB sign-in refused |
 | 7 | Older-schema manifest: skipped, not verified; the binary has no checks for that schema |
