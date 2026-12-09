@@ -793,11 +793,15 @@ fn a_background_task_that_ends_stops_the_server_with_a_reason() {
 
 #[tokio::test]
 async fn the_background_task_stubs_wait_until_the_server_stops() {
+    let runtime = tempfile::tempdir().unwrap();
+    let env = admin::Env::from_vars(|name| {
+        (name == "XDG_RUNTIME_DIR").then(|| runtime.path().as_os_str().to_owned())
+    });
     let state = AppState::new(Arc::new(StatusOnly::new(StatusIs::Down)), config());
     let tokens = Arc::new(tokens());
     let wait = Duration::from_millis(50);
     assert!(
-        tokio::time::timeout(wait, admin::serve_socket(state.clone(), tokens))
+        tokio::time::timeout(wait, admin::serve_socket_in(&env, state.clone(), tokens))
             .await
             .is_err()
     );

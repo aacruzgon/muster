@@ -52,7 +52,7 @@ use crate::AppState;
 use crate::auth::MachineTokens;
 use crate::config::{Config, expand_home};
 use define_users::{DatabaseUser, PasswordFileError, Secret};
-use env::Env;
+pub(crate) use env::Env;
 use error::AdminError;
 use sql::Endpoint;
 
