@@ -34,6 +34,7 @@ mod verify;
 #[cfg(test)]
 mod tests;
 
+use std::convert::Infallible;
 use std::fmt;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -234,6 +235,83 @@ fn ended(result: Result<(), AdminError>) -> anyhow::Result<ExitCode> {
     }
 }
 
+/// The admin socket (`$XDG_RUNTIME_DIR/musterd/admin.sock`), bound before `musterd`
+/// connects to SurrealDB so `migrate` and `expire-all --direct` see the server as running
+/// throughout startup.
+///
+/// While `musterd` connects and checks the schema, [`AdminSocket::serve_starting`] answers
+/// socket requests (`expire-all`, `token rotate`) with exit 6 ("starting"). Once the store
+/// is ready, [`AdminSocket::serve`] serves full requests on the same listener with no gap.
+/// Dropping the socket removes its file unless another server has replaced it.
+#[derive(Debug)]
+pub struct AdminSocket {
+    bound: Option<socket::BoundSocket>,
+}
+
+impl AdminSocket {
+    /// Binds `$XDG_RUNTIME_DIR/musterd/admin.sock`, replacing a stale socket and waiting
+    /// while another live server holds it.
+    ///
+    /// Without `XDG_RUNTIME_DIR`, logs an error and returns an inactive socket whose serve
+    /// futures wait forever so the server runs without one.
+    ///
+    /// # Errors
+    /// When the socket can't be set up or a non-socket file sits at its path.
+    pub async fn bind() -> anyhow::Result<Self> {
+        Self::bind_in(&Env::from_process()).await
+    }
+
+    /// Binds `<runtime_dir>/musterd/admin.sock` in an explicit runtime directory, for tests
+    /// that isolate the socket from the host's `$XDG_RUNTIME_DIR`.
+    ///
+    /// # Errors
+    /// When the socket can't be set up or a non-socket file sits at its path.
+    pub async fn bind_in_dir(runtime_dir: &Path) -> anyhow::Result<Self> {
+        Ok(Self {
+            bound: Some(socket::bind(&socket::socket_path(runtime_dir)).await?),
+        })
+    }
+
+    pub(crate) async fn bind_in(env: &Env) -> anyhow::Result<Self> {
+        match socket::path_in(env) {
+            Ok(path) => Ok(Self {
+                bound: Some(socket::bind(&path).await?),
+            }),
+            Err(error) => {
+                tracing::error!(%error, "serving no admin socket");
+                Ok(Self { bound: None })
+            }
+        }
+    }
+
+    /// Answers socket requests with `"starting"` (exit 6) while probes still see `musterd`
+    /// as running. Never returns; drop it once the store is ready and pass the same
+    /// [`AdminSocket`] to [`AdminSocket::serve`].
+    pub async fn serve_starting(&mut self) -> Infallible {
+        match &mut self.bound {
+            Some(bound) => bound.serve_starting().await,
+            None => std::future::pending().await,
+        }
+    }
+
+    /// Serves full admin requests on the bound socket until dropped, which removes the
+    /// socket file. Never returns.
+    ///
+    /// # Errors
+    /// Never returns an error once bound; the `Result` matches the server's background-task
+    /// signature.
+    pub async fn serve<S: Store + 'static>(
+        self,
+        state: AppState<S>,
+        tokens: Arc<MachineTokens>,
+    ) -> anyhow::Result<()> {
+        match self.bound {
+            Some(bound) => match bound.serve(state, tokens).await {},
+            None => std::future::pending().await,
+        }
+    }
+}
+
 /// The admin socket, `$XDG_RUNTIME_DIR/musterd/admin.sock`, served by the running
 /// `musterd` beside the API (docs/topology.md, "Addresses and ports"): `expire-all` over
 /// the store, and `token rotate`, which swaps a hash in `tokens` (the API's own, so the old
@@ -260,11 +338,5 @@ pub(crate) async fn serve_socket_in<S: Store + 'static>(
     state: AppState<S>,
     tokens: Arc<MachineTokens>,
 ) -> anyhow::Result<()> {
-    match socket::path_in(env) {
-        Ok(path) => Ok(socket::serve(&path, state, tokens).await?),
-        Err(error) => {
-            tracing::error!(%error, "serving no admin socket");
-            std::future::pending().await
-        }
-    }
+    AdminSocket::bind_in(env).await?.serve(state, tokens).await
 }

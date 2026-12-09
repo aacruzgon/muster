@@ -93,6 +93,8 @@ Administration runs on the PC as `musterd admin`, since `musterd` already links 
 
 The socket is mode `0600` in a directory mode `0700`. Set `XDG_RUNTIME_DIR` to the same absolute path for the server and commands that use or probe its socket (`migrate`, `expire-all` and `token rotate`). On the Mac, launchd sets no such variable: O1's plist must set it explicitly ([Operations](operations.md#configuration)).
 
+`musterd` binds the admin socket before it connects to SurrealDB, replacing a stale socket and waiting for (never taking) a live one. While `musterd` is still starting (connecting to SurrealDB or checking the schema), the socket accepts connections: commands that require `musterd` stopped (`migrate`, `expire-all --direct`) see it as running and refuse (exit 1, "stop `musterd` first"), and socket requests (`expire-all`, `token rotate`) are answered "starting" (exit 6) without writing to the store or the machine-token file. Malformed requests are still refused with exit 1. Once the store is ready, the same listener serves full requests with no gap; if startup fails or `musterd` stops, it removes its socket before exiting.
+
 | Command | Does | Connects |
 | --- | --- | --- |
 | `musterd admin migrate` | Takes an export, then applies the missing schema migrations in order, with `musterd` stopped: it refuses (exit 1, "stop `musterd` first") while `musterd`'s admin socket answers ([Operations](operations.md#install-and-update)) | direct, as `muster_admin` |
@@ -117,9 +119,9 @@ Admin commands print text; `token rotate` prints only the new token on stdout. T
 | Exit | Admin outcome |
 | --- | --- |
 | 0 | Command completed; verification passed if requested |
-| 1 | Bad input or refusal, including a newer-schema manifest, a live or indeterminate socket for a command that requires `musterd` stopped, or a failed prune, export, migration or import |
+| 1 | Bad input or refusal, including a newer-schema manifest, a live or indeterminate socket (including while `musterd` is starting) for a command that requires `musterd` stopped, or a failed prune, export, migration or import |
 | 5 | Busy, including a clock behind the change feed; writes are refused until it catches up |
-| 6 | `musterd` or SurrealDB unreachable, or SurrealDB sign-in refused |
+| 6 | `musterd` or SurrealDB unreachable, `musterd` still starting, or SurrealDB sign-in refused |
 | 7 | Older-schema manifest: skipped, not verified; the binary has no checks for that schema |
 | 9 | Verification found invalid data, a reply couldn't be read, an internal error or an output failure |
 

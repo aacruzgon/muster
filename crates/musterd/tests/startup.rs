@@ -16,7 +16,8 @@
 
 use std::io::{Read as _, Write as _};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+use std::os::unix::net::{UnixListener as StdUnixListener, UnixStream as StdUnixStream};
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
@@ -41,7 +42,7 @@ use musterd::auth::{Auth, FixedPeers, MachineTokens, TokenHash, UserId};
 use musterd::config::Config;
 use musterd::{
     AppState, Backoff, ClockState, EXIT_SCHEMA, StartupError, check_schema, open_store, reaper,
-    router, serve_with_store, start_store,
+    router, serve_with_admin_socket, start_store,
 };
 use tower::ServiceExt as _;
 
@@ -179,11 +180,16 @@ fn a_matching_schema_opens_and_musterd_serves_readyz() {
         for _ in 0..8 {
             let bind = SocketAddr::from((Ipv4Addr::LOCALHOST, block_port()));
             let config = config(bind, &format!("ws://{}", server.address()));
-            let serving = tokio::spawn(serve_with_store(
+            let runtime_dir = tempfile::tempdir().unwrap();
+            let admin = musterd::admin::AdminSocket::bind_in_dir(runtime_dir.path())
+                .await
+                .unwrap();
+            let serving = tokio::spawn(serve_with_admin_socket(
                 Arc::clone(&store),
                 config,
                 whois(),
                 tokens(),
+                admin,
             ));
             let deadline = Instant::now() + Duration::from_secs(10);
             // The first answer, before anything has asked for the database's status, already
@@ -408,7 +414,10 @@ fn the_binary_exits_78_on_refused_sign_in_and_names_the_user_and_password_file()
             "the password must stay secret"
         );
         assert!(!log.contains("can't connect to SurrealDB yet"), "{log}");
-        assert!(!log.contains("listening"), "{log}");
+        assert!(
+            !log.contains("\"message\":\"listening\""),
+            "HTTP API never served: {log}"
+        );
         assert_eq!(proxy.connections(), 1, "no retry: {log}");
     });
 }
@@ -507,7 +516,10 @@ fn the_binary_exits_6_when_its_schema_check_gets_no_answer() {
         assert!(log.contains("musterd can't serve"), "{log}");
         assert!(log.contains("the database didn't answer"), "{log}");
         assert!(log.contains("connected to SurrealDB"), "{log}");
-        assert!(!log.contains("listening"), "it never served: {log}");
+        assert!(
+            !log.contains("\"message\":\"listening\""),
+            "HTTP API never served: {log}"
+        );
     });
 }
 
@@ -803,4 +815,297 @@ fn musterd_serve_refuses_invalid_password_files_before_connecting() {
             "{label}: password leaked in {stderr}"
         );
     }
+}
+
+// ---- Admin socket during startup -----------------------------------------------------
+
+fn wait_for_admin_socket(socket_path: &Path, child: &mut ChildGuard) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Some(status) = child.0.try_wait().unwrap() {
+            panic!("musterd exited early ({status})");
+        }
+        if StdUnixStream::connect(socket_path).is_ok() {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "admin socket {} never started answering",
+            socket_path.display()
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[test]
+fn during_a_slow_start_migrate_is_refused_and_socket_commands_answer_starting() {
+    runtime().block_on(async {
+        let Some(mut server) = migrated(Storage::SurrealKv).await else {
+            return;
+        };
+        let url = format!("ws://{}", server.address());
+        let musterd_pw = server.musterd().unwrap().password.clone();
+        let admin_pw = server.muster_admin().unwrap().password.clone();
+        // Stop SurrealDB before musterd starts so musterd stays in its slow-start
+        // retry loop while holding the admin socket.
+        server.kill().unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let tokens_path = dir.path().join("state/machine-tokens.toml");
+        let bind = SocketAddr::from((Ipv4Addr::LOCALHOST, block_port()));
+        let config = dir.path().join("musterd.toml");
+        std::fs::write(&config, config_text(bind, &url, &tokens_path)).unwrap();
+        std::fs::write(dir.path().join("admin.pass"), format!("{admin_pw}\n")).unwrap();
+        let credentials = dir.path().join("credentials");
+        std::fs::create_dir(&credentials).unwrap();
+        std::fs::write(credentials.join("musterd.pass"), format!("{musterd_pw}\n")).unwrap();
+        let runtime_dir = dir.path().join("run");
+        let home_dir = dir.path().join("home");
+        std::fs::create_dir(&home_dir).unwrap();
+
+        // Leave a stale socket behind: musterd must replace it before connecting.
+        let socket_path = runtime_dir.join("musterd/admin.sock");
+        std::fs::create_dir_all(socket_path.parent().unwrap()).unwrap();
+        drop(StdUnixListener::bind(&socket_path).unwrap());
+        assert!(socket_path.exists());
+
+        let mut child = ChildGuard(
+            Command::new(env!("CARGO_BIN_EXE_musterd"))
+                .arg("--config")
+                .arg(&config)
+                .arg("serve")
+                .env("CREDENTIALS_DIRECTORY", &credentials)
+                .env("XDG_RUNTIME_DIR", &runtime_dir)
+                .env("RUST_LOG", "info")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+
+        let socket_for_wait = socket_path.clone();
+        child = tokio::task::spawn_blocking(move || {
+            wait_for_admin_socket(&socket_for_wait, &mut child);
+            child
+        })
+        .await
+        .unwrap();
+
+        // `migrate` and `expire-all --direct` see musterd as running and refuse (exit 1).
+        for args in [
+            vec!["admin", "migrate"],
+            vec!["admin", "expire-all", "--direct"],
+        ] {
+            let config = config.clone();
+            let runtime_dir = runtime_dir.clone();
+            let home_dir = home_dir.clone();
+            let output = tokio::task::spawn_blocking(move || {
+                Command::new(env!("CARGO_BIN_EXE_musterd"))
+                    .arg("--config")
+                    .arg(&config)
+                    .args(&args)
+                    .env("XDG_RUNTIME_DIR", &runtime_dir)
+                    .env("HOME", &home_dir)
+                    .stdin(Stdio::null())
+                    .output()
+                    .unwrap()
+            })
+            .await
+            .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(1), "{stderr}");
+            assert!(stderr.contains("stop `musterd` first"), "{stderr}");
+        }
+        assert!(
+            !home_dir.join(".local/share/muster/exports").exists(),
+            "refused migrate writes no export"
+        );
+
+        // `expire-all` and `token rotate` get exit 6 ("starting"), writing no token file.
+        for args in [
+            vec!["admin", "expire-all"],
+            vec!["admin", "token", "rotate", "debian"],
+        ] {
+            let config = config.clone();
+            let runtime_dir = runtime_dir.clone();
+            let output = tokio::task::spawn_blocking(move || {
+                Command::new(env!("CARGO_BIN_EXE_musterd"))
+                    .arg("--config")
+                    .arg(&config)
+                    .args(&args)
+                    .env("XDG_RUNTIME_DIR", &runtime_dir)
+                    .stdin(Stdio::null())
+                    .output()
+                    .unwrap()
+            })
+            .await
+            .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(6), "{stderr}");
+            assert!(stderr.contains("starting"), "{stderr}");
+        }
+        assert!(!tokens_path.exists());
+
+        // Bring SurrealDB back: musterd finishes connecting and transitions the same
+        // socket to ready so `token rotate` succeeds.
+        server.restart().await.unwrap();
+        let config_for_ready = config.clone();
+        let runtime_for_ready = runtime_dir.clone();
+        child = tokio::task::spawn_blocking(move || {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                if let Some(status) = child.0.try_wait().unwrap() {
+                    let log = child.stop();
+                    panic!("musterd exited after SurrealDB restarted ({status}): {log}");
+                }
+                if TcpStream::connect_timeout(&bind, Duration::from_millis(100)).is_ok() {
+                    break;
+                }
+                if Instant::now() > deadline {
+                    let log = child.stop();
+                    panic!("musterd never finished starting after SurrealDB came up: {log}");
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let rotate = Command::new(env!("CARGO_BIN_EXE_musterd"))
+                .arg("--config")
+                .arg(&config_for_ready)
+                .args(["admin", "token", "rotate", "debian"])
+                .env("XDG_RUNTIME_DIR", &runtime_for_ready)
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&rotate.stderr);
+            assert!(rotate.status.success(), "{stderr}");
+            child
+        })
+        .await
+        .unwrap();
+        assert!(tokens_path.exists());
+        let _log = child.stop();
+    });
+}
+
+#[test]
+fn a_second_musterd_waits_for_a_live_socket_before_connecting_to_surrealdb() {
+    runtime().block_on(async {
+        let Some(server) = migrated(Storage::Memory).await else {
+            return;
+        };
+        let proxy = FaultProxy::start(server.addr()).await.unwrap();
+        let url = format!("ws://{}", proxy.address());
+        let password = server.musterd().unwrap().password.clone();
+
+        let dir = tempfile::tempdir().unwrap();
+        let tokens_path = dir.path().join("state/machine-tokens.toml");
+        let bind = SocketAddr::from((Ipv4Addr::LOCALHOST, block_port()));
+        let config = dir.path().join("musterd.toml");
+        std::fs::write(&config, config_text(bind, &url, &tokens_path)).unwrap();
+        let credentials = dir.path().join("credentials");
+        std::fs::create_dir(&credentials).unwrap();
+        std::fs::write(credentials.join("musterd.pass"), format!("{password}\n")).unwrap();
+        let runtime_dir = dir.path().join("run");
+        let socket_path = runtime_dir.join("musterd/admin.sock");
+        std::fs::create_dir_all(socket_path.parent().unwrap()).unwrap();
+
+        // A live listener already holds the admin socket.
+        let live_listener = StdUnixListener::bind(&socket_path).unwrap();
+        let original_inode = std::fs::symlink_metadata(&socket_path).unwrap().ino();
+
+        let mut child = ChildGuard(
+            Command::new(env!("CARGO_BIN_EXE_musterd"))
+                .arg("--config")
+                .arg(&config)
+                .arg("serve")
+                .env("CREDENTIALS_DIRECTORY", &credentials)
+                .env("XDG_RUNTIME_DIR", &runtime_dir)
+                .env("RUST_LOG", "info")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+
+        // Wait briefly: musterd must not take the live socket and must not connect yet.
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(child.0.try_wait().unwrap().is_none());
+        assert_eq!(
+            std::fs::symlink_metadata(&socket_path).unwrap().ino(),
+            original_inode,
+            "a live admin socket is never replaced"
+        );
+        assert_eq!(
+            proxy.connections(),
+            0,
+            "musterd waits for the live admin socket before connecting to SurrealDB"
+        );
+
+        // Once the live listener drops (leaving a stale socket), musterd claims it,
+        // connects to SurrealDB and serves.
+        drop(live_listener);
+        child = tokio::task::spawn_blocking(move || {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                if let Some(status) = child.0.try_wait().unwrap() {
+                    let log = child.stop();
+                    panic!("musterd exited ({status}): {log}");
+                }
+                if TcpStream::connect_timeout(&bind, Duration::from_millis(100)).is_ok() {
+                    break;
+                }
+                if Instant::now() > deadline {
+                    let log = child.stop();
+                    panic!("musterd never took over after the live socket stopped: {log}");
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            child
+        })
+        .await
+        .unwrap();
+        assert!(proxy.connections() >= 1);
+        let _log = child.stop();
+    });
+}
+
+#[test]
+fn a_failed_startup_removes_the_admin_socket_before_exiting() {
+    runtime().block_on(async {
+        let Some(server) = migrated(Storage::Memory).await else {
+            return;
+        };
+        let url = format!("ws://{}", server.address());
+        tokio::task::spawn_blocking(move || {
+            let dir = tempfile::tempdir().unwrap();
+            let tokens_path = dir.path().join("state/machine-tokens.toml");
+            let bind = SocketAddr::from((Ipv4Addr::LOCALHOST, block_port()));
+            let config = dir.path().join("musterd.toml");
+            std::fs::write(&config, config_text(bind, &url, &tokens_path)).unwrap();
+            let credentials = dir.path().join("credentials");
+            std::fs::create_dir(&credentials).unwrap();
+            std::fs::write(credentials.join("musterd.pass"), "wrong-password\n").unwrap();
+            let runtime_dir = dir.path().join("run");
+            let socket_path = runtime_dir.join("musterd/admin.sock");
+
+            let output = Command::new(env!("CARGO_BIN_EXE_musterd"))
+                .arg("--config")
+                .arg(&config)
+                .arg("serve")
+                .env("CREDENTIALS_DIRECTORY", &credentials)
+                .env("XDG_RUNTIME_DIR", &runtime_dir)
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(78), "{stderr}");
+            assert!(
+                !socket_path.exists(),
+                "admin socket must be removed before musterd exits on startup failure"
+            );
+        })
+        .await
+        .unwrap();
+    });
 }

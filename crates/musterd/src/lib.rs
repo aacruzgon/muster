@@ -146,10 +146,12 @@ fn execute(cli: Cli) -> anyhow::Result<ExitCode> {
 }
 
 /// `musterd serve`: reads the configuration, the machine tokens and the database password,
-/// opens the store ([`start_store`]: connect with backoff, then the schema check), and
-/// serves over it ([`serve_with_store`]). A drifted schema or a database at another schema
-/// version, or a refused sign-in, ends it with status 78, which the unit doesn't restart;
-/// the store failing to answer in time during the start, with status 6 ([`StartupError::exit_code`]).
+/// claims the admin socket (answering "starting" until the store is ready so `migrate`
+/// sees `musterd` as running), opens the store ([`start_store`]: connect with backoff, then
+/// the schema check), and serves over it ([`serve_with_admin_socket`]). A drifted schema or
+/// a database at another schema version, or a refused sign-in, ends it with status 78, which
+/// the unit doesn't restart; the store failing to answer in time during the start, with
+/// status 6 ([`StartupError::exit_code`]).
 async fn serve_command(config_path: &std::path::Path) -> anyhow::Result<ExitCode> {
     let config = Config::load(config_path).context("reading the configuration")?;
     let tokens = admin::load_machine_tokens(&config.machine_tokens)
@@ -160,7 +162,23 @@ async fn serve_command(config_path: &std::path::Path) -> anyhow::Result<ExitCode
     let password_path = credentials.join(PASSWORD_CREDENTIAL);
     let password = read_password(&password_path)?.into_password();
     let options = connect_options(&config, password);
-    let store = match start_store(options, Backoff::DEFAULT).await {
+
+    let mut admin = tokio::select! {
+        bound = admin::AdminSocket::bind() => bound?,
+        () = shutdown_signal() => {
+            tracing::info!("stopped before binding the admin socket");
+            return Ok(ExitCode::SUCCESS);
+        }
+    };
+    let store = tokio::select! {
+        opened = start_store(options, Backoff::DEFAULT) => opened,
+        never = admin.serve_starting() => match never {},
+        () = shutdown_signal() => {
+            tracing::info!("stopped while waiting for SurrealDB");
+            return Ok(ExitCode::SUCCESS);
+        }
+    };
+    let store = match store {
         Ok(store) => store,
         Err(error) => {
             if matches!(error, StartupError::SignInRejected(_)) {
@@ -176,7 +194,7 @@ async fn serve_command(config_path: &std::path::Path) -> anyhow::Result<ExitCode
     };
     // Once serving, a store call that times out fails its request with exit 6 and is tried
     // again by the reaper's and the cleanup's next pass; it never stops the server.
-    serve_with_store(Arc::new(store), config, auth::local_whois(), tokens).await?;
+    serve_with_admin_socket(Arc::new(store), config, auth::local_whois(), tokens, admin).await?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -620,8 +638,7 @@ where
 /// the background tasks beside it from the start: the admin socket
 /// ([`admin::serve_socket`]), the reaper ([`reaper::run`]), the cleanup ([`cleanup::run`])
 /// and the notifier ([`notifier::run`]). They are dropped when the API stops; any of them
-/// returning first stops the server. This is what `musterd serve` does once it has opened
-/// the real store ([`start_store`]).
+/// returning first stops the server.
 ///
 /// # Errors
 /// When the address can't be bound, the server fails, or a background task fails or stops.
@@ -641,10 +658,51 @@ where
         config.bind,
         Arc::new(tokens),
     ));
-    let bind = config.bind;
     let state = AppState::new(store, config);
     prepare_to_serve(&state).await;
     let admin = admin::serve_socket(state.clone(), Arc::clone(auth.tokens()));
+    run_server(state, auth, admin).await
+}
+
+/// Like [`serve_with_store`], using an [`admin::AdminSocket`] already bound before the
+/// store connected. While [`prepare_to_serve`] runs, the socket keeps answering
+/// `"starting"`; once ready, it serves full requests on the same listener with no gap.
+///
+/// # Errors
+/// When the address can't be bound, the server fails, or a background task fails or stops.
+pub async fn serve_with_admin_socket<S, W>(
+    store: Arc<S>,
+    config: Config,
+    whois: W,
+    tokens: MachineTokens,
+    mut admin: admin::AdminSocket,
+) -> anyhow::Result<()>
+where
+    S: Store + 'static,
+    W: WhoIs + 'static,
+{
+    let auth = Arc::new(Auth::new(
+        whois,
+        &config.allowed_peers,
+        config.bind,
+        Arc::new(tokens),
+    ));
+    let state = AppState::new(store, config);
+    tokio::select! {
+        () = prepare_to_serve(&state) => {}
+        never = admin.serve_starting() => match never {},
+    }
+    let admin = admin.serve(state.clone(), Arc::clone(auth.tokens()));
+    run_server(state, auth, admin).await
+}
+
+async fn run_server<S, W, A>(state: AppState<S>, auth: Arc<Auth<W>>, admin: A) -> anyhow::Result<()>
+where
+    S: Store + 'static,
+    W: WhoIs + 'static,
+    A: Future<Output = anyhow::Result<()>>,
+{
+    let bind = state.config().bind;
     let reaper = reaper::run(state.clone());
     let cleanup = cleanup::run(state.clone());
     let notifier = notifier::run(state.clone());
