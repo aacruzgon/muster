@@ -1385,8 +1385,8 @@ components:
         force:
           type: boolean
           description: |-
-            Close a task another agent holds, without its token (`--force`): never as
-            `done`. The holder's claim ends as released.
+            Close without a claim token (`--force`) with any outcome, including `done`,
+            whether another agent holds the task or nobody does. Any claim ends as released.
         outcome:
           type: string
           description: How a task was closed

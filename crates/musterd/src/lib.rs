@@ -597,6 +597,10 @@ where
         .merge(doctor::router::<S>())
         .merge(metrics::router::<S>())
         .merge(stream::router::<S>())
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            routes::validate_query::<S>,
+        ))
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
         .layer(middleware::from_fn_with_state(

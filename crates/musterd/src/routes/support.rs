@@ -8,14 +8,16 @@
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
+use std::sync::LazyLock;
 
 use axum::body::{Body, Bytes};
-use axum::extract::{FromRequest, FromRequestParts, RawPathParams, Request};
+use axum::extract::{FromRequest, FromRequestParts, MatchedPath, RawPathParams, Request, State};
 use axum::http::header::{self, HeaderMap, HeaderValue};
 use axum::http::request::Parts;
 use axum::http::{Method, StatusCode, Uri};
+use axum::middleware::Next;
 use axum::response::Response;
-use muster_api::{HEADER_IDEMPOTENCY_KEY, PROBLEM_JSON};
+use muster_api::{HEADER_IDEMPOTENCY_KEY, Method as ApiMethod, OPERATIONS, PROBLEM_JSON};
 use muster_core::{AgentId, AgentKind, ExitCode, IdempotencyKey, Link, LinkKind, TaskId};
 use muster_store::{AgentReport, RequestHash, Store, StoredResponse, WriteContext, Written};
 use serde::Serialize;
@@ -85,9 +87,75 @@ impl<S: Store + 'static> FromRequestParts<AppState<S>> for Seen {
 
 // ---- Parameters ---------------------------------------------------------------------
 
-/// A request's query string, read parameter by parameter. A parameter nobody asked for is
-/// refused when [`Query::finish`] runs, as `deny_unknown_fields` does for a body.
-#[derive(Debug)]
+/// Reject parameters absent from the operation's OpenAPI declaration, before calling
+/// the handler. Routes with no declared query parameters accept none.
+pub(crate) async fn validate_query<S: Store + 'static>(
+    State(state): State<AppState<S>>,
+    path: MatchedPath,
+    mut request: Request,
+    next: Next,
+) -> ApiResult<Response> {
+    if request.uri().query().is_some_and(|raw| !raw.is_empty()) {
+        let declared = declared_query(path.as_str(), request.method());
+        let allowed = declared.map_or(&[][..], |query| query.names.as_slice());
+        let query = Query::from_uri(request.uri()).and_then(|query| {
+            query.check_names(|name| allowed.iter().any(|param| param == name))?;
+            Ok(query)
+        });
+        match query {
+            Ok(query) => {
+                request.extensions_mut().insert(query);
+            }
+            Err(error) => {
+                // Record the agent as the handler's Seen extractor would have.
+                if declared.is_some_and(|query| !super::SERVED_ELSEWHERE.contains(&query.id)) {
+                    let (mut parts, _) = request.into_parts();
+                    Seen::from_request_parts(&mut parts, &state).await?;
+                }
+                return Err(error);
+            }
+        }
+    }
+    Ok(next.run(request).await)
+}
+
+struct DeclaredQuery {
+    id: &'static str,
+    path: &'static str,
+    method: ApiMethod,
+    names: Vec<String>,
+}
+
+fn declared_query(path: &str, method: &Method) -> Option<&'static DeclaredQuery> {
+    static DECLARED: LazyLock<Vec<DeclaredQuery>> = LazyLock::new(|| {
+        OPERATIONS
+            .iter()
+            .map(|op| DeclaredQuery {
+                id: op.id,
+                path: op.path,
+                method: op.method,
+                names: op.query_parameters().into_iter().map(|p| p.name).collect(),
+            })
+            .collect()
+    });
+
+    let path = path.strip_prefix("/v1")?;
+    let method = match *method {
+        Method::GET | Method::HEAD => ApiMethod::Get,
+        Method::POST => ApiMethod::Post,
+        Method::PATCH => ApiMethod::Patch,
+        Method::DELETE => ApiMethod::Delete,
+        _ => return None,
+    };
+    DECLARED
+        .iter()
+        .find(|query| query.path == path && query.method == method)
+}
+
+/// A request's query string, read parameter by parameter. [`validate_query`] refuses
+/// undeclared names. [`Query::finish`] also refuses declared parameters the handler
+/// hasn't read.
+#[derive(Clone, Debug)]
 pub(super) struct Query {
     pairs: Vec<(String, String)>,
     used: BTreeSet<&'static str>,
@@ -101,12 +169,10 @@ impl<S: Send + Sync> FromRequestParts<S> for Query {
         _: &S,
     ) -> impl Future<Output = Result<Self, ApiError>> + Send {
         std::future::ready(
-            axum::extract::Query::<Vec<(String, String)>>::try_from_uri(&parts.uri)
-                .map(|axum::extract::Query(pairs)| Self {
-                    pairs,
-                    used: BTreeSet::new(),
-                })
-                .map_err(|_| bad_input("the query string isn't valid")),
+            parts
+                .extensions
+                .remove::<Self>()
+                .map_or_else(|| Self::from_uri(&parts.uri), Ok),
         )
     }
 }
@@ -118,6 +184,15 @@ fn from_text<T: DeserializeOwned>(name: &str, text: &str) -> ApiResult<T> {
 }
 
 impl Query {
+    fn from_uri(uri: &Uri) -> ApiResult<Self> {
+        axum::extract::Query::<Vec<(String, String)>>::try_from_uri(uri)
+            .map(|axum::extract::Query(pairs)| Self {
+                pairs,
+                used: BTreeSet::new(),
+            })
+            .map_err(|_| bad_input("the query string isn't valid"))
+    }
+
     /// The values of `name`, in the order given.
     fn values(&mut self, name: &'static str) -> Vec<&str> {
         self.used.insert(name);
@@ -172,11 +247,11 @@ impl Query {
     /// # Errors
     /// When the request has a parameter no one read.
     pub(super) fn finish(self) -> ApiResult<()> {
-        match self
-            .pairs
-            .iter()
-            .find(|(key, _)| !self.used.contains(key.as_str()))
-        {
+        self.check_names(|name| self.used.contains(name))
+    }
+
+    fn check_names(&self, allowed: impl Fn(&str) -> bool) -> ApiResult<()> {
+        match self.pairs.iter().find(|(key, _)| !allowed(key)) {
             Some((key, _)) => Err(bad_input(format!("unknown query parameter {key}"))),
             None => Ok(()),
         }

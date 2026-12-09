@@ -5,7 +5,7 @@ use axum::response::Response;
 use muster_api::{API_VERSION, ServerStatus};
 use muster_store::Store;
 
-use super::support::{Query, Seen, json};
+use super::support::{Seen, json};
 use crate::error::ApiResult;
 use crate::{AppState, MIN_CLI_VERSION};
 
@@ -13,9 +13,7 @@ use crate::{AppState, MIN_CLI_VERSION};
 pub(super) async fn status<S: Store + 'static>(
     State(state): State<AppState<S>>,
     _: Seen,
-    query: Query,
 ) -> ApiResult<Response> {
-    query.finish()?;
     let db = state.store().status().await?;
     state.vitals().set_schema_version(db.schema_version);
     json(&ServerStatus {

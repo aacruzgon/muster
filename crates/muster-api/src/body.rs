@@ -178,8 +178,8 @@ pub struct CloseBody {
     #[serde(default)]
     #[schema(schema_with = schema::token_or_null, required = false)]
     pub token: Option<ClaimToken>,
-    /// Close a task another agent holds, without its token (`--force`): never as
-    /// `done`. The holder's claim ends as released.
+    /// Close without a claim token (`--force`) with any outcome, including `done`,
+    /// whether another agent holds the task or nobody does. Any claim ends as released.
     #[serde(default)]
     pub force: bool,
     /// How it ends.
