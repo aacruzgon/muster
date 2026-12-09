@@ -49,6 +49,9 @@ use muster_testkit::proxy::{FaultProxy, Request};
 use muster_testkit::surreal::{DATABASE, Login, NAMESPACE, ScratchServer, Storage};
 use runtime::run;
 use serde_json::{Value, json};
+use surrealdb::Surreal;
+use surrealdb::engine::any::{self, Any};
+use surrealdb::opt::auth;
 
 const A: &str = "mac:w-build-3";
 const B: &str = "debian:w-other-1";
@@ -2333,16 +2336,50 @@ async fn server_defer(server: &ScratchServer, id: &TaskId) {
         .unwrap();
 }
 
+/// A session on `server` as root, signed in once. [`ScratchServer::sql`] is a request of its
+/// own that signs root in again, and the server checks root's password hash on each sign-in;
+/// a query on this session is only the query.
+async fn root_session(server: &ScratchServer) -> Surreal<Any> {
+    let db = any::connect(format!("ws://{}", server.address()))
+        .await
+        .unwrap();
+    let root = server.root();
+    db.signin(auth::Root {
+        username: root.username.clone(),
+        password: root.password.clone(),
+    })
+    .await
+    .unwrap();
+    db.use_ns(NAMESPACE).use_db(DATABASE).await.unwrap();
+    db
+}
+
+/// As [`server_defer`], on `db`, a [`root_session`].
+async fn defer_on(db: &Surreal<Any>, id: &TaskId) {
+    db.query(format!(
+        "UPDATE {} SET defer_until = d'2100-01-01T00:00:00Z', rev += 1;",
+        record(id)
+    ))
+    .await
+    .and_then(surrealdb::IndexedResults::check)
+    .unwrap();
+}
+
 /// A claim of the next ready task tries up to 5 candidates (docs/concurrency.md, step 4): six
 /// ready tasks, and each attempt's pick is taken from it (deferred, by root) after it wrote
 /// and before it commits, so each commit conflicts. With four attempts lost the fifth claims
 /// the fifth task; with five lost, the claim gives up, busy.
+///
+/// Each pick is taken through a [`root_session`], not [`ScratchServer::sql`]: `respond` runs
+/// inside the claim's 2-second deadline, and on a loaded host the four sign-ins over HTTP
+/// took up to 1.8 s of it, so the claim timed out on the test's own writes.
 #[test]
 fn a_claim_of_the_next_ready_task_tries_up_to_five() {
     run(|| async {
         let Some((server, store)) = setup().await else {
             return;
         };
+        let root = root_session(&server).await;
         for lose in [4_u32, 5] {
             let ids: Vec<TaskId> = {
                 let mut ids = Vec::new();
@@ -2353,14 +2390,14 @@ fn a_claim_of_the_next_ready_task_tries_up_to_five() {
             };
             let calls = Arc::new(AtomicU32::new(0));
             let picked = Arc::new(std::sync::Mutex::new(Vec::new()));
-            let (c, p, srv) = (Arc::clone(&calls), Arc::clone(&picked), &server);
+            let (c, p, db) = (Arc::clone(&calls), Arc::clone(&picked), &root);
             let respond = move |g: &ClaimGranted| {
                 let n = c.fetch_add(1, Ordering::SeqCst) + 1;
                 p.lock().unwrap().push(g.task.clone());
                 if n <= lose {
                     let handle = tokio::runtime::Handle::current();
                     tokio::task::block_in_place(|| {
-                        handle.block_on(async { server_defer(srv, &g.task).await });
+                        handle.block_on(async { defer_on(db, &g.task).await });
                     });
                 }
                 granted(g)
