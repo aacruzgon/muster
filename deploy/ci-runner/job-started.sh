@@ -21,7 +21,8 @@ set -euo pipefail
 repo="aacruzgon/muster"
 allowed_workflows=(
   ".github/workflows/ci.yml"
-  # Scheduled and manual runs only (its own `on:`); the event check below still applies.
+  # Scheduled and manual runs only, checked below: a branch that adds another
+  # trigger to its copy of nightly.yml is refused.
   ".github/workflows/nightly.yml"
 )
 
@@ -109,6 +110,9 @@ workflow_path="${workflow_ref#"$repo/"}"
 workflow_path="${workflow_path%%@*}"
 for allowed in "${allowed_workflows[@]}"; do
   if [[ "$workflow_path" == "$allowed" ]]; then
+    if [[ "$workflow_path" == ".github/workflows/nightly.yml" && "$event" != schedule && "$event" != workflow_dispatch ]]; then
+      reject "nightly.yml runs only on schedule and workflow_dispatch, not '$event'"
+    fi
     echo "CI runner accepted: $summary"
     logger -t muster-ci "ACCEPTED $summary" || true
     prune_target || true

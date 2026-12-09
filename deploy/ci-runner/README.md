@@ -25,7 +25,7 @@ A job runs code from any branch or pull request, so it is contained rather than 
 
 What a job can change is its runner's own state, which outlives the job: the runner's folder (including the `.env` that sets the hook), the cargo and rustup homes and the target directories, all three runners' alike, since they run as one user. A job can therefore change what later jobs run, on any branch, `main` included: CI's results are only as trustworthy as every branch it runs. The audit of a pull request is what checks that its CI ran what `main`'s `ci.yml` would have; [Reset](#operating-them) the runners if one may have been tampered with.
 
-The pre-job hook ([`job-started.sh`](job-started.sh)) logs every job and refuses workflows other than `ci.yml` and `nightly.yml` and events other than `pull_request`, `push`, `schedule` and `workflow_dispatch`; it is a tripwire, not the boundary, since a job can turn it off for later jobs.
+The pre-job hook ([`job-started.sh`](job-started.sh)) logs every job and refuses workflows other than `ci.yml` and `nightly.yml`, events other than `pull_request`, `push`, `schedule` and `workflow_dispatch`, and `nightly.yml` on any event but `schedule` and `workflow_dispatch`; it is a tripwire, not the boundary, since a job can turn it off for later jobs.
 
 ## Setting them up
 
