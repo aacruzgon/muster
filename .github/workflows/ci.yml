@@ -34,7 +34,7 @@
 # Every curl download retries (--retry 5 --retry-all-errors: after 1, 2, 4, 8 and 16 seconds).
 # The PC's network link drops now and then, and shortly after a drop the PC has no DNS server for
 # a few seconds, so a name lookup fails at once rather than wait (deploy/ci-runner/README.md,
-# "DNS", which also lists the network calls that don't retry).
+# "DNS", which lists the other retrying steps).
 #
 # Pull request runs share a group per pull request, and a new push cancels the old run. Pushes
 # to main and manual runs are grouped by commit, so a merge that lands while main's CI is still
@@ -57,6 +57,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_NET_RETRY: "10" # Keep crate downloads and index fetches going through short DNS outages.
   CARGO_INCREMENTAL: "0"
   CARGO_BUILD_JOBS: "8"
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -69,7 +70,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install the pinned toolchain
-        run: rustup toolchain install # reads rust-toolchain.toml, with its components
+        run: .github/scripts/retry-network.sh rustup toolchain install # reads rust-toolchain.toml
       - name: Pick the build folder for this toolchain and Cargo.lock
         run: .github/scripts/target-dir.sh
       - name: Format
@@ -113,7 +114,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install the pinned toolchain
-        run: rustup toolchain install
+        run: .github/scripts/retry-network.sh rustup toolchain install
       # A prebuilt, checksummed binary: cargo-deny-action runs in Docker, which the CI user
       # can't use.
       - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
@@ -125,12 +126,14 @@ jobs:
       # of the last time cargo resolved it, and a later yank goes unseen: serde 1.0.229, yanked
       # after this cache had it, passed here while a local cargo deny failed on it (2026-12-08).
       # A dry-run update fetches the current entry of every crate in the graph (about 2,800
-      # files, 4 s) and writes no lock file. The advisory database needs nothing: cargo deny
-      # fetches it on every run.
+      # files, 4 s) and writes no lock file. cargo deny fetch index downloads the locked crates
+      # for the offline check. It does not replace this refresh of the yanked flags.
       - name: Refresh the crates.io index cache
-        run: cargo update --dry-run
+        run: .github/scripts/retry-network.sh cargo update --dry-run
+      - name: Fetch the advisory database and locked crates
+        run: .github/scripts/retry-network.sh cargo deny --locked fetch db index
       - name: cargo deny
-        run: cargo deny --locked check advisories bans licenses sources
+        run: cargo deny --locked --offline check advisories bans licenses sources
 
   # The /v1 contract, openapi.yaml (ADR 0002; docs/cli-and-api.md, "The HTTP API").
   openapi:
@@ -141,7 +144,7 @@ jobs:
         with:
           fetch-depth: 2 # the commit checked, and the one oasdiff compares it with
       - name: Install the pinned toolchain
-        run: rustup toolchain install
+        run: .github/scripts/retry-network.sh rustup toolchain install
       - name: Pick the build folder for this toolchain and Cargo.lock
         run: .github/scripts/target-dir.sh
       - name: openapi.yaml is what the code generates
@@ -194,11 +197,11 @@ jobs:
               base="$(git rev-parse --verify 'HEAD^1')"
               ;;
             push)
-              git fetch --no-tags --depth=1 origin "$BEFORE"
+              .github/scripts/retry-network.sh git fetch --no-tags --depth=1 origin "$BEFORE"
               base="$(git rev-parse --verify "$BEFORE^{commit}")"
               ;;
             *)
-              git fetch --no-tags --depth=1 origin main
+              .github/scripts/retry-network.sh git fetch --no-tags --depth=1 origin main
               base="$(git rev-parse --verify 'FETCH_HEAD^{commit}')"
               ;;
           esac

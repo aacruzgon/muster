@@ -34,6 +34,7 @@ blocked	000000	Waiting on something outside the pull request
 decision	d4c5f9	Needs a decision from the user
 agent: claude	cc8e63	Built by a Claude Code worker
 agent: codex	10a37f	Built by a Codex worker
+agent: agy	8250df	Built by an Antigravity (agy) worker
 dependencies	0366d6	Dependency updates (Dependabot)
 duplicate	cfd3d7	Already covered elsewhere
 wontfix	ffffff	Will not be done

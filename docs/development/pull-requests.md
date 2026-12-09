@@ -23,7 +23,7 @@ The labels are defined in `.github/labels.tsv`; `.github/sync-labels.sh --prune`
 - one **`type:`** label, matching its title's Conventional Commit type;
 - its **`lane:`** and **`phase:`** labels, from the roadmap task;
 - an **`audit:`** label for where its audit stands: `audit: needed` when it is opened, `audit: changes` while must-fix findings are open, `audit: passed` once the `audit` status is set;
-- **`agent: claude`** or **`agent: codex`** when a worker built it.
+- **`agent: claude`**, **`agent: codex`** or **`agent: agy`** when a worker built it.
 
 Add `contract` to a change to a shared contract (core types, the `Store` trait, the API), which merges before the lanes catch up with `main`. Add `breaking` to anything that breaks `/v1`, the schema or the CLI's JSON. Add `decision` to work that waits on the user. Findings filed as issues carry a `finding:` label for their severity. Workers set labels with `gh pr create --label` and `gh pr edit --add-label/--remove-label`.
 
