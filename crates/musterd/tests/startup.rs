@@ -16,8 +16,9 @@
 
 use std::io::{Read as _, Write as _};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{Duration, Instant};
@@ -290,11 +291,13 @@ fn run_musterd(database_url: &str, password: &str) -> (ExitStatus, String) {
     let credentials = dir.path().join("credentials");
     std::fs::create_dir(&credentials).unwrap();
     std::fs::write(credentials.join("musterd.pass"), format!("{password}\n")).unwrap();
+    let runtime = dir.path().join("run");
     let mut child = Command::new(env!("CARGO_BIN_EXE_musterd"))
         .arg("--config")
         .arg(&config)
         .arg("serve")
         .env("CREDENTIALS_DIRECTORY", &credentials)
+        .env("XDG_RUNTIME_DIR", &runtime)
         .env("RUST_LOG", "info")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -612,4 +615,156 @@ fn a_write_is_refused_while_the_clock_is_behind_the_feed_and_served_after() {
         let accepted = write("k2").await.unwrap();
         assert_eq!(accepted.status(), StatusCode::CREATED);
     });
+}
+
+// ---- Fresh host with no machine-token file -------------------------------------------
+
+/// Kills and reaps a spawned `musterd` process when dropped, so a panicking test leaves
+/// no child behind.
+struct ChildGuard(Child);
+
+impl ChildGuard {
+    fn stop(mut self) -> String {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+        let mut log = String::new();
+        if let Some(mut stderr) = self.0.stderr.take() {
+            let _ = stderr.read_to_string(&mut log);
+        }
+        log
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn a_fresh_host_with_no_token_file_starts_and_token_rotate_writes_the_first_token() {
+    runtime().block_on(async {
+        let Some(server) = migrated(Storage::Memory).await else {
+            return;
+        };
+        let url = format!("ws://{}", server.address());
+        let password = server.musterd().unwrap().password.clone();
+        tokio::task::spawn_blocking(move || {
+            let dir = tempfile::tempdir().unwrap();
+            let tokens_path = dir.path().join("state/machine-tokens.toml");
+            assert!(!tokens_path.parent().unwrap().exists());
+            let bind = SocketAddr::from((Ipv4Addr::LOCALHOST, block_port()));
+            let config = dir.path().join("musterd.toml");
+            std::fs::write(&config, config_text(bind, &url, &tokens_path)).unwrap();
+            let credentials = dir.path().join("credentials");
+            std::fs::create_dir(&credentials).unwrap();
+            std::fs::write(credentials.join("musterd.pass"), format!("{password}\n")).unwrap();
+            let runtime_dir = dir.path().join("run");
+
+            let mut child = ChildGuard(
+                Command::new(env!("CARGO_BIN_EXE_musterd"))
+                    .arg("--config")
+                    .arg(&config)
+                    .arg("serve")
+                    .env("CREDENTIALS_DIRECTORY", &credentials)
+                    .env("XDG_RUNTIME_DIR", &runtime_dir)
+                    .env("RUST_LOG", "info")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap(),
+            );
+
+            // Wait until the API listener is accepting connections, meaning startup
+            // finished and the admin socket is ready for requests.
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                if let Some(status) = child.0.try_wait().unwrap() {
+                    let log = child.stop();
+                    panic!("musterd exited early ({status}): {log}");
+                }
+                if TcpStream::connect_timeout(&bind, Duration::from_millis(100)).is_ok() {
+                    break;
+                }
+                if Instant::now() > deadline {
+                    let log = child.stop();
+                    panic!("musterd never started listening on {bind}: {log}");
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert!(
+                !tokens_path.exists(),
+                "starting with no token file writes none until the first rotation"
+            );
+
+            let rotate = Command::new(env!("CARGO_BIN_EXE_musterd"))
+                .arg("--config")
+                .arg(&config)
+                .args(["admin", "token", "rotate", "debian"])
+                .env("XDG_RUNTIME_DIR", &runtime_dir)
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&rotate.stderr);
+            assert!(rotate.status.success(), "{stderr}");
+            let stdout = String::from_utf8(rotate.stdout).unwrap();
+            let token = stdout.strip_suffix('\n').unwrap();
+            assert_eq!(token.len(), 64, "{stdout:?}");
+            assert!(
+                token
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                "{stdout:?}"
+            );
+
+            let mode = std::fs::metadata(&tokens_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+            let loaded = musterd::admin::load_machine_tokens(&tokens_path).unwrap();
+            assert_eq!(
+                loaded.verify(token),
+                Some("debian".parse().unwrap()),
+                "the first rotated token was saved and loads back"
+            );
+
+            let _log = child.stop();
+        })
+        .await
+        .unwrap();
+    });
+}
+
+#[test]
+fn an_invalid_existing_token_file_still_prevents_startup() {
+    let dir = tempfile::tempdir().unwrap();
+    let tokens_path = dir.path().join("machine-tokens.toml");
+    std::fs::write(&tokens_path, "[machines]\nmac = \"not-a-hash\"\n").unwrap();
+    let bind = SocketAddr::from((Ipv4Addr::LOCALHOST, block_port()));
+    let config = dir.path().join("musterd.toml");
+    std::fs::write(&config, config_text(bind, "ws://127.0.0.1:1", &tokens_path)).unwrap();
+    let credentials = dir.path().join("credentials");
+    std::fs::create_dir(&credentials).unwrap();
+    std::fs::write(credentials.join("musterd.pass"), "secret\n").unwrap();
+    let runtime_dir = dir.path().join("run");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_musterd"))
+        .arg("--config")
+        .arg(&config)
+        .arg("serve")
+        .env("CREDENTIALS_DIRECTORY", &credentials)
+        .env("XDG_RUNTIME_DIR", &runtime_dir)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("reading the machine-token file"),
+        "{stderr}"
+    );
 }

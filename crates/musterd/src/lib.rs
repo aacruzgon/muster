@@ -152,8 +152,8 @@ fn execute(cli: Cli) -> anyhow::Result<ExitCode> {
 /// the store failing to answer in time during the start, with status 6 ([`StartupError::exit_code`]).
 async fn serve_command(config_path: &std::path::Path) -> anyhow::Result<ExitCode> {
     let config = Config::load(config_path).context("reading the configuration")?;
-    let tokens =
-        MachineTokens::load(&config.machine_tokens).context("reading the machine-token file")?;
+    let tokens = admin::load_machine_tokens(&config.machine_tokens)
+        .context("reading the machine-token file")?;
     let credentials = std::env::var_os(CREDENTIALS_DIRECTORY)
         .map(PathBuf::from)
         .context("$CREDENTIALS_DIRECTORY isn't set: start musterd from its systemd unit")?;
