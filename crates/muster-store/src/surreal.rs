@@ -2843,6 +2843,14 @@ pub(crate) mod tests {
         });
     }
 
+    /// Changes the bound on a test store before its next call, keeping the same session.
+    fn set_transaction_timeout(store: &mut SurrealStore, timeout: Duration) {
+        Arc::get_mut(&mut store.shared)
+            .expect("the test owns the store")
+            .options
+            .transaction_timeout = timeout;
+    }
+
     /// A transaction that runs out of time is released on the server, not left open: each
     /// store transaction runs on a `clone()` of the session, an attached session of its own,
     /// and a WebSocket connection takes at most 256 of them (`SURREAL_WEBSOCKET_MAX_ATTACHED_SESSIONS`,
@@ -2853,14 +2861,12 @@ pub(crate) mod tests {
     #[test]
     fn timed_out_transactions_are_released_on_the_server() {
         run(|| async {
-            let Some((server, _direct)) = server_store("1h", SessionPolicy::default()).await else {
+            let Some((server, mut store)) = server_store("1h", SessionPolicy::default()).await
+            else {
                 return;
             };
-            let mut options = as_user(&server, server.musterd().unwrap());
-            let conn = Connection::open(&options).await.unwrap();
-            options.transaction_timeout = Duration::from_millis(60);
-            let store = SurrealStore::from_connection(conn, options).await.unwrap();
             set_counter(&store, 0).await;
+            set_transaction_timeout(&mut store, Duration::from_millis(60));
             let wrote = AtomicU32::new(0);
             let wrote = &wrote;
             let mut calls = 0;
@@ -2876,8 +2882,7 @@ pub(crate) mod tests {
                         let result = async {
                             tx.run(Stmt::new("UPDATE counter:c SET n = 5")).await?;
                             wrote.fetch_add(1, Ordering::SeqCst);
-                            tokio::time::sleep(Duration::from_secs(1)).await;
-                            Ok(())
+                            core::future::pending::<Result<(), Fail>>().await
                         }
                         .await;
                         (tx, result)
@@ -2892,6 +2897,7 @@ pub(crate) mod tests {
                     "call {calls}: {source:?}"
                 );
             }
+            set_transaction_timeout(&mut store, TRANSACTION_TIMEOUT);
             tokio::time::sleep(Duration::from_millis(200)).await;
             increment(&store, &AtomicU32::new(0), |_| false)
                 .await
