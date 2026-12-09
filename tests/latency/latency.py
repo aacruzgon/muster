@@ -25,6 +25,7 @@ import json
 import os
 import random
 import secrets
+import socket
 import subprocess
 import sys
 import threading
@@ -42,6 +43,27 @@ DEPLOYMENT_PORT = 7070
 # ---- HTTP -------------------------------------------------------------------------------
 
 
+class OneWriteConnection(http.client.HTTPConnection):
+    """A connection that sends a request's head and its body in one write, with
+    `TCP_NODELAY` set, as the CLI's `ureq` sets it. `http.client` sets `TCP_NODELAY` itself
+    (3.9 and later, at least), but writes the head and the body separately, so a write's
+    body went in a second segment, and `musterd`'s `latency_us`, which starts once the
+    head is in, timed that segment's arrival too."""
+
+    def connect(self):
+        super().connect()
+        self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+
+    def _send_output(self, message_body=None, encode_chunked=False):
+        if isinstance(message_body, (bytes, bytearray)) and not encode_chunked:
+            self._buffer.extend((b"", b""))
+            head = b"\r\n".join(self._buffer)
+            del self._buffer[:]
+            self.send(head + bytes(message_body))
+            return
+        super()._send_output(message_body, encode_chunked)
+
+
 class Api:
     """`musterd`'s `/v1` API, as the CLI calls it: the machine token, the agent header, a
     quoted idempotency key on every write, and a new connection per request unless `keep`."""
@@ -57,7 +79,7 @@ class Api:
     def _connection(self):
         if self.keep and self.conn is not None:
             return self.conn
-        c = http.client.HTTPConnection(self.host, self.port, timeout=self.timeout)
+        c = OneWriteConnection(self.host, self.port, timeout=self.timeout)
         if self.keep:
             self.conn = c
         return c
