@@ -13,16 +13,18 @@
 # jobs without a cache action. CARGO_INCREMENTAL=0 rebuilds a changed crate whole instead of keeping
 # incremental-compilation state, which would grow the kept target directories on every job.
 #
-# The three runners share one 20 GiB memory cap (ci-muster.slice, setup-runner.sh), inside the
+# The three runners share one 32 GiB memory cap (ci-muster.slice, setup-runner.sh), inside the
 # host's CI budget that every project's runners share (ci.slice, HOST-CI-BUDGET.md). By
 # default each job runs one rustc or linker per thread, 16 at once, and every test binary of a
 # crate that depends on SurrealDB links it, at about 0.7 GB per linker. On 2026-11-24 three
 # `check` jobs at once filled the cap, then 16 GiB, and the kernel evicted the linkers' input
 # files from the page cache as fast as they read them. The links stalled for hours and kept the
-# whole disk busy re-reading them. CARGO_BUILD_JOBS=4 keeps the two `check` jobs at 8 compiles
-# and links between them (it doesn't limit how many tests or doctests run at once), and
-# line-tables-only debug info shrinks the objects and the linkers' memory, while test backtraces
-# still show file and line.
+# whole disk busy re-reading them. CARGO_BUILD_JOBS=8 gives each of the two `check` jobs half of
+# the PC's 16 threads, 16 compiles and links between them (it doesn't limit how many tests or
+# doctests run at once). It was 4 while the slice was 20 GiB and other projects' CI was busy;
+# raised on 2026-12-08, with the slice at 32 GiB and each runner at 14 GiB, once that CI had
+# finished (HOST-CI-BUDGET.md, "Muster's numbers"). line-tables-only debug info shrinks the
+# objects and the linkers' memory, while test backtraces still show file and line.
 #
 # Pull request runs share a group per pull request, and a new push cancels the old run. Pushes
 # to main and manual runs are grouped by commit, so a merge that lands while main's CI is still
@@ -46,7 +48,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
-  CARGO_BUILD_JOBS: "4"
+  CARGO_BUILD_JOBS: "8"
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 jobs:
