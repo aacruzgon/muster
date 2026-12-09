@@ -604,8 +604,23 @@ check_sandbox_blocked "$gateway" 80
 check_sandbox_blocked "$HOST_TAILNET_IP" 443
 check_sandbox_blocked "$HOST_TAILNET_IP" 7070  # musterd
 
-in_sandbox getent hosts github.com >/dev/null || die "a job cannot resolve github.com"
-in_sandbox curl -fsS -o /dev/null --max-time 15 https://github.com/ \
+# The PC's network link drops now and then, and shortly after a drop
+# systemd-resolved has no DNS server for a few seconds and a lookup fails at
+# once (README.md, "DNS"), so both checks retry for about 30 seconds, as CI's
+# downloads do. A lookup that still fails logs resolved's own error.
+resolves=""
+for delay in 1 2 4 8 16 0; do
+  if in_sandbox getent hosts github.com >/dev/null; then resolves=1; break; fi
+  (( delay > 0 )) || break
+  echo "a job cannot resolve github.com; trying again in ${delay}s"
+  sleep "$delay"
+done
+if [[ -z "$resolves" ]]; then
+  in_sandbox varlinkctl call /run/systemd/resolve/io.systemd.Resolve \
+    io.systemd.Resolve.ResolveHostname '{"name":"github.com"}' >/dev/null || true
+  die "a job cannot resolve github.com (resolved's answer in $SANDBOX_LOG)"
+fi
+in_sandbox curl -fsS -o /dev/null --max-time 15 --retry 5 --retry-all-errors https://github.com/ \
   || die "a job cannot fetch https://github.com/"
 echo "allowed in a job: DNS and https://github.com/"
 
