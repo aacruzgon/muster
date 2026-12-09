@@ -30,7 +30,7 @@ mod runtime;
 
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::collections::BTreeSet;
-use std::sync::{Arc, Barrier};
+use std::sync::{Arc, Barrier, Condvar, Mutex, mpsc};
 use std::time::Duration;
 
 use jiff::{SignedDuration, Timestamp};
@@ -394,62 +394,92 @@ async fn defer_until(store: &SurrealStore, id: &TaskId, until: Timestamp) {
 // Pausing a write inside its transaction
 // ---------------------------------------------------------------------------------------------
 
-/// Pauses the first call of the `respond` it is given to: that call meets the test at
-/// [`Pause::reached`], then waits for [`Pause::release`]. Later calls, the write's retries,
-/// pass straight through. [`Pause::calls`] counts every call.
-#[derive(Clone)]
-struct Pause {
-    barrier: Arc<Barrier>,
-    fired: Arc<AtomicBool>,
-    calls: Arc<AtomicU32>,
+/// Holds the first call of a write's `respond` until the test releases it.
+/// Dropping the test's handle also releases the write, including on panic.
+struct Pause(Arc<PausedWrite>);
+
+#[derive(Default)]
+struct PausedWrite {
+    reached: tokio::sync::Notify,
+    released: Mutex<bool>,
+    release: Condvar,
+    calls: AtomicU32,
 }
 
 impl Pause {
     fn new() -> Self {
-        Self {
-            barrier: Arc::new(Barrier::new(2)),
-            fired: Arc::new(AtomicBool::new(false)),
-            calls: Arc::new(AtomicU32::new(0)),
-        }
+        Self(Arc::new(PausedWrite::default()))
     }
 
-    /// Called from `respond`, inside the write's transaction.
-    fn hold(&self) {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        if !self.fired.swap(true, Ordering::SeqCst) {
-            tokio::task::block_in_place(|| {
-                self.barrier.wait();
-                self.barrier.wait();
-            });
-        }
-    }
-
-    async fn meet(&self) {
-        let barrier = Arc::clone(&self.barrier);
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            tokio::task::spawn_blocking(move || {
-                barrier.wait();
-            }),
-        )
-        .await
-        .expect("the paused write reached its respond")
-        .unwrap();
+    fn writer(&self) -> Arc<PausedWrite> {
+        Arc::clone(&self.0)
     }
 
     /// Waits until the paused write has read, decided and written, and holds its transaction.
     async fn reached(&self) {
-        self.meet().await;
+        tokio::time::timeout(Duration::from_secs(5), self.0.reached.notified())
+            .await
+            .expect("the paused write reached its respond");
     }
 
     /// Lets the paused write go on to its commit.
-    async fn release(&self) {
-        self.meet().await;
+    fn release(&self) {
+        *self.0.released.lock().unwrap() = true;
+        self.0.release.notify_one();
     }
 
     fn calls(&self) -> u32 {
-        self.calls.load(Ordering::SeqCst)
+        self.0.calls.load(Ordering::SeqCst)
     }
+}
+
+impl Drop for Pause {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+impl PausedWrite {
+    /// Called from `respond`, inside the write's transaction. Retries pass straight through.
+    fn hold(&self) {
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            tokio::task::block_in_place(|| {
+                self.reached.notify_one();
+                let _released = self
+                    .release
+                    .wait_while(self.released.lock().unwrap(), |released| !*released)
+                    .unwrap();
+            });
+        }
+    }
+}
+
+#[test]
+fn a_failed_assertion_while_a_write_is_paused_shuts_down_the_runtime() {
+    let (done, finished) = mpsc::channel();
+    let test = std::thread::spawn(move || {
+        let result = std::panic::catch_unwind(|| {
+            run(|| async {
+                let pause = Pause::new();
+                let writer = pause.writer();
+                let _writing = tokio::spawn(async move { writer.hold() });
+                pause.reached().await;
+                assert_eq!(pause.calls(), 0, "assertion while the write is paused");
+            });
+        });
+        done.send(result).unwrap();
+    });
+    let panic = finished
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the runtime shut down after the assertion")
+        .expect_err("the test failed while paused");
+    assert!(
+        panic
+            .downcast_ref::<String>()
+            .unwrap()
+            .contains("assertion while the write is paused")
+    );
+    test.join().unwrap();
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -890,7 +920,7 @@ fn a_claim_of_the_next_ready_task_moves_on_past_one_lost_to_a_race() {
 
         // A's claim of the next ready task picks `top`, writes, and holds its transaction.
         let pause = Pause::new();
-        let p = pause.clone();
+        let p = pause.writer();
         let s = store.clone();
         let a = tokio::spawn(async move {
             let respond = move |g: &ClaimGranted| {
@@ -904,7 +934,7 @@ fn a_claim_of_the_next_ready_task_moves_on_past_one_lost_to_a_race() {
         // B takes `top` by id and commits first.
         let b = claim(&store, B, t0(), &top, 60).await;
         assert_eq!(b.task, top);
-        pause.release().await;
+        pause.release();
         let a = fresh(a.await.unwrap().unwrap());
         // A's commit conflicted, and its retry moved on to the next ready task.
         assert_eq!(pause.calls(), 2, "the paused claim ran again");
@@ -1448,7 +1478,7 @@ fn a_release_races_a_renewal_and_either_order_ends_released() {
             let now = t0() + secs(2);
 
             let pause = Pause::new();
-            let p = pause.clone();
+            let p = pause.writer();
             let (s, token, task) = (store.clone(), a.token.clone(), id.clone());
             if renewal_first {
                 // The release has read and written, and waits; the renewal revives and
@@ -1465,7 +1495,7 @@ fn a_release_races_a_renewal_and_either_order_ends_released() {
                 pause.reached().await;
                 let r = renew(&store, A, now, &id, &a.token, 60).await.unwrap();
                 assert_eq!(r.mode, RenewMode::Revived);
-                pause.release().await;
+                pause.release();
                 let _ = fresh(releasing.await.unwrap().unwrap());
                 let history = events(&server, &id).await;
                 let verbs: Vec<&str> = history
@@ -1491,7 +1521,7 @@ fn a_release_races_a_renewal_and_either_order_ends_released() {
                 let _ = release(&store, "mac:alancruz-ad", now, &id, &a.token)
                     .await
                     .unwrap();
-                pause.release().await;
+                pause.release();
                 let e = renewing.await.unwrap().unwrap_err();
                 assert_eq!(lost(&e), LeaseLost::Released);
                 let history = events(&server, &id).await;
@@ -1533,7 +1563,7 @@ fn a_holder_repeats_its_claim_while_another_agent_is_refused() {
         // B has read the expired lease and written a takeover, and waits; A's repeat commits
         // first; B's commit conflicts, and its retry finds A's live lease.
         let pause = Pause::new();
-        let p = pause.clone();
+        let p = pause.writer();
         let (s, task) = (store.clone(), id.clone());
         let b = tokio::spawn(async move {
             let respond = move |g: &ClaimGranted| {
@@ -1544,7 +1574,7 @@ fn a_holder_repeats_its_claim_while_another_agent_is_refused() {
         });
         pause.reached().await;
         let again = claim(&store, A, now, &id, 60).await;
-        pause.release().await;
+        pause.release();
         let e = b.await.unwrap().unwrap_err();
         assert_eq!(
             pause.calls(),
@@ -1659,7 +1689,7 @@ fn a_claim_never_commits_after_a_link_that_made_its_task_unready() {
         let a = create(&store, "a").await;
         let b = create(&store, "b").await;
         let pause = Pause::new();
-        let p = pause.clone();
+        let p = pause.writer();
         let (s, task) = (store.clone(), b.clone());
         let claiming = tokio::spawn(async move {
             let respond = move |g: &ClaimGranted| {
@@ -1670,7 +1700,7 @@ fn a_claim_never_commits_after_a_link_that_made_its_task_unready() {
         });
         pause.reached().await;
         link(&store, LinkKind::Blocks, &a, &b).await;
-        pause.release().await;
+        pause.release();
         let e = claiming.await.unwrap().unwrap_err();
         assert_eq!(
             pause.calls(),
@@ -1690,7 +1720,7 @@ fn a_claim_never_commits_after_a_link_that_made_its_task_unready() {
         let c = create(&store, "c").await;
         let d = create(&store, "d").await;
         let pause = Pause::new();
-        let p = pause.clone();
+        let p = pause.writer();
         let (s, edge) = (
             store.clone(),
             Link::new(LinkKind::Blocks, c.clone(), d.clone()).unwrap(),
@@ -1704,7 +1734,7 @@ fn a_claim_never_commits_after_a_link_that_made_its_task_unready() {
         });
         pause.reached().await;
         let g = claim(&store, A, t0(), &d, 60).await;
-        pause.release().await;
+        pause.release();
         let _ = fresh(linking.await.unwrap().unwrap());
         assert_eq!(
             pause.calls(),
@@ -1756,7 +1786,7 @@ fn a_claim_never_commits_after_a_reopen_that_made_its_task_unready() {
             close_wontfix(&store, &a).await;
 
             let pause = Pause::new();
-            let p = pause.clone();
+            let p = pause.writer();
             let (s, task) = (store.clone(), b.clone());
             let claiming = tokio::spawn(async move {
                 let respond = move |g: &ClaimGranted| {
@@ -1781,7 +1811,7 @@ fn a_claim_never_commits_after_a_reopen_that_made_its_task_unready() {
                 Status::Open,
                 "the reopen committed while the claim held its snapshot"
             );
-            pause.release().await;
+            pause.release();
             let result = claiming.await.unwrap();
             let status = store.task(&b).await.unwrap().status();
             if bump {
@@ -1820,7 +1850,7 @@ fn a_claim_conflicts_with_a_block_of_its_parent() {
         link(&store, LinkKind::Blocks, &a, &b).await;
         close_wontfix(&store, &a).await;
         let pause = Pause::new();
-        let p = pause.clone();
+        let p = pause.writer();
         let (s, task) = (store.clone(), b.clone());
         let claiming = tokio::spawn(async move {
             let respond = move |g: &ClaimGranted| {
@@ -1833,7 +1863,7 @@ fn a_claim_conflicts_with_a_block_of_its_parent() {
         // The block of the parent bumps each child. A parent's block doesn't change its
         // child's readiness, so the claim's retry claims.
         block_as_orchestrator(&store, t0(), &parent, Credential::NoToken).await;
-        pause.release().await;
+        pause.release();
         let g = fresh(claiming.await.unwrap().unwrap());
         assert_eq!(
             pause.calls(),
@@ -2140,7 +2170,7 @@ fn a_renewal_racing_the_reaper_revives_what_the_reaper_ended() {
         let a = claim(&store, A, t0(), &id, 1).await;
         let now = t0() + secs(2);
         let pause = Pause::new();
-        let p = pause.clone();
+        let p = pause.writer();
         let (s, task, token) = (store.clone(), id.clone(), a.token.clone());
         let renewing = tokio::spawn(async move {
             let respond = move |r: &muster_store::Renewed| {
@@ -2157,7 +2187,7 @@ fn a_renewal_racing_the_reaper_revives_what_the_reaper_ended() {
             1,
             "the reaper ended the claim the renewal had read"
         );
-        pause.release().await;
+        pause.release();
         let r = fresh(renewing.await.unwrap().unwrap());
         assert_eq!(
             pause.calls(),
