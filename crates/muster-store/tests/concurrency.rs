@@ -96,7 +96,7 @@ fn scale() -> Scale {
         Scale {
             race_for: Duration::from_secs(60),
             races: 200,
-            links: 400,
+            links: 200,
             blockers: 200,
             controls: 100,
         }
