@@ -327,6 +327,37 @@ async fn query_parameters_are_checked_and_unknown_ones_refused() {
 }
 
 #[tokio::test]
+async fn undeclared_query_parameters_are_refused_before_a_write() {
+    let app = App::new();
+    app.project().await;
+    app.get("/tasks?project=uwb").await.expect(StatusCode::OK);
+
+    let body = json!({"project": "uwb", "title": "Work"});
+    let key = app.fresh_key();
+    let agent = "mac:rejected-query";
+    let refused = app
+        .send(
+            Req::write(Method::Post, "/tasks?pr%6Fject=uwb", &body)
+                .key(&key)
+                .agent(agent),
+        )
+        .await;
+    assert_eq!(bad(&refused), "unknown query parameter project");
+    assert!(app.store.agent(&agent.parse().unwrap()).is_some());
+    assert_eq!(app.store.request_count(), 1, "only the project was written");
+    app.send(
+        Req::write(Method::Post, "/tasks", &body)
+            .key(&key)
+            .agent(agent),
+    )
+    .await
+    .expect(StatusCode::CREATED);
+
+    let refused = app.get("/projects?bogus=1").await;
+    assert_eq!(bad(&refused), "unknown query parameter bogus");
+}
+
+#[tokio::test]
 async fn a_write_that_takes_no_body_refuses_one_with_fields() {
     // `unblock`, `unlink` and `unsubscribe` have no body in `OPERATIONS`: a field sent to one
     // is a mistake, such as a `force` the caller thinks counts, and is refused, not ignored.

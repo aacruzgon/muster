@@ -50,6 +50,8 @@ mod projects;
 mod support;
 mod tasks;
 
+pub(super) use support::validate_query;
+
 #[cfg(test)]
 mod tests;
 

@@ -55,7 +55,7 @@ const METHOD_KEYS: [&str; 9] = [
 ///
 /// Each entry is `(operationId, current_http_status, roadmap_note)`.
 const UNIMPLEMENTED_SUCCESS: [(&str, u16, &str); 6] = [
-    ("doctor", 404, "unrouted in musterd::doctor (roadmap O2)"),
+    ("doctor", 404, "placeholder in musterd::doctor (roadmap O2)"),
     ("exportTasks", 503, "stub in routes/later.rs (roadmap B1)"),
     (
         "graphTask",
@@ -71,7 +71,7 @@ const UNIMPLEMENTED_SUCCESS: [(&str, u16, &str); 6] = [
     (
         "streamEvents",
         404,
-        "unrouted in musterd::stream (roadmap R4)",
+        "placeholder in musterd::stream (roadmap R4)",
     ),
 ];
 
@@ -98,6 +98,19 @@ struct SpecOperation {
     path: String,
     /// JSON Pointer into `openapi.yaml`, e.g. `/paths/~1v1~1tasks/post`.
     pointer: String,
+}
+
+impl SpecOperation {
+    fn request(&self) -> Req {
+        let path = self
+            .path
+            .replace("{id}", "uwb-1")
+            .replace("{kind}", "blocks")
+            .replace("{to}", "uwb-2")
+            .replace("{key}", "uwb")
+            .replace("{address}", "mac%3Aw1");
+        Req::new(Method::from_bytes(self.method.as_bytes()).unwrap(), path)
+    }
 }
 
 /// The parsed `openapi.yaml` document and its compiled JSON Schema 2020-12 validators.
@@ -2636,28 +2649,37 @@ async fn every_spec_operation_requires_bearer_auth() {
             op_node.get("security").is_none(),
             "{op_id}: operation must not override global machineToken security"
         );
-        let method = Method::from_bytes(op.method.as_bytes()).unwrap();
-        let concrete_path = op
-            .path
-            .replace("{id}", "uwb-1")
-            .replace("{kind}", "blocks")
-            .replace("{to}", "uwb-2")
-            .replace("{key}", "uwb")
-            .replace("{address}", "mac%3Aw1");
         srv.check(
             op_id,
-            Req::new(method.clone(), &concrete_path).no_token(),
+            op.request().no_token(),
             StatusCode::UNAUTHORIZED,
             None,
         )
         .await;
         srv.check(
             op_id,
-            Req::new(method, &concrete_path).token("invalid-machine-token"),
+            op.request().token("invalid-machine-token"),
             StatusCode::UNAUTHORIZED,
             None,
         )
         .await;
+    }
+}
+
+#[tokio::test]
+async fn every_spec_operation_refuses_undeclared_query_parameters() {
+    let srv = LiveServer::start().await;
+    for (op_id, op) in &CONTRACT.operations {
+        let mut req = op.request();
+        req.uri.push_str("?undeclared=1");
+        let reply = srv
+            .check(op_id, req, StatusCode::UNPROCESSABLE_ENTITY, None)
+            .await;
+        assert_eq!(
+            reply.json()["detail"],
+            "unknown query parameter undeclared",
+            "{op_id}"
+        );
     }
 }
 

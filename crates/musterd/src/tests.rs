@@ -446,6 +446,22 @@ async fn healthz_is_open_to_an_allowed_peer_without_a_token() {
 }
 
 #[tokio::test]
+async fn health_checks_refuse_query_parameters() {
+    let h = harness(StatusIs::Down);
+    for path in ["/healthz?bogus=1", "/readyz?bogus=1"] {
+        let response = h
+            .app
+            .clone()
+            .oneshot(request(MAC, path, &[]))
+            .await
+            .unwrap();
+        let (status, _, problem) = problem_of(response).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{path}");
+        assert_eq!(problem.detail(), "unknown query parameter bogus", "{path}");
+    }
+}
+
+#[tokio::test]
 async fn readyz_is_200_when_the_database_answers_and_says_what_it_read() {
     let h = harness(StatusIs::Ready(7));
     assert_eq!(h.state.vitals().schema_version(), None);
