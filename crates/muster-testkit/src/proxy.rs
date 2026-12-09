@@ -23,6 +23,8 @@
 //!   bytes reach the server and nothing after them does; the client is closed at once, so a
 //!   write that was sent in full gets no answer, and a write cut short is never whole.
 //! - [`FaultProxy::disarm`]: an armed cut, of either kind, that hasn't fired never will.
+//! - [`FaultProxy::start_gated`]: stops a matching request before its last bytes go through,
+//!   until the test releases it. A cut on the same chunk takes priority.
 //!
 //! An armed cut fires once, on one connection. A cut decides before it forwards: the
 //! connection is marked cut before the last bytes of a [`FaultProxy::cut_next_after`] reach the
@@ -52,7 +54,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{sleep, timeout};
 
@@ -165,6 +167,43 @@ struct Shared {
     bytes_from_server: AtomicU64,
     cuts: AtomicU64,
     lost: Mutex<Vec<Vec<u8>>>,
+    gate: Option<Arc<RequestGate>>,
+}
+
+/// Holds matching requests before forwarding their last bytes. Each matching chunk consumes
+/// one permit. Use separate connections to hold several requests independently.
+#[derive(Debug)]
+pub struct RequestGate {
+    target: Target,
+    permits: Semaphore,
+    arrived: AtomicU64,
+    forwarded: AtomicU64,
+}
+
+impl RequestGate {
+    /// Allows this many held chunks through.
+    pub fn release(&self, count: usize) {
+        self.permits.add_permits(count);
+    }
+
+    /// Matching chunks received from clients, including chunks still held.
+    pub fn arrived(&self) -> u64 {
+        self.arrived.load(Ordering::SeqCst)
+    }
+
+    /// Matching chunks written in full to the upstream socket.
+    pub fn forwarded(&self) -> u64 {
+        self.forwarded.load(Ordering::SeqCst)
+    }
+
+    async fn wait(&self) {
+        self.arrived.fetch_add(1, Ordering::SeqCst);
+        self.permits
+            .acquire()
+            .await
+            .expect("gate never closes")
+            .forget();
+    }
 }
 
 impl Shared {
@@ -194,6 +233,29 @@ impl FaultProxy {
     ///
     /// When the port can't be bound.
     pub async fn start(upstream: SocketAddr) -> io::Result<Self> {
+        Self::bind(upstream, None).await
+    }
+
+    /// Starts a proxy that holds chunks matching `request` until the test releases them.
+    ///
+    /// # Errors
+    ///
+    /// When the port can't be bound.
+    pub async fn start_gated(
+        upstream: SocketAddr,
+        request: Request,
+    ) -> io::Result<(Self, Arc<RequestGate>)> {
+        let gate = Arc::new(RequestGate {
+            target: request.0,
+            permits: Semaphore::new(0),
+            arrived: AtomicU64::new(0),
+            forwarded: AtomicU64::new(0),
+        });
+        let proxy = Self::bind(upstream, Some(Arc::clone(&gate))).await?;
+        Ok((proxy, gate))
+    }
+
+    async fn bind(upstream: SocketAddr, gate: Option<Arc<RequestGate>>) -> io::Result<Self> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let addr = listener.local_addr()?;
         let (control, _) = watch::channel(Control {
@@ -210,6 +272,7 @@ impl FaultProxy {
             bytes_from_server: AtomicU64::new(0),
             cuts: AtomicU64::new(0),
             lost: Mutex::new(Vec::new()),
+            gate,
         });
         let accept = tokio::spawn(accept_loop(listener, Arc::clone(&shared)));
         Ok(Self {
@@ -438,6 +501,8 @@ struct Plan {
     forward: usize,
     /// Whether the connection is cut after forwarding them.
     cut: bool,
+    /// Whether this chunk completes a request the gate holds.
+    held: bool,
 }
 
 /// What the client's direction of one connection knows: the byte cut it claimed, the frames
@@ -471,12 +536,15 @@ impl Upstream {
         arming: &mut Arming,
         awaited: &Mutex<Option<Awaited>>,
         chunk: &[u8],
+        gate: Option<&RequestGate>,
     ) -> Plan {
         let frames = self.frames.feed(chunk);
         let seen = self.window.len();
         self.window.extend_from_slice(chunk);
         let window = std::mem::take(&mut self.window);
-        let plan = self.decide(arming, awaited, chunk.len(), &frames, &window, seen);
+        let mut plan = self.decide(arming, awaited, chunk.len(), &frames, &window, seen);
+        plan.held = !plan.cut
+            && gate.is_some_and(|gate| self.find(&gate.target, &frames, &window, seen).is_some());
         self.window = window;
         let drop = self.window.len().saturating_sub(WINDOW);
         self.window.drain(..drop);
@@ -496,6 +564,7 @@ impl Upstream {
         let all = Plan {
             forward: len,
             cut: false,
+            held: false,
         };
         if self
             .victim
@@ -528,6 +597,7 @@ impl Upstream {
                     return Plan {
                         forward: found.through.min(len),
                         cut: true,
+                        held: false,
                     };
                 }
             };
@@ -543,6 +613,7 @@ impl Upstream {
                 Plan {
                     forward,
                     cut: *left == 0,
+                    held: false,
                 }
             }
         }
@@ -621,7 +692,13 @@ async fn pump_up(
             }
         };
         count(&shared.bytes_from_client, len);
-        let plan = upstream.plan(&mut shared.arming(), awaited, &buffer[..len]);
+        let plan = upstream.plan(
+            &mut shared.arming(),
+            awaited,
+            &buffer[..len],
+            shared.gate.as_deref(),
+        );
+        let gate = shared.gate.as_deref().filter(|_| plan.held);
         if plan.cut {
             // Marked cut before the last bytes go, so the server's quick answer to them is
             // never forwarded; they are sent whatever the cut says.
@@ -634,16 +711,30 @@ async fn pump_up(
         let sent = tokio::select! {
             biased;
             () = cut_signalled(&mut cut) => break,
-            sent = async {
-                forwarding_delay(&mut control).await;
-                to.write_all(&buffer[..plan.forward]).await
-            } => sent,
+            sent = forward_up(&mut to, &mut control, gate, &buffer[..plan.forward]) => sent,
         };
         if sent.is_err() {
             return;
         }
     }
     close_cut(from, to, Side::ClientToServer, shared).await;
+}
+
+async fn forward_up(
+    to: &mut OwnedWriteHalf,
+    control: &mut watch::Receiver<Control>,
+    gate: Option<&RequestGate>,
+    bytes: &[u8],
+) -> io::Result<()> {
+    if let Some(gate) = gate {
+        gate.wait().await;
+    }
+    forwarding_delay(control).await;
+    to.write_all(bytes).await?;
+    if let Some(gate) = gate {
+        gate.forwarded.fetch_add(1, Ordering::SeqCst);
+    }
+    Ok(())
 }
 
 /// What to do with the server's bytes, read so far and not yet forwarded.
@@ -782,11 +873,15 @@ mod tests {
     }
 
     fn plan(arming: &mut Arming, up: &mut Upstream, chunk: &[u8]) -> Plan {
-        up.plan(arming, &Mutex::new(None), chunk)
+        up.plan(arming, &Mutex::new(None), chunk, None)
     }
 
     const fn forward(n: usize, cut: bool) -> Plan {
-        Plan { forward: n, cut }
+        Plan {
+            forward: n,
+            cut,
+            held: false,
+        }
     }
 
     #[test]
@@ -852,12 +947,12 @@ mod tests {
         let awaited = Mutex::new(None);
         let first = b"GET / HTTP/1.1\r\n\r\nPOS";
         assert_eq!(
-            up.plan(&mut a, &awaited, first),
+            up.plan(&mut a, &awaited, first, None),
             forward(first.len(), false)
         );
         assert_eq!(*awaited.lock().unwrap(), None);
         assert_eq!(
-            up.plan(&mut a, &awaited, b"T /v1/x HTTP/1.1"),
+            up.plan(&mut a, &awaited, b"T /v1/x HTTP/1.1", None),
             forward(16, false)
         );
         assert_eq!(
@@ -875,10 +970,10 @@ mod tests {
         let mut a = Arming::default();
         let mut up = Upstream::new();
         let awaited = Mutex::new(None);
-        up.plan(&mut a, &awaited, b"POST /v1");
+        up.plan(&mut a, &awaited, b"POST /v1", None);
         let Request(target) = Request::containing("POST /v1");
         a = armed(Cut::Answer(target));
-        up.plan(&mut a, &awaited, b" more");
+        up.plan(&mut a, &awaited, b" more", None);
         assert_eq!(*awaited.lock().unwrap(), None);
         assert!(a.armed.is_some());
     }
