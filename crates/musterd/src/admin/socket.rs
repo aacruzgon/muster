@@ -10,8 +10,10 @@
 //! request that server doesn't know.
 //!
 //! **"Running" means the socket accepts a connection** ([`probe`]), answered or not, so a
-//! server that hangs still counts: `migrate` and `expire-all --direct` refuse. A socket file
-//! that nothing listens on, left by a server that was killed, doesn't.
+//! server that hangs still counts: `migrate` and `expire-all --direct` refuse. So does a
+//! connection reset by a listener closing mid-connect, or refused for a full accept queue
+//! on Linux. A socket file that nothing listens on, left by a server that was killed,
+//! doesn't.
 
 use std::convert::Infallible;
 use std::fs::{self, DirBuilder, Permissions};
@@ -184,7 +186,8 @@ impl SocketError {
 /// Whether something listens on a socket.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Probe {
-    /// A connection was accepted.
+    /// A connection was accepted, or failed in a way that shows a listener was there
+    /// ([`listener_was_there`]).
     Answers,
     /// There is no socket, or nothing listens on it.
     Silent,
@@ -208,7 +211,9 @@ fn nothing_listens(error: &io::Error) -> bool {
 ///   a hung server that stopped accepting).
 ///
 /// Neither happens when nothing listens (`NotFound`/`ConnectionRefused`), on a non-socket
-/// (caught before connecting), or on a permission failure (`PermissionDenied`).
+/// (caught before connecting), or on a permission failure (`PermissionDenied`). macOS
+/// refuses a connect to a full accept queue with `ECONNREFUSED`, so there a hung server
+/// whose queue has filled reads as [`Probe::Silent`].
 fn listener_was_there(error: &io::Error) -> bool {
     matches!(
         error.kind(),
@@ -321,6 +326,7 @@ async fn claim(path: &Path) -> Result<(UnixListener, SocketFile), SocketError> {
     match fs::symlink_metadata(path) {
         Ok(found) if found.file_type().is_socket() => match fs::remove_file(path) {
             Ok(()) => {}
+            // A stopping server's `SocketFile` removed it since the metadata was read.
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(setup(error)),
         },
