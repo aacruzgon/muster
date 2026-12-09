@@ -91,6 +91,8 @@ muster run --next --project uwb --agent build-2 --block-on 3 -- ./do-the-work.sh
 
 Administration runs on the PC as `musterd admin`, since `musterd` already links the store. Commands marked "socket" talk to the running `musterd` over `$XDG_RUNTIME_DIR/musterd/admin.sock`; the others connect to SurrealDB directly.
 
+The socket is mode `0600` in a directory mode `0700`. Set `XDG_RUNTIME_DIR` to the same absolute path for the server and commands that use or probe its socket (`migrate`, `expire-all` and `token rotate`). On the Mac, launchd sets no such variable: O1's plist must set it explicitly ([Operations](operations.md#configuration)).
+
 | Command | Does | Connects |
 | --- | --- | --- |
 | `musterd admin migrate` | Takes an export, then applies the missing schema migrations in order, with `musterd` stopped: it refuses (exit 1, "stop `musterd` first") while `musterd`'s admin socket answers ([Operations](operations.md#install-and-update)) | direct, as `muster_admin` |
@@ -99,6 +101,27 @@ Administration runs on the PC as `musterd admin`, since `musterd` already links 
 | `musterd admin restore-test FILE --manifest M` | Starts a throwaway in-memory SurrealDB, imports a plaintext export into it with the `surreal import` CLI as its root, and runs `verify`; an import that exits non-zero fails the test ([Backup](backup-and-recovery.md#how-an-export-is-made)) | a throwaway `surreal start memory` |
 | `musterd admin define-users` | Defines the namespace and the `STRICT` database if they don't exist, then the `musterd`, `muster_admin` and `muster_backup` users from their password files, each with `DURATION FOR TOKEN 1h, FOR SESSION NONE` written out ([Security](security.md#surrealdb-credentials)): at setup and after every restore | direct, as root |
 | `musterd admin token rotate MACHINE` | Issues a new machine token and writes its hash to `~/.local/state/musterd/machine-tokens.toml` (the unit's state directory; `~/.config/muster` is read-only to `musterd`); the old one stops working at once | socket |
+
+At setup and after every restore, run `sudo musterd --config /home/acruzgon/.config/muster/musterd.toml admin define-users`. It needs sudo to read root's mode `0600` `/etc/muster/root.pass`. The explicit config path keeps sudo's root home from selecting `/root/.config/muster/musterd.toml`, and locates the three database users' password files beside the intended config. `define-users` defines the database user named `musterd`; keep `database_user = "musterd"` when using it.
+
+`define-users` and `verify` sign in through SurrealDB's loopback HTTP `/signin` and send queries to `/sql` directly from `musterd`, outside `muster-store`'s WebSocket path. `restore-test` uses these same HTTP endpoints on its throwaway server after the CLI import.
+
+The manifest for `verify` and `restore-test` is a JSON object, for example `{"schema_version": 1, "tasks": 42, "events": 120}`. These three keys are required; counts are non-negative integers, and other keys are ignored. Checks belong to the binary's schema version. An older manifest is **not verified**: both commands print "not verified: skipped older schema …; this binary checks schema …" and return exit 7 before contacting SurrealDB or starting a throwaway server. A drill treats that outcome as a skip, not a failure or a passed verification. A newer manifest is refused with exit 1. The weekly Mac drill belongs to B2; these commands provide its skip outcome.
+
+Before writing a pre-migration export, `migrate` keeps only the newest two existing regular `pre-migrate-*.surql` files in `~/.local/share/muster/exports/`, ordered by their UTC timestamp names. After the new export there are three. It leaves all other names, partial exports, directories and symlinks alone. These exports are plaintext, mode `0600`, in a directory created mode `0700`; a pruning failure is reported and stops the migration before any new export or schema change. Unlike hourly backups, these exports are not encrypted ([Backup](backup-and-recovery.md#pre-migration-exports)).
+
+While `musterd` runs, let `token rotate` own the machine-token hash file: it writes from the in-memory hashes, so a rotation overwrites manual edits made since startup. The machine name `musterd` is reserved for server-generated events: rotation, the client config and the token-file parser refuse it. A reserved name makes the entire token file invalid and prevents startup, as other invalid token-file entries do.
+
+Admin commands print text; `token rotate` prints only the new token on stdout. Their exit codes use the CLI's meanings below, with these details:
+
+| Exit | Admin outcome |
+| --- | --- |
+| 0 | Command completed; verification passed if requested |
+| 1 | Bad input or refusal, including a newer-schema manifest, a live or indeterminate socket for a command that requires `musterd` stopped, or a failed prune, export, migration or import |
+| 5 | Busy, including a clock behind the change feed; writes are refused until it catches up |
+| 6 | `musterd` or SurrealDB unreachable, or SurrealDB sign-in refused |
+| 7 | Older-schema manifest: skipped, not verified; the binary has no checks for that schema |
+| 9 | Verification found invalid data, a reply couldn't be read, an internal error or an output failure |
 
 Builds and deploys run from the Mac with `cargo xtask deploy` ([Operations](operations.md#install-and-update)).
 
