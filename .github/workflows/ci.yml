@@ -31,6 +31,10 @@
 # finished (HOST-CI-BUDGET.md, "Muster's numbers"). line-tables-only debug info shrinks the
 # objects and the linkers' memory, while test backtraces still show file and line.
 #
+# Every download retries (curl --retry 5 --retry-all-errors: after 1, 2, 4, 8 and 16 seconds).
+# The PC's network link drops for a few seconds now and then, and while it is down the PC has no
+# DNS server, so a name lookup fails at once rather than wait (deploy/ci-runner/README.md, "DNS").
+#
 # Pull request runs share a group per pull request, and a new push cancels the old run. Pushes
 # to main and manual runs are grouped by commit, so a merge that lands while main's CI is still
 # running doesn't cancel the run for the merge before it. Nothing here runs on a schedule: the
@@ -86,7 +90,7 @@ jobs:
           dir="$RUNNER_TEMP/surrealdb"
           rm -rf "$dir"
           mkdir -p "$dir"
-          curl -fsSL -o "$dir/surreal.tgz" \
+          curl -fsSL --retry 5 --retry-all-errors -o "$dir/surreal.tgz" \
             "https://github.com/surrealdb/surrealdb/releases/download/v$SURREAL_VERSION/surreal-v$SURREAL_VERSION.linux-amd64.tgz"
           echo "$SURREAL_SHA256  $dir/surreal.tgz" | sha256sum --check --strict
           tar -xzf "$dir/surreal.tgz" -C "$dir" --no-same-owner surreal
@@ -158,7 +162,7 @@ jobs:
           cache="${RUNNER_TOOL_CACHE:?}/oasdiff/$OASDIFF_VERSION"
           if ! echo "$OASDIFF_SHA256  $cache/$tarball" | sha256sum --check --status 2> /dev/null; then
             mkdir -p "$cache"
-            curl -fsSL -o "$cache/$tarball" \
+            curl -fsSL --retry 5 --retry-all-errors -o "$cache/$tarball" \
               "https://github.com/oasdiff/oasdiff/releases/download/v$OASDIFF_VERSION/$tarball"
           fi
           echo "$OASDIFF_SHA256  $cache/$tarball" | sha256sum --check --strict
@@ -229,7 +233,7 @@ jobs:
         run: |
           dir="$RUNNER_TEMP/lychee"
           mkdir -p "$dir"
-          curl -fsSL -o "$dir/lychee.tar.gz" \
+          curl -fsSL --retry 5 --retry-all-errors -o "$dir/lychee.tar.gz" \
             "https://github.com/lycheeverse/lychee/releases/download/lychee-v$LYCHEE_VERSION/lychee-x86_64-unknown-linux-gnu.tar.gz"
           echo "$LYCHEE_SHA256  $dir/lychee.tar.gz" | sha256sum --check --strict
           tar -xzf "$dir/lychee.tar.gz" -C "$dir" --strip-components=1 lychee-x86_64-unknown-linux-gnu/lychee
