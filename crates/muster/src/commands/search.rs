@@ -80,10 +80,10 @@ mod tests {
             .collect();
         assert_eq!(hits.len(), 2, "{hits:?}");
         assert_eq!(hits[0].0, "uwb-1");
-        assert!(hits[0].1.contains(&SearchField::Title));
+        assert!(hits[0].1.contains(&SearchField::Title.into()));
         assert_eq!(hits[1].0, "uwb-2");
         assert_eq!(
-            hits[1].1.iter().copied().collect::<Vec<_>>(),
+            hits[1].1.iter().cloned().collect::<Vec<_>>(),
             [SearchField::Notes]
         );
     }

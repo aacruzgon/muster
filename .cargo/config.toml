@@ -1,0 +1,4 @@
+# `cargo xtask <task>`: the workspace's build tasks (xtask/), such as
+# `cargo xtask openapi`, which writes openapi.yaml (docs/cli-and-api.md, "The HTTP API").
+[alias]
+xtask = "run --package xtask --"

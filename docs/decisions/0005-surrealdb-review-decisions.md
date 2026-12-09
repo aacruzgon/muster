@@ -1,6 +1,6 @@
 # 0005. What the SurrealDB documentation review changed
 
-- **Status:** accepted
+- **Status:** accepted; Q6's figure for N9 superseded on 2026-11-25: it is 2 GB now, and `musterd` has a `MemoryMax=` of its own ([Operations](../operations.md#services-on-the-pc))
 - **Date:** 2026-11-24
 
 ## Context

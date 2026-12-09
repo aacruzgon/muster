@@ -39,6 +39,7 @@ pub(super) fn execute(ctx: &Context, args: &NoteArgs, host: &mut Host<'_>) -> Re
 
 #[cfg(test)]
 mod tests {
+    use muster_api::Growing;
     use muster_api::{NoteView, TaskDetail};
     use muster_core::{ExitCode, NoteKind};
 
@@ -65,7 +66,7 @@ mod tests {
             .json();
         assert_eq!(
             (n.kind, n.body.as_str()),
-            (NoteKind::Question, "is this\nintended?")
+            (Growing::Known(NoteKind::Question), "is this\nintended?")
         );
         assert_eq!(n.author.to_string(), "mac:w-1");
         assert_eq!(n.task.to_string(), "uwb-1");

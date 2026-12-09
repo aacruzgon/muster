@@ -1,0 +1,344 @@
+//! The admin socket: its permissions, who it refuses and what it refuses, and how it comes
+//! and goes.
+
+use std::fs::Permissions;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::net::UnixListener as StdUnixListener;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use jiff::Timestamp;
+use muster_core::ExitCode;
+use muster_testkit::mem::{MemClock, MemStore};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::UnixStream;
+use tokio::time::timeout;
+
+use super::{Rig, mode, wait_until_it_answers};
+use crate::admin::env::Env;
+use crate::admin::error::AdminError;
+use crate::admin::socket::{self, MAX_REQUEST, Probe, Reply, Request, SocketError};
+use crate::admin::{Admin, TokenCommand, serve_socket_in};
+use crate::auth::MachineTokens;
+use crate::{AppState, ClockState};
+
+const EXPIRE: Admin = Admin::ExpireAll { direct: false };
+
+fn state(rig: &Rig) -> AppState<MemStore> {
+    let store = MemStore::new(MemClock::new(Timestamp::now()));
+    AppState::new(Arc::new(store), rig.loaded())
+}
+
+fn tokens() -> Arc<MachineTokens> {
+    Arc::new(MachineTokens::default())
+}
+
+/// A task serving the socket at the rig's path.
+fn serving(rig: &Rig) -> tokio::task::JoinHandle<Result<(), SocketError>> {
+    let (path, state) = (rig.socket(), state(rig));
+    tokio::spawn(async move { socket::serve(&path, state, tokens()).await })
+}
+
+/// Sends `bytes`, closes the sending half, and returns all that comes back.
+async fn raw(path: &Path, bytes: &[u8]) -> Vec<u8> {
+    let mut stream = UnixStream::connect(path).await.unwrap();
+    stream.write_all(bytes).await.unwrap();
+    stream.shutdown().await.ok();
+    let mut answer = Vec::new();
+    timeout(Duration::from_secs(20), stream.read_to_end(&mut answer))
+        .await
+        .unwrap()
+        .ok();
+    answer
+}
+
+#[tokio::test]
+async fn the_socket_is_mode_600_in_a_directory_of_mode_700() {
+    let rig = Rig::new("127.0.0.1:1");
+    let path = rig.socket();
+    assert_eq!(
+        path,
+        rig.dir.path().join("run/musterd/admin.sock"),
+        "{}",
+        path.display()
+    );
+    // A directory left open to others is closed.
+    let directory = path.parent().unwrap();
+    std::fs::create_dir_all(directory).unwrap();
+    std::fs::set_permissions(directory, Permissions::from_mode(0o755)).unwrap();
+    let served = rig.serve(state(&rig), tokens()).await;
+    assert_eq!(mode(&path), 0o600);
+    assert_eq!(mode(directory), 0o700);
+    assert!(std::fs::metadata(&path).unwrap().file_type().is_socket());
+    served.stop().await;
+    // A stopped server takes its socket with it.
+    assert!(!path.exists());
+}
+
+#[tokio::test]
+async fn a_socket_nothing_listens_on_is_replaced() {
+    let rig = Rig::new("127.0.0.1:1");
+    rig.stale_socket().await;
+    assert!(rig.socket().exists());
+    let _served = rig.serve(state(&rig), tokens()).await;
+    assert_eq!(mode(&rig.socket()), 0o600);
+    rig.run(EXPIRE).await.ok();
+}
+
+#[tokio::test]
+async fn a_file_that_isnt_a_socket_is_left_alone() {
+    let rig = Rig::new("127.0.0.1:1");
+    let path = rig.socket();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, "not a socket").unwrap();
+    let error = socket::serve(&path, state(&rig), tokens())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, SocketError::NotASocket(_)), "{error}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "not a socket");
+}
+
+#[tokio::test]
+async fn a_live_servers_socket_is_waited_for_and_never_taken() {
+    let rig = Rig::new("127.0.0.1:1");
+    let path = rig.socket();
+    // The first server's clock is behind its feed, so its answers can be told apart.
+    let behind = state(&rig);
+    behind.vitals().set_clock(ClockState::BehindFeed);
+    let first = rig.serve(behind, tokens()).await;
+    let second = serving(&rig);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!second.is_finished());
+    // The first still answers on its own socket.
+    let error = rig.run(EXPIRE).await.err();
+    assert!(
+        matches!(
+            error,
+            AdminError::Refused {
+                code: ExitCode::Busy,
+                ..
+            }
+        ),
+        "{error}"
+    );
+    first.stop().await;
+    // The second takes over once the first is gone.
+    wait_until_it_answers(&path).await;
+    rig.run(EXPIRE).await.ok();
+    second.abort();
+}
+
+#[tokio::test]
+async fn a_stopping_server_leaves_a_socket_that_replaced_its_own() {
+    let rig = Rig::new("127.0.0.1:1");
+    let served = rig.serve(state(&rig), tokens()).await;
+    std::fs::remove_file(rig.socket()).unwrap();
+    let _other = rig.fake_socket();
+    served.stop().await;
+    assert!(rig.socket().exists());
+    assert_eq!(socket::probe(&rig.socket()).await.unwrap(), Probe::Answers);
+}
+
+#[tokio::test]
+async fn a_request_that_isnt_one_is_refused() {
+    let rig = Rig::new("127.0.0.1:1");
+    let _served = rig.serve(state(&rig), tokens()).await;
+    let long = vec![b'a'; usize::try_from(MAX_REQUEST).unwrap() + 100];
+    for request in [
+        &b"hello\n"[..],
+        b"{\"command\":\"shutdown\"}\n",
+        b"{\"command\":\"expire_all\",\"now\":\"2030-01-01T00:00:00Z\"}\n",
+        b"{\"command\":\"rotate_token\"}\n",
+        b"{\"command\":\"rotate_token\",\"machine\":\"Mac Book\"}\n",
+        // No newline: the request never ended.
+        b"{\"command\":\"expire_all\"}",
+        &long,
+    ] {
+        let answer = raw(&rig.socket(), request).await;
+        let reply: Reply = serde_json::from_slice(&answer)
+            .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(request)));
+        assert!(
+            matches!(
+                reply,
+                Reply::Failed {
+                    code: ExitCode::BadInput,
+                    ..
+                }
+            ),
+            "{reply:?}"
+        );
+    }
+    // A connection that sends nothing, as a probe does, gets nothing; and the server
+    // goes on serving.
+    assert_eq!(raw(&rig.socket(), b"").await, Vec::<u8>::new());
+    rig.run(EXPIRE).await.ok();
+    // No rotation happened: the token file was never written.
+    assert!(!rig.loaded().machine_tokens.exists());
+}
+
+#[tokio::test]
+async fn a_client_that_says_nothing_doesnt_hold_the_socket() {
+    let rig = Rig::new("127.0.0.1:1");
+    let _served = rig.serve(state(&rig), tokens()).await;
+    let silent = UnixStream::connect(rig.socket()).await.unwrap();
+    let started = Instant::now();
+    timeout(Duration::from_secs(20), rig.run(EXPIRE))
+        .await
+        .unwrap()
+        .ok();
+    assert!(
+        started.elapsed() < Duration::from_secs(15),
+        "{:?}",
+        started.elapsed()
+    );
+    drop(silent);
+}
+
+/// A socket whose server answers every connection with `answer`.
+fn answering(rig: &Rig, answer: &'static [u8]) -> std::thread::JoinHandle<()> {
+    let listener: StdUnixListener = rig.fake_socket();
+    std::thread::spawn(move || {
+        use std::io::{BufRead, Write};
+        let (stream, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(&stream)
+            .read_line(&mut line)
+            .unwrap();
+        (&stream).write_all(answer).unwrap();
+    })
+}
+
+/// Whether an error is the one a case expects.
+type Expected = fn(&SocketError) -> bool;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_that_cant_be_used_fails_the_command() {
+    let cases: [(&[u8], Expected); 4] = [
+        (b"", |e| matches!(e, SocketError::NoReply)),
+        (b"{\"expired\":{\"claims\":[]}}", |e| {
+            matches!(e, SocketError::NoReply)
+        }),
+        (b"nonsense\n", |e| matches!(e, SocketError::Malformed(_))),
+        // A token, in answer to `expire-all`.
+        (b"{\"rotated\":{\"token\":\"abc\"}}\n", |e| {
+            matches!(e, SocketError::Mismatched)
+        }),
+    ];
+    for (answer, expected) in cases {
+        let rig = Rig::new("127.0.0.1:1");
+        let server = answering(&rig, answer);
+        let error = rig.run(EXPIRE).await.err();
+        server.join().unwrap();
+        let AdminError::Socket(socket) = &error else {
+            panic!("{error}");
+        };
+        assert!(expected(socket), "{socket}");
+    }
+    // And claims, in answer to `token rotate`.
+    let rig = Rig::new("127.0.0.1:1");
+    let server = answering(&rig, b"{\"expired\":{\"claims\":[]}}\n");
+    let rotate = Admin::Token(TokenCommand::Rotate {
+        machine: "mac".parse().unwrap(),
+    });
+    let ran = rig.run(rotate).await;
+    server.join().unwrap();
+    assert_eq!(ran.out, "");
+    assert!(
+        matches!(ran.result, Err(AdminError::Socket(SocketError::Mismatched))),
+        "{:?}",
+        ran.result
+    );
+}
+
+#[tokio::test]
+async fn the_commands_say_when_musterd_isnt_running() {
+    let rig = Rig::new("127.0.0.1:1");
+    let rotate = || {
+        Admin::Token(TokenCommand::Rotate {
+            machine: "mac".parse().unwrap(),
+        })
+    };
+    // No socket, then a stale one.
+    for stale in [false, true] {
+        if stale {
+            rig.stale_socket().await;
+        }
+        for command in [EXPIRE, rotate()] {
+            let ran = rig.run(command).await;
+            assert_eq!(ran.out, "");
+            let error = ran.err();
+            assert!(
+                matches!(error, AdminError::Socket(SocketError::NotRunning { .. })),
+                "{error}"
+            );
+            assert_eq!(error.exit_code(), ExitCode::Unreachable);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_socket_that_cant_be_probed_counts_as_neither() {
+    let rig = Rig::new("127.0.0.1:1");
+    let listener = rig.fake_socket();
+    let directory = rig.socket().parent().unwrap().to_owned();
+    std::fs::set_permissions(&directory, Permissions::from_mode(0o000)).unwrap();
+    // Root passes every permission check, so there is nothing to see as root.
+    let blocked = std::fs::metadata(rig.socket()).is_err();
+    let ran = rig.run(Admin::ExpireAll { direct: true }).await;
+    std::fs::set_permissions(&directory, Permissions::from_mode(0o700)).unwrap();
+    drop(listener);
+    if blocked {
+        // Not "stopped": the command is refused rather than run beside a server.
+        let error = ran.result.unwrap_err();
+        assert!(
+            matches!(error, AdminError::Socket(SocketError::Unknown { .. })),
+            "{error}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn without_a_runtime_directory_musterd_serves_no_socket_and_keeps_running() {
+    let rig = Rig::new("127.0.0.1:1");
+    let env = Env {
+        runtime_dir: None,
+        ..rig.env.clone()
+    };
+    let waited = timeout(
+        Duration::from_millis(200),
+        serve_socket_in(&env, state(&rig), tokens()),
+    )
+    .await;
+    assert!(waited.is_err(), "{waited:?}");
+    assert!(!rig.dir.path().join("run").exists());
+
+    // With one, it serves there until dropped.
+    let (env, state) = (rig.env.clone(), state(&rig));
+    let task = tokio::spawn(async move { serve_socket_in(&env, state, tokens()).await });
+    wait_until_it_answers(&rig.socket()).await;
+    task.abort();
+}
+
+#[test]
+fn a_request_and_a_reply_have_one_spelling_each() {
+    let rotate = Request::RotateToken {
+        machine: "mac".parse().unwrap(),
+    };
+    assert_eq!(
+        serde_json::to_string(&rotate).unwrap(),
+        r#"{"command":"rotate_token","machine":"mac"}"#
+    );
+    assert_eq!(
+        serde_json::to_string(&Request::ExpireAll {}).unwrap(),
+        r#"{"command":"expire_all"}"#
+    );
+    let failed = Reply::Failed {
+        code: ExitCode::Busy,
+        message: "later".to_owned(),
+    };
+    assert_eq!(
+        serde_json::to_string(&failed).unwrap(),
+        r#"{"failed":{"code":5,"message":"later"}}"#
+    );
+}

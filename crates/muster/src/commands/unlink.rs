@@ -19,12 +19,13 @@ pub fn run(ctx: &Context, args: &LinkArgs) -> Result<(), CliError> {
 }
 
 pub(super) fn execute(ctx: &Context, args: &LinkArgs, host: &mut Host<'_>) -> Result<(), CliError> {
+    let kind = kind(args.kind);
     let edge = LinkView {
-        kind: kind(args.kind),
+        kind: kind.into(),
         from: args.from.clone(),
         to: args.to.clone(),
     };
-    let path = shared::task_path(&args.from, &format!("/links/{}/{}", edge.kind, edge.to));
+    let path = shared::task_path(&args.from, &format!("/links/{kind}/{}", edge.to));
     ctx.client.write_empty::<()>(Method::Delete, &path)?;
     host.emit(ctx.output, &edge, |out| {
         writeln!(out, "unlinked {}", format::link_text(&edge))

@@ -43,13 +43,24 @@ fn check(name: &str, schema: &str, exit: i32, case: impl FnOnce(&Rig) -> Run) {
     golden::check(name, &golden::redact(&live));
 }
 
+/// What a case does to a rig, and the run whose output is checked.
+pub(super) type Case = fn(&Rig) -> Run;
+
 macro_rules! cases {
     ($( $test:ident: $name:literal, $schema:literal, $exit:literal, |$rig:ident| $body:block )*) => {
         const GOLDEN_TABLE: [(&str, &str, i32); { [$($name),*].len() }] = [$(($name, $schema, $exit)),*];
+        /// Every case, by its golden's name, for the tests that run them all again.
+        pub(super) const CASES: [(&str, Case); { [$($name),*].len() }] = [$(
+            ($name, {
+                fn $test($rig: &Rig) -> Run $body
+                $test
+            })
+        ),*];
         $(
             #[test]
             fn $test() {
-                check($name, $schema, $exit, |$rig| $body);
+                let (_, case) = CASES.iter().find(|(name, _)| *name == $name).unwrap();
+                check($name, $schema, $exit, case);
             }
         )*
     };

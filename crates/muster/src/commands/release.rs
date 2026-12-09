@@ -37,6 +37,7 @@ pub(super) fn execute(
 
 #[cfg(test)]
 mod tests {
+    use muster_api::Growing;
     use muster_api::{TaskDetail, TaskView};
     use muster_core::{ClaimToken, ExitCode, NoteKind, Status};
 
@@ -83,8 +84,8 @@ mod tests {
         let d: TaskDetail = rig.run(&["--json", "show", "uwb-1", "--notes"]).json();
         let notes = d.notes.unwrap();
         assert_eq!(
-            (notes[0].kind, notes[0].body.as_str()),
-            (NoteKind::Progress, "stopped at the relay\n")
+            (notes[0].kind.clone(), notes[0].body.as_str()),
+            (Growing::Known(NoteKind::Progress), "stopped at the relay\n")
         );
 
         let token = rig.claim_as("w-1", &"uwb-1".parse().unwrap()).token;

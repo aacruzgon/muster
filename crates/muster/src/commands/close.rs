@@ -47,6 +47,7 @@ pub(super) fn execute(
 
 #[cfg(test)]
 mod tests {
+    use muster_api::Growing;
     use muster_api::TaskView;
     use muster_core::{ClaimEnd, ClaimToken, ExitCode, Outcome, Status};
 
@@ -86,7 +87,13 @@ mod tests {
                 &Env::default(),
             )
             .json();
-        assert_eq!((t.status, t.outcome), (Status::Closed, Some(Outcome::Done)));
+        assert_eq!(
+            (t.status, t.outcome),
+            (
+                Growing::Known(Status::Closed),
+                Some(Growing::Known(Outcome::Done))
+            )
+        );
         assert_eq!(t.report.as_deref(), Some("all green\n"));
         let out = rig.run(&["--agent", "w-1", "claim", "uwb-2"]);
         assert!(out.out().starts_with("claimed uwb-2"));
@@ -130,7 +137,7 @@ mod tests {
                 &env,
             )
             .json();
-        assert_eq!(t.outcome, Some(Outcome::Duplicate));
+        assert_eq!(t.outcome, Some(Growing::Known(Outcome::Duplicate)));
         // And where another agent holds the task the answer is its own: exit 3.
         claim(&rig, "w-3", "uwb-3");
         let held = rig.run_in(
@@ -221,7 +228,13 @@ mod tests {
             .out();
         for id in ["uwb-1", "uwb-2"] {
             let t = rig.task(&id.parse().unwrap());
-            assert_eq!((t.status, t.outcome), (Status::Closed, Some(Outcome::Done)));
+            assert_eq!(
+                (t.status, t.outcome),
+                (
+                    Growing::Known(Status::Closed),
+                    Some(Growing::Known(Outcome::Done))
+                )
+            );
         }
         assert_eq!(
             rig.run(&["close", "uwb-9", "--force", "--outcome", "wontfix"])
