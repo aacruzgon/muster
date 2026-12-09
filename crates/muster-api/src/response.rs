@@ -311,8 +311,8 @@ pub enum CheckLevel {
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum DoctorCheck {
-    /// SurrealDB answers `/readyz`, with its version (docs/operations.md, "Health and
-    /// observability").
+    /// SurrealDB answers a read within 500 ms, as `/readyz` checks, with its version
+    /// (docs/operations.md, "Health and observability").
     Database,
     /// The schema is at the version this `musterd` expects (docs/operations.md, "Health
     /// and observability").
