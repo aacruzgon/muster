@@ -17,6 +17,7 @@
       "counter": "DEFINE TABLE counter TYPE NORMAL SCHEMAFULL PERMISSIONS NONE",
       "duplicates": "DEFINE TABLE duplicates TYPE RELATION IN task OUT task ENFORCED SCHEMAFULL PERMISSIONS NONE",
       "event": "DEFINE TABLE event TYPE NORMAL SCHEMAFULL CHANGEFEED 4w2d PERMISSIONS NONE",
+      "event_archive": "DEFINE TABLE event_archive TYPE NORMAL SCHEMAFULL PERMISSIONS NONE",
       "note": "DEFINE TABLE note TYPE NORMAL SCHEMAFULL PERMISSIONS NONE",
       "parent_of": "DEFINE TABLE parent_of TYPE RELATION IN task OUT task ENFORCED SCHEMAFULL PERMISSIONS NONE",
       "project": "DEFINE TABLE project TYPE NORMAL SCHEMAFULL PERMISSIONS NONE",
@@ -74,7 +75,7 @@
     },
     "event": {
       "events": {
-        "append_only": "DEFINE EVENT append_only ON event WHEN $event = 'UPDATE' OR $event = 'DELETE' AND $before.at > time::now() - 1y THEN { THROW 'events are append-only' }"
+        "append_only": "DEFINE EVENT append_only ON event WHEN $event = 'UPDATE' OR $event = 'DELETE' AND !($before.at < (event_archive:run).cutoff AND (event_archive:run).cutoff <= time::now() - 1y AND ($before.task = NONE OR (SELECT VALUE id FROM event WHERE task = $before.task AND (task_rev > $before.task_rev OR task_rev = $before.task_rev AND task_seq > $before.task_seq) LIMIT 1) != [])) THEN { THROW 'events are append-only' }"
       },
       "fields": {
         "actor": "DEFINE FIELD actor ON event TYPE string PERMISSIONS FULL",
@@ -90,6 +91,14 @@
       "indexes": {
         "event_task": "DEFINE INDEX event_task ON event FIELDS task, task_rev, task_seq UNIQUE"
       },
+      "tables": {}
+    },
+    "event_archive": {
+      "events": {},
+      "fields": {
+        "cutoff": "DEFINE FIELD cutoff ON event_archive TYPE datetime PERMISSIONS FULL"
+      },
+      "indexes": {},
       "tables": {}
     },
     "note": {

@@ -233,7 +233,7 @@ fn commits_without_events_and_events_without_tasks_are_fed_as_they_are() {
             .await
             .unwrap();
         // The reaper's event, one with no task, and an old one, then deleted as the archive
-        // deletes it.
+        // deletes it, in one transaction under its marker.
         server
             .sql(
                 "CREATE event:a1 SET actor = 'reaper', machine = 'musterd', verb = 'expired', \
@@ -248,7 +248,13 @@ fn commits_without_events_and_events_without_tasks_are_fed_as_they_are() {
             )
             .await
             .unwrap();
-        server.sql("DELETE event:old;").await.unwrap();
+        server
+            .sql(
+                "BEGIN; CREATE event_archive:run SET cutoff = time::now() - 366d; \
+                 DELETE event:old; DELETE event_archive:run; COMMIT;",
+            )
+            .await
+            .unwrap();
 
         let feed = whole(&store, 1000).await;
         assert_eq!(feed.len(), 5, "{feed:#?}");

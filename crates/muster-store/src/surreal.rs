@@ -2520,7 +2520,7 @@ pub(crate) mod tests {
             let _ = migrate::migrate(&conn).await.unwrap();
             let raw = raw_conn(&conn);
             raw.run(Stmt::new(
-                "CREATE schema_migration:3 SET name = '0003_future', applied_at = time::now()",
+                "CREATE schema_migration:4 SET name = '0004_future', applied_at = time::now()",
             ))
             .await
             .unwrap();
@@ -2531,14 +2531,14 @@ pub(crate) mod tests {
                 matches!(
                     refusal(&e),
                     migrate::WrongSchemaVersion::Newer {
-                        database: crate::SchemaVersion(3),
-                        binary: crate::SchemaVersion(2),
+                        database: crate::SchemaVersion(4),
+                        binary: crate::SchemaVersion(3),
                     }
                 ),
                 "{e:?}"
             );
             raw.run(Stmt::new(
-                "DELETE schema_migration:3; UPDATE schema_migration:1 SET name = '0001_other'",
+                "DELETE schema_migration:4; UPDATE schema_migration:1 SET name = '0001_other'",
             ))
             .await
             .unwrap();
@@ -3018,7 +3018,10 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
             let names: Vec<String> = res.take(0).unwrap();
-            assert_eq!(names, ["0001_init", "0002_task_status_first"]);
+            assert_eq!(
+                names,
+                ["0001_init", "0002_task_status_first", "0003_event_archive"]
+            );
             let denied = conn
                 .run_text("DEFINE USER intruder ON DATABASE PASSWORD 'x' ROLES OWNER")
                 .await;

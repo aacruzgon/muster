@@ -219,9 +219,13 @@ async fn a_database_the_store_wrote_passes() {
         return;
     };
     everything(&store(&rig, &server).await).await;
-    // The rows really are there: every table has at least one.
+    // The rows really are there: every table has at least one, but the event archive's
+    // marker, which is never committed.
     let info = rows(&server, "INFO FOR DB").await;
     for table in info["tables"].as_object().unwrap().keys() {
+        if table == "event_archive" {
+            continue;
+        }
         let found = rows(&server, &format!("SELECT * FROM {table} LIMIT 1")).await;
         assert_eq!(found.as_array().unwrap().len(), 1, "{table} is empty");
     }
@@ -581,7 +585,7 @@ async fn a_missing_table_and_a_missing_migration_record_are_findings() {
     assert_eq!(
         ran.out,
         "verify: table counter is missing\n\
-         verify: the database records no schema migration, the manifest 2\n"
+         verify: the database records no schema migration, the manifest 3\n"
     );
     assert!(ran.result.is_err());
 }
@@ -594,7 +598,7 @@ async fn a_manifest_of_another_schema_cant_be_checked() {
     let manifest = rig.dir.path().join("newer.json");
     std::fs::write(
         &manifest,
-        json!({"schema_version": 3, "tasks": 0, "events": 0}).to_string(),
+        json!({"schema_version": 4, "tasks": 0, "events": 0}).to_string(),
     )
     .unwrap();
     let error = rig.run(verify(&manifest)).await.err();
@@ -632,7 +636,7 @@ async fn an_older_manifest_is_not_verified_and_returns_exit_7_before_connecting(
         shown.contains("not verified: skipped older schema 0"),
         "{shown}"
     );
-    assert!(shown.contains("this binary checks schema 2"), "{shown}");
+    assert!(shown.contains("this binary checks schema 3"), "{shown}");
 }
 
 /// The ids a store gives are read back, so a finding names the record a person can look up.
