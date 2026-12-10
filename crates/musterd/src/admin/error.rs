@@ -11,6 +11,7 @@ use muster_store::StoreError;
 use muster_store::migrate::MigrateError;
 
 use crate::PasswordFileError;
+use crate::admin::archive::ArchiveIdsError;
 use crate::admin::socket::SocketError;
 use crate::admin::sql::SqlError;
 use crate::admin::surreal_cli::SurrealCliError;
@@ -104,6 +105,10 @@ pub(crate) enum AdminError {
         /// How many checks failed.
         findings: usize,
     },
+    /// The file of event ids for `archive-events delete` can't be read, or isn't a JSON array
+    /// of event ids.
+    #[error(transparent)]
+    ArchiveIds(#[from] ArchiveIdsError),
     /// The command's output couldn't be written.
     #[error("can't write the output")]
     Output(#[source] io::Error),
@@ -131,7 +136,8 @@ impl AdminError {
             | Self::NoHome
             | Self::Export { .. }
             | Self::ExportFile { .. }
-            | Self::PruneExports { .. } => ExitCode::BadInput,
+            | Self::PruneExports { .. }
+            | Self::ArchiveIds(_) => ExitCode::BadInput,
         }
     }
 }
@@ -161,6 +167,14 @@ mod tests {
             (
                 AdminError::Store(StoreError::Unavailable("down".into())),
                 ExitCode::Unreachable,
+            ),
+            (
+                AdminError::Store(StoreError::ArchiveMarkerLeft),
+                ExitCode::Internal,
+            ),
+            (
+                AdminError::Store(StoreError::ArchiveClock),
+                ExitCode::Internal,
             ),
             (AdminError::ClockBehind, ExitCode::Busy),
             (

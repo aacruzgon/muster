@@ -39,7 +39,7 @@ use crate::admin::{DATABASE, NAMESPACE, Setup, write_line};
 pub(crate) use checks::{TableChecks, UnsupportedDefinition, table_checks};
 pub(crate) use history::HistoryGap;
 #[cfg(test)]
-pub(crate) use history::STATUS_VERBS;
+pub(crate) use history::status_verbs;
 
 /// How many records that fail a check are named.
 const SAMPLE: usize = 5;

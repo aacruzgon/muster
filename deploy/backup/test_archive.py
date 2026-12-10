@@ -1,0 +1,676 @@
+#!/usr/bin/env python3
+"""Tests for deploy/backup/archive-events and deploy/systemd/muster-archive.* (roadmap B3)."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+
+BACKUP_DIR = Path(__file__).resolve().parent
+REPO_ROOT = BACKUP_DIR.parent.parent
+SCRIPT_PATH = BACKUP_DIR / "archive-events"
+SERVICE_UNIT = REPO_ROOT / "deploy" / "systemd" / "muster-archive.service"
+TIMER_UNIT = REPO_ROOT / "deploy" / "systemd" / "muster-archive.timer"
+
+
+def load_archive_module():
+    loader = SourceFileLoader("muster_archive_events", str(SCRIPT_PATH))
+    spec = spec_from_loader(loader.name, loader)
+    assert spec is not None
+    mod = module_from_spec(spec)
+    sys.modules[loader.name] = mod
+    loader.exec_module(mod)
+    return mod
+
+
+ma = load_archive_module()
+
+FAKE_RECIPIENT = "age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p"
+
+
+def write_executable(path: Path, body: str) -> Path:
+    path.write_text(body, encoding="utf-8")
+    os.chmod(path, 0o755)
+    return path
+
+
+def make_fake_age(directory: Path) -> str:
+    """Deterministic reversible 'age' stub so crash tests run even without `age` installed."""
+    script = write_executable(
+        directory / "fake-age",
+        """#!/usr/bin/env python3
+import sys
+args = sys.argv[1:]
+if "-d" in args:
+    out_path = args[args.index("-o") + 1] if "-o" in args else None
+    in_path = args[-1]
+    data = open(in_path, "rb").read()
+    assert data.startswith(b"FAKEAGE:"), "bad fake age header"
+    plain = data[len(b"FAKEAGE:"):]
+    if out_path:
+        open(out_path, "wb").write(plain)
+    else:
+        sys.stdout.buffer.write(plain)
+else:
+    r_idx = args.index("-r")
+    recipient = args[r_idx + 1]
+    assert recipient.startswith("age1"), f"bad recipient: {recipient}"
+    o_idx = args.index("-o")
+    out_path = args[o_idx + 1]
+    data = sys.stdin.buffer.read()
+    with open(out_path, "wb") as fh:
+        fh.write(b"FAKEAGE:" + data)
+""",
+    )
+    return str(script)
+
+
+def make_fake_zstd(directory: Path) -> str:
+    real = shutil.which("zstd")
+    if real:
+        return real
+    script = write_executable(
+        directory / "fake-zstd",
+        """#!/usr/bin/env python3
+import sys, zlib
+args = sys.argv[1:]
+if "-d" in args:
+    sys.stdout.buffer.write(zlib.decompress(sys.stdin.buffer.read()))
+else:
+    src = args[-1]
+    sys.stdout.buffer.write(zlib.compress(open(src, "rb").read()))
+""",
+    )
+    return str(script)
+
+
+def decode_fake_archive(path: Path, *, zstd_bin: str, fake_age: bool = True) -> list[dict[str, object]]:
+    raw = path.read_bytes()
+    if fake_age:
+        assert raw.startswith(b"FAKEAGE:")
+        compressed = raw[len(b"FAKEAGE:") :]
+    else:
+        compressed = raw
+    proc = subprocess.run(
+        [zstd_bin, "-d", "-c"],
+        input=compressed,
+        capture_output=True,
+        check=True,
+    )
+    text = proc.stdout.decode("utf-8")
+    return [json.loads(line) for line in text.splitlines() if line.strip()]
+
+
+def make_fake_musterd(directory: Path, db_path: Path, *, kill_parent_on_delete_flag: Path | None = None) -> str:
+    """Fake `musterd` implementing `admin archive-events select/delete` against a JSON DB file."""
+    flag_literal = repr(str(kill_parent_on_delete_flag)) if kill_parent_on_delete_flag else "None"
+    script = write_executable(
+        directory / "fake-musterd",
+        f"""#!/usr/bin/env python3
+import json, os, signal, sys
+from pathlib import Path
+
+DB_PATH = Path({str(db_path)!r})
+KILL_FLAG = {flag_literal}
+
+args = sys.argv[1:]
+if args[:1] == ["--config"]:
+    args = args[2:]
+assert args[:2] == ["admin", "archive-events"], f"unexpected args: {{args}}"
+sub = args[2]
+rest = args[3:]
+
+def load_db():
+    return json.loads(DB_PATH.read_text(encoding="utf-8"))
+
+def save_db(db):
+    tmp = DB_PATH.with_suffix(".tmp")
+    tmp.write_text(json.dumps(db), encoding="utf-8")
+    os.replace(tmp, DB_PATH)
+
+def newest_by_task(events):
+    newest = {{}}
+    for ev in events:
+        t = ev.get("task")
+        if not t:
+            continue
+        tid = t["id"]
+        pos = (t["position"]["task_rev"], t["position"]["seq"])
+        if tid not in newest or pos > newest[tid]:
+            newest[tid] = pos
+    return newest
+
+if sub == "select":
+    out_path = Path(rest[rest.index("--out") + 1])
+    limit = int(rest[rest.index("--limit") + 1]) if "--limit" in rest else None
+    db = load_db()
+    cutoff = db["cutoff"]
+    events = db["events"]
+    newest = newest_by_task(events)
+    archivable = []
+    for ev in events:
+        if ev["at"] < cutoff:
+            t = ev.get("task")
+            if t is None:
+                archivable.append(ev)
+            else:
+                pos = (t["position"]["task_rev"], t["position"]["seq"])
+                if pos < newest[t["id"]]:
+                    archivable.append(ev)
+    archivable.sort(key=lambda e: (e["at"], e["id"]))
+    has_more = False
+    if limit is not None and len(archivable) > limit:
+        archivable = archivable[:limit]
+        has_more = True
+    with open(out_path, "w", encoding="utf-8") as fh:
+        for ev in archivable:
+            fh.write(json.dumps(ev, separators=(",", ":")) + "\\n")
+    os.chmod(out_path, 0o600)
+    print(json.dumps({{"cutoff": cutoff, "count": len(archivable), "has_more": has_more}}))
+elif sub == "delete":
+    if KILL_FLAG and Path(KILL_FLAG).exists():
+        Path(KILL_FLAG).unlink()
+        os.kill(os.getppid(), signal.SIGKILL)
+        sys.exit(99)
+    ids_path = Path(rest[rest.index("--ids-file") + 1])
+    ids = set(json.loads(ids_path.read_text(encoding="utf-8")))
+    db = load_db()
+    cutoff = db["cutoff"]
+    events = db["events"]
+    newest = newest_by_task(events)
+    # As the store does: one retained id refuses the whole delete; a missing id is skipped.
+    for ev in events:
+        if ev["id"] not in ids:
+            continue
+        t = ev.get("task")
+        is_newest = t is not None and (
+            (t["position"]["task_rev"], t["position"]["seq"]) == newest[t["id"]]
+        )
+        if ev["at"] >= cutoff or is_newest:
+            print(f"event {{ev['id']}} is kept by the 365-day retention", file=sys.stderr)
+            sys.exit(2)
+    kept = [ev for ev in events if ev["id"] not in ids]
+    deleted = len(events) - len(kept)
+    db["events"] = kept
+    save_db(db)
+    print(json.dumps({{"deleted": deleted}}))
+else:
+    sys.exit(2)
+""",
+    )
+    return str(script)
+
+
+def sample_events() -> dict[str, object]:
+    return {
+        "cutoff": "2025-12-09T02:00:00Z",
+        "events": [
+            {
+                "id": "ev_old_1",
+                "task": {"id": "uwb-1", "position": {"task_rev": 1, "seq": 0}},
+                "actor": {"agent": "mac:orch"},
+                "verb": "created",
+                "before": None,
+                "after": {"title": "a"},
+                "at": "2025-01-01T00:00:00Z",
+            },
+            {
+                "id": "ev_old_2",
+                "task": {"id": "uwb-1", "position": {"task_rev": 2, "seq": 0}},
+                "actor": {"agent": "mac:orch"},
+                "verb": "edited",
+                "before": {"body": ""},
+                "after": {"body": "v2"},
+                "at": "2025-02-01T00:00:00Z",
+            },
+            {
+                # uwb-1's newest event (still old, must stay!)
+                "id": "ev_newest_old",
+                "task": {"id": "uwb-1", "position": {"task_rev": 3, "seq": 0}},
+                "actor": {"agent": "mac:orch"},
+                "verb": "closed",
+                "before": {"status": "open"},
+                "after": {"status": "closed"},
+                "at": "2025-03-01T00:00:00Z",
+            },
+            {
+                "id": "ev_old_3",
+                "task": {"id": "uwb-2", "position": {"task_rev": 1, "seq": 0}},
+                "actor": {"agent": "mac:orch"},
+                "verb": "created",
+                "before": None,
+                "after": {"title": "b"},
+                "at": "2025-04-01T00:00:00Z",
+            },
+            {
+                # uwb-2's newest event (young)
+                "id": "ev_young",
+                "task": {"id": "uwb-2", "position": {"task_rev": 2, "seq": 0}},
+                "actor": {"agent": "mac:orch"},
+                "verb": "edited",
+                "before": {},
+                "after": {},
+                "at": "2026-12-01T00:00:00Z",
+            },
+        ],
+    }
+
+
+def collect_all_archived_events(export_dir: Path, *, zstd_bin: str) -> list[dict[str, object]]:
+    """Reads every published archive manifest, verifies SHA-256, and returns all events."""
+    manifests = sorted(export_dir.glob("archive-*.manifest.json"))
+    all_events: list[dict[str, object]] = []
+    for m_path in manifests:
+        m = json.loads(m_path.read_text(encoding="utf-8"))
+        a_path = export_dir / m["file"]
+        assert a_path.is_file(), f"missing archive {a_path}"
+        assert ma.sha256_file(a_path) == m["sha256"], "sha256 mismatch"
+        assert stat.S_IMODE(a_path.stat().st_mode) == 0o600
+        assert stat.S_IMODE(m_path.stat().st_mode) == 0o600
+        evs = decode_fake_archive(a_path, zstd_bin=zstd_bin)
+        assert len(evs) == m["events"]
+        all_events.extend(evs)
+    return all_events
+
+
+class ConfigAndUnitTests(unittest.TestCase):
+    def test_rejects_secret_key_and_bad_batch_size(self) -> None:
+        base = {"MUSTER_AGE_RECIPIENT": FAKE_RECIPIENT}
+        cfg = ma.load_config(base)
+        self.assertEqual(cfg.batch_size, ma.DEFAULT_BATCH_SIZE)
+
+        with self.assertRaises(ma.ArchiveError):
+            ma.load_config({"MUSTER_AGE_RECIPIENT": "AGE-SECRET-KEY-1QQQQQQQQQQQQQQQQQQQQQ"})
+        with self.assertRaises(ma.ArchiveError):
+            ma.load_config({"MUSTER_AGE_RECIPIENT": ""})
+        with self.assertRaises(ma.ArchiveError):
+            ma.load_config({**base, "MUSTER_ARCHIVE_BATCH_SIZE": "0"})
+
+    def test_systemd_units_follow_hardening_and_monthly_schedule(self) -> None:
+        service_lines = [
+            line.strip()
+            for line in SERVICE_UNIT.read_text(encoding="utf-8").splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        ]
+        timer_lines = [
+            line.strip()
+            for line in TIMER_UNIT.read_text(encoding="utf-8").splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        ]
+        self.assertIn("Type=oneshot", service_lines)
+        self.assertIn("ProtectSystem=strict", service_lines)
+        self.assertIn("ProtectHome=read-only", service_lines)
+        self.assertNotIn("ProtectHome=yes", service_lines)
+        self.assertIn("PrivateTmp=yes", service_lines)
+        self.assertIn(
+            "ReadWritePaths=-%h/.local/share/muster/exports -%t/musterd", service_lines
+        )
+        self.assertIn("ExecStart=%h/.local/bin/archive-events", service_lines)
+        self.assertIn("OnCalendar=monthly", timer_lines)
+        self.assertIn("Persistent=true", timer_lines)
+
+    def test_muster_backup_retention_leaves_event_archives_untouched(self) -> None:
+        loader = SourceFileLoader("muster_backup_for_archive_test", str(BACKUP_DIR / "muster-backup"))
+        spec = spec_from_loader(loader.name, loader)
+        assert spec is not None
+        mb = module_from_spec(spec)
+        sys.modules[loader.name] = mb
+        loader.exec_module(mb)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            export_dir = Path(tmp)
+            archive = export_dir / "archive-20240101T000000Z.jsonl.zst.age"
+            manifest = export_dir / "archive-20240101T000000Z.manifest.json"
+            archive.write_bytes(b"ciphertext")
+            manifest.write_text('{"kind": "event_archive"}\n', encoding="utf-8")
+            removed = mb.prune_retention(
+                export_dir,
+                datetime(2026, 12, 9, 2, 0, 0, tzinfo=timezone.utc),
+                hourly_hours=48,
+                daily_days=30,
+            )
+            self.assertEqual(removed, [])
+            self.assertTrue(archive.is_file())
+            self.assertTrue(manifest.is_file())
+
+
+class CrashSafetyTests(unittest.TestCase):
+    def test_injected_failure_at_every_stage_loses_nothing_and_duplicates_nothing(self) -> None:
+        """Tests failure injection at every stage boundary between select, write and delete."""
+        for fail_stage in ("after_pending", "after_archive", "after_manifest", "after_delete"):
+            with self.subTest(fail_stage=fail_stage):
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    export_dir = root / "exports"
+                    db_path = root / "db.json"
+                    db_path.write_text(json.dumps(sample_events()), encoding="utf-8")
+
+                    zstd_bin = make_fake_zstd(root)
+                    age_bin = make_fake_age(root)
+                    musterd_bin = make_fake_musterd(root, db_path)
+
+                    cfg = ma.Config(
+                        export_dir=export_dir,
+                        age_recipient=FAKE_RECIPIENT,
+                        musterd_bin=musterd_bin,
+                        age_bin=age_bin,
+                        zstd_bin=zstd_bin,
+                        batch_size=5000,
+                        musterd_config=None,
+                        direct=False,
+                    )
+                    t1 = datetime(2026, 12, 9, 2, 0, 0, tzinfo=timezone.utc)
+
+                    class InjectedCrash(RuntimeError):
+                        pass
+
+                    def boom(stage: str) -> None:
+                        if stage == fail_stage:
+                            raise InjectedCrash(stage)
+
+                    with self.assertRaises(InjectedCrash):
+                        ma.run_archive(cfg, now=t1, on_stage=boom)
+
+                    # Checkpoint must still exist after the simulated crash.
+                    self.assertTrue((export_dir / ma.PENDING_FILENAME).is_file())
+
+                    # If the crash happened BEFORE delete, all 5 events are still in the DB!
+                    db_mid = json.loads(db_path.read_text(encoding="utf-8"))
+                    if fail_stage in ("after_pending", "after_archive", "after_manifest"):
+                        self.assertEqual(len(db_mid["events"]), 5)
+                    else:
+                        self.assertEqual(len(db_mid["events"]), 2)
+
+                    # Now run again normally (recovery + completion).
+                    t2 = datetime(2026, 12, 9, 2, 5, 0, tzinfo=timezone.utc)
+                    ma.run_archive(cfg, now=t2)
+
+                    # Checkpoint cleared; exactly 1 archive + 1 manifest; no orphan files.
+                    self.assertFalse((export_dir / ma.PENDING_FILENAME).exists())
+                    archives = sorted(export_dir.glob("archive-*.jsonl.zst.age"))
+                    manifests = sorted(export_dir.glob("archive-*.manifest.json"))
+                    self.assertEqual(len(archives), 1, f"unexpected archives: {archives}")
+                    self.assertEqual(len(manifests), 1, f"unexpected manifests: {manifests}")
+
+                    # Exactly the 3 archivable events archived once each (no loss, no dup).
+                    archived = collect_all_archived_events(export_dir, zstd_bin=zstd_bin)
+                    archived_ids = [ev["id"] for ev in archived]
+                    self.assertEqual(archived_ids, ["ev_old_1", "ev_old_2", "ev_old_3"])
+
+                    # DB keeps exactly the 2 non-archivable events (each task's newest).
+                    db_after = json.loads(db_path.read_text(encoding="utf-8"))
+                    remaining_ids = sorted(ev["id"] for ev in db_after["events"])
+                    self.assertEqual(remaining_ids, ["ev_newest_old", "ev_young"])
+
+                    # A third run is a no-op (writes no empty archive).
+                    res3 = ma.run_archive(cfg, now=datetime(2026, 12, 9, 2, 10, 0, tzinfo=timezone.utc))
+                    self.assertEqual(res3["archived_events"], 0)
+                    self.assertEqual(len(list(export_dir.glob("archive-*.manifest.json"))), 1)
+
+    def test_sigkill_between_write_and_delete_loses_nothing_and_duplicates_nothing(self) -> None:
+        """Runs the real `archive-events` script as a subprocess and SIGKILLs it right before
+        DB delete, then re-runs it (even with a new archivable event added meanwhile)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            export_dir = root / "exports"
+            db_path = root / "db.json"
+            db_path.write_text(json.dumps(sample_events()), encoding="utf-8")
+            kill_flag = root / "kill-once"
+            kill_flag.write_text("1", encoding="utf-8")
+
+            zstd_bin = make_fake_zstd(root)
+            age_bin = make_fake_age(root)
+            musterd_bin = make_fake_musterd(root, db_path, kill_parent_on_delete_flag=kill_flag)
+
+            env = {
+                **os.environ,
+                "HOME": str(root),
+                "MUSTER_EXPORT_DIR": str(export_dir),
+                "MUSTER_AGE_RECIPIENT": FAKE_RECIPIENT,
+                "MUSTER_MUSTERD_BIN": musterd_bin,
+                "MUSTER_AGE_BIN": age_bin,
+                "MUSTER_ZSTD_BIN": zstd_bin,
+            }
+
+            # Run 1: killed with SIGKILL right as delete starts (after archive+manifest published).
+            proc1 = subprocess.run(
+                [sys.executable, "-I", str(SCRIPT_PATH)],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc1.returncode, -signal.SIGKILL, proc1.stderr)
+            self.assertTrue((export_dir / ma.PENDING_FILENAME).is_file())
+            self.assertEqual(len(list(export_dir.glob("archive-*.manifest.json"))), 1)
+            # Nothing was deleted yet from DB.
+            self.assertEqual(len(json.loads(db_path.read_text(encoding="utf-8"))["events"]), 5)
+
+            # Add one MORE old non-newest event between crash and recovery run to prove
+            # recovery finishes deleting the first 3 and then archives only the 4th.
+            db_mid = json.loads(db_path.read_text(encoding="utf-8"))
+            db_mid["events"].append(
+                {
+                    "id": "ev_old_4",
+                    "task": {"id": "uwb-2", "position": {"task_rev": 1, "seq": 1}},
+                    "actor": {"agent": "mac:orch"},
+                    "verb": "note_added",
+                    "before": None,
+                    "after": {},
+                    "at": "2025-05-01T00:00:00Z",
+                }
+            )
+            db_path.write_text(json.dumps(db_mid), encoding="utf-8")
+
+            # Run 2: recovers pending delete, then archives only `ev_old_4`.
+            proc2 = subprocess.run(
+                [sys.executable, "-I", str(SCRIPT_PATH)],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc2.returncode, 0, proc2.stderr)
+            self.assertFalse((export_dir / ma.PENDING_FILENAME).exists())
+
+            archived = collect_all_archived_events(export_dir, zstd_bin=zstd_bin)
+            archived_ids = [ev["id"] for ev in archived]
+            # Every old non-newest event appears EXACTLY once across all archive files.
+            self.assertEqual(len(archived_ids), 4)
+            self.assertEqual(
+                sorted(archived_ids),
+                ["ev_old_1", "ev_old_2", "ev_old_3", "ev_old_4"],
+            )
+            # DB keeps only the two newest events.
+            remaining_ids = sorted(
+                ev["id"] for ev in json.loads(db_path.read_text(encoding="utf-8"))["events"]
+            )
+            self.assertEqual(remaining_ids, ["ev_newest_old", "ev_young"])
+
+    def test_batches_multiple_pages_without_collision(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            export_dir = root / "exports"
+            db_path = root / "db.json"
+            db_path.write_text(json.dumps(sample_events()), encoding="utf-8")
+
+            zstd_bin = make_fake_zstd(root)
+            age_bin = make_fake_age(root)
+            musterd_bin = make_fake_musterd(root, db_path)
+
+            cfg = ma.Config(
+                export_dir=export_dir,
+                age_recipient=FAKE_RECIPIENT,
+                musterd_bin=musterd_bin,
+                age_bin=age_bin,
+                zstd_bin=zstd_bin,
+                batch_size=2,
+                musterd_config=None,
+                direct=False,
+            )
+            res = ma.run_archive(cfg, now=datetime(2026, 12, 9, 2, 0, 0, tzinfo=timezone.utc))
+            self.assertEqual(res["archived_events"], 3)
+            self.assertEqual(res["deleted_events"], 3)
+            self.assertEqual(len(res["archives"]), 2)
+            archived = collect_all_archived_events(export_dir, zstd_bin=zstd_bin)
+            self.assertEqual([ev["id"] for ev in archived], ["ev_old_1", "ev_old_2", "ev_old_3"])
+
+    def test_a_refused_delete_keeps_the_checkpoint_and_fails_until_it_passes(self) -> None:
+        """If `musterd` refuses the delete (an id the retention keeps, say after its clock
+        stepped back), the run fails, the archive and checkpoint stay, nothing is deleted,
+        and a later run finishes that delete without writing a second archive."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            export_dir = root / "exports"
+            db_path = root / "db.json"
+            db_path.write_text(json.dumps(sample_events()), encoding="utf-8")
+            cfg = ma.Config(
+                export_dir=export_dir,
+                age_recipient=FAKE_RECIPIENT,
+                musterd_bin=make_fake_musterd(root, db_path),
+                age_bin=make_fake_age(root),
+                zstd_bin=make_fake_zstd(root),
+                batch_size=5000,
+                musterd_config=None,
+                direct=False,
+            )
+
+            def step_back(stage: str) -> None:
+                # Between select and delete, `musterd`'s cut-off moves before every event.
+                if stage == "after_manifest":
+                    db = json.loads(db_path.read_text(encoding="utf-8"))
+                    db["cutoff"] = "2024-01-01T00:00:00Z"
+                    db_path.write_text(json.dumps(db), encoding="utf-8")
+
+            t1 = datetime(2026, 12, 9, 2, 0, 0, tzinfo=timezone.utc)
+            with self.assertRaisesRegex(ma.ArchiveError, "kept by the 365-day retention"):
+                ma.run_archive(cfg, now=t1, on_stage=step_back)
+            self.assertTrue((export_dir / ma.PENDING_FILENAME).is_file())
+            self.assertEqual(len(json.loads(db_path.read_text(encoding="utf-8"))["events"]), 5)
+            with self.assertRaises(ma.ArchiveError):
+                ma.run_archive(cfg, now=t1)
+
+            db = json.loads(db_path.read_text(encoding="utf-8"))
+            db["cutoff"] = sample_events()["cutoff"]
+            db_path.write_text(json.dumps(db), encoding="utf-8")
+            res = ma.run_archive(cfg, now=t1)
+            self.assertEqual((res["recovered_deleted"], res["archived_events"]), (3, 0))
+            self.assertFalse((export_dir / ma.PENDING_FILENAME).exists())
+            archived = collect_all_archived_events(export_dir, zstd_bin=cfg.zstd_bin)
+            self.assertEqual([ev["id"] for ev in archived], ["ev_old_1", "ev_old_2", "ev_old_3"])
+
+    def test_corrupted_published_archive_fails_loudly_without_deleting_db(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            export_dir = root / "exports"
+            db_path = root / "db.json"
+            db_path.write_text(json.dumps(sample_events()), encoding="utf-8")
+
+            zstd_bin = make_fake_zstd(root)
+            age_bin = make_fake_age(root)
+            musterd_bin = make_fake_musterd(root, db_path)
+
+            cfg = ma.Config(
+                export_dir=export_dir,
+                age_recipient=FAKE_RECIPIENT,
+                musterd_bin=musterd_bin,
+                age_bin=age_bin,
+                zstd_bin=zstd_bin,
+                batch_size=5000,
+                musterd_config=None,
+                direct=False,
+            )
+
+            class Boom(RuntimeError):
+                pass
+
+            def stop_after_manifest(stage: str) -> None:
+                if stage == "after_manifest":
+                    raise Boom()
+
+            with self.assertRaises(Boom):
+                ma.run_archive(
+                    cfg,
+                    now=datetime(2026, 12, 9, 2, 0, 0, tzinfo=timezone.utc),
+                    on_stage=stop_after_manifest,
+                )
+
+            # Corrupt the published archive file on disk.
+            archive_path = next(export_dir.glob("archive-*.jsonl.zst.age"))
+            archive_path.write_bytes(b"corrupted")
+
+            with self.assertRaises(ma.ArchiveError):
+                ma.run_archive(cfg, now=datetime(2026, 12, 9, 2, 5, 0, tzinfo=timezone.utc))
+
+            # Neither the DB events nor the pending checkpoint nor the files were deleted.
+            self.assertEqual(len(json.loads(db_path.read_text(encoding="utf-8"))["events"]), 5)
+            self.assertTrue((export_dir / ma.PENDING_FILENAME).is_file())
+            self.assertTrue(archive_path.is_file())
+
+    def test_real_age_and_zstd_round_trip(self) -> None:
+        age_bin = os.environ.get("MUSTER_AGE_BIN") or shutil.which("age")
+        keygen_bin = os.environ.get("MUSTER_AGE_KEYGEN_BIN") or shutil.which("age-keygen")
+        zstd_bin = os.environ.get("MUSTER_ZSTD_BIN") or shutil.which("zstd")
+        if not (age_bin and keygen_bin and zstd_bin):
+            if os.environ.get("MUSTER_REQUIRE_AGE") == "1":
+                self.fail("MUSTER_REQUIRE_AGE=1 but age / age-keygen / zstd not found")
+            self.skipTest("age / age-keygen / zstd not installed (set MUSTER_REQUIRE_AGE=1 to fail)")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            key_path = root / "backup.key"
+            subprocess.run([keygen_bin, "-o", str(key_path)], capture_output=True, check=True)
+            recipient = next(
+                line.split(": ", 1)[1].strip()
+                for line in key_path.read_text(encoding="utf-8").splitlines()
+                if line.startswith("# public key: ")
+            )
+            export_dir = root / "exports"
+            db_path = root / "db.json"
+            db_path.write_text(json.dumps(sample_events()), encoding="utf-8")
+            musterd_bin = make_fake_musterd(root, db_path)
+
+            cfg = ma.Config(
+                export_dir=export_dir,
+                age_recipient=recipient,
+                musterd_bin=musterd_bin,
+                age_bin=age_bin,
+                zstd_bin=zstd_bin,
+                batch_size=5000,
+                musterd_config=None,
+                direct=False,
+            )
+            res = ma.run_archive(cfg, now=datetime(2026, 12, 9, 2, 0, 0, tzinfo=timezone.utc))
+            self.assertEqual(res["archived_events"], 3)
+            self.assertEqual(res["deleted_events"], 3)
+
+            manifest = res["archives"][0]
+            archive_path = export_dir / manifest["file"]
+            dec = subprocess.run(
+                [age_bin, "-d", "-i", str(key_path), str(archive_path)],
+                capture_output=True,
+                check=True,
+            )
+            unpacked = subprocess.run(
+                [zstd_bin, "-d", "-c"],
+                input=dec.stdout,
+                capture_output=True,
+                check=True,
+            )
+            lines = [json.loads(l) for l in unpacked.stdout.decode("utf-8").splitlines() if l.strip()]
+            self.assertEqual([ev["id"] for ev in lines], ["ev_old_1", "ev_old_2", "ev_old_3"])
+
+
+if __name__ == "__main__":
+    unittest.main()

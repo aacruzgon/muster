@@ -11,7 +11,7 @@
 //! has either is level with its events again.
 //!
 //! **State.** Every commit that changes a task's `status`, or its `claim_epoch`, records an
-//! event whose `after` holds the new status: one of [`STATUS_VERBS`]. The writes that record
+//! event whose `after` holds the new status: one of [`status_verbs`]. The writes that record
 //! nothing (a renewal that extends a lease, a claim by the task's own holder, the bumps above)
 //! change neither. So a task's `status` is its newest such event's `after.status`, and its
 //! `claim_epoch` is the epoch that event names, when it names one: `after.claim.epoch` when the
@@ -23,11 +23,12 @@
 //! without its event.
 //!
 //! Every task has an event: its creation records one, and the archive keeps each task's
-//! newest event and its newest of [`STATUS_VERBS`].
+//! newest event and its newest of [`status_verbs`].
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
+use muster_core::EventVerb;
 use serde_json::Value;
 
 use super::{Failing, Finding, SAMPLE, VerifyError};
@@ -36,27 +37,26 @@ use crate::admin::sql::Sql;
 /// The tables the check reads. It is skipped when one is missing, which is a finding itself.
 pub(super) const TABLES: [&str; 4] = ["task", "event", "blocks", "parent_of"];
 
-/// The event verbs whose `after` records the task's status: every verb that changes a
-/// task's `status` or `claim_epoch`, and its creation. The others (`edited`, `deferred`,
-/// `linked`, `unlinked`, `note_added`) change neither.
-pub(crate) const STATUS_VERBS: [&str; 9] = [
-    "created",
-    "claimed",
-    "revived",
-    "released",
-    "expired",
-    "closed",
-    "blocked",
-    "unblocked",
-    "reopened",
-];
+/// The event verbs whose `after` records the task's status:
+/// [`muster_core::EventVerb::records_status`], the rule the event archive keeps by too. Every
+/// verb that changes a task's `status` or `claim_epoch`, and its creation; the others
+/// (`edited`, `deferred`, `linked`, `unlinked`, `note_added`) change neither.
+pub(crate) fn status_verbs() -> impl Iterator<Item = &'static str> {
+    EventVerb::ALL
+        .into_iter()
+        .filter(|verb| verb.records_status())
+        .map(EventVerb::as_str)
+}
 
 /// Each task's newest revision among its events, then the tasks something else can bump,
 /// then the tasks, then the events that record a status. `math::max` passes over a
 /// `task_rev` that isn't a number, which is the field check's to report. (4.0.1 returns no
 /// rows for `WHERE type::is_int(task_rev)` here.)
 fn query() -> String {
-    let verbs = STATUS_VERBS.map(|verb| format!("'{verb}'")).join(", ");
+    let verbs = status_verbs()
+        .map(|verb| format!("'{verb}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
     format!(
         "SELECT task, math::max(task_rev) AS newest FROM event \
          WHERE task != NONE GROUP BY task; \
@@ -143,7 +143,7 @@ impl Standing {
     }
 }
 
-/// A task's newest event among [`STATUS_VERBS`], and what it records.
+/// A task's newest event among [`status_verbs`], and what it records.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct StatusEvent {
     /// Its place in the task's history: `task_rev`, then `task_seq`.

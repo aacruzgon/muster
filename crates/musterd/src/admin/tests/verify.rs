@@ -19,7 +19,7 @@ use super::{
 };
 use crate::admin::error::AdminError;
 use crate::admin::surreal_cli::{self, Login};
-use crate::admin::verify::{STATUS_VERBS, VerifyError};
+use crate::admin::verify::{VerifyError, status_verbs};
 use crate::admin::{Admin, sql::Endpoint};
 
 /// Writes through the store at least one of everything the schema holds: every table, every
@@ -219,9 +219,13 @@ async fn a_database_the_store_wrote_passes() {
         return;
     };
     everything(&store(&rig, &server).await).await;
-    // The rows really are there: every table has at least one.
+    // The rows really are there: every table has at least one, but the event archive's
+    // marker, which is never committed.
     let info = rows(&server, "INFO FOR DB").await;
     for table in info["tables"].as_object().unwrap().keys() {
+        if table == "event_archive" {
+            continue;
+        }
         let found = rows(&server, &format!("SELECT * FROM {table} LIMIT 1")).await;
         assert_eq!(found.as_array().unwrap().len(), 1, "{table} is empty");
     }
@@ -591,7 +595,7 @@ async fn a_missing_table_and_a_missing_migration_record_are_findings() {
     assert_eq!(
         ran.out,
         "verify: table counter is missing\n\
-         verify: the database records no schema migration, the manifest 2\n"
+         verify: the database records no schema migration, the manifest 3\n"
     );
     assert!(ran.result.is_err());
 }
@@ -604,7 +608,7 @@ async fn a_manifest_of_another_schema_cant_be_checked() {
     let manifest = rig.dir.path().join("newer.json");
     std::fs::write(
         &manifest,
-        json!({"schema_version": 3, "tasks": 0, "events": 0}).to_string(),
+        json!({"schema_version": 4, "tasks": 0, "events": 0}).to_string(),
     )
     .unwrap();
     let error = rig.run(verify(&manifest)).await.err();
@@ -642,7 +646,7 @@ async fn an_older_manifest_is_not_verified_and_returns_exit_7_before_connecting(
         shown.contains("not verified: skipped older schema 0"),
         "{shown}"
     );
-    assert!(shown.contains("this binary checks schema 2"), "{shown}");
+    assert!(shown.contains("this binary checks schema 3"), "{shown}");
 }
 
 /// A renewal that extends a lease, and a blocker's or a parent's change, bump a task's
@@ -1035,7 +1039,9 @@ async fn a_database_with_every_change_of_state_agrees_with_its_status_events() {
         "unlinked",
     ]
     .into_iter()
-    .map(|verb| json!({"verb": verb, "records_status": STATUS_VERBS.contains(&verb)}))
+    .map(
+        |verb| json!({"verb": verb, "records_status": status_verbs().any(|status| status == verb)}),
+    )
     .collect();
     expected.sort_by_key(|row| row["verb"].as_str().unwrap().to_owned());
     assert_eq!(verbs, json!(expected));
@@ -1066,6 +1072,74 @@ async fn a_database_with_every_change_of_state_agrees_with_its_status_events() {
         "renewed, child, waiting"
     );
     let (tasks, events) = counts(&server).await;
+    let out = rig.run(verify(&rig.manifest(tasks, events))).await.ok();
+    assert_eq!(
+        out,
+        format!("verify passed: {tasks} tasks, {events} events\n")
+    );
+}
+
+/// A database with every change of state the store makes, archived as the archive job
+/// would a year and more on, still passes `verify`: the archive keeps each task's newest
+/// event and its newest status event, which is all the revision and state checks read
+/// (docs/backup-and-recovery.md, "Event retention").
+///
+/// The events were written now, and the `append_only` guard allows a delete only below a
+/// cut-off within a minute of SurrealDB's clock less 365 days, so the store's own delete
+/// can't take them. The store selects them by a clock 800 days on; root lifts the guard,
+/// deletes exactly that selection and puts the guard back from its migration, so the schema
+/// check still passes. That the guard and the delete keep what the selection keeps is
+/// `muster-store`'s `tests/archive.rs`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_database_with_every_change_of_state_passes_after_the_archive() {
+    let Some((server, rig)) = migrated().await else {
+        return;
+    };
+    let store = store(&rig, &server).await;
+    everything(&store).await;
+    every_change_of_state(&store, &"uwb".parse().unwrap()).await;
+    let (_, before) = counts(&server).await;
+
+    let later = Timestamp::now() + SignedDuration::from_hours(24 * 800);
+    let selected = store
+        .archivable_events(later, core::num::NonZeroU32::new(10_000).unwrap())
+        .await
+        .unwrap();
+    assert!(!selected.has_more);
+    let ids: Vec<String> = selected
+        .events
+        .iter()
+        .map(|e| format!("event:`{}`", e.id.as_str()))
+        .collect();
+    server
+        .sql("REMOVE EVENT append_only ON event")
+        .await
+        .unwrap();
+    server
+        .sql(&format!("DELETE [{}] RETURN NONE", ids.join(", ")))
+        .await
+        .unwrap();
+    server
+        .sql(include_str!(
+            "../../../../../schema/migrations/0003_event_archive.surql"
+        ))
+        .await
+        .unwrap();
+
+    // Most of the history went, and each task kept one or two events: its newest and its
+    // newest status event, which may be the same.
+    let (tasks, events) = counts(&server).await;
+    assert_eq!(events + u64::try_from(ids.len()).unwrap(), before);
+    assert!(events < before / 2, "{events} of {before} kept");
+    let kept = rows(
+        &server,
+        "SELECT VALUE n FROM (SELECT task, count() AS n FROM event WHERE task != NONE \
+         GROUP BY task)",
+    )
+    .await;
+    let kept: Vec<u64> = serde_json::from_value(kept).unwrap();
+    assert_eq!(u64::try_from(kept.len()).unwrap(), tasks);
+    assert!(kept.iter().all(|n| (1..=2).contains(n)), "{kept:?}");
     let out = rig.run(verify(&rig.manifest(tasks, events))).await.ok();
     assert_eq!(
         out,

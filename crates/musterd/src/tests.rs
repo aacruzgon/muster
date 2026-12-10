@@ -108,6 +108,20 @@ impl Store for StatusOnly {
     async fn export(&self) -> StoreResult<muster_store::ExportSnapshot> {
         self.other()
     }
+    async fn archivable_events(
+        &self,
+        _: Timestamp,
+        _: std::num::NonZeroU32,
+    ) -> StoreResult<muster_store::ArchivableEvents> {
+        self.other()
+    }
+    async fn delete_archived_events(
+        &self,
+        _: Timestamp,
+        _: &[muster_core::EventId],
+    ) -> StoreResult<u64> {
+        self.other()
+    }
     async fn create_task(
         &self,
         _: &WriteContext,

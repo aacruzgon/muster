@@ -54,7 +54,7 @@ pub(crate) async fn over_socket(env: &Env, out: &mut impl Write) -> Result<(), A
     match socket::ask(&path, &Request::ExpireAll {}).await? {
         Reply::Expired { claims } => report(out, &claims),
         Reply::Failed { code, message } => Err(AdminError::Refused { code, message }),
-        Reply::Rotated { .. } => Err(SocketError::Mismatched.into()),
+        _ => Err(SocketError::Mismatched.into()),
     }
 }
 

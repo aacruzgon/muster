@@ -19,6 +19,7 @@
 //! refused rule, 5 busy, 6 for a server that can't be reached (`musterd` or SurrealDB), and
 //! 9 when records don't add up, a failed `verify` included.
 
+mod archive;
 mod define_users;
 mod env;
 mod error;
@@ -37,6 +38,7 @@ mod tests;
 use std::convert::Infallible;
 use std::fmt;
 use std::io::Write;
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -104,6 +106,40 @@ pub enum Admin {
     /// Machine tokens.
     #[command(subcommand)]
     Token(TokenCommand),
+    /// The event archive's two steps: select the events past the 365-day retention, then
+    /// delete them once they are archived (socket; `--direct` while `musterd` is stopped, as
+    /// `muster_admin`).
+    #[command(subcommand)]
+    ArchiveEvents(ArchiveEventsCommand),
+}
+
+/// `musterd admin archive-events` (docs/backup-and-recovery.md, "Event retention").
+#[derive(Debug, Subcommand)]
+pub enum ArchiveEventsCommand {
+    /// Writes the oldest archivable events, by `musterd`'s clock, as JSON Lines to `--out`
+    /// (mode 0600), and prints a JSON summary: the cut-off, how many, and whether more are
+    /// left. Changes nothing.
+    Select {
+        /// Where to write the events.
+        #[arg(long)]
+        out: PathBuf,
+        /// The most events to select; fewer if they don't fit in one socket reply.
+        #[arg(long, default_value = "1000")]
+        limit: NonZeroU32,
+        /// Connect to SurrealDB directly while `musterd` is stopped.
+        #[arg(long)]
+        direct: bool,
+    },
+    /// Deletes the events named in `--ids-file`, a JSON array of event ids already written
+    /// to an archive, by one cut-off from `musterd`'s clock; prints how many it deleted.
+    Delete {
+        /// The JSON array of event ids.
+        #[arg(long)]
+        ids_file: PathBuf,
+        /// Connect to SurrealDB directly while `musterd` is stopped.
+        #[arg(long)]
+        direct: bool,
+    },
 }
 
 /// `musterd admin token`.
@@ -196,6 +232,24 @@ async fn execute(
         Admin::Token(TokenCommand::Rotate { machine }) => {
             tokens::command(env, machine, out, notes).await
         }
+        Admin::ArchiveEvents(ArchiveEventsCommand::Select {
+            out: out_path,
+            limit,
+            direct: true,
+        }) => archive::select_direct(&setup()?, env, out_path, *limit, out).await,
+        Admin::ArchiveEvents(ArchiveEventsCommand::Select {
+            out: out_path,
+            limit,
+            direct: false,
+        }) => archive::select_over_socket(env, out_path, *limit, out).await,
+        Admin::ArchiveEvents(ArchiveEventsCommand::Delete {
+            ids_file,
+            direct: true,
+        }) => archive::delete_direct(&setup()?, env, ids_file, out).await,
+        Admin::ArchiveEvents(ArchiveEventsCommand::Delete {
+            ids_file,
+            direct: false,
+        }) => archive::delete_over_socket(env, ids_file, out).await,
     }
 }
 

@@ -25,11 +25,12 @@ Two more main tables carry notices ([Notices](notices.md)):
 
 The notice kinds are one set, which grows in `/v1` ([Versioning](versioning.md#cli-and-server-compatibility)): to the holder `lease_expiring`, `taken_back`, `expired` and `note_added`; to subscribers `ready`, `blocked`, `closed`, `expired` and `claimed`, and `health`, with no task, to subscribers that name it ([Notices](notices.md#notice-kinds)). An agent's push target is `rex` or `webhook:<name>`, or none.
 
-Three support tables hold no task data:
+Four support tables hold no task data:
 
 - `request`: idempotency records, one per agent and key (`request:[agent, key]`), holding a hash of the request's method, path, query, agent and body and the response first sent (status, content type, body), kept 24 hours ([Concurrency](concurrency.md)). A claim's stored response holds its token, in plaintext, as `task.claim.token` does, so a claimer whose answer was lost asks again with the same key and gets the token back ([Testing](testing.md#the-concurrency-tests-in-detail));
 - `counter`: the global link counter, `counter:graph`, the repository-mapping counter, `counter:repos`, which every `map_repo` that adds a mapping bumps ([Concurrency](concurrency.md#write-skew-and-how-each-rule-avoids-it)), and `counter:notices`, the next notice number, which only the notifier bumps, so it never conflicts;
-- `schema_migration`: the migrations applied, with their times.
+- `schema_migration`: the migrations applied, with their times;
+- `event_archive`: the cut-off of the event archive's delete, `event_archive:run`, which the archive writes and removes in the delete's own transaction, so the table is always empty; the `append_only` guard reads it ([Database guards](#database-guards)).
 
 Machine tokens aren't in the database: their hashes are in a file in `musterd`'s state directory, `~/.local/state/musterd/machine-tokens.toml` ([Security](security.md#who-can-reach-what)).
 
@@ -41,7 +42,7 @@ A task's record id is the array `[project, number]`. A project's tasks are then 
 
 Ids stay short and readable (`uwb-17`), which matters because agents quote them in messages and commits. Beads needs hash ids only because it merges copies; with one database there is nothing to merge.
 
-**Schema sketch.** The real file is `schema/migrations/0001_init.surql` ([Versioning](versioning.md)), built from this sketch, which declares the thirteen tables of the first schema; the fourteenth, `notice`, comes with the [notices migration](#the-notices-migration). Its first line is setup's, not the migration's: `musterd admin define-users` runs it as root ([Security](security.md#surrealdb-credentials)), since `muster_admin`, which applies migrations, is a database-level user. The database is **`STRICT`**: a resource that hasn't been defined can't be used, so a misspelled table in a write, a `DEFINE INDEX` or a `RELATE` is refused (`The table 'tsak' does not exist`) instead of silently creating a schemaless table, as P0.2 and P0.6 saw ([review Q2](reviews/surrealdb-docs.md#q2-a-strict-database)). A `STRICT` database is exported with a `DEFINE DATABASE OVERWRITE ... STRICT` line, which a restore imports as root ([Backup](backup-and-recovery.md#restore)). Every `DEFINE` is `IF NOT EXISTS`, so the file can run twice. It was loaded into SurrealDB 4.0.1 at Gate 0, twice, with no error, and every table came out `SCHEMAFULL` ([the check](spikes/gate-0-schema.md)); [spike P0.6](spikes/p0-6.md) had loaded the earlier sketch and found its gaps (no `event` fields, `note`, `relates_to` and `duplicates` created schemaless, six tables undeclared, no second run). A `SCHEMAFULL` table refuses keys that aren't declared, inside objects too, so every object field has typed sub-fields. The exception is `event.before` and `event.after`, task snapshots whose keys vary, which are `FLEXIBLE`.
+**Schema sketch.** The real file is `schema/migrations/0001_init.surql` ([Versioning](versioning.md)), built from this sketch, which declares the thirteen tables of the first schema; the fourteenth, `event_archive`, comes with B3's `0003_event_archive.surql` ([Database guards](#database-guards)), and the fifteenth, `notice`, with the [notices migration](#the-notices-migration). Its first line is setup's, not the migration's: `musterd admin define-users` runs it as root ([Security](security.md#surrealdb-credentials)), since `muster_admin`, which applies migrations, is a database-level user. The database is **`STRICT`**: a resource that hasn't been defined can't be used, so a misspelled table in a write, a `DEFINE INDEX` or a `RELATE` is refused (`The table 'tsak' does not exist`) instead of silently creating a schemaless table, as P0.2 and P0.6 saw ([review Q2](reviews/surrealdb-docs.md#q2-a-strict-database)). A `STRICT` database is exported with a `DEFINE DATABASE OVERWRITE ... STRICT` line, which a restore imports as root ([Backup](backup-and-recovery.md#restore)). Every `DEFINE` is `IF NOT EXISTS`, so the file can run twice. It was loaded into SurrealDB 4.0.1 at Gate 0, twice, with no error, and every table came out `SCHEMAFULL` ([the check](spikes/gate-0-schema.md)); [spike P0.6](spikes/p0-6.md) had loaded the earlier sketch and found its gaps (no `event` fields, `note`, `relates_to` and `duplicates` created schemaless, six tables undeclared, no second run). A `SCHEMAFULL` table refuses keys that aren't declared, inside objects too, so every object field has typed sub-fields. The exception is `event.before` and `event.after`, task snapshots whose keys vary, which are `FLEXIBLE`.
 
 ```sql
 DEFINE NAMESPACE IF NOT EXISTS muster; USE NS muster; DEFINE DATABASE IF NOT EXISTS main STRICT; USE DB main;  -- setup's, as root; not in 0001_init.surql
@@ -185,7 +186,7 @@ DEFINE INDEX IF NOT EXISTS note_text  ON note FIELDS body  FULLTEXT ANALYZER wor
 - Agents are created on their first request, as `[machine, name]` with the kind and model the request names. `last_seen` is updated at most once a minute. An agent with no request for 30 days is marked retired, and its row stays so the history still resolves.
 - **Notices are written once, in number order.** The notifier writes a batch's notices in one transaction that takes their numbers from `counter:notices` and bumps it, and writes a notice only if no row has its recipient, kind, task and source already (`notice_once`), so a change the overlap re-reads, or a batch a restart repeats, adds nothing. A recipient that is both the holder and a subscriber gets one row. Nothing else writes `notice` but the reaper's cleanup, which deletes rows older than 30 days, as it deletes `request` rows after 24 hours. When the notifier starts with no cursor (the first start, after a restore, or whenever the cursor file is otherwise lost) it raises `counter:notices` to `musterd`'s clock in Unix milliseconds, so a number issued before the loss is never issued again ([Notices](notices.md#delivery-guarantees)); then it writes a `ready` notice for each ready `open` task to its subscribers that name `ready`, with the task's `rev` as the source ([Notices](notices.md#the-ready-scan-at-a-start-with-no-cursor)).
 - **The read position only moves forward.** `inbox_read` changes only through the inbox's advance (`POST /v1/inbox/read`), which sets it to the number given if that is higher, and refuses a number no notice has had yet, at or beyond `counter:notices` (exit 1). An agent's push target changes only through `muster push`, as that agent.
-- Events are written only, never updated, and the schema refuses an update ([Database guards](#database-guards)). Events older than 365 days are moved to a dated, encrypted archive export and deleted by a monthly job ([Backup](backup-and-recovery.md#event-retention)); nothing else deletes them, and the schema refuses the delete of a younger one. Renewals that extend a live lease don't write events: they would be most of the table and say nothing a claim and its expiry don't. A renewal that revives an expired claim writes a `revived` event, since the status changes. `before` and `after` never carry a claim token.
+- Events are written only, never updated, and the schema refuses an update ([Database guards](#database-guards)). Events older than 365 days are moved to a dated, encrypted archive export and deleted by a monthly job, which keeps each task's newest event, and its newest record of its status, whatever their age ([Backup](backup-and-recovery.md#event-retention)); nothing else deletes them, and the schema refuses any other delete. Renewals that extend a live lease don't write events: they would be most of the table and say nothing a claim and its expiry don't. A renewal that revives an expired claim writes a `revived` event, since the status changes. `before` and `after` never carry a claim token.
 - **An empty field in `before` or `after` is `NULL`, never `NONE`.** A changed field that became empty is stored as `NULL`: `NONE` inside an object drops the key, so `{"defer_until": null}` would read back as `{}` (confirmed on 4.0.1, nested objects too). JSON `null` is stored as `NULL`, through the SDK's `SurrealValue` for `serde_json::Value`, so the store builds `before` and `after` as one `serde_json::Value`, serialised from the core types, and binds it whole. An `Option` bound as a field (`{ defer_until: $x }`), or a derived `SurrealValue` struct with `Option` fields, stores `NONE` and drops the key.
 - Event order is commit order, taken from SurrealDB's change feed (`CHANGEFEED 30d` on `task` and `event`; the database keeps one feed, and its longest table duration applies to all, so a later table with a longer one would lengthen both: [review N17](reviews/surrealdb-docs.md#notes)), not from event ids, which don't follow commit order. A commit's versionstamp gives its place in that order (P0.4), though a commit can become visible after a later one, which the notifier allows for ([ADR 0004](decisions/0004-notifications-from-the-change-feed.md)). Within one task, events carry their own order, since they have no versionstamp and two events of one commit share `at`: every commit that records an event about a task writes the task and bumps its `rev` (`add_note` included), and each event stores the task's new revision as `task_rev`, with `task_seq` numbering that commit's events about the task from 0 (a reopen and the note its reason becomes are 0 and 1). Two commits that write one task conflict, so revisions never tie, and a task's history is read through the `event_task` index, `ORDER BY task_rev, task_seq` (`muster_core::HistoryPosition`). The index is `UNIQUE`, so two events can't claim one place.
 - Notes are in commit order too, by the same place: every note is written with its `note_added` event, and stores that event's `task_rev` and `task_seq`. A task's notes are read through the `note_task` index, `ORDER BY task_rev, task_seq, id`, never by `created_at`, which `musterd`'s clock sets and which ties under a stopped clock, ties for two notes of one commit, and runs backwards when the clock steps back. That index is `UNIQUE` too.
@@ -201,7 +202,7 @@ Migration `0002_task_status_first.surql` adds `task_status_first` on `(status, p
 
 ## The notices migration
 
-The notices of [ADR 0006](decisions/0006-notices-inbox-and-push-adapters.md) come in `0003_notices.surql`, which R4 writes by [Versioning's rules](versioning.md#schema-migrations) ([Roadmap](roadmap.md#phase-3-rex-agent-integration)). Here are the definitions it leaves.
+The notices of [ADR 0006](decisions/0006-notices-inbox-and-push-adapters.md) come in `0004_notices.surql`, which R4 writes by [Versioning's rules](versioning.md#schema-migrations) ([Roadmap](roadmap.md#phase-3-rex-agent-integration)). Here are the definitions it leaves.
 
 ```sql
 -- agent: its push target and its inbox's read position
@@ -239,7 +240,7 @@ DEFINE INDEX IF NOT EXISTS notice_age  ON notice FIELDS created_at;
 
 ## The agents migration
 
-An agent's record names Rex in the sketch: `rex_agent_run`, and a kind that is `claude`, `codex` or `human`. Before `/v1` ships at Gate 3, K12 makes both neutral ([Roadmap](roadmap.md#phase-3-rex-agent-integration), [ADR 0007](decisions/0007-muster-outside-this-setup.md)): an agent records the **launcher** that started it and its **run** there, whichever launcher that is, and its kind may be `other`, for an agent that is none of the three. It comes as the migration after the notices', `0004_agents.surql`, by [Versioning's rules](versioning.md#schema-migrations), since the sketch stays `0001_init.surql`. What it leaves, written as definitions:
+An agent's record names Rex in the sketch: `rex_agent_run`, and a kind that is `claude`, `codex` or `human`. Before `/v1` ships at Gate 3, K12 makes both neutral ([Roadmap](roadmap.md#phase-3-rex-agent-integration), [ADR 0007](decisions/0007-muster-outside-this-setup.md)): an agent records the **launcher** that started it and its **run** there, whichever launcher that is, and its kind may be `other`, for an agent that is none of the three. It comes as the migration after the notices', `0005_agents.surql`, by [Versioning's rules](versioning.md#schema-migrations), since the sketch stays `0001_init.surql`. What it leaves, written as definitions:
 
 ```sql
 -- agent: what runs behind the id, and what started it
@@ -260,16 +261,34 @@ Two rules above are also the database's, as synchronous `DEFINE EVENT`s. A synch
 -- on task, beside its other definitions
 DEFINE EVENT IF NOT EXISTS no_task_delete ON task WHEN $event = 'DELETE' THEN { THROW 'tasks are never deleted' };
 
--- on event: never updated; deleted only past the 365-day retention, by the archive job (docs/backup-and-recovery.md)
-DEFINE EVENT IF NOT EXISTS append_only ON event
-  WHEN $event = 'UPDATE' OR ($event = 'DELETE' AND $before.at > time::now() - 365d)
+-- on event, as 0003_event_archive.surql defines it: never updated; deleted only by the archive
+DEFINE TABLE IF NOT EXISTS event_archive SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS cutoff ON event_archive TYPE datetime;  -- musterd's clock - 365d
+DEFINE EVENT OVERWRITE append_only ON event
+  WHEN $event = 'UPDATE' OR ($event = 'DELETE' AND !(
+    $before.at < event_archive:run.cutoff
+    AND event_archive:run.cutoff <= time::now() - 365d
+    AND event_archive:run.cutoff > time::now() - 365d - 1m
+    AND ($before.task = NONE OR (
+      (SELECT VALUE id FROM event WHERE task = $before.task
+        AND (task_rev > $before.task_rev
+          OR (task_rev = $before.task_rev AND task_seq > $before.task_seq)) LIMIT 1) != []
+      AND ($before.verb NOT IN ['created', 'claimed', 'revived', 'released', 'expired',
+          'closed', 'blocked', 'unblocked', 'reopened']
+        OR (SELECT VALUE id FROM event WHERE task = $before.task
+          AND verb IN ['created', 'claimed', 'revived', 'released', 'expired', 'closed',
+            'blocked', 'unblocked', 'reopened']
+          AND (task_rev > $before.task_rev
+            OR (task_rev = $before.task_rev AND task_seq > $before.task_seq)) LIMIT 1) != [])
+    ))
+  ))
   THEN { THROW 'events are append-only' };
 ```
 
-Both are in `0001_init.surql` and in the sketch above, added together by S1b ([Roadmap](roadmap.md#phase-1-server-and-cli-core)): S1's test keeps the sketch and the file statement for statement alike, so neither can carry them alone.
+Both were in `0001_init.surql` and in the sketch above, added together by S1b ([Roadmap](roadmap.md#phase-1-server-and-cli-core)): S1's test keeps the sketch and the file statement for statement alike, so neither can carry them alone. B3's `0003_event_archive.surql` replaced `append_only`, whose first form refused only the delete of an event younger than 365 days, with the one above, so that the archive's delete is the only one it allows.
 
 - **No task is ever deleted.** `DELETE task:['uwb', 1]` fails with "tasks are never deleted", and inside `BEGIN` the `COMMIT` fails.
-- **Events are append-only, apart from the archive.** Every update of an event is refused, by `UPDATE`, `UPSERT`, `MERGE` and `INSERT ... ON DUPLICATE KEY UPDATE` alike, whatever its age. A delete is refused unless the event is older than 365 days, the retention [Backup](backup-and-recovery.md#event-retention) sets: the guard's `365d` must equal it, so a change to the retention changes the guard in the same migration, and the archive job deletes only events past it. One young event in a delete refuses the whole delete. `INFO FOR TABLE` reads the duration back as `1y`.
+- **Events are append-only, apart from the archive.** Every update of an event is refused, by `UPDATE`, `UPSERT`, `MERGE` and `INSERT ... ON DUPLICATE KEY UPDATE` alike, whatever its age. Every delete is refused but the archive's, which writes its cut-off to `event_archive:run` and removes it in the same transaction ([Backup](backup-and-recovery.md#event-retention)), and even that is allowed only while the cut-off is past 365 days by SurrealDB's clock, by less than a minute, and only for an event older than the cut-off that is neither its task's newest, by `(task_rev, task_seq)`, nor its newest of a verb that records its status. A plain `DELETE event:x`, however old the event, is refused. The `365d` is the retention Backup sets, `muster_store::EVENT_RETENTION`: a change to the retention changes both in the same migration. One event the guard refuses refuses the whole delete. `INFO FOR TABLE` reads the duration back as `1y`. The archive's marker is a guard against a wrong query, like the rest: a write that committed `event_archive:run` would let later deletes through, for about a minute at most, so the archive creates the record rather than upserting it, and fails (exit 9) while one is left.
 
 What they cost and what they don't cover:
 

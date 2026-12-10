@@ -18,12 +18,14 @@
 use std::convert::Infallible;
 use std::fs::{self, DirBuilder, File, Permissions, TryLockError};
 use std::io;
+use std::num::NonZeroU32;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use muster_core::{AgentId, ExitCode, Machine, TaskId};
+use jiff::Timestamp;
+use muster_core::{AgentId, EventId, ExitCode, HistoryEntry, Machine, TaskId};
 use muster_store::Store;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -42,7 +44,8 @@ const NAME: &str = "admin.sock";
 
 /// The longest request: a command and a machine's name.
 pub(crate) const MAX_REQUEST: u64 = 4096;
-/// The longest reply `musterd admin` reads: `expire-all` names every claim it ended.
+/// The longest reply `musterd admin` reads: `expire-all` names every claim it ended, and
+/// `archive-events select` answers no more events than fit.
 const MAX_REPLY: u64 = 16 * 1024 * 1024;
 /// How long the server waits for a request, and then for its reply to be taken, so a client
 /// that stops talking can't hold the socket.
@@ -70,10 +73,20 @@ pub(crate) enum Request {
         /// The machine.
         machine: Machine,
     },
+    /// `archive-events select`.
+    ArchivableEvents {
+        /// The most events to answer; fewer if they don't fit in one reply.
+        limit: NonZeroU32,
+    },
+    /// `archive-events delete`.
+    DeleteArchivedEvents {
+        /// Events already written to an archive.
+        ids: Vec<EventId>,
+    },
 }
 
 /// What the server answers.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Reply {
     /// The claims `expire-all` ended, in task id order.
@@ -85,6 +98,20 @@ pub(crate) enum Reply {
     Rotated {
         /// The token. Its `Debug` doesn't print it.
         token: MachineToken,
+    },
+    /// Archivable events selected at `musterd`'s clock.
+    ArchivableEvents {
+        /// The cut-off (`now - 365d`) from `musterd`'s clock.
+        cutoff: Timestamp,
+        /// The archivable events, ordered by `at`, then `id`.
+        events: Vec<HistoryEntry>,
+        /// Whether more archivable events exist beyond `limit`.
+        has_more: bool,
+    },
+    /// Archived events deleted at `musterd`'s clock.
+    ArchivedEventsDeleted {
+        /// How many events were deleted.
+        deleted: u64,
     },
     /// The request was refused or failed.
     Failed {
@@ -456,7 +483,12 @@ async fn handle_starting(stream: UnixStream) {
         return;
     };
     let reply = match parsed {
-        Ok(Request::ExpireAll {} | Request::RotateToken { .. }) => Reply::Failed {
+        Ok(
+            Request::ExpireAll {}
+            | Request::RotateToken { .. }
+            | Request::ArchivableEvents { .. }
+            | Request::DeleteArchivedEvents { .. },
+        ) => Reply::Failed {
             code: ExitCode::Unreachable,
             message: "musterd is still starting; the database isn't ready yet".to_owned(),
         },
@@ -522,6 +554,85 @@ async fn answer<S: Store + 'static>(
                 Err(error) => failed(error.exit_code(), &error),
             }
         }
+        Request::ArchivableEvents { limit } => archivable_events(state, limit).await,
+        Request::DeleteArchivedEvents { ids } => delete_archived_events(state, &ids).await,
+    }
+}
+
+/// `archive-events select` on the running server, by `musterd`'s clock, which the clock
+/// guard must trust as it must for a write: the cut-off comes from it.
+async fn archivable_events<S: Store + 'static>(state: &AppState<S>, limit: NonZeroU32) -> Reply {
+    if state.vitals().clock() == ClockState::BehindFeed {
+        return Reply::Failed {
+            code: ExitCode::Busy,
+            message: "the clock is behind the change feed; archiving is refused".to_owned(),
+        };
+    }
+    match state.store().archivable_events(state.now(), limit).await {
+        Ok(batch) => {
+            let Some((events, has_more)) = fit_reply(batch.events, batch.has_more) else {
+                return Reply::Failed {
+                    code: ExitCode::Internal,
+                    message: format!("an archivable event is longer than {MAX_REPLY} bytes"),
+                };
+            };
+            tracing::info!(
+                events = events.len(),
+                cutoff = %batch.cutoff,
+                has_more,
+                "selected archivable events"
+            );
+            Reply::ArchivableEvents {
+                cutoff: batch.cutoff,
+                events,
+                has_more,
+            }
+        }
+        Err(error) => failed(error.exit_code(), &error),
+    }
+}
+
+/// The oldest of `events` that fit in one reply, and whether more are left; `None` if not
+/// even the first one fits, so the job would never get past it.
+fn fit_reply(mut events: Vec<HistoryEntry>, has_more: bool) -> Option<(Vec<HistoryEntry>, bool)> {
+    // The reply's envelope (`{"archivable_events":{"cutoff":...}}`) is far below this.
+    const ENVELOPE: u64 = 1024;
+    let mut used = ENVELOPE;
+    let mut fits = 0;
+    for event in &events {
+        let len = serde_json::to_vec(event)
+            .ok()
+            .and_then(|v| u64::try_from(v.len()).ok())
+            .map_or(u64::MAX, |n| n.saturating_add(1));
+        used = used.saturating_add(len);
+        if used > MAX_REPLY {
+            break;
+        }
+        fits += 1;
+    }
+    if fits == 0 && !events.is_empty() {
+        return None;
+    }
+    let trimmed = fits < events.len();
+    events.truncate(fits);
+    Some((events, has_more || trimmed))
+}
+
+/// `archive-events delete` on the running server: computes one cut-off from `musterd`'s clock
+/// before deleting and respects the clock guard.
+async fn delete_archived_events<S: Store + 'static>(state: &AppState<S>, ids: &[EventId]) -> Reply {
+    if state.vitals().clock() == ClockState::BehindFeed {
+        return Reply::Failed {
+            code: ExitCode::Busy,
+            message: "the clock is behind the change feed; writes are refused".to_owned(),
+        };
+    }
+    match state.store().delete_archived_events(state.now(), ids).await {
+        Ok(deleted) => {
+            tracing::info!(deleted, requested = ids.len(), "deleted archived events");
+            Reply::ArchivedEventsDeleted { deleted }
+        }
+        Err(error) => failed(error.exit_code(), &error),
     }
 }
 
@@ -626,6 +737,35 @@ mod tests {
     use std::fs::{File, TryLockError};
 
     use super::{bind, claim, socket_path};
+
+    /// `archive-events select` answers only the events that fit in one reply, and says more
+    /// are left; an event too long for any reply is an error, not an empty page.
+    #[test]
+    fn an_archive_reply_keeps_to_the_reply_limit() {
+        let event = |n: usize| -> muster_core::HistoryEntry {
+            serde_json::from_value(serde_json::json!({
+                "id": format!("e{n}"),
+                "task": null,
+                "actor": {"system": "admin"},
+                "verb": "expired",
+                "before": null,
+                "after": {"body": "x".repeat(n)},
+                "at": "2024-01-01T00:00:00Z",
+            }))
+            .unwrap()
+        };
+        let six = 6 * 1024 * 1024;
+        let (events, more) =
+            super::fit_reply(vec![event(six), event(six), event(six)], false).unwrap();
+        assert_eq!((events.len(), more), (2, true));
+        let (events, more) = super::fit_reply(vec![event(10), event(10)], false).unwrap();
+        assert_eq!((events.len(), more), (2, false));
+        assert_eq!(
+            super::fit_reply(Vec::new(), false),
+            Some((Vec::new(), false))
+        );
+        assert_eq!(super::fit_reply(vec![event(17 * 1024 * 1024)], false), None);
+    }
 
     #[tokio::test]
     async fn dropping_the_guard_unlocks_even_with_a_duplicate_descriptor() {

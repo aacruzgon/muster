@@ -1,0 +1,681 @@
+#!/usr/bin/env python3
+"""Monthly Muster event archive and retention job (roadmap B3; docs/backup-and-recovery.md).
+
+Moves events older than 365 days (computed from `musterd`'s clock, excluding each task's
+newest event by `(task_rev, task_seq)` and its newest that records its status) into a dated,
+zstd-compressed, age-encrypted JSONL archive in `MUSTER_EXPORT_DIR` with a SHA-256 manifest,
+and only then deletes those events from SurrealDB via `musterd admin archive-events`.
+
+Crash-safety protocol (no loss and no duplicates across a crash at any point):
+  1. Acquire an exclusive lock on `.archive.lock` in `MUSTER_EXPORT_DIR`.
+  2. Recover `.archive-pending.json` if a prior run crashed:
+     - If both the recorded archive and manifest exist on disk with matching SHA-256,
+       the archive was durably published before the crash: complete the idempotent DB
+       delete for its recorded event ids and remove `.archive-pending.json`.
+     - Otherwise the crash happened before publication (and before any DB delete): remove
+       any incomplete archive/manifest and `.archive-pending.json`, leaving the DB intact.
+  3. Loop until no archivable events remain:
+     a. `musterd admin archive-events select --out <tmp> --limit <batch>` (read-only,
+        cut-off from `musterd`'s clock). Stop if count == 0.
+     b. Compress with `zstd` and encrypt with `age` to `MUSTER_AGE_RECIPIENT`; compute SHA-256.
+     c. Atomically write `.archive-pending.json` (fsynced), then install
+        `archive-<stamp>.jsonl.zst.age` (fsynced), then install
+        `archive-<stamp>.manifest.json` (fsynced).
+     d. Run `musterd admin archive-events delete --ids-file <tmp>` (one cut-off from
+        `musterd`'s clock before deleting; guarded by `append_only`).
+     e. Remove `.archive-pending.json` (and fsync `MUSTER_EXPORT_DIR`).
+"""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+from typing import Callable
+
+HEX_SECRET_RE = re.compile(r"[0-9a-fA-F]{64,}")
+AGE_RECIPIENT_RE = re.compile(r"^age1[0-9a-z]{50,}$")
+SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+PENDING_FILENAME = ".archive-pending.json"
+LOCK_FILENAME = ".archive.lock"
+DEFAULT_BATCH_SIZE = 1000
+
+
+class ArchiveError(Exception):
+    """Any configuration, selection, encryption, publication or deletion failure."""
+
+
+@dataclass(frozen=True)
+class Config:
+    export_dir: Path
+    age_recipient: str
+    musterd_bin: str
+    age_bin: str
+    zstd_bin: str
+    batch_size: int
+    musterd_config: Path | None
+    direct: bool
+
+
+def format_rfc3339(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def format_stamp(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+
+
+def redact_tokens(text: str) -> str:
+    """Redacts any run of 64+ hex digits (claim tokens, token hashes)."""
+    return HEX_SECRET_RE.sub("<redacted>", text)
+
+
+def validate_recipient(recipient: str) -> str:
+    recipient = recipient.strip()
+    if not recipient:
+        raise ArchiveError("MUSTER_AGE_RECIPIENT must be set to an age public key")
+    if recipient.startswith("AGE-SECRET-KEY-"):
+        raise ArchiveError(
+            "MUSTER_AGE_RECIPIENT holds a secret key; only the public key may be on the PC"
+        )
+    if not AGE_RECIPIENT_RE.match(recipient):
+        raise ArchiveError(
+            "MUSTER_AGE_RECIPIENT does not look like an age public key (expected age1...)"
+        )
+    return recipient
+
+
+def parse_positive_int(name: str, raw: str) -> int:
+    try:
+        value = int(raw.strip())
+    except ValueError as err:
+        raise ArchiveError(f"{name} must be a positive integer (got {raw!r})") from err
+    if value < 1:
+        raise ArchiveError(f"{name} must be >= 1 (got {value})")
+    return value
+
+
+def default_bin(candidates: list[Path], fallback: str) -> str:
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
+    return fallback
+
+
+def load_config(
+    env: dict[str, str] | None = None,
+    *,
+    direct: bool = False,
+    musterd_config: Path | None = None,
+) -> Config:
+    source = os.environ if env is None else env
+    home = Path(source.get("HOME") or str(Path.home()))
+
+    raw_export_dir = source.get("MUSTER_EXPORT_DIR", "").strip()
+    if raw_export_dir:
+        export_dir = Path(os.path.expanduser(raw_export_dir))
+        if not export_dir.is_absolute():
+            export_dir = home / export_dir
+    else:
+        export_dir = home / ".local" / "share" / "muster" / "exports"
+
+    recipient = validate_recipient(source.get("MUSTER_AGE_RECIPIENT", ""))
+    musterd_bin = source.get("MUSTER_MUSTERD_BIN", "").strip() or default_bin(
+        [home / ".local" / "bin" / "musterd"], "musterd"
+    )
+    age_bin = source.get("MUSTER_AGE_BIN", "").strip() or "age"
+    zstd_bin = source.get("MUSTER_ZSTD_BIN", "").strip() or "zstd"
+    batch_size = parse_positive_int(
+        "MUSTER_ARCHIVE_BATCH_SIZE",
+        source.get("MUSTER_ARCHIVE_BATCH_SIZE", str(DEFAULT_BATCH_SIZE)),
+    )
+
+    cfg_path = musterd_config
+    if cfg_path is None:
+        raw_cfg = source.get("MUSTER_CONFIG", "").strip()
+        if raw_cfg:
+            cfg_path = Path(os.path.expanduser(raw_cfg))
+
+    return Config(
+        export_dir=export_dir,
+        age_recipient=recipient,
+        musterd_bin=musterd_bin,
+        age_bin=age_bin,
+        zstd_bin=zstd_bin,
+        batch_size=batch_size,
+        musterd_config=cfg_path,
+        direct=direct,
+    )
+
+
+def fsync_dir(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def write_all_fd(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        written = os.write(fd, view)
+        if written <= 0:
+            raise OSError("short write returned 0 bytes")
+        view = view[written:]
+
+
+def atomic_write_json(dest: Path, data: object) -> None:
+    payload = (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    partial = dest.parent / f".{dest.name}.partial.{os.getpid()}"
+    try:
+        fd = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            write_all_fd(fd, payload)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.chmod(partial, 0o600)
+        os.replace(partial, dest)
+        fsync_dir(dest.parent)
+    except BaseException:
+        try:
+            partial.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def atomic_install_file(src: Path, dest: Path) -> None:
+    """Copies `src` into `dest.parent` as a mode-0600 partial file, fsyncs, and renames."""
+    partial = dest.parent / f".{dest.name}.partial.{os.getpid()}"
+    try:
+        fd = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with src.open("rb") as in_fh:
+                while True:
+                    chunk = in_fh.read(1 << 20)
+                    if not chunk:
+                        break
+                    write_all_fd(fd, chunk)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.chmod(partial, 0o600)
+        os.replace(partial, dest)
+        fsync_dir(dest.parent)
+    except BaseException:
+        try:
+            partial.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def compress_and_encrypt(
+    src: Path,
+    dest: Path,
+    *,
+    recipient: str,
+    zstd_bin: str,
+    age_bin: str,
+) -> str:
+    """Compresses `src` with zstd and encrypts it with age to `dest` (mode 0600).
+
+    Returns the lowercase hex SHA-256 of the written ciphertext.
+    """
+    fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.close(fd)
+    os.chmod(dest, 0o600)
+
+    zstd_cmd = [zstd_bin, "-q", "-c", str(src)]
+    age_cmd = [age_bin, "-r", recipient, "-o", str(dest)]
+
+    try:
+        zstd_proc = subprocess.Popen(
+            zstd_cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+    except OSError as err:
+        raise ArchiveError(f"cannot run {zstd_bin}: {err}") from err
+
+    try:
+        age_proc = subprocess.Popen(
+            age_cmd,
+            stdin=zstd_proc.stdout,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+    except OSError as err:
+        zstd_proc.kill()
+        zstd_proc.wait()
+        raise ArchiveError(f"cannot run {age_bin}: {err}") from err
+
+    assert zstd_proc.stdout is not None
+    zstd_proc.stdout.close()
+
+    age_out, age_err = age_proc.communicate()
+    if zstd_proc.stderr is not None:
+        zstd_err = zstd_proc.stderr.read()
+        zstd_proc.stderr.close()
+    else:
+        zstd_err = b""
+    zstd_rc = zstd_proc.wait()
+
+    if zstd_rc != 0:
+        msg = redact_tokens(zstd_err.decode("utf-8", errors="replace").strip())
+        raise ArchiveError(f"zstd compression failed (exit {zstd_rc}): {msg}")
+    if age_proc.returncode != 0:
+        msg = redact_tokens((age_err or age_out).decode("utf-8", errors="replace").strip())
+        raise ArchiveError(f"age encryption failed (exit {age_proc.returncode}): {msg}")
+
+    os.chmod(dest, 0o600)
+    return sha256_file(dest)
+
+
+def _musterd_base_cmd(cfg: Config) -> list[str]:
+    cmd = [cfg.musterd_bin]
+    if cfg.musterd_config is not None:
+        cmd.extend(["--config", str(cfg.musterd_config)])
+    cmd.extend(["admin", "archive-events"])
+    return cmd
+
+
+def run_select(cfg: Config, out_jsonl: Path) -> tuple[str, int, bool]:
+    """Calls `musterd admin archive-events select` and returns `(cutoff, count, has_more)`."""
+    cmd = _musterd_base_cmd(cfg) + [
+        "select",
+        "--out",
+        str(out_jsonl),
+        "--limit",
+        str(cfg.batch_size),
+    ]
+    if cfg.direct:
+        cmd.append("--direct")
+    try:
+        proc = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError as err:
+        raise ArchiveError(f"cannot run {cfg.musterd_bin}: {err}") from err
+    if proc.returncode != 0:
+        detail = redact_tokens((proc.stderr or proc.stdout or "").strip())
+        raise ArchiveError(
+            f"musterd admin archive-events select failed (exit {proc.returncode}): {detail}"
+        )
+    try:
+        summary = json.loads(proc.stdout.strip())
+    except json.JSONDecodeError as err:
+        raise ArchiveError(f"unexpected JSON from archive-events select: {err}") from err
+    cutoff = summary.get("cutoff")
+    count = summary.get("count")
+    has_more = summary.get("has_more")
+    if (
+        not isinstance(cutoff, str)
+        or not cutoff
+        or not isinstance(count, int)
+        or isinstance(count, bool)
+        or count < 0
+        or not isinstance(has_more, bool)
+    ):
+        raise ArchiveError(f"malformed select summary: {summary!r}")
+    return cutoff, count, has_more
+
+
+def run_delete(cfg: Config, event_ids: list[str], work_dir: Path) -> int:
+    """Calls `musterd admin archive-events delete` and returns the deleted count."""
+    ids_path = work_dir / "delete-ids.json"
+    atomic_write_json(ids_path, event_ids)
+    cmd = _musterd_base_cmd(cfg) + ["delete", "--ids-file", str(ids_path)]
+    if cfg.direct:
+        cmd.append("--direct")
+    try:
+        proc = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError as err:
+        raise ArchiveError(f"cannot run {cfg.musterd_bin}: {err}") from err
+    if proc.returncode != 0:
+        detail = redact_tokens((proc.stderr or proc.stdout or "").strip())
+        raise ArchiveError(
+            f"musterd admin archive-events delete failed (exit {proc.returncode}): {detail}"
+        )
+    try:
+        summary = json.loads(proc.stdout.strip())
+    except json.JSONDecodeError as err:
+        raise ArchiveError(f"unexpected JSON from archive-events delete: {err}") from err
+    deleted = summary.get("deleted")
+    if not isinstance(deleted, int) or isinstance(deleted, bool) or deleted < 0:
+        raise ArchiveError(f"malformed delete summary: {summary!r}")
+    return deleted
+
+
+def parse_selected_jsonl(path: Path, expected_count: int) -> tuple[list[str], str, str]:
+    """Validates selected JSONL events and returns `(event_ids, first_at, last_at)`."""
+    event_ids: list[str] = []
+    first_at = ""
+    last_at = ""
+    with path.open("r", encoding="utf-8") as fh:
+        for line_no, raw_line in enumerate(fh, start=1):
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError as err:
+                raise ArchiveError(f"invalid JSON in {path} line {line_no}: {err}") from err
+            if not isinstance(obj, dict):
+                raise ArchiveError(f"non-object event in {path} line {line_no}")
+            ev_id = obj.get("id")
+            ev_at = obj.get("at")
+            if not isinstance(ev_id, str) or not ev_id:
+                raise ArchiveError(f"missing event id in {path} line {line_no}")
+            if not isinstance(ev_at, str) or not ev_at:
+                raise ArchiveError(f"missing event timestamp in {path} line {line_no}")
+            event_ids.append(ev_id)
+            if not first_at:
+                first_at = ev_at
+            last_at = ev_at
+    if len(event_ids) != expected_count:
+        raise ArchiveError(
+            f"selected event count mismatch: summary said {expected_count}, "
+            f"JSONL held {len(event_ids)}"
+        )
+    return event_ids, first_at, last_at
+
+
+def _safe_child(export_dir: Path, name: object, field: str) -> Path:
+    if not isinstance(name, str) or not SAFE_FILENAME_RE.match(name) or name in (".", ".."):
+        raise ArchiveError(f"invalid filename in {PENDING_FILENAME} field {field!r}: {name!r}")
+    return export_dir / name
+
+
+def _is_regular_file(path: Path) -> bool:
+    return path.exists() and not path.is_symlink() and path.is_file()
+
+
+def _published_archive_matches(
+    archive_path: Path,
+    manifest_path: Path,
+    *,
+    expected_file: str,
+    expected_sha256: str,
+) -> bool:
+    if not (_is_regular_file(archive_path) and _is_regular_file(manifest_path)):
+        return False
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    if not isinstance(manifest, dict):
+        return False
+    if manifest.get("file") != expected_file or manifest.get("sha256") != expected_sha256:
+        return False
+    return sha256_file(archive_path) == expected_sha256
+
+
+def recover_pending(cfg: Config, work_dir: Path) -> int | None:
+    """Recovers from a prior crash recorded in `.archive-pending.json`.
+
+    Returns:
+      - `None` if no pending checkpoint existed;
+      - the deleted event count (>= 0) if a published archive's DB delete was completed;
+      - `0` if an unpublished partial write was cleaned up (leaving DB untouched).
+    """
+    pending_path = cfg.export_dir / PENDING_FILENAME
+    if not pending_path.exists():
+        return None
+    if pending_path.is_symlink() or not pending_path.is_file():
+        raise ArchiveError(f"{pending_path} is not a regular file")
+
+    try:
+        pending = json.loads(pending_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as err:
+        raise ArchiveError(f"cannot read {pending_path}: {err}") from err
+    if not isinstance(pending, dict):
+        raise ArchiveError(f"malformed {pending_path}: expected JSON object")
+
+    archive_file = pending.get("archive_file")
+    manifest_file = pending.get("manifest_file")
+    expected_sha = pending.get("sha256")
+    event_ids = pending.get("event_ids")
+
+    archive_path = _safe_child(cfg.export_dir, archive_file, "archive_file")
+    manifest_path = _safe_child(cfg.export_dir, manifest_file, "manifest_file")
+    if not isinstance(expected_sha, str) or not expected_sha:
+        raise ArchiveError(f"malformed {pending_path}: missing sha256")
+    if not isinstance(event_ids, list) or not all(
+        isinstance(ev_id, str) and ev_id for ev_id in event_ids
+    ):
+        raise ArchiveError(f"malformed {pending_path}: invalid event_ids")
+
+    assert isinstance(archive_file, str)
+    if _is_regular_file(manifest_path):
+        if not _published_archive_matches(
+            archive_path,
+            manifest_path,
+            expected_file=archive_file,
+            expected_sha256=expected_sha,
+        ):
+            raise ArchiveError(
+                f"published archive {archive_path} / {manifest_path} does not match "
+                f"{PENDING_FILENAME}; refusing to discard or delete"
+            )
+        # Archive + manifest are already durably published: complete the DB delete
+        # idempotently without writing a duplicate archive.
+        deleted = run_delete(cfg, event_ids, work_dir)
+        pending_path.unlink()
+        fsync_dir(cfg.export_dir)
+        return deleted
+
+    # Crash happened before manifest publication (so before DB delete ever ran): remove any
+    # incomplete archive file and the checkpoint, leaving the database intact.
+    if _is_regular_file(archive_path):
+        archive_path.unlink()
+    pending_path.unlink()
+    fsync_dir(cfg.export_dir)
+    return 0
+
+
+def next_archive_names(export_dir: Path, base_time: datetime) -> tuple[str, str, datetime]:
+    """Returns unique `(archive_name, manifest_name, stamp_dt)` in `export_dir`."""
+    dt = base_time.astimezone(timezone.utc)
+    while True:
+        stamp = format_stamp(dt)
+        archive_name = f"archive-{stamp}.jsonl.zst.age"
+        manifest_name = f"archive-{stamp}.manifest.json"
+        if not (export_dir / archive_name).exists() and not (export_dir / manifest_name).exists():
+            return archive_name, manifest_name, dt
+        dt += timedelta(seconds=1)
+
+
+def run_archive(
+    cfg: Config,
+    now: datetime | None = None,
+    *,
+    on_stage: Callable[[str], None] | None = None,
+) -> dict[str, object]:
+    """Executes one complete crash-safe archive run.
+
+    `on_stage`, if provided (used by tests to inject failures at exact protocol boundaries),
+    is called with: `"after_pending"`, `"after_archive"`, `"after_manifest"`, `"after_delete"`.
+    """
+    cfg.export_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(cfg.export_dir, 0o700)
+
+    lock_path = cfg.export_dir / LOCK_FILENAME
+    lock_fd = os.open(lock_path, os.O_WRONLY | os.O_CREAT, 0o600)
+    try:
+        os.chmod(lock_path, 0o600)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as err:
+            raise ArchiveError(
+                f"another archive run holds {lock_path}; refusing to overlap"
+            ) from err
+
+        work_dir = Path(tempfile.mkdtemp(prefix="muster-archive-"))
+        os.chmod(work_dir, 0o700)
+        try:
+            recovered_deleted = recover_pending(cfg, work_dir)
+
+            manifests: list[dict[str, object]] = []
+            total_archived = 0
+            total_deleted = recovered_deleted or 0
+            stamp_cursor = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+            pending_path = cfg.export_dir / PENDING_FILENAME
+
+            while True:
+                raw_jsonl = work_dir / "selected.jsonl"
+                cutoff, count, has_more = run_select(cfg, raw_jsonl)
+                if count == 0:
+                    break
+
+                event_ids, first_at, last_at = parse_selected_jsonl(raw_jsonl, count)
+                archive_name, manifest_name, stamp_dt = next_archive_names(
+                    cfg.export_dir, stamp_cursor
+                )
+                stamp_cursor = stamp_dt + timedelta(seconds=1)
+
+                encrypted_tmp = work_dir / archive_name
+                digest = compress_and_encrypt(
+                    raw_jsonl,
+                    encrypted_tmp,
+                    recipient=cfg.age_recipient,
+                    zstd_bin=cfg.zstd_bin,
+                    age_bin=cfg.age_bin,
+                )
+
+                manifest: dict[str, object] = {
+                    "kind": "event_archive",
+                    "time": format_rfc3339(stamp_dt),
+                    "cutoff": cutoff,
+                    "file": archive_name,
+                    "events": count,
+                    "first_event_at": first_at,
+                    "last_event_at": last_at,
+                    "sha256": digest,
+                }
+                pending_record: dict[str, object] = {
+                    "archive_file": archive_name,
+                    "manifest_file": manifest_name,
+                    "sha256": digest,
+                    "cutoff": cutoff,
+                    "event_ids": event_ids,
+                }
+
+                # Phase 1: record checkpoint, then durably install encrypted archive + manifest
+                # BEFORE deleting anything from the live database.
+                atomic_write_json(pending_path, pending_record)
+                if on_stage is not None:
+                    on_stage("after_pending")
+
+                archive_dest = cfg.export_dir / archive_name
+                manifest_dest = cfg.export_dir / manifest_name
+                atomic_install_file(encrypted_tmp, archive_dest)
+                if on_stage is not None:
+                    on_stage("after_archive")
+
+                atomic_write_json(manifest_dest, manifest)
+                if on_stage is not None:
+                    on_stage("after_manifest")
+
+                # Phase 2: delete only the events just durably archived.
+                deleted = run_delete(cfg, event_ids, work_dir)
+                if on_stage is not None:
+                    on_stage("after_delete")
+
+                # Phase 3: clear checkpoint once DB delete succeeded.
+                pending_path.unlink()
+                fsync_dir(cfg.export_dir)
+
+                manifests.append(manifest)
+                total_archived += count
+                total_deleted += deleted
+
+                if not has_more:
+                    break
+
+            return {
+                "recovered_deleted": recovered_deleted,
+                "archived_events": total_archived,
+                "deleted_events": total_deleted,
+                "archives": manifests,
+            }
+        finally:
+            try:
+                for entry in work_dir.iterdir():
+                    entry.unlink(missing_ok=True)
+                work_dir.rmdir()
+            except OSError:
+                pass
+    finally:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Archive Muster events older than 365 days and delete them from SurrealDB."
+    )
+    parser.add_argument(
+        "--direct",
+        action="store_true",
+        help="Pass --direct to musterd admin archive-events (requires musterd stopped).",
+    )
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=None,
+        help="Path to musterd.toml (forwarded to musterd --config).",
+    )
+    args = parser.parse_args(argv)
+
+    try:
+        cfg = load_config(direct=args.direct, musterd_config=args.config)
+        result = run_archive(cfg)
+    except ArchiveError as err:
+        print(f"archive-events: {err}", file=sys.stderr)
+        return 1
+
+    archives = result["archives"]
+    assert isinstance(archives, list)
+    print(
+        f"archive-events: archived {result['archived_events']} event(s) in "
+        f"{len(archives)} file(s), deleted {result['deleted_events']} event(s)"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

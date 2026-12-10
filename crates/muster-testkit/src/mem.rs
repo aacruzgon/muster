@@ -65,10 +65,11 @@ use muster_core::{
     decide_expiry, decide_holder_action, decide_renewal, transition,
 };
 use muster_store::{
-    AgentReport, BlockRequest, ChangeSet, ClaimGranted, ClaimRequest, ClaimTarget, CloseRequest,
-    DatabaseStatus, EditGuard, ExpiredLease, ExportSnapshot, Missing, NewNote, NewTask, ReadyQuery,
-    Renewed, Respond, SchemaVersion, SearchHit, Store, StoreError, StoreResult, StoredResponse,
-    TaskFilter, TaskPatch, TaskSnapshot, WriteContext, Written,
+    AgentReport, ArchivableEvents, BlockRequest, ChangeSet, ClaimGranted, ClaimRequest,
+    ClaimTarget, CloseRequest, DatabaseStatus, EditGuard, ExpiredLease, ExportSnapshot, Missing,
+    NewNote, NewTask, ReadyQuery, Renewed, Respond, SchemaVersion, SearchHit, Store, StoreError,
+    StoreResult, StoredResponse, TaskFilter, TaskPatch, TaskSnapshot, WriteContext, Written,
+    event_archive_cutoff,
 };
 use serde_json::{Map, Value, json};
 
@@ -1218,6 +1219,48 @@ fn count(n: u32) -> StoreResult<usize> {
     usize::try_from(n).map_err(|_| Internal::Exhausted("a count").into())
 }
 
+/// Per task, the place of its newest event among those `counts` takes.
+fn newest_positions(
+    events: &[StoredEvent],
+    counts: impl Fn(EventVerb) -> bool,
+) -> BTreeMap<&TaskId, HistoryPosition> {
+    let mut newest = BTreeMap::new();
+    for task in events
+        .iter()
+        .filter(|e| counts(e.entry.verb))
+        .filter_map(|e| e.entry.task.as_ref())
+    {
+        newest
+            .entry(&task.id)
+            .and_modify(|p: &mut HistoryPosition| *p = (*p).max(task.position))
+            .or_insert(task.position);
+    }
+    newest
+}
+
+/// The events the archive keeps whatever their age: each task's newest, and its newest that
+/// records its status.
+struct Anchors<'a> {
+    newest: BTreeMap<&'a TaskId, HistoryPosition>,
+    status: BTreeMap<&'a TaskId, HistoryPosition>,
+}
+
+impl<'a> Anchors<'a> {
+    fn of(events: &'a [StoredEvent]) -> Self {
+        Self {
+            newest: newest_positions(events, |_| true),
+            status: newest_positions(events, EventVerb::records_status),
+        }
+    }
+
+    fn keeps(&self, entry: &HistoryEntry) -> bool {
+        entry.task.as_ref().is_some_and(|t| {
+            self.newest.get(&t.id) == Some(&t.position)
+                || self.status.get(&t.id) == Some(&t.position)
+        })
+    }
+}
+
 #[expect(
     clippy::unused_async_trait_impl,
     reason = "MemStore does no I/O: every method finishes at once, but the trait's methods are async (rust-style rule 15)"
@@ -1360,6 +1403,50 @@ impl Store for MemStore {
             links,
             notes,
         })
+    }
+
+    async fn archivable_events(
+        &self,
+        now: Timestamp,
+        limit: NonZeroU32,
+    ) -> StoreResult<ArchivableEvents> {
+        let cutoff = event_archive_cutoff(now);
+        let st = self.lock();
+        let anchors = Anchors::of(&st.events);
+        let mut events: Vec<HistoryEntry> = st
+            .events
+            .iter()
+            .map(|e| &e.entry)
+            .filter(|e| e.at < cutoff && !anchors.keeps(e))
+            .cloned()
+            .collect();
+        events.sort_by(|a, b| a.at.cmp(&b.at).then_with(|| a.id.cmp(&b.id)));
+        let wanted = count(limit.get())?;
+        let has_more = events.len() > wanted;
+        events.truncate(wanted);
+        Ok(ArchivableEvents {
+            cutoff,
+            events,
+            has_more,
+        })
+    }
+
+    async fn delete_archived_events(&self, now: Timestamp, ids: &[EventId]) -> StoreResult<u64> {
+        let cutoff = event_archive_cutoff(now);
+        let targets: BTreeSet<&EventId> = ids.iter().collect();
+        let mut st = self.lock();
+        let anchors = Anchors::of(&st.events);
+        if let Some(kept) = st
+            .events
+            .iter()
+            .map(|e| &e.entry)
+            .find(|e| targets.contains(&e.id) && (e.at >= cutoff || anchors.keeps(e)))
+        {
+            return Err(StoreError::Retained(kept.id.clone()));
+        }
+        let before = st.events.len();
+        st.events.retain(|e| !targets.contains(&e.entry.id));
+        u64::try_from(before - st.events.len()).map_err(|_| Internal::Exhausted("a count").into())
     }
 
     async fn create_task(

@@ -86,16 +86,21 @@ fn the_admin_migrates_and_the_schema_applies_twice_cleanly() {
             return;
         };
         let report = migrate::migrate(&admin).await.unwrap();
-        assert_eq!(report.applied, [SchemaVersion(1), SchemaVersion(2)]);
+        assert_eq!(
+            report.applied,
+            [SchemaVersion(1), SchemaVersion(2), SchemaVersion(3)]
+        );
         let report = migrate::migrate(&admin).await.unwrap();
         assert_eq!(report.applied, []);
-        assert_eq!(report.before, Some(SchemaVersion(2)));
+        assert_eq!(report.before, Some(SchemaVersion(3)));
 
-        // Both files themselves, a second time, through root, into the STRICT database.
+        // The files themselves, a second time, through root, into the STRICT database.
         let initial = server.sql(MIGRATIONS[0].text()).await.unwrap();
         assert_eq!(initial.len(), 102);
         let status_index = server.sql(MIGRATIONS[1].text()).await.unwrap();
         assert_eq!(status_index.len(), 1);
+        let event_archive = server.sql(MIGRATIONS[2].text()).await.unwrap();
+        assert_eq!(event_archive.len(), 3);
 
         let res = server
             .sql("INFO FOR DB; SELECT VALUE name FROM schema_migration ORDER BY id;")
@@ -103,14 +108,17 @@ fn the_admin_migrates_and_the_schema_applies_twice_cleanly() {
             .unwrap();
         let info = &res[0];
         let tables = info["tables"].as_object().unwrap();
-        assert_eq!(tables.len(), 13);
+        assert_eq!(tables.len(), 14);
         assert!(
             tables
                 .values()
                 .all(|d| d.as_str().unwrap().contains(" SCHEMAFULL ")),
             "{tables:?}"
         );
-        assert_eq!(res[1], json!(["0001_init", "0002_task_status_first"]));
+        assert_eq!(
+            res[1],
+            json!(["0001_init", "0002_task_status_first", "0003_event_archive"])
+        );
 
         // The editor serves on it; its clock guard reads the feed, and the schema is the one
         // this binary expects.
@@ -152,7 +160,7 @@ fn a_database_migrated_by_a_newer_musterd_is_refused() {
         };
         // A newer binary's migration, recorded.
         server
-            .sql("CREATE schema_migration:3 SET name = '0003_future', applied_at = time::now();")
+            .sql("CREATE schema_migration:4 SET name = '0004_future', applied_at = time::now();")
             .await
             .unwrap();
         let e = migrate::migrate(&admin).await.unwrap_err();
@@ -160,8 +168,8 @@ fn a_database_migrated_by_a_newer_musterd_is_refused() {
             matches!(
                 e,
                 MigrateError::DatabaseNewer {
-                    database: SchemaVersion(3),
-                    binary: SchemaVersion(2),
+                    database: SchemaVersion(4),
+                    binary: SchemaVersion(3),
                 }
             ),
             "{e:?}"
@@ -178,8 +186,8 @@ fn a_database_migrated_by_a_newer_musterd_is_refused() {
             matches!(
                 source.downcast_ref::<WrongSchemaVersion>(),
                 Some(WrongSchemaVersion::Newer {
-                    database: SchemaVersion(3),
-                    binary: SchemaVersion(2)
+                    database: SchemaVersion(4),
+                    binary: SchemaVersion(3)
                 })
             ),
             "{source:?}"
@@ -204,7 +212,7 @@ fn an_unmigrated_database_is_refused() {
             matches!(
                 source.downcast_ref::<WrongSchemaVersion>(),
                 Some(WrongSchemaVersion::NotMigrated {
-                    binary: SchemaVersion(2)
+                    binary: SchemaVersion(3)
                 })
             ),
             "{source:?}"
@@ -262,7 +270,7 @@ fn a_wrong_schema_version_is_told_from_a_transient_failure() {
         let _ = migrate::migrate(&admin).await.unwrap();
         assert!(matches!(migrate::check_version(&conn).await, Ok(Ok(()))));
         server
-            .sql("CREATE schema_migration:3 SET name = '0003_future', applied_at = time::now();")
+            .sql("CREATE schema_migration:4 SET name = '0004_future', applied_at = time::now();")
             .await
             .unwrap();
         let e = SurrealStore::open(as_user(&server, &musterd))
@@ -662,7 +670,7 @@ fn refused(result: Result<Vec<serde_json::Value>, SurrealError>, why: &str) {
 /// The schema's guards hold against `musterd` itself, as the editor role signs in
 /// (docs/data-model.md, "Database guards"; review Q3).
 #[test]
-fn the_guards_refuse_musterd_a_task_delete_and_an_event_update_or_early_delete() {
+fn the_guards_refuse_musterd_a_task_delete_and_an_event_update_or_delete() {
     run(|| async {
         let Some((server, _admin, musterd)) = migrated().await else {
             return;
@@ -735,16 +743,22 @@ fn the_guards_refuse_musterd_a_task_delete_and_an_event_update_or_early_delete()
         let verbs = server.sql("SELECT VALUE verb FROM event").await.unwrap();
         assert!(verbs[0].as_array().unwrap().iter().all(|v| v == "expired"));
 
-        // An event past the retention is deleted, alone or as the archive job deletes them.
-        as_musterd("DELETE event:old").await.unwrap();
-        as_musterd("DELETE event WHERE at < time::now() - 365d")
-            .await
-            .unwrap();
+        // An event past the retention isn't deleted either, alone or all together: only the
+        // archive's delete is allowed, which tests/archive.rs runs.
+        for delete in [
+            "DELETE event:old",
+            "DELETE event WHERE at < time::now() - 365d",
+        ] {
+            refused(
+                server.sql_as(&musterd, delete).await,
+                "events are append-only",
+            );
+        }
         let left = server
             .sql("SELECT VALUE record::id(id) FROM event ORDER BY id")
             .await
             .unwrap();
-        assert_eq!(left[0], json!(["future", "now", "young"]));
+        assert_eq!(left[0], json!(["future", "now", "old", "old2", "young"]));
     });
 }
 
@@ -783,7 +797,7 @@ fn a_strict_database_takes_the_schema_and_refuses_a_misspelled_table() {
             refused(server.sql_as(&musterd, misspelled).await, "does not exist");
         }
         let tables = &server.sql("INFO FOR DB").await.unwrap()[0]["tables"];
-        assert_eq!(tables.as_object().unwrap().len(), 13, "{tables}");
+        assert_eq!(tables.as_object().unwrap().len(), 14, "{tables}");
         // The correctly spelled edge works.
         server
             .sql_as(&musterd, "RELATE task:['uwb', 1]->blocks->task:['uwb', 2]")
@@ -823,8 +837,22 @@ fn drift_cases() -> Vec<DriftCase> {
         ),
         (
             "REMOVE EVENT append_only ON event",
-            "DEFINE EVENT append_only ON event WHEN $event = 'UPDATE' OR \
-             ($event = 'DELETE' AND $before.at > time::now() - 365d) \
+            "DEFINE EVENT append_only ON event WHEN $event = 'UPDATE' OR ($event = 'DELETE' AND \
+             !($before.at < event_archive:run.cutoff \
+             AND event_archive:run.cutoff <= time::now() - 365d \
+             AND event_archive:run.cutoff > time::now() - 365d - 1m \
+             AND ($before.task = NONE OR (\
+             (SELECT VALUE id FROM event WHERE task = $before.task \
+             AND (task_rev > $before.task_rev \
+             OR (task_rev = $before.task_rev AND task_seq > $before.task_seq)) LIMIT 1) != [] \
+             AND ($before.verb NOT IN ['created', 'claimed', 'revived', 'released', 'expired', \
+             'closed', 'blocked', 'unblocked', 'reopened'] \
+             OR (SELECT VALUE id FROM event WHERE task = $before.task \
+             AND verb IN ['created', 'claimed', 'revived', 'released', 'expired', 'closed', \
+             'blocked', 'unblocked', 'reopened'] \
+             AND (task_rev > $before.task_rev \
+             OR (task_rev = $before.task_rev AND task_seq > $before.task_seq)) LIMIT 1) \
+             != []))))) \
              THEN { THROW 'events are append-only' }",
             DefinitionKind::Event,
             Some("event"),

@@ -200,6 +200,6 @@ pub(crate) async fn command(
             )
         }
         Reply::Failed { code, message } => Err(AdminError::Refused { code, message }),
-        Reply::Expired { .. } => Err(SocketError::Mismatched.into()),
+        _ => Err(SocketError::Mismatched.into()),
     }
 }

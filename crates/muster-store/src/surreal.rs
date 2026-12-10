@@ -42,9 +42,9 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use jiff::Timestamp;
 use muster_core::{
-    ClaimToken, ClockCheck, HistoryEntry, InvariantViolation, Lease, Link, Note, NoteKind, Project,
-    ProjectKey, ProjectName, RepoMatch, SearchText, Subscription, Task, TaskId, Versionstamp,
-    check_clock,
+    ClaimToken, ClockCheck, EventId, HistoryEntry, InvariantViolation, Lease, Link, Note, NoteKind,
+    Project, ProjectKey, ProjectName, RepoMatch, SearchText, Subscription, Task, TaskId,
+    Versionstamp, check_clock,
 };
 use surrealdb::Surreal;
 use surrealdb::engine::any::{self, Any};
@@ -54,10 +54,11 @@ use surrealdb::types::{AuthError, Datetime, NotAllowedError, QueryError, Surreal
 use tokio::time::{Instant, timeout, timeout_at};
 
 use crate::{
-    AgentReport, BlockRequest, ChangeSet, ClaimGranted, ClaimRequest, CloseRequest, DatabaseStatus,
-    EditGuard, ExpiredLease, ExportSnapshot, NewNote, NewTask, ReadyQuery, Renewed, Respond,
-    SearchHit, Store, StoreError, StoreResult, TaskFilter, TaskPatch, TaskSnapshot, WriteContext,
-    Written, claim, export, feed, lifecycle, meta, read, request, write,
+    AgentReport, ArchivableEvents, BlockRequest, ChangeSet, ClaimGranted, ClaimRequest,
+    CloseRequest, DatabaseStatus, EditGuard, ExpiredLease, ExportSnapshot, NewNote, NewTask,
+    ReadyQuery, Renewed, Respond, SearchHit, Store, StoreError, StoreResult, TaskFilter, TaskPatch,
+    TaskSnapshot, WriteContext, Written, archive, claim, export, feed, lifecycle, meta, read,
+    request, write,
 };
 
 /// The machine recorded on events `musterd` makes itself, with no request behind them: the
@@ -1721,6 +1722,18 @@ impl Store for SurrealStore {
         export::export(self).await
     }
 
+    async fn archivable_events(
+        &self,
+        now: Timestamp,
+        limit: NonZeroU32,
+    ) -> StoreResult<ArchivableEvents> {
+        archive::archivable_events(self, now, limit).await
+    }
+
+    async fn delete_archived_events(&self, now: Timestamp, ids: &[EventId]) -> StoreResult<u64> {
+        archive::delete_archived_events(self, now, ids).await
+    }
+
     async fn create_task(
         &self,
         ctx: &WriteContext,
@@ -2651,7 +2664,7 @@ pub(crate) mod tests {
             let _ = migrate::migrate(&conn).await.unwrap();
             let raw = raw_conn(&conn);
             raw.run(Stmt::new(
-                "CREATE schema_migration:3 SET name = '0003_future', applied_at = time::now()",
+                "CREATE schema_migration:4 SET name = '0004_future', applied_at = time::now()",
             ))
             .await
             .unwrap();
@@ -2662,14 +2675,14 @@ pub(crate) mod tests {
                 matches!(
                     refusal(&e),
                     migrate::WrongSchemaVersion::Newer {
-                        database: crate::SchemaVersion(3),
-                        binary: crate::SchemaVersion(2),
+                        database: crate::SchemaVersion(4),
+                        binary: crate::SchemaVersion(3),
                     }
                 ),
                 "{e:?}"
             );
             raw.run(Stmt::new(
-                "DELETE schema_migration:3; UPDATE schema_migration:1 SET name = '0001_other'",
+                "DELETE schema_migration:4; UPDATE schema_migration:1 SET name = '0001_other'",
             ))
             .await
             .unwrap();
@@ -3149,7 +3162,10 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
             let names: Vec<String> = res.take(0).unwrap();
-            assert_eq!(names, ["0001_init", "0002_task_status_first"]);
+            assert_eq!(
+                names,
+                ["0001_init", "0002_task_status_first", "0003_event_archive"]
+            );
             let denied = conn
                 .run_text("DEFINE USER intruder ON DATABASE PASSWORD 'x' ROLES OWNER")
                 .await;
