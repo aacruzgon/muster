@@ -78,6 +78,7 @@ Ported from [spike P0.1](spikes/p0-1.md) and its audit, to S2 and S3, against `s
 - **`contend`** runs 1 to N claimers at once, each `muster claim --project <p> --json` in a loop, closing what it wins, and records each claim's time and exit code: the Busy rate (exit 5) and the claims that took longer than 1 second, the CLI's attempt before it became 2.5 seconds (issues [#90](https://github.com/aacruzgon/muster/issues/90) and [#94](https://github.com/aacruzgon/muster/issues/94)). Each claimer count races on a fresh project.
 - **`mixed`** runs `--clients` clients (8) for `--duration` seconds, each drawing operations by the weights in `--mix` on random `--project`s: `ready`, `show`, `list` of live tasks and of every task, claim of the next ready task then close, a note, and searches of one or two common words in one project and across every project. `--think` adds a mean think time between a client's operations; without it they run as fast as the server answers. `--cgroup NAME=PATH`, run on the server host with each process in a unit of its own, samples that cgroup every second and records the peaks of its charged memory, `anon`, working set (as `muster doctor` counts it), swap and resident size, and `memory.peak` at the end ([issue #106](https://github.com/aacruzgon/muster/issues/106)).
 - **`links`** runs `--agents` agents (8), each in its own project, looping: claim the next ready task, `--links` links from it to other ready tasks (kinds from `--kinds` in turn) with a note after each, unlink them with a note after each, and close. Each write first waits an exponential time, so the agents' writes arrive independently at about `--rate` a second in all. No write is retried by the tool, so a Busy answer is what remains after the store's own retries: the link writes' Busy rate at a given load ([issue #105](https://github.com/aacruzgon/muster/issues/105)).
+- **`gaps`** times writes that follow an idle server ([#101](https://github.com/aacruzgon/muster/issues/101)). One client claims a ready task by id, writes a note on it and closes it with a report, sleeping a fixed gap before each of the three writes, `--cycles` times (40 by default) for each gap in `--gaps` (0, 50, 100, 200, 500, 1,000 and 5,000 ms by default). A note and a report go into full-text indexes; `--plain` leaves both out, so that claim and close write no indexed text, which tells SurrealDB's index compaction apart from the rest of a write. Each cycle closes a ready task, so the projects need `--cycles` times the number of gaps of them. Run on the server host with `--server-log` set to `musterd`'s access log, it gives each write's server time beside the client's, matched by request id, with how many took over 100 and 300 ms. Back-to-back calls, as `measure` makes them, can't show this stall. Its first runs, and the cause they found, are [recorded](spikes/idle-write-stalls.md).
 - **`serverlog`** reads `musterd`'s access log (one JSON line per request with `latency_us`) and gives the same percentiles for the server's own time, by command, for the agent names a run used: a lower bound on the client's ([Operations](operations.md#latency-against-n2-and-n3)). Until O2's histograms exist, this is the server-side figure.
 - **Conditions.** `--pc-ssh user@host` (or `local` on the server host) samples the server host's load average and whether a CI job (`Runner.Worker`) or a cargo build is running, every 10 seconds, and the client's load beside it. A run that overlapped a CI job is marked `DIRTY` and is redone. Samples go to a JSON Lines file (`--out`), which `report` prints again.
 
@@ -90,7 +91,16 @@ python3 -I tests/latency/latency.py measure --server http://100.99.23.103:7171 \
   --samples 1000 --warmup 50 --out samples.jsonl
 ```
 
-Start the server as [Gate 1's record](spikes/gate-1-latency.md#the-server) does: its own data directory, ports, `XDG_RUNTIME_DIR` and `HOME`, never the deployment's. `seed`, `measure`, `contend`, `mixed` and `links` write, so they refuse a `--server` on the deployment's port, 7070, unless given `--allow-deployment-port`. A run with CLI calls needs `--config-home`, and refuses one whose `muster/config.toml` names another server than `--server`, since the CLI reads its server from there.
+The idle-gap probe, on the server host, with and without indexed text:
+
+```sh
+python3 -I tests/latency/latency.py gaps --server http://100.99.23.103:7191 \
+  --token run/pc.token --machine pc --project lt51 --project lt52 \
+  --server-log run/musterd.log --pc-ssh local --out gaps.jsonl
+python3 -I tests/latency/latency.py gaps ... --gaps 200 --plain
+```
+
+Start the server as [Gate 1's record](spikes/gate-1-latency.md#the-server) does: its own data directory, ports, `XDG_RUNTIME_DIR` and `HOME`, never the deployment's. `seed`, `measure`, `contend`, `mixed`, `links` and `gaps` write, so they refuse a `--server` on the deployment's port, 7070, unless given `--allow-deployment-port`. A run with CLI calls needs `--config-home`, and refuses one whose `muster/config.toml` names another server than `--server`, since the CLI reads its server from there.
 
 ## Fault injection
 
