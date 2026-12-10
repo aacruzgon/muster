@@ -352,8 +352,10 @@ class RetentionTests(unittest.TestCase):
             s_now = self._write_hourly(export_dir, now)
             s_1h = self._write_hourly(export_dir, now - timedelta(hours=1))
             s_48h = self._write_hourly(export_dir, now - timedelta(hours=48))  # 2026-12-08 12:00Z
+            # A newer export the same UTC day, so only the 48h rule keeps s_48h.
+            s_47h = self._write_hourly(export_dir, now - timedelta(hours=47))  # 2026-12-08 13:00Z
 
-            # 49h old on the SAME day as s_48h -> pruned because s_48h is newer on 2026-12-08.
+            # 49h old on the SAME day as s_48h -> pruned because s_47h is newer on 2026-12-08.
             s_49h = self._write_hourly(export_dir, now - timedelta(hours=49))  # 2026-12-08 11:00Z
 
             # 5 days ago: two passed exports + one newer FAILED manifest.
@@ -418,7 +420,7 @@ class RetentionTests(unittest.TestCase):
             )
             self.assertEqual(removed, expected_removed)
 
-            for kept_stamp in (s_now, s_1h, s_48h, d5_late, s_30d_exact):
+            for kept_stamp in (s_now, s_1h, s_47h, s_48h, d5_late, s_30d_exact):
                 self.assertTrue((export_dir / f"muster-{kept_stamp}.surql.zst.age").is_file())
                 self.assertTrue((export_dir / f"muster-{kept_stamp}.manifest.json").is_file())
             self.assertTrue((export_dir / f"muster-{s_recent_fail}.manifest.json").is_file())
