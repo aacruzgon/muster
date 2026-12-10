@@ -1228,7 +1228,10 @@ mod tests {
                 "{elapsed:?}: {given:?}"
             );
             // The whole attempt is bounded by the 5 s deadline, not by the 3 s.
-            assert_eq!(given.whole, p.attempt.min(p.deadline - elapsed));
+            assert_eq!(
+                given.whole,
+                p.attempt.min(p.deadline.saturating_sub(elapsed))
+            );
             assert!(given.connect * 2 < given.whole, "{elapsed:?}: {given:?}");
         }
         // ureq would read a zero as 1 s.
