@@ -1,6 +1,7 @@
 #![doc = include_str!("../README.md")]
 
 mod agent;
+mod brief;
 mod error;
 mod event;
 mod feed;
@@ -9,6 +10,7 @@ mod lease;
 mod lifecycle;
 mod link;
 mod note;
+mod notice;
 mod project;
 mod readiness;
 mod remote;
@@ -17,6 +19,7 @@ mod subscription;
 mod task;
 
 pub use agent::{Agent, AgentKind};
+pub use brief::{Brief, BriefNote};
 pub use error::{ExitCode, UnknownExitCode};
 pub use event::{Actor, EventTask, EventVerb, HistoryEntry, HistoryPosition, SystemActor};
 pub use feed::{ClockCheck, Versionstamp, check_clock};
@@ -33,11 +36,15 @@ pub use lease::{
 pub use lifecycle::{Action, ClaimMode, RuleViolation, transition};
 pub use link::{Link, LinkError, LinkKind};
 pub use note::{Note, NoteKind};
+pub use notice::{
+    HealthChange, HealthLevel, HolderOnly, INBOX_PAGE, InboxWait, InboxWaitError, NewNotice,
+    Notice, NoticeKind, NoticeNumber, NoticeShape, PushTarget, PushTargetError, WebhookName,
+};
 pub use project::{Project, ProjectName, ProjectNameError, RepoMatch};
 pub use readiness::{NotReady, Readiness, ReadinessFacts, assess};
 pub use remote::{RemoteError, RepoRemote};
 pub use search::{SearchField, SearchText, SearchTextError};
-pub use subscription::{NoticeKind, Subscription};
+pub use subscription::Subscription;
 pub use task::{
     Blocked, BlockedOn, Claim, ClaimEnd, Closure, InvariantViolation, LastClaim, Outcome, Priority,
     PriorityOutOfRange, Revision, Status, Task, TaskKind, TaskParts, TaskRecord, TaskState, Title,

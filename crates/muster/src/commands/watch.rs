@@ -1,4 +1,4 @@
-//! `muster watch`: subscribe an address to notices.
+//! `muster watch`: subscribe the calling agent to notices.
 //!
 //! A stub: R4 builds it (docs/roadmap.md). Its arguments are declared in
 //! [`crate::cli`]; this file is all that task edits.

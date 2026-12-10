@@ -23,20 +23,23 @@
 
 use jiff::Timestamp;
 use muster_core::{
-    Agent, AgentId, InvariantViolation, Machine, Project, ProjectKey, ProjectName,
+    Agent, AgentId, InvariantViolation, Machine, NoticeKind, Project, ProjectKey, ProjectName,
     ProjectNameError, RemoteError, RepoMatch, RepoRemote, Subscription, TaskNumber,
 };
 use serde::{Deserialize, Serialize};
 use surrealdb::types::{Array, Datetime, RecordId, Value};
 
 use crate::surreal::{Fail, Param, Stmt, SurrealStore, Tx, from_datetime, to_datetime};
-use crate::{AgentReport, Missing, Respond, StoreError, StoreResult, WriteContext, Written};
+use crate::{
+    AgentReport, Missing, NotImplemented, PendingTask, Respond, StoreError, StoreResult,
+    WriteContext, Written,
+};
 
 const ID: Param = Param::new("id");
 const PROJECT: Param = Param::new("project");
 const NAME: Param = Param::new("name");
 const REPO: Param = Param::new("repo");
-const ADDRESS: Param = Param::new("address");
+const AGENT: Param = Param::new("agent");
 const NOTICES: Param = Param::new("notices");
 const EXPIRES_AT: Param = Param::new("expires_at");
 const NOW: Param = Param::new("now");
@@ -54,12 +57,15 @@ const EXISTS: &str = "SELECT VALUE id FROM $id";
 const CREATE_PROJECT: &str = "CREATE $id SET name = $name RETURN NONE";
 const BUMP_REPOS: &str = "UPSERT counter:repos SET n += 1 RETURN NONE";
 const ADD_REPO: &str = "UPDATE $id SET repos = array::append(repos, $repo) RETURN NONE";
-// `UPSERT` writes the one record of an address and project: every field is set, so a
+// `UPSERT` writes the one record of an agent and project: every field is set, so a
 // replacement keeps nothing of the old one.
-const SUBSCRIBE: &str = "UPSERT $id SET address = $address, project = $project, \
+// Until R4's `0004_notices.surql` renames it to `agent`, the stored field that names a
+// subscription's agent is the first schema's `address` (docs/data-model.md, "The notices
+// migration").
+const SUBSCRIBE: &str = "UPSERT $id SET address = $agent, project = $project, \
     notices = $notices, expires_at = $expires_at RETURN NONE";
 const UNSUBSCRIBE: &str = "DELETE $id RETURN NONE";
-const LIVE_SUBSCRIPTIONS: &str = "SELECT address, \
+const LIVE_SUBSCRIPTIONS: &str = "SELECT address AS agent, \
     (IF project != NONE THEN record::id(project) END) AS project, notices, expires_at \
     FROM subscription WHERE expires_at = NONE OR expires_at > $now";
 const LAST_SEEN: &str = "SELECT VALUE last_seen FROM ONLY $id";
@@ -400,22 +406,37 @@ async fn add_repo(tx: &Tx, key: &ProjectKey, repo: &RepoMatch) -> Result<Project
 // Subscriptions
 // ---------------------------------------------------------------------------------------------
 
-/// `subscription:[address, project:<key>]`, or `[address, NONE]` for every project, so an
-/// address has one subscription per project (docs/data-model.md).
-fn subscription_record(address: &AgentId, project: Option<&ProjectKey>) -> RecordId {
+/// `subscription:[agent, project:<key>]`, or `[agent, NONE]` for every project, so an
+/// agent has one subscription per project (docs/data-model.md).
+fn subscription_record(agent: &AgentId, project: Option<&ProjectKey>) -> RecordId {
     let project = project.map_or(Value::None, |p| Value::RecordId(project_record(p)));
-    let key: Array = vec![Value::String(address.to_string()), project].into();
+    let key: Array = vec![Value::String(agent.to_string()), project].into();
     RecordId::new("subscription", key)
 }
 
 /// [`crate::Store::subscribe`]. A project that doesn't exist is [`Missing::Project`], as in
 /// the in-memory store.
+///
+/// Until R4's `0004_notices.surql` widens the stored `notices` set, it holds only the four
+/// kinds of the first schema, so a subscription that names `claimed` or `health` is
+/// answered as [`NotImplemented`] (an unavailable store, 503) before the database is
+/// touched, rather than as the database's refusal of the value.
 pub(crate) async fn subscribe(
     store: &SurrealStore,
     ctx: &WriteContext,
     subscription: Subscription,
     respond: Respond<'_, Subscription>,
 ) -> StoreResult<Written<Subscription>> {
+    if subscription
+        .notices
+        .iter()
+        .any(|k| matches!(k, NoticeKind::Claimed | NoticeKind::Health))
+    {
+        return Err(StoreError::Unavailable(Box::new(NotImplemented {
+            task: PendingTask::R4,
+            operation: "subscribe to claimed or health",
+        })));
+    }
     let wanted = &subscription;
     store
         .write_once(ctx, respond, |tx| async move {
@@ -428,8 +449,8 @@ pub(crate) async fn subscribe(
                     wanted.expires_at.map(to_datetime).transpose()?;
                 tx.run(
                     Stmt::new(SUBSCRIBE)
-                        .bind(ID, subscription_record(&wanted.address, project))
-                        .bind(ADDRESS, wanted.address.to_string())
+                        .bind(ID, subscription_record(&wanted.agent, project))
+                        .bind(AGENT, wanted.agent.to_string())
                         .bind(PROJECT, project.map(project_record))
                         .bind(NOTICES, wire(&wanted.notices)?)
                         .bind(EXPIRES_AT, expires_at),
@@ -448,14 +469,14 @@ pub(crate) async fn subscribe(
 pub(crate) async fn unsubscribe(
     store: &SurrealStore,
     ctx: &WriteContext,
-    address: &AgentId,
+    agent: &AgentId,
     project: Option<&ProjectKey>,
     respond: Respond<'_, ()>,
 ) -> StoreResult<Written<()>> {
     store
         .write_once(ctx, respond, |tx| async move {
             let result = async {
-                let record = subscription_record(address, project);
+                let record = subscription_record(agent, project);
                 tx.run(Stmt::new(UNSUBSCRIBE).bind(ID, record)).await?;
                 Ok(())
             }
@@ -466,7 +487,7 @@ pub(crate) async fn unsubscribe(
 }
 
 /// [`crate::Store::subscriptions`]: those whose expiry, if any, is after `now`, ordered by
-/// address, then project, every-project first.
+/// agent, then project, every-project first.
 pub(crate) async fn subscriptions(
     store: &SurrealStore,
     now: Timestamp,
@@ -485,7 +506,7 @@ pub(crate) async fn subscriptions(
                             .map_err(|e| Fail::from(BadMeta::Subscription(e)))
                     })
                     .collect::<Result<Vec<_>, _>>()?;
-                found.sort_by(|a, b| (&a.address, &a.project).cmp(&(&b.address, &b.project)));
+                found.sort_by(|a, b| (&a.agent, &a.project).cmp(&(&b.agent, &b.project)));
                 Ok(found)
             }
             .await;

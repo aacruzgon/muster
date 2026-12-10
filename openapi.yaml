@@ -173,6 +173,82 @@ paths:
                 $ref: '#/components/schemas/ImportReport'
         default:
           $ref: '#/components/responses/Problem'
+  /v1/inbox:
+    get:
+      summary: '`muster inbox`'
+      operationId: listInbox
+      parameters:
+      - name: after
+        in: query
+        description: The notices numbered after this one; after the agent's read position when absent.
+        required: false
+        schema:
+          type: integer
+          description: A notice's number, from counter:notices; as a read position, 0 is nothing read
+          minimum: 0
+      - name: wait
+        in: query
+        description: |-
+          With no notice to answer, hold the request until one is written or this runs out:
+          humantime text up to `60s`; no wait when absent.
+        required: false
+        schema:
+          type: string
+          description: How long to wait for a first notice, humantime text up to 60s, such as 30s
+      - $ref: '#/components/parameters/Muster-Agent'
+      - $ref: '#/components/parameters/Muster-Agent-Kind'
+      - $ref: '#/components/parameters/Muster-Agent-Model'
+      - $ref: '#/components/parameters/Muster-Agent-Run'
+      - $ref: '#/components/parameters/Muster-CLI-Version'
+      responses:
+        '200':
+          description: Done.
+          headers:
+            Muster-API-Version:
+              $ref: '#/components/headers/Muster-API-Version'
+            Muster-Min-CLI-Version:
+              $ref: '#/components/headers/Muster-Min-CLI-Version'
+            Muster-Schema-Version:
+              $ref: '#/components/headers/Muster-Schema-Version'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InboxPage'
+        default:
+          $ref: '#/components/responses/Problem'
+  /v1/inbox/read:
+    post:
+      summary: '`muster inbox`'
+      operationId: markInboxRead
+      parameters:
+      - $ref: '#/components/parameters/Muster-Agent'
+      - $ref: '#/components/parameters/Muster-Agent-Kind'
+      - $ref: '#/components/parameters/Muster-Agent-Model'
+      - $ref: '#/components/parameters/Muster-Agent-Run'
+      - $ref: '#/components/parameters/Muster-CLI-Version'
+      - $ref: '#/components/parameters/Idempotency-Key'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MarkReadBody'
+        required: true
+      responses:
+        '200':
+          description: Done.
+          headers:
+            Muster-API-Version:
+              $ref: '#/components/headers/Muster-API-Version'
+            Muster-Min-CLI-Version:
+              $ref: '#/components/headers/Muster-Min-CLI-Version'
+            Muster-Schema-Version:
+              $ref: '#/components/headers/Muster-Schema-Version'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InboxPosition'
+        default:
+          $ref: '#/components/responses/Problem'
   /v1/projects:
     get:
       summary: '`muster project list`'
@@ -270,6 +346,61 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ProjectView'
+        default:
+          $ref: '#/components/responses/Problem'
+  /v1/push:
+    post:
+      summary: '`muster push`'
+      operationId: setPush
+      parameters:
+      - $ref: '#/components/parameters/Muster-Agent'
+      - $ref: '#/components/parameters/Muster-Agent-Kind'
+      - $ref: '#/components/parameters/Muster-Agent-Model'
+      - $ref: '#/components/parameters/Muster-Agent-Run'
+      - $ref: '#/components/parameters/Muster-CLI-Version'
+      - $ref: '#/components/parameters/Idempotency-Key'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PushBody'
+        required: true
+      responses:
+        '200':
+          description: Done.
+          headers:
+            Muster-API-Version:
+              $ref: '#/components/headers/Muster-API-Version'
+            Muster-Min-CLI-Version:
+              $ref: '#/components/headers/Muster-Min-CLI-Version'
+            Muster-Schema-Version:
+              $ref: '#/components/headers/Muster-Schema-Version'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PushView'
+        default:
+          $ref: '#/components/responses/Problem'
+    delete:
+      summary: '`muster push --off`'
+      operationId: clearPush
+      parameters:
+      - $ref: '#/components/parameters/Muster-Agent'
+      - $ref: '#/components/parameters/Muster-Agent-Kind'
+      - $ref: '#/components/parameters/Muster-Agent-Model'
+      - $ref: '#/components/parameters/Muster-Agent-Run'
+      - $ref: '#/components/parameters/Muster-CLI-Version'
+      - $ref: '#/components/parameters/Idempotency-Key'
+      responses:
+        '204':
+          description: Done, with no body.
+          headers:
+            Muster-API-Version:
+              $ref: '#/components/headers/Muster-API-Version'
+            Muster-Min-CLI-Version:
+              $ref: '#/components/headers/Muster-Min-CLI-Version'
+            Muster-Schema-Version:
+              $ref: '#/components/headers/Muster-Schema-Version'
         default:
           $ref: '#/components/responses/Problem'
   /v1/ready:
@@ -463,7 +594,7 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/SubscribeBody'
-        required: true
+        required: false
       responses:
         '200':
           description: Done.
@@ -480,19 +611,10 @@ paths:
                 $ref: '#/components/schemas/SubscriptionView'
         default:
           $ref: '#/components/responses/Problem'
-  /v1/subscriptions/{address}:
     delete:
       summary: '`muster watch --off`'
       operationId: unsubscribe
       parameters:
-      - name: address
-        in: path
-        description: The `rex-agent` address.
-        required: true
-        schema:
-          type: string
-          description: An agent, machine:name, such as mac:w-build-3
-          pattern: ^[a-z][a-z0-9-]{0,31}:[A-Za-z0-9][A-Za-z0-9._-]{0,47}$
       - name: project
         in: query
         description: The project whose subscription ends; the one for every project when absent.
@@ -1198,6 +1320,30 @@ paths:
                 $ref: '#/components/schemas/TaskView'
         default:
           $ref: '#/components/responses/Problem'
+webhooks:
+  noticesPushed:
+    post:
+      summary: 'A `muster` webhook: one recipient''s notices'
+      description: '`musterd` posts each recipient''s batch of notices, as `GET /v1/inbox` shows them, to the `url` of a `[push.webhook.<name>]` with `format = "muster"` in its `musterd.toml`, uncompressed, following no redirect. Any 2xx is success; anything else is a failed push, which isn''t retried: the notices stay in the inbox. A receiver drops a repeat by recipient and notice number.'
+      operationId: noticesPushed
+      parameters:
+      - name: Muster-Signature
+        in: header
+        description: '`sha256=` and the lowercase hexadecimal HMAC-SHA256 of the exact body, keyed with the UTF-8 bytes of the webhook''s `secret`. Verify it with a constant-time comparison.'
+        required: true
+        schema:
+          type: string
+          pattern: ^sha256=[0-9a-f]{64}$
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NoticeBatch'
+        required: true
+      responses:
+        2XX:
+          description: Received.
+      security: []
 components:
   schemas:
     ActorView:
@@ -1683,6 +1829,27 @@ components:
           type: string
           description: A task id, such as uwb-17
           pattern: ^[a-z][a-z0-9-]{0,15}-[1-9][0-9]*$
+    HealthView:
+      type: object
+      description: 'What a `health` notice tells: a server check of `muster doctor` that changed level.'
+      required:
+      - check
+      - level
+      - was
+      - detail
+      properties:
+        check:
+          $ref: '#/components/schemas/DoctorCheck'
+          description: The check.
+        detail:
+          type: string
+          description: What the check found, in words.
+        level:
+          $ref: '#/components/schemas/CheckLevel'
+          description: Its new level.
+        was:
+          $ref: '#/components/schemas/CheckLevel'
+          description: The level it left.
     HistoryView:
       type: object
       description: One change in a task's history. `before` and `after` never carry a token.
@@ -1760,6 +1927,36 @@ components:
         tasks:
           type: integer
           description: A count
+          minimum: 0
+    InboxPage:
+      type: object
+      description: '`GET /v1/inbox`''s answer: a page of the calling agent''s inbox.'
+      required:
+      - notices
+      - read
+      - more
+      properties:
+        more:
+          type: boolean
+          description: Whether more notices follow the last one here.
+        notices:
+          type: array
+          items:
+            $ref: '#/components/schemas/NoticeView'
+          description: The notices, oldest first, at most 100.
+        read:
+          type: integer
+          description: A notice's number, from counter:notices; as a read position, 0 is nothing read
+          minimum: 0
+    InboxPosition:
+      type: object
+      description: '`POST /v1/inbox/read`''s answer: the read position, which only moves forward.'
+      required:
+      - read
+      properties:
+        read:
+          type: integer
+          description: A notice's number, from counter:notices; as a read position, 0 is nothing read
           minimum: 0
     LastClaimView:
       type: object
@@ -1871,6 +2068,17 @@ components:
             additionalProperties: false
           description: 'How a repository maps to a project: by its `origin` remote, or by a checkout''s path on one machine. `by` says which; the other fields follow it.'
       additionalProperties: false
+    MarkReadBody:
+      type: object
+      description: '`POST /v1/inbox/read`: advances the calling agent''s read position through a notice.'
+      required:
+      - through
+      properties:
+        through:
+          type: integer
+          description: A notice's number, from counter:notices; as a read position, 0 is nothing read
+          minimum: 0
+      additionalProperties: false
     NextClaimBody:
       type: object
       description: |-
@@ -1943,6 +2151,76 @@ components:
           - finding
           - question
           - report
+        task:
+          type: string
+          description: A task id, such as uwb-17
+          pattern: ^[a-z][a-z0-9-]{0,15}-[1-9][0-9]*$
+    NoticeBatch:
+      type: object
+      description: |-
+        What a `muster` webhook is sent: one recipient's notices, as `GET /v1/inbox` shows
+        them, signed in `Muster-Signature` (docs/notices.md, "Webhook formats"). The
+        document's `webhooks` name it `noticesPushed`.
+      required:
+      - agent
+      - notices
+      properties:
+        agent:
+          type: string
+          description: An agent, machine:name, such as mac:w-build-3
+          pattern: ^[a-z][a-z0-9-]{0,31}:[A-Za-z0-9][A-Za-z0-9._-]{0,47}$
+        notices:
+          type: array
+          items:
+            $ref: '#/components/schemas/NoticeView'
+          description: Its notices, oldest first.
+    NoticeView:
+      type: object
+      description: One notice in an inbox, as `GET /v1/inbox` and a `muster` webhook show it.
+      required:
+      - agent
+      - number
+      - kind
+      - created_at
+      - summary
+      properties:
+        agent:
+          type: string
+          description: An agent, machine:name, such as mac:w-build-3
+          pattern: ^[a-z][a-z0-9-]{0,31}:[A-Za-z0-9][A-Za-z0-9._-]{0,47}$
+        created_at:
+          type: string
+          format: date-time
+          description: An instant, RFC 3339, from musterd's clock
+        event:
+          type: string
+          description: An event's record id
+          pattern: ^[a-z0-9]{1,64}$
+        health:
+          oneOf:
+          - $ref: '#/components/schemas/HealthView'
+            description: 'For `health` only: the check that changed level.'
+          - type: 'null'
+        kind:
+          type: string
+          description: What a notice tells
+          enum:
+          - lease_expiring
+          - taken_back
+          - expired
+          - note_added
+          - ready
+          - blocked
+          - closed
+          - claimed
+          - health
+        number:
+          type: integer
+          description: A notice's number, from counter:notices; as a read position, 0 is nothing read
+          minimum: 0
+        summary:
+          type: string
+          description: 'One line saying what happened, such as `uwb-17: the lease ends in 4m`.'
         task:
           type: string
           description: A task id, such as uwb-17
@@ -2027,6 +2305,32 @@ components:
           items:
             $ref: '#/components/schemas/RepoView'
           description: The repositories that map to it.
+    PushBody:
+      type: object
+      description: '`POST /v1/push`: sets the calling agent''s push target.'
+      required:
+      - target
+      properties:
+        target:
+          oneOf:
+          - type: string
+            description: musterd runs rex-agent tell to the agent itself
+            enum:
+            - rex
+          - type: string
+            description: 'A webhook musterd.toml defines, by its name: 1 to 64 ASCII letters, digits, - and _'
+            pattern: ^webhook:[A-Za-z0-9_-]{1,64}$
+          description: 'A push target: rex, or webhook:<name> for a webhook musterd.toml defines'
+      additionalProperties: false
+    PushView:
+      type: object
+      description: |-
+        `POST /v1/push`'s answer, and what `muster push --off` prints: the calling agent's
+        push target, absent when its notices only wait in its inbox.
+      properties:
+        target:
+          type: string
+          description: 'A push target: rex or webhook:<name>; a set of adapters that grows in /v1'
     ReleaseBody:
       type: object
       description: '`POST /v1/tasks/{id}/release`.'
@@ -2220,15 +2524,10 @@ components:
     SubscribeBody:
       type: object
       description: |-
-        `POST /v1/subscriptions`: adds or replaces the subscription for an address and
-        project.
-      required:
-      - address
+        `POST /v1/subscriptions`: adds or replaces the calling agent's subscription to a
+        project, or to every project. The agent is the caller (`Muster-Agent`), never one the
+        body names.
       properties:
-        address:
-          type: string
-          description: An agent, machine:name, such as mac:w-build-3
-          pattern: ^[a-z][a-z0-9-]{0,31}:[A-Za-z0-9][A-Za-z0-9._-]{0,47}$
         expires_at:
           type:
           - string
@@ -2245,7 +2544,9 @@ components:
             - blocked
             - closed
             - expired
-          description: Notices, each at most once
+            - claimed
+            - health
+          description: 'Notices, each at most once: subscriber kinds only, since the holder''s follow the claim'
           uniqueItems: true
         project:
           type:
@@ -2256,12 +2557,12 @@ components:
       additionalProperties: false
     SubscriptionView:
       type: object
-      description: A subscription.
+      description: 'A subscription: the agent it tells, and what it tells it.'
       required:
-      - address
+      - agent
       - notices
       properties:
-        address:
+        agent:
           type: string
           description: An agent, machine:name, such as mac:w-build-3
           pattern: ^[a-z][a-z0-9-]{0,31}:[A-Za-z0-9][A-Za-z0-9._-]{0,47}$
@@ -2279,7 +2580,9 @@ components:
             - blocked
             - closed
             - expired
-          description: Notices, each at most once
+            - claimed
+            - health
+          description: 'Notices, each at most once: subscriber kinds only, since the holder''s follow the claim'
           uniqueItems: true
         project:
           type: string

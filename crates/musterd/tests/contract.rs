@@ -54,7 +54,7 @@ const METHOD_KEYS: [&str; 9] = [
 /// below; their auth and current `Problem` responses are still validated in the active suite.
 ///
 /// Each entry is `(operationId, current_http_status, roadmap_note)`.
-const UNIMPLEMENTED_SUCCESS: [(&str, u16, &str); 4] = [
+const UNIMPLEMENTED_SUCCESS: [(&str, u16, &str); 8] = [
     (
         "graphTask",
         503,
@@ -66,6 +66,10 @@ const UNIMPLEMENTED_SUCCESS: [(&str, u16, &str); 4] = [
         "stub in routes/later.rs (roadmap Phase 4)",
     ),
     ("listEvents", 503, "stub in routes/later.rs (roadmap R4)"),
+    ("listInbox", 503, "stub in routes/later.rs (roadmap R4)"),
+    ("markInboxRead", 503, "stub in routes/later.rs (roadmap R4)"),
+    ("setPush", 503, "stub in routes/later.rs (roadmap R4)"),
+    ("clearPush", 503, "stub in routes/later.rs (roadmap R4)"),
     (
         "streamEvents",
         404,
@@ -2338,62 +2342,75 @@ async fn exercise_show(srv: &LiveServer, rec: &mut CoverageRecorder, main_id: &s
 }
 
 async fn exercise_subscriptions(srv: &LiveServer, rec: &mut CoverageRecorder) {
-    // 22. subscribe & 23. unsubscribe: POST /v1/subscriptions & DELETE /v1/subscriptions/{address}
+    // 22. subscribe & 23. unsubscribe: POST and DELETE /v1/subscriptions, as the caller.
     let sub_body = json!({
-        "address": "mac:watcher",
         "project": "uwb",
-        "notices": ["ready", "closed"],
+        "notices": ["ready", "closed", "claimed", "health"],
         "expires_at": "2027-06-01T00:00:00Z"
     });
     CONTRACT
         .validate_request_body("subscribe", "application/json", &sub_body)
         .unwrap();
-    srv.check(
-        "subscribe",
-        Req::post("/v1/subscriptions")
-            .key(srv.fresh_key())
-            .json(&sub_body),
-        StatusCode::OK,
-        Some(rec),
-    )
-    .await;
+    let subscribed = srv
+        .check(
+            "subscribe",
+            Req::post("/v1/subscriptions")
+                .key(srv.fresh_key())
+                .agent("mac:watcher")
+                .json(&sub_body),
+            StatusCode::OK,
+            Some(rec),
+        )
+        .await;
+    assert_eq!(subscribed.json()["agent"], "mac:watcher");
     // Default notices, global (no project, no expires_at).
     srv.check(
         "subscribe",
         Req::post("/v1/subscriptions")
             .key(srv.fresh_key())
-            .json(&json!({"address": "mac:watcher"})),
+            .agent("mac:watcher")
+            .json(&json!({})),
         StatusCode::OK,
         Some(rec),
     )
     .await;
-    srv.check(
-        "subscribe",
-        Req::post("/v1/subscriptions")
-            .key(srv.fresh_key())
-            .json(&json!({"address": "bad-address"})),
-        StatusCode::UNPROCESSABLE_ENTITY,
-        Some(rec),
-    )
-    .await;
+    // A body can't name another agent, nor a kind only a claim's holder is sent.
+    for refused in [
+        json!({"address": "mac:other"}),
+        json!({"notices": ["lease_expiring"]}),
+    ] {
+        srv.check(
+            "subscribe",
+            Req::post("/v1/subscriptions")
+                .key(srv.fresh_key())
+                .json(&refused),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Some(rec),
+        )
+        .await;
+    }
 
     srv.check(
         "unsubscribe",
-        Req::delete("/v1/subscriptions/mac%3Awatcher?project=uwb").key(srv.fresh_key()),
+        Req::delete("/v1/subscriptions?project=uwb")
+            .key(srv.fresh_key())
+            .agent("mac:watcher"),
         StatusCode::NO_CONTENT,
         Some(rec),
     )
     .await;
     srv.check(
         "unsubscribe",
-        Req::delete("/v1/subscriptions/mac%3Awatcher").key(srv.fresh_key()),
+        Req::delete("/v1/subscriptions")
+            .key(srv.fresh_key())
+            .agent("mac:watcher"),
         StatusCode::NO_CONTENT,
         Some(rec),
     )
     .await;
     srv.check(
         "unsubscribe",
-        Req::delete("/v1/subscriptions/not-an-agent").key(srv.fresh_key()),
+        Req::delete("/v1/subscriptions?project=NOT-A-KEY").key(srv.fresh_key()),
         StatusCode::UNPROCESSABLE_ENTITY,
         Some(rec),
     )
@@ -2424,7 +2441,7 @@ async fn exercise_unimplemented_error_paths(
     // 25–29. Unimplemented Phase 2/3/4 operations: validate their auth (401) and current
     // Problem responses against `openapi.yaml`. Their `200` contract tests are separate
     // `#[ignore = "not built yet (roadmap …)"]` tests below.
-    let unimplemented_reqs: [(&str, Req, StatusCode); 4] = [
+    let unimplemented_reqs: [(&str, Req, StatusCode); 8] = [
         (
             "graphTask",
             Req::get(format!("/v1/tasks/{main_id}/graph")),
@@ -2441,6 +2458,30 @@ async fn exercise_unimplemented_error_paths(
         (
             "listEvents",
             Req::get("/v1/events"),
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
+            "listInbox",
+            Req::get("/v1/inbox?after=3&wait=1s"),
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
+            "markInboxRead",
+            Req::post("/v1/inbox/read")
+                .key(srv.fresh_key())
+                .json(&json!({"through": 3})),
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
+            "setPush",
+            Req::post("/v1/push")
+                .key(srv.fresh_key())
+                .json(&json!({"target": "rex"})),
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
+            "clearPush",
+            Req::delete("/v1/push").key(srv.fresh_key()),
             StatusCode::SERVICE_UNAVAILABLE,
         ),
         (
@@ -3369,6 +3410,52 @@ async fn import_tasks_returns_200_import_report() {
             .header("content-type", "application/x-ndjson")
             .raw(b"".to_vec()),
         StatusCode::OK,
+        None,
+    )
+    .await;
+}
+
+// R4 turns these cases on when it builds the inbox and push.
+#[tokio::test]
+#[ignore = "not built yet (roadmap R4)"]
+async fn list_inbox_returns_200_inbox_page() {
+    let srv = LiveServer::start().await;
+    srv.check("listInbox", Req::get("/v1/inbox"), StatusCode::OK, None)
+        .await;
+}
+
+#[tokio::test]
+#[ignore = "not built yet (roadmap R4)"]
+async fn mark_inbox_read_returns_200_inbox_position() {
+    let srv = LiveServer::start().await;
+    srv.check(
+        "markInboxRead",
+        Req::post("/v1/inbox/read")
+            .key(srv.fresh_key())
+            .json(&json!({"through": 0})),
+        StatusCode::OK,
+        None,
+    )
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "not built yet (roadmap R4)"]
+async fn set_and_clear_push_return_200_push_view_and_204() {
+    let srv = LiveServer::start().await;
+    srv.check(
+        "setPush",
+        Req::post("/v1/push")
+            .key(srv.fresh_key())
+            .json(&json!({"target": "rex"})),
+        StatusCode::OK,
+        None,
+    )
+    .await;
+    srv.check(
+        "clearPush",
+        Req::delete("/v1/push").key(srv.fresh_key()),
+        StatusCode::NO_CONTENT,
         None,
     )
     .await;

@@ -10,21 +10,22 @@ mod view;
 
 pub use body::{
     BlockBody, ClaimBody, CloseBody, CreateProjectBody, CreateTaskBody, DeferBody, EditTaskBody,
-    ImportFormat, LinkBody, MapRepoBody, NextClaimBody, NoteBody, ReleaseBody, RenewBody,
-    ReopenBody, SubscribeBody, TokenAndForce,
+    ImportFormat, LinkBody, MapRepoBody, MarkReadBody, NextClaimBody, NoteBody, PushBody,
+    ReleaseBody, RenewBody, ReopenBody, SubscribeBody, TokenAndForce,
 };
 pub use growing::Growing;
 pub use operation::{Method, OPERATIONS, Operation};
 pub use problem::{NotAProblem, Problem, ProblemError};
 pub use response::{
     CheckLevel, CheckResult, ClaimResponse, DoctorCheck, DoctorReport, EventPage, EventsParams,
-    ExportLine, Graph, GraphParams, ImportParams, ImportReport, ListParams, ProjectList,
-    ReadyParams, RenewResponse, SearchHitView, SearchParams, SearchResults, ServerStatus,
-    ShowParams, StreamItem, TaskDetail, TaskList, UnsubscribeParams,
+    ExportLine, Graph, GraphParams, ImportParams, ImportReport, InboxPage, InboxParams,
+    InboxPosition, ListParams, NoticeBatch, ProjectList, PushView, ReadyParams, RenewResponse,
+    SearchHitView, SearchParams, SearchResults, ServerStatus, ShowParams, StreamItem, TaskDetail,
+    TaskList, UnsubscribeParams,
 };
 pub use view::{
-    ActorView, BlockedView, ClaimView, HistoryView, LastClaimView, LinkView, NoteView, ProjectView,
-    RepoView, SubscriptionView, TaskShape, TaskView, UnknownActor,
+    ActorView, BlockedView, ClaimView, HealthView, HistoryView, LastClaimView, LinkView, NoteView,
+    NoticeView, ProjectView, RepoView, SubscriptionView, TaskShape, TaskView, UnknownActor,
 };
 
 use utoipa::OpenApi;
@@ -75,6 +76,8 @@ pub const OPENAPI_VERSION: &str = "3.2.0";
     RepoView,
     ProjectView,
     SubscriptionView,
+    NoticeView,
+    HealthView,
     CreateTaskBody,
     EditTaskBody,
     ClaimBody,
@@ -90,6 +93,8 @@ pub const OPENAPI_VERSION: &str = "3.2.0";
     CreateProjectBody,
     MapRepoBody,
     SubscribeBody,
+    MarkReadBody,
+    PushBody,
     ImportFormat,
     TaskList,
     SearchResults,
@@ -108,6 +113,10 @@ pub const OPENAPI_VERSION: &str = "3.2.0";
     DoctorCheck,
     CheckResult,
     DoctorReport,
+    InboxPage,
+    InboxPosition,
+    PushView,
+    NoticeBatch,
     problem::ProblemWire,
 )))]
 struct Schemas;

@@ -1,4 +1,5 @@
-//! Who is told about which changes (docs/rex-agent-integration.md, "Notifications").
+//! Who is told about which changes besides a claim's holder (docs/notices.md, "Who is
+//! told").
 
 use std::collections::BTreeSet;
 
@@ -6,38 +7,69 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{AgentId, ProjectKey};
+use crate::notice::{HolderOnly, NoticeKind};
 
-/// What a subscriber can be told. Readiness is computed, not an event, so "became
-/// ready" is a notice of its own, found by the notifier (ADR 0004).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-#[non_exhaustive]
-pub enum NoticeKind {
-    /// A task became ready: its last blocker closed, a deferral ended, or it was
-    /// unblocked, reopened or created ready.
-    Ready,
-    /// A task was blocked.
-    Blocked,
-    /// A task was closed.
-    Closed,
-    /// A lease expired.
-    Expired,
-}
-
-impl NoticeKind {
-    /// What `muster watch` subscribes to when no `--notice` is given.
-    pub const DEFAULT: [Self; 4] = [Self::Ready, Self::Blocked, Self::Closed, Self::Expired];
-}
-
-/// A subscription to task changes, delivered through `rex-agent tell`.
+/// An agent's subscription to a project's notices, or to every project's: the record
+/// `subscription:[agent, project]`, so an agent has one per project and one for every
+/// project (docs/data-model.md). Its notices wait in the agent's inbox, and are pushed
+/// to it if it has a push target.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Subscription {
-    /// The `rex-agent` address to tell, such as `mac:alancruz-ad`.
-    pub address: AgentId,
-    /// The project, or every project.
+    /// The agent that subscribed, and is told, such as `mac:alancruz-ad`.
+    pub agent: AgentId,
+    /// The project, or every project. A `health` notice belongs to no project, so this
+    /// doesn't filter it.
     pub project: Option<ProjectKey>,
-    /// The notices wanted.
+    /// The notices wanted: subscriber kinds only ([`Subscription::wanted`]).
     pub notices: BTreeSet<NoticeKind>,
     /// When it lapses; never, when absent.
     pub expires_at: Option<Timestamp>,
+}
+
+impl Subscription {
+    /// The notices a subscription asking for `kinds` wants: [`NoticeKind::DEFAULT`] when
+    /// it names none.
+    ///
+    /// # Errors
+    /// [`HolderOnly`] for the first kind only a claim's holder is sent
+    /// (`lease_expiring`, `taken_back`, `note_added`): they follow the claim (exit 1).
+    pub fn wanted(kinds: BTreeSet<NoticeKind>) -> Result<BTreeSet<NoticeKind>, HolderOnly> {
+        if let Some(kind) = kinds.iter().find(|k| !k.subscribable()) {
+            return Err(HolderOnly(*kind));
+        }
+        Ok(if kinds.is_empty() {
+            NoticeKind::DEFAULT.into()
+        } else {
+            kinds
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_subscription_wants_subscriber_kinds_and_the_default_four_when_it_names_none() {
+        assert_eq!(
+            Subscription::wanted(BTreeSet::new()),
+            Ok(NoticeKind::DEFAULT.into())
+        );
+        let chosen = BTreeSet::from([NoticeKind::Claimed, NoticeKind::Health]);
+        assert_eq!(Subscription::wanted(chosen.clone()), Ok(chosen));
+        for holder in [
+            NoticeKind::LeaseExpiring,
+            NoticeKind::TakenBack,
+            NoticeKind::NoteAdded,
+        ] {
+            assert_eq!(
+                Subscription::wanted(BTreeSet::from([NoticeKind::Ready, holder])),
+                Err(HolderOnly(holder))
+            );
+        }
+        assert_eq!(
+            HolderOnly(NoticeKind::TakenBack).to_string(),
+            "taken_back is sent to a claim's holder and can't be subscribed to"
+        );
+    }
 }

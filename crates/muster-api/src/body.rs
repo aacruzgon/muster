@@ -5,8 +5,8 @@ use std::collections::BTreeSet;
 
 use jiff::Timestamp;
 use muster_core::{
-    AgentId, BlockedOn, ClaimToken, Credential, Lease, LinkKind, NoteKind, NoticeKind, Outcome,
-    Priority, ProjectKey, ProjectName, TaskId, TaskKind, Title,
+    BlockedOn, ClaimToken, Credential, Lease, LinkKind, NoteKind, NoticeKind, NoticeNumber,
+    Outcome, Priority, ProjectKey, ProjectName, PushTarget, TaskId, TaskKind, Title,
 };
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -292,19 +292,18 @@ pub struct MapRepoBody {
     pub repo: RepoView,
 }
 
-/// `POST /v1/subscriptions`: adds or replaces the subscription for an address and
-/// project.
+/// `POST /v1/subscriptions`: adds or replaces the calling agent's subscription to a
+/// project, or to every project. The agent is the caller (`Muster-Agent`), never one the
+/// body names.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SubscribeBody {
-    /// The `rex-agent` address to tell.
-    #[schema(schema_with = schema::agent_id)]
-    pub address: AgentId,
     /// One project, or every project.
     #[serde(default)]
     #[schema(schema_with = schema::project_key_or_null, required = false)]
     pub project: Option<ProjectKey>,
-    /// The notices wanted; all four when empty.
+    /// The notices wanted, subscriber kinds only; `ready`, `blocked`, `closed` and
+    /// `expired` when empty. A holder's kind is refused (exit 1).
     #[serde(default)]
     #[schema(schema_with = schema::notices)]
     pub notices: BTreeSet<NoticeKind>,
@@ -313,6 +312,26 @@ pub struct SubscribeBody {
     #[serde(default)]
     #[schema(schema_with = schema::timestamp_or_null, required = false)]
     pub expires_at: Option<Timestamp>,
+}
+
+/// `POST /v1/inbox/read`: advances the calling agent's read position through a notice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MarkReadBody {
+    /// The number of the last notice read. A number behind the read position leaves it
+    /// where it is; one no notice has had yet is refused (exit 1).
+    #[schema(schema_with = schema::notice_number)]
+    pub through: NoticeNumber,
+}
+
+/// `POST /v1/push`: sets the calling agent's push target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PushBody {
+    /// `rex`, or `webhook:<name>` for a webhook `musterd.toml` defines; another name is
+    /// refused (exit 1).
+    #[schema(schema_with = schema::push_target)]
+    pub target: PushTarget,
 }
 
 /// The formats `POST /v1/import` reads.

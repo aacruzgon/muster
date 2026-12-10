@@ -9,6 +9,7 @@ mod export;
 mod feed;
 mod lifecycle;
 mod meta;
+mod notice;
 mod read;
 mod request;
 pub mod schema;
@@ -35,9 +36,10 @@ pub use muster_core::EditGuard;
 use muster_core::{
     AgentId, AgentKind, BlockedOn, ClaimEpoch, ClaimMode, ClaimToken, Credential, EditRefusal,
     EventId, ExitCode, HistoryEntry, HolderRefusal, IdempotencyKey, InvariantViolation, Lease,
-    LeaseLost, Link, NotReady, Note, NoteKind, Outcome, Priority, Project, ProjectKey, ProjectName,
-    RenewMode, Repeat, RepoMatch, RuleViolation, SearchField, SearchText, Status, Subscription,
-    Task, TaskId, TaskKind, Title, Versionstamp,
+    LeaseLost, Link, NewNotice, NotReady, Note, NoteKind, Notice, NoticeNumber, NoticeShape,
+    Outcome, Priority, Project, ProjectKey, ProjectName, PushTarget, RenewMode, Repeat, RepoMatch,
+    RuleViolation, SearchField, SearchText, Status, Subscription, Task, TaskId, TaskKind, Title,
+    Versionstamp,
 };
 use serde::{Deserialize, Serialize};
 
@@ -249,6 +251,29 @@ pub struct BlockRequest {
     pub on: BlockedOn,
     /// Why.
     pub reason: String,
+}
+
+/// What [`Store::inbox`] reads: one agent's notices after a number, oldest first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InboxQuery {
+    /// Whose inbox.
+    pub agent: AgentId,
+    /// The notices numbered after this one; after the agent's read position when absent.
+    pub after: Option<NoticeNumber>,
+    /// At most this many ([`muster_core::INBOX_PAGE`] for `GET /v1/inbox`).
+    pub limit: NonZeroU32,
+}
+
+/// A page of one agent's inbox ([`Store::inbox`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Inbox {
+    /// The notices, oldest first.
+    pub notices: Vec<Notice>,
+    /// The agent's read position: the number of the last notice it read, or
+    /// [`NoticeNumber::NONE`].
+    pub read: NoticeNumber,
+    /// Whether more notices follow the last one here.
+    pub more: bool,
 }
 
 /// A claim ended as expired, by the reaper ([`Store::expire_leases`]) or by
@@ -479,6 +504,14 @@ pub enum StoreError {
          ahead, and less than a minute behind"
     )]
     ArchiveClock,
+    /// The inbox's advance named a number no notice has had yet, at or beyond
+    /// `counter:notices` ([`Store::mark_inbox_read`]).
+    #[error("notice {0} hasn't been written yet")]
+    NoticeUnwritten(NoticeNumber),
+    /// A notice to write doesn't agree with its kind ([`NewNotice::check`]); a bug in
+    /// whatever made it, reported loudly, and nothing was written.
+    #[error(transparent)]
+    Notice(#[from] NoticeShape),
     /// A record breaks an invariant; a bug, reported loudly.
     #[error(transparent)]
     Invariant(#[from] InvariantViolation),
@@ -502,7 +535,8 @@ impl StoreError {
             Self::Invariant(_)
             | Self::NotReady(NotReady::Inconsistent)
             | Self::ArchiveMarkerLeft
-            | Self::ArchiveClock => ExitCode::Internal,
+            | Self::ArchiveClock
+            | Self::Notice(_) => ExitCode::Internal,
             Self::Rule(_)
             | Self::NotReady(_)
             | Self::TokenRequired
@@ -517,7 +551,8 @@ impl StoreError {
             | Self::Cycle
             | Self::SecondParent
             | Self::KeyReused
-            | Self::Retained(_) => ExitCode::BadInput,
+            | Self::Retained(_)
+            | Self::NoticeUnwritten(_) => ExitCode::BadInput,
         }
     }
 }
@@ -550,7 +585,7 @@ impl From<HolderRefusal> for StoreError {
 }
 
 /// The store task that will implement an operation, for [`NotImplemented`]. Each names a
-/// row of docs/roadmap.md's Phase 1 table.
+/// row of docs/roadmap.md's tables.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum PendingTask {
@@ -564,6 +599,8 @@ pub enum PendingTask {
     S5,
     /// Search, the change feed, projects, subscriptions and agents.
     S6,
+    /// The notifier, the inbox and push targets (Phase 3).
+    R4,
 }
 
 impl core::fmt::Display for PendingTask {
@@ -574,6 +611,7 @@ impl core::fmt::Display for PendingTask {
             Self::S4 => "S4",
             Self::S5 => "S5",
             Self::S6 => "S6",
+            Self::R4 => "R4",
         })
     }
 }
@@ -1091,7 +1129,9 @@ pub trait Store: Send + Sync {
         repo: RepoMatch,
         respond: Respond<'_, Project>,
     ) -> impl Future<Output = StoreResult<Written<Project>>> + Send;
-    /// Adds or replaces the subscription for its address and project.
+    /// Adds or replaces the subscription for its agent and project. The caller names
+    /// subscriber kinds only ([`Subscription::wanted`]); `musterd` subscribes the calling
+    /// agent, never another.
     ///
     /// # Errors
     /// [`StoreError::NotFound`]`(`[`Missing::Project`]`)` when it names a project that
@@ -1102,19 +1142,76 @@ pub trait Store: Send + Sync {
         subscription: Subscription,
         respond: Respond<'_, Subscription>,
     ) -> impl Future<Output = StoreResult<Written<Subscription>>> + Send;
-    /// Removes the subscription for an address and project.
+    /// Removes an agent's subscription to a project, or to every project. Removing one
+    /// that doesn't exist changes nothing.
     fn unsubscribe(
         &self,
         ctx: &WriteContext,
-        address: &AgentId,
+        agent: &AgentId,
         project: Option<&ProjectKey>,
         respond: Respond<'_, ()>,
     ) -> impl Future<Output = StoreResult<Written<()>>> + Send;
-    /// Every live subscription.
+    /// Every live subscription, ordered by agent, then project, every-project first.
     fn subscriptions(
         &self,
         now: Timestamp,
     ) -> impl Future<Output = StoreResult<Vec<Subscription>>> + Send;
+    /// Writes notices into their recipients' inboxes, in one transaction, in the order
+    /// given, each numbered from `counter:notices`, which it bumps; returns the notices
+    /// written now, numbered. A notice whose recipient, kind, task and source another
+    /// already has, written before or earlier in `notices`, is not written again
+    /// (`notice_once`), so the notifier's overlap, or a batch a restart repeats, adds
+    /// nothing (docs/notices.md, "The inbox"). A `health` notice names no task, so
+    /// nothing makes it once: its one writer never repeats one. The notifier's write
+    /// (R4) alone calls this.
+    ///
+    /// # Errors
+    /// [`StoreError::Notice`] when a notice doesn't agree with its kind
+    /// ([`NewNotice::check`]); nothing is written.
+    fn write_notices(
+        &self,
+        notices: Vec<NewNotice>,
+    ) -> impl Future<Output = StoreResult<Vec<Notice>>> + Send;
+    /// Raises `counter:notices` so the next notice is numbered at least `next`; never
+    /// lowers it. A notifier that starts with no cursor raises it to `musterd`'s clock in
+    /// Unix milliseconds, so no number issued before a restore is issued again
+    /// (docs/notices.md, "Delivery guarantees").
+    fn raise_notice_counter(
+        &self,
+        next: NoticeNumber,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// A page of an agent's inbox: its notices numbered after [`InboxQuery::after`], or
+    /// after its read position, oldest first, at most [`InboxQuery::limit`], with its
+    /// read position and whether more follow. An agent with no notices, or none the store
+    /// has seen, has an empty inbox and has read nothing. It moves nothing: reading and
+    /// advancing are two operations, so a client can look without marking anything read.
+    fn inbox(&self, query: &InboxQuery) -> impl Future<Output = StoreResult<Inbox>> + Send;
+    /// Advances the calling agent's read position through `through`, if that is past
+    /// it, and returns the position, which only moves forward (docs/data-model.md).
+    ///
+    /// # Errors
+    /// [`StoreError::NoticeUnwritten`] for a number no notice has had yet, at or beyond
+    /// `counter:notices` (exit 1).
+    fn mark_inbox_read(
+        &self,
+        ctx: &WriteContext,
+        through: NoticeNumber,
+        respond: Respond<'_, NoticeNumber>,
+    ) -> impl Future<Output = StoreResult<Written<NoticeNumber>>> + Send;
+    /// Sets the calling agent's push target, or clears it with `None`, so its notices
+    /// only wait in its inbox; returns what it is now. An agent sets only its own. Whether
+    /// a webhook's name is one `musterd.toml` defines is `musterd`'s to check, before this.
+    fn set_push(
+        &self,
+        ctx: &WriteContext,
+        target: Option<PushTarget>,
+        respond: Respond<'_, Option<PushTarget>>,
+    ) -> impl Future<Output = StoreResult<Written<Option<PushTarget>>>> + Send;
+    /// An agent's push target; none when it has none, or the store hasn't seen it.
+    fn push_target(
+        &self,
+        agent: &AgentId,
+    ) -> impl Future<Output = StoreResult<Option<PushTarget>>> + Send;
     /// Deletes `request` records written before `before` (24 hours ago); returns how
     /// many.
     fn purge_requests(&self, before: Timestamp) -> impl Future<Output = StoreResult<u64>> + Send;
@@ -1209,6 +1306,8 @@ mod tests {
             (StoreError::SecondParent, BadInput),
             (StoreError::Busy, Busy),
             (StoreError::KeyReused, BadInput),
+            (StoreError::NoticeUnwritten(NoticeNumber::new(7)), BadInput),
+            (StoreError::Notice(NoticeShape::HealthWithTask), Internal),
             (
                 StoreError::Invariant(InvariantViolation::StatusAndClaim),
                 Internal,

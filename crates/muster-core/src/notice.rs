@@ -1,0 +1,595 @@
+//! Notices: what an agent is told, kept in its inbox, and how it may have them pushed
+//! (docs/notices.md, ADR 0006).
+
+use core::fmt;
+use core::str::FromStr;
+
+use jiff::{SignedDuration, Timestamp};
+use serde::{Deserialize, Serialize};
+
+use crate::ids::{AgentId, EventId, TaskId};
+
+/// What an agent can be told: one set for the holder's kinds and the subscribers', which
+/// grows in `/v1` (docs/versioning.md). Readiness is computed, not an event, so "became
+/// ready" is a notice of its own, found by the notifier (ADR 0004).
+///
+/// The order is the wire order of a subscription's notices, which list the four default
+/// kinds first, as they always have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum NoticeKind {
+    /// To subscribers: a task became ready: its last blocker closed, a deferral ended, or
+    /// it was unblocked, reopened or created ready.
+    Ready,
+    /// To subscribers: a task was blocked.
+    Blocked,
+    /// To subscribers: a task was closed.
+    Closed,
+    /// To the holder and to subscribers: the claim ended as `expired`.
+    Expired,
+    /// To subscribers that name it: a task in the project was claimed, fresh or over an
+    /// expired claim.
+    Claimed,
+    /// To subscribers that name it: a check of `muster doctor` changed level. It names no
+    /// task.
+    Health,
+    /// To the holder: the lease has less than `[leases] warn_before` left.
+    LeaseExpiring,
+    /// To the holder: an agent other than the holder ended the claim.
+    TakenBack,
+    /// To the holder: another agent added a note to the task.
+    NoteAdded,
+}
+
+impl NoticeKind {
+    /// Every kind, in the order docs/notices.md lists them.
+    pub const ALL: [Self; 9] = [
+        Self::LeaseExpiring,
+        Self::TakenBack,
+        Self::Expired,
+        Self::NoteAdded,
+        Self::Ready,
+        Self::Blocked,
+        Self::Closed,
+        Self::Claimed,
+        Self::Health,
+    ];
+    /// What a subscription asks for when it names no kind: every subscriber kind but
+    /// `claimed` and `health`, which a subscription names only on purpose.
+    pub const DEFAULT: [Self; 4] = [Self::Ready, Self::Blocked, Self::Closed, Self::Expired];
+    /// The kinds a subscription may name.
+    pub const SUBSCRIBER: [Self; 6] = [
+        Self::Ready,
+        Self::Blocked,
+        Self::Closed,
+        Self::Expired,
+        Self::Claimed,
+        Self::Health,
+    ];
+    /// The kinds the holder of a claim is sent, with no subscription.
+    pub const HOLDER: [Self; 4] = [
+        Self::LeaseExpiring,
+        Self::TakenBack,
+        Self::Expired,
+        Self::NoteAdded,
+    ];
+
+    /// Whether a subscription may name this kind. The holder-only kinds follow the claim
+    /// and can't be subscribed to.
+    pub const fn subscribable(self) -> bool {
+        !matches!(
+            self,
+            Self::LeaseExpiring | Self::TakenBack | Self::NoteAdded
+        )
+    }
+
+    /// Whether a notice of this kind names a task: all but `health`.
+    pub const fn names_a_task(self) -> bool {
+        !matches!(self, Self::Health)
+    }
+
+    /// The wire name, such as `lease_expiring`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ready => "ready",
+            Self::Blocked => "blocked",
+            Self::Closed => "closed",
+            Self::Expired => "expired",
+            Self::Claimed => "claimed",
+            Self::Health => "health",
+            Self::LeaseExpiring => "lease_expiring",
+            Self::TakenBack => "taken_back",
+            Self::NoteAdded => "note_added",
+        }
+    }
+}
+
+impl fmt::Display for NoticeKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// A subscription named a kind only a claim's holder is sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("{0} is sent to a claim's holder and can't be subscribed to")]
+pub struct HolderOnly(pub NoticeKind);
+
+/// A notice's number: its place in `counter:notices`, from 1, so each agent's notices are
+/// numbered in the order they were written. As a read position, [`NoticeNumber::NONE`]
+/// says nothing was read yet.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
+#[serde(transparent)]
+pub struct NoticeNumber(u64);
+
+impl NoticeNumber {
+    /// No notice: the read position of an agent that has read none.
+    pub const NONE: Self = Self(0);
+    /// The first number a notice gets.
+    pub const FIRST: Self = Self(1);
+
+    /// Wraps a number.
+    pub const fn new(n: u64) -> Self {
+        Self(n)
+    }
+
+    /// The number.
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+
+    /// The number after this one, or `None` past `u64::MAX`.
+    #[must_use]
+    pub fn next(self) -> Option<Self> {
+        self.0.checked_add(1).map(Self)
+    }
+}
+
+impl fmt::Display for NoticeNumber {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// The level of a `muster doctor` check, as a `health` notice records it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HealthLevel {
+    /// Healthy.
+    Ok,
+    /// Worth a look.
+    Warn,
+    /// Broken.
+    Fail,
+}
+
+/// What a `health` notice records: a check that changed level.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthChange {
+    /// The check, by its wire name, such as `notifier_lag` (`muster_api::DoctorCheck`).
+    pub check: String,
+    /// Its new level.
+    pub level: HealthLevel,
+    /// The level it left.
+    pub was: HealthLevel,
+    /// What the check found, in words.
+    pub detail: String,
+}
+
+/// A notice to be written into its recipient's inbox: everything but its number, which
+/// the store gives it from `counter:notices` as it writes it.
+///
+/// `source` names what the notice is about, so a repeat of it is found and not written
+/// again (docs/notices.md, "The inbox"): the event's id; for `lease_expiring`, the lease
+/// end it warns of (the claim's `lease_until`); for a deferral's `ready`, the deferral's
+/// end; for the `ready` of a start with no cursor, the task's revision, `rev:7`; for
+/// `health`, the check and the instant of the pass that saw the change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewNotice {
+    /// The recipient.
+    pub agent: AgentId,
+    /// What it tells.
+    pub kind: NoticeKind,
+    /// The task it concerns; none only for `health`.
+    pub task: Option<TaskId>,
+    /// The event it came from, if one did: none for `lease_expiring`, for a `ready` found
+    /// when a deferral ended or by the scan at a start with no cursor, and for `health`.
+    pub event: Option<EventId>,
+    /// What it is about, which makes it written once.
+    pub source: String,
+    /// When it was made, by `musterd`'s clock.
+    pub created_at: Timestamp,
+    /// For `health` only: the change.
+    pub health: Option<HealthChange>,
+}
+
+/// A notice whose fields don't agree with its kind: a bug in what made it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum NoticeShape {
+    /// A notice of a kind that names a task names none.
+    #[error("a {0} notice names no task")]
+    NoTask(NoticeKind),
+    /// A `health` notice names a task.
+    #[error("a health notice names a task")]
+    HealthWithTask,
+    /// A `health` notice has no change, or another kind has one.
+    #[error("a {0} notice's health change is missing or out of place")]
+    Health(NoticeKind),
+}
+
+impl NewNotice {
+    /// Checks that the fields agree with the kind: a task exactly when the kind names
+    /// one, and a health change exactly for `health`.
+    ///
+    /// # Errors
+    /// The first disagreement.
+    pub const fn check(&self) -> Result<(), NoticeShape> {
+        let health = matches!(self.kind, NoticeKind::Health);
+        if health != self.health.is_some() {
+            return Err(NoticeShape::Health(self.kind));
+        }
+        match (self.kind.names_a_task(), self.task.is_some()) {
+            (true, false) => Err(NoticeShape::NoTask(self.kind)),
+            (false, true) => Err(NoticeShape::HealthWithTask),
+            _ => Ok(()),
+        }
+    }
+
+    /// The notice, numbered.
+    #[must_use]
+    pub fn numbered(self, number: NoticeNumber) -> Notice {
+        Notice {
+            agent: self.agent,
+            number,
+            kind: self.kind,
+            task: self.task,
+            event: self.event,
+            source: self.source,
+            created_at: self.created_at,
+            health: self.health,
+        }
+    }
+}
+
+/// A notice in an inbox: `notice:[agent, number]` (docs/data-model.md).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Notice {
+    /// The recipient.
+    pub agent: AgentId,
+    /// Its number.
+    pub number: NoticeNumber,
+    /// What it tells.
+    pub kind: NoticeKind,
+    /// The task it concerns; none only for `health`.
+    pub task: Option<TaskId>,
+    /// The event it came from, if one did ([`NewNotice::event`]).
+    pub event: Option<EventId>,
+    /// What it is about ([`NewNotice::source`]).
+    pub source: String,
+    /// When it was made, by `musterd`'s clock.
+    pub created_at: Timestamp,
+    /// For `health` only: the change.
+    pub health: Option<HealthChange>,
+}
+
+/// The most notices one read of an inbox answers (docs/notices.md, "Fetching").
+pub const INBOX_PAGE: u32 = 100;
+
+/// How long a read of an empty inbox may wait for its first notice: humantime text such
+/// as `30s` on the wire, from nothing to [`InboxWait::MAX`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct InboxWait(SignedDuration);
+
+/// A wait that can't be used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum InboxWaitError {
+    /// The text isn't a duration.
+    #[error("wait isn't a duration such as 30s")]
+    NotADuration,
+    /// Negative.
+    #[error("wait is negative")]
+    Negative,
+    /// Longer than [`InboxWait::MAX`].
+    #[error("wait is longer than 60s")]
+    TooLong,
+}
+
+impl InboxWait {
+    /// The longest wait.
+    pub const MAX: SignedDuration = SignedDuration::from_secs(60);
+
+    /// Checks a duration against the bounds.
+    ///
+    /// # Errors
+    /// When it is negative or longer than [`InboxWait::MAX`].
+    pub fn new(d: SignedDuration) -> Result<Self, InboxWaitError> {
+        if d.is_negative() {
+            Err(InboxWaitError::Negative)
+        } else if d > Self::MAX {
+            Err(InboxWaitError::TooLong)
+        } else {
+            Ok(Self(d))
+        }
+    }
+
+    /// The duration.
+    pub const fn get(self) -> SignedDuration {
+        self.0
+    }
+}
+
+impl FromStr for InboxWait {
+    type Err = InboxWaitError;
+    fn from_str(s: &str) -> Result<Self, InboxWaitError> {
+        Self::new(s.parse().map_err(|_| InboxWaitError::NotADuration)?)
+    }
+}
+
+impl TryFrom<String> for InboxWait {
+    type Error = InboxWaitError;
+    fn try_from(s: String) -> Result<Self, InboxWaitError> {
+        s.parse()
+    }
+}
+
+impl From<InboxWait> for String {
+    fn from(w: InboxWait) -> Self {
+        w.to_string()
+    }
+}
+
+impl fmt::Display for InboxWait {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:#}", self.0)
+    }
+}
+
+/// The name of a webhook `musterd.toml` defines (`[push.webhook.<name>]`): 1 to 64 ASCII
+/// letters, digits, `-` and `_`, the characters of a bare TOML key.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct WebhookName(String);
+
+impl WebhookName {
+    /// The longest name.
+    pub const MAX_LEN: usize = 64;
+
+    /// The name.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl FromStr for WebhookName {
+    type Err = PushTargetError;
+    fn from_str(s: &str) -> Result<Self, PushTargetError> {
+        let ok = !s.is_empty()
+            && s.len() <= Self::MAX_LEN
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        if ok {
+            Ok(Self(s.to_owned()))
+        } else {
+            Err(PushTargetError::BadWebhookName)
+        }
+    }
+}
+
+impl fmt::Display for WebhookName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Where an agent's notices are pushed, besides its inbox: `rex` or `webhook:<name>` on
+/// the wire. A growing set in `/v1` (docs/versioning.md).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+#[non_exhaustive]
+pub enum PushTarget {
+    /// `musterd` runs `rex-agent tell` to the agent itself.
+    Rex,
+    /// `musterd` posts to a webhook its own config defines, by name.
+    Webhook(WebhookName),
+}
+
+/// Text that isn't a push target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum PushTargetError {
+    /// Neither `rex` nor `webhook:<name>`.
+    #[error("a push target is rex or webhook:<name>")]
+    Unknown,
+    /// A webhook's name isn't 1 to 64 ASCII letters, digits, `-` and `_`.
+    #[error("a webhook's name is 1 to 64 ASCII letters, digits, - and _")]
+    BadWebhookName,
+}
+
+impl FromStr for PushTarget {
+    type Err = PushTargetError;
+    fn from_str(s: &str) -> Result<Self, PushTargetError> {
+        match s.split_once(':') {
+            None if s == "rex" => Ok(Self::Rex),
+            Some(("webhook", name)) => Ok(Self::Webhook(name.parse()?)),
+            _ => Err(PushTargetError::Unknown),
+        }
+    }
+}
+
+impl TryFrom<String> for PushTarget {
+    type Error = PushTargetError;
+    fn try_from(s: String) -> Result<Self, PushTargetError> {
+        s.parse()
+    }
+}
+
+impl From<PushTarget> for String {
+    fn from(t: PushTarget) -> Self {
+        t.to_string()
+    }
+}
+
+impl fmt::Display for PushTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Rex => f.write_str("rex"),
+            Self::Webhook(name) => write!(f, "webhook:{name}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kinds_have_their_wire_names_and_their_recipients() {
+        for kind in NoticeKind::ALL {
+            assert_eq!(
+                serde_json::to_value(kind).unwrap(),
+                serde_json::json!(kind.as_str())
+            );
+            assert_eq!(kind.to_string(), kind.as_str());
+            assert_eq!(
+                kind.subscribable(),
+                NoticeKind::SUBSCRIBER.contains(&kind),
+                "{kind}"
+            );
+            // Every kind goes to the holder or to subscribers; `expired` to both.
+            assert!(
+                NoticeKind::HOLDER.contains(&kind) || kind.subscribable(),
+                "{kind}"
+            );
+        }
+        assert!(
+            NoticeKind::DEFAULT
+                .iter()
+                .all(|k| NoticeKind::SUBSCRIBER.contains(k))
+        );
+        assert!(!NoticeKind::DEFAULT.contains(&NoticeKind::Claimed));
+        assert!(!NoticeKind::DEFAULT.contains(&NoticeKind::Health));
+        assert_eq!(
+            NoticeKind::ALL
+                .iter()
+                .filter(|k| !k.names_a_task())
+                .collect::<Vec<_>>(),
+            [&NoticeKind::Health]
+        );
+    }
+
+    fn notice(kind: NoticeKind) -> NewNotice {
+        NewNotice {
+            agent: "mac:w1".parse().unwrap(),
+            kind,
+            task: Some("uwb-1".parse().unwrap()),
+            event: None,
+            source: "x".into(),
+            created_at: Timestamp::UNIX_EPOCH,
+            health: None,
+        }
+    }
+
+    #[test]
+    fn a_notice_names_a_task_unless_it_is_health_which_holds_its_change() {
+        assert_eq!(notice(NoticeKind::Ready).check(), Ok(()));
+        let mut untasked = notice(NoticeKind::LeaseExpiring);
+        untasked.task = None;
+        assert_eq!(
+            untasked.check(),
+            Err(NoticeShape::NoTask(NoticeKind::LeaseExpiring))
+        );
+        let change = HealthChange {
+            check: "notifier_lag".into(),
+            level: HealthLevel::Warn,
+            was: HealthLevel::Ok,
+            detail: "p95 22 s (120 notices)".into(),
+        };
+        let mut health = notice(NoticeKind::Health);
+        health.health = Some(change.clone());
+        assert_eq!(health.check(), Err(NoticeShape::HealthWithTask));
+        health.task = None;
+        assert_eq!(health.check(), Ok(()));
+        health.health = None;
+        assert_eq!(health.check(), Err(NoticeShape::Health(NoticeKind::Health)));
+        let mut ready = notice(NoticeKind::Ready);
+        ready.health = Some(change);
+        assert_eq!(ready.check(), Err(NoticeShape::Health(NoticeKind::Ready)));
+        let numbered = notice(NoticeKind::Ready).numbered(NoticeNumber::new(7));
+        assert_eq!(numbered.number.get(), 7);
+        assert_eq!(numbered.kind, NoticeKind::Ready);
+    }
+
+    #[test]
+    fn a_push_target_is_rex_or_a_named_webhook() {
+        for text in [
+            "rex",
+            "webhook:ops",
+            "webhook:a_b-9",
+            &format!("webhook:{}", "w".repeat(64)),
+        ] {
+            let target: PushTarget = text.parse().unwrap();
+            assert_eq!(target.to_string(), text);
+            assert_eq!(
+                serde_json::from_value::<PushTarget>(serde_json::json!(text)).unwrap(),
+                target
+            );
+            assert_eq!(
+                serde_json::to_value(&target).unwrap(),
+                serde_json::json!(text)
+            );
+        }
+        for (text, why) in [
+            ("", PushTargetError::Unknown),
+            ("Rex", PushTargetError::Unknown),
+            ("rex:me", PushTargetError::Unknown),
+            ("slack", PushTargetError::Unknown),
+            ("webhook", PushTargetError::Unknown),
+            ("webhook:", PushTargetError::BadWebhookName),
+            ("webhook:a b", PushTargetError::BadWebhookName),
+            ("webhook:a.b", PushTargetError::BadWebhookName),
+            ("webhook:a:b", PushTargetError::BadWebhookName),
+            (
+                &format!("webhook:{}", "w".repeat(65)),
+                PushTargetError::BadWebhookName,
+            ),
+        ] {
+            assert_eq!(text.parse::<PushTarget>(), Err(why), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_wait_is_humantime_text_up_to_a_minute() {
+        let w: InboxWait = "30s".parse().unwrap();
+        assert_eq!(w.get(), SignedDuration::from_secs(30));
+        assert_eq!(serde_json::to_value(w).unwrap(), serde_json::json!("30s"));
+        assert_eq!(
+            serde_json::from_value::<InboxWait>(serde_json::json!("1m"))
+                .unwrap()
+                .get(),
+            InboxWait::MAX
+        );
+        assert_eq!(
+            "0s".parse::<InboxWait>().map(InboxWait::get),
+            Ok(SignedDuration::ZERO)
+        );
+        assert_eq!("61s".parse::<InboxWait>(), Err(InboxWaitError::TooLong));
+        assert_eq!("-1s".parse::<InboxWait>(), Err(InboxWaitError::Negative));
+        assert_eq!(
+            "soon".parse::<InboxWait>(),
+            Err(InboxWaitError::NotADuration)
+        );
+    }
+
+    #[test]
+    fn numbers_count_from_one_and_none_is_nothing_read() {
+        assert!(NoticeNumber::NONE < NoticeNumber::FIRST);
+        assert_eq!(NoticeNumber::NONE.next(), Some(NoticeNumber::FIRST));
+        assert_eq!(NoticeNumber::new(u64::MAX).next(), None);
+        assert_eq!(serde_json::to_value(NoticeNumber::new(1843)).unwrap(), 1843);
+    }
+}

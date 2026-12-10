@@ -10,14 +10,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use jiff::{SignedDuration, Timestamp};
 use muster_core::{
     Actor, AgentId, AgentKind, BlockedOn, ClaimEpoch, ClaimMode, ClaimToken, Credential, EventVerb,
-    Lease, LeaseLost, Link, LinkKind, NotReady, NoteKind, NoticeKind, Outcome, Priority, Project,
-    ProjectKey, ProjectName, RenewMode, Repeat, RepoMatch, RuleViolation, SearchField, SearchText,
+    HealthChange, HealthLevel, Lease, LeaseLost, Link, LinkKind, NewNotice, NotReady, NoteKind,
+    NoticeKind, NoticeNumber, NoticeShape, Outcome, Priority, Project, ProjectKey, ProjectName,
+    PushTarget, RenewMode, Repeat, RepoMatch, RuleViolation, SearchField, SearchText,
     SearchTextError, Status, Subscription, SystemActor, Task, TaskId, TaskKind, Title,
     Versionstamp,
 };
 use muster_store::{
     AgentReport, BlockRequest, ClaimGranted, ClaimRequest, ClaimTarget, CloseRequest, EditGuard,
-    Missing, NewNote, NewTask, ReadyQuery, RequestHash, Store, StoreError, StoreResult,
+    InboxQuery, Missing, NewNote, NewTask, ReadyQuery, RequestHash, Store, StoreError, StoreResult,
     StoredResponse, TaskFilter, TaskPatch, WriteContext, Written,
 };
 use muster_testkit::mem::{MemClock, MemStore};
@@ -2851,10 +2852,10 @@ async fn a_path_maps_to_one_project_per_machine() {
 }
 
 #[tokio::test]
-async fn subscriptions_are_one_per_address_and_project_and_lapse() {
+async fn subscriptions_are_one_per_agent_and_project_and_lapse() {
     let fx = Fx::new().await;
     let sub = |project: Option<&str>, expires: Option<i64>, notices: &[NoticeKind]| Subscription {
-        address: agent("mac:watcher"),
+        agent: agent("mac:watcher"),
         project: project.map(key),
         notices: notices.iter().copied().collect(),
         expires_at: expires.map(|s| t0() + secs(s)),
@@ -2870,7 +2871,7 @@ async fn subscriptions_are_one_per_address_and_project_and_lapse() {
             .await
             .unwrap(),
     );
-    // The same address and project replaces.
+    // The same agent and project replaces.
     let _ = fresh(
         put(sub(Some("pj"), Some(100), &[NoticeKind::Blocked]))
             .await
@@ -2893,6 +2894,326 @@ async fn subscriptions_are_one_per_address_and_project_and_lapse() {
         .unwrap();
     let () = fresh(w);
     assert_eq!(fx.store.subscriptions(t0()).await.unwrap().len(), 1);
+}
+
+/// A notice to `who` about task `task` from `source`.
+fn notice(who: &str, kind: NoticeKind, task: &str, source: &str) -> NewNotice {
+    NewNotice {
+        agent: agent(who),
+        kind,
+        task: Some(id(task)),
+        event: None,
+        source: source.into(),
+        created_at: t0(),
+        health: None,
+    }
+}
+
+/// A `health` notice to `who`: no task, and its change.
+fn health(who: &str, source: &str) -> NewNotice {
+    NewNotice {
+        agent: agent(who),
+        kind: NoticeKind::Health,
+        task: None,
+        event: None,
+        source: source.into(),
+        created_at: t0(),
+        health: Some(HealthChange {
+            check: "notifier_lag".into(),
+            level: HealthLevel::Warn,
+            was: HealthLevel::Ok,
+            detail: "p95 22 s (120 notices)".into(),
+        }),
+    }
+}
+
+fn numbers(notices: &[muster_core::Notice]) -> Vec<u64> {
+    notices.iter().map(|n| n.number.get()).collect()
+}
+
+fn page(who: &str, after: Option<u64>, limit: u32) -> InboxQuery {
+    InboxQuery {
+        agent: agent(who),
+        after: after.map(NoticeNumber::new),
+        limit: NonZeroU32::new(limit).unwrap(),
+    }
+}
+
+#[tokio::test]
+async fn notices_are_numbered_in_order_and_written_once() {
+    let fx = Fx::new().await;
+    let first = fx
+        .store
+        .write_notices(vec![
+            notice(
+                "mac:w1",
+                NoticeKind::LeaseExpiring,
+                "pj-1",
+                "2026-11-24T00:05:00Z",
+            ),
+            notice("mac:boss", NoticeKind::Ready, "pj-2", "ev1"),
+            notice("mac:w1", NoticeKind::NoteAdded, "pj-1", "ev2"),
+        ])
+        .await
+        .unwrap();
+    // One counter for every inbox, in the order given.
+    assert_eq!(numbers(&first), [1, 2, 3]);
+    assert_eq!(first[1].agent, agent("mac:boss"));
+    // The overlap re-reading the same changes writes nothing; a repeat inside one batch is
+    // written once; what differs in recipient, kind, task or source is new.
+    let again = fx
+        .store
+        .write_notices(vec![
+            notice(
+                "mac:w1",
+                NoticeKind::LeaseExpiring,
+                "pj-1",
+                "2026-11-24T00:05:00Z",
+            ),
+            notice("mac:boss", NoticeKind::Ready, "pj-2", "ev1"),
+            notice("mac:boss", NoticeKind::Closed, "pj-3", "ev3"),
+            notice("mac:boss", NoticeKind::Closed, "pj-3", "ev3"),
+            notice("mac:w2", NoticeKind::Ready, "pj-2", "ev1"),
+            notice("mac:boss", NoticeKind::Blocked, "pj-2", "ev1"),
+            notice("mac:boss", NoticeKind::Ready, "pj-4", "ev1"),
+            // A lease renewed and left to run out again warns again.
+            notice(
+                "mac:w1",
+                NoticeKind::LeaseExpiring,
+                "pj-1",
+                "2026-11-24T00:20:00Z",
+            ),
+        ])
+        .await
+        .unwrap();
+    assert_eq!(numbers(&again), [4, 5, 6, 7, 8]);
+    assert_eq!(
+        again.iter().map(|n| n.kind).collect::<Vec<_>>(),
+        [
+            NoticeKind::Closed,
+            NoticeKind::Ready,
+            NoticeKind::Blocked,
+            NoticeKind::Ready,
+            NoticeKind::LeaseExpiring
+        ]
+    );
+    // A health notice names no task, so nothing makes it once: its one writer never
+    // repeats one.
+    let told = fx
+        .store
+        .write_notices(vec![
+            health("mac:op", "notifier_lag@t1"),
+            health("mac:op", "notifier_lag@t1"),
+        ])
+        .await
+        .unwrap();
+    assert_eq!(numbers(&told), [9, 10]);
+    assert!(told.iter().all(|n| n.task.is_none() && n.health.is_some()));
+    // An empty batch writes nothing and takes no number.
+    assert_eq!(
+        numbers(&fx.store.write_notices(vec![]).await.unwrap()),
+        Vec::<u64>::new()
+    );
+    let next = fx
+        .store
+        .write_notices(vec![notice("mac:w1", NoticeKind::TakenBack, "pj-1", "ev9")])
+        .await
+        .unwrap();
+    assert_eq!(numbers(&next), [11]);
+}
+
+#[tokio::test]
+async fn a_notice_that_doesnt_fit_its_kind_writes_nothing_of_its_batch() {
+    let fx = Fx::new().await;
+    let mut untasked = notice("mac:w1", NoticeKind::Ready, "pj-1", "ev1");
+    untasked.task = None;
+    let err = fx
+        .store
+        .write_notices(vec![
+            notice("mac:w1", NoticeKind::Closed, "pj-1", "ev1"),
+            untasked,
+        ])
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            StoreError::Notice(NoticeShape::NoTask(NoticeKind::Ready))
+        ),
+        "{err}"
+    );
+    assert_eq!(err.exit_code(), muster_core::ExitCode::Internal);
+    let inbox = fx.store.inbox(&page("mac:w1", None, 100)).await.unwrap();
+    assert_eq!(numbers(&inbox.notices), Vec::<u64>::new());
+    // And took no number.
+    let written = fx
+        .store
+        .write_notices(vec![notice("mac:w1", NoticeKind::Closed, "pj-1", "ev1")])
+        .await
+        .unwrap();
+    assert_eq!(numbers(&written), [1]);
+}
+
+#[tokio::test]
+async fn an_inbox_is_one_agents_notices_oldest_first_a_page_at_a_time() {
+    let fx = Fx::new().await;
+    let batch = (1..=5)
+        .flat_map(|n| {
+            [
+                notice("mac:w1", NoticeKind::NoteAdded, "pj-1", &format!("a{n}")),
+                notice("mac:w2", NoticeKind::NoteAdded, "pj-1", &format!("b{n}")),
+            ]
+        })
+        .collect();
+    let _ = fx.store.write_notices(batch).await.unwrap();
+    // `mac:w1` has the odd numbers. Nothing read yet: the whole inbox, in pages.
+    let first = fx.store.inbox(&page("mac:w1", None, 2)).await.unwrap();
+    assert_eq!(numbers(&first.notices), [1, 3]);
+    assert_eq!(first.read, NoticeNumber::NONE);
+    assert!(first.more);
+    let second = fx.store.inbox(&page("mac:w1", Some(3), 2)).await.unwrap();
+    assert_eq!(numbers(&second.notices), [5, 7]);
+    assert!(second.more);
+    let last = fx.store.inbox(&page("mac:w1", Some(7), 2)).await.unwrap();
+    assert_eq!(numbers(&last.notices), [9]);
+    assert!(!last.more);
+    // A page that ends at the last notice says no more follow.
+    let exact = fx.store.inbox(&page("mac:w1", Some(5), 2)).await.unwrap();
+    assert_eq!(numbers(&exact.notices), [7, 9]);
+    assert!(!exact.more);
+    // Reading moves nothing.
+    let again = fx.store.inbox(&page("mac:w1", None, 100)).await.unwrap();
+    assert_eq!(numbers(&again.notices), [1, 3, 5, 7, 9]);
+    // An agent the store has never seen has an empty inbox and has read nothing.
+    let stranger = fx
+        .store
+        .inbox(&page("mac:nobody", None, 100))
+        .await
+        .unwrap();
+    assert_eq!(numbers(&stranger.notices), Vec::<u64>::new());
+    assert_eq!(stranger.read, NoticeNumber::NONE);
+    assert!(!stranger.more);
+}
+
+#[tokio::test]
+async fn the_read_position_only_moves_forward_and_never_past_what_was_written() {
+    let fx = Fx::new().await;
+    let batch = (1..=4)
+        .map(|n| notice("mac:w1", NoticeKind::NoteAdded, "pj-1", &format!("ev{n}")))
+        .collect();
+    let _ = fx.store.write_notices(batch).await.unwrap();
+    let mark = |through: u64| {
+        let ctx = fx.ctx("mac:w1");
+        let store = &fx.store;
+        async move {
+            store
+                .mark_inbox_read(&ctx, NoticeNumber::new(through), &rsp)
+                .await
+        }
+    };
+    assert_eq!(fresh(mark(2).await.unwrap()), NoticeNumber::new(2));
+    let unread = fx.store.inbox(&page("mac:w1", None, 100)).await.unwrap();
+    assert_eq!(unread.read, NoticeNumber::new(2));
+    assert_eq!(numbers(&unread.notices), [3, 4]);
+    // An explicit `after` shows notices already read.
+    let all = fx.store.inbox(&page("mac:w1", Some(0), 100)).await.unwrap();
+    assert_eq!(numbers(&all.notices), [1, 2, 3, 4]);
+    // Never backwards: an older number leaves the position where it is.
+    assert_eq!(fresh(mark(1).await.unwrap()), NoticeNumber::new(2));
+    assert_eq!(fresh(mark(0).await.unwrap()), NoticeNumber::new(2));
+    assert_eq!(fresh(mark(4).await.unwrap()), NoticeNumber::new(4));
+    // A number no notice has had yet is refused (exit 1), and changes nothing.
+    for beyond in [5, 99] {
+        let err = mark(beyond).await.unwrap_err();
+        assert!(
+            matches!(err, StoreError::NoticeUnwritten(n) if n.get() == beyond),
+            "{err}"
+        );
+        assert_eq!(err.exit_code(), muster_core::ExitCode::BadInput);
+    }
+    let empty = fx.store.inbox(&page("mac:w1", None, 100)).await.unwrap();
+    assert_eq!(empty.read, NoticeNumber::new(4));
+    assert_eq!(numbers(&empty.notices), Vec::<u64>::new());
+    // Another agent's position is its own.
+    let other = fx.store.inbox(&page("mac:w2", None, 100)).await.unwrap();
+    assert_eq!(other.read, NoticeNumber::NONE);
+    // The advance is an idempotent write: the same key and request answer as before.
+    let ctx = fx.ctx_with("mac:w1", "read-1", "through-3");
+    let _ = fresh(
+        fx.store
+            .mark_inbox_read(&ctx, NoticeNumber::new(3), &rsp)
+            .await
+            .unwrap(),
+    );
+    let repeat = fx
+        .store
+        .mark_inbox_read(&ctx, NoticeNumber::new(3), &rsp)
+        .await
+        .unwrap();
+    assert!(matches!(repeat, Written::Replayed(_)));
+}
+
+#[tokio::test]
+async fn a_raised_counter_numbers_the_next_notice_and_is_never_lowered() {
+    let fx = Fx::new().await;
+    let _ = fx
+        .store
+        .write_notices(vec![notice("mac:w1", NoticeKind::Ready, "pj-1", "ev1")])
+        .await
+        .unwrap();
+    let clock_ms = 1_795_000_000_000;
+    fx.store
+        .raise_notice_counter(NoticeNumber::new(clock_ms))
+        .await
+        .unwrap();
+    // Lowering it changes nothing.
+    fx.store
+        .raise_notice_counter(NoticeNumber::new(5))
+        .await
+        .unwrap();
+    let next = fx
+        .store
+        .write_notices(vec![notice("mac:w1", NoticeKind::Ready, "pj-1", "rev:7")])
+        .await
+        .unwrap();
+    assert_eq!(numbers(&next), [clock_ms]);
+    // The numbers between were never written, and can be read through.
+    let read = fresh(
+        fx.store
+            .mark_inbox_read(&fx.ctx("mac:w1"), NoticeNumber::new(clock_ms), &rsp)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(read.get(), clock_ms);
+}
+
+#[tokio::test]
+async fn an_agent_sets_and_clears_its_own_push_target() {
+    let fx = Fx::new().await;
+    let set = |who: &str, target: Option<PushTarget>| {
+        let ctx = fx.ctx(who);
+        let store = &fx.store;
+        async move { fresh(store.set_push(&ctx, target, &rsp).await.unwrap()) }
+    };
+    let rex: PushTarget = "rex".parse().unwrap();
+    let hook: PushTarget = "webhook:ops".parse().unwrap();
+    assert_eq!(fx.store.push_target(&agent("mac:w1")).await.unwrap(), None);
+    assert_eq!(set("mac:w1", Some(rex.clone())).await, Some(rex.clone()));
+    assert_eq!(set("mac:w2", Some(hook.clone())).await, Some(hook.clone()));
+    assert_eq!(
+        fx.store.push_target(&agent("mac:w1")).await.unwrap(),
+        Some(rex)
+    );
+    // Setting it again replaces it; clearing it leaves the inbox only.
+    assert_eq!(set("mac:w1", Some(hook.clone())).await, Some(hook.clone()));
+    assert_eq!(set("mac:w1", None).await, None);
+    assert_eq!(fx.store.push_target(&agent("mac:w1")).await.unwrap(), None);
+    // Clearing what isn't set is no error, and each agent's target is its own.
+    assert_eq!(set("mac:w1", None).await, None);
+    assert_eq!(
+        fx.store.push_target(&agent("mac:w2")).await.unwrap(),
+        Some(hook)
+    );
 }
 
 #[tokio::test]
