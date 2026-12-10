@@ -1,8 +1,9 @@
 //! S6's full-text search against a real `surreal start` (4.0.1) on `surrealkv:`, as `musterd`:
 //! every word anywhere in the task, intersected per word and ranked by the summed BM25 scores
 //! (docs/data-model.md, "Search"; docs/testing.md), the `words` analyzer's reading of the
-//! words (`search::analyze`, as #44's audit checked it), two fixed-seed property tests, and a
-//! measurement of what a search costs at scale.
+//! words (`search::analyze`, as #44's audit checked it), two fixed-seed property tests, a
+//! measurement of what a search costs at scale, and a check that the store reads one page of
+//! hits however many tasks match (#122).
 //!
 //! Tasks are created through the store; root writes the notes, since `add_note` is S5's.
 //!
@@ -26,9 +27,13 @@ use jiff::Timestamp;
 use muster_core::{
     NoteKind, Priority, ProjectKey, ProjectName, SearchField, SearchText, TaskId, TaskKind, Title,
 };
-use muster_store::{ConnectOptions, Missing, NewTask, SearchHit, Store, StoreError, SurrealStore};
+use muster_store::{
+    ConnectOptions, Connection, Credentials, Missing, NewTask, Password, SearchHit, Store,
+    StoreError, SurrealStore, migrate,
+};
 use muster_testkit::mem::{MemClock, MemStore};
-use muster_testkit::surreal::ScratchServer;
+use muster_testkit::proxy::FaultProxy;
+use muster_testkit::surreal::{DATABASE, NAMESPACE, ScratchServer, Storage};
 use proptest::prelude::*;
 use proptest::strategy::ValueTree;
 use proptest::test_runner::{Config, RngSeed, TestRunner};
@@ -921,5 +926,85 @@ fn search_cost_within_a_project_and_across_all() {
             .unwrap();
         assert_eq!(every.len(), usize::try_from(PER_PROJECT).unwrap());
         assert!(every[0].matched.contains(&Body));
+    });
+}
+
+/// The store reads one page of hits, not every hit (#122): through a proxy that counts what
+/// the server sends, a search for a word in every one of 2,000 tasks moves about what a search
+/// for a word in five tasks does, at a limit of five. The whole answer for the common word, at
+/// no limit, moves its 2,000 rows, so the proxy does see rows.
+#[test]
+fn a_search_reads_one_page_however_many_tasks_match() {
+    run(|| async {
+        let Some(server) = ScratchServer::start_or_skip(Storage::Memory).await else {
+            return;
+        };
+        let admin = Connection::open(&as_user(&server, server.muster_admin().unwrap()))
+            .await
+            .unwrap();
+        let _ = migrate::migrate(&admin).await.unwrap();
+        let proxy = FaultProxy::start(server.addr()).await.unwrap();
+        let musterd = server.musterd().unwrap();
+        let store = SurrealStore::open(ConnectOptions::new(
+            format!("ws://{}", proxy.address()),
+            NAMESPACE,
+            DATABASE,
+            Credentials::Database {
+                username: musterd.username.clone(),
+                password: Password::new(musterd.password.clone()),
+            },
+        ))
+        .await
+        .unwrap();
+        let tasks = 2000;
+        let rare = 5;
+        server
+            .sql(&format!(
+                "CREATE project:p SET name = 'p', next_number = {next}; \
+                 FOR $n IN 1..={tasks} {{ \
+                     CREATE type::record('task', ['p', $n]) SET project = project:p, \
+                     title = 'task ' + <string> $n, \
+                     body = IF $n % ({tasks} / {rare}) = 0 {{ 'relay needle' }} ELSE {{ 'relay' }}; \
+                     IF $n % 2 = 0 {{ \
+                         CREATE note SET task = type::record('task', ['p', $n]), \
+                         author = 'mac:w-build-3', kind = 'progress', body = 'relay log', \
+                         created_at = time::now(), task_rev = 2, task_seq = 0; \
+                     }}; \
+                 }};",
+                next = tasks + 1
+            ))
+            .await
+            .unwrap();
+
+        let read = async |text: &str, limit: u32| {
+            let before = proxy.bytes_from_server();
+            let hits = store
+                .search(
+                    None,
+                    &SearchText::new(text).unwrap(),
+                    NonZeroU32::new(limit).unwrap(),
+                )
+                .await
+                .unwrap();
+            (hits.len(), proxy.bytes_from_server() - before)
+        };
+        let (found, rare_bytes) = read("needle", 5).await;
+        assert_eq!(found, rare);
+        let (found, common_bytes) = read("relay", 5).await;
+        assert_eq!(found, 5);
+        let (found, every_bytes) = read("relay", u32::MAX).await;
+        assert_eq!(found, tasks);
+        eprintln!(
+            "bytes from the server: {rare_bytes} for {rare} of {rare} hits, \
+             {common_bytes} for 5 of {tasks}, {every_bytes} for all {tasks}"
+        );
+        assert!(
+            common_bytes < rare_bytes * 3 / 2,
+            "5 of {tasks} hits moved {common_bytes} bytes, 5 of {rare} moved {rare_bytes}"
+        );
+        assert!(
+            every_bytes > common_bytes * 20,
+            "the proxy counts rows: all {tasks} hits moved {every_bytes} bytes"
+        );
     });
 }
