@@ -34,8 +34,9 @@ pub fn router<S: Store + 'static>() -> Router<AppState<S>> {
 async fn report<S: Store>(State(state): State<AppState<S>>) -> Json<DoctorReport> {
     let now = state.now();
     let hour = state.metrics().hour();
-    let (db, definitions, claims, clock, backups, p7, memory, restarts, linger, keys, disk) = tokio::join!(
+    let (db, sync, definitions, claims, clock, backups, p7, memory, restarts, linger, keys, disk) = tokio::join!(
         tokio::time::timeout(crate::READYZ_TIMEOUT, state.store().status()),
+        host::surreal_sync(state.config()),
         Box::pin(state.store().live_schema_drift()),
         Box::pin(
             state
@@ -44,7 +45,7 @@ async fn report<S: Store>(State(state): State<AppState<S>>) -> Json<DoctorReport
         ),
         tokio::time::timeout(Duration::from_secs(1), crate::reaper::read_clock(&state)),
         host::backups(state.config()),
-        p7_receipt(state.config()),
+        p7_section(state.config(), now),
         host::memory(state.config()),
         host::restarts(now),
         host::lingering(),
@@ -52,11 +53,11 @@ async fn report<S: Store>(State(state): State<AppState<S>>) -> Json<DoctorReport
         host::disk_available(),
     );
     let mut checks = Vec::new();
-    database_checks(db, definitions, state.vitals(), &mut checks);
+    database_checks(db, sync, definitions, state.vitals(), &mut checks);
     checks.extend(stale_claims_check(claims));
     checks.extend(backup_section(backups, &state.config().health, now));
     if let Some(p7) = p7 {
-        checks.extend(p7_checks(p7, now));
+        checks.extend(p7);
     }
     if let Some(percent) = disk {
         checks.push(disk_check(percent));
@@ -97,6 +98,7 @@ fn database_checks(
         muster_store::StoreResult<muster_store::DatabaseStatus>,
         tokio::time::error::Elapsed,
     >,
+    sync: Option<host::SurrealSync>,
     definitions: muster_store::StoreResult<Option<Vec<muster_store::schema::SchemaDifference>>>,
     vitals: &crate::Vitals,
     checks: &mut Vec<CheckResult>,
@@ -104,11 +106,7 @@ fn database_checks(
     match db {
         Ok(Ok(db)) => {
             vitals.set_schema_version(db.schema_version);
-            checks.push(check(
-                DoctorCheck::Database,
-                CheckLevel::Ok,
-                format!("SurrealDB {} answered a read", db.surrealdb_version),
-            ));
+            checks.push(database_read_check(&db, sync));
             let expected = muster_store::schema::latest();
             checks.push(check(
                 DoctorCheck::Schema,
@@ -156,6 +154,39 @@ fn database_checks(
         )),
         Ok(None) => {}
     }
+}
+
+fn database_read_check(
+    db: &muster_store::DatabaseStatus,
+    sync: Option<host::SurrealSync>,
+) -> CheckResult {
+    use host::SurrealSync::{EveryCommit, NotEvery, Repeated, Unpinned};
+
+    // A mode other than `every` breaks N5 now; a missing or repeated pin is still durable.
+    let (level, durability) = match sync {
+        Some(EveryCommit) => (CheckLevel::Ok, "; running SurrealKV pins sync=every"),
+        Some(Unpinned) => (
+            CheckLevel::Warn,
+            "; running SurrealKV has no explicit sync=every pin",
+        ),
+        Some(Repeated) => (
+            CheckLevel::Warn,
+            "; running SurrealKV needs a single sync=every setting",
+        ),
+        Some(NotEvery) => (
+            CheckLevel::Fail,
+            "; running SurrealKV syncs commits other than sync=every, so a power loss can lose them",
+        ),
+        None => (CheckLevel::Ok, ""),
+    };
+    check(
+        DoctorCheck::Database,
+        level,
+        format!(
+            "SurrealDB {} answered a read{durability}",
+            db.surrealdb_version
+        ),
+    )
 }
 
 fn clock_check(
@@ -486,9 +517,20 @@ fn backup_checks(backups: &host::Backups, now: Timestamp) -> [CheckResult; 2] {
     [export, restore]
 }
 
-async fn p7_receipt(config: &Config) -> Option<(&Path, io::Result<receipt::Receipt>)> {
-    let path = config.p7_receipt.as_deref()?;
-    receipt::read(path).await.map(|receipt| (path, receipt))
+async fn p7_section(config: &Config, now: Timestamp) -> Option<[CheckResult; 2]> {
+    let missing = if let Some(path) = config.p7_receipt.as_deref() {
+        if let Some(receipt) = receipt::read(path).await {
+            return Some(p7_checks((path, receipt), now));
+        }
+        format!("no receipt at {}", path.display())
+    } else {
+        "musterd has no home directory for the receipt".to_owned()
+    };
+    config.health.p7_expected.then(|| {
+        let detail = format!("a P7 receipt is expected on this host, but {missing}");
+        [DoctorCheck::P7Copy, DoctorCheck::Drill]
+            .map(|name| check(name, CheckLevel::Fail, detail.as_str()))
+    })
 }
 
 /// The P7 copy's age and the weekly drill's, from the receipt. The copy only warns, since

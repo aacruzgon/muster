@@ -7,6 +7,40 @@ fn time() -> Timestamp {
     "2026-12-09T00:00:00Z".parse().unwrap()
 }
 
+#[test]
+fn durability_is_judged_by_the_existing_database_check() {
+    use host::SurrealSync::{EveryCommit, NotEvery, Repeated, Unpinned};
+
+    let db = muster_store::DatabaseStatus {
+        surrealdb_version: "4.0.1".to_owned(),
+        schema_version: muster_store::schema::latest(),
+    };
+    for (sync, level, detail) in [
+        (None, CheckLevel::Ok, "SurrealDB 4.0.1 answered a read"),
+        (Some(EveryCommit), CheckLevel::Ok, "pins sync=every"),
+        (
+            Some(Unpinned),
+            CheckLevel::Warn,
+            "no explicit sync=every pin",
+        ),
+        (
+            Some(Repeated),
+            CheckLevel::Warn,
+            "needs a single sync=every setting",
+        ),
+        (
+            Some(NotEvery),
+            CheckLevel::Fail,
+            "so a power loss can lose them",
+        ),
+    ] {
+        let result = database_read_check(&db, sync);
+        assert_eq!(result.check, DoctorCheck::Database);
+        assert_eq!(result.level, level);
+        assert!(result.detail.ends_with(detail), "{}", result.detail);
+    }
+}
+
 fn hour_with(command: &'static str, fast: u64, slow: u64, edge: u64) -> Hour {
     let mut histogram = Histogram::default();
     for _ in 0..fast {
@@ -423,23 +457,74 @@ fn a_receipt_that_cant_be_read_is_reported_by_both_checks() {
 }
 
 #[tokio::test]
-async fn the_receipt_is_looked_for_in_the_state_directory_and_listed_only_when_there() {
+async fn p7_expectation_only_changes_the_checks_when_the_receipt_is_missing() {
     let home = tempfile::tempdir().unwrap();
     let text = "bind = \"127.0.0.1:7070\"\nallowed_peers = [\"mac\"]\n\
+                machine_tokens = \"/unused\"\n\
                 database_url = \"ws://127.0.0.1:8000\"\ndatabase_user = \"musterd\"\n";
-    let config = Config::parse(
-        text,
-        std::path::Path::new("musterd.toml"),
-        Some(home.path()),
-    )
-    .unwrap();
-    assert!(p7_receipt(&config).await.is_none());
+    let config = |health, home| {
+        Config::parse(
+            &format!("{text}\n[health]\n{health}"),
+            Path::new("musterd.toml"),
+            home,
+        )
+        .unwrap()
+    };
+    let optional = config("backups_expected = true", Some(home.path()));
+    let expected = config("p7_expected = true", Some(home.path()));
     let state = home.path().join(".local/state/musterd");
+    let path = state.join("p7-receipt.json");
+
+    assert!(p7_section(&optional, time()).await.is_none());
+    let missing = p7_section(&expected, time()).await.unwrap();
+    for (result, name) in missing
+        .iter()
+        .zip([DoctorCheck::P7Copy, DoctorCheck::Drill])
+    {
+        assert_eq!(result.check, name);
+        assert_eq!(result.level, CheckLevel::Fail);
+        assert!(result.detail.contains(path.to_str().unwrap()));
+    }
+
     std::fs::create_dir_all(&state).unwrap();
-    std::fs::write(state.join("p7-receipt.json"), "{}").unwrap();
-    let (path, receipt) = p7_receipt(&config).await.unwrap();
-    assert_eq!(path, state.join("p7-receipt.json"));
-    assert!(receipt.is_ok());
+    // (copy age, latest drill age, its result, last pass age) in hours. An existing receipt is
+    // judged the same whether or not one is expected: a stale copy still only warns.
+    for (copy_hours, drill_hours, result, passed_hours, copy, drill) in [
+        (0, 0, "passed", 0, CheckLevel::Ok, CheckLevel::Ok),
+        (27, 0, "passed", 0, CheckLevel::Warn, CheckLevel::Ok),
+        (
+            9 * 24,
+            9 * 24,
+            "passed",
+            9 * 24,
+            CheckLevel::Warn,
+            CheckLevel::Fail,
+        ),
+        (0, 0, "failed", 24, CheckLevel::Ok, CheckLevel::Fail),
+    ] {
+        let ago = |hours| time() - SignedDuration::from_hours(hours);
+        let (copied, drilled, passed) = (ago(copy_hours), ago(drill_hours), ago(passed_hours));
+        std::fs::write(
+            &path,
+            format!(r#"{{"copy":{{"time":"{copied}"}},"drill":{{"time":"{drilled}","result":"{result}","passed_time":"{passed}"}}}}"#),
+        )
+        .unwrap();
+        let actual = p7_section(&optional, time()).await.unwrap();
+        assert_eq!(actual, p7_section(&expected, time()).await.unwrap());
+        assert_eq!(actual[0].level, copy);
+        assert_eq!(actual[1].level, drill);
+    }
+
+    let no_home = config("p7_expected = true", None);
+    assert!(
+        p7_section(&no_home, time())
+            .await
+            .unwrap()
+            .iter()
+            .all(|result| {
+                result.level == CheckLevel::Fail && result.detail.contains("no home directory")
+            })
+    );
 }
 
 #[test]
