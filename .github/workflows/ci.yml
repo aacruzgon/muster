@@ -1,7 +1,6 @@
 # The checks every pull request must pass before it merges (docs/development/pull-requests.md).
-# The job names `check`, `deny` and `links` are the required status checks on `main`; `openapi`
-# isn't one of them, so a failure there blocks a merge only by review. A stale openapi.yaml also
-# fails `check`, through xtask's own test.
+# The job names `check`, `deny`, `links` and `openapi` are required status checks on `main`, beside
+# the auditor's `audit` status. A stale openapi.yaml also fails `check`, through xtask's own test.
 #
 # Every job runs on the three sandboxed self-hosted runners on the Debian PC (label muster-ci,
 # deploy/ci-runner/): GitHub-hosted runners don't start this account's jobs. `check` builds the
@@ -38,21 +37,19 @@
 #
 # Pull request runs share a group per pull request, and a new push cancels the old run. Pushes
 # to main and manual runs are grouped by commit, so a merge that lands while main's CI is still
-# running doesn't cancel the run for the merge before it. A label added to or removed from a pull
-# request starts a run too, in a group per pull request and label, so it cancels neither the
-# push's run nor a run for another label. Until Gate 3, that run is for `breaking`, which
-# `openapi` reads (its "Until Gate 3" block); every other job skips a label change, and so does
-# `openapi` for any other label. GitHub lists a skipped job under its name's expression, which it
-# doesn't evaluate then (and which would give `check (not run on a label change)` if it did),
-# never under the plain name, so a skipped job can't stand in for the required check of that
-# name. Nothing here runs on a schedule: the nightly and weekly checks, `cargo deny` against a
+# running doesn't cancel the run for the merge before it. A label change never starts this
+# workflow: a ruleset reads a workflow's checks from its newest run on a commit, so a run started
+# by a label after the push's run hid that run's checks, and a merge was refused with the required
+# checks "expected" (#158). A workflow of its own for label changes wouldn't run either: the
+# runners' pre-job hook (deploy/ci-runner/job-started.sh) runs only this one and nightly.yml.
+# Until Gate 3, `openapi` reads the `breaking` label when it runs, so after the label is added or
+# removed, that job is rerun by hand once its run has finished (docs/development/pull-requests.md,
+# "CI"). Nothing here runs on a schedule: the nightly and weekly checks, `cargo deny` against a
 # fresh index among them, are nightly.yml's.
 name: CI
 
 on:
   pull_request:
-    # The default three, and labeled and unlabeled for the `breaking` label until Gate 3.
-    types: [opened, synchronize, reopened, labeled, unlabeled]
   push:
     branches: [main]
   workflow_dispatch:
@@ -61,7 +58,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.sha }}-${{ github.event.label.name || 'code' }}
+  group: ci-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -73,8 +70,6 @@ env:
 
 jobs:
   check:
-    name: ${{ github.event.label && 'check (not run on a label change)' || 'check' }}
-    if: ${{ !github.event.label }}
     # Only the two runners labelled heavy build the workspace, so at most two builds run at once.
     runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","muster-ci","heavy"]') }}
     steps:
@@ -156,8 +151,6 @@ jobs:
           RUSTDOCFLAGS: -D warnings
 
   deny:
-    name: ${{ github.event.label && 'deny (not run on a label change)' || 'deny' }}
-    if: ${{ !github.event.label }}
     runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","muster-ci"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -185,8 +178,6 @@ jobs:
 
   # The /v1 contract, openapi.yaml (ADR 0002; docs/cli-and-api.md, "The HTTP API").
   openapi:
-    name: ${{ github.event.label && github.event.label.name != 'breaking' && 'openapi (not run on this label change)' || 'openapi' }}
-    if: ${{ !github.event.label || github.event.label.name == 'breaking' }}
     runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","muster-ci"]') }}
     permissions:
       contents: read
@@ -282,10 +273,10 @@ jobs:
           # (docs/versioning.md, "CLI and server compatibility"). A pull request labelled
           # `breaking` gets every finding as a warning and passes, and so does the push to main
           # that merges it, found by the commit's merged pull request. The label is read from
-          # the API, not the event, so that a rerun sees the current labels. Remove this block,
-          # the labeled and unlabeled types under `on:`, the label in the concurrency group,
-          # the label conditions in the jobs' names and `if`s, and this job's pull-requests
-          # permission when /v1 ships (docs/roadmap.md, Gate 3).
+          # the API, not the event, so that a rerun sees the current labels: a label change
+          # starts no run, and this job is rerun by hand after the label is added or removed
+          # (docs/development/pull-requests.md, "CI"). Remove this block and this job's
+          # pull-requests permission when /v1 ships (docs/roadmap.md, Gate 3).
           case "$EVENT" in
             pull_request) query=("repos/$REPO/pulls/$PR" --jq 'any(.labels[]; .name == "breaking")') ;;
             push) query=("repos/$REPO/commits/$SHA/pulls"
@@ -306,8 +297,6 @@ jobs:
           ./oasdiff "$@" --fail-on WARN
 
   links:
-    name: ${{ github.event.label && 'links (not run on a label change)' || 'links' }}
-    if: ${{ !github.event.label }}
     runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","muster-ci"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
