@@ -169,6 +169,56 @@ async fn an_unknown_encoding_is_415_and_names_the_ones_taken() {
 }
 
 #[tokio::test]
+async fn a_codings_name_is_matched_in_any_case_and_only_one_coding_is_taken() {
+    let app = App::new();
+    app.project().await;
+    let task = json!({"project": "uwb", "title": "case"})
+        .to_string()
+        .into_bytes();
+    for (coding, body) in [
+        ("ZSTD", zstd(&task)),
+        ("Gzip", gzip(&task)),
+        ("IDENTITY", task.clone()),
+    ] {
+        app.send(create(&app, coding, body))
+            .await
+            .expect(StatusCode::CREATED);
+    }
+    // Stacked codings, in one header or two, and names the docs don't give.
+    let stacked = zstd(&gzip(&task));
+    for coding in ["gzip, zstd", "zstd,zstd", "identity, zstd", "x-gzip", "*"] {
+        let reply = app.send(create(&app, coding, stacked.clone())).await;
+        assert_eq!(
+            reply.expect_problem(ExitCode::BadInput).status(),
+            415,
+            "{coding}"
+        );
+    }
+    let twice = create(&app, "gzip", stacked).header("content-encoding", "zstd");
+    assert_eq!(
+        app.send(twice)
+            .await
+            .expect_problem(ExitCode::BadInput)
+            .status(),
+        415
+    );
+}
+
+#[tokio::test]
+async fn a_compressed_body_that_is_not_json_is_bad_input() {
+    let app = App::new();
+    app.project().await;
+    for (coding, body) in [("zstd", zstd(b"{not json")), ("gzip", gzip(b"\xff\xfe"))] {
+        let reply = app.send(create(&app, coding, body)).await;
+        assert_eq!(
+            reply.expect_problem(ExitCode::BadInput).status(),
+            422,
+            "{coding}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_long_answer_is_compressed_as_the_request_asks() {
     let app = App::new();
     app.project().await;

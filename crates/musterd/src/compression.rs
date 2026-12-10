@@ -499,6 +499,76 @@ mod tests {
         }
     }
 
+    /// A zstd frame header: `descriptor`, then the window byte if it isn't a single segment,
+    /// then `size`'s first bytes as the content size field, then `blocks` run-length blocks
+    /// of 128 KiB of zeros, the last one marked last. No checksum.
+    fn rle_frame(descriptor: u8, window: u8, size: &[u8], blocks: usize) -> Vec<u8> {
+        let mut frame = ZSTD_MAGIC.to_le_bytes().to_vec();
+        frame.push(descriptor);
+        if descriptor & 0x20 == 0 {
+            frame.push(window);
+        }
+        frame.extend(size);
+        for i in 0..blocks {
+            let last = u32::from(i + 1 == blocks);
+            let header = ((128_u32 << 10) << 3) | (1 << 1) | last;
+            frame.extend(&header.to_le_bytes()[..3]);
+            frame.push(0);
+        }
+        frame
+    }
+
+    #[test]
+    fn the_cap_counts_every_frame_and_every_member_together() {
+        // Four frames of 1 MiB each are the cap exactly; five are over it.
+        let mib = rle_frame(0, frames::WINDOW_128_KIB, &[], 8);
+        assert_eq!(
+            decompress(Coding::Zstd, &mib.repeat(4), CAP).unwrap().len(),
+            CAP
+        );
+        assert_eq!(status(decompress(Coding::Zstd, &mib.repeat(5), CAP)), 413);
+        // A thousand of them, 1 GiB in 4 KiB a frame, stop at the cap.
+        assert_eq!(
+            status(decompress(Coding::Zstd, &mib.repeat(1024), CAP)),
+            413
+        );
+        // gzip members, concatenated, are one body, and are capped together.
+        let member = gzip(&vec![b'a'; 1 << 20]);
+        assert_eq!(
+            decompress(Coding::Gzip, &member.repeat(4), CAP).unwrap(),
+            vec![b'a'; CAP]
+        );
+        assert_eq!(
+            status(decompress(Coding::Gzip, &member.repeat(1000), CAP)),
+            413
+        );
+    }
+
+    #[test]
+    fn a_zstd_frame_that_lies_about_its_size_is_refused() {
+        // It holds 1 GiB and says 1 byte, which the decoder notices at the first block, or
+        // 2^63, which the cap stops: the window is what the descriptor says either way.
+        for (size, want) in [(1_u64, 422), (1 << 63, 413)] {
+            let frame = rle_frame(0xc0, frames::WINDOW_128_KIB, &size.to_le_bytes(), 8192);
+            assert_eq!(
+                status(decompress(Coding::Zstd, &frame, CAP)),
+                want,
+                "{size}"
+            );
+        }
+        // A single segment that says 1 MiB, so a 1 MiB window, and holds more: broken.
+        let single = rle_frame(0xa0, 0, &(1_u32 << 20).to_le_bytes(), 16);
+        assert_eq!(status(decompress(Coding::Zstd, &single, CAP)), 422);
+        // One that says 9 MiB, over the window allowed, whatever it holds.
+        let single = rle_frame(0xa0, 0, &(9_u32 << 20).to_le_bytes(), 1);
+        assert_eq!(status(decompress(Coding::Zstd, &single, CAP)), 413);
+        // A skippable frame that says it is longer than the body is broken, not waited for.
+        let mut skippable = SKIPPABLE_MAGIC.to_le_bytes().to_vec();
+        skippable.extend(u32::MAX.to_le_bytes());
+        skippable.extend(b"{}");
+        assert_eq!(status(decompress(Coding::Zstd, &skippable, CAP)), 422);
+    }
+
     #[tokio::test]
     async fn only_an_answer_over_1_kib_is_compressed() {
         let app = Router::new()
