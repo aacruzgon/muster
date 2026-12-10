@@ -352,6 +352,112 @@ fn the_binary_exits_78_on_a_drifted_schema_and_names_the_drift_in_its_log() {
     });
 }
 
+#[tokio::test]
+async fn doctor_reads_live_definitions_and_metrics_count_authenticated_and_refused_requests() {
+    let Some(server) = migrated(Storage::Memory).await else {
+        return;
+    };
+    let opts = musterd_options(&server);
+    let store = start_store(opts, FAST).await.unwrap();
+    let bind = SocketAddr::from((Ipv4Addr::LOCALHOST, 7070));
+    let config = config(bind, &format!("ws://{}", server.address()));
+    let auth = Arc::new(Auth::new(
+        whois(),
+        &config.allowed_peers,
+        config.bind,
+        Arc::new(tokens()),
+    ));
+    let app = router(AppState::new(Arc::new(store), config), auth);
+    let request = |uri, authenticated| {
+        let mut builder = Request::builder().uri(uri).extension(ConnectInfo(bind));
+        if authenticated {
+            builder = builder.header("authorization", "Bearer debian-token");
+            if uri != "/metrics" {
+                builder = builder.header("muster-agent", "debian:human");
+            }
+        }
+        app.clone().oneshot(builder.body(Body::empty()).unwrap())
+    };
+    let response = request("/v1/doctor", true).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let clean: muster_api::DoctorReport = serde_json::from_slice(&body).unwrap();
+    let claims = muster_api::DoctorCheck::StaleClaims;
+    assert!(
+        clean
+            .checks
+            .iter()
+            .any(|row| row.check == claims && row.level == muster_api::CheckLevel::Ok),
+        "{clean:?}",
+    );
+    let definitions = muster_api::DoctorCheck::SchemaDefinitions;
+    assert!(
+        clean
+            .checks
+            .iter()
+            .any(|row| row.check == definitions && row.level == muster_api::CheckLevel::Ok)
+    );
+
+    server
+        .sql_as(
+            server.musterd().unwrap(),
+            concat!(
+                "DEFINE FIELD stray ON task TYPE option<string>; ",
+                "CREATE project:doctor SET name = 'Doctor'; ",
+                "CREATE task:['doctor', 1] SET project = project:doctor, title = 'First', ",
+                "status = 'in_progress', claim_epoch = 1, claim = { agent: 'debian:missing', ",
+                "token: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', epoch: 1, claimed_at: time::now(), ",
+                "lease_until: time::now() + 15m };",
+            ),
+        )
+        .await
+        .unwrap();
+    let response = request("/v1/doctor", true).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let drifted: muster_api::DoctorReport = serde_json::from_slice(&body).unwrap();
+    assert!(
+        drifted.checks.iter().any(|row| row.check == claims
+            && row.level == muster_api::CheckLevel::Warn
+            && row.detail.contains("doctor-1")),
+        "{drifted:?}",
+    );
+    assert!(drifted.checks.iter().any(|row| row.check == definitions
+        && row.level == muster_api::CheckLevel::Fail
+        && row.detail.contains("stray")));
+
+    assert_eq!(
+        request("/v1/ready", false).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        request("/metrics", false).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let response = request("/metrics", true).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()[header::CONTENT_TYPE],
+        "text/plain; version=0.0.4; charset=utf-8"
+    );
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let body = std::str::from_utf8(&body).unwrap();
+    assert!(
+        body.contains(r#"muster_requests_total{command="doctor",result="ok"} 2"#),
+        "{body}"
+    );
+    assert!(
+        body.contains(r#"muster_requests_total{command="ready",result="8"} 1"#),
+        "{body}"
+    );
+    assert!(
+        body.contains(
+            r#"muster_transaction_duration_seconds_count{operation="live_schema_drift"} 2"#
+        ),
+        "{body}"
+    );
+}
+
 // ---- Refused credentials: exit 78 without retrying ------------------------------------
 
 #[test]

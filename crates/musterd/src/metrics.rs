@@ -1,21 +1,596 @@
-//! `GET /metrics`, Prometheus counters and histograms, behind the machine token: task O2,
-//! Phase 2 (docs/roadmap.md). O2 fills this file.
+//! Process-lifetime Prometheus metrics and the minute snapshots used by doctor.
+
+use core::fmt::Write as _;
+use core::time::Duration;
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Instant;
 
 use axum::Router;
-use muster_store::Store;
+use axum::extract::{MatchedPath, Request, State};
+use axum::http::{Method, header};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use jiff::Timestamp;
+use muster_api::{Method as ApiMethod, OPERATIONS};
+use muster_core::{ExitCode, RenewMode};
+use muster_store::telemetry::{StoreEvent, with_observer};
+use tokio::time::MissedTickBehavior;
 
-use crate::AppState;
+use crate::{AppState, doctor::host};
 
-/// The `/metrics` route, which `lib.rs` merges behind the peer and token checks (the token
-/// is required, the `Muster-Agent` header isn't: docs/cli-and-api.md). Until O2 there is
-/// none.
-pub fn router<S: Store + 'static>() -> Router<AppState<S>> {
-    Router::new()
+const MINUTE: Duration = Duration::from_secs(60);
+const HOUR: Duration = Duration::from_secs(3600);
+const SNAPSHOTS: usize = 61;
+
+const BUCKET_MS: [u64; 17] = [
+    5, 10, 20, 30, 40, 50, 60, 75, 100, 125, 150, 200, 250, 500, 1_000, 2_500, 5_000,
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Counter {
+    Request(&'static str, &'static str),
+    Conflict(&'static str),
+    Retry(&'static str),
+    Deadline(&'static str),
+    Renewal(&'static str),
+    Expiry,
+    WriteAttempt,
+    WriteConflict,
 }
 
-/// The layer that measures every request, which `lib.rs` puts around every route and the
-/// fallbacks, outside the peer and token checks so refusals are counted too. Until O2 it
-/// does nothing.
-pub fn layer() -> tower::layer::util::Identity {
-    tower::layer::util::Identity::new()
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Timing {
+    Request(&'static str),
+    Store(&'static str),
+}
+
+/// Counts in finite buckets, plus a total including observations above the last edge.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Histogram {
+    buckets: [u64; BUCKET_MS.len()],
+    pub(crate) count: u64,
+    sum: f64,
+}
+
+impl Histogram {
+    pub(crate) fn record(&mut self, elapsed: Duration) {
+        let bin = BUCKET_MS.partition_point(|&edge| Duration::from_millis(edge) < elapsed);
+        if let Some(count) = self.buckets.get_mut(bin) {
+            *count += 1;
+        }
+        self.count += 1;
+        self.sum += elapsed.as_secs_f64();
+    }
+
+    fn subtract(&mut self, old: &Self) {
+        for (count, old_count) in self.buckets.iter_mut().zip(old.buckets) {
+            *count -= old_count;
+        }
+        self.count -= old.count;
+        self.sum -= old.sum;
+    }
+
+    pub(crate) fn within_ms(&self, threshold: u64) -> u64 {
+        self.cumulative()
+            .take_while(|&(edge, _)| edge <= threshold)
+            .last()
+            .map_or(0, |(_, count)| count)
+    }
+
+    fn cumulative(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        let mut count = 0;
+        BUCKET_MS
+            .into_iter()
+            .zip(self.buckets)
+            .map(move |(edge, n)| {
+                count += n;
+                (edge, count)
+            })
+    }
+
+    /// Prometheus's linear interpolation for a classic histogram. Ranks above all finite
+    /// buckets use the upper edge of the last finite bucket.
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "interpolation only, never the threshold decision"
+    )]
+    pub(crate) fn percentile_ms(&self, percentile: u8) -> f64 {
+        let rank = self.count as f64 * f64::from(percentile) / 100.0;
+        let mut lower_edge = 0;
+        let mut before = 0;
+        for (edge, count) in self.cumulative() {
+            if rank <= count as f64 && count > before {
+                let fraction = (rank - before as f64) / (count - before) as f64;
+                return lower_edge as f64 + fraction * (edge - lower_edge) as f64;
+            }
+            lower_edge = edge;
+            before = count;
+        }
+        lower_edge as f64
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Counts {
+    pub(crate) counters: BTreeMap<Counter, u64>,
+    pub(crate) timings: BTreeMap<Timing, Histogram>,
+}
+
+impl Counts {
+    fn subtract(&mut self, old: &Self) {
+        for (key, count) in &mut self.counters {
+            *count -= old.counters.get(key).copied().unwrap_or_default();
+        }
+        for (key, histogram) in &mut self.timings {
+            if let Some(old) = old.timings.get(key) {
+                histogram.subtract(old);
+            }
+        }
+    }
+
+    fn increment(&mut self, key: Counter, by: u64) {
+        *self.counters.entry(key).or_default() += by;
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Hour {
+    pub(crate) counts: Counts,
+    pub(crate) elapsed: Duration,
+    pub(crate) since_start: bool,
+}
+
+impl Hour {
+    pub(crate) fn coverage(&self) -> String {
+        if self.since_start {
+            format!(
+                "over the last {} min, since musterd started",
+                self.elapsed.as_secs() / 60
+            )
+        } else if self.elapsed < HOUR {
+            format!("over the last {} sampled min", self.elapsed.as_secs() / 60)
+        } else {
+            "over the last hour".to_owned()
+        }
+    }
+}
+
+#[derive(Debug)]
+struct History {
+    current: Counts,
+    minutes: VecDeque<(Instant, Counts)>,
+    reaper_last_success: Option<Timestamp>,
+}
+
+impl History {
+    fn sample(&mut self, now: Instant) {
+        if self
+            .minutes
+            .back()
+            .is_some_and(|(last, _)| now.duration_since(*last) < MINUTE)
+        {
+            return;
+        }
+        while self.minutes.len() == SNAPSHOTS
+            || self
+                .minutes
+                .front()
+                .is_some_and(|(at, _)| now.duration_since(*at) > HOUR)
+        {
+            self.minutes.pop_front();
+        }
+        self.minutes.push_back((now, self.current.clone()));
+    }
+
+    fn hour(&self, started: Instant) -> Hour {
+        let (end, current) = self.minutes.back().expect("start snapshot");
+        let (start, previous) = self.minutes.front().expect("start snapshot");
+        let mut counts = current.clone();
+        counts.subtract(previous);
+        let elapsed = end.duration_since(*start);
+        Hour {
+            counts,
+            elapsed,
+            since_start: *start == started && elapsed < HOUR,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Metrics {
+    started: Instant,
+    history: Mutex<History>,
+}
+
+impl Metrics {
+    pub(crate) fn new() -> Self {
+        Self::starting_at(Instant::now())
+    }
+
+    fn starting_at(started: Instant) -> Self {
+        Self {
+            started,
+            history: Mutex::new(History {
+                current: Counts::default(),
+                minutes: VecDeque::from([(started, Counts::default())]),
+                reaper_last_success: None,
+            }),
+        }
+    }
+
+    fn history(&self) -> MutexGuard<'_, History> {
+        self.history.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn hour(&self) -> Hour {
+        self.history().hour(self.started)
+    }
+
+    pub(crate) fn reaper_last_success(&self) -> Option<Timestamp> {
+        self.history().reaper_last_success
+    }
+
+    pub(crate) fn reaper_succeeded(&self, now: Timestamp) {
+        self.history().reaper_last_success = Some(now);
+    }
+
+    fn store_event(&self, event: StoreEvent) {
+        let mut locked = self.history();
+        let current = &mut locked.current;
+        match event {
+            StoreEvent::Call {
+                operation,
+                duration,
+                deadline,
+            } => {
+                current
+                    .timings
+                    .entry(Timing::Store(operation))
+                    .or_default()
+                    .record(duration);
+                if deadline {
+                    current.increment(Counter::Deadline(operation), 1);
+                }
+            }
+            StoreEvent::WriteAttempt { conflicted } => {
+                current.increment(Counter::WriteAttempt, 1);
+                if conflicted {
+                    current.increment(Counter::WriteConflict, 1);
+                }
+            }
+            StoreEvent::Conflict(operation) => current.increment(Counter::Conflict(operation), 1),
+            StoreEvent::Retry(operation) => current.increment(Counter::Retry(operation), 1),
+            StoreEvent::Renewal(RenewMode::Extended) => {
+                current.increment(Counter::Renewal("extended"), 1);
+            }
+            StoreEvent::Renewal(RenewMode::Revived) => {
+                current.increment(Counter::Renewal("revived"), 1);
+            }
+            StoreEvent::Expired(count) => current.increment(Counter::Expiry, count),
+            _ => {}
+        }
+    }
+
+    pub(crate) async fn observe_store<T>(self: &Arc<Self>, work: impl Future<Output = T>) -> T {
+        let metrics = Arc::clone(self);
+        with_observer(Arc::new(move |event| metrics.store_event(event)), work).await
+    }
+
+    fn request(&self, command: &'static str, result: &'static str, elapsed: Option<Duration>) {
+        let mut locked = self.history();
+        let current = &mut locked.current;
+        current.increment(Counter::Request(command, result), 1);
+        if let Some(elapsed) = elapsed {
+            current
+                .timings
+                .entry(Timing::Request(command))
+                .or_default()
+                .record(elapsed);
+        }
+    }
+}
+
+/// Takes a process-lifetime snapshot each minute, without catching up by inventing samples.
+pub(crate) async fn sample(metrics: Arc<Metrics>) {
+    let mut timer = tokio::time::interval_at(
+        tokio::time::Instant::from_std(metrics.started + MINUTE),
+        MINUTE,
+    );
+    timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    loop {
+        let at = timer.tick().await.into_std();
+        metrics.history().sample(at);
+    }
+}
+
+fn operation(request: &Request) -> (&'static str, bool) {
+    let path = request
+        .extensions()
+        .get::<MatchedPath>()
+        .map(MatchedPath::as_str);
+    let path = path.and_then(|path| path.strip_prefix("/v1"));
+    let method = match *request.method() {
+        Method::GET | Method::HEAD => ApiMethod::Get,
+        Method::POST => ApiMethod::Post,
+        Method::PATCH => ApiMethod::Patch,
+        Method::DELETE => ApiMethod::Delete,
+        _ => return ("other", true),
+    };
+    let Some(op) = OPERATIONS
+        .iter()
+        .find(|op| Some(op.path) == path && op.method == method)
+    else {
+        return ("other", true);
+    };
+    let long_poll = op.path == "/inbox"
+        && request.uri().query().is_some()
+        && axum::extract::Query::<Vec<(String, String)>>::try_from_uri(request.uri())
+            .is_ok_and(|query| query.iter().any(|(key, _)| key == "wait"));
+    (op.command, op.path != "/stream" && !long_poll)
+}
+
+fn result_label(response: &Response) -> &'static str {
+    match response.extensions().get::<ExitCode>() {
+        Some(ExitCode::BadInput) => "1",
+        Some(ExitCode::NotFound) => "2",
+        Some(ExitCode::AlreadyClaimed) => "3",
+        Some(ExitCode::LeaseLost) => "4",
+        Some(ExitCode::Busy) => "5",
+        Some(ExitCode::Unreachable) => "6",
+        Some(ExitCode::VersionMismatch) => "7",
+        Some(ExitCode::Unauthorized) => "8",
+        Some(ExitCode::Internal) => "9",
+        _ if response.status().is_success() => "ok",
+        _ => "9",
+    }
+}
+
+/// Measures every request around the peer and token checks as well as the handler.
+pub(crate) async fn layer(
+    State(metrics): State<Arc<Metrics>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let start = Instant::now();
+    let (command, timed) = operation(&request);
+    let response = metrics.observe_store(next.run(request)).await;
+    metrics.request(
+        command,
+        result_label(&response),
+        timed.then(|| start.elapsed()),
+    );
+    response
+}
+
+/// The machine-token protected Prometheus endpoint.
+pub fn router<S: Send + Sync + 'static>() -> Router<AppState<S>> {
+    Router::new().route("/metrics", get(scrape::<S>))
+}
+
+async fn scrape<S>(State(state): State<AppState<S>>) -> impl IntoResponse {
+    let (counts, reaper_at) = {
+        let history = state.metrics().history();
+        (history.current.clone(), history.reaper_last_success)
+    };
+    let (memory, backup) =
+        tokio::join!(host::memory(state.config()), host::backups(state.config()));
+    let mut text = String::new();
+    write_counts(&mut text, &counts);
+    if let Some(at) = reaper_at {
+        gauge(
+            &mut text,
+            "muster_reaper_last_success_timestamp_seconds",
+            "",
+            at.as_second(),
+        );
+    }
+    write_memory(&mut text, &memory);
+    if let Some(backup) = backup {
+        if let Some(at) = backup.last_export {
+            gauge(
+                &mut text,
+                "muster_backup_last_export_timestamp_seconds",
+                "",
+                at.as_second(),
+            );
+        }
+        if let Some(at) = backup.last_pass {
+            gauge(
+                &mut text,
+                "muster_backup_last_restore_test_timestamp_seconds",
+                "",
+                at.as_second(),
+            );
+        }
+    }
+    (
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        text,
+    )
+}
+
+fn write_counts(text: &mut String, counts: &Counts) {
+    let mut previous = "";
+    for (key, count) in &counts.counters {
+        let (name, labels) = match *key {
+            Counter::Request(command, result) => (
+                "muster_requests_total",
+                format!(r#"{{command="{command}",result="{result}"}}"#),
+            ),
+            Counter::Conflict(op) => ("muster_store_conflicts_total", operation_label(op)),
+            Counter::Retry(op) => ("muster_store_retries_total", operation_label(op)),
+            Counter::Deadline(op) => ("muster_store_deadline_exceeded_total", operation_label(op)),
+            Counter::Renewal(result) => (
+                "muster_lease_renewals_total",
+                format!(r#"{{result="{result}"}}"#),
+            ),
+            Counter::Expiry => ("muster_lease_expiries_total", String::new()),
+            Counter::WriteAttempt | Counter::WriteConflict => continue,
+        };
+        if name != previous {
+            let _ = writeln!(text, "# TYPE {name} counter");
+            previous = name;
+        }
+        let _ = writeln!(text, "{name}{labels} {count}");
+    }
+
+    let mut previous = "";
+    for (key, histogram) in &counts.timings {
+        let (name, label) = match *key {
+            Timing::Request(command) => (
+                "muster_request_duration_seconds",
+                format!(r#"command="{command}""#),
+            ),
+            Timing::Store(op) => (
+                "muster_transaction_duration_seconds",
+                format!(r#"operation="{op}""#),
+            ),
+        };
+        if name != previous {
+            let _ = writeln!(text, "# TYPE {name} histogram");
+            previous = name;
+        }
+        for (ms, count) in histogram.cumulative() {
+            let seconds = Duration::from_millis(ms).as_secs_f64();
+            let _ = writeln!(text, "{name}_bucket{{{label},le=\"{seconds}\"}} {count}");
+        }
+        let _ = writeln!(
+            text,
+            "{name}_bucket{{{label},le=\"+Inf\"}} {}",
+            histogram.count
+        );
+        let _ = writeln!(text, "{name}_sum{{{label}}} {}", histogram.sum);
+        let _ = writeln!(text, "{name}_count{{{label}}} {}", histogram.count);
+    }
+}
+
+fn operation_label(operation: &str) -> String {
+    format!(r#"{{operation="{operation}"}}"#)
+}
+
+fn gauge(text: &mut String, name: &str, labels: &str, value: impl core::fmt::Display) {
+    let _ = writeln!(text, "# TYPE {name} gauge");
+    let _ = writeln!(text, "{name}{labels} {value}");
+}
+
+fn write_memory(text: &mut String, memory: &[host::Memory]) {
+    let working_set = "muster_memory_working_set_bytes";
+    let limit = "muster_memory_limit_bytes";
+    if !memory.is_empty() {
+        let _ = writeln!(text, "# TYPE {working_set} gauge");
+    }
+    for sample in memory {
+        let _ = writeln!(
+            text,
+            "{working_set}{{process=\"{}\"}} {}",
+            sample.process, sample.working_set
+        );
+    }
+    if memory.iter().any(|sample| sample.limit.is_some()) {
+        let _ = writeln!(text, "# TYPE {limit} gauge");
+    }
+    for sample in memory {
+        if let Some(bytes) = sample.limit {
+            let _ = writeln!(text, "{limit}{{process=\"{}\"}} {bytes}", sample.process);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshots_subtract_the_sixtieth_previous_minute_and_reset_on_restart() {
+        let start = Instant::now();
+        let metrics = Metrics::starting_at(start);
+        for minute in 1..=65 {
+            metrics.request("ready", "ok", Some(Duration::from_millis(50)));
+            metrics.history().sample(start + MINUTE * minute);
+        }
+        assert_eq!(metrics.history().minutes.len(), SNAPSHOTS);
+        assert_eq!(metrics.hour().elapsed, HOUR);
+        assert_eq!(
+            metrics.hour().counts.timings[&Timing::Request("ready")].count,
+            60
+        );
+        assert_eq!(
+            metrics.hour().counts.counters[&Counter::Request("ready", "ok")],
+            60
+        );
+        assert_eq!(
+            metrics.history().current.timings[&Timing::Request("ready")].count,
+            65
+        );
+
+        let restarted_at = start + MINUTE * 65;
+        let restarted = Metrics::starting_at(restarted_at);
+        assert!(restarted.hour().counts.counters.is_empty());
+        restarted.request("close", "ok", Some(Duration::from_millis(100)));
+        restarted.history().sample(restarted_at + MINUTE * 12);
+        let hour = restarted.hour();
+        assert_eq!(hour.elapsed, MINUTE * 12);
+        assert_eq!(
+            hour.coverage(),
+            "over the last 12 min, since musterd started"
+        );
+        assert_eq!(hour.counts.timings[&Timing::Request("close")].count, 1);
+        assert!(!hour.counts.timings.contains_key(&Timing::Request("ready")));
+    }
+
+    #[test]
+    fn exposition_has_cumulative_buckets_and_no_limit_for_an_unbounded_cgroup() {
+        let metrics = Metrics::new();
+        for elapsed in [50, 100, 200, 250, 6_000] {
+            metrics.request("claim", "ok", Some(Duration::from_millis(elapsed)));
+        }
+        metrics.store_event(StoreEvent::Conflict("claim"));
+        metrics.store_event(StoreEvent::Retry("claim"));
+        metrics.store_event(StoreEvent::Call {
+            operation: "close",
+            duration: Duration::from_secs(2),
+            deadline: true,
+        });
+        metrics.store_event(StoreEvent::Renewal(RenewMode::Extended));
+        metrics.store_event(StoreEvent::Renewal(RenewMode::Revived));
+        metrics.store_event(StoreEvent::Expired(2));
+        let mut output = String::new();
+        write_counts(&mut output, &metrics.history().current);
+        write_memory(
+            &mut output,
+            &[host::Memory {
+                process: "musterd",
+                working_set: 120,
+                limit: None,
+            }],
+        );
+        for expected in [
+            r#"muster_requests_total{command="claim",result="ok"} 5"#,
+            r#"muster_request_duration_seconds_bucket{command="claim",le="0.05"} 1"#,
+            r#"muster_request_duration_seconds_bucket{command="claim",le="0.1"} 2"#,
+            r#"muster_request_duration_seconds_bucket{command="claim",le="0.2"} 3"#,
+            r#"muster_request_duration_seconds_bucket{command="claim",le="0.25"} 4"#,
+            r#"muster_request_duration_seconds_bucket{command="claim",le="+Inf"} 5"#,
+            r#"muster_request_duration_seconds_count{command="claim"} 5"#,
+            r#"muster_store_conflicts_total{operation="claim"} 1"#,
+            r#"muster_store_retries_total{operation="claim"} 1"#,
+            r#"muster_store_deadline_exceeded_total{operation="close"} 1"#,
+            r#"muster_transaction_duration_seconds_count{operation="close"} 1"#,
+            r#"muster_lease_renewals_total{result="extended"} 1"#,
+            r#"muster_lease_renewals_total{result="revived"} 1"#,
+            "muster_lease_expiries_total 2",
+            r#"muster_memory_working_set_bytes{process="musterd"} 120"#,
+        ] {
+            assert!(
+                output.lines().any(|line| line == expected),
+                "{expected}\n{output}"
+            );
+        }
+        assert!(!output.contains("muster_memory_limit_bytes"));
+    }
 }

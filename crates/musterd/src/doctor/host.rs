@@ -1,0 +1,537 @@
+//! Read-only host probes. Parsing is kept independent of the OS and its command output.
+
+use std::path::{Path, PathBuf};
+
+use jiff::{Timestamp, tz::TimeZone};
+use serde::Deserialize;
+use tokio::process::Command;
+
+use crate::config::Config;
+
+#[derive(Debug)]
+pub(crate) struct Memory {
+    pub(crate) process: &'static str,
+    pub(crate) working_set: u64,
+    pub(crate) limit: Option<u64>,
+}
+
+pub(crate) async fn memory(config: &Config) -> Vec<Memory> {
+    if cfg!(target_os = "linux") {
+        let own_group = tokio::fs::read_to_string("/proc/self/cgroup")
+            .await
+            .ok()
+            .as_deref()
+            .and_then(unified_cgroup);
+        let own = match own_group {
+            Some(path) if path != Path::new("/sys/fs/cgroup") => cgroup("musterd", &path).await,
+            _ => None,
+        };
+        let own = match own {
+            Some(own) => Some(own),
+            None => tokio::fs::read_to_string("/proc/self/status")
+                .await
+                .ok()
+                .as_deref()
+                .and_then(rss)
+                .map(|working_set| Memory {
+                    process: "musterd",
+                    working_set,
+                    limit: None,
+                }),
+        };
+        let surreal = cgroup("surrealdb", &config.health.surreal_cgroup).await;
+        return own.into_iter().chain(surreal).collect();
+    }
+    if cfg!(target_os = "macos") {
+        let pid = std::process::id().to_string();
+        // On macOS top's MEM column reads the physical footprint ledger from the kernel.
+        if let Some(working_set) = command(
+            "/usr/bin/top",
+            &["-l", "1", "-pid", &pid, "-stats", "pid,mem"],
+        )
+        .await
+        .as_deref()
+        .and_then(|output| top_footprint(output, &pid))
+        {
+            return vec![Memory {
+                process: "musterd",
+                working_set,
+                limit: None,
+            }];
+        }
+    }
+    Vec::new()
+}
+
+fn unified_cgroup(text: &str) -> Option<PathBuf> {
+    let group = text.lines().find_map(|line| line.strip_prefix("0::/"))?;
+    let mut root = PathBuf::from("/sys/fs/cgroup");
+    for component in Path::new(group).components() {
+        // Container procfs can expose a path relative to a different cgroup namespace.
+        // In that case fall back to RSS instead of walking out of the cgroup tree.
+        match component {
+            std::path::Component::Normal(name) => root.push(name),
+            _ => return None,
+        }
+    }
+    Some(root)
+}
+
+fn rss(text: &str) -> Option<u64> {
+    let mut fields = text
+        .lines()
+        .find_map(|line| line.strip_prefix("VmRSS:"))?
+        .split_whitespace();
+    let value = fields.next()?.parse::<u64>().ok()?;
+    (fields.next()? == "kB")
+        .then(|| value.checked_mul(1024))
+        .flatten()
+}
+
+fn top_footprint(text: &str, pid: &str) -> Option<u64> {
+    let value = text
+        .lines()
+        .find_map(|line| {
+            let mut columns = line.split_whitespace();
+            (columns.next()? == pid).then(|| columns.next()).flatten()
+        })?
+        .trim_end_matches(['+', '-']);
+    let (digits, unit) = value.split_at(
+        value
+            .find(|ch: char| !ch.is_ascii_digit())
+            .unwrap_or(value.len()),
+    );
+    let multiplier = match unit {
+        "" | "B" => 1,
+        "K" => 1024,
+        "M" => 1024 * 1024,
+        "G" => 1024 * 1024 * 1024,
+        _ => return None,
+    };
+    digits.parse::<u64>().ok()?.checked_mul(multiplier)
+}
+
+async fn cgroup(process: &'static str, path: &Path) -> Option<Memory> {
+    let (current, stat, max) = tokio::join!(
+        tokio::fs::read_to_string(path.join("memory.current")),
+        tokio::fs::read_to_string(path.join("memory.stat")),
+        tokio::fs::read_to_string(path.join("memory.max")),
+    );
+    parse_cgroup(process, &current.ok()?, &stat.ok()?, &max.ok()?)
+}
+
+fn parse_cgroup(process: &'static str, current: &str, stat: &str, max: &str) -> Option<Memory> {
+    let current = current.trim().parse::<u64>().ok()?;
+    let inactive = stat
+        .lines()
+        .find_map(|line| line.strip_prefix("inactive_file "))?
+        .parse::<u64>()
+        .ok()?;
+    let limit = match max.trim() {
+        "max" => None,
+        bytes => Some(bytes.parse::<u64>().ok()?),
+    };
+    Some(Memory {
+        process,
+        working_set: current.saturating_sub(inactive),
+        limit,
+    })
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct Backups {
+    pub(crate) latest_test: Option<Restore>,
+    pub(crate) last_export: Option<Timestamp>,
+    pub(crate) last_pass: Option<Timestamp>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Restore {
+    Passed,
+    Failed,
+}
+
+#[derive(Debug, Deserialize)]
+struct Manifest {
+    kind: String,
+    time: Timestamp,
+    restore_test: Restore,
+}
+
+fn backup_directory(text: &str) -> Option<PathBuf> {
+    text.lines().find_map(|line| {
+        let (_, value) = line
+            .trim()
+            .split_once('=')
+            .filter(|(key, _)| key.trim() == "MUSTER_EXPORT_DIR")?;
+        let value = value.trim();
+        let value = value
+            .strip_prefix('"')
+            .and_then(|v| v.strip_suffix('"'))
+            .or_else(|| value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
+            .unwrap_or(value);
+        let path = PathBuf::from(value);
+        path.is_absolute().then_some(path)
+    })
+}
+
+pub(crate) async fn backups(config: &Config) -> Option<Backups> {
+    let env = tokio::fs::read_to_string(&config.backup_env).await.ok()?;
+    let directory = backup_directory(&env)?;
+    read_manifests(&directory).await
+}
+
+async fn read_manifests(directory: &Path) -> Option<Backups> {
+    let mut entries = match tokio::fs::read_dir(directory).await {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Some(Backups::default());
+        }
+        Err(_) => return None,
+    };
+    let mut backups = Backups::default();
+    let mut latest = None;
+    while let Some(entry) = entries.next_entry().await.ok()? {
+        let name = entry.file_name();
+        let Some(stamp) = name
+            .to_str()
+            .and_then(|s| s.strip_prefix("muster-"))
+            .and_then(|s| s.strip_suffix(".manifest.json"))
+        else {
+            continue;
+        };
+        if stamp.len() != 16 || stamp.as_bytes()[8] != b'T' || !stamp.ends_with('Z') {
+            continue;
+        }
+        // Ignore the daily JSONL copy, unrelated files and unpublished staging files.
+        let Ok(bytes) = tokio::fs::read(entry.path()).await else {
+            continue;
+        };
+        let Ok(manifest) = serde_json::from_slice::<Manifest>(&bytes) else {
+            continue;
+        };
+        if manifest.kind != "surql" {
+            continue;
+        }
+        if latest.is_none_or(|at| manifest.time > at) {
+            latest = Some(manifest.time);
+            backups.latest_test = Some(manifest.restore_test);
+        }
+        if manifest.restore_test == Restore::Passed {
+            let at = Some(manifest.time);
+            backups.last_export = backups.last_export.max(at);
+            backups.last_pass = backups.last_pass.max(at);
+        }
+    }
+    Some(backups)
+}
+
+pub(super) async fn command(program: &str, args: &[&str]) -> Option<String> {
+    let output = tokio::time::timeout(
+        core::time::Duration::from_secs(1),
+        Command::new(program)
+            .args(args)
+            .env("LC_ALL", "C")
+            .env("TZ", "UTC")
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8(output.stdout).ok())
+        .flatten()
+}
+
+pub(super) async fn lingering() -> Option<bool> {
+    if !cfg!(target_os = "linux") || !Path::new("/run/systemd/system").is_dir() {
+        return None;
+    }
+    // Omit the username so loginctl asks about the user running musterd.
+    let output = command("loginctl", &["show-user", "--property=Linger", "--value"]).await?;
+    match output.trim() {
+        "yes" => Some(true),
+        "no" => Some(false),
+        _ => None,
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct UnitRestart {
+    pub(super) unit: &'static str,
+    pub(super) restarts: u32,
+    pub(super) started: Timestamp,
+}
+
+impl UnitRestart {
+    pub(super) fn recent(&self, now: Timestamp) -> bool {
+        let age = now.duration_since(self.started);
+        self.restarts > 0 && !age.is_negative() && age <= jiff::SignedDuration::from_hours(1)
+    }
+}
+
+fn unit_restart(unit: &'static str, output: &str) -> Option<UnitRestart> {
+    let property = |key| {
+        output
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .find_map(|(name, value)| (name == key).then_some(value))
+    };
+    let started = property("ExecMainStartTimestamp")?;
+    let civil = jiff::fmt::strtime::parse("%a %Y-%m-%d %H:%M:%S UTC", started)
+        .ok()?
+        .to_datetime()
+        .ok()?;
+    let started = TimeZone::UTC.to_timestamp(civil).ok()?;
+    Some(UnitRestart {
+        unit,
+        restarts: property("NRestarts")?.parse().ok()?,
+        started,
+    })
+}
+
+pub(super) async fn restarts(now: Timestamp) -> Vec<(UnitRestart, Option<bool>)> {
+    if !cfg!(target_os = "linux") || !Path::new("/run/systemd/system").is_dir() {
+        return Vec::new();
+    }
+    let (own, surreal) = tokio::join!(
+        read_restart("--user", "musterd", now),
+        read_restart("--system", "muster-surreal", now),
+    );
+    own.into_iter().chain(surreal).collect()
+}
+
+async fn read_restart(
+    scope: &str,
+    unit: &'static str,
+    now: Timestamp,
+) -> Option<(UnitRestart, Option<bool>)> {
+    let output = command(
+        "systemctl",
+        &[
+            scope,
+            "show",
+            unit,
+            "-p",
+            "NRestarts",
+            "-p",
+            "ExecMainStartTimestamp",
+        ],
+    )
+    .await?;
+    let restart = unit_restart(unit, &output)?;
+    let oom = if restart.recent(now) {
+        let before = format!("@{}", restart.started.as_second());
+        let after = format!(
+            "@{}",
+            (now - jiff::SignedDuration::from_hours(1)).as_second()
+        );
+        let result = command(
+            "journalctl",
+            &[
+                scope,
+                "--boot",
+                "--unit",
+                unit,
+                "--until",
+                &before,
+                "--since",
+                &after,
+                "--lines=1",
+                "--output=json",
+                "--output-fields=UNIT_RESULT",
+                "--no-pager",
+                "MESSAGE_ID=d9b373ed55a64feb8242e02dbe79a49c",
+            ],
+        )
+        .await;
+        result.as_deref().and_then(oom_kill)
+    } else {
+        None
+    };
+    Some((restart, oom))
+}
+
+fn oom_kill(line: &str) -> Option<bool> {
+    let row = serde_json::from_str::<serde_json::Value>(line.trim()).ok()?;
+    row.get("UNIT_RESULT")?
+        .as_str()
+        .map(|value| value == "oom-kill")
+}
+
+pub(super) async fn disk_available() -> Option<u64> {
+    let storage = if Path::new("/var/lib/muster").is_dir() {
+        "/var/lib/muster"
+    } else {
+        "/"
+    };
+    let text = command("df", &["-Pk", storage]).await?;
+    let used: u64 = text
+        .lines()
+        .nth(1)?
+        .split_whitespace()
+        .nth(4)?
+        .strip_suffix('%')?
+        .parse()
+        .ok()?;
+    Some(100_u64.saturating_sub(used))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct TailscaleNode {
+    #[serde(rename = "DNSName", default)]
+    dns_name: String,
+    #[serde(default)]
+    host_name: String,
+    key_expiry: Option<Timestamp>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct TailscaleStatus {
+    #[serde(rename = "Self")]
+    own: Option<TailscaleNode>,
+    peer: Option<std::collections::BTreeMap<String, TailscaleNode>>,
+}
+
+pub(super) async fn tailscale_keys(allowed: &[String]) -> Option<Vec<(String, Timestamp)>> {
+    let bytes = if cfg!(target_os = "linux") {
+        let socket = crate::auth::SocketWhoIs::new(crate::auth::SocketWhoIs::DEFAULT_SOCKET);
+        tokio::time::timeout(
+            core::time::Duration::from_secs(1),
+            socket.get("/localapi/v0/status", 4 * 1024 * 1024),
+        )
+        .await
+        .ok()?
+        .ok()?
+    } else {
+        command("tailscale", &["status", "--json"]).await?.into()
+    };
+    expiring_keys(&bytes, allowed)
+}
+
+fn expiring_keys(bytes: &[u8], allowed: &[String]) -> Option<Vec<(String, Timestamp)>> {
+    let status: TailscaleStatus = serde_json::from_slice(bytes).ok()?;
+    let nodes = status.own.into_iter().chain(
+        status
+            .peer
+            .into_iter()
+            .flat_map(std::collections::BTreeMap::into_values),
+    );
+    let mut expiries = Vec::new();
+    for node in nodes {
+        let name = node
+            .dns_name
+            .split('.')
+            .next()
+            .filter(|name| !name.is_empty())
+            .unwrap_or(&node.host_name);
+        if let Some(expires) = node.key_expiry.filter(|at| at.as_second() > 0)
+            && allowed.iter().any(|peer| peer == name)
+        {
+            expiries.push((name.to_owned(), expires));
+        }
+    }
+    Some(expiries)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cgroup_v2_with_max_exports_working_set_without_limit_or_check() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("memory.current"), "300\n").unwrap();
+        std::fs::write(
+            dir.path().join("memory.stat"),
+            "anon 125\ninactive_file 180\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("memory.max"), "max\n").unwrap();
+        let memory = cgroup("musterd", dir.path()).await.unwrap();
+        assert_eq!(memory.working_set, 120);
+        assert_eq!(memory.limit, None);
+        assert!(super::super::memory_check(&[memory]).is_none());
+        assert_eq!(
+            parse_cgroup("musterd", "42", "inactive_file 50\n", "500")
+                .unwrap()
+                .working_set,
+            0
+        );
+        assert_eq!(rss("VmRSS:\t1234 kB\n"), Some(1_263_616));
+        assert_eq!(
+            top_footprint("PID MEM\n321 20M+\n", "321"),
+            Some(20 * 1024 * 1024)
+        );
+    }
+
+    #[test]
+    fn unit_properties_and_journal_are_parsed_independently_of_systemd() {
+        let started: Timestamp = "2026-12-09T12:00:00Z".parse().unwrap();
+        for (n, level) in [(0, false), (1, true)] {
+            let properties =
+                format!("NRestarts={n}\nExecMainStartTimestamp=Wed 2026-12-09 12:00:00 UTC\n");
+            let sample = unit_restart("musterd", &properties).unwrap();
+            assert_eq!(sample.started, started);
+            assert_eq!(
+                sample.recent(started + jiff::SignedDuration::from_mins(59)),
+                level
+            );
+            assert!(!sample.recent(started + jiff::SignedDuration::from_mins(61)));
+        }
+        assert_eq!(oom_kill(r#"{"UNIT_RESULT":"oom-kill"}"#), Some(true));
+        assert_eq!(oom_kill(r#"{"UNIT_RESULT":"exit-code"}"#), Some(false));
+        assert_eq!(oom_kill(r#"{"MESSAGE":"oom-kill"}"#), None);
+    }
+
+    #[tokio::test]
+    async fn b1_manifests_keep_the_last_success_and_report_the_latest_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, content) in [
+            (
+                "muster-20261209T120000Z.manifest.json",
+                r#"{"kind":"surql","time":"2026-12-09T12:00:00Z","restore_test":"passed","file":"muster-20261209T120000Z.surql.zst.age"}"#,
+            ),
+            (
+                "muster-20261209T130000Z.manifest.json",
+                r#"{"kind":"surql","time":"2026-12-09T13:00:00Z","restore_test":"failed","file":null}"#,
+            ),
+            (
+                "muster-daily-20261210.manifest.json",
+                r#"{"kind":"jsonl","time":"2026-12-10T00:00:00Z"}"#,
+            ),
+        ] {
+            std::fs::write(dir.path().join(name), content).unwrap();
+        }
+        let found = read_manifests(dir.path()).await.unwrap();
+        assert_eq!(found.latest_test, Some(Restore::Failed));
+        assert_eq!(
+            found.last_pass,
+            Some("2026-12-09T12:00:00Z".parse().unwrap())
+        );
+        assert_eq!(found.last_export, found.last_pass);
+    }
+
+    #[test]
+    fn tailscale_status_uses_own_node_and_allowed_peers_only() {
+        let allowed = ["pc".to_owned(), "mac".to_owned()];
+        let bytes = br#"{
+            "Self":{"DNSName":"pc.tailnet.example.","KeyExpiry":"0001-01-01T00:00:00Z"},
+            "Peer":{
+                "a":{"DNSName":"mac.tailnet.example.","KeyExpiry":"2027-01-01T00:00:00Z"},
+                "b":{"HostName":"other","KeyExpiry":"2027-01-02T00:00:00Z"}
+            }
+        }"#;
+        let keys = expiring_keys(bytes, &allowed).unwrap();
+        assert_eq!(
+            keys,
+            [("mac".to_owned(), "2027-01-01T00:00:00Z".parse().unwrap())]
+        );
+    }
+}

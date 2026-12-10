@@ -54,8 +54,7 @@ const METHOD_KEYS: [&str; 9] = [
 /// below; their auth and current `Problem` responses are still validated in the active suite.
 ///
 /// Each entry is `(operationId, current_http_status, roadmap_note)`.
-const UNIMPLEMENTED_SUCCESS: [(&str, u16, &str); 6] = [
-    ("doctor", 404, "placeholder in musterd::doctor (roadmap O2)"),
+const UNIMPLEMENTED_SUCCESS: [(&str, u16, &str); 5] = [
     ("exportTasks", 503, "stub in routes/later.rs (roadmap B1)"),
     (
         "graphTask",
@@ -1179,6 +1178,16 @@ async fn every_spec_operation_is_covered_and_validated() {
     let mut rec = CoverageRecorder::default();
 
     exercise_status_and_projects(&srv, &mut rec).await;
+    for (req, status) in [
+        (Req::get("/v1/doctor"), StatusCode::OK),
+        (Req::get("/v1/doctor").no_token(), StatusCode::UNAUTHORIZED),
+        (
+            Req::get("/v1/doctor?unknown=1"),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+    ] {
+        srv.check("doctor", req, status, Some(&mut rec)).await;
+    }
     exercise_map_repo(&srv, &mut rec).await;
     let (main_id, target_id, extra_id) = exercise_create_tasks(&srv, &mut rec).await;
     exercise_links(&srv, &mut rec, &main_id, &target_id, &extra_id).await;
@@ -2400,8 +2409,7 @@ async fn exercise_unimplemented_error_paths(
     // 24–29. Unimplemented Phase 2/3/4 operations: validate their auth (401) and current
     // Problem responses against `openapi.yaml`. Their `200` contract tests are separate
     // `#[ignore = "not built yet (roadmap …)"]` tests below.
-    let unimplemented_reqs: [(&str, Req, StatusCode); 6] = [
-        ("doctor", Req::get("/v1/doctor"), StatusCode::NOT_FOUND),
+    let unimplemented_reqs: [(&str, Req, StatusCode); 5] = [
         (
             "exportTasks",
             Req::get("/v1/export"),
@@ -3241,9 +3249,7 @@ fn validator_rejects_stream_items_off_their_schema() {
 
 // ---- Success Cases for Planned Operations ------------------------------------------
 
-// O2 turns this case on when it builds the doctor endpoint.
 #[tokio::test]
-#[ignore = "not built yet (roadmap O2)"]
 async fn doctor_returns_200_doctor_report() {
     let srv = LiveServer::start().await;
     srv.check("doctor", Req::get("/v1/doctor"), StatusCode::OK, None)

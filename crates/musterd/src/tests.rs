@@ -659,11 +659,11 @@ async fn everything_but_the_health_checks_needs_a_machine_token() {
 #[tokio::test]
 async fn a_valid_token_reaches_the_router_whose_unknown_paths_are_problems() {
     let h = harness(StatusIs::Ready(1));
-    // `/metrics` needs a token but no agent; the router has no such route yet (O2).
+    // An unknown path needs a token but no agent.
     let response = h
         .app
         .clone()
-        .oneshot(request(MAC, "/metrics", &[MAC_TOKEN]))
+        .oneshot(request(MAC, "/nowhere", &[MAC_TOKEN]))
         .await
         .unwrap();
     let (status, headers, problem) = problem_of(response).await;
@@ -745,11 +745,11 @@ async fn a_rotated_token_works_at_once_and_the_old_one_stops() {
                 .status()
         }
     };
-    assert_eq!(call("mac-token").await, StatusCode::NOT_FOUND);
+    assert_eq!(call("mac-token").await, StatusCode::OK);
     auth.tokens()
         .replace("mac".parse().unwrap(), TokenHash::of("new-token"));
     assert_eq!(call("mac-token").await, StatusCode::UNAUTHORIZED);
-    assert_eq!(call("new-token").await, StatusCode::NOT_FOUND);
+    assert_eq!(call("new-token").await, StatusCode::OK);
 }
 
 // ---- Headers ------------------------------------------------------------------------
