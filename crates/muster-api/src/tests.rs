@@ -1,9 +1,11 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Debug;
 
 use muster_core::{
-    Claim, ClaimEnd, ClaimEpoch, ClaimToken, LastClaim, Priority, Revision, Task, TaskKind,
-    TaskParts, TaskState, Title,
+    Claim, ClaimEnd, ClaimEpoch, ClaimMode, ClaimToken, LastClaim, Priority, RenewMode, Repeat,
+    Revision, Task, TaskKind, TaskParts, TaskState, Title,
 };
+use serde::de::DeserializeOwned;
 
 use super::*;
 
@@ -1328,4 +1330,225 @@ fn an_older_cli_reads_an_unknown_doctor_check_as_versioning_promises() {
     assert!(serde_json::from_value::<CheckResult>(non_string).is_err());
     let bad_level = json!({"check": "future_probe", "level": "info", "detail": "d"});
     assert!(serde_json::from_value::<CheckResult>(bad_level).is_err());
+}
+
+/// Every `enum` (or single-value `const`) in `schema`, keyed by its path from the
+/// schema's root.
+fn enum_places(schema: &Value, at: &str, into: &mut BTreeMap<String, Vec<Value>>) {
+    match schema {
+        Value::Object(map) => {
+            if let Some(values) = map.get("enum").and_then(Value::as_array) {
+                into.insert(at.to_owned(), values.clone());
+            } else if let Some(value) = map.get("const") {
+                into.insert(at.to_owned(), vec![value.clone()]);
+            }
+            for (k, inner) in map {
+                if !matches!(k.as_str(), "enum" | "const") {
+                    enum_places(inner, &format!("{at}/{k}"), into);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for (i, inner) in items.iter().enumerate() {
+                enum_places(inner, &format!("{at}/{i}"), into);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The variant names serde reads for `T`, as its refusal of `probe`, a variant it
+/// doesn't have, lists them.
+fn serde_variants<T: DeserializeOwned + Debug>(probe: Value) -> Vec<String> {
+    let refusal = serde_json::from_value::<T>(probe).unwrap_err().to_string();
+    let (_, expected) = refusal
+        .split_once("expected ")
+        .unwrap_or_else(|| panic!("serde didn't list the variants: {refusal}"));
+    expected
+        .split('`')
+        .skip(1)
+        .step_by(2)
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The places in `/v1` responses of the growing sets, after checking that
+/// `docs/versioning.md` still lists exactly these sets, each as worded here.
+fn growing_places() -> BTreeSet<&'static str> {
+    let declared: [(&str, &[&str]); 10] = [
+        (
+            "a task's status, kind and outcome",
+            &[
+                "TaskView/properties/status",
+                "TaskView/properties/kind",
+                "TaskView/properties/outcome",
+            ],
+        ),
+        (
+            "what a blocked task waits on",
+            &["BlockedView/properties/on"],
+        ),
+        ("a link's kind", &["LinkView/properties/kind"]),
+        ("a note's kind", &["NoteView/properties/kind"]),
+        ("an event's verb", &["HistoryView/properties/verb"]),
+        (
+            "the part of `musterd` that acted (`SystemActor`)",
+            &["ActorView/oneOf/1/properties/system"],
+        ),
+        (
+            "a notice's kind (in a subscription's notices and in an inbox, the holder's \
+             kinds `lease_expiring`, `taken_back` and `note_added` and the task-less \
+             `health` included: [Notices](notices.md#notice-kinds))",
+            &["SubscriptionView/properties/notices/items"],
+        ),
+        // Not in `/v1` yet.
+        ("a push target's adapter (`rex`, `webhook:<name>`)", &[]),
+        (
+            "where a search matched",
+            &["SearchHitView/properties/matched/items"],
+        ),
+        ("and a doctor check", &["DoctorCheck"]),
+    ];
+    let listed = include_str!("../../../docs/versioning.md")
+        .split_once("in these sets, and only these: ")
+        .and_then(|(_, rest)| rest.split_once(". A client reads"))
+        .expect("docs/versioning.md lists the growing sets")
+        .0;
+    assert_eq!(
+        listed,
+        declared.map(|(words, _)| words).join(", "),
+        "the growing sets docs/versioning.md lists changed; update `declared` here, and \
+         move the set's values out of or into the pinned closed enums"
+    );
+    declared
+        .iter()
+        .flat_map(|(_, places)| places.iter().copied())
+        .collect()
+}
+
+/// Pins every closed response enum in the generated OpenAPI schema and checks that the
+/// remaining response enums are exactly the growing sets `docs/versioning.md` lists.
+///
+/// `.github/oasdiff-levels.txt` sets `response-property-enum-value-added info` so the
+/// growing sets can gain values. Because oasdiff can't scope that level per schema, this
+/// test guards the closed response enums instead.
+#[test]
+fn closed_response_enums_are_pinned_and_growing_sets_match_versioning() {
+    let doc = serde_json::to_value(openapi()).unwrap();
+    let schemas = &doc["components"]["schemas"];
+    let response_schemas: BTreeSet<String> = OPERATIONS
+        .iter()
+        .filter_map(|op| op.response)
+        .chain(std::iter::once("Problem"))
+        .flat_map(|r| reached(&doc, r))
+        .collect();
+
+    let mut found = BTreeMap::new();
+    for name in &response_schemas {
+        assert!(schemas.get(name).is_some(), "missing schema {name}");
+        enum_places(&schemas[name], name, &mut found);
+    }
+
+    // Closed response enums and their exact wire values in the generated OpenAPI schema.
+    let closed: BTreeMap<&str, &[&str]> = [
+        ("CheckLevel", &["ok", "warn", "fail"][..]),
+        (
+            "ClaimResponse/properties/mode",
+            &["fresh", "take_over_expired"],
+        ),
+        ("ClaimResponse/properties/repeat", &["new", "already_yours"]),
+        ("ExportLine/oneOf/0/allOf/1/properties/record", &["project"]),
+        ("ExportLine/oneOf/1/allOf/1/properties/record", &["task"]),
+        ("ExportLine/oneOf/2/allOf/1/properties/record", &["link"]),
+        ("ExportLine/oneOf/3/allOf/1/properties/record", &["note"]),
+        ("LastClaimView/properties/ended", &["expired", "released"]),
+        ("RenewResponse/properties/mode", &["extended", "revived"]),
+        ("RepoView/oneOf/0/properties/by", &["remote"]),
+        ("RepoView/oneOf/1/properties/by", &["path"]),
+        ("TaskShape", &["muster.task/1"]),
+    ]
+    .into();
+
+    let growing = growing_places();
+
+    assert!(
+        growing.iter().all(|path| !closed.contains_key(path)),
+        "a response enum can't be listed as both closed and growing"
+    );
+
+    for (&path, &want) in &closed {
+        let got = found.get(path).unwrap_or_else(|| {
+            panic!(
+                "closed response enum {path} is missing from the generated OpenAPI schema; \
+                 changing a closed response enum is a breaking change per docs/versioning.md, \
+                 unless the set is declared growing there"
+            )
+        });
+        let want: Vec<Value> = want.iter().map(|value| json!(value)).collect();
+        assert_eq!(
+            got, &want,
+            "closed response enum {path} changed in the generated OpenAPI schema; \
+             adding a value is a breaking change per docs/versioning.md, unless the set \
+             is declared growing there"
+        );
+    }
+
+    let found_growing: BTreeSet<&str> = found
+        .keys()
+        .map(String::as_str)
+        .filter(|path| !closed.contains_key(path))
+        .collect();
+    assert_eq!(
+        found_growing, growing,
+        "unpinned response enums in the generated OpenAPI schema don't match the growing \
+         sets listed in docs/versioning.md; pin any closed response enum here (adding a \
+         value to one is a breaking change per docs/versioning.md) or declare the set \
+         growing in docs/versioning.md with Growing<T>"
+    );
+}
+
+/// Some closed schemas are written by hand (`schema.rs`, `RepoView`, `ActorView`), so a
+/// new variant wouldn't reach the document the test above reads: this pins the variants
+/// serde knows. `ActorView`'s two forms are closed too, though neither is an enum there.
+#[test]
+fn closed_enums_with_hand_written_schemas_have_no_new_variants() {
+    let one = || json!("?");
+    for (name, got, want) in [
+        (
+            "ClaimMode",
+            serde_variants::<ClaimMode>(one()),
+            &["fresh", "take_over_expired"][..],
+        ),
+        (
+            "Repeat",
+            serde_variants::<Repeat>(one()),
+            &["new", "already_yours"],
+        ),
+        (
+            "ClaimEnd",
+            serde_variants::<ClaimEnd>(one()),
+            &["expired", "released"],
+        ),
+        (
+            "RenewMode",
+            serde_variants::<RenewMode>(one()),
+            &["extended", "revived"],
+        ),
+        (
+            "RepoView",
+            serde_variants::<RepoView>(json!({"by": "?"})),
+            &["remote", "path"],
+        ),
+        (
+            "ActorView",
+            serde_variants::<ActorView>(json!({"?": null})),
+            &["agent", "system"],
+        ),
+    ] {
+        assert_eq!(
+            got, want,
+            "the variants of closed response enum {name} changed; adding one is a breaking \
+             change per docs/versioning.md, unless the set is declared growing there"
+        );
+    }
 }

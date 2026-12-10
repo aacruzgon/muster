@@ -21,7 +21,7 @@ To change the ruleset, edit it under Settings > Rules > Rulesets, or with `gh ap
 The labels are defined in `.github/labels.tsv`; `.github/sync-labels.sh --prune` makes the repository match it. Every pull request gets:
 
 - one **`type:`** label, matching its title's Conventional Commit type;
-- its **`lane:`** and **`phase:`** labels, from the roadmap task;
+- its **`phase:`** label and, for lane tasks, its **`lane:`** label, from the roadmap task; contract tasks (the `K` rows of the roadmap) carry `contract` and **no** `lane:` label, matching K1, K2 and K4–K10;
 - an **`audit:`** label for where its audit stands: `audit: needed` when it is opened, `audit: changes` while must-fix findings are open, `audit: passed` once the `audit` status is set;
 - **`agent: claude`**, **`agent: codex`** or **`agent: agy`** when a worker built it.
 
@@ -36,7 +36,7 @@ Add `contract` to a change to a shared contract (core types, the `Store` trait, 
 | `check` | `cargo fmt --check`, clippy with `-D warnings`, the tests, `cargo doc` with `-D warnings` ([checks](rust-style.md#checks)), all `--locked`, on Linux. Before the tests it installs SurrealDB 4.0.1 from its GitHub release, checked against a SHA-256 recorded in `ci.yml`, and sets `MUSTER_SURREAL_BIN` and `MUSTER_REQUIRE_SURREAL=1`, so the tests that need a server fail, not skip, if it is missing ([testing](../testing.md#fault-injection)). Cargo builds 8 crates or binaries at a time, with line-tables-only debug info: two `check` jobs at once use the PC's 16 threads and stay inside the runners' shared 32 GiB ([`ci.yml`](../../.github/workflows/ci.yml)) | yes |
 | `deny` | `cargo deny`: advisories, licences, duplicate crates, sources (`deny.toml`), after `cargo update --dry-run` refreshes the crates.io index cache, from which cargo deny reads whether a crate is yanked | yes |
 | `links` | every relative link and anchor in the Markdown, offline (lychee) | yes |
-| `openapi` | `cargo xtask openapi --check`: the committed `openapi.yaml` is what the code generates ([CLI and API](../cli-and-api.md#the-http-api)); its first line is `openapi: 3.2.0`; and oasdiff, a pinned release checked against a SHA-256 recorded in `ci.yml`, finds no change under `/v1` that breaks `main`'s `openapi.yaml`. Its warnings fail the job too, and `.github/oasdiff-levels.txt` makes a removed optional response field or header an error. A stale `openapi.yaml` also fails `check`, through `xtask`'s tests | no |
+| `openapi` | `cargo xtask openapi --check`: the committed `openapi.yaml` is what the code generates ([CLI and API](../cli-and-api.md#the-http-api)); its first line is `openapi: 3.2.0`; and oasdiff, a pinned release checked against a SHA-256 recorded in `ci.yml`, finds no change under `/v1` that breaks `main`'s `openapi.yaml`. Its warnings fail the job too, and `.github/oasdiff-levels.txt` makes a removed optional response field or header an error and lowers `response-property-enum-value-added` to `info` so the growing sets of [Versioning](../versioning.md#cli-and-server-compatibility) can gain values (closed response enums are guarded instead by `muster-api`'s enum-pinning tests in `check`, since oasdiff can't scope that level per schema). A stale `openapi.yaml` also fails `check`, through `xtask`'s tests | no |
 
 Nothing in a pull request's CI runs on macOS: GitHub-hosted runners don't start this account's jobs, and the Mac has no runner. The CLI's Mac build is checked by building it there (`cargo test` before a push), and every night on the Mac in a VM ([below](#nightly-and-weekly-results)).
 
@@ -85,7 +85,7 @@ Dependabot's own update jobs run on GitHub-hosted runners, not on the self-hoste
 **Implementation worker**, on `agent/<task-id>` in its own worktree:
 
 1. Commits by concern and runs the [checks](rust-style.md#checks) locally.
-2. Pushes the branch and opens a pull request: `gh pr create --base main --title "<type>(<scope>): <summary>" --body-file <file> --label "type: <type>" --label "lane: <lane>" --label "phase: <n>" --label "audit: needed" --label "agent: claude"`, filling in the template (`.github/pull_request_template.md`). The title follows rule 20; the labels follow [Labels](#labels).
+2. Pushes the branch and opens a pull request: `gh pr create --base main --title "<type>(<scope>): <summary>" --body-file <file> --label "type: <type>" --label "lane: <lane>" --label "phase: <n>" --label "audit: needed" --label "agent: claude"` (a contract task passes `--label contract` in place of the `lane:` label), filling in the template (`.github/pull_request_template.md`). The title follows rule 20; the labels follow [Labels](#labels).
 3. Reports the pull request's number to the orchestrator, and stops. It never merges, never pushes to `main`, and never pushes to another task's branch.
 4. If its branch must catch up with `main` (a conflict, or a contract change landed), it merges `origin/main` into the branch with a signed merge commit, re-runs the checks and pushes; no rebase and no force-push. A merge that resolves conflicts in code needs a new audit.
 
