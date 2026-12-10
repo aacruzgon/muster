@@ -38,14 +38,14 @@
 # Pull request runs share a group per pull request, and a new push cancels the old run. Pushes
 # to main and manual runs are grouped by commit, so a merge that lands while main's CI is still
 # running doesn't cancel the run for the merge before it. A label change never starts this
-# workflow: GitHub counts only the newest run of a workflow on a commit, so a run started by a
-# label after the push's run hid that run's checks, and a merge was refused with the required
+# workflow: a ruleset reads a workflow's checks from its newest run on a commit, so a run started
+# by a label after the push's run hid that run's checks, and a merge was refused with the required
 # checks "expected" (#158). A workflow of its own for label changes wouldn't run either: the
 # runners' pre-job hook (deploy/ci-runner/job-started.sh) runs only this one and nightly.yml.
 # Until Gate 3, `openapi` reads the `breaking` label when it runs, so after the label is added or
 # removed, that job is rerun by hand once its run has finished (docs/development/pull-requests.md,
-# "CI"). Nothing here runs on a schedule: the nightly and weekly checks, `cargo deny`
-# against a fresh index among them, are nightly.yml's.
+# "CI"). Nothing here runs on a schedule: the nightly and weekly checks, `cargo deny` against a
+# fresh index among them, are nightly.yml's.
 name: CI
 
 on:
