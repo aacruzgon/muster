@@ -36,7 +36,7 @@
     <string>--deny-scripting</string>
     <string>--deny-arbitrary-query=guest,record</string>
     <string>--deny-http=mcp,graphql,gql,key,signup,api,bucket</string>
-    <string>surrealkv://__HOME__/.local/share/muster/surreal?block_cache_capacity=134217728&amp;max_memtable_size=67108864</string>
+    <string>surrealkv://__HOME__/.local/share/muster/surreal?sync=every&amp;block_cache_capacity=134217728&amp;max_memtable_size=67108864</string>
   </array>
   <key>EnvironmentVariables</key>
   <dict>

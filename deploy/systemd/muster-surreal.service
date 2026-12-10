@@ -37,11 +37,13 @@ MemoryMax=768M
 # refused to guest and record users only, and the HTTP routes Muster never uses closed. A
 # flag with a value list takes it after "=", or the list would take the data path too. The
 # binary takes `surreal start`, not the manual's `surreal db start` (review N18).
+# sync=every is 4.0.1's default, pinned so a later release can't change it: each commit is
+# on disk before it is confirmed (N5; the journal says "Sync mode: every transaction commit").
 ExecStart=/opt/muster/muster-surreal-start /opt/muster/surreal-4.0.1 start \
   --bind 127.0.0.1:8000 --no-defaults \
   --deny-net --deny-scripting --deny-arbitrary-query=guest,record \
   --deny-http=mcp,graphql,gql,key,signup,api,bucket \
-  'surrealkv:///var/lib/muster/surreal?block_cache_capacity=134217728&max_memtable_size=67108864'
+  'surrealkv:///var/lib/muster/surreal?sync=every&block_cache_capacity=134217728&max_memtable_size=67108864'
 Restart=on-failure
 RestartSec=2s
 # 78 is the wrapper's EX_CONFIG: a root.pass that is missing, empty or holds a control
