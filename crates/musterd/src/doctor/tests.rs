@@ -343,3 +343,101 @@ async fn an_unreadable_backup_env_or_export_directory_fails_when_backups_are_exp
     }
     assert_eq!(backup_report(&config_in(dir.path(), "")).await, []);
 }
+
+fn p7(content: &str) -> [CheckResult; 2] {
+    let receipt = serde_json::from_str(content).map_err(std::io::Error::from);
+    p7_checks(
+        (std::path::Path::new("/state/p7-receipt.json"), receipt),
+        time(),
+    )
+}
+
+fn copied_and_passed(ago: SignedDuration) -> [CheckResult; 2] {
+    let at = time() - ago;
+    p7(&format!(
+        r#"{{"copy":{{"time":"{at}"}},"drill":{{"time":"{at}","result":"passed","passed_time":"{at}"}}}}"#
+    ))
+}
+
+#[test]
+fn the_p7_copy_warns_after_26_hours_and_the_drill_fails_after_8_days() {
+    let second = SignedDuration::from_secs(1);
+    let hours = SignedDuration::from_hours;
+    for (ago, copy, drill) in [
+        (hours(26), CheckLevel::Ok, CheckLevel::Ok),
+        (hours(26) + second, CheckLevel::Warn, CheckLevel::Ok),
+        (hours(8 * 24), CheckLevel::Warn, CheckLevel::Ok),
+        (hours(8 * 24) + second, CheckLevel::Warn, CheckLevel::Fail),
+    ] {
+        let [copied, drilled] = copied_and_passed(ago);
+        assert_eq!(copied.check, DoctorCheck::P7Copy);
+        assert_eq!(drilled.check, DoctorCheck::Drill);
+        assert_eq!((copied.level, drilled.level), (copy, drill), "{ago}");
+    }
+}
+
+#[test]
+fn only_a_pass_counts_for_the_drill_and_a_missing_section_is_not_ok() {
+    let [copied, drilled] = p7("{}");
+    assert_eq!(copied.level, CheckLevel::Warn);
+    assert_eq!(drilled.level, CheckLevel::Fail);
+    assert_eq!(drilled.detail, "no decrypt drill has passed");
+
+    // A drill that failed today, with no pass before it.
+    let [_, drilled] = p7(r#"{"drill":{"time":"2026-12-09T00:00:00Z","result":"failed"}}"#);
+    assert_eq!(drilled.level, CheckLevel::Fail);
+    assert_eq!(
+        drilled.detail,
+        "no decrypt drill has passed; the drill at 2026-12-09T00:00:00Z failed"
+    );
+
+    // A skip refreshes nothing: the level follows the last pass, 3 days then 9 days ago.
+    for (passed, level) in [
+        ("2026-12-06T00:00:00Z", CheckLevel::Ok),
+        ("2026-11-30T00:00:00Z", CheckLevel::Fail),
+    ] {
+        let [_, drilled] = p7(&format!(
+            r#"{{"drill":{{"time":"2026-12-09T00:00:00Z","result":"not_verified","passed_time":"{passed}"}}}}"#
+        ));
+        assert_eq!(drilled.level, level, "{passed}");
+        assert!(
+            drilled.detail.ends_with("verified nothing"),
+            "{}",
+            drilled.detail
+        );
+    }
+}
+
+#[test]
+fn a_receipt_that_cant_be_read_is_reported_by_both_checks() {
+    let [copied, drilled] = p7("not json");
+    assert_eq!(copied.level, CheckLevel::Warn);
+    assert_eq!(drilled.level, CheckLevel::Fail);
+    for result in [copied, drilled] {
+        assert!(
+            result.detail.contains("/state/p7-receipt.json"),
+            "{}",
+            result.detail
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_receipt_is_looked_for_in_the_state_directory_and_listed_only_when_there() {
+    let home = tempfile::tempdir().unwrap();
+    let text = "bind = \"127.0.0.1:7070\"\nallowed_peers = [\"mac\"]\n\
+                database_url = \"ws://127.0.0.1:8000\"\ndatabase_user = \"musterd\"\n";
+    let config = Config::parse(
+        text,
+        std::path::Path::new("musterd.toml"),
+        Some(home.path()),
+    )
+    .unwrap();
+    assert!(p7_receipt(&config).await.is_none());
+    let state = home.path().join(".local/state/musterd");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::write(state.join("p7-receipt.json"), "{}").unwrap();
+    let (path, receipt) = p7_receipt(&config).await.unwrap();
+    assert_eq!(path, state.join("p7-receipt.json"));
+    assert!(receipt.is_ok());
+}
