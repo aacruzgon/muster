@@ -6,21 +6,31 @@
 //! - **Through the store**, many runs of two concurrent `link` calls: one links, the other is
 //!   refused as a cycle, and no run commits both. The store's own conflict retries are
 //!   counted, so the test shows that the calls really overlapped.
+//! - **Three at once**, in harder shapes: each run's answers, and the edges it leaves, are
+//!   those of some order of the three.
 //! - **The control**, the same two transactions written by hand with a barrier after both
 //!   have walked the graph, so their snapshots always overlap: without the `counter:graph`
 //!   bump both commit and the cycle closes, every run; with it, one commit conflicts, every
 //!   run. A test that can't see the skew fails loudly.
 //!
+//! A loser may also give up, answering busy or running past the store's deadline
+//! ([`gave_up`]): every link change writes `counter:graph`, so the racers always conflict
+//! (#105). Then too, some link must have landed, and a busy racer's edge must not have.
+//!
 //! In a file of its own, since it counts the store's conflict retries through a process-wide
 //! `tracing` subscriber.
 
+#[path = "support/gave_up.rs"]
+mod gave_up;
 #[path = "support/runtime.rs"]
 mod runtime;
 
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 
+use gave_up::{GaveUp, GaveUps};
 use jiff::Timestamp;
 use muster_core::{IdempotencyKey, Link, LinkKind, ProjectName, TaskId};
 use muster_store::migrate;
@@ -101,8 +111,12 @@ async fn migrated() -> Option<ScratchServer> {
         .await
         .unwrap();
     let _ = migrate::migrate(&admin).await.unwrap();
-    let created = store_on(&server)
+    // Setup races nothing, so it gets a deadline no loaded machine reaches.
+    let mut patient = as_user(&server, server.musterd().unwrap());
+    patient.transaction_timeout = Duration::from_secs(30);
+    let created = SurrealStore::open(patient)
         .await
+        .unwrap()
         .create_project(
             &ctx(),
             "race".parse().unwrap(),
@@ -212,8 +226,9 @@ fn racing_links_through_the_store_never_close_a_cycle() {
         let store = SurrealStore::open(as_user(&server, server.musterd().unwrap()))
             .await
             .unwrap();
-        let mut outcomes: BTreeMap<String, u32> = BTreeMap::new();
+        let mut outcomes: BTreeMap<[Answer; 2], u32> = BTreeMap::new();
         let mut overlapped = 0;
+        let mut gave_ups = GaveUps::default();
         for run in 0..RUNS {
             let ids = square(&server, run).await;
             let [a, b, c, d] = &ids;
@@ -235,25 +250,35 @@ fn racing_links_through_the_store_never_close_a_cycle() {
             if CONFLICTS.load(Ordering::SeqCst) > before {
                 overlapped += 1;
             }
-            let name = |r: &Result<Written<Link>, StoreError>| match r {
-                Ok(Written::Fresh(_)) => "Linked".to_owned(),
-                Ok(Written::Replayed(_)) => "Replayed".to_owned(),
-                Err(StoreError::Cycle) => "Cycle".to_owned(),
-                Err(err) => format!("{err:?}"),
-            };
-            *outcomes
-                .entry(format!("{}/{}", name(&first), name(&second)))
-                .or_default() += 1;
-            assert_eq!(racing_edges(&server, &ids).await, 1, "run {run}");
+            let answers = [Answer::of(run, 0, first), Answer::of(run, 1, second)];
+            gave_ups
+                .count(answers.iter().filter_map(|a| a.gave_up()))
+                .await;
+            // Exactly one of the two edges is stored, by a racer that said it linked or whose
+            // deadline passed with its commit sent.
+            let stored = stored_edges(&server, &ids).await;
+            assert_eq!(
+                racing_edges(&server, &ids).await,
+                1,
+                "run {run}: {answers:?}"
+            );
+            for (answer, edge) in answers.into_iter().zip([(0, 1), (2, 3)]) {
+                let landed = stored.contains(&(LinkKind::Blocks, edge.0, edge.1));
+                let right = match answer {
+                    Answer::Linked => landed,
+                    Answer::Cycle | Answer::Busy => !landed,
+                    Answer::TimedOut => true,
+                    Answer::Exists | Answer::SecondParent => false,
+                };
+                assert!(right, "run {run}: {answers:?} leaving {stored:?}");
+            }
+            *outcomes.entry(answers).or_default() += 1;
         }
         eprintln!("racing links through the store: {outcomes:?}, {overlapped} runs conflicted");
-        let mut allowed = outcomes.clone();
-        allowed.remove("Linked/Cycle");
-        allowed.remove("Cycle/Linked");
-        assert!(allowed.is_empty(), "{outcomes:?}");
         // The calls overlapped: in some runs the first commit made the other's conflict, and
         // its retry found the cycle.
         assert!(overlapped > 0, "no run's links overlapped");
+        gave_ups.report("two racing links");
     });
 }
 
@@ -419,13 +444,43 @@ fn without_the_counter_bump_racing_links_close_the_cycle() {
 /// An edge between a run's four tasks: its kind, and its ends as indexes into them.
 type Edge = (LinkKind, usize, usize);
 
-/// What a link is answered, by the store or by the model.
+/// What a link is answered, by the store or by the model, which never gives up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Answer {
     Linked,
     Exists,
     SecondParent,
     Cycle,
+    /// [`GaveUp::Busy`].
+    Busy,
+    /// [`GaveUp::TimedOut`].
+    TimedOut,
+}
+
+impl Answer {
+    /// The store's answer to racer `i` of run `run`.
+    fn of(run: u32, i: usize, got: Result<Written<Link>, StoreError>) -> Self {
+        match got {
+            Ok(Written::Fresh(_)) => Self::Linked,
+            Err(StoreError::LinkExists) => Self::Exists,
+            Err(StoreError::SecondParent) => Self::SecondParent,
+            Err(StoreError::Cycle) => Self::Cycle,
+            Err(e) => match GaveUp::from_error(&e) {
+                Some(GaveUp::Busy) => Self::Busy,
+                Some(GaveUp::TimedOut) => Self::TimedOut,
+                None => panic!("run {run}, racer {i}: {e:?}"),
+            },
+            other => panic!("run {run}, racer {i}: {other:?}"),
+        }
+    }
+
+    fn gave_up(self) -> Option<GaveUp> {
+        match self {
+            Self::Busy => Some(GaveUp::Busy),
+            Self::TimedOut => Some(GaveUp::TimedOut),
+            Self::Linked | Self::Exists | Self::SecondParent | Self::Cycle => None,
+        }
+    }
 }
 
 /// Whether following `kind`'s edges from `start` reaches `goal`.
@@ -467,9 +522,15 @@ fn model_link(edges: &mut Vec<Edge>, new: Edge) -> Answer {
     answer
 }
 
-/// For each order of the three racers, the answers it gives them, in the racers' order, and
-/// the edges it ends with.
-fn serial_answers(initial: &[Edge], racers: &[Edge; 3]) -> Vec<([Answer; 3], BTreeSet<Edge>)> {
+/// Whether some order of the three leaves exactly the edges `stored` and gives each racer
+/// that was answered its answer. A busy racer wrote nothing, so no order runs it; one past its
+/// deadline may have committed or not, so an order may run it or leave it out.
+fn some_order_explains(
+    initial: &[Edge],
+    racers: &[Edge; 3],
+    answers: [Answer; 3],
+    stored: &BTreeSet<Edge>,
+) -> bool {
     const ORDERS: [[usize; 3]; 6] = [
         [0, 1, 2],
         [0, 2, 1],
@@ -478,17 +539,23 @@ fn serial_answers(initial: &[Edge], racers: &[Edge; 3]) -> Vec<([Answer; 3], BTr
         [2, 0, 1],
         [2, 1, 0],
     ];
-    ORDERS
-        .iter()
-        .map(|order| {
+    ORDERS.iter().any(|order| {
+        // Each bit of `ran` says whether a racer past its deadline committed.
+        (0..8_u8).any(|ran| {
             let mut edges = initial.to_vec();
-            let mut answers = [Answer::Linked; 3];
-            for &i in order {
-                answers[i] = model_link(&mut edges, racers[i]);
-            }
-            (answers, edges.into_iter().collect())
+            let agrees = order.iter().all(|&i| match answers[i] {
+                Answer::Busy => true,
+                Answer::TimedOut => {
+                    if ran & (1 << i) != 0 {
+                        let _ = model_link(&mut edges, racers[i]);
+                    }
+                    true
+                }
+                answered => model_link(&mut edges, racers[i]) == answered,
+            });
+            agrees && edges.into_iter().collect::<BTreeSet<_>>() == *stored
         })
-        .collect()
+    })
 }
 
 /// Run `run`'s four tasks, with `initial`'s edges, written by root.
@@ -519,6 +586,30 @@ async fn four_tasks(server: &ScratchServer, run: u32, initial: &[Edge]) -> [Task
     }
     server.sql(&sql).await.unwrap();
     ids
+}
+
+/// How many events each of `ids` has: a link writes one about each of its ends.
+async fn event_counts(server: &ScratchServer, ids: &[TaskId; 4]) -> [usize; 4] {
+    let list = ids
+        .iter()
+        .map(|t| format!("task:['race', {}]", t.number))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let found = server
+        .sql(&format!(
+            "SELECT VALUE record::id(task)[1] FROM event WHERE task IN [{list}];"
+        ))
+        .await
+        .unwrap();
+    let mut counts = [0; 4];
+    for n in found[0].as_array().unwrap() {
+        let t = ids
+            .iter()
+            .position(|t| Some(u64::from(t.number.get())) == n.as_u64())
+            .unwrap();
+        counts[t] += 1;
+    }
+    counts
 }
 
 /// The edges of every kind out of `ids`, as indexes into them.
@@ -560,18 +651,19 @@ async fn stored_edges(server: &ScratchServer, ids: &[TaskId; 4]) -> BTreeSet<Edg
 
 /// `RUNS` races of three concurrent `store.link` calls over `initial`'s edges, from run
 /// `base` on. Each run's answers, and the edges it leaves, must be those of some order of
-/// the three, so no run leaves a cycle or refuses a link no order would. Returns how often
-/// each set of answers came, and how many runs had a conflict.
+/// the three, so no run leaves a cycle or refuses a link no order would; some link lands in
+/// every run; and only the edges stored have events. Returns how often each set of answers
+/// came, how many runs had a conflict, and how often a racer gave up.
 async fn race_three(
     server: &ScratchServer,
     store: &SurrealStore,
     base: u32,
     initial: &[Edge],
     racers: [Edge; 3],
-) -> (BTreeMap<[Answer; 3], u32>, u32) {
-    let serial = serial_answers(initial, &racers);
+) -> (BTreeMap<[Answer; 3], u32>, u32, GaveUps) {
     let mut outcomes = BTreeMap::new();
     let mut overlapped = 0;
+    let mut gave_ups = GaveUps::default();
     for run in base..base + RUNS {
         let ids = four_tasks(server, run, initial).await;
         let gate = std::sync::Arc::new(Barrier::new(3));
@@ -589,22 +681,36 @@ async fn race_three(
         let mut answers = [None; 3];
         while let Some(joined) = racing.join_next().await {
             let (i, got) = joined.unwrap();
-            answers[i] = Some(match got {
-                Ok(Written::Fresh(_)) => Answer::Linked,
-                Err(StoreError::LinkExists) => Answer::Exists,
-                Err(StoreError::SecondParent) => Answer::SecondParent,
-                Err(StoreError::Cycle) => Answer::Cycle,
-                other => panic!("run {run}, racer {i}: {other:?}"),
-            });
+            answers[i] = Some(Answer::of(run, i, got));
         }
         let answers = answers.map(Option::unwrap);
         if CONFLICTS.load(Ordering::SeqCst) > before {
             overlapped += 1;
         }
+        gave_ups
+            .count(answers.iter().filter_map(|a| a.gave_up()))
+            .await;
         let stored = stored_edges(server, &ids).await;
         assert!(
-            serial.iter().any(|(a, e)| *a == answers && *e == stored),
-            "run {run}: {answers:?} leaving {stored:?} is no order's answer: {serial:?}"
+            some_order_explains(initial, &racers, answers, &stored),
+            "run {run}: {answers:?} leaving {stored:?} is no order's answer"
+        );
+        // A busy racer only conflicted with a link that committed, so one always did.
+        assert!(
+            stored.len() > initial.len(),
+            "run {run}: nobody linked: {answers:?}"
+        );
+        let added: Vec<&Edge> = stored.iter().filter(|e| !initial.contains(e)).collect();
+        let expected: [usize; 4] = core::array::from_fn(|t| {
+            added
+                .iter()
+                .filter(|(_, f, to)| *f == t || *to == t)
+                .count()
+        });
+        assert_eq!(
+            event_counts(server, &ids).await,
+            expected,
+            "run {run}: a loser wrote an event: {answers:?}"
         );
         let stored: Vec<Edge> = stored.into_iter().collect();
         assert!(
@@ -615,7 +721,7 @@ async fn race_three(
         );
         *outcomes.entry(answers).or_default() += 1;
     }
-    (outcomes, overlapped)
+    (outcomes, overlapped, gave_ups)
 }
 
 async fn store_on(server: &ScratchServer) -> SurrealStore {
@@ -635,7 +741,7 @@ fn three_racing_blocks_links_answer_as_some_order_of_them_would() {
         };
         let store = store_on(&server).await;
         let b = LinkKind::Blocks;
-        let (outcomes, overlapped) = race_three(
+        let (outcomes, overlapped, gave_ups) = race_three(
             &server,
             &store,
             0,
@@ -645,6 +751,7 @@ fn three_racing_blocks_links_answer_as_some_order_of_them_would() {
         .await;
         eprintln!("three racing blocks links: {outcomes:?}, {overlapped} runs conflicted");
         assert!(overlapped > 0, "no run's links overlapped");
+        gave_ups.report("three racing blocks links");
     });
 }
 
@@ -660,7 +767,7 @@ fn three_racing_parent_links_answer_as_some_order_of_them_would() {
         };
         let store = store_on(&server).await;
         let p = LinkKind::ParentOf;
-        let (outcomes, overlapped) = race_three(
+        let (outcomes, overlapped, gave_ups) = race_three(
             &server,
             &store,
             0,
@@ -670,10 +777,12 @@ fn three_racing_parent_links_answer_as_some_order_of_them_would() {
         .await;
         eprintln!("three racing parent links: {outcomes:?}, {overlapped} runs conflicted");
         assert!(overlapped > 0, "no run's links overlapped");
+        gave_ups.report("three racing parent links");
     });
 }
 
-/// Three parents race for one child: one links, and the other two are second parents.
+/// Three parents race for one child: one links, and the other two are second parents, or give
+/// up.
 #[test]
 fn three_parents_racing_for_one_child_give_it_one() {
     let _counting = counting();
@@ -683,16 +792,19 @@ fn three_parents_racing_for_one_child_give_it_one() {
         };
         let store = store_on(&server).await;
         let p = LinkKind::ParentOf;
-        let (outcomes, overlapped) =
+        let (outcomes, overlapped, gave_ups) =
             race_three(&server, &store, 0, &[], [(p, 0, 3), (p, 1, 3), (p, 2, 3)]).await;
         eprintln!("three parents for one child: {outcomes:?}, {overlapped} runs conflicted");
         assert!(overlapped > 0, "no run's links overlapped");
+        // `race_three` saw one parent stored in every run. At most one racer was told it is
+        // the parent, and exactly one unless the winner's deadline passed on its commit.
         for answers in outcomes.keys() {
-            assert_eq!(
-                answers.iter().filter(|a| **a == Answer::Linked).count(),
-                1,
+            let linked = answers.iter().filter(|a| **a == Answer::Linked).count();
+            assert!(
+                linked == 1 || (linked == 0 && answers.contains(&Answer::TimedOut)),
                 "{answers:?}"
             );
         }
+        gave_ups.report("three parents for one child");
     });
 }
