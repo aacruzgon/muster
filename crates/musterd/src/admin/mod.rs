@@ -203,15 +203,6 @@ fn write_line(out: &mut impl Write, line: fmt::Arguments<'_>) -> Result<(), Admi
     writeln!(out, "{line}").map_err(AdminError::Output)
 }
 
-/// Refuses while `musterd` holds its admin socket lock.
-fn require_stopped(env: &Env) -> Result<(), AdminError> {
-    let socket = socket::path_in(env)?;
-    match socket::probe(&socket)? {
-        socket::Probe::Stopped => Ok(()),
-        socket::Probe::Running => Err(AdminError::MusterdRunning { socket }),
-    }
-}
-
 /// Carries `command` out in `env`, writing its output to `out` and what isn't output to
 /// `notes`.
 async fn execute(
@@ -304,13 +295,14 @@ pub struct AdminSocket {
 
 impl AdminSocket {
     /// Binds `$XDG_RUNTIME_DIR/musterd/admin.sock`, replacing a stale socket and waiting
-    /// while another live server holds it.
+    /// while another server or admin command holds the lock.
     ///
     /// Without `XDG_RUNTIME_DIR`, logs an error and returns an inactive socket whose serve
     /// futures wait forever so the server runs without one.
     ///
     /// # Errors
-    /// When the socket can't be set up or a non-socket file sits at its path.
+    /// When the socket can't be set up or its path is occupied by a live socket or another
+    /// kind of file.
     pub async fn bind() -> anyhow::Result<Self> {
         Self::bind_in(&Env::from_process()).await
     }
@@ -319,7 +311,8 @@ impl AdminSocket {
     /// that isolate the socket from the host's `$XDG_RUNTIME_DIR`.
     ///
     /// # Errors
-    /// When the socket can't be set up or a non-socket file sits at its path.
+    /// When the socket can't be set up or its path is occupied by a live socket or another
+    /// kind of file.
     pub async fn bind_in_dir(runtime_dir: &Path) -> anyhow::Result<Self> {
         Ok(Self {
             bound: Some(socket::bind(&socket::socket_path(runtime_dir)).await?),
@@ -376,7 +369,7 @@ impl AdminSocket {
 /// Without `XDG_RUNTIME_DIR`, which systemd sets for every user unit, there is nowhere to
 /// put the socket: it logs an error and waits, and the server runs without one, so the
 /// socket commands fail and `migrate` refuses, since it can't tell whether `musterd` runs.
-/// While another process listens on the socket, it waits for it to stop.
+/// While another process holds the admin lock, it waits for it to finish.
 ///
 /// # Errors
 /// When the socket can't be set up.

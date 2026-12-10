@@ -18,6 +18,7 @@ use serde_json::Value;
 
 use super::{Rig, migrated, new_task, project, store, task};
 use crate::admin::error::AdminError;
+use crate::admin::socket::SocketError;
 use crate::admin::{Admin, ArchiveEventsCommand};
 use crate::auth::MachineTokens;
 use crate::{AppState, ClockState};
@@ -413,7 +414,7 @@ async fn direct_select_and_delete_work_when_stopped_and_refuse_while_running() {
 
     let del_out = rig
         .run(Admin::ArchiveEvents(ArchiveEventsCommand::Delete {
-            ids_file,
+            ids_file: ids_file.clone(),
             direct: true,
         }))
         .await
@@ -425,13 +426,22 @@ async fn direct_select_and_delete_work_when_stopped_and_refuse_while_running() {
     // Refused while `musterd` holds its admin socket lock: last, so nothing after it depends
     // on the lock being let go.
     let _lock = rig.hold_socket_lock();
-    let err = rig
-        .run(Admin::ArchiveEvents(ArchiveEventsCommand::Select {
+    for command in [
+        ArchiveEventsCommand::Select {
             out: out_jsonl,
             limit: NonZeroU32::new(1000).unwrap(),
             direct: true,
-        }))
-        .await
-        .err();
-    assert!(matches!(err, AdminError::MusterdRunning { .. }), "{err}");
+        },
+        ArchiveEventsCommand::Delete {
+            ids_file,
+            direct: true,
+        },
+    ] {
+        let err = rig.run(Admin::ArchiveEvents(command)).await.err();
+        assert!(
+            matches!(&err, AdminError::Socket(SocketError::LockHeld(path)) if *path == rig.socket()),
+            "{err}"
+        );
+        assert_eq!(err.exit_code(), ExitCode::BadInput);
+    }
 }

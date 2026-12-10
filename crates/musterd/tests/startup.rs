@@ -994,6 +994,23 @@ fn wait_for_tcp_listener(bind: SocketAddr, child: &mut ChildGuard) {
     }
 }
 
+async fn wait_for_lock_claim(log_path: &Path, child: &mut ChildGuard) -> String {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let log = std::fs::read_to_string(log_path).unwrap();
+            if log.contains("the admin socket lock is held")
+                || log.contains("admin socket listening")
+            {
+                break log;
+            }
+            assert!(child.0.try_wait().unwrap().is_none(), "{log}");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("musterd never reported its admin socket claim")
+}
+
 #[test]
 fn during_a_slow_start_migrate_is_refused_and_socket_commands_answer_starting() {
     runtime().block_on(async {
@@ -1096,6 +1113,109 @@ fn during_a_slow_start_migrate_is_refused_and_socket_commands_answer_starting() 
 }
 
 #[test]
+fn musterd_waits_for_a_running_migrate_before_serving() {
+    runtime().block_on(async {
+        let Some(server) = migrated(Storage::Memory).await else {
+            return;
+        };
+        // Hold the real migration at its schema version check, after the export completed.
+        let (proxy, gate) = FaultProxy::start_gated(
+            server.addr(),
+            ProxyRequest::surreal_query("applied_at FROM schema_migration"),
+        )
+        .await
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let bind = SocketAddr::from((Ipv4Addr::LOCALHOST, block_port()));
+        let config = dir.path().join("musterd.toml");
+        let tokens = dir.path().join("machine-tokens.toml");
+        let runtime_dir = dir.path().join("run");
+        let socket_path = runtime_dir.join("musterd/admin.sock");
+        let password = &server.muster_admin().unwrap().password;
+        std::fs::write(dir.path().join("admin.pass"), format!("{password}\n")).unwrap();
+        std::fs::write(
+            &config,
+            config_text(bind, &format!("ws://{}", proxy.address()), &tokens),
+        )
+        .unwrap();
+        let mut migration = tokio::process::Command::new(env!("CARGO_BIN_EXE_musterd"));
+        let mut migration = migration
+            .arg("--config")
+            .arg(&config)
+            .args(["admin", "migrate"])
+            .env("HOME", dir.path())
+            .env("XDG_RUNTIME_DIR", &runtime_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let reached_schema = tokio::time::timeout(Duration::from_secs(15), async {
+            while gate.arrived() == 0 {
+                if migration.try_wait().unwrap().is_some() {
+                    return false;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            true
+        })
+        .await
+        .expect("migrate never checked the schema");
+        if !reached_schema {
+            let output = migration.wait_with_output().await.unwrap();
+            panic!(
+                "migrate exited before checking the schema: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        // Serve connects straight to SurrealDB, so only the admin lock can keep it waiting.
+        std::fs::write(
+            &config,
+            config_text(bind, &format!("ws://{}", server.address()), &tokens),
+        )
+        .unwrap();
+        let password = &server.musterd().unwrap().password;
+        std::fs::write(dir.path().join("musterd.pass"), format!("{password}\n")).unwrap();
+        let log_path = dir.path().join("musterd.log");
+        let mut child = ChildGuard(
+            Command::new(env!("CARGO_BIN_EXE_musterd"))
+                .arg("--config")
+                .arg(&config)
+                .arg("serve")
+                .env("CREDENTIALS_DIRECTORY", dir.path())
+                .env("XDG_RUNTIME_DIR", &runtime_dir)
+                .env("RUST_LOG", "info")
+                .stdin(Stdio::null())
+                .stderr(File::create(&log_path).unwrap())
+                .spawn()
+                .unwrap(),
+        );
+        let log = wait_for_lock_claim(&log_path, &mut child).await;
+        assert!(
+            log.contains("the admin socket lock is held by an admin command"),
+            "{log}"
+        );
+        assert!(!socket_path.exists(), "{log}");
+        assert!(TcpStream::connect_timeout(&bind, Duration::from_millis(100)).is_err());
+
+        gate.release(1);
+        let output = tokio::time::timeout(Duration::from_secs(15), migration.wait_with_output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("the database is up to date"));
+        wait_for_tcp_listener(bind, &mut child);
+    });
+}
+
+#[test]
 fn a_second_musterd_waits_for_a_live_socket_before_connecting_to_surrealdb() {
     runtime().block_on(async {
         let Some(server) = migrated(Storage::Memory).await else {
@@ -1157,19 +1277,7 @@ fn a_second_musterd_waits_for_a_live_socket_before_connecting_to_surrealdb() {
         );
 
         // Observe the claim attempt before testing that it could not take the socket.
-        let waiting = "the admin socket lock is held";
-        let log = tokio::time::timeout(Duration::from_secs(15), async {
-            loop {
-                let log = std::fs::read_to_string(&log_path).unwrap();
-                if log.contains(waiting) || log.contains("admin socket listening") {
-                    break log;
-                }
-                assert!(child.0.try_wait().unwrap().is_none(), "{log}");
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-        })
-        .await
-        .expect("musterd never reported its admin socket claim");
+        let log = wait_for_lock_claim(&log_path, &mut child).await;
         assert!(first.0.try_wait().unwrap().is_none());
         assert!(child.0.try_wait().unwrap().is_none());
         assert_eq!(
@@ -1177,7 +1285,7 @@ fn a_second_musterd_waits_for_a_live_socket_before_connecting_to_surrealdb() {
             original_inode,
             "a live admin socket is never replaced: {log}"
         );
-        assert!(log.contains(waiting), "{log}");
+        assert!(log.contains("the admin socket lock is held"), "{log}");
         assert_eq!(
             proxy.connections(),
             0,

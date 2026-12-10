@@ -166,7 +166,7 @@ async fn it_refuses_while_the_admin_socket_lock_is_held() {
     let lock = rig.hold_socket_lock();
     let error = rig.run(Admin::Migrate).await.err();
     assert!(
-        matches!(&error, AdminError::MusterdRunning { socket } if *socket == rig.socket()),
+        matches!(&error, AdminError::Socket(SocketError::LockHeld(socket)) if *socket == rig.socket()),
         "{error}"
     );
     assert_eq!(error.exit_code(), ExitCode::BadInput);

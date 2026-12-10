@@ -5,15 +5,22 @@
 //!   and `HTTP_PROXY` in a worker's environment must not carry the machine token
 //!   somewhere else. Redirects aren't followed, for the same reason.
 //! - **The CLI does the retrying.** A transport error or a timeout is retried until
-//!   the deadline (3 s, requirement N7), and only then is the server unreachable
-//!   (exit 6). A write carries one idempotency key, made when the write starts and
-//!   sent again with every retry, so a request the server did see is never applied
-//!   twice. An answer from the server, a problem included, ends the loop: `musterd`
-//!   retries its own conflicts, and "busy" (exit 5) is the caller's to repeat.
+//!   the deadline, and only then is the server unreachable (exit 6). An attempt is
+//!   given 2.5 s, more than the store's own 2 s budget for a call plus the network, so
+//!   a claim the store would finish in 1 to 2 s is waited for and not sent again; the
+//!   deadline is 5 s, two such attempts. While no attempt has reached the server
+//!   (connection refused, host not found, connect timeout) the CLI gives up at 3 s
+//!   (requirement N7). Those 3 s bound only resolving and connecting: an attempt that
+//!   connects within them has until the 5 s deadline for its answer. A write carries
+//!   one idempotency key, made when the write starts and sent again with every retry,
+//!   so a request the server did see is never applied twice. An answer from the server,
+//!   a problem included, ends the loop: `musterd` retries its own conflicts, and "busy"
+//!   (exit 5) is the caller's to repeat.
 //! - **Problems become errors.** An error response's `application/problem+json`
 //!   body is a `muster_api::Problem`; its code is the exit code.
 
 use core::time::Duration;
+use std::io::ErrorKind;
 use std::time::Instant;
 
 use muster_api::{
@@ -30,13 +37,26 @@ use crate::config::{MachineToken, ServerUrl};
 /// This CLI's version, sent as `Muster-CLI-Version`.
 const CLI_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// The shortest time an attempt is given to resolve or to connect, however near N7's limit
+/// is: ureq reads a connect timeout of zero as 1 s.
+const SHORTEST_CONNECT: Duration = Duration::from_millis(10);
+
 /// How long a request may take, and how it is retried.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Policy {
-    /// The longest one attempt may take.
+    /// The longest one attempt may take: above the store's 2 s budget for a call, plus
+    /// the network, so that a slow answer is waited for and not abandoned and resent.
     pub attempt: Duration,
-    /// The longest a request may take in all, retries included (N7: 3 s).
+    /// The longest an attempt may take to resolve the server's name, and again to open
+    /// its connection. Under half of `attempt`, so that an attempt that runs out of
+    /// its whole time has reached the server.
+    pub connect: Duration,
+    /// The longest a request may take in all, retries included: two attempts.
     pub deadline: Duration,
+    /// The longest the CLI keeps trying to connect while no attempt has reached the
+    /// server (N7: a server that can't be connected to is exit 6 within 3 s). It bounds
+    /// resolving and connecting only. Once an attempt has connected, `deadline` rules.
+    pub unreachable: Duration,
     /// The pause between attempts, jittered by half either way.
     pub backoff: Duration,
 }
@@ -44,11 +64,40 @@ pub struct Policy {
 impl Default for Policy {
     fn default() -> Self {
         Self {
-            attempt: Duration::from_secs(1),
-            deadline: Duration::from_secs(3),
+            attempt: Duration::from_millis(2500),
+            connect: Duration::from_secs(1),
+            deadline: Duration::from_secs(5),
+            unreachable: Duration::from_secs(3),
             backoff: Duration::from_millis(100),
         }
     }
+}
+
+impl Policy {
+    /// What an attempt that starts `elapsed` into a request is given. The deadline bounds
+    /// every attempt. Until one has `reached` the server, `unreachable` also bounds
+    /// resolving and connecting, which ureq times apart: each gets at most half of what
+    /// is left, so the two together end in time. It doesn't bound the whole attempt, so
+    /// one that connects is waited for as long as any other.
+    fn limits(&self, reached: bool, elapsed: Duration) -> Limits {
+        let whole = self.attempt.min(self.deadline.saturating_sub(elapsed));
+        let connect = if reached {
+            self.connect
+        } else {
+            let left = self.unreachable.min(self.deadline).saturating_sub(elapsed);
+            self.connect.min(left / 2).max(SHORTEST_CONNECT)
+        };
+        Limits { whole, connect }
+    }
+}
+
+/// What one attempt is given.
+#[derive(Debug, Clone, Copy)]
+struct Limits {
+    /// For all of it, from resolving the name to the last byte of the answer.
+    whole: Duration,
+    /// For resolving the name, and again for opening the connection.
+    connect: Duration,
 }
 
 /// A client of one `musterd`, acting as one agent.
@@ -206,7 +255,9 @@ impl Client {
         interpret(&self.retrying(&request)?)
     }
 
-    /// Sends `request` until the server answers, or the deadline passes.
+    /// Sends `request` until the server answers, or time runs out: the policy's
+    /// `unreachable` while no attempt has reached the server, its `deadline` after one has.
+    /// An attempt in flight ends by [`Policy::limits`].
     ///
     /// When it gives up, it reports one cause: the last failure that wasn't the
     /// deadline's own timeout (see [`cut_short`]), or that timeout if nothing else failed.
@@ -215,19 +266,24 @@ impl Client {
     fn retrying(&self, request: &Prepared) -> Result<Reply, ClientError> {
         let start = Instant::now();
         let mut cause = None;
+        let mut reached = false;
         loop {
-            let remaining = self.policy.deadline.saturating_sub(start.elapsed());
-            let failure = match self.attempt(request, remaining.min(self.policy.attempt)) {
+            let limits = self.policy.limits(reached, start.elapsed());
+            let failure = match self.attempt(request, limits) {
                 Ok(reply) => return Ok(reply),
                 Err(e) if is_transport(&e) => e,
                 Err(e) => return Err(ClientError::Request(e)),
             };
-            let cut = cut_short(&failure, remaining, self.policy.attempt);
+            let cut = cut_short(&failure, limits, &self.policy);
+            // Resolving and connecting end before the whole attempt does, so a timeout
+            // of the whole comes after a connection, however little time it was given.
+            reached |= !never_reached(&failure);
+            let limit = self.limit(reached);
             let pause = jitter(self.policy.backoff);
-            if start.elapsed() + pause >= self.policy.deadline {
+            if start.elapsed() + pause >= limit {
                 return Err(ClientError::Unreachable {
                     server: self.server.clone(),
-                    deadline: self.policy.deadline,
+                    deadline: limit,
                     source: reported(cause, failure, cut),
                 });
             }
@@ -238,8 +294,18 @@ impl Client {
         }
     }
 
-    /// One attempt: the request out, the whole answer in, within `timeout`.
-    fn attempt(&self, request: &Prepared, timeout: Duration) -> Result<Reply, ureq::Error> {
+    /// The longest the request may go on: the whole deadline once an attempt has
+    /// reached the server, and N7's shorter one until then.
+    fn limit(&self, reached: bool) -> Duration {
+        if reached {
+            self.policy.deadline
+        } else {
+            self.policy.unreachable.min(self.policy.deadline)
+        }
+    }
+
+    /// One attempt: the request out, the whole answer in, within `limits`.
+    fn attempt(&self, request: &Prepared, limits: Limits) -> Result<Reply, ureq::Error> {
         let mut builder = http::Request::builder()
             .method(http_method(request.method))
             .uri(&request.uri)
@@ -264,7 +330,9 @@ impl Client {
             self.agent.run(
                 self.agent
                     .configure_request(http)
-                    .timeout_global(Some(timeout))
+                    .timeout_global(Some(limits.whole))
+                    .timeout_resolve(Some(limits.connect))
+                    .timeout_connect(Some(limits.connect))
                     .build(),
             )?
         } else {
@@ -272,7 +340,9 @@ impl Client {
             self.agent.run(
                 self.agent
                     .configure_request(http)
-                    .timeout_global(Some(timeout))
+                    .timeout_global(Some(limits.whole))
+                    .timeout_resolve(Some(limits.connect))
+                    .timeout_connect(Some(limits.connect))
                     .build(),
             )?
         };
@@ -352,12 +422,38 @@ const fn is_transport(e: &ureq::Error) -> bool {
     )
 }
 
-/// Whether `failure` is the deadline's own timeout: an attempt that was given less than
-/// a full attempt's time because the deadline was near, and ran out of it. That says time
-/// ran out, not why the server didn't answer. A timeout of a full-length attempt is the
-/// server's silence, and is a cause.
-fn cut_short(failure: &ureq::Error, remaining: Duration, attempt: Duration) -> bool {
-    matches!(failure, ureq::Error::Timeout(_)) && remaining < attempt
+/// Whether `failure` happened before any connection to the server: nothing listens,
+/// the name doesn't resolve, or the connection wasn't made in time. A server that took
+/// the connection and said nothing, or closed it, was reached.
+fn never_reached(failure: &ureq::Error) -> bool {
+    match failure {
+        ureq::Error::HostNotFound
+        | ureq::Error::ConnectionFailed
+        | ureq::Error::Timeout(ureq::Timeout::Resolve | ureq::Timeout::Connect) => true,
+        ureq::Error::Io(io) => matches!(
+            io.kind(),
+            ErrorKind::ConnectionRefused
+                | ErrorKind::HostUnreachable
+                | ErrorKind::NetworkUnreachable
+                | ErrorKind::NetworkDown
+                | ErrorKind::AddrNotAvailable
+        ),
+        _ => false,
+    }
+}
+
+/// Whether `failure` is the deadline's own timeout: that of an attempt, or of its
+/// resolving or connecting, that was `given` less than the `policy`'s time because a
+/// deadline was near. That says time ran out, not why the server didn't answer. A timeout
+/// after the full time is the server's silence, and is a cause.
+fn cut_short(failure: &ureq::Error, given: Limits, policy: &Policy) -> bool {
+    match failure {
+        ureq::Error::Timeout(ureq::Timeout::Resolve | ureq::Timeout::Connect) => {
+            given.connect < policy.connect
+        }
+        ureq::Error::Timeout(_) => given.whole < policy.attempt,
+        _ => false,
+    }
 }
 
 /// The failure to report when the deadline ends the retries: `failure`, the last one,
@@ -651,6 +747,8 @@ mod tests {
         Hang,
         /// Reads the request, then says nothing for this long.
         Stall(Duration),
+        /// Reads the request, waits this long, then does the act: a slow store.
+        After(Duration, Box<Self>),
     }
 
     fn ok(body: &str) -> Act {
@@ -778,12 +876,19 @@ mod tests {
                 return Err(e);
             }
         }
-        let mut out = stream;
+        respond(stream, act)
+    }
+
+    fn respond(mut out: TcpStream, act: &Act) -> std::io::Result<()> {
         match act {
             Act::Hang => Ok(()),
             Act::Stall(d) => {
                 std::thread::sleep(*d);
                 Ok(())
+            }
+            Act::After(d, then) => {
+                std::thread::sleep(*d);
+                respond(out, then)
             }
             Act::Unversioned(body) => write!(
                 out,
@@ -818,7 +923,9 @@ mod tests {
     fn fast() -> Policy {
         Policy {
             attempt: Duration::from_millis(250),
+            connect: Duration::from_millis(250),
             deadline: Duration::from_millis(900),
+            unreachable: Duration::from_millis(900),
             backoff: Duration::from_millis(20),
         }
     }
@@ -835,7 +942,9 @@ mod tests {
     fn patient() -> Policy {
         Policy {
             attempt: Duration::from_secs(10),
+            connect: Duration::from_secs(10),
             deadline: Duration::from_secs(10),
+            unreachable: Duration::from_secs(10),
             backoff: Duration::from_millis(20),
         }
     }
@@ -1091,6 +1200,292 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_default_attempt_outlasts_the_stores_budget_and_the_deadline_holds_two() {
+        let p = Policy::default();
+        // The store gives a call 2 s (docs/concurrency.md); an attempt must outlast it
+        // and the network, so a claim it would finish in 1 to 2 s isn't abandoned.
+        assert!(p.attempt >= Duration::from_millis(2500), "{p:?}");
+        // The second attempt gets what the first and the longest pause leave, which
+        // must outlast the store's budget too.
+        let second = p.deadline.saturating_sub(p.attempt + p.backoff * 3 / 2);
+        assert!(second > Duration::from_secs(2), "{p:?}");
+        // N7: a server that can't be connected to is exit 6 within 3 s.
+        assert!(p.unreachable <= Duration::from_secs(3), "{p:?}");
+        assert!(p.connect < p.unreachable, "{p:?}");
+        // Resolving and connecting both end before the attempt does.
+        assert!(p.connect * 2 < p.attempt, "{p:?}");
+    }
+
+    #[test]
+    fn until_the_server_is_reached_resolving_and_connecting_end_within_n7s_3_s() {
+        let p = Policy::default();
+        for ms in (0..=2980).step_by(10) {
+            let elapsed = Duration::from_millis(ms);
+            let given = p.limits(false, elapsed);
+            assert!(
+                elapsed + given.connect * 2 <= Duration::from_secs(3),
+                "{elapsed:?}: {given:?}"
+            );
+            // The whole attempt is bounded by the 5 s deadline, not by the 3 s.
+            assert_eq!(
+                given.whole,
+                p.attempt.min(p.deadline.saturating_sub(elapsed))
+            );
+            assert!(given.connect * 2 < given.whole, "{elapsed:?}: {given:?}");
+        }
+        // ureq would read a zero as 1 s.
+        let late = Duration::from_secs(4);
+        assert_eq!(p.limits(false, late).connect, SHORTEST_CONNECT);
+        // Once reached, a connection has its whole time again.
+        assert_eq!(p.limits(true, late).connect, p.connect);
+    }
+
+    #[test]
+    fn a_claim_the_store_answers_after_1_5_s_is_one_attempt_and_succeeds() {
+        let server = TestServer::start(vec![
+            Act::After(Duration::from_millis(1500), Box::new(ok(r#"{"ok":true}"#))),
+            ok("{}"),
+        ]);
+        let got: serde_json::Value = client_with(&server, Policy::default())
+            .write(
+                Method::Post,
+                "/tasks/uwb-1/claim",
+                &serde_json::json!({"lease": "15m"}),
+            )
+            .unwrap();
+        assert_eq!(got["ok"], true);
+        assert_eq!(server.seen().len(), 1, "the claim was sent again");
+    }
+
+    #[test]
+    fn a_claim_that_is_never_answered_is_exit_6_at_the_deadline_with_one_key() {
+        let server = TestServer::start(vec![Act::Stall(Duration::from_secs(60)); 8]);
+        let policy = Policy::default();
+        let start = Instant::now();
+        let e = client_with(&server, policy)
+            .write::<_, serde_json::Value>(
+                Method::Post,
+                "/tasks/uwb-1/claim",
+                &serde_json::json!({}),
+            )
+            .unwrap_err();
+        let took = start.elapsed();
+        assert_eq!(e.exit_code(), ExitCode::Unreachable, "{e}");
+        assert!(matches!(e, ClientError::Unreachable { .. }), "{e}");
+        // 5 s, written out rather than read from the policy, so a shorter default deadline
+        // fails here and not only in the arithmetic of the policy test.
+        assert!(
+            took >= Duration::from_millis(4900) && took < Duration::from_secs(6),
+            "{took:?}"
+        );
+        // Two attempts fit, and never a third.
+        let seen = server.seen();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(
+            seen[0].headers["idempotency-key"],
+            seen[1].headers["idempotency-key"]
+        );
+    }
+
+    #[test]
+    fn a_write_that_times_out_at_2_5_s_is_sent_again_under_its_key_and_answered() {
+        let server = TestServer::start(vec![Act::Stall(Duration::from_secs(60)), ok("{}")]);
+        let _: serde_json::Value = client_with(&server, Policy::default())
+            .write(Method::Post, "/tasks/uwb-1/close", &serde_json::json!({}))
+            .unwrap();
+        let seen = server.seen();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(
+            seen[0].headers["idempotency-key"],
+            seen[1].headers["idempotency-key"]
+        );
+    }
+
+    #[test]
+    fn a_server_never_reached_is_given_up_on_sooner_than_one_that_is_silent() {
+        let policy = Policy {
+            deadline: Duration::from_millis(1600),
+            unreachable: Duration::from_millis(500),
+            ..fast()
+        };
+        let port = RefusingPort::hold();
+        let start = Instant::now();
+        let e = client_at(port.addr(), policy)
+            .read::<serde_json::Value>("/status", &[])
+            .unwrap_err();
+        let took = start.elapsed();
+        assert!(is_refusal(&e), "{e:?}");
+        assert!(e.to_string().contains("within 500ms"), "{e}");
+        assert!(
+            took >= Duration::from_millis(450) && took < Duration::from_millis(1200),
+            "{took:?}"
+        );
+        // One that took the connection and said nothing was reached, so it gets the
+        // whole deadline.
+        let server = TestServer::start(vec![Act::Stall(Duration::from_secs(60)); 16]);
+        let start = Instant::now();
+        let e = client_with(&server, policy)
+            .read::<serde_json::Value>("/status", &[])
+            .unwrap_err();
+        assert!(e.to_string().contains("within 1.6s"), "{e}");
+        assert!(start.elapsed() >= Duration::from_millis(1500));
+    }
+
+    #[test]
+    fn a_server_that_comes_up_late_still_gets_a_whole_attempt_to_answer() {
+        // `musterd` restarting: for 2 s no connection is made (refused on Linux, dropped
+        // on macOS, by a socket that is bound and doesn't listen yet). Then it is back, and
+        // the store takes 1.5 s over the claim. The answer comes at about 3.6 s, past
+        // N7's 3 s, which bound only the connecting.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+        let client = client_at(socket.local_addr().unwrap(), Policy::default());
+        std::thread::scope(|s| {
+            let claim = s.spawn(|| {
+                client.write::<_, serde_json::Value>(
+                    Method::Post,
+                    "/tasks/uwb-1/claim",
+                    &serde_json::json!({}),
+                )
+            });
+            std::thread::sleep(Duration::from_secs(2));
+            let listener = socket.listen(16).unwrap().into_std().unwrap();
+            listener.set_nonblocking(false).unwrap();
+            let slow = Act::After(Duration::from_millis(1500), Box::new(ok(r#"{"ok":true}"#)));
+            let server = TestServer::on(listener, vec![slow]);
+            let got = claim.join().unwrap().unwrap();
+            assert_eq!(got["ok"], true);
+            let seen = server.seen();
+            assert_eq!(seen.len(), 1, "the claim was sent again");
+            assert!(seen[0].headers.contains_key("idempotency-key"));
+        });
+    }
+
+    #[test]
+    fn an_attempt_that_connects_late_and_runs_into_the_deadline_has_reached_the_server() {
+        // No connection is made for 1 s (refused on Linux, dropped on macOS). The attempt
+        // that then connects is given only what is left of the deadline, under a whole
+        // attempt, and the server says nothing. Its timeout is cut short, but it came
+        // after a connection: the server was reached, and the CLI says it gave up at the
+        // deadline, not at the limit for a server never reached.
+        let policy = Policy {
+            attempt: Duration::from_secs(2),
+            connect: Duration::from_millis(200),
+            deadline: Duration::from_millis(2500),
+            unreachable: Duration::from_secs(2),
+            backoff: Duration::from_millis(20),
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+        let addr = socket.local_addr().unwrap();
+        std::thread::scope(|s| {
+            let read = s.spawn(|| call(addr, policy));
+            std::thread::sleep(Duration::from_secs(1));
+            let listener = socket.listen(16).unwrap().into_std().unwrap();
+            listener.set_nonblocking(false).unwrap();
+            let server = TestServer::on(listener, vec![Act::Stall(Duration::from_secs(60))]);
+            let e = read.join().unwrap();
+            assert!(
+                matches!(e, ClientError::Unreachable { deadline, .. } if deadline == policy.deadline),
+                "{e:?}"
+            );
+            assert_eq!(server.seen().len(), 1);
+        });
+    }
+
+    /// An address where a connection is neither made nor refused, because its SYN is
+    /// dropped, for as long as the second value lives. On macOS, a socket that is bound
+    /// and doesn't listen does that (Linux refuses it instead).
+    #[cfg(target_os = "macos")]
+    fn dropping_port() -> (SocketAddr, impl Sized) {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+        (socket.local_addr().unwrap(), socket)
+    }
+
+    /// An address where a connection is neither made nor refused, because its SYN is
+    /// dropped, for as long as the second value lives. On Linux, a listener whose accept
+    /// queue is full does that (macOS resets some of those instead).
+    #[cfg(not(target_os = "macos"))]
+    fn dropping_port() -> (SocketAddr, impl Sized) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+        // The shortest queue, which a few connections that nobody accepts fill.
+        let listener = socket.listen(1).unwrap().into_std().unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut queued = Vec::new();
+        loop {
+            match TcpStream::connect_timeout(&addr, Duration::from_millis(250)) {
+                Ok(stream) => queued.push(stream),
+                Err(e) if e.kind() == ErrorKind::TimedOut => return (addr, (listener, queued)),
+                Err(e) => panic!("filling the accept queue: {e}"),
+            }
+            assert!(queued.len() < 64, "the accept queue never filled");
+        }
+    }
+
+    #[test]
+    fn a_connection_that_is_never_made_ends_at_the_connect_timeout_and_not_the_attempts() {
+        let (addr, _held) = dropping_port();
+        // Only the connect timeout is short. Without it an attempt would wait the whole
+        // 4 s, and read as a server that took the request and went silent.
+        let policy = Policy {
+            attempt: Duration::from_secs(4),
+            connect: Duration::from_millis(200),
+            deadline: Duration::from_secs(4),
+            unreachable: Duration::from_millis(600),
+            backoff: Duration::from_millis(20),
+        };
+        let start = Instant::now();
+        let e = call(addr, policy);
+        let took = start.elapsed();
+        assert!(
+            matches!(
+                e,
+                ClientError::Unreachable {
+                    source: ureq::Error::Timeout(ureq::Timeout::Connect),
+                    ..
+                }
+            ),
+            "{e:?}"
+        );
+        assert!(e.to_string().contains("within 600ms"), "{e}");
+        assert!(took < Duration::from_secs(2), "{took:?}");
+    }
+
+    #[test]
+    fn only_a_failure_before_a_connection_means_the_server_was_never_reached() {
+        assert!(never_reached(&ureq::Error::ConnectionFailed));
+        assert!(never_reached(&ureq::Error::HostNotFound));
+        assert!(never_reached(&ureq::Error::Timeout(ureq::Timeout::Connect)));
+        assert!(never_reached(&ureq::Error::Io(
+            ErrorKind::ConnectionRefused.into()
+        )));
+        assert!(!never_reached(&timeout()));
+        assert!(!never_reached(&ureq::Error::Io(
+            ErrorKind::ConnectionReset.into()
+        )));
+        assert!(!never_reached(&ureq::Error::Io(
+            ErrorKind::UnexpectedEof.into()
+        )));
+    }
+
     /// A listener on exactly `addr`: another test's, had it been given that port.
     #[cfg(not(target_os = "macos"))]
     fn listen_on(addr: SocketAddr) -> std::io::Result<TcpListener> {
@@ -1205,19 +1600,31 @@ mod tests {
 
     #[test]
     fn a_timeout_cut_short_by_the_deadline_is_not_a_cause() {
-        let attempt = Duration::from_secs(1);
-        let cut = |e: &ureq::Error, remaining_ms: u64| {
-            cut_short(e, Duration::from_millis(remaining_ms), attempt)
+        let policy = Policy {
+            attempt: Duration::from_secs(1),
+            connect: Duration::from_millis(400),
+            ..fast()
         };
-        // Time left is less than an attempt's: its timeout is the deadline's own.
-        assert!(cut(&timeout(), 3));
-        assert!(cut(&timeout(), 999));
+        let cut = |e: &ureq::Error, whole_ms: u64, connect_ms: u64| {
+            let given = Limits {
+                whole: Duration::from_millis(whole_ms),
+                connect: Duration::from_millis(connect_ms),
+            };
+            cut_short(e, given, &policy)
+        };
+        // Given less than an attempt's time: its timeout is the deadline's own.
+        assert!(cut(&timeout(), 3, 400));
+        assert!(cut(&timeout(), 999, 400));
         // A full attempt's timeout is the server's silence.
-        assert!(!cut(&timeout(), 1000));
-        assert!(!cut(&timeout(), 2500));
+        assert!(!cut(&timeout(), 1000, 10));
+        // Resolving and connecting are judged by their own time.
+        for phase in [ureq::Timeout::Resolve, ureq::Timeout::Connect] {
+            assert!(cut(&ureq::Error::Timeout(phase), 1000, 399));
+            assert!(!cut(&ureq::Error::Timeout(phase), 3, 400));
+        }
         // Another failure is a cause however little time was left.
-        assert!(!cut(&ureq::Error::ConnectionFailed, 3));
-        assert!(!cut(&ureq::Error::HostNotFound, 3));
+        assert!(!cut(&ureq::Error::ConnectionFailed, 3, 10));
+        assert!(!cut(&ureq::Error::HostNotFound, 3, 10));
     }
 
     #[test]
@@ -1254,7 +1661,9 @@ mod tests {
         // test takes one deadline and not thirty.
         let policy = Policy {
             attempt: Duration::from_secs(2),
+            connect: Duration::from_secs(2),
             deadline: Duration::from_secs(1),
+            unreachable: Duration::from_secs(1),
             backoff: Duration::from_millis(4),
         };
         let ends: Vec<ClientError> = std::thread::scope(|s| {

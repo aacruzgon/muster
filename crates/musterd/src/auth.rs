@@ -55,7 +55,7 @@ pub const OPEN_PATHS: [&str; 2] = ["/healthz", "/readyz"];
 
 /// How long a `WhoIs` question may take before the daemon counts as unreachable (exit 6).
 /// A known peer's answer takes about 0.5 ms and a refusal about 365 ms (spike P0.8), and
-/// the CLI gives up after 3 s (docs/topology.md, "When something is down"), so the server
+/// the CLI waits 2.5 s for an answer (docs/concurrency.md, "Retries and timeouts"), so the server
 /// stops waiting before the client has gone.
 const WHOIS_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -1471,7 +1471,7 @@ mod tests {
         ));
 
         // A daemon that accepts the connection and never answers: unreachable once the
-        // timeout has passed, and before the CLI's own 3 s.
+        // timeout has passed, and before the CLI's own 2.5 s.
         let dir = tempfile::tempdir().unwrap();
         let silent = dir.path().join("silent.sock");
         let listener = tokio::net::UnixListener::bind(&silent).unwrap();

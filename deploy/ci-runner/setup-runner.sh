@@ -6,6 +6,7 @@
 # names, caps and hidden paths; see docs/development/pull-requests.md.
 #
 #   sudo bash setup-runner.sh [--instance 1|2|3] [TOKEN_FILE]
+#   bash setup-runner.sh --dry-run [--instance 1|2|3]  # preview DNS files
 #
 # TOKEN_FILE holds the runner registration token. The script deletes it as soon
 # as it has read it. Without TOKEN_FILE the script asks for the token, hidden.
@@ -55,20 +56,30 @@
 #
 # The script can be run again: finished steps are skipped, and the hook, the
 # wrapper and the systemd settings are reinstalled. A running runner is
-# restarted when its unit or wrapper changed or its sandbox no longer hides
-# the tailscaled socket, once its current job has finished. ci.slice is
-# installed only if it is missing, and never rewritten.
+# restarted when its unit or wrapper changed, its DNS mount is stale, or its
+# sandbox no longer hides the tailscaled socket, once its current job has
+# finished. ci.slice is installed only if it is missing, and never rewritten.
 set -euo pipefail
 
-usage() { echo "usage: sudo bash setup-runner.sh [--instance 1|2|3] [TOKEN_FILE]" >&2; exit 2; }
+usage() {
+  echo "usage: sudo bash setup-runner.sh [--instance 1|2|3] [TOKEN_FILE]" >&2
+  echo "       bash setup-runner.sh --dry-run [--instance 1|2|3]" >&2
+  exit 2
+}
 INSTANCE="1"
-if [[ "${1:-}" == "--instance" ]]; then
-  (( $# >= 2 )) || usage
-  INSTANCE="$2"
-  shift 2
-fi
+DRY_RUN=false
+while (( $# )); do
+  case "$1" in
+    --dry-run) DRY_RUN=true; shift ;;
+    --instance) (( $# >= 2 )) || usage; INSTANCE="$2"; shift 2 ;;
+    --) shift; break ;;
+    -*) usage ;;
+    *) break ;;
+  esac
+done
 (( $# <= 1 )) || usage
 TOKEN_FILE="${1:-}"
+if "$DRY_RUN" && (( $# )); then usage; fi
 # Instance 1 keeps the names it had before there were two.
 case "$INSTANCE" in
   1) SUFFIX="" ;;
@@ -102,6 +113,12 @@ NETNS_PATH="$LIBEXEC_DIR/ci-netns.sh"
 EGRESS_RULES="/etc/muster-ci/egress.nft"
 EGRESS_UNIT="muster-ci-egress.service"
 NFT_TABLE="muster_ci"
+# These paths and the generated files match the PC's runner-dns.sh exactly.
+DNS_DIR="/etc/runner-dns"
+DNS_RESOLVE_DIR="$DNS_DIR/resolve"
+DNS_DROPIN="/etc/systemd/system/$UNIT.d/75-runner-dns.conf"
+DNS_BIND="BindReadOnlyPaths=$DNS_RESOLVE_DIR:/run/systemd/resolve"
+DNS_HIDE_AVAHI="-/run/avahi-daemon"
 # The host's own Tailscale daemon (InaccessiblePaths= in step 8 hides it).
 TAILSCALED_DIR="/run/tailscale"
 TAILSCALED_SOCKET="$TAILSCALED_DIR/tailscaled.sock"
@@ -165,6 +182,70 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 step() { printf '\n==> %s\n' "$*"; }
 die() { printf 'Error: %s\n' "$*" >&2; exit 1; }
 
+DNS_RESOLV_CONF="# runner-dns: public resolvers only
+# The GitHub Actions runners' resolv.conf, bound over /run/systemd/resolve in
+# their units. No search domains: the LAN's and the tailnet's are not theirs.
+nameserver 1.1.1.1
+nameserver 9.9.9.9
+nameserver 8.8.8.8
+options edns0 timeout:2"
+
+check_resolv_conf_path() {
+  case "$(readlink -m /etc/resolv.conf)" in
+    /run/systemd/resolve/stub-resolv.conf|/run/systemd/resolve/resolv.conf) ;;
+    *) die "/etc/resolv.conf must link to systemd-resolved's stub-resolv.conf or resolv.conf in /run/systemd/resolve" ;;
+  esac
+}
+
+# Running units see updates through the directory bind. Rename complete
+# files into place so their processes never see a partially written file.
+write_dns_file() {
+  local path="$1" contents="$2" temp
+  if [[ -f "$path" && ! -L "$path" ]] &&
+      [[ "$(stat -c '%u:%g:%a' "$path")" == 0:0:644 ]] &&
+      cmp -s "$path" <(printf '%s\n' "$contents"); then
+    echo "unchanged: $path"
+    return
+  fi
+  if "$DRY_RUN"; then
+    printf 'would write %s (root:root 0644):\n%s\n' "$path" "$contents"
+    return
+  fi
+  temp="$(mktemp "$path.XXXXXX")"
+  if ! printf '%s\n' "$contents" > "$temp" ||
+      ! chown root:root "$temp" ||
+      ! chmod 0644 "$temp" ||
+      ! mv -fT "$temp" "$path"; then
+    rm -f "$temp"
+    die "could not write $path"
+  fi
+  echo "wrote $path"
+}
+
+install_runner_dns() {
+  if "$DRY_RUN"; then
+    step "Runner DNS preview for $UNIT"
+  else
+    step "Runner DNS for $UNIT"
+    install -d -o root -g root -m 0755 "$DNS_DIR" "$DNS_RESOLVE_DIR" "$(dirname "$DNS_DROPIN")"
+  fi
+  write_dns_file "$DNS_RESOLVE_DIR/stub-resolv.conf" "$DNS_RESOLV_CONF"
+  write_dns_file "$DNS_RESOLVE_DIR/resolv.conf" "$DNS_RESOLV_CONF"
+  write_dns_file "$DNS_DROPIN" "# Written by runner-dns.sh or a runner's setup-runner.sh, the same file.
+# Public resolvers only: see $DNS_DIR.
+# The folder, not the files in it: resolved keeps the folder across restarts
+# but replaces the files, which would drop a bind mount on a file.
+[Service]
+$DNS_BIND
+InaccessiblePaths=$DNS_HIDE_AVAHI"
+}
+
+if "$DRY_RUN"; then
+  check_resolv_conf_path
+  install_runner_dns
+  exit 0
+fi
+
 [[ $EUID -eq 0 ]] || die "run this script with sudo"
 for file in job-started.sh ci-netns.sh; do
   [[ -f "$SCRIPT_DIR/$file" ]] || die "$file not found next to this script"
@@ -176,6 +257,7 @@ done
 # wait -n -p in ci-netns.sh needs Bash 5.1.
 (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )) \
   || die "Bash 5.1 or later is needed"
+check_resolv_conf_path
 
 # 1. Dedicated user -----------------------------------------------------------
 step "User $RUNNER_USER"
@@ -470,8 +552,19 @@ echo "$SLICE: reclaims from $SLICE_MEMORY_HIGH, capped at $SLICE_MEMORY_MAX for 
 echo "$PARENT_SLICE: $(systemctl show -p MemoryHigh -p MemoryMax -p CPUWeight -p IOWeight "$PARENT_SLICE" | paste -sd ' ')"
 
 # 8. Sandbox ------------------------------------------------------------------
-# One list of settings for the unit and for the checks below, so that the
-# checks test exactly what jobs get.
+install_runner_dns
+
+# /srv holds another project, and part of it is world-readable. Muster's
+# system paths (MUSTER_PATHS below) hold SurrealDB's data and root password.
+# ProtectHome= also hides musterd's own state, configuration and admin socket.
+# /run/tailscale holds the host's tailscaled socket, which is world-writable.
+# Since 1.100, its LocalAPI makes connections as root to addresses it routes,
+# past the egress rule. The PC also closes the folder to other users outside
+# this script (README.md, "What a job can't reach").
+INACCESSIBLE_PATHS="-/srv -/run/docker.sock -/run/rex -/var/lib/docker -/var/lib/muster -/etc/muster -/run/tailscale"
+
+# The unit and its checks use the same settings. The unit gets the DNS
+# settings from its drop-in. The transient check unit gets them in in_sandbox.
 #
 # There is no rootless Docker and no user session: jobs need
 # neither, and without them a job has no way to start a process outside these
@@ -514,20 +607,6 @@ SANDBOX=(
   "BindPaths=$RUNNER_HOME"
   # Only the job's own processes are visible in /proc.
   "ProtectProc=invisible"
-  # /srv holds another project, and part of it is world-readable. Muster's
-  # system paths (MUSTER_PATHS below): SurrealDB's data and the database's root
-  # password. musterd's own state, configuration and admin socket are in the
-  # user's home and /run/user, which ProtectHome= already hides.
-  # /run/tailscale holds the host's tailscaled socket, which is
-  # world-writable. tailscaled makes connections as root for any caller of its
-  # LocalAPI: since 1.100 to the addresses it routes (the tailnet, and a
-  # subnet route's or an exit node's if this server uses one), before that to
-  # any address. So a job that reaches the socket gets past the egress rule to
-  # the tailnet, as this server. The network namespace doesn't keep it out: it
-  # is a socket in the filesystem. The PC
-  # also closes the folder to other users, outside this script (README.md,
-  # "What a job can't reach").
-  "InaccessiblePaths=-/srv -/run/docker.sock -/run/rex -/var/lib/docker -/var/lib/muster -/etc/muster -/run/tailscale"
   # A memory spike fails the job instead of pushing the user's work into swap.
   # The slice caps all runners together; this caps each one.
   "Slice=$SLICE"
@@ -538,7 +617,7 @@ SANDBOX=(
   "IOWeight=$RUNNER_IO_WEIGHT"
   "Nice=10"
 )
-# Muster's paths in InaccessiblePaths= above (docs/operations.md, docs/security.md).
+# Muster's paths in InaccessiblePaths= (docs/operations.md, docs/security.md).
 # They exist only once Muster is installed on the PC (docs/risks.md), and
 # InaccessiblePaths= skips a path that is missing when a runner starts: a runner
 # started before they were created sees them with their own permissions. The
@@ -557,7 +636,20 @@ in_sandbox() {
   local properties=() setting
   for setting in "${SANDBOX[@]}"; do properties+=(--property "$setting"); done
   systemd-run --quiet --wait --pipe --collect "${properties[@]}" \
+    --property "$DNS_BIND" --property "InaccessiblePaths=$INACCESSIBLE_PATHS $DNS_HIDE_AVAHI" \
     --working-directory="$RUNNER_HOME" -- "$NETNS_PATH" "$@" 2>>"$SANDBOX_LOG"
+}
+
+# Check the resolver file and sockets in either sandbox's mount namespace.
+# The expected file goes in as an argument, not on stdin: ci-netns.sh starts
+# its command in the background, and Bash gives a background command
+# /dev/null as stdin, so a check of a job's view would never see it.
+# shellcheck disable=SC2016 # the inner sh expands $1
+dns_view_matches() {
+  "$@" sh -c '
+    test ! -e /run/systemd/resolve/io.systemd.Resolve &&
+    test ! -e /run/avahi-daemon/socket &&
+    printf "%s\n" "$1" | cmp -s - /etc/resolv.conf' _ "$DNS_RESOLV_CONF"
 }
 # shellcheck disable=SC2016 # the inner bash expands $1 and $2
 sandbox_connect() {
@@ -604,22 +696,17 @@ check_sandbox_blocked "$gateway" 80
 check_sandbox_blocked "$HOST_TAILNET_IP" 443
 check_sandbox_blocked "$HOST_TAILNET_IP" 7070  # musterd
 
-# The PC's network link drops now and then, and shortly after a drop
-# systemd-resolved has no DNS server for a few seconds and a lookup fails at
-# once (README.md, "DNS"), so both checks retry for about 30 seconds, as CI's
-# downloads do. A lookup that still fails logs resolved's own error.
+# DNS and HTTPS both use the public resolvers through the same mount and
+# network wrapper as jobs. Retry to ride out brief link drops (README.md, DNS).
+dns_view_matches in_sandbox || die "a job does not see the public DNS configuration (see $SANDBOX_LOG)"
 resolves=""
 for delay in 1 2 4 8 16 0; do
-  if in_sandbox getent hosts github.com >/dev/null; then resolves=1; break; fi
+  if in_sandbox getent ahostsv4 github.com >/dev/null; then resolves=1; break; fi
   (( delay > 0 )) || break
   echo "a job cannot resolve github.com; trying again in ${delay}s"
   sleep "$delay"
 done
-if [[ -z "$resolves" ]]; then
-  in_sandbox varlinkctl call /run/systemd/resolve/io.systemd.Resolve \
-    io.systemd.Resolve.ResolveHostname '{"name":"github.com"}' >/dev/null || true
-  die "a job cannot resolve github.com (resolved's answer in $SANDBOX_LOG)"
-fi
+[[ -n "$resolves" ]] || die "a job cannot resolve github.com using the public resolvers (see $SANDBOX_LOG)"
 in_sandbox curl -fsS -o /dev/null --max-time 15 --retry 5 --retry-all-errors https://github.com/ \
   || die "a job cannot fetch https://github.com/"
 echo "allowed in a job: DNS and https://github.com/"
@@ -717,6 +804,7 @@ RestartSec=10s
 OOMPolicy=continue
 EOF
   printf '%s\n' "${SANDBOX[@]}"
+  printf '%s\n' "InaccessiblePaths=$INACCESSIBLE_PATHS"
   cat <<EOF
 
 [Install]
@@ -761,9 +849,20 @@ restart_runner() {
   sleep 5
 }
 
+# The running unit's mount namespace, which its jobs share. A check of a
+# fresh transient unit cannot tell whether the running unit has stale mounts.
+in_runner_mount() {
+  local main_pid
+  main_pid="$(systemctl show -p MainPID --value "$UNIT")" && [[ "$main_pid" =~ ^[1-9][0-9]*$ ]] \
+    && nsenter --target "$main_pid" --mount -- "$@"
+}
+
 restarted=false
-if systemctl is-active --quiet "$UNIT" && cmp -s "$new_unit" "$unit_file"; then
+if systemctl is-active --quiet "$UNIT" && cmp -s "$new_unit" "$unit_file" &&
+    dns_view_matches in_runner_mount; then
   rm -f "$new_unit"
+  # Load the DNS drop-in even if the main unit file is unchanged.
+  systemctl daemon-reload
   systemctl enable "$UNIT" >/dev/null
   echo "unchanged and running"
 else
@@ -776,32 +875,25 @@ systemctl is-active --quiet "$UNIT" \
 [[ "$(systemctl show -p Slice --value "$UNIT")" == "$SLICE" ]] || die "$UNIT is not in $SLICE"
 slice_capped || die "$SLICE is not capped at $SLICE_MEMORY_HIGH/$SLICE_MEMORY_MAX"
 echo "in $SLICE (all runners: $SLICE_MEMORY_HIGH/$SLICE_MEMORY_MAX), this runner capped at $RUNNER_MEMORY_MAX"
-# The running unit's own mount namespace, which its jobs share. The check in
-# step 8 can't speak for it: a unit that was left alone may have started
-# without /run/tailscale there to hide, or tailscaled may have restarted since
-# and made a new folder, which the runner then sees. nsenter failing counts as
-# the socket being visible. Read MainPID again after a restart.
-tailscaled_socket_hidden() {
-  local main_pid
-  if ! main_pid="$(systemctl show -p MainPID --value "$UNIT")" || [[ ! "$main_pid" =~ ^[1-9][0-9]*$ ]]; then
-    die "$UNIT has no main process to check"
-  fi
-  nsenter --target "$main_pid" --mount -- test ! -e "$TAILSCALED_SOCKET"
-}
+# A restart of tailscaled can replace the folder the runner started with and
+# leave the socket visible. Read MainPID again after restarting the runner.
 if [[ -e "$TAILSCALED_SOCKET" ]]; then
-  if ! tailscaled_socket_hidden; then
+  if ! in_runner_mount test ! -e "$TAILSCALED_SOCKET"; then
     socket_error="could not confirm that $TAILSCALED_SOCKET is hidden inside $UNIT after this script already restarted it."
     socket_error+=" tailscaled may have restarted again, or the unit's InaccessiblePaths= setting may not be in effect."
     socket_error+=" Run 'systemctl show -p InaccessiblePaths $UNIT' and inspect the unit's drop-ins."
     if "$restarted"; then die "$socket_error"; fi
     echo "could not confirm that $TAILSCALED_SOCKET is hidden; restarting $UNIT"
     restart_runner
-    tailscaled_socket_hidden || die "$socket_error"
+    in_runner_mount test ! -e "$TAILSCALED_SOCKET" || die "$socket_error"
   fi
   echo "hidden inside the running unit: $TAILSCALED_SOCKET"
 else
   echo "not there now: $TAILSCALED_SOCKET; run this script again once tailscaled runs"
 fi
+dns_view_matches in_runner_mount \
+  || die "$UNIT does not see the public DNS configuration; inspect $DNS_DROPIN and the unit's other drop-ins"
+echo "public DNS configuration visible inside the running unit"
 
 # 10. The slice before ci.slice ----------------------------------------------
 # An install from before ci.slice ran the runners in $OLD_SLICE. Each runner

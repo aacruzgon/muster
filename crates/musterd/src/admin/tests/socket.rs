@@ -4,6 +4,7 @@
 use std::fs::{self, File, Permissions, TryLockError};
 use std::future::{Future, poll_fn};
 use std::io::ErrorKind;
+use std::num::NonZeroU32;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener as StdUnixListener, UnixStream as StdUnixStream};
 use std::path::Path;
@@ -16,14 +17,14 @@ use jiff::Timestamp;
 use muster_core::ExitCode;
 use muster_testkit::mem::{MemClock, MemStore};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::UnixStream;
+use tokio::net::{TcpListener, UnixStream};
 use tokio::time::timeout;
 
 use super::{Rig, mode, wait_until_it_answers};
 use crate::admin::env::Env;
 use crate::admin::error::AdminError;
 use crate::admin::socket::{self, MAX_REQUEST, Probe, Reply, Request, SocketError};
-use crate::admin::{Admin, AdminSocket, TokenCommand, serve_socket_in};
+use crate::admin::{Admin, AdminSocket, ArchiveEventsCommand, TokenCommand, serve_socket_in};
 use crate::auth::MachineTokens;
 use crate::{AppState, ClockState};
 
@@ -93,6 +94,97 @@ async fn a_socket_nothing_listens_on_is_replaced() {
     let _served = rig.serve(state(&rig), tokens()).await;
     assert_eq!(socket::probe(&path).unwrap(), Probe::Running);
     assert_eq!(mode(&path), 0o600);
+    rig.run(EXPIRE).await.ok();
+}
+
+/// Direct maintenance commands still hold the lock when they reach the database. Dropping
+/// a cancelled command releases it.
+#[tokio::test]
+async fn the_direct_commands_hold_the_lock_while_they_reach_the_database() {
+    // Accepts connections and never answers, so each command waits at its first database call.
+    let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rig = Rig::new(&silent.local_addr().unwrap().to_string());
+    rig.password("admin.pass", "unused");
+    let lock_path = rig.socket().with_added_extension("lock");
+    let ids_file = rig.dir.path().join("ids.json");
+    fs::write(&ids_file, r#"["ev1"]"#).unwrap();
+    for command in [
+        Admin::Migrate,
+        Admin::ExpireAll { direct: true },
+        Admin::ArchiveEvents(ArchiveEventsCommand::Select {
+            out: rig.dir.path().join("selected.jsonl"),
+            limit: NonZeroU32::new(1).unwrap(),
+            direct: true,
+        }),
+        Admin::ArchiveEvents(ArchiveEventsCommand::Delete {
+            ids_file,
+            direct: true,
+        }),
+    ] {
+        let label = format!("{command:?}");
+        let mut running = Box::pin(rig.run(command));
+        let (_connection, _) = tokio::select! {
+            ran = &mut running => panic!("{label} ended: {:?}", ran.result),
+            accepted = timeout(Duration::from_secs(10), silent.accept()) => {
+                accepted.unwrap_or_else(|_| panic!("{label} never reached the database")).unwrap()
+            }
+        };
+        assert_eq!(fs::read(&lock_path).unwrap_or_default(), b"A", "{label}");
+        assert!(
+            matches!(
+                File::open(&lock_path).unwrap().try_lock_shared(),
+                Err(TryLockError::WouldBlock)
+            ),
+            "{label}"
+        );
+        drop(running);
+        File::open(&lock_path).unwrap().try_lock().unwrap();
+        assert!(fs::read(&lock_path).unwrap().is_empty(), "{label}");
+    }
+}
+
+#[tokio::test]
+async fn a_live_socket_is_refused_even_when_the_lock_is_free() {
+    let rig = Rig::new("127.0.0.1:1");
+    let listener = rig.fake_socket();
+    let path = rig.socket();
+    let inode = fs::metadata(&path).unwrap().ino();
+    let lock_path = path.with_added_extension("lock");
+    assert!(!lock_path.exists());
+
+    let error = socket::bind(&path).await.unwrap_err();
+    assert!(matches!(error, SocketError::SocketInUse(ref socket) if *socket == path));
+    assert_eq!(error.exit_code(), ExitCode::BadInput);
+    assert!(error.to_string().contains("its lock was free"), "{error}");
+
+    let ids_file = rig.dir.path().join("ids.json");
+    fs::write(&ids_file, r#"["ev1"]"#).unwrap();
+    for command in [
+        Admin::Migrate,
+        Admin::ExpireAll { direct: true },
+        Admin::ArchiveEvents(ArchiveEventsCommand::Select {
+            out: rig.dir.path().join("selected.jsonl"),
+            limit: NonZeroU32::new(1).unwrap(),
+            direct: true,
+        }),
+        Admin::ArchiveEvents(ArchiveEventsCommand::Delete {
+            ids_file,
+            direct: true,
+        }),
+    ] {
+        let error = rig.run(command).await.err();
+        assert!(
+            matches!(&error, AdminError::Socket(SocketError::SocketInUse(socket)) if *socket == path),
+            "{error}"
+        );
+        assert_eq!(error.exit_code(), ExitCode::BadInput);
+    }
+
+    assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
+    assert!(StdUnixStream::connect(&path).is_ok());
+    File::open(&lock_path).unwrap().try_lock_shared().unwrap();
+    drop(listener);
+    let _served = rig.serve(state(&rig), tokens()).await;
     rig.run(EXPIRE).await.ok();
 }
 
@@ -316,23 +408,25 @@ async fn the_commands_say_when_musterd_isnt_running() {
 }
 
 #[tokio::test]
-async fn a_socket_that_cant_be_probed_counts_as_neither() {
+async fn an_inaccessible_runtime_directory_prevents_direct_expiry() {
     let rig = Rig::new("127.0.0.1:1");
     let listener = rig.fake_socket();
-    let directory = rig.socket().parent().unwrap().to_owned();
-    std::fs::set_permissions(&directory, Permissions::from_mode(0o000)).unwrap();
+    // The lock setup can repair modes on its own directory, but not on its parent.
+    let runtime_dir = rig.env.runtime_dir.as_ref().unwrap();
+    fs::set_permissions(runtime_dir, Permissions::from_mode(0o000)).unwrap();
     // Root passes every permission check, so there is nothing to see as root.
-    let blocked = std::fs::metadata(rig.socket()).is_err();
+    let blocked = fs::metadata(rig.socket()).is_err();
     let ran = rig.run(Admin::ExpireAll { direct: true }).await;
-    std::fs::set_permissions(&directory, Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(runtime_dir, Permissions::from_mode(0o700)).unwrap();
     drop(listener);
     if blocked {
-        // Not "stopped": the command is refused rather than run beside a server.
+        // The command refuses before it reaches the database.
         let error = ran.result.unwrap_err();
         assert!(
-            matches!(error, AdminError::Socket(SocketError::Unknown { .. })),
+            matches!(error, AdminError::Socket(SocketError::Setup { .. })),
             "{error}"
         );
+        assert_eq!(error.exit_code(), ExitCode::BadInput);
     }
 }
 
@@ -402,7 +496,7 @@ async fn a_starting_socket_refuses_migrate_and_answers_starting_until_ready() {
     for command in [Admin::Migrate, Admin::ExpireAll { direct: true }] {
         let error = rig.run(command).await.err();
         assert!(
-            matches!(&error, AdminError::MusterdRunning { socket } if *socket == path),
+            matches!(&error, AdminError::Socket(SocketError::LockHeld(socket)) if *socket == path),
             "{error}"
         );
         assert_eq!(error.exit_code(), ExitCode::BadInput);
@@ -501,7 +595,7 @@ async fn a_held_lock_means_running_even_with_a_missing_or_stale_socket() {
         for command in [Admin::Migrate, Admin::ExpireAll { direct: true }] {
             let error = rig.run(command).await.err();
             assert!(
-                matches!(&error, AdminError::MusterdRunning { socket } if *socket == path),
+                matches!(&error, AdminError::Socket(SocketError::LockHeld(socket)) if *socket == path),
                 "{error}"
             );
             assert_eq!(error.exit_code(), ExitCode::BadInput);
@@ -573,7 +667,7 @@ async fn a_listener_closing_mid_connect_makes_a_request_unreachable() {
 async fn a_full_backlog_cannot_hide_the_server_or_let_another_claim_its_socket() {
     let rig = Rig::new("127.0.0.1:1");
     let path = rig.socket();
-    let _lock = rig.hold_socket_lock();
+    let lock = rig.hold_socket_lock();
     let listener =
         socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None).unwrap();
     let addr = socket2::SockAddr::unix(&path).unwrap();
@@ -617,4 +711,10 @@ async fn a_full_backlog_cannot_hide_the_server_or_let_another_claim_its_socket()
         .unwrap_err();
     assert!(matches!(error, SocketError::Exchange { .. }), "{error}");
     assert_eq!(error.exit_code(), ExitCode::Unreachable, "{error}");
+
+    // A manual lock removal or an old daemon can also leave a full queue with a free lock.
+    lock.unlock().unwrap();
+    let error = socket::bind(&path).await.unwrap_err();
+    assert!(matches!(error, SocketError::SocketInUse(ref socket) if *socket == path));
+    assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
 }

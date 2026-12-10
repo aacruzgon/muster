@@ -136,6 +136,10 @@ jobs:
           MUSTER_MUSTERD_BIN="${CARGO_TARGET_DIR:-$PWD/target}/debug/musterd" \
             python3 -I -B -m unittest discover -s deploy/backup -p 'test_*.py' -v
           python3 -I -B -m unittest discover -s deploy/backup -p 'p7_test.py' -v
+      # The tests of tools/ read docs/roadmap.md, so a roadmap edit backlog-to-muster can't parse
+      # fails here, not when someone next builds the backlog.
+      - name: Tools tests
+        run: python3 -I -B -m unittest discover -s tools -p 'test_*.py' -v
       - name: Docs
         run: cargo doc --workspace --no-deps --all-features --locked
         env:

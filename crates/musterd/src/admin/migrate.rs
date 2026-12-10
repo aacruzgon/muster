@@ -1,8 +1,8 @@
 //! `musterd admin migrate`: `musterd`'s side of the migration runner
-//! (`muster_store::migrate`; docs/versioning.md, "Schema migrations"). It refuses while
-//! `musterd` runs, connects as `muster_admin`, takes an export and applies the missing
-//! migrations. A migration only goes forward, so the export, taken just before, is what
-//! undoes one.
+//! (`muster_store::migrate`; docs/versioning.md, "Schema migrations"). It takes the
+//! exclusive admin lock, connects as `muster_admin`, takes an export and applies the
+//! missing migrations before releasing the lock. A migration only goes forward, so the
+//! export, taken just before, is what undoes one.
 //!
 //! The export is plaintext, mode 600, in `~/.local/share/muster/exports/`
 //! (docs/operations.md), as `pre-migrate-<time>.surql`. It is taken even when nothing is
@@ -22,15 +22,16 @@ use crate::Secret;
 use crate::admin::define_users::MUSTER_ADMIN;
 use crate::admin::env::Env;
 use crate::admin::error::AdminError;
+use crate::admin::socket::lock_for_admin;
 use crate::admin::surreal_cli::{self, Login};
-use crate::admin::{Setup, require_stopped, write_line};
+use crate::admin::{Setup, write_line};
 
 /// Where the export goes, under the home directory.
 const EXPORT_DIRECTORY: &str = ".local/share/muster/exports";
 
 /// Runs `migrate`.
 pub(crate) async fn run(setup: &Setup, env: &Env, out: &mut impl Write) -> Result<(), AdminError> {
-    require_stopped(env)?;
+    let _lock = lock_for_admin(env).await?;
     let password = setup.password(MUSTER_ADMIN)?;
     // Signed in first, so a database that doesn't answer, or refuses the password, is exit
     // 6 as for the other commands that connect to it, and no export is begun.
