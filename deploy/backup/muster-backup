@@ -840,8 +840,15 @@ def run_backup(cfg: Config, now: datetime | None = None) -> dict[str, object]:
         }
         atomic_write_json(manifest_dest, final_manifest)
 
+        # A failed daily copy still fails the run, but only after retention: the hourly
+        # export above passed, and a daily copy that keeps failing (`musterd` down, say)
+        # must not stop old exports being pruned.
+        daily_error: BackupError | None = None
         if cfg.daily_jsonl:
-            run_daily_jsonl_copy(cfg, now_utc, work_dir)
+            try:
+                run_daily_jsonl_copy(cfg, now_utc, work_dir)
+            except BackupError as err:
+                daily_error = err
 
         prune_retention(
             cfg.export_dir,
@@ -850,6 +857,11 @@ def run_backup(cfg: Config, now: datetime | None = None) -> dict[str, object]:
             daily_days=cfg.retention_daily,
             protect_stamp=stamp,
         )
+        if daily_error is not None:
+            raise BackupError(
+                f"hourly export {archive_name} passed, but the daily JSONL copy failed: "
+                f"{daily_error}"
+            ) from daily_error
         return final_manifest
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)

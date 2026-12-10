@@ -18,6 +18,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 import urllib.error
 import urllib.request
 
@@ -441,6 +442,65 @@ class RetentionTests(unittest.TestCase):
             )
             self.assertTrue((export_dir / f"muster-{newest}.surql.zst.age").is_file())
             self.assertTrue((export_dir / f"muster-{newest}.manifest.json").is_file())
+
+    def test_a_failed_daily_copy_still_prunes_and_fails_the_run(self) -> None:
+        now = datetime(2026, 12, 10, 12, 0, 0, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            export_dir = tmp_path / "exports"
+            export_dir.mkdir()
+            stale = self._write_hourly(
+                export_dir, datetime(2026, 12, 5, 4, 0, 0, tzinfo=timezone.utc)
+            )
+            self._write_hourly(export_dir, datetime(2026, 12, 5, 22, 0, 0, tzinfo=timezone.utc))
+            # `muster export` fails, as it does while `musterd` is down.
+            failing_muster = tmp_path / "failing-muster"
+            failing_muster.write_text("#!/bin/sh\necho 'cannot reach musterd' >&2\nexit 6\n")
+            os.chmod(failing_muster, 0o755)
+            cfg = mb.Config(
+                export_dir=export_dir,
+                age_recipient=FAKE_RECIPIENT,
+                retention_hourly=48,
+                retention_daily=30,
+                surreal_endpoint="http://127.0.0.1:1",
+                surreal_bin="surreal",
+                musterd_bin="musterd",
+                muster_bin=str(failing_muster),
+                age_bin="age",
+                zstd_bin="zstd",
+                pass_file=tmp_path / "backup.pass",
+                daily_jsonl=True,
+            )
+
+            def fake_export(_cfg: object, _password: str, dest: Path) -> None:
+                dest.write_text("DEFINE DATABASE OVERWRITE main STRICT;\n", encoding="utf-8")
+
+            def fake_encrypt(src: Path, dest: Path, **_kwargs: object) -> str:
+                shutil.copyfile(src, dest)
+                return mb.sha256_file(dest)
+
+            with mock.patch.multiple(
+                mb,
+                read_password_file=mock.Mock(return_value="pw"),
+                fetch_surreal_version=mock.Mock(return_value="4.0.1"),
+                signin_viewer=mock.Mock(return_value="token"),
+                query_counts=mock.Mock(return_value=(2, 10, 20)),
+                run_surreal_export=fake_export,
+                run_restore_test=mock.Mock(return_value=(True, "verify passed")),
+                compress_and_encrypt=fake_encrypt,
+            ):
+                with self.assertRaises(mb.BackupError) as ctx:
+                    mb.run_backup(cfg, now=now)
+
+            self.assertIn("daily JSONL copy failed", str(ctx.exception))
+            stamp = mb.format_stamp(now)
+            manifest = json.loads(
+                (export_dir / f"muster-{stamp}.manifest.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(manifest["restore_test"], "passed")
+            # Retention ran despite the failed daily copy.
+            self.assertFalse((export_dir / f"muster-{stale}.manifest.json").exists())
+            self.assertFalse((export_dir / f"muster-{stale}.surql.zst.age").exists())
 
 
 class SystemdUnitTests(unittest.TestCase):
