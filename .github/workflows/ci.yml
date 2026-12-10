@@ -38,12 +38,19 @@
 #
 # Pull request runs share a group per pull request, and a new push cancels the old run. Pushes
 # to main and manual runs are grouped by commit, so a merge that lands while main's CI is still
-# running doesn't cancel the run for the merge before it. Nothing here runs on a schedule: the
-# nightly and weekly checks, `cargo deny` against a fresh index among them, are nightly.yml's.
+# running doesn't cancel the run for the merge before it. A label added to or removed from a pull
+# request starts a run too, in a group per pull request and label, so it cancels neither the
+# push's run nor a run for another label. Until Gate 3, that run is for `breaking`, which
+# `openapi` reads (its "Until Gate 3" block); every other job skips a label change, and so does
+# `openapi` for any other label. A skipped job is renamed, so that it can't stand in for the
+# required check of its name. Nothing here runs on a schedule: the nightly and weekly checks,
+# `cargo deny` against a fresh index among them, are nightly.yml's.
 name: CI
 
 on:
   pull_request:
+    # The default three, and labeled and unlabeled for the `breaking` label until Gate 3.
+    types: [opened, synchronize, reopened, labeled, unlabeled]
   push:
     branches: [main]
   workflow_dispatch:
@@ -52,7 +59,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.sha }}
+  group: ci-${{ github.event.pull_request.number || github.sha }}-${{ github.event.label.name || 'code' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -64,7 +71,8 @@ env:
 
 jobs:
   check:
-    name: check
+    name: ${{ contains(fromJSON('["labeled","unlabeled"]'), github.event.action) && 'check (not run on a label change)' || 'check' }}
+    if: ${{ !contains(fromJSON('["labeled","unlabeled"]'), github.event.action) }}
     # Only the two runners labelled heavy build the workspace, so at most two builds run at once.
     runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","muster-ci","heavy"]') }}
     steps:
@@ -146,7 +154,8 @@ jobs:
           RUSTDOCFLAGS: -D warnings
 
   deny:
-    name: deny
+    name: ${{ contains(fromJSON('["labeled","unlabeled"]'), github.event.action) && 'deny (not run on a label change)' || 'deny' }}
+    if: ${{ !contains(fromJSON('["labeled","unlabeled"]'), github.event.action) }}
     runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","muster-ci"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -174,8 +183,12 @@ jobs:
 
   # The /v1 contract, openapi.yaml (ADR 0002; docs/cli-and-api.md, "The HTTP API").
   openapi:
-    name: openapi
+    name: ${{ contains(fromJSON('["labeled","unlabeled"]'), github.event.action) && github.event.label.name != 'breaking' && 'openapi (not run on this label change)' || 'openapi' }}
+    if: ${{ !contains(fromJSON('["labeled","unlabeled"]'), github.event.action) || github.event.label.name == 'breaking' }}
     runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","muster-ci"]') }}
+    permissions:
+      contents: read
+      pull-requests: read # the "Until Gate 3" block reads a pull request's labels
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -226,6 +239,10 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
           BEFORE: ${{ github.event.before }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          SHA: ${{ github.sha }}
         run: |
           case "$EVENT" in
             pull_request)
@@ -257,11 +274,38 @@ jobs:
           cp openapi.yaml "$dir/revision.yaml"
           cp .github/oasdiff-levels.txt "$dir/levels.txt"
           cd "$dir" || exit 1
-          ./oasdiff breaking base.yaml revision.yaml --fail-on WARN --severity-levels levels.txt \
+          set -- breaking base.yaml revision.yaml --severity-levels levels.txt \
             --match-path '^/v1/' --allow-external-refs=false
+          # >>> Until Gate 3. /v1 ships at Gate 3, and until then its contract may still break
+          # (docs/versioning.md, "CLI and server compatibility"). A pull request labelled
+          # `breaking` gets every finding as a warning and passes, and so does the push to main
+          # that merges it, found by the commit's merged pull request. The label is read from
+          # the API, not the event, so that a rerun sees the current labels. Remove this block,
+          # the labeled and unlabeled types under `on:`, the label in the concurrency group,
+          # the label conditions in the jobs' names and `if`s, and this job's pull-requests
+          # permission when /v1 ships (docs/roadmap.md, Gate 3).
+          case "$EVENT" in
+            pull_request) query=("repos/$REPO/pulls/$PR" --jq 'any(.labels[]; .name == "breaking")') ;;
+            push) query=("repos/$REPO/commits/$SHA/pulls"
+              --jq 'any(.[] | select(.merged_at != null) | .labels[]; .name == "breaking")') ;;
+            *) query=() ;;
+          esac
+          if [ "${#query[@]}" -gt 0 ]; then
+            labelled="$("$GITHUB_WORKSPACE/.github/scripts/retry-network.sh" gh api "${query[@]}")"
+            if [ "$labelled" = true ]; then
+              echo "::notice::labelled breaking: until Gate 3, a break in /v1 is allowed and shown as warnings (docs/versioning.md)"
+              ./oasdiff "$@"
+              ./oasdiff "$@" --format githubactions \
+                | sed -E 's/^::(error|warning|notice) /::warning /; s/,file=[^,:]*//'
+              exit 0
+            fi
+          fi
+          # <<< End of "Until Gate 3".
+          ./oasdiff "$@" --fail-on WARN
 
   links:
-    name: links
+    name: ${{ contains(fromJSON('["labeled","unlabeled"]'), github.event.action) && 'links (not run on a label change)' || 'links' }}
+    if: ${{ !contains(fromJSON('["labeled","unlabeled"]'), github.event.action) }}
     runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","muster-ci"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
