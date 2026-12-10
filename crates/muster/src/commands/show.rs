@@ -177,8 +177,11 @@ mod tests {
         let rig = rig_with_task();
         rig.create("uwb", "the epic");
         rig.create("uwb", "after it");
+        rig.create("uwb", "before it");
         rig.run(&["link", "uwb-2", "parent_of", "uwb-1"]).out();
         rig.run(&["link", "uwb-1", "blocks", "uwb-3"]).out();
+        // An edge into the task names neither its parent nor a task it blocks.
+        rig.run(&["link", "uwb-4", "blocks", "uwb-1"]).out();
         rig.run_in(&["note", "uwb-1"], "halfway", &Env::default())
             .out();
         let out = rig.run(&["show", "uwb-1", "--brief"]);
