@@ -119,7 +119,9 @@ Three lanes, and a contract change, K14, merged before O2:
 
 **Gate 2 passes** when the fault-injection suite passes and the first restore onto the Mac has been done by hand.
 
-- [ ] When Gate 2 passes, change both `phase: 2` labels in [`dependabot.yml`](../.github/dependabot.yml) to `phase: 3`.
+**Gate 2's status: passed on 2026-12-10.** The fault-injection suite ([X1](testing.md#fault-injection), `crates/musterd/tests/faults.rs`) passes in the nightly workflow's `faults` job, green on the last three nights (most recently [run 48447435731](https://github.com/aacruzgon/muster/actions/runs/48447435731)). The first restore onto the Mac was done by hand on 2026-12-10, from [the runbook](runbook.md#restore-onto-the-mac), of the PC's hourly export as the P7 job had copied it ([drill log](runbook.md#restore-drill-log)). By then the hourly backups (B1, with E's change-feed guard and C's state check), the P7 copy job and its weekly drill (B2, with its restricted key) and the monthly archive timer (B3) were running on the PC and the Mac, and `muster doctor` passed with `backups_expected = true`.
+
+- [x] When Gate 2 passes, change both `phase: 2` labels in [`dependabot.yml`](../.github/dependabot.yml) to `phase: 3`.
 
 ## Phase 3: rex-agent integration
 

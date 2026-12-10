@@ -545,3 +545,4 @@ The quarterly rehearsal of [Restore onto the Mac](#restore-onto-the-mac). Add a 
 
 | Date | Export restored | Result | Notes |
 | --- | --- | --- | --- |
+| 2026-12-10 | `muster-20261210T143040Z.surql.zst.age` from the P7 (schema 3, 0 tasks, 0 events; the PC's second hourly export, copied by the LaunchAgent) | Passed: `IMPORT OK`, `verify passed: 0 tasks, 0 events`, `/readyz` ready on schema 3, `muster list` answered | Gate 2's first restore by hand, followed block by block. Decrypted with the keychain key, no prompt. The database was still empty, so this rehearsed the procedure, not data. An import run before the decrypt failed with "No such file", having applied nothing; the decrypt and import were then run in order |
