@@ -297,8 +297,8 @@ pub struct AdminSocket {
 
 impl AdminSocket {
     /// Binds `$XDG_RUNTIME_DIR/musterd/admin.sock` (for an unset or relative runtime
-    /// directory, `/run/user/<uid>` on Linux when it is this user's, else `~/.local/run`:
-    /// [`Env`]). It replaces a stale socket and waits while another
+    /// directory, `/run/user/<uid>` on Linux when it is this user's, else `~/.local/run`).
+    /// It replaces a stale socket and waits while another
     /// server or admin command holds the lock.
     ///
     /// Without an absolute runtime or home directory, logs an error and returns an inactive
