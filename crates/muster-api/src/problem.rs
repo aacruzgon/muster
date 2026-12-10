@@ -6,13 +6,12 @@ use utoipa::ToSchema;
 
 use crate::schema;
 
-/// An error response: `application/problem+json`. `type`, `title` and `status` all
-/// follow from `code`, so they are private and can't disagree with it, and there is
-/// no problem for exit code 0.
+/// An error response: `application/problem+json`. Each problem type specifies its
+/// title, status and exit code. Exit code 1 has three problem types; exit code 0 has none.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "ProblemWire", into = "ProblemWire")]
 pub struct Problem {
-    code: ExitCode,
+    kind: ProblemKind,
     detail: String,
     task: Option<TaskId>,
 }
@@ -57,37 +56,67 @@ pub enum ProblemError {
     Mismatch,
 }
 
-/// Exit code 9's type, title and status, which also stand in for exit code 0, the
-/// code [`Problem::new`] refuses.
-const INTERNAL: (&str, &str, u16) = ("internal", "Internal error", 500);
+const TOO_LARGE_STATUS: u16 = 413;
+const UNSUPPORTED_ENCODING_STATUS: u16 = 415;
 
-const fn parts(code: ExitCode) -> Option<(&'static str, &'static str, u16)> {
-    Some(match code {
-        ExitCode::Ok => return None,
-        ExitCode::BadInput => ("bad-input", "Bad input or a refused rule", 422),
-        ExitCode::NotFound => ("not-found", "Not found", 404),
-        ExitCode::AlreadyClaimed => ("already-claimed", "Already claimed", 409),
-        ExitCode::LeaseLost => ("lease-lost", "Lease lost", 409),
-        ExitCode::Busy => ("busy", "Busy, retry later", 503),
-        ExitCode::Unreachable => ("unreachable", "Database unreachable", 503),
-        ExitCode::VersionMismatch => ("version-mismatch", "Version mismatch", 426),
-        ExitCode::Unauthorized => ("unauthorized", "Not authorized", 401),
-        ExitCode::Internal => INTERNAL,
-    })
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProblemKind {
+    Exit(ExitCode),
+    TooLarge,
+    UnsupportedEncoding,
+}
+
+impl ProblemKind {
+    const fn parts(self) -> (&'static str, &'static str, u16) {
+        match self {
+            Self::Exit(ExitCode::BadInput) => ("bad-input", "Bad input or a refused rule", 422),
+            Self::Exit(ExitCode::NotFound) => ("not-found", "Not found", 404),
+            Self::Exit(ExitCode::AlreadyClaimed) => ("already-claimed", "Already claimed", 409),
+            Self::Exit(ExitCode::LeaseLost) => ("lease-lost", "Lease lost", 409),
+            Self::Exit(ExitCode::Busy) => ("busy", "Busy, retry later", 503),
+            Self::Exit(ExitCode::Unreachable) => ("unreachable", "Database unreachable", 503),
+            Self::Exit(ExitCode::VersionMismatch) => ("version-mismatch", "Version mismatch", 426),
+            Self::Exit(ExitCode::Unauthorized) => ("unauthorized", "Not authorized", 401),
+            // `Problem::new` refuses exit code 0.
+            Self::Exit(ExitCode::Ok | ExitCode::Internal) => ("internal", "Internal error", 500),
+            Self::TooLarge => ("too-large", "Request body too large", TOO_LARGE_STATUS),
+            Self::UnsupportedEncoding => (
+                "unsupported-encoding",
+                "Unsupported content encoding",
+                UNSUPPORTED_ENCODING_STATUS,
+            ),
+        }
+    }
 }
 
 impl Problem {
-    /// A problem for an exit code.
+    /// The default problem for an exit code. Exit code 1 defaults to `bad-input`.
     ///
     /// # Errors
     /// For exit code 0.
     pub fn new(code: ExitCode, detail: impl Into<String>) -> Result<Self, NotAProblem> {
-        parts(code).ok_or(NotAProblem)?;
-        Ok(Self {
-            code,
+        if code == ExitCode::Ok {
+            return Err(NotAProblem);
+        }
+        Ok(Self::of_kind(ProblemKind::Exit(code), detail))
+    }
+
+    /// A request body that exceeds the server's limit (HTTP 413, exit code 1).
+    pub fn too_large(detail: impl Into<String>) -> Self {
+        Self::of_kind(ProblemKind::TooLarge, detail)
+    }
+
+    /// A request body with an unsupported content encoding (HTTP 415, exit code 1).
+    pub fn unsupported_encoding(detail: impl Into<String>) -> Self {
+        Self::of_kind(ProblemKind::UnsupportedEncoding, detail)
+    }
+
+    fn of_kind(kind: ProblemKind, detail: impl Into<String>) -> Self {
+        Self {
+            kind,
             detail: detail.into(),
             task: None,
-        })
+        }
     }
 
     /// The same problem, naming the task concerned.
@@ -99,29 +128,26 @@ impl Problem {
 
     /// The exit code.
     pub const fn code(&self) -> ExitCode {
-        self.code
+        match self.kind {
+            ProblemKind::Exit(code) => code,
+            ProblemKind::TooLarge | ProblemKind::UnsupportedEncoding => ExitCode::BadInput,
+        }
     }
 
     /// The HTTP status.
     pub const fn status(&self) -> u16 {
-        match parts(self.code) {
-            Some((_, _, status)) => status,
-            None => INTERNAL.2,
-        }
+        self.kind.parts().2
     }
 
     /// The problem type's URI.
     pub fn kind(&self) -> String {
-        let slug = parts(self.code).map_or(INTERNAL.0, |(slug, _, _)| slug);
+        let (slug, _, _) = self.kind.parts();
         format!("https://muster.local/errors/{slug}")
     }
 
     /// The problem type's fixed title.
     pub const fn title(&self) -> &'static str {
-        match parts(self.code) {
-            Some((_, title, _)) => title,
-            None => INTERNAL.1,
-        }
+        self.kind.parts().1
     }
 
     /// This occurrence, in words.
@@ -138,7 +164,13 @@ impl Problem {
 impl TryFrom<ProblemWire> for Problem {
     type Error = ProblemError;
     fn try_from(w: ProblemWire) -> Result<Self, ProblemError> {
-        let p = Self::new(w.code, w.detail)?;
+        let p = match (w.code, w.status) {
+            (ExitCode::BadInput, TOO_LARGE_STATUS) => Self::too_large(w.detail),
+            (ExitCode::BadInput, UNSUPPORTED_ENCODING_STATUS) => {
+                Self::unsupported_encoding(w.detail)
+            }
+            _ => Self::new(w.code, w.detail)?,
+        };
         if w.kind != p.kind() || w.title != p.title() || w.status != p.status() {
             return Err(ProblemError::Mismatch);
         }
@@ -152,8 +184,8 @@ impl From<Problem> for ProblemWire {
             kind: p.kind(),
             title: p.title().to_owned(),
             status: p.status(),
+            code: p.code(),
             detail: p.detail,
-            code: p.code,
             task: p.task,
         }
     }
@@ -184,5 +216,50 @@ mod tests {
         let mut j = serde_json::to_value(Problem::new(ExitCode::NotFound, "x").unwrap()).unwrap();
         j["status"] = 200.into();
         assert!(serde_json::from_value::<Problem>(j).is_err());
+    }
+
+    #[test]
+    fn request_body_problems_round_trip_as_distinct_exit_code_1_problems() {
+        let bad_input = Problem::new(ExitCode::BadInput, "invalid request").unwrap();
+        assert_eq!(bad_input.status(), 422);
+        let bad_input = serde_json::to_value(bad_input).unwrap();
+        for (problem, kind, title, status) in [
+            (
+                Problem::too_large("over the body limit"),
+                "https://muster.local/errors/too-large",
+                "Request body too large",
+                413,
+            ),
+            (
+                Problem::unsupported_encoding("unknown encoding"),
+                "https://muster.local/errors/unsupported-encoding",
+                "Unsupported content encoding",
+                415,
+            ),
+        ] {
+            let problem = problem.with_task("uwb-1".parse().unwrap());
+            assert_eq!(problem.code(), ExitCode::BadInput);
+            let json = serde_json::to_value(&problem).unwrap();
+            assert_eq!(json["type"], kind);
+            assert_eq!(json["title"], title);
+            assert_eq!(json["status"], status);
+            assert_eq!(json["code"], 1);
+            assert_eq!(
+                serde_json::from_value::<Problem>(json.clone()).unwrap(),
+                problem
+            );
+
+            for field in ["type", "title", "status"] {
+                let mut mismatched = json.clone();
+                mismatched[field] = bad_input[field].clone();
+                assert!(
+                    serde_json::from_value::<Problem>(mismatched).is_err(),
+                    "{field}"
+                );
+            }
+            let mut wrong_code = json;
+            wrong_code["code"] = 2.into();
+            assert!(serde_json::from_value::<Problem>(wrong_code).is_err());
+        }
     }
 }
