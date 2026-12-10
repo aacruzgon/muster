@@ -97,6 +97,37 @@ async fn a_socket_nothing_listens_on_is_replaced() {
 }
 
 #[tokio::test]
+async fn a_live_socket_is_refused_even_when_the_lock_is_free() {
+    let rig = Rig::new("127.0.0.1:1");
+    let listener = rig.fake_socket();
+    let path = rig.socket();
+    let inode = fs::metadata(&path).unwrap().ino();
+    let lock_path = path.with_added_extension("lock");
+    assert!(!lock_path.exists());
+
+    let error = socket::bind(&path).await.unwrap_err();
+    assert!(matches!(error, SocketError::SocketInUse(ref socket) if *socket == path));
+    assert_eq!(error.exit_code(), ExitCode::BadInput);
+    assert!(error.to_string().contains("its lock was free"), "{error}");
+
+    for command in [Admin::Migrate, Admin::ExpireAll { direct: true }] {
+        let error = rig.run(command).await.err();
+        assert!(
+            matches!(&error, AdminError::Socket(SocketError::SocketInUse(socket)) if *socket == path),
+            "{error}"
+        );
+        assert_eq!(error.exit_code(), ExitCode::BadInput);
+    }
+
+    assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
+    assert!(StdUnixStream::connect(&path).is_ok());
+    File::open(&lock_path).unwrap().try_lock_shared().unwrap();
+    drop(listener);
+    let _served = rig.serve(state(&rig), tokens()).await;
+    rig.run(EXPIRE).await.ok();
+}
+
+#[tokio::test]
 async fn a_file_that_isnt_a_socket_is_left_alone() {
     let rig = Rig::new("127.0.0.1:1");
     let path = rig.socket();
@@ -402,7 +433,7 @@ async fn a_starting_socket_refuses_migrate_and_answers_starting_until_ready() {
     for command in [Admin::Migrate, Admin::ExpireAll { direct: true }] {
         let error = rig.run(command).await.err();
         assert!(
-            matches!(&error, AdminError::MusterdRunning { socket } if *socket == path),
+            matches!(&error, AdminError::Socket(SocketError::LockHeld(socket)) if *socket == path),
             "{error}"
         );
         assert_eq!(error.exit_code(), ExitCode::BadInput);
@@ -501,7 +532,7 @@ async fn a_held_lock_means_running_even_with_a_missing_or_stale_socket() {
         for command in [Admin::Migrate, Admin::ExpireAll { direct: true }] {
             let error = rig.run(command).await.err();
             assert!(
-                matches!(&error, AdminError::MusterdRunning { socket } if *socket == path),
+                matches!(&error, AdminError::Socket(SocketError::LockHeld(socket)) if *socket == path),
                 "{error}"
             );
             assert_eq!(error.exit_code(), ExitCode::BadInput);
@@ -573,7 +604,7 @@ async fn a_listener_closing_mid_connect_makes_a_request_unreachable() {
 async fn a_full_backlog_cannot_hide_the_server_or_let_another_claim_its_socket() {
     let rig = Rig::new("127.0.0.1:1");
     let path = rig.socket();
-    let _lock = rig.hold_socket_lock();
+    let lock = rig.hold_socket_lock();
     let listener =
         socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None).unwrap();
     let addr = socket2::SockAddr::unix(&path).unwrap();
@@ -617,4 +648,10 @@ async fn a_full_backlog_cannot_hide_the_server_or_let_another_claim_its_socket()
         .unwrap_err();
     assert!(matches!(error, SocketError::Exchange { .. }), "{error}");
     assert_eq!(error.exit_code(), ExitCode::Unreachable, "{error}");
+
+    // A manual lock removal or an old daemon can also leave a full queue with a free lock.
+    lock.unlock().unwrap();
+    let error = socket::bind(&path).await.unwrap_err();
+    assert!(matches!(error, SocketError::SocketInUse(ref socket) if *socket == path));
+    assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
 }
