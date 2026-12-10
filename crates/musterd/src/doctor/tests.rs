@@ -546,3 +546,25 @@ fn a_failed_drill_fails_at_once_and_one_that_verified_nothing_waits_for_the_8_da
          the drill at 2026-12-08T23:59:00Z failed"
     );
 }
+
+#[test]
+fn the_tailscale_check_runs_only_in_tailscale_mode() {
+    let directory = std::path::Path::new("/unused");
+    let tailscale = config_in(directory, "");
+    assert_eq!(
+        tailscale_peers(&tailscale),
+        Some(["mac".to_owned()].as_slice())
+    );
+    for listeners in [
+        "peer_check = \"local\"\nbind = \"127.0.0.1:7070\"",
+        "peer_check = \"local\"\nsocket = \"/run/musterd/api.sock\"",
+        "peer_check = \"token\"\nbind = \"10.8.0.1:7070\"\nallow_plain_http = true",
+    ] {
+        let text = format!(
+            "{listeners}\nmachine_tokens = \"/unused\"\n\
+             database_url = \"ws://127.0.0.1:8000\"\ndatabase_user = \"musterd\"\n"
+        );
+        let config = Config::parse(&text, &directory.join("musterd.toml"), None).unwrap();
+        assert_eq!(tailscale_peers(&config), None, "{listeners}");
+    }
+}

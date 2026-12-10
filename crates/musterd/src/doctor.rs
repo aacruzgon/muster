@@ -228,13 +228,16 @@ fn clock_check(
     }
 }
 
-async fn tailscale_keys(config: &Config) -> Option<Vec<(String, Timestamp)>> {
+/// The nodes whose Tailscale keys the doctor checks: none outside `tailscale` mode.
+fn tailscale_peers(config: &Config) -> Option<&[String]> {
     match &config.peer_check {
-        crate::config::PeerCheck::Tailscale { allowed_peers, .. } => {
-            host::tailscale_keys(allowed_peers).await
-        }
-        _ => None,
+        crate::config::PeerCheck::Tailscale { allowed_peers, .. } => Some(allowed_peers),
+        crate::config::PeerCheck::Local { .. } | crate::config::PeerCheck::Token { .. } => None,
     }
+}
+
+async fn tailscale_keys(config: &Config) -> Option<Vec<(String, Timestamp)>> {
+    host::tailscale_keys(tailscale_peers(config)?).await
 }
 
 fn tailscale_check(keys: &[(String, Timestamp)]) -> CheckResult {
