@@ -41,7 +41,7 @@ import urllib.parse
 CLI_VERSION = "0.1.0"
 BUSY, UNREACHABLE = 5, 6
 # The deployment's `musterd` port (docs/topology.md, "Addresses and ports"): `seed`,
-# `measure` and `contend` write, so they refuse it unless told otherwise.
+# `measure`, `contend`, `mixed` and `links` write, so they refuse it unless told otherwise.
 DEPLOYMENT_PORT = 7070
 
 
