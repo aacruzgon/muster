@@ -262,7 +262,7 @@ database_user = "musterd"
         None,
     )
     .unwrap();
-    let auth = Arc::new(Auth::new(
+    let auth = Arc::new(Auth::for_config(
         FixedPeers::new()
             .with(IpAddr::V4(PC), "acruzdebian", Some(OWNER))
             .with(
@@ -270,8 +270,7 @@ database_user = "musterd"
                 "alans-macbook-pro",
                 Some(OWNER),
             ),
-        &config.allowed_peers,
-        config.bind,
+        &config,
         Arc::new(MachineTokens::new([(
             "mac".parse().unwrap(),
             TokenHash::of(MACHINE_TOKEN),
