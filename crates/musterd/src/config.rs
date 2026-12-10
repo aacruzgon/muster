@@ -2360,12 +2360,75 @@ quiet_timezone = "America/Toronto"
         }
     }
 
+    /// The webhook table documented before K15 had only `url` and `secret`
+    /// (docs/operations.md at 4bd0682): it still parses, as a signed `muster` webhook.
     #[test]
-    fn old_url_and_secret_tables_are_refused_with_redacted_errors() {
+    fn a_pre_k15_url_and_secret_table_still_parses_as_a_muster_webhook() {
+        let config = parse_with_push(
+            r#"
+[push.webhook.phone]
+url = "https://hooks.example.net/muster"
+secret = "0123456789abcdef0123456789abcdef"
+"#,
+        )
+        .unwrap();
+        let phone = &config.push.webhook[&"phone".parse().unwrap()];
+        assert_eq!(phone.format(), WebhookFormat::Muster);
+        assert_eq!(phone.url().expose(), "https://hooks.example.net/muster");
+        assert_eq!(
+            phone.secret().map(WebhookSecret::expose),
+            Some("0123456789abcdef0123456789abcdef")
+        );
+        assert_eq!(phone.click(), None);
+        assert_eq!(phone.kinds(), None);
+        assert_eq!(phone.min_urgency(), WebhookUrgency::Normal);
+        assert_eq!(phone.quiet(), None);
+    }
+
+    /// Redaction keeps what an operator needs to fix a typo: the line, the column and the
+    /// key's name, but not the value beside it.
+    #[test]
+    fn a_parse_error_keeps_its_line_column_and_key_name() {
+        let text = format!(
+            "{FULL}\n[push.webhook.a]\nurl = \"https://hooks.example.net/x\"\nsecrte = \"SENTINEL_SIGNING_KEY\"\n"
+        );
+        let line = text.lines().position(|l| l.starts_with("secrte")).unwrap() + 1;
+        let err = parse(&text).unwrap_err();
+        assert!(matches!(err, ConfigError::Parse { .. }), "{err:?}");
+        let source = std::error::Error::source(&err).unwrap().to_string();
+        assert!(
+            source.starts_with(&format!(
+                "at line {line}, column 1: unknown field `secrte`, expected one of `url`"
+            )),
+            "{source}"
+        );
+        assert_error_redacted(&err, &["SENTINEL_SIGNING_KEY"]);
+
+        let text = FULL.replace("notifier_batch", "notifer_batch");
+        let line = text
+            .lines()
+            .position(|l| l.starts_with("notifer_batch"))
+            .unwrap()
+            + 1;
+        let source = std::error::Error::source(&parse(&text).unwrap_err())
+            .unwrap()
+            .to_string();
+        assert!(
+            source.starts_with(&format!(
+                "at line {line}, column 1: unknown field `notifer_batch`"
+            )),
+            "{source}"
+        );
+    }
+
+    /// Layouts never documented, where `url` and `secret` are table names or the keys sit
+    /// directly under `[push.webhook]`, are refused without echoing their values.
+    #[test]
+    fn undocumented_url_and_secret_layouts_are_refused_with_redacted_errors() {
         let secret_url = "https://hooks.example.net/OLD_URL_CREDENTIAL";
         let secret_key = "OLD_SIGNING_SECRET_CREDENTIAL";
 
-        // Old separate `[push.webhook.url]` and `[push.webhook.secret]` tables.
+        // Separate `[push.webhook.url]` and `[push.webhook.secret]` tables.
         let old_split = parse_with_push(&format!(
             r#"
 [push.webhook.url]
@@ -2382,7 +2445,7 @@ ops = "{secret_key}"
         );
         assert_error_redacted(&old_split, &[secret_url, secret_key, "OLD_URL_CREDENTIAL"]);
 
-        // Old flat `[push.webhook]` table with string `url` and `secret`.
+        // A flat `[push.webhook]` table with string `url` and `secret`.
         let old_flat = parse_with_push(&format!(
             r#"
 [push.webhook]
@@ -2397,7 +2460,7 @@ secret = "{secret_key}"
         );
         assert_error_redacted(&old_flat, &[secret_url, secret_key, "OLD_URL_CREDENTIAL"]);
 
-        // Pathological old split table where the webhook itself was named `url`.
+        // Split tables where the webhook itself was named `url`.
         let old_named_url = parse_with_push(&format!(
             r#"
 [push.webhook.url]
