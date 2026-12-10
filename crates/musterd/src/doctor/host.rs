@@ -159,26 +159,50 @@ struct Manifest {
     restore_test: Restore,
 }
 
-fn backup_directory(text: &str) -> Option<PathBuf> {
-    text.lines().find_map(|line| {
-        let (_, value) = line
-            .trim()
-            .split_once('=')
-            .filter(|(key, _)| key.trim() == "MUSTER_EXPORT_DIR")?;
-        let value = value.trim();
-        let value = value
-            .strip_prefix('"')
-            .and_then(|v| v.strip_suffix('"'))
-            .or_else(|| value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
-            .unwrap_or(value);
-        let path = PathBuf::from(value);
-        path.is_absolute().then_some(path)
+/// The export directory as `muster-backup`'s `load_config` resolves it from `backup.env`:
+/// the last `MUSTER_EXPORT_DIR` (systemd's `EnvironmentFile=` keeps the last assignment),
+/// with a leading `~` expanded and a relative path taken from the home directory, and
+/// `~/.local/share/muster/exports` when it is unset or empty.
+fn backup_directory(text: &str, home: Option<&Path>) -> Option<PathBuf> {
+    let value = text
+        .lines()
+        .filter_map(|line| {
+            let (_, value) = line
+                .trim()
+                .split_once('=')
+                .filter(|(key, _)| key.trim() == "MUSTER_EXPORT_DIR")?;
+            let value = value.trim();
+            Some(
+                value
+                    .strip_prefix('"')
+                    .and_then(|v| v.strip_suffix('"'))
+                    .or_else(|| value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
+                    .unwrap_or(value)
+                    .trim(),
+            )
+        })
+        .next_back()
+        .unwrap_or_default();
+    if value.is_empty() {
+        return Some(home?.join(".local/share/muster/exports"));
+    }
+    let path = Path::new(value);
+    if path.is_absolute() {
+        return Some(path.to_path_buf());
+    }
+    let home = home?;
+    Some(match path.strip_prefix("~") {
+        Ok(rest) => home.join(rest),
+        Err(_) => home.join(path),
     })
 }
 
 pub(crate) async fn backups(config: &Config) -> Option<Backups> {
     let env = tokio::fs::read_to_string(&config.backup_env).await.ok()?;
-    let directory = backup_directory(&env)?;
+    let home = std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from);
+    let directory = backup_directory(&env, home.as_deref())?;
     read_manifests(&directory).await
 }
 
@@ -558,6 +582,44 @@ mod tests {
         // What `loginctl show-user --property=Linger --value` prints with no user: the
         // manager's properties, which have no `Linger`.
         assert_eq!(linger(""), None);
+    }
+
+    #[test]
+    fn the_export_directory_is_resolved_as_muster_backup_resolves_it() {
+        let home = Some(Path::new("/home/me"));
+        let default = Path::new("/home/me/.local/share/muster/exports");
+        for (env, expected) in [
+            (
+                "MUSTER_EXPORT_DIR=/srv/exports\n",
+                Path::new("/srv/exports"),
+            ),
+            (
+                "MUSTER_EXPORT_DIR=\"/srv/quoted\"\n",
+                Path::new("/srv/quoted"),
+            ),
+            (
+                "MUSTER_EXPORT_DIR=~/exports\n",
+                Path::new("/home/me/exports"),
+            ),
+            ("MUSTER_EXPORT_DIR=exports\n", Path::new("/home/me/exports")),
+            ("MUSTER_AGE_RECIPIENT=age1x\n", default),
+            ("MUSTER_EXPORT_DIR=\n", default),
+            (
+                "MUSTER_EXPORT_DIR=/first\nMUSTER_EXPORT_DIR=/second\n",
+                Path::new("/second"),
+            ),
+        ] {
+            assert_eq!(
+                backup_directory(env, home).as_deref(),
+                Some(expected),
+                "{env}"
+            );
+        }
+        assert_eq!(
+            backup_directory("MUSTER_EXPORT_DIR=/srv/exports\n", None).as_deref(),
+            Some(Path::new("/srv/exports"))
+        );
+        assert_eq!(backup_directory("", None), None);
     }
 
     #[test]
