@@ -69,8 +69,8 @@ use crate::{
 pub const SERVER_MACHINE: &str = "musterd";
 
 /// How long one store call may take, from its first `begin` to its last `commit`, conflict
-/// retries and reads included (docs/concurrency.md, "Every transaction has a deadline"): under
-/// the CLI's 3-second deadline, far above a healthy transaction.
+/// retries and reads included (docs/concurrency.md, "Every store call has a deadline"): under
+/// the CLI's 2.5-second attempt, far above a healthy transaction.
 pub const TRANSACTION_TIMEOUT: Duration = Duration::from_secs(2);
 
 // ---------------------------------------------------------------------------------------------
