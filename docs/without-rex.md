@@ -111,7 +111,7 @@ exit 0
 }
 ```
 
-Hooks fire only while Claude works: a session that waits for a prompt for longer than its lease lets the lease expire, and the next prompt's renewal revives it if nobody took the task meanwhile, or gets exit 4 if somebody did ([Concurrency](concurrency.md#leases)). `muster run`'s timer has no such gap. A hook times out after 30 seconds on `UserPromptSubmit` and 600 on the others, well past `muster renew`'s 3-second deadline.
+Hooks fire only while Claude works: a session that waits for a prompt for longer than its lease lets the lease expire, and the next prompt's renewal revives it if nobody took the task meanwhile, or gets exit 4 if somebody did ([Concurrency](concurrency.md#leases)). `muster run`'s timer has no such gap. A hook times out after 30 seconds on `UserPromptSubmit` and 600 on the others, well past `muster renew`'s 5-second deadline.
 
 For the inbox, so that the session's notices reach it on every prompt, add the recipe in [Notices](notices.md#for-claude-code-in-any-terminal) beside these.
 
