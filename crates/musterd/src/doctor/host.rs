@@ -42,25 +42,31 @@ pub(crate) async fn memory(config: &Config) -> Vec<Memory> {
         let surreal = cgroup("surrealdb", &config.health.surreal_cgroup).await;
         return own.into_iter().chain(surreal).collect();
     }
-    if cfg!(target_os = "macos") {
-        let pid = std::process::id().to_string();
-        // On macOS top's MEM column reads the physical footprint ledger from the kernel.
-        if let Some(working_set) = command(
-            "/usr/bin/top",
-            &["-l", "1", "-pid", &pid, "-stats", "pid,mem"],
-        )
-        .await
-        .as_deref()
-        .and_then(|output| top_footprint(output, &pid))
-        {
-            return vec![Memory {
-                process: "musterd",
-                working_set,
-                limit: None,
-            }];
-        }
-    }
-    Vec::new()
+    own_footprint()
+        .map(|working_set| Memory {
+            process: "musterd",
+            working_set,
+            limit: None,
+        })
+        .into_iter()
+        .collect()
+}
+
+/// This process's physical footprint, `proc_pid_rusage`'s `ri_phys_footprint`.
+#[cfg(target_os = "macos")]
+fn own_footprint() -> Option<u64> {
+    use libproc::libproc::pid_rusage::{RUsageInfoV0, pidrusage};
+
+    let pid = i32::try_from(std::process::id()).ok()?;
+    pidrusage::<RUsageInfoV0>(pid)
+        .ok()
+        .map(|usage| usage.ri_phys_footprint)
+}
+
+/// Only macOS has a physical footprint; Linux reads cgroups, above.
+#[cfg(not(target_os = "macos"))]
+fn own_footprint() -> Option<u64> {
+    None
 }
 
 fn unified_cgroup(text: &str) -> Option<PathBuf> {
@@ -86,29 +92,6 @@ fn rss(text: &str) -> Option<u64> {
     (fields.next()? == "kB")
         .then(|| value.checked_mul(1024))
         .flatten()
-}
-
-fn top_footprint(text: &str, pid: &str) -> Option<u64> {
-    let value = text
-        .lines()
-        .find_map(|line| {
-            let mut columns = line.split_whitespace();
-            (columns.next()? == pid).then(|| columns.next()).flatten()
-        })?
-        .trim_end_matches(['+', '-']);
-    let (digits, unit) = value.split_at(
-        value
-            .find(|ch: char| !ch.is_ascii_digit())
-            .unwrap_or(value.len()),
-    );
-    let multiplier = match unit {
-        "" | "B" => 1,
-        "K" => 1024,
-        "M" => 1024 * 1024,
-        "G" => 1024 * 1024 * 1024,
-        _ => return None,
-    };
-    digits.parse::<u64>().ok()?.checked_mul(multiplier)
 }
 
 async fn cgroup(process: &'static str, path: &Path) -> Option<Memory> {
@@ -150,6 +133,9 @@ pub(crate) struct Backups {
 pub(crate) enum Restore {
     Passed,
     Failed,
+    /// The run took no export, because the database stayed busy or the run was stopped, so
+    /// nothing was tested.
+    NotRun,
 }
 
 #[derive(Debug, Deserialize)]
@@ -197,26 +183,51 @@ fn backup_directory(text: &str, home: Option<&Path>) -> Option<PathBuf> {
     })
 }
 
-pub(crate) async fn backups(config: &Config) -> Option<Backups> {
-    let env = tokio::fs::read_to_string(&config.backup_env).await.ok()?;
+/// Why this host's backups can't be read.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum BackupsError {
+    /// `backup.env`, or the export directory it names.
+    #[error("can't read {}", .path.display())]
+    Unreadable {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    /// The export directory is under the home directory, and there is none.
+    #[error("{} needs a home directory to name the exports, and HOME isn't set", .0.display())]
+    NoHome(PathBuf),
+}
+
+pub(crate) async fn backups(config: &Config) -> Result<Backups, BackupsError> {
+    let unreadable = |path: &Path, source| BackupsError::Unreadable {
+        path: path.to_owned(),
+        source,
+    };
+    let env = tokio::fs::read_to_string(&config.backup_env)
+        .await
+        .map_err(|source| unreadable(&config.backup_env, source))?;
     let home = std::env::var_os("HOME")
         .filter(|home| !home.is_empty())
         .map(PathBuf::from);
-    let directory = backup_directory(&env, home.as_deref())?;
-    read_manifests(&directory).await
+    let directory = backup_directory(&env, home.as_deref())
+        .ok_or_else(|| BackupsError::NoHome(config.backup_env.clone()))?;
+    read_manifests(&directory)
+        .await
+        .map_err(|source| unreadable(&directory, source))
 }
 
-async fn read_manifests(directory: &Path) -> Option<Backups> {
+/// The manifests in `directory`. A directory that doesn't exist yet holds none.
+async fn read_manifests(directory: &Path) -> std::io::Result<Backups> {
     let mut entries = match tokio::fs::read_dir(directory).await {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Some(Backups::default());
+            return Ok(Backups::default());
         }
-        Err(_) => return None,
+        Err(error) => return Err(error),
     };
     let mut backups = Backups::default();
     let mut latest = None;
-    while let Some(entry) = entries.next_entry().await.ok()? {
+    while let Some(entry) = entries.next_entry().await? {
         let name = entry.file_name();
         let Some(stamp) = name
             .to_str()
@@ -238,7 +249,8 @@ async fn read_manifests(directory: &Path) -> Option<Backups> {
         if manifest.kind != "surql" {
             continue;
         }
-        if latest.is_none_or(|at| manifest.time > at) {
+        // An hour with no restore test says nothing about the last one that ran.
+        if manifest.restore_test != Restore::NotRun && latest.is_none_or(|at| manifest.time > at) {
             latest = Some(manifest.time);
             backups.latest_test = Some(manifest.restore_test);
         }
@@ -248,7 +260,7 @@ async fn read_manifests(directory: &Path) -> Option<Backups> {
             backups.last_pass = backups.last_pass.max(at);
         }
     }
-    Some(backups)
+    Ok(backups)
 }
 
 pub(super) async fn command(program: &str, args: &[&str]) -> Option<String> {
@@ -519,10 +531,19 @@ mod tests {
             0
         );
         assert_eq!(rss("VmRSS:\t1234 kB\n"), Some(1_263_616));
-        assert_eq!(
-            top_footprint("PID MEM\n321 20M+\n", "321"),
-            Some(20 * 1024 * 1024)
-        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_macos_footprint_grows_with_the_memory_this_process_dirties() {
+        const BLOCK: usize = 256 * 1024 * 1024;
+        let before = own_footprint().unwrap();
+        // Every byte written, so every page counts towards the footprint.
+        let block = std::hint::black_box(vec![1_u8; BLOCK]);
+        let after = own_footprint().unwrap();
+        // Half the block, since other tests in this process free memory meanwhile.
+        let least = before + u64::try_from(block.len() / 2).unwrap();
+        assert!(after >= least, "{before} bytes, then {after}");
     }
 
     #[test]
@@ -570,6 +591,45 @@ mod tests {
             Some("2026-12-09T12:00:00Z".parse().unwrap())
         );
         assert_eq!(found.last_export, found.last_pass);
+    }
+
+    #[tokio::test]
+    async fn a_not_run_hour_is_a_missed_one_and_hides_no_earlier_result() {
+        // As `muster-backup` writes them (deploy/backup/README.md): a busy database's
+        // manifest, and a stopped run's, which has only what the run had learnt.
+        let busy = r#"{"error":"database busy, export not taken: the task and event counts moved during all 3 attempts","events":123,"file":null,"kind":"surql","restore_test":"not_run","schema_version":2,"sha256":null,"surrealdb_version":"4.0.1","tasks":42,"time":"2026-12-09T14:00:00Z"}"#;
+        let stopped = r#"{"error":"stopped by SIGTERM before the export was finished","file":null,"kind":"surql","restore_test":"not_run","sha256":null,"time":"2026-12-09T15:00:00Z"}"#;
+        let passed = r#"{"kind":"surql","time":"2026-12-09T12:00:00Z","restore_test":"passed","file":"muster-20261209T120000Z.surql.zst.age"}"#;
+        let failed =
+            r#"{"kind":"surql","time":"2026-12-09T13:00:00Z","restore_test":"failed","file":null}"#;
+        let passed_at = Some("2026-12-09T12:00:00Z".parse().unwrap());
+
+        let dir = tempfile::tempdir().unwrap();
+        let write = |stamp: &str, content: &str| {
+            let name = format!("muster-20261209T{stamp}Z.manifest.json");
+            std::fs::write(dir.path().join(name), content).unwrap();
+        };
+        write("140000", busy);
+        write("150000", stopped);
+        // Hours with no export are all there is: nothing passed and nothing was tested.
+        let found = read_manifests(dir.path()).await.unwrap();
+        assert_eq!(
+            (found.last_export, found.last_pass, found.latest_test),
+            (None, None, None)
+        );
+
+        // The last export stays the passed one, so its age keeps growing.
+        write("120000", passed);
+        let found = read_manifests(dir.path()).await.unwrap();
+        assert_eq!(found.last_export, passed_at);
+        assert_eq!(found.last_pass, passed_at);
+        assert_eq!(found.latest_test, Some(Restore::Passed));
+
+        // A failed restore test is still the last test after two hours without one.
+        write("130000", failed);
+        let found = read_manifests(dir.path()).await.unwrap();
+        assert_eq!(found.last_export, passed_at);
+        assert_eq!(found.latest_test, Some(Restore::Failed));
     }
 
     #[test]

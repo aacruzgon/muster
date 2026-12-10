@@ -1,6 +1,8 @@
 //! `GET /v1/doctor` and the server's health checks (docs/operations.md).
 
 use core::time::Duration;
+use std::io;
+use std::path::Path;
 
 use axum::extract::State;
 use axum::routing::get;
@@ -11,14 +13,18 @@ use muster_core::ClockCheck;
 use muster_store::Store;
 
 use crate::AppState;
+use crate::config::{Config, HealthConfig};
 use crate::metrics::{Counter, Hour, Timing};
 
 pub(crate) mod host;
+mod receipt;
 
 const MIN_REQUESTS: u64 = 100;
 const DEFAULT_WARN_BEFORE: SignedDuration = SignedDuration::from_mins(5);
 const BACKUP_WARN_AGE: SignedDuration = SignedDuration::from_hours(2);
 const BACKUP_FAIL_AGE: SignedDuration = SignedDuration::from_hours(6);
+const P7_COPY_WARN_AGE: SignedDuration = SignedDuration::from_hours(26);
+const DRILL_FAIL_AGE: SignedDuration = SignedDuration::from_hours(8 * 24);
 
 /// The authenticated doctor endpoint.
 pub fn router<S: Store + 'static>() -> Router<AppState<S>> {
@@ -28,7 +34,7 @@ pub fn router<S: Store + 'static>() -> Router<AppState<S>> {
 async fn report<S: Store>(State(state): State<AppState<S>>) -> Json<DoctorReport> {
     let now = state.now();
     let hour = state.metrics().hour();
-    let (db, definitions, claims, clock, backups, memory, restarts, linger, keys, disk) = tokio::join!(
+    let (db, definitions, claims, clock, backups, p7, memory, restarts, linger, keys, disk) = tokio::join!(
         tokio::time::timeout(crate::READYZ_TIMEOUT, state.store().status()),
         Box::pin(state.store().live_schema_drift()),
         Box::pin(
@@ -38,6 +44,7 @@ async fn report<S: Store>(State(state): State<AppState<S>>) -> Json<DoctorReport
         ),
         tokio::time::timeout(Duration::from_secs(1), crate::reaper::read_clock(&state)),
         host::backups(state.config()),
+        p7_receipt(state.config()),
         host::memory(state.config()),
         host::restarts(now),
         host::lingering(),
@@ -47,8 +54,9 @@ async fn report<S: Store>(State(state): State<AppState<S>>) -> Json<DoctorReport
     let mut checks = Vec::new();
     database_checks(db, definitions, state.vitals(), &mut checks);
     checks.extend(stale_claims_check(claims));
-    if let Some(backups) = backups {
-        checks.extend(backup_checks(&backups, now));
+    checks.extend(backup_section(backups, &state.config().health, now));
+    if let Some(p7) = p7 {
+        checks.extend(p7_checks(p7, now));
     }
     if let Some(percent) = disk {
         checks.push(disk_check(percent));
@@ -243,7 +251,7 @@ fn conflict_check(hour: &Hour) -> CheckResult {
     let writes = hour
         .counts
         .counters
-        .get(&Counter::WriteAttempt)
+        .get(&Counter::Write)
         .copied()
         .unwrap_or_default();
     let conflicts = hour
@@ -261,7 +269,7 @@ fn conflict_check(hour: &Hour) -> CheckResult {
         DoctorCheck::ConflictRate,
         level,
         format!(
-            "{conflicts} conflicts in {writes} write attempts {}",
+            "{conflicts} conflicts in {writes} writes {}",
             hour.coverage()
         ),
     )
@@ -412,6 +420,28 @@ fn restart_check(
     (!detail.is_empty()).then(|| check(DoctorCheck::Restarts, level, detail.join("; ")))
 }
 
+/// The two backup checks. A host whose backups can't be read has none to report, unless
+/// `[health] backups_expected` says it should, and then both fail.
+fn backup_section(
+    backups: Result<host::Backups, host::BackupsError>,
+    health: &HealthConfig,
+    now: Timestamp,
+) -> Vec<CheckResult> {
+    match backups {
+        Ok(backups) => backup_checks(&backups, now).into(),
+        Err(error) if health.backups_expected => {
+            let cause = core::error::Error::source(&error)
+                .map(|source| format!(": {source}"))
+                .unwrap_or_default();
+            let detail = format!("backups are expected on this host, but {error}{cause}");
+            [DoctorCheck::HourlyExport, DoctorCheck::RestoreTest]
+                .map(|name| check(name, CheckLevel::Fail, detail.as_str()))
+                .into()
+        }
+        Err(_) => Vec::new(),
+    }
+}
+
 fn backup_checks(backups: &host::Backups, now: Timestamp) -> [CheckResult; 2] {
     let age_check = |check_name, at: Option<Timestamp>, description| {
         at.map_or_else(
@@ -454,6 +484,73 @@ fn backup_checks(backups: &host::Backups, now: Timestamp) -> [CheckResult; 2] {
         )
     };
     [export, restore]
+}
+
+async fn p7_receipt(config: &Config) -> Option<(&Path, io::Result<receipt::Receipt>)> {
+    let path = config.p7_receipt.as_deref()?;
+    receipt::read(path).await.map(|receipt| (path, receipt))
+}
+
+/// The P7 copy's age and the weekly drill's, from the receipt. The copy only warns, since
+/// the Mac may simply be asleep; a drill that failed, or hasn't passed in time, fails.
+fn p7_checks(
+    (path, receipt): (&Path, io::Result<receipt::Receipt>),
+    now: Timestamp,
+) -> [CheckResult; 2] {
+    let receipt = match receipt {
+        Ok(receipt) => receipt,
+        Err(error) => {
+            let detail = format!("can't read the P7 receipt {}: {error}", path.display());
+            return [
+                check(DoctorCheck::P7Copy, CheckLevel::Warn, detail.as_str()),
+                check(DoctorCheck::Drill, CheckLevel::Fail, detail),
+            ];
+        }
+    };
+    let copy = match receipt.copy {
+        None => check(
+            DoctorCheck::P7Copy,
+            CheckLevel::Warn,
+            "the receipt records no verified P7 copy",
+        ),
+        Some(copy) => check(
+            DoctorCheck::P7Copy,
+            if now.duration_since(copy.time) > P7_COPY_WARN_AGE {
+                CheckLevel::Warn
+            } else {
+                CheckLevel::Ok
+            },
+            format!("the last verified P7 copy was at {}", copy.time),
+        ),
+    };
+    [copy, drill_check(receipt.drill.as_ref(), now)]
+}
+
+fn drill_check(drill: Option<&receipt::Drill>, now: Timestamp) -> CheckResult {
+    let passed = drill.and_then(|drill| drill.passed_time);
+    // A drill that failed fails the check at once, as a failed restore test does: the newest
+    // backup on the P7 can't be restored. One that verified nothing leaves the 8 days running.
+    let failed = drill.is_some_and(|drill| drill.result == receipt::DrillResult::Failed);
+    let level = match passed {
+        Some(at) if !failed && now.duration_since(at) <= DRILL_FAIL_AGE => CheckLevel::Ok,
+        _ => CheckLevel::Fail,
+    };
+    let mut detail = passed.map_or_else(
+        || "no decrypt drill has passed".to_owned(),
+        |at| format!("the last decrypt drill that passed was at {at}"),
+    );
+    // The detail names a later drill that didn't pass.
+    if let Some(drill) = drill {
+        let outcome = match drill.result {
+            receipt::DrillResult::Passed => None,
+            receipt::DrillResult::Failed => Some("failed"),
+            receipt::DrillResult::NotVerified => Some("verified nothing"),
+        };
+        if let Some(outcome) = outcome {
+            detail = format!("{detail}; the drill at {} {outcome}", drill.time);
+        }
+    }
+    check(DoctorCheck::Drill, level, detail)
 }
 
 fn disk_check(percent: u64) -> CheckResult {

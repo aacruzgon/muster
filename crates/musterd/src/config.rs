@@ -21,6 +21,11 @@ pub const DEFAULT_CONFIG_PATH: &str = "~/.config/muster/musterd.toml";
 /// (docs/operations.md, "Services on the PC").
 pub const DEFAULT_MACHINE_TOKENS: &str = "~/.local/state/musterd/machine-tokens.toml";
 
+/// Where the Mac's P7 job writes its receipt, in `musterd`'s state directory
+/// (docs/runbook.md, "The receipt"). The job takes the path as relative to the home
+/// directory, so `musterd` looks there.
+const P7_RECEIPT: &str = ".local/state/musterd/p7-receipt.json";
+
 /// The notifier's batch window when the file doesn't set one (5 seconds).
 pub const DEFAULT_NOTIFIER_BATCH: SignedDuration = SignedDuration::from_secs(5);
 
@@ -57,6 +62,9 @@ pub struct Config {
     /// The backup service's environment file, beside this server's config.
     #[serde(skip)]
     pub(crate) backup_env: PathBuf,
+    /// The P7 job's receipt, when there is a home directory to hold it.
+    #[serde(skip)]
+    pub(crate) p7_receipt: Option<PathBuf>,
 }
 
 /// `[health]` in `musterd.toml`.
@@ -65,12 +73,16 @@ pub struct Config {
 pub struct HealthConfig {
     /// The cgroup v2 directory for the SurrealDB unit.
     pub surreal_cgroup: PathBuf,
+    /// Whether this host should have backups. When it should, the backup checks fail if
+    /// `backup.env` or the export directory can't be read; otherwise they aren't listed.
+    pub backups_expected: bool,
 }
 
 impl Default for HealthConfig {
     fn default() -> Self {
         Self {
             surreal_cgroup: PathBuf::from("/sys/fs/cgroup/system.slice/muster-surreal.service"),
+            backups_expected: false,
         }
     }
 }
@@ -165,6 +177,7 @@ impl Config {
         config.machine_tokens = expand_home(&config.machine_tokens, home)?;
         config.health.surreal_cgroup = expand_home(&config.health.surreal_cgroup, home)?;
         config.backup_env = path.with_file_name("backup.env");
+        config.p7_receipt = home.map(|home| home.join(P7_RECEIPT));
         Ok(config)
     }
 
@@ -307,6 +320,18 @@ lease = "PT20M"
             )),
             Err(ConfigError::Parse { .. })
         ));
+    }
+
+    #[test]
+    fn backups_are_expected_only_when_the_health_table_says_so() {
+        assert!(!parse(FULL).unwrap().health.backups_expected);
+        let expected = parse(&format!("{FULL}\n[health]\nbackups_expected = true")).unwrap();
+        assert!(expected.health.backups_expected);
+        // The other keys of the table keep their defaults.
+        assert_eq!(
+            expected.health.surreal_cgroup,
+            HealthConfig::default().surreal_cgroup
+        );
     }
 
     #[test]
@@ -634,6 +659,8 @@ lease = "PT20M"
         std::fs::write(&path, FULL).unwrap();
         let mut expected = parse(FULL).unwrap();
         expected.backup_env = path.with_file_name("backup.env");
+        // `load` takes the real home directory, where `parse` above was given one.
+        expected.p7_receipt = home_dir().map(|home| home.join(P7_RECEIPT));
         assert_eq!(Config::load(&path).unwrap(), expected);
 
         let missing = dir.path().join("absent.toml");

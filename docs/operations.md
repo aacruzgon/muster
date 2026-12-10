@@ -84,7 +84,14 @@ This deployment's units, whose files are in [`deploy/systemd/`](../deploy/system
   - `token_path`, optional: the machine-token file, `token` beside `config.toml` when absent. A leading `~/` is your home directory, and any other relative path starts in the config directory.
 
   A missing or invalid `config.toml` is bad input (exit 1). A token file that is missing or empty, or that anyone but you can use (any group or other permission bit), makes `muster` refuse to run as not authorized (exit 8).
-- Server: `~/.config/muster/musterd.toml`, holding the peer-check mode and its listeners (below), the Tailscale nodes allowed to connect (in `tailscale` mode), the machine-token hash file, the database URL and user, the `[leases]` table (default lease 15 minutes, renewal every 5, reaper every 30 seconds, and `warn_before`, how much lease is left when the holder gets a `lease_expiring` notice, by default one renewal interval, 5 minutes; each field defaults on its own, the renewal interval must be shorter than the lease, and `warn_before` must be longer than zero and shorter than the lease less one renewal interval, so a lease renewed on time never warns, and at least four reaper intervals, so the reaper's check warns before it fails ([below](#health-and-observability))), the notifier batch window (5 seconds), `[health] surreal_cgroup`, where SurrealDB's memory is read on Linux (by default `/sys/fs/cgroup/system.slice/muster-surreal.service`, [Memory](#memory)), and the push webhooks.
+- Server: `~/.config/muster/musterd.toml`, holding the peer-check mode and its listeners (below), the Tailscale nodes allowed to connect (in `tailscale` mode), the machine-token hash file, the database URL and user, the `[leases]` table (default lease 15 minutes, renewal every 5, reaper every 30 seconds, and `warn_before`, how much lease is left when the holder gets a `lease_expiring` notice, by default one renewal interval, 5 minutes; each field defaults on its own, the renewal interval must be shorter than the lease, and `warn_before` must be longer than zero and shorter than the lease less one renewal interval, so a lease renewed on time never warns, and at least four reaper intervals, so the reaper's check warns before it fails ([below](#health-and-observability))), the notifier batch window (5 seconds), the `[health]` table (`surreal_cgroup`, where SurrealDB's memory is read on Linux, by default `/sys/fs/cgroup/system.slice/muster-surreal.service`, [Memory](#memory); and `backups_expected`, false by default, below), and the push webhooks.
+
+  **A host that should have backups says so.** The [backup checks](#health-and-observability) read `backup.env`, beside `musterd.toml`, and the export directory it names. A host where they can't be read may simply have no backups, so by default the two checks (the last hourly export and its restore test) aren't listed. With `backups_expected = true` they fail instead, naming what couldn't be read, so a `backup.env` that was lost, or never written, doesn't pass for a host without backups. This deployment's PC sets it once it runs a `musterd` that knows the key (a build without it refuses the key, as any unknown key):
+
+  ```toml
+  [health]
+  backups_expected = true
+  ```
 
   The peer check ([Security](security.md#peer-check-modes)) is `peer_check`, one of `tailscale` (the default, and this deployment's: exactly today's check), `local` or `token`. Each mode takes its own keys and refuses the others', so a key that would be ignored is an error ([Topology](topology.md#peer-check-modes) has the bind rules):
 
@@ -129,14 +136,14 @@ This deployment's units, whose files are in [`deploy/systemd/`](../deploy/system
   Only the server operator defines webhooks. An agent selects one by name (`muster push webhook:phone`). Keep `musterd.toml` at mode 600. `musterd` reads it at startup, so changes and credential rotations take a restart (`systemctl --user restart musterd`). When rotating a `muster` signing key, coordinate the change with the receiver. [Webhook destinations](security.md#webhook-destinations).
 - **`musterd`'s database password outside systemd.** `musterd` reads it from `$CREDENTIALS_DIRECTORY/musterd.pass`, which systemd's `LoadCredential=` provides. Under another service manager, or started by hand, set `CREDENTIALS_DIRECTORY` to a directory only you can enter (mode 700) holding `musterd.pass` (mode 600): the launchd fallback does this, and so does the single-machine quick start ([Muster without Rex](without-rex.md#a-quick-start-on-one-machine)). The admin socket and its lock file are mode `0600` in `$XDG_RUNTIME_DIR/musterd`, mode `0700`. systemd makes the directory with `RuntimeDirectory=`. Otherwise `musterd` creates it under the configured runtime directory. For now `XDG_RUNTIME_DIR` must be set to an absolute path for the server and admin commands that use or probe its socket. macOS and launchd do not set it: the Mac's plist sets it to `~/.local/run`, mode 700, and those admin invocations must use the same value ([Fallback on the Mac](#fallback-on-the-mac)). Automatic directory selection belongs to D6 ([Roadmap](roadmap.md#phase-3-rex-agent-integration)).
 - **Admin socket lock.** `musterd` holds an exclusive lock on `$XDG_RUNTIME_DIR/musterd/admin.sock.lock` from before it binds until after it closes the listener. It leaves the file in place when it exits, and systemd must preserve the directory across stops. Never delete or replace the lock file by hand, even if the socket looks stale. A running or starting instance may still have the file open, and another instance could then lock a different file at the same path.
-- Backups: `~/.config/muster/backup.env`, read by `muster-backup.service` (`EnvironmentFile=`): the export directory, the age recipient and the retention counts.
+- Backups: `~/.config/muster/backup.env`, read by `muster-backup.service` (`EnvironmentFile=`): the export directory, the age recipient and the retention counts. `musterd` reads it too, for the export directory; `[health] backups_expected` (above) says what a missing one means.
 
 ## Health and observability
 
 - `GET /healthz` returns 200 while the process runs, and `GET /readyz` only when SurrealDB answers a read within 500 ms. Neither needs a machine token. In `tailscale` mode both answer only an allowed Tailscale peer ([Security](security.md#who-can-reach-what)): a refused peer gets 401 (exit 8), and while the Tailscale daemon can't be asked they answer 503 (exit 6). In `local` and `token` modes they answer whoever reaches the listener. They say whether the server and its database are up, and, like every response, carry the version headers (`Muster-API-Version`, `Muster-Schema-Version`, `Muster-Min-CLI-Version`: [CLI and API](cli-and-api.md#the-http-api)); nothing about tasks, agents or tokens.
 - Logs are structured JSON lines to journald (`journalctl --user -u musterd`), one per request, with request id, agent, command, latency and result.
 - `GET /metrics` serves Prometheus metrics in the standard text format ([below](#metrics)). It needs the machine token, like `/v1`. Nothing has to scrape it: `muster doctor` and the health timer read the same numbers inside `musterd` ([below](#the-health-timer)).
-- `muster doctor` runs every check below. A **warn** is printed and still exits 0; any **fail** exits 1. A check that reads something a host may not have (systemd and its lingering, the P7 job's receipts, Tailscale, a cgroup's memory limit) runs only where it has it: on a host or in a mode without it, the check isn't run and isn't listed, so the set of checks a report holds varies and no check level is added ([Versioning](versioning.md#cli-and-server-compatibility)). The Tailscale node keys are checked only in `tailscale` mode. The checks marked "server" come from `GET /v1/doctor` (`DoctorCheck` in `muster-api`), and the health timer runs the same ones every minute, so a change of level reaches its subscribers as a `health` notice without anyone running `muster doctor` ([below](#the-health-timer)).
+- `muster doctor` runs every check below. A **warn** is printed and still exits 0; any **fail** exits 1. A check that reads something a host may not have (systemd and its lingering, the P7 job's receipts, Tailscale, a cgroup's memory limit) runs only where it has it: on a host or in a mode without it, the check isn't run and isn't listed, so the set of checks a report holds varies and no check level is added ([Versioning](versioning.md#cli-and-server-compatibility)). The exception is a host that says it should have backups (`[health] backups_expected`, [Configuration](#configuration)), where backups that can't be read fail. The Tailscale node keys are checked only in `tailscale` mode. The checks marked "server" come from `GET /v1/doctor` (`DoctorCheck` in `muster-api`), and the health timer runs the same ones every minute, so a change of level reaches its subscribers as a `health` notice without anyone running `muster doctor` ([below](#the-health-timer)).
 
 | Check | Source | Warns when | Fails when |
 | --- | --- | --- | --- |
@@ -146,17 +153,17 @@ This deployment's units, whose files are in [`deploy/systemd/`](../deploy/system
 | Schema version | server | — | not the version this `musterd` expects |
 | Schema definitions | server: `INFO FOR DB` and `INFO FOR TABLE` against the definitions this `musterd` expects, the startup check repeated | — | any definition missing, extra or changed |
 | Stale claims | server: claims whose agent is retired or unseen for longer than a lease | any | — |
-| Last hourly export | server: the newest manifest | older than 2 h | older than 6 h |
-| Restore test of the last export | server: the newest manifest's `restore-test` result, and the newest manifest whose test passed | the last passed test is older than 2 h | it failed, or the last passed test is older than 6 h |
-| Last P7 copy | server: the receipt the P7 job writes back over SSH | older than 26 h | — |
-| Weekly decrypt drill | server: the same receipt | — | not passed in 8 days |
+| Last hourly export | server: the newest **passed** manifest. A manifest whose `restore-test` failed, or didn't run (`not_run`), has no export and is skipped | older than 2 h | older than 6 h, or there is none; with `[health] backups_expected`, `backup.env` or the export directory can't be read |
+| Restore test of the last export | server: the `restore-test` result of the newest manifest whose test ran (a `not_run` one is skipped), and the newest manifest whose test passed | the last passed test is older than 2 h | it failed, the last passed test is older than 6 h, or none has passed; with `[health] backups_expected`, `backup.env` or the export directory can't be read |
+| Last P7 copy | server: `copy.time` in the receipt the P7 job writes back over SSH, `~/.local/state/musterd/p7-receipt.json` ([The copy to the P7](backup-and-recovery.md#the-copy-to-the-p7)) | older than 26 h, the receipt records no copy, or it can't be read | — |
+| Weekly decrypt drill | server: the same receipt's `drill.result`, the latest drill's, and `drill.passed_time`, which only a drill that passed moves | — | the latest drill failed; no drill has passed in 8 days (one that verified nothing, `not_verified`, doesn't count as a pass) or ever; or the receipt can't be read |
 | Free disk on the PC | server | under 20% | under 5% |
 | Lingering for `acruzgon` | server: `loginctl show-user acruzgon -p Linger` | — | off |
 | `musterd`'s schema at its start | the CLI, on the PC, when the server is unreachable: the same `systemctl --user show musterd -p SubState -p ExecMainStatus`, then the drift report from `journalctl --user -u musterd` | — | the unit is `failed` with status 78: "`musterd` found the schema drifted", with the definitions it named |
 | `musterd`'s password file | the CLI, on the PC, when the server is unreachable: `systemctl --user show musterd -p SubState -p ExecMainStatus` | — | the unit loops in `auto-restart` with `243/CREDENTIALS`: "`musterd` can't read `~/.config/muster/musterd.pass`" |
 | Clock against the change feed | server: `muster_core::check_clock` | — | the clock is behind the newest versionstamp (writes are refused) |
 | Tailscale node keys | server: the LocalAPI's status, `KeyExpiry` of `acruzdebian` and `alans-macbook-pro-1` | a node's key has an expiry | — |
-| Conflict rate | server: the metrics' [hour window](#the-hour-window) | over 5% of writes | — |
+| Conflict rate | server: the metrics' [hour window](#the-hour-window) | commit conflicts over 5% of writes, each write counted once however often it is retried | — |
 | Secret scan | server: text written since the last scan | a token-shaped string | — |
 | Read latency p95 (N2) | server: `muster_request_duration_seconds` for `ready` and `show`, over the [hour window](#the-hour-window) | either command's p95 is over 50 ms ([below](#latency-against-n2-and-n3)) | — |
 | Read latency p99 | server: the same hourly counts for `ready` and `show` | either command's p99 is over 100 ms | — |
@@ -195,8 +202,10 @@ This deployment's units, whose files are in [`deploy/systemd/`](../deploy/system
 | `muster_reaper_last_success_timestamp_seconds` | gauge | — | When the reaper last finished a pass without error, in Unix seconds |
 | `muster_memory_working_set_bytes` | gauge | `process` | `musterd`'s and SurrealDB's memory ([below](#memory)) |
 | `muster_memory_limit_bytes` | gauge | `process` | Each process's share of N9, where it has a limit |
-| `muster_backup_last_export_timestamp_seconds` | gauge | — | The newest hourly export's time, from its manifest |
+| `muster_backup_last_export_timestamp_seconds` | gauge | — | The time of the newest **passed** hourly export, from its manifest; failed and `not_run` manifests are skipped |
 | `muster_backup_last_restore_test_timestamp_seconds` | gauge | — | The newest export whose `restore-test` passed, from its manifest |
+
+The two backup gauges are equal: `muster-backup` keeps an export only once its restore test has passed, so the newest export and the newest passed test come from the same manifest. Both stay, since they would part if an export were ever kept without its test.
 
 #### The hour window
 
@@ -212,6 +221,8 @@ A check over "the last hour" needs the counts of one hour, and `/metrics` holds 
 #### Latency and lag check details
 
 `muster doctor` and `GET /v1/doctor` report a level and a detail for each check. Each detail shows the check's own percentile and sample count for each command it checks, or for notifier lag. Below the sample minimum, the detail gives the count and says "too few requests to judge p95" or "too few requests to judge p99" for that command, or uses "notices" for the lag checks. An hour with no samples reports `ok` for all six checks, with the applicable "too few" message and a count of `(0)` for each command and for the notifier.
+
+A latency check's detail may end with a note of the time it covers, in parentheses, such as `(over the last hour)` or, soon after a start, `(over the last 12 min, since musterd started)` ([The hour window](#the-hour-window)). The examples below leave it off.
 
 The displayed estimates are interpolated within their buckets, as Prometheus' `histogram_quantile` does, and can sit above the true server-side percentile. The threshold decisions are exact because the thresholds lie at bucket edges.
 
@@ -234,7 +245,7 @@ What fails without an error anyone sees, each with its check in the table above:
 - **Store calls that hit the deadline** ([Concurrency](concurrency.md#retries-and-timeouts)): each is an exit 6 that an agent retried or gave up on.
 - **Memory against N9** ([below](#memory)), and a unit the kernel killed at its limit and systemd restarted ([below](#restarts)).
 - **Webhook batches that stay in the inbox.** Failed and timed-out pushes and batches skipped during a rate-limit pause are logged by target name. The `push_failures` check counts all three outcomes together. Notices in those batches remain available in the inbox. [Webhook rate limits](notices.md#webhook-rate-limits).
-- **The backups' ages.** From the manifests in the export directory, which `muster-backup` writes beside each export and `musterd` reads ([Backup](backup-and-recovery.md#how-an-export-is-made)); the P7 copy and the weekly drill keep their receipt in `musterd`'s state directory, as before.
+- **The backups' ages.** From the manifests in the export directory, which `muster-backup` writes beside each export and `musterd` reads ([Backup](backup-and-recovery.md#how-an-export-is-made)). An hour whose export failed its restore test, or wasn't taken (`"restore_test": "not_run"`: the database stayed busy, or the run was stopped), is a missed hour, so the ages keep growing. The P7 copy and the weekly drill keep their receipt in `musterd`'s state directory, `p7-receipt.json`.
 
 #### Memory
 

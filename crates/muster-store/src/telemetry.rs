@@ -26,6 +26,9 @@ pub enum StoreEvent {
     WriteAttempt {
         /// Whether the write attempt encountered a conflict.
         conflicted: bool,
+        /// Whether this is the write's first attempt, so that counting these counts each
+        /// write once, however often it is retried.
+        first: bool,
     },
     /// An attempt encountered a transaction conflict.
     Conflict(&'static str),
