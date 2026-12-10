@@ -3350,6 +3350,34 @@ pub(crate) mod tests {
         });
     }
 
+    /// The retry on a new session is the same write, so it isn't another first attempt
+    /// (`muster doctor` divides conflicts by writes, docs/operations.md).
+    #[test]
+    fn a_write_retried_on_a_new_session_is_observed_as_one_write() {
+        use crate::telemetry::{StoreEvent, with_observer};
+        run(|| async {
+            let Some((_server, store)) = server_store("2s", SessionPolicy::default()).await else {
+                return;
+            };
+            set_counter(&store, 0).await;
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let events = Arc::clone(&seen);
+            let observer = Arc::new(move |event| {
+                if let StoreEvent::WriteAttempt { conflicted, first } = event {
+                    events.lock().unwrap().push((first, conflicted));
+                }
+            });
+            let attempts = AtomicU32::new(0);
+            with_observer(observer, increment(&store, &attempts, |_| false))
+                .await
+                .unwrap();
+            // The expired token's attempt, then the retry on the new session.
+            assert_eq!(store.generation(), 2);
+            assert_eq!(*seen.lock().unwrap(), [(true, false), (false, false)]);
+        });
+    }
+
     #[test]
     fn the_clock_guard_reads_on_the_server() {
         run(|| async {
