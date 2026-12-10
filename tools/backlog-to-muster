@@ -1,0 +1,625 @@
+#!/usr/bin/env python3
+"""Turn Muster's own backlog into one JSONL file that `muster import` reads.
+
+The backlog is the repository's open GitHub issues plus the roadmap's rows that are not
+done, from Phase 3 on (docs/roadmap.md). The output is Muster's own export format, one
+`ExportLine` per line (`muster-api`: `project`, `task`, `link`, `note`), for the project
+`muster`. `muster import` isn't built yet (roadmap Phase 4), so `load-backlog` beside this
+file loads it:
+
+  * one task per open issue, with the id `muster-<N>` for GitHub issue N, so `muster-134`
+    is `gh#134` and ids never move when issues come and go;
+  * one task per roadmap row of Phase 3 and later that is not done, titled `R1: ...`, with
+    the row's text as its body, and one epic each for Phase 3 and Phase 4, the `parent_of`
+    parent of that phase's rows and of its issues;
+  * `blocks` edges from the roadmap's depends-on column (a `Gate N` that has passed and a
+    row of an earlier phase or one given to `--done` are satisfied: no edge; a gate is never
+    an edge) and from a
+    `decision` issue a row names; `relates_to` edges for the other issues a row names, and
+    for an issue whose title starts with a row's id.
+
+Rows and epics have no number of their own on GitHub, so each gets one from the registry
+(`backlog-to-muster.ids.json` beside this file), numbers from 1000 up, written once and
+never reused. Unknown rows get the next free number and the registry file is rewritten
+(`--check` refuses instead). The output is sorted and has no clock in it but GitHub's own
+`createdAt`, so two runs on one backlog give the same bytes, and `diff old.jsonl new.jsonl`
+shows what moved. `--since OLD.jsonl` writes only the lines OLD doesn't have.
+
+Python 3 standard library only; safe under `python3 -I`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import posixpath
+import re
+import subprocess
+import sys
+from typing import Any, Iterable
+
+REPO = "aacruzgon/muster"
+PROJECT_KEY = "muster"
+PROJECT_NAME = "Muster"
+REPO_URL = "https://github.com/aacruzgon/muster.git"
+DOCS_URL = f"https://github.com/{REPO}/blob/main/"
+ISSUES_URL = f"https://github.com/{REPO}/issues/"
+ROW_BASE = 1000
+TITLE_MAX = 200
+# The time of rows, epics and the project, which GitHub has no date for: the day this
+# tool was written. Overridable, so a re-run of a later backlog can keep it or move it.
+DEFAULT_STAMP = "2026-12-10T00:00:00Z"
+REGISTRY = os.path.join(os.path.dirname(os.path.abspath(__file__)), "backlog-to-muster.ids.json")
+
+# Priorities run from 0 (urgent) to 4. An issue's comes from its labels; a row's from its
+# kind of work: a contract task merges first, so it is more urgent than the lane tasks.
+FINDING_PRIORITY = {"finding:must-fix": 0, "finding:should-fix": 1, "finding:note": 3}
+KIND_BY_TYPE = {
+    "type:fix": "bug",
+    "type:feat": "task",
+    "type:perf": "task",
+    "type:docs": "task",
+    "type:test": "task",
+    "type:refactor": "chore",
+    "type:ci": "chore",
+    "type:chore": "chore",
+}
+LANE_BY_PREFIX = {
+    "K": "contract",
+    "R": "rex-agent",
+    "O": "ops",
+    "D": "server",
+    "C": "cli",
+    "S": "store",
+    "T": "tests",
+    "B": "backup",
+    "X": "safety",
+    "W": "workspace",
+}
+
+# Short titles for the rows, which have a paragraph each for a task. A row not listed gets
+# the start of its text instead.
+SHORT_TITLES = {
+    "K11": "the notices contract: inbox, holder notices, push targets",
+    "K15": "webhook configuration contract",
+    "R1": "spawn --task and --next, with the brief built from the task",
+    "R2": "renewal from hooks and timers; release on close and on worker death",
+    "R3": "the Codex watcher: DONE and BLOCKED markers, lease renewal",
+    "R4": "the notifier, the inbox and the push adapters",
+    "R5": "task column in rex-agent status; Rex push targets and inbox hooks",
+    "O3": "the health timer, the notifier's metrics and their checks",
+    "K12": "neutral agent names: launcher and run",
+    "K13": "exit 1's two body problems: too-large and unsupported-encoding",
+    "D6": "peer-check modes: tailscale, local and token",
+    "D7": "API compression, both ways",
+    "C4": "muster run, the terminal-neutral launcher",
+    "P4-import": "muster import: from Muster's export, from Beads and from markdown plans",
+    "P4-graph": "muster graph",
+    "P4-fanout": "rex-agent fanout",
+    "P4-picker": "the Rex agent picker shows the task's title",
+    "P4-load": "the load test at full scale: N4, N9, search and size on disk",
+}
+
+# Phase 4 has no table, only one sentence that names its tasks. Each is listed here with
+# the words that find it in that sentence, so the tool fails if the roadmap stops naming it.
+PHASE4_ITEMS = [
+    ("P4-import", "`import`", "cli"),
+    ("P4-graph", "`graph`", "cli"),
+    ("P4-fanout", "`rex-agent fanout`", "rex-agent"),
+    ("P4-picker", "the Rex agent picker's task title", "rex-agent"),
+    ("P4-load", "the load test at full scale", "tests"),
+]
+
+CELL_SPLIT = re.compile(r"(?<!\\)\|")
+CODE_SPAN = re.compile(r"`[^`]*`")
+DEP_TOKEN = re.compile(r"\bGate (?:A|\d+)\b|\b[A-Z]{1,2}\d+(?:\.\d+)?[a-z]?\b")
+ROW_ID = re.compile(r"^[A-Z]{1,2}\d+(?:\.\d+)?[a-z]?$")
+ISSUE_REF = re.compile(r"(?:issues/|[Ii]ssue #)(\d+)\b")
+RELATIVE_LINK = re.compile(r"\]\((?!https?://|mailto:)([^)\s]+)\)")
+
+
+class BacklogError(Exception):
+    """A backlog the tool can't turn into a file; the message says what to fix."""
+
+
+# ---------------------------------------------------------------- roadmap
+
+
+def split_row(line: str) -> list[str]:
+    """The cells of one markdown table row."""
+    return [c.strip() for c in CELL_SPLIT.split(line.strip())[1:-1]]
+
+
+def sections(text: str) -> dict[str, str]:
+    """The roadmap's `## ` sections by heading."""
+    out: dict[str, list[str]] = {}
+    current = ""
+    for line in text.splitlines():
+        if line.startswith("## "):
+            current = line[3:].strip()
+            out[current] = []
+        elif current:
+            out[current].append(line)
+    return {k: "\n".join(v) for k, v in out.items()}
+
+
+def tables(section: str) -> Iterable[tuple[list[str], list[list[str]]]]:
+    """Every table in a section, as its header cells and its rows' cells."""
+    lines = section.splitlines()
+    i = 0
+    while i < len(lines):
+        if lines[i].startswith("|") and i + 1 < len(lines) and re.match(r"^\|[\s:|-]+\|$", lines[i + 1].strip()):
+            header = split_row(lines[i])
+            rows = []
+            i += 2
+            while i < len(lines) and lines[i].startswith("|"):
+                rows.append(split_row(lines[i]))
+                i += 1
+            yield header, rows
+        else:
+            i += 1
+
+
+def phase_number(heading: str) -> int | None:
+    m = re.match(r"Phase (\d+)\b", heading)
+    return int(m.group(1)) if m else None
+
+
+def intro(section: str) -> str:
+    """A section's text before its first table, sub-heading, checklist or list."""
+    keep = []
+    for line in section.splitlines():
+        if line.startswith(("|", "###", "- [", "Open items")):
+            break
+        keep.append(line)
+    return "\n".join(keep).strip()
+
+
+def parse_roadmap(text: str) -> dict[str, Any]:
+    """The roadmap's rows from Phase 3 on, the ids of every earlier row, and the gates passed."""
+    secs = sections(text)
+    earlier: set[str] = set()
+    rows: list[dict[str, Any]] = []
+    phase_text: dict[int, str] = {}
+    for heading, body in secs.items():
+        n = phase_number(heading)
+        if heading.startswith("Gate A") or (n is not None and n < 3):
+            for header, trs in tables(body):
+                if header and header[0] == "Id":
+                    earlier.update(r[0] for r in trs if r and ROW_ID.match(r[0]))
+        elif n is not None:
+            phase_text[n] = intro(body)
+            for header, trs in tables(body):
+                if not header or header[0] != "Id":
+                    continue
+                col = {name.lower(): idx for idx, name in enumerate(header)}
+                for r in trs:
+                    if not r or not ROW_ID.match(r[0]):
+                        raise BacklogError(f"roadmap row with no id in Phase {n}: {r[:1]}")
+                    get = lambda name: r[col[name]] if name in col and col[name] < len(r) else ""  # noqa: E731
+                    rows.append(
+                        {
+                            "id": r[0],
+                            "phase": n,
+                            "lane": get("lane") or LANE_BY_PREFIX.get(r[0][0], ""),
+                            "text": get("task"),
+                            "depends": get("depends on"),
+                            "owns": get("owns"),
+                            "role": get("role"),
+                        }
+                    )
+    if 4 in phase_text:
+        for key, anchor, lane in PHASE4_ITEMS:
+            if anchor not in phase_text[4]:
+                raise BacklogError(f"Phase 4's text no longer names {anchor}; update PHASE4_ITEMS")
+            rows.append(
+                {
+                    "id": key,
+                    "phase": 4,
+                    "lane": lane,
+                    "text": phase_text[4],
+                    "depends": "",
+                    "owns": "",
+                    "role": "",
+                }
+            )
+    passed = [int(m) for m in re.findall(r"\*\*Gate (\d+)'s status: passed", text)]
+    return {
+        "rows": rows,
+        "earlier": earlier,
+        "gates_passed": max(passed) if passed else -1,
+        "phase_text": phase_text,
+    }
+
+
+# ---------------------------------------------------------------- the registry
+
+
+def load_registry(path: str) -> dict[str, int]:
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return {}
+    if not isinstance(data, dict) or not all(isinstance(v, int) and v >= ROW_BASE for v in data.values()):
+        raise BacklogError(f"{path}: not a map from key to a number of {ROW_BASE} or more")
+    if len(set(data.values())) != len(data):
+        raise BacklogError(f"{path}: two keys share a number")
+    return data
+
+
+def allocate(registry: dict[str, int], key: str) -> int:
+    """The number a key has, or the next free one, which the registry then holds."""
+    if key not in registry:
+        registry[key] = max(registry.values(), default=ROW_BASE - 1) + 1
+    return registry[key]
+
+
+# ---------------------------------------------------------------- text
+
+
+def link_docs(text: str) -> str:
+    """Relative links in the docs point at the repository, so they work from a task."""
+
+    def fix(m: re.Match[str]) -> str:
+        target = m.group(1)
+        if target.startswith("#"):
+            target = "roadmap.md" + target
+        path = posixpath.normpath(posixpath.join("docs", target.split("#")[0]))
+        anchor = "#" + target.split("#", 1)[1] if "#" in target else ""
+        return f"]({DOCS_URL}{path}{anchor})"
+
+    return RELATIVE_LINK.sub(fix, text)
+
+
+def clip_title(title: str) -> str:
+    title = re.sub(r"[\x00-\x1f\x7f]", " ", title).strip()
+    if len(title) <= TITLE_MAX:
+        return title
+    cut = title[: TITLE_MAX - 1].rsplit(" ", 1)[0]
+    return cut + "…"
+
+
+def auto_title(text: str) -> str:
+    plain = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text).replace("`", "")
+    first = re.split(r"(?<=[.;:]) |\s\(", plain, maxsplit=1)[0]
+    return first[:100].rstrip(" .;:")
+
+
+def paths_in(owns: str) -> list[str]:
+    """The file hints a row's Owns cell names: its backticked paths."""
+    out = []
+    for span in re.findall(r"`([^`]+)`", owns):
+        if re.search(r"[/.]", span) and " " not in span:
+            m = re.match(r"^(.*)\{([^{}]*)\}(.*)$", span)
+            out.extend(f"{m.group(1)}{alt}{m.group(3)}" for alt in m.group(2).split(",")) if m else out.append(span)
+    return sorted(set(out))
+
+
+def clean_label(name: str) -> str:
+    return re.sub(r":\s+", ":", name.strip())
+
+
+# ---------------------------------------------------------------- building
+
+
+def build(
+    issues: list[dict[str, Any]],
+    roadmap: dict[str, Any],
+    registry: dict[str, int],
+    done: set[str],
+    stamp: str,
+    with_project: bool = True,
+) -> list[dict[str, Any]]:
+    """Every line of the file, in the order they are written."""
+    tasks: dict[int, dict[str, Any]] = {}
+    links: set[tuple[int, str, int]] = set()
+    row_number: dict[str, int] = {}
+
+    def tid(n: int) -> str:
+        return f"{PROJECT_KEY}-{n}"
+
+    def add_task(n: int, title: str, body: str, kind: str, priority: int, labels: Iterable[str], created: str, files: Iterable[str] = ()) -> None:
+        if n in tasks:
+            raise BacklogError(f"two tasks would be numbered {n}")
+        tasks[n] = {
+            "acceptance": [],
+            "body": body,
+            "claim_epoch": 0,
+            "created_at": created,
+            "files": sorted(set(files)),
+            "id": tid(n),
+            "kind": kind,
+            "labels": sorted(set(labels)),
+            "priority": priority,
+            "record": "task",
+            "rev": 1,
+            "schema": "muster.task/1",
+            "status": "open",
+            "title": clip_title(title),
+            "updated_at": created,
+        }
+
+    # epics, first so they take the lowest registry numbers
+    epic_number: dict[int, int] = {}
+    phases = sorted({r["phase"] for r in roadmap["rows"]})
+    for p in phases:
+        n = allocate(registry, f"epic:phase-{p}")
+        epic_number[p] = n
+        names = {3: "rex-agent integration", 4: "scale and convenience"}
+        text = link_docs(roadmap["phase_text"].get(p, ""))
+        body = (
+            f"The roadmap's Phase {p}: {names.get(p, '')}. Its rows and open issues are this epic's subtasks; "
+            f"an epic is never ready, so close it by hand when they are done.\n\n"
+            f"Source: {DOCS_URL}docs/roadmap.md\n\n---\n\n{text}"
+        )
+        add_task(n, f"Phase {p}: {names.get(p, '')}".rstrip(": "), body, "epic", 3 if p >= 4 else 2,
+                 ["source:roadmap", f"phase:{p}", f"roadmap:phase-{p}", "epic"], stamp)
+
+    # roadmap rows
+    kept = [r for r in roadmap["rows"] if r["id"] not in done]
+    for r in kept:
+        row_number[r["id"]] = allocate(registry, f"row:{r['id']}")
+    known_open = {r["id"] for r in kept}
+    for r in kept:
+        n = row_number[r["id"]]
+        short = SHORT_TITLES.get(r["id"]) or auto_title(r["text"])
+        text = link_docs(r["text"])
+        parts = [text]
+        facts = []
+        if r["lane"]:
+            facts.append(f"Lane: {r['lane']}")
+        if r["role"]:
+            facts.append(f"Role: {r['role']}")
+        if r["depends"]:
+            facts.append(f"Depends on: {link_docs(r['depends'])}")
+        if r["owns"]:
+            facts.append(f"Owns: {link_docs(r['owns'])}")
+        if facts:
+            parts.append("\n".join(f"- {f}" for f in facts))
+        parts.append(f"Source: {DOCS_URL}docs/roadmap.md, Phase {r['phase']}, row {r['id']}.")
+        labels = ["source:roadmap", f"phase:{r['phase']}", f"roadmap:{r['id']}"]
+        if r["lane"] == "contract":
+            labels.append("contract")
+        elif r["lane"]:
+            labels.append(f"lane:{r['lane']}")
+        if r["role"]:
+            labels.append(f"role:{r['role']}")
+        priority = 3 if r["phase"] >= 4 else (1 if r["id"].startswith("K") else 2)
+        kind = "task"
+        add_task(n, f"{r['id']}: {short}", "\n\n".join(parts), kind, priority, labels, stamp, paths_in(r["owns"]))
+        links.add((epic_number[r["phase"]], "parent_of", n))
+
+        for tok in DEP_TOKEN.findall(CODE_SPAN.sub("", r["depends"])):
+            if tok.startswith("Gate"):
+                # A gate is no task, so it never makes an edge: one that has passed is
+                # satisfied, one that hasn't stays in the row's text ("Depends on").
+                continue
+            if tok in known_open:
+                links.add((row_number[tok], "blocks", n))
+            elif tok in done or tok in roadmap["earlier"]:
+                continue
+            else:
+                raise BacklogError(f"{r['id']} depends on {tok}, which is no row of the roadmap")
+
+    # issues
+    issue_number: dict[int, int] = {}
+    for issue in issues:
+        num = issue["number"]
+        if num >= ROW_BASE:
+            raise BacklogError(f"issue #{num} would collide with the rows' numbers (from {ROW_BASE})")
+        names = [clean_label(l["name"] if isinstance(l, dict) else l) for l in issue.get("labels", [])]
+        priority = min((FINDING_PRIORITY[n_] for n_ in names if n_ in FINDING_PRIORITY), default=2)
+        if "not scheduled" in issue["title"].lower():
+            priority = 4
+        kind = next((KIND_BY_TYPE[n_] for n_ in names if n_ in KIND_BY_TYPE), "question" if "decision" in names else "task")
+        body = (issue.get("body") or "").strip()
+        head = (
+            f"gh#{num} {ISSUES_URL}{num}\n"
+            f"GitHub is the source of truth for this issue until R1 lands; this task is an imported snapshot."
+        )
+        created = issue.get("createdAt") or stamp
+        labels = ["source:github", f"gh:{num}", *names]
+        add_task(num, issue["title"], f"{head}\n\n---\n\n{body}".rstrip() + "\n", kind, priority, labels, created)
+        issue_number[num] = num
+        for p in (3, 4):
+            if f"phase:{p}" in names and p in epic_number:
+                links.add((epic_number[p], "parent_of", num))
+
+    # rows name issues; an issue's title can start with a row's id
+    for r in kept:
+        n = row_number[r["id"]]
+        for ref in sorted({int(x) for x in ISSUE_REF.findall(r["text"])}):
+            if ref in issue_number:
+                names = tasks[ref]["labels"]
+                if "decision" in names:
+                    links.add((ref, "blocks", n))
+                else:
+                    links.add((n, "relates_to", ref))
+    for issue in issues:
+        m = re.match(r"([A-Z]{1,2}\d+(?:\.\d+)?[a-z]?)\b", issue["title"])
+        if m and m.group(1) in row_number:
+            links.add((row_number[m.group(1)], "relates_to", issue["number"]))
+
+    check_acyclic(links)
+
+    lines: list[dict[str, Any]] = []
+    if with_project:
+        lines.append(
+            {
+                "created_at": stamp,
+                "key": PROJECT_KEY,
+                "name": PROJECT_NAME,
+                "next_number": max(tasks) + 1,
+                "record": "project",
+                "repos": [{"by": "remote", "url": REPO_URL}],
+            }
+        )
+    lines.extend(tasks[n] for n in sorted(tasks))
+    order = {"parent_of": 0, "blocks": 1, "relates_to": 2}
+    for a, kind, b in sorted(links, key=lambda e: (order[e[1]], e[0], e[2])):
+        lines.append({"from": tid(a), "kind": kind, "record": "link", "to": tid(b)})
+    return lines
+
+
+def check_acyclic(links: set[tuple[int, str, int]]) -> None:
+    """`blocks` and `parent_of` must form no cycle, and a task has one parent."""
+    parents: dict[int, int] = {}
+    graph: dict[int, list[int]] = {}
+    for a, kind, b in links:
+        if kind == "relates_to":
+            continue
+        if kind == "parent_of":
+            if b in parents:
+                raise BacklogError(f"task {b} has two parents")
+            parents[b] = a
+        graph.setdefault(a, []).append(b)
+    state: dict[int, int] = {}
+
+    def visit(n: int) -> None:
+        state[n] = 1
+        for m in graph.get(n, []):
+            if state.get(m) == 1:
+                raise BacklogError(f"a dependency cycle runs through {n} and {m}")
+            if m not in state:
+                visit(m)
+        state[n] = 2
+
+    for n in list(graph):
+        if n not in state:
+            visit(n)
+
+
+# ---------------------------------------------------------------- the file
+
+
+def dumps(line: dict[str, Any]) -> str:
+    return json.dumps(line, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def line_key(line: dict[str, Any]) -> tuple[str, ...]:
+    kind = line["record"]
+    if kind == "link":
+        return ("link", line["from"], line["kind"], line["to"])
+    if kind == "task":
+        return ("task", line["id"])
+    return (kind, line.get("key", ""))
+
+
+def compare(old: list[dict[str, Any]], new: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[str], list[str]]:
+    """The lines OLD lacks, the ids whose text changed, and the ids OLD has that are gone."""
+    old_by = {line_key(x): x for x in old}
+    new_by = {line_key(x): x for x in new}
+    fresh = [x for x in new if line_key(x) not in old_by]
+    watched = ("title", "body", "kind", "priority", "labels", "files")
+    changed = [
+        k[1]
+        for k, x in new_by.items()
+        if k[0] == "task" and k in old_by and any(x[f] != old_by[k][f] for f in watched)
+    ]
+    gone = [k[1] for k in old_by if k[0] == "task" and k not in new_by]
+    return fresh, sorted(changed), sorted(gone)
+
+
+def read_jsonl(path: str) -> list[dict[str, Any]]:
+    out = []
+    with open(path, encoding="utf-8") as f:
+        for n, line in enumerate(f, 1):
+            if line.strip():
+                try:
+                    out.append(json.loads(line))
+                except json.JSONDecodeError as e:
+                    raise BacklogError(f"{path}:{n}: {e}") from e
+    return out
+
+
+def fetch_issues(limit: int) -> list[dict[str, Any]]:
+    cmd = ["gh", "issue", "list", "--repo", REPO, "--state", "open", "--limit", str(limit),
+           "--json", "number,title,body,labels,createdAt"]
+    try:
+        done = subprocess.run(cmd, check=True, capture_output=True, text=True)
+    except (OSError, subprocess.CalledProcessError) as e:
+        detail = getattr(e, "stderr", "") or str(e)
+        raise BacklogError(f"gh issue list failed: {detail.strip()}") from e
+    issues = json.loads(done.stdout)
+    if len(issues) >= limit:
+        raise BacklogError(f"{len(issues)} open issues is the --limit; raise it")
+    return issues
+
+
+def main(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(
+        prog="backlog-to-muster",
+        description="Write Muster's open issues and unfinished roadmap rows as `muster import` JSONL.",
+    )
+    ap.add_argument("--issues", metavar="FILE", help="`gh issue list --json number,title,body,labels[,createdAt]` output ('-' for stdin); default: ask gh")
+    ap.add_argument("--roadmap", metavar="FILE", help="the roadmap (default: docs/roadmap.md beside this tool's repository)")
+    ap.add_argument("--ids", metavar="FILE", default=REGISTRY, help="the registry of the rows' numbers (default: %(default)s)")
+    ap.add_argument("--check", action="store_true", help="fail instead of adding rows to the registry")
+    ap.add_argument("--done", metavar="ID[,ID...]", default="", help="rows of Phase 3 and later that are done, left out")
+    ap.add_argument("--stamp", default=DEFAULT_STAMP, help="created_at of the rows, epics and project (default: %(default)s)")
+    ap.add_argument("--no-project", action="store_true", help="leave out the project line, for a project made by `muster project add`")
+    ap.add_argument("--since", metavar="OLD.jsonl", help="write only the lines OLD.jsonl lacks; say on stderr what changed or went")
+    ap.add_argument("--out", "-o", metavar="FILE", default="-", help="the JSONL file ('-' for stdout)")
+    ap.add_argument("--limit", type=int, default=500, help="most issues to ask gh for")
+    args = ap.parse_args(argv)
+
+    try:
+        here = os.path.dirname(os.path.abspath(__file__))
+        roadmap_path = args.roadmap or os.path.join(here, "..", "docs", "roadmap.md")
+        with open(roadmap_path, encoding="utf-8") as f:
+            roadmap = parse_roadmap(f.read())
+        if args.issues == "-":
+            issues = json.load(sys.stdin)
+        elif args.issues:
+            with open(args.issues, encoding="utf-8") as f:
+                issues = json.load(f)
+        else:
+            issues = fetch_issues(args.limit)
+        issues = sorted(issues, key=lambda i: i["number"])
+
+        registry = load_registry(args.ids)
+        before = dict(registry)
+        done = {x for x in args.done.split(",") if x}
+        unknown = done - {r["id"] for r in roadmap["rows"]}
+        if unknown:
+            raise BacklogError(f"--done names no row of Phase 3 or later: {', '.join(sorted(unknown))}")
+        lines = build(issues, roadmap, registry, done, args.stamp, with_project=not args.no_project)
+
+        if registry != before:
+            if args.check:
+                raise BacklogError(f"the registry {args.ids} lacks: {', '.join(sorted(set(registry) - set(before)))}")
+            with open(args.ids, "w", encoding="utf-8") as f:
+                json.dump(registry, f, indent=2, sort_keys=True)
+                f.write("\n")
+            print(f"backlog-to-muster: added {len(registry) - len(before)} keys to {args.ids}", file=sys.stderr)
+
+        total = lines
+        if args.since:
+            lines, changed, gone = compare(read_jsonl(args.since), total)
+            print(f"backlog-to-muster: {sum(1 for x in lines if x['record'] == 'task')} new tasks, "
+                  f"{sum(1 for x in lines if x['record'] == 'link')} new links", file=sys.stderr)
+            if changed:
+                print(f"backlog-to-muster: changed since {args.since} (not written; edit them by hand): {', '.join(changed)}", file=sys.stderr)
+            if gone:
+                print(f"backlog-to-muster: no longer open (close them by hand): {', '.join(gone)}", file=sys.stderr)
+        payload = "".join(dumps(x) + "\n" for x in lines)
+        if args.out == "-":
+            sys.stdout.write(payload)
+        else:
+            with open(args.out, "w", encoding="utf-8") as f:
+                f.write(payload)
+        kinds = [x["record"] for x in total]
+        print(
+            f"backlog-to-muster: {kinds.count('task')} tasks ({len(issues)} issues), {kinds.count('link')} links",
+            file=sys.stderr,
+        )
+    except (BacklogError, OSError, ValueError, KeyError) as e:
+        print(f"backlog-to-muster: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

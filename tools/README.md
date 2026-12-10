@@ -1,0 +1,82 @@
+# Tools
+
+Scripts for the repository's own use. Python 3, standard library only, run as `python3 -I`; their tests run in CI's `check` job.
+
+## `backlog-to-muster`
+
+Writes Muster's own backlog as one JSONL file for `muster import`: the open GitHub issues and the roadmap's rows from Phase 3 on that aren't done, as tasks in the project `muster`. It starts Muster's use on itself. GitHub issues stay the source of truth until R1 ([roadmap](../docs/roadmap.md#phase-3-rex-agent-integration)) lands, so a file is a snapshot, not a sync. [`load-backlog`](#load-backlog) puts the file on a server.
+
+```sh
+python3 -I tools/backlog-to-muster -o backlog.jsonl            # asks `gh` for the open issues
+python3 -I tools/backlog-to-muster --issues issues.json ...    # or reads `gh issue list --json number,title,body,labels,createdAt`
+```
+
+### What it writes
+
+The file is Muster's export format, one `ExportLine` per line ([CLI and API](../docs/cli-and-api.md#the-http-api)), which `muster import --from muster` will read once it is built (Phase 4): a `project` line, then `task` lines, then `link` lines, sorted, with sorted keys and no spaces.
+
+| Source | Becomes |
+| --- | --- |
+| An open issue | `muster-<N>` for issue N, so `muster-134` is `gh#134`. The body starts with `gh#N <url>` and a line saying GitHub is the source of truth, then the issue's body. Labels come across with the space after the colon dropped (`phase: 3` is `phase:3`), plus `source:github` and `gh:N` |
+| A roadmap row of Phase 3 or later, not done | `muster-<number from the registry>`, titled `R1: ...`. The body is the row's text, with its lane, role, depends-on and owns, and a link to the row; `files` are the paths its Owns cell names; labels `source:roadmap`, `phase:N`, `roadmap:R1`, `lane:L` (`contract` for a K row) and `role:R` |
+| Phase 4 | Its roadmap has no table, only a sentence that names five tasks (`import`, `graph`, `rex-agent fanout`, the picker's task title, the full-scale load test). Each is a row `P4-import`, `P4-graph`, `P4-fanout`, `P4-picker` and `P4-load`, whose body is that paragraph. The tool fails if the sentence stops naming one. Phase 4's open items (the Jira and Linear ideas, the UI) aren't tasks yet and aren't written |
+| Phase 3 and Phase 4 | An epic each, `muster-1000` and `muster-1001`, labelled `roadmap:phase-N`, the `parent_of` parent of that phase's rows and of its issues (issues labelled `phase: 3` or `phase: 4`). Epics are never ready; close them by hand |
+
+Priorities run from 0 (urgent) to 4:
+
+- An issue is 2, or its finding's: `finding: must-fix` 0, `should-fix` 1, `note` 3. A title saying "not scheduled" is 4.
+- A contract row (K) is 1, since contracts merge first; other Phase 3 rows 2; Phase 4's 3.
+- `decision` stays a label, and an issue with a `decision` label and no `type:` label is a `question`. The kind of the others comes from `type:`: `fix` is `bug`, `refactor`, `ci` and `chore` are `chore`, the rest `task`.
+
+Edges:
+
+- `blocks` from the depends-on column: `K11` in R4's cell is `K11 blocks R4`. A `Gate N` is never an edge: one that has passed (the roadmap says so under "Gate N's status") is satisfied, one that hasn't stays in the body. A row of an earlier phase, or one named by `--done`, is satisfied too. Anything else the column names is an error, so nothing is dropped unseen.
+- Issues the rows name: a `decision` issue `blocks` the row that names it (the row waits for the user's answer); any other issue is `relates_to`, as is an issue whose title starts with a row's id (`R2: ...`, #8).
+- `blocks` and `parent_of` are checked for cycles, and for one parent per task, before anything is written.
+
+### Numbers, and running it twice
+
+Each task has a stable external id, the label that says where it came from: `gh:N` for issue N, `roadmap:R4` for a row, `roadmap:phase-3` for an epic. Its id in the file is stable too:
+
+- Issues keep their GitHub number. An issue numbered 1000 or more is refused.
+- Epics and rows, which GitHub has no number for, take numbers from 1000 up from the registry, [`backlog-to-muster.ids.json`](backlog-to-muster.ids.json), which maps `row:R4` or `epic:phase-3` to its number. A key it doesn't know gets the next free number, and the tool writes it to the registry; a number is never reused, so commit the registry when it changes. `--check` fails instead of writing (to be sure of what you commit).
+- The project's `next_number` is one past the highest, so a task made later with `muster create` won't collide once `import` keeps the file's ids.
+
+The output has no clock in it: a row's `created_at` is `--stamp` (default `2026-12-10T00:00:00Z`) and an issue's is GitHub's `createdAt`. Two runs on one backlog write the same bytes, and `diff old.jsonl new.jsonl` shows what moved.
+
+`--since OLD.jsonl` writes only the lines `OLD.jsonl` doesn't have, to read what a new run adds. On stderr it names the tasks whose title, body, kind, priority, labels or files changed (change them on the server with `muster edit`) and the tasks no longer in the backlog, such as an issue closed since (close them with `muster close`). `load-backlog` wants the whole file, not this output: its links name tasks that are only there.
+
+### Options
+
+| Option | Does |
+| --- | --- |
+| `--issues FILE` | Read the issues from `gh issue list --json number,title,body,labels,createdAt` output (`-` is stdin) instead of calling `gh` |
+| `--roadmap FILE` | The roadmap to read; `docs/roadmap.md` of this repository by default |
+| `--ids FILE`, `--check` | The registry, and refusing to add to it |
+| `--done R1,K11` | Rows already done, left out (the roadmap's tables carry no status), and satisfied for their dependants |
+| `--stamp T` | `created_at` of the rows, epics and project |
+| `--no-project` | Leave out the `project` line |
+| `--since OLD.jsonl` | Write only what `OLD.jsonl` lacks |
+| `-o FILE` | The output; standard output by default |
+
+## `load-backlog`
+
+`muster import` isn't built (roadmap Phase 4): today it exits 1, and `POST /v1/import` answers that it isn't built. `load-backlog` stands in for it for this one file, with `muster project add`, `muster create` and `muster link`, against the server the CLI's `config.toml` names ([Configuration](../docs/operations.md#configuration)). From the repository's checkout:
+
+```sh
+python3 -I tools/backlog-to-muster -o backlog.jsonl
+python3 -I tools/load-backlog backlog.jsonl --dry-run   # reads the server, writes nothing
+python3 -I tools/load-backlog backlog.jsonl
+muster project map muster                               # once: this repository is the project `muster`
+muster ready
+```
+
+- **The server numbers the tasks,** so its ids aren't the file's: GitHub issue 8 may become `muster-1`. Find a task by its label, `muster list --label gh:8`.
+- **Running it again creates nothing twice.** A task whose `gh:` or `roadmap:` label is already in the project is skipped, closed ones included, and so is an edge its task already has. A run that stopped part way is finished by running it again. Don't run two at once.
+- **It never updates or removes.** A task that is there keeps its text, labels and priority, even if the issue or the row has changed, and stays open when its issue has been closed. An edge the roadmap dropped stays, and a task whose issue moved to another phase stays under the epic it has; the loader says so and loads the rest.
+- `created_at` is the time of the load; the format's own times are kept only by `import`.
+- `--muster PATH` (or `MUSTER_BIN`) names the CLI.
+
+## Tests
+
+`python3 -I -B -m unittest discover -s tools -p 'test_*.py' -v`.
