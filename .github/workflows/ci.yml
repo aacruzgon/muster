@@ -42,9 +42,11 @@
 # request starts a run too, in a group per pull request and label, so it cancels neither the
 # push's run nor a run for another label. Until Gate 3, that run is for `breaking`, which
 # `openapi` reads (its "Until Gate 3" block); every other job skips a label change, and so does
-# `openapi` for any other label. A skipped job is renamed, so that it can't stand in for the
-# required check of its name. Nothing here runs on a schedule: the nightly and weekly checks,
-# `cargo deny` against a fresh index among them, are nightly.yml's.
+# `openapi` for any other label. GitHub lists a skipped job under its name's expression, which it
+# doesn't evaluate then (and which would give `check (not run on a label change)` if it did),
+# never under the plain name, so a skipped job can't stand in for the required check of that
+# name. Nothing here runs on a schedule: the nightly and weekly checks, `cargo deny` against a
+# fresh index among them, are nightly.yml's.
 name: CI
 
 on:
@@ -71,8 +73,8 @@ env:
 
 jobs:
   check:
-    name: ${{ contains(fromJSON('["labeled","unlabeled"]'), github.event.action) && 'check (not run on a label change)' || 'check' }}
-    if: ${{ !contains(fromJSON('["labeled","unlabeled"]'), github.event.action) }}
+    name: ${{ github.event.label && 'check (not run on a label change)' || 'check' }}
+    if: ${{ !github.event.label }}
     # Only the two runners labelled heavy build the workspace, so at most two builds run at once.
     runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","muster-ci","heavy"]') }}
     steps:
@@ -154,8 +156,8 @@ jobs:
           RUSTDOCFLAGS: -D warnings
 
   deny:
-    name: ${{ contains(fromJSON('["labeled","unlabeled"]'), github.event.action) && 'deny (not run on a label change)' || 'deny' }}
-    if: ${{ !contains(fromJSON('["labeled","unlabeled"]'), github.event.action) }}
+    name: ${{ github.event.label && 'deny (not run on a label change)' || 'deny' }}
+    if: ${{ !github.event.label }}
     runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","muster-ci"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -183,8 +185,8 @@ jobs:
 
   # The /v1 contract, openapi.yaml (ADR 0002; docs/cli-and-api.md, "The HTTP API").
   openapi:
-    name: ${{ contains(fromJSON('["labeled","unlabeled"]'), github.event.action) && github.event.label.name != 'breaking' && 'openapi (not run on this label change)' || 'openapi' }}
-    if: ${{ !contains(fromJSON('["labeled","unlabeled"]'), github.event.action) || github.event.label.name == 'breaking' }}
+    name: ${{ github.event.label && github.event.label.name != 'breaking' && 'openapi (not run on this label change)' || 'openapi' }}
+    if: ${{ !github.event.label || github.event.label.name == 'breaking' }}
     runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","muster-ci"]') }}
     permissions:
       contents: read
@@ -304,8 +306,8 @@ jobs:
           ./oasdiff "$@" --fail-on WARN
 
   links:
-    name: ${{ contains(fromJSON('["labeled","unlabeled"]'), github.event.action) && 'links (not run on a label change)' || 'links' }}
-    if: ${{ !contains(fromJSON('["labeled","unlabeled"]'), github.event.action) }}
+    name: ${{ github.event.label && 'links (not run on a label change)' || 'links' }}
+    if: ${{ !github.event.label }}
     runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","muster-ci"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
