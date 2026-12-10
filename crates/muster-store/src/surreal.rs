@@ -522,6 +522,17 @@ impl Stmt {
         }
     }
 
+    /// A query whose text the store composed from its own literals and numbers, such as the
+    /// search's statement over however many words it has (`feed::ranked`): nothing a caller
+    /// spells goes into the text, and values still go in as parameters. `Tx::run` checks the
+    /// finished text for schema statements, as it does every query's.
+    pub(crate) fn composed(sql: String) -> Self {
+        Self {
+            sql: Cow::Owned(sql),
+            vars: Vec::new(),
+        }
+    }
+
     /// Binds `param` to `value`.
     #[must_use]
     pub(crate) fn bind(mut self, param: Param, value: impl SurrealValue) -> Self {

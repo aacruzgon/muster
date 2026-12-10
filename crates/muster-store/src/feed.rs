@@ -14,11 +14,13 @@
 //! read goes on from there until it has the commits asked for or both feeds end.
 //!
 //! **Search** (docs/data-model.md, "Search"). Each word is asked of `task_title`, `task_body`
-//! and `note_text` in a query of its own, one per field, and the words' hits are intersected
-//! here. One field per query, and not `title @1@ $word OR body @2@ $word`: 4.0.1 scores a row
-//! the `OR` matched through one field by the other field's partial match too, so for a word the
-//! analyzer splits, such as `p0-2`, a body holding only `p` would count as matched and add to
-//! the rank. A word's matches in a field are then exactly the rows the field's query returns.
+//! and `note_text` in a subquery of its own, one per field, and one statement groups the words'
+//! hits by task, keeps those every word found, ranks them and applies the limit, so `musterd`
+//! reads at most `limit` rows however many tasks a word matches. One field per subquery, and
+//! not `title @1@ $word OR body @2@ $word`: 4.0.1 scores a row the `OR` matched through one
+//! field by the other field's partial match too, so for a word the analyzer splits, such as
+//! `p0-2`, a body holding only `p` would count as matched and add to the rank. A word's matches
+//! in a field are then exactly the rows the field's subquery returns.
 
 use core::num::NonZeroU32;
 use std::collections::{BTreeMap, BTreeSet};
@@ -38,6 +40,10 @@ use crate::read::stored_actor;
 use crate::surreal::{Fail, FeedTable, Param, Stmt, SurrealStore, Tx, from_datetime, to_datetime};
 use crate::{ChangeSet, SearchHit, StoreError, StoreResult};
 
+#[cfg(test)]
+#[path = "search_tests.rs"]
+mod search_tests;
+
 /// A record this module reads that doesn't decode: a bug, reported loudly as the source of
 /// [`StoreError::Unavailable`], except in the change feed, which skips and logs it.
 #[derive(Debug, thiserror::Error)]
@@ -51,6 +57,9 @@ pub(crate) enum BadFeed {
     /// An event whose fields don't fit their types.
     #[error("an event in the change feed that doesn't decode: its {0}")]
     Event(&'static str),
+    /// A search hit's field that is none of `title`, `body` and `notes`.
+    #[error("a search hit matched in a field that isn't a title, a body or notes")]
+    Field,
 }
 
 impl From<BadFeed> for Fail {
@@ -77,7 +86,6 @@ fn task_id(record: &RecordId) -> Result<TaskId, BadFeed> {
 // ---------------------------------------------------------------------------------------------
 
 const WORDS: Param = Param::new("words");
-const WORD: Param = Param::new("word");
 const PROJECT: Param = Param::new("project");
 const FIRST: Param = Param::new("first");
 const PAST: Param = Param::new("past");
@@ -100,69 +108,98 @@ fn task_bound(project: &ProjectKey, number: i64) -> RecordId {
 /// Each word as the `words` analyzer reads it: its terms.
 const ANALYZE: &str = "RETURN array::map($words, |$word| search::analyze('words', $word))";
 
-// One word's matches, one statement per field, in `SearchField`'s order: the task each row
-// matched, and the field's BM25 score for it.
-const WORD_EVERYWHERE: &str = "\
-    SELECT id AS found, search::score(1) AS score FROM task WHERE title @1@ $word; \
-    SELECT id AS found, search::score(1) AS score FROM task WHERE body @1@ $word; \
-    SELECT task AS found, search::score(1) AS score FROM note WHERE body @1@ $word";
-// A task's project is matched through `task_status`, whose first field it is, and a note's
-// through `note_task`: the note's task lies between `task:[key, 0]` and `task:[key, 2^32]`,
-// which holds exactly the project's tasks, since a task number is a `u32` above zero and the
-// key is compared first. Both bounds are index ranges that 4.0.1 intersects with the full-text
-// hits (a `BitmapAnd`), so neither filter waits for every project's hits; on 100,000 tasks a
-// note filter on `record::id(task)[0]` ran after them and cost a project's search ~0.3 s.
-const WORD_IN_PROJECT: &str = "\
-    SELECT id AS found, search::score(1) AS score FROM task \
-    WHERE title @1@ $word AND project = $project; \
-    SELECT id AS found, search::score(1) AS score FROM task \
-    WHERE body @1@ $word AND project = $project; \
-    SELECT task AS found, search::score(1) AS score FROM note \
-    WHERE body @1@ $word AND task > $first AND task < $past";
+/// The most a search returns, as the statement's `LIMIT` reads it.
+const LIMIT: Param = Param::new("limit");
 
-/// One row of a word's query: a task, and one field's score for it.
-#[derive(Debug, SurrealValue)]
-struct HitRow {
-    found: RecordId,
-    score: f64,
-}
-
-/// One word's matches in one task.
-#[derive(Debug, Default)]
-struct WordHit {
-    title: Option<f64>,
-    body: Option<f64>,
-    /// The best score among the task's notes that match.
-    note: Option<f64>,
-}
-
-impl WordHit {
-    fn fields(&self) -> impl Iterator<Item = (SearchField, f64)> {
-        [
-            (SearchField::Title, self.title),
-            (SearchField::Body, self.body),
-            (SearchField::Notes, self.note),
-        ]
-        .into_iter()
-        .filter_map(|(field, score)| score.map(|score| (field, score)))
+/// The search's one statement over `words` words: for each, its matches in titles, in bodies
+/// and in notes, a subquery per field and in that order, each row a task, the field's BM25
+/// score for it (the best of its notes' for notes), the word's place in `$words` and the
+/// field's name. The outer `SELECT` groups every subquery's rows by task, keeps the tasks every
+/// word found, and ranks and cuts them, so only `$limit` rows leave the database.
+///
+/// The text is the store's own: these fragments and each word's place in `$words`, nothing a
+/// caller spells. `@1@` and its `search::score(1)` must be in one `SELECT` the planner can
+/// take to the index, so the subqueries are written out, one set per word, and not mapped over
+/// `$words` in a closure, which 4.0.1 runs as a scan of the whole table (about 1 s on 20,000
+/// tasks). The words' rows go straight into the `GROUP BY`, not through a `LET` array, which
+/// 4.0.1 reads slowly (seconds for 20,000 rows).
+///
+/// `math::sum` folds each task's scores in the order of the subqueries, title, body and notes
+/// for the first word, then the second's: 4.0.1 splits a float fold across workers only when
+/// the merge gives the serial run's answer bit for bit (`exec/planner/placement.rs`), so the
+/// sum is the one the per-word reads added in that order (and 4.0.1's scores are `f32` values
+/// widened, so a few of them sum exactly in any order). `found` breaks ties: a task's id
+/// sorts as `TaskId` does, by project key, then number.
+fn ranked(words: usize, project: Option<&ProjectKey>) -> Stmt {
+    // A project's tasks through `task_status`, whose first field is the project, and its
+    // notes through `note_task`: the note's task lies between `task:[key, 0]` and
+    // `task:[key, 2^32]`, which holds exactly the project's tasks, since a task number is a
+    // `u32` above zero and the key is compared first. Both are index ranges that 4.0.1
+    // intersects with the full-text hits (a `BitmapAnd`), so neither waits for every
+    // project's hits; on 100,000 tasks a note filter on `record::id(task)[0]` ran after them
+    // and cost a project's search ~0.3 s.
+    let (in_tasks, in_notes) = match project {
+        Some(_) => (
+            " AND project = $project",
+            " AND task > $first AND task < $past",
+        ),
+        None => ("", ""),
+    };
+    let sources: Vec<String> = (0..words)
+        .map(|i| {
+            format!(
+                "(SELECT id AS found, search::score(1) AS score, {i} AS word, 'title' AS field \
+                 FROM task WHERE title @1@ $words[{i}]{in_tasks}), \
+                 (SELECT id AS found, search::score(1) AS score, {i} AS word, 'body' AS field \
+                 FROM task WHERE body @1@ $words[{i}]{in_tasks}), \
+                 (SELECT found, math::max(score) AS score, {i} AS word, 'notes' AS field \
+                 FROM (SELECT task AS found, search::score(1) AS score FROM note \
+                 WHERE body @1@ $words[{i}]{in_notes}) GROUP BY found)"
+            )
+        })
+        .collect();
+    let sql = format!(
+        "SELECT found, score, matched FROM \
+         (SELECT found, math::sum(score) AS score, array::group(word) AS found_by, \
+         array::group(field) AS matched FROM {} GROUP BY found) \
+         WHERE array::len(found_by) = array::len($words) \
+         ORDER BY score DESC, found ASC LIMIT $limit",
+        sources.join(", ")
+    );
+    let stmt = Stmt::composed(sql);
+    match project {
+        Some(project) => stmt
+            .bind(PROJECT, crate::meta::project_record(project))
+            .bind(FIRST, task_bound(project, BELOW_FIRST))
+            .bind(PAST, task_bound(project, PAST_LAST)),
+        None => stmt,
     }
 }
 
-/// A task that every word so far has matched.
-#[derive(Debug, Default)]
-struct Found {
-    /// The words' title, body and best-note scores, summed.
-    score: f64,
-    /// Where any of the words matched.
-    matched: BTreeSet<SearchField>,
+/// One ranked hit: a task and where its words matched (`title`, `body`, `notes`). The
+/// statement also returns the summed `score`, which the ranking has used.
+#[derive(Debug, SurrealValue)]
+struct RankedRow {
+    found: RecordId,
+    matched: Vec<String>,
 }
 
-impl Found {
-    fn add(&mut self, word: &WordHit) {
-        for (field, score) in word.fields() {
-            self.score += score;
-            self.matched.insert(field);
-        }
+impl RankedRow {
+    fn hit(self) -> Result<SearchHit, BadFeed> {
+        let matched = self
+            .matched
+            .iter()
+            .map(|field| match field.as_str() {
+                "title" => Ok(SearchField::Title),
+                "body" => Ok(SearchField::Body),
+                "notes" => Ok(SearchField::Notes),
+                _ => Err(BadFeed::Field),
+            })
+            .collect::<Result<BTreeSet<_>, _>>()?;
+        Ok(SearchHit {
+            task: task_id(&self.found)?,
+            matched,
+        })
     }
 }
 
@@ -210,101 +247,37 @@ fn without_punctuation(word: &str) -> String {
         .join(" ")
 }
 
-/// The tasks that `word` matches, in their titles, bodies or notes.
-async fn word_hits(
-    tx: &Tx,
-    project: Option<&ProjectKey>,
-    word: &str,
-) -> Result<BTreeMap<TaskId, WordHit>, Fail> {
-    let stmt = match project {
-        Some(project) => Stmt::new(WORD_IN_PROJECT)
-            .bind(PROJECT, crate::meta::project_record(project))
-            .bind(FIRST, task_bound(project, BELOW_FIRST))
-            .bind(PAST, task_bound(project, PAST_LAST)),
-        None => Stmt::new(WORD_EVERYWHERE),
-    };
-    let mut res = tx.run(stmt.bind(WORD, word.to_owned())).await?;
-    // The statements' order: title, body, notes.
-    let titles: Vec<HitRow> = res.take(0)?;
-    let bodies: Vec<HitRow> = res.take(1)?;
-    let notes: Vec<HitRow> = res.take(2)?;
-    let mut hits: BTreeMap<TaskId, WordHit> = BTreeMap::new();
-    for row in titles {
-        hits.entry(task_id(&row.found)?).or_default().title = Some(row.score);
-    }
-    for row in bodies {
-        hits.entry(task_id(&row.found)?).or_default().body = Some(row.score);
-    }
-    for row in notes {
-        let best = &mut hits.entry(task_id(&row.found)?).or_default().note;
-        *best = Some(best.map_or(row.score, |other| other.max(row.score)));
-    }
-    Ok(hits)
-}
-
 /// [`crate::Store::search`]: the tasks every word of `text` matches somewhere, ranked by the
-/// sum of the words' scores, then by id, at most `limit`.
+/// sum of the words' scores, then by id, at most `limit`, in one statement ([`ranked`]).
 pub(crate) async fn search(
     store: &SurrealStore,
     project: Option<&ProjectKey>,
     text: &SearchText,
     limit: NonZeroU32,
 ) -> StoreResult<Vec<SearchHit>> {
-    let limit = usize::try_from(limit.get()).unwrap_or(usize::MAX);
     store
         .read(|tx| async move {
             let result = async {
                 if let Some(project) = project {
                     known_project(&tx, project).await?;
                 }
-                let mut found: Option<BTreeMap<TaskId, Found>> = None;
-                for word in words(&tx, text).await? {
-                    let hits = word_hits(&tx, project, &word).await?;
-                    let kept = match found.take() {
-                        None => hits
-                            .iter()
-                            .map(|(id, hit)| {
-                                let mut first = Found::default();
-                                first.add(hit);
-                                (id.clone(), first)
-                            })
-                            .collect(),
-                        Some(before) => before
-                            .into_iter()
-                            .filter_map(|(id, mut so_far)| {
-                                so_far.add(hits.get(&id)?);
-                                Some((id, so_far))
-                            })
-                            .collect::<BTreeMap<_, _>>(),
-                    };
-                    // No later word can bring a task back.
-                    let none_left = kept.is_empty();
-                    found = Some(kept);
-                    if none_left {
-                        break;
-                    }
+                let words = words(&tx, text).await?;
+                if words.is_empty() {
+                    return Ok(Vec::new());
                 }
-                Ok(rank(found.unwrap_or_default(), limit))
+                let stmt = ranked(words.len(), project)
+                    .bind(WORDS, words)
+                    .bind(LIMIT, i64::from(limit.get()));
+                let rows: Vec<RankedRow> = tx.run(stmt).await?.take(0)?;
+                Ok(rows
+                    .into_iter()
+                    .map(RankedRow::hit)
+                    .collect::<Result<_, _>>()?)
             }
             .await;
             (tx, result)
         })
         .await
-}
-
-/// The hits, highest score first, then by task id; the limit applies after the ranking.
-fn rank(found: BTreeMap<TaskId, Found>, limit: usize) -> Vec<SearchHit> {
-    // A `BTreeMap` yields ids in order, and the sort is stable, so ties stay in id order.
-    let mut ranked: Vec<(TaskId, Found)> = found.into_iter().collect();
-    ranked.sort_by(|(_, a), (_, b)| b.score.total_cmp(&a.score));
-    ranked
-        .into_iter()
-        .take(limit)
-        .map(|(task, found)| SearchHit {
-            task,
-            matched: found.matched,
-        })
-        .collect()
 }
 
 // ---------------------------------------------------------------------------------------------
