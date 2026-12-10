@@ -59,7 +59,7 @@ hex = "0.4.3"
 anyhow = "1.0.105"
 
 # CLI: blocking HTTP with no TLS, since musterd is plain HTTP on the tailnet (N9: under 20 ms).
-ureq = { version = "3.5.2", default-features = false, features = ["json"] }
+ureq = { version = "3.5.2", default-features = false, features = ["json", "rustls", "platform-verifier"] }
 
 # Tests.
 proptest = "1.12.0"

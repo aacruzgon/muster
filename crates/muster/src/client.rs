@@ -31,6 +31,7 @@ use muster_core::{AgentId, AgentKind, ExitCode, IdempotencyKey};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use ureq::http;
+use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 
 use crate::config::{MachineToken, ServerUrl};
 
@@ -136,6 +137,12 @@ impl Client {
             .max_redirects(0)
             .max_redirects_will_error(false)
             .proxy(None)
+            .tls_config(
+                TlsConfig::builder()
+                    .provider(TlsProvider::Rustls)
+                    .root_certs(RootCerts::PlatformVerifier)
+                    .build(),
+            )
             .user_agent(format!("muster/{CLI_VERSION}"))
             .build();
         Self {
