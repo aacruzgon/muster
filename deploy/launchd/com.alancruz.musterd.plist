@@ -45,6 +45,10 @@
     <key>XDG_RUNTIME_DIR</key>
     <string>__HOME__/.local/run</string>
   </dict>
+  <!-- Not loaded at login from ~/Library/LaunchAgents: the fallback runs only while the PC is
+       out of service. `launchctl enable gui/<uid>/<label>` overrides this, then bootstrap. -->
+  <key>Disabled</key>
+  <true/>
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>

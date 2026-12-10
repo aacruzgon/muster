@@ -20,7 +20,8 @@
 #      (mode 600, in a mode 700 directory: launchd has no LoadCredential=);
 #   4. ~/.local/run (mode 700), the XDG_RUNTIME_DIR the plist gives musterd;
 #   5. the two plists in ~/Library/LaunchAgents, with __HOME__ replaced, checked with
-#      plutil, and not loaded;
+#      plutil, and not loaded: they carry Disabled, so launchd doesn't load them at login
+#      either until `launchctl enable` (printed at the end);
 #   6. a check that launchd's PATH for musterd finds `tailscale` (issue #27).
 set -euo pipefail
 
@@ -177,9 +178,13 @@ fi
 [[ -x "$HOME/.local/bin/musterd" ]] || note "WARNING: no ~/.local/bin/musterd yet: cargo xtask deploy installs it"
 
 say "Done. The fallback is installed, not running. To run it while the PC is out of service:"
+note "launchctl enable gui/$(id -u)/com.alancruz.muster-surreal"
 note "launchctl bootstrap gui/$(id -u) $AGENTS/com.alancruz.muster-surreal.plist"
 note "sudo $HOME/.local/bin/musterd --config $CONF/musterd.toml admin define-users"
 note "restore the last export (docs/backup-and-recovery.md), then:"
 note "XDG_RUNTIME_DIR=$HOME/.local/run $HOME/.local/bin/musterd --config $CONF/musterd.toml admin migrate"
+note "launchctl enable gui/$(id -u)/com.alancruz.musterd"
 note "launchctl bootstrap gui/$(id -u) $AGENTS/com.alancruz.musterd.plist"
 note "and point each client's config.toml server at the Mac's address."
+note "When the PC is back: launchctl bootout gui/$(id -u)/<label>, then launchctl disable gui/$(id -u)/<label>,"
+note "for com.alancruz.musterd and com.alancruz.muster-surreal (the plists' Disabled keeps them from loading at login)."
