@@ -516,12 +516,25 @@ impl CliWhoIs {
 
 impl WhoIs for CliWhoIs {
     async fn whois(&self, peer: SocketAddr) -> Result<Peer, WhoIsError> {
+        self.whois_at(peer, Instant::now).await
+    }
+}
+
+impl CliWhoIs {
+    /// [`WhoIs::whois`] with the cache's clock given, so tests can step it. The lock is
+    /// never held across the client's run: a slow answer for one peer doesn't hold up the
+    /// others.
+    async fn whois_at(
+        &self,
+        peer: SocketAddr,
+        now: impl Fn() -> Instant,
+    ) -> Result<Peer, WhoIsError> {
         let ip = peer.ip();
         if let Some(cached) = self
             .cache
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .get(ip, Instant::now())
+            .get(ip, now())
         {
             return Ok(cached);
         }
@@ -532,7 +545,7 @@ impl WhoIs for CliWhoIs {
             self.cache
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .insert(ip, found.clone(), Instant::now());
+                .insert(ip, found.clone(), now());
         }
         outcome
     }
@@ -1560,23 +1573,32 @@ mod tests {
             Some(peer_c.clone())
         );
 
-        // Updating an existing key at capacity does not evict the other live entry.
-        cache.insert(ip(2), peer_b.clone(), t0 + Duration::from_secs(3));
+        // Updating an existing key at capacity does not evict the other live entry. ip(3)
+        // is the later of the two to expire, so evicting the soonest would drop ip(2).
+        cache.insert(ip(3), peer_c.clone(), t0 + Duration::from_secs(3));
         assert_eq!(cache.entries.len(), 2);
         assert_eq!(
-            cache.get(ip(3), t0 + Duration::from_secs(3)),
-            Some(peer_c.clone())
+            cache.get(ip(2), t0 + Duration::from_secs(3)),
+            Some(peer_b.clone())
         );
 
-        // Expired entries are pruned before evicting a live one: at t0 + 7s, ip(3) (expires
-        // at t0 + 7s) is expired while ip(2) (expires at t0 + 8s) is still live.
+        // Expired entries are pruned before evicting a live one: at t0 + 7s, ip(2) (expires
+        // at t0 + 6s) is expired while ip(3) (expires at t0 + 8s) is still live.
         cache.insert(ip(1), peer_a.clone(), t0 + Duration::from_secs(7));
         assert_eq!(cache.entries.len(), 2);
-        assert_eq!(cache.get(ip(2), t0 + Duration::from_secs(7)), Some(peer_b));
+        assert_eq!(cache.get(ip(3), t0 + Duration::from_secs(7)), Some(peer_c));
         assert_eq!(
             cache.get(ip(1), t0 + Duration::from_secs(7)),
             Some(peer_a.clone())
         );
+
+        // A full cache of expired entries is emptied, not trimmed by one.
+        let mut stale = PeerCache::new(ttl, 3);
+        for last in 1..=3 {
+            stale.insert(ip(last), peer_a.clone(), t0);
+        }
+        stale.insert(ip(4), peer_b, t0 + ttl);
+        assert_eq!(stale.entries.len(), 1);
 
         // Zero TTL or zero capacity disables caching.
         let mut no_ttl = PeerCache::new(Duration::ZERO, 8);
@@ -1737,7 +1759,7 @@ esac"#,
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn the_cli_client_re_queries_after_ttl_expires() {
+    async fn the_cli_client_asks_again_at_the_default_ttl_and_keeps_256_peers() {
         let dir = tempfile::tempdir().unwrap();
         let count_file = dir.path().join("calls");
         let script = write_script(
@@ -1751,19 +1773,52 @@ printf '{{"Node": {{"ComputedName": "call-%s", "User": 1001}}}}\n' "$n""#,
             ),
         );
 
-        let ttl = Duration::from_millis(200);
-        let whois = CliWhoIs::with_cache(&script, ttl, 16);
+        // `new`, so the defaults are what is tested; the clock is stepped by hand.
+        let whois = CliWhoIs::new(&script);
+        let ttl = CliWhoIs::DEFAULT_CACHE_TTL;
+        assert_eq!(ttl, Duration::from_secs(5), "docs/security.md says 5 s");
+        let t0 = Instant::now();
+        let clock = std::cell::Cell::new(t0);
+        let now = || clock.get();
         let addr: SocketAddr = "100.120.115.53:1000".parse().unwrap();
 
-        assert_eq!(whois.whois(addr).await.unwrap().computed_name, "call-1");
+        assert_eq!(
+            whois.whois_at(addr, now).await.unwrap().computed_name,
+            "call-1"
+        );
         assert_eq!(call_count(&count_file), 1);
-
-        tokio::time::sleep(Duration::from_millis(250)).await;
-
-        assert_eq!(whois.whois(addr).await.unwrap().computed_name, "call-2");
+        // Just before the TTL ends, the answer is still the cached one.
+        clock.set(t0 + ttl.checked_sub(Duration::from_nanos(1)).unwrap());
+        assert_eq!(
+            whois.whois_at(addr, now).await.unwrap().computed_name,
+            "call-1"
+        );
+        assert_eq!(call_count(&count_file), 1);
+        // At the instant it ends, the client is asked again, and its answer is kept.
+        clock.set(t0 + ttl);
+        assert_eq!(
+            whois.whois_at(addr, now).await.unwrap().computed_name,
+            "call-2"
+        );
         assert_eq!(call_count(&count_file), 2);
-        assert_eq!(whois.whois(addr).await.unwrap().computed_name, "call-2");
+        clock.set(t0 + ttl + Duration::from_secs(1));
+        assert_eq!(
+            whois.whois_at(addr, now).await.unwrap().computed_name,
+            "call-2"
+        );
         assert_eq!(call_count(&count_file), 2);
+
+        // The default bound: 257 live peers leave 256 in the cache.
+        let mut cache = whois.cache.lock().unwrap();
+        for n in 0..=256_u16 {
+            let [hi, lo] = n.to_be_bytes();
+            let peer = Peer {
+                computed_name: format!("node-{n}"),
+                user: Some(OWNER),
+            };
+            cache.insert(IpAddr::from([100, 64, hi, lo]), peer, t0 + ttl);
+        }
+        assert_eq!(cache.entries.len(), 256);
     }
 
     #[cfg(unix)]
