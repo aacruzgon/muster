@@ -23,14 +23,17 @@
 
 use jiff::Timestamp;
 use muster_core::{
-    Agent, AgentId, InvariantViolation, Machine, Project, ProjectKey, ProjectName,
+    Agent, AgentId, InvariantViolation, Machine, NoticeKind, Project, ProjectKey, ProjectName,
     ProjectNameError, RemoteError, RepoMatch, RepoRemote, Subscription, TaskNumber,
 };
 use serde::{Deserialize, Serialize};
 use surrealdb::types::{Array, Datetime, RecordId, Value};
 
 use crate::surreal::{Fail, Param, Stmt, SurrealStore, Tx, from_datetime, to_datetime};
-use crate::{AgentReport, Missing, Respond, StoreError, StoreResult, WriteContext, Written};
+use crate::{
+    AgentReport, Missing, NotImplemented, PendingTask, Respond, StoreError, StoreResult,
+    WriteContext, Written,
+};
 
 const ID: Param = Param::new("id");
 const PROJECT: Param = Param::new("project");
@@ -413,12 +416,27 @@ fn subscription_record(agent: &AgentId, project: Option<&ProjectKey>) -> RecordI
 
 /// [`crate::Store::subscribe`]. A project that doesn't exist is [`Missing::Project`], as in
 /// the in-memory store.
+///
+/// Until R4's `0004_notices.surql` widens the stored `notices` set, it holds only the four
+/// kinds of the first schema, so a subscription that names `claimed` or `health` is
+/// answered as [`NotImplemented`] (an unavailable store, 503) before the database is
+/// touched, rather than as the database's refusal of the value.
 pub(crate) async fn subscribe(
     store: &SurrealStore,
     ctx: &WriteContext,
     subscription: Subscription,
     respond: Respond<'_, Subscription>,
 ) -> StoreResult<Written<Subscription>> {
+    if subscription
+        .notices
+        .iter()
+        .any(|k| matches!(k, NoticeKind::Claimed | NoticeKind::Health))
+    {
+        return Err(StoreError::Unavailable(Box::new(NotImplemented {
+            task: PendingTask::R4,
+            operation: "subscribe to claimed or health",
+        })));
+    }
     let wanted = &subscription;
     store
         .write_once(ctx, respond, |tx| async move {
