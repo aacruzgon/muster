@@ -133,6 +133,9 @@ pub(crate) struct Backups {
 pub(crate) enum Restore {
     Passed,
     Failed,
+    /// The run took no export, because the database stayed busy or the run was stopped, so
+    /// nothing was tested.
+    NotRun,
 }
 
 #[derive(Debug, Deserialize)]
@@ -246,7 +249,8 @@ async fn read_manifests(directory: &Path) -> std::io::Result<Backups> {
         if manifest.kind != "surql" {
             continue;
         }
-        if latest.is_none_or(|at| manifest.time > at) {
+        // An hour with no restore test says nothing about the last one that ran.
+        if manifest.restore_test != Restore::NotRun && latest.is_none_or(|at| manifest.time > at) {
             latest = Some(manifest.time);
             backups.latest_test = Some(manifest.restore_test);
         }
@@ -587,6 +591,45 @@ mod tests {
             Some("2026-12-09T12:00:00Z".parse().unwrap())
         );
         assert_eq!(found.last_export, found.last_pass);
+    }
+
+    #[tokio::test]
+    async fn a_not_run_hour_is_a_missed_one_and_hides_no_earlier_result() {
+        // As `muster-backup` writes them (deploy/backup/README.md): a busy database's
+        // manifest, and a stopped run's, which has only what the run had learnt.
+        let busy = r#"{"error":"database busy, export not taken: the task and event counts moved during all 3 attempts","events":123,"file":null,"kind":"surql","restore_test":"not_run","schema_version":2,"sha256":null,"surrealdb_version":"4.0.1","tasks":42,"time":"2026-12-09T14:00:00Z"}"#;
+        let stopped = r#"{"error":"stopped by SIGTERM before the export was finished","file":null,"kind":"surql","restore_test":"not_run","sha256":null,"time":"2026-12-09T15:00:00Z"}"#;
+        let passed = r#"{"kind":"surql","time":"2026-12-09T12:00:00Z","restore_test":"passed","file":"muster-20261209T120000Z.surql.zst.age"}"#;
+        let failed =
+            r#"{"kind":"surql","time":"2026-12-09T13:00:00Z","restore_test":"failed","file":null}"#;
+        let passed_at = Some("2026-12-09T12:00:00Z".parse().unwrap());
+
+        let dir = tempfile::tempdir().unwrap();
+        let write = |stamp: &str, content: &str| {
+            let name = format!("muster-20261209T{stamp}Z.manifest.json");
+            std::fs::write(dir.path().join(name), content).unwrap();
+        };
+        write("140000", busy);
+        write("150000", stopped);
+        // Hours with no export are all there is: nothing passed and nothing was tested.
+        let found = read_manifests(dir.path()).await.unwrap();
+        assert_eq!(
+            (found.last_export, found.last_pass, found.latest_test),
+            (None, None, None)
+        );
+
+        // The last export stays the passed one, so its age keeps growing.
+        write("120000", passed);
+        let found = read_manifests(dir.path()).await.unwrap();
+        assert_eq!(found.last_export, passed_at);
+        assert_eq!(found.last_pass, passed_at);
+        assert_eq!(found.latest_test, Some(Restore::Passed));
+
+        // A failed restore test is still the last test after two hours without one.
+        write("130000", failed);
+        let found = read_manifests(dir.path()).await.unwrap();
+        assert_eq!(found.last_export, passed_at);
+        assert_eq!(found.latest_test, Some(Restore::Failed));
     }
 
     #[test]
