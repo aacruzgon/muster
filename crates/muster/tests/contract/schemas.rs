@@ -2,7 +2,7 @@
 
 use serde_json::json;
 
-use super::cases::GOLDENS;
+use super::cases::{EXPORT_GOLDEN, GOLDENS};
 use super::golden;
 use super::rig::Rig;
 use super::validate::validate;
@@ -18,6 +18,19 @@ fn every_golden_is_valid_against_the_schema_its_command_prints() {
         let golden = golden::read(name);
         check(schema, &golden)
             .unwrap_or_else(|e| panic!("{name} against `muster schema {schema}`: {e}"));
+    }
+    for (i, line) in golden::read_lines(EXPORT_GOLDEN).iter().enumerate() {
+        check("export", line)
+            .unwrap_or_else(|e| panic!("export line {i} against `muster schema export`: {e}"));
+        let mut extra = line.clone();
+        extra
+            .as_object_mut()
+            .unwrap()
+            .insert("undeclared".into(), json!(1));
+        check("export", &extra).unwrap_or_else(|e| panic!("export line {i} with extra field: {e}"));
+        let mut missing_record = line.clone();
+        missing_record.as_object_mut().unwrap().remove("record");
+        assert!(check("export", &missing_record).is_err());
     }
 }
 

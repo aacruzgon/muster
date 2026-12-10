@@ -105,6 +105,9 @@ impl Store for StatusOnly {
     async fn show(&self, _: &TaskId) -> StoreResult<TaskSnapshot> {
         self.other()
     }
+    async fn export(&self) -> StoreResult<muster_store::ExportSnapshot> {
+        self.other()
+    }
     async fn create_task(
         &self,
         _: &WriteContext,

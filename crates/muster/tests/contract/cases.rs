@@ -11,6 +11,10 @@ use super::validate::validate;
 /// own.
 pub(super) const SCHEMA_GOLDEN: &str = "schema";
 
+/// The golden of `muster export`, which prints JSONL (one `ExportLine` per line) rather
+/// than one JSON document.
+pub(super) const EXPORT_GOLDEN: &str = "export";
+
 /// Every golden but that: its name, the schema its document has, and the exit code.
 pub(super) const GOLDENS: &[(&str, &str, i32)] = &GOLDEN_TABLE;
 
@@ -281,6 +285,46 @@ fn schema() {
     let doc: Value = serde_json::from_str(&run.stdout).unwrap();
     assert_eq!(doc, muster::commands::schema::document("claim").unwrap());
     golden::check(SCHEMA_GOLDEN, &doc);
+}
+
+/// `muster export` prints one `ExportLine` JSON object per line (JSONL), with or without
+/// `--json`, and never carries a claim token.
+#[test]
+fn export() {
+    let r = Rig::new();
+    two_tasks(&r);
+    r.init_repo("git@github.com:aacruzgon/uwb.git");
+    r.json(&["project", "map", "uwb"]);
+    let token = r.claim("w-1", "uwb-1");
+    r.json(&["link", "uwb-1", "blocks", "uwb-2"]);
+    r.run_with(
+        &["--json", "note", "uwb-1", "--kind", "finding"],
+        "It drops frames.",
+        &[],
+    )
+    .document();
+
+    let run = r.run(&["export"]);
+    assert_eq!(run.code, 0, "{run:?}");
+    assert!(run.stderr.is_empty(), "{run:?}");
+    assert!(!run.stdout.contains(&token), "claim token leaked");
+    assert!(run.stdout.ends_with('\n'), "{:?}", run.stdout);
+
+    let json_run = r.run(&["--json", "export"]);
+    assert_eq!(json_run.code, 0, "{json_run:?}");
+    assert_eq!(json_run.stdout, run.stdout);
+
+    let doc = muster::commands::schema::document("export").unwrap();
+    let root = serde_json::json!({"$ref": doc["$ref"]});
+    let mut lines = Vec::new();
+    for raw in run.stdout.lines() {
+        let value: Value = serde_json::from_str(raw).unwrap();
+        validate(&doc, &root, &value)
+            .unwrap_or_else(|e| panic!("export against `muster schema export`: {e}\n{value}"));
+        lines.push(golden::redact(&value));
+    }
+    assert_eq!(lines.len(), 5, "{lines:?}");
+    golden::check_lines(EXPORT_GOLDEN, &lines);
 }
 
 fn problem_headers(more: &[(&'static str, &'static str)]) -> Vec<(&'static str, &'static str)> {

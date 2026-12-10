@@ -1,0 +1,895 @@
+#!/usr/bin/env python3
+"""Hourly Muster backup job (roadmap B1; docs/backup-and-recovery.md).
+
+Steps performed on each run:
+  1. Export muster/main as `muster_backup` (database viewer) with `--users false`
+     over HTTP (`http://127.0.0.1:8000`, never `ws://`).
+  2. Run `musterd admin restore-test` against the plaintext export and its
+     preliminary manifest (importing as root into a throwaway in-memory server
+     and running `verify`). A failed check leaves previous good exports intact,
+     writes a failed manifest so `muster doctor` fails, and exits non-zero.
+  3. Compress the plaintext export with `zstd` and encrypt it with `age` to the
+     configured public key (only the public key lives on the PC), compute its
+     SHA-256, and atomically move the archive and its passed manifest into the
+     export directory.
+  4. Once per UTC day (unless `MUSTER_DAILY_JSONL=0`), run `muster export`,
+     compress with `zstd`, encrypt with `age`, and write the encrypted daily
+     JSONL copy and its manifest beside the hourly exports.
+  5. Prune old managed exports by age against the current clock: keep hourly
+     exports within `MUSTER_RETENTION_HOURLY` hours (default 48) and the newest
+     passed export per UTC day within `MUSTER_RETENTION_DAILY` days (default 30),
+     plus daily JSONL copies within `MUSTER_RETENTION_DAILY` days. Pre-migration
+     exports (`pre-migrate-*.surql`), archives (`archive-*`), directories,
+     symlinks and unrelated files are untouched.
+"""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import urllib.error
+import urllib.request
+
+NAMESPACE = "muster"
+DATABASE = "main"
+BACKUP_USER = "muster_backup"
+PINNED_SURREAL_VERSION = "4.0.1"
+MAX_EXPORT_ATTEMPTS = 3
+
+HOURLY_ARCHIVE_RE = re.compile(r"^muster-(\d{8}T\d{6}Z)\.surql\.zst\.age$")
+HOURLY_MANIFEST_RE = re.compile(r"^muster-(\d{8}T\d{6}Z)\.manifest\.json$")
+DAILY_ARCHIVE_RE = re.compile(r"^muster-daily-(\d{8})\.jsonl\.zst\.age$")
+DAILY_MANIFEST_RE = re.compile(r"^muster-daily-(\d{8})\.manifest\.json$")
+HEX_SECRET_RE = re.compile(r"[0-9a-fA-F]{64,}")
+AGE_RECIPIENT_RE = re.compile(r"^age1[0-9a-z]{50,}$")
+
+
+class BackupError(Exception):
+    """Any configuration, export, verification, encryption or retention failure."""
+
+
+@dataclass(frozen=True)
+class Config:
+    export_dir: Path
+    age_recipient: str
+    retention_hourly: int
+    retention_daily: int
+    surreal_endpoint: str
+    surreal_bin: str
+    musterd_bin: str
+    muster_bin: str
+    age_bin: str
+    zstd_bin: str
+    pass_file: Path
+    daily_jsonl: bool
+
+
+def parse_utc_timestamp(text: str) -> datetime:
+    """Parses an RFC 3339 UTC timestamp into a timezone-aware UTC datetime."""
+    normalized = text.strip()
+    if normalized.endswith(("Z", "z")):
+        normalized = normalized[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(normalized)
+    except ValueError as err:
+        raise BackupError(f"invalid timestamp {text!r}: {err}") from err
+    if dt.tzinfo is None:
+        raise BackupError(f"timestamp {text!r} must include a timezone offset or Z")
+    return dt.astimezone(timezone.utc)
+
+
+def format_rfc3339(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def format_stamp(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+
+
+def parse_stamp(stamp: str) -> datetime:
+    return datetime.strptime(stamp, "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
+
+
+def redact_tokens(text: str) -> str:
+    """Redacts any run of 64+ hex digits (claim tokens, token hashes)."""
+    return HEX_SECRET_RE.sub("<redacted>", text)
+
+
+def validate_recipient(recipient: str) -> str:
+    recipient = recipient.strip()
+    if not recipient:
+        raise BackupError("MUSTER_AGE_RECIPIENT must be set to an age public key")
+    if recipient.startswith("AGE-SECRET-KEY-"):
+        raise BackupError(
+            "MUSTER_AGE_RECIPIENT holds a secret key; only the public key may be on the PC"
+        )
+    if not AGE_RECIPIENT_RE.match(recipient):
+        raise BackupError(
+            f"MUSTER_AGE_RECIPIENT does not look like an age public key (expected age1...)"
+        )
+    return recipient
+
+
+def validate_http_endpoint(url: str) -> str:
+    url = url.strip().rstrip("/")
+    if not url.startswith("http://"):
+        raise BackupError(
+            f"MUSTER_SURREAL_ENDPOINT must use http:// (got {url!r}); "
+            "SurrealDB 4.0.1 refuses export over ws://"
+        )
+    authority = url[len("http://") :]
+    if not authority or "/" in authority or "@" in authority or ":" not in authority:
+        raise BackupError(f"MUSTER_SURREAL_ENDPOINT must be http://host:port (got {url!r})")
+    host, port_str = authority.rsplit(":", 1)
+    try:
+        port = int(port_str)
+    except ValueError as err:
+        raise BackupError(f"invalid port in MUSTER_SURREAL_ENDPOINT {url!r}") from err
+    if not host or not (1 <= port <= 65535):
+        raise BackupError(f"invalid host or port in MUSTER_SURREAL_ENDPOINT {url!r}")
+    return url
+
+
+def parse_positive_int(name: str, raw: str) -> int:
+    try:
+        value = int(raw.strip())
+    except ValueError as err:
+        raise BackupError(f"{name} must be a positive integer (got {raw!r})") from err
+    if value < 1:
+        raise BackupError(f"{name} must be >= 1 (got {value})")
+    return value
+
+
+def read_password_file(path: Path) -> str:
+    """Reads a Muster database password file per docs/security.md#surrealdb-credentials.
+
+    Requires UTF-8, regular file, no group/other permission bits, drops at most one
+    trailing LF or CRLF, and refuses an empty result or any remaining control character.
+    """
+    try:
+        st = path.stat()
+    except OSError as err:
+        raise BackupError(f"cannot stat password file {path}: {err}") from err
+    if not stat.S_ISREG(st.st_mode):
+        raise BackupError(f"password file {path} is not a regular file")
+    mode = stat.S_IMODE(st.st_mode)
+    if mode & 0o077:
+        raise BackupError(
+            f"password file {path} has mode {oct(mode)}; group and other permissions must be 0"
+        )
+    try:
+        raw = path.read_bytes()
+    except OSError as err:
+        raise BackupError(f"cannot read password file {path}: {err}") from err
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as err:
+        raise BackupError(f"password file {path} is not valid UTF-8") from err
+    if text.endswith("\r\n"):
+        text = text[:-2]
+    elif text.endswith("\n"):
+        text = text[:-1]
+    if not text:
+        raise BackupError(f"password file {path} is empty")
+    for ch in text:
+        code = ord(ch)
+        if code < 0x20 or code == 0x7F:
+            raise BackupError(f"password file {path} contains a control character")
+    return text
+
+
+def default_bin(candidates: list[Path], fallback: str) -> str:
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
+    return fallback
+
+
+def load_config(env: dict[str, str] | None = None) -> Config:
+    source = os.environ if env is None else env
+    home = Path(source.get("HOME") or str(Path.home()))
+
+    raw_export_dir = source.get("MUSTER_EXPORT_DIR", "").strip()
+    if raw_export_dir:
+        export_dir = Path(os.path.expanduser(raw_export_dir))
+        if not export_dir.is_absolute():
+            export_dir = home / export_dir
+    else:
+        export_dir = home / ".local" / "share" / "muster" / "exports"
+
+    recipient = validate_recipient(source.get("MUSTER_AGE_RECIPIENT", ""))
+    retention_hourly = parse_positive_int(
+        "MUSTER_RETENTION_HOURLY", source.get("MUSTER_RETENTION_HOURLY", "48")
+    )
+    retention_daily = parse_positive_int(
+        "MUSTER_RETENTION_DAILY", source.get("MUSTER_RETENTION_DAILY", "30")
+    )
+    surreal_endpoint = validate_http_endpoint(
+        source.get("MUSTER_SURREAL_ENDPOINT", "http://127.0.0.1:8000")
+    )
+
+    surreal_bin = source.get("MUSTER_SURREAL_BIN", "").strip() or default_bin(
+        [Path(f"/opt/muster/surreal-{PINNED_SURREAL_VERSION}")], "surreal"
+    )
+    musterd_bin = source.get("MUSTER_MUSTERD_BIN", "").strip() or default_bin(
+        [home / ".local" / "bin" / "musterd"], "musterd"
+    )
+    muster_bin = source.get("MUSTER_MUSTER_BIN", "").strip() or default_bin(
+        [home / ".local" / "bin" / "muster"], "muster"
+    )
+    age_bin = source.get("MUSTER_AGE_BIN", "").strip() or "age"
+    zstd_bin = source.get("MUSTER_ZSTD_BIN", "").strip() or "zstd"
+
+    raw_pass = source.get("MUSTER_BACKUP_PASS_FILE", "").strip()
+    if raw_pass:
+        pass_file = Path(os.path.expanduser(raw_pass))
+    elif source.get("CREDENTIALS_DIRECTORY", "").strip():
+        pass_file = Path(source["CREDENTIALS_DIRECTORY"]) / "backup.pass"
+    else:
+        pass_file = home / ".config" / "muster" / "backup.pass"
+
+    daily_raw = source.get("MUSTER_DAILY_JSONL", "1").strip().lower()
+    if daily_raw in ("1", "true", "yes"):
+        daily_jsonl = True
+    elif daily_raw in ("0", "false", "no"):
+        daily_jsonl = False
+    else:
+        raise BackupError(f"MUSTER_DAILY_JSONL must be 0 or 1 (got {daily_raw!r})")
+
+    return Config(
+        export_dir=export_dir,
+        age_recipient=recipient,
+        retention_hourly=retention_hourly,
+        retention_daily=retention_daily,
+        surreal_endpoint=surreal_endpoint,
+        surreal_bin=surreal_bin,
+        musterd_bin=musterd_bin,
+        muster_bin=muster_bin,
+        age_bin=age_bin,
+        zstd_bin=zstd_bin,
+        pass_file=pass_file,
+        daily_jsonl=daily_jsonl,
+    )
+
+
+def _http_request(
+    url: str,
+    *,
+    method: str = "GET",
+    headers: dict[str, str] | None = None,
+    body: bytes | None = None,
+    timeout: float = 30.0,
+) -> bytes:
+    req = urllib.request.Request(url, data=body, headers=headers or {}, method=method)
+    # Never route loopback SurrealDB credentials through an environment HTTP proxy.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            return resp.read()
+    except urllib.error.HTTPError as err:
+        raise BackupError(f"{method} {url} failed with HTTP {err.code}") from err
+    except urllib.error.URLError as err:
+        raise BackupError(f"cannot reach SurrealDB at {url}: {err.reason}") from err
+
+
+def fetch_surreal_version(endpoint: str) -> str:
+    raw = _http_request(f"{endpoint}/version").decode("utf-8", errors="replace").strip()
+    if raw.startswith("surrealdb-"):
+        return raw[len("surrealdb-") :]
+    if not raw:
+        raise BackupError(f"{endpoint}/version returned an empty response")
+    return raw
+
+
+def signin_viewer(endpoint: str, password: str) -> str:
+    payload = json.dumps(
+        {"ns": NAMESPACE, "db": DATABASE, "user": BACKUP_USER, "pass": password}
+    ).encode("utf-8")
+    raw = _http_request(
+        f"{endpoint}/signin",
+        method="POST",
+        headers={"Accept": "application/json", "Content-Type": "application/json"},
+        body=payload,
+    )
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as err:
+        raise BackupError("unexpected JSON from SurrealDB /signin") from err
+    token = data.get("token")
+    if not isinstance(token, str) or not token:
+        raise BackupError("SurrealDB /signin did not return a token")
+    return token
+
+
+def _extract_group_all_count(statement: dict[str, object], table: str) -> int:
+    if statement.get("status") != "OK":
+        raise BackupError(f"SurrealDB count query on {table} failed: {statement.get('result')}")
+    result = statement.get("result")
+    if result == []:
+        return 0
+    if isinstance(result, list) and len(result) == 1 and isinstance(result[0], dict):
+        n = result[0].get("n")
+        if isinstance(n, int) and not isinstance(n, bool) and n >= 0:
+            return n
+    raise BackupError(f"unexpected count result for {table}: {result!r}")
+
+
+def query_counts(endpoint: str, token: str) -> tuple[int, int, int]:
+    """Returns (schema_version, tasks, events) from SurrealDB as muster_backup."""
+    query = (
+        "SELECT VALUE record::id(id) FROM schema_migration; "
+        "SELECT count() AS n FROM task GROUP ALL; "
+        "SELECT count() AS n FROM event GROUP ALL;"
+    )
+    raw = _http_request(
+        f"{endpoint}/sql",
+        method="POST",
+        headers={
+            "Accept": "application/json",
+            "Content-Type": "text/plain",
+            "Authorization": f"Bearer {token}",
+            "Surreal-NS": NAMESPACE,
+            "Surreal-DB": DATABASE,
+        },
+        body=query.encode("utf-8"),
+    )
+    try:
+        statements = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as err:
+        raise BackupError("unexpected JSON from SurrealDB /sql") from err
+    if not isinstance(statements, list) or len(statements) != 3:
+        raise BackupError(f"unexpected /sql response shape: {statements!r}")
+
+    mig_stmt = statements[0]
+    if mig_stmt.get("status") != "OK" or not isinstance(mig_stmt.get("result"), list):
+        raise BackupError(f"schema_migration query failed: {mig_stmt!r}")
+    versions = [v for v in mig_stmt["result"] if isinstance(v, int) and not isinstance(v, bool)]
+    if not versions:
+        raise BackupError("database records no schema_migration")
+    schema_version = max(versions)
+    tasks = _extract_group_all_count(statements[1], "task")
+    events = _extract_group_all_count(statements[2], "event")
+    return schema_version, tasks, events
+
+
+def clean_surreal_env() -> dict[str, str]:
+    return {k: v for k, v in os.environ.items() if not k.startswith("SURREAL_")}
+
+
+def run_surreal_export(cfg: Config, password: str, dest: Path) -> None:
+    """Runs `surreal export --users false` as `muster_backup` into `dest` (mode 0600)."""
+    fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.close(fd)
+    os.chmod(dest, 0o600)
+
+    env = clean_surreal_env()
+    env["SURREAL_USER"] = BACKUP_USER
+    env["SURREAL_PASS"] = password
+    cmd = [
+        cfg.surreal_bin,
+        "export",
+        "--endpoint",
+        cfg.surreal_endpoint,
+        "--auth-level",
+        "database",
+        "--namespace",
+        NAMESPACE,
+        "--database",
+        DATABASE,
+        "--users",
+        "false",
+        str(dest),
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError as err:
+        raise BackupError(f"cannot run {cfg.surreal_bin}: {err}") from err
+    if proc.returncode != 0:
+        detail = redact_tokens((proc.stderr or proc.stdout or "").strip())
+        raise BackupError(f"surreal export failed (exit {proc.returncode}): {detail}")
+    os.chmod(dest, 0o600)
+    if dest.stat().st_size == 0:
+        raise BackupError("surreal export produced an empty file")
+
+
+def run_restore_test(cfg: Config, export_path: Path, manifest_path: Path) -> tuple[bool, str]:
+    """Runs `musterd admin restore-test` and returns (passed, redacted_output)."""
+    env = dict(os.environ)
+    env["MUSTER_SURREAL_BIN"] = cfg.surreal_bin
+    cmd = [
+        cfg.musterd_bin,
+        "admin",
+        "restore-test",
+        str(export_path),
+        "--manifest",
+        str(manifest_path),
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError as err:
+        raise BackupError(f"cannot run {cfg.musterd_bin}: {err}") from err
+    combined = "\n".join(
+        part for part in ((proc.stdout or "").strip(), (proc.stderr or "").strip()) if part
+    )
+    return proc.returncode == 0, redact_tokens(combined)
+
+
+def compress_and_encrypt(
+    src: Path,
+    dest: Path,
+    *,
+    recipient: str,
+    zstd_bin: str,
+    age_bin: str,
+) -> str:
+    """Compresses `src` with zstd and encrypts it with age to `dest` (mode 0600).
+
+    Returns the lowercase hex SHA-256 of the written ciphertext.
+    """
+    fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.close(fd)
+    os.chmod(dest, 0o600)
+
+    zstd_cmd = [zstd_bin, "-q", "-c", str(src)]
+    age_cmd = [age_bin, "-r", recipient, "-o", str(dest)]
+
+    try:
+        zstd_proc = subprocess.Popen(
+            zstd_cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+    except OSError as err:
+        raise BackupError(f"cannot run {zstd_bin}: {err}") from err
+
+    try:
+        age_proc = subprocess.Popen(
+            age_cmd,
+            stdin=zstd_proc.stdout,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+    except OSError as err:
+        zstd_proc.kill()
+        zstd_proc.wait()
+        raise BackupError(f"cannot run {age_bin}: {err}") from err
+
+    assert zstd_proc.stdout is not None
+    zstd_proc.stdout.close()
+
+    age_out, age_err = age_proc.communicate()
+    if zstd_proc.stderr is not None:
+        zstd_err = zstd_proc.stderr.read()
+        zstd_proc.stderr.close()
+    else:
+        zstd_err = b""
+    zstd_rc = zstd_proc.wait()
+
+    if zstd_rc != 0:
+        msg = redact_tokens(zstd_err.decode("utf-8", errors="replace").strip())
+        raise BackupError(f"zstd compression failed (exit {zstd_rc}): {msg}")
+    if age_proc.returncode != 0:
+        msg = redact_tokens(
+            (age_err or age_out).decode("utf-8", errors="replace").strip()
+        )
+        raise BackupError(f"age encryption failed (exit {age_proc.returncode}): {msg}")
+
+    os.chmod(dest, 0o600)
+    return sha256_file(dest)
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def atomic_write_json(dest: Path, data: dict[str, object]) -> None:
+    payload = (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    partial = dest.parent / f".{dest.name}.partial.{os.getpid()}"
+    try:
+        fd = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, payload)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.chmod(partial, 0o600)
+        os.replace(partial, dest)
+    except BaseException:
+        try:
+            partial.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def atomic_install_file(src: Path, dest: Path) -> None:
+    """Copies `src` into `dest.parent` as a mode-0600 partial file, fsyncs, and renames."""
+    partial = dest.parent / f".{dest.name}.partial.{os.getpid()}"
+    try:
+        fd = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with src.open("rb") as in_fh:
+                while True:
+                    chunk = in_fh.read(1 << 20)
+                    if not chunk:
+                        break
+                    os.write(fd, chunk)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.chmod(partial, 0o600)
+        os.replace(partial, dest)
+    except BaseException:
+        try:
+            partial.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def run_daily_jsonl_copy(cfg: Config, now: datetime, work_dir: Path) -> bool:
+    """Creates today's encrypted `muster export` JSONL copy if not already present.
+
+    Returns True if a new daily copy was written, False if today's already existed.
+    """
+    day_stamp = now.astimezone(timezone.utc).strftime("%Y%m%d")
+    day_iso = now.astimezone(timezone.utc).strftime("%Y-%m-%d")
+    archive_name = f"muster-daily-{day_stamp}.jsonl.zst.age"
+    manifest_name = f"muster-daily-{day_stamp}.manifest.json"
+    archive_dest = cfg.export_dir / archive_name
+    manifest_dest = cfg.export_dir / manifest_name
+    if archive_dest.is_file() and manifest_dest.is_file():
+        return False
+
+    raw_jsonl = work_dir / "daily.jsonl"
+    fd = os.open(raw_jsonl, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        try:
+            proc = subprocess.run(
+                [cfg.muster_bin, "export"],
+                stdin=subprocess.DEVNULL,
+                stdout=fd,
+                stderr=subprocess.PIPE,
+                check=False,
+            )
+        except OSError as err:
+            raise BackupError(f"cannot run {cfg.muster_bin}: {err}") from err
+    finally:
+        os.close(fd)
+    if proc.returncode != 0:
+        err_text = redact_tokens(proc.stderr.decode("utf-8", errors="replace").strip())
+        raise BackupError(f"muster export failed (exit {proc.returncode}): {err_text}")
+    os.chmod(raw_jsonl, 0o600)
+
+    records = 0
+    with raw_jsonl.open("rb") as fh:
+        for line in fh:
+            if line.strip():
+                records += 1
+
+    encrypted_tmp = work_dir / archive_name
+    digest = compress_and_encrypt(
+        raw_jsonl,
+        encrypted_tmp,
+        recipient=cfg.age_recipient,
+        zstd_bin=cfg.zstd_bin,
+        age_bin=cfg.age_bin,
+    )
+    atomic_install_file(encrypted_tmp, archive_dest)
+    manifest: dict[str, object] = {
+        "kind": "jsonl",
+        "date": day_iso,
+        "time": format_rfc3339(now),
+        "file": archive_name,
+        "records": records,
+        "sha256": digest,
+    }
+    atomic_write_json(manifest_dest, manifest)
+    return True
+
+
+def _manifest_passed(path: Path) -> bool:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    return isinstance(data, dict) and data.get("restore_test") == "passed"
+
+
+def prune_retention(
+    export_dir: Path,
+    now: datetime,
+    *,
+    hourly_hours: int,
+    daily_days: int,
+    protect_stamp: str | None = None,
+) -> list[str]:
+    """Prunes managed hourly SurrealDB exports and daily JSONL copies by age at `now`.
+
+    Rules:
+      - Hourly SurrealDB exports (`muster-<YYYYMMDDTHHMMSSZ>.*`):
+        * Never delete `protect_stamp` or future-dated entries (`ts > now`).
+        * Keep every passed export whose age is <= `hourly_hours` hours.
+        * Within `daily_days` days (`age <= timedelta(days=daily_days)`), keep the
+          newest passed export per UTC calendar date.
+        * Always keep the single newest passed export overall so pruning never
+          leaves zero good backups.
+        * Keep failed manifests only within `hourly_hours` hours (and never let a
+          failed manifest displace a passed daily export).
+      - Daily JSONL copies (`muster-daily-<YYYYMMDD>.*`):
+        * Keep every copy whose date is within `daily_days` days of `now.date()`
+          (and any future-dated copy), plus always keep the newest copy overall.
+      - Leave all other files (`pre-migrate-*.surql`, `archive-*`, partial files,
+        directories, symlinks) untouched.
+
+    Returns the sorted list of removed filenames.
+    """
+    now_utc = now.astimezone(timezone.utc)
+    hourly_cutoff = now_utc - timedelta(hours=hourly_hours)
+    daily_cutoff = now_utc - timedelta(days=daily_days)
+
+    # Collect regular files only; symlinks and directories are untouched.
+    hourly_entries: dict[str, dict[str, Path]] = {}
+    daily_entries: dict[str, dict[str, Path]] = {}
+
+    for entry in os.scandir(export_dir):
+        if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+            continue
+        name = entry.name
+        m = HOURLY_ARCHIVE_RE.match(name)
+        if m:
+            hourly_entries.setdefault(m.group(1), {})["archive"] = Path(entry.path)
+            continue
+        m = HOURLY_MANIFEST_RE.match(name)
+        if m:
+            hourly_entries.setdefault(m.group(1), {})["manifest"] = Path(entry.path)
+            continue
+        m = DAILY_ARCHIVE_RE.match(name)
+        if m:
+            daily_entries.setdefault(m.group(1), {})["archive"] = Path(entry.path)
+            continue
+        m = DAILY_MANIFEST_RE.match(name)
+        if m:
+            daily_entries.setdefault(m.group(1), {})["manifest"] = Path(entry.path)
+            continue
+
+    # Classify hourly exports.
+    parsed_hourly: list[tuple[str, datetime, bool]] = []
+    for stamp, files in hourly_entries.items():
+        try:
+            ts = parse_stamp(stamp)
+        except ValueError:
+            continue
+        passed = (
+            "archive" in files
+            and "manifest" in files
+            and _manifest_passed(files["manifest"])
+        )
+        parsed_hourly.append((stamp, ts, passed))
+
+    keep_hourly: set[str] = set()
+    if protect_stamp is not None:
+        keep_hourly.add(protect_stamp)
+
+    passed_entries = [(s, ts) for s, ts, ok in parsed_hourly if ok]
+    if passed_entries:
+        # Never prune away the single newest passed export.
+        newest_passed = max(passed_entries, key=lambda item: item[1])[0]
+        keep_hourly.add(newest_passed)
+
+    # Track newest passed export per UTC calendar date within daily_days.
+    daily_best: dict[date, tuple[datetime, str]] = {}
+    for stamp, ts, passed in parsed_hourly:
+        if ts > now_utc:
+            keep_hourly.add(stamp)
+            continue
+        if ts >= hourly_cutoff:
+            keep_hourly.add(stamp)
+        if passed and ts >= daily_cutoff:
+            day = ts.date()
+            prev = daily_best.get(day)
+            if prev is None or ts > prev[0]:
+                daily_best[day] = (ts, stamp)
+
+    for _, stamp in daily_best.values():
+        keep_hourly.add(stamp)
+
+    removed: list[str] = []
+    for stamp, files in hourly_entries.items():
+        if stamp in keep_hourly:
+            continue
+        for path in files.values():
+            path.unlink()
+            removed.append(path.name)
+
+    # Prune daily JSONL copies by calendar day age.
+    parsed_daily: list[tuple[str, date]] = []
+    for day_str in daily_entries:
+        try:
+            d = datetime.strptime(day_str, "%Y%m%d").date()
+        except ValueError:
+            continue
+        parsed_daily.append((day_str, d))
+
+    keep_daily: set[str] = set()
+    if parsed_daily:
+        newest_day = max(parsed_daily, key=lambda item: item[1])[0]
+        keep_daily.add(newest_day)
+    today = now_utc.date()
+    for day_str, d in parsed_daily:
+        age_days = (today - d).days
+        if age_days <= daily_days:
+            keep_daily.add(day_str)
+
+    for day_str, files in daily_entries.items():
+        if day_str in keep_daily:
+            continue
+        for path in files.values():
+            path.unlink()
+            removed.append(path.name)
+
+    removed.sort()
+    return removed
+
+
+def run_backup(cfg: Config, now: datetime | None = None) -> dict[str, object]:
+    """Executes one complete backup run and returns the written hourly manifest."""
+    now_utc = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    stamp = format_stamp(now_utc)
+    cfg.export_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(cfg.export_dir, 0o700)
+
+    password = read_password_file(cfg.pass_file)
+    surreal_version = fetch_surreal_version(cfg.surreal_endpoint)
+    token = signin_viewer(cfg.surreal_endpoint, password)
+
+    work_dir = Path(tempfile.mkdtemp(prefix="muster-backup-"))
+    os.chmod(work_dir, 0o700)
+    try:
+        export_path = work_dir / "export.surql"
+        schema_version = 0
+        tasks = 0
+        events = 0
+        for attempt in range(1, MAX_EXPORT_ATTEMPTS + 1):
+            before = query_counts(cfg.surreal_endpoint, token)
+            run_surreal_export(cfg, password, export_path)
+            after = query_counts(cfg.surreal_endpoint, token)
+            schema_version, tasks, events = after
+            if before == after:
+                break
+            if attempt < MAX_EXPORT_ATTEMPTS:
+                print(
+                    f"muster-backup: live counts moved during export ({before} -> {after}); "
+                    f"retrying ({attempt}/{MAX_EXPORT_ATTEMPTS})",
+                    file=sys.stderr,
+                )
+
+        prelim_manifest: dict[str, object] = {
+            "kind": "surql",
+            "time": format_rfc3339(now_utc),
+            "surrealdb_version": surreal_version,
+            "schema_version": schema_version,
+            "tasks": tasks,
+            "events": events,
+        }
+        prelim_path = work_dir / "manifest.json"
+        atomic_write_json(prelim_path, prelim_manifest)
+
+        passed, test_output = run_restore_test(cfg, export_path, prelim_path)
+        manifest_dest = cfg.export_dir / f"muster-{stamp}.manifest.json"
+        if not passed:
+            failed_manifest: dict[str, object] = {
+                **prelim_manifest,
+                "restore_test": "failed",
+                "restore_test_error": test_output,
+                "file": None,
+                "sha256": None,
+            }
+            atomic_write_json(manifest_dest, failed_manifest)
+            raise BackupError(f"restore-test failed; previous exports kept: {test_output}")
+
+        archive_name = f"muster-{stamp}.surql.zst.age"
+        encrypted_tmp = work_dir / archive_name
+        digest = compress_and_encrypt(
+            export_path,
+            encrypted_tmp,
+            recipient=cfg.age_recipient,
+            zstd_bin=cfg.zstd_bin,
+            age_bin=cfg.age_bin,
+        )
+        export_path.unlink(missing_ok=True)
+
+        archive_dest = cfg.export_dir / archive_name
+        atomic_install_file(encrypted_tmp, archive_dest)
+
+        final_manifest: dict[str, object] = {
+            **prelim_manifest,
+            "restore_test": "passed",
+            "file": archive_name,
+            "sha256": digest,
+        }
+        atomic_write_json(manifest_dest, final_manifest)
+
+        # A failed daily copy still fails the run, but only after retention: the hourly
+        # export above passed, and a daily copy that keeps failing (`musterd` down, say)
+        # must not stop old exports being pruned.
+        daily_error: BackupError | None = None
+        if cfg.daily_jsonl:
+            try:
+                run_daily_jsonl_copy(cfg, now_utc, work_dir)
+            except BackupError as err:
+                daily_error = err
+
+        prune_retention(
+            cfg.export_dir,
+            now_utc,
+            hourly_hours=cfg.retention_hourly,
+            daily_days=cfg.retention_daily,
+            protect_stamp=stamp,
+        )
+        if daily_error is not None:
+            raise BackupError(
+                f"hourly export {archive_name} passed, but the daily JSONL copy failed: "
+                f"{daily_error}"
+            ) from daily_error
+        return final_manifest
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Hourly Muster backup job")
+    parser.add_argument(
+        "--now",
+        help="Override current UTC time (RFC 3339, for testing)",
+        default=os.environ.get("MUSTER_BACKUP_NOW") or None,
+    )
+    args = parser.parse_args(argv)
+    try:
+        cfg = load_config()
+        now = parse_utc_timestamp(args.now) if args.now else None
+        manifest = run_backup(cfg, now=now)
+    except BackupError as err:
+        print(f"muster-backup: {err}", file=sys.stderr)
+        return 1
+    print(
+        f"muster-backup: ok {manifest['file']} "
+        f"(schema {manifest['schema_version']}, "
+        f"{manifest['tasks']} tasks, {manifest['events']} events, "
+        f"sha256 {manifest['sha256']})"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

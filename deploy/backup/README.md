@@ -1,0 +1,102 @@
+# Hourly backups on the PC
+
+`muster-backup` runs every hour from the user systemd timer `muster-backup.timer`
+(`deploy/systemd/muster-backup.{service,timer}`). It implements the PC half of
+[Backup and recovery](../../docs/backup-and-recovery.md):
+
+1. Exports `muster/main` as `muster_backup` (database `VIEWER`) over loopback HTTP with
+   `--users false`.
+2. Runs `musterd admin restore-test` against the plaintext export and its manifest, importing
+   as root into a throwaway in-memory SurrealDB (`STRICT` included) and running `verify`.
+   - If `restore-test` fails, previous good exports are untouched, the plaintext export is
+     deleted, a failed manifest (`"restore_test": "failed"`) is written so `muster doctor`
+     fails, and the job exits non-zero.
+3. Compresses the plaintext export with `zstd`, encrypts it with `age` to the configured
+   public key, computes its SHA-256, and atomically writes `muster-<stamp>.surql.zst.age` and
+   `muster-<stamp>.manifest.json` (both mode `0600`).
+4. Once per UTC day, runs `muster export`, compresses with `zstd`, encrypts with `age`, and
+   writes `muster-daily-<YYYYMMDD>.jsonl.zst.age` and `muster-daily-<YYYYMMDD>.manifest.json`.
+5. Prunes managed backups by age: keeps every passed hourly export within
+   `MUSTER_RETENTION_HOURLY` hours (default 48), the newest passed export per UTC day within
+   `MUSTER_RETENTION_DAILY` days (default 30), and daily JSONL copies within
+   `MUSTER_RETENTION_DAILY` days. Always keeps the newest passed export. Never touches
+   `pre-migrate-*.surql`, event archives, directories or symlinks.
+
+## Install on the PC
+
+These steps run after O1 installs SurrealDB, `musterd`, `muster` and enables lingering:
+
+1. Install `age` and `zstd` (requires sudo):
+
+   ```sh
+   sudo apt-get update && sudo apt-get install -y age zstd
+   ```
+
+2. Generate the backup key pair **on the Mac** (never put the private key on the PC) and store
+   the private key in the Mac's keychain (with a paper copy for disaster recovery):
+
+   ```sh
+   age-keygen -o backup.key
+   ```
+
+3. On the PC, create the export directory, copy `backup.env`, install `muster-backup`, and
+   install and enable the user systemd units (no sudo needed):
+
+   ```sh
+   mkdir -p -m 0700 ~/.local/share/muster/exports ~/.config/systemd/user
+   install -m 0755 deploy/backup/muster-backup ~/.local/bin/muster-backup
+   install -m 0600 deploy/backup/backup.env.example ~/.config/muster/backup.env
+   # Edit ~/.config/muster/backup.env and set MUSTER_AGE_RECIPIENT to the age1... public key.
+   install -m 0644 deploy/systemd/muster-backup.service ~/.config/systemd/user/muster-backup.service
+   install -m 0644 deploy/systemd/muster-backup.timer ~/.config/systemd/user/muster-backup.timer
+   systemctl --user daemon-reload
+   systemctl --user enable --now muster-backup.timer
+   ```
+
+4. Verify one run by hand and check the journal:
+
+   ```sh
+   systemctl --user start muster-backup.service
+   journalctl --user -u muster-backup.service -n 20 --no-pager
+   ```
+
+## Manifest formats
+
+Hourly SurrealDB export (`muster-<YYYYMMDDTHHMMSSZ>.manifest.json`):
+
+```json
+{
+  "file": "muster-20261209T180000Z.surql.zst.age",
+  "kind": "surql",
+  "events": 120,
+  "restore_test": "passed",
+  "schema_version": 2,
+  "sha256": "...",
+  "surrealdb_version": "4.0.1",
+  "tasks": 42,
+  "time": "2026-12-09T18:00:00Z"
+}
+```
+
+Daily JSONL copy (`muster-daily-<YYYYMMDD>.manifest.json`):
+
+```json
+{
+  "date": "2026-12-09",
+  "file": "muster-daily-20261209.jsonl.zst.age",
+  "kind": "jsonl",
+  "records": 85,
+  "sha256": "...",
+  "time": "2026-12-09T18:00:00Z"
+}
+```
+
+## Tests
+
+```sh
+python3 -I -m unittest discover -s deploy/backup -p 'test_*.py' -v
+```
+
+Set `MUSTER_SURREAL_BIN`, `MUSTER_MUSTERD_BIN`, `MUSTER_AGE_BIN` and `MUSTER_AGE_KEYGEN_BIN`
+(or have them on `PATH`), plus `MUSTER_REQUIRE_SURREAL=1` and `MUSTER_REQUIRE_AGE=1` to fail
+instead of skipping the live integration cases.
