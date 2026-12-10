@@ -546,6 +546,16 @@ async fn every_bad_record_an_import_lets_in_is_named_by_the_check_it_fails() {
         let check = format!("verify: {check} doesn't fit ");
         assert!(expected.insert(check, vec![id]).is_none());
     }
+    // No crafted task has an event, and `event:seq` is far ahead of the task it names.
+    let crafted = bad.iter().filter(|b| b.table == "task");
+    expected.insert(
+        "verify: task: no event, ".to_owned(),
+        crafted.map(|b| b.id.as_str()).collect(),
+    );
+    expected.insert(
+        "verify: task: rev behind the newest event's task_rev, ".to_owned(),
+        vec!["task:['uwb', 1]"],
+    );
     for (check, ids) in &expected {
         let found: Vec<&&str> = lines.iter().filter(|l| l.starts_with(check)).collect();
         let [line] = found.as_slice() else {
@@ -633,6 +643,121 @@ async fn an_older_manifest_is_not_verified_and_returns_exit_7_before_connecting(
         "{shown}"
     );
     assert!(shown.contains("this binary checks schema 2"), "{shown}");
+}
+
+/// A renewal that extends a lease, and a blocker's or a parent's change, bump a task's
+/// `rev` and record no event about it. A healthy database holds such tasks, and passes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rev_bumped_without_an_event_passes() {
+    let Some((server, rig)) = migrated().await else {
+        return;
+    };
+    let store = store(&rig, &server).await;
+    let key = project(&store, "uwb").await;
+    let waiting = task(&store, new_task(&key, "waiting")).await;
+    let parent = task(&store, new_task(&key, "a parent")).await;
+    let mut blocker = new_task(&key, "a blocker");
+    blocker.blocks = vec![waiting.clone()];
+    let blocker = task(&store, blocker).await;
+    let mut child = new_task(&key, "a child");
+    child.parent = Some(parent.clone());
+    task(&store, child).await;
+    let held = task(&store, new_task(&key, "held")).await;
+
+    let lease = Lease::new(SignedDuration::from_hours(1)).unwrap();
+    let request = ClaimRequest {
+        target: ClaimTarget::Task(held.clone()),
+        lease,
+    };
+    let granted = fresh(
+        store
+            .claim(&by("mac:w1"), request, &answered)
+            .await
+            .unwrap(),
+    );
+    let _ = fresh(
+        store
+            .renew(&by("mac:w1"), &held, &granted.token, lease, &answered)
+            .await
+            .unwrap(),
+    );
+    let request = CloseRequest {
+        task: blocker.clone(),
+        credential: Credential::NoToken,
+        outcome: Outcome::Wontfix,
+        report: None,
+    };
+    fresh(
+        store
+            .close(&by("mac:orch"), request, &answered)
+            .await
+            .unwrap(),
+    );
+    let until = Timestamp::now() + SignedDuration::from_hours(24);
+    fresh(
+        store
+            .defer(&by("mac:orch"), &parent, Some(until), &answered)
+            .await
+            .unwrap(),
+    );
+
+    // The dependant, the child and the held task really are ahead of their events.
+    let ahead = rows(
+        &server,
+        "SELECT VALUE id FROM task WHERE rev > \
+         math::max((SELECT VALUE task_rev FROM event WHERE task = $parent.id)) ORDER BY id",
+    )
+    .await;
+    assert_eq!(
+        ahead,
+        json!(["task:['uwb', 1]", "task:['uwb', 4]", "task:['uwb', 5]"])
+    );
+    let (tasks, events) = counts(&server).await;
+    rig.run(verify(&rig.manifest(tasks, events))).await.ok();
+
+    // An unlink records an event on both ends, so the dependant is level with its events.
+    let link = Link::new(LinkKind::Blocks, blocker, waiting).unwrap();
+    fresh(
+        store
+            .unlink(&by("mac:orch"), link, &answered)
+            .await
+            .unwrap(),
+    );
+    let (tasks, events) = counts(&server).await;
+    rig.run(verify(&rig.manifest(tasks, events))).await.ok();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_that_disagrees_with_its_events_is_a_finding() {
+    let Some((server, rig)) = migrated().await else {
+        return;
+    };
+    let store = store(&rig, &server).await;
+    let key = project(&store, "uwb").await;
+    for title in ["behind", "ahead", "level"] {
+        task(&store, new_task(&key, title)).await;
+    }
+    rows(&server, "UPDATE task:['uwb', 1] SET rev = 0").await;
+    // Never claimed, and nothing blocks or parents it: only its own events raise its rev.
+    rows(&server, "UPDATE task:['uwb', 2] SET rev = 2").await;
+    rows(&server, &task_row(9, &[])).await;
+    let (tasks, events) = counts(&server).await;
+    let ran = rig.run(verify(&rig.manifest(tasks, events))).await;
+    assert_eq!(
+        ran.out,
+        "verify: task: rev behind the newest event's task_rev, as in a torn export, \
+         1 record(s): task:['uwb', 1] (rev 0, newest event 1)\n\
+         verify: task: rev ahead of the newest event's task_rev, though never claimed and \
+         with no blocker or parent, as in a torn export, \
+         1 record(s): task:['uwb', 2] (rev 2, newest event 1)\n\
+         verify: task: no event, though every task keeps at least its newest, \
+         1 record(s): task:['uwb', 9]\n"
+    );
+    let error = ran.err();
+    assert!(
+        matches!(error, AdminError::ChecksFailed { findings: 3 }),
+        "{error}"
+    );
 }
 
 /// The ids a store gives are read back, so a finding names the record a person can look up.

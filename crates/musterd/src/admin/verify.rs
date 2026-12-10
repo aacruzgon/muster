@@ -8,7 +8,9 @@
 //! - every field the schema defines fits its type and its `ASSERT`, and is present when it
 //!   is required or has a `DEFAULT` or `VALUE`;
 //! - every edge points from a task to a task, both of which exist;
-//! - no task is `in_progress` without a claim.
+//! - no task is `in_progress` without a claim;
+//! - every task's `rev` agrees with its events', which a torn export's doesn't
+//!   ([`history`]).
 //!
 //! The field checks are written from the definitions this binary's schema version expects
 //! ([`muster_store::schema::EXPECTED`]), not from the database's own, which a damaged export
@@ -18,6 +20,7 @@
 //! (exit 7); newer ones are bad input (exit 1).
 
 mod checks;
+mod history;
 
 use std::fmt;
 use std::io::{self, Write};
@@ -34,6 +37,7 @@ use crate::admin::sql::{Sql, SqlError};
 use crate::admin::{DATABASE, NAMESPACE, Setup, write_line};
 
 pub(crate) use checks::{TableChecks, UnsupportedDefinition, table_checks};
+pub(crate) use history::HistoryGap;
 
 /// How many records that fail a check are named.
 const SAMPLE: usize = 5;
@@ -231,6 +235,13 @@ pub(crate) enum Finding {
         /// The tasks.
         failing: Failing,
     },
+    /// Tasks whose `rev` doesn't agree with their events'.
+    History {
+        /// How they disagree.
+        gap: HistoryGap,
+        /// The tasks, each with its `rev` and its newest event's where it has both.
+        failing: Failing,
+    },
 }
 
 impl fmt::Display for Finding {
@@ -274,6 +285,7 @@ impl fmt::Display for Finding {
             Self::Unclaimed { failing } => {
                 write!(f, "task: in_progress with no claim, {failing}")
             }
+            Self::History { gap, failing } => write!(f, "task: {}, {failing}", gap.describe()),
         }
     }
 }
@@ -411,6 +423,10 @@ pub(crate) async fn verify(sql: &Sql, manifest: &Manifest) -> Result<Report, Ver
         if let Some(failing) = failing(sql, "task", unclaimed).await? {
             findings.push(Finding::Unclaimed { failing });
         }
+    }
+
+    if history::TABLES.into_iter().all(has) {
+        findings.extend(history::check(sql).await?);
     }
 
     let [tasks, events] = counts;

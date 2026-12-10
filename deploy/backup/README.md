@@ -5,14 +5,17 @@
 [Backup and recovery](../../docs/backup-and-recovery.md):
 
 1. Exports `muster/main` as `muster_backup` (database `VIEWER`) over loopback HTTP with
-   `--users false`.
+   `--users false`, and takes the export only if the task and event counts are the same before
+   and after it. If they move on all 3 attempts, the job writes a manifest with no file and exits
+   5, "database busy, export not taken"
+   ([exit statuses](../../docs/backup-and-recovery.md#a-run-that-doesnt-finish)).
 2. Runs `musterd admin restore-test` against the plaintext export and its manifest, importing
    as root into a throwaway in-memory SurrealDB (`STRICT` included) and running `verify`.
    - If `restore-test` fails, previous good exports are untouched, the plaintext export is
      deleted, a failed manifest (`"restore_test": "failed"`) is written so `muster doctor`
      fails, and the job exits non-zero.
 3. Compresses the plaintext export with `zstd`, encrypts it with `age` to the configured
-   public key, computes its SHA-256, and atomically writes `muster-<stamp>.surql.zst.age` and
+   post-quantum public key, computes its SHA-256, and atomically writes `muster-<stamp>.surql.zst.age` and
    `muster-<stamp>.manifest.json` (both mode `0600`).
 4. Once per UTC day, runs `muster export`, compresses with `zstd`, encrypts with `age`, and
    writes `muster-daily-<YYYYMMDD>.jsonl.zst.age` and `muster-daily-<YYYYMMDD>.manifest.json`.
@@ -21,6 +24,17 @@
    `MUSTER_RETENTION_DAILY` days (default 30), and daily JSONL copies within
    `MUSTER_RETENTION_DAILY` days. Always keeps the newest passed export. Never touches
    `pre-migrate-*.surql`, event archives, directories or symlinks.
+
+A run that hangs is stopped after 30 minutes and records the missed hour
+([a run that doesn't finish](../../docs/backup-and-recovery.md#a-run-that-doesnt-finish)).
+
+## age 1.3.0 or later
+
+Backups are encrypted to a post-quantum key (`age1pq1...`). **Every `age` that touches them must
+be 1.3.0 or later**: the PC's, which encrypts, and the Mac's, which decrypts (`age-keygen` makes
+such a key by default from 1.4.0, Homebrew's release). Debian 13's `age` package is 1.2.1, which
+can't. Before it exports anything, each run checks that its `age` can encrypt to the configured
+key, and fails with a message naming the version it found if it can't.
 
 ## Install on the PC
 
@@ -56,7 +70,7 @@ These steps run after O1 installs SurrealDB, `musterd`, `muster` and enables lin
    mkdir -p -m 0700 ~/.local/share/muster/exports ~/.config/systemd/user
    install -m 0755 deploy/backup/muster-backup ~/.local/bin/muster-backup
    install -m 0600 deploy/backup/backup.env.example ~/.config/muster/backup.env
-   # Edit ~/.config/muster/backup.env and set MUSTER_AGE_RECIPIENT to the age1... public key.
+   # Edit ~/.config/muster/backup.env and set MUSTER_AGE_RECIPIENT to the age1pq1... public key.
    install -m 0644 deploy/systemd/muster-backup.service ~/.config/systemd/user/muster-backup.service
    install -m 0644 deploy/systemd/muster-backup.timer ~/.config/systemd/user/muster-backup.timer
    systemctl --user daemon-reload
@@ -88,6 +102,23 @@ Hourly SurrealDB export (`muster-<YYYYMMDDTHHMMSSZ>.manifest.json`):
 }
 ```
 
+An hour with no export, because the database stayed busy or the run was stopped (a stopped run's manifest has only the fields it had learnt by then):
+
+```json
+{
+  "error": "database busy, export not taken: the task and event counts moved during all 3 attempts",
+  "events": 123,
+  "file": null,
+  "kind": "surql",
+  "restore_test": "not_run",
+  "schema_version": 2,
+  "sha256": null,
+  "surrealdb_version": "4.0.1",
+  "tasks": 42,
+  "time": "2026-12-09T19:00:00Z"
+}
+```
+
 Daily JSONL copy (`muster-daily-<YYYYMMDD>.manifest.json`):
 
 ```json
@@ -109,4 +140,6 @@ python3 -I -m unittest discover -s deploy/backup -p 'test_*.py' -v
 
 Set `MUSTER_SURREAL_BIN`, `MUSTER_MUSTERD_BIN`, `MUSTER_AGE_BIN` and `MUSTER_AGE_KEYGEN_BIN`
 (or have them on `PATH`), plus `MUSTER_REQUIRE_SURREAL=1` and `MUSTER_REQUIRE_AGE=1` to fail
-instead of skipping the live integration cases.
+instead of skipping the live integration cases. `age-keygen` must be 1.4.0 or later, since the
+tests use the post-quantum key it makes by default. CI's `check` job sets both and runs them on
+every pull request.
