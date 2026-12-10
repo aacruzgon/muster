@@ -92,7 +92,7 @@ async fn direct_refuses_while_the_admin_socket_lock_is_held() {
     let _lock = rig.hold_socket_lock();
     let error = rig.run(DIRECT).await.err();
     assert!(
-        matches!(error, AdminError::MusterdRunning { .. }),
+        matches!(error, AdminError::Socket(SocketError::LockHeld(_))),
         "{error}"
     );
     assert_eq!(store.task(&one).await.unwrap().status(), Status::InProgress);

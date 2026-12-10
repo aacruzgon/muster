@@ -10,16 +10,20 @@
 //! version of its own: a `musterd admin` newer than the running server gets a refusal for a
 //! request that server doesn't know.
 //!
-//! **"Running" means `musterd` holds an exclusive lock on `admin.sock.lock`** ([`probe`]).
-//! It takes the lock before binding and holds it through socket cleanup, so `migrate` and
-//! `expire-all --direct` refuse even if the socket is missing or its accept queue is full.
-//! With the lock free, the next server can replace a leftover socket file.
+//! `musterd`, `migrate` and `expire-all --direct` share one exclusive lock on
+//! `admin.sock.lock`. The server holds it from before binding through socket cleanup. The
+//! two commands hold it for their work and refuse a held lock even if the socket is missing
+//! or its accept queue is full. A server waits for the holder to finish. Once either has
+//! the lock, it refuses a socket that is still in use. Only the server removes stale sockets.
 
 use std::convert::Infallible;
 use std::fs::{self, DirBuilder, File, Permissions, TryLockError};
 use std::io;
 use std::num::NonZeroU32;
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{
+    DirBuilderExt, FileExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt,
+};
+use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -171,6 +175,18 @@ pub(crate) enum SocketError {
     /// Something that isn't a socket is where the socket goes, and is left alone.
     #[error("{} exists and isn't a socket", .0.display())]
     NotASocket(PathBuf),
+    /// Another process holds the exclusive lock.
+    #[error(
+        "the admin socket lock for {} is held: stop `musterd` first or wait for the other admin command to finish",
+        .0.display()
+    )]
+    LockHeld(PathBuf),
+    /// An existing socket has a listener even though the lock was free.
+    #[error(
+        "the admin socket {} is still in use even though its lock was free: stop `musterd` first",
+        .0.display()
+    )]
+    SocketInUse(PathBuf),
     /// The request or the reply couldn't be sent or received.
     #[error("the exchange on the admin socket {} failed", .path.display())]
     Exchange {
@@ -205,15 +221,17 @@ impl SocketError {
             Self::NoRuntimeDir
             | Self::Unknown { .. }
             | Self::Setup { .. }
-            | Self::NotASocket(_) => ExitCode::BadInput,
+            | Self::NotASocket(_)
+            | Self::LockHeld(_)
+            | Self::SocketInUse(_) => ExitCode::BadInput,
         }
     }
 }
 
-/// Whether a server holds the admin socket lock.
+/// Whether a process holds the admin socket lock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Probe {
-    /// A server holds the lock, regardless of the state of the socket.
+    /// A server or admin command holds the lock, regardless of the state of the socket.
     Running,
     /// The lock is free or has never been created.
     Stopped,
@@ -270,6 +288,40 @@ fn socket_file_exists(path: &Path) -> Result<bool, SocketError> {
     }
 }
 
+/// Checks whether an existing socket is stale. Callers hold the lock throughout the check.
+fn stale_socket_exists(path: &Path) -> Result<bool, SocketError> {
+    if !socket_file_exists(path)? {
+        return Ok(false);
+    }
+    let unknown = |source| SocketError::Unknown {
+        path: path.to_owned(),
+        source,
+    };
+    let in_use = || SocketError::SocketInUse(path.to_owned());
+    let client = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)
+        .map_err(unknown)?;
+    client.set_nonblocking(true).map_err(unknown)?;
+    let address = socket2::SockAddr::unix(path).map_err(unknown)?;
+    match client.connect(&address) {
+        Ok(()) => return Err(in_use()),
+        Err(error) => match error.kind() {
+            io::ErrorKind::NotFound => return Ok(false),
+            io::ErrorKind::WouldBlock => return Err(in_use()),
+            io::ErrorKind::ConnectionRefused => {}
+            _ => return Err(unknown(error)),
+        },
+    }
+    // macOS can refuse a stream connect when the accept queue is full. A datagram
+    // connect checks for an attached peer before rejecting the mismatched socket type,
+    // without using the stream's queue. Only an absent peer gets ConnectionRefused here.
+    let client = UnixDatagram::unbound().map_err(unknown)?;
+    match client.connect(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => Ok(true),
+        _ => Err(in_use()),
+    }
+}
+
 /// The socket under the environment's runtime directory.
 pub(crate) fn path_in(env: &Env) -> Result<PathBuf, SocketError> {
     env.runtime_dir
@@ -308,16 +360,25 @@ impl Drop for SocketFile {
 /// The exclusive lock, released explicitly in case a fork inherited the open file
 /// description and hasn't reached close-on-exec yet.
 #[derive(Debug)]
-struct SocketLock(File);
+pub(crate) struct SocketLock(File);
 
 impl Drop for SocketLock {
     fn drop(&mut self) {
+        self.0.set_len(0).ok();
         self.0.unlock().ok();
     }
 }
 
-/// Takes the exclusive lock before touching the socket, waiting while it is held.
-async fn claim(path: &Path) -> Result<SocketLock, SocketError> {
+/// The holder's byte in the lock file is for logging only. The OS lock decides ownership.
+#[derive(Clone, Copy)]
+#[repr(u8)]
+enum LockHolder {
+    Server = b'S',
+    Admin = b'A',
+}
+
+/// Takes the exclusive lock before touching the socket. The server waits if it is held.
+async fn claim(path: &Path, holder: LockHolder) -> Result<SocketLock, SocketError> {
     let setup = |source| SocketError::Setup {
         path: path.to_owned(),
         source,
@@ -335,6 +396,7 @@ async fn claim(path: &Path) -> Result<SocketLock, SocketError> {
     // Never unlink the lock file. A waiter may already have it open, and unlinking it
     // would let a new server open and lock a different inode at the same path.
     let lock = File::options()
+        .read(true)
         .write(true)
         .create(true)
         .truncate(false)
@@ -349,20 +411,40 @@ async fn claim(path: &Path) -> Result<SocketLock, SocketError> {
                 lock.0
                     .set_permissions(Permissions::from_mode(0o600))
                     .map_err(setup)?;
+                lock.0.write_all_at(&[holder as u8], 0).map_err(setup)?;
                 return Ok(lock);
+            }
+            Err(TryLockError::WouldBlock) if matches!(holder, LockHolder::Admin) => {
+                return Err(SocketError::LockHeld(path.to_owned()));
             }
             Err(TryLockError::WouldBlock) => {}
             Err(TryLockError::Error(source)) => return Err(setup(source)),
         }
         if !warned {
+            let mut marker = [0];
+            let admin =
+                lock.read_exact_at(&mut marker, 0).is_ok() && marker[0] == LockHolder::Admin as u8;
             tracing::warn!(
                 socket = %path.display(),
-                "the admin socket lock is held; waiting to take it"
+                "{}",
+                if admin {
+                    "the admin socket lock is held by an admin command; waiting to take it"
+                } else {
+                    "the admin socket lock is held; waiting to take it"
+                }
             );
             warned = true;
         }
         sleep(HELD_RETRY).await;
     }
+}
+
+/// Takes the lock for a direct admin command, refusing a held lock or a socket in use.
+pub(crate) async fn lock_for_admin(env: &Env) -> Result<SocketLock, SocketError> {
+    let path = path_in(env)?;
+    let lock = claim(&path, LockHolder::Admin).await?;
+    stale_socket_exists(&path)?;
+    Ok(lock)
 }
 
 /// A bound admin socket, holding its listener, socket file and exclusive lock.
@@ -377,17 +459,17 @@ pub(crate) struct BoundSocket {
 }
 
 /// Binds the admin socket at `path`, replacing a stale socket and waiting while another
-/// live process holds the lock.
+/// process holds the lock. Refuses a live socket once it has the lock.
 ///
 /// # Errors
-/// When the socket can't be set up or a non-socket file sits at `path`.
+/// When the socket can't be set up or `path` holds a live socket or another kind of file.
 pub(crate) async fn bind(path: &Path) -> Result<BoundSocket, SocketError> {
     let setup = |source| SocketError::Setup {
         path: path.to_owned(),
         source,
     };
-    let lock = claim(path).await?;
-    if socket_file_exists(path)? {
+    let lock = claim(path, LockHolder::Server).await?;
+    if stale_socket_exists(path)? {
         fs::remove_file(path).map_err(setup)?;
     }
     let listener = UnixListener::bind(path).map_err(setup)?;
@@ -736,7 +818,7 @@ async fn exchange(
 mod tests {
     use std::fs::{File, TryLockError};
 
-    use super::{bind, claim, socket_path};
+    use super::{LockHolder, bind, claim, socket_path};
 
     /// `archive-events select` answers only the events that fit in one reply, and says more
     /// are left; an event too long for any reply is an error, not an empty page.
@@ -771,7 +853,7 @@ mod tests {
     async fn dropping_the_guard_unlocks_even_with_a_duplicate_descriptor() {
         let directory = tempfile::tempdir().unwrap();
         let path = socket_path(directory.path());
-        let lock = claim(&path).await.unwrap();
+        let lock = claim(&path, LockHolder::Server).await.unwrap();
         // Like a descriptor inherited across fork, a clone shares the open file description.
         let inherited = lock.0.try_clone().unwrap();
         let independent = File::open(path.with_added_extension("lock")).unwrap();

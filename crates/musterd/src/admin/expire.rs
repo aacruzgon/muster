@@ -3,8 +3,9 @@
 //! alive revives its claim by renewing (docs/backup-and-recovery.md, "Restore", step 7).
 //!
 //! Over the admin socket, the running `musterd` does it, with its clock. With `--direct`,
-//! while `musterd` is stopped, as `muster_admin`, with this process's clock, which is the same
-//! machine's. Either way a clock behind the change feed refuses the write (ADR 0004).
+//! it holds the exclusive admin lock and runs as `muster_admin` with this process's clock,
+//! which is the same machine's. Either way a clock behind the change feed refuses the
+//! write (ADR 0004).
 
 use std::io::Write;
 
@@ -16,7 +17,7 @@ use crate::admin::define_users::MUSTER_ADMIN;
 use crate::admin::env::Env;
 use crate::admin::error::AdminError;
 use crate::admin::socket::{self, ExpiredClaim, Reply, Request, SocketError};
-use crate::admin::{Setup, require_stopped, write_line};
+use crate::admin::{Setup, write_line};
 
 /// `expire-all --direct`.
 pub(crate) async fn direct(
@@ -24,7 +25,7 @@ pub(crate) async fn direct(
     env: &Env,
     out: &mut impl Write,
 ) -> Result<(), AdminError> {
-    require_stopped(env)?;
+    let _lock = socket::lock_for_admin(env).await?;
     let password = setup.password(MUSTER_ADMIN)?;
     let store = SurrealStore::open(setup.connect_options(MUSTER_ADMIN, &password)).await?;
     in_step(store.clock().check)?;
