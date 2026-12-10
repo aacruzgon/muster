@@ -1,0 +1,824 @@
+//! X1 fault injection against real SurrealKV. Run with `MUSTER_FAULTS=1` and the pinned
+//! server from docs/testing.md. The gate observes complete RPCs before releasing them,
+//! so a crash or disconnect is tied to a write reaching the intended transaction phase.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::os::unix::process::ExitStatusExt as _;
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::Body;
+use axum::extract::ConnectInfo;
+use axum::http::{Method, Request, StatusCode, header};
+use http_body_util::BodyExt as _;
+use jiff::{SignedDuration, Timestamp};
+use muster_api::{ActorView, ClaimResponse, Problem, RenewResponse, TaskDetail, TaskView};
+use muster_core::{
+    ClaimEnd, EventVerb, ExitCode, Priority, RenewMode, Status, SystemActor, Task, TaskId,
+    TaskKind, Title,
+};
+use muster_store::migrate;
+use muster_store::{
+    ConnectOptions, Connection, Credentials, NewTask, Password, RequestHash, Store, StoreError,
+    StoredResponse, SurrealStore, WriteContext, Written,
+};
+use muster_testkit::proxy::{FaultProxy, Request as ProxyRequest};
+use muster_testkit::surreal::{DATABASE, Login, NAMESPACE, ScratchServer, Storage};
+use musterd::auth::{Auth, FixedPeers, MachineTokens, TokenHash, UserId};
+use musterd::config::Config;
+use musterd::{AppState, router};
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use tokio::task::JoinSet;
+use tokio::time::{sleep, timeout};
+use tower::ServiceExt as _;
+
+const AGENT: &str = "mac:faults";
+const DIFFERENT_AGENT: &str = "mac:other";
+const BIND: &str = "127.0.0.1:0";
+const POLL: Duration = Duration::from_millis(5);
+const SETUP_TIMEOUT: Duration = Duration::from_secs(10);
+const REAP_MARGIN: SignedDuration = SignedDuration::from_secs(3);
+
+fn options(endpoint: &str, login: &Login) -> ConnectOptions {
+    ConnectOptions::new(
+        format!("ws://{endpoint}"),
+        NAMESPACE,
+        DATABASE,
+        Credentials::Database {
+            username: login.username.clone(),
+            password: Password::new(login.password.clone()),
+        },
+    )
+}
+
+async fn migrated() -> Option<ScratchServer> {
+    if std::env::var_os("MUSTER_FAULTS").as_deref() != Some(std::ffi::OsStr::new("1")) {
+        eprintln!("SKIPPED: set MUSTER_FAULTS=1 to run the nightly fault suite");
+        return None;
+    }
+    let server = ScratchServer::start_or_skip(Storage::SurrealKv).await?;
+    let admin = Connection::open(&options(&server.address(), server.muster_admin().unwrap()))
+        .await
+        .unwrap();
+    let _ = migrate::migrate(&admin).await.unwrap();
+    Some(server)
+}
+
+async fn store(endpoint: &str, server: &ScratchServer) -> SurrealStore {
+    SurrealStore::open(options(endpoint, server.musterd().unwrap()))
+        .await
+        .unwrap()
+}
+
+fn config_text(endpoint: &str, tokens_path: &Path) -> String {
+    format!(
+        r#"
+bind = "{BIND}"
+allowed_peers = ["faults"]
+machine_tokens = "{}"
+database_url = "ws://{endpoint}"
+database_user = "musterd"
+[leases]
+reaper_interval = "PT0.2S"
+"#,
+        tokens_path.display()
+    )
+}
+
+fn tokens() -> MachineTokens {
+    MachineTokens::new([("mac".parse().unwrap(), TokenHash::of("fault-test-token"))])
+}
+
+async fn api(endpoint: &str, server: &ScratchServer) -> Router {
+    let config = Config::parse(
+        &config_text(endpoint, Path::new("/unused")),
+        Path::new("musterd.toml"),
+        None,
+    )
+    .unwrap();
+    let peers = FixedPeers::new().with(Ipv4Addr::LOCALHOST.into(), "faults", Some(UserId(1001)));
+    let auth = Arc::new(Auth::new(
+        peers,
+        &config.allowed_peers,
+        config.bind,
+        Arc::new(tokens()),
+    ));
+    router(
+        AppState::new(Arc::new(store(endpoint, server).await), config),
+        auth,
+    )
+}
+
+async fn wait_for(mut ready: impl FnMut() -> bool, condition: &str) {
+    timeout(SETUP_TIMEOUT, async {
+        while !ready() {
+            sleep(POLL).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {condition}"));
+}
+
+#[derive(Debug)]
+struct Reply {
+    status: StatusCode,
+    content_type: String,
+    body: Vec<u8>,
+}
+
+impl Reply {
+    fn expect(&self, status: StatusCode) {
+        assert_eq!(
+            self.status,
+            status,
+            "{}",
+            String::from_utf8_lossy(&self.body)
+        );
+    }
+
+    fn decode<T: DeserializeOwned>(&self) -> T {
+        serde_json::from_slice(&self.body).unwrap()
+    }
+
+    fn problem(&self) -> Option<ExitCode> {
+        serde_json::from_slice::<Problem>(&self.body)
+            .ok()
+            .map(|problem| problem.code())
+    }
+}
+
+async fn send(
+    app: &Router,
+    method: Method,
+    path: &str,
+    agent: &str,
+    key: &str,
+    body: Body,
+) -> Reply {
+    let mut req = Request::builder()
+        .method(method)
+        .uri(format!("/v1{path}"))
+        .header(header::AUTHORIZATION, "Bearer fault-test-token")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("muster-agent", agent)
+        .header("idempotency-key", format!("\"{key}\""))
+        .body(body)
+        .unwrap();
+    req.extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from((Ipv4Addr::LOCALHOST, 40_000))));
+    let (parts, body) = app.clone().oneshot(req).await.unwrap().into_parts();
+    Reply {
+        status: parts.status,
+        content_type: parts.headers[header::CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .to_owned(),
+        body: body.collect().await.unwrap().to_bytes().to_vec(),
+    }
+}
+
+async fn post(app: &Router, path: &str, agent: &str, key: &str, body: &Value) -> Reply {
+    send(
+        app,
+        Method::POST,
+        path,
+        agent,
+        key,
+        Body::from(body.to_string()),
+    )
+    .await
+}
+
+async fn project(app: &Router, key: &str) {
+    post(
+        app,
+        "/projects",
+        AGENT,
+        key,
+        &json!({"key": key, "name": key}),
+    )
+    .await
+    .expect(StatusCode::CREATED);
+}
+
+async fn task(app: &Router, title: &str) -> TaskView {
+    let reply = post(
+        app,
+        "/tasks",
+        AGENT,
+        title,
+        &json!({"project": "faults", "title": title}),
+    )
+    .await;
+    reply.expect(StatusCode::CREATED);
+    reply.decode()
+}
+
+async fn show(app: &Router, task: &TaskId) -> TaskDetail {
+    let path = format!("/tasks/{task}?events=true");
+    let reply = send(app, Method::GET, &path, AGENT, "unused", Body::empty()).await;
+    reply.expect(StatusCode::OK);
+    reply.decode()
+}
+
+#[derive(Debug, PartialEq)]
+struct Snapshot {
+    projects: Vec<Value>,
+    tasks: Vec<Value>,
+    events: Vec<Value>,
+    requests: Vec<Value>,
+    blocks: Vec<Value>,
+    notes: Vec<Value>,
+    counters: Vec<Value>,
+}
+
+impl Snapshot {
+    /// Reads outside the faulted store's SDK session, once every test write has settled.
+    async fn read(server: &ScratchServer) -> Self {
+        let rows = server
+            .sql(
+                "SELECT * FROM project ORDER BY id; \
+             SELECT *, record::id(id) AS key FROM task ORDER BY id; \
+             SELECT * FROM event ORDER BY id; \
+             SELECT *, record::id(id) AS key FROM request ORDER BY id; \
+             SELECT * FROM blocks ORDER BY id; SELECT * FROM note ORDER BY id; \
+             SELECT * FROM counter ORDER BY id;",
+            )
+            .await
+            .unwrap();
+        let [projects, tasks, events, requests, blocks, notes, counters] = <[_; 7]>::try_from(rows)
+            .unwrap()
+            .map(|row| serde_json::from_value(row).unwrap());
+        Self {
+            projects,
+            tasks,
+            events,
+            requests,
+            blocks,
+            notes,
+            counters,
+        }
+    }
+
+    fn response(&self, key: &str) -> Option<StoredResponse> {
+        self.requests.iter().find_map(|request| {
+            (request["key"] == json!([AGENT, key]))
+                .then(|| serde_json::from_value(request["response"].clone()).unwrap())
+        })
+    }
+}
+
+fn write_context(key: &str) -> WriteContext {
+    WriteContext {
+        agent: AGENT.parse().unwrap(),
+        idempotency: key.parse().unwrap(),
+        request_hash: RequestHash([0; 32]),
+        now: Timestamp::now(),
+    }
+}
+
+fn created(task: &Task) -> StoredResponse {
+    StoredResponse {
+        status: StatusCode::CREATED.as_u16(),
+        content_type: "application/json".to_owned(),
+        body: serde_json::to_vec(&TaskView::from(task)).unwrap(),
+    }
+}
+
+const WRITERS: usize = 6;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sigkill_during_commits_preserves_every_acknowledged_write() {
+    let Some(mut server) = migrated().await else {
+        return;
+    };
+    let addr = server.addr();
+    let data = server.data_dir();
+    let app = api(&server.address(), &server).await;
+    for writer in 0..WRITERS {
+        project(&app, &format!("writer{writer}")).await;
+    }
+    drop(app);
+
+    let mut attempts = Vec::new();
+    // In each round all six writers reach commit together, on independent connections and
+    // projects. Vary the number of completed commits and how many more go onto the wire.
+    for (round, (ack_first, release_at_crash)) in [(1, 1), (2, 2), (4, 1)].into_iter().enumerate() {
+        let (proxy, gate) = FaultProxy::start_gated(addr, ProxyRequest::surreal_rpc("commit"))
+            .await
+            .unwrap();
+        let mut clients = Vec::new();
+        for _ in 0..WRITERS {
+            clients.push(store(&proxy.address(), &server).await);
+        }
+
+        let mut calls = JoinSet::new();
+        for (writer, store) in clients.into_iter().enumerate() {
+            calls.spawn(async move {
+                let key = format!("create-{round}-{writer}");
+                let task = NewTask {
+                    project: format!("writer{writer}").parse().unwrap(),
+                    title: Title::new(&key).unwrap(),
+                    body: format!("payload for {key}"),
+                    kind: TaskKind::default(),
+                    priority: Priority::default(),
+                    labels: BTreeSet::new(),
+                    acceptance: Vec::new(),
+                    files: Vec::new(),
+                    blocks: Vec::new(),
+                    parent: None,
+                };
+                let answer = store
+                    .create_task(&write_context(&key), task, &created)
+                    .await;
+                (key, answer)
+            });
+        }
+        wait_for(
+            || gate.arrived() == u64::try_from(WRITERS).unwrap(),
+            "all writers at commit",
+        )
+        .await;
+        assert_eq!(gate.forwarded(), 0);
+        gate.release(ack_first);
+        let first_sent = u64::try_from(ack_first).unwrap();
+        wait_for(
+            || gate.forwarded() == first_sent,
+            "the first commit RPCs on the wire",
+        )
+        .await;
+        for _ in 0..ack_first {
+            let (key, answer) = calls.join_next().await.unwrap().unwrap();
+            let Ok(Written::Fresh(task)) = answer else {
+                panic!("expected an acknowledgement for {key} before SIGKILL: {answer:?}");
+            };
+            attempts.push((key, Some(created(&task))));
+        }
+        gate.release(release_at_crash);
+        let sent = u64::try_from(ack_first + release_at_crash).unwrap();
+        wait_for(
+            || gate.forwarded() == sent,
+            "the next commit RPCs on the wire",
+        )
+        .await;
+        assert!(sent < gate.arrived(), "at least one commit is still held");
+        let pid = server.pid().unwrap();
+        assert!(server.is_running());
+        server.kill().unwrap();
+        assert!(
+            tokio::net::TcpStream::connect(addr).await.is_err(),
+            "SurrealDB {pid} still answered on {addr} after SIGKILL"
+        );
+        drop(proxy);
+
+        while let Some(call) = calls.join_next().await {
+            let (key, answer) = call.unwrap();
+            match answer {
+                Ok(Written::Fresh(task)) => attempts.push((key, Some(created(&task)))),
+                Err(StoreError::Unavailable(_)) => attempts.push((key, None)),
+                other => panic!("unexpected result for {key} around SIGKILL: {other:?}"),
+            }
+        }
+        server.restart().await.unwrap();
+        assert_eq!(server.addr(), addr);
+        assert_eq!(server.data_dir(), data);
+        check_recovered(&server, &attempts).await;
+    }
+}
+
+async fn check_recovered(server: &ScratchServer, attempts: &[(String, Option<StoredResponse>)]) {
+    let snapshot = Snapshot::read(server).await;
+    let (tasks, events) = (&snapshot.tasks, &snapshot.events);
+
+    for (key, acknowledged) in attempts {
+        let matching: Vec<_> = tasks.iter().filter(|task| task["title"] == *key).collect();
+        let stored = snapshot.response(key);
+        if let Some(reply) = acknowledged {
+            assert_eq!(
+                stored.as_ref(),
+                Some(reply),
+                "lost acknowledged response for {key}"
+            );
+            assert_eq!(matching.len(), 1, "lost acknowledged task {key}");
+        }
+        match matching.as_slice() {
+            [] => assert!(stored.is_none(), "response without task for {key}"),
+            [task] => {
+                let reply = stored.unwrap_or_else(|| panic!("task without response for {key}"));
+                let view: TaskView = serde_json::from_slice(&reply.body).unwrap();
+                assert_eq!(view.title.as_str(), key);
+                assert_eq!(task["body"], view.body);
+                let [project, number] = task["key"].as_array().unwrap().as_slice() else {
+                    panic!("expected a two-part task record id for {key}");
+                };
+                assert_eq!(
+                    view.id.to_string(),
+                    format!("{}-{number}", project.as_str().unwrap())
+                );
+                let history: Vec<_> = events
+                    .iter()
+                    .filter(|event| event["task"] == task["id"])
+                    .collect();
+                assert_eq!(history.len(), 1, "missing or doubled history for {key}");
+                assert_eq!(history[0]["verb"], "created");
+            }
+            _ => panic!("created {key} more than once"),
+        }
+    }
+    assert_eq!(
+        events.len(),
+        tasks.len(),
+        "events must have a matching task"
+    );
+    for project in &snapshot.projects {
+        let count = tasks
+            .iter()
+            .filter(|task| task["project"] == project["id"])
+            .count();
+        assert_eq!(
+            project["next_number"],
+            count + 1,
+            "numbering stayed atomic for {project}"
+        );
+    }
+}
+
+/// Hold the request-record insert so the targeted cut can't hit the route's earlier
+/// touch-agent commit. Read the committed answer from outside the cut before retrying.
+async fn replay_after_cut(
+    server: &ScratchServer,
+    path: &str,
+    key: &str,
+    body: &Value,
+    status: StatusCode,
+) -> Reply {
+    let (proxy, gate) = FaultProxy::start_gated(
+        server.addr(),
+        ProxyRequest::surreal_query("CREATE $id SET hash = $hash"),
+    )
+    .await
+    .unwrap();
+    let app = api(&proxy.address(), server).await;
+    let first = tokio::spawn({
+        let (app, path, key, body) = (app.clone(), path.to_owned(), key.to_owned(), body.clone());
+        async move { post(&app, &path, AGENT, &key, &body).await }
+    });
+    wait_for(|| gate.arrived() == 1, "the write's idempotency insert").await;
+    assert_eq!(gate.forwarded(), 0);
+    proxy.lose_answer(ProxyRequest::surreal_rpc("commit"));
+    gate.release(1);
+    let lost = first.await.unwrap();
+    assert_eq!(gate.forwarded(), 1);
+    assert_eq!(proxy.cuts(), 1);
+    assert_eq!(proxy.lost_answers().len(), 1, "the commit's answer was cut");
+    assert_eq!(lost.problem(), Some(ExitCode::Unreachable));
+    proxy.disarm();
+    let after_first = Snapshot::read(server).await;
+    let original = after_first
+        .response(key)
+        .expect("the first write committed");
+    assert_eq!(original.status, status.as_u16());
+
+    // If replay re-executes a write, let it finish, so the fault itself can't mask it.
+    gate.release(1);
+    let retried = post(&app, path, AGENT, key, body).await;
+    retried.expect(status);
+    assert_eq!(retried.content_type, original.content_type);
+    assert_eq!(
+        retried.body, original.body,
+        "replay must return the first answer byte for byte"
+    );
+    assert_eq!(
+        gate.arrived(),
+        1,
+        "replay tried to insert a second response"
+    );
+    assert_eq!(
+        Snapshot::read(server).await,
+        after_first,
+        "replay changed the database"
+    );
+    retried
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_commit_answer_replays_create_claim_close_and_link_once() {
+    let Some(server) = migrated().await else {
+        return;
+    };
+    let app = api(&server.address(), &server).await;
+    project(&app, "faults").await;
+
+    let create = replay_after_cut(
+        &server,
+        "/tasks",
+        "lost-create",
+        &json!({"project": "faults", "title": "recover me"}),
+        StatusCode::CREATED,
+    )
+    .await
+    .decode::<TaskView>();
+    let other = task(&app, "link-target").await;
+    assert_eq!(
+        other.id.to_string(),
+        "faults-2",
+        "replay must not consume a number"
+    );
+
+    let claim = replay_after_cut(
+        &server,
+        &format!("/tasks/{}/claim", create.id),
+        "lost-claim",
+        &json!({"lease": "1m"}),
+        StatusCode::OK,
+    )
+    .await
+    .decode::<ClaimResponse>();
+    assert_eq!(claim.task, create.id);
+    let claimed = show(&app, &claim.task).await;
+    assert_eq!(claimed.task.claim.unwrap().epoch, claim.epoch);
+    assert_eq!(
+        claimed
+            .events
+            .unwrap()
+            .iter()
+            .filter(|event| event.verb == EventVerb::Claimed)
+            .count(),
+        1
+    );
+
+    let closed = replay_after_cut(
+        &server,
+        &format!("/tasks/{}/close", create.id),
+        "lost-close",
+        &json!({"token": claim.token, "outcome": "done", "report": "Only once"}),
+        StatusCode::OK,
+    )
+    .await
+    .decode::<TaskView>();
+    assert_eq!(closed.status, Status::Closed);
+    let linked = replay_after_cut(
+        &server,
+        &format!("/tasks/{}/links", other.id),
+        "lost-link",
+        &json!({"kind": "blocks", "to": create.id}),
+        StatusCode::CREATED,
+    )
+    .await
+    .decode::<muster_api::LinkView>();
+    let detail = show(&app, &claim.task).await;
+    assert_eq!(detail.task.status, Status::Closed);
+    assert_eq!(detail.task.report.as_deref(), Some("Only once"));
+    assert_eq!(detail.links, vec![linked]);
+    let final_rows = Snapshot::read(&server).await;
+    assert_eq!(final_rows.tasks.len(), 2);
+    assert_eq!(final_rows.blocks.len(), 1);
+    assert_eq!(final_rows.notes.len(), 1, "close wrote one report note");
+}
+
+/// Run the actual daemon, using port 0 and private credentials, state, and logs. The HTTP
+/// test client uses a separate router with fixed peers so no test needs local Tailscale.
+struct Daemon {
+    child: Child,
+}
+
+impl Daemon {
+    async fn start(dir: &Path, log_name: &str) -> Self {
+        let log_path = dir.join(log_name);
+        let mut daemon = Self {
+            child: Command::new(env!("CARGO_BIN_EXE_musterd"))
+                .arg("--config")
+                .arg(dir.join("musterd.toml"))
+                .arg("serve")
+                .env("CREDENTIALS_DIRECTORY", dir.join("credentials"))
+                .env("XDG_RUNTIME_DIR", dir.join("run"))
+                .env("TOKIO_WORKER_THREADS", "2")
+                .env("RUST_LOG", "info")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(fs::File::create(&log_path).unwrap())
+                .spawn()
+                .unwrap(),
+        };
+        wait_for(
+            || {
+                let log = fs::read_to_string(&log_path).unwrap();
+                assert!(daemon.child.try_wait().unwrap().is_none(), "{log}");
+                log.contains("\"message\":\"listening\"") && log.contains("writes go ahead")
+            },
+            "musterd's listener and clock guard",
+        )
+        .await;
+        daemon
+    }
+
+    fn kill(&mut self) {
+        assert!(
+            self.child.try_wait().unwrap().is_none(),
+            "musterd was running"
+        );
+        self.child.kill().unwrap();
+        assert_eq!(
+            self.child.wait().unwrap().signal(),
+            Some(9),
+            "musterd died by SIGKILL"
+        );
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+fn daemon_files(dir: &Path, server: &ScratchServer) {
+    let tokens_path = dir.join("machine-tokens.toml");
+    fs::write(&tokens_path, tokens().to_toml().unwrap()).unwrap();
+    fs::write(
+        dir.join("musterd.toml"),
+        config_text(&server.address(), &tokens_path),
+    )
+    .unwrap();
+    let credentials = dir.join("credentials");
+    fs::create_dir(&credentials).unwrap();
+    fs::write(
+        credentials.join("musterd.pass"),
+        &server.musterd().unwrap().password,
+    )
+    .unwrap();
+}
+
+async fn claim(app: &Router, task: &TaskView, lease: &str) -> ClaimResponse {
+    let path = format!("/tasks/{}/claim", task.id);
+    let reply = post(
+        app,
+        &path,
+        AGENT,
+        &format!("claim-{}", task.id),
+        &json!({"lease": lease}),
+    )
+    .await;
+    reply.expect(StatusCode::OK);
+    reply.decode()
+}
+
+async fn past(at: Timestamp) {
+    while Timestamp::now() <= at {
+        let remaining = at.duration_since(Timestamp::now());
+        sleep(Duration::try_from(remaining).unwrap_or_default().max(POLL)).await;
+    }
+}
+
+async fn expect_expiry(app: &Router, claim: &ClaimResponse, deadline: Timestamp) -> TaskDetail {
+    let remaining = Duration::try_from(deadline.duration_since(Timestamp::now()))
+        .expect("the test reached the expiry check before its deadline");
+    let detail = timeout(remaining, async {
+        loop {
+            let detail = show(app, &claim.task).await;
+            if detail.task.status == Status::Open {
+                return detail;
+            }
+            assert_eq!(detail.task.status, Status::InProgress);
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "the restarted reaper did not expire {} by {deadline}",
+            claim.task
+        )
+    });
+
+    let last = detail
+        .task
+        .last_claim
+        .as_ref()
+        .expect("the expired claim is kept");
+    assert_eq!(last.agent, AGENT.parse().unwrap());
+    assert_eq!(last.epoch, claim.epoch);
+    assert_eq!(last.ended, ClaimEnd::Expired);
+    assert!(detail.task.claim.is_none());
+    let events = detail.events.as_deref().unwrap();
+    let [created, claimed, expired] = events else {
+        panic!(
+            "expected exactly one claim and expiry for {}: {events:?}",
+            claim.task
+        );
+    };
+    assert_eq!(created.verb, EventVerb::Created);
+    assert_eq!(claimed.verb, EventVerb::Claimed);
+    assert_eq!(expired.verb, EventVerb::Expired);
+    assert_eq!(expired.actor, ActorView::System(SystemActor::Reaper.into()));
+    assert!(
+        expired.at >= claim.lease_until,
+        "the reaper expired the claim early"
+    );
+    assert!(expired.at <= deadline, "the reaper expired the claim late");
+    detail
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restarted_daemon_preserves_live_claims_and_reaps_overdue_and_future_leases() {
+    let Some(server) = migrated().await else {
+        return;
+    };
+    let app = api(&server.address(), &server).await;
+    project(&app, "faults").await;
+    let live_task = task(&app, "surviving-lease").await;
+    let later_task = task(&app, "future-expiry").await;
+    let overdue_task = task(&app, "expiry-during-outage").await;
+
+    let dir = tempfile::tempdir().unwrap();
+    daemon_files(dir.path(), &server);
+    let mut daemon = Daemon::start(dir.path(), "before.log").await;
+    let live = claim(&app, &live_task, "30s").await;
+    let later = claim(&app, &later_task, "7s").await;
+    let overdue = claim(&app, &overdue_task, "2s").await;
+    let before = show(&app, &live.task).await;
+    assert_eq!(before.task.status, Status::InProgress);
+    daemon.kill();
+    assert!(
+        Timestamp::now() < overdue.lease_until,
+        "all leases were live at SIGKILL"
+    );
+
+    past(overdue.lease_until).await;
+    assert_eq!(
+        show(&app, &overdue.task).await.task.status,
+        Status::InProgress,
+        "the expired lease is still on disk while musterd is down"
+    );
+    let mut restarted = Daemon::start(dir.path(), "after.log").await;
+    let restarted_at = Timestamp::now();
+    assert!(
+        Timestamp::now() < later.lease_until,
+        "restart completed with a short lease live"
+    );
+    assert_eq!(
+        show(&app, &live.task).await,
+        before,
+        "the live claim survived unchanged"
+    );
+
+    // A different agent can't take a live lease. The original token still extends the
+    // same epoch. A live extension writes no event.
+    let refused = post(
+        &app,
+        &format!("/tasks/{}/claim", live.task),
+        DIFFERENT_AGENT,
+        "take-live",
+        &json!({}),
+    )
+    .await;
+    assert_eq!(refused.problem(), Some(ExitCode::AlreadyClaimed));
+    let renewed = post(
+        &app,
+        &format!("/tasks/{}/renew", live.task),
+        AGENT,
+        "renew-live",
+        &json!({"lease": "1m", "token": live.token}),
+    )
+    .await;
+    renewed.expect(StatusCode::OK);
+    let renewal: RenewResponse = renewed.decode();
+    assert_eq!(renewal.mode, RenewMode::Extended);
+    assert!(renewal.lease_until > live.lease_until);
+    let extended = show(&app, &live.task).await;
+    let same_claim = extended.task.claim.unwrap();
+    assert_eq!(same_claim.agent, AGENT.parse().unwrap());
+    assert_eq!(same_claim.epoch, live.epoch);
+    assert_eq!(same_claim.lease_until, renewal.lease_until);
+    assert_eq!(extended.events, before.events);
+
+    // Let the 200 ms reaper interval run, with room for #98's one-second clock guard and
+    // the store's two-second call budget (which includes #101's observed write stalls).
+    let reaped_overdue = expect_expiry(
+        &app,
+        &overdue,
+        restarted_at.checked_add(REAP_MARGIN).unwrap(),
+    )
+    .await;
+    let _ = expect_expiry(
+        &app,
+        &later,
+        later.lease_until.checked_add(REAP_MARGIN).unwrap(),
+    )
+    .await;
+    assert_eq!(
+        show(&app, &overdue.task).await,
+        reaped_overdue,
+        "later passes did not repeat the expiry"
+    );
+    assert!(restarted.child.try_wait().unwrap().is_none());
+}

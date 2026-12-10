@@ -43,6 +43,7 @@ use crate::AppState;
 use crate::error::ApiError;
 
 mod claims;
+mod export;
 mod later;
 mod links;
 mod meta;
@@ -100,7 +101,7 @@ fn handler<S: Store + 'static>(op: &Operation) -> MethodRouter<AppState<S>> {
         "subscribe" => bind(op.method, projects::subscribe::<S>),
         "unsubscribe" => bind(op.method, projects::unsubscribe::<S>),
         "importTasks" => bind(op.method, later::import),
-        "exportTasks" => bind(op.method, later::export),
+        "exportTasks" => bind(op.method, export::export::<S>),
         "serverStatus" => bind(op.method, meta::status::<S>),
         _ => bind(op.method, unrouted),
     }

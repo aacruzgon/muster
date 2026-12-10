@@ -39,7 +39,7 @@ pub(crate) fn on_disk() -> BTreeSet<String> {
                 .strip_prefix(&root)
                 .ok()
                 .and_then(|p| p.to_str())
-                .and_then(|p| p.strip_suffix(".json"))
+                .and_then(|p| p.strip_suffix(".json").or_else(|| p.strip_suffix(".jsonl")))
             {
                 names.insert(name.to_owned());
             }
@@ -69,6 +69,51 @@ pub(crate) fn read(name: &str) -> Value {
 pub(crate) fn check(name: &str, got: &Value) {
     let path = dir().join(format!("{name}.json"));
     let text = serde_json::to_string_pretty(got).unwrap() + "\n";
+    if std::env::var_os(UPDATE).is_some() {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, &text).unwrap();
+        return;
+    }
+    let want = std::fs::read_to_string(&path).unwrap_or_else(|e| {
+        panic!(
+            "no golden {}: {e}; write it with {UPDATE}=1",
+            path.display()
+        )
+    });
+    assert_eq!(
+        text, want,
+        "{name} differs from its golden; rewrite it with {UPDATE}=1 if that is meant"
+    );
+}
+
+/// The JSONL golden `name`, parsed one JSON value per line.
+///
+/// # Panics
+/// When there is none, or a line isn't JSON.
+#[track_caller]
+pub(crate) fn read_lines(name: &str) -> Vec<Value> {
+    let path = dir().join(format!("{name}.jsonl"));
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| {
+        panic!(
+            "no golden {}: {e}; write it with {UPDATE}=1",
+            path.display()
+        )
+    });
+    text.lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+/// Compares `got` (one JSON value per line) with the JSONL golden `name`, byte for byte,
+/// or writes it under [`UPDATE`].
+#[track_caller]
+pub(crate) fn check_lines(name: &str, got: &[Value]) {
+    let path = dir().join(format!("{name}.jsonl"));
+    let mut text = String::new();
+    for line in got {
+        text.push_str(&serde_json::to_string(line).unwrap());
+        text.push('\n');
+    }
     if std::env::var_os(UPDATE).is_some() {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, &text).unwrap();

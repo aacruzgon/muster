@@ -119,6 +119,29 @@ impl Client {
         self.send(Method::Get, path, query, None)
     }
 
+    /// `GET /v1{path}?{query}` returning `application/x-ndjson`: validates each line as
+    /// `T` and returns the raw JSON lines (without their trailing newlines), preserving
+    /// any extra fields a newer server sends. An empty body returns an empty list.
+    ///
+    /// # Errors
+    /// [`ClientError`]: a problem from the server, an unreadable line, or no answer
+    /// before the deadline.
+    pub fn read_ndjson<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+    ) -> Result<Vec<String>, ClientError> {
+        debug_assert!(path.starts_with('/'), "{path}");
+        let request = Prepared {
+            method: Method::Get,
+            uri: format!("{}/v1{path}{}", self.server, query_string(query)),
+            accept: "application/x-ndjson",
+            body: None,
+            key: None,
+        };
+        interpret_ndjson::<T>(&self.retrying(&request)?)
+    }
+
     /// A write with a JSON `body`, and its answer. It takes a new idempotency key,
     /// which every retry of this write repeats.
     ///
@@ -176,6 +199,7 @@ impl Client {
         let request = Prepared {
             method,
             uri: format!("{}/v1{path}{}", self.server, query_string(query)),
+            accept: "application/json",
             body,
             key,
         };
@@ -223,7 +247,7 @@ impl Client {
                 http::header::AUTHORIZATION,
                 format!("Bearer {}", self.token.expose()),
             )
-            .header(http::header::ACCEPT, "application/json")
+            .header(http::header::ACCEPT, request.accept)
             .header(HEADER_AGENT, self.identity.to_string())
             .header(HEADER_CLI_VERSION, CLI_VERSION);
         if let Some(kind) = self.kind.and_then(kind_text) {
@@ -277,6 +301,7 @@ impl Client {
 struct Prepared {
     method: Method,
     uri: String,
+    accept: &'static str,
     body: Option<Vec<u8>>,
     key: Option<IdempotencyKey>,
 }
@@ -409,6 +434,32 @@ fn interpret<T: DeserializeOwned>(reply: &Reply) -> Result<T, ClientError> {
         }
         .map_err(|e| ResponseError::Unreadable(e).into());
     }
+    error_reply(reply)
+}
+
+/// Turns an NDJSON answer into validated JSON lines, or the error it ends in.
+fn interpret_ndjson<T: DeserializeOwned>(reply: &Reply) -> Result<Vec<String>, ClientError> {
+    check_versions(&reply.versions)?;
+    if !(200..300).contains(&reply.status) {
+        return error_reply(reply);
+    }
+    if reply.body.is_empty() {
+        return Ok(Vec::new());
+    }
+    let body = reply.body.strip_suffix(b"\n").unwrap_or(&reply.body);
+    let mut lines = Vec::new();
+    for raw in body.split(|b| *b == b'\n') {
+        let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
+        let _: T = serde_json::from_slice(raw).map_err(ResponseError::Unreadable)?;
+        // `serde_json::from_slice` accepted `raw`, so it is valid UTF-8.
+        let text = String::from_utf8(raw.to_vec())
+            .expect("bytes accepted by serde_json::from_slice are UTF-8");
+        lines.push(text);
+    }
+    Ok(lines)
+}
+
+fn error_reply<T>(reply: &Reply) -> Result<T, ClientError> {
     match serde_json::from_slice::<Problem>(&reply.body) {
         Ok(problem) => Err(ClientError::Server(problem)),
         Err(_) => Err(ClientError::Status(reply.status)),

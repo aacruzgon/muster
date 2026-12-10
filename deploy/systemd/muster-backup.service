@@ -1,0 +1,21 @@
+[Unit]
+Description=Hourly Muster database backup
+Documentation=file:///home/acruzgon/muster/docs/backup-and-recovery.md
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/bin:/opt/muster:/usr/local/bin:/usr/bin:/bin
+EnvironmentFile=%h/.config/muster/backup.env
+# The viewer password reaches the job through systemd's tmpfs credential copy (mode 0400),
+# never on the command line or in the environment (docs/security.md, spike P0.7).
+LoadCredential=backup.pass:%h/.config/muster/backup.pass
+ExecStart=%h/.local/bin/muster-backup
+# Hardening (docs/operations.md, spike P0.7):
+# - Never ProtectHome=yes: in a user unit it hides /run/user/<uid>, breaking LoadCredential=.
+# - PrivateTmp=yes isolates temporary plaintext exports while restore-test and age run.
+# - "-" prefix prevents 226/NAMESPACE if the directory does not exist yet; create it at install.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+ReadWritePaths=-%h/.local/share/muster/exports

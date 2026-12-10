@@ -182,7 +182,7 @@ fn decode<T: for<'de> Deserialize<'de>>(row: serde_json::Value) -> Result<T, Fai
 }
 
 /// A task's id from its record key, `[project, number]`.
-fn task_id(key: (String, u32)) -> Result<TaskId, BadRecord> {
+pub(crate) fn task_id(key: (String, u32)) -> Result<TaskId, BadRecord> {
     let (project, number) = key;
     Ok(TaskId {
         project: ProjectKey::new(project).map_err(|_| BadRecord::Key("task"))?,

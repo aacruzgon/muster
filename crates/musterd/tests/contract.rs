@@ -54,8 +54,7 @@ const METHOD_KEYS: [&str; 9] = [
 /// below; their auth and current `Problem` responses are still validated in the active suite.
 ///
 /// Each entry is `(operationId, current_http_status, roadmap_note)`.
-const UNIMPLEMENTED_SUCCESS: [(&str, u16, &str); 5] = [
-    ("exportTasks", 503, "stub in routes/later.rs (roadmap B1)"),
+const UNIMPLEMENTED_SUCCESS: [(&str, u16, &str); 4] = [
     (
         "graphTask",
         503,
@@ -2406,15 +2405,26 @@ async fn exercise_unimplemented_error_paths(
     rec: &mut CoverageRecorder,
     main_id: &str,
 ) {
-    // 24–29. Unimplemented Phase 2/3/4 operations: validate their auth (401) and current
+    // Export returns 200 NDJSON with every project, task, link and note.
+    srv.check(
+        "exportTasks",
+        Req::get("/v1/export").no_token(),
+        StatusCode::UNAUTHORIZED,
+        Some(rec),
+    )
+    .await;
+    srv.check(
+        "exportTasks",
+        Req::get("/v1/export"),
+        StatusCode::OK,
+        Some(rec),
+    )
+    .await;
+
+    // 25–29. Unimplemented Phase 2/3/4 operations: validate their auth (401) and current
     // Problem responses against `openapi.yaml`. Their `200` contract tests are separate
     // `#[ignore = "not built yet (roadmap …)"]` tests below.
-    let unimplemented_reqs: [(&str, Req, StatusCode); 5] = [
-        (
-            "exportTasks",
-            Req::get("/v1/export"),
-            StatusCode::SERVICE_UNAVAILABLE,
-        ),
+    let unimplemented_reqs: [(&str, Req, StatusCode); 4] = [
         (
             "graphTask",
             Req::get(format!("/v1/tasks/{main_id}/graph")),
@@ -3265,13 +3275,86 @@ async fn list_events_returns_200_event_page() {
         .await;
 }
 
-// B1 turns this case on when it builds the export endpoint.
 #[tokio::test]
-#[ignore = "not built yet (roadmap B1)"]
 async fn export_tasks_returns_200_ndjson() {
     let srv = LiveServer::start().await;
-    srv.check("exportTasks", Req::get("/v1/export"), StatusCode::OK, None)
+    // Empty database returns 200 OK with empty NDJSON body.
+    let empty = srv
+        .check("exportTasks", Req::get("/v1/export"), StatusCode::OK, None)
         .await;
+    assert_eq!(empty.bytes.as_slice(), b"");
+
+    // Seed a project, two tasks (one claimed), a link and a note, then validate every line.
+    srv.check(
+        "addProject",
+        Req::post("/v1/projects")
+            .key(srv.fresh_key())
+            .json(&json!({"key": "uwb", "name": "UWB"})),
+        StatusCode::CREATED,
+        None,
+    )
+    .await;
+    let first = srv
+        .check(
+            "createTask",
+            Req::post("/v1/tasks")
+                .key(srv.fresh_key())
+                .json(&json!({"project": "uwb", "title": "First"})),
+            StatusCode::CREATED,
+            None,
+        )
+        .await
+        .json();
+    let second = srv
+        .check(
+            "createTask",
+            Req::post("/v1/tasks")
+                .key(srv.fresh_key())
+                .json(&json!({"project": "uwb", "title": "Second"})),
+            StatusCode::CREATED,
+            None,
+        )
+        .await
+        .json();
+    let a = first["id"].as_str().unwrap();
+    let b = second["id"].as_str().unwrap();
+    let claimed = srv
+        .check(
+            "claimTask",
+            Req::post(format!("/v1/tasks/{a}/claim"))
+                .key(srv.fresh_key())
+                .json(&json!({})),
+            StatusCode::OK,
+            None,
+        )
+        .await
+        .json();
+    let token = claimed["token"].as_str().unwrap();
+    srv.check(
+        "linkTask",
+        Req::post(format!("/v1/tasks/{a}/links"))
+            .key(srv.fresh_key())
+            .json(&json!({"kind": "blocks", "to": b})),
+        StatusCode::CREATED,
+        None,
+    )
+    .await;
+    srv.check(
+        "addNote",
+        Req::post(format!("/v1/tasks/{a}/notes"))
+            .key(srv.fresh_key())
+            .json(&json!({"kind": "progress", "body": "halfway"})),
+        StatusCode::CREATED,
+        None,
+    )
+    .await;
+
+    let exported = srv
+        .check("exportTasks", Req::get("/v1/export"), StatusCode::OK, None)
+        .await;
+    let text = exported.text();
+    assert!(!text.contains(token), "claim token leaked in /v1/export");
+    assert_eq!(text.lines().count(), 5, "{text}");
 }
 
 // The Phase 4 import task turns this case on when it builds the endpoint.

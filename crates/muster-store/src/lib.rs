@@ -4,6 +4,7 @@
 // never edit this one or `surreal.rs` (docs/roadmap.md, "One owner per crate root").
 mod claim;
 mod commit;
+mod export;
 mod feed;
 mod lifecycle;
 mod meta;
@@ -294,6 +295,22 @@ pub struct TaskSnapshot {
     pub notes: Vec<Note>,
     /// Its events, in commit order, as [`Store::events`] gives them.
     pub events: Vec<HistoryEntry>,
+}
+
+/// Every project, task, edge and note in the store, read in one read-only snapshot
+/// ([`Store::export`]); `musterd` answers it as `application/x-ndjson` lines of
+/// `muster_api::ExportLine`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportSnapshot {
+    /// Every project, in key order (`ORDER BY id`).
+    pub projects: Vec<Project>,
+    /// Every task, in id order (`ORDER BY id`).
+    pub tasks: Vec<Task>,
+    /// Every edge across all four link tables, in order of kind, then `from`, then `to`.
+    pub links: Vec<Link>,
+    /// Every note across all tasks, in task id order, then commit order (`task_rev`,
+    /// `task_seq`, `id`).
+    pub notes: Vec<Note>,
 }
 
 /// The schema version: the newest migration applied.
@@ -696,6 +713,11 @@ pub trait Store: Send + Sync {
     /// task that doesn't exist is [`Missing::Task`]; a bad record is reported as by
     /// [`Store::task`].
     fn show(&self, id: &TaskId) -> impl Future<Output = StoreResult<TaskSnapshot>> + Send;
+    /// Every project, task, edge and note in the store, read in **one read-only
+    /// transaction**, so they are one consistent snapshot for `GET /v1/export` and
+    /// `muster export` (roadmap B1). A record that doesn't decode or breaks a core
+    /// invariant fails the whole call, as for [`Store::tasks`] and [`Store::projects`].
+    fn export(&self) -> impl Future<Output = StoreResult<ExportSnapshot>> + Send;
 
     /// Creates a task, numbering it from its project. Its `blocks` and `parent` edges
     /// follow the rules of [`Store::link`].

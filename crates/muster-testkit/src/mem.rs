@@ -66,9 +66,9 @@ use muster_core::{
 };
 use muster_store::{
     AgentReport, BlockRequest, ChangeSet, ClaimGranted, ClaimRequest, ClaimTarget, CloseRequest,
-    DatabaseStatus, EditGuard, ExpiredLease, Missing, NewNote, NewTask, ReadyQuery, Renewed,
-    Respond, SchemaVersion, SearchHit, Store, StoreError, StoreResult, StoredResponse, TaskFilter,
-    TaskPatch, TaskSnapshot, WriteContext, Written,
+    DatabaseStatus, EditGuard, ExpiredLease, ExportSnapshot, Missing, NewNote, NewTask, ReadyQuery,
+    Renewed, Respond, SchemaVersion, SearchHit, Store, StoreError, StoreResult, StoredResponse,
+    TaskFilter, TaskPatch, TaskSnapshot, WriteContext, Written,
 };
 use serde_json::{Map, Value, json};
 
@@ -1336,6 +1336,29 @@ impl Store for MemStore {
             links: st.links_around(id, NonZeroU32::MIN),
             notes: st.notes_of(id),
             events: st.events_of(id),
+        })
+    }
+
+    async fn export(&self) -> StoreResult<ExportSnapshot> {
+        // One lock: every project, task, edge and note in one snapshot.
+        let st = self.lock();
+        let projects = st.projects.values().cloned().collect();
+        let tasks = st
+            .tasks
+            .keys()
+            .map(|id| st.read_task(id).cloned())
+            .collect::<StoreResult<Vec<_>>>()?;
+        let mut links = st.links.clone();
+        links.sort_by(|a, b| (a.kind(), a.from(), a.to()).cmp(&(b.kind(), b.from(), b.to())));
+        let mut stored_notes: Vec<&StoredNote> = st.notes.iter().collect();
+        stored_notes
+            .sort_by(|a, b| (&a.note.task, a.place, a.seq).cmp(&(&b.note.task, b.place, b.seq)));
+        let notes = stored_notes.into_iter().map(|n| n.note.clone()).collect();
+        Ok(ExportSnapshot {
+            projects,
+            tasks,
+            links,
+            notes,
         })
     }
 

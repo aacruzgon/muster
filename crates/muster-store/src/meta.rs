@@ -263,19 +263,21 @@ async fn load_project(tx: &Tx, key: &ProjectKey) -> Result<Project, Fail> {
     Ok(row.project()?)
 }
 
+/// Every project in `tx`'s snapshot, in key order. One that doesn't decode fails the call.
+pub(crate) async fn projects_in(tx: &Tx) -> Result<Vec<Project>, Fail> {
+    project_rows(tx, Stmt::new(PROJECTS))
+        .await?
+        .into_iter()
+        .map(|row| row.project().map_err(Fail::from))
+        .collect()
+}
+
 /// [`crate::Store::projects`]: every project, in key order. One that doesn't decode fails the
 /// call.
 pub(crate) async fn projects(store: &SurrealStore) -> StoreResult<Vec<Project>> {
     store
         .read(|tx| async move {
-            let result = async {
-                project_rows(&tx, Stmt::new(PROJECTS))
-                    .await?
-                    .into_iter()
-                    .map(|row| row.project().map_err(Fail::from))
-                    .collect()
-            }
-            .await;
+            let result = projects_in(&tx).await;
             (tx, result)
         })
         .await

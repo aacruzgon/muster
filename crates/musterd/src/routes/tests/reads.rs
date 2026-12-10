@@ -206,3 +206,70 @@ async fn status_reports_the_versions_and_the_servers_own_clock() {
         .await
         .expect_problem(ExitCode::BadInput);
 }
+
+#[tokio::test]
+async fn export_streams_projects_tasks_links_and_notes_as_ndjson_without_tokens() {
+    let app = App::new();
+
+    // Empty store returns 200 OK with application/x-ndjson and empty body.
+    let empty = app.get("/export").await;
+    empty.expect(StatusCode::OK);
+    assert_eq!(
+        empty.headers[axum::http::header::CONTENT_TYPE],
+        "application/x-ndjson"
+    );
+    assert!(empty.bytes.is_empty(), "{}", empty.text());
+
+    // Seed project, tasks (one claimed), link, and note.
+    app.project().await;
+    let a = app.task("first").await;
+    let b = app.task("second").await;
+    let token = app.claim("mac:w1", &a).await;
+    app.post(
+        &format!("/tasks/{a}/links"),
+        &json!({"kind": "blocks", "to": b.to_string()}),
+    )
+    .await
+    .expect(StatusCode::CREATED);
+    app.post(
+        &format!("/tasks/{a}/notes"),
+        &json!({"kind": "finding", "body": "found it"}),
+    )
+    .await
+    .expect(StatusCode::CREATED);
+
+    let reply = app.get("/export").await;
+    reply.expect(StatusCode::OK);
+    assert_eq!(
+        reply.headers[axum::http::header::CONTENT_TYPE],
+        "application/x-ndjson"
+    );
+    let text = reply.text();
+    assert!(
+        !text.contains(&token),
+        "claim token leaked in export: {text}"
+    );
+    assert!(text.ends_with('\n'), "{text:?}");
+
+    let lines: Vec<Value> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let tags: Vec<&str> = lines
+        .iter()
+        .map(|v| v["record"].as_str().unwrap())
+        .collect();
+    assert_eq!(tags, ["project", "task", "task", "link", "note"]);
+    assert_eq!(lines[0]["key"], "uwb");
+    assert_eq!(lines[1]["id"], a.to_string());
+    assert!(lines[1]["claim"].is_object());
+    assert!(lines[1]["claim"].get("token").is_none());
+    assert_eq!(lines[2]["id"], b.to_string());
+    assert_eq!(lines[3]["kind"], "blocks");
+    assert_eq!(lines[4]["body"], "found it");
+
+    // Undeclared query parameter is refused.
+    app.get("/export?project=uwb")
+        .await
+        .expect_problem(ExitCode::BadInput);
+}
