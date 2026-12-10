@@ -30,7 +30,8 @@
 #      (/healthz from the PC's own tailnet address answers 200, not 503), and
 #      `musterd admin token rotate` writes ~/.local/state/musterd/machine-tokens.toml
 #      (mode 600): the PC's token, into ~/.config/muster/token, and the Mac's, into
-#      ~/.config/muster/mac.token for you to move to the Mac, each only if missing;
+#      ~/.config/muster/mac.token for you to move to the Mac, each only if missing.
+#      Write the PC's client config pointing to the listener if it is missing;
 #  10. deploy/ci-runner/setup-runner.sh again for runner instances 1, 2 and 3, now that
 #      /var/lib/muster and /etc/muster exist, so CI's jobs can't see them (issue #9).
 #
@@ -158,6 +159,7 @@ install_file() {
 command -v tailscale >/dev/null || die "tailscale isn't installed"
 TAILNET_IP="$(tailscale ip -4 2>/dev/null | head -n 1)"
 [[ -n "$TAILNET_IP" ]] || die "tailscale ip -4 gave no address: is Tailscale up?"
+MUSTERD_ADDR="$TAILNET_IP:$MUSTERD_PORT"
 echo "Installing Muster's server for $TARGET_USER (home $UHOME, uid $UID_N) on $TAILNET_IP"
 if ((DRY_RUN)); then
   echo "Dry run: nothing is changed."
@@ -202,7 +204,7 @@ else
   tmp="$(mktemp)"
   cat >"$tmp" <<EOF
 # musterd's configuration (docs/operations.md, "Configuration"); written by install-pc.sh.
-bind = "$TAILNET_IP:$MUSTERD_PORT"
+bind = "$MUSTERD_ADDR"
 allowed_peers = $ALLOWED_PEERS
 database_url = "ws://127.0.0.1:$SURREAL_PORT"
 database_user = "musterd"
@@ -314,12 +316,12 @@ fi
 
 say "9. the checks under musterd.service: WhoIs over the LocalAPI socket, and token rotate"
 if ((DRY_RUN)); then
-  note "[dry run] would wait for http://$TAILNET_IP:$MUSTERD_PORT/readyz and check /healthz answers 200"
+  note "[dry run] would wait for http://$MUSTERD_ADDR/readyz and check /healthz answers 200"
   note "[dry run] would run 'musterd admin token rotate pc' if $CONF/token is missing, and 'mac' if $TOKENS has no mac"
 else
   ready=""
   for _ in $(seq 60); do
-    ready="$(curl -s -o /dev/null -w '%{http_code}' -m 3 "http://$TAILNET_IP:$MUSTERD_PORT/readyz" || true)"
+    ready="$(curl -s -o /dev/null -w '%{http_code}' -m 3 "http://$MUSTERD_ADDR/readyz" || true)"
     [[ "$ready" == 200 ]] && break
     state="$(user_systemctl show -p ActiveState --value musterd.service)"
     if [[ "$state" == failed ]]; then
@@ -328,7 +330,7 @@ else
     fi
     sleep 1
   done
-  health="$(curl -s -m 3 "http://$TAILNET_IP:$MUSTERD_PORT/healthz" || true)"
+  health="$(curl -s -m 3 "http://$MUSTERD_ADDR/healthz" || true)"
   # /healthz answers 200 only once WhoIs said who the PC is; 503 is "can't ask Tailscale".
   [[ "$health" == ok ]] || die "WhoIs check failed: /healthz from $TAILNET_IP answered: $health"
   note "WhoIs: musterd.service reached /var/run/tailscale/tailscaled.sock (/healthz answered ok)"
@@ -357,13 +359,15 @@ else
   [[ "$mode" == "600 $TARGET_USER" ]] || die "$TOKENS is $mode, not 600 $TARGET_USER"
   grep -q '^pc[[:space:]]*=' "$TOKENS" || die "$TOKENS has no pc"
   note "token rotate wrote $TOKENS (mode 600, $TARGET_USER)"
-  if [[ ! -e "$CONF/config.toml" ]]; then
-    tmp="$(mktemp)"
-    printf 'server = "http://acruzdebian:%s"\nmachine = "pc"\n' "$MUSTERD_PORT" >"$tmp"
-    install -o "$UID_N" -g "$GID_N" -m 600 "$tmp" "$CONF/config.toml"
-    rm -f "$tmp"
-    note "+ wrote the PC's client configuration, $CONF/config.toml"
-  fi
+fi
+if [[ -e "$CONF/config.toml" ]]; then
+  note "$CONF/config.toml exists: kept"
+else
+  tmp="$(mktemp)"
+  printf 'server = "http://%s"\nmachine = "pc"\n' "$MUSTERD_ADDR" >"$tmp"
+  change install -o "$UID_N" -g "$GID_N" -m 600 "$tmp" "$CONF/config.toml"
+  ((DRY_RUN)) && sed 's/^/     | /' "$tmp"
+  rm -f "$tmp"
 fi
 
 say "10. the CI runners again, so their jobs can't see /var/lib/muster and /etc/muster (issue #9)"
