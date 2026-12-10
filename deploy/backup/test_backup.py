@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.machinery import SourceFileLoader
@@ -11,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import random
+import re
 import shutil
 import signal
 import socket
@@ -498,6 +500,7 @@ class RetentionTests(unittest.TestCase):
                 fetch_surreal_version=mock.Mock(return_value="4.0.1"),
                 signin_viewer=mock.Mock(return_value="token"),
                 query_counts=mock.Mock(return_value=(2, 10, 20)),
+                read_feed=mock.Mock(return_value={118_000_000_000_000_000}),
                 run_surreal_export=fake_export,
                 run_restore_test=mock.Mock(return_value=(True, "verify passed")),
                 compress_and_encrypt=fake_encrypt,
@@ -517,12 +520,16 @@ class RetentionTests(unittest.TestCase):
 
 
 class StubSurreal(ThreadingHTTPServer):
-    """The three HTTP routes the script uses. With `busy`, every count finds one more event."""
+    """The three HTTP routes the script uses. With `busy`, every count finds one more event;
+    with `feed_busy`, every read of a change feed finds one more commit."""
 
-    def __init__(self, *, busy: bool) -> None:
+    def __init__(self, *, busy: bool, feed_busy: bool = False) -> None:
         super().__init__(("127.0.0.1", 0), StubSurrealHandler)
         self.busy = busy
+        self.feed_busy = feed_busy
         self.events = 20
+        self.stamps = [118_000_000_000_000_000]
+        self.feed_reads: list[str] = []
 
 
 class StubSurrealHandler(BaseHTTPRequestHandler):
@@ -532,9 +539,16 @@ class StubSurrealHandler(BaseHTTPRequestHandler):
         self._answer(b"surrealdb-4.0.1")
 
     def do_POST(self) -> None:
-        self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        body = self.rfile.read(int(self.headers.get("Content-Length", "0"))).decode()
         if self.path == "/signin":
             self._answer(json.dumps({"token": "stub-token"}).encode())
+            return
+        if body.startswith("SHOW CHANGES"):
+            self.server.feed_reads.append(body)
+            if self.server.feed_busy:
+                self.server.stamps.append(self.server.stamps[-1] + (1 << 16))
+            page = [{"versionstamp": v, "changes": [{"update": {}}]} for v in self.server.stamps]
+            self._answer(json.dumps([{"status": "OK", "result": page}]).encode())
             return
         if self.server.busy:
             self.server.events += 1
@@ -594,8 +608,9 @@ class UnfinishedRunTests(unittest.TestCase):
         os.chmod(path, 0o755)
         return str(path)
 
-    def _start(self, *, busy: bool = False) -> subprocess.Popen[str]:
-        server = StubSurreal(busy=busy)
+    def _start(self, *, busy: bool = False, feed_busy: bool = False) -> subprocess.Popen[str]:
+        server = StubSurreal(busy=busy, feed_busy=feed_busy)
+        self.server = server
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
@@ -641,6 +656,32 @@ class UnfinishedRunTests(unittest.TestCase):
         self.assertEqual(len(self.exports.read_text().split()), 3)
         self.assertFalse(self.restore_tests.exists())
         self._assert_no_export("database busy, export not taken")
+
+    def test_a_change_feed_that_moves_is_database_busy_though_the_counts_stay(self) -> None:
+        proc = self._start(feed_busy=True)
+        _, stderr = proc.communicate(timeout=60)
+        self.assertEqual(proc.returncode, 5, stderr)
+        self.assertIn("commit(s) to task or event in the change feed", stderr)
+        self.assertNotIn("counts moved", stderr)
+        self.assertEqual(len(self.exports.read_text().split()), 3)
+        self.assertFalse(self.restore_tests.exists())
+        self._assert_no_export("database busy, export not taken")
+        # Both feeds, before and after each of the 3 exports, from the overlap before the clock.
+        self.assertEqual(len(self.server.feed_reads), 12)
+        tables = {read.split()[4] for read in self.server.feed_reads}
+        self.assertEqual(tables, {"task", "event"})
+        since = int(self.server.feed_reads[0].split()[6])
+        now_ms = time.time_ns() // 1_000_000
+        self.assertLess(since >> 16, now_ms - mb.FEED_OVERLAP_MS + 1)
+        self.assertGreater(since >> 16, now_ms - mb.FEED_OVERLAP_MS - 120_000)
+
+    def test_a_quiet_feed_and_steady_counts_take_the_export(self) -> None:
+        proc = self._start()
+        _, stderr = proc.communicate(timeout=60)
+        self.assertEqual(proc.returncode, 0, stderr)
+        self.assertEqual(len(self.exports.read_text().split()), 1)
+        manifest = json.loads(self.manifest.read_text(encoding="utf-8"))
+        self.assertEqual(manifest["restore_test"], "passed")
 
     def test_an_age_too_old_for_a_post_quantum_key_stops_the_run_and_says_so(self) -> None:
         # What age 1.2.1, Debian 13's, answers, with the key it was given in place of `$2`.
@@ -732,10 +773,95 @@ class SystemdUnitTests(unittest.TestCase):
         self.assertIn("WantedBy=timers.target", timer_lines)
 
 
-class EndToEndSurrealBackupTests(unittest.TestCase):
-    """Full pipeline test against a real scratch SurrealDB 4.0.1, musterd restore-test, zstd & age."""
+class ScratchSurreal:
+    """A throwaway SurrealDB 4.0.1 with Muster's database, users and schema, as on the PC.
 
-    def _free_port(self) -> int:
+    Seeded with a project, an open task and a claimed one, each with the events the store
+    would have written. Stopped by the test's cleanup.
+    """
+
+    ROOT_PASS = "root-scratch-pass-98765"
+    BACKUP_PASS = "viewer-scratch-pass-54321"
+    ADMIN_PASS = "admin-scratch-pass-12345"
+
+    def __init__(self, test: unittest.TestCase, surreal_bin: str) -> None:
+        self.port = self._free_port()
+        self.endpoint = f"http://127.0.0.1:{self.port}"
+        env = {k: v for k, v in os.environ.items() if not k.startswith("SURREAL_")}
+        env["SURREAL_USER"] = "root"
+        env["SURREAL_PASS"] = self.ROOT_PASS
+        server = subprocess.Popen(
+            [
+                surreal_bin,
+                "start",
+                "--bind",
+                f"127.0.0.1:{self.port}",
+                "--log",
+                "warn",
+                "--no-defaults",
+                "--deny-net",
+                "--deny-scripting",
+                "--deny-arbitrary-query=guest,record",
+                "--deny-http=mcp,graphql,gql,key,signup,api,bucket",
+                "memory",
+            ],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        test.addCleanup(self._stop, server)
+        self._wait_ready()
+        self.root_tok = json.loads(
+            mb._http_request(
+                f"{self.endpoint}/signin",
+                method="POST",
+                headers={"Accept": "application/json", "Content-Type": "application/json"},
+                body=json.dumps({"user": "root", "pass": self.ROOT_PASS}).encode("utf-8"),
+            ).decode("utf-8")
+        )["token"]
+        self.sql(
+            "DEFINE NAMESPACE IF NOT EXISTS muster; USE NS muster; "
+            "DEFINE DATABASE IF NOT EXISTS main STRICT; USE DB main; "
+            f"DEFINE USER muster_admin ON DATABASE PASSWORD '{self.ADMIN_PASS}' ROLES OWNER "
+            "DURATION FOR TOKEN 1h, FOR SESSION NONE; "
+            f"DEFINE USER muster_backup ON DATABASE PASSWORD '{self.BACKUP_PASS}' ROLES VIEWER "
+            "DURATION FOR TOKEN 1h, FOR SESSION NONE;",
+            in_db=False,
+        )
+        migrations_dir = REPO_ROOT / "schema" / "migrations"
+        self.migrations = sorted(migrations_dir.glob("*.surql"))
+        for idx, mig in enumerate(self.migrations, start=1):
+            self.sql(mig.read_text(encoding="utf-8"))
+            self.sql(
+                f"CREATE schema_migration:{idx} SET name = '{mig.stem}', "
+                "applied_at = d'2026-12-09T00:00:00Z';"
+            )
+        token = "c" * 64
+        self.sql(
+            "CREATE project:uwb SET name = 'UWB', next_number = 3; "
+            "CREATE task:['uwb', 1] SET project = project:uwb, title = 'Ship B1', "
+            "body = 'Hourly backups', kind = 'task', priority = 1, status = 'open', "
+            "labels = ['backup'], acceptance = [], files = [], claim_epoch = 0, rev = 1; "
+            "CREATE event:e01 SET task = task:['uwb', 1], task_rev = 1, task_seq = 0, "
+            "actor = 'mac:orch', machine = 'mac', verb = 'created', "
+            "after = { status: 'open' }, at = d'2026-12-09T12:00:00Z'; "
+            "CREATE task:['uwb', 2] SET project = project:uwb, title = 'Held', "
+            "kind = 'task', priority = 2, status = 'in_progress', labels = [], acceptance = [], "
+            "files = [], claim_epoch = 1, rev = 2, claim = { agent: 'mac:w1', "
+            f"token: '{token}', epoch: 1, claimed_at: d'2026-12-09T12:00:00Z', "
+            "lease_until: time::now() + 1h }; "
+            "CREATE event:e02 SET task = task:['uwb', 2], task_rev = 1, task_seq = 0, "
+            "actor = 'mac:orch', machine = 'mac', verb = 'created', "
+            "after = { status: 'open' }, at = d'2026-12-09T12:00:00Z'; "
+            "CREATE event:e03 SET task = task:['uwb', 2], task_rev = 2, task_seq = 0, "
+            "actor = 'mac:w1', machine = 'mac', verb = 'claimed', before = { status: 'open' }, "
+            "after = { status: 'in_progress', claim: { agent: 'mac:w1', epoch: 1 } }, "
+            "at = d'2026-12-09T12:00:00Z';"
+        )
+
+    @staticmethod
+    def _free_port() -> int:
         for _ in range(64):
             port = random.randint(23000, 24499)
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -746,13 +872,22 @@ class EndToEndSurrealBackupTests(unittest.TestCase):
                     continue
         raise RuntimeError("no free port in 23000..24499")
 
-    def _wait_ready(self, endpoint: str, root_pass: str) -> None:
+    @staticmethod
+    def _stop(server: subprocess.Popen[bytes]) -> None:
+        server.terminate()
+        try:
+            server.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            server.kill()
+            server.wait()
+
+    def _wait_ready(self) -> None:
         deadline = time.monotonic() + 30.0
         while time.monotonic() < deadline:
             try:
-                payload = json.dumps({"user": "root", "pass": root_pass}).encode("utf-8")
+                payload = json.dumps({"user": "root", "pass": self.ROOT_PASS}).encode("utf-8")
                 req = urllib.request.Request(
-                    f"{endpoint}/signin",
+                    f"{self.endpoint}/signin",
                     data=payload,
                     headers={"Accept": "application/json", "Content-Type": "application/json"},
                     method="POST",
@@ -763,28 +898,20 @@ class EndToEndSurrealBackupTests(unittest.TestCase):
                         return
             except Exception:
                 time.sleep(0.05)
-        raise RuntimeError(f"scratch SurrealDB at {endpoint} did not become ready")
+        raise RuntimeError(f"scratch SurrealDB at {self.endpoint} did not become ready")
 
-    def _sql(
-        self,
-        endpoint: str,
-        token: str,
-        query: str,
-        *,
-        ns: str | None = None,
-        db: str | None = None,
-    ) -> list[dict[str, object]]:
+    def sql(self, query: str, *, in_db: bool = True) -> list[dict[str, object]]:
+        """Runs `query` as root, in muster/main unless `in_db` is false; every statement must pass."""
         headers = {
             "Accept": "application/json",
             "Content-Type": "text/plain",
-            "Authorization": f"Bearer {token}",
+            "Authorization": f"Bearer {self.root_tok}",
         }
-        if ns:
-            headers["Surreal-NS"] = ns
-        if db:
-            headers["Surreal-DB"] = db
+        if in_db:
+            headers["Surreal-NS"] = "muster"
+            headers["Surreal-DB"] = "main"
         raw = mb._http_request(
-            f"{endpoint}/sql", method="POST", headers=headers, body=query.encode("utf-8")
+            f"{self.endpoint}/sql", method="POST", headers=headers, body=query.encode("utf-8")
         )
         stmts = json.loads(raw.decode("utf-8"))
         for idx, stmt in enumerate(stmts):
@@ -792,228 +919,374 @@ class EndToEndSurrealBackupTests(unittest.TestCase):
                 raise AssertionError(f"statement {idx} failed: {stmt!r}")
         return stmts
 
-    def test_full_backup_restore_test_encryption_and_bad_export_failure(self) -> None:
-        surreal_pair = resolve_surreal_and_musterd()
-        if surreal_pair is None:
-            self.skipTest(
-                "surreal 4.0.1 or musterd binary not available "
-                "(set MUSTER_REQUIRE_SURREAL=1 to fail)"
+
+def require_surreal_and_musterd(test: unittest.TestCase) -> tuple[str, str]:
+    pair = resolve_surreal_and_musterd()
+    if pair is None:
+        test.skipTest(
+            "surreal 4.0.1 or musterd binary not available (set MUSTER_REQUIRE_SURREAL=1 to fail)"
+        )
+    return pair
+
+
+class ExportGuardTests(unittest.TestCase):
+    """The export guard against a real SurrealDB 4.0.1: a commit to `task` or `event` between
+    its reads refuses the export, whether or not it moves the counts."""
+
+    def setUp(self) -> None:
+        surreal_bin, musterd_bin = require_surreal_and_musterd(self)
+        self.db = ScratchSurreal(self, surreal_bin)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        pass_file = self.tmp / "backup.pass"
+        pass_file.write_text(f"{ScratchSurreal.BACKUP_PASS}\n", encoding="utf-8")
+        os.chmod(pass_file, 0o600)
+        self.cfg = mb.Config(
+            export_dir=self.tmp / "exports",
+            age_recipient=FAKE_RECIPIENT,
+            retention_hourly=48,
+            retention_daily=30,
+            surreal_endpoint=self.db.endpoint,
+            surreal_bin=surreal_bin,
+            musterd_bin=musterd_bin,
+            muster_bin="muster",
+            # Encryption isn't what these test: `zstd -q -c SRC` and `age -r KEY -o DEST`.
+            age_bin=self._tool("age", 'if [ "$3" = -o ]; then cat > "$4"; else cat >/dev/null; fi'),
+            zstd_bin=self._tool("zstd", 'cat "$3"'),
+            pass_file=pass_file,
+            daily_jsonl=False,
+        )
+        self.now = datetime(2026, 12, 9, 18, 0, 0, tzinfo=timezone.utc)
+        self.manifest = self.cfg.export_dir / "muster-20261209T180000Z.manifest.json"
+        self.exports = 0
+
+    def _tool(self, name: str, body: str) -> str:
+        path = self.tmp / name
+        path.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+        os.chmod(path, 0o755)
+        return str(path)
+
+    def _back_up_writing(self, write: str | None) -> dict[str, object]:
+        """Runs a backup that commits `write` as root after each export, before the guard's
+        second read: the window in which a torn export's write would land."""
+        export = mb.run_surreal_export
+
+        def export_then_write(cfg: object, password: str, dest: Path) -> None:
+            export(cfg, password, dest)
+            self.exports += 1
+            if write is not None:
+                self.db.sql(write)
+
+        with mock.patch.object(mb, "run_surreal_export", export_then_write):
+            return mb.run_backup(self.cfg, now=self.now)
+
+    def _counts(self) -> list[object]:
+        return [
+            stmt["result"]
+            for stmt in self.db.sql(
+                "SELECT count() AS n FROM task GROUP ALL; SELECT count() AS n FROM event GROUP ALL;"
             )
+        ]
+
+    def _assert_busy(self, write: str) -> str:
+        with self.assertRaises(mb.DatabaseBusy) as ctx:
+            self._back_up_writing(write)
+        self.assertEqual(self.exports, mb.MAX_EXPORT_ATTEMPTS)
+        manifest = json.loads(self.manifest.read_text(encoding="utf-8"))
+        self.assertEqual(manifest["restore_test"], "not_run")
+        self.assertIsNone(manifest["file"])
+        self.assertEqual(manifest["error"], str(ctx.exception))
+        self.assertIn("commit(s) to task or event in the change feed", manifest["error"])
+        return manifest["error"]
+
+    def test_a_quiet_export_is_taken(self) -> None:
+        manifest = self._back_up_writing(None)
+        self.assertEqual(self.exports, 1)
+        self.assertEqual(manifest["restore_test"], "passed")
+        self.assertEqual((manifest["tasks"], manifest["events"]), (2, 3))
+
+    def test_a_write_that_records_an_event_during_the_export_is_refused(self) -> None:
+        error = self._assert_busy(
+            "LET $t = (UPDATE ONLY task:['uwb', 1] SET title = 'Ship B1 now', rev += 1 "
+            "RETURN AFTER); "
+            "CREATE event SET task = $t.id, task_rev = $t.rev, task_seq = 0, actor = 'mac:orch', "
+            "machine = 'mac', verb = 'edited', at = time::now();"
+        )
+        # The event count moved as well.
+        self.assertIn("counts moved", error)
+
+    def test_a_renewal_during_the_export_is_refused_though_no_count_moves(self) -> None:
+        before = self._counts()
+        error = self._assert_busy(
+            "UPDATE task:['uwb', 2] SET claim.lease_until = time::now() + 1h, rev += 1;"
+        )
+        self.assertEqual(self._counts(), before)
+        self.assertNotIn("counts moved", error)
+
+    def test_an_event_deleted_for_one_added_during_the_export_is_refused(self) -> None:
+        # The archive job's delete in the same window as a write: the counts stay level.
+        self.db.sql("REMOVE EVENT append_only ON event;")
+        before = self._counts()
+        error = self._assert_busy(
+            "DELETE (SELECT VALUE id FROM event WHERE task = task:['uwb', 1] "
+            "ORDER BY task_rev LIMIT 1)[0]; "
+            "LET $t = (UPDATE ONLY task:['uwb', 1] SET title = 'Ship B1 now', rev += 1 "
+            "RETURN AFTER); "
+            "CREATE event SET task = $t.id, task_rev = $t.rev, task_seq = 0, actor = 'mac:orch', "
+            "machine = 'mac', verb = 'edited', at = time::now();"
+        )
+        self.assertEqual(self._counts()[0], before[0])
+        self.assertNotIn("counts moved", error)
+
+    # An edit as the store commits it: the task's `rev` and its event's `task_rev` move
+    # together, in one transaction.
+    EDIT = (
+        "BEGIN; "
+        "LET $t = (UPDATE ONLY task:['uwb', 1] SET rev += 1 RETURN AFTER); "
+        "CREATE event SET task = $t.id, task_rev = $t.rev, task_seq = 0, actor = 'mac:orch', "
+        "machine = 'mac', verb = 'edited', at = time::now(); "
+        "COMMIT;"
+    )
+
+    # The same edit with an old event deleted in its commit, as B3's archive may do in the
+    # same window: the task and event counts stay level, so only the change feed shows it.
+    EDIT_LEVEL = EDIT.replace(
+        "BEGIN; ", "BEGIN; DELETE (SELECT VALUE id FROM event WHERE task = NONE LIMIT 1)[0]; "
+    )
+
+    def _torn(self, manifest: dict[str, object]) -> bool:
+        """Whether a taken export holds task 1 at another `rev` than its newest event's.
+
+        The stubbed zstd and age leave the export as plain text."""
+        text = (self.cfg.export_dir / str(manifest["file"])).read_text(encoding="utf-8")
+        task = re.search(r"id: task:\['uwb', 1\], .*?, rev: (\d+)u32", text)
+        events = re.findall(r"task: task:\['uwb', 1\], task_rev: (\d+)u32", text)
+        assert task is not None and events, "the export lacks task 1 or its events"
+        return int(task.group(1)) != max(int(rev) for rev in events)
+
+    def test_a_commit_between_the_first_read_and_the_export_is_refused(self) -> None:
+        # The commit lands after the guard's first read, before `surreal export` starts: the
+        # export holds it in full, but the guard can't tell, so it refuses.
+        snapshot = mb.take_snapshot
+        reads = 0
+
+        def write_after_first_read(endpoint: str, token: str, since: int) -> object:
+            nonlocal reads
+            reads += 1
+            taken = snapshot(endpoint, token, since)
+            if reads % 2 == 1:
+                self.db.sql(self.EDIT)
+            return taken
+
+        with mock.patch.object(mb, "take_snapshot", write_after_first_read):
+            with self.assertRaises(mb.DatabaseBusy):
+                mb.run_backup(self.cfg, now=self.now)
+        self.assertEqual(reads, 2 * mb.MAX_EXPORT_ATTEMPTS)
+
+    def _race(self, *, guard: bool, gaps: tuple[float, ...], runs: int) -> tuple[int, int, int]:
+        """Runs `runs` backups while a writer commits edits that keep the counts level, with
+        `gaps` between them, and returns how many exports were taken, how many of those are
+        torn, and how many attempts were refused.
+
+        4.0.1's export is one snapshot (docs/reviews/surrealdb-docs.md, N1), so the export
+        here is made to tear as one that isn't would: everything up to `task` from one
+        export, then `task` from a second taken a moment later."""
+        export = mb.run_surreal_export
+        rng = random.Random(130)
+        attempts = 0
+
+        def tearing_export(cfg: object, password: str, dest: Path) -> None:
+            nonlocal attempts
+            attempts += 1
+            export(cfg, password, dest)
+            time.sleep(rng.choice((0.0, 0.05, 0.2)))
+            later = dest.with_name("later.surql")
+            export(cfg, password, later)
+            marker = "-- TABLE DATA: task\n"
+            head = dest.read_text(encoding="utf-8").split(marker)[0]
+            tail = later.read_text(encoding="utf-8").split(marker)[1]
+            later.unlink()
+            dest.write_text(head + marker + tail, encoding="utf-8")
+
+        self.db.sql(
+            "REMOVE EVENT append_only ON event; FOR $i IN 1..3000 { CREATE event SET "
+            "actor = 'admin', machine = 'musterd', verb = 'edited', at = d'2025-01-01T00:00:00Z' };"
+        )
+        stop = threading.Event()
+
+        def writer() -> None:
+            gap = random.Random(1306)
+            while not stop.is_set():
+                self.db.sql(self.EDIT_LEVEL)
+                stop.wait(gap.choice(gaps))
+
+        thread = threading.Thread(target=writer)
+        thread.start()
+        taken = torn = 0
+        try:
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(mb, "run_surreal_export", tearing_export))
+                if not guard:
+                    # Without the guard the manifest's counts, read after the export, may
+                    # not be the export's, so the restore test is skipped too.
+                    stack.enter_context(
+                        mock.patch.object(mb, "changed_during", lambda before, after: None)
+                    )
+                    stack.enter_context(
+                        mock.patch.object(mb, "run_restore_test", lambda *args: (True, ""))
+                    )
+                for run in range(runs):
+                    try:
+                        manifest = mb.run_backup(self.cfg, now=self.now + timedelta(hours=run))
+                    except mb.DatabaseBusy:
+                        continue
+                    taken += 1
+                    torn += self._torn(manifest)
+        finally:
+            stop.set()
+            thread.join()
+        return taken, torn, attempts - taken
+
+    def test_no_export_taken_under_a_writer_loop_is_torn(self) -> None:
+        # Gaps from none to longer than an attempt, so some attempts are refused and some
+        # exports are taken.
+        taken, torn, refused = self._race(guard=True, gaps=(0.0, 0.05, 0.3, 2.0), runs=10)
+        self.assertEqual(torn, 0, f"{torn} of {taken} exports taken were torn")
+        self.assertGreater(taken, 0)
+        self.assertGreater(refused, 0)
+
+    def test_the_writer_loop_tears_an_export_the_guard_does_not_watch(self) -> None:
+        # The control for the test above (rule 17): without the guard the same writer tears
+        # an export, so the race the guard refuses does happen.
+        taken, torn, _ = self._race(guard=False, gaps=(0.0, 0.01), runs=6)
+        self.assertEqual(taken, 6)
+        self.assertGreater(torn, 0)
+
+
+class EndToEndSurrealBackupTests(unittest.TestCase):
+    """Full pipeline test against a real scratch SurrealDB 4.0.1, musterd restore-test, zstd & age."""
+
+    def test_full_backup_restore_test_encryption_and_bad_export_failure(self) -> None:
+        surreal_bin, musterd_bin = require_surreal_and_musterd(self)
         age_tools = resolve_age_tools()
         if age_tools is None:
             self.skipTest("age / age-keygen not installed (set MUSTER_REQUIRE_AGE=1 to fail)")
 
-        surreal_bin, musterd_bin = surreal_pair
         age_bin, keygen_bin = age_tools
         zstd_bin = resolve_tool("MUSTER_ZSTD_BIN", "zstd")
         assert zstd_bin is not None, "zstd must be installed"
-
-        port = self._free_port()
-        endpoint = f"http://127.0.0.1:{port}"
-        root_pass = "root-scratch-pass-98765"
-        backup_pass = "viewer-scratch-pass-54321"
-        admin_pass = "admin-scratch-pass-12345"
+        db = ScratchSurreal(self, surreal_bin)
+        endpoint = db.endpoint
+        backup_pass = ScratchSurreal.BACKUP_PASS
+        migration_files = db.migrations
+        self.assertGreaterEqual(len(migration_files), 1)
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
-            env = {k: v for k, v in os.environ.items() if not k.startswith("SURREAL_")}
-            env["SURREAL_USER"] = "root"
-            env["SURREAL_PASS"] = root_pass
-            server = subprocess.Popen(
-                [
-                    surreal_bin,
-                    "start",
-                    "--bind",
-                    f"127.0.0.1:{port}",
-                    "--log",
-                    "warn",
-                    "--no-defaults",
-                    "--deny-net",
-                    "--deny-scripting",
-                    "--deny-arbitrary-query=guest,record",
-                    "--deny-http=mcp,graphql,gql,key,signup,api,bucket",
-                    "memory",
-                ],
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+            # Generate real age keypairs (right + wrong).
+            right_key, recipient = make_age_keypair(keygen_bin, tmp_path / "right.key")
+            wrong_key, _ = make_age_keypair(keygen_bin, tmp_path / "wrong.key")
+
+            pass_file = tmp_path / "backup.pass"
+            pass_file.write_text(f"{backup_pass}\n", encoding="utf-8")
+            os.chmod(pass_file, 0o600)
+
+            # Create a stub `muster` binary that emits a valid JSONL export line.
+            fake_muster = tmp_path / "fake-muster"
+            fake_muster.write_text(
+                "#!/bin/sh\n"
+                'if [ "$1" = "export" ]; then\n'
+                '  printf \'{"record":"project","key":"uwb","name":"UWB","repos":[],"next_number":2,"created_at":"2026-12-09T00:00:00Z"}\\n\'\n'
+                "  exit 0\n"
+                "fi\n"
+                "exit 1\n",
+                encoding="utf-8",
             )
-            try:
-                self._wait_ready(endpoint, root_pass)
-                # Sign in as root, define STRICT database + users, apply all schema migrations,
-                # and seed a project, task, and event.
-                root_tok = json.loads(
-                    mb._http_request(
-                        f"{endpoint}/signin",
-                        method="POST",
-                        headers={"Accept": "application/json", "Content-Type": "application/json"},
-                        body=json.dumps({"user": "root", "pass": root_pass}).encode("utf-8"),
-                    ).decode("utf-8")
-                )["token"]
-                self._sql(
-                    endpoint,
-                    root_tok,
-                    (
-                        "DEFINE NAMESPACE IF NOT EXISTS muster; USE NS muster; "
-                        "DEFINE DATABASE IF NOT EXISTS main STRICT; USE DB main; "
-                        f"DEFINE USER muster_admin ON DATABASE PASSWORD '{admin_pass}' ROLES OWNER "
-                        "DURATION FOR TOKEN 1h, FOR SESSION NONE; "
-                        f"DEFINE USER muster_backup ON DATABASE PASSWORD '{backup_pass}' ROLES VIEWER "
-                        "DURATION FOR TOKEN 1h, FOR SESSION NONE;"
-                    ),
+            os.chmod(fake_muster, 0o755)
+
+            export_dir = tmp_path / "exports"
+            cfg = mb.Config(
+                export_dir=export_dir,
+                age_recipient=recipient,
+                retention_hourly=48,
+                retention_daily=30,
+                surreal_endpoint=endpoint,
+                surreal_bin=surreal_bin,
+                musterd_bin=musterd_bin,
+                muster_bin=str(fake_muster),
+                age_bin=age_bin,
+                zstd_bin=zstd_bin,
+                pass_file=pass_file,
+                daily_jsonl=True,
+            )
+
+            t1 = datetime(2026, 12, 9, 18, 0, 0, tzinfo=timezone.utc)
+            manifest = mb.run_backup(cfg, now=t1)
+            self.assertEqual(manifest["kind"], "surql")
+            self.assertEqual(manifest["restore_test"], "passed")
+            self.assertEqual(manifest["schema_version"], len(migration_files))
+            self.assertEqual(manifest["tasks"], 2)
+            self.assertEqual(manifest["events"], 3)
+            self.assertEqual(manifest["surrealdb_version"], "4.0.1")
+
+            archive = export_dir / str(manifest["file"])
+            self.assertTrue(archive.is_file())
+            self.assertEqual(mb.sha256_file(archive), manifest["sha256"])
+
+            # Decrypt & decompress with right key: verify STRICT line present and users absent.
+            dec = decrypt_and_decompress(
+                archive, identity=right_key, age_bin=age_bin, zstd_bin=zstd_bin
+            )
+            self.assertEqual(dec.returncode, 0, dec.stderr.decode("utf-8", errors="replace"))
+            surql = dec.stdout.decode("utf-8")
+            self.assertIn("DEFINE DATABASE OVERWRITE", surql)
+            self.assertIn("STRICT", surql)
+            self.assertNotIn("DEFINE USER", surql)
+            self.assertNotIn("PASSHASH", surql)
+            self.assertNotIn("PASSSCRAM", surql)
+            self.assertIn("Ship B1", surql)
+
+            # Wrong key fails loudly.
+            wrong_dec = decrypt_and_decompress(
+                archive, identity=wrong_key, age_bin=age_bin, zstd_bin=zstd_bin
+            )
+            self.assertNotEqual(wrong_dec.returncode, 0)
+
+            # Daily JSONL copy was created and decrypts cleanly.
+            daily_archive = export_dir / "muster-daily-20261209.jsonl.zst.age"
+            daily_manifest = json.loads(
+                (export_dir / "muster-daily-20261209.manifest.json").read_text(
+                    encoding="utf-8"
                 )
-                migrations_dir = REPO_ROOT / "schema" / "migrations"
-                migration_files = sorted(migrations_dir.glob("*.surql"))
-                self.assertGreaterEqual(len(migration_files), 1)
-                for idx, mig in enumerate(migration_files, start=1):
-                    self._sql(
-                        endpoint,
-                        root_tok,
-                        mig.read_text(encoding="utf-8"),
-                        ns="muster",
-                        db="main",
-                    )
-                    self._sql(
-                        endpoint,
-                        root_tok,
-                        f"CREATE schema_migration:{idx} SET name = '{mig.stem}', "
-                        "applied_at = d'2026-12-09T00:00:00Z';",
-                        ns="muster",
-                        db="main",
-                    )
-                self._sql(
-                    endpoint,
-                    root_tok,
-                    (
-                        "CREATE project:uwb SET name = 'UWB', next_number = 2; "
-                        "CREATE task:['uwb', 1] SET project = project:uwb, title = 'Ship B1', "
-                        "body = 'Hourly backups', kind = 'task', priority = 1, status = 'open', "
-                        "labels = ['backup'], acceptance = [], files = [], claim_epoch = 0, rev = 1; "
-                        "CREATE event:e01 SET task = task:['uwb', 1], task_rev = 1, task_seq = 0, "
-                        "actor = 'mac:orch', machine = 'mac', verb = 'created', "
-                        "at = d'2026-12-09T12:00:00Z';"
-                    ),
-                    ns="muster",
-                    db="main",
+            )
+            self.assertEqual(daily_manifest["kind"], "jsonl")
+            self.assertEqual(daily_manifest["records"], 1)
+            self.assertEqual(mb.sha256_file(daily_archive), daily_manifest["sha256"])
+            dec_jsonl = decrypt_and_decompress(
+                daily_archive, identity=right_key, age_bin=age_bin, zstd_bin=zstd_bin
+            )
+            self.assertEqual(dec_jsonl.returncode, 0)
+            self.assertIn(b'"record":"project"', dec_jsonl.stdout)
+
+            # Corrupt a record in the DB so restore-test fails loudly (in_progress without claim).
+            db.sql("UPDATE task:['uwb', 1] SET status = 'in_progress';")
+            t2 = datetime(2026, 12, 9, 19, 0, 0, tzinfo=timezone.utc)
+            with self.assertRaises(mb.BackupError) as ctx:
+                mb.run_backup(cfg, now=t2)
+            self.assertIn("restore-test failed", str(ctx.exception))
+
+            # Previous good export is STILL intact, and a failed manifest was written for t2.
+            self.assertTrue(archive.is_file())
+            failed_manifest = json.loads(
+                (export_dir / "muster-20261209T190000Z.manifest.json").read_text(
+                    encoding="utf-8"
                 )
-
-                # Generate real age keypairs (right + wrong).
-                right_key, recipient = make_age_keypair(keygen_bin, tmp_path / "right.key")
-                wrong_key, _ = make_age_keypair(keygen_bin, tmp_path / "wrong.key")
-
-                pass_file = tmp_path / "backup.pass"
-                pass_file.write_text(f"{backup_pass}\n", encoding="utf-8")
-                os.chmod(pass_file, 0o600)
-
-                # Create a stub `muster` binary that emits a valid JSONL export line.
-                fake_muster = tmp_path / "fake-muster"
-                fake_muster.write_text(
-                    "#!/bin/sh\n"
-                    'if [ "$1" = "export" ]; then\n'
-                    '  printf \'{"record":"project","key":"uwb","name":"UWB","repos":[],"next_number":2,"created_at":"2026-12-09T00:00:00Z"}\\n\'\n'
-                    "  exit 0\n"
-                    "fi\n"
-                    "exit 1\n",
-                    encoding="utf-8",
-                )
-                os.chmod(fake_muster, 0o755)
-
-                export_dir = tmp_path / "exports"
-                cfg = mb.Config(
-                    export_dir=export_dir,
-                    age_recipient=recipient,
-                    retention_hourly=48,
-                    retention_daily=30,
-                    surreal_endpoint=endpoint,
-                    surreal_bin=surreal_bin,
-                    musterd_bin=musterd_bin,
-                    muster_bin=str(fake_muster),
-                    age_bin=age_bin,
-                    zstd_bin=zstd_bin,
-                    pass_file=pass_file,
-                    daily_jsonl=True,
-                )
-
-                t1 = datetime(2026, 12, 9, 18, 0, 0, tzinfo=timezone.utc)
-                manifest = mb.run_backup(cfg, now=t1)
-                self.assertEqual(manifest["kind"], "surql")
-                self.assertEqual(manifest["restore_test"], "passed")
-                self.assertEqual(manifest["schema_version"], len(migration_files))
-                self.assertEqual(manifest["tasks"], 1)
-                self.assertEqual(manifest["events"], 1)
-                self.assertEqual(manifest["surrealdb_version"], "4.0.1")
-
-                archive = export_dir / str(manifest["file"])
-                self.assertTrue(archive.is_file())
-                self.assertEqual(mb.sha256_file(archive), manifest["sha256"])
-
-                # Decrypt & decompress with right key: verify STRICT line present and users absent.
-                dec = decrypt_and_decompress(
-                    archive, identity=right_key, age_bin=age_bin, zstd_bin=zstd_bin
-                )
-                self.assertEqual(dec.returncode, 0, dec.stderr.decode("utf-8", errors="replace"))
-                surql = dec.stdout.decode("utf-8")
-                self.assertIn("DEFINE DATABASE OVERWRITE", surql)
-                self.assertIn("STRICT", surql)
-                self.assertNotIn("DEFINE USER", surql)
-                self.assertNotIn("PASSHASH", surql)
-                self.assertNotIn("PASSSCRAM", surql)
-                self.assertIn("Ship B1", surql)
-
-                # Wrong key fails loudly.
-                wrong_dec = decrypt_and_decompress(
-                    archive, identity=wrong_key, age_bin=age_bin, zstd_bin=zstd_bin
-                )
-                self.assertNotEqual(wrong_dec.returncode, 0)
-
-                # Daily JSONL copy was created and decrypts cleanly.
-                daily_archive = export_dir / "muster-daily-20261209.jsonl.zst.age"
-                daily_manifest = json.loads(
-                    (export_dir / "muster-daily-20261209.manifest.json").read_text(
-                        encoding="utf-8"
-                    )
-                )
-                self.assertEqual(daily_manifest["kind"], "jsonl")
-                self.assertEqual(daily_manifest["records"], 1)
-                self.assertEqual(mb.sha256_file(daily_archive), daily_manifest["sha256"])
-                dec_jsonl = decrypt_and_decompress(
-                    daily_archive, identity=right_key, age_bin=age_bin, zstd_bin=zstd_bin
-                )
-                self.assertEqual(dec_jsonl.returncode, 0)
-                self.assertIn(b'"record":"project"', dec_jsonl.stdout)
-
-                # Corrupt a record in the DB so restore-test fails loudly (in_progress without claim).
-                self._sql(
-                    endpoint,
-                    root_tok,
-                    "UPDATE task:['uwb', 1] SET status = 'in_progress';",
-                    ns="muster",
-                    db="main",
-                )
-                t2 = datetime(2026, 12, 9, 19, 0, 0, tzinfo=timezone.utc)
-                with self.assertRaises(mb.BackupError) as ctx:
-                    mb.run_backup(cfg, now=t2)
-                self.assertIn("restore-test failed", str(ctx.exception))
-
-                # Previous good export is STILL intact, and a failed manifest was written for t2.
-                self.assertTrue(archive.is_file())
-                failed_manifest = json.loads(
-                    (export_dir / "muster-20261209T190000Z.manifest.json").read_text(
-                        encoding="utf-8"
-                    )
-                )
-                self.assertEqual(failed_manifest["restore_test"], "failed")
-                self.assertIsNone(failed_manifest["file"])
-                self.assertIsNone(failed_manifest["sha256"])
-                self.assertFalse((export_dir / "muster-20261209T190000Z.surql.zst.age").exists())
-            finally:
-                server.terminate()
-                try:
-                    server.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    server.kill()
-                    server.wait()
+            )
+            self.assertEqual(failed_manifest["restore_test"], "failed")
+            self.assertIsNone(failed_manifest["file"])
+            self.assertIsNone(failed_manifest["sha256"])
+            self.assertFalse((export_dir / "muster-20261209T190000Z.surql.zst.age").exists())
 
 
 if __name__ == "__main__":

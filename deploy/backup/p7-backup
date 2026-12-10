@@ -18,6 +18,9 @@ export's schema is older than this musterd's) is "not verified": neither a failu
 After each, the receipt is written on the Mac and copied to the PC, where `musterd` can read
 it. A receipt that couldn't be sent is sent by the next run.
 
+It signs in with a key of its own, MUSTER_P7_SSH_KEY, which the PC limits to p7-gate: it can
+list the backups, read one and replace the receipt, so those are all it ever asks for.
+
 Runs on macOS's own /usr/bin/python3 (3.9), standard library only.
 """
 
@@ -33,7 +36,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shlex
 import shutil
 import signal
 import subprocess
@@ -42,7 +44,7 @@ import sys
 # The copy is due once a day, from this local time on (the plist's StartCalendarInterval).
 COPY_HOUR = 3
 # The drill is due this many calendar days after the last one that passed. `muster doctor`
-# fails at 8.
+# fails at 8, and at once when the latest drill failed.
 DRILL_EVERY_DAYS = 7
 KEEP_DAILY_DAYS = 90
 KEEP_MONTHS = 12
@@ -52,6 +54,11 @@ EXIT_NOT_VERIFIED = 7
 KEYCHAIN_TIMEOUT = 600
 SSH_OPTIONS = (
     "-o", "BatchMode=yes",
+    # Only the key `-i` names: not one the agent holds, and not a connection that an ssh of
+    # yours left open. Either could be a key with a shell on the PC.
+    "-o", "IdentitiesOnly=yes",
+    "-o", "IdentityAgent=none",
+    "-o", "ControlPath=none",
     "-o", "ConnectTimeout=15",
     "-o", "ServerAliveInterval=15",
     "-o", "ServerAliveCountMax=4",
@@ -78,8 +85,7 @@ class Config:
     state_dir: Path
     ssh_host: str
     ssh_bin: str
-    remote_export_dir: str
-    remote_receipt: str
+    ssh_key: Path
     key_service: str
     keychain: str | None
     security_bin: str
@@ -111,9 +117,7 @@ def load_config(env: dict[str, str] | None = None) -> Config:
         state_dir=local("MUSTER_P7_STATE_DIR", home / ".local" / "state" / "muster-p7"),
         ssh_host=host,
         ssh_bin=get("MUSTER_P7_SSH_BIN", "ssh"),
-        # Relative paths are relative to the home directory on the PC, where ssh starts.
-        remote_export_dir=get("MUSTER_P7_REMOTE_EXPORT_DIR", ".local/share/muster/exports"),
-        remote_receipt=get("MUSTER_P7_REMOTE_RECEIPT", ".local/state/musterd/p7-receipt.json"),
+        ssh_key=local("MUSTER_P7_SSH_KEY", home / ".ssh" / "muster-p7"),
         key_service=get("MUSTER_P7_KEY_SERVICE", "muster-backup-age-key"),
         keychain=source.get("MUSTER_P7_KEYCHAIN", "").strip() or None,
         security_bin=get("MUSTER_P7_SECURITY_BIN", "/usr/bin/security"),
@@ -191,9 +195,14 @@ def atomic_write(dest: Path, data: bytes) -> None:
 # ---- The PC, over SSH ----------------------------------------------------------------
 
 
-def ssh(cfg: Config, command: str, *, stdin: bytes | None = None, stdout: int | None = None) -> bytes:
-    """Runs `command` on the PC. Returns its output, unless `stdout` takes it."""
-    argv = [cfg.ssh_bin, *SSH_OPTIONS, cfg.ssh_host, command]
+def ssh(cfg: Config, request: str, *, stdin: bytes | None = None, stdout: int | None = None) -> bytes:
+    """Asks p7-gate on the PC for `request`. Returns its output, unless `stdout` takes it."""
+    # Without the file, ssh only warns, and goes on to try your own keys.
+    if not cfg.ssh_key.is_file():
+        raise P7Error(
+            f"the job's SSH key isn't at {cfg.ssh_key}: make it as docs/runbook.md says"
+        )
+    argv = [cfg.ssh_bin, *SSH_OPTIONS, "-i", str(cfg.ssh_key), cfg.ssh_host, request]
     try:
         proc = subprocess.run(
             argv,
@@ -206,22 +215,17 @@ def ssh(cfg: Config, command: str, *, stdin: bytes | None = None, stdout: int | 
         raise P7Error(f"can't run {cfg.ssh_bin}: {err}") from err
     if proc.returncode != 0:
         detail = redact(proc.stderr.decode("utf-8", errors="replace").strip())
-        what = "can't reach the PC" if proc.returncode == 255 else "a command on the PC failed"
+        what = "can't reach the PC" if proc.returncode == 255 else f"`{request}` failed on the PC"
         raise P7Error(f"{what} ({cfg.ssh_host}, exit {proc.returncode}): {detail}")
     return proc.stdout or b""
 
 
 def remote_names(cfg: Config) -> list[str]:
-    raw = ssh(cfg, f"ls -1 -- {shlex.quote(cfg.remote_export_dir)}")
-    return raw.decode("utf-8", errors="replace").splitlines()
-
-
-def remote_path(cfg: Config, name: str) -> str:
-    return shlex.quote(f"{cfg.remote_export_dir.rstrip('/')}/{name}")
+    return ssh(cfg, "list").decode("utf-8", errors="replace").splitlines()
 
 
 def remote_read(cfg: Config, name: str) -> bytes:
-    return ssh(cfg, f"cat -- {remote_path(cfg, name)}")
+    return ssh(cfg, f"get {name}")
 
 
 # ---- The receipt ---------------------------------------------------------------------
@@ -270,17 +274,9 @@ def receipt_unsent(cfg: Config) -> bool:
 
 def send_receipt(cfg: Config) -> None:
     data = receipt_path(cfg).read_bytes()
-    target = cfg.remote_receipt
-    partial = shlex.quote(f"{target}.partial")
-    parent = shlex.quote(os.path.dirname(target) or ".")
-    ssh(
-        cfg,
-        f"umask 077 && mkdir -p -- {parent} && cat > {partial} "
-        f"&& mv -f -- {partial} {shlex.quote(target)}",
-        stdin=data,
-    )
+    ssh(cfg, "put-receipt", stdin=data)
     atomic_write(sent_marker(cfg), (hashlib.sha256(data).hexdigest() + "\n").encode("ascii"))
-    log(f"receipt written to {cfg.ssh_host}:{target}")
+    log(f"receipt written to {cfg.ssh_host}")
 
 
 # ---- The P7 --------------------------------------------------------------------------
@@ -351,7 +347,7 @@ def fetch_export(cfg: Config, export: Export) -> None:
     try:
         fd = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         try:
-            ssh(cfg, f"cat -- {remote_path(cfg, export.file)}", stdout=fd)
+            ssh(cfg, f"get {export.file}", stdout=fd)
             flush_to_disk(fd)
         finally:
             os.close(fd)
@@ -384,7 +380,7 @@ def copy_to_p7(cfg: Config, now: datetime) -> None:
             break
         log(f"skipping {name}: its restore test didn't pass")
     if hourly is None:
-        raise P7Error(f"no hourly export that passed its restore test in {cfg.remote_export_dir}")
+        raise P7Error("no hourly export that passed its restore test on the PC")
 
     daily = sorted(filter(DAILY_MANIFEST_RE.match, names), reverse=True)[:1]
     if not daily:

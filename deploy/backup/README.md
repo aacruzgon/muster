@@ -5,9 +5,11 @@
 [Backup and recovery](../../docs/backup-and-recovery.md):
 
 1. Exports `muster/main` as `muster_backup` (database `VIEWER`) over loopback HTTP with
-   `--users false`, and takes the export only if the task and event counts are the same before
-   and after it. If they move on all 3 attempts, the job writes a manifest with no file and exits
-   5, "database busy, export not taken"
+   `--users false`, and takes the export only if nothing changed during it: the `task` and
+   `event` change feeds show no commit that became visible during the export, and the schema
+   version and the task and event counts are the same before and after it. If the database
+   changes during all 3 attempts, the job writes a manifest with no file and exits 5, "database
+   busy, export not taken"
    ([exit statuses](../../docs/backup-and-recovery.md#a-run-that-doesnt-finish)).
 2. Runs `musterd admin restore-test` against the plaintext export and its manifest, importing
    as root into a throwaway in-memory SurrealDB (`STRICT` included) and running `verify`.
@@ -44,8 +46,11 @@ These steps run after O1 installs SurrealDB, `musterd`, `muster` and enables lin
 
    ```sh
    sudo apt-get update && sudo apt-get install -y zstd
-   command -v age && age --version
+   /opt/muster/age --version
    ```
+
+   It must say `v1.3.0` or later. The PC's install puts it at `/opt/muster/age`, which the
+   backup unit's `PATH` has and a login shell's doesn't.
 
    The backup key is post-quantum (`age1pq1…`), and only `age` 1.3.0 and later can encrypt to
    one. Debian 13's package is 1.2.1, which fails every backup ("couldn't start plugin: exec:
@@ -53,9 +58,11 @@ These steps run after O1 installs SurrealDB, `musterd`, `muster` and enables lin
    provides a newer, pinned one. If `backup.env` sets `MUSTER_AGE_BIN`, check that one.
 
 2. Generate the backup key pair **on the Mac** (never put the private key on the PC) and store
-   the private key in the Mac's keychain (with a paper copy for disaster recovery):
+   the private key in the Mac's keychain (with a paper copy for disaster recovery). The Mac
+   decrypts with Homebrew's `age`, which must be `v1.3.0` or later too:
 
    ```sh
+   "$(brew --prefix)/bin/age" --version
    age-keygen -o backup.key
    ```
 
@@ -106,7 +113,7 @@ An hour with no export, because the database stayed busy or the run was stopped 
 
 ```json
 {
-  "error": "database busy, export not taken: the task and event counts moved during all 3 attempts",
+  "error": "database busy, export not taken: the database changed during all 3 attempts, the last time by 1 commit(s) to task or event in the change feed",
   "events": 123,
   "file": null,
   "kind": "surql",

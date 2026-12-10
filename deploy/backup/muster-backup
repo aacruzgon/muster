@@ -7,9 +7,11 @@ public key. A post-quantum key (`age1pq1...`) needs age 1.3.0 or later.
 Steps performed on each run:
   1. Export muster/main as `muster_backup` (database viewer) with `--users false`
      over HTTP (`http://127.0.0.1:8000`, never `ws://`). The export is taken only
-     when the schema version and the task and event counts are the same before and
-     after it; if they move on all 3 attempts, the run records a manifest with no
-     file and exits 5, "database busy, export not taken".
+     when nothing changed during it: the `task` and `event` change feeds show no
+     commit that became visible between a read before the export and one after it,
+     and the schema version and the task and event counts are the same before and
+     after. If the database changes during all 3 attempts, the run records a manifest
+     with no file and exits 5, "database busy, export not taken".
   2. Run `musterd admin restore-test` against the plaintext export and its
      preliminary manifest (importing as root into a throwaway in-memory server
      and running `verify`). A failed check leaves previous good exports intact,
@@ -50,6 +52,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.request
 
@@ -58,6 +61,16 @@ DATABASE = "main"
 BACKUP_USER = "muster_backup"
 PINNED_SURREAL_VERSION = "4.0.1"
 MAX_EXPORT_ATTEMPTS = 3
+# The change feeds the export guard reads: every commit that writes a task, an event, a
+# note or an edge writes `task` and `event`, and only these two have a feed
+# (docs/backup-and-recovery.md, "What catches a torn export").
+FEED_TABLES = ("task", "event")
+# A commit can become visible in the feed after a commit with a later versionstamp (spike
+# P0.4 saw up to 0.78 s), so the guard's first read starts this far before its clock: ADR
+# 0004's overlap.
+FEED_OVERLAP_MS = 5000
+# The most change sets `SHOW CHANGES` returns at once (spike P0.4).
+FEED_PAGE = 1000
 EXIT_FAILED = 1
 # The CLI's and `musterd admin`'s "busy" (docs/cli-and-api.md).
 EXIT_BUSY = 5
@@ -354,13 +367,8 @@ def _extract_group_all_count(statement: dict[str, object], table: str) -> int:
     raise BackupError(f"unexpected count result for {table}: {result!r}")
 
 
-def query_counts(endpoint: str, token: str) -> tuple[int, int, int]:
-    """Returns (schema_version, tasks, events) from SurrealDB as muster_backup."""
-    query = (
-        "SELECT VALUE record::id(id) FROM schema_migration; "
-        "SELECT count() AS n FROM task GROUP ALL; "
-        "SELECT count() AS n FROM event GROUP ALL;"
-    )
+def run_sql(endpoint: str, token: str, query: str, statements: int) -> list[dict[str, object]]:
+    """Runs `query` through `/sql` as muster_backup and returns its `statements` results."""
     raw = _http_request(
         f"{endpoint}/sql",
         method="POST",
@@ -374,11 +382,26 @@ def query_counts(endpoint: str, token: str) -> tuple[int, int, int]:
         body=query.encode("utf-8"),
     )
     try:
-        statements = json.loads(raw.decode("utf-8"))
+        results = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as err:
         raise BackupError("unexpected JSON from SurrealDB /sql") from err
-    if not isinstance(statements, list) or len(statements) != 3:
-        raise BackupError(f"unexpected /sql response shape: {statements!r}")
+    if (
+        not isinstance(results, list)
+        or len(results) != statements
+        or not all(isinstance(result, dict) for result in results)
+    ):
+        raise BackupError(f"unexpected /sql response shape: {results!r}")
+    return results
+
+
+def query_counts(endpoint: str, token: str) -> tuple[int, int, int]:
+    """Returns (schema_version, tasks, events) from SurrealDB as muster_backup."""
+    query = (
+        "SELECT VALUE record::id(id) FROM schema_migration; "
+        "SELECT count() AS n FROM task GROUP ALL; "
+        "SELECT count() AS n FROM event GROUP ALL;"
+    )
+    statements = run_sql(endpoint, token, query, 3)
 
     mig_stmt = statements[0]
     if mig_stmt.get("status") != "OK" or not isinstance(mig_stmt.get("result"), list):
@@ -390,6 +413,67 @@ def query_counts(endpoint: str, token: str) -> tuple[int, int, int]:
     tasks = _extract_group_all_count(statements[1], "task")
     events = _extract_group_all_count(statements[2], "event")
     return schema_version, tasks, events
+
+
+def feed_start(now_ms: int) -> int:
+    """The versionstamp the guard reads the feeds from: `FEED_OVERLAP_MS` before `now_ms`.
+
+    A versionstamp is SurrealDB's clock in Unix milliseconds shifted left 16 bits, plus a
+    counter (ADR 0004). The script runs on the database's host, so it shares that clock.
+    """
+    return max(now_ms - FEED_OVERLAP_MS, 0) << 16
+
+
+def read_feed(endpoint: str, token: str, since: int) -> set[int]:
+    """The versionstamps of the commits the `task` and `event` feeds show from `since` on.
+
+    Every change set counts, a table's `define_table` included. `muster_backup`, a database
+    viewer, may run `SHOW CHANGES` (docs/reviews/surrealdb-docs.md, M1).
+    """
+    stamps: set[int] = set()
+    for table in FEED_TABLES:
+        cursor = since
+        while True:
+            query = f"SHOW CHANGES FOR TABLE {table} SINCE {cursor} LIMIT {FEED_PAGE};"
+            (statement,) = run_sql(endpoint, token, query, 1)
+            page = statement.get("result")
+            if statement.get("status") != "OK" or not isinstance(page, list):
+                raise BackupError(f"SHOW CHANGES on {table} failed: {statement.get('result')}")
+            for change_set in page:
+                stamp = change_set.get("versionstamp") if isinstance(change_set, dict) else None
+                if not isinstance(stamp, int) or isinstance(stamp, bool) or stamp < 0:
+                    raise BackupError(f"unexpected change set from SHOW CHANGES: {change_set!r}")
+                stamps.add(stamp)
+            if len(page) < FEED_PAGE:
+                break
+            cursor = page[-1]["versionstamp"] + 1
+    return stamps
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    """What the export guard reads before and after an export."""
+
+    counts: tuple[int, int, int]
+    feed: set[int]
+
+
+def take_snapshot(endpoint: str, token: str, since: int) -> Snapshot:
+    return Snapshot(counts=query_counts(endpoint, token), feed=read_feed(endpoint, token, since))
+
+
+def changed_during(before: Snapshot, after: Snapshot) -> str | None:
+    """How the database changed between `before` and `after`, or None if it didn't."""
+    reasons = []
+    commits = len(after.feed - before.feed)
+    if commits:
+        reasons.append(f"{commits} commit(s) to task or event in the change feed")
+    if before.counts != after.counts:
+        reasons.append(
+            "schema version, task and event counts moved "
+            f"({before.counts} -> {after.counts})"
+        )
+    return "; ".join(reasons) or None
 
 
 def clean_surreal_env() -> dict[str, str]:
@@ -868,24 +952,26 @@ def _back_up(
     try:
         export_path = work_dir / "export.surql"
         for attempt in range(1, MAX_EXPORT_ATTEMPTS + 1):
-            before = query_counts(cfg.surreal_endpoint, token)
+            since = feed_start(time.time_ns() // 1_000_000)
+            before = take_snapshot(cfg.surreal_endpoint, token, since)
             run_surreal_export(cfg, password, export_path)
-            after = query_counts(cfg.surreal_endpoint, token)
-            known.update(zip(("schema_version", "tasks", "events"), after))
-            if before == after:
+            after = take_snapshot(cfg.surreal_endpoint, token, since)
+            known.update(zip(("schema_version", "tasks", "events"), after.counts))
+            moved = changed_during(before, after)
+            if moved is None:
                 break
             if attempt < MAX_EXPORT_ATTEMPTS:
                 print(
-                    f"muster-backup: live counts moved during export ({before} -> {after}); "
+                    f"muster-backup: the database changed during the export ({moved}); "
                     f"retrying ({attempt}/{MAX_EXPORT_ATTEMPTS})",
                     file=sys.stderr,
                 )
         else:
-            # An export taken while the counts moved can't be checked against them: its
-            # restore test would fail on a likely good export.
+            # An export taken while the database changed may hold a task from one moment
+            # and its events from another, and can't be checked against the counts.
             reason = (
-                "database busy, export not taken: the task and event counts moved "
-                f"during all {MAX_EXPORT_ATTEMPTS} attempts"
+                "database busy, export not taken: the database changed during all "
+                f"{MAX_EXPORT_ATTEMPTS} attempts, the last time by {moved}"
             )
             write_no_export_manifest(manifest_dest, known, reason)
             raise DatabaseBusy(reason)
