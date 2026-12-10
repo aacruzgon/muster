@@ -102,13 +102,13 @@ test -e ~/.ssh/muster-p7 || ssh-keygen -t ed25519 -N '' -C muster-p7 -f ~/.ssh/m
 The PC's `~/.ssh/authorized_keys` needs this line, all of it on one line, ending with the contents of `~/.ssh/muster-p7.pub`:
 
 ```text
-restrict,command="/opt/muster/p7-gate" ssh-ed25519 AAAA… muster-p7
+from="100.98.238.83",restrict,command="/opt/muster/p7-gate" ssh-ed25519 AAAA… muster-p7
 ```
 
-`restrict` refuses the key a terminal and any forwarding, and `command=` runs `p7-gate` whatever the client asks for. (If `backup.env` on the PC sets `MUSTER_EXPORT_DIR` to another directory, write `command="/opt/muster/p7-gate /that/directory"`.) This adds the line, signing in with your own key. Run it once:
+`from=` admits the key only from the Mac's tailnet address, `100.98.238.83` (`tailscale ip -4` on the Mac). **If the Mac's tailnet address changes** (a new install of Tailscale, or the Mac removed from the tailnet and added again), the job fails with `Permission denied (publickey)` until you put the new address in this line on the PC. `restrict` refuses the key a terminal and any forwarding, and `command=` runs `p7-gate` whatever the client asks for. (If `backup.env` on the PC sets `MUSTER_EXPORT_DIR` to another directory, write `command="/opt/muster/p7-gate /that/directory"`.) This adds the line, signing in with your own key. Run it once:
 
 ```sh
-printf 'restrict,command="/opt/muster/p7-gate" %s\n' "$(cat ~/.ssh/muster-p7.pub)" | ssh acruzgon@acruzdebian 'umask 077; f=.ssh/authorized_keys; if [ -n "$(tail -c 1 "$f" 2>/dev/null)" ]; then echo >> "$f"; fi; cat >> "$f"'
+printf 'from="100.98.238.83",restrict,command="/opt/muster/p7-gate" %s\n' "$(cat ~/.ssh/muster-p7.pub)" | ssh acruzgon@acruzdebian 'umask 077; f=.ssh/authorized_keys; if [ -n "$(tail -c 1 "$f" 2>/dev/null)" ]; then echo >> "$f"; fi; cat >> "$f"'
 ```
 
 Check what the key can do:
@@ -489,7 +489,7 @@ The log is `~/Library/Logs/muster-backup.log`.
 | It says | What to do |
 | --- | --- |
 | `the P7 isn't mounted` | Nothing: attach it, and the next hourly run copies. |
-| `can't reach the PC` | Check that the PC is on and that `ssh acruzgon@acruzdebian true` works without a prompt. It retries every hour. If it ends `Permission denied (publickey)`, the PC doesn't have the job's key: [step 5](#5-the-jobs-ssh-key). |
+| `can't reach the PC` | Check that the PC is on and that `ssh acruzgon@acruzdebian true` works without a prompt. It retries every hour. If it ends `Permission denied (publickey)`, the PC doesn't have the job's key, or the Mac's tailnet address (`tailscale ip -4`) is no longer the one in the key's `from=`: [step 5](#5-the-jobs-ssh-key). |
 | `the job's SSH key isn't at …` | Make it and add it to the PC: [step 5](#5-the-jobs-ssh-key). |
 | `` `list` failed on the PC `` | `p7-gate: … No such file or directory` naming the exports: the hourly backups aren't there, so see the PC's `journalctl --user -u muster-backup`. `no such file or directory: /opt/muster/p7-gate`: it isn't installed. `command not found`: the key's line in `authorized_keys` lacks `command=`. The last two: [step 5](#5-the-jobs-ssh-key). |
 | `no hourly export that passed its restore test` | Every backup on the PC is failing its own check. Look at the PC's journal now. |
