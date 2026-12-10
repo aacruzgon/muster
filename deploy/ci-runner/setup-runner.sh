@@ -641,11 +641,15 @@ in_sandbox() {
 }
 
 # Check the resolver file and sockets in either sandbox's mount namespace.
+# The expected file goes in as an argument, not on stdin: ci-netns.sh starts
+# its command in the background, and Bash gives a background command
+# /dev/null as stdin, so a check of a job's view would never see it.
+# shellcheck disable=SC2016 # the inner sh expands $1
 dns_view_matches() {
-  printf '%s\n' "$DNS_RESOLV_CONF" | "$@" sh -c '
+  "$@" sh -c '
     test ! -e /run/systemd/resolve/io.systemd.Resolve &&
     test ! -e /run/avahi-daemon/socket &&
-    cmp -s - /etc/resolv.conf'
+    printf "%s\n" "$1" | cmp -s - /etc/resolv.conf' _ "$DNS_RESOLV_CONF"
 }
 # shellcheck disable=SC2016 # the inner bash expands $1 and $2
 sandbox_connect() {
