@@ -1367,6 +1367,43 @@ mod tests {
         });
     }
 
+    #[test]
+    fn an_attempt_that_connects_late_and_runs_into_the_deadline_has_reached_the_server() {
+        // No connection is made for 1 s (refused on Linux, dropped on macOS). The attempt
+        // that then connects is given only what is left of the deadline, under a whole
+        // attempt, and the server says nothing. Its timeout is cut short, but it came
+        // after a connection: the server was reached, and the CLI says it gave up at the
+        // deadline, not at the limit for a server never reached.
+        let policy = Policy {
+            attempt: Duration::from_secs(2),
+            connect: Duration::from_millis(200),
+            deadline: Duration::from_millis(2500),
+            unreachable: Duration::from_secs(2),
+            backoff: Duration::from_millis(20),
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+        let addr = socket.local_addr().unwrap();
+        std::thread::scope(|s| {
+            let read = s.spawn(|| call(addr, policy));
+            std::thread::sleep(Duration::from_secs(1));
+            let listener = socket.listen(16).unwrap().into_std().unwrap();
+            listener.set_nonblocking(false).unwrap();
+            let server = TestServer::on(listener, vec![Act::Stall(Duration::from_secs(60))]);
+            let e = read.join().unwrap();
+            assert!(
+                matches!(e, ClientError::Unreachable { deadline, .. } if deadline == policy.deadline),
+                "{e:?}"
+            );
+            assert_eq!(server.seen().len(), 1);
+        });
+    }
+
     /// An address where a connection is neither made nor refused, because its SYN is
     /// dropped, for as long as the second value lives. On macOS, a socket that is bound
     /// and doesn't listen does that (Linux refuses it instead).
