@@ -441,3 +441,23 @@ async fn the_receipt_is_looked_for_in_the_state_directory_and_listed_only_when_t
     assert_eq!(path, state.join("p7-receipt.json"));
     assert!(receipt.is_ok());
 }
+
+#[test]
+fn a_failed_drill_fails_at_once_and_one_that_verified_nothing_waits_for_the_8_days() {
+    // The latest drill a minute ago, after a pass a day ago: well inside the 8 days.
+    let drill = |result: &str| {
+        let [_, drilled] = p7(&format!(
+            r#"{{"drill":{{"time":"2026-12-08T23:59:00Z","result":"{result}","passed_time":"2026-12-08T00:00:00Z"}}}}"#
+        ));
+        drilled
+    };
+    assert_eq!(drill("passed").level, CheckLevel::Ok);
+    assert_eq!(drill("not_verified").level, CheckLevel::Ok);
+    let failed = drill("failed");
+    assert_eq!(failed.level, CheckLevel::Fail);
+    assert_eq!(
+        failed.detail,
+        "the last decrypt drill that passed was at 2026-12-08T00:00:00Z; \
+         the drill at 2026-12-08T23:59:00Z failed"
+    );
+}

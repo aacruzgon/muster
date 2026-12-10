@@ -492,7 +492,7 @@ async fn p7_receipt(config: &Config) -> Option<(&Path, io::Result<receipt::Recei
 }
 
 /// The P7 copy's age and the weekly drill's, from the receipt. The copy only warns, since
-/// the Mac may simply be asleep; a drill that hasn't passed in time fails.
+/// the Mac may simply be asleep; a drill that failed, or hasn't passed in time, fails.
 fn p7_checks(
     (path, receipt): (&Path, io::Result<receipt::Receipt>),
     now: Timestamp,
@@ -528,15 +528,18 @@ fn p7_checks(
 
 fn drill_check(drill: Option<&receipt::Drill>, now: Timestamp) -> CheckResult {
     let passed = drill.and_then(|drill| drill.passed_time);
+    // A drill that failed fails the check at once, as a failed restore test does: the newest
+    // backup on the P7 can't be restored. One that verified nothing leaves the 8 days running.
+    let failed = drill.is_some_and(|drill| drill.result == receipt::DrillResult::Failed);
     let level = match passed {
-        Some(at) if now.duration_since(at) <= DRILL_FAIL_AGE => CheckLevel::Ok,
+        Some(at) if !failed && now.duration_since(at) <= DRILL_FAIL_AGE => CheckLevel::Ok,
         _ => CheckLevel::Fail,
     };
     let mut detail = passed.map_or_else(
         || "no decrypt drill has passed".to_owned(),
         |at| format!("the last decrypt drill that passed was at {at}"),
     );
-    // A later drill that didn't pass doesn't change the level, but it is worth saying.
+    // The detail names a later drill that didn't pass.
     if let Some(drill) = drill {
         let outcome = match drill.result {
             receipt::DrillResult::Passed => None,
