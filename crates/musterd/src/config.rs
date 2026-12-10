@@ -1905,7 +1905,7 @@ click = "https://tasks.example.net/inbox"
     }
 
     #[test]
-    fn provider_webhook_formats_refuse_secret_and_only_ntfy_accepts_click() {
+    fn slack_and_discord_refuse_secret_and_click() {
         for (format, url) in [
             (
                 WebhookFormat::Slack,
@@ -1960,7 +1960,10 @@ click = "https://tasks.example.net/inbox"
             );
             assert_error_redacted(&err, &[url, "SECRET_CLICK"]);
         }
+    }
 
+    #[test]
+    fn ntfy_accepts_optional_click_and_refuses_secret_and_every_format_requires_url() {
         let ntfy_no_click = parse_with_push(
             r#"
 [push.webhook.n]
@@ -2241,7 +2244,7 @@ quiet_timezone = "America/Toronto"
     }
 
     #[test]
-    fn quiet_hours_windows_and_iana_timezones_are_validated() {
+    fn quiet_hours_windows_are_validated() {
         // Valid windows and default quiet_allow_health_fail = false.
         for (window, tz, start, end) in [
             (
@@ -2324,7 +2327,10 @@ quiet_timezone = "America/Toronto"
                 "{bad:?}: {err:?}"
             );
         }
+    }
 
+    #[test]
+    fn quiet_hours_timezones_must_be_valid_iana_names() {
         // Unknown or non-IANA time zones are refused without echoing the input.
         for bad_tz in [
             "",
