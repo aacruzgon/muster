@@ -5,9 +5,11 @@
 [Backup and recovery](../../docs/backup-and-recovery.md):
 
 1. Exports `muster/main` as `muster_backup` (database `VIEWER`) over loopback HTTP with
-   `--users false`, and takes the export only if the task and event counts are the same before
-   and after it. If they move on all 3 attempts, the job writes a manifest with no file and exits
-   5, "database busy, export not taken"
+   `--users false`, and takes the export only if nothing changed during it: the `task` and
+   `event` change feeds show no commit that became visible during the export, and the schema
+   version and the task and event counts are the same before and after it. If the database
+   changes during all 3 attempts, the job writes a manifest with no file and exits 5, "database
+   busy, export not taken"
    ([exit statuses](../../docs/backup-and-recovery.md#a-run-that-doesnt-finish)).
 2. Runs `musterd admin restore-test` against the plaintext export and its manifest, importing
    as root into a throwaway in-memory SurrealDB (`STRICT` included) and running `verify`.
@@ -114,7 +116,7 @@ An hour with no export, because the database stayed busy or the run was stopped 
 
 ```json
 {
-  "error": "database busy, export not taken: the task and event counts moved during all 3 attempts",
+  "error": "database busy, export not taken: the database changed during all 3 attempts, the last time by 1 commit(s) to task or event in the change feed",
   "events": 123,
   "file": null,
   "kind": "surql",

@@ -1,19 +1,32 @@
-//! Each task's `rev` against its events' `task_rev`: the check that catches a torn export,
-//! one that holds a task from one moment and its events from another
-//! (docs/backup-and-recovery.md, "What catches a torn export").
+//! Each task against its events: the checks that catch a torn export, one that holds a task
+//! from one moment and its events from another (docs/backup-and-recovery.md, "What catches a
+//! torn export").
 //!
-//! A commit that records an event about a task bumps the task's `rev` and stores it in the
-//! event, so no event is ever ahead of its task. The converse doesn't hold: two writes bump
-//! `rev` and record nothing. A renewal that extends a lease does, and only a task that has
-//! been claimed has one. A close, block, reopen or deferral does it to the tasks it blocks or
-//! parents. So a task may be ahead of its newest event only if it was claimed, or has a
-//! blocker or a parent; an unlink records an event on both ends, so one that no longer has
-//! either is level with its events again.
+//! **Revisions.** A commit that records an event about a task bumps the task's `rev` and
+//! stores it in the event, so no event is ever ahead of its task. The converse doesn't hold:
+//! two writes bump `rev` and record nothing. A renewal that extends a lease does, and only a
+//! task that has been claimed has one. A close, block, reopen or deferral does it to the tasks
+//! it blocks or parents. So a task may be ahead of its newest event only if it was claimed, or
+//! has a blocker or a parent; an unlink records an event on both ends, so one that no longer
+//! has either is level with its events again.
+//!
+//! **State.** Every commit that changes a task's `status`, or its `claim_epoch`, records an
+//! event whose `after` holds the new status: one of [`STATUS_VERBS`]. The writes that record
+//! nothing (a renewal that extends a lease, a claim by the task's own holder, the bumps above)
+//! change neither. So a task's `status` is its newest such event's `after.status`, and its
+//! `claim_epoch` is the epoch that event names, when it names one: `after.claim.epoch` when the
+//! task was claimed or revived, `before.claim.epoch` when a held claim ended. An event that
+//! names none (a creation, an unblock, a reopen, a close or block of an unheld task) left the
+//! epoch where the event before it did, so only the status is compared. This holds for every
+//! task, claimed or linked or not, so it catches the tear the revision check can't: a task
+//! whose claim, release, expiry, revival, close, block, unblock or reopen is in the export
+//! without its event.
 //!
 //! Every task has an event: its creation records one, and the archive keeps each task's
-//! newest.
+//! newest event and its newest of [`STATUS_VERBS`].
 
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 
 use serde_json::Value;
 
@@ -23,16 +36,40 @@ use crate::admin::sql::Sql;
 /// The tables the check reads. It is skipped when one is missing, which is a finding itself.
 pub(super) const TABLES: [&str; 4] = ["task", "event", "blocks", "parent_of"];
 
-/// Each task's newest revision among its events, then the tasks something else can bump,
-/// then the tasks. `math::max` passes over a `task_rev` that isn't a number, which is the
-/// field check's to report. (4.0.1 returns no rows for `WHERE type::is_int(task_rev)` here.)
-const QUERY: &str = "SELECT task, math::max(task_rev) AS newest FROM event \
-     WHERE task != NONE GROUP BY task; \
-     SELECT VALUE out FROM blocks; \
-     SELECT VALUE out FROM parent_of; \
-     SELECT id, rev, claim_epoch FROM task ORDER BY id;";
+/// The event verbs whose `after` records the task's status: every verb that changes a
+/// task's `status` or `claim_epoch`, and its creation. The others (`edited`, `deferred`,
+/// `linked`, `unlinked`, `note_added`) change neither.
+pub(crate) const STATUS_VERBS: [&str; 9] = [
+    "created",
+    "claimed",
+    "revived",
+    "released",
+    "expired",
+    "closed",
+    "blocked",
+    "unblocked",
+    "reopened",
+];
 
-/// How a task's `rev` and its events disagree.
+/// Each task's newest revision among its events, then the tasks something else can bump,
+/// then the tasks, then the events that record a status. `math::max` passes over a
+/// `task_rev` that isn't a number, which is the field check's to report. (4.0.1 returns no
+/// rows for `WHERE type::is_int(task_rev)` here.)
+fn query() -> String {
+    let verbs = STATUS_VERBS.map(|verb| format!("'{verb}'")).join(", ");
+    format!(
+        "SELECT task, math::max(task_rev) AS newest FROM event \
+         WHERE task != NONE GROUP BY task; \
+         SELECT VALUE out FROM blocks; \
+         SELECT VALUE out FROM parent_of; \
+         SELECT id, rev, claim_epoch, status FROM task ORDER BY id; \
+         SELECT task, task_rev, task_seq, verb, after.status AS status, \
+         after.claim.epoch AS after_epoch, before.claim.epoch AS before_epoch FROM event \
+         WHERE task != NONE AND verb IN [{verbs}];"
+    )
+}
+
+/// How a task and its events disagree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HistoryGap {
     /// The task has no event at all.
@@ -42,10 +79,21 @@ pub(crate) enum HistoryGap {
     /// The task is ahead of its events though nothing bumps it without one: the export
     /// caught the task's write and not its event.
     Ahead,
+    /// The task has events, but none that records its status.
+    NoStatusEvent,
+    /// The task's status or claim epoch isn't the one its newest status event records: the
+    /// export caught the task's write and not its event, or the event and not the write.
+    State,
 }
 
 impl HistoryGap {
-    const ALL: [Self; 3] = [Self::Behind, Self::Ahead, Self::NoEvent];
+    const ALL: [Self; 5] = [
+        Self::Behind,
+        Self::Ahead,
+        Self::State,
+        Self::NoStatusEvent,
+        Self::NoEvent,
+    ];
 
     /// What is wrong, as a finding says it.
     pub(super) const fn describe(self) -> &'static str {
@@ -56,11 +104,18 @@ impl HistoryGap {
                 "rev ahead of the newest event's task_rev, though never claimed and with no \
                  blocker or parent, as in a torn export"
             }
+            Self::NoStatusEvent => {
+                "no event that records its status, though every task keeps its newest"
+            }
+            Self::State => {
+                "status or claim_epoch other than its newest status event records, as in a \
+                 torn export"
+            }
         }
     }
 }
 
-/// What the check knows about one task.
+/// What the check knows about one task's revision.
 #[derive(Debug, Clone, Copy)]
 struct Standing {
     /// The task's `rev`.
@@ -88,10 +143,89 @@ impl Standing {
     }
 }
 
+/// A task's newest event among [`STATUS_VERBS`], and what it records.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StatusEvent {
+    /// Its place in the task's history: `task_rev`, then `task_seq`.
+    place: (u64, u64),
+    /// Its verb.
+    verb: String,
+    /// `after.status`, if it is a string.
+    status: Option<String>,
+    /// The claim epoch it names, if any: `after.claim.epoch`, else `before.claim.epoch`.
+    epoch: Option<u64>,
+}
+
+impl StatusEvent {
+    /// The event a row of the status events' query describes, or `None` if its place isn't
+    /// numbers, which the field check reports.
+    fn of(row: &Value) -> Option<Self> {
+        let number = |key: &str| row.get(key).and_then(Value::as_u64);
+        Some(Self {
+            place: (number("task_rev")?, number("task_seq")?),
+            verb: row.get("verb")?.as_str()?.to_owned(),
+            status: row.get("status").and_then(Value::as_str).map(str::to_owned),
+            epoch: number("after_epoch").or_else(|| number("before_epoch")),
+        })
+    }
+}
+
+/// What the check knows about one task's state.
+#[derive(Debug, Clone, Copy)]
+struct State<'a> {
+    /// The task's `status`.
+    status: Option<&'a str>,
+    /// Its `claim_epoch`.
+    claim_epoch: Option<u64>,
+    /// Whether it has any event: one with none is [`HistoryGap::NoEvent`] already.
+    has_events: bool,
+    /// Its newest status event.
+    newest: Option<&'a StatusEvent>,
+}
+
+impl State<'_> {
+    /// What is wrong, if anything. A field of the wrong type is the field check's.
+    fn gap(self) -> Option<HistoryGap> {
+        let Some(newest) = self.newest else {
+            return self.has_events.then_some(HistoryGap::NoStatusEvent);
+        };
+        let status = self.status.is_some() && self.status != newest.status.as_deref();
+        let epoch = matches!(
+            (self.claim_epoch, newest.epoch),
+            (Some(task), Some(event)) if task != event
+        );
+        (status || epoch).then_some(HistoryGap::State)
+    }
+
+    /// How a finding names the task: its state, and what its newest status event records.
+    fn sample(self, id: &str) -> String {
+        let mut sample = format!(
+            "{id} ({}, claim_epoch {}",
+            self.status.unwrap_or("no status"),
+            self.claim_epoch
+                .map_or_else(|| "none".to_owned(), |e| e.to_string()),
+        );
+        if let Some(event) = self.newest {
+            let _ = write!(
+                sample,
+                "; its {} event at rev {}: {}",
+                event.verb,
+                event.place.0,
+                event.status.as_deref().unwrap_or("no status"),
+            );
+            if let Some(epoch) = event.epoch {
+                let _ = write!(sample, ", epoch {epoch}");
+            }
+        }
+        sample.push(')');
+        sample
+    }
+}
+
 /// One finding for each way tasks disagree with their events.
 pub(super) async fn check(sql: &Sql) -> Result<Vec<Finding>, VerifyError> {
-    let results = sql.query(QUERY).await?;
-    let [newest, blocked, parented, tasks] = results.as_slice() else {
+    let results = sql.query(&query()).await?;
+    let [newest, blocked, parented, tasks, status_events] = results.as_slice() else {
         return Err(VerifyError::Answer);
     };
     let newest: HashMap<&str, u64> = array(newest)?
@@ -103,6 +237,21 @@ pub(super) async fn check(sql: &Sql) -> Result<Vec<Finding>, VerifyError> {
         .chain(array(parented)?)
         .filter_map(Value::as_str)
         .collect();
+    let mut newest_status: HashMap<&str, StatusEvent> = HashMap::new();
+    for row in array(status_events)? {
+        let (Some(task), Some(event)) = (
+            row.get("task").and_then(Value::as_str),
+            StatusEvent::of(row),
+        ) else {
+            continue;
+        };
+        if newest_status
+            .get(task)
+            .is_none_or(|known| known.place < event.place)
+        {
+            newest_status.insert(task, event);
+        }
+    }
 
     let mut failing = HistoryGap::ALL.map(|gap| {
         (
@@ -113,29 +262,40 @@ pub(super) async fn check(sql: &Sql) -> Result<Vec<Finding>, VerifyError> {
             },
         )
     });
+    let mut found = |gap: HistoryGap, sample: &dyn Fn() -> String| {
+        for (_, found) in failing.iter_mut().filter(|(kind, _)| *kind == gap) {
+            found.count += 1;
+            if found.sample.len() < SAMPLE {
+                found.sample.push(sample());
+            }
+        }
+    };
     for task in array(tasks)? {
         let id = task
             .get("id")
             .and_then(Value::as_str)
             .ok_or(VerifyError::Answer)?;
+        let claim_epoch = task.get("claim_epoch").and_then(Value::as_u64);
         let standing = Standing {
             rev: task.get("rev").and_then(Value::as_u64),
             newest: newest.get(id).copied(),
             // A `claim_epoch` that isn't 0 may have been claimed.
-            bumped_silently: dependants.contains(id)
-                || task.get("claim_epoch").and_then(Value::as_u64) != Some(0),
+            bumped_silently: dependants.contains(id) || claim_epoch != Some(0),
         };
-        let Some(gap) = standing.gap() else {
-            continue;
+        if let Some(gap) = standing.gap() {
+            found(gap, &|| match (standing.rev, standing.newest) {
+                (Some(rev), Some(newest)) => format!("{id} (rev {rev}, newest event {newest})"),
+                _ => id.to_owned(),
+            });
+        }
+        let state = State {
+            status: task.get("status").and_then(Value::as_str),
+            claim_epoch,
+            has_events: standing.newest.is_some(),
+            newest: newest_status.get(id),
         };
-        for (_, found) in failing.iter_mut().filter(|(kind, _)| *kind == gap) {
-            found.count += 1;
-            if found.sample.len() < SAMPLE {
-                found.sample.push(match (standing.rev, standing.newest) {
-                    (Some(rev), Some(newest)) => format!("{id} (rev {rev}, newest event {newest})"),
-                    _ => id.to_owned(),
-                });
-            }
+        if let Some(gap) = state.gap() {
+            found(gap, &|| state.sample(id));
         }
     }
     Ok(failing
@@ -154,6 +314,8 @@ fn array(value: &Value) -> Result<&[Value], VerifyError> {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     fn gap(rev: Option<u64>, newest: Option<u64>, bumped_silently: bool) -> Option<HistoryGap> {
@@ -191,5 +353,94 @@ mod tests {
             );
             assert_eq!(gap(None, Some(1), bumped_silently), None);
         }
+    }
+
+    fn event(verb: &str, status: &str, epoch: Option<u64>) -> StatusEvent {
+        StatusEvent {
+            place: (2, 0),
+            verb: verb.to_owned(),
+            status: Some(status.to_owned()),
+            epoch,
+        }
+    }
+
+    fn state<'a>(status: &'a str, claim_epoch: u64, newest: Option<&'a StatusEvent>) -> State<'a> {
+        State {
+            status: Some(status),
+            claim_epoch: Some(claim_epoch),
+            has_events: true,
+            newest,
+        }
+    }
+
+    #[test]
+    fn a_task_agrees_with_its_newest_status_event() {
+        let claimed = event("claimed", "in_progress", Some(2));
+        assert_eq!(state("in_progress", 2, Some(&claimed)).gap(), None);
+        // A release names the epoch it ended; a reopen names none, and the epoch stays.
+        let released = event("released", "open", Some(2));
+        assert_eq!(state("open", 2, Some(&released)).gap(), None);
+        let reopened = event("reopened", "open", None);
+        assert_eq!(state("open", 7, Some(&reopened)).gap(), None);
+    }
+
+    #[test]
+    fn a_torn_claim_takeover_or_release_disagrees() {
+        // A first claim without its event: the task is claimed, its creation says open.
+        let created = event("created", "open", None);
+        assert_eq!(
+            state("in_progress", 1, Some(&created)).gap(),
+            Some(HistoryGap::State)
+        );
+        // A takeover without its events: in progress either way, a new epoch.
+        let claimed = event("claimed", "in_progress", Some(1));
+        assert_eq!(
+            state("in_progress", 2, Some(&claimed)).gap(),
+            Some(HistoryGap::State)
+        );
+        // A release's event without the task's write.
+        let released = event("released", "open", Some(1));
+        assert_eq!(
+            state("in_progress", 1, Some(&released)).gap(),
+            Some(HistoryGap::State)
+        );
+    }
+
+    #[test]
+    fn a_task_with_events_and_none_that_records_its_status_is_a_gap_of_its_own() {
+        let mut lost = state("open", 0, None);
+        assert_eq!(lost.gap(), Some(HistoryGap::NoStatusEvent));
+        // One with no event at all is already `NoEvent`.
+        lost.has_events = false;
+        assert_eq!(lost.gap(), None);
+    }
+
+    #[test]
+    fn a_status_event_reads_its_epoch_from_after_then_before() {
+        let row = |after: Value, before: Value| {
+            json!({"task": "task:['uwb', 1]", "task_rev": 3, "task_seq": 1, "verb": "released",
+                   "status": "open", "after_epoch": after, "before_epoch": before})
+        };
+        let read = |after, before| StatusEvent::of(&row(after, before)).unwrap();
+        assert_eq!(read(json!(4), json!(3)).epoch, Some(4));
+        assert_eq!(read(Value::Null, json!(3)).epoch, Some(3));
+        assert_eq!(read(Value::Null, Value::Null).epoch, None);
+        assert_eq!(read(Value::Null, Value::Null).place, (3, 1));
+        assert!(StatusEvent::of(&json!({"task_rev": "3", "task_seq": 0, "verb": "x"})).is_none());
+    }
+
+    #[test]
+    fn a_state_finding_says_what_the_task_and_its_event_record() {
+        let claimed = event("claimed", "in_progress", Some(1));
+        assert_eq!(
+            state("in_progress", 2, Some(&claimed)).sample("task:['uwb', 1]"),
+            "task:['uwb', 1] (in_progress, claim_epoch 2; its claimed event at rev 2: \
+             in_progress, epoch 1)"
+        );
+        let created = event("created", "open", None);
+        assert_eq!(
+            state("in_progress", 1, Some(&created)).sample("task:['uwb', 1]"),
+            "task:['uwb', 1] (in_progress, claim_epoch 1; its created event at rev 2: open)"
+        );
     }
 }

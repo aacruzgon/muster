@@ -19,7 +19,7 @@ use super::{
 };
 use crate::admin::error::AdminError;
 use crate::admin::surreal_cli::{self, Login};
-use crate::admin::verify::VerifyError;
+use crate::admin::verify::{STATUS_VERBS, VerifyError};
 use crate::admin::{Admin, sql::Endpoint};
 
 /// Writes through the store at least one of everything the schema holds: every table, every
@@ -781,5 +781,394 @@ async fn a_finding_names_a_task_by_its_record_id() {
     assert_eq!(
         ran.out,
         "verify: task: in_progress with no claim, 1 record(s): task:['uwb', 1]\n"
+    );
+}
+
+/// A request from `who` at `hours` past now: past a lease taken now, for a takeover or an
+/// action on a claim whose lease ran out and the reaper hasn't ended.
+fn later(who: &str, hours: i64) -> muster_store::WriteContext {
+    let mut ctx = by(who);
+    ctx.now += SignedDuration::from_hours(hours);
+    ctx
+}
+
+/// Claims `id` for `who` now, with an hour's lease, and returns the grant.
+async fn granted(store: &SurrealStore, who: &str, id: &TaskId) -> muster_store::ClaimGranted {
+    let request = ClaimRequest {
+        target: ClaimTarget::Task(id.clone()),
+        lease: Lease::new(SignedDuration::from_hours(1)).unwrap(),
+    };
+    fresh(store.claim(&by(who), request, &answered).await.unwrap())
+}
+
+/// Every way the store changes a task's status or claim, and every write that bumps a
+/// task's `rev` with no event: renewals, a claim by its own holder, takeovers, the reaper's
+/// expiries and `expire-all`, revivals by a renewal and by a close, releases (one of a claim
+/// the reaper ended), a block and unblock by the holder, a forced close, a reopen, an edit, a
+/// link and an unlink, and the dependants and children of closed, blocked, reopened and
+/// deferred tasks.
+async fn every_change_of_state(store: &SurrealStore, key: &ProjectKey) {
+    claims_that_end(store, key).await;
+    live_claims_and_bumps(store, key).await;
+}
+
+/// Takeovers, the reaper's expiries, revivals by a renewal and by a close, a release of a
+/// claim the reaper ended, and `expire-all`.
+async fn claims_that_end(store: &SurrealStore, key: &ProjectKey) {
+    let lease = Lease::new(SignedDuration::from_hours(1)).unwrap();
+    let new = |title: &str| new_task(key, title);
+
+    // Claims whose leases run out, and what follows: the reaper's pass two hours on.
+    let taken_over = task(store, new("taken over")).await;
+    let _ = granted(store, "mac:w1", &taken_over).await;
+    let expired = task(store, new("expired")).await;
+    let _ = granted(store, "mac:w1", &expired).await;
+    let revived = task(store, new("revived by renewing")).await;
+    let revive = granted(store, "mac:w1", &revived).await;
+    let released_late = task(store, new("released after the reaper")).await;
+    let late = granted(store, "mac:w1", &released_late).await;
+    let closed_after = task(store, new("closed by its holder after the reaper")).await;
+    let holder = granted(store, "mac:w1", &closed_after).await;
+    let request = ClaimRequest {
+        target: ClaimTarget::Task(taken_over),
+        lease,
+    };
+    let _ = fresh(
+        store
+            .claim(&later("mac:w2", 2), request, &answered)
+            .await
+            .unwrap(),
+    );
+    let reaped = store
+        .expire_leases(Timestamp::now() + SignedDuration::from_hours(2))
+        .await
+        .unwrap();
+    assert!(reaped.len() >= 3, "{reaped:?}");
+    let _ = fresh(
+        store
+            .renew(&by("mac:w1"), &revived, &revive.token, lease, &answered)
+            .await
+            .unwrap(),
+    );
+    fresh(
+        store
+            .release(&by("mac:w1"), &released_late, &late.token, None, &answered)
+            .await
+            .unwrap(),
+    );
+    // A close by the holder of a claim the reaper ended revives it and ends it again.
+    let request = CloseRequest {
+        task: closed_after,
+        credential: Credential::Token(holder.token),
+        outcome: Outcome::Done,
+        report: None,
+    };
+    fresh(
+        store
+            .close(&by("mac:w1"), request, &answered)
+            .await
+            .unwrap(),
+    );
+
+    // `expire-all`, as after a restore, ends every live claim.
+    let ended = task(store, new("ended by expire-all")).await;
+    let _ = granted(store, "mac:w5", &ended).await;
+    assert_ne!(store.expire_all(Timestamp::now()).await.unwrap(), []);
+}
+
+/// Renewals and a claim by the holder, a block and unblock by the holder, a deferral, and
+/// what [`a_forced_close_and_reopen`] does.
+async fn live_claims_and_bumps(store: &SurrealStore, key: &ProjectKey) {
+    let lease = Lease::new(SignedDuration::from_hours(1)).unwrap();
+    let new = |title: &str| new_task(key, title);
+
+    // Live claims: renewed, claimed again by the holder, blocked and unblocked by it.
+    let renewed = task(store, new("renewed")).await;
+    let renew = granted(store, "mac:w3", &renewed).await;
+    for _ in 0..3 {
+        let _ = fresh(
+            store
+                .renew(&by("mac:w3"), &renewed, &renew.token, lease, &answered)
+                .await
+                .unwrap(),
+        );
+    }
+    let _ = granted(store, "mac:w3", &renewed).await;
+    let parent = task(store, new("a parent, blocked by its holder")).await;
+    let mut child = new("its child");
+    child.parent = Some(parent.clone());
+    task(store, child).await;
+    let hold = granted(store, "mac:w3", &parent).await;
+    let request = BlockRequest {
+        task: parent.clone(),
+        credential: Credential::Token(hold.token),
+        on: BlockedOn::External,
+        reason: "a vendor".to_owned(),
+    };
+    fresh(
+        store
+            .block(&by("mac:w3"), request, &answered)
+            .await
+            .unwrap(),
+    );
+    fresh(
+        store
+            .unblock(&by("mac:orch"), &parent, &answered)
+            .await
+            .unwrap(),
+    );
+    let until = Timestamp::now() + SignedDuration::from_hours(24);
+    fresh(
+        store
+            .defer(&by("mac:orch"), &parent, Some(until), &answered)
+            .await
+            .unwrap(),
+    );
+    a_forced_close_and_reopen(store, key, parent).await;
+}
+
+/// A forced close of a held task with a dependant, its reopen and an edit, then a link to
+/// `other` and its unlink.
+async fn a_forced_close_and_reopen(store: &SurrealStore, key: &ProjectKey, other: TaskId) {
+    let new = |title: &str| new_task(key, title);
+    let waiting = task(store, new("waiting")).await;
+    let mut blocker = new("a blocker, held");
+    blocker.blocks = vec![waiting];
+    let blocker = task(store, blocker).await;
+    let _ = granted(store, "mac:w4", &blocker).await;
+    let request = CloseRequest {
+        task: blocker.clone(),
+        credential: Credential::Force,
+        outcome: Outcome::Wontfix,
+        report: None,
+    };
+    fresh(
+        store
+            .close(&by("mac:orch"), request, &answered)
+            .await
+            .unwrap(),
+    );
+    fresh(
+        store
+            .reopen(
+                &by("mac:orch"),
+                &blocker,
+                "not after all".to_owned(),
+                &answered,
+            )
+            .await
+            .unwrap(),
+    );
+    let edit = muster_store::TaskPatch {
+        title: Some(muster_core::Title::new("a blocker, reopened").unwrap()),
+        ..muster_store::TaskPatch::default()
+    };
+    fresh(
+        store
+            .edit_task(
+                &by("mac:orch"),
+                &blocker,
+                edit,
+                muster_store::EditGuard::RespectClaim,
+                &answered,
+            )
+            .await
+            .unwrap(),
+    );
+    // A link and its unlink, which record events on both ends.
+    let link = Link::new(LinkKind::RelatesTo, blocker, other).unwrap();
+    fresh(
+        store
+            .link(&by("mac:orch"), link.clone(), &answered)
+            .await
+            .unwrap(),
+    );
+    fresh(
+        store
+            .unlink(&by("mac:orch"), link, &answered)
+            .await
+            .unwrap(),
+    );
+}
+
+/// The tasks whose `rev` is ahead of their newest event's, which a rule of strict equality
+/// would fail.
+async fn ahead_of_their_events(server: &ScratchServer) -> Vec<String> {
+    let ahead = rows(
+        server,
+        "SELECT VALUE id FROM task WHERE rev > \
+         math::max((SELECT VALUE task_rev FROM event WHERE task = $parent.id)) ORDER BY id",
+    )
+    .await;
+    serde_json::from_value(ahead).unwrap()
+}
+
+/// A healthy database with every change of state the store makes, and every write that
+/// bumps a `rev` silently, passes; and the status events are exactly those whose `after`
+/// records a status.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_database_with_every_change_of_state_agrees_with_its_status_events() {
+    let Some((server, rig)) = migrated().await else {
+        return;
+    };
+    let store = store(&rig, &server).await;
+    everything(&store).await;
+    every_change_of_state(&store, &"uwb".parse().unwrap()).await;
+
+    // The store wrote every verb, and `after.status` on exactly the status verbs.
+    let verbs = rows(
+        &server,
+        "SELECT verb, after.status != NONE AS records_status FROM event GROUP BY verb, \
+         records_status ORDER BY verb",
+    )
+    .await;
+    let mut expected: Vec<_> = [
+        "blocked",
+        "claimed",
+        "closed",
+        "created",
+        "deferred",
+        "edited",
+        "expired",
+        "linked",
+        "note_added",
+        "released",
+        "reopened",
+        "revived",
+        "unblocked",
+        "unlinked",
+    ]
+    .into_iter()
+    .map(|verb| json!({"verb": verb, "records_status": STATUS_VERBS.contains(&verb)}))
+    .collect();
+    expected.sort_by_key(|row| row["verb"].as_str().unwrap().to_owned());
+    assert_eq!(verbs, json!(expected));
+    // A revival by a close, and a takeover's `expired`, are among them.
+    let revived_by_close = rows(
+        &server,
+        "SELECT VALUE task FROM event WHERE verb = 'revived' AND after.claim.lease_until = NONE",
+    )
+    .await;
+    assert_eq!(
+        revived_by_close.as_array().unwrap().len(),
+        1,
+        "{revived_by_close}"
+    );
+    let takeover = rows(
+        &server,
+        "SELECT VALUE task FROM event WHERE verb = 'expired' AND after.status = 'in_progress'",
+    )
+    .await;
+    assert_eq!(takeover.as_array().unwrap().len(), 1, "{takeover}");
+
+    // Renewals and a holder's repeat claim, a block's and a deferral's bumps of a child, and
+    // a close's and a reopen's of a dependant left tasks ahead of their events.
+    let ahead = ahead_of_their_events(&server).await;
+    assert_eq!(
+        ahead,
+        ["task:['uwb', 11]", "task:['uwb', 13]", "task:['uwb', 14]"],
+        "renewed, child, waiting"
+    );
+    let (tasks, events) = counts(&server).await;
+    let out = rig.run(verify(&rig.manifest(tasks, events))).await.ok();
+    assert_eq!(
+        out,
+        format!("verify passed: {tasks} tasks, {events} events\n")
+    );
+}
+
+/// The tears a torn export from 4.0.1 would make, which write `event` before `task`: a
+/// claim, a takeover and a release whose task write is in the export and whose events
+/// aren't. Each task was claimed, so the `rev` check can't see them; the state check does.
+/// A note torn the same way, on a claimed task, changes no state: the backup's export guard
+/// is what refuses that export.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_torn_claim_takeover_or_release_is_a_finding() {
+    let Some((server, rig)) = migrated().await else {
+        return;
+    };
+    let store = store(&rig, &server).await;
+    let key = project(&store, "uwb").await;
+    let torn_claim = task(&store, new_task(&key, "torn claim")).await;
+    let taken_over = task(&store, new_task(&key, "torn takeover")).await;
+    let _ = granted(&store, "mac:w1", &taken_over).await;
+    let released = task(&store, new_task(&key, "torn release")).await;
+    let release = granted(&store, "mac:w1", &released).await;
+    let noted = task(&store, new_task(&key, "torn note")).await;
+    let _ = granted(&store, "mac:w1", &noted).await;
+    let (tasks, events) = counts(&server).await;
+    rig.run(verify(&rig.manifest(tasks, events))).await.ok();
+
+    claim(&store, "mac:w2", &torn_claim).await;
+    let request = ClaimRequest {
+        target: ClaimTarget::Task(taken_over.clone()),
+        lease: Lease::new(SignedDuration::from_hours(1)).unwrap(),
+    };
+    let _ = fresh(
+        store
+            .claim(&later("mac:w2", 2), request, &answered)
+            .await
+            .unwrap(),
+    );
+    fresh(
+        store
+            .release(&by("mac:w1"), &released, &release.token, None, &answered)
+            .await
+            .unwrap(),
+    );
+    fresh(
+        store
+            .add_note(
+                &by("mac:w1"),
+                &noted,
+                NoteKind::Progress,
+                "halfway".to_owned(),
+                &answered,
+            )
+            .await
+            .unwrap(),
+    );
+    // The export holds each task's write and not the events it recorded.
+    rows(&server, "REMOVE EVENT append_only ON event").await;
+    for (id, verbs) in [
+        (&torn_claim, "'claimed'"),
+        (&taken_over, "'expired', 'claimed'"),
+        (&released, "'released'"),
+        (&noted, "'note_added'"),
+    ] {
+        let deleted = rows(
+            &server,
+            &format!(
+                "DELETE event WHERE task = task:['uwb', {n}] AND verb IN [{verbs}] AND task_rev = \
+                 math::max((SELECT VALUE task_rev FROM event WHERE task = task:['uwb', {n}])) \
+                 RETURN BEFORE",
+                n = id.number.get()
+            ),
+        )
+        .await;
+        assert_eq!(
+            deleted.as_array().unwrap().len(),
+            verbs.split(", ").count(),
+            "{deleted}"
+        );
+    }
+    // The `rev` check alone sees nothing: each task was claimed.
+    assert_eq!(ahead_of_their_events(&server).await.len(), 4);
+    let (tasks, events) = counts(&server).await;
+    let ran = rig.run(verify(&rig.manifest(tasks, events))).await;
+    assert_eq!(
+        ran.out,
+        "verify: task: status or claim_epoch other than its newest status event records, as \
+         in a torn export, 3 record(s): \
+         task:['uwb', 1] (in_progress, claim_epoch 1; its created event at rev 1: open), \
+         task:['uwb', 2] (in_progress, claim_epoch 2; its claimed event at rev 2: \
+         in_progress, epoch 1), \
+         task:['uwb', 3] (open, claim_epoch 1; its claimed event at rev 2: in_progress, \
+         epoch 1)\n"
+    );
+    let error = ran.err();
+    assert!(
+        matches!(error, AdminError::ChecksFailed { findings: 1 }),
+        "{error}"
     );
 }
