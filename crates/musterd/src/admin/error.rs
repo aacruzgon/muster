@@ -31,12 +31,6 @@ pub(crate) enum AdminError {
     /// The admin socket can't be used, or what it answered.
     #[error(transparent)]
     Socket(#[from] SocketError),
-    /// The command needs `musterd` stopped, and its admin socket answers.
-    #[error("musterd's admin socket {} answers: stop `musterd` first", .socket.display())]
-    MusterdRunning {
-        /// The socket.
-        socket: PathBuf,
-    },
     /// `musterd`, asked over its socket, refused or failed.
     #[error("musterd refused: {message}")]
     Refused {
@@ -131,7 +125,6 @@ impl AdminError {
             Self::ChecksFailed { .. } | Self::Output(_) => ExitCode::Internal,
             Self::Config(_)
             | Self::Password(_)
-            | Self::MusterdRunning { .. }
             | Self::Surreal(_)
             | Self::NoHome
             | Self::Export { .. }
@@ -151,9 +144,7 @@ mod tests {
         let socket = PathBuf::from("/run/user/1000/musterd/admin.sock");
         let table = [
             (
-                AdminError::MusterdRunning {
-                    socket: socket.clone(),
-                },
+                AdminError::Socket(SocketError::LockHeld(socket.clone())),
                 ExitCode::BadInput,
             ),
             (
@@ -197,16 +188,5 @@ mod tests {
         for (error, code) in table {
             assert_eq!(error.exit_code(), code, "{error}");
         }
-    }
-
-    #[test]
-    fn a_refusal_to_migrate_says_to_stop_musterd_first() {
-        let error = AdminError::MusterdRunning {
-            socket: PathBuf::from("/x/admin.sock"),
-        };
-        assert!(
-            error.to_string().contains("stop `musterd` first"),
-            "{error}"
-        );
     }
 }

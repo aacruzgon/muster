@@ -4,6 +4,7 @@
 use std::fs::{self, File, Permissions, TryLockError};
 use std::future::{Future, poll_fn};
 use std::io::ErrorKind;
+use std::num::NonZeroU32;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener as StdUnixListener, UnixStream as StdUnixStream};
 use std::path::Path;
@@ -16,14 +17,14 @@ use jiff::Timestamp;
 use muster_core::ExitCode;
 use muster_testkit::mem::{MemClock, MemStore};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::UnixStream;
+use tokio::net::{TcpListener, UnixStream};
 use tokio::time::timeout;
 
 use super::{Rig, mode, wait_until_it_answers};
 use crate::admin::env::Env;
 use crate::admin::error::AdminError;
 use crate::admin::socket::{self, MAX_REQUEST, Probe, Reply, Request, SocketError};
-use crate::admin::{Admin, AdminSocket, TokenCommand, serve_socket_in};
+use crate::admin::{Admin, AdminSocket, ArchiveEventsCommand, TokenCommand, serve_socket_in};
 use crate::auth::MachineTokens;
 use crate::{AppState, ClockState};
 
@@ -96,40 +97,39 @@ async fn a_socket_nothing_listens_on_is_replaced() {
     rig.run(EXPIRE).await.ok();
 }
 
-/// `migrate` and `expire-all --direct` hold the lock from before they reach the database until
-/// they end, and an ending that runs no more of the command (here, a cancelled future)
-/// releases it.
+/// Direct maintenance commands still hold the lock when they reach the database. Dropping
+/// a cancelled command releases it.
 #[tokio::test]
 async fn the_direct_commands_hold_the_lock_while_they_reach_the_database() {
     // Accepts connections and never answers, so each command waits at its first database call.
-    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let rig = Rig::new(&silent.local_addr().unwrap().to_string());
     rig.password("admin.pass", "unused");
     let lock_path = rig.socket().with_added_extension("lock");
-    for command in [Admin::Migrate, Admin::ExpireAll { direct: true }] {
+    let ids_file = rig.dir.path().join("ids.json");
+    fs::write(&ids_file, r#"["ev1"]"#).unwrap();
+    for command in [
+        Admin::Migrate,
+        Admin::ExpireAll { direct: true },
+        Admin::ArchiveEvents(ArchiveEventsCommand::Select {
+            out: rig.dir.path().join("selected.jsonl"),
+            limit: NonZeroU32::new(1).unwrap(),
+            direct: true,
+        }),
+        Admin::ArchiveEvents(ArchiveEventsCommand::Delete {
+            ids_file,
+            direct: true,
+        }),
+    ] {
         let label = format!("{command:?}");
         let mut running = Box::pin(rig.run(command));
-        // The holder's byte is written once the lock is taken; probing the lock any earlier
-        // could make the command's own claim fail.
-        timeout(Duration::from_secs(10), async {
-            loop {
-                tokio::select! {
-                    ran = &mut running => panic!("{label} ended: {:?}", ran.result),
-                    () = tokio::time::sleep(Duration::from_millis(10)) => {
-                        if fs::read(&lock_path).unwrap_or_default() == b"A" {
-                            break;
-                        }
-                    }
-                }
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("{label} never took the lock"));
-        // Still waiting on the database, and still holding the lock.
-        tokio::select! {
+        let (_connection, _) = tokio::select! {
             ran = &mut running => panic!("{label} ended: {:?}", ran.result),
-            () = tokio::time::sleep(Duration::from_millis(200)) => {}
-        }
+            accepted = timeout(Duration::from_secs(10), silent.accept()) => {
+                accepted.unwrap_or_else(|_| panic!("{label} never reached the database")).unwrap()
+            }
+        };
+        assert_eq!(fs::read(&lock_path).unwrap_or_default(), b"A", "{label}");
         assert!(
             matches!(
                 File::open(&lock_path).unwrap().try_lock_shared(),
