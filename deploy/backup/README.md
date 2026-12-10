@@ -5,7 +5,10 @@
 [Backup and recovery](../../docs/backup-and-recovery.md):
 
 1. Exports `muster/main` as `muster_backup` (database `VIEWER`) over loopback HTTP with
-   `--users false`.
+   `--users false`, and takes the export only if the task and event counts are the same before
+   and after it. If they move on all 3 attempts, the job writes a manifest with no file and exits
+   5, "database busy, export not taken"
+   ([exit statuses](../../docs/backup-and-recovery.md#a-run-that-doesnt-finish)).
 2. Runs `musterd admin restore-test` against the plaintext export and its manifest, importing
    as root into a throwaway in-memory SurrealDB (`STRICT` included) and running `verify`.
    - If `restore-test` fails, previous good exports are untouched, the plaintext export is
@@ -21,6 +24,9 @@
    `MUSTER_RETENTION_DAILY` days (default 30), and daily JSONL copies within
    `MUSTER_RETENTION_DAILY` days. Always keeps the newest passed export. Never touches
    `pre-migrate-*.surql`, event archives, directories or symlinks.
+
+A run that hangs is stopped after 30 minutes and records the missed hour
+([a run that doesn't finish](../../docs/backup-and-recovery.md#a-run-that-doesnt-finish)).
 
 ## Install on the PC
 
@@ -78,6 +84,23 @@ Hourly SurrealDB export (`muster-<YYYYMMDDTHHMMSSZ>.manifest.json`):
 }
 ```
 
+An hour with no export, because the database stayed busy or the run was stopped (a stopped run's manifest has only the fields it had learnt by then):
+
+```json
+{
+  "error": "database busy, export not taken: the task and event counts moved during all 3 attempts",
+  "events": 123,
+  "file": null,
+  "kind": "surql",
+  "restore_test": "not_run",
+  "schema_version": 2,
+  "sha256": null,
+  "surrealdb_version": "4.0.1",
+  "tasks": 42,
+  "time": "2026-12-09T19:00:00Z"
+}
+```
+
 Daily JSONL copy (`muster-daily-<YYYYMMDD>.manifest.json`):
 
 ```json
@@ -99,4 +122,5 @@ python3 -I -m unittest discover -s deploy/backup -p 'test_*.py' -v
 
 Set `MUSTER_SURREAL_BIN`, `MUSTER_MUSTERD_BIN`, `MUSTER_AGE_BIN` and `MUSTER_AGE_KEYGEN_BIN`
 (or have them on `PATH`), plus `MUSTER_REQUIRE_SURREAL=1` and `MUSTER_REQUIRE_AGE=1` to fail
-instead of skipping the live integration cases.
+instead of skipping the live integration cases. CI's `check` job sets both and runs them on every
+pull request.
