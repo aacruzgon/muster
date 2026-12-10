@@ -18,7 +18,7 @@
 //! - [`admin`], D5, behind `musterd admin`, and the admin socket the server runs
 //!   ([`admin::serve_socket`]);
 //! - [`doctor`] and [`metrics`], O2 in Phase 2: [`router`] merges their routes beside D2's,
-//!   and puts [`metrics::layer`] around every route;
+//!   and puts `metrics::layer` around every route;
 //! - [`notifier`] and [`stream`], R4 in Phase 3: [`serve_with_store`] runs
 //!   [`notifier::run`] beside the reaper, and [`router`] merges the stream's route.
 //!
@@ -48,7 +48,7 @@ use std::net::{SocketAddr, SocketAddrV4};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
@@ -518,6 +518,8 @@ pub struct AppState<S> {
     config: Arc<Config>,
     clock: Clock,
     vitals: Arc<Vitals>,
+    started: Arc<OnceLock<Timestamp>>,
+    metrics: Arc<metrics::Metrics>,
 }
 
 impl<S> Clone for AppState<S> {
@@ -527,6 +529,8 @@ impl<S> Clone for AppState<S> {
             config: Arc::clone(&self.config),
             clock: Arc::clone(&self.clock),
             vitals: Arc::clone(&self.vitals),
+            started: Arc::clone(&self.started),
+            metrics: Arc::clone(&self.metrics),
         }
     }
 }
@@ -548,14 +552,21 @@ impl<S> AppState<S> {
             config: Arc::new(config),
             clock: Arc::new(Timestamp::now),
             vitals: Arc::new(Vitals::default()),
+            started: Arc::new(OnceLock::from(Timestamp::now())),
+            metrics: Arc::new(metrics::Metrics::new()),
         }
     }
 
     /// The same state with another clock, for tests that need a time they control.
     #[must_use]
     pub fn with_clock(mut self, clock: Clock) -> Self {
+        self.started = Arc::new(OnceLock::new());
         self.clock = clock;
         self
+    }
+
+    pub(crate) fn metrics(&self) -> &Arc<metrics::Metrics> {
+        &self.metrics
     }
 
     /// The store.
@@ -570,7 +581,10 @@ impl<S> AppState<S> {
 
     /// `musterd`'s clock now.
     pub fn now(&self) -> Timestamp {
-        (self.clock)()
+        let now = (self.clock)();
+        // An injected clock is first read by the operation that needs it.
+        self.started.get_or_init(|| now);
+        now
     }
 
     /// The shared vitals.
@@ -582,7 +596,7 @@ impl<S> AppState<S> {
 /// The whole server as a router, with no socket: the `/v1` routes ([`routes::router`]),
 /// `/v1/doctor` ([`doctor::router`]), `/v1/stream` ([`stream::router`]), `/metrics`
 /// ([`metrics::router`]), the health checks, the problem fallbacks and the layers of the
-/// request path, [`metrics::layer`] among them. It needs the request's peer address in its
+/// request path, `metrics::layer` among them. It needs the request's peer address in its
 /// extensions (`ConnectInfo<SocketAddr>`), which [`serve`] supplies; a test inserts it.
 pub fn router<S, W>(state: AppState<S>, auth: Arc<Auth<W>>) -> Router
 where
@@ -607,7 +621,10 @@ where
             auth,
             auth::authenticate::<W>,
         ))
-        .layer(metrics::layer())
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(state.metrics()),
+            metrics::layer,
+        ))
         .layer(middleware::from_fn_with_state(vitals, version_headers))
         .layer(middleware::from_fn(access_log))
         .layer(PropagateRequestIdLayer::x_request_id())
@@ -708,9 +725,11 @@ where
     A: Future<Output = anyhow::Result<()>>,
 {
     let bind = state.config().bind;
-    let reaper = reaper::run(state.clone());
-    let cleanup = cleanup::run(state.clone());
-    let notifier = notifier::run(state.clone());
+    let metrics = Arc::clone(state.metrics());
+    let reaper = Box::pin(metrics.observe_store(reaper::run(state.clone())));
+    let cleanup = Box::pin(metrics.observe_store(cleanup::run(state.clone())));
+    let notifier = metrics.observe_store(notifier::run(state.clone()));
+    let admin = Box::pin(metrics.observe_store(admin));
     let api = async move {
         let listener = bind_listener(bind, Retry::for_platform(), Backoff::DEFAULT).await?;
         tracing::info!(address = %bind, "listening");
@@ -719,6 +738,7 @@ where
     };
     tokio::select! {
         served = api => served?,
+        () = metrics::sample(Arc::clone(&metrics)) => unreachable!("metrics sampler stopped"),
         ended = admin => return Err(stopped("the admin socket", ended)),
         ended = reaper => return Err(stopped("the reaper", ended)),
         ended = cleanup => return Err(stopped("the cleanup", ended)),

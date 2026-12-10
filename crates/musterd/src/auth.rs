@@ -328,6 +328,15 @@ impl SocketWhoIs {
     }
 
     async fn ask(&self, peer: SocketAddr) -> Result<Peer, WhoIsError> {
+        let path = format!("/localapi/v0/whois?addr={peer}");
+        parse_whois(&self.get(&path, WHOIS_MAX_BYTES).await?)
+    }
+
+    pub(crate) async fn get(
+        &self,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<hyper::body::Bytes, WhoIsError> {
         use http_body_util::{BodyExt, Empty, Limited};
         use hyper::body::Bytes;
         use hyper::{Request, StatusCode};
@@ -344,7 +353,7 @@ impl SocketWhoIs {
         let driver = tokio::spawn(connection);
 
         let request = Request::builder()
-            .uri(format!("/localapi/v0/whois?addr={peer}"))
+            .uri(path)
             .header(hyper::header::HOST, "local-tailscaled.sock")
             .body(Empty::<Bytes>::new())
             .map_err(unreachable_because)?;
@@ -354,14 +363,11 @@ impl SocketWhoIs {
             .map_err(unreachable_because)?;
         let status = response.status();
         let outcome = match status {
-            StatusCode::OK => {
-                let body = Limited::new(response.into_body(), WHOIS_MAX_BYTES)
-                    .collect()
-                    .await
-                    .map_err(unreachable_because)?
-                    .to_bytes();
-                parse_whois(&body)
-            }
+            StatusCode::OK => Limited::new(response.into_body(), max_bytes)
+                .collect()
+                .await
+                .map_err(unreachable_because)
+                .map(http_body_util::Collected::to_bytes),
             // A 404 is a refusal, not a slow daemon (spike P0.8).
             StatusCode::NOT_FOUND => Err(WhoIsError::UnknownPeer),
             other => Err(unreachable_because(DaemonStatus(other.as_u16()))),

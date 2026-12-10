@@ -1,17 +1,473 @@
-//! `GET /v1/doctor` and the checks behind `muster doctor` (docs/operations.md, "Health and
-//! observability"): task O2, Phase 2 (docs/roadmap.md). O2 fills this file.
+//! `GET /v1/doctor` and the server's health checks (docs/operations.md).
 
-use axum::Router;
+use core::time::Duration;
+
+use axum::extract::State;
 use axum::routing::get;
+use axum::{Json, Router};
+use jiff::{SignedDuration, Timestamp};
+use muster_api::{CheckLevel, CheckResult, DoctorCheck, DoctorReport};
+use muster_core::ClockCheck;
 use muster_store::Store;
 
 use crate::AppState;
+use crate::metrics::{Counter, Hour, Timing};
 
-/// The doctor route, which `lib.rs` merges beside D2's `/v1` routes. Until O2 it
-/// answers 404 after the shared authentication and query checks.
+pub(crate) mod host;
+
+const MIN_REQUESTS: u64 = 100;
+const DEFAULT_WARN_BEFORE: SignedDuration = SignedDuration::from_mins(5);
+const BACKUP_WARN_AGE: SignedDuration = SignedDuration::from_hours(2);
+const BACKUP_FAIL_AGE: SignedDuration = SignedDuration::from_hours(6);
+
+/// The authenticated doctor endpoint.
 pub fn router<S: Store + 'static>() -> Router<AppState<S>> {
-    Router::new().route(
-        "/v1/doctor",
-        get(crate::not_found).fallback(crate::not_found),
+    Router::new().route("/v1/doctor", get(report::<S>))
+}
+
+async fn report<S: Store>(State(state): State<AppState<S>>) -> Json<DoctorReport> {
+    let now = state.now();
+    let hour = state.metrics().hour();
+    let (db, definitions, claims, clock, backups, memory, restarts, linger, keys, disk) = tokio::join!(
+        tokio::time::timeout(crate::READYZ_TIMEOUT, state.store().status()),
+        Box::pin(state.store().live_schema_drift()),
+        Box::pin(
+            state
+                .store()
+                .stale_claims(now - state.config().leases.lease)
+        ),
+        tokio::time::timeout(Duration::from_secs(1), crate::reaper::read_clock(&state)),
+        host::backups(state.config()),
+        host::memory(state.config()),
+        host::restarts(now),
+        host::lingering(),
+        host::tailscale_keys(&state.config().allowed_peers),
+        host::disk_available(),
+    );
+    let mut checks = Vec::new();
+    database_checks(db, definitions, state.vitals(), &mut checks);
+    checks.extend(stale_claims_check(claims));
+    if let Some(backups) = backups {
+        checks.extend(backup_checks(&backups, now));
+    }
+    if let Some(percent) = disk {
+        checks.push(disk_check(percent));
+    }
+    if let Some(enabled) = linger {
+        checks.push(if enabled {
+            check(
+                DoctorCheck::Lingering,
+                CheckLevel::Ok,
+                "systemd user lingering is enabled",
+            )
+        } else {
+            check(
+                DoctorCheck::Lingering,
+                CheckLevel::Fail,
+                "systemd user lingering is disabled",
+            )
+        });
+    }
+    checks.push(clock_check(&clock));
+    checks.extend(keys.as_deref().map(tailscale_check));
+    checks.push(conflict_check(&hour));
+    checks.extend(latencies(&hour));
+    checks.push(reaper_check(
+        now,
+        state.started.get().copied().unwrap_or(now),
+        state.metrics().reaper_last_success(),
+        state.config().leases.reaper_interval,
+    ));
+    checks.push(deadline_check(&hour));
+    checks.extend(memory_check(&memory));
+    checks.extend(restart_check(&restarts, now));
+    Json(DoctorReport { checks })
+}
+
+fn database_checks(
+    db: Result<
+        muster_store::StoreResult<muster_store::DatabaseStatus>,
+        tokio::time::error::Elapsed,
+    >,
+    definitions: muster_store::StoreResult<Option<Vec<muster_store::schema::SchemaDifference>>>,
+    vitals: &crate::Vitals,
+    checks: &mut Vec<CheckResult>,
+) {
+    match db {
+        Ok(Ok(db)) => {
+            vitals.set_schema_version(db.schema_version);
+            checks.push(check(
+                DoctorCheck::Database,
+                CheckLevel::Ok,
+                format!("SurrealDB {} answered a read", db.surrealdb_version),
+            ));
+            let expected = muster_store::schema::latest();
+            checks.push(check(
+                DoctorCheck::Schema,
+                if db.schema_version == expected {
+                    CheckLevel::Ok
+                } else {
+                    CheckLevel::Fail
+                },
+                format!(
+                    "schema version {}, expected {}",
+                    db.schema_version.0, expected.0
+                ),
+            ));
+        }
+        Ok(Err(error)) => checks.push(check(
+            DoctorCheck::Database,
+            CheckLevel::Fail,
+            format!("database read failed: {error}"),
+        )),
+        Err(_) => checks.push(check(
+            DoctorCheck::Database,
+            CheckLevel::Fail,
+            "database did not answer within 500 ms",
+        )),
+    }
+    match definitions {
+        Ok(Some(differences)) if differences.is_empty() => checks.push(check(
+            DoctorCheck::SchemaDefinitions,
+            CheckLevel::Ok,
+            "live definitions match the expected schema",
+        )),
+        Ok(Some(differences)) => checks.push(check(
+            DoctorCheck::SchemaDefinitions,
+            CheckLevel::Fail,
+            differences
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("; "),
+        )),
+        Err(error) => checks.push(check(
+            DoctorCheck::SchemaDefinitions,
+            CheckLevel::Fail,
+            format!("could not read schema definitions: {error}"),
+        )),
+        Ok(None) => {}
+    }
+}
+
+fn clock_check(
+    clock: &Result<
+        muster_store::StoreResult<(Timestamp, crate::reaper::GuardReading)>,
+        tokio::time::error::Elapsed,
+    >,
+) -> CheckResult {
+    match clock {
+        Ok(Ok((_, reading))) => match reading.check {
+            ClockCheck::Ahead => check(
+                DoctorCheck::ClockFeed,
+                CheckLevel::Ok,
+                "clock is ahead of the change feed",
+            ),
+            ClockCheck::Behind { by } => {
+                let qualifier = if reading.lag_is_lower_bound {
+                    "at least "
+                } else {
+                    ""
+                };
+                check(
+                    DoctorCheck::ClockFeed,
+                    CheckLevel::Fail,
+                    format!("clock is {qualifier}{by} behind the change feed; writes are refused"),
+                )
+            }
+            _ => check(
+                DoctorCheck::ClockFeed,
+                CheckLevel::Fail,
+                "unknown change-feed clock verdict",
+            ),
+        },
+        _ => check(
+            DoctorCheck::ClockFeed,
+            CheckLevel::Fail,
+            "could not read the clock against the change feed",
+        ),
+    }
+}
+
+fn tailscale_check(keys: &[(String, Timestamp)]) -> CheckResult {
+    if keys.is_empty() {
+        return check(
+            DoctorCheck::TailscaleKeys,
+            CheckLevel::Ok,
+            "no configured Tailscale node has an expiring key",
+        );
+    }
+    let detail = keys
+        .iter()
+        .map(|(name, expires)| format!("{name} key expires {expires}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    check(DoctorCheck::TailscaleKeys, CheckLevel::Warn, detail)
+}
+
+fn check(name: DoctorCheck, level: CheckLevel, detail: impl Into<String>) -> CheckResult {
+    CheckResult {
+        check: name.into(),
+        level,
+        detail: detail.into(),
+    }
+}
+
+fn stale_claims_check(
+    result: muster_store::StoreResult<Option<Vec<muster_core::TaskId>>>,
+) -> Option<CheckResult> {
+    let (level, detail) = match result {
+        Ok(Some(tasks)) if tasks.is_empty() => (CheckLevel::Ok, "no stale claims".to_owned()),
+        Ok(Some(tasks)) => {
+            let first = tasks
+                .iter()
+                .take(10)
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            (
+                CheckLevel::Warn,
+                format!("{} stale claims (up to 10 shown): {first}", tasks.len()),
+            )
+        }
+        Ok(None) => return None,
+        Err(error) => (
+            CheckLevel::Fail,
+            format!("could not read stale claims: {error}"),
+        ),
+    };
+    Some(check(DoctorCheck::StaleClaims, level, detail))
+}
+
+fn conflict_check(hour: &Hour) -> CheckResult {
+    let writes = hour
+        .counts
+        .counters
+        .get(&Counter::WriteAttempt)
+        .copied()
+        .unwrap_or_default();
+    let conflicts = hour
+        .counts
+        .counters
+        .get(&Counter::WriteConflict)
+        .copied()
+        .unwrap_or_default();
+    let level = if u128::from(conflicts) * 100 > u128::from(writes) * 5 {
+        CheckLevel::Warn
+    } else {
+        CheckLevel::Ok
+    };
+    check(
+        DoctorCheck::ConflictRate,
+        level,
+        format!(
+            "{conflicts} conflicts in {writes} write attempts {}",
+            hour.coverage()
+        ),
     )
 }
+
+fn latencies(hour: &Hour) -> [CheckResult; 4] {
+    [
+        latency(hour, DoctorCheck::ReadLatency, ["ready", "show"], 95, 50),
+        latency(
+            hour,
+            DoctorCheck::ReadLatencyP99,
+            ["ready", "show"],
+            99,
+            100,
+        ),
+        latency(hour, DoctorCheck::WriteLatency, ["claim", "close"], 95, 100),
+        latency(
+            hour,
+            DoctorCheck::WriteLatencyP99,
+            ["claim", "close"],
+            99,
+            200,
+        ),
+    ]
+}
+
+fn latency(
+    hour: &Hour,
+    name: DoctorCheck,
+    commands: [&'static str; 2],
+    percentile: u8,
+    threshold: u64,
+) -> CheckResult {
+    let mut level = CheckLevel::Ok;
+    let details = commands.map(|command| {
+        let histogram = hour.counts.timings.get(&Timing::Request(command));
+        let n = histogram.map_or(0, |histogram| histogram.count);
+        let Some(histogram) = histogram.filter(|_| n >= MIN_REQUESTS) else {
+            return format!("{command}: too few requests to judge p{percentile} ({n})");
+        };
+        if u128::from(histogram.within_ms(threshold)) * 100 < u128::from(n) * u128::from(percentile)
+        {
+            level = CheckLevel::Warn;
+        }
+        let estimate = histogram.percentile_ms(percentile);
+        format!("{command} p{percentile} {estimate:.0} ms ({n} requests)")
+    });
+    check(
+        name,
+        level,
+        format!("{} ({})", details.join("; "), hour.coverage()),
+    )
+}
+
+fn deadline_check(hour: &Hour) -> CheckResult {
+    let hits: u64 = hour
+        .counts
+        .counters
+        .iter()
+        .filter_map(|(key, count)| matches!(key, Counter::Deadline(_)).then_some(*count))
+        .sum();
+    let level = match hits {
+        0 => CheckLevel::Ok,
+        1..=9 => CheckLevel::Warn,
+        _ => CheckLevel::Fail,
+    };
+    check(
+        DoctorCheck::StoreDeadline,
+        level,
+        format!("{hits} store deadline hits {}", hour.coverage()),
+    )
+}
+
+fn reaper_check(
+    now: Timestamp,
+    started: Timestamp,
+    last: Option<Timestamp>,
+    interval: SignedDuration,
+) -> CheckResult {
+    let age = now
+        .duration_since(last.unwrap_or(started))
+        .max(SignedDuration::ZERO);
+    let level = if age > DEFAULT_WARN_BEFORE {
+        CheckLevel::Fail
+    } else if age > interval.saturating_mul(4) {
+        CheckLevel::Warn
+    } else {
+        CheckLevel::Ok
+    };
+    let since = if last.is_some() {
+        "last successful pass"
+    } else {
+        "musterd started, before the first successful pass"
+    };
+    check(
+        DoctorCheck::Reaper,
+        level,
+        format!("{} s since {since}", age.as_secs()),
+    )
+}
+
+fn memory_check(memory: &[host::Memory]) -> Option<CheckResult> {
+    let mut level = CheckLevel::Ok;
+    let detail: Vec<_> = memory
+        .iter()
+        .filter_map(|sample| {
+            let limit = sample.limit?;
+            let used = u128::from(sample.working_set) * 100;
+            if used > u128::from(limit) * 95 {
+                level = CheckLevel::Fail;
+            } else if used > u128::from(limit) * 80 && level != CheckLevel::Fail {
+                level = CheckLevel::Warn;
+            }
+            Some(format!(
+                "{} uses {} of {limit} bytes",
+                sample.process, sample.working_set
+            ))
+        })
+        .collect();
+    (!detail.is_empty()).then(|| check(DoctorCheck::Memory, level, detail.join("; ")))
+}
+
+fn restart_check(
+    units: &[(host::UnitRestart, Option<bool>)],
+    now: Timestamp,
+) -> Option<CheckResult> {
+    let mut level = CheckLevel::Ok;
+    let detail: Vec<_> = units
+        .iter()
+        .map(|(unit, oom)| {
+            if !unit.recent(now) {
+                return format!("{} did not restart within the last hour", unit.unit);
+            }
+            level = CheckLevel::Warn;
+            let cause = match (oom, unit.unit) {
+                (Some(true), _) => " (oom-kill)",
+                (None, "muster-surreal") => {
+                    " (see sudo journalctl -u muster-surreal for the cause)"
+                }
+                _ => "",
+            };
+            format!(
+                "{} automatically restarted at {}{cause}",
+                unit.unit, unit.started
+            )
+        })
+        .collect();
+    (!detail.is_empty()).then(|| check(DoctorCheck::Restarts, level, detail.join("; ")))
+}
+
+fn backup_checks(backups: &host::Backups, now: Timestamp) -> [CheckResult; 2] {
+    let age_check = |check_name, at: Option<Timestamp>, description| {
+        at.map_or_else(
+            || {
+                check(
+                    check_name,
+                    CheckLevel::Fail,
+                    format!("no {description} found"),
+                )
+            },
+            |at| {
+                let age = now.duration_since(at);
+                let level = if age > BACKUP_FAIL_AGE {
+                    CheckLevel::Fail
+                } else if age > BACKUP_WARN_AGE {
+                    CheckLevel::Warn
+                } else {
+                    CheckLevel::Ok
+                };
+                check(check_name, level, format!("{description} was at {at}"))
+            },
+        )
+    };
+    let export = age_check(
+        DoctorCheck::HourlyExport,
+        backups.last_export,
+        "hourly export",
+    );
+    let restore = if backups.latest_test == Some(host::Restore::Failed) {
+        let detail = backups.last_pass.map_or_else(
+            || "the last export failed its restore test and no passing test was found".to_owned(),
+            |last| format!("the last export failed its restore test; the last pass was at {last}"),
+        );
+        check(DoctorCheck::RestoreTest, CheckLevel::Fail, detail)
+    } else {
+        age_check(
+            DoctorCheck::RestoreTest,
+            backups.last_pass,
+            "passed restore test",
+        )
+    };
+    [export, restore]
+}
+
+fn disk_check(percent: u64) -> CheckResult {
+    let level = match percent {
+        0..=4 => CheckLevel::Fail,
+        5..=19 => CheckLevel::Warn,
+        _ => CheckLevel::Ok,
+    };
+    check(
+        DoctorCheck::DiskFree,
+        level,
+        format!("{percent}% disk space available"),
+    )
+}
+
+#[cfg(test)]
+mod tests;

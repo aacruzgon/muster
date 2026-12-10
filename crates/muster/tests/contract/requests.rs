@@ -260,6 +260,7 @@ fn check_request(doc: &Value, request: &Seen) -> Result<&'static Operation, Stri
 /// Runs on a rig, besides the cases: the requests no case makes, an optional field given
 /// and left out alike.
 const MORE: &[(&str, Case)] = &[
+    ("doctor", |r| r.run(&["--json", "doctor"])),
     ("defer and clear it", |r| {
         r.add_project("uwb");
         r.create("uwb", "Later");
@@ -358,7 +359,7 @@ const MORE: &[(&str, Case)] = &[
 ];
 
 /// The operations whose CLI commands are still stubs (docs/roadmap.md: `graph` and
-/// `import` Phase 4's, `watch` and the stream R4's, `doctor` O2's), and
+/// `import` Phase 4's, `watch` and the stream R4's), and
 /// `listEvents`, which `show --events` doesn't use. When one is built, its requests are
 /// checked here too.
 const NOT_SENT_YET: &[&str] = &[
@@ -368,7 +369,6 @@ const NOT_SENT_YET: &[&str] = &[
     "subscribe",
     "unsubscribe",
     "importTasks",
-    "doctor",
 ];
 
 #[test]
