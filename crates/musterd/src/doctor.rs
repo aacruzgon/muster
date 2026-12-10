@@ -34,8 +34,9 @@ pub fn router<S: Store + 'static>() -> Router<AppState<S>> {
 async fn report<S: Store>(State(state): State<AppState<S>>) -> Json<DoctorReport> {
     let now = state.now();
     let hour = state.metrics().hour();
-    let (db, definitions, claims, clock, backups, p7, memory, restarts, linger, keys, disk) = tokio::join!(
+    let (db, sync, definitions, claims, clock, backups, p7, memory, restarts, linger, keys, disk) = tokio::join!(
         tokio::time::timeout(crate::READYZ_TIMEOUT, state.store().status()),
+        host::surreal_sync(state.config()),
         Box::pin(state.store().live_schema_drift()),
         Box::pin(
             state
@@ -52,7 +53,7 @@ async fn report<S: Store>(State(state): State<AppState<S>>) -> Json<DoctorReport
         host::disk_available(),
     );
     let mut checks = Vec::new();
-    database_checks(db, definitions, state.vitals(), &mut checks);
+    database_checks(db, sync, definitions, state.vitals(), &mut checks);
     checks.extend(stale_claims_check(claims));
     checks.extend(backup_section(backups, &state.config().health, now));
     if let Some(p7) = p7 {
@@ -97,6 +98,7 @@ fn database_checks(
         muster_store::StoreResult<muster_store::DatabaseStatus>,
         tokio::time::error::Elapsed,
     >,
+    sync: Option<host::SurrealSync>,
     definitions: muster_store::StoreResult<Option<Vec<muster_store::schema::SchemaDifference>>>,
     vitals: &crate::Vitals,
     checks: &mut Vec<CheckResult>,
@@ -104,11 +106,7 @@ fn database_checks(
     match db {
         Ok(Ok(db)) => {
             vitals.set_schema_version(db.schema_version);
-            checks.push(check(
-                DoctorCheck::Database,
-                CheckLevel::Ok,
-                format!("SurrealDB {} answered a read", db.surrealdb_version),
-            ));
+            checks.push(database_read_check(&db, sync));
             let expected = muster_store::schema::latest();
             checks.push(check(
                 DoctorCheck::Schema,
@@ -156,6 +154,34 @@ fn database_checks(
         )),
         Ok(None) => {}
     }
+}
+
+fn database_read_check(
+    db: &muster_store::DatabaseStatus,
+    sync: Option<host::SurrealSync>,
+) -> CheckResult {
+    use host::SurrealSync::{EveryCommit, OtherMode, Unpinned};
+
+    let (level, durability) = match sync {
+        Some(EveryCommit) => (CheckLevel::Ok, "; running SurrealKV pins sync=every"),
+        Some(Unpinned) => (
+            CheckLevel::Warn,
+            "; running SurrealKV has no explicit sync=every pin",
+        ),
+        Some(OtherMode) => (
+            CheckLevel::Warn,
+            "; running SurrealKV needs a single sync=every setting",
+        ),
+        None => (CheckLevel::Ok, ""),
+    };
+    check(
+        DoctorCheck::Database,
+        level,
+        format!(
+            "SurrealDB {} answered a read{durability}",
+            db.surrealdb_version
+        ),
+    )
 }
 
 fn clock_check(

@@ -7,6 +7,35 @@ fn time() -> Timestamp {
     "2026-12-09T00:00:00Z".parse().unwrap()
 }
 
+#[test]
+fn durability_warnings_use_the_existing_database_check() {
+    use host::SurrealSync::{EveryCommit, OtherMode, Unpinned};
+
+    let db = muster_store::DatabaseStatus {
+        surrealdb_version: "4.0.1".to_owned(),
+        schema_version: muster_store::schema::latest(),
+    };
+    for (sync, level, detail) in [
+        (None, CheckLevel::Ok, "SurrealDB 4.0.1 answered a read"),
+        (Some(EveryCommit), CheckLevel::Ok, "pins sync=every"),
+        (
+            Some(Unpinned),
+            CheckLevel::Warn,
+            "no explicit sync=every pin",
+        ),
+        (
+            Some(OtherMode),
+            CheckLevel::Warn,
+            "needs a single sync=every setting",
+        ),
+    ] {
+        let result = database_read_check(&db, sync);
+        assert_eq!(result.check, DoctorCheck::Database);
+        assert_eq!(result.level, level);
+        assert!(result.detail.ends_with(detail), "{}", result.detail);
+    }
+}
+
 fn hour_with(command: &'static str, fast: u64, slow: u64, edge: u64) -> Hour {
     let mut histogram = Histogram::default();
     for _ in 0..fast {

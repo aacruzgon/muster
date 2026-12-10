@@ -1,5 +1,7 @@
 //! Read-only host probes. Parsing is kept independent of the OS and its command output.
 
+use core::num::NonZeroU32;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use jiff::{Timestamp, tz::TimeZone};
@@ -283,8 +285,78 @@ pub(super) async fn command(program: &str, args: &[&str]) -> Option<String> {
         .flatten()
 }
 
+fn has_systemd() -> bool {
+    cfg!(target_os = "linux") && Path::new("/run/systemd/system").is_dir()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SurrealSync {
+    EveryCommit,
+    Unpinned,
+    OtherMode,
+}
+
+/// Read the running process, since a unit can be edited without restarting SurrealDB.
+pub(super) async fn surreal_sync(config: &Config) -> Option<SurrealSync> {
+    if !has_systemd() {
+        return None;
+    }
+    let uri = config.database_url.parse::<axum::http::Uri>().ok()?;
+    let endpoint: SocketAddr = uri.authority()?.as_str().parse().ok()?;
+    if !endpoint.ip().is_loopback() {
+        return None;
+    }
+    let output = command(
+        "systemctl",
+        &[
+            "--system",
+            "show",
+            "muster-surreal",
+            "-p",
+            "MainPID",
+            "--value",
+        ],
+    )
+    .await?;
+    let pid: NonZeroU32 = output.trim().parse().ok()?;
+    let cmdline = tokio::fs::read_to_string(format!("/proc/{pid}/cmdline"))
+        .await
+        .ok()?;
+    surreal_sync_from_args(&cmdline, endpoint)
+}
+
+fn surreal_sync_from_args(cmdline: &str, endpoint: SocketAddr) -> Option<SurrealSync> {
+    let mut args = cmdline.split_terminator('\0').skip(1);
+    if args.next()? != "start" {
+        return None;
+    }
+    let args: Vec<_> = args.collect();
+    // Only judge the unit if it serves musterd's configured loopback endpoint.
+    let matches_bind = args.iter().enumerate().any(|(index, arg)| {
+        let address = match *arg {
+            "--bind" | "-b" => args.get(index + 1).copied(),
+            _ => arg.strip_prefix("--bind="),
+        };
+        address.and_then(|value| value.parse().ok()) == Some(endpoint)
+    });
+    if !matches_bind {
+        return None;
+    }
+    let path = args.last().filter(|arg| arg.starts_with("surrealkv:"))?;
+    let query = path.split_once('?').map_or("", |(_, query)| query);
+    let mut modes = query.split('&').filter_map(|pair| {
+        let (name, mode) = pair.split_once('=')?;
+        name.eq_ignore_ascii_case("sync").then_some(mode)
+    });
+    Some(match (modes.next(), modes.next()) {
+        (Some(mode), None) if mode.eq_ignore_ascii_case("every") => SurrealSync::EveryCommit,
+        (None, _) => SurrealSync::Unpinned,
+        _ => SurrealSync::OtherMode,
+    })
+}
+
 pub(super) async fn lingering() -> Option<bool> {
-    if !cfg!(target_os = "linux") || !Path::new("/run/systemd/system").is_dir() {
+    if !has_systemd() {
         return None;
     }
     // With no user, `loginctl show-user` shows the manager's properties, which have no
@@ -361,7 +433,7 @@ fn unit_restart(unit: &'static str, output: &str) -> Option<UnitRestart> {
 }
 
 pub(super) async fn restarts(now: Timestamp) -> Vec<(UnitRestart, Option<bool>)> {
-    if !cfg!(target_os = "linux") || !Path::new("/run/systemd/system").is_dir() {
+    if !has_systemd() {
         return Vec::new();
     }
     let (own, surreal) = tokio::join!(
@@ -509,6 +581,38 @@ fn expiring_keys(bytes: &[u8], allowed: &[String]) -> Option<Vec<(String, Timest
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_live_surreal_args_must_pin_sync_for_the_configured_endpoint() {
+        let endpoint = "127.0.0.1:8000".parse().unwrap();
+        for (path, sync) in [
+            (
+                "surrealkv:///db?block_cache_capacity=134217728&sync=every",
+                Some(SurrealSync::EveryCommit),
+            ),
+            ("surrealkv:///db?sync=never", Some(SurrealSync::OtherMode)),
+            (
+                "surrealkv:///db?sync=every&SYNC=never",
+                Some(SurrealSync::OtherMode),
+            ),
+            (
+                "surrealkv:///db?other=sync=every",
+                Some(SurrealSync::Unpinned),
+            ),
+            ("surrealkv:///db", Some(SurrealSync::Unpinned)),
+            ("memory", None),
+        ] {
+            let cmdline = format!(
+                "/opt/muster/surreal-4.0.1\0start\0--bind\0{endpoint}\0--no-defaults\0{path}\0"
+            );
+            assert_eq!(surreal_sync_from_args(&cmdline, endpoint), sync, "{path}");
+            assert_eq!(
+                surreal_sync_from_args(&cmdline, "127.0.0.1:8010".parse().unwrap()),
+                None
+            );
+        }
+        assert_eq!(surreal_sync_from_args("", endpoint), None);
+    }
 
     #[tokio::test]
     async fn cgroup_v2_with_max_exports_working_set_without_limit_or_check() {
