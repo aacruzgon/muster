@@ -1079,6 +1079,74 @@ async fn a_database_with_every_change_of_state_agrees_with_its_status_events() {
     );
 }
 
+/// A database with every change of state the store makes, archived as the archive job
+/// would a year and more on, still passes `verify`: the archive keeps each task's newest
+/// event and its newest status event, which is all the revision and state checks read
+/// (docs/backup-and-recovery.md, "Event retention").
+///
+/// The events were written now, and the `append_only` guard allows a delete only below a
+/// cut-off within a minute of SurrealDB's clock less 365 days, so the store's own delete
+/// can't take them. The store selects them by a clock 800 days on; root lifts the guard,
+/// deletes exactly that selection and puts the guard back from its migration, so the schema
+/// check still passes. That the guard and the delete keep what the selection keeps is
+/// `muster-store`'s `tests/archive.rs`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_database_with_every_change_of_state_passes_after_the_archive() {
+    let Some((server, rig)) = migrated().await else {
+        return;
+    };
+    let store = store(&rig, &server).await;
+    everything(&store).await;
+    every_change_of_state(&store, &"uwb".parse().unwrap()).await;
+    let (_, before) = counts(&server).await;
+
+    let later = Timestamp::now() + SignedDuration::from_hours(24 * 800);
+    let selected = store
+        .archivable_events(later, core::num::NonZeroU32::new(10_000).unwrap())
+        .await
+        .unwrap();
+    assert!(!selected.has_more);
+    let ids: Vec<String> = selected
+        .events
+        .iter()
+        .map(|e| format!("event:`{}`", e.id.as_str()))
+        .collect();
+    server
+        .sql("REMOVE EVENT append_only ON event")
+        .await
+        .unwrap();
+    server
+        .sql(&format!("DELETE [{}] RETURN NONE", ids.join(", ")))
+        .await
+        .unwrap();
+    server
+        .sql(include_str!(
+            "../../../../../schema/migrations/0003_event_archive.surql"
+        ))
+        .await
+        .unwrap();
+
+    // Most of the history went, and each task kept one or two events: its newest and its
+    // newest status event, which may be the same.
+    let (tasks, events) = counts(&server).await;
+    assert_eq!(events + u64::try_from(ids.len()).unwrap(), before);
+    assert!(events < before / 2, "{events} of {before} kept");
+    let kept = rows(
+        &server,
+        "SELECT VALUE n FROM (SELECT task, count() AS n FROM event WHERE task != NONE \
+         GROUP BY task)",
+    )
+    .await;
+    let kept: Vec<u64> = serde_json::from_value(kept).unwrap();
+    assert_eq!(u64::try_from(kept.len()).unwrap(), tasks);
+    assert!(kept.iter().all(|n| (1..=2).contains(n)), "{kept:?}");
+    let out = rig.run(verify(&rig.manifest(tasks, events))).await.ok();
+    assert_eq!(
+        out,
+        format!("verify passed: {tasks} tasks, {events} events\n")
+    );
+}
+
 /// The tears a torn export from 4.0.1 would make, which write `event` before `task`: a
 /// claim, a takeover and a release whose task write is in the export and whose events
 /// aren't. Each task was claimed, so the `rev` check can't see them; the state check does.
