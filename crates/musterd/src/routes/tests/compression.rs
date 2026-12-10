@@ -67,6 +67,7 @@ async fn a_zstd_or_gzip_body_writes_what_the_plain_one_would() {
     for (coding, body) in [
         ("zstd", zstd(&plain)),
         ("gzip", gzip(&plain)),
+        ("x-gzip", gzip(&plain)),
         ("identity", plain.clone()),
     ] {
         let key = app.fresh_key();
@@ -186,7 +187,7 @@ async fn a_codings_name_is_matched_in_any_case_and_only_one_coding_is_taken() {
     }
     // Stacked codings, in one header or two, and names the docs don't give.
     let stacked = zstd(&gzip(&task));
-    for coding in ["gzip, zstd", "zstd,zstd", "identity, zstd", "x-gzip", "*"] {
+    for coding in ["gzip, zstd", "zstd,zstd", "identity, zstd", "*"] {
         let reply = app.send(create(&app, coding, stacked.clone())).await;
         assert_eq!(
             reply.expect_problem(ExitCode::BadInput).status(),

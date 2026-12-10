@@ -145,6 +145,7 @@ pub(crate) fn too_large(detail: impl Into<String>) -> ApiError {
 }
 
 /// The coding of a request's body: `None` when it has no `Content-Encoding`, or `identity`.
+/// `x-gzip` is gzip's old name, which a recipient takes as `gzip` (RFC 9110, 8.4.1.3).
 ///
 /// # Errors
 /// `unsupported-encoding` (415) for any other coding, or more than one.
@@ -160,6 +161,7 @@ pub(crate) fn request_coding(headers: &HeaderMap) -> ApiResult<Option<Coding>> {
         .map(str::trim);
     match name {
         Some(name) if name.eq_ignore_ascii_case("identity") => Ok(None),
+        Some(name) if name.eq_ignore_ascii_case("x-gzip") => Ok(Some(Coding::Gzip)),
         Some(name) => [Coding::Zstd, Coding::Gzip]
             .into_iter()
             .find(|coding| name.eq_ignore_ascii_case(coding.name()))
@@ -387,10 +389,13 @@ mod tests {
         assert_eq!(read(&["identity"]), Ok(None));
         assert_eq!(read(&["zstd"]), Ok(Some(Coding::Zstd)));
         assert_eq!(read(&["GZIP"]), Ok(Some(Coding::Gzip)));
+        assert_eq!(read(&["x-gzip"]), Ok(Some(Coding::Gzip)));
+        assert_eq!(read(&["X-GZip"]), Ok(Some(Coding::Gzip)));
         for values in [
             &["br"][..],
             &["deflate"],
-            &["x-gzip"],
+            &["x-zstd"],
+            &["x-gzip, gzip"],
             &[""],
             &["zstd, gzip"],
             &["identity, zstd"],
