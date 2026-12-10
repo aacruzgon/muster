@@ -16,7 +16,6 @@ Every agent reaches one `musterd`, on one server host, Linux or macOS, and only 
 
 - **The bind itself is the same in every mode.** On Linux, `IP_FREEBIND` lets `musterd` bind a non-loopback address before its interface is up (a VPN's, as Tailscale's); on macOS it retries on `EADDRNOTAVAIL` ([below](#addresses-and-ports)). In `token` mode no range check can catch a typo, so a mistyped address binds and nobody reaches it; the clients' exit 6 and `muster doctor` show it.
 - **The CLI reaches each mode** through `server` in `config.toml` ([Operations](operations.md#configuration)): `http://host:port` for `tailscale` mode, `token` mode on a VPN, and `local` mode's loopback; `https://host:port` for a TLS reverse proxy in front of `token` mode; and the socket's path for `local` mode's socket.
-- Today's code has only `tailscale` mode: `check_bind_address` accepts Tailscale's range and `127.0.0.1`, whatever the mode. The rule becomes per mode, as above, in D6 ([Roadmap](roadmap.md#phase-3-rex-agent-integration)).
 
 ## Addresses and ports
 
