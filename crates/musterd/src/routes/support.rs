@@ -17,6 +17,7 @@ use axum::http::request::Parts;
 use axum::http::{Method, StatusCode, Uri};
 use axum::middleware::Next;
 use axum::response::Response;
+use http_body_util::{BodyExt as _, LengthLimitError, Limited};
 use muster_api::{HEADER_IDEMPOTENCY_KEY, Method as ApiMethod, OPERATIONS, PROBLEM_JSON};
 use muster_core::{AgentId, AgentKind, ExitCode, IdempotencyKey, Link, LinkKind, TaskId};
 use muster_store::{AgentReport, RequestHash, Store, StoredResponse, WriteContext, Written};
@@ -27,10 +28,14 @@ use sha2::{Digest, Sha256};
 
 use crate::auth::Caller;
 use crate::error::{ApiError, ApiResult};
-use crate::{AppState, ClockState};
+use crate::{AppState, ClockState, compression};
 
-/// The largest request body a write may carry.
+/// The largest request body a write may carry, once decompressed.
 const MAX_BODY: usize = 4 << 20;
+
+/// The most a compressed body may be as it arrives. Data that doesn't compress comes out a
+/// little longer than it went in, by far less than this allows.
+const MAX_COMPRESSED_BODY: usize = MAX_BODY + MAX_BODY / 64;
 
 /// What a refused request says when a request that passed authentication has no agent. The
 /// authentication layer requires the header on every `/v1` request, so this is a bug.
@@ -393,7 +398,7 @@ where
             .and_then(|caller| caller.agent.clone())
             .ok_or_else(|| ApiError::internal(NO_AGENT))?;
         let idempotency = idempotency_key(&parts.headers)?;
-        let bytes = read_body(body).await?;
+        let bytes = read_body(&parts.headers, body).await?;
         let (body, typed) = typed(parse_body(&bytes)?)?;
         let request_hash = request_hash(&parts.method, &parts.uri, &agent, &typed);
         Ok(Self {
@@ -408,12 +413,34 @@ where
     }
 }
 
-async fn read_body(body: Body) -> ApiResult<Bytes> {
-    axum::body::to_bytes(body, MAX_BODY).await.map_err(|_| {
-        bad_input(format!(
-            "the body can't be read, or is over {MAX_BODY} bytes"
-        ))
-    })
+/// A write's body, decompressed as its `Content-Encoding` says, and at most [`MAX_BODY`]
+/// bytes then.
+///
+/// # Errors
+/// `too-large` (413) for a body over the cap; `unsupported-encoding` (415) for a coding
+/// `musterd` doesn't take; bad input (422) for one that can't be read or decompressed.
+async fn read_body(headers: &HeaderMap, body: Body) -> ApiResult<Bytes> {
+    let coding = compression::request_coding(headers)?;
+    let most = if coding.is_some() {
+        MAX_COMPRESSED_BODY
+    } else {
+        MAX_BODY
+    };
+    let received = Limited::new(body, most)
+        .collect()
+        .await
+        .map_err(|e| {
+            if e.is::<LengthLimitError>() {
+                compression::too_large(format!("the body is over {MAX_BODY} bytes"))
+            } else {
+                bad_input("the body can't be read")
+            }
+        })?
+        .to_bytes();
+    match coding {
+        Some(coding) => compression::decompress(coding, &received, MAX_BODY).map(Bytes::from),
+        None => Ok(received),
+    }
 }
 
 /// A body as JSON: empty is `{}`.

@@ -20,19 +20,22 @@
 //! - [`doctor`] and [`metrics`], O2 in Phase 2: [`router`] merges their routes beside D2's,
 //!   and puts `metrics::layer` around every route;
 //! - [`notifier`] and [`stream`], R4 in Phase 3: [`serve_with_store`] runs
-//!   [`notifier::run`] beside the reaper, and [`router`] merges the stream's route.
+//!   [`notifier::run`] beside the reaper, and [`router`] merges the stream's route;
+//! - `compression`, D7: its two layers in [`router`].
 //!
 //! # The request path
 //!
 //! Outermost first: a request id (`X-Request-Id`, set if absent and echoed), one access log
 //! line per request, the version headers (`Muster-API-Version`, `Muster-Schema-Version`,
-//! `Muster-Min-CLI-Version`) on every response, and [`auth::authenticate`] (the peer check
-//! in Tailscale mode and the machine token off the health checks). Every error is
-//! `application/problem+json` ([`error::ApiError`]).
+//! `Muster-Min-CLI-Version`) on every response, the metrics, compression of the answer when
+//! the request asks, [`auth::authenticate`] (the peer check in Tailscale mode and the machine
+//! token off the health checks), and the refusal of a body in an encoding `musterd` doesn't
+//! take. Every error is `application/problem+json` ([`error::ApiError`]).
 
 pub mod admin;
 pub mod auth;
 pub mod cleanup;
+mod compression;
 pub mod config;
 pub mod doctor;
 pub mod error;
@@ -617,10 +620,13 @@ where
         ))
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
+        // Inside authentication, so an unauthorized caller is told only that.
+        .layer(middleware::from_fn(compression::refuse_unknown_codings))
         .layer(middleware::from_fn_with_state(
             auth,
             auth::authenticate::<W>,
         ))
+        .layer(middleware::from_fn(compression::answers))
         .layer(middleware::from_fn_with_state(
             Arc::clone(state.metrics()),
             metrics::layer,

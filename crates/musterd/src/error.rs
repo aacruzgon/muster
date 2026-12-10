@@ -13,6 +13,8 @@ use muster_api::{PROBLEM_JSON, Problem};
 use muster_core::{ExitCode, TaskId};
 use muster_store::{Missing, StoreError};
 
+use crate::compression::REQUEST_CODINGS;
+
 /// The seconds a busy answer asks the client to wait (`Retry-After`; docs/cli-and-api.md,
 /// "The HTTP API").
 const RETRY_AFTER_SECS: &str = "1";
@@ -115,6 +117,13 @@ impl IntoResponse for ApiError {
                 headers.insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
             }
             _ => {}
+        }
+        // A 415 names the codings the server does take (RFC 7694).
+        if response.status() == StatusCode::UNSUPPORTED_MEDIA_TYPE {
+            response.headers_mut().insert(
+                header::ACCEPT_ENCODING,
+                HeaderValue::from_static(REQUEST_CODINGS),
+            );
         }
         response
     }
