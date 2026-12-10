@@ -44,8 +44,11 @@ These steps run after O1 installs SurrealDB, `musterd`, `muster` and enables lin
 
    ```sh
    sudo apt-get update && sudo apt-get install -y zstd
-   command -v age && age --version
+   /opt/muster/age --version
    ```
+
+   It must say `v1.3.0` or later. The PC's install puts it at `/opt/muster/age`, which the
+   backup unit's `PATH` has and a login shell's doesn't.
 
    The backup key is post-quantum (`age1pq1…`), and only `age` 1.3.0 and later can encrypt to
    one. Debian 13's package is 1.2.1, which fails every backup ("couldn't start plugin: exec:
@@ -53,9 +56,11 @@ These steps run after O1 installs SurrealDB, `musterd`, `muster` and enables lin
    provides a newer, pinned one. If `backup.env` sets `MUSTER_AGE_BIN`, check that one.
 
 2. Generate the backup key pair **on the Mac** (never put the private key on the PC) and store
-   the private key in the Mac's keychain (with a paper copy for disaster recovery):
+   the private key in the Mac's keychain (with a paper copy for disaster recovery). The Mac
+   decrypts with Homebrew's `age`, which must be `v1.3.0` or later too:
 
    ```sh
+   "$(brew --prefix)/bin/age" --version
    age-keygen -o backup.key
    ```
 

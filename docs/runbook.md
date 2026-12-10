@@ -49,13 +49,15 @@ install -m 755 target/release/musterd target/release/muster ~/.local/bin/
 
 The private key stays on the Mac, in the keychain, with a paper copy. The PC gets only the public key.
 
-The key is post-quantum (ML-KEM-768 + X25519), which `age-keygen` 1.4.0 makes by default: its public key starts `age1pq1` and its private key `AGE-SECRET-KEY-PQ-1`. **The PC's `age` must be 1.3.0 or later** to encrypt to it. Debian 13's package is 1.2.1, which takes `age1pq1…` for a plugin's recipient and fails ("couldn't start plugin: exec: "age-plugin-pq""), so every hourly backup would fail; the PC gets a newer, pinned `age` from its install (roadmap task O1), not from apt. Check the one on the PC's `PATH` (if `backup.env` sets `MUSTER_AGE_BIN`, check that one instead):
+The key is post-quantum (ML-KEM-768 + X25519), which `age-keygen` 1.4.0 makes by default: its public key starts `age1pq1` and its private key `AGE-SECRET-KEY-PQ-1`. **Both machines' `age` must be 1.3.0 or later**: the PC's to encrypt to it, the Mac's to decrypt. Debian 13's package is 1.2.1, which takes `age1pq1…` for a plugin's recipient and fails ("couldn't start plugin: exec: "age-plugin-pq""), so every hourly backup would fail; the PC gets a newer, pinned `age` from its install (roadmap task O1), not from apt. Check the Mac's, from Homebrew, and the PC's, `/opt/muster/age`, which isn't on a login shell's `PATH` (if `backup.env` sets `MUSTER_AGE_BIN`, check that one instead):
 
 ```sh
-ssh acruzgon@acruzdebian 'command -v age && age --version || echo "MISSING: no age on the PC"' | awk 'NR == 1 { print; next } { v = $1; sub(/^v/, "", v); split(v, p, "."); ok = p[1] > 1 || (p[1] == 1 && p[2] >= 3); print $1, (ok ? "OK" : "TOO OLD: the PC needs age 1.3.0 or later") }'
+check_age() { awk '{ if ($1 == "MISSING:") { print; next } v = $1; sub(/^v/, "", v); split(v, p, "."); ok = p[1] > 1 || (p[1] == 1 && p[2] >= 3); print $1, (ok ? "OK" : "TOO OLD: age 1.3.0 or later is needed") }'; }
+{ "$(brew --prefix)/bin/age" --version || echo "MISSING: no age on the Mac"; } | check_age
+ssh acruzgon@acruzdebian '/opt/muster/age --version || echo "MISSING: no age on the PC"' | check_age
 ```
 
-It must say `OK`. Then, if you don't have a key yet:
+Both lines must say `OK`. Then, if you don't have a key yet:
 
 ```sh
 (umask 077 && age-keygen -o ~/muster-backup.key)
