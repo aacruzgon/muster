@@ -925,7 +925,7 @@ pub enum ResponseError {
     /// The answer says it is zstd and doesn't decompress.
     #[error("the server's compressed answer couldn't be read")]
     Undecompressible(#[source] std::io::Error),
-    /// The answer is over [`MAX_ANSWER`] once decompressed.
+    /// The answer is over 10 MiB once decompressed.
     #[error("the server's answer is over {MAX_ANSWER} bytes")]
     TooLarge,
     /// The answer isn't the type the operation returns.
