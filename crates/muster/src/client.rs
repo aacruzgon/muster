@@ -1309,6 +1309,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_zstd_answer_is_capped_at_10_mib_once_decompressed() {
+        let length = usize::try_from(MAX_ANSWER).unwrap();
+        // A JSON string of exactly the cap is read; one byte more is refused, though both
+        // arrive as a few hundred bytes.
+        let at_cap: &'static str = format!("\"{}\"", "a".repeat(length - 2)).leak();
+        let over: &'static str = format!("\"{}\"", "a".repeat(length - 1)).leak();
+        let server = TestServer::start(vec![Act::Zstd(at_cap), Act::Zstd(over)]);
+        let c = client(&server);
+        let got: serde_json::Value = c.read("/ready", &[]).unwrap();
+        assert_eq!(got.as_str().map(str::len), Some(length - 2));
+        let e = c.read::<serde_json::Value>("/ready", &[]).unwrap_err();
+        assert!(
+            matches!(e, ClientError::Response(ResponseError::TooLarge)),
+            "{e}"
+        );
+    }
+
     /// A body that is `length` bytes of JSON.
     fn body_of(length: usize) -> serde_json::Value {
         let body = serde_json::json!({"t": "a".repeat(length - r#"{"t":""}"#.len())});
