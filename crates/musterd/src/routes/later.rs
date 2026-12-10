@@ -1,8 +1,6 @@
 //! The operations that aren't built yet: they answer, as problems, that they aren't
 //! available, so the router's routes are still exactly `OPERATIONS`.
 //!
-//! - `GET /v1/export`: B1 (docs/roadmap.md) writes it, with the store's export, which is a
-//!   contract change. B1 replaces [`export`] here with its own `routes/export.rs`.
 //! - `POST /v1/import`: Phase 4, and the `Store` has no import yet.
 //! - `GET /v1/tasks/{id}/graph`: Phase 4 (docs/roadmap.md, "How parallel work is
 //!   organised").
@@ -15,14 +13,6 @@ use muster_core::ExitCode;
 
 use super::support::Seen;
 use crate::error::{ApiError, ApiResult};
-
-/// `GET /v1/export`, until B1.
-pub(super) async fn export(_: Seen) -> ApiResult<Response> {
-    Err(ApiError::new(
-        ExitCode::Unreachable,
-        "export isn't built yet (roadmap task B1)",
-    ))
-}
 
 /// `POST /v1/import`, until Phase 4.
 pub(super) async fn import(_: Seen) -> ApiResult<Response> {
