@@ -81,7 +81,45 @@ rm ~/muster-backup.key
 
 Without this key no backup can be read.
 
-### 5. Install the script and the LaunchAgent
+### 5. The job's SSH key
+
+The job doesn't sign in with your key. It has one of its own, which can do three things on the PC and nothing else: list the backups, read one, and replace the [receipt](#the-receipt) ([Security](security.md#the-p7-copy-job)).
+
+What it runs there is `/opt/muster/p7-gate`, which `deploy/install-pc.sh` installs. If the PC was installed before the script had it, or `deploy/backup/p7-gate` has changed since, run this **on the PC**, in an up-to-date checkout. **sudo.**
+
+```sh
+sudo bash deploy/install-pc.sh --skip-runners
+```
+
+Back on the Mac, make the key, unless you have it. It has no passphrase, since the job runs with no one to type one:
+
+```sh
+test -e ~/.ssh/muster-p7 || ssh-keygen -t ed25519 -N '' -C muster-p7 -f ~/.ssh/muster-p7
+```
+
+The PC's `~/.ssh/authorized_keys` needs this line, all of it on one line, ending with the contents of `~/.ssh/muster-p7.pub`:
+
+```text
+restrict,command="/opt/muster/p7-gate" ssh-ed25519 AAAA… muster-p7
+```
+
+`restrict` refuses the key a terminal and any forwarding, and `command=` runs `p7-gate` whatever the client asks for. (If `backup.env` on the PC sets `MUSTER_EXPORT_DIR` to another directory, write `command="/opt/muster/p7-gate /that/directory"`.) This adds the line, signing in with your own key. Run it once:
+
+```sh
+printf 'restrict,command="/opt/muster/p7-gate" %s\n' "$(cat ~/.ssh/muster-p7.pub)" | ssh acruzgon@acruzdebian 'umask 077; f=.ssh/authorized_keys; if [ -n "$(tail -c 1 "$f" 2>/dev/null)" ]; then echo >> "$f"; fi; cat >> "$f"'
+```
+
+Check what the key can do:
+
+```sh
+p7ssh() { ssh -i ~/.ssh/muster-p7 -o IdentitiesOnly=yes -o IdentityAgent=none -o ControlPath=none acruzgon@acruzdebian "$@"; }
+p7ssh list && echo "READS OK"
+p7ssh id || echo "REFUSED, as it should be"
+```
+
+The first must list the backups and say `READS OK`. The second must print `p7-gate: refused: …` and then `REFUSED, as it should be`. **If it prints your user's `uid=` instead, the key has a shell on the PC:** take its line out of `authorized_keys` and add it again.
+
+### 6. Install the script and the LaunchAgent
 
 ```sh
 mkdir -p ~/.local/libexec/muster ~/Library/LaunchAgents ~/Library/Logs
@@ -90,7 +128,7 @@ sed "s|__HOME__|$HOME|g" deploy/launchd/com.alancruz.muster-backup.plist > ~/Lib
 plutil -lint ~/Library/LaunchAgents/com.alancruz.muster-backup.plist
 ```
 
-### 6. Load it, and watch its first run
+### 7. Load it, and watch its first run
 
 It runs as soon as it is loaded: the first copy, then the first drill.
 
@@ -106,7 +144,7 @@ p7-backup: copied muster-20261209T180000Z.surql.zst.age, SHA-256 verified
 p7-backup: copied muster-daily-20261209.jsonl.zst.age, SHA-256 verified
 p7-backup: copy verified: muster-20261209T180000Z.surql.zst.age
 p7-backup: drill passed: muster-20261209T180000Z.surql.zst.age decrypts, imports and verifies
-p7-backup: receipt written to acruzgon@acruzdebian:.local/state/musterd/p7-receipt.json
+p7-backup: receipt written to acruzgon@acruzdebian
 ```
 
 Later runs with nothing due log nothing.
@@ -119,7 +157,7 @@ By hand, whenever you like (`copy` and `drill` don't wait to be due):
 /usr/bin/python3 -I ~/.local/libexec/muster/p7-backup status
 ```
 
-After a change to the script, repeat the `install` line of step 5; there is nothing to reload. After a change to the plist, repeat step 5 and then `launchctl bootout "gui/$(id -u)/com.alancruz.muster-backup"` before step 6, which is also how you turn the job off.
+After a change to the script, repeat the `install` line of step 6; there is nothing to reload. After a change to the plist, repeat step 6 and then `launchctl bootout "gui/$(id -u)/com.alancruz.muster-backup"` before step 7, which is also how you turn the job off. After a change to `p7-gate`, run `install-pc.sh` on the PC again ([step 5](#5-the-jobs-ssh-key)).
 
 ## Restore onto the Mac
 
@@ -449,8 +487,9 @@ The log is `~/Library/Logs/muster-backup.log`.
 | It says | What to do |
 | --- | --- |
 | `the P7 isn't mounted` | Nothing: attach it, and the next hourly run copies. |
-| `can't reach the PC` | Check that the PC is on and that `ssh acruzgon@acruzdebian true` works without a prompt. It retries every hour. |
-| `a command on the PC failed … ls` | The hourly backups aren't there: see the PC's `journalctl --user -u muster-backup`. |
+| `can't reach the PC` | Check that the PC is on and that `ssh acruzgon@acruzdebian true` works without a prompt. It retries every hour. If it ends `Permission denied (publickey)`, the PC doesn't have the job's key: [step 5](#5-the-jobs-ssh-key). |
+| `the job's SSH key isn't at …` | Make it and add it to the PC: [step 5](#5-the-jobs-ssh-key). |
+| `` `list` failed on the PC `` | `p7-gate: … No such file or directory` naming the exports: the hourly backups aren't there, so see the PC's `journalctl --user -u muster-backup`. `no such file or directory: /opt/muster/p7-gate`: it isn't installed. `command not found`: the key's line in `authorized_keys` lacks `command=`. The last two: [step 5](#5-the-jobs-ssh-key). |
 | `no hourly export that passed its restore test` | Every backup on the PC is failing its own check. Look at the PC's journal now. |
 | `arrived with SHA-256 …; not kept` | The file was damaged in transfer or on the PC. If it repeats, check the PC's disk. |
 | `can't read the keychain item` or `the keychain didn't answer` | Run `p7-backup drill` by hand and choose **Always Allow**, or repeat [step 4](#4-the-backup-key). |
@@ -460,7 +499,7 @@ The log is `~/Library/Logs/muster-backup.log`.
 
 ## The receipt
 
-`~/.local/state/musterd/p7-receipt.json` on the PC, mode 600: how `musterd` knows how old the P7's copy and the last drill are. The Mac keeps the same file at `~/.local/state/muster-p7/receipt.json` and sends it again until the PC has it. Times are UTC.
+`~/.local/state/musterd/p7-receipt.json` on the PC, mode 600, written by `p7-gate`: how `musterd` knows how old the P7's copy and the last drill are. The Mac keeps the same file at `~/.local/state/muster-p7/receipt.json` and sends it again until the PC has it. Times are UTC.
 
 ```json
 {

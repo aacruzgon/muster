@@ -64,6 +64,18 @@ How `musterd` checks a connecting peer is one setting, `peer_check` in `musterd.
 
   The flags were checked against the 4.0.1 source, and `--deny-http=` and the MCP tools against 4.0.1 itself.
 
+## The P7 copy job
+
+**This deployment's.** The Mac's [copy to the P7](backup-and-recovery.md#the-copy-to-the-p7) and its weekly drill run unattended, so the two keys they use ask no one first.
+
+- **The SSH key to the PC is the job's own, and restricted.** It is `~/.ssh/muster-p7` on the Mac (mode 600, no passphrase), and its line in the PC's `~/.ssh/authorized_keys` is `restrict,command="/opt/muster/p7-gate" ssh-ed25519 …` ([Runbook](runbook.md#5-the-jobs-ssh-key)). `restrict` refuses it a terminal, forwarding of every kind and `~/.ssh/rc`; `command=` makes `sshd` run [`p7-gate`](../deploy/backup/p7-gate), which root owns, whatever the client asked for.
+  - The gate answers three requests: list the backups, send one, and replace the receipt with a JSON object of at most 64 KiB. Nothing in a request reaches a shell.
+  - It sends only the encrypted exports, JSONL copies and event archives, and their manifests. The plaintext [pre-migration exports](backup-and-recovery.md#pre-migration-exports) in the same directory are never listed or sent, which is why the key isn't an `rrsync -ro` of that directory.
+  - So a stolen copy of the key can fetch encrypted backups and their manifests, and write a false receipt, which would make `muster doctor` report a copy and a drill that never happened. It can't open a shell, change or delete a backup, or read or write anything else.
+  - The job asks for that key alone (`IdentitiesOnly=yes`, no agent, no shared connection), so it doesn't fall back to your own key, which has a shell.
+  - **[Tailscale SSH](https://tailscale.com/kb/1193/tailscale-ssh) must stay off on the PC** (it was off on 2026-12-09). It takes over port 22 for connections from the tailnet, where the restriction in `authorized_keys` would not apply.
+- **The backup's age key can be read by any process running as you on the Mac, with no prompt.** It is the keychain item `muster-backup-age-key`, which `security` created and therefore trusts, and any process can run `security find-generic-password -s muster-backup-age-key -w`. That is the price of a drill that runs with no one to answer. Such a process, with a backup from the P7 or from the PC, can read the whole database, claim tokens included.
+
 ## Data
 
 - Task bodies, notes and reports are agent-written text and may quote code, paths and logs. The brief template tells agents never to put secrets in a task. `muster doctor` scans new text for token-shaped strings, such as `ghp_`, `sk-` and private-key headers, and warns.
