@@ -126,11 +126,12 @@ jobs:
       - name: Test
         run: cargo test --workspace --all-features --locked
       # deploy/backup/test_backup.py, in this job because it runs restore-test with the musterd
-      # that the build above has all but made, against the same SurrealDB. zstd and python3 are the
+      # the Test step built (cargo builds a package's binary for its integration tests), against
+      # the same SurrealDB. A `cargo build` of it here would take minutes: without the
+      # dev-dependencies' features, SurrealDB's crates compile again. zstd and python3 are the
       # runner's. The MUSTER_REQUIRE_* variables above make a missing tool a failure, not a skip.
       - name: Backup tests
         run: |
-          cargo build --workspace --all-features --locked --bin musterd
           MUSTER_MUSTERD_BIN="${CARGO_TARGET_DIR:-$PWD/target}/debug/musterd" \
             python3 -I -B -m unittest discover -s deploy/backup -p 'test_*.py' -v
       - name: Docs
