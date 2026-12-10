@@ -2,7 +2,8 @@
 //! production is: `claim` (by id and of the next ready task), `renew`, `release`,
 //! `expire_leases` and `expire_all`, each documented behaviour and error; the scenarios of
 //! docs/testing.md, "The concurrency tests in detail", that S4 owns, each made deterministic;
-//! and a short version of P0.5's 20-way claim race on one task.
+//! and races of two or three writes whose answers must be those of some one-at-a-time order.
+//! P0.5's 20-way claim race on one task is in `tests/concurrency.rs`.
 //!
 //! The store signs in as `musterd`. Root, through `ScratchServer::sql`, reads what landed and
 //! seeds what no landed method writes yet: projects (S6). Closed, blocked and deferred tasks,
@@ -30,7 +31,7 @@ mod runtime;
 
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::collections::BTreeSet;
-use std::sync::{Arc, Barrier, Condvar, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::Duration;
 
 use jiff::{SignedDuration, Timestamp};
@@ -1871,124 +1872,6 @@ fn a_claim_conflicts_with_a_block_of_its_parent() {
             "the claim's commit conflicted with the block and ran again"
         );
         assert_eq!(g.task, b);
-    });
-}
-
-// ---------------------------------------------------------------------------------------------
-// P0.5's 20-way claim race on one task, the short version
-// ---------------------------------------------------------------------------------------------
-
-const RACERS: usize = 20;
-const RACES: u32 = 40;
-
-/// How one race went.
-struct Race {
-    winners: Vec<String>,
-    refused: Vec<AgentId>,
-    /// Racers that decided to take the task and wrote it: each reached its commit.
-    decided: u32,
-}
-
-/// Twenty agents claim one fresh task at once. With `after_read`, each holds its transaction
-/// after reading `open` and writing its claim until all twenty have, so every snapshot read
-/// `open` before anyone committed; otherwise they are released together before `begin`.
-async fn race(store: &SurrealStore, after_read: bool) -> Race {
-    let id = create(store, "race").await;
-    let start = Arc::new(tokio::sync::Barrier::new(RACERS));
-    let read = Arc::new(Barrier::new(RACERS));
-    let decided = Arc::new(AtomicU32::new(0));
-    let mut racers = Vec::new();
-    for n in 0..RACERS {
-        let (s, id, start, read, decided) = (
-            store.clone(),
-            id.clone(),
-            Arc::clone(&start),
-            Arc::clone(&read),
-            Arc::clone(&decided),
-        );
-        racers.push(tokio::spawn(async move {
-            let who = format!("mac:racer-{n:02}");
-            let first = AtomicBool::new(true);
-            let respond = move |g: &ClaimGranted| {
-                decided.fetch_add(1, Ordering::SeqCst);
-                if after_read && first.swap(false, Ordering::SeqCst) {
-                    tokio::task::block_in_place(|| {
-                        read.wait();
-                    });
-                }
-                granted(g)
-            };
-            start.wait().await;
-            let result = s.claim(&at(&who, t0()), by_id(&id, 60), &respond).await;
-            (who, result)
-        }));
-    }
-    let mut outcome = Race {
-        winners: Vec::new(),
-        refused: Vec::new(),
-        decided: 0,
-    };
-    for racer in racers {
-        let (who, result) = racer.await.unwrap();
-        match result {
-            Ok(Written::Fresh(_)) => outcome.winners.push(who),
-            Err(StoreError::AlreadyClaimed { holder }) => outcome.refused.push(holder),
-            other => panic!("{who}: {other:?}"),
-        }
-    }
-    outcome.decided = decided.load(Ordering::SeqCst);
-    let task = store.task(&id).await.unwrap();
-    assert_eq!(task.claim_epoch(), epoch(1), "one claim committed");
-    outcome
-}
-
-#[test]
-fn twenty_racers_released_before_begin_give_one_winner_every_time() {
-    run(|| async {
-        let Some((_server, store)) = setup_on(Storage::SurrealKv).await else {
-            return;
-        };
-        let mut overlapped = 0;
-        for _ in 0..RACES {
-            let r = race(&store, false).await;
-            assert_eq!(r.winners.len(), 1, "{:?}", r.winners);
-            let winner = agent(&r.winners[0]);
-            assert_eq!(r.refused.len(), RACERS - 1);
-            assert!(
-                r.refused.iter().all(|h| *h == winner),
-                "every loser names the winner"
-            );
-            if r.decided > 1 {
-                overlapped += 1;
-            }
-        }
-        // The race happened: in most runs, more than one racer read `open`, wrote its claim
-        // and reached its commit.
-        assert!(
-            overlapped * 2 > RACES,
-            "only {overlapped} of {RACES} races overlapped"
-        );
-    });
-}
-
-#[test]
-fn twenty_racers_that_all_read_open_before_anyone_writes_give_one_winner_every_time() {
-    run(|| async {
-        let Some((_server, store)) = setup_on(Storage::SurrealKv).await else {
-            return;
-        };
-        for _ in 0..RACES {
-            let r = race(&store, true).await;
-            // Every racer read `open`, wrote its claim and reached its commit.
-            assert!(r.decided >= u32::try_from(RACERS).unwrap(), "{}", r.decided);
-            assert_eq!(r.winners.len(), 1, "{:?}", r.winners);
-            let winner = agent(&r.winners[0]);
-            assert_eq!(r.refused.len(), RACERS - 1);
-            assert!(
-                r.refused.iter().all(|h| *h == winner),
-                "every loser names the winner"
-            );
-        }
     });
 }
 

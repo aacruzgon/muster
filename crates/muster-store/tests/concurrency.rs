@@ -819,13 +819,18 @@ async fn twenty_way_races(hold: bool) {
         return;
     };
     let scale = scale();
-    let racers = clients(&server, CLIENTS).await;
+    let apart = clients(&server, CLIENTS).await;
+    // All twenty on one connection, each transaction on a session of its own, as `musterd`'s
+    // requests are.
+    let shared = vec![client(&server).await; CLIENTS];
     let recorder = Recorder::new();
     let mut overlapped = 0;
     let mut decided_per_race: BTreeMap<u32, u32> = BTreeMap::new();
     let mut again = 0;
-    for _ in 0..scale.races {
-        let (decided, decided_again) = twenty_way(&server, &store, &racers, hold, &recorder).await;
+    for n in 0..scale.races {
+        // One race in five is on the shared connection.
+        let racers = if n % 5 == 0 { &shared } else { &apart };
+        let (decided, decided_again) = twenty_way(&server, &store, racers, hold, &recorder).await;
         again += decided_again;
         if hold {
             // Every racer read `open`, wrote its claim and reached its commit.
