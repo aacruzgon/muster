@@ -1,0 +1,484 @@
+# Runbook
+
+What you do by hand to keep Muster's backups working and to get the database back. The design is in [Backup and recovery](backup-and-recovery.md); this page is the commands.
+
+- [Install the P7 job](#install-the-p7-job): once, on the Mac.
+- [Restore onto the Mac](#restore-onto-the-mac): the rehearsal (Gate 2's, then quarterly), and the fallback when the PC is gone.
+- [Restore on the PC](#restore-on-the-pc): after a bad write, or on a rebuilt PC.
+- [When the P7 job complains](#when-the-p7-job-complains).
+- [Restore drill log](#restore-drill-log).
+
+The commands are for the Mac's own shell (zsh; bash works too) unless a step says it runs on the PC. Paste one block at a time and read what it prints before the next.
+
+The rehearsal onto the Mac was run from this page, block by block, on 2026-12-09, against a scratch server's backup, with stand-ins for the P7's directory, the keychain and the `sudo` steps.
+
+## Install the P7 job
+
+A LaunchAgent on the Mac that, once a day, copies the newest backup from the PC to the P7, and once a week decrypts a copy and restores it into a throwaway database. After each it writes a [receipt](#the-receipt) to the PC.
+
+Before you start: the hourly backups run on the PC ([their install notes](../deploy/backup/README.md#install-on-the-pc)), the P7 is attached, and `ssh acruzgon@acruzdebian true` returns without asking for anything. Run the steps from a checkout of the repository on `main`.
+
+### 1. Tools
+
+```sh
+brew install age zstd jq
+```
+
+### 2. SurrealDB 4.0.1
+
+Skip this if `~/.local/opt/muster/surreal-4.0.1 version` already says 4.0.1.
+
+```sh
+dl="$(mktemp -d)"
+curl -fsSL -o "$dl/surreal.tgz" https://github.com/surrealdb/surrealdb/releases/download/v4.0.1/surreal-v4.0.1.darwin-arm64.tgz
+echo "82ef9da958ccccbf13a7d8574208dbeec2ebf4f8732a510246c8d73ef6e3947d  $dl/surreal.tgz" | shasum -a 256 -c - && tar -xzf "$dl/surreal.tgz" -C "$dl" surreal && mkdir -p ~/.local/opt/muster && install -m 755 "$dl/surreal" ~/.local/opt/muster/surreal-4.0.1
+~/.local/opt/muster/surreal-4.0.1 version
+```
+
+### 3. `musterd` and `muster`
+
+Build them from the commit the PC runs. A `musterd` with a newer schema than the backup's reports every drill as "not verified".
+
+```sh
+cargo build --release --locked -p musterd -p muster
+mkdir -p ~/.local/bin
+install -m 755 target/release/musterd target/release/muster ~/.local/bin/
+```
+
+### 4. The backup key
+
+The private key stays on the Mac, in the keychain, with a paper copy. The PC gets only the public key.
+
+**`-pq=false` matters.** Homebrew's `age-keygen` makes a post-quantum key by default, and the PC's `age` (Debian 13's 1.2.1) can't encrypt to one: every hourly backup would fail.
+
+If you don't have a key yet:
+
+```sh
+(umask 077 && age-keygen -pq=false -o ~/muster-backup.key)
+age-keygen -y ~/muster-backup.key
+```
+
+The second command prints the public key, `age1…`. Put it in `MUSTER_AGE_RECIPIENT` in `~/.config/muster/backup.env` on the PC.
+
+Store the private key in the keychain. This form keeps it off every command line:
+
+```sh
+printf 'add-generic-password -a "%s" -s muster-backup-age-key -U -w "%s"\n' "$USER" "$(grep '^AGE-SECRET-KEY-' ~/muster-backup.key)" | security -i
+security find-generic-password -s muster-backup-age-key -w | age-keygen -y
+```
+
+The last command must print the same public key the PC has. If macOS asks whether `security` may use the item, choose **Always Allow**: the weekly drill runs with no one to answer.
+
+Then write the `AGE-SECRET-KEY-1…` line on paper, keep the paper somewhere other than beside the Mac and the P7, and delete the file:
+
+```sh
+rm ~/muster-backup.key
+```
+
+Without this key no backup can be read.
+
+### 5. Install the script and the LaunchAgent
+
+```sh
+mkdir -p ~/.local/libexec/muster ~/Library/LaunchAgents ~/Library/Logs
+install -m 755 deploy/backup/p7-backup ~/.local/libexec/muster/p7-backup
+sed "s|__HOME__|$HOME|g" deploy/launchd/com.alancruz.muster-backup.plist > ~/Library/LaunchAgents/com.alancruz.muster-backup.plist
+plutil -lint ~/Library/LaunchAgents/com.alancruz.muster-backup.plist
+```
+
+### 6. Load it, and watch its first run
+
+It runs as soon as it is loaded: the first copy, then the first drill.
+
+```sh
+launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.alancruz.muster-backup.plist
+tail -f ~/Library/Logs/muster-backup.log
+```
+
+If macOS asks whether Python may access files on a removable volume, or whether `security` may use the keychain item, allow it. A good first run ends like this (stop `tail` with Ctrl-C):
+
+```text
+p7-backup: copied muster-20261209T180000Z.surql.zst.age, SHA-256 verified
+p7-backup: copied muster-daily-20261209.jsonl.zst.age, SHA-256 verified
+p7-backup: copy verified: muster-20261209T180000Z.surql.zst.age
+p7-backup: drill passed: muster-20261209T180000Z.surql.zst.age decrypts, imports and verifies
+p7-backup: receipt written to acruzgon@acruzdebian:.local/state/musterd/p7-receipt.json
+```
+
+Later runs with nothing due log nothing.
+
+By hand, whenever you like (`copy` and `drill` don't wait to be due):
+
+```sh
+/usr/bin/python3 -I ~/.local/libexec/muster/p7-backup copy
+/usr/bin/python3 -I ~/.local/libexec/muster/p7-backup drill
+/usr/bin/python3 -I ~/.local/libexec/muster/p7-backup status
+```
+
+After a change to the script, repeat the `install` line of step 5; there is nothing to reload. After a change to the plist, repeat step 5 and then `launchctl bootout "gui/$(id -u)/com.alancruz.muster-backup"` before step 6, which is also how you turn the job off.
+
+## Restore onto the Mac
+
+[Backup and recovery's restore steps](backup-and-recovery.md#restore), run on the Mac from a copy on the P7. About ten minutes.
+
+**As written, this is the rehearsal.** It touches nothing on the PC and nothing of an installed fallback: everything it makes is under `~/muster-restore`, on ports 8100 and 7170, and the last step deletes it. The one exception is `/etc/muster/root.pass`, which stays. **Real run** marks each place a real fallback differs.
+
+You need: the P7 attached, Tailscale up, steps 1 to 4 of [the install](#install-the-p7-job) done, and your sudo password (steps 4 and 7).
+
+### 1. Set up the terminal
+
+Open a new terminal and keep it for the whole restore.
+
+```sh
+set -o pipefail
+umask 077
+export P7=/Volumes/P7/backups/muster
+export R="$HOME/muster-restore"
+export SURREAL="$HOME/.local/opt/muster/surreal-4.0.1"
+export MUSTERD="$HOME/.local/bin/musterd"
+export MUSTER="$HOME/.local/bin/muster"
+export KEY_ITEM=muster-backup-age-key
+export DB_PORT=8100
+export API_PORT=7170
+export TAILIP="$(tailscale ip -4 | head -n 1)"
+export NODE="$(tailscale whois --json "$TAILIP" | jq -r .Node.ComputedName)"
+```
+
+> **Real run:** `DB_PORT=8000`, `API_PORT=7070`, and an `R` you will keep, such as `$HOME/muster-fallback`.
+
+Check the tools and that nothing is in the way:
+
+```sh
+"$SURREAL" version && "$MUSTERD" --version && age --version && zstd --version && jq --version && echo "this Mac is $NODE at $TAILIP"
+lsof -nP -iTCP:$DB_PORT -iTCP:$API_PORT -sTCP:LISTEN && echo "STOP: a port is in use" || echo "ports are free"
+test -e "$R" && echo "STOP: $R exists from an earlier restore; look, then delete it" || mkdir -p "$R/config" "$R/run" "$R/state" "$R/client/muster"
+```
+
+Don't go on past a `STOP`: an import into a server that was already listening would write into its database.
+
+### 2. Stop `musterd`, so nothing writes
+
+In a rehearsal there is nothing to stop: the PC keeps serving, and the `musterd` you start here is a separate one.
+
+> **Real run:** if the PC still answers, stop it and its hourly export: `ssh acruzgon@acruzdebian 'systemctl --user stop muster-backup.timer musterd'`.
+
+### 3. Choose an export, check it, decrypt it
+
+The newest one on the P7:
+
+```sh
+ls "$P7"/muster-2*.manifest.json | tail -n 5
+export MANIFEST="$(ls "$P7"/muster-2*.manifest.json | tail -n 1)"
+jq . "$MANIFEST"
+```
+
+To restore an older one, set `MANIFEST` to its path instead. `restore_test` must say `passed`. Then check the file against the manifest's hash:
+
+```sh
+export FILE="$P7/$(jq -r .file "$MANIFEST")"
+echo "$(jq -r .sha256 "$MANIFEST")  $FILE" | shasum -a 256 -c -
+```
+
+It must say `OK`. Decrypt it with the key from the keychain:
+
+```sh
+security find-generic-password -s "$KEY_ITEM" -w | age -d -i - "$FILE" | zstd -d -q -o "$R/export.surql" && echo decrypted
+```
+
+`$R/export.surql` is the whole database in plain text, claim tokens included. The last step deletes it.
+
+> **Real run, without the keychain** (a new Mac): type the `AGE-SECRET-KEY-1…` line from the paper copy into a file, `age -d -i that-file "$FILE" | zstd -d -q -o "$R/export.surql"`, and delete the file.
+
+### 4. Passwords and configuration
+
+SurrealDB's root password lives where `musterd admin define-users` reads it, `/etc/muster/root.pass`. These commands create it only if it isn't there, then copy it for SurrealDB to start with. **sudo.**
+
+```sh
+sudo install -d -o root -g wheel -m 700 /etc/muster
+sudo test -s /etc/muster/root.pass || openssl rand -hex 24 | sudo tee /etc/muster/root.pass > /dev/null
+sudo chmod 600 /etc/muster/root.pass
+sudo cat /etc/muster/root.pass > "$R/config/root.pass"
+```
+
+New passwords for the three database users, and `musterd.toml`:
+
+```sh
+for name in musterd admin backup; do openssl rand -hex 24 > "$R/config/$name.pass"; done
+cat > "$R/config/musterd.toml" <<EOF
+bind = "$TAILIP:$API_PORT"
+allowed_peers = ["$NODE"]
+machine_tokens = "$R/state/machine-tokens.toml"
+database_url = "ws://127.0.0.1:$DB_PORT"
+database_user = "musterd"
+EOF
+cat "$R/config/musterd.toml"
+```
+
+> **Real run:** list every machine that will connect in `allowed_peers`, for example `["alans-macbook-pro-1", "acruzdebian"]`.
+
+### 5. Start SurrealDB on an empty directory
+
+With the initial root credentials, as the PC's unit gives them: SurrealDB makes a root user only on a directory that has none, and without them an empty one accepts no sign-in at all.
+
+```sh
+test -e "$R/data" && echo "STOP: $R/data isn't empty" || mkdir "$R/data"
+SURREAL_USER=root SURREAL_PASS="$(cat "$R/config/root.pass")" "$SURREAL" start --bind 127.0.0.1:$DB_PORT --no-defaults --deny-net --deny-scripting --deny-arbitrary-query=guest,record --deny-http=mcp,graphql,gql,key,signup,api,bucket "surrealkv://$R/data" > "$R/surreal.log" 2>&1 &
+```
+
+```sh
+export SURREAL_PID=$!
+sleep 3
+curl -fsS -o /dev/null "http://127.0.0.1:$DB_PORT/health" && echo "SurrealDB is up" || tail "$R/surreal.log"
+```
+
+### 6. Import, as root
+
+The export starts with `DEFINE DATABASE OVERWRITE … STRICT`, which only root may run.
+
+```sh
+SURREAL_USER=root SURREAL_PASS="$(cat "$R/config/root.pass")" "$SURREAL" import --endpoint "http://127.0.0.1:$DB_PORT" --auth-level root --namespace muster --database main "$R/export.surql" && echo "IMPORT OK" || echo "IMPORT FAILED: do not go on"
+```
+
+**It must say `IMPORT OK`.** An import that exits non-zero is a failed restore: it applies the export statement by statement and carries on after one fails, so what it left is partial. **Never go on to `verify`.** Find out why from the error above and `$R/surreal.log`, then throw the directory away and go back to step 5:
+
+<!-- only-after-a-failed-import -->
+
+```sh
+kill "$SURREAL_PID"
+sleep 5
+kill -0 "$SURREAL_PID" 2>/dev/null && kill -9 "$SURREAL_PID"
+rm -rf "$R/data"
+```
+
+### 7. Define the database users
+
+The export holds no users. **sudo.**
+
+```sh
+sudo "$MUSTERD" --config "$R/config/musterd.toml" admin define-users
+```
+
+### 8. Verify
+
+```sh
+"$MUSTERD" --config "$R/config/musterd.toml" admin verify --manifest "$MANIFEST" && echo "VERIFY OK" || echo "VERIFY FAILED"
+```
+
+**It must say `VERIFY OK`.** If it says `not verified: skipped older schema`, the export is older than this `musterd`: build `musterd` from the commit that has the export's schema ([step 3 of the install](#3-musterd-and-muster)) and run this again, then migrate forward. Any other failure means the restored database doesn't match its manifest or the schema: try an older export, from step 3, with an empty `$R/data`.
+
+### 9. Expire every claim
+
+No lease survived the outage. Also delete the notifier's cursor, so it doesn't replay old changes as notices.
+
+```sh
+XDG_RUNTIME_DIR="$R/run" "$MUSTERD" --config "$R/config/musterd.toml" admin expire-all --direct
+rm -f "$HOME/.local/state/musterd/notifier-cursor"
+```
+
+### 10. Start `musterd`
+
+```sh
+XDG_RUNTIME_DIR="$R/run" CREDENTIALS_DIRECTORY="$R/config" "$MUSTERD" --config "$R/config/musterd.toml" serve > "$R/musterd.log" 2>&1 &
+```
+
+```sh
+export MUSTERD_PID=$!
+sleep 3
+curl -fsS "http://$TAILIP:$API_PORT/readyz" && echo " ready" || tail "$R/musterd.log"
+```
+
+### 11. Look at your tasks
+
+The machine-token hashes aren't in an export, so this server needs a new token. This writes it, and a client configuration, under `$R`, leaving your own `~/.config/muster` alone:
+
+```sh
+XDG_RUNTIME_DIR="$R/run" "$MUSTERD" --config "$R/config/musterd.toml" admin token rotate mac > "$R/client/muster/token"
+printf 'server = "http://%s:%s"\nmachine = "mac"\n' "$TAILIP" "$API_PORT" > "$R/client/muster/config.toml"
+XDG_CONFIG_HOME="$R/client" "$MUSTER" list
+jq '{time, tasks, events}' "$MANIFEST"
+```
+
+The tasks are the ones you had when the export was made, and nothing is `in_progress`. The restore is done.
+
+> **Real run:** also issue the other machines' tokens (`… admin token rotate pc`), copy each to that machine's `~/.config/muster/token` (mode 600), and set `server = "http://<this Mac's tailnet address>:7070"` in every machine's `config.toml`. **Skip step 12.** Delete only the plain-text export: `rm "$R/export.surql"`.
+
+### 12. Clean up, and record it
+
+```sh
+kill "$MUSTERD_PID"
+sleep 2
+kill "$SURREAL_PID"
+sleep 5
+kill -0 "$SURREAL_PID" 2>/dev/null && kill -9 "$SURREAL_PID"
+rm -rf "$R"
+```
+
+(SurrealDB 4.0.1 now and then hangs on a polite stop; the `kill -9` is for that, and loses nothing.) Add a line to the [drill log](#restore-drill-log).
+
+### When it isn't a rehearsal
+
+The `surreal` and `musterd` started above stop when you close the terminal or restart the Mac. To have launchd run them, use the fallback install, `deploy/install-mac.sh` (roadmap task O1). It writes the passwords, `musterd.toml` (ports 8000 and 7070, both machines allowed) and `/etc/muster/root.pass` itself, and keeps the database in `~/.local/share/muster/surreal`. **These commands have not been run:** they load LaunchAgents and need O1's install.
+
+Do steps 1 and 3 above, with an `R` of your own to hold the decrypted export (`mkdir -p "$R"`). Then, in place of steps 4 and 5:
+
+```text
+bash deploy/install-mac.sh
+test -e ~/.local/share/muster/surreal && mv ~/.local/share/muster/surreal ~/.local/share/muster/surreal.before-restore-$(date -u +%Y%m%dT%H%M%SZ)
+launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.alancruz.muster-surreal.plist
+```
+
+In place of steps 6 to 9. The import must say `IMPORT OK`; if it doesn't, `launchctl bootout "gui/$(id -u)/com.alancruz.muster-surreal"`, `rm -rf ~/.local/share/muster/surreal`, and load SurrealDB again. Go on only after `VERIFY OK`:
+
+```text
+SURREAL_USER=root SURREAL_PASS="$(cat ~/.config/muster/surreal-credentials/root.pass)" "$SURREAL" import --endpoint http://127.0.0.1:8000 --auth-level root --namespace muster --database main "$R/export.surql" && echo "IMPORT OK" || echo "IMPORT FAILED: do not go on"
+sudo "$MUSTERD" --config "$HOME/.config/muster/musterd.toml" admin define-users
+"$MUSTERD" --config "$HOME/.config/muster/musterd.toml" admin verify --manifest "$MANIFEST" && echo "VERIFY OK" || echo "VERIFY FAILED"
+XDG_RUNTIME_DIR="$HOME/.local/run" "$MUSTERD" --config "$HOME/.config/muster/musterd.toml" admin expire-all --direct
+rm -f ~/.local/state/musterd/notifier-cursor
+```
+
+In place of steps 10 to 12:
+
+```text
+launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.alancruz.musterd.plist
+XDG_RUNTIME_DIR="$HOME/.local/run" "$MUSTERD" --config "$HOME/.config/muster/musterd.toml" admin token rotate mac > ~/.config/muster/token
+chmod 600 ~/.config/muster/token
+rm "$R/export.surql"
+```
+
+Then give the other machines their tokens and point every `config.toml` at the Mac, as step 11 says.
+
+**Nothing backs the Mac up while it is the server.** The hourly export is a systemd timer on the PC, and the P7 job copies from the PC (it will say it can't reach it). Until the PC is back, the database exists once.
+
+## Restore on the PC
+
+The same steps against the PC's services: after a bad write, or once a dead PC is rebuilt. This section follows the units `deploy/install-pc.sh` installs (roadmap task O1). **It has not been run end to end:** it needs the installed services and sudo. The database commands in it are the ones the Mac restore above runs.
+
+**On the Mac:** pick the export, decrypt it, and send it over. For a bad write, take the last hourly export from before it, from the PC. For a lost disk, copy the files from `/Volumes/P7/backups/muster/` instead of the `scp` line.
+
+```sh
+set -o pipefail
+umask 077
+mkdir -p ~/muster-restore
+ssh acruzgon@acruzdebian 'ls .local/share/muster/exports/muster-2*.manifest.json | tail -n 10'
+```
+
+```sh
+export STAMP=20261209T180000Z
+scp "acruzgon@acruzdebian:.local/share/muster/exports/muster-$STAMP.*" ~/muster-restore/
+export MANIFEST="$HOME/muster-restore/muster-$STAMP.manifest.json"
+export FILE="$HOME/muster-restore/muster-$STAMP.surql.zst.age"
+echo "$(jq -r .sha256 "$MANIFEST")  $FILE" | shasum -a 256 -c - && security find-generic-password -s muster-backup-age-key -w | age -d -i - "$FILE" | zstd -d -q -o ~/muster-restore/export.surql && echo decrypted
+```
+
+```sh
+ssh acruzgon@acruzdebian 'mkdir -p -m 700 restore'
+scp ~/muster-restore/export.surql acruzgon@acruzdebian:restore/export.surql
+scp "$MANIFEST" acruzgon@acruzdebian:restore/manifest.json
+rm -rf ~/muster-restore
+ssh -t acruzgon@acruzdebian
+```
+
+**On the PC** (every `sudo` asks for your password there):
+
+1. Stop `musterd`, so nothing writes, and the hourly export:
+
+   ```sh
+   systemctl --user stop muster-backup.timer musterd
+   ```
+
+2. Stop SurrealDB, move its data aside, and start it on an empty directory. The unit recreates the directory and gives it the root user from `/etc/muster/root.pass`:
+
+   ```sh
+   sudo systemctl stop muster-surreal
+   sudo mv /var/lib/muster/surreal "/var/lib/muster/surreal.before-restore-$(date -u +%Y%m%dT%H%M%SZ)"
+   sudo systemctl start muster-surreal
+   sleep 3
+   curl -fsS -o /dev/null http://127.0.0.1:8000/health && echo "SurrealDB is up"
+   ```
+
+3. Import, as root:
+
+   ```sh
+   sudo sh -c 'SURREAL_USER=root SURREAL_PASS="$(cat /etc/muster/root.pass)" /opt/muster/surreal-4.0.1 import --endpoint http://127.0.0.1:8000 --auth-level root --namespace muster --database main /home/acruzgon/restore/export.surql' && echo "IMPORT OK" || echo "IMPORT FAILED: do not go on"
+   ```
+
+   **It must say `IMPORT OK`.** If not, the restore has failed and what it left is partial. Don't go on to `verify`: find out why (`sudo journalctl -u muster-surreal -n 50`), then empty the directory and go back to the import. This deletes only what the failed import made, not the data you moved aside:
+
+   ```sh
+   sudo systemctl stop muster-surreal
+   sudo rm -rf /var/lib/muster/surreal
+   sudo systemctl start muster-surreal
+   ```
+
+4. Define the users again, and verify:
+
+   ```sh
+   sudo /home/acruzgon/.local/bin/musterd --config /home/acruzgon/.config/muster/musterd.toml admin define-users
+   ~/.local/bin/musterd admin verify --manifest ~/restore/manifest.json && echo "VERIFY OK" || echo "VERIFY FAILED: do not start musterd"
+   ```
+
+5. **Only after `VERIFY OK`:** expire every claim, delete the notifier's cursor, and start everything:
+
+   ```sh
+   ~/.local/bin/musterd admin expire-all --direct
+   rm -f ~/.local/state/musterd/notifier-cursor
+   systemctl --user start musterd muster-backup.timer
+   sleep 3
+   muster status
+   rm -rf ~/restore
+   ```
+
+On a rebuilt PC, run `deploy/install-pc.sh` first, start at step 1, and give each machine a new token (`musterd admin token rotate mac`), since the token hashes were on the old disk.
+
+Keep `/var/lib/muster/surreal.before-restore-*` until you are sure of the restore, then delete it with `sudo rm -rf`.
+
+## When the P7 job complains
+
+The log is `~/Library/Logs/muster-backup.log`.
+
+| It says | What to do |
+| --- | --- |
+| `the P7 isn't mounted` | Nothing: attach it, and the next hourly run copies. |
+| `can't reach the PC` | Check that the PC is on and that `ssh acruzgon@acruzdebian true` works without a prompt. It retries every hour. |
+| `a command on the PC failed … ls` | The hourly backups aren't there: see the PC's `journalctl --user -u muster-backup`. |
+| `no hourly export that passed its restore test` | Every backup on the PC is failing its own check. Look at the PC's journal now. |
+| `arrived with SHA-256 …; not kept` | The file was damaged in transfer or on the PC. If it repeats, check the PC's disk. |
+| `can't read the keychain item` or `the keychain didn't answer` | Run `p7-backup drill` by hand and choose **Always Allow**, or repeat [step 4](#4-the-backup-key). |
+| `Operation not permitted` under `/Volumes/P7` | System Settings > Privacy & Security > Files and Folders: let Python use removable volumes. |
+| `drill: … not verified: skipped older schema` | Not a failure, and not a pass. It clears once a backup at the new schema is copied. If it persists for days, the PC runs an older `musterd` than the Mac: [rebuild](#3-musterd-and-muster) from the PC's commit. |
+| `drill failed` | The newest backup on the P7 can't be restored. Treat it as urgent: run the drill again by hand and read the error, and rehearse an older export. |
+
+## The receipt
+
+`~/.local/state/musterd/p7-receipt.json` on the PC, mode 600: how `musterd` knows how old the P7's copy and the last drill are. The Mac keeps the same file at `~/.local/state/muster-p7/receipt.json` and sends it again until the PC has it. Times are UTC.
+
+```json
+{
+  "copy": {
+    "time": "2026-12-10T08:00:03Z",
+    "file": "muster-20261210T080000Z.surql.zst.age",
+    "export_time": "2026-12-10T08:00:00Z",
+    "sha256": "…"
+  },
+  "drill": {
+    "time": "2026-12-10T08:00:09Z",
+    "result": "passed",
+    "file": "muster-20261210T080000Z.surql.zst.age",
+    "passed_time": "2026-12-10T08:00:09Z"
+  }
+}
+```
+
+- `copy` is the last copy that was verified. `copy.time` is its age for `doctor`'s 26-hour warning.
+- `drill.result` is `passed`, `failed` or `not_verified` (the latter two with a `detail`). `drill.passed_time` is the last drill that passed, and only a pass moves it: `doctor` fails 8 days after it.
+- Either section is missing until its first run.
+
+On the P7 the job keeps the newest copy of each of the last 90 days and of each of the last 12 months, for the database exports and the JSONL copies alike, and every event archive. An event archive is a file `archive-<name>.<ext>` with a manifest `archive-<name>.manifest.json` that gives its `file` and `sha256`.
+
+## Restore drill log
+
+The quarterly rehearsal of [Restore onto the Mac](#restore-onto-the-mac). Add a line each time.
+
+| Date | Export restored | Result | Notes |
+| --- | --- | --- | --- |

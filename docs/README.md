@@ -21,6 +21,7 @@ Start with the [overview](overview.md). The docs were first written as one desig
 | [Security](security.md) | Trust boundary, each peer-check mode's threat model, tokens, compressed bodies, SurrealDB credentials, data |
 | [Deployment and operations](operations.md) | Services, configuration, health, metrics, the doctor's checks and the health timer, install |
 | [Backup and recovery](backup-and-recovery.md) | Exports, the P7 copy, restore, drills, retention |
+| [Runbook](runbook.md) | Installing the P7 copy job, restoring onto the Mac or the PC, the restore drill log |
 | [Versioning and migrations](versioning.md) | SurrealDB upgrades, schema migrations, API compatibility |
 | [Testing strategy](testing.md) | Test layers, the concurrency tests, fault injection |
 | [Repository layout](repository.md) | Crates, dependencies, choices behind the layout |
