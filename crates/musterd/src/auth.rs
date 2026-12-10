@@ -1535,13 +1535,7 @@ mod tests {
     #[tokio::test]
     async fn the_cli_client_reads_stdout_and_tells_a_refusal_from_a_failure() {
         let dir = tempfile::tempdir().unwrap();
-        let script = |name: &str, body: &str| {
-            use std::os::unix::fs::PermissionsExt;
-            let path = dir.path().join(name);
-            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-            path
-        };
+        let script = |name: &str, body: &str| write_script(dir.path(), name, body);
         let peer: SocketAddr = "100.120.115.53:1".parse().unwrap();
         let ok = script("ok", &format!("cat <<'EOF'\n{ANSWER}\nEOF"));
         assert_eq!(
@@ -1644,10 +1638,9 @@ mod tests {
 
     #[cfg(unix)]
     fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let path = dir.join(name);
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Not `std::fs::write`: running the script could then fail with "text file busy".
+        muster_testkit::script::write_executable(&path, &format!("#!/bin/sh\n{body}\n"));
         path
     }
 

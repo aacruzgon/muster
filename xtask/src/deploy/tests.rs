@@ -2,7 +2,6 @@
 //! `systemctl`, `journalctl`, `curl` and the new `musterd`, each of which records its call.
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::process::Command;
 
@@ -109,9 +108,18 @@ fn replace_uid(line: &str) -> String {
     line.replace(&format!("/run/user/{}", uid.trim()), "/run/user/UID")
 }
 
+/// A stand-in program, written by `sh` and not by this process: a test on another thread
+/// that starts a program would copy our write descriptor into its child, and running the
+/// script could then fail with "text file busy". As `muster_testkit::script`, which would
+/// bring the store and `SurrealDB` into `xtask`'s tests.
 fn script(path: &Path, body: &str) {
-    fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    let status = Command::new("/bin/sh")
+        .args(["-c", r#"printf %s "$1" > "$0" && chmod 755 "$0""#])
+        .arg(path)
+        .arg(format!("#!/bin/sh\n{body}\n"))
+        .status()
+        .unwrap();
+    assert!(status.success(), "{status}");
 }
 
 #[test]

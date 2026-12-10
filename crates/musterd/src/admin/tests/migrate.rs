@@ -250,8 +250,10 @@ async fn a_failed_export_migrates_nothing_and_leaves_no_file() {
 
     // An export that exits non-zero.
     let failing = rig.dir.path().join("failing-surreal");
-    std::fs::write(&failing, "#!/bin/sh\necho 'export refused' >&2\nexit 1\n").unwrap();
-    std::fs::set_permissions(&failing, std::fs::Permissions::from_mode(0o755)).unwrap();
+    muster_testkit::script::write_executable(
+        &failing,
+        "#!/bin/sh\necho 'export refused' >&2\nexit 1\n",
+    );
     rig.env.surreal_bin = Some(failing);
     let error = rig.run(Admin::Migrate).await.err();
     assert_eq!(error.exit_code(), ExitCode::BadInput);
