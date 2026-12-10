@@ -1256,6 +1256,11 @@ impl Retries {
         }
     }
 
+    /// Whether no attempt of this call has been retried yet.
+    fn on_first_attempt(&self) -> bool {
+        self.conflicts == 0 && !self.renewed
+    }
+
     /// The policy's state over one call that retries a conflict up to `retries` times.
     fn up_to(policy: RetryPolicy, retries: u32) -> Self {
         Self::new(RetryPolicy { retries, ..policy })
@@ -1525,7 +1530,7 @@ impl SurrealStore {
             let session = self.session(deadline).await?;
             let result = session.conn.once(access, deadline, &mut body).await;
             if access == Access::ReadWrite {
-                observe_write_attempt(&result);
+                observe_write_attempt(&result, &retries);
             }
             match result {
                 Ok(value) => return Ok(value),
@@ -1634,7 +1639,7 @@ impl SurrealStore {
                     finish(tx, result, Access::ReadWrite).await
                 });
             let result = attempt.await;
-            observe_write_attempt(&result);
+            observe_write_attempt(&result, &retries);
             match result {
                 Ok(written) => return Ok(written),
                 Err(e) => retries.after(self, session.generation, e, deadline).await?,
@@ -1643,10 +1648,14 @@ impl SurrealStore {
     }
 }
 
-fn observe_write_attempt<T>(result: &Result<T, Fail>) {
+/// Reports one attempt of a write, before `retries` decides whether there is another.
+fn observe_write_attempt<T>(result: &Result<T, Fail>, retries: &Retries) {
     let conflicted =
         matches!(result, Err(Fail::Db(error)) if classify(error) == ErrorKind::Conflict);
-    crate::telemetry::event(crate::telemetry::StoreEvent::WriteAttempt { conflicted });
+    crate::telemetry::event(crate::telemetry::StoreEvent::WriteAttempt {
+        conflicted,
+        first: retries.on_first_attempt(),
+    });
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2165,6 +2174,58 @@ pub(crate) mod tests {
     #[test]
     fn a_conflict_that_outlasts_the_retries_is_busy_on_mem() {
         run(|| async { a_conflict_that_outlasts_the_retries_is_busy(mem_store().await).await });
+    }
+
+    /// `muster doctor` divides conflicts by writes (docs/operations.md), so each write call
+    /// reports exactly one first attempt, however often it is retried, on both write paths.
+    #[test]
+    fn a_retried_write_is_observed_as_one_write() {
+        use crate::telemetry::{StoreEvent, with_observer};
+        run(|| async {
+            let store = mem_store().await;
+            set_counter(&store, 0).await;
+            let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let events = Arc::clone(&seen);
+            let observer = Arc::new(move |event| {
+                if let StoreEvent::WriteAttempt { conflicted, first } = event {
+                    events.lock().unwrap().push((first, conflicted));
+                }
+            });
+            // The first two attempts conflict, so the third commits.
+            let expected = [(true, true), (false, true), (false, false)];
+
+            let plain = AtomicU32::new(0);
+            with_observer(observer.clone(), increment(&store, &plain, |a| a <= 2))
+                .await
+                .unwrap();
+            assert_eq!(*seen.lock().unwrap(), expected);
+            seen.lock().unwrap().clear();
+
+            // An idempotent write retries in a loop of its own.
+            let (outside, attempts) = (raw(&store), AtomicU32::new(0));
+            let (outside, attempts) = (&outside, &attempts);
+            let ctx = ctx("mac:writer", "observed-once", 1, Timestamp::now());
+            let respond = |&(): &()| crate::StoredResponse {
+                status: 204,
+                content_type: "application/json".to_owned(),
+                body: Vec::new(),
+            };
+            let write = store.write_once(&ctx, &respond, |tx| async move {
+                let result = async {
+                    tx.run(Stmt::new("UPDATE counter:c SET n += 1")).await?;
+                    if attempts.fetch_add(1, Ordering::SeqCst) < 2 {
+                        outside
+                            .run(Stmt::new("UPDATE counter:c SET n += 100"))
+                            .await?;
+                    }
+                    Ok(())
+                }
+                .await;
+                (tx, result)
+            });
+            let _ = with_observer(observer, write).await.unwrap();
+            assert_eq!(*seen.lock().unwrap(), expected);
+        });
     }
 
     /// The throwaway server's endpoint, for the store.
@@ -3302,6 +3363,34 @@ pub(crate) mod tests {
             assert_eq!(counter_c(&store).await, 1);
             increment(&store, &attempts, |_| false).await.unwrap();
             assert_eq!(store.generation(), 2);
+        });
+    }
+
+    /// The retry on a new session is the same write, so it isn't another first attempt
+    /// (`muster doctor` divides conflicts by writes, docs/operations.md).
+    #[test]
+    fn a_write_retried_on_a_new_session_is_observed_as_one_write() {
+        use crate::telemetry::{StoreEvent, with_observer};
+        run(|| async {
+            let Some((_server, store)) = server_store("2s", SessionPolicy::default()).await else {
+                return;
+            };
+            set_counter(&store, 0).await;
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let events = Arc::clone(&seen);
+            let observer = Arc::new(move |event| {
+                if let StoreEvent::WriteAttempt { conflicted, first } = event {
+                    events.lock().unwrap().push((first, conflicted));
+                }
+            });
+            let attempts = AtomicU32::new(0);
+            with_observer(observer, increment(&store, &attempts, |_| false))
+                .await
+                .unwrap();
+            // The expired token's attempt, then the retry on the new session.
+            assert_eq!(store.generation(), 2);
+            assert_eq!(*seen.lock().unwrap(), [(true, false), (false, false)]);
         });
     }
 

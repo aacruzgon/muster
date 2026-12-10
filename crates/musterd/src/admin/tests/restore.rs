@@ -148,6 +148,34 @@ async fn a_bad_record_that_imports_fails_verify() {
     assert_eq!(error.exit_code(), ExitCode::Internal);
 }
 
+/// The tear #113's audit built: the export holds an event, but its task from before the
+/// write that recorded it. Every count matches.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_torn_export_with_a_task_behind_its_newest_event_fails() {
+    let Some((_server, rig, export, manifest)) = exported().await else {
+        return;
+    };
+    rig.run(restore_test(&export, &manifest)).await.ok();
+    let torn = appended(
+        &rig,
+        &export,
+        "torn.surql",
+        "\nUPDATE task:['uwb', 3] SET rev -= 1;\n",
+    );
+    let ran = rig.run(restore_test(&torn, &manifest)).await;
+    assert_eq!(
+        ran.out,
+        "verify: task: rev behind the newest event's task_rev, as in a torn export, \
+         1 record(s): task:['uwb', 3] (rev 3, newest event 4)\n"
+    );
+    let error = ran.err();
+    assert!(
+        matches!(error, AdminError::ChecksFailed { findings: 1 }),
+        "{error}"
+    );
+    assert_eq!(error.exit_code(), ExitCode::Internal);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_export_short_of_the_manifest_fails() {
     let Some((server, rig, export, _)) = exported().await else {

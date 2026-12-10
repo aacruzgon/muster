@@ -41,6 +41,10 @@ metrics = "0.25.1"
 metrics-exporter-prometheus = { version = "0.19.0", default-features = false }
 socket2 = { version = "0.6.5", features = ["all"] }
 toml = "1.2.2"
+# `musterd`'s own physical footprint on macOS (docs/operations.md, "Memory"): a safe wrapper
+# for `proc_pid_rusage`, since the workspace forbids `unsafe`. Its build script runs bindgen,
+# which needs the libclang that Xcode's command line tools ship.
+libproc = "0.15.0"
 # HTTP over a Unix socket: D1 asks tailscaled's LocalAPI for WhoIs on Linux
 # (docs/security.md, "Who can reach what"), and the server tests read response bodies. All three
 # are already in the graph through axum.

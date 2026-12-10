@@ -1,5 +1,7 @@
+use muster_store::telemetry::StoreEvent;
+
 use super::*;
-use crate::metrics::{Counts, Histogram};
+use crate::metrics::{Counts, Histogram, Metrics};
 
 fn time() -> Timestamp {
     "2026-12-09T00:00:00Z".parse().unwrap()
@@ -233,9 +235,229 @@ fn disk_thresholds_are_strict() {
 fn conflict_rate_warns_only_above_five_percent() {
     let mut hour = hour_with("ready", 0, 0, 50);
     assert_eq!(conflict_check(&hour).level, CheckLevel::Ok);
-    hour.counts.counters.insert(Counter::WriteAttempt, 100);
+    hour.counts.counters.insert(Counter::Write, 100);
     hour.counts.counters.insert(Counter::WriteConflict, 5);
     assert_eq!(conflict_check(&hour).level, CheckLevel::Ok);
     hour.counts.counters.insert(Counter::WriteConflict, 6);
     assert_eq!(conflict_check(&hour).level, CheckLevel::Warn);
+}
+
+#[test]
+fn conflict_rate_divides_by_writes_and_not_by_their_retries() {
+    // 1,000 writes, `conflicted` of which conflict once and succeed on the retry. At 51,
+    // that is 5.1% of writes but only 4.85% of the 1,051 attempts.
+    for (conflicted, level) in [(50, CheckLevel::Ok), (51, CheckLevel::Warn)] {
+        let start = std::time::Instant::now();
+        let metrics = Metrics::starting_at(start);
+        for write in 0..1_000 {
+            let conflicts = write < conflicted;
+            metrics.store_event(StoreEvent::WriteAttempt {
+                conflicted: conflicts,
+                first: true,
+            });
+            if conflicts {
+                metrics.store_event(StoreEvent::WriteAttempt {
+                    conflicted: false,
+                    first: false,
+                });
+            }
+        }
+        metrics.sample(start + Duration::from_secs(60));
+        let result = conflict_check(&metrics.hour());
+        assert_eq!(result.level, level, "{conflicted} conflicts");
+        assert!(
+            result
+                .detail
+                .starts_with(&format!("{conflicted} conflicts in 1000 writes ")),
+            "{}",
+            result.detail
+        );
+    }
+}
+
+/// A configuration whose `backup.env` is in `directory`, with `health` as its `[health]` table.
+fn config_in(directory: &std::path::Path, health: &str) -> crate::config::Config {
+    let text = format!(
+        "bind = \"127.0.0.1:7070\"\nallowed_peers = [\"mac\"]\n\
+         machine_tokens = \"/unused\"\ndatabase_url = \"ws://127.0.0.1:8000\"\n\
+         database_user = \"musterd\"\n[health]\n{health}\n"
+    );
+    crate::config::Config::parse(&text, &directory.join("musterd.toml"), None).unwrap()
+}
+
+async fn backup_report(config: &crate::config::Config) -> Vec<CheckResult> {
+    backup_section(host::backups(config).await, &config.health, time())
+}
+
+#[tokio::test]
+async fn a_missing_backup_env_is_silent_unless_backups_are_expected() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = dir.path().join("backup.env");
+    for unset in ["", "backups_expected = false"] {
+        assert_eq!(backup_report(&config_in(dir.path(), unset)).await, []);
+    }
+    let expected = config_in(dir.path(), "backups_expected = true");
+    let checks = backup_report(&expected).await;
+    assert_eq!(checks.len(), 2);
+    assert_eq!(checks[0].check, DoctorCheck::HourlyExport);
+    assert_eq!(checks[1].check, DoctorCheck::RestoreTest);
+    for result in checks {
+        assert_eq!(result.level, CheckLevel::Fail);
+        assert!(
+            result.detail.starts_with(&format!(
+                "backups are expected on this host, but can't read {}: ",
+                env.display()
+            )),
+            "{}",
+            result.detail
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_unreadable_backup_env_or_export_directory_fails_when_backups_are_expected() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = dir.path().join("backup.env");
+    let expected = config_in(dir.path(), "backups_expected = true");
+    // A directory where the file should be: it exists, and no user can read it as a file.
+    std::fs::create_dir(&env).unwrap();
+    let checks = backup_report(&expected).await;
+    assert_eq!(checks.len(), 2);
+    assert!(checks[0].detail.contains(&env.display().to_string()));
+    assert_eq!(backup_report(&config_in(dir.path(), "")).await, []);
+
+    // A readable backup.env that names a file as the export directory.
+    std::fs::remove_dir(&env).unwrap();
+    let exports = dir.path().join("exports");
+    std::fs::write(&exports, "not a directory").unwrap();
+    std::fs::write(&env, format!("MUSTER_EXPORT_DIR={}\n", exports.display())).unwrap();
+    let checks = backup_report(&expected).await;
+    assert_eq!(checks.len(), 2);
+    for result in checks {
+        assert_eq!(result.level, CheckLevel::Fail);
+        assert!(
+            result.detail.contains(&exports.display().to_string()),
+            "{}",
+            result.detail
+        );
+    }
+    assert_eq!(backup_report(&config_in(dir.path(), "")).await, []);
+}
+
+fn p7(content: &str) -> [CheckResult; 2] {
+    let receipt = serde_json::from_str(content).map_err(std::io::Error::from);
+    p7_checks(
+        (std::path::Path::new("/state/p7-receipt.json"), receipt),
+        time(),
+    )
+}
+
+fn copied_and_passed(ago: SignedDuration) -> [CheckResult; 2] {
+    let at = time() - ago;
+    p7(&format!(
+        r#"{{"copy":{{"time":"{at}"}},"drill":{{"time":"{at}","result":"passed","passed_time":"{at}"}}}}"#
+    ))
+}
+
+#[test]
+fn the_p7_copy_warns_after_26_hours_and_the_drill_fails_after_8_days() {
+    let second = SignedDuration::from_secs(1);
+    let hours = SignedDuration::from_hours;
+    for (ago, copy, drill) in [
+        (hours(26), CheckLevel::Ok, CheckLevel::Ok),
+        (hours(26) + second, CheckLevel::Warn, CheckLevel::Ok),
+        (hours(8 * 24), CheckLevel::Warn, CheckLevel::Ok),
+        (hours(8 * 24) + second, CheckLevel::Warn, CheckLevel::Fail),
+    ] {
+        let [copied, drilled] = copied_and_passed(ago);
+        assert_eq!(copied.check, DoctorCheck::P7Copy);
+        assert_eq!(drilled.check, DoctorCheck::Drill);
+        assert_eq!((copied.level, drilled.level), (copy, drill), "{ago}");
+    }
+}
+
+#[test]
+fn only_a_pass_counts_for_the_drill_and_a_missing_section_is_not_ok() {
+    let [copied, drilled] = p7("{}");
+    assert_eq!(copied.level, CheckLevel::Warn);
+    assert_eq!(drilled.level, CheckLevel::Fail);
+    assert_eq!(drilled.detail, "no decrypt drill has passed");
+
+    // A drill that failed today, with no pass before it.
+    let [_, drilled] = p7(r#"{"drill":{"time":"2026-12-09T00:00:00Z","result":"failed"}}"#);
+    assert_eq!(drilled.level, CheckLevel::Fail);
+    assert_eq!(
+        drilled.detail,
+        "no decrypt drill has passed; the drill at 2026-12-09T00:00:00Z failed"
+    );
+
+    // A skip refreshes nothing: the level follows the last pass, 3 days then 9 days ago.
+    for (passed, level) in [
+        ("2026-12-06T00:00:00Z", CheckLevel::Ok),
+        ("2026-11-30T00:00:00Z", CheckLevel::Fail),
+    ] {
+        let [_, drilled] = p7(&format!(
+            r#"{{"drill":{{"time":"2026-12-09T00:00:00Z","result":"not_verified","passed_time":"{passed}"}}}}"#
+        ));
+        assert_eq!(drilled.level, level, "{passed}");
+        assert!(
+            drilled.detail.ends_with("verified nothing"),
+            "{}",
+            drilled.detail
+        );
+    }
+}
+
+#[test]
+fn a_receipt_that_cant_be_read_is_reported_by_both_checks() {
+    let [copied, drilled] = p7("not json");
+    assert_eq!(copied.level, CheckLevel::Warn);
+    assert_eq!(drilled.level, CheckLevel::Fail);
+    for result in [copied, drilled] {
+        assert!(
+            result.detail.contains("/state/p7-receipt.json"),
+            "{}",
+            result.detail
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_receipt_is_looked_for_in_the_state_directory_and_listed_only_when_there() {
+    let home = tempfile::tempdir().unwrap();
+    let text = "bind = \"127.0.0.1:7070\"\nallowed_peers = [\"mac\"]\n\
+                database_url = \"ws://127.0.0.1:8000\"\ndatabase_user = \"musterd\"\n";
+    let config = Config::parse(
+        text,
+        std::path::Path::new("musterd.toml"),
+        Some(home.path()),
+    )
+    .unwrap();
+    assert!(p7_receipt(&config).await.is_none());
+    let state = home.path().join(".local/state/musterd");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::write(state.join("p7-receipt.json"), "{}").unwrap();
+    let (path, receipt) = p7_receipt(&config).await.unwrap();
+    assert_eq!(path, state.join("p7-receipt.json"));
+    assert!(receipt.is_ok());
+}
+
+#[test]
+fn a_failed_drill_fails_at_once_and_one_that_verified_nothing_waits_for_the_8_days() {
+    // The latest drill a minute ago, after a pass a day ago: well inside the 8 days.
+    let drill = |result: &str| {
+        let [_, drilled] = p7(&format!(
+            r#"{{"drill":{{"time":"2026-12-08T23:59:00Z","result":"{result}","passed_time":"2026-12-08T00:00:00Z"}}}}"#
+        ));
+        drilled
+    };
+    assert_eq!(drill("passed").level, CheckLevel::Ok);
+    assert_eq!(drill("not_verified").level, CheckLevel::Ok);
+    let failed = drill("failed");
+    assert_eq!(failed.level, CheckLevel::Fail);
+    assert_eq!(
+        failed.detail,
+        "the last decrypt drill that passed was at 2026-12-08T00:00:00Z; \
+         the drill at 2026-12-08T23:59:00Z failed"
+    );
 }
