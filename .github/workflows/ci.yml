@@ -101,8 +101,36 @@ jobs:
           "$bin" version
           echo "MUSTER_SURREAL_BIN=$bin" >> "$GITHUB_ENV"
           echo "MUSTER_REQUIRE_SURREAL=1" >> "$GITHUB_ENV"
+      # The backup job's tests encrypt and decrypt with a pinned age release. The checksum is the
+      # SHA-256 of age-v1.4.0-linux-amd64.tar.gz, which is GitHub's asset digest and was confirmed
+      # by downloading and hashing it. Only the two binaries the tests run are extracted.
+      # MUSTER_REQUIRE_AGE=1 makes a missing age fail those tests instead of skipping them.
+      - name: Install age
+        env:
+          AGE_VERSION: "1.4.0"
+          AGE_SHA256: 63d2f666efd5456eff86c956449ecb322f2b6eb6c5a5af4714ebb318650867cd
+        run: |
+          dir="$RUNNER_TEMP/age"
+          rm -rf "$dir"
+          mkdir -p "$dir"
+          curl -fsSL --retry 5 --retry-all-errors -o "$dir/age.tar.gz" \
+            "https://github.com/FiloSottile/age/releases/download/v$AGE_VERSION/age-v$AGE_VERSION-linux-amd64.tar.gz"
+          echo "$AGE_SHA256  $dir/age.tar.gz" | sha256sum --check --strict
+          tar -xzf "$dir/age.tar.gz" -C "$dir" --no-same-owner --strip-components=1 age/age age/age-keygen
+          "$dir/age" --version
+          echo "MUSTER_AGE_BIN=$dir/age" >> "$GITHUB_ENV"
+          echo "MUSTER_AGE_KEYGEN_BIN=$dir/age-keygen" >> "$GITHUB_ENV"
+          echo "MUSTER_REQUIRE_AGE=1" >> "$GITHUB_ENV"
       - name: Test
         run: cargo test --workspace --all-features --locked
+      # deploy/backup/test_backup.py, in this job because it runs restore-test with the musterd
+      # that the build above has all but made, against the same SurrealDB. zstd and python3 are the
+      # runner's. The MUSTER_REQUIRE_* variables above make a missing tool a failure, not a skip.
+      - name: Backup tests
+        run: |
+          cargo build --workspace --all-features --locked --bin musterd
+          MUSTER_MUSTERD_BIN="${CARGO_TARGET_DIR:-$PWD/target}/debug/musterd" \
+            python3 -I -B -m unittest discover -s deploy/backup -p 'test_*.py' -v
       - name: Docs
         run: cargo doc --workspace --no-deps --all-features --locked
         env:
