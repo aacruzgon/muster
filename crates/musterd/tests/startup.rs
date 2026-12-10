@@ -352,6 +352,30 @@ fn the_binary_exits_78_on_a_drifted_schema_and_names_the_drift_in_its_log() {
     });
 }
 
+/// A stray field, and four claims: one whose holder was never seen, one a live agent's
+/// (not stale), one a retired agent's and one an agent's unseen for a day.
+const DRIFT_AND_CLAIMS: &str = concat!(
+    "DEFINE FIELD stray ON task TYPE option<string>; ",
+    "CREATE project:doctor SET name = 'Doctor'; ",
+    "CREATE task:['doctor', 1] SET project = project:doctor, title = 'First', ",
+    "status = 'in_progress', claim_epoch = 1, claim = { agent: 'debian:missing', ",
+    "token: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', epoch: 1, claimed_at: time::now(), ",
+    "lease_until: time::now() + 15m }; ",
+    // A live holder's claim isn't stale; a retired one's and one unseen for a
+    // day are.
+    "CREATE agent:['debian', 'live'] SET kind = 'human', ",
+    "first_seen = time::now(), last_seen = time::now(); ",
+    "CREATE agent:['debian', 'gone'] SET kind = 'human', ",
+    "first_seen = time::now() - 2d, last_seen = time::now(), retired_at = time::now(); ",
+    "CREATE agent:['debian', 'idle'] SET kind = 'human', ",
+    "first_seen = time::now() - 2d, last_seen = time::now() - 1d; ",
+    "FOR $held IN [[2, 'debian:live'], [3, 'debian:gone'], [4, 'debian:idle']] { ",
+    "CREATE type::record('task', ['doctor', $held[0]]) SET project = project:doctor, ",
+    "title = 'Held', status = 'in_progress', claim_epoch = 1, claim = { agent: $held[1], ",
+    "token: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', epoch: 1, ",
+    "claimed_at: time::now(), lease_until: time::now() + 15m }; };",
+);
+
 #[tokio::test]
 async fn doctor_reads_live_definitions_and_metrics_count_authenticated_and_refused_requests() {
     let Some(server) = migrated(Storage::Memory).await else {
@@ -399,17 +423,7 @@ async fn doctor_reads_live_definitions_and_metrics_count_authenticated_and_refus
     );
 
     server
-        .sql_as(
-            server.musterd().unwrap(),
-            concat!(
-                "DEFINE FIELD stray ON task TYPE option<string>; ",
-                "CREATE project:doctor SET name = 'Doctor'; ",
-                "CREATE task:['doctor', 1] SET project = project:doctor, title = 'First', ",
-                "status = 'in_progress', claim_epoch = 1, claim = { agent: 'debian:missing', ",
-                "token: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', epoch: 1, claimed_at: time::now(), ",
-                "lease_until: time::now() + 15m };",
-            ),
-        )
+        .sql_as(server.musterd().unwrap(), DRIFT_AND_CLAIMS)
         .await
         .unwrap();
     let response = request("/v1/doctor", true).await.unwrap();
@@ -419,7 +433,7 @@ async fn doctor_reads_live_definitions_and_metrics_count_authenticated_and_refus
     assert!(
         drifted.checks.iter().any(|row| row.check == claims
             && row.level == muster_api::CheckLevel::Warn
-            && row.detail.contains("doctor-1")),
+            && row.detail.ends_with(": doctor-1, doctor-3, doctor-4")),
         "{drifted:?}",
     );
     assert!(drifted.checks.iter().any(|row| row.check == definitions
