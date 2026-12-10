@@ -189,7 +189,7 @@ mod tests {
             "- no drops\n",
             "- src/relay.rs\n",
             "It is part of `uwb-2`.",
-            "It blocks `uwb-3`:",
+            "It blocks `uwb-3`, which waits",
             "mac:human (progress, ",
             "halfway",
             "muster close \"$MUSTER_TASK\" --report -",

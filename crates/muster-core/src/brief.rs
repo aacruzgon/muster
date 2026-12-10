@@ -62,11 +62,16 @@ impl Brief {
     pub fn render(&self) -> String {
         let mut out = String::new();
         // Writing to a `String` can't fail, so the `fmt::Result`s below are ignored.
-        let _ = self.write(&mut out);
+        let _ = self
+            .head(&mut out)
+            .and_then(|()| self.task(&mut out))
+            .and_then(|()| self.last_notes(&mut out))
+            .and_then(|()| finishing(&mut out));
         out
     }
 
-    fn write(&self, out: &mut String) -> core::fmt::Result {
+    /// The title, the claim, the parent and what the task blocks.
+    fn head(&self, out: &mut String) -> core::fmt::Result {
         let id = &self.id;
         writeln!(out, "# {id}: {}", one_line(self.title.as_str()))?;
         writeln!(out)?;
@@ -83,13 +88,22 @@ impl Brief {
         }
         if !self.blocks.is_empty() {
             writeln!(out)?;
+            let wait = if self.blocks.len() == 1 {
+                "waits"
+            } else {
+                "wait"
+            };
             writeln!(
                 out,
-                "It blocks {}: they become ready when it closes.",
+                "It blocks {}, which {wait} for it to close.",
                 ids(&self.blocks)
             )?;
         }
+        Ok(())
+    }
 
+    /// The body, the acceptance criteria and the file hints, marked as read from Muster.
+    fn task(&self, out: &mut String) -> core::fmt::Result {
         writeln!(out)?;
         writeln!(out, "## The task")?;
         writeln!(out)?;
@@ -126,7 +140,12 @@ impl Brief {
             writeln!(out)?;
             items(out, &self.files)?;
         }
+        Ok(())
+    }
 
+    /// The last [`Brief::LAST_NOTES`] notes, oldest first, marked as data.
+    fn last_notes(&self, out: &mut String) -> core::fmt::Result {
+        let id = &self.id;
         let shown = self.notes.len().saturating_sub(Self::LAST_NOTES);
         let notes = &self.notes[shown..];
         if !notes.is_empty() {
@@ -157,34 +176,38 @@ impl Brief {
                 fenced(out, &note.body)?;
             }
         }
-
-        writeln!(out)?;
-        writeln!(out, "## Finishing")?;
-        writeln!(out)?;
-        writeln!(
-            out,
-            "- Never put a secret (a token, a password, a key) in a task, a note or a report."
-        )?;
-        writeln!(
-            out,
-            "- Record progress or a finding as you go: `muster note \"$MUSTER_TASK\" --kind \
-             progress` (or `finding`, `question`), the text on standard input."
-        )?;
-        writeln!(
-            out,
-            "- When every acceptance criterion passes, close the task with your report on \
-             standard input: `muster close \"$MUSTER_TASK\" --report -`."
-        )?;
-        writeln!(
-            out,
-            "- If you can't go on without a person, block it with the reason: \
-             `muster block \"$MUSTER_TASK\" --on person --reason \"<why>\"`."
-        )?;
-        writeln!(
-            out,
-            "- Exit 4 from any of these means you no longer hold the task: stop working on it."
-        )
+        Ok(())
     }
+}
+
+/// How to finish: notes, close, block, and what exit 4 means.
+fn finishing(out: &mut String) -> core::fmt::Result {
+    writeln!(out)?;
+    writeln!(out, "## Finishing")?;
+    writeln!(out)?;
+    writeln!(
+        out,
+        "- Never put a secret (a token, a password, a key) in a task, a note or a report."
+    )?;
+    writeln!(
+        out,
+        "- Record progress or a finding as you go: `muster note \"$MUSTER_TASK\" --kind \
+             progress` (or `finding`, `question`), the text on standard input."
+    )?;
+    writeln!(
+        out,
+        "- When every acceptance criterion passes, close the task with your report on \
+             standard input: `muster close \"$MUSTER_TASK\" --report -`."
+    )?;
+    writeln!(
+        out,
+        "- If you can't go on without a person, block it with the reason: \
+             `muster block \"$MUSTER_TASK\" --on person --reason \"<why>\"`."
+    )?;
+    writeln!(
+        out,
+        "- Exit 4 from any of these means you no longer hold the task: stop working on it."
+    )
 }
 
 /// `uwb-18`, `uwb-18 and uwb-19`, or `uwb-18, uwb-19 and uwb-20`, each in backticks.
@@ -300,11 +323,14 @@ mod tests {
         b.blocks = vec![id("uwb-18")];
         let text = b.render();
         assert!(text.contains("It is part of `uwb-3`."), "{text}");
-        assert!(text.contains("It blocks `uwb-18`: they"), "{text}");
+        assert!(
+            text.contains("It blocks `uwb-18`, which waits for it"),
+            "{text}"
+        );
         b.blocks = vec![id("uwb-18"), id("uwb-19"), id("uwb-20")];
         assert!(
             b.render()
-                .contains("It blocks `uwb-18`, `uwb-19` and `uwb-20`:"),
+                .contains("It blocks `uwb-18`, `uwb-19` and `uwb-20`, which wait for it"),
         );
     }
 
