@@ -4,8 +4,8 @@ Measured on 2026-12-10 on the PC, on scratch servers, with `main` at `169d256` (
 
 **Verdicts.**
 
-- **#106: SurrealDB doesn't stay under 768 MiB at N4; `musterd` stays under 1136 MiB.** Under the mixed load, with no limit, SurrealDB's `anon` reached 1,331 to 1,343 MiB and its working set 1,776 to 1,842 MiB. `musterd` peaked at 607 to 656 MiB. The two working sets together, about 2.4 GiB, are past N9's 2 GB, so no split of the 1,904 MiB holds both peaks without swap. Under `MemoryMax=768M`, SurrealDB swapped 591 MiB, claim's p95 rose to 239 ms and in-project searches started missing the 2 s deadline (118 of 2,063). Every search across every project missed it, at any limit. SurrealDB's memory is search's; `musterd`'s is `list` of a whole project, which has no page. **Recommended:** re-split the same 1,904 MiB as `1152M` and `752M` now (measured: 315 MiB swapped, no search missed), give `list` a page, then move toward `1536M` and `368M` ([below](#recommendation-for-106)).
-- **#105: Busy link writes stay near 0 at 1×, 2× and 4× of a realistic load.** 1, 2 and 4 link writes were Busy, of 559, 1,051 and 1,890 (0.18 to 0.21%). Unpaced, at about 149 writes/s, 96 of 5,478 were (1.75%). **Recommended: defer** ([below](#recommendation-for-105)).
+- **#106: SurrealDB doesn't stay under 768 MiB at N4; `musterd` stays under 1136 MiB.** Under the mixed load, with no limit, SurrealDB's `anon` reached 1,331 to 1,343 MiB and its working set 1,776 to 1,842 MiB. `musterd` peaked at 607 to 656 MiB. The two working sets together, about 2.4 GiB, are past N9's 2 GB, so no split of the 1,904 MiB holds both peaks without swap. Under `MemoryMax=768M`, SurrealDB swapped 591 MiB, claim's p95 rose to 239 ms and in-project searches started missing the 2 s deadline (118 of 2,063). Every search across every project missed it, at any limit. SurrealDB's memory is search's; `musterd`'s is `list` of a whole project, which has no page, and searches across every project (8 at once took it to 580 MiB, though none answered). **Recommended:** re-split the same 1,904 MiB as `1152M` and `752M` now (measured: 315 MiB swapped, no search missed), give `list` a page, then move toward `1536M` and `368M` ([below](#recommendation-for-106)).
+- **#105: Busy link writes stay near 0 at 1×, 2× and 4× of a realistic load.** 1, 2 and 4 link writes were Busy, of 559, 1,051 and 1,890 (0.18 to 0.21%), in runs that overlapped CI; the clean 4× run had none of 1,164. Unpaced, at about 76 writes/s, 96 of 5,478 were (1.75%). **Recommended: defer** ([below](#recommendation-for-105)).
 - **Aside:** a write that follows 50 to 200 ms of idle sometimes takes 0.4 to 0.5 s inside `musterd`, so a claim's p95 at a realistic pace can pass N3 ([below](#an-aside-writes-take-about-05-s-at-a-low-rate)).
 
 ## Conditions
@@ -13,7 +13,7 @@ Measured on 2026-12-10 on the PC, on scratch servers, with `main` at `169d256` (
 - **Servers.** SurrealDB 4.0.1 on `127.0.0.1:18181` with the unit's flags and data path (`sync=every`, the 128 MiB block cache and the 64 MiB memtable), and `musterd` on `100.99.23.103:7181`. Each ran in a transient user unit of its own (`systemd-run --user`), so each had a cgroup, with `MemoryMax=infinity` (the control) or the deployment's `768M` and `1136M`. Both were restarted before every run. Nothing touched 7070 or 8000.
 - **Data.** 50 projects of 10,000 tasks (500,000; N4), seeded through the API by `latency.py seed`: #132's 100,000 (`lt01` to `lt10`), then `lt11` to `lt42`. The second seed stopped at `lt43` on a close answered 503 at the store's 2 s deadline, with the PC at load 20 (#101's stalls), so `lt51` to `lt58` were seeded whole in place of the eight it left partial, and those eight stayed. 5.4 GB on disk. The runs used the 50 whole projects. Claims drained the ready sets as runs went on, so later runs got more "nothing ready" answers (exit 2).
 - **The tool.** `latency.py mixed` and `links` ([Testing](../testing.md#client-side-latency)), run on the PC itself. Memory is the cgroup's, sampled every second: `anon`, the working set (`memory.current` less `inactive_file`, as `muster doctor` counts it), swap, and the main process's `VmRSS`, with `memory.peak` at the end. Figures are peaks, in MiB.
-- **Load.** The first set of runs (13:09 to 13:40, Toronto time) overlapped other workers' CI (load 12 to 58). The memory runs were repeated from 14:02 to 15:03 with no CI job seen, at load 0.8 to 11.5, most of it the run's own. The tables give the clean runs, with the CI-loaded ones beside them where they differ.
+- **Load.** The first set of runs (13:09 to 13:55, Toronto time) overlapped other workers' CI (load 12 to 58 for the memory runs), and the tool marked them `DIRTY`. The memory runs were repeated from 14:02 to 15:03 with no CI job seen, at load 0.8 to 11.5, most of it the run's own. The tables give the clean runs, with the CI-loaded ones beside them where they differ. The three link runs under `768M` (13:40 to 13:55) weren't repeated; the clean link runs are the 4× run without a limit and the unpaced one.
 
 ## #106: memory
 
@@ -29,7 +29,7 @@ Measured on 2026-12-10 on the PC, on scratch servers, with `main` at `169d256` (
 | 8 all-project searches, `768M` / `1136M` | 757 | 768 (the limit) | 821 | **484** | 416 | 421 |
 | Mix, `1152M` / `752M` (a re-split of the same 1,904 MiB) | 1,073 | 1,151 (the limit) | 1,141 | **315** | 578 | 602 |
 
-The CI-loaded runs agree: SurrealDB's anon reached 1,286 MiB with no limit, and swapped 547 and 429 MiB under `768M`; `musterd` peaked at 514 to 582 MiB.
+The CI-loaded runs agree: SurrealDB's anon reached 1,286 MiB with no limit, and swapped 547 and 429 MiB under `768M`; `musterd` peaked at 461 to 582 MiB.
 
 **What answered** (clean runs; times in ms, p50 / p95, of the requests answered):
 
@@ -48,8 +48,8 @@ The CI-loaded runs agree: SurrealDB's anon reached 1,286 MiB with no limit, and 
 
 - **SurrealDB's demand at N4 is about 1.3 GiB of anon and 1.8 GiB of working set,** and search in one project is what drives it: alone it took SurrealDB to 1,235 MiB, and without the all-project searches the mix peaked the same. A full-project `list` comes next (931 MiB alone). O1's mix without search reached 480 MiB of anon ([Operations](../operations.md#surrealdb-at-n4s-scale)). The cache and memtable settings bound only their own 192 MiB.
 - **Under `768M`, SurrealDB lives on swap,** about 0.5 to 0.6 GiB of it, as O1 found. The cost is now measured: claim's p95 rose from 73 to 239 ms, past N3's 100 ms; in-project searches missed the deadline 6% of the time; and the run got through 27% fewer operations.
-- **`musterd` peaked at 607 to 656 MiB,** under its `1136M` with about 480 MiB to spare. **Its memory is `list` of a whole project, not search** (the runs of one operation, below). `list` has no page, so each call holds a project's 10,000 tasks; the mix made one in a hundred. The searches across every project don't add to it either, since none finishes: each stops at the 2 s deadline, and #132's fold is dropped with its request.
-- **Every search across every project missed the deadline,** 3,782 in the clean runs and 2,972 in the CI-loaded ones, with or without a limit. At 500,000 tasks SurrealDB's scoring of one common word takes longer than the store allows. That is S7's (#132's "still open").
+- **`musterd` peaked at 607 to 656 MiB,** under its `1136M` with about 480 MiB to spare. **Its memory is `list` of a whole project and search across every project, not search in one** (the runs of one operation, below). `list` has no page, so each call holds a project's 10,000 tasks; the mix made one in a hundred. A search across every project holds what #132's fold has received until the 2 s deadline drops it with its request: none answered, but 8 at once took `musterd` to 580 MiB (569 of anon) with no limit and 421 MiB under `768M`, where SurrealDB, swapping, sent less before the deadline. In the mix, at one in 96 operations, they didn't raise the peak.
+- **Every search across every project missed the deadline,** 3,782 in the clean runs and 2,972 in the CI-loaded ones, with or without a limit. At 500,000 tasks SurrealDB's scoring of one common word (the seed draws every task's text from 33 words) takes longer than the store allows; every run had 8 clients going, so a lone search on an idle server wasn't timed. That is S7's (#132's "still open").
 
 **One operation at a time** (8 clients, 3 minutes, no limits, load 4 to 9):
 
@@ -62,11 +62,11 @@ The CI-loaded runs agree: SurrealDB's anon reached 1,286 MiB with no limit, and 
 
 The demand at N4 is SurrealDB about 1.35 GiB of anon (1.8 GiB of working set), driven by search, and `musterd` 0.6 to 0.75 GiB, driven by `list` of a whole project. Together they are past 1,904 MiB, so N9's 2 GB holds today only with SurrealDB partly on swap. Within that:
 
-1. **Now: re-split the same 1,904 MiB as SurrealDB `1152M` and `musterd` `752M`.** Measured: SurrealDB swapped 315 MiB instead of 591, no in-project search missed the deadline (0 of 3,034, against 118 of 2,063 under `768M`), and a note's p95 was 67 ms against 183. `musterd` peaked at 602 MiB in the mix and at 747 MiB with 8 full-project `list`s at once, under 752M with little to spare: more full lists at once than that, and the kernel kills it and systemd restarts it. Claims weren't exercised under this split (the ready sets were drained); notes, which take the same write path, were.
-2. **Next: give `list` a page, as `ready` has.** It is `musterd`'s only large consumer: in-project search took 39 MiB. Then `musterd` needs a few hundred MiB at most, and the split can move to about SurrealDB `1536M` and `musterd` `368M`, which holds SurrealDB's 1.35 GiB of anon without swap. This wants a run of the mix with the page before it is set.
+1. **Now: re-split the same 1,904 MiB as SurrealDB `1152M` and `musterd` `752M`.** Measured: SurrealDB swapped 315 MiB instead of 591, no in-project search missed the deadline (0 of 3,034, against 118 of 2,063 under `768M`), and a note's p95 was 67 ms against 183. `musterd` peaked at 602 MiB in the mix and at 747 MiB with 8 full-project `list`s at once (713 MiB of it anon), 5 MiB under 752M by `memory.peak`: more full lists at once than that, and the kernel reclaims its page cache and then, since the unit sets no `MemorySwapMax=`, swaps it on the PC (on a host without swap it kills it and systemd restarts it). Claims and closes weren't exercised under this split (the ready sets were drained), so claim's p95 against N3 is unmeasured there; notes, which go through the store's same retry and commit path, were, and so was `ready`, the read a claim makes first.
+2. **Next: give `list` a page, as `ready` has.** It is `musterd`'s largest consumer; in-project search took 39 MiB. The other is search across every project (580 MiB with 8 at once, above), so 368M also wants those capped in number (#106's earlier suggestion) or S7 to make them cheap. Then `musterd` needs a few hundred MiB at most, and the split can move to about SurrealDB `1536M` and `musterd` `368M`, which holds SurrealDB's 1.35 GiB of anon without swap. This wants a run of the mix and of 8 all-project searches with the page before it is set.
 3. **S7 is what brings SurrealDB down,** and what makes a search across every project answer at all at N4.
 
-Keeping `768M` and `1136M` (O1's option (a)) costs claim's p95 (239 ms, past N3) and 6% of in-project searches on this load. Raising N9 is the other way out: the measured demand without swap is about 2.6 GB (SurrealDB's 1.8 GiB working set and `musterd`'s 0.75 GiB).
+Keeping `768M` and `1136M` (O1's option (a)) costs claim's p95 (239 ms, past N3) and 6% of in-project searches on this load. Raising N9 is the other way out: the measured demand without swap is about 2.7 GB (2,589 MiB: SurrealDB's 1,842 MiB working set and `musterd`'s 747 MiB).
 
 ## #105: link writes answered Busy
 
@@ -76,12 +76,14 @@ Keeping `768M` and `1136M` (O1's option (a)) costs claim's p95 (239 ms, past N3)
 | --- | --- | --- | --- | --- | --- |
 | 5 / 4.4 (1×) | `768M` | 559 | **1 (0.18%)** | 0 of 839 | 7.9–25.4 (CI) |
 | 10 / 8.6 (2×) | `768M` | 1,051 | **2 (0.19%)** | 0 of 1,577 | 2.5–16.5 (CI ending) |
-| 20 / 15.5 (4×) | `768M` | 1,890 | **4 (0.21%)** | 0 of 2,836 | 3.2–11.4 |
+| 20 / 15.5 (4×) | `768M` | 1,890 | **4 (0.21%)** | 0 of 2,836 | 3.2–11.4 (CI) |
 | 20 / 15.9 (4×) | no limit | 1,164 | **0** | 0 of 1,746 | 1.0–2.4 |
-| unpaced / 149 | no limit | 5,478 | **96 (1.75%)** | 0 of 8,242 | 1.1–1.8 |
+| unpaced / 76 | no limit | 5,478 | **96 (1.75%)** | 0 of 8,242 | 1.1–1.8 |
+
+The three runs under `768M` overlapped CI jobs (the tool marked them `DIRTY`) and weren't redone; CI load can only add overlaps, so their Busy rates are an upper bound. The unpaced run drained its eight projects' ready sets: the tool counted 149 requests/s, but 13,115 of them were claims that found nothing ready (exit 2) and wrote nothing, so its writes were about 76/s, 30 of them link writes.
 
 - **At 1× to 4×, Busy link writes are about 1 in 500.** Two link writes conflict only when their transactions overlap; at these rates a link transaction (p50 10 to 65 ms) rarely overlaps another, and the store's retries absorb most of the overlaps that happen. The 37 to 58% of #105's evidence came from 16 writers seeding links back to back.
-- **Unpaced, 1.75% are Busy,** with 8 agents writing as fast as the server answers, about 30 times N4's peak.
+- **Unpaced, 1.75% are Busy,** with 8 agents writing as fast as the server answers, about 15 times N4's peak.
 - No note, claim or close was Busy in any run.
 
 ### Recommendation for #105
@@ -97,7 +99,7 @@ Per-project counters aren't sound: a cycle can cross projects.
 
 ## An aside: writes take about 0.5 s at a low rate
 
-Not memory and not Busy, but found on the way, and it bears on N3. In the link runs at 5 to 20 writes/s, every kind of write had a p50 of 10 to 65 ms and a p95 of 430 to 780 ms, with SurrealDB limited or not, at load 1 to 2 as at 25. Unpaced, the p95 was 11 to 92 ms. `musterd`'s own `latency_us` shows the same, so it is inside the server: 708 of 3,782 POSTs took over 300 ms in the 4× run. `musterd`'s log shows no reconnect or sign-in.
+Not memory and not Busy, but found on the way, and it bears on N3. In the link runs at 5 to 20 writes/s, every kind of write had a p50 of 7 to 65 ms and a p95 of 430 to 780 ms, with SurrealDB limited or not, at load 1 to 2 as at 25. Unpaced, the p95 was 11 to 92 ms. `musterd`'s own `latency_us` shows the same, so it is inside the server: 708 of 3,782 POSTs took over 300 ms in the 4× run. `musterd`'s log shows no reconnect or sign-in.
 
 A probe made it plain: one client writing notes one after another, with a fixed idle gap between them (server times, ms):
 
