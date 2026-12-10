@@ -878,7 +878,7 @@ mod tests {
                 "",
                 "server = \"http://h:1\"",
                 "machine = \"mac\"",
-                "server = \"https://h:1\"\nmachine = \"mac\"",
+                "server = \"ftp://h:1\"\nmachine = \"mac\"",
                 "server = \"http://h:1\"\nmachine = \"Mac\"",
                 "server = \"http://h:1\"\nmachine = \"mac\"\ntoken = \"x\"",
                 "server = ",
