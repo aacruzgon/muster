@@ -45,12 +45,15 @@ These steps run after O1 installs SurrealDB, `musterd`, `muster` and enables lin
    ```sh
    mkdir -p -m 0700 ~/.local/share/muster/exports ~/.config/systemd/user
    install -m 0755 deploy/backup/muster-backup ~/.local/bin/muster-backup
+   install -m 0755 deploy/backup/archive-events ~/.local/bin/archive-events
    install -m 0600 deploy/backup/backup.env.example ~/.config/muster/backup.env
    # Edit ~/.config/muster/backup.env and set MUSTER_AGE_RECIPIENT to the age1... public key.
    install -m 0644 deploy/systemd/muster-backup.service ~/.config/systemd/user/muster-backup.service
    install -m 0644 deploy/systemd/muster-backup.timer ~/.config/systemd/user/muster-backup.timer
+   install -m 0644 deploy/systemd/muster-archive.service ~/.config/systemd/user/muster-archive.service
+   install -m 0644 deploy/systemd/muster-archive.timer ~/.config/systemd/user/muster-archive.timer
    systemctl --user daemon-reload
-   systemctl --user enable --now muster-backup.timer
+   systemctl --user enable --now muster-backup.timer muster-archive.timer
    ```
 
 4. Verify one run by hand and check the journal:
@@ -88,6 +91,22 @@ Daily JSONL copy (`muster-daily-<YYYYMMDD>.manifest.json`):
   "records": 85,
   "sha256": "...",
   "time": "2026-12-09T18:00:00Z"
+}
+```
+
+Monthly event archive (`archive-<YYYYMMDDTHHMMSSZ>.manifest.json`, written by `archive-events`
+from `muster-archive.timer`):
+
+```json
+{
+  "cutoff": "2025-12-09T02:00:00Z",
+  "events": 120,
+  "file": "archive-20261209T020000Z.jsonl.zst.age",
+  "first_event_at": "2025-11-01T00:12:34Z",
+  "kind": "event_archive",
+  "last_event_at": "2025-12-08T23:59:59Z",
+  "sha256": "...",
+  "time": "2026-12-09T02:00:00Z"
 }
 ```
 
