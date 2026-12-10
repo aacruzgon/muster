@@ -774,3 +774,111 @@ async fn cut_after_a_query_forwards_it_whole_and_nothing_after_whatever_came_bef
     assert_eq!(proxy.cuts(), 1);
     assert!(!proxy.cut_is_armed());
 }
+
+// ---- the request gate ----------------------------------------------------------------------
+
+/// A gated request is held until the test releases it: the server gets none of it, the
+/// frames before it and another connection's traffic go through, and the counters show it
+/// arrived first and went through after the release.
+#[tokio::test]
+async fn a_gated_request_is_held_until_released_and_other_traffic_passes() {
+    let (upstream, seen) = recording_server().await;
+    let (proxy, gate) = FaultProxy::start_gated(upstream, Request::surreal_rpc("commit"))
+        .await
+        .unwrap();
+    let mut client = TcpStream::connect(proxy.addr()).await.unwrap();
+    assert_eq!(ask(&mut client, UPGRADE).await, b"ok");
+    let ping = ws_frame(&rpc_request(1, "health"), true);
+    assert_eq!(ask(&mut client, &ping).await, b"ok");
+    assert_eq!(gate.arrived(), 0, "a ping isn't held");
+
+    let commit = ws_frame(&rpc_request(2, "commit"), true);
+    client.write_all(&commit).await.unwrap();
+    eventually("the commit to reach the gate", || gate.arrived() == 1).await;
+    let mut other = TcpStream::connect(proxy.addr()).await.unwrap();
+    assert_eq!(ask(&mut other, b"plain").await, b"ok");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut before = UPGRADE.to_vec();
+    before.extend(&ping);
+    before.extend(b"plain");
+    assert_eq!(
+        *seen.lock().unwrap(),
+        before,
+        "none of the commit went through"
+    );
+    assert_eq!(gate.forwarded(), 0);
+
+    gate.release(1);
+    let mut back = vec![0_u8; 2];
+    tokio::time::timeout(SECOND, client.read_exact(&mut back))
+        .await
+        .expect("the released commit was answered in time")
+        .unwrap();
+    assert_eq!(back, b"ok");
+    let mut after = before;
+    after.extend(&commit);
+    assert_eq!(*seen.lock().unwrap(), after);
+    assert_eq!((gate.arrived(), gate.forwarded()), (1, 1));
+    assert_eq!(proxy.cuts(), 0);
+}
+
+/// Each released permit lets one held request through, whichever connection holds it.
+#[tokio::test]
+async fn each_release_lets_one_held_request_through() {
+    let (upstream, seen) = recording_server().await;
+    let (proxy, gate) = FaultProxy::start_gated(upstream, Request::surreal_rpc("commit"))
+        .await
+        .unwrap();
+    let mut clients = Vec::new();
+    for id in [1, 2] {
+        let mut client = TcpStream::connect(proxy.addr()).await.unwrap();
+        assert_eq!(ask(&mut client, UPGRADE).await, b"ok");
+        client
+            .write_all(&ws_frame(&rpc_request(id, "commit"), true))
+            .await
+            .unwrap();
+        clients.push(client);
+    }
+    eventually("both commits to reach the gate", || gate.arrived() == 2).await;
+    let upgrades = seen.lock().unwrap().len();
+    assert_eq!(upgrades, 2 * UPGRADE.len(), "neither commit went through");
+
+    gate.release(1);
+    eventually("one commit to go through", || gate.forwarded() == 1).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(gate.forwarded(), 1, "one permit, one commit");
+    let commit = ws_frame(&rpc_request(1, "commit"), true).len();
+    assert_eq!(seen.lock().unwrap().len(), upgrades + commit);
+
+    gate.release(1);
+    eventually("the other commit to go through", || gate.forwarded() == 2).await;
+    assert_eq!(seen.lock().unwrap().len(), upgrades + 2 * commit);
+}
+
+/// A cut armed on the gated request takes priority: the request goes through at once and
+/// the connection is cut, and the gate never counts it.
+#[tokio::test]
+async fn a_cut_on_a_gated_request_goes_ahead_of_the_gate() {
+    let (upstream, seen) = recording_server().await;
+    let (proxy, gate) = FaultProxy::start_gated(upstream, Request::surreal_rpc("commit"))
+        .await
+        .unwrap();
+    let mut client = TcpStream::connect(proxy.addr()).await.unwrap();
+    assert_eq!(ask(&mut client, UPGRADE).await, b"ok");
+    proxy.cut_after(Request::surreal_rpc("commit"));
+
+    let commit = ws_frame(&rpc_request(3, "commit"), true);
+    client.write_all(&commit).await.unwrap();
+    assert_eq!(
+        until_closed(&mut client, SECOND).await.as_deref(),
+        Some(&b""[..])
+    );
+    let mut expected = UPGRADE.to_vec();
+    expected.extend(&commit);
+    eventually("the server to receive the commit", || {
+        *seen.lock().unwrap() == expected
+    })
+    .await;
+    assert_eq!(proxy.cuts(), 1);
+    assert_eq!((gate.arrived(), gate.forwarded()), (0, 0));
+}
