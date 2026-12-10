@@ -1364,6 +1364,71 @@ mod tests {
         });
     }
 
+    /// An address where a connection is neither made nor refused, because its SYN is
+    /// dropped, for as long as the second value lives. On macOS, a socket that is bound
+    /// and doesn't listen does that (Linux refuses it instead).
+    #[cfg(target_os = "macos")]
+    fn dropping_port() -> (SocketAddr, impl Sized) {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+        (socket.local_addr().unwrap(), socket)
+    }
+
+    /// An address where a connection is neither made nor refused, because its SYN is
+    /// dropped, for as long as the second value lives. On Linux, a listener whose accept
+    /// queue is full does that (macOS resets some of those instead).
+    #[cfg(not(target_os = "macos"))]
+    fn dropping_port() -> (SocketAddr, impl Sized) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+        // The shortest queue, which a few connections that nobody accepts fill.
+        let listener = socket.listen(1).unwrap().into_std().unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut queued = Vec::new();
+        loop {
+            match TcpStream::connect_timeout(&addr, Duration::from_millis(250)) {
+                Ok(stream) => queued.push(stream),
+                Err(e) if e.kind() == ErrorKind::TimedOut => return (addr, (listener, queued)),
+                Err(e) => panic!("filling the accept queue: {e}"),
+            }
+            assert!(queued.len() < 64, "the accept queue never filled");
+        }
+    }
+
+    #[test]
+    fn a_connection_that_is_never_made_ends_at_the_connect_timeout_and_not_the_attempts() {
+        let (addr, _held) = dropping_port();
+        // Only the connect timeout is short. Without it an attempt would wait the whole
+        // 4 s, and read as a server that took the request and went silent.
+        let policy = Policy {
+            attempt: Duration::from_secs(4),
+            connect: Duration::from_millis(200),
+            deadline: Duration::from_secs(4),
+            unreachable: Duration::from_millis(600),
+            backoff: Duration::from_millis(20),
+        };
+        let start = Instant::now();
+        let e = call(addr, policy);
+        let took = start.elapsed();
+        assert!(
+            matches!(
+                e,
+                ClientError::Unreachable {
+                    source: ureq::Error::Timeout(ureq::Timeout::Connect),
+                    ..
+                }
+            ),
+            "{e:?}"
+        );
+        assert!(e.to_string().contains("within 600ms"), "{e}");
+        assert!(took < Duration::from_secs(2), "{took:?}");
+    }
+
     #[test]
     fn only_a_failure_before_a_connection_means_the_server_was_never_reached() {
         assert!(never_reached(&ureq::Error::ConnectionFailed));
