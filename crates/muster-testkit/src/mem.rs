@@ -1219,11 +1219,17 @@ fn count(n: u32) -> StoreResult<usize> {
     usize::try_from(n).map_err(|_| Internal::Exhausted("a count").into())
 }
 
-/// Each task's newest event: its highest `(task_rev, task_seq)` (docs/backup-and-recovery.md,
-/// "Event retention").
-fn newest_positions(events: &[StoredEvent]) -> BTreeMap<&TaskId, HistoryPosition> {
+/// Per task, the place of its newest event among those `counts` takes.
+fn newest_positions(
+    events: &[StoredEvent],
+    counts: impl Fn(EventVerb) -> bool,
+) -> BTreeMap<&TaskId, HistoryPosition> {
     let mut newest = BTreeMap::new();
-    for task in events.iter().filter_map(|e| e.entry.task.as_ref()) {
+    for task in events
+        .iter()
+        .filter(|e| counts(e.entry.verb))
+        .filter_map(|e| e.entry.task.as_ref())
+    {
         newest
             .entry(&task.id)
             .and_modify(|p: &mut HistoryPosition| *p = (*p).max(task.position))
@@ -1232,12 +1238,27 @@ fn newest_positions(events: &[StoredEvent]) -> BTreeMap<&TaskId, HistoryPosition
     newest
 }
 
-/// Whether `entry` is its task's newest event, which the archive keeps whatever its age.
-fn is_newest(newest: &BTreeMap<&TaskId, HistoryPosition>, entry: &HistoryEntry) -> bool {
-    entry
-        .task
-        .as_ref()
-        .is_some_and(|t| newest.get(&t.id) == Some(&t.position))
+/// The events the archive keeps whatever their age: each task's newest, and its newest that
+/// records its status.
+struct Anchors<'a> {
+    newest: BTreeMap<&'a TaskId, HistoryPosition>,
+    status: BTreeMap<&'a TaskId, HistoryPosition>,
+}
+
+impl<'a> Anchors<'a> {
+    fn of(events: &'a [StoredEvent]) -> Self {
+        Self {
+            newest: newest_positions(events, |_| true),
+            status: newest_positions(events, EventVerb::records_status),
+        }
+    }
+
+    fn keeps(&self, entry: &HistoryEntry) -> bool {
+        entry.task.as_ref().is_some_and(|t| {
+            self.newest.get(&t.id) == Some(&t.position)
+                || self.status.get(&t.id) == Some(&t.position)
+        })
+    }
 }
 
 #[expect(
@@ -1391,12 +1412,12 @@ impl Store for MemStore {
     ) -> StoreResult<ArchivableEvents> {
         let cutoff = event_archive_cutoff(now);
         let st = self.lock();
-        let newest = newest_positions(&st.events);
+        let anchors = Anchors::of(&st.events);
         let mut events: Vec<HistoryEntry> = st
             .events
             .iter()
             .map(|e| &e.entry)
-            .filter(|e| e.at < cutoff && !is_newest(&newest, e))
+            .filter(|e| e.at < cutoff && !anchors.keeps(e))
             .cloned()
             .collect();
         events.sort_by(|a, b| a.at.cmp(&b.at).then_with(|| a.id.cmp(&b.id)));
@@ -1414,12 +1435,12 @@ impl Store for MemStore {
         let cutoff = event_archive_cutoff(now);
         let targets: BTreeSet<&EventId> = ids.iter().collect();
         let mut st = self.lock();
-        let newest = newest_positions(&st.events);
+        let anchors = Anchors::of(&st.events);
         if let Some(kept) = st
             .events
             .iter()
             .map(|e| &e.entry)
-            .find(|e| targets.contains(&e.id) && (e.at >= cutoff || is_newest(&newest, e)))
+            .find(|e| targets.contains(&e.id) && (e.at >= cutoff || anchors.keeps(e)))
         {
             return Err(StoreError::Retained(kept.id.clone()));
         }

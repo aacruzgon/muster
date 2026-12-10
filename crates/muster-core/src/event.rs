@@ -44,6 +44,30 @@ pub enum EventVerb {
     NoteAdded,
 }
 
+impl EventVerb {
+    /// Whether the event records the status its change left the task in, as its
+    /// `after.status`. The event archive keeps each task's newest such event, whatever its
+    /// age (docs/backup-and-recovery.md, "Event retention"); the schema's `append_only`
+    /// guard and `muster-store`'s selection list the same verbs.
+    #[must_use]
+    pub const fn records_status(self) -> bool {
+        match self {
+            Self::Created
+            | Self::Claimed
+            | Self::Revived
+            | Self::Released
+            | Self::Expired
+            | Self::Closed
+            | Self::Blocked
+            | Self::Unblocked
+            | Self::Reopened => true,
+            Self::Edited | Self::Deferred | Self::Linked | Self::Unlinked | Self::NoteAdded => {
+                false
+            }
+        }
+    }
+}
+
 /// Something `musterd` does on its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

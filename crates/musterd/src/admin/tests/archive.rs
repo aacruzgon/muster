@@ -7,8 +7,12 @@ use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 
 use jiff::{SignedDuration, Timestamp};
-use muster_core::{EditGuard, EventId, ExitCode, HistoryEntry, IdempotencyKey, TaskId};
-use muster_store::{EVENT_RETENTION, RequestHash, Store, StoredResponse, TaskPatch, WriteContext};
+use muster_core::{
+    Credential, EditGuard, EventId, ExitCode, HistoryEntry, IdempotencyKey, Outcome, TaskId,
+};
+use muster_store::{
+    CloseRequest, EVENT_RETENTION, RequestHash, Store, StoredResponse, TaskPatch, WriteContext,
+};
 use muster_testkit::mem::{MemClock, MemStore};
 use serde_json::Value;
 
@@ -35,6 +39,8 @@ fn ctx(seq: u32, now: Timestamp) -> WriteContext {
     }
 }
 
+/// A task created at `first_at` and closed at `second_at`: the close records its status, so
+/// the creation can be archived once it is old.
 async fn seed_two_revisions(
     store: &impl Store,
     key_str: &str,
@@ -54,14 +60,14 @@ async fn seed_two_revisions(
     };
     *seq += 1;
     let _ = store
-        .edit_task(
+        .close(
             &ctx(*seq, second_at),
-            &t,
-            TaskPatch {
-                body: Some("second".to_owned()),
-                ..TaskPatch::default()
+            CloseRequest {
+                task: t.clone(),
+                credential: Credential::Force,
+                outcome: Outcome::Wontfix,
+                report: None,
             },
-            EditGuard::RespectClaim,
             &rsp,
         )
         .await
@@ -254,8 +260,9 @@ async fn over_the_socket_chunks_large_delete_id_lists() {
         muster_store::Written::Fresh(t) => t.id,
         muster_store::Written::Replayed(_) => panic!("replayed"),
     };
-    // 250 edits (> 4096 bytes of JSON ids) so socket delete must chunk across requests.
-    for i in 0..250 {
+    // 251 edits, so 250 archivable events (> 4096 bytes of JSON ids): the socket delete must
+    // chunk across requests.
+    for i in 0..251 {
         seq += 1;
         let _ = store
             .edit_task(
@@ -310,10 +317,58 @@ async fn over_the_socket_chunks_large_delete_id_lists() {
         .ok();
     let del_summary: Value = serde_json::from_str(del_out.trim()).unwrap();
     assert_eq!(del_summary["deleted"], 250);
-    // The 251st (newest) event stays.
-    assert_eq!(store.events(&tid).await.unwrap().len(), 1);
+    // The creation, the one record of its status, and the newest edit stay.
+    assert_eq!(store.events(&tid).await.unwrap().len(), 2);
 
     served.stop().await;
+}
+
+/// A marker left committed, and a clock of `musterd`'s ahead of SurrealDB's, end the delete
+/// in exit 9, over the socket and `--direct`: a person has to look.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_left_marker_or_a_clock_ahead_is_exit_9() {
+    let Some((server, rig)) = migrated().await else {
+        return;
+    };
+    let s = Arc::new(store(&rig, &server).await);
+    let old = Timestamp::now()
+        .checked_sub(SignedDuration::from_hours(400 * 24))
+        .unwrap();
+    let mut seq = 0;
+    let tid = seed_two_revisions(s.as_ref(), "uwb", old, old, &mut seq).await;
+    let ids_file = rig.dir.path().join("ids.json");
+    let creation = s.events(&tid).await.unwrap()[0].id.clone();
+    fs::write(&ids_file, serde_json::to_vec(&[creation]).unwrap()).unwrap();
+    let delete = |direct| {
+        Admin::ArchiveEvents(ArchiveEventsCommand::Delete {
+            ids_file: ids_file.clone(),
+            direct,
+        })
+    };
+    let needs_a_person = |err: AdminError, says: &str| {
+        assert_eq!(err.exit_code(), ExitCode::Internal, "{err}");
+        assert!(err.to_string().contains(says), "{err}");
+    };
+
+    server
+        .sql("CREATE event_archive:run SET cutoff = time::now() - 400d")
+        .await
+        .unwrap();
+    needs_a_person(rig.run(delete(true)).await.err(), "archive marker");
+
+    let ahead = Arc::new(|| {
+        Timestamp::now()
+            .checked_add(SignedDuration::from_hours(1))
+            .unwrap()
+    });
+    let state = AppState::new(Arc::clone(&s), rig.loaded()).with_clock(ahead);
+    let running = rig.serve(state, Arc::new(MachineTokens::default())).await;
+    needs_a_person(rig.run(delete(false)).await.err(), "archive marker");
+    server.sql("DELETE event_archive:run").await.unwrap();
+    needs_a_person(rig.run(delete(false)).await.err(), "clock");
+    assert_eq!(s.events(&tid).await.unwrap().len(), 2);
+
+    running.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

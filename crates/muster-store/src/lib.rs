@@ -319,7 +319,8 @@ pub struct ArchivableEvents {
     /// The cut-off they were selected by: [`event_archive_cutoff`] of `musterd`'s clock.
     pub cutoff: Timestamp,
     /// The oldest events with `at` before `cutoff`, by `at`, then id, never a task's newest
-    /// event (its highest `(task_rev, task_seq)`), whatever its age.
+    /// event (its highest `(task_rev, task_seq)`) nor its newest that records its status
+    /// ([`muster_core::EventVerb::records_status`]), whatever their age.
     pub events: Vec<HistoryEntry>,
     /// Whether more such events are left past the limit.
     pub has_more: bool,
@@ -454,9 +455,30 @@ pub enum StoreError {
     #[error("idempotency key reused with a different request")]
     KeyReused,
     /// The archive's delete named an event the retention keeps: one no older than the
-    /// cut-off, or its task's newest event. Nothing was deleted.
-    #[error("event {0} is kept by the 365-day retention or as its task's newest event")]
+    /// cut-off, or its task's newest event or newest status-recording event. Nothing was
+    /// deleted.
+    #[error(
+        "event {0} is kept by the 365-day retention, or as its task's newest event or newest \
+         record of its status"
+    )]
     Retained(EventId),
+    /// The archive's delete found a marker already committed in the `event_archive` table,
+    /// which only some other write leaves there; while its cut-off is under a minute past the
+    /// retention, it opens plain deletes of events. The delete stopped; a person must find
+    /// what wrote it and remove it (exit 9).
+    #[error(
+        "a committed archive marker is left in the event_archive table, which the archive \
+         never leaves there: find what wrote it, then delete it"
+    )]
+    ArchiveMarkerLeft,
+    /// The archive's cut-off, from `musterd`'s clock, isn't one the database allows by its
+    /// own: `musterd`'s clock is ahead of SurrealDB's, or a minute or more behind it. The
+    /// delete stopped; a person must look at the clocks (exit 9).
+    #[error(
+        "musterd's clock and SurrealDB's disagree: the archive's delete needs musterd's not \
+         ahead, and less than a minute behind"
+    )]
+    ArchiveClock,
     /// A record breaks an invariant; a bug, reported loudly.
     #[error(transparent)]
     Invariant(#[from] InvariantViolation),
@@ -475,8 +497,12 @@ impl StoreError {
             Self::Busy => ExitCode::Busy,
             Self::Unavailable(_) => ExitCode::Unreachable,
             // A record that breaks an invariant, found as it is read or as readiness is
-            // assessed: a bug in Muster (exit 9).
-            Self::Invariant(_) | Self::NotReady(NotReady::Inconsistent) => ExitCode::Internal,
+            // assessed: a bug in Muster (exit 9). So is what the archive's delete can't
+            // square: a marker left committed, or clocks that disagree.
+            Self::Invariant(_)
+            | Self::NotReady(NotReady::Inconsistent)
+            | Self::ArchiveMarkerLeft
+            | Self::ArchiveClock => ExitCode::Internal,
             Self::Rule(_)
             | Self::NotReady(_)
             | Self::TokenRequired
@@ -754,8 +780,9 @@ pub trait Store: Send + Sync {
     /// The archive's selection (roadmap B3; docs/backup-and-recovery.md, "Event
     /// retention"): at most `limit` of the oldest events older than
     /// [`event_archive_cutoff`]`(now)`, `now` being `musterd`'s clock, by `at`, then id,
-    /// leaving out every task's newest event (its highest `(task_rev, task_seq)`), whatever
-    /// its age. One read-only snapshot; it changes nothing.
+    /// leaving out every task's newest event (its highest `(task_rev, task_seq)`) and its
+    /// newest that records its status ([`muster_core::EventVerb::records_status`]), whatever
+    /// their age. One read-only snapshot; it changes nothing.
     fn archivable_events(
         &self,
         now: Timestamp,
@@ -767,9 +794,13 @@ pub trait Store: Send + Sync {
     /// anything is deleted, never the database's clock and never per row.
     ///
     /// Refuses the whole call with [`StoreError::Retained`], deleting nothing, if one of `ids`
-    /// is no older than the cut-off or is its task's newest event. An id that is no longer
-    /// there is skipped, so a delete repeated after a crash deletes the rest and no more.
-    /// Answers how many events it deleted.
+    /// is no older than the cut-off, or is its task's newest event or newest status-recording
+    /// event. An id that is no longer there is skipped, so a delete repeated after a crash
+    /// deletes the rest and no more. Answers how many events it deleted.
+    ///
+    /// A store with a database of its own also refuses with [`StoreError::ArchiveClock`] when
+    /// `now` is ahead of the database's clock, or a minute or more behind it, and with
+    /// [`StoreError::ArchiveMarkerLeft`] when the delete's marker is already committed.
     fn delete_archived_events(
         &self,
         now: Timestamp,

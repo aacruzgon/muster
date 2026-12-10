@@ -3,15 +3,18 @@
 //!
 //! The two are separate calls so the archive job writes the selected events out, compressed,
 //! encrypted and synced, before it deletes them. Both work from one cut-off,
-//! [`event_archive_cutoff`] of `musterd`'s clock, and both leave every task's newest event
-//! (its highest `(task_rev, task_seq)`) in the database, whatever its age, by the predicate
-//! the schema's `append_only` guard also checks (`newer_event!`).
+//! [`event_archive_cutoff`] of `musterd`'s clock, and both leave two of every task's events
+//! in the database, whatever their age: its newest (the highest `(task_rev, task_seq)`) and
+//! its newest that records its status ([`muster_core::EventVerb::records_status`]), by the
+//! predicates the schema's `append_only` guard also checks (`superseded!`).
 //!
 //! The delete writes the cut-off to `event_archive:run`, deletes the events and removes that
 //! record again, in one transaction: the guard allows a delete only below that record's
 //! cut-off, and only while that cut-off is past the 365-day retention by SurrealDB's own
-//! clock too, so no other delete of an event gets through
-//! (`schema/migrations/0003_event_archive.surql`).
+//! clock too, by less than a minute, so no other delete of an event gets through
+//! (`schema/migrations/0003_event_archive.surql`). Before it writes the record, the delete
+//! checks both, and that no such record is left committed, so that either ends in an error
+//! of its own and not as the guard's `THROW`.
 
 use core::num::NonZeroU32;
 use std::collections::BTreeSet;
@@ -33,9 +36,17 @@ const LIMIT: Param = Param::new("limit");
 /// How many events one delete transaction takes, well inside the transaction timeout.
 const DELETE_BATCH: usize = 500;
 
+/// The verbs that record their task's status, as
+/// [`muster_core::EventVerb::records_status`] has them.
+macro_rules! status_verbs {
+    () => {
+        "['created', 'claimed', 'revived', 'released', 'expired', 'closed', 'blocked', \
+         'unblocked', 'reopened']"
+    };
+}
+
 /// Whether the event in `$parent` has a later event about its task: the same test as the
-/// `append_only` guard's, which reads `$before` where this reads `$parent`. A task-less
-/// event has no task to keep it, and is archived like any other once it is old.
+/// `append_only` guard's, which reads `$before` where this reads `$parent`.
 macro_rules! newer_event {
     () => {
         "(SELECT VALUE id FROM event WHERE task = $parent.task \
@@ -44,24 +55,54 @@ macro_rules! newer_event {
     };
 }
 
-/// [`newer_event!`] as a constant, for the test that finds it in the guard.
-#[cfg(test)]
-const NEWER_EVENT: &str = newer_event!();
+/// [`newer_event!`], counting only the later events that record the task's status.
+macro_rules! newer_status_event {
+    () => {
+        concat!(
+            "(SELECT VALUE id FROM event WHERE task = $parent.task AND verb IN ",
+            status_verbs!(),
+            " AND (task_rev > $parent.task_rev \
+             OR (task_rev = $parent.task_rev AND task_seq > $parent.task_seq)) LIMIT 1) != []"
+        )
+    };
+}
+
+/// Whether the archive may take an old event about a task: a later event is there, and if it
+/// records the task's status, a later one that does too. A task-less event has no task to
+/// keep it, and is archived like any other once it is old.
+macro_rules! superseded {
+    () => {
+        concat!(
+            newer_event!(),
+            " AND (verb NOT IN ",
+            status_verbs!(),
+            " OR ",
+            newer_status_event!(),
+            ")"
+        )
+    };
+}
+
+/// Whether the marker is already there, committed by some other write, and whether
+/// `$cutoff` is past the retention by SurrealDB's clock, by less than the guard's minute.
+const MARKER: &str = "RETURN [record::exists(event_archive:run), \
+    $cutoff <= time::now() - 365d AND $cutoff > time::now() - 365d - 1m];";
 
 /// The oldest archivable events, one more than the limit to tell whether more are left.
 const SELECT: &str = concat!(
     "SELECT *, record::id(id) AS key, \
      IF task != NONE { record::id(task) } ELSE { NONE } AS task_key \
-     FROM event WHERE at < $cutoff AND (task = NONE OR ",
-    newer_event!(),
-    ") ORDER BY at, id LIMIT $limit"
+     FROM event WHERE at < $cutoff AND (task = NONE OR (",
+    superseded!(),
+    ")) ORDER BY at, id LIMIT $limit"
 );
 
 /// The first of `$ids` the archive may not delete: one no older than the cut-off, or its
-/// task's newest event. An id no longer there isn't selected.
+/// task's newest event or newest status-recording event. An id no longer there isn't
+/// selected.
 const RETAINED: &str = concat!(
     "SELECT VALUE record::id(id) FROM $ids WHERE at >= $cutoff OR (task != NONE AND !(",
-    newer_event!(),
+    superseded!(),
     ")) LIMIT 1"
 );
 
@@ -202,8 +243,9 @@ pub(crate) async fn delete_archived_events(
         let n = store
             .write(|tx| async move {
                 let result = async {
-                    // The batch again, in the transaction that deletes it: a refusal here
-                    // is typed, not the guard's `THROW`.
+                    // The marker and the clocks, then the batch again, in the transaction
+                    // that deletes it: a refusal here is typed, not the guard's `THROW`.
+                    marker_free(&tx, cutoff).await?;
                     retained(&tx, batch, cutoff).await?;
                     let mut res = tx
                         .run(
@@ -227,6 +269,18 @@ pub(crate) async fn delete_archived_events(
     Ok(deleted)
 }
 
+/// Refuses with [`StoreError::ArchiveMarkerLeft`] if a marker is left committed, and with
+/// [`StoreError::ArchiveClock`] if the guard would refuse `cutoff` by SurrealDB's clock.
+async fn marker_free(tx: &Tx, cutoff: Datetime) -> Result<(), Fail> {
+    let mut res = tx.run(Stmt::new(MARKER).bind(CUTOFF, cutoff)).await?;
+    let found: Vec<bool> = res.take(0)?;
+    match found.as_slice() {
+        [false, true] => Ok(()),
+        [true, _] => Err(Fail::Store(StoreError::ArchiveMarkerLeft)),
+        _ => Err(Fail::Store(StoreError::ArchiveClock)),
+    }
+}
+
 /// Refuses with [`StoreError::Retained`] if `ids` holds an event the archive may not delete.
 async fn retained(tx: &Tx, ids: &[RecordId], cutoff: Datetime) -> Result<(), Fail> {
     let mut res = tx
@@ -248,14 +302,69 @@ async fn retained(tx: &Tx, ids: &[RecordId], cutoff: Datetime) -> Result<(), Fai
 
 #[cfg(test)]
 mod tests {
-    use super::NEWER_EVENT;
+    use muster_core::EventVerb;
 
-    /// The guard tests the same predicate on `$before` that the archive tests on `$parent`.
+    use super::MARKER;
+
+    const MIGRATION: &str = include_str!("../../../schema/migrations/0003_event_archive.surql");
+
+    /// With its whitespace collapsed, so that SQL wrapped differently still compares.
+    fn flat(s: &str) -> String {
+        s.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    /// The guard tests the same predicates on `$before` that the archive tests on `$parent`.
     #[test]
-    fn the_guard_keeps_the_newest_event_by_the_archives_test() {
-        let migration = include_str!("../../../schema/migrations/0003_event_archive.surql");
-        let flat = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
-        let guard = flat(&NEWER_EVENT.replace("$parent", "$before"));
-        assert!(flat(migration).contains(&guard), "{guard}");
+    fn the_guard_keeps_events_by_the_archives_tests() {
+        for predicate in [newer_event!(), newer_status_event!()] {
+            let guard = flat(&predicate.replace("$parent", "$before"));
+            assert!(flat(MIGRATION).contains(&guard), "{guard}");
+        }
+        let verbs = format!("$before.verb NOT IN {}", status_verbs!());
+        assert!(flat(MIGRATION).contains(&flat(&verbs)), "{verbs}");
+    }
+
+    /// The guard allows the cut-offs the delete checks for before it writes the marker.
+    #[test]
+    fn the_guard_bounds_the_cutoff_as_the_delete_checks_it() {
+        let checked = MARKER
+            .split_once("record::exists(event_archive:run), ")
+            .and_then(|(_, rest)| rest.strip_suffix("];"))
+            .unwrap()
+            .replace("$cutoff", "event_archive:run.cutoff");
+        assert!(flat(MIGRATION).contains(&flat(&checked)), "{checked}");
+    }
+
+    /// The SQL lists exactly the verbs of the schema that record a status.
+    #[test]
+    fn the_status_verbs_are_the_cores() {
+        let expected: serde_json::Value =
+            serde_json::from_str(include_str!("../../../schema/expected.json")).unwrap();
+        let field = expected["tables"]["event"]["fields"]["verb"]
+            .as_str()
+            .unwrap();
+        let status: Vec<String> = field
+            .split('\'')
+            .skip(1)
+            .step_by(2)
+            .filter(|name| {
+                serde_json::from_value::<EventVerb>((*name).into())
+                    .unwrap()
+                    .records_status()
+            })
+            .map(|name| format!("'{name}'"))
+            .collect();
+        let listed: Vec<&str> = status_verbs!()
+            .trim_matches(['[', ']'])
+            .split(", ")
+            .collect();
+        let sorted = |mut v: Vec<String>| {
+            v.sort();
+            v
+        };
+        assert_eq!(
+            sorted(listed.into_iter().map(str::to_owned).collect()),
+            sorted(status)
+        );
     }
 }

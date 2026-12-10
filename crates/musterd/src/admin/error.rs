@@ -168,6 +168,14 @@ mod tests {
                 AdminError::Store(StoreError::Unavailable("down".into())),
                 ExitCode::Unreachable,
             ),
+            (
+                AdminError::Store(StoreError::ArchiveMarkerLeft),
+                ExitCode::Internal,
+            ),
+            (
+                AdminError::Store(StoreError::ArchiveClock),
+                ExitCode::Internal,
+            ),
             (AdminError::ClockBehind, ExitCode::Busy),
             (
                 AdminError::Migrate {

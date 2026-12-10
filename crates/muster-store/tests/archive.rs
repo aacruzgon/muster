@@ -17,8 +17,8 @@ use std::path::Path;
 
 use jiff::{SignedDuration, Timestamp};
 use muster_core::{
-    Credential, EventId, HistoryEntry, IdempotencyKey, Outcome, Priority, ProjectKey, ProjectName,
-    TaskId, TaskKind, Title,
+    Credential, EventId, EventVerb, ExitCode, HistoryEntry, IdempotencyKey, Outcome, Priority,
+    ProjectKey, ProjectName, TaskId, TaskKind, Title,
 };
 use muster_store::{
     ArchivableEvents, CloseRequest, ConnectOptions, Connection, Credentials, EVENT_RETENTION,
@@ -131,6 +131,24 @@ async fn edit_body_at<S: Store>(
     );
 }
 
+async fn close_at<S: Store>(store: &S, w: &mut Writer, tid: &TaskId, at: Timestamp) {
+    fresh(
+        store
+            .close(
+                &w.at("mac:orch", at),
+                CloseRequest {
+                    task: tid.clone(),
+                    credential: Credential::Force,
+                    outcome: Outcome::Wontfix,
+                    report: None,
+                },
+                &rsp,
+            )
+            .await
+            .unwrap(),
+    );
+}
+
 async fn seed_boundary_and_clock_step_tasks<S: Store>(
     store: &S,
     w: &mut Writer,
@@ -141,7 +159,8 @@ async fn seed_boundary_and_clock_step_tasks<S: Store>(
     let d = |days: i64| SignedDuration::from_hours(days * 24);
     let ms = SignedDuration::from_millis;
 
-    // t5: exact 1 ms boundary around `cutoff = now - 365d`, plus a young final event.
+    // t5: exact 1 ms boundary around `cutoff = now - 365d`, plus a young close, so the old
+    // creation isn't the newest record of its status.
     let t5 = create_at(
         store,
         w,
@@ -159,11 +178,10 @@ async fn seed_boundary_and_clock_step_tasks<S: Store>(
         cutoff.checked_add(ms(1)).unwrap(),
     )
     .await;
-    edit_body_at(
+    close_at(
         store,
         w,
         &t5,
-        "newest",
         now.checked_sub(SignedDuration::from_hours(1)).unwrap(),
     )
     .await;
@@ -178,14 +196,7 @@ async fn seed_boundary_and_clock_step_tasks<S: Store>(
         now.checked_sub(d(370)).unwrap(),
     )
     .await;
-    edit_body_at(
-        store,
-        w,
-        &t6,
-        "higher rev older timestamp",
-        now.checked_sub(d(400)).unwrap(),
-    )
-    .await;
+    close_at(store, w, &t6, now.checked_sub(d(400)).unwrap()).await;
     (t5, t6)
 }
 
@@ -219,18 +230,13 @@ async fn seed_archive_fixture<S: Store>(store: &S, now: Timestamp) -> [TaskId; 6
         store,
         &mut w,
         &p,
-        "two old events",
+        "old edits",
         now.checked_sub(d(400)).unwrap(),
     )
     .await;
-    edit_body_at(
-        store,
-        &mut w,
-        &t2,
-        "updated",
-        now.checked_sub(d(380)).unwrap(),
-    )
-    .await;
+    for (body, age) in [("updated", 380), ("updated again", 379)] {
+        edit_body_at(store, &mut w, &t2, body, now.checked_sub(d(age)).unwrap()).await;
+    }
 
     let t3 = create_at(
         store,
@@ -240,14 +246,7 @@ async fn seed_archive_fixture<S: Store>(store: &S, now: Timestamp) -> [TaskId; 6
         now.checked_sub(d(400)).unwrap(),
     )
     .await;
-    edit_body_at(
-        store,
-        &mut w,
-        &t3,
-        "recent",
-        now.checked_sub(d(10)).unwrap(),
-    )
-    .await;
+    close_at(store, &mut w, &t3, now.checked_sub(d(10)).unwrap()).await;
 
     let t4 = create_at(
         store,
@@ -257,21 +256,7 @@ async fn seed_archive_fixture<S: Store>(store: &S, now: Timestamp) -> [TaskId; 6
         now.checked_sub(d(400)).unwrap(),
     )
     .await;
-    fresh(
-        store
-            .close(
-                &w.at("mac:orch", now.checked_sub(d(390)).unwrap()),
-                CloseRequest {
-                    task: t4.clone(),
-                    credential: Credential::Force,
-                    outcome: Outcome::Wontfix,
-                    report: None,
-                },
-                &rsp,
-            )
-            .await
-            .unwrap(),
-    );
+    close_at(store, &mut w, &t4, now.checked_sub(d(390)).unwrap()).await;
     fresh(
         store
             .reopen(
@@ -321,7 +306,8 @@ async fn all_archivable<S: Store>(store: &S, now: Timestamp) -> ArchivableEvents
     all
 }
 
-/// Each task keeps an event, and its newest one is at the task's `rev`: `verify`'s check.
+/// Each task keeps an event, its newest one at the task's `rev`, and its newest record of
+/// its status, which says the status it has: `verify`'s checks.
 async fn assert_newest_kept<S: Store>(store: &S, tasks: &[TaskId]) {
     for id in tasks {
         let task = store.task(id).await.unwrap();
@@ -332,6 +318,16 @@ async fn assert_newest_kept<S: Store>(store: &S, tasks: &[TaskId]) {
         assert_eq!(
             newest.task.as_ref().unwrap().position.task_rev,
             task.rev,
+            "{id}"
+        );
+        let status = events
+            .iter()
+            .rev()
+            .find(|e| e.verb.records_status())
+            .unwrap_or_else(|| panic!("{id} lost every record of its status"));
+        assert_eq!(
+            status.after.as_ref().unwrap()["status"],
+            json!(task.status()),
             "{id}"
         );
     }
@@ -356,7 +352,8 @@ async fn assert_retained<S: Store>(store: &S, now: Timestamp, ids: &[EventId], k
 #[test]
 fn the_archive_takes_only_old_events_and_never_a_tasks_newest() {
     run(|| async {
-        let now: Timestamp = "2025-06-01T12:00:00Z".parse().unwrap();
+        // The real time: the guard refuses a cut-off a minute older than its retention.
+        let now = Timestamp::now();
         let cutoff = event_archive_cutoff(now);
         assert_eq!(now.duration_until(cutoff), -EVENT_RETENTION);
 
@@ -364,7 +361,7 @@ fn the_archive_takes_only_old_events_and_never_a_tasks_newest() {
         let surreal = embedded_store().await;
         let tasks = seed_archive_fixture(&mem, now).await;
         assert_eq!(seed_archive_fixture(&surreal, now).await, tasks);
-        let [t1, t2, t3, t4, t5, t6] = tasks.clone();
+        let [_, t2, t3, t4, t5, t6] = tasks.clone();
 
         let (m, s) = (
             all_archivable(&mem, now).await,
@@ -392,29 +389,29 @@ fn the_archive_takes_only_old_events_and_never_a_tasks_newest() {
                 (t.id.clone(), t.position.task_rev.get(), t.position.seq)
             })
             .collect();
-        // t1's one event is its newest; t3's young edit keeps its old creation archivable;
-        // t5's at the cut-off and 1 ms inside it stay; t6's rev 2 is older by `at` than its
-        // rev 1 (the clock stepped back), and stays as the newest by place.
+        // t1's one event is its newest. t2's creation stays as the only record of its
+        // status, and its last edit as its newest. t3's young close keeps its old creation
+        // archivable. t4's reopen stays as the newest record of its status, with the note
+        // after it. t5's at the cut-off and 1 ms inside it stay. t6's rev 2 is older by `at`
+        // than its rev 1 (the clock stepped back), and stays as the newest by place.
         assert_eq!(
             places,
             BTreeSet::from([
-                (t2.clone(), 1, 0),
+                (t2.clone(), 2, 0),
                 (t3.clone(), 1, 0),
                 (t4.clone(), 1, 0),
                 (t4.clone(), 2, 0),
-                (t4.clone(), 3, 0),
                 (t5.clone(), 1, 0),
                 (t6.clone(), 1, 0),
             ])
         );
 
-        let refusals = [t1.clone(), t5.clone(), t6.clone()];
-        mem.check_refusals(now, &refusals).await;
-        surreal.check_refusals(now, &refusals).await;
+        mem.check_refusals(now, &tasks).await;
+        surreal.check_refusals(now, &tasks).await;
 
         // Page by page, as the job does, and again after a crash: nothing is deleted twice.
-        assert_eq!(mem.drain(now).await, 7);
-        assert_eq!(surreal.drain(now).await, 7);
+        assert_eq!(mem.drain(now).await, 6);
+        assert_eq!(surreal.drain(now).await, 6);
         assert_newest_kept(&mem, &tasks).await;
         assert_newest_kept(&surreal, &tasks).await;
         for id in &tasks {
@@ -450,11 +447,19 @@ impl<S: Store> Probe for S {
         tasks: &'a [TaskId],
     ) -> core::pin::Pin<Box<dyn core::future::Future<Output = ()> + 'a>> {
         Box::pin(async move {
-            let [t1, t5, t6] = tasks else { unreachable!() };
+            let [t1, t2, _, t4, t5, t6] = tasks else {
+                unreachable!()
+            };
             let old = all_archivable(self, now).await.events[0].id.clone();
             // A task's only event, old as it is, is its newest.
             let t1_only = self.events(t1).await.unwrap()[0].id.clone();
             assert_retained(self, now, &[old.clone(), t1_only.clone()], &t1_only).await;
+            // The newest record of a task's status, with later events after it: t2's
+            // creation, before two edits, and t4's reopen, before its note.
+            for (task, at) in [(t2, 0), (t4, 2)] {
+                let record = self.events(task).await.unwrap()[at].id.clone();
+                assert_retained(self, now, &[old.clone(), record.clone()], &record).await;
+            }
             // At the cut-off, and 1 ms inside the retention.
             let t5_events = self.events(t5).await.unwrap();
             for young in &t5_events[1..3] {
@@ -528,10 +533,13 @@ fn archive_steps(cutoff: &str, ids: &str) -> String {
     )
 }
 
-/// `edge` is exactly at a fixed instant, `young` inside the retention by any clock, `old`
-/// and `old2` past it. Task uwb-1 has an old event at rev 10 and its newest, just as old, at
-/// rev 11.
-async fn guard_fixture(server: &ScratchServer, musterd: &Login) {
+/// A cut-off the guard takes: past the retention, by well under its minute.
+const RECENT: &str = "time::now() - 365d - 1s";
+
+/// `edge` is exactly at the instant returned, just past the retention, `young` inside it by
+/// any clock, `old` and `old2` well past it. Task uwb-1 has an old event at rev 10 and its
+/// newest, just as old, at rev 11.
+async fn guard_fixture(server: &ScratchServer, musterd: &Login) -> String {
     let store = SurrealStore::open(as_user(server, musterd)).await.unwrap();
     let mut w = Writer::new();
     let p = key("uwb");
@@ -548,12 +556,18 @@ async fn guard_fixture(server: &ScratchServer, musterd: &Login) {
             .unwrap(),
     );
     create_at(&store, &mut w, &p, "kept", now).await;
+    let edge = format!(
+        "d'{}'",
+        event_archive_cutoff(now)
+            .checked_sub(SignedDuration::from_secs(1))
+            .unwrap()
+    );
     let task = ", task = task:['uwb', 1], task_seq = 0, task_rev =";
     let mut setup = String::new();
     for (id, at, place) in [
         ("old", "time::now() - 400d", String::new()),
         ("old2", "time::now() - 400d", String::new()),
-        ("edge", "d'2020-06-01T00:00:00Z'", String::new()),
+        ("edge", edge.as_str(), String::new()),
         ("young", "time::now() - 364d", String::new()),
         ("rev10", "time::now() - 400d", format!("{task} 10")),
         ("rev11", "time::now() - 400d", format!("{task} 11")),
@@ -566,6 +580,7 @@ async fn guard_fixture(server: &ScratchServer, musterd: &Login) {
         .unwrap();
     }
     server.sql_as(musterd, &setup).await.unwrap();
+    edge
 }
 
 /// The guard allows the archive's delete and nothing else, against a real server, as
@@ -583,7 +598,7 @@ fn the_guard_allows_only_the_archives_delete() {
         let musterd = server.musterd().unwrap().clone();
         let sql = async |q: String| server.sql_as(&musterd, &q).await;
 
-        guard_fixture(&server, &musterd).await;
+        let edge = guard_fixture(&server, &musterd).await;
 
         // Any other delete of an event is refused, old as it is.
         for delete in [
@@ -597,26 +612,19 @@ fn the_guard_allows_only_the_archives_delete() {
         refused(sql("UPDATE event:old SET verb = 'closed'".to_owned()).await);
 
         // The archive's delete of an event 1 ms inside its cut-off, or at it, is refused.
-        refused(sql(archive_steps("d'2020-06-01T00:00:00Z' - 1ms", "event:edge")).await);
-        refused(sql(archive_steps("d'2020-06-01T00:00:00Z'", "event:edge")).await);
+        refused(sql(archive_steps(&format!("{edge} - 1ms"), "event:edge")).await);
+        refused(sql(archive_steps(&edge, "event:edge")).await);
         // A cut-off from a clock ahead of the database's isn't past its retention: refused.
         refused(sql(archive_steps("time::now() - 364d", "event:old")).await);
+        // Nor is one a minute or more past it: the clocks are a minute apart, or the marker
+        // is stale.
+        for stale in ["time::now() - 365d - 1m", "time::now() - 366d"] {
+            refused(sql(archive_steps(stale, "event:old")).await);
+        }
         // A young event refuses the whole delete, with the old event beside it.
-        refused(
-            sql(archive_steps(
-                "time::now() - 399d",
-                "event:old, event:young",
-            ))
-            .await,
-        );
+        refused(sql(archive_steps(RECENT, "event:old, event:young")).await);
         // A task's newest event is refused, and so is the delete that holds it.
-        refused(
-            sql(archive_steps(
-                "time::now() - 366d",
-                "event:rev10, event:rev11",
-            ))
-            .await,
-        );
+        refused(sql(archive_steps(RECENT, "event:rev10, event:rev11")).await);
         let left = server
             .sql(
                 "SELECT VALUE record::id(id) FROM event WHERE task_rev != 1 ORDER BY id; \
@@ -632,14 +640,12 @@ fn the_guard_allows_only_the_archives_delete() {
 
         // The archive's delete, 1 ms past the edge, takes old events that aren't a task's
         // newest, and leaves no marker.
+        sql(archive_delete(&format!("{edge} + 1ms"), "event:edge"))
+            .await
+            .unwrap();
+        // 50 s past the retention is inside the guard's minute.
         sql(archive_delete(
-            "d'2020-06-01T00:00:00Z' + 1ms",
-            "event:edge",
-        ))
-        .await
-        .unwrap();
-        sql(archive_delete(
-            "time::now() - 366d",
+            "time::now() - 365d - 50s",
             "event:old, event:rev10",
         ))
         .await
@@ -658,9 +664,7 @@ fn the_guard_allows_only_the_archives_delete() {
         sql("CREATE event_archive:run SET cutoff = time::now() - 400d".to_owned())
             .await
             .unwrap();
-        let err = sql(archive_delete("time::now() - 366d", "event:old2"))
-            .await
-            .unwrap_err();
+        let err = sql(archive_delete(RECENT, "event:old2")).await.unwrap_err();
         let SurrealError::Query { reported, .. } = err else {
             panic!("{err:?}");
         };
@@ -689,32 +693,177 @@ fn the_store_archives_through_the_guard_on_a_server() {
             .await
             .unwrap();
 
-        let now: Timestamp = "2025-06-01T12:00:00Z".parse().unwrap();
+        let now = Timestamp::now();
         let tasks = seed_archive_fixture(&store, now).await;
         server
             .sql_as(
                 &musterd,
                 "CREATE event:orphan SET actor = 'admin', machine = 'musterd', \
-                 verb = 'expired', at = d'2024-01-01T00:00:00Z';",
+                 verb = 'expired', at = time::now() - 700d;",
             )
             .await
             .unwrap();
 
-        store
-            .check_refusals(now, &[tasks[0].clone(), tasks[4].clone(), tasks[5].clone()])
-            .await;
+        store.check_refusals(now, &tasks).await;
         let all = all_archivable(&store, now).await;
         assert!(all.events.iter().any(|e| e.id.as_str() == "orphan"));
-        assert_eq!(store.drain(now).await, 8);
+        assert_eq!(store.drain(now).await, 7);
         assert_newest_kept(&store, &tasks).await;
         let marker = server.sql("SELECT * FROM event_archive").await.unwrap();
         assert_eq!(marker[0], json!([]));
     });
 }
 
+/// The newest event of each verb that records a status is kept though a later event is about
+/// its task; any other verb's is archived. The guard and the store's selection agree, verb by
+/// verb.
+#[test]
+fn the_archive_keeps_each_tasks_newest_status_event() {
+    run(|| async {
+        let Some(server) = ScratchServer::start_or_skip(Storage::Memory).await else {
+            return;
+        };
+        let admin = Connection::open(&as_user(&server, server.muster_admin().unwrap()))
+            .await
+            .unwrap();
+        let _ = migrate::migrate(&admin).await.unwrap();
+        let musterd = server.musterd().unwrap().clone();
+        let store = SurrealStore::open(as_user(&server, &musterd))
+            .await
+            .unwrap();
+
+        // One task per verb: an old event of that verb, `e0` on, then an old edit.
+        let verbs = [
+            "created",
+            "claimed",
+            "revived",
+            "released",
+            "expired",
+            "closed",
+            "blocked",
+            "unblocked",
+            "reopened",
+            "edited",
+            "deferred",
+            "linked",
+            "unlinked",
+            "note_added",
+        ];
+        let mut setup = String::new();
+        for (n, verb) in verbs.iter().enumerate() {
+            for (rev, id, verb) in [
+                (1, format!("e{n}"), *verb),
+                (2, format!("later{n}"), "edited"),
+            ] {
+                write!(
+                    setup,
+                    "CREATE event:{id} SET actor = 'admin', machine = 'musterd', \
+                     verb = '{verb}', at = time::now() - 400d, task = task:['uwb', {}], \
+                     task_seq = 0, task_rev = {rev};",
+                    n + 1
+                )
+                .unwrap();
+            }
+        }
+        server.sql_as(&musterd, &setup).await.unwrap();
+        let status: Vec<bool> = verbs
+            .iter()
+            .map(|verb| {
+                serde_json::from_value::<EventVerb>(json!(verb))
+                    .unwrap()
+                    .records_status()
+            })
+            .collect();
+        assert_eq!(status, [[true; 9].as_slice(), &[false; 5]].concat());
+
+        let now = Timestamp::now();
+        let selected: BTreeSet<String> = all_archivable(&store, now)
+            .await
+            .events
+            .iter()
+            .map(|e| e.id.as_str().to_owned())
+            .collect();
+        let taken: BTreeSet<String> = (9..verbs.len()).map(|n| format!("e{n}")).collect();
+        assert_eq!(selected, taken);
+        for (n, records_status) in status.into_iter().enumerate() {
+            let record = format!("event:e{n}");
+            if records_status {
+                let id = EventId::new(format!("e{n}")).unwrap();
+                assert_retained(&store, now, core::slice::from_ref(&id), &id).await;
+                refused(
+                    server
+                        .sql_as(&musterd, &archive_steps(RECENT, &record))
+                        .await,
+                );
+            } else {
+                server
+                    .sql_as(&musterd, &archive_delete(RECENT, &record))
+                    .await
+                    .unwrap();
+            }
+        }
+
+        // Once a later event records the status, the older record is archived.
+        server
+            .sql_as(
+                &musterd,
+                "CREATE event:reclosed SET actor = 'admin', machine = 'musterd', \
+                 verb = 'closed', at = time::now() - 400d, task = task:['uwb', 1], \
+                 task_seq = 0, task_rev = 3;",
+            )
+            .await
+            .unwrap();
+        let ids = ["e0", "later0"].map(|id| EventId::new(id).unwrap());
+        assert_eq!(store.delete_archived_events(now, &ids).await.unwrap(), 2);
+    });
+}
+
+/// The store's delete refuses, as errors that ask for a person (exit 9), a clock of
+/// `musterd`'s that is ahead of SurrealDB's or a minute or more behind it.
+#[test]
+fn the_stores_delete_refuses_clocks_that_disagree() {
+    run(|| async {
+        let Some(server) = ScratchServer::start_or_skip(Storage::Memory).await else {
+            return;
+        };
+        let admin = Connection::open(&as_user(&server, server.muster_admin().unwrap()))
+            .await
+            .unwrap();
+        let _ = migrate::migrate(&admin).await.unwrap();
+        let musterd = server.musterd().unwrap().clone();
+        guard_fixture(&server, &musterd).await;
+        let store = SurrealStore::open(as_user(&server, &musterd))
+            .await
+            .unwrap();
+        let old = [EventId::new("old").unwrap()];
+        let skewed = |secs: i64| {
+            Timestamp::now()
+                .checked_add(SignedDuration::from_secs(secs))
+                .unwrap()
+        };
+
+        for secs in [3600, 5, -61, -3600] {
+            let err = store
+                .delete_archived_events(skewed(secs), &old)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, StoreError::ArchiveClock), "{secs}: {err:?}");
+            assert_eq!(err.exit_code(), ExitCode::Internal);
+        }
+        // 50 s behind is inside the allowance, and nothing above deleted the event.
+        assert_eq!(
+            store
+                .delete_archived_events(skewed(-50), &old)
+                .await
+                .unwrap(),
+            1
+        );
+    });
+}
+
 /// The store's own delete fails on a marker some other write left committed, deleting
-/// nothing and leaving the marker for someone to look at: it creates the marker, so it never
-/// reuses one.
+/// nothing and leaving the marker for someone to look at (exit 9): it creates the marker, so
+/// it never reuses one.
 #[test]
 fn the_stores_delete_fails_on_a_committed_marker() {
     run(|| async {
@@ -743,7 +892,8 @@ fn the_stores_delete_fails_on_a_committed_marker() {
             .delete_archived_events(Timestamp::now(), &[old])
             .await
             .unwrap_err();
-        assert!(format!("{err:?}").contains("already exists"), "{err:?}");
+        assert!(matches!(err, StoreError::ArchiveMarkerLeft), "{err:?}");
+        assert_eq!(err.exit_code(), ExitCode::Internal);
         let left = server
             .sql(
                 "SELECT VALUE record::id(id) FROM event:old; \
@@ -753,6 +903,46 @@ fn the_stores_delete_fails_on_a_committed_marker() {
             .unwrap();
         assert_eq!(left[0], json!(["old"]));
         assert_eq!(left[1], json!(["run"]));
+    });
+}
+
+/// A marker some other write left committed opens plain deletes only while its cut-off is
+/// within the minute the guard allows past the retention.
+#[test]
+fn a_stale_committed_marker_opens_no_delete() {
+    run(|| async {
+        let Some(server) = ScratchServer::start_or_skip(Storage::Memory).await else {
+            return;
+        };
+        let admin = Connection::open(&as_user(&server, server.muster_admin().unwrap()))
+            .await
+            .unwrap();
+        let _ = migrate::migrate(&admin).await.unwrap();
+        let musterd = server.musterd().unwrap().clone();
+        guard_fixture(&server, &musterd).await;
+        let sql = async |q: &str| server.sql_as(&musterd, q).await;
+
+        for stale in [
+            "time::now() - 365d - 1m",
+            "time::now() - 365d - 2m",
+            "time::now() - 399d",
+        ] {
+            sql(&format!("UPSERT event_archive:run SET cutoff = {stale}"))
+                .await
+                .unwrap();
+            refused(sql("DELETE event:old").await);
+        }
+        let left = server
+            .sql("SELECT VALUE record::id(id) FROM event:old")
+            .await
+            .unwrap();
+        assert_eq!(left[0], json!(["old"]));
+
+        // Inside the minute the same delete goes through: what the allowance costs.
+        sql("UPSERT event_archive:run SET cutoff = time::now() - 365d - 50s")
+            .await
+            .unwrap();
+        sql("DELETE event:old").await.unwrap();
     });
 }
 

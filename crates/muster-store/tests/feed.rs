@@ -250,7 +250,7 @@ fn commits_without_events_and_events_without_tasks_are_fed_as_they_are() {
             .unwrap();
         server
             .sql(
-                "BEGIN; CREATE event_archive:run SET cutoff = time::now() - 366d; \
+                "BEGIN; CREATE event_archive:run SET cutoff = time::now() - 365d - 1s; \
                  DELETE event:old; DELETE event_archive:run; COMMIT;",
             )
             .await

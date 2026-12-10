@@ -840,9 +840,19 @@ fn drift_cases() -> Vec<DriftCase> {
             "DEFINE EVENT append_only ON event WHEN $event = 'UPDATE' OR ($event = 'DELETE' AND \
              !($before.at < event_archive:run.cutoff \
              AND event_archive:run.cutoff <= time::now() - 365d \
-             AND ($before.task = NONE OR (SELECT VALUE id FROM event WHERE task = $before.task \
+             AND event_archive:run.cutoff > time::now() - 365d - 1m \
+             AND ($before.task = NONE OR (\
+             (SELECT VALUE id FROM event WHERE task = $before.task \
              AND (task_rev > $before.task_rev \
-             OR (task_rev = $before.task_rev AND task_seq > $before.task_seq)) LIMIT 1) != []))) \
+             OR (task_rev = $before.task_rev AND task_seq > $before.task_seq)) LIMIT 1) != [] \
+             AND ($before.verb NOT IN ['created', 'claimed', 'revived', 'released', 'expired', \
+             'closed', 'blocked', 'unblocked', 'reopened'] \
+             OR (SELECT VALUE id FROM event WHERE task = $before.task \
+             AND verb IN ['created', 'claimed', 'revived', 'released', 'expired', 'closed', \
+             'blocked', 'unblocked', 'reopened'] \
+             AND (task_rev > $before.task_rev \
+             OR (task_rev = $before.task_rev AND task_seq > $before.task_seq)) LIMIT 1) \
+             != []))))) \
              THEN { THROW 'events are append-only' }",
             DefinitionKind::Event,
             Some("event"),
