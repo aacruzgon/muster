@@ -23,6 +23,7 @@
 //! in a field are then exactly the rows the field's subquery returns.
 
 use core::num::NonZeroU32;
+use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::Timestamp;
@@ -146,7 +147,14 @@ const WORDS_PER_MASK: usize = 20;
 /// added in that order (and 4.0.1's scores are `f32` values widened, so a few of them sum
 /// exactly in any order). `found` breaks ties: a task's id sorts as `TaskId` does, by project
 /// key, then number.
-fn ranked(words: usize, project: Option<&ProjectKey>) -> Stmt {
+///
+/// `TIMEOUT` bounds the statement on the server by the store call's own deadline (`bound`, the
+/// transaction timeout): cancelling a transaction that ran out of time doesn't stop a statement
+/// SurrealDB is still running, and this one reads every hit before it answers, so without it a
+/// search the store had given up on kept a core and its hits in SurrealDB. Under 8 concurrent
+/// searches across 100,000 tasks such searches piled up, past 2.5 GB, until none answered in
+/// time (#122). The store's own deadline still fires first, as the statement starts after it.
+fn ranked(words: usize, project: Option<&ProjectKey>, bound: Duration) -> Stmt {
     // A project's tasks through `task_status`, whose first field is the project, and its
     // notes through `note_task`: the note's task lies between `task:[key, 0]` and
     // `task:[key, 2^32]`, which holds exactly the project's tasks, since a task number is a
@@ -216,8 +224,9 @@ fn ranked(words: usize, project: Option<&ProjectKey>) -> Stmt {
     let sql = format!(
         "SELECT found, score, [{listed}] AS masks FROM \
          (SELECT found, math::sum(score) AS score, {sums} FROM {} GROUP BY found) \
-         WHERE {every_word} ORDER BY score DESC, found ASC LIMIT $limit",
-        sources.join(", ")
+         WHERE {every_word} ORDER BY score DESC, found ASC LIMIT $limit TIMEOUT {}ms",
+        sources.join(", "),
+        bound.as_millis().max(1)
     );
     let stmt = Stmt::composed(sql);
     match project {
@@ -323,7 +332,7 @@ pub(crate) async fn search(
                 if words.is_empty() {
                     return Ok(Vec::new());
                 }
-                let stmt = ranked(words.len(), project)
+                let stmt = ranked(words.len(), project, store.transaction_timeout())
                     .bind(WORDS, words)
                     .bind(LIMIT, i64::from(limit.get()));
                 let rows: Vec<RankedRow> = tx.run(stmt).await?.take(0)?;

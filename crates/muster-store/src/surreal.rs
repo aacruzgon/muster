@@ -1407,6 +1407,12 @@ impl SurrealStore {
         }
     }
 
+    /// How long one store call may take ([`ConnectOptions::transaction_timeout`]), for a
+    /// statement to bound itself on the server too (`feed::ranked`'s `TIMEOUT`).
+    pub(crate) fn transaction_timeout(&self) -> Duration {
+        self.shared.options.transaction_timeout
+    }
+
     /// A new call's deadline.
     fn deadline(&self) -> Deadline {
         Deadline::starting_now(self.shared.options.transaction_timeout)

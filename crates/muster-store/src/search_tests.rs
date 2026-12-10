@@ -217,7 +217,7 @@ async fn new_scores(
         .read(|tx| async move {
             let result = async {
                 let words = words(&tx, text).await?;
-                let stmt = ranked(words.len(), project)
+                let stmt = ranked(words.len(), project, store.transaction_timeout())
                     .bind(WORDS, words)
                     .bind(LIMIT, i64::from(limit.get()));
                 let rows: Vec<ScoredRow> = tx.run(stmt).await?.take(0)?;
@@ -501,9 +501,11 @@ fn the_ranked_statement_answers_as_the_per_word_reads_did() {
     });
 }
 
-/// The statement ranks and cuts in the database: its plan ends in a `Limit` over a `Sort`, every
+/// The statement ranks and cuts in the database: its plan ends in a `Limit` over a `Sort`, under
+/// the store call's bound (`TIMEOUT`), every
 /// field is read through its full-text index, a project's through its index range too, and no
-/// table is scanned; and it returns `$limit` rows however many tasks match.
+/// table is scanned; it returns `$limit` rows however many tasks match; and the server stops it
+/// at its bound.
 #[test]
 fn the_ranked_statement_reads_through_the_indexes_and_returns_only_the_limit() {
     run(|| async {
@@ -519,21 +521,25 @@ fn the_ranked_statement_reads_through_the_indexes_and_returns_only_the_limit() {
         ] {
             for project in [None, Some(&first)] {
                 let stmt = || {
-                    ranked(words.len(), project)
+                    ranked(words.len(), project, store.transaction_timeout())
                         .bind(WORDS, words.clone())
                         .bind(LIMIT, 3_i64)
                 };
                 let context = format!("{words:?} in {project:?}");
                 let plan = conn.explain(stmt()).await;
                 let lines: Vec<&str> = plan.lines().map(str::trim_start).collect();
-                assert!(lines[0].starts_with("SelectProject "), "{context}:\n{plan}");
                 assert!(
-                    lines[1].starts_with("Limit ") && lines[1].contains("[limit: $limit]"),
+                    lines[0].starts_with("Timeout ") && lines[0].contains("[timeout: 2s]"),
+                    "{context}:\n{plan}"
+                );
+                assert!(lines[1].starts_with("SelectProject "), "{context}:\n{plan}");
+                assert!(
+                    lines[2].starts_with("Limit ") && lines[2].contains("[limit: $limit]"),
                     "{context}:\n{plan}"
                 );
                 assert!(
-                    lines[2].starts_with("Sort ")
-                        && lines[2].contains("[sort_keys: score DESC, found ASC]"),
+                    lines[3].starts_with("Sort ")
+                        && lines[3].contains("[sort_keys: score DESC, found ASC]"),
                     "{context}:\n{plan}"
                 );
                 assert!(!plan.contains("TableScan"), "{context}:\n{plan}");
@@ -562,12 +568,21 @@ fn the_ranked_statement_reads_through_the_indexes_and_returns_only_the_limit() {
                 // `the` and `relay` are in much of the corpus: more tasks than the limit.
                 let rows: Vec<ScoredRow> = conn.run(stmt()).await.unwrap().take(0).unwrap();
                 assert_eq!(rows.len(), 3, "{context}");
-                let all = ranked(words.len(), project)
+                let all = ranked(words.len(), project, store.transaction_timeout())
                     .bind(WORDS, words.clone())
                     .bind(LIMIT, i64::from(u32::MAX));
                 let every: Vec<ScoredRow> = conn.run(all).await.unwrap().take(0).unwrap();
                 assert!(every.len() > 3, "{context}: {}", every.len());
             }
         }
+
+        // The statement carries its own bound: SurrealDB stops it there, as it doesn't when
+        // the store cancels a transaction that ran out of time.
+        let words = vec!["relay", "the", "radio"];
+        let bounded = ranked(words.len(), None, core::time::Duration::from_millis(1))
+            .bind(WORDS, words)
+            .bind(LIMIT, 3_i64);
+        let refused = conn.run(bounded).await.unwrap_err().to_string();
+        assert!(refused.contains("timeout"), "{refused}");
     });
 }
