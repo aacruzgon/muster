@@ -203,7 +203,7 @@ fi
 
 say "4. SurrealDB $SURREAL_VERSION, its wrapper and muster-surreal.service"
 SURREAL_BIN="/opt/muster/surreal-$SURREAL_VERSION"
-if [[ -x "$SURREAL_BIN" ]] && "$SURREAL_BIN" version 2>/dev/null | grep -q "^$SURREAL_VERSION "; then
+if [[ -x "$SURREAL_BIN" ]] && grep -q "^$SURREAL_VERSION " <<<"$("$SURREAL_BIN" version 2>/dev/null)"; then
   note "$SURREAL_BIN is $SURREAL_VERSION"
 elif ((DRY_RUN)); then
   printf '   [dry run] download %s, check its SHA-256 %s and install its surreal as %s\n' \
@@ -337,7 +337,7 @@ fi
 say "Done. Left to you:"
 if [[ -e "$CONF/mac.token" ]] || ((DRY_RUN)); then
   note "- move the Mac's token: on the Mac,"
-  note "    scp $TARGET_USER@acruzdebian:.config/muster/mac.token ~/.config/muster/token && chmod 600 ~/.config/muster/token"
+  note "    mkdir -p -m 700 ~/.config/muster && scp $TARGET_USER@acruzdebian:.config/muster/mac.token ~/.config/muster/token && chmod 600 ~/.config/muster/token"
   note "  then delete it here: rm $CONF/mac.token"
 fi
 note "- in the Tailscale admin console, disable key expiry for acruzdebian and alans-macbook-pro-1"

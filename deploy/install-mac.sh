@@ -83,7 +83,7 @@ password_file() {
 ((DRY_RUN)) && echo "Dry run: nothing is changed."
 
 say "1. SurrealDB $SURREAL_VERSION and the shims"
-if [[ -x "$SURREAL_BIN" ]] && "$SURREAL_BIN" version 2>/dev/null | grep -q "^$SURREAL_VERSION "; then
+if [[ -x "$SURREAL_BIN" ]] && grep -q "^$SURREAL_VERSION " <<<"$("$SURREAL_BIN" version 2>/dev/null)"; then
   note "$SURREAL_BIN is $SURREAL_VERSION"
 elif ((DRY_RUN)); then
   printf '   [dry run] download %s, check its SHA-256 %s and install its surreal as %s\n' \
