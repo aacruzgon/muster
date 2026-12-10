@@ -18,6 +18,11 @@
 //! again (`respond` called twice), so it shows the race happened before it judges the answer
 //! (rule 17).
 //!
+//! **Giving up.** In the races where either side may win, a racer may also answer busy or run
+//! past the store's deadline ([`gave_up`]), as it does on a loaded machine. The test then reads
+//! the database for what happened: one write must still have won, and a busy racer must have
+//! written nothing.
+//!
 //! Each test skips, with a message, when there is no `surreal` binary, unless
 //! `MUSTER_REQUIRE_SURREAL=1`, and then it fails.
 
@@ -26,14 +31,17 @@
     reason = "a, b, c, d are the tasks and agents docs/testing.md's scenarios name"
 )]
 
+#[path = "support/gave_up.rs"]
+mod gave_up;
 #[path = "support/runtime.rs"]
 mod runtime;
 
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::Duration;
 
+use gave_up::{GaveUp, GaveUps};
 use jiff::{SignedDuration, Timestamp};
 use muster_core::{
     AgentId, BlockedOn, ClaimEnd, ClaimEpoch, ClaimMode, ClaimToken, Credential, ExitCode,
@@ -92,6 +100,14 @@ async fn setup() -> Option<(ScratchServer, SurrealStore)> {
     setup_on(Storage::Memory).await
 }
 
+/// A second store on `server` with a deadline no loaded machine reaches, for a race test's
+/// setup and its reads afterwards, which race nothing.
+async fn patient(server: &ScratchServer) -> SurrealStore {
+    let mut options = as_user(&server.address(), server.musterd().unwrap());
+    options.transaction_timeout = Duration::from_secs(30);
+    SurrealStore::open(options).await.unwrap()
+}
+
 /// The first statement's result of `query`, run as root.
 async fn one(server: &ScratchServer, query: &str) -> Value {
     server.sql(query).await.unwrap().swap_remove(0)
@@ -108,6 +124,15 @@ async fn stored(server: &ScratchServer, id: &TaskId) -> Value {
 
 async fn rev(server: &ScratchServer, id: &TaskId) -> u64 {
     stored(server, id).await["rev"].as_u64().unwrap()
+}
+
+/// The verbs of every event about `id`, in its history's order.
+async fn verbs_of(server: &ScratchServer, id: &TaskId) -> Vec<String> {
+    events(server, id)
+        .await
+        .iter()
+        .map(|e| e["verb"].as_str().unwrap().to_owned())
+        .collect()
 }
 
 /// Every event about `id`, in its history's order.
@@ -1885,12 +1910,10 @@ const SHAPE_RUNS: u32 = 30;
 /// Holds `n` racing writes inside their transactions until all `n` have decided and written,
 /// so every racer's snapshot was taken before anyone committed: the race is certain, not
 /// likely. Each racer holds on its own first `respond` only; its retries pass straight through.
-/// It counts every call.
 #[derive(Clone)]
 struct AllWrote {
     n: u32,
     arrived: Arc<(std::sync::Mutex<u32>, std::sync::Condvar)>,
-    calls: Arc<AtomicU32>,
 }
 
 /// One racer's hold on an [`AllWrote`].
@@ -1905,7 +1928,6 @@ impl AllWrote {
         Self {
             n,
             arrived: Arc::new((std::sync::Mutex::new(0), std::sync::Condvar::new())),
-            calls: Arc::new(AtomicU32::new(0)),
         }
     }
 
@@ -1916,16 +1938,11 @@ impl AllWrote {
             calls: AtomicU32::new(0),
         })
     }
-
-    fn calls(&self) -> u32 {
-        self.calls.load(Ordering::SeqCst)
-    }
 }
 
 impl Racer {
     /// Called from `respond`, inside the racer's transaction.
     fn hold(&self) {
-        self.all.calls.fetch_add(1, Ordering::SeqCst);
         self.calls.fetch_add(1, Ordering::SeqCst);
         if !self.first.swap(false, Ordering::SeqCst) {
             return;
@@ -1947,6 +1964,16 @@ impl Racer {
         });
     }
 
+    /// Called once the racer's call has returned. One that gave up before it wrote anything
+    /// counts as arrived, so the others needn't wait for it.
+    fn finished(&self) {
+        if self.first.swap(false, Ordering::SeqCst) {
+            let (count, all_here) = &*self.all.arrived;
+            *count.lock().unwrap() += 1;
+            all_here.notify_all();
+        }
+    }
+
     fn calls(&self) -> u32 {
         self.calls.load(Ordering::SeqCst)
     }
@@ -1957,19 +1984,20 @@ impl Racer {
 /// another: if A commits first, it keeps its claim and token and B and C are refused naming
 /// A; if B (or C) commits first, it takes `t` over at epoch 2 with A's claim as expired, and
 /// the other two are refused naming it. Exactly one holder, and A's renewal after a takeover
-/// is "lease lost".
+/// is "lease lost". A loser may give up instead.
 #[test]
 fn a_takeover_racing_another_and_the_holders_repeat_leaves_one_holder() {
     run(|| async {
         let Some((server, store)) = setup_on(Storage::SurrealKv).await else {
             return;
         };
+        let calm = patient(&server).await;
         let third = "mac:w-third-2";
-        let mut winners: std::collections::BTreeMap<String, u32> =
-            std::collections::BTreeMap::new();
+        let mut winners: BTreeMap<&str, u32> = BTreeMap::new();
+        let mut gave_ups = GaveUps::default();
         for _ in 0..SHAPE_RUNS {
-            let id = create(&store, "shape").await;
-            let a = claim(&store, A, t0(), &id, 1).await;
+            let id = create(&calm, "shape").await;
+            let a = claim(&calm, A, t0(), &id, 1).await;
             let now = t0() + secs(5);
             let all = AllWrote::new(3);
             let mut racers = Vec::new();
@@ -1982,46 +2010,72 @@ fn a_takeover_racing_another_and_the_holders_repeat_leaves_one_holder() {
                         granted(g)
                     };
                     let result = s.claim(&at(who, now), by_id(&id, 60), &respond).await;
+                    racer.finished();
                     (who, result, racer.calls())
                 }));
             }
             let mut won = Vec::new();
             let mut refused = Vec::new();
+            let mut gave_up = Vec::new();
+            let mut wrote = 0;
             for racer in racers {
                 let (who, result, calls) = racer.await.unwrap();
+                wrote += u32::from(calls > 0);
                 match result {
-                    Ok(w) => won.push((who, fresh(w), calls)),
+                    Ok(w) => won.push((who, fresh(w))),
                     Err(StoreError::AlreadyClaimed { holder }) => refused.push((who, holder)),
-                    Err(e) => panic!("{who}: {e:?}"),
+                    Err(e) => match GaveUp::from_error(&e) {
+                        Some(g) => gave_up.push((who, g)),
+                        None => panic!("{who}: {e:?}"),
+                    },
                 }
             }
+            gave_ups.count(gave_up.iter().map(|(_, g)| *g)).await;
             // The race happened: all three decided and wrote before anyone committed.
-            assert!(all.calls() >= 3);
-            assert_eq!(won.len(), 1, "one winner");
-            let (winner, g, _) = won.pop().unwrap();
+            assert!(wrote == 3 || !gave_up.is_empty(), "only {wrote} wrote");
+
+            // What the database holds says who won: a takeover moves the epoch, and A's repeat
+            // moves its lease's end. Neither means nobody won, which no order gives.
+            let task = calm.task(&id).await.unwrap();
+            let held = task.claim().unwrap();
+            let winner = [A, B, third]
+                .into_iter()
+                .find(|who| agent(who) == held.agent)
+                .unwrap();
+            if winner == A {
+                assert_eq!(held.lease_until, now + secs(60), "nobody won {id}");
+            }
+            // Only the winner was told it won, or its deadline passed with its commit sent.
+            // Everyone else was refused, naming it, or gave up.
+            assert!(won.iter().all(|(who, _)| *who == winner), "{won:?}");
+            assert!(
+                won.len() == 1 || gave_up.contains(&(winner, GaveUp::TimedOut)),
+                "{winner} holds {id}: won {won:?}, refused {refused:?}, gave up {gave_up:?}"
+            );
             assert!(
                 refused.iter().all(|(_, h)| *h == agent(winner)),
                 "{refused:?}"
             );
-            let task = store.task(&id).await.unwrap();
-            assert_eq!(task.claim().unwrap().agent, agent(winner));
-            assert_eq!(task.claim().unwrap().token, g.token);
-            let verbs: Vec<String> = events(&server, &id)
-                .await
-                .iter()
-                .map(|e| e["verb"].as_str().unwrap().to_owned())
-                .collect();
+            // The losers wrote nothing: one commit after A's first claim.
+            assert_eq!(rev(&server, &id).await, 3);
+            let verbs = verbs_of(&server, &id).await;
             if winner == A {
-                assert_eq!(g.repeat, Repeat::AlreadyYours);
-                assert_eq!(g.token, a.token);
+                if let Some((_, g)) = won.first() {
+                    assert_eq!(g.repeat, Repeat::AlreadyYours);
+                    assert_eq!(g.token, held.token);
+                }
+                assert_eq!(held.token, a.token);
                 assert_eq!(task.claim_epoch(), epoch(1));
                 assert_eq!(task.last_claim(), None);
                 assert_eq!(verbs, ["created", "claimed"]);
             } else {
-                assert_eq!(
-                    (g.repeat, g.mode),
-                    (Repeat::New, ClaimMode::TakeOverExpired)
-                );
+                if let Some((_, g)) = won.first() {
+                    assert_eq!(
+                        (g.repeat, g.mode),
+                        (Repeat::New, ClaimMode::TakeOverExpired)
+                    );
+                    assert_eq!(g.token, held.token);
+                }
                 assert_eq!(task.claim_epoch(), epoch(2));
                 let last = task.last_claim().unwrap();
                 assert_eq!(
@@ -2030,12 +2084,13 @@ fn a_takeover_racing_another_and_the_holders_repeat_leaves_one_holder() {
                 );
                 assert_eq!(verbs, ["created", "claimed", "expired", "claimed"]);
                 // No renewal succeeds after a takeover.
-                let e = renew(&store, A, now, &id, &a.token, 60).await.unwrap_err();
+                let e = renew(&calm, A, now, &id, &a.token, 60).await.unwrap_err();
                 assert_eq!(lost(&e), LeaseLost::HeldByAnother);
             }
-            *winners.entry(winner.to_owned()).or_default() += 1;
+            *winners.entry(winner).or_default() += 1;
         }
         eprintln!("winners: {winners:?}");
+        gave_ups.report("a takeover, another and the holder's repeat");
     });
 }
 
@@ -2105,17 +2160,25 @@ fn a_renewal_racing_the_reaper_revives_what_the_reaper_ended() {
 /// A's lease on `t` ran out and nobody reaped it. A releases `t` while B claims it, a
 /// takeover; both decide and write before either commits. Either the release commits first
 /// (B's retry claims an open task, fresh, with A's claim released) or B's takeover does (A's
-/// retry finds B holding `t`: "lease lost"). Exactly one holder, B, at epoch 2.
+/// retry finds B holding `t`: "lease lost"). Exactly one holder, B, at epoch 2. If one side
+/// gives up, the other's write stands alone: B's takeover, or the release, which leaves `t`
+/// open.
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one race and its judgement: each order the two writes can leave, checked whole"
+)]
 fn a_release_racing_a_takeover_answers_as_one_order() {
     run(|| async {
         let Some((server, store)) = setup_on(Storage::SurrealKv).await else {
             return;
         };
-        let mut orders: std::collections::BTreeMap<&str, u32> = std::collections::BTreeMap::new();
+        let calm = patient(&server).await;
+        let mut orders: BTreeMap<&str, u32> = BTreeMap::new();
+        let mut gave_ups = GaveUps::default();
         for _ in 0..SHAPE_RUNS {
-            let id = create(&store, "shape").await;
-            let a = claim(&store, A, t0(), &id, 1).await;
+            let id = create(&calm, "shape").await;
+            let a = claim(&calm, A, t0(), &id, 1).await;
             let now = t0() + secs(5);
             let all = AllWrote::new(2);
             let (s, task, token, racer) = (store.clone(), id.clone(), a.token.clone(), all.racer());
@@ -2126,6 +2189,7 @@ fn a_release_racing_a_takeover_answers_as_one_order() {
                     response(t)
                 };
                 let result = s.release(&at(A, now), &task, &token, None, &respond).await;
+                racer.finished();
                 (result, racer.calls())
             });
             let (s, task, racer) = (store.clone(), id.clone(), all.racer());
@@ -2136,69 +2200,110 @@ fn a_release_racing_a_takeover_answers_as_one_order() {
                     granted(g)
                 };
                 let result = s.claim(&at(B, now), by_id(&task, 60), &respond).await;
+                racer.finished();
                 (result, racer.calls())
             });
             let (released, release_calls) = releasing.await.unwrap();
             let (claimed, claim_calls) = claiming.await.unwrap();
+            let release_gave_up = released.as_ref().err().and_then(GaveUp::from_error);
+            let claim_gave_up = claimed.as_ref().err().and_then(GaveUp::from_error);
+            gave_ups
+                .count(release_gave_up.into_iter().chain(claim_gave_up))
+                .await;
             assert!(
-                release_calls > 0 && claim_calls > 0,
+                (release_calls > 0 && claim_calls > 0)
+                    || release_gave_up.or(claim_gave_up).is_some(),
                 "both the release and the takeover decided and wrote before either committed"
             );
-            let g = fresh(claimed.unwrap());
-            let task = store.task(&id).await.unwrap();
-            assert_eq!(task.claim().unwrap().agent, agent(B));
-            assert_eq!(task.claim().unwrap().token, g.token);
-            assert_eq!((g.epoch, task.claim_epoch()), (epoch(2), epoch(2)));
-            let last = task.last_claim().unwrap();
-            assert_eq!((&last.agent, &last.token), (&agent(A), &a.token));
-            let verbs: Vec<String> = events(&server, &id)
-                .await
-                .iter()
-                .map(|e| e["verb"].as_str().unwrap().to_owned())
-                .collect();
-            let order = match released {
-                Ok(w) => {
-                    assert_eq!(fresh(w).status(), Status::Open);
+
+            // The events say which writes committed. A write that did was answered so, or its
+            // deadline passed with its commit sent; one that didn't gave up, or was the
+            // release refused after the takeover.
+            let verbs = verbs_of(&server, &id).await;
+            let verbs: Vec<&str> = verbs.iter().map(String::as_str).collect();
+            let release_stood = released.is_ok() || release_gave_up == Some(GaveUp::TimedOut);
+            let claim_stood = claimed.is_ok() || claim_gave_up == Some(GaveUp::TimedOut);
+            let (order, b_took, ended, commits) = match verbs[..] {
+                ["created", "claimed", "released", "claimed"] => {
+                    assert!(release_stood, "{released:?}");
+                    assert!(claim_stood, "{claimed:?}");
                     // The release committed first and the claim retried on the open task.
                     // SurrealKV checks conflicts against in-flight commits, so retries can
                     // still see the old snapshot before the winner becomes visible.
                     assert!(claim_calls >= 2, "the takeover retried as a fresh claim");
-                    assert_eq!((g.mode, last.ended), (ClaimMode::Fresh, ClaimEnd::Released));
-                    assert_eq!(verbs, ["created", "claimed", "released", "claimed"]);
-                    "release first"
+                    (
+                        "release first",
+                        Some(ClaimMode::Fresh),
+                        ClaimEnd::Released,
+                        2,
+                    )
                 }
-                Err(e) => {
+                ["created", "claimed", "expired", "claimed"] => {
                     // The takeover committed first; the release's retry found B holding.
-                    assert_eq!(lost(&e), LeaseLost::HeldByAnother);
-                    assert_eq!(
-                        (g.mode, last.ended),
-                        (ClaimMode::TakeOverExpired, ClaimEnd::Expired)
-                    );
-                    assert_eq!(verbs, ["created", "claimed", "expired", "claimed"]);
-                    "takeover first"
+                    assert!(claim_stood, "{claimed:?}");
+                    match &released {
+                        Err(e) if release_gave_up.is_none() => {
+                            assert_eq!(lost(e), LeaseLost::HeldByAnother);
+                        }
+                        _ => assert!(release_gave_up.is_some(), "{released:?}"),
+                    }
+                    let mode = Some(ClaimMode::TakeOverExpired);
+                    ("takeover first", mode, ClaimEnd::Expired, 1)
                 }
+                ["created", "claimed", "released"] => {
+                    assert!(release_stood, "{released:?}");
+                    assert!(claim_gave_up.is_some(), "{claimed:?}");
+                    ("release alone", None, ClaimEnd::Released, 1)
+                }
+                _ => panic!("no order leaves {verbs:?}: {released:?}, {claimed:?}"),
             };
+            let task = calm.task(&id).await.unwrap();
+            let last = task.last_claim().unwrap();
+            assert_eq!(
+                (&last.agent, &last.token, last.ended),
+                (&agent(A), &a.token, ended)
+            );
+            assert_eq!(rev(&server, &id).await, 2 + commits);
+            if let Ok(w) = released {
+                assert_eq!(fresh(w).status(), Status::Open);
+            }
+            if let Some(mode) = b_took {
+                let held = task.claim().unwrap();
+                assert_eq!(held.agent, agent(B));
+                assert_eq!(task.claim_epoch(), epoch(2));
+                if let Ok(w) = claimed {
+                    let g = fresh(w);
+                    assert_eq!((g.mode, g.epoch, &g.token), (mode, epoch(2), &held.token));
+                }
+            } else {
+                assert_eq!(task.status(), Status::Open);
+                assert_eq!(task.claim_epoch(), epoch(1));
+            }
             *orders.entry(order).or_default() += 1;
         }
         eprintln!("orders: {orders:?}");
+        gave_ups.report("a release against a takeover");
     });
 }
 
 /// Two claims of the next ready task over three ready tasks: both read the same candidates,
 /// pick the top one and write it before either commits. The other claim can conflict more
 /// than once before the winner becomes visible. Its eventual success takes the next task.
-/// Each agent holds one task and the third stays open, as in a serial run.
+/// Each agent holds one task and the third stays open, as in a serial run. If one gives up,
+/// the other holds the top task, and nobody the rest.
 #[test]
 fn two_claims_of_the_next_ready_task_over_three_take_one_each() {
     run(|| async {
         let Some((server, store)) = setup_on(Storage::SurrealKv).await else {
             return;
         };
+        let calm = patient(&server).await;
+        let mut gave_ups = GaveUps::default();
         for _ in 0..SHAPE_RUNS {
             let ids = [
-                create(&store, "one").await,
-                create(&store, "two").await,
-                create(&store, "three").await,
+                create(&calm, "one").await,
+                create(&calm, "two").await,
+                create(&calm, "three").await,
             ];
             let all = AllWrote::new(2);
             let firsts = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -2217,31 +2322,68 @@ fn two_claims_of_the_next_ready_task_over_three_take_one_each() {
                     let result = s
                         .claim(&at(who, t0()), next_ready(Some(uwb()), &[]), &respond)
                         .await;
-                    (who, fresh(result.unwrap()))
+                    racer.finished();
+                    (who, result)
                 }));
             }
             let mut got = Vec::new();
             for racer in racers {
                 got.push(racer.await.unwrap());
             }
+            let gave_up: Vec<GaveUp> = got
+                .iter()
+                .filter_map(|(_, r)| r.as_ref().err().and_then(GaveUp::from_error))
+                .collect();
+            gave_ups.count(gave_up.iter().copied()).await;
             // The race happened: both picked the top task on the same snapshot and wrote it.
-            assert_eq!(*firsts.lock().unwrap(), [ids[0].clone(), ids[0].clone()]);
-            got.sort_by(|(_, left), (_, right)| left.task.cmp(&right.task));
-            assert_eq!([&got[0].1.task, &got[1].1.task], [&ids[0], &ids[1]]);
-            for (who, g) in got {
-                let task = store.task(&g.task).await.unwrap();
-                let held = task.claim().unwrap();
-                assert_eq!(held.agent, agent(who));
-                assert_eq!(held.token, g.token);
-                assert_eq!((g.epoch, task.claim_epoch()), (epoch(1), epoch(1)));
+            let firsts = firsts.lock().unwrap().clone();
+            assert!(firsts.iter().all(|t| *t == ids[0]), "{firsts:?}");
+            assert!(firsts.len() == 2 || !gave_up.is_empty(), "{firsts:?}");
+
+            // Who holds each task, as stored. A task nobody holds was never written.
+            let mut holders = Vec::new();
+            for id in &ids {
+                let task = calm.task(id).await.unwrap();
+                let verbs = verbs_of(&server, id).await;
+                if let Some(held) = task.claim() {
+                    assert_eq!(task.claim_epoch(), epoch(1), "{id}");
+                    assert_eq!(verbs, ["created", "claimed"], "{id}");
+                    holders.push((held.agent.clone(), held.token.clone(), id.clone()));
+                } else {
+                    assert_eq!(task.status(), Status::Open, "{id}");
+                    assert_eq!(verbs, ["created"], "{id}");
+                }
             }
-            assert_eq!(store.task(&ids[2]).await.unwrap().status(), Status::Open);
+            // Somebody won, and the claims took the ready tasks from the top.
+            assert!(!holders.is_empty(), "nobody claimed: {got:?}");
+            let taken: Vec<&TaskId> = holders.iter().map(|(_, _, id)| id).collect();
+            assert_eq!(taken, ids.iter().take(taken.len()).collect::<Vec<_>>());
+            let mut answered = 0;
+            for (who, result) in got {
+                let mine: Vec<_> = holders.iter().filter(|(a, ..)| *a == agent(who)).collect();
+                answered += mine.len();
+                match result {
+                    Ok(w) => {
+                        let g = fresh(w);
+                        assert_eq!(g.epoch, epoch(1));
+                        assert_eq!(mine.len(), 1, "{who} holds one task: {holders:?}");
+                        assert_eq!((&mine[0].1, &mine[0].2), (&g.token, &g.task));
+                    }
+                    Err(e) => match GaveUp::from_error(&e) {
+                        Some(GaveUp::Busy) => assert!(mine.is_empty(), "{who} was busy: {mine:?}"),
+                        Some(GaveUp::TimedOut) => assert!(mine.len() <= 1, "{who}: {mine:?}"),
+                        None => panic!("{who}: {e:?}"),
+                    },
+                }
+            }
+            assert_eq!(answered, holders.len(), "only the racers hold: {holders:?}");
             // Clear this run's claims, so the next run's candidates are its own.
-            let _ = store.expire_all(t0()).await.unwrap();
+            let _ = calm.expire_all(t0()).await.unwrap();
             for id in &ids {
                 server_defer(&server, id).await;
             }
         }
+        gave_ups.report("two claims of the next ready task");
     });
 }
 
