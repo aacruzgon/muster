@@ -22,8 +22,9 @@
 #      Debian's package is too old for its post-quantum key;
 #   6. lingering for the user (loginctl enable-linger), and ~/.claude/rex-agent;
 #   7. `musterd admin define-users`, as root, then `musterd admin migrate`, as the user,
-#      while musterd isn't running;
-#   8. musterd.service in ~/.config/systemd/user, enabled and started;
+#      unless musterd is running;
+#   8. musterd.service in ~/.config/systemd/user, enabled and started, or restarted if it
+#      was running, since define-users signed it out (issue #131);
 #   9. the checks under the unit: musterd reaches Tailscale's LocalAPI socket for WhoIs
 #      (/healthz from the PC's own tailnet address answers 200, not 503), and
 #      `musterd admin token rotate` writes ~/.local/state/musterd/machine-tokens.toml
@@ -298,7 +299,10 @@ change as_user mkdir -p "$UHOME/.config/systemd/user"
 install_file "$REPO/deploy/systemd/musterd.service" "$UHOME/.config/systemd/user/musterd.service" 644 "$UID_N" "$GID_N" musterd_unit_changed
 ((musterd_unit_changed)) && change user_systemctl daemon-reload
 change user_systemctl enable musterd.service
-if ((musterd_active && musterd_unit_changed)); then
+# define-users gave every user a new token-signing key, which signs out a running musterd
+# (it signs in again on its next call), and may have set a password it doesn't have yet:
+# restart it on the password files as they are now (issue #131).
+if ((musterd_active)); then
   change user_systemctl restart musterd.service
 else
   change user_systemctl start musterd.service
