@@ -29,6 +29,7 @@ import re
 import shutil
 import stat
 import sys
+import syslog
 import tempfile
 
 BACKUP_RE = re.compile(
@@ -42,6 +43,14 @@ MAX_RECEIPT = 64 * 1024
 
 class Refused(Exception):
     pass
+
+
+def log_refusal(err: Refused) -> None:
+    """The client sees a refusal on its stderr; the PC's auth log keeps it too, so a stolen
+    key's tries leave a trace there."""
+    client = os.environ.get("SSH_CONNECTION", "").split(" ")[0] or "?"
+    syslog.openlog("p7-gate", 0, syslog.LOG_AUTH)
+    syslog.syslog(syslog.LOG_WARNING, f"refused a request from {client}: {err}")
 
 
 def list_backups(exports: str) -> None:
@@ -107,6 +116,7 @@ def main(argv: list[str]) -> int:
         sys.stdout.flush()
     except Refused as err:
         print(f"p7-gate: refused: {err}", file=sys.stderr)
+        log_refusal(err)
         return 126
     except OSError as err:
         print(f"p7-gate: {err}", file=sys.stderr)
