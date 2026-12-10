@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  The copy of Muster's backups to the P7, and the weekly decrypt drill, on the Mac
+  (docs/backup-and-recovery.md, "The copy to the P7"; docs/runbook.md, "Install the P7 job").
+  A LaunchAgent of the user. You install it yourself, with __HOME__ replaced by your home
+  directory; nothing else loads it.
+
+  When it runs `p7-backup run`:
+  - at 03:00 (StartCalendarInterval). launchd runs a missed calendar job at the next wake,
+    and merges several missed ones into one;
+  - every hour (StartInterval), which is the retry while the P7 isn't mounted or the PC
+    can't be reached. launchd skips these while the Mac sleeps;
+  - once when it is loaded (RunAtLoad).
+  Each run does only what is due: one copy a day, a drill a week after the last one passed,
+  and any receipt the PC hasn't had yet. A run with nothing due logs nothing.
+
+  PATH: launchd's own is /usr/bin:/bin:/usr/sbin:/sbin, which has no Homebrew `age` or
+  `zstd`. /usr/bin/python3 is macOS's own (the Command Line Tools').
+
+  To change a default (the PC's SSH name, the P7's directory), add the variable under
+  EnvironmentVariables; deploy/backup/p7.env.example lists them.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.alancruz.muster-backup</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/python3</string>
+    <string>-I</string>
+    <string>__HOME__/.local/libexec/muster/p7-backup</string>
+    <string>run</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Hour</key>
+    <integer>3</integer>
+    <key>Minute</key>
+    <integer>0</integer>
+  </dict>
+  <key>StartInterval</key>
+  <integer>3600</integer>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>StandardOutPath</key>
+  <string>__HOME__/Library/Logs/muster-backup.log</string>
+  <key>StandardErrorPath</key>
+  <string>__HOME__/Library/Logs/muster-backup.log</string>
+</dict>
+</plist>
