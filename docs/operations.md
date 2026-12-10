@@ -151,7 +151,7 @@ This deployment's units, whose files are in [`deploy/systemd/`](../deploy/system
 | --- | --- | --- | --- |
 | Server reachable, API and CLI versions | the CLI, `GET /v1/status` | — | unreachable (6), or a version mismatch (7) |
 | Clock skew | the CLI, `/v1/status`'s `now` | over 2 s | — |
-| Database ready, with its version and commit sync setting | server: the same read as `/readyz`, plus the running systemd unit's [SurrealKV data path](#database-commit-durability) when available | the SurrealKV path lacks a single `sync=every` setting | not ready |
+| Database ready, with its version and commit sync setting | server: the same read as `/readyz`, plus the running systemd unit's [SurrealKV data path](#database-commit-durability) when available | the SurrealKV path has no `sync=` setting, or repeats `sync=every` | not ready, or the SurrealKV path sets any other sync mode (`never` or an interval) |
 | Schema version | server | — | not the version this `musterd` expects |
 | Schema definitions | server: `INFO FOR DB` and `INFO FOR TABLE` against the definitions this `musterd` expects, the startup check repeated | — | any definition missing, extra or changed |
 | Stale claims | server: claims whose agent is retired or unseen for longer than a lease | any | — |
@@ -184,7 +184,7 @@ This deployment's units, whose files are in [`deploy/systemd/`](../deploy/system
 
 ### Database commit durability
 
-SurrealDB 4.0.1 has no query for its active storage sync mode. On systemd hosts, the `database` check reads the running `muster-surreal` process's arguments using systemd's `MainPID` and `/proc/<pid>/cmdline`. It checks the SurrealKV data path when the process's explicit loopback bind address matches `database_url`. A path with `sync=never` or a missing pin warns even when reads succeed. The check applies changes after SurrealDB restarts. If the process arguments are unavailable or the deployment is outside this scope, `database` reports read readiness and version alone. The SurrealDB startup log reports the effective sync mode under either service manager. [Issue #119](https://github.com/aacruzgon/muster/issues/119)
+SurrealDB 4.0.1 has no query for its active storage sync mode. On systemd hosts, the `database` check reads the running `muster-surreal` process's arguments using systemd's `MainPID` and `/proc/<pid>/cmdline`. It checks the SurrealKV data path when the process's explicit loopback bind address matches `database_url`. A path that sets any mode other than `every` (`sync=never`, or an interval such as `sync=5s`, alone or beside `sync=every`) fails, even when reads succeed: SurrealDB then confirms a commit before it is on disk, so a power loss can lose it (N5). A path with no `sync=` setting warns, since 4.0.1's default is `every` but a later release could change it, and so does one that repeats `sync=every`. The check reads the running process, so a unit edited but not yet restarted is judged by the arguments SurrealDB actually started with. If the process arguments are unavailable or the deployment is outside this scope, `database` reports read readiness and version alone. The SurrealDB startup log reports the effective sync mode under either service manager. [Issue #119](https://github.com/aacruzgon/muster/issues/119)
 
 ### Metrics
 
