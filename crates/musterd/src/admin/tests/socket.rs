@@ -430,6 +430,68 @@ async fn an_inaccessible_runtime_directory_prevents_direct_expiry() {
     }
 }
 
+/// The commands that connect to SurrealDB themselves, so they must never run beside a server.
+fn direct_commands(rig: &Rig) -> [Admin; 4] {
+    [
+        Admin::Migrate,
+        Admin::ExpireAll { direct: true },
+        Admin::ArchiveEvents(ArchiveEventsCommand::Select {
+            out: rig.dir.path().join("archive.jsonl"),
+            limit: NonZeroU32::MIN,
+            direct: true,
+        }),
+        Admin::ArchiveEvents(ArchiveEventsCommand::Delete {
+            ids_file: rig.dir.path().join("ids.json"),
+            direct: true,
+        }),
+    ]
+}
+
+#[tokio::test]
+async fn the_direct_commands_refuse_a_server_in_another_runtime_directory() {
+    // As from cron or `sudo -u` without XDG_RUNTIME_DIR, while the server runs under
+    // systemd with it: the server's socket is in a runtime directory the command doesn't use.
+    let rig = Rig::new("127.0.0.1:1");
+    let other = socket::socket_path(&rig.env.other_runtime_dirs[0]);
+    fs::create_dir_all(other.parent().unwrap()).unwrap();
+
+    let listener = StdUnixListener::bind(&other).unwrap();
+    for command in direct_commands(&rig) {
+        let error = rig.run(command).await.err();
+        assert!(
+            matches!(&error, AdminError::Socket(SocketError::SocketInUse(path)) if *path == other),
+            "{error}"
+        );
+        assert_eq!(error.exit_code(), ExitCode::BadInput);
+    }
+    drop(listener);
+    fs::remove_file(&other).unwrap();
+
+    // A server that holds its lock but hasn't bound its socket yet.
+    let lock = File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(other.with_added_extension("lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    for command in direct_commands(&rig) {
+        let error = rig.run(command).await.err();
+        assert!(
+            matches!(&error, AdminError::Socket(SocketError::LockHeld(path)) if *path == other),
+            "{error}"
+        );
+    }
+    drop(lock);
+
+    // With neither, the commands get past the socket checks (and stop later, at a
+    // password file the rig doesn't have).
+    for command in direct_commands(&rig) {
+        let error = rig.run(command).await.err();
+        assert!(!matches!(error, AdminError::Socket(_)), "{error}");
+    }
+}
+
 #[tokio::test]
 async fn without_a_runtime_directory_musterd_serves_no_socket_and_keeps_running() {
     let rig = Rig::new("127.0.0.1:1");

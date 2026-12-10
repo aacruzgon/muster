@@ -101,6 +101,7 @@ impl Rig {
         .unwrap();
         let env = Env {
             runtime_dir: Some(dir.path().join("run")),
+            other_runtime_dirs: vec![dir.path().join("other-run")],
             home: Some(dir.path().join("home")),
             surreal_bin: Locator::from_env().resolve().ok(),
             root_password_file: dir.path().join("root.pass"),

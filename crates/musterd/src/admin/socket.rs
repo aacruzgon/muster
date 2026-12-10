@@ -461,10 +461,21 @@ async fn claim(path: &Path, holder: LockHolder) -> Result<SocketLock, SocketErro
 }
 
 /// Takes the lock for a direct admin command, refusing a held lock or a socket in use.
+///
+/// A server started with other surroundings (cron, `sudo -u` or `su` without
+/// `XDG_RUNTIME_DIR`, or by hand with it) keeps its socket in another candidate runtime
+/// directory, so a held lock or a live socket in any of them refuses too.
 pub(crate) async fn lock_for_admin(env: &Env) -> Result<SocketLock, SocketError> {
     let path = path_in(env)?;
     let lock = claim(&path, LockHolder::Admin).await?;
     stale_socket_exists(&path)?;
+    for other in &env.other_runtime_dirs {
+        let other = socket_path(other);
+        if probe(&other)? == Probe::Running {
+            return Err(SocketError::LockHeld(other));
+        }
+        stale_socket_exists(&other)?;
+    }
     Ok(lock)
 }
 
