@@ -251,8 +251,38 @@ pub(super) async fn lingering() -> Option<bool> {
     if !cfg!(target_os = "linux") || !Path::new("/run/systemd/system").is_dir() {
         return None;
     }
-    // Omit the username so loginctl asks about the user running musterd.
-    let output = command("loginctl", &["show-user", "--property=Linger", "--value"]).await?;
+    // With no user, `loginctl show-user` shows the manager's properties, which have no
+    // `Linger`: name the user running musterd by its UID.
+    let uid = tokio::fs::read_to_string("/proc/self/status")
+        .await
+        .ok()
+        .as_deref()
+        .and_then(real_uid)?;
+    let output = command(
+        "loginctl",
+        &[
+            "show-user",
+            &uid.to_string(),
+            "--property=Linger",
+            "--value",
+        ],
+    )
+    .await?;
+    linger(&output)
+}
+
+/// The real UID from `/proc/self/status`'s `Uid:` line (real, effective, saved, filesystem).
+fn real_uid(status: &str) -> Option<u32> {
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("Uid:"))?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
+}
+
+fn linger(output: &str) -> Option<bool> {
     match output.trim() {
         "yes" => Some(true),
         "no" => Some(false),
@@ -516,6 +546,18 @@ mod tests {
             Some("2026-12-09T12:00:00Z".parse().unwrap())
         );
         assert_eq!(found.last_export, found.last_pass);
+    }
+
+    #[test]
+    fn lingering_asks_about_the_real_uid_and_reads_only_yes_or_no() {
+        let status = "Name:\tmusterd\nUid:\t1000\t1001\t1001\t1001\nGid:\t1000\t1000\t1000\t1000\n";
+        assert_eq!(real_uid(status), Some(1000));
+        assert_eq!(real_uid("Name:\tmusterd\n"), None);
+        assert_eq!(linger("yes\n"), Some(true));
+        assert_eq!(linger("no\n"), Some(false));
+        // What `loginctl show-user --property=Linger --value` prints with no user: the
+        // manager's properties, which have no `Linger`.
+        assert_eq!(linger(""), None);
     }
 
     #[test]
