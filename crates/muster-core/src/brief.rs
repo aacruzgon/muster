@@ -382,7 +382,7 @@ mod tests {
     }
 
     /// The headings a Markdown reader sees in `text`, outside its fenced blocks. A line
-    /// ends at `\n`, `\r\n` or a lone `\r`, as in CommonMark. Only lines at column 0 are
+    /// ends at `\n`, `\r\n` or a lone `\r`, as in Markdown. Only lines at column 0 are
     /// read: the brief writes its fences and headings there, and indents the later lines
     /// of a list item, which belong to the item whatever they hold.
     fn headings(text: &str) -> Vec<String> {
@@ -392,10 +392,9 @@ mod tests {
             let run = line.len() - line.trim_start_matches('`').len();
             match open {
                 Some(fence) if run >= fence && line[run..].trim().is_empty() => open = None,
-                Some(_) => {}
                 None if run >= 3 && !line[run..].contains('`') => open = Some(run),
                 None if line.starts_with('#') => found.push(line.to_owned()),
-                None => {}
+                _ => {}
             }
         }
         found
