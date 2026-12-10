@@ -9,8 +9,8 @@
 //!   is required or has a `DEFAULT` or `VALUE`;
 //! - every edge points from a task to a task, both of which exist;
 //! - no task is `in_progress` without a claim;
-//! - every task's `rev` agrees with its events', which a torn export's doesn't
-//!   ([`history`]).
+//! - every task's `rev`, `status` and `claim_epoch` agree with its events', which a torn
+//!   export's may not ([`history`]).
 //!
 //! The field checks are written from the definitions this binary's schema version expects
 //! ([`muster_store::schema::EXPECTED`]), not from the database's own, which a damaged export
@@ -38,6 +38,8 @@ use crate::admin::{DATABASE, NAMESPACE, Setup, write_line};
 
 pub(crate) use checks::{TableChecks, UnsupportedDefinition, table_checks};
 pub(crate) use history::HistoryGap;
+#[cfg(test)]
+pub(crate) use history::STATUS_VERBS;
 
 /// How many records that fail a check are named.
 const SAMPLE: usize = 5;
@@ -235,7 +237,7 @@ pub(crate) enum Finding {
         /// The tasks.
         failing: Failing,
     },
-    /// Tasks whose `rev` doesn't agree with their events'.
+    /// Tasks whose `rev`, `status` or `claim_epoch` doesn't agree with their events'.
     History {
         /// How they disagree.
         gap: HistoryGap,
