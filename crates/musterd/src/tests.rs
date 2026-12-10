@@ -1225,6 +1225,46 @@ async fn peer_check_local_and_token_require_a_token_over_loopback() {
 }
 
 #[tokio::test]
+async fn peer_check_tailscale_serve_api_hands_the_peer_address_to_whois() {
+    let port = std::net::TcpListener::bind(loopback(0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let addr = SocketAddr::from(loopback(port));
+    let config = peer_check_config(&format!(
+        "bind = \"{addr}\"\nallowed_peers = [\"acruzdebian\"]"
+    ));
+    // Only a peer address from the connection lets WhoIs name the caller; without one
+    // tailscale mode refuses every request, as it always has.
+    let peers = FixedPeers::new().with(IpAddr::V4(Ipv4Addr::LOCALHOST), "acruzdebian", Some(OWNER));
+    let auth = Arc::new(Auth::for_config(peers, &config, Arc::new(tokens())));
+    let state = AppState::new(Arc::new(StatusOnly::new(StatusIs::Ready(1))), config);
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(serve_api(state, auth, async move {
+        let _ = stopped.await;
+    }));
+
+    let stream = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(stream) = tokio::net::TcpStream::connect(addr).await {
+                break stream;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the server binds its address");
+    let (status, body) = get_on_stream(stream, "/v1/status", &AUTH_HEADERS).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = get(addr, "/v1/status").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+
+    stop.send(()).unwrap();
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn peer_check_local_replaces_a_stale_socket_and_requires_a_token() {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
