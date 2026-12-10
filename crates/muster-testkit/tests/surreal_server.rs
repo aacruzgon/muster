@@ -17,6 +17,21 @@ fn is_open(addr: std::net::SocketAddr) -> bool {
     StdTcpStream::connect_timeout(&addr, Duration::from_millis(500)).is_ok()
 }
 
+/// Whether `pid` is still in the process table (running or unreaped zombie).
+///
+/// Uses POSIX `kill -0` rather than `/proc/{pid}`, which macOS lacks, and avoids `ps`,
+/// which is setuid root on macOS and fails under sandboxes.
+fn process_exists(pid: u32) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .expect("running kill -0")
+        .success()
+}
+
 #[tokio::test]
 async fn starts_answers_a_query_and_is_gone_after_drop() {
     let Some(server) = ScratchServer::start_or_skip(Storage::SurrealKv).await else {
@@ -32,16 +47,13 @@ async fn starts_answers_a_query_and_is_gone_after_drop() {
     let result = server.sql("RETURN 1 + 1").await.unwrap();
     assert_eq!(result, vec![json!(2)]);
     assert!(data.exists(), "the data is on disk while the server runs");
-    assert!(PathBuf::from(format!("/proc/{pid}")).exists());
+    assert!(process_exists(pid), "the process is running");
 
     drop(server);
     assert!(!is_open(addr), "the port is closed after drop");
     assert!(!data.exists(), "the data dir is removed");
     assert!(!scratch.exists(), "the scratch dir is removed");
-    assert!(
-        !PathBuf::from(format!("/proc/{pid}")).exists(),
-        "the process is gone and reaped"
-    );
+    assert!(!process_exists(pid), "the process is gone and reaped");
 }
 
 #[tokio::test]

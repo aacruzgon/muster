@@ -7,8 +7,11 @@
 //!    `allowed_peers` **and** whose `Node.User` is the owner's user ID. A node the daemon
 //!    doesn't know is refused (exit 8), not mistaken for a slow daemon (exit 6). The owner
 //!    is the user of the node `musterd` itself runs on, which the daemon reports for the
-//!    bind address. Every request is checked, with no cache: a known peer's answer takes
-//!    about half a millisecond (spike P0.8).
+//!    bind address. On Linux ([`SocketWhoIs`]) every request is checked with no cache: a
+//!    known peer's answer takes about half a millisecond (spike P0.8). On macOS
+//!    ([`CliWhoIs`]) spawning `tailscale` costs 29–40 ms, so successful answers are cached
+//!    per peer IP for [`CliWhoIs::DEFAULT_CACHE_TTL`] (5 s, bounded); failures and unknown
+//!    peers are never cached.
 //! 2. **The machine token** (everything but `/healthz` and `/readyz`). The bearer token's
 //!    SHA-256 is compared in constant time with the hashes in the token file, and names the
 //!    machine. The `Muster-Agent` header's machine must be that machine.
@@ -31,8 +34,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::{IpAddr, SocketAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, PoisonError, RwLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::time::{Duration, Instant};
 
 use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{HeaderMap, header};
@@ -387,19 +390,102 @@ impl WhoIs for SocketWhoIs {
     }
 }
 
+#[derive(Debug)]
+struct CachedPeer {
+    peer: Peer,
+    expires_at: Instant,
+}
+
+#[derive(Debug)]
+struct PeerCache {
+    ttl: Duration,
+    capacity: usize,
+    entries: BTreeMap<IpAddr, CachedPeer>,
+}
+
+impl PeerCache {
+    fn new(ttl: Duration, capacity: usize) -> Self {
+        Self {
+            ttl,
+            capacity,
+            entries: BTreeMap::new(),
+        }
+    }
+
+    fn get(&mut self, ip: IpAddr, now: Instant) -> Option<Peer> {
+        if self.ttl.is_zero() || self.capacity == 0 {
+            return None;
+        }
+        match self.entries.get(&ip) {
+            Some(entry) if entry.expires_at > now => Some(entry.peer.clone()),
+            Some(_) => {
+                self.entries.remove(&ip);
+                None
+            }
+            None => None,
+        }
+    }
+
+    fn insert(&mut self, ip: IpAddr, peer: Peer, now: Instant) {
+        if self.ttl.is_zero() || self.capacity == 0 {
+            return;
+        }
+        let Some(expires_at) = now.checked_add(self.ttl) else {
+            return;
+        };
+        if !self.entries.contains_key(&ip) && self.entries.len() >= self.capacity {
+            self.entries.retain(|_, entry| entry.expires_at > now);
+            if self.entries.len() >= self.capacity
+                && let Some(oldest) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.expires_at)
+                    .map(|(key, _)| *key)
+            {
+                self.entries.remove(&oldest);
+            }
+        }
+        self.entries.insert(ip, CachedPeer { peer, expires_at });
+    }
+}
+
 /// `WhoIs` through the local client, `tailscale whois --json <ip>`: the Mac's Tailscale app
 /// serves its local API on a TCP port with a same-user token, not on a socket any user can
 /// read (docs/topology.md, "When something is down").
+///
+/// Running the client costs 29–40 ms per call, so successful answers are cached by peer IP
+/// for [`Self::DEFAULT_CACHE_TTL`] (bounded to [`Self::DEFAULT_CACHE_CAPACITY`] entries).
+/// Failures and [`WhoIsError::UnknownPeer`] are never cached (docs/security.md, "Who can
+/// reach what").
 #[derive(Debug, Clone)]
 pub struct CliWhoIs {
     program: PathBuf,
+    cache: Arc<Mutex<PeerCache>>,
 }
 
 impl CliWhoIs {
-    /// Runs `program` (a `tailscale` binary).
+    /// How long a successful `tailscale whois` answer is kept per peer address.
+    pub const DEFAULT_CACHE_TTL: Duration = Duration::from_secs(5);
+
+    /// Maximum number of peer addresses kept in the cache at once.
+    pub const DEFAULT_CACHE_CAPACITY: usize = 256;
+
+    /// Runs `program` (a `tailscale` binary), caching successful answers for
+    /// [`Self::DEFAULT_CACHE_TTL`] up to [`Self::DEFAULT_CACHE_CAPACITY`] peers.
     pub fn new(program: impl Into<PathBuf>) -> Self {
+        Self::with_cache(
+            program,
+            Self::DEFAULT_CACHE_TTL,
+            Self::DEFAULT_CACHE_CAPACITY,
+        )
+    }
+
+    /// Runs `program` with an explicit cache TTL and maximum entry count. A zero TTL or
+    /// zero capacity disables caching.
+    pub fn with_cache(program: impl Into<PathBuf>, ttl: Duration, capacity: usize) -> Self {
         Self {
             program: program.into(),
+            cache: Arc::new(Mutex::new(PeerCache::new(ttl, capacity))),
         }
     }
 
@@ -430,9 +516,38 @@ impl CliWhoIs {
 
 impl WhoIs for CliWhoIs {
     async fn whois(&self, peer: SocketAddr) -> Result<Peer, WhoIsError> {
-        tokio::time::timeout(WHOIS_TIMEOUT, self.ask(peer))
+        self.whois_at(peer, Instant::now).await
+    }
+}
+
+impl CliWhoIs {
+    /// [`WhoIs::whois`] with the cache's clock given, so tests can step it. The lock is
+    /// never held across the client's run: a slow answer for one peer doesn't hold up the
+    /// others.
+    async fn whois_at(
+        &self,
+        peer: SocketAddr,
+        now: impl Fn() -> Instant,
+    ) -> Result<Peer, WhoIsError> {
+        let ip = peer.ip();
+        if let Some(cached) = self
+            .cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(ip, now())
+        {
+            return Ok(cached);
+        }
+        let outcome = tokio::time::timeout(WHOIS_TIMEOUT, self.ask(peer))
             .await
-            .unwrap_or_else(|_| Err(unreachable_because(TimedOut)))
+            .unwrap_or_else(|_| Err(unreachable_because(TimedOut)));
+        if let Ok(found) = &outcome {
+            self.cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(ip, found.clone(), now());
+        }
+        outcome
     }
 }
 
@@ -1414,5 +1529,329 @@ mod tests {
             CliWhoIs::new(dir.path().join("absent")).whois(peer).await,
             Err(WhoIsError::Unreachable(_))
         ));
+    }
+
+    #[test]
+    fn peer_cache_expires_at_exact_ttl_boundary_and_bounds_size() {
+        let ttl = Duration::from_secs(5);
+        let t0 = Instant::now();
+        let peer_a = Peer {
+            computed_name: "node-a".to_owned(),
+            user: Some(OWNER),
+        };
+        let peer_b = Peer {
+            computed_name: "node-b".to_owned(),
+            user: Some(OWNER),
+        };
+        let peer_c = Peer {
+            computed_name: "node-c".to_owned(),
+            user: Some(OWNER),
+        };
+
+        let mut cache = PeerCache::new(ttl, 2);
+        cache.insert(ip(1), peer_a.clone(), t0);
+        // Strictly before expiry is a hit; at the exact expiry instant it is stale.
+        assert_eq!(
+            cache.get(ip(1), t0 + Duration::from_secs(4)),
+            Some(peer_a.clone())
+        );
+        assert_eq!(cache.get(ip(1), t0 + ttl), None);
+        assert!(cache.entries.is_empty(), "expired entry removed on lookup");
+
+        // Capacity eviction drops the oldest entry (earliest expires_at).
+        cache.insert(ip(1), peer_a.clone(), t0);
+        cache.insert(ip(2), peer_b.clone(), t0 + Duration::from_secs(1));
+        cache.insert(ip(3), peer_c.clone(), t0 + Duration::from_secs(2));
+        assert_eq!(cache.entries.len(), 2);
+        assert_eq!(cache.get(ip(1), t0 + Duration::from_secs(2)), None);
+        assert_eq!(
+            cache.get(ip(2), t0 + Duration::from_secs(2)),
+            Some(peer_b.clone())
+        );
+        assert_eq!(
+            cache.get(ip(3), t0 + Duration::from_secs(2)),
+            Some(peer_c.clone())
+        );
+
+        // Updating an existing key at capacity does not evict the other live entry. ip(3)
+        // is the later of the two to expire, so evicting the soonest would drop ip(2).
+        cache.insert(ip(3), peer_c.clone(), t0 + Duration::from_secs(3));
+        assert_eq!(cache.entries.len(), 2);
+        assert_eq!(
+            cache.get(ip(2), t0 + Duration::from_secs(3)),
+            Some(peer_b.clone())
+        );
+
+        // Expired entries are pruned before evicting a live one: at t0 + 7s, ip(2) (expires
+        // at t0 + 6s) is expired while ip(3) (expires at t0 + 8s) is still live.
+        cache.insert(ip(1), peer_a.clone(), t0 + Duration::from_secs(7));
+        assert_eq!(cache.entries.len(), 2);
+        assert_eq!(cache.get(ip(3), t0 + Duration::from_secs(7)), Some(peer_c));
+        assert_eq!(
+            cache.get(ip(1), t0 + Duration::from_secs(7)),
+            Some(peer_a.clone())
+        );
+
+        // A full cache of expired entries is emptied, not trimmed by one.
+        let mut stale = PeerCache::new(ttl, 3);
+        for last in 1..=3 {
+            stale.insert(ip(last), peer_a.clone(), t0);
+        }
+        stale.insert(ip(4), peer_b, t0 + ttl);
+        assert_eq!(stale.entries.len(), 1);
+
+        // Zero TTL or zero capacity disables caching.
+        let mut no_ttl = PeerCache::new(Duration::ZERO, 8);
+        no_ttl.insert(ip(1), peer_a.clone(), t0);
+        assert_eq!(no_ttl.get(ip(1), t0), None);
+        let mut no_cap = PeerCache::new(ttl, 0);
+        no_cap.insert(ip(1), peer_a, t0);
+        assert_eq!(no_cap.get(ip(1), t0), None);
+    }
+
+    #[cfg(unix)]
+    fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    fn call_count(path: &Path) -> usize {
+        std::fs::read_to_string(path).map_or(0, |text| text.lines().count())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_cli_client_caches_successful_peers_within_ttl() {
+        let dir = tempfile::tempdir().unwrap();
+        let count_file = dir.path().join("calls");
+        let script = write_script(
+            dir.path(),
+            "tailscale",
+            &format!(
+                r#"echo "$3" >> '{count}'
+printf '{{"Node": {{"ComputedName": "node-%s", "User": 1001}}}}\n' "$3""#,
+                count = count_file.display(),
+            ),
+        );
+
+        let whois = CliWhoIs::with_cache(&script, Duration::from_secs(60), 16);
+
+        // Repeated requests from one peer (even from different ephemeral ports) hit the cache.
+        let p1_a: SocketAddr = "100.120.115.53:1000".parse().unwrap();
+        let p1_b: SocketAddr = "100.120.115.53:1001".parse().unwrap();
+        let p2: SocketAddr = "100.99.23.103:2000".parse().unwrap();
+
+        assert_eq!(
+            whois.whois(p1_a).await.unwrap().computed_name,
+            "node-100.120.115.53"
+        );
+        assert_eq!(
+            whois.whois(p1_b).await.unwrap().computed_name,
+            "node-100.120.115.53"
+        );
+        assert_eq!(call_count(&count_file), 1);
+
+        // A second peer causes a second call, and both peers then serve from cache.
+        assert_eq!(
+            whois.whois(p2).await.unwrap().computed_name,
+            "node-100.99.23.103"
+        );
+        assert_eq!(
+            whois.whois(p1_a).await.unwrap().computed_name,
+            "node-100.120.115.53"
+        );
+        assert_eq!(
+            whois.whois(p2).await.unwrap().computed_name,
+            "node-100.99.23.103"
+        );
+        assert_eq!(call_count(&count_file), 2);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_cli_client_does_not_cache_unknown_peers_or_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let count_file = dir.path().join("calls");
+        let mode_file = dir.path().join("mode");
+        std::fs::write(&mode_file, "unknown").unwrap();
+        let script = write_script(
+            dir.path(),
+            "tailscale",
+            &format!(
+                r#"echo "$3" >> '{count}'
+mode="$(cat '{mode}')"
+case "$mode" in
+  ok)
+    printf '{{"Node": {{"ComputedName": "node-%s", "User": 1001}}}}\n' "$3"
+    ;;
+  unknown)
+    echo 'peer not found' >&2
+    exit 1
+    ;;
+  fail)
+    echo 'daemon is stopped' >&2
+    exit 1
+    ;;
+  malformed)
+    echo 'not json'
+    ;;
+esac"#,
+                count = count_file.display(),
+                mode = mode_file.display(),
+            ),
+        );
+
+        let whois = CliWhoIs::with_cache(&script, Duration::from_secs(60), 16);
+
+        // UnknownPeer is never cached, so a newly joined node is accepted right away.
+        let p3: SocketAddr = "100.99.23.200:3000".parse().unwrap();
+        assert!(matches!(
+            whois.whois(p3).await,
+            Err(WhoIsError::UnknownPeer)
+        ));
+        assert!(matches!(
+            whois.whois(p3).await,
+            Err(WhoIsError::UnknownPeer)
+        ));
+        assert_eq!(call_count(&count_file), 2);
+
+        std::fs::write(&mode_file, "ok").unwrap();
+        assert_eq!(
+            whois.whois(p3).await.unwrap().computed_name,
+            "node-100.99.23.200"
+        );
+        assert_eq!(call_count(&count_file), 3);
+        // Once it succeeds, the answer is cached.
+        assert_eq!(
+            whois.whois(p3).await.unwrap().computed_name,
+            "node-100.99.23.200"
+        );
+        assert_eq!(call_count(&count_file), 3);
+
+        // Unreachable and Malformed errors are never cached either.
+        let p4: SocketAddr = "100.99.23.201:3000".parse().unwrap();
+        std::fs::write(&mode_file, "fail").unwrap();
+        assert!(matches!(
+            whois.whois(p4).await,
+            Err(WhoIsError::Unreachable(_))
+        ));
+        assert!(matches!(
+            whois.whois(p4).await,
+            Err(WhoIsError::Unreachable(_))
+        ));
+        assert_eq!(call_count(&count_file), 5);
+
+        std::fs::write(&mode_file, "malformed").unwrap();
+        assert!(matches!(
+            whois.whois(p4).await,
+            Err(WhoIsError::Malformed(_))
+        ));
+        assert!(matches!(
+            whois.whois(p4).await,
+            Err(WhoIsError::Malformed(_))
+        ));
+        assert_eq!(call_count(&count_file), 7);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_cli_client_asks_again_at_the_default_ttl_and_keeps_256_peers() {
+        let dir = tempfile::tempdir().unwrap();
+        let count_file = dir.path().join("calls");
+        let script = write_script(
+            dir.path(),
+            "tailscale",
+            &format!(
+                r#"echo x >> '{count}'
+n=$(wc -l < '{count}' | tr -d ' ')
+printf '{{"Node": {{"ComputedName": "call-%s", "User": 1001}}}}\n' "$n""#,
+                count = count_file.display(),
+            ),
+        );
+
+        // `new`, so the defaults are what is tested; the clock is stepped by hand.
+        let whois = CliWhoIs::new(&script);
+        let ttl = CliWhoIs::DEFAULT_CACHE_TTL;
+        assert_eq!(ttl, Duration::from_secs(5), "docs/security.md says 5 s");
+        let t0 = Instant::now();
+        let clock = std::cell::Cell::new(t0);
+        let now = || clock.get();
+        let addr: SocketAddr = "100.120.115.53:1000".parse().unwrap();
+
+        assert_eq!(
+            whois.whois_at(addr, now).await.unwrap().computed_name,
+            "call-1"
+        );
+        assert_eq!(call_count(&count_file), 1);
+        // Just before the TTL ends, the answer is still the cached one.
+        clock.set(t0 + ttl.checked_sub(Duration::from_nanos(1)).unwrap());
+        assert_eq!(
+            whois.whois_at(addr, now).await.unwrap().computed_name,
+            "call-1"
+        );
+        assert_eq!(call_count(&count_file), 1);
+        // At the instant it ends, the client is asked again, and its answer is kept.
+        clock.set(t0 + ttl);
+        assert_eq!(
+            whois.whois_at(addr, now).await.unwrap().computed_name,
+            "call-2"
+        );
+        assert_eq!(call_count(&count_file), 2);
+        clock.set(t0 + ttl + Duration::from_secs(1));
+        assert_eq!(
+            whois.whois_at(addr, now).await.unwrap().computed_name,
+            "call-2"
+        );
+        assert_eq!(call_count(&count_file), 2);
+
+        // The default bound: 257 live peers leave 256 in the cache.
+        let mut cache = whois.cache.lock().unwrap();
+        for n in 0..=256_u16 {
+            let [hi, lo] = n.to_be_bytes();
+            let peer = Peer {
+                computed_name: format!("node-{n}"),
+                user: Some(OWNER),
+            };
+            cache.insert(IpAddr::from([100, 64, hi, lo]), peer, t0 + ttl);
+        }
+        assert_eq!(cache.entries.len(), 256);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_cli_client_bounds_its_cache_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let count_file = dir.path().join("calls");
+        let script = write_script(
+            dir.path(),
+            "tailscale",
+            &format!(
+                r#"echo "$3" >> '{count}'
+printf '{{"Node": {{"ComputedName": "node-%s", "User": 1001}}}}\n' "$3""#,
+                count = count_file.display(),
+            ),
+        );
+
+        let whois = CliWhoIs::with_cache(&script, Duration::from_secs(60), 2);
+        let a: SocketAddr = "100.99.23.1:1000".parse().unwrap();
+        let b: SocketAddr = "100.99.23.2:1000".parse().unwrap();
+        let c: SocketAddr = "100.99.23.3:1000".parse().unwrap();
+
+        whois.whois(a).await.unwrap();
+        whois.whois(b).await.unwrap();
+        whois.whois(c).await.unwrap();
+        assert_eq!(call_count(&count_file), 3);
+
+        // B and C remain cached; A was evicted.
+        whois.whois(b).await.unwrap();
+        whois.whois(c).await.unwrap();
+        assert_eq!(call_count(&count_file), 3);
+
+        whois.whois(a).await.unwrap();
+        assert_eq!(call_count(&count_file), 4);
     }
 }
