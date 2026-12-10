@@ -1,0 +1,84 @@
+#!/bin/sh
+# muster-surreal-start: gives SurrealDB its initial root user from a credential file, never
+# on its command line (docs/security.md, "SurrealDB credentials"), and execs it.
+#
+#   muster-surreal-start SURREAL_BINARY start [FLAG...] DATA_PATH
+#
+# muster-surreal.service runs it as /opt/muster/muster-surreal-start, with
+# LoadCredential=root.pass:/etc/muster/root.pass, so the file it reads is systemd's copy,
+# $CREDENTIALS_DIRECTORY/root.pass (docs/operations.md, "Services on the PC"). The Mac's
+# fallback plist runs it the same way, with CREDENTIALS_DIRECTORY set to a mode 700
+# directory of the user's.
+#
+# The password is read by musterd's rule for every password file (docs/security.md,
+# "Password file format"): the file's text without at most one trailing \n or \r\n,
+# refused when nothing is left, when it isn't UTF-8, or when any control character
+# (U+0000 to U+001F, U+007F to U+009F) remains. `define-users` signs in as root with the
+# password musterd's reader gives, so the root user SurrealDB creates from it has to be
+# made from the same text; a shell's $(cat ...) would keep the \r of a \r\n.
+#
+# It sets SURREAL_USER=root and SURREAL_PASS and execs the rest of its arguments. SurrealDB
+# uses the two only on a datastore with no root user yet, a new data directory at setup or
+# in a restore, and ignores them otherwise. The password stays out of the command line,
+# which every local user can read in /proc/<pid>/cmdline; the environment of the running
+# server is readable only by its own user and root.
+#
+# A missing, unreadable or invalid credential exits 78 (EX_CONFIG): the unit's
+# RestartPreventExitStatus=78 leaves SurrealDB down, since a restart can't cure it, and
+# the journal says why once. The password itself is never printed.
+set -eu
+# Bytes, not characters: ${#var} and the patterns below count and match bytes.
+LC_ALL=C
+export LC_ALL
+
+me=muster-surreal-start
+die() {
+  echo "$me: $1" >&2
+  exit 78
+}
+
+[ "$#" -ge 1 ] || {
+  echo "usage: $me SURREAL_BINARY start [FLAG...] DATA_PATH" >&2
+  exit 2
+}
+[ -n "${CREDENTIALS_DIRECTORY:-}" ] ||
+  die "\$CREDENTIALS_DIRECTORY isn't set: start it from muster-surreal.service (LoadCredential=root.pass:...)"
+file="$CREDENTIALS_DIRECTORY/root.pass"
+if [ ! -f "$file" ] || [ ! -r "$file" ]; then die "can't read the root password file $file"; fi
+
+# The file's whole text: command substitution drops every trailing newline, so a sentinel
+# keeps them.
+raw="$(cat -- "$file" && printf x)" || die "can't read the root password file $file"
+raw="${raw%x}"
+# A NUL can't be held in a shell variable (the shell drops it), so it shows as a byte count
+# that differs from the file's.
+size="$(wc -c <"$file" | tr -d ' ')"
+[ "${#raw}" -eq "$size" ] || die "the root password in $file holds a control character or a second line"
+iconv -f UTF-8 -t UTF-8 <"$file" >/dev/null 2>&1 || die "the root password file $file isn't UTF-8"
+
+nl='
+'
+cr="$(printf '\r')"
+pass="$raw"
+case "$pass" in
+  *"$nl")
+    pass="${pass%"$nl"}"
+    case "$pass" in *"$cr") pass="${pass%"$cr"}" ;; esac
+    ;;
+esac
+[ -n "$pass" ] || die "the root password file $file is empty"
+# C0 controls and DEL as single bytes, and the C1 controls U+0080 to U+009F, which UTF-8
+# writes as 0xC2 0x80 to 0xC2 0x9F.
+c1="$(printf '\200\201\202\203\204\205\206\207\210\211\212\213\214\215\216\217\220\221\222\223\224\225\226\227\230\231\232\233\234\235\236\237')"
+c2="$(printf '\302')"
+case "$pass" in
+  *[[:cntrl:]]* | *"$c2"["$c1"]*)
+    die "the root password in $file holds a control character or a second line"
+    ;;
+esac
+
+SURREAL_USER=root
+SURREAL_PASS="$pass"
+export SURREAL_USER SURREAL_PASS
+unset raw pass
+exec "$@"

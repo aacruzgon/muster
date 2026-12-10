@@ -1,0 +1,38 @@
+#!/bin/sh
+# launchd-run: runs a fallback launchd job's command and gives it the systemd units'
+# RestartPreventExitStatus=78 (docs/operations.md, "Services on the PC").
+#
+#   launchd-run COMMAND [ARG...]
+#
+# The plists restart a job that exits non-zero (KeepAlive's SuccessfulExit is false), as
+# Restart= does. launchd has no setting that exempts one status, so this shim runs the
+# command, passes on the signals launchd stops it with, and exits 0 when it exits 78
+# (EX_CONFIG): a drifted schema, a refused sign-in or a bad root password, which a restart
+# can't cure. launchd then leaves the job down, and the log holds the report once. Any other
+# status, a crash's included, is passed on, and launchd restarts the job.
+#
+# Installed as ~/.local/libexec/muster/launchd-run by deploy/install-mac.sh.
+set -u
+
+[ "$#" -ge 1 ] || {
+  echo "usage: launchd-run COMMAND [ARG...]" >&2
+  exit 2
+}
+
+"$@" &
+child=$!
+# launchd stops a job with SIGTERM to its main process, this shell: pass it on, and wait
+# for the command to finish its own shutdown.
+trap 'kill -TERM "$child" 2>/dev/null' TERM INT HUP
+while :; do
+  wait "$child"
+  status=$?
+  # A signal interrupts the wait while the command is still running: wait again.
+  kill -0 "$child" 2>/dev/null || break
+done
+
+if [ "$status" -eq 78 ]; then
+  echo "launchd-run: $1 exited 78 (EX_CONFIG): left stopped, as the systemd unit's RestartPreventExitStatus=78 does. Fix the cause it logged, then: launchctl kickstart gui/$(id -u)/<label>" >&2
+  exit 0
+fi
+exit "$status"
