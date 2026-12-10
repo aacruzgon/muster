@@ -3,8 +3,9 @@
 
 The backlog is the repository's open GitHub issues plus the roadmap's rows that are not
 done, from Phase 3 on (docs/roadmap.md). The output is Muster's own export format, one
-`ExportLine` per line (`muster-api`: `project`, `task`, `link`, `note`; `muster import
---from muster`), for the project `muster`:
+`ExportLine` per line (`muster-api`: `project`, `task`, `link`, `note`), for the project
+`muster`. `muster import` isn't built yet (roadmap Phase 4), so `load-backlog` beside this
+file loads it:
 
   * one task per open issue, with the id `muster-<N>` for GitHub issue N, so `muster-134`
     is `gh#134` and ids never move when issues come and go;
@@ -22,8 +23,7 @@ Rows and epics have no number of their own on GitHub, so each gets one from the 
 never reused. Unknown rows get the next free number and the registry file is rewritten
 (`--check` refuses instead). The output is sorted and has no clock in it but GitHub's own
 `createdAt`, so two runs on one backlog give the same bytes, and `diff old.jsonl new.jsonl`
-shows what moved. `--since OLD.jsonl` writes only the lines OLD doesn't have, which is
-what to import a second time.
+shows what moved. `--since OLD.jsonl` writes only the lines OLD doesn't have.
 
 Python 3 standard library only; safe under `python3 -I`.
 """
@@ -355,7 +355,7 @@ def build(
             f"Source: {DOCS_URL}docs/roadmap.md\n\n---\n\n{text}"
         )
         add_task(n, f"Phase {p}: {names.get(p, '')}".rstrip(": "), body, "epic", 3 if p >= 4 else 2,
-                 ["source:roadmap", f"phase:{p}", "epic"], stamp)
+                 ["source:roadmap", f"phase:{p}", f"roadmap:phase-{p}", "epic"], stamp)
 
     # roadmap rows
     kept = [r for r in roadmap["rows"] if r["id"] not in done]

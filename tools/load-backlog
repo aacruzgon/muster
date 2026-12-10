@@ -1,0 +1,189 @@
+#!/usr/bin/env python3
+"""Load a `backlog-to-muster` file into a Muster server through the `muster` CLI.
+
+`muster import` isn't built yet (roadmap Phase 4), so this does its job for this one file
+with `muster project add`, `create` and `link`, against whatever server the CLI's
+`config.toml` names (`XDG_CONFIG_HOME` moves it).
+
+Running it again creates nothing twice. A task is found by the label that names where it
+came from, `gh:<N>` for a GitHub issue and `roadmap:<id>` for a roadmap row or epic, so the
+server's ids needn't match the file's, and an edge is added only if its task doesn't have
+it. A task that is already there is left as it is, closed ones included: its text, labels
+and priority are never overwritten.
+
+Python 3 standard library only; safe under `python3 -I`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+from typing import Any, Callable
+
+# `muster ARGS...` with this standard input, giving its standard output.
+Run = Callable[[list[str], str], str]
+
+
+class LoadError(Exception):
+    """A load that can't go on; the message says why."""
+
+
+def external_key(labels: list[str]) -> str | None:
+    """The label that says where a task came from: `gh:<N>` or `roadmap:<id>`."""
+    found = [x for x in labels if x.startswith(("gh:", "roadmap:"))]
+    if len(found) > 1:
+        raise LoadError(f"a task has two origins: {', '.join(sorted(found))}")
+    return found[0] if found else None
+
+
+def parse(text: str) -> tuple[dict[str, Any] | None, list[dict[str, Any]], list[dict[str, Any]]]:
+    """The file's project line, if it has one, its tasks and its links."""
+    project = None
+    tasks: list[dict[str, Any]] = []
+    links: list[dict[str, Any]] = []
+    for n, line in enumerate(text.splitlines(), 1):
+        if not line.strip():
+            continue
+        item = json.loads(line)
+        record = item.get("record")
+        if record == "project":
+            project = item
+        elif record == "task":
+            if not external_key(item["labels"]):
+                raise LoadError(f"line {n}: {item['id']} has no gh: or roadmap: label to find it by")
+            tasks.append(item)
+        elif record == "link":
+            links.append(item)
+        else:
+            raise LoadError(f"line {n}: a {record!r} line, which this tool doesn't load")
+    return project, tasks, links
+
+
+def load(text: str, key: str, name: str, run: Run, dry_run: bool, say: Callable[[str], None]) -> dict[str, int]:
+    """Creates what the server lacks; the counts of what was made and what was there."""
+    project, tasks, links = parse(text)
+    if project:
+        key, name = project["key"], project["name"]
+
+    keys = [external_key(t["labels"]) for t in tasks]
+    if len(set(keys)) != len(keys):
+        raise LoadError("two tasks in the file have the same origin")
+    in_file = {t["id"] for t in tasks}
+    for link in links:
+        for end in (link["from"], link["to"]):
+            if end not in in_file:
+                raise LoadError(f"a link names {end}, which isn't in the file: load the whole file, not `--since` output")
+
+    counts = {"tasks": 0, "tasks_there": 0, "links": 0, "links_there": 0}
+    have_project = any(p["key"] == key for p in json.loads(run(["--json", "project", "list"], ""))["projects"])
+    server: dict[str, str] = {}  # origin label -> the server's task id
+    if have_project:
+        for task in json.loads(run(["--json", "--project", key, "list"], ""))["tasks"]:
+            origin = external_key(task["labels"])
+            if origin is None:
+                continue
+            if origin in server:
+                raise LoadError(f"{server[origin]} and {task['id']} are both {origin}: close one and take the label off")
+            server[origin] = task["id"]
+    elif not dry_run:
+        run(["project", "add", key, "--name", name], "")
+        say(f"added the project {key}")
+
+    ids: dict[str, str] = {}  # the file's id -> the server's
+    new: set[str] = set()  # server ids made in this run, which have no edges yet
+    for task in tasks:
+        origin = external_key(task["labels"])
+        assert origin is not None  # `parse` checked it
+        if origin in server:
+            ids[task["id"]] = server[origin]
+            counts["tasks_there"] += 1
+            continue
+        counts["tasks"] += 1
+        if dry_run:
+            ids[task["id"]] = f"({origin})"
+            new.add(ids[task["id"]])
+            say(f"would create {origin}  {task['title']}")
+            continue
+        args = ["--json", "--project", key, "create", "--body=-", f"--kind={task['kind']}", f"--priority={task['priority']}"]
+        args += [f"--label={x}" for x in task["labels"]]
+        args += [f"--acceptance={x}" for x in task["acceptance"]]
+        args += [f"--file={x}" for x in task["files"]]
+        made = json.loads(run([*args, "--", task["title"]], task["body"]))["id"]
+        ids[task["id"]] = made
+        new.add(made)
+        say(f"created {made}  {origin}  {task['title']}")
+
+    edges: dict[str, set[tuple[str, str, str]]] = {}  # server id -> its edges
+
+    def edges_of(task_id: str) -> set[tuple[str, str, str]]:
+        if task_id not in edges:
+            if task_id in new:
+                edges[task_id] = set()
+            else:
+                shown = json.loads(run(["--json", "show", task_id], ""))
+                edges[task_id] = {(x["from"], x["kind"], x["to"]) for x in shown["links"]}
+        return edges[task_id]
+
+    for link in links:
+        a, kind, b = ids[link["from"]], link["kind"], ids[link["to"]]
+        wanted = {(a, kind, b)}
+        if kind == "relates_to":  # it means the same both ways
+            wanted.add((b, kind, a))
+        # An edge shows on both its ends, so a task made now can't have it.
+        if a not in new and b not in new and wanted & edges_of(a):
+            counts["links_there"] += 1
+            continue
+        counts["links"] += 1
+        if dry_run:
+            say(f"would link {a} {kind} {b}")
+        else:
+            run(["link", a, kind, b], "")
+    return counts
+
+
+def cli_runner(muster: str) -> Run:
+    def run(args: list[str], stdin: str) -> str:
+        try:
+            done = subprocess.run([muster, *args], input=stdin, capture_output=True, text=True, encoding="utf-8")
+        except OSError as e:
+            raise LoadError(f"can't run {muster}: {e}") from e
+        if done.returncode != 0:
+            shown = " ".join(a for a in args if not a.startswith("--label="))
+            raise LoadError(f"`muster {shown}` exited {done.returncode}: {done.stderr.strip()}")
+        return done.stdout
+
+    return run
+
+
+def main(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(
+        prog="load-backlog",
+        description="Load a backlog-to-muster file through the muster CLI; what is already there is skipped.",
+    )
+    ap.add_argument("file", help="the JSONL file")
+    ap.add_argument("--muster", default=os.environ.get("MUSTER_BIN", "muster"), help="the CLI (default: $MUSTER_BIN, then muster on PATH)")
+    ap.add_argument("--project", default="muster", help="the project of a file with no project line (default: %(default)s)")
+    ap.add_argument("--name", default="Muster", help="its name, if it has to be added (default: %(default)s)")
+    ap.add_argument("--dry-run", action="store_true", help="read the server, say what would be made, write nothing")
+    args = ap.parse_args(argv)
+    try:
+        with open(args.file, encoding="utf-8") as f:
+            text = f.read()
+        c = load(text, args.project, args.name, cli_runner(args.muster), args.dry_run, print)
+    except (LoadError, OSError, ValueError, KeyError) as e:
+        print(f"load-backlog: {e}", file=sys.stderr)
+        return 1
+    verb = "would create" if args.dry_run else "created"
+    print(
+        f"load-backlog: {verb} {c['tasks']} tasks and {c['links']} links; "
+        f"{c['tasks_there']} tasks and {c['links_there']} links were there already",
+        file=sys.stderr,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
