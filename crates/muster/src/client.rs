@@ -1202,9 +1202,10 @@ mod tests {
         let took = start.elapsed();
         assert_eq!(e.exit_code(), ExitCode::Unreachable, "{e}");
         assert!(matches!(e, ClientError::Unreachable { .. }), "{e}");
+        // 5 s, written out rather than read from the policy, so a shorter default deadline
+        // fails here and not only in the arithmetic of the policy test.
         assert!(
-            took >= policy.deadline.saturating_sub(Duration::from_millis(100))
-                && took < policy.deadline + Duration::from_secs(1),
+            took >= Duration::from_millis(4900) && took < Duration::from_secs(6),
             "{took:?}"
         );
         // Two attempts fit, and never a third.
