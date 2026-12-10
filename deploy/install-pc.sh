@@ -213,6 +213,20 @@ EOF
   ((DRY_RUN)) && sed 's/^/     | /' "$tmp"
   rm -f "$tmp"
 fi
+# musterd listens on musterd.toml's bind, so step 9's checks and the client config use it
+# too, as cargo xtask deploy does: a file kept from an earlier run may name another address.
+if [[ -r "$CONF/musterd.toml" ]]; then
+  bind="$(sed -n 's/^[[:space:]]*bind[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$CONF/musterd.toml" | head -n 1)"
+  [[ "$bind" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}:[0-9]{1,5}$ ]] ||
+    die "$CONF/musterd.toml has no bind = \"<IPv4 address>:<port>\" line (found \"$bind\")"
+  [[ "$bind" != 0.0.0.0:* ]] || die "$CONF/musterd.toml binds $bind: musterd listens only on the tailnet address"
+  if [[ "$bind" != "$MUSTERD_ADDR" ]]; then
+    note "musterd.toml binds $bind, not $MUSTERD_ADDR (tailscale ip -4): the checks and the client config use $bind"
+  fi
+  MUSTERD_ADDR="$bind"
+elif [[ -e "$CONF/musterd.toml" ]]; then
+  note "can't read $CONF/musterd.toml: assuming it binds $MUSTERD_ADDR"
+fi
 
 say "4. SurrealDB $SURREAL_VERSION, its wrapper and muster-surreal.service"
 SURREAL_BIN="/opt/muster/surreal-$SURREAL_VERSION"
@@ -362,6 +376,10 @@ else
 fi
 if [[ -e "$CONF/config.toml" ]]; then
   note "$CONF/config.toml exists: kept"
+  if [[ -r "$CONF/config.toml" ]] &&
+    ! grep -qE "^[[:space:]]*server[[:space:]]*=[[:space:]]*\"http://${MUSTERD_ADDR//./\\.}/?\"" "$CONF/config.toml"; then
+    note "warning: its server isn't \"http://$MUSTERD_ADDR\", where musterd listens, so muster on the PC may not reach it"
+  fi
 else
   tmp="$(mktemp)"
   printf 'server = "http://%s"\nmachine = "pc"\n' "$MUSTERD_ADDR" >"$tmp"
