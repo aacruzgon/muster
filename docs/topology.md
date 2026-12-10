@@ -23,7 +23,7 @@ Every agent reaches one `musterd`, on one server host, Linux or macOS, and only 
 | Component | Listens on | Reached by |
 | --- | --- | --- |
 | SurrealDB (`surreal start`) | `127.0.0.1:8000` on the PC | `musterd` only |
-| `musterd` API | `100.99.23.103:7070`, the PC's tailnet address | `muster` on both machines, as `http://acruzdebian:7070` |
+| `musterd` API | `100.99.23.103:7070`, the PC's tailnet IPv4 address | `muster` on both machines, as `http://100.99.23.103:7070` |
 | `musterd` admin | a Unix socket, `$XDG_RUNTIME_DIR/musterd/admin.sock`, mode `0600`, in a directory mode `0700` (systemd sets `RuntimeDirectory=musterd` and `RuntimeDirectoryMode=0700`) | `musterd admin` on the PC ([CLI and API](cli-and-api.md#administration)) |
 
 In this deployment `musterd` binds only the tailnet address, in `tailscale` mode, so nothing on the home LAN or the internet can reach it. [Spike P0.9](spikes/p0-9.md) checked the bind on the PC, as a normal user with no capabilities:

@@ -18,6 +18,8 @@ A LaunchAgent on the Mac that, once a day, copies the newest backup from the PC 
 
 Before you start: the hourly backups run on the PC ([their install notes](../deploy/backup/README.md#install-on-the-pc)), the P7 is attached, and `ssh acruzgon@acruzdebian true` returns without asking for anything. Run the steps from a checkout of the repository on `main`.
 
+The P7 job uses the hostname in `acruzgon@acruzdebian` because the PC's `sshd` listens on all interfaces.
+
 ### 1. Tools
 
 ```sh
@@ -349,7 +351,7 @@ jq '{time, tasks, events}' "$MANIFEST"
 
 The tasks are the ones you had when the export was made, and nothing is `in_progress`. The restore is done.
 
-> **Real run:** also issue the other machines' tokens (`… admin token rotate pc`), copy each to that machine's `~/.config/muster/token` (mode 600), and set `server = "http://<this Mac's tailnet address>:7070"` in every machine's `config.toml`. **Skip step 12.** Delete only the plain-text export: `rm "$R/export.surql"`.
+> **Real run:** also issue the other machines' tokens (`… admin token rotate pc`), copy each to that machine's `~/.config/muster/token` (mode 600), and set `server = "http://<this Mac's tailnet IPv4 address>:7070"` in every machine's `config.toml`. Use the IPv4 address in `$TAILIP` from step 1. **Skip step 12.** Delete only the plain-text export: `rm "$R/export.surql"`.
 
 ### 12. Clean up, and record it
 
@@ -468,6 +470,8 @@ ssh -t acruzgon@acruzdebian
    ```
 
 5. **Only after `VERIFY OK`:** expire every claim, delete the notifier's cursor, and start everything:
+
+   Point every client's `config.toml` back to the PC. Set `server` to `http://` followed by the PC's `bind` address from `~/.config/muster/musterd.toml`, for example `http://100.99.23.103:7070`.
 
    ```sh
    ~/.local/bin/musterd admin expire-all --direct
