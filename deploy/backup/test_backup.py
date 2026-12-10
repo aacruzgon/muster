@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import random
 import shutil
+import signal
 import socket
 import stat
 import subprocess
@@ -543,7 +544,7 @@ class StubSurrealHandler(BaseHTTPRequestHandler):
 
 
 class UnfinishedRunTests(unittest.TestCase):
-    """Runs that take no export, with the script run as the unit runs it.
+    """Runs that take no export, or are stopped, with the script run as the unit runs it.
 
     SurrealDB and every tool are stubs, so these run everywhere.
     """
@@ -603,6 +604,14 @@ class UnfinishedRunTests(unittest.TestCase):
         self.addCleanup(proc.kill)
         return proc
 
+    def _pid_once_written(self, path: Path) -> int:
+        deadline = time.monotonic() + 30.0
+        while time.monotonic() < deadline:
+            if path.is_file() and path.read_text().endswith("\n"):
+                return int(path.read_text().split()[-1])
+            time.sleep(0.02)
+        self.fail(f"{path.name} was never written")
+
     def _assert_no_export(self, error_start: str) -> None:
         manifest = json.loads(self.manifest.read_text(encoding="utf-8"))
         self.assertEqual(manifest["kind"], "surql")
@@ -625,6 +634,37 @@ class UnfinishedRunTests(unittest.TestCase):
         self.assertFalse(self.restore_tests.exists())
         self._assert_no_export("database busy, export not taken")
 
+    def test_a_run_stopped_during_the_export_records_the_missed_hour(self) -> None:
+        # An export that never ends, as the one `TimeoutStartSec=` is there for.
+        self.env["MUSTER_SURREAL_BIN"] = self._tool(
+            "surreal", f'echo $$ >> "{self.exports}"; exec sleep 300'
+        )
+        proc = self._start()
+        child = self._pid_once_written(self.exports)
+        proc.send_signal(signal.SIGTERM)
+        _, stderr = proc.communicate(timeout=60)
+        self.assertEqual(proc.returncode, 1, stderr)
+        self.assertIn("stopped by SIGTERM", stderr)
+        self._assert_no_export("stopped by SIGTERM")
+        # The script ended the export it was waiting on.
+        with self.assertRaises(ProcessLookupError):
+            os.kill(child, 0)
+
+    def test_a_run_stopped_after_the_hourly_export_keeps_its_passed_manifest(self) -> None:
+        started = self.tmp / "daily.pid"
+        self.env["MUSTER_DAILY_JSONL"] = "1"
+        self.env["MUSTER_MUSTER_BIN"] = self._tool(
+            "muster", f'echo $$ >> "{started}"; exec sleep 300'
+        )
+        proc = self._start()
+        self._pid_once_written(started)
+        proc.send_signal(signal.SIGTERM)
+        _, stderr = proc.communicate(timeout=60)
+        self.assertEqual(proc.returncode, 1, stderr)
+        manifest = json.loads(self.manifest.read_text(encoding="utf-8"))
+        self.assertEqual(manifest["restore_test"], "passed")
+        self.assertTrue((self.export_dir / manifest["file"]).is_file())
+
 
 class SystemdUnitTests(unittest.TestCase):
     def test_unit_files_follow_hardening_and_p07_rules(self) -> None:
@@ -640,6 +680,8 @@ class SystemdUnitTests(unittest.TestCase):
         ]
 
         self.assertIn("Type=oneshot", service_lines)
+        self.assertIn("TimeoutStartSec=30min", service_lines)
+        self.assertIn("KillMode=mixed", service_lines)
         self.assertIn("EnvironmentFile=%h/.config/muster/backup.env", service_lines)
         self.assertIn(
             "LoadCredential=backup.pass:%h/.config/muster/backup.pass", service_lines

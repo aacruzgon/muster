@@ -25,6 +25,9 @@ Steps performed on each run:
      exports (`pre-migrate-*.surql`), archives (`archive-*`), directories,
      symlinks and unrelated files are untouched.
 
+A run sent SIGTERM (the unit's `TimeoutStartSec=`, or a stop) before its hourly
+manifest is written records one with no file, and exits 1.
+
 Exit status: 0 done, 5 database busy, 1 any other failure.
 """
 
@@ -39,6 +42,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -69,6 +73,16 @@ class BackupError(Exception):
 
 class DatabaseBusy(BackupError):
     """The database changed during every export attempt, so no export was taken."""
+
+
+class Terminated(BaseException):
+    """SIGTERM. A `BaseException`, so no handler of a failed step swallows it."""
+
+
+def _raise_terminated(_signum: int, _frame: object) -> None:
+    # A second SIGTERM mustn't interrupt writing the manifest; SIGKILL still ends the run.
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    raise Terminated
 
 
 @dataclass(frozen=True)
@@ -791,7 +805,24 @@ def run_backup(cfg: Config, now: datetime | None = None) -> dict[str, object]:
     manifest_dest = cfg.export_dir / f"muster-{stamp}.manifest.json"
     # What the manifest says, filled in as the run learns it.
     known: dict[str, object] = {"kind": "surql", "time": format_rfc3339(now_utc)}
+    try:
+        return _back_up(cfg, now_utc, stamp, manifest_dest, known)
+    except Terminated:
+        # A manifest already written stands: the signal came after the hourly export.
+        if not manifest_dest.exists():
+            write_no_export_manifest(
+                manifest_dest, known, "stopped by SIGTERM before the export was finished"
+            )
+        raise
 
+
+def _back_up(
+    cfg: Config,
+    now_utc: datetime,
+    stamp: str,
+    manifest_dest: Path,
+    known: dict[str, object],
+) -> dict[str, object]:
     password = read_password_file(cfg.pass_file)
     known["surrealdb_version"] = fetch_surreal_version(cfg.surreal_endpoint)
     token = signin_viewer(cfg.surreal_endpoint, password)
@@ -896,6 +927,7 @@ def main(argv: list[str] | None = None) -> int:
         default=os.environ.get("MUSTER_BACKUP_NOW") or None,
     )
     args = parser.parse_args(argv)
+    signal.signal(signal.SIGTERM, _raise_terminated)
     try:
         cfg = load_config()
         now = parse_utc_timestamp(args.now) if args.now else None
@@ -905,6 +937,9 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_BUSY
     except BackupError as err:
         print(f"muster-backup: {err}", file=sys.stderr)
+        return EXIT_FAILED
+    except Terminated:
+        print("muster-backup: stopped by SIGTERM", file=sys.stderr)
         return EXIT_FAILED
     print(
         f"muster-backup: ok {manifest['file']} "

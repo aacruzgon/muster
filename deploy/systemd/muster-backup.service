@@ -10,6 +10,12 @@ EnvironmentFile=%h/.config/muster/backup.env
 # never on the command line or in the environment (docs/security.md, spike P0.7).
 LoadCredential=backup.pass:%h/.config/muster/backup.pass
 ExecStart=%h/.local/bin/muster-backup
+# A oneshot unit has no start timeout by default, so a hung export or import would block every
+# later run. At the timeout systemd sends the script SIGTERM, on which it records the missed hour;
+# KillMode=mixed signals only the script, and SIGKILLs whatever it leaves
+# (docs/backup-and-recovery.md, "A run that doesn't finish").
+TimeoutStartSec=30min
+KillMode=mixed
 # Hardening (docs/operations.md, spike P0.7):
 # - Never ProtectHome=yes: in a user unit it hides /run/user/<uid>, breaking LoadCredential=.
 # - PrivateTmp=yes isolates temporary plaintext exports while restore-test and age run.
