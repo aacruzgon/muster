@@ -703,7 +703,7 @@ mod tests {
         /// Reads the request, then says nothing for this long.
         Stall(Duration),
         /// Reads the request, waits this long, then does the act: a slow store.
-        After(Duration, Box<Act>),
+        After(Duration, Box<Self>),
     }
 
     fn ok(body: &str) -> Act {
@@ -1163,7 +1163,7 @@ mod tests {
         assert!(p.attempt >= Duration::from_millis(2500), "{p:?}");
         // The second attempt gets what the first and the longest pause leave, which
         // must outlast the store's budget too.
-        let second = p.deadline - p.attempt - p.backoff * 3 / 2;
+        let second = p.deadline.saturating_sub(p.attempt + p.backoff * 3 / 2);
         assert!(second > Duration::from_secs(2), "{p:?}");
         // N7: unreachable is exit 6 within 3 s.
         assert!(p.unreachable <= Duration::from_secs(3), "{p:?}");
@@ -1203,7 +1203,7 @@ mod tests {
         assert_eq!(e.exit_code(), ExitCode::Unreachable, "{e}");
         assert!(matches!(e, ClientError::Unreachable { .. }), "{e}");
         assert!(
-            took >= policy.deadline - Duration::from_millis(100)
+            took >= policy.deadline.saturating_sub(Duration::from_millis(100))
                 && took < policy.deadline + Duration::from_secs(1),
             "{took:?}"
         );
