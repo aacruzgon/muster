@@ -47,6 +47,8 @@ class FakeMuster:
             edge = (args[1], args[2], args[3])
             if edge in self.links:
                 raise m.LoadError("the edge exists already")  # as the server refuses it
+            if edge[1] == "parent_of" and any(k == "parent_of" and b == edge[2] for _, k, b in self.links):
+                raise m.LoadError("task already has a parent")
             self.links.append(edge)
             return ""
         assert args[0] == "--project", args
@@ -127,6 +129,19 @@ class Load(unittest.TestCase):
         run(s)
         flipped = jsonl(PROJECT, *TASKS, link(8, "relates_to", 1004))
         self.assertEqual(run(s, flipped)["links_there"], 1)
+
+    def test_a_task_moved_to_another_parent_keeps_its_own_and_the_rest_loads(self):
+        s = FakeMuster()
+        run(s)
+        epic = task(1001, "roadmap:phase-4", kind="epic")
+        moved = jsonl(PROJECT, *TASKS, epic, link(1001, "parent_of", 8), *LINKS[1:], link(1001, "relates_to", 8))
+        for dry_run in (True, False, False):
+            said: list[str] = []
+            m.load(moved, "muster", "Muster", s, dry_run, said.append)
+            self.assertEqual(len([x for x in said if x.startswith("left muster-1 under muster-2")]), 1, said)
+        self.assertIn(("muster-2", "parent_of", "muster-1"), s.links)
+        self.assertIn(("muster-4", "relates_to", "muster-1"), s.links)
+        self.assertEqual(len(s.links), 4)
 
     def test_a_dry_run_writes_nothing(self):
         s = FakeMuster()

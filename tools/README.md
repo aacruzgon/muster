@@ -73,7 +73,7 @@ muster ready
 
 - **The server numbers the tasks,** so its ids aren't the file's: GitHub issue 8 may become `muster-1`. Find a task by its label, `muster list --label gh:8`.
 - **Running it again creates nothing twice.** A task whose `gh:` or `roadmap:` label is already in the project is skipped, closed ones included, and so is an edge its task already has. A run that stopped part way is finished by running it again. Don't run two at once.
-- **It never updates or removes.** A task that is there keeps its text, labels and priority, even if the issue or the row has changed, and an edge the roadmap dropped stays.
+- **It never updates or removes.** A task that is there keeps its text, labels and priority, even if the issue or the row has changed, and stays open when its issue has been closed. An edge the roadmap dropped stays, and a task whose issue moved to another phase stays under the epic it has; the loader says so and loads the rest.
 - `created_at` is the time of the load; the format's own times are kept only by `import`.
 - `--muster PATH` (or `MUSTER_BIN`) names the CLI.
 

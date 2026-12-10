@@ -136,6 +136,13 @@ def load(text: str, key: str, name: str, run: Run, dry_run: bool, say: Callable[
         if a not in new and b not in new and wanted & edges_of(a):
             counts["links_there"] += 1
             continue
+        # A task has one parent, so the server refuses a second one, on this run and every
+        # later one. An issue moved to another phase keeps the parent it has.
+        if kind == "parent_of" and b not in new:
+            parent = next((x for x, k, y in edges_of(b) if k == kind and y == b), None)
+            if parent is not None:
+                say(f"left {b} under {parent}; the file puts it under {a} (move it with `muster unlink` and `muster link`)")
+                continue
         counts["links"] += 1
         if dry_run:
             say(f"would link {a} {kind} {b}")
