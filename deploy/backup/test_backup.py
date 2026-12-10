@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.machinery import SourceFileLoader
@@ -11,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import random
+import re
 import shutil
 import signal
 import socket
@@ -1036,6 +1038,130 @@ class ExportGuardTests(unittest.TestCase):
         )
         self.assertEqual(self._counts()[0], before[0])
         self.assertNotIn("counts moved", error)
+
+    # An edit as the store commits it: the task's `rev` and its event's `task_rev` move
+    # together, in one transaction.
+    EDIT = (
+        "BEGIN; "
+        "LET $t = (UPDATE ONLY task:['uwb', 1] SET rev += 1 RETURN AFTER); "
+        "CREATE event SET task = $t.id, task_rev = $t.rev, task_seq = 0, actor = 'mac:orch', "
+        "machine = 'mac', verb = 'edited', at = time::now(); "
+        "COMMIT;"
+    )
+
+    # The same edit with an old event deleted in its commit, as B3's archive may do in the
+    # same window: the task and event counts stay level, so only the change feed shows it.
+    EDIT_LEVEL = EDIT.replace(
+        "BEGIN; ", "BEGIN; DELETE (SELECT VALUE id FROM event WHERE task = NONE LIMIT 1)[0]; "
+    )
+
+    def _torn(self, manifest: dict[str, object]) -> bool:
+        """Whether a taken export holds task 1 at another `rev` than its newest event's.
+
+        The stubbed zstd and age leave the export as plain text."""
+        text = (self.cfg.export_dir / str(manifest["file"])).read_text(encoding="utf-8")
+        task = re.search(r"id: task:\['uwb', 1\], .*?, rev: (\d+)u32", text)
+        events = re.findall(r"task: task:\['uwb', 1\], task_rev: (\d+)u32", text)
+        assert task is not None and events, "the export lacks task 1 or its events"
+        return int(task.group(1)) != max(int(rev) for rev in events)
+
+    def test_a_commit_between_the_first_read_and_the_export_is_refused(self) -> None:
+        # The commit lands after the guard's first read, before `surreal export` starts: the
+        # export holds it in full, but the guard can't tell, so it refuses.
+        snapshot = mb.take_snapshot
+        reads = 0
+
+        def write_after_first_read(endpoint: str, token: str, since: int) -> object:
+            nonlocal reads
+            reads += 1
+            taken = snapshot(endpoint, token, since)
+            if reads % 2 == 1:
+                self.db.sql(self.EDIT)
+            return taken
+
+        with mock.patch.object(mb, "take_snapshot", write_after_first_read):
+            with self.assertRaises(mb.DatabaseBusy):
+                mb.run_backup(self.cfg, now=self.now)
+        self.assertEqual(reads, 2 * mb.MAX_EXPORT_ATTEMPTS)
+
+    def _race(self, *, guard: bool, gaps: tuple[float, ...], runs: int) -> tuple[int, int, int]:
+        """Runs `runs` backups while a writer commits edits that keep the counts level, with
+        `gaps` between them, and returns how many exports were taken, how many of those are
+        torn, and how many attempts were refused.
+
+        4.0.1's export is one snapshot (docs/reviews/surrealdb-docs.md, N1), so the export
+        here is made to tear as one that isn't would: everything up to `task` from one
+        export, then `task` from a second taken a moment later."""
+        export = mb.run_surreal_export
+        rng = random.Random(130)
+        attempts = 0
+
+        def tearing_export(cfg: object, password: str, dest: Path) -> None:
+            nonlocal attempts
+            attempts += 1
+            export(cfg, password, dest)
+            time.sleep(rng.choice((0.0, 0.05, 0.2)))
+            later = dest.with_name("later.surql")
+            export(cfg, password, later)
+            marker = "-- TABLE DATA: task\n"
+            head = dest.read_text(encoding="utf-8").split(marker)[0]
+            tail = later.read_text(encoding="utf-8").split(marker)[1]
+            later.unlink()
+            dest.write_text(head + marker + tail, encoding="utf-8")
+
+        self.db.sql(
+            "REMOVE EVENT append_only ON event; FOR $i IN 1..3000 { CREATE event SET "
+            "actor = 'admin', machine = 'musterd', verb = 'edited', at = d'2025-01-01T00:00:00Z' };"
+        )
+        stop = threading.Event()
+
+        def writer() -> None:
+            gap = random.Random(1306)
+            while not stop.is_set():
+                self.db.sql(self.EDIT_LEVEL)
+                stop.wait(gap.choice(gaps))
+
+        thread = threading.Thread(target=writer)
+        thread.start()
+        taken = torn = 0
+        try:
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(mb, "run_surreal_export", tearing_export))
+                if not guard:
+                    # Without the guard the manifest's counts, read after the export, may
+                    # not be the export's, so the restore test is skipped too.
+                    stack.enter_context(
+                        mock.patch.object(mb, "changed_during", lambda before, after: None)
+                    )
+                    stack.enter_context(
+                        mock.patch.object(mb, "run_restore_test", lambda *args: (True, ""))
+                    )
+                for run in range(runs):
+                    try:
+                        manifest = mb.run_backup(self.cfg, now=self.now + timedelta(hours=run))
+                    except mb.DatabaseBusy:
+                        continue
+                    taken += 1
+                    torn += self._torn(manifest)
+        finally:
+            stop.set()
+            thread.join()
+        return taken, torn, attempts - taken
+
+    def test_no_export_taken_under_a_writer_loop_is_torn(self) -> None:
+        # Gaps from none to longer than an attempt, so some attempts are refused and some
+        # exports are taken.
+        taken, torn, refused = self._race(guard=True, gaps=(0.0, 0.05, 0.3, 2.0), runs=10)
+        self.assertEqual(torn, 0, f"{torn} of {taken} exports taken were torn")
+        self.assertGreater(taken, 0)
+        self.assertGreater(refused, 0)
+
+    def test_the_writer_loop_tears_an_export_the_guard_does_not_watch(self) -> None:
+        # The control for the test above (rule 17): without the guard the same writer tears
+        # an export, so the race the guard refuses does happen.
+        taken, torn, _ = self._race(guard=False, gaps=(0.0, 0.01), runs=6)
+        self.assertEqual(taken, 6)
+        self.assertGreater(torn, 0)
 
 
 class EndToEndSurrealBackupTests(unittest.TestCase):
