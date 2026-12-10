@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Tests of p7-backup. The PC is a local directory behind a stand-in `ssh`, the keychain a
-stand-in `security`, and `musterd` a script that records what restore-test was given; `age`
-and `zstd` are the real ones.
+"""Tests of p7-backup and of p7-gate, its key's forced command on the PC. The PC is a local
+directory behind a stand-in `ssh` that runs the real p7-gate, the keychain a stand-in
+`security`, and `musterd` a script that records what restore-test was given; `age` and `zstd`
+are the real ones.
 
   python3 -I -m unittest discover -s deploy/backup -p 'p7_test.py' -v
 
@@ -28,6 +29,7 @@ import unittest
 
 HERE = Path(__file__).resolve().parent
 SCRIPT = HERE / "p7-backup"
+GATE = HERE / "p7-gate"
 PLIST = HERE.parent / "launchd" / "com.alancruz.muster-backup.plist"
 
 
@@ -86,13 +88,17 @@ class Rig(unittest.TestCase):
         self.secret = next(line for line in lines if line.startswith("AGE-SECRET-KEY-"))
         self.recipient = next(line for line in lines if "public key:" in line).split()[-1]
 
-        # `ssh [options] host command`: the command runs in the PC's home, unless it's down.
+        # `ssh [options] host request`: as sshd does for the job's key, runs p7-gate in the
+        # PC's home with the request in SSH_ORIGINAL_COMMAND, unless the PC is down.
         ssh = script(
             self.root / "ssh",
-            f'for last; do :; done\n[ -e "{self.root}/pc-down" ] && '
-            '{ echo "connect timed out" >&2; exit 255; }\n'
-            f'cd "{self.pc}" && exec sh -c "$last"',
+            f'printf "%s\\n" "$@" > "{self.root}/ssh-args"\n'
+            'for last; do :; done\n'
+            f'[ -e "{self.root}/pc-down" ] && {{ echo "connect timed out" >&2; exit 255; }}\n'
+            f'HOME="{self.pc}" SSH_ORIGINAL_COMMAND="$last" exec "{sys.executable}" -I "{GATE}"',
         )
+        key_file = self.root / "ssh-key"
+        key_file.touch()
         security = script(self.root / "security", f'cat "{self.root}/keychain"')
         (self.root / "keychain").write_text(self.secret + "\n")
         # restore-test: keeps what it was given, and exits with the code in musterd-exit.
@@ -108,6 +114,7 @@ class Rig(unittest.TestCase):
             "MUSTER_P7_DIR": str(self.dest),
             "MUSTER_P7_STATE_DIR": str(self.root / "state"),
             "MUSTER_P7_SSH_BIN": str(ssh),
+            "MUSTER_P7_SSH_KEY": str(key_file),
             "MUSTER_P7_SECURITY_BIN": str(security),
             "MUSTER_MUSTERD_BIN": str(musterd),
             "MUSTER_SURREAL_BIN": "/opt/surreal-under-test",
@@ -242,6 +249,26 @@ class CopyTests(Rig):
 
         self.assertEqual(done.returncode, 1)
         self.assertIn("unexpected file", done.stderr)
+
+    def test_signs_in_with_its_own_key_and_no_other(self) -> None:
+        self.hourly("20261209T060000Z")
+
+        self.assertEqual(self.run_cli("copy").returncode, 0)
+
+        args = (self.root / "ssh-args").read_text().splitlines()
+        self.assertEqual(args[args.index("-i") + 1], self.env["MUSTER_P7_SSH_KEY"])
+        for option in ("IdentitiesOnly=yes", "IdentityAgent=none", "ControlPath=none"):
+            self.assertIn(option, args)
+
+    def test_without_its_key_it_does_not_try_ssh(self) -> None:
+        self.hourly("20261209T060000Z")
+        Path(self.env["MUSTER_P7_SSH_KEY"]).unlink()
+
+        done = self.run_cli("copy")
+
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("SSH key isn't at", done.stderr)
+        self.assertFalse((self.root / "ssh-args").exists())
 
     def test_no_passed_export_is_a_failure(self) -> None:
         self.hourly("20261209T060000Z", passed=False)
@@ -410,6 +437,141 @@ class DrillTests(Rig):
 
         self.assertEqual(done.returncode, 1)
         self.assertIn("can't read the keychain item", self.receipt()["drill"]["detail"])
+
+
+class GateTests(unittest.TestCase):
+    """p7-gate as sshd runs it: whatever the client asked for is in SSH_ORIGINAL_COMMAND."""
+
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory(prefix="p7-gate-")
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name)
+        self.exports = self.home / ".local" / "share" / "muster" / "exports"
+        self.exports.mkdir(parents=True)
+        self.receipt = self.home / ".local" / "state" / "musterd" / "p7-receipt.json"
+
+    def gate(self, request: str | None, *args: str, stdin: bytes = b""):
+        env = {"HOME": str(self.home), "PATH": os.environ.get("PATH", "")}
+        if request is not None:
+            env["SSH_ORIGINAL_COMMAND"] = request
+        return subprocess.run(
+            [sys.executable, "-I", str(GATE), *args],
+            env=env,
+            cwd=self.home,
+            input=stdin,
+            capture_output=True,
+        )
+
+    def tree(self) -> dict[str, bytes]:
+        return {
+            str(p.relative_to(self.home)): p.read_bytes()
+            for p in self.home.rglob("*")
+            if p.is_file() and not p.is_symlink()
+        }
+
+    BACKUPS = [
+        "archive-20261201T020000Z.jsonl.zst.age",
+        "archive-20261201T020000Z.manifest.json",
+        "muster-20261209T060000Z.manifest.json",
+        "muster-20261209T060000Z.surql.zst.age",
+        "muster-daily-20261209.jsonl.zst.age",
+        "muster-daily-20261209.manifest.json",
+    ]
+    # The export directory's other files. The pre-migrate exports are plaintext.
+    OTHERS = [
+        "pre-migrate-20261210T025635.855Z.surql",
+        "muster-20261209T060000Z.surql",
+        "archive-20261201T020000Z.jsonl",
+        ".muster-20261209T060000Z.surql.zst.age.partial",
+        ".archive-pending.json",
+    ]
+
+    def fill(self) -> None:
+        for name in self.BACKUPS + self.OTHERS:
+            (self.exports / name).write_text(f"contents of {name}")
+
+    def test_lists_and_sends_only_encrypted_backups_and_their_manifests(self) -> None:
+        self.fill()
+
+        listed = self.gate("list")
+
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        self.assertEqual(listed.stdout.decode().split(), self.BACKUPS)
+        for name in self.BACKUPS:
+            got = self.gate(f"get {name}")
+            self.assertEqual((got.returncode, got.stdout), (0, f"contents of {name}".encode()))
+        for name in self.OTHERS:
+            got = self.gate(f"get {name}")
+            self.assertEqual((got.returncode, got.stdout), (126, b""), name)
+
+    def test_an_argument_names_another_export_directory(self) -> None:
+        other = self.home / "elsewhere"
+        other.mkdir()
+        (other / "muster-daily-20261209.manifest.json").write_text("{}")
+
+        listed = self.gate("list", str(other))
+
+        self.assertEqual(listed.stdout.decode().split(), ["muster-daily-20261209.manifest.json"])
+
+    def test_refuses_a_shell_a_write_a_delete_and_every_other_path(self) -> None:
+        self.fill()
+        secret = self.home / ".ssh" / "id_ed25519"
+        secret.parent.mkdir()
+        secret.write_text("a private key")
+        before = self.tree()
+        name = "muster-20261209T060000Z.surql.zst.age"
+        for request in (
+            None,  # a login with no command: a shell
+            "",
+            "sh",
+            "bash -i",
+            "ls -1 -- .local/share/muster/exports",
+            f"cat -- .local/share/muster/exports/{name}",
+            f"rm -f -- .local/share/muster/exports/{name}",
+            "cat > .ssh/authorized_keys",
+            "rsync --server --sender -logDtpr . .local/share/muster/exports/",
+            "scp -t .ssh/authorized_keys",
+            "/usr/lib/openssh/sftp-server",
+            "list; rm -f canary",
+            "list .ssh",
+            f"get {name}; rm -f canary",
+            f"get {name} .ssh/id_ed25519",
+            "get .ssh/id_ed25519",
+            "get ../../../../.ssh/id_ed25519",
+            f"get {secret}",
+            "get archive-x/../../../../../.ssh/id_ed25519.age",
+            f"get {name}\nrm -f canary",
+            "put-receipt .ssh/authorized_keys",
+        ):
+            done = self.gate(request, stdin=b'{"copy": {}}')
+            self.assertEqual((done.returncode, done.stdout), (126, b""), request)
+            self.assertIn(b"p7-gate: refused", done.stderr)
+        self.assertEqual(self.tree(), before)
+
+    def test_does_not_follow_a_link_with_a_backups_name(self) -> None:
+        secret = self.home / "secret"
+        secret.write_text("a private key")
+        (self.exports / "archive-link.age").symlink_to(secret)
+        os.mkfifo(self.exports / "archive-fifo.age")
+
+        for name in ("archive-link.age", "archive-fifo.age"):
+            done = self.gate(f"get {name}")
+            self.assertNotEqual(done.returncode, 0, name)
+            self.assertEqual(done.stdout, b"", name)
+
+    def test_writes_the_receipt_and_nothing_but_a_whole_one(self) -> None:
+        first = b'{"copy": {"time": "2026-12-09T07:00:00Z"}}\n'
+        done = self.gate("put-receipt", stdin=first)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.receipt.read_bytes(), first)
+        self.assertEqual(stat.S_IMODE(self.receipt.stat().st_mode), 0o600)
+
+        too_big = json.dumps({"detail": "x" * (64 * 1024)}).encode()
+        for refused in (b"", first[:20], b"[1]", b"\xff", too_big):
+            done = self.gate("put-receipt", stdin=refused)
+            self.assertEqual(done.returncode, 126, refused[:20])
+            self.assertEqual(self.receipt.read_bytes(), first)
+        self.assertEqual(list(self.receipt.parent.iterdir()), [self.receipt])
 
 
 class PruneTests(unittest.TestCase):
