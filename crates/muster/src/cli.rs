@@ -158,6 +158,10 @@ pub struct ShowArgs {
     /// Include its notes.
     #[arg(long)]
     pub notes: bool,
+    /// Print instead the brief a worker is started with: the task, its last notes and
+    /// how to finish it, as Markdown (`rex-agent spawn --task` hands it to the worker); not with `--json`.
+    #[arg(long, conflicts_with_all = ["events", "notes"])]
+    pub brief: bool,
 }
 
 /// `muster list`.

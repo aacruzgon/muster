@@ -1,30 +1,78 @@
 //! `muster show`: one task with its links, claim, notes and history.
 
 use muster_api::TaskDetail;
+use muster_core::{Brief, BriefNote, LinkKind};
 
-use super::Context;
-use super::shared::{self, Host, format};
+use super::shared::{self, CommandError, Host, format};
+use super::{Context, Output};
 use crate::cli::ShowArgs;
 use crate::error::CliError;
 
 /// Runs the command.
 ///
 /// # Errors
-/// What the request fails with: exit 2 for a task that doesn't exist.
+/// Exit 1 for `--brief` with `--json`; what the request fails with: exit 2 for a task
+/// that doesn't exist.
 pub fn run(ctx: &Context, args: &ShowArgs) -> Result<(), CliError> {
     shared::with_process(ctx, |host| execute(ctx, args, host))
 }
 
 pub(super) fn execute(ctx: &Context, args: &ShowArgs, host: &mut Host<'_>) -> Result<(), CliError> {
+    if args.brief && ctx.output == Output::Json {
+        return Err(CommandError::BriefIsText.into());
+    }
     let mut query = Vec::new();
     if args.events {
         query.push(("events", "true".to_owned()));
     }
-    if args.notes {
+    if args.notes || args.brief {
         query.push(("notes", "true".to_owned()));
     }
     let detail: TaskDetail = shared::get(ctx, &shared::task_path(&args.id, ""), &query)?;
+    if args.brief {
+        let text = brief(detail).render();
+        return host.emit(Output::Human, &(), |out| out.write_all(text.as_bytes()));
+    }
     host.emit(ctx.output, &detail, |out| format::detail(out, &detail))
+}
+
+/// The brief's facts from the task as `musterd` showed it, with its notes. An edge of a
+/// kind this build doesn't know says nothing about a parent or a blocked task.
+fn brief(detail: TaskDetail) -> Brief {
+    let TaskDetail {
+        task, links, notes, ..
+    } = detail;
+    let kind = |l: &muster_api::LinkView, k: LinkKind| l.kind.known() == Some(&k);
+    let parent = links
+        .iter()
+        .find(|l| kind(l, LinkKind::ParentOf) && l.to == task.id)
+        .map(|l| l.from.clone());
+    let blocks = links
+        .iter()
+        .filter(|l| kind(l, LinkKind::Blocks) && l.from == task.id)
+        .map(|l| l.to.clone())
+        .collect();
+    let notes = notes
+        .unwrap_or_default()
+        .into_iter()
+        .map(|n| BriefNote {
+            author: n.author,
+            kind: n.kind.known().copied(),
+            created_at: n.created_at,
+            body: n.body,
+        })
+        .collect();
+    Brief {
+        id: task.id,
+        title: task.title,
+        priority: task.priority,
+        body: task.body,
+        acceptance: task.acceptance,
+        files: task.files,
+        parent,
+        blocks,
+        notes,
+    }
 }
 
 #[cfg(test)]
@@ -122,6 +170,37 @@ mod tests {
         assert!(text.contains("mac:human (finding):"), "{text}");
         assert!(text.contains("    found it"), "{text}");
         assert!(text.contains("events"), "{text}");
+    }
+
+    #[test]
+    fn the_brief_has_the_task_its_edges_and_its_notes_and_refuses_json() {
+        let rig = rig_with_task();
+        rig.create("uwb", "the epic");
+        rig.create("uwb", "after it");
+        rig.run(&["link", "uwb-2", "parent_of", "uwb-1"]).out();
+        rig.run(&["link", "uwb-1", "blocks", "uwb-3"]).out();
+        rig.run_in(&["note", "uwb-1"], "halfway", &Env::default())
+            .out();
+        let out = rig.run(&["show", "uwb-1", "--brief"]);
+        let text = out.out();
+        for expected in [
+            "# uwb-1: Fix the relay\n",
+            "```text\nIt drops frames.\n```",
+            "- no drops\n",
+            "- src/relay.rs\n",
+            "It is part of `uwb-2`.",
+            "It blocks `uwb-3`:",
+            "mac:human (progress, ",
+            "halfway",
+            "muster close \"$MUSTER_TASK\" --report -",
+        ] {
+            assert!(text.contains(expected), "{expected}: {text}");
+        }
+        let json = rig.run(&["--json", "show", "uwb-1", "--brief"]);
+        assert_eq!(json.code(), ExitCode::BadInput);
+        assert!(json.stdout.is_empty(), "{}", json.stdout);
+        let both = ["muster", "show", "uwb-1", "--brief", "--notes"];
+        assert!(<crate::cli::Cli as clap::Parser>::try_parse_from(both).is_err());
     }
 
     #[test]
