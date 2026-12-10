@@ -34,7 +34,7 @@ pub struct Config {
     /// ([`check_bind_address`]).
     pub bind: SocketAddrV4,
     /// The Tailscale nodes allowed to connect, by `Node.ComputedName`, such as
-    /// `alans-macbook-pro` and `acruzdebian`. Never empty.
+    /// `alans-macbook-pro-1` and `acruzdebian`. Never empty.
     pub allowed_peers: Vec<String>,
     /// The file of machine-token hashes, by default [`DEFAULT_MACHINE_TOKENS`] (the unit's
     /// `StateDirectory=`: `~/.config/muster` is read-only to `musterd`). A leading `~/` is
