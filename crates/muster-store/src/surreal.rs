@@ -295,7 +295,7 @@ pub struct TransactionTimedOut {
     pub after: Duration,
 }
 
-fn timed_out(after: Duration) -> Fail {
+pub(crate) fn timed_out(after: Duration) -> Fail {
     Fail::Store(StoreError::Unavailable(Box::new(TransactionTimedOut {
         after,
     })))
@@ -1399,6 +1399,12 @@ impl SurrealStore {
             Err(_) => Err(fail_to_store(timed_out(deadline.after))),
             Ok(result) => result.map_err(|e| StoreError::Unavailable(Box::new(e))),
         }
+    }
+
+    /// How long one store call may take ([`ConnectOptions::transaction_timeout`]), for a
+    /// statement to bound itself on the server too (the search's `TIMEOUT $bound`).
+    pub(crate) fn transaction_timeout(&self) -> Duration {
+        self.shared.options.transaction_timeout
     }
 
     /// A new call's deadline.

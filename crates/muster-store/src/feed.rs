@@ -14,14 +14,22 @@
 //! read goes on from there until it has the commits asked for or both feeds end.
 //!
 //! **Search** (docs/data-model.md, "Search"). Each word is asked of `task_title`, `task_body`
-//! and `note_text` in a query of its own, one per field, and the words' hits are intersected
-//! here. One field per query, and not `title @1@ $word OR body @2@ $word`: 4.0.1 scores a row
+//! and `note_text` in a statement of its own, one per field and one request each, whose rows
+//! are compact (a task's project key, its number and the field's score). Each response is
+//! folded into a small map of the tasks every word so far found before the next is asked for,
+//! and only the top `limit` are ranked and named at the end, so `musterd` holds one field's
+//! rows and a few dozen bytes a candidate, not every hit of every word as decoded records
+//! (#122).
+//! One field per statement, and not `title @1@ $word OR body @2@ $word`: 4.0.1 scores a row
 //! the `OR` matched through one field by the other field's partial match too, so for a word the
 //! analyzer splits, such as `p0-2`, a body holding only `p` would count as matched and add to
-//! the rank. A word's matches in a field are then exactly the rows the field's query returns.
+//! the rank. A word's matches in a field are then exactly the rows the field's statement
+//! returns.
 
 use core::num::NonZeroU32;
-use std::collections::{BTreeMap, BTreeSet};
+use core::time::Duration;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::time::Instant;
 
 use jiff::Timestamp;
 use muster_core::{
@@ -31,12 +39,20 @@ use muster_core::{
 use serde::Deserialize;
 use serde::de::IntoDeserializer;
 use serde::de::value::Error as WireError;
-use surrealdb::types::{Array, Datetime, Number, RecordId, RecordIdKey, SurrealValue, Value};
+use surrealdb::types::{
+    Array, Datetime, Number, QueryError, RecordId, RecordIdKey, SurrealValue, Value,
+};
 
 use crate::meta::known_project;
 use crate::read::stored_actor;
-use crate::surreal::{Fail, FeedTable, Param, Stmt, SurrealStore, Tx, from_datetime, to_datetime};
+use crate::surreal::{
+    Fail, FeedTable, Param, Stmt, SurrealStore, Tx, from_datetime, timed_out, to_datetime,
+};
 use crate::{ChangeSet, SearchHit, StoreError, StoreResult};
+
+#[cfg(test)]
+#[path = "search_tests.rs"]
+mod search_tests;
 
 /// A record this module reads that doesn't decode: a bug, reported loudly as the source of
 /// [`StoreError::Unavailable`], except in the change feed, which skips and logs it.
@@ -77,7 +93,6 @@ fn task_id(record: &RecordId) -> Result<TaskId, BadFeed> {
 // ---------------------------------------------------------------------------------------------
 
 const WORDS: Param = Param::new("words");
-const WORD: Param = Param::new("word");
 const PROJECT: Param = Param::new("project");
 const FIRST: Param = Param::new("first");
 const PAST: Param = Param::new("past");
@@ -100,70 +115,252 @@ fn task_bound(project: &ProjectKey, number: i64) -> RecordId {
 /// Each word as the `words` analyzer reads it: its terms.
 const ANALYZE: &str = "RETURN array::map($words, |$word| search::analyze('words', $word))";
 
-// One word's matches, one statement per field, in `SearchField`'s order: the task each row
-// matched, and the field's BM25 score for it.
-const WORD_EVERYWHERE: &str = "\
-    SELECT id AS found, search::score(1) AS score FROM task WHERE title @1@ $word; \
-    SELECT id AS found, search::score(1) AS score FROM task WHERE body @1@ $word; \
-    SELECT task AS found, search::score(1) AS score FROM note WHERE body @1@ $word";
+/// A field's statement bounds itself on the server by the time left before the store call's
+/// deadline: cancelling a transaction that ran out of time doesn't stop a statement SurrealDB is
+/// still running.
+const BOUND: Param = Param::new("bound");
+
+/// The least a statement is given, so that a call at its deadline still sends a positive
+/// `TIMEOUT` (which SurrealDB refuses at once) and never one of zero.
+const LEAST_BOUND: Duration = Duration::from_millis(1);
+
+/// The store call's deadline as a search's field statements see it.
+#[derive(Debug, Clone, Copy)]
+struct CallDeadline {
+    /// No later than the store's own deadline for the call.
+    until: Instant,
+    /// The store call's timeout ([`SurrealStore::transaction_timeout`]).
+    after: Duration,
+}
+
+impl CallDeadline {
+    /// Taken before the call starts, so `until` comes no later than the store's deadline.
+    fn starting_now(after: Duration) -> Self {
+        Self {
+            until: Instant::now() + after,
+            after,
+        }
+    }
+
+    /// The time left, at least [`LEAST_BOUND`]: a field statement's `TIMEOUT`, so that the
+    /// statements of a search share the call's deadline instead of each getting all of it.
+    fn left(self) -> Duration {
+        self.until
+            .saturating_duration_since(Instant::now())
+            .max(LEAST_BOUND)
+    }
+
+    /// A statement the server stopped at its `TIMEOUT` ends the call as the store's own
+    /// deadline does ([`crate::TransactionTimedOut`]); any other failure is left as it is.
+    fn stopped(self, e: Fail) -> Fail {
+        match e {
+            Fail::Db(e) if matches!(e.query_details(), Some(QueryError::TimedOut { .. })) => {
+                timed_out(self.after)
+            }
+            e => e,
+        }
+    }
+}
+const WORD: Param = Param::new("word");
+
+// One word's matches in one field, a statement and a request each, in `SearchField`'s order:
+// each row the task, as its project key and number (no record id, which decodes to a table
+// name and an array per row), and the field's BM25 score.
+const TITLES_EVERYWHERE: &str = "SELECT VALUE [record::id(id)[0], record::id(id)[1], \
+    search::score(1)] FROM task WHERE title @1@ $word TIMEOUT $bound";
+const BODIES_EVERYWHERE: &str = "SELECT VALUE [record::id(id)[0], record::id(id)[1], \
+    search::score(1)] FROM task WHERE body @1@ $word TIMEOUT $bound";
+const NOTES_EVERYWHERE: &str = "SELECT VALUE [record::id(task)[0], record::id(task)[1], \
+    search::score(1)] FROM note WHERE body @1@ $word TIMEOUT $bound";
 // A task's project is matched through `task_status`, whose first field it is, and a note's
 // through `note_task`: the note's task lies between `task:[key, 0]` and `task:[key, 2^32]`,
 // which holds exactly the project's tasks, since a task number is a `u32` above zero and the
 // key is compared first. Both bounds are index ranges that 4.0.1 intersects with the full-text
 // hits (a `BitmapAnd`), so neither filter waits for every project's hits; on 100,000 tasks a
 // note filter on `record::id(task)[0]` ran after them and cost a project's search ~0.3 s.
-const WORD_IN_PROJECT: &str = "\
-    SELECT id AS found, search::score(1) AS score FROM task \
-    WHERE title @1@ $word AND project = $project; \
-    SELECT id AS found, search::score(1) AS score FROM task \
-    WHERE body @1@ $word AND project = $project; \
-    SELECT task AS found, search::score(1) AS score FROM note \
-    WHERE body @1@ $word AND task > $first AND task < $past";
+const TITLES_IN_PROJECT: &str = "SELECT VALUE [record::id(id)[0], record::id(id)[1], \
+    search::score(1)] FROM task WHERE title @1@ $word AND project = $project TIMEOUT $bound";
+const BODIES_IN_PROJECT: &str = "SELECT VALUE [record::id(id)[0], record::id(id)[1], \
+    search::score(1)] FROM task WHERE body @1@ $word AND project = $project TIMEOUT $bound";
+const NOTES_IN_PROJECT: &str = "SELECT VALUE [record::id(task)[0], record::id(task)[1], \
+    search::score(1)] FROM note WHERE body @1@ $word AND task > $first AND task < $past \
+    TIMEOUT $bound";
 
-/// One row of a word's query: a task, and one field's score for it.
-#[derive(Debug, SurrealValue)]
-struct HitRow {
-    found: RecordId,
-    score: f64,
+/// The fields a word is asked of, in the order its scores are added.
+const FIELDS: [SearchField; 3] = [SearchField::Title, SearchField::Body, SearchField::Notes];
+
+/// `field`'s statement for one word, in `project` or everywhere.
+fn field_statement(field: SearchField, project: Option<&ProjectKey>, bound: Duration) -> Stmt {
+    let stmt = match (field, project) {
+        (SearchField::Title, None) => Stmt::new(TITLES_EVERYWHERE),
+        (SearchField::Body, None) => Stmt::new(BODIES_EVERYWHERE),
+        (_, None) => Stmt::new(NOTES_EVERYWHERE),
+        (SearchField::Title, Some(_)) => Stmt::new(TITLES_IN_PROJECT),
+        (SearchField::Body, Some(_)) => Stmt::new(BODIES_IN_PROJECT),
+        (_, Some(_)) => Stmt::new(NOTES_IN_PROJECT),
+    };
+    let stmt = stmt.bind(BOUND, bound);
+    match (field, project) {
+        (SearchField::Title | SearchField::Body, Some(project)) => {
+            stmt.bind(PROJECT, crate::meta::project_record(project))
+        }
+        (_, Some(project)) => stmt
+            .bind(FIRST, task_bound(project, BELOW_FIRST))
+            .bind(PAST, task_bound(project, PAST_LAST)),
+        (_, None) => stmt,
+    }
 }
 
-/// One word's matches in one task.
+/// A task while the words are read: its project's place in [`Projects`], and its number.
+type Key = (u32, u32);
+
+/// The projects the hits are in, each key held once.
 #[derive(Debug, Default)]
-struct WordHit {
-    title: Option<f64>,
-    body: Option<f64>,
-    /// The best score among the task's notes that match.
-    note: Option<f64>,
+struct Projects {
+    keys: Vec<ProjectKey>,
+    places: HashMap<String, u32>,
 }
 
-impl WordHit {
-    fn fields(&self) -> impl Iterator<Item = (SearchField, f64)> {
-        [
-            (SearchField::Title, self.title),
-            (SearchField::Body, self.body),
-            (SearchField::Notes, self.note),
-        ]
-        .into_iter()
-        .filter_map(|(field, score)| score.map(|score| (field, score)))
+impl Projects {
+    fn place(&mut self, key: String) -> Result<u32, BadFeed> {
+        if let Some(place) = self.places.get(&key) {
+            return Ok(*place);
+        }
+        let place = u32::try_from(self.keys.len()).map_err(|_| BadFeed::TaskKey)?;
+        self.keys
+            .push(ProjectKey::new(key.as_str()).map_err(|_| BadFeed::TaskKey)?);
+        self.places.insert(key, place);
+        Ok(place)
+    }
+
+    fn task(&self, (place, number): Key) -> Result<TaskId, BadFeed> {
+        let project = usize::try_from(place)
+            .ok()
+            .and_then(|place| self.keys.get(place))
+            .ok_or(BadFeed::TaskKey)?;
+        Ok(TaskId {
+            project: project.clone(),
+            number: TaskNumber::new(NonZeroU32::new(number).ok_or(BadFeed::TaskKey)?),
+        })
     }
 }
 
 /// A task that every word so far has matched.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Copy, Default)]
 struct Found {
-    /// The words' title, body and best-note scores, summed.
+    /// The words' title, body and best-note scores, added in that order, word by word.
     score: f64,
-    /// Where any of the words matched.
-    matched: BTreeSet<SearchField>,
+    /// Where any of the words matched: a bit for each of [`FIELDS`].
+    matched: u8,
+    /// How many words have matched it.
+    words: usize,
 }
 
-impl Found {
-    fn add(&mut self, word: &WordHit) {
-        for (field, score) in word.fields() {
-            self.score += score;
-            self.matched.insert(field);
+/// One field's matches for one word, read as one response: each row a task and the field's
+/// score for it, its best note's for notes. The response is dropped before the next is asked
+/// for, so `musterd` holds one field's rows at a time.
+async fn field_hits(
+    tx: &Tx,
+    projects: &mut Projects,
+    stmt: Stmt,
+    field: SearchField,
+    deadline: CallDeadline,
+) -> Result<HashMap<Key, f64>, Fail> {
+    let rows: Vec<Value> = tx
+        .run(stmt)
+        .await
+        .map_err(|e| deadline.stopped(e))?
+        .take(0)?;
+    #[cfg(test)]
+    let _ = search_tests::RESPONSES.try_with(|sizes| sizes.borrow_mut().push(rows.len()));
+    let mut hits = HashMap::with_capacity(rows.len());
+    for row in rows {
+        let (key, number, score) =
+            <(String, u32, f64)>::from_value(row).map_err(|_| BadFeed::TaskKey)?;
+        let task = (projects.place(key)?, number);
+        if field == SearchField::Notes {
+            let best = hits.entry(task).or_insert(score);
+            *best = best.max(score);
+        } else {
+            hits.insert(task, score);
         }
     }
+    Ok(hits)
+}
+
+/// The tasks every word of `text` matches somewhere, highest summed score first, then by id, at
+/// most `limit`, each with its score: [`search`]'s answer.
+///
+/// Each word is read field by field, a response each, and folded into a map of the tasks every
+/// word so far found, a few dozen bytes a task, before the next is asked for: the first word's
+/// tasks enter it, a later word's add to those already in it, and a task a word didn't find
+/// leaves it.
+/// A task's scores are added as the per-word reads added them, title, body and best note for the
+/// first word, then the second's, so the sums are the same bit for bit. Only the top `limit`
+/// are then sorted and named. Each statement's `TIMEOUT` is the time `deadline` leaves.
+async fn ranked(
+    tx: &Tx,
+    project: Option<&ProjectKey>,
+    text: &SearchText,
+    limit: NonZeroU32,
+    deadline: CallDeadline,
+) -> Result<Vec<(SearchHit, f64)>, Fail> {
+    let mut projects = Projects::default();
+    let mut found: HashMap<Key, Found> = HashMap::new();
+    for (word, asked) in words(tx, text).await?.into_iter().enumerate() {
+        for (bit, field) in FIELDS.into_iter().enumerate() {
+            let bound = deadline.left();
+            #[cfg(test)]
+            let _ = search_tests::BOUNDS.try_with(|bounds| bounds.borrow_mut().push(bound));
+            let stmt = field_statement(field, project, bound).bind(WORD, asked.clone());
+            for (task, score) in field_hits(tx, &mut projects, stmt, field, deadline).await? {
+                let so_far = if word == 0 {
+                    found.entry(task).or_default()
+                } else if let Some(so_far) = found.get_mut(&task) {
+                    so_far
+                } else {
+                    continue;
+                };
+                so_far.score += score;
+                so_far.matched |= 1 << bit;
+                so_far.words = word + 1;
+            }
+        }
+        // No later word can bring a task back.
+        found.retain(|_, so_far| so_far.words == word + 1);
+        if found.is_empty() {
+            break;
+        }
+    }
+    let by_rank = |a: &(Key, Found), b: &(Key, Found)| {
+        b.1.score
+            .total_cmp(&a.1.score)
+            .then_with(|| projects.keys[a.0.0 as usize].cmp(&projects.keys[b.0.0 as usize]))
+            .then(a.0.1.cmp(&b.0.1))
+    };
+    let mut top: Vec<(Key, Found)> = found.into_iter().collect();
+    let limit = usize::try_from(limit.get()).unwrap_or(usize::MAX);
+    if top.len() > limit {
+        top.select_nth_unstable_by(limit, by_rank);
+        top.truncate(limit);
+    }
+    top.sort_unstable_by(by_rank);
+    top.into_iter()
+        .map(|(task, found)| {
+            let matched = FIELDS
+                .into_iter()
+                .enumerate()
+                .filter(|(bit, _)| found.matched & (1 << bit) != 0)
+                .map(|(_, field)| field)
+                .collect();
+            let hit = SearchHit {
+                task: projects.task(task)?,
+                matched,
+            };
+            Ok((hit, found.score))
+        })
+        .collect::<Result<_, BadFeed>>()
+        .map_err(Fail::from)
 }
 
 /// The words to search `text` for: split at whitespace, each word's punctuation dropped, a word
@@ -210,101 +407,28 @@ fn without_punctuation(word: &str) -> String {
         .join(" ")
 }
 
-/// The tasks that `word` matches, in their titles, bodies or notes.
-async fn word_hits(
-    tx: &Tx,
-    project: Option<&ProjectKey>,
-    word: &str,
-) -> Result<BTreeMap<TaskId, WordHit>, Fail> {
-    let stmt = match project {
-        Some(project) => Stmt::new(WORD_IN_PROJECT)
-            .bind(PROJECT, crate::meta::project_record(project))
-            .bind(FIRST, task_bound(project, BELOW_FIRST))
-            .bind(PAST, task_bound(project, PAST_LAST)),
-        None => Stmt::new(WORD_EVERYWHERE),
-    };
-    let mut res = tx.run(stmt.bind(WORD, word.to_owned())).await?;
-    // The statements' order: title, body, notes.
-    let titles: Vec<HitRow> = res.take(0)?;
-    let bodies: Vec<HitRow> = res.take(1)?;
-    let notes: Vec<HitRow> = res.take(2)?;
-    let mut hits: BTreeMap<TaskId, WordHit> = BTreeMap::new();
-    for row in titles {
-        hits.entry(task_id(&row.found)?).or_default().title = Some(row.score);
-    }
-    for row in bodies {
-        hits.entry(task_id(&row.found)?).or_default().body = Some(row.score);
-    }
-    for row in notes {
-        let best = &mut hits.entry(task_id(&row.found)?).or_default().note;
-        *best = Some(best.map_or(row.score, |other| other.max(row.score)));
-    }
-    Ok(hits)
-}
-
 /// [`crate::Store::search`]: the tasks every word of `text` matches somewhere, ranked by the
-/// sum of the words' scores, then by id, at most `limit`.
+/// sum of the words' scores, then by id, at most `limit` ([`ranked`]).
 pub(crate) async fn search(
     store: &SurrealStore,
     project: Option<&ProjectKey>,
     text: &SearchText,
     limit: NonZeroU32,
 ) -> StoreResult<Vec<SearchHit>> {
-    let limit = usize::try_from(limit.get()).unwrap_or(usize::MAX);
+    let deadline = CallDeadline::starting_now(store.transaction_timeout());
     store
         .read(|tx| async move {
             let result = async {
                 if let Some(project) = project {
                     known_project(&tx, project).await?;
                 }
-                let mut found: Option<BTreeMap<TaskId, Found>> = None;
-                for word in words(&tx, text).await? {
-                    let hits = word_hits(&tx, project, &word).await?;
-                    let kept = match found.take() {
-                        None => hits
-                            .iter()
-                            .map(|(id, hit)| {
-                                let mut first = Found::default();
-                                first.add(hit);
-                                (id.clone(), first)
-                            })
-                            .collect(),
-                        Some(before) => before
-                            .into_iter()
-                            .filter_map(|(id, mut so_far)| {
-                                so_far.add(hits.get(&id)?);
-                                Some((id, so_far))
-                            })
-                            .collect::<BTreeMap<_, _>>(),
-                    };
-                    // No later word can bring a task back.
-                    let none_left = kept.is_empty();
-                    found = Some(kept);
-                    if none_left {
-                        break;
-                    }
-                }
-                Ok(rank(found.unwrap_or_default(), limit))
+                let hits = ranked(&tx, project, text, limit, deadline).await?;
+                Ok(hits.into_iter().map(|(hit, _)| hit).collect())
             }
             .await;
             (tx, result)
         })
         .await
-}
-
-/// The hits, highest score first, then by task id; the limit applies after the ranking.
-fn rank(found: BTreeMap<TaskId, Found>, limit: usize) -> Vec<SearchHit> {
-    // A `BTreeMap` yields ids in order, and the sort is stable, so ties stay in id order.
-    let mut ranked: Vec<(TaskId, Found)> = found.into_iter().collect();
-    ranked.sort_by(|(_, a), (_, b)| b.score.total_cmp(&a.score));
-    ranked
-        .into_iter()
-        .take(limit)
-        .map(|(task, found)| SearchHit {
-            task,
-            matched: found.matched,
-        })
-        .collect()
 }
 
 // ---------------------------------------------------------------------------------------------
