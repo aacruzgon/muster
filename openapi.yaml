@@ -2458,7 +2458,7 @@ components:
           description: An instant, RFC 3339, from musterd's clock
   responses:
     Problem:
-      description: 'An error, as RFC 9457 problem details. `code` is the CLI''s exit code, and the status follows from it: 422 (code 1, Bad input or a refused rule); 404 (code 2, Not found); 409 (code 3, Already claimed); 409 (code 4, Lease lost); 503 (code 5, Busy, retry later); 503 (code 6, Database unreachable); 426 (code 7, Version mismatch); 401 (code 8, Not authorized); 500 (code 9, Internal error).'
+      description: An error, as RFC 9457 problem details. `code` is the CLI's exit code. HTTP statuses and their exit codes are 422 (code 1, Bad input or a refused rule); 404 (code 2, Not found); 409 (code 3, Already claimed); 409 (code 4, Lease lost); 503 (code 5, Busy, retry later); 503 (code 6, Database unreachable); 426 (code 7, Version mismatch); 401 (code 8, Not authorized); 500 (code 9, Internal error); 413 (code 1, Request body too large); 415 (code 1, Unsupported content encoding).
       headers:
         Muster-API-Version:
           $ref: '#/components/headers/Muster-API-Version'
