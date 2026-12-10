@@ -1499,19 +1499,38 @@ components:
     DoctorCheck:
       type: string
       description: |-
-        The checks `musterd` runs for `muster doctor` (docs/operations.md). The CLI adds
-        its own clock-skew and version checks.
+        The checks `musterd` runs for `muster doctor` (docs/operations.md, "Health and
+        observability"). The CLI adds its own reachability, version, clock-skew and
+        down-server checks.
       enum:
       - database
       - schema
+      - schema_definitions
       - stale_claims
       - hourly_export
       - restore_test
       - p7_copy
       - drill
       - disk_free
+      - lingering
+      - clock_feed
+      - tailscale_keys
       - conflict_rate
       - secret_scan
+      - read_latency
+      - read_latency_p99
+      - write_latency
+      - write_latency_p99
+      - notifier_lag
+      - notifier_lag_p99
+      - notifier_cursor
+      - unread_inboxes
+      - reaper
+      - store_deadline
+      - memory
+      - restarts
+      - push_failures
+      - health_watch
     DoctorReport:
       type: object
       description: '`GET /v1/doctor`.'

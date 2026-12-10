@@ -1236,3 +1236,96 @@ fn each_operation_that_reads_a_query_names_its_parameters() {
     assert_eq!(names("importTasks"), ["from"]);
     assert_eq!(names("createTask"), Vec::<String>::new());
 }
+
+#[test]
+fn doctor_check_wire_names_and_schema_match_operations() {
+    let expected: [(DoctorCheck, &str); 28] = [
+        (DoctorCheck::Database, "database"),
+        (DoctorCheck::Schema, "schema"),
+        (DoctorCheck::SchemaDefinitions, "schema_definitions"),
+        (DoctorCheck::StaleClaims, "stale_claims"),
+        (DoctorCheck::HourlyExport, "hourly_export"),
+        (DoctorCheck::RestoreTest, "restore_test"),
+        (DoctorCheck::P7Copy, "p7_copy"),
+        (DoctorCheck::Drill, "drill"),
+        (DoctorCheck::DiskFree, "disk_free"),
+        (DoctorCheck::Lingering, "lingering"),
+        (DoctorCheck::ClockFeed, "clock_feed"),
+        (DoctorCheck::TailscaleKeys, "tailscale_keys"),
+        (DoctorCheck::ConflictRate, "conflict_rate"),
+        (DoctorCheck::SecretScan, "secret_scan"),
+        (DoctorCheck::ReadLatency, "read_latency"),
+        (DoctorCheck::ReadLatencyP99, "read_latency_p99"),
+        (DoctorCheck::WriteLatency, "write_latency"),
+        (DoctorCheck::WriteLatencyP99, "write_latency_p99"),
+        (DoctorCheck::NotifierLag, "notifier_lag"),
+        (DoctorCheck::NotifierLagP99, "notifier_lag_p99"),
+        (DoctorCheck::NotifierCursor, "notifier_cursor"),
+        (DoctorCheck::UnreadInboxes, "unread_inboxes"),
+        (DoctorCheck::Reaper, "reaper"),
+        (DoctorCheck::StoreDeadline, "store_deadline"),
+        (DoctorCheck::Memory, "memory"),
+        (DoctorCheck::Restarts, "restarts"),
+        (DoctorCheck::PushFailures, "push_failures"),
+        (DoctorCheck::HealthWatch, "health_watch"),
+    ];
+
+    for (variant, wire) in expected {
+        let serialized = serde_json::to_value(variant).unwrap();
+        assert_eq!(serialized, json!(wire), "{variant:?}");
+        let parsed: DoctorCheck = serde_json::from_value(serialized.clone()).unwrap();
+        assert_eq!(parsed, variant);
+        let growing: Growing<DoctorCheck> = serde_json::from_value(serialized).unwrap();
+        assert_eq!(growing, variant);
+        assert_eq!(growing.to_string(), wire);
+    }
+
+    let doc = serde_json::to_value(openapi()).unwrap();
+    let schema_names: Vec<&str> = doc["components"]["schemas"]["DoctorCheck"]["enum"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    let expected_names: Vec<&str> = expected.iter().map(|(_, wire)| *wire).collect();
+    assert_eq!(schema_names, expected_names);
+}
+
+#[test]
+fn an_older_cli_reads_an_unknown_doctor_check_as_versioning_promises() {
+    // docs/versioning.md: `DoctorCheck` is a growing set. A client built before a new
+    // check existed reads it as `Growing::Unknown`, shows `<name> (unknown)`, and passes
+    // it on unchanged in `--json` without breaking the rest of the report.
+    let wire = json!({
+        "checks": [
+            {"check": "read_latency", "level": "ok", "detail": "ready p95 24 ms (1520 requests)"},
+            {"check": "future_probe", "level": "warn", "detail": "something new"}
+        ]
+    });
+    let report: DoctorReport = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(report.checks.len(), 2);
+
+    assert_eq!(report.checks[0].check, DoctorCheck::ReadLatency);
+    assert_eq!(
+        report.checks[0].check.known(),
+        Some(&DoctorCheck::ReadLatency)
+    );
+    assert_eq!(report.checks[0].check.to_string(), "read_latency");
+
+    assert_eq!(
+        report.checks[1].check,
+        Growing::Unknown("future_probe".into())
+    );
+    assert_eq!(report.checks[1].check.known(), None);
+    assert_eq!(report.checks[1].check.to_string(), "future_probe (unknown)");
+    assert_eq!(report.checks[1].level, CheckLevel::Warn);
+
+    // Passed on unchanged in `--json`.
+    assert_eq!(serde_json::to_value(&report).unwrap(), wire);
+
+    // Non-string check names and unknown check levels are still refused.
+    let non_string = json!({"check": 42, "level": "ok", "detail": "d"});
+    assert!(serde_json::from_value::<CheckResult>(non_string).is_err());
+    let bad_level = json!({"check": "future_probe", "level": "info", "detail": "d"});
+    assert!(serde_json::from_value::<CheckResult>(bad_level).is_err());
+}

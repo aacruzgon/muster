@@ -304,32 +304,100 @@ pub enum CheckLevel {
     Fail,
 }
 
-/// The checks `musterd` runs for `muster doctor` (docs/operations.md). The CLI adds
-/// its own clock-skew and version checks.
+/// The checks `musterd` runs for `muster doctor` (docs/operations.md, "Health and
+/// observability"). The CLI adds its own reachability, version, clock-skew and
+/// down-server checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum DoctorCheck {
-    /// SurrealDB answers, with its version.
+    /// SurrealDB answers a read within 500 ms, as `/readyz` checks, with its version
+    /// (docs/operations.md, "Health and observability").
     Database,
-    /// The schema is at the version this `musterd` expects.
+    /// The schema is at the version this `musterd` expects (docs/operations.md, "Health
+    /// and observability").
     Schema,
-    /// Claims held by agents retired or unseen for longer than a lease.
+    /// Live `INFO FOR DB` and `INFO FOR TABLE` definitions match what this `musterd`'s
+    /// schema version expects, repeating the startup check (docs/operations.md, "Health
+    /// and observability").
+    SchemaDefinitions,
+    /// Claims held by agents retired or unseen for longer than a lease
+    /// (docs/operations.md, "Health and observability").
     StaleClaims,
-    /// Age of the last hourly export.
+    /// Age of the newest hourly export, from its manifest (docs/operations.md, "Health
+    /// and observability").
     HourlyExport,
-    /// The last export's `restore-test`.
+    /// The newest manifest's `restore-test` result and the age of the last passed
+    /// restore test (docs/operations.md, "Health and observability").
     RestoreTest,
-    /// Age of the last verified copy on the P7.
+    /// Age of the last verified copy on the P7, from its receipt (docs/operations.md,
+    /// "Health and observability").
     P7Copy,
-    /// Age of the last passed weekly decrypt drill.
+    /// Age of the last passed weekly decrypt drill, from the P7 receipt
+    /// (docs/operations.md, "Health and observability").
     Drill,
-    /// Free disk on the PC.
+    /// Free disk space on the server host (docs/operations.md, "Health and
+    /// observability").
     DiskFree,
-    /// Commit conflicts over the last hour.
+    /// Systemd user lingering for the `musterd` user (`loginctl show-user ... -p Linger`)
+    /// (docs/operations.md, "Health and observability").
+    Lingering,
+    /// Whether the server clock is behind the newest change-feed versionstamp
+    /// (`muster_core::check_clock`), which refuses writes (docs/operations.md, "Health
+    /// and observability").
+    ClockFeed,
+    /// Whether any allowed Tailscale node's key has an expiry, checked via `LocalAPI` in
+    /// `tailscale` mode (docs/operations.md, "Health and observability").
+    TailscaleKeys,
+    /// Commit conflicts over the last hour (docs/operations.md, "Health and
+    /// observability").
     ConflictRate,
-    /// Token-shaped strings in text written since the last scan.
+    /// Token-shaped strings in text written since the last scan (docs/operations.md,
+    /// "Health and observability").
     SecretScan,
+    /// Hourly p95 server latency for `ready` and `show` against N2's 50 ms target
+    /// (docs/operations.md, "Latency against N2 and N3").
+    ReadLatency,
+    /// Hourly p99 server latency for `ready` and `show` against the 100 ms warning
+    /// threshold (docs/operations.md, "Latency against N2 and N3").
+    ReadLatencyP99,
+    /// Hourly p95 server latency for `claim` and `close` against N3's 100 ms target
+    /// (docs/operations.md, "Latency against N2 and N3").
+    WriteLatency,
+    /// Hourly p99 server latency for `claim` and `close` against the 200 ms warning
+    /// threshold (docs/operations.md, "Latency against N2 and N3").
+    WriteLatencyP99,
+    /// Hourly p95 lag from a commit's versionstamp to its notice written in an inbox
+    /// (docs/operations.md, "Quiet failures").
+    NotifierLag,
+    /// Hourly p99 lag from a commit's versionstamp to its notice written in an inbox
+    /// (docs/operations.md, "Quiet failures").
+    NotifierLagP99,
+    /// How long the oldest commit to `task` or `event` has waited for the notifier's
+    /// saved cursor to pass it (docs/operations.md, "Quiet failures").
+    NotifierCursor,
+    /// Unread notice depth for recently active agents without a push target
+    /// (docs/operations.md, "Quiet failures").
+    UnreadInboxes,
+    /// Age of the reaper's last successful pass against four reaper intervals and
+    /// `[leases] warn_before` (docs/operations.md, "Quiet failures").
+    Reaper,
+    /// Store calls that hit the 2-second deadline over the last hour
+    /// (docs/operations.md, "Quiet failures").
+    StoreDeadline,
+    /// `musterd` and SurrealDB working-set memory against their N9 limits
+    /// (docs/operations.md, "Memory").
+    Memory,
+    /// Automatic systemd restarts of `musterd` and `muster-surreal` within the last
+    /// hour, naming `oom-kill` where the journal reports it (docs/operations.md,
+    /// "Restarts").
+    Restarts,
+    /// Hourly failed, timed-out or paused webhook push batches per `webhook:<name>`
+    /// target (docs/operations.md, "Quiet failures").
+    PushFailures,
+    /// Whether at least one live subscription names `health` so health notices reach a
+    /// subscriber (docs/operations.md, "Health and observability").
+    HealthWatch,
 }
 
 /// One doctor result.
