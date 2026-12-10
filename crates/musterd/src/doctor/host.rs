@@ -180,26 +180,51 @@ fn backup_directory(text: &str, home: Option<&Path>) -> Option<PathBuf> {
     })
 }
 
-pub(crate) async fn backups(config: &Config) -> Option<Backups> {
-    let env = tokio::fs::read_to_string(&config.backup_env).await.ok()?;
+/// Why this host's backups can't be read.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum BackupsError {
+    /// `backup.env`, or the export directory it names.
+    #[error("can't read {}", .path.display())]
+    Unreadable {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    /// The export directory is under the home directory, and there is none.
+    #[error("{} needs a home directory to name the exports, and HOME isn't set", .0.display())]
+    NoHome(PathBuf),
+}
+
+pub(crate) async fn backups(config: &Config) -> Result<Backups, BackupsError> {
+    let unreadable = |path: &Path, source| BackupsError::Unreadable {
+        path: path.to_owned(),
+        source,
+    };
+    let env = tokio::fs::read_to_string(&config.backup_env)
+        .await
+        .map_err(|source| unreadable(&config.backup_env, source))?;
     let home = std::env::var_os("HOME")
         .filter(|home| !home.is_empty())
         .map(PathBuf::from);
-    let directory = backup_directory(&env, home.as_deref())?;
-    read_manifests(&directory).await
+    let directory = backup_directory(&env, home.as_deref())
+        .ok_or_else(|| BackupsError::NoHome(config.backup_env.clone()))?;
+    read_manifests(&directory)
+        .await
+        .map_err(|source| unreadable(&directory, source))
 }
 
-async fn read_manifests(directory: &Path) -> Option<Backups> {
+/// The manifests in `directory`. A directory that doesn't exist yet holds none.
+async fn read_manifests(directory: &Path) -> std::io::Result<Backups> {
     let mut entries = match tokio::fs::read_dir(directory).await {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Some(Backups::default());
+            return Ok(Backups::default());
         }
-        Err(_) => return None,
+        Err(error) => return Err(error),
     };
     let mut backups = Backups::default();
     let mut latest = None;
-    while let Some(entry) = entries.next_entry().await.ok()? {
+    while let Some(entry) = entries.next_entry().await? {
         let name = entry.file_name();
         let Some(stamp) = name
             .to_str()
@@ -231,7 +256,7 @@ async fn read_manifests(directory: &Path) -> Option<Backups> {
             backups.last_pass = backups.last_pass.max(at);
         }
     }
-    Some(backups)
+    Ok(backups)
 }
 
 pub(super) async fn command(program: &str, args: &[&str]) -> Option<String> {

@@ -274,3 +274,72 @@ fn conflict_rate_divides_by_writes_and_not_by_their_retries() {
         );
     }
 }
+
+/// A configuration whose `backup.env` is in `directory`, with `health` as its `[health]` table.
+fn config_in(directory: &std::path::Path, health: &str) -> crate::config::Config {
+    let text = format!(
+        "bind = \"127.0.0.1:7070\"\nallowed_peers = [\"mac\"]\n\
+         machine_tokens = \"/unused\"\ndatabase_url = \"ws://127.0.0.1:8000\"\n\
+         database_user = \"musterd\"\n[health]\n{health}\n"
+    );
+    crate::config::Config::parse(&text, &directory.join("musterd.toml"), None).unwrap()
+}
+
+async fn backup_report(config: &crate::config::Config) -> Vec<CheckResult> {
+    backup_section(host::backups(config).await, &config.health, time())
+}
+
+#[tokio::test]
+async fn a_missing_backup_env_is_silent_unless_backups_are_expected() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = dir.path().join("backup.env");
+    for unset in ["", "backups_expected = false"] {
+        assert_eq!(backup_report(&config_in(dir.path(), unset)).await, []);
+    }
+    let expected = config_in(dir.path(), "backups_expected = true");
+    let checks = backup_report(&expected).await;
+    assert_eq!(checks.len(), 2);
+    assert_eq!(checks[0].check, DoctorCheck::HourlyExport);
+    assert_eq!(checks[1].check, DoctorCheck::RestoreTest);
+    for result in checks {
+        assert_eq!(result.level, CheckLevel::Fail);
+        assert!(
+            result.detail.starts_with(&format!(
+                "backups are expected on this host, but can't read {}: ",
+                env.display()
+            )),
+            "{}",
+            result.detail
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_unreadable_backup_env_or_export_directory_fails_when_backups_are_expected() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = dir.path().join("backup.env");
+    let expected = config_in(dir.path(), "backups_expected = true");
+    // A directory where the file should be: it exists, and no user can read it as a file.
+    std::fs::create_dir(&env).unwrap();
+    let checks = backup_report(&expected).await;
+    assert_eq!(checks.len(), 2);
+    assert!(checks[0].detail.contains(&env.display().to_string()));
+    assert_eq!(backup_report(&config_in(dir.path(), "")).await, []);
+
+    // A readable backup.env that names a file as the export directory.
+    std::fs::remove_dir(&env).unwrap();
+    let exports = dir.path().join("exports");
+    std::fs::write(&exports, "not a directory").unwrap();
+    std::fs::write(&env, format!("MUSTER_EXPORT_DIR={}\n", exports.display())).unwrap();
+    let checks = backup_report(&expected).await;
+    assert_eq!(checks.len(), 2);
+    for result in checks {
+        assert_eq!(result.level, CheckLevel::Fail);
+        assert!(
+            result.detail.contains(&exports.display().to_string()),
+            "{}",
+            result.detail
+        );
+    }
+    assert_eq!(backup_report(&config_in(dir.path(), "")).await, []);
+}

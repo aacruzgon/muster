@@ -65,12 +65,16 @@ pub struct Config {
 pub struct HealthConfig {
     /// The cgroup v2 directory for the SurrealDB unit.
     pub surreal_cgroup: PathBuf,
+    /// Whether this host should have backups. When it should, the backup checks fail if
+    /// `backup.env` or the export directory can't be read; otherwise they aren't listed.
+    pub backups_expected: bool,
 }
 
 impl Default for HealthConfig {
     fn default() -> Self {
         Self {
             surreal_cgroup: PathBuf::from("/sys/fs/cgroup/system.slice/muster-surreal.service"),
+            backups_expected: false,
         }
     }
 }
@@ -307,6 +311,18 @@ lease = "PT20M"
             )),
             Err(ConfigError::Parse { .. })
         ));
+    }
+
+    #[test]
+    fn backups_are_expected_only_when_the_health_table_says_so() {
+        assert!(!parse(FULL).unwrap().health.backups_expected);
+        let expected = parse(&format!("{FULL}\n[health]\nbackups_expected = true")).unwrap();
+        assert!(expected.health.backups_expected);
+        // The other keys of the table keep their defaults.
+        assert_eq!(
+            expected.health.surreal_cgroup,
+            HealthConfig::default().surreal_cgroup
+        );
     }
 
     #[test]

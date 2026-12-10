@@ -11,6 +11,7 @@ use muster_core::ClockCheck;
 use muster_store::Store;
 
 use crate::AppState;
+use crate::config::HealthConfig;
 use crate::metrics::{Counter, Hour, Timing};
 
 pub(crate) mod host;
@@ -47,9 +48,7 @@ async fn report<S: Store>(State(state): State<AppState<S>>) -> Json<DoctorReport
     let mut checks = Vec::new();
     database_checks(db, definitions, state.vitals(), &mut checks);
     checks.extend(stale_claims_check(claims));
-    if let Some(backups) = backups {
-        checks.extend(backup_checks(&backups, now));
-    }
+    checks.extend(backup_section(backups, &state.config().health, now));
     if let Some(percent) = disk {
         checks.push(disk_check(percent));
     }
@@ -410,6 +409,28 @@ fn restart_check(
         })
         .collect();
     (!detail.is_empty()).then(|| check(DoctorCheck::Restarts, level, detail.join("; ")))
+}
+
+/// The two backup checks. A host whose backups can't be read has none to report, unless
+/// `[health] backups_expected` says it should, and then both fail.
+fn backup_section(
+    backups: Result<host::Backups, host::BackupsError>,
+    health: &HealthConfig,
+    now: Timestamp,
+) -> Vec<CheckResult> {
+    match backups {
+        Ok(backups) => backup_checks(&backups, now).into(),
+        Err(error) if health.backups_expected => {
+            let cause = core::error::Error::source(&error)
+                .map(|source| format!(": {source}"))
+                .unwrap_or_default();
+            let detail = format!("backups are expected on this host, but {error}{cause}");
+            [DoctorCheck::HourlyExport, DoctorCheck::RestoreTest]
+                .map(|name| check(name, CheckLevel::Fail, detail.as_str()))
+                .into()
+        }
+        Err(_) => Vec::new(),
+    }
 }
 
 fn backup_checks(backups: &host::Backups, now: Timestamp) -> [CheckResult; 2] {

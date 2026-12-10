@@ -397,7 +397,7 @@ async fn scrape<S>(State(state): State<AppState<S>>) -> impl IntoResponse {
         );
     }
     write_memory(&mut text, &memory);
-    if let Some(backup) = backup {
+    if let Ok(backup) = backup {
         if let Some(at) = backup.last_export {
             gauge(
                 &mut text,
