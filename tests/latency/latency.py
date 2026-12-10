@@ -8,6 +8,11 @@ Standard library only. Subcommands:
              alone and by the real `muster` CLI process, and print p50/p95/p99/max
   contend    1..N claimers racing `claim --next` on one project's ready set (issues #90
              and #94): latency, the Busy (exit 5) rate and attempts over the CLI's 1 s
+  mixed      N clients running a mix of reads, claims and closes, notes and searches (in a
+             project and across every project) for a set time, with each process's memory
+             sampled from its cgroup (issue #106)
+  links      N agents each looping claim, links and unlinks, notes, close, paced to a total
+             write rate: how many link writes answer Busy after the store's retries (#105)
   serverlog  musterd's own per-request time from its access log (`latency_us`), by
              command, for the agents a run used: a lower bound on the client's time
   report     percentiles from the samples files `measure` and `contend` write
@@ -36,7 +41,7 @@ import urllib.parse
 CLI_VERSION = "0.1.0"
 BUSY, UNREACHABLE = 5, 6
 # The deployment's `musterd` port (docs/topology.md, "Addresses and ports"): `seed`,
-# `measure` and `contend` write, so they refuse it unless told otherwise.
+# `measure`, `contend`, `mixed` and `links` write, so they refuse it unless told otherwise.
 DEPLOYMENT_PORT = 7070
 
 
@@ -195,6 +200,87 @@ class Monitor:
             "probes": len(self.samples),
             "dirty": any(s.get("ci_job") for s in self.samples),
         }
+
+
+class MemSampler:
+    """Samples each named cgroup v2 directory every `every` seconds and keeps the maximum
+    of each figure: `memory.current` (charged), `anon` and `inactive_file` from
+    `memory.stat`, the working set (`current` less `inactive_file`, as `muster doctor`
+    counts it), `memory.swap.current`, and the resident size (`VmRSS`) of the cgroup's
+    first process. `memory.peak` (since the cgroup was made) is read at the end. Figures
+    are MiB. A cgroup that can't be read is recorded, not fatal."""
+
+    def __init__(self, cgroups, every=1.0):
+        self.cgroups, self.every = cgroups, every
+        self.peak = {name: {} for name in cgroups}
+        self.errors, self._stop = {}, threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    @staticmethod
+    def _read(path):
+        with open(path) as f:
+            return f.read()
+
+    def probe_one(self, path):
+        mib = 1 << 20
+        cur = int(self._read(f"{path}/memory.current"))
+        stat = dict(line.split() for line in self._read(f"{path}/memory.stat").splitlines())
+        out = {"current": cur / mib, "anon": int(stat["anon"]) / mib,
+               "working_set": max(0, cur - int(stat["inactive_file"])) / mib}
+        try:
+            out["swap"] = int(self._read(f"{path}/memory.swap.current")) / mib
+        except OSError:
+            pass
+        procs = self._read(f"{path}/cgroup.procs").split()
+        if procs:
+            for line in self._read(f"/proc/{procs[0]}/status").splitlines():
+                if line.startswith("VmRSS:"):
+                    out["rss"] = int(line.split()[1]) / 1024
+        return out
+
+    def probe(self):
+        for name, path in self.cgroups.items():
+            try:
+                for k, v in self.probe_one(path).items():
+                    self.peak[name][k] = max(self.peak[name].get(k, 0.0), v)
+            except (OSError, ValueError, KeyError) as e:
+                self.errors[name] = str(e)
+
+    def _run(self):
+        while not self._stop.wait(self.every):
+            self.probe()
+
+    def __enter__(self):
+        self.probe()
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self._stop.set()
+        self._thread.join()
+        self.probe()
+        for name, path in self.cgroups.items():
+            try:
+                self.peak[name]["cgroup_peak"] = int(self._read(f"{path}/memory.peak")) / (1 << 20)
+                self.peak[name]["max"] = self._read(f"{path}/memory.max").strip()
+            except OSError as e:
+                self.errors[name] = str(e)
+
+    def summary(self):
+        out = {n: {k: (round(v, 1) if isinstance(v, float) else v) for k, v in p.items()}
+               for n, p in self.peak.items()}
+        if self.errors:
+            out["errors"] = self.errors
+        return out
+
+
+def parse_cgroups(specs):
+    """`NAME=PATH` pairs; a relative PATH is under /sys/fs/cgroup."""
+    out = {}
+    for spec in specs or ():
+        name, _, path = spec.partition("=")
+        out[name] = path if path.startswith("/") else f"/sys/fs/cgroup/{path}"
+    return out
 
 
 # ---- Statistics -------------------------------------------------------------------------
@@ -546,6 +632,182 @@ def cmd_contend(args):
                           f"  load mac {cond['mac_load']} pc {cond['pc_load']}{flag}"), flush=True)
 
 
+# ---- mixed ------------------------------------------------------------------------------
+
+MIX = "ready=30,show=25,list=10,list-all=1,claim-close=15,note=8,search=6,search-all=1"
+
+
+class Tally:
+    """Per-operation latencies and exit codes, shared by a run's threads."""
+
+    def __init__(self):
+        self.lock, self.ops = threading.Lock(), {}
+
+    def add(self, op, seconds, code):
+        with self.lock:
+            o = self.ops.setdefault(op, {"ok": [], "codes": {}})
+            o["codes"][code] = o["codes"].get(code, 0) + 1
+            if code == 0:
+                o["ok"].append(seconds)
+
+    def summary(self):
+        with self.lock:
+            return {op: {"n": sum(o["codes"].values()), "codes": o["codes"],
+                         "ok_ms": stats_ms(o["ok"])} for op, o in sorted(self.ops.items())}
+
+    def print(self):
+        for op, s in self.summary().items():
+            print(fmt_row(op, s["ok_ms"], f"  codes {s['codes']}"), flush=True)
+
+
+def timed(api, tally, op, method, path, body=None, query=None):
+    """One call, recorded in `tally` under `op` by its exit code (6 for no answer at all);
+    returns (exit code, parsed body)."""
+    start = time.perf_counter()
+    try:
+        st, b, s, _ = api.call(method, path, body, query)
+    except (OSError, http.client.HTTPException):
+        tally.add(op, time.perf_counter() - start, UNREACHABLE)
+        return UNREACHABLE, None
+    code = exit_code_of(st, b)
+    tally.add(op, s, code)
+    return code, b
+
+
+def search_words(rng):
+    return " ".join(rng.sample(WORDS, rng.choice((1, 1, 2))))
+
+
+def mixed_op(api, tally, rng, op, projects, tasks):
+    p = rng.choice(projects)
+    if op == "ready":
+        timed(api, tally, op, "GET", "/ready", query={"project": p, "limit": 20})
+    elif op == "show":
+        timed(api, tally, op, "GET", f"/tasks/{p}-{rng.randint(1, tasks)}")
+    elif op == "list":  # the project's live work, as an orchestrator looks at it
+        timed(api, tally, op, "GET", "/tasks",
+              query=[("project", p), ("status", "open"), ("status", "in_progress"), ("status", "blocked")])
+    elif op == "list-all":  # every task the project ever had
+        timed(api, tally, op, "GET", "/tasks", query={"project": p})
+    elif op == "claim-close":
+        code, b = timed(api, tally, "claim", "POST", "/claims", {"project": p})
+        if code == 0:
+            timed(api, tally, "close", "POST", f"/tasks/{b['task']}/close",
+                  {"outcome": "done", "token": b["token"], "report": text(rng, 12)})
+    elif op == "note":
+        timed(api, tally, op, "POST", f"/tasks/{p}-{rng.randint(1, tasks)}/notes",
+              {"kind": rng.choice(("progress", "finding")), "body": text(rng, rng.randint(8, 40))})
+    elif op == "search":
+        timed(api, tally, op, "GET", "/search", query={"q": search_words(rng), "project": p, "limit": 20})
+    elif op == "search-all":
+        timed(api, tally, op, "GET", "/search", query={"q": search_words(rng), "limit": 20})
+    else:
+        raise SystemExit(f"unknown op {op}")
+
+
+def cmd_mixed(args):
+    """`clients` threads, each drawing operations from `--mix` (weights) on random projects
+    until `--duration` seconds have passed, with an exponential think time of mean `--think`
+    between them (0: none, as fast as the server answers)."""
+    token = read_token(args.token)
+    mix = [(op, int(w)) for op, w in (x.split("=") for x in args.mix.split(","))]
+    ops, weights = [m[0] for m in mix], [m[1] for m in mix]
+    run_id = time.strftime("%Y%m%dT%H%M%S")
+    tally, deadline = Tally(), time.time() + args.duration
+
+    def client(i):
+        rng = random.Random(f"{run_id}-{i}")
+        api = Api(args.server, token, f"{args.machine}:mx-{run_id[-6:]}-{i}", timeout=60)
+        while time.time() < deadline:
+            mixed_op(api, tally, rng, rng.choices(ops, weights)[0], args.project, args.tasks)
+            if args.think:
+                time.sleep(rng.expovariate(1 / args.think))
+
+    with Monitor(args.pc_ssh) as mon, MemSampler(parse_cgroups(args.cgroup)) as mem:
+        t0 = time.time()
+        with cf.ThreadPoolExecutor(args.clients) as pool:
+            list(pool.map(client, range(args.clients)))
+        t1 = time.time()
+    rec = {"kind": "mixed", "run": run_id, "label": args.label, "clients": args.clients,
+           "mix": args.mix, "think_s": args.think, "projects": len(args.project),
+           "start": t0, "end": t1, "conditions": mon.summary(), "memory_mib": mem.summary(),
+           "ops": tally.summary()}
+    with open(args.out, "a") as f:
+        f.write(json.dumps(rec) + "\n")
+    print(f"mixed {args.label} [{run_id}]: {args.clients} clients, {t1 - t0:.0f} s, "
+          f"load pc {rec['conditions']['pc_load']} mac {rec['conditions']['mac_load']}", flush=True)
+    tally.print()
+    print("memory (MiB, peaks): " + json.dumps(rec["memory_mib"]), flush=True)
+
+
+# ---- links ------------------------------------------------------------------------------
+
+
+def cmd_links(args):
+    """`agents` agents, each in its own project (`--project` in turn), loop: claim the
+    project's next ready task, then `--links` links from it to other ready tasks of the
+    project (kinds from `--kinds` in turn) with a note after each, unlink them all in
+    reverse order with a note after each, and close it. Every write waits an exponential
+    time first, of mean `agents / rate`, so the writes together arrive at about `rate` a
+    second, independently (Poisson). No write is retried by the client: a Busy answer
+    (exit 5) is what is left after the store's own conflict retries."""
+    token = read_token(args.token)
+    kinds = args.kinds.split(",")
+    run_id = time.strftime("%Y%m%dT%H%M%S")
+    tally, deadline = Tally(), time.time() + args.duration
+    mean_gap = args.agents / args.rate
+
+    def agent(i):
+        rng = random.Random(f"{run_id}-{i}")
+        p = args.project[i % len(args.project)]
+        api = Api(args.server, token, f"{args.machine}:lk-{run_id[-6:]}-{i}")
+        st, lst, _, _ = api.call("GET", "/ready", query={"project": p, "limit": 1000})
+        targets = [t["id"] for t in lst["tasks"]]
+
+        def write(op, method, path, body=None):
+            time.sleep(rng.expovariate(1 / mean_gap))
+            return timed(api, tally, op, method, path, body)
+
+        while time.time() < deadline:
+            code, b = write("claim", "POST", "/claims", {"project": p})
+            if code != 0:
+                continue
+            task, tok = b["task"], b["token"]
+            linked = []
+            for k in range(args.links):
+                to = rng.choice([t for t in targets if t != task])
+                kind = kinds[k % len(kinds)]
+                if write("link", "POST", f"/tasks/{task}/links", {"kind": kind, "to": to})[0] == 0:
+                    linked.append((kind, to))
+                write("note", "POST", f"/tasks/{task}/notes", {"kind": "progress", "body": text(rng, 12)})
+            for kind, to in reversed(linked):
+                write("unlink", "DELETE", f"/tasks/{task}/links/{kind}/{to}")
+                write("note", "POST", f"/tasks/{task}/notes", {"kind": "progress", "body": text(rng, 12)})
+            write("close", "POST", f"/tasks/{task}/close", {"outcome": "done", "token": tok, "report": "links"})
+
+    with Monitor(args.pc_ssh) as mon:
+        t0 = time.time()
+        with cf.ThreadPoolExecutor(args.agents) as pool:
+            list(pool.map(agent, range(args.agents)))
+        t1 = time.time()
+    ops = tally.summary()
+    writes = sum(o["n"] for o in ops.values())
+    link_ops = [ops[o] for o in ("link", "unlink") if o in ops]
+    link_n = sum(o["n"] for o in link_ops)
+    link_busy = sum(o["codes"].get(BUSY, 0) for o in link_ops)
+    rec = {"kind": "links", "run": run_id, "label": args.label, "agents": args.agents,
+           "target_rate": args.rate, "rate": writes / (t1 - t0), "kinds": args.kinds,
+           "links_per_cycle": args.links, "start": t0, "end": t1, "conditions": mon.summary(),
+           "link_writes": link_n, "link_busy": link_busy, "ops": ops}
+    with open(args.out, "a") as f:
+        f.write(json.dumps(rec) + "\n")
+    print(f"links {args.label} [{run_id}]: {args.agents} agents, target {args.rate}/s, "
+          f"achieved {rec['rate']:.2f} writes/s over {t1 - t0:.0f} s; link writes {link_n}, "
+          f"Busy {link_busy} ({link_busy / max(1, link_n):.2%}); "
+          f"load pc {rec['conditions']['pc_load']}", flush=True)
+    tally.print()
+
+
 # ---- serverlog --------------------------------------------------------------------------
 
 
@@ -693,6 +955,36 @@ def main():
     p.add_argument("--claims", type=int, default=500, help="claims per claimer count, in all")
     p.add_argument("--via", default="cli", choices=("cli", "http"))
     p.set_defaults(func=cmd_contend)
+
+    def loadrun(p):
+        common(p)
+        p.add_argument("--project", action="append", required=True,
+                       help="a project to work in (repeat for each)")
+        p.add_argument("--pc-ssh", help="user@host of the server, to sample its load and CI jobs; "
+                       "`local` when this is the server host")
+        p.add_argument("--duration", type=float, default=600, help="seconds")
+        p.add_argument("--label", default="")
+        p.add_argument("--out", default="latency-samples.jsonl")
+
+    p = sub.add_parser("mixed")
+    loadrun(p)
+    p.add_argument("--clients", type=int, default=8)
+    p.add_argument("--mix", default=MIX, help="op=weight,...; ops: ready, show, list, list-all, "
+                   "claim-close, note, search (one project), search-all")
+    p.add_argument("--think", type=float, default=0.0, help="mean seconds between a client's ops")
+    p.add_argument("--tasks", type=int, default=10000, help="tasks per project, for show and note")
+    p.add_argument("--cgroup", action="append",
+                   help="NAME=PATH of a cgroup v2 directory to sample (under /sys/fs/cgroup "
+                   "when relative); run on the server host")
+    p.set_defaults(func=cmd_mixed)
+
+    p = sub.add_parser("links")
+    loadrun(p)
+    p.add_argument("--agents", type=int, default=8)
+    p.add_argument("--rate", type=float, default=5.0, help="writes per second, all agents together")
+    p.add_argument("--links", type=int, default=2, help="links per claimed task")
+    p.add_argument("--kinds", default="relates_to,blocks", help="link kinds, used in turn")
+    p.set_defaults(func=cmd_links)
 
     p = sub.add_parser("serverlog")
     p.add_argument("log")

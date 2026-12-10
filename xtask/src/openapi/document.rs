@@ -505,26 +505,30 @@ fn header_ref(name: &str) -> Ref {
     Ref::new(format!("#/components/headers/{name}"))
 }
 
-/// Every answer that isn't the success: a problem, whose status follows from its exit
-/// code.
+/// Every answer that isn't the success: a problem with an HTTP status and exit code.
 fn problem_response(components: &Components) -> anyhow::Result<Response> {
     let statuses = ExitCode::ALL
         .into_iter()
         .filter(|code| *code != ExitCode::Ok)
-        .map(|code| {
-            let problem = Problem::new(code, "").context("an exit code has no problem")?;
+        .map(|code| Problem::new(code, "").context("an exit code has no problem"))
+        .chain([
+            Ok(Problem::too_large("")),
+            Ok(Problem::unsupported_encoding("")),
+        ])
+        .map(|problem| {
+            let problem = problem?;
             Ok(format!(
                 "{} (code {}, {})",
                 problem.status(),
-                code.code(),
+                problem.code().code(),
                 problem.title()
             ))
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
     let (_, content) = content(components, "Problem")?;
     let mut response = version_headers(ResponseBuilder::new().description(format!(
-        "An error, as RFC 9457 problem details. `code` is the CLI's exit code, and the \
-             status follows from it: {}.",
+        "An error, as RFC 9457 problem details. `code` is the CLI's exit code. \
+             HTTP statuses and their exit codes are {}.",
         statuses.join("; ")
     )))
     .content(PROBLEM_JSON, content);
