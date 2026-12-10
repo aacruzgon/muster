@@ -7,12 +7,10 @@ use muster_api::{
     CreateProjectBody, MapRepoBody, ProjectList, ProjectView, SubscribeBody, SubscriptionView,
     UnsubscribeParams,
 };
-use muster_core::{NoticeKind, Project, RepoMatch, Subscription};
+use muster_core::{Project, RepoMatch, Subscription};
 use muster_store::Store;
 
-use super::support::{
-    AddressPath, ProjectPath, Query, Seen, Write, json, no_content, reply, stored,
-};
+use super::support::{ProjectPath, Query, Seen, Write, bad_input, json, no_content, reply, stored};
 use crate::AppState;
 use crate::error::ApiResult;
 
@@ -55,20 +53,16 @@ pub(super) async fn map_repo<S: Store + 'static>(
     Ok(reply(written, &respond))
 }
 
-/// `POST /v1/subscriptions`: adds or replaces the subscription for the address and
-/// project. No notices asked for means all four.
+/// `POST /v1/subscriptions`: adds or replaces the calling agent's subscription to the
+/// project. No notices asked for means the default four; a holder's kind is refused.
 pub(super) async fn subscribe<S: Store + 'static>(
     State(state): State<AppState<S>>,
     _: Seen,
     Write { ctx, body }: Write<SubscribeBody>,
 ) -> ApiResult<Response> {
-    let notices = if body.notices.is_empty() {
-        NoticeKind::DEFAULT.into_iter().collect()
-    } else {
-        body.notices
-    };
+    let notices = Subscription::wanted(body.notices).map_err(|e| bad_input(e.to_string()))?;
     let subscription = Subscription {
-        address: body.address,
+        agent: ctx.agent.clone(),
         project: body.project,
         notices,
         expires_at: body.expires_at,
@@ -81,12 +75,11 @@ pub(super) async fn subscribe<S: Store + 'static>(
     Ok(reply(written, &respond))
 }
 
-/// `DELETE /v1/subscriptions/{address}`, for the project named by the `project` query
-/// parameter, or for every project when it names none.
+/// `DELETE /v1/subscriptions`: removes the calling agent's subscription to the project
+/// named by the `project` query parameter, or to every project when it names none.
 pub(super) async fn unsubscribe<S: Store + 'static>(
     State(state): State<AppState<S>>,
     _: Seen,
-    AddressPath(address): AddressPath,
     mut query: Query,
     Write {
         ctx,
@@ -100,7 +93,7 @@ pub(super) async fn unsubscribe<S: Store + 'static>(
     let respond = no_content();
     let written = state
         .store()
-        .unsubscribe(&ctx, &address, params.project.as_ref(), &respond)
+        .unsubscribe(&ctx, &ctx.agent, params.project.as_ref(), &respond)
         .await?;
     Ok(reply(written, &respond))
 }

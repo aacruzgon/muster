@@ -167,7 +167,7 @@ async fn subscriptions_and_agents(store: &SurrealStore, [uwb, _]: &[ProjectKey; 
         (None, Some(Timestamp::now() + SignedDuration::from_hours(1))),
     ] {
         let subscription = Subscription {
-            address: agent("mac:orch"),
+            agent: agent("mac:orch"),
             project,
             notices: [NoticeKind::Ready, NoticeKind::Closed].into(),
             expires_at,

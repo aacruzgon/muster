@@ -58,8 +58,8 @@ use crate::{
     AgentReport, ArchivableEvents, BlockRequest, ChangeSet, ClaimGranted, ClaimRequest,
     CloseRequest, DatabaseStatus, EditGuard, ExpiredLease, ExportSnapshot, NewNote, NewTask,
     ReadyQuery, Renewed, Respond, SearchHit, Store, StoreError, StoreResult, TaskFilter, TaskPatch,
-    TaskSnapshot, WriteContext, Written, archive, claim, export, feed, lifecycle, meta, read,
-    request, write,
+    TaskSnapshot, WriteContext, Written, archive, claim, export, feed, lifecycle, meta, notice,
+    read, request, write,
 };
 
 /// The machine recorded on events `musterd` makes itself, with no request behind them: the
@@ -2020,19 +2020,67 @@ impl Store for SurrealStore {
     async fn unsubscribe(
         &self,
         ctx: &WriteContext,
-        address: &muster_core::AgentId,
+        agent: &muster_core::AgentId,
         project: Option<&ProjectKey>,
         respond: Respond<'_, ()>,
     ) -> StoreResult<Written<()>> {
         crate::telemetry::observe(
             "unsubscribe",
-            meta::unsubscribe(self, ctx, address, project, respond),
+            meta::unsubscribe(self, ctx, agent, project, respond),
         )
         .await
     }
 
     async fn subscriptions(&self, now: Timestamp) -> StoreResult<Vec<Subscription>> {
         crate::telemetry::observe("subscriptions", meta::subscriptions(self, now)).await
+    }
+
+    async fn write_notices(
+        &self,
+        notices: Vec<muster_core::NewNotice>,
+    ) -> StoreResult<Vec<muster_core::Notice>> {
+        crate::telemetry::observe("write_notices", notice::write_notices(self, notices)).await
+    }
+
+    async fn raise_notice_counter(&self, next: muster_core::NoticeNumber) -> StoreResult<()> {
+        crate::telemetry::observe(
+            "raise_notice_counter",
+            notice::raise_notice_counter(self, next),
+        )
+        .await
+    }
+
+    async fn inbox(&self, query: &crate::InboxQuery) -> StoreResult<crate::Inbox> {
+        crate::telemetry::observe("inbox", notice::inbox(self, query)).await
+    }
+
+    async fn mark_inbox_read(
+        &self,
+        ctx: &WriteContext,
+        through: muster_core::NoticeNumber,
+        respond: Respond<'_, muster_core::NoticeNumber>,
+    ) -> StoreResult<Written<muster_core::NoticeNumber>> {
+        crate::telemetry::observe(
+            "mark_inbox_read",
+            notice::mark_inbox_read(self, ctx, through, respond),
+        )
+        .await
+    }
+
+    async fn set_push(
+        &self,
+        ctx: &WriteContext,
+        target: Option<muster_core::PushTarget>,
+        respond: Respond<'_, Option<muster_core::PushTarget>>,
+    ) -> StoreResult<Written<Option<muster_core::PushTarget>>> {
+        crate::telemetry::observe("set_push", notice::set_push(self, ctx, target, respond)).await
+    }
+
+    async fn push_target(
+        &self,
+        agent: &muster_core::AgentId,
+    ) -> StoreResult<Option<muster_core::PushTarget>> {
+        crate::telemetry::observe("push_target", notice::push_target(self, agent)).await
     }
 
     async fn purge_requests(&self, before: Timestamp) -> StoreResult<u64> {

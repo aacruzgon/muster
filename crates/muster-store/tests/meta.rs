@@ -779,13 +779,13 @@ fn a_stored_name_that_isnt_one_fails_only_the_calls_that_return_its_project() {
 // ---------------------------------------------------------------------------------------------
 
 fn subscription(
-    address: &str,
+    subscriber: &str,
     project: Option<&str>,
     notices: &[NoticeKind],
     expires_at: Option<Timestamp>,
 ) -> Subscription {
     Subscription {
-        address: agent(address),
+        agent: agent(subscriber),
         project: project.map(key),
         notices: notices.iter().copied().collect(),
         expires_at,
@@ -797,8 +797,39 @@ async fn subscribe(store: &SurrealStore, s: &Subscription) {
     assert_eq!(answered, *s);
 }
 
+/// Until R4's migration widens the stored `notices` set, `claimed` and `health` are refused
+/// as a store that isn't built yet (503), before the database is touched, not as the
+/// database's refusal of the value (500).
 #[test]
-fn a_subscription_is_one_per_address_and_project_and_lapses_at_its_expiry() {
+fn a_subscription_to_claimed_or_health_is_not_built_until_r4() {
+    run(|| async {
+        let Some((_server, store)) = setup().await else {
+            return;
+        };
+        create_project(&store, "uwb", "uwb").await;
+        for kind in [NoticeKind::Claimed, NoticeKind::Health] {
+            let s = subscription("mac:op", None, &[NoticeKind::Ready, kind], None);
+            let err = store.subscribe(&ctx(), s, &response).await.unwrap_err();
+            let StoreError::Unavailable(source) = &err else {
+                panic!("{kind}: {err:?}");
+            };
+            let pending = source
+                .downcast_ref::<muster_store::NotImplemented>()
+                .unwrap_or_else(|| panic!("{kind}: {source}"));
+            assert_eq!(pending.task, muster_store::PendingTask::R4, "{kind}");
+        }
+        // Nothing was written, and the four kinds of the first schema still are.
+        assert_eq!(
+            store.subscriptions(Timestamp::now()).await.unwrap(),
+            Vec::<Subscription>::new()
+        );
+        let four = subscription("mac:op", Some("uwb"), &NoticeKind::DEFAULT, None);
+        subscribe(&store, &four).await;
+    });
+}
+
+#[test]
+fn a_subscription_is_one_per_agent_and_project_and_lapses_at_its_expiry() {
     run(|| async {
         let Some((server, store)) = setup().await else {
             return;
@@ -819,7 +850,7 @@ fn a_subscription_is_one_per_address_and_project_and_lapses_at_its_expiry() {
         for s in [&here, &everywhere, &lasting, &lapsing] {
             subscribe(&store, s).await;
         }
-        // At `now`, the one that expires then has lapsed; ordered by address, then project,
+        // At `now`, the one that expires then has lapsed; ordered by agent, then project,
         // every-project first.
         assert_eq!(
             store.subscriptions(now).await.unwrap(),
@@ -840,7 +871,7 @@ fn a_subscription_is_one_per_address_and_project_and_lapses_at_its_expiry() {
             [everywhere.clone(), here.clone()]
         );
 
-        // A second one for an address and project replaces it whole: no expiry left over,
+        // A second one for an agent and project replaces it whole: no expiry left over,
         // and an expiry added.
         let renewed = subscription("debian:orch", None, &[NoticeKind::Expired], None);
         subscribe(&store, &renewed).await;

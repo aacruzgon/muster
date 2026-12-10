@@ -12,7 +12,8 @@ use std::path::PathBuf;
 use clap::builder::TypedValueParser;
 use clap::{ArgGroup, Args, CommandFactory as _, Parser, Subcommand, ValueEnum};
 use muster_core::{
-    AgentId, ClaimToken, ExitCode, IdError, Lease, Machine, ProjectKey, SearchText, TaskId,
+    AgentId, ClaimToken, ExitCode, IdError, InboxWait, Lease, Machine, ProjectKey, PushTarget,
+    SearchText, TaskId,
 };
 
 use crate::config::EnvClaim;
@@ -119,8 +120,12 @@ pub enum Command {
     Defer(DeferArgs),
     /// Attach a note; the body is read from stdin.
     Note(NoteArgs),
-    /// Subscribe a `rex-agent` address to notices, or remove its subscription.
+    /// Subscribe the calling agent to a project's notices, or remove that subscription.
     Watch(WatchArgs),
+    /// The calling agent's unread notices, oldest first; then they count as read.
+    Inbox(InboxArgs),
+    /// Set where the calling agent's notices are pushed, or clear it.
+    Push(PushArgs),
     /// Manage projects and the repo-to-project mapping.
     #[command(subcommand)]
     Project(ProjectCommand),
@@ -418,13 +423,12 @@ pub struct NoteArgs {
     pub kind: NoteKindArg,
 }
 
-/// `muster watch`.
+/// `muster watch`: the calling agent's subscription to the project found as for `ready`,
+/// or to every project when none is.
 #[derive(Debug, Args)]
 pub struct WatchArgs {
-    /// The address to tell, such as `mac:alancruz-ad`.
-    #[arg(long)]
-    pub notify: AgentId,
-    /// The notices wanted; ready, blocked, closed and expired when absent.
+    /// The notices wanted; ready, blocked, closed and expired when absent. `claimed` and
+    /// `health` only when named. A claim's holder is told the rest with no subscription.
     #[arg(long, value_enum)]
     pub notice: Vec<NoticeArg>,
     /// When the subscription lapses (RFC 3339 or a date); never when absent.
@@ -432,6 +436,33 @@ pub struct WatchArgs {
     pub until: Option<String>,
     /// Remove the subscription instead.
     #[arg(long, conflicts_with_all = ["notice", "until"])]
+    pub off: bool,
+}
+
+/// `muster inbox`.
+#[derive(Debug, Args)]
+pub struct InboxArgs {
+    /// With no unread notice, wait up to this long for the first one, such as `30s`; at
+    /// most `60s`.
+    #[arg(long, value_name = "DURATION")]
+    pub wait: Option<InboxWait>,
+    /// Show the notices and leave the read position where it was.
+    #[arg(long)]
+    pub peek: bool,
+}
+
+/// `muster push`.
+#[derive(Debug, Args)]
+pub struct PushArgs {
+    /// `rex`, or `webhook:NAME` for a webhook `musterd.toml` defines.
+    #[arg(
+        value_name = "rex|webhook:NAME",
+        required_unless_present = "off",
+        conflicts_with = "off"
+    )]
+    pub target: Option<PushTarget>,
+    /// Clear the push target, so notices only wait in the inbox.
+    #[arg(long)]
     pub off: bool,
 }
 
@@ -551,8 +582,13 @@ pub enum NoticeArg {
     Blocked,
     /// A task was closed.
     Closed,
-    /// A lease expired.
+    /// A claim expired.
     Expired,
+    /// A task was claimed. Only when named.
+    Claimed,
+    /// A server check of `muster doctor` changed level, whatever the subscription's
+    /// project. Only when named.
+    Health,
 }
 
 /// An edge's kind.
@@ -697,6 +733,64 @@ mod tests {
         assert_eq!(agent.get_env(), Some(std::ffi::OsStr::new("MUSTER_AGENT")));
         assert!(parses(&["--agent", "w-build-3", "ready"]));
         assert!(!parses(&["--agent", "-bad", "ready"]));
+    }
+
+    #[test]
+    fn watch_subscribes_the_calling_agent_to_subscriber_kinds_only() {
+        assert!(parses(&["watch"]));
+        assert!(parses(&[
+            "watch", "--notice", "claimed", "--notice", "health"
+        ]));
+        assert!(parses(&[
+            "watch",
+            "--notice",
+            "ready",
+            "--until",
+            "2027-01-01"
+        ]));
+        assert!(parses(&["watch", "--off"]));
+        // No address: the subscription is the caller's.
+        assert!(!parses(&["watch", "--notify", "mac:alancruz-ad"]));
+        // A claim's holder is told these with no subscription.
+        for holder in ["lease_expiring", "taken_back", "note_added"] {
+            assert!(!parses(&["watch", "--notice", holder]), "{holder}");
+        }
+        assert!(!parses(&["watch", "--off", "--notice", "ready"]));
+    }
+
+    #[test]
+    fn inbox_waits_at_most_a_minute_and_push_takes_a_target_or_off() {
+        assert!(parses(&["inbox"]));
+        assert!(parses(&["inbox", "--peek", "--wait", "30s"]));
+        assert!(parses(&["inbox", "--wait", "60s"]));
+        assert!(!parses(&["inbox", "--wait", "61s"]));
+        assert!(!parses(&["inbox", "--wait", "soon"]));
+        let Command::Inbox(args) = Cli::try_parse_from(["muster", "inbox", "--wait", "1m"])
+            .unwrap()
+            .command
+        else {
+            panic!("not inbox");
+        };
+        assert_eq!(args.wait.map(InboxWait::get), Some(InboxWait::MAX));
+        assert!(!args.peek);
+
+        assert!(parses(&["push", "rex"]));
+        assert!(parses(&["push", "webhook:ops"]));
+        assert!(parses(&["push", "--off"]));
+        assert!(!parses(&["push"]));
+        assert!(!parses(&["push", "rex", "--off"]));
+        assert!(!parses(&["push", "slack"]));
+        assert!(!parses(&["push", "webhook:a b"]));
+        let Command::Push(args) = Cli::try_parse_from(["muster", "push", "webhook:ops"])
+            .unwrap()
+            .command
+        else {
+            panic!("not push");
+        };
+        assert_eq!(
+            args.target.map(|t| t.to_string()).as_deref(),
+            Some("webhook:ops")
+        );
     }
 
     #[test]

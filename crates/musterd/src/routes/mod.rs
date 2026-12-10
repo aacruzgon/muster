@@ -31,7 +31,8 @@
 //! # Statuses
 //!
 //! A write that creates something (a task, an edge, a note, a project) answers `201`; a
-//! write that removes (`unlink`, `unsubscribe`) answers `204`; every other answer is `200`.
+//! write that removes (`unlink`, `unsubscribe`, and `clearPush` once R4 builds it) answers
+//! `204`; every other answer is `200`.
 
 use axum::Router;
 use axum::handler::Handler;
@@ -100,6 +101,10 @@ fn handler<S: Store + 'static>(op: &Operation) -> MethodRouter<AppState<S>> {
         "mapRepo" => bind(op.method, projects::map_repo::<S>),
         "subscribe" => bind(op.method, projects::subscribe::<S>),
         "unsubscribe" => bind(op.method, projects::unsubscribe::<S>),
+        "listInbox" => bind(op.method, later::list_inbox),
+        "markInboxRead" => bind(op.method, later::mark_inbox_read),
+        "setPush" => bind(op.method, later::set_push),
+        "clearPush" => bind(op.method, later::clear_push),
         "importTasks" => bind(op.method, later::import),
         "exportTasks" => bind(op.method, export::export::<S>),
         "serverStatus" => bind(op.method, meta::status::<S>),

@@ -553,18 +553,15 @@ fn a_query_is_hashed_decoded_and_in_order() {
     let body = json!({});
     let at = |uri: &str| hash(&HttpMethod::DELETE, uri, &who, &body);
     assert_eq!(
-        at("/v1/subscriptions/mac:a?project=uwb"),
-        at("/v1/subscriptions/mac:a?project=%75wb")
+        at("/v1/subscriptions?project=uwb"),
+        at("/v1/subscriptions?project=%75wb")
     );
     assert_eq!(at("/v1/x?a=1&b=2"), at("/v1/x?b=2&a=1"));
     assert_ne!(
-        at("/v1/subscriptions/mac:a?project=uwb"),
-        at("/v1/subscriptions/mac:a?project=pj")
+        at("/v1/subscriptions?project=uwb"),
+        at("/v1/subscriptions?project=pj")
     );
-    assert_ne!(
-        at("/v1/subscriptions/mac:a"),
-        at("/v1/subscriptions/mac:a?project=uwb")
-    );
+    assert_ne!(at("/v1/subscriptions"), at("/v1/subscriptions?project=uwb"));
 }
 
 #[tokio::test]

@@ -15,7 +15,6 @@ fn concrete(op: &Operation) -> String {
         .replace("{kind}", "blocks")
         .replace("{to}", "uwb-2")
         .replace("{key}", "uwb")
-        .replace("{address}", "mac%3Aw1")
 }
 
 fn served_here() -> impl Iterator<Item = &'static Operation> {

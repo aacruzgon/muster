@@ -299,6 +299,37 @@ impl Store for StatusOnly {
     async fn subscriptions(&self, _: Timestamp) -> StoreResult<Vec<Subscription>> {
         self.other()
     }
+    async fn write_notices(
+        &self,
+        _: Vec<muster_core::NewNotice>,
+    ) -> StoreResult<Vec<muster_core::Notice>> {
+        self.other()
+    }
+    async fn raise_notice_counter(&self, _: muster_core::NoticeNumber) -> StoreResult<()> {
+        self.other()
+    }
+    async fn inbox(&self, _: &muster_store::InboxQuery) -> StoreResult<muster_store::Inbox> {
+        self.other()
+    }
+    async fn mark_inbox_read(
+        &self,
+        _: &WriteContext,
+        _: muster_core::NoticeNumber,
+        _: Respond<'_, muster_core::NoticeNumber>,
+    ) -> StoreResult<Written<muster_core::NoticeNumber>> {
+        self.other()
+    }
+    async fn set_push(
+        &self,
+        _: &WriteContext,
+        _: Option<muster_core::PushTarget>,
+        _: Respond<'_, Option<muster_core::PushTarget>>,
+    ) -> StoreResult<Written<Option<muster_core::PushTarget>>> {
+        self.other()
+    }
+    async fn push_target(&self, _: &AgentId) -> StoreResult<Option<muster_core::PushTarget>> {
+        self.other()
+    }
     async fn purge_requests(&self, _: Timestamp) -> StoreResult<u64> {
         self.other()
     }

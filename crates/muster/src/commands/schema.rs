@@ -50,6 +50,8 @@ const NAMES: &[(&str, &str)] = &[
     ("defer", "TaskView"),
     ("note", "NoteView"),
     ("watch", "SubscriptionView"),
+    ("inbox", "InboxPage"),
+    ("push", "PushView"),
     ("project-add", "ProjectView"),
     ("project-list", "ProjectList"),
     ("project-map", "ProjectView"),
@@ -219,9 +221,10 @@ mod tests {
             let name = words.join("-");
             let known = component(&name);
             match op.response {
-                // `show --events` folds the events into the task's `TaskDetail`, and
-                // `watch` prints the stream's items, not the subscription it makes.
-                Some(_) if matches!(op.id, "listEvents" | "streamEvents") => {
+                // `show --events` folds the events into the task's `TaskDetail`,
+                // `watch` prints the stream's items, not the subscription it makes, and
+                // `inbox` prints the page it read, not the read position it advances.
+                Some(_) if matches!(op.id, "listEvents" | "streamEvents" | "markInboxRead") => {
                     assert!(known.is_some(), "{name}");
                 }
                 Some(response) => assert_eq!(known, Some(response), "{} ({name})", op.id),

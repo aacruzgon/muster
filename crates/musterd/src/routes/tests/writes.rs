@@ -6,6 +6,8 @@ use muster_api::Method;
 use muster_core::ExitCode;
 use serde_json::{Value, json};
 
+use muster_store::Store as _;
+
 use super::{App, Req, id, t0};
 
 fn status_of(task: &Value) -> &str {
@@ -339,36 +341,86 @@ async fn a_note_is_added_by_the_caller() {
 }
 
 #[tokio::test]
-async fn a_subscription_is_added_replaced_and_removed() {
+async fn a_subscription_is_the_callers_added_replaced_and_removed() {
     let app = App::new();
     app.project().await;
     let subscribed = app
-        .post(
-            "/subscriptions",
-            &json!({"address": "mac:alancruz-ad", "project": "uwb"}),
+        .send(
+            Req::write(Method::Post, "/subscriptions", &json!({"project": "uwb"}))
+                .agent("mac:alancruz-ad")
+                .key(&app.fresh_key()),
         )
         .await;
     subscribed.expect(StatusCode::OK);
-    // No notices asked for means all four.
+    // The subscription is the caller's; no notices asked for means the default four.
+    assert_eq!(subscribed.json()["agent"], "mac:alancruz-ad");
     assert_eq!(
         subscribed.json()["notices"],
         json!(["ready", "blocked", "closed", "expired"])
     );
     let replaced = app
-        .post(
-            "/subscriptions",
-            &json!({"address": "mac:alancruz-ad", "project": "uwb", "notices": ["closed"],
-                    "expires_at": "2027-01-01T00:00:00Z"}),
+        .send(
+            Req::write(
+                Method::Post,
+                "/subscriptions",
+                &json!({"project": "uwb", "notices": ["closed", "claimed", "health"],
+                        "expires_at": "2027-01-01T00:00:00Z"}),
+            )
+            .agent("mac:alancruz-ad")
+            .key(&app.fresh_key()),
         )
         .await;
     replaced.expect(StatusCode::OK);
-    assert_eq!(replaced.json()["notices"], json!(["closed"]));
+    assert_eq!(
+        replaced.json()["notices"],
+        json!(["closed", "claimed", "health"])
+    );
+    let live = app.store.subscriptions(t0()).await.unwrap();
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].agent, "mac:alancruz-ad".parse().unwrap());
+    // A holder's kind follows the claim and can't be subscribed to; a body can't name
+    // another agent.
+    let holder = app
+        .post("/subscriptions", &json!({"notices": ["note_added"]}))
+        .await;
+    holder.expect_problem(ExitCode::BadInput);
+    assert!(
+        holder
+            .problem_detail()
+            .is_some_and(|d| d.contains("note_added")),
+        "{}",
+        holder.text()
+    );
+    app.post("/subscriptions", &json!({"address": "mac:other"}))
+        .await
+        .expect_problem(ExitCode::BadInput);
+    // Another agent's removal removes its own subscription, not this one.
+    app.send(
+        Req::delete("/subscriptions?project=uwb")
+            .agent("mac:other")
+            .key(&app.fresh_key()),
+    )
+    .await
+    .expect(StatusCode::NO_CONTENT);
+    assert_eq!(app.store.subscriptions(t0()).await.unwrap().len(), 1);
     let removed = app
-        .delete("/subscriptions/mac%3Aalancruz-ad?project=uwb")
+        .send(
+            Req::delete("/subscriptions?project=uwb")
+                .agent("mac:alancruz-ad")
+                .key(&app.fresh_key()),
+        )
         .await;
     removed.expect(StatusCode::NO_CONTENT);
+    assert_eq!(
+        app.store.subscriptions(t0()).await.unwrap(),
+        Vec::<muster_core::Subscription>::new()
+    );
     let again = app
-        .delete("/subscriptions/mac%3Aalancruz-ad?project=uwb")
+        .send(
+            Req::delete("/subscriptions?project=uwb")
+                .agent("mac:alancruz-ad")
+                .key(&app.fresh_key()),
+        )
         .await;
     again.expect(StatusCode::NO_CONTENT);
 }
