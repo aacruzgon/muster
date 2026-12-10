@@ -274,8 +274,8 @@ if [[ "$(readlink /opt/muster/age)" == "age-$AGE_VERSION/age" ]]; then
 else
   change ln -sfn "age-$AGE_VERSION/age" /opt/muster/age
 fi
-# The forced command of the P7 copy job's SSH key: root's, so nothing running as the user can
-# change what that key may do.
+# The forced command of the P7 copy job's SSH key: root's, so changing what it allows takes
+# sudo. (The key's line in ~/.ssh/authorized_keys is still the user's to change.)
 install_file "$REPO/deploy/backup/p7-gate" /opt/muster/p7-gate 755 root root gate_changed
 
 say "6. lingering for $TARGET_USER, and ~/.claude/rex-agent"
