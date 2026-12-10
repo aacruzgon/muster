@@ -3010,7 +3010,10 @@ async fn notices_are_numbered_in_order_and_written_once() {
     assert_eq!(numbers(&told), [9, 10]);
     assert!(told.iter().all(|n| n.task.is_none() && n.health.is_some()));
     // An empty batch writes nothing and takes no number.
-    assert!(fx.store.write_notices(vec![]).await.unwrap().is_empty());
+    assert_eq!(
+        numbers(&fx.store.write_notices(vec![]).await.unwrap()),
+        Vec::<u64>::new()
+    );
     let next = fx
         .store
         .write_notices(vec![notice("mac:w1", NoticeKind::TakenBack, "pj-1", "ev9")])
@@ -3041,7 +3044,7 @@ async fn a_notice_that_doesnt_fit_its_kind_writes_nothing_of_its_batch() {
     );
     assert_eq!(err.exit_code(), muster_core::ExitCode::Internal);
     let inbox = fx.store.inbox(&page("mac:w1", None, 100)).await.unwrap();
-    assert!(inbox.notices.is_empty());
+    assert_eq!(numbers(&inbox.notices), Vec::<u64>::new());
     // And took no number.
     let written = fx
         .store
@@ -3087,7 +3090,7 @@ async fn an_inbox_is_one_agents_notices_oldest_first_a_page_at_a_time() {
         .inbox(&page("mac:nobody", None, 100))
         .await
         .unwrap();
-    assert!(stranger.notices.is_empty());
+    assert_eq!(numbers(&stranger.notices), Vec::<u64>::new());
     assert_eq!(stranger.read, NoticeNumber::NONE);
     assert!(!stranger.more);
 }
@@ -3130,7 +3133,7 @@ async fn the_read_position_only_moves_forward_and_never_past_what_was_written() 
     }
     let empty = fx.store.inbox(&page("mac:w1", None, 100)).await.unwrap();
     assert_eq!(empty.read, NoticeNumber::new(4));
-    assert!(empty.notices.is_empty());
+    assert_eq!(numbers(&empty.notices), Vec::<u64>::new());
     // Another agent's position is its own.
     let other = fx.store.inbox(&page("mac:w2", None, 100)).await.unwrap();
     assert_eq!(other.read, NoticeNumber::NONE);

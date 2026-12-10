@@ -411,7 +411,10 @@ async fn a_subscription_is_the_callers_added_replaced_and_removed() {
         )
         .await;
     removed.expect(StatusCode::NO_CONTENT);
-    assert!(app.store.subscriptions(t0()).await.unwrap().is_empty());
+    assert_eq!(
+        app.store.subscriptions(t0()).await.unwrap(),
+        Vec::<muster_core::Subscription>::new()
+    );
     let again = app
         .send(
             Req::delete("/subscriptions?project=uwb")
