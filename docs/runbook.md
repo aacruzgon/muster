@@ -221,7 +221,12 @@ cat "$R/config/musterd.toml"
 With the initial root credentials, as the PC's unit gives them: SurrealDB makes a root user only on a directory that has none, and without them an empty one accepts no sign-in at all.
 
 ```sh
-test -e "$R/data" && echo "STOP: $R/data isn't empty" || mkdir "$R/data"
+mkdir "$R/data"
+```
+
+If that says `File exists`, stop: the directory isn't empty. Look at what is in it, and remove it only if it is left over from a restore you abandoned. Then start SurrealDB:
+
+```sh
 SURREAL_USER=root SURREAL_PASS="$(cat "$R/config/root.pass")" "$SURREAL" start --bind 127.0.0.1:$DB_PORT --no-defaults --deny-net --deny-scripting --deny-arbitrary-query=guest,record --deny-http=mcp,graphql,gql,key,signup,api,bucket "surrealkv://$R/data" > "$R/surreal.log" 2>&1 &
 ```
 
