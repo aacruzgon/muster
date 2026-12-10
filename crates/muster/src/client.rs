@@ -19,8 +19,9 @@
 //!   a problem included, ends the loop: `musterd` retries its own conflicts, and "busy"
 //!   (exit 5) is the caller's to repeat.
 //! - **zstd both ways** (docs/cli-and-api.md, "Compression"). Every request asks for a zstd
-//!   answer, and a body over 1 KiB is sent compressed. A server that answers 415 gets the
-//!   request once more as it is, under the same key, and every later one uncompressed.
+//!   answer, and a body over 1 KiB is sent compressed, unless it carries a claim token: no
+//!   compressed length may depend on a token. A server that answers 415 gets the request
+//!   once more as it is, under the same key, and every later one uncompressed.
 //! - **Problems become errors.** An error response's `application/problem+json`
 //!   body is a `muster_api::Problem`; its code is the exit code.
 
@@ -34,8 +35,8 @@ use muster_api::{
     HEADER_IDEMPOTENCY_KEY, HEADER_MIN_CLI_VERSION, Method, Problem,
 };
 use muster_core::{AgentId, AgentKind, ExitCode, IdempotencyKey};
-use serde::Serialize;
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, IgnoredAny};
+use serde::{Deserialize, Serialize};
 use ureq::http;
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 
@@ -289,12 +290,16 @@ impl Client {
         }
     }
 
-    /// Sends `request`, its body compressed if it is over [`COMPRESS_OVER`], and returns the
-    /// answer decompressed. A server that answers 415 gets the request once more as it is,
-    /// under the same key, and this client compresses no later body.
+    /// Sends `request`, its body compressed if it is over [`COMPRESS_OVER`] and carries no
+    /// claim token, and returns the answer decompressed. A server that answers 415 gets the
+    /// request once more as it is, under the same key, and this client compresses no later
+    /// body.
     fn exchange(&self, request: &Prepared) -> Result<Reply, ClientError> {
         if !self.send_plain.load(Ordering::Relaxed)
-            && let Some(body) = request.body.as_ref().filter(|b| b.len() > COMPRESS_OVER)
+            && let Some(body) = request
+                .body
+                .as_ref()
+                .filter(|b| b.len() > COMPRESS_OVER && !carries_token(b))
             // Compressing in memory doesn't fail, and the body can go as it is if it did.
             && let Ok(compressed) = zstd::bulk::compress(body, zstd::DEFAULT_COMPRESSION_LEVEL)
         {
@@ -433,6 +438,18 @@ impl Client {
             body,
         })
     }
+}
+
+/// Whether a request body carries a claim token, as `renew`'s and `release`'s do, and
+/// `close`'s and `block`'s from the holder. Such a body is never compressed, as the claim's
+/// answer never is, so that no compressed length depends on a token. A body that can't be
+/// read as an object counts as carrying one.
+fn carries_token(body: &[u8]) -> bool {
+    #[derive(Deserialize)]
+    struct Fields {
+        token: Option<IgnoredAny>,
+    }
+    serde_json::from_slice::<Fields>(body).map_or(true, |fields| fields.token.is_some())
 }
 
 /// A request ready to send: the same bytes, headers and key on every attempt.
@@ -1351,6 +1368,50 @@ mod tests {
             zstd::stream::decode_all(&seen[1].body[..]).unwrap(),
             body_of(1025).to_string().into_bytes()
         );
+    }
+
+    #[test]
+    fn a_body_that_carries_a_claim_token_is_never_compressed() {
+        let token = || muster_core::ClaimToken::from_hex("c".repeat(64)).unwrap();
+        let long = || "word ".repeat(1000);
+        let close = |token, force| muster_api::CloseBody {
+            token,
+            force,
+            outcome: muster_core::Outcome::Done,
+            report: Some(long()),
+        };
+        let held = [
+            serde_json::to_value(close(Some(token()), false)).unwrap(),
+            serde_json::to_value(muster_api::ReleaseBody {
+                token: token(),
+                note: Some(long()),
+                note_kind: muster_core::NoteKind::Progress,
+            })
+            .unwrap(),
+            serde_json::to_value(muster_api::BlockBody {
+                token: Some(token()),
+                force: false,
+                on: muster_core::BlockedOn::Person,
+                reason: long(),
+            })
+            .unwrap(),
+        ];
+        let server = TestServer::start(vec![ok("{}"); 4]);
+        let c = client(&server);
+        for body in &held {
+            let _: serde_json::Value = c.write(Method::Post, "/tasks/uwb-1/x", body).unwrap();
+        }
+        // The same close forced, so with `"token": null`, carries none.
+        let _: serde_json::Value = c
+            .write(Method::Post, "/tasks/uwb-1/close", &close(None, true))
+            .unwrap();
+        let seen = server.seen();
+        for (s, body) in seen.iter().zip(&held) {
+            assert!(body.to_string().len() > COMPRESS_OVER);
+            assert!(!s.headers.contains_key("content-encoding"), "{body}");
+            assert_eq!(s.body, body.to_string().into_bytes());
+        }
+        assert_eq!(seen[3].headers["content-encoding"], "zstd");
     }
 
     fn unsupported_encoding() -> Act {
