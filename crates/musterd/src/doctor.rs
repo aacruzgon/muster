@@ -243,7 +243,7 @@ fn conflict_check(hour: &Hour) -> CheckResult {
     let writes = hour
         .counts
         .counters
-        .get(&Counter::WriteAttempt)
+        .get(&Counter::Write)
         .copied()
         .unwrap_or_default();
     let conflicts = hour
@@ -261,7 +261,7 @@ fn conflict_check(hour: &Hour) -> CheckResult {
         DoctorCheck::ConflictRate,
         level,
         format!(
-            "{conflicts} conflicts in {writes} write attempts {}",
+            "{conflicts} conflicts in {writes} writes {}",
             hour.coverage()
         ),
     )

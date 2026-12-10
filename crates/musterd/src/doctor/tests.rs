@@ -1,5 +1,7 @@
+use muster_store::telemetry::StoreEvent;
+
 use super::*;
-use crate::metrics::{Counts, Histogram};
+use crate::metrics::{Counts, Histogram, Metrics};
 
 fn time() -> Timestamp {
     "2026-12-09T00:00:00Z".parse().unwrap()
@@ -233,9 +235,42 @@ fn disk_thresholds_are_strict() {
 fn conflict_rate_warns_only_above_five_percent() {
     let mut hour = hour_with("ready", 0, 0, 50);
     assert_eq!(conflict_check(&hour).level, CheckLevel::Ok);
-    hour.counts.counters.insert(Counter::WriteAttempt, 100);
+    hour.counts.counters.insert(Counter::Write, 100);
     hour.counts.counters.insert(Counter::WriteConflict, 5);
     assert_eq!(conflict_check(&hour).level, CheckLevel::Ok);
     hour.counts.counters.insert(Counter::WriteConflict, 6);
     assert_eq!(conflict_check(&hour).level, CheckLevel::Warn);
+}
+
+#[test]
+fn conflict_rate_divides_by_writes_and_not_by_their_retries() {
+    // 1,000 writes, `conflicted` of which conflict once and succeed on the retry. At 51,
+    // that is 5.1% of writes but only 4.85% of the 1,051 attempts.
+    for (conflicted, level) in [(50, CheckLevel::Ok), (51, CheckLevel::Warn)] {
+        let start = std::time::Instant::now();
+        let metrics = Metrics::starting_at(start);
+        for write in 0..1_000 {
+            let conflicts = write < conflicted;
+            metrics.store_event(StoreEvent::WriteAttempt {
+                conflicted: conflicts,
+                first: true,
+            });
+            if conflicts {
+                metrics.store_event(StoreEvent::WriteAttempt {
+                    conflicted: false,
+                    first: false,
+                });
+            }
+        }
+        metrics.sample(start + Duration::from_secs(60));
+        let result = conflict_check(&metrics.hour());
+        assert_eq!(result.level, level, "{conflicted} conflicts");
+        assert!(
+            result
+                .detail
+                .starts_with(&format!("{conflicted} conflicts in 1000 writes ")),
+            "{}",
+            result.detail
+        );
+    }
 }

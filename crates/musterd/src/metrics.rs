@@ -36,7 +36,9 @@ pub(crate) enum Counter {
     Deadline(&'static str),
     Renewal(&'static str),
     Expiry,
-    WriteAttempt,
+    /// A write call, counted once however often it is retried.
+    Write,
+    /// A write attempt that ended in a commit conflict.
     WriteConflict,
 }
 
@@ -209,7 +211,7 @@ impl Metrics {
         Self::starting_at(Instant::now())
     }
 
-    fn starting_at(started: Instant) -> Self {
+    pub(crate) fn starting_at(started: Instant) -> Self {
         Self {
             started,
             history: Mutex::new(History {
@@ -224,6 +226,12 @@ impl Metrics {
         self.history.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Takes a snapshot without waiting for the sampler's next minute.
+    #[cfg(test)]
+    pub(crate) fn sample(&self, at: Instant) {
+        self.history().sample(at);
+    }
+
     pub(crate) fn hour(&self) -> Hour {
         self.history().hour(self.started)
     }
@@ -236,7 +244,7 @@ impl Metrics {
         self.history().reaper_last_success = Some(now);
     }
 
-    fn store_event(&self, event: StoreEvent) {
+    pub(crate) fn store_event(&self, event: StoreEvent) {
         let mut locked = self.history();
         let current = &mut locked.current;
         match event {
@@ -254,8 +262,10 @@ impl Metrics {
                     current.increment(Counter::Deadline(operation), 1);
                 }
             }
-            StoreEvent::WriteAttempt { conflicted } => {
-                current.increment(Counter::WriteAttempt, 1);
+            StoreEvent::WriteAttempt { conflicted, first } => {
+                if first {
+                    current.increment(Counter::Write, 1);
+                }
                 if conflicted {
                     current.increment(Counter::WriteConflict, 1);
                 }
@@ -430,7 +440,7 @@ fn write_counts(text: &mut String, counts: &Counts) {
                 format!(r#"{{result="{result}"}}"#),
             ),
             Counter::Expiry => ("muster_lease_expiries_total", String::new()),
-            Counter::WriteAttempt | Counter::WriteConflict => continue,
+            Counter::Write | Counter::WriteConflict => continue,
         };
         if name != previous {
             let _ = writeln!(text, "# TYPE {name} counter");
