@@ -298,12 +298,12 @@ curl -fsS "http://$TAILIP:$API_PORT/readyz" && echo " ready" || tail "$R/musterd
 
 ### 11. Look at your tasks
 
-The machine-token hashes aren't in an export, so this server needs a new token. This writes it, and a client configuration, under `$R`, leaving your own `~/.config/muster` alone:
+The machine-token hashes aren't in an export, so this server needs a new token. This writes it, a client configuration and the client's cache under `$R`, leaving your own `~/.config/muster` and `~/.cache/muster` alone:
 
 ```sh
 XDG_RUNTIME_DIR="$R/run" "$MUSTERD" --config "$R/config/musterd.toml" admin token rotate mac > "$R/client/muster/token"
 printf 'server = "http://%s:%s"\nmachine = "mac"\n' "$TAILIP" "$API_PORT" > "$R/client/muster/config.toml"
-XDG_CONFIG_HOME="$R/client" "$MUSTER" list
+XDG_CONFIG_HOME="$R/client" XDG_CACHE_HOME="$R/cache" "$MUSTER" list
 jq '{time, tasks, events}' "$MANIFEST"
 ```
 
