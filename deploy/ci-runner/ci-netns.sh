@@ -31,7 +31,7 @@ state="$(mktemp -d)"
 mkfifo "$state/ready"
 inner="" slirp="" command_pid=""
 # unshare does not pass signals on to its child, so stop the child itself.
-# shellcheck disable=SC2329 # called by the EXIT trap
+# shellcheck disable=SC2317,SC2329 # called by the EXIT trap
 cleanup() {
   [[ -z "$slirp" ]] || kill "$slirp" 2>/dev/null || true
   [[ -z "$command_pid" ]] || kill "$command_pid" 2>/dev/null || true
