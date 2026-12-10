@@ -180,6 +180,42 @@ cases! {
         r.init_repo("git@github.com:aacruzgon/uwb.git");
         r.run(&["--json", "project", "map", "uwb"])
     }
+    doctor: "doctor", "doctor", 0, |r| {
+        // Both views accept extra fields, so the fixture can answer /status and /doctor
+        // with the same JSON. Real /doctor answers are covered by musterd's contract test.
+        let response = serde_json::json!({
+            "api_version": 1,
+            "schema_version": 2,
+            "server_version": "0.1.0",
+            "surrealdb_version": "4.0.1",
+            "min_cli_version": "0.1.0",
+            "now": jiff::Timestamp::now(),
+            "checks": [
+                {
+                    "check": "read_latency",
+                    "level": "ok",
+                    "detail": "ready p95 24 ms (1520 requests); show: too few requests to judge p95 (37)"
+                },
+                {
+                    "check": "write_latency_p99",
+                    "level": "warn",
+                    "detail": "claim p99 215 ms (240 requests); close: too few requests to judge p99 (0)"
+                }
+            ]
+        });
+        let stub = Stub::answering(
+            "200 OK",
+            &[
+                ("Content-Type", "application/json"),
+                ("Muster-API-Version", "1"),
+                ("Muster-Schema-Version", "2"),
+                ("Muster-Min-CLI-Version", "0.1.0"),
+            ],
+            &response.to_string(),
+        );
+        r.point_at(&stub.url, MACHINE_TOKEN);
+        r.run(&["--json", "doctor"])
+    }
     status: "status", "status", 0, |r| {
         two_tasks(r);
         r.run(&["--json", "status"])

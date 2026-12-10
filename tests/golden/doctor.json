@@ -1,0 +1,14 @@
+{
+  "checks": [
+    {
+      "check": "read_latency",
+      "detail": "ready p95 24 ms (1520 requests); show: too few requests to judge p95 (37)",
+      "level": "ok"
+    },
+    {
+      "check": "write_latency_p99",
+      "detail": "claim p99 215 ms (240 requests); close: too few requests to judge p99 (0)",
+      "level": "warn"
+    }
+  ]
+}
