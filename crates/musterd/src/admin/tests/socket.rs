@@ -96,6 +96,53 @@ async fn a_socket_nothing_listens_on_is_replaced() {
     rig.run(EXPIRE).await.ok();
 }
 
+/// `migrate` and `expire-all --direct` hold the lock from before they reach the database until
+/// they end, and an ending that runs no more of the command (here, a cancelled future)
+/// releases it.
+#[tokio::test]
+async fn the_direct_commands_hold_the_lock_while_they_reach_the_database() {
+    // Accepts connections and never answers, so each command waits at its first database call.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let rig = Rig::new(&silent.local_addr().unwrap().to_string());
+    rig.password("admin.pass", "unused");
+    let lock_path = rig.socket().with_added_extension("lock");
+    for command in [Admin::Migrate, Admin::ExpireAll { direct: true }] {
+        let label = format!("{command:?}");
+        let mut running = Box::pin(rig.run(command));
+        // The holder's byte is written once the lock is taken; probing the lock any earlier
+        // could make the command's own claim fail.
+        timeout(Duration::from_secs(10), async {
+            loop {
+                tokio::select! {
+                    ran = &mut running => panic!("{label} ended: {:?}", ran.result),
+                    () = tokio::time::sleep(Duration::from_millis(10)) => {
+                        if fs::read(&lock_path).unwrap_or_default() == b"A" {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{label} never took the lock"));
+        // Still waiting on the database, and still holding the lock.
+        tokio::select! {
+            ran = &mut running => panic!("{label} ended: {:?}", ran.result),
+            () = tokio::time::sleep(Duration::from_millis(200)) => {}
+        }
+        assert!(
+            matches!(
+                File::open(&lock_path).unwrap().try_lock_shared(),
+                Err(TryLockError::WouldBlock)
+            ),
+            "{label}"
+        );
+        drop(running);
+        File::open(&lock_path).unwrap().try_lock().unwrap();
+        assert!(fs::read(&lock_path).unwrap().is_empty(), "{label}");
+    }
+}
+
 #[tokio::test]
 async fn a_live_socket_is_refused_even_when_the_lock_is_free() {
     let rig = Rig::new("127.0.0.1:1");
