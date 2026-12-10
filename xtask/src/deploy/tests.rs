@@ -44,7 +44,7 @@ impl Server {
         script(
             &root.join("stubs/systemctl"),
             &format!(
-                "echo \"systemctl $*\" >> {log}\n\
+                "echo \"systemctl $* XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR\" >> {log}\n\
                  case \"$*\" in\n\
                  *ActiveState*) echo {state} ;;\n\
                  *ExecMainStatus*) echo {status} ;;\n\
@@ -64,6 +64,11 @@ impl Server {
 
     /// Runs `switch`, and returns its exit status and the calls, in order.
     fn switch(&self, timeout_secs: &str) -> (Option<i32>, Vec<String>) {
+        self.switch_with_runtime("", timeout_secs)
+    }
+
+    /// Runs `switch` with `runtime` as its admin-socket directory.
+    fn switch_with_runtime(&self, runtime: &str, timeout_secs: &str) -> (Option<i32>, Vec<String>) {
         let root = self.home.path();
         let path = format!(
             "{}:{}",
@@ -80,11 +85,12 @@ impl Server {
                 "musterd",
                 ".local/bin",
                 ".config/muster/musterd.toml",
-                "",
+                runtime,
                 timeout_secs,
                 "/opt/surreal-stand-in",
             ])
             .env("HOME", root)
+            .env_remove("XDG_RUNTIME_DIR")
             .env("PATH", path)
             .status()
             .unwrap();
@@ -116,16 +122,35 @@ fn a_deploy_stops_migrates_with_the_new_binary_starts_and_waits_for_readyz() {
     assert_eq!(
         calls,
         [
-            "systemctl --user stop musterd",
+            "systemctl --user stop musterd XDG_RUNTIME_DIR=/run/user/UID",
             "new-musterd --config .config/muster/musterd.toml admin migrate \
              XDG_RUNTIME_DIR=/run/user/UID MUSTER_SURREAL_BIN=/opt/surreal-stand-in",
-            "systemctl --user reset-failed musterd",
-            "systemctl --user start musterd",
-            "systemctl --user show -p ActiveState --value musterd",
+            "systemctl --user reset-failed musterd XDG_RUNTIME_DIR=/run/user/UID",
+            "systemctl --user start musterd XDG_RUNTIME_DIR=/run/user/UID",
+            "systemctl --user show -p ActiveState --value musterd XDG_RUNTIME_DIR=/run/user/UID",
             "curl -s -o /dev/null -w %{http_code} -m 2 http://100.99.23.103:7070/readyz",
         ]
     );
     assert!(server.installed("musterd") && server.installed("muster"));
+}
+
+#[test]
+fn a_runtime_directory_given_is_migrate_s_alone() {
+    let server = Server::new(0, "active", 0, 200);
+    let (status, calls) = server.switch_with_runtime("/run/stand-in", "5");
+    assert_eq!(status, Some(0), "{calls:#?}");
+    assert!(
+        calls[1]
+            .ends_with("XDG_RUNTIME_DIR=/run/stand-in MUSTER_SURREAL_BIN=/opt/surreal-stand-in"),
+        "{calls:#?}"
+    );
+    assert!(
+        calls
+            .iter()
+            .filter(|call| call.starts_with("systemctl"))
+            .all(|call| call.ends_with("XDG_RUNTIME_DIR=/run/user/UID")),
+        "systemctl keeps the user manager's runtime directory: {calls:#?}"
+    );
 }
 
 #[test]
@@ -135,7 +160,7 @@ fn a_failed_migration_leaves_musterd_stopped() {
     assert_eq!(status, Some(3), "{calls:#?}");
     assert_eq!(
         calls.first().map(String::as_str),
-        Some("systemctl --user stop musterd")
+        Some("systemctl --user stop musterd XDG_RUNTIME_DIR=/run/user/UID")
     );
     assert!(calls[1].starts_with("new-musterd "), "{calls:#?}");
     assert_eq!(calls.len(), 2, "nothing after the migration: {calls:#?}");
@@ -146,7 +171,9 @@ fn exit_78_is_reported_from_the_unit_with_its_journal() {
     let server = Server::new(0, "failed", 78, 503);
     let (status, calls) = server.switch("5");
     assert_eq!(status, Some(78), "{calls:#?}");
-    assert!(calls.contains(&"systemctl --user start musterd".to_owned()));
+    assert!(
+        calls.contains(&"systemctl --user start musterd XDG_RUNTIME_DIR=/run/user/UID".to_owned())
+    );
     assert!(
         calls
             .iter()

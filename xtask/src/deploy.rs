@@ -55,11 +55,15 @@ case "$step" in
     ;;
   switch)
     unit=$1 bin=$2 config=$3 runtime=$4 timeout=$5 surreal=$6
-    [ -n "$runtime" ] || runtime="/run/user/$(id -u)"
+    # systemctl --user finds the user manager's bus in XDG_RUNTIME_DIR, which an SSH
+    # session normally has from pam_systemd.
+    : "${XDG_RUNTIME_DIR:=/run/user/$(id -u)}"
+    export XDG_RUNTIME_DIR
+    # The directory of musterd's admin socket, for migrate alone: it refuses while musterd
+    # holds the socket's lock there.
+    [ -n "$runtime" ] || runtime="$XDG_RUNTIME_DIR"
     # migrate's export runs `surreal export`: the pinned /opt/muster binary unless named.
     [ -z "$surreal" ] || export MUSTER_SURREAL_BIN="$surreal"
-    # The admin socket's directory: migrate refuses while musterd holds its lock there.
-    export XDG_RUNTIME_DIR="$runtime"
     bind=$(sed -n 's/^[[:space:]]*bind[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$config" | head -n 1)
     [ -n "$bind" ] || { say "no bind address in $config"; exit 1; }
     new="$build_dir/target/release"
@@ -71,7 +75,7 @@ case "$step" in
     mv -f "$bin/.musterd.new" "$bin/musterd"
     mv -f "$bin/.muster.new" "$bin/muster"
     say "migrating"
-    if ! "$bin/musterd" --config "$config" admin migrate; then
+    if ! XDG_RUNTIME_DIR="$runtime" "$bin/musterd" --config "$config" admin migrate; then
       say "the migration failed: $unit is left stopped; fix the migration and deploy again, or restore the export migrate took first"
       exit 3
     fi
@@ -220,7 +224,9 @@ pub(crate) fn run(args: &Args) -> anyhow::Result<()> {
     if !args.server_only {
         install_locally(mode, &root.join("target/release"), &local_bin)?;
     }
-    say(format_args!("deployed {revision}"));
+    if mode == Mode::Run {
+        say(format_args!("deployed {revision}"));
+    }
     Ok(())
 }
 
@@ -283,10 +289,12 @@ fn install_locally(mode: Mode, release: &Path, bin: &Path) -> anyhow::Result<()>
             Mode::Run => install(&from, &to)?,
         }
     }
-    say(format_args!(
-        "installed muster and musterd in {}",
-        bin.display()
-    ));
+    if mode == Mode::Run {
+        say(format_args!(
+            "installed muster and musterd in {}",
+            bin.display()
+        ));
+    }
     Ok(())
 }
 
