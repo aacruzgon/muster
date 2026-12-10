@@ -36,8 +36,12 @@ These steps run after O1 installs SurrealDB, `musterd`, `muster` and enables lin
    the private key in the Mac's keychain (with a paper copy for disaster recovery):
 
    ```sh
-   age-keygen -o backup.key
+   age-keygen -pq=false -o backup.key
    ```
+
+   `-pq=false` matters: Homebrew's `age-keygen` makes a post-quantum key by default, and the
+   PC's `age` (Debian 13's 1.2.1) can't encrypt to one. The [runbook](../../docs/runbook.md#4-the-backup-key)
+   has the keychain commands, and installs the Mac's copy job.
 
 3. On the PC, create the export directory, copy `backup.env`, install `muster-backup`, and
    install and enable the user systemd units (no sudo needed):
