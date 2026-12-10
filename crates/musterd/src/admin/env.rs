@@ -160,7 +160,7 @@ mod tests {
                 others.into_iter().map(PathBuf::from).collect::<Vec<_>>()
             );
         }
-        assert!(env(&[home]).other_runtime_dirs.is_empty());
+        assert_eq!(env(&[home]).other_runtime_dirs, Vec::<PathBuf>::new());
     }
 
     #[test]
