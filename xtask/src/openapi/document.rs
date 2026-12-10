@@ -64,6 +64,12 @@ const CREATES: [&str; 4] = ["createTask", "linkTask", "addNote", "addProject"];
 /// The operations that resume a stream with [`LAST_EVENT_ID`].
 const RESUMES: [&str; 1] = ["streamEvents"];
 
+/// The webhook `musterd` calls for a `muster` webhook: one recipient's notices
+/// (docs/notices.md, "Webhook formats").
+const NOTICES_PUSHED: &str = "noticesPushed";
+/// The header that signs a `muster` webhook's body.
+const SIGNATURE: &str = "Muster-Signature";
+
 /// The whole document, for every operation of [`OPERATIONS`].
 ///
 /// # Errors
@@ -118,6 +124,7 @@ pub(super) fn build_from(operations: &[Operation]) -> anyhow::Result<OpenApi> {
         .responses
         .insert(PROBLEM_RESPONSE.to_owned(), problem.into());
     doc.paths = paths;
+    doc.webhooks = Some(webhooks(&components)?);
     doc.components = Some(components);
     // Required of every operation, declared once.
     doc.security = Some(vec![SecurityRequirement::new(
@@ -211,7 +218,6 @@ fn path_parameter(components: &Components, name: &str) -> anyhow::Result<Paramet
         "to" => ("ClaimResponse", "task", "The task the edge goes to."),
         "kind" => ("LinkView", "kind", "The edge's kind."),
         "key" => ("ProjectView", "key", "The project."),
-        "address" => ("SubscriptionView", "address", "The `rex-agent` address."),
         _ => bail!("no schema is known for the path parameter {{{name}}}"),
     };
     Ok(parameter(
@@ -314,6 +320,51 @@ fn has_required_fields(components: &Components, name: &str) -> anyhow::Result<bo
         bail!("muster-api declares no object schema {name}");
     };
     Ok(!object.required.is_empty())
+}
+
+/// The webhooks: what `musterd` sends a `muster` webhook, [`NOTICES_PUSHED`]. Slack, Discord
+/// and ntfy get their own payloads, which aren't Muster's to describe.
+fn webhooks(components: &Components) -> anyhow::Result<Paths> {
+    let (media, content) = content(components, "NoticeBatch")?;
+    let signature: RefOr<Schema> = ObjectBuilder::new()
+        .schema_type(Type::String)
+        .pattern(Some("^sha256=[0-9a-f]{64}$"))
+        .into();
+    let operation = OperationBuilder::new()
+        .operation_id(Some(NOTICES_PUSHED))
+        .summary(Some("A `muster` webhook: one recipient's notices"))
+        .description(Some(
+            "`musterd` posts each recipient's batch of notices, as `GET /v1/inbox` shows them, \
+             to the `url` of a `[push.webhook.<name>]` with `format = \"muster\"` in its \
+             `musterd.toml`, uncompressed, following no redirect. Any 2xx is success; anything \
+             else is a failed push, which isn't retried: the notices stay in the inbox. A \
+             receiver drops a repeat by recipient and notice number.",
+        ))
+        .parameter(parameter(
+            SIGNATURE,
+            ParameterIn::Header,
+            Required::True,
+            signature,
+            "`sha256=` and the lowercase hexadecimal HMAC-SHA256 of the exact body, keyed with \
+             the UTF-8 bytes of the webhook's `secret`. Verify it with a constant-time \
+             comparison.",
+        ))
+        .request_body(Some(
+            RequestBodyBuilder::new()
+                .content(media, content)
+                .required(Some(Required::True))
+                .build(),
+        ))
+        .response(
+            "2XX",
+            ResponseBuilder::new().description("Received.").build(),
+        )
+        // The machine token is the API's; `musterd` sends the receiver none.
+        .securities(Some(Vec::<SecurityRequirement>::new()))
+        .build();
+    let mut webhooks = Paths::new();
+    webhooks.add_path_operation(NOTICES_PUSHED, vec![HttpMethod::Post], operation);
+    Ok(webhooks)
 }
 
 // ---- The shared parts ---------------------------------------------------------------

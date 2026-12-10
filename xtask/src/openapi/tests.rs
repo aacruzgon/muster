@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use muster_api::{Method, OPENAPI_VERSION, OPERATIONS, Operation};
 use proptest::prelude::*;
 use proptest::test_runner::{Config, RngSeed};
-use serde_json::Value;
+use serde_json::{Value, json};
 use utoipa::openapi::OpenApi;
 
 use super::document::{build, build_from};
@@ -230,8 +230,11 @@ fn creates_answer_201_removals_204_and_everything_else_200() {
         with("201"),
         ["addNote", "addProject", "createTask", "linkTask"].into()
     );
-    assert_eq!(with("204"), ["unlinkTask", "unsubscribe"].into());
-    assert_eq!(with("200").len(), OPERATIONS.len() - 6);
+    assert_eq!(
+        with("204"),
+        ["clearPush", "unlinkTask", "unsubscribe"].into()
+    );
+    assert_eq!(with("200").len(), OPERATIONS.len() - 7);
 }
 
 #[test]
@@ -357,6 +360,7 @@ fn each_operation_takes_its_query_parameters() {
         ("listEvents", vec![("after", false), ("limit", false)]),
         ("importTasks", vec![("from", false)]),
         ("unsubscribe", vec![("project", false)]),
+        ("listInbox", vec![("after", false), ("wait", false)]),
     ]
     .into();
     let document = document();
@@ -408,7 +412,16 @@ fn a_body_with_no_required_field_may_be_left_out() {
         .collect();
     assert_eq!(
         optional,
-        ["claimNext", "claimTask", "deferTask", "editTask"].into()
+        // A subscription with no body is the caller's, to every project, with the default
+        // notices.
+        [
+            "claimNext",
+            "claimTask",
+            "deferTask",
+            "editTask",
+            "subscribe"
+        ]
+        .into()
     );
     assert!(required["createTask"] && required["importTasks"]);
 }
@@ -587,4 +600,33 @@ proptest! {
         prop_assert!(diff.lines().any(|l| l == shown), "{shown:?} not in:\n{diff}");
         prop_assert_eq!(difference(&generated, &generated), None);
     }
+}
+
+/// A `muster` webhook's batch is described under `webhooks`, signed, with no machine token,
+/// and is no `/v1` operation.
+#[test]
+fn the_muster_webhook_is_described_under_webhooks() {
+    let document = document();
+    let hook = &document["webhooks"]["noticesPushed"]["post"];
+    assert_eq!(hook["operationId"], "noticesPushed");
+    assert_eq!(
+        hook["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/NoticeBatch"
+    );
+    assert_eq!(hook["requestBody"]["required"], true);
+    let signature = &hook["parameters"][0];
+    assert_eq!(
+        (
+            signature["name"].clone(),
+            signature["in"].clone(),
+            signature["required"].clone()
+        ),
+        (json!("Muster-Signature"), json!("header"), json!(true))
+    );
+    assert_eq!(hook["security"], json!([]));
+    assert!(hook["responses"]["2XX"].is_object());
+    assert!(
+        !OPERATIONS.iter().any(|op| op.id == "noticesPushed"),
+        "the webhook is musterd's request, not an operation it serves"
+    );
 }
