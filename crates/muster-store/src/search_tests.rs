@@ -203,7 +203,7 @@ fn old_rank(found: BTreeMap<TaskId, Found>, limit: usize) -> Vec<(SearchHit, f64
 struct ScoredRow {
     found: RecordId,
     score: f64,
-    matched: Vec<String>,
+    masks: Vec<i64>,
 }
 
 /// The hits [`ranked`] returns for `text`, with their scores, read as [`search`] reads them.
@@ -226,7 +226,7 @@ async fn new_scores(
                     .map(|row| {
                         let hit = RankedRow {
                             found: row.found,
-                            matched: row.matched,
+                            masks: row.masks,
                         }
                         .hit()
                         .unwrap();
@@ -273,8 +273,17 @@ fn sentence(random: &mut fastrand::Rng, words: core::ops::RangeInclusive<usize>)
         .join(" ")
 }
 
+/// More words than one mask holds ([`WORDS_PER_MASK`]).
+const ALPHABET: [&str; 26] = [
+    "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india", "juliett",
+    "kilo", "lima", "mike", "november", "oscar", "papa", "quebec", "romeo", "sierra", "tango",
+    "uniform", "victor", "whiskey", "xray", "yankee", "zulu",
+];
+
 /// Every project's tasks and notes, as root writes them. Every fourth task copies an earlier
-/// task's text, of its own project or another, so equal scores tie and go by id.
+/// task's text, of its own project or another, so equal scores tie and go by id. Two more
+/// tasks hold [`ALPHABET`]: `b-25` all of it, split between its title, its body and two
+/// notes, and `a-25` all but `zulu`, in its title.
 fn corpus() -> String {
     let mut random = fastrand::Rng::with_seed(0x122);
     let mut texts: Vec<Text> = Vec::new();
@@ -313,6 +322,22 @@ fn corpus() -> String {
         writeln!(sql, "INSERT INTO task [{}] RETURN NONE;", tasks.join(", ")).unwrap();
         writeln!(sql, "INSERT INTO note [{}] RETURN NONE;", notes.join(", ")).unwrap();
     }
+    let words = |range: core::ops::Range<usize>| ALPHABET[range].join(" ");
+    writeln!(
+        sql,
+        "CREATE task:['b', 25] SET project = project:b, title = '{}', body = '{}';\n\
+         CREATE note SET task = task:['b', 25], author = 'mac:w-build-3', kind = 'progress', \
+         body = '{}', created_at = time::now(), task_rev = 2, task_seq = 0;\n\
+         CREATE note SET task = task:['b', 25], author = 'mac:w-build-3', kind = 'progress', \
+         body = '{} alpha', created_at = time::now(), task_rev = 2, task_seq = 1;\n\
+         CREATE task:['a', 25] SET project = project:a, title = '{}';",
+        words(0..8),
+        words(8..20),
+        words(20..24),
+        words(24..26),
+        words(0..25)
+    )
+    .unwrap();
     sql
 }
 
@@ -342,6 +367,12 @@ fn queries() -> Vec<String> {
         ]
         .map(str::to_owned),
     );
+    // Words in two masks: every word, more than a mask holds, and a mask's worth.
+    for range in [0..26, 0..21, 5..26, 0..20, 1..21] {
+        queries.push(ALPHABET[range].join(" "));
+    }
+    queries.push("zulu alpha relay".to_owned());
+    queries.push("yankee zulu".to_owned());
     queries
 }
 
@@ -434,6 +465,25 @@ fn the_ranked_statement_answers_as_the_per_word_reads_did() {
         assert!(ties > 50, "ties: {ties}");
         assert!(ties_across > 10, "ties across projects: {ties_across}");
         assert!(cut_in_tie > 10, "limits that cut a tie: {cut_in_tie}");
+
+        // Words in two masks find what holds them all, in every field they are in.
+        let every = SearchText::new(ALPHABET.join(" ")).unwrap();
+        let found = store.search(None, &every, NonZeroU32::MAX).await.unwrap();
+        let fields = BTreeSet::from([SearchField::Title, SearchField::Body, SearchField::Notes]);
+        assert_eq!(
+            found,
+            [SearchHit {
+                task: "b-25".parse().unwrap(),
+                matched: fields
+            }]
+        );
+        let most = SearchText::new(ALPHABET[..21].join(" ")).unwrap();
+        let found = store.search(None, &most, NonZeroU32::MAX).await.unwrap();
+        let tasks: BTreeSet<String> = found.iter().map(|hit| hit.task.to_string()).collect();
+        assert_eq!(
+            tasks,
+            BTreeSet::from(["a-25".to_owned(), "b-25".to_owned()])
+        );
 
         // An unknown project is refused as it was.
         let nowhere: ProjectKey = "nowhere".parse().unwrap();

@@ -57,8 +57,8 @@ pub(crate) enum BadFeed {
     /// An event whose fields don't fit their types.
     #[error("an event in the change feed that doesn't decode: its {0}")]
     Event(&'static str),
-    /// A search hit's field that is none of `title`, `body` and `notes`.
-    #[error("a search hit matched in a field that isn't a title, a body or notes")]
+    /// A search hit whose masks name no field it matched in.
+    #[error("a search hit that matched in no field")]
     Field,
 }
 
@@ -111,25 +111,41 @@ const ANALYZE: &str = "RETURN array::map($words, |$word| search::analyze('words'
 /// The most a search returns, as the statement's `LIMIT` reads it.
 const LIMIT: Param = Param::new("limit");
 
+/// The fields a word is asked of, in the order its scores are added, each with its bit in the
+/// word's three ([`ranked`]).
+const FIELDS: [SearchField; 3] = [SearchField::Title, SearchField::Body, SearchField::Notes];
+/// Words to a mask: three bits each, 60 of an `i64`'s 63, so a mask's sum never overflows and
+/// a word's `% 8^(n + 1)` stays below `2^63`.
+const WORDS_PER_MASK: usize = 20;
+
 /// The search's one statement over `words` words: for each, its matches in titles, in bodies
 /// and in notes, a subquery per field and in that order, each row a task, the field's BM25
-/// score for it (the best of its notes' for notes), the word's place in `$words` and the
-/// field's name. The outer `SELECT` groups every subquery's rows by task, keeps the tasks every
-/// word found, and ranks and cuts them, so only `$limit` rows leave the database.
+/// score for it (the best of its notes' for notes) and a bit that says which word found the task
+/// in which field. The outer `SELECT` groups every subquery's rows by task, summing the scores
+/// and the bits, keeps the tasks every word found, and ranks and cuts them, so only `$limit`
+/// rows leave the database.
 ///
-/// The text is the store's own: these fragments and each word's place in `$words`, nothing a
-/// caller spells. `@1@` and its `search::score(1)` must be in one `SELECT` the planner can
-/// take to the index, so the subqueries are written out, one set per word, and not mapped over
-/// `$words` in a closure, which 4.0.1 runs as a scan of the whole table (about 1 s on 20,000
-/// tasks). The words' rows go straight into the `GROUP BY`, not through a `LET` array, which
-/// 4.0.1 reads slowly (seconds for 20,000 rows).
+/// The bits: the `n`th word's title, body and notes are `2^(3n)`, `2^(3n + 1)` and `2^(3n + 2)`
+/// of mask `n / 20`, counting `n` within the mask. A task has at most one row for a word and a
+/// field, so the sum of its bits is their union, exact in integers; a word found it when the
+/// mask's `% 8^(n + 1)` is at least `8^n`. 4.0.1 aggregates these sums cheaply, where two
+/// `array::group`s (of the words and of the fields) tripled the statement's time across 100,000
+/// tasks (#122).
+///
+/// The text is the store's own: these fragments, each word's place in `$words` and the numbers
+/// above, nothing a caller spells. `@1@` and its `search::score(1)` must be in one `SELECT` the
+/// planner can take to the index, so the subqueries are written out, one set per word, and not
+/// mapped over `$words` in a closure, which 4.0.1 runs as a scan of the whole table (about 1 s
+/// on 20,000 tasks). The words' rows go straight into the `GROUP BY`, not through a `LET`
+/// array, which 4.0.1 reads slowly (seconds for 20,000 rows).
 ///
 /// `math::sum` folds each task's scores in the order of the subqueries, title, body and notes
-/// for the first word, then the second's: 4.0.1 splits a float fold across workers only when
-/// the merge gives the serial run's answer bit for bit (`exec/planner/placement.rs`), so the
-/// sum is the one the per-word reads added in that order (and 4.0.1's scores are `f32` values
-/// widened, so a few of them sum exactly in any order). `found` breaks ties: a task's id
-/// sorts as `TaskId` does, by project key, then number.
+/// for the first word, then the second's: 4.0.1 reads a union's sources in turn, in the order
+/// written, and splits a float fold across workers only when the merge gives the serial run's
+/// answer bit for bit (`exec/planner/placement.rs`), so the sum is the one the per-word reads
+/// added in that order (and 4.0.1's scores are `f32` values widened, so a few of them sum
+/// exactly in any order). `found` breaks ties: a task's id sorts as `TaskId` does, by project
+/// key, then number.
 fn ranked(words: usize, project: Option<&ProjectKey>) -> Stmt {
     // A project's tasks through `task_status`, whose first field is the project, and its
     // notes through `note_task`: the note's task lies between `task:[key, 0]` and
@@ -145,25 +161,62 @@ fn ranked(words: usize, project: Option<&ProjectKey>) -> Stmt {
         ),
         None => ("", ""),
     };
-    let sources: Vec<String> = (0..words)
-        .map(|i| {
-            format!(
-                "(SELECT id AS found, search::score(1) AS score, {i} AS word, 'title' AS field \
-                 FROM task WHERE title @1@ $words[{i}]{in_tasks}), \
-                 (SELECT id AS found, search::score(1) AS score, {i} AS word, 'body' AS field \
-                 FROM task WHERE body @1@ $words[{i}]{in_tasks}), \
-                 (SELECT found, math::max(score) AS score, {i} AS word, 'notes' AS field \
-                 FROM (SELECT task AS found, search::score(1) AS score FROM note \
-                 WHERE body @1@ $words[{i}]{in_notes}) GROUP BY found)"
-            )
+    let masks = words.div_ceil(WORDS_PER_MASK);
+    let mut sources = Vec::with_capacity(words * FIELDS.len());
+    for word in 0..words {
+        let (mask, place) = (word / WORDS_PER_MASK, word % WORDS_PER_MASK);
+        for (bit, field) in FIELDS.iter().enumerate() {
+            let bits = (0..masks)
+                .map(|m| {
+                    let value = if m == mask {
+                        1_i64 << (3 * place + bit)
+                    } else {
+                        0
+                    };
+                    format!("{value} AS bit{m}")
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            sources.push(match field {
+                SearchField::Title | SearchField::Body => {
+                    let column = if *field == SearchField::Title {
+                        "title"
+                    } else {
+                        "body"
+                    };
+                    format!(
+                        "(SELECT id AS found, search::score(1) AS score, {bits} FROM task \
+                         WHERE {column} @1@ $words[{word}]{in_tasks})"
+                    )
+                }
+                _ => format!(
+                    "(SELECT found, math::max(score) AS score, {bits} FROM \
+                     (SELECT task AS found, search::score(1) AS score FROM note \
+                     WHERE body @1@ $words[{word}]{in_notes}) GROUP BY found)"
+                ),
+            });
+        }
+    }
+    let sums = (0..masks)
+        .map(|m| format!("math::sum(bit{m}) AS mask{m}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let listed = (0..masks)
+        .map(|m| format!("mask{m}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let every_word = (0..words)
+        .map(|word| {
+            let (mask, place) = (word / WORDS_PER_MASK, word % WORDS_PER_MASK);
+            let (below, above) = (1_i64 << (3 * place), 1_i64 << (3 * place + 3));
+            format!("mask{mask} % {above} >= {below}")
         })
-        .collect();
+        .collect::<Vec<_>>()
+        .join(" AND ");
     let sql = format!(
-        "SELECT found, score, matched FROM \
-         (SELECT found, math::sum(score) AS score, array::group(word) AS found_by, \
-         array::group(field) AS matched FROM {} GROUP BY found) \
-         WHERE array::len(found_by) = array::len($words) \
-         ORDER BY score DESC, found ASC LIMIT $limit",
+        "SELECT found, score, [{listed}] AS masks FROM \
+         (SELECT found, math::sum(score) AS score, {sums} FROM {} GROUP BY found) \
+         WHERE {every_word} ORDER BY score DESC, found ASC LIMIT $limit",
         sources.join(", ")
     );
     let stmt = Stmt::composed(sql);
@@ -176,26 +229,31 @@ fn ranked(words: usize, project: Option<&ProjectKey>) -> Stmt {
     }
 }
 
-/// One ranked hit: a task and where its words matched (`title`, `body`, `notes`). The
-/// statement also returns the summed `score`, which the ranking has used.
+/// One ranked hit: a task and its masks, the bits of where each word found it ([`ranked`]).
+/// The statement also returns the summed `score`, which the ranking has used.
 #[derive(Debug, SurrealValue)]
 struct RankedRow {
     found: RecordId,
-    matched: Vec<String>,
+    masks: Vec<i64>,
 }
 
 impl RankedRow {
+    /// The hit: its task, and the fields any word found it in.
     fn hit(self) -> Result<SearchHit, BadFeed> {
-        let matched = self
-            .matched
+        let matched = FIELDS
             .iter()
-            .map(|field| match field.as_str() {
-                "title" => Ok(SearchField::Title),
-                "body" => Ok(SearchField::Body),
-                "notes" => Ok(SearchField::Notes),
-                _ => Err(BadFeed::Field),
+            .enumerate()
+            .filter(|(bit, _)| {
+                // The field's bit of every word in each mask.
+                let of_every_word = (0..WORDS_PER_MASK)
+                    .fold(0_i64, |all, place| all | (1_i64 << (3 * place + bit)));
+                self.masks.iter().any(|mask| mask & of_every_word != 0)
             })
-            .collect::<Result<BTreeSet<_>, _>>()?;
+            .map(|(_, field)| *field)
+            .collect::<BTreeSet<_>>();
+        if matched.is_empty() {
+            return Err(BadFeed::Field);
+        }
         Ok(SearchHit {
             task: task_id(&self.found)?,
             matched,
