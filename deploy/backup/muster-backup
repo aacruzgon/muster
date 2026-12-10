@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Hourly Muster backup job (roadmap B1; docs/backup-and-recovery.md).
 
+Before anything else, each run checks that `age` can encrypt to the configured
+public key. A post-quantum key (`age1pq1...`) needs age 1.3.0 or later.
+
 Steps performed on each run:
   1. Export muster/main as `muster_backup` (database viewer) with `--users false`
      over HTTP (`http://127.0.0.1:8000`, never `ws://`). The export is taken only
@@ -530,6 +533,38 @@ def compress_and_encrypt(
     return sha256_file(dest)
 
 
+def check_age_can_encrypt(age_bin: str, recipient: str) -> None:
+    """Encrypts nothing to `recipient`, so an `age` that can't stops the run before any
+    plaintext is exported. An age older than 1.3.0 takes a post-quantum recipient for a
+    plugin's, and only says that it can't start `age-plugin-pq`.
+    """
+    try:
+        proc = subprocess.run(
+            [age_bin, "-r", recipient, "-o", os.devnull],
+            # A pipe: age refuses to write to the file it reads from.
+            input=b"",
+            capture_output=True,
+            check=False,
+        )
+        if proc.returncode == 0:
+            return
+        version = subprocess.run(
+            [age_bin, "--version"], stdin=subprocess.DEVNULL, capture_output=True, check=False
+        )
+    except OSError as err:
+        raise BackupError(f"cannot run {age_bin}: {err}") from err
+    found = version.stdout.decode("utf-8", errors="replace").strip() or "unknown"
+    needs = ""
+    if recipient.startswith("age1pq1"):
+        needs = ", a post-quantum key (age1pq1...), which needs age 1.3.0 or later"
+    # A post-quantum recipient is about 2,000 characters long.
+    detail = proc.stderr.decode("utf-8", errors="replace").replace(recipient, "<recipient>")
+    raise BackupError(
+        f"age at {shutil.which(age_bin) or age_bin} (version {found}) can't encrypt to "
+        f"MUSTER_AGE_RECIPIENT{needs}: {redact_tokens(detail.strip())}"
+    )
+
+
 def sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as fh:
@@ -823,6 +858,7 @@ def _back_up(
     manifest_dest: Path,
     known: dict[str, object],
 ) -> dict[str, object]:
+    check_age_can_encrypt(cfg.age_bin, cfg.age_recipient)
     password = read_password_file(cfg.pass_file)
     known["surrealdb_version"] = fetch_surreal_version(cfg.surreal_endpoint)
     token = signin_viewer(cfg.surreal_endpoint, password)

@@ -111,7 +111,10 @@ def make_age_keypair(keygen_bin: str, dest: Path) -> tuple[Path, str]:
             if line.startswith("Public key: "):
                 recipient = line.split(": ", 1)[1].strip()
                 break
-    assert recipient.startswith("age1"), f"failed to parse age public key: {recipient!r}"
+    # age-keygen's default is a post-quantum key from 1.4.0 on, and backups use one.
+    assert recipient.startswith("age1pq1"), (
+        f"expected a post-quantum key, which age-keygen 1.4.0 or later makes: {recipient[:20]!r}"
+    )
     return dest, recipient
 
 
@@ -227,6 +230,9 @@ class EncryptionTests(unittest.TestCase):
             right_key, recipient = make_age_keypair(keygen_bin, tmp_path / "right.key")
             wrong_key, _ = make_age_keypair(keygen_bin, tmp_path / "wrong.key")
 
+            self.assertEqual(mb.validate_recipient(recipient), recipient)
+            mb.check_age_can_encrypt(age_bin, recipient)
+
             plaintext = tmp_path / "export.surql"
             sample = (
                 "OPTION IMPORT;\n"
@@ -246,6 +252,7 @@ class EncryptionTests(unittest.TestCase):
             self.assertEqual(digest, mb.sha256_file(encrypted))
             self.assertEqual(stat.S_IMODE(encrypted.stat().st_mode), 0o600)
             self.assertNotIn(b"Encrypt me", encrypted.read_bytes())
+            self.assertIn(b"\n-> mlkem768x25519 ", encrypted.read_bytes())
 
             # Right key round-trips byte for byte.
             ok = decrypt_and_decompress(
@@ -486,6 +493,7 @@ class RetentionTests(unittest.TestCase):
 
             with mock.patch.multiple(
                 mb,
+                check_age_can_encrypt=mock.Mock(),
                 read_password_file=mock.Mock(return_value="pw"),
                 fetch_surreal_version=mock.Mock(return_value="4.0.1"),
                 signin_viewer=mock.Mock(return_value="token"),
@@ -633,6 +641,32 @@ class UnfinishedRunTests(unittest.TestCase):
         self.assertEqual(len(self.exports.read_text().split()), 3)
         self.assertFalse(self.restore_tests.exists())
         self._assert_no_export("database busy, export not taken")
+
+    def test_an_age_too_old_for_a_post_quantum_key_stops_the_run_and_says_so(self) -> None:
+        # What age 1.2.1, Debian 13's, answers, with the key it was given in place of `$2`.
+        self._tool(
+            "age",
+            'if [ "$1" = --version ]; then echo 1.2.1; exit 0; fi\n'
+            'echo "age: error: failed to wrap key for recipient $2: pq plugin: couldn\'t start '
+            'plugin: exec: \\"age-plugin-pq\\": executable file not found in \\$PATH" >&2\n'
+            "exit 1",
+        )
+        # The `age` found on PATH, as in production.
+        del self.env["MUSTER_AGE_BIN"]
+        self.env["PATH"] = f"{self.tmp}:{self.env['PATH']}"
+        recipient = "age1pq1" + "q" * 1952
+        self.env["MUSTER_AGE_RECIPIENT"] = recipient
+        proc = self._start()
+        _, stderr = proc.communicate(timeout=60)
+        self.assertEqual(proc.returncode, 1, stderr)
+        self.assertIn(f"age at {self.tmp}/age (version 1.2.1) can't encrypt", stderr)
+        self.assertIn("a post-quantum key (age1pq1...), which needs age 1.3.0 or later", stderr)
+        self.assertIn("age-plugin-pq", stderr)
+        self.assertNotIn(recipient, stderr)
+        # Nothing was exported.
+        self.assertFalse(self.exports.exists())
+        self.assertEqual(list(self.export_dir.iterdir()), [])
+        self.assertEqual(list(self.work.iterdir()), [])
 
     def test_a_run_stopped_during_the_export_records_the_missed_hour(self) -> None:
         # An export that never ends, as the one `TimeoutStartSec=` is there for.
