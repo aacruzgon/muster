@@ -8,6 +8,7 @@
 //! - every field the schema defines fits its type and its `ASSERT`, and is present when it
 //!   is required or has a `DEFAULT` or `VALUE`;
 //! - every edge points from a task to a task, both of which exist;
+//! - no archive marker records are committed;
 //! - no task is `in_progress` without a claim;
 //! - every task's `rev`, `status` and `claim_epoch` agree with its events', which a torn
 //!   export's may not ([`history`]).
@@ -232,6 +233,11 @@ pub(crate) enum Finding {
         /// The edges.
         failing: Failing,
     },
+    /// Archive marker records that were left committed.
+    ArchiveMarker {
+        /// The records.
+        failing: Failing,
+    },
     /// Tasks `in_progress` with no claim.
     Unclaimed {
         /// The tasks.
@@ -283,6 +289,11 @@ impl fmt::Display for Finding {
             Self::Edge { table, failing } => write!(
                 f,
                 "{table}: edges that don't join two existing tasks, {failing}"
+            ),
+            Self::ArchiveMarker { failing } => write!(
+                f,
+                "event_archive: committed archive records may have left the append-only guard open, \
+                 {failing} (see docs/backup-and-recovery.md, \"Event retention\")"
             ),
             Self::Unclaimed { failing } => {
                 write!(f, "task: in_progress with no claim, {failing}")
@@ -418,6 +429,12 @@ pub(crate) async fn verify(sql: &Sql, manifest: &Manifest) -> Result<Report, Ver
                 failing,
             });
         }
+    }
+
+    if has("event_archive")
+        && let Some(failing) = failing(sql, "event_archive", "true").await?
+    {
+        findings.push(Finding::ArchiveMarker { failing });
     }
 
     if has("task") {

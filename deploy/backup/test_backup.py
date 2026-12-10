@@ -22,6 +22,7 @@ import sys
 import tempfile
 import threading
 import time
+from typing import NamedTuple
 import unittest
 from unittest import mock
 import urllib.error
@@ -929,6 +930,16 @@ def require_surreal_and_musterd(test: unittest.TestCase) -> tuple[str, str]:
     return pair
 
 
+class Race(NamedTuple):
+    """What `ExportGuardTests._race` saw."""
+
+    taken: int  # exports taken
+    torn: int  # of those, torn
+    refused: int  # attempts refused
+    overlapped: int  # attempts made to overlap a writer commit
+    overlapped_taken: int  # of those, taken
+
+
 class ExportGuardTests(unittest.TestCase):
     """The export guard against a real SurrealDB 4.0.1: a commit to `task` or `event` between
     its reads refuses the export, whether or not it moves the counts."""
@@ -1084,22 +1095,47 @@ class ExportGuardTests(unittest.TestCase):
                 mb.run_backup(self.cfg, now=self.now)
         self.assertEqual(reads, 2 * mb.MAX_EXPORT_ATTEMPTS)
 
-    def _race(self, *, guard: bool, gaps: tuple[float, ...], runs: int) -> tuple[int, int, int]:
+    # Every this-many attempts, from the first, `_race` makes the writer commit between the
+    # guard's two reads, whatever the timing.
+    OVERLAP_EVERY = 5
+
+    def _race(self, *, guard: bool, gaps: tuple[float, ...], runs: int) -> Race:
         """Runs `runs` backups while a writer commits edits that keep the counts level, with
-        `gaps` between them, and returns how many exports were taken, how many of those are
-        torn, and how many attempts were refused.
+        `gaps` between them, and counts what happened.
 
         4.0.1's export is one snapshot (docs/reviews/surrealdb-docs.md, N1), so the export
         here is made to tear as one that isn't would: everything up to `task` from one
-        export, then `task` from a second taken a moment later."""
+        export, then `task` from a second taken a moment later.
+
+        Most attempts race the writer freely, and whether a commit lands in one is timing:
+        on a quiet or a fast machine ten runs may have none. So every `OVERLAP_EVERY`-th
+        attempt waits, after its first export, for a writer commit that began after the
+        guard's first read: the guard must refuse that attempt, and without the guard its
+        export is torn."""
         export = mb.run_surreal_export
         rng = random.Random(130)
         attempts = 0
+        commits = 0
+        committed = threading.Condition()
+        overlapped: set[int] = set()
 
         def tearing_export(cfg: object, password: str, dest: Path) -> None:
             nonlocal attempts
             attempts += 1
+            # The guard's first read is done: `run_backup` takes it before the export.
+            with committed:
+                started = commits
             export(cfg, password, dest)
+            if attempts % self.OVERLAP_EVERY == 1:
+                # Commit `started + 1` may have landed before the first read, its answer
+                # still on the way; commit `started + 2` began after it was counted, so after
+                # that read, and it has landed once it is counted.
+                with committed:
+                    self.assertTrue(
+                        committed.wait_for(lambda: commits >= started + 2, timeout=30),
+                        "the writer stopped committing",
+                    )
+                overlapped.add(attempts)
             time.sleep(rng.choice((0.0, 0.05, 0.2)))
             later = dest.with_name("later.surql")
             export(cfg, password, later)
@@ -1116,14 +1152,18 @@ class ExportGuardTests(unittest.TestCase):
         stop = threading.Event()
 
         def writer() -> None:
+            nonlocal commits
             gap = random.Random(1306)
             while not stop.is_set():
                 self.db.sql(self.EDIT_LEVEL)
+                with committed:
+                    commits += 1
+                    committed.notify_all()
                 stop.wait(gap.choice(gaps))
 
         thread = threading.Thread(target=writer)
         thread.start()
-        taken = torn = 0
+        taken = torn = overlapped_taken = 0
         try:
             with contextlib.ExitStack() as stack:
                 stack.enter_context(mock.patch.object(mb, "run_surreal_export", tearing_export))
@@ -1143,25 +1183,32 @@ class ExportGuardTests(unittest.TestCase):
                         continue
                     taken += 1
                     torn += self._torn(manifest)
+                    # A taken export is its run's last attempt.
+                    overlapped_taken += attempts in overlapped
         finally:
             stop.set()
             thread.join()
-        return taken, torn, attempts - taken
+        return Race(taken, torn, attempts - taken, len(overlapped), overlapped_taken)
 
     def test_no_export_taken_under_a_writer_loop_is_torn(self) -> None:
-        # Gaps from none to longer than an attempt, so some attempts are refused and some
-        # exports are taken.
-        taken, torn, refused = self._race(guard=True, gaps=(0.0, 0.05, 0.3, 2.0), runs=10)
-        self.assertEqual(torn, 0, f"{torn} of {taken} exports taken were torn")
-        self.assertGreater(taken, 0)
-        self.assertGreater(refused, 0)
+        # Gaps from none to longer than an attempt, so some exports are taken; the attempts
+        # made to overlap the writer are refused, and so may some of the others be.
+        race = self._race(guard=True, gaps=(0.0, 0.05, 0.3, 2.0), runs=10)
+        self.assertEqual(race.torn, 0, f"{race.torn} of {race.taken} exports taken were torn")
+        self.assertGreater(race.taken, 0)
+        self.assertGreater(race.overlapped, 0)
+        self.assertEqual(race.overlapped_taken, 0, f"{race}")
+        self.assertGreaterEqual(race.refused, race.overlapped)
 
     def test_the_writer_loop_tears_an_export_the_guard_does_not_watch(self) -> None:
         # The control for the test above (rule 17): without the guard the same writer tears
-        # an export, so the race the guard refuses does happen.
-        taken, torn, _ = self._race(guard=False, gaps=(0.0, 0.01), runs=6)
-        self.assertEqual(taken, 6)
-        self.assertGreater(torn, 0)
+        # an export, so the race the guard refuses does happen; it tears every export made
+        # to overlap it.
+        race = self._race(guard=False, gaps=(0.0, 0.01), runs=6)
+        self.assertEqual(race.taken, 6)
+        self.assertEqual(race.overlapped_taken, race.overlapped)
+        self.assertGreater(race.overlapped, 0)
+        self.assertGreaterEqual(race.torn, race.overlapped)
 
 
 class EndToEndSurrealBackupTests(unittest.TestCase):

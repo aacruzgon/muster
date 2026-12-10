@@ -239,6 +239,67 @@ async fn a_database_the_store_wrote_passes() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn committed_archive_records_fail_verify_and_restore_test() {
+    let Some((server, rig)) = migrated().await else {
+        return;
+    };
+    let manifest = rig.manifest(0, 0);
+    assert_eq!(
+        rig.run(verify(&manifest)).await.ok(),
+        "verify passed: 0 tasks, 0 events\n"
+    );
+
+    // Verify requires the whole table to be empty, including IDs other than `run`.
+    server
+        .sql("CREATE event_archive:other SET cutoff = time::now() - 400d")
+        .await
+        .unwrap();
+    let ran = rig.run(verify(&manifest)).await;
+    assert_eq!(
+        ran.out,
+        "verify: event_archive: committed archive records may have left the append-only guard open, \
+         1 record(s): event_archive:other (see docs/backup-and-recovery.md, \"Event retention\")\n"
+    );
+    assert!(matches!(
+        ran.err(),
+        AdminError::ChecksFailed { findings: 1 }
+    ));
+
+    server
+        .sql("CREATE event_archive:run SET cutoff = time::now() - 400d")
+        .await
+        .unwrap();
+    let export = rig.dir.path().join("archive-marker.surql");
+    let backup = server.muster_backup().unwrap();
+    surreal_cli::export(
+        &surreal_cli::binary(&rig.env),
+        &Endpoint::parse(&rig.loaded().database_url).unwrap(),
+        Login::Database {
+            user: &backup.username,
+            password: &backup.password,
+        },
+        &export,
+    )
+    .await
+    .unwrap();
+    let ran = rig
+        .run(Admin::RestoreTest {
+            file: export,
+            manifest,
+        })
+        .await;
+    assert_eq!(
+        ran.out,
+        "verify: event_archive: committed archive records may have left the append-only guard open, \
+         2 record(s): event_archive:other, event_archive:run \
+         (see docs/backup-and-recovery.md, \"Event retention\")\n"
+    );
+    let error = ran.err();
+    assert!(matches!(error, AdminError::ChecksFailed { findings: 1 }));
+    assert_eq!(error.exit_code(), ExitCode::Internal);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn counts_that_differ_from_the_manifest_fail() {
     let Some((server, rig)) = migrated().await else {
         return;
