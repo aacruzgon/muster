@@ -10,7 +10,7 @@ What you do by hand to keep Muster's backups working and to get the database bac
 
 The commands are for the Mac's own shell (zsh; bash works too) unless a step says it runs on the PC. Paste one block at a time and read what it prints before the next.
 
-The rehearsal onto the Mac was run from this page, block by block, on 2026-12-09, against a scratch server's backup, with stand-ins for the P7's directory, the keychain and the `sudo` steps.
+The rehearsal onto the Mac was run from this page, block by block, on 2026-12-09, against a scratch server's backup, with stand-ins for the P7's directory, the keychain and the `sudo` steps, and again by its audit the same day with a post-quantum key.
 
 ## Install the P7 job
 
@@ -49,16 +49,20 @@ install -m 755 target/release/musterd target/release/muster ~/.local/bin/
 
 The private key stays on the Mac, in the keychain, with a paper copy. The PC gets only the public key.
 
-**`-pq=false` matters.** Homebrew's `age-keygen` makes a post-quantum key by default, and the PC's `age` (Debian 13's 1.2.1) can't encrypt to one: every hourly backup would fail.
-
-If you don't have a key yet:
+The key is post-quantum (ML-KEM-768 + X25519), which `age-keygen` 1.4.0 makes by default: its public key starts `age1pq1` and its private key `AGE-SECRET-KEY-PQ-1`. **The PC's `age` must be 1.3.0 or later** to encrypt to it. Debian 13's package is 1.2.1, which takes `age1pq1…` for a plugin's recipient and fails ("couldn't start plugin: exec: "age-plugin-pq""), so every hourly backup would fail; the PC gets a newer, pinned `age` from its install (roadmap task O1), not from apt. Check the one on the PC's `PATH` (if `backup.env` sets `MUSTER_AGE_BIN`, check that one instead):
 
 ```sh
-(umask 077 && age-keygen -pq=false -o ~/muster-backup.key)
+ssh acruzgon@acruzdebian 'command -v age && age --version || echo "MISSING: no age on the PC"' | awk 'NR == 1 { print; next } { v = $1; sub(/^v/, "", v); split(v, p, "."); ok = p[1] > 1 || (p[1] == 1 && p[2] >= 3); print $1, (ok ? "OK" : "TOO OLD: the PC needs age 1.3.0 or later") }'
+```
+
+It must say `OK`. Then, if you don't have a key yet:
+
+```sh
+(umask 077 && age-keygen -o ~/muster-backup.key)
 age-keygen -y ~/muster-backup.key
 ```
 
-The second command prints the public key, `age1…`. Put it in `MUSTER_AGE_RECIPIENT` in `~/.config/muster/backup.env` on the PC.
+The second command prints the public key, `age1pq1…`, one line of about 2,000 characters. Put it in `MUSTER_AGE_RECIPIENT` in `~/.config/muster/backup.env` on the PC.
 
 Store the private key in the keychain. This form keeps it off every command line:
 
@@ -69,7 +73,7 @@ security find-generic-password -s muster-backup-age-key -w | age-keygen -y
 
 The last command must print the same public key the PC has. If macOS asks whether `security` may use the item, choose **Always Allow**: the weekly drill runs with no one to answer.
 
-Then write the `AGE-SECRET-KEY-1…` line on paper, keep the paper somewhere other than beside the Mac and the P7, and delete the file:
+Then write the `AGE-SECRET-KEY-PQ-1…` line on paper (77 characters), keep the paper somewhere other than beside the Mac and the P7, and delete the file:
 
 ```sh
 rm ~/muster-backup.key
@@ -187,7 +191,7 @@ security find-generic-password -s "$KEY_ITEM" -w | age -d -i - "$FILE" | zstd -d
 
 `$R/export.surql` is the whole database in plain text, claim tokens included. The last step deletes it.
 
-> **Real run, without the keychain** (a new Mac): type the `AGE-SECRET-KEY-1…` line from the paper copy into a file, `age -d -i that-file "$FILE" | zstd -d -q -o "$R/export.surql"`, and delete the file.
+> **Real run, without the keychain** (a new Mac): type the `AGE-SECRET-KEY-PQ-1…` line from the paper copy into a file, `age -d -i that-file "$FILE" | zstd -d -q -o "$R/export.surql"`, and delete the file.
 
 ### 4. Passwords and configuration
 
