@@ -90,9 +90,11 @@ pub enum ClockCheck {
     },
 }
 
-/// The startup clock guard (ADR 0004): is `now` past `newest`, the newest stamp in
-/// the feed or the notifier's saved cursor, whichever is higher? `None` means the feed
-/// is empty, which any clock after the epoch passes.
+/// Judges one clock sample for the clock guard (ADR 0004). `now` must be in a later
+/// millisecond than `newest`, the newest stamp in the feed or the notifier's saved
+/// cursor, whichever is higher. The server can take a fresh sample if the clock is
+/// about to pass the stamp. `None` means the feed is empty, which any clock at or
+/// after the epoch passes.
 pub fn check_clock(now: Timestamp, newest: Option<Versionstamp>) -> ClockCheck {
     let now_ms = i128::from(now.as_millisecond());
     let Some(newest) = newest else {
@@ -193,7 +195,7 @@ mod tests {
     fn the_clock_is_ahead_only_past_the_newest_stamps_millisecond() {
         let newest = Versionstamp::from_raw((1_000 << 16) + 3);
         assert_eq!(check_clock(ts(1_001), Some(newest)), ClockCheck::Ahead);
-        // The same millisecond: a new commit could get a lower stamp after a restart.
+        // A sample in the same millisecond is still behind until a later sample passes it.
         assert_eq!(
             check_clock(ts(1_000), Some(newest)),
             ClockCheck::Behind {

@@ -42,6 +42,9 @@ use crate::{AppState, ClockState};
 /// How often the clock guard reads the change feed.
 pub const GUARD_INTERVAL: Duration = Duration::from_secs(1);
 
+/// The longest wait before sampling the clock again for a stamp close to it.
+const GUARD_RECHECK_LIMIT: Duration = Duration::from_millis(2);
+
 /// The most change sets one page of the guard's read asks for. A clock in step finds only
 /// the commits made while the read ran, a handful; a clock behind finds one at least.
 const GUARD_PAGE: NonZeroU32 = NonZeroU32::new(100).expect("not zero");
@@ -56,16 +59,16 @@ const GUARD_PAGES: u32 = 10;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct GuardReading {
-    /// The verdict ([`muster_core::check_clock`]), by the clock as it read once the read was
-    /// done.
+    /// The verdict ([`muster_core::check_clock`]) from the final clock sample after reading
+    /// the feed.
     pub check: ClockCheck,
     /// The newest stamp at or after the clock that the read reached, if any.
     pub newest: Option<Versionstamp>,
     /// Whether the read stopped paging (at `GUARD_PAGES` pages) before the end of the feed, so
     /// `newest` is the newest it reached, not the newest there is, and the lag is at least
     /// what [`ClockCheck::Behind`] says, as `muster_store::ClockReading::lag_is_lower_bound`
-    /// says of the store's own reading. The verdict is exact either way: one stamp at or
-    /// after the clock is enough to be behind.
+    /// says of the store's own reading. One stamp at or after the clock is enough to be
+    /// behind.
     pub lag_is_lower_bound: bool,
 }
 
@@ -111,12 +114,11 @@ pub async fn run<S: Store + 'static>(state: AppState<S>) -> anyhow::Result<()> {
 /// and logs each change of verdict.
 ///
 /// It reads the change sets at or after the clock ([`Store::changes_since`] from
-/// [`Versionstamp::at`]`(now)`), and judges by the clock read again once the read is done
-/// ([`muster_core::check_clock`] with the newest stamp it found). A clock in step can only
-/// find the commits made while the read ran, which that second reading of the clock has
-/// passed, so they don't count as the clock being behind; a stamp past it can only come
-/// from a clock that was ahead of this one. The verdict is exact as long as the clock
-/// moves on at least a millisecond between a commit and the end of the read.
+/// [`Versionstamp::at`]`(now)`) and samples the clock again. If the read reached the end
+/// of the feed and the clock needs at most 2 ms to pass the newest stamp it found, the
+/// guard waits that long and checks the clock again before recording its verdict. This
+/// gives a clock in step time to pass a commit stamped in its own millisecond. Writes
+/// still require a clock reading strictly past the stamp's millisecond.
 ///
 /// It reads at most `GUARD_PAGES` pages of `GUARD_PAGE` change sets; past them the lag is a lower bound
 /// ([`GuardReading::lag_is_lower_bound`]), which the log line that shows the lag carries.
@@ -179,8 +181,19 @@ pub(crate) async fn read_clock<S: Store>(
         }
     }
     let lag_is_lower_bound = newest.is_some() && !complete;
-    let now = state.now();
-    let check = muster_core::check_clock(now, newest);
+    let mut now = state.now();
+    let mut check = muster_core::check_clock(now, newest);
+    // A capped read may have left later stamps unseen. Only retry against a known newest stamp.
+    if complete
+        && newest.is_some()
+        && let ClockCheck::Behind { by } = check
+        && let Ok(wait) = Duration::try_from(by)
+        && wait <= GUARD_RECHECK_LIMIT
+    {
+        tokio::time::sleep(wait).await;
+        now = state.now();
+        check = muster_core::check_clock(now, newest);
+    }
     Ok((
         now,
         GuardReading {

@@ -1,12 +1,15 @@
-//! The reaper and the clock guard against T0's `MemStore`, with a `MemClock` that the test
-//! moves on at least a millisecond between writes, as SurrealDB's stamps would.
+//! The reaper and the clock guard against T0's `MemStore`, with a clock controlled by the
+//! tests.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use jiff::{SignedDuration, Timestamp};
-use muster_core::{ClaimToken, ClockCheck, Lease, Priority, Status, TaskId, TaskKind, Title};
+use muster_core::{
+    ClaimToken, ClockCheck, Lease, Priority, Status, TaskId, TaskKind, Title, Versionstamp,
+};
 use muster_store::{
     ClaimGranted, ClaimRequest, ClaimTarget, NewTask, RequestHash, Store, StoredResponse,
     TaskFilter, WriteContext, Written,
@@ -15,7 +18,7 @@ use muster_testkit::mem::{MemClock, MemStore};
 use proptest::prelude::*;
 use proptest::test_runner::RngSeed;
 
-use super::{ReaperPass, check_clock, reap, run};
+use super::{ReaperPass, check_clock, read_clock, reap, run};
 use crate::config::Config;
 use crate::{AppState, ClockState};
 
@@ -100,6 +103,17 @@ impl Fixture {
     /// Moves the clock on a millisecond, past the last write's stamp.
     fn tick(&self) {
         self.advance(ms(1));
+    }
+
+    fn with_clock_samples<const N: usize>(&self, samples: [Timestamp; N]) -> AppState<MemStore> {
+        let samples = Mutex::new(samples.into_iter());
+        self.state.clone().with_clock(Arc::new(move || {
+            samples
+                .lock()
+                .unwrap()
+                .next()
+                .expect("unexpected clock sample")
+        }))
     }
 
     fn ctx(&mut self, agent: &str) -> WriteContext {
@@ -194,23 +208,83 @@ async fn a_clock_in_step_is_ahead_once_it_moves_past_the_last_write() {
 }
 
 #[tokio::test]
-async fn a_write_in_the_clocks_own_millisecond_is_not_yet_passed() {
-    // The edge: a commit stamped in the millisecond the clock reads now (`task` moves the
-    // clock on a millisecond after it; this takes it back).
+async fn a_write_in_the_clocks_own_millisecond_is_passed_on_recheck() {
     let mut fx = Fixture::new("PT30S").await;
     let _ = fx.task().await;
-    fx.advance(ms(-1));
+    let commit = fx.clock.now() - ms(1);
+    let state = fx.with_clock_samples([commit, commit, commit + ms(1)]);
+    let (now, reading) = read_clock(&state).await.unwrap();
     assert_eq!(
-        check_clock(&fx.state).await.unwrap().check,
-        ClockCheck::Behind { by: ms(1) }
+        reading.newest.map(Versionstamp::unix_millis),
+        u64::try_from(commit.as_millisecond()).ok()
     );
-    assert_eq!(fx.state.vitals().clock(), ClockState::BehindFeed);
-    fx.tick();
+    assert_eq!(now, commit + ms(1));
+    assert_eq!(reading.check, ClockCheck::Ahead);
+}
+
+#[tokio::test]
+async fn a_write_in_the_clocks_own_millisecond_keeps_the_vitals_in_step() {
+    let mut fx = Fixture::new("PT30S").await;
+    let _ = fx.task().await;
+    let commit = fx.clock.now() - ms(1);
+    let vitals = Arc::clone(fx.state.vitals());
+    let samples = AtomicU32::new(0);
+    let state = fx.state.with_clock(Arc::new(move || {
+        assert_eq!(vitals.clock(), ClockState::InStep);
+        match samples.fetch_add(1, Ordering::Relaxed) {
+            0 | 1 => commit,
+            2 => commit + ms(1),
+            _ => panic!("unexpected clock sample"),
+        }
+    }));
+    assert_eq!(check_clock(&state).await.unwrap().check, ClockCheck::Ahead);
+    assert_eq!(state.vitals().clock(), ClockState::InStep);
+}
+
+#[tokio::test]
+async fn a_clock_that_steps_back_during_the_read_and_stays_behind_refuses_writes() {
+    let mut fx = Fixture::new("PT30S").await;
+    let _ = fx.task().await;
+    let commit = fx.clock.now() - ms(1);
+    let state = fx.with_clock_samples([commit, commit - ms(1), commit - ms(2)]);
     assert_eq!(
-        check_clock(&fx.state).await.unwrap().check,
-        ClockCheck::Ahead
+        check_clock(&state).await.unwrap().check,
+        ClockCheck::Behind { by: ms(3) }
     );
-    assert_eq!(fx.state.vitals().clock(), ClockState::InStep);
+    assert_eq!(state.vitals().clock(), ClockState::BehindFeed);
+}
+
+#[tokio::test]
+async fn the_recheck_waits_at_least_as_long_as_the_clock_needs() {
+    // The stamp in the clock's millisecond needs 1 ms; one a millisecond past it needs 2,
+    // the most the guard waits. Only the lower bound is checked: a timer never fires early.
+    let mut fx = Fixture::new("PT30S").await;
+    let _ = fx.task().await;
+    let commit = fx.clock.now() - ms(1);
+    for (behind, needs) in [(ms(0), 1), (ms(1), 2)] {
+        let state = fx.with_clock_samples([commit, commit - behind, commit + ms(1)]);
+        let started = std::time::Instant::now();
+        let reading = check_clock(&state).await.unwrap();
+        let waited = started.elapsed();
+        assert!(waited >= Duration::from_millis(needs), "{waited:?}");
+        assert_eq!(reading.check, ClockCheck::Ahead);
+        assert_eq!(state.vitals().clock(), ClockState::InStep);
+    }
+}
+
+#[tokio::test]
+async fn a_stamp_past_the_recheck_window_is_judged_without_waiting() {
+    // The stamp is 2 ms past the clock, so the clock needs 3 ms: more than the guard waits.
+    // A recheck would take a third sample, which `with_clock_samples` doesn't have.
+    let mut fx = Fixture::new("PT30S").await;
+    let _ = fx.task().await;
+    let commit = fx.clock.now() - ms(1);
+    let state = fx.with_clock_samples([commit, commit - ms(2)]);
+    assert_eq!(
+        check_clock(&state).await.unwrap().check,
+        ClockCheck::Behind { by: ms(3) }
+    );
+    assert_eq!(state.vitals().clock(), ClockState::BehindFeed);
 }
 
 #[tokio::test]
@@ -279,6 +353,13 @@ async fn past_the_guards_last_page_the_lag_is_a_lower_bound() {
     assert!(reading.lag_is_lower_bound, "{reading:?}");
     assert!(by < newest.duration_since(fx.clock.now()) + ms(1), "{by}");
     assert_eq!(fx.state.vitals().clock(), ClockState::BehindFeed);
+
+    // If the last stamp read is close enough to retry, newer stamps are still unseen.
+    let last_read = start + ms(999);
+    let state = fx.with_clock_samples([fx.clock.now(), last_read]);
+    let reading = check_clock(&state).await.unwrap();
+    assert!(reading.lag_is_lower_bound);
+    assert_eq!(reading.check, ClockCheck::Behind { by: ms(1) });
 }
 
 #[tokio::test]

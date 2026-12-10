@@ -32,3 +32,7 @@ Spike P0.4 then showed that a cursor over versionstamps can skip too. A versions
   - A skipped change is a notice never sent, never a lost write: the task state is in the database, and `muster ready` is the source of truth.
 - An exact alternative exists and was rejected: every change-feed write could also bump one global record, as `counter:graph` does for links, so that two commits could never both succeed out of stamp order. It would serialise every write, so claims on different tasks would conflict, costing P0.5's throughput and the retry budget.
 - `GET /v1/stream` and `GET /v1/events` are served by the same read, so they follow the same overlap rule and repeat rather than skip.
+
+## Updates
+
+- **2026-12-10** In `musterd` (D3), the clock guard that refuses writes reads the feed every second rather than on each new store connection, since the `Store` trait doesn't say when one opens; the store still takes its own reading on each new connection. One reading samples the clock again after the feed read. When that read reached the end of the feed and the clock needs at most 2 ms to pass the newest stamp, the guard waits that long once and samples again before recording its verdict, so a commit stamped in the clock's own millisecond no longer refuses writes for a second ([#98](https://github.com/aacruzgon/muster/issues/98)). A sample still passes only in a millisecond after the stamp, and `muster doctor` takes its reading the same way ([Concurrency](../concurrency.md#commit-order-visibility-and-the-clock)).
