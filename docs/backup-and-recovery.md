@@ -51,7 +51,7 @@ The count check stays as a second guard: the schema version and the task and eve
 
 A failure names the tasks, for example `verify: task: status or claim_epoch other than its newest status event records, as in a torn export, 1 record(s): task:['uwb', 1] (in_progress, claim_epoch 1; its created event at rev 1: open)`.
 
-**Which way a tear goes.** 4.0.1's export writes the tables in name order, `event` before `note`, `parent_of` and `task`, so a write that lands between them leaves its task ahead of its events, never behind.
+**Which way a tear goes.** Under load, 4.0.1's export has been one snapshot every time ([review N1](reviews/surrealdb-docs.md#notes)); the two checks are for an export that isn't. It writes the tables in name order, `event` before `note`, `parent_of` and `task`, so a write that lands between them would leave its task ahead of its events, never behind.
 
 **What the two catch together.**
 
@@ -59,12 +59,13 @@ A failure names the tasks, for example `verify: task: status or claim_epoch othe
 | --- | --- | --- |
 | Any commit to a task or an event during the export | refused | — |
 | A claim, takeover, release, expiry, revival, close, block, unblock or reopen, on any task | refused | caught: the task's state isn't its newest status event's |
+| Two or more of those on one task that end at the status and epoch its newest status event in the export records, such as a first claim and its release, or a block and its unblock of a task that was claimed | refused | **not caught:** the task's state agrees with that event, and its `rev` looks like a renewal's |
 | Any write that records an event, on a task never claimed and with no blocker or parent | refused | caught: the task is ahead of its events |
 | An edit, note, link, unlink or deferral on a task that was claimed, or has a blocker or a parent | refused | **not caught:** it looks the same as a renewal |
 | A renewal, or a bump of a dependant's or child's `rev` | refused | not caught, and harmless: no event is missing |
 | The archive job's delete of old events | refused | nothing to catch: every task keeps its newest event and its newest status event, so the checks hold without the rest |
 
-So `verify` alone, on an export taken without the guard (a manual export, or one from before this guard), still passes the torn edit, note, link or deferral on a claimed or linked task. The guard is what refuses that export when it is taken. Making `verify` exact by itself would need the store to record on each task the `task_rev` of its newest event (option D of [#121's audit](https://github.com/aacruzgon/muster/pull/121#issuecomment-7574100762)), a schema and store contract change not taken.
+So `verify` alone, on an export taken without the guard (a manual export, or one from before this guard), still passes the torn edit, note, link or deferral on a claimed or linked task, and two torn changes of state that end where the export's newest status event left the task. The guard is what refuses that export when it is taken. Making `verify` exact by itself would need the store to record on each task the `task_rev` of its newest event (option D of [#121's audit](https://github.com/aacruzgon/muster/pull/121#issuecomment-7574100762)), a schema and store contract change not taken.
 
 **Archived events.** The archive job ([Event retention](#event-retention)) must never move a task's newest event, the one with the highest `task_rev`, or its newest status event, however old they are. Then both checks hold on a database whose older events are gone.
 
