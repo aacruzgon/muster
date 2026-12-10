@@ -31,7 +31,7 @@ The pre-job hook ([`job-started.sh`](job-started.sh)) logs every job and refuses
 
 A job asks public resolvers (1.1.1.1, 9.9.9.9 and 8.8.8.8), not the PC's resolver, systemd-resolved. The PC's resolver sends `*.ts.net` names to the tailnet's MagicDNS and every other name to the router, so a job that used it could look up the names of devices on the tailnet and the home network, and send data out in DNS queries past the egress rule.
 
-**This setup doesn't configure that: it is host-wide, for every project's runner on the PC.** The PC's owner, `acruzgon`, keeps the script that applies it, `/home/acruzgon/runner-dns.sh`, on the PC and not in this repository (applied 2026-11-28; the runner setups of `cs4471-dynamism` write the same `/etc/runner-dns` files). For Muster's runners:
+**This setup doesn't configure that: it is host-wide, shared with other projects' runners on the PC.** The PC's owner, `acruzgon`, keeps the script that applies it, `/home/acruzgon/runner-dns.sh`, on the PC and not in this repository (applied 2026-11-28; the runner setups of `cs4471-dynamism` write the same `/etc/runner-dns/resolve` files). For Muster's runners:
 
 - **A drop-in on each runner unit**, `75-runner-dns.conf`, binds `/etc/runner-dns/resolve` over `/run/systemd/resolve`. `/etc/resolv.conf` links into that folder, so in a job it names the three resolvers, with no search domains. resolved's socket isn't there, so glibc falls through from its `resolve` module to `dns`, which reads that file. The drop-in also hides Avahi's socket, so `.local` names don't resolve.
 - **A D-Bus policy**, `/etc/dbus-1/system.d/runner-dns.conf`, stops `muster-ci` asking resolved or Avahi that way.
