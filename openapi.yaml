@@ -2566,10 +2566,6 @@ components:
           type: string
           description: An agent, machine:name, such as mac:w-build-3
           pattern: ^[a-z][a-z0-9-]{0,31}:[A-Za-z0-9][A-Za-z0-9._-]{0,47}$
-        expires_at:
-          type: string
-          format: date-time
-          description: An instant, RFC 3339, from musterd's clock
         notices:
           type: array
           items:
