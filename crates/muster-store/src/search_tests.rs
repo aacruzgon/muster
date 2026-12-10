@@ -3,13 +3,14 @@
 //!
 //! The old search asked each word of its three fields in one request, read every hit into
 //! `musterd` as decoded records, intersected the words there and then ranked and cut them. Its
-//! code is kept below, as it was, as the oracle: for every query the docs define (one word and several, a word the
-//! analyzer splits or stems, punctuation, a repeated word, words split between title, body and
-//! notes, a task found through several notes, ties, every project and each one, an unknown
-//! project) the new statement must return the same hits in the same order, at every limit, with
-//! summed scores equal bit for bit. 4.0.1's BM25 scores are `f32` values widened to `f64`, so a
-//! sum of a few of them is exact in either order; the fold keeps the old order anyway (title,
-//! body, notes, word by word), so the sums would match even if they weren't.
+//! code is kept below, as it was, as the oracle: for every query the docs define (one word and
+//! several, a word the analyzer splits or stems, punctuation, a repeated word, words split
+//! between title, body and notes, a task found through several notes, ties, every project and
+//! each one, an unknown project, words that aren't ASCII, a long query) the new search must
+//! return the same hits in the same order, at every limit, with summed scores equal bit for bit.
+//! 4.0.1's BM25 scores are `f32` values widened to `f64`, so a sum of a few of them is exact in
+//! either order; the fold keeps the old order anyway (title, body, notes, word by word), so the
+//! sums would match even if they weren't.
 
 use core::cell::RefCell;
 use core::fmt::Write as _;
@@ -17,6 +18,7 @@ use core::num::NonZeroU32;
 use std::collections::{BTreeMap, BTreeSet};
 
 use muster_core::{ProjectKey, SearchField, SearchText, TaskId};
+use muster_testkit::proxy::FaultProxy;
 use muster_testkit::surreal::{ScratchServer, Storage};
 use surrealdb::types::{RecordId, SurrealValue};
 
@@ -255,7 +257,7 @@ fn sentence(random: &mut fastrand::Rng, words: core::ops::RangeInclusive<usize>)
         .join(" ")
 }
 
-/// More words than one mask holds ([`WORDS_PER_MASK`]).
+/// More than twenty distinct words, for long queries (the dropped design's masks held twenty).
 const ALPHABET: [&str; 26] = [
     "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india", "juliett",
     "kilo", "lima", "mike", "november", "oscar", "papa", "quebec", "romeo", "sierra", "tango",
@@ -265,7 +267,8 @@ const ALPHABET: [&str; 26] = [
 /// Every project's tasks and notes, as root writes them. Every fourth task copies an earlier
 /// task's text, of its own project or another, so equal scores tie and go by id. Two more
 /// tasks hold [`ALPHABET`]: `b-25` all of it, split between its title, its body and two
-/// notes, and `a-25` all but `zulu`, in its title.
+/// notes, and `a-25` all but `zulu`, in its title. `a-26` and `p2-25` hold words with accents,
+/// `ß` and CJK, with and without the accents.
 fn corpus() -> String {
     let mut random = fastrand::Rng::with_seed(0x122);
     let mut texts: Vec<Text> = Vec::new();
@@ -312,7 +315,12 @@ fn corpus() -> String {
          body = '{}', created_at = time::now(), task_rev = 2, task_seq = 0;\n\
          CREATE note SET task = task:['b', 25], author = 'mac:w-build-3', kind = 'progress', \
          body = '{} alpha', created_at = time::now(), task_rev = 2, task_seq = 1;\n\
-         CREATE task:['a', 25] SET project = project:a, title = '{}';",
+         CREATE task:['a', 25] SET project = project:a, title = '{}';\n\
+         CREATE task:['a', 26] SET project = project:a, title = 'Café naïve', \
+         body = 'Straße größer cafés relay';\n\
+         CREATE note SET task = task:['a', 26], author = 'mac:w-build-3', kind = 'progress', \
+         body = '日本語 テスト café', created_at = time::now(), task_rev = 2, task_seq = 0;\n\
+         CREATE task:['p2', 25] SET project = project:p2, title = 'CAFÉ', body = 'naive cafe';",
         words(0..8),
         words(8..20),
         words(20..24),
@@ -349,12 +357,34 @@ fn queries() -> Vec<String> {
         ]
         .map(str::to_owned),
     );
-    // Words in two masks: every word, more than a mask holds, and a mask's worth.
+    // Long queries: every word, more than twenty, and twenty.
     for range in [0..26, 0..21, 5..26, 0..20, 1..21] {
         queries.push(ALPHABET[range].join(" "));
     }
     queries.push("zulu alpha relay".to_owned());
     queries.push("yankee zulu".to_owned());
+    // Words that aren't ASCII, as written and folded, and stems of them.
+    queries.extend(
+        [
+            "café",
+            "cafés",
+            "CAFÉ",
+            "cafe",
+            "naïve",
+            "naive",
+            "straße",
+            "STRASSE",
+            "größer",
+            "日本語",
+            "テスト",
+            "café relay",
+            "日本語 café",
+            "naïve? café!",
+        ]
+        .map(str::to_owned),
+    );
+    // A long query: every word thirty times over, then one more.
+    queries.push(format!("{} uwb", vec![VOCABULARY.join(" "); 30].join(" ")));
     queries
 }
 
@@ -448,7 +478,7 @@ fn the_search_answers_as_the_per_word_reads_did() {
         assert!(ties_across > 10, "ties across projects: {ties_across}");
         assert!(cut_in_tie > 10, "limits that cut a tie: {cut_in_tie}");
 
-        // Words in two masks find what holds them all, in every field they are in.
+        // Twenty-one words or more find what holds them all, in every field they are in.
         let every = SearchText::new(ALPHABET.join(" ")).unwrap();
         let found = store.search(None, &every, NonZeroU32::MAX).await.unwrap();
         let fields = BTreeSet::from([SearchField::Title, SearchField::Body, SearchField::Notes]);
@@ -583,6 +613,73 @@ fn a_search_reads_each_field_through_its_index_one_response_at_a_time() {
         assert!(
             bounds.windows(2).all(|pair| pair[1] < pair[0]),
             "{bounds:?}"
+        );
+    });
+}
+
+/// A field's rows are compact (#122): through a proxy that counts what the server sends, a
+/// search for a word in 2,000 tasks' bodies and half their notes moves well under what the
+/// per-word reads moved for the same answer, which decoded a record id and an object a row. A
+/// regression to records per row fails it; the proxy test of the dropped design, which bounded
+/// the bytes by the limit, can't hold here, where a field's every hit is read.
+#[test]
+fn a_search_moves_compact_rows() {
+    run(|| async {
+        let Some((server, _)) = seeded().await else {
+            return;
+        };
+        let tasks = 2000;
+        server
+            .sql(&format!(
+                "CREATE project:q SET name = 'q', next_number = {next}; \
+                 FOR $n IN 1..={tasks} {{ \
+                     CREATE type::record('task', ['q', $n]) SET project = project:q, \
+                     title = 'task ' + <string> $n, body = 'relay'; \
+                     IF $n % 2 = 0 {{ \
+                         CREATE note SET task = type::record('task', ['q', $n]), \
+                         author = 'mac:w-build-3', kind = 'progress', body = 'relay log', \
+                         created_at = time::now(), task_rev = 2, task_seq = 0; \
+                     }}; \
+                 }};",
+                next = tasks + 1
+            ))
+            .await
+            .unwrap();
+        let proxy = FaultProxy::start(server.addr()).await.unwrap();
+        let mut options = as_user(&server, server.musterd().unwrap());
+        options.endpoint = format!("ws://{}", proxy.address());
+        let store = SurrealStore::open(options).await.unwrap();
+        let q: ProjectKey = "q".parse().unwrap();
+        let text = SearchText::new("relay").unwrap();
+
+        let before = proxy.bytes_from_server();
+        let old = old_search(&store, Some(&q), &text, NonZeroU32::MAX)
+            .await
+            .unwrap();
+        let old_bytes = proxy.bytes_from_server() - before;
+        let before = proxy.bytes_from_server();
+        let new = store
+            .search(Some(&q), &text, NonZeroU32::MAX)
+            .await
+            .unwrap();
+        let new_bytes = proxy.bytes_from_server() - before;
+
+        assert_eq!(new.len(), tasks);
+        assert_eq!(
+            new,
+            old.into_iter().map(|(hit, ..)| hit).collect::<Vec<_>>()
+        );
+        // 3,000 rows: every body, and every second task's note.
+        let rows = u64::try_from(tasks * 3 / 2).unwrap();
+        eprintln!(
+            "bytes from the server for {rows} rows: {old_bytes} by the per-word reads, \
+             {new_bytes} now ({} and {} a row)",
+            old_bytes / rows,
+            new_bytes / rows
+        );
+        assert!(
+            new_bytes * 5 < old_bytes * 3,
+            "compact rows moved {new_bytes} bytes, records moved {old_bytes}"
         );
     });
 }
