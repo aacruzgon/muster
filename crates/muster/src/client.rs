@@ -396,6 +396,7 @@ fn never_reached(failure: &ureq::Error) -> bool {
             ErrorKind::ConnectionRefused
                 | ErrorKind::HostUnreachable
                 | ErrorKind::NetworkUnreachable
+                | ErrorKind::NetworkDown
                 | ErrorKind::AddrNotAvailable
         ),
         _ => false,
@@ -1160,7 +1161,10 @@ mod tests {
         // The store gives a call 2 s (docs/concurrency.md); an attempt must outlast it
         // and the network, so a claim it would finish in 1 to 2 s isn't abandoned.
         assert!(p.attempt >= Duration::from_millis(2500), "{p:?}");
-        assert!(p.attempt + p.attempt <= p.deadline, "{p:?}");
+        // The second attempt gets what the first and the longest pause leave, which
+        // must outlast the store's budget too.
+        let second = p.deadline - p.attempt - p.backoff * 3 / 2;
+        assert!(second > Duration::from_secs(2), "{p:?}");
         // N7: unreachable is exit 6 within 3 s.
         assert!(p.unreachable <= Duration::from_secs(3), "{p:?}");
         assert!(p.connect < p.unreachable, "{p:?}");
@@ -1203,12 +1207,12 @@ mod tests {
                 && took < policy.deadline + Duration::from_secs(1),
             "{took:?}"
         );
-        // Two attempts fit, each longer than the store's 2 s, and never a third.
+        // Two attempts fit, and never a third.
         let seen = server.seen();
-        assert!((1..=2).contains(&seen.len()), "{} requests", seen.len());
-        assert!(
-            seen.iter()
-                .all(|s| s.headers["idempotency-key"] == seen[0].headers["idempotency-key"])
+        assert_eq!(seen.len(), 2);
+        assert_eq!(
+            seen[0].headers["idempotency-key"],
+            seen[1].headers["idempotency-key"]
         );
     }
 
