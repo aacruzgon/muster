@@ -1,0 +1,58 @@
+# The Muster server: a user unit, as acruzgon, with lingering on (docs/operations.md,
+# "Services on the PC"). Installed by deploy/install-pc.sh as
+# ~/.config/systemd/user/musterd.service; the binary is ~/.local/bin/musterd, which
+# `cargo xtask deploy` replaces.
+#
+# It runs as the user, not a dedicated one, for the rex push adapter alone: `rex-agent tell`
+# needs the user's SSH keys and Claude Code session sockets. A deployment without the rex
+# adapter can run it as its own user, set PrivateTmp=yes and drop ReadWritePaths=
+# (docs/operations.md).
+
+[Unit]
+Description=Muster server (musterd)
+Documentation=https://github.com/aacruzgon/muster/blob/main/docs/operations.md#services-on-the-pc
+# A user unit can't be ordered after the system unit muster-surreal, so musterd waits for
+# SurrealDB itself, retrying with backoff; /readyz fails until it connects. It binds its
+# tailnet address with IP_FREEBIND, so it can start before Tailscale brings the address up.
+
+[Service]
+Type=exec
+ExecStart=%h/.local/bin/musterd --config %h/.config/muster/musterd.toml serve
+# ~/.local/bin first: the rex push adapter runs rex-agent, which is there, as `muster` is.
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Restart=always
+RestartSec=2
+# 78 (EX_CONFIG) is a drifted schema, a schema version other than the binary's, or a
+# refused SurrealDB sign-in: a restart can't cure them, and every 2 seconds it would fill the
+# journal with the same report. The unit stays failed and `muster doctor` names the cause.
+RestartPreventExitStatus=78
+# N9: what muster-surreal's MemoryMax=768M leaves of the server's 2 GB
+MemoryMax=1136M
+NoNewPrivileges=yes
+ProtectSystem=strict
+# read-only, never "yes": "yes" hides /run/user/<uid>, which holds the credential and the admin socket
+ProtectHome=read-only
+# ~/.local/state/musterd: the machine-token hashes (token rotate writes a new file and
+# renames it over the old one), the notifier's cursor and the P7 job's receipts. Not
+# "muster": a user unit's StateDirectory=NAME is a symlink to ~/.config/NAME when that
+# exists, which would put the state beside the password files.
+StateDirectory=musterd
+# $XDG_RUNTIME_DIR/musterd: the admin socket and its lock, mode 0700
+RuntimeDirectory=musterd
+RuntimeDirectoryMode=0700
+# Keep the admin socket lock file across stops and restarts
+RuntimeDirectoryPreserve=yes
+# The database password, copied at each start into $CREDENTIALS_DIRECTORY (mode 0400, on
+# /run/user/<uid>); never in the environment or on the command line. A missing source
+# file fails the start with 243/CREDENTIALS, retried every 2 seconds until it is back.
+LoadCredential=musterd.pass:%h/.config/muster/musterd.pass
+# No PrivateTmp=: rex-agent tell finds a Claude Code session through a socket kept in /tmp
+# (/tmp/cc-socks on the Mac; the PC keeps them in /run/user/1000/cc-socks), and a private
+# /tmp would hide it.
+# Every entry has a "-" so that a missing path can't fail the start with 226/NAMESPACE.
+# ~/.claude/rex-agent is where rex-agent tell records a worker's state and reply address;
+# the install creates it.
+ReadWritePaths=-%h/.claude/rex-agent
+
+[Install]
+WantedBy=default.target

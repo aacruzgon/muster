@@ -91,7 +91,7 @@ muster run --next --project uwb --agent build-2 --block-on 3 -- ./do-the-work.sh
 
 Administration runs on the PC as `musterd admin`, since `musterd` already links the store. Commands marked "socket" talk to the running `musterd` over `$XDG_RUNTIME_DIR/musterd/admin.sock`; the others connect to SurrealDB directly.
 
-The socket and its lock file are mode `0600` in a directory mode `0700`. Set `XDG_RUNTIME_DIR` to the same absolute path for the server and commands that use or check its socket (`migrate`, `expire-all` and `token rotate`). On the Mac, launchd sets no such variable: O1's plist must set it explicitly ([Operations](operations.md#configuration)).
+The socket and its lock file are mode `0600` in a directory mode `0700`. Set `XDG_RUNTIME_DIR` to the same absolute path for the server and commands that use or check its socket (`migrate`, `expire-all` and `token rotate`). On the Mac, launchd sets no such variable: the fallback's plist sets it to `~/.local/run` ([Operations](operations.md#fallback-on-the-mac)).
 
 `musterd` takes an exclusive lock on `admin.sock.lock` before binding the admin socket and connecting to SurrealDB. If another server holds the lock, startup waits. With the lock free, startup can replace a leftover socket. `migrate` and `expire-all --direct` refuse while the lock is held (exit 1, "stop `musterd` first"), including when the socket is missing or its accept queue is full.
 

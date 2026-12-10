@@ -13,7 +13,6 @@ use super::rig::Rig;
 const NOT_BUILT: &[(&str, &[&str])] = &[
     ("graph", &["graph", "uwb-1"]),
     ("import", &["import", "tasks.jsonl"]),
-    ("doctor", &["doctor"]),
     ("watch", &["watch", "--notify", "mac:w-1"]),
 ];
 

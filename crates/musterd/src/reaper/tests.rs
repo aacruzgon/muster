@@ -371,12 +371,18 @@ async fn the_reaper_is_held_while_the_clock_is_behind_the_feed() {
     assert_eq!(reap(&fx.state).await.unwrap(), ReaperPass::Held);
     // The lease ran out, and nothing was written.
     assert_eq!(fx.status(&task).await, Status::InProgress);
+    // A held pass isn't a successful one, for the doctor's reaper check.
+    assert_eq!(fx.state.metrics().reaper_last_success(), None);
     fx.state.vitals().set_clock(ClockState::InStep);
     let ReaperPass::Expired(expired) = reap(&fx.state).await.unwrap() else {
         panic!("the pass ran");
     };
     assert_eq!(expired.len(), 1);
     assert_eq!(fx.status(&task).await, Status::Open);
+    assert_eq!(
+        fx.state.metrics().reaper_last_success(),
+        Some(fx.state.now())
+    );
 }
 
 // ---- The loop -----------------------------------------------------------------------

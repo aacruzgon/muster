@@ -15,6 +15,9 @@ utoipa = { workspace = true, features = ["yaml"] }
 serde_json.workspace = true
 clap.workspace = true
 anyhow.workspace = true
+# deploy's --ready-timeout, humantime text such as 2m (rust-style.md, rule 16).
+jiff.workspace = true
+thiserror.workspace = true
 # The diff `openapi --check` prints.
 similar = "2.7.0"
 
