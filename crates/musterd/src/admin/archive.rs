@@ -2,7 +2,7 @@
 //! docs/backup-and-recovery.md, "Event retention").
 //!
 //! Over the admin socket the running `musterd` answers both, by its own clock and under its
-//! clock guard. With `--direct`, while `musterd` is stopped, this process connects as
+//! clock guard. With `--direct`, this process holds the exclusive admin lock, connects as
 //! `muster_admin` and uses its own clock, the same machine's, under the same guard.
 //!
 //! The two are separate commands so `deploy/backup/archive-events` writes the selected
@@ -23,7 +23,7 @@ use crate::admin::define_users::MUSTER_ADMIN;
 use crate::admin::env::Env;
 use crate::admin::error::AdminError;
 use crate::admin::socket::{self, MAX_REQUEST, Reply, Request, SocketError};
-use crate::admin::{Setup, require_stopped, write_line};
+use crate::admin::{Setup, write_line};
 
 /// Why the file of event ids for `archive-events delete` can't be used.
 #[derive(Debug, thiserror::Error)]
@@ -96,7 +96,7 @@ pub(crate) async fn select_direct(
     limit: NonZeroU32,
     out: &mut impl Write,
 ) -> Result<(), AdminError> {
-    require_stopped(env)?;
+    let _lock = socket::lock_for_admin(env).await?;
     let password = setup.password(MUSTER_ADMIN)?;
     let store = SurrealStore::open(setup.connect_options(MUSTER_ADMIN, &password)).await?;
     in_step(store.clock().check)?;
@@ -152,7 +152,7 @@ pub(crate) async fn delete_direct(
     ids_file: &Path,
     out: &mut impl Write,
 ) -> Result<(), AdminError> {
-    require_stopped(env)?;
+    let _lock = socket::lock_for_admin(env).await?;
     let ids = read_event_ids(ids_file)?;
     let password = setup.password(MUSTER_ADMIN)?;
     let store = SurrealStore::open(setup.connect_options(MUSTER_ADMIN, &password)).await?;
