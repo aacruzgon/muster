@@ -455,6 +455,7 @@ fn a_receipt_that_cant_be_read_is_reported_by_both_checks() {
 async fn p7_expectation_only_changes_the_checks_when_the_receipt_is_missing() {
     let home = tempfile::tempdir().unwrap();
     let text = "bind = \"127.0.0.1:7070\"\nallowed_peers = [\"mac\"]\n\
+                machine_tokens = \"/unused\"\n\
                 database_url = \"ws://127.0.0.1:8000\"\ndatabase_user = \"musterd\"\n";
     let config = |health, home| {
         Config::parse(
