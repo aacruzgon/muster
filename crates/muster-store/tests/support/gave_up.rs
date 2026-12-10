@@ -62,8 +62,9 @@ impl GaveUps {
         }
     }
 
-    /// Prints the counts, and fails a test in which half the runs or more had a racer give up:
-    /// it would have judged too little to pass.
+    /// Prints the counts, and fails a test in which a quarter of the runs or more had a racer give
+    /// up: it would have judged too little to pass, or the store is giving up more than load
+    /// explains.
     pub(crate) fn report(&self, test: &str) {
         let Self {
             runs,
@@ -75,7 +76,7 @@ impl GaveUps {
             "{test}: {busy} busy and {timed_out} past the deadline, in {short} of {runs} runs"
         );
         assert!(
-            short * 2 < *runs,
+            short * 4 < *runs,
             "a racer gave up in {short} of {runs} runs"
         );
     }

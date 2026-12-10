@@ -92,7 +92,7 @@ async fn setup_on(storage: Storage) -> Option<(ScratchServer, SurrealStore)> {
     let store = SurrealStore::open(as_user(&server.address(), server.musterd().unwrap()))
         .await
         .unwrap();
-    create_project(&store, "uwb").await;
+    create_project(&patient(&server).await, "uwb").await;
     Some((server, store))
 }
 
@@ -100,8 +100,8 @@ async fn setup() -> Option<(ScratchServer, SurrealStore)> {
     setup_on(Storage::Memory).await
 }
 
-/// A second store on `server` with a deadline no loaded machine reaches, for a race test's
-/// setup and its reads afterwards, which race nothing.
+/// A second store on `server` with a deadline no loaded machine reaches, for setup and a race
+/// test's reads afterwards, which race nothing.
 async fn patient(server: &ScratchServer) -> SurrealStore {
     let mut options = as_user(&server.address(), server.musterd().unwrap());
     options.transaction_timeout = Duration::from_secs(30);
