@@ -113,7 +113,7 @@ impl core::fmt::Display for PeerCheckMode {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FileConfig {
     #[serde(default)]
@@ -373,13 +373,15 @@ impl WebhookConfig {
     }
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct FilePushConfig {
     webhook: BTreeMap<String, FileWebhookConfig>,
 }
 
-#[derive(Debug, Deserialize)]
+/// The raw table, before validation. It holds the URL and secret as plain strings, so it has
+/// no `Debug`: nothing can print it by mistake.
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FileWebhookConfig {
     url: Option<String>,
