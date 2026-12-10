@@ -3545,6 +3545,85 @@ pub(crate) mod tests {
         }
     }
 
+    /// Many calls signed out at once, as every call in flight is after `define-users`: each
+    /// is refused at `begin` on the old session and ran nothing, each is retried once on a
+    /// new session, and each write is applied once. The new sign-in is held until all of them
+    /// have been refused, so the race is shown to have happened. (That they share one new
+    /// sign-in is `replace`'s generation check, which this test can't see: every replacement
+    /// of session 1 is numbered 2.)
+    #[test]
+    fn calls_signed_out_together_are_each_retried_once() {
+        use crate::telemetry::{StoreEvent, with_observer};
+        const CALLS: u32 = 16;
+        run(|| async {
+            let Some((server, store)) = server_store("1h", SessionPolicy::default()).await else {
+                return;
+            };
+            let password = server.musterd().unwrap().password.clone();
+            server
+                .sql(&define_users_again(&server, &password))
+                .await
+                .unwrap();
+            let firsts = Arc::new(AtomicU32::new(0));
+            let retries = Arc::new(AtomicU32::new(0));
+            let observer: Arc<dyn Fn(StoreEvent) + Send + Sync> = {
+                let (firsts, retries) = (Arc::clone(&firsts), Arc::clone(&retries));
+                Arc::new(move |event| {
+                    if let StoreEvent::WriteAttempt { first, .. } = event {
+                        let n = if first { &firsts } else { &retries };
+                        n.fetch_add(1, Ordering::SeqCst);
+                    }
+                })
+            };
+            let bodies = Arc::new(AtomicU32::new(0));
+            let signing_in = store.shared.reconnecting.lock().await;
+            let mut calls = tokio::task::JoinSet::new();
+            for _ in 0..CALLS {
+                let (store, bodies) = (store.clone(), Arc::clone(&bodies));
+                let write = async move {
+                    store
+                        .write(|tx| {
+                            let bodies = Arc::clone(&bodies);
+                            async move {
+                                bodies.fetch_add(1, Ordering::SeqCst);
+                                let result = tx
+                                    .run(Stmt::new("CREATE counter SET n = 1"))
+                                    .await
+                                    .map(drop);
+                                (tx, result)
+                            }
+                        })
+                        .await
+                };
+                calls.spawn(with_observer(Arc::clone(&observer), write));
+            }
+            // Every first attempt is refused, and waits for the new sign-in.
+            let until = Instant::now() + Duration::from_secs(10);
+            while firsts.load(Ordering::SeqCst) < CALLS {
+                assert!(Instant::now() < until, "the first attempts didn't all end");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(
+                bodies.load(Ordering::SeqCst),
+                0,
+                "a refused attempt ran nothing"
+            );
+            drop(signing_in);
+            for result in calls.join_all().await {
+                result.unwrap();
+            }
+            assert_eq!(store.generation(), 2, "a new session");
+            assert_eq!(retries.load(Ordering::SeqCst), CALLS);
+            assert_eq!(bodies.load(Ordering::SeqCst), CALLS);
+            let written = counter(
+                &raw(&store),
+                "SELECT VALUE count() FROM ONLY counter GROUP ALL",
+            )
+            .await;
+            assert_eq!(written, i64::from(CALLS), "each write applied once");
+        });
+    }
+
     /// The retry on a new session is the same write, so it isn't another first attempt
     /// (`muster doctor` divides conflicts by writes, docs/operations.md).
     #[test]
