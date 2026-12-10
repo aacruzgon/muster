@@ -12,8 +12,9 @@
 # on the host as the CI user, so the CI user's nftables rule (setup-runner.sh)
 # applies to it.
 # --disable-host-loopback closes slirp4netns's own way to the host's loopback
-# (10.0.2.2). DNS works through glibc's resolve module, which asks
-# systemd-resolved over a Unix socket.
+# (10.0.2.2). The runner's systemd drop-in hides the host resolver socket and
+# gives jobs a resolv.conf with public nameservers. Queries go out through
+# slirp4netns under the same egress rule.
 #
 # The namespace maps only the CI user's own UID, so the command runs as that
 # user with no capabilities. slirp4netns brings the loopback interface up.
