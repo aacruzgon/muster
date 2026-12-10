@@ -40,8 +40,11 @@
 # running doesn't cancel the run for the merge before it. A label change never starts this
 # workflow: GitHub counts only the newest run of a workflow on a commit, so a run started by a
 # label after the push's run hid that run's checks, and a merge was refused with the required
-# checks "expected" (#158). Until Gate 3, breaking-label.yml reruns `openapi` when the `breaking`
-# label changes. Nothing here runs on a schedule: the nightly and weekly checks, `cargo deny`
+# checks "expected" (#158). A workflow of its own for label changes wouldn't run either: the
+# runners' pre-job hook (deploy/ci-runner/job-started.sh) runs only this one and nightly.yml.
+# Until Gate 3, `openapi` reads the `breaking` label when it runs, so after the label is added or
+# removed, that job is rerun by hand once its run has finished (docs/development/pull-requests.md,
+# "CI"). Nothing here runs on a schedule: the nightly and weekly checks, `cargo deny`
 # against a fresh index among them, are nightly.yml's.
 name: CI
 
@@ -270,10 +273,10 @@ jobs:
           # (docs/versioning.md, "CLI and server compatibility"). A pull request labelled
           # `breaking` gets every finding as a warning and passes, and so does the push to main
           # that merges it, found by the commit's merged pull request. The label is read from
-          # the API, not the event, so that a rerun sees the current labels: breaking-label.yml
-          # reruns this job when the label is added or removed. Remove this block, this job's
-          # pull-requests permission and breaking-label.yml when /v1 ships (docs/roadmap.md,
-          # Gate 3).
+          # the API, not the event, so that a rerun sees the current labels: a label change
+          # starts no run, and this job is rerun by hand after the label is added or removed
+          # (docs/development/pull-requests.md, "CI"). Remove this block and this job's
+          # pull-requests permission when /v1 ships (docs/roadmap.md, Gate 3).
           case "$EVENT" in
             pull_request) query=("repos/$REPO/pulls/$PR" --jq 'any(.labels[]; .name == "breaking")') ;;
             push) query=("repos/$REPO/commits/$SHA/pulls"
