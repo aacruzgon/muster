@@ -350,10 +350,15 @@ const MORE: &[(&str, Case)] = &[
             r.run(&["--json", "--project", "uwb", "search", "First"])
         },
     ),
+    ("export the seeded database", |r| {
+        r.add_project("uwb");
+        r.create("uwb", "First");
+        r.run(&["export"])
+    }),
 ];
 
 /// The operations whose CLI commands are still stubs (docs/roadmap.md: `graph` and
-/// `import` Phase 4's, `export` B1's, `watch` and the stream R4's, `doctor` O2's), and
+/// `import` Phase 4's, `watch` and the stream R4's, `doctor` O2's), and
 /// `listEvents`, which `show --events` doesn't use. When one is built, its requests are
 /// checked here too.
 const NOT_SENT_YET: &[&str] = &[
@@ -363,7 +368,6 @@ const NOT_SENT_YET: &[&str] = &[
     "subscribe",
     "unsubscribe",
     "importTasks",
-    "exportTasks",
     "doctor",
 ];
 

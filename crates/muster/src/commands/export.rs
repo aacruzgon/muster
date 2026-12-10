@@ -1,15 +1,143 @@
-//! `muster export`: tasks out as JSONL.
+//! `muster export`: projects, tasks (without claim tokens), edges and notes as JSONL
+//! (roadmap **B1**).
 //!
-//! A stub: B1 builds it (docs/roadmap.md). Its arguments are declared in
-//! [`crate::cli`]; this file is all that task edits.
+//! Calls `GET /v1/export` and writes one [`ExportLine`] JSON object per line to standard
+//! output, whether or not `--json` is given. An empty database writes nothing and exits 0.
+
+use std::io;
+
+use muster_api::ExportLine;
 
 use super::Context;
+use super::shared::{self, CommandError, Host};
 use crate::error::CliError;
 
 /// Runs the command.
 ///
 /// # Errors
-/// Until B1 builds it, always [`CliError::NotBuilt`].
-pub fn run(_ctx: &Context) -> Result<(), CliError> {
-    Err(CliError::NotBuilt { command: "export" })
+/// What the request fails with, or an output write error (other than a broken pipe).
+pub fn run(ctx: &Context) -> Result<(), CliError> {
+    shared::with_process(ctx, |host| execute(ctx, host))
+}
+
+pub(super) fn execute(ctx: &Context, host: &mut Host<'_>) -> Result<(), CliError> {
+    let lines = ctx.client.read_ndjson::<ExportLine>("/export", &[])?;
+    for line in &lines {
+        if let Err(error) = writeln!(host.stdout, "{line}") {
+            if error.kind() == io::ErrorKind::BrokenPipe {
+                return Ok(());
+            }
+            return Err(CommandError::Output(error).into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use muster_api::{ClaimResponse, ExportLine};
+    use muster_core::ExitCode;
+
+    use crate::commands::shared::testing::{Env, Rig};
+
+    #[test]
+    fn empty_store_prints_nothing_and_exits_0() {
+        let rig = Rig::new();
+        assert_eq!(rig.run(&["export"]).out(), "");
+        assert_eq!(rig.run(&["--json", "export"]).out(), "");
+    }
+
+    #[test]
+    fn exports_projects_tasks_links_and_notes_without_claim_tokens() {
+        let rig = Rig::new();
+        rig.add_project("uwb");
+        rig.create("uwb", "First");
+        rig.create("uwb", "Second");
+        let claim: ClaimResponse = rig
+            .run(&["--json", "--agent", "w-1", "claim", "uwb-1"])
+            .json();
+        let token = claim.token.expose().to_owned();
+        rig.run(&["link", "uwb-1", "blocks", "uwb-2"]).out();
+        rig.run_in(
+            &["note", "uwb-1", "--kind", "finding"],
+            "a finding",
+            &Env::default(),
+        )
+        .out();
+
+        let plain_run = rig.run(&["export"]);
+        let json_run = rig.run(&["--json", "export"]);
+        let plain = plain_run.out();
+        let json = json_run.out();
+        assert_eq!(plain, json);
+        assert!(!plain.contains(&token), "claim token leaked: {plain}");
+
+        let parsed: Vec<ExportLine> = plain
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(parsed.len(), 5, "{parsed:?}");
+        assert!(matches!(parsed[0], ExportLine::Project(_)));
+        assert!(matches!(parsed[1], ExportLine::Task(_)));
+        assert!(matches!(parsed[2], ExportLine::Task(_)));
+        assert!(matches!(parsed[3], ExportLine::Link(_)));
+        assert!(matches!(parsed[4], ExportLine::Note(_)));
+    }
+
+    #[test]
+    fn preserves_unknown_fields_and_rejects_corrupt_ndjson() {
+        use crate::client::Client;
+        use crate::config::MachineToken;
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::net::{Ipv4Addr, TcpListener};
+
+        fn stub_server(body: &'static str) -> String {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            std::thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                        if line == "\r\n" {
+                            break;
+                        }
+                        line.clear();
+                    }
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/x-ndjson\r\n\
+                         Muster-API-Version: 1\r\nMuster-Min-CLI-Version: 0.1.0\r\n\
+                         Content-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            });
+            url
+        }
+
+        let extra_line =
+            r#"{"record":"link","kind":"blocks","from":"uwb-1","to":"uwb-2","future_field":42}"#;
+        let ok_url = stub_server(extra_line);
+        let client = Client::new(
+            ok_url.parse().unwrap(),
+            MachineToken::from_text_for_test("tok"),
+            "mac:w1".parse().unwrap(),
+            None,
+        );
+        let lines = client.read_ndjson::<ExportLine>("/export", &[]).unwrap();
+        assert_eq!(lines, [extra_line]);
+
+        let bad_url = stub_server("{\"record\":\"bogus\"}\n");
+        let client = Client::new(
+            bad_url.parse().unwrap(),
+            MachineToken::from_text_for_test("tok"),
+            "mac:w1".parse().unwrap(),
+            None,
+        );
+        let err = client
+            .read_ndjson::<ExportLine>("/export", &[])
+            .unwrap_err();
+        assert_eq!(err.exit_code(), ExitCode::Internal);
+    }
 }

@@ -28,8 +28,8 @@ use serde::de::DeserializeOwned;
 use super::Host;
 use crate::cli::{Cli, Command};
 use crate::commands::{
-    Context, block, claim, close, create, defer, edit, link, list, note, project, ready, release,
-    renew, reopen, search, show, status, unblock, unlink,
+    Context, block, claim, close, create, defer, edit, export, link, list, note, project, ready,
+    release, renew, reopen, search, show, status, unblock, unlink,
 };
 use crate::config::{EnvClaim, Environment};
 use crate::error::CliError;
@@ -440,6 +440,7 @@ fn dispatch(ctx: &Context, command: &Command, host: &mut Host<'_>) -> Result<(),
         Command::Note(a) => note::execute(ctx, a, host),
         Command::Project(a) => project::execute(ctx, a, host),
         Command::Status => status::execute(ctx, host),
+        Command::Export => export::execute(ctx, host),
         other => panic!("the rig doesn't run {other:?}"),
     }
 }

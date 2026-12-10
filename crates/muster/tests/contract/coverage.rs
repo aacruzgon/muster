@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use clap::CommandFactory as _;
 
-use super::cases::{GOLDENS, SCHEMA_GOLDEN};
+use super::cases::{EXPORT_GOLDEN, GOLDENS, SCHEMA_GOLDEN};
 use super::golden;
 use super::rig::Rig;
 
@@ -13,7 +13,6 @@ use super::rig::Rig;
 const NOT_BUILT: &[(&str, &[&str])] = &[
     ("graph", &["graph", "uwb-1"]),
     ("import", &["import", "tasks.jsonl"]),
-    ("export", &["export"]),
     ("doctor", &["doctor"]),
     ("watch", &["watch", "--notify", "mac:w-1"]),
 ];
@@ -72,7 +71,7 @@ fn every_golden_on_disk_has_a_case() {
     let cases: BTreeSet<String> = GOLDENS
         .iter()
         .map(|(n, ..)| *n)
-        .chain([SCHEMA_GOLDEN])
+        .chain([SCHEMA_GOLDEN, EXPORT_GOLDEN])
         .map(str::to_owned)
         .collect();
     let on_disk = golden::on_disk();
