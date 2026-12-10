@@ -130,10 +130,12 @@ jobs:
       # the same SurrealDB. A `cargo build` of it here would take minutes: without the
       # dev-dependencies' features, SurrealDB's crates compile again. zstd and python3 are the
       # runner's. The MUSTER_REQUIRE_* variables above make a missing tool a failure, not a skip.
+      # p7_test.py, the P7 copy job's, needs only age and zstd.
       - name: Backup tests
         run: |
           MUSTER_MUSTERD_BIN="${CARGO_TARGET_DIR:-$PWD/target}/debug/musterd" \
             python3 -I -B -m unittest discover -s deploy/backup -p 'test_*.py' -v
+          python3 -I -B -m unittest discover -s deploy/backup -p 'p7_test.py' -v
       - name: Docs
         run: cargo doc --workspace --no-deps --all-features --locked
         env:
