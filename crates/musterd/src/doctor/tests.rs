@@ -1,0 +1,241 @@
+use super::*;
+use crate::metrics::{Counts, Histogram};
+
+fn time() -> Timestamp {
+    "2026-12-09T00:00:00Z".parse().unwrap()
+}
+
+fn hour_with(command: &'static str, fast: u64, slow: u64, edge: u64) -> Hour {
+    let mut histogram = Histogram::default();
+    for _ in 0..fast {
+        histogram.record(Duration::from_millis(edge));
+    }
+    for _ in 0..slow {
+        histogram.record(Duration::from_millis(edge) + Duration::from_nanos(1));
+    }
+    let mut counts = Counts::default();
+    counts.timings.insert(Timing::Request(command), histogram);
+    Hour {
+        counts,
+        elapsed: Duration::from_secs(3600),
+        since_start: false,
+    }
+}
+
+#[test]
+fn latency_thresholds_use_exact_bucket_counts() {
+    for (index, command, edge, warn_fast, ok_fast, total) in [
+        (0, "ready", 50, 949, 950, 1_000),
+        (1, "show", 100, 98, 99, 100),
+        (2, "claim", 100, 94, 95, 100),
+        (3, "close", 200, 98, 99, 100),
+    ] {
+        let slow = latencies(&hour_with(command, warn_fast, total - warn_fast, edge));
+        assert_eq!(slow[index].level, CheckLevel::Warn, "{command} at {edge}ms");
+        let fast = latencies(&hour_with(command, ok_fast, total - ok_fast, edge));
+        assert_eq!(fast[index].level, CheckLevel::Ok, "{command} at {edge}ms");
+    }
+}
+
+#[test]
+fn each_command_needs_100_samples_and_both_appear_in_the_detail() {
+    let below_minimum = latencies(&hour_with("ready", 0, 99, 100));
+    let judged = latencies(&hour_with("ready", 0, 100, 100));
+    for (index, percentile) in [95, 99].into_iter().enumerate() {
+        assert_eq!(below_minimum[index].level, CheckLevel::Ok);
+        assert!(below_minimum[index].detail.contains(&format!(
+            "ready: too few requests to judge p{percentile} (99)"
+        )));
+        assert_eq!(judged[index].level, CheckLevel::Warn);
+        assert!(
+            judged[index]
+                .detail
+                .contains(&format!("ready p{percentile} "))
+        );
+        assert!(judged[index].detail.contains("(100 requests)"));
+        assert!(judged[index].detail.contains(&format!(
+            "show: too few requests to judge p{percentile} (0)"
+        )));
+    }
+
+    let writes = latencies(&hour_with("close", 100, 0, 20));
+    for (index, percentile) in [(2, 95), (3, 99)] {
+        assert_eq!(writes[index].level, CheckLevel::Ok);
+        assert!(writes[index].detail.contains(&format!(
+            "claim: too few requests to judge p{percentile} (0)"
+        )));
+        assert!(
+            writes[index]
+                .detail
+                .contains(&format!("close p{percentile} 20 ms (100 requests)"))
+        );
+    }
+}
+
+#[test]
+fn empty_hour_is_ok_with_zero_for_every_command() {
+    let hour = hour_with("ready", 0, 0, 50);
+    for (result, (commands, percentile)) in latencies(&hour).iter().zip([
+        (["ready", "show"], 95),
+        (["ready", "show"], 99),
+        (["claim", "close"], 95),
+        (["claim", "close"], 99),
+    ]) {
+        assert_eq!(result.level, CheckLevel::Ok);
+        for command in commands {
+            assert!(result.detail.contains(&format!(
+                "{command}: too few requests to judge p{percentile} (0)"
+            )));
+        }
+    }
+    assert_eq!(deadline_check(&hour).level, CheckLevel::Ok);
+}
+
+#[test]
+fn deadline_warns_on_one_call_and_fails_at_ten_across_operations() {
+    let mut hour = hour_with("ready", 0, 0, 50);
+    hour.counts.counters.insert(Counter::Deadline("claim"), 1);
+    assert_eq!(deadline_check(&hour).level, CheckLevel::Warn);
+    hour.counts.counters.insert(Counter::Deadline("ready"), 8);
+    assert_eq!(deadline_check(&hour).level, CheckLevel::Warn);
+    hour.counts.counters.insert(Counter::Deadline("ready"), 9);
+    assert_eq!(deadline_check(&hour).level, CheckLevel::Fail);
+}
+
+#[test]
+fn reaper_age_starts_at_process_start_then_uses_the_completed_pass() {
+    let start = time();
+    let interval = SignedDuration::from_secs(30);
+    for (seconds, level) in [
+        (0, CheckLevel::Ok),
+        (120, CheckLevel::Ok),
+        (121, CheckLevel::Warn),
+        (300, CheckLevel::Warn),
+        (301, CheckLevel::Fail),
+    ] {
+        let now = start + SignedDuration::from_secs(seconds);
+        let result = reaper_check(now, start, None, interval);
+        assert_eq!(result.level, level, "{seconds} s");
+        assert!(result.detail.contains("before the first successful pass"));
+        let after_reap = reaper_check(
+            now + SignedDuration::from_hours(1),
+            start,
+            Some(start + SignedDuration::from_hours(1)),
+            interval,
+        );
+        assert_eq!(after_reap.level, level, "last pass {seconds} s ago");
+    }
+}
+
+#[test]
+fn memory_thresholds_are_strict_and_one_failure_dominates_other_processes() {
+    for (used, level) in [
+        (800, CheckLevel::Ok),
+        (801, CheckLevel::Warn),
+        (950, CheckLevel::Warn),
+        (951, CheckLevel::Fail),
+    ] {
+        let memory = [
+            host::Memory {
+                process: "musterd",
+                working_set: used,
+                limit: Some(1000),
+            },
+            host::Memory {
+                process: "surrealdb",
+                working_set: 10,
+                limit: Some(1000),
+            },
+        ];
+        assert_eq!(memory_check(&memory).unwrap().level, level);
+    }
+}
+
+#[test]
+fn restart_warning_is_based_on_the_current_process_start_and_automatic_count() {
+    let now = time();
+    for (count, minutes, level) in [
+        (1, 59, CheckLevel::Warn),
+        (1, 60, CheckLevel::Warn),
+        (1, 61, CheckLevel::Ok),
+        (0, 1, CheckLevel::Ok),
+    ] {
+        let unit = host::UnitRestart {
+            unit: "musterd",
+            restarts: count,
+            started: now - SignedDuration::from_mins(minutes),
+        };
+        assert_eq!(
+            restart_check(&[(unit, Some(false))], now).unwrap().level,
+            level
+        );
+    }
+    let own = host::UnitRestart {
+        unit: "musterd",
+        restarts: 1,
+        started: now,
+    };
+    let surreal = host::UnitRestart {
+        unit: "muster-surreal",
+        restarts: 2,
+        started: now,
+    };
+    let check = restart_check(&[(own, Some(true)), (surreal, None)], now).unwrap();
+    assert!(check.detail.contains("oom-kill"));
+    assert!(check.detail.contains("sudo journalctl -u muster-surreal"));
+    assert!(restart_check(&[], now).is_none());
+}
+
+#[test]
+fn backup_ages_warn_after_two_hours_and_fail_after_six() {
+    let now = time();
+    for (seconds, level) in [
+        (7200, CheckLevel::Ok),
+        (7201, CheckLevel::Warn),
+        (21600, CheckLevel::Warn),
+        (21601, CheckLevel::Fail),
+    ] {
+        let at = Some(now - SignedDuration::from_secs(seconds));
+        let backups = host::Backups {
+            last_export: at,
+            last_pass: at,
+            latest_test: Some(host::Restore::Passed),
+        };
+        for result in backup_checks(&backups, now) {
+            assert_eq!(result.level, level);
+        }
+    }
+    let failed = host::Backups {
+        last_export: Some(now),
+        last_pass: Some(now),
+        latest_test: Some(host::Restore::Failed),
+    };
+    assert_eq!(backup_checks(&failed, now)[1].level, CheckLevel::Fail);
+    assert_eq!(
+        backup_checks(&host::Backups::default(), now)[0].level,
+        CheckLevel::Fail
+    );
+}
+
+#[test]
+fn disk_thresholds_are_strict() {
+    for (percent, level) in [
+        (20, CheckLevel::Ok),
+        (19, CheckLevel::Warn),
+        (5, CheckLevel::Warn),
+        (4, CheckLevel::Fail),
+    ] {
+        assert_eq!(disk_check(percent).level, level);
+    }
+}
+
+#[test]
+fn conflict_rate_warns_only_above_five_percent() {
+    let mut hour = hour_with("ready", 0, 0, 50);
+    assert_eq!(conflict_check(&hour).level, CheckLevel::Ok);
+    hour.counts.counters.insert(Counter::WriteAttempt, 100);
+    hour.counts.counters.insert(Counter::WriteConflict, 5);
+    assert_eq!(conflict_check(&hour).level, CheckLevel::Ok);
+    hour.counts.counters.insert(Counter::WriteConflict, 6);
+    assert_eq!(conflict_check(&hour).level, CheckLevel::Warn);
+}

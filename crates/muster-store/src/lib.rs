@@ -12,6 +12,7 @@ mod read;
 mod request;
 pub mod schema;
 mod surreal;
+pub mod telemetry;
 mod write;
 
 // The integration tests' support, shared with the unit tests.
@@ -624,6 +625,25 @@ pub struct NotImplemented {
 /// Implementations write these methods as `async fn` (docs/development/rust-style.md,
 /// rule 15).
 pub trait Store: Send + Sync {
+    /// Compares live database definitions against this binary's schema.
+    ///
+    /// Stores without live database definitions return `None`.
+    fn live_schema_drift(
+        &self,
+    ) -> impl Future<Output = StoreResult<Option<Vec<schema::SchemaDifference>>>> + Send {
+        async { Ok(None) }
+    }
+
+    /// Claims whose holder is retired, missing, or last seen before `unseen_since`.
+    ///
+    /// Stores without agent records return `None`.
+    fn stale_claims(
+        &self,
+        _unseen_since: Timestamp,
+    ) -> impl Future<Output = StoreResult<Option<Vec<TaskId>>>> + Send {
+        async { Ok(None) }
+    }
+
     /// Tasks that can be claimed now, by priority, then age. An unknown project in the
     /// query is [`Missing::Project`]. A record that breaks an invariant or doesn't decode is
     /// skipped and logged, never listed and never counted against the limit (see "Records

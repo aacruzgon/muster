@@ -40,23 +40,28 @@ key, and fails with a message naming the version it found if it can't.
 
 These steps run after O1 installs SurrealDB, `musterd`, `muster` and enables lingering:
 
-1. Install `zstd` (requires sudo):
+1. Install `zstd` (requires sudo), and check that the PC's `age` is 1.3.0 or later:
 
    ```sh
    sudo apt-get update && sudo apt-get install -y zstd
+   command -v age && age --version
    ```
 
-   And install `age` 1.3.0 or later, not Debian's package: the PC gets a pinned release with the
-   rest of its install (roadmap O1). If it isn't the first `age` on the unit's `PATH`, name it in
-   `MUSTER_AGE_BIN`.
+   The backup key is post-quantum (`age1pq1…`), and only `age` 1.3.0 and later can encrypt to
+   one. Debian 13's package is 1.2.1, which fails every backup ("couldn't start plugin: exec:
+   "age-plugin-pq""), so don't install `age` from apt: the PC's install (roadmap task O1)
+   provides a newer, pinned one. If `backup.env` sets `MUSTER_AGE_BIN`, check that one.
 
 2. Generate the backup key pair **on the Mac** (never put the private key on the PC) and store
-   the private key in the Mac's keychain (with a paper copy for disaster recovery). With
-   `age-keygen` 1.4.0 or later this makes a post-quantum key:
+   the private key in the Mac's keychain (with a paper copy for disaster recovery):
 
    ```sh
    age-keygen -o backup.key
    ```
+
+   `age-keygen` 1.4.0 makes a post-quantum key by default. The
+   [runbook](../../docs/runbook.md#4-the-backup-key) has the keychain commands and the check of
+   the PC's `age`, and installs the Mac's copy job.
 
 3. On the PC, create the export directory, copy `backup.env`, install `muster-backup`, and
    install and enable the user systemd units (no sudo needed):

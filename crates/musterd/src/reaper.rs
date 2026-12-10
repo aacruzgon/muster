@@ -32,6 +32,7 @@ use core::num::NonZeroU32;
 use core::time::Duration;
 
 use anyhow::Context;
+use jiff::Timestamp;
 use muster_core::{ClockCheck, Versionstamp};
 use muster_store::{ExpiredLease, Store, StoreError, StoreResult};
 use tokio::time::MissedTickBehavior;
@@ -123,6 +124,38 @@ pub async fn run<S: Store + 'static>(state: AppState<S>) -> anyhow::Result<()> {
 /// # Errors
 /// The store's, when the read fails; the vitals keep their last verdict.
 pub async fn check_clock<S: Store>(state: &AppState<S>) -> StoreResult<GuardReading> {
+    let (now, reading) = read_clock(state).await?;
+    let GuardReading {
+        check,
+        newest,
+        lag_is_lower_bound,
+    } = reading;
+    let verdict = match check {
+        ClockCheck::Ahead => ClockState::InStep,
+        // A verdict the core adds later is not one to write by.
+        _ => ClockState::BehindFeed,
+    };
+    let before = state.vitals().clock();
+    state.vitals().set_clock(verdict);
+    match (before, check) {
+        (ClockState::InStep, ClockCheck::Behind { by }) => tracing::error!(
+            %by,
+            lag_is_lower_bound,
+            %now,
+            stamp = ?newest,
+            "the clock is behind the change feed; refusing writes until it passes it"
+        ),
+        (ClockState::BehindFeed, ClockCheck::Ahead) => {
+            tracing::info!(%now, "the clock is ahead of the change feed; writes go ahead");
+        }
+        _ => {}
+    }
+    Ok(reading)
+}
+
+pub(crate) async fn read_clock<S: Store>(
+    state: &AppState<S>,
+) -> StoreResult<(Timestamp, GuardReading)> {
     let start = state.now();
     // An instant before the epoch is behind every stamp: read from the start of the feed.
     let mut since = Versionstamp::at(start).unwrap_or(Versionstamp::ZERO);
@@ -148,31 +181,14 @@ pub async fn check_clock<S: Store>(state: &AppState<S>) -> StoreResult<GuardRead
     let lag_is_lower_bound = newest.is_some() && !complete;
     let now = state.now();
     let check = muster_core::check_clock(now, newest);
-    let verdict = match check {
-        ClockCheck::Ahead => ClockState::InStep,
-        // A verdict the core adds later is not one to write by.
-        _ => ClockState::BehindFeed,
-    };
-    let before = state.vitals().clock();
-    state.vitals().set_clock(verdict);
-    match (before, check) {
-        (ClockState::InStep, ClockCheck::Behind { by }) => tracing::error!(
-            %by,
+    Ok((
+        now,
+        GuardReading {
+            check,
+            newest,
             lag_is_lower_bound,
-            %now,
-            stamp = ?newest,
-            "the clock is behind the change feed; refusing writes until it passes it"
-        ),
-        (ClockState::BehindFeed, ClockCheck::Ahead) => {
-            tracing::info!(%now, "the clock is ahead of the change feed; writes go ahead");
-        }
-        _ => {}
-    }
-    Ok(GuardReading {
-        check,
-        newest,
-        lag_is_lower_bound,
-    })
+        },
+    ))
 }
 
 /// What one pass of the reaper did.
@@ -203,6 +219,7 @@ pub async fn reap<S: Store>(state: &AppState<S>) -> StoreResult<ReaperPass> {
     }
     let now = state.now();
     let expired = state.store().expire_leases(now).await?;
+    state.metrics().reaper_succeeded(state.now());
     Ok(ReaperPass::Expired(expired))
 }
 

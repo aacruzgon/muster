@@ -1,0 +1,66 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  SurrealDB on the Mac, the fallback host (docs/operations.md, "Fallback on the Mac"): a
+  LaunchAgent, so it runs as the user (the Mac has no dedicated `muster` user).
+  deploy/install-mac.sh installs it in ~/Library/LaunchAgents with __HOME__ replaced by the
+  user's home, and doesn't load it.
+
+  It keeps muster-surreal.service's substance in launchd's terms:
+  - the pinned binary, ~/.local/opt/muster/surreal-4.0.1, with the same capability flags and
+    cache sizes, on loopback port 8000;
+  - the initial root user through muster-surreal-start, never on the command line: launchd
+    has no LoadCredential=, so CREDENTIALS_DIRECTORY is ~/.config/muster/surreal-credentials
+    (mode 700), holding the user's copy of the root password, root.pass (mode 600; the copy
+    define-users reads is /etc/muster/root.pass, root's);
+  - the restart policy: KeepAlive restarts it when it exits non-zero, and launchd-run turns
+    the wrapper's exit 78 (a bad root.pass) into a clean exit, which leaves it down;
+  - the stop deadline: ExitTimeOut, 30 s, then SIGKILL (TimeoutStopSec=30s);
+  - no time-sync ordering: macOS keeps its clock with timed before any user logs in.
+  launchd sets no memory limit like MemoryMax= (docs/operations.md, "Memory").
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.alancruz.muster-surreal</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>__HOME__/.local/libexec/muster/launchd-run</string>
+    <string>__HOME__/.local/libexec/muster/muster-surreal-start</string>
+    <string>__HOME__/.local/opt/muster/surreal-4.0.1</string>
+    <string>start</string>
+    <string>--bind</string>
+    <string>127.0.0.1:8000</string>
+    <string>--no-defaults</string>
+    <string>--deny-net</string>
+    <string>--deny-scripting</string>
+    <string>--deny-arbitrary-query=guest,record</string>
+    <string>--deny-http=mcp,graphql,gql,key,signup,api,bucket</string>
+    <string>surrealkv://__HOME__/.local/share/muster/surreal?sync=every&amp;block_cache_capacity=134217728&amp;max_memtable_size=67108864</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>CREDENTIALS_DIRECTORY</key>
+    <string>__HOME__/.config/muster/surreal-credentials</string>
+  </dict>
+  <!-- Not loaded at login from ~/Library/LaunchAgents: the fallback runs only while the PC is
+       out of service. `launchctl enable gui/<uid>/<label>` overrides this, then bootstrap. -->
+  <key>Disabled</key>
+  <true/>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <key>ThrottleInterval</key>
+  <integer>2</integer>
+  <key>ExitTimeOut</key>
+  <integer>30</integer>
+  <key>StandardOutPath</key>
+  <string>__HOME__/Library/Logs/muster-surreal.log</string>
+  <key>StandardErrorPath</key>
+  <string>__HOME__/Library/Logs/muster-surreal.log</string>
+</dict>
+</plist>

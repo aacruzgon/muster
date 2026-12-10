@@ -1,0 +1,64 @@
+# SurrealDB for Muster: a system unit, as the dedicated user `muster`
+# (docs/operations.md, "Services on the PC"). Installed by deploy/install-pc.sh as
+# /etc/systemd/system/muster-surreal.service, with the wrapper at
+# /opt/muster/muster-surreal-start and the pinned binary at /opt/muster/surreal-4.0.1.
+
+[Unit]
+Description=SurrealDB 4.0.1 for Muster
+Documentation=https://github.com/aacruzgon/muster/blob/main/docs/operations.md#services-on-the-pc
+# Versionstamps are the wall clock, and a SurrealDB started on a clock that is behind would
+# mint stamps below ones the notifier already delivered (ADR 0004). The target alone doesn't
+# wait for a sync: systemd-time-wait-sync.service, enabled by the install, makes it wait.
+Wants=time-sync.target
+After=time-sync.target
+
+[Service]
+Type=exec
+User=muster
+Group=muster
+# Creates /var/lib/muster/surreal owned by muster, the only place it writes:
+# ProtectSystem=strict leaves the rest of /var/lib read-only.
+StateDirectory=muster/surreal
+StateDirectoryMode=0700
+# systemd reads /etc/muster/root.pass (mode 600, root's) and gives the unit a copy in
+# $CREDENTIALS_DIRECTORY. The wrapper sets SURREAL_USER=root and SURREAL_PASS from it and
+# execs SurrealDB, so a new data directory, at setup or in a restore, has a root user to
+# sign in as; SurrealDB ignores the two once one exists. Never --password: the command line
+# is readable by every local user in /proc/<pid>/cmdline (docs/security.md).
+LoadCredential=root.pass:/etc/muster/root.pass
+# N9: SurrealDB's share of the server's 2 GB. The cache and the memtable are set on the data
+# path below, so they don't depend on how 4.0 derives them from this limit (at 768M it would
+# choose a 64 MiB memtable and a 16 MiB cache). At the limit the kernel first reclaims the
+# unit's page cache, then kills SurrealDB, a crash SurrealKV's log survives (N5), and
+# Restart= starts it again (docs/operations.md, "Memory").
+MemoryMax=768M
+# The capability flags (docs/security.md, "SurrealDB credentials"): loopback only, no
+# default namespace or database, no network functions or scripting, arbitrary queries
+# refused to guest and record users only, and the HTTP routes Muster never uses closed. A
+# flag with a value list takes it after "=", or the list would take the data path too. The
+# binary takes `surreal start`, not the manual's `surreal db start` (review N18).
+# sync=every is 4.0.1's default, pinned so a later release can't change it: each commit is
+# on disk before it is confirmed (N5; the journal says "Sync mode: every transaction commit").
+ExecStart=/opt/muster/muster-surreal-start /opt/muster/surreal-4.0.1 start \
+  --bind 127.0.0.1:8000 --no-defaults \
+  --deny-net --deny-scripting --deny-arbitrary-query=guest,record \
+  --deny-http=mcp,graphql,gql,key,signup,api,bucket \
+  'surrealkv:///var/lib/muster/surreal?sync=every&block_cache_capacity=134217728&max_memtable_size=67108864'
+Restart=on-failure
+RestartSec=2s
+# 78 is the wrapper's EX_CONFIG: a root.pass that is missing, empty or holds a control
+# character. A restart can't cure it, so the unit stays failed with the reason in the
+# journal once.
+RestartPreventExitStatus=78
+# P0.4 saw a graceful stop of 4.0.1 hang twice in about 30, after "Web server stopped.
+# Bye!"; its SIGKILL runs lost no acknowledged commit. So a stop has a deadline, then
+# SIGKILL.
+TimeoutStopSec=30s
+SendSIGKILL=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

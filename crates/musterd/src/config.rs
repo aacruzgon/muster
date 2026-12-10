@@ -2,8 +2,9 @@
 //!
 //! The file is `~/.config/muster/musterd.toml`. It holds the bind address, the Tailscale
 //! nodes allowed to connect, the machine-token hash file, the database URL and user, the
-//! `[leases]` table and the notifier's batch window. Unknown keys are refused, so a typo
-//! never silently leaves a setting at its default. Backup settings aren't here:
+//! `[leases]` and `[health]` tables, and the notifier's batch window. Unknown keys are
+//! refused, so a typo never silently leaves a setting at its default. The backup settings
+//! live beside this file:
 //! `muster-backup.timer` owns the exports.
 
 use std::net::{Ipv4Addr, SocketAddrV4};
@@ -23,7 +24,7 @@ pub const DEFAULT_MACHINE_TOKENS: &str = "~/.local/state/musterd/machine-tokens.
 /// The notifier's batch window when the file doesn't set one (5 seconds).
 pub const DEFAULT_NOTIFIER_BATCH: SignedDuration = SignedDuration::from_secs(5);
 
-/// `musterd.toml`. Every key but `machine_tokens`, `leases` and `notifier_batch` is required:
+/// `musterd.toml`. Every key but `machine_tokens`, `leases`, `notifier_batch` and `health` is required:
 /// there is no documented default for an address, a peer list or a credential.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -33,7 +34,7 @@ pub struct Config {
     /// ([`check_bind_address`]).
     pub bind: SocketAddrV4,
     /// The Tailscale nodes allowed to connect, by `Node.ComputedName`, such as
-    /// `alans-macbook-pro` and `acruzdebian`. Never empty.
+    /// `alans-macbook-pro-1` and `acruzdebian`. Never empty.
     pub allowed_peers: Vec<String>,
     /// The file of machine-token hashes, by default [`DEFAULT_MACHINE_TOKENS`] (the unit's
     /// `StateDirectory=`: `~/.config/muster` is read-only to `musterd`). A leading `~/` is
@@ -50,6 +51,28 @@ pub struct Config {
     /// How long the notifier batches changes.
     #[serde(default = "default_notifier_batch")]
     pub notifier_batch: SignedDuration,
+    /// Host health probes.
+    #[serde(default)]
+    pub health: HealthConfig,
+    /// The backup service's environment file, beside this server's config.
+    #[serde(skip)]
+    pub(crate) backup_env: PathBuf,
+}
+
+/// `[health]` in `musterd.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HealthConfig {
+    /// The cgroup v2 directory for the SurrealDB unit.
+    pub surreal_cgroup: PathBuf,
+}
+
+impl Default for HealthConfig {
+    fn default() -> Self {
+        Self {
+            surreal_cgroup: PathBuf::from("/sys/fs/cgroup/system.slice/muster-surreal.service"),
+        }
+    }
 }
 
 fn default_machine_tokens() -> PathBuf {
@@ -140,6 +163,8 @@ impl Config {
         check_bind_address(*config.bind.ip())?;
         config.check_durations()?;
         config.machine_tokens = expand_home(&config.machine_tokens, home)?;
+        config.health.surreal_cgroup = expand_home(&config.health.surreal_cgroup, home)?;
+        config.backup_env = path.with_file_name("backup.env");
         Ok(config)
     }
 
@@ -259,6 +284,29 @@ lease = "PT20M"
 
     fn parse(text: &str) -> Result<Config, ConfigError> {
         Config::parse(text, Path::new("musterd.toml"), Some(Path::new("/home/me")))
+    }
+
+    #[test]
+    fn health_cgroup_defaults_and_can_be_overridden() {
+        let defaults = parse(FULL).unwrap();
+        assert_eq!(
+            defaults.health.surreal_cgroup,
+            Path::new("/sys/fs/cgroup/system.slice/muster-surreal.service"),
+        );
+        let custom = parse(&format!(
+            "{FULL}\n[health]\nsurreal_cgroup = \"~/test-cgroup\""
+        ))
+        .unwrap();
+        assert_eq!(
+            custom.health.surreal_cgroup,
+            Path::new("/home/me/test-cgroup")
+        );
+        assert!(matches!(
+            parse(&format!(
+                "{FULL}\n[health]\nsurreal_cgroups = \"/elsewhere\""
+            )),
+            Err(ConfigError::Parse { .. })
+        ));
     }
 
     #[test]
@@ -584,7 +632,9 @@ lease = "PT20M"
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("musterd.toml");
         std::fs::write(&path, FULL).unwrap();
-        assert_eq!(Config::load(&path).unwrap(), parse(FULL).unwrap());
+        let mut expected = parse(FULL).unwrap();
+        expected.backup_env = path.with_file_name("backup.env");
+        assert_eq!(Config::load(&path).unwrap(), expected);
 
         let missing = dir.path().join("absent.toml");
         let err = Config::load(&missing).unwrap_err();

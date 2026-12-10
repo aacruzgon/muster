@@ -2,7 +2,8 @@
 //! server from docs/testing.md. The gate observes complete RPCs before releasing them,
 //! so a crash or disconnect is tied to a write reaching the intended transaction phase.
 
-use std::collections::BTreeSet;
+use core::num::NonZeroU32;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::os::unix::process::ExitStatusExt as _;
@@ -19,13 +20,13 @@ use http_body_util::BodyExt as _;
 use jiff::{SignedDuration, Timestamp};
 use muster_api::{ActorView, ClaimResponse, Problem, RenewResponse, TaskDetail, TaskView};
 use muster_core::{
-    ClaimEnd, EventVerb, ExitCode, Priority, RenewMode, Status, SystemActor, Task, TaskId,
-    TaskKind, Title,
+    Actor, ClaimEnd, EventVerb, ExitCode, HistoryEntry, Priority, RenewMode, Status, SystemActor,
+    Task, TaskId, TaskKind, Title, Versionstamp,
 };
 use muster_store::migrate;
 use muster_store::{
-    ConnectOptions, Connection, Credentials, NewTask, Password, RequestHash, Store, StoreError,
-    StoredResponse, SurrealStore, WriteContext, Written,
+    ChangeSet, ConnectOptions, Connection, Credentials, NewTask, Password, RequestHash, Store,
+    StoreError, StoredResponse, SurrealStore, WriteContext, Written,
 };
 use muster_testkit::proxy::{FaultProxy, Request as ProxyRequest};
 use muster_testkit::surreal::{DATABASE, Login, NAMESPACE, ScratchServer, Storage};
@@ -44,6 +45,8 @@ const BIND: &str = "127.0.0.1:0";
 const POLL: Duration = Duration::from_millis(5);
 const SETUP_TIMEOUT: Duration = Duration::from_secs(10);
 const REAP_MARGIN: SignedDuration = SignedDuration::from_secs(3);
+const FEED_PAGE: NonZeroU32 = NonZeroU32::new(1000).expect("not zero");
+const NOTIFIER_OVERLAP: SignedDuration = SignedDuration::from_secs(5);
 
 fn options(endpoint: &str, login: &Login) -> ConnectOptions {
     ConnectOptions::new(
@@ -672,6 +675,143 @@ async fn claim(app: &Router, task: &TaskView, lease: &str) -> ClaimResponse {
     reply.decode()
 }
 
+async fn feed_since(store: &SurrealStore, mut since: Versionstamp) -> Vec<ChangeSet> {
+    let mut all = Vec::new();
+    loop {
+        let page = store.changes_since(since, FEED_PAGE).await.unwrap();
+        let full = page.len() == usize::try_from(FEED_PAGE.get()).unwrap();
+        let Some(last) = page.last() else {
+            break;
+        };
+        let next = last.versionstamp.next();
+        all.extend(page);
+        if !full {
+            break;
+        }
+        since = next.expect("change feed versionstamp did not overflow");
+    }
+    all
+}
+
+struct PreKillCursor {
+    last: Versionstamp,
+    cursor: Versionstamp,
+    seen: BTreeSet<Versionstamp>,
+}
+
+async fn pre_kill_cursor(feed: &SurrealStore, claimed_tasks: [&TaskId; 3]) -> PreKillCursor {
+    let pre_kill = feed_since(feed, Versionstamp::ZERO).await;
+    let pre_kill_claimed: BTreeSet<TaskId> = pre_kill
+        .iter()
+        .flat_map(|set| &set.entries)
+        .filter(|entry| entry.verb == EventVerb::Claimed)
+        .map(|entry| entry.task.as_ref().unwrap().id.clone())
+        .collect();
+    assert_eq!(
+        pre_kill_claimed,
+        claimed_tasks.into_iter().cloned().collect(),
+        "all three claims are in the change feed before SIGKILL"
+    );
+    assert!(
+        !pre_kill
+            .iter()
+            .flat_map(|set| &set.entries)
+            .any(|entry| entry.verb == EventVerb::Expired),
+        "no lease expired before SIGKILL"
+    );
+    let seen: BTreeSet<Versionstamp> = pre_kill.iter().map(|set| set.versionstamp).collect();
+    let last = pre_kill
+        .last()
+        .expect("pre-kill commits in the change feed")
+        .versionstamp;
+    let cursor = last.next().unwrap();
+    assert!(
+        feed_since(feed, cursor).await.is_empty(),
+        "cursor sits past every pre-kill commit"
+    );
+    PreKillCursor { last, cursor, seen }
+}
+
+async fn assert_expired_in_feed(
+    feed: &SurrealStore,
+    before_kill: &PreKillCursor,
+    live_task: &TaskId,
+    expected_expiries: [(&TaskId, &TaskDetail); 2],
+) {
+    let after_restart = feed_since(feed, before_kill.cursor).await;
+    assert!(
+        after_restart
+            .windows(2)
+            .all(|pair| pair[0].versionstamp < pair[1].versionstamp),
+        "change sets after restart are strictly ordered by versionstamp"
+    );
+    assert!(
+        after_restart
+            .iter()
+            .all(|set| set.versionstamp >= before_kill.cursor),
+        "every resumed change set is at or after the pre-kill cursor"
+    );
+    let overlap_start = before_kill.last.saturating_sub(NOTIFIER_OVERLAP);
+    let resumed_with_overlap: Vec<ChangeSet> = feed_since(feed, overlap_start)
+        .await
+        .into_iter()
+        .filter(|set| !before_kill.seen.contains(&set.versionstamp))
+        .collect();
+    assert_eq!(
+        resumed_with_overlap, after_restart,
+        "resuming with overlap and deduplicating pre-kill stamps matches the cursor read"
+    );
+
+    let post_events: Vec<&HistoryEntry> =
+        after_restart.iter().flat_map(|set| &set.entries).collect();
+    assert_eq!(
+        post_events.len(),
+        expected_expiries.len(),
+        "expected only the two reaper expiries in the feed after restart: {post_events:?}"
+    );
+    let mut expired_by_task: BTreeMap<TaskId, Vec<&HistoryEntry>> = BTreeMap::new();
+    for entry in &post_events {
+        assert_eq!(
+            entry.verb,
+            EventVerb::Expired,
+            "unexpected post-restart event in change feed: {entry:?}"
+        );
+        let task = entry
+            .task
+            .as_ref()
+            .expect("expired event names its task")
+            .id
+            .clone();
+        expired_by_task.entry(task).or_default().push(entry);
+    }
+    assert!(
+        !expired_by_task.contains_key(live_task),
+        "live claim must not produce an expired event"
+    );
+    for (task_id, detail) in expected_expiries {
+        let expected = detail
+            .events
+            .as_deref()
+            .unwrap()
+            .iter()
+            .find(|event| event.verb == EventVerb::Expired)
+            .expect("reaped task has an expired event");
+        let entries = expired_by_task
+            .remove(task_id)
+            .unwrap_or_else(|| panic!("missing expired event for {task_id} in change feed"));
+        let [entry] = entries.as_slice() else {
+            panic!("expected exactly one expired event for {task_id} in change feed: {entries:?}");
+        };
+        assert_eq!(entry.id, expected.id);
+        assert_eq!(entry.actor, Actor::System(SystemActor::Reaper));
+        assert_eq!(entry.at, expected.at);
+    }
+    assert!(
+        expired_by_task.is_empty(),
+        "unexpected expired events in change feed: {expired_by_task:?}"
+    );
+}
+
 async fn past(at: Timestamp) {
     while Timestamp::now() <= at {
         let remaining = at.duration_since(Timestamp::now());
@@ -747,6 +887,12 @@ async fn a_restarted_daemon_preserves_live_claims_and_reaps_overdue_and_future_l
     let overdue = claim(&app, &overdue_task, "2s").await;
     let before = show(&app, &live.task).await;
     assert_eq!(before.task.status, Status::InProgress);
+
+    // Record the change-feed cursor before killing musterd: this is what the notifier
+    // will resume from after the restart.
+    let feed = store(&server.address(), &server).await;
+    let before_kill = pre_kill_cursor(&feed, [&live.task, &later.task, &overdue.task]).await;
+
     daemon.kill();
     assert!(
         Timestamp::now() < overdue.lease_until,
@@ -809,16 +955,29 @@ async fn a_restarted_daemon_preserves_live_claims_and_reaps_overdue_and_future_l
         restarted_at.checked_add(REAP_MARGIN).unwrap(),
     )
     .await;
-    let _ = expect_expiry(
+    let reaped_later = expect_expiry(
         &app,
         &later,
         later.lease_until.checked_add(REAP_MARGIN).unwrap(),
     )
     .await;
-    assert_eq!(
-        show(&app, &overdue.task).await,
-        reaped_overdue,
-        "later passes did not repeat the expiry"
-    );
+    // Give the 200 ms reaper at least one more pass after both expiries so a buggy
+    // repeat would show up in both the task history and the change feed.
+    sleep(Duration::from_millis(300)).await;
+    let expiries = [
+        (&overdue.task, &reaped_overdue),
+        (&later.task, &reaped_later),
+    ];
+    for (task_id, reaped) in expiries {
+        assert_eq!(
+            show(&app, task_id).await,
+            *reaped,
+            "later passes did not repeat the expiry for {task_id}"
+        );
+    }
+
+    // Resuming the change feed from the pre-kill cursor delivers each reaper expiry
+    // exactly once, and the live renewal writes no event.
+    assert_expired_in_feed(&feed, &before_kill, &live.task, expiries).await;
     assert!(restarted.child.try_wait().unwrap().is_none());
 }
