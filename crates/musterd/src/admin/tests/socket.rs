@@ -347,23 +347,25 @@ async fn the_commands_say_when_musterd_isnt_running() {
 }
 
 #[tokio::test]
-async fn a_socket_that_cant_be_probed_counts_as_neither() {
+async fn an_inaccessible_runtime_directory_prevents_direct_expiry() {
     let rig = Rig::new("127.0.0.1:1");
     let listener = rig.fake_socket();
-    let directory = rig.socket().parent().unwrap().to_owned();
-    std::fs::set_permissions(&directory, Permissions::from_mode(0o000)).unwrap();
+    // The lock setup can repair modes on its own directory, but not on its parent.
+    let runtime_dir = rig.env.runtime_dir.as_ref().unwrap();
+    fs::set_permissions(runtime_dir, Permissions::from_mode(0o000)).unwrap();
     // Root passes every permission check, so there is nothing to see as root.
-    let blocked = std::fs::metadata(rig.socket()).is_err();
+    let blocked = fs::metadata(rig.socket()).is_err();
     let ran = rig.run(Admin::ExpireAll { direct: true }).await;
-    std::fs::set_permissions(&directory, Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(runtime_dir, Permissions::from_mode(0o700)).unwrap();
     drop(listener);
     if blocked {
-        // Not "stopped": the command is refused rather than run beside a server.
+        // The command refuses before it reaches the database.
         let error = ran.result.unwrap_err();
         assert!(
-            matches!(error, AdminError::Socket(SocketError::Unknown { .. })),
+            matches!(error, AdminError::Socket(SocketError::Setup { .. })),
             "{error}"
         );
+        assert_eq!(error.exit_code(), ExitCode::BadInput);
     }
 }
 
