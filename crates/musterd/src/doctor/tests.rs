@@ -482,14 +482,26 @@ async fn p7_expectation_only_changes_the_checks_when_the_receipt_is_missing() {
     }
 
     std::fs::create_dir_all(&state).unwrap();
-    for (days, copy, drill) in [
-        (0, CheckLevel::Ok, CheckLevel::Ok),
-        (9, CheckLevel::Warn, CheckLevel::Fail),
+    // (copy age, latest drill age, its result, last pass age) in hours. An existing receipt is
+    // judged the same whether or not one is expected: a stale copy still only warns.
+    for (copy_hours, drill_hours, result, passed_hours, copy, drill) in [
+        (0, 0, "passed", 0, CheckLevel::Ok, CheckLevel::Ok),
+        (27, 0, "passed", 0, CheckLevel::Warn, CheckLevel::Ok),
+        (
+            9 * 24,
+            9 * 24,
+            "passed",
+            9 * 24,
+            CheckLevel::Warn,
+            CheckLevel::Fail,
+        ),
+        (0, 0, "failed", 24, CheckLevel::Ok, CheckLevel::Fail),
     ] {
-        let at = time() - SignedDuration::from_hours(days * 24);
+        let ago = |hours| time() - SignedDuration::from_hours(hours);
+        let (copied, drilled, passed) = (ago(copy_hours), ago(drill_hours), ago(passed_hours));
         std::fs::write(
             &path,
-            format!(r#"{{"copy":{{"time":"{at}"}},"drill":{{"time":"{at}","result":"passed","passed_time":"{at}"}}}}"#),
+            format!(r#"{{"copy":{{"time":"{copied}"}},"drill":{{"time":"{drilled}","result":"{result}","passed_time":"{passed}"}}}}"#),
         )
         .unwrap();
         let actual = p7_section(&optional, time()).await.unwrap();
