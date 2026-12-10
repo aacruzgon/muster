@@ -71,20 +71,23 @@ run_crate() {
     4) verdict="**the baseline failed**: the crate's tests fail on main without any mutation"; failed=1 ;;
     *) verdict="**cargo-mutants exited with $status**"; failed=1 ;;
   esac
-  local total=0 caught missed timeouts unviable tested
+  local total=0 caught missed timeouts unviable tested seconds_per_mutant=0
   if [[ -f "$m/mutants.json" ]]; then total="$(jq length "$m/mutants.json")"; fi
   caught="$(count_lines "$m/caught.txt")"
   missed="$(count_lines "$m/missed.txt")"
   timeouts="$(count_lines "$m/timeout.txt")"
   unviable="$(count_lines "$m/unviable.txt")"
   tested=$(( caught + missed + timeouts + unviable ))
+  if (( tested > 0 )); then
+    seconds_per_mutant=$(( elapsed / tested ))
+  fi
   {
     echo
     echo "### $crate: shard $shard of $shards ($verdict)"
     echo
     echo "| In the shard | Tested | Caught | Missed | Timed out | Unviable | Minutes | Seconds per mutant |"
     echo "| --- | --- | --- | --- | --- | --- | --- | --- |"
-    echo "| $total | $tested | $caught | $missed | $timeouts | $unviable | $(( elapsed / 60 )) | $(( tested > 0 ? elapsed / tested : 0 )) |"
+    echo "| $total | $tested | $caught | $missed | $timeouts | $unviable | $(( elapsed / 60 )) | $seconds_per_mutant |"
     for kind in missed timeout; do
       if [[ -s "$m/$kind.txt" ]]; then
         echo
