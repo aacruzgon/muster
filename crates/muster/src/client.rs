@@ -5,15 +5,20 @@
 //!   and `HTTP_PROXY` in a worker's environment must not carry the machine token
 //!   somewhere else. Redirects aren't followed, for the same reason.
 //! - **The CLI does the retrying.** A transport error or a timeout is retried until
-//!   the deadline (3 s, requirement N7), and only then is the server unreachable
-//!   (exit 6). A write carries one idempotency key, made when the write starts and
-//!   sent again with every retry, so a request the server did see is never applied
-//!   twice. An answer from the server, a problem included, ends the loop: `musterd`
+//!   the deadline, and only then is the server unreachable (exit 6). An attempt is
+//!   given 2.5 s, more than the store's own 2 s budget for a call plus the network, so
+//!   a claim the store would finish in 1 to 2 s is waited for and not sent again; the
+//!   deadline is 5 s, two such attempts. While no attempt has reached the server
+//!   (connection refused, host not found, connect timeout) the CLI gives up at 3 s
+//!   (requirement N7). A write carries one idempotency key, made when the write
+//!   starts and sent again with every retry, so a request the server did see is never
+//!   applied twice. An answer from the server, a problem included, ends the loop: `musterd`
 //!   retries its own conflicts, and "busy" (exit 5) is the caller's to repeat.
 //! - **Problems become errors.** An error response's `application/problem+json`
 //!   body is a `muster_api::Problem`; its code is the exit code.
 
 use core::time::Duration;
+use std::io::ErrorKind;
 use std::time::Instant;
 
 use muster_api::{
@@ -33,10 +38,16 @@ const CLI_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// How long a request may take, and how it is retried.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Policy {
-    /// The longest one attempt may take.
+    /// The longest one attempt may take: above the store's 2 s budget for a call, plus
+    /// the network, so that a slow answer is waited for and not abandoned and resent.
     pub attempt: Duration,
-    /// The longest a request may take in all, retries included (N7: 3 s).
+    /// The longest an attempt may take to open its connection.
+    pub connect: Duration,
+    /// The longest a request may take in all, retries included: two attempts.
     pub deadline: Duration,
+    /// The longest the CLI keeps trying while no attempt has reached the server (N7:
+    /// an unreachable server is exit 6 within 3 s). Once one has, `deadline` rules.
+    pub unreachable: Duration,
     /// The pause between attempts, jittered by half either way.
     pub backoff: Duration,
 }
@@ -44,8 +55,10 @@ pub struct Policy {
 impl Default for Policy {
     fn default() -> Self {
         Self {
-            attempt: Duration::from_secs(1),
-            deadline: Duration::from_secs(3),
+            attempt: Duration::from_millis(2500),
+            connect: Duration::from_secs(1),
+            deadline: Duration::from_secs(5),
+            unreachable: Duration::from_secs(3),
             backoff: Duration::from_millis(100),
         }
     }
@@ -206,7 +219,8 @@ impl Client {
         interpret(&self.retrying(&request)?)
     }
 
-    /// Sends `request` until the server answers, or the deadline passes.
+    /// Sends `request` until the server answers, or the deadline passes: the policy's
+    /// `unreachable` while no attempt has reached the server, its `deadline` after one has.
     ///
     /// When it gives up, it reports one cause: the last failure that wasn't the
     /// deadline's own timeout (see [`cut_short`]), or that timeout if nothing else failed.
@@ -215,19 +229,24 @@ impl Client {
     fn retrying(&self, request: &Prepared) -> Result<Reply, ClientError> {
         let start = Instant::now();
         let mut cause = None;
+        let mut reached = false;
         loop {
-            let remaining = self.policy.deadline.saturating_sub(start.elapsed());
+            let limit = self.limit(reached);
+            let remaining = limit.saturating_sub(start.elapsed());
             let failure = match self.attempt(request, remaining.min(self.policy.attempt)) {
                 Ok(reply) => return Ok(reply),
                 Err(e) if is_transport(&e) => e,
                 Err(e) => return Err(ClientError::Request(e)),
             };
             let cut = cut_short(&failure, remaining, self.policy.attempt);
+            // The deadline's own timeout says nothing about the connection.
+            reached |= !cut && !never_reached(&failure);
+            let limit = self.limit(reached);
             let pause = jitter(self.policy.backoff);
-            if start.elapsed() + pause >= self.policy.deadline {
+            if start.elapsed() + pause >= limit {
                 return Err(ClientError::Unreachable {
                     server: self.server.clone(),
-                    deadline: self.policy.deadline,
+                    deadline: limit,
                     source: reported(cause, failure, cut),
                 });
             }
@@ -235,6 +254,16 @@ impl Client {
                 cause = Some(failure);
             }
             std::thread::sleep(pause);
+        }
+    }
+
+    /// The longest the request may go on: the whole deadline once an attempt has
+    /// reached the server, and N7's shorter one until then.
+    fn limit(&self, reached: bool) -> Duration {
+        if reached {
+            self.policy.deadline
+        } else {
+            self.policy.unreachable.min(self.policy.deadline)
         }
     }
 
@@ -265,6 +294,7 @@ impl Client {
                 self.agent
                     .configure_request(http)
                     .timeout_global(Some(timeout))
+                    .timeout_connect(Some(self.policy.connect))
                     .build(),
             )?
         } else {
@@ -273,6 +303,7 @@ impl Client {
                 self.agent
                     .configure_request(http)
                     .timeout_global(Some(timeout))
+                    .timeout_connect(Some(self.policy.connect))
                     .build(),
             )?
         };
@@ -350,6 +381,25 @@ const fn is_transport(e: &ureq::Error) -> bool {
             | ureq::Error::ConnectionFailed
             | ureq::Error::Protocol(_)
     )
+}
+
+/// Whether `failure` happened before any connection to the server: nothing listens,
+/// the name doesn't resolve, or the connection wasn't made in time. A server that took
+/// the connection and said nothing, or closed it, was reached.
+fn never_reached(failure: &ureq::Error) -> bool {
+    match failure {
+        ureq::Error::HostNotFound
+        | ureq::Error::ConnectionFailed
+        | ureq::Error::Timeout(ureq::Timeout::Resolve | ureq::Timeout::Connect) => true,
+        ureq::Error::Io(io) => matches!(
+            io.kind(),
+            ErrorKind::ConnectionRefused
+                | ErrorKind::HostUnreachable
+                | ErrorKind::NetworkUnreachable
+                | ErrorKind::AddrNotAvailable
+        ),
+        _ => false,
+    }
 }
 
 /// Whether `failure` is the deadline's own timeout: an attempt that was given less than
@@ -651,6 +701,8 @@ mod tests {
         Hang,
         /// Reads the request, then says nothing for this long.
         Stall(Duration),
+        /// Reads the request, waits this long, then does the act: a slow store.
+        After(Duration, Box<Act>),
     }
 
     fn ok(body: &str) -> Act {
@@ -778,12 +830,19 @@ mod tests {
                 return Err(e);
             }
         }
-        let mut out = stream;
+        respond(stream, act)
+    }
+
+    fn respond(mut out: TcpStream, act: &Act) -> std::io::Result<()> {
         match act {
             Act::Hang => Ok(()),
             Act::Stall(d) => {
                 std::thread::sleep(*d);
                 Ok(())
+            }
+            Act::After(d, then) => {
+                std::thread::sleep(*d);
+                respond(out, then)
             }
             Act::Unversioned(body) => write!(
                 out,
@@ -818,7 +877,9 @@ mod tests {
     fn fast() -> Policy {
         Policy {
             attempt: Duration::from_millis(250),
+            connect: Duration::from_millis(250),
             deadline: Duration::from_millis(900),
+            unreachable: Duration::from_millis(900),
             backoff: Duration::from_millis(20),
         }
     }
@@ -835,7 +896,9 @@ mod tests {
     fn patient() -> Policy {
         Policy {
             attempt: Duration::from_secs(10),
+            connect: Duration::from_secs(10),
             deadline: Duration::from_secs(10),
+            unreachable: Duration::from_secs(10),
             backoff: Duration::from_millis(20),
         }
     }
@@ -1091,6 +1154,125 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_default_attempt_outlasts_the_stores_budget_and_the_deadline_holds_two() {
+        let p = Policy::default();
+        // The store gives a call 2 s (docs/concurrency.md); an attempt must outlast it
+        // and the network, so a claim it would finish in 1 to 2 s isn't abandoned.
+        assert!(p.attempt >= Duration::from_millis(2500), "{p:?}");
+        assert!(p.attempt + p.attempt <= p.deadline, "{p:?}");
+        // N7: unreachable is exit 6 within 3 s.
+        assert!(p.unreachable <= Duration::from_secs(3), "{p:?}");
+        assert!(p.connect < p.unreachable, "{p:?}");
+    }
+
+    #[test]
+    fn a_claim_the_store_answers_after_1_5_s_is_one_attempt_and_succeeds() {
+        let server = TestServer::start(vec![
+            Act::After(Duration::from_millis(1500), Box::new(ok(r#"{"ok":true}"#))),
+            ok("{}"),
+        ]);
+        let got: serde_json::Value = client_with(&server, Policy::default())
+            .write(
+                Method::Post,
+                "/tasks/uwb-1/claim",
+                &serde_json::json!({"lease": "15m"}),
+            )
+            .unwrap();
+        assert_eq!(got["ok"], true);
+        assert_eq!(server.seen().len(), 1, "the claim was sent again");
+    }
+
+    #[test]
+    fn a_claim_that_is_never_answered_is_exit_6_at_the_deadline_with_one_key() {
+        let server = TestServer::start(vec![Act::Stall(Duration::from_secs(60)); 8]);
+        let policy = Policy::default();
+        let start = Instant::now();
+        let e = client_with(&server, policy)
+            .write::<_, serde_json::Value>(
+                Method::Post,
+                "/tasks/uwb-1/claim",
+                &serde_json::json!({}),
+            )
+            .unwrap_err();
+        let took = start.elapsed();
+        assert_eq!(e.exit_code(), ExitCode::Unreachable, "{e}");
+        assert!(matches!(e, ClientError::Unreachable { .. }), "{e}");
+        assert!(
+            took >= policy.deadline - Duration::from_millis(100)
+                && took < policy.deadline + Duration::from_secs(1),
+            "{took:?}"
+        );
+        // Two attempts fit, each longer than the store's 2 s, and never a third.
+        let seen = server.seen();
+        assert!((1..=2).contains(&seen.len()), "{} requests", seen.len());
+        assert!(
+            seen.iter()
+                .all(|s| s.headers["idempotency-key"] == seen[0].headers["idempotency-key"])
+        );
+    }
+
+    #[test]
+    fn a_write_that_times_out_at_2_5_s_is_sent_again_under_its_key_and_answered() {
+        let server = TestServer::start(vec![Act::Stall(Duration::from_secs(60)), ok("{}")]);
+        let _: serde_json::Value = client_with(&server, Policy::default())
+            .write(Method::Post, "/tasks/uwb-1/close", &serde_json::json!({}))
+            .unwrap();
+        let seen = server.seen();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(
+            seen[0].headers["idempotency-key"],
+            seen[1].headers["idempotency-key"]
+        );
+    }
+
+    #[test]
+    fn a_server_never_reached_is_given_up_on_sooner_than_one_that_is_silent() {
+        let policy = Policy {
+            deadline: Duration::from_millis(1600),
+            unreachable: Duration::from_millis(500),
+            ..fast()
+        };
+        let port = RefusingPort::hold();
+        let start = Instant::now();
+        let e = client_at(port.addr(), policy)
+            .read::<serde_json::Value>("/status", &[])
+            .unwrap_err();
+        let took = start.elapsed();
+        assert!(is_refusal(&e), "{e:?}");
+        assert!(e.to_string().contains("within 500ms"), "{e}");
+        assert!(
+            took >= Duration::from_millis(450) && took < Duration::from_millis(1200),
+            "{took:?}"
+        );
+        // One that took the connection and said nothing was reached, so it gets the
+        // whole deadline.
+        let server = TestServer::start(vec![Act::Stall(Duration::from_secs(60)); 16]);
+        let start = Instant::now();
+        let e = client_with(&server, policy)
+            .read::<serde_json::Value>("/status", &[])
+            .unwrap_err();
+        assert!(e.to_string().contains("within 1.6s"), "{e}");
+        assert!(start.elapsed() >= Duration::from_millis(1500));
+    }
+
+    #[test]
+    fn only_a_failure_before_a_connection_means_the_server_was_never_reached() {
+        assert!(never_reached(&ureq::Error::ConnectionFailed));
+        assert!(never_reached(&ureq::Error::HostNotFound));
+        assert!(never_reached(&ureq::Error::Timeout(ureq::Timeout::Connect)));
+        assert!(never_reached(&ureq::Error::Io(
+            ErrorKind::ConnectionRefused.into()
+        )));
+        assert!(!never_reached(&timeout()));
+        assert!(!never_reached(&ureq::Error::Io(
+            ErrorKind::ConnectionReset.into()
+        )));
+        assert!(!never_reached(&ureq::Error::Io(
+            ErrorKind::UnexpectedEof.into()
+        )));
+    }
+
     /// A listener on exactly `addr`: another test's, had it been given that port.
     #[cfg(not(target_os = "macos"))]
     fn listen_on(addr: SocketAddr) -> std::io::Result<TcpListener> {
@@ -1254,7 +1436,9 @@ mod tests {
         // test takes one deadline and not thirty.
         let policy = Policy {
             attempt: Duration::from_secs(2),
+            connect: Duration::from_secs(2),
             deadline: Duration::from_secs(1),
+            unreachable: Duration::from_secs(1),
             backoff: Duration::from_millis(4),
         };
         let ends: Vec<ClientError> = std::thread::scope(|s| {
