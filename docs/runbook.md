@@ -521,7 +521,8 @@ The log is `~/Library/Logs/muster-backup.log`.
 ```
 
 - `copy` is the last copy that was verified. `copy.time` is its age for `doctor`'s 26-hour warning.
-- `drill.result` is `passed`, `failed` or `not_verified` (the latter two with a `detail`). `drill.passed_time` is the last drill that passed, and only a pass moves it: `doctor` fails 8 days after it.
+- `drill.result` is `passed`, `failed` or `not_verified` (the latter two with a `detail`). **`doctor` fails at once when it is `failed`.**
+- `drill.passed_time` is the last drill that passed, and only a pass moves it. A `not_verified` drill verified nothing, so `doctor` goes on counting from here: it fails once 8 days have passed, or if no drill has ever passed.
 - Either section is missing until its first run.
 
 On the P7 the job keeps the newest copy of each of the last 90 days and of each of the last 12 months, for the database exports and the JSONL copies alike, and every event archive. An event archive is a file `archive-<name>.<ext>` with a manifest `archive-<name>.manifest.json` that gives its `file` and `sha256`.
