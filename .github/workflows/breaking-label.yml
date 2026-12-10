@@ -1,0 +1,83 @@
+# >>> Until Gate 3: this whole file. /v1 ships at Gate 3, and until then a pull request labelled
+# `breaking` may break it: ci.yml's `openapi` job reads the label from the API and then passes
+# with oasdiff's findings shown as warnings (its "Until Gate 3" block; docs/versioning.md, "CLI and
+# server compatibility"). Delete this file with that block when /v1 ships (docs/roadmap.md,
+# Gate 3).
+#
+# When `breaking` is added to or removed from a pull request, this reruns the `openapi` job of
+# CI's newest run on the pull request's head, so the required `openapi` check follows the label:
+# adding it turns a failure from a break into a pass, and removing it fails a break again. GitHub
+# reruns a job only once its whole run has finished, so this waits for that run first, holding
+# one of the light runners while it does (at most this job's timeout). With no CI run on the
+# head yet, there's nothing to rerun: the run still to come reads the label itself. A run that
+# was cancelled, by a newer push, is left alone, as the newer push's run reads the label too.
+#
+# This is a workflow of its own, not a label trigger in ci.yml, because a ruleset reads a
+# workflow's checks from its newest run on a commit: a ci.yml run started by a label change after
+# the push's run hid that run's `check`, `deny`, `links` and `openapi`, and the merge was refused
+# with them "expected" (#158). No job here is named like a required check, and this workflow's
+# runs leave CI's alone. It runs for every label change, since `on:` can't filter by label; for
+# any label but `breaking` its job is skipped.
+name: Breaking label
+
+on:
+  pull_request:
+    types: [labeled, unlabeled]
+
+permissions: {}
+
+# The newest change of a label on a pull request wins: adding and then removing `breaking` reruns
+# `openapi` once, without the label. A change of another label, such as an audit's, is in a group
+# of its own, so it doesn't cancel a job waiting to rerun `openapi`.
+concurrency:
+  group: breaking-label-${{ github.event.pull_request.number }}-${{ github.event.label.name }}
+  cancel-in-progress: true
+
+jobs:
+  rerun-openapi:
+    name: rerun openapi for the breaking label
+    if: ${{ github.event.label.name == 'breaking' }}
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","muster-ci"]') }}
+    timeout-minutes: 120
+    permissions:
+      contents: read # the checkout, for retry-network.sh
+      actions: write # rerunning CI's openapi job
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Rerun CI's openapi job once its run has finished
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          retry=.github/scripts/retry-network.sh
+          run="$("$retry" gh api "repos/$REPO/actions/workflows/ci.yml/runs?event=pull_request&head_sha=$SHA&per_page=1" \
+            --jq '.workflow_runs[0].id // empty')"
+          if [ -z "$run" ]; then
+            echo "::notice::CI has no run for $SHA yet; the run still to come reads the label itself"
+            exit 0
+          fi
+          url="https://github.com/$REPO/actions/runs/$run"
+          while :; do
+            state="$("$retry" gh api "repos/$REPO/actions/runs/$run" --jq '.status + " " + (.conclusion // "")')"
+            case "$state" in
+              "completed cancelled")
+                echo "::notice::CI's run $url was cancelled, so its openapi job isn't rerun; a newer run reads the label itself"
+                exit 0
+                ;;
+              "completed "*) break ;;
+            esac
+            echo "CI's run $url is ${state% }; checking again in 30 s"
+            sleep 30
+          done
+          job="$("$retry" gh api "repos/$REPO/actions/runs/$run/jobs?filter=latest" \
+            --jq '.jobs[] | select(.name == "openapi") | .id')"
+          if ! [[ "$job" =~ ^[0-9]+$ ]]; then
+            echo "::error::CI's run $url has no single openapi job to rerun (found: '$job')"
+            exit 1
+          fi
+          # A rerun that reached GitHub but lost its answer would be refused the second time, so
+          # only a failed connection is retried.
+          "$retry" --connect-only gh api -X POST "repos/$REPO/actions/jobs/$job/rerun" > /dev/null
+          echo "::notice::reran openapi in CI's run $url, which reads the breaking label again"
+# <<< End of "Until Gate 3".
