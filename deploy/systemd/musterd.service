@@ -26,8 +26,12 @@ RestartSec=2
 # refused SurrealDB sign-in: a restart can't cure them, and every 2 seconds it would fill the
 # journal with the same report. The unit stays failed and `muster doctor` names the cause.
 RestartPreventExitStatus=78
-# N9: what muster-surreal's MemoryMax=768M leaves of the server's 2 GB
-MemoryMax=1136M
+# N9: what muster-surreal's MemoryMax=1152M leaves of the two units' 1,904 MiB, under the
+# server's 2 GB (issue #106). At N4's scale musterd peaked at 747 MiB under 8 `list`s of a
+# whole project at once (`list` has no page), and at 580 MiB under 8 searches across every
+# project. Moving this to about 368M takes both issue #151, which pages `list`, and a cap on
+# those searches or another search method (S7).
+MemoryMax=752M
 NoNewPrivileges=yes
 ProtectSystem=strict
 # read-only, never "yes": "yes" hides /run/user/<uid>, which holds the credential and the admin socket
