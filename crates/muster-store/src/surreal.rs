@@ -10,7 +10,8 @@
 //!   client-side transaction doesn't abort on a failed statement;
 //! - one password sign-in gives a token, the working connection authenticates with it, each
 //!   transaction runs on a `clone()` of that token session, and a new connection with a fresh
-//!   token replaces it before the token expires, or when it is found expired;
+//!   token replaces it before the token expires, or when it is found expired, or when a
+//!   transaction's `begin` is refused because the user was defined again ([`Fail::SignedOut`]);
 //! - no parameter is named `$token`, `$auth`, `$session` or `$access` ([`Param`]);
 //! - [`Tx::run`] sends no query whose text holds a `DEFINE`, `ALTER` or `REMOVE` statement,
 //!   however it was built: only migrations change the schema;
@@ -242,6 +243,9 @@ pub(crate) enum ErrorKind {
     Conflict,
     /// The token or session expired: open a new connection and retry.
     Expired,
+    /// The session's token was refused before the transaction began ([`Fail::SignedOut`]):
+    /// open a new connection and retry.
+    SignedOut,
     /// Anything else.
     Other,
 }
@@ -262,13 +266,38 @@ pub(crate) fn classify(e: &surrealdb::Error) -> ErrorKind {
 }
 
 /// Why one attempt at a transaction stopped: the database failed (and the loop classifies
-/// it), or the transaction's own logic refused, which ends the call as it is.
+/// it), the session's token was refused before anything ran, or the transaction's own logic
+/// refused, which ends the call as it is.
 #[derive(Debug)]
 pub(crate) enum Fail {
     /// An SDK error: a conflict, an expiry, or the database failing.
     Db(surrealdb::Error),
+    /// The transaction's `begin` was refused with `NotAllowed(Auth(InvalidAuth))`: the
+    /// session's token no longer authenticates. Each transaction runs on a `clone()` of the
+    /// token session, and the SDK sends a clone's first request, the `begin`, only after
+    /// replaying `authenticate(token)` on it. A token is signed with a key that every
+    /// `DEFINE USER` replaces, even one that keeps the password (`musterd admin define-users`
+    /// at an install or a restore), so after one the server refuses that replay, and the
+    /// `begin` fails without reaching it. Nothing of the transaction ran, so a write is as safe
+    /// to retry on a new session as a read (issue #131).
+    SignedOut(surrealdb::Error),
     /// A refusal or a typed failure: returned to the caller, never retried.
     Store(StoreError),
+}
+
+impl Fail {
+    /// An SDK error from a transaction's `begin`: [`Fail::SignedOut`] when it refused the
+    /// session's token, [`Fail::Db`] otherwise.
+    fn at_begin(e: surrealdb::Error) -> Self {
+        if matches!(
+            e.not_allowed_details(),
+            Some(NotAllowedError::Auth(AuthError::InvalidAuth))
+        ) {
+            Self::SignedOut(e)
+        } else {
+            Self::Db(e)
+        }
+    }
 }
 
 impl From<surrealdb::Error> for Fail {
@@ -984,13 +1013,15 @@ impl Connection {
         Ok(Self { db, expires })
     }
 
-    /// Begins a transaction on a clone of this session.
+    /// Begins a transaction on a clone of this session. A refused token is
+    /// [`Fail::SignedOut`].
     async fn begin(&self, access: Access) -> Result<Tx, Fail> {
         let begin = self.db.clone().begin();
         let inner = match access {
-            Access::ReadOnly => begin.read_only().await?,
-            Access::ReadWrite => begin.await?,
-        };
+            Access::ReadOnly => begin.read_only().await,
+            Access::ReadWrite => begin.await,
+        }
+        .map_err(Fail::at_begin)?;
         Ok(Tx::new(inner))
     }
 
@@ -1233,7 +1264,7 @@ async fn read_clock_at(
 
 fn fail_to_store(e: Fail) -> StoreError {
     match e {
-        Fail::Db(e) => unavailable(e),
+        Fail::Db(e) | Fail::SignedOut(e) => unavailable(e),
         Fail::Store(e) => e,
     }
 }
@@ -1268,8 +1299,10 @@ impl Retries {
     /// After a failed attempt on session `generation`: `Ok` to try again (having waited, or
     /// replaced the session), or the error the call ends with. A conflict retries up to
     /// [`RetryPolicy::retries`] times, then is [`StoreError::Busy`]; an expired token or
-    /// session opens a new connection and retries, once per call; any other database error is
-    /// [`StoreError::Unavailable`], and a [`Fail::Store`] is returned as it is.
+    /// session, or a token refused at `begin` ([`Fail::SignedOut`]), opens a new connection
+    /// and retries, once per call; any other database error is [`StoreError::Unavailable`],
+    /// as is a sign-in the new connection is refused ([`SignInRejected`]), and a
+    /// [`Fail::Store`] is returned as it is.
     ///
     /// The wait and the new session are bounded by the call's `deadline`.
     async fn after(
@@ -1279,11 +1312,14 @@ impl Retries {
         e: Fail,
         deadline: Deadline,
     ) -> StoreResult<()> {
-        let e = match e {
+        let (e, kind) = match e {
             Fail::Store(e) => return Err(e),
-            Fail::Db(e) => e,
+            Fail::SignedOut(e) => (e, ErrorKind::SignedOut),
+            Fail::Db(e) => {
+                let kind = classify(&e);
+                (e, kind)
+            }
         };
-        let kind = classify(&e);
         if matches!(kind, ErrorKind::Conflict) {
             crate::telemetry::attempt(crate::telemetry::StoreEvent::Conflict);
         }
@@ -1305,7 +1341,16 @@ impl Retries {
                 tracing::debug!(generation, "session expired; opening a new one");
                 store.replace(generation, deadline).await.map(drop)
             }
-            ErrorKind::Expired | ErrorKind::Other => Err(unavailable(e)),
+            ErrorKind::SignedOut if !self.renewed => {
+                self.renewed = true;
+                tracing::warn!(
+                    generation,
+                    "the database refused the session's token (was the user defined again?); \
+                     signing in again"
+                );
+                store.replace(generation, deadline).await.map(drop)
+            }
+            ErrorKind::Expired | ErrorKind::SignedOut | ErrorKind::Other => Err(unavailable(e)),
         }
     }
 }
@@ -3348,6 +3393,156 @@ pub(crate) mod tests {
             increment(&store, &attempts, |_| false).await.unwrap();
             assert_eq!(store.generation(), 2);
         });
+    }
+
+    /// What `musterd admin define-users` sends (`crates/musterd/src/admin/define_users.rs`),
+    /// for `server`'s three users, with `musterd`'s password `musterd_password` and the
+    /// others' as they are: every user defined again with `OVERWRITE`.
+    fn define_users_again(server: &ScratchServer, musterd_password: &str) -> String {
+        format!(
+            "DEFINE NAMESPACE IF NOT EXISTS muster; USE NS muster; \
+             DEFINE DATABASE IF NOT EXISTS main STRICT; USE DB main; \
+             DEFINE USER OVERWRITE musterd ON DATABASE PASSWORD '{musterd_password}' \
+             ROLES EDITOR {USER_DURATIONS}; \
+             DEFINE USER OVERWRITE muster_admin ON DATABASE PASSWORD '{}' \
+             ROLES OWNER {USER_DURATIONS}; \
+             DEFINE USER OVERWRITE muster_backup ON DATABASE PASSWORD '{}' \
+             ROLES VIEWER {USER_DURATIONS};",
+            server.muster_admin().unwrap().password,
+            server.muster_backup().unwrap().password,
+        )
+    }
+
+    /// `musterd admin define-users` run while the store is open, as `install-pc.sh` did on
+    /// the PC (issue #131): it defines every user again with the same password, which
+    /// replaces the key their tokens are signed with, so the server refuses the token each
+    /// transaction's session replays before its `begin`. The store signs in again and retries
+    /// the call, once: a write, applied once, whose refused attempt ran nothing, then a read
+    /// and the clock guard on the new session. Before the fix, every call was `Unavailable`
+    /// until `musterd` restarted.
+    #[test]
+    fn a_user_defined_again_signs_in_again_and_retries() {
+        run(|| async {
+            let Some((server, store)) = server_store("1h", SessionPolicy::default()).await else {
+                return;
+            };
+            set_counter(&store, 0).await;
+            let password = server.musterd().unwrap().password.clone();
+            server
+                .sql(&define_users_again(&server, &password))
+                .await
+                .unwrap();
+            let attempts = AtomicU32::new(0);
+            let seen = increment(&store, &attempts, |_| false).await.unwrap();
+            assert_eq!(seen, 0);
+            assert_eq!(store.generation(), 2, "signed in again");
+            assert_eq!(
+                attempts.load(Ordering::SeqCst),
+                1,
+                "the refused attempt ran nothing"
+            );
+            assert_eq!(counter_c(&store).await, 1, "written once");
+            let n = store
+                .read(|tx| async move {
+                    let result = async {
+                        let mut res = tx
+                            .run(Stmt::new("SELECT VALUE n FROM ONLY counter:c"))
+                            .await?;
+                        let n: Option<i64> = res.take(0)?;
+                        Ok(n)
+                    }
+                    .await;
+                    (tx, result)
+                })
+                .await
+                .unwrap();
+            assert_eq!(n, Some(1));
+            assert_eq!(store.check_clock().await.unwrap().generation, 2);
+            // Again: a read is retried the same way, and so is the clock guard.
+            server
+                .sql(&define_users_again(&server, &password))
+                .await
+                .unwrap();
+            assert_eq!(store.check_clock().await.unwrap().generation, 3);
+            server
+                .sql(&define_users_again(&server, &password))
+                .await
+                .unwrap();
+            let n = store
+                .read(|tx| async move {
+                    let result = async {
+                        let mut res = tx
+                            .run(Stmt::new("SELECT VALUE n FROM ONLY counter:c"))
+                            .await?;
+                        let n: Option<i64> = res.take(0)?;
+                        Ok(n)
+                    }
+                    .await;
+                    (tx, result)
+                })
+                .await
+                .unwrap();
+            assert_eq!(n, Some(1));
+            assert_eq!(store.generation(), 4);
+        });
+    }
+
+    /// A user defined again with another password: the new sign-in is refused, so the call is
+    /// `Unavailable`, its source [`SignInRejected`], with nothing written, and the store
+    /// keeps its session. It signs in once per call, and doesn't loop.
+    #[test]
+    fn a_user_defined_again_with_another_password_is_unavailable() {
+        run(|| async {
+            let Some((server, store)) = server_store("1h", SessionPolicy::default()).await else {
+                return;
+            };
+            set_counter(&store, 0).await;
+            server
+                .sql(&define_users_again(&server, "another-password"))
+                .await
+                .unwrap();
+            let attempts = AtomicU32::new(0);
+            for _ in 0..2 {
+                let e = increment(&store, &attempts, |_| false).await.unwrap_err();
+                assert!(SignInRejected::of(&e).is_some(), "{e:?}");
+            }
+            assert_eq!(attempts.load(Ordering::SeqCst), 0, "nothing ran");
+            assert_eq!(store.generation(), 1);
+            // With the password back as the store has it, the next call signs in again.
+            let password = server.musterd().unwrap().password.clone();
+            server
+                .sql(&define_users_again(&server, &password))
+                .await
+                .unwrap();
+            increment(&store, &attempts, |_| false).await.unwrap();
+            assert_eq!(store.generation(), 2);
+            assert_eq!(counter_c(&store).await, 1);
+        });
+    }
+
+    /// Only a `begin` refused with `InvalidAuth` is [`Fail::SignedOut`]: the same refusal
+    /// from a later request, which may come after a write, stays a database error, and any
+    /// other error at `begin` stays [`Fail::Db`].
+    #[test]
+    fn only_a_refused_begin_signs_in_again() {
+        let invalid = || {
+            sdk_error(ErrorDetails::NotAllowed(Some(NotAllowedError::Auth(
+                AuthError::InvalidAuth,
+            ))))
+        };
+        assert!(matches!(Fail::at_begin(invalid()), Fail::SignedOut(_)));
+        assert_eq!(classify(&invalid()), ErrorKind::Other);
+        for details in [
+            ErrorDetails::NotAllowed(Some(NotAllowedError::Auth(AuthError::InvalidPass))),
+            ErrorDetails::NotAllowed(Some(NotAllowedError::Auth(AuthError::TokenExpired))),
+            ErrorDetails::Query(Some(QueryError::TransactionConflict)),
+            ErrorDetails::Internal,
+        ] {
+            assert!(
+                matches!(Fail::at_begin(sdk_error(details.clone())), Fail::Db(_)),
+                "{details:?}"
+            );
+        }
     }
 
     /// The retry on a new session is the same write, so it isn't another first attempt
