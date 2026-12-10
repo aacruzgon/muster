@@ -140,10 +140,21 @@ pub(crate) async fn claim(
     };
     // A claim of the next ready task moves on to the next candidate on each conflict, and
     // tries up to 5 (docs/concurrency.md, step 4); a claim by id has the one retry policy.
-    match request.target {
-        ClaimTarget::Task(_) => store.write_once(ctx, respond, body).await,
-        ClaimTarget::NextReady(_) => store.write_once_next_ready(ctx, respond, body).await,
+    let claimed = match request.target {
+        ClaimTarget::Task(_) => store.write_once(ctx, respond, body).await?,
+        ClaimTarget::NextReady(_) => store.write_once_next_ready(ctx, respond, body).await?,
+    };
+    if let Written::Fresh(claim) = &claimed {
+        if claim.mode == ClaimMode::TakeOverExpired {
+            crate::telemetry::event(crate::telemetry::StoreEvent::Expired(1));
+        }
+        if claim.repeat == Repeat::AlreadyYours {
+            crate::telemetry::event(crate::telemetry::StoreEvent::Renewal(
+                muster_core::RenewMode::Extended,
+            ));
+        }
     }
+    Ok(claimed)
 }
 
 /// [`crate::Store::renew`]: decided by [`decide_renewal`] with the lease the request asks for.
@@ -197,6 +208,31 @@ pub(crate) async fn release(
         .await
 }
 
+/// Joins the active claims to their holders by the agent record's compound key.
+pub(crate) async fn stale_claims(
+    store: &SurrealStore,
+    before: Timestamp,
+) -> StoreResult<Vec<TaskId>> {
+    const STALE: &str = "SELECT key FROM (SELECT record::id(id) AS key, \
+        type::record('agent', string::split(claim.agent, ':')) AS holder \
+        FROM task WHERE status = 'in_progress') \
+        WHERE holder.last_seen = NONE OR holder.last_seen < $now OR holder.retired_at != NONE \
+        ORDER BY key";
+    store
+        .read(|tx| async move {
+            let result = async {
+                let mut res = tx
+                    .run(Stmt::new(STALE).bind(NOW, to_datetime(before)?))
+                    .await?;
+                let rows: Vec<Json> = res.take(0)?;
+                rows.into_iter().map(|row| key_of(&row)).collect()
+            }
+            .await;
+            (tx, result)
+        })
+        .await
+}
+
 /// [`crate::Store::expire_leases`], the reaper's pass: the tasks whose lease ran out by `now`
 /// are listed in one read, then each is read again and decided by [`decide_expiry`] in a
 /// transaction of its own, so one conflict never undoes the pass. A task the decision keeps
@@ -233,7 +269,12 @@ pub(crate) async fn expire_leases(
             })
             .await;
         match one {
-            Ok(found) => ended.extend(found),
+            Ok(found) => {
+                crate::telemetry::event(crate::telemetry::StoreEvent::Expired(u64::from(
+                    found.is_some(),
+                )));
+                ended.extend(found);
+            }
             Err(StoreError::Busy) => {
                 tracing::warn!(task = %id, "the reaper's expiry stayed busy; left for the next pass");
             }

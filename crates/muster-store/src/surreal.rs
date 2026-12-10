@@ -1278,7 +1278,11 @@ impl Retries {
             Fail::Store(e) => return Err(e),
             Fail::Db(e) => e,
         };
-        match classify(&e) {
+        let kind = classify(&e);
+        if matches!(kind, ErrorKind::Conflict) {
+            crate::telemetry::attempt(crate::telemetry::StoreEvent::Conflict);
+        }
+        match kind {
             ErrorKind::Conflict if self.conflicts < self.policy.retries => {
                 self.conflicts += 1;
                 tracing::debug!(conflicts = self.conflicts, "commit conflict; retrying");
@@ -1287,6 +1291,7 @@ impl Retries {
                     return Err(fail_to_store(timed_out(deadline.after)));
                 }
                 tokio::time::sleep_until(wait).await;
+                crate::telemetry::attempt(crate::telemetry::StoreEvent::Retry);
                 Ok(())
             }
             ErrorKind::Conflict => Err(StoreError::Busy),
@@ -1517,7 +1522,11 @@ impl SurrealStore {
         let mut retries = Retries::new(self.shared.options.retry);
         loop {
             let session = self.session(deadline).await?;
-            match session.conn.once(access, deadline, &mut body).await {
+            let result = session.conn.once(access, deadline, &mut body).await;
+            if access == Access::ReadWrite {
+                observe_write_attempt(&result);
+            }
+            match result {
                 Ok(value) => return Ok(value),
                 Err(e) => retries.after(self, session.generation, e, deadline).await?,
             }
@@ -1623,7 +1632,9 @@ impl SurrealStore {
                     };
                     finish(tx, result, Access::ReadWrite).await
                 });
-            match attempt.await {
+            let result = attempt.await;
+            observe_write_attempt(&result);
+            match result {
                 Ok(written) => return Ok(written),
                 Err(e) => retries.after(self, session.generation, e, deadline).await?,
             }
@@ -1631,21 +1642,39 @@ impl SurrealStore {
     }
 }
 
+fn observe_write_attempt<T>(result: &Result<T, Fail>) {
+    let conflicted =
+        matches!(result, Err(Fail::Db(error)) if classify(error) == ErrorKind::Conflict);
+    crate::telemetry::event(crate::telemetry::StoreEvent::WriteAttempt { conflicted });
+}
+
 // ---------------------------------------------------------------------------------------------
 // The Store
 // ---------------------------------------------------------------------------------------------
 
 impl Store for SurrealStore {
+    async fn live_schema_drift(&self) -> StoreResult<Option<Vec<crate::schema::SchemaDifference>>> {
+        crate::telemetry::observe("live_schema_drift", self.schema_drift())
+            .await
+            .map(Some)
+    }
+
+    async fn stale_claims(&self, unseen_since: Timestamp) -> StoreResult<Option<Vec<TaskId>>> {
+        crate::telemetry::observe("stale_claims", claim::stale_claims(self, unseen_since))
+            .await
+            .map(Some)
+    }
+
     async fn ready(&self, query: &ReadyQuery, now: Timestamp) -> StoreResult<Vec<Task>> {
-        read::ready(self, query, now).await
+        crate::telemetry::observe("ready", read::ready(self, query, now)).await
     }
 
     async fn task(&self, id: &TaskId) -> StoreResult<Task> {
-        read::task(self, id).await
+        crate::telemetry::observe("task", read::task(self, id)).await
     }
 
     async fn tasks(&self, filter: &TaskFilter) -> StoreResult<Vec<Task>> {
-        read::tasks(self, filter).await
+        crate::telemetry::observe("tasks", read::tasks(self, filter)).await
     }
 
     async fn search(
@@ -1654,23 +1683,23 @@ impl Store for SurrealStore {
         text: &SearchText,
         limit: NonZeroU32,
     ) -> StoreResult<Vec<SearchHit>> {
-        feed::search(self, project, text, limit).await
+        crate::telemetry::observe("search", feed::search(self, project, text, limit)).await
     }
 
     async fn links(&self, id: &TaskId, depth: NonZeroU32) -> StoreResult<Vec<Link>> {
-        read::links(self, id, depth).await
+        crate::telemetry::observe("links", read::links(self, id, depth)).await
     }
 
     async fn notes(&self, id: &TaskId) -> StoreResult<Vec<Note>> {
-        read::notes(self, id).await
+        crate::telemetry::observe("notes", read::notes(self, id)).await
     }
 
     async fn events(&self, id: &TaskId) -> StoreResult<Vec<HistoryEntry>> {
-        read::events(self, id).await
+        crate::telemetry::observe("events", read::events(self, id)).await
     }
 
     async fn show(&self, id: &TaskId) -> StoreResult<TaskSnapshot> {
-        read::show(self, id).await
+        crate::telemetry::observe("show", read::show(self, id)).await
     }
 
     async fn create_task(
@@ -1679,7 +1708,7 @@ impl Store for SurrealStore {
         task: NewTask,
         respond: Respond<'_, Task>,
     ) -> StoreResult<Written<Task>> {
-        write::create_task(self, ctx, task, respond).await
+        crate::telemetry::observe("create_task", write::create_task(self, ctx, task, respond)).await
     }
 
     async fn edit_task(
@@ -1690,7 +1719,11 @@ impl Store for SurrealStore {
         guard: EditGuard,
         respond: Respond<'_, Task>,
     ) -> StoreResult<Written<Task>> {
-        write::edit_task(self, ctx, id, patch, guard, respond).await
+        crate::telemetry::observe(
+            "edit_task",
+            write::edit_task(self, ctx, id, patch, guard, respond),
+        )
+        .await
     }
 
     async fn link(
@@ -1699,7 +1732,7 @@ impl Store for SurrealStore {
         link: Link,
         respond: Respond<'_, Link>,
     ) -> StoreResult<Written<Link>> {
-        write::link(self, ctx, link, respond).await
+        crate::telemetry::observe("link", write::link(self, ctx, link, respond)).await
     }
 
     async fn unlink(
@@ -1708,7 +1741,7 @@ impl Store for SurrealStore {
         link: Link,
         respond: Respond<'_, ()>,
     ) -> StoreResult<Written<()>> {
-        write::unlink(self, ctx, link, respond).await
+        crate::telemetry::observe("unlink", write::unlink(self, ctx, link, respond)).await
     }
 
     async fn claim(
@@ -1717,7 +1750,7 @@ impl Store for SurrealStore {
         request: ClaimRequest,
         respond: Respond<'_, ClaimGranted>,
     ) -> StoreResult<Written<ClaimGranted>> {
-        claim::claim(self, ctx, request, respond).await
+        crate::telemetry::observe("claim", claim::claim(self, ctx, request, respond)).await
     }
 
     async fn renew(
@@ -1728,7 +1761,15 @@ impl Store for SurrealStore {
         lease: Lease,
         respond: Respond<'_, Renewed>,
     ) -> StoreResult<Written<Renewed>> {
-        claim::renew(self, ctx, task, token, lease, respond).await
+        let renewal = crate::telemetry::observe(
+            "renew",
+            claim::renew(self, ctx, task, token, lease, respond),
+        )
+        .await?;
+        if let Written::Fresh(renewed) = &renewal {
+            crate::telemetry::event(crate::telemetry::StoreEvent::Renewal(renewed.mode));
+        }
+        Ok(renewal)
     }
 
     async fn release(
@@ -1739,7 +1780,11 @@ impl Store for SurrealStore {
         note: Option<NewNote>,
         respond: Respond<'_, Task>,
     ) -> StoreResult<Written<Task>> {
-        claim::release(self, ctx, task, token, note, respond).await
+        crate::telemetry::observe(
+            "release",
+            claim::release(self, ctx, task, token, note, respond),
+        )
+        .await
     }
 
     async fn close(
@@ -1748,7 +1793,7 @@ impl Store for SurrealStore {
         request: CloseRequest,
         respond: Respond<'_, Task>,
     ) -> StoreResult<Written<Task>> {
-        lifecycle::close(self, ctx, request, respond).await
+        crate::telemetry::observe("close", lifecycle::close(self, ctx, request, respond)).await
     }
 
     async fn block(
@@ -1757,7 +1802,7 @@ impl Store for SurrealStore {
         request: BlockRequest,
         respond: Respond<'_, Task>,
     ) -> StoreResult<Written<Task>> {
-        lifecycle::block(self, ctx, request, respond).await
+        crate::telemetry::observe("block", lifecycle::block(self, ctx, request, respond)).await
     }
 
     async fn unblock(
@@ -1766,7 +1811,7 @@ impl Store for SurrealStore {
         task: &TaskId,
         respond: Respond<'_, Task>,
     ) -> StoreResult<Written<Task>> {
-        lifecycle::unblock(self, ctx, task, respond).await
+        crate::telemetry::observe("unblock", lifecycle::unblock(self, ctx, task, respond)).await
     }
 
     async fn reopen(
@@ -1776,7 +1821,7 @@ impl Store for SurrealStore {
         why: String,
         respond: Respond<'_, Task>,
     ) -> StoreResult<Written<Task>> {
-        lifecycle::reopen(self, ctx, task, why, respond).await
+        crate::telemetry::observe("reopen", lifecycle::reopen(self, ctx, task, why, respond)).await
     }
 
     async fn defer(
@@ -1786,7 +1831,7 @@ impl Store for SurrealStore {
         until: Option<Timestamp>,
         respond: Respond<'_, Task>,
     ) -> StoreResult<Written<Task>> {
-        lifecycle::defer(self, ctx, task, until, respond).await
+        crate::telemetry::observe("defer", lifecycle::defer(self, ctx, task, until, respond)).await
     }
 
     async fn add_note(
@@ -1797,15 +1842,21 @@ impl Store for SurrealStore {
         body: String,
         respond: Respond<'_, Note>,
     ) -> StoreResult<Written<Note>> {
-        lifecycle::add_note(self, ctx, task, kind, body, respond).await
+        crate::telemetry::observe(
+            "add_note",
+            lifecycle::add_note(self, ctx, task, kind, body, respond),
+        )
+        .await
     }
 
     async fn expire_leases(&self, now: Timestamp) -> StoreResult<Vec<ExpiredLease>> {
-        claim::expire_leases(self, now).await
+        crate::telemetry::observe("expire_leases", claim::expire_leases(self, now)).await
     }
 
     async fn expire_all(&self, now: Timestamp) -> StoreResult<Vec<ExpiredLease>> {
-        claim::expire_all(self, now).await
+        let expired = crate::telemetry::observe("expire_all", claim::expire_all(self, now)).await?;
+        crate::telemetry::event(crate::telemetry::StoreEvent::Expired(expired.len() as u64));
+        Ok(expired)
     }
 
     async fn changes_since(
@@ -1813,7 +1864,7 @@ impl Store for SurrealStore {
         since: Versionstamp,
         limit: NonZeroU32,
     ) -> StoreResult<Vec<ChangeSet>> {
-        feed::changes_since(self, since, limit).await
+        crate::telemetry::observe("changes_since", feed::changes_since(self, since, limit)).await
     }
 
     async fn deferrals_ended(
@@ -1821,23 +1872,24 @@ impl Store for SurrealStore {
         after: Timestamp,
         until: Timestamp,
     ) -> StoreResult<Vec<TaskId>> {
-        feed::deferrals_ended(self, after, until).await
+        crate::telemetry::observe("deferrals_ended", feed::deferrals_ended(self, after, until))
+            .await
     }
 
     async fn status(&self) -> StoreResult<DatabaseStatus> {
-        read::status(self).await
+        crate::telemetry::observe("status", read::status(self)).await
     }
 
     async fn projects(&self) -> StoreResult<Vec<Project>> {
-        meta::projects(self).await
+        crate::telemetry::observe("projects", meta::projects(self)).await
     }
 
     async fn project(&self, key: &ProjectKey) -> StoreResult<Project> {
-        meta::project(self, key).await
+        crate::telemetry::observe("project", meta::project(self, key)).await
     }
 
     async fn project_for_repo(&self, repo: &RepoMatch) -> StoreResult<Project> {
-        meta::project_for_repo(self, repo).await
+        crate::telemetry::observe("project_for_repo", meta::project_for_repo(self, repo)).await
     }
 
     async fn create_project(
@@ -1847,7 +1899,11 @@ impl Store for SurrealStore {
         name: ProjectName,
         respond: Respond<'_, Project>,
     ) -> StoreResult<Written<Project>> {
-        meta::create_project(self, ctx, key, name, respond).await
+        crate::telemetry::observe(
+            "create_project",
+            meta::create_project(self, ctx, key, name, respond),
+        )
+        .await
     }
 
     async fn map_repo(
@@ -1857,7 +1913,7 @@ impl Store for SurrealStore {
         repo: RepoMatch,
         respond: Respond<'_, Project>,
     ) -> StoreResult<Written<Project>> {
-        meta::map_repo(self, ctx, key, repo, respond).await
+        crate::telemetry::observe("map_repo", meta::map_repo(self, ctx, key, repo, respond)).await
     }
 
     async fn subscribe(
@@ -1866,7 +1922,11 @@ impl Store for SurrealStore {
         subscription: Subscription,
         respond: Respond<'_, Subscription>,
     ) -> StoreResult<Written<Subscription>> {
-        meta::subscribe(self, ctx, subscription, respond).await
+        crate::telemetry::observe(
+            "subscribe",
+            meta::subscribe(self, ctx, subscription, respond),
+        )
+        .await
     }
 
     async fn unsubscribe(
@@ -1876,23 +1936,27 @@ impl Store for SurrealStore {
         project: Option<&ProjectKey>,
         respond: Respond<'_, ()>,
     ) -> StoreResult<Written<()>> {
-        meta::unsubscribe(self, ctx, address, project, respond).await
+        crate::telemetry::observe(
+            "unsubscribe",
+            meta::unsubscribe(self, ctx, address, project, respond),
+        )
+        .await
     }
 
     async fn subscriptions(&self, now: Timestamp) -> StoreResult<Vec<Subscription>> {
-        meta::subscriptions(self, now).await
+        crate::telemetry::observe("subscriptions", meta::subscriptions(self, now)).await
     }
 
     async fn purge_requests(&self, before: Timestamp) -> StoreResult<u64> {
-        request::purge(self, before).await
+        crate::telemetry::observe("purge_requests", request::purge(self, before)).await
     }
 
     async fn retire_agents(&self, before: Timestamp) -> StoreResult<Vec<muster_core::AgentId>> {
-        meta::retire_agents(self, before).await
+        crate::telemetry::observe("retire_agents", meta::retire_agents(self, before)).await
     }
 
     async fn touch_agent(&self, report: AgentReport<'_>, now: Timestamp) -> StoreResult<()> {
-        meta::touch_agent(self, report, now).await
+        crate::telemetry::observe("touch_agent", meta::touch_agent(self, report, now)).await
     }
 }
 
