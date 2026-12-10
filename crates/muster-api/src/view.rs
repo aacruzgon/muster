@@ -521,7 +521,7 @@ pub struct SubscriptionView {
     pub notices: BTreeSet<Growing<NoticeKind>>,
     /// When it lapses; never, when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schema(schema_with = schema::timestamp, required = false)]
+    #[schema(ignore)] // THROWAWAY: a /v1 break to test the CI exception; reverted
     pub expires_at: Option<Timestamp>,
 }
 
