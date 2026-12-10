@@ -1,9 +1,11 @@
 //! The blocking HTTP client of `musterd`'s `/v1` API (docs/cli-and-api.md, "The HTTP
 //! API"; docs/concurrency.md, "Retries and timeouts").
 //!
-//! - **Plain HTTP, no TLS, no proxy:** `musterd` is on the tailnet (docs/topology.md),
-//!   and `HTTP_PROXY` in a worker's environment must not carry the machine token
-//!   somewhere else. Redirects aren't followed, for the same reason.
+//! - **HTTP, HTTPS or a Unix socket, no proxy:** plain HTTP on the tailnet, a VPN or
+//!   loopback; HTTPS through rustls, checked against the operating system's certificate
+//!   store, for a TLS reverse proxy; HTTP over `local` mode's socket (docs/topology.md,
+//!   "Peer-check modes"). `HTTP_PROXY` in a worker's environment must not carry the
+//!   machine token somewhere else. Redirects aren't followed, for the same reason.
 //! - **The CLI does the retrying.** A transport error or a timeout is retried until
 //!   the deadline, and only then is the server unreachable (exit 6). An attempt is
 //!   given 2.5 s, more than the store's own 2 s budget for a call plus the network, so
