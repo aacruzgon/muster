@@ -12,6 +12,7 @@ use muster_core::ExitCode;
 use super::shared::{self, Host};
 use super::{Context, Output};
 use crate::client::ClientError;
+use crate::config::ServerUrl;
 use crate::error::CliError;
 
 const CLI_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -37,7 +38,7 @@ fn execute(ctx: &Context, host: &mut Host<'_>) -> Result<(), CliError> {
     let status = match shared::get::<ServerStatus>(ctx, "/status", &[]) {
         Ok(status) => Some(status),
         Err(error @ CliError::Client(ClientError::Unreachable { .. })) => {
-            let Some(detail) = down_server(ctx.server().as_str()) else {
+            let Some(detail) = down_server(ctx.server()) else {
                 return Err(error);
             };
             return Err(CliError::command(
@@ -175,14 +176,23 @@ fn command(program: &str, args: &[&str]) -> Option<String> {
         .flatten()
 }
 
-fn is_local(server: &str) -> bool {
-    let Some(host) = server.strip_prefix("http://").and_then(|authority| {
-        if let Some(ipv6) = authority.strip_prefix('[') {
-            ipv6.split_once(']').map(|(host, _)| host)
-        } else {
-            authority.split(':').next()
-        }
-    }) else {
+/// Whether `server` is this host: `local` mode's Unix socket, loopback, or one of this
+/// host's own addresses or names.
+fn is_local(server: &ServerUrl) -> bool {
+    if server.socket_path().is_some() {
+        return true;
+    }
+    let Some(host) = server
+        .as_str()
+        .strip_prefix("http://")
+        .and_then(|authority| {
+            if let Some(ipv6) = authority.strip_prefix('[') {
+                ipv6.split_once(']').map(|(host, _)| host)
+            } else {
+                authority.split(':').next()
+            }
+        })
+    else {
         return false;
     };
 
@@ -203,7 +213,7 @@ fn is_local(server: &str) -> bool {
         })
 }
 
-fn down_server(server: &str) -> Option<String> {
+fn down_server(server: &ServerUrl) -> Option<String> {
     if !cfg!(target_os = "linux") || !Path::new("/run/systemd/system").is_dir() || !is_local(server)
     {
         return None;
@@ -294,6 +304,16 @@ fn drift_details(journal: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_unix_socket_and_loopback_are_this_host() {
+        let local = |server: &str| is_local(&server.parse().unwrap());
+        if cfg!(unix) {
+            assert!(local("/home/me/.local/state/musterd/api/musterd.sock"));
+        }
+        assert!(local("http://127.0.0.1:7070"));
+        assert!(local("http://localhost:7070"));
+    }
 
     #[test]
     fn unknown_checks_are_marked_in_human_output_and_kept_in_json() {
