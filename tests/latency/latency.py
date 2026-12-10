@@ -13,9 +13,11 @@ Standard library only. Subcommands:
              sampled from its cgroup (issue #106)
   links      N agents each looping claim, links and unlinks, notes, close, paced to a total
              write rate: how many link writes answer Busy after the store's retries (#105)
+  gaps       claim, note and close by one client with a fixed idle gap before each write
+             (#101): the time of a write that follows the server being idle
   serverlog  musterd's own per-request time from its access log (`latency_us`), by
              command, for the agents a run used: a lower bound on the client's time
-  report     percentiles from the samples files `measure` and `contend` write
+  report     percentiles from the samples files `measure`, `contend` and `gaps` write
 
 Every request goes on a new TCP connection, as each `muster` process opens its own.
 `--pc-ssh` samples the server host's load average and running CI jobs every 10 s during a
@@ -821,6 +823,99 @@ COMMAND_OF = [
 ]
 
 
+# ---- gaps -------------------------------------------------------------------------------
+
+
+def server_times(log_path):
+    """`latency_us` by request id, in ms, from musterd's JSON access log."""
+    times = {}
+    with open(log_path) as f:
+        for line in f:
+            try:
+                fields = json.loads(line).get("fields", {})
+            except ValueError:
+                continue
+            if fields.get("message") == "request" and fields.get("request_id"):
+                times[fields["request_id"]] = int(fields["latency_us"]) / 1000
+    return times
+
+
+def cmd_gaps(args):
+    """One client claims a ready task by id, writes a note on it and closes it with a report,
+    sleeping `gap` ms before each of the three writes, `--cycles` times per gap. A note and a
+    close's report write to full-text indexes; `--plain` leaves both out, so that claim and
+    close write no indexed text."""
+    token = read_token(args.token)
+    gaps = [int(g) for g in args.gaps.split(",")]
+    run_id = time.strftime("%Y%m%dT%H%M%S")
+    agent = f"{args.machine}:gap-{run_id[-6:]}"
+    api = Api(args.server, token, agent)
+    ready = []
+    for p in args.project:
+        st, b, _, _ = api.call("GET", "/ready", query={"project": p, "limit": 1000})
+        if st == 200:
+            ready += [t["id"] for t in b["tasks"]]
+    random.shuffle(ready)
+    if len(ready) < args.cycles * len(gaps):
+        raise SystemExit(f"only {len(ready)} ready tasks; {args.cycles * len(gaps)} needed")
+    ops = ("claim", "close") if args.plain else ("claim", "note", "close")
+    groups = []
+    with open(args.out, "a") as f:
+        for gap in gaps:
+            writes, refused = [], 0  # (op, seconds, exit code, request id)
+
+            def write(op, path, body):
+                time.sleep(gap / 1000)
+                st, b, s, rid = api.call("POST", path, body)
+                writes.append((op, s, exit_code_of(st, b), rid))
+                return st, b
+
+            with Monitor(args.pc_ssh) as mon:
+                t0 = time.time()
+                for _ in range(args.cycles):
+                    tid = ready.pop()
+                    st, b = write("claim", f"/tasks/{tid}/claim", {})
+                    tok = (b or {}).get("token")
+                    if tok is None:
+                        refused += 1
+                        continue
+                    if not args.plain:
+                        write("note", f"/tasks/{tid}/notes", {"kind": "progress", "body": "gap probe"})
+                    close = {"outcome": "done", "token": tok}
+                    if not args.plain:
+                        close["report"] = "gap probe"
+                    write("close", f"/tasks/{tid}/close", close)
+                t1 = time.time()
+            rec = {"kind": "gaps", "run": run_id, "gap_ms": gap, "plain": args.plain,
+                   "agent": agent, "server": args.server, "start": t0, "end": t1,
+                   "conditions": mon.summary(), "claims_refused": refused,
+                   "writes": [{"op": op, "s": s, "code": rc, "request_id": rid}
+                              for op, s, rc, rid in writes]}
+            f.write(json.dumps(rec) + "\n")
+            f.flush()
+            groups.append(rec)
+    # The access log is read once every request is in it: it is written as each answer goes.
+    srv = server_times(args.server_log) if args.server_log else {}
+    for rec in groups:
+        cond = rec["conditions"]
+        flag = "  DIRTY (CI job seen)" if cond["dirty"] else ""
+        print(f"gap {rec['gap_ms']} ms: load mac {cond['mac_load']} pc {cond['pc_load']}, "
+              f"{rec['claims_refused']} claims refused{flag}", flush=True)
+        for op in (*ops, "all"):
+            ok = [w for w in rec["writes"] if w["code"] == 0 and op in ("all", w["op"])]
+            if not ok:
+                continue
+            client = stats_ms([w["s"] for w in ok])
+            line = fmt_row(f"  {op} client", client)
+            served = sorted(srv[w["request_id"]] for w in ok if w["request_id"] in srv)
+            if served:
+                s = {"n": len(served), "p50": pct(served, 50), "p95": pct(served, 95),
+                     "p99": pct(served, 99), "max": served[-1]}
+                slow = sum(x > 100 for x in served), sum(x > 300 for x in served)
+                line += "\n" + fmt_row(f"  {op} server", s, f"  >100 ms {slow[0]}  >300 ms {slow[1]}")
+            print(line, flush=True)
+
+
 def command_of(method, path):
     for m, frag, name in COMMAND_OF:
         if method != m:
@@ -874,6 +969,10 @@ def cmd_report(args):
             if rec["kind"] == "measure":
                 print(fmt_row(f"{rec['command']} via {rec['via']}", rec["stats_ok_ms"],
                               f"  {rec['exit_codes']}  pc {cond['pc_load']}{flag}  [{rec['run']}]"))
+            elif rec["kind"] == "gaps":
+                ok = [w["s"] for w in rec["writes"] if w["code"] == 0]
+                print(fmt_row(f"writes, gap {rec['gap_ms']} ms{' plain' if rec['plain'] else ''}",
+                              stats_ms(ok), f"  pc {cond['pc_load']}{flag}  [{rec['run']}]"))
             else:
                 print(fmt_row(f"claim --next x{rec['claimers']} {rec['via']}", rec["stats_all_ms"],
                               f"  {rec['exit_codes']} >1s {rec['over_1s']}  pc {cond['pc_load']}{flag}"
@@ -985,6 +1084,19 @@ def main():
     p.add_argument("--links", type=int, default=2, help="links per claimed task")
     p.add_argument("--kinds", default="relates_to,blocks", help="link kinds, used in turn")
     p.set_defaults(func=cmd_links)
+
+    p = sub.add_parser("gaps")
+    runs(p)
+    p.add_argument("--gaps", default="0,50,100,200,500,1000,5000",
+                   help="the idle gaps before each write, in ms")
+    p.add_argument("--cycles", type=int, default=40,
+                   help="claim-note-close cycles per gap; each closes a ready task")
+    p.add_argument("--plain", action="store_true",
+                   help="no note and no report: writes that touch no full-text index")
+    p.add_argument("--server-log",
+                   help="musterd's access log, to give each write's server time beside the "
+                        "client's (run on the server host)")
+    p.set_defaults(func=cmd_gaps)
 
     p = sub.add_parser("serverlog")
     p.add_argument("log")
