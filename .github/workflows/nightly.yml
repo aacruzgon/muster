@@ -1,9 +1,9 @@
 # The checks that run on a schedule, never on a pull request: they report on main and block no
 # merge (docs/testing.md, "What runs nightly and weekly"; docs/development/pull-requests.md).
 #
-#   - nightly, 02:30 in Toronto: `cargo deny` against a crates.io index fetched that night, and the
-#     store, server and testkit suites against the newest SurrealDB 4.x release, and the
-#     fault-injection suite on the pinned one;
+#   - nightly, 02:30 in Toronto: `cargo deny` against a crates.io index fetched that night, the
+#     store, server and testkit suites (including the fault-injection suite) against the newest
+#     SurrealDB 4.x release, and the fault-injection suite on the pinned one;
 #   - weekly, Sundays at 02:30: cargo-mutants on muster-core and muster-store, one shard a week.
 #
 # A separate workflow rather than jobs in ci.yml: ci.yml stays the pull request gate, a red
@@ -94,9 +94,10 @@ jobs:
         run: cargo deny --locked --offline check advisories bans licenses sources
 
   # The upgrade matrix's newest-release half (docs/testing.md): the suites that start a server, on
-  # the newest SurrealDB 4.x release instead of the pin. A failure says that release breaks
-  # something Muster relies on, before anyone upgrades to it (docs/versioning.md, "Upgrading
-  # SurrealDB"); the SDK in Cargo.lock stays the pinned one.
+  # the newest SurrealDB 4.x release instead of the pin, including the long concurrency cases and
+  # the fault-injection suite. A failure says that release breaks something Muster relies on,
+  # before anyone upgrades to it (docs/versioning.md, "Upgrading SurrealDB"); the SDK in
+  # Cargo.lock stays the pinned one.
   surrealdb-newest:
     name: surrealdb-newest
     if: github.event.schedule == '30 2 * * *' || inputs.run == 'nightly'
@@ -153,6 +154,7 @@ jobs:
       - name: Store, server and testkit suites
         env:
           MUSTER_CONCURRENCY_LONG: "1"
+          MUSTER_FAULTS: "1"
         run: cargo test --package muster-store --package musterd --package muster-testkit --all-features --locked
 
   # X1's fault-injection suite (docs/testing.md, "Fault injection") on the pinned SurrealDB, as
