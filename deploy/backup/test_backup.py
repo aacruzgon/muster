@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 import json
@@ -16,6 +17,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -503,6 +505,125 @@ class RetentionTests(unittest.TestCase):
             # Retention ran despite the failed daily copy.
             self.assertFalse((export_dir / f"muster-{stale}.manifest.json").exists())
             self.assertFalse((export_dir / f"muster-{stale}.surql.zst.age").exists())
+
+
+class StubSurreal(ThreadingHTTPServer):
+    """The three HTTP routes the script uses. With `busy`, every count finds one more event."""
+
+    def __init__(self, *, busy: bool) -> None:
+        super().__init__(("127.0.0.1", 0), StubSurrealHandler)
+        self.busy = busy
+        self.events = 20
+
+
+class StubSurrealHandler(BaseHTTPRequestHandler):
+    server: StubSurreal
+
+    def do_GET(self) -> None:
+        self._answer(b"surrealdb-4.0.1")
+
+    def do_POST(self) -> None:
+        self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        if self.path == "/signin":
+            self._answer(json.dumps({"token": "stub-token"}).encode())
+            return
+        if self.server.busy:
+            self.server.events += 1
+        results = [[2], [{"n": 10}], [{"n": self.server.events}]]
+        self._answer(json.dumps([{"status": "OK", "result": r} for r in results]).encode())
+
+    def _answer(self, body: bytes) -> None:
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format: str, *args: object) -> None:
+        pass
+
+
+class UnfinishedRunTests(unittest.TestCase):
+    """Runs that take no export, with the script run as the unit runs it.
+
+    SurrealDB and every tool are stubs, so these run everywhere.
+    """
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.export_dir = self.tmp / "exports"
+        self.work = self.tmp / "work"
+        self.work.mkdir()
+        self.manifest = self.export_dir / "muster-20261209T180000Z.manifest.json"
+        self.exports = self.tmp / "exports.log"
+        self.restore_tests = self.tmp / "restore-tests.log"
+        pass_file = self.tmp / "backup.pass"
+        pass_file.write_text("stub-pass\n", encoding="utf-8")
+        os.chmod(pass_file, 0o600)
+        self.env = {
+            "PATH": os.environ["PATH"],
+            "HOME": str(self.tmp),
+            "TMPDIR": str(self.work),
+            "MUSTER_EXPORT_DIR": str(self.export_dir),
+            "MUSTER_BACKUP_PASS_FILE": str(pass_file),
+            "MUSTER_AGE_RECIPIENT": FAKE_RECIPIENT,
+            "MUSTER_DAILY_JSONL": "0",
+            # `surreal export ... DEST`: logs its process id, then writes DEST.
+            "MUSTER_SURREAL_BIN": self._tool(
+                "surreal", f'echo $$ >> "{self.exports}"; for a; do d=$a; done; echo x > "$d"'
+            ),
+            "MUSTER_MUSTERD_BIN": self._tool("musterd", f'echo run >> "{self.restore_tests}"'),
+            # `zstd -q -c SRC` and `age -r KEY -o DEST`.
+            "MUSTER_ZSTD_BIN": self._tool("zstd", 'cat "$3"'),
+            "MUSTER_AGE_BIN": self._tool("age", 'cat > "$4"'),
+        }
+
+    def _tool(self, name: str, body: str) -> str:
+        path = self.tmp / name
+        path.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+        os.chmod(path, 0o755)
+        return str(path)
+
+    def _start(self, *, busy: bool = False) -> subprocess.Popen[str]:
+        server = StubSurreal(busy=busy)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.env["MUSTER_SURREAL_ENDPOINT"] = f"http://127.0.0.1:{server.server_port}"
+        proc = subprocess.Popen(
+            [sys.executable, "-I", str(SCRIPT_PATH), "--now", "2026-12-09T18:00:00Z"],
+            env=self.env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        self.addCleanup(proc.communicate)
+        self.addCleanup(proc.kill)
+        return proc
+
+    def _assert_no_export(self, error_start: str) -> None:
+        manifest = json.loads(self.manifest.read_text(encoding="utf-8"))
+        self.assertEqual(manifest["kind"], "surql")
+        self.assertEqual(manifest["time"], "2026-12-09T18:00:00Z")
+        self.assertEqual(manifest["restore_test"], "not_run")
+        self.assertIsNone(manifest["file"])
+        self.assertIsNone(manifest["sha256"])
+        self.assertTrue(manifest["error"].startswith(error_start), manifest["error"])
+        self.assertEqual([p.name for p in self.export_dir.iterdir()], [self.manifest.name])
+        # No plaintext is left behind.
+        self.assertEqual(list(self.work.iterdir()), [])
+
+    def test_counts_that_never_settle_are_database_busy_not_a_failed_restore_test(self) -> None:
+        proc = self._start(busy=True)
+        _, stderr = proc.communicate(timeout=60)
+        self.assertEqual(proc.returncode, 5, stderr)
+        self.assertIn("muster-backup: database busy, export not taken", stderr)
+        self.assertNotIn("restore-test", stderr)
+        self.assertEqual(len(self.exports.read_text().split()), 3)
+        self.assertFalse(self.restore_tests.exists())
+        self._assert_no_export("database busy, export not taken")
 
 
 class SystemdUnitTests(unittest.TestCase):

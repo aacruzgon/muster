@@ -3,7 +3,10 @@
 
 Steps performed on each run:
   1. Export muster/main as `muster_backup` (database viewer) with `--users false`
-     over HTTP (`http://127.0.0.1:8000`, never `ws://`).
+     over HTTP (`http://127.0.0.1:8000`, never `ws://`). The export is taken only
+     when the schema version and the task and event counts are the same before and
+     after it; if they move on all 3 attempts, the run records a manifest with no
+     file and exits 5, "database busy, export not taken".
   2. Run `musterd admin restore-test` against the plaintext export and its
      preliminary manifest (importing as root into a throwaway in-memory server
      and running `verify`). A failed check leaves previous good exports intact,
@@ -21,6 +24,8 @@ Steps performed on each run:
      plus daily JSONL copies within `MUSTER_RETENTION_DAILY` days. Pre-migration
      exports (`pre-migrate-*.surql`), archives (`archive-*`), directories,
      symlinks and unrelated files are untouched.
+
+Exit status: 0 done, 5 database busy, 1 any other failure.
 """
 
 from __future__ import annotations
@@ -46,6 +51,9 @@ DATABASE = "main"
 BACKUP_USER = "muster_backup"
 PINNED_SURREAL_VERSION = "4.0.1"
 MAX_EXPORT_ATTEMPTS = 3
+EXIT_FAILED = 1
+# The CLI's and `musterd admin`'s "busy" (docs/cli-and-api.md).
+EXIT_BUSY = 5
 
 HOURLY_ARCHIVE_RE = re.compile(r"^muster-(\d{8}T\d{6}Z)\.surql\.zst\.age$")
 HOURLY_MANIFEST_RE = re.compile(r"^muster-(\d{8}T\d{6}Z)\.manifest\.json$")
@@ -57,6 +65,10 @@ AGE_RECIPIENT_RE = re.compile(r"^age1[0-9a-z]{50,}$")
 
 class BackupError(Exception):
     """Any configuration, export, verification, encryption or retention failure."""
+
+
+class DatabaseBusy(BackupError):
+    """The database changed during every export attempt, so no export was taken."""
 
 
 @dataclass(frozen=True)
@@ -762,29 +774,37 @@ def prune_retention(
     return removed
 
 
+def write_no_export_manifest(dest: Path, known: dict[str, object], error: str) -> None:
+    """Records an hour with no export and no restore test, so `muster doctor` can see it."""
+    atomic_write_json(
+        dest,
+        {**known, "restore_test": "not_run", "error": error, "file": None, "sha256": None},
+    )
+
+
 def run_backup(cfg: Config, now: datetime | None = None) -> dict[str, object]:
     """Executes one complete backup run and returns the written hourly manifest."""
     now_utc = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     stamp = format_stamp(now_utc)
     cfg.export_dir.mkdir(parents=True, exist_ok=True)
     os.chmod(cfg.export_dir, 0o700)
+    manifest_dest = cfg.export_dir / f"muster-{stamp}.manifest.json"
+    # What the manifest says, filled in as the run learns it.
+    known: dict[str, object] = {"kind": "surql", "time": format_rfc3339(now_utc)}
 
     password = read_password_file(cfg.pass_file)
-    surreal_version = fetch_surreal_version(cfg.surreal_endpoint)
+    known["surrealdb_version"] = fetch_surreal_version(cfg.surreal_endpoint)
     token = signin_viewer(cfg.surreal_endpoint, password)
 
     work_dir = Path(tempfile.mkdtemp(prefix="muster-backup-"))
     os.chmod(work_dir, 0o700)
     try:
         export_path = work_dir / "export.surql"
-        schema_version = 0
-        tasks = 0
-        events = 0
         for attempt in range(1, MAX_EXPORT_ATTEMPTS + 1):
             before = query_counts(cfg.surreal_endpoint, token)
             run_surreal_export(cfg, password, export_path)
             after = query_counts(cfg.surreal_endpoint, token)
-            schema_version, tasks, events = after
+            known.update(zip(("schema_version", "tasks", "events"), after))
             if before == after:
                 break
             if attempt < MAX_EXPORT_ATTEMPTS:
@@ -793,20 +813,21 @@ def run_backup(cfg: Config, now: datetime | None = None) -> dict[str, object]:
                     f"retrying ({attempt}/{MAX_EXPORT_ATTEMPTS})",
                     file=sys.stderr,
                 )
+        else:
+            # An export taken while the counts moved can't be checked against them: its
+            # restore test would fail on a likely good export.
+            reason = (
+                "database busy, export not taken: the task and event counts moved "
+                f"during all {MAX_EXPORT_ATTEMPTS} attempts"
+            )
+            write_no_export_manifest(manifest_dest, known, reason)
+            raise DatabaseBusy(reason)
 
-        prelim_manifest: dict[str, object] = {
-            "kind": "surql",
-            "time": format_rfc3339(now_utc),
-            "surrealdb_version": surreal_version,
-            "schema_version": schema_version,
-            "tasks": tasks,
-            "events": events,
-        }
+        prelim_manifest = dict(known)
         prelim_path = work_dir / "manifest.json"
         atomic_write_json(prelim_path, prelim_manifest)
 
         passed, test_output = run_restore_test(cfg, export_path, prelim_path)
-        manifest_dest = cfg.export_dir / f"muster-{stamp}.manifest.json"
         if not passed:
             failed_manifest: dict[str, object] = {
                 **prelim_manifest,
@@ -879,9 +900,12 @@ def main(argv: list[str] | None = None) -> int:
         cfg = load_config()
         now = parse_utc_timestamp(args.now) if args.now else None
         manifest = run_backup(cfg, now=now)
+    except DatabaseBusy as err:
+        print(f"muster-backup: {err}", file=sys.stderr)
+        return EXIT_BUSY
     except BackupError as err:
         print(f"muster-backup: {err}", file=sys.stderr)
-        return 1
+        return EXIT_FAILED
     print(
         f"muster-backup: ok {manifest['file']} "
         f"(schema {manifest['schema_version']}, "
