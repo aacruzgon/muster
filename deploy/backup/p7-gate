@@ -1,0 +1,118 @@
+#!/usr/bin/python3 -I
+"""The PC's end of the P7 copy job's SSH key: all that key can do there
+(docs/security.md, "The P7 copy job"; install in docs/runbook.md).
+
+deploy/install-pc.sh puts it at /opt/muster/p7-gate, and the key's line in
+~/.ssh/authorized_keys makes it the key's forced command:
+
+  restrict,command="/opt/muster/p7-gate" ssh-ed25519 AAAA... muster-p7
+
+sshd then runs it whatever the client asked for, and passes what was asked for in
+SSH_ORIGINAL_COMMAND. Three requests are answered, and every other one is refused:
+
+  list          the names of the backups, their manifests and the event archives
+  get NAME      one of those files
+  put-receipt   replaces the receipt `musterd` reads with the JSON object on stdin
+
+Nothing in a request reaches a shell. The export directory also holds the plaintext
+pre-migrate exports, which are never listed or sent: only encrypted files and manifests are.
+
+The export directory is ~/.local/share/muster/exports. If backup.env's MUSTER_EXPORT_DIR
+says otherwise, name it in the key's line: command="/opt/muster/p7-gate /the/directory".
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import stat
+import sys
+import tempfile
+
+BACKUP_RE = re.compile(
+    r"muster-[0-9]{8}T[0-9]{6}Z\.(manifest\.json|surql\.zst\.age)"
+    r"|muster-daily-[0-9]{8}\.(manifest\.json|jsonl\.zst\.age)"
+    r"|archive-[A-Za-z0-9._-]+\.(manifest\.json|age)"
+)
+# A receipt is a few hundred bytes, a few thousand with a failed drill's detail.
+MAX_RECEIPT = 64 * 1024
+
+
+class Refused(Exception):
+    pass
+
+
+def list_backups(exports: str) -> None:
+    for name in sorted(os.listdir(exports)):
+        if BACKUP_RE.fullmatch(name):
+            print(name)
+
+
+def send(exports: str, name: str) -> None:
+    if not BACKUP_RE.fullmatch(name):
+        raise Refused(f"not a backup's name: {name[:200]!r}")
+    # A symlink with a backup's name could point anywhere. O_NONBLOCK: opening a FIFO
+    # mustn't wait for its writer.
+    fd = os.open(os.path.join(exports, name), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as source:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise Refused(f"not a file: {name}")
+        shutil.copyfileobj(source, sys.stdout.buffer, 1 << 20)
+
+
+def put_receipt(receipt: str) -> None:
+    data = sys.stdin.buffer.read(MAX_RECEIPT + 1)
+    if len(data) > MAX_RECEIPT:
+        raise Refused(f"a receipt is at most {MAX_RECEIPT} bytes")
+    # A transfer that was cut short isn't a whole object, so it never replaces a receipt.
+    try:
+        whole = isinstance(json.loads(data.decode("utf-8")), dict)
+    except (ValueError, RecursionError):
+        whole = False
+    if not whole:
+        raise Refused("the receipt isn't a JSON object")
+    parent = os.path.dirname(receipt)
+    os.makedirs(parent, mode=0o700, exist_ok=True)
+    # mkstemp makes it mode 600.
+    fd, partial = tempfile.mkstemp(prefix=".p7-receipt.", suffix=".partial", dir=parent)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(partial, receipt)
+    except BaseException:
+        os.unlink(partial)
+        raise
+
+
+def main(argv: list[str]) -> int:
+    home = os.environ["HOME"]
+    exports = argv[0] if argv else os.path.join(home, ".local/share/muster/exports")
+    receipt = os.path.join(home, ".local/state/musterd/p7-receipt.json")
+    request = os.environ.get("SSH_ORIGINAL_COMMAND", "")
+    try:
+        if request == "list":
+            list_backups(exports)
+        elif request.startswith("get "):
+            send(exports, request[len("get ") :])
+        elif request == "put-receipt":
+            put_receipt(receipt)
+        else:
+            raise Refused(
+                f"this key can only list, get a backup and put-receipt, not {request[:200]!r}"
+            )
+        sys.stdout.flush()
+    except Refused as err:
+        print(f"p7-gate: refused: {err}", file=sys.stderr)
+        return 126
+    except OSError as err:
+        print(f"p7-gate: {err}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
