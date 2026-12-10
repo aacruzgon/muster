@@ -152,6 +152,7 @@ Decided by the user on 2026-11-26 ([ADR 0007](decisions/0007-muster-outside-this
 
 **Gate 3 passes** when one real project has run end to end with three workers across both machines, and one real project has run on a single machine in `local` mode under `muster run`, with no Rex and no Tailscale ([Muster without Rex](without-rex.md)). K12, K13 and D7 are merged before it passes: `/v1` ships at Gate 3 ([Versioning](versioning.md#cli-and-server-compatibility), [ADR 0007](decisions/0007-muster-outside-this-setup.md)).
 
+- [ ] When Gate 3 passes, remove the `breaking` exception from the `openapi` job in [`ci.yml`](../.github/workflows/ci.yml): the block marked "Until Gate 3" and the label handling its comment lists, so that from then on oasdiff fails every break in `/v1` ([Versioning](versioning.md#cli-and-server-compatibility)), and drop it from [Pull requests and CI](development/pull-requests.md#ci) and Versioning.
 - [ ] When Gate 3 passes, change both `phase: 3` labels in [`dependabot.yml`](../.github/dependabot.yml) to `phase: 4`.
 
 **Revisited at Gate 3** (decided 2026-11-26): whether to add a watchdog outside `musterd` for a `musterd` that is down, such as a systemd `OnFailure=` unit or a timer on another host that runs `muster doctor` and tells someone. The health timer can't report its own outage (status 78, `243/CREDENTIALS`), and agents meet it as exit 6 within 3 seconds (N7); none is added before then ([Operations](operations.md#the-health-timer), [Risks](risks.md#open-questions)).
