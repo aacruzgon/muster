@@ -42,9 +42,9 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use jiff::Timestamp;
 use muster_core::{
-    ClaimToken, ClockCheck, HistoryEntry, InvariantViolation, Lease, Link, Note, NoteKind, Project,
-    ProjectKey, ProjectName, RepoMatch, SearchText, Subscription, Task, TaskId, Versionstamp,
-    check_clock,
+    ClaimToken, ClockCheck, EventId, HistoryEntry, InvariantViolation, Lease, Link, Note, NoteKind,
+    Project, ProjectKey, ProjectName, RepoMatch, SearchText, Subscription, Task, TaskId,
+    Versionstamp, check_clock,
 };
 use surrealdb::Surreal;
 use surrealdb::engine::any::{self, Any};
@@ -54,10 +54,11 @@ use surrealdb::types::{AuthError, Datetime, NotAllowedError, QueryError, Surreal
 use tokio::time::{Instant, timeout, timeout_at};
 
 use crate::{
-    AgentReport, BlockRequest, ChangeSet, ClaimGranted, ClaimRequest, CloseRequest, DatabaseStatus,
-    EditGuard, ExpiredLease, ExportSnapshot, NewNote, NewTask, ReadyQuery, Renewed, Respond,
-    SearchHit, Store, StoreError, StoreResult, TaskFilter, TaskPatch, TaskSnapshot, WriteContext,
-    Written, claim, export, feed, lifecycle, meta, read, request, write,
+    AgentReport, ArchivableEvents, BlockRequest, ChangeSet, ClaimGranted, ClaimRequest,
+    CloseRequest, DatabaseStatus, EditGuard, ExpiredLease, ExportSnapshot, NewNote, NewTask,
+    ReadyQuery, Renewed, Respond, SearchHit, Store, StoreError, StoreResult, TaskFilter, TaskPatch,
+    TaskSnapshot, WriteContext, Written, archive, claim, export, feed, lifecycle, meta, read,
+    request, write,
 };
 
 /// The machine recorded on events `musterd` makes itself, with no request behind them: the
@@ -1675,6 +1676,18 @@ impl Store for SurrealStore {
 
     async fn export(&self) -> StoreResult<ExportSnapshot> {
         export::export(self).await
+    }
+
+    async fn archivable_events(
+        &self,
+        now: Timestamp,
+        limit: NonZeroU32,
+    ) -> StoreResult<ArchivableEvents> {
+        archive::archivable_events(self, now, limit).await
+    }
+
+    async fn delete_archived_events(&self, now: Timestamp, ids: &[EventId]) -> StoreResult<u64> {
+        archive::delete_archived_events(self, now, ids).await
     }
 
     async fn create_task(
