@@ -202,6 +202,8 @@ fn old_rank(found: BTreeMap<TaskId, Found>, limit: usize) -> Vec<(SearchHit, f64
 tokio::task_local! {
     /// The rows of each field's response a search read, in order, while a test watches.
     pub(super) static RESPONSES: RefCell<Vec<usize>>;
+    /// The `TIMEOUT` each field's statement was sent with, in order, while a test watches.
+    pub(super) static BOUNDS: RefCell<Vec<Duration>>;
 }
 
 /// The hits [`ranked`] returns for `text`, with their scores, read as [`search`] reads them.
@@ -211,10 +213,10 @@ async fn new_scores(
     text: &SearchText,
     limit: NonZeroU32,
 ) -> Vec<(SearchHit, f64)> {
-    let bound = store.transaction_timeout();
+    let deadline = CallDeadline::starting_now(store.transaction_timeout());
     store
         .read(|tx| async move {
-            let result = ranked(&tx, project, text, limit, bound).await;
+            let result = ranked(&tx, project, text, limit, deadline).await;
             (tx, result)
         })
         .await
@@ -482,8 +484,8 @@ fn the_search_answers_as_the_per_word_reads_did() {
 }
 
 /// Each field's statement reads through its full-text index, a project's through its index range
-/// too, scans no table and carries the store call's bound (`TIMEOUT`); the server stops it
-/// there. A search sends them one request at a time, so `musterd` holds one field's rows at once.
+/// too, scans no table and carries the time left of the store call's deadline (`TIMEOUT`); the
+/// server stops it there, and the call ends as the deadline ends it. A search sends them one request at a time, so `musterd` holds one field's rows at once.
 #[test]
 fn a_search_reads_each_field_through_its_index_one_response_at_a_time() {
     run(|| async {
@@ -532,21 +534,55 @@ fn a_search_reads_each_field_through_its_index_one_response_at_a_time() {
                     .bind(WORD, "relay".to_owned());
                 let refused = conn.run(bounded).await.unwrap_err().to_string();
                 assert!(refused.contains("timeout"), "{context}: {refused}");
+
+                // Stopped there, it ends the store call as the call's own deadline does.
+                let deadline = CallDeadline {
+                    until: std::time::Instant::now(),
+                    after: bound,
+                };
+                assert_eq!(deadline.left(), LEAST_BOUND);
+                let stopped = store
+                    .read(|tx| async move {
+                        let mut projects = Projects::default();
+                        let stmt = field_statement(field, project, Duration::from_nanos(1))
+                            .bind(WORD, "relay".to_owned());
+                        let result = field_hits(&tx, &mut projects, stmt, field, deadline).await;
+                        (tx, result)
+                    })
+                    .await;
+                assert!(
+                    matches!(&stopped, Err(StoreError::Unavailable(source))
+                        if source.downcast_ref::<crate::TransactionTimedOut>()
+                            == Some(&crate::TransactionTimedOut { after: bound })),
+                    "{context}: {stopped:?}"
+                );
             }
         }
 
         // A search of two words, at a limit of three, asks for each field in a request of its
         // own: the analysis, then six responses, one per word and field, each read and folded
-        // before the next.
+        // before the next. Each statement's bound is the time left of the call's one deadline,
+        // not a whole deadline of its own: the six share it.
         let text = SearchText::new("relay the").unwrap();
-        let (hits, responses) = RESPONSES
+        let (hits, responses, bounds) = RESPONSES
             .scope(RefCell::new(Vec::new()), async {
-                let hits = store.search(None, &text, NonZeroU32::new(3).unwrap()).await;
-                (hits, RESPONSES.with(|sizes| sizes.borrow().clone()))
+                BOUNDS
+                    .scope(RefCell::new(Vec::new()), async {
+                        let hits = store.search(None, &text, NonZeroU32::new(3).unwrap()).await;
+                        let responses = RESPONSES.with(|sizes| sizes.borrow().clone());
+                        (hits, responses, BOUNDS.with(|b| b.borrow().clone()))
+                    })
+                    .await
             })
             .await;
         assert_eq!(hits.unwrap().len(), 3);
         assert_eq!(responses.len(), 6, "{responses:?}");
         assert!(responses.iter().sum::<usize>() > 3 * 10, "{responses:?}");
+        assert_eq!(bounds.len(), 6, "{bounds:?}");
+        assert!(bounds[0] < bound, "{bounds:?}");
+        assert!(
+            bounds.windows(2).all(|pair| pair[1] < pair[0]),
+            "{bounds:?}"
+        );
     });
 }

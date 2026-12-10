@@ -295,7 +295,7 @@ pub struct TransactionTimedOut {
     pub after: Duration,
 }
 
-fn timed_out(after: Duration) -> Fail {
+pub(crate) fn timed_out(after: Duration) -> Fail {
     Fail::Store(StoreError::Unavailable(Box::new(TransactionTimedOut {
         after,
     })))

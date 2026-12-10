@@ -18,7 +18,8 @@
 //! are compact (a task's project key, its number and the field's score). Each response is
 //! folded into a small map of the tasks every word so far found before the next is asked for,
 //! and only the top `limit` are ranked and named at the end, so `musterd` holds one field's
-//! rows and a few bytes a candidate, not every hit of every word as decoded records (#122).
+//! rows and a few dozen bytes a candidate, not every hit of every word as decoded records
+//! (#122).
 //! One field per statement, and not `title @1@ $word OR body @2@ $word`: 4.0.1 scores a row
 //! the `OR` matched through one field by the other field's partial match too, so for a word the
 //! analyzer splits, such as `p0-2`, a body holding only `p` would count as matched and add to
@@ -28,6 +29,7 @@
 use core::num::NonZeroU32;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::time::Instant;
 
 use jiff::Timestamp;
 use muster_core::{
@@ -37,11 +39,15 @@ use muster_core::{
 use serde::Deserialize;
 use serde::de::IntoDeserializer;
 use serde::de::value::Error as WireError;
-use surrealdb::types::{Array, Datetime, Number, RecordId, RecordIdKey, SurrealValue, Value};
+use surrealdb::types::{
+    Array, Datetime, Number, QueryError, RecordId, RecordIdKey, SurrealValue, Value,
+};
 
 use crate::meta::known_project;
 use crate::read::stored_actor;
-use crate::surreal::{Fail, FeedTable, Param, Stmt, SurrealStore, Tx, from_datetime, to_datetime};
+use crate::surreal::{
+    Fail, FeedTable, Param, Stmt, SurrealStore, Tx, from_datetime, timed_out, to_datetime,
+};
 use crate::{ChangeSet, SearchHit, StoreError, StoreResult};
 
 #[cfg(test)]
@@ -109,9 +115,52 @@ fn task_bound(project: &ProjectKey, number: i64) -> RecordId {
 /// Each word as the `words` analyzer reads it: its terms.
 const ANALYZE: &str = "RETURN array::map($words, |$word| search::analyze('words', $word))";
 
-/// A field's statement bounds itself on the server by the store call's deadline: cancelling a
-/// transaction that ran out of time doesn't stop a statement SurrealDB is still running.
+/// A field's statement bounds itself on the server by the time left before the store call's
+/// deadline: cancelling a transaction that ran out of time doesn't stop a statement SurrealDB is
+/// still running.
 const BOUND: Param = Param::new("bound");
+
+/// The least a statement is given, so that a call at its deadline still sends a positive
+/// `TIMEOUT` (which SurrealDB refuses at once) and never one of zero.
+const LEAST_BOUND: Duration = Duration::from_millis(1);
+
+/// The store call's deadline as a search's field statements see it.
+#[derive(Debug, Clone, Copy)]
+struct CallDeadline {
+    /// No later than the store's own deadline for the call.
+    until: Instant,
+    /// The store call's timeout ([`SurrealStore::transaction_timeout`]).
+    after: Duration,
+}
+
+impl CallDeadline {
+    /// Taken before the call starts, so `until` comes no later than the store's deadline.
+    fn starting_now(after: Duration) -> Self {
+        Self {
+            until: Instant::now() + after,
+            after,
+        }
+    }
+
+    /// The time left, at least [`LEAST_BOUND`]: a field statement's `TIMEOUT`, so that the
+    /// statements of a search share the call's deadline instead of each getting all of it.
+    fn left(self) -> Duration {
+        self.until
+            .saturating_duration_since(Instant::now())
+            .max(LEAST_BOUND)
+    }
+
+    /// A statement the server stopped at its `TIMEOUT` ends the call as the store's own
+    /// deadline does ([`crate::TransactionTimedOut`]); any other failure is left as it is.
+    fn stopped(self, e: Fail) -> Fail {
+        match e {
+            Fail::Db(e) if matches!(e.query_details(), Some(QueryError::TimedOut { .. })) => {
+                timed_out(self.after)
+            }
+            e => e,
+        }
+    }
+}
 const WORD: Param = Param::new("word");
 
 // One word's matches in one field, a statement and a request each, in `SearchField`'s order:
@@ -215,8 +264,13 @@ async fn field_hits(
     projects: &mut Projects,
     stmt: Stmt,
     field: SearchField,
+    deadline: CallDeadline,
 ) -> Result<HashMap<Key, f64>, Fail> {
-    let rows: Vec<Value> = tx.run(stmt).await?.take(0)?;
+    let rows: Vec<Value> = tx
+        .run(stmt)
+        .await
+        .map_err(|e| deadline.stopped(e))?
+        .take(0)?;
     #[cfg(test)]
     let _ = search_tests::RESPONSES.try_with(|sizes| sizes.borrow_mut().push(rows.len()));
     let mut hits = HashMap::with_capacity(rows.len());
@@ -238,24 +292,28 @@ async fn field_hits(
 /// most `limit`, each with its score: [`search`]'s answer.
 ///
 /// Each word is read field by field, a response each, and folded into a map of the tasks every
-/// word so far found, a few bytes a task, before the next is asked for: the first word's tasks
-/// enter it, a later word's add to those already in it, and a task a word didn't find leaves it.
+/// word so far found, a few dozen bytes a task, before the next is asked for: the first word's
+/// tasks enter it, a later word's add to those already in it, and a task a word didn't find
+/// leaves it.
 /// A task's scores are added as the per-word reads added them, title, body and best note for the
 /// first word, then the second's, so the sums are the same bit for bit. Only the top `limit`
-/// are then sorted and named.
+/// are then sorted and named. Each statement's `TIMEOUT` is the time `deadline` leaves.
 async fn ranked(
     tx: &Tx,
     project: Option<&ProjectKey>,
     text: &SearchText,
     limit: NonZeroU32,
-    bound: Duration,
+    deadline: CallDeadline,
 ) -> Result<Vec<(SearchHit, f64)>, Fail> {
     let mut projects = Projects::default();
     let mut found: HashMap<Key, Found> = HashMap::new();
     for (word, asked) in words(tx, text).await?.into_iter().enumerate() {
         for (bit, field) in FIELDS.into_iter().enumerate() {
+            let bound = deadline.left();
+            #[cfg(test)]
+            let _ = search_tests::BOUNDS.try_with(|bounds| bounds.borrow_mut().push(bound));
             let stmt = field_statement(field, project, bound).bind(WORD, asked.clone());
-            for (task, score) in field_hits(tx, &mut projects, stmt, field).await? {
+            for (task, score) in field_hits(tx, &mut projects, stmt, field, deadline).await? {
                 let so_far = if word == 0 {
                     found.entry(task).or_default()
                 } else if let Some(so_far) = found.get_mut(&task) {
@@ -357,14 +415,14 @@ pub(crate) async fn search(
     text: &SearchText,
     limit: NonZeroU32,
 ) -> StoreResult<Vec<SearchHit>> {
-    let bound = store.transaction_timeout();
+    let deadline = CallDeadline::starting_now(store.transaction_timeout());
     store
         .read(|tx| async move {
             let result = async {
                 if let Some(project) = project {
                     known_project(&tx, project).await?;
                 }
-                let hits = ranked(&tx, project, text, limit, bound).await?;
+                let hits = ranked(&tx, project, text, limit, deadline).await?;
                 Ok(hits.into_iter().map(|(hit, _)| hit).collect())
             }
             .await;
