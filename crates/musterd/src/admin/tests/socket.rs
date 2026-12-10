@@ -157,7 +157,21 @@ async fn a_live_socket_is_refused_even_when_the_lock_is_free() {
     assert_eq!(error.exit_code(), ExitCode::BadInput);
     assert!(error.to_string().contains("its lock was free"), "{error}");
 
-    for command in [Admin::Migrate, Admin::ExpireAll { direct: true }] {
+    let ids_file = rig.dir.path().join("ids.json");
+    fs::write(&ids_file, r#"["ev1"]"#).unwrap();
+    for command in [
+        Admin::Migrate,
+        Admin::ExpireAll { direct: true },
+        Admin::ArchiveEvents(ArchiveEventsCommand::Select {
+            out: rig.dir.path().join("selected.jsonl"),
+            limit: NonZeroU32::new(1).unwrap(),
+            direct: true,
+        }),
+        Admin::ArchiveEvents(ArchiveEventsCommand::Delete {
+            ids_file,
+            direct: true,
+        }),
+    ] {
         let error = rig.run(command).await.err();
         assert!(
             matches!(&error, AdminError::Socket(SocketError::SocketInUse(socket)) if *socket == path),
