@@ -26,8 +26,8 @@
 //!
 //! Outermost first: a request id (`X-Request-Id`, set if absent and echoed), one access log
 //! line per request, the version headers (`Muster-API-Version`, `Muster-Schema-Version`,
-//! `Muster-Min-CLI-Version`) on every response, and [`auth::authenticate`] (the Tailscale
-//! peer on every request, the machine token off the health checks). Every error is
+//! `Muster-Min-CLI-Version`) on every response, and [`auth::authenticate`] (the peer check
+//! in Tailscale mode and the machine token off the health checks). Every error is
 //! `application/problem+json` ([`error::ApiError`]).
 
 pub mod admin;
@@ -596,8 +596,8 @@ impl<S> AppState<S> {
 /// The whole server as a router, with no socket: the `/v1` routes ([`routes::router`]),
 /// `/v1/doctor` ([`doctor::router`]), `/v1/stream` ([`stream::router`]), `/metrics`
 /// ([`metrics::router`]), the health checks, the problem fallbacks and the layers of the
-/// request path, `metrics::layer` among them. It needs the request's peer address in its
-/// extensions (`ConnectInfo<SocketAddr>`), which [`serve`] supplies; a test inserts it.
+/// request path, `metrics::layer` among them. In Tailscale mode, it needs the request's
+/// peer address in its extensions (`ConnectInfo<SocketAddr>`), which [`serve`] supplies.
 pub fn router<S, W>(state: AppState<S>, auth: Arc<Auth<W>>) -> Router
 where
     S: Store + 'static,
@@ -655,7 +655,7 @@ where
     .await
 }
 
-/// Binds the configured address and serves over `store` until `SIGTERM` or `SIGINT`, with
+/// Binds the configured listeners and serves over `store` until `SIGTERM` or `SIGINT`, with
 /// the background tasks beside it from the start: the admin socket
 /// ([`admin::serve_socket`]), the reaper ([`reaper::run`]), the cleanup ([`cleanup::run`])
 /// and the notifier ([`notifier::run`]). They are dropped when the API stops; any of them
@@ -673,12 +673,7 @@ where
     S: Store + 'static,
     W: WhoIs + 'static,
 {
-    let auth = Arc::new(Auth::new(
-        whois,
-        &config.allowed_peers,
-        config.bind,
-        Arc::new(tokens),
-    ));
+    let auth = Arc::new(Auth::for_config(whois, &config, Arc::new(tokens)));
     let state = AppState::new(store, config);
     prepare_to_serve(&state).await;
     let admin = admin::serve_socket(state.clone(), Arc::clone(auth.tokens()));
@@ -703,12 +698,7 @@ where
     S: Store + 'static,
     W: WhoIs + 'static,
 {
-    let auth = Arc::new(Auth::new(
-        whois,
-        &config.allowed_peers,
-        config.bind,
-        Arc::new(tokens),
-    ));
+    let auth = Arc::new(Auth::for_config(whois, &config, Arc::new(tokens)));
     let state = AppState::new(store, config);
     tokio::select! {
         () = prepare_to_serve(&state) => {}
@@ -724,18 +714,12 @@ where
     W: WhoIs + 'static,
     A: Future<Output = anyhow::Result<()>>,
 {
-    let bind = state.config().bind;
     let metrics = Arc::clone(state.metrics());
     let reaper = Box::pin(metrics.observe_store(reaper::run(state.clone())));
     let cleanup = Box::pin(metrics.observe_store(cleanup::run(state.clone())));
     let notifier = metrics.observe_store(notifier::run(state.clone()));
     let admin = Box::pin(metrics.observe_store(admin));
-    let api = async move {
-        let listener = bind_listener(bind, Retry::for_platform(), Backoff::DEFAULT).await?;
-        tracing::info!(address = %bind, "listening");
-        serve(listener, state, auth, shutdown_signal()).await?;
-        anyhow::Ok(())
-    };
+    let api = Box::pin(serve_api(state, auth, shutdown_signal()));
     tokio::select! {
         served = api => served?,
         () = metrics::sample(Arc::clone(&metrics)) => unreachable!("metrics sampler stopped"),
@@ -745,6 +729,71 @@ where
         ended = notifier => return Err(stopped("the notifier", ended)),
     }
     tracing::info!("stopped");
+    Ok(())
+}
+
+/// Binds the validated TCP address and/or Unix socket before serving either listener.
+async fn serve_api<S, W>(
+    state: AppState<S>,
+    auth: Arc<Auth<W>>,
+    shutdown: impl Future<Output = ()> + Send,
+) -> anyhow::Result<()>
+where
+    S: Store + 'static,
+    W: WhoIs + 'static,
+{
+    let peer_check = &state.config().peer_check;
+    let unix = if let Some(path) = peer_check.socket() {
+        Some(admin::bind_api(path).await?)
+    } else {
+        None
+    };
+    let tcp = if let Some(addr) = peer_check.bind() {
+        let listener =
+            bind_validated_with(addr, Retry::for_platform(), Backoff::DEFAULT, bind_once).await?;
+        tracing::info!(address = %addr, "listening");
+        Some(listener)
+    } else {
+        None
+    };
+
+    // The same shutdown signal drains both listeners, including when they start together.
+    let (stop, mut tcp_stop) = tokio::sync::watch::channel(());
+    let mut unix_stop = stop.subscribe();
+    let app = router(state, auth);
+    let tcp = async {
+        if let Some(listener) = tcp {
+            axum::serve(
+                listener,
+                app.clone()
+                    .into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                let _ = tcp_stop.changed().await;
+            })
+            .await?;
+        }
+        io::Result::Ok(())
+    };
+    let unix = async {
+        if let Some(listener) = unix {
+            axum::serve(listener, app.clone())
+                .with_graceful_shutdown(async move {
+                    let _ = unix_stop.changed().await;
+                })
+                .await?;
+        }
+        io::Result::Ok(())
+    };
+    let serve = async { tokio::try_join!(tcp, unix).map(|_| ()) };
+    tokio::pin!(serve);
+    tokio::select! {
+        result = &mut serve => result?,
+        () = shutdown => {
+            let _ = stop.send(());
+            serve.await?;
+        }
+    }
     Ok(())
 }
 
@@ -990,6 +1039,16 @@ fn bind_once(addr: SocketAddrV4) -> io::Result<std::net::TcpListener> {
     #[cfg(target_os = "linux")]
     socket.set_freebind_v4(true)?;
     socket.bind(&addr.into())?;
+    // Some nonzero IPv4 addresses can have wildcard binding semantics on Linux.
+    if socket
+        .local_addr()?
+        .as_socket_ipv4()
+        .is_some_and(|local| local.ip().is_unspecified())
+    {
+        return Err(io::Error::other(
+            "the bind resolved to the wildcard address",
+        ));
+    }
     socket.listen(1024)?;
     socket.set_nonblocking(true)?;
     Ok(socket.into())
@@ -1014,9 +1073,18 @@ async fn bind_with(
     addr: SocketAddrV4,
     retry: Retry,
     backoff: Backoff,
-    mut attempt: impl FnMut(SocketAddrV4) -> io::Result<std::net::TcpListener>,
+    attempt: impl FnMut(SocketAddrV4) -> io::Result<std::net::TcpListener>,
 ) -> Result<TcpListener, BindError> {
     check_bind_address(*addr.ip())?;
+    bind_validated_with(addr, retry, backoff, attempt).await
+}
+
+async fn bind_validated_with(
+    addr: SocketAddrV4,
+    retry: Retry,
+    backoff: Backoff,
+    mut attempt: impl FnMut(SocketAddrV4) -> io::Result<std::net::TcpListener>,
+) -> Result<TcpListener, BindError> {
     let mut wait = backoff.first;
     loop {
         match attempt(addr).and_then(TcpListener::from_std) {

@@ -29,42 +29,104 @@ const P7_RECEIPT: &str = ".local/state/musterd/p7-receipt.json";
 /// The notifier's batch window when the file doesn't set one (5 seconds).
 pub const DEFAULT_NOTIFIER_BATCH: SignedDuration = SignedDuration::from_secs(5);
 
-/// `musterd.toml`. Every key but `machine_tokens`, `leases`, `notifier_batch` and `health` is required:
-/// there is no documented default for an address, a peer list or a credential.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// Validated `musterd.toml`.
+#[derive(Debug, Clone, PartialEq)]
 pub struct Config {
-    /// The tailnet address to serve the API on, such as `100.99.23.103:7070`. Only IPv4 is
-    /// bound, and the address must be in Tailscale's range or be `127.0.0.1`
-    /// ([`check_bind_address`]).
-    pub bind: SocketAddrV4,
-    /// The Tailscale nodes allowed to connect, by `Node.ComputedName`, such as
-    /// `alans-macbook-pro-1` and `acruzdebian`. Never empty.
-    pub allowed_peers: Vec<String>,
-    /// The file of machine-token hashes, by default [`DEFAULT_MACHINE_TOKENS`] (the unit's
-    /// `StateDirectory=`: `~/.config/muster` is read-only to `musterd`). A leading `~/` is
-    /// the home directory.
-    #[serde(default = "default_machine_tokens")]
+    /// The API listeners, and how the server checks peers on them.
+    pub(crate) peer_check: PeerCheck,
+    /// The file of machine-token hashes, by default [`DEFAULT_MACHINE_TOKENS`].
     pub machine_tokens: PathBuf,
     /// SurrealDB's address on loopback, such as `ws://127.0.0.1:8000`.
     pub database_url: String,
     /// The database user; its password comes from systemd's `LoadCredential=`.
     pub database_user: String,
     /// Lease lengths and intervals; each defaults on its own.
-    #[serde(default)]
     pub leases: LeasePolicy,
     /// How long the notifier batches changes.
-    #[serde(default = "default_notifier_batch")]
     pub notifier_batch: SignedDuration,
     /// Host health probes.
-    #[serde(default)]
     pub health: HealthConfig,
     /// The backup service's environment file, beside this server's config.
-    #[serde(skip)]
     pub(crate) backup_env: PathBuf,
     /// The P7 job's receipt, when there is a home directory to hold it.
-    #[serde(skip)]
     pub(crate) p7_receipt: Option<PathBuf>,
+}
+
+/// The listeners and peer check after validation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PeerCheck {
+    Tailscale {
+        bind: SocketAddrV4,
+        allowed_peers: Vec<String>,
+    },
+    Local {
+        bind: Option<SocketAddrV4>,
+        socket: Option<PathBuf>,
+    },
+    Token {
+        bind: SocketAddrV4,
+    },
+}
+
+impl PeerCheck {
+    pub(crate) const fn bind(&self) -> Option<SocketAddrV4> {
+        match self {
+            Self::Tailscale { bind, .. } | Self::Token { bind } => Some(*bind),
+            Self::Local { bind, .. } => *bind,
+        }
+    }
+
+    pub(crate) fn socket(&self) -> Option<&Path> {
+        match self {
+            Self::Local { socket, .. } => socket.as_deref(),
+            _ => None,
+        }
+    }
+}
+
+/// The value of `peer_check` in the configuration file.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum PeerCheckMode {
+    /// Check Tailscale peers with `WhoIs`.
+    #[default]
+    Tailscale,
+    /// Listen on loopback, a private Unix socket, or both.
+    Local,
+    /// Rely on machine tokens at the configured IPv4 address.
+    Token,
+}
+
+impl core::fmt::Display for PeerCheckMode {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::Tailscale => "tailscale",
+            Self::Local => "local",
+            Self::Token => "token",
+        })
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileConfig {
+    #[serde(default)]
+    peer_check: PeerCheckMode,
+    bind: Option<SocketAddrV4>,
+    allowed_peers: Option<Vec<String>>,
+    socket: Option<PathBuf>,
+    allow_plain_http: Option<bool>,
+    #[serde(default = "default_machine_tokens")]
+    machine_tokens: PathBuf,
+    database_url: String,
+    database_user: String,
+    #[serde(default)]
+    leases: LeasePolicy,
+    #[serde(default = "default_notifier_batch")]
+    notifier_batch: SignedDuration,
+    #[serde(default)]
+    health: HealthConfig,
 }
 
 /// `[health]` in `musterd.toml`.
@@ -125,6 +187,37 @@ pub enum ConfigError {
     /// `allowed_peers` is empty, so no peer could connect.
     #[error("allowed_peers is empty")]
     NoAllowedPeers,
+    /// The peer-check mode requires a configuration key.
+    #[error("{key} is required in {mode} mode")]
+    MissingPeerKey {
+        /// The selected mode.
+        mode: PeerCheckMode,
+        /// The absent key.
+        key: &'static str,
+    },
+    /// A listener or peer setting belongs to a different mode.
+    #[error("{key} is not supported in {mode} mode")]
+    UnexpectedPeerKey {
+        /// The selected mode.
+        mode: PeerCheckMode,
+        /// The key that was set.
+        key: &'static str,
+    },
+    /// Neither of the local API listeners is configured.
+    #[error("local mode needs bind, socket, or both")]
+    NoLocalListener,
+    /// A local-mode bind outside the one supported loopback address.
+    #[error("local mode must bind 127.0.0.1, got {0}")]
+    LocalBind(Ipv4Addr),
+    /// Token mode cannot bind an address that listens on every interface.
+    #[error("token mode cannot bind 0.0.0.0")]
+    UnspecifiedBind,
+    /// Plain HTTP on a non-loopback address needs explicit consent.
+    #[error("token mode needs allow_plain_http = true to bind {0}")]
+    PlainHttp(Ipv4Addr),
+    /// A Unix socket needs an absolute path and a filename.
+    #[error("socket must be an absolute path to a file, got {}", .0.display())]
+    SocketPath(PathBuf),
     /// `bind` is not an address `musterd` may listen on.
     #[error(transparent)]
     BindAddress(#[from] BindAddressError),
@@ -162,26 +255,113 @@ pub enum DurationRule {
     NotShorterThanLease,
 }
 
+impl FileConfig {
+    fn check_bind_address(&self, ip: Ipv4Addr) -> Result<(), ConfigError> {
+        match self.peer_check {
+            PeerCheckMode::Tailscale => check_bind_address(ip).map_err(ConfigError::from),
+            PeerCheckMode::Local if ip != Ipv4Addr::LOCALHOST => Err(ConfigError::LocalBind(ip)),
+            PeerCheckMode::Token if ip.is_unspecified() => Err(ConfigError::UnspecifiedBind),
+            PeerCheckMode::Token if !ip.is_loopback() && self.allow_plain_http != Some(true) => {
+                Err(ConfigError::PlainHttp(ip))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn take_peer_check(&mut self, home: Option<&Path>) -> Result<PeerCheck, ConfigError> {
+        use PeerCheckMode::{Local, Tailscale, Token};
+
+        let mode = self.peer_check;
+        for (key, unexpected) in [
+            (
+                "allowed_peers",
+                self.allowed_peers.is_some() && mode != Tailscale,
+            ),
+            ("socket", self.socket.is_some() && mode != Local),
+            (
+                "allow_plain_http",
+                self.allow_plain_http.is_some() && mode != Token,
+            ),
+        ] {
+            if unexpected {
+                return Err(ConfigError::UnexpectedPeerKey { mode, key });
+            }
+        }
+
+        if let Some(bind) = self.bind {
+            self.check_bind_address(*bind.ip())?;
+        }
+
+        let required = |key| ConfigError::MissingPeerKey { mode, key };
+        let required_bind = || self.bind.ok_or_else(|| required("bind"));
+        match mode {
+            Tailscale => {
+                let bind = required_bind()?;
+                let allowed_peers = self
+                    .allowed_peers
+                    .take()
+                    .ok_or_else(|| required("allowed_peers"))?;
+                if allowed_peers.is_empty() {
+                    return Err(ConfigError::NoAllowedPeers);
+                }
+                Ok(PeerCheck::Tailscale {
+                    bind,
+                    allowed_peers,
+                })
+            }
+            Local => {
+                let socket = self
+                    .socket
+                    .as_deref()
+                    .map(|path| expand_home(path, home))
+                    .transpose()?;
+                if let Some(path) = &socket
+                    && (!path.is_absolute() || path.file_name().is_none())
+                {
+                    return Err(ConfigError::SocketPath(path.clone()));
+                }
+                if self.bind.is_none() && socket.is_none() {
+                    return Err(ConfigError::NoLocalListener);
+                }
+                Ok(PeerCheck::Local {
+                    bind: self.bind,
+                    socket,
+                })
+            }
+            Token => Ok(PeerCheck::Token {
+                bind: required_bind()?,
+            }),
+        }
+    }
+}
+
 impl Config {
-    /// Parses `text` and validates it. `home` expands a leading `~/` in `machine_tokens`.
+    /// Parses and validates `text`. `home` expands paths starting with `~/`.
     ///
     /// # Errors
-    /// When the text isn't valid configuration, the bind address is refused, no peer is
-    /// allowed, or a `~/` path has no home to expand with.
+    /// When the text isn't valid configuration for the selected mode, or a `~/` path
+    /// has no home to expand with.
     pub fn parse(text: &str, path: &Path, home: Option<&Path>) -> Result<Self, ConfigError> {
-        let mut config: Self = toml::from_str(text).map_err(|source| ConfigError::Parse {
+        let mut file: FileConfig = toml::from_str(text).map_err(|source| ConfigError::Parse {
             path: path.to_owned(),
             source,
         })?;
-        if config.allowed_peers.is_empty() {
-            return Err(ConfigError::NoAllowedPeers);
-        }
-        check_bind_address(*config.bind.ip())?;
+        let peer_check = file.take_peer_check(home)?;
+        let config = Self {
+            peer_check,
+            machine_tokens: expand_home(&file.machine_tokens, home)?,
+            database_url: file.database_url,
+            database_user: file.database_user,
+            leases: file.leases,
+            notifier_batch: file.notifier_batch,
+            health: HealthConfig {
+                surreal_cgroup: expand_home(&file.health.surreal_cgroup, home)?,
+                ..file.health
+            },
+            backup_env: path.with_file_name("backup.env"),
+            p7_receipt: home.map(|home| home.join(P7_RECEIPT)),
+        };
         config.check_durations()?;
-        config.machine_tokens = expand_home(&config.machine_tokens, home)?;
-        config.health.surreal_cgroup = expand_home(&config.health.surreal_cgroup, home)?;
-        config.backup_env = path.with_file_name("backup.env");
-        config.p7_receipt = home.map(|home| home.join(P7_RECEIPT));
         Ok(config)
     }
 
@@ -352,10 +532,12 @@ lease = "PT20M"
     fn a_complete_file_is_read_and_a_partial_leases_table_keeps_its_other_defaults() {
         let c = parse(FULL).unwrap();
         assert_eq!(
-            c.bind,
-            "100.99.23.103:7070".parse::<SocketAddrV4>().unwrap()
+            c.peer_check,
+            PeerCheck::Tailscale {
+                bind: "100.99.23.103:7070".parse().unwrap(),
+                allowed_peers: vec!["alans-macbook-pro".into(), "acruzdebian".into()],
+            }
         );
-        assert_eq!(c.allowed_peers, ["alans-macbook-pro", "acruzdebian"]);
         assert_eq!(
             c.machine_tokens,
             Path::new("/home/acruzgon/.local/state/musterd/machine-tokens.toml")
@@ -417,9 +599,16 @@ lease = "PT20M"
 ",
                 );
             let err = parse(&text).unwrap_err();
-            assert!(matches!(err, ConfigError::Parse { .. }), "{key}: {err:?}");
-            let why = std::error::Error::source(&err).unwrap().to_string();
-            assert!(why.contains(key), "{key}: {why}");
+            match &err {
+                ConfigError::MissingPeerKey {
+                    mode: PeerCheckMode::Tailscale,
+                    key: missing,
+                } => {
+                    assert_eq!(key, *missing);
+                }
+                ConfigError::Parse { source, .. } => assert!(source.to_string().contains(key)),
+                _ => panic!("{key}: {err:?}"),
+            }
         }
     }
 
@@ -574,7 +763,106 @@ lease = "PT20M"
             );
         }
         let local = FULL.replace("100.99.23.103:7070", "127.0.0.1:0");
-        assert_eq!(parse(&local).unwrap().bind.port(), 0);
+        assert_eq!(parse(&local).unwrap().peer_check.bind().unwrap().port(), 0);
+    }
+
+    fn parse_peer_check(settings: &str) -> Result<Config, ConfigError> {
+        parse(&format!(
+            "{settings}\ndatabase_url = \"ws://127.0.0.1:8000\"\ndatabase_user = \"musterd\""
+        ))
+    }
+
+    #[test]
+    fn peer_check_local_needs_a_loopback_bind_or_a_socket() {
+        let local =
+            |settings: &str| parse_peer_check(&format!("peer_check = \"local\"\n{settings}"));
+        assert!(matches!(local(""), Err(ConfigError::NoLocalListener)));
+        for ip in ["0.0.0.0", "127.0.0.2", "100.99.23.103", "10.8.0.1"] {
+            assert!(matches!(
+                local(&format!("bind = \"{ip}:7070\"")),
+                Err(ConfigError::LocalBind(addr)) if addr.to_string() == ip
+            ));
+        }
+        for settings in [
+            r#"bind = "127.0.0.1:7070""#,
+            r#"socket = "~/api/musterd.sock""#,
+            "bind = \"127.0.0.1:7070\"\nsocket = \"~/api/musterd.sock\"",
+        ] {
+            let config = local(settings).unwrap();
+            assert_eq!(
+                config.peer_check.bind().is_some(),
+                settings.contains("bind")
+            );
+            assert_eq!(
+                config.peer_check.socket(),
+                settings
+                    .contains("socket")
+                    .then_some(Path::new("/home/me/api/musterd.sock"))
+            );
+        }
+        for invalid in ["/", "api/musterd.sock"] {
+            assert!(matches!(
+                local(&format!("socket = \"{invalid}\"")),
+                Err(ConfigError::SocketPath(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn peer_check_token_requires_explicit_plain_http_off_loopback() {
+        let token =
+            |settings: &str| parse_peer_check(&format!("peer_check = \"token\"\n{settings}"));
+        assert!(matches!(
+            token(""),
+            Err(ConfigError::MissingPeerKey { key: "bind", .. })
+        ));
+        for opt_in in [
+            "",
+            "\nallow_plain_http = false",
+            "\nallow_plain_http = true",
+        ] {
+            let config = token(&format!("bind = \"127.0.0.1:7070\"{opt_in}")).unwrap();
+            assert!(matches!(config.peer_check, PeerCheck::Token { .. }));
+            assert!(matches!(
+                token(&format!("bind = \"0.0.0.0:7070\"{opt_in}")),
+                Err(ConfigError::UnspecifiedBind)
+            ));
+        }
+        for opt_out in ["", "\nallow_plain_http = false"] {
+            assert!(matches!(
+                token(&format!("bind = \"10.8.0.1:7070\"{opt_out}")),
+                Err(ConfigError::PlainHttp(ip)) if ip == Ipv4Addr::new(10, 8, 0, 1)
+            ));
+        }
+        let config = token("bind = \"10.8.0.1:7070\"\nallow_plain_http = true").unwrap();
+        assert_eq!(
+            config.peer_check.bind(),
+            Some("10.8.0.1:7070".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn peer_check_modes_refuse_each_others_keys_even_when_empty_or_false() {
+        for (mode, key, value) in [
+            (PeerCheckMode::Tailscale, "socket", r#""/run/musterd.sock""#),
+            (PeerCheckMode::Tailscale, "allow_plain_http", "false"),
+            (PeerCheckMode::Local, "allowed_peers", "[]"),
+            (PeerCheckMode::Local, "allow_plain_http", "false"),
+            (PeerCheckMode::Token, "allowed_peers", "[]"),
+            (PeerCheckMode::Token, "socket", r#""/run/musterd.sock""#),
+        ] {
+            let text =
+                format!("peer_check = \"{mode}\"\nbind = \"127.0.0.1:7070\"\n{key} = {value}");
+            assert!(matches!(
+                parse_peer_check(&text),
+                Err(ConfigError::UnexpectedPeerKey { mode: rejected_mode, key: rejected_key })
+                    if (mode, key) == (rejected_mode, rejected_key)
+            ));
+        }
+        assert!(matches!(
+            parse_peer_check("peer_check = \"off\""),
+            Err(ConfigError::Parse { .. })
+        ));
     }
 
     fn in_range(ip: Ipv4Addr) -> bool {

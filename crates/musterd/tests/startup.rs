@@ -385,12 +385,7 @@ async fn doctor_reads_live_definitions_and_metrics_count_authenticated_and_refus
     let store = start_store(opts, FAST).await.unwrap();
     let bind = SocketAddr::from((Ipv4Addr::LOCALHOST, 7070));
     let config = config(bind, &format!("ws://{}", server.address()));
-    let auth = Arc::new(Auth::new(
-        whois(),
-        &config.allowed_peers,
-        config.bind,
-        Arc::new(tokens()),
-    ));
+    let auth = Arc::new(Auth::for_config(whois(), &config, Arc::new(tokens())));
     let app = router(AppState::new(Arc::new(store), config), auth);
     let request = |uri, authenticated| {
         let mut builder = Request::builder().uri(uri).extension(ConnectInfo(bind));
@@ -670,10 +665,9 @@ fn a_write_is_refused_while_the_clock_is_behind_the_feed_and_served_after() {
         let bind = SocketAddr::from((Ipv4Addr::LOCALHOST, 7070));
         let state =
             AppState::new(Arc::clone(&store), config(bind, "ws://unused")).with_clock(clock);
-        let auth = Arc::new(Auth::new(
+        let auth = Arc::new(Auth::for_config(
             whois(),
-            &state.config().allowed_peers,
-            state.config().bind,
+            state.config(),
             Arc::new(tokens()),
         ));
         let app = router(state.clone(), auth);
@@ -775,8 +769,20 @@ impl Drop for ChildGuard {
     }
 }
 
+fn status_over(stream: &mut (impl std::io::Read + std::io::Write), token: &str) -> String {
+    write!(
+        stream,
+        "GET /v1/status HTTP/1.1\r\nHost: musterd\r\nConnection: close\r\n\
+         Authorization: Bearer {token}\r\nMuster-Agent: debian:human\r\n\r\n"
+    )
+    .unwrap();
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).unwrap();
+    reply
+}
+
 #[test]
-fn a_fresh_host_with_no_token_file_starts_and_token_rotate_writes_the_first_token() {
+fn peer_check_local_starts_with_no_token_and_accepts_the_first_one_rotated() {
     runtime().block_on(async {
         let Some(server) = migrated(Storage::Memory).await else {
             return;
@@ -784,16 +790,20 @@ fn a_fresh_host_with_no_token_file_starts_and_token_rotate_writes_the_first_toke
         let url = format!("ws://{}", server.address());
         let password = server.musterd().unwrap().password.clone();
         tokio::task::spawn_blocking(move || {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = tempfile::tempdir_in("/tmp").unwrap();
             let tokens_path = dir.path().join("state/machine-tokens.toml");
             assert!(!tokens_path.parent().unwrap().exists());
             let bind = SocketAddr::from((Ipv4Addr::LOCALHOST, block_port()));
             let config = dir.path().join("musterd.toml");
-            std::fs::write(&config, config_text(bind, &url, &tokens_path)).unwrap();
+            let api_socket = dir.path().join("api/muster.sock");
+            let settings = config_text(bind, &url, &tokens_path).replace(
+                r#"allowed_peers = ["acruzdebian"]"#,
+                "peer_check = \"local\"\nsocket = \"~/api/muster.sock\"",
+            );
+            std::fs::write(&config, settings).unwrap();
             let credentials = dir.path().join("credentials");
             std::fs::create_dir(&credentials).unwrap();
             std::fs::write(credentials.join("musterd.pass"), format!("{password}\n")).unwrap();
-            let runtime_dir = dir.path().join("run");
 
             let mut child = ChildGuard(
                 Command::new(env!("CARGO_BIN_EXE_musterd"))
@@ -801,7 +811,8 @@ fn a_fresh_host_with_no_token_file_starts_and_token_rotate_writes_the_first_toke
                     .arg(&config)
                     .arg("serve")
                     .env("CREDENTIALS_DIRECTORY", &credentials)
-                    .env("XDG_RUNTIME_DIR", &runtime_dir)
+                    .env_remove("XDG_RUNTIME_DIR")
+                    .env("HOME", dir.path())
                     .env("RUST_LOG", "info")
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
@@ -812,21 +823,10 @@ fn a_fresh_host_with_no_token_file_starts_and_token_rotate_writes_the_first_toke
 
             // Wait until the API listener is accepting connections, meaning startup
             // finished and the admin socket is ready for requests.
-            let deadline = Instant::now() + Duration::from_secs(20);
-            loop {
-                if let Some(status) = child.0.try_wait().unwrap() {
-                    let log = child.stop();
-                    panic!("musterd exited early ({status}): {log}");
-                }
-                if TcpStream::connect_timeout(&bind, Duration::from_millis(100)).is_ok() {
-                    break;
-                }
-                if Instant::now() > deadline {
-                    let log = child.stop();
-                    panic!("musterd never started listening on {bind}: {log}");
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
+            wait_for_tcp_listener(bind, &mut child);
+            let admin_dir = dir.path().join(".local/run/musterd");
+            assert_eq!(std::fs::metadata(admin_dir).unwrap().mode() & 0o777, 0o700);
+            assert_eq!(readyz(bind), Some(200));
             assert!(
                 !tokens_path.exists(),
                 "starting with no token file writes none until the first rotation"
@@ -836,7 +836,8 @@ fn a_fresh_host_with_no_token_file_starts_and_token_rotate_writes_the_first_toke
                 .arg("--config")
                 .arg(&config)
                 .args(["admin", "token", "rotate", "debian"])
-                .env("XDG_RUNTIME_DIR", &runtime_dir)
+                .env_remove("XDG_RUNTIME_DIR")
+                .env("HOME", dir.path())
                 .stdin(Stdio::null())
                 .output()
                 .unwrap();
@@ -864,6 +865,19 @@ fn a_fresh_host_with_no_token_file_starts_and_token_rotate_writes_the_first_toke
                 Some("debian".parse().unwrap()),
                 "the first rotated token was saved and loads back"
             );
+
+            let mut tcp = TcpStream::connect(bind).unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut unix = StdUnixStream::connect(api_socket).unwrap();
+            unix.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            for reply in [status_over(&mut tcp, token), status_over(&mut unix, token)] {
+                assert_eq!(reply.split_whitespace().nth(1), Some("200"), "{reply}");
+                assert_eq!(
+                    header_of(&reply, "muster-schema-version"),
+                    Some(muster_store::schema::latest().0.to_string()),
+                    "{reply}"
+                );
+            }
 
             let _log = child.stop();
         })

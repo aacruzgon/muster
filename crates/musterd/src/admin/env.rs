@@ -15,7 +15,7 @@ pub(crate) const ROOT_PASSWORD_FILE: &str = "/etc/muster/root.pass";
 /// The surroundings of an admin command.
 #[derive(Debug, Clone)]
 pub(crate) struct Env {
-    /// `$XDG_RUNTIME_DIR`, when it is an absolute path: where the admin socket lives.
+    /// Where the admin socket lives: absolute `$XDG_RUNTIME_DIR`, else `~/.local/run`.
     pub(crate) runtime_dir: Option<PathBuf>,
     /// `$HOME`.
     pub(crate) home: Option<PathBuf>,
@@ -40,9 +40,17 @@ impl Env {
                 .filter(|value| !value.is_empty())
                 .map(PathBuf::from)
         };
+        let home = path("HOME");
+        let runtime_dir = path("XDG_RUNTIME_DIR")
+            .filter(|dir| dir.is_absolute())
+            .or_else(|| {
+                home.as_deref()
+                    .filter(|dir| dir.is_absolute())
+                    .map(|dir| dir.join(".local/run"))
+            });
         Self {
-            runtime_dir: path("XDG_RUNTIME_DIR").filter(|dir| dir.is_absolute()),
-            home: path("HOME"),
+            runtime_dir,
+            home,
             surreal_bin: path(SURREAL_BIN_ENV),
             root_password_file: PathBuf::from(ROOT_PASSWORD_FILE),
         }
@@ -77,6 +85,21 @@ mod tests {
         assert_eq!(env.home.as_deref(), Some(Path::new("/home/me")));
         assert_eq!(env.surreal_bin.as_deref(), Some(Path::new("/opt/surreal")));
         assert_eq!(env.root_password_file, Path::new("/etc/muster/root.pass"));
+    }
+
+    #[test]
+    fn absent_or_relative_runtime_directory_falls_back_to_the_home() {
+        for runtime in ["", "relative/run"] {
+            let env = env(&[("XDG_RUNTIME_DIR", runtime), ("HOME", "/home/me")]);
+            assert_eq!(
+                env.runtime_dir.as_deref(),
+                Some(Path::new("/home/me/.local/run"))
+            );
+        }
+        assert_eq!(
+            env(&[("HOME", "/home/me")]).runtime_dir.as_deref(),
+            Some(Path::new("/home/me/.local/run"))
+        );
     }
 
     #[test]

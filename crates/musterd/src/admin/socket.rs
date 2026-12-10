@@ -142,9 +142,7 @@ pub(crate) struct ExpiredClaim {
 #[non_exhaustive]
 pub(crate) enum SocketError {
     /// There is no runtime directory to look for the socket in.
-    #[error(
-        "XDG_RUNTIME_DIR isn't set to an absolute path, so musterd's admin socket can't be found"
-    )]
+    #[error("the admin socket needs an absolute XDG_RUNTIME_DIR or HOME")]
     NoRuntimeDir,
     /// Nothing listens on the socket.
     #[error("musterd isn't running: nothing answers on {}", .path.display())]
@@ -156,7 +154,7 @@ pub(crate) enum SocketError {
         source: io::Error,
     },
     /// Checking the lock or connecting failed in a way that leaves the server's state unknown.
-    #[error("can't tell whether musterd is running (admin socket: {})", .path.display())]
+    #[error("can't tell whether the socket at {} is in use", .path.display())]
     Unknown {
         /// The socket.
         path: PathBuf,
@@ -165,7 +163,7 @@ pub(crate) enum SocketError {
         source: io::Error,
     },
     /// The server couldn't set the socket up.
-    #[error("can't set up the admin socket at {}", .path.display())]
+    #[error("can't set up the socket at {}", .path.display())]
     Setup {
         /// The socket.
         path: PathBuf,
@@ -184,10 +182,16 @@ pub(crate) enum SocketError {
     LockHeld(PathBuf),
     /// An existing socket has a listener even though the lock was free.
     #[error(
-        "the admin socket {} is still in use even though its lock was free: stop `musterd` first",
+        "the socket {} is still in use even though its lock was free",
         .0.display()
     )]
     SocketInUse(PathBuf),
+    /// Its API socket directory must belong to the server user and have mode 0700.
+    #[error("API socket directory {} must be owned by the server user with mode 0700", .0.display())]
+    ApiDirectory(PathBuf),
+    /// A server already owns the API socket's lock.
+    #[error("the API socket lock for {} is held", .0.display())]
+    ApiLockHeld(PathBuf),
     /// The request or the reply couldn't be sent or received.
     #[error("the exchange on the admin socket {} failed", .path.display())]
     Exchange {
@@ -224,7 +228,9 @@ impl SocketError {
             | Self::Setup { .. }
             | Self::NotASocket(_)
             | Self::LockHeld(_)
-            | Self::SocketInUse(_) => ExitCode::BadInput,
+            | Self::SocketInUse(_)
+            | Self::ApiDirectory(_)
+            | Self::ApiLockHeld(_) => ExitCode::BadInput,
         }
     }
 }
@@ -376,6 +382,7 @@ impl Drop for SocketLock {
 enum LockHolder {
     Server = b'S',
     Admin = b'A',
+    Api = b'H',
 }
 
 /// Takes the exclusive lock before touching the socket. The server waits if it is held.
@@ -390,7 +397,17 @@ async fn claim(path: &Path, holder: LockHolder) -> Result<SocketLock, SocketErro
             .mode(0o700)
             .create(directory)
             .map_err(setup)?;
-        fs::set_permissions(directory, Permissions::from_mode(0o700)).map_err(setup)?;
+        if matches!(holder, LockHolder::Api) {
+            let metadata = fs::symlink_metadata(directory).map_err(setup)?;
+            if !metadata.is_dir()
+                || metadata.uid() != rustix::process::geteuid().as_raw()
+                || metadata.mode() & 0o777 != 0o700
+            {
+                return Err(SocketError::ApiDirectory(directory.to_owned()));
+            }
+        } else {
+            fs::set_permissions(directory, Permissions::from_mode(0o700)).map_err(setup)?;
+        }
     }
     let lock_path = path.with_added_extension("lock");
     lock_file_exists(&lock_path).map_err(setup)?;
@@ -417,6 +434,9 @@ async fn claim(path: &Path, holder: LockHolder) -> Result<SocketLock, SocketErro
             }
             Err(TryLockError::WouldBlock) if matches!(holder, LockHolder::Admin) => {
                 return Err(SocketError::LockHeld(path.to_owned()));
+            }
+            Err(TryLockError::WouldBlock) if matches!(holder, LockHolder::Api) => {
+                return Err(SocketError::ApiLockHeld(path.to_owned()));
             }
             Err(TryLockError::WouldBlock) => {}
             Err(TryLockError::Error(source)) => return Err(setup(source)),
@@ -465,11 +485,23 @@ pub(crate) struct BoundSocket {
 /// # Errors
 /// When the socket can't be set up or `path` holds a live socket or another kind of file.
 pub(crate) async fn bind(path: &Path) -> Result<BoundSocket, SocketError> {
+    let bound = bind_claimed(path, claim(path, LockHolder::Server).await?)?;
+    tracing::info!(socket = %path.display(), "admin socket listening");
+    Ok(bound)
+}
+
+/// Binds the HTTP API socket in its private directory. A live socket or lock is fatal.
+pub(crate) async fn bind_api(path: &Path) -> Result<BoundSocket, SocketError> {
+    let bound = bind_claimed(path, claim(path, LockHolder::Api).await?)?;
+    tracing::info!(socket = %path.display(), "API socket listening");
+    Ok(bound)
+}
+
+fn bind_claimed(path: &Path, lock: SocketLock) -> Result<BoundSocket, SocketError> {
     let setup = |source| SocketError::Setup {
         path: path.to_owned(),
         source,
     };
-    let lock = claim(path, LockHolder::Server).await?;
     if stale_socket_exists(path)? {
         fs::remove_file(path).map_err(setup)?;
     }
@@ -480,12 +512,63 @@ pub(crate) async fn bind(path: &Path) -> Result<BoundSocket, SocketError> {
     };
     // The directory already keeps others out between the bind and this.
     fs::set_permissions(path, Permissions::from_mode(0o600)).map_err(setup)?;
-    tracing::info!(socket = %path.display(), "admin socket listening");
     Ok(BoundSocket {
         _file: file,
         listener,
         _lock: lock,
     })
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn peer_check_api_socket_creates_a_private_directory_and_refuses_an_open_one() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let parent = temp.path().join("api");
+    let path = parent.join("http.sock");
+    let bound = bind_api(&path).await.unwrap();
+    assert_eq!(fs::metadata(&parent).unwrap().mode() & 0o777, 0o700);
+    assert!(matches!(
+        bind_api(&path).await,
+        Err(SocketError::ApiLockHeld(_))
+    ));
+    drop(bound);
+
+    fs::set_permissions(&parent, Permissions::from_mode(0o755)).unwrap();
+    assert!(matches!(
+        bind_api(&path).await,
+        Err(SocketError::ApiDirectory(directory)) if directory == parent
+    ));
+    assert_eq!(fs::metadata(&parent).unwrap().mode() & 0o777, 0o755);
+    assert!(!path.exists());
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn peer_check_api_socket_refuses_a_live_socket_without_its_lock() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    fs::set_permissions(temp.path(), Permissions::from_mode(0o700)).unwrap();
+    let path = temp.path().join("http.sock");
+    let live = UnixListener::bind(&path).unwrap();
+    let inode = fs::symlink_metadata(&path).unwrap().ino();
+
+    assert!(
+        matches!(bind_api(&path).await, Err(SocketError::SocketInUse(socket)) if socket == path)
+    );
+    assert_eq!(fs::symlink_metadata(&path).unwrap().ino(), inode);
+    live.accept().await.unwrap();
+}
+
+impl axum::serve::Listener for BoundSocket {
+    type Io = UnixStream;
+    type Addr = tokio::net::unix::SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        axum::serve::Listener::accept(&mut self.listener).await
+    }
+
+    fn local_addr(&self) -> io::Result<Self::Addr> {
+        self.listener.local_addr()
+    }
 }
 
 impl BoundSocket {

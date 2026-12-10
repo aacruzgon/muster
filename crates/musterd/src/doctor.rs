@@ -49,7 +49,7 @@ async fn report<S: Store>(State(state): State<AppState<S>>) -> Json<DoctorReport
         host::memory(state.config()),
         host::restarts(now),
         host::lingering(),
-        host::tailscale_keys(&state.config().allowed_peers),
+        tailscale_keys(state.config()),
         host::disk_available(),
     );
     let mut checks = Vec::new();
@@ -225,6 +225,15 @@ fn clock_check(
             CheckLevel::Fail,
             "could not read the clock against the change feed",
         ),
+    }
+}
+
+async fn tailscale_keys(config: &Config) -> Option<Vec<(String, Timestamp)>> {
+    match &config.peer_check {
+        crate::config::PeerCheck::Tailscale { allowed_peers, .. } => {
+            host::tailscale_keys(allowed_peers).await
+        }
+        _ => None,
     }
 }
 
