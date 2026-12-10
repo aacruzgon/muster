@@ -5,8 +5,8 @@ use std::collections::BTreeSet;
 
 use jiff::Timestamp;
 use muster_core::{
-    AgentId, ClaimEpoch, ClaimMode, ClaimToken, RenewMode, Repeat, SearchField, SearchText, Status,
-    TaskId,
+    AgentId, ClaimEpoch, ClaimMode, ClaimToken, InboxWait, NoticeNumber, PushTarget, RenewMode,
+    Repeat, SearchField, SearchText, Status, TaskId,
 };
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
@@ -14,7 +14,7 @@ use utoipa::{IntoParams, ToSchema};
 use crate::Growing;
 use crate::body::ImportFormat;
 use crate::schema;
-use crate::view::{HistoryView, LinkView, NoteView, ProjectView, TaskView};
+use crate::view::{HistoryView, LinkView, NoteView, NoticeView, ProjectView, TaskView};
 
 /// `GET /v1/ready`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, IntoParams)]
@@ -116,8 +116,8 @@ pub struct ImportParams {
     pub from: ImportFormat,
 }
 
-/// `DELETE /v1/subscriptions/{address}`'s query: which of the address's subscriptions
-/// to remove.
+/// `DELETE /v1/subscriptions`'s query: which of the calling agent's subscriptions to
+/// remove.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, IntoParams)]
 #[serde(deny_unknown_fields)]
 #[into_params(parameter_in = Query)]
@@ -125,6 +125,63 @@ pub struct UnsubscribeParams {
     /// The project whose subscription ends; the one for every project when absent.
     #[param(value_type = Option<schema::ProjectKeyParam>, inline)]
     pub project: Option<muster_core::ProjectKey>,
+}
+
+/// `GET /v1/inbox`: the calling agent's notices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, IntoParams)]
+#[serde(deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
+pub struct InboxParams {
+    /// The notices numbered after this one; after the agent's read position when absent.
+    #[param(value_type = Option<schema::NoticeNumberParam>, inline)]
+    pub after: Option<NoticeNumber>,
+    /// With no notice to answer, hold the request until one is written or this runs out:
+    /// humantime text up to `60s`; no wait when absent.
+    #[param(value_type = Option<schema::InboxWaitParam>, inline)]
+    pub wait: Option<InboxWait>,
+}
+
+/// `GET /v1/inbox`'s answer: a page of the calling agent's inbox.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct InboxPage {
+    /// The notices, oldest first, at most 100.
+    pub notices: Vec<NoticeView>,
+    /// The agent's read position: the number of the last notice it read, 0 for none.
+    /// Reading the inbox doesn't move it.
+    #[schema(schema_with = schema::notice_number)]
+    pub read: NoticeNumber,
+    /// Whether more notices follow the last one here.
+    pub more: bool,
+}
+
+/// `POST /v1/inbox/read`'s answer: the read position, which only moves forward.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct InboxPosition {
+    /// The number of the last notice the agent read, 0 for none.
+    #[schema(schema_with = schema::notice_number)]
+    pub read: NoticeNumber,
+}
+
+/// `POST /v1/push`'s answer, and what `muster push --off` prints: the calling agent's
+/// push target, absent when its notices only wait in its inbox.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct PushView {
+    /// `rex` or `webhook:<name>`; absent for none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(schema_with = schema::push_target_view, required = false)]
+    pub target: Option<Growing<PushTarget>>,
+}
+
+/// What a `muster` webhook is sent: one recipient's notices, as `GET /v1/inbox` shows
+/// them, signed in `Muster-Signature` (docs/notices.md, "Webhook formats"). The
+/// document's `webhooks` name it `noticesPushed`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct NoticeBatch {
+    /// The recipient.
+    #[schema(schema_with = schema::agent_id)]
+    pub agent: AgentId,
+    /// Its notices, oldest first.
+    pub notices: Vec<NoticeView>,
 }
 
 /// `GET /v1/search`'s answer: one hit per task that has every word of the query

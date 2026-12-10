@@ -208,7 +208,7 @@ async fn apply<S: Store>(store: &S, c: &WriteContext, step: &Step) -> String {
             expires,
         } => {
             let subscription = Subscription {
-                address: agent(ADDRESSES[*address]),
+                agent: agent(ADDRESSES[*address]),
                 project: project.map(key),
                 notices: NoticeKind::DEFAULT
                     .into_iter()
@@ -222,10 +222,10 @@ async fn apply<S: Store>(store: &S, c: &WriteContext, step: &Step) -> String {
         }
         Step::Unsubscribe { address, project } => {
             let project = project.map(key);
-            let address = agent(ADDRESSES[*address]);
+            let subscriber = agent(ADDRESSES[*address]);
             answer(
                 store
-                    .unsubscribe(c, &address, project.as_ref(), &response)
+                    .unsubscribe(c, &subscriber, project.as_ref(), &response)
                     .await,
             )
         }

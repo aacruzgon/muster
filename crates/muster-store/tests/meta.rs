@@ -779,13 +779,13 @@ fn a_stored_name_that_isnt_one_fails_only_the_calls_that_return_its_project() {
 // ---------------------------------------------------------------------------------------------
 
 fn subscription(
-    address: &str,
+    subscriber: &str,
     project: Option<&str>,
     notices: &[NoticeKind],
     expires_at: Option<Timestamp>,
 ) -> Subscription {
     Subscription {
-        address: agent(address),
+        agent: agent(subscriber),
         project: project.map(key),
         notices: notices.iter().copied().collect(),
         expires_at,
@@ -798,7 +798,7 @@ async fn subscribe(store: &SurrealStore, s: &Subscription) {
 }
 
 #[test]
-fn a_subscription_is_one_per_address_and_project_and_lapses_at_its_expiry() {
+fn a_subscription_is_one_per_agent_and_project_and_lapses_at_its_expiry() {
     run(|| async {
         let Some((server, store)) = setup().await else {
             return;
@@ -819,7 +819,7 @@ fn a_subscription_is_one_per_address_and_project_and_lapses_at_its_expiry() {
         for s in [&here, &everywhere, &lasting, &lapsing] {
             subscribe(&store, s).await;
         }
-        // At `now`, the one that expires then has lapsed; ordered by address, then project,
+        // At `now`, the one that expires then has lapsed; ordered by agent, then project,
         // every-project first.
         assert_eq!(
             store.subscriptions(now).await.unwrap(),
@@ -840,7 +840,7 @@ fn a_subscription_is_one_per_address_and_project_and_lapses_at_its_expiry() {
             [everywhere.clone(), here.clone()]
         );
 
-        // A second one for an address and project replaces it whole: no expiry left over,
+        // A second one for an agent and project replaces it whole: no expiry left over,
         // and an expiry added.
         let renewed = subscription("debian:orch", None, &[NoticeKind::Expired], None);
         subscribe(&store, &renewed).await;

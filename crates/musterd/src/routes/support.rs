@@ -36,7 +36,8 @@ const MAX_BODY: usize = 4 << 20;
 /// authentication layer requires the header on every `/v1` request, so this is a bug.
 const NO_AGENT: &str = "a /v1 request reached a handler without an agent";
 
-fn bad_input(detail: impl Into<String>) -> ApiError {
+/// A refusal of the request as bad input (exit 1), saying why.
+pub(super) fn bad_input(detail: impl Into<String>) -> ApiError {
     ApiError::new(ExitCode::BadInput, detail)
 }
 
@@ -295,18 +296,6 @@ impl<S: Send + Sync> FromRequestParts<S> for ProjectPath {
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, ApiError> {
         let raw = raw_params(parts, state).await?;
         path_param(&raw, "key").map(Self)
-    }
-}
-
-/// `{address}`: a `rex-agent` address.
-#[derive(Debug, Clone)]
-pub(super) struct AddressPath(pub(super) AgentId);
-
-impl<S: Send + Sync> FromRequestParts<S> for AddressPath {
-    type Rejection = ApiError;
-    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, ApiError> {
-        let raw = raw_params(parts, state).await?;
-        path_param(&raw, "address").map(Self)
     }
 }
 

@@ -1,8 +1,8 @@
 //! The commands: one module per command, each holding its `run`.
 //!
 //! This file declares them all and routes to them, so the tasks that build the commands
-//! (docs/roadmap.md: C2, C3, and the later tasks that own `watch`, `export` and
-//! `doctor`) each edit only their own module, and [`shared`] for code several of them
+//! (docs/roadmap.md: C2, C3, and the later tasks that own `watch`, `inbox`, `push`,
+//! `export` and `doctor`) each edit only their own module, and [`shared`] for code several of them
 //! use. A command gets the [`Context`]: the
 //! client, who is acting, how to print ([`Output`]) and the project's sources. Its arguments are the
 //! ones [`crate::cli`] declares.
@@ -24,10 +24,12 @@ pub mod edit;
 pub mod export;
 pub mod graph;
 pub mod import;
+pub mod inbox;
 pub mod link;
 pub mod list;
 pub mod note;
 pub mod project;
+pub mod push;
 pub mod ready;
 pub mod release;
 pub mod renew;
@@ -152,6 +154,8 @@ pub fn run(cli: &Cli, environment: &Environment) -> Result<(), CliError> {
         Command::Defer(a) => defer::run(&ctx()?, a),
         Command::Note(a) => note::run(&ctx()?, a),
         Command::Watch(a) => watch::run(&ctx()?, a),
+        Command::Inbox(a) => inbox::run(&ctx()?, a),
+        Command::Push(a) => push::run(&ctx()?, a),
         Command::Project(a) => project::run(&ctx()?, a),
         Command::Import(a) => import::run(&ctx()?, a),
         Command::Export => export::run(&ctx()?),

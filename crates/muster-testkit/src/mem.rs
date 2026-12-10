@@ -58,18 +58,19 @@ use muster_core::{
     Action, Actor, Agent, AgentId, Blocked, BlockedOn, Claim, ClaimDecision, ClaimEpoch, ClaimMode,
     ClaimToken, Closure, Credential, EventId, EventTask, EventVerb, ExpiryDecision, HistoryEntry,
     HistoryPosition, HolderAction, HolderDecision, IdError, IdempotencyKey, LastClaim, Lease,
-    LeaseLost, LeasePolicy, Link, LinkKind, Machine, Note, NoteKind, Outcome, Project, ProjectKey,
-    ProjectName, Readiness, ReadinessFacts, RenewDecision, RenewMode, Repeat, RepoMatch, Revision,
-    SearchField, SearchText, Status, Subscription, SystemActor, Task, TaskId, TaskParts,
-    TaskRecord, TaskState, Versionstamp, assess, decide_claim, decide_edit, decide_expire_all,
-    decide_expiry, decide_holder_action, decide_renewal, transition,
+    LeaseLost, LeasePolicy, Link, LinkKind, Machine, NewNotice, Note, NoteKind, Notice,
+    NoticeNumber, Outcome, Project, ProjectKey, ProjectName, PushTarget, Readiness, ReadinessFacts,
+    RenewDecision, RenewMode, Repeat, RepoMatch, Revision, SearchField, SearchText, Status,
+    Subscription, SystemActor, Task, TaskId, TaskParts, TaskRecord, TaskState, Versionstamp,
+    assess, decide_claim, decide_edit, decide_expire_all, decide_expiry, decide_holder_action,
+    decide_renewal, transition,
 };
 use muster_store::{
     AgentReport, ArchivableEvents, BlockRequest, ChangeSet, ClaimGranted, ClaimRequest,
-    ClaimTarget, CloseRequest, DatabaseStatus, EditGuard, ExpiredLease, ExportSnapshot, Missing,
-    NewNote, NewTask, ReadyQuery, Renewed, Respond, SchemaVersion, SearchHit, Store, StoreError,
-    StoreResult, StoredResponse, TaskFilter, TaskPatch, TaskSnapshot, WriteContext, Written,
-    event_archive_cutoff,
+    ClaimTarget, CloseRequest, DatabaseStatus, EditGuard, ExpiredLease, ExportSnapshot, Inbox,
+    InboxQuery, Missing, NewNote, NewTask, ReadyQuery, Renewed, Respond, SchemaVersion, SearchHit,
+    Store, StoreError, StoreResult, StoredResponse, TaskFilter, TaskPatch, TaskSnapshot,
+    WriteContext, Written, event_archive_cutoff,
 };
 use serde_json::{Map, Value, json};
 
@@ -220,6 +221,14 @@ struct State {
     requests: BTreeMap<(AgentId, IdempotencyKey), RequestRecord>,
     subscriptions: BTreeMap<(AgentId, Option<ProjectKey>), Subscription>,
     agents: BTreeMap<AgentId, Agent>,
+    /// The inboxes, `notice:[agent, number]`: one agent's is one key range, in number order.
+    notices: BTreeMap<(AgentId, NoticeNumber), Notice>,
+    /// `counter:notices`: the next notice's number.
+    next_notice: NoticeNumber,
+    /// Each agent's read position, `agent.inbox_read`; nothing read when absent.
+    inbox_read: BTreeMap<AgentId, NoticeNumber>,
+    /// Each agent's push target, `agent.push`; none when absent.
+    push: BTreeMap<AgentId, PushTarget>,
     /// `counter:graph`.
     graph: u64,
     next_event: u64,
@@ -240,6 +249,10 @@ impl State {
             requests: BTreeMap::new(),
             subscriptions: BTreeMap::new(),
             agents: BTreeMap::new(),
+            notices: BTreeMap::new(),
+            next_notice: NoticeNumber::FIRST,
+            inbox_read: BTreeMap::new(),
+            push: BTreeMap::new(),
             graph: 0,
             next_event: 0,
             last_stamp: None,
@@ -2011,7 +2024,7 @@ impl Store for MemStore {
                 return Err(StoreError::NotFound(Missing::Project(project.clone())));
             }
             tx.st.subscriptions.insert(
-                (subscription.address.clone(), subscription.project.clone()),
+                (subscription.agent.clone(), subscription.project.clone()),
                 subscription.clone(),
             );
             Ok(subscription)
@@ -2021,14 +2034,14 @@ impl Store for MemStore {
     async fn unsubscribe(
         &self,
         ctx: &WriteContext,
-        address: &AgentId,
+        agent: &AgentId,
         project: Option<&ProjectKey>,
         respond: Respond<'_, ()>,
     ) -> StoreResult<Written<()>> {
         self.write(ctx, respond, |tx| {
             tx.st
                 .subscriptions
-                .remove(&(address.clone(), project.cloned()));
+                .remove(&(agent.clone(), project.cloned()));
             Ok(())
         })
     }
@@ -2041,6 +2054,103 @@ impl Store for MemStore {
             .filter(|s| s.expires_at.is_none_or(|e| e > now))
             .cloned()
             .collect())
+    }
+
+    async fn write_notices(&self, notices: Vec<NewNotice>) -> StoreResult<Vec<Notice>> {
+        for notice in &notices {
+            notice.check()?;
+        }
+        let mut st = self.lock();
+        let mut next = st.next_notice;
+        let mut written: Vec<Notice> = Vec::new();
+        for notice in notices {
+            // `notice_once`: recipient, kind, task and source, which holds only between
+            // notices that name a task (a `UNIQUE` index skips rows whose field is `NONE`).
+            let repeat = notice.task.is_some()
+                && st.notices.values().chain(&written).any(|n| {
+                    n.agent == notice.agent
+                        && n.kind == notice.kind
+                        && n.task == notice.task
+                        && n.source == notice.source
+                });
+            if repeat {
+                continue;
+            }
+            written.push(notice.numbered(next));
+            next = next.next().ok_or(Internal::Exhausted("notice numbers"))?;
+        }
+        for notice in &written {
+            st.notices
+                .insert((notice.agent.clone(), notice.number), notice.clone());
+        }
+        st.next_notice = next;
+        Ok(written)
+    }
+
+    async fn raise_notice_counter(&self, next: NoticeNumber) -> StoreResult<()> {
+        let mut st = self.lock();
+        st.next_notice = st.next_notice.max(next);
+        Ok(())
+    }
+
+    async fn inbox(&self, query: &InboxQuery) -> StoreResult<Inbox> {
+        let st = self.lock();
+        let read = st
+            .inbox_read
+            .get(&query.agent)
+            .copied()
+            .unwrap_or(NoticeNumber::NONE);
+        let after = query.after.unwrap_or(read);
+        let limit = count(query.limit.get())?;
+        let mut notices: Vec<Notice> = st
+            .notices
+            .iter()
+            .filter(|((agent, number), _)| *agent == query.agent && *number > after)
+            .take(limit.saturating_add(1))
+            .map(|(_, n)| n.clone())
+            .collect();
+        let more = notices.len() > limit;
+        notices.truncate(limit);
+        Ok(Inbox {
+            notices,
+            read,
+            more,
+        })
+    }
+
+    async fn mark_inbox_read(
+        &self,
+        ctx: &WriteContext,
+        through: NoticeNumber,
+        respond: Respond<'_, NoticeNumber>,
+    ) -> StoreResult<Written<NoticeNumber>> {
+        self.write(ctx, respond, |tx| {
+            if through >= tx.st.next_notice {
+                return Err(StoreError::NoticeUnwritten(through));
+            }
+            let read = tx.st.inbox_read.entry(ctx.agent.clone()).or_default();
+            *read = (*read).max(through);
+            Ok(*read)
+        })
+    }
+
+    async fn set_push(
+        &self,
+        ctx: &WriteContext,
+        target: Option<PushTarget>,
+        respond: Respond<'_, Option<PushTarget>>,
+    ) -> StoreResult<Written<Option<PushTarget>>> {
+        self.write(ctx, respond, |tx| {
+            match &target {
+                Some(t) => tx.st.push.insert(ctx.agent.clone(), t.clone()),
+                None => tx.st.push.remove(&ctx.agent),
+            };
+            Ok(target)
+        })
+    }
+
+    async fn push_target(&self, agent: &AgentId) -> StoreResult<Option<PushTarget>> {
+        Ok(self.lock().push.get(agent).cloned())
     }
 
     async fn purge_requests(&self, before: Timestamp) -> StoreResult<u64> {

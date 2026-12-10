@@ -592,11 +592,44 @@ fn every_response() -> Vec<(&'static str, Value, Reader)> {
         created_at: t0(),
     };
     let subscription = SubscriptionView {
-        address: "mac:alancruz-ad".parse().unwrap(),
+        agent: "mac:alancruz-ad".parse().unwrap(),
         project: Some("uwb".parse().unwrap()),
-        notices: muster_core::NoticeKind::DEFAULT.map(Growing::Known).into(),
+        notices: muster_core::NoticeKind::SUBSCRIBER
+            .map(Growing::Known)
+            .into(),
         expires_at: Some(t0()),
     };
+    let lease_expiring = NoticeView {
+        agent: "mac:w-build-3".parse().unwrap(),
+        number: muster_core::NoticeNumber::new(1843),
+        kind: muster_core::NoticeKind::LeaseExpiring.into(),
+        task: Some("uwb-17".parse().unwrap()),
+        event: None,
+        created_at: t0(),
+        summary: "uwb-17: the lease ends in 4m".into(),
+        health: None,
+    };
+    let note_added = NoticeView {
+        number: muster_core::NoticeNumber::new(1844),
+        kind: muster_core::NoticeKind::NoteAdded.into(),
+        event: Some("ev1".parse().unwrap()),
+        summary: "uwb-17: mac:w1 added a finding".into(),
+        ..lease_expiring.clone()
+    };
+    let health = NoticeView {
+        number: muster_core::NoticeNumber::new(1902),
+        kind: muster_core::NoticeKind::Health.into(),
+        task: None,
+        summary: "health notifier_lag: warn (was ok): p95 22 s (120 notices)".into(),
+        health: Some(HealthView {
+            check: DoctorCheck::NotifierLag.into(),
+            level: CheckLevel::Warn,
+            was: CheckLevel::Ok,
+            detail: "p95 22 s (120 notices)".into(),
+        }),
+        ..lease_expiring.clone()
+    };
+    let notices = vec![lease_expiring, note_added, health];
     let doctor = DoctorReport {
         checks: vec![CheckResult {
             check: DoctorCheck::Database.into(),
@@ -741,6 +774,42 @@ fn every_response() -> Vec<(&'static str, Value, Reader)> {
         ),
         ("DoctorReport", v(&doctor), reread::<DoctorReport>),
         (
+            "InboxPage",
+            v(&InboxPage {
+                notices: notices.clone(),
+                read: muster_core::NoticeNumber::new(1842),
+                more: true,
+            }),
+            reread::<InboxPage>,
+        ),
+        (
+            "InboxPosition",
+            v(&InboxPosition {
+                read: muster_core::NoticeNumber::new(1902),
+            }),
+            reread::<InboxPosition>,
+        ),
+        (
+            "PushView",
+            v(&PushView {
+                target: Some(
+                    "webhook:ops"
+                        .parse::<muster_core::PushTarget>()
+                        .unwrap()
+                        .into(),
+                ),
+            }),
+            reread::<PushView>,
+        ),
+        (
+            "NoticeBatch",
+            v(&NoticeBatch {
+                agent: "mac:w-build-3".parse().unwrap(),
+                notices,
+            }),
+            reread::<NoticeBatch>,
+        ),
+        (
             "Problem",
             v(&Problem::new(muster_core::ExitCode::AlreadyClaimed, "held")
                 .unwrap()
@@ -860,11 +929,13 @@ fn every_request_body() -> Vec<(&'static str, Value, Reader)> {
             json!({"repo": {"by": "path", "machine": "mac", "path": "/r"}}),
             reread::<MapRepoBody>,
         ),
+        ("SubscribeBody", json!({}), reread::<SubscribeBody>),
         (
-            "SubscribeBody",
-            json!({"address": "mac:alancruz-ad"}),
-            reread::<SubscribeBody>,
+            "MarkReadBody",
+            json!({"through": 1843}),
+            reread::<MarkReadBody>,
         ),
+        ("PushBody", json!({"target": "rex"}), reread::<PushBody>),
     ]
 }
 
@@ -1001,9 +1072,21 @@ fn a_value_a_newer_server_added_is_kept_by_name() {
             reread::<NoteView>,
         ),
         (
-            json!({"address": "mac:w1", "notices": ["ready", "digest"]}),
+            json!({"agent": "mac:w1", "notices": ["ready", "digest"]}),
             reread::<SubscriptionView>,
         ),
+        (
+            json!({"agent": "mac:w1", "number": 7, "kind": "answered", "task": "uwb-1",
+                   "created_at": "2026-11-24T00:00:00Z", "summary": "uwb-1: answered"}),
+            reread::<NoticeView>,
+        ),
+        (
+            json!({"agent": "mac:w1", "number": 8, "kind": "health",
+                   "created_at": "2026-11-24T00:00:00Z", "summary": "health disk: fail (was ok)",
+                   "health": {"check": "disk", "level": "fail", "was": "ok", "detail": "d"}}),
+            reread::<NoticeView>,
+        ),
+        (json!({"target": "pager:me"}), reread::<PushView>),
         (
             json!({"task": task, "matched": ["title", "labels"]}),
             reread::<SearchHitView>,
@@ -1070,7 +1153,15 @@ fn a_grown_fields_schema_is_its_sets() {
         ),
         (
             &s["SubscriptionView"]["properties"]["notices"]["items"]["enum"],
+            names(schema::names(&schema::SUBSCRIBER_KINDS)),
+        ),
+        (
+            &s["NoticeView"]["properties"]["kind"]["enum"],
             names(schema::names(&schema::NOTICE_KINDS)),
+        ),
+        (
+            &s["HealthView"]["properties"]["check"]["$ref"],
+            json!("#/components/schemas/DoctorCheck"),
         ),
         (
             &s["CheckResult"]["properties"]["check"]["$ref"],
@@ -1173,6 +1264,15 @@ fn query_parameters_keep_the_core_types_constraints() {
     let (from, required) = param::<ImportParams>("from");
     assert_eq!(from["enum"], json!(["muster", "beads"]), "{from}");
     assert!(!required);
+    let (after, required) = param::<InboxParams>("after");
+    assert_eq!(
+        (after["type"].clone(), after["minimum"].clone()),
+        (json!("integer"), json!(0))
+    );
+    assert!(!required);
+    let (wait, required) = param::<InboxParams>("wait");
+    assert_eq!(wait["type"], "string", "{wait}");
+    assert!(!required);
     let (q, required) = param::<SearchParams>("q");
     assert_eq!(
         (q["type"].clone(), q["minLength"].clone()),
@@ -1235,6 +1335,7 @@ fn each_operation_that_reads_a_query_names_its_parameters() {
         ["project", "status", "label", "claimed_by"]
     );
     assert_eq!(names("unsubscribe"), ["project"]);
+    assert_eq!(names("listInbox"), ["after", "wait"]);
     assert_eq!(names("importTasks"), ["from"]);
     assert_eq!(names("createTask"), Vec::<String>::new());
 }
@@ -1399,9 +1500,13 @@ fn growing_places() -> BTreeSet<&'static str> {
             "a notice's kind (in a subscription's notices and in an inbox, the holder's \
              kinds `lease_expiring`, `taken_back` and `note_added` and the task-less \
              `health` included: [Notices](notices.md#notice-kinds))",
-            &["SubscriptionView/properties/notices/items"],
+            &[
+                "SubscriptionView/properties/notices/items",
+                "NoticeView/properties/kind",
+            ],
         ),
-        // Not in `/v1` yet.
+        // A string with no `enum`, nor a `pattern` in an answer, so a new adapter
+        // reaches an old client.
         ("a push target's adapter (`rex`, `webhook:<name>`)", &[]),
         (
             "where a search matched",
@@ -1551,4 +1656,88 @@ fn closed_enums_with_hand_written_schemas_have_no_new_variants() {
              change per docs/versioning.md, unless the set is declared growing there"
         );
     }
+}
+
+#[test]
+fn a_notice_view_shows_its_notice_and_a_health_change_by_name() {
+    let notice = muster_core::NewNotice {
+        agent: "mac:op".parse().unwrap(),
+        kind: muster_core::NoticeKind::Health,
+        task: None,
+        event: None,
+        source: "notifier_lag@2026-11-24T00:00:00Z".into(),
+        created_at: t0(),
+        health: Some(muster_core::HealthChange {
+            check: "notifier_lag".into(),
+            level: muster_core::HealthLevel::Warn,
+            was: muster_core::HealthLevel::Ok,
+            detail: "p95 22 s (120 notices)".into(),
+        }),
+    }
+    .numbered(muster_core::NoticeNumber::new(1902));
+    let summary = "health notifier_lag: warn (was ok): p95 22 s (120 notices)";
+    let view = NoticeView::new(&notice, summary.into());
+    assert_eq!(
+        serde_json::to_value(&view).unwrap(),
+        json!({
+            "agent": "mac:op", "number": 1902, "kind": "health",
+            "created_at": "2026-11-24T00:00:00Z", "summary": summary,
+            "health": {
+                "check": "notifier_lag", "level": "warn", "was": "ok",
+                "detail": "p95 22 s (120 notices)"
+            }
+        })
+    );
+    // A check this build doesn't know is shown by its name, as a client reads it.
+    let mut newer = notice.health.clone().unwrap();
+    newer.check = "disk_temperature".into();
+    newer.level = muster_core::HealthLevel::Fail;
+    let shown = HealthView::from(&newer);
+    assert_eq!(shown.check, Growing::Unknown("disk_temperature".into()));
+    assert_eq!(shown.level, CheckLevel::Fail);
+    assert_eq!(shown.was, CheckLevel::Ok);
+}
+
+#[test]
+fn a_push_body_takes_rex_or_a_named_webhook_and_its_view_reads_a_newer_adapter() {
+    for target in ["rex", "webhook:ops"] {
+        let body: PushBody = serde_json::from_value(json!({ "target": target })).unwrap();
+        assert_eq!(body.target.to_string(), target);
+    }
+    for target in ["slack", "webhook:", "webhook:a b", "Rex"] {
+        assert!(
+            serde_json::from_value::<PushBody>(json!({ "target": target })).is_err(),
+            "{target}"
+        );
+    }
+    // No target is no push: `muster push --off` prints `{}`.
+    let cleared: PushView = serde_json::from_value(json!({})).unwrap();
+    assert_eq!(cleared.target, None);
+    assert_eq!(serde_json::to_value(&cleared).unwrap(), json!({}));
+    let newer: PushView = serde_json::from_value(json!({"target": "pager:me"})).unwrap();
+    assert_eq!(newer.target, Some(Growing::Unknown("pager:me".into())));
+    // The request's schema holds the rule; the answer's leaves room for a new adapter.
+    let doc = serde_json::to_value(openapi()).unwrap();
+    let s = &doc["components"]["schemas"];
+    let forms = &s["PushBody"]["properties"]["target"]["oneOf"];
+    assert_eq!(forms[0]["enum"], json!(["rex"]));
+    assert_eq!(forms[1]["pattern"], "^webhook:[A-Za-z0-9_-]{1,64}$");
+    assert!(
+        s["PushView"]["properties"]["target"]
+            .get("pattern")
+            .is_none()
+    );
+    assert!(s["PushView"]["properties"]["target"].get("enum").is_none());
+}
+
+#[test]
+fn a_subscription_names_no_address_its_agent_is_the_caller() {
+    assert!(
+        serde_json::from_value::<SubscribeBody>(json!({"address": "mac:alancruz-ad"})).is_err()
+    );
+    let doc = serde_json::to_value(openapi()).unwrap();
+    let s = &doc["components"]["schemas"];
+    assert!(s["SubscribeBody"]["properties"].get("address").is_none());
+    assert!(s["SubscriptionView"]["properties"].get("address").is_none());
+    assert_eq!(s["SubscriptionView"]["required"][0], "agent");
 }

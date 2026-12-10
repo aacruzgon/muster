@@ -6,10 +6,10 @@ use std::collections::BTreeSet;
 
 use jiff::Timestamp;
 use muster_core::{
-    Actor, AgentId, BlockedOn, ClaimEnd, ClaimEpoch, EventId, EventVerb, HistoryEntry, Link,
-    LinkKind, Machine, Note, NoteKind, NoticeKind, Outcome, Priority, Project, ProjectKey,
-    ProjectName, RepoMatch, RepoRemote, Revision, Status, Subscription, SystemActor, Task, TaskId,
-    TaskKind, TaskNumber, Title,
+    Actor, AgentId, BlockedOn, ClaimEnd, ClaimEpoch, EventId, EventVerb, HealthChange, HealthLevel,
+    HistoryEntry, Link, LinkKind, Machine, Note, NoteKind, Notice, NoticeKind, NoticeNumber,
+    Outcome, Priority, Project, ProjectKey, ProjectName, RepoMatch, RepoRemote, Revision, Status,
+    Subscription, SystemActor, Task, TaskId, TaskKind, TaskNumber, Title,
 };
 use serde::{Deserialize, Serialize};
 use utoipa::openapi::RefOr;
@@ -18,8 +18,8 @@ use utoipa::openapi::schema::{
 };
 use utoipa::{PartialSchema, ToSchema};
 
-use crate::Growing;
-use crate::schema;
+use crate::response::{CheckLevel, DoctorCheck};
+use crate::{Growing, schema};
 
 /// The shape version a task document carries, `muster.task/1` (docs/versioning.md),
 /// so a parser can check what it got.
@@ -506,12 +506,12 @@ impl From<&Project> for ProjectView {
     }
 }
 
-/// A subscription.
+/// A subscription: the agent it tells, and what it tells it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct SubscriptionView {
-    /// The `rex-agent` address told.
+    /// The agent that subscribed, and is told.
     #[schema(schema_with = schema::agent_id)]
-    pub address: AgentId,
+    pub agent: AgentId,
     /// The project, or every project.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(schema_with = schema::project_key, required = false)]
@@ -528,10 +528,95 @@ pub struct SubscriptionView {
 impl From<&Subscription> for SubscriptionView {
     fn from(s: &Subscription) -> Self {
         Self {
-            address: s.address.clone(),
+            agent: s.agent.clone(),
             project: s.project.clone(),
             notices: s.notices.iter().copied().map(Growing::Known).collect(),
             expires_at: s.expires_at,
+        }
+    }
+}
+
+/// What a `health` notice tells: a server check of `muster doctor` that changed level.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct HealthView {
+    /// The check.
+    #[schema(value_type = DoctorCheck)]
+    pub check: Growing<DoctorCheck>,
+    /// Its new level.
+    pub level: CheckLevel,
+    /// The level it left.
+    pub was: CheckLevel,
+    /// What the check found, in words.
+    pub detail: String,
+}
+
+impl From<&HealthChange> for HealthView {
+    fn from(h: &HealthChange) -> Self {
+        let check = serde_json::from_value(serde_json::Value::String(h.check.clone()))
+            .unwrap_or_else(|_| Growing::Unknown(h.check.clone()));
+        Self {
+            check,
+            level: h.level.into(),
+            was: h.was.into(),
+            detail: h.detail.clone(),
+        }
+    }
+}
+
+impl From<HealthLevel> for CheckLevel {
+    fn from(level: HealthLevel) -> Self {
+        match level {
+            HealthLevel::Ok => Self::Ok,
+            HealthLevel::Warn => Self::Warn,
+            HealthLevel::Fail => Self::Fail,
+        }
+    }
+}
+
+/// One notice in an inbox, as `GET /v1/inbox` and a `muster` webhook show it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct NoticeView {
+    /// The recipient.
+    #[schema(schema_with = schema::agent_id)]
+    pub agent: AgentId,
+    /// Its number: a recipient drops a repeat by it.
+    #[schema(schema_with = schema::notice_number)]
+    pub number: NoticeNumber,
+    /// What it tells.
+    #[schema(schema_with = schema::notice_kind)]
+    pub kind: Growing<NoticeKind>,
+    /// The task it concerns; absent only for `health`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(schema_with = schema::task_id, required = false)]
+    pub task: Option<TaskId>,
+    /// The event it came from, if one did: absent for `lease_expiring`, for a `ready`
+    /// found when a deferral ended or by the scan at a start with no cursor, and for
+    /// `health`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(schema_with = schema::event_id, required = false)]
+    pub event: Option<EventId>,
+    /// When it was made, by `musterd`'s clock.
+    #[schema(schema_with = schema::timestamp)]
+    pub created_at: Timestamp,
+    /// One line saying what happened, such as `uwb-17: the lease ends in 4m`.
+    pub summary: String,
+    /// For `health` only: the check that changed level.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<HealthView>,
+}
+
+impl NoticeView {
+    /// The view of `notice`, with the one-line summary `musterd` gives it.
+    pub fn new(notice: &Notice, summary: String) -> Self {
+        Self {
+            agent: notice.agent.clone(),
+            number: notice.number,
+            kind: Growing::Known(notice.kind),
+            task: notice.task.clone(),
+            event: notice.event.clone(),
+            created_at: notice.created_at,
+            summary,
+            health: notice.health.as_ref().map(HealthView::from),
         }
     }
 }

@@ -359,7 +359,7 @@ const MORE: &[(&str, Case)] = &[
 ];
 
 /// The operations whose CLI commands are still stubs (docs/roadmap.md: `graph` and
-/// `import` Phase 4's, `watch` and the stream R4's), and
+/// `import` Phase 4's, `watch`, `inbox`, `push` and the stream R4's), and
 /// `listEvents`, which `show --events` doesn't use. When one is built, its requests are
 /// checked here too.
 const NOT_SENT_YET: &[&str] = &[
@@ -368,6 +368,10 @@ const NOT_SENT_YET: &[&str] = &[
     "streamEvents",
     "subscribe",
     "unsubscribe",
+    "listInbox",
+    "markInboxRead",
+    "setPush",
+    "clearPush",
     "importTasks",
 ];
 

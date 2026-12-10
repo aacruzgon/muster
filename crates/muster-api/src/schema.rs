@@ -4,7 +4,9 @@
 
 use serde::Serialize;
 use serde_json::Value;
-use utoipa::openapi::schema::{ArrayBuilder, Object, ObjectBuilder, Schema, SchemaType, Type};
+use utoipa::openapi::schema::{
+    ArrayBuilder, Object, ObjectBuilder, OneOfBuilder, Schema, SchemaType, Type,
+};
 use utoipa::openapi::{KnownFormat, RefOr, SchemaFormat};
 use utoipa::{PartialSchema, ToSchema};
 
@@ -80,7 +82,9 @@ pub(crate) const NOTE_KINDS: [NoteKind; 4] = [
     NoteKind::Report,
 ];
 /// Every notice kind.
-pub(crate) const NOTICE_KINDS: [NoticeKind; 4] = NoticeKind::DEFAULT;
+pub(crate) const NOTICE_KINDS: [NoticeKind; 9] = NoticeKind::ALL;
+/// The notice kinds a subscription may name.
+pub(crate) const SUBSCRIBER_KINDS: [NoticeKind; 6] = NoticeKind::SUBSCRIBER;
 /// Every event verb.
 pub(crate) const EVENT_VERBS: [EventVerb; 14] = [
     EventVerb::Created,
@@ -132,9 +136,52 @@ pub(crate) fn release_note_kind() -> Object {
 }
 pub(crate) fn notices() -> ArrayBuilder {
     ArrayBuilder::new()
-        .items(one_of(&NOTICE_KINDS, "What a subscriber is told"))
+        .items(one_of(&SUBSCRIBER_KINDS, "What a subscriber is told"))
         .unique_items(true)
-        .description(Some("Notices, each at most once"))
+        .description(Some(
+            "Notices, each at most once: subscriber kinds only, since the holder's follow the claim",
+        ))
+}
+pub(crate) fn notice_kind() -> Object {
+    one_of(&NOTICE_KINDS, "What a notice tells")
+}
+pub(crate) fn notice_number() -> Object {
+    ObjectBuilder::new()
+        .schema_type(Type::Integer)
+        .minimum(Some(0))
+        .description(Some(
+            "A notice's number, from counter:notices; as a read position, 0 is nothing read",
+        ))
+        .build()
+}
+pub(crate) fn push_target() -> RefOr<Schema> {
+    let rex = ObjectBuilder::new()
+        .schema_type(Type::String)
+        .enum_values(Some(["rex"]))
+        .description(Some("musterd runs rex-agent tell to the agent itself"));
+    let webhook = text(
+        "A webhook musterd.toml defines, by its name: 1 to 64 ASCII letters, digits, - and _",
+        Some("^webhook:[A-Za-z0-9_-]{1,64}$"),
+    );
+    OneOfBuilder::new()
+        .item(rex)
+        .item(webhook)
+        .description(Some(
+            "A push target: rex, or webhook:<name> for a webhook musterd.toml defines",
+        ))
+        .into()
+}
+pub(crate) fn push_target_view() -> Object {
+    text(
+        "A push target: rex or webhook:<name>; a set of adapters that grows in /v1",
+        None,
+    )
+}
+pub(crate) fn inbox_wait() -> Object {
+    text(
+        "How long to wait for a first notice, humantime text up to 60s, such as 30s",
+        None,
+    )
 }
 pub(crate) fn search_fields() -> ArrayBuilder {
     ArrayBuilder::new()
@@ -318,4 +365,8 @@ param_schemas! {
     AgentIdParam => agent_id;
     /// A status's schema.
     StatusParam => status;
+    /// A notice number's schema.
+    NoticeNumberParam => notice_number;
+    /// An inbox wait's schema.
+    InboxWaitParam => inbox_wait;
 }
