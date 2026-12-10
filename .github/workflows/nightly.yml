@@ -2,7 +2,8 @@
 # merge (docs/testing.md, "What runs nightly and weekly"; docs/development/pull-requests.md).
 #
 #   - nightly, 02:30 in Toronto: `cargo deny` against a crates.io index fetched that night, and the
-#     store, server and testkit suites against the newest SurrealDB 4.x release;
+#     store, server and testkit suites against the newest SurrealDB 4.x release, and the
+#     fault-injection suite on the pinned one;
 #   - weekly, Sundays at 02:30: cargo-mutants on muster-core and muster-store, one shard a week.
 #
 # A separate workflow rather than jobs in ci.yml: ci.yml stays the pull request gate, a red
@@ -154,10 +155,51 @@ jobs:
           MUSTER_CONCURRENCY_LONG: "1"
         run: cargo test --package muster-store --package musterd --package muster-testkit --all-features --locked
 
+  # X1's fault-injection suite (docs/testing.md, "Fault injection") on the pinned SurrealDB, as
+  # ci.yml's check installs it: SurrealDB killed with SIGKILL during commits, a lost commit
+  # answer replayed by its idempotency key, musterd restarted with claims live. The target skips
+  # itself unless MUSTER_FAULTS=1, so ci.yml's workspace run builds it but doesn't run it.
+  faults:
+    name: faults
+    if: github.event.schedule == '30 2 * * *' || inputs.run == 'nightly'
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","muster-ci","heavy"]') }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain
+        run: .github/scripts/retry-network.sh rustup toolchain install
+      - name: Pick the build folder for this toolchain and Cargo.lock
+        run: .github/scripts/target-dir.sh
+      - name: Install SurrealDB
+        env:
+          SURREAL_VERSION: "4.0.1"
+          SURREAL_SHA256: 9d9d26313bf3f1aeffd066def9493932c79053fc9bca8f1b39f83d511f65577d
+        run: |
+          dir="$RUNNER_TEMP/surrealdb"
+          rm -rf "$dir"
+          mkdir -p "$dir"
+          curl -fsSL --retry 5 --retry-all-errors -o "$dir/surreal.tgz" \
+            "https://github.com/surrealdb/surrealdb/releases/download/v$SURREAL_VERSION/surreal-v$SURREAL_VERSION.linux-amd64.tgz"
+          echo "$SURREAL_SHA256  $dir/surreal.tgz" | sha256sum --check --strict
+          tar -xzf "$dir/surreal.tgz" -C "$dir" --no-same-owner surreal
+          bin="$dir/surreal"
+          test -f "$bin" && test -x "$bin"
+          "$bin" version
+          echo "MUSTER_SURREAL_BIN=$bin" >> "$GITHUB_ENV"
+          echo "MUSTER_REQUIRE_SURREAL=1" >> "$GITHUB_ENV"
+      - name: Fault-injection suite
+        env:
+          MUSTER_FAULTS: "1"
+        run: cargo test --package musterd --test faults --all-features --locked -- --nocapture
+
+  # Reports only for main: a run dispatched on another branch (to try a change to this file, or
+  # a suite before it merges) shows its result in the Actions list and touches no issue.
   nightly-report:
     name: nightly-report
-    needs: [deny-fresh, surrealdb-newest]
-    if: always() && (github.event.schedule == '30 2 * * *' || inputs.run == 'nightly')
+    needs: [deny-fresh, surrealdb-newest, faults]
+    if: always() && github.ref == 'refs/heads/main' && (github.event.schedule == '30 2 * * *' || inputs.run == 'nightly')
     runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '["self-hosted","muster-ci"]') }}
     timeout-minutes: 10
     permissions:
@@ -174,6 +216,7 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           DENY: ${{ needs.deny-fresh.result }}
           SURREAL: ${{ needs.surrealdb-newest.result }}
+          FAULTS: ${{ needs.faults.result }}
         run: |
           report() { # result title what
             local body="$RUNNER_TEMP/body.md"
@@ -193,6 +236,8 @@ jobs:
           report "$DENY" "Nightly: cargo deny fails on main" "cargo deny with a fresh index (deny-fresh)"
           report "$SURREAL" "Nightly: the newest SurrealDB 4.x release fails the suites" \
             "The store, server and testkit suites on the newest SurrealDB 4.x (surrealdb-newest)"
+          report "$FAULTS" "Nightly: the fault-injection suite fails on main" \
+            "The fault-injection suite on SurrealDB 4.0.1 (faults)"
 
   # cargo-mutants on the two crates whose tests should catch any change to their logic. A
   # full pass doesn't fit in a night (docs/testing.md, "Mutation testing"), so each crate's
