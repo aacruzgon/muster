@@ -6,9 +6,9 @@
 //!   and `GET /v1/stream` never are.
 //! - **Request bodies** may be zstd or gzip. [`refuse_unknown_codings`], inside the
 //!   authentication layer, refuses any other encoding (415) before the body is read. A body
-//!   is decompressed only when its handler reads it, by [`decompress`], which stops as soon as
-//!   the output passes the cap (413), so a decompression bomb costs no more than an honest
-//!   body of the cap's size.
+//!   is decompressed only when its handler reads it: the handler buffers it as received, and
+//!   [`decompress`] stops as soon as the output passes the cap (413), so a decompression bomb
+//!   costs a bounded amount of memory, about 20 MiB at the peak (docs/security.md).
 
 use std::io::Read;
 
