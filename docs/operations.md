@@ -91,7 +91,7 @@ This deployment's units, whose files are in [`deploy/systemd/`](../deploy/system
   ```toml
   # tailscale, this deployment's
   bind = "100.99.23.103:7070"
-  allowed_peers = ["alans-macbook-pro", "acruzdebian"]
+  allowed_peers = ["alans-macbook-pro-1", "acruzdebian"]
 
   # local: one machine; either listener, or both
   peer_check = "local"
@@ -155,7 +155,7 @@ This deployment's units, whose files are in [`deploy/systemd/`](../deploy/system
 | `musterd`'s schema at its start | the CLI, on the PC, when the server is unreachable: the same `systemctl --user show musterd -p SubState -p ExecMainStatus`, then the drift report from `journalctl --user -u musterd` | — | the unit is `failed` with status 78: "`musterd` found the schema drifted", with the definitions it named |
 | `musterd`'s password file | the CLI, on the PC, when the server is unreachable: `systemctl --user show musterd -p SubState -p ExecMainStatus` | — | the unit loops in `auto-restart` with `243/CREDENTIALS`: "`musterd` can't read `~/.config/muster/musterd.pass`" |
 | Clock against the change feed | server: `muster_core::check_clock` | — | the clock is behind the newest versionstamp (writes are refused) |
-| Tailscale node keys | server: the LocalAPI's status, `KeyExpiry` of `acruzdebian` and `alans-macbook-pro` | a node's key has an expiry | — |
+| Tailscale node keys | server: the LocalAPI's status, `KeyExpiry` of `acruzdebian` and `alans-macbook-pro-1` | a node's key has an expiry | — |
 | Conflict rate | server: the metrics' [hour window](#the-hour-window) | over 5% of writes | — |
 | Secret scan | server: text written since the last scan | a token-shaped string | — |
 | Read latency p95 (N2) | server: `muster_request_duration_seconds` for `ready` and `show`, over the [hour window](#the-hour-window) | either command's p95 is over 50 ms ([below](#latency-against-n2-and-n3)) | — |
@@ -304,7 +304,7 @@ A unit that the kernel kills at its `MemoryMax=`, or that crashes, is restarted 
   2. take the SHA-256 of `age-v<version>-linux-amd64.tar.gz` from `gh api repos/FiloSottile/age/releases/tags/v<version> --jq '.assets[] | [.name, .digest] | @tsv'`, and check that `sha256sum` of a download gives the same;
   3. change both pins, and the version where the script's header and the list above name it, in one pull request;
   4. once it is merged, run `sudo bash deploy/install-pc.sh --skip-runners` on the PC. It installs the new release beside the old one and moves the link, so the next backup uses it. To go back, point the link at the old directory: `sudo ln -sfn age-<old version>/age /opt/muster/age`.
-- **Install, once, by hand in the Tailscale admin console:** disable key expiry for the PC (`acruzdebian`) and the Mac (`alans-macbook-pro`). Both node keys expire on **2027-04-04**, 180 days after the nodes were added ([spike P0.8](spikes/p0-8.md)); an expired key takes the node off the tailnet until someone logs it in again, and the Mac then can't reach `musterd`. `muster doctor` warns while either key has an expiry.
+- **Install, once, by hand in the Tailscale admin console:** disable key expiry for the PC (`acruzdebian`) and the Mac (`alans-macbook-pro-1`). A node key expires 180 days after its node was added ([spike P0.8](spikes/p0-8.md)): the PC's on **2027-04-04** and the Mac's on **2027-06-01**. An expired key takes the node off the tailnet until someone logs it in again, and the Mac then can't reach `musterd`. `muster doctor` warns while either key has an expiry.
 - `cargo xtask deploy` ([`xtask/src/deploy.rs`](../xtask/src/deploy.rs)), run on the Mac, builds `HEAD` for the Mac, sends `HEAD` to the PC over SSH (`git archive`, into `~/.cache/muster-deploy`) and builds it there, then **stops `musterd`, puts the new binaries in `~/.local/bin`, runs `musterd admin migrate`, starts the new `musterd` and waits for `/readyz`**, all in one SSH session. The CLI and `musterd` on the Mac are updated last, so client and server never drift. It refuses a working tree with changes, since the PC builds `HEAD`. The PC builds its own binaries because it is `x86_64-unknown-linux-gnu`: cross-compiling SurrealDB's C dependencies from the Mac would need a Linux toolchain there. `--dry-run` prints the steps and runs none; `--server-only` leaves the Mac alone; `--host` (default `acruzgon@acruzdebian`, or `MUSTER_DEPLOY_HOST`), `--unit`, the server's directories and `--ready-timeout` (default `2m`) point it at a stand-in.
   - On the first upgrade to a version that uses `admin.sock.lock`, stop the old server before using the new admin commands or starting a new server. The old process does not take the lock.
   - **Why stop first** ([review Q5](reviews/surrealdb-docs.md#q5-migrations-while-musterd-is-running)): a migration that replaces an index (`DEFINE INDEX OVERWRITE`) holds other sessions' writes to its table while it builds, for up to 60 seconds, and an old `musterd` still running would keep writing rows the new schema may refuse. With `musterd` stopped, nothing else writes while the schema changes, and the new binary's schema check passes at its first start.

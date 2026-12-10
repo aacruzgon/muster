@@ -374,5 +374,5 @@ if [[ -e "$CONF/mac.token" ]] || ((DRY_RUN)); then
   note "  then delete it here: rm $CONF/mac.token"
 fi
 note "- in the Tailscale admin console, disable key expiry for acruzdebian and alans-macbook-pro-1"
-note "  (both expire on 2027-04-04; docs/operations.md, \"Install and update\")"
+note "  (they expire on 2027-04-04 and 2027-06-01; docs/operations.md, \"Install and update\")"
 note "- later builds: cargo xtask deploy, from the Mac"
