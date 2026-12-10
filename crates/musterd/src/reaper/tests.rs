@@ -255,6 +255,39 @@ async fn a_clock_that_steps_back_during_the_read_and_stays_behind_refuses_writes
 }
 
 #[tokio::test]
+async fn the_recheck_waits_at_least_as_long_as_the_clock_needs() {
+    // The stamp in the clock's millisecond needs 1 ms; one a millisecond past it needs 2,
+    // the most the guard waits. Only the lower bound is checked: a timer never fires early.
+    let mut fx = Fixture::new("PT30S").await;
+    let _ = fx.task().await;
+    let commit = fx.clock.now() - ms(1);
+    for (behind, needs) in [(ms(0), 1), (ms(1), 2)] {
+        let state = fx.with_clock_samples([commit, commit - behind, commit + ms(1)]);
+        let started = std::time::Instant::now();
+        let reading = check_clock(&state).await.unwrap();
+        let waited = started.elapsed();
+        assert!(waited >= Duration::from_millis(needs), "{waited:?}");
+        assert_eq!(reading.check, ClockCheck::Ahead);
+        assert_eq!(state.vitals().clock(), ClockState::InStep);
+    }
+}
+
+#[tokio::test]
+async fn a_stamp_past_the_recheck_window_is_judged_without_waiting() {
+    // The stamp is 2 ms past the clock, so the clock needs 3 ms: more than the guard waits.
+    // A recheck would take a third sample, which `with_clock_samples` doesn't have.
+    let mut fx = Fixture::new("PT30S").await;
+    let _ = fx.task().await;
+    let commit = fx.clock.now() - ms(1);
+    let state = fx.with_clock_samples([commit, commit - ms(2)]);
+    assert_eq!(
+        check_clock(&state).await.unwrap().check,
+        ClockCheck::Behind { by: ms(3) }
+    );
+    assert_eq!(state.vitals().clock(), ClockState::BehindFeed);
+}
+
+#[tokio::test]
 async fn a_clock_stepped_back_is_behind_until_it_passes_the_newest_stamp() {
     let mut fx = Fixture::new("PT30S").await;
     let _ = fx.task().await;
