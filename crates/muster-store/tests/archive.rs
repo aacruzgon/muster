@@ -712,6 +712,50 @@ fn the_store_archives_through_the_guard_on_a_server() {
     });
 }
 
+/// The store's own delete fails on a marker some other write left committed, deleting
+/// nothing and leaving the marker for someone to look at: it creates the marker, so it never
+/// reuses one.
+#[test]
+fn the_stores_delete_fails_on_a_committed_marker() {
+    run(|| async {
+        let Some(server) = ScratchServer::start_or_skip(Storage::Memory).await else {
+            return;
+        };
+        let admin = Connection::open(&as_user(&server, server.muster_admin().unwrap()))
+            .await
+            .unwrap();
+        let _ = migrate::migrate(&admin).await.unwrap();
+        let musterd = server.musterd().unwrap().clone();
+        guard_fixture(&server, &musterd).await;
+        let store = SurrealStore::open(as_user(&server, &musterd))
+            .await
+            .unwrap();
+        server
+            .sql_as(
+                &musterd,
+                "CREATE event_archive:run SET cutoff = time::now() - 400d",
+            )
+            .await
+            .unwrap();
+
+        let old = EventId::new("old").unwrap();
+        let err = store
+            .delete_archived_events(Timestamp::now(), &[old])
+            .await
+            .unwrap_err();
+        assert!(format!("{err:?}").contains("already exists"), "{err:?}");
+        let left = server
+            .sql(
+                "SELECT VALUE record::id(id) FROM event:old; \
+                 SELECT VALUE record::id(id) FROM event_archive",
+            )
+            .await
+            .unwrap();
+        assert_eq!(left[0], json!(["old"]));
+        assert_eq!(left[1], json!(["run"]));
+    });
+}
+
 /// Only the archive writes the marker the guard reads, so it is the only delete of an event.
 #[test]
 fn only_the_archive_names_the_marker() {
