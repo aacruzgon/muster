@@ -17,16 +17,19 @@
 #   4. SurrealDB 4.0.1 at /opt/muster/surreal-4.0.1 (the release's tarball, checked against
 #      its SHA-256), the wrapper /opt/muster/muster-surreal-start, and
 #      muster-surreal.service, enabled with systemd-time-wait-sync.service, and started;
-#   5. lingering for the user (loginctl enable-linger), and ~/.claude/rex-agent;
-#   6. `musterd admin define-users`, as root, then `musterd admin migrate`, as the user,
+#   5. age 1.4.0 at /opt/muster/age-1.4.0/age (the release's tarball, checked against its
+#      SHA-256), which the link /opt/muster/age points at: the backup job's `age`, since
+#      Debian's package is too old for its post-quantum key;
+#   6. lingering for the user (loginctl enable-linger), and ~/.claude/rex-agent;
+#   7. `musterd admin define-users`, as root, then `musterd admin migrate`, as the user,
 #      while musterd isn't running;
-#   7. musterd.service in ~/.config/systemd/user, enabled and started;
-#   8. the checks under the unit: musterd reaches Tailscale's LocalAPI socket for WhoIs
+#   8. musterd.service in ~/.config/systemd/user, enabled and started;
+#   9. the checks under the unit: musterd reaches Tailscale's LocalAPI socket for WhoIs
 #      (/healthz from the PC's own tailnet address answers 200, not 503), and
 #      `musterd admin token rotate` writes ~/.local/state/musterd/machine-tokens.toml
 #      (mode 600): the PC's token, into ~/.config/muster/token, and the Mac's, into
 #      ~/.config/muster/mac.token for you to move to the Mac, each only if missing;
-#   9. deploy/ci-runner/setup-runner.sh again for runner instances 1, 2 and 3, now that
+#  10. deploy/ci-runner/setup-runner.sh again for runner instances 1, 2 and 3, now that
 #      /var/lib/muster and /etc/muster exist, so CI's jobs can't see them (issue #9).
 #
 # What it leaves to you is printed at the end: the Mac's token, and the Tailscale admin
@@ -37,6 +40,12 @@ SURREAL_VERSION="4.0.1"
 # GitHub's asset digest of surreal-v4.0.1.linux-amd64.tgz, as .github/workflows/ci.yml pins it.
 SURREAL_SHA256="9d9d26313bf3f1aeffd066def9493932c79053fc9bca8f1b39f83d511f65577d"
 SURREAL_URL="https://github.com/surrealdb/surrealdb/releases/download/v$SURREAL_VERSION/surreal-v$SURREAL_VERSION.linux-amd64.tgz"
+# The age that encrypts the backups. Their post-quantum key (age1pq1...) needs 1.3.0 or later,
+# and Debian 13's package is 1.2.1. To change it: docs/operations.md, "Bumping age".
+AGE_VERSION="1.4.0"
+# GitHub's asset digest of age-v1.4.0-linux-amd64.tar.gz.
+AGE_SHA256="63d2f666efd5456eff86c956449ecb322f2b6eb6c5a5af4714ebb318650867cd"
+AGE_URL="https://github.com/FiloSottile/age/releases/download/v$AGE_VERSION/age-v$AGE_VERSION-linux-amd64.tar.gz"
 # The tailnet names of the nodes allowed to connect (Node.ComputedName, as WhoIs answers it).
 ALLOWED_PEERS='["alans-macbook-pro-1", "acruzdebian"]'
 SURREAL_PORT=8000
@@ -241,7 +250,31 @@ if ((!DRY_RUN)); then
   note "SurrealDB answers on 127.0.0.1:$SURREAL_PORT"
 fi
 
-say "5. lingering for $TARGET_USER, and ~/.claude/rex-agent"
+say "5. age $AGE_VERSION, for the backups' post-quantum key"
+AGE_BIN="/opt/muster/age-$AGE_VERSION/age"
+if [[ -x "$AGE_BIN" && "$("$AGE_BIN" --version 2>/dev/null)" == "v$AGE_VERSION" ]]; then
+  note "$AGE_BIN is $AGE_VERSION"
+elif ((DRY_RUN)); then
+  printf '   [dry run] download %s, check its SHA-256 %s and install its age as %s\n' \
+    "$AGE_URL" "$AGE_SHA256" "$AGE_BIN"
+else
+  work="$(mktemp -d)"
+  curl -fsSL --retry 5 -o "$work/age.tar.gz" "$AGE_URL"
+  echo "$AGE_SHA256  $work/age.tar.gz" | sha256sum --check --strict
+  tar -xzf "$work/age.tar.gz" -C "$work" --no-same-owner age/age
+  change install -d -o root -g root -m 755 "${AGE_BIN%/age}"
+  change install -o root -g root -m 755 "$work/age/age" "$AGE_BIN"
+  rm -rf "$work"
+fi
+# muster-backup.service's PATH has /opt/muster before /usr/bin, so this link is the `age` the
+# backup job runs, with or without Debian's package, and a new version needs no new unit.
+if [[ "$(readlink /opt/muster/age)" == "age-$AGE_VERSION/age" ]]; then
+  note "/opt/muster/age points at it"
+else
+  change ln -sfn "age-$AGE_VERSION/age" /opt/muster/age
+fi
+
+say "6. lingering for $TARGET_USER, and ~/.claude/rex-agent"
 if [[ "$(loginctl show-user "$TARGET_USER" -p Linger --value 2>/dev/null)" == yes ]]; then
   note "lingering is on"
 else
@@ -250,7 +283,7 @@ fi
 # musterd.service's ReadWritePaths=-%h/.claude/rex-agent must find it at the first start.
 change as_user mkdir -p "$UHOME/.claude/rex-agent"
 
-say "6. define-users (as root) and migrate (as $TARGET_USER)"
+say "7. define-users (as root) and migrate (as $TARGET_USER)"
 change "$MUSTERD" --config "$CONF/musterd.toml" admin define-users
 musterd_active=0
 if ((IS_ROOT)) && user_systemctl is-active --quiet musterd.service 2>/dev/null; then musterd_active=1; fi
@@ -260,7 +293,7 @@ else
   change as_user "$MUSTERD" --config "$CONF/musterd.toml" admin migrate
 fi
 
-say "7. musterd.service"
+say "8. musterd.service"
 change as_user mkdir -p "$UHOME/.config/systemd/user"
 install_file "$REPO/deploy/systemd/musterd.service" "$UHOME/.config/systemd/user/musterd.service" 644 "$UID_N" "$GID_N" musterd_unit_changed
 ((musterd_unit_changed)) && change user_systemctl daemon-reload
@@ -271,7 +304,7 @@ else
   change user_systemctl start musterd.service
 fi
 
-say "8. the checks under musterd.service: WhoIs over the LocalAPI socket, and token rotate"
+say "9. the checks under musterd.service: WhoIs over the LocalAPI socket, and token rotate"
 if ((DRY_RUN)); then
   note "[dry run] would wait for http://$TAILNET_IP:$MUSTERD_PORT/readyz and check /healthz answers 200"
   note "[dry run] would run 'musterd admin token rotate pc' if $CONF/token is missing, and 'mac' if $TOKENS has no mac"
@@ -325,7 +358,7 @@ else
   fi
 fi
 
-say "9. the CI runners again, so their jobs can't see /var/lib/muster and /etc/muster (issue #9)"
+say "10. the CI runners again, so their jobs can't see /var/lib/muster and /etc/muster (issue #9)"
 if ((SKIP_RUNNERS)); then
   note "skipped (--skip-runners)"
 else
