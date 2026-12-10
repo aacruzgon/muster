@@ -14,7 +14,8 @@
 //!   a refusal or return Busy, and each race's history linearizable.
 //! - **Racing links.** `a->b` and `c->d` added at once while `b->c` and `d->a` exist, both held
 //!   after their walk of the graph and their write until both have: exactly one links, every
-//!   run, and the two answers are linearizable against a model of the graph. The control,
+//!   run, and the two answers are linearizable against a model of the graph. The loser is
+//!   refused as a cycle, or gives up, busy or past the store's deadline ([`gave_up`]). The control,
 //!   the same two transactions by hand without the `counter:graph` bump, closes the cycle
 //!   every run, and the same check rejects every one of its histories.
 //! - **A claim against a new blocker**, `link a blocks b` and `reopen a`, each racing a claim
@@ -32,6 +33,8 @@
 //! Each test skips, with a message, when there is no `surreal` binary, unless
 //! `MUSTER_REQUIRE_SURREAL=1`, and then it fails.
 
+#[path = "support/gave_up.rs"]
+mod gave_up;
 #[path = "support/runtime.rs"]
 mod runtime;
 
@@ -42,6 +45,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
+use gave_up::{GaveUp, GaveUps};
 use jiff::{SignedDuration, Timestamp};
 use muster_core::{
     AgentId, ClaimEpoch, ClaimToken, Credential, IdempotencyKey, Lease, Link, LinkKind, NotReady,
@@ -351,6 +355,13 @@ impl Gate {
         })
     }
 
+    /// Counts a racer as arrived without holding it: one that gave up before it wrote, which
+    /// the others needn't wait for.
+    fn arrive(&self) {
+        *self.arrived.lock().unwrap() += 1;
+        self.all_here.notify_all();
+    }
+
     /// Waits, on a blocking thread, until all `n` racers have arrived.
     fn wait(&self) {
         tokio::task::block_in_place(|| {
@@ -392,6 +403,15 @@ impl Attempts {
             && let Some(gate) = &self.gate
         {
             gate.wait();
+        }
+    }
+
+    /// Called once the write has returned: if it never wrote, its gate stops waiting for it.
+    fn finished(&self) {
+        if self.calls() == 0
+            && let Some(gate) = &self.gate
+        {
+            gate.arrive();
         }
     }
 
@@ -819,13 +839,18 @@ async fn twenty_way_races(hold: bool) {
         return;
     };
     let scale = scale();
-    let racers = clients(&server, CLIENTS).await;
+    let apart = clients(&server, CLIENTS).await;
+    // All twenty on one connection, each transaction on a session of its own, as `musterd`'s
+    // requests are.
+    let shared = vec![client(&server).await; CLIENTS];
     let recorder = Recorder::new();
     let mut overlapped = 0;
     let mut decided_per_race: BTreeMap<u32, u32> = BTreeMap::new();
     let mut again = 0;
-    for _ in 0..scale.races {
-        let (decided, decided_again) = twenty_way(&server, &store, &racers, hold, &recorder).await;
+    for n in 0..scale.races {
+        // One race in five is on the shared connection.
+        let racers = if n % 5 == 0 { &shared } else { &apart };
+        let (decided, decided_again) = twenty_way(&server, &store, racers, hold, &recorder).await;
         again += decided_again;
         if hold {
             // Every racer read `open`, wrote its claim and reached its commit.
@@ -871,9 +896,15 @@ type Edges = BTreeSet<(usize, usize)>;
 
 /// What a link is answered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(
+    clippy::enum_variant_names,
+    reason = "`Linked::Linked` is the answer that linked, as `Linked::Cycle` is the refusal"
+)]
 enum Linked {
     Linked,
     Cycle,
+    /// Its conflicts outlasted the retries; nothing was written.
+    Busy,
 }
 
 /// The sequential model of `link ... blocks ...` over four tasks: an edge is added unless it
@@ -914,6 +945,7 @@ impl Model for Blocks {
                 Some(after)
             }
             Linked::Cycle if cycle => Some(edges.clone()),
+            Linked::Busy => Some(edges.clone()),
             _ => None,
         }
     }
@@ -927,7 +959,7 @@ impl Model for Blocks {
     }
 
     fn changes_nothing(&self, _: &(usize, usize), output: &Linked) -> bool {
-        *output == Linked::Cycle
+        matches!(output, Linked::Cycle | Linked::Busy)
     }
 }
 
@@ -984,6 +1016,20 @@ async fn racing_edges(server: &ScratchServer, [a, b, c, d]: &[TaskId; 4]) -> usi
     .len()
 }
 
+/// Whether the `blocks` edge `from->to` is stored.
+async fn blocks_edge(server: &ScratchServer, from: &TaskId, to: &TaskId) -> bool {
+    let found = one(
+        server,
+        &format!(
+            "SELECT VALUE id FROM blocks WHERE in = {} AND out = {};",
+            record(from),
+            record(to)
+        ),
+    )
+    .await;
+    !found.as_array().unwrap().is_empty()
+}
+
 /// The two racing links' history: `a->b` by client 0 and `c->d` by client 1, each with its
 /// answer and the ticks it was invoked and answered at.
 type LinkHistory = History<(usize, usize), Linked>;
@@ -1003,7 +1049,9 @@ fn link_order(history: &LinkHistory) -> Result<(), String> {
 /// docs/concurrency.md's racing links, through the store: `a->b` and `c->d`, each held after
 /// its walk of the graph and its write until both have, so both decided to link on a snapshot
 /// without the other's edge. Exactly one links and the other's retry finds the cycle, every
-/// run, and the answers are linearizable under [`Blocks`].
+/// run, and the answers are linearizable under [`Blocks`]. The loser may give up instead; its
+/// edge isn't stored then either, unless its deadline passed on its commit, and it is the one
+/// that linked.
 #[test]
 fn racing_links_through_the_store_link_exactly_one_every_time() {
     run(|| async {
@@ -1013,6 +1061,7 @@ fn racing_links_through_the_store_link_exactly_one_every_time() {
         let scale = scale();
         let racers = clients(&server, 2).await;
         let mut outcomes: BTreeMap<String, u32> = BTreeMap::new();
+        let mut gave_ups = GaveUps::default();
         let started = Instant::now();
         for run in 0..scale.links {
             let ids = square(&server, run).await;
@@ -1033,32 +1082,54 @@ fn racing_links_through_the_store_link_exactly_one_every_time() {
                     let result = s
                         .link(&at("mac:orch", Timestamp::now()), link, &respond)
                         .await;
-                    let answer = match &result {
-                        Ok(Written::Fresh(_)) => Linked::Linked,
-                        Err(StoreError::Cycle) => Linked::Cycle,
+                    attempts.finished();
+                    // `None` past the deadline, when nobody can tell whether it linked.
+                    let (answer, gave_up) = match &result {
+                        Ok(Written::Fresh(_)) => (Some(Linked::Linked), None),
+                        Err(StoreError::Cycle) => (Some(Linked::Cycle), None),
+                        Err(e) => match GaveUp::from_error(e) {
+                            Some(GaveUp::Busy) => (Some(Linked::Busy), Some(GaveUp::Busy)),
+                            Some(GaveUp::TimedOut) => (None, Some(GaveUp::TimedOut)),
+                            None => panic!("run {run}: {e:?}"),
+                        },
                         other => panic!("run {run}: {other:?}"),
                     };
-                    call.returned(answer);
-                    (answer, attempts.calls())
+                    match answer {
+                        Some(a) => call.returned(a),
+                        None => call.unknown(),
+                    }
+                    (from, to, answer, gave_up, attempts.calls())
                 }));
             }
-            let mut answers = Vec::new();
+            let mut done = Vec::new();
             for r in racing {
-                let (answer, calls) = r.await.unwrap();
+                done.push(r.await.unwrap());
+            }
+            gave_ups.count(done.iter().filter_map(|d| d.3)).await;
+            let answers: Vec<Option<Linked>> = done.iter().map(|d| d.2).collect();
+            for &(from, to, answer, gave_up, calls) in &done {
                 // Both decided to link on their first attempt, held at the gate: the race
                 // happened. The first to commit ran once; the other's retry found the cycle,
                 // perhaps after deciding again on a retry that began before the first's commit
                 // showed.
-                assert!(calls >= 1, "run {run}");
-                if answer == Linked::Linked {
-                    assert_eq!(calls, 1, "run {run}: the link committed its first attempt");
+                assert!(calls >= 1 || gave_up.is_some(), "run {run}");
+                let stored = blocks_edge(&server, &ids[from], &ids[to]).await;
+                match answer {
+                    Some(Linked::Linked) => {
+                        assert!(stored, "run {run}: {answers:?}");
+                        assert_eq!(calls, 1, "run {run}: the link committed its first attempt");
+                    }
+                    Some(Linked::Cycle | Linked::Busy) => {
+                        assert!(!stored, "run {run}: a loser wrote its edge: {answers:?}");
+                    }
+                    None => {}
                 }
-                answers.push(answer);
             }
             let history = recorder.history();
             if let Err(why) = link_order(&history) {
                 panic!("run {run}: {answers:?}: {why}");
             }
+            // Exactly one, so a run in which both gave up and neither linked fails.
             assert_eq!(
                 racing_edges(&server, &ids).await,
                 1,
@@ -1071,6 +1142,7 @@ fn racing_links_through_the_store_link_exactly_one_every_time() {
             scale.links,
             started.elapsed()
         );
+        gave_ups.report("racing links through the store");
     });
 }
 
