@@ -2,7 +2,7 @@
 
 Measured on 2026-12-10 on the PC, on scratch servers, with `musterd` built from `169d256` and SurrealDB 4.0.1. [#101](https://github.com/aacruzgon/muster/issues/101) carries the decision; this note records the evidence.
 
-**Verdict.** The stall is SurrealDB's full-text index compaction. A commit that writes to a `FULLTEXT` index (a note, a close's report, a task's title or body) wakes SurrealDB's index-compaction task. After a fixed 250 ms debounce the task runs a pass, and the pass keeps one runtime worker busy, without yielding, for as long as it takes: 0.5 to 0.9 s on N4's database. A write that reaches SurrealDB during the pass waits for it, whatever its kind. Back to back, writes didn't land in a pass in these runs. With 50 to 200 ms between them they do. Nearly all of the pass is SurrealKV stepping over deleted keys: earlier passes delete the index's change entries, and the pass reads that range from its start. So the pass's cost grows with the index changes written since that key range was last compacted down to SurrealKV's last level. **`ALTER TABLE ... COMPACT` removes the stall until the deletes build up again.** The cause is upstream, and the mitigation open to Muster is a scheduled compaction ([below](#what-muster-can-do)).
+**Verdict.** The stall is SurrealDB's full-text index compaction. A commit that writes to a `FULLTEXT` index (a note, a close's report, a task's title or body) wakes SurrealDB's index-compaction task. After a fixed 250 ms debounce the task runs a pass, and the pass keeps one runtime worker busy, without yielding, for as long as it takes: 0.5 to 0.9 s on N4's database. A write that reaches SurrealDB during the pass waits for it, whatever its kind. Back to back, writes seldom land in a pass: none did in the runs below, and 3 of 60 did (0.4 to 0.6 s) in the last run, `latency.py gaps` on a fresh copy. With 50 to 200 ms between them they often do. Nearly all of the pass is SurrealKV stepping over deleted keys: earlier passes delete the index's change entries, and the pass reads that range from its start. So the pass's cost grows with the index changes written since that key range was last compacted down to SurrealKV's last level. **`ALTER TABLE ... COMPACT` removes the stall until the deletes build up again.** The cause is upstream, and the mitigation open to Muster is a scheduled compaction ([below](#what-muster-can-do)).
 
 ## Conditions
 
@@ -30,7 +30,7 @@ Writes that put no text in an index don't stall, and with the compaction task of
 
 **SurrealDB's threads.** Sampling `/proc/<pid>/task/*/stat` every millisecond during the stalls showed one `surrealdb-worker` thread running, never sleeping, for each stall's whole length (0.5 to 0.8 s); its user CPU grew by 59 to 76 ticks (0.59 to 0.76 s). Every other thread was asleep.
 
-**What that worker runs.** `perf record -e task-clock:u --call-graph fp --user-callchains` on the `surreal` process (user space only, which `perf_event_paranoid=2` allows for one's own processes), with a probe at 50 ms gaps. Of the 838 samples on the busy worker during an 898 ms stall:
+**What that worker runs.** `perf record -e task-clock:u -F 999 --call-graph fp --user-callchains` on the `surreal` process (user space only, which `perf_event_paranoid=2` allows for one's own processes), with a probe at 50 ms gaps. Of the 838 samples on the busy worker during an 898 ms stall:
 
 | Frame (inclusive) | Share |
 | --- | --- |
@@ -46,7 +46,7 @@ Writes that put no text in an index don't stall, and with the compaction task of
 - The task waits `INDEX_COMPACTION_TRIGGER_DEBOUNCE`, a fixed 250 ms, and then runs a pass (`spawn_task_drain`, `surrealdb/core/src/kvs/tasks/mod.rs`). `--index-compaction-interval` (5 s by default) sets only the periodic pass; the triggered one has no setting, and `0` turns off both.
 - The pass reads the index's change entries (`!tt` and `!tx` keys) from the start of their range and folds them into the posting lists (`prepare_term_docs_compaction_with_limit`, `surrealdb/idx/src/ft/fulltext.rs`). Then it deletes the entries it folded.
 - In SurrealKV a delete is a tombstone, dropped only when compaction reaches the last level. The next pass's range read starts at the same place and steps over every tombstone left since. That is `skip_to_valid_forward`. So a pass costs about as much as the deletes accumulated in that range, and the database's history, not its size, sets the stall.
-- The pass is `async`, but its reads never wait, so it never yields its worker.
+- The pass is `async`, but each range read runs SurrealKV's iterator to its end with nothing to wait on (`keys` and `scan`, `surrealdb/kvs-surrealkv/src/lib.rs`), so a read that steps over many tombstones holds its worker throughout. The pass could yield only between reads, when tokio's cooperative budget runs out on the transaction's lock.
 
 Two things are **not established**. Why no other worker reads `musterd`'s request while one is busy: #101 saw the request sitting unread in SurrealDB's socket. And why back-to-back writes escape it. Neither changes the cause or the mitigation.
 
@@ -71,6 +71,7 @@ Two things are **not established**. Why no other worker reads `musterd`'s reques
 
 - **The table compaction is enough to end the 0.5 s stalls,** and `musterd`'s own database user may run it: `ALTER TABLE` needs the editor role. The 100 to 180 ms left after it is most likely the compaction queue's own keys (the drain's 14%), which sit outside the tables' ranges; a database or system compaction clears that too, but needs a namespace or root user.
 - **Writes during a compaction stall about as they did before it,** with one at 1.4 s.
+- **The statement also rewrites the table's definition, unchanged.** On a scratch SurrealDB 4.0.1 with Muster's migrations, both `ALTER TABLE`s run as the editor user left `INFO FOR DB` and `INFO FOR TABLE` as they were, so `musterd`'s schema check still passes, and added nothing to the `task` or `event` change feeds, so the backup's export guard doesn't see them as commits ([#158](https://github.com/aacruzgon/muster/pull/158)'s audit).
 
 **The deletes come back with use.** After the root compactions, a probe at 200 ms gaps, repeated for 6 minutes (about 1,000 writes with text), stayed at a p95 of 17 to 39 ms in eleven windows of twelve. One window had a p95 of 179 ms, with 3 writes over 300 ms. After the `musterd` compaction, 8 clients wrote notes back to back to add churn:
 
