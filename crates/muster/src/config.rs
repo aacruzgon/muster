@@ -187,8 +187,8 @@ impl Settings {
     /// Reads `config.toml` and the token file it names.
     ///
     /// # Errors
-    /// When the file is missing or doesn't parse, its server isn't a plain `http`
-    /// address, or the token file is missing, empty or readable by others.
+    /// When the file is missing or doesn't parse, its server address is invalid,
+    /// or the token file is missing, empty or readable by others.
     pub fn load(env: &Environment) -> Result<Self, ConfigError> {
         let dir = env.config_dir()?;
         let path = dir.join("config.toml");
@@ -213,10 +213,11 @@ impl Settings {
         if file.machine.as_str() == "musterd" {
             return Err(ConfigError::ReservedMachine);
         }
-        let server = file.server.parse().map_err(|source| ConfigError::Server {
-            value: file.server,
-            source,
-        })?;
+        let server =
+            ServerUrl::with_home(&file.server, home).map_err(|source| ConfigError::Server {
+                value: file.server,
+                source,
+            })?;
         let token_path = match file.token_path {
             None => dir.join("token"),
             Some(p) => match (p.strip_prefix("~"), home) {
@@ -232,49 +233,74 @@ impl Settings {
     }
 }
 
-/// `musterd`'s address: `http://host:port`, nothing else. The server speaks plain HTTP
-/// on the tailnet (docs/topology.md), and the CLI has no TLS.
+/// `musterd`'s address: an HTTP or HTTPS origin or an absolute Unix socket path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerUrl(String);
 
-/// A server address that isn't `http://host[:port]`.
+/// An invalid server address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ServerUrlError {
     /// Not a URL at all.
     #[error("not a URL")]
     NotAUrl,
-    /// A scheme other than `http`: the CLI has no TLS.
-    #[error("not an http address")]
+    /// A scheme other than `http` or `https`.
+    #[error("not an http or https address")]
     NotHttp,
-    /// A path, query or credentials after the host.
+    /// A path, query, fragment or credentials in the URL.
     #[error("has more than a host and port")]
     MoreThanAuthority,
+    /// A socket path without a filename, or one that cannot be expanded.
+    #[error("spell the unix socket as an absolute path or use ~/ with an absolute HOME")]
+    SocketPath,
 }
 
 impl core::str::FromStr for ServerUrl {
     type Err = ServerUrlError;
 
     fn from_str(s: &str) -> Result<Self, ServerUrlError> {
-        let uri: ureq::http::Uri = s.parse().map_err(|_| ServerUrlError::NotAUrl)?;
-        if uri.scheme_str() != Some("http") {
-            return Err(if uri.scheme().is_some() {
-                ServerUrlError::NotHttp
-            } else {
-                ServerUrlError::NotAUrl
-            });
+        if cfg!(unix) && s.starts_with('/') {
+            if Path::new(s).file_name().is_none() || s.ends_with('/') || s.contains('\0') {
+                return Err(ServerUrlError::SocketPath);
+            }
+            return Ok(Self(s.to_owned()));
         }
+        let uri: ureq::http::Uri = s.parse().map_err(|_| ServerUrlError::NotAUrl)?;
+        let scheme = match uri.scheme_str() {
+            Some(scheme @ ("http" | "https")) => scheme,
+            Some(_) => return Err(ServerUrlError::NotHttp),
+            None => return Err(ServerUrlError::NotAUrl),
+        };
         let authority = uri.authority().ok_or(ServerUrlError::NotAUrl)?;
         if authority.as_str().contains('@')
+            || s.contains('#')
             || uri.query().is_some()
             || !matches!(uri.path(), "" | "/")
         {
             return Err(ServerUrlError::MoreThanAuthority);
         }
-        Ok(Self(format!("http://{authority}")))
+        Ok(Self(format!("{scheme}://{authority}")))
     }
 }
 
 impl ServerUrl {
+    fn with_home(value: &str, home: Option<&Path>) -> Result<Self, ServerUrlError> {
+        if cfg!(unix)
+            && let Some(rest) = value.strip_prefix("~/")
+        {
+            let home = home
+                .filter(|dir| dir.is_absolute())
+                .ok_or(ServerUrlError::SocketPath)?;
+            let home = home.to_str().ok_or(ServerUrlError::SocketPath)?;
+            return format!("{}/{rest}", home.trim_end_matches('/')).parse();
+        }
+        value.parse()
+    }
+
+    /// The filesystem destination, when this server is reached through a Unix socket.
+    pub(crate) fn socket_path(&self) -> Option<&Path> {
+        self.0.starts_with('/').then(|| Path::new(&self.0))
+    }
+
     /// The address without a trailing slash.
     pub fn as_str(&self) -> &str {
         &self.0
@@ -392,7 +418,7 @@ pub enum ConfigError {
         #[source]
         source: toml::de::Error,
     },
-    /// The file's `server` isn't `http://host[:port]`.
+    /// The file's `server` is invalid.
     #[error("the server {value:?} in the config file is invalid")]
     Server {
         /// As written.
@@ -575,7 +601,7 @@ mod tests {
     }
 
     #[test]
-    fn the_server_is_a_plain_http_address() {
+    fn the_server_accepts_http_and_https_origins() {
         let ok = |s: &str| s.parse::<ServerUrl>().map(|u| u.0);
         assert_eq!(
             ok("http://acruzdebian:7070"),
@@ -586,7 +612,7 @@ mod tests {
             Ok("http://acruzdebian:7070".into())
         );
         assert_eq!(ok("http://127.0.0.1:1"), Ok("http://127.0.0.1:1".into()));
-        assert_eq!(ok("https://h:1"), Err(ServerUrlError::NotHttp));
+        assert_eq!(ok("https://h:1"), Ok("https://h:1".into()));
         assert_eq!(ok("h:7070"), Err(ServerUrlError::NotAUrl));
         assert_eq!(ok("ftp://h:7070"), Err(ServerUrlError::NotHttp));
         assert_eq!(ok("acruzdebian"), Err(ServerUrlError::NotAUrl));
@@ -597,6 +623,28 @@ mod tests {
             Err(ServerUrlError::MoreThanAuthority)
         );
         assert_eq!(ok("http://u:p@h:1"), Err(ServerUrlError::MoreThanAuthority));
+        assert_eq!(ok("https://h:1/#a"), Err(ServerUrlError::MoreThanAuthority));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_server_accepts_an_absolute_or_home_relative_unix_socket() {
+        let home = Some(Path::new("/home/me"));
+        for (value, absolute) in [
+            ("/run/musterd/api.sock", "/run/musterd/api.sock"),
+            ("~/api/musterd.sock", "/home/me/api/musterd.sock"),
+        ] {
+            let server = ServerUrl::with_home(value, home).unwrap();
+            assert_eq!(server.socket_path(), Some(Path::new(absolute)));
+            assert_eq!(server.as_str(), absolute);
+        }
+        for value in ["api/musterd.sock", "/", "~/"] {
+            assert!(ServerUrl::with_home(value, home).is_err());
+        }
+        assert_eq!(
+            ServerUrl::with_home("~/api.sock", None),
+            Err(ServerUrlError::SocketPath)
+        );
     }
 
     #[test]
@@ -830,7 +878,7 @@ mod tests {
                 "",
                 "server = \"http://h:1\"",
                 "machine = \"mac\"",
-                "server = \"https://h:1\"\nmachine = \"mac\"",
+                "server = \"ftp://h:1\"\nmachine = \"mac\"",
                 "server = \"http://h:1\"\nmachine = \"Mac\"",
                 "server = \"http://h:1\"\nmachine = \"mac\"\ntoken = \"x\"",
                 "server = ",

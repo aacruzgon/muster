@@ -391,12 +391,7 @@ struct Harness {
 fn harness(status: StatusIs) -> Harness {
     let store = Arc::new(StatusOnly::new(status));
     let config = config();
-    let auth = Arc::new(Auth::new(
-        tailnet(),
-        &config.allowed_peers,
-        config.bind,
-        Arc::new(tokens()),
-    ));
+    let auth = Arc::new(Auth::for_config(tailnet(), &config, Arc::new(tokens())));
     let state = AppState::new(store, config);
     Harness {
         app: router(state.clone(), auth),
@@ -653,12 +648,7 @@ async fn a_daemon_that_cant_be_asked_is_exit_6_not_a_pass() {
     let broken = FixedPeers::new()
         .with(IpAddr::V4(PC), "acruzdebian", Some(OWNER))
         .failing(IpAddr::V4(MAC));
-    let auth = Arc::new(Auth::new(
-        broken,
-        &config.allowed_peers,
-        config.bind,
-        Arc::new(tokens()),
-    ));
+    let auth = Arc::new(Auth::for_config(broken, &config, Arc::new(tokens())));
     let app = router(AppState::new(store, config), auth);
     let response = app.oneshot(request(MAC, "/healthz", &[])).await.unwrap();
     let (status, _, problem) = problem_of(response).await;
@@ -776,12 +766,7 @@ async fn a_v1_request_names_its_agent_and_the_agents_machine_must_be_the_tokens(
 async fn a_rotated_token_works_at_once_and_the_old_one_stops() {
     let store = Arc::new(StatusOnly::new(StatusIs::Ready(1)));
     let config = config();
-    let auth = Arc::new(Auth::new(
-        tailnet(),
-        &config.allowed_peers,
-        config.bind,
-        Arc::new(tokens()),
-    ));
+    let auth = Arc::new(Auth::for_config(tailnet(), &config, Arc::new(tokens())));
     let app = router(AppState::new(store, config), Arc::clone(&auth));
     let call = |token: &'static str| {
         let app = app.clone();
@@ -1112,15 +1097,32 @@ async fn macos_cannot_bind_an_address_that_is_not_up_and_retries() {
 
 /// One GET over a TCP connection, with hyper's client.
 async fn get(addr: SocketAddr, path: &str) -> (StatusCode, String) {
+    get_on_stream(
+        tokio::net::TcpStream::connect(addr).await.unwrap(),
+        path,
+        &[],
+    )
+    .await
+}
+
+async fn get_on_stream(
+    stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    path: &str,
+    headers: &[(&str, &str)],
+) -> (StatusCode, String) {
     use hyper_util::rt::TokioIo;
-    let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+
     let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
         .await
         .unwrap();
     tokio::spawn(connection);
-    let request = hyper::Request::builder()
+    let mut request = hyper::Request::builder()
         .uri(path)
-        .header(hyper::header::HOST, "musterd")
+        .header(hyper::header::HOST, "musterd");
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    let request = request
         .body(http_body_util::Empty::<hyper::body::Bytes>::new())
         .unwrap();
     let response = sender.send_request(request).await.unwrap();
@@ -1144,7 +1146,7 @@ async fn serve_hands_the_connections_peer_address_to_the_peer_check_and_stops_on
     let peers = FixedPeers::new().with(IpAddr::V4(Ipv4Addr::LOCALHOST), "acruzdebian", Some(OWNER));
     let auth = Arc::new(Auth::new(
         peers,
-        &config.allowed_peers,
+        &["acruzdebian".to_owned()],
         own,
         Arc::new(tokens()),
     ));
@@ -1188,7 +1190,7 @@ async fn over_a_real_socket_a_peer_the_daemon_doesnt_know_is_refused() {
     );
     let auth = Arc::new(Auth::new(
         peers,
-        &config.allowed_peers,
+        &["acruzdebian".to_owned()],
         own,
         Arc::new(tokens()),
     ));
@@ -1203,6 +1205,157 @@ async fn over_a_real_socket_a_peer_the_daemon_doesnt_know_is_refused() {
     assert_eq!(problem.code(), ExitCode::Unauthorized);
     stop.send(()).unwrap();
     server.await.unwrap().unwrap();
+}
+
+fn peer_check_config(listeners: &str) -> Config {
+    Config::parse(
+        &format!(
+            "{listeners}\ndatabase_url = \"ws://127.0.0.1:8000\"\ndatabase_user = \"musterd\""
+        ),
+        std::path::Path::new("musterd.toml"),
+        Some(std::path::Path::new("/home/me")),
+    )
+    .unwrap()
+}
+
+const AUTH_HEADERS: [(&str, &str); 2] = [
+    ("authorization", "Bearer mac-token"),
+    (muster_api::HEADER_AGENT, "mac:human"),
+];
+
+#[tokio::test]
+async fn peer_check_local_and_token_require_a_token_over_loopback() {
+    for mode in ["local", "token"] {
+        let listener = bind_listener(loopback(0), Retry::Never, FAST)
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let config = peer_check_config(&format!("peer_check = \"{mode}\"\nbind = \"{addr}\""));
+        // WhoIs would fail for loopback if the middleware asked it.
+        let peers = FixedPeers::new().failing(Ipv4Addr::LOCALHOST.into());
+        let auth = Arc::new(Auth::for_config(peers, &config, Arc::new(tokens())));
+        let state = AppState::new(Arc::new(StatusOnly::new(StatusIs::Ready(1))), config);
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(serve(listener, state, auth, async move {
+            let _ = stopped.await;
+        }));
+
+        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (status, body) = get_on_stream(stream, "/v1/status", &AUTH_HEADERS).await;
+        assert_eq!(status, StatusCode::OK, "{mode}: {body}");
+
+        let (status, body) = get(addr, "/v1/status").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{mode}: {body}");
+        let problem: Problem = serde_json::from_str(&body).unwrap();
+        assert_eq!(problem.code(), ExitCode::Unauthorized);
+        assert_eq!(get(addr, "/healthz").await.0, StatusCode::OK);
+
+        stop.send(()).unwrap();
+        server.await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn peer_check_tailscale_serve_api_hands_the_peer_address_to_whois() {
+    let port = std::net::TcpListener::bind(loopback(0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let addr = SocketAddr::from(loopback(port));
+    let config = peer_check_config(&format!(
+        "bind = \"{addr}\"\nallowed_peers = [\"acruzdebian\"]"
+    ));
+    // Only a peer address from the connection lets WhoIs name the caller; without one
+    // tailscale mode refuses every request, as it always has.
+    let peers = FixedPeers::new().with(IpAddr::V4(Ipv4Addr::LOCALHOST), "acruzdebian", Some(OWNER));
+    let auth = Arc::new(Auth::for_config(peers, &config, Arc::new(tokens())));
+    let state = AppState::new(Arc::new(StatusOnly::new(StatusIs::Ready(1))), config);
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(serve_api(state, auth, async move {
+        let _ = stopped.await;
+    }));
+
+    let stream = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(stream) = tokio::net::TcpStream::connect(addr).await {
+                break stream;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the server binds its address");
+    let (status, body) = get_on_stream(stream, "/v1/status", &AUTH_HEADERS).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = get(addr, "/v1/status").await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+
+    stop.send(()).unwrap();
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn peer_check_local_replaces_a_stale_socket_and_requires_a_token() {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let directory = temp.path().join("api");
+    let socket = directory.join("http.sock");
+
+    // Leave a socket inode with no listener behind.
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&directory)
+        .unwrap();
+    drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+    assert_eq!(
+        std::os::unix::net::UnixStream::connect(&socket)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::ConnectionRefused
+    );
+
+    let config = peer_check_config(&format!(
+        "peer_check = \"local\"\nsocket = \"{}\"",
+        socket.display()
+    ));
+    let auth = Arc::new(Auth::for_config(
+        FixedPeers::new(),
+        &config,
+        Arc::new(tokens()),
+    ));
+    let state = AppState::new(Arc::new(StatusOnly::new(StatusIs::Ready(1))), config);
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(serve_api(state, auth, async move {
+        let _ = stopped.await;
+    }));
+
+    let stream = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(stream) = tokio::net::UnixStream::connect(&socket).await {
+                break stream;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the server replaces the stale socket");
+    let (status, body) = get_on_stream(stream, "/v1/status", &AUTH_HEADERS).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let stream = tokio::net::UnixStream::connect(&socket).await.unwrap();
+    let (status, body) = get_on_stream(stream, "/v1/status", &[]).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    let problem: Problem = serde_json::from_str(&body).unwrap();
+    assert_eq!(problem.code(), ExitCode::Unauthorized);
+    assert_eq!(
+        std::fs::metadata(&socket).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    stop.send(()).unwrap();
+    server.await.unwrap().unwrap();
+    assert!(!socket.exists());
 }
 
 // ---- Password files -----------------------------------------------------------------

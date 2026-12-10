@@ -25,6 +25,7 @@ tracing-subscriber.workspace = true
 metrics.workspace = true
 metrics-exporter-prometheus.workspace = true
 socket2.workspace = true
+rustix.workspace = true
 toml.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true

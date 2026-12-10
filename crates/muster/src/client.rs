@@ -1,9 +1,11 @@
 //! The blocking HTTP client of `musterd`'s `/v1` API (docs/cli-and-api.md, "The HTTP
 //! API"; docs/concurrency.md, "Retries and timeouts").
 //!
-//! - **Plain HTTP, no TLS, no proxy:** `musterd` is on the tailnet (docs/topology.md),
-//!   and `HTTP_PROXY` in a worker's environment must not carry the machine token
-//!   somewhere else. Redirects aren't followed, for the same reason.
+//! - **HTTP, HTTPS or a Unix socket, no proxy:** plain HTTP on the tailnet, a VPN or
+//!   loopback; HTTPS through rustls, checked against the operating system's certificate
+//!   store, for a TLS reverse proxy; HTTP over `local` mode's socket (docs/topology.md,
+//!   "Peer-check modes"). `HTTP_PROXY` in a worker's environment must not carry the
+//!   machine token somewhere else. Redirects aren't followed, for the same reason.
 //! - **The CLI does the retrying.** A transport error or a timeout is retried until
 //!   the deadline, and only then is the server unreachable (exit 6). An attempt is
 //!   given 2.5 s, more than the store's own 2 s budget for a call plus the network, so
@@ -31,6 +33,7 @@ use muster_core::{AgentId, AgentKind, ExitCode, IdempotencyKey};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use ureq::http;
+use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 
 use crate::config::{MachineToken, ServerUrl};
 
@@ -136,10 +139,16 @@ impl Client {
             .max_redirects(0)
             .max_redirects_will_error(false)
             .proxy(None)
+            .tls_config(
+                TlsConfig::builder()
+                    .provider(TlsProvider::Rustls)
+                    .root_certs(RootCerts::PlatformVerifier)
+                    .build(),
+            )
             .user_agent(format!("muster/{CLI_VERSION}"))
             .build();
         Self {
-            agent: ureq::Agent::new_with_config(config),
+            agent: agent_for(&server, config),
             server,
             token,
             identity,
@@ -183,7 +192,7 @@ impl Client {
         debug_assert!(path.starts_with('/'), "{path}");
         let request = Prepared {
             method: Method::Get,
-            uri: format!("{}/v1{path}{}", self.server, query_string(query)),
+            uri: format!("{}/v1{path}{}", self.origin(), query_string(query)),
             accept: "application/x-ndjson",
             body: None,
             key: None,
@@ -247,12 +256,21 @@ impl Client {
         };
         let request = Prepared {
             method,
-            uri: format!("{}/v1{path}{}", self.server, query_string(query)),
+            uri: format!("{}/v1{path}{}", self.origin(), query_string(query)),
             accept: "application/json",
             body,
             key,
         };
         interpret(&self.retrying(&request)?)
+    }
+
+    fn origin(&self) -> &str {
+        if self.server.socket_path().is_some() {
+            // Only the HTTP request uses this origin. The Unix connector uses the path.
+            "http://localhost"
+        } else {
+            self.server.as_str()
+        }
     }
 
     /// Sends `request` until the server answers, or time runs out: the policy's
@@ -409,6 +427,135 @@ const fn kind_text(kind: AgentKind) -> Option<&'static str> {
     }
 }
 
+fn agent_for(server: &ServerUrl, config: ureq::config::Config) -> ureq::Agent {
+    #[cfg(unix)]
+    if let Some(path) = server.socket_path() {
+        return unix_http::agent(path, config);
+    }
+    #[cfg(not(unix))]
+    let _ = server;
+    ureq::Agent::new_with_config(config)
+}
+
+#[cfg(unix)]
+mod unix_http {
+    use std::io::{self, Read as _, Write as _};
+    use std::net::Ipv4Addr;
+    use std::os::unix::net::UnixStream;
+    use std::path::{Path, PathBuf};
+    use std::time::Duration;
+
+    use socket2::{Domain, SockAddr, Socket, Type};
+    use ureq::config::Config;
+    use ureq::http::Uri;
+    use ureq::unversioned::resolver::{ResolvedSocketAddrs, Resolver};
+    use ureq::unversioned::transport::{
+        Buffers, ConnectionDetails, Connector, LazyBuffers, NextTimeout, Transport,
+    };
+    use ureq::{Agent, Error};
+
+    pub(super) fn agent(path: &Path, config: Config) -> Agent {
+        Agent::with_parts(config, UnixConnector(path.to_owned()), UnixResolver)
+    }
+
+    #[derive(Debug)]
+    struct UnixResolver;
+
+    impl Resolver for UnixResolver {
+        fn resolve(
+            &self,
+            _: &Uri,
+            _: &Config,
+            _: NextTimeout,
+        ) -> Result<ResolvedSocketAddrs, Error> {
+            // ureq asks for at least one address. The Unix connector opens only its socket.
+            let mut addresses = self.empty();
+            addresses.push((Ipv4Addr::LOCALHOST, 80).into());
+            Ok(addresses)
+        }
+    }
+
+    #[derive(Debug)]
+    struct UnixConnector(PathBuf);
+
+    impl Connector for UnixConnector {
+        type Out = UnixTransport;
+
+        fn connect(
+            &self,
+            details: &ConnectionDetails<'_>,
+            _: Option<()>,
+        ) -> Result<Option<Self::Out>, Error> {
+            let timeout = details.timeout;
+            let address = SockAddr::unix(&self.0)?;
+            let socket = Socket::new(Domain::UNIX, Type::STREAM, None)?;
+            let connected = match remaining(timeout)? {
+                Some(wait) => socket.connect_timeout(&address, wait),
+                None => socket.connect(&address),
+            };
+            connected.map_err(|error| io_error(error, timeout))?;
+            // A non-blocking Unix connect can return WouldBlock for a full accept queue.
+            // A writable socket after that does not guarantee an established connection.
+            socket.peer_addr()?;
+            let config = details.config;
+            Ok(Some(UnixTransport {
+                stream: socket.into(),
+                buffers: LazyBuffers::new(config.input_buffer_size(), config.output_buffer_size()),
+            }))
+        }
+    }
+
+    #[derive(Debug)]
+    struct UnixTransport {
+        stream: UnixStream,
+        buffers: LazyBuffers,
+    }
+
+    impl Transport for UnixTransport {
+        fn buffers(&mut self) -> &mut dyn Buffers {
+            &mut self.buffers
+        }
+
+        fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), Error> {
+            let timeout = timeout.for_write();
+            self.stream.set_write_timeout(remaining(timeout)?)?;
+            self.stream
+                .write_all(&self.buffers.output()[..amount])
+                .map_err(|error| io_error(error, timeout))
+        }
+
+        fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, Error> {
+            let timeout = timeout.for_read();
+            self.stream.set_read_timeout(remaining(timeout)?)?;
+            let n = self
+                .stream
+                .read(self.buffers.input_append_buf())
+                .map_err(|error| io_error(error, timeout))?;
+            self.buffers.input_appended(n);
+            Ok(n > 0)
+        }
+
+        fn is_open(&mut self) -> bool {
+            // Open a fresh Unix connection so each request reaches the current listener.
+            false
+        }
+    }
+
+    fn remaining(timeout: NextTimeout) -> Result<Option<Duration>, Error> {
+        if timeout.after.is_zero() {
+            return Err(Error::Timeout(timeout.reason));
+        }
+        Ok(timeout.not_zero().map(|duration| *duration))
+    }
+
+    fn io_error(error: io::Error, timeout: NextTimeout) -> Error {
+        match error.kind() {
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => Error::Timeout(timeout.reason),
+            _ => Error::Io(error),
+        }
+    }
+}
+
 /// Whether an attempt failed on the way, so that a retry may succeed. Anything else
 /// (a malformed request, a refused redirect) fails the same way again.
 const fn is_transport(e: &ureq::Error) -> bool {
@@ -433,6 +580,8 @@ fn never_reached(failure: &ureq::Error) -> bool {
         ureq::Error::Io(io) => matches!(
             io.kind(),
             ErrorKind::ConnectionRefused
+                | ErrorKind::NotFound
+                | ErrorKind::NotConnected
                 | ErrorKind::HostUnreachable
                 | ErrorKind::NetworkUnreachable
                 | ErrorKind::NetworkDown
@@ -879,7 +1028,7 @@ mod tests {
         respond(stream, act)
     }
 
-    fn respond(mut out: TcpStream, act: &Act) -> std::io::Result<()> {
+    fn respond(mut out: impl std::io::Write, act: &Act) -> std::io::Result<()> {
         match act {
             Act::Hang => Ok(()),
             Act::Stall(d) => {
@@ -965,6 +1114,32 @@ mod tests {
 
     fn value(v: &serde_json::Value) -> String {
         v.to_string()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_socket_http_sends_the_token_and_reads_the_response() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let path = dir.path().join("muster.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let seen = read_request(&mut BufReader::new(&stream)).unwrap();
+            respond(stream, &ok(r#"{"ok":true}"#)).unwrap();
+            seen
+        });
+        let client = Client::with_policy(
+            path.to_str().unwrap().parse().unwrap(),
+            MachineToken::from_text_for_test(TOKEN),
+            "mac:human".parse().unwrap(),
+            None,
+            patient(),
+        );
+        let reply: serde_json::Value = client.read("/status", &[]).unwrap();
+        assert_eq!(reply, serde_json::json!({"ok": true}));
+        let seen = server.join().unwrap();
+        assert_eq!(seen.target, "/v1/status");
+        assert_eq!(seen.headers["authorization"], format!("Bearer {TOKEN}"));
     }
 
     #[test]

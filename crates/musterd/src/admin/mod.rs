@@ -59,6 +59,8 @@ pub(crate) use env::Env;
 use error::AdminError;
 use sql::Endpoint;
 
+pub(crate) use socket::bind_api;
+
 /// The namespace Muster's database is in (docs/security.md).
 const NAMESPACE: &str = "muster";
 /// Muster's database.
@@ -294,11 +296,13 @@ pub struct AdminSocket {
 }
 
 impl AdminSocket {
-    /// Binds `$XDG_RUNTIME_DIR/musterd/admin.sock`, replacing a stale socket and waiting
-    /// while another server or admin command holds the lock.
+    /// Binds `$XDG_RUNTIME_DIR/musterd/admin.sock` (for an unset or relative runtime
+    /// directory, `/run/user/<uid>` on Linux when it is this user's, else `~/.local/run`).
+    /// It replaces a stale socket and waits while another
+    /// server or admin command holds the lock.
     ///
-    /// Without `XDG_RUNTIME_DIR`, logs an error and returns an inactive socket whose serve
-    /// futures wait forever so the server runs without one.
+    /// Without an absolute runtime or home directory, logs an error and returns an inactive
+    /// socket whose serve futures wait forever.
     ///
     /// # Errors
     /// When the socket can't be set up or its path is occupied by a live socket or another
@@ -366,10 +370,9 @@ impl AdminSocket {
 /// the API and drops it when the API stops, which removes the socket; if it returns first,
 /// with an error or without, the server stops too.
 ///
-/// Without `XDG_RUNTIME_DIR`, which systemd sets for every user unit, there is nowhere to
-/// put the socket: it logs an error and waits, and the server runs without one, so the
-/// socket commands fail and `migrate` refuses, since it can't tell whether `musterd` runs.
-/// While another process holds the admin lock, it waits for it to finish.
+/// When systemd doesn't supply an absolute `XDG_RUNTIME_DIR`, the socket lives under
+/// `/run/user/<uid>` on Linux when that is this user's directory, else `~/.local/run`. While another process holds the admin lock, the server waits for it to
+/// finish.
 ///
 /// # Errors
 /// When the socket can't be set up.

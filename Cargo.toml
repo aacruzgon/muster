@@ -40,6 +40,7 @@ tracing-subscriber = { version = "0.3.23", default-features = false, features = 
 metrics = "0.25.1"
 metrics-exporter-prometheus = { version = "0.19.0", default-features = false }
 socket2 = { version = "0.6.5", features = ["all"] }
+rustix = { version = "1.1.6", features = ["process"] }
 toml = "1.2.2"
 # `musterd`'s own physical footprint on macOS (docs/operations.md, "Memory"): a safe wrapper
 # for `proc_pid_rusage`, since the workspace forbids `unsafe`. Its build script runs bindgen,
@@ -58,8 +59,9 @@ getrandom = "0.4.3"
 hex = "0.4.3"
 anyhow = "1.0.105"
 
-# CLI: blocking HTTP with no TLS, since musterd is plain HTTP on the tailnet (N9: under 20 ms).
-ureq = { version = "3.5.2", default-features = false, features = ["json"] }
+# CLI: blocking HTTP (N9: under 20 ms), with rustls (ring) and the platform verifier for an
+# HTTPS reverse proxy in front of `token` mode; no native-tls or OpenSSL.
+ureq = { version = "3.5.2", default-features = false, features = ["json", "rustls", "platform-verifier"] }
 
 # Tests.
 proptest = "1.12.0"

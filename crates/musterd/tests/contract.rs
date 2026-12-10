@@ -918,10 +918,9 @@ impl LiveServer {
         let clock = MemClock::new(t0());
         let store = Arc::new(MemStore::new(clock.clone()));
         let config = test_config(addr);
-        let auth = Arc::new(Auth::new(
+        let auth = Arc::new(Auth::for_config(
             peers,
-            &config.allowed_peers,
-            config.bind,
+            &config,
             Arc::new(MachineTokens::new([
                 ("mac".parse().unwrap(), TokenHash::of(MAC_TOKEN)),
                 ("debian".parse().unwrap(), TokenHash::of(DEBIAN_TOKEN)),

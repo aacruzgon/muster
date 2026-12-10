@@ -68,12 +68,11 @@ impl App {
         let clock = MemClock::new(t0());
         let store = Arc::new(MemStore::new(clock.clone()));
         let config = config();
-        let auth = Arc::new(Auth::new(
+        let auth = Arc::new(Auth::for_config(
             FixedPeers::new()
                 .with(IpAddr::V4(PC), "acruzdebian", Some(OWNER))
                 .with(IpAddr::V4(MAC), "alans-macbook-pro", Some(OWNER)),
-            &config.allowed_peers,
-            config.bind,
+            &config,
             Arc::new(MachineTokens::new([
                 ("mac".parse().unwrap(), TokenHash::of("mac-token")),
                 ("debian".parse().unwrap(), TokenHash::of("debian-token")),

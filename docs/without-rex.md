@@ -2,11 +2,9 @@
 
 Rex is Muster's first-class launcher: `rex-agent spawn --task` and `--next`, renewal from the workers' hooks, release the moment a worker dies, the Codex watcher, `fanout`, the `status` task column and the `rex` push adapter ([rex-agent integration](rex-agent-integration.md)). But no guarantee depends on Rex, on Tailscale or on any one host ([ADR 0007](decisions/0007-muster-outside-this-setup.md)). Without them you lose convenience, not correctness: claims stay atomic, leases still expire and revive, every notice still waits in its recipient's inbox, and every exit code means what it says.
 
-This guide is for running Muster without them: on one machine, in any terminal, with Claude Code, Codex or any other program. The pieces it relies on that aren't built yet are roadmap tasks: `local` mode is D6, `muster run` is C4, and the launcher variables are K12 ([Roadmap](roadmap.md#phase-3-rex-agent-integration)). Until D6 lands, a single-machine install can't connect at all, since today's peer check asks the Tailscale daemon about every request, loopback included ([Security](security.md#peer-check-modes)).
+This guide is for running Muster without them: on one machine, in any terminal, with Claude Code, Codex or any other program. The quick start uses `local` mode. The later sections describe `muster run` (C4) and the launcher variables (K12). [Roadmap](roadmap.md#phase-3-rex-agent-integration)
 
 ## A quick start on one machine
-
-**Not yet working.** These are the intended steps, and they can't be followed yet: they need `musterd admin` (D5), `local` mode (D6) and, for the rest of this guide, `muster run` (C4) and the launcher variables (K12), besides the Phase 1 and 2 tasks still open that build the server and the CLI ([Roadmap](roadmap.md)).
 
 One Linux or macOS machine, with SurrealDB, `musterd` and `muster` on it, no Rex and no Tailscale. `musterd` runs in `local` mode: it listens on `127.0.0.1` (or a Unix socket), and the machine token keeps out every other user on the machine ([Security](security.md#peer-check-modes)).
 
@@ -43,7 +41,7 @@ One Linux or macOS machine, with SurrealDB, `musterd` and `muster` on it, no Rex
    ```
 
 6. **Set up the database once:** `musterd admin define-users`, then `musterd admin migrate`, as for the deployment ([Operations](operations.md#install-and-update)).
-7. **Start `musterd`** with its password, which it reads from `$CREDENTIALS_DIRECTORY/musterd.pass` ([Operations](operations.md#configuration)): `CREDENTIALS_DIRECTORY=~/.config/muster musterd`. To keep it running, give the same command to the machine's service manager, a systemd user unit or a launchd agent; the deployment's units are examples ([Operations](operations.md#services-on-the-pc)), and only three of their settings are there for Rex ([Operations](operations.md#deployment-and-operations)).
+7. **Start `musterd`** with its password, which it reads from `$CREDENTIALS_DIRECTORY/musterd.pass` ([Operations](operations.md#configuration)): `CREDENTIALS_DIRECTORY=~/.config/muster musterd serve`. To keep it running, give the same command to the machine's service manager, a systemd user unit or a launchd agent; the deployment's units are examples ([Operations](operations.md#services-on-the-pc)), and only three of their settings are there for Rex ([Operations](operations.md#deployment-and-operations)).
 8. **Configure the CLI**, in `~/.config/muster/config.toml`:
 
    ```toml

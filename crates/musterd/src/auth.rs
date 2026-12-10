@@ -2,7 +2,7 @@
 //!
 //! Two checks guard every request, in this order:
 //!
-//! 1. **The Tailscale peer.** `musterd` asks the local Tailscale daemon who the connecting
+//! 1. **The Tailscale peer**, in `tailscale` mode. `musterd` asks the local Tailscale daemon who the connecting
 //!    address is ([`WhoIs`]) and accepts only a node whose `Node.ComputedName` is in
 //!    `allowed_peers` **and** whose `Node.User` is the owner's user ID. A node the daemon
 //!    doesn't know is refused (exit 8), not mistaken for a slow daemon (exit 6). The owner
@@ -48,6 +48,8 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
 use crate::error::ApiError;
+
+use crate::config::{Config, PeerCheck};
 
 /// The paths that need no machine token: the health checks (docs/cli-and-api.md, "The HTTP
 /// API"). They still come from an allowed peer.
@@ -739,19 +741,16 @@ pub struct Caller {
     pub run: Option<String>,
 }
 
-/// The two checks, with what they need.
+/// The machine token check and, in Tailscale mode, the peer check.
 #[derive(Debug)]
 pub struct Auth<W> {
-    whois: W,
-    allowed_peers: BTreeSet<String>,
-    own_address: SocketAddr,
-    owner: tokio::sync::OnceCell<UserId>,
+    tailscale: Option<TailscaleAuth<W>>,
     tokens: Arc<MachineTokens>,
 }
 
 impl<W: WhoIs> Auth<W> {
-    /// The checks for a server on `own_address` (its bind address), which accepts the nodes
-    /// named in `allowed_peers` and the machines in `tokens`.
+    /// The checks for a Tailscale server on `own_address` (its bind address), which
+    /// accepts the nodes named in `allowed_peers` and the machines in `tokens`.
     pub fn new(
         whois: W,
         allowed_peers: &[String],
@@ -759,11 +758,27 @@ impl<W: WhoIs> Auth<W> {
         tokens: Arc<MachineTokens>,
     ) -> Self {
         Self {
-            whois,
-            allowed_peers: allowed_peers.iter().cloned().collect(),
-            own_address: SocketAddr::V4(own_address),
-            owner: tokio::sync::OnceCell::new(),
+            tailscale: Some(TailscaleAuth {
+                whois,
+                allowed_peers: allowed_peers.iter().cloned().collect(),
+                own_address: SocketAddr::V4(own_address),
+                owner: tokio::sync::OnceCell::new(),
+            }),
             tokens,
+        }
+    }
+
+    /// The checks for the configured listeners.
+    pub fn for_config(whois: W, config: &Config, tokens: Arc<MachineTokens>) -> Self {
+        match &config.peer_check {
+            PeerCheck::Tailscale {
+                bind,
+                allowed_peers,
+            } => Self::new(whois, allowed_peers, *bind, tokens),
+            PeerCheck::Local { .. } | PeerCheck::Token { .. } => Self {
+                tailscale: None,
+                tokens,
+            },
         }
     }
 
@@ -772,6 +787,42 @@ impl<W: WhoIs> Auth<W> {
         &self.tokens
     }
 
+    /// In Tailscale mode, accepts a peer only if its node is allowed and owned by the owner.
+    ///
+    /// # Errors
+    /// [`AuthError::PeerRefused`] or [`AuthError::UnknownPeer`] for a refusal;
+    /// [`AuthError::WhoIs`] and [`AuthError::NoOwner`] when the daemon can't tell.
+    pub async fn check_peer(&self, peer: SocketAddr) -> Result<(), AuthError> {
+        match &self.tailscale {
+            Some(tailscale) => tailscale.check_peer(peer).await,
+            None => Ok(()),
+        }
+    }
+
+    /// The machine a request's bearer token belongs to.
+    ///
+    /// # Errors
+    /// When the header is missing or malformed, or the token is no machine's.
+    pub fn check_token(&self, headers: &HeaderMap) -> Result<Machine, AuthError> {
+        let value = headers
+            .get(header::AUTHORIZATION)
+            .ok_or(AuthError::MissingToken)?
+            .to_str()
+            .map_err(|_| AuthError::MalformedAuthorization)?;
+        let token = bearer(value).ok_or(AuthError::MalformedAuthorization)?;
+        self.tokens.verify(token).ok_or(AuthError::UnknownToken)
+    }
+}
+
+#[derive(Debug)]
+struct TailscaleAuth<W> {
+    whois: W,
+    allowed_peers: BTreeSet<String>,
+    own_address: SocketAddr,
+    owner: tokio::sync::OnceCell<UserId>,
+}
+
+impl<W: WhoIs> TailscaleAuth<W> {
     /// The owner's user ID: the user of this server's own node, asked once. A failed
     /// lookup isn't kept, so the next request asks again.
     async fn owner(&self) -> Result<UserId, AuthError> {
@@ -794,12 +845,7 @@ impl<W: WhoIs> Auth<W> {
             .copied()
     }
 
-    /// Accepts a peer only if its node is allowed and owned by the owner.
-    ///
-    /// # Errors
-    /// [`AuthError::PeerRefused`] or [`AuthError::UnknownPeer`] for a refusal;
-    /// [`AuthError::WhoIs`] and [`AuthError::NoOwner`] when the daemon can't tell.
-    pub async fn check_peer(&self, peer: SocketAddr) -> Result<(), AuthError> {
+    async fn check_peer(&self, peer: SocketAddr) -> Result<(), AuthError> {
         let node = match self.whois.whois(peer).await {
             Ok(node) => node,
             Err(WhoIsError::UnknownPeer) => return Err(AuthError::UnknownPeer),
@@ -813,20 +859,6 @@ impl<W: WhoIs> Auth<W> {
                 name: node.computed_name,
             })
         }
-    }
-
-    /// The machine a request's bearer token belongs to.
-    ///
-    /// # Errors
-    /// When the header is missing or malformed, or the token is no machine's.
-    pub fn check_token(&self, headers: &HeaderMap) -> Result<Machine, AuthError> {
-        let value = headers
-            .get(header::AUTHORIZATION)
-            .ok_or(AuthError::MissingToken)?
-            .to_str()
-            .map_err(|_| AuthError::MalformedAuthorization)?;
-        let token = bearer(value).ok_or(AuthError::MalformedAuthorization)?;
-        self.tokens.verify(token).ok_or(AuthError::UnknownToken)
     }
 }
 
@@ -898,6 +930,7 @@ pub async fn authenticate<W: WhoIs + 'static>(
     // The request isn't borrowed across the one `await`: its body isn't `Sync`.
     let peer_verdict = match peer {
         Some(peer) => auth.check_peer(peer).await,
+        None if auth.tailscale.is_none() => Ok(()),
         None => Err(AuthError::NoPeerAddress),
     };
     let verdict = peer_verdict.and_then(|()| {

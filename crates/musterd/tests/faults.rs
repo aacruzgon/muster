@@ -106,12 +106,7 @@ async fn api(endpoint: &str, server: &ScratchServer) -> Router {
     )
     .unwrap();
     let peers = FixedPeers::new().with(Ipv4Addr::LOCALHOST.into(), "faults", Some(UserId(1001)));
-    let auth = Arc::new(Auth::new(
-        peers,
-        &config.allowed_peers,
-        config.bind,
-        Arc::new(tokens()),
-    ));
+    let auth = Arc::new(Auth::for_config(peers, &config, Arc::new(tokens())));
     router(
         AppState::new(Arc::new(store(endpoint, server).await), config),
         auth,
