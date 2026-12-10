@@ -23,7 +23,7 @@ Every agent reaches one `musterd`, on one server host, Linux or macOS, and only 
 | Component | Listens on | Reached by |
 | --- | --- | --- |
 | SurrealDB (`surreal start`) | `127.0.0.1:8000` on the PC | `musterd` only |
-| `musterd` API | `100.99.23.103:7070`, the PC's tailnet address | `muster` on both machines, as `http://acruzdebian:7070` |
+| `musterd` API | `100.99.23.103:7070`, the PC's tailnet IPv4 address | `muster` on both machines, as `http://100.99.23.103:7070` |
 | `musterd` admin | a Unix socket, `$XDG_RUNTIME_DIR/musterd/admin.sock`, mode `0600`, in a directory mode `0700` (systemd sets `RuntimeDirectory=musterd` and `RuntimeDirectoryMode=0700`) | `musterd admin` on the PC ([CLI and API](cli-and-api.md#administration)) |
 
 In this deployment `musterd` binds only the tailnet address, in `tailscale` mode, so nothing on the home LAN or the internet can reach it. [Spike P0.9](spikes/p0-9.md) checked the bind on the PC, as a normal user with no capabilities:
@@ -50,7 +50,7 @@ In this deployment `musterd` binds only the tailnet address, in `tailscale` mode
 
 The CLI never queues a write for later and never answers from a cache when the server is unreachable. An agent that gets exit 6 reports it and stops claiming, which keeps "one source of truth" literally true.
 
-**Fallback host.** If the PC is gone for days, the Mac can run `musterd` and SurrealDB from the last export (under launchd, `deploy/launchd/`), and both machines' configs point at it with one change (`server = "http://alans-macbook-pro-1:7070"`). This is a manual, documented step, not automatic failover: two live servers would recreate the very split that one server exists to avoid. Two things work differently on macOS, and the fallback steps cover both:
+**Fallback host.** If the PC is gone for days, the Mac can run `musterd` and SurrealDB from the last export (under launchd, `deploy/launchd/`), and both machines' configs point at it with one change (`server = "http://<the Mac's tailnet IPv4 address>:7070"`, the `bind` that `install-mac.sh` writes, since `musterd` listens on nothing else). This is a manual, documented step, not automatic failover: two live servers would recreate the very split that one server exists to avoid. Two things work differently on macOS, and the fallback steps cover both:
 
 - `IP_FREEBIND` exists only on Linux, and macOS has no equivalent (no `IP_BINDANY` either), so on the Mac `musterd` retries the bind until Tailscale has brought the address up. It retries only on `EADDRNOTAVAIL` (errno 49 on macOS), with backoff from 1 second doubling to 10, logging each failure at `warn` with the address; any other error, such as `EADDRINUSE` or `EACCES`, is fatal, and it never falls back to `0.0.0.0`. Until the bind works nothing listens, `/healthz` and `/readyz` included, so a probe sees the connection refused. Whether a macOS listener survives the address leaving and returning is untested, so the fallback steps say to restart the launchd job if `musterd` stops answering after a Tailscale restart.
 - The Tailscale app's local API is a TCP port with a same-user token, not a socket any user can read, so `musterd` asks for WhoIs through the local client (`tailscale whois --json`) instead.

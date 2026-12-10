@@ -18,6 +18,8 @@ A LaunchAgent on the Mac that, once a day, copies the newest backup from the PC 
 
 Before you start: the hourly backups run on the PC ([their install notes](../deploy/backup/README.md#install-on-the-pc)), the P7 is attached, and `ssh acruzgon@acruzdebian true` returns without asking for anything. Run the steps from a checkout of the repository on `main`.
 
+The P7 job uses the hostname in `acruzgon@acruzdebian` because the PC's `sshd` listens on all interfaces.
+
 ### 1. Tools
 
 ```sh
@@ -139,7 +141,15 @@ launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.alancruz.muster-ba
 tail -f ~/Library/Logs/muster-backup.log
 ```
 
-If macOS asks whether Python may access files on a removable volume, or whether `security` may use the keychain item, allow it. A good first run ends like this (stop `tail` with Ctrl-C):
+If macOS asks whether `security` may use the keychain item, allow it.
+
+On 2026-12-10, macOS denied the LaunchAgent's `/usr/bin/python3` access to `/Volumes/P7` without prompting, and Python was absent from **Files and Folders**. The fix was to open **System Settings > Privacy & Security > Full Disk Access**, click **+**, press **⌘⇧G**, and enter `/usr/bin/python3` to add it. Then restart the job in another terminal:
+
+```sh
+launchctl kickstart -k gui/$(id -u)/com.alancruz.muster-backup
+```
+
+A good first run ends like this (stop `tail` with Ctrl-C):
 
 ```text
 p7-backup: copied muster-20261209T180000Z.surql.zst.age, SHA-256 verified
@@ -349,7 +359,7 @@ jq '{time, tasks, events}' "$MANIFEST"
 
 The tasks are the ones you had when the export was made, and nothing is `in_progress`. The restore is done.
 
-> **Real run:** also issue the other machines' tokens (`… admin token rotate pc`), copy each to that machine's `~/.config/muster/token` (mode 600), and set `server = "http://<this Mac's tailnet address>:7070"` in every machine's `config.toml`. **Skip step 12.** Delete only the plain-text export: `rm "$R/export.surql"`.
+> **Real run:** also issue the other machines' tokens (`… admin token rotate pc`), copy each to that machine's `~/.config/muster/token` (mode 600), and set `server = "http://<this Mac's tailnet IPv4 address>:7070"` in every machine's `config.toml`. Use the IPv4 address in `$TAILIP` from step 1. **Skip step 12.** Delete only the plain-text export: `rm "$R/export.surql"`.
 
 ### 12. Clean up, and record it
 
@@ -469,6 +479,8 @@ ssh -t acruzgon@acruzdebian
 
 5. **Only after `VERIFY OK`:** expire every claim, delete the notifier's cursor, and start everything:
 
+   Point every client's `config.toml` back to the PC. Set `server` to `http://` followed by the PC's `bind` address from `~/.config/muster/musterd.toml`, for example `http://100.99.23.103:7070`.
+
    ```sh
    ~/.local/bin/musterd admin expire-all --direct
    rm -f ~/.local/state/musterd/notifier-cursor
@@ -495,7 +507,7 @@ The log is `~/Library/Logs/muster-backup.log`.
 | `no hourly export that passed its restore test` | Every backup on the PC is failing its own check. Look at the PC's journal now. |
 | `arrived with SHA-256 …; not kept` | The file was damaged in transfer or on the PC. If it repeats, check the PC's disk. |
 | `can't read the keychain item` or `the keychain didn't answer` | Run `p7-backup drill` by hand and choose **Always Allow**, or repeat [step 4](#4-the-backup-key). |
-| `Operation not permitted` under `/Volumes/P7` | System Settings > Privacy & Security > Files and Folders: let Python use removable volumes. |
+| `Operation not permitted` under `/Volumes/P7` | In **System Settings > Privacy & Security > Full Disk Access**, click **+**, press **⌘⇧G**, and add `/usr/bin/python3`. Then run `launchctl kickstart -k gui/$(id -u)/com.alancruz.muster-backup`. This worked on 2026-12-10 when macOS showed no prompt and Python was absent from **Files and Folders**. [Step 7](#7-load-it-and-watch-its-first-run) |
 | `drill: … not verified: skipped older schema` | Not a failure, and not a pass. It clears once a backup at the new schema is copied. If it persists for days, the PC runs an older `musterd` than the Mac: [rebuild](#3-musterd-and-muster) from the PC's commit. |
 | `drill failed` | The newest backup on the P7 can't be restored. Treat it as urgent: run the drill again by hand and read the error, and rehearse an older export. |
 
