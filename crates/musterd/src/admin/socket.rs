@@ -558,6 +558,22 @@ async fn peer_check_api_socket_refuses_a_live_socket_without_its_lock() {
     live.accept().await.unwrap();
 }
 
+#[cfg(test)]
+#[tokio::test]
+async fn peer_check_api_socket_refuses_a_symlinked_directory() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let real = temp.path().join("real");
+    DirBuilder::new().mode(0o700).create(&real).unwrap();
+    let link = temp.path().join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    assert!(matches!(
+        bind_api(&link.join("http.sock")).await,
+        Err(SocketError::ApiDirectory(directory)) if directory == link
+    ));
+    // Refused before the lock or the socket is created through the link.
+    assert_eq!(fs::read_dir(&real).unwrap().count(), 0);
+}
+
 impl axum::serve::Listener for BoundSocket {
     type Io = UnixStream;
     type Addr = tokio::net::unix::SocketAddr;
