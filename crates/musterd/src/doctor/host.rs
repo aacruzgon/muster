@@ -291,9 +291,15 @@ fn has_systemd() -> bool {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SurrealSync {
+    /// A single `sync=every`: each commit is on disk before it is confirmed.
     EveryCommit,
+    /// No `sync=` setting: 4.0.1's default is `every`, but a later release could change it.
     Unpinned,
-    OtherMode,
+    /// `sync=every` more than once and nothing else: still durable, but not a single pin.
+    Repeated,
+    /// Any other mode, `never` or an interval, alone or beside `every`: a commit can be
+    /// confirmed before it is on disk, so a power loss can lose it (N5).
+    NotEvery,
 }
 
 /// Read the running process, since a unit can be edited without restarting SurrealDB.
@@ -344,14 +350,19 @@ fn surreal_sync_from_args(cmdline: &str, endpoint: SocketAddr) -> Option<Surreal
     }
     let path = args.last().filter(|arg| arg.starts_with("surrealkv:"))?;
     let query = path.split_once('?').map_or("", |(_, query)| query);
-    let mut modes = query.split('&').filter_map(|pair| {
+    let modes = query.split('&').filter_map(|pair| {
         let (name, mode) = pair.split_once('=')?;
         name.eq_ignore_ascii_case("sync").then_some(mode)
     });
-    Some(match (modes.next(), modes.next()) {
-        (Some(mode), None) if mode.eq_ignore_ascii_case("every") => SurrealSync::EveryCommit,
-        (None, _) => SurrealSync::Unpinned,
-        _ => SurrealSync::OtherMode,
+    let modes: Vec<_> = modes.collect();
+    Some(if modes.is_empty() {
+        SurrealSync::Unpinned
+    } else if !modes.iter().all(|mode| mode.eq_ignore_ascii_case("every")) {
+        SurrealSync::NotEvery
+    } else if modes.len() > 1 {
+        SurrealSync::Repeated
+    } else {
+        SurrealSync::EveryCommit
     })
 }
 
@@ -590,10 +601,15 @@ mod tests {
                 "surrealkv:///db?block_cache_capacity=134217728&sync=every",
                 Some(SurrealSync::EveryCommit),
             ),
-            ("surrealkv:///db?sync=never", Some(SurrealSync::OtherMode)),
+            ("surrealkv:///db?sync=never", Some(SurrealSync::NotEvery)),
+            ("surrealkv:///db?sync=5s", Some(SurrealSync::NotEvery)),
             (
                 "surrealkv:///db?sync=every&SYNC=never",
-                Some(SurrealSync::OtherMode),
+                Some(SurrealSync::NotEvery),
+            ),
+            (
+                "surrealkv:///db?sync=every&sync=every",
+                Some(SurrealSync::Repeated),
             ),
             (
                 "surrealkv:///db?other=sync=every",

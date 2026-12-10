@@ -8,8 +8,8 @@ fn time() -> Timestamp {
 }
 
 #[test]
-fn durability_warnings_use_the_existing_database_check() {
-    use host::SurrealSync::{EveryCommit, OtherMode, Unpinned};
+fn durability_is_judged_by_the_existing_database_check() {
+    use host::SurrealSync::{EveryCommit, NotEvery, Repeated, Unpinned};
 
     let db = muster_store::DatabaseStatus {
         surrealdb_version: "4.0.1".to_owned(),
@@ -24,9 +24,14 @@ fn durability_warnings_use_the_existing_database_check() {
             "no explicit sync=every pin",
         ),
         (
-            Some(OtherMode),
+            Some(Repeated),
             CheckLevel::Warn,
             "needs a single sync=every setting",
+        ),
+        (
+            Some(NotEvery),
+            CheckLevel::Fail,
+            "so a power loss can lose them",
         ),
     ] {
         let result = database_read_check(&db, sync);

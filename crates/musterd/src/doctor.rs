@@ -160,17 +160,22 @@ fn database_read_check(
     db: &muster_store::DatabaseStatus,
     sync: Option<host::SurrealSync>,
 ) -> CheckResult {
-    use host::SurrealSync::{EveryCommit, OtherMode, Unpinned};
+    use host::SurrealSync::{EveryCommit, NotEvery, Repeated, Unpinned};
 
+    // A mode other than `every` breaks N5 now; a missing or repeated pin is still durable.
     let (level, durability) = match sync {
         Some(EveryCommit) => (CheckLevel::Ok, "; running SurrealKV pins sync=every"),
         Some(Unpinned) => (
             CheckLevel::Warn,
             "; running SurrealKV has no explicit sync=every pin",
         ),
-        Some(OtherMode) => (
+        Some(Repeated) => (
             CheckLevel::Warn,
             "; running SurrealKV needs a single sync=every setting",
+        ),
+        Some(NotEvery) => (
+            CheckLevel::Fail,
+            "; running SurrealKV syncs commits other than sync=every, so a power loss can lose them",
         ),
         None => (CheckLevel::Ok, ""),
     };
