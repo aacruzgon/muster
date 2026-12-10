@@ -2,7 +2,7 @@
 //! `.cargo/config.toml`).
 //!
 //! - [`openapi`]: writes `openapi.yaml`, the `/v1` contract (ADR 0002), or checks it.
-//! - [`deploy`]: task O1's, in Phase 2; declared here so O1 fills only its file.
+//! - [`deploy`]: installs `HEAD` on the server and the Mac (task O1).
 
 mod deploy;
 mod openapi;
@@ -21,7 +21,8 @@ struct Cli {
 enum Task {
     /// Write openapi.yaml from muster-api's types, or check that it is up to date.
     Openapi(openapi::Args),
-    /// Install a new build on the PC and the Mac (not built yet: roadmap O1).
+    /// Install HEAD on the server and the Mac: build, stop musterd, migrate, start it and wait
+    /// for /readyz.
     Deploy(deploy::Args),
 }
 

@@ -1,0 +1,716 @@
+#!/usr/bin/env python3
+"""The Mac's half of Muster's backups: the copy to the P7 and the weekly decrypt drill
+(roadmap B2; docs/backup-and-recovery.md; install and restore in docs/runbook.md).
+
+  p7-backup run      what launchd runs: the copy if one is due, then the drill if one is due
+  p7-backup copy     copy now
+  p7-backup drill    run the decrypt drill now
+  p7-backup status   print the receipt
+
+The copy pulls the newest hourly export that passed its restore test, the newest daily JSONL
+copy and every event archive from the PC over SSH, checks each SHA-256 against its manifest,
+and then prunes the P7 to 90 daily and 12 monthly copies. It needs no key.
+
+The drill decrypts the newest copy on the P7 with the age key in the keychain, runs
+`musterd admin restore-test` on it, and deletes the plaintext. restore-test's exit 7 (the
+export's schema is older than this musterd's) is "not verified": neither a failure nor a pass.
+
+After each, the receipt is written on the Mac and copied to the PC, where `musterd` can read
+it. A receipt that couldn't be sent is sent by the next run.
+
+Runs on macOS's own /usr/bin/python3 (3.9), standard library only.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+from dataclasses import dataclass
+from datetime import date, datetime, time, timedelta, timezone
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+
+# The copy is due once a day, from this local time on (the plist's StartCalendarInterval).
+COPY_HOUR = 3
+# The drill is due this many calendar days after the last one that passed. `muster doctor`
+# fails at 8.
+DRILL_EVERY_DAYS = 7
+KEEP_DAILY_DAYS = 90
+KEEP_MONTHS = 12
+# `musterd admin restore-test`: the export's schema is older than the binary's.
+EXIT_NOT_VERIFIED = 7
+# Long enough to answer the keychain's prompt the first time.
+KEYCHAIN_TIMEOUT = 600
+SSH_OPTIONS = (
+    "-o", "BatchMode=yes",
+    "-o", "ConnectTimeout=15",
+    "-o", "ServerAliveInterval=15",
+    "-o", "ServerAliveCountMax=4",
+)
+
+HOURLY_MANIFEST_RE = re.compile(r"^muster-(\d{8}T\d{6}Z)\.manifest\.json$")
+DAILY_MANIFEST_RE = re.compile(r"^muster-daily-(\d{8})\.manifest\.json$")
+ARCHIVE_MANIFEST_RE = re.compile(r"^(archive-[A-Za-z0-9._-]+)\.manifest\.json$")
+HOURLY_FILE_RE = re.compile(r"^muster-(\d{8}T\d{6}Z)\.surql\.zst\.age$")
+DAILY_FILE_RE = re.compile(r"^muster-daily-(\d{8})\.jsonl\.zst\.age$")
+SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+HEX_SECRET_RE = re.compile(r"[0-9a-fA-F]{64,}")
+AGE_KEY_RE = re.compile(r"AGE-SECRET-KEY-[0-9A-Z-]+")
+
+
+class P7Error(Exception):
+    """Any failure of the copy, the drill or the receipt."""
+
+
+@dataclass(frozen=True)
+class Config:
+    p7_dir: Path
+    state_dir: Path
+    ssh_host: str
+    ssh_bin: str
+    remote_export_dir: str
+    remote_receipt: str
+    key_service: str
+    keychain: str | None
+    security_bin: str
+    age_bin: str
+    zstd_bin: str
+    musterd_bin: str
+    surreal_bin: str
+
+
+def load_config(env: dict[str, str] | None = None) -> Config:
+    source = os.environ if env is None else env
+    home = Path(source.get("HOME") or str(Path.home()))
+
+    def get(name: str, default: str) -> str:
+        return source.get(name, "").strip() or default
+
+    def local(name: str, default: Path) -> Path:
+        path = Path(os.path.expanduser(get(name, str(default))))
+        if not path.is_absolute():
+            raise P7Error(f"{name} must be an absolute path (got {str(path)!r})")
+        return path
+
+    pinned = home / ".local" / "opt" / "muster" / "surreal-4.0.1"
+    host = get("MUSTER_P7_SSH", "acruzgon@acruzdebian")
+    if host.startswith("-"):
+        raise P7Error(f"MUSTER_P7_SSH can't start with '-' (got {host!r})")
+    return Config(
+        p7_dir=local("MUSTER_P7_DIR", Path("/Volumes/P7/backups/muster")),
+        state_dir=local("MUSTER_P7_STATE_DIR", home / ".local" / "state" / "muster-p7"),
+        ssh_host=host,
+        ssh_bin=get("MUSTER_P7_SSH_BIN", "ssh"),
+        # Relative paths are relative to the home directory on the PC, where ssh starts.
+        remote_export_dir=get("MUSTER_P7_REMOTE_EXPORT_DIR", ".local/share/muster/exports"),
+        remote_receipt=get("MUSTER_P7_REMOTE_RECEIPT", ".local/state/musterd/p7-receipt.json"),
+        key_service=get("MUSTER_P7_KEY_SERVICE", "muster-backup-age-key"),
+        keychain=source.get("MUSTER_P7_KEYCHAIN", "").strip() or None,
+        security_bin=get("MUSTER_P7_SECURITY_BIN", "/usr/bin/security"),
+        age_bin=get("MUSTER_AGE_BIN", "age"),
+        zstd_bin=get("MUSTER_ZSTD_BIN", "zstd"),
+        musterd_bin=get("MUSTER_MUSTERD_BIN", str(home / ".local" / "bin" / "musterd")),
+        surreal_bin=get("MUSTER_SURREAL_BIN", str(pinned) if pinned.is_file() else "surreal"),
+    )
+
+
+def log(message: str) -> None:
+    stamp = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S%z")
+    print(f"{stamp} p7-backup: {message}", file=sys.stderr, flush=True)
+
+
+def redact(text: str) -> str:
+    """Removes claim tokens, token hashes and age secret keys from text that gets logged."""
+    return AGE_KEY_RE.sub("<redacted>", HEX_SECRET_RE.sub("<redacted>", text))
+
+
+def format_time(moment: datetime) -> str:
+    return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_time(text: object) -> datetime | None:
+    if not isinstance(text, str):
+        return None
+    try:
+        moment = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return moment if moment.tzinfo else None
+
+
+# ---- Files ---------------------------------------------------------------------------
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def flush_to_disk(fd: int) -> None:
+    """fsync, and on macOS F_FULLFSYNC, so the drive's own cache is written too: the P7 is
+    a drive that gets unplugged."""
+    os.fsync(fd)
+    full = getattr(fcntl, "F_FULLFSYNC", None)
+    if full is not None:
+        with contextlib.suppress(OSError):
+            fcntl.fcntl(fd, full)
+
+
+def partial_path(dest: Path) -> Path:
+    return dest.parent / f".{dest.name}.partial"
+
+
+def atomic_write(dest: Path, data: bytes) -> None:
+    partial = partial_path(dest)
+    try:
+        fd = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "wb", closefd=False) as handle:
+                handle.write(data)
+            flush_to_disk(fd)
+        finally:
+            os.close(fd)
+        os.replace(partial, dest)
+    finally:
+        partial.unlink(missing_ok=True)
+
+
+# ---- The PC, over SSH ----------------------------------------------------------------
+
+
+def ssh(cfg: Config, command: str, *, stdin: bytes | None = None, stdout: int | None = None) -> bytes:
+    """Runs `command` on the PC. Returns its output, unless `stdout` takes it."""
+    argv = [cfg.ssh_bin, *SSH_OPTIONS, cfg.ssh_host, command]
+    try:
+        proc = subprocess.run(
+            argv,
+            input=stdin if stdin is not None else b"",
+            stdout=subprocess.PIPE if stdout is None else stdout,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+    except OSError as err:
+        raise P7Error(f"can't run {cfg.ssh_bin}: {err}") from err
+    if proc.returncode != 0:
+        detail = redact(proc.stderr.decode("utf-8", errors="replace").strip())
+        what = "can't reach the PC" if proc.returncode == 255 else "a command on the PC failed"
+        raise P7Error(f"{what} ({cfg.ssh_host}, exit {proc.returncode}): {detail}")
+    return proc.stdout or b""
+
+
+def remote_names(cfg: Config) -> list[str]:
+    raw = ssh(cfg, f"ls -1 -- {shlex.quote(cfg.remote_export_dir)}")
+    return raw.decode("utf-8", errors="replace").splitlines()
+
+
+def remote_path(cfg: Config, name: str) -> str:
+    return shlex.quote(f"{cfg.remote_export_dir.rstrip('/')}/{name}")
+
+
+def remote_read(cfg: Config, name: str) -> bytes:
+    return ssh(cfg, f"cat -- {remote_path(cfg, name)}")
+
+
+# ---- The receipt ---------------------------------------------------------------------
+
+
+def receipt_path(cfg: Config) -> Path:
+    return cfg.state_dir / "receipt.json"
+
+
+def load_receipt(cfg: Config) -> dict[str, dict[str, object]]:
+    try:
+        data = json.loads(receipt_path(cfg).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as err:
+        log(f"ignoring the unreadable receipt {receipt_path(cfg)}: {err}")
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {key: value for key, value in data.items() if isinstance(value, dict)}
+
+
+def save_receipt(cfg: Config, section: str, value: dict[str, object]) -> None:
+    """Replaces one section, "copy" or "drill", and keeps the other."""
+    receipt = load_receipt(cfg)
+    receipt[section] = value
+    atomic_write(
+        receipt_path(cfg), (json.dumps(receipt, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    )
+
+
+def sent_marker(cfg: Config) -> Path:
+    return cfg.state_dir / "receipt.sent"
+
+
+def receipt_unsent(cfg: Config) -> bool:
+    path = receipt_path(cfg)
+    if not path.is_file():
+        return False
+    try:
+        sent = sent_marker(cfg).read_text(encoding="utf-8").strip()
+    except OSError:
+        return True
+    return sent != sha256_file(path)
+
+
+def send_receipt(cfg: Config) -> None:
+    data = receipt_path(cfg).read_bytes()
+    target = cfg.remote_receipt
+    partial = shlex.quote(f"{target}.partial")
+    parent = shlex.quote(os.path.dirname(target) or ".")
+    ssh(
+        cfg,
+        f"umask 077 && mkdir -p -- {parent} && cat > {partial} "
+        f"&& mv -f -- {partial} {shlex.quote(target)}",
+        stdin=data,
+    )
+    atomic_write(sent_marker(cfg), (hashlib.sha256(data).hexdigest() + "\n").encode("ascii"))
+    log(f"receipt written to {cfg.ssh_host}:{target}")
+
+
+# ---- The P7 --------------------------------------------------------------------------
+
+
+def p7_present(cfg: Config) -> bool:
+    """Whether the P7 is attached. A path under /Volumes counts only while that volume is
+    mounted, so an unplugged drive never gets a directory of the same name on the Mac's own
+    disk."""
+    parts = cfg.p7_dir.parts
+    if len(parts) >= 3 and parts[1] == "Volumes":
+        return os.path.ismount(os.path.join("/Volumes", parts[2]))
+    return cfg.p7_dir.parent.is_dir()
+
+
+def require_p7(cfg: Config) -> None:
+    if not p7_present(cfg):
+        raise P7Error(f"the P7 isn't mounted (looked for {cfg.p7_dir})")
+
+
+@dataclass(frozen=True)
+class Export:
+    """A backup file and the manifest that names it and its hash."""
+
+    manifest_name: str
+    manifest_bytes: bytes
+    manifest: dict[str, object]
+    file: str
+    sha256: str
+
+
+def parse_export(manifest_name: str, raw: bytes) -> Export | None:
+    """None for a manifest with no file to copy (a failed restore test's). Raises on a
+    manifest that is damaged or names a file it shouldn't."""
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as err:
+        raise P7Error(f"{manifest_name} isn't valid JSON: {err}") from err
+    if not isinstance(data, dict):
+        raise P7Error(f"{manifest_name} isn't a JSON object")
+    if HOURLY_MANIFEST_RE.match(manifest_name) and data.get("restore_test") != "passed":
+        return None
+    name, digest = data.get("file"), data.get("sha256")
+    stem = manifest_name[: -len(".manifest.json")]
+    if (
+        not isinstance(name, str)
+        or not SAFE_NAME_RE.match(name)
+        or not name.startswith(f"{stem}.")
+        or name == manifest_name
+    ):
+        raise P7Error(f"{manifest_name} names an unexpected file: {name!r}")
+    if not isinstance(digest, str) or not SHA256_RE.match(digest):
+        raise P7Error(f"{manifest_name} has no SHA-256")
+    return Export(manifest_name, raw, data, name, digest)
+
+
+def fetch_export(cfg: Config, export: Export) -> None:
+    """Brings one export to the P7 and checks its SHA-256. The file is installed before
+    its manifest, so a manifest on the P7 always has a complete file beside it."""
+    dest = cfg.p7_dir / export.file
+    manifest_dest = cfg.p7_dir / export.manifest_name
+    if dest.is_file() and sha256_file(dest) == export.sha256:
+        if not manifest_dest.is_file() or manifest_dest.read_bytes() != export.manifest_bytes:
+            atomic_write(manifest_dest, export.manifest_bytes)
+        log(f"{export.file} is already on the P7, SHA-256 verified")
+        return
+    partial = partial_path(dest)
+    try:
+        fd = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            ssh(cfg, f"cat -- {remote_path(cfg, export.file)}", stdout=fd)
+            flush_to_disk(fd)
+        finally:
+            os.close(fd)
+        actual = sha256_file(partial)
+        if actual != export.sha256:
+            raise P7Error(
+                f"{export.file} arrived with SHA-256 {actual}, but its manifest says "
+                f"{export.sha256}; not kept"
+            )
+        os.replace(partial, dest)
+    finally:
+        partial.unlink(missing_ok=True)
+    atomic_write(manifest_dest, export.manifest_bytes)
+    log(f"copied {export.file}, SHA-256 verified")
+
+
+def copy_to_p7(cfg: Config, now: datetime) -> None:
+    """One copy. Raises unless everything it set out to copy is on the P7 and verified;
+    only then is the receipt updated and the P7 pruned."""
+    require_p7(cfg)
+    cfg.p7_dir.mkdir(parents=True, exist_ok=True)
+    for stale in cfg.p7_dir.glob(".*.partial"):
+        stale.unlink(missing_ok=True)
+
+    names = set(remote_names(cfg))
+    hourly = None
+    for name in sorted(filter(HOURLY_MANIFEST_RE.match, names), reverse=True):
+        hourly = parse_export(name, remote_read(cfg, name))
+        if hourly is not None:
+            break
+        log(f"skipping {name}: its restore test didn't pass")
+    if hourly is None:
+        raise P7Error(f"no hourly export that passed its restore test in {cfg.remote_export_dir}")
+
+    daily = sorted(filter(DAILY_MANIFEST_RE.match, names), reverse=True)[:1]
+    if not daily:
+        log("no daily JSONL copy on the PC")
+    others = daily + sorted(filter(ARCHIVE_MANIFEST_RE.match, names))
+
+    # One bad file or manifest doesn't keep the others from being copied.
+    failures = []
+    for name in [hourly.manifest_name, *others]:
+        try:
+            export = hourly
+            if name != hourly.manifest_name:
+                export = parse_export(name, remote_read(cfg, name))
+            fetch_export(cfg, export)
+        except P7Error as err:
+            failures.append(str(err))
+    if failures:
+        raise P7Error("; ".join(failures))
+
+    save_receipt(
+        cfg,
+        "copy",
+        {
+            "time": format_time(now),
+            "file": hourly.file,
+            "export_time": hourly.manifest.get("time"),
+            "sha256": hourly.sha256,
+        },
+    )
+    log(f"copy verified: {hourly.file}")
+    for name in prune_p7(cfg.p7_dir, now):
+        log(f"pruned {name}")
+
+
+def prune_p7(p7_dir: Path, now: datetime) -> list[str]:
+    """Keeps the newest copy of each of the last 90 days and of each of the last 12 months,
+    and always the newest, separately for the database exports and the JSONL copies. Event
+    archives, other files, directories, symlinks and a file without its manifest are never
+    touched. Returns the names removed."""
+    today = now.astimezone(timezone.utc).date()
+    removed: list[str] = []
+    for file_re, stamp_format, suffix in (
+        (HOURLY_FILE_RE, "%Y%m%dT%H%M%SZ", ".surql.zst.age"),
+        (DAILY_FILE_RE, "%Y%m%d", ".jsonl.zst.age"),
+    ):
+        pairs: list[tuple[datetime, Path, Path]] = []
+        for path in p7_dir.iterdir():
+            match = file_re.match(path.name)
+            if not match or path.is_symlink() or not path.is_file():
+                continue
+            manifest = p7_dir / f"{path.name[: -len(suffix)]}.manifest.json"
+            if manifest.is_symlink() or not manifest.is_file():
+                continue
+            try:
+                stamp = datetime.strptime(match.group(1), stamp_format)
+            except ValueError:
+                continue
+            pairs.append((stamp, path, manifest))
+        pairs.sort(reverse=True)
+
+        keep = {pairs[0][1]} if pairs else set()
+        days: set[date] = set()
+        months: set[tuple[int, int]] = set()
+        for stamp, path, _ in pairs:
+            day = stamp.date()
+            month = (day.year, day.month)
+            if (today - day).days < KEEP_DAILY_DAYS and day not in days:
+                days.add(day)
+                keep.add(path)
+            age_months = (today.year - day.year) * 12 + today.month - day.month
+            if age_months < KEEP_MONTHS and month not in months:
+                months.add(month)
+                keep.add(path)
+
+        for _, path, manifest in pairs:
+            if path not in keep:
+                manifest.unlink()
+                path.unlink()
+                removed += [path.name, manifest.name]
+    return sorted(removed)
+
+
+# ---- The drill -----------------------------------------------------------------------
+
+
+def newest_copy(cfg: Config) -> Export:
+    names = (path.name for path in cfg.p7_dir.glob("muster-*.manifest.json"))
+    for name in sorted(filter(HOURLY_MANIFEST_RE.match, names), reverse=True):
+        export = parse_export(name, (cfg.p7_dir / name).read_bytes())
+        if export is not None and (cfg.p7_dir / export.file).is_file():
+            return export
+    raise P7Error(f"no copy of a database export in {cfg.p7_dir}")
+
+
+def read_key(cfg: Config) -> bytes:
+    argv = [cfg.security_bin, "find-generic-password", "-s", cfg.key_service, "-w"]
+    if cfg.keychain:
+        argv.append(cfg.keychain)
+    try:
+        proc = subprocess.run(
+            argv,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            check=False,
+            timeout=KEYCHAIN_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired as err:
+        raise P7Error(
+            "the keychain didn't answer: run `p7-backup drill` by hand and choose Always Allow"
+        ) from err
+    except OSError as err:
+        raise P7Error(f"can't run {cfg.security_bin}: {err}") from err
+    if proc.returncode != 0:
+        detail = proc.stderr.decode("utf-8", errors="replace").strip()
+        raise P7Error(
+            f"can't read the keychain item {cfg.key_service!r} "
+            f"(security exit {proc.returncode}): {redact(detail)}"
+        )
+    key = proc.stdout.strip()
+    if not key.startswith(b"AGE-SECRET-KEY-"):
+        raise P7Error(f"the keychain item {cfg.key_service!r} doesn't hold an age secret key")
+    return key + b"\n"
+
+
+def run_tool(argv: list[str], what: str, *, stdin: bytes = b"") -> None:
+    try:
+        proc = subprocess.run(argv, input=stdin, capture_output=True, check=False)
+    except OSError as err:
+        raise P7Error(f"can't run {argv[0]}: {err}") from err
+    if proc.returncode != 0:
+        detail = redact(proc.stderr.decode("utf-8", errors="replace").strip())
+        raise P7Error(f"{what} failed (exit {proc.returncode}): {detail}")
+
+
+def restore_test(cfg: Config, export: Export, work: Path) -> tuple[str, str]:
+    """Decrypts `export` into `work` and runs `musterd admin restore-test` on it.
+    Returns ("passed" or "not_verified", what restore-test said); raises on a failure."""
+    source = cfg.p7_dir / export.file
+    actual = sha256_file(source)
+    if actual != export.sha256:
+        raise P7Error(
+            f"{export.file} on the P7 has SHA-256 {actual}, but its manifest says {export.sha256}"
+        )
+    compressed = work / "export.surql.zst"
+    plaintext = work / "export.surql"
+    manifest = work / "manifest.json"
+    atomic_write(manifest, export.manifest_bytes)
+    # The key goes to age on stdin: never on a command line, never in a file.
+    run_tool(
+        [cfg.age_bin, "--decrypt", "--identity", "-", "--output", str(compressed), str(source)],
+        "decrypting",
+        stdin=read_key(cfg),
+    )
+    run_tool([cfg.zstd_bin, "-d", "-q", str(compressed), "-o", str(plaintext)], "decompressing")
+    env = dict(os.environ, MUSTER_SURREAL_BIN=cfg.surreal_bin)
+    try:
+        proc = subprocess.run(
+            [cfg.musterd_bin, "admin", "restore-test", str(plaintext), "--manifest", str(manifest)],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            check=False,
+        )
+    except OSError as err:
+        raise P7Error(f"can't run {cfg.musterd_bin}: {err}") from err
+    said = redact((proc.stdout + proc.stderr).decode("utf-8", errors="replace").strip())
+    if proc.returncode == 0:
+        return "passed", said
+    if proc.returncode == EXIT_NOT_VERIFIED:
+        return "not_verified", said
+    raise P7Error(f"restore-test failed (exit {proc.returncode}): {said}")
+
+
+def drill(cfg: Config, now: datetime) -> str:
+    """One drill, recorded in the receipt whatever its result. Returns "passed" or
+    "not_verified"; raises after recording a failure."""
+    require_p7(cfg)
+    previous = load_receipt(cfg).get("drill", {})
+    work = cfg.state_dir / "drill-work"
+    name = None
+    failure = None
+    try:
+        # A drill that was killed left its plaintext behind.
+        shutil.rmtree(work, ignore_errors=True)
+        work.mkdir(mode=0o700)
+        export = newest_copy(cfg)
+        name = export.file
+        result, said = restore_test(cfg, export, work)
+    except (P7Error, OSError) as err:
+        result, said = "failed", str(err)
+        failure = err
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+    entry: dict[str, object] = {"time": format_time(now), "result": result, "file": name}
+    if result == "passed":
+        entry["passed_time"] = format_time(now)
+    else:
+        entry["detail"] = said[:2000]
+        # Only a pass moves the date `muster doctor` counts from.
+        if previous.get("passed_time"):
+            entry["passed_time"] = previous["passed_time"]
+    save_receipt(cfg, "drill", entry)
+
+    if failure is not None:
+        raise P7Error(f"drill failed on {name}: {said}") from failure
+    if result == "passed":
+        log(f"drill passed: {name} decrypts, imports and verifies")
+    else:
+        log(f"drill: {name} not verified: {said}")
+    return result
+
+
+# ---- When ----------------------------------------------------------------------------
+
+
+def last_slot(now: datetime) -> datetime:
+    """The latest 03:00, local time, that isn't after `now`."""
+    local = now.astimezone()
+    day = local.date()
+    if local.time() < time(COPY_HOUR):
+        day -= timedelta(days=1)
+    return datetime.combine(day, time(COPY_HOUR)).astimezone()
+
+
+def copy_due(cfg: Config, now: datetime) -> bool:
+    """Once a day: no verified copy since the last 03:00."""
+    last = parse_time(load_receipt(cfg).get("copy", {}).get("time"))
+    return last is None or last < last_slot(now)
+
+
+def drill_due(cfg: Config, now: datetime) -> bool:
+    """A week after the last pass; until one passes, tried once a day."""
+    entry = load_receipt(cfg).get("drill", {})
+    passed = parse_time(entry.get("passed_time"))
+    if passed is not None:
+        if (now.astimezone().date() - passed.astimezone().date()).days < DRILL_EVERY_DAYS:
+            return False
+    tried = parse_time(entry.get("time"))
+    return tried is None or tried < last_slot(now)
+
+
+# ---- Commands ------------------------------------------------------------------------
+
+
+def attempt(step, *args) -> bool:
+    try:
+        step(*args)
+    except (P7Error, OSError) as err:
+        log(str(err))
+        return False
+    return True
+
+
+def run_due(cfg: Config, now: datetime) -> int:
+    """What launchd runs, every hour and at 03:00. Exit 0 when there was nothing to do,
+    the P7 not being attached included."""
+    ok = True
+    want_copy, want_drill = copy_due(cfg, now), drill_due(cfg, now)
+    if want_copy or want_drill:
+        if not p7_present(cfg):
+            log(f"the P7 isn't mounted (looked for {cfg.p7_dir}); trying again in an hour")
+        else:
+            if want_copy:
+                ok = attempt(copy_to_p7, cfg, now)
+            # A failed copy doesn't stop the drill: it checks what is on the P7.
+            if want_drill:
+                ok = attempt(drill, cfg, now) and ok
+    if receipt_unsent(cfg):
+        ok = attempt(send_receipt, cfg) and ok
+    return 0 if ok else 1
+
+
+@contextlib.contextmanager
+def only_one(cfg: Config):
+    """Yields whether this is the only p7-backup running."""
+    cfg.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (cfg.state_dir / "lock").open("w") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+            return
+        yield True
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Muster's copy to the P7 and its decrypt drill")
+    parser.add_argument("command", choices=["run", "copy", "drill", "status"])
+    parser.add_argument("--now", help="the current time, RFC 3339 (for testing)")
+    args = parser.parse_args(argv)
+    os.umask(0o077)
+    # launchd stops a job with SIGTERM: exit through the `finally`s, which delete plaintext.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    try:
+        cfg = load_config()
+        now = datetime.now(timezone.utc)
+        if args.now:
+            parsed = parse_time(args.now)
+            if parsed is None:
+                raise P7Error(f"--now isn't an RFC 3339 time with a zone: {args.now!r}")
+            now = parsed
+        if args.command == "status":
+            print(json.dumps(load_receipt(cfg), indent=2, sort_keys=True))
+            return 0
+        with only_one(cfg) as alone:
+            if not alone:
+                log("another p7-backup is running")
+                return 0 if args.command == "run" else 1
+            if args.command == "run":
+                return run_due(cfg, now)
+            if args.command == "copy":
+                ok = attempt(copy_to_p7, cfg, now)
+                if receipt_unsent(cfg):
+                    ok = attempt(send_receipt, cfg) and ok
+                return 0 if ok else 1
+            try:
+                result = drill(cfg, now)
+            finally:
+                if receipt_unsent(cfg):
+                    attempt(send_receipt, cfg)
+            return 0 if result == "passed" else EXIT_NOT_VERIFIED
+    except (P7Error, OSError) as err:
+        log(str(err))
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
