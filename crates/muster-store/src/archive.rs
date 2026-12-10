@@ -302,6 +302,8 @@ async fn retained(tx: &Tx, ids: &[RecordId], cutoff: Datetime) -> Result<(), Fai
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use muster_core::EventVerb;
 
     use super::MARKER;
@@ -335,7 +337,8 @@ mod tests {
         assert!(flat(MIGRATION).contains(&flat(&checked)), "{checked}");
     }
 
-    /// The SQL lists exactly the verbs of the schema that record a status.
+    /// The SQL lists exactly the verbs of the schema that record a status, and the schema's
+    /// verbs are [`EventVerb::ALL`], so what is built from `ALL` misses none.
     #[test]
     fn the_status_verbs_are_the_cores() {
         let expected: serde_json::Value =
@@ -343,6 +346,9 @@ mod tests {
         let field = expected["tables"]["event"]["fields"]["verb"]
             .as_str()
             .unwrap();
+        let schema: BTreeSet<&str> = field.split('\'').skip(1).step_by(2).collect();
+        let core: BTreeSet<&str> = EventVerb::ALL.iter().map(|v| v.as_str()).collect();
+        assert_eq!(schema, core);
         let status: Vec<String> = field
             .split('\'')
             .skip(1)

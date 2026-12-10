@@ -19,7 +19,7 @@ use super::{
 };
 use crate::admin::error::AdminError;
 use crate::admin::surreal_cli::{self, Login};
-use crate::admin::verify::{STATUS_VERBS, VerifyError};
+use crate::admin::verify::{VerifyError, status_verbs};
 use crate::admin::{Admin, sql::Endpoint};
 
 /// Writes through the store at least one of everything the schema holds: every table, every
@@ -1039,7 +1039,9 @@ async fn a_database_with_every_change_of_state_agrees_with_its_status_events() {
         "unlinked",
     ]
     .into_iter()
-    .map(|verb| json!({"verb": verb, "records_status": STATUS_VERBS.contains(&verb)}))
+    .map(
+        |verb| json!({"verb": verb, "records_status": status_verbs().any(|status| status == verb)}),
+    )
     .collect();
     expected.sort_by_key(|row| row["verb"].as_str().unwrap().to_owned());
     assert_eq!(verbs, json!(expected));

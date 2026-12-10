@@ -45,6 +45,45 @@ pub enum EventVerb {
 }
 
 impl EventVerb {
+    /// Every verb, in the order the enum declares them.
+    pub const ALL: [Self; 14] = [
+        Self::Created,
+        Self::Edited,
+        Self::Claimed,
+        Self::Revived,
+        Self::Released,
+        Self::Expired,
+        Self::Closed,
+        Self::Blocked,
+        Self::Unblocked,
+        Self::Reopened,
+        Self::Deferred,
+        Self::Linked,
+        Self::Unlinked,
+        Self::NoteAdded,
+    ];
+
+    /// The verb as the wire and the schema spell it: its serde name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Created => "created",
+            Self::Edited => "edited",
+            Self::Claimed => "claimed",
+            Self::Revived => "revived",
+            Self::Released => "released",
+            Self::Expired => "expired",
+            Self::Closed => "closed",
+            Self::Blocked => "blocked",
+            Self::Unblocked => "unblocked",
+            Self::Reopened => "reopened",
+            Self::Deferred => "deferred",
+            Self::Linked => "linked",
+            Self::Unlinked => "unlinked",
+            Self::NoteAdded => "note_added",
+        }
+    }
+
     /// Whether the event records the status its change left the task in, as its
     /// `after.status`. The event archive keeps each task's newest such event, whatever its
     /// age (docs/backup-and-recovery.md, "Event retention"); the schema's `append_only`
@@ -144,6 +183,18 @@ mod tests {
 
     fn at(rev: Revision, seq: u16) -> HistoryPosition {
         HistoryPosition { task_rev: rev, seq }
+    }
+
+    /// `ALL` holds each verb once, and `as_str` is each one's serde name. (That `ALL` holds
+    /// every verb the schema allows is `muster-store`'s test, which reads the schema.)
+    #[test]
+    fn every_verb_is_listed_once_by_its_wire_name() {
+        let names: std::collections::BTreeSet<&str> =
+            EventVerb::ALL.iter().map(|v| v.as_str()).collect();
+        assert_eq!(names.len(), EventVerb::ALL.len());
+        for verb in EventVerb::ALL {
+            assert_eq!(serde_json::to_value(verb).unwrap(), verb.as_str());
+        }
     }
 
     #[test]
