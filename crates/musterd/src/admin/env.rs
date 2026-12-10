@@ -87,7 +87,11 @@ fn user_runtime_dir() -> Option<PathBuf> {
         return None;
     }
     let uid = rustix::process::geteuid().as_raw();
-    let dir = PathBuf::from(format!("/run/user/{uid}"));
+    owned_directory(PathBuf::from(format!("/run/user/{uid}")), uid)
+}
+
+/// `dir`, when it is a directory, not a symlink, and `uid` owns it.
+fn owned_directory(dir: PathBuf, uid: u32) -> Option<PathBuf> {
     let found = std::fs::symlink_metadata(&dir).ok()?;
     (found.is_dir() && found.uid() == uid).then_some(dir)
 }
@@ -111,6 +115,23 @@ mod tests {
             },
             user_dir.map(PathBuf::from),
         )
+    }
+
+    #[test]
+    fn systemds_user_directory_counts_only_as_this_users_own_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let uid = rustix::process::geteuid().as_raw();
+        let dir = temp.path().join("1000");
+        assert_eq!(owned_directory(dir.clone(), uid), None);
+        std::fs::create_dir(&dir).unwrap();
+        assert_eq!(owned_directory(dir.clone(), uid), Some(dir.clone()));
+        assert_eq!(owned_directory(dir.clone(), uid.wrapping_add(1)), None);
+        let link = temp.path().join("link");
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        assert_eq!(owned_directory(link, uid), None);
+        let file = temp.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        assert_eq!(owned_directory(file, uid), None);
     }
 
     #[test]
