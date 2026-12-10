@@ -2,6 +2,7 @@
 //! servers and the admin socket. The tests that need a server skip without a `surreal`
 //! binary, and fail without one when `MUSTER_REQUIRE_SURREAL=1` (docs/testing.md).
 
+mod archive;
 mod define_users;
 mod expire;
 mod migrate;
