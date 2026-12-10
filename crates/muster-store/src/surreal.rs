@@ -1536,7 +1536,18 @@ impl SurrealStore {
             return Ok(current);
         }
         let options = &self.shared.options;
-        let conn = Connection::open(options).await?;
+        let conn = Connection::open(options).await.inspect_err(|e| {
+            // The caller logs only "database unavailable": say why here, once per attempt.
+            if let Some(refused) = SignInRejected::of(e) {
+                tracing::error!(
+                    generation = stale,
+                    error = %refused.0,
+                    "SurrealDB refused the sign-in for a new session: the user was removed, or \
+                     its password changed since this process read it at startup; restart with \
+                     the new password"
+                );
+            }
+        })?;
         let renew_at = conn
             .expires
             .then(|| Instant::now() + options.session.renew_after());
