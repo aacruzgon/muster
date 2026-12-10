@@ -1,6 +1,7 @@
 #![doc = include_str!("../README.md")]
 
 mod agent;
+mod brief;
 mod error;
 mod event;
 mod feed;
@@ -17,6 +18,7 @@ mod subscription;
 mod task;
 
 pub use agent::{Agent, AgentKind};
+pub use brief::{Brief, BriefNote};
 pub use error::{ExitCode, UnknownExitCode};
 pub use event::{Actor, EventTask, EventVerb, HistoryEntry, HistoryPosition, SystemActor};
 pub use feed::{ClockCheck, Versionstamp, check_clock};
