@@ -19,7 +19,8 @@
 #      muster-surreal.service, enabled with systemd-time-wait-sync.service, and started;
 #   5. age 1.4.0 at /opt/muster/age-1.4.0/age (the release's tarball, checked against its
 #      SHA-256), which the link /opt/muster/age points at: the backup job's `age`, since
-#      Debian's package is too old for its post-quantum key;
+#      Debian's package is too old for its post-quantum key; and /opt/muster/p7-gate, all
+#      that the SSH key of the Mac's P7 copy job can run (docs/runbook.md adds the key);
 #   6. lingering for the user (loginctl enable-linger), and ~/.claude/rex-agent;
 #   7. `musterd admin define-users`, as root, then `musterd admin migrate`, as the user,
 #      while musterd isn't running;
@@ -250,7 +251,7 @@ if ((!DRY_RUN)); then
   note "SurrealDB answers on 127.0.0.1:$SURREAL_PORT"
 fi
 
-say "5. age $AGE_VERSION, for the backups' post-quantum key"
+say "5. age $AGE_VERSION, for the backups' post-quantum key, and the P7 copy job's p7-gate"
 AGE_BIN="/opt/muster/age-$AGE_VERSION/age"
 if [[ -x "$AGE_BIN" && "$("$AGE_BIN" --version 2>/dev/null)" == "v$AGE_VERSION" ]]; then
   note "$AGE_BIN is $AGE_VERSION"
@@ -273,6 +274,9 @@ if [[ "$(readlink /opt/muster/age)" == "age-$AGE_VERSION/age" ]]; then
 else
   change ln -sfn "age-$AGE_VERSION/age" /opt/muster/age
 fi
+# The forced command of the P7 copy job's SSH key: root's, so nothing running as the user can
+# change what that key may do.
+install_file "$REPO/deploy/backup/p7-gate" /opt/muster/p7-gate 755 root root gate_changed
 
 say "6. lingering for $TARGET_USER, and ~/.claude/rex-agent"
 if [[ "$(loginctl show-user "$TARGET_USER" -p Linger --value 2>/dev/null)" == yes ]]; then
