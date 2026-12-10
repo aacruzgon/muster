@@ -44,7 +44,7 @@ async fn report<S: Store>(State(state): State<AppState<S>>) -> Json<DoctorReport
         ),
         tokio::time::timeout(Duration::from_secs(1), crate::reaper::read_clock(&state)),
         host::backups(state.config()),
-        p7_receipt(state.config()),
+        p7_section(state.config(), now),
         host::memory(state.config()),
         host::restarts(now),
         host::lingering(),
@@ -56,7 +56,7 @@ async fn report<S: Store>(State(state): State<AppState<S>>) -> Json<DoctorReport
     checks.extend(stale_claims_check(claims));
     checks.extend(backup_section(backups, &state.config().health, now));
     if let Some(p7) = p7 {
-        checks.extend(p7_checks(p7, now));
+        checks.extend(p7);
     }
     if let Some(percent) = disk {
         checks.push(disk_check(percent));
@@ -486,9 +486,20 @@ fn backup_checks(backups: &host::Backups, now: Timestamp) -> [CheckResult; 2] {
     [export, restore]
 }
 
-async fn p7_receipt(config: &Config) -> Option<(&Path, io::Result<receipt::Receipt>)> {
-    let path = config.p7_receipt.as_deref()?;
-    receipt::read(path).await.map(|receipt| (path, receipt))
+async fn p7_section(config: &Config, now: Timestamp) -> Option<[CheckResult; 2]> {
+    let missing = if let Some(path) = config.p7_receipt.as_deref() {
+        if let Some(receipt) = receipt::read(path).await {
+            return Some(p7_checks((path, receipt), now));
+        }
+        format!("no receipt at {}", path.display())
+    } else {
+        "musterd has no home directory for the receipt".to_owned()
+    };
+    config.health.p7_expected.then(|| {
+        let detail = format!("a P7 receipt is expected on this host, but {missing}");
+        [DoctorCheck::P7Copy, DoctorCheck::Drill]
+            .map(|name| check(name, CheckLevel::Fail, detail.as_str()))
+    })
 }
 
 /// The P7 copy's age and the weekly drill's, from the receipt. The copy only warns, since

@@ -423,23 +423,61 @@ fn a_receipt_that_cant_be_read_is_reported_by_both_checks() {
 }
 
 #[tokio::test]
-async fn the_receipt_is_looked_for_in_the_state_directory_and_listed_only_when_there() {
+async fn p7_expectation_only_changes_the_checks_when_the_receipt_is_missing() {
     let home = tempfile::tempdir().unwrap();
     let text = "bind = \"127.0.0.1:7070\"\nallowed_peers = [\"mac\"]\n\
                 database_url = \"ws://127.0.0.1:8000\"\ndatabase_user = \"musterd\"\n";
-    let config = Config::parse(
-        text,
-        std::path::Path::new("musterd.toml"),
-        Some(home.path()),
-    )
-    .unwrap();
-    assert!(p7_receipt(&config).await.is_none());
+    let config = |health, home| {
+        Config::parse(
+            &format!("{text}\n[health]\n{health}"),
+            Path::new("musterd.toml"),
+            home,
+        )
+        .unwrap()
+    };
+    let optional = config("backups_expected = true", Some(home.path()));
+    let expected = config("p7_expected = true", Some(home.path()));
     let state = home.path().join(".local/state/musterd");
+    let path = state.join("p7-receipt.json");
+
+    assert!(p7_section(&optional, time()).await.is_none());
+    let missing = p7_section(&expected, time()).await.unwrap();
+    for (result, name) in missing
+        .iter()
+        .zip([DoctorCheck::P7Copy, DoctorCheck::Drill])
+    {
+        assert_eq!(result.check, name);
+        assert_eq!(result.level, CheckLevel::Fail);
+        assert!(result.detail.contains(path.to_str().unwrap()));
+    }
+
     std::fs::create_dir_all(&state).unwrap();
-    std::fs::write(state.join("p7-receipt.json"), "{}").unwrap();
-    let (path, receipt) = p7_receipt(&config).await.unwrap();
-    assert_eq!(path, state.join("p7-receipt.json"));
-    assert!(receipt.is_ok());
+    for (days, copy, drill) in [
+        (0, CheckLevel::Ok, CheckLevel::Ok),
+        (9, CheckLevel::Warn, CheckLevel::Fail),
+    ] {
+        let at = time() - SignedDuration::from_hours(days * 24);
+        std::fs::write(
+            &path,
+            format!(r#"{{"copy":{{"time":"{at}"}},"drill":{{"time":"{at}","result":"passed","passed_time":"{at}"}}}}"#),
+        )
+        .unwrap();
+        let actual = p7_section(&optional, time()).await.unwrap();
+        assert_eq!(actual, p7_section(&expected, time()).await.unwrap());
+        assert_eq!(actual[0].level, copy);
+        assert_eq!(actual[1].level, drill);
+    }
+
+    let no_home = config("p7_expected = true", None);
+    assert!(
+        p7_section(&no_home, time())
+            .await
+            .unwrap()
+            .iter()
+            .all(|result| {
+                result.level == CheckLevel::Fail && result.detail.contains("no home directory")
+            })
+    );
 }
 
 #[test]

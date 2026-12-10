@@ -76,6 +76,9 @@ pub struct HealthConfig {
     /// Whether this host should have backups. When it should, the backup checks fail if
     /// `backup.env` or the export directory can't be read; otherwise they aren't listed.
     pub backups_expected: bool,
+    /// Whether this host should receive P7 receipts. When it should, both P7 checks fail
+    /// if the receipt is missing; otherwise an absent receipt leaves them unlisted.
+    pub p7_expected: bool,
 }
 
 impl Default for HealthConfig {
@@ -83,6 +86,7 @@ impl Default for HealthConfig {
         Self {
             surreal_cgroup: PathBuf::from("/sys/fs/cgroup/system.slice/muster-surreal.service"),
             backups_expected: false,
+            p7_expected: false,
         }
     }
 }
@@ -332,6 +336,16 @@ lease = "PT20M"
             expected.health.surreal_cgroup,
             HealthConfig::default().surreal_cgroup
         );
+    }
+
+    #[test]
+    fn p7_receipts_are_expected_independently_of_hourly_backups() {
+        assert!(!parse(FULL).unwrap().health.p7_expected);
+        let backups = parse(&format!("{FULL}\n[health]\nbackups_expected = true")).unwrap();
+        assert!(!backups.health.p7_expected);
+        let p7 = parse(&format!("{FULL}\n[health]\np7_expected = true")).unwrap();
+        assert!(p7.health.p7_expected);
+        assert!(!p7.health.backups_expected);
     }
 
     #[test]
