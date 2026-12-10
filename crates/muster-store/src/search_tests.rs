@@ -1,16 +1,17 @@
-//! The search's one ranked statement (#122) against the per-word reads it replaced, on a seeded
-//! database of several projects, and its plan.
+//! The search's field-by-field fold (#122) against the per-word reads it replaced, on a seeded
+//! database of several projects, and its statements' plans.
 //!
-//! The old search asked each word of each field in a statement of its own, read every hit into
-//! `musterd`, intersected the words there and then ranked and cut them. Its code is kept below,
-//! as it was, as the oracle: for every query the docs define (one word and several, a word the
+//! The old search asked each word of its three fields in one request, read every hit into
+//! `musterd` as decoded records, intersected the words there and then ranked and cut them. Its
+//! code is kept below, as it was, as the oracle: for every query the docs define (one word and several, a word the
 //! analyzer splits or stems, punctuation, a repeated word, words split between title, body and
 //! notes, a task found through several notes, ties, every project and each one, an unknown
 //! project) the new statement must return the same hits in the same order, at every limit, with
 //! summed scores equal bit for bit. 4.0.1's BM25 scores are `f32` values widened to `f64`, so a
-//! sum of a few of them is exact in either order; the statement keeps the old order anyway
-//! (title, body, notes, word by word), so the sums would match even if they weren't.
+//! sum of a few of them is exact in either order; the fold keeps the old order anyway (title,
+//! body, notes, word by word), so the sums would match even if they weren't.
 
+use core::cell::RefCell;
 use core::fmt::Write as _;
 use core::num::NonZeroU32;
 use std::collections::{BTreeMap, BTreeSet};
@@ -195,15 +196,12 @@ fn old_rank(found: BTreeMap<TaskId, Found>, limit: usize) -> Vec<(SearchHit, f64
 }
 
 // ---------------------------------------------------------------------------------------------
-// The new statement, with its scores
+// The new search, with its scores
 // ---------------------------------------------------------------------------------------------
 
-/// [`RankedRow`] with the summed score the statement ranked by.
-#[derive(Debug, SurrealValue)]
-struct ScoredRow {
-    found: RecordId,
-    score: f64,
-    masks: Vec<i64>,
+tokio::task_local! {
+    /// The rows of each field's response a search read, in order, while a test watches.
+    pub(super) static RESPONSES: RefCell<Vec<usize>>;
 }
 
 /// The hits [`ranked`] returns for `text`, with their scores, read as [`search`] reads them.
@@ -213,28 +211,10 @@ async fn new_scores(
     text: &SearchText,
     limit: NonZeroU32,
 ) -> Vec<(SearchHit, f64)> {
+    let bound = store.transaction_timeout();
     store
         .read(|tx| async move {
-            let result = async {
-                let words = words(&tx, text).await?;
-                let stmt = ranked(words.len(), project, store.transaction_timeout())
-                    .bind(WORDS, words)
-                    .bind(LIMIT, i64::from(limit.get()));
-                let rows: Vec<ScoredRow> = tx.run(stmt).await?.take(0)?;
-                Ok(rows
-                    .into_iter()
-                    .map(|row| {
-                        let hit = RankedRow {
-                            found: row.found,
-                            masks: row.masks,
-                        }
-                        .hit()
-                        .unwrap();
-                        (hit, row.score)
-                    })
-                    .collect())
-            }
-            .await;
+            let result = ranked(&tx, project, text, limit, bound).await;
             (tx, result)
         })
         .await
@@ -395,7 +375,7 @@ async fn seeded() -> Option<(ScratchServer, SurrealStore)> {
 // ---------------------------------------------------------------------------------------------
 
 #[test]
-fn the_ranked_statement_answers_as_the_per_word_reads_did() {
+fn the_search_answers_as_the_per_word_reads_did() {
     run(|| async {
         let Some((_server, store)) = seeded().await else {
             return;
@@ -501,88 +481,72 @@ fn the_ranked_statement_answers_as_the_per_word_reads_did() {
     });
 }
 
-/// The statement ranks and cuts in the database: its plan ends in a `Limit` over a `Sort`, under
-/// the store call's bound (`TIMEOUT`), every
-/// field is read through its full-text index, a project's through its index range too, and no
-/// table is scanned; it returns `$limit` rows however many tasks match; and the server stops it
-/// at its bound.
+/// Each field's statement reads through its full-text index, a project's through its index range
+/// too, scans no table and carries the store call's bound (`TIMEOUT`); the server stops it
+/// there. A search sends them one request at a time, so `musterd` holds one field's rows at once.
 #[test]
-fn the_ranked_statement_reads_through_the_indexes_and_returns_only_the_limit() {
+fn a_search_reads_each_field_through_its_index_one_response_at_a_time() {
     run(|| async {
         let Some((_server, store)) = seeded().await else {
             return;
         };
         let conn = raw(&store);
         let first: ProjectKey = "a".parse().unwrap();
-        for words in [
-            vec!["relay"],
-            vec!["relay", "the"],
-            vec!["relay", "the", "radio"],
-        ] {
-            for project in [None, Some(&first)] {
-                let stmt = || {
-                    ranked(words.len(), project, store.transaction_timeout())
-                        .bind(WORDS, words.clone())
-                        .bind(LIMIT, 3_i64)
-                };
-                let context = format!("{words:?} in {project:?}");
+        let bound = store.transaction_timeout();
+        for project in [None, Some(&first)] {
+            for field in FIELDS {
+                let stmt = || field_statement(field, project, bound).bind(WORD, "relay".to_owned());
+                let context = format!("{field:?} in {project:?}");
                 let plan = conn.explain(stmt()).await;
-                let lines: Vec<&str> = plan.lines().map(str::trim_start).collect();
                 assert!(
-                    lines[0].starts_with("Timeout ") && lines[0].contains("[timeout: 2s]"),
-                    "{context}:\n{plan}"
-                );
-                assert!(lines[1].starts_with("SelectProject "), "{context}:\n{plan}");
-                assert!(
-                    lines[2].starts_with("Limit ") && lines[2].contains("[limit: $limit]"),
-                    "{context}:\n{plan}"
-                );
-                assert!(
-                    lines[3].starts_with("Sort ")
-                        && lines[3].contains("[sort_keys: score DESC, found ASC]"),
+                    plan.starts_with("Timeout ")
+                        && plan.lines().next().unwrap().contains("[timeout: $bound]"),
                     "{context}:\n{plan}"
                 );
                 assert!(!plan.contains("TableScan"), "{context}:\n{plan}");
-                for index in ["task_title", "task_body", "note_text"] {
-                    let reads = plan
-                        .lines()
-                        .filter(|line| {
-                            line.contains("FullTextScan ")
-                                && line.contains(&format!("index: {index},"))
-                        })
-                        .count();
-                    assert_eq!(reads, words.len(), "{context}, {index}:\n{plan}");
-                }
+                let index = match field {
+                    SearchField::Title => "task_title",
+                    SearchField::Body => "task_body",
+                    _ => "note_text",
+                };
+                assert!(
+                    plan.lines().any(|line| line.contains("FullTextScan ")
+                        && line.contains(&format!("index: {index},"))),
+                    "{context}:\n{plan}"
+                );
                 if project.is_some() {
-                    let ranges = plan
-                        .lines()
-                        .filter(|line| {
-                            line.contains("BitmapIndexScan ")
-                                && (line.contains("index: task_status, access: [project:a]")
-                                    || line.contains("index: note_task, access: >task:['a', 0]"))
-                        })
-                        .count();
-                    assert_eq!(ranges, 3 * words.len(), "{context}:\n{plan}");
+                    assert!(
+                        plan.lines().any(|line| line.contains("BitmapIndexScan ")
+                            && (line.contains("index: task_status, access: [project:a]")
+                                || line.contains("index: note_task, access: >task:['a', 0]"))),
+                        "{context}:\n{plan}"
+                    );
                 }
+                let rows: Vec<(String, u32, f64)> =
+                    conn.run(stmt()).await.unwrap().take(0).unwrap();
+                assert!(!rows.is_empty(), "{context}");
 
-                // `the` and `relay` are in much of the corpus: more tasks than the limit.
-                let rows: Vec<ScoredRow> = conn.run(stmt()).await.unwrap().take(0).unwrap();
-                assert_eq!(rows.len(), 3, "{context}");
-                let all = ranked(words.len(), project, store.transaction_timeout())
-                    .bind(WORDS, words.clone())
-                    .bind(LIMIT, i64::from(u32::MAX));
-                let every: Vec<ScoredRow> = conn.run(all).await.unwrap().take(0).unwrap();
-                assert!(every.len() > 3, "{context}: {}", every.len());
+                // The statement carries its own bound: SurrealDB stops it there, as it doesn't
+                // when the store cancels a transaction that ran out of time.
+                let bounded = field_statement(field, project, Duration::from_nanos(1))
+                    .bind(WORD, "relay".to_owned());
+                let refused = conn.run(bounded).await.unwrap_err().to_string();
+                assert!(refused.contains("timeout"), "{context}: {refused}");
             }
         }
 
-        // The statement carries its own bound: SurrealDB stops it there, as it doesn't when
-        // the store cancels a transaction that ran out of time.
-        let words = vec!["relay", "the", "radio"];
-        let bounded = ranked(words.len(), None, core::time::Duration::from_millis(1))
-            .bind(WORDS, words)
-            .bind(LIMIT, 3_i64);
-        let refused = conn.run(bounded).await.unwrap_err().to_string();
-        assert!(refused.contains("timeout"), "{refused}");
+        // A search of two words, at a limit of three, asks for each field in a request of its
+        // own: the analysis, then six responses, one per word and field, each read and folded
+        // before the next.
+        let text = SearchText::new("relay the").unwrap();
+        let (hits, responses) = RESPONSES
+            .scope(RefCell::new(Vec::new()), async {
+                let hits = store.search(None, &text, NonZeroU32::new(3).unwrap()).await;
+                (hits, RESPONSES.with(|sizes| sizes.borrow().clone()))
+            })
+            .await;
+        assert_eq!(hits.unwrap().len(), 3);
+        assert_eq!(responses.len(), 6, "{responses:?}");
+        assert!(responses.iter().sum::<usize>() > 3 * 10, "{responses:?}");
     });
 }
