@@ -73,7 +73,9 @@ local function muster(args, dir, wanted)
   if type(doc) == "table" and doc[wanted] ~= nil then return doc end
   local problem = rex.json.decode(r.stderr)
   local why = type(problem) == "table" and (problem.detail or problem.title) or trim(r.stderr)
-  error("muster " .. args[1] .. " failed (exit " .. r.code .. "): " .. why, 0)
+  if type(why) ~= "string" or why == "" then why = trim(r.stdout):sub(1, 300) end
+  if why == "" then why = "no output" end
+  error("muster " .. args[1] .. " failed (exit " .. tostring(r.code) .. "): " .. why, 0)
 end
 
 local function git(dir, ...)
@@ -230,7 +232,11 @@ local function start_worker(ctx, argv, dir, name)
     return "still starting " .. name .. "; its tab will appear (output: " .. log .. ")"
   end
   local out = read_file(log) or ""
-  if not r.ok then error("rex-agent spawn failed: " .. trim(out), 0) end
+  if not r.ok then
+    out = trim(out)
+    error("rex-agent spawn failed (exit " .. tostring(r.code) .. "): " ..
+          (out ~= "" and out or "no output in " .. log), 0)
+  end
   local window = out:match('"window": "([^"]+)"')
   if window and ctx.client_id then
     rex.client.queue("session.select", { session_id = ctx.session_id, window_id = window })
