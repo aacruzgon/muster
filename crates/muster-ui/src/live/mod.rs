@@ -262,13 +262,24 @@ impl View {
             }
         };
         // A debugging aid: each frame's cost, appended to this file.
-        let trace = std::env::var_os("MUSTER_UI_TRACE").and_then(|path| {
+        let mut trace = std::env::var_os("MUSTER_UI_TRACE").and_then(|path| {
             std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
                 .open(path)
                 .ok()
         });
+        if let Some(trace) = &mut trace {
+            let _ = writeln!(
+                trace,
+                "start  graphics {graphics}  background {background:?}  scheme reports {}  pixel mouse {pixel_mouse}  {}x{} cells {}x{} px",
+                scheme.is_some(),
+                size.cols,
+                size.rows,
+                size.width_px,
+                size.height_px
+            );
+        }
         Ok(Self {
             screen: options.screen,
             text_form: false,

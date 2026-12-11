@@ -73,7 +73,7 @@ pub struct Mark {
     pub graphic: Graphic,
 }
 
-/// What a click on a region does (DESIGN.md, section 6: keyboard first, mouse fully
+/// What a click on a region does (DESIGN.md, section 5: keyboard first, mouse fully
 /// supported).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {

@@ -4,10 +4,9 @@
 //! task blocked on a person with its notes, so a click sends no request.
 
 use muster_core::TaskId;
-use ratatui_core::layout::Rect;
 
 use super::{Screen, attention_line, keys_and_address, section, tab_row, wrap};
-use crate::canvas::{Canvas, Pen, Target, width};
+use crate::canvas::{Canvas, Pen, width};
 use crate::model::Model;
 use crate::theme::Ink;
 
@@ -56,8 +55,6 @@ pub fn draw(m: &Model<'_>, c: &mut Canvas, from: Screen, id: &TaskId, scroll: u1
         &[("esc", "back"), ("j k", "scroll"), ("q", "quit")],
         &format!("@task/{id}"),
     );
-    // The whole of the text is a way back too, as a click outside a card would be.
-    c.hot(Rect::new(0, top, w, visible), Target::Back);
     most
 }
 
