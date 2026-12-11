@@ -44,7 +44,7 @@ One watcher's push target held each request 30 s, past `musterd`'s 10-second pus
 
 __HANG_TABLE__
 
-The notifier starts a batch's pushes only when the last batch's have all ended (`flush_if_due` waits for `pushing.is_empty()`), so a target that accepts the connection and never answers holds every recipient's next push until its timeout, every batch: the healthy stub got a third fewer batches, each later. Nothing was lost, and nothing was pushed twice. Filed as [#219](https://github.com/aacruzgon/muster/issues/219) (`muster-64`), with a fix that keeps the cursor rule. A target that refuses at once (connection refused, the Mac asleep) costs nothing.
+The notifier starts a batch's pushes only when the last batch's have all ended (`flush_if_due` waits for `pushing.is_empty()`), so a target that accepts the connection and never answers holds every recipient's next push until its timeout, every batch: the healthy stub got about 30% fewer batches, each later. Nothing was lost, and nothing was pushed twice. Filed as [#219](https://github.com/aacruzgon/muster/issues/219) (`muster-64`), with a fix that keeps the cursor rule. A target that refuses at once (connection refused, the Mac asleep) costs nothing.
 
 ## A restart on a clock that is behind
 

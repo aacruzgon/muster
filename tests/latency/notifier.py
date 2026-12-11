@@ -533,6 +533,92 @@ def scrape(client):
     return out
 
 
+# ---- The host -------------------------------------------------------------------------
+
+
+class Host:
+    """The server host while a run goes, every 10 s: load average, `MemAvailable` and swap in
+    use, and every 60 s the CI jobs in progress on `--ci-repo`s (`gh run list`, when `gh`
+    can). It trips, stopping the run, if `MemAvailable` falls under `--min-available` or swap
+    in use grows by more than `--max-swap-growth` from the run's start: the deployment's own
+    server, on the same host, comes first."""
+
+    def __init__(self, args, stop):
+        self.args, self.stop_run = args, stop
+        self.samples, self.jobs, self.tripped = [], set(), None
+        self.stop = threading.Event()
+        self.swap0 = None
+        self.thread = threading.Thread(target=self._run, daemon=True)
+
+    @staticmethod
+    def meminfo():
+        m = {}
+        with open("/proc/meminfo") as f:
+            for line in f:
+                k, v = line.split(":", 1)
+                m[k] = int(v.split()[0]) * 1024
+        return m
+
+    def probe(self):
+        m = self.meminfo()
+        with open("/proc/loadavg") as f:
+            load = float(f.read().split()[0])
+        s = {"t": time.time(), "load": load, "available_mib": m["MemAvailable"] >> 20,
+             "swap_used_mib": (m["SwapTotal"] - m["SwapFree"]) >> 20}
+        self.samples.append(s)
+        if self.swap0 is None:
+            self.swap0 = s["swap_used_mib"]
+        if s["available_mib"] < self.args.min_available:
+            self.trip(f"MemAvailable {s['available_mib']} MiB < {self.args.min_available} MiB")
+        elif s["swap_used_mib"] - self.swap0 > self.args.max_swap_growth:
+            self.trip(f"swap in use grew {s['swap_used_mib'] - self.swap0} MiB")
+
+    def trip(self, why):
+        if not self.tripped:
+            self.tripped = why
+            print(f"PAUSED: {why}; stopping the run", file=sys.stderr)
+            self.stop_run.set()
+
+    def ci(self):
+        for repo in self.args.ci_repo:
+            try:
+                out = subprocess.run(["gh", "run", "list", "-R", repo, "--status", "in_progress",
+                                      "--json", "workflowName,displayTitle,headBranch"],
+                                     capture_output=True, text=True, timeout=30).stdout
+                for r in json.loads(out or "[]"):
+                    self.jobs.add(f"{repo.split('/')[-1]}: {r['workflowName']} ({r['headBranch']})")
+            except (OSError, ValueError, subprocess.SubprocessError):
+                pass
+
+    def _run(self):
+        n = 0
+        while not self.stop.wait(10):
+            self.probe()
+            n += 1
+            if n % 6 == 0:
+                self.ci()
+
+    def __enter__(self):
+        self.probe()
+        self.ci()
+        self.thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self.stop.set()
+        self.thread.join()
+        self.probe()
+        self.ci()
+
+    def summary(self):
+        def span(k):
+            v = [x[k] for x in self.samples]
+            return [min(v), max(v)] if v else None
+        return {"load": span("load"), "available_mib": span("available_mib"),
+                "swap_used_mib": span("swap_used_mib"), "ci_jobs": sorted(self.jobs),
+                "paused": self.tripped}
+
+
 # ---- The load ---------------------------------------------------------------------------
 
 
@@ -964,7 +1050,8 @@ def cmd_run(args):
     time.sleep(2)
     before = scrape(admin)
     readers = start_readers(load)
-    with L.Monitor("local") as mon, L.MemSampler({k: v for k, v in cg.items() if v}) as mem:
+    with L.Monitor("local") as mon, L.MemSampler({k: v for k, v in cg.items() if v}) as mem, \
+            Host(args, load.stop) as host:
         load.setup()
         gate = threading.Event()
         gate.set()
@@ -980,7 +1067,8 @@ def cmd_run(args):
             t.join(timeout=60)
         elapsed = time.time() - t0
     ok = finish(args, st, load, admin, stubs, live, readers, start_stamp, before, mon, mem,
-                {"duration_s": round(elapsed, 1), "kind": "run"})
+                {"duration_s": round(elapsed, 1), "kind": "run", "host": host.summary()})
+    ok = ok and not host.tripped
     sys.exit(0 if ok else 1)
 
 
@@ -1100,6 +1188,8 @@ def print_summary(r):
         print(f"  memory (MiB peaks) {r['memory_mib']}")
     if r.get("conditions"):
         print(f"  conditions {r['conditions']}")
+    if r.get("host"):
+        print(f"  host {r['host']}")
     if r["kind"] == "clock":
         keys = ("offset_s", "restart", "refused_from_step_s", "answers_between_step_and_recovery",
                 "events_after_step_at_or_below_newest_stamp", "readyz_last_not_ready_after_step_s")
@@ -1166,6 +1256,14 @@ def main():
                        "event follows within this many seconds (see expected_notices)")
         p.add_argument("--out", default="notifier-load.jsonl")
         p.add_argument("--raw", help="also write every write attempt and probe to this JSON file")
+        p.add_argument("--min-available", type=int, default=1536,
+                       help="stop the run when the host's MemAvailable falls under this, MiB")
+        p.add_argument("--max-swap-growth", type=int, default=512,
+                       help="stop the run when swap in use grows by more than this, MiB")
+        p.add_argument("--ci-repo", action="append",
+                       default=["aacruzgon/muster", "aacruzgon/hfs-Cassandra-CS4411",
+                                "aacruzgon/cs4471-dynamism", "aacruzgon/cs4470-ed-simulation"],
+                       help="repositories whose CI runs on this host, for the conditions")
 
     p = sub.add_parser("run")
     load_args(p)
