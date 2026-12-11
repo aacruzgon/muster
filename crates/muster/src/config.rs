@@ -43,6 +43,8 @@ pub struct Environment {
     pub xdg_cache_home: Option<PathBuf>,
     /// `MUSTER_PROJECT`, as given.
     pub project: Option<String>,
+    /// `MUSTER_AGENT`, as given: the name `--agent` doesn't give.
+    pub agent: Option<String>,
     /// `MUSTER_TASK` and `MUSTER_TOKEN`.
     pub claim: EnvClaim,
     /// `MUSTER_AGENT_KIND`, as given.
@@ -69,6 +71,7 @@ impl Environment {
             xdg_config_home: std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from),
             xdg_cache_home: std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from),
             project: text("MUSTER_PROJECT"),
+            agent: text("MUSTER_AGENT"),
             claim: EnvClaim::new(text("MUSTER_TASK"), text("MUSTER_TOKEN")),
             agent_kind: text("MUSTER_AGENT_KIND"),
             launcher: text("MUSTER_LAUNCHER"),

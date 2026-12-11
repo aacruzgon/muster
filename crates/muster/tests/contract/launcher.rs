@@ -1018,3 +1018,24 @@ fn a_ctrl_c_during_the_claim_gives_the_claim_back_and_starts_nothing() {
     );
     assert_eq!(bench.left_in_tmp(), 0);
 }
+
+/// What `muster run` is tested in has none of the caller's `MUSTER_*` or `XDG_*` variables:
+/// a `MUSTER_AGENT` of a worker's own would name the agent for the tests that give none
+/// (#207).
+#[test]
+fn the_launcher_tests_environment_has_none_of_the_callers() {
+    let bench = Bench::with_tasks(1);
+    let out = bench.command("/usr/bin/env").output().unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    for name in text
+        .lines()
+        .filter_map(|l| l.split_once('='))
+        .map(|(k, _)| k)
+    {
+        assert!(
+            !name.starts_with("MUSTER_")
+                && (!name.starts_with("XDG_") || name == "XDG_CONFIG_HOME"),
+            "{name} leaked into the test's environment"
+        );
+    }
+}

@@ -73,8 +73,9 @@ impl Context {
     /// When `config.toml` or the token file can't be used ([`crate::config`]).
     pub fn load(globals: &Globals, environment: &Environment) -> Result<Self, CliError> {
         let settings = Settings::load(environment)?;
-        let identity = agent_id(settings.machine, globals.agent.as_deref())
-            .map_err(crate::config::ConfigError::BadAgent)?;
+        let name = globals.agent.as_deref().or(environment.agent.as_deref());
+        let identity =
+            agent_id(settings.machine, name).map_err(crate::config::ConfigError::BadAgent)?;
         let kind = crate::config::agent_kind(&identity, environment)?;
         let launch = crate::config::Launch::from_env(environment)?;
         Ok(Self {
