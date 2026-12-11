@@ -12,7 +12,7 @@ muster/
 │  ├─ muster/           the CLI
 │  └─ muster-testkit/   starts SurrealDB, the fault proxy and fake workers for tests
 ├─ schema/migrations/   0001_init.surql, ...
-├─ deploy/              this deployment's systemd units, backup scripts and launchd plists (the P7 copy, and musterd on the fallback host), config examples
+├─ deploy/              this deployment's systemd units, backup scripts and launchd plists (the P7 copy, and musterd on the fallback host), config examples, the Rex palette actions
 ├─ docs/                the design, ADRs (decisions/), development/ (house style, audits, pull requests)
 ├─ .github/             CI workflow, pull request template, Dependabot
 ├─ deny.toml            cargo deny: licences, advisories, sources
