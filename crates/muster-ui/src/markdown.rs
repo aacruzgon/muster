@@ -846,7 +846,7 @@ fn blocks(text: &str) -> Vec<(bool, String)> {
 }
 
 /// `text` with its Markdown markers removed, on one line: its first block that isn't
-/// a heading (the heading when there is nothing else), from its first [`HEAD_BYTES`].
+/// a heading (the heading when there is nothing else), from its first 16 KiB.
 pub fn plain(text: &str) -> String {
     let blocks = blocks(text);
     blocks
@@ -857,7 +857,7 @@ pub fn plain(text: &str) -> String {
         .unwrap_or_default()
 }
 
-/// The first [`HEAD_BYTES`] of `text` with its Markdown markers removed, its blocks on
+/// The first 16 KiB of `text` with its Markdown markers removed, its blocks on
 /// one line.
 pub fn flat(text: &str) -> String {
     blocks(text)
