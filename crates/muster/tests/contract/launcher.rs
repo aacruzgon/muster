@@ -581,6 +581,25 @@ fn another_agents_force_close_is_a_lost_lease() {
     assert!(!ran.stderr.contains("itself"), "{ran:?}");
 }
 
+#[test]
+fn the_same_agents_close_of_a_later_claim_is_a_lost_lease() {
+    let bench = Bench::with_tasks(1);
+    // The run's claim is taken away, and the same agent claims the task again, with a new
+    // epoch, and closes it: that close didn't end this run's claim.
+    let ran = bench.run(
+        &["--task", "uwb-1"],
+        r#""$MUSTER" --agent boss block "$MUSTER_TASK" --force --on person --reason x >/dev/null
+           "$MUSTER" --agent boss unblock "$MUSTER_TASK" >/dev/null
+           token=$("$MUSTER" --json claim "$MUSTER_TASK" | sed -n 's/.*"token": *"\([0-9a-f]*\)".*/\1/p')
+           "$MUSTER" close "$MUSTER_TASK" --token "$token" >/dev/null"#,
+    );
+    assert_eq!(ran.code, 4, "{ran:?}");
+    assert!(!ran.stderr.contains("itself"), "{ran:?}");
+    let task = bench.task();
+    assert_eq!(task.status, Status::Closed);
+    assert_eq!(task.claim_epoch.get(), 2);
+}
+
 // ---- renewal ----------------------------------------------------------------------------
 
 #[test]
