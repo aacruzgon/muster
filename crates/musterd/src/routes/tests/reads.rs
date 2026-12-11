@@ -296,6 +296,70 @@ async fn list_pages_in_id_order_and_names_where_the_next_page_starts() {
         .expect_problem(ExitCode::BadInput);
 }
 
+/// A page's bounds (#151): no `limit` is 100, one over 500 is 500 (`u32::MAX` included), a
+/// `limit` that isn't one whole number from 1 and an `after` that isn't one task id are
+/// refused, and an `after` that names no task of the project is still a place in id order:
+/// another project's id before this one starts the list at its first task, one after it,
+/// or a number never issued, leaves nothing.
+#[tokio::test]
+async fn list_pages_hold_100_by_default_and_500_at_most_and_read_after_as_a_place_in_id_order() {
+    let app = App::new();
+    app.project().await;
+    for n in 1..=502 {
+        app.task(&format!("t{n}")).await;
+    }
+    let default = app.get("/tasks?project=uwb").await.json();
+    assert_eq!(ids(&default).len(), 100);
+    assert_eq!(ids(&default)[99], "uwb-100");
+    assert_eq!(default["next"], "uwb-100");
+    for over in ["501", "4294967295"] {
+        let most = app
+            .get(&format!("/tasks?project=uwb&limit={over}"))
+            .await
+            .json();
+        assert_eq!(ids(&most).len(), 500, "limit={over}");
+        assert_eq!(most["next"], "uwb-500", "limit={over}");
+    }
+    let rest = app
+        .get("/tasks?project=uwb&limit=500&after=uwb-500")
+        .await
+        .json();
+    assert_eq!(ids(&rest), ["uwb-501", "uwb-502"]);
+    assert!(rest.get("next").is_none());
+    for bad in [
+        "limit=-1",
+        "limit=abc",
+        "limit=1.5",
+        "limit=",
+        "limit=4294967296",
+        "limit=2&limit=3",
+        "after=uwb",
+        "after=uwb-0",
+        "after=uwb-01",
+        "after=UWB-1",
+        "after=uwb-1&after=uwb-2",
+    ] {
+        let problem = app
+            .get(&format!("/tasks?{bad}"))
+            .await
+            .expect_problem(ExitCode::BadInput);
+        assert!(!problem.detail().is_empty(), "{bad}");
+    }
+    let before = app
+        .get("/tasks?project=uwb&limit=2&after=aaa-7")
+        .await
+        .json();
+    assert_eq!(ids(&before), ["uwb-1", "uwb-2"]);
+    for past in ["zzz-1", "uwb-9999"] {
+        let none = app
+            .get(&format!("/tasks?project=uwb&after={past}"))
+            .await
+            .json();
+        assert!(ids(&none).is_empty(), "{past}");
+        assert!(none.get("next").is_none(), "{past}");
+    }
+}
+
 #[tokio::test]
 async fn agents_lists_every_machines_agents_with_their_claims_and_the_retired_when_asked() {
     use muster_store::Store as _;
