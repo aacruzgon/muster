@@ -17,7 +17,8 @@ use muster_core::{
     NoticeNumber, NoticeShape, PushTarget, TaskId,
 };
 use muster_store::{
-    AgentReport, InboxQuery, RequestHash, Store, StoreError, SurrealStore, WriteContext, Written,
+    AgentReport, InboxQuery, PushBacklog, PushSettled, RequestHash, Store, StoreError,
+    SurrealStore, WriteContext, Written,
 };
 use runtime::run;
 use s6::{fresh, response, setup};
@@ -447,5 +448,97 @@ fn notices_older_than_their_retention_are_purged() {
             .await
             .unwrap();
         assert_eq!(numbers(&next), [4]);
+    });
+}
+
+#[test]
+fn a_push_is_owed_until_it_is_settled() {
+    run(|| async {
+        let Some((_server, store)) = setup().await else {
+            return;
+        };
+        seen(&store, "mac:w1").await;
+        seen(&store, "mac:w2").await;
+        let rex: PushTarget = "rex".parse().unwrap();
+        let _ = fresh(
+            store
+                .set_push(&ctx("mac:w1"), Some(rex), &response)
+                .await
+                .unwrap(),
+        );
+        let written = store
+            .write_notices(vec![
+                notice("mac:w1", NoticeKind::Closed, "pj-1", "a"),
+                notice("mac:w1", NoticeKind::Closed, "pj-1", "b"),
+                notice("mac:w2", NoticeKind::Closed, "pj-1", "c"),
+                notice("mac:w1", NoticeKind::Closed, "pj-1", "d"),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(numbers(&written), [1, 2, 3, 4]);
+        let owed = |after: Option<(&'static str, u64)>, limit: u32| {
+            let store = &store;
+            async move {
+                store
+                    .pending_pushes(
+                        after.map(|(who, n)| (agent(who), NoticeNumber::new(n))),
+                        NonZeroU32::new(limit).unwrap(),
+                    )
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|p| (p.notice.agent.to_string(), p.notice.number.get(), p.tries))
+                    .collect::<Vec<_>>()
+            }
+        };
+        let w1 = |n: u64, tries: u32| ("mac:w1".to_owned(), n, tries);
+        // Only the notices of an agent with a push target are owed one; w2 has none.
+        assert_eq!(owed(None, 100).await, [w1(1, 0), w1(2, 0), w1(4, 0)]);
+        // A page at a time, in key order, after the last one read.
+        assert_eq!(owed(None, 2).await, [w1(1, 0), w1(2, 0)]);
+        assert_eq!(owed(Some(("mac:w1", 2)), 2).await, [w1(4, 0)]);
+        assert_eq!(owed(Some(("mac:w1", 4)), 2).await, []);
+        let settle = |who: &'static str, ns: &'static [u64], settled: PushSettled| {
+            let store = &store;
+            async move {
+                let ns: Vec<NoticeNumber> = ns.iter().copied().map(NoticeNumber::new).collect();
+                store
+                    .settle_pushes(&agent(who), &ns, settled)
+                    .await
+                    .unwrap();
+            }
+        };
+        settle("mac:w1", &[1, 2], PushSettled::Failed).await;
+        assert_eq!(owed(None, 100).await, [w1(1, 1), w1(2, 1), w1(4, 0)]);
+        settle("mac:w1", &[1], PushSettled::Done).await;
+        let gave_up = t0() + SignedDuration::from_hours(1);
+        settle("mac:w1", &[2], PushSettled::GaveUp(gave_up)).await;
+        assert_eq!(owed(None, 100).await, [w1(4, 0)]);
+        // A notice no longer owed, one never owed and one that doesn't exist are passed over.
+        settle("mac:w1", &[1, 2, 99], PushSettled::Failed).await;
+        settle("mac:w2", &[3], PushSettled::GaveUp(gave_up)).await;
+        assert_eq!(owed(None, 100).await, [w1(4, 0)]);
+        let backlog = store.push_backlog(gave_up).await.unwrap();
+        assert_eq!(
+            backlog,
+            PushBacklog {
+                pending: 1,
+                gave_up: 1
+            }
+        );
+        let later = store
+            .push_backlog(gave_up + SignedDuration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(
+            later,
+            PushBacklog {
+                pending: 1,
+                gave_up: 0
+            }
+        );
+        // Every notice stays in its inbox whatever its push did.
+        let inbox = store.inbox(&page("mac:w1", None, 100)).await.unwrap();
+        assert_eq!(numbers(&inbox.notices), [1, 2, 4]);
     });
 }

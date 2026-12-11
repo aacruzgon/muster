@@ -430,6 +430,30 @@ fn the_notices_migration_keeps_subscriptions_and_agents() {
             )
             .await
             .unwrap();
+        // A notice owes no push until written so, and a push target is `rex` or a webhook.
+        let owed = server
+            .sql("SELECT push_pending, push_tries, push_gave_up FROM ONLY notice:['mac:orch', 1]")
+            .await
+            .unwrap();
+        assert_eq!(
+            owed[0],
+            json!({"push_pending": false, "push_tries": 0, "push_gave_up": null})
+        );
+        server
+            .sql("UPDATE agent:['mac', 'orch'] SET push = 'webhook:ops'")
+            .await
+            .unwrap();
+        server
+            .sql("UPDATE agent:['mac', 'orch'] SET push = 'rex'")
+            .await
+            .unwrap();
+        assert!(
+            server
+                .sql("UPDATE agent:['mac', 'orch'] SET push = 'email:ops'")
+                .await
+                .is_err(),
+            "a push target that isn't one is refused"
+        );
         // The file runs again cleanly, request by request.
         for text in MIGRATIONS[3].requests() {
             server.sql(text).await.unwrap();

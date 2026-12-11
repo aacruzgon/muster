@@ -8,7 +8,7 @@
 //! request. `notice_once` makes a notice that names a task written once; [`write_notices`]
 //! looks for the repeat first, so the index is the guard of a bug, never the path of a repeat.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::Timestamp;
 use muster_core::{
@@ -21,7 +21,10 @@ use surrealdb::types::{Array, RecordId, SurrealValue, Value};
 use crate::commit::task_record;
 use crate::request::CountOverflow;
 use crate::surreal::{Fail, Param, Stmt, SurrealStore, to_datetime};
-use crate::{Inbox, InboxQuery, Respond, StoreError, StoreResult, WriteContext, Written};
+use crate::{
+    Inbox, InboxQuery, PendingPush, PushBacklog, PushSettled, Respond, StoreError, StoreResult,
+    WriteContext, Written,
+};
 
 const ID: Param = Param::new("id");
 const AGENT: Param = Param::new("agent");
@@ -37,6 +40,11 @@ const NEXT: Param = Param::new("next");
 const THROUGH: Param = Param::new("through");
 const PUSH: Param = Param::new("push");
 const BEFORE_TIME: Param = Param::new("before_time");
+const PENDING: Param = Param::new("pending");
+const AFTER_ID: Param = Param::new("after_id");
+const IDS: Param = Param::new("ids");
+const AT: Param = Param::new("at");
+const SINCE: Param = Param::new("since");
 
 const NEXT_NUMBER: &str = "SELECT VALUE n FROM ONLY counter:notices";
 const SET_NEXT: &str = "UPSERT counter:notices SET n = $next RETURN NONE";
@@ -44,7 +52,8 @@ const RAISE_NEXT: &str = "UPSERT counter:notices SET n = math::max([n ?? 0, $nex
 const REPEAT: &str = "SELECT VALUE id FROM notice \
     WHERE agent = $agent AND kind = $kind AND task = $task AND source = $source LIMIT 1";
 const CREATE_NOTICE: &str = "CREATE $id SET agent = $agent, kind = $kind, task = $task, \
-    event = $event_id, source = $source, health = $health, created_at = $created_at RETURN NONE";
+    event = $event_id, source = $source, health = $health, created_at = $created_at, \
+    push_pending = $pending RETURN NONE";
 const READ_POSITION: &str = "SELECT VALUE inbox_read FROM ONLY $id";
 const PAGE: &str = "SELECT agent, record::id(id)[1] AS number, kind, \
     (IF task != NONE THEN record::id(task) END) AS task, \
@@ -55,6 +64,21 @@ const ADVANCE: &str = "UPDATE $id SET inbox_read = math::max([inbox_read ?? 0, $
     RETURN VALUE inbox_read";
 const SET_PUSH: &str = "UPDATE $id SET push = $push RETURN NONE";
 const PUSH_TARGET: &str = "SELECT VALUE push FROM ONLY $id";
+/// The owed pushes after a key, in key order; `notice:['', 0]`, below every key, for the
+/// first page.
+const PENDING_PAGE: &str = "SELECT agent, record::id(id)[1] AS number, kind, \
+    (IF task != NONE THEN record::id(task) END) AS task, \
+    (IF event != NONE THEN record::id(event) END) AS event, \
+    source, health, created_at, push_tries AS tries \
+    FROM notice WHERE push_pending = true AND id > $after_id ORDER BY id LIMIT $limit";
+const SETTLE_DONE: &str =
+    "UPDATE $ids SET push_pending = false WHERE push_pending = true RETURN NONE";
+const SETTLE_FAILED: &str = "UPDATE $ids SET push_tries += 1 WHERE push_pending = true RETURN NONE";
+const SETTLE_GAVE_UP: &str = "UPDATE $ids SET push_pending = false, push_gave_up = $at \
+    WHERE push_pending = true RETURN NONE";
+const BACKLOG: &str = "RETURN { \
+    pending: array::len(SELECT VALUE id FROM notice WHERE push_pending = true), \
+    gave_up: array::len(SELECT VALUE id FROM notice WHERE push_gave_up >= $since) }";
 const PURGE: &str = "DELETE notice WHERE created_at < $before_time RETURN VALUE id";
 
 /// A stored notice, or a stored push target, that doesn't decode: a bug, reported loudly as
@@ -98,6 +122,21 @@ struct NoticeRow {
     source: String,
     health: Option<HealthRow>,
     created_at: Timestamp,
+}
+
+/// An owed push as [`PENDING_PAGE`] reads it.
+#[derive(Deserialize)]
+struct PendingRow {
+    #[serde(flatten)]
+    row: NoticeRow,
+    tries: i64,
+}
+
+/// [`BACKLOG`]'s answer.
+#[derive(Deserialize)]
+struct BacklogRow {
+    pending: u64,
+    gave_up: u64,
 }
 
 /// A `health` notice's change, as stored.
@@ -226,6 +265,9 @@ pub(crate) async fn write_notices(
                 let stored: Option<i64> = res.take(0)?;
                 let mut next = number(stored, NoticeNumber::FIRST)?.max(NoticeNumber::FIRST);
                 let mut seen: BTreeSet<Once> = BTreeSet::new();
+                // Whether each recipient has a push target, which makes its notices owed a
+                // push, read in the same transaction.
+                let mut targets: BTreeMap<AgentId, bool> = BTreeMap::new();
                 let mut written = Vec::new();
                 for notice in notices {
                     if let Some(key) = once(notice) {
@@ -251,6 +293,16 @@ pub(crate) async fn write_notices(
                         .event
                         .as_ref()
                         .map(|e| RecordId::new("event", e.as_str()));
+                    let pending = if let Some(pending) = targets.get(&notice.agent) {
+                        *pending
+                    } else {
+                        let mut res = tx
+                            .run(Stmt::new(PUSH_TARGET).bind(ID, agent_record(&notice.agent)))
+                            .await?;
+                        let target: Option<String> = res.take(0)?;
+                        targets.insert(notice.agent.clone(), target.is_some());
+                        target.is_some()
+                    };
                     tx.run(
                         Stmt::new(CREATE_NOTICE)
                             .bind(ID, notice_record(&notice.agent, next)?)
@@ -260,7 +312,8 @@ pub(crate) async fn write_notices(
                             .bind(EVENT, event)
                             .bind(SOURCE, notice.source.clone())
                             .bind(HEALTH, health_json(notice.health.as_ref())?)
-                            .bind(CREATED_AT, to_datetime(notice.created_at)?),
+                            .bind(CREATED_AT, to_datetime(notice.created_at)?)
+                            .bind(PENDING, pending),
                     )
                     .await?;
                     written.push(notice.clone().numbered(next));
@@ -432,6 +485,115 @@ pub(crate) async fn purge_notices(store: &SurrealStore, before: Timestamp) -> St
                 let deleted: Vec<Value> = res.take(0)?;
                 u64::try_from(deleted.len())
                     .map_err(|_| Fail::Store(StoreError::Unavailable(Box::new(CountOverflow))))
+            }
+            .await;
+            (tx, result)
+        })
+        .await
+}
+
+/// [`crate::Store::pending_pushes`].
+pub(crate) async fn pending_pushes(
+    store: &SurrealStore,
+    after: Option<(AgentId, NoticeNumber)>,
+    limit: core::num::NonZeroU32,
+) -> StoreResult<Vec<PendingPush>> {
+    let after = &after;
+    store
+        .read(|tx| async move {
+            let result = async {
+                let after_id = match after {
+                    Some((agent, number)) => notice_record(agent, *number)?,
+                    None => {
+                        let key: Array =
+                            vec![Value::String(String::new()), 0_i64.into_value()].into();
+                        RecordId::new("notice", key)
+                    }
+                };
+                let mut res = tx
+                    .run(
+                        Stmt::new(PENDING_PAGE)
+                            .bind(AFTER_ID, after_id)
+                            .bind(LIMIT, i64::from(limit.get())),
+                    )
+                    .await?;
+                let rows: Vec<serde_json::Value> = res.take(0)?;
+                let pending = rows
+                    .into_iter()
+                    .map(|row| {
+                        let row: PendingRow =
+                            serde_json::from_value(row).map_err(BadNotice::Row)?;
+                        Ok(PendingPush {
+                            tries: u32::try_from(row.tries).map_err(|_| BadNotice::Number)?,
+                            notice: row.row.decode()?,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, BadNotice>>()?;
+                Ok(pending)
+            }
+            .await;
+            (tx, result)
+        })
+        .await
+}
+
+/// [`crate::Store::settle_pushes`].
+pub(crate) async fn settle_pushes(
+    store: &SurrealStore,
+    agent: &AgentId,
+    numbers: &[NoticeNumber],
+    settled: PushSettled,
+) -> StoreResult<()> {
+    if numbers.is_empty() {
+        return Ok(());
+    }
+    let ids = numbers
+        .iter()
+        .map(|n| notice_record(agent, *n))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| StoreError::Unavailable(Box::new(e)))?;
+    let ids = &ids;
+    store
+        .write(|tx| async move {
+            let result = async {
+                let stmt = match settled {
+                    PushSettled::Done => Stmt::new(SETTLE_DONE),
+                    PushSettled::Failed => Stmt::new(SETTLE_FAILED),
+                    PushSettled::GaveUp(at) => Stmt::new(SETTLE_GAVE_UP).bind(AT, to_datetime(at)?),
+                };
+                tx.run(stmt.bind(IDS, ids.clone())).await?;
+                Ok(())
+            }
+            .await;
+            (tx, result)
+        })
+        .await
+}
+
+/// [`crate::Store::push_backlog`].
+pub(crate) async fn push_backlog(
+    store: &SurrealStore,
+    since: Timestamp,
+) -> StoreResult<PushBacklog> {
+    let since = to_datetime(since).map_err(|e| StoreError::Unavailable(Box::new(e)))?;
+    let since = &since;
+    store
+        .read(|tx| async move {
+            let result = async {
+                let mut res = tx.run(Stmt::new(BACKLOG).bind(SINCE, *since)).await?;
+                let row: Option<serde_json::Value> = res.take(0)?;
+                let row: BacklogRow = row
+                    .map(serde_json::from_value)
+                    .transpose()
+                    .map_err(BadNotice::Row)?
+                    .unwrap_or(BacklogRow {
+                        pending: 0,
+                        gave_up: 0,
+                    });
+                Ok(PushBacklog {
+                    pending: row.pending,
+                    gave_up: row.gave_up,
+                })
             }
             .await;
             (tx, result)

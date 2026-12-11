@@ -13,7 +13,8 @@
 --   undeclared key, which an import refuses.
 
 -- agent: its push target and its inbox's read position
-DEFINE FIELD IF NOT EXISTS push       ON agent TYPE option<string>;  -- 'rex' or 'webhook:<name>'; none: inbox only
+DEFINE FIELD IF NOT EXISTS push       ON agent TYPE option<string>  -- 'rex' or 'webhook:<name>'; none: inbox only
+  ASSERT $value = NONE OR $value = 'rex' OR string::starts_with($value, 'webhook:');
 DEFINE FIELD IF NOT EXISTS inbox_read ON agent TYPE int DEFAULT 0
   MIGRATE EXISTING ROWS AS agent_inbox_read USING 0 FALLBACK 0;     -- the last notice it read; only moves forward
 
@@ -45,9 +46,17 @@ DEFINE FIELD IF NOT EXISTS health.level  ON notice TYPE 'ok' | 'warn' | 'fail';
 DEFINE FIELD IF NOT EXISTS health.was    ON notice TYPE 'ok' | 'warn' | 'fail';
 DEFINE FIELD IF NOT EXISTS health.detail ON notice TYPE string;
 DEFINE FIELD IF NOT EXISTS created_at ON notice TYPE datetime;  -- musterd's clock
+-- the push it is owed (docs/notices.md, "Delivery guarantees"): set when it is written for an
+-- agent with a push target, cleared once it is pushed or filtered out; a notifier that starts
+-- retries every one still set, and gives up after 5 tries or 24 hours
+DEFINE FIELD IF NOT EXISTS push_pending ON notice TYPE bool DEFAULT false;
+DEFINE FIELD IF NOT EXISTS push_tries   ON notice TYPE int DEFAULT 0;            -- pushes of it that failed, timed out or were paused
+DEFINE FIELD IF NOT EXISTS push_gave_up ON notice TYPE option<datetime>;         -- when the notifier gave up its push
 -- muster: next request
 DEFINE INDEX IF NOT EXISTS notice_once ON notice FIELDS agent, kind, task, source UNIQUE;  -- a repeated read writes no second notice
 DEFINE INDEX IF NOT EXISTS notice_age  ON notice FIELDS created_at;
+DEFINE INDEX IF NOT EXISTS notice_push ON notice FIELDS push_pending;   -- the pushes a starting notifier retries
+DEFINE INDEX IF NOT EXISTS notice_gave_up ON notice FIELDS push_gave_up; -- muster doctor's pending_pushes
 
 -- counter:notices, the next notice number, is written by the notifier alone: its first
 -- write creates it.

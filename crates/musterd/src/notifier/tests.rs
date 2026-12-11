@@ -313,6 +313,24 @@ impl Store for Hooked {
     async fn purge_notices(&self, before: Timestamp) -> StoreResult<u64> {
         self.inner.purge_notices(before).await
     }
+    async fn pending_pushes(
+        &self,
+        after: Option<(AgentId, NoticeNumber)>,
+        limit: NonZeroU32,
+    ) -> StoreResult<Vec<muster_store::PendingPush>> {
+        self.inner.pending_pushes(after, limit).await
+    }
+    async fn settle_pushes(
+        &self,
+        agent: &AgentId,
+        numbers: &[NoticeNumber],
+        settled: muster_store::PushSettled,
+    ) -> StoreResult<()> {
+        self.inner.settle_pushes(agent, numbers, settled).await
+    }
+    async fn push_backlog(&self, since: Timestamp) -> StoreResult<muster_store::PushBacklog> {
+        self.inner.push_backlog(since).await
+    }
     async fn retire_agents(&self, before: Timestamp) -> StoreResult<Vec<AgentId>> {
         self.inner.retire_agents(before).await
     }

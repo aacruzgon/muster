@@ -68,9 +68,9 @@ use muster_core::{
 use muster_store::{
     AgentReport, ArchivableEvents, BlockRequest, ChangeSet, ClaimGranted, ClaimRequest,
     ClaimTarget, CloseRequest, DatabaseStatus, EditGuard, ExpiredLease, ExportSnapshot, Inbox,
-    InboxQuery, Missing, NewNote, NewTask, ReadyQuery, Renewed, Respond, SchemaVersion, SearchHit,
-    Store, StoreError, StoreResult, StoredResponse, TaskFilter, TaskPatch, TaskSnapshot,
-    WriteContext, Written, event_archive_cutoff,
+    InboxQuery, Missing, NewNote, NewTask, PendingPush, PushBacklog, PushSettled, ReadyQuery,
+    Renewed, Respond, SchemaVersion, SearchHit, Store, StoreError, StoreResult, StoredResponse,
+    TaskFilter, TaskPatch, TaskSnapshot, WriteContext, Written, event_archive_cutoff,
 };
 use serde_json::{Map, Value, json};
 
@@ -229,6 +229,10 @@ struct State {
     inbox_read: BTreeMap<AgentId, NoticeNumber>,
     /// Each agent's push target, `agent.push`; none when absent.
     push: BTreeMap<AgentId, PushTarget>,
+    /// The notices owed a push, `notice.push_pending`, with their `push_tries`.
+    push_owed: BTreeMap<(AgentId, NoticeNumber), u32>,
+    /// The notices whose push was given up, `notice.push_gave_up`.
+    push_gave_up: BTreeMap<(AgentId, NoticeNumber), Timestamp>,
     /// `counter:graph`.
     graph: u64,
     next_event: u64,
@@ -253,6 +257,8 @@ impl State {
             next_notice: NoticeNumber::FIRST,
             inbox_read: BTreeMap::new(),
             push: BTreeMap::new(),
+            push_owed: BTreeMap::new(),
+            push_gave_up: BTreeMap::new(),
             graph: 0,
             next_event: 0,
             last_stamp: None,
@@ -2094,8 +2100,11 @@ impl Store for MemStore {
             next = next.next().ok_or(Internal::Exhausted("notice numbers"))?;
         }
         for notice in &written {
-            st.notices
-                .insert((notice.agent.clone(), notice.number), notice.clone());
+            let key = (notice.agent.clone(), notice.number);
+            if st.push.contains_key(&notice.agent) {
+                st.push_owed.insert(key.clone(), 0);
+            }
+            st.notices.insert(key, notice.clone());
         }
         st.next_notice = next;
         Ok(written)
@@ -2178,7 +2187,74 @@ impl Store for MemStore {
         let mut st = self.lock();
         let kept = st.notices.len();
         st.notices.retain(|_, n| n.created_at >= before);
+        let State {
+            notices,
+            push_owed,
+            push_gave_up,
+            ..
+        } = &mut *st;
+        push_owed.retain(|key, _| notices.contains_key(key));
+        push_gave_up.retain(|key, _| notices.contains_key(key));
         u64::try_from(kept - st.notices.len()).map_err(|_| Internal::Exhausted("a count").into())
+    }
+
+    async fn pending_pushes(
+        &self,
+        after: Option<(AgentId, NoticeNumber)>,
+        limit: NonZeroU32,
+    ) -> StoreResult<Vec<PendingPush>> {
+        let st = self.lock();
+        let limit = count(limit.get())?;
+        Ok(st
+            .push_owed
+            .iter()
+            .filter(|(key, _)| after.as_ref().is_none_or(|after| *key > after))
+            .filter_map(|(key, tries)| {
+                st.notices.get(key).map(|notice| PendingPush {
+                    notice: notice.clone(),
+                    tries: *tries,
+                })
+            })
+            .take(limit)
+            .collect())
+    }
+
+    async fn settle_pushes(
+        &self,
+        agent: &AgentId,
+        numbers: &[NoticeNumber],
+        settled: PushSettled,
+    ) -> StoreResult<()> {
+        let mut st = self.lock();
+        for number in numbers {
+            let key = (agent.clone(), *number);
+            match settled {
+                PushSettled::Done => {
+                    st.push_owed.remove(&key);
+                }
+                PushSettled::Failed => {
+                    if let Some(tries) = st.push_owed.get_mut(&key) {
+                        *tries = tries.saturating_add(1);
+                    }
+                }
+                PushSettled::GaveUp(at) => {
+                    if st.push_owed.remove(&key).is_some() {
+                        st.push_gave_up.insert(key, at);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn push_backlog(&self, since: Timestamp) -> StoreResult<PushBacklog> {
+        let st = self.lock();
+        let pending = st.push_owed.len();
+        let gave_up = st.push_gave_up.values().filter(|at| **at >= since).count();
+        Ok(PushBacklog {
+            pending: u64::try_from(pending).map_err(|_| Internal::Exhausted("a count"))?,
+            gave_up: u64::try_from(gave_up).map_err(|_| Internal::Exhausted("a count"))?,
+        })
     }
 
     async fn retire_agents(&self, before: Timestamp) -> StoreResult<Vec<AgentId>> {

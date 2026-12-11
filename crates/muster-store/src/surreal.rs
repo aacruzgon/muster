@@ -2091,6 +2091,32 @@ impl Store for SurrealStore {
         crate::telemetry::observe("purge_notices", notice::purge_notices(self, before)).await
     }
 
+    async fn pending_pushes(
+        &self,
+        after: Option<(muster_core::AgentId, muster_core::NoticeNumber)>,
+        limit: NonZeroU32,
+    ) -> StoreResult<Vec<crate::PendingPush>> {
+        crate::telemetry::observe("pending_pushes", notice::pending_pushes(self, after, limit))
+            .await
+    }
+
+    async fn settle_pushes(
+        &self,
+        agent: &muster_core::AgentId,
+        numbers: &[muster_core::NoticeNumber],
+        settled: crate::PushSettled,
+    ) -> StoreResult<()> {
+        crate::telemetry::observe(
+            "settle_pushes",
+            notice::settle_pushes(self, agent, numbers, settled),
+        )
+        .await
+    }
+
+    async fn push_backlog(&self, since: Timestamp) -> StoreResult<crate::PushBacklog> {
+        crate::telemetry::observe("push_backlog", notice::push_backlog(self, since)).await
+    }
+
     async fn retire_agents(&self, before: Timestamp) -> StoreResult<Vec<muster_core::AgentId>> {
         crate::telemetry::observe("retire_agents", meta::retire_agents(self, before)).await
     }

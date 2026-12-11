@@ -336,6 +336,24 @@ impl Store for StatusOnly {
     async fn purge_notices(&self, _: Timestamp) -> StoreResult<u64> {
         self.other()
     }
+    async fn pending_pushes(
+        &self,
+        _: Option<(AgentId, muster_core::NoticeNumber)>,
+        _: core::num::NonZeroU32,
+    ) -> StoreResult<Vec<muster_store::PendingPush>> {
+        self.other()
+    }
+    async fn settle_pushes(
+        &self,
+        _: &AgentId,
+        _: &[muster_core::NoticeNumber],
+        _: muster_store::PushSettled,
+    ) -> StoreResult<()> {
+        self.other()
+    }
+    async fn push_backlog(&self, _: Timestamp) -> StoreResult<muster_store::PushBacklog> {
+        self.other()
+    }
     async fn retire_agents(&self, _: Timestamp) -> StoreResult<Vec<AgentId>> {
         self.other()
     }
