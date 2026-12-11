@@ -44,4 +44,4 @@ Notices are Muster's own and don't need Rex: every notice goes into its recipien
 
 ## What `rex-agent` shows
 
-`rex-agent status` and `peers` gain a task column (`uwb-17 in_progress`). The Rex init.lua agent picker shows the task title beside each worker.
+`rex-agent status` and `peers` gain a task column (`uwb-17 in_progress`). The Rex init.lua agent picker shows the task title beside each worker, and Rex's command palette lists the ready tasks and the health checks ([`deploy/rex/`](../deploy/rex/README.md)).
