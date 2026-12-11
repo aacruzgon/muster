@@ -315,4 +315,4 @@ jobs:
           tar -xzf "$dir/lychee.tar.gz" -C "$dir" --strip-components=1 lychee-x86_64-unknown-linux-gnu/lychee
           echo "$dir" >> "$GITHUB_PATH"
       - name: Relative links and anchors in the Markdown
-        run: lychee --offline --include-fragments --no-progress './**/*.md'
+        run: lychee --offline --hidden --include-fragments --no-progress './**/*.md'
