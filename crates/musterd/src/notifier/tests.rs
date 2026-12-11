@@ -1340,3 +1340,50 @@ async fn an_owed_list_that_cant_be_read_holds_back_no_new_notice() {
     let want = [("mac:w2".to_owned(), owed.number.get(), 0)];
     assert_eq!(fx.owed().await, want);
 }
+
+/// The scan at a start with no cursor writes its notices at the start's instant, before the
+/// retry of the owed pushes takes its own; the retry leaves them to the scan's push, which
+/// owns them, and doesn't push them a second time while that push is still in flight.
+#[tokio::test]
+async fn the_owed_push_retry_leaves_the_no_cursor_scan_to_its_own_push() {
+    let mut fx = Fx::new().await;
+    fx.state.notices().set_push_timeout(Duration::from_secs(3));
+    let calls = fx.dir.path().join("calls");
+    let program = fx.dir.path().join("rex-agent");
+    // Logs each push, then hangs past the timeout, so the scan's push stays in flight.
+    muster_testkit::script::write_executable(
+        &program,
+        &format!(
+            "#!/bin/sh\nprintf '%s %s\\n' \"$2\" \"$3\" >> '{}'\nexec sleep 30\n",
+            calls.display()
+        ),
+    );
+    fx.state.notices().set_rex_program(program.into_os_string());
+    fx.push_to_rex("mac:w1").await;
+    fx.watch("mac:w1", Some("uwb"), &[NoticeKind::Ready]).await;
+    let _ = fx.task().await;
+    // The retry's first read fails, so its next read comes a poll later, while the scan's
+    // push is in flight.
+    fx.store
+        .owed_unreadable
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    fx.start();
+    // The notifier takes its starting point when started, and the retry its own instant
+    // once it runs: a moment later, as on a real clock.
+    let _ = fx.clock.advance(SignedDuration::from_millis(5)).unwrap();
+    let _ = called(&calls, 1).await;
+    fx.store
+        .owed_unreadable
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let pushed = std::fs::read_to_string(&calls)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        pushed.len(),
+        1,
+        "the scan's notice was pushed twice: {pushed:?}"
+    );
+}

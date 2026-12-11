@@ -262,11 +262,14 @@ pub fn run<S: Store + 'static>(
     state: AppState<S>,
 ) -> impl Future<Output = anyhow::Result<()>> + Send {
     let settings = state.notices().settings();
+    // Before anything this process makes a notice from: the owed-push retry takes only
+    // notices made earlier, so it never pushes again one the scan or the feed owns.
+    let begun = state.now();
     let start = cursor_path(&settings, state.config()).and_then(|path| {
         let start = if let Some(cursor) = read_cursor(&path)? {
             Start::Cursor(cursor)
         } else {
-            let at = state.now();
+            let at = begun;
             Start::NoCursor {
                 from: Versionstamp::at(at).unwrap_or(Versionstamp::ZERO),
                 at,
@@ -282,7 +285,7 @@ pub fn run<S: Store + 'static>(
             settings.push_timeout,
         )?;
         let mut notifier = Notifier::new(state, Arc::new(pusher), path, start);
-        notifier.run(start).await
+        notifier.run(start, begun).await
     }
 }
 
@@ -335,7 +338,9 @@ impl<S: Store + 'static> Notifier<S> {
         }
     }
 
-    async fn run(&mut self, start: Start) -> anyhow::Result<()> {
+    /// Runs from `start`; `begun` is the instant [`run`] was called, before any notice this
+    /// process writes was made.
+    async fn run(&mut self, start: Start, begun: Timestamp) -> anyhow::Result<()> {
         let mut submitted = Submitted::take(Arc::clone(self.state.notices()))?;
         // Nothing touches the store before the clock guard's first reading says the clock is
         // in step: the starting point is already taken, and the guard's reading, which lets
@@ -343,11 +348,12 @@ impl<S: Store + 'static> Notifier<S> {
         while self.state.vitals().clock() == crate::ClockState::BehindFeed {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        let started = self.state.now();
+        // `begun`, not now: the scan at a start with no cursor writes its notices at the
+        // start's instant, and the reaper may hand over a warning made before now.
         self.retrying.spawn(retry_owed(
             self.state.clone(),
             Arc::clone(&self.pusher),
-            started,
+            begun,
         ));
         if let Start::NoCursor { from, at } = start {
             self.no_cursor_start(from, at).await?;
