@@ -183,6 +183,10 @@ cases! {
     push: "push", "push", 0, |r| {
         r.run(&["--json", "--agent", "w-1", "push", "rex"])
     }
+    push_show: "push-show", "push", 0, |r| {
+        r.run(&["--json", "--agent", "w-1", "push", "rex"]);
+        r.run(&["--json", "--agent", "w-1", "push", "--show"])
+    }
     project_add: "project-add", "project-add", 0, |r| {
         r.run(&["--json", "project", "add", "uwb", "--name", "UWB"])
     }

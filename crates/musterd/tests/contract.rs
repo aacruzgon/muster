@@ -2531,7 +2531,7 @@ async fn exercise_unimplemented_error_paths(
 /// The inbox, the push target and the stream (R4), each with its 2xx and its refusals.
 async fn exercise_notices(srv: &LiveServer, rec: &mut CoverageRecorder) {
     // 30–34. The inbox, the push target and the stream (R4).
-    let notices: [(&str, Req, StatusCode); 7] = [
+    let notices: [(&str, Req, StatusCode); 8] = [
         (
             "listInbox",
             Req::get("/v1/inbox?after=0&wait=1s"),
@@ -2562,6 +2562,7 @@ async fn exercise_notices(srv: &LiveServer, rec: &mut CoverageRecorder) {
                 .json(&json!({"target": "rex"})),
             StatusCode::OK,
         ),
+        ("getPush", Req::get("/v1/push"), StatusCode::OK),
         (
             "setPush",
             Req::post("/v1/push")
@@ -3597,6 +3598,13 @@ async fn mark_inbox_read_returns_200_inbox_position() {
         None,
     )
     .await;
+}
+
+#[tokio::test]
+async fn get_push_returns_200_push_view() {
+    let srv = LiveServer::start().await;
+    srv.check("getPush", Req::get("/v1/push"), StatusCode::OK, None)
+        .await;
 }
 
 #[tokio::test]

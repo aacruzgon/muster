@@ -104,6 +104,7 @@ fn handler<S: Store + 'static>(op: &Operation) -> MethodRouter<AppState<S>> {
         "unsubscribe" => bind(op.method, projects::unsubscribe::<S>),
         "listInbox" => bind(op.method, notices::list_inbox::<S>),
         "markInboxRead" => bind(op.method, notices::mark_inbox_read::<S>),
+        "getPush" => bind(op.method, notices::get_push::<S>),
         "setPush" => bind(op.method, notices::set_push::<S>),
         "clearPush" => bind(op.method, notices::clear_push::<S>),
         "importTasks" => bind(op.method, later::import),

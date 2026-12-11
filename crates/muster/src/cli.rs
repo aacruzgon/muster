@@ -124,7 +124,7 @@ pub enum Command {
     Watch(WatchArgs),
     /// The calling agent's unread notices, oldest first; then they count as read.
     Inbox(InboxArgs),
-    /// Set where the calling agent's notices are pushed, or clear it.
+    /// Set where the calling agent's notices are pushed, clear it, or show it.
     Push(PushArgs),
     /// Manage projects and the repo-to-project mapping.
     #[command(subcommand)]
@@ -457,13 +457,16 @@ pub struct PushArgs {
     /// `rex`, or `webhook:NAME` for a webhook `musterd.toml` defines.
     #[arg(
         value_name = "rex|webhook:NAME",
-        required_unless_present = "off",
+        required_unless_present_any = ["off", "show"],
         conflicts_with = "off"
     )]
     pub target: Option<PushTarget>,
     /// Clear the push target, so notices only wait in the inbox.
     #[arg(long)]
     pub off: bool,
+    /// Show the push target and change nothing.
+    #[arg(long, conflicts_with_all = ["target", "off"])]
+    pub show: bool,
 }
 
 /// `muster project`.
@@ -779,6 +782,9 @@ mod tests {
         assert!(parses(&["push", "--off"]));
         assert!(!parses(&["push"]));
         assert!(!parses(&["push", "rex", "--off"]));
+        assert!(parses(&["push", "--show"]));
+        assert!(!parses(&["push", "--show", "rex"]));
+        assert!(!parses(&["push", "--show", "--off"]));
         assert!(!parses(&["push", "slack"]));
         assert!(!parses(&["push", "webhook:a b"]));
         let Command::Push(args) = Cli::try_parse_from(["muster", "push", "webhook:ops"])

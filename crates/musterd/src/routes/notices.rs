@@ -4,6 +4,8 @@
 //!   most 100, oldest first; with `wait`, held until the notifier writes a notice for the
 //!   caller or the wait (at most 60 seconds) runs out ([`crate::inbox::read`]).
 //! - `POST /v1/inbox/read`: the read position advanced through a number, its own operation.
+//! - `GET /v1/push`: the caller's own push target, by its adapter and name only (`rex`,
+//!   `webhook:<name>`): never a webhook's URL or secret, and never another agent's.
 //! - `POST` and `DELETE /v1/push`: the caller's push target. A webhook must be one
 //!   `musterd.toml` defines; another name is refused (exit 1).
 
@@ -49,6 +51,18 @@ pub(super) async fn mark_inbox_read<S: Store + 'static>(
         .mark_inbox_read(&ctx, body.through, &respond)
         .await?;
     Ok(reply(written, &respond))
+}
+
+/// `GET /v1/push`: the caller's push target, as `POST /v1/push` answers it; no `target` when
+/// its notices only wait in its inbox. It names no agent: the agent is the caller.
+pub(super) async fn get_push<S: Store + 'static>(
+    State(state): State<AppState<S>>,
+    Seen(agent): Seen,
+) -> ApiResult<Response> {
+    let target = state.store().push_target(&agent).await?;
+    json(&PushView {
+        target: target.map(Growing::Known),
+    })
 }
 
 /// `POST /v1/push`.

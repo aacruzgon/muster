@@ -304,6 +304,14 @@ pub const OPERATIONS: &[Operation] = &[
         Some("InboxPosition"),
     ),
     op(
+        "getPush",
+        Get,
+        "/push",
+        "push --show",
+        None,
+        Some("PushView"),
+    ),
+    op(
         "setPush",
         Post,
         "/push",
