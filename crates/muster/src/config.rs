@@ -43,6 +43,8 @@ pub struct Environment {
     pub xdg_cache_home: Option<PathBuf>,
     /// `MUSTER_PROJECT`, as given.
     pub project: Option<String>,
+    /// `MUSTER_AGENT`, as given: the name `--agent` doesn't give.
+    pub agent: Option<String>,
     /// `MUSTER_TASK` and `MUSTER_TOKEN`.
     pub claim: EnvClaim,
     /// `MUSTER_AGENT_KIND`, as given.
@@ -69,6 +71,7 @@ impl Environment {
             xdg_config_home: std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from),
             xdg_cache_home: std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from),
             project: text("MUSTER_PROJECT"),
+            agent: text("MUSTER_AGENT"),
             claim: EnvClaim::new(text("MUSTER_TASK"), text("MUSTER_TOKEN")),
             agent_kind: text("MUSTER_AGENT_KIND"),
             launcher: text("MUSTER_LAUNCHER"),
@@ -502,11 +505,11 @@ impl ConfigError {
 }
 
 /// The agent this invocation acts as: `<machine>:<name>`, where the name is `--agent`
-/// or `MUSTER_AGENT` (clap reads both into `name`), else `human`.
+/// or else `MUSTER_AGENT` ([`Environment::agent`]; the caller picks), else `human`.
 ///
 /// # Errors
-/// When the name isn't one an agent can have. clap checks `--agent` and
-/// `MUSTER_AGENT` first, so this is the machine's name and the name together.
+/// When the name isn't one an agent can have. clap checks `--agent`, not
+/// `MUSTER_AGENT`, so this is where a bad `MUSTER_AGENT` is refused (exit 1).
 pub fn agent_id(machine: Machine, name: Option<&str>) -> Result<AgentId, IdError> {
     AgentId::new(machine, name.unwrap_or(HUMAN))
 }

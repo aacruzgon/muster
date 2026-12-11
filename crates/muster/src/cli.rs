@@ -75,9 +75,10 @@ pub struct Globals {
     /// read in that order by the CLI itself.
     #[arg(long, global = true)]
     pub project: Option<ProjectKey>,
-    /// This agent's name on this machine, such as `w-build-3`; `rex-agent` sets
-    /// `MUSTER_AGENT` for every worker. With neither, the agent is `<machine>:human`.
-    #[arg(long, global = true, env = "MUSTER_AGENT", value_parser = agent_name)]
+    /// This agent's name on this machine, such as `w-build-3`; otherwise `MUSTER_AGENT`,
+    /// which `rex-agent` sets for every worker, read by the CLI itself. With neither, the
+    /// agent is `<machine>:human`.
+    #[arg(long, global = true, value_parser = agent_name)]
     pub agent: Option<String>,
 }
 
@@ -741,6 +742,26 @@ mod tests {
         Cli::try_parse_from(std::iter::once("muster").chain(args.iter().copied())).is_ok()
     }
 
+    /// No argument of any command reads the environment through clap: it would make
+    /// every in-process parse, and so every test of a command, depend on the caller's
+    /// own `MUSTER_*` variables (#207). `Environment` reads them instead.
+    #[test]
+    fn no_argument_reads_the_environment_through_clap() {
+        fn walk(cmd: &clap::Command, leaks: &mut Vec<String>) {
+            for arg in cmd.get_arguments() {
+                if let Some(var) = arg.get_env() {
+                    leaks.push(format!("{} {}: {var:?}", cmd.get_name(), arg.get_id()));
+                }
+            }
+            for sub in cmd.get_subcommands() {
+                walk(sub, leaks);
+            }
+        }
+        let mut leaks = Vec::new();
+        walk(&Cli::command(), &mut leaks);
+        assert!(leaks.is_empty(), "{leaks:?}");
+    }
+
     #[test]
     fn the_command_surface_is_consistent() {
         Cli::command().debug_assert();
@@ -760,7 +781,9 @@ mod tests {
     fn the_agent_name_comes_from_the_flag_or_muster_agent() {
         let cmd = Cli::command();
         let agent = cmd.get_arguments().find(|a| a.get_id() == "agent").unwrap();
-        assert_eq!(agent.get_env(), Some(std::ffi::OsStr::new("MUSTER_AGENT")));
+        // `MUSTER_AGENT` is read into `Environment`, never by clap: a clap env fallback
+        // would make every in-process parse depend on the caller's environment (#207).
+        assert_eq!(agent.get_env(), None);
         assert!(parses(&["--agent", "w-build-3", "ready"]));
         assert!(!parses(&["--agent", "-bad", "ready"]));
     }

@@ -382,3 +382,32 @@ fn read_request(stream: &TcpStream) -> std::io::Result<()> {
     let mut body = vec![0; length];
     reader.read_exact(&mut body)
 }
+
+/// The contract tests run the binary in an empty environment but the rig's own; the
+/// caller's `MUSTER_*` and `XDG_*` variables must not reach it (#207).
+#[test]
+fn the_rigs_binary_gets_none_of_the_test_processs_environment() {
+    let rig = Rig::new();
+    let out = rig.finish(
+        Command::new("/usr/bin/env"),
+        "",
+        &[("MUSTER_TASK", "uwb-1")],
+    );
+    let names: Vec<&str> = out
+        .stdout
+        .lines()
+        .filter_map(|l| l.split_once('='))
+        .map(|(k, _)| k)
+        .collect();
+    for name in &names {
+        assert!(
+            *name == "MUSTER_TASK" || !name.starts_with("MUSTER_"),
+            "{name} leaked into the binary's environment: {names:?}"
+        );
+        assert!(
+            !name.starts_with("XDG_") || ["XDG_CONFIG_HOME", "XDG_CACHE_HOME"].contains(name),
+            "{name} leaked into the binary's environment: {names:?}"
+        );
+    }
+    assert!(names.contains(&"MUSTER_TASK"), "{names:?}");
+}

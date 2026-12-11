@@ -138,3 +138,40 @@ fn with_json_a_command_line_that_doesnt_parse_is_a_problem_object_too() {
     assert_eq!(out.status.code(), Some(0));
     assert!(String::from_utf8(out.stdout).unwrap().contains("Usage:"));
 }
+
+/// A test run inside a worker has `MUSTER_AGENT`, `MUSTER_TASK` and the rest in its own
+/// environment, and `XDG_*` of the person's; the binary must see none of them, or its
+/// own variables decide what a test proves (#207).
+#[test]
+fn the_binary_gets_none_of_the_test_processs_environment() {
+    let m = Muster::configured();
+    let out = m.command_of("/usr/bin/env", &[], &[]).output().unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    let names: Vec<&str> = text
+        .lines()
+        .filter_map(|l| l.split_once('='))
+        .map(|(k, _)| k)
+        .collect();
+    for name in &names {
+        assert!(
+            !name.starts_with("MUSTER_")
+                && (!name.starts_with("XDG_") || *name == "XDG_CONFIG_HOME"),
+            "{name} leaked into the binary's environment: {names:?}"
+        );
+    }
+    assert!(
+        names.contains(&"XDG_CONFIG_HOME") && names.contains(&"HOME"),
+        "{names:?}"
+    );
+    // And one it is given, it sees: an entry in `env` is not lost with the rest.
+    let out = m
+        .command_of("/usr/bin/env", &[], &[("MUSTER_TASK", "uwb-1")])
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .any(|l| l == "MUSTER_TASK=uwb-1")
+    );
+}

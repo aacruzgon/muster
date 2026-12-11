@@ -81,7 +81,13 @@ impl Muster {
     /// The binary, with `args` and `env`, and every variable of the test process's
     /// own removed.
     pub(crate) fn command(&self, args: &[&str], env: &[(&str, &str)]) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_muster"));
+        self.command_of(env!("CARGO_BIN_EXE_muster"), args, env)
+    }
+
+    /// `program` in the environment [`Muster::command`] gives the binary: nothing of the
+    /// test process's own (no `MUSTER_*`, no `XDG_*`), but a home and a config home.
+    pub(crate) fn command_of(&self, program: &str, args: &[&str], env: &[(&str, &str)]) -> Command {
+        let mut cmd = Command::new(program);
         cmd.args(args)
             .env_clear()
             .env("XDG_CONFIG_HOME", self.dir.path())
