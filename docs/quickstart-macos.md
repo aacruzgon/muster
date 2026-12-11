@@ -119,6 +119,7 @@ The script rebuilds, installs the new binaries, stops `musterd`, migrates the da
 
 ```sh
 launchctl bootout gui/$(id -u)/dev.muster.musterd
+while launchctl print gui/$(id -u)/dev.muster.musterd >/dev/null 2>&1; do sleep 1; done   # until it has stopped
 XDG_RUNTIME_DIR=~/.local/run MUSTER_SURREAL_BIN=~/.local/opt/muster/surreal-4.0.1 \
   musterd --config ~/.config/muster/musterd.toml admin migrate
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.muster.musterd.plist
@@ -136,9 +137,12 @@ To restore one, with `M` the export's manifest ([Backup and recovery](backup-and
 M=~/.local/share/muster/exports/muster-20261211T120000Z.manifest.json   # the one you choose
 U=gui/$(id -u) C=~/.config/muster/musterd.toml SURREAL=~/.local/opt/muster/surreal-4.0.1
 export XDG_RUNTIME_DIR=~/.local/run
-launchctl bootout $U/dev.muster.backup; launchctl bootout $U/dev.muster.musterd; launchctl bootout $U/dev.muster.surreal
+for job in backup musterd surreal; do launchctl bootout $U/dev.muster.$job; done
+# bootout returns before a job has stopped, and SurrealDB takes up to 30 s: wait for both.
+while launchctl print $U/dev.muster.musterd >/dev/null 2>&1 || launchctl print $U/dev.muster.surreal >/dev/null 2>&1; do sleep 1; done
 mv ~/.local/share/muster/surreal ~/.local/share/muster/surreal.before-restore
 launchctl bootstrap $U ~/Library/LaunchAgents/dev.muster.surreal.plist   # an empty database, with its root user
+until curl -fsS -o /dev/null http://127.0.0.1:8000/health; do sleep 1; done
 gunzip -c "${M%.manifest.json}.surql.gz" > /tmp/muster-restore.surql
 SURREAL_USER=root SURREAL_PASS="$(cat ~/.config/muster/surreal-credentials/root.pass)" "$SURREAL" import \
   --endpoint http://127.0.0.1:8000 --auth-level root --namespace muster --database main /tmp/muster-restore.surql \
@@ -151,7 +155,7 @@ launchctl bootstrap $U ~/Library/LaunchAgents/dev.muster.musterd.plist
 launchctl bootstrap $U ~/Library/LaunchAgents/dev.muster.backup.plist
 ```
 
-Go on past `IMPORT OK` and `VERIFY OK` only: after a failure, boot SurrealDB out, delete the new `~/.local/share/muster/surreal`, and start again from the `bootstrap` with another export. Once it works, delete `surreal.before-restore`. The machine token isn't in the database, so it still works.
+Go on past `IMPORT OK` and `VERIFY OK` only: after a failure, boot SurrealDB out and wait for it to stop, delete the new `~/.local/share/muster/surreal`, and start again from the `bootstrap` with another export. Once it works, delete `surreal.before-restore`. The machine token isn't in the database, so it still works.
 
 ## Uninstall
 
