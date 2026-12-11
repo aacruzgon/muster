@@ -19,7 +19,8 @@ use anyhow::{Context as _, bail, ensure};
 use muster_api::{
     HEADER_AGENT, HEADER_AGENT_KIND, HEADER_AGENT_LAUNCHER, HEADER_AGENT_MODEL, HEADER_AGENT_RUN,
     HEADER_API_VERSION, HEADER_CLI_VERSION, HEADER_IDEMPOTENCY_KEY, HEADER_MIN_CLI_VERSION,
-    HEADER_SCHEMA_VERSION, Method, OPERATIONS, Operation, PROBLEM_JSON, Problem,
+    HEADER_SCHEMA_VERSION, MAX_AGENT_LAUNCHER_LEN, MAX_AGENT_RUN_LEN, Method, OPERATIONS,
+    Operation, PROBLEM_JSON, Problem,
 };
 use muster_core::{AgentKind, ExitCode};
 use utoipa::openapi::header::HeaderBuilder;
@@ -395,6 +396,14 @@ fn string(values: Option<Vec<serde_json::Value>>) -> RefOr<Schema> {
         .into()
 }
 
+/// A string of at most `max` characters.
+fn bounded_string(max: usize) -> RefOr<Schema> {
+    ObjectBuilder::new()
+        .schema_type(Type::String)
+        .max_length(Some(max))
+        .into()
+}
+
 /// The request headers operations refer to, by their names.
 fn add_request_headers(components: &mut Components) -> anyhow::Result<()> {
     let agent = property(components, "ClaimView", "agent")?;
@@ -431,14 +440,16 @@ fn add_request_headers(components: &mut Components) -> anyhow::Result<()> {
         (
             HEADER_AGENT_LAUNCHER,
             Required::False,
-            string(None),
-            "What started the agent: `rex-agent`, `muster-run`, or another launcher's own name.",
+            bounded_string(MAX_AGENT_LAUNCHER_LEN),
+            "What started the agent: `rex-agent`, `muster-run`, or another launcher's own name. \
+             Past its bound, the request is refused (422, code 1).",
         ),
         (
             HEADER_AGENT_RUN,
             Required::False,
-            string(None),
-            "The launcher's id for the agent's run, such as a `rex-agent` run's name.",
+            bounded_string(MAX_AGENT_RUN_LEN),
+            "The launcher's id for the agent's run, such as a `rex-agent` run's name. Past its \
+             bound, the request is refused (422, code 1).",
         ),
         (
             HEADER_CLI_VERSION,

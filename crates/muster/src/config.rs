@@ -22,6 +22,7 @@ use std::ffi::OsString;
 use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 
+use muster_api::{MAX_AGENT_LAUNCHER_LEN, MAX_AGENT_RUN_LEN};
 use muster_core::{AgentId, AgentKind, ClaimToken, ExitCode, IdError, Machine, ProjectKey, TaskId};
 use serde::Deserialize;
 
@@ -474,9 +475,10 @@ pub enum ConfigError {
     /// `MUSTER_AGENT_KIND` names no kind the CLI knows.
     #[error("MUSTER_AGENT_KIND {0:?} isn't claude, codex, human or other")]
     BadAgentKind(String),
-    /// `MUSTER_LAUNCHER` or `MUSTER_RUN` holds what a request header can't carry.
-    #[error("{0} holds a character other than printable ASCII")]
-    BadLaunch(&'static str),
+    /// `MUSTER_LAUNCHER` or `MUSTER_RUN` holds what its request header can't carry: a
+    /// character outside printable ASCII, or more than its bound.
+    #[error("{0} must be at most {1} printable ASCII characters")]
+    BadLaunch(&'static str, usize),
     /// `MUSTER_PROJECT` isn't a project key.
     #[error("MUSTER_PROJECT isn't a project key")]
     BadProject(#[source] IdError),
@@ -547,19 +549,27 @@ impl Launch {
     ///
     /// # Errors
     /// [`ConfigError::BadLaunch`] when either holds a character outside printable ASCII,
-    /// which a header can't carry as text: sent, the server would refuse every request.
+    /// which a header can't carry as text, or is longer than the server takes
+    /// ([`MAX_AGENT_LAUNCHER_LEN`], [`MAX_AGENT_RUN_LEN`]): sent, the server would refuse
+    /// every request.
     pub fn from_env(env: &Environment) -> Result<Self, ConfigError> {
-        let text = |value: Option<&String>, name: &'static str| match value
+        let text = |value: Option<&String>, name: &'static str, max: usize| match value
             .map(String::as_str)
             .filter(|v| !v.is_empty())
         {
             None => Ok(None),
-            Some(v) if v.chars().all(|c| matches!(c, ' '..='~')) => Ok(Some(v.to_owned())),
-            Some(_) => Err(ConfigError::BadLaunch(name)),
+            Some(v) if v.len() <= max && v.chars().all(|c| matches!(c, ' '..='~')) => {
+                Ok(Some(v.to_owned()))
+            }
+            Some(_) => Err(ConfigError::BadLaunch(name, max)),
         };
         Ok(Self {
-            launcher: text(env.launcher.as_ref(), "MUSTER_LAUNCHER")?,
-            run: text(env.run.as_ref(), "MUSTER_RUN")?,
+            launcher: text(
+                env.launcher.as_ref(),
+                "MUSTER_LAUNCHER",
+                MAX_AGENT_LAUNCHER_LEN,
+            )?,
+            run: text(env.run.as_ref(), "MUSTER_RUN", MAX_AGENT_RUN_LEN)?,
         })
     }
 }
@@ -719,9 +729,32 @@ mod tests {
             (Some("ok"), Some("tab\there"), "MUSTER_RUN"),
         ] {
             let e = Launch::from_env(&env(launcher, run)).unwrap_err();
-            assert!(matches!(e, ConfigError::BadLaunch(n) if n == name), "{e:?}");
+            assert!(
+                matches!(e, ConfigError::BadLaunch(n, _) if n == name),
+                "{e:?}"
+            );
             assert_eq!(e.exit_code(), ExitCode::BadInput);
         }
+        // Each is refused past the server's bound, and kept at it.
+        let launcher = "l".repeat(MAX_AGENT_LAUNCHER_LEN);
+        let run = "r".repeat(MAX_AGENT_RUN_LEN);
+        assert_eq!(
+            Launch::from_env(&env(Some(&launcher), Some(&run))).unwrap(),
+            Launch {
+                launcher: Some(launcher.clone()),
+                run: Some(run.clone()),
+            }
+        );
+        let e = Launch::from_env(&env(Some(&format!("{launcher}l")), None)).unwrap_err();
+        assert!(
+            matches!(e, ConfigError::BadLaunch("MUSTER_LAUNCHER", 128)),
+            "{e:?}"
+        );
+        let e = Launch::from_env(&env(None, Some(&format!("{run}r")))).unwrap_err();
+        assert!(
+            matches!(e, ConfigError::BadLaunch("MUSTER_RUN", 256)),
+            "{e:?}"
+        );
     }
 
     #[test]

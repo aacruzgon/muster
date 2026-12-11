@@ -2850,10 +2850,11 @@ components:
     Muster-Agent-Launcher:
       name: Muster-Agent-Launcher
       in: header
-      description: 'What started the agent: `rex-agent`, `muster-run`, or another launcher''s own name.'
+      description: 'What started the agent: `rex-agent`, `muster-run`, or another launcher''s own name. Past its bound, the request is refused (422, code 1).'
       required: false
       schema:
         type: string
+        maxLength: 128
     Muster-Agent-Model:
       name: Muster-Agent-Model
       in: header
@@ -2864,10 +2865,11 @@ components:
     Muster-Agent-Run:
       name: Muster-Agent-Run
       in: header
-      description: The launcher's id for the agent's run, such as a `rex-agent` run's name.
+      description: The launcher's id for the agent's run, such as a `rex-agent` run's name. Past its bound, the request is refused (422, code 1).
       required: false
       schema:
         type: string
+        maxLength: 256
     Muster-CLI-Version:
       name: Muster-CLI-Version
       in: header

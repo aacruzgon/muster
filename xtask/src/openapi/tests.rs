@@ -305,6 +305,18 @@ fn every_operation_needs_the_machine_token_and_names_its_agent() {
 }
 
 #[test]
+fn the_launcher_and_the_run_headers_carry_the_servers_bounds() {
+    let document = document();
+    let parameters = &document["components"]["parameters"];
+    for (name, max) in [
+        ("Muster-Agent-Launcher", muster_api::MAX_AGENT_LAUNCHER_LEN),
+        ("Muster-Agent-Run", muster_api::MAX_AGENT_RUN_LEN),
+    ] {
+        assert_eq!(parameters[name]["schema"]["maxLength"], max, "{name}");
+    }
+}
+
+#[test]
 fn every_write_takes_an_idempotency_key_and_no_read_does() {
     let document = document();
     let found = by_id(&document);

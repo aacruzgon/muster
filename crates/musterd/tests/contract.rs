@@ -2736,6 +2736,24 @@ async fn auth_and_agent_header_errors_conform_to_problem_contract() {
     )
     .await;
 
+    // A launcher or a run past its bound -> 422 (code 1).
+    let long_launcher = "l".repeat(muster_api::MAX_AGENT_LAUNCHER_LEN + 1);
+    srv.check(
+        "listTasks",
+        Req::get("/v1/tasks").header("muster-agent-launcher", &long_launcher),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        None,
+    )
+    .await;
+    let long_run = "r".repeat(muster_api::MAX_AGENT_RUN_LEN + 1);
+    srv.check(
+        "listTasks",
+        Req::get("/v1/tasks").header("muster-agent-run", &long_run),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        None,
+    )
+    .await;
+
     // Unallowed Tailscale peer -> 401 (code 8).
     let refused_peer = LiveServer::start_with(
         FixedPeers::new().with(IpAddr::V4(Ipv4Addr::LOCALHOST), "intruder", Some(OWNER)),

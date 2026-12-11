@@ -55,11 +55,15 @@ pub const HEADER_AGENT_KIND: &str = "Muster-Agent-Kind";
 /// Request header carrying the model the agent runs, if it reports one.
 pub const HEADER_AGENT_MODEL: &str = "Muster-Agent-Model";
 /// Request header naming what started the agent: `rex-agent`, `muster-run`, or another
-/// launcher's own name. Free text.
+/// launcher's own name. Free text, at most [`MAX_AGENT_LAUNCHER_LEN`] bytes.
 pub const HEADER_AGENT_LAUNCHER: &str = "Muster-Agent-Launcher";
 /// Request header carrying the launcher's id for the agent's run, such as a `rex-agent`
-/// run's name. Free text.
+/// run's name. Free text, at most [`MAX_AGENT_RUN_LEN`] bytes.
 pub const HEADER_AGENT_RUN: &str = "Muster-Agent-Run";
+/// The longest `Muster-Agent-Launcher`, in bytes, as long as the longest machine name.
+pub const MAX_AGENT_LAUNCHER_LEN: usize = 128;
+/// The longest `Muster-Agent-Run`, in bytes: room for a run name or an id, never a body.
+pub const MAX_AGENT_RUN_LEN: usize = 256;
 /// The media type of problem details.
 pub const PROBLEM_JSON: &str = "application/problem+json";
 /// The OpenAPI version the contract is written in (decision 12 of Gate A).
