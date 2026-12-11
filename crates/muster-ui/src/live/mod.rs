@@ -130,7 +130,8 @@ const ASK_SCHEME: &str = "\x1b[?996n";
 /// Asks whether mouse reports come in pixels (DECRQM for mode 1016).
 const ASK_PIXEL_MOUSE: &str = "\x1b[?1016$p";
 
-/// Runs the live view until `q`, Escape, Ctrl-C or a signal.
+/// Runs the live view until `q`, Ctrl-C or a signal. Escape never quits: it steps
+/// back one level ([`View::back`]).
 ///
 /// # Errors
 /// When the pane can't be taken or written.
@@ -482,13 +483,7 @@ impl View {
     fn input(&mut self, input: Input) -> anyhow::Result<Step> {
         Ok(match input {
             Input::Key('q') | Input::Interrupt => Step::Quit,
-            Input::Escape => {
-                if self.opened.take().is_some() {
-                    Step::Redraw
-                } else {
-                    Step::Quit
-                }
-            }
+            Input::Escape => self.back(),
             Input::Signal(signal) => {
                 self.signal = Some(signal);
                 Step::Quit
@@ -613,6 +608,20 @@ impl View {
             Instant::now() + NOTE_FOR,
         ));
         Step::Redraw
+    }
+
+    /// Escape: back one level. An opened task closes; another screen returns to the
+    /// overview; on the overview, in either form, nothing happens. It never quits, so
+    /// a stray Escape (after `t`, say) can't end the view: only `q` and Ctrl-C do.
+    fn back(&mut self) -> Step {
+        if self.opened.take().is_some() {
+            Step::Redraw
+        } else if self.screen == Screen::Overview {
+            Step::Stay
+        } else {
+            self.screen = Screen::Overview;
+            Step::Redraw
+        }
     }
 
     /// Asks the pane for its background; the answer comes as an input.
@@ -1474,6 +1483,43 @@ mod tests {
         let rows = text(canvas);
         assert!(rows[19].contains("in a task"), "{rows:?}");
         assert!(rows[..19].iter().all(String::is_empty));
+    }
+
+    #[test]
+    fn escape_steps_back_one_level_and_never_quits() {
+        let mut view = still(None, None);
+        let escape = |view: &mut View| view.input(super::Input::Escape).expect("handled");
+        // On the overview, in images or the text form, it does nothing.
+        assert_eq!(escape(&mut view), Step::Stay);
+        assert_eq!(view.key('t'), Step::Redraw);
+        assert!(view.text_form);
+        assert_eq!(escape(&mut view), Step::Stay);
+        assert!(view.text_form, "t stays a toggle");
+        assert_eq!(view.screen, Screen::Overview);
+        // An opened task closes, and the screen under it stays.
+        view.screen = Screen::Health;
+        view.opened = Some(("mus-88".parse().expect("an id"), 3));
+        assert_eq!(escape(&mut view), Step::Redraw);
+        assert!(view.opened.is_none());
+        assert_eq!(view.screen, Screen::Health);
+        // Another screen returns to the overview.
+        assert_eq!(escape(&mut view), Step::Redraw);
+        assert_eq!(view.screen, Screen::Overview);
+        assert_eq!(escape(&mut view), Step::Stay);
+        // Health in the text form too.
+        assert_eq!(view.key('5'), Step::Redraw);
+        assert_eq!(escape(&mut view), Step::Redraw);
+        assert_eq!(view.screen, Screen::Overview);
+        assert!(view.text_form);
+        // Only q and Ctrl-C quit.
+        assert_eq!(
+            view.input(super::Input::Key('q')).expect("handled"),
+            Step::Quit
+        );
+        assert_eq!(
+            view.input(super::Input::Interrupt).expect("handled"),
+            Step::Quit
+        );
     }
 
     fn refusal(id: u32) -> super::Input {
