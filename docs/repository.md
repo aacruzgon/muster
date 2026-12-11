@@ -10,6 +10,7 @@ muster/
 │  ├─ muster-api/       request and response types shared by server and CLI
 │  ├─ musterd/          HTTP server, reaper, notifier, peer check (tailscale, local, token); `musterd admin`
 │  ├─ muster/           the CLI
+│  ├─ muster-ui/        the read-only UI: a Rex pane with kitty graphics, and PNGs
 │  └─ muster-testkit/   starts SurrealDB, the fault proxy and fake workers for tests
 ├─ schema/migrations/   0001_init.surql, ...
 ├─ deploy/              this deployment's systemd units, backup scripts and launchd plists (the P7 copy, and musterd on the fallback host), config examples, the Rex palette actions
@@ -26,6 +27,7 @@ muster/
 | `muster-api` | `muster-core` | `serde`, `serde_json`, `utoipa` 6 (writes `openapi.yaml`, OpenAPI 3.2.0) |
 | `musterd` | `core`, `store`, `api` | `clap`, `tokio`, `axum`, `tower`, `tracing` with JSON logs, `metrics` and its Prometheus exporter |
 | `muster` (CLI) | `core`, `api` | `clap`, `ureq` (blocking HTTP, no async runtime, so it starts in under 20 ms: N9) |
+| `muster-ui` | `core`, `api`, and `muster` as a library for its client and config | `ratatui-core` (the cell grid), `vello_cpu` (pixels), `skrifa` and `png` (headless PNGs), `rustix` (raw mode, the pane's size) |
 | `muster-testkit` | all | `proptest`, `insta` for snapshots, a small TCP fault proxy |
 
 ## Choices behind the layout

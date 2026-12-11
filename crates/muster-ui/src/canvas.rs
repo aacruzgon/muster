@@ -1,0 +1,312 @@
+//! What a screen draws on: the terminal's cell grid (ratatui's buffer), and the pixel
+//! regions placed on that grid. The same [`Frame`] goes to a pane, where the cells are
+//! terminal text and the marks kitty images, and to a PNG, where both are pixels.
+
+use ratatui_core::buffer::Buffer;
+use ratatui_core::layout::Rect;
+use ratatui_core::style::{Modifier, Style};
+
+use crate::graphic::Graphic;
+use crate::theme::{Ink, Rgb, Theme};
+
+/// Whether marks are drawn as pixels or in their text form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pixels {
+    /// As pixels: a pane with kitty graphics, or a PNG.
+    Drawn,
+    /// As text: a pane without kitty graphics, or the narrow form (wireframe 11).
+    TextOnly,
+}
+
+/// How text is set: its ink and weight, and the panel under it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pen {
+    ink: Ink,
+    bold: bool,
+    bg: Option<Ink>,
+}
+
+impl Pen {
+    /// Regular text in `ink`, on whatever is under it.
+    pub const fn new(ink: Ink) -> Self {
+        Self {
+            ink,
+            bold: false,
+            bg: None,
+        }
+    }
+
+    /// Bold text in `ink`.
+    pub const fn bold(ink: Ink) -> Self {
+        Self {
+            ink,
+            bold: true,
+            bg: None,
+        }
+    }
+
+    /// Whether the text is bold.
+    pub const fn is_bold(self) -> bool {
+        self.bold
+    }
+
+    /// The same pen on a panel of `bg`.
+    #[must_use]
+    pub const fn on(self, bg: Ink) -> Self {
+        Self {
+            bg: Some(bg),
+            ..self
+        }
+    }
+}
+
+/// A pixel region on the grid.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Mark {
+    /// The cells it covers.
+    pub area: Rect,
+    /// The panel under it, which its pixels are drawn on.
+    pub bg: Rgb,
+    /// What it shows.
+    pub graphic: Graphic,
+}
+
+/// A finished screen: cells and marks in one theme.
+#[derive(Debug, Clone)]
+pub struct Frame {
+    /// The cells.
+    pub cells: Buffer,
+    /// The pixel regions over them, empty when drawn as text.
+    pub marks: Vec<Mark>,
+    /// The palette it was drawn in.
+    pub theme: Theme,
+}
+
+/// A screen being drawn.
+#[derive(Debug)]
+pub struct Canvas {
+    cells: Buffer,
+    marks: Vec<Mark>,
+    theme: Theme,
+    pixels: Pixels,
+}
+
+impl Canvas {
+    /// An empty pane of `cols` × `rows` cells in `theme`'s pane colour.
+    pub fn new(cols: u16, rows: u16, theme: Theme, pixels: Pixels) -> Self {
+        let area = Rect::new(0, 0, cols, rows);
+        let mut cells = Buffer::empty(area);
+        cells.set_style(
+            area,
+            Style::default()
+                .fg(theme.cell(Ink::Fg))
+                .bg(theme.cell(Ink::Pane)),
+        );
+        Self {
+            cells,
+            marks: Vec::new(),
+            theme,
+            pixels,
+        }
+    }
+
+    /// The pane's width in cells.
+    pub const fn width(&self) -> u16 {
+        self.cells.area.width
+    }
+
+    /// The pane's height in cells.
+    pub const fn height(&self) -> u16 {
+        self.cells.area.height
+    }
+
+    /// Whether marks become pixels.
+    pub const fn pixels(&self) -> Pixels {
+        self.pixels
+    }
+
+    /// The palette.
+    pub const fn theme(&self) -> Theme {
+        self.theme
+    }
+
+    fn style(&self, pen: Pen) -> Style {
+        let mut style = Style::default().fg(self.theme.cell(pen.ink));
+        if let Some(bg) = pen.bg {
+            style = style.bg(self.theme.cell(bg));
+        }
+        if pen.bold {
+            style = style.add_modifier(Modifier::BOLD);
+        } else {
+            style = style.remove_modifier(Modifier::BOLD);
+        }
+        style
+    }
+
+    /// Writes `text` at column `x` of row `y`, clipped at the pane's edge, and returns
+    /// the column after it.
+    pub fn text(&mut self, x: u16, y: u16, text: &str, pen: Pen) -> u16 {
+        let room = self.width().saturating_sub(x);
+        self.text_in(x, y, text, room, pen)
+    }
+
+    /// Writes `text` in at most `room` cells, ending in `…` when it doesn't fit, and
+    /// returns the column after it.
+    pub fn text_in(&mut self, x: u16, y: u16, text: &str, room: u16, pen: Pen) -> u16 {
+        if y >= self.height() || x >= self.width() || room == 0 {
+            return x;
+        }
+        let room = room.min(self.width() - x);
+        let fitted = fit(text, room);
+        let style = self.style(pen);
+        let (end, _) = self
+            .cells
+            .set_stringn(x, y, &fitted, usize::from(room), style);
+        end
+    }
+
+    /// Writes runs of text one after another, and returns the column after the last.
+    pub fn spans(&mut self, x: u16, y: u16, spans: &[(&str, Pen)]) -> u16 {
+        spans
+            .iter()
+            .fold(x, |at, (text, pen)| self.text(at, y, text, *pen))
+    }
+
+    /// Writes `text` so that it ends at column `right`, and returns where it starts.
+    pub fn text_right(&mut self, right: u16, y: u16, text: &str, pen: Pen) -> u16 {
+        let w = u16::try_from(width(text)).unwrap_or(u16::MAX);
+        let x = right.saturating_sub(w);
+        self.text(x, y, text, pen);
+        x
+    }
+
+    /// Paints `area` as a panel of `ink`, keeping what is written on it.
+    pub fn panel(&mut self, area: Rect, ink: Ink) {
+        let area = area.intersection(self.cells.area);
+        self.cells
+            .set_style(area, Style::default().bg(self.theme.cell(ink)));
+    }
+
+    /// Adds `modifier` (an underline) to the cells of `area`.
+    pub fn modify(&mut self, area: Rect, modifier: Modifier) {
+        let area = area.intersection(self.cells.area);
+        self.cells
+            .set_style(area, Style::default().add_modifier(modifier));
+    }
+
+    /// A horizontal rule from `x` for `len` cells.
+    pub fn rule(&mut self, x: u16, y: u16, len: u16, ink: Ink) {
+        let line: String = "─".repeat(usize::from(len));
+        self.text_in(x, y, &line, len, Pen::new(ink));
+    }
+
+    /// A vertical rule from row `y` for `len` rows.
+    pub fn vrule(&mut self, x: u16, y: u16, len: u16, ink: Ink) {
+        for row in y..y.saturating_add(len) {
+            self.text(x, row, "│", Pen::new(ink));
+        }
+    }
+
+    /// Places `graphic` over `area`: as pixels when the canvas draws them, else as its
+    /// text form on the area's first row.
+    pub fn mark(&mut self, area: Rect, graphic: Graphic) {
+        let area = area.intersection(self.cells.area);
+        if area.is_empty() {
+            return;
+        }
+        let bg = self
+            .cells
+            .cell((area.x, area.y))
+            .and_then(|c| Rgb::of(c.bg))
+            .unwrap_or_else(|| self.theme.rgb(Ink::Pane));
+        // The cells under a mark are blank, so nothing shows through it or around it.
+        for row in area.y..area.bottom() {
+            let blank = " ".repeat(usize::from(area.width));
+            self.cells.set_stringn(
+                area.x,
+                row,
+                &blank,
+                usize::from(area.width),
+                Style::default(),
+            );
+        }
+        match self.pixels {
+            Pixels::Drawn => self.marks.push(Mark { area, bg, graphic }),
+            Pixels::TextOnly => {
+                for (i, (ch, ink)) in graphic.text_form(area.width).into_iter().enumerate() {
+                    let x = area.x + u16::try_from(i).unwrap_or(u16::MAX);
+                    let mut buf = [0_u8; 4];
+                    self.text(x, area.y, ch.encode_utf8(&mut buf), Pen::new(ink));
+                }
+            }
+        }
+    }
+
+    /// Removes the marks that overlap `area`, so what is drawn there last stays on
+    /// top: a pixel region would cover the cells under it.
+    pub fn unmark(&mut self, area: Rect) {
+        self.marks.retain(|m| !m.area.intersects(area));
+    }
+
+    /// The finished screen.
+    pub fn finish(self) -> Frame {
+        Frame {
+            cells: self.cells,
+            marks: self.marks,
+            theme: self.theme,
+        }
+    }
+}
+
+/// `text` cut to `room` cells, ending in `…` when it was longer.
+pub fn fit(text: &str, room: u16) -> String {
+    let room = usize::from(room);
+    if width(text) <= room {
+        return text.to_owned();
+    }
+    let mut out: String = text.chars().take(room.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+/// The width of `text` in cells. Every character the screens write takes one cell
+/// (they use no wide characters), so it is the count of characters.
+pub fn width(text: &str) -> usize {
+    text.chars().count()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::Mode;
+
+    #[test]
+    fn text_that_does_not_fit_ends_in_an_ellipsis() {
+        assert_eq!(fit("checking the pane", 8), "checkin…");
+        assert_eq!(fit("short", 8), "short");
+    }
+
+    #[test]
+    fn writing_past_the_edge_is_clipped_not_a_panic() {
+        let mut c = Canvas::new(10, 2, Theme::new(Mode::Light), Pixels::Drawn);
+        assert_eq!(c.text(8, 0, "abcdef", Pen::new(Ink::Fg)), 10);
+        assert_eq!(c.text(3, 5, "abc", Pen::new(Ink::Fg)), 3);
+        let frame = c.finish();
+        assert_eq!(frame.cells[(9, 0)].symbol(), "…");
+    }
+
+    #[test]
+    fn a_mark_without_pixels_becomes_its_text_form() {
+        let mut c = Canvas::new(10, 1, Theme::new(Mode::Light), Pixels::TextOnly);
+        c.mark(
+            Rect::new(0, 0, 4, 1),
+            Graphic::Lease {
+                left: 1.0,
+                tone: crate::graphic::Tone::Calm,
+            },
+        );
+        let frame = c.finish();
+        assert_eq!(frame.marks, []);
+        assert_eq!(frame.cells[(3, 0)].symbol(), "■");
+    }
+}

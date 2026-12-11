@@ -1,0 +1,424 @@
+<svg xmlns="http://www.w3.org/2000/svg" class="mw" viewBox="0 0 2496 2585" width="2496" height="2585" role="img" aria-label="02 Overview, all clear: nothing needs you, and it shows why">
+<title>02 Overview, all clear: nothing needs you, and it shows why</title>
+<style>
+.mw{--bg:#e9e8e4;--pane:#fbfbf9;--panel:#f2f2ef;--panel2:#e8e8e4;--line:#d7d6d0;--line2:#b4b3ac;
+--fg:#1c1e22;--fg2:#5a5e66;--fg3:#999ca3;--you:#4f46e5;--you-bg:#ebeaff;--alarm:#c4282a;--alarm-bg:#fde8e8;
+--warn:#a87400;--warn-bg:#fbf1d6;--agent:#0a7a74;--agent-bg:#dff3f1;--ann:#d6336c;--ann-bg:#ffe3ee;--hover:#1c1e22;
+--sel:#dcdcd6;--white:#ffffff}
+@media (prefers-color-scheme: dark){.mw{--bg:#0d0e11;--pane:#16171b;--panel:#1d1f24;--panel2:#24262c;--line:#2c2f36;--line2:#454952;
+--fg:#e7e8eb;--fg2:#a6aab3;--fg3:#6c717b;--you:#9b95ff;--you-bg:#26244a;--alarm:#ff6b6b;--alarm-bg:#3a1c1e;
+--warn:#e7b43f;--warn-bg:#352a12;--agent:#43c9c0;--agent-bg:#123230;--ann:#ff7aa8;--ann-bg:#3a1a27;--hover:#ffffff;
+--sel:#2d3037;--white:#16171b}}
+[data-theme=light] .mw{--bg:#e9e8e4;--pane:#fbfbf9;--panel:#f2f2ef;--panel2:#e8e8e4;--line:#d7d6d0;--line2:#b4b3ac;
+--fg:#1c1e22;--fg2:#5a5e66;--fg3:#999ca3;--you:#4f46e5;--you-bg:#ebeaff;--alarm:#c4282a;--alarm-bg:#fde8e8;
+--warn:#a87400;--warn-bg:#fbf1d6;--agent:#0a7a74;--agent-bg:#dff3f1;--ann:#d6336c;--ann-bg:#ffe3ee;--hover:#1c1e22;
+--sel:#dcdcd6;--white:#ffffff}
+[data-theme=dark] .mw{--bg:#0d0e11;--pane:#16171b;--panel:#1d1f24;--panel2:#24262c;--line:#2c2f36;--line2:#454952;
+--fg:#e7e8eb;--fg2:#a6aab3;--fg3:#6c717b;--you:#9b95ff;--you-bg:#26244a;--alarm:#ff6b6b;--alarm-bg:#3a1c1e;
+--warn:#e7b43f;--warn-bg:#352a12;--agent:#43c9c0;--agent-bg:#123230;--ann:#ff7aa8;--ann-bg:#3a1a27;--hover:#ffffff;
+--sel:#2d3037;--white:#16171b}
+.mw text{white-space:pre}
+.mw .m{font-family:ui-monospace,"SF Mono",SFMono-Regular,Menlo,Consolas,monospace;font-size:23px}
+.mw .s{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Helvetica Neue",Arial,sans-serif}
+.mw .b{font-weight:650}
+.mw .i{font-style:italic}
+.mw .fg{fill:var(--fg)}.mw .fg2{fill:var(--fg2)}.mw .fg3{fill:var(--fg3)}
+.mw .you{fill:var(--you)}.mw .alarm{fill:var(--alarm)}.mw .warn{fill:var(--warn)}.mw .agent{fill:var(--agent)}
+.mw .ann{fill:var(--ann)}.mw .wh{fill:var(--white)}
+</style>
+<defs><marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--fg2)"/></marker><marker id="arrd" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--fg)"/></marker><marker id="arra" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--agent)"/></marker><marker id="arry" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--you)"/></marker></defs>
+<rect x="0" y="0" width="2496" height="2585" fill="var(--bg)"/>
+<text x="48" y="70" class="s fg3" style="font-size:30px;font-weight:600;letter-spacing:2px">MUSTER UI · WIREFRAME 02</text>
+<text x="48" y="118" class="s fg" style="font-size:44px;font-weight:700">Overview, all clear: nothing needs you, and it shows why</text>
+<text x="48" y="154" class="s fg2" style="font-size:26px">The same view when nothing needs the human: a confident zero with its receipt, the projection, and the state it shows when it can&#x27;t vouch.</text>
+<text x="2448" y="158" class="s fg3" text-anchor="end" style="font-size:20px">Rex pane · 2400×1600 px · 171×57 cells of 14×28 px</text>
+<rect x="47" y="169" width="2402" height="1602" rx="6" fill="var(--pane)" stroke="var(--line2)" stroke-width="2"/>
+<svg x="48" y="170" width="2400" height="1600" viewBox="0 0 2400 1600" overflow="hidden">
+<rect x="0.0" y="0.0" width="2394.0" height="28.0" rx="0" fill="var(--panel)"/>
+<text x="14.0" y="20.0" class="m fg b" text-anchor="start">muster</text>
+<text x="126.0" y="20.0" class="m fg2" text-anchor="start">all projects</text>
+<rect x="322.0" y="0.0" width="168.0" height="28.0" rx="0" fill="var(--pane)"/>
+<line x1="322.0" y1="26.0" x2="490.0" y2="26.0" stroke="var(--fg)" stroke-width="3" stroke-linecap="butt"/>
+<text x="336.0" y="20.0" class="m fg b" text-anchor="start">1 Overview</text>
+<text x="518.0" y="20.0" class="m fg2" text-anchor="start">2 Graph</text>
+<text x="658.0" y="20.0" class="m fg2" text-anchor="start">3 Agents</text>
+<text x="812.0" y="20.0" class="m fg2" text-anchor="start">4 Inbox</text>
+<text x="952.0" y="20.0" class="m fg2" text-anchor="start">5 Health</text>
+<text x="1106.0" y="20.0" class="m fg2" text-anchor="start">6 Debrief</text>
+<text x="2100.0" y="20.0" class="m fg2" text-anchor="start">live · 2 s  17:42:08</text>
+<circle cx="2079.0" cy="14.0" r="4.095" fill="var(--fg2)"/>
+<rect x="0.0" y="1568.0" width="2394.0" height="28.0" rx="0" fill="var(--panel)"/>
+<rect x="14.0" y="1571.0" width="42.0" height="22.0" rx="4" fill="var(--panel2)" stroke="var(--line2)" stroke-width="1"/>
+<text x="28.0" y="1588.0" class="m fg" text-anchor="start">?</text>
+<text x="70.0" y="1588.0" class="m fg2" text-anchor="start">help</text>
+<rect x="168.0" y="1571.0" width="42.0" height="22.0" rx="4" fill="var(--panel2)" stroke="var(--line2)" stroke-width="1"/>
+<text x="182.0" y="1588.0" class="m fg" text-anchor="start">:</text>
+<text x="224.0" y="1588.0" class="m fg2" text-anchor="start">palette</text>
+<rect x="364.0" y="1571.0" width="42.0" height="22.0" rx="4" fill="var(--panel2)" stroke="var(--line2)" stroke-width="1"/>
+<text x="378.0" y="1588.0" class="m fg" text-anchor="start">/</text>
+<text x="420.0" y="1588.0" class="m fg2" text-anchor="start">filter</text>
+<rect x="546.0" y="1571.0" width="42.0" height="22.0" rx="4" fill="var(--panel2)" stroke="var(--line2)" stroke-width="1"/>
+<text x="560.0" y="1588.0" class="m fg" text-anchor="start">⏎</text>
+<text x="602.0" y="1588.0" class="m fg2" text-anchor="start">open</text>
+<rect x="700.0" y="1571.0" width="42.0" height="22.0" rx="4" fill="var(--panel2)" stroke="var(--line2)" stroke-width="1"/>
+<text x="714.0" y="1588.0" class="m fg" text-anchor="start">a</text>
+<text x="756.0" y="1588.0" class="m fg2" text-anchor="start">addresses</text>
+<rect x="924.0" y="1571.0" width="70.0" height="22.0" rx="4" fill="var(--panel2)" stroke="var(--line2)" stroke-width="1"/>
+<text x="938.0" y="1588.0" class="m fg" text-anchor="start">[ ]</text>
+<text x="1008.0" y="1588.0" class="m fg2" text-anchor="start">time</text>
+<rect x="1106.0" y="1571.0" width="42.0" height="22.0" rx="4" fill="var(--panel2)" stroke="var(--line2)" stroke-width="1"/>
+<text x="1120.0" y="1588.0" class="m fg" text-anchor="start">y</text>
+<text x="1162.0" y="1588.0" class="m fg2" text-anchor="start">copy address</text>
+<text x="2254.0" y="1588.0" class="m agent" text-anchor="start">@overview</text>
+<text x="2212.0" y="1588.0" class="m fg3" text-anchor="start">at</text>
+<rect x="14.0" y="45.0" width="294.0" height="22.0" rx="5" fill="var(--panel2)" stroke="var(--line2)" stroke-width="1"/>
+<path d="M21.1,56.0 L24.8,59.9 L32.1,51.6" fill="none" stroke="var(--fg)" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="33.6" y="62.0" class="m fg b" text-anchor="start"> nothing needs you </text>
+<text x="378.0" y="62.0" class="m fg" text-anchor="start">7 working</text>
+<text x="504.0" y="62.0" class="m fg2" text-anchor="start">   ready </text>
+<text x="630.0" y="62.0" class="m fg" text-anchor="start">6</text>
+<text x="644.0" y="62.0" class="m fg2" text-anchor="start">   claimed </text>
+<text x="798.0" y="62.0" class="m fg" text-anchor="start">7</text>
+<text x="812.0" y="62.0" class="m fg2" text-anchor="start">   blocked </text>
+<text x="966.0" y="62.0" class="m fg" text-anchor="start">1</text>
+<text x="980.0" y="62.0" class="m fg2" text-anchor="start">   deferred </text>
+<text x="1148.0" y="62.0" class="m fg" text-anchor="start">2</text>
+<text x="1162.0" y="62.0" class="m fg2" text-anchor="start">   closed today </text>
+<text x="1386.0" y="62.0" class="m fg" text-anchor="start">15</text>
+<text x="1414.0" y="62.0" class="m fg2" text-anchor="start">   health </text>
+<text x="1554.0" y="62.0" class="m fg" text-anchor="start">ok</text>
+<text x="1582.0" y="62.0" class="m fg2" text-anchor="start">     1st responder </text>
+<text x="1848.0" y="62.0" class="m agent" text-anchor="start">mac:alancruz-ad</text>
+<text x="14.0" y="128.8" class="s fg" text-anchor="start" style="font-size:58px;font-weight:700;">Nothing needs you.</text>
+<text x="14.0" y="171.2" class="m fg3" text-anchor="start">checked </text>
+<text x="126.0" y="171.2" class="m fg2" text-anchor="start">17:42:06</text>
+<text x="238.0" y="171.2" class="m fg3" text-anchor="start"> · 2 s ago · from the live stream</text>
+<circle cx="776.0" cy="100.8" r="17" fill="var(--ann)"/>
+<text x="776.0" y="108.3" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700;">1</text>
+<text x="14.0" y="230.0" class="m fg2 b" text-anchor="start">RECEIPT: WHAT WAS CHECKED</text>
+<line x1="378.0" y1="224.0" x2="784.0" y2="224.0" stroke="var(--line)" stroke-width="1.5" stroke-linecap="butt"/>
+<path d="M14.5,266.0 L18.8,270.6 L27.5,260.8" fill="none" stroke="var(--fg)" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="42.0" y="272.0" class="m fg" text-anchor="start">0 tasks blocked on a person</text>
+<text x="490.0" y="272.0" class="m fg3" text-anchor="start">list --status blocked</text>
+<path d="M14.5,301.0 L18.8,305.6 L27.5,295.8" fill="none" stroke="var(--fg)" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="42.0" y="307.0" class="m fg" text-anchor="start">0 asks, 0 close gates waiting</text>
+<text x="546.0" y="307.0" class="m fg3" text-anchor="start">later: ask, gates</text>
+<path d="M14.5,336.0 L18.8,340.6 L27.5,330.8" fill="none" stroke="var(--fg)" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="42.0" y="342.0" class="m fg" text-anchor="start">7 of 7 leases fresh · oldest renewal 4m</text>
+<text x="672.0" y="342.0" class="m fg3" text-anchor="start">renewals</text>
+<path d="M14.5,371.0 L18.8,375.6 L27.5,365.8" fill="none" stroke="var(--fg)" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="42.0" y="377.0" class="m fg" text-anchor="start">no agent quiet &gt; 30m · longest 18m</text>
+<text x="574.0" y="377.0" class="m fg3" text-anchor="start">notes per claim</text>
+<path d="M14.5,406.0 L18.8,410.6 L27.5,400.8" fill="none" stroke="var(--fg)" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="42.0" y="412.0" class="m fg" text-anchor="start">22 health checks ok · 1 shelved by you</text>
+<text x="588.0" y="412.0" class="m fg3" text-anchor="start">GET /v1/doctor</text>
+<path d="M14.5,441.0 L18.8,445.6 L27.5,435.8" fill="none" stroke="var(--fg)" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="42.0" y="447.0" class="m fg" text-anchor="start">stream live · last event 3 s ago</text>
+<text x="644.0" y="447.0" class="m fg3" text-anchor="start">/v1/stream</text>
+<path d="M14.5,476.0 L18.8,480.6 L27.5,470.8" fill="none" stroke="var(--fg)" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="42.0" y="482.0" class="m fg" text-anchor="start">push to you works · rex, 17:03</text>
+<text x="518.0" y="482.0" class="m fg3" text-anchor="start">muster_pushes_total</text>
+<path d="M14.5,511.0 L18.8,515.5 L27.5,505.8" fill="none" stroke="var(--fg)" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="42.0" y="517.0" class="m fg" text-anchor="start">health watch active until Dec 15</text>
+<text x="616.0" y="517.0" class="m fg3" text-anchor="start">subscription</text>
+<path d="M14.5,546.0 L18.8,550.5 L27.5,540.8" fill="none" stroke="var(--fg)" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="42.0" y="552.0" class="m fg" text-anchor="start">orchestrator active 40 s ago</text>
+<text x="574.0" y="552.0" class="m fg3" text-anchor="start">agent last_seen</text>
+<circle cx="806.0" cy="266.0" r="17" fill="var(--ann)"/>
+<text x="806.0" y="273.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700;">2</text>
+<text x="14.0" y="608.0" class="m fg2 b" text-anchor="start">WHAT WOULD BREAK THE CALM</text>
+<line x1="378.0" y1="602.0" x2="784.0" y2="602.0" stroke="var(--line)" stroke-width="1.5" stroke-linecap="butt"/>
+<text x="14.0" y="650.0" class="m fg3" text-anchor="start">· </text>
+<text x="42.0" y="650.0" class="m fg2" text-anchor="start">a worker blocks on a person, or asks (later)</text>
+<text x="14.0" y="678.0" class="m fg3" text-anchor="start">· </text>
+<text x="42.0" y="678.0" class="m fg2" text-anchor="start">a health check reaches fail</text>
+<text x="14.0" y="706.0" class="m fg3" text-anchor="start">· </text>
+<text x="42.0" y="706.0" class="m fg2" text-anchor="start">the orchestrator is silent for 10 m</text>
+<text x="14.0" y="734.0" class="m fg3" text-anchor="start">· </text>
+<text x="42.0" y="734.0" class="m fg2" text-anchor="start">the stream drops for 30 s, or a push fails</text>
+<text x="14.0" y="770.4" class="m fg3" text-anchor="start">→ </text>
+<text x="42.0" y="770.4" class="m fg2" text-anchor="start">pushed to you: rex, then webhook:phone if unread 10m</text>
+<circle cx="806.0" cy="602.0" r="17" fill="var(--ann)"/>
+<text x="806.0" y="609.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700;">3</text>
+<text x="14.0" y="832.0" class="m fg2 b" text-anchor="start">YOU CAN LEAVE FOR</text>
+<line x1="266.0" y1="826.0" x2="784.0" y2="826.0" stroke="var(--line)" stroke-width="1.5" stroke-linecap="butt"/>
+<text x="14.0" y="884.8" class="s fg" text-anchor="start" style="font-size:44px;font-weight:700;">about 50 min</text>
+<rect x="14.0" y="907.2" width="756.0" height="16.0" rx="8" fill="var(--panel2)"/>
+<rect x="14.0" y="907.2" width="315.0" height="16.0" rx="8" fill="var(--fg2)"/>
+<line x1="14.0" y1="927.2" x2="14.0" y2="935.2" stroke="var(--fg3)" stroke-width="1.5" stroke-linecap="butt"/>
+<text x="14.0" y="957.2" class="s fg3" text-anchor="start" style="font-size:19px;">now</text>
+<line x1="203.0" y1="927.2" x2="203.0" y2="935.2" stroke="var(--fg3)" stroke-width="1.5" stroke-linecap="butt"/>
+<text x="203.0" y="957.2" class="s fg3" text-anchor="middle" style="font-size:19px;">18:12</text>
+<line x1="392.0" y1="927.2" x2="392.0" y2="935.2" stroke="var(--fg3)" stroke-width="1.5" stroke-linecap="butt"/>
+<text x="392.0" y="957.2" class="s fg3" text-anchor="middle" style="font-size:19px;">18:42</text>
+<line x1="581.0" y1="927.2" x2="581.0" y2="935.2" stroke="var(--fg3)" stroke-width="1.5" stroke-linecap="butt"/>
+<text x="581.0" y="957.2" class="s fg3" text-anchor="middle" style="font-size:19px;">19:12</text>
+<line x1="770.0" y1="927.2" x2="770.0" y2="935.2" stroke="var(--fg3)" stroke-width="1.5" stroke-linecap="butt"/>
+<text x="770.0" y="957.2" class="s fg3" text-anchor="middle" style="font-size:19px;">19:42</text>
+<circle cx="329.0" cy="915.2" r="7.15" fill="none" stroke="var(--fg)" stroke-width="2"/>
+<text x="14.0" y="1000.0" class="m fg3" text-anchor="start">next known need </text>
+<text x="238.0" y="1000.0" class="m fg" text-anchor="start">~18:32 ready queue runs dry</text>
+<text x="238.0" y="1028.0" class="m fg2" text-anchor="start">→ plan more work (6 ready, 7 working)</text>
+<text x="14.0" y="1061.6" class="m fg3" text-anchor="start">anything unscheduled is pushed, as above</text>
+<circle cx="806.0" cy="826.0" r="17" fill="var(--ann)"/>
+<text x="806.0" y="833.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700;">4</text>
+<text x="14.0" y="1126.0" class="m fg2 b" text-anchor="start">WHEN IT CAN’T VOUCH, IT SAYS SO</text>
+<line x1="462.0" y1="1120.0" x2="784.0" y2="1120.0" stroke="var(--line)" stroke-width="1.5" stroke-linecap="butt"/>
+<rect x="10.0" y="1144.0" width="778.0" height="212.8" rx="6" fill="var(--alarm-bg)" stroke="var(--alarm)" stroke-width="1.6"/>
+<polygon points="41.9,1170.5 37.9,1174.5 32.1,1174.5 28.1,1170.5 28.1,1164.7 32.1,1160.7 37.9,1160.7 41.9,1164.7" fill="var(--alarm)"/>
+<text x="56.0" y="1173.6" class="m alarm b" text-anchor="start">Can’t confirm: stream lost 41 s ago</text>
+<text x="56.0" y="1207.2" class="m fg2" text-anchor="start">last good state 17:41:25 · 0 needed you then</text>
+<text x="56.0" y="1235.2" class="m fg2" text-anchor="start">retrying /v1/stream (3) · musterd </text>
+<text x="532.0" y="1235.2" class="m alarm" text-anchor="start">/readyz 503</text>
+<text x="56.0" y="1263.2" class="m fg2" text-anchor="start">the receipt above is grayed and dated, never</text>
+<text x="56.0" y="1291.2" class="m fg2" text-anchor="start">shown as current; pushes still reach you</text>
+<text x="56.0" y="1330.4" class="m fg2" text-anchor="start">$ muster doctor</text>
+<text x="778.0" y="1381.6" class="s fg3" text-anchor="end" style="font-size:18px;">inset: the same column, 40 s later</text>
+<circle cx="806.0" cy="1120.0" r="17" fill="var(--ann)"/>
+<text x="806.0" y="1127.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700;">5</text>
+<text x="14.0" y="1434.0" class="m fg3" text-anchor="start">since you left 13:05: </text>
+<text x="322.0" y="1434.0" class="m fg2" text-anchor="start">4 closed · 2 merged · 1 expiry</text>
+<text x="742.0" y="1434.0" class="m fg3" text-anchor="start"> → 6</text>
+<circle cx="763.0" cy="1428.0" r="3.25" fill="var(--you)"/>
+<line x1="819.0" y1="98.0" x2="819.0" y2="1554.0" stroke="var(--line)" stroke-width="1.5" stroke-linecap="butt"/>
+<text x="840.0" y="118.0" class="m fg2 b" text-anchor="start">AGENTS</text>
+<text x="938.0" y="118.0" class="m fg3" text-anchor="start">7 working · calm: one line each</text>
+<line x1="1386.0" y1="112.0" x2="1750.0" y2="112.0" stroke="var(--line)" stroke-width="1.5" stroke-linecap="butt"/>
+<rect x="834.0" y="138.0" width="922.0" height="32.0" rx="6" fill="var(--panel)"/>
+<circle cx="847.0" cy="154.0" r="6.5" fill="none" stroke="var(--agent)" stroke-width="2"/>
+<path d="M847.0,147.5 A6.5,6.5 0 0 1 847.0,160.5 Z" fill="var(--agent)" stroke="none" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="868.0" y="160.0" class="m agent" text-anchor="start">mac:alancruz-ad</text>
+<text x="1078.0" y="160.0" class="m fg3" text-anchor="start">  orchestrator · idle, watching · 40 s</text>
+<circle cx="847.0" cy="210.0" r="6.5" fill="none" stroke="var(--fg3)" stroke-width="2"/>
+<path d="M847.0,203.5 A6.5,6.5 0 0 1 847.0,216.5 Z" fill="var(--fg3)" stroke="none" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="868.0" y="216.0" class="m fg" text-anchor="start">mac:r4-notifier</text>
+<text x="1106.0" y="216.0" class="m fg3" text-anchor="start">claude · opus 5.5</text>
+<circle cx="1736.0" cy="210.0" r="11" fill="none" stroke="var(--line)" stroke-width="3.5"/>
+<path d="M1736.0,199.0 A11,11 0 1 1 1725.1,211.4" fill="none" stroke="var(--fg2)" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="1666.0" y="216.0" class="m fg2" text-anchor="start">11m</text>
+<text x="868.0" y="244.0" class="m fg" text-anchor="start">mus-88</text>
+<text x="980.0" y="244.0" class="m fg2" text-anchor="start">R4: notifier, inbox and push adapters</text>
+<text x="868.0" y="272.0" class="m fg3" text-anchor="start">3m  </text>
+<text x="924.0" y="272.0" class="m fg3" text-anchor="start">batches per recipient; 41/41 notifier tests pass</text>
+<line x1="840.0" y1="284.8" x2="1750.0" y2="284.8" stroke="var(--line)" stroke-width="1" stroke-linecap="butt"/>
+<circle cx="847.0" cy="310.8" r="6.5" fill="none" stroke="var(--fg3)" stroke-width="2"/>
+<path d="M847.0,304.3 A6.5,6.5 0 0 1 847.0,317.3 Z" fill="var(--fg3)" stroke="none" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="868.0" y="316.8" class="m fg" text-anchor="start">debian:k12-agents</text>
+<text x="1134.0" y="316.8" class="m fg3" text-anchor="start">claude · sonnet 5.5</text>
+<circle cx="1736.0" cy="310.8" r="11" fill="none" stroke="var(--line)" stroke-width="3.5"/>
+<path d="M1736.0,299.8 A11,11 0 1 1 1728.0,303.3" fill="none" stroke="var(--fg2)" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="1666.0" y="316.8" class="m fg2" text-anchor="start">13m</text>
+<text x="868.0" y="344.8" class="m fg" text-anchor="start">mus-91</text>
+<text x="980.0" y="344.8" class="m fg2" text-anchor="start">K12: neutral agent names</text>
+<text x="868.0" y="372.8" class="m fg3" text-anchor="start">9m  </text>
+<text x="924.0" y="372.8" class="m fg3" text-anchor="start">opened PR #72; CI running</text>
+<line x1="840.0" y1="385.6" x2="1750.0" y2="385.6" stroke="var(--line)" stroke-width="1" stroke-linecap="butt"/>
+<circle cx="847.0" cy="411.6" r="6.5" fill="none" stroke="var(--fg3)" stroke-width="2"/>
+<path d="M847.0,405.1 A6.5,6.5 0 0 1 847.0,418.1 Z" fill="var(--fg3)" stroke="none" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="868.0" y="417.6" class="m fg" text-anchor="start">mac:pr71-audit</text>
+<text x="1092.0" y="417.6" class="m fg3" text-anchor="start">claude · opus 5.5</text>
+<circle cx="1736.0" cy="411.6" r="11" fill="none" stroke="var(--line)" stroke-width="3.5"/>
+<path d="M1736.0,400.6 A11,11 0 1 1 1729.5,420.5" fill="none" stroke="var(--fg2)" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="1680.0" y="417.6" class="m fg2" text-anchor="start">9m</text>
+<text x="868.0" y="445.6" class="m fg" text-anchor="start">mus-96</text>
+<text x="980.0" y="445.6" class="m fg2" text-anchor="start">audit PR #71 (D7)</text>
+<text x="868.0" y="473.6" class="m fg3" text-anchor="start">6m  </text>
+<text x="924.0" y="473.6" class="m fg3" text-anchor="start">finding 2 of 3 checked; no must-fix so far</text>
+<line x1="840.0" y1="486.4" x2="1750.0" y2="486.4" stroke="var(--line)" stroke-width="1" stroke-linecap="butt"/>
+<circle cx="847.0" cy="512.4" r="6.5" fill="none" stroke="var(--fg3)" stroke-width="2"/>
+<path d="M847.0,505.9 A6.5,6.5 0 0 1 847.0,518.9 Z" fill="var(--fg3)" stroke="none" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="868.0" y="518.4" class="m fg" text-anchor="start">debian:d6-peer-modes</text>
+<text x="1176.0" y="518.4" class="m fg3" text-anchor="start">claude · sonnet 5.5</text>
+<circle cx="1736.0" cy="512.4" r="11" fill="none" stroke="var(--line)" stroke-width="3.5"/>
+<path d="M1736.0,501.4 A11,11 0 1 1 1731.3,502.4" fill="none" stroke="var(--fg2)" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="1666.0" y="518.4" class="m fg2" text-anchor="start">14m</text>
+<text x="868.0" y="546.4" class="m fg" text-anchor="start">mus-92</text>
+<text x="980.0" y="546.4" class="m fg2" text-anchor="start">D6: peer-check modes</text>
+<text x="868.0" y="574.4" class="m fg3" text-anchor="start">18m </text>
+<text x="924.0" y="574.4" class="m fg3" text-anchor="start">token mode&#x27;s bind refused without allow_plain_http ✓</text>
+<line x1="840.0" y1="587.2" x2="1750.0" y2="587.2" stroke="var(--line)" stroke-width="1" stroke-linecap="butt"/>
+<circle cx="847.0" cy="613.2" r="6.5" fill="none" stroke="var(--fg3)" stroke-width="2"/>
+<path d="M847.0,606.7 A6.5,6.5 0 0 1 847.0,619.7 Z" fill="var(--fg3)" stroke="none" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="868.0" y="619.2" class="m fg" text-anchor="start">debian:codex-c4-run</text>
+<text x="1162.0" y="619.2" class="m fg3" text-anchor="start">codex · gpt-5.6</text>
+<circle cx="1736.0" cy="613.2" r="11" fill="none" stroke="var(--line)" stroke-width="3.5"/>
+<path d="M1736.0,602.2 A11,11 0 1 1 1725.5,609.8" fill="none" stroke="var(--fg2)" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="1666.0" y="619.2" class="m fg2" text-anchor="start">12m</text>
+<text x="868.0" y="647.2" class="m fg" text-anchor="start">mus-95</text>
+<text x="980.0" y="647.2" class="m fg2" text-anchor="start">C4: muster run</text>
+<text x="868.0" y="675.2" class="m fg3" text-anchor="start">12m </text>
+<text x="924.0" y="675.2" class="m fg3" text-anchor="start">exit mapping rows 1–3 done</text>
+<line x1="840.0" y1="688.0" x2="1750.0" y2="688.0" stroke="var(--line)" stroke-width="1" stroke-linecap="butt"/>
+<circle cx="847.0" cy="714.0" r="6.5" fill="none" stroke="var(--fg3)" stroke-width="2"/>
+<path d="M847.0,707.5 A6.5,6.5 0 0 1 847.0,720.5 Z" fill="var(--fg3)" stroke="none" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="868.0" y="720.0" class="m fg" text-anchor="start">debian:uwb-anchor-cal</text>
+<text x="1190.0" y="720.0" class="m fg3" text-anchor="start">claude · sonnet 5.5</text>
+<circle cx="1736.0" cy="714.0" r="11" fill="none" stroke="var(--line)" stroke-width="3.5"/>
+<path d="M1736.0,703.0 A11,11 0 0 1 1736.0,725.0" fill="none" stroke="var(--fg2)" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="1680.0" y="720.0" class="m fg2" text-anchor="start">8m</text>
+<text x="868.0" y="748.0" class="m fg" text-anchor="start">uwb-143</text>
+<text x="994.0" y="748.0" class="m fg2" text-anchor="start">calibration solve, 4 anchors</text>
+<text x="868.0" y="776.0" class="m fg3" text-anchor="start">4m  </text>
+<text x="924.0" y="776.0" class="m fg3" text-anchor="start">residuals 3.1 cm rms after the new heights</text>
+<line x1="840.0" y1="788.8" x2="1750.0" y2="788.8" stroke="var(--line)" stroke-width="1" stroke-linecap="butt"/>
+<circle cx="847.0" cy="814.8" r="6.5" fill="none" stroke="var(--fg3)" stroke-width="2"/>
+<path d="M847.0,808.3 A6.5,6.5 0 0 1 847.0,821.3 Z" fill="var(--fg3)" stroke="none" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="868.0" y="820.8" class="m fg" text-anchor="start">debian:gfs-walk-timing</text>
+<text x="1204.0" y="820.8" class="m fg3" text-anchor="start">claude · sonnet 5.5</text>
+<circle cx="1736.0" cy="814.8" r="11" fill="none" stroke="var(--line)" stroke-width="3.5"/>
+<path d="M1736.0,803.8 A11,11 0 1 1 1726.4,820.1" fill="none" stroke="var(--fg2)" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="1666.0" y="820.8" class="m fg2" text-anchor="start">10m</text>
+<text x="868.0" y="848.8" class="m fg" text-anchor="start">gfs-209</text>
+<text x="994.0" y="848.8" class="m fg2" text-anchor="start">walk timing: diagonal steps</text>
+<text x="868.0" y="876.8" class="m fg3" text-anchor="start">7m  </text>
+<text x="924.0" y="876.8" class="m fg3" text-anchor="start">golden test for STEP_DIRECTION diagonal added</text>
+<line x1="840.0" y1="889.6" x2="1750.0" y2="889.6" stroke="var(--line)" stroke-width="1" stroke-linecap="butt"/>
+<text x="840.0" y="927.2" class="m fg3" text-anchor="start">idle workers 0 · ready queue 6 · next claim by fanout</text>
+<circle cx="1738.0" cy="112.0" r="17" fill="var(--ann)"/>
+<text x="1738.0" y="119.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700;">6</text>
+<line x1="1785.0" y1="98.0" x2="1785.0" y2="1554.0" stroke="var(--line)" stroke-width="1.5" stroke-linecap="butt"/>
+<text x="1806.0" y="118.0" class="m fg2 b" text-anchor="start">HORIZON</text>
+<text x="1918.0" y="118.0" class="m fg3" text-anchor="start">next 3 h</text>
+<line x1="2044.0" y1="112.0" x2="2380.0" y2="112.0" stroke="var(--line)" stroke-width="1.5" stroke-linecap="butt"/>
+<line x1="1876.0" y1="145.6" x2="1876.0" y2="672.0" stroke="var(--line2)" stroke-width="2" stroke-linecap="butt"/>
+<line x1="1870.0" y1="145.6" x2="1882.0" y2="145.6" stroke="var(--fg3)" stroke-width="1.5" stroke-linecap="butt"/>
+<text x="1862.0" y="152.6" class="s fg3" text-anchor="end" style="font-size:19px;">now</text>
+<line x1="1870.0" y1="321.1" x2="1882.0" y2="321.1" stroke="var(--fg3)" stroke-width="1.5" stroke-linecap="butt"/>
+<text x="1862.0" y="328.1" class="s fg3" text-anchor="end" style="font-size:19px;">18:42</text>
+<line x1="1870.0" y1="496.5" x2="1882.0" y2="496.5" stroke="var(--fg3)" stroke-width="1.5" stroke-linecap="butt"/>
+<text x="1862.0" y="503.5" class="s fg3" text-anchor="end" style="font-size:19px;">19:42</text>
+<line x1="1870.0" y1="672.0" x2="1882.0" y2="672.0" stroke="var(--fg3)" stroke-width="1.5" stroke-linecap="butt"/>
+<text x="1862.0" y="679.0" class="s fg3" text-anchor="end" style="font-size:19px;">20:42</text>
+<circle cx="1876.0" cy="198.2" r="6.5" fill="none" stroke="var(--fg2)" stroke-width="2"/>
+<path d="M1876.0,194.2 L1876.0,198.2 L1879.5,198.2" fill="none" stroke="var(--fg2)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="1906.0" y="205.2" class="s fg2" text-anchor="start" style="font-size:22px;">mus-97 deferral ends</text>
+<text x="1906.0" y="231.2" class="s fg3" text-anchor="start" style="font-size:19px;">becomes ready; no action</text>
+<circle cx="1876.0" cy="291.8" r="6.5" fill="none" stroke="var(--fg2)" stroke-width="2"/>
+<text x="1906.0" y="298.8" class="s fg2" text-anchor="start" style="font-size:22px;">~ready queue runs dry</text>
+<text x="1906.0" y="324.8" class="s fg3" text-anchor="start" style="font-size:19px;">6 ready · median 47m/task</text>
+<circle cx="1876.0" cy="423.4" r="2.9250000000000003" fill="var(--fg2)"/>
+<text x="1906.0" y="430.4" class="s fg2" text-anchor="start" style="font-size:22px;">~PR #72 audit done</text>
+<text x="1906.0" y="456.4" class="s fg3" text-anchor="start" style="font-size:19px;">orchestrator merges on pass</text>
+<circle cx="1876.0" cy="584.3" r="2.9250000000000003" fill="var(--fg2)"/>
+<text x="1906.0" y="591.3" class="s fg2" text-anchor="start" style="font-size:22px;">~mus-88 at typical length</text>
+<text x="1906.0" y="617.3" class="s fg3" text-anchor="start" style="font-size:19px;">R-lane median 4h10m</text>
+<text x="1806.0" y="734.0" class="m fg2 b" text-anchor="start">VITALS</text>
+<text x="1904.0" y="734.0" class="m fg3" text-anchor="start">all within normal</text>
+<line x1="2156.0" y1="728.0" x2="2380.0" y2="728.0" stroke="var(--line)" stroke-width="1.5" stroke-linecap="butt"/>
+<text x="1806.0" y="776.0" class="m fg2" text-anchor="start">read p95</text>
+<text x="1806.0" y="804.0" class="m fg" text-anchor="start">11 ms</text>
+<rect x="2002.0" y="768.7" width="364.0" height="33.3" rx="0" fill="var(--panel2)"/>
+<path d="M2002.0,794.7 L2035.1,794.0 L2068.2,793.3 L2101.3,794.7 L2134.4,794.0 L2167.5,794.7 L2200.5,794.0 L2233.6,794.7 L2266.7,794.0 L2299.8,793.3 L2332.9,794.0 L2366.0,794.7" fill="none" stroke="var(--fg3)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="2366.0" cy="794.7" r="3.5" fill="var(--fg3)"/>
+<text x="1806.0" y="848.8" class="m fg2" text-anchor="start">write p95</text>
+<text x="1806.0" y="876.8" class="m fg" text-anchor="start">29 ms</text>
+<rect x="2002.0" y="841.5" width="364.0" height="33.3" rx="0" fill="var(--panel2)"/>
+<path d="M2002.0,865.5 L2035.1,864.8 L2068.2,863.8 L2101.3,865.1 L2134.4,864.5 L2167.5,864.8 L2200.5,864.8 L2233.6,864.5 L2266.7,865.1 L2299.8,864.8 L2332.9,865.1 L2366.0,865.1" fill="none" stroke="var(--fg3)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="2366.0" cy="865.1" r="3.5" fill="var(--fg3)"/>
+<text x="1806.0" y="921.6" class="m fg2" text-anchor="start">notifier lag</text>
+<text x="1806.0" y="949.6" class="m fg" text-anchor="start">4.6 s</text>
+<rect x="2002.0" y="917.6" width="364.0" height="30.0" rx="0" fill="var(--panel2)"/>
+<path d="M2002.0,937.6 L2035.1,937.2 L2068.2,937.8 L2101.3,937.4 L2134.4,937.6 L2167.5,938.2 L2200.5,937.6 L2233.6,938.0 L2266.7,937.6 L2299.8,937.8 L2332.9,938.0 L2366.0,938.4" fill="none" stroke="var(--fg3)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="2366.0" cy="938.4" r="3.5" fill="var(--fg3)"/>
+<text x="1806.0" y="994.4" class="m fg2" text-anchor="start">memory</text>
+<text x="1806.0" y="1022.4" class="m fg" text-anchor="start">58 %</text>
+<rect x="2002.0" y="988.4" width="364.0" height="32.0" rx="0" fill="var(--panel2)"/>
+<path d="M2002.0,998.4 L2035.1,998.0 L2068.2,997.2 L2101.3,997.6 L2134.4,997.2 L2167.5,997.6 L2200.5,997.2 L2233.6,997.2 L2266.7,997.6 L2299.8,997.2 L2332.9,997.2 L2366.0,997.2" fill="none" stroke="var(--fg3)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="2366.0" cy="997.2" r="3.5" fill="var(--fg3)"/>
+<text x="1806.0" y="1067.2" class="m fg2" text-anchor="start">last export</text>
+<text x="1806.0" y="1095.2" class="m fg" text-anchor="start">9 m</text>
+<rect x="2002.0" y="1058.9" width="364.0" height="34.3" rx="0" fill="var(--panel2)"/>
+<path d="M2002.0,1090.3 L2035.1,1086.1 L2068.2,1081.8 L2101.3,1077.5 L2134.4,1090.3 L2167.5,1086.1 L2200.5,1081.8 L2233.6,1077.5 L2266.7,1090.3 L2299.8,1086.1 L2332.9,1081.8 L2366.0,1090.6" fill="none" stroke="var(--fg3)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="2366.0" cy="1090.6" r="3.5" fill="var(--fg3)"/>
+<circle cx="2384.0" cy="728.0" r="17" fill="var(--ann)"/>
+<text x="2384.0" y="735.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700;">7</text>
+<text x="1806.0" y="1154.0" class="m fg2 b" text-anchor="start">SHELVED BY YOU</text>
+<text x="2016.0" y="1154.0" class="m fg3" text-anchor="start">1</text>
+<line x1="2044.0" y1="1148.0" x2="2380.0" y2="1148.0" stroke="var(--line)" stroke-width="1.5" stroke-linecap="butt"/>
+<polygon points="1813.0,1182.2 1820.8,1195.8 1805.2,1195.8" fill="var(--fg3)"/>
+<text x="1834.0" y="1196.0" class="m fg2" text-anchor="start">tailscale_keys</text>
+<text x="2030.0" y="1196.0" class="m fg3" text-anchor="start"> · until Mar 21</text>
+<text x="1834.0" y="1224.0" class="m fg3" text-anchor="start">shelved Dec 8 13:04 · local</text>
+<text x="1806.0" y="1294.0" class="m fg2 b" text-anchor="start">AMBIENT</text>
+<line x1="1918.0" y1="1288.0" x2="2380.0" y2="1288.0" stroke="var(--line)" stroke-width="1.5" stroke-linecap="butt"/>
+<text x="1806.0" y="1336.0" class="m fg3" text-anchor="start">closed/h  </text>
+<rect x="1946.0" y="1335.0" width="18.0" height="9.0" rx="0" fill="var(--line2)"/>
+<rect x="1972.0" y="1326.0" width="18.0" height="18.0" rx="0" fill="var(--line2)"/>
+<rect x="1998.0" y="1335.0" width="18.0" height="9.0" rx="0" fill="var(--line2)"/>
+<rect x="2024.0" y="1317.0" width="18.0" height="27.0" rx="0" fill="var(--line2)"/>
+<rect x="2050.0" y="1326.0" width="18.0" height="18.0" rx="0" fill="var(--line2)"/>
+<rect x="2076.0" y="1326.0" width="18.0" height="18.0" rx="0" fill="var(--line2)"/>
+<rect x="2102.0" y="1308.0" width="18.0" height="36.0" rx="0" fill="var(--line2)"/>
+<rect x="2128.0" y="1317.0" width="18.0" height="27.0" rx="0" fill="var(--line2)"/>
+<rect x="2154.0" y="1326.0" width="18.0" height="18.0" rx="0" fill="var(--line2)"/>
+<rect x="2180.0" y="1317.0" width="18.0" height="27.0" rx="0" fill="var(--line2)"/>
+<rect x="2206.0" y="1326.0" width="18.0" height="18.0" rx="0" fill="var(--line2)"/>
+<rect x="2232.0" y="1308.0" width="18.0" height="36.0" rx="0" fill="var(--line2)"/>
+<text x="1806.0" y="1392.0" class="m fg3" text-anchor="start">08:00</text>
+<text x="2212.0" y="1392.0" class="m fg3" text-anchor="start">now</text>
+<text x="1806.0" y="1448.0" class="m fg3" text-anchor="start">tokens today  </text>
+<text x="2002.0" y="1448.0" class="m fg2" text-anchor="start">41.2 M</text>
+<text x="2086.0" y="1448.0" class="m fg3" text-anchor="start">  (later: budgets)</text>
+<text x="1806.0" y="1476.0" class="m fg3" text-anchor="start">frames drawn last min  </text>
+<text x="2128.0" y="1476.0" class="m fg2" text-anchor="start">4</text>
+<circle cx="2384.0" cy="1470.0" r="17" fill="var(--ann)"/>
+<text x="2384.0" y="1477.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700;">8</text>
+</svg>
+<text x="48" y="1846" class="s ann" style="font-size:22px;font-weight:700;letter-spacing:1.5px">NOTES</text>
+<circle cx="65.0" cy="1887" r="17" fill="var(--ann)"/>
+<text x="65.0" y="1894.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700">1</text>
+<text x="98.0" y="1896" class="s fg" style="font-size:26px;font-weight:700">Calm, stated in words</text>
+<text x="98.0" y="1929" class="s fg2" style="font-size:25px">An empty list is ambiguous: it can mean idle, done, or</text>
+<text x="98.0" y="1962" class="s fg2" style="font-size:25px">broken. The all-clear says it outright, with the time it</text>
+<text x="98.0" y="1995" class="s fg2" style="font-size:25px">was true and where the answer came from (the live stream,</text>
+<text x="98.0" y="2028" class="s fg2" style="font-size:25px">not a cached poll).</text>
+<circle cx="65.0" cy="2095" r="17" fill="var(--ann)"/>
+<text x="65.0" y="2102.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700">2</text>
+<text x="98.0" y="2104" class="s fg" style="font-size:26px;font-weight:700">The receipt</text>
+<text x="98.0" y="2137" class="s fg2" style="font-size:25px">Each line is a check that, if it had failed, would have</text>
+<text x="98.0" y="2170" class="s fg2" style="font-size:25px">put something in front of the human; each names its</text>
+<text x="98.0" y="2203" class="s fg2" style="font-size:25px">source (an endpoint, a metric, a subscription) so an</text>
+<text x="98.0" y="2236" class="s fg2" style="font-size:25px">agent or the human can re-run it. This is the confident</text>
+<text x="98.0" y="2269" class="s fg2" style="font-size:25px">zero.</text>
+<circle cx="65.0" cy="2336" r="17" fill="var(--ann)"/>
+<text x="65.0" y="2343.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700">3</text>
+<text x="98.0" y="2345" class="s fg" style="font-size:26px;font-weight:700">What would break the calm</text>
+<text x="98.0" y="2378" class="s fg2" style="font-size:25px">Trust in a quiet screen comes from knowing what would</text>
+<text x="98.0" y="2411" class="s fg2" style="font-size:25px">interrupt it. These are the tiers&#x27; rules (07) in one</text>
+<text x="98.0" y="2444" class="s fg2" style="font-size:25px">sentence each, and the escalation path that delivers them</text>
+<text x="98.0" y="2477" class="s fg2" style="font-size:25px">while the UI is closed.</text>
+<circle cx="881.0" cy="1887" r="17" fill="var(--ann)"/>
+<text x="881.0" y="1894.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700">4</text>
+<text x="914.0" y="1896" class="s fg" style="font-size:26px;font-weight:700">You can leave for</text>
+<text x="914.0" y="1929" class="s fg2" style="font-size:25px">Projection from what Muster knows: the earliest scheduled</text>
+<text x="914.0" y="1962" class="s fg2" style="font-size:25px">thing that will need the human, here the ready queue</text>
+<text x="914.0" y="1995" class="s fg2" style="font-size:25px">running dry (6 ready, 7 working, median 47 min a task).</text>
+<text x="914.0" y="2028" class="s fg2" style="font-size:25px">Unscheduled needs are pushed, so the estimate is safe to</text>
+<text x="914.0" y="2061" class="s fg2" style="font-size:25px">trust.</text>
+<circle cx="881.0" cy="2128" r="17" fill="var(--ann)"/>
+<text x="881.0" y="2135.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700">5</text>
+<text x="914.0" y="2137" class="s fg" style="font-size:26px;font-weight:700">The negative state</text>
+<text x="914.0" y="2170" class="s fg2" style="font-size:25px">When the stream drops or musterd is unready, the UI never</text>
+<text x="914.0" y="2203" class="s fg2" style="font-size:25px">keeps showing an old all-clear: the receipt grays out</text>
+<text x="914.0" y="2236" class="s fg2" style="font-size:25px">with its age, and the column says it cannot vouch. A</text>
+<text x="914.0" y="2269" class="s fg2" style="font-size:25px">frozen ‘all good’ is the worst failure a supervisory</text>
+<text x="914.0" y="2302" class="s fg2" style="font-size:25px">display has.</text>
+<circle cx="881.0" cy="2369" r="17" fill="var(--ann)"/>
+<text x="881.0" y="2376.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700">6</text>
+<text x="914.0" y="2378" class="s fg" style="font-size:26px;font-weight:700">Agents recede</text>
+<text x="914.0" y="2411" class="s fg2" style="font-size:25px">With nothing to attend to, strips collapse to three lines</text>
+<text x="914.0" y="2444" class="s fg2" style="font-size:25px">in gray: no ladders, no timelines, no colour. The same</text>
+<text x="914.0" y="2477" class="s fg2" style="font-size:25px">data, less of it: periphery, in Weiser and Brown&#x27;s sense.</text>
+<circle cx="1697.0" cy="1887" r="17" fill="var(--ann)"/>
+<text x="1697.0" y="1894.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700">7</text>
+<text x="1730.0" y="1896" class="s fg" style="font-size:26px;font-weight:700">Vitals stay gray</text>
+<text x="1730.0" y="1929" class="s fg2" style="font-size:25px">Same charts as 01, all inside their bands. Colour would</text>
+<text x="1730.0" y="1962" class="s fg2" style="font-size:25px">appear only on a value outside its band.</text>
+<circle cx="1697.0" cy="2029" r="17" fill="var(--ann)"/>
+<text x="1697.0" y="2036.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700">8</text>
+<text x="1730.0" y="2038" class="s fg" style="font-size:26px;font-weight:700">Calm is also cheap</text>
+<text x="1730.0" y="2071" class="s fg2" style="font-size:25px">Nothing animates: lease rings step once a minute and the</text>
+<text x="1730.0" y="2104" class="s fg2" style="font-size:25px">pane redraws only on change (4 frames in the last minute,</text>
+<text x="1730.0" y="2137" class="s fg2" style="font-size:25px">a few 256-px tiles each). Calm for the human is idle for</text>
+<text x="1730.0" y="2170" class="s fg2" style="font-size:25px">Rex&#x27;s server.</text>
+</svg>

@@ -1,0 +1,309 @@
+//! The screens of the first read-only view (docs/ui/DESIGN.md, section 4): the
+//! overview (wireframes 01 and 02, one view in two states), its narrow text form (11),
+//! and health (08). Each draws a [`Model`] on a [`Canvas`]; the persistent chrome (the
+//! tab row, the attention line and the key row) is shared.
+
+mod health;
+mod narrow;
+mod overview;
+
+use muster_api::CheckLevel;
+use ratatui_core::layout::Rect;
+use ratatui_core::style::Modifier;
+
+use crate::canvas::{Canvas, Pen, width};
+use crate::model::{Freshness, Model};
+use crate::theme::Ink;
+
+/// A screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Screen {
+    /// 1, the overview: does anything need me? Wireframes 01 and 02 by the data, and
+    /// 11 below [`NARROW_BELOW`] columns.
+    Overview,
+    /// 5, health: checks and vitals (08).
+    Health,
+    /// The overview's narrow text form at any width (11): also the text twin of
+    /// `@overview`.
+    Narrow,
+}
+
+impl Screen {
+    /// The screen's address (DESIGN.md, section 3).
+    pub const fn address(self) -> &'static str {
+        match self {
+            Self::Overview | Self::Narrow => "@overview",
+            Self::Health => "@health",
+        }
+    }
+}
+
+/// Below this many columns the overview is drawn in its narrow form (DESIGN.md,
+/// section 10, simplified: one column below 100, and text only below 60 or without
+/// graphics).
+pub const NARROW_BELOW: u16 = 100;
+
+/// Draws `screen` of `model` on `canvas`.
+pub fn draw(screen: Screen, model: &Model<'_>, canvas: &mut Canvas) {
+    match screen {
+        Screen::Overview if canvas.width() < NARROW_BELOW => narrow::draw(model, canvas),
+        Screen::Overview => overview::draw(model, canvas),
+        Screen::Narrow => narrow::draw(model, canvas),
+        Screen::Health => health::draw(model, canvas),
+    }
+}
+
+/// The six views of the design, by key; only 1 and 5 are built.
+const TABS: [(&str, Option<Screen>); 6] = [
+    ("1 Overview", Some(Screen::Overview)),
+    ("2 Graph", None),
+    ("3 Agents", None),
+    ("4 Inbox", None),
+    ("5 Health", Some(Screen::Health)),
+    ("6 Debrief", None),
+];
+
+/// The tab row: the views, the answers' liveness and the clock.
+fn tab_row(model: &Model<'_>, c: &mut Canvas, current: Screen) {
+    let w = c.width();
+    c.panel(Rect::new(0, 0, w, 1), Ink::Panel);
+    // The right end first: the liveness and the clock never give way to the tabs.
+    let clock = model.clock_s(model.now);
+    let (dot, state, ink) = liveness(model);
+    let right = w.saturating_sub(1);
+    let x = c.text_right(right, 0, &clock, Pen::new(Ink::Fg));
+    let x = c.text_right(x.saturating_sub(2), 0, &state, Pen::new(ink));
+    let limit = c.text_right(x, 0, dot, Pen::new(ink)).saturating_sub(2);
+    let mut x = c.text_in(1, 0, "muster", limit.saturating_sub(1), Pen::bold(Ink::Fg));
+    x = c.text_in(
+        x,
+        0,
+        "  all projects ",
+        limit.saturating_sub(x),
+        Pen::new(Ink::Fg2),
+    );
+    for (label, screen) in TABS {
+        let pen = match screen {
+            Some(s) if s == current || (current == Screen::Narrow && s == Screen::Overview) => {
+                Pen::bold(Ink::Fg)
+            }
+            Some(_) => Pen::new(Ink::Fg2),
+            None => Pen::new(Ink::Fg3),
+        };
+        let start = x + 1;
+        let label_w = u16::try_from(width(label)).unwrap_or(u16::MAX);
+        if start + label_w > limit {
+            break;
+        }
+        x = c.text(start, 0, label, pen) + 2;
+        if pen.is_bold() {
+            c.modify(Rect::new(start, 0, label_w, 1), Modifier::UNDERLINED);
+        }
+    }
+}
+
+/// The liveness mark, its words and its ink.
+fn liveness(model: &Model<'_>) -> (&'static str, String, Ink) {
+    match &model.freshness {
+        Freshness::Live { age } => (
+            "● ",
+            format!("live · {}", crate::model::short(*age)),
+            Ink::Fg2,
+        ),
+        Freshness::CannotVouch { last_good, .. } => (
+            "● ",
+            match last_good {
+                Some(at) => format!("can't vouch · {}", model.ago(*at)),
+                None => "can't vouch".to_owned(),
+            },
+            Ink::Alarm,
+        ),
+    }
+}
+
+/// The attention chip: how many things need the human, or that nothing does.
+fn chip(model: &Model<'_>, c: &mut Canvas, x: u16, y: u16) -> u16 {
+    let n = model.needs_you.len();
+    if matches!(model.freshness, Freshness::CannotVouch { .. }) {
+        let text = if n == 0 {
+            " ● can't vouch ".to_owned()
+        } else {
+            format!(" ◆ {n} need you · stale ")
+        };
+        c.text(x, y, &text, Pen::bold(Ink::Pane).on(Ink::Alarm))
+    } else if n > 0 {
+        c.text(
+            x,
+            y,
+            &format!(" ◆ {n} need you "),
+            Pen::bold(Ink::Pane).on(Ink::You),
+        )
+    } else {
+        c.text(
+            x,
+            y,
+            " ✓ nothing needs you ",
+            Pen::bold(Ink::Fg).on(Ink::Panel2),
+        )
+    }
+}
+
+/// The attention line, the second row of every screen.
+fn attention_line(model: &Model<'_>, c: &mut Canvas) {
+    let k = model.counts;
+    let x = chip(model, c, 1, 1) + 3;
+    let on_you = if k.on_you > 0 {
+        format!(" ({} on you)", k.on_you)
+    } else {
+        String::new()
+    };
+    let x = c.spans(
+        x,
+        1,
+        &[
+            (&format!("{} working", k.working), Pen::new(Ink::Fg)),
+            ("   ready ", Pen::new(Ink::Fg2)),
+            (&k.ready.to_string(), Pen::new(Ink::Fg)),
+            ("   claimed ", Pen::new(Ink::Fg2)),
+            (&k.claimed.to_string(), Pen::new(Ink::Fg)),
+            ("   blocked ", Pen::new(Ink::Fg2)),
+            (&k.blocked.to_string(), Pen::new(Ink::Fg)),
+            (&on_you, Pen::new(Ink::You)),
+            ("   deferred ", Pen::new(Ink::Fg2)),
+            (&k.deferred.to_string(), Pen::new(Ink::Fg)),
+            ("   closed today ", Pen::new(Ink::Fg2)),
+            (&k.closed_today.to_string(), Pen::new(Ink::Fg)),
+            ("   health ", Pen::new(Ink::Fg2)),
+        ],
+    );
+    let x = health_words(model, c, x, 1);
+    c.spans(
+        x + 4,
+        1,
+        &[
+            ("1st responder ", Pen::new(Ink::Fg2)),
+            ("not available yet", Pen::new(Ink::Fg3)),
+        ],
+    );
+}
+
+/// `ok`, `ok · 1 warn`, `2 fail`: the checks in words, coloured only when not ok.
+fn health_words(model: &Model<'_>, c: &mut Canvas, x: u16, y: u16) -> u16 {
+    let (_, warn, fail) = model.check_levels();
+    if model.checks.is_empty() {
+        return c.text(x, y, "unknown", Pen::new(Ink::Fg3));
+    }
+    let mut x = if fail > 0 {
+        c.text(x, y, &format!("{fail} fail"), Pen::bold(Ink::Alarm))
+    } else {
+        c.text(x, y, "ok", Pen::new(Ink::Fg))
+    };
+    if warn > 0 {
+        x = c.text(x, y, &format!(" · {warn} warn"), Pen::new(Ink::Warn));
+    }
+    x
+}
+
+/// The key row, the last row of every screen, with the view's address.
+fn key_row(c: &mut Canvas, screen: Screen) {
+    let y = c.height().saturating_sub(1);
+    let w = c.width();
+    // Drawn last, over anything that ran into the last row.
+    c.unmark(Rect::new(0, y, w, 1));
+    c.text_in(0, y, &" ".repeat(usize::from(w)), w, Pen::new(Ink::Fg));
+    c.panel(Rect::new(0, y, w, 1), Ink::Panel);
+    let keys: &[(&str, &str)] = if w < NARROW_BELOW {
+        &[("1", "overview"), ("5", "health"), ("q", "quit")]
+    } else {
+        &[
+            ("1", "overview"),
+            ("5", "health"),
+            ("t", "text form"),
+            ("r", "read now"),
+            ("q", "quit"),
+        ]
+    };
+    let mut x = 1;
+    for (key, what) in keys {
+        x = c.text(x, y, &format!(" {key} "), Pen::new(Ink::Fg).on(Ink::Panel2));
+        x = c.text(x + 1, y, what, Pen::new(Ink::Fg2)) + 3;
+    }
+    let address = screen.address();
+    let x = c.text_right(w.saturating_sub(1), y, address, Pen::new(Ink::Agent));
+    c.text_right(x.saturating_sub(1), y, "at", Pen::new(Ink::Fg3));
+}
+
+/// A section's head: its title in bold caps, what follows it, and a rule to `x + w`.
+fn section(c: &mut Canvas, x: u16, y: u16, w: u16, title: &str, after: &[(&str, Pen)]) {
+    let mut at = c.text(x, y, title, Pen::bold(Ink::Fg2));
+    if !after.is_empty() {
+        at = c.spans(at + 1, y, after);
+    }
+    let end = x + w;
+    if at + 2 < end {
+        c.rule(at + 1, y, end - at - 1, Ink::Line);
+    }
+}
+
+/// A check's mark: ✓ ok, ▲ warn, ✕ fail.
+const fn check_mark(level: CheckLevel) -> (&'static str, Ink) {
+    match level {
+        CheckLevel::Ok => ("✓", Ink::Fg3),
+        CheckLevel::Warn => ("▲", Ink::Warn),
+        CheckLevel::Fail => ("✕", Ink::Alarm),
+    }
+}
+
+/// Wraps `text` into lines of at most `room` cells, at spaces where it can.
+fn wrap(text: &str, room: u16) -> Vec<String> {
+    let room = usize::from(room.max(1));
+    let mut lines = Vec::new();
+    for para in text.lines() {
+        let mut line = String::new();
+        for word in para.split_whitespace() {
+            let need = if line.is_empty() {
+                width(word)
+            } else {
+                width(&line) + 1 + width(word)
+            };
+            if need > room && !line.is_empty() {
+                lines.push(std::mem::take(&mut line));
+            }
+            if !line.is_empty() {
+                line.push(' ');
+            }
+            line.push_str(word);
+        }
+        lines.push(line);
+    }
+    lines
+}
+
+/// "not available yet", and why, in the design's quiet style: what the API can't give
+/// is said, never faked.
+fn not_yet(c: &mut Canvas, x: u16, y: u16, room: u16, why: &str) -> u16 {
+    let at = c.text_in(x, y, "not available yet", room, Pen::new(Ink::Fg3));
+    if why.is_empty() {
+        return at;
+    }
+    c.text_in(
+        at,
+        y,
+        &format!(" · {why}"),
+        (x + room).saturating_sub(at),
+        Pen::new(Ink::Fg3),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wrap;
+
+    #[test]
+    fn wrapping_breaks_at_spaces() {
+        assert_eq!(
+            wrap("Need measured heights of anchors 3 and 4", 20),
+            vec!["Need measured", "heights of anchors 3", "and 4"]
+        );
+    }
+}

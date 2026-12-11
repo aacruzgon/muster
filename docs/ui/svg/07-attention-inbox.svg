@@ -1,0 +1,445 @@
+<svg xmlns="http://www.w3.org/2000/svg" class="mw" viewBox="0 0 2496 2618" width="2496" height="2618" role="img" aria-label="07 Inbox and the attention model">
+<title>07 Inbox and the attention model</title>
+<style>
+.mw{--bg:#e9e8e4;--pane:#fbfbf9;--panel:#f2f2ef;--panel2:#e8e8e4;--line:#d7d6d0;--line2:#b4b3ac;
+--fg:#1c1e22;--fg2:#5a5e66;--fg3:#999ca3;--you:#4f46e5;--you-bg:#ebeaff;--alarm:#c4282a;--alarm-bg:#fde8e8;
+--warn:#a87400;--warn-bg:#fbf1d6;--agent:#0a7a74;--agent-bg:#dff3f1;--ann:#d6336c;--ann-bg:#ffe3ee;--hover:#1c1e22;
+--sel:#dcdcd6;--white:#ffffff}
+@media (prefers-color-scheme: dark){.mw{--bg:#0d0e11;--pane:#16171b;--panel:#1d1f24;--panel2:#24262c;--line:#2c2f36;--line2:#454952;
+--fg:#e7e8eb;--fg2:#a6aab3;--fg3:#6c717b;--you:#9b95ff;--you-bg:#26244a;--alarm:#ff6b6b;--alarm-bg:#3a1c1e;
+--warn:#e7b43f;--warn-bg:#352a12;--agent:#43c9c0;--agent-bg:#123230;--ann:#ff7aa8;--ann-bg:#3a1a27;--hover:#ffffff;
+--sel:#2d3037;--white:#16171b}}
+[data-theme=light] .mw{--bg:#e9e8e4;--pane:#fbfbf9;--panel:#f2f2ef;--panel2:#e8e8e4;--line:#d7d6d0;--line2:#b4b3ac;
+--fg:#1c1e22;--fg2:#5a5e66;--fg3:#999ca3;--you:#4f46e5;--you-bg:#ebeaff;--alarm:#c4282a;--alarm-bg:#fde8e8;
+--warn:#a87400;--warn-bg:#fbf1d6;--agent:#0a7a74;--agent-bg:#dff3f1;--ann:#d6336c;--ann-bg:#ffe3ee;--hover:#1c1e22;
+--sel:#dcdcd6;--white:#ffffff}
+[data-theme=dark] .mw{--bg:#0d0e11;--pane:#16171b;--panel:#1d1f24;--panel2:#24262c;--line:#2c2f36;--line2:#454952;
+--fg:#e7e8eb;--fg2:#a6aab3;--fg3:#6c717b;--you:#9b95ff;--you-bg:#26244a;--alarm:#ff6b6b;--alarm-bg:#3a1c1e;
+--warn:#e7b43f;--warn-bg:#352a12;--agent:#43c9c0;--agent-bg:#123230;--ann:#ff7aa8;--ann-bg:#3a1a27;--hover:#ffffff;
+--sel:#2d3037;--white:#16171b}
+.mw text{white-space:pre}
+.mw .m{font-family:ui-monospace,"SF Mono",SFMono-Regular,Menlo,Consolas,monospace;font-size:23px}
+.mw .s{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Helvetica Neue",Arial,sans-serif}
+.mw .b{font-weight:650}
+.mw .i{font-style:italic}
+.mw .fg{fill:var(--fg)}.mw .fg2{fill:var(--fg2)}.mw .fg3{fill:var(--fg3)}
+.mw .you{fill:var(--you)}.mw .alarm{fill:var(--alarm)}.mw .warn{fill:var(--warn)}.mw .agent{fill:var(--agent)}
+.mw .ann{fill:var(--ann)}.mw .wh{fill:var(--white)}
+</style>
+<defs><marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--fg2)"/></marker><marker id="arrd" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--fg)"/></marker><marker id="arra" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--agent)"/></marker><marker id="arry" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--you)"/></marker></defs>
+<rect x="0" y="0" width="2496" height="2618" fill="var(--bg)"/>
+<text x="48" y="70" class="s fg3" style="font-size:30px;font-weight:600;letter-spacing:2px">MUSTER UI · WIREFRAME 07</text>
+<text x="48" y="118" class="s fg" style="font-size:44px;font-weight:700">Inbox and the attention model</text>
+<text x="48" y="154" class="s fg2" style="font-size:26px">How 1,284 events became 2 interruptions: the funnel, the budget, the rules for each notice kind, and every inbox.</text>
+<text x="2448" y="158" class="s fg3" text-anchor="end" style="font-size:20px">Rex pane · 2400×1600 px · 171×57 cells of 14×28 px</text>
+<rect x="47" y="169" width="2402" height="1602" rx="6" fill="var(--pane)" stroke="var(--line2)" stroke-width="2"/>
+<svg x="48" y="170" width="2400" height="1600" viewBox="0 0 2400 1600" overflow="hidden">
+<rect x="0.0" y="0.0" width="2394.0" height="28.0" rx="0" fill="var(--panel)"/>
+<text x="14.0" y="20.0" class="m fg b" text-anchor="start">muster</text>
+<text x="126.0" y="20.0" class="m fg2" text-anchor="start">all projects</text>
+<text x="336.0" y="20.0" class="m fg2" text-anchor="start">1 Overview</text>
+<text x="518.0" y="20.0" class="m fg2" text-anchor="start">2 Graph</text>
+<text x="658.0" y="20.0" class="m fg2" text-anchor="start">3 Agents</text>
+<rect x="798.0" y="0.0" width="126.0" height="28.0" rx="0" fill="var(--pane)"/>
+<line x1="798.0" y1="26.0" x2="924.0" y2="26.0" stroke="var(--fg)" stroke-width="3" stroke-linecap="butt"/>
+<text x="812.0" y="20.0" class="m fg b" text-anchor="start">4 Inbox</text>
+<text x="952.0" y="20.0" class="m fg2" text-anchor="start">5 Health</text>
+<text x="1106.0" y="20.0" class="m fg2" text-anchor="start">6 Debrief</text>
+<text x="2100.0" y="20.0" class="m fg2" text-anchor="start">live · 2 s  17:42:08</text>
+<circle cx="2079.0" cy="14.0" r="4.095" fill="var(--fg2)"/>
+<rect x="0.0" y="1568.0" width="2394.0" height="28.0" rx="0" fill="var(--panel)"/>
+<rect x="14.0" y="1571.0" width="70.0" height="22.0" rx="4" fill="var(--panel2)" stroke="var(--line2)" stroke-width="1"/>
+<text x="28.0" y="1588.0" class="m fg" text-anchor="start">j k</text>
+<text x="98.0" y="1588.0" class="m fg2" text-anchor="start">move</text>
+<rect x="196.0" y="1571.0" width="42.0" height="22.0" rx="4" fill="var(--panel2)" stroke="var(--line2)" stroke-width="1"/>
+<text x="210.0" y="1588.0" class="m fg" text-anchor="start">⏎</text>
+<text x="252.0" y="1588.0" class="m fg2" text-anchor="start">open</text>
+<rect x="350.0" y="1571.0" width="42.0" height="22.0" rx="4" fill="var(--panel2)" stroke="var(--line2)" stroke-width="1"/>
+<text x="364.0" y="1588.0" class="m fg" text-anchor="start">s</text>
+<text x="406.0" y="1588.0" class="m fg2" text-anchor="start">shelve…</text>
+<rect x="546.0" y="1571.0" width="42.0" height="22.0" rx="4" fill="var(--panel2)" stroke="var(--line2)" stroke-width="1"/>
+<text x="560.0" y="1588.0" class="m fg" text-anchor="start">h</text>
+<text x="602.0" y="1588.0" class="m fg2" text-anchor="start">snooze to activity</text>
+<rect x="896.0" y="1571.0" width="42.0" height="22.0" rx="4" fill="var(--panel2)" stroke="var(--line2)" stroke-width="1"/>
+<text x="910.0" y="1588.0" class="m fg" text-anchor="start">r</text>
+<text x="952.0" y="1588.0" class="m fg2" text-anchor="start">rules</text>
+<rect x="1064.0" y="1571.0" width="42.0" height="22.0" rx="4" fill="var(--panel2)" stroke="var(--line2)" stroke-width="1"/>
+<text x="1078.0" y="1588.0" class="m fg" text-anchor="start">u</text>
+<text x="1120.0" y="1588.0" class="m fg2" text-anchor="start">unread only</text>
+<rect x="1316.0" y="1571.0" width="42.0" height="22.0" rx="4" fill="var(--panel2)" stroke="var(--line2)" stroke-width="1"/>
+<text x="1330.0" y="1588.0" class="m fg" text-anchor="start">y</text>
+<text x="1372.0" y="1588.0" class="m fg2" text-anchor="start">copy address</text>
+<text x="2296.0" y="1588.0" class="m agent" text-anchor="start">@inbox</text>
+<text x="2254.0" y="1588.0" class="m fg3" text-anchor="start">at</text>
+<rect x="14.0" y="45.0" width="196.0" height="22.0" rx="5" fill="var(--you)"/>
+<polygon points="26.6,48.7 33.9,56.0 26.6,63.3 19.3,56.0" fill="var(--white)"/>
+<text x="33.6" y="62.0" class="m wh b" text-anchor="start"> 2 need you </text>
+<text x="280.0" y="62.0" class="m fg2" text-anchor="start">interrupts this hour </text>
+<text x="574.0" y="62.0" class="m fg" text-anchor="start">1</text>
+<text x="588.0" y="62.0" class="m fg2" text-anchor="start"> of 4</text>
+<text x="658.0" y="62.0" class="m fg2" text-anchor="start">   queued </text>
+<text x="798.0" y="62.0" class="m fg" text-anchor="start">2</text>
+<text x="812.0" y="62.0" class="m fg2" text-anchor="start">   shelved </text>
+<text x="966.0" y="62.0" class="m fg" text-anchor="start">1</text>
+<text x="980.0" y="62.0" class="m fg3" text-anchor="start">   quiet hours 22:00–08:00: health fail only</text>
+<text x="14.0" y="118.0" class="m fg2 b" text-anchor="start">TODAY: FROM EVENTS TO YOUR ATTENTION</text>
+<line x1="532.0" y1="112.0" x2="1358.0" y2="112.0" stroke="var(--line)" stroke-width="1.5" stroke-linecap="butt"/>
+<polygon points="257.6,145.6 271.6,182.8 271.6,304.4 257.6,341.6" fill="var(--panel2)"/>
+<rect x="14.0" y="145.6" width="243.6" height="196.0" rx="0" fill="var(--line)" opacity="1"/>
+<text x="14.0" y="381.6" class="s fg" text-anchor="start" style="font-size:34px;font-weight:700;">1,284</text>
+<text x="14.0" y="407.6" class="s fg2" text-anchor="start" style="font-size:19px;font-weight:600;">events</text>
+<text x="14.0" y="429.6" class="s fg3" text-anchor="start" style="font-size:16px;">every change Muster recorded</text>
+<polygon points="515.2,182.8 529.2,196.6 529.2,290.6 515.2,304.4" fill="var(--panel2)"/>
+<rect x="271.6" y="182.8" width="243.6" height="121.5" rx="0" fill="var(--line2)" opacity="1"/>
+<text x="271.6" y="381.6" class="s fg" text-anchor="start" style="font-size:34px;font-weight:700;">212</text>
+<text x="271.6" y="407.6" class="s fg2" text-anchor="start" style="font-size:19px;font-weight:600;">notices</text>
+<text x="271.6" y="429.6" class="s fg3" text-anchor="start" style="font-size:16px;">written to any inbox</text>
+<polygon points="772.8,196.6 786.8,224.0 786.8,263.2 772.8,290.6" fill="var(--panel2)"/>
+<rect x="529.2" y="196.6" width="243.6" height="94.1" rx="0" fill="var(--fg3)" opacity="1"/>
+<text x="529.2" y="381.6" class="s fg" text-anchor="start" style="font-size:34px;font-weight:700;">205</text>
+<text x="529.2" y="407.6" class="s fg2" text-anchor="start" style="font-size:19px;font-weight:600;">handled by agents</text>
+<text x="529.2" y="429.6" class="s fg3" text-anchor="start" style="font-size:16px;">the orchestrator or the holder</text>
+<polygon points="1030.4,224.0 1044.4,233.8 1044.4,253.4 1030.4,263.2" fill="var(--panel2)"/>
+<rect x="786.8" y="224.0" width="243.6" height="39.2" rx="0" fill="var(--you)" opacity="0.9"/>
+<text x="786.8" y="381.6" class="s you" text-anchor="start" style="font-size:34px;font-weight:700;">7</text>
+<text x="786.8" y="407.6" class="s fg2" text-anchor="start" style="font-size:19px;font-weight:600;">queued for you</text>
+<text x="786.8" y="429.6" class="s fg3" text-anchor="start" style="font-size:16px;">waited for your next look</text>
+<rect x="1044.4" y="233.8" width="243.6" height="19.6" rx="0" fill="var(--you)" opacity="0.9"/>
+<text x="1044.4" y="381.6" class="s you" text-anchor="start" style="font-size:34px;font-weight:700;">2</text>
+<text x="1044.4" y="407.6" class="s fg2" text-anchor="start" style="font-size:19px;font-weight:600;">pushed to you</text>
+<text x="1044.4" y="429.6" class="s fg3" text-anchor="start" style="font-size:16px;">interrupted you</text>
+<circle cx="1350.0" cy="112.0" r="17" fill="var(--ann)"/>
+<text x="1350.0" y="119.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700;">1</text>
+<text x="1414.0" y="118.0" class="m fg2 b" text-anchor="start">YOUR ATTENTION BUDGET</text>
+<text x="1722.0" y="118.0" class="m fg3" text-anchor="start">local setting</text>
+<line x1="1918.0" y1="112.0" x2="2380.0" y2="112.0" stroke="var(--line)" stroke-width="1.5" stroke-linecap="butt"/>
+<text x="1414.0" y="160.0" class="m fg2" text-anchor="start">interrupts</text>
+<text x="1414.0" y="188.0" class="m fg3" text-anchor="start">per hour</text>
+<rect x="1582.0" y="146.0" width="261.3" height="30.0" rx="0" fill="var(--panel2)"/>
+<rect x="1843.3" y="146.0" width="261.3" height="30.0" rx="0" fill="var(--sel)"/>
+<rect x="2104.7" y="146.0" width="261.3" height="30.0" rx="0" fill="var(--line)"/>
+<rect x="1582.0" y="155.6" width="130.7" height="10.8" rx="0" fill="var(--you)"/>
+<line x1="2104.7" y1="148.0" x2="2104.7" y2="174.0" stroke="var(--fg)" stroke-width="3" stroke-linecap="butt"/>
+<text x="1582.0" y="196.4" class="m fg3" text-anchor="start">1 used of 4 · ISA-18.2 manageable ≈ 6/h for an operator</text>
+<text x="1414.0" y="249.6" class="m fg2" text-anchor="start">priority</text>
+<text x="1414.0" y="277.6" class="m fg3" text-anchor="start">mix, 7 d</text>
+<text x="1582.0" y="249.6" class="m fg2" text-anchor="start">high</text>
+<rect x="1708.0" y="237.6" width="21.3" height="12.0" rx="0" fill="var(--you)"/>
+<line x1="1734.6" y1="233.6" x2="1734.6" y2="253.6" stroke="var(--fg)" stroke-width="2.5" stroke-linecap="butt"/>
+<text x="2268.0" y="249.6" class="m fg" text-anchor="start">4%</text>
+<text x="2324.0" y="249.6" class="m fg3" text-anchor="start">5</text>
+<text x="1582.0" y="281.8" class="m fg2" text-anchor="start">medium</text>
+<rect x="1708.0" y="269.8" width="95.8" height="12.0" rx="0" fill="var(--fg2)"/>
+<line x1="1787.8" y1="265.8" x2="1787.8" y2="285.8" stroke="var(--fg)" stroke-width="2.5" stroke-linecap="butt"/>
+<text x="2268.0" y="281.8" class="m fg" text-anchor="start">18%</text>
+<text x="2324.0" y="281.8" class="m fg3" text-anchor="start">15</text>
+<text x="1582.0" y="314.0" class="m fg2" text-anchor="start">low</text>
+<rect x="1708.0" y="302.0" width="415.0" height="12.0" rx="0" fill="var(--fg2)"/>
+<line x1="2133.6" y1="298.0" x2="2133.6" y2="318.0" stroke="var(--fg)" stroke-width="2.5" stroke-linecap="butt"/>
+<text x="2268.0" y="314.0" class="m fg" text-anchor="start">78%</text>
+<text x="2324.0" y="314.0" class="m fg3" text-anchor="start">80</text>
+<text x="1582.0" y="347.6" class="m fg3" text-anchor="start">bar = actual · tick = target (EEMUA 191: 5/15/80)</text>
+<text x="1414.0" y="389.6" class="m fg2" text-anchor="start">floods</text>
+<text x="1582.0" y="389.6" class="m fg2" text-anchor="start">1 today, grouped: </text>
+<text x="1834.0" y="389.6" class="m fg" text-anchor="start">11:20 CI red on main → 4 blocked</text>
+<text x="1582.0" y="417.6" class="m fg3" text-anchor="start">shown as one item, not four (&gt; 10 in 10 min = flood)</text>
+<text x="1414.0" y="451.2" class="m fg2" text-anchor="start">chatter</text>
+<text x="1582.0" y="451.2" class="m fg2" text-anchor="start">notifier_lag ok↔warn 3× in 10 min → held as one</text>
+<circle cx="2384.0" cy="112.0" r="17" fill="var(--ann)"/>
+<text x="2384.0" y="119.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700;">2</text>
+<text x="14.0" y="510.0" class="m fg2 b" text-anchor="start">RULES: WHAT REACHES YOU, AND WHAT YOU MUST DO</text>
+<text x="658.0" y="510.0" class="m fg3" text-anchor="start">every item needs a response, or it is not sent</text>
+<line x1="1316.0" y1="504.0" x2="1582.0" y2="504.0" stroke="var(--line)" stroke-width="1.5" stroke-linecap="butt"/>
+<text x="14.0" y="552.0" class="m fg3 b" text-anchor="start">kind</text>
+<text x="336.0" y="552.0" class="m fg3 b" text-anchor="start">first to</text>
+<text x="518.0" y="552.0" class="m fg3 b" text-anchor="start">reaches you when</text>
+<text x="966.0" y="552.0" class="m fg3 b" text-anchor="start">you respond</text>
+<text x="1204.0" y="552.0" class="m fg3 b" text-anchor="start">shelve</text>
+<text x="1316.0" y="552.0" class="m fg3 b" text-anchor="start">tier</text>
+<line x1="14.0" y1="558.0" x2="1582.0" y2="558.0" stroke="var(--line2)" stroke-width="1.2" stroke-linecap="butt"/>
+<rect x="10.0" y="569.2" width="1576.0" height="36.4" rx="3" fill="var(--panel)"/>
+<polygon points="21.0,577.1 29.1,585.2 21.0,593.3 12.9,585.2" fill="var(--you)"/>
+<text x="42.0" y="591.2" class="m fg" text-anchor="start">blocked on person</text>
+<text x="336.0" y="591.2" class="m agent" text-anchor="start">orchestrator</text>
+<text x="518.0" y="591.2" class="m fg2" text-anchor="start">it can&#x27;t decide it (names you)</text>
+<text x="966.0" y="591.2" class="m fg2" text-anchor="start">answer, unblock</text>
+<text x="1204.0" y="591.2" class="m fg3" text-anchor="start">no</text>
+<text x="1316.0" y="591.2" class="m you" text-anchor="start">QUEUE</text>
+<polygon points="21.0,613.5 29.1,621.6 21.0,629.7 12.9,621.6" fill="var(--you)"/>
+<text x="42.0" y="627.6" class="m fg" text-anchor="start">ask · later</text>
+<text x="336.0" y="627.6" class="m agent" text-anchor="start">orchestrator</text>
+<text x="518.0" y="627.6" class="m fg2" text-anchor="start">escalated, or due in &lt; 30 m</text>
+<text x="966.0" y="627.6" class="m fg2" text-anchor="start">answer</text>
+<text x="1204.0" y="627.6" class="m fg3" text-anchor="start">no</text>
+<text x="1316.0" y="627.6" class="m you" text-anchor="start">QUEUE</text>
+<rect x="10.0" y="642.0" width="1576.0" height="36.4" rx="3" fill="var(--panel)"/>
+<polygon points="21.0,649.9 29.1,658.0 21.0,666.1 12.9,658.0" fill="var(--you)"/>
+<text x="42.0" y="664.0" class="m fg" text-anchor="start">close gate · later</text>
+<text x="336.0" y="664.0" class="m agent" text-anchor="start">orchestrator</text>
+<text x="518.0" y="664.0" class="m fg2" text-anchor="start">evidence short after 2 tries</text>
+<text x="966.0" y="664.0" class="m fg2" text-anchor="start">approve, reopen</text>
+<text x="1204.0" y="664.0" class="m fg3" text-anchor="start">no</text>
+<text x="1316.0" y="664.0" class="m you" text-anchor="start">QUEUE</text>
+<polygon points="27.9,697.3 23.9,701.3 18.1,701.3 14.1,697.3 14.1,691.5 18.1,687.5 23.9,687.5 27.9,691.5" fill="var(--alarm)"/>
+<text x="42.0" y="700.4" class="m fg" text-anchor="start">health fail</text>
+<text x="336.0" y="700.4" class="m agent" text-anchor="start">both</text>
+<text x="518.0" y="700.4" class="m fg2" text-anchor="start">at once, also in quiet hours</text>
+<text x="966.0" y="700.4" class="m fg2" text-anchor="start">muster doctor</text>
+<text x="1204.0" y="700.4" class="m fg3" text-anchor="start">1 h</text>
+<text x="1316.0" y="700.4" class="m you b" text-anchor="start">INTERRUPT</text>
+<rect x="10.0" y="714.8" width="1576.0" height="36.4" rx="3" fill="var(--panel)"/>
+<polygon points="21.0,723.0 28.8,736.6 13.2,736.6" fill="var(--warn)"/>
+<text x="42.0" y="736.8" class="m fg" text-anchor="start">health warn</text>
+<text x="336.0" y="736.8" class="m agent" text-anchor="start">orchestrator</text>
+<text x="518.0" y="736.8" class="m fg2" text-anchor="start">held &gt; 1 h; scheduled if &gt; 7 d</text>
+<text x="966.0" y="736.8" class="m fg2" text-anchor="start">schedule</text>
+<text x="1204.0" y="736.8" class="m fg3" text-anchor="start">yes</text>
+<text x="1316.0" y="736.8" class="m you" text-anchor="start">QUEUE</text>
+<line x1="15.8" y1="762.0" x2="26.2" y2="772.4" stroke="var(--fg)" stroke-width="2.4" stroke-linecap="butt"/>
+<line x1="15.8" y1="772.4" x2="26.2" y2="762.0" stroke="var(--fg)" stroke-width="2.4" stroke-linecap="butt"/>
+<text x="42.0" y="773.2" class="m fg" text-anchor="start">expired</text>
+<text x="336.0" y="773.2" class="m agent" text-anchor="start">orchestrator</text>
+<text x="518.0" y="773.2" class="m fg2" text-anchor="start">same task twice in 6 h</text>
+<text x="966.0" y="773.2" class="m fg2" text-anchor="start">look at worker</text>
+<text x="1204.0" y="773.2" class="m fg3" text-anchor="start">yes</text>
+<text x="1316.0" y="773.2" class="m you" text-anchor="start">QUEUE</text>
+<rect x="10.0" y="787.6" width="1576.0" height="36.4" rx="3" fill="var(--panel)"/>
+<polygon points="21.0,795.8 28.8,809.5 13.2,809.5" fill="var(--warn)"/>
+<text x="42.0" y="809.6" class="m fg" text-anchor="start">no_progress · later</text>
+<text x="336.0" y="809.6" class="m agent" text-anchor="start">orchestrator</text>
+<text x="518.0" y="809.6" class="m fg2" text-anchor="start">second time for a claim</text>
+<text x="966.0" y="809.6" class="m fg2" text-anchor="start">look</text>
+<text x="1204.0" y="809.6" class="m fg3" text-anchor="start">yes</text>
+<text x="1316.0" y="809.6" class="m fg2" text-anchor="start">AMBIENT</text>
+<polygon points="27.9,842.9 23.9,846.9 18.1,846.9 14.1,842.9 14.1,837.1 18.1,833.1 23.9,833.1 27.9,837.1" fill="var(--alarm)"/>
+<text x="42.0" y="846.0" class="m fg" text-anchor="start">orchestrator silent</text>
+<text x="336.0" y="846.0" class="m fg2" text-anchor="start">UI rule</text>
+<text x="518.0" y="846.0" class="m fg2" text-anchor="start">10 m silent with work waiting</text>
+<text x="966.0" y="846.0" class="m fg2" text-anchor="start">open its pane</text>
+<text x="1204.0" y="846.0" class="m fg3" text-anchor="start">no</text>
+<text x="1316.0" y="846.0" class="m you b" text-anchor="start">INTERRUPT</text>
+<rect x="10.0" y="860.4" width="1576.0" height="36.4" rx="3" fill="var(--panel)"/>
+<polygon points="27.9,879.3 23.9,883.3 18.1,883.3 14.1,879.3 14.1,873.5 18.1,869.5 23.9,869.5 27.9,873.5" fill="var(--alarm)"/>
+<text x="42.0" y="882.4" class="m fg" text-anchor="start">stream lost</text>
+<text x="336.0" y="882.4" class="m fg2" text-anchor="start">UI rule</text>
+<text x="518.0" y="882.4" class="m fg2" text-anchor="start">30 s without the stream</text>
+<text x="966.0" y="882.4" class="m fg2" text-anchor="start">muster doctor</text>
+<text x="1204.0" y="882.4" class="m fg3" text-anchor="start">no</text>
+<text x="1316.0" y="882.4" class="m alarm" text-anchor="start">SCREEN</text>
+<circle cx="21.0" cy="912.8" r="2.9250000000000003" fill="var(--fg3)"/>
+<text x="42.0" y="918.8" class="m fg2" text-anchor="start">lease_expiring etc.</text>
+<text x="336.0" y="918.8" class="m fg2" text-anchor="start">the holder</text>
+<text x="518.0" y="918.8" class="m fg2" text-anchor="start">never: the holder&#x27;s own</text>
+<text x="966.0" y="918.8" class="m fg2" text-anchor="start">—</text>
+<text x="1204.0" y="918.8" class="m fg3" text-anchor="start">—</text>
+<text x="1316.0" y="918.8" class="m fg3" text-anchor="start">RECORD</text>
+<rect x="10.0" y="933.2" width="1576.0" height="36.4" rx="3" fill="var(--panel)"/>
+<circle cx="21.0" cy="949.2" r="2.9250000000000003" fill="var(--fg3)"/>
+<text x="42.0" y="955.2" class="m fg2" text-anchor="start">ready/claimed/closed</text>
+<text x="336.0" y="955.2" class="m agent" text-anchor="start">orchestrator</text>
+<text x="518.0" y="955.2" class="m fg2" text-anchor="start">never: debrief only</text>
+<text x="966.0" y="955.2" class="m fg2" text-anchor="start">—</text>
+<text x="1204.0" y="955.2" class="m fg3" text-anchor="start">—</text>
+<text x="1316.0" y="955.2" class="m fg3" text-anchor="start">RECORD</text>
+<circle cx="1578.0" cy="504.0" r="17" fill="var(--ann)"/>
+<text x="1578.0" y="511.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700;">3</text>
+<text x="14.0" y="1000.0" class="m fg3" text-anchor="start">tiers: </text>
+<text x="112.0" y="1000.0" class="m you b" text-anchor="start">INTERRUPT</text>
+<text x="238.0" y="1000.0" class="m fg3" text-anchor="start"> pushed now · </text>
+<text x="434.0" y="1000.0" class="m you" text-anchor="start">QUEUE</text>
+<text x="504.0" y="1000.0" class="m fg3" text-anchor="start"> waits for your next look · </text>
+<text x="896.0" y="1000.0" class="m fg2" text-anchor="start">AMBIENT</text>
+<text x="994.0" y="1000.0" class="m fg3" text-anchor="start"> strips and vitals · </text>
+<text x="1288.0" y="1000.0" class="m fg3" text-anchor="start">RECORD</text>
+<text x="1372.0" y="1000.0" class="m fg3" text-anchor="start"> debrief only</text>
+<circle cx="1578.0" cy="994.0" r="17" fill="var(--ann)"/>
+<text x="1578.0" y="1001.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700;">4</text>
+<text x="14.0" y="1070.0" class="m fg2 b" text-anchor="start">YOUR INBOX</text>
+<text x="168.0" y="1070.0" class="m fg3" text-anchor="start">mac:human · read to #2011</text>
+<line x1="532.0" y1="1064.0" x2="1582.0" y2="1064.0" stroke="var(--line)" stroke-width="1.5" stroke-linecap="butt"/>
+<rect x="10.0" y="1090.0" width="1576.0" height="36.4" rx="3" fill="var(--you-bg)"/>
+<polygon points="21.0,1097.9 29.1,1106.0 21.0,1114.1 12.9,1106.0" fill="var(--you)"/>
+<text x="42.0" y="1112.0" class="m fg3" text-anchor="start">#2011</text>
+<text x="140.0" y="1112.0" class="m fg3" text-anchor="start">17:18</text>
+<text x="238.0" y="1112.0" class="m fg2" text-anchor="start">blocked </text>
+<text x="350.0" y="1112.0" class="m fg" text-anchor="start">mus-61 · read_password: D3 or D5?</text>
+<text x="1092.0" y="1112.0" class="m fg3" text-anchor="start">pushed · relayed by mac:alancruz-ad</text>
+<rect x="10.0" y="1126.4" width="1576.0" height="36.4" rx="3" fill="var(--you-bg)"/>
+<polygon points="21.0,1134.3 29.1,1142.4 21.0,1150.5 12.9,1142.4" fill="var(--you)"/>
+<text x="42.0" y="1148.4" class="m fg3" text-anchor="start">#1990</text>
+<text x="140.0" y="1148.4" class="m fg3" text-anchor="start">16:41</text>
+<text x="238.0" y="1148.4" class="m fg2" text-anchor="start">blocked </text>
+<text x="350.0" y="1148.4" class="m fg" text-anchor="start">uwb-142 · anchor heights needed</text>
+<text x="1498.0" y="1148.4" class="m fg3" text-anchor="start">pushed</text>
+<circle cx="21.0" cy="1178.8" r="2.9250000000000003" fill="var(--fg3)"/>
+<text x="42.0" y="1184.8" class="m fg3" text-anchor="start">#1951</text>
+<text x="140.0" y="1184.8" class="m fg3" text-anchor="start">15:24</text>
+<text x="238.0" y="1184.8" class="m fg2" text-anchor="start">health  </text>
+<text x="350.0" y="1184.8" class="m fg" text-anchor="start">notifier_lag ok (was warn)</text>
+<text x="1218.0" y="1184.8" class="m fg3" text-anchor="start">record · paired with #1932</text>
+<polygon points="21.0,1207.4 28.8,1221.0 13.2,1221.0" fill="var(--warn)"/>
+<text x="42.0" y="1221.2" class="m fg3" text-anchor="start">#1932</text>
+<text x="140.0" y="1221.2" class="m fg3" text-anchor="start">15:10</text>
+<text x="238.0" y="1221.2" class="m fg2" text-anchor="start">health  </text>
+<text x="350.0" y="1221.2" class="m fg" text-anchor="start">notifier_lag warn: p95 22 s</text>
+<text x="1204.0" y="1221.2" class="m fg3" text-anchor="start">queued, then cleared itself</text>
+<polygon points="27.9,1254.5 23.9,1258.5 18.1,1258.5 14.1,1254.5 14.1,1248.7 18.1,1244.7 23.9,1244.7 27.9,1248.7" fill="var(--alarm)"/>
+<text x="42.0" y="1257.6" class="m fg3" text-anchor="start">#1902</text>
+<text x="140.0" y="1257.6" class="m fg3" text-anchor="start">11:20</text>
+<text x="238.0" y="1257.6" class="m fg2" text-anchor="start">group   </text>
+<text x="350.0" y="1257.6" class="m fg" text-anchor="start">CI red on main · 4 tasks blocked</text>
+<text x="1232.0" y="1257.6" class="m fg3" text-anchor="start">pushed once for 4 notices</text>
+<polygon points="21.0,1280.2 28.8,1293.8 13.2,1293.8" fill="var(--warn)"/>
+<text x="42.0" y="1294.0" class="m fg3" text-anchor="start">#1871</text>
+<text x="140.0" y="1294.0" class="m fg3" text-anchor="start">09:02</text>
+<text x="238.0" y="1294.0" class="m fg2" text-anchor="start">health  </text>
+<text x="350.0" y="1294.0" class="m fg" text-anchor="start">tailscale_keys warn (117 d)</text>
+<text x="1246.0" y="1294.0" class="m fg3" text-anchor="start">shelved to Mar 21 by you</text>
+<circle cx="1578.0" cy="1064.0" r="17" fill="var(--ann)"/>
+<text x="1578.0" y="1071.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700;">5</text>
+<line x1="1617.0" y1="490.0" x2="1617.0" y2="1554.0" stroke="var(--line)" stroke-width="1.5" stroke-linecap="butt"/>
+<text x="1638.0" y="510.0" class="m fg2 b" text-anchor="start">EVERY INBOX</text>
+<text x="1806.0" y="510.0" class="m fg3" text-anchor="start">muster_inbox_unread</text>
+<line x1="2086.0" y1="504.0" x2="2380.0" y2="504.0" stroke="var(--line)" stroke-width="1.5" stroke-linecap="butt"/>
+<text x="1638.0" y="552.0" class="m fg3 b" text-anchor="start">agent</text>
+<text x="2016.0" y="552.0" class="m fg3 b" text-anchor="start">unread</text>
+<text x="2128.0" y="552.0" class="m fg3 b" text-anchor="start">push</text>
+<text x="2240.0" y="552.0" class="m fg3 b" text-anchor="start">last push</text>
+<line x1="1638.0" y1="558.0" x2="2380.0" y2="558.0" stroke="var(--line2)" stroke-width="1.2" stroke-linecap="butt"/>
+<text x="1638.0" y="591.2" class="m you" text-anchor="start">mac:human</text>
+<text x="2044.0" y="591.2" class="m fg3" text-anchor="start">0</text>
+<text x="2128.0" y="591.2" class="m fg2" text-anchor="start">rex</text>
+<text x="2240.0" y="591.2" class="m fg2" text-anchor="start">ok 17:18</text>
+<text x="1638.0" y="627.6" class="m agent" text-anchor="start">mac:alancruz-ad</text>
+<text x="2044.0" y="627.6" class="m fg3" text-anchor="start">0</text>
+<text x="2128.0" y="627.6" class="m fg2" text-anchor="start">rex</text>
+<text x="2240.0" y="627.6" class="m fg2" text-anchor="start">ok 17:41</text>
+<text x="1638.0" y="664.0" class="m fg" text-anchor="start">mac:r4-notifier</text>
+<text x="2044.0" y="664.0" class="m fg3" text-anchor="start">0</text>
+<text x="2128.0" y="664.0" class="m fg2" text-anchor="start">rex</text>
+<text x="2240.0" y="664.0" class="m fg2" text-anchor="start">ok 15:23</text>
+<text x="1638.0" y="700.4" class="m fg" text-anchor="start">debian:k12-agents</text>
+<text x="2044.0" y="700.4" class="m fg3" text-anchor="start">0</text>
+<text x="2128.0" y="700.4" class="m fg2" text-anchor="start">rex</text>
+<text x="2240.0" y="700.4" class="m fg2" text-anchor="start">ok 17:20</text>
+<text x="1638.0" y="736.8" class="m fg" text-anchor="start">mac:pr71-audit</text>
+<text x="2044.0" y="736.8" class="m fg3" text-anchor="start">0</text>
+<text x="2128.0" y="736.8" class="m fg2" text-anchor="start">rex</text>
+<text x="2240.0" y="736.8" class="m fg2" text-anchor="start">—</text>
+<text x="1638.0" y="773.2" class="m fg" text-anchor="start">mac:uwb-fw-ota</text>
+<text x="2044.0" y="773.2" class="m fg" text-anchor="start">2</text>
+<text x="2128.0" y="773.2" class="m fg2" text-anchor="start">rex</text>
+<text x="2240.0" y="773.2" class="m warn" text-anchor="start">fail 17:31</text>
+<text x="1638.0" y="809.6" class="m fg" text-anchor="start">debian:d6-peer-modes</text>
+<text x="2044.0" y="809.6" class="m fg3" text-anchor="start">0</text>
+<text x="2128.0" y="809.6" class="m fg2" text-anchor="start">rex</text>
+<text x="2240.0" y="809.6" class="m fg2" text-anchor="start">ok 16:02</text>
+<text x="1638.0" y="846.0" class="m fg" text-anchor="start">debian:codex-c4-run</text>
+<text x="2044.0" y="846.0" class="m fg" text-anchor="start">1</text>
+<text x="2128.0" y="846.0" class="m fg2" text-anchor="start">none</text>
+<text x="2240.0" y="846.0" class="m fg2" text-anchor="start">watcher</text>
+<text x="1638.0" y="882.4" class="m fg" text-anchor="start">debian:pr59-audit-2</text>
+<text x="2044.0" y="882.4" class="m fg3" text-anchor="start">0</text>
+<text x="2128.0" y="882.4" class="m fg2" text-anchor="start">rex</text>
+<text x="2240.0" y="882.4" class="m fg2" text-anchor="start">ok 17:16</text>
+<text x="1638.0" y="918.8" class="m fg" text-anchor="start">debian:gfs-walk-timing</text>
+<text x="2044.0" y="918.8" class="m fg3" text-anchor="start">0</text>
+<text x="2128.0" y="918.8" class="m fg2" text-anchor="start">rex</text>
+<text x="2240.0" y="918.8" class="m fg2" text-anchor="start">ok 17:41</text>
+<text x="1638.0" y="966.4" class="m fg2" text-anchor="start">uwb-fw-ota: 2 unread and a failed push:</text>
+<text x="1638.0" y="994.4" class="m warn" text-anchor="start">its lease warnings are not reaching it</text>
+<circle cx="2376.0" cy="504.0" r="17" fill="var(--ann)"/>
+<text x="2376.0" y="511.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700;">6</text>
+<text x="1638.0" y="1070.0" class="m fg2 b" text-anchor="start">SHELVED AND SCHEDULED</text>
+<line x1="1946.0" y1="1064.0" x2="2380.0" y2="1064.0" stroke="var(--line)" stroke-width="1.5" stroke-linecap="butt"/>
+<polygon points="1645.0,1098.2 1652.8,1111.8 1637.2,1111.8" fill="var(--fg3)"/>
+<text x="1666.0" y="1112.0" class="m fg" text-anchor="start">tailscale_keys       </text>
+<text x="1960.0" y="1112.0" class="m fg2" text-anchor="start">until Mar 21  </text>
+<text x="2156.0" y="1112.0" class="m fg3" text-anchor="start">you, 09:04</text>
+<circle cx="1645.0" cy="1142.4" r="6.5" fill="none" stroke="var(--fg2)" stroke-width="2"/>
+<path d="M1645.0,1138.4 L1645.0,1142.4 L1648.5,1142.4" fill="none" stroke="var(--fg2)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="1666.0" y="1148.4" class="m fg" text-anchor="start">health watch lapses  </text>
+<text x="1960.0" y="1148.4" class="m fg2" text-anchor="start">remind 18:50  </text>
+<text x="2156.0" y="1148.4" class="m fg3" text-anchor="start">you, 13:05</text>
+<circle cx="1645.0" cy="1178.8" r="6.5" fill="none" stroke="var(--fg2)" stroke-width="2"/>
+<path d="M1645.0,1174.8 L1645.0,1178.8 L1648.5,1178.8" fill="none" stroke="var(--fg2)" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="1666.0" y="1184.8" class="m fg" text-anchor="start">uwb-150 field test   </text>
+<text x="1960.0" y="1184.8" class="m fg2" text-anchor="start">Dec 10 08:00  </text>
+<text x="2156.0" y="1184.8" class="m fg3" text-anchor="start">deferral</text>
+<text x="1638.0" y="1229.6" class="m fg3" text-anchor="start">shelving expires and records who did it</text>
+<text x="1638.0" y="1257.6" class="m fg3" text-anchor="start">(ISA-18.2); v1 keeps it in the UI, local</text>
+<circle cx="2376.0" cy="1064.0" r="17" fill="var(--ann)"/>
+<text x="2376.0" y="1071.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700;">7</text>
+<text x="14.0" y="1364.0" class="m fg2 b" text-anchor="start">SNOOZE TO ACTIVITY</text>
+<line x1="280.0" y1="1358.0" x2="1582.0" y2="1358.0" stroke="var(--line)" stroke-width="1.5" stroke-linecap="butt"/>
+<text x="14.0" y="1403.2" class="m fg b" text-anchor="start">h</text>
+<text x="28.0" y="1403.2" class="m fg2" text-anchor="start"> on a queued item hides it until it changes (a note, a new blocker, a close) or a time, </text>
+<text x="1260.0" y="1403.2" class="m fg" text-anchor="start">whichever comes first</text>
+<text x="14.0" y="1431.2" class="m fg3" text-anchor="start">as Linear&#x27;s snooze does; the item returns with the change marked, so you resume where it moved</text>
+<text x="14.0" y="1476.0" class="m fg2 b" text-anchor="start">NEGOTIATED, NOT IMMEDIATE</text>
+<line x1="378.0" y1="1470.0" x2="1582.0" y2="1470.0" stroke="var(--line)" stroke-width="1.5" stroke-linecap="butt"/>
+<text x="14.0" y="1515.2" class="m fg2" text-anchor="start">QUEUE items never take focus: they wait in the attention line until a break you choose </text>
+<text x="1232.0" y="1515.2" class="m fg3" text-anchor="start">(McFarlane; Iqbal &amp; Bailey)</text>
+<circle cx="1578.0" cy="1358.0" r="17" fill="var(--ann)"/>
+<text x="1578.0" y="1365.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700;">8</text>
+</svg>
+<text x="48" y="1846" class="s ann" style="font-size:22px;font-weight:700;letter-spacing:1.5px">NOTES</text>
+<circle cx="65.0" cy="1887" r="17" fill="var(--ann)"/>
+<text x="65.0" y="1894.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700">1</text>
+<text x="98.0" y="1896" class="s fg" style="font-size:26px;font-weight:700">The funnel is the promise</text>
+<text x="98.0" y="1929" class="s fg2" style="font-size:25px">1,284 events became 2 interruptions. Showing the funnel</text>
+<text x="98.0" y="1962" class="s fg2" style="font-size:25px">makes the system&#x27;s filtering visible and auditable: the</text>
+<text x="98.0" y="1995" class="s fg2" style="font-size:25px">human can see what was kept from them and why, which is</text>
+<text x="98.0" y="2028" class="s fg2" style="font-size:25px">what makes an empty queue trustworthy.</text>
+<circle cx="65.0" cy="2095" r="17" fill="var(--ann)"/>
+<text x="65.0" y="2102.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700">2</text>
+<text x="98.0" y="2104" class="s fg" style="font-size:26px;font-weight:700">An attention budget</text>
+<text x="98.0" y="2137" class="s fg2" style="font-size:25px">Interrupts per hour against a ceiling the human sets, the</text>
+<text x="98.0" y="2170" class="s fg2" style="font-size:25px">priority mix against EEMUA 191&#x27;s 5/15/80, floods grouped</text>
+<text x="98.0" y="2203" class="s fg2" style="font-size:25px">(more than 10 in 10 min) and chattering checks held as</text>
+<text x="98.0" y="2236" class="s fg2" style="font-size:25px">one. Measured the way alarm management measures</text>
+<text x="98.0" y="2269" class="s fg2" style="font-size:25px">operators.</text>
+<circle cx="65.0" cy="2336" r="17" fill="var(--ann)"/>
+<text x="65.0" y="2343.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700">3</text>
+<text x="98.0" y="2345" class="s fg" style="font-size:26px;font-weight:700">Rationalization, as a table</text>
+<text x="98.0" y="2378" class="s fg2" style="font-size:25px">ISA-18.2&#x27;s rule: each kind has a cause, a first</text>
+<text x="98.0" y="2411" class="s fg2" style="font-size:25px">responder, a condition for reaching the human, and the</text>
+<text x="98.0" y="2444" class="s fg2" style="font-size:25px">response expected. A kind with no human response never</text>
+<text x="98.0" y="2477" class="s fg2" style="font-size:25px">reaches the human. Two rules are the UI&#x27;s own: the</text>
+<text x="98.0" y="2510" class="s fg2" style="font-size:25px">orchestrator going silent, and the stream lost.</text>
+<circle cx="881.0" cy="1887" r="17" fill="var(--ann)"/>
+<text x="881.0" y="1894.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700">4</text>
+<text x="914.0" y="1896" class="s fg" style="font-size:26px;font-weight:700">Four tiers</text>
+<text x="914.0" y="1929" class="s fg2" style="font-size:25px">Interrupt (pushed now), Queue (waits in the attention</text>
+<text x="914.0" y="1962" class="s fg2" style="font-size:25px">line), Ambient (strips, vitals), Record (debrief only).</text>
+<text x="914.0" y="1995" class="s fg2" style="font-size:25px">The tier is a rule&#x27;s output, shown on every item, so the</text>
+<text x="914.0" y="2028" class="s fg2" style="font-size:25px">human learns the rules from what they see.</text>
+<circle cx="881.0" cy="2095" r="17" fill="var(--ann)"/>
+<text x="881.0" y="2102.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700">5</text>
+<text x="914.0" y="2104" class="s fg" style="font-size:26px;font-weight:700">The human&#x27;s own inbox</text>
+<text x="914.0" y="2137" class="s fg2" style="font-size:25px">The human is mac:human in Muster: a subscriber with a</text>
+<text x="914.0" y="2170" class="s fg2" style="font-size:25px">read position. Each notice shows its tier and how it was</text>
+<text x="914.0" y="2203" class="s fg2" style="font-size:25px">delivered or why it was held (relayed, paired with a</text>
+<text x="914.0" y="2236" class="s fg2" style="font-size:25px">recovery, grouped, shelved).</text>
+<circle cx="881.0" cy="2303" r="17" fill="var(--ann)"/>
+<text x="881.0" y="2310.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700">6</text>
+<text x="914.0" y="2312" class="s fg" style="font-size:26px;font-weight:700">Every inbox, for the supervisor</text>
+<text x="914.0" y="2345" class="s fg2" style="font-size:25px">Unread counts and push results for each agent</text>
+<text x="914.0" y="2378" class="s fg2" style="font-size:25px">(muster_inbox_unread, muster_pushes_total). Here it finds</text>
+<text x="914.0" y="2411" class="s fg2" style="font-size:25px">a real problem: uwb-fw-ota&#x27;s warnings are not reaching</text>
+<text x="914.0" y="2444" class="s fg2" style="font-size:25px">it, which explains its stopped renewals in 01.</text>
+<circle cx="1697.0" cy="1887" r="17" fill="var(--ann)"/>
+<text x="1697.0" y="1894.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700">7</text>
+<text x="1730.0" y="1896" class="s fg" style="font-size:26px;font-weight:700">Shelving expires</text>
+<text x="1730.0" y="1929" class="s fg2" style="font-size:25px">Shelved and scheduled items with until-when and by whom.</text>
+<text x="1730.0" y="1962" class="s fg2" style="font-size:25px">A shelf never lasts forever; in v1 it is local UI state,</text>
+<text x="1730.0" y="1995" class="s fg2" style="font-size:25px">later a server-side rule so the orchestrator honours it</text>
+<text x="1730.0" y="2028" class="s fg2" style="font-size:25px">too.</text>
+<circle cx="1697.0" cy="2095" r="17" fill="var(--ann)"/>
+<text x="1697.0" y="2102.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700">8</text>
+<text x="1730.0" y="2104" class="s fg" style="font-size:26px;font-weight:700">Snooze to activity; negotiated interruptions</text>
+<text x="1730.0" y="2137" class="s fg2" style="font-size:25px">Snoozing hides an item until it changes or a time passes</text>
+<text x="1730.0" y="2170" class="s fg2" style="font-size:25px">(Linear). Queued items never steal focus; only the</text>
+<text x="1730.0" y="2203" class="s fg2" style="font-size:25px">INTERRUPT rules push, matching the interruption</text>
+<text x="1730.0" y="2236" class="s fg2" style="font-size:25px">research&#x27;s best overall method.</text>
+</svg>

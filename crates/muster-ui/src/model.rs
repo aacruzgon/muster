@@ -1,0 +1,759 @@
+//! What the screens show, worked out from a snapshot and a moment: the display
+//! statuses a supervisor reasons with (docs/ui/DESIGN.md, section 3), what needs the
+//! human, the agents' strips, the horizon, the board, the checks and the vitals.
+//! Everything here is derived from the API's answers; what the API can't give yet is
+//! absent, and the screens say so.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use jiff::tz::TimeZone;
+use jiff::{SignedDuration, Timestamp};
+use muster_api::{CheckLevel, LinkView, NoteView, TaskDetail, TaskView};
+use muster_core::{AgentId, BlockedOn, LinkKind, Outcome, ProjectKey, Status, TaskId};
+
+use crate::metrics::Scrape;
+use crate::snapshot::{Snapshot, VitalSample};
+
+/// How old an answer may be before the UI stops vouching for it (DESIGN.md, P2).
+pub const STALE_AFTER: SignedDuration = SignedDuration::from_secs(30);
+
+/// The default lease (docs/cli-and-api.md, `--lease 15m`): a full lease ring.
+pub const LEASE: SignedDuration = SignedDuration::from_mins(15);
+
+/// How long a claim may go without a note before its strip is tinted as quiet.
+pub const QUIET_AFTER: SignedDuration = SignedDuration::from_mins(30);
+
+/// A lease closer than this to its end is news: on the horizon, and a warn ring.
+pub const LEASE_WARN: SignedDuration = SignedDuration::from_mins(3);
+
+/// How far ahead the horizon looks.
+pub const HORIZON: SignedDuration = SignedDuration::from_hours(3);
+
+/// How far back "recorded" looks.
+pub const RECENT: SignedDuration = SignedDuration::from_hours(2);
+
+/// The states a supervisor reasons with, each derived from the record (DESIGN.md,
+/// section 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Display {
+    /// Closed.
+    Closed,
+    /// Claimed and in progress.
+    Claimed,
+    /// Ready: the server's readiness rule.
+    Ready,
+    /// Open with an open blocker.
+    Waiting,
+    /// Open with a deferral in the future.
+    Deferred,
+    /// Blocked on a task or something external.
+    Blocked,
+    /// Blocked on a person: waits on the human.
+    OnYou,
+}
+
+impl Display {
+    /// The status's shape, so it reads in grayscale and as text (P3).
+    pub const fn glyph(self) -> char {
+        match self {
+            Self::Ready => '○',
+            Self::Waiting => '◌',
+            Self::Claimed => '◑',
+            Self::OnYou => '◆',
+            Self::Blocked => '■',
+            Self::Deferred => '◷',
+            Self::Closed => '✓',
+        }
+    }
+
+    /// Its name in the legend.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Ready => "ready",
+            Self::Waiting => "waiting",
+            Self::Claimed => "claimed",
+            Self::OnYou => "on you",
+            Self::Blocked => "blocked",
+            Self::Deferred => "deferred",
+            Self::Closed => "closed",
+        }
+    }
+}
+
+/// Whether the UI can vouch for what it shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Freshness {
+    /// The last read succeeded, this long ago.
+    Live {
+        /// The answer's age.
+        age: SignedDuration,
+    },
+    /// The last read failed, or is too old to vouch for.
+    CannotVouch {
+        /// When every read last succeeded.
+        last_good: Option<Timestamp>,
+        /// What went wrong, in words.
+        why: String,
+    },
+}
+
+/// A task waiting on the human.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NeedsYou {
+    /// The task.
+    pub id: TaskId,
+    /// Its title.
+    pub title: String,
+    /// The block's reason: the question, in the agent's words.
+    pub question: String,
+    /// The agent that held it last, which blocked it, when the record says.
+    pub asked_by: Option<AgentId>,
+    /// Since when.
+    pub since: Timestamp,
+    /// The open tasks it blocks.
+    pub holding: Vec<TaskId>,
+}
+
+/// One agent's flight strip: its claim and what it has said.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Strip {
+    /// The holder.
+    pub agent: AgentId,
+    /// The task.
+    pub task: TaskId,
+    /// Its title.
+    pub title: String,
+    /// When the claim began.
+    pub claimed_at: Timestamp,
+    /// When the lease ends unless renewed.
+    pub lease_until: Timestamp,
+    /// The task's notes since the claim began, oldest first.
+    pub notes: Vec<NoteView>,
+    /// What needs a look, if anything.
+    pub attention: Attention,
+}
+
+/// Why a strip is tinted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Attention {
+    /// The lease ran out.
+    Expired,
+    /// The lease ends within the warn time.
+    LeaseEnding,
+    /// No note for [`QUIET_AFTER`]: quiet is not idle, but worth seeing.
+    Quiet,
+    /// Nothing.
+    None,
+}
+
+/// Something the horizon knows will happen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Coming {
+    /// When.
+    pub at: Timestamp,
+    /// What, in a few words.
+    pub what: String,
+    /// More, in a few words.
+    pub detail: String,
+    /// Whether it needs a look.
+    pub kind: ComingKind,
+}
+
+/// How a horizon item is drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComingKind {
+    /// Waits on the human.
+    You,
+    /// A lease that ends soon.
+    Warn,
+    /// Plain.
+    Plain,
+}
+
+/// One project's row on the board.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoardRow {
+    /// The project.
+    pub project: ProjectKey,
+    /// Its tasks by display status.
+    pub counts: BTreeMap<Display, u32>,
+}
+
+impl BoardRow {
+    /// How many tasks it has.
+    pub fn total(&self) -> u32 {
+        self.counts.values().sum()
+    }
+
+    /// How many are in `display`.
+    pub fn count(&self, display: Display) -> u32 {
+        self.counts.get(&display).copied().unwrap_or(0)
+    }
+}
+
+/// Something recorded lately, from the tasks' own times.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Recorded {
+    /// When.
+    pub at: Timestamp,
+    /// The verb.
+    pub verb: &'static str,
+    /// The rest.
+    pub what: String,
+}
+
+/// A check, the server's or the UI's own, by name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Check {
+    /// Its name in words.
+    pub name: String,
+    /// How it came out.
+    pub level: CheckLevel,
+    /// What it found.
+    pub detail: String,
+}
+
+/// The vitals from `/metrics`, since `musterd` started.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Vitals {
+    /// p95 of `ready` and `show`, ms.
+    pub read_p95_ms: Option<f64>,
+    /// p95 of `claim` and `close`, ms.
+    pub write_p95_ms: Option<f64>,
+    /// Each process's working set and limit, bytes.
+    pub memory: Vec<(String, f64, Option<f64>)>,
+    /// Renewals.
+    pub renewals: Option<f64>,
+    /// Expiries.
+    pub expiries: Option<f64>,
+    /// Commit conflicts.
+    pub conflicts: Option<f64>,
+    /// Store calls past the deadline.
+    pub deadline: Option<f64>,
+    /// Requests served.
+    pub requests: Option<f64>,
+    /// When the reaper last passed.
+    pub reaper_at: Option<Timestamp>,
+    /// When the newest passed export was made.
+    pub export_at: Option<Timestamp>,
+    /// When the newest restore test passed.
+    pub restore_at: Option<Timestamp>,
+    /// The notifier's lag p95, s: present once the notifier exports it.
+    pub notifier_lag_p95_s: Option<f64>,
+    /// Notices by kind: present once the notifier exports them.
+    pub notices: Vec<(String, f64)>,
+    /// Pushes by target: present once push exports them.
+    pub pushes: Vec<(String, f64)>,
+}
+
+/// The board's counts across projects.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Counts {
+    /// Agents holding a claim.
+    pub working: usize,
+    /// Ready tasks.
+    pub ready: usize,
+    /// Claimed tasks.
+    pub claimed: usize,
+    /// Blocked tasks, on a person or not.
+    pub blocked: usize,
+    /// Blocked on a person.
+    pub on_you: usize,
+    /// Deferred tasks.
+    pub deferred: usize,
+    /// Closed today, in the screen's time zone.
+    pub closed_today: usize,
+}
+
+/// Everything the screens show, worked out once per snapshot.
+#[derive(Debug)]
+pub struct Model<'a> {
+    /// The answers.
+    pub snapshot: &'a Snapshot,
+    /// The screens' "now".
+    pub now: Timestamp,
+    /// The time zone clock times are shown in.
+    pub tz: TimeZone,
+    /// Whether the UI can vouch.
+    pub freshness: Freshness,
+    /// The counts.
+    pub counts: Counts,
+    /// What waits on the human, most holding first.
+    pub needs_you: Vec<NeedsYou>,
+    /// The agents' strips, the ones needing a look first.
+    pub strips: Vec<Strip>,
+    /// What will happen in the next [`HORIZON`].
+    pub horizon: Vec<Coming>,
+    /// The board.
+    pub board: Vec<BoardRow>,
+    /// What was recorded in the last [`RECENT`].
+    pub recorded: Vec<Recorded>,
+    /// Every check: the UI's own two, then the server's.
+    pub checks: Vec<Check>,
+    /// The vitals.
+    pub vitals: Vitals,
+    /// The vitals sampled while open.
+    pub samples: &'a [VitalSample],
+}
+
+impl<'a> Model<'a> {
+    /// Works out the screens' facts from `snapshot` as of `now`: the snapshot's own
+    /// `taken_at` for a PNG, the clock in a pane, so ages keep counting between reads.
+    pub fn new(snapshot: &'a Snapshot, now: Timestamp, tz: TimeZone) -> Self {
+        let ready: BTreeSet<&TaskId> = snapshot.ready.iter().collect();
+        let display = |t: &TaskView| display(t, &ready, now);
+        let details: BTreeMap<&TaskId, &TaskDetail> =
+            snapshot.details.iter().map(|d| (&d.task.id, d)).collect();
+        let open: BTreeSet<&TaskId> = snapshot
+            .tasks
+            .iter()
+            .filter(|t| t.status != Status::Closed)
+            .map(|t| &t.id)
+            .collect();
+
+        let mut needs_you: Vec<NeedsYou> = snapshot
+            .tasks
+            .iter()
+            .filter(|t| display(t) == Display::OnYou)
+            .filter_map(|t| {
+                let blocked = t.blocked.as_ref()?;
+                let holding = details
+                    .get(&t.id)
+                    .map(|d| holds(&d.links, &t.id, &open))
+                    .unwrap_or_default();
+                Some(NeedsYou {
+                    id: t.id.clone(),
+                    title: t.title.as_str().to_owned(),
+                    question: blocked.reason.clone(),
+                    asked_by: t.last_claim.as_ref().map(|c| c.agent.clone()),
+                    since: blocked.since,
+                    holding,
+                })
+            })
+            .collect();
+        needs_you.sort_by(|a, b| {
+            b.holding
+                .len()
+                .cmp(&a.holding.len())
+                .then(a.since.cmp(&b.since))
+        });
+
+        let strips = strips(snapshot, &details, now);
+
+        let mut counts = Counts {
+            working: strips
+                .iter()
+                .map(|s| &s.agent)
+                .collect::<BTreeSet<_>>()
+                .len(),
+            ..Counts::default()
+        };
+        let today = now.to_zoned_datetime(tz.clone()).date();
+        for t in &snapshot.tasks {
+            match display(t) {
+                Display::Ready => counts.ready += 1,
+                Display::Claimed => counts.claimed += 1,
+                Display::OnYou => {
+                    counts.on_you += 1;
+                    counts.blocked += 1;
+                }
+                Display::Blocked => counts.blocked += 1,
+                Display::Deferred => counts.deferred += 1,
+                Display::Closed if t.updated_at.to_zoned_datetime(tz.clone()).date() == today => {
+                    counts.closed_today += 1;
+                }
+                Display::Closed | Display::Waiting => {}
+            }
+        }
+
+        let horizon = horizon(snapshot, &needs_you, now);
+        let board = board(snapshot, display);
+        let recorded = recorded(snapshot, now);
+        let checks = checks(snapshot);
+        let vitals = vitals(snapshot);
+        let freshness = freshness(snapshot, now);
+        Self {
+            snapshot,
+            now,
+            tz,
+            freshness,
+            counts,
+            needs_you,
+            strips,
+            horizon,
+            board,
+            recorded,
+            checks,
+            vitals,
+            samples: &snapshot.samples,
+        }
+    }
+
+    /// The count of checks at each level.
+    pub fn check_levels(&self) -> (usize, usize, usize) {
+        let n = |l: CheckLevel| self.checks.iter().filter(|c| c.level == l).count();
+        (n(CheckLevel::Ok), n(CheckLevel::Warn), n(CheckLevel::Fail))
+    }
+
+    /// `at` as a clock time in the screen's time zone, `HH:MM`.
+    pub fn clock(&self, at: Timestamp) -> String {
+        at.to_zoned_datetime(self.tz.clone())
+            .strftime("%H:%M")
+            .to_string()
+    }
+
+    /// `at` as a clock time with seconds.
+    pub fn clock_s(&self, at: Timestamp) -> String {
+        at.to_zoned_datetime(self.tz.clone())
+            .strftime("%H:%M:%S")
+            .to_string()
+    }
+
+    /// How long ago `at` was, short: `26m`, `1h04m`.
+    pub fn ago(&self, at: Timestamp) -> String {
+        short(self.now.duration_since(at))
+    }
+
+    /// The task's display status.
+    pub fn display_of(&self, task: &TaskView) -> Display {
+        let ready: BTreeSet<&TaskId> = self.snapshot.ready.iter().collect();
+        display(task, &ready, self.now)
+    }
+}
+
+/// One strip per claim, the ones needing a look first.
+fn strips(
+    snapshot: &Snapshot,
+    details: &BTreeMap<&TaskId, &TaskDetail>,
+    now: Timestamp,
+) -> Vec<Strip> {
+    let mut strips: Vec<Strip> = snapshot
+        .tasks
+        .iter()
+        .filter_map(|t| {
+            let claim = t.claim.as_ref()?;
+            let notes = details
+                .get(&t.id)
+                .and_then(|d| d.notes.clone())
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|n| n.created_at >= claim.claimed_at)
+                .collect::<Vec<_>>();
+            let last = notes
+                .last()
+                .map_or(claim.claimed_at, |n| n.created_at.max(claim.claimed_at));
+            let attention = if claim.lease_until <= now {
+                Attention::Expired
+            } else if claim.lease_until.duration_since(now) < LEASE_WARN {
+                Attention::LeaseEnding
+            } else if now.duration_since(last) >= QUIET_AFTER {
+                Attention::Quiet
+            } else {
+                Attention::None
+            };
+            Some(Strip {
+                agent: claim.agent.clone(),
+                task: t.id.clone(),
+                title: t.title.as_str().to_owned(),
+                claimed_at: claim.claimed_at,
+                lease_until: claim.lease_until,
+                notes,
+                attention,
+            })
+        })
+        .collect();
+    strips.sort_by(|a, b| {
+        a.attention
+            .cmp(&b.attention)
+            .then(a.lease_until.cmp(&b.lease_until))
+    });
+    strips
+}
+
+/// A task's display status.
+pub fn display(task: &TaskView, ready: &BTreeSet<&TaskId>, now: Timestamp) -> Display {
+    match task.status.known() {
+        Some(Status::Closed) => Display::Closed,
+        Some(Status::InProgress) => Display::Claimed,
+        Some(Status::Blocked) => {
+            if task
+                .blocked
+                .as_ref()
+                .is_some_and(|b| b.on == BlockedOn::Person)
+            {
+                Display::OnYou
+            } else {
+                Display::Blocked
+            }
+        }
+        Some(Status::Open) if task.defer_until.is_some_and(|d| d > now) => Display::Deferred,
+        Some(Status::Open) if ready.contains(&task.id) => Display::Ready,
+        // An open task the server doesn't call ready waits on something; a status this
+        // build doesn't know is shown as waiting too, never as ready.
+        _ => Display::Waiting,
+    }
+}
+
+/// The open tasks `id` blocks.
+fn holds(links: &[LinkView], id: &TaskId, open: &BTreeSet<&TaskId>) -> Vec<TaskId> {
+    links
+        .iter()
+        .filter(|l| l.kind == LinkKind::Blocks && &l.from == id && open.contains(&l.to))
+        .map(|l| l.to.clone())
+        .collect()
+}
+
+fn freshness(snapshot: &Snapshot, now: Timestamp) -> Freshness {
+    match (&snapshot.failure, snapshot.answered_at) {
+        (Some(why), last_good) => Freshness::CannotVouch {
+            last_good,
+            why: why.clone(),
+        },
+        (None, None) => Freshness::CannotVouch {
+            last_good: None,
+            why: "no answer yet".to_owned(),
+        },
+        (None, Some(at)) => {
+            let age = now.duration_since(at);
+            if age > STALE_AFTER {
+                Freshness::CannotVouch {
+                    last_good: Some(at),
+                    why: format!("no answer for {}", short(age)),
+                }
+            } else {
+                Freshness::Live { age }
+            }
+        }
+    }
+}
+
+fn horizon(snapshot: &Snapshot, needs_you: &[NeedsYou], now: Timestamp) -> Vec<Coming> {
+    let until = now.saturating_add(HORIZON).unwrap_or(now);
+    let mut out = Vec::new();
+    if !needs_you.is_empty() {
+        out.push(Coming {
+            at: now,
+            what: format!("{} need you", needs_you.len()),
+            detail: "answer, or they wait".to_owned(),
+            kind: ComingKind::You,
+        });
+    }
+    for t in &snapshot.tasks {
+        // A lease is renewed every few minutes, so only one about to lapse is news.
+        if let Some(c) = &t.claim
+            && c.lease_until > now
+            && c.lease_until.duration_since(now) < LEASE_WARN
+        {
+            out.push(Coming {
+                at: c.lease_until,
+                what: format!("{} lease ends", t.id),
+                detail: format!("{} · unless renewed", c.agent),
+                kind: ComingKind::Warn,
+            });
+        }
+        if t.status == Status::Open
+            && let Some(d) = t.defer_until
+            && d > now
+            && d <= until
+        {
+            out.push(Coming {
+                at: d,
+                what: format!("{} deferral ends", t.id),
+                detail: t.title.as_str().to_owned(),
+                kind: ComingKind::Plain,
+            });
+        }
+    }
+    out.sort_by_key(|c| c.at);
+    out
+}
+
+fn board(snapshot: &Snapshot, display: impl Fn(&TaskView) -> Display) -> Vec<BoardRow> {
+    let mut rows: BTreeMap<ProjectKey, BTreeMap<Display, u32>> = snapshot
+        .projects
+        .iter()
+        .map(|p| (p.key.clone(), BTreeMap::new()))
+        .collect();
+    for t in &snapshot.tasks {
+        *rows
+            .entry(t.id.project.clone())
+            .or_default()
+            .entry(display(t))
+            .or_default() += 1;
+    }
+    rows.into_iter()
+        .filter(|(_, c)| !c.is_empty())
+        .map(|(project, counts)| BoardRow { project, counts })
+        .collect()
+}
+
+fn recorded(snapshot: &Snapshot, now: Timestamp) -> Vec<Recorded> {
+    let since = now.saturating_sub(RECENT).unwrap_or(now);
+    let mut out = Vec::new();
+    for t in &snapshot.tasks {
+        if t.status == Status::Closed && t.updated_at >= since {
+            let how = match t.outcome.as_ref().and_then(|o| o.known()) {
+                Some(Outcome::Done) | None => String::new(),
+                Some(Outcome::Wontfix) => " · won't fix".to_owned(),
+                Some(Outcome::Duplicate) => " · duplicate".to_owned(),
+                Some(Outcome::Superseded) => " · superseded".to_owned(),
+                Some(_) => " · other".to_owned(),
+            };
+            out.push(Recorded {
+                at: t.updated_at,
+                verb: "closed",
+                what: format!("{}{how}", t.id),
+            });
+        }
+        if let Some(c) = &t.claim
+            && c.claimed_at >= since
+        {
+            out.push(Recorded {
+                at: c.claimed_at,
+                verb: "claimed",
+                what: format!("{} by {}", t.id, c.agent),
+            });
+        }
+        if let Some(b) = &t.blocked
+            && b.since >= since
+        {
+            out.push(Recorded {
+                at: b.since,
+                verb: "blocked",
+                what: format!("{} on {}", t.id, blocked_on(&b.on)),
+            });
+        }
+    }
+    out.sort_by_key(|r| std::cmp::Reverse(r.at));
+    out
+}
+
+fn blocked_on(on: &muster_api::Growing<BlockedOn>) -> &str {
+    match on {
+        muster_api::Growing::Known(BlockedOn::Person) => "a person",
+        muster_api::Growing::Known(BlockedOn::Task) => "a task",
+        muster_api::Growing::Known(BlockedOn::External) => "something external",
+        muster_api::Growing::Known(_) => "something",
+        muster_api::Growing::Unknown(s) => s.as_str(),
+    }
+}
+
+fn checks(snapshot: &Snapshot) -> Vec<Check> {
+    let mut out = vec![Check {
+        name: "reachable".to_owned(),
+        level: if snapshot.failure.is_none() && snapshot.answered_at.is_some() {
+            CheckLevel::Ok
+        } else {
+            CheckLevel::Fail
+        },
+        detail: snapshot.status.as_ref().map_or_else(
+            || "no answer".to_owned(),
+            |s| format!("musterd {}, API v{}", s.server_version, s.api_version),
+        ),
+    }];
+    if let (Some(status), Some(at)) = (&snapshot.status, snapshot.answered_at) {
+        let skew = status.now.duration_since(at).abs();
+        out.push(Check {
+            name: "clock skew".to_owned(),
+            level: if skew > SignedDuration::from_secs(2) {
+                CheckLevel::Warn
+            } else {
+                CheckLevel::Ok
+            },
+            detail: format!("{} between this host and musterd", short(skew)),
+        });
+    }
+    if let Some(doctor) = &snapshot.doctor {
+        out.extend(doctor.checks.iter().map(|c| Check {
+            name: check_name(&c.check),
+            level: c.level,
+            detail: c.detail.clone(),
+        }));
+    }
+    out
+}
+
+/// A doctor check's name in words: `stale_claims` is "stale claims".
+pub fn check_name(check: &muster_api::Growing<muster_api::DoctorCheck>) -> String {
+    let wire = match check {
+        muster_api::Growing::Known(c) => serde_json::to_value(c)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_default(),
+        muster_api::Growing::Unknown(s) => s.clone(),
+    };
+    wire.replace('_', " ").replace("p7", "P7")
+}
+
+fn vitals(snapshot: &Snapshot) -> Vitals {
+    let Some(text) = snapshot.metrics.as_deref() else {
+        return Vitals::default();
+    };
+    let s = Scrape::parse(text);
+    let at = |name: &str| {
+        s.sum(name)
+            .and_then(|secs| Timestamp::from_second(secs_whole(secs)).ok())
+    };
+    let limits = s.by_label("muster_memory_limit_bytes", "process");
+    let memory = s
+        .by_label("muster_memory_working_set_bytes", "process")
+        .into_iter()
+        .map(|(p, used)| {
+            let limit = limits.iter().find(|(q, _)| *q == p).map(|(_, l)| *l);
+            (p, used, limit)
+        })
+        .collect();
+    let sample = snapshot.sample();
+    Vitals {
+        read_p95_ms: sample.read_p95_ms,
+        write_p95_ms: sample.write_p95_ms,
+        memory,
+        renewals: s.sum("muster_lease_renewals_total"),
+        expiries: s.sum("muster_lease_expiries_total"),
+        conflicts: s.sum("muster_store_conflicts_total"),
+        deadline: s.sum("muster_store_deadline_exceeded_total"),
+        requests: s.sum("muster_requests_total"),
+        reaper_at: at("muster_reaper_last_success_timestamp_seconds"),
+        export_at: at("muster_backup_last_export_timestamp_seconds"),
+        restore_at: at("muster_backup_last_restore_test_timestamp_seconds"),
+        notifier_lag_p95_s: s.quantile("muster_notifier_lag_seconds", "", &[], 0.95),
+        notices: s.by_label("muster_notices_total", "kind"),
+        pushes: s.by_label("muster_pushes_total", "target"),
+    }
+}
+
+/// Whole seconds of a gauge that holds a Unix time, rounded down.
+fn secs_whole(secs: f64) -> i64 {
+    // A Unix time in seconds fits an i64 many times over; a value past that is no
+    // time at all, and parses as none.
+    format!("{:.0}", secs.floor()).parse().unwrap_or(i64::MAX)
+}
+
+/// A duration, short: `2 s`, `26m`, `1h04m`, `3 d`.
+pub fn short(d: SignedDuration) -> String {
+    let secs = d.as_secs().abs();
+    let sign = if d.is_negative() { "-" } else { "" };
+    if secs < 60 {
+        format!("{sign}{secs} s")
+    } else if secs < 3600 {
+        format!("{sign}{}m", secs / 60)
+    } else if secs < 86_400 {
+        format!("{sign}{}h{:02}m", secs / 3600, (secs % 3600) / 60)
+    } else {
+        format!("{sign}{} d", secs / 86_400)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::short;
+    use jiff::SignedDuration;
+
+    #[test]
+    fn durations_read_short() {
+        assert_eq!(short(SignedDuration::from_secs(2)), "2 s");
+        assert_eq!(short(SignedDuration::from_mins(26)), "26m");
+        assert_eq!(short(SignedDuration::from_mins(64)), "1h04m");
+        assert_eq!(short(SignedDuration::from_hours(80)), "3 d");
+    }
+}

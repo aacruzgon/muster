@@ -1,0 +1,325 @@
+//! The overview's narrow form (wireframe 11): one column, in the wide form's reading
+//! order, shorter. Below 60 columns or without kitty graphics it is text only, and it
+//! is the text twin of `@overview`: what an agent reads with `rex capture`.
+
+use muster_api::CheckLevel;
+use ratatui_core::layout::Rect;
+
+use super::{Screen, check_mark, chip, health_words, key_row, liveness, not_yet, section};
+use crate::canvas::{Canvas, Pen};
+use crate::graphic::{Graphic, Tone};
+use crate::model::{Attention, ComingKind, Display, Freshness, LEASE, Model, Strip, short};
+use crate::theme::Ink;
+
+/// The one column: where it starts, how wide it is, and the last row it may use.
+#[derive(Debug, Clone, Copy)]
+struct Column {
+    x: u16,
+    room: u16,
+    last: u16,
+}
+
+impl Column {
+    const fn end(self) -> u16 {
+        self.x + self.room
+    }
+}
+
+pub(super) fn draw(m: &Model<'_>, c: &mut Canvas) {
+    let col = Column {
+        x: 1,
+        room: c.width().saturating_sub(2),
+        last: c.height().saturating_sub(2),
+    };
+    chrome(m, c, col);
+    let mut y = stale(m, c, col, 3);
+    y = needs_you(m, c, col, y);
+    y = agents(m, c, col, y);
+    y = horizon(m, c, col, y);
+    y = vitals(m, c, col, y);
+    y = watching(m, c, col, y);
+    section(c, col.x, y, col.room, "SINCE YOU LEFT", &[]);
+    not_yet(c, col.x, y + 1, col.room, "needs your read position (R4)");
+    board(m, c, col, y + 3);
+    key_row(c, Screen::Narrow);
+}
+
+/// The tab row and the attention line, folded into two short rows.
+fn chrome(m: &Model<'_>, c: &mut Canvas, col: Column) {
+    let Column { x, .. } = col;
+    c.panel(Rect::new(0, 0, c.width(), 1), Ink::Panel);
+    let at = c.text(x, 0, "muster", Pen::bold(Ink::Fg));
+    chip(m, c, at + 2, 0);
+    let (dot, state, ink) = liveness(m);
+    let clock = m.clock(m.now);
+    let at = c.text_right(col.end(), 0, &clock, Pen::new(Ink::Fg));
+    let at = c.text_right(at.saturating_sub(1), 0, &state, Pen::new(ink));
+    c.text_right(at, 0, dot, Pen::new(ink));
+    let k = m.counts;
+    let at = c.spans(
+        x,
+        1,
+        &[
+            (&format!("{} working", k.working), Pen::new(Ink::Fg)),
+            (" · ", Pen::new(Ink::Fg3)),
+            (&format!("ready {}", k.ready), Pen::new(Ink::Fg)),
+            (" · ", Pen::new(Ink::Fg3)),
+            (&format!("blocked {}", k.blocked), Pen::new(Ink::Fg)),
+            (" · health ", Pen::new(Ink::Fg3)),
+        ],
+    );
+    health_words(m, c, at, 1);
+}
+
+/// The cannot-vouch lines, when the answers are old or failed.
+fn stale(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16) -> u16 {
+    let Freshness::CannotVouch { why, last_good } = &m.freshness else {
+        return y;
+    };
+    let head = format!("● can't confirm: {why}");
+    c.text_in(col.x, y, &head, col.room, Pen::bold(Ink::Alarm));
+    let then = last_good.map_or_else(
+        || "no good answer yet".to_owned(),
+        |at| format!("  last good {} · what follows is from then", m.clock(at)),
+    );
+    c.text_in(col.x, y + 1, &then, col.room, Pen::new(Ink::Fg2));
+    y + 3
+}
+
+fn needs_you(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16) -> u16 {
+    let Column { x, room, .. } = col;
+    if m.needs_you.is_empty() {
+        // As in the wide form: without a fresh answer, the calm is only that of the
+        // last good one.
+        let (head, ink) = if matches!(m.freshness, Freshness::Live { .. }) {
+            ("Nothing needs you.", Ink::Fg)
+        } else {
+            ("Nothing needed you then.", Ink::Fg3)
+        };
+        c.text_in(x, y, head, room, Pen::bold(ink));
+        let receipt = "0 blocked on a person · asks: not available yet";
+        c.text_in(x, y + 1, receipt, room, Pen::new(Ink::Fg3));
+        return y + 3;
+    }
+    let n = m.needs_you.len().to_string();
+    section(c, x, y, room, "NEEDS YOU", &[(&n, Pen::new(Ink::You))]);
+    let mut y = y + 1;
+    for item in &m.needs_you {
+        let at = c.spans(
+            x,
+            y,
+            &[
+                ("◆ ", Pen::new(Ink::You)),
+                (&item.id.to_string(), Pen::bold(Ink::Fg)),
+                (" blocked on you", Pen::new(Ink::You)),
+            ],
+        );
+        let age = m.ago(item.since);
+        c.text_right(col.end().max(at + 6), y, &age, Pen::new(Ink::You));
+        c.text_in(x + 2, y + 1, &item.question, room - 2, Pen::new(Ink::Fg));
+        let holds = if item.holding.is_empty() {
+            item.title.clone()
+        } else {
+            let ids: Vec<String> = item.holding.iter().map(ToString::to_string).collect();
+            format!("holds {}", ids.join(", "))
+        };
+        c.text_in(x + 2, y + 2, &holds, room - 2, Pen::new(Ink::Fg2));
+        y += 4;
+    }
+    y
+}
+
+fn agents(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16) -> u16 {
+    let n = m.strips.len().to_string();
+    section(c, col.x, y, col.room, "AGENTS", &[(&n, Pen::new(Ink::Fg3))]);
+    let mut y = y + 1;
+    for s in &m.strips {
+        if y + 2 >= col.last {
+            break;
+        }
+        strip(m, c, col, y, s);
+        y += 2;
+    }
+    let at = c.text(col.x, y, "first responder ", Pen::new(Ink::Fg3));
+    not_yet(c, at, y, col.end().saturating_sub(at), "");
+    y + 2
+}
+
+/// A strip in two lines: no machine prefix, a four-cell lease bar.
+fn strip(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16, s: &Strip) {
+    let Column { x, room, .. } = col;
+    let (tone, ink) = match s.attention {
+        Attention::Expired => (Tone::Alarm, Ink::Alarm),
+        Attention::LeaseEnding | Attention::Quiet => (Tone::Warn, Ink::Warn),
+        Attention::None => (Tone::Calm, Ink::Fg),
+    };
+    c.text(x, y, "◑", Pen::new(Ink::Fg2));
+    c.text_in(x + 2, y, s.agent.name(), 16, Pen::new(Ink::Fg));
+    c.text_in(x + 19, y, &s.task.to_string(), 9, Pen::new(Ink::Fg2));
+    let left = s.lease_until.duration_since(m.now);
+    let bar_x = col.end().saturating_sub(10);
+    c.mark(
+        Rect::new(bar_x, y, 4, 1),
+        Graphic::Lease {
+            left: (left.as_secs_f64() / LEASE.as_secs_f64()).clamp(0.0, 1.0),
+            tone,
+        },
+    );
+    let label = if left.is_negative() {
+        format!("-{}", short(left.abs()))
+    } else {
+        short(left)
+    };
+    let label_ink = if tone == Tone::Calm { Ink::Fg2 } else { ink };
+    c.text(bar_x + 5, y, &label, Pen::new(label_ink));
+    let held = short(m.now.duration_since(s.claimed_at));
+    let second = match s.attention {
+        Attention::Expired => "lease expired".to_owned(),
+        Attention::LeaseEnding => format!("working {held} · lease ending"),
+        Attention::Quiet => {
+            let last = s.notes.last().map_or(s.claimed_at, |n| n.created_at);
+            format!("quiet {}", short(m.now.duration_since(last)))
+        }
+        Attention::None => s.notes.last().map_or_else(
+            || format!("working {held}"),
+            |n| format!("working {held} · note {}", m.ago(n.created_at)),
+        ),
+    };
+    let second_ink = if s.attention == Attention::None {
+        Ink::Fg2
+    } else {
+        ink
+    };
+    c.text_in(x + 2, y + 1, &second, room - 2, Pen::new(second_ink));
+}
+
+fn horizon(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16) -> u16 {
+    section(c, col.x, y, col.room, "HORIZON", &[]);
+    let mut y = y + 1;
+    for h in m.horizon.iter().take(4) {
+        let ink = match h.kind {
+            ComingKind::You => Ink::You,
+            ComingKind::Warn => Ink::Warn,
+            ComingKind::Plain => Ink::Fg,
+        };
+        let when = if h.at == m.now {
+            "now  ".to_owned()
+        } else {
+            m.clock(h.at)
+        };
+        let at = c.text(col.x, y, &format!("{when:<6} "), Pen::new(Ink::Fg3));
+        c.text_in(at, y, &h.what, col.end().saturating_sub(at), Pen::new(ink));
+        y += 1;
+    }
+    if m.horizon.is_empty() {
+        c.text(
+            col.x,
+            y,
+            "nothing known in the next 3 h",
+            Pen::new(Ink::Fg3),
+        );
+        y += 1;
+    }
+    y + 1
+}
+
+/// A vital's label, value, limit, limit in words, and samples.
+type VitalRow<'a> = (&'a str, Option<f64>, f64, &'a str, Vec<f64>);
+
+fn vitals(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16) -> u16 {
+    let Column { x, room, .. } = col;
+    section(
+        c,
+        x,
+        y,
+        room,
+        "VITALS",
+        &[("gray = normal", Pen::new(Ink::Fg3))],
+    );
+    let mut y = y + 1;
+    let v = &m.vitals;
+    let rows: [VitalRow<'_>; 2] = [
+        (
+            "read p95",
+            v.read_p95_ms,
+            50.0,
+            "ms ≤ 50",
+            m.samples.iter().filter_map(|s| s.read_p95_ms).collect(),
+        ),
+        (
+            "write p95",
+            v.write_p95_ms,
+            100.0,
+            "ms ≤ 100",
+            m.samples.iter().filter_map(|s| s.write_p95_ms).collect(),
+        ),
+    ];
+    for (label, value, limit, unit, values) in rows {
+        c.mark(
+            Rect::new(x, y, 8, 1),
+            Graphic::Spark {
+                values,
+                top: Some(limit * 1.25),
+                band: Some((0.0, limit)),
+                target: Some(limit),
+                tone: Tone::Calm,
+            },
+        );
+        if let Some(val) = value {
+            let ink = if val > limit { Ink::Warn } else { Ink::Fg };
+            let text = format!("{label} {val:.0} {unit}");
+            c.text_in(x + 10, y, &text, room - 10, Pen::new(ink));
+        } else {
+            let at = c.text(x + 10, y, &format!("{label} "), Pen::new(Ink::Fg2));
+            not_yet(c, at, y, col.end().saturating_sub(at), "");
+        }
+        y += 1;
+    }
+    y + 1
+}
+
+fn watching(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16) -> u16 {
+    section(c, col.x, y, col.room, "WATCHING FOR YOU", &[]);
+    let y = y + 1;
+    let (answers, ink) = match &m.freshness {
+        Freshness::Live { age } => (format!("answers {}", short(*age)), Ink::Fg),
+        Freshness::CannotVouch { .. } => ("answers stale".to_owned(), Ink::Alarm),
+    };
+    let at = c.spans(
+        col.x,
+        y,
+        &[(&answers, Pen::new(ink)), (" · push ", Pen::new(Ink::Fg2))],
+    );
+    let at = c.text(at, y, "n/a", Pen::new(Ink::Fg3));
+    let at = c.text(at, y, " · health watch ", Pen::new(Ink::Fg2));
+    if let Some(ch) = m.checks.iter().find(|ch| ch.name == "health watch") {
+        let (mark, ink) = check_mark(ch.level);
+        let ink = if ch.level == CheckLevel::Ok {
+            Ink::Fg
+        } else {
+            ink
+        };
+        c.text(at, y, mark, Pen::new(ink));
+    } else {
+        c.text(at, y, "n/a", Pen::new(Ink::Fg3));
+    }
+    y + 2
+}
+
+fn board(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16) {
+    section(c, col.x, y, col.room, "BOARD", &[]);
+    for (y, row) in (y + 1..col.last).zip(&m.board) {
+        c.text_in(col.x, y, row.project.as_str(), 6, Pen::bold(Ink::Fg));
+        let closed = row.count(Display::Closed);
+        let label = format!("{closed}/{}", row.total());
+        let label_w = u16::try_from(label.len()).unwrap_or(9);
+        let bar_w = col.room.saturating_sub(8 + label_w + 1);
+        c.mark(
+            Rect::new(col.x + 7, y, bar_w, 1),
+            Graphic::Stack {
+                parts: vec![(closed, Ink::Fg3), (row.total() - closed, Ink::Line)],
+            },
+        );
+        c.text_right(col.end(), y, &label, Pen::new(Ink::Fg2));
+    }
+}

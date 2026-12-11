@@ -1,0 +1,57 @@
+ muster  all projects  1 Overview   2 Graph   3 Agents   4 Inbox   5 Health   6 Debrief                                                             ● live · 2 s  17:42:08
+  ◆ 2 need you    7 working   ready 5   claimed 7   blocked 2 (2 on you)   deferred 2   closed today 33   health ok · 1 warn    1st responder not available yet
+
+ NEEDS YOU 2 ────────────────────────────────── │ AGENTS 7 · sorted by who needs attention ────────────────────  │ HORIZON next 3 h ──────────────────────────────────────
+ ┌────────────────────────────────────────────┐ │  ◑ first responder  not available yet · the API has no agent…  │ now    ◆ 2 need you
+ │ ◆ BLOCKED ON YOU  uwb-142            1h04m │ │                                                                │          answer, or they wait
+ │ Anchor survey for lab B                    │ │ ▌ ◑ mac:uwb-fw-ota                                      2m     │ 17:44  ○ uwb-151 lease ends
+ │                                            │ │ ▌   uwb-151  OTA image signing for anchor firmware             │          mac:uwb-fw-ota · unless renewed
+ │ debian:uwb-anchor-cal blocked --on person: │ │ ▌                  lease ending · 1h35m                        │ 18:00  ○ mus-132 deferral ends
+ │ “Need measured heights of anchors 3 and 4; │ │ ▌   2m  progress lease_expiring seen; checking the pane        │          deferred work 0
+ │ the CAD file and the survey differ by 40   │ │ ─────────────────────────────────────────────────────────────  │ projections not available yet · ready queue run-out
+ │ cm.”                                       │ │ ▌ ◑ debian:d6-peer-modes                               14m     │
+ │ why you   blocked on a person              │ │ ▌   mus-92  D6: peer-check modes (tailscale, local, token)     │ VITALS gray = within normal ───────────────────────────
+ │ holding   uwb-143, uwb-147 · 2 tasks       │ │ ▌                  working · quiet 34m                         │ read p95
+ │ $ muster show uwb-142 --notes              │ │ ▌   34m progress local mode's socket dir: mode 700 check wri…  │ 18 ms ≤ 50
+ └────────────────────────────────────────────┘ │ ─────────────────────────────────────────────────────────────  │
+                                                │   ◑ mac:pr71-audit                                      9m     │ write p95
+ ┌────────────────────────────────────────────┐ │     mus-96  audit PR #71 (D7: compression both ways)           │ 38 ms ≤ 100
+ │ ◆ BLOCKED ON YOU  mus-61               26m │ │                    working · 22m                               │
+ │ D3: the reaper, cleanup, clock guard, rea… │ │     6m  finding zstd window over 8 MiB answered 413            │ memory
+ │                                            │ │ ─────────────────────────────────────────────────────────────  │ 48 % of N9
+ │ debian:pr59-audit-2 blocked --on person:   │ │   ◑ debian:gfs-walk-timing                             10m     │
+ │ “read_password: strip every trailing       │ │     gfs-208  walk timing: STEP_DIRECTION off by one tick       │ last export
+ │ newline (D3), or drop one \n and refuse    │ │                    working · 57m                               │ 22m ≤ 2 h
+ │ more (D5)? The docs don't say; #59 and #61 │ │     1m  report PR #214 merged 8e41d07; closing with evidence   │
+ │ must agree.”                               │ │ ─────────────────────────────────────────────────────────────  │ 30 checks: 29 ok · 1 warn → 5 Health
+ │ why you   blocked on a person              │ │   ◑ mac:r4-notifier                                    11m     │
+ │ holding   mus-59, mus-63 · 2 tasks         │ │     mus-88  R4: notifier, inbox and push adapters              │ WATCHING FOR YOU ──────────────────────────────────────
+ │ $ muster show mus-61 --notes               │ │                    working · 2h41m                             │ answers  ● polled 2 s ago · stream later
+ └────────────────────────────────────────────┘ │     3m  progress batches per recipient; 41/41 notifier tests…  │ push     not available yet · R4
+                                                │ ─────────────────────────────────────────────────────────────  │ health   ✓ mac:human watches health until 19:00
+                                                │   ◑ debian:codex-c4-run                                12m     │ inbox    not available yet · R4
+ RECORDED · LAST 2 H 17 ─────────────────────── │     mus-95  C4: muster run (claim, renew, exit mapping)        │ 1st      not available yet
+ 17:22  closed   mus-2                          │                    working · 39m                               │
+ 17:22  closed   uwb-2                          │     12m report exit mapping rows 1-3 done; SIGTERM pass-thro…  │
+ 17:22  closed   gfs-301                        │ ─────────────────────────────────────────────────────────────  │
+ 17:20  claimed  mus-96 by mac:pr71-audit       │   ◑ debian:k12-agents                                  13m     │
+ 17:16  blocked  mus-61 on a person             │     mus-91  K12: neutral agent names (launcher, run)           │
+ 17:03  claimed  mus-95 by debian:codex-c4-run  │                    working · 48m                               │
+ handled for you  not available yet             │     9m  report opened PR #72; migration 0003 checked on 4.0.1  │
+                                                │ ─────────────────────────────────────────────────────────────  │
+ BOARD ──────────────────────────────────────── │  ready queue 5 · idle workers not available yet                │
+ gfs  141/160 closed                            │                                                                │
+ mus  74/140 closed                             │                                                                │
+ uwb  168/210 closed                            │                                                                │
+ ■ closed  ■ claimed  ■ ready  ■ waiting        │                                                                │
+ ■ on you                                       │                                                                │
+                                                │                                                                │
+                                                │                                                                │
+                                                │                                                                │
+                                                │                                                                │
+                                                │                                                                │
+                                                │                                                                │
+                                                │                                                                │
+                                                │                                                                │
+                                                │                                                                │
+  1  overview    5  health    t  text form    r  read now    q  quit                                                                                          at @overview

@@ -27,6 +27,7 @@ To give agents in other repositories the `muster` skill, link it into your perso
 | `crates/muster-api` | `/v1` request, response and problem types; source of `openapi.yaml` |
 | `crates/musterd` | The server, on any Linux or macOS host (in this deployment, the Debian PC), and `musterd admin` |
 | `crates/muster` | The CLI |
+| `crates/muster-ui` | The read-only UI: a Rex pane with kitty graphics, and headless PNGs ([UI](docs/ui/README.md)) |
 | `crates/muster-testkit` | Test support |
 
 ## Checks

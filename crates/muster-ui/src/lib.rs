@@ -1,0 +1,194 @@
+//! `muster-ui`: Muster's read-only supervisory view (docs/ui/DESIGN.md), the first
+//! slice of the Phase 4 UI built early (roadmap U1).
+//!
+//! - [`snapshot`] reads the API (GET only) into one value, or a file, and [`metrics`]
+//!   parses `/metrics`.
+//! - [`model`] works out what the screens show; [`screens`] lays them out on a
+//!   [`canvas`]: terminal cells, and [`graphic`] marks where position carries meaning.
+//! - [`raster`] draws a frame as a PNG; `live` draws it in a pane with kitty images.
+//!
+//! It reads the server with the CLI's own client and configuration (`muster::client`,
+//! `muster::config`), as the human (`<machine>:human`), and never writes.
+
+pub mod canvas;
+pub mod cli;
+pub mod graphic;
+pub mod live;
+pub mod metrics;
+pub mod model;
+pub mod raster;
+pub mod screens;
+pub mod snapshot;
+pub mod theme;
+
+use std::io::Write as _;
+use std::path::Path;
+use std::time::Duration;
+
+use anyhow::Context as _;
+use clap::Parser as _;
+use jiff::tz::TimeZone;
+use jiff::{SignedDuration, Timestamp};
+use muster::client::Client;
+use muster::config::{Environment, Settings, agent_id};
+use muster_core::AgentKind;
+
+use crate::canvas::{Canvas, Pixels};
+use crate::cli::{Cli, Command, GraphicsArg, MediumArg, RenderArgs, ScreenArg, ThemeArg};
+use crate::graphic::CellSize;
+use crate::model::Model;
+use crate::screens::Screen;
+use crate::snapshot::Snapshot;
+use crate::theme::{Mode, Theme};
+
+/// What to draw a PNG of.
+#[derive(Debug, Clone)]
+pub struct Render {
+    /// The screen.
+    pub screen: Screen,
+    /// The pane's size in cells.
+    pub cols: u16,
+    /// The pane's size in cells.
+    pub rows: u16,
+    /// One cell in pixels.
+    pub cell: CellSize,
+    /// The theme.
+    pub mode: Mode,
+    /// The time zone of clock times.
+    pub tz: TimeZone,
+}
+
+/// Draws `snapshot` as a PNG, as of the snapshot's own time.
+///
+/// # Errors
+/// When the image is too large to draw, or the encoder fails.
+pub fn render_png(snapshot: &Snapshot, r: &Render) -> Result<Vec<u8>, raster::RasterError> {
+    let model = Model::new(snapshot, snapshot.taken_at, r.tz.clone());
+    let pixels = if r.screen == Screen::Narrow || r.cols < 60 {
+        Pixels::TextOnly
+    } else {
+        Pixels::Drawn
+    };
+    let mut canvas = Canvas::new(r.cols, r.rows, Theme::new(r.mode), pixels);
+    screens::draw(r.screen, &model, &mut canvas);
+    raster::png(&canvas.finish(), r.cell)
+}
+
+/// Runs `muster-ui` with the process's arguments and environment.
+///
+/// # Errors
+/// What went wrong, with its context, for `main` to print.
+pub fn run() -> anyhow::Result<()> {
+    let cli = Cli::parse();
+    match &cli.command {
+        Some(Command::Render(args)) => render(args),
+        Some(Command::Snapshot { out }) => {
+            let snapshot =
+                Snapshot::fetch(&client()?, Timestamp::now()).context("reading the server")?;
+            let json = serde_json::to_string_pretty(&snapshot)?;
+            write_out(out, json.as_bytes())
+        }
+        None => live(&cli),
+    }
+}
+
+/// The CLI's client, from its configuration, reading as this machine's human.
+fn client() -> anyhow::Result<Client> {
+    let env = Environment::from_process();
+    let settings = Settings::load(&env).context("reading muster's config.toml")?;
+    let identity = agent_id(settings.machine, None).context("naming the human")?;
+    Ok(Client::new(
+        settings.server,
+        settings.token,
+        identity,
+        Some(AgentKind::Human),
+    ))
+}
+
+fn read_snapshot(path: &Path) -> anyhow::Result<Snapshot> {
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+}
+
+fn write_out(out: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    if out == Path::new("-") {
+        let mut stdout = std::io::stdout().lock();
+        stdout.write_all(bytes)?;
+        return Ok(stdout.flush()?);
+    }
+    std::fs::write(out, bytes).with_context(|| format!("writing {}", out.display()))
+}
+
+const fn screen(arg: ScreenArg) -> Screen {
+    match arg {
+        ScreenArg::Overview => Screen::Overview,
+        ScreenArg::Health => Screen::Health,
+        ScreenArg::Narrow => Screen::Narrow,
+    }
+}
+
+fn time_zone(name: Option<&str>) -> anyhow::Result<TimeZone> {
+    match name {
+        None => Ok(TimeZone::system()),
+        Some("UTC") => Ok(TimeZone::UTC),
+        Some(name) => TimeZone::get(name).with_context(|| format!("no time zone {name}")),
+    }
+}
+
+fn render(args: &RenderArgs) -> anyhow::Result<()> {
+    let (w, h) = cli::parse_size(&args.size).context("--size")?;
+    let (cw, ch) = cli::parse_size(&args.cell).context("--cell")?;
+    let snapshot = match &args.snapshot {
+        Some(path) => read_snapshot(path)?,
+        None => Snapshot::fetch(&client()?, Timestamp::now()).context("reading the server")?,
+    };
+    let r = Render {
+        screen: screen(args.screen),
+        cols: w / cw,
+        rows: h / ch,
+        cell: CellSize {
+            width: cw,
+            height: ch,
+        },
+        mode: if args.dark { Mode::Dark } else { Mode::Light },
+        tz: time_zone(args.tz.as_deref())?,
+    };
+    let png = render_png(&snapshot, &r)?;
+    write_out(&args.out, &png)
+}
+
+fn live(cli: &Cli) -> anyhow::Result<()> {
+    let every: SignedDuration = cli
+        .every
+        .parse()
+        .with_context(|| format!("--every {} isn't a duration such as 10s", cli.every))?;
+    let every = Duration::try_from(every)
+        .ok()
+        .filter(|d| *d >= Duration::from_secs(1))
+        .context("--every is at least 1s")?;
+    let source = match &cli.snapshot {
+        Some(path) => live::Source::File(read_snapshot(path)?),
+        None => live::Source::Server {
+            client: client()?,
+            every,
+        },
+    };
+    let options = live::Options {
+        screen: screen(cli.screen),
+        mode: cli.theme.map(|t| match t {
+            ThemeArg::Light => Mode::Light,
+            ThemeArg::Dark => Mode::Dark,
+        }),
+        images: match cli.images {
+            GraphicsArg::Auto => live::Graphics::Auto,
+            GraphicsArg::Off => live::Graphics::Off,
+        },
+        medium: cli.medium.map(|m| match m {
+            MediumArg::File => live::Medium::TempFile,
+            MediumArg::Inline => live::Medium::Inline,
+        }),
+        tz: TimeZone::system(),
+    };
+    live::run(source, options)
+}
