@@ -14,6 +14,7 @@ use crate::client::Client;
 use crate::config::{Environment, ServerUrl, Settings, agent_id, resolve_project};
 use crate::error::CliError;
 
+pub mod agents;
 pub mod block;
 pub mod claim;
 pub mod close;
@@ -159,6 +160,7 @@ pub fn run(cli: &Cli, environment: &Environment) -> Result<(), CliError> {
         Command::Watch(a) => watch::run(&ctx()?, a),
         Command::Inbox(a) => inbox::run(&ctx()?, a),
         Command::Push(a) => push::run(&ctx()?, a),
+        Command::Agents(a) => agents::run(&ctx()?, a),
         Command::Project(a) => project::run(&ctx()?, a),
         Command::Import(a) => import::run(&ctx()?, a),
         Command::Export => export::run(&ctx()?),

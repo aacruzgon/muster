@@ -54,6 +54,7 @@ const NAMES: &[(&str, &str)] = &[
     ("watch-show", "SubscriptionList"),
     ("inbox", "InboxPage"),
     ("push", "PushView"),
+    ("agents", "AgentList"),
     ("project-add", "ProjectView"),
     ("project-list", "ProjectList"),
     ("project-map", "ProjectView"),
