@@ -358,6 +358,38 @@ fn tasks_filters_by_project_status_labels_and_claimer_in_id_order() {
         let last = first[1].id.to_string();
         let second = store.tasks(&page(Some(&last))).await.unwrap();
         assert!(second.iter().all(|t| t.id > first[1].id));
+        // Page by page, the pages are the whole list in id order, each task once.
+        let mut paged = Vec::new();
+        let mut after = None;
+        loop {
+            let got = store.tasks(&page(after.as_deref())).await.unwrap();
+            let Some(end) = got.last() else { break };
+            after = Some(end.id.to_string());
+            paged.extend(got);
+        }
+        assert_eq!(
+            paged,
+            want(&["other-1", "other-2", "uwb-1", "uwb-2", "uwb-3", "uwb-10"])
+        );
+        // In a project, a cursor is a place in id order: another project's id before it
+        // starts at its first task, one after it leaves nothing, and so does a number past
+        // its last; a number between two is just that place.
+        let in_uwb = |after: &str, limit: u32| TaskFilter {
+            project: Some(key("uwb")),
+            after: Some(after.parse().unwrap()),
+            limit: core::num::NonZeroU32::new(limit),
+            ..TaskFilter::default()
+        };
+        assert_eq!(
+            store.tasks(&in_uwb("other-2", 2)).await.unwrap(),
+            want(&["uwb-1", "uwb-2"])
+        );
+        assert_eq!(store.tasks(&in_uwb("zzz-1", 10)).await.unwrap(), []);
+        assert_eq!(store.tasks(&in_uwb("uwb-11", 10)).await.unwrap(), []);
+        assert_eq!(
+            store.tasks(&in_uwb("uwb-4", 10)).await.unwrap(),
+            want(&["uwb-10"])
+        );
         // All together.
         assert_eq!(
             store
