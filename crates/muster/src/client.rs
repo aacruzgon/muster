@@ -18,11 +18,16 @@
 //!   so a request the server did see is never applied twice. An answer from the server,
 //!   a problem included, ends the loop: `musterd` retries its own conflicts, and "busy"
 //!   (exit 5) is the caller's to repeat.
+//! - **zstd both ways** (docs/cli-and-api.md, "Compression"). Every request asks for a zstd
+//!   answer, and a body over 1 KiB is sent compressed, unless it carries a claim token: no
+//!   compressed length may depend on a token. A server that answers 415 gets the request
+//!   once more as it is, under the same key, and every later one uncompressed.
 //! - **Problems become errors.** An error response's `application/problem+json`
 //!   body is a `muster_api::Problem`; its code is the exit code.
 
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read as _};
 use std::time::Instant;
 
 use muster_api::{
@@ -30,8 +35,8 @@ use muster_api::{
     HEADER_IDEMPOTENCY_KEY, HEADER_MIN_CLI_VERSION, Method, Problem,
 };
 use muster_core::{AgentId, AgentKind, ExitCode, IdempotencyKey};
-use serde::Serialize;
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, IgnoredAny};
+use serde::{Deserialize, Serialize};
 use ureq::http;
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 
@@ -43,6 +48,15 @@ const CLI_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The shortest time an attempt is given to resolve or to connect, however near N7's limit
 /// is: ureq reads a connect timeout of zero as 1 s.
 const SHORTEST_CONNECT: Duration = Duration::from_millis(10);
+
+/// A request body over this many bytes is sent compressed.
+const COMPRESS_OVER: usize = 1024;
+
+/// The content coding the CLI sends and asks for.
+const ZSTD: &str = "zstd";
+
+/// The largest answer once decompressed: what ureq reads of one at most.
+const MAX_ANSWER: u64 = 10 * 1024 * 1024;
 
 /// How long a request may take, and how it is retried.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,6 +126,8 @@ pub struct Client {
     identity: AgentId,
     kind: Option<AgentKind>,
     policy: Policy,
+    /// Set once the server has refused a compressed body.
+    send_plain: AtomicBool,
 }
 
 impl Client {
@@ -154,6 +170,7 @@ impl Client {
             identity,
             kind,
             policy,
+            send_plain: AtomicBool::new(false),
         }
     }
 
@@ -197,7 +214,7 @@ impl Client {
             body: None,
             key: None,
         };
-        interpret_ndjson::<T>(&self.retrying(&request)?)
+        interpret_ndjson::<T>(&self.exchange(&request)?)
     }
 
     /// A write with a JSON `body`, and its answer. It takes a new idempotency key,
@@ -261,7 +278,7 @@ impl Client {
             body,
             key,
         };
-        interpret(&self.retrying(&request)?)
+        interpret(&self.exchange(&request)?)
     }
 
     fn origin(&self) -> &str {
@@ -273,6 +290,28 @@ impl Client {
         }
     }
 
+    /// Sends `request`, its body compressed if it is over [`COMPRESS_OVER`] and carries no
+    /// claim token, and returns the answer decompressed. A server that answers 415 gets the
+    /// request once more as it is, under the same key, and this client compresses no later
+    /// body.
+    fn exchange(&self, request: &Prepared) -> Result<Reply, ClientError> {
+        if !self.send_plain.load(Ordering::Relaxed)
+            && let Some(body) = request
+                .body
+                .as_ref()
+                .filter(|b| b.len() > COMPRESS_OVER && !carries_token(b))
+            // Compressing in memory doesn't fail, and the body can go as it is if it did.
+            && let Ok(compressed) = zstd::bulk::compress(body, zstd::DEFAULT_COMPRESSION_LEVEL)
+        {
+            let reply = self.retrying(request, Some(&compressed))?;
+            if reply.status != http::StatusCode::UNSUPPORTED_MEDIA_TYPE.as_u16() {
+                return reply.decompressed();
+            }
+            self.send_plain.store(true, Ordering::Relaxed);
+        }
+        self.retrying(request, None)?.decompressed()
+    }
+
     /// Sends `request` until the server answers, or time runs out: the policy's
     /// `unreachable` while no attempt has reached the server, its `deadline` after one has.
     /// An attempt in flight ends by [`Policy::limits`].
@@ -281,13 +320,17 @@ impl Client {
     /// deadline's own timeout (see [`cut_short`]), or that timeout if nothing else failed.
     /// An attempt cut to the few milliseconds the deadline had left would otherwise
     /// replace `Connection refused` with `timeout: global`, on some runs and not others.
-    fn retrying(&self, request: &Prepared) -> Result<Reply, ClientError> {
+    fn retrying(
+        &self,
+        request: &Prepared,
+        compressed: Option<&[u8]>,
+    ) -> Result<Reply, ClientError> {
         let start = Instant::now();
         let mut cause = None;
         let mut reached = false;
         loop {
             let limits = self.policy.limits(reached, start.elapsed());
-            let failure = match self.attempt(request, limits) {
+            let failure = match self.attempt(request, compressed, limits) {
                 Ok(reply) => return Ok(reply),
                 Err(e) if is_transport(&e) => e,
                 Err(e) => return Err(ClientError::Request(e)),
@@ -322,8 +365,14 @@ impl Client {
         }
     }
 
-    /// One attempt: the request out, the whole answer in, within `limits`.
-    fn attempt(&self, request: &Prepared, limits: Limits) -> Result<Reply, ureq::Error> {
+    /// One attempt: the request out, the whole answer in, within `limits`. `compressed` is
+    /// the request's body in zstd, sent in its place.
+    fn attempt(
+        &self,
+        request: &Prepared,
+        compressed: Option<&[u8]>,
+        limits: Limits,
+    ) -> Result<Reply, ureq::Error> {
         let mut builder = http::Request::builder()
             .method(http_method(request.method))
             .uri(&request.uri)
@@ -332,6 +381,7 @@ impl Client {
                 format!("Bearer {}", self.token.expose()),
             )
             .header(http::header::ACCEPT, request.accept)
+            .header(http::header::ACCEPT_ENCODING, ZSTD)
             .header(HEADER_AGENT, self.identity.to_string())
             .header(HEADER_CLI_VERSION, CLI_VERSION);
         if let Some(kind) = self.kind.and_then(kind_text) {
@@ -341,10 +391,13 @@ impl Client {
             // A Structured Field String, so quoted (IETF draft -09).
             builder = builder.header(HEADER_IDEMPOTENCY_KEY, format!("\"{key}\""));
         }
-        let mut response = if let Some(body) = &request.body {
+        if compressed.is_some() {
+            builder = builder.header(http::header::CONTENT_ENCODING, ZSTD);
+        }
+        let mut response = if let Some(body) = compressed.or(request.body.as_deref()) {
             let http = builder
                 .header(http::header::CONTENT_TYPE, "application/json")
-                .body(body.as_slice())?;
+                .body(body)?;
             self.agent.run(
                 self.agent
                     .configure_request(http)
@@ -374,14 +427,29 @@ impl Client {
             api: header(HEADER_API_VERSION),
             min_cli: header(HEADER_MIN_CLI_VERSION),
         };
+        let zstd = header(http::header::CONTENT_ENCODING.as_str())
+            .is_some_and(|coding| coding.trim().eq_ignore_ascii_case(ZSTD));
         let status = response.status().as_u16();
         let body = response.body_mut().read_to_vec()?;
         Ok(Reply {
             status,
             versions,
+            zstd,
             body,
         })
     }
+}
+
+/// Whether a request body carries a claim token, as `renew`'s and `release`'s do, and
+/// `close`'s and `block`'s from the holder. Such a body is never compressed, as the claim's
+/// answer never is, so that no compressed length depends on a token. A body that can't be
+/// read as an object counts as carrying one.
+fn carries_token(body: &[u8]) -> bool {
+    #[derive(Deserialize)]
+    struct Fields {
+        token: Option<IgnoredAny>,
+    }
+    serde_json::from_slice::<Fields>(body).map_or(true, |fields| fields.token.is_some())
 }
 
 /// A request ready to send: the same bytes, headers and key on every attempt.
@@ -399,7 +467,27 @@ struct Prepared {
 struct Reply {
     status: u16,
     versions: Versions,
+    /// Whether `body` is still zstd, as it arrived.
+    zstd: bool,
     body: Vec<u8>,
+}
+
+impl Reply {
+    /// The same answer with its body decompressed.
+    fn decompressed(mut self) -> Result<Self, ClientError> {
+        if self.zstd {
+            let mut body = Vec::new();
+            zstd::stream::read::Decoder::with_buffer(self.body.as_slice())
+                .and_then(|decoder| decoder.take(MAX_ANSWER + 1).read_to_end(&mut body))
+                .map_err(ResponseError::Undecompressible)?;
+            if u64::try_from(body.len()).map_or(true, |length| length > MAX_ANSWER) {
+                return Err(ResponseError::TooLarge.into());
+            }
+            self.body = body;
+            self.zstd = false;
+        }
+        Ok(self)
+    }
 }
 
 /// The version headers of a response, as sent.
@@ -851,6 +939,12 @@ pub enum ResponseError {
     /// The request body couldn't be written as JSON.
     #[error("the request body couldn't be encoded")]
     Unencodable(#[source] serde_json::Error),
+    /// The answer says it is zstd and doesn't decompress.
+    #[error("the server's compressed answer couldn't be read")]
+    Undecompressible(#[source] std::io::Error),
+    /// The answer is over 10 MiB once decompressed.
+    #[error("the server's answer is over {MAX_ANSWER} bytes")]
+    TooLarge,
     /// The answer isn't the type the operation returns.
     #[error("the server's answer isn't what the operation returns")]
     Unreadable(#[source] serde_json::Error),
@@ -898,6 +992,8 @@ mod tests {
         Stall(Duration),
         /// Reads the request, waits this long, then does the act: a slow store.
         After(Duration, Box<Self>),
+        /// Reads the request, then answers 200 with this body in zstd.
+        Zstd(&'static str),
     }
 
     fn ok(body: &str) -> Act {
@@ -1038,6 +1134,17 @@ mod tests {
             Act::After(d, then) => {
                 std::thread::sleep(*d);
                 respond(out, then)
+            }
+            Act::Zstd(body) => {
+                let body = zstd::bulk::compress(body.as_bytes(), 0)?;
+                write!(
+                    out,
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\
+                     Content-Encoding: zstd\r\n{HEADER_API_VERSION}: {API_VERSION}\r\n\
+                     {HEADER_MIN_CLI_VERSION}: {CLI_VERSION}\r\n\r\n",
+                    body.len()
+                )?;
+                out.write_all(&body)
             }
             Act::Unversioned(body) => write!(
                 out,
@@ -1201,6 +1308,161 @@ mod tests {
                     .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
             "{key}"
         );
+    }
+
+    #[test]
+    fn every_request_asks_for_zstd_and_reads_a_zstd_answer() {
+        let server = TestServer::start(vec![
+            Act::Zstd(r#"{"a":1}"#),
+            Act::Zstd("{\"a\":1}\n{\"a\":2}\n"),
+        ]);
+        let c = client(&server);
+        let got: serde_json::Value = c.read("/ready", &[]).unwrap();
+        assert_eq!(value(&got), r#"{"a":1}"#);
+        let lines = c.read_ndjson::<serde_json::Value>("/export", &[]).unwrap();
+        assert_eq!(lines, [r#"{"a":1}"#, r#"{"a":2}"#]);
+        for s in server.seen() {
+            assert_eq!(s.headers["accept-encoding"], "zstd");
+        }
+    }
+
+    #[test]
+    fn a_zstd_answer_is_capped_at_10_mib_once_decompressed() {
+        let length = usize::try_from(MAX_ANSWER).unwrap();
+        // A JSON string of exactly the cap is read; one byte more is refused, though both
+        // arrive as a few hundred bytes.
+        let at_cap: &'static str = format!("\"{}\"", "a".repeat(length - 2)).leak();
+        let over: &'static str = format!("\"{}\"", "a".repeat(length - 1)).leak();
+        let server = TestServer::start(vec![Act::Zstd(at_cap), Act::Zstd(over)]);
+        let c = client(&server);
+        let got: serde_json::Value = c.read("/ready", &[]).unwrap();
+        assert_eq!(got.as_str().map(str::len), Some(length - 2));
+        let e = c.read::<serde_json::Value>("/ready", &[]).unwrap_err();
+        assert!(
+            matches!(e, ClientError::Response(ResponseError::TooLarge)),
+            "{e}"
+        );
+    }
+
+    /// A body that is `length` bytes of JSON.
+    fn body_of(length: usize) -> serde_json::Value {
+        let body = serde_json::json!({"t": "a".repeat(length - r#"{"t":""}"#.len())});
+        assert_eq!(body.to_string().len(), length);
+        body
+    }
+
+    #[test]
+    fn only_a_body_over_1_kib_is_sent_compressed() {
+        let server = TestServer::start(vec![ok("{}"), ok("{}")]);
+        let c = client(&server);
+        for length in [1024, 1025] {
+            let _: serde_json::Value = c.write(Method::Post, "/tasks", &body_of(length)).unwrap();
+        }
+        let seen = server.seen();
+        assert!(!seen[0].headers.contains_key("content-encoding"));
+        assert_eq!(seen[0].body, body_of(1024).to_string().into_bytes());
+        assert_eq!(seen[1].headers["content-encoding"], "zstd");
+        assert_eq!(seen[1].headers["content-type"], "application/json");
+        assert!(seen[1].body.len() < 100, "{} bytes", seen[1].body.len());
+        assert_eq!(
+            zstd::stream::decode_all(&seen[1].body[..]).unwrap(),
+            body_of(1025).to_string().into_bytes()
+        );
+    }
+
+    #[test]
+    fn a_body_that_carries_a_claim_token_is_never_compressed() {
+        let token = || muster_core::ClaimToken::from_hex("c".repeat(64)).unwrap();
+        let long = || "word ".repeat(1000);
+        let close = |token, force| muster_api::CloseBody {
+            token,
+            force,
+            outcome: muster_core::Outcome::Done,
+            report: Some(long()),
+        };
+        let held = [
+            serde_json::to_value(close(Some(token()), false)).unwrap(),
+            serde_json::to_value(muster_api::ReleaseBody {
+                token: token(),
+                note: Some(long()),
+                note_kind: muster_core::NoteKind::Progress,
+            })
+            .unwrap(),
+            serde_json::to_value(muster_api::BlockBody {
+                token: Some(token()),
+                force: false,
+                on: muster_core::BlockedOn::Person,
+                reason: long(),
+            })
+            .unwrap(),
+        ];
+        let server = TestServer::start(vec![ok("{}"); 4]);
+        let c = client(&server);
+        for body in &held {
+            let _: serde_json::Value = c.write(Method::Post, "/tasks/uwb-1/x", body).unwrap();
+        }
+        // The same close forced, so with `"token": null`, carries none.
+        let _: serde_json::Value = c
+            .write(Method::Post, "/tasks/uwb-1/close", &close(None, true))
+            .unwrap();
+        let seen = server.seen();
+        for (s, body) in seen.iter().zip(&held) {
+            assert!(body.to_string().len() > COMPRESS_OVER);
+            assert!(!s.headers.contains_key("content-encoding"), "{body}");
+            assert_eq!(s.body, body.to_string().into_bytes());
+        }
+        assert_eq!(seen[3].headers["content-encoding"], "zstd");
+    }
+
+    fn unsupported_encoding() -> Act {
+        Act::Answer {
+            status: 415,
+            headers: Vec::new(),
+            body: serde_json::to_string(&Problem::unsupported_encoding("no zstd here")).unwrap(),
+        }
+    }
+
+    #[test]
+    fn after_a_415_the_request_goes_once_more_uncompressed_and_so_do_later_ones() {
+        let server = TestServer::start(vec![unsupported_encoding(), ok("{}"), ok("{}")]);
+        let c = client(&server);
+        let body = body_of(4096);
+        for _ in 0..2 {
+            let _: serde_json::Value = c.write(Method::Post, "/tasks", &body).unwrap();
+        }
+        let seen = server.seen();
+        assert_eq!(seen.len(), 3);
+        assert_eq!(seen[0].headers["content-encoding"], "zstd");
+        for s in &seen[1..] {
+            assert!(!s.headers.contains_key("content-encoding"));
+            assert_eq!(s.body, body.to_string().into_bytes());
+        }
+        // The retry is the same write, under the same key; the next write is another.
+        assert_eq!(
+            seen[0].headers["idempotency-key"],
+            seen[1].headers["idempotency-key"]
+        );
+        assert_ne!(
+            seen[1].headers["idempotency-key"],
+            seen[2].headers["idempotency-key"]
+        );
+    }
+
+    #[test]
+    fn a_415_is_retried_only_once_and_only_for_a_compressed_body() {
+        for (length, requests) in [(4096, 2), (100, 1)] {
+            let server = TestServer::start(vec![
+                unsupported_encoding(),
+                unsupported_encoding(),
+                ok("{}"),
+            ]);
+            let e = client(&server)
+                .write::<_, serde_json::Value>(Method::Post, "/tasks", &body_of(length))
+                .unwrap_err();
+            assert!(matches!(e, ClientError::Server(_)), "{e}");
+            assert_eq!(e.exit_code(), ExitCode::BadInput);
+            assert_eq!(server.seen().len(), requests, "{length}");
+        }
     }
 
     #[test]
@@ -1939,6 +2201,7 @@ mod tests {
         Reply {
             status,
             versions: current(),
+            zstd: false,
             body: body.as_bytes().to_vec(),
         }
     }
@@ -2029,6 +2292,7 @@ mod tests {
     fn with_versions(api: Option<&str>, min: Option<&str>) -> Result<(), ClientError> {
         let r = Reply {
             status: 200,
+            zstd: false,
             versions: Versions {
                 api: api.map(str::to_owned),
                 min_cli: min.map(str::to_owned),
@@ -2061,6 +2325,7 @@ mod tests {
         // Checked before the body is read, so a problem in a newer format is still exit 7.
         let r = Reply {
             status: 500,
+            zstd: false,
             versions: Versions {
                 api: Some("9".into()),
                 min_cli: Some(CLI_VERSION.to_owned()),

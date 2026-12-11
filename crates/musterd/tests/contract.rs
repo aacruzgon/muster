@@ -79,7 +79,7 @@ const UNIMPLEMENTED_SUCCESS: [(&str, u16, &str); 8] = [
 
 /// Valid `(http_status, problem_code, slug, title)` combinations documented in
 /// `components.responses.Problem` and `docs/cli-and-api.md`.
-const PROBLEM_TABLE: [(u16, u64, &str, &str); 9] = [
+const PROBLEM_TABLE: [(u16, u64, &str, &str); 11] = [
     (422, 1, "bad-input", "Bad input or a refused rule"),
     (404, 2, "not-found", "Not found"),
     (409, 3, "already-claimed", "Already claimed"),
@@ -89,6 +89,13 @@ const PROBLEM_TABLE: [(u16, u64, &str, &str); 9] = [
     (426, 7, "version-mismatch", "Version mismatch"),
     (401, 8, "unauthorized", "Not authorized"),
     (500, 9, "internal", "Internal error"),
+    (413, 1, "too-large", "Request body too large"),
+    (
+        415,
+        1,
+        "unsupported-encoding",
+        "Unsupported content encoding",
+    ),
 ];
 
 // ---- OpenAPI 3.2.0 Spec Loader & Validator ------------------------------------------
@@ -652,19 +659,16 @@ fn validate_problem_invariants(
     let code = body["code"]
         .as_u64()
         .ok_or_else(|| format!("{op_id} HTTP {http_status}: Problem.code must be an integer"))?;
-    let Some(&(want_status, _, want_slug, want_title)) =
-        PROBLEM_TABLE.iter().find(|(_, c, ..)| *c == code)
+    // Exit code 1 has three problem types, told apart by their statuses.
+    let Some(&(_, _, want_slug, want_title)) = PROBLEM_TABLE
+        .iter()
+        .find(|(s, c, ..)| *s == http_status && *c == code)
     else {
         return Err(format!(
-            "{op_id} HTTP {http_status}: undocumented Problem.code {code}"
+            "{op_id}: no documented problem has Problem.code {code} and HTTP {http_status}"
         ));
     };
     let want_type = format!("https://muster.local/errors/{want_slug}");
-    if want_status != http_status {
-        return Err(format!(
-            "{op_id}: Problem.code {code} expects HTTP {want_status}, got {http_status}"
-        ));
-    }
     if body["type"].as_str() != Some(want_type.as_str()) {
         return Err(format!(
             "{op_id} HTTP {http_status}: Problem.type {:?} != expected {want_type:?}",
@@ -2804,6 +2808,36 @@ async fn idempotency_key_and_clock_behind_preconditions_conform_to_contract() {
 
     srv.check("listTasks", Req::get("/v1/tasks"), StatusCode::OK, None)
         .await;
+}
+
+/// A body refused before it is parsed: exit code 1, with a problem type and status of its own.
+#[tokio::test]
+async fn refused_bodies_conform_to_the_problem_contract() {
+    let srv = LiveServer::start().await;
+    let project = json!({"key": "uwb", "name": "UWB"});
+
+    srv.check(
+        "addProject",
+        Req::post("/v1/projects")
+            .key(srv.fresh_key())
+            .raw(vec![b' '; (4 << 20) + 1]),
+        StatusCode::PAYLOAD_TOO_LARGE,
+        None,
+    )
+    .await;
+
+    let refused = srv
+        .check(
+            "addProject",
+            Req::post("/v1/projects")
+                .key(srv.fresh_key())
+                .header("content-encoding", "br")
+                .json(&project),
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            None,
+        )
+        .await;
+    assert_eq!(refused.headers[header::ACCEPT_ENCODING], "zstd, gzip");
 }
 
 #[tokio::test]

@@ -35,7 +35,7 @@ fastrand = "2.5.0"
 # Server.
 axum = "0.8.9"
 tower = "0.5.3"
-tower-http = { version = "0.7.1", default-features = false, features = ["request-id", "trace"] }
+tower-http = { version = "0.7.1", default-features = false, features = ["compression-gzip", "compression-zstd", "request-id", "trace"] }
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "json", "env-filter"] }
 metrics = "0.25.1"
 metrics-exporter-prometheus = { version = "0.19.0", default-features = false }
@@ -58,6 +58,12 @@ subtle = "2.6.1"
 getrandom = "0.4.3"
 hex = "0.4.3"
 anyhow = "1.0.105"
+# API compression, both ways (docs/cli-and-api.md, "Compression"): zstd on both sides, and gzip
+# in the server for a client without it. `musterd` decompresses request bodies itself, since
+# `tower-http`'s layer can't refuse a zstd window or answer with a problem. No default features,
+# so no decoder for the formats from before zstd 1.0.
+zstd = { version = "0.14.4", default-features = false }
+flate2 = "1.1.11"
 
 # CLI: blocking HTTP (N9: under 20 ms), with rustls (ring) and the platform verifier for an
 # HTTPS reverse proxy in front of `token` mode; no native-tls or OpenSSL.

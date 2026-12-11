@@ -24,6 +24,7 @@ use crate::config::Config;
 use crate::{AppState, router};
 
 mod alloperations;
+mod compression;
 mod errors;
 mod idempotency;
 mod reads;
@@ -114,9 +115,7 @@ impl App {
         for (name, value) in &req.headers {
             builder = builder.header(*name, value);
         }
-        let body = req
-            .body
-            .map_or_else(Body::empty, |text| Body::from(text.into_bytes()));
+        let body = req.body.map_or_else(Body::empty, Body::from);
         let mut request = builder.body(body).unwrap();
         request
             .extensions_mut()
@@ -197,7 +196,7 @@ struct Req {
     agent: Option<String>,
     keys: Vec<String>,
     headers: Vec<(&'static str, String)>,
-    body: Option<String>,
+    body: Option<Vec<u8>>,
 }
 
 impl Req {
@@ -231,12 +230,17 @@ impl Req {
     }
 
     fn json(mut self, body: &Value) -> Self {
-        self.body = Some(body.to_string());
+        self.body = Some(body.to_string().into_bytes());
         self
     }
 
     fn raw(mut self, body: &str) -> Self {
-        self.body = Some(body.to_owned());
+        self.body = Some(body.to_owned().into_bytes());
+        self
+    }
+
+    fn bytes(mut self, body: Vec<u8>) -> Self {
+        self.body = Some(body);
         self
     }
 

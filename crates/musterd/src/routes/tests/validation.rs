@@ -268,17 +268,6 @@ async fn a_body_that_is_not_json_and_a_path_that_is_not_an_id_are_bad_input() {
             .await;
         bad(&reply);
     }
-    let huge = format!(
-        r#"{{"project":"uwb","title":"t","body":"{}"}}"#,
-        "x".repeat(5 << 20)
-    );
-    bad(&app
-        .send(
-            Req::new(Method::Post, "/tasks")
-                .raw(&huge)
-                .key(&app.fresh_key()),
-        )
-        .await);
     for path in [
         "/tasks/UWB-1/claim",
         "/tasks/uwb/claim",
