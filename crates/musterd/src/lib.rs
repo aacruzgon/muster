@@ -22,7 +22,8 @@
 //! - [`notifier`] and [`stream`], R4 in Phase 3: [`serve_with_store`] runs
 //!   [`notifier::run`] beside the reaper, and [`router`] merges the stream's route; with
 //!   them [`inbox`], the inbox's long poll, and [`push`], the push adapters;
-//! - `compression`, D7: its two layers in [`router`].
+//! - `compression`, D7: its two layers in [`router`];
+//! - [`health`], O3: the health timer, which [`serve_with_store`] runs beside the notifier.
 //!
 //! # The request path
 //!
@@ -40,6 +41,7 @@ mod compression;
 pub mod config;
 pub mod doctor;
 pub mod error;
+pub mod health;
 pub mod inbox;
 pub mod metrics;
 pub mod notifier;
@@ -675,9 +677,9 @@ where
 
 /// Binds the configured listeners and serves over `store` until `SIGTERM` or `SIGINT`, with
 /// the background tasks beside it from the start: the admin socket
-/// ([`admin::serve_socket`]), the reaper ([`reaper::run`]), the cleanup ([`cleanup::run`])
-/// and the notifier ([`notifier::run`]). They are dropped when the API stops; any of them
-/// returning first stops the server.
+/// ([`admin::serve_socket`]), the reaper ([`reaper::run`]), the cleanup ([`cleanup::run`]),
+/// the notifier ([`notifier::run`]) and the health timer ([`health::run`]). They are dropped
+/// when the API stops; any of them returning first stops the server.
 ///
 /// # Errors
 /// When the address can't be bound, the server fails, or a background task fails or stops.
@@ -736,6 +738,7 @@ where
     let reaper = Box::pin(metrics.observe_store(reaper::run(state.clone())));
     let cleanup = Box::pin(metrics.observe_store(cleanup::run(state.clone())));
     let notifier = Box::pin(metrics.observe_store(notifier::run(state.clone())));
+    let health = Box::pin(metrics.observe_store(health::run(state.clone())));
     let admin = Box::pin(metrics.observe_store(admin));
     let api = Box::pin(serve_api(state, auth, shutdown_signal()));
     tokio::select! {
@@ -745,6 +748,7 @@ where
         ended = reaper => return Err(stopped("the reaper", ended)),
         ended = cleanup => return Err(stopped("the cleanup", ended)),
         ended = notifier => return Err(stopped("the notifier", ended)),
+        ended = health => return Err(stopped("the health timer", ended)),
     }
     tracing::info!("stopped");
     Ok(())

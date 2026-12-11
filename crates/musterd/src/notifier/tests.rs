@@ -1387,3 +1387,33 @@ async fn the_owed_push_retry_leaves_the_no_cursor_scan_to_its_own_push() {
         "the scan's notice was pushed twice: {pushed:?}"
     );
 }
+
+// ---- The metrics ---------------------------------------------------------------------
+
+/// The lag is from the commit's versionstamp to its notice written, and the saved cursor
+/// then passes the commit.
+#[tokio::test]
+async fn the_lag_is_measured_from_the_commits_versionstamp() {
+    let mut fx = Fx::new().await;
+    with_cursor(&fx);
+    fx.watch("mac:orch", Some("uwb"), &[NoticeKind::Claimed])
+        .await;
+    let task = fx.task().await;
+    let _ = fx.claim("mac:w1", &task).await;
+    // The commit's report, as the SurrealDB store makes it.
+    fx.state.metrics().commits().committed(fx.clock.now());
+    fx.clock.advance(SignedDuration::from_secs(40)).unwrap();
+    let waited = fx.state.metrics().commits().behind(fx.clock.now());
+    assert_eq!(waited, Duration::from_secs(40));
+
+    fx.start();
+    assert_eq!(fx.settle("mac:orch", 1).await.len(), 1);
+    fx.state
+        .metrics()
+        .sample(std::time::Instant::now() + Duration::from_secs(61));
+    let lag = fx.state.metrics().hour().counts.lag;
+    assert_eq!(lag.count, 1);
+    assert_eq!((lag.within_ms(30_000), lag.within_ms(60_000)), (0, 1));
+    let waiting = fx.state.metrics().commits().behind(fx.clock.now());
+    assert_eq!(waiting, Duration::ZERO);
+}
