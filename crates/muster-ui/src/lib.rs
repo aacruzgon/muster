@@ -145,15 +145,11 @@ const fn screen(arg: ScreenArg) -> Screen {
 /// keeps it, when a configuration directory can be named.
 fn style(arg: Option<StyleArg>) -> anyhow::Result<(Style, Option<std::path::PathBuf>)> {
     let path = config::path(&Environment::from_process());
-    let kept = match &path {
-        Some(path) => config::style(path)?,
-        None => None,
-    };
-    let style = match arg {
-        Some(StyleArg::Vivid) => Style::Vivid,
-        Some(StyleArg::Quiet) => Style::Quiet,
-        None => kept.unwrap_or_default(),
-    };
+    let given = arg.map(|a| match a {
+        StyleArg::Vivid => Style::Vivid,
+        StyleArg::Quiet => Style::Quiet,
+    });
+    let style = config::chosen(given, path.as_deref())?;
     Ok((style, path))
 }
 

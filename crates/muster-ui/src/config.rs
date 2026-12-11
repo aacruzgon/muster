@@ -88,6 +88,23 @@ pub fn style(path: &Path) -> Result<Option<Style>, UiConfigError> {
     }
 }
 
+/// The style to start in: `given` (from `--style`), else the one `ui.toml` at `path`
+/// keeps, else vivid. The file isn't read when a style is given, so `--style` still
+/// starts the view when the file is broken.
+///
+/// # Errors
+/// When no style is given and the file can't be read, isn't TOML, or names no style.
+pub fn chosen(given: Option<Style>, path: Option<&Path>) -> Result<Style, UiConfigError> {
+    if let Some(given) = given {
+        return Ok(given);
+    }
+    let kept = match path {
+        Some(path) => style(path)?,
+        None => None,
+    };
+    Ok(kept.unwrap_or_default())
+}
+
 /// Keeps `style` in `ui.toml` at `path`, with the file's other keys, creating the file
 /// and its directory when they don't exist. The file is replaced whole, by a rename.
 ///
@@ -134,6 +151,32 @@ mod tests {
         assert!(matches!(style(&path), Err(UiConfigError::Style { .. })));
         std::fs::write(&path, "style = [").expect("written");
         assert!(matches!(style(&path), Err(UiConfigError::Parse { .. })));
+    }
+
+    #[test]
+    fn a_given_style_wins_and_needs_no_readable_file() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join(FILE);
+        assert_eq!(chosen(None, None).expect("no file"), Style::Vivid);
+        assert_eq!(chosen(None, Some(&path)).expect("no file"), Style::Vivid);
+        std::fs::write(&path, "style = \"quiet\"\n").expect("written");
+        assert_eq!(chosen(None, Some(&path)).expect("read"), Style::Quiet);
+        assert_eq!(
+            chosen(Some(Style::Vivid), Some(&path)).expect("given"),
+            Style::Vivid
+        );
+        // A broken file stops a start that relies on it, and not one that names a style.
+        for broken in ["style = [", "style = \"loud\"", "style = 3"] {
+            std::fs::write(&path, broken).expect("written");
+            assert!(chosen(None, Some(&path)).is_err(), "{broken}");
+            assert_eq!(
+                chosen(Some(Style::Quiet), Some(&path)).expect("given"),
+                Style::Quiet,
+                "{broken}"
+            );
+        }
+        // Giving a style writes nothing.
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), "style = 3");
     }
 
     #[test]
