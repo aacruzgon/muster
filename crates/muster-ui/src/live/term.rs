@@ -3,9 +3,9 @@
 //! ever raced for).
 
 use std::io::{self, Read as _, Write as _};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rustix::termios::{self, OptionalActions, Termios};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM, SIGWINCH};
@@ -166,23 +166,57 @@ pub(crate) enum Input {
     Signal(i32),
 }
 
-/// Starts the reader: one thread owns standard input, parses what arrives and sends it
-/// on, stamped with when it arrived.
+/// How long an unfinished sequence waits for the rest of its bytes. A reply or a mouse
+/// report can arrive in two reads (over SSH, or at a full buffer); an Escape, Alt+`[`
+/// or Alt+`]` pressed on its own never gets a rest. After this long it is taken as
+/// keys, so a lone ESC is Escape and an `ESC ]` no reply ends doesn't swallow every key
+/// after it.
+const SEQUENCE_WAIT: Duration = Duration::from_millis(50);
+
+/// Starts the reader: one thread owns standard input and passes on what it reads;
+/// another parses it and sends the inputs on, stamped with when they arrived.
 pub(crate) fn reader() -> Receiver<(Instant, Input)> {
     let (tx, rx) = mpsc::channel();
     signals(tx.clone());
+    let (bytes_tx, bytes_rx) = mpsc::channel::<(Instant, Vec<u8>)>();
     thread::spawn(move || {
         let mut stdin = io::stdin();
         let mut buf = [0_u8; 4096];
-        let mut pending: Vec<u8> = Vec::new();
         loop {
             let n = match stdin.read(&mut buf) {
                 Ok(0) | Err(_) => return,
                 Ok(n) => n,
             };
-            let at = Instant::now();
-            pending.extend_from_slice(&buf[..n]);
-            let (inputs, used) = parse(&pending, true);
+            if bytes_tx.send((Instant::now(), buf[..n].to_vec())).is_err() {
+                return;
+            }
+        }
+    });
+    thread::spawn(move || {
+        let mut pending: Vec<u8> = Vec::new();
+        // When the unfinished sequence at the head of `pending` began to arrive.
+        let mut since = Instant::now();
+        loop {
+            let next = if pending.is_empty() {
+                bytes_rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
+            } else {
+                bytes_rx.recv_timeout(SEQUENCE_WAIT.saturating_sub(since.elapsed()))
+            };
+            let at = match next {
+                Ok((at, bytes)) => {
+                    if pending.is_empty() {
+                        since = at;
+                    }
+                    pending.extend_from_slice(&bytes);
+                    at
+                }
+                Err(RecvTimeoutError::Timeout) => Instant::now(),
+                Err(RecvTimeoutError::Disconnected) => return,
+            };
+            let (inputs, used) = take(&pending, since.elapsed() >= SEQUENCE_WAIT);
+            if used > 0 {
+                since = at;
+            }
             pending.drain(..used);
             for input in inputs {
                 if tx.send((at, input)).is_err() {
@@ -192,6 +226,27 @@ pub(crate) fn reader() -> Receiver<(Instant, Input)> {
         }
     });
     rx
+}
+
+/// Parses `pending` into inputs, and returns them with how many bytes they used. An
+/// unfinished sequence at the end waits for its rest, unless it has waited
+/// [`SEQUENCE_WAIT`] (`waited`): then its ESC is Escape when alone, and dropped
+/// otherwise, so what follows it reads as keys (Alt+`]` then `q` quits).
+pub(crate) fn take(pending: &[u8], waited: bool) -> (Vec<Input>, usize) {
+    let (mut inputs, mut used) = parse(pending, false);
+    if waited && used < pending.len() {
+        // `parse` stops only at an ESC: Escape when alone, else skipped and the rest
+        // read again. A sequence left unfinished there waits its own turn.
+        if pending.len() - used == 1 {
+            inputs.push(Input::Escape);
+            used += 1;
+        } else {
+            let (more, n) = parse(&pending[used + 1..], false);
+            inputs.extend(more);
+            used += 1 + n;
+        }
+    }
+    (inputs, used)
 }
 
 /// Starts the thread that turns signals into inputs: SIGWINCH into [`Input::Resized`]
@@ -218,8 +273,8 @@ fn signals(tx: mpsc::Sender<(Instant, Input)>) {
 }
 
 /// Parses `bytes` into inputs, and returns them with how many bytes they used. An
-/// unfinished sequence at the end is left for the next read, except a lone ESC that
-/// ends a read (`at_end`), which is the Escape key.
+/// unfinished sequence at the end is left for the next read, except a lone ESC at the
+/// end when `at_end`, which is the Escape key.
 pub(crate) fn parse(bytes: &[u8], at_end: bool) -> (Vec<Input>, usize) {
     let mut out = Vec::new();
     let mut i = 0;
@@ -446,6 +501,38 @@ mod tests {
         let (inputs, used) = parse(b"\x1b5\x1bq", true);
         assert_eq!(used, 4);
         assert_eq!(inputs, vec![Input::Key('5'), Input::Key('q')]);
+    }
+
+    #[test]
+    fn an_unfinished_sequence_is_keys_once_it_has_waited() {
+        use super::take;
+        // A mouse report split after its ESC is still a mouse report, not Escape.
+        assert_eq!(take(b"\x1b", false), (vec![], 0));
+        assert_eq!(
+            take(b"\x1b[<0;3;1M", false),
+            (
+                vec![Input::Mouse {
+                    code: 0,
+                    x: 3,
+                    y: 1,
+                    down: true
+                }],
+                9
+            )
+        );
+        // Escape on its own, once nothing more came.
+        assert_eq!(take(b"\x1b", true), (vec![Input::Escape], 1));
+        // Alt+] begins an OSC no reply ends: once it has waited, what follows is keys.
+        assert_eq!(take(b"\x1b]q", false), (vec![], 0));
+        assert_eq!(
+            take(b"\x1b]q", true),
+            (vec![Input::Key(']'), Input::Key('q')], 3)
+        );
+        // Only the sequence that waited is given up; a newer one waits its turn.
+        assert_eq!(
+            take(b"\x1b]5\x1b[<0;3", true),
+            (vec![Input::Key(']'), Input::Key('5')], 3)
+        );
     }
 
     #[test]
