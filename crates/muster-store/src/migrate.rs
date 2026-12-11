@@ -1637,6 +1637,41 @@ mod tests {
         );
     }
 
+    /// A named migration that 4.0.1 never lists as guaranteed, defined while its table was
+    /// empty: the runner doesn't wait on the empty table, and waits once a row is there.
+    #[test]
+    fn an_unguaranteed_migration_is_waited_for_only_on_a_table_with_rows() {
+        run(|| async {
+            let conn = conn().await;
+            conn.run_text(
+                "DEFINE TABLE t SCHEMAFULL; DEFINE FIELD n ON t TYPE int; \
+                 ALTER FIELD n ON t TYPE int MIGRATE EXISTING ROWS AS t_n USING $value \
+                 FALLBACK 0;",
+            )
+            .await
+            .unwrap();
+            let busy = |conn: &Connection| {
+                let conn = conn.clone();
+                async move {
+                    let before = definitions(&conn).await.unwrap();
+                    let mut res = conn.run_text("INFO FOR TABLE t").await.unwrap();
+                    let info: Value = res.take(0).unwrap();
+                    let progress = rewrite_state(&info, &Scope::Everything);
+                    let busy = busy_table(&conn, SchemaVersion(2), &before, &mut BTreeSet::new())
+                        .await
+                        .unwrap();
+                    (progress, busy)
+                }
+            };
+            assert_eq!(busy(&conn).await, (Progress::Unguaranteed, None));
+            conn.run_text("CREATE t:1 SET n = 1").await.unwrap();
+            assert_eq!(
+                busy(&conn).await,
+                (Progress::Unguaranteed, Some("t".to_owned()))
+            );
+        });
+    }
+
     #[test]
     fn a_running_named_migration_is_seen() {
         // INFO FOR TABLE's shape while a migration runs and after (docs/spikes/p0-6.md).
