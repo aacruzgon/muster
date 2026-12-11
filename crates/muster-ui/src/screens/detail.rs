@@ -14,6 +14,10 @@ use crate::markdown::{self, Line};
 use crate::model::Model;
 use crate::theme::Ink;
 
+/// The widest the task's text is set, in cells: a reading measure. On a wider pane
+/// it stays left-aligned and wraps here.
+pub const MEASURE: u16 = 120;
+
 /// Draws task `id` over `from`'s chrome, scrolled down `scroll` lines; returns the
 /// largest scroll that still shows the last line.
 pub fn draw(m: &Model<'_>, c: &mut Canvas, from: Screen, id: &TaskId, scroll: u16) -> u16 {
@@ -30,7 +34,8 @@ pub fn draw(m: &Model<'_>, c: &mut Canvas, from: Screen, id: &TaskId, scroll: u1
         &id.to_string(),
         &[(&command, Pen::new(Ink::Fg3))],
     );
-    let lines = lines(m, id, room);
+    let measure = room.min(MEASURE);
+    let lines = lines(m, id, measure);
     let top = 4;
     let bottom = c.height().saturating_sub(1);
     let visible = bottom.saturating_sub(top);
@@ -44,7 +49,7 @@ pub fn draw(m: &Model<'_>, c: &mut Canvas, from: Screen, id: &TaskId, scroll: u1
         .enumerate()
     {
         let y = top + u16::try_from(i).unwrap_or(0);
-        line.draw(c, 1, y, room);
+        line.draw(c, 1, y, measure);
     }
     if most > 0 {
         let shown = format!(

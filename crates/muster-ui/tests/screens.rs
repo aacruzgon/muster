@@ -354,3 +354,38 @@ fn a_strip_shows_the_first_sentence_of_its_newest_note_without_markers() {
     assert!(!shown.contains("The rest waits"), "{shown}");
     assert!(!shown.contains("**"), "{shown}");
 }
+
+#[test]
+fn a_task_wraps_at_a_reading_measure_on_a_wide_pane() {
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/needs-you.json");
+    let mut json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let long = "word ".repeat(200);
+    for d in json["details"].as_array_mut().unwrap() {
+        d["task"]["body"] =
+            serde_json::Value::from(format!("{long}\n\n- {long}\n\n```\n{long}\n```"));
+    }
+    let s: Snapshot = serde_json::from_value(json).unwrap();
+    let model = Model::new(&s, s.taken_at, TimeZone::UTC);
+    for d in &s.details {
+        let mut canvas = Canvas::new(330, 100, Theme::new(Mode::Light), Pixels::Drawn);
+        screens::detail::draw(&model, &mut canvas, Screen::Overview, &d.task.id, 0);
+        let f = canvas.finish();
+        // The text rows, between the section head and the key row, end by the measure.
+        let mut widest = 0;
+        for y in 4..99 {
+            let row: String = (0..330)
+                .map(|x| f.cells[(x, y)].symbol().to_owned())
+                .collect();
+            let used = row.trim_end().chars().count();
+            widest = widest.max(used);
+            assert!(
+                used <= 1 + usize::from(screens::detail::MEASURE),
+                "row {y} of {} runs to {used}: {row}",
+                d.task.id
+            );
+        }
+        assert!(widest > 100, "the body didn't reach the measure: {widest}");
+    }
+}
