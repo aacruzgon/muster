@@ -309,6 +309,19 @@ pub struct PushBacklog {
     pub gave_up: u64,
 }
 
+/// An agent that isn't retired and has notices it hasn't read ([`Store::unread_inboxes`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnreadInbox {
+    /// Whose inbox.
+    pub agent: AgentId,
+    /// How many notices are numbered after its read position.
+    pub unread: u64,
+    /// Where its notices are pushed, if anywhere.
+    pub push: Option<PushTarget>,
+    /// Its latest request, as recorded ([`muster_core::Agent::last_seen`]).
+    pub last_seen: Timestamp,
+}
+
 /// A claim ended as expired, by the reaper ([`Store::expire_leases`]) or by
 /// `musterd admin expire-all` ([`Store::expire_all`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1279,6 +1292,14 @@ pub trait Store: Send + Sync {
         &self,
         since: Timestamp,
     ) -> impl Future<Output = StoreResult<PushBacklog>> + Send;
+    /// The agents that aren't retired and have unread notices, in id order, with each
+    /// one's push target and latest request: what `muster_inbox_unread` and
+    /// `muster doctor`'s `unread_inboxes` read (docs/operations.md, "Quiet failures").
+    ///
+    /// Stores without agent records return `None`.
+    fn unread_inboxes(&self) -> impl Future<Output = StoreResult<Option<Vec<UnreadInbox>>>> + Send {
+        async { Ok(None) }
+    }
     /// Marks retired the agents unseen since `before` (30 days ago); their rows stay.
     fn retire_agents(
         &self,

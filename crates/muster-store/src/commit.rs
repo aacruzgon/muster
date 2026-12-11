@@ -192,6 +192,7 @@ impl Commit {
             .checked_add(1)
             .ok_or(CommitFailure::Exhausted("event places"))?;
         let whole = |v: Option<Json>| v.map_or(Value::None, SurrealValue::into_value);
+        tx.wrote_feed();
         tx.run(
             Stmt::new(EVENT)
                 .bind(TASK, task_record(&place.task))

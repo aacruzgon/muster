@@ -5,6 +5,7 @@ use core::time::Duration;
 use std::sync::Arc;
 use std::time::Instant;
 
+use jiff::Timestamp;
 use muster_core::RenewMode;
 
 use crate::{StoreError, StoreResult, TransactionTimedOut};
@@ -38,6 +39,12 @@ pub enum StoreEvent {
     Renewal(RenewMode),
     /// The given number of claims were committed as expired.
     Expired(u64),
+    /// A commit that wrote `task` or `event`, the tables with a change feed, succeeded.
+    FeedCommit {
+        /// The instant just before the commit was sent. Its versionstamp is taken at or
+        /// after this, by the database's clock, which is the server host's.
+        sent: Timestamp,
+    },
 }
 
 type Observer = Arc<dyn Fn(StoreEvent) + Send + Sync>;

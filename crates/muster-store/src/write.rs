@@ -554,6 +554,7 @@ impl<'c> Commit<'c> {
             .ok_or(Fail::Store(StoreError::Unavailable(Box::new(
                 WriteFailure::EventPlaces,
             ))))?;
+        tx.wrote_feed();
         tx.run(
             Stmt::new(
                 "CREATE event SET task = $task, task_rev = $task_rev, task_seq = $task_seq, \

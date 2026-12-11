@@ -70,7 +70,7 @@ use muster_store::{
     ClaimTarget, CloseRequest, DatabaseStatus, EditGuard, ExpiredLease, ExportSnapshot, Inbox,
     InboxQuery, Missing, NewNote, NewTask, PendingPush, PushBacklog, PushSettled, ReadyQuery,
     Renewed, Respond, SchemaVersion, SearchHit, Store, StoreError, StoreResult, StoredResponse,
-    TaskFilter, TaskPatch, TaskSnapshot, WriteContext, Written, event_archive_cutoff,
+    TaskFilter, TaskPatch, TaskSnapshot, UnreadInbox, WriteContext, Written, event_archive_cutoff,
 };
 use serde_json::{Map, Value, json};
 
@@ -2255,6 +2255,31 @@ impl Store for MemStore {
             pending: u64::try_from(pending).map_err(|_| Internal::Exhausted("a count"))?,
             gave_up: u64::try_from(gave_up).map_err(|_| Internal::Exhausted("a count"))?,
         })
+    }
+
+    async fn unread_inboxes(&self) -> StoreResult<Option<Vec<UnreadInbox>>> {
+        let st = self.lock();
+        let mut unread = Vec::new();
+        for (id, agent) in &st.agents {
+            if agent.retired_at.is_some() {
+                continue;
+            }
+            let read = st.inbox_read.get(id).copied().unwrap_or(NoticeNumber::NONE);
+            let count = st
+                .notices
+                .keys()
+                .filter(|(to, number)| to == id && *number > read)
+                .count();
+            if count > 0 {
+                unread.push(UnreadInbox {
+                    agent: id.clone(),
+                    unread: u64::try_from(count).map_err(|_| Internal::Exhausted("a count"))?,
+                    push: st.push.get(id).cloned(),
+                    last_seen: agent.last_seen,
+                });
+            }
+        }
+        Ok(Some(unread))
     }
 
     async fn retire_agents(&self, before: Timestamp) -> StoreResult<Vec<AgentId>> {

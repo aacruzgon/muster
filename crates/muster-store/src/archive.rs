@@ -247,6 +247,8 @@ pub(crate) async fn delete_archived_events(
                     // that deletes it: a refusal here is typed, not the guard's `THROW`.
                     marker_free(&tx, cutoff).await?;
                     retained(&tx, batch, cutoff).await?;
+                    // The deletes are changes in `event`'s feed too.
+                    tx.wrote_feed();
                     let mut res = tx
                         .run(
                             Stmt::new(DELETE)

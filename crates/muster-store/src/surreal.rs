@@ -39,6 +39,7 @@ use core::future::Future;
 use core::num::NonZeroU32;
 use core::time::Duration;
 use std::borrow::Cow;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use jiff::Timestamp;
@@ -58,8 +59,8 @@ use crate::{
     AgentReport, ArchivableEvents, BlockRequest, ChangeSet, ClaimGranted, ClaimRequest,
     CloseRequest, DatabaseStatus, EditGuard, ExpiredLease, ExportSnapshot, NewNote, NewTask,
     ReadyQuery, Renewed, Respond, SearchHit, Store, StoreError, StoreResult, TaskFilter, TaskPatch,
-    TaskSnapshot, WriteContext, Written, archive, claim, export, feed, lifecycle, meta, notice,
-    read, request, write,
+    TaskSnapshot, UnreadInbox, WriteContext, Written, archive, claim, export, feed, lifecycle,
+    meta, notice, read, request, write,
 };
 
 /// The machine recorded on events `musterd` makes itself, with no request behind them: the
@@ -813,6 +814,8 @@ fn unescape(body: &str) -> String {
 #[derive(Debug)]
 pub(crate) struct Tx {
     slot: Arc<tokio::sync::Mutex<Option<Transaction<Any>>>>,
+    /// Whether this transaction wrote a table with a change feed ([`Tx::wrote_feed`]).
+    feed: AtomicBool,
 }
 
 /// The transaction was already taken to be committed or cancelled: a body that keeps using
@@ -825,7 +828,15 @@ impl Tx {
     fn new(inner: Transaction<Any>) -> Self {
         Self {
             slot: Arc::new(tokio::sync::Mutex::new(Some(inner))),
+            feed: AtomicBool::new(false),
         }
+    }
+
+    /// Records that this transaction writes `task` or `event`, the tables with a change
+    /// feed, so its commit is reported ([`crate::telemetry::StoreEvent::FeedCommit`]).
+    /// Every statement that writes either table calls this beside it.
+    pub(crate) fn wrote_feed(&self) {
+        self.feed.store(true, Ordering::Relaxed);
     }
 
     /// Runs a statement and checks every result in it: any statement error is returned, and
@@ -905,11 +916,16 @@ pub(crate) enum Access {
 async fn finish<T>(tx: Tx, result: Result<T, Fail>, access: Access) -> Result<T, Fail> {
     match (result, access) {
         (Ok(value), Access::ReadWrite) => {
+            let feed = tx.feed.load(Ordering::Relaxed);
             let inner = tx
                 .take()
                 .await
                 .ok_or(Fail::Store(StoreError::Unavailable(Box::new(Ended))))?;
+            let sent = Timestamp::now();
             inner.commit().await?;
+            if feed {
+                crate::telemetry::event(crate::telemetry::StoreEvent::FeedCommit { sent });
+            }
             Ok(value)
         }
         (Ok(value), Access::ReadOnly) => {
@@ -2115,6 +2131,12 @@ impl Store for SurrealStore {
 
     async fn push_backlog(&self, since: Timestamp) -> StoreResult<crate::PushBacklog> {
         crate::telemetry::observe("push_backlog", notice::push_backlog(self, since)).await
+    }
+
+    async fn unread_inboxes(&self) -> StoreResult<Option<Vec<UnreadInbox>>> {
+        crate::telemetry::observe("unread_inboxes", notice::unread_inboxes(self))
+            .await
+            .map(Some)
     }
 
     async fn retire_agents(&self, before: Timestamp) -> StoreResult<Vec<muster_core::AgentId>> {

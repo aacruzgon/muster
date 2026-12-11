@@ -673,6 +673,8 @@ async fn put(tx: &Tx, old: &Task, new: &Task) -> Result<(), Fail> {
             );
         }
     };
+    // A lease extended writes the task and no event, so the mark is here too.
+    tx.wrote_feed();
     tx.run(
         stmt.bind(TASK, task_record(&new.id))
             .bind(LAST_CLAIM, last_claim_value(new.last_claim())?)

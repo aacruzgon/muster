@@ -23,7 +23,7 @@ use crate::request::CountOverflow;
 use crate::surreal::{Fail, Param, Stmt, SurrealStore, to_datetime};
 use crate::{
     Inbox, InboxQuery, PendingPush, PushBacklog, PushSettled, Respond, StoreError, StoreResult,
-    WriteContext, Written,
+    UnreadInbox, WriteContext, Written,
 };
 
 const ID: Param = Param::new("id");
@@ -80,6 +80,13 @@ const BACKLOG: &str = "RETURN { \
     pending: array::len(SELECT VALUE id FROM notice WHERE push_pending = true), \
     gave_up: array::len(SELECT VALUE id FROM notice WHERE push_gave_up >= $since) }";
 const PURGE: &str = "DELETE notice WHERE created_at < $before_time RETURN VALUE id";
+/// The agents that aren't retired, with what [`unread_inboxes`] says of each.
+const LIVE_AGENTS: &str = "SELECT record::id(id) AS key, push, last_seen, inbox_read \
+    FROM agent WHERE retired_at = NONE ORDER BY id";
+/// How many of one agent's notices are numbered after its read position: a count of its
+/// key range.
+const UNREAD: &str = "RETURN array::len(\
+    SELECT VALUE id FROM notice:[$agent, $after_number]>..[$agent, ..])";
 
 /// A stored notice, or a stored push target, that doesn't decode: a bug, reported loudly as
 /// the source of [`StoreError::Unavailable`].
@@ -109,6 +116,15 @@ impl From<BadNotice> for Fail {
     fn from(e: BadNotice) -> Self {
         Self::Store(StoreError::Unavailable(Box::new(e)))
     }
+}
+
+/// An agent as [`LIVE_AGENTS`] reads it.
+#[derive(Deserialize)]
+struct AgentRow {
+    key: (String, String),
+    push: Option<String>,
+    last_seen: Timestamp,
+    inbox_read: Option<i64>,
 }
 
 /// A notice row as [`PAGE`] reads it.
@@ -592,6 +608,51 @@ pub(crate) async fn push_backlog(
                     pending: row.pending,
                     gave_up: row.gave_up,
                 })
+            }
+            .await;
+            (tx, result)
+        })
+        .await
+}
+
+/// [`crate::Store::unread_inboxes`]: the agents that aren't retired, then a count of each
+/// one's key range past its read position, in one snapshot.
+pub(crate) async fn unread_inboxes(store: &SurrealStore) -> StoreResult<Vec<UnreadInbox>> {
+    store
+        .read(|tx| async move {
+            let result = async {
+                let mut res = tx.run(Stmt::new(LIVE_AGENTS)).await?;
+                let rows: Vec<serde_json::Value> = res.take(0)?;
+                let mut unread = Vec::new();
+                for row in rows {
+                    let row: AgentRow = serde_json::from_value(row).map_err(BadNotice::Row)?;
+                    let (machine, name) = row.key;
+                    let agent: AgentId = format!("{machine}:{name}")
+                        .parse()
+                        .map_err(BadNotice::Agent)?;
+                    let read = number(row.inbox_read, NoticeNumber::NONE)?;
+                    let mut res = tx
+                        .run(
+                            Stmt::new(UNREAD)
+                                .bind(AGENT, agent.to_string())
+                                .bind(AFTER, as_int(read)?),
+                        )
+                        .await?;
+                    let count: Option<u64> = res.take(0)?;
+                    let Some(count) = count.filter(|n| *n > 0) else {
+                        continue;
+                    };
+                    unread.push(UnreadInbox {
+                        agent,
+                        unread: count,
+                        push: row
+                            .push
+                            .map(|p| p.parse().map_err(BadNotice::Push))
+                            .transpose()?,
+                        last_seen: row.last_seen,
+                    });
+                }
+                Ok(unread)
             }
             .await;
             (tx, result)
