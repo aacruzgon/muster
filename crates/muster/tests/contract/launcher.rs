@@ -949,7 +949,8 @@ fn a_hangup_that_reached_the_whole_group_is_not_passed_on_again() {
         let _ = terminal.wait();
     });
     assert_eq!(bench.read("signals"), "");
-    assert_eq!(bench.note().0, NoteKind::Progress);
+    // It exited 0 and wrote no report: released, with nothing to say.
+    assert_eq!(bench.notes(), []);
 }
 
 // ---- a signal before the command starts -------------------------------------------------
