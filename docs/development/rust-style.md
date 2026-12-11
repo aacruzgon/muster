@@ -53,7 +53,7 @@ They are adapted from the house style of `uwb-positioning` (its roadmap's "Libra
 
 ## Checks
 
-Before a commit that touches Rust, and in CI:
+CI runs these on every pull request. On the Mac, run only `cargo fmt --all --check` and targeted `-p` tests of what you changed, under `mac-cargo-lock`; heavier work that CI can't do runs on the PC ([What runs where](pull-requests.md#what-runs-where)).
 
 ```sh
 cargo fmt --all --check

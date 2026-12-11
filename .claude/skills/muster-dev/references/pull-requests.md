@@ -18,19 +18,27 @@ A new push cancels the pull request's older run. A label change starts no run.
 
 `audit`, the auditor's commit status, is the fifth required check.
 
-**Heavy checks run in CI, not on the Mac.** The 18 GiB Mac froze under parallel workers'
-builds (2026-12-10), so the user's rule is:
+**What runs where** ([Pull requests and CI](../../../../docs/development/pull-requests.md#what-runs-where)):
 
-- locally: `cargo fmt --all --check`, and targeted tests of what you changed,
-  `mac-cargo-lock cargo test -p <crate> <filter>`;
-- never locally: workspace-wide `cargo test`, `cargo clippy`, `cargo doc`, `cargo deny`.
+**On the Mac, workers and auditors run only light checks.** The 18 GiB Mac froze under parallel
+builds (2026-12-10), so there they run only:
+
+- `cargo fmt --all --check`;
+- targeted tests of what changed, `mac-cargo-lock cargo test -p <crate> <filter>`.
 
 `mac-cargo-lock` (`~/.local/bin` on this deployment's Mac, not in the repo) holds one of two
 shared build slots for the command, and sets line-tables-only debug info, unpacked split debug
 info and `CARGO_BUILD_JOBS=6` unless you set them. It waits for a free slot.
 
-On the PC, `CARGO_BUILD_JOBS=8` and one workspace build at a time: check
-`pgrep -af 'cargo (test|build|clippy)'` first.
+**CI runs the workspace-wide checks,** `cargo test`, `cargo clippy`, `cargo doc` and
+`cargo deny`. Never run them on the Mac.
+
+**Heavier work that CI can't do runs on the PC:** a migration on a copy of real data, strace
+proofs, load runs, and anything that needs the PC's own setup. It uses scratch ports and scratch
+directories ([scratch servers](machines.md#scratch-servers)), builds with `CARGO_BUILD_JOBS=8` or
+fewer at low priority, one workspace build at a time (check
+`pgrep -af 'cargo (test|build|clippy)'` first), and never touches the live server. An auditor reads CI's results, and may run these
+checks on the PC when its audit needs them.
 
 Nothing in a pull request's CI runs on macOS; the Mac's build is checked by the targeted tests
 you run there and by the nightly Mac VM run ([Nightly](../../../../docs/development/pull-requests.md#nightly-and-weekly-results)).
@@ -56,7 +64,9 @@ unless `MUSTER_REQUIRE_SURREAL=1`. On this deployment's Mac the binary is
 
 `T0`'s `MemStore` lets server and CLI tests run without a database; nothing about atomicity is
 tested on it. Follow the [test rules](../../../../docs/development/rust-style.md#tests): a negative
-test proves its stimulus arrived, a race test proves its contenders overlapped.
+test proves its stimulus arrived, a race test proves its contenders overlapped. A test that runs
+the `musterd` binary starts it with `muster_testkit::sandbox::Sandbox::command`
+([A test's `musterd`](../../../../docs/testing.md)).
 
 ## Opening the pull request
 
@@ -96,8 +106,8 @@ From [Labels](../../../../docs/development/pull-requests.md#labels) and `.github
 ## Audit and merge
 
 **The audit** ([procedure](../../../../docs/development/audit.md)) is done by a separate Claude
-worker, usually `deep`, never the author and never a Codex or agy worker. It reruns the checks,
-reads every changed line against the docs, writes missing tests, pushes fixes (each with a test
+worker, usually `deep`, never the author and never a Codex or agy worker. It reads CI's results,
+runs the [checks that fit](#checks) the Mac or the PC, reads every changed line against the docs, writes missing tests, pushes fixes (each with a test
 that fails first) to the PR's branch, comments its report (`gh pr comment <n> --body-file`), and
 sets the status on the head it audited:
 

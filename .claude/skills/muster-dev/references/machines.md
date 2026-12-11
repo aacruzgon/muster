@@ -53,6 +53,9 @@ SurrealDB and `musterd` on the PC:
 - **Data and config in a temporary directory**, with SurrealDB's flags and memory settings as
   in [Muster without Rex](../../../../docs/without-rex.md#a-quick-start-on-one-machine), its own
   passwords and machine token, and SurrealDB 4.0.1 (`~/.local/opt/surreal-4.0.1/surreal` on the PC).
+- **Build `musterd` for it:** after `cargo test`, `target/debug/musterd` is the `test-env` build,
+  which refuses to run outside a test's sandbox. Run `cargo build -p musterd` before starting a
+  scratch server from `target/debug`.
 - **Point a CLI at it** with its own config directory: `XDG_CONFIG_HOME=<dir> muster status`,
   with `<dir>/muster/config.toml` and the token beside it. `rex-agent` takes another `muster`
   through `REX_AGENT_MUSTER`.

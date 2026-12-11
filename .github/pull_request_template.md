@@ -8,7 +8,7 @@
 
 ## Checks
 
-- [ ] `cargo fmt`, clippy, tests and `cargo doc` pass locally (docs/development/rust-style.md#checks)
+- [ ] `cargo fmt` and targeted tests pass (on the Mac, under `mac-cargo-lock`), CI is green, and anything CI can't check was run on the PC's scratch servers at low priority (docs/development/pull-requests.md#what-runs-where)
 - [ ] Docs updated where the behaviour they describe changed
 - [ ] Touches only this lane's files, or the brief says why not
 
