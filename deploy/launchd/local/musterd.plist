@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  musterd for a single-machine Muster on macOS (docs/quickstart-macos.md): a LaunchAgent of
+  the user, loaded at login. deploy/install-local-mac.sh installs it as
+  ~/Library/LaunchAgents/__LABEL__.plist, with the placeholders replaced, and loads it.
+
+  musterd runs in `local` mode (docs/security.md, "Peer-check modes"), bound to 127.0.0.1,
+  so it needs no Tailscale and no PATH beyond launchd's own.
+  - CREDENTIALS_DIRECTORY: launchd has no LoadCredential=, so musterd reads musterd.pass
+    from ~/.config/muster itself (mode 700, the file mode 600). The password is never in
+    the environment or on the command line.
+  - XDG_RUNTIME_DIR: macOS sets none. ~/.local/run (mode 700) holds musterd/admin.sock and
+    its lock; `musterd admin` commands need the same value.
+  - HOME is set, so `~` in musterd.toml is this home.
+  - KeepAlive restarts it when it exits non-zero, after 2 s, and launchd-run turns exit 78
+    (a drifted schema, a refused sign-in) into a clean exit, which leaves it down.
+  - Logs: JSON lines in ~/Library/Logs/muster/musterd.log.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>__LABEL__</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>__HOME__/.local/libexec/muster/launchd-run</string>
+    <string>__HOME__/.local/bin/musterd</string>
+    <string>--config</string>
+    <string>__HOME__/.config/muster/musterd.toml</string>
+    <string>serve</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>__HOME__</string>
+    <key>CREDENTIALS_DIRECTORY</key>
+    <string>__HOME__/.config/muster</string>
+    <key>XDG_RUNTIME_DIR</key>
+    <string>__HOME__/.local/run</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <key>ThrottleInterval</key>
+  <integer>2</integer>
+  <key>ProcessType</key>
+  <string>Standard</string>
+  <key>StandardOutPath</key>
+  <string>__HOME__/Library/Logs/muster/musterd.log</string>
+  <key>StandardErrorPath</key>
+  <string>__HOME__/Library/Logs/muster/musterd.log</string>
+</dict>
+</plist>

@@ -1,0 +1,59 @@
+---
+name: Alpha bug report
+about: Something went wrong while trying Muster (docs/alpha.md)
+title: "alpha: "
+labels: ["type: fix"]
+---
+
+<!--
+Thank you for trying Muster. Never paste a secret: not ~/.config/muster/token, not a *.pass
+file, not a claim token (MUSTER_TOKEN, or "token" in `muster claim --json`). Check what you
+paste; `muster doctor` and the logs don't print them.
+-->
+
+## What happened
+
+<!-- What you did, step by step, with the exact commands; what you expected; what happened instead, with the output. -->
+
+1.
+2.
+3.
+
+**Expected:**
+
+**Got:**
+
+## `muster status`
+
+```text
+
+```
+
+## `muster doctor`
+
+```text
+
+```
+
+## Versions
+
+<!-- Paste the output of:
+muster --version; musterd --version; git -C ~/src/muster rev-parse --short HEAD; sw_vers -productVersion; uname -m
+and the agent you used, with its version (claude --version, codex --version, ...). -->
+
+```text
+
+```
+
+## How it is installed
+
+- [ ] `deploy/install-local-mac.sh` ([quick start](https://github.com/aacruzgon/muster/blob/main/docs/quickstart-macos.md))
+- [ ] Another way:
+
+## Logs
+
+<!-- If the server misbehaved: the last lines of ~/Library/Logs/muster/musterd.log, surreal.log or backup.log around the time it happened. -->
+
+```text
+
+```

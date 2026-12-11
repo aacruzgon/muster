@@ -9,12 +9,14 @@
 //!
 //! The root password is `/etc/muster/root.pass`, which only root can read, so the command
 //! runs under `sudo`, with `--config` naming your `musterd.toml`: the users' password files
-//! are read from its directory.
+//! are read from its directory. A single-user install keeps it in its own mode-700
+//! configuration directory instead and names it with `--root-password-file`, with no `sudo`
+//! (deploy/install-local-mac.sh).
 
 use std::fmt::Write as _;
 use std::io::Write;
+use std::path::Path;
 
-use crate::admin::env::Env;
 use crate::admin::error::AdminError;
 use crate::admin::sql::{Sql, SqlError};
 use crate::admin::{DATABASE, NAMESPACE, ROOT_USER, Setup, write_line};
@@ -97,10 +99,14 @@ fn without_passwords(error: SqlError, users: &[(DatabaseUser, Secret)]) -> SqlEr
     }
 }
 
-/// Runs `define-users`.
-pub(crate) async fn run(setup: &Setup, env: &Env, out: &mut impl Write) -> Result<(), AdminError> {
+/// Runs `define-users`, signing in as root with the password in `root_password_file`.
+pub(crate) async fn run(
+    setup: &Setup,
+    root_password_file: &Path,
+    out: &mut impl Write,
+) -> Result<(), AdminError> {
     // Every file is read before anything is defined, so a missing one changes nothing.
-    let root = read_password(&env.root_password_file)?;
+    let root = read_password(root_password_file)?;
     let users = USERS
         .into_iter()
         .map(|user| {

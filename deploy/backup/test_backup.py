@@ -161,10 +161,14 @@ class PasswordAndConfigTests(unittest.TestCase):
             os.chmod(p, 0o400)
             self.assertEqual(mb.read_password_file(p), "s3cret-pass")
 
-            # Group-readable or world-readable is refused.
-            os.chmod(p, 0o640)
-            with self.assertRaises(mb.BackupError):
-                mb.read_password_file(p)
+            # Any group or other bit is refused, and the message says how to fix it.
+            for mode in (0o640, 0o644, 0o604, 0o620, 0o602, 0o610, 0o601, 0o660, 0o666):
+                os.chmod(p, mode)
+                with self.assertRaises(mb.BackupError) as ctx:
+                    mb.read_password_file(p)
+                self.assertIn(f"mode {mode:04o}", str(ctx.exception))
+                self.assertIn(f"chmod 600 {p}", str(ctx.exception))
+                self.assertNotIn("s3cret", str(ctx.exception))
             os.chmod(p, 0o600)
 
             # Empty, double newline, bare CR, tab, NUL, non-UTF8 are all refused.
@@ -180,6 +184,32 @@ class PasswordAndConfigTests(unittest.TestCase):
                 p.write_bytes(bad)
                 with self.assertRaises(mb.BackupError, msg=f"accepted {bad!r}"):
                     mb.read_password_file(p)
+
+    def test_a_fifo_at_the_password_path_is_refused_without_blocking(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "backup.pass"
+            os.mkfifo(p, 0o600)
+            # Without O_NONBLOCK the open waits for a writer forever; fail the test instead.
+            previous = signal.signal(signal.SIGALRM, lambda *_: self.fail("open blocked"))
+            signal.alarm(5)
+            try:
+                with self.assertRaisesRegex(mb.BackupError, "not a regular file"):
+                    mb.read_password_file(p)
+            finally:
+                signal.alarm(0)
+                signal.signal(signal.SIGALRM, previous)
+
+    def test_a_password_file_must_be_the_reader_s_or_root_s_unless_root_reads_it(self) -> None:
+        p = Path("/home/me/.config/muster/backup.pass")
+        mb.check_password_file(p, 0o100600, 1000, 1000)
+        mb.check_password_file(p, 0o100400, 0, 1000)
+        mb.check_password_file(p, 0o100600, 1000, 0)
+        with self.assertRaises(mb.BackupError) as ctx:
+            mb.check_password_file(p, 0o100600, 1001, 1000)
+        self.assertIn(f"chown 1000 {p}", str(ctx.exception))
+        for owner, user in ((1000, 1000), (0, 0), (1000, 0)):
+            with self.assertRaises(mb.BackupError):
+                mb.check_password_file(p, 0o100640, owner, user)
 
     def test_config_validation(self) -> None:
         base_env = {
@@ -209,6 +239,30 @@ class PasswordAndConfigTests(unittest.TestCase):
             mb.load_config({**base_env, "MUSTER_RETENTION_HOURLY": "0"})
         with self.assertRaises(mb.BackupError):
             mb.load_config({**base_env, "MUSTER_RETENTION_DAILY": "-5"})
+
+    def test_encryption_off_needs_no_recipient_and_refuses_one(self) -> None:
+        base_env = {"HOME": "/tmp/fakehome", "MUSTER_ENCRYPT": "0"}
+        cfg = mb.load_config(base_env)
+        self.assertFalse(cfg.encrypt)
+        self.assertEqual(cfg.age_recipient, "")
+        self.assertEqual(cfg.archive_suffix, ".gz")
+        self.assertEqual(cfg.pass_file, Path("/tmp/fakehome/.config/muster/backup.pass"))
+        # Encryption stays the default, and still needs a recipient.
+        self.assertTrue(mb.load_config({"HOME": "/tmp/h", "MUSTER_AGE_RECIPIENT": FAKE_RECIPIENT}).encrypt)
+        with self.assertRaises(mb.BackupError):
+            mb.load_config({"HOME": "/tmp/h"})
+        # A recipient with encryption off is a mistake either way round.
+        with self.assertRaises(mb.BackupError):
+            mb.load_config({**base_env, "MUSTER_AGE_RECIPIENT": FAKE_RECIPIENT})
+        with self.assertRaises(mb.BackupError):
+            mb.load_config({**base_env, "MUSTER_ENCRYPT": "maybe"})
+
+    def test_both_archive_kinds_are_managed(self) -> None:
+        for name in ("muster-20261209T180000Z.surql.zst.age", "muster-20261209T180000Z.surql.gz"):
+            self.assertIsNotNone(mb.HOURLY_ARCHIVE_RE.match(name), name)
+        for name in ("muster-daily-20261209.jsonl.zst.age", "muster-daily-20261209.jsonl.gz"):
+            self.assertIsNotNone(mb.DAILY_ARCHIVE_RE.match(name), name)
+        self.assertIsNone(mb.HOURLY_ARCHIVE_RE.match("muster-20261209T180000Z.surql"))
 
     def test_token_redaction(self) -> None:
         tok = "a1b2c3d4" * 8
@@ -270,6 +324,24 @@ class EncryptionTests(unittest.TestCase):
             )
             self.assertNotEqual(bad.returncode, 0)
             self.assertEqual(bad.stdout, b"")
+
+    def test_compress_only_round_trips_at_mode_600(self) -> None:
+        import gzip
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            src = tmp_path / "export.surql"
+            sample = b"OPTION IMPORT;\nCREATE task:['uwb', 1] SET title = 'Keep me';\n" * 1000
+            src.write_bytes(sample)
+            dest = tmp_path / "export.surql.gz"
+            digest = mb.compress_only(src, dest)
+            self.assertEqual(digest, mb.sha256_file(dest))
+            self.assertEqual(stat.S_IMODE(dest.stat().st_mode), 0o600)
+            self.assertLess(dest.stat().st_size, len(sample))
+            self.assertEqual(gzip.decompress(dest.read_bytes()), sample)
+            # The same input gives the same bytes: no time in the header.
+            again = tmp_path / "again.surql.gz"
+            self.assertEqual(mb.compress_only(src, again), digest)
 
     def test_encrypt_pipeline_propagates_tool_failure(self) -> None:
         zstd_bin = resolve_tool("MUSTER_ZSTD_BIN", "zstd")
@@ -1363,6 +1435,78 @@ class EndToEndSurrealBackupTests(unittest.TestCase):
             self.assertIsNone(failed_manifest["file"])
             self.assertIsNone(failed_manifest["sha256"])
             self.assertFalse((export_dir / "muster-20261209T190000Z.surql.zst.age").exists())
+
+
+class UnencryptedEndToEndTests(unittest.TestCase):
+    """`MUSTER_ENCRYPT=0` against a real scratch SurrealDB 4.0.1 and `musterd restore-test`,
+    with neither `age` nor `zstd` on the run's path."""
+
+    def test_an_unencrypted_run_writes_gzip_archives_that_restore(self) -> None:
+        import gzip
+
+        surreal_bin, musterd_bin = require_surreal_and_musterd(self)
+        db = ScratchSurreal(self, surreal_bin)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            pass_file = tmp_path / "backup.pass"
+            pass_file.write_text(f"{ScratchSurreal.BACKUP_PASS}\n", encoding="utf-8")
+            os.chmod(pass_file, 0o600)
+            fake_muster = tmp_path / "fake-muster"
+            fake_muster.write_text(
+                "#!/bin/sh\n"
+                '[ "$1" = "export" ] && printf \'{"record":"project","key":"uwb"}\\n\' && exit 0\n'
+                "exit 1\n",
+                encoding="utf-8",
+            )
+            os.chmod(fake_muster, 0o755)
+            export_dir = tmp_path / "exports"
+            cfg = mb.Config(
+                export_dir=export_dir,
+                age_recipient="",
+                retention_hourly=48,
+                retention_daily=30,
+                surreal_endpoint=db.endpoint,
+                surreal_bin=surreal_bin,
+                musterd_bin=musterd_bin,
+                muster_bin=str(fake_muster),
+                # Neither tool may run: a run that tried would fail.
+                age_bin="/nonexistent/age",
+                zstd_bin="/nonexistent/zstd",
+                pass_file=pass_file,
+                daily_jsonl=True,
+                encrypt=False,
+            )
+            t1 = datetime(2026, 12, 9, 18, 0, 0, tzinfo=timezone.utc)
+            manifest = mb.run_backup(cfg, now=t1)
+            self.assertEqual(manifest["restore_test"], "passed")
+            self.assertEqual(manifest["file"], "muster-20261209T180000Z.surql.gz")
+            archive = export_dir / str(manifest["file"])
+            self.assertEqual(stat.S_IMODE(archive.stat().st_mode), 0o600)
+            self.assertEqual(mb.sha256_file(archive), manifest["sha256"])
+            surql = gzip.decompress(archive.read_bytes()).decode("utf-8")
+            self.assertIn("STRICT", surql)
+            self.assertIn("Ship B1", surql)
+            self.assertNotIn("DEFINE USER", surql)
+
+            # The plaintext restores: restore-test on the decompressed export passes.
+            plain = tmp_path / "restored.surql"
+            plain.write_text(surql, encoding="utf-8")
+            manifest_copy = tmp_path / "restored.manifest.json"
+            manifest_copy.write_text(json.dumps(manifest), encoding="utf-8")
+            passed, output = mb.run_restore_test(cfg, plain, manifest_copy)
+            self.assertTrue(passed, output)
+
+            daily = export_dir / "muster-daily-20261209.jsonl.gz"
+            self.assertIn(b'"record":"project"', gzip.decompress(daily.read_bytes()))
+
+            # Retention manages the .gz archives: past 48 hours, the first export goes, since
+            # a later one is its day's newest; that one stays as the day's.
+            mb.run_backup(cfg, now=t1 + timedelta(hours=1))
+            mb.run_backup(cfg, now=t1 + timedelta(hours=49))
+            self.assertFalse(archive.exists())
+            self.assertTrue((export_dir / "muster-20261209T190000Z.surql.gz").is_file())
+            self.assertTrue((export_dir / "muster-20261211T190000Z.surql.gz").is_file())
+
 
 
 if __name__ == "__main__":

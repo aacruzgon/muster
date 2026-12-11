@@ -1397,11 +1397,92 @@ async fn peer_check_local_replaces_a_stale_socket_and_requires_a_token() {
 
 // ---- Password files -----------------------------------------------------------------
 
+/// Writes a password file as an install does: mode 600, so [`read_password`] accepts it.
+pub(crate) fn write_secret(path: &std::path::Path, contents: impl AsRef<[u8]>) {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .and_then(|mut file| file.write_all(contents.as_ref()))
+        .unwrap();
+}
+
 fn read_password_text(bytes: &[u8]) -> Result<Secret, PasswordFileError> {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(PASSWORD_CREDENTIAL);
-    std::fs::write(&path, bytes).unwrap();
+    write_secret(&path, bytes);
     read_password(&path)
+}
+
+#[test]
+fn read_password_refuses_a_file_group_or_others_may_read_and_says_how_to_fix_it() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(PASSWORD_CREDENTIAL);
+    write_secret(&path, "s3cret\n");
+    // 0600 and 0400 (systemd's LoadCredential= copy) are private.
+    for mode in [0o600, 0o400] {
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        assert_eq!(read_password(&path).unwrap().expose(), "s3cret", "{mode:o}");
+    }
+    for mode in [
+        0o644, 0o640, 0o604, 0o620, 0o602, 0o610, 0o601, 0o660, 0o666,
+    ] {
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        let error = read_password(&path).unwrap_err();
+        assert!(
+            matches!(&error, PasswordFileError::Exposed { mode: m, .. } if *m == mode),
+            "{mode:o}: {error:?}"
+        );
+        let shown = error.to_string();
+        assert!(shown.contains(&format!("{mode:04o}")), "{shown}");
+        assert!(
+            shown.contains(&format!("chmod 600 {}", path.display())),
+            "{shown}"
+        );
+        assert!(!shown.contains("s3cret"), "{shown}");
+    }
+}
+
+#[test]
+fn a_password_file_must_be_the_reader_s_or_root_s_unless_root_reads_it() {
+    let path = std::path::Path::new("/home/me/.config/muster/admin.pass");
+    // The reader's own file, and root's (/etc/muster/root.pass read by its owner).
+    assert!(check_password_file(path, 0o100_600, 1000, 1000).is_ok());
+    assert!(check_password_file(path, 0o100_600, 0, 1000).is_ok());
+    assert!(check_password_file(path, 0o100_600, 0, 0).is_ok());
+    // Root reads the user's files: `sudo musterd admin define-users`.
+    assert!(check_password_file(path, 0o100_600, 1000, 0).is_ok());
+    // Another user's file: that user may read or change it.
+    let error = check_password_file(path, 0o100_600, 1001, 1000).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            PasswordFileError::Owner {
+                owner: 1001,
+                user: 1000,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    let shown = error.to_string();
+    assert!(
+        shown.contains("chown 1000 /home/me/.config/muster/admin.pass"),
+        "{shown}"
+    );
+    assert!(shown.contains("chmod 600"), "{shown}");
+    // Exposure is refused first, whoever owns it, root included.
+    for (owner, user) in [(1000, 1000), (0, 0), (1000, 0)] {
+        assert!(matches!(
+            check_password_file(path, 0o100_640, owner, user),
+            Err(PasswordFileError::Exposed { mode: 0o640, .. })
+        ));
+    }
 }
 
 #[test]

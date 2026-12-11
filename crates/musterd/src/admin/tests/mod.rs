@@ -128,7 +128,7 @@ impl Rig {
 
     /// Writes the password file `name`.
     pub(super) fn password(&self, name: &str, password: &str) {
-        std::fs::write(self.dir.path().join(name), format!("{password}\n")).unwrap();
+        crate::tests::write_secret(&self.dir.path().join(name), format!("{password}\n"));
     }
 
     /// Runs `command` in the rig's environment.

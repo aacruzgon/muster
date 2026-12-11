@@ -100,11 +100,19 @@ pub enum Admin {
     },
     /// Define the `musterd`, `muster_admin` and `muster_backup` database users from
     /// their password files, as root: at setup, and after every restore (direct, as
-    /// root, with `/etc/muster/root.pass`).
+    /// root, with `/etc/muster/root.pass` or `--root-password-file`).
     ///
-    /// Run it with `sudo`, and name your `musterd.toml` with `--config`: `musterd.pass`,
-    /// `admin.pass` and `backup.pass` are read from its directory.
-    DefineUsers,
+    /// With root's `/etc/muster/root.pass`, run it with `sudo`, and name your
+    /// `musterd.toml` with `--config`: `musterd.pass`, `admin.pass` and `backup.pass` are
+    /// read from its directory.
+    DefineUsers {
+        /// Read SurrealDB's root password from this file instead of
+        /// `/etc/muster/root.pass`: a single-user install keeps it in its own mode-700
+        /// configuration directory, and needs no `sudo` (docs/quickstart-macos.md). A
+        /// leading `~/` is your home directory.
+        #[arg(long, value_name = "FILE")]
+        root_password_file: Option<PathBuf>,
+    },
     /// Machine tokens.
     #[command(subcommand)]
     Token(TokenCommand),
@@ -221,7 +229,13 @@ async fn execute(
         Admin::ExpireAll { direct: true } => expire::direct(&setup()?, env, out).await,
         Admin::ExpireAll { direct: false } => expire::over_socket(env, out).await,
         Admin::RestoreTest { file, manifest } => restore_test::run(env, file, manifest, out).await,
-        Admin::DefineUsers => define_users::run(&setup()?, env, out).await,
+        Admin::DefineUsers { root_password_file } => {
+            let root = match root_password_file {
+                Some(path) => expand_home(path, env.home.as_deref())?,
+                None => env.root_password_file.clone(),
+            };
+            define_users::run(&setup()?, &root, out).await
+        }
         Admin::Token(TokenCommand::Rotate { machine }) => {
             tokens::command(env, machine, out, notes).await
         }
