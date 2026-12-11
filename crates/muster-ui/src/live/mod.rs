@@ -876,4 +876,28 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn hostile_text_in_an_opened_task_never_reaches_the_pane_as_an_escape() {
+        let s = hostile_snapshot();
+        let model = Model::new(&s, s.taken_at, TimeZone::UTC);
+        assert!(s.details.len() > 1, "the fixture opens no tasks");
+        for d in &s.details {
+            for (cols, rows) in [(200, 60), (50, 30)] {
+                let mut canvas = Canvas::new(cols, rows, Theme::new(Mode::Dark), Pixels::Drawn);
+                screens::detail::draw(&model, &mut canvas, Screen::Overview, &d.task.id, 0);
+                let frame = canvas.finish();
+                let mut out = String::new();
+                super::cells::draw(&mut out, None, &frame.cells);
+                only_our_escapes(&out);
+                let shown: String = (0..rows)
+                    .flat_map(|y| (0..cols).map(move |x| (x, y)))
+                    .map(|p| frame.cells[p].symbol().to_owned())
+                    .collect();
+                if cols == 200 {
+                    assert!(shown.contains("x]52;c;"), "the hostile title isn't drawn");
+                }
+            }
+        }
+    }
 }
