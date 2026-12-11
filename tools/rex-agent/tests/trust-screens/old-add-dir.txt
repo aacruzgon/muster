@@ -1,0 +1,12 @@
+
+────────────────────────────────────────────────────────────────────────────────
+ Adding a new directory:
+
+ /Users/someone/.claude/rex-agent/share/w1
+
+ Claude Code'll be able to read, edit, and execute files here.
+
+ ❯ 1. Yes, I trust this folder
+   2. No, exit
+
+ Enter to confirm · Esc to cancel

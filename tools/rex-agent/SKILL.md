@@ -438,13 +438,31 @@ rex-agent spawn --account work [--require-quota] ...
 `wait` reports `blocked` with a reason:
 
 - **"folder trust prompt"**: Claude Code asks whether to trust a folder it hasn't seen
-  ("Accessing workspace:" for the cwd, "Adding a new directory:" for each `--add-dir`).
+  ("Accessing workspace:" for the cwd, "Adding a new directory:" for each `--add-dir`). Since
+  2.1.346 it lists **"No, exit" first and selected**, so Enter or Esc there ends the worker,
+  and for a folder in a git repository it says that yes trusts **the whole repository**. Its
+  `--add-dir` prompt (a share folder outside the worktree, as with the generic defaults) offers
+  "Yes, add it", for that session only.
   rex-agent answers these itself, so that workers never sit waiting at one: `spawn` and
-  `revive` start `rex-agent trust-watch NAME` in the background for 2 minutes. It accepts a prompt only for the worker's **own** folders (its worktree, its
-  `--cwd` and its share folder, joined across wrapped lines), and leaves any other folder on
-  screen and pushes a message to the orchestrator. Log: `runs/<name>/trust.log`.
-  `REX_AGENT_AUTO_TRUST=0` turns it off. To answer one by hand: Down, then Enter, with
-  `rex send-key -s "$REX_SESSION" -b <block> down && rex send-key -s "$REX_SESSION" -b <block> enter`.
+  `revive` start `rex-agent trust-watch NAME` in the background for 2 minutes. It accepts a
+  prompt only for the worker's **own** folders (its worktree, its `--cwd` and its share
+  folder, joined across wrapped lines) and only when the repository it names is the one the
+  worktree came from (or, without a worktree, the worker's own cwd); it presses Enter only with
+  a "Yes" option selected. Any other folder or repository, a prompt it can't read (the screen
+  is kept in `runs/<name>/trust-screen.txt`) or one whose "Yes" it can't select stays on
+  screen and is pushed to the orchestrator. Log: `runs/<name>/trust.log`.
+  `REX_AGENT_AUTO_TRUST=0` turns it off. A worktree of a repository Claude Code already trusts
+  gets no prompt (2.1.346), so in practice the prompt, and the auto-accept, come only with a
+  repository nobody has trusted yet, such as one spawned into with `--cwd`: accepting it lets
+  that repository's `.claude` settings and hooks run in the worker. For a repository from a
+  source you don't trust, spawn with `REX_AGENT_AUTO_TRUST=0` and decide by hand. Until a Claude worker has taken its first prompt,
+  and while its pane is at any prompt, a `tell`, `send` or Muster notice that can't reach its
+  inbox is held and handed over with its next prompt rather than pasted (a paste ends in
+  Enter, which a trust prompt drawn a moment later would take as "No, exit"); `send --paste`
+  refuses then. To answer
+  one by hand: Down, check that "Yes" is selected, then Enter:
+  `rex send-key -s "$REX_SESSION" -b <block> down`, `rex capture -s "$REX_SESSION" -b <block> --trim | tail -8`,
+  `rex send-key -s "$REX_SESSION" -b <block> enter`.
 - **A permission prompt** (Claude Code reported `blocked` to Rex): capture the pane
   (`rex capture -s "$REX_SESSION" -b <block> --trim | tail -30`), and answer it only if the
   action is plainly within the task. Otherwise ask the user.

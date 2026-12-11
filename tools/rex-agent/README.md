@@ -80,7 +80,7 @@ For notifications, `install.sh --notify` writes `~/Library/LaunchAgents/local.re
 
 ## Tests
 
-[`../test_rex_agent_config.py`](../test_rex_agent_config.py) covers the settings and runs in CI's `check` job with the other tools' tests:
+[`../test_rex_agent_config.py`](../test_rex_agent_config.py) covers the settings, and [`../test_rex_agent_trust.py`](../test_rex_agent_trust.py) Claude Code's folder trust prompt (`trust-watch`, and messages held while a worker sits at a prompt) against the screens in [`tests/trust-screens`](tests/trust-screens/README.md). They run in CI's `check` job with the other tools' tests:
 
 ```sh
 python3 -I -B -m unittest discover -s tools -p 'test_rex_agent*.py' -v

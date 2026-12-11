@@ -550,41 +550,117 @@ def rex_program_status(meta):
 
 def screen_has_trust_prompt(meta):
     p = rex("capture", "-s", meta["session"], "-b", meta["block"], "--trim", check=False)
-    return p.returncode == 0 and "trust this folder" in p.stdout
+    return p.returncode == 0 and trust_prompt_on_screen(p.stdout)
 
 
 # Claude Code asks before it works in a folder it hasn't been trusted in: "Accessing workspace:"
 # for the worker's cwd, "Adding a new directory:" for each --add-dir. The user authorized
 # (2026-11-24) accepting these for a worker's OWN folders, so a worker never sits waiting
 # when nobody is watching. Anything else is left on screen and reported to the orchestrator.
+#
+# The screen, as Claude Code 2.1.346 draws it (captured 2026-12-11, #229):
+#
+#    Accessing workspace:
+#
+#    /Volumes/P7/worktrees/live-repo/worker
+#
+#    Quick safety check: Is this a project you created or one you trust? ...
+#    This folder is part of the repository at:
+#    /Volumes/P7/worktrees/.agent-share/x/live-repo
+#    Saying yes trusts that whole repository, including anything added there later, ...
+#
+#    ❯ No, exit
+#      Yes, I trust this folder and its repository
+#
+#    enter to confirm · esc to cancel
+#
+# "No, exit" comes first and is selected, so Enter or Esc on this screen ends Claude Code
+# ("Claude Code didn't start because this folder isn't trusted"). Earlier versions wrote
+# "Enter to confirm", and had no repository section. When the dialog doesn't fit the pane,
+# the blank lines go and the repository path is drawn behind a "│" gutter; a long path wraps
+# at the pane's width.
 TRUST_HEADERS = ("Accessing workspace:", "Adding a new directory:")
+# The line under the options, in lower case: "Enter to confirm" before 2.1.346, "enter to
+# confirm · esc to cancel" in its workspace prompt, "To add it, press ↓ to Yes, then Enter
+# (your text is kept) · esc to exit" in its --add-dir prompt.
+TRUST_CONFIRMS = ("enter to confirm", "then enter")
+TRUST_REPO = "part of the repository at:"
 TRUST_WATCH_SECONDS = 120
+TRUST_UNREAD_SECONDS = 2  # how long a prompt must stay unreadable before it is reported
+
+
+def trust_prompt_on_screen(screen):
+    """A folder trust prompt is on SCREEN, whether parse_trust_prompt can read it or not."""
+    low = (screen or "").lower()
+    return "trust this folder" in low or any(h.lower() in low for h in TRUST_HEADERS)
+
+
+def _trust_line(line):
+    """A screen line without its indent and its "│" gutter."""
+    t = line.strip()
+    if t.startswith("│"):
+        t = t[1:].strip()
+    return t
+
+
+def _path_prefix_exists(p):
+    """P is an existing path, or the start of one (a path cut where the pane wrapped it)."""
+    if os.path.exists(p):
+        return True
+    parent, base = os.path.split(p)
+    try:
+        return bool(base) and any(e.startswith(base) for e in os.listdir(parent or "/"))
+    except OSError:
+        return False
+
+
+def _wrapped_path(lines, i):
+    """The path that starts on lines[i], joined with the lines it wrapped onto. A following line
+    belongs to it only while the joined text still names (the start of) a path on disk, so the
+    sentence after the path is never taken for part of it, blank line between them or not."""
+    path = lines[i]
+    for t in lines[i + 1:]:
+        if not t:
+            break
+        nxt = next((c for c in (path + t, path + " " + t) if _path_prefix_exists(c)), None)
+        if not nxt:
+            break
+        path = nxt
+    return path
 
 
 def parse_trust_prompt(screen):
-    """(path, yes_selected) for a trust prompt on screen, else None."""
-    lines = (screen or "").splitlines()
+    """(path, repository or None, the selected option's text) for the last trust prompt on
+    SCREEN, else None (no prompt, or one this version can't read)."""
+    lines = [_trust_line(l) for l in (screen or "").splitlines()]
     heads = [i for i, l in enumerate(lines) if any(h in l for h in TRUST_HEADERS)]
     if not heads:
         return None
     tail = lines[heads[-1]:]
-    if not any("Enter to confirm" in l for l in tail) or not any("Yes," in l for l in tail):
+    options = [re.sub(r"^(❯\s*)?(\d+\.\s*)?", "", l) for l in tail]
+    if not any(c in l.lower() for l in tail for c in TRUST_CONFIRMS) or \
+            not any(o.startswith("Yes,") or o.startswith("Yes ") for o in options):
         return None
-    # The path is the first line starting with "/", plus the lines it wrapped onto, up to the
-    # next blank line (a long path wraps at the pane's width).
-    path, parts = None, []
-    for l in tail[1:]:
-        t = l.strip()
-        if parts:
-            if not t:
-                break
-            parts.append(t)
-        elif t.startswith("/"):
-            parts.append(t)
-    if parts:
-        path = "".join(parts)
-    yes = any("\u276f" in l and "Yes," in l for l in tail)
-    return path, yes
+    paths = [i for i, l in enumerate(tail) if i > 0 and l.startswith("/")]
+    if not paths:
+        return None
+    path = _wrapped_path(tail, paths[0])
+    repo = None
+    at = [i for i, l in enumerate(tail) if TRUST_REPO in l]
+    if at:
+        after = [i for i in paths if i > at[0]]
+        if not after:
+            return None  # it names a repository this version can't find: don't guess
+        repo = _wrapped_path(tail, after[0])
+    elif any("repository" in o.lower() for o in options if o.startswith("Yes")):
+        return None  # yes would trust a repository, but its section isn't on screen (mid-redraw)
+    chosen = [o for l, o in zip(tail, options) if l.startswith("❯")]
+    return path, repo, (chosen[-1].strip() if chosen else "")
+
+
+def trust_choice_is_yes(choice):
+    """The selected option accepts the folder: "Yes, ...", never one that exits."""
+    return bool(choice) and choice.startswith("Yes") and "exit" not in choice.lower()
 
 
 def own_folders(meta):
@@ -602,6 +678,34 @@ def is_own_folder(path, meta):
     return any(rp == f or rp.startswith(f + os.sep) for f in own_folders(meta))
 
 
+def trust_is_own(path, repo, meta):
+    """Whether rex-agent may accept a trust prompt for PATH: one of the worker's own folders,
+    and, when Claude Code says yes would trust the whole repository REPO, that repository is
+    the one the worker's worktree was made from (or is itself one of its folders)."""
+    if not is_own_folder(path, meta):
+        return False
+    if repo is None:
+        return True
+    if is_own_folder(repo, meta):
+        return True
+    return bool(meta.get("repo")) and os.path.realpath(repo) == os.path.realpath(meta["repo"])
+
+
+def pane_prompt(meta):
+    """What a Claude worker's pane is waiting on (a folder trust prompt or another question),
+    or None. Text and Enter typed into it then would answer the prompt: on a trust prompt Enter
+    picks the selected "No, exit" and Claude Code quits (#229)."""
+    ps = rex_program_status(meta)
+    if ps:  # Claude Code reports its state to Rex: that is the answer
+        return (ps.get("msg") or ps.get("kind") or "a prompt") if ps.get("state") == "blocked" \
+            else None
+    # No report (an older Rex or Claude Code): the bottom of the screen, not its scrollback.
+    p = rex("capture", "-s", meta["session"], "-b", meta["block"], "--trim", check=False)
+    if p.returncode == 0 and trust_prompt_on_screen("\n".join(p.stdout.splitlines()[-40:])):
+        return "trust this folder"
+    return None
+
+
 def cmd_trust_watch(a):
     """Background: accept trust prompts for the worker's own folders for a while after start."""
     d = run_dir(a.name)
@@ -613,6 +717,7 @@ def cmd_trust_watch(a):
     start = time.time()
     deadline = start + TRUST_WATCH_SECONDS
     reported = set()
+    unread_since = None  # when the screen began to show a trust prompt this version can't read
     # Wakes on any event from the worker's pane (it starts, draws, reports a status) and
     # reads the screen at least every 3 s; it stops once the worker is past its start.
     feed = EventFeed([meta.get("session")])
@@ -626,38 +731,63 @@ def cmd_trust_watch(a):
             log("the pane is gone; stopping")
             feed.close()
             return
+        if started():
+            # Past its start: a prompt still in the scrollback is an answered one.
+            log("the worker took its first prompt; no trust prompt left to answer")
+            break
         found = parse_trust_prompt(p.stdout)
-        if not found or not found[0]:
-            if started():
-                log("the worker took its first prompt; no trust prompt left to answer")
-                break
+        unread = not found and trust_prompt_on_screen(p.stdout)
+        unread_since = (unread_since or time.time()) if unread else None
+        if not found:
+            # A trust prompt this version can't read (the wording changed again): never guess
+            # at it, show the orchestrator; but not a screen caught while Claude Code redraws it.
+            if unread and "unread" not in reported and \
+                    time.time() - unread_since >= TRUST_UNREAD_SECONDS:
+                reported.add("unread")
+                write_atomic(os.path.join(d, "trust-screen.txt"), p.stdout)
+                log("left alone: a trust prompt this version can't read (screen in trust-screen.txt)")
+                push_to_orchestrator(d, meta, "[rex-agent] worker %s is waiting at a folder trust "
+                                     "prompt that rex-agent can't read (its screen is in %s). "
+                                     "Answer it in its tab (Enter or Esc on \"No, exit\" ends the "
+                                     "worker), or close the worker." % (
+                                         a.name, os.path.join(d, "trust-screen.txt")))
             feed.wait(3, [meta["block"]], test=any_event, fallback=1.5)
             continue
-        path, yes = found
-        if not is_own_folder(path, meta):
-            if path not in reported:
-                reported.add(path)
-                log("left alone: a trust prompt for %s, not one of this worker's folders" % path)
+        path, repo, choice = found
+        if not trust_is_own(path, repo, meta):
+            key = (path, repo)
+            if key not in reported:
+                reported.add(key)
+                what = path + (" (yes would trust the whole repository %s)" % repo if repo else "")
+                log("left alone: a trust prompt for %s, not one of this worker's folders" % what)
                 push_to_orchestrator(d, meta, "[rex-agent] worker %s is waiting at a trust prompt "
                                      "for %s, which is not one of its own folders (%s). Answer it "
-                                     "in its tab, or close the worker." % (a.name, path,
-                                                                         ", ".join(own_folders(meta))))
+                                     "in its tab (Enter or Esc on \"No, exit\" ends the worker), "
+                                     "or close the worker." % (a.name, what,
+                                                               ", ".join(own_folders(meta))))
             time.sleep(3)
             continue
-        for _ in range(3):  # move the cursor onto the "Yes" option
-            if yes:
+        noyes = ("noyes", path, repo)
+        for _ in range(3):  # move the cursor down onto the "Yes" option
+            if trust_choice_is_yes(choice) or noyes in reported:
                 break
             rex("send-key", "-s", meta["session"], "-b", meta["block"], "down", check=False)
             time.sleep(0.4)
             again = parse_trust_prompt(rex("capture", "-s", meta["session"], "-b", meta["block"],
                                            "--trim", check=False).stdout)
-            yes = bool(again and again[1])
-        if not yes:
-            log("could not select Yes for %s; leaving it" % path)
+            choice = again[2] if again and again[:2] == (path, repo) else ""
+        if not trust_choice_is_yes(choice):
+            if noyes not in reported:  # tried once: no more keys for this prompt
+                reported.add(noyes)
+                log("could not select Yes for %s; leaving it" % path)
+                push_to_orchestrator(d, meta, "[rex-agent] worker %s is waiting at a folder trust "
+                                     "prompt for %s, and rex-agent couldn't select its \"Yes\" "
+                                     "option. Answer it in its tab (Enter or Esc on \"No, exit\" "
+                                     "ends the worker), or close the worker." % (a.name, path))
             time.sleep(3)
             continue
         rex("send-key", "-s", meta["session"], "-b", meta["block"], "enter", check=False)
-        log("accepted the trust prompt for %s" % path)
+        log("accepted the trust prompt for %s%s" % (path, " (repository %s)" % repo if repo else ""))
         time.sleep(2)
     feed.close()
     log("done watching")
@@ -2781,6 +2911,20 @@ def agy_inbox_drain(d):
     return [r["text"] for r in _jsonl_drain(os.path.join(d, "inbox.jsonl")) if r.get("text")]
 
 
+def claude_took_a_prompt(d):
+    """A Claude worker's prompt hook has fired at least once (it is past any folder trust
+    prompt). A revived or resumed worker keeps the file from before."""
+    return os.path.exists(os.path.join(d, "hook-prompt.json"))
+
+
+def held_messages(d):
+    """For a Claude worker's prompt hook: the messages `deliver` held in its run dir's inbox
+    while its pane sat at a prompt (#229), as text for its context, or ''."""
+    held = agy_inbox_drain(d)
+    return ("[rex-agent] Messages sent to you while your pane was waiting at a prompt, held "
+            "until now:\n\n" + "\n\n".join(held)) if held else ""
+
+
 def _record_agy_meta(d, data):
     cid = data.get("conversationId")
     tp = data.get("transcriptPath")
@@ -3329,6 +3473,9 @@ def cmd_hook(a):
         notice = lost_notice(d)
         if notice:
             print(notice)
+        held = held_messages(d)
+        if held:
+            print(held)
         # The worker's unread Muster notices join its context, as docs/notices.md's recipe for
         # Claude Code in any terminal does; one whose push already reached it is dropped.
         inbox = inbox_text(muster_inbox(d, "prompt"))
@@ -3926,12 +4073,46 @@ def deliver(target, text, sender=None, allow_paste=True, raise_on_error=False, a
             else:
                 why = "its Codex thread isn't known yet"
         else:
+            # Messages held while the worker sat at a prompt go first (held_messages); they go
+            # back to be held if this message can't be delivered either.
+            held = agy_inbox_drain(run_dir(target))
+            restore = lambda: [agy_inbox_push(run_dir(target), h) for h in held]
+            body = "\n\n".join(held + [body])
             rec = worker_claude_session(target, meta)
             if rec and claude_socket_send(rec["messagingSocketPath"], body):
                 return "claude worker %s: delivered to its inbox" % target
             why = "its inbox didn't accept the message" if rec else "no inbox found for it"
             if hooks_dir:
+                restore()
                 return try_outbox("can't reach %s: %s" % (target, why))
+            # No inbox: a worker that hasn't taken its first prompt may be at (or about to draw)
+            # a folder trust prompt, where a paste and Enter would pick "No, exit" and end it
+            # (#229); one at any prompt would have it answered. Hold the message for the
+            # worker's next prompt instead (the prompt hook hands it over).
+            waiting = None
+            if meta.get("block"):
+                d_t = run_dir(target)
+                if not claude_took_a_prompt(d_t):
+                    waiting = "it hasn't taken its first prompt yet"
+                else:
+                    w = pane_prompt(meta)
+                    waiting = w and "its pane is waiting at a prompt: %s" % w
+            if waiting:
+                agy_inbox_push(d_t, body)
+                if not claude_took_a_prompt(d_t):
+                    return "claude worker %s: held for its next prompt (%s)" % (target, waiting)
+                # Its first prompt came while this was being held, and its hook may have looked
+                # before it was: hand it over now if its inbox is up, else it stays held.
+                late = agy_inbox_drain(d_t)
+                rec = worker_claude_session(target, meta)
+                if late and rec and claude_socket_send(rec["messagingSocketPath"],
+                                                       "\n\n".join(late)):
+                    return "claude worker %s: delivered to its inbox" % target
+                for h in late:
+                    agy_inbox_push(d_t, h)
+                return "claude worker %s: held for its next prompt (%s)" % (target, waiting)
+            if not (allow_paste and meta.get("block")):
+                restore()
         if allow_paste and meta.get("block"):
             paste_into_pane(meta, body)
             return "%s: pasted into its pane (%s)" % (target, why)
@@ -4129,6 +4310,14 @@ def cmd_send(a):
         die("worker %r is no longer running" % a.name)
     text = a.text if a.text != "-" else sys.stdin.read()
     if a.paste:
+        waiting = None
+        if meta.get("agent", "claude") == "claude":
+            waiting = pane_prompt(meta) if claude_took_a_prompt(d) else \
+                "it hasn't taken its first prompt yet; a trust prompt may come"
+        if waiting:
+            die("worker %r is waiting at a prompt (%s): a paste and Enter would answer it (on a "
+                "folder trust prompt, with \"No, exit\"). Answer it in its tab, or send without "
+                "--paste to hold the message for its next prompt" % (a.name, waiting))
         set_status(d, "working")  # so a following `wait` doesn't return the old report
         paste_into_pane(meta, text)
         print("sent to %s: pasted into its pane" % a.name)
