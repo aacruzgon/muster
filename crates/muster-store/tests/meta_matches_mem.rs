@@ -21,7 +21,8 @@ use muster_core::{
     Subscription, TaskKind, Title,
 };
 use muster_store::{
-    AgentReport, NewTask, Store, StoreError, StoreResult, SurrealStore, WriteContext, Written,
+    AgentReport, AgentScope, NewTask, Store, StoreError, StoreResult, SurrealStore, WriteContext,
+    Written,
 };
 use muster_testkit::mem::{MemClock, MemStore};
 use muster_testkit::surreal::{ScratchServer, Storage};
@@ -100,6 +101,9 @@ enum Step {
     Retire {
         minutes: i64,
     },
+    Agents {
+        scope: AgentScope,
+    },
 }
 
 fn steps() -> impl Strategy<Value = Vec<Step>> {
@@ -122,6 +126,8 @@ fn steps() -> impl Strategy<Value = Vec<Step>> {
         3 => (0..AGENTS.len(), 0i64..8, 0u8..3)
             .prop_map(|(agent, minutes, model)| Step::Touch { agent, minutes, model }),
         1 => (0i64..8).prop_map(|minutes| Step::Retire { minutes }),
+        2 => prop_oneof![Just(AgentScope::NotRetired), Just(AgentScope::WithRetired)]
+            .prop_map(|scope| Step::Agents { scope }),
     ];
     proptest::collection::vec(step, 20..60)
 }
@@ -257,6 +263,20 @@ async fn apply<S: Store>(store: &S, c: &WriteContext, step: &Step) -> String {
         Step::Retire { minutes } => {
             projects_answer(store.retire_agents(at(*minutes)).await, |ids| ids)
         }
+        // `retired_at` is each store's clock: compared as whether it is set.
+        Step::Agents { scope } => match store.agents(*scope).await {
+            Ok(agents) => format!(
+                "{:?}",
+                agents
+                    .into_iter()
+                    .map(|mut a| {
+                        a.retired_at = a.retired_at.map(|_| Timestamp::UNIX_EPOCH);
+                        a
+                    })
+                    .collect::<Vec<_>>()
+            ),
+            Err(e) => refusal(&e),
+        },
     }
 }
 
