@@ -79,7 +79,7 @@ impl<S: Store + 'static> FromRequestParts<AppState<S>> for Seen {
         }
         let report = AgentReport {
             agent,
-            kind: caller.kind.unwrap_or_else(|| unnamed_kind(agent)),
+            kind: caller.kind.unwrap_or_else(|| kind_when_none_sent(agent)),
             model: caller.model.as_deref(),
             launcher: caller.launcher.as_deref(),
             run: caller.run.as_deref(),
@@ -93,7 +93,7 @@ impl<S: Store + 'static> FromRequestParts<AppState<S>> for Seen {
 
 /// The kind of an agent that sends none (docs/cli-and-api.md, "The HTTP API"): the unnamed
 /// agent at a terminal, `<machine>:human`, is a person; any other agent is `other`.
-fn unnamed_kind(agent: &AgentId) -> AgentKind {
+fn kind_when_none_sent(agent: &AgentId) -> AgentKind {
     if agent.name() == "human" {
         AgentKind::Human
     } else {
