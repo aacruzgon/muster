@@ -8,6 +8,8 @@
 //!   the check can fail.
 //! - `coverage` fails when a command has no golden, or a golden no case.
 //! - `follow_ups` is what C3 settled after C2's audit.
+//! - `launcher` is `muster run`, which prints no document: its claim, exit mapping,
+//!   renewal and signals.
 //! - `requests` checks every request the cases send, and the export's lines, against
 //!   `muster-api`'s document.
 
@@ -15,6 +17,7 @@ mod cases;
 mod coverage;
 mod follow_ups;
 mod golden;
+mod launcher;
 mod requests;
 mod rig;
 mod schemas;

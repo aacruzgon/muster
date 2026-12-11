@@ -34,6 +34,7 @@ pub mod ready;
 pub mod release;
 pub mod renew;
 pub mod reopen;
+pub mod run;
 pub mod schema;
 pub mod search;
 pub mod shared;
@@ -145,6 +146,7 @@ pub fn run(cli: &Cli, environment: &Environment) -> Result<(), CliError> {
         Command::Link(a) => link::run(&ctx()?, a),
         Command::Unlink(a) => unlink::run(&ctx()?, a),
         Command::Claim(a) => claim::run(&ctx()?, a),
+        Command::Run(a) => run::run(ctx()?, a),
         Command::Renew(a) => renew::run(&ctx()?, a),
         Command::Release(a) => release::run(&ctx()?, a),
         Command::Close(a) => close::run(&ctx()?, a),

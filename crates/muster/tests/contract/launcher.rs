@@ -1,0 +1,764 @@
+//! `muster run`, as the binary: it prints no document, so it has no golden, and what is
+//! checked is what it does to the task, its exit status and its signals
+//! (docs/cli-and-api.md, "muster run").
+//!
+//! The command it runs is `sh -c`, in a scratch directory `$OUT` where it leaves what it
+//! saw. Every signal sent here goes to a `muster run` this file started, or to the process
+//! group made for it. The server's clock is kept running while one runs, since `musterd`
+//! refuses a write at the same instant as the last.
+
+use std::os::unix::process::CommandExt as _;
+use std::path::PathBuf;
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use jiff::SignedDuration;
+use muster_api::{NoteView, TaskDetail, TaskView};
+use muster_core::{BlockedOn, NoteKind, Outcome, Status};
+use nix::sys::signal::{SigSet, Signal, kill, killpg};
+use nix::unistd::Pid;
+
+use super::rig::Rig;
+
+const MUSTER: &str = env!("CARGO_BIN_EXE_muster");
+
+/// Longer than anything here takes, on a loaded CI machine.
+const PATIENCE: Duration = Duration::from_secs(60);
+
+/// Waits until `stop` exists, for at most 30 s so that a failed test leaves nothing
+/// running.
+const UNTIL_STOPPED: &str =
+    r#"i=0; while [ ! -e "$OUT/stop" ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done"#;
+
+/// Logs each signal it gets to `$OUT/signals`.
+const LOG_SIGNALS: &str =
+    r#"for s in TERM HUP INT QUIT; do trap "echo $s >> \"\$OUT/signals\"" $s; done"#;
+
+/// A rig with one project and `tasks` tasks, and the directory the command writes in.
+struct Bench {
+    rig: Rig,
+    out: tempfile::TempDir,
+}
+
+impl Bench {
+    fn with_tasks(tasks: usize) -> Self {
+        let rig = Rig::new();
+        rig.json(&["project", "add", "uwb", "--name", "UWB"]);
+        for n in 1..=tasks {
+            rig.json(&["--project", "uwb", "create", &format!("task {n}")]);
+        }
+        let out = tempfile::tempdir().unwrap();
+        std::fs::create_dir(out.path().join("tmp")).unwrap();
+        Self { rig, out }
+    }
+
+    fn file(&self, name: &str) -> PathBuf {
+        self.out.path().join(name)
+    }
+
+    fn read(&self, name: &str) -> String {
+        std::fs::read_to_string(self.file(name)).unwrap_or_default()
+    }
+
+    /// `TMPDIR` for `muster run`, so a test sees what it leaves there.
+    fn tmp(&self) -> PathBuf {
+        self.file("tmp")
+    }
+
+    fn left_in_tmp(&self) -> usize {
+        std::fs::read_dir(self.tmp()).unwrap().count()
+    }
+
+    /// `program`, in the environment `muster run` is tested in.
+    fn command(&self, program: &str) -> Command {
+        let mut command = Command::new(program);
+        command
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", self.rig.config_home())
+            .env("XDG_CONFIG_HOME", self.rig.config_home())
+            .env("TMPDIR", self.tmp())
+            .env("OUT", self.out.path())
+            .env("MUSTER", MUSTER)
+            .current_dir(self.rig.work())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command
+    }
+
+    /// `muster run --agent w-1 OPTIONS -- sh -c SCRIPT`.
+    fn muster_run(&self, options: &[&str], script: &str) -> Command {
+        let mut command = self.command(MUSTER);
+        command
+            .args(["run", "--agent", "w-1"])
+            .args(options)
+            .args(["--", "sh", "-c", script]);
+        command
+    }
+
+    fn start(&self, mut command: Command) -> Running {
+        self.rig.advance(SignedDuration::from_millis(10));
+        Running(Some(command.spawn().unwrap()))
+    }
+
+    /// Runs `command` to its end.
+    fn finish(&self, command: Command) -> Ran {
+        let running = self.start(command);
+        self.ticking(|| running.wait())
+    }
+
+    fn run(&self, options: &[&str], script: &str) -> Ran {
+        self.finish(self.muster_run(options, script))
+    }
+
+    /// Runs `f` with the server's clock moving, as a real one does.
+    fn ticking<T>(&self, f: impl FnOnce() -> T) -> T {
+        let done = AtomicBool::new(false);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    self.rig.advance(SignedDuration::from_millis(10));
+                    thread::sleep(Duration::from_millis(10));
+                }
+            });
+            // Stops the clock's thread even if `f` panics, so the panic is reported.
+            let _stop = SetOnDrop(&done);
+            f()
+        })
+    }
+
+    /// Waits until the command has made `$OUT/name`.
+    #[track_caller]
+    fn wait_for(&self, name: &str) {
+        wait_until(name, || self.file(name).exists());
+    }
+
+    fn stop(&self) {
+        std::fs::write(self.file("stop"), "").unwrap();
+    }
+
+    fn detail(&self, id: &str) -> TaskDetail {
+        let document = self.rig.json(&["show", id, "--notes", "--events"]);
+        serde_json::from_value(document).unwrap()
+    }
+
+    fn task(&self) -> TaskView {
+        self.detail("uwb-1").task
+    }
+
+    fn notes(&self) -> Vec<NoteView> {
+        self.detail("uwb-1").notes.unwrap()
+    }
+
+    /// The one note on `uwb-1`.
+    #[track_caller]
+    fn note(&self) -> (NoteKind, String) {
+        let notes = self.notes();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        (*notes[0].kind.known().unwrap(), notes[0].body.clone())
+    }
+}
+
+struct SetOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for SetOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+#[track_caller]
+fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !ready() {
+        assert!(start.elapsed() < PATIENCE, "timed out waiting for {what}");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A `muster run` in progress, killed if the test ends first.
+struct Running(Option<Child>);
+
+impl Running {
+    fn pid(&self) -> Pid {
+        let id = self.0.as_ref().unwrap().id();
+        Pid::from_raw(i32::try_from(id).unwrap())
+    }
+
+    fn signal(&self, signal: Signal) {
+        kill(self.pid(), signal).unwrap();
+    }
+
+    fn is_running(&mut self) -> bool {
+        self.0.as_mut().unwrap().try_wait().unwrap().is_none()
+    }
+
+    #[track_caller]
+    fn wait(mut self) -> Ran {
+        wait_until("muster run to exit", || !self.is_running());
+        Ran::from(self.0.take().unwrap().wait_with_output().unwrap())
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// What a `muster run` did.
+#[derive(Debug)]
+struct Ran {
+    code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+impl From<Output> for Ran {
+    fn from(out: Output) -> Self {
+        Self {
+            code: out.status.code().expect("muster run ended by a signal"),
+            stdout: String::from_utf8(out.stdout).unwrap(),
+            stderr: String::from_utf8(out.stderr).unwrap(),
+        }
+    }
+}
+
+// ---- the claim and the command's environment --------------------------------------------
+
+#[test]
+fn the_command_gets_the_claim_and_standard_output_is_its_own() {
+    let bench = Bench::with_tasks(1);
+    let script = r#"env | grep '^MUSTER_' > "$OUT/env"
+        ls -ld "$(dirname "$MUSTER_REPORT")" > "$OUT/dir"
+        echo halfway | "$MUSTER" note "$MUSTER_TASK" >/dev/null
+        "$MUSTER" renew "$MUSTER_TASK" >/dev/null && echo "the command's own line""#;
+    let mut command = bench.muster_run(&["--task", "uwb-1"], script);
+    command.env("MUSTER_AGENT_KIND", "codex");
+    let ran = bench.finish(command);
+    assert_eq!(ran.code, 0, "{ran:?}");
+    assert_eq!(ran.stdout, "the command's own line\n");
+
+    let env = bench.read("env");
+    let var = |name: &str| {
+        env.lines()
+            .find_map(|l| l.strip_prefix(&format!("{name}=")))
+            .unwrap_or_else(|| panic!("no {name}: {env}"))
+    };
+    assert_eq!(var("MUSTER_AGENT"), "w-1");
+    assert_eq!(var("MUSTER_TASK"), "uwb-1");
+    assert_eq!(var("MUSTER_PROJECT"), "uwb");
+    assert_eq!(var("MUSTER_LAUNCHER"), "muster-run");
+    assert_eq!(var("MUSTER_AGENT_KIND"), "codex");
+    let run_id = var("MUSTER_RUN");
+    assert_eq!(run_id.len(), 16, "{run_id}");
+    assert!(
+        run_id
+            .bytes()
+            .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+    );
+    let token = var("MUSTER_TOKEN");
+    assert_eq!(token.len(), 64);
+    let report = PathBuf::from(var("MUSTER_REPORT"));
+    assert!(report.starts_with(bench.tmp()), "{report:?}");
+    assert!(bench.read("dir").starts_with("drwx------"));
+    assert!(!report.parent().unwrap().exists());
+    assert_eq!(bench.left_in_tmp(), 0);
+
+    // One line for the claim, one for the exit, and no token in either.
+    let lines: Vec<&str> = ran.stderr.lines().collect();
+    assert_eq!(lines.len(), 2, "{ran:?}");
+    assert!(
+        lines[0].starts_with("muster run: claimed uwb-1 until "),
+        "{ran:?}"
+    );
+    assert!(
+        lines[0].ends_with(&format!("(epoch 1), run {run_id}")),
+        "{ran:?}"
+    );
+    assert_eq!(lines[1], "muster run: released uwb-1 (sh exited 0)");
+    assert!(!ran.stderr.contains(token));
+}
+
+#[test]
+fn next_claims_the_top_ready_task_of_the_project() {
+    let bench = Bench::with_tasks(1);
+    bench
+        .rig
+        .json(&["--project", "uwb", "create", "urgent", "-p", "0"]);
+    let ran = bench.run(
+        &["--next", "--project", "uwb", "--close-on-success"],
+        r#"echo "$MUSTER_TASK" > "$OUT/task""#,
+    );
+    assert_eq!(ran.code, 0, "{ran:?}");
+    assert_eq!(bench.read("task"), "uwb-2\n");
+    assert_eq!(bench.detail("uwb-2").task.status, Status::Closed);
+    assert_eq!(bench.task().status, Status::Open);
+}
+
+#[test]
+fn a_claim_that_fails_never_starts_the_command() {
+    let bench = Bench::with_tasks(1);
+    bench.rig.json(&["--agent", "w-2", "claim", "uwb-1"]);
+    let marker = r#"touch "$OUT/started""#;
+    for (options, code) in [
+        (&["--task", "uwb-1"][..], 3),
+        (&["--task", "uwb-9"], 2),
+        (&["--next", "--project", "uwb"], 2),
+    ] {
+        let ran = bench.run(options, marker);
+        assert_eq!(ran.code, code, "{options:?}: {ran:?}");
+        assert!(ran.stderr.starts_with("muster: "), "{ran:?}");
+    }
+    // The problem as JSON.
+    let mut command = bench.command(MUSTER);
+    command.args(["--json", "run", "--agent", "w-1", "--task", "uwb-1"]);
+    command.args(["--", "sh", "-c", marker]);
+    let ran = bench.finish(command);
+    let problem: serde_json::Value = serde_json::from_str(ran.stderr.trim_end()).unwrap();
+    assert_eq!(problem["code"], 3, "{ran:?}");
+    // Nothing listens here.
+    bench
+        .rig
+        .point_at("http://127.0.0.1:1", super::rig::MACHINE_TOKEN);
+    let ran = bench.run(&["--task", "uwb-1"], marker);
+    assert_eq!(ran.code, 6, "{ran:?}");
+    assert!(!bench.file("started").exists());
+    assert_eq!(bench.left_in_tmp(), 0);
+}
+
+#[test]
+fn the_person_at_the_terminal_is_refused_before_anything_is_claimed() {
+    let bench = Bench::with_tasks(1);
+    for agent in [&[][..], &["--agent", "human"]] {
+        let mut command = bench.command(MUSTER);
+        command.arg("run").args(agent).args([
+            "--task",
+            "uwb-1",
+            "--",
+            "sh",
+            "-c",
+            r#"touch "$OUT/started""#,
+        ]);
+        let ran = bench.finish(command);
+        assert_eq!(ran.code, 1, "{ran:?}");
+        assert!(ran.stderr.contains("MUSTER_AGENT"), "{ran:?}");
+    }
+    assert!(!bench.file("started").exists());
+    assert_eq!(bench.task().claim_epoch.get(), 0);
+    // `MUSTER_AGENT` names it as well as `--agent` does.
+    let mut command = bench.command(MUSTER);
+    command
+        .env("MUSTER_AGENT", "w-7")
+        .args(["run", "--task", "uwb-1", "--", "true"]);
+    assert_eq!(bench.finish(command).code, 0);
+    assert_eq!(bench.task().last_claim.unwrap().agent.name(), "w-7");
+}
+
+#[test]
+fn a_command_that_cant_be_started_gives_the_task_back() {
+    let bench = Bench::with_tasks(1);
+    let mut command = bench.command(MUSTER);
+    command.args(["run", "--agent", "w-1", "--task", "uwb-1"]);
+    command.args(["--", "/no/such/program"]);
+    let ran = bench.finish(command);
+    assert_eq!(ran.code, 1, "{ran:?}");
+    assert!(
+        ran.stderr.contains("can't run `/no/such/program`"),
+        "{ran:?}"
+    );
+    assert_eq!(bench.task().status, Status::Open);
+    let (kind, body) = bench.note();
+    assert_eq!(kind, NoteKind::Progress);
+    assert!(body.contains("couldn't start"), "{body}");
+    assert_eq!(bench.left_in_tmp(), 0);
+}
+
+// ---- the exit mapping -------------------------------------------------------------------
+
+#[test]
+fn exit_0_with_close_on_success_closes_with_the_report() {
+    let bench = Bench::with_tasks(2);
+    let ran = bench.run(
+        &["--task", "uwb-1", "--close-on-success"],
+        r#"printf 'built it\nall tests pass\n' > "$MUSTER_REPORT""#,
+    );
+    assert_eq!(ran.code, 0, "{ran:?}");
+    let task = bench.task();
+    assert_eq!(task.status, Status::Closed);
+    assert_eq!(task.outcome.unwrap(), Outcome::Done);
+    assert_eq!(task.report.as_deref(), Some("built it\nall tests pass\n"));
+    assert!(ran.stderr.contains("closed uwb-1"), "{ran:?}");
+    assert_eq!(bench.left_in_tmp(), 0);
+
+    let ran = bench.run(&["--task", "uwb-2", "--close-on-success"], "true");
+    assert_eq!(ran.code, 0, "{ran:?}");
+    let task = bench.detail("uwb-2").task;
+    assert_eq!(task.report.as_deref(), Some("sh exited 0"));
+}
+
+#[test]
+fn exit_0_without_it_releases_with_the_report_as_a_note() {
+    let bench = Bench::with_tasks(2);
+    let ran = bench.run(&["--task", "uwb-1"], r#"echo halfway > "$MUSTER_REPORT""#);
+    assert_eq!(ran.code, 0, "{ran:?}");
+    assert_eq!(bench.task().status, Status::Open);
+    assert_eq!(bench.note(), (NoteKind::Report, "halfway\n".to_owned()));
+
+    let ran = bench.run(&["--task", "uwb-2"], "true");
+    assert_eq!(ran.code, 0, "{ran:?}");
+    let detail = bench.detail("uwb-2");
+    assert_eq!(detail.task.status, Status::Open);
+    assert_eq!(detail.notes.unwrap(), []);
+}
+
+#[test]
+fn block_ons_code_blocks_on_a_person() {
+    let bench = Bench::with_tasks(2);
+    let ran = bench.run(
+        &["--task", "uwb-1", "--block-on", "3"],
+        r#"printf 'need the key\nit is in the vault\n' > "$MUSTER_REPORT"; exit 3"#,
+    );
+    assert_eq!(ran.code, 3, "{ran:?}");
+    let task = bench.task();
+    assert_eq!(task.status, Status::Blocked);
+    let blocked = task.blocked.unwrap();
+    assert_eq!(blocked.reason, "need the key");
+    assert_eq!(blocked.on, BlockedOn::Person);
+    assert_eq!(
+        bench.note(),
+        (
+            NoteKind::Report,
+            "need the key\nit is in the vault\n".to_owned()
+        )
+    );
+    assert!(ran.stderr.contains("blocked uwb-1"), "{ran:?}");
+
+    let ran = bench.run(&["--task", "uwb-2", "--block-on", "3"], "exit 3");
+    assert_eq!(ran.code, 3, "{ran:?}");
+    let task = bench.detail("uwb-2").task;
+    assert_eq!(task.blocked.unwrap().reason, "sh exited 3");
+}
+
+#[test]
+fn another_code_releases_saying_how_and_is_the_exit_status() {
+    let bench = Bench::with_tasks(2);
+    let ran = bench.run(
+        &["--task", "uwb-1", "--close-on-success", "--block-on", "3"],
+        "exit 42",
+    );
+    assert_eq!(ran.code, 42, "{ran:?}");
+    assert_eq!(bench.task().status, Status::Open);
+    assert_eq!(
+        bench.note(),
+        (NoteKind::Progress, "sh exited 42".to_owned())
+    );
+
+    let ran = bench.run(
+        &["--task", "uwb-2"],
+        r#"echo 'the build broke' > "$MUSTER_REPORT"; exit 1"#,
+    );
+    assert_eq!(ran.code, 1, "{ran:?}");
+    let notes = bench.detail("uwb-2").notes.unwrap();
+    assert_eq!(notes[0].kind, NoteKind::Report);
+    assert_eq!(notes[0].body, "sh exited 1\n\nthe build broke\n");
+}
+
+#[test]
+fn a_signal_releases_and_exits_128_plus_its_number() {
+    let bench = Bench::with_tasks(1);
+    let ran = bench.run(&["--task", "uwb-1", "--close-on-success"], "kill -KILL $$");
+    assert_eq!(ran.code, 137, "{ran:?}");
+    assert_eq!(bench.task().status, Status::Open);
+    assert_eq!(
+        bench.note(),
+        (NoteKind::Progress, "sh was killed by signal 9".to_owned())
+    );
+}
+
+#[test]
+fn a_report_the_server_never_got_is_kept() {
+    let bench = Bench::with_tasks(1);
+    // Taken back before any renewal: the exit's own write is what finds out.
+    let ran = bench.run(
+        &["--task", "uwb-1"],
+        r#"echo 'hours of work' > "$MUSTER_REPORT"
+           "$MUSTER" --agent boss block "$MUSTER_TASK" --force --on person --reason taken >/dev/null"#,
+    );
+    assert_eq!(ran.code, 4, "{ran:?}");
+    let path = ran
+        .stderr
+        .lines()
+        .find_map(|l| l.strip_prefix("muster run: the report wasn't recorded; it is in "))
+        .unwrap_or_else(|| panic!("{ran:?}"));
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "hours of work\n");
+    assert_eq!(bench.task().blocked.unwrap().reason, "taken");
+    assert_eq!(bench.notes(), []);
+}
+
+// ---- a command that finishes its own task -----------------------------------------------
+
+#[test]
+fn a_command_that_closed_its_own_task_keeps_its_exit_status() {
+    let bench = Bench::with_tasks(3);
+    let close = r#"echo 'my own report' | "$MUSTER" close "$MUSTER_TASK" --report - >/dev/null"#;
+    let ran = bench.run(&["--task", "uwb-1", "--close-on-success"], close);
+    assert_eq!(ran.code, 0, "{ran:?}");
+    assert!(
+        ran.stderr.contains("closed or blocked uwb-1 itself"),
+        "{ran:?}"
+    );
+    assert_eq!(bench.task().report.as_deref(), Some("my own report\n"));
+    // The one note is the command's own close's: `muster run` added none.
+    assert_eq!(
+        bench.note(),
+        (NoteKind::Report, "my own report\n".to_owned())
+    );
+
+    // Whatever it exits with.
+    let ran = bench.run(&["--task", "uwb-2"], &format!("{close}; exit 5"));
+    assert_eq!(ran.code, 5, "{ran:?}");
+    assert_eq!(bench.detail("uwb-2").task.status, Status::Closed);
+
+    let ran = bench.run(
+        &["--task", "uwb-3", "--block-on", "3"],
+        r#"echo 'from the file' > "$MUSTER_REPORT"
+           "$MUSTER" block "$MUSTER_TASK" --on person --reason 'my own reason' >/dev/null
+           exit 3"#,
+    );
+    assert_eq!(ran.code, 3, "{ran:?}");
+    let detail = bench.detail("uwb-3");
+    assert_eq!(detail.task.blocked.unwrap().reason, "my own reason");
+    assert_eq!(detail.notes.unwrap(), []);
+    assert_eq!(bench.left_in_tmp(), 0);
+}
+
+#[test]
+fn a_command_that_closed_its_own_task_is_not_signalled_by_the_next_renewal() {
+    let bench = Bench::with_tasks(1);
+    // A renewal every second, and the command stays for two more after closing.
+    let script = format!(
+        r#"{LOG_SIGNALS}
+        "$MUSTER" close "$MUSTER_TASK" >/dev/null
+        sleep 2.5
+        touch "$OUT/outlived"
+        exit 5"#
+    );
+    let ran = bench.run(&["--task", "uwb-1", "--lease", "3s"], &script);
+    assert_eq!(ran.code, 5, "{ran:?}");
+    assert!(bench.file("outlived").exists());
+    assert_eq!(bench.read("signals"), "");
+    assert!(
+        ran.stderr.contains("closed or blocked uwb-1 itself"),
+        "{ran:?}"
+    );
+}
+
+#[test]
+fn a_command_that_released_its_own_task_has_lost_it() {
+    let bench = Bench::with_tasks(1);
+    let ran = bench.run(
+        &["--task", "uwb-1"],
+        r#""$MUSTER" release "$MUSTER_TASK" >/dev/null"#,
+    );
+    assert_eq!(ran.code, 4, "{ran:?}");
+}
+
+#[test]
+fn another_agents_force_close_is_a_lost_lease() {
+    let bench = Bench::with_tasks(1);
+    let ran = bench.run(
+        &["--task", "uwb-1"],
+        r#""$MUSTER" --agent boss close "$MUSTER_TASK" --force >/dev/null"#,
+    );
+    assert_eq!(ran.code, 4, "{ran:?}");
+    assert!(!ran.stderr.contains("itself"), "{ran:?}");
+}
+
+// ---- renewal ----------------------------------------------------------------------------
+
+#[test]
+fn it_renews_on_its_timer() {
+    let bench = Bench::with_tasks(1);
+    let script = format!(r#"touch "$OUT/ready"; {UNTIL_STOPPED}"#);
+    let running = bench.start(bench.muster_run(&["--task", "uwb-1", "--lease", "3s"], &script));
+    bench.ticking(|| {
+        bench.wait_for("ready");
+        let first = bench.task().claim.unwrap().lease_until;
+        // An hour on, long past the lease: only a renewal moves its end after that.
+        bench.rig.advance(SignedDuration::from_hours(1));
+        wait_until("a renewal", || {
+            bench.task().claim.unwrap().lease_until > first + SignedDuration::from_mins(59)
+        });
+        // And again, a period later.
+        let second = bench.task().claim.unwrap().lease_until;
+        wait_until("another renewal", || {
+            bench.task().claim.unwrap().lease_until > second
+        });
+        bench.stop();
+        let ran = running.wait();
+        assert_eq!(ran.code, 0, "{ran:?}");
+    });
+}
+
+#[test]
+fn a_renewal_that_gets_exit_4_ends_the_command_and_records_nothing() {
+    let bench = Bench::with_tasks(1);
+    let script = format!(
+        r#"trap 'echo TERM >> "$OUT/signals"; exit 0' TERM
+        touch "$OUT/ready"; {UNTIL_STOPPED}"#
+    );
+    let running = bench.start(bench.muster_run(
+        &["--task", "uwb-1", "--lease", "3s", "--close-on-success"],
+        &script,
+    ));
+    let ran = bench.ticking(|| {
+        bench.wait_for("ready");
+        bench.rig.json(&[
+            "--agent", "boss", "block", "uwb-1", "--force", "--on", "person", "--reason", "taken",
+        ]);
+        running.wait()
+    });
+    // 4, though the command exited 0 when it was told to stop.
+    assert_eq!(ran.code, 4, "{ran:?}");
+    assert_eq!(bench.read("signals"), "TERM\n");
+    assert_eq!(bench.task().blocked.unwrap().reason, "taken");
+    assert_eq!(bench.notes(), []);
+    assert_eq!(bench.left_in_tmp(), 0);
+}
+
+#[test]
+fn a_command_that_ignores_sigterm_after_a_lost_lease_is_killed_10_s_later() {
+    let bench = Bench::with_tasks(1);
+    let script = format!(r#"trap '' TERM; touch "$OUT/ready"; {UNTIL_STOPPED}"#);
+    let running = bench.start(bench.muster_run(&["--task", "uwb-1", "--lease", "3s"], &script));
+    let (ran, took) = bench.ticking(|| {
+        bench.wait_for("ready");
+        bench.rig.json(&[
+            "--agent",
+            "boss",
+            "close",
+            "uwb-1",
+            "--force",
+            "--outcome",
+            "wontfix",
+        ]);
+        let taken = Instant::now();
+        (running.wait(), taken.elapsed())
+    });
+    assert_eq!(ran.code, 4, "{ran:?}");
+    // The script gives up by itself only after 30 s.
+    assert!(took >= Duration::from_secs(10), "{took:?}");
+    assert!(took < Duration::from_secs(25), "{took:?}");
+}
+
+// ---- signals ----------------------------------------------------------------------------
+
+#[test]
+fn sigterm_and_sighup_are_passed_on_once_and_the_exit_is_recorded() {
+    let bench = Bench::with_tasks(1);
+    let script = format!(r#"{LOG_SIGNALS}; touch "$OUT/ready"; {UNTIL_STOPPED}; exit 7"#);
+    let mut running = bench.start(bench.muster_run(&["--task", "uwb-1"], &script));
+    let ran = bench.ticking(|| {
+        bench.wait_for("ready");
+        running.signal(Signal::SIGTERM);
+        wait_until("TERM", || bench.read("signals") == "TERM\n");
+        running.signal(Signal::SIGHUP);
+        wait_until("HUP", || bench.read("signals") == "TERM\nHUP\n");
+        // The command handles them and carries on, so `muster run` waits for it.
+        thread::sleep(Duration::from_millis(500));
+        assert!(running.is_running());
+        assert_eq!(bench.read("signals"), "TERM\nHUP\n");
+        bench.stop();
+        running.wait()
+    });
+    assert_eq!(ran.code, 7, "{ran:?}");
+    assert_eq!(bench.note(), (NoteKind::Progress, "sh exited 7".to_owned()));
+}
+
+#[test]
+fn a_command_that_dies_of_the_sigterm_passed_on_is_recorded() {
+    let bench = Bench::with_tasks(1);
+    // `exec`, so the process that gets the signal is the one that sleeps.
+    let script = r#"touch "$OUT/ready"; exec sleep 30"#;
+    let running = bench.start(bench.muster_run(&["--task", "uwb-1"], script));
+    let ran = bench.ticking(|| {
+        bench.wait_for("ready");
+        running.signal(Signal::SIGTERM);
+        running.wait()
+    });
+    assert_eq!(ran.code, 143, "{ran:?}");
+    assert_eq!(
+        bench.note(),
+        (NoteKind::Progress, "sh was killed by signal 15".to_owned())
+    );
+}
+
+#[test]
+fn sigint_and_sigquit_are_not_passed_on() {
+    let bench = Bench::with_tasks(1);
+    let script = format!(r#"{LOG_SIGNALS}; touch "$OUT/ready"; {UNTIL_STOPPED}"#);
+    let mut command = bench.muster_run(&["--task", "uwb-1"], &script);
+    // A group of its own, as a shell with job control gives it: the terminal's Ctrl-C
+    // goes to the whole group.
+    command.process_group(0);
+    let mut running = bench.start(command);
+    let ran = bench.ticking(|| {
+        bench.wait_for("ready");
+        // To `muster run` alone: it neither dies nor passes them on.
+        running.signal(Signal::SIGINT);
+        running.signal(Signal::SIGQUIT);
+        thread::sleep(Duration::from_millis(500));
+        assert!(running.is_running());
+        assert_eq!(bench.read("signals"), "");
+        // To the group: the command gets its own, and no second one.
+        killpg(running.pid(), Signal::SIGINT).unwrap();
+        wait_until("INT", || bench.read("signals") == "INT\n");
+        thread::sleep(Duration::from_millis(500));
+        assert_eq!(bench.read("signals"), "INT\n");
+        bench.stop();
+        running.wait()
+    });
+    assert_eq!(ran.code, 0, "{ran:?}");
+}
+
+#[test]
+fn the_command_starts_with_its_signals_at_their_default_and_none_blocked() {
+    let signals = [("HUP", 1), ("INT", 2), ("QUIT", 3), ("TERM", 15)];
+    let bench = Bench::with_tasks(signals.len() * 2);
+    for (n, (name, number)) in signals.iter().enumerate() {
+        // `muster run` is itself started with all four ignored, as `nohup` or a shell's
+        // background job would.
+        let mut command = bench.command("sh");
+        command.args([
+            "-c",
+            r#"trap '' HUP INT QUIT TERM; exec "$@""#,
+            "sh",
+            MUSTER,
+        ]);
+        let task = format!("uwb-{}", n + 1);
+        let die = format!("kill -{name} $$; sleep 1; exit 0");
+        command.args(["run", "--agent", "w-1", "--task", &task]);
+        command.args(["--", "sh", "-c", &die]);
+        let ran = bench.finish(command);
+        assert_eq!(ran.code, 128 + number, "ignored {name}: {ran:?}");
+
+        // And started with it blocked, which a child inherits from this thread.
+        let task = format!("uwb-{}", signals.len() + n + 1);
+        let signal = Signal::try_from(*number).unwrap();
+        let mut blocked = SigSet::empty();
+        blocked.add(signal);
+        let command = bench.muster_run(&["--task", &task], &die);
+        blocked.thread_block().unwrap();
+        let running = bench.start(command);
+        blocked.thread_unblock().unwrap();
+        let ran = bench.ticking(|| running.wait());
+        assert_eq!(ran.code, 128 + number, "blocked {name}: {ran:?}");
+    }
+}
