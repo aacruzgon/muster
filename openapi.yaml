@@ -359,6 +359,32 @@ paths:
         default:
           $ref: '#/components/responses/Problem'
   /v1/push:
+    get:
+      summary: '`muster push --show`'
+      operationId: getPush
+      parameters:
+      - $ref: '#/components/parameters/Muster-Agent'
+      - $ref: '#/components/parameters/Muster-Agent-Kind'
+      - $ref: '#/components/parameters/Muster-Agent-Model'
+      - $ref: '#/components/parameters/Muster-Agent-Launcher'
+      - $ref: '#/components/parameters/Muster-Agent-Run'
+      - $ref: '#/components/parameters/Muster-CLI-Version'
+      responses:
+        '200':
+          description: Done.
+          headers:
+            Muster-API-Version:
+              $ref: '#/components/headers/Muster-API-Version'
+            Muster-Min-CLI-Version:
+              $ref: '#/components/headers/Muster-Min-CLI-Version'
+            Muster-Schema-Version:
+              $ref: '#/components/headers/Muster-Schema-Version'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PushView'
+        default:
+          $ref: '#/components/responses/Problem'
     post:
       summary: '`muster push`'
       operationId: setPush

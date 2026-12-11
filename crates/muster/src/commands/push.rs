@@ -1,6 +1,6 @@
-//! `muster push rex|webhook:NAME` / `--off`: set the calling agent's push target, or clear it
-//! so its notices only wait in its inbox (docs/notices.md, "Push adapters"). A webhook must be
-//! one `musterd.toml` defines, or it is bad input (exit 1).
+//! `muster push rex|webhook:NAME` / `--off` / `--show`: set the calling agent's push target,
+//! clear it so its notices only wait in its inbox, or show it (docs/notices.md, "Push
+//! adapters"). A webhook must be one `musterd.toml` defines, or it is bad input (exit 1).
 
 use muster_api::{Growing, Method, PushBody, PushView};
 
@@ -18,8 +18,10 @@ pub fn run(ctx: &Context, args: &PushArgs) -> Result<(), CliError> {
 }
 
 pub(super) fn execute(ctx: &Context, args: &PushArgs, host: &mut Host<'_>) -> Result<(), CliError> {
-    // clap makes `--off` and a target exclusive, and one of them present.
-    let view = if let (Some(target), false) = (&args.target, args.off) {
+    // clap makes `--off`, `--show` and a target exclusive, and one of them present.
+    let view = if args.show {
+        ctx.client.read::<PushView>("/push", &[])?
+    } else if let (Some(target), false) = (&args.target, args.off) {
         shared::post::<_, PushView>(
             ctx,
             "/push",
@@ -62,6 +64,29 @@ mod tests {
         assert_eq!(out.out(), "notices for mac:w-1 wait in the inbox only\n");
         let cleared: PushView = rig.run(&["--json", "push", "--off"]).json();
         assert_eq!(cleared.target, None);
+    }
+
+    #[test]
+    fn show_reads_the_callers_target_and_changes_nothing() {
+        let rig = Rig::new();
+        let none: PushView = rig
+            .run(&["--json", "--agent", "w-1", "push", "--show"])
+            .json();
+        assert_eq!(none.target, None);
+        let out = rig.run(&["--agent", "w-1", "push", "--show"]);
+        assert_eq!(out.out(), "notices for mac:w-1 wait in the inbox only\n");
+        rig.run(&["--agent", "w-1", "push", "rex"]);
+        let shown: PushView = rig
+            .run(&["--json", "--agent", "w-1", "push", "--show"])
+            .json();
+        assert_eq!(shown.target, Some(Growing::Known("rex".parse().unwrap())));
+        // Another agent's target is never shown: each sees its own.
+        let other: PushView = rig
+            .run(&["--json", "--agent", "w-2", "push", "--show"])
+            .json();
+        assert_eq!(other.target, None);
+        let again = rig.run(&["--agent", "w-1", "push", "--show"]);
+        assert_eq!(again.out(), "notices for mac:w-1 are pushed to rex\n");
     }
 
     #[test]
