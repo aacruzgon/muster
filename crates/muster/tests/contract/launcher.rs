@@ -892,24 +892,52 @@ fn a_signal_a_process_sent_is_passed_on_once() {
 
 // Linux only: macOS gives no cause for a signal, and the hangup of a terminal there names the
 // process that closed it, so it is passed on like a `kill` (see `sent_by_a_process`).
+//
+// The kernel's hangup reaches the leader of the terminal's session, and the rest of its
+// foreground group only once the leader is gone.
 #[cfg(target_os = "linux")]
 #[test]
-fn the_hangup_of_a_terminal_is_not_passed_on_again() {
+fn a_hangup_that_reaches_only_muster_run_is_passed_on_to_the_command() {
     let bench = Bench::with_tasks(1);
-    let shell = format!(
-        r#"perl "$OUT/witness.pl" & exec "{MUSTER}" run --agent w-1 --task uwb-1 -- perl "$OUT/child.pl""#
-    );
     bench.detached_command();
-    std::fs::write(bench.file("witness.pl"), WITNESS).unwrap();
+    // `exec`: `muster run` leads the session, as under `ssh -t host muster run ...`.
+    let shell = format!(r#"exec "{MUSTER}" run --agent w-1 --task uwb-1 -- perl "$OUT/child.pl""#);
     let terminal = bench.start(bench.under_a_terminal(&shell));
     bench.ticking(|| {
         bench.wait_for("ready");
-        // The terminal goes: the kernel hangs up its foreground group, `muster run` and the
-        // witness in it.
         terminal.signal(Signal::SIGKILL);
-        wait_until("the hangup", || bench.read("witness") == "HUP\n");
-        // `muster run` got it too, as the witness did, and the command, in a session of its
-        // own, got nothing from the kernel and nothing from `muster run`.
+        // The command is in a session of its own: the kernel's hangup can't reach it, so
+        // it can only have it from `muster run`.
+        wait_until("the hangup", || bench.read("signals") == "HUP\n");
+        thread::sleep(Duration::from_millis(500));
+        assert_eq!(bench.read("signals"), "HUP\n");
+        bench.stop();
+        wait_until("the task to be released", || {
+            bench.task().status == Status::Open
+        });
+        let _ = terminal.wait();
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_hangup_that_reached_the_whole_group_is_not_passed_on_again() {
+    let bench = Bench::with_tasks(1);
+    bench.detached_command();
+    std::fs::write(bench.file("witness.pl"), WITNESS).unwrap();
+    // The shell leads the session, and `muster run` is one of its group: the hangup kills
+    // the shell, and then the kernel signals the whole foreground group, the witness too.
+    let shell = format!(
+        r#"perl "$OUT/witness.pl" & "{MUSTER}" run --agent w-1 --task uwb-1 -- perl "$OUT/child.pl"; exit $?"#
+    );
+    let terminal = bench.start(bench.under_a_terminal(&shell));
+    bench.ticking(|| {
+        bench.wait_for("ready");
+        terminal.signal(Signal::SIGKILL);
+        wait_until("the hangup of the group", || {
+            bench.read("witness") == "HUP\n"
+        });
+        // `muster run` got the same, and left the command, in a session of its own, alone.
         thread::sleep(Duration::from_millis(500));
         assert_eq!(bench.read("signals"), "");
         // It outlived the hangup, and records the exit when the command ends.

@@ -9,10 +9,11 @@
 //!
 //! The command is a child in this process's own process group, with its terminal, so the
 //! terminal's Ctrl-C and Ctrl-\ reach it directly: `SIGINT` and `SIGQUIT` are caught here
-//! and dropped, and only `SIGTERM` and `SIGHUP` that a process sent are passed on (what the
-//! kernel sent, a terminal's hangup, went to the whole foreground group, the command
-//! included). A caught signal is back at its default after `exec`, and the signal mask is
-//! cleared before anything starts, so the command inherits neither.
+//! and dropped, and only `SIGTERM` and `SIGHUP` that are for `muster run` alone are passed on:
+//! what a process sent, or what the kernel sent to the leader of the session, as a terminal's
+//! hangup does. When the kernel sent it to a process that leads nothing, the whole foreground
+//! group got it, the command included. A caught signal is back at its default after `exec`,
+//! and the signal mask is cleared before anything starts, so the command inherits neither.
 //!
 //! The signals are caught before the claim, so one that arrives between the claim and the
 //! command's start gives the claim back instead of ending this process with the claim held.
@@ -44,7 +45,7 @@ use muster_api::{
 };
 use muster_core::{BlockedOn, ClaimToken, EventVerb, ExitCode, Lease, NoteKind, Outcome, TaskId};
 use nix::sys::signal::{SigSet, Signal, kill};
-use nix::unistd::Pid;
+use nix::unistd::{Pid, getsid};
 use signal_hook::consts::{
     SIGABRT, SIGBUS, SIGCHLD, SIGFPE, SIGHUP, SIGILL, SIGINT, SIGKILL, SIGQUIT, SIGSEGV, SIGSTOP,
     SIGSYS, SIGTERM, SIGTRAP, SIGXCPU, SIGXFSZ,
@@ -424,9 +425,11 @@ fn give_back(ctx: &Context, claimed: &ClaimResponse, note: String) {
 struct Caught {
     /// Its number.
     signal: i32,
-    /// Whether a process sent it, rather than the kernel. A terminal's hangup is the
-    /// kernel's, and it went to every process of the foreground group, the command included.
-    from_a_process: bool,
+    /// Whether it is for this process alone, so the command hasn't got it. A process sent
+    /// it, or the kernel did, to the leader of the session: that is all a terminal's hangup
+    /// reaches, until the leader is gone. When the kernel sent it to a process that isn't
+    /// the leader, it was the whole foreground group's, the command's included.
+    for_this_process_alone: bool,
 }
 
 /// Whether a signal with this `cause`, from `pid`, was sent by a process. Linux says what
@@ -455,11 +458,14 @@ impl Catcher {
                 .map_err(RunError::Signals)?;
         let handle = signals.handle();
         let events = events.clone();
+        // Under `ssh -t host muster run ...` this process is the session's leader.
+        let leader = getsid(None).is_ok_and(|session| session == Pid::this());
         let thread = thread::spawn(move || {
             for origin in signals.forever() {
                 let caught = Caught {
                     signal: origin.signal,
-                    from_a_process: sent_by_a_process(origin.cause, origin.process.map(|p| p.pid)),
+                    for_this_process_alone: leader
+                        || sent_by_a_process(origin.cause, origin.process.map(|p| p.pid)),
                 };
                 if events.send(Event::Signal(caught)).is_err() {
                     break;
@@ -596,11 +602,11 @@ fn watch(child: &mut Child, events: &Receiver<Event>) -> io::Result<(ExitStatus,
         match events.recv_timeout(wait) {
             Ok(Event::Signal(Caught {
                 signal: SIGTERM,
-                from_a_process: true,
+                for_this_process_alone: true,
             })) => send(child, Signal::SIGTERM),
             Ok(Event::Signal(Caught {
                 signal: SIGHUP,
-                from_a_process: true,
+                for_this_process_alone: true,
             })) => send(child, Signal::SIGHUP),
             // `SIGINT` and `SIGQUIT`: the terminal sent the command its own. The kernel's
             // `SIGHUP` and `SIGTERM` went to the whole group. `SIGCHLD`: look again.
