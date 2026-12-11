@@ -7,13 +7,15 @@
 //! ```
 //!
 //! `c` in the task view switches the style and writes it here; `--style` overrides it
-//! for one run without writing it. Keys this version doesn't know are kept when it
-//! writes. A broken file doesn't stop the view: it starts vivid and says why, and `c`
-//! writes a good file, if the file can be read and written at all. A write goes to a new file beside the old one, synced, then
-//! renamed over it; when `ui.toml` is a symbolic link, the file it points to is
-//! replaced and the link is kept.
+//! for one run without writing it. Keys this version doesn't know, comments and layout
+//! are kept when it writes. A broken file doesn't stop the view: it starts vivid and
+//! says why, and `c` writes a good file, if the file can be read and written at all.
+//! A write goes to a new file beside the old one, synced, then renamed over it
+//! ([`write_atomic`]); when `ui.toml` is a symbolic link, the file it points to is
+//! replaced and the link is kept. A new file is made readable by all (0644), as an
+//! editor would make it: it holds no secret.
 
-use std::io::Write as _;
+use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 
 use muster::config::Environment;
@@ -137,12 +139,11 @@ fn target(path: &Path) -> std::io::Result<PathBuf> {
     Err(std::io::Error::other("too many symbolic links"))
 }
 
-/// Keeps `style` in `ui.toml` at `path`, with the file's other keys, creating the file
-/// and its directory when they don't exist. A file that isn't TOML is replaced by one
-/// that holds only the style. A symbolic link to a file that isn't there is left as it
-/// is, and nothing is made where it points. The new text goes to a temporary file of its own in the
-/// same directory, synced, then renamed over the file (the link's target, when `path`
-/// is a symbolic link), keeping the old file's permissions.
+/// Keeps `style` in `ui.toml` at `path`, with the file's other keys, its comments and
+/// its layout, creating the file and its directory when they don't exist. A file that
+/// isn't TOML is replaced by one that holds only the style. A symbolic link to a file
+/// that isn't there is left as it is, and nothing is made where it points. The file is
+/// written with [`write_atomic`].
 ///
 /// # Errors
 /// When the file can't be read or written, or is a link to nothing.
@@ -151,42 +152,74 @@ pub fn save_style(path: &Path, style: Style) -> Result<(), UiConfigError> {
         path: path.to_owned(),
         source,
     };
-    let file = target(path).map_err(io)?;
-    if file != path && !file.try_exists().map_err(io)? {
-        return Err(io(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            "a symbolic link to a file that doesn't exist",
-        )));
-    }
-    let mut table = match table(&file) {
-        Ok(table) => table,
-        Err(UiConfigError::Parse { .. }) => toml::Table::new(),
+    let text = match std::fs::read_to_string(target(path).map_err(io)?) {
+        Ok(text) => text,
         // TOML is UTF-8, so a file of other bytes isn't TOML either.
-        Err(UiConfigError::Io { source, .. })
-            if source.kind() == std::io::ErrorKind::InvalidData =>
-        {
-            toml::Table::new()
-        }
-        Err(e) => return Err(e),
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::InvalidData) => String::new(),
+        Err(e) => return Err(io(e)),
     };
-    table.insert("style".to_owned(), toml::Value::from(style.name()));
+    // What the file says, as it says it; a file that isn't TOML starts again.
+    let mut doc: toml_edit::DocumentMut = text.parse().unwrap_or_default();
+    let name = toml_edit::Value::from(style.name());
+    match doc.get_mut("style").and_then(toml_edit::Item::as_value_mut) {
+        // The value changes; the comment after it and the spaces around it stay.
+        Some(value) => {
+            let decor = value.decor().clone();
+            *value = name;
+            *value.decor_mut() = decor;
+        }
+        None => {
+            doc.insert("style", toml_edit::Item::Value(name));
+        }
+    }
+    write_atomic(path, doc.to_string().as_bytes()).map_err(io)
+}
+
+/// The mode of a file [`write_atomic`] makes: readable by all, as an editor makes one.
+#[cfg(unix)]
+const NEW_MODE: u32 = 0o644;
+
+/// Writes `bytes` to the file `path` names, whole or not at all: to a temporary file
+/// of its own in the same directory, synced, then renamed over it (the link's target,
+/// when `path` is a symbolic link, so the link stays), keeping the old file's
+/// permissions; a new file, and its directory, are made. A symbolic link to a file
+/// that isn't there is an error, and nothing is made where it points.
+///
+/// # Errors
+/// When the file or its directory can't be written, or `path` is a link to nothing.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let file = target(path)?;
+    if file != path && !file.try_exists()? {
+        return Err(std::io::Error::new(
+            ErrorKind::NotFound,
+            "a symbolic link to a file that doesn't exist",
+        ));
+    }
     let dir = match file.parent() {
         Some(dir) if !dir.as_os_str().is_empty() => dir.to_owned(),
         _ => PathBuf::from("."),
     };
-    std::fs::create_dir_all(&dir).map_err(io)?;
+    std::fs::create_dir_all(&dir)?;
+    let name = file
+        .file_name()
+        .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
     let mut next = tempfile::Builder::new()
-        .prefix(".ui.toml.")
-        .tempfile_in(&dir)
-        .map_err(io)?;
-    if let Ok(meta) = std::fs::metadata(&file) {
-        next.as_file()
-            .set_permissions(meta.permissions())
-            .map_err(io)?;
+        .prefix(&format!(".{name}."))
+        .tempfile_in(&dir)?;
+    match std::fs::metadata(&file) {
+        Ok(meta) => next.as_file().set_permissions(meta.permissions())?,
+        #[cfg(unix)]
+        Err(_) => {
+            use std::os::unix::fs::PermissionsExt as _;
+            next.as_file()
+                .set_permissions(std::fs::Permissions::from_mode(NEW_MODE))?;
+        }
+        #[cfg(not(unix))]
+        Err(_) => {}
     }
-    next.write_all(table.to_string().as_bytes()).map_err(io)?;
-    next.as_file().sync_all().map_err(io)?;
-    next.persist(&file).map_err(|e| io(e.error))?;
+    next.write_all(bytes)?;
+    next.as_file().sync_all()?;
+    next.persist(&file).map_err(|e| e.error)?;
     Ok(())
 }
 
@@ -206,6 +239,37 @@ mod tests {
         assert_eq!(style(&path).expect("read"), Some(Style::Vivid));
         let text = std::fs::read_to_string(&path).expect("read");
         assert!(text.contains("later = 3"), "{text}");
+    }
+
+    #[test]
+    fn saving_keeps_the_files_comments_and_layout() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join(FILE);
+        let before = "# my muster-ui settings\nstyle   = \"vivid\"  # the task view\n\n[later]\n# kept\nkey = 1\n";
+        std::fs::write(&path, before).expect("written");
+        save_style(&path, Style::Quiet).expect("saved");
+        let after = std::fs::read_to_string(&path).expect("read");
+        assert_eq!(after, before.replace("\"vivid\"", "\"quiet\""));
+        // A file with no style gains one, its comments kept.
+        std::fs::write(&path, "# only a comment\n").expect("written");
+        save_style(&path, Style::Quiet).expect("saved");
+        let after = std::fs::read_to_string(&path).expect("read");
+        assert!(after.contains("# only a comment\n"), "{after}");
+        assert_eq!(style(&path).expect("read"), Some(Style::Quiet));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_file_is_readable_by_all_and_an_old_one_keeps_its_mode() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join("muster").join(FILE);
+        save_style(&path, Style::Quiet).expect("saved");
+        let mode = |p: &Path| std::fs::metadata(p).expect("read").permissions().mode() & 0o777;
+        assert_eq!(mode(&path), 0o644);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("set");
+        save_style(&path, Style::Vivid).expect("saved");
+        assert_eq!(mode(&path), 0o600);
     }
 
     #[test]
