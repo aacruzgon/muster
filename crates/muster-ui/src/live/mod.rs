@@ -47,8 +47,8 @@ pub enum Source {
     Server {
         /// The client, reading as the viewer (`<machine>:muster-ui`).
         client: Client,
-        /// The client reading as you (`<machine>:human`): your push target and inbox,
-        /// at start and on `r` only.
+        /// The client reading as you (`<machine>:human`), passively: your push target
+        /// and inbox, with every read.
         you: Client,
         /// How often to read.
         every: Duration,
@@ -1088,11 +1088,12 @@ fn spawn_reads(
     (rx, ask_tx)
 }
 
-/// The reader thread: a snapshot every `every`, or at once when asked, sent to the
-/// loop. GET requests only. A failed read sends the last answers marked stale. Your
-/// push target and inbox are read as you (`you`) only with the first good read and the
-/// first after each ask (`r`): your presence moves only when you act. `fetch` reads as
-/// the viewer and `fetch_you` as you ([`Snapshot::fetch`], [`ForYou::fetch`]).
+/// The reader thread: a snapshot every `every`, or at once when asked (`r`), sent to the
+/// loop. GET requests only. A failed read sends the last answers marked stale. Your push
+/// target and inbox are read as you (`you`) with every good read: `you` reads passively
+/// (`Muster-Agent-Passive`), so the server doesn't record you and your presence moves only
+/// when you act. `fetch` reads as the viewer and `fetch_you` as you ([`Snapshot::fetch`],
+/// [`ForYou::fetch`]).
 fn reads(
     mut fetch: impl FnMut(Timestamp) -> Result<Snapshot, muster::client::ClientError>,
     mut fetch_you: impl FnMut(Timestamp) -> ForYou,
@@ -1101,7 +1102,6 @@ fn reads(
     ask: &Receiver<()>,
 ) {
     let mut last = Snapshot::empty(Timestamp::now());
-    let mut for_you = true;
     loop {
         let now = Timestamp::now();
         let mut next = match fetch(now) {
@@ -1113,10 +1113,7 @@ fn reads(
             }
         };
         if next.failure.is_none() {
-            if for_you {
-                next.you = Some(fetch_you(now));
-                for_you = false;
-            }
+            next.you = Some(fetch_you(now));
             last = next.clone();
             last.samples.clear();
         }
@@ -1124,8 +1121,7 @@ fn reads(
             return;
         }
         match ask.recv_timeout(every) {
-            Ok(()) => for_you = true,
-            Err(RecvTimeoutError::Timeout) => {}
+            Ok(()) | Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
     }
@@ -1718,7 +1714,7 @@ mod tests {
     }
 
     #[test]
-    fn audit_you_are_read_with_the_first_good_read_and_after_each_ask_only() {
+    fn you_are_read_with_every_good_read_and_r_reads_at_once() {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::mpsc;
@@ -1734,7 +1730,7 @@ mod tests {
             thread::spawn(move || {
                 super::reads(
                     |now| {
-                        // The first read fails: you wait for the first good one.
+                        // The first read fails: nothing is read as you with it.
                         if polls.fetch_add(1, Ordering::SeqCst) == 0 {
                             Err(muster::client::ClientError::Status(503))
                         } else {
@@ -1750,7 +1746,8 @@ mod tests {
                             inbox: crate::snapshot::Answer::TooOld,
                         }
                     },
-                    Duration::from_millis(1),
+                    // Long enough that only an ask reads again within the test.
+                    Duration::from_secs(600),
                     &tx,
                     &ask_rx,
                 );
@@ -1762,24 +1759,13 @@ mod tests {
         };
         let failed = next();
         assert!(failed.failure.is_some() && failed.you.is_none());
-        assert!(next().you.is_some(), "read as you with the first good read");
-        // Polling alone never reads as you again.
-        for _ in 0..20 {
-            assert!(next().you.is_none());
+        // Each good read reads as you; `r` reads at once, without waiting out `every`.
+        for n in 1..=3 {
+            ask_tx.send(()).expect("the reader is there");
+            let read = next();
+            assert!(read.failure.is_none() && read.you.is_some(), "read {n}");
+            assert_eq!(yours.load(Ordering::SeqCst), n);
         }
-        assert_eq!(yours.load(Ordering::SeqCst), 1);
-        // `r` reads as you once more, once.
-        ask_tx.send(()).expect("the reader is there");
-        let mut waited = 0;
-        while next().you.is_none() {
-            waited += 1;
-            assert!(waited < 1000, "never read as you after the ask");
-        }
-        for _ in 0..20 {
-            assert!(next().you.is_none());
-        }
-        assert_eq!(yours.load(Ordering::SeqCst), 2);
-        assert!(polls.load(Ordering::SeqCst) > 40);
         drop(ask_tx);
         drop(rx);
         reader.join().expect("the reader ends");

@@ -8,8 +8,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
-use muster_api::{CheckLevel, Growing, LinkView, NoteView, TaskDetail, TaskView};
-use muster_core::{AgentId, BlockedOn, LinkKind, NoteKind, Outcome, ProjectKey, Status, TaskId};
+use muster_api::{AgentView, CheckLevel, Growing, LinkView, NoteView, TaskDetail, TaskView};
+use muster_core::{
+    AgentId, AgentKind, BlockedOn, LinkKind, NoteKind, Outcome, ProjectKey, Status, TaskId,
+};
 
 use crate::metrics::Scrape;
 use crate::snapshot::{Answer, Snapshot, VitalSample};
@@ -344,7 +346,36 @@ pub struct Counts {
     pub closed_today: usize,
 }
 
-/// What the view knows of something read as you.
+/// How recently an agent must have made a request to count as live: an idle worker, or
+/// an active first responder. The design's orchestrator is silent after 10 minutes
+/// (docs/ui/DESIGN.md, P5); `last_seen` moves at most once a minute.
+pub const SEEN_WITHIN: SignedDuration = SignedDuration::from_mins(10);
+
+/// What the agents list (`GET /v1/agents`) says of the team.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Crew {
+    /// The first responder: of the agents no launcher started (the orchestrator, a
+    /// session you run), not a person and not a view, the one seen last; none when
+    /// there is none.
+    pub first_responder: Option<Responder>,
+    /// Workers (agents a launcher started: `rex-agent`, `muster run`) seen within
+    /// [`SEEN_WITHIN`] that hold no claim.
+    pub idle_workers: usize,
+}
+
+/// The first responder, as the agents list shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Responder {
+    /// Its id.
+    pub agent: AgentId,
+    /// Its kind, as recorded (`claude`, or a newer kind's name).
+    pub kind: String,
+    /// Its latest recorded request.
+    pub last_seen: Timestamp,
+}
+
+/// What the view knows of an answer an older server may not give: one read as you, or
+/// the agents list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Yours<T> {
     /// The server's answer.
@@ -388,6 +419,8 @@ pub struct Model<'a> {
     pub vitals: Vitals,
     /// The vitals sampled while open.
     pub samples: &'a [VitalSample],
+    /// The first responder and the idle workers, from the agents list.
+    pub crew: Yours<Crew>,
     /// Whether the strips were marked against read positions ([`Model::mark_unread`]):
     /// a PNG has none, so it can't say what is unread.
     pub reads_known: bool,
@@ -475,6 +508,7 @@ impl<'a> Model<'a> {
         let checks = checks(snapshot);
         let vitals = vitals(snapshot);
         let freshness = freshness(snapshot, now);
+        let crew = crew(snapshot, now);
         Self {
             snapshot,
             now,
@@ -490,6 +524,7 @@ impl<'a> Model<'a> {
             checks,
             vitals,
             samples: &snapshot.samples,
+            crew,
             reads_known: false,
         }
     }
@@ -531,9 +566,9 @@ impl<'a> Model<'a> {
         short(self.now.duration_since(at))
     }
 
-    /// Who "you" are and when your push target and inbox were read, once they were.
-    pub fn you_read(&self) -> Option<(&AgentId, Timestamp)> {
-        self.snapshot.you.as_ref().map(|y| (&y.agent, y.at))
+    /// Who "you" are, once your push target and inbox were read.
+    pub fn you_read(&self) -> Option<&AgentId> {
+        self.snapshot.you.as_ref().map(|y| &y.agent)
     }
 
     /// Your push target as `GET /v1/push` names it (`rex`, `webhook:<name>`), or none
@@ -566,6 +601,52 @@ impl<'a> Model<'a> {
         let ready: BTreeSet<&TaskId> = self.snapshot.ready.iter().collect();
         display(task, &ready, self.now)
     }
+}
+
+/// The first responder and the idle workers, from the agents list as of `now`. A person
+/// (`<machine>:human`, or an agent of kind `human`) and a view (`<machine>:muster-ui`,
+/// which reads as itself) are neither; nor is a retired agent.
+fn crew(snapshot: &Snapshot, now: Timestamp) -> Yours<Crew> {
+    let list = match &snapshot.agents {
+        None => return Yours::NotRead,
+        Some(Answer::TooOld) => return Yours::TooOld,
+        Some(Answer::Failed(why)) => return Yours::Failed(why.clone()),
+        Some(Answer::Answered(list)) => list,
+    };
+    let team = |a: &&AgentView| {
+        a.retired_at.is_none()
+            && a.kind != AgentKind::Human
+            && a.name != "human"
+            && a.name != crate::VIEWER
+    };
+    let idle_workers = list
+        .agents
+        .iter()
+        .filter(team)
+        .filter(|a| {
+            a.launcher.is_some()
+                && a.claims.is_empty()
+                && now.duration_since(a.last_seen) <= SEEN_WITHIN
+        })
+        .count();
+    let first_responder = list
+        .agents
+        .iter()
+        .filter(team)
+        .filter(|a| a.launcher.is_none())
+        .max_by_key(|a| a.last_seen)
+        .map(|a| Responder {
+            agent: a.agent.clone(),
+            kind: match &a.kind {
+                Growing::Known(kind) => kind.to_string(),
+                Growing::Unknown(name) => name.clone(),
+            },
+            last_seen: a.last_seen,
+        });
+    Yours::Known(Crew {
+        first_responder,
+        idle_workers,
+    })
 }
 
 /// One strip per claim, the ones needing a look first.
@@ -975,5 +1056,112 @@ mod tests {
         assert_eq!(short(SignedDuration::from_mins(26)), "26m");
         assert_eq!(short(SignedDuration::from_mins(64)), "1h04m");
         assert_eq!(short(SignedDuration::from_hours(80)), "3 d");
+    }
+}
+
+#[cfg(test)]
+mod crew {
+    use jiff::{SignedDuration, Timestamp};
+    use muster_api::{AgentList, AgentView, Growing};
+    use muster_core::{Agent, AgentKind, TaskId};
+
+    use super::{Crew, Responder, SEEN_WITHIN, Yours, crew};
+    use crate::snapshot::{Answer, Snapshot};
+
+    fn now() -> Timestamp {
+        "2026-12-08T17:42:08Z".parse().expect("a time")
+    }
+
+    fn view(id: &str, kind: AgentKind, seen: SignedDuration, launcher: Option<&str>) -> AgentView {
+        AgentView::new(
+            &Agent {
+                id: id.parse().expect("an agent"),
+                kind,
+                model: None,
+                launcher: launcher.map(str::to_owned),
+                run: None,
+                first_seen: now() - SignedDuration::from_hours(48),
+                last_seen: now() - seen,
+                retired_at: None,
+            },
+            Vec::new(),
+        )
+    }
+
+    fn with(agents: Vec<AgentView>) -> Snapshot {
+        let mut snapshot = Snapshot::empty(now());
+        snapshot.agents = Some(Answer::Answered(AgentList { agents }));
+        snapshot
+    }
+
+    #[test]
+    fn idle_workers_are_live_launched_agents_that_hold_nothing() {
+        let min = SignedDuration::from_mins;
+        let mut holding = view("mac:w-2", AgentKind::Claude, min(1), Some("rex-agent"));
+        holding.claims = vec!["uwb-1".parse::<TaskId>().expect("a task id")];
+        let mut retired = view("mac:w-5", AgentKind::Claude, min(1), Some("rex-agent"));
+        retired.retired_at = Some(now());
+        let snapshot = with(vec![
+            view("mac:w-1", AgentKind::Codex, min(2), Some("rex-agent")),
+            holding,
+            view(
+                "mac:w-3",
+                AgentKind::Claude,
+                SEEN_WITHIN,
+                Some("muster-run"),
+            ),
+            // Quiet too long, retired, a person or a view: none is an idle worker.
+            view(
+                "mac:w-4",
+                AgentKind::Claude,
+                SEEN_WITHIN + SignedDuration::from_secs(1),
+                Some("rex-agent"),
+            ),
+            retired,
+            view("mac:human", AgentKind::Human, min(0), Some("rex-agent")),
+            view("mac:muster-ui", AgentKind::Other, min(0), Some("rex-agent")),
+        ]);
+        let Yours::Known(crew) = crew(&snapshot, now()) else {
+            panic!("the list was read");
+        };
+        assert_eq!(crew.idle_workers, 2, "mac:w-1 and mac:w-3");
+        assert_eq!(crew.first_responder, None, "every agent was launched");
+    }
+
+    #[test]
+    fn the_first_responder_is_the_unlaunched_agent_seen_last() {
+        let min = SignedDuration::from_mins;
+        let mut newer = view("debian:orch", AgentKind::Codex, min(3), None);
+        newer.kind = Growing::Unknown("gemini".to_owned());
+        let snapshot = with(vec![
+            view("mac:alancruz-ad", AgentKind::Claude, min(40), None),
+            newer,
+            // Seen later, but a person, a view or a worker.
+            view("mac:human", AgentKind::Other, min(0), None),
+            view("debian:you", AgentKind::Human, min(0), None),
+            view("mac:muster-ui", AgentKind::Other, min(0), None),
+            view("mac:w-1", AgentKind::Claude, min(0), Some("rex-agent")),
+        ]);
+        assert_eq!(
+            crew(&snapshot, now()),
+            Yours::Known(Crew {
+                first_responder: Some(Responder {
+                    agent: "debian:orch".parse().expect("an agent"),
+                    kind: "gemini".to_owned(),
+                    last_seen: now() - min(3),
+                }),
+                idle_workers: 1,
+            })
+        );
+    }
+
+    #[test]
+    fn an_older_server_or_a_failed_read_says_so() {
+        let mut snapshot = Snapshot::empty(now());
+        assert_eq!(crew(&snapshot, now()), Yours::NotRead);
+        snapshot.agents = Some(Answer::TooOld);
+        assert_eq!(crew(&snapshot, now()), Yours::TooOld);
+        snapshot.agents = Some(Answer::Failed("refused".to_owned()));
+        assert_eq!(crew(&snapshot, now()), Yours::Failed("refused".to_owned()));
     }
 }
