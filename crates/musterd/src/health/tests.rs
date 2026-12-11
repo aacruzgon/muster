@@ -289,6 +289,22 @@ async fn a_recovery_is_told_once_two_passes_in_a_row_find_it() {
     );
 }
 
+/// A host may not be able to run a check at some pass. That pass counts neither for the
+/// level nor against it, and the check isn't forgotten.
+#[tokio::test]
+async fn a_pass_that_doesnt_run_a_check_leaves_its_passes_as_they_were() {
+    let mut fx = Fx::new();
+    fx.watch_health("mac:op", None).await;
+    let mut watch = Watch::default();
+    lag_passes(&fx, &mut watch, &[CheckLevel::Warn]).await;
+    fx.held(&mut watch, &[]).await;
+    lag_passes(&fx, &mut watch, &[CheckLevel::Warn]).await;
+    assert_eq!(
+        fx.changes("mac:op").await,
+        [lag(HealthLevel::Warn, HealthLevel::Ok)]
+    );
+}
+
 #[tokio::test]
 async fn a_restart_tells_of_each_check_that_isnt_ok_once() {
     let mut fx = Fx::new();
