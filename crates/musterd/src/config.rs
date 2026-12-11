@@ -1129,7 +1129,7 @@ impl Config {
             Some(DurationRule::NotPositive)
         } else if warn >= self.leases.lease - self.leases.renew_every {
             Some(DurationRule::WarnsARenewedLease)
-        } else if warn <= self.leases.reaper_interval * 4 {
+        } else if warn <= self.leases.reaper_interval.saturating_mul(4) {
             Some(DurationRule::NotOverFourReaperIntervals)
         } else {
             None
@@ -1449,6 +1449,11 @@ lease = "PT20M"
             ("renew_every = \"PT10M\"", DurationRule::WarnsARenewedLease),
             (
                 "renew_every = \"PT2M\"",
+                DurationRule::NotOverFourReaperIntervals,
+            ),
+            // Four of these don't fit in a duration.
+            (
+                "reaper_interval = \"PT3000000000000000000S\"",
                 DurationRule::NotOverFourReaperIntervals,
             ),
         ] {
