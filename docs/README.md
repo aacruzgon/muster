@@ -24,6 +24,8 @@ Start with the [overview](overview.md). The docs were first written as one desig
 | [Runbook](runbook.md) | Installing the P7 copy job, restoring onto the Mac or the PC, the restore drill log |
 | [Versioning and migrations](versioning.md) | SurrealDB upgrades, schema migrations, API compatibility |
 | [Testing strategy](testing.md) | Test layers, the concurrency tests, fault injection |
+| [UI design](ui/DESIGN.md) | The supervisory UI: principles, eleven wireframes, what the API would need |
+| [The UI app](ui/README.md) | `muster-ui`: running it in a pane, PNGs, snapshots, what it shows and what it can't yet |
 | [Repository layout](repository.md) | Crates, dependencies, choices behind the layout |
 | [Development roadmap](roadmap.md) | Gates, phases and the parallel lanes for `rex-agent` workers |
 | [Risks and open questions](risks.md) | What could go wrong, what is undecided |
