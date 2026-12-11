@@ -97,6 +97,7 @@ fn check(name: &str, fixture_name: &str, screen: Screen, size: (u16, u16), mode:
         cell,
         mode,
         tz: TimeZone::UTC,
+        task: None,
     };
     let snapshot = fixture(fixture_name);
     let got = render_png(&snapshot, &r).unwrap();
@@ -186,6 +187,7 @@ fn the_comparison_catches_a_changed_screen() {
         cell,
         mode: Mode::Light,
         tz: TimeZone::UTC,
+        task: None,
     };
     let got = render_png(&fixture("all-clear"), &r).unwrap();
     let want = std::fs::read(root().join("golden/overview-needs-you-2400x1600-light.png")).unwrap();

@@ -2,6 +2,10 @@
 //! cells, two below that. The left column leads with what needs the human, or, when
 //! nothing does, says so with the receipt of what was checked; the middle has the
 //! agents' strips; the right has the horizon, the vitals and the monitoring chain.
+//!
+//! On a tall pane the three columns use the height: more of what was recorded, the
+//! board's counts in words, more lines for each agent, more of the horizon and taller
+//! charts. The two-column form is drawn as it is on any height.
 
 #![expect(
     clippy::many_single_char_names,
@@ -17,8 +21,10 @@ use super::{
 };
 use crate::canvas::{Canvas, Pen, Target, fit};
 use crate::graphic::{Graphic, Rung, Tone};
+use crate::markdown;
 use crate::model::{
-    Attention, ComingKind, Display, Freshness, LEASE, Model, NeedsYou, QUIET_AFTER, Strip, short,
+    Attention, ComingKind, Display, EARLIER, Freshness, LEASE, Model, NeedsYou, QUIET_AFTER, Strip,
+    short,
 };
 use crate::theme::Ink;
 
@@ -40,21 +46,48 @@ pub(super) fn draw(m: &Model<'_>, c: &mut Canvas) {
         let mid_w = (w - mid_x) * 52 / 100;
         let right_x = mid_x + mid_w + 2;
         c.vrule(right_x - 1, top, rows, Ink::Line);
-        left(m, c, 1, top, left_w);
-        agents(m, c, mid_x, top, mid_w - 1);
-        right(m, c, right_x + 1, top, w - right_x - 2);
+        left(m, c, 1, top, left_w, Stretch::Tall);
+        agents(m, c, mid_x, top, mid_w - 1, Stretch::Tall);
+        right(m, c, right_x + 1, top, w - right_x - 2, Stretch::Tall);
     } else {
         let mid_w = w - mid_x - 1;
-        left(m, c, 1, top, left_w);
-        let y = agents(m, c, mid_x, top, mid_w);
-        right(m, c, mid_x, y + 1, mid_w);
+        left(m, c, 1, top, left_w, Stretch::Fixed);
+        let y = agents(m, c, mid_x, top, mid_w, Stretch::Fixed);
+        right(m, c, mid_x, y + 1, mid_w, Stretch::Fixed);
     }
     key_row(c, Screen::Overview);
 }
 
+/// Whether a column takes the rows its pane has to spare.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stretch {
+    /// A column of the three-column form, as tall as the pane.
+    Tall,
+    /// The two-column form, whose right column folds under the agents: as drawn.
+    Fixed,
+}
+
+/// How many lines "recorded" shows when no rows are spare.
+const RECORDED: usize = 6;
+
+/// How many horizon items show when no rows are spare.
+const HORIZON: usize = 7;
+
+/// The most rows a strip takes beyond its own, for its note and older notes.
+const STRIP_EXTRA: u16 = 10;
+
+/// The most rows a vital's chart grows by.
+const CHART_EXTRA: u16 = 4;
+
+/// The rows from `y` down to the key row.
+fn rows_from(c: &Canvas, y: u16) -> u16 {
+    c.height().saturating_sub(1).saturating_sub(y)
+}
+
 /// The left column: needs you (01), or the all-clear and its receipt (02); then the
-/// board.
-fn left(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16) {
+/// board. On a tall pane, "recorded" lists more, then the board's rows say their
+/// counts in words.
+fn left(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16, stretch: Stretch) {
     let mut y = y;
     if let Freshness::CannotVouch { last_good, why } = &m.freshness {
         y = cannot_vouch(m, c, x, y, w, *last_good, why) + 1;
@@ -64,8 +97,28 @@ fn left(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16) {
     } else {
         needs_you(m, c, x, y, w)
     };
-    y = recorded(m, c, x, y + 1, w);
-    board(m, c, x, y + 1, w);
+    let shown = m.recorded.len().min(RECORDED);
+    let recorded_rows = 2 + u16::try_from(shown.max(1)).unwrap_or(u16::MAX);
+    let projects = u16::try_from(m.board.len()).unwrap_or(u16::MAX);
+    let board_rows = 1 + projects + legend_rows(w);
+    let mut spare = match stretch {
+        Stretch::Tall => rows_from(c, y).saturating_sub(2 + recorded_rows + board_rows),
+        Stretch::Fixed => 0,
+    };
+    let more = usize::from(spare).min(m.recorded.len() - shown);
+    spare -= u16::try_from(more).unwrap_or(0);
+    // Board words first, then what was recorded before the last 2 hours.
+    let words = spare >= projects;
+    if words {
+        spare -= projects;
+    }
+    let earlier = if spare >= 2 && shown + more == m.recorded.len() {
+        usize::from(spare - 1).min(m.earlier.len())
+    } else {
+        0
+    };
+    y = recorded(m, c, x, y + 1, w, shown + more, earlier);
+    board(m, c, x, y + 1, w, words);
 }
 
 fn needs_you(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16) -> u16 {
@@ -117,7 +170,7 @@ fn card(m: &Model<'_>, c: &mut Canvas, item: &NeedsYou, x: u16, y: u16, w: u16) 
         Pen::new(Ink::Fg2),
     );
     row += 1;
-    let quoted = format!("“{}”", item.question.trim());
+    let quoted = format!("“{}”", markdown::flat(&item.question));
     for line in wrap(&quoted, room).into_iter().take(4) {
         c.text_in(inner, row, &line, room, Pen::new(Ink::Fg));
         row += 1;
@@ -426,7 +479,17 @@ fn cannot_vouch(
 
 /// What was recorded lately, from the tasks' own times. Who handled it isn't known
 /// until the API lists agents, so this isn't yet the design's "handled for you".
-fn recorded(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16) -> u16 {
+/// What was recorded lately, at most `most` lines, then `earlier` lines from before
+/// the last 2 hours under a quiet head.
+fn recorded(
+    m: &Model<'_>,
+    c: &mut Canvas,
+    x: u16,
+    y: u16,
+    w: u16,
+    most: usize,
+    earlier: usize,
+) -> u16 {
     section(
         c,
         x,
@@ -445,12 +508,33 @@ fn recorded(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16) -> u16 {
         );
         y += 1;
     }
-    for r in m.recorded.iter().take(6) {
+    let lines = m.recorded.iter().take(most).map(|r| (r, false));
+    let older = m.earlier.iter().take(earlier).map(|r| (r, true));
+    let mut first_older = true;
+    for (r, old) in lines.chain(older) {
+        if old && first_older {
+            first_older = false;
+            let head = format!(
+                "earlier · last {} h · {}",
+                EARLIER.as_hours(),
+                m.earlier.len()
+            );
+            c.text_in(x, y, &head, w, Pen::new(Ink::Fg3));
+            y += 1;
+        }
         let at = c.spans(
             x,
             y,
             &[
-                (&m.clock(r.at), Pen::new(Ink::Fg3)),
+                // An earlier line may be yesterday's, so it says its age, not a clock.
+                (
+                    &if old {
+                        format!("{:<5}", m.ago(r.at))
+                    } else {
+                        m.clock(r.at)
+                    },
+                    Pen::new(Ink::Fg3),
+                ),
                 ("  ", Pen::new(Ink::Fg)),
                 (&format!("{:<9}", r.verb), Pen::new(Ink::Fg2)),
             ],
@@ -460,7 +544,7 @@ fn recorded(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16) -> u16 {
             y,
             &r.what,
             (x + w).saturating_sub(at),
-            Pen::new(Ink::Fg),
+            Pen::new(if old { Ink::Fg2 } else { Ink::Fg }),
         );
         y += 1;
     }
@@ -469,8 +553,9 @@ fn recorded(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16) -> u16 {
     y + 1
 }
 
-/// The board: per project, closed of all, and a bar by display status.
-fn board(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16) -> u16 {
+/// The board: per project, closed of all, and a bar by display status; with `words`,
+/// a second row with the other counts.
+fn board(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16, words: bool) -> u16 {
     section(c, x, y, w, "BOARD", &[]);
     let mut y = y + 1;
     let key_w = m
@@ -500,10 +585,32 @@ fn board(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16) -> u16 {
             stack(row),
         );
         y += 1;
+        if words {
+            let counts: Vec<String> = [
+                Display::OnYou,
+                Display::Claimed,
+                Display::Ready,
+                Display::Waiting,
+                Display::Blocked,
+                Display::Deferred,
+            ]
+            .iter()
+            .filter(|d| row.count(**d) > 0)
+            .map(|d| format!("{} {}", row.count(*d), d.name()))
+            .collect();
+            let at = x + key_w + 2;
+            let text = if counts.is_empty() {
+                "nothing open".to_owned()
+            } else {
+                counts.join(" · ")
+            };
+            c.text_in(at, y, &text, (x + w).saturating_sub(at), Pen::new(Ink::Fg3));
+            y += 1;
+        }
     }
     let mut at = x;
     for (d, ink) in LEGEND {
-        let need = u16::try_from(crate::canvas::width(d.name())).unwrap_or(0) + 2;
+        let need = legend_width(d);
         if at + need > x + w {
             y += 1;
             at = x;
@@ -515,6 +622,26 @@ fn board(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16) -> u16 {
         ) + 2;
     }
     y + 1
+}
+
+/// The cells one legend entry takes, with the gap after it.
+fn legend_width(d: Display) -> u16 {
+    u16::try_from(crate::canvas::width(d.name())).unwrap_or(0) + 2
+}
+
+/// The rows the board's legend takes in `w` cells, as [`board`] lays it out.
+fn legend_rows(w: u16) -> u16 {
+    let mut rows = 1;
+    let mut at = 0;
+    for (d, _) in LEGEND {
+        let need = legend_width(d);
+        if at + need > w {
+            rows += 1;
+            at = 0;
+        }
+        at += need + 2;
+    }
+    rows
 }
 
 /// The board's colours: gray for the record, indigo only for "on you".
@@ -536,8 +663,9 @@ fn stack(row: &crate::model::BoardRow) -> Graphic {
     Graphic::Stack { parts }
 }
 
-/// The agents' column: the first responder's band, then one strip per claim.
-fn agents(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16) -> u16 {
+/// The agents' column: the first responder's band, then one strip per claim. On a
+/// tall pane, each strip shares the rows to spare for more of its note and older ones.
+fn agents(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16, stretch: Stretch) -> u16 {
     let form = if m.needs_you.is_empty() {
         Form::Calm
     } else {
@@ -587,11 +715,20 @@ fn agents(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16) -> u16 {
         );
         y += 1;
     }
+    let base = if form == Form::Calm { 3 } else { 4 };
+    let n = u16::try_from(m.strips.len()).unwrap_or(u16::MAX).max(1);
+    let extra = match stretch {
+        Stretch::Tall => {
+            let need = n.saturating_mul(base + 1) + 1;
+            (rows_from(c, y).saturating_sub(need) / n).min(STRIP_EXTRA)
+        }
+        Stretch::Fixed => 0,
+    };
     for s in &m.strips {
         if y + 3 >= c.height() {
             break;
         }
-        y = strip(m, c, s, x, y, w, form) + 1;
+        y = strip(m, c, s, x, y, w, form, extra) + 1;
         c.rule(x, y - 1, w, Ink::Line);
     }
     let at = c.spans(
@@ -604,7 +741,47 @@ fn agents(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16) -> u16 {
         ],
     );
     not_yet(c, at, y, (x + w).saturating_sub(at), "");
-    y + 1
+    let y = y + 1;
+    match stretch {
+        Stretch::Tall => ready_queue(m, c, x + 1, y, w.saturating_sub(1)),
+        Stretch::Fixed => y,
+    }
+}
+
+/// On a tall pane, the ready queue under the strips, in the server's order, as many
+/// as the rows left hold: what the next idle agent would take.
+fn ready_queue(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16) -> u16 {
+    let rows = usize::from(rows_from(c, y));
+    if m.snapshot.ready.is_empty() || rows < 2 {
+        return y;
+    }
+    let total = m.snapshot.ready.len();
+    let fits = if total <= rows { total } else { rows - 1 };
+    let mut y = y;
+    for id in m.snapshot.ready.iter().take(fits) {
+        let task = m.snapshot.tasks.iter().find(|t| t.id == *id);
+        let at = c.text(x, y, "○ ", Pen::new(Ink::Fg3));
+        let at = c.text_in(
+            at,
+            y,
+            &id.to_string(),
+            (x + w).saturating_sub(at),
+            Pen::new(Ink::Fg2),
+        );
+        if let Some(t) = task {
+            let p = format!("p{}", t.priority.get());
+            let end = c.text_right(x + w, y, &p, Pen::new(Ink::Fg3));
+            let room = end.saturating_sub(at + 4);
+            c.text_in(at + 2, y, t.title.as_str(), room, Pen::new(Ink::Fg3));
+        }
+        y += 1;
+    }
+    if fits < total {
+        let more = format!("+{} more · muster ready", total - fits);
+        c.text_in(x, y, &more, w, Pen::new(Ink::Fg3));
+        y += 1;
+    }
+    y
 }
 
 /// How much of a strip is drawn.
@@ -616,8 +793,21 @@ enum Form {
     Calm,
 }
 
-/// One agent's flight strip.
-fn strip(m: &Model<'_>, c: &mut Canvas, s: &Strip, x: u16, y: u16, w: u16, form: Form) -> u16 {
+/// One agent's flight strip, with up to `extra` rows more for its notes.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the strip's place, its form and its share of the spare rows"
+)]
+fn strip(
+    m: &Model<'_>,
+    c: &mut Canvas,
+    s: &Strip,
+    x: u16,
+    y: u16,
+    w: u16,
+    form: Form,
+    extra: u16,
+) -> u16 {
     let (tone, tint) = match s.attention {
         Attention::Expired => (Tone::Alarm, Some(Ink::Alarm)),
         Attention::LeaseEnding => (Tone::Warn, Some(Ink::Warn)),
@@ -625,20 +815,21 @@ fn strip(m: &Model<'_>, c: &mut Canvas, s: &Strip, x: u16, y: u16, w: u16, form:
         Attention::None => (Tone::Calm, None),
     };
     let rows = if form == Form::Calm { 3 } else { 4 };
-    if let Some(ink) = tint {
-        for row in y..y + rows {
-            c.text(x, row, "▌", Pen::new(ink));
-        }
-    }
     strip_head(m, c, s, x, y, w, form, tone);
-    c.hot(Rect::new(x, y, w, rows), Target::Task(s.task.clone()));
     let mut row = y + 2;
     if form == Form::Full {
         progress(m, c, s, x, row, w);
         row += 1;
     }
-    last_note(m, c, s, x + 4, row, w.saturating_sub(4));
-    row + 1
+    let used = notes(m, c, s, x + 4, row, w.saturating_sub(4), 1 + extra);
+    let rows = rows + used - 1;
+    if let Some(ink) = tint {
+        for row in y..y + rows {
+            c.text(x, row, "▌", Pen::new(ink));
+        }
+    }
+    c.hot(Rect::new(x, y, w, rows), Target::Task(s.task.clone()));
+    y + rows
 }
 
 /// A strip's first two rows: the agent and its lease, then the task.
@@ -720,32 +911,61 @@ fn progress(m: &Model<'_>, c: &mut Canvas, s: &Strip, x: u16, row: u16, w: u16) 
     );
 }
 
-/// A strip's last row: its newest note, its age and kind, in the agent's words.
-fn last_note(m: &Model<'_>, c: &mut Canvas, s: &Strip, x: u16, row: u16, w: u16) {
-    let Some(n) = s.notes.last() else {
+/// A strip's last rows, at most `most`: its newest note's first sentence, with its
+/// age and kind, in the agent's words with the Markdown markers removed, wrapped
+/// onto the rows it may take; then older notes, a row each, newest first. Returns
+/// the rows used.
+fn notes(m: &Model<'_>, c: &mut Canvas, s: &Strip, x: u16, row: u16, w: u16, most: u16) -> u16 {
+    if s.notes.is_empty() {
         c.text(x, row, "no note since the claim", Pen::new(Ink::Fg3));
-        return;
-    };
-    let kind = serde_json::to_value(&n.kind)
-        .ok()
-        .and_then(|v| v.as_str().map(str::to_owned))
-        .unwrap_or_default();
-    let at = c.spans(
-        x,
-        row,
-        &[
-            (&format!("{:<4}", m.ago(n.created_at)), Pen::new(Ink::Fg3)),
-            (&format!("{kind} "), Pen::new(Ink::Fg2)),
-        ],
-    );
-    let first = n.body.lines().next().unwrap_or_default();
-    c.text_in(
-        at,
-        row,
-        first,
-        (x + w).saturating_sub(at),
-        Pen::new(Ink::Fg),
-    );
+        return 1;
+    }
+    let mut used = 0;
+    for (i, n) in s.notes.iter().rev().enumerate() {
+        if used >= most {
+            break;
+        }
+        let kind = serde_json::to_value(&n.kind)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_default();
+        let (meta, text) = if i == 0 {
+            (Ink::Fg2, Ink::Fg)
+        } else {
+            (Ink::Fg3, Ink::Fg2)
+        };
+        let y = row + used;
+        let at = c.spans(
+            x,
+            y,
+            &[
+                (&age(&m.ago(n.created_at)), Pen::new(Ink::Fg3)),
+                (&format!("{kind} "), Pen::new(meta)),
+            ],
+        );
+        let room = (x + w).saturating_sub(at);
+        let sentence = markdown::first_sentence(&n.body);
+        let lines = if i == 0 { usize::from(most - used) } else { 1 };
+        for (j, line) in markdown::wrap_plain(&sentence, room, lines)
+            .iter()
+            .enumerate()
+        {
+            let j = u16::try_from(j).unwrap_or(0);
+            c.text_in(at, y + j, line, room, Pen::new(text));
+            used = used.max(y + j + 1 - row);
+        }
+        used = used.max(y + 1 - row);
+    }
+    used
+}
+
+/// A note's age in its column: four cells, or one space after a longer one.
+fn age(ago: &str) -> String {
+    if crate::canvas::width(ago) < 4 {
+        format!("{ago:<4}")
+    } else {
+        format!("{ago} ")
+    }
 }
 
 /// The strip's phase in words, and its ink: how long it has worked, or what is wrong.
@@ -781,21 +1001,36 @@ fn minutes(d: jiff::SignedDuration) -> f64 {
     d.as_secs_f64() / 60.0
 }
 
-/// The right column: the horizon, the vitals and the monitoring chain.
-fn right(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16) {
-    let y = horizon(m, c, x, y, w);
-    let y = vitals(m, c, x, y + 1, w);
+/// The right column: the horizon, the vitals and the monitoring chain. On a tall
+/// pane, the horizon lists more, then the charts grow.
+fn right(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16, stretch: Stretch) {
+    let shown = m.horizon.len().min(HORIZON);
+    let history = u16::from(m.samples.len() < 2);
+    let horizon_rows = 2 + 2 * u16::try_from(shown.max(1)).unwrap_or(u16::MAX);
+    let vitals_rows = 1 + 3 * 3 + 3 + history + 1;
+    let watching_rows = 6;
+    let mut spare = match stretch {
+        Stretch::Tall => {
+            rows_from(c, y).saturating_sub(horizon_rows + 1 + vitals_rows + 1 + watching_rows)
+        }
+        Stretch::Fixed => 0,
+    };
+    let more = (usize::from(spare) / 2).min(m.horizon.len() - shown);
+    spare -= 2 * u16::try_from(more).unwrap_or(0);
+    let grow = (spare / 3).min(CHART_EXTRA);
+    let y = horizon(m, c, x, y, w, shown + more);
+    let y = vitals(m, c, x, y + 1, w, grow);
     watching(m, c, x, y + 1, w);
 }
 
-fn horizon(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16) -> u16 {
+fn horizon(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16, most: usize) -> u16 {
     section(c, x, y, w, "HORIZON", &[("next 3 h", Pen::new(Ink::Fg3))]);
     let mut y = y + 1;
     if m.horizon.is_empty() {
         c.text(x, y, "nothing known in the next 3 h", Pen::new(Ink::Fg3));
         y += 1;
     }
-    for h in m.horizon.iter().take(7) {
+    for h in m.horizon.iter().take(most) {
         let ink = match h.kind {
             ComingKind::You => Ink::You,
             ComingKind::Warn => Ink::Warn,
@@ -863,7 +1098,8 @@ impl Unit {
 /// The width of a vital's label column, before its chart.
 const VITAL_LABEL: u16 = 14;
 
-fn vitals(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16) -> u16 {
+/// The vitals, each chart `grow` rows taller than its two.
+fn vitals(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16, grow: u16) -> u16 {
     let note = ("gray = within normal", Pen::new(Ink::Fg3));
     section(c, x, y, w, "VITALS", &[note]);
     let mut y = y + 1;
@@ -897,8 +1133,8 @@ fn vitals(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16) -> u16 {
         },
     ];
     for row in rows {
-        vital(c, x, y, w, row);
-        y += 3;
+        vital(c, x, y, w, row, 2 + grow);
+        y += 3 + grow;
     }
     export(m, c, x, y, w);
     y += 3;
@@ -930,8 +1166,8 @@ fn vitals(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16) -> u16 {
     y + 1
 }
 
-/// A vital in two rows: its label, its value against its limit, and a sparkline.
-fn vital(c: &mut Canvas, x: u16, y: u16, w: u16, v: Vital) {
+/// A vital: its label, its value against its limit, and a sparkline `chart` rows tall.
+fn vital(c: &mut Canvas, x: u16, y: u16, w: u16, v: Vital, chart: u16) {
     c.text(x, y, v.label, Pen::new(Ink::Fg2));
     let Some(val) = v.value else {
         not_yet(c, x, y + 1, w, "");
@@ -943,7 +1179,7 @@ fn vital(c: &mut Canvas, x: u16, y: u16, w: u16, v: Vital) {
     c.text(at + 1, y + 1, v.limit_text, Pen::new(Ink::Fg3));
     let top = v.values.iter().copied().fold(v.limit * 1.25, f64::max);
     c.mark(
-        Rect::new(x + VITAL_LABEL, y, w.saturating_sub(VITAL_LABEL), 2),
+        Rect::new(x + VITAL_LABEL, y, w.saturating_sub(VITAL_LABEL), chart),
         Graphic::Spark {
             values: v.values,
             top: Some(top),

@@ -32,6 +32,9 @@ pub const HORIZON: SignedDuration = SignedDuration::from_hours(3);
 /// How far back "recorded" looks.
 pub const RECENT: SignedDuration = SignedDuration::from_hours(2);
 
+/// How far back a tall pane's "recorded" may look, past [`RECENT`].
+pub const EARLIER: SignedDuration = SignedDuration::from_hours(24);
+
 /// The states a supervisor reasons with, each derived from the record (DESIGN.md,
 /// section 3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -288,6 +291,8 @@ pub struct Model<'a> {
     pub board: Vec<BoardRow>,
     /// What was recorded in the last [`RECENT`].
     pub recorded: Vec<Recorded>,
+    /// What was recorded before that, back to [`EARLIER`], for a tall pane.
+    pub earlier: Vec<Recorded>,
     /// Every check: the UI's own two, then the server's.
     pub checks: Vec<Check>,
     /// The vitals.
@@ -368,7 +373,13 @@ impl<'a> Model<'a> {
 
         let horizon = horizon(snapshot, &needs_you, now);
         let board = board(snapshot, display);
-        let recorded = recorded(snapshot, now);
+        let recent = now.saturating_sub(RECENT).unwrap_or(now);
+        let earlier = recorded(
+            snapshot,
+            now.saturating_sub(EARLIER).unwrap_or(now),
+            Some(recent),
+        );
+        let recorded = recorded(snapshot, recent, None);
         let checks = checks(snapshot);
         let vitals = vitals(snapshot);
         let freshness = freshness(snapshot, now);
@@ -383,6 +394,7 @@ impl<'a> Model<'a> {
             horizon,
             board,
             recorded,
+            earlier,
             checks,
             vitals,
             samples: &snapshot.samples,
@@ -587,8 +599,8 @@ fn board(snapshot: &Snapshot, display: impl Fn(&TaskView) -> Display) -> Vec<Boa
         .collect()
 }
 
-fn recorded(snapshot: &Snapshot, now: Timestamp) -> Vec<Recorded> {
-    let since = now.saturating_sub(RECENT).unwrap_or(now);
+/// What was recorded from `since`, and before `until` when given, newest first.
+fn recorded(snapshot: &Snapshot, since: Timestamp, until: Option<Timestamp>) -> Vec<Recorded> {
     let mut out = Vec::new();
     for t in &snapshot.tasks {
         if t.status == Status::Closed && t.updated_at >= since {
@@ -624,6 +636,7 @@ fn recorded(snapshot: &Snapshot, now: Timestamp) -> Vec<Recorded> {
             });
         }
     }
+    out.retain(|r| until.is_none_or(|u| r.at < u));
     out.sort_by_key(|r| std::cmp::Reverse(r.at));
     out
 }
