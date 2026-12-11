@@ -353,6 +353,17 @@ class TrustWatchTest(Base):
         self.assertEqual(len(pushed), 1)
         self.assertIn(ADD_SHARE, pushed[0])
 
+    def test_an_add_dir_prompt_for_a_look_alike_or_a_parent_is_left_alone(self):
+        # The screen asks for .../rtrust-180857-b. A share of .../rtrust-180857 (a prefix of the
+        # name, not of the path) or of a folder inside it isn't that folder.
+        for i, share in enumerate((ADD_SHARE[:-2], ADD_SHARE + "/sub")):
+            fake, pushed, log, _ = self.run_watch(
+                "wd%d" % i, [screen("2.1.346-add-dir.txt")], worktree=WT, cwd=WT, repo=REPO,
+                share=share)
+            self.assertEqual(fake.keys, [], share)
+            self.assertEqual(len(pushed), 1, share)
+            self.assertNotIn("accepted", log, share)
+
     def test_old_wording_still_accepted(self):
         old = screen("old-workspace.txt")
         yes = old.replace(" ❯ 1. No, exit\n   2. Yes,", "   1. No, exit\n ❯ 2. Yes,")
