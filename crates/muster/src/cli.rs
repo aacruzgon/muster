@@ -6,7 +6,7 @@
 //! changed by building the command.
 
 use core::num::NonZeroU32;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
 use clap::builder::TypedValueParser;
@@ -104,6 +104,8 @@ pub enum Command {
     Unlink(LinkArgs),
     /// Claim a task, or the top ready task; prints the claim token.
     Claim(ClaimArgs),
+    /// Claim a task, run a command with the claim, and record how it exits.
+    Run(RunArgs),
     /// Extend a lease, or revive an expired one.
     Renew(RenewArgs),
     /// Give a task back to ready.
@@ -276,6 +278,30 @@ pub struct ClaimArgs {
     /// The lease, 1s to 24h; 15m when absent.
     #[arg(long)]
     pub lease: Option<Lease>,
+}
+
+/// `muster run`.
+#[derive(Debug, Args)]
+#[command(group(ArgGroup::new("which").required(true).args(["task", "next"])))]
+pub struct RunArgs {
+    /// Claim this task.
+    #[arg(long)]
+    pub task: Option<TaskId>,
+    /// Claim the top ready task of the project, found as for `claim`.
+    #[arg(long)]
+    pub next: bool,
+    /// The lease, 1s to 24h; 15m when absent. It is renewed every third of it.
+    #[arg(long)]
+    pub lease: Option<Lease>,
+    /// Close the task as done when the command exits 0; without it, it is released.
+    #[arg(long)]
+    pub close_on_success: bool,
+    /// Block the task on a person when the command exits with this code, 1 to 255.
+    #[arg(long, value_name = "CODE", value_parser = clap::value_parser!(u8).range(1..))]
+    pub block_on: Option<u8>,
+    /// The command to run and its arguments, after `--`; it isn't run through a shell.
+    #[arg(last = true, required = true, value_name = "COMMAND")]
+    pub command: Vec<OsString>,
 }
 
 /// The task and claim token of `renew` and `release`, which always need a token.
@@ -798,6 +824,36 @@ mod tests {
             args.target.map(|t| t.to_string()).as_deref(),
             Some("webhook:ops")
         );
+    }
+
+    #[test]
+    fn run_takes_one_of_a_task_or_next_and_a_command_after_two_dashes() {
+        assert!(parses(&["run", "--task", "uwb-1", "--", "claude"]));
+        assert!(parses(&["run", "--next", "--", "claude"]));
+        assert!(!parses(&["run", "--", "claude"]));
+        assert!(!parses(&[
+            "run", "--task", "uwb-1", "--next", "--", "claude"
+        ]));
+        assert!(!parses(&["run", "--next"]));
+        assert!(!parses(&["run", "--next", "--"]));
+        assert!(!parses(&["run", "--next", "claude"]));
+        assert!(parses(&["run", "--next", "--block-on", "255", "--", "x"]));
+        for code in ["0", "256", "-1"] {
+            assert!(
+                !parses(&["run", "--next", "--block-on", code, "--", "x"]),
+                "{code}"
+            );
+        }
+        // What follows `--` is the command's, flags that are `muster`'s included.
+        let cli = Cli::try_parse_from([
+            "muster", "run", "--next", "--", "sh", "-c", "x", "--json", "--next",
+        ])
+        .unwrap();
+        assert!(!cli.globals.json);
+        let Command::Run(args) = cli.command else {
+            panic!("not run");
+        };
+        assert_eq!(args.command, ["sh", "-c", "x", "--json", "--next"]);
     }
 
     #[test]
