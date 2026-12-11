@@ -34,7 +34,7 @@
 //!
 //! It also keeps what its two metrics need (docs/operations.md, "Quiet failures"): the lag
 //! from each commit's versionstamp to its notice written (`muster_notifier_lag_seconds`),
-//! and the commits to `task` or `event` that the saved cursor hasn't passed ([`Waiting`],
+//! and the commits to `task` or `event` that the saved cursor hasn't passed (`Waiting`,
 //! `muster_notifier_cursor_behind_seconds`).
 //!
 //! [`run`] takes its starting point when it is called, before its future is first polled, so

@@ -2,7 +2,7 @@
 //!
 //! Every [`EVERY`] it reads the gauges that need a read (the unread inboxes, the memory and
 //! the backups' ages), so a scrape of `/metrics` makes no store read; runs the server's
-//! doctor checks, the ones `GET /v1/doctor` answers ([`doctor::checks`]); and turns each
+//! doctor checks, the ones `GET /v1/doctor` answers; and turns each
 //! change of a check's level, recovery included, into a `health` notice to every agent whose
 //! subscription names `health`, one per agent (docs/notices.md, "Health notices"). The
 //! notices go through the notifier's write, so they are pushed like any other.
