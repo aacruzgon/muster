@@ -38,6 +38,26 @@ such a key by default from 1.4.0, Homebrew's release). Debian 13's `age` package
 can't. Before it exports anything, each run checks that its `age` can encrypt to the configured
 key, and fails with a message naming the version it found if it can't.
 
+## Unencrypted backups on one machine
+
+Encryption protects an export that leaves the machine. On a single-machine install
+([`install-local-mac.sh`](../install-local-mac.sh), [the macOS quick start](../../docs/quickstart-macos.md)),
+the exports stay in `~/.local/share/muster/exports`, mode `0700`, beside a database that the
+same user can already read, so `backup.env` can say:
+
+```sh
+MUSTER_ENCRYPT=0
+```
+
+Then the job needs no `age`, no recipient and no `zstd`; `MUSTER_AGE_RECIPIENT` must be unset
+(both together are refused, so neither setting is silently ignored). Steps 3 and 4 write
+`muster-<stamp>.surql.gz` and `muster-daily-<YYYYMMDD>.jsonl.gz` with gzip from Python's
+standard library, mode `0600`, and the manifests are the same. Retention treats them as it
+treats the encrypted ones. To restore one, `gunzip -c muster-<stamp>.surql.gz > export.surql`
+and follow [Restore](../../docs/backup-and-recovery.md#restore) from the import. Before copying
+exports off the machine, turn encryption on: set `MUSTER_ENCRYPT=1` (or remove it) and
+`MUSTER_AGE_RECIPIENT`, and install `age` 1.3.0 or later and `zstd`.
+
 ## Install on the PC
 
 These steps run after O1 installs SurrealDB, `musterd`, `muster` and enables lingering:

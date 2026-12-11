@@ -4,6 +4,12 @@
 Before anything else, each run checks that `age` can encrypt to the configured
 public key. A post-quantum key (`age1pq1...`) needs age 1.3.0 or later.
 
+With `MUSTER_ENCRYPT=0`, for a single-machine install whose backups stay beside the
+database, under the same user (deploy/install-local-mac.sh), nothing is encrypted:
+no `age`, no recipient and no `zstd`. Steps 3 and 4 then compress with gzip from
+Python's standard library instead, as `muster-<stamp>.surql.gz` and
+`muster-daily-<day>.jsonl.gz`, mode 0600 in the mode-0700 export directory.
+
 Steps performed on each run:
   1. Export muster/main as `muster_backup` (database viewer) with `--users false`
      over HTTP (`http://127.0.0.1:8000`, never `ws://`). The export is taken only
@@ -41,6 +47,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
+import gzip
 import hashlib
 import json
 import os
@@ -75,9 +82,10 @@ EXIT_FAILED = 1
 # The CLI's and `musterd admin`'s "busy" (docs/cli-and-api.md).
 EXIT_BUSY = 5
 
-HOURLY_ARCHIVE_RE = re.compile(r"^muster-(\d{8}T\d{6}Z)\.surql\.zst\.age$")
+# `.zst.age` encrypted, `.gz` with `MUSTER_ENCRYPT=0`.
+HOURLY_ARCHIVE_RE = re.compile(r"^muster-(\d{8}T\d{6}Z)\.surql\.(?:zst\.age|gz)$")
 HOURLY_MANIFEST_RE = re.compile(r"^muster-(\d{8}T\d{6}Z)\.manifest\.json$")
-DAILY_ARCHIVE_RE = re.compile(r"^muster-daily-(\d{8})\.jsonl\.zst\.age$")
+DAILY_ARCHIVE_RE = re.compile(r"^muster-daily-(\d{8})\.jsonl\.(?:zst\.age|gz)$")
 DAILY_MANIFEST_RE = re.compile(r"^muster-daily-(\d{8})\.manifest\.json$")
 HEX_SECRET_RE = re.compile(r"[0-9a-fA-F]{64,}")
 AGE_RECIPIENT_RE = re.compile(r"^age1[0-9a-z]{50,}$")
@@ -115,6 +123,13 @@ class Config:
     zstd_bin: str
     pass_file: Path
     daily_jsonl: bool
+    # False with `MUSTER_ENCRYPT=0`: gzip only, and `age_recipient` is empty.
+    encrypt: bool = True
+
+    @property
+    def archive_suffix(self) -> str:
+        """What an archive's name ends with after `.surql` or `.jsonl`."""
+        return ".zst.age" if self.encrypt else ".gz"
 
 
 def parse_utc_timestamp(text: str) -> datetime:
@@ -250,7 +265,23 @@ def load_config(env: dict[str, str] | None = None) -> Config:
     else:
         export_dir = home / ".local" / "share" / "muster" / "exports"
 
-    recipient = validate_recipient(source.get("MUSTER_AGE_RECIPIENT", ""))
+    encrypt_raw = source.get("MUSTER_ENCRYPT", "1").strip().lower()
+    if encrypt_raw in ("1", "true", "yes"):
+        encrypt = True
+    elif encrypt_raw in ("0", "false", "no"):
+        encrypt = False
+    else:
+        raise BackupError(f"MUSTER_ENCRYPT must be 0 or 1 (got {encrypt_raw!r})")
+    if encrypt:
+        recipient = validate_recipient(source.get("MUSTER_AGE_RECIPIENT", ""))
+    elif source.get("MUSTER_AGE_RECIPIENT", "").strip():
+        # Both set is a mistake either way round: refuse it rather than guess which.
+        raise BackupError(
+            "MUSTER_AGE_RECIPIENT is set but MUSTER_ENCRYPT=0 turns encryption off: "
+            "remove one of them"
+        )
+    else:
+        recipient = ""
     retention_hourly = parse_positive_int(
         "MUSTER_RETENTION_HOURLY", source.get("MUSTER_RETENTION_HOURLY", "48")
     )
@@ -302,6 +333,7 @@ def load_config(env: dict[str, str] | None = None) -> Config:
         zstd_bin=zstd_bin,
         pass_file=pass_file,
         daily_jsonl=daily_jsonl,
+        encrypt=encrypt,
     )
 
 
@@ -617,6 +649,39 @@ def compress_and_encrypt(
     return sha256_file(dest)
 
 
+def compress_only(src: Path, dest: Path) -> str:
+    """Compresses `src` with gzip to `dest` (mode 0600), for `MUSTER_ENCRYPT=0`.
+
+    Returns the lowercase hex SHA-256 of the written file.
+    """
+    fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.chmod(dest, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as raw, gzip.GzipFile(
+            filename="", mode="wb", fileobj=raw, mtime=0
+        ) as out, src.open("rb") as in_fh:
+            shutil.copyfileobj(in_fh, out, 1 << 20)
+    except OSError as err:
+        raise BackupError(f"gzip compression of {src.name} failed: {err}") from err
+    return sha256_file(dest)
+
+
+def pack(cfg: Config, src: Path, dest: Path) -> str:
+    """Writes `src` to `dest` as the configuration says: encrypted, or only compressed.
+
+    Returns the lowercase hex SHA-256 of what was written.
+    """
+    if cfg.encrypt:
+        return compress_and_encrypt(
+            src,
+            dest,
+            recipient=cfg.age_recipient,
+            zstd_bin=cfg.zstd_bin,
+            age_bin=cfg.age_bin,
+        )
+    return compress_only(src, dest)
+
+
 def check_age_can_encrypt(age_bin: str, recipient: str) -> None:
     """Encrypts nothing to `recipient`, so an `age` that can't stops the run before any
     plaintext is exported. An age older than 1.3.0 takes a post-quantum recipient for a
@@ -709,7 +774,7 @@ def run_daily_jsonl_copy(cfg: Config, now: datetime, work_dir: Path) -> bool:
     """
     day_stamp = now.astimezone(timezone.utc).strftime("%Y%m%d")
     day_iso = now.astimezone(timezone.utc).strftime("%Y-%m-%d")
-    archive_name = f"muster-daily-{day_stamp}.jsonl.zst.age"
+    archive_name = f"muster-daily-{day_stamp}.jsonl{cfg.archive_suffix}"
     manifest_name = f"muster-daily-{day_stamp}.manifest.json"
     archive_dest = cfg.export_dir / archive_name
     manifest_dest = cfg.export_dir / manifest_name
@@ -743,13 +808,7 @@ def run_daily_jsonl_copy(cfg: Config, now: datetime, work_dir: Path) -> bool:
                 records += 1
 
     encrypted_tmp = work_dir / archive_name
-    digest = compress_and_encrypt(
-        raw_jsonl,
-        encrypted_tmp,
-        recipient=cfg.age_recipient,
-        zstd_bin=cfg.zstd_bin,
-        age_bin=cfg.age_bin,
-    )
+    digest = pack(cfg, raw_jsonl, encrypted_tmp)
     atomic_install_file(encrypted_tmp, archive_dest)
     manifest: dict[str, object] = {
         "kind": "jsonl",
@@ -942,7 +1001,8 @@ def _back_up(
     manifest_dest: Path,
     known: dict[str, object],
 ) -> dict[str, object]:
-    check_age_can_encrypt(cfg.age_bin, cfg.age_recipient)
+    if cfg.encrypt:
+        check_age_can_encrypt(cfg.age_bin, cfg.age_recipient)
     password = read_password_file(cfg.pass_file)
     known["surrealdb_version"] = fetch_surreal_version(cfg.surreal_endpoint)
     token = signin_viewer(cfg.surreal_endpoint, password)
@@ -992,15 +1052,9 @@ def _back_up(
             atomic_write_json(manifest_dest, failed_manifest)
             raise BackupError(f"restore-test failed; previous exports kept: {test_output}")
 
-        archive_name = f"muster-{stamp}.surql.zst.age"
+        archive_name = f"muster-{stamp}.surql{cfg.archive_suffix}"
         encrypted_tmp = work_dir / archive_name
-        digest = compress_and_encrypt(
-            export_path,
-            encrypted_tmp,
-            recipient=cfg.age_recipient,
-            zstd_bin=cfg.zstd_bin,
-            age_bin=cfg.age_bin,
-        )
+        digest = pack(cfg, export_path, encrypted_tmp)
         export_path.unlink(missing_ok=True)
 
         archive_dest = cfg.export_dir / archive_name
