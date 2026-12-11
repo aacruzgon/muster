@@ -6,6 +6,8 @@
 //! written through the [`Canvas`], which drops control characters, so an escape in the
 //! text is shown, not obeyed.
 
+use std::borrow::Cow;
+
 use pulldown_cmark::{Alignment, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use ratatui_core::layout::Rect;
 
@@ -17,6 +19,18 @@ use crate::theme::Ink;
 fn options() -> Options {
     Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS
 }
+
+/// How many bytes of quote and list markers (`>`, `-`, `*`, `+`, `1.`, `1)` and the
+/// spaces between them) a line may begin with; the rest of such a run is dropped
+/// before parsing. pulldown-cmark's work on each line grows with the containers open
+/// at it, so a 4 MiB note (the server's cap on a write) of a million `>` and a million
+/// lines after them would take minutes to hours; capped, no line opens more than 64
+/// containers.
+const MAX_LEAD: usize = 64;
+
+/// How much of a text is read for its first sentence or its one-line form: a strip
+/// or a card shows a few lines of it, and they are drawn every frame.
+const HEAD_BYTES: usize = 16 * 1024;
 
 /// The ink and panel of code, inline or in a block: dimmed, on a subtle panel.
 const CODE_INK: Ink = Ink::Fg2;
@@ -82,10 +96,49 @@ impl Line {
 /// `text` set as lines of at most `room` cells, its body in `ink`.
 pub fn render(text: &str, room: u16, ink: Ink) -> Vec<Line> {
     let mut w = Writer::new(room, ink);
-    for event in Parser::new_ext(text, options()) {
+    for event in Parser::new_ext(&shallow(text), options()) {
         w.event(event);
     }
     w.finish()
+}
+
+/// `text` with each line's run of quote and list markers cut to [`MAX_LEAD`] bytes. A
+/// line ends at LF or at CR, as `CommonMark` reads them.
+fn shallow(text: &str) -> Cow<'_, str> {
+    let lead = |line: &str| {
+        line.bytes()
+            .take_while(|b| b" \t>-*+.)0123456789".contains(b))
+            .count()
+    };
+    if !text.split(['\n', '\r']).any(|line| lead(line) > MAX_LEAD) {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    loop {
+        // The run is ASCII, so its byte counts are char boundaries.
+        let n = lead(rest);
+        if n > MAX_LEAD {
+            out.push_str(&rest[..MAX_LEAD]);
+            rest = &rest[n..];
+        }
+        if let Some(end) = rest.find(['\n', '\r']) {
+            out.push_str(&rest[..=end]);
+            rest = &rest[end + 1..];
+        } else {
+            out.push_str(rest);
+            return Cow::Owned(out);
+        }
+    }
+}
+
+/// The first [`HEAD_BYTES`] of `text`, cut at a character's edge.
+fn head(text: &str) -> &str {
+    let mut end = text.len().min(HEAD_BYTES);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
 }
 
 /// What contains the text being set, outermost first.
@@ -120,6 +173,8 @@ struct Writer {
     /// The inline runs of the block being read.
     runs: Vec<(String, Pen)>,
     containers: Vec<Container>,
+    /// How many of `containers` are quotes.
+    quotes: usize,
     strong: u32,
     emphasis: u32,
     strike: u32,
@@ -144,6 +199,7 @@ impl Writer {
             out: Vec::new(),
             runs: Vec::new(),
             containers: Vec::new(),
+            quotes: 0,
             strong: 0,
             emphasis: 0,
             strike: 0,
@@ -160,11 +216,7 @@ impl Writer {
 
     /// The pen for text here.
     fn pen(&self) -> Pen {
-        let quoted = self
-            .containers
-            .iter()
-            .any(|c| matches!(c, Container::Quote));
-        let mut pen = Pen::new(if quoted { Ink::Fg2 } else { self.ink });
+        let mut pen = Pen::new(if self.quotes > 0 { Ink::Fg2 } else { self.ink });
         match self.heading {
             Some(HeadingLevel::H1) => pen = Pen::bold(Ink::Fg).underlined(),
             Some(HeadingLevel::H2) => pen = Pen::bold(Ink::Fg),
@@ -247,7 +299,7 @@ impl Writer {
             }
             Tag::BlockQuote(_) => {
                 self.open_block();
-                self.containers.push(Container::Quote);
+                self.push(Container::Quote);
             }
             Tag::CodeBlock(_) => {
                 self.open_block();
@@ -259,13 +311,13 @@ impl Writer {
             }
             Tag::List(first) => {
                 self.open_block();
-                self.containers.push(Container::List(first));
+                self.push(Container::List(first));
             }
             Tag::Item => {
                 self.flush();
                 self.gap = false;
                 let marker = self.next_marker();
-                self.containers.push(Container::Item {
+                self.push(Container::Item {
                     marker,
                     shown: false,
                 });
@@ -304,7 +356,7 @@ impl Writer {
             }
             TagEnd::BlockQuote(_) | TagEnd::List(_) => {
                 self.flush();
-                self.containers.pop();
+                self.pop();
                 self.gap = true;
             }
             TagEnd::CodeBlock => self.code_block(),
@@ -323,7 +375,7 @@ impl Writer {
                     let spans = self.prefix();
                     self.out.push(Line { spans, fill: None });
                 }
-                self.containers.pop();
+                self.pop();
             }
             TagEnd::TableCell => {
                 let cell = std::mem::take(&mut self.runs);
@@ -379,6 +431,21 @@ impl Writer {
         let bare = url.strip_prefix("mailto:").unwrap_or(&url);
         if !url.is_empty() && shown.trim() != bare {
             self.runs.push((format!(" ({url})"), Pen::new(Ink::Fg3)));
+        }
+    }
+
+    /// Opens a container.
+    fn push(&mut self, c: Container) {
+        if matches!(c, Container::Quote) {
+            self.quotes += 1;
+        }
+        self.containers.push(c);
+    }
+
+    /// Closes the innermost container.
+    fn pop(&mut self) {
+        if let Some(Container::Quote) = self.containers.pop() {
+            self.quotes -= 1;
         }
     }
 
@@ -445,25 +512,34 @@ impl Writer {
     /// line and as many spaces after, so its text hangs. A prefix wider than half the
     /// room loses its outermost parts.
     fn prefix(&mut self) -> Vec<(String, Pen)> {
-        let mut spans = Vec::new();
-        for c in &mut self.containers {
-            match c {
-                Container::Quote => spans.push(("│ ".to_owned(), Pen::new(Ink::Line2))),
-                Container::List(_) => {}
-                Container::Item { marker, shown } => {
-                    if *shown {
-                        spans.push((" ".repeat(width(marker)), Pen::new(Ink::Fg)));
-                    } else {
-                        *shown = true;
-                        spans.push((marker.clone(), Pen::new(Ink::Fg2)));
-                    }
-                }
-            }
-        }
         let half = usize::from(self.room / 2);
-        while spans.iter().map(|(t, _)| width(t)).sum::<usize>() > half {
-            spans.remove(0);
+        let mut spans = Vec::new();
+        let mut used = 0;
+        let mut full = false;
+        // Innermost first, so the parts that don't fit are the outermost; every
+        // item's marker counts as shown, whether it fits or not.
+        for c in self.containers.iter_mut().rev() {
+            let w = match c {
+                Container::Quote => 2,
+                Container::List(_) => continue,
+                Container::Item { marker, .. } => width(marker),
+            };
+            full = full || used + w > half;
+            let first = match c {
+                Container::Item { shown, .. } => !std::mem::replace(shown, true),
+                _ => false,
+            };
+            if full {
+                continue;
+            }
+            used += w;
+            spans.push(match c {
+                Container::Quote => ("│ ".to_owned(), Pen::new(Ink::Line2)),
+                Container::Item { marker, .. } if first => (marker.clone(), Pen::new(Ink::Fg2)),
+                _ => (" ".repeat(w), Pen::new(Ink::Fg)),
+            });
         }
+        spans.reverse();
         spans
     }
 
@@ -736,7 +812,7 @@ fn blocks(text: &str) -> Vec<(bool, String)> {
         cur.clear();
         *heading = false;
     };
-    for event in Parser::new_ext(text, options()) {
+    for event in Parser::new_ext(&shallow(head(text)), options()) {
         match event {
             Event::Text(t)
             | Event::Code(t)
@@ -770,7 +846,7 @@ fn blocks(text: &str) -> Vec<(bool, String)> {
 }
 
 /// `text` with its Markdown markers removed, on one line: its first block that isn't
-/// a heading (the heading when there is nothing else).
+/// a heading (the heading when there is nothing else), from its first [`HEAD_BYTES`].
 pub fn plain(text: &str) -> String {
     let blocks = blocks(text);
     blocks
@@ -781,7 +857,8 @@ pub fn plain(text: &str) -> String {
         .unwrap_or_default()
 }
 
-/// All of `text` with its Markdown markers removed, its blocks on one line.
+/// The first [`HEAD_BYTES`] of `text` with its Markdown markers removed, its blocks on
+/// one line.
 pub fn flat(text: &str) -> String {
     blocks(text)
         .into_iter()
@@ -966,6 +1043,62 @@ mod tests {
     fn a_long_word_is_cut_to_the_room() {
         let lines = render("abcdefghij klm", 4, Ink::Fg);
         assert_eq!(text(&lines), ["abcd", "efgh", "ij", "klm"]);
+    }
+
+    /// A hostile note may be 4 MiB (the server's cap on a write) of nesting and lines
+    /// after it: it is set, and its first sentence found, in about the time its text
+    /// takes, not its depth times its lines, so it can't freeze the pane that draws it
+    /// every frame.
+    #[test]
+    fn a_note_nested_a_million_deep_is_set_at_once() {
+        let started = std::time::Instant::now();
+        let deep = ">".repeat(1_000_000);
+        let cases = [
+            format!("{deep} x{}", "\na".repeat(100_000)),
+            format!("{deep} x{}", "\ra".repeat(100_000)),
+            format!("{}x{}", "> - ".repeat(250_000), "\na".repeat(100_000)),
+            (0..1500).fold(String::new(), |mut list, i| {
+                list.push_str(&"  ".repeat(i));
+                list.push_str("- l");
+                list.push_str(&i.to_string());
+                list.push('\n');
+                list
+            }),
+        ];
+        for md in &cases {
+            for room in [20, 480] {
+                let lines = render(md, room, Ink::Fg);
+                assert!(lines.iter().all(|l| width(&l.plain()) <= usize::from(room)));
+                assert!(
+                    lines
+                        .iter()
+                        .any(|l| l.plain().contains('x') || l.plain().contains("l0"))
+                );
+            }
+            // The first 16 KiB may be markers alone, so the sentence may be empty.
+            let _ = (first_sentence(md), flat(md));
+        }
+        let took = started.elapsed();
+        assert!(took.as_secs() < 20, "deep nesting took {took:?}");
+    }
+
+    #[test]
+    fn only_a_run_of_markers_past_the_cap_is_cut() {
+        let rule = "-".repeat(200);
+        assert_eq!(shallow(&rule), "-".repeat(MAX_LEAD));
+        assert!(matches!(shallow("> quoted\n- item\n"), Cow::Borrowed(_)));
+        let deep = format!("{}x\r{}y", ">".repeat(100), "> ".repeat(40));
+        assert_eq!(
+            shallow(&deep),
+            format!("{}x\r{}y", ">".repeat(MAX_LEAD), "> ".repeat(32))
+        );
+        // A rule stays a rule, and text after a long run is kept.
+        assert_eq!(text(&render(&rule, 10, Ink::Fg)), ["──────────"]);
+        assert_eq!(head(&"é".repeat(HEAD_BYTES)).len(), HEAD_BYTES);
+        assert_eq!(
+            head(&format!("a{}", "é".repeat(HEAD_BYTES))).len(),
+            HEAD_BYTES - 1
+        );
     }
 
     #[test]
