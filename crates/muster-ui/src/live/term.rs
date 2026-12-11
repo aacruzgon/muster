@@ -8,6 +8,8 @@ use std::thread;
 use std::time::Instant;
 
 use rustix::termios::{self, OptionalActions, Termios};
+use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM, SIGWINCH};
+use signal_hook::iterator::Signals;
 
 /// The pane's size.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,24 +67,49 @@ impl Pane {
         raw.make_raw();
         termios::tcsetattr(&stdin, OptionalActions::Now, &raw)?;
         let mut out = io::stdout().lock();
-        out.write_all(b"\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[2J")?;
+        out.write_all(ENTER.as_bytes())?;
         out.flush()?;
+        drop(out);
+        // A panic's message is printed by the hook, before the pane is dropped: give the
+        // pane back first, or the message goes to the alternate screen and is lost.
+        let restore = saved.clone();
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            give_back(&restore);
+            previous(info);
+        }));
         Ok(Self { saved })
     }
 }
 
+/// What taking the pane writes: the alternate screen, no cursor, no line wrap, and the
+/// reports the view follows: the mouse (press, release and motion, as SGR, in pixels
+/// where the pane can, mode 1016), focus (1004), the colour scheme (2031) and the size
+/// (2048, in-band).
+const ENTER: &str = "\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[2J\
+\x1b[?1000h\x1b[?1003h\x1b[?1006h\x1b[?1016h\x1b[?1004h\x1b[?2031h\x1b[?2048h";
+
+/// What giving the pane back writes: every mode [`ENTER`] set, reset, in reverse.
+pub(crate) const LEAVE: &str = "\x1b[?2048l\x1b[?2031l\x1b[?1004l\
+\x1b[?1016l\x1b[?1006l\x1b[?1003l\x1b[?1000l\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1049l";
+
+/// Resets the pane's modes and its line discipline. Nothing more can be done if the
+/// pane is already gone, so failures are ignored; running it twice is harmless.
+fn give_back(saved: &Termios) {
+    let mut out = io::stdout().lock();
+    let _ = out.write_all(LEAVE.as_bytes());
+    let _ = out.flush();
+    let _ = termios::tcsetattr(io::stdin(), OptionalActions::Now, saved);
+}
+
 impl Drop for Pane {
     fn drop(&mut self) {
-        let mut out = io::stdout().lock();
-        // Nothing more can be done if the pane is already gone.
-        let _ = out.write_all(b"\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1049l");
-        let _ = out.flush();
-        let _ = termios::tcsetattr(io::stdin(), OptionalActions::Now, &self.saved);
+        give_back(&self.saved);
     }
 }
 
 /// What the pane sent.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Input {
     /// A key, as its character.
     Key(char),
@@ -101,12 +128,49 @@ pub(crate) enum Input {
     Attributes,
     /// The reply to OSC 11: the background's luminance, 0 to 1.
     Background(f64),
+    /// A colour-scheme report (mode 2031, `CSI ? 997 ; 1|2 n`): whether it is dark.
+    Scheme {
+        /// Dark (1) rather than light (2).
+        dark: bool,
+    },
+    /// The pane gained (`CSI I`) or lost (`CSI O`) focus.
+    Focus(bool),
+    /// A DECRQM reply (`CSI ? mode ; state $ y`): whether `mode` is set.
+    Mode {
+        /// The mode asked about.
+        mode: u16,
+        /// Set (1 or 3) rather than reset or unknown.
+        set: bool,
+    },
+    /// The pane's size changed: an in-band report (mode 2048) carries it; SIGWINCH
+    /// doesn't, and the size is read.
+    Resized(Option<PaneSize>),
+    /// A mouse report (SGR, mode 1006 or 1016): the button code, where (1-based, in
+    /// cells or pixels by the mode), and whether it was a press or a motion rather
+    /// than a release.
+    Mouse {
+        /// The button code: 0–2 buttons, +32 motion, 64 and 65 the wheel.
+        code: u16,
+        /// The column or pixel, 1-based.
+        x: u16,
+        /// The row or pixel, 1-based.
+        y: u16,
+        /// `M` rather than `m`.
+        down: bool,
+    },
+    /// Up, as an arrow key.
+    Up,
+    /// Down, as an arrow key.
+    Down,
+    /// A signal that ends the view: SIGTERM, SIGHUP or SIGINT from outside.
+    Signal(i32),
 }
 
 /// Starts the reader: one thread owns standard input, parses what arrives and sends it
 /// on, stamped with when it arrived.
 pub(crate) fn reader() -> Receiver<(Instant, Input)> {
     let (tx, rx) = mpsc::channel();
+    signals(tx.clone());
     thread::spawn(move || {
         let mut stdin = io::stdin();
         let mut buf = [0_u8; 4096];
@@ -128,6 +192,29 @@ pub(crate) fn reader() -> Receiver<(Instant, Input)> {
         }
     });
     rx
+}
+
+/// Starts the thread that turns signals into inputs: SIGWINCH into [`Input::Resized`]
+/// at once, rather than at the loop's next tick, and SIGTERM, SIGHUP and SIGINT into
+/// [`Input::Signal`], so the view leaves as on a quit and gives the pane back. Without
+/// it (the handlers can't be set) the size is still read every tick, and a signal ends
+/// the process as before.
+fn signals(tx: mpsc::Sender<(Instant, Input)>) {
+    let Ok(mut signals) = Signals::new([SIGWINCH, SIGTERM, SIGHUP, SIGINT]) else {
+        return;
+    };
+    thread::spawn(move || {
+        for signal in signals.forever() {
+            let input = if signal == SIGWINCH {
+                Input::Resized(None)
+            } else {
+                Input::Signal(signal)
+            };
+            if tx.send((Instant::now(), input)).is_err() {
+                return;
+            }
+        }
+    });
 }
 
 /// Parses `bytes` into inputs, and returns them with how many bytes they used. An
@@ -164,10 +251,8 @@ pub(crate) fn parse(bytes: &[u8], at_end: bool) -> (Vec<Input>, usize) {
                     break;
                 };
                 let body = &bytes[i + 2..i + 2 + end];
-                match bytes[i + 2 + end] {
-                    b'R' => out.push(Input::CursorReport),
-                    b'c' if body.starts_with(b"?") => out.push(Input::Attributes),
-                    _ => {}
+                if let Some(input) = csi(body, bytes[i + 2 + end]) {
+                    out.push(input);
                 }
                 i += 3 + end;
             }
@@ -205,6 +290,59 @@ pub(crate) fn parse(bytes: &[u8], at_end: bool) -> (Vec<Input>, usize) {
     (out, i)
 }
 
+/// The input a CSI sequence means: its parameters and intermediates (`body`) and its
+/// final byte.
+fn csi(body: &[u8], last: u8) -> Option<Input> {
+    let numbers = |text: &[u8]| -> Vec<u16> {
+        std::str::from_utf8(text)
+            .unwrap_or_default()
+            .split(';')
+            .map(|n| n.parse().unwrap_or(0))
+            .collect()
+    };
+    match (last, body.first()) {
+        (b'R', _) => Some(Input::CursorReport),
+        (b'c', Some(b'?')) => Some(Input::Attributes),
+        (b'A', None) => Some(Input::Up),
+        (b'B', None) => Some(Input::Down),
+        (b'I', None) => Some(Input::Focus(true)),
+        (b'O', None) => Some(Input::Focus(false)),
+        (b'M' | b'm', Some(b'<')) => match numbers(&body[1..])[..] {
+            [code, x, y] => Some(Input::Mouse {
+                code,
+                x,
+                y,
+                down: last == b'M',
+            }),
+            _ => None,
+        },
+        (b'n', Some(b'?')) => match numbers(&body[1..])[..] {
+            [997, scheme] => Some(Input::Scheme { dark: scheme == 1 }),
+            _ => None,
+        },
+        (b'y', Some(b'?')) => {
+            let digits = body[1..].strip_suffix(b"$")?;
+            match numbers(digits)[..] {
+                [mode, state] => Some(Input::Mode {
+                    mode,
+                    set: matches!(state, 1 | 3),
+                }),
+                _ => None,
+            }
+        }
+        (b't', Some(b'4')) => match numbers(body)[..] {
+            [48, rows, cols, height_px, width_px] => Some(Input::Resized(Some(PaneSize {
+                cols,
+                rows,
+                width_px,
+                height_px,
+            }))),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// The luminance in an OSC 11 reply, `11;rgb:RRRR/GGGG/BBBB`.
 fn background(body: &[u8]) -> Option<f64> {
     let text = std::str::from_utf8(body).ok()?;
@@ -236,6 +374,71 @@ mod tests {
         assert!(matches!(inputs[4], Input::Background(l) if l < 0.2));
         assert_eq!(inputs[5], Input::Key('q'));
         assert_eq!(inputs[6], Input::Escape);
+    }
+
+    #[test]
+    fn mouse_focus_scheme_mode_and_size_reports_are_read() {
+        let bytes = b"\x1b[<35;120;48M\x1b[<0;3;4m\x1b[<64;1;1M\x1b[I\x1b[O\x1b[?997;1n\x1b[?997;2n\x1b[?1016;1$y\x1b[?1016;0$y\x1b[48;40;120;1120;1680t\x1b[A\x1b[B";
+        let (inputs, used) = parse(bytes, true);
+        assert_eq!(used, bytes.len());
+        assert_eq!(
+            inputs,
+            vec![
+                Input::Mouse {
+                    code: 35,
+                    x: 120,
+                    y: 48,
+                    down: true
+                },
+                Input::Mouse {
+                    code: 0,
+                    x: 3,
+                    y: 4,
+                    down: false
+                },
+                Input::Mouse {
+                    code: 64,
+                    x: 1,
+                    y: 1,
+                    down: true
+                },
+                Input::Focus(true),
+                Input::Focus(false),
+                Input::Scheme { dark: true },
+                Input::Scheme { dark: false },
+                Input::Mode {
+                    mode: 1016,
+                    set: true
+                },
+                Input::Mode {
+                    mode: 1016,
+                    set: false
+                },
+                Input::Resized(Some(super::PaneSize {
+                    cols: 120,
+                    rows: 40,
+                    width_px: 1680,
+                    height_px: 1120
+                })),
+                Input::Up,
+                Input::Down,
+            ]
+        );
+    }
+
+    #[test]
+    fn every_mode_the_pane_sets_is_reset_when_it_is_given_back() {
+        for mode in [
+            "1000", "1003", "1006", "1016", "1004", "2031", "2048", "1049",
+        ] {
+            assert!(super::ENTER.contains(&format!("\x1b[?{mode}h")), "{mode}");
+            assert!(super::LEAVE.contains(&format!("\x1b[?{mode}l")), "{mode}");
+        }
+        // The cursor and line wrap the other way round: off while the view runs.
+        for mode in ["25", "7"] {
+            assert!(super::ENTER.contains(&format!("\x1b[?{mode}l")), "{mode}");
+            assert!(super::LEAVE.contains(&format!("\x1b[?{mode}h")), "{mode}");
+        }
     }
 
     #[test]

@@ -85,7 +85,11 @@ pub(in crate::commands) fn search_hits(
 }
 
 /// One task in full, with its links, and its notes and events when they were asked for.
-pub(in crate::commands) fn detail(out: &mut dyn Write, d: &TaskDetail) -> io::Result<()> {
+/// `muster-ui` shows a task this way too, as `muster show` would.
+///
+/// # Errors
+/// When `out` can't be written.
+pub fn detail(out: &mut dyn Write, d: &TaskDetail) -> io::Result<()> {
     let t = &d.task;
     writeln!(out, "{}  {}", t.id, t.title.as_str())?;
     writeln!(out, "  status    {}", t.status)?;

@@ -3,6 +3,7 @@
 //! and health (08). Each draws a [`Model`] on a [`Canvas`]; the persistent chrome (the
 //! tab row, the attention line and the key row) is shared.
 
+pub mod detail;
 mod health;
 mod narrow;
 mod overview;
@@ -11,7 +12,7 @@ use muster_api::CheckLevel;
 use ratatui_core::layout::Rect;
 use ratatui_core::style::Modifier;
 
-use crate::canvas::{Canvas, Pen, width};
+use crate::canvas::{Canvas, Pen, Target, width};
 use crate::model::{Freshness, Model};
 use crate::theme::Ink;
 
@@ -96,6 +97,9 @@ fn tab_row(model: &Model<'_>, c: &mut Canvas, current: Screen) {
             break;
         }
         x = c.text(start, 0, label, pen) + 2;
+        if let Some(key) = label.chars().next() {
+            c.hot(Rect::new(start, 0, label_w, 1), Target::Key(key));
+        }
         if pen.is_bold() {
             c.modify(Rect::new(start, 0, label_w, 1), Modifier::UNDERLINED);
         }
@@ -138,6 +142,14 @@ fn chip(model: &Model<'_>, c: &mut Canvas, x: u16, y: u16) -> u16 {
             &format!(" ◆ {n} need you "),
             Pen::bold(Ink::Pane).on(Ink::You),
         )
+    } else if let Some(text) = failing_words(model) {
+        // A failing check breaks the calm, as the receipt says it would.
+        c.text(
+            x,
+            y,
+            &format!(" ✕ {text} "),
+            Pen::bold(Ink::Pane).on(Ink::Alarm),
+        )
     } else {
         c.text(
             x,
@@ -146,6 +158,58 @@ fn chip(model: &Model<'_>, c: &mut Canvas, x: u16, y: u16) -> u16 {
             Pen::bold(Ink::Fg).on(Ink::Panel2),
         )
     }
+}
+
+/// `1 check fails`, `2 checks fail`, or none when no doctor check is at fail.
+fn failing_words(model: &Model<'_>) -> Option<String> {
+    let (_, _, fail) = model.check_levels();
+    match fail {
+        0 => None,
+        1 => Some("1 check fails".to_owned()),
+        n => Some(format!("{n} checks fail")),
+    }
+}
+
+/// The calm's headline when nothing is blocked on the human, and its ink: the calm
+/// itself, the calm of the last good answer when it can't vouch, or a failing check,
+/// which breaks it (the receipt lists "a health check reaches fail" among what would).
+fn calm_head(model: &Model<'_>) -> (String, Ink) {
+    if !matches!(model.freshness, Freshness::Live { .. }) {
+        return ("Nothing needed you then.".to_owned(), Ink::Fg3);
+    }
+    match failing_words(model) {
+        Some(words) => (format!("Not calm: {words}."), Ink::Alarm),
+        None => ("Nothing needs you.".to_owned(), Ink::Fg),
+    }
+}
+
+/// The failing checks, one line each, `✕ name  detail`, from row `y`, at most `most`;
+/// returns the row after them.
+fn failing_lines(model: &Model<'_>, c: &mut Canvas, x: u16, y: u16, room: u16, most: usize) -> u16 {
+    let mut y = y;
+    for check in model
+        .checks
+        .iter()
+        .filter(|ch| ch.level == CheckLevel::Fail)
+        .take(most)
+    {
+        let at = c.text_in(
+            x,
+            y,
+            &format!("✕ {}  ", check.name),
+            room,
+            Pen::bold(Ink::Alarm),
+        );
+        c.text_in(
+            at,
+            y,
+            &check.detail,
+            (x + room).saturating_sub(at),
+            Pen::new(Ink::Fg2),
+        );
+        y += 1;
+    }
+    y
 }
 
 /// The attention line, the second row of every screen.
@@ -206,13 +270,7 @@ fn health_words(model: &Model<'_>, c: &mut Canvas, x: u16, y: u16) -> u16 {
 
 /// The key row, the last row of every screen, with the view's address.
 fn key_row(c: &mut Canvas, screen: Screen) {
-    let y = c.height().saturating_sub(1);
-    let w = c.width();
-    // Drawn last, over anything that ran into the last row.
-    c.unmark(Rect::new(0, y, w, 1));
-    c.text_in(0, y, &" ".repeat(usize::from(w)), w, Pen::new(Ink::Fg));
-    c.panel(Rect::new(0, y, w, 1), Ink::Panel);
-    let keys: &[(&str, &str)] = if w < NARROW_BELOW {
+    let keys: &[(&str, &str)] = if c.width() < NARROW_BELOW {
         &[("1", "overview"), ("5", "health"), ("q", "quit")]
     } else {
         &[
@@ -223,14 +281,46 @@ fn key_row(c: &mut Canvas, screen: Screen) {
             ("q", "quit"),
         ]
     };
-    let mut x = 1;
+    keys_and_address(c, keys, screen.address());
+}
+
+/// A key row of `keys`, each a key and what it does, and a click on one acts as the
+/// key does; the address on the right.
+fn keys_and_address(c: &mut Canvas, keys: &[(&str, &str)], address: &str) {
+    let row = c.height().saturating_sub(1);
+    let width = c.width();
+    // Drawn last, over anything that ran into the last row.
+    c.unmark(Rect::new(0, row, width, 1));
+    c.text_in(
+        0,
+        row,
+        &" ".repeat(usize::from(width)),
+        width,
+        Pen::new(Ink::Fg),
+    );
+    c.panel(Rect::new(0, row, width, 1), Ink::Panel);
+    let mut at = 1;
     for (key, what) in keys {
-        x = c.text(x, y, &format!(" {key} "), Pen::new(Ink::Fg).on(Ink::Panel2));
-        x = c.text(x + 1, y, what, Pen::new(Ink::Fg2)) + 3;
+        let start = at;
+        at = c.text(
+            at,
+            row,
+            &format!(" {key} "),
+            Pen::new(Ink::Fg).on(Ink::Panel2),
+        );
+        at = c.text(at + 1, row, what, Pen::new(Ink::Fg2));
+        let target = match *key {
+            "esc" => Some(Target::Back),
+            k if k.chars().count() == 1 => k.chars().next().map(Target::Key),
+            _ => None,
+        };
+        if let Some(target) = target {
+            c.hot(Rect::new(start, row, at - start, 1), target);
+        }
+        at += 3;
     }
-    let address = screen.address();
-    let x = c.text_right(w.saturating_sub(1), y, address, Pen::new(Ink::Agent));
-    c.text_right(x.saturating_sub(1), y, "at", Pen::new(Ink::Fg3));
+    let at = c.text_right(width.saturating_sub(1), row, address, Pen::new(Ink::Agent));
+    c.text_right(at.saturating_sub(1), row, "at", Pen::new(Ink::Fg3));
 }
 
 /// A section's head: its title in bold caps, what follows it, and a rule to `x + w`.

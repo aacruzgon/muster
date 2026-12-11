@@ -118,3 +118,156 @@ fn the_all_clear_states_the_calm_and_its_receipt() {
     );
     assert!(page.contains("Nothing needed you then."), "{page}");
 }
+
+/// The all-clear fixture with one doctor check at fail.
+fn all_clear_but_failing() -> Snapshot {
+    let mut s = fixture("all-clear");
+    let mut value = serde_json::to_value(&s).unwrap();
+    value["doctor"]["checks"][0]["level"] = serde_json::Value::from("fail");
+    value["doctor"]["checks"][0]["detail"] = serde_json::Value::from("no answer in 5 s");
+    s = serde_json::from_value(value).unwrap();
+    s
+}
+
+#[test]
+fn a_failing_check_breaks_the_all_clear_in_every_form() {
+    let calm = fixture("all-clear");
+    for (screen, cols) in [(Screen::Overview, 160), (Screen::Narrow, 60)] {
+        assert!(text(&calm, screen, cols, 60).contains("Nothing needs you."));
+    }
+    let s = all_clear_but_failing();
+    for (screen, cols) in [
+        (Screen::Overview, 160),
+        (Screen::Overview, 120),
+        (Screen::Narrow, 60),
+        (Screen::Health, 160),
+    ] {
+        let shown = text(&s, screen, cols, 60);
+        assert!(
+            !shown.contains("Nothing needs you"),
+            "{screen:?} {cols}:\n{shown}"
+        );
+        assert!(
+            !shown.contains("nothing needs you"),
+            "{screen:?} {cols}:\n{shown}"
+        );
+        assert!(
+            shown.contains("✕ 1 check fails"),
+            "{screen:?} {cols}:\n{shown}"
+        );
+        if screen != Screen::Health {
+            assert!(
+                shown.contains("Not calm: 1 check fails."),
+                "{screen:?}:\n{shown}"
+            );
+            assert!(
+                shown.contains("✕ database  no answer in 5 s"),
+                "{screen:?}:\n{shown}"
+            );
+        }
+    }
+}
+
+/// The frame of `screen`, drawn as the pane draws it.
+fn frame(snapshot: &Snapshot, screen: Screen, cols: u16, rows: u16) -> muster_ui::canvas::Frame {
+    let model = Model::new(snapshot, snapshot.taken_at, TimeZone::UTC);
+    let mut canvas = Canvas::new(cols, rows, Theme::new(Mode::Dark), Pixels::Drawn);
+    screens::draw(screen, &model, &mut canvas);
+    canvas.finish()
+}
+
+#[test]
+fn tabs_keys_cards_and_strips_answer_a_click() {
+    use muster_ui::canvas::Target;
+    let s = fixture("needs-you");
+    for (cols, rows) in [(200, 60), (120, 50), (80, 60)] {
+        let f = frame(&s, Screen::Overview, cols, rows);
+        let text_at = |target: &Target| {
+            let (area, _) = f.hot.iter().find(|(_, t)| t == target).unwrap();
+            (area.x..area.right())
+                .map(|x| f.cells[(x, area.y)].symbol().to_owned())
+                .collect::<String>()
+        };
+        if cols >= 100 {
+            assert_eq!(text_at(&Target::Key('5')), "5 Health");
+        }
+        assert!(text_at(&Target::Key('q')).contains("quit"));
+        // Each card and each strip opens its task; the cards come first.
+        let tasks: Vec<String> = f
+            .hot
+            .iter()
+            .filter_map(|(_, t)| match t {
+                Target::Task(id) => Some(id.to_string()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tasks[..2], ["uwb-142", "mus-61"], "{cols}");
+        assert!(tasks.contains(&"uwb-151".to_owned()), "{cols}: {tasks:?}");
+        // A click in a card's body finds the card.
+        let (card, _) = f
+            .hot
+            .iter()
+            .find(|(_, t)| *t == Target::Task("uwb-142".parse().unwrap()))
+            .unwrap();
+        let (_, found) = f.target_at(card.x + 3, card.y + 2).unwrap();
+        assert_eq!(*found, Target::Task("uwb-142".parse().unwrap()));
+    }
+}
+
+#[test]
+fn a_clicked_task_reads_as_muster_show_and_scrolls() {
+    let s = fixture("needs-you");
+    let model = Model::new(&s, s.taken_at, TimeZone::UTC);
+    let id = "uwb-142".parse().unwrap();
+    let mut canvas = Canvas::new(120, 12, Theme::new(Mode::Light), Pixels::Drawn);
+    let most = screens::detail::draw(&model, &mut canvas, Screen::Overview, &id, 0);
+    let f = canvas.finish();
+    let shown: String = (0..f.cells.area.height)
+        .map(|y| {
+            (0..f.cells.area.width)
+                .map(|x| f.cells[(x, y)].symbol().to_owned())
+                .collect::<String>()
+                + "\n"
+        })
+        .collect();
+    assert!(shown.contains("$ muster show uwb-142 --notes"), "{shown}");
+    assert!(shown.contains("uwb-142  "), "{shown}");
+    assert!(shown.contains("status    blocked"), "{shown}");
+    assert!(shown.contains(" esc  back"), "{shown}");
+    assert!(most > 0, "a 12-row pane can't hold the whole task");
+    // A task that wasn't read says so, and how to read it.
+    let other = "zzz-1".parse().unwrap();
+    let mut canvas = Canvas::new(120, 12, Theme::new(Mode::Light), Pixels::Drawn);
+    screens::detail::draw(&model, &mut canvas, Screen::Overview, &other, 0);
+    let f = canvas.finish();
+    let row: String = (0..120)
+        .map(|x| f.cells[(x, 4)].symbol().to_owned())
+        .collect();
+    assert!(
+        row.contains("zzz-1 wasn't read with the last answers."),
+        "{row}"
+    );
+}
+
+#[test]
+fn a_hover_highlight_raises_plain_cells_and_keeps_colours() {
+    let s = fixture("needs-you");
+    let model = Model::new(&s, s.taken_at, TimeZone::UTC);
+    let theme = Theme::new(Mode::Light);
+    let mut canvas = Canvas::new(200, 60, theme, Pixels::Drawn);
+    screens::draw(Screen::Overview, &model, &mut canvas);
+    let (area, _) = canvas.target_at(60, 6).cloned().unwrap();
+    canvas.highlight(area);
+    let f = canvas.finish();
+    let raised = theme.cell(muster_ui::theme::Ink::Panel2);
+    let pane = theme.cell(muster_ui::theme::Ink::Pane);
+    for y in area.y..area.bottom() {
+        for x in area.x..area.right() {
+            assert_ne!(f.cells[(x, y)].bg, pane, "({x}, {y}) wasn't raised");
+        }
+    }
+    assert_eq!(f.cells[(area.x + 1, area.y + 1)].bg, raised);
+    for m in f.marks.iter().filter(|m| m.area.intersects(area)) {
+        assert_eq!(m.bg.cell(), raised);
+    }
+}

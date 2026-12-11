@@ -5,8 +5,11 @@
 use muster_api::CheckLevel;
 use ratatui_core::layout::Rect;
 
-use super::{Screen, check_mark, chip, health_words, key_row, liveness, not_yet, section};
-use crate::canvas::{Canvas, Pen};
+use super::{
+    Screen, calm_head, check_mark, chip, failing_lines, health_words, key_row, liveness, not_yet,
+    section,
+};
+use crate::canvas::{Canvas, Pen, Target};
 use crate::graphic::{Graphic, Tone};
 use crate::model::{Attention, ComingKind, Display, Freshness, LEASE, Model, Strip, short};
 use crate::theme::Ink;
@@ -91,15 +94,12 @@ fn needs_you(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16) -> u16 {
     if m.needs_you.is_empty() {
         // As in the wide form: without a fresh answer, the calm is only that of the
         // last good one.
-        let (head, ink) = if matches!(m.freshness, Freshness::Live { .. }) {
-            ("Nothing needs you.", Ink::Fg)
-        } else {
-            ("Nothing needed you then.", Ink::Fg3)
-        };
-        c.text_in(x, y, head, room, Pen::bold(ink));
+        let (head, ink) = calm_head(m);
+        c.text_in(x, y, &head, room, Pen::bold(ink));
+        let y = failing_lines(m, c, x, y + 1, room, 3);
         let receipt = "0 blocked on a person · asks: not available yet";
-        c.text_in(x, y + 1, receipt, room, Pen::new(Ink::Fg3));
-        return y + 3;
+        c.text_in(x, y, receipt, room, Pen::new(Ink::Fg3));
+        return y + 2;
     }
     let n = m.needs_you.len().to_string();
     section(c, x, y, room, "NEEDS YOU", &[(&n, Pen::new(Ink::You))]);
@@ -124,6 +124,7 @@ fn needs_you(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16) -> u16 {
             format!("holds {}", ids.join(", "))
         };
         c.text_in(x + 2, y + 2, &holds, room - 2, Pen::new(Ink::Fg2));
+        c.hot(Rect::new(x, y, room, 3), Target::Task(item.id.clone()));
         y += 4;
     }
     y
@@ -191,6 +192,7 @@ fn strip(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16, s: &Strip) {
         ink
     };
     c.text_in(x + 2, y + 1, &second, room - 2, Pen::new(second_ink));
+    c.hot(Rect::new(x, y, room, 2), Target::Task(s.task.clone()));
 }
 
 fn horizon(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16) -> u16 {
