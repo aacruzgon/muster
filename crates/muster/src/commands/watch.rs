@@ -160,7 +160,7 @@ mod tests {
         let none: SubscriptionList = rig
             .run(&["--json", "--agent", "orch", "watch", "--show"])
             .json();
-        assert!(none.subscriptions.is_empty());
+        assert_eq!(none.subscriptions, Vec::new());
         assert_eq!(
             rig.run(&["--agent", "orch", "watch", "--show"]).out(),
             "mac:orch watches nothing\n"

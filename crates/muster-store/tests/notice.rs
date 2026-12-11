@@ -494,7 +494,7 @@ fn a_push_target_set_if_unset_never_overwrites_a_concurrent_set() {
             }
         });
         let mut answers = BTreeSet::new();
-        with_observer(observer, async {
+        Box::pin(with_observer(observer, async {
             for round in 0..40 {
                 let who = format!("mac:race-{round}");
                 let who = who.as_str();
@@ -518,7 +518,7 @@ fn a_push_target_set_if_unset_never_overwrites_a_concurrent_set() {
                     "round {round}"
                 );
             }
-        })
+        }))
         .await;
         let conflicts = *conflicts.lock().unwrap();
         assert!(conflicts > 0, "the writes never overlapped: {answers:?}");

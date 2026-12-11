@@ -2429,45 +2429,7 @@ async fn exercise_subscriptions(srv: &LiveServer, rec: &mut CoverageRecorder) {
         Some(rec),
     )
     .await;
-    // The caller's own subscriptions: every project's first, then by project; never another
-    // agent's.
-    let listed = srv
-        .check(
-            "listSubscriptions",
-            Req::get("/v1/subscriptions").agent("mac:watcher"),
-            StatusCode::OK,
-            Some(rec),
-        )
-        .await;
-    let listed = listed.json();
-    let listed = listed["subscriptions"].as_array().unwrap();
-    assert_eq!(listed.len(), 2, "{listed:?}");
-    assert!(listed[0].get("project").is_none(), "{listed:?}");
-    assert_eq!(listed[1]["project"], "uwb");
-    assert!(listed.iter().all(|s| s["agent"] == "mac:watcher"));
-    let others = srv
-        .check(
-            "listSubscriptions",
-            Req::get("/v1/subscriptions").agent("mac:someone-else"),
-            StatusCode::OK,
-            Some(rec),
-        )
-        .await;
-    assert_eq!(others.json(), json!({"subscriptions": []}));
-    srv.check(
-        "listSubscriptions",
-        Req::get("/v1/subscriptions").no_token(),
-        StatusCode::UNAUTHORIZED,
-        Some(rec),
-    )
-    .await;
-    srv.check(
-        "listSubscriptions",
-        Req::get("/v1/subscriptions?project=uwb"),
-        StatusCode::UNPROCESSABLE_ENTITY,
-        Some(rec),
-    )
-    .await;
+    exercise_list_subscriptions(srv, rec).await;
     // A body can't name another agent, nor a kind only a claim's holder is sent.
     for refused in [
         json!({"address": "mac:other"}),
@@ -2505,6 +2467,50 @@ async fn exercise_subscriptions(srv: &LiveServer, rec: &mut CoverageRecorder) {
     srv.check(
         "unsubscribe",
         Req::delete("/v1/subscriptions?project=NOT-A-KEY").key(srv.fresh_key()),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        Some(rec),
+    )
+    .await;
+}
+
+/// The caller's own subscriptions (listSubscriptions), after `exercise_subscriptions`
+/// subscribed `mac:watcher` to `uwb` and to every project.
+async fn exercise_list_subscriptions(srv: &LiveServer, rec: &mut CoverageRecorder) {
+    // The caller's own subscriptions: every project's first, then by project; never another
+    // agent's.
+    let listed = srv
+        .check(
+            "listSubscriptions",
+            Req::get("/v1/subscriptions").agent("mac:watcher"),
+            StatusCode::OK,
+            Some(rec),
+        )
+        .await;
+    let listed = listed.json();
+    let listed = listed["subscriptions"].as_array().unwrap();
+    assert_eq!(listed.len(), 2, "{listed:?}");
+    assert!(listed[0].get("project").is_none(), "{listed:?}");
+    assert_eq!(listed[1]["project"], "uwb");
+    assert!(listed.iter().all(|s| s["agent"] == "mac:watcher"));
+    let others = srv
+        .check(
+            "listSubscriptions",
+            Req::get("/v1/subscriptions").agent("mac:someone-else"),
+            StatusCode::OK,
+            Some(rec),
+        )
+        .await;
+    assert_eq!(others.json(), json!({"subscriptions": []}));
+    srv.check(
+        "listSubscriptions",
+        Req::get("/v1/subscriptions").no_token(),
+        StatusCode::UNAUTHORIZED,
+        Some(rec),
+    )
+    .await;
+    srv.check(
+        "listSubscriptions",
+        Req::get("/v1/subscriptions?project=uwb"),
         StatusCode::UNPROCESSABLE_ENTITY,
         Some(rec),
     )
