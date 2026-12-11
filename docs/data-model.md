@@ -6,7 +6,7 @@ Seven main tables, three support tables and four edge types, all `SCHEMAFULL` in
 | --- | --- | --- | --- |
 | `project` | normal | Name, key (which is also the task-id prefix), the repos that map to it (by `origin` remote, or by path on one machine), the next task number | `project:uwb` |
 | `task` | normal | Everything in F2, plus status, claim, last claim (and how it ended), claim epoch, deferral, outcome, report, revision | `task:['uwb', 17]`, shown as `uwb-17` |
-| `agent` | normal | Machine, name, kind (claude, codex, human, other), model, the launcher that started it and its run there (`rex-agent` and its run, `muster run` and its own), last seen, its push target and its inbox's read position. The sketch's `rex_agent_run` gives way to `launcher` and `run` in a later migration ([below](#the-agents-migration)) | `agent:['mac', 'w-build-3']` |
+| `agent` | normal | Machine, name, kind (claude, codex, agy, human, other: [below](#the-agy-kind)), model, the launcher that started it and its run there (`rex-agent` and its run, `muster run` and its own), last seen, its push target and its inbox's read position. The sketch's `rex_agent_run` gives way to `launcher` and `run` in a later migration ([below](#the-agents-migration)) | `agent:['mac', 'w-build-3']` |
 | `note` | normal | A progress update, finding, question or report on one task (`--kind progress\|finding\|question\|report`): its task, author, kind, body and time | random id |
 | `event` | normal, append-only | One row per change: the task it concerns and the event's place in that task's history (`task_rev`, `task_seq`), actor, machine, verb, before and after (never a claim token), and `musterd`'s time | random id, which notices carry; commit order comes from the change feed |
 | `blocks` | edge, task → task | "in" must close before "out" is ready | random id, unique pair |
@@ -259,6 +259,17 @@ DEFINE FIELD IF NOT EXISTS run      ON agent TYPE option<string>;  -- the launch
 - `kind` only widens, so every stored value still fits, and 4.0's compatibility level asks for no named migration: checked on 4.0.1 with rows in the table, the `ALTER` starts a check of the stored kinds, which finishes with no failure and lists `kind` as guaranteed.
 - Stored kinds are left as they are. An agent recorded as `human` because it sent no kind, as every named agent was before K12, is recorded as `other`, or as the kind its launcher now sends, at its next request after `last_seen`'s minute.
 - An agent's kind is sent in a request header and shown in no response, so it isn't one of `/v1`'s growing sets ([Versioning](versioning.md#cli-and-server-compatibility)).
+
+## The agy kind
+
+An Antigravity (`agy`) worker was recorded as `other`, since the kinds were `claude`, `codex`, `human` and `other`. `0006_agy.surql` adds `agy` ([GitHub #205](https://github.com/aacruzgon/muster/issues/205)):
+
+```sql
+ALTER FIELD kind ON agent TYPE 'claude' | 'codex' | 'agy' | 'human' | 'other';
+```
+
+- `kind` only widens, as in the agents migration, so it needs no named migration: checked on 4.0.1 with a row of every kind, each keeps its kind, the `ALTER`'s check passes and lists `kind` as guaranteed, and the file runs twice (`muster-store`'s `the_agy_migration_widens_the_kind_and_keeps_every_row`).
+- A worker recorded as `other` stays so until its next request after `last_seen`'s minute that sends `agy`. A server older than this migration refuses `Muster-Agent-Kind: agy` as a malformed header (422, exit 1), and a CLI older than it refuses `MUSTER_AGENT_KIND=agy` before sending, so a launcher sends `agy` only once it has seen both take it ([rex-agent integration](rex-agent-integration.md#notifications)).
 
 ## Database guards
 
