@@ -397,7 +397,7 @@ pub(crate) async fn tasks(store: &SurrealStore, filter: &TaskFilter) -> StoreRes
     let (statuses, labels, claimed_by) = (&statuses, &labels, &claimed_by);
     let after: Option<RecordId> = filter.after.as_ref().map(task_record);
     let after = &after;
-    let page = filter.limit.map_or(i64::MAX, |n| i64::from(n.get()));
+    let page = filter.limit.map_or(i64::from(u32::MAX), |n| i64::from(n.get()));
     let project = filter.project.as_ref();
     store
         .read(|tx| async move {
