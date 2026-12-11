@@ -4,7 +4,7 @@
 //!
 //! A command may close or block its own task, as any holder may. Its token is then dead, so
 //! the next renewal, or the write that would record the exit, gets "lease lost". That one
-//! case is told apart from a task somebody took ([`finished_by_command`]): the command is
+//! case is told apart from a task somebody took (`finished_by_command`): the command is
 //! left running, nothing more is written, and its exit status is the answer.
 //!
 //! The command is a child in this process's own process group, with its terminal, so the
