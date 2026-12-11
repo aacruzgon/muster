@@ -1679,6 +1679,7 @@ components:
       - memory
       - restarts
       - push_failures
+      - pending_pushes
       - health_watch
     DoctorReport:
       type: object

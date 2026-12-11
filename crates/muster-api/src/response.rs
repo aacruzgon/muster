@@ -454,6 +454,9 @@ pub enum DoctorCheck {
     /// Hourly failed, timed-out or paused webhook push batches per `webhook:<name>`
     /// target (docs/operations.md, "Quiet failures").
     PushFailures,
+    /// Notices whose push is still owed, and those whose push the notifier gave up in the
+    /// last 24 hours, after five tries or a day (docs/operations.md, "Quiet failures").
+    PendingPushes,
     /// Whether at least one live subscription names `health` so health notices reach a
     /// subscriber (docs/operations.md, "Health and observability").
     HealthWatch,

@@ -415,6 +415,15 @@ async fn doctor_reads_live_definitions_and_metrics_count_authenticated_and_refus
             .any(|row| row.check == claims && row.level == muster_api::CheckLevel::Ok),
         "{clean:?}",
     );
+    assert!(
+        clean
+            .checks
+            .iter()
+            .any(|row| row.check == muster_api::DoctorCheck::PendingPushes
+                && row.level == muster_api::CheckLevel::Ok
+                && row.detail == "0 pushes owed; none given up in the last 24 h"),
+        "{clean:?}",
+    );
     let definitions = muster_api::DoctorCheck::SchemaDefinitions;
     assert!(
         clean

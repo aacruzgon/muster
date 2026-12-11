@@ -34,7 +34,21 @@ pub fn router<S: Store + 'static>() -> Router<AppState<S>> {
 async fn report<S: Store>(State(state): State<AppState<S>>) -> Json<DoctorReport> {
     let now = state.now();
     let hour = state.metrics().hour();
-    let (db, sync, definitions, claims, clock, backups, p7, memory, restarts, linger, keys, disk) = tokio::join!(
+    let (
+        db,
+        sync,
+        definitions,
+        claims,
+        owed,
+        clock,
+        backups,
+        p7,
+        memory,
+        restarts,
+        linger,
+        keys,
+        disk,
+    ) = tokio::join!(
         tokio::time::timeout(crate::READYZ_TIMEOUT, state.store().status()),
         host::surreal_sync(state.config()),
         Box::pin(state.store().live_schema_drift()),
@@ -42,6 +56,10 @@ async fn report<S: Store>(State(state): State<AppState<S>>) -> Json<DoctorReport
             state
                 .store()
                 .stale_claims(now - state.config().leases.lease)
+        ),
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            state.store().push_backlog(now - GAVE_UP_WINDOW)
         ),
         tokio::time::timeout(Duration::from_secs(1), crate::reaper::read_clock(&state)),
         host::backups(state.config()),
@@ -55,6 +73,7 @@ async fn report<S: Store>(State(state): State<AppState<S>>) -> Json<DoctorReport
     let mut checks = Vec::new();
     database_checks(db, sync, definitions, state.vitals(), &mut checks);
     checks.extend(stale_claims_check(claims));
+    checks.push(pending_pushes_check(owed));
     checks.extend(backup_section(backups, &state.config().health, now));
     if let Some(p7) = p7 {
         checks.extend(p7);
@@ -288,6 +307,55 @@ fn stale_claims_check(
         ),
     };
     Some(check(DoctorCheck::StaleClaims, level, detail))
+}
+
+/// How far back `pending_pushes` counts the pushes given up.
+const GAVE_UP_WINDOW: SignedDuration = SignedDuration::from_hours(24);
+
+/// `pending_pushes`: `warn` when the notifier gave a push up in the last 24 hours, after five
+/// tries or a day (docs/notices.md, "Delivery guarantees"); the pushes still owed, which a
+/// restart pushes again, are in the detail.
+fn pending_pushes_check(
+    result: Result<
+        muster_store::StoreResult<muster_store::PushBacklog>,
+        tokio::time::error::Elapsed,
+    >,
+) -> CheckResult {
+    let (level, detail) = match result {
+        Ok(Ok(backlog)) if backlog.gave_up == 0 => (
+            CheckLevel::Ok,
+            format!(
+                "{} owed; none given up in the last 24 h",
+                pushes(backlog.pending)
+            ),
+        ),
+        Ok(Ok(backlog)) => (
+            CheckLevel::Warn,
+            format!(
+                "{} given up in the last 24 h, after 5 tries or a day; their notices are in \
+                 the inbox; {} owed",
+                pushes(backlog.gave_up),
+                pushes(backlog.pending)
+            ),
+        ),
+        Ok(Err(error)) => (
+            CheckLevel::Fail,
+            format!("could not read the owed pushes: {error}"),
+        ),
+        Err(_) => (
+            CheckLevel::Fail,
+            "could not read the owed pushes: no answer within 2 s".to_owned(),
+        ),
+    };
+    check(DoctorCheck::PendingPushes, level, detail)
+}
+
+fn pushes(n: u64) -> String {
+    if n == 1 {
+        "1 push".to_owned()
+    } else {
+        format!("{n} pushes")
+    }
 }
 
 fn conflict_check(hour: &Hour) -> CheckResult {
