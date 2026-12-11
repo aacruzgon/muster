@@ -53,6 +53,11 @@ class ExpectedNotices(unittest.TestCase):
         events = {"e1": event("closed", "p-2", "pc:someone", 10.0)}
         self.assertEqual(n.expected_notices(events, FakeLoad), (set(), {}))
 
+    def test_an_expiry_by_the_reaper_goes_to_every_watcher(self):
+        events = {"e1": event("expired", "p-2", None, 10.0)}
+        want, _ = n.expected_notices(events, FakeLoad)
+        self.assertEqual(want, {(w, "expired", "e1") for w in FakeLoad.watchers})
+
 
 class JudgeReady(unittest.TestCase):
     def setUp(self):

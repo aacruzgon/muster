@@ -52,7 +52,7 @@ A full pass doesn't fit in one night. CI's run of `muster-store`'s tests takes a
 - **A holder repeats its claim.** A's lease on `t` expires and isn't reaped; A claims `t` again and gets its own token back, renewed, while B's claim of `t` at the same moment is refused.
 - **Lost answer.** The connection is cut when the server answers a claim's commit, before the answer reaches the store, so the claim committed and the store never heard. The CLI's retry with the same key returns the original token, and a fresh claim by the same agent returns it too.
 
-- **The change feed under load** (ported from [spike P0.4](spikes/p0-4.md) to S6 and R4). Writers log every attempt; a follower runs the notifier's loop with its overlap; a watchdog records stamps that became visible below one already seen; afterwards an audit re-reads the feed from the start. Every committed change is delivered, none is lost, and repeats are only those the overlap re-read. R4's version also restarts SurrealDB with the clock behind the newest stamp, and checks that `musterd` refuses writes until the clock passes it, and it measures the time from a stamp to its visibility on the PC's own disk.
+- **The change feed under load** (ported from [spike P0.4](spikes/p0-4.md) to S6 and R4). Writers log every attempt; a follower runs the notifier's loop with its overlap; a watchdog records stamps that became visible below one already seen; afterwards an audit re-reads the feed from the start. Every committed change is delivered, none is lost, and repeats are only those the overlap re-read. R4's version, [`notifier.py`](#the-notifier-under-load), also restarts SurrealDB with the clock behind the newest stamp, and checks that `musterd` refuses writes until the clock passes it, and it measures the time from a stamp to its visibility on the PC's own disk ([its record](spikes/notifier-load.md)).
 
 ## The store tests in detail
 
@@ -101,6 +101,27 @@ python3 -I tests/latency/latency.py gaps ... --gaps 200 --plain
 ```
 
 Start the server as [Gate 1's record](spikes/gate-1-latency.md#the-server) does: its own data directory, ports, `XDG_RUNTIME_DIR` and `HOME`, never the deployment's. `seed`, `measure`, `contend`, `mixed`, `links` and `gaps` write, so they refuse a `--server` on the deployment's port, 7070, unless given `--allow-deployment-port`. A run with CLI calls needs `--config-home`, and refuses one whose `muster/config.toml` names another server than `--server`, since the CLI reads its server from there.
+
+## The notifier under load
+
+[`tests/latency/notifier.py`](../tests/latency/notifier.py) is P0.4's load test for R4's notifier ([issue #183](https://github.com/aacruzgon/muster/issues/183); [its record](spikes/notifier-load.md)). It runs on the server host, Python 3 with the standard library only, as `python3 -I`, and borrows `latency.py`'s connection, load monitor and cgroup sampler.
+
+- **`up`** makes a scratch stack in `--dir` on the disk being measured: SurrealDB 4.0.1 started as `muster-surreal.service` starts it (its wrapper, the capability flags, `sync=every`, the 128 MiB cache and the 64 MiB memtable) and `musterd` in `peer_check = "local"` on loopback, each in a transient user unit with the deployment's `MemoryMax=`, 1152M and 752M. It defines the three users as `define-users` does, migrates (in a unit that sees an empty `/run/user/<uid>`, since a direct admin command refuses while the deployment's `musterd` holds its socket there), makes a machine token, and configures two `muster` webhooks pointing at the tool's own stubs: `fast`, which answers at once, and `hang`, which holds each request 30 s, past the 10-second push timeout. `--faketime +N` starts both processes under libfaketime (Debian's `libfaketime`, unpacked with `apt download` and `dpkg -x`, no root) on a clock N seconds ahead, read from a file that `clock` rewrites. `down` stops the two units.
+- **`run`** is the lag run. Writers (12 by default) each cycle tasks of their own: create, claim, a note on a task another writer holds, block, unblock, claim, close, at `--rate` writes a second in all, with exponential gaps. Each also holds two claims for the whole run, renewed every 4 minutes, so holder notices go to live claims. Watchers (8; N4's 20 agents with the writers) subscribe to every project's `ready`, `blocked`, `closed`, `expired` and `claimed`; half are pushed to `fast`, and with `--hang` one to `hang`. Every agent's inbox is long-polled, a reader follows `GET /v1/stream`, and `/metrics` is read before and after. It reports, at p50, p95, p99 and max: a change set's stamp to its first sight on the stream (the feed's stamp-to-visible time, as P0.4 measured it), to its notice's `created_at`, to the notice seen by long poll, the write's answer to the notice seen, and the stamp to a push at each stub; change sets that became visible below a stamp already seen (P0.4's watchdog); push outcomes; each cgroup's memory peaks; and `muster_notifier_lag_seconds` beside the notices it counted.
+- **The audit**, after `run` and `clock`: the feed is read again from the run's start (the stream from a `Last-Event-ID`), and every event the run's agents made gives the notices it must, per [Notices](notices.md#notice-kinds); every inbox is read again from 0. A notice missing, invented or repeated fails the run, and so does an answered write with no event. `ready` is worked out from the task when the notifier reads it, not as the commit left it, so a create or unblock whose task was claimed or blocked again before then gets none: the audit allows that only when the task's next event came within `--ready-grace` (3 s), and only for every watcher at once.
+- **`clock`** needs a stack started with `--faketime`. It runs the same load, then steps the clock back to the real one for both processes, waits, kills and restarts SurrealDB (`--restart surreal`, with `musterd` left running, so the SDK reconnects by itself) or both (`--restart both`, `musterd` killed: a stop would wait 90 s on the open stream, [#216](https://github.com/aacruzgon/muster/issues/216)), and keeps writing. It passes when no change set after the step has a stamp at or below the newest before it, a write is answered once the clock passes that stamp, and the audit finds every notice once.
+
+```sh
+python3 -I tests/latency/notifier.py up --dir ~/nl --musterd target/release/musterd \
+  --surreal-port 25431 --port 25432 --stub-port 25433
+python3 -I tests/latency/latency.py seed --server http://127.0.0.1:25432 \
+  --token ~/nl/cfg/pc.token --machine pc --prefix tp --projects 4 --tasks 500
+python3 -I tests/latency/notifier.py run --dir ~/nl --run-id r1 --rate 1 --duration 300
+python3 -I tests/latency/notifier.py run --dir ~/nl --run-id r2 --rate 1 --duration 300 --hang
+python3 -I tests/latency/notifier.py down --dir ~/nl
+```
+
+`test_notifier.py` beside it tests the audit's rules (`python3 -I -B -m unittest discover -s tests/latency -p 'test_*.py'`). Each run's agents and projects are named by `--run-id`, and a run removes its subscriptions and push targets at the end, so runs on one stack don't hear each other. Pick ports outside Muster's test block and the [ports table](../deploy/ci-runner/HOST-CI-BUDGET.md#ports), and run when no CI job is (the summary marks a run that overlapped one `dirty`).
 
 ## Fault injection
 

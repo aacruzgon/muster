@@ -10,6 +10,7 @@ load and CI monitor and its cgroup memory sampler, loaded from beside this file.
           `MemoryMax=` (1152M and 752M); the users, the migrations, a machine token, and two
           `muster` webhooks pointing at this tool's stubs, `fast` and `hang`. `--faketime`
           runs both under libfaketime, with an offset read from a file that `clock` changes.
+  start   start a stopped stack again, with its data
   down    stop both units (only the two this stack names)
   run     the lag run: writers and watchers (N4's 20 agents by default), the webhook stubs, a
           reader of `GET /v1/stream`, every notice's arrival in its inbox by long poll, then
@@ -251,6 +252,17 @@ def cmd_up(args):
     print(json.dumps({"server": st.server, "token": st.path("cfg", "pc.token"),
                       "machine": MACHINE, "surreal": st.cgroup(args.unit + "-surreal"),
                       "musterd": st.cgroup(args.unit + "-musterd")}))
+
+
+def cmd_start(args):
+    st = Stack(args)
+    if not st.m:
+        raise SystemExit(f"no stack in {st.dir}")
+    st.start_surreal()
+    st.start_musterd()
+    if not st.wait_ready():
+        raise SystemExit("musterd isn't ready after 120 s")
+    print(f"started {st.m['unit']}-surreal and {st.m['unit']}-musterd on {st.server}")
 
 
 def cmd_down(args):
@@ -541,7 +553,7 @@ class Load:
                 self.push[w] = "hang"
             elif i % 2 == 1 or args.watchers == 1:
                 self.push[w] = "fast"
-        self.log, self.held, self.tokens = [], {}, {}
+        self.log, self.held, self.tokens, self.current = [], {}, {}, {}
         self.stop = threading.Event()
         self.rng = random.Random(args.seed)
         self.renew_failures = []
@@ -600,6 +612,8 @@ class Load:
             elif op == "claim":
                 code, b = c.write("POST", f"/tasks/{task}/claim", {}, self.log, op, self.stop)
                 token = b["token"] if code == 0 else None
+                if token:
+                    self.current[w] = (task, token)
             elif op == "note":
                 target = rng.choice(others)
                 code, b = c.write("POST", f"/tasks/{target}/notes",
@@ -615,6 +629,8 @@ class Load:
                                   {"outcome": "done", "token": token, "report": "load"},
                                   self.log, op, self.stop)
             if code == 0:
+                if op in ("block", "close"):
+                    self.current.pop(w, None)
                 step = (step + 1) % len(CYCLE)
             elif not self.stop.is_set():
                 self.log.append({"agent": w, "op": op, "error": code, "body": str(b)[:300],
@@ -630,6 +646,10 @@ class Load:
         for tid, w in self.held.items():
             self.client(w).write("POST", f"/tasks/{tid}/close",
                                  {"outcome": "done", "token": self.tokens[tid], "report": "end of run"})
+        # A cycle stopped between claim and block or close: release it, so its lease doesn't
+        # expire into the next run's inboxes.
+        for w, (tid, token) in self.current.items():
+            self.client(w).write("POST", f"/tasks/{tid}/release", {"token": token})
 
 
 # ---- The audit --------------------------------------------------------------------------
@@ -644,15 +664,20 @@ def expected_notices(events, load):
     (`ready_task` in `crates/musterd/src/notifier.rs`), so a task claimed or blocked again
     before the notifier read its create gets none, by design: `muster ready` is the source
     of truth. The audit allows that only when the task's next event follows within
-    `--ready-grace` seconds, and never for some watchers and not others. Events of other
-    agents (none, on a scratch stack) are left out."""
+    `--ready-grace` seconds, and never for some watchers and not others. An `expired` goes
+    to every watcher whoever ended the lease; other events of other agents are left out."""
     ours = set(load.writers) | set(load.watchers)
     want, ready = set(), {}
     for eid, e in events.items():
+        if e["verb"] == "expired":
+            # The reaper ends a lease (no agent is the actor): a claim an earlier run left,
+            # or one of this run's that lapsed. Every watcher hears of it.
+            for w in load.watchers:
+                want.add((w, "expired", eid))
+            continue
         if e["actor"] not in ours:
             continue
-        kind = {"claimed": "claimed", "blocked": "blocked", "closed": "closed",
-                "expired": "expired"}.get(e["verb"])
+        kind = {"claimed": "claimed", "blocked": "blocked", "closed": "closed"}.get(e["verb"])
         if kind:
             for w in load.watchers:
                 want.add((w, kind, eid))
@@ -821,6 +846,7 @@ def audit(load, client, live, start_stamp, stubs, metrics_before, metrics_after,
              "metric_buckets": d, "measured_buckets": mine,
              "metric_p50_p95_p99": [bucket_quantile(d, q) for q in (0.5, 0.95, 0.99)],
              "measured_p50_p95_p99_bucket": [bucket_quantile(mine, q) for q in (0.5, 0.95, 0.99)],
+             "seen_buckets": bucket_counts(inbox_seen),
              "seen_p50_p95_p99_bucket": [bucket_quantile(bucket_counts(inbox_seen), q)
                                          for q in (0.5, 0.95, 0.99)],
              "pushes": {k: metrics_after["pushes"].get(k, 0) - metrics_before["pushes"].get(k, 0)
@@ -1109,6 +1135,10 @@ def main():
     p.add_argument("--faketime", type=int, help="start both on a clock this many seconds ahead")
     p.add_argument("--faketime-lib", help="libfaketimeMT.so.1")
     p.set_defaults(func=cmd_up)
+
+    p = sub.add_parser("start", help="start a stack that `down` stopped, with its data")
+    p.add_argument("--dir", required=True)
+    p.set_defaults(func=cmd_start)
 
     p = sub.add_parser("down")
     p.add_argument("--dir", required=True)
