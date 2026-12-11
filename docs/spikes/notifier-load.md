@@ -9,7 +9,7 @@ Measured on 2026-12-11 on the PC, against scratch servers, with `musterd` built 
 - **`muster_notifier_lag_seconds` agrees.** Its count equals the notices the run made from the feed, plus the holder notices of leases an earlier run left, and its buckets fall between the notices' `created_at` and their sight by long poll ([below](#the-metric-against-the-measurement)).
 - **A restart with the clock behind refuses writes until the clock passes the newest stamp, and loses nothing.** With the clock stepped back 240 s and SurrealDB killed and restarted, alone or with `musterd`, with claims live, writes were refused with exit 5 for 239.4 s, no commit got a stamp at or below the newest one before the step, and every notice was delivered once ([below](#a-restart-on-a-clock-that-is-behind)).
 - **Memory stays far under the limits.** SurrealDB peaked at __SURREAL_PEAK__ MiB of its 1,152 and `musterd` at __MUSTERD_PEAK__ MiB of its 752 under the notifier's load, with no swap.
-- **Three findings, filed:** a hanging webhook delays every other recipient's pushes by up to the 10-second push timeout ([#219](https://github.com/aacruzgon/muster/issues/219), `muster-64`); `musterd` waits out systemd's 90-second stop timeout while a `GET /v1/stream` client is connected ([#216](https://github.com/aacruzgon/muster/issues/216), `muster-61`); and after a step back and a crash, the start's retry of owed pushes skips notices made on the clock that was ahead ([#__ISSUE_RETRY__](https://github.com/aacruzgon/muster/issues/__ISSUE_RETRY__), `__TASK_RETRY__`). [Operations](../operations.md#quiet-failures) said the lag was normally the batch window plus a poll; it is a poll, corrected here.
+- **Three findings, filed:** a hanging webhook delays every other recipient's pushes by up to the 10-second push timeout ([#219](https://github.com/aacruzgon/muster/issues/219), `muster-64`); `musterd` waits out systemd's 90-second stop timeout while a `GET /v1/stream` client is connected ([#216](https://github.com/aacruzgon/muster/issues/216), `muster-61`); and after a step back and a crash, the start's retry of owed pushes skips notices made on the clock that was ahead ([#220](https://github.com/aacruzgon/muster/issues/220), `muster-65`). [Operations](../operations.md#quiet-failures) said the lag was normally the batch window plus a poll; it is a poll, corrected here.
 
 ## Conditions
 
@@ -68,7 +68,7 @@ The clock scenario (`notifier.py clock`) on fresh stacks of four new projects, s
 
 ### Owed pushes after a step back
 
-__RETRY_SECTION__
+The runs that killed `musterd` left notices owed to the healthy webhook that were never pushed: 32 of 776 and 12 of 772 in the two 240-s runs, and none in the run that restarted SurrealDB alone. A third run, 90 s ahead, named them: 20 of 504, five per watcher pushed to the stub, all made by the old `musterd` in its last batch window before the kill, with `created_at` from 20:42:52.8 to 20:42:56.8 on the clock that was ahead, while the new `musterd` started at 20:41:32 real time. A starting notifier pushes again only the owed notices made before it started (`retry_owed` keeps `created_at < started`), so these looked newer than the start and were skipped. They stay in the inbox and owed, and a later start, once its clock has passed them, pushes them within the 5 tries and the day. It takes a step back and a crash within a batch window. Filed as [#220](https://github.com/aacruzgon/muster/issues/220) (`muster-65`), with a fix that doesn't follow the wall clock.
 
 ### The first attempt, and why `musterd` was killed
 

@@ -870,7 +870,8 @@ def audit(load, client, live, start_stamp, stubs, metrics_before, metrics_after,
                   "inbox_seen": stats(inbox_seen), "ack_to_inbox_seen": stats(ack_to_seen),
                   "push_fast": stats(push_fast), "push_hang": stats(push_hang)},
         "push": {"batches": Counter(b["path"] for b in stubs.batches), "bad_signatures": stubs.bad_signatures,
-                 "owed_fast": len(owed), "unpushed_fast": len(unpushed), "repeated_pushes": push_repeats},
+                 "owed_fast": len(owed), "unpushed_fast": len(unpushed), "repeated_pushes": push_repeats,
+                 "unpushed_examples": [[n["agent"], n["number"], n["created_at"]] for n in unpushed[:20]]},
         "metric": m,
     }
 
