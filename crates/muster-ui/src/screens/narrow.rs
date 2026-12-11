@@ -89,7 +89,14 @@ fn stale(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16) -> u16 {
 fn needs_you(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16) -> u16 {
     let Column { x, room, .. } = col;
     if m.needs_you.is_empty() {
-        c.text_in(x, y, "Nothing needs you.", room, Pen::bold(Ink::Fg));
+        // As in the wide form: without a fresh answer, the calm is only that of the
+        // last good one.
+        let (head, ink) = if matches!(m.freshness, Freshness::Live { .. }) {
+            ("Nothing needs you.", Ink::Fg)
+        } else {
+            ("Nothing needed you then.", Ink::Fg3)
+        };
+        c.text_in(x, y, head, room, Pen::bold(ink));
         let receipt = "0 blocked on a person · asks: not available yet";
         c.text_in(x, y + 1, receipt, room, Pen::new(Ink::Fg3));
         return y + 3;

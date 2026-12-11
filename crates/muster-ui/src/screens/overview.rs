@@ -264,20 +264,27 @@ fn receipt(m: &Model<'_>) -> Vec<(Option<CheckLevel>, String, &'static str)> {
         format!("{live} of {} leases live{soonest}", m.strips.len()),
         "claims",
     ));
-    let longest = m
+    let silences: Vec<_> = m
         .strips
         .iter()
         .map(|s| {
             let last = s.notes.last().map_or(s.claimed_at, |n| n.created_at);
             m.now.duration_since(last)
         })
-        .max();
-    let quiet_ok = longest.is_none_or(|d| d < QUIET_AFTER);
+        .collect();
+    let quiet = silences.iter().filter(|d| **d >= QUIET_AFTER).count();
     out.push((
-        ok_if(quiet_ok),
-        longest.map_or_else(
+        ok_if(quiet == 0),
+        silences.iter().max().map_or_else(
             || "no claim to be quiet".to_owned(),
-            |d| format!("none quiet > 30m · max {}", short(d)),
+            |d| {
+                let many = if quiet == 0 {
+                    "none".to_owned()
+                } else {
+                    quiet.to_string()
+                };
+                format!("{many} quiet > 30m · max {}", short(*d))
+            },
         ),
         "notes per claim",
     ));
