@@ -331,8 +331,8 @@ pub struct HolderArgs {
     #[arg(long, value_parser = ClaimTokenParser)]
     pub token: Option<ClaimToken>,
     /// Act on a task another agent holds, without its token: its claim ends as
-    /// released, and the holder gets "lease lost" (exit 4). Closes with any outcome.
-    /// Refused with `--token`; a `MUSTER_TOKEN` in the environment is ignored.
+    /// released, and the holder gets "lease lost" (exit 4). Refused with `--token`; a
+    /// `MUSTER_TOKEN` in the environment is ignored.
     #[arg(long, conflicts_with = "token")]
     pub force: bool,
 }
@@ -358,7 +358,8 @@ pub struct CloseArgs {
     /// The claim token, or `--force`.
     #[command(flatten)]
     pub holder: HolderArgs,
-    /// How it ends.
+    /// How it ends. `done` needs the claim token or `--force`, which also closes a task
+    /// nobody holds as `done`.
     #[arg(long, value_enum, default_value_t = OutcomeArg::Done)]
     pub outcome: OutcomeArg,
     /// The report; `-` reads it from stdin.
