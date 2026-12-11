@@ -15,6 +15,7 @@ pub mod canvas;
 pub mod cli;
 pub mod graphic;
 pub mod live;
+pub mod markdown;
 pub mod metrics;
 pub mod model;
 pub mod raster;
@@ -32,6 +33,7 @@ use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
 use muster::client::Client;
 use muster::config::{Environment, Settings, agent_id};
+use muster_core::TaskId;
 
 use crate::canvas::{Canvas, Pixels};
 use crate::cli::{Cli, Command, GraphicsArg, MediumArg, RenderArgs, ScreenArg, ThemeArg};
@@ -56,6 +58,8 @@ pub struct Render {
     pub mode: Mode,
     /// The time zone of clock times.
     pub tz: TimeZone,
+    /// A task to draw as a click on its card or strip shows it, over the screen.
+    pub task: Option<TaskId>,
 }
 
 /// Draws `snapshot` as a PNG, as of the snapshot's own time.
@@ -70,7 +74,12 @@ pub fn render_png(snapshot: &Snapshot, r: &Render) -> Result<Vec<u8>, raster::Ra
         Pixels::Drawn
     };
     let mut canvas = Canvas::new(r.cols, r.rows, Theme::new(r.mode), pixels);
-    screens::draw(r.screen, &model, &mut canvas);
+    match &r.task {
+        Some(id) => {
+            screens::detail::draw(&model, &mut canvas, r.screen, id, 0);
+        }
+        None => screens::draw(r.screen, &model, &mut canvas),
+    }
     raster::png(&canvas.finish(), r.cell)
 }
 
@@ -153,6 +162,12 @@ fn render(args: &RenderArgs) -> anyhow::Result<()> {
         },
         mode: if args.dark { Mode::Dark } else { Mode::Light },
         tz: time_zone(args.tz.as_deref())?,
+        task: args
+            .task
+            .as_deref()
+            .map(str::parse)
+            .transpose()
+            .context("--task")?,
     };
     let png = render_png(&snapshot, &r)?;
     write_out(&args.out, &png)

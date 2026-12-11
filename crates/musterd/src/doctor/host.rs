@@ -265,15 +265,28 @@ async fn read_manifests(directory: &Path) -> std::io::Result<Backups> {
     Ok(backups)
 }
 
+/// `program` with `args`, its output in English and UTC, killed if it is dropped.
+fn host_command(program: &str, args: &[&str]) -> Command {
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .env("LC_ALL", "C")
+        .env("TZ", "UTC")
+        .kill_on_drop(true);
+    // A test's `musterd` has no user service manager to ask: the real one, reached through
+    // `/run/user/<uid>`, runs the user's own `musterd` (GitHub #181).
+    if cfg!(feature = "test-env") {
+        command
+            .env_remove("XDG_RUNTIME_DIR")
+            .env_remove("DBUS_SESSION_BUS_ADDRESS");
+    }
+    command
+}
+
 pub(super) async fn command(program: &str, args: &[&str]) -> Option<String> {
     let output = tokio::time::timeout(
         core::time::Duration::from_secs(1),
-        Command::new(program)
-            .args(args)
-            .env("LC_ALL", "C")
-            .env("TZ", "UTC")
-            .kill_on_drop(true)
-            .output(),
+        host_command(program, args).output(),
     )
     .await
     .ok()?
@@ -817,5 +830,17 @@ mod tests {
             keys,
             [("mac".to_owned(), "2027-01-01T00:00:00Z".parse().unwrap())]
         );
+    }
+
+    #[test]
+    fn a_test_builds_host_commands_have_no_user_service_manager() {
+        let command = host_command("systemctl", &["--user", "show", "musterd"]);
+        let envs: Vec<_> = command.as_std().get_envs().collect();
+        for name in ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"] {
+            assert!(
+                envs.contains(&(std::ffi::OsStr::new(name), None)),
+                "{name}: {envs:?}"
+            );
+        }
     }
 }
