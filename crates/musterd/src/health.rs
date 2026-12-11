@@ -7,14 +7,14 @@
 //! subscription names `health`, one per agent (docs/notices.md, "Health notices"). The
 //! notices go through the notifier's write, so they are pushed like any other.
 //!
-//! A level counts once [`HELD`] passes in a row have found it, so a check judged at one
+//! A level counts once two passes in a row have found it, so a check judged at one
 //! instant, such as a database read that just missed its 500 ms, can't send a notice a
 //! minute. The level last told of each check lives in memory, and every check starts at
 //! `ok`: after a start, the second pass tells of each check that both found at one other
 //! level. A check a pass doesn't run keeps its level.
 //!
 //! A change that can't be written, because the database is what failed, is kept in memory,
-//! up to [`MOST_UNSENT`] of them, and written by a later pass. The store writes a notice
+//! up to 200 of them, and written by a later pass. The store writes a notice
 //! once per recipient and source, so a retry of a write that did commit adds nothing. A
 //! restart loses what is still kept.
 
