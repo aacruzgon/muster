@@ -9,7 +9,7 @@
 //! `c` in the task view switches the style and writes it here; `--style` overrides it
 //! for one run without writing it. Keys this version doesn't know are kept when it
 //! writes. A broken file doesn't stop the view: it starts vivid and says why, and `c`
-//! writes a good file. A write goes to a new file beside the old one, synced, then
+//! writes a good file, if the file can be read and written at all. A write goes to a new file beside the old one, synced, then
 //! renamed over it; when `ui.toml` is a symbolic link, the file it points to is
 //! replaced and the link is kept.
 
@@ -139,21 +139,34 @@ fn target(path: &Path) -> std::io::Result<PathBuf> {
 
 /// Keeps `style` in `ui.toml` at `path`, with the file's other keys, creating the file
 /// and its directory when they don't exist. A file that isn't TOML is replaced by one
-/// that holds only the style. The new text goes to a temporary file of its own in the
+/// that holds only the style. A symbolic link to a file that isn't there is left as it
+/// is, and nothing is made where it points. The new text goes to a temporary file of its own in the
 /// same directory, synced, then renamed over the file (the link's target, when `path`
 /// is a symbolic link), keeping the old file's permissions.
 ///
 /// # Errors
-/// When the file can't be read or written.
+/// When the file can't be read or written, or is a link to nothing.
 pub fn save_style(path: &Path, style: Style) -> Result<(), UiConfigError> {
     let io = |source| UiConfigError::Io {
         path: path.to_owned(),
         source,
     };
     let file = target(path).map_err(io)?;
+    if file != path && !file.try_exists().map_err(io)? {
+        return Err(io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "a symbolic link to a file that doesn't exist",
+        )));
+    }
     let mut table = match table(&file) {
         Ok(table) => table,
         Err(UiConfigError::Parse { .. }) => toml::Table::new(),
+        // TOML is UTF-8, so a file of other bytes isn't TOML either.
+        Err(UiConfigError::Io { source, .. })
+            if source.kind() == std::io::ErrorKind::InvalidData =>
+        {
+            toml::Table::new()
+        }
         Err(e) => return Err(e),
     };
     table.insert("style".to_owned(), toml::Value::from(style.name()));
@@ -282,6 +295,76 @@ mod tests {
         let mode = std::fs::metadata(&real).expect("read").permissions().mode();
         assert_eq!(mode & 0o777, 0o640);
         assert_eq!(style(&link).expect("read"), Some(Style::Quiet));
+    }
+
+    #[test]
+    fn saving_keeps_a_valid_files_keys_and_replaces_bytes_that_arent_text() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join(FILE);
+        // TOML with a style that names none is still TOML: its other keys stay.
+        std::fs::write(&path, "style = \"loud\"\nlater = 1\n[more]\nkey = true\n")
+            .expect("written");
+        save_style(&path, Style::Quiet).expect("saved");
+        let text = std::fs::read_to_string(&path).expect("read");
+        assert!(
+            text.contains("later = 1") && text.contains("key = true"),
+            "{text}"
+        );
+        // TOML is UTF-8, so a file of other bytes isn't TOML and `c` replaces it.
+        std::fs::write(&path, b"style = \"\xff\"\n").expect("written");
+        assert!(chosen(None, Some(&path)).1.is_some());
+        save_style(&path, Style::Quiet).expect("saved");
+        assert!(matches!(chosen(None, Some(&path)), (Style::Quiet, None)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_that_cant_be_written_through_is_an_error_and_stays() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let link = dir.path().join(FILE);
+        let refused = |to: &str| {
+            assert!(
+                matches!(
+                    save_style(&link, Style::Quiet),
+                    Err(UiConfigError::Io { .. })
+                ),
+                "{to}"
+            );
+            assert_eq!(
+                std::fs::read_link(&link).expect("still a link"),
+                Path::new(to)
+            );
+            std::fs::remove_file(&link).expect("removed");
+        };
+        // To a file that isn't there, whether or not its directory is: nothing is made.
+        std::fs::create_dir(dir.path().join("there")).expect("made");
+        for to in ["gone/ui.toml", "there/ui.toml"] {
+            symlink(to, &link).expect("linked");
+            refused(to);
+            assert!(!dir.path().join(to).exists(), "{to} was made");
+        }
+        assert!(!dir.path().join("gone").exists());
+        // Round in a loop.
+        symlink(FILE, dir.path().join("other")).expect("linked");
+        symlink("other", &link).expect("linked");
+        refused("other");
+        // Into a directory that can't be written: the file there is left as it was.
+        let locked = dir.path().join("locked");
+        std::fs::create_dir(&locked).expect("made");
+        std::fs::write(locked.join(FILE), "later = 1\n").expect("written");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).expect("set");
+        // Root writes there anyway, and then there is nothing to see.
+        if std::fs::File::create(locked.join("probe")).is_err() {
+            symlink("locked/ui.toml", &link).expect("linked");
+            refused("locked/ui.toml");
+            assert_eq!(
+                std::fs::read_to_string(locked.join(FILE)).expect("read"),
+                "later = 1\n"
+            );
+            assert_eq!(std::fs::read_dir(&locked).expect("listed").count(), 1);
+        }
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).expect("set");
     }
 
     #[test]
