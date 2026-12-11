@@ -1,0 +1,194 @@
+//! Golden images: each screen drawn from a fixture snapshot and compared with its PNG
+//! in `tests/golden/`, with a tolerance, since anti-aliasing may differ by a step
+//! between CPUs (`vello_cpu` picks NEON or AVX2), and its cells' text with the `.txt`
+//! beside it, exactly. The test is the goldens' one writer:
+//! `MUSTER_UI_BLESS=1 cargo test -p muster-ui --test golden` rewrites them.
+
+use std::path::{Path, PathBuf};
+
+use jiff::tz::TimeZone;
+use muster_ui::canvas::{Canvas, Pixels};
+use muster_ui::graphic::CellSize;
+use muster_ui::model::Model;
+use muster_ui::screens::{self, Screen};
+use muster_ui::snapshot::Snapshot;
+use muster_ui::theme::{Mode, Theme};
+use muster_ui::{Render, render_png};
+
+/// The largest difference in one channel that counts as the same pixel.
+const CHANNEL: u8 = 24;
+
+/// The share of pixels that may differ by more than [`CHANNEL`].
+const SHARE: f64 = 0.003;
+
+fn root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests")
+}
+
+fn fixture(name: &str) -> Snapshot {
+    let path = root().join("fixtures").join(format!("{name}.json"));
+    let text = std::fs::read_to_string(&path).unwrap();
+    serde_json::from_str(&text).unwrap()
+}
+
+fn decode(bytes: &[u8]) -> (u32, u32, Vec<u8>) {
+    let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    let mut reader = decoder.read_info().unwrap();
+    let mut buf = vec![0; reader.output_buffer_size().unwrap()];
+    let info = reader.next_frame(&mut buf).unwrap();
+    buf.truncate(info.buffer_size());
+    assert_eq!(info.color_type, png::ColorType::Rgb);
+    (info.width, info.height, buf)
+}
+
+/// How many pixels of two PNGs of one size differ by more than [`CHANNEL`], and
+/// their share of the image.
+fn difference(got: &[u8], want: &[u8]) -> (usize, f64) {
+    let (gw, gh, g) = decode(got);
+    let (ww, wh, w) = decode(want);
+    assert_eq!((gw, gh), (ww, wh), "sizes");
+    let differ = g
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .zip(w.as_chunks::<3>().0)
+        .filter(|(a, b)| {
+            a.iter()
+                .zip(b.iter())
+                .any(|(x, y)| x.abs_diff(*y) > CHANNEL)
+        })
+        .count();
+    (
+        differ,
+        f64::from(u32::try_from(differ).unwrap()) / f64::from(gw * gh),
+    )
+}
+
+/// The screen's cells as text, one line per row, as `render_png` lays them out. Text
+/// is the same on every CPU, so it is compared exactly: the pixel tolerance would let
+/// a few changed words through on a large image.
+fn cells_text(snapshot: &Snapshot, r: &Render) -> String {
+    let model = Model::new(snapshot, snapshot.taken_at, r.tz.clone());
+    let pixels = if r.screen == Screen::Narrow || r.cols < 60 {
+        Pixels::TextOnly
+    } else {
+        Pixels::Drawn
+    };
+    let mut canvas = Canvas::new(r.cols, r.rows, Theme::new(r.mode), pixels);
+    screens::draw(r.screen, &model, &mut canvas);
+    let frame = canvas.finish();
+    let mut out = String::new();
+    for y in 0..frame.cells.area.height {
+        let line: String = (0..frame.cells.area.width)
+            .map(|x| frame.cells[(x, y)].symbol())
+            .collect();
+        out.push_str(line.trim_end());
+        out.push('\n');
+    }
+    out
+}
+
+fn check(name: &str, fixture_name: &str, screen: Screen, size: (u16, u16), mode: Mode) {
+    let cell = CellSize::RETINA;
+    let r = Render {
+        screen,
+        cols: size.0 / cell.width,
+        rows: size.1 / cell.height,
+        cell,
+        mode,
+        tz: TimeZone::UTC,
+    };
+    let snapshot = fixture(fixture_name);
+    let got = render_png(&snapshot, &r).unwrap();
+    let text = cells_text(&snapshot, &r);
+    let path = root().join("golden").join(format!("{name}.png"));
+    let text_path = path.with_extension("txt");
+    if std::env::var_os("MUSTER_UI_BLESS").is_some() {
+        std::fs::write(&path, &got).unwrap();
+        std::fs::write(&text_path, &text).unwrap();
+        return;
+    }
+    let want_text = std::fs::read_to_string(&text_path)
+        .unwrap_or_else(|e| panic!("{}: {e}; MUSTER_UI_BLESS=1 writes it", text_path.display()));
+    assert!(
+        text == want_text,
+        "{name}: the screen's text differs from {}",
+        text_path.display()
+    );
+    let want = std::fs::read(&path)
+        .unwrap_or_else(|e| panic!("{}: {e}; MUSTER_UI_BLESS=1 writes it", path.display()));
+    let (differ, share) = difference(&got, &want);
+    if share > SHARE {
+        let out = std::env::temp_dir().join(format!("muster-ui-{name}-got.png"));
+        std::fs::write(&out, &got).unwrap();
+        panic!(
+            "{name}: {differ} pixels ({:.3}%) differ from {}; this run's image is {}",
+            share * 100.0,
+            path.display(),
+            Path::new(&out).display()
+        );
+    }
+}
+
+#[test]
+fn overview_needs_you_wide_light() {
+    check(
+        "overview-needs-you-2400x1600-light",
+        "needs-you",
+        Screen::Overview,
+        (2400, 1600),
+        Mode::Light,
+    );
+}
+
+#[test]
+fn overview_all_clear_two_columns_dark() {
+    check(
+        "overview-all-clear-1820x1400-dark",
+        "all-clear",
+        Screen::Overview,
+        (1820, 1400),
+        Mode::Dark,
+    );
+}
+
+#[test]
+fn health_wide_light() {
+    check(
+        "health-2400x1600-light",
+        "needs-you",
+        Screen::Health,
+        (2400, 1600),
+        Mode::Light,
+    );
+}
+
+#[test]
+fn narrow_needs_you_dark() {
+    check(
+        "narrow-needs-you-760x1600-dark",
+        "needs-you",
+        Screen::Overview,
+        (760, 1600),
+        Mode::Dark,
+    );
+}
+
+#[test]
+fn the_comparison_catches_a_changed_screen() {
+    // The all-clear drawn where the needs-you golden is expected: the same chrome and
+    // agents, a different left column. The tolerance must not let it through.
+    let cell = CellSize::RETINA;
+    let r = Render {
+        screen: Screen::Overview,
+        cols: 2400 / cell.width,
+        rows: 1600 / cell.height,
+        cell,
+        mode: Mode::Light,
+        tz: TimeZone::UTC,
+    };
+    let got = render_png(&fixture("all-clear"), &r).unwrap();
+    let want = std::fs::read(root().join("golden/overview-needs-you-2400x1600-light.png")).unwrap();
+    let (differ, share) = difference(&got, &want);
+    assert!(share > SHARE * 10.0, "{differ} pixels ({share})");
+}

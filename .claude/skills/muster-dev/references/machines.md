@@ -1,0 +1,85 @@
+# The Mac, the PC, scratch servers and deploys
+
+This deployment has two machines, joined by Tailscale ([Topology](../../../../docs/topology.md)).
+Paths below are this deployment's.
+
+## The Mac
+
+An Apple-silicon MacBook with 18 GiB of memory.
+
+- **Who runs here:** the orchestrator and most workers, each a `rex-agent` worker in its own
+  worktree.
+- **Checkouts:** the main checkout `~/Github/muster` (it owns the shared `.git`; the
+  orchestrator merges and deploys from it); worker worktrees in
+  `/Volumes/P7/worktrees/muster/<name>` on branch `agent/<name>`; each worker's share folder,
+  for logs, data and bundles, `/Volumes/P7/worktrees/.agent-share/<name>/`.
+- **Builds** under `/Volumes/P7` go through a compiler cache. A Muster worktree's `target/`
+  reaches 90 to 100 GB; the orchestrator deletes a finished worktree's `target/` once its branch
+  is merged, never a running worker's.
+- **Limits:** at most two heavy builds at once, through `mac-cargo-lock`
+  ([checks](pull-requests.md#checks)).
+- **The CLI** talks to the PC's `musterd` (`~/.config/muster/config.toml`, machine `mac`).
+- **Also:** the fallback host for `musterd` if the PC is lost ([Fallback on the Mac](../../../../docs/operations.md#fallback-on-the-mac)),
+  and the P7 SSD that receives copies of the backups ([Runbook](../../../../docs/runbook.md)).
+
+## The PC
+
+A Debian 13 machine, x86_64 with 16 threads, always on: `ssh acruzgon@acruzdebian`.
+
+- **The live services** ([Operations](../../../../docs/operations.md#services-on-the-pc)):
+  `muster-surreal.service` (a system unit, SurrealDB on `127.0.0.1:8000`), `musterd.service`
+  (a user unit, on `100.99.23.103:7070`), the hourly backup timer. **Never touch them** or
+  their data, config or passwords.
+- **The CI runners:** three sandboxed self-hosted runners (user `muster-ci`) under a memory
+  budget that every project's CI on the PC shares ([HOST-CI-BUDGET.md](../../../../deploy/ci-runner/HOST-CI-BUDGET.md)).
+- **Checkout:** `~/Github/muster`. Workers may run here too (`rex-agent --host debian spawn`).
+- **Builds:** `CARGO_BUILD_JOBS=8`, one workspace build at a time
+  (`pgrep -af 'cargo (test|build|clippy)'` first); the runners' builds share the machine.
+
+## Scratch servers
+
+Tests start their own servers ([Testing](../../../../docs/testing.md#fault-injection)). For anything
+by hand (a measurement, trying a migration, a CLI against a real server), start a scratch
+SurrealDB and `musterd` on the PC:
+
+- **Each in a transient user unit**, so it has its own cgroup and you can stop exactly it:
+  `systemd-run --user --unit=<your-name>-surreal --collect ...`, later
+  `systemctl --user stop <your-name>-surreal`. Stop only units and pids you started.
+- **Ports:** never 7070 or 8000. Pick ports below 32768 that no row of the
+  [ports table](../../../../deploy/ci-runner/HOST-CI-BUDGET.md#ports) gives to anything on the
+  host's network, outside Muster's test block (23000 to 24499, which tests take at random), and
+  free now (`ss -ltn`). A `musterd` that the Mac must reach binds the PC's tailnet address on
+  such a port; otherwise bind `127.0.0.1`.
+- **Data and config in a temporary directory**, with SurrealDB's flags and memory settings as
+  in [Muster without Rex](../../../../docs/without-rex.md#a-quick-start-on-one-machine), its own
+  passwords and machine token, and SurrealDB 4.0.1 (`~/.local/opt/surreal-4.0.1/surreal` on the PC).
+- **Point a CLI at it** with its own config directory: `XDG_CONFIG_HOME=<dir> muster status`,
+  with `<dir>/muster/config.toml` and the token beside it. `rex-agent` takes another `muster`
+  through `REX_AGENT_MUSTER`.
+- [The N4 spike](../../../../docs/spikes/n4-memory-and-links.md) ran this way.
+
+## Deploys
+
+Every deploy needs the user's approval for that deploy. From the Mac's main checkout, on an
+up-to-date `main` with a clean tree:
+
+```sh
+cargo xtask deploy --dry-run   # prints the steps, runs none
+cargo xtask deploy
+```
+
+It builds `HEAD` on the Mac and, over SSH, on the PC; on the PC it stops `musterd`, installs
+the binaries in `~/.local/bin`, runs `musterd admin migrate`, starts `musterd` and waits for
+`/readyz`; the Mac's binaries are replaced last ([Install and update](../../../../docs/operations.md#install-and-update)).
+Agents see exit 6 while `musterd` is down; leases outlast it. A failed migration leaves
+`musterd` stopped; a drifted schema exits 78 and the deploy shows the journal.
+
+`cargo xtask deploy` never changes a unit. **A change to a systemd unit** (or another step of
+`install-pc.sh`) needs, once merged, on the PC from an up-to-date checkout:
+
+```sh
+sudo bash deploy/install-pc.sh --skip-runners --dry-run
+sudo bash deploy/install-pc.sh --skip-runners
+```
+
+The user types these: give them the commands, never run `sudo` yourself.

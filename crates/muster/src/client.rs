@@ -237,6 +237,29 @@ impl Client {
         interpret_ndjson::<T>(&self.exchange(&request)?)
     }
 
+    /// `GET /metrics`: the Prometheus text `musterd` serves outside `/v1` and its
+    /// contract, behind the same machine token (docs/operations.md, "Metrics"). The UI
+    /// reads it; no command does. Its version headers aren't checked, since it is
+    /// outside `/v1`.
+    ///
+    /// # Errors
+    /// [`ClientError`]: a problem or a status from the server, or no answer before the
+    /// deadline.
+    pub fn read_metrics(&self) -> Result<String, ClientError> {
+        let request = Prepared {
+            method: Method::Get,
+            uri: format!("{}/metrics", self.origin()),
+            accept: "text/plain",
+            body: None,
+            key: None,
+        };
+        let reply = self.exchange(&request)?;
+        if !(200..300).contains(&reply.status) {
+            return error_reply(&reply);
+        }
+        Ok(String::from_utf8_lossy(&reply.body).into_owned())
+    }
+
     /// A write with a JSON `body`, and its answer. It takes a new idempotency key,
     /// which every retry of this write repeats.
     ///

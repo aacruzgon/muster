@@ -77,6 +77,18 @@ flate2 = "1.1.11"
 # HTTPS reverse proxy in front of `token` mode; no native-tls or OpenSSL.
 ureq = { version = "3.5.2", default-features = false, features = ["json", "rustls", "platform-verifier"] }
 
+# The UI (`muster-ui`, roadmap U1): the cell grid ratatui's core draws, vello_cpu for the
+# pixels (the spike's renderer, docs/spikes/ui-kitty-pane.md), skrifa for the bundled font's
+# glyph ids in the headless PNGs, png for those files, and zlib and base64 for kitty images
+# sent inline. `rustix`'s `termios` for raw mode and the pane's size is turned on in the
+# crate's own manifest.
+ratatui-core = "0.1.2"
+vello_cpu = { version = "0.4.0", default-features = false, features = ["std", "text", "u8_pipeline"] }
+skrifa = "0.49.0"
+png = "0.18.1"
+miniz_oxide = "0.9.1"
+base64 = "0.23.1"
+
 # Tests.
 proptest = "1.12.0"
 insta = "1.49.0"

@@ -1,0 +1,346 @@
+<svg xmlns="http://www.w3.org/2000/svg" class="mw" viewBox="0 0 2496 2585" width="2496" height="2585" role="img" aria-label="10 Later: a decision card and the delegation contract">
+<title>10 Later: a decision card and the delegation contract</title>
+<style>
+.mw{--bg:#e9e8e4;--pane:#fbfbf9;--panel:#f2f2ef;--panel2:#e8e8e4;--line:#d7d6d0;--line2:#b4b3ac;
+--fg:#1c1e22;--fg2:#5a5e66;--fg3:#999ca3;--you:#4f46e5;--you-bg:#ebeaff;--alarm:#c4282a;--alarm-bg:#fde8e8;
+--warn:#a87400;--warn-bg:#fbf1d6;--agent:#0a7a74;--agent-bg:#dff3f1;--ann:#d6336c;--ann-bg:#ffe3ee;--hover:#1c1e22;
+--sel:#dcdcd6;--white:#ffffff}
+@media (prefers-color-scheme: dark){.mw{--bg:#0d0e11;--pane:#16171b;--panel:#1d1f24;--panel2:#24262c;--line:#2c2f36;--line2:#454952;
+--fg:#e7e8eb;--fg2:#a6aab3;--fg3:#6c717b;--you:#9b95ff;--you-bg:#26244a;--alarm:#ff6b6b;--alarm-bg:#3a1c1e;
+--warn:#e7b43f;--warn-bg:#352a12;--agent:#43c9c0;--agent-bg:#123230;--ann:#ff7aa8;--ann-bg:#3a1a27;--hover:#ffffff;
+--sel:#2d3037;--white:#16171b}}
+[data-theme=light] .mw{--bg:#e9e8e4;--pane:#fbfbf9;--panel:#f2f2ef;--panel2:#e8e8e4;--line:#d7d6d0;--line2:#b4b3ac;
+--fg:#1c1e22;--fg2:#5a5e66;--fg3:#999ca3;--you:#4f46e5;--you-bg:#ebeaff;--alarm:#c4282a;--alarm-bg:#fde8e8;
+--warn:#a87400;--warn-bg:#fbf1d6;--agent:#0a7a74;--agent-bg:#dff3f1;--ann:#d6336c;--ann-bg:#ffe3ee;--hover:#1c1e22;
+--sel:#dcdcd6;--white:#ffffff}
+[data-theme=dark] .mw{--bg:#0d0e11;--pane:#16171b;--panel:#1d1f24;--panel2:#24262c;--line:#2c2f36;--line2:#454952;
+--fg:#e7e8eb;--fg2:#a6aab3;--fg3:#6c717b;--you:#9b95ff;--you-bg:#26244a;--alarm:#ff6b6b;--alarm-bg:#3a1c1e;
+--warn:#e7b43f;--warn-bg:#352a12;--agent:#43c9c0;--agent-bg:#123230;--ann:#ff7aa8;--ann-bg:#3a1a27;--hover:#ffffff;
+--sel:#2d3037;--white:#16171b}
+.mw text{white-space:pre}
+.mw .m{font-family:ui-monospace,"SF Mono",SFMono-Regular,Menlo,Consolas,monospace;font-size:23px}
+.mw .s{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Helvetica Neue",Arial,sans-serif}
+.mw .b{font-weight:650}
+.mw .i{font-style:italic}
+.mw .fg{fill:var(--fg)}.mw .fg2{fill:var(--fg2)}.mw .fg3{fill:var(--fg3)}
+.mw .you{fill:var(--you)}.mw .alarm{fill:var(--alarm)}.mw .warn{fill:var(--warn)}.mw .agent{fill:var(--agent)}
+.mw .ann{fill:var(--ann)}.mw .wh{fill:var(--white)}
+</style>
+<defs><marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--fg2)"/></marker><marker id="arrd" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--fg)"/></marker><marker id="arra" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--agent)"/></marker><marker id="arry" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--you)"/></marker></defs>
+<rect x="0" y="0" width="2496" height="2585" fill="var(--bg)"/>
+<text x="48" y="70" class="s fg3" style="font-size:30px;font-weight:600;letter-spacing:2px">MUSTER UI · WIREFRAME 10</text>
+<text x="48" y="118" class="s fg" style="font-size:44px;font-weight:700">Later: a decision card and the delegation contract</text>
+<text x="48" y="154" class="s fg2" style="font-size:26px">Novel concept, beyond read-only. How the human answers what only they can decide, and the contract that says what that is.</text>
+<text x="2448" y="158" class="s fg3" text-anchor="end" style="font-size:20px">Rex pane · 2400×1600 px · 171×57 cells of 14×28 px</text>
+<rect x="47" y="169" width="2402" height="1602" rx="6" fill="var(--pane)" stroke="var(--line2)" stroke-width="2"/>
+<svg x="48" y="170" width="2400" height="1600" viewBox="0 0 2400 1600" overflow="hidden">
+<rect x="0.0" y="0.0" width="2394.0" height="28.0" rx="0" fill="var(--panel)"/>
+<text x="14.0" y="20.0" class="m fg b" text-anchor="start">muster</text>
+<text x="126.0" y="20.0" class="m fg2" text-anchor="start">all projects</text>
+<rect x="322.0" y="0.0" width="168.0" height="28.0" rx="0" fill="var(--pane)"/>
+<line x1="322.0" y1="26.0" x2="490.0" y2="26.0" stroke="var(--fg)" stroke-width="3" stroke-linecap="butt"/>
+<text x="336.0" y="20.0" class="m fg b" text-anchor="start">1 Overview</text>
+<text x="518.0" y="20.0" class="m fg2" text-anchor="start">2 Graph</text>
+<text x="658.0" y="20.0" class="m fg2" text-anchor="start">3 Agents</text>
+<text x="812.0" y="20.0" class="m fg2" text-anchor="start">4 Inbox</text>
+<text x="952.0" y="20.0" class="m fg2" text-anchor="start">5 Health</text>
+<text x="1106.0" y="20.0" class="m fg2" text-anchor="start">6 Debrief</text>
+<text x="2100.0" y="20.0" class="m fg2" text-anchor="start">live · 2 s  17:42:08</text>
+<circle cx="2079.0" cy="14.0" r="4.095" fill="var(--fg2)"/>
+<rect x="0.0" y="1568.0" width="2394.0" height="28.0" rx="0" fill="var(--panel)"/>
+<rect x="14.0" y="1571.0" width="98.0" height="22.0" rx="4" fill="var(--panel2)" stroke="var(--line2)" stroke-width="1"/>
+<text x="28.0" y="1588.0" class="m fg" text-anchor="start">a b c</text>
+<text x="126.0" y="1588.0" class="m fg2" text-anchor="start">choose</text>
+<rect x="252.0" y="1571.0" width="42.0" height="22.0" rx="4" fill="var(--panel2)" stroke="var(--line2)" stroke-width="1"/>
+<text x="266.0" y="1588.0" class="m fg" text-anchor="start">o</text>
+<text x="308.0" y="1588.0" class="m fg2" text-anchor="start">other…</text>
+<rect x="434.0" y="1571.0" width="42.0" height="22.0" rx="4" fill="var(--panel2)" stroke="var(--line2)" stroke-width="1"/>
+<text x="448.0" y="1588.0" class="m fg" text-anchor="start">n</text>
+<text x="490.0" y="1588.0" class="m fg2" text-anchor="start">not mine</text>
+<rect x="644.0" y="1571.0" width="42.0" height="22.0" rx="4" fill="var(--panel2)" stroke="var(--line2)" stroke-width="1"/>
+<text x="658.0" y="1588.0" class="m fg" text-anchor="start">h</text>
+<text x="700.0" y="1588.0" class="m fg2" text-anchor="start">snooze to activity</text>
+<rect x="994.0" y="1571.0" width="42.0" height="22.0" rx="4" fill="var(--panel2)" stroke="var(--line2)" stroke-width="1"/>
+<text x="1008.0" y="1588.0" class="m fg" text-anchor="start">⏎</text>
+<text x="1050.0" y="1588.0" class="m fg2" text-anchor="start">evidence</text>
+<rect x="1204.0" y="1571.0" width="70.0" height="22.0" rx="4" fill="var(--panel2)" stroke="var(--line2)" stroke-width="1"/>
+<text x="1218.0" y="1588.0" class="m fg" text-anchor="start">esc</text>
+<text x="1288.0" y="1588.0" class="m fg2" text-anchor="start">close</text>
+<text x="2086.0" y="1588.0" class="m agent" text-anchor="start">@inbox/mac:human#2011</text>
+<text x="2044.0" y="1588.0" class="m fg3" text-anchor="start">at</text>
+<rect x="14.0" y="45.0" width="196.0" height="22.0" rx="5" fill="var(--you)"/>
+<polygon points="26.6,48.7 33.9,56.0 26.6,63.3 19.3,56.0" fill="var(--white)"/>
+<text x="33.6" y="62.0" class="m wh b" text-anchor="start"> 2 need you </text>
+<text x="280.0" y="62.0" class="m fg" text-anchor="start">decision 1 of 2</text>
+<text x="490.0" y="62.0" class="m fg3" text-anchor="start">   later: muster ask / answer, writes from the UI</text>
+<rect x="0.0" y="84.0" width="2394.0" height="1484.0" rx="0" fill="var(--panel)" opacity="0.6"/>
+<rect x="30.0" y="110.8" width="1412.0" height="1444.8" rx="14" fill="var(--line)" opacity="0.7"/>
+<rect x="22.0" y="100.8" width="1412.0" height="1444.8" rx="14" fill="var(--pane)" stroke="var(--you)" stroke-width="2.5"/>
+<rect x="22.0" y="100.8" width="1412.0" height="10.0" rx="5" fill="var(--you)"/>
+<polygon points="49.0,132.2 59.6,142.8 49.0,153.4 38.4,142.8" fill="var(--you)"/>
+<text x="70.0" y="148.8" class="m you b" text-anchor="start">DECISION</text>
+<text x="182.0" y="148.8" class="m fg" text-anchor="start">  mus-61 · D3: reaper, cleanup, clock guard, real store</text>
+<text x="1218.0" y="148.8" class="m you" text-anchor="start">waiting 26 m</text>
+<text x="70.0" y="179.6" class="m fg3" text-anchor="start">asked by </text>
+<text x="196.0" y="179.6" class="m fg" text-anchor="start">debian:pr59-audit-2</text>
+<text x="462.0" y="179.6" class="m fg3" text-anchor="start"> · relayed by </text>
+<text x="658.0" y="179.6" class="m agent" text-anchor="start">mac:alancruz-ad</text>
+<text x="868.0" y="179.6" class="m fg3" text-anchor="start"> · why you: contract row 5 →</text>
+<text x="42.0" y="229.6" class="s fg" text-anchor="start" style="font-size:40px;font-weight:700;">Which read_password do the docs call for?</text>
+<text x="42.0" y="283.2" class="m fg2" text-anchor="start">D3 (PR #59) strips every trailing newline from musterd.pass. D5 (PR #61) drops one \n or</text>
+<text x="42.0" y="311.2" class="m fg2" text-anchor="start">\r\n and refuses more. Both read the same file; operations.md says only where it lives.</text>
+<text x="42.0" y="339.2" class="m fg2" text-anchor="start">The two PRs must agree before either merges.</text>
+<circle cx="1418.0" cy="142.8" r="17" fill="var(--ann)"/>
+<text x="1418.0" y="150.3" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700;">1</text>
+<text x="42.0" y="395.2" class="m fg2 b" text-anchor="start">OPTIONS</text>
+<text x="154.0" y="395.2" class="m fg3" text-anchor="start">proposed by the auditor · with what happens next</text>
+<line x1="840.0" y1="389.2" x2="1414.0" y2="389.2" stroke="var(--line)" stroke-width="1.5" stroke-linecap="butt"/>
+<rect x="34.0" y="414.0" width="1388.0" height="132.0" rx="8" fill="var(--pane)" stroke="var(--line2)" stroke-width="1.2"/>
+<rect x="42.0" y="421.0" width="42.0" height="26.0" rx="4" fill="var(--panel2)" stroke="var(--line2)" stroke-width="1"/>
+<text x="56.0" y="440.0" class="m fg b" text-anchor="start">a</text>
+<text x="112.0" y="440.0" class="m fg b" text-anchor="start">Strip every trailing newline (D3&#x27;s rule)</text>
+<text x="112.0" y="473.6" class="m fg2" text-anchor="start">tolerant of editors that add a newline; a password that ends in a newline</text>
+<text x="112.0" y="501.6" class="m fg2" text-anchor="start">can&#x27;t be expressed (none does today)</text>
+<text x="112.0" y="529.6" class="m fg3" text-anchor="start">next: D5 changes read_password, 1 test (~20 min), re-audit, both merge</text>
+<rect x="34.0" y="556.8" width="1388.0" height="132.0" rx="8" fill="var(--you-bg)" stroke="var(--you)" stroke-width="2"/>
+<rect x="42.0" y="563.8" width="42.0" height="26.0" rx="4" fill="var(--panel2)" stroke="var(--line2)" stroke-width="1"/>
+<text x="56.0" y="582.8" class="m fg b" text-anchor="start">b</text>
+<text x="112.0" y="582.8" class="m fg b" text-anchor="start">Drop one newline, refuse more (D5&#x27;s rule)</text>
+<rect x="1184.0" y="563.8" width="191.4" height="26.0" rx="13.0" fill="var(--you)"/>
+<text x="1279.7" y="582.9" class="s wh" text-anchor="middle" style="font-size:17px;">auditor recommends</text>
+<text x="112.0" y="616.4" class="m fg2" text-anchor="start">catches a file written twice or padded by mistake; matches how</text>
+<text x="112.0" y="644.4" class="m fg2" text-anchor="start">systemd&#x27;s LoadCredential= passes the file through unchanged</text>
+<text x="112.0" y="672.4" class="m fg3" text-anchor="start">next: D3 changes read_password, 1 test (~15 min), re-audit, both merge</text>
+<rect x="34.0" y="699.6" width="1388.0" height="104.0" rx="8" fill="var(--pane)" stroke="var(--line2)" stroke-width="1.2"/>
+<rect x="42.0" y="706.6" width="42.0" height="26.0" rx="4" fill="var(--panel2)" stroke="var(--line2)" stroke-width="1"/>
+<text x="56.0" y="725.6" class="m fg b" text-anchor="start">c</text>
+<text x="112.0" y="725.6" class="m fg b" text-anchor="start">Other…</text>
+<text x="112.0" y="759.2" class="m fg2" text-anchor="start">write your own rule; the auditor checks both PRs against it</text>
+<text x="112.0" y="787.2" class="m fg3" text-anchor="start">next: as written</text>
+<circle cx="1418.0" cy="389.2" r="17" fill="var(--ann)"/>
+<text x="1418.0" y="396.7" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700;">2</text>
+<text x="42.0" y="904.8" class="m fg2 b" text-anchor="start">IF YOU DON&#x27;T ANSWER</text>
+<line x1="322.0" y1="898.8" x2="1414.0" y2="898.8" stroke="var(--line)" stroke-width="1.5" stroke-linecap="butt"/>
+<text x="42.0" y="944.0" class="m fg" text-anchor="start">by 18:30 </text>
+<text x="168.0" y="944.0" class="m fg2" text-anchor="start">the orchestrator parks mus-61 and moves pr59-audit-2 to mus-63;</text>
+<text x="42.0" y="972.0" class="m fg2" text-anchor="start">nothing merges. </text>
+<text x="266.0" y="972.0" class="m fg3" text-anchor="start">Cost of waiting: </text>
+<text x="504.0" y="972.0" class="m fg" text-anchor="start">2 PRs held · 0 workers idle · 0 tasks miss a date</text>
+<text x="42.0" y="1005.6" class="m fg3" text-anchor="start">the orchestrator will not choose for you: row 5 says a design choice the docs don&#x27;t settle is yours</text>
+<circle cx="1418.0" cy="898.8" r="17" fill="var(--ann)"/>
+<text x="1418.0" y="906.3" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700;">3</text>
+<text x="42.0" y="1067.2" class="m fg2 b" text-anchor="start">EVIDENCE</text>
+<text x="168.0" y="1067.2" class="m fg3" text-anchor="start">⏎ opens each</text>
+<line x1="350.0" y1="1061.2" x2="1414.0" y2="1061.2" stroke="var(--line)" stroke-width="1.5" stroke-linecap="butt"/>
+<text x="42.0" y="1106.4" class="m agent" text-anchor="start">@mus-61.notes#F4                  </text>
+<text x="518.0" y="1106.4" class="m fg2" text-anchor="start">the auditor&#x27;s finding, with both functions quoted</text>
+<text x="42.0" y="1138.6" class="m agent" text-anchor="start">docs/operations.md#configuration  </text>
+<text x="518.0" y="1138.6" class="m fg2" text-anchor="start">where the password file is described; no rule given</text>
+<text x="42.0" y="1170.8" class="m agent" text-anchor="start">systemd.exec(5) LoadCredential=   </text>
+<text x="518.0" y="1170.8" class="m fg2" text-anchor="start">passes the file&#x27;s bytes unchanged (live link)</text>
+<text x="42.0" y="1203.0" class="m agent" text-anchor="start">@mus-63                           </text>
+<text x="518.0" y="1203.0" class="m fg2" text-anchor="start">D5&#x27;s audit, waiting on this answer</text>
+<text x="42.0" y="1252.0" class="m fg2 b" text-anchor="start">ANSWER</text>
+<text x="140.0" y="1252.0" class="m fg3" text-anchor="start">later: a write from the UI; v1 shows the command</text>
+<line x1="826.0" y1="1246.0" x2="1414.0" y2="1246.0" stroke="var(--line)" stroke-width="1.5" stroke-linecap="butt"/>
+<rect x="42.0" y="1271.2" width="180.0" height="42.0" rx="8" fill="var(--pane)" stroke="var(--line2)" stroke-width="1.6"/>
+<text x="132.0" y="1299.2" class="s fg" text-anchor="middle" style="font-size:20px;font-weight:650;">a  strip all</text>
+<rect x="236.0" y="1271.2" width="324.0" height="42.0" rx="8" fill="var(--you)" stroke="var(--you)" stroke-width="1.6"/>
+<text x="398.0" y="1299.2" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:650;">b  drop one, refuse more</text>
+<rect x="574.0" y="1271.2" width="144.0" height="42.0" rx="8" fill="var(--pane)" stroke="var(--line2)" stroke-width="1.6"/>
+<text x="646.0" y="1299.2" class="s fg" text-anchor="middle" style="font-size:20px;font-weight:650;">c  other…</text>
+<rect x="732.0" y="1271.2" width="168.0" height="42.0" rx="8" fill="var(--pane)" stroke="var(--line2)" stroke-width="1.6"/>
+<text x="816.0" y="1299.2" class="s fg" text-anchor="middle" style="font-size:20px;font-weight:650;">n  not mine</text>
+<rect x="914.0" y="1271.2" width="288.0" height="42.0" rx="8" fill="var(--pane)" stroke="var(--line2)" stroke-width="1.6"/>
+<text x="1058.0" y="1299.2" class="s fg" text-anchor="middle" style="font-size:20px;font-weight:650;">h  snooze to activity</text>
+<text x="42.0" y="1352.8" class="m fg3" text-anchor="start">$ </text>
+<text x="70.0" y="1352.8" class="m fg" text-anchor="start">muster answer mus-61 --choice b --note &quot;match LoadCredential; refuse padding&quot;</text>
+<text x="42.0" y="1386.4" class="m fg3" text-anchor="start">goes to </text>
+<text x="154.0" y="1386.4" class="m fg" text-anchor="start">debian:pr59-audit-2</text>
+<text x="420.0" y="1386.4" class="m fg3" text-anchor="start"> as an </text>
+<text x="518.0" y="1386.4" class="m fg" text-anchor="start">answered</text>
+<text x="630.0" y="1386.4" class="m fg3" text-anchor="start"> notice; the orchestrator also files</text>
+<text x="42.0" y="1414.4" class="m fg" text-anchor="start">mus-102 </text>
+<text x="154.0" y="1414.4" class="m fg2" text-anchor="start">‘state read_password&#x27;s rule in operations.md’</text>
+<text x="784.0" y="1414.4" class="m fg3" text-anchor="start"> so the docs settle it next time</text>
+<text x="42.0" y="1453.6" class="m fg b" text-anchor="start">n</text>
+<text x="56.0" y="1453.6" class="m fg3" text-anchor="start"> (not mine) hands it back to the orchestrator and adds a vote to change row 5</text>
+<circle cx="1418.0" cy="1246.0" r="17" fill="var(--ann)"/>
+<text x="1418.0" y="1253.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700;">4</text>
+<rect x="1496.0" y="100.8" width="898.0" height="1444.8" rx="12" fill="var(--pane)" stroke="var(--line2)" stroke-width="1.5"/>
+<text x="1512.0" y="148.8" class="m fg2 b" text-anchor="start">DELEGATION CONTRACT</text>
+<text x="1792.0" y="148.8" class="m fg3" text-anchor="start">project mus</text>
+<line x1="1960.0" y1="142.8" x2="2380.0" y2="142.8" stroke="var(--line)" stroke-width="1.5" stroke-linecap="butt"/>
+<text x="1512.0" y="182.4" class="m fg3" text-anchor="start">what agents may do at each stage (Parasuraman et al.)</text>
+<text x="1932.0" y="227.2" class="m fg2 b" text-anchor="start">see</text>
+<text x="2044.0" y="227.2" class="m fg2 b" text-anchor="start">judge</text>
+<text x="2156.0" y="227.2" class="m fg2 b" text-anchor="start">decide</text>
+<text x="2268.0" y="227.2" class="m fg2 b" text-anchor="start">act</text>
+<line x1="1512.0" y1="235.2" x2="2380.0" y2="235.2" stroke="var(--line2)" stroke-width="1.2" stroke-linecap="butt"/>
+<text x="1512.0" y="269.2" class="m fg2" text-anchor="start">claim the next ready task</text>
+<text x="1932.0" y="269.2" class="m fg" text-anchor="start">auto</text>
+<text x="2044.0" y="269.2" class="m fg" text-anchor="start">auto</text>
+<text x="2156.0" y="269.2" class="m fg" text-anchor="start">auto</text>
+<text x="2268.0" y="269.2" class="m fg" text-anchor="start">auto</text>
+<text x="1512.0" y="307.0" class="m fg2" text-anchor="start">respawn a dead worker</text>
+<text x="1932.0" y="307.0" class="m fg" text-anchor="start">auto</text>
+<text x="2044.0" y="307.0" class="m fg" text-anchor="start">auto</text>
+<text x="2156.0" y="307.0" class="m fg" text-anchor="start">auto</text>
+<text x="2268.0" y="307.0" class="m fg" text-anchor="start">tell</text>
+<text x="1512.0" y="344.8" class="m fg2" text-anchor="start">take a task back</text>
+<text x="1932.0" y="344.8" class="m fg" text-anchor="start">auto</text>
+<text x="2044.0" y="344.8" class="m fg" text-anchor="start">auto</text>
+<text x="2156.0" y="344.8" class="m fg" text-anchor="start">tell</text>
+<text x="2268.0" y="344.8" class="m fg" text-anchor="start">tell</text>
+<text x="1512.0" y="382.6" class="m fg2" text-anchor="start">merge (CI + audit pass)</text>
+<text x="1932.0" y="382.6" class="m fg" text-anchor="start">auto</text>
+<text x="2044.0" y="382.6" class="m fg" text-anchor="start">auto</text>
+<text x="2156.0" y="382.6" class="m fg" text-anchor="start">auto</text>
+<text x="2268.0" y="382.6" class="m fg" text-anchor="start">tell</text>
+<text x="1512.0" y="420.4" class="m fg2" text-anchor="start">create tasks (triage)</text>
+<text x="1932.0" y="420.4" class="m fg" text-anchor="start">auto</text>
+<text x="2044.0" y="420.4" class="m fg" text-anchor="start">auto</text>
+<text x="2156.0" y="420.4" class="m you b" text-anchor="start">ask</text>
+<text x="2268.0" y="420.4" class="m you b" text-anchor="start">ask</text>
+<text x="1512.0" y="458.2" class="m fg2" text-anchor="start">contract change (K)</text>
+<text x="1932.0" y="458.2" class="m fg" text-anchor="start">auto</text>
+<text x="2044.0" y="458.2" class="m fg" text-anchor="start">auto</text>
+<text x="2156.0" y="458.2" class="m you b" text-anchor="start">ask</text>
+<text x="2268.0" y="458.2" class="m you b" text-anchor="start">you</text>
+<rect x="1504.0" y="472.0" width="884.0" height="36.0" rx="5" fill="var(--you-bg)"/>
+<circle cx="1486.0" cy="490.0" r="17" fill="var(--ann)"/>
+<text x="1486.0" y="497.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700;">5</text>
+<text x="1512.0" y="496.0" class="m fg" text-anchor="start">unsettled design choice</text>
+<text x="1932.0" y="496.0" class="m fg" text-anchor="start">auto</text>
+<text x="2044.0" y="496.0" class="m fg" text-anchor="start">auto</text>
+<text x="2156.0" y="496.0" class="m you b" text-anchor="start">ask</text>
+<text x="2268.0" y="496.0" class="m you b" text-anchor="start">you</text>
+<text x="1512.0" y="533.8" class="m fg2" text-anchor="start">close an epic</text>
+<text x="1932.0" y="533.8" class="m fg" text-anchor="start">auto</text>
+<text x="2044.0" y="533.8" class="m fg" text-anchor="start">auto</text>
+<text x="2156.0" y="533.8" class="m fg" text-anchor="start">tell</text>
+<text x="2268.0" y="533.8" class="m fg" text-anchor="start">tell</text>
+<text x="1512.0" y="571.6" class="m fg2" text-anchor="start">change a budget</text>
+<text x="1932.0" y="571.6" class="m fg" text-anchor="start">auto</text>
+<text x="2044.0" y="571.6" class="m fg" text-anchor="start">auto</text>
+<text x="2156.0" y="571.6" class="m you b" text-anchor="start">ask</text>
+<text x="2268.0" y="571.6" class="m you b" text-anchor="start">you</text>
+<text x="1512.0" y="609.4" class="m fg2" text-anchor="start">force-push, delete branch</text>
+<text x="1932.0" y="609.4" class="m alarm" text-anchor="start">never</text>
+<text x="2044.0" y="609.4" class="m alarm" text-anchor="start">never</text>
+<text x="2156.0" y="609.4" class="m alarm" text-anchor="start">never</text>
+<text x="2268.0" y="609.4" class="m alarm" text-anchor="start">never</text>
+<text x="1512.0" y="697.6" class="m fg" text-anchor="start">auto</text>
+<text x="1568.0" y="697.6" class="m fg3" text-anchor="start"> does it · </text>
+<text x="1722.0" y="697.6" class="m fg" text-anchor="start">tell</text>
+<text x="1778.0" y="697.6" class="m fg3" text-anchor="start"> does, then tells · </text>
+<text x="2058.0" y="697.6" class="m you" text-anchor="start">ask</text>
+<text x="2100.0" y="697.6" class="m fg3" text-anchor="start"> proposes, waits</text>
+<text x="1512.0" y="725.6" class="m you" text-anchor="start">you</text>
+<text x="1554.0" y="725.6" class="m fg3" text-anchor="start"> only you · </text>
+<text x="1722.0" y="725.6" class="m alarm" text-anchor="start">never</text>
+<text x="1792.0" y="725.6" class="m fg3" text-anchor="start"> no agent, ever</text>
+<circle cx="2382.0" cy="142.8" r="17" fill="var(--ann)"/>
+<text x="2382.0" y="150.3" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700;">6</text>
+<text x="1512.0" y="790.0" class="m fg2 b" text-anchor="start">ROLES</text>
+<text x="1596.0" y="790.0" class="m fg3" text-anchor="start">Feng et al.&#x27;s levels</text>
+<line x1="1890.0" y1="784.0" x2="2380.0" y2="784.0" stroke="var(--line)" stroke-width="1.5" stroke-linecap="butt"/>
+<text x="1512.0" y="832.0" class="m agent" text-anchor="start">mac:alancruz-ad </text>
+<text x="1736.0" y="832.0" class="m fg2" text-anchor="start">collaborator: acts, asks on ‘ask’ rows</text>
+<text x="1512.0" y="865.6" class="m fg" text-anchor="start">workers         </text>
+<text x="1736.0" y="865.6" class="m fg2" text-anchor="start">operator of their own task only</text>
+<text x="1512.0" y="899.2" class="m fg" text-anchor="start">auditors        </text>
+<text x="1736.0" y="899.2" class="m fg2" text-anchor="start">consultant: findings, never merges</text>
+<text x="1512.0" y="932.8" class="m you" text-anchor="start">you             </text>
+<text x="1736.0" y="932.8" class="m fg2" text-anchor="start">approver on ‘you’ rows; observer else</text>
+<text x="1512.0" y="986.0" class="m fg2 b" text-anchor="start">HOW THE CONTRACT IS DOING</text>
+<text x="1876.0" y="986.0" class="m fg3" text-anchor="start">7 days</text>
+<line x1="1974.0" y1="980.0" x2="2380.0" y2="980.0" stroke="var(--line)" stroke-width="1.5" stroke-linecap="butt"/>
+<text x="1512.0" y="1028.0" class="m fg2" text-anchor="start">asks to you</text>
+<text x="1820.0" y="1028.0" class="m fg b" text-anchor="start">6</text>
+<text x="1932.0" y="1028.0" class="m fg3" text-anchor="start">median answer 22 m</text>
+<text x="1512.0" y="1070.0" class="m fg2" text-anchor="start">recommendation taken</text>
+<text x="1820.0" y="1070.0" class="m fg b" text-anchor="start">5 of 6</text>
+<text x="1932.0" y="1070.0" class="m fg3" text-anchor="start"></text>
+<text x="1512.0" y="1112.0" class="m fg2" text-anchor="start">‘not mine’</text>
+<text x="1820.0" y="1112.0" class="m fg b" text-anchor="start">1</text>
+<text x="1932.0" y="1112.0" class="m fg3" text-anchor="start">row: close an epic → now tell</text>
+<text x="1512.0" y="1154.0" class="m fg2" text-anchor="start">you overrode an auto</text>
+<text x="1820.0" y="1154.0" class="m fg b" text-anchor="start">0</text>
+<text x="1932.0" y="1154.0" class="m fg3" text-anchor="start"></text>
+<text x="1512.0" y="1196.0" class="m fg2" text-anchor="start">you reopened a close</text>
+<text x="1820.0" y="1196.0" class="m fg b" text-anchor="start">1</text>
+<text x="1932.0" y="1196.0" class="m fg3" text-anchor="start">mus-58: audit missed a test</text>
+<text x="1512.0" y="1246.4" class="m fg3" text-anchor="start">the numbers that tell you to delegate more,</text>
+<text x="1512.0" y="1274.4" class="m fg3" text-anchor="start">or less: a contract you can tune, not a dial</text>
+<circle cx="2382.0" cy="980.0" r="17" fill="var(--ann)"/>
+<text x="2382.0" y="987.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700;">7</text>
+<text x="1512.0" y="1336.0" class="m fg2 b" text-anchor="start">WHERE IT LIVES</text>
+<line x1="1722.0" y1="1330.0" x2="2380.0" y2="1330.0" stroke="var(--line)" stroke-width="1.5" stroke-linecap="butt"/>
+<text x="1512.0" y="1375.2" class="m fg3" text-anchor="start">v1: </text>
+<text x="1568.0" y="1375.2" class="m fg2" text-anchor="start">the orchestrator&#x27;s brief and CLAUDE.md;</text>
+<text x="1512.0" y="1403.2" class="m fg2" text-anchor="start">    the UI reads it from a file to explain</text>
+<text x="1512.0" y="1431.2" class="m fg2" text-anchor="start">    ‘why you’. Later: a project setting in</text>
+<text x="1512.0" y="1459.2" class="m fg2" text-anchor="start">    Muster that close gates and asks check</text>
+<circle cx="2382.0" cy="1330.0" r="17" fill="var(--ann)"/>
+<text x="2382.0" y="1337.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700;">8</text>
+</svg>
+<text x="48" y="1846" class="s ann" style="font-size:22px;font-weight:700;letter-spacing:1.5px">NOTES</text>
+<circle cx="65.0" cy="1887" r="17" fill="var(--ann)"/>
+<text x="65.0" y="1894.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700">1</text>
+<text x="98.0" y="1896" class="s fg" style="font-size:26px;font-weight:700">A decision, not a notification</text>
+<text x="98.0" y="1929" class="s fg2" style="font-size:25px">The card names the decision, who asked and who relayed</text>
+<text x="98.0" y="1962" class="s fg2" style="font-size:25px">it, how long it has waited, and why it is the human&#x27;s: a</text>
+<text x="98.0" y="1995" class="s fg2" style="font-size:25px">link to the contract row that reserves it. Context is</text>
+<text x="98.0" y="2028" class="s fg2" style="font-size:25px">short and quoted; the rest is one keystroke away.</text>
+<circle cx="65.0" cy="2095" r="17" fill="var(--ann)"/>
+<text x="65.0" y="2102.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700">2</text>
+<text x="98.0" y="2104" class="s fg" style="font-size:26px;font-weight:700">Options with consequences</text>
+<text x="98.0" y="2137" class="s fg2" style="font-size:25px">The asking agent proposes options, marks its</text>
+<text x="98.0" y="2170" class="s fg2" style="font-size:25px">recommendation, and says what happens next for each, so</text>
+<text x="98.0" y="2203" class="s fg2" style="font-size:25px">the human chooses between outcomes, not between</text>
+<text x="98.0" y="2236" class="s fg2" style="font-size:25px">functions. ‘Other…’ is always there (Cocoa, Magentic-UI:</text>
+<text x="98.0" y="2269" class="s fg2" style="font-size:25px">co-planning).</text>
+<circle cx="65.0" cy="2336" r="17" fill="var(--ann)"/>
+<text x="65.0" y="2343.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700">3</text>
+<text x="98.0" y="2345" class="s fg" style="font-size:26px;font-weight:700">The default and the cost of waiting</text>
+<text x="98.0" y="2378" class="s fg2" style="font-size:25px">Horvitz&#x27;s expected-utility framing made visible: what the</text>
+<text x="98.0" y="2411" class="s fg2" style="font-size:25px">system does if nobody answers, by when, and what waiting</text>
+<text x="98.0" y="2444" class="s fg2" style="font-size:25px">costs. Here the orchestrator will not decide, because the</text>
+<text x="98.0" y="2477" class="s fg2" style="font-size:25px">contract forbids it; it parks the work instead.</text>
+<circle cx="881.0" cy="1887" r="17" fill="var(--ann)"/>
+<text x="881.0" y="1894.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700">4</text>
+<text x="914.0" y="1896" class="s fg" style="font-size:26px;font-weight:700">Answer, or hand it back</text>
+<text x="914.0" y="1929" class="s fg2" style="font-size:25px">Choices are one key. ‘Not mine’ returns it to the</text>
+<text x="914.0" y="1962" class="s fg2" style="font-size:25px">orchestrator and counts as a vote to change the contract.</text>
+<text x="914.0" y="1995" class="s fg2" style="font-size:25px">The answer reaches the asker as an answered notice (the</text>
+<text x="914.0" y="2028" class="s fg2" style="font-size:25px">roadmap&#x27;s muster ask / answer); the docs gap becomes a</text>
+<text x="914.0" y="2061" class="s fg2" style="font-size:25px">task.</text>
+<circle cx="881.0" cy="2128" r="17" fill="var(--ann)"/>
+<text x="881.0" y="2135.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700">5</text>
+<text x="914.0" y="2137" class="s fg" style="font-size:26px;font-weight:700">Why it is yours</text>
+<text x="914.0" y="2170" class="s fg2" style="font-size:25px">The row that reserved this decision is highlighted:</text>
+<text x="914.0" y="2203" class="s fg2" style="font-size:25px">agents may see and judge, may propose, but only the human</text>
+<text x="914.0" y="2236" class="s fg2" style="font-size:25px">decides design choices the docs don&#x27;t settle.</text>
+<circle cx="881.0" cy="2303" r="17" fill="var(--ann)"/>
+<text x="881.0" y="2310.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700">6</text>
+<text x="914.0" y="2312" class="s fg" style="font-size:26px;font-weight:700">The delegation contract</text>
+<text x="914.0" y="2345" class="s fg2" style="font-size:25px">Levels of automation per stage (see, judge, decide, act)</text>
+<text x="914.0" y="2378" class="s fg2" style="font-size:25px">for each class of action, per project. auto, tell, ask,</text>
+<text x="914.0" y="2411" class="s fg2" style="font-size:25px">you, never: five words instead of a 10-point scale. The</text>
+<text x="914.0" y="2444" class="s fg2" style="font-size:25px">orchestrator&#x27;s rules today, made visible and checkable.</text>
+<circle cx="1697.0" cy="1887" r="17" fill="var(--ann)"/>
+<text x="1697.0" y="1894.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700">7</text>
+<text x="1730.0" y="1896" class="s fg" style="font-size:26px;font-weight:700">Tuning the contract with evidence</text>
+<text x="1730.0" y="1929" class="s fg2" style="font-size:25px">How often the human was asked, how often the</text>
+<text x="1730.0" y="1962" class="s fg2" style="font-size:25px">recommendation was taken, ‘not mine’ votes, overrides and</text>
+<text x="1730.0" y="1995" class="s fg2" style="font-size:25px">reopened closes. Low override and high acceptance argue</text>
+<text x="1730.0" y="2028" class="s fg2" style="font-size:25px">for more autonomy; reopened closes argue for less.</text>
+<circle cx="1697.0" cy="2095" r="17" fill="var(--ann)"/>
+<text x="1697.0" y="2102.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700">8</text>
+<text x="1730.0" y="2104" class="s fg" style="font-size:26px;font-weight:700">v1 and later</text>
+<text x="1730.0" y="2137" class="s fg2" style="font-size:25px">In v1 the contract is the orchestrator&#x27;s existing rules,</text>
+<text x="1730.0" y="2170" class="s fg2" style="font-size:25px">read by the UI to explain ‘why you’. Writing an answer</text>
+<text x="1730.0" y="2203" class="s fg2" style="font-size:25px">from the UI, and Muster enforcing the contract through</text>
+<text x="1730.0" y="2236" class="s fg2" style="font-size:25px">close gates and asks, are later.</text>
+</svg>
