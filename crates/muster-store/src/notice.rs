@@ -502,13 +502,11 @@ pub(crate) async fn pending_pushes(
     store
         .read(|tx| async move {
             let result = async {
-                let after_id = match after {
-                    Some((agent, number)) => notice_record(agent, *number)?,
-                    None => {
-                        let key: Array =
-                            vec![Value::String(String::new()), 0_i64.into_value()].into();
-                        RecordId::new("notice", key)
-                    }
+                let after_id = if let Some((agent, number)) = after {
+                    notice_record(agent, *number)?
+                } else {
+                    let key: Array = vec![Value::String(String::new()), 0_i64.into_value()].into();
+                    RecordId::new("notice", key)
                 };
                 let mut res = tx
                     .run(
