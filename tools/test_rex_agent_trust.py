@@ -171,8 +171,12 @@ class FakeRex:
             if key == "enter":
                 self.screens = [NO_PROMPT]
                 self.pos = 0
-                with open(os.path.join(self.d, "hook-prompt.json"), "w") as f:
+                hook = os.path.join(self.d, "hook-prompt.json")
+                with open(hook, "w") as f:
                     f.write("{}")
+                # A real prompt hook fires seconds after trust-watch starts; a file system's
+                # coarse clock could date this one before it (seen on CI's Linux runner).
+                os.utime(hook, (time.time() + 5, time.time() + 5))
         return argparse.Namespace(returncode=0, stdout=out, stderr="")
 
 
