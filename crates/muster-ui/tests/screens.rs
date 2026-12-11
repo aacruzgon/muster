@@ -2,11 +2,12 @@
 //! narrow form, which is the text twin of `@overview`.
 
 use jiff::tz::TimeZone;
+use muster_ui::canvas::Frame;
 use muster_ui::canvas::{Canvas, Pixels};
 use muster_ui::model::{Attention, Freshness, Model};
 use muster_ui::screens::{self, Screen};
 use muster_ui::snapshot::Snapshot;
-use muster_ui::theme::{Mode, Theme};
+use muster_ui::theme::{Ink, Mode, Style, Theme};
 
 fn fixture(name: &str) -> Snapshot {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -388,4 +389,222 @@ fn a_task_wraps_at_a_reading_measure_on_a_wide_pane() {
         }
         assert!(widest > 100, "the body didn't reach the measure: {widest}");
     }
+}
+
+/// Row `y` of `f` as text, a wide character once: the cell it hides is skipped.
+fn row_text(f: &Frame, y: u16) -> String {
+    let mut out = String::new();
+    let mut skip = 0;
+    for x in 0..f.cells.area.width {
+        if skip > 0 {
+            skip -= 1;
+            continue;
+        }
+        let symbol = f.cells[(x, y)].symbol();
+        skip = muster_ui::canvas::width(symbol).saturating_sub(1);
+        out.push_str(symbol);
+    }
+    out.trim_end().to_owned()
+}
+
+/// The opened task `mus-88` of the task-view fixture, `cols` wide, in `theme`.
+fn task_view(cols: u16, rows: u16, theme: Theme) -> Frame {
+    let s = fixture("task-view");
+    let model = Model::new(&s, s.taken_at, TimeZone::UTC);
+    let mut canvas = Canvas::new(cols, rows, theme, Pixels::Drawn);
+    let id = "mus-88".parse().unwrap();
+    screens::detail::draw(&model, &mut canvas, Screen::Overview, &id, 0);
+    canvas.finish()
+}
+
+/// The first cell at or after the start of `word` in the task's text rows.
+fn cell_of<'f>(f: &'f Frame, word: &str) -> &'f ratatui_core::buffer::Cell {
+    for y in 4..f.cells.area.height - 1 {
+        let mut row = String::new();
+        let mut starts = Vec::new();
+        for x in 0..f.cells.area.width {
+            starts.push((row.len(), x));
+            row.push_str(f.cells[(x, y)].symbol());
+        }
+        if let Some(at) = row.find(word)
+            && let Some((_, x)) = starts.iter().find(|(b, _)| *b == at)
+        {
+            return &f.cells[(*x, y)];
+        }
+    }
+    panic!("{word} isn't in the task's text");
+}
+
+#[test]
+fn the_task_view_is_coloured_when_vivid_and_gray_when_quiet() {
+    for mode in [Mode::Light, Mode::Dark] {
+        let vivid = Theme::new(mode);
+        let f = task_view(160, 80, vivid);
+        let fg = |word: &str| cell_of(&f, word).fg;
+        assert_eq!(fg("status"), vivid.cell(Ink::Key));
+        assert_eq!(fg("priority"), vivid.cell(Ink::Key));
+        assert_eq!(fg("acceptance"), vivid.cell(Ink::Key));
+        assert_eq!(fg("What"), vivid.cell(Ink::Key));
+        assert_eq!(fg("inline"), vivid.cell(Ink::Code));
+        assert_eq!(cell_of(&f, "inline").bg, vivid.cell(Ink::Panel));
+        assert_eq!(fg("src/canvas.rs"), vivid.cell(Ink::Path));
+        assert_eq!(
+            fg("crates/muster-ui/src/markdown.rs"),
+            vivid.cell(Ink::Path)
+        );
+        assert_eq!(fg("the issue"), vivid.cell(Ink::Link));
+        assert_eq!(fg("https://example.com/notes"), vivid.cell(Ink::Link));
+        assert_eq!(fg("mus-91"), vivid.cell(Ink::Link));
+        // Decoration never takes a colour that means something.
+        let meaning = [Ink::You, Ink::Alarm, Ink::Warn, Ink::Agent].map(|i| vivid.cell(i));
+        for y in 4..f.cells.area.height - 1 {
+            for x in 0..f.cells.area.width {
+                let fg = f.cells[(x, y)].fg;
+                assert!(!meaning.contains(&fg), "({x}, {y}) is {fg:?}");
+            }
+        }
+        let quiet = vivid.styled(Style::Quiet);
+        let q = task_view(160, 80, quiet);
+        let fg = |word: &str| cell_of(&q, word).fg;
+        assert_eq!(fg("status"), quiet.cell(Ink::Fg2));
+        assert_eq!(fg("inline"), quiet.cell(Ink::Fg2));
+        assert_eq!(fg("src/canvas.rs"), quiet.cell(Ink::Fg2));
+        assert_eq!(fg("the issue"), quiet.cell(Ink::Fg));
+        assert_eq!(fg("What"), quiet.cell(Ink::Fg));
+        // The words are the same in both styles; only their inks differ.
+        for y in 0..79 {
+            assert_eq!(row_text(&f, y), row_text(&q, y), "row {y}");
+        }
+        let keys = row_text(&f, 79);
+        assert!(keys.contains(" c  colour: vivid"), "{keys}");
+        assert!(row_text(&q, 79).contains(" c  colour: quiet"));
+    }
+}
+
+#[test]
+fn wide_characters_in_a_task_line_up_and_none_is_dropped() {
+    let squash = |s: &str| -> String {
+        s.chars()
+            .filter(|c| !c.is_whitespace() && *c != '│')
+            .collect()
+    };
+    for cols in [36, 48, 64, 100, 160] {
+        let f = task_view(cols, 120, Theme::new(Mode::Light));
+        let rows: Vec<String> = (4..119).map(|y| row_text(&f, y)).collect();
+        for row in &rows {
+            assert!(
+                muster_ui::canvas::width(row) <= usize::from(cols),
+                "{cols}: {row}"
+            );
+        }
+        // The Chinese sentence of the report is wrapped whole, not cut at an edge.
+        let all = squash(&rows.join("\n"));
+        assert!(
+            all.contains("中文的说明：宽字符按显示宽度换行，不会被悄悄截断。"),
+            "{cols}: {all}"
+        );
+        // A table that fits lines up: its rows end at one column.
+        if cols >= 64 {
+            let table: Vec<&String> = rows
+                .iter()
+                .filter(|r| {
+                    ["名前", "日本語", "rocket", "café"]
+                        .iter()
+                        .any(|w| r.contains(w))
+                })
+                .collect();
+            assert_eq!(table.len(), 4, "{cols}: {rows:?}");
+            let ends: Vec<usize> = table
+                .iter()
+                .map(|r| {
+                    let note = r.rfind("  ").map_or(0, |i| i + 2);
+                    muster_ui::canvas::width(&r[..note])
+                })
+                .collect();
+            assert!(ends.windows(2).all(|w| w[0] == w[1]), "{cols}: {table:?}");
+        }
+    }
+}
+
+#[test]
+fn an_opened_tasks_lines_are_laid_out_once_until_something_changes() {
+    let s = fixture("task-view");
+    let id = "mus-88".parse().unwrap();
+    let mut layout = screens::detail::Layout::default();
+    let mut draw = |s: &Snapshot, cols: u16, theme: Theme, scroll: u16| {
+        let model = Model::new(s, s.taken_at, TimeZone::UTC);
+        let mut canvas = Canvas::new(cols, 40, theme, Pixels::Drawn);
+        screens::detail::draw_with(
+            &model,
+            &mut canvas,
+            Screen::Overview,
+            &id,
+            scroll,
+            &mut layout,
+        );
+        layout.builds()
+    };
+    let light = Theme::new(Mode::Light);
+    assert_eq!(draw(&s, 100, light, 0), 1);
+    // A scroll and a redraw only paint.
+    assert_eq!(draw(&s, 100, light, 5), 1);
+    assert_eq!(draw(&s, 100, light, 0), 1);
+    // The measure, the style, the theme and the task each lay it out again.
+    assert_eq!(draw(&s, 90, light, 0), 2);
+    assert_eq!(draw(&s, 90, light.styled(Style::Quiet), 0), 3);
+    assert_eq!(
+        draw(&s, 90, Theme::new(Mode::Dark).styled(Style::Quiet), 0),
+        4
+    );
+    let mut changed = s.clone();
+    if let Some(notes) = changed.details[0].notes.as_mut() {
+        notes[0].body.push_str(" More.");
+    }
+    assert_eq!(
+        draw(&changed, 90, Theme::new(Mode::Dark).styled(Style::Quiet), 0),
+        5
+    );
+    // A pane wider than the measure lays the task out at the measure: one layout.
+    assert_eq!(draw(&changed, 200, light, 0), 6);
+    assert_eq!(draw(&changed, 250, light, 0), 6);
+}
+
+#[test]
+fn the_notifiers_lag_says_what_the_server_measured() {
+    let base = fixture("needs-you");
+    let health = |s: &Snapshot| text(s, Screen::Health, 200, 60);
+    // An older server exports no lag at all.
+    assert!(health(&base).contains("not available yet · this server exports no notifier lag"));
+    // The lag exported, nothing measured since start.
+    let mut none = base.clone();
+    let metrics = none.metrics.clone().unwrap_or_default();
+    none.metrics = Some(format!(
+        "{metrics}\nmuster_notifier_lag_seconds_bucket{{le=\"15\"}} 0\n\
+         muster_notifier_lag_seconds_bucket{{le=\"+Inf\"}} 0\n\
+         muster_notifier_lag_seconds_sum 0\nmuster_notifier_lag_seconds_count 0\n"
+    ));
+    let shown = health(&none);
+    assert!(shown.contains("no notice measured since start"), "{shown}");
+    assert!(!shown.contains("comes with R4"), "{shown}");
+    // Measured, and the doctor's check for the last hour beside it.
+    let mut some = base.clone();
+    some.metrics = Some(format!(
+        "{metrics}\nmuster_notifier_lag_seconds_bucket{{le=\"10\"}} 0\n\
+         muster_notifier_lag_seconds_bucket{{le=\"15\"}} 2\n\
+         muster_notifier_lag_seconds_bucket{{le=\"+Inf\"}} 2\n\
+         muster_notifier_lag_seconds_sum 24\nmuster_notifier_lag_seconds_count 2\n"
+    ));
+    let mut doctor: serde_json::Value =
+        serde_json::to_value(some.doctor.as_ref().unwrap()).unwrap();
+    for check in doctor["checks"].as_array_mut().unwrap() {
+        if check["check"] == "notifier_lag" {
+            check["detail"] = "too few notices to judge p95 (2) (the last 60 min)".into();
+        }
+    }
+    some.doctor = Some(serde_json::from_value(doctor).unwrap());
+    let shown = health(&some);
+    assert!(
+        shown.contains("last hour  too few notices to judge p95 (2)"),
+        "{shown}"
+    );
 }

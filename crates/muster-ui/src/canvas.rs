@@ -2,11 +2,12 @@
 //! regions placed on that grid. The same [`Frame`] goes to a pane, where the cells are
 //! terminal text and the marks kitty images, and to a PNG, where both are pixels.
 
-use ratatui_core::buffer::Buffer;
+use ratatui_core::buffer::{Buffer, CellWidth as _};
 use ratatui_core::layout::Rect;
 use ratatui_core::style::{Modifier, Style};
 
 use muster_core::TaskId;
+use unicode_segmentation::UnicodeSegmentation as _;
 
 use crate::graphic::Graphic;
 use crate::theme::{Ink, Rgb, Theme};
@@ -384,21 +385,47 @@ impl Canvas {
     }
 }
 
-/// `text` cut to `room` cells, ending in `…` when it was longer.
+/// `text` cut to `room` cells, ending in `…` when it was longer. A wide character
+/// that would cross the edge is left out whole.
 pub fn fit(text: &str, room: u16) -> String {
     let room = usize::from(room);
     if width(text) <= room {
         return text.to_owned();
     }
-    let mut out: String = text.chars().take(room.saturating_sub(1)).collect();
-    out.push('…');
+    let mut out = take_width(text, room.saturating_sub(1)).to_owned();
+    if room > 0 {
+        out.push('…');
+    }
     out
 }
 
-/// The width of `text` in cells. Every character the screens write takes one cell
-/// (they use no wide characters), so it is the count of characters.
+/// The longest start of `text` at most `room` cells wide, cut between graphemes.
+pub fn take_width(text: &str, room: usize) -> &str {
+    let mut used = 0;
+    for (at, g) in text.grapheme_indices(true) {
+        let w = grapheme_width(g);
+        if used + w > room {
+            return &text[..at];
+        }
+        used += w;
+    }
+    text
+}
+
+/// The width of `text` in cells, as the cell buffer writes it: each grapheme by its
+/// display width (two for CJK and most emoji, none for a zero-width character), and
+/// none for a grapheme with a control character in it, which is dropped.
 pub fn width(text: &str) -> usize {
-    text.chars().count()
+    text.graphemes(true).map(grapheme_width).sum()
+}
+
+/// The cells one grapheme takes, as [`Buffer::set_stringn`] counts them.
+pub fn grapheme_width(g: &str) -> usize {
+    if g.contains(char::is_control) {
+        0
+    } else {
+        usize::from(g.cell_width())
+    }
 }
 
 #[cfg(test)]
@@ -410,6 +437,27 @@ mod tests {
     fn text_that_does_not_fit_ends_in_an_ellipsis() {
         assert_eq!(fit("checking the pane", 8), "checkin…");
         assert_eq!(fit("short", 8), "short");
+    }
+
+    #[test]
+    fn wide_and_zero_width_text_is_measured_as_it_is_drawn() {
+        assert_eq!(width("abc"), 3);
+        assert_eq!(width("日本語"), 6);
+        assert_eq!(width("👍🏽 ok"), 5);
+        assert_eq!(width("e\u{301}t\u{e9}"), 3);
+        assert_eq!(width("a\u{200b}b"), 2);
+        assert_eq!(width("a\x1b[31mb"), 6);
+        assert_eq!(fit("日本語のテキスト", 7), "日本語…");
+        assert_eq!(fit("日本語のテキスト", 8), "日本語…");
+        assert_eq!(fit("ae\u{301}bcdef", 4), "ae\u{301}b…");
+        assert_eq!(take_width("日本", 3), "日");
+        // Written, the cut text fills its room and ends in the ellipsis: nothing is
+        // dropped silently at the edge.
+        let mut c = Canvas::new(9, 1, Theme::new(Mode::Light), Pixels::Drawn);
+        assert_eq!(c.text_in(0, 0, "表は日本語です", 8, Pen::new(Ink::Fg)), 7);
+        let frame = c.finish();
+        assert_eq!(frame.cells[(0, 0)].symbol(), "表");
+        assert_eq!(frame.cells[(6, 0)].symbol(), "…");
     }
 
     #[test]

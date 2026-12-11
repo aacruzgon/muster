@@ -4,23 +4,75 @@
 //! task blocked on a person with its notes, so a click sends no request. The body,
 //! the acceptance criteria, the report and the notes are Markdown, set as text styles
 //! only ([`crate::markdown`]).
+//!
+//! In the vivid style ([`Style`]) field labels and section titles take the key ink,
+//! task ids the link ink, file paths the path ink, agents are bold and times are
+//! dimmed; the quiet style keeps the gray of before. The laid-out lines are kept in a
+//! [`Layout`] and set again only when the task, the measure or the theme changes, so a
+//! redraw (a scroll, the clock's tick) only paints.
 
+use jiff::Timestamp;
 use muster_api::{ActorView, TaskDetail};
 use muster_core::TaskId;
 
-use super::{Screen, attention_line, keys_and_address, section, tab_row, wrap};
+use super::{Screen, attention_line, keys_and_address, section, tab_row};
 use crate::canvas::{Canvas, Pen, width};
 use crate::markdown::{self, Line};
 use crate::model::Model;
-use crate::theme::Ink;
+use crate::theme::{Ink, Style, Theme};
 
 /// The widest the task's text is set, in cells: a reading measure. On a wider pane
 /// it stays left-aligned and wraps here.
 pub const MEASURE: u16 = 120;
 
+/// An opened task's lines as last laid out, and what they were laid out from: the
+/// task as read, the measure and the theme. Setting Markdown is the costly part of a
+/// frame, so a frame that changes none of these only paints.
+#[derive(Debug, Default)]
+pub struct Layout {
+    key: Option<(TaskId, Option<TaskDetail>, u16, Theme)>,
+    lines: Vec<Line>,
+    builds: u64,
+}
+
+impl Layout {
+    /// How many times the lines have been laid out.
+    pub const fn builds(&self) -> u64 {
+        self.builds
+    }
+
+    /// The lines of task `id` at `measure` in `theme`, laid out again only when one of
+    /// them, or the task as read, changed.
+    fn lines(&mut self, m: &Model<'_>, id: &TaskId, measure: u16, theme: Theme) -> &[Line] {
+        let detail = m.snapshot.details.iter().find(|d| d.task.id == *id);
+        let fresh = self.key.as_ref().is_some_and(|(kid, kd, km, kt)| {
+            kid == id && kd.as_ref() == detail && *km == measure && *kt == theme
+        });
+        if !fresh {
+            self.lines = lines(detail, id, measure, theme.style());
+            self.key = Some((id.clone(), detail.cloned(), measure, theme));
+            self.builds += 1;
+        }
+        &self.lines
+    }
+}
+
 /// Draws task `id` over `from`'s chrome, scrolled down `scroll` lines; returns the
-/// largest scroll that still shows the last line.
+/// largest scroll that still shows the last line. It lays the task out afresh; the
+/// live view keeps a [`Layout`] and calls [`draw_with`].
 pub fn draw(m: &Model<'_>, c: &mut Canvas, from: Screen, id: &TaskId, scroll: u16) -> u16 {
+    draw_with(m, c, from, id, scroll, &mut Layout::default())
+}
+
+/// [`draw`], with the lines kept in `layout` between frames.
+pub fn draw_with(
+    m: &Model<'_>,
+    c: &mut Canvas,
+    from: Screen,
+    id: &TaskId,
+    scroll: u16,
+    layout: &mut Layout,
+) -> u16 {
     tab_row(m, c, from);
     attention_line(m, c);
     let w = c.width();
@@ -35,7 +87,8 @@ pub fn draw(m: &Model<'_>, c: &mut Canvas, from: Screen, id: &TaskId, scroll: u1
         &[(&command, Pen::new(Ink::Fg3))],
     );
     let measure = room.min(MEASURE);
-    let lines = lines(m, id, measure);
+    let theme = c.theme();
+    let lines = layout.lines(m, id, measure, theme);
     let top = 4;
     let bottom = c.height().saturating_sub(1);
     let visible = bottom.saturating_sub(top);
@@ -59,19 +112,75 @@ pub fn draw(m: &Model<'_>, c: &mut Canvas, from: Screen, id: &TaskId, scroll: u1
         );
         c.text_right(w.saturating_sub(1), 3, &shown, Pen::new(Ink::Fg3));
     }
+    let style = match theme.style() {
+        Style::Vivid => "colour: vivid",
+        Style::Quiet => "colour: quiet",
+    };
     keys_and_address(
         c,
-        &[("esc", "back"), ("j k", "scroll"), ("q", "quit")],
+        &[
+            ("esc", "back"),
+            ("j k", "scroll"),
+            ("c", style),
+            ("q", "quit"),
+        ],
         &format!("@task/{id}"),
     );
     most
 }
 
+/// The pens of the task view's parts in one style.
+#[derive(Debug, Clone, Copy)]
+struct Pens {
+    /// A section's title, and a field's label.
+    title: Pen,
+    label: Pen,
+    /// Text of a field or a line.
+    value: Pen,
+    /// Secondary words: a link's kind, a note's kind.
+    quiet: Pen,
+    /// A time.
+    time: Pen,
+    /// A task's id.
+    id: Pen,
+    /// An agent's or a system's name.
+    who: Pen,
+    /// A file's path.
+    path: Pen,
+}
+
+impl Pens {
+    const fn of(style: Style) -> Self {
+        match style {
+            Style::Vivid => Self {
+                title: Pen::bold(Ink::Key),
+                label: Pen::new(Ink::Key),
+                value: Pen::new(Ink::Fg),
+                quiet: Pen::new(Ink::Fg2),
+                time: Pen::new(Ink::Fg3),
+                id: Pen::new(Ink::Link),
+                who: Pen::bold(Ink::Fg),
+                path: Pen::new(Ink::Path),
+            },
+            Style::Quiet => Self {
+                title: Pen::bold(Ink::Fg2),
+                label: Pen::new(Ink::Fg2),
+                value: Pen::new(Ink::Fg2),
+                quiet: Pen::new(Ink::Fg2),
+                time: Pen::new(Ink::Fg2),
+                id: Pen::new(Ink::Fg2),
+                who: Pen::new(Ink::Fg2),
+                path: Pen::new(Ink::Fg2),
+            },
+        }
+    }
+}
+
 /// The task as `muster show <id> --notes` prints it, with its Markdown set: the
 /// body, the acceptance criteria, the report and each note's body. The head comes from
 /// the CLI's own printer; the sections after it are laid out as it lays them out.
-fn lines(m: &Model<'_>, id: &TaskId, room: u16) -> Vec<Line> {
-    let Some(detail) = m.snapshot.details.iter().find(|d| d.task.id == *id) else {
+fn lines(detail: Option<&TaskDetail>, id: &TaskId, room: u16, style: Style) -> Vec<Line> {
+    let Some(detail) = detail else {
         return vec![
             Line::text(
                 format!("{id} wasn't read with the last answers."),
@@ -80,21 +189,22 @@ fn lines(m: &Model<'_>, id: &TaskId, room: u16) -> Vec<Line> {
             Line::text(format!("$ muster show {id} --notes"), Pen::new(Ink::Fg2)),
         ];
     };
+    let p = Pens::of(style);
     let t = &detail.task;
-    let mut out = head(detail, room);
+    let mut out = head(detail, room, style);
     let title = |out: &mut Vec<Line>, name: &str| {
         out.push(Line::blank());
-        out.push(Line::text(name, Pen::bold(Ink::Fg2)));
+        out.push(Line::text(name, p.title));
     };
     if !t.body.trim().is_empty() {
         out.push(Line::blank());
-        out.extend(markdown(&t.body, 2, room));
+        out.extend(markdown(&t.body, 2, room, style));
     }
     if !t.acceptance.is_empty() {
         title(&mut out, "acceptance");
         for item in &t.acceptance {
             out.extend(hang(
-                markdown::render(item, room.saturating_sub(4), Ink::Fg),
+                markdown::render(item, room.saturating_sub(4), style),
                 "  • ",
             ));
         }
@@ -102,18 +212,26 @@ fn lines(m: &Model<'_>, id: &TaskId, room: u16) -> Vec<Line> {
     if !t.files.is_empty() {
         title(&mut out, "files");
         for file in &t.files {
-            out.extend(plain(&format!("  - {file}"), room, Pen::new(Ink::Fg2)));
+            out.extend(runs(
+                &[("  - ".to_owned(), p.quiet), (file.clone(), p.path)],
+                room,
+            ));
         }
     }
     if let Some(report) = t.report.as_deref().filter(|r| !r.trim().is_empty()) {
         title(&mut out, "report");
-        out.extend(markdown(report, 2, room));
+        out.extend(markdown(report, 2, room, style));
     }
     if !detail.links.is_empty() {
         title(&mut out, "links");
         for l in &detail.links {
-            let text = format!("  {} {} {}", l.from, l.kind, l.to);
-            out.extend(plain(&text, room, Pen::new(Ink::Fg2)));
+            let spans = [
+                ("  ".to_owned(), p.quiet),
+                (l.from.to_string(), p.id),
+                (format!(" {} ", l.kind), p.quiet),
+                (l.to.to_string(), p.id),
+            ];
+            out.extend(runs(&spans, room));
         }
     }
     if let Some(notes) = &detail.notes {
@@ -122,9 +240,15 @@ fn lines(m: &Model<'_>, id: &TaskId, room: u16) -> Vec<Line> {
             if i > 0 {
                 out.push(Line::blank());
             }
-            let head = format!("  {} {} ({}):", n.created_at, n.author, n.kind);
-            out.extend(plain(&head, room, Pen::new(Ink::Fg2)));
-            out.extend(markdown(&n.body, 4, room));
+            let spans = [
+                ("  ".to_owned(), p.quiet),
+                (n.created_at.to_string(), p.time),
+                (" ".to_owned(), p.quiet),
+                (n.author.to_string(), p.who),
+                (format!(" ({}):", n.kind), p.quiet),
+            ];
+            out.extend(runs(&spans, room));
+            out.extend(markdown(&n.body, 4, room, style));
         }
     }
     if let Some(events) = &detail.events {
@@ -134,16 +258,23 @@ fn lines(m: &Model<'_>, id: &TaskId, room: u16) -> Vec<Line> {
                 ActorView::Agent(agent) => agent.to_string(),
                 ActorView::System(system) => system.to_string(),
             };
-            let text = format!("  {}  {}  {who}", e.at, e.verb);
-            out.extend(plain(&text, room, Pen::new(Ink::Fg2)));
+            let spans = [
+                ("  ".to_owned(), p.quiet),
+                (e.at.to_string(), p.time),
+                (format!("  {}  ", e.verb), p.value),
+                (who, p.who),
+            ];
+            out.extend(runs(&spans, room));
         }
     }
     out
 }
 
 /// The head `muster show` prints: the task's line, then its fields, each wrapped with
-/// its indent kept. Every section that may hold Markdown is left out here.
-fn head(detail: &TaskDetail, room: u16) -> Vec<Line> {
+/// its indent kept. Every section that may hold Markdown is left out here. In the vivid
+/// style a field's label takes the key ink, its times are dimmed and the agent holding
+/// or last holding the claim is bold.
+fn head(detail: &TaskDetail, room: u16, style: Style) -> Vec<Line> {
     let mut head = detail.clone();
     head.task.body.clear();
     head.task.acceptance.clear();
@@ -156,21 +287,72 @@ fn head(detail: &TaskDetail, room: u16) -> Vec<Line> {
     // Writing to memory doesn't fail.
     let _ = muster::commands::shared::format::detail(&mut bytes, &head);
     let text = String::from_utf8_lossy(&bytes);
+    let p = Pens::of(style);
+    let agents: Vec<String> = [
+        detail.task.claim.as_ref().map(|c| c.agent.to_string()),
+        detail.task.last_claim.as_ref().map(|c| c.agent.to_string()),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
     let mut out = Vec::new();
     for (i, line) in text.lines().enumerate() {
-        let pen = if i == 0 {
-            Pen::bold(Ink::Fg)
-        } else {
-            Pen::new(Ink::Fg2)
+        let spans = match style {
+            Style::Quiet if i == 0 => vec![(line.to_owned(), Pen::bold(Ink::Fg))],
+            Style::Quiet => vec![(line.to_owned(), p.value)],
+            Style::Vivid if i == 0 => {
+                let id = detail.task.id.to_string();
+                match line.strip_prefix(id.as_str()) {
+                    Some(rest) => vec![(id, p.id.strong()), (rest.to_owned(), Pen::bold(Ink::Fg))],
+                    None => vec![(line.to_owned(), Pen::bold(Ink::Fg))],
+                }
+            }
+            Style::Vivid => field(line, &agents, &p),
         };
-        out.extend(plain(line, room, pen));
+        out.extend(runs(&spans, room));
     }
     out
 }
 
+/// A field's line of the head, `  label    value`, in the vivid pens: the label in
+/// the key ink, then each word of the value, a time dimmed and an agent's name bold.
+fn field(line: &str, agents: &[String], p: &Pens) -> Vec<(String, Pen)> {
+    let indent = line.len() - line.trim_start().len();
+    let rest = &line[indent..];
+    let Some(gap) = rest.find("  ") else {
+        return vec![(line.to_owned(), p.value)];
+    };
+    let label = &rest[..gap];
+    let after = &rest[gap..];
+    let value = after.trim_start();
+    let mut spans = vec![
+        (line[..indent].to_owned(), p.value),
+        (label.to_owned(), p.label),
+        (after[..after.len() - value.len()].to_owned(), p.value),
+    ];
+    let status = label == "status";
+    for piece in value.split_inclusive(' ') {
+        let word = piece.trim_end_matches([' ', ',', ':', ')']);
+        let pen = if status {
+            p.value.strong()
+        } else if word.parse::<Timestamp>().is_ok() {
+            p.time
+        } else if agents.iter().any(|a| a == word) {
+            p.who
+        } else {
+            p.value
+        };
+        match spans.last_mut() {
+            Some((text, last)) if *last == pen => text.push_str(piece),
+            _ => spans.push((piece.to_owned(), pen)),
+        }
+    }
+    spans
+}
+
 /// Markdown set in `room` after an indent of `indent`.
-fn markdown(text: &str, indent: u16, room: u16) -> Vec<Line> {
-    markdown::render(text, room.saturating_sub(indent).max(8), Ink::Fg)
+fn markdown(text: &str, indent: u16, room: u16, style: Style) -> Vec<Line> {
+    markdown::render(text, room.saturating_sub(indent).max(8), style)
         .into_iter()
         .map(|l| l.indented(indent))
         .collect()
@@ -194,18 +376,29 @@ fn hang(lines: Vec<Line>, marker: &str) -> Vec<Line> {
         .collect()
 }
 
-/// A line of plain text wrapped to `room`, its indent kept on every line.
-fn plain(line: &str, room: u16, pen: Pen) -> Vec<Line> {
-    let indent = line.len() - line.trim_start().len();
-    let pad = " ".repeat(indent);
+/// A line of styled runs wrapped to `room`, the first run's leading spaces kept as the
+/// indent of every line. A line that fits is kept as it is, its spacing included.
+fn runs(spans: &[(String, Pen)], room: u16) -> Vec<Line> {
+    let line = Line {
+        spans: spans.to_vec(),
+        fill: None,
+    };
+    let plain = line.plain();
+    let indent = plain.len() - plain.trim_start().len();
     let inner = room
         .saturating_sub(u16::try_from(indent).unwrap_or(0))
         .max(8);
-    if width(line) <= usize::from(inner) + indent {
-        return vec![Line::text(line, pen)];
+    if width(&plain) <= usize::from(inner) + indent {
+        return vec![line];
     }
-    wrap(line.trim_start(), inner)
+    markdown::wrap(spans, inner)
         .into_iter()
-        .map(|part| Line::text(format!("{pad}{part}"), pen))
+        .map(|parts| {
+            Line {
+                spans: parts,
+                fill: None,
+            }
+            .indented(u16::try_from(indent).unwrap_or(0))
+        })
         .collect()
 }

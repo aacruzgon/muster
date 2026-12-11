@@ -84,8 +84,10 @@ ureq = { version = "3.5.2", default-features = false, features = ["json", "rustl
 # crate's own manifest. `signal-hook` catches SIGTERM, SIGHUP, SIGINT and SIGWINCH without `unsafe`,
 # so a killed view still gives its pane back and a resize is seen at once. `pulldown-cmark`
 # parses the Markdown agents write in tasks, notes and reports (CommonMark, pure Rust), without
-# its HTML writer or its command line.
+# its HTML writer or its command line. `unicode-segmentation` splits text into graphemes, so
+# the UI measures text as ratatui's buffer writes it (already in the tree through ratatui).
 ratatui-core = "0.1.2"
+unicode-segmentation = "1.14.0"
 pulldown-cmark = { version = "0.13.6", default-features = false }
 signal-hook = { version = "0.4.6", default-features = false, features = ["iterator"] }
 vello_cpu = { version = "0.4.0", default-features = false, features = ["std", "text", "u8_pipeline"] }

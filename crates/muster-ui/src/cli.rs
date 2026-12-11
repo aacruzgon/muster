@@ -17,6 +17,10 @@ pub struct Cli {
     /// The theme; the terminal's background decides when absent.
     #[arg(long, value_enum)]
     pub theme: Option<ThemeArg>,
+    /// The task view's colours for this run; `ui.toml`'s `style` (which `c` in the view
+    /// switches and keeps) when absent, else vivid.
+    #[arg(long, value_enum)]
+    pub style: Option<StyleArg>,
     /// Draw from this snapshot file instead of the server: a still view.
     #[arg(long)]
     pub snapshot: Option<PathBuf>,
@@ -60,6 +64,9 @@ pub struct RenderArgs {
     /// The dark theme.
     #[arg(long)]
     pub dark: bool,
+    /// The task view's colours; `ui.toml`'s `style` when absent, else vivid.
+    #[arg(long, value_enum)]
+    pub style: Option<StyleArg>,
     /// The PNG to write.
     #[arg(long)]
     pub out: PathBuf,
@@ -93,6 +100,15 @@ pub enum ThemeArg {
     Light,
     /// Dark.
     Dark,
+}
+
+/// The task view's style by name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum StyleArg {
+    /// Field labels, headings, links, code and paths in colour.
+    Vivid,
+    /// Gray, with colour only for what means something.
+    Quiet,
 }
 
 /// Whether to draw images.

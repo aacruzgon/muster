@@ -17,6 +17,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash as _, Hasher as _};
 use std::io::Write as _;
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -36,7 +37,7 @@ use crate::graphic::{self, CellSize};
 use crate::model::Model;
 use crate::screens::{self, Screen};
 use crate::snapshot::Snapshot;
-use crate::theme::{Ink, Mode, Theme};
+use crate::theme::{Ink, Mode, Style, Theme};
 
 /// Where the live view's answers come from.
 #[derive(Debug)]
@@ -68,6 +69,10 @@ pub struct Options {
     pub screen: Screen,
     /// The theme, pinned, or none to follow the terminal's colour scheme.
     pub mode: Option<Mode>,
+    /// The task view's style at start.
+    pub style: Style,
+    /// Where `c` keeps the style it switches to (`ui.toml`), if anywhere.
+    pub config: Option<PathBuf>,
     /// Whether to draw images.
     pub images: Graphics,
     /// How image bytes reach the terminal, or none to choose by host.
@@ -190,6 +195,10 @@ struct View {
     pixel_mouse: bool,
     /// The task a click opened, and how far it is scrolled.
     opened: Option<(TaskId, u16)>,
+    /// The opened task's lines as last laid out.
+    layout: screens::detail::Layout,
+    /// Where the style is kept.
+    config: Option<PathBuf>,
     images: Images,
     /// The pixels of the marks drawn in the last two frames, by content hash, so an
     /// image that only moved (a resize, a view switch back) isn't drawn again.
@@ -262,13 +271,7 @@ impl View {
             }
         };
         // A debugging aid: each frame's cost, appended to this file.
-        let mut trace = std::env::var_os("MUSTER_UI_TRACE").and_then(|path| {
-            std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-                .ok()
-        });
+        let mut trace = trace_file();
         if let Some(trace) = &mut trace {
             let _ = writeln!(
                 trace,
@@ -284,7 +287,7 @@ impl View {
             screen: options.screen,
             text_form: false,
             graphics: graphics && options.images == Graphics::Auto,
-            theme: Theme::new(mode),
+            theme: Theme::new(mode).styled(options.style),
             follow: Follow {
                 pinned,
                 scheme_reports: scheme.is_some(),
@@ -302,6 +305,8 @@ impl View {
             hover: None,
             pixel_mouse,
             opened: None,
+            layout: screens::detail::Layout::default(),
+            config: options.config,
             images: Images::new(medium),
             rendered: HashMap::new(),
             rendered_before: HashSet::new(),
@@ -490,8 +495,24 @@ impl View {
         if mode == self.theme.mode() {
             return Step::Stay;
         }
-        self.theme = Theme::new(mode);
+        self.theme = Theme::new(mode).styled(self.theme.style());
         self.shown = None;
+        Step::Redraw
+    }
+
+    /// Switches the task view's style and keeps it in `ui.toml`; the task stays open.
+    fn toggle_style(&mut self) -> Step {
+        let style = self.theme.style().toggled();
+        self.theme = self.theme.styled(style);
+        let saved = match &self.config {
+            Some(path) => crate::config::save_style(path, style).map_err(|e| e.to_string()),
+            None => Err("no configuration directory".to_owned()),
+        };
+        let note = match saved {
+            Ok(()) => format!("colour: {}", style.name()),
+            Err(why) => format!("colour: {} (not kept: {why})", style.name()),
+        };
+        self.note = Some((note, Instant::now()));
         Step::Redraw
     }
 
@@ -588,6 +609,7 @@ impl View {
         match k {
             'j' | ' ' if self.opened.is_some() => return self.scroll(1),
             'k' if self.opened.is_some() => return self.scroll(-1),
+            'c' => return self.toggle_style(),
             '1' => self.screen = Screen::Overview,
             '5' => self.screen = Screen::Health,
             't' => self.text_form = !self.text_form,
@@ -644,7 +666,14 @@ impl View {
         let model = Model::new(&self.snapshot, now, self.tz.clone());
         let mut canvas = Canvas::new(size.cols, size.rows, self.theme, pixels);
         if let Some((id, scroll)) = &mut self.opened {
-            let most = screens::detail::draw(&model, &mut canvas, screen, id, *scroll);
+            let most = screens::detail::draw_with(
+                &model,
+                &mut canvas,
+                screen,
+                id,
+                *scroll,
+                &mut self.layout,
+            );
             *scroll = (*scroll).min(most);
         } else {
             screens::draw(screen, &model, &mut canvas);
@@ -653,7 +682,7 @@ impl View {
             let y = size.rows.saturating_sub(1);
             let x = canvas
                 .width()
-                .saturating_sub(u16::try_from(note.len()).unwrap_or(0) + 14);
+                .saturating_sub(u16::try_from(crate::canvas::width(note)).unwrap_or(0) + 14);
             canvas.text(
                 x,
                 y,
@@ -736,6 +765,16 @@ impl View {
             .retain(|hash, _| self.rendered_before.contains(hash) || before.contains(hash));
         Ok(sent)
     }
+}
+
+/// The file `MUSTER_UI_TRACE` names, opened to append, if it names one that opens.
+fn trace_file() -> Option<std::fs::File> {
+    let path = std::env::var_os("MUSTER_UI_TRACE")?;
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .ok()
 }
 
 /// Writes `text` to the pane at once.

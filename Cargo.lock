@@ -3375,7 +3375,10 @@ dependencies = [
  "serde_json",
  "signal-hook",
  "skrifa",
+ "tempfile",
  "thiserror 2.0.21",
+ "toml",
+ "unicode-segmentation",
  "vello_cpu",
 ]
 

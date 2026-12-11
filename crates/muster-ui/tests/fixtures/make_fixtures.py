@@ -238,13 +238,60 @@ def world(on_you):
     }
 
 
+# The task view's fixture: one claimed task with what agents write in reports, so
+# the vivid and quiet styles and wide characters can be checked (muster-52, #190).
+TASK_BODY = """## What
+
+Colour the task view: links, the head's field labels, file paths such as
+crates/muster-ui/src/theme.rs, and `inline code`, unless **bold**. See
+[the issue](https://github.com/example/muster/issues/197) or https://example.com/notes.
+
+- keep `src/canvas.rs` measuring by display width
+- the quiet style stays: `--style quiet`
+
+| 名前 | 状態 | note |
+|---|---|---|
+| 日本語 | 完了 | wide cells line up |
+| 🚀 rocket | ok | emoji are two cells |
+| café | ok | e\u0301 combines |
+
+```sh
+cargo test -p muster-ui
+```
+"""
+TASK_REPORT = """**Done.** Both styles render; the overview is unchanged.
+
+> 中文的说明：宽字符按显示宽度换行，不会被悄悄截断。
+"""
+TASK_NOTES = [
+    "Started on `theme.rs`; the syntax inks pass 4.5:1 on the pane and both panels.",
+    "## Progress\n\nWidths now come from graphemes; see `docs/ui/README.md` and PR #199.",
+]
+
+
+def task_view(needs):
+    snap = json.loads(json.dumps(needs))
+    d = next(d for d in snap["details"] if d["task"]["id"] == "mus-88")
+    t = d["task"]
+    t["body"] = TASK_BODY
+    t["report"] = TASK_REPORT
+    t["labels"] = ["lane:ui", "phase:3"]
+    t["acceptance"] = ["`cargo test -p muster-ui` passes", "a code span never looks like a **warning**"]
+    t["files"] = ["crates/muster-ui/src/theme.rs", "crates/muster-ui/src/markdown.rs", "docs/ui/README.md"]
+    d["links"] = [{"kind": "blocks", "from": "mus-88", "to": "mus-91"}]
+    for i, n in enumerate(d["notes"][:2]):
+        n["body"] = TASK_NOTES[i]
+    return snap
+
+
 def main():
     needs = world(on_you=True)
     clear = world(on_you=False)
     stale = json.loads(json.dumps(clear))
     stale["answered_at"] = ts(ago(seconds=41))
     stale["failure"] = "musterd unreachable: connection refused"
-    for name, snap in [("needs-you", needs), ("all-clear", clear), ("cannot-vouch", stale)]:
+    for name, snap in [("needs-you", needs), ("all-clear", clear), ("cannot-vouch", stale),
+                       ("task-view", task_view(needs))]:
         with open(f"{name}.json", "w") as f:
             json.dump(snap, f, separators=(",", ":"))
             f.write("\n")
