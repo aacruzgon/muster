@@ -389,3 +389,108 @@ fn reads(client: &Client, every: Duration, tx: &mpsc::Sender<Snapshot>, ask: &Re
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use jiff::tz::TimeZone;
+    use serde_json::Value;
+
+    use crate::canvas::{Canvas, Pixels};
+    use crate::model::Model;
+    use crate::screens::{self, Screen};
+    use crate::snapshot::Snapshot;
+    use crate::theme::{Mode, Theme};
+
+    /// Escapes a hostile task, note, check or metric could carry: OSC 52 (write the
+    /// clipboard), OSC 0 (the title), a kitty graphics APC, DCS, CSI as ESC [ and as
+    /// the C1 byte, a clear screen, a cursor move, BEL, CR, LF and backspace.
+    const HOSTILE: &str = "x\x1b]52;c;ZXZpbA==\x07\x1b]0;owned\x1b\\\x1b_Ga=d,d=A\x1b\\\x1bP+q\x1b\\\u{9b}2J\x1b[2J\x1b[1;1Hy\r\n\x08\u{7f}z";
+
+    fn hostile_snapshot() -> Snapshot {
+        let text = include_str!("../../tests/fixtures/needs-you.json");
+        let mut s: Value = serde_json::from_str(text).unwrap();
+        for t in s["tasks"].as_array_mut().unwrap() {
+            t["title"] = Value::from(HOSTILE);
+            if let Some(b) = t.get_mut("blocked").and_then(Value::as_object_mut) {
+                b.insert("reason".to_owned(), Value::from(HOSTILE));
+            }
+        }
+        for d in s["details"].as_array_mut().unwrap() {
+            d["task"]["title"] = Value::from(HOSTILE);
+            for n in d["notes"].as_array_mut().into_iter().flatten() {
+                n["body"] = Value::from(HOSTILE);
+            }
+        }
+        for c in s["doctor"]["checks"].as_array_mut().unwrap() {
+            c["detail"] = Value::from(HOSTILE);
+        }
+        s["doctor"]["checks"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({"check": HOSTILE, "level": "warn", "detail": HOSTILE}));
+        let metrics = s["metrics"].as_str().unwrap().to_owned();
+        let label = HOSTILE.replace(['"', '\\', '\n'], "");
+        s["metrics"] = Value::from(format!(
+            "{metrics}\nmuster_memory_working_set_bytes{{process=\"{label}\"}} 5\nmuster_notices_total{{kind=\"{label}\"}} 2\n"
+        ));
+        s["failure"] = Value::from(HOSTILE);
+        serde_json::from_value(s).unwrap()
+    }
+
+    /// Every escape in `out` is one the writer makes itself: CSI with digits and `;`,
+    /// ending in `H` (a move) or `m` (a style), or the synchronized-output pair.
+    fn only_our_escapes(out: &str) {
+        for (i, _) in out.match_indices('\x1b') {
+            let rest = &out[i + 1..];
+            let body = rest
+                .strip_prefix('[')
+                .unwrap_or_else(|| panic!("a non-CSI escape at byte {i}: {:?}", &out[i..i + 12]));
+            let end = body
+                .find(|c: char| !(c.is_ascii_digit() || c == ';' || c == '?'))
+                .unwrap();
+            assert!(
+                matches!(&body[end..=end], "H" | "m" | "h" | "l"),
+                "a foreign CSI at byte {i}: {:?}",
+                &out[i..(i + 12).min(out.len())]
+            );
+        }
+        for c in out.chars() {
+            assert!(
+                c == '\x1b' || !c.is_control(),
+                "a control character {c:?} reached the pane"
+            );
+        }
+    }
+
+    #[test]
+    fn hostile_text_from_the_server_never_reaches_the_pane_as_an_escape() {
+        let s = hostile_snapshot();
+        for now in [s.taken_at, s.taken_at + jiff::SignedDuration::from_mins(5)] {
+            let model = Model::new(&s, now, TimeZone::UTC);
+            for screen in [Screen::Overview, Screen::Health, Screen::Narrow] {
+                for (cols, rows, pixels) in [
+                    (200, 60, Pixels::Drawn),
+                    (120, 50, Pixels::TextOnly),
+                    (50, 80, Pixels::TextOnly),
+                ] {
+                    let mut canvas = Canvas::new(cols, rows, Theme::new(Mode::Dark), pixels);
+                    screens::draw(screen, &model, &mut canvas);
+                    let frame = canvas.finish();
+                    let mut out = String::new();
+                    super::cells::draw(&mut out, None, &frame.cells);
+                    only_our_escapes(&out);
+                    // The text is there, its escapes gone: what an attacker wrote is
+                    // shown, not obeyed.
+                    let shown: String = (0..rows)
+                        .flat_map(|y| (0..cols).map(move |x| (x, y)))
+                        .map(|p| frame.cells[p].symbol().to_owned())
+                        .collect();
+                    assert!(!shown.contains('\x1b'));
+                    if screen == Screen::Overview && cols == 200 {
+                        assert!(shown.contains("x]52;c;"), "the hostile title isn't drawn");
+                    }
+                }
+            }
+        }
+    }
+}
