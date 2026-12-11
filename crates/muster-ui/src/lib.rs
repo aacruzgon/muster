@@ -22,6 +22,7 @@ pub mod model;
 pub mod raster;
 pub mod screens;
 pub mod snapshot;
+pub mod state;
 pub mod theme;
 
 use std::io::Write as _;
@@ -233,6 +234,7 @@ fn live(cli: &Cli) -> anyhow::Result<()> {
             MediumArg::Inline => live::Medium::Inline,
         }),
         tz: TimeZone::system(),
+        reads: state::path_from_process(),
     };
     live::run(source, options)
 }

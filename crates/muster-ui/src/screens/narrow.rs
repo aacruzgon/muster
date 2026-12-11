@@ -5,6 +5,7 @@
 use muster_api::CheckLevel;
 use ratatui_core::layout::Rect;
 
+use super::overview::UNREAD;
 use super::{
     Screen, calm_head, check_mark, chip, failing_lines, health_words, key_row, liveness, not_yet,
     section,
@@ -41,8 +42,7 @@ pub(super) fn draw(m: &Model<'_>, c: &mut Canvas) {
     y = horizon(m, c, col, y);
     y = vitals(m, c, col, y);
     y = watching(m, c, col, y);
-    section(c, col.x, y, col.room, "SINCE YOU LEFT", &[]);
-    not_yet(c, col.x, y + 1, col.room, "needs your read position (R4)");
+    since_you_left(m, c, col, y);
     board(m, c, col, y + 3);
     key_row(c, Screen::Narrow);
 }
@@ -185,16 +185,23 @@ fn strip(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16, s: &Strip) {
     let (tone, ink) = match s.attention {
         Attention::Expired => (Tone::Alarm, Ink::Alarm),
         Attention::LeaseEnding | Attention::Quiet => (Tone::Warn, Ink::Warn),
-        Attention::None => (Tone::Calm, Ink::Fg),
+        Attention::None | Attention::Waiting => (Tone::Calm, Ink::Fg),
     };
     c.text(x, y, "◑", Pen::new(Ink::Fg2));
-    c.text_in(
-        x + 2,
-        y,
-        s.agent.name(),
-        16.min(bar_x_for(col).saturating_sub(x + 3)),
-        Pen::new(Ink::Fg),
-    );
+    // Unread: a bold name and a dot after it, as in the wide form.
+    let name_room = 16.min(bar_x_for(col).saturating_sub(x + 3));
+    if s.unread {
+        let at = c.text_in(
+            x + 2,
+            y,
+            s.agent.name(),
+            name_room.saturating_sub(2),
+            Pen::bold(Ink::Fg),
+        );
+        c.text_in(at + 1, y, UNREAD, 1, Pen::bold(Ink::Fg));
+    } else {
+        c.text_in(x + 2, y, s.agent.name(), name_room, Pen::new(Ink::Fg));
+    }
     let left = s.lease_until.duration_since(m.now);
     let bar_x = bar_x_for(col);
     // The task's id where it fits before the lease bar; the strip's second line and a
@@ -224,6 +231,11 @@ fn strip(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16, s: &Strip) {
     let second = match s.attention {
         Attention::Expired => "lease expired".to_owned(),
         Attention::LeaseEnding => format!("working {held} · lease ending"),
+        // A wait past its limit is quiet, and says what it waits for.
+        Attention::Quiet | Attention::Waiting if let Some(w) = s.waiting => {
+            format!("{} · {}", w.words(), m.ago(w.since))
+        }
+        Attention::Waiting => String::new(),
         Attention::Quiet => {
             let last = s.notes.last().map_or(s.claimed_at, |n| n.created_at);
             format!("quiet {}", short(m.now.duration_since(last)))
@@ -233,13 +245,53 @@ fn strip(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16, s: &Strip) {
             |n| format!("working {held} · note {}", m.ago(n.created_at)),
         ),
     };
-    let second_ink = if s.attention == Attention::None {
+    let second_ink = if matches!(s.attention, Attention::None | Attention::Waiting) {
         Ink::Fg2
     } else {
         ink
     };
     c.text_in(x + 2, y + 1, &second, room - 2, Pen::new(second_ink));
     c.hot(Rect::new(x, y, room, 2), Target::Task(s.task.clone()));
+}
+
+/// Which agents wrote since the human last read them, by this machine's read
+/// positions; a PNG has none, and says so.
+fn since_you_left(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16) {
+    section(c, col.x, y, col.room, "SINCE YOU LEFT", &[]);
+    if !m.reads_known {
+        not_yet(c, col.x, y + 1, col.room, "kept by the live view");
+        return;
+    }
+    let unread: Vec<&str> = m
+        .strips
+        .iter()
+        .filter(|s| s.unread)
+        .map(|s| s.agent.name())
+        .collect();
+    if unread.is_empty() {
+        c.text_in(
+            col.x,
+            y + 1,
+            "no note you haven't read",
+            col.room,
+            Pen::new(Ink::Fg3),
+        );
+        return;
+    }
+    let at = c.text_in(
+        col.x,
+        y + 1,
+        &format!("{UNREAD} {} unread: ", unread.len()),
+        col.room,
+        Pen::bold(Ink::Fg),
+    );
+    c.text_in(
+        at,
+        y + 1,
+        &unread.join(", "),
+        col.end().saturating_sub(at),
+        Pen::new(Ink::Fg2),
+    );
 }
 
 fn horizon(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16) -> u16 {

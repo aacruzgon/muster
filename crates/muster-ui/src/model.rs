@@ -8,8 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
-use muster_api::{CheckLevel, LinkView, NoteView, TaskDetail, TaskView};
-use muster_core::{AgentId, BlockedOn, LinkKind, Outcome, ProjectKey, Status, TaskId};
+use muster_api::{CheckLevel, Growing, LinkView, NoteView, TaskDetail, TaskView};
+use muster_core::{AgentId, BlockedOn, LinkKind, NoteKind, Outcome, ProjectKey, Status, TaskId};
 
 use crate::metrics::Scrape;
 use crate::snapshot::{Snapshot, VitalSample};
@@ -22,6 +22,10 @@ pub const LEASE: SignedDuration = SignedDuration::from_mins(15);
 
 /// How long a claim may go without a note before its strip is tinted as quiet.
 pub const QUIET_AFTER: SignedDuration = SignedDuration::from_mins(30);
+
+/// How long a holder may wait after its report before the wait is news: past it, with
+/// no new note, its strip is quiet again (`waiting 4h+`), the ochre edge and all.
+pub const WAITING_AT_MOST: SignedDuration = SignedDuration::from_hours(4);
 
 /// A lease closer than this to its end is news: on the horizon, and a warn ring.
 pub const LEASE_WARN: SignedDuration = SignedDuration::from_mins(3);
@@ -134,6 +138,71 @@ pub struct Strip {
     pub notes: Vec<NoteView>,
     /// What needs a look, if anything.
     pub attention: Attention,
+    /// Since when the holder waits, and on what, when its newest note is a report.
+    pub waiting: Option<Waiting>,
+    /// Whether its newest note is newer than the human last read it (the UI's own
+    /// read positions, [`Model::mark_unread`]).
+    pub unread: bool,
+}
+
+/// A holder whose turn has ended: its newest note since the claim is a `report`, the
+/// note `rex-agent` writes each time a worker's turn finishes. It keeps its claim, and
+/// renews it, until the orchestrator merges or answers, so its silence isn't news.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Waiting {
+    /// When the report was written.
+    pub since: Timestamp,
+    /// The pull request its notes since the claim name last (`PR #N`), if any: then it
+    /// waits for review; without one, for a reply.
+    pub pr: Option<u64>,
+    /// Whether it has waited [`WAITING_AT_MOST`] or longer: then its strip is quiet.
+    pub long: bool,
+}
+
+impl Waiting {
+    /// What it waits for, in words: `waiting for review · PR #72`, or `reported ·
+    /// awaiting a reply`; past [`WAITING_AT_MOST`], `waiting 4h+ · PR #72` or
+    /// `reported 4h+ ago · awaiting a reply`.
+    pub fn words(self) -> String {
+        self.wordings().swap_remove(0)
+    }
+
+    /// The longest of its wordings that fits `room` cells, shortest last: the pull
+    /// request's number goes last.
+    pub fn words_in(self, room: usize) -> String {
+        let mut all = self.wordings();
+        let last = all.pop().unwrap_or_default();
+        all.into_iter()
+            .find(|w| crate::canvas::width(w) <= room)
+            .unwrap_or(last)
+    }
+
+    /// Its wordings, longest first.
+    fn wordings(self) -> Vec<String> {
+        let long = format!("{}h+", WAITING_AT_MOST.as_hours());
+        match (self.pr, self.long) {
+            (Some(n), false) => vec![
+                format!("waiting for review · PR #{n}"),
+                format!("for review · PR #{n}"),
+                format!("PR #{n}"),
+            ],
+            (Some(n), true) => vec![
+                format!("waiting {long} · PR #{n}"),
+                format!("{long} · PR #{n}"),
+                format!("PR #{n}"),
+            ],
+            (None, false) => vec![
+                "reported · awaiting a reply".to_owned(),
+                "awaiting a reply".to_owned(),
+                "reported".to_owned(),
+            ],
+            (None, true) => vec![
+                format!("reported {long} ago · awaiting a reply"),
+                format!("reported {long} ago"),
+                format!("{long} ago"),
+            ],
+        }
+    }
 }
 
 /// Why a strip is tinted.
@@ -143,10 +212,13 @@ pub enum Attention {
     Expired,
     /// The lease ends within the warn time.
     LeaseEnding,
-    /// No note for [`QUIET_AFTER`]: quiet is not idle, but worth seeing.
+    /// No note for [`QUIET_AFTER`], or a wait past [`WAITING_AT_MOST`]: quiet is not
+    /// idle, but worth seeing.
     Quiet,
     /// Nothing.
     None,
+    /// The holder's turn has ended with a report ([`Waiting`]): calm, and last.
+    Waiting,
 }
 
 /// Something the horizon knows will happen.
@@ -303,6 +375,9 @@ pub struct Model<'a> {
     pub vitals: Vitals,
     /// The vitals sampled while open.
     pub samples: &'a [VitalSample],
+    /// Whether the strips were marked against read positions ([`Model::mark_unread`]):
+    /// a PNG has none, so it can't say what is unread.
+    pub reads_known: bool,
 }
 
 impl<'a> Model<'a> {
@@ -402,6 +477,19 @@ impl<'a> Model<'a> {
             checks,
             vitals,
             samples: &snapshot.samples,
+            reads_known: false,
+        }
+    }
+
+    /// Marks the strips whose newest note is newer than `read` says the human last
+    /// read its agent; an agent `read` doesn't know was never read.
+    pub fn mark_unread(&mut self, read: impl Fn(&AgentId) -> Option<Timestamp>) {
+        self.reads_known = true;
+        for s in &mut self.strips {
+            s.unread = s
+                .notes
+                .last()
+                .is_some_and(|n| read(&s.agent).is_none_or(|at| n.created_at > at));
         }
     }
 
@@ -458,11 +546,14 @@ fn strips(
             let last = notes
                 .last()
                 .map_or(claim.claimed_at, |n| n.created_at.max(claim.claimed_at));
+            let waiting = waiting(&notes, now);
             let attention = if claim.lease_until <= now {
                 Attention::Expired
             } else if claim.lease_until.duration_since(now) < LEASE_WARN {
                 Attention::LeaseEnding
-            } else if now.duration_since(last) >= QUIET_AFTER {
+            } else if waiting.is_some_and(|w| !w.long) {
+                Attention::Waiting
+            } else if waiting.is_some() || now.duration_since(last) >= QUIET_AFTER {
                 Attention::Quiet
             } else {
                 Attention::None
@@ -475,6 +566,8 @@ fn strips(
                 lease_until: claim.lease_until,
                 notes,
                 attention,
+                waiting,
+                unread: false,
             })
         })
         .collect();
@@ -484,6 +577,53 @@ fn strips(
             .then(a.lease_until.cmp(&b.lease_until))
     });
     strips
+}
+
+/// The holder's wait, when its newest note (of `notes`, oldest first) is a report.
+fn waiting(notes: &[NoteView], now: Timestamp) -> Option<Waiting> {
+    let newest = notes.last()?;
+    if newest.kind != Growing::Known(NoteKind::Report) {
+        return None;
+    }
+    Some(Waiting {
+        since: newest.created_at,
+        pr: notes.iter().rev().find_map(|n| pr_named(&n.body)),
+        long: now.duration_since(newest.created_at) >= WAITING_AT_MOST,
+    })
+}
+
+/// The last pull request `text` names as `PR #N`, `pull request #N` or a link's
+/// `pull/N`, any case: a number needs the `#` or the `pull/` before it, so `PR 2
+/// days` names none, and neither does an issue's bare `#N`.
+pub fn pr_named(text: &str) -> Option<u64> {
+    let lower = text.to_lowercase();
+    let mut found = None;
+    for (lead, hash) in [("pr", true), ("pull request", true), ("pull/", false)] {
+        for (at, _) in lower.match_indices(lead) {
+            let before = lower[..at].chars().next_back();
+            if before.is_some_and(char::is_alphanumeric) {
+                continue;
+            }
+            let mut rest = &lower[at + lead.len()..];
+            if hash {
+                rest = rest.strip_prefix(' ').unwrap_or(rest);
+                let Some(after) = rest.strip_prefix('#') else {
+                    continue;
+                };
+                rest = after;
+            }
+            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            if digits.is_empty() || rest[digits.len()..].starts_with(char::is_alphanumeric) {
+                continue;
+            }
+            if let Ok(n) = digits.parse()
+                && found.is_none_or(|(f, _)| at > f)
+            {
+                found = Some((at, n));
+            }
+        }
+    }
+    found.map(|(_, n)| n)
 }
 
 /// A task's display status.
@@ -764,8 +904,27 @@ pub fn short(d: SignedDuration) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::short;
+    use super::{pr_named, short};
     use jiff::SignedDuration;
+
+    #[test]
+    fn a_pull_request_is_named_by_pr_and_its_number() {
+        assert_eq!(pr_named("opened PR #72; migration checked"), Some(72));
+        assert_eq!(pr_named("pr#188 is ready"), Some(188));
+        assert_eq!(pr_named("pr 188 is ready"), None);
+        assert_eq!(pr_named("PR 2 days old, PR #7 is not"), Some(7));
+        assert_eq!(pr_named("see https://github.com/o/r/pull/199."), Some(199));
+        assert_eq!(pr_named("pull request 9 awaits"), None);
+        assert_eq!(pr_named("Pull request #9 awaits audit"), Some(9));
+        // The last one named wins.
+        assert_eq!(pr_named("PR #71 merged, so PR #74 is next"), Some(74));
+        // An issue's number, a word ending in "pr" and a number run into letters aren't.
+        assert_eq!(pr_named("GitHub #193 and #194"), None);
+        assert_eq!(pr_named("repr #3"), None);
+        assert_eq!(pr_named("PR #12abc"), None);
+        assert_eq!(pr_named("PR #"), None);
+        assert_eq!(pr_named("ünïcödé PR #5"), Some(5));
+    }
 
     #[test]
     fn durations_read_short() {

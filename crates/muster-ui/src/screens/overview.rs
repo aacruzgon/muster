@@ -47,8 +47,18 @@ pub(super) fn draw(m: &Model<'_>, c: &mut Canvas) {
         let right_x = mid_x + mid_w + 2;
         c.vrule(right_x - 1, top, rows, Ink::Line);
         left(m, c, 1, top, left_w, Stretch::Tall);
-        agents(m, c, mid_x, top, mid_w - 1, Stretch::Tall);
-        right(m, c, right_x + 1, top, w - right_x - 2, Stretch::Tall);
+        let mid_end = agents(m, c, mid_x, top, mid_w - 1, Stretch::Tall);
+        let right_end = right(m, c, right_x + 1, top, w - right_x - 2, Stretch::Tall);
+        // What the columns leave at their feet lists the checks: the right column's
+        // first, which is about health, then the middle's.
+        checks(
+            m,
+            c,
+            &[
+                (right_x + 1, right_end, w - right_x - 2),
+                (mid_x, mid_end, mid_w - 1),
+            ],
+        );
     } else {
         let mid_w = w - mid_x - 1;
         left(m, c, 1, top, left_w, Stretch::Fixed);
@@ -337,9 +347,12 @@ fn receipt(m: &Model<'_>) -> Vec<(Option<CheckLevel>, String, &'static str)> {
         format!("{live} of {} leases live{soonest}", m.strips.len()),
         "claims",
     ));
+    // A holder whose turn ended with a report waits; its silence isn't counted until
+    // the wait is past its limit.
     let silences: Vec<_> = m
         .strips
         .iter()
+        .filter(|s| s.waiting.is_none_or(|w| w.long))
         .map(|s| {
             let last = s.notes.last().map_or(s.claimed_at, |n| n.created_at);
             m.now.duration_since(last)
@@ -808,10 +821,13 @@ fn strip(
     form: Form,
     extra: u16,
 ) -> u16 {
+    // A holder waiting for review gets a thin gray edge: its own state, calm, in no
+    // ink that means something.
     let (tone, tint) = match s.attention {
-        Attention::Expired => (Tone::Alarm, Some(Ink::Alarm)),
-        Attention::LeaseEnding => (Tone::Warn, Some(Ink::Warn)),
-        Attention::Quiet => (Tone::Calm, Some(Ink::Warn)),
+        Attention::Expired => (Tone::Alarm, Some(("▌", Ink::Alarm))),
+        Attention::LeaseEnding => (Tone::Warn, Some(("▌", Ink::Warn))),
+        Attention::Quiet => (Tone::Calm, Some(("▌", Ink::Warn))),
+        Attention::Waiting => (Tone::Calm, Some(("▏", Ink::Line2))),
         Attention::None => (Tone::Calm, None),
     };
     let rows = if form == Form::Calm { 3 } else { 4 };
@@ -823,9 +839,9 @@ fn strip(
     }
     let used = notes(m, c, s, x + 4, row, w.saturating_sub(4), 1 + extra);
     let rows = rows + used - 1;
-    if let Some(ink) = tint {
+    if let Some((edge, ink)) = tint {
         for row in y..y + rows {
-            c.text(x, row, "▌", Pen::new(ink));
+            c.text(x, row, edge, Pen::new(ink));
         }
     }
     c.hot(Rect::new(x, y, w, rows), Target::Task(s.task.clone()));
@@ -848,12 +864,17 @@ fn strip_head(
     tone: Tone,
 ) {
     let inner = x + 2;
+    // Unread: a bold name and a dot after it, whatever the form.
     let name_pen = match form {
+        _ if s.unread => Pen::bold(Ink::Fg),
         Form::Calm => Pen::new(Ink::Fg),
         Form::Full => Pen::bold(Ink::Fg),
     };
     let agent = s.agent.to_string();
-    c.spans(inner, y, &[("◑ ", Pen::new(Ink::Fg2)), (&agent, name_pen)]);
+    let mut at = c.spans(inner, y, &[("◑ ", Pen::new(Ink::Fg2)), (&agent, name_pen)]);
+    if s.unread {
+        at = c.text(at + 1, y, UNREAD, Pen::bold(Ink::Fg));
+    }
     let left = s.lease_until.duration_since(m.now);
     let label = if left.is_negative() {
         format!("-{}", short(left.abs()))
@@ -865,7 +886,17 @@ fn strip_head(
         other => other.ink(),
     };
     let ring_x = x + w - 2;
-    c.text_right(ring_x - 1, y, &label, Pen::new(label_ink));
+    let label_x = c.text_right(ring_x - 1, y, &label, Pen::new(label_ink));
+    if let Some(waiting) = s.waiting {
+        let room = label_x.saturating_sub(at + 4);
+        c.text_in(
+            at + 2,
+            y,
+            &waiting.words_in(usize::from(room)),
+            room,
+            Pen::new(Ink::Fg2),
+        );
+    }
     let ring = Graphic::Lease {
         left: share(left, LEASE),
         tone,
@@ -895,11 +926,17 @@ fn progress(m: &Model<'_>, c: &mut Canvas, s: &Strip, x: u16, row: u16, w: u16) 
     let (phase, ink) = phase(m, s);
     let tl_w = 22.min(room / 3);
     let phase_room = room.saturating_sub(17 + tl_w + 2);
+    // A phase too long for its room drops what follows its first part.
+    let phase = if crate::canvas::width(&phase) > usize::from(phase_room) {
+        phase.split(" · ").next().unwrap_or_default().to_owned()
+    } else {
+        phase
+    };
     c.text_in(inner + 17, row, &phase, phase_room, Pen::new(ink));
     let span = 60.0;
     let mins = |t: jiff::Timestamp| minutes(m.now.duration_since(t));
     let last = s.notes.last().map_or(s.claimed_at, |n| n.created_at);
-    let quiet = m.now.duration_since(last) >= QUIET_AFTER;
+    let quiet = s.attention == Attention::Quiet;
     c.mark(
         Rect::new(x + w - tl_w, row, tl_w, 1),
         Graphic::Timeline {
@@ -959,6 +996,9 @@ fn notes(m: &Model<'_>, c: &mut Canvas, s: &Strip, x: u16, row: u16, w: u16, mos
     used
 }
 
+/// The mark after an agent's name when its newest note is unread.
+pub(super) const UNREAD: &str = "•";
+
 /// A note's age in its column: four cells, or one space after a longer one.
 fn age(ago: &str) -> String {
     if crate::canvas::width(ago) < 4 {
@@ -980,11 +1020,29 @@ fn phase(m: &Model<'_>, s: &Strip) -> (String, Ink) {
             Ink::Alarm,
         ),
         Attention::LeaseEnding => (format!("lease ending · {held}"), Ink::Warn),
+        // A wait past its limit is quiet, and says it reported.
+        Attention::Quiet if let Some(w) = s.waiting => (
+            format!(
+                "reported {} ago · held {held}",
+                short(m.now.duration_since(w.since))
+            ),
+            Ink::Warn,
+        ),
         Attention::Quiet => {
             let last = s.notes.last().map_or(s.claimed_at, |n| n.created_at);
             (
                 format!("working · quiet {}", short(m.now.duration_since(last))),
                 Ink::Warn,
+            )
+        }
+        Attention::Waiting => {
+            let since = s.waiting.map_or(s.claimed_at, |w| w.since);
+            (
+                format!(
+                    "reported {} ago · held {held}",
+                    short(m.now.duration_since(since))
+                ),
+                Ink::Fg2,
             )
         }
         Attention::None => (format!("working · {held}"), Ink::Fg2),
@@ -1003,7 +1061,7 @@ fn minutes(d: jiff::SignedDuration) -> f64 {
 
 /// The right column: the horizon, the vitals and the monitoring chain. On a tall
 /// pane, the horizon lists more, then the charts grow.
-fn right(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16, stretch: Stretch) {
+fn right(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16, stretch: Stretch) -> u16 {
     let shown = m.horizon.len().min(HORIZON);
     let history = u16::from(m.samples.len() < 2);
     let horizon_rows = 2 + 2 * u16::try_from(shown.max(1)).unwrap_or(u16::MAX);
@@ -1020,7 +1078,109 @@ fn right(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16, stretch: Stretch
     let grow = (spare / 3).min(CHART_EXTRA);
     let y = horizon(m, c, x, y, w, shown + more);
     let y = vitals(m, c, x, y + 1, w, grow);
-    watching(m, c, x, y + 1, w);
+    watching(m, c, x, y + 1, w)
+}
+
+/// The fewest rows the checks take in a column: a gap, the head and two checks.
+const CHECKS_MIN: u16 = 4;
+
+/// The widest a check's name column is.
+const CHECK_NAME: usize = 20;
+
+/// On a tall pane, the checks in the rows the columns leave empty, each `(x, end, w)`:
+/// the column, the row its content ends at, its width. One line each, those not ok
+/// first: the mark, the name and its detail, short. A column with fewer than
+/// [`CHECKS_MIN`] rows left takes none; what doesn't fit is counted, with the way to
+/// health. Nothing is drawn over what the columns drew.
+fn checks(m: &Model<'_>, c: &mut Canvas, columns: &[(u16, u16, u16)]) {
+    if m.checks.is_empty() {
+        return;
+    }
+    let mut order: Vec<&crate::model::Check> = m.checks.iter().collect();
+    order.sort_by_key(|ch| match ch.level {
+        CheckLevel::Fail => 0,
+        CheckLevel::Warn => 1,
+        CheckLevel::Ok => 2,
+    });
+    let name_w = order
+        .iter()
+        .map(|ch| crate::canvas::width(&ch.name))
+        .max()
+        .unwrap_or(0)
+        .min(CHECK_NAME);
+    let name_w = u16::try_from(name_w).unwrap_or(0);
+    let usable: Vec<(u16, u16, u16)> = columns
+        .iter()
+        .copied()
+        .filter(|&(_, end, w)| rows_from(c, end) >= CHECKS_MIN && w >= 20)
+        .collect();
+    let mut rest = order.as_slice();
+    let mut first = true;
+    for (i, &(x, end, w)) in usable.iter().enumerate() {
+        if rest.is_empty() {
+            break;
+        }
+        let rows = rows_from(c, end);
+        let y = end + 1;
+        let (ok, _, _) = m.check_levels();
+        let head = if first { "CHECKS" } else { "CHECKS · CONT." };
+        let count = format!("{ok} of {} ok", m.checks.len());
+        section(c, x, y, w, head, &[(&count, Pen::new(Ink::Fg3))]);
+        first = false;
+        // The rows under the head; the last says how many more when not all fit.
+        let room = usize::from(rows - 2);
+        let last_column = i + 1 == usable.len();
+        let fits = if rest.len() <= room {
+            rest.len()
+        } else if last_column {
+            room - 1
+        } else {
+            room
+        };
+        for (i, ch) in rest.iter().take(fits).enumerate() {
+            let row = y + 1 + u16::try_from(i).unwrap_or(0);
+            check_line(c, x, row, w, name_w, ch);
+        }
+        rest = &rest[fits..];
+        if !rest.is_empty() && last_column {
+            let row = y + 1 + u16::try_from(fits).unwrap_or(0);
+            let at = c.text(
+                x,
+                row,
+                &format!("+{} more ", rest.len()),
+                Pen::new(Ink::Fg3),
+            );
+            let end = c.text(at, row, "→ 5 Health", Pen::new(Ink::Fg3));
+            c.hot(Rect::new(at, row, end - at, 1), Target::Key('5'));
+        }
+    }
+}
+
+/// One check on one line: `✓ name   detail`.
+fn check_line(c: &mut Canvas, x: u16, y: u16, w: u16, name_w: u16, ch: &crate::model::Check) {
+    let (mark, ink) = check_mark(ch.level);
+    c.text(x, y, mark, Pen::new(ink));
+    let name_ink = if ch.level == CheckLevel::Ok {
+        Ink::Fg2
+    } else {
+        ink
+    };
+    c.text_in(
+        x + 2,
+        y,
+        &ch.name,
+        name_w.min(w.saturating_sub(2)),
+        Pen::new(name_ink),
+    );
+    let at = x + 2 + name_w + 2;
+    let detail = crate::markdown::flat(&ch.detail);
+    c.text_in(
+        at,
+        y,
+        &detail,
+        (x + w).saturating_sub(at),
+        Pen::new(Ink::Fg3),
+    );
 }
 
 fn horizon(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16, most: usize) -> u16 {
@@ -1267,4 +1427,88 @@ fn watching(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16) -> u16 {
     let at = key(c, y, "1st");
     not_yet(c, at, y, (x + w).saturating_sub(at), "");
     y + 1
+}
+
+#[cfg(test)]
+mod audit {
+    use jiff::tz::TimeZone;
+
+    use super::{Stretch, agents, draw, left_width, right};
+    use crate::canvas::{Canvas, Frame, Pixels};
+    use crate::model::Model;
+    use crate::snapshot::Snapshot;
+    use crate::theme::{Mode, Theme};
+
+    /// A column drawn alone, returning the row its content ends at.
+    type Column<'a> = &'a dyn Fn(&mut Canvas) -> u16;
+
+    fn blank(f: &Frame, x: u16, y: u16) -> bool {
+        f.cells[(x, y)].symbol() == " "
+    }
+
+    /// The checks go under the row each column says its content ends at: so that row
+    /// must be true. Each column drawn alone leaves every row under its end blank, and
+    /// the whole overview, checks and all, is that column above its end, cell for cell.
+    #[test]
+    fn the_checks_draw_only_under_what_each_column_drew() {
+        let fixtures = [
+            include_str!("../../tests/fixtures/needs-you.json"),
+            include_str!("../../tests/fixtures/all-clear.json"),
+            include_str!("../../tests/fixtures/cannot-vouch.json"),
+        ];
+        for json in fixtures {
+            let s: Snapshot = serde_json::from_str(json).expect("the fixture");
+            let m = Model::new(&s, s.taken_at, TimeZone::UTC);
+            for cols in (150..=330).step_by(9).chain([330]) {
+                for rows in (30..=100).step_by(2) {
+                    let new = || Canvas::new(cols, rows, Theme::new(Mode::Light), Pixels::TextOnly);
+                    let mut whole = new();
+                    draw(&m, &mut whole);
+                    let whole = whole.finish();
+                    // The geometry `draw` uses for the three columns.
+                    let mid_x = left_width(cols) + 4;
+                    let mid_w = (cols - mid_x) * 52 / 100;
+                    let right_x = mid_x + mid_w + 2;
+                    let mid: Column<'_> = &|c| agents(&m, c, mid_x, 3, mid_w - 1, Stretch::Tall);
+                    let rt: Column<'_> =
+                        &|c| right(&m, c, right_x + 1, 3, cols - right_x - 2, Stretch::Tall);
+                    for (x, w, column) in [
+                        (mid_x, mid_w - 1, mid),
+                        (right_x + 1, cols - right_x - 2, rt),
+                    ] {
+                        let mut alone = new();
+                        let end = column(&mut alone);
+                        let alone = alone.finish();
+                        for y in 0..rows.saturating_sub(1) {
+                            for cx in x..x + w {
+                                if y > end {
+                                    assert!(
+                                        blank(&alone, cx, y),
+                                        "{cols}x{rows}: column {x} drew at ({cx}, {y}) under its end {end}"
+                                    );
+                                } else if y >= 3 {
+                                    assert_eq!(
+                                        alone.cells[(cx, y)].symbol(),
+                                        whole.cells[(cx, y)].symbol(),
+                                        "{cols}x{rows}: ({cx}, {y}) changed above end {end}"
+                                    );
+                                }
+                            }
+                        }
+                        // Nothing of the checks past the column's right edge.
+                        if x + w < cols {
+                            for y in end + 1..rows.saturating_sub(1) {
+                                assert_eq!(
+                                    alone.cells[(x + w, y)].symbol(),
+                                    whole.cells[(x + w, y)].symbol(),
+                                    "{cols}x{rows}: ({}, {y}) past the column",
+                                    x + w
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

@@ -37,6 +37,7 @@ use crate::graphic::{self, CellSize};
 use crate::model::Model;
 use crate::screens::{self, Screen};
 use crate::snapshot::Snapshot;
+use crate::state::Reads;
 use crate::theme::{Ink, Mode, Style, Theme};
 
 /// Where the live view's answers come from.
@@ -81,6 +82,8 @@ pub struct Options {
     pub medium: Option<Medium>,
     /// The time zone of the clock.
     pub tz: TimeZone,
+    /// Where the read positions are kept (`ui-read.toml`), if anywhere.
+    pub reads: Option<PathBuf>,
 }
 
 /// How long to wait for the pane's replies to the start-up queries.
@@ -207,6 +210,8 @@ struct View {
     layout: screens::detail::Layout,
     /// Where the style is kept.
     config: Option<PathBuf>,
+    /// When each agent was last read here.
+    reads: Kept,
     images: Images,
     /// The pixels of the marks drawn in the last two frames, by content hash, so an
     /// image that only moved (a resize, a view switch back) isn't drawn again.
@@ -316,6 +321,7 @@ impl View {
             opened: None,
             layout: screens::detail::Layout::default(),
             config: options.config,
+            reads: Kept::open(options.reads),
             images: Images::new(medium),
             rendered: HashMap::new(),
             rendered_before: HashSet::new(),
@@ -673,7 +679,12 @@ impl View {
         } else {
             self.snapshot.taken_at
         };
-        let model = Model::new(&self.snapshot, now, self.tz.clone());
+        if let Some((id, _)) = &self.opened {
+            let id = id.clone();
+            self.read_task(&id, now);
+        }
+        let mut model = Model::new(&self.snapshot, now, self.tz.clone());
+        model.mark_unread(|agent| self.reads.reads.get(agent));
         let mut canvas = Canvas::new(size.cols, size.rows, self.theme, pixels);
         if let Some((id, scroll)) = &mut self.opened {
             let most = screens::detail::draw_with(
@@ -689,22 +700,11 @@ impl View {
             screens::draw(screen, &model, &mut canvas);
         }
         if let Some((note, _)) = &self.note {
-            let y = size.rows.saturating_sub(1);
-            // Left of `at <address>`, which ends a cell from the edge.
             let address = match &self.opened {
                 Some((id, _)) => format!("@task/{id}"),
                 None => screen.address().to_owned(),
             };
-            let used = crate::canvas::width(note) + crate::canvas::width(&address) + 6;
-            let x = canvas
-                .width()
-                .saturating_sub(u16::try_from(used).unwrap_or(u16::MAX));
-            canvas.text(
-                x,
-                y,
-                note,
-                crate::canvas::Pen::new(Ink::Warn).on(Ink::Panel),
-            );
+            draw_note(&mut canvas, note, &address);
         }
         if let Some((x, y)) = self.hover
             && let Some((area, _)) = canvas.target_at(x, y).cloned()
@@ -749,6 +749,33 @@ impl View {
         Ok(())
     }
 
+    /// Reads the holder of the opened task `id` up to its newest note (or `now`, when
+    /// it has none), and keeps that when it moved. A task no one holds reads no agent.
+    fn read_task(&mut self, id: &TaskId, now: Timestamp) {
+        let Some(claim) = self
+            .snapshot
+            .tasks
+            .iter()
+            .filter(|t| t.id == *id)
+            .find_map(|t| t.claim.as_ref())
+        else {
+            return;
+        };
+        let newest = self
+            .snapshot
+            .details
+            .iter()
+            .find(|d| d.task.id == *id)
+            .and_then(|d| d.notes.as_ref())
+            .and_then(|notes| notes.iter().map(|n| n.created_at).max());
+        if let Some(why) = self.reads.mark(&claim.agent, newest.unwrap_or(now), now) {
+            self.note = Some((
+                format!("read positions not kept: {why}"),
+                Instant::now() + NOTE_FOR,
+            ));
+        }
+    }
+
     /// The marks as images: each re-sent only when its content or place changed, and
     /// drawn again only when its content changed. Returns how many were sent.
     fn marks(&mut self, out: &mut String, frame: &Frame, cell: CellSize) -> anyhow::Result<usize> {
@@ -783,12 +810,81 @@ impl View {
     }
 }
 
+/// The read positions, where they are kept, and whether keeping them has failed.
+#[derive(Debug, Default)]
+struct Kept {
+    reads: Reads,
+    path: Option<PathBuf>,
+    /// A failure is said once, not each frame.
+    failed: bool,
+}
+
+impl Kept {
+    /// The positions kept at `path`, if it names a file.
+    fn open(path: Option<PathBuf>) -> Self {
+        Self {
+            reads: path.as_deref().map(Reads::load).unwrap_or_default(),
+            path,
+            failed: false,
+        }
+    }
+
+    /// Reads `agent` up to `at` and, when that moved it, keeps the positions as of
+    /// `now`; the error, the first time keeping them fails.
+    fn mark(
+        &mut self,
+        agent: &muster_core::AgentId,
+        at: Timestamp,
+        now: Timestamp,
+    ) -> Option<String> {
+        if !self.reads.mark(agent, at) {
+            return None;
+        }
+        let path = self.path.as_ref()?;
+        let why = self.reads.save(path, now).err()?;
+        if self.failed {
+            return None;
+        }
+        self.failed = true;
+        Some(why.to_string())
+    }
+}
+
 /// The note that `ui.toml` couldn't give the style, and until when it shows.
 fn warning_note(warning: &str) -> (String, Instant) {
     (
-        format!("{warning}; vivid until c writes a good file"),
+        format!("{warning}; vivid until c, in a task, writes a good file"),
         Instant::now() + WARNING_FOR,
     )
+}
+
+/// The most rows a note takes above the key row when it doesn't fit in it.
+const NOTE_ROWS: usize = 4;
+
+/// Draws `note` in the key row, left of `at <address>`, which ends a cell from the
+/// edge; a note too long for that is wrapped onto the rows above the key row, on
+/// the key row's panel, so none of it is cut.
+fn draw_note(canvas: &mut Canvas, note: &str, address: &str) {
+    let pen = crate::canvas::Pen::new(Ink::Warn).on(Ink::Panel);
+    let (cols, rows) = (canvas.width(), canvas.height());
+    let key_row = rows.saturating_sub(1);
+    let used = crate::canvas::width(note) + crate::canvas::width(address) + 6;
+    if used <= usize::from(cols) {
+        let x = cols.saturating_sub(u16::try_from(used).unwrap_or(u16::MAX));
+        canvas.text(x, key_row, note, pen);
+        return;
+    }
+    let room = cols.saturating_sub(2);
+    let lines = crate::markdown::wrap_plain(note, room, NOTE_ROWS);
+    let n = u16::try_from(lines.len()).unwrap_or(0).min(key_row);
+    let top = key_row - n;
+    let area = Rect::new(0, top, cols, n);
+    canvas.unmark(area);
+    canvas.panel(area, Ink::Panel);
+    for (y, line) in (top..key_row).zip(&lines) {
+        canvas.text_in(0, y, &" ".repeat(usize::from(cols)), cols, pen);
+        canvas.text_in(1, y, line, room, pen);
+    }
 }
 
 /// The file `MUSTER_UI_TRACE` names, opened to append, if it names one that opens.
@@ -845,7 +941,7 @@ mod tests {
     use jiff::tz::TimeZone;
     use serde_json::Value;
 
-    use super::{Follow, Images, Medium, Step, View, warning_note};
+    use super::{Follow, Images, Medium, Step, View, draw_note, warning_note};
     use crate::live::term::PaneSize;
     use crate::theme::Style;
 
@@ -1076,6 +1172,7 @@ mod tests {
             opened: None,
             layout: screens::detail::Layout::default(),
             config,
+            reads: super::Kept::default(),
             images: Images::new(Medium::Inline),
             rendered: HashMap::new(),
             rendered_before: HashSet::new(),
@@ -1115,6 +1212,79 @@ mod tests {
     }
 
     #[test]
+    fn opening_a_task_reads_its_holder_and_keeps_it() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join("muster").join(crate::state::FILE);
+        let mut view = still(None, None);
+        view.snapshot = serde_json::from_str(include_str!("../../tests/fixtures/needs-you.json"))
+            .expect("the fixture");
+        view.reads = super::Kept::open(Some(path.clone()));
+        let now = view.snapshot.taken_at;
+        let unread = |view: &View| {
+            let mut model = Model::new(&view.snapshot, now, TimeZone::UTC);
+            model.mark_unread(|a| view.reads.reads.get(a));
+            model
+                .strips
+                .iter()
+                .filter(|s| s.unread)
+                .map(|s| s.task.to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(unread(&view).len(), 7);
+        // A click on the strip opens the task; the frame reads its holder.
+        let id: muster_core::TaskId = "mus-88".parse().expect("an id");
+        view.opened = Some((id.clone(), 0));
+        view.read_task(&id, now);
+        assert!(!unread(&view).contains(&"mus-88".to_owned()));
+        assert_eq!(unread(&view).len(), 6);
+        // Kept on disk, for the next run.
+        let kept = crate::state::Reads::load(&path);
+        let agent: muster_core::AgentId = "mac:r4-notifier".parse().expect("an agent");
+        assert!(kept.get(&agent).is_some());
+        // A task no one holds reads no one.
+        let blocked: muster_core::TaskId = "mus-61".parse().expect("an id");
+        view.read_task(&blocked, now);
+        assert_eq!(crate::state::Reads::load(&path).len(), 1);
+    }
+
+    #[test]
+    fn a_long_note_on_a_narrow_pane_is_wrapped_whole_above_the_key_row() {
+        let note = warning_note(
+            "/Users/someone/.config/muster/ui.toml isn't TOML: TOML parse error at line 1, column 9",
+        )
+        .0;
+        let text = |canvas: Canvas| {
+            let frame = canvas.finish();
+            (0..frame.cells.area.height)
+                .map(|y| {
+                    (0..frame.cells.area.width)
+                        .map(|x| frame.cells[(x, y)].symbol().to_owned())
+                        .collect::<String>()
+                        .trim()
+                        .to_owned()
+                })
+                .collect::<Vec<_>>()
+        };
+        for cols in [40, 60, 99, 200] {
+            let mut canvas = Canvas::new(cols, 20, Theme::new(Mode::Dark), Pixels::TextOnly);
+            draw_note(&mut canvas, &note, "@overview");
+            let shown = text(canvas).join(" ");
+            let words: Vec<&str> = shown.split_whitespace().collect();
+            let want: Vec<&str> = note.split_whitespace().collect();
+            assert!(
+                words.windows(want.len()).any(|w| w == want.as_slice()),
+                "{cols}: {shown}"
+            );
+        }
+        // On a wide pane it stays in the key row.
+        let mut canvas = Canvas::new(200, 20, Theme::new(Mode::Dark), Pixels::TextOnly);
+        draw_note(&mut canvas, &note, "@overview");
+        let rows = text(canvas);
+        assert!(rows[19].contains("in a task"), "{rows:?}");
+        assert!(rows[..19].iter().all(String::is_empty));
+    }
+
+    #[test]
     fn a_broken_ui_toml_is_a_note_and_c_mends_it() {
         let dir = tempfile::tempdir().expect("a temporary directory");
         let path = dir.path().join("ui.toml");
@@ -1133,5 +1303,25 @@ mod tests {
             crate::config::chosen(None, Some(&path)),
             (Style::Quiet, None)
         ));
+    }
+}
+
+#[cfg(test)]
+mod audit {
+    use super::{draw_note, warning_note};
+    use crate::canvas::{Canvas, Pixels};
+    use crate::theme::{Mode, Theme};
+
+    /// A note on a pane of any size, down to none, is drawn without a panic.
+    #[test]
+    fn a_note_on_any_small_pane_draws() {
+        let note = warning_note("/a/very/long/path/to/ui.toml isn't TOML: broken").0;
+        for cols in 0..=30 {
+            for rows in 0..=6 {
+                let mut canvas = Canvas::new(cols, rows, Theme::new(Mode::Dark), Pixels::TextOnly);
+                draw_note(&mut canvas, &note, "@overview");
+                let _ = canvas.finish();
+            }
+        }
     }
 }

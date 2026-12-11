@@ -89,7 +89,7 @@ CLAIMS = [
       (12, "report", "exit mapping rows 1-3 done; SIGTERM pass-through next")]),
     ("gfs-208", "walk timing: STEP_DIRECTION off by one tick", "debian:gfs-walk-timing", 57, 10,
      [(40, "progress", "golden test for STEP_DIRECTION diagonal added"),
-      (1, "report", "PR #214 merged 8e41d07; closing with evidence")]),
+      (1, "report", "PR #214 ready for audit: CI green at 8e41d07")]),
 ]
 
 ON_YOU = [
