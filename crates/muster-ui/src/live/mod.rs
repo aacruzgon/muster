@@ -778,7 +778,7 @@ mod tests {
     use jiff::tz::TimeZone;
     use serde_json::Value;
 
-    use crate::canvas::{Canvas, Pixels};
+    use crate::canvas::{Canvas, Pixels, Target};
     use crate::model::Model;
     use crate::screens::{self, Screen};
     use crate::snapshot::Snapshot;
@@ -872,6 +872,79 @@ mod tests {
                     if screen == Screen::Overview && cols == 200 {
                         assert!(shown.contains("x]52;c;"), "the hostile title isn't drawn");
                     }
+                }
+            }
+        }
+    }
+
+    /// Markdown an agent could write to attack the pane or the human: escapes inside
+    /// every construct, a link to a script, an image that would call home, raw HTML,
+    /// and a table and a quote that carry more escapes.
+    const HOSTILE_MD: &str = concat!(
+        "# Head \x1b]0;owned\x07 **bold\x1b[2J** *slant\u{9b}31m*\n\n",
+        "Run `rm -rf / \x1b]52;c;ZXZpbA==\x07` now.\n\n",
+        "[click\u{9b}2J\x07 me](javascript:alert(1)) and [raw](x\x1b_Ga=d) and ",
+        "![tracker\x07](https://evil.example/pixel.png?id=1)\n\n",
+        "<script>alert('\x1bP+q\x1b\\')</script>\n\n",
+        "```\nfn main() {\x1b[31m\tprintln!(\"\x1b]8;;http://x\x1b\\\");\n}\n```\n\n",
+        "> quoted \x1b[5m blink\n\n",
+        "- [x] done \x08\x08\n- [ ] item \x1b[?1049l\n\n",
+        "| a\x1b[7m | b |\n|---|---|\n| \x1b]0;t\x07c | d |\n",
+    );
+
+    #[test]
+    fn hostile_markdown_in_an_opened_task_is_set_as_text_only() {
+        let text = include_str!("../../tests/fixtures/needs-you.json");
+        let mut s: Value = serde_json::from_str(text).unwrap();
+        for d in s["details"].as_array_mut().unwrap() {
+            d["task"]["body"] = Value::from(HOSTILE_MD);
+            d["task"]["report"] = Value::from(HOSTILE_MD);
+            d["task"]["acceptance"] = serde_json::json!([HOSTILE_MD]);
+            for n in d["notes"].as_array_mut().into_iter().flatten() {
+                n["body"] = Value::from(HOSTILE_MD);
+            }
+        }
+        let s: Snapshot = serde_json::from_value(s).unwrap();
+        let model = Model::new(&s, s.taken_at, TimeZone::UTC);
+        for d in &s.details {
+            for (cols, rows) in [(200, 400), (60, 600)] {
+                let mut canvas = Canvas::new(cols, rows, Theme::new(Mode::Dark), Pixels::Drawn);
+                screens::detail::draw(&model, &mut canvas, Screen::Overview, &d.task.id, 0);
+                let frame = canvas.finish();
+                let mut out = String::new();
+                super::cells::draw(&mut out, None, &frame.cells);
+                only_our_escapes(&out);
+                // A click can only press a key or go back: nothing in the text opens.
+                assert!(
+                    frame
+                        .hot
+                        .iter()
+                        .all(|(_, t)| matches!(t, Target::Key(_) | Target::Back)),
+                    "a region of the task view opens something"
+                );
+                let shown: String = (0..rows)
+                    .map(|y| {
+                        let row: String = (0..cols)
+                            .map(|x| frame.cells[(x, y)].symbol().to_owned())
+                            .collect();
+                        row.trim_end().to_owned() + "\n"
+                    })
+                    .collect();
+                if cols == 200 {
+                    // Styles, not markers; the link's address shown as text; the
+                    // image only as its alt text; the HTML as written.
+                    assert!(shown.contains("Head ]0;owned bold[2J slant31m"), "{shown}");
+                    assert!(
+                        shown.contains("click2J me (javascript:alert(1))"),
+                        "{shown}"
+                    );
+                    // A destination with an escape in it isn't a link: it stays text.
+                    assert!(shown.contains("[raw](x_Ga=d)"), "{shown}");
+                    assert!(shown.contains("[image: tracker]"), "{shown}");
+                    assert!(!shown.contains("evil.example"), "{shown}");
+                    assert!(shown.contains("<script>alert('P+q\\')</script>"), "{shown}");
+                    assert!(shown.contains("[x] done"), "{shown}");
+                    assert!(!shown.contains("**"), "{shown}");
                 }
             }
         }

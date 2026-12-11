@@ -20,20 +20,26 @@ pub enum Pixels {
     TextOnly,
 }
 
-/// How text is set: its ink and weight, and the panel under it.
+/// How text is set: its ink, its weight and slant, and the panel under it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Pen {
     ink: Ink,
-    bold: bool,
+    style: Modifier,
     bg: Option<Ink>,
 }
+
+/// The modifiers a [`Pen`] sets or clears; any other a cell has is kept.
+const PEN_STYLES: Modifier = Modifier::BOLD
+    .union(Modifier::ITALIC)
+    .union(Modifier::UNDERLINED)
+    .union(Modifier::CROSSED_OUT);
 
 impl Pen {
     /// Regular text in `ink`, on whatever is under it.
     pub const fn new(ink: Ink) -> Self {
         Self {
             ink,
-            bold: false,
+            style: Modifier::empty(),
             bg: None,
         }
     }
@@ -42,14 +48,61 @@ impl Pen {
     pub const fn bold(ink: Ink) -> Self {
         Self {
             ink,
-            bold: true,
+            style: Modifier::BOLD,
             bg: None,
         }
     }
 
     /// Whether the text is bold.
     pub const fn is_bold(self) -> bool {
-        self.bold
+        self.style.contains(Modifier::BOLD)
+    }
+
+    /// The ink.
+    pub const fn ink(self) -> Ink {
+        self.ink
+    }
+
+    /// The same pen in `ink`.
+    #[must_use]
+    pub const fn in_ink(self, ink: Ink) -> Self {
+        Self { ink, ..self }
+    }
+
+    /// The same pen, bold.
+    #[must_use]
+    pub const fn strong(self) -> Self {
+        Self {
+            style: self.style.union(Modifier::BOLD),
+            ..self
+        }
+    }
+
+    /// The same pen, slanted.
+    #[must_use]
+    pub const fn italic(self) -> Self {
+        Self {
+            style: self.style.union(Modifier::ITALIC),
+            ..self
+        }
+    }
+
+    /// The same pen, underlined.
+    #[must_use]
+    pub const fn underlined(self) -> Self {
+        Self {
+            style: self.style.union(Modifier::UNDERLINED),
+            ..self
+        }
+    }
+
+    /// The same pen, struck through.
+    #[must_use]
+    pub const fn crossed(self) -> Self {
+        Self {
+            style: self.style.union(Modifier::CROSSED_OUT),
+            ..self
+        }
     }
 
     /// The same pen on a panel of `bg`.
@@ -59,6 +112,11 @@ impl Pen {
             bg: Some(bg),
             ..self
         }
+    }
+
+    /// The panel under it, if it sets one.
+    pub const fn bg(self) -> Option<Ink> {
+        self.bg
     }
 }
 
@@ -205,12 +263,9 @@ impl Canvas {
         if let Some(bg) = pen.bg {
             style = style.bg(self.theme.cell(bg));
         }
-        if pen.bold {
-            style = style.add_modifier(Modifier::BOLD);
-        } else {
-            style = style.remove_modifier(Modifier::BOLD);
-        }
         style
+            .add_modifier(pen.style)
+            .remove_modifier(PEN_STYLES.difference(pen.style))
     }
 
     /// Writes `text` at column `x` of row `y`, clipped at the pane's edge, and returns

@@ -120,8 +120,9 @@ fn drawn(ctx: &mut RenderContext, ch: char, fg: Rgb, r: Rect) {
     ctx.stroke_path(&path);
 }
 
-/// Draws the cells' text: one glyph per cell, in runs of one colour and weight, and
-/// the underlines.
+/// Draws the cells' text: one glyph per cell, in runs of one colour, weight and
+/// slant, and the underlines and strike-throughs. The bundled font has no italic, so
+/// italic is the upright face slanted about the baseline.
 fn text(ctx: &mut RenderContext, resources: &mut Resources, frame: &Frame, cell: CellSize) {
     let area = frame.cells.area;
     let cw = f64::from(cell.width);
@@ -132,7 +133,7 @@ fn text(ctx: &mut RenderContext, resources: &mut Resources, frame: &Frame, cell:
     let charmap = font.charmap();
     let fg_default = theme.rgb(Ink::Fg);
     for y in 0..area.height {
-        let mut runs: Vec<(Rgb, bool, Vec<Glyph>)> = Vec::new();
+        let mut runs: Vec<(Rgb, bool, bool, Vec<Glyph>)> = Vec::new();
         for x in 0..area.width {
             let c = &frame.cells[(x, y)];
             let Some(ch_) = c.symbol().chars().next().filter(|c| !c.is_whitespace()) else {
@@ -140,15 +141,21 @@ fn text(ctx: &mut RenderContext, resources: &mut Resources, frame: &Frame, cell:
             };
             let fg = Rgb::of(c.fg).unwrap_or(fg_default);
             let bold = c.modifier.contains(Modifier::BOLD);
-            if c.modifier.contains(Modifier::UNDERLINED) {
-                let y0 = f64::from(y) * ch + f64::from(m.baseline) + 3.0 * cell.scale();
-                ctx.set_paint(color(fg));
-                ctx.fill_rect(&Rect::new(
-                    f64::from(x) * cw,
-                    y0,
-                    f64::from(x + 1) * cw,
-                    y0 + 1.5 * cell.scale(),
-                ));
+            let italic = c.modifier.contains(Modifier::ITALIC);
+            for (line, below_baseline) in [
+                (Modifier::UNDERLINED, 3.0 * cell.scale()),
+                (Modifier::CROSSED_OUT, -0.3 * f64::from(m.size)),
+            ] {
+                if c.modifier.contains(line) {
+                    let y0 = f64::from(y) * ch + f64::from(m.baseline) + below_baseline;
+                    ctx.set_paint(color(fg));
+                    ctx.fill_rect(&Rect::new(
+                        f64::from(x) * cw,
+                        y0,
+                        f64::from(x + 1) * cw,
+                        y0 + 1.5 * cell.scale(),
+                    ));
+                }
             }
             let Some(id) = charmap
                 .map(ch_)
@@ -174,12 +181,21 @@ fn text(ctx: &mut RenderContext, resources: &mut Resources, frame: &Frame, cell:
                 y: f32::from(y) * f32::from(cell.height) + m.baseline,
             };
             match runs.last_mut() {
-                Some((rf, rb, glyphs)) if *rf == fg && *rb == bold => glyphs.push(glyph),
-                _ => runs.push((fg, bold, vec![glyph])),
+                Some((rf, rb, ri, glyphs)) if *rf == fg && *rb == bold && *ri == italic => {
+                    glyphs.push(glyph);
+                }
+                _ => runs.push((fg, bold, italic, vec![glyph])),
             }
         }
-        for (fg, bold, glyphs) in runs {
-            ctx.set_transform(Affine::IDENTITY);
+        let baseline = f64::from(y) * ch + f64::from(m.baseline);
+        for (fg, bold, italic, glyphs) in runs {
+            ctx.set_transform(if italic {
+                Affine::translate((0.0, baseline))
+                    * Affine::skew(-0.2, 0.0)
+                    * Affine::translate((0.0, -baseline))
+            } else {
+                Affine::IDENTITY
+            });
             ctx.set_paint(color(fg));
             // A glyph the font can't draw is skipped, never a reason to fail the frame.
             let _ = ctx

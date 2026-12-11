@@ -59,8 +59,14 @@ fn sgr(out: &mut String, fg: Color, bg: Color, modifier: Modifier) {
     if modifier.contains(Modifier::BOLD) {
         out.push_str(";1");
     }
+    if modifier.contains(Modifier::ITALIC) {
+        out.push_str(";3");
+    }
     if modifier.contains(Modifier::UNDERLINED) {
         out.push_str(";4");
+    }
+    if modifier.contains(Modifier::CROSSED_OUT) {
+        out.push_str(";9");
     }
     if let Color::Rgb(r, g, b) = fg {
         let _ = write!(out, ";38;2;{r};{g};{b}");

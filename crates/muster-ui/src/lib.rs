@@ -15,6 +15,7 @@ pub mod canvas;
 pub mod cli;
 pub mod graphic;
 pub mod live;
+pub mod markdown;
 pub mod metrics;
 pub mod model;
 pub mod raster;
