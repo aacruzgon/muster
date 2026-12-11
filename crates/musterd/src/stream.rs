@@ -15,6 +15,10 @@
 //! sends every event there but those at or before the cursor in its own change set, so it
 //! repeats rather than skips; a client drops a repeat by `entry.id`. With no
 //! `Last-Event-ID`, the stream starts at the clock.
+//!
+//! An old `Last-Event-ID` can be far behind: up to the feed's 30 days. The stream catches up
+//! one page of change sets ([`PAGE`]) at a time, as the client takes them, so what it holds
+//! is at most one page's events, never the feed between the cursor and now.
 
 use core::convert::Infallible;
 use core::time::Duration;
@@ -77,6 +81,8 @@ impl Cursor {
 struct Follow<S> {
     state: AppState<S>,
     first: Versionstamp,
+    /// Where the next read starts while the stream catches up: past the last full page.
+    catching_up: Option<Versionstamp>,
     newest: Option<Versionstamp>,
     sent: BTreeSet<Versionstamp>,
     resume: Option<Cursor>,
@@ -85,51 +91,49 @@ struct Follow<S> {
 }
 
 impl<S: Store + 'static> Follow<S> {
+    /// Reads one page of the feed: past the last full page while it catches up, otherwise
+    /// from the overlap before the newest stamp sent.
     async fn read(&mut self) -> Result<(), muster_store::StoreError> {
-        let mut since = self
-            .newest
-            .map_or(self.first, |n| n.saturating_sub(OVERLAP));
-        loop {
-            let page = self.state.store().changes_since(since, PAGE).await?;
-            let full = page.len() >= usize::try_from(PAGE.get()).unwrap_or(usize::MAX);
-            let last = page.last().map(|set| set.versionstamp);
-            for set in page {
-                if !self.sent.insert(set.versionstamp) {
+        let since = self.catching_up.unwrap_or_else(|| {
+            self.newest
+                .map_or(self.first, |n| n.saturating_sub(OVERLAP))
+        });
+        let page = self.state.store().changes_since(since, PAGE).await?;
+        let full = page.len() >= usize::try_from(PAGE.get()).unwrap_or(usize::MAX);
+        let last = page.last().map(|set| set.versionstamp);
+        for set in page {
+            if !self.sent.insert(set.versionstamp) {
+                continue;
+            }
+            self.newest = Some(
+                self.newest
+                    .map_or(set.versionstamp, |n| n.max(set.versionstamp)),
+            );
+            for (index, entry) in set.entries.iter().enumerate() {
+                let cursor = Cursor {
+                    stamp: set.versionstamp,
+                    index,
+                };
+                if self
+                    .resume
+                    .is_some_and(|r| r.stamp == cursor.stamp && cursor.index <= r.index)
+                {
                     continue;
                 }
-                self.newest = Some(
-                    self.newest
-                        .map_or(set.versionstamp, |n| n.max(set.versionstamp)),
-                );
-                for (index, entry) in set.entries.iter().enumerate() {
-                    let cursor = Cursor {
-                        stamp: set.versionstamp,
-                        index,
-                    };
-                    if self
-                        .resume
-                        .is_some_and(|r| r.stamp == cursor.stamp && cursor.index <= r.index)
-                    {
-                        continue;
-                    }
-                    let Ok(view) = HistoryView::try_from(entry) else {
-                        tracing::error!(event = %entry.id, "an event the stream can't show");
-                        continue;
-                    };
-                    let item = StreamItem {
-                        cursor: cursor.text(),
-                        entry: view,
-                    };
-                    if let Ok(event) = Event::default().id(cursor.text()).json_data(&item) {
-                        self.ready.push_back(event);
-                    }
+                let Ok(view) = HistoryView::try_from(entry) else {
+                    tracing::error!(event = %entry.id, "an event the stream can't show");
+                    continue;
+                };
+                let item = StreamItem {
+                    cursor: cursor.text(),
+                    entry: view,
+                };
+                if let Ok(event) = Event::default().id(cursor.text()).json_data(&item) {
+                    self.ready.push_back(event);
                 }
             }
-            match last.and_then(Versionstamp::next) {
-                Some(next) if full => since = next,
-                _ => break,
-            }
         }
+        self.catching_up = last.and_then(Versionstamp::next).filter(|_| full);
         if let Some(newest) = self.newest {
             let floor = newest.saturating_sub(OVERLAP);
             self.sent.retain(|s| *s >= floor);
@@ -159,6 +163,7 @@ async fn stream_events<S: Store + 'static>(
     let follow = Follow {
         state,
         first,
+        catching_up: None,
         newest: None,
         sent: BTreeSet::new(),
         resume,
@@ -178,7 +183,7 @@ fn events<S: Store + 'static>(
             if let Some(event) = follow.ready.pop_front() {
                 return Some((Ok(event), follow));
             }
-            if follow.started {
+            if follow.started && follow.catching_up.is_none() {
                 tokio::time::sleep(POLL).await;
             }
             follow.started = true;
@@ -188,3 +193,6 @@ fn events<S: Store + 'static>(
         }
     })
 }
+
+#[cfg(test)]
+mod tests;
