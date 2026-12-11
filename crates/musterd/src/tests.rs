@@ -492,8 +492,10 @@ fn admin_commands_dispatch_into_the_admin_module() {
     let Command::Admin(command) = cli.command else {
         panic!("not an admin command");
     };
-    // The command reached the admin module, which reads the configuration first.
-    let err = admin::run(&command, &cli.config).unwrap_err();
+    // The command reached the admin module, which reads the configuration first. Its
+    // surroundings are empty, not this process's (GitHub #181).
+    let env = admin::Env::from_vars(|_| None);
+    let err = admin::run_in(&env, &command, &cli.config).unwrap_err();
     assert!(format!("{err:#}").contains(config), "{err:#}");
 }
 

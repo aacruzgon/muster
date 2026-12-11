@@ -3403,6 +3403,7 @@ dependencies = [
  "muster-core",
  "muster-store",
  "muster-testkit",
+ "musterd",
  "proptest",
  "reqwest",
  "rustix",

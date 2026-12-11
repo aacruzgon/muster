@@ -8,7 +8,7 @@ use std::fs;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -29,6 +29,7 @@ use muster_store::{
     StoreError, StoredResponse, SurrealStore, WriteContext, Written,
 };
 use muster_testkit::proxy::{FaultProxy, Request as ProxyRequest};
+use muster_testkit::sandbox::Sandbox;
 use muster_testkit::surreal::{DATABASE, Login, NAMESPACE, ScratchServer, Storage};
 use musterd::auth::{Auth, FixedPeers, MachineTokens, TokenHash, UserId};
 use musterd::config::Config;
@@ -610,13 +611,13 @@ impl Daemon {
     async fn start_with(dir: &Path, log_name: &str, envs: &[(&str, std::ffi::OsString)]) -> Self {
         let log_path = dir.join(log_name);
         let mut daemon = Self {
-            child: Command::new(env!("CARGO_BIN_EXE_musterd"))
+            child: Sandbox::new(dir)
+                .command(env!("CARGO_BIN_EXE_musterd"))
                 .envs(envs.iter().map(|(k, v)| (*k, v)))
                 .arg("--config")
                 .arg(dir.join("musterd.toml"))
                 .arg("serve")
                 .env("CREDENTIALS_DIRECTORY", dir.join("credentials"))
-                .env("XDG_RUNTIME_DIR", dir.join("run"))
                 .env("TOKIO_WORKER_THREADS", "2")
                 .env("RUST_LOG", "info")
                 .stdin(Stdio::null())

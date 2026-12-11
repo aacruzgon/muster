@@ -6,5 +6,6 @@ pub mod history;
 pub mod mem;
 pub mod net;
 pub mod proxy;
+pub mod sandbox;
 pub mod script;
 pub mod surreal;
