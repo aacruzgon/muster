@@ -327,6 +327,9 @@ fn head(detail: &TaskDetail, room: u16, style: Style) -> Vec<Line> {
     out
 }
 
+/// The narrowest column a value hangs in when one of its words is cut anyway.
+const MIN_HANGING: u16 = 12;
+
 /// `value` wrapped after `lead`, its later lines under its first: a field of the head,
 /// whose value hangs under its column.
 fn hanging(lead: &[(String, Pen)], value: &[(String, Pen)], room: u16) -> Vec<Line> {
@@ -334,10 +337,13 @@ fn hanging(lead: &[(String, Pen)], value: &[(String, Pen)], room: u16) -> Vec<Li
     let pad = u16::try_from(pad).unwrap_or(u16::MAX);
     let fits =
         value.iter().map(|(t, _)| width(t)).sum::<usize>() + usize::from(pad) <= usize::from(room);
-    // A word of the value wider than the column would be cut mid-word: then the field
-    // wraps as one run of text, where such a word gets a line of its own, whole. So
-    // does one whose lead leaves no column: a later line of a free-text field can read
-    // as a label of any width with nothing after it.
+    // A word of the value wider than the column but not the line (a time on a narrow
+    // pane) would be cut mid-word: then the field wraps as one run of text, where such
+    // a word gets a line of its own, whole. A word wider than the whole line (a long
+    // address) is cut either way, so it is cut inside the column and the field keeps
+    // its hanging indent, unless the column is too narrow to read. A lead that leaves
+    // no column wraps as one run too: a later line of a free-text field can read as a
+    // label of any width with nothing after it.
     let column = room.saturating_sub(pad);
     let longest = value
         .iter()
@@ -345,7 +351,8 @@ fn hanging(lead: &[(String, Pen)], value: &[(String, Pen)], room: u16) -> Vec<Li
         .map(width)
         .max()
         .unwrap_or(0);
-    if fits || column == 0 || longest > usize::from(column) {
+    let cut_anyway = longest > usize::from(room) && column >= MIN_HANGING;
+    if fits || column == 0 || (longest > usize::from(column) && !cut_anyway) {
         let all: Vec<(String, Pen)> = lead.iter().chain(value).cloned().collect();
         return runs(&all, room);
     }

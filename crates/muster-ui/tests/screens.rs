@@ -746,3 +746,45 @@ fn a_head_line_wider_than_the_pane_with_no_value_is_still_shown() {
         );
     }
 }
+
+/// A value with a word wider than the whole line (a long address in a block reason)
+/// is cut either way: it is cut inside its column, and the field keeps its hanging
+/// indent.
+#[test]
+fn a_word_wider_than_the_line_keeps_the_fields_hanging_indent() {
+    let mut s = fixture("task-view");
+    let mut blocked = s
+        .tasks
+        .iter()
+        .find_map(|t| t.blocked.clone())
+        .expect("a blocked task");
+    let url = format!("https://ci.example/{}", "a".repeat(300));
+    blocked.reason = format!("see {url} for the log");
+    s.details[0].task.blocked = Some(blocked);
+    for cols in [40, 80, 160] {
+        let model = Model::new(&s, s.taken_at, TimeZone::UTC);
+        let mut canvas = Canvas::new(cols, 120, Theme::new(Mode::Light), Pixels::Drawn);
+        let id = "mus-88".parse().unwrap();
+        screens::detail::draw(&model, &mut canvas, Screen::Overview, &id, 0);
+        let f = canvas.finish();
+        let rows: Vec<String> = (4..119).map(|y| row_text(&f, y)).collect();
+        let first = rows
+            .iter()
+            .position(|r| r.contains("https://ci.example/"))
+            .unwrap_or_else(|| panic!("{cols}: {rows:#?}"));
+        let indent = |r: &str| r.len() - r.trim_start().len();
+        // The field's label sits 3 cells in; its value's column is further in, and
+        // every later line of the value starts there.
+        let column = indent(&rows[first + 1]);
+        assert!(column > 6, "{cols}: {rows:#?}");
+        let mut seen = 0;
+        for r in &rows[first + 1..] {
+            if !r.trim_start().starts_with('a') && !r.contains("for the log") {
+                break;
+            }
+            assert_eq!(indent(r), column, "{cols}: {rows:#?}");
+            seen += 1;
+        }
+        assert!(seen > 1, "{cols}: {rows:#?}");
+    }
+}
