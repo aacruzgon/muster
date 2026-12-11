@@ -7,10 +7,13 @@
 //! group made for it. The server's clock is kept running while one runs, since `musterd`
 //! refuses a write at the same instant as the last.
 
-use std::os::unix::process::CommandExt as _;
+use std::io;
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -215,15 +218,24 @@ impl Drop for Running {
 /// What a `muster run` did.
 #[derive(Debug)]
 struct Ran {
+    /// The exit code, or 128 plus the signal that ended it, as a shell reports it.
     code: i32,
+    /// The signal it died of, if it did.
+    signal: Option<i32>,
     stdout: String,
     stderr: String,
 }
 
 impl From<Output> for Ran {
     fn from(out: Output) -> Self {
+        let signal = out.status.signal();
         Self {
-            code: out.status.code().expect("muster run ended by a signal"),
+            code: out
+                .status
+                .code()
+                .or_else(|| signal.map(|s| 128 + s))
+                .expect("ended neither by an exit nor by a signal"),
+            signal,
             stdout: String::from_utf8(out.stdout).unwrap(),
             stderr: String::from_utf8(out.stderr).unwrap(),
         }
@@ -712,11 +724,41 @@ fn a_command_that_dies_of_the_sigterm_passed_on_is_recorded() {
         running.signal(Signal::SIGTERM);
         running.wait()
     });
-    assert_eq!(ran.code, 143, "{ran:?}");
+    // Recorded first, then this process dies of the same signal.
+    assert_eq!((ran.code, ran.signal), (143, Some(15)), "{ran:?}");
+    assert_eq!(bench.task().status, Status::Open);
     assert_eq!(
         bench.note(),
         (NoteKind::Progress, "sh was killed by signal 15".to_owned())
     );
+}
+
+#[test]
+fn a_command_killed_by_sigint_or_sigquit_makes_muster_run_die_of_it_too() {
+    let bench = Bench::with_tasks(2);
+    for (n, (name, number)) in [("INT", 2), ("QUIT", 3)].into_iter().enumerate() {
+        let task = format!("uwb-{}", n + 1);
+        let ran = bench.run(&["--task", &task], &format!("kill -{name} $$; sleep 1"));
+        // What a shell loop around it needs to see to stop on Ctrl-C.
+        assert_eq!(ran.signal, Some(number), "{name}: {ran:?}");
+        assert_eq!(bench.detail(&task).task.status, Status::Open, "{name}");
+        assert!(ran.stderr.contains("was killed by signal"), "{ran:?}");
+    }
+}
+
+#[test]
+fn a_command_killed_by_sigkill_or_a_fault_is_a_status_not_a_signal() {
+    let bench = Bench::with_tasks(2);
+    // `SIGKILL` can't be reset, and a crash of the command isn't one of this process.
+    for (n, (name, number)) in [("KILL", 9), ("SEGV", 11)].into_iter().enumerate() {
+        let task = format!("uwb-{}", n + 1);
+        let ran = bench.run(&["--task", &task], &format!("kill -{name} $$; sleep 1"));
+        assert_eq!(
+            (ran.code, ran.signal),
+            (128 + number, None),
+            "{name}: {ran:?}"
+        );
+    }
 }
 
 #[test]
@@ -767,6 +809,7 @@ fn the_command_starts_with_its_signals_at_their_default_and_none_blocked() {
         command.args(["--", "sh", "-c", &die]);
         let ran = bench.finish(command);
         assert_eq!(ran.code, 128 + number, "ignored {name}: {ran:?}");
+        assert_eq!(ran.signal, Some(*number), "ignored {name}: {ran:?}");
 
         // And started with it blocked, which a child inherits from this thread.
         let task = format!("uwb-{}", signals.len() + n + 1);
@@ -779,5 +822,170 @@ fn the_command_starts_with_its_signals_at_their_default_and_none_blocked() {
         blocked.thread_unblock().unwrap();
         let ran = bench.ticking(|| running.wait());
         assert_eq!(ran.code, 128 + number, "blocked {name}: {ran:?}");
+        assert_eq!(ran.signal, Some(*number), "blocked {name}: {ran:?}");
     }
+}
+
+// ---- who sent the signal ----------------------------------------------------------------
+
+/// A command in a session of its own, which the kernel's hangup of a terminal can't reach:
+/// whatever it logs it was sent by a process, and only `muster run` can have.
+const DETACHED: &str = r#"use POSIX qw(setsid);
+setsid();
+my $out = $ENV{OUT};
+for my $name (qw(HUP TERM)) {
+    $SIG{$name} = sub { open my $f, '>>', "$out/signals"; print $f "$name\n"; close $f };
+}
+open my $ready, '>', "$out/ready"; close $ready;
+for (1..600) { select(undef, undef, undef, 0.05); last if -e "$out/stop" }
+"#;
+
+/// A process in `muster run`'s own group, which only the kernel's hangup of the terminal
+/// reaches: it logs that it did.
+#[cfg(target_os = "linux")]
+const WITNESS: &str = r#"my $out = $ENV{OUT};
+$SIG{HUP} = sub { open my $f, '>>', "$out/witness"; print $f "HUP\n"; close $f };
+for (1..600) { select(undef, undef, undef, 0.05); last if -e "$out/stop" }
+"#;
+
+impl Bench {
+    /// `muster run --task uwb-1 -- perl child.pl`, with the scripts above in place.
+    fn detached_command(&self) -> Command {
+        std::fs::write(self.file("child.pl"), DETACHED).unwrap();
+        let mut command = self.command(MUSTER);
+        command.args(["run", "--agent", "w-1", "--task", "uwb-1", "--", "perl"]);
+        command.arg(self.file("child.pl"));
+        command
+    }
+
+    /// `shell`, run under a terminal of its own that goes when the returned process is
+    /// killed: `script`, whose arguments differ between macOS and Linux.
+    #[cfg(target_os = "linux")]
+    fn under_a_terminal(&self, shell: &str) -> Command {
+        let mut command = self.command("script");
+        command.args(["-q", "-c", shell, "/dev/null"]);
+        // Held open, so that `script` doesn't take the end of its input for the end of the
+        // session.
+        command.stdin(Stdio::piped());
+        command
+    }
+}
+
+#[test]
+fn a_signal_a_process_sent_is_passed_on_once() {
+    let bench = Bench::with_tasks(1);
+    let running = bench.start(bench.detached_command());
+    let ran = bench.ticking(|| {
+        bench.wait_for("ready");
+        // The command is in another session: it can only have it from `muster run`.
+        running.signal(Signal::SIGHUP);
+        wait_until("HUP", || bench.read("signals") == "HUP\n");
+        running.signal(Signal::SIGTERM);
+        wait_until("TERM", || bench.read("signals") == "HUP\nTERM\n");
+        thread::sleep(Duration::from_millis(500));
+        assert_eq!(bench.read("signals"), "HUP\nTERM\n");
+        bench.stop();
+        running.wait()
+    });
+    assert_eq!(ran.code, 0, "{ran:?}");
+}
+
+// Linux only: macOS gives no cause for a signal, and the hangup of a terminal there names the
+// process that closed it, so it is passed on like a `kill` (see `sent_by_a_process`).
+#[cfg(target_os = "linux")]
+#[test]
+fn the_hangup_of_a_terminal_is_not_passed_on_again() {
+    let bench = Bench::with_tasks(1);
+    let shell = format!(
+        r#"perl "$OUT/witness.pl" & exec "{MUSTER}" run --agent w-1 --task uwb-1 -- perl "$OUT/child.pl""#
+    );
+    bench.detached_command();
+    std::fs::write(bench.file("witness.pl"), WITNESS).unwrap();
+    let terminal = bench.start(bench.under_a_terminal(&shell));
+    bench.ticking(|| {
+        bench.wait_for("ready");
+        // The terminal goes: the kernel hangs up its foreground group, `muster run` and the
+        // witness in it.
+        terminal.signal(Signal::SIGKILL);
+        wait_until("the hangup", || bench.read("witness") == "HUP\n");
+        // `muster run` got it too, as the witness did, and the command, in a session of its
+        // own, got nothing from the kernel and nothing from `muster run`.
+        thread::sleep(Duration::from_millis(500));
+        assert_eq!(bench.read("signals"), "");
+        // It outlived the hangup, and records the exit when the command ends.
+        assert_eq!(bench.task().status, Status::InProgress);
+        bench.stop();
+        wait_until("the task to be released", || {
+            bench.task().status == Status::Open
+        });
+        let _ = terminal.wait();
+    });
+    assert_eq!(bench.read("signals"), "");
+    assert_eq!(bench.note().0, NoteKind::Progress);
+}
+
+// ---- a signal before the command starts -------------------------------------------------
+
+/// A server in front of the rig's that holds every new connection for `delay` before it
+/// passes anything on, so that a claim takes a moment.
+fn slow_proxy(target: &str, delay: Duration) -> (String, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let target = target.trim_start_matches("http://").to_owned();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&accepted);
+    thread::spawn(move || {
+        for client in listener.incoming().flatten() {
+            count.fetch_add(1, Ordering::Relaxed);
+            let target = target.clone();
+            thread::spawn(move || {
+                thread::sleep(delay);
+                let Ok(server) = TcpStream::connect(&target) else {
+                    return;
+                };
+                let (mut up, mut server_in) =
+                    (client.try_clone().unwrap(), server.try_clone().unwrap());
+                let upward = thread::spawn(move || {
+                    let _ = io::copy(&mut up, &mut server_in);
+                    let _ = server_in.shutdown(Shutdown::Write);
+                });
+                let (mut server, mut client) = (server, client);
+                let _ = io::copy(&mut server, &mut client);
+                let _ = client.shutdown(Shutdown::Write);
+                let _ = upward.join();
+            });
+        }
+    });
+    (address, accepted)
+}
+
+#[test]
+fn a_ctrl_c_during_the_claim_gives_the_claim_back_and_starts_nothing() {
+    let bench = Bench::with_tasks(1);
+    let (address, accepted) = slow_proxy(bench.rig.server(), Duration::from_secs(1));
+    bench.rig.point_at(&address, super::rig::MACHINE_TOKEN);
+    let running = bench.start(bench.muster_run(&["--task", "uwb-1"], r#"touch "$OUT/started""#));
+    let ran = bench.ticking(|| {
+        // The claim is on its way, so the signals are caught.
+        wait_until("the claim", || accepted.load(Ordering::Relaxed) > 0);
+        running.signal(Signal::SIGINT);
+        running.wait()
+    });
+    bench
+        .rig
+        .point_at(bench.rig.server(), super::rig::MACHINE_TOKEN);
+    // It waited for the claim, saw the signal, released, and died of it.
+    assert_eq!((ran.code, ran.signal), (130, Some(2)), "{ran:?}");
+    assert!(ran.stderr.contains("claimed uwb-1"), "{ran:?}");
+    assert!(!bench.file("started").exists());
+    let task = bench.task();
+    assert_eq!(task.status, Status::Open);
+    assert!(task.claim.is_none());
+    let (kind, body) = bench.note();
+    assert_eq!(kind, NoteKind::Progress);
+    assert_eq!(
+        body,
+        "muster run was interrupted by signal 2 before `sh` started"
+    );
+    assert_eq!(bench.left_in_tmp(), 0);
 }

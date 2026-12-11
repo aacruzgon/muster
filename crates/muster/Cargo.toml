@@ -21,8 +21,9 @@ getrandom.workspace = true
 hex.workspace = true
 fastrand.workspace = true
 zstd.workspace = true
-# `muster run`: the signals it catches and passes on.
-signal-hook.workspace = true
+# `muster run`: the signals it catches and passes on, with the process that sent each
+# (`extended-siginfo`: a small C shim, built with the `cc` that `ring` already needs).
+signal-hook = { workspace = true, features = ["extended-siginfo"] }
 nix.workspace = true
 
 [target.'cfg(unix)'.dependencies]

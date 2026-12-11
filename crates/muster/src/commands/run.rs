@@ -9,9 +9,16 @@
 //!
 //! The command is a child in this process's own process group, with its terminal, so the
 //! terminal's Ctrl-C and Ctrl-\ reach it directly: `SIGINT` and `SIGQUIT` are caught here
-//! and dropped, and only `SIGTERM` and `SIGHUP` are passed on. A caught signal is back at
-//! its default after `exec`, and the signal mask is cleared before anything starts, so the
-//! command inherits neither.
+//! and dropped, and only `SIGTERM` and `SIGHUP` that a process sent are passed on (what the
+//! kernel sent, a terminal's hangup, went to the whole foreground group, the command
+//! included). A caught signal is back at its default after `exec`, and the signal mask is
+//! cleared before anything starts, so the command inherits neither.
+//!
+//! The signals are caught before the claim, so one that arrives between the claim and the
+//! command's start gives the claim back instead of ending this process with the claim held.
+//! And a command that was killed by a signal is answered in kind: once everything is
+//! recorded, this process dies of the same signal (`die_of`), so a shell loop around it
+//! stops on Ctrl-C.
 //!
 //! One thread renews, one forwards signals, and the main thread owns the child. Only the
 //! main thread signals it, and only before it has reaped it, so a signal never goes to a pid
@@ -38,8 +45,13 @@ use muster_api::{
 use muster_core::{BlockedOn, ClaimToken, EventVerb, ExitCode, Lease, NoteKind, Outcome, TaskId};
 use nix::sys::signal::{SigSet, Signal, kill};
 use nix::unistd::Pid;
-use signal_hook::consts::{SIGCHLD, SIGHUP, SIGINT, SIGQUIT, SIGTERM};
-use signal_hook::iterator::Signals;
+use signal_hook::consts::{
+    SIGABRT, SIGBUS, SIGCHLD, SIGFPE, SIGHUP, SIGILL, SIGINT, SIGKILL, SIGQUIT, SIGSEGV, SIGSTOP,
+    SIGSYS, SIGTERM, SIGTRAP, SIGXCPU, SIGXFSZ,
+};
+use signal_hook::iterator::SignalsInfo;
+use signal_hook::iterator::exfiltrator::WithOrigin;
+use signal_hook::low_level::siginfo::Cause;
 
 use super::Context;
 use super::shared;
@@ -57,6 +69,10 @@ const DEFAULT_LEASE: SignedDuration = SignedDuration::from_mins(15);
 
 /// How long a command that lost its lease has between `SIGTERM` and `SIGKILL`.
 const KILL_AFTER: Duration = Duration::from_secs(10);
+
+/// How far a renewal's timing is moved from every third of the lease, either way, as a
+/// fraction of it: so that runs started together don't renew together.
+const JITTER: f64 = 0.1;
 
 /// How often the child is looked at when no signal says it changed: `SIGCHLD` normally
 /// does.
@@ -126,20 +142,67 @@ impl From<RunError> for CliError {
 
 /// Runs the command. When what it ran exits with anything but 0, this ends the process with
 /// that status (128 plus the number for a signal) and doesn't return: the status is the
-/// command's own, not one of Muster's exit codes.
+/// command's own, not one of Muster's exit codes. When it was killed by a signal, this dies of
+/// that signal instead, where it can.
 ///
 /// # Errors
 /// What the claim fails with, and then nothing is started; exit 4 when someone else took the
 /// task while the command ran; what recording its exit fails with.
 pub fn run(ctx: Context, args: &RunArgs) -> Result<(), CliError> {
-    match launch(ctx, args)? {
+    let done = launch(ctx, args)?;
+    if let Some(signal) = done.signal {
+        die_of(signal);
+    }
+    match done.status {
         0 => Ok(()),
         status => std::process::exit(i32::from(status)),
     }
 }
 
-/// Claims, runs and records, and the status to exit with.
-fn launch(mut ctx: Context, args: &RunArgs) -> Result<u8, CliError> {
+/// How `muster run` ends once everything is recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Done {
+    /// The exit status: the command's, or 128 plus the signal.
+    status: u8,
+    /// The signal the command was killed by, or that ended `muster run` before it started.
+    signal: Option<u8>,
+}
+
+impl Done {
+    const fn of(ended: Ended) -> Self {
+        Self {
+            status: ended.status(),
+            signal: match ended {
+                Ended::Exited(_) => None,
+                Ended::Killed(signal) => Some(signal),
+            },
+        }
+    }
+}
+
+/// Whether this process can end by `signal` as the command did. Not `SIGKILL` and `SIGSTOP`,
+/// which nothing can be reset for, and not a fault (`SIGSEGV`, `SIGABRT`...): the command
+/// crashed, and this process crashing too, with a core dump of its own, says nothing true.
+fn can_die_of(signal: u8) -> bool {
+    ![
+        SIGKILL, SIGSTOP, SIGABRT, SIGBUS, SIGFPE, SIGILL, SIGSEGV, SIGSYS, SIGTRAP, SIGXCPU,
+        SIGXFSZ,
+    ]
+    .contains(&i32::from(signal))
+}
+
+/// Ends this process by `signal`, with the default action restored, so that a shell that
+/// waits for it sees a process that was killed by `SIGINT` and stops its loop. Returns only
+/// when it can't be done, and the exit status is then 128 plus the signal.
+fn die_of(signal: u8) {
+    if can_die_of(signal) {
+        // Restores the default and raises it; it ends the process, or aborts if it can't.
+        let _ = signal_hook::low_level::emulate_default_handler(i32::from(signal));
+    }
+}
+
+/// Claims, runs and records, and how to end.
+fn launch(mut ctx: Context, args: &RunArgs) -> Result<Done, CliError> {
     if ctx.agent().name() == "human" {
         return Err(RunError::NoAgent.into());
     }
@@ -154,6 +217,9 @@ fn launch(mut ctx: Context, args: &RunArgs) -> Result<u8, CliError> {
     });
     // Before the claim, so a temporary directory that can't be written costs no claim.
     let mut report = ReportDir::create(&run_id)?;
+    // And so is this: from here a Ctrl-C is a message, not the end of this process.
+    let (events, inbox) = mpsc::channel();
+    let _catcher = Catcher::start(&events)?;
 
     let lease = args
         .lease
@@ -170,15 +236,29 @@ fn launch(mut ctx: Context, args: &RunArgs) -> Result<u8, CliError> {
         .command
         .first()
         .map_or_else(Default::default, |p| p.to_string_lossy().into_owned());
-    let started = start(&ctx, &args.command, &claimed, &run_id, &report.file());
-    let (mut child, signals) = match started {
-        Ok(started) => started,
+    // A signal that came while the claim was made: the command isn't there to get it, so it
+    // is for this process, which gives the claim back and goes.
+    if let Some(signal) = interrupted(&inbox) {
+        let note =
+            format!("muster run was interrupted by signal {signal} before `{program}` started");
+        give_back(&ctx, &claimed, note);
+        return Ok(Done {
+            status: Ended::Killed(signal).status(),
+            signal: Some(signal),
+        });
+    }
+    let mut child = match start(&ctx, &args.command, &claimed, &run_id, &report.file()) {
+        Ok(child) => child,
         Err(e) => {
-            give_back(&ctx, &claimed, &program, &e);
+            give_back(
+                &ctx,
+                &claimed,
+                format!("muster run couldn't start `{program}`: {e}{}", cause_of(&e)),
+            );
             return Err(e.into());
         }
     };
-    let (status, claim) = supervise(&ctx, &claimed, lease, &mut child, signals)?;
+    let (status, claim) = supervise(&ctx, &claimed, lease, &mut child, &events, &inbox)?;
     let ended = Ended::from(status);
     match claim {
         Claim::Held => {}
@@ -202,7 +282,7 @@ fn launch(mut ctx: Context, args: &RunArgs) -> Result<u8, CliError> {
                 claimed.task,
                 ended.describe(&program)
             ));
-            Ok(ended.status())
+            Ok(Done::of(ended))
         }
         // The command may have closed or blocked its task since the last renewal.
         Err(e) if e.exit_code() == ExitCode::LeaseLost && finished_by_command(&ctx, &claimed) => {
@@ -215,14 +295,26 @@ fn launch(mut ctx: Context, args: &RunArgs) -> Result<u8, CliError> {
     }
 }
 
-/// Says that nothing was recorded because the command had finished its task itself, and
-/// the status to exit with: the command's.
-fn left_as_it_is(task: &TaskId, ended: Ended, program: &str) -> u8 {
+/// The signal, if any, that ends this process before the command has started: the first of
+/// `SIGINT`, `SIGQUIT`, `SIGTERM` and `SIGHUP` that was caught since the signals were. Where
+/// it came from doesn't matter: with no command, nothing else got it.
+fn interrupted(inbox: &Receiver<Event>) -> Option<u8> {
+    inbox.try_iter().find_map(|event| match event {
+        Event::Signal(caught) if [SIGINT, SIGQUIT, SIGTERM, SIGHUP].contains(&caught.signal) => {
+            u8::try_from(caught.signal).ok()
+        }
+        _ => None,
+    })
+}
+
+/// Says that nothing was recorded because the command had finished its task itself, and how
+/// to end: as the command did.
+fn left_as_it_is(task: &TaskId, ended: Ended, program: &str) -> Done {
     say(format_args!(
         "{program} closed or blocked {task} itself; nothing more to record ({})",
         ended.describe(program)
     ));
-    ended.status()
+    Done::of(ended)
 }
 
 /// Whether the command closed or blocked its task with the claim this run gave it: the
@@ -280,24 +372,20 @@ fn claim(ctx: &Context, task: Option<&TaskId>, lease: Lease) -> Result<ClaimResp
     shared::post(ctx, "/claims", &body)
 }
 
-/// Catches the signals, then starts the command with the claim in its environment: not
-/// through a shell, and with this process's standard streams and process group.
+/// Starts the command with the claim in its environment: not through a shell, and with this
+/// process's standard streams and process group.
 fn start(
     ctx: &Context,
     command: &[OsString],
     claimed: &ClaimResponse,
     run_id: &str,
     report: &Path,
-) -> Result<(Child, Signals), RunError> {
-    // Caught before the command starts, so a `SIGTERM` that arrives meanwhile is passed to
-    // it, not lost, and its `SIGCHLD` can't come too early.
-    let signals =
-        Signals::new([SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGCHLD]).map_err(RunError::Signals)?;
+) -> Result<Child, RunError> {
     let (program, arguments) = command.split_first().map_or_else(
         || (OsString::new(), &[][..]),
         |(first, rest)| (first.clone(), rest),
     );
-    let child = Command::new(&program)
+    Command::new(&program)
         .args(arguments)
         .env("MUSTER_AGENT", ctx.agent().name())
         .env("MUSTER_TASK", claimed.task.to_string())
@@ -310,17 +398,17 @@ fn start(
         .map_err(|source| RunError::Start {
             program: program.to_string_lossy().into_owned(),
             source,
-        })?;
-    Ok((child, signals))
+        })
 }
 
-/// Releases a claim whose command never started, saying why. A release that fails is
+/// `: ` and the error's source, if it has one.
+fn cause_of(e: &RunError) -> String {
+    core::error::Error::source(e).map_or_else(String::new, |source| format!(": {source}"))
+}
+
+/// Releases a claim whose command never ran, with `note` saying why. A release that fails is
 /// printed: the lease then runs out as usual.
-fn give_back(ctx: &Context, claimed: &ClaimResponse, program: &str, why: &RunError) {
-    let mut note = format!("muster run couldn't start `{program}`: {why}");
-    if let Some(source) = core::error::Error::source(why) {
-        note = format!("{note}: {source}");
-    }
+fn give_back(ctx: &Context, claimed: &ClaimResponse, note: String) {
     let record = Record::Release {
         note: Some(note),
         kind: NoteKind::Progress,
@@ -331,10 +419,74 @@ fn give_back(ctx: &Context, claimed: &ClaimResponse, program: &str, why: &RunErr
     }
 }
 
+/// One signal this process caught.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Caught {
+    /// Its number.
+    signal: i32,
+    /// Whether a process sent it, rather than the kernel. A terminal's hangup is the
+    /// kernel's, and it went to every process of the foreground group, the command included.
+    from_a_process: bool,
+}
+
+/// Whether a signal with this `cause`, from `pid`, was sent by a process. Linux says what
+/// the kernel sent (`SI_KERNEL`, with no pid). macOS sets no code at all, and gives for a
+/// terminal's hangup the pid of the process that closed the terminal: there it can't be told
+/// from a `kill`, and counts as sent, so a hangup is passed on there as well. A signal from
+/// another pid namespace is pid 0 too, but Linux's cause then says it was sent.
+fn sent_by_a_process(cause: Cause, pid: Option<i32>) -> bool {
+    match cause {
+        Cause::Kernel => false,
+        Cause::Unknown => pid.is_some_and(|pid| pid != 0),
+        _ => true,
+    }
+}
+
+/// The thread that turns the signals into events, from before the claim until it is dropped.
+struct Catcher {
+    handle: signal_hook::iterator::Handle,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl Catcher {
+    fn start(events: &Sender<Event>) -> Result<Self, RunError> {
+        let mut signals =
+            SignalsInfo::<WithOrigin>::new([SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGCHLD])
+                .map_err(RunError::Signals)?;
+        let handle = signals.handle();
+        let events = events.clone();
+        let thread = thread::spawn(move || {
+            for origin in signals.forever() {
+                let caught = Caught {
+                    signal: origin.signal,
+                    from_a_process: sent_by_a_process(origin.cause, origin.process.map(|p| p.pid)),
+                };
+                if events.send(Event::Signal(caught)).is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(Self {
+            handle,
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for Catcher {
+    fn drop(&mut self) {
+        self.handle.close();
+        // It only forwards; nothing is lost if it panicked.
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 /// What the main thread waits for besides the child itself.
 enum Event {
     /// A signal this process caught.
-    Signal(i32),
+    Signal(Caught),
     /// A renewal got "lease lost" because the command had closed or blocked its task.
     Finished,
     /// A renewal got "lease lost", and somebody else took the task.
@@ -358,30 +510,18 @@ fn supervise(
     claimed: &ClaimResponse,
     lease: Lease,
     child: &mut Child,
-    mut signals: Signals,
+    events: &Sender<Event>,
+    inbox: &Receiver<Event>,
 ) -> Result<(ExitStatus, Claim), CliError> {
-    let (events, inbox) = mpsc::channel();
-    let handle = signals.handle();
-    let caught = events.clone();
-    let forwarder = thread::spawn(move || {
-        for signal in signals.forever() {
-            if caught.send(Event::Signal(signal)).is_err() {
-                break;
-            }
-        }
-    });
     let ended = thread::scope(|scope| {
         let (stop, stopped) = mpsc::channel::<()>();
-        scope.spawn(move || keep_renewing(ctx, claimed, lease, &stopped, &events));
-        let ended = watch(child, &inbox);
+        scope.spawn(move || keep_renewing(ctx, claimed, lease, &stopped, events));
+        let ended = watch(child, inbox);
         // The renewer leaves, after the request it may be in: none is in flight when the
         // exit is recorded.
         drop(stop);
         ended
     });
-    handle.close();
-    // It only forwards; nothing is lost if it panicked.
-    let _ = forwarder.join();
     ended.map_err(|e| RunError::Wait(e).into())
 }
 
@@ -400,11 +540,11 @@ fn keep_renewing(
         token: claimed.token.clone(),
         lease: Some(lease),
     };
-    let mut next = Instant::now() + period;
+    let mut next = Instant::now() + jittered(period, fastrand::f64());
     while let Err(RecvTimeoutError::Timeout) =
         stopped.recv_timeout(next.saturating_duration_since(Instant::now()))
     {
-        next = Instant::now() + period;
+        next = Instant::now() + jittered(period, fastrand::f64());
         let Err(e) = shared::post::<_, RenewResponse>(ctx, &path, &body) else {
             continue;
         };
@@ -427,7 +567,13 @@ fn keep_renewing(
     }
 }
 
-/// Waits for the child. `SIGTERM` and `SIGHUP` are passed to it. A lost lease sends it
+/// `period` moved by up to [`JITTER`] of it either way: `unit`, from 0 up to but not
+/// including 1, is where in that range.
+fn jittered(period: Duration, unit: f64) -> Duration {
+    period.mul_f64(1.0 - JITTER + 2.0 * JITTER * unit)
+}
+
+/// Waits for the child. `SIGTERM` and `SIGHUP` that a process sent are passed to it. A lost lease sends it
 /// `SIGTERM`, and `SIGKILL` [`KILL_AFTER`] later if it is still running.
 fn watch(child: &mut Child, events: &Receiver<Event>) -> io::Result<(ExitStatus, Claim)> {
     let mut claim = Claim::Held;
@@ -448,10 +594,16 @@ fn watch(child: &mut Child, events: &Receiver<Event>) -> io::Result<(ExitStatus,
             wait = wait.min(left);
         }
         match events.recv_timeout(wait) {
-            Ok(Event::Signal(SIGTERM)) => send(child, Signal::SIGTERM),
-            Ok(Event::Signal(SIGHUP)) => send(child, Signal::SIGHUP),
-            // `SIGINT` and `SIGQUIT`: the terminal sent the command its own. `SIGCHLD`:
-            // look again.
+            Ok(Event::Signal(Caught {
+                signal: SIGTERM,
+                from_a_process: true,
+            })) => send(child, Signal::SIGTERM),
+            Ok(Event::Signal(Caught {
+                signal: SIGHUP,
+                from_a_process: true,
+            })) => send(child, Signal::SIGHUP),
+            // `SIGINT` and `SIGQUIT`: the terminal sent the command its own. The kernel's
+            // `SIGHUP` and `SIGTERM` went to the whole group. `SIGCHLD`: look again.
             Ok(Event::Signal(_)) | Err(RecvTimeoutError::Timeout) => {}
             Ok(Event::Finished) => claim = Claim::Finished,
             Ok(Event::Lost(e)) => {
@@ -719,6 +871,8 @@ fn report_text(bytes: &[u8]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use signal_hook::low_level::siginfo::Sent;
+
     use super::*;
 
     fn plan(ended: Ended, close: bool, block_on: Option<u8>, report: Option<&str>) -> Record {
@@ -845,6 +999,70 @@ mod tests {
             assert_eq!(read_report(&link), None, "{target:?}");
             std::fs::remove_file(&link).unwrap();
         }
+    }
+
+    #[test]
+    fn a_renewal_is_moved_by_at_most_a_tenth_either_way() {
+        let period = Duration::from_secs(300);
+        assert_eq!(jittered(period, 0.0), Duration::from_secs(270));
+        assert_eq!(jittered(period, 0.5), period);
+        assert!(jittered(period, 0.999_999) < Duration::from_secs(330));
+        let (mut least, mut most) = (period, period);
+        for _ in 0..10_000 {
+            let moved = jittered(period, fastrand::f64());
+            assert!(
+                (Duration::from_secs(270)..Duration::from_secs(330)).contains(&moved),
+                "{moved:?}"
+            );
+            (least, most) = (least.min(moved), most.max(moved));
+        }
+        // It does move: the whole range is used, not one end of it.
+        assert!(least < Duration::from_secs(275) && most > Duration::from_secs(325));
+        // A short lease's third keeps the same proportions.
+        let third = Duration::from_millis(333);
+        assert!(jittered(third, 0.0) >= Duration::from_millis(299));
+        assert!(jittered(third, 0.999_999) <= Duration::from_millis(367));
+    }
+
+    #[test]
+    fn only_a_signal_a_process_sent_is_passed_on() {
+        // Linux says when the kernel sent it, and gives no pid then.
+        assert!(!sent_by_a_process(Cause::Kernel, None));
+        assert!(!sent_by_a_process(Cause::Kernel, Some(0)));
+        // Without a cause (macOS, always) a pid is a sender, and none is not.
+        assert!(!sent_by_a_process(Cause::Unknown, Some(0)));
+        assert!(!sent_by_a_process(Cause::Unknown, None));
+        assert!(sent_by_a_process(Cause::Unknown, Some(4242)));
+        // `kill`, from this namespace or from another one, where the pid reads as 0.
+        for pid in [Some(4242), Some(0), None] {
+            assert!(sent_by_a_process(Cause::Sent(Sent::User), pid), "{pid:?}");
+            assert!(sent_by_a_process(Cause::Sent(Sent::Queue), pid), "{pid:?}");
+        }
+    }
+
+    #[test]
+    fn this_process_dies_of_the_commands_signal_unless_that_would_be_untrue() {
+        for signal in [SIGHUP, SIGINT, SIGQUIT, SIGTERM] {
+            assert!(can_die_of(u8::try_from(signal).unwrap()), "{signal}");
+        }
+        // Nothing resets these, or they are the command's crash, not ours.
+        for signal in [SIGKILL, SIGSTOP, SIGSEGV, SIGABRT, SIGBUS, SIGILL, SIGFPE] {
+            assert!(!can_die_of(u8::try_from(signal).unwrap()), "{signal}");
+        }
+        assert_eq!(
+            Done::of(Ended::Killed(2)),
+            Done {
+                status: 130,
+                signal: Some(2)
+            }
+        );
+        assert_eq!(
+            Done::of(Ended::Exited(7)),
+            Done {
+                status: 7,
+                signal: None
+            }
+        );
     }
 
     #[test]
