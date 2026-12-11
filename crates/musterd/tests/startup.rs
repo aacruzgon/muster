@@ -821,12 +821,9 @@ fn peer_check_local_starts_with_no_token_and_accepts_the_first_one_rotated() {
                     .unwrap(),
             );
 
-            // Wait until the API listener is accepting connections, meaning startup
-            // finished and the admin socket is ready for requests.
-            wait_for_tcp_listener(bind, &mut child);
+            wait_until_ready(bind, &mut child);
             let admin_dir = dir.path().join(".local/run/musterd");
             assert_eq!(std::fs::metadata(admin_dir).unwrap().mode() & 0o777, 0o700);
-            assert_eq!(readyz(bind), Some(200));
             assert!(
                 !tokens_path.exists(),
                 "starting with no token file writes none until the first rotation"
@@ -1003,6 +1000,26 @@ fn wait_for_tcp_listener(bind: SocketAddr, child: &mut ChildGuard) {
         assert!(
             Instant::now() < deadline,
             "musterd never started listening on {bind}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Waits until `/readyz` answers 200. The listener accepts connections before then:
+/// `/readyz` answers 503 until the clock guard's first reading (ADR 0004).
+fn wait_until_ready(bind: SocketAddr, child: &mut ChildGuard) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some(status) = child.0.try_wait().unwrap() {
+            panic!("musterd exited early ({status})");
+        }
+        let answer = readyz(bind);
+        if answer == Some(200) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "/readyz on {bind} never answered 200; last: {answer:?}"
         );
         std::thread::sleep(Duration::from_millis(50));
     }
