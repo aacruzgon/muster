@@ -570,20 +570,26 @@ fn waiting(notes: &[NoteView]) -> Option<Waiting> {
     })
 }
 
-/// The last pull request `text` names as `PR #N`, `PR N` or `pull request #N`, any
-/// case; an issue's bare `#N` isn't one.
+/// The last pull request `text` names as `PR #N`, `pull request #N` or a link's
+/// `pull/N`, any case: a number needs the `#` or the `pull/` before it, so `PR 2
+/// days` names none, and neither does an issue's bare `#N`.
 pub fn pr_named(text: &str) -> Option<u64> {
     let lower = text.to_lowercase();
     let mut found = None;
-    for lead in ["pr", "pull request"] {
+    for (lead, hash) in [("pr", true), ("pull request", true), ("pull/", false)] {
         for (at, _) in lower.match_indices(lead) {
             let before = lower[..at].chars().next_back();
             if before.is_some_and(char::is_alphanumeric) {
                 continue;
             }
-            let rest = &lower[at + lead.len()..];
-            let rest = rest.strip_prefix(' ').unwrap_or(rest);
-            let rest = rest.strip_prefix('#').unwrap_or(rest);
+            let mut rest = &lower[at + lead.len()..];
+            if hash {
+                rest = rest.strip_prefix(' ').unwrap_or(rest);
+                let Some(after) = rest.strip_prefix('#') else {
+                    continue;
+                };
+                rest = after;
+            }
             let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
             if digits.is_empty() || rest[digits.len()..].starts_with(char::is_alphanumeric) {
                 continue;
@@ -882,7 +888,11 @@ mod tests {
     #[test]
     fn a_pull_request_is_named_by_pr_and_its_number() {
         assert_eq!(pr_named("opened PR #72; migration checked"), Some(72));
-        assert_eq!(pr_named("pr 188 is ready"), Some(188));
+        assert_eq!(pr_named("pr#188 is ready"), Some(188));
+        assert_eq!(pr_named("pr 188 is ready"), None);
+        assert_eq!(pr_named("PR 2 days old, PR #7 is not"), Some(7));
+        assert_eq!(pr_named("see https://github.com/o/r/pull/199."), Some(199));
+        assert_eq!(pr_named("pull request 9 awaits"), None);
         assert_eq!(pr_named("Pull request #9 awaits audit"), Some(9));
         // The last one named wins.
         assert_eq!(pr_named("PR #71 merged, so PR #74 is next"), Some(74));
