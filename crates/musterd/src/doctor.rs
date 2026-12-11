@@ -26,7 +26,7 @@ const MIN_REQUESTS: u64 = 100;
 const MIN_NOTICES_P95: u64 = 20;
 const MIN_NOTICES_P99: u64 = 100;
 const CURSOR_WARN_AGE: Duration = Duration::from_secs(30);
-const CURSOR_FAIL_AGE: Duration = Duration::from_secs(5 * 60);
+const CURSOR_FAIL_AGE: Duration = Duration::from_mins(5);
 /// An agent without a push target, seen within this, is expected to read its inbox.
 const UNREAD_SEEN_WITHIN: SignedDuration = SignedDuration::from_hours(1);
 /// The batches in the hour below which a webhook's failures aren't judged.

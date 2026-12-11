@@ -709,12 +709,17 @@ fn each_commit_to_task_or_event_is_reported_once() {
             parent: None,
         };
         let create = ctx("mac:w1");
-        let created = one_commit(&store, store.create_task(&create, new.clone(), &response)).await;
+        let created = one_commit(
+            &store,
+            Box::pin(store.create_task(&create, new.clone(), &response)),
+        )
+        .await;
         let Written::Fresh(task) = created else {
             panic!("not fresh");
         };
         // The same request again writes nothing.
-        let (reported, _) = feed_commits(store.create_task(&create, new, &response)).await;
+        let (reported, _) =
+            feed_commits(Box::pin(store.create_task(&create, new, &response))).await;
         assert_eq!(reported, []);
 
         let lease = Lease::new(SignedDuration::from_mins(15)).unwrap();
@@ -723,7 +728,7 @@ fn each_commit_to_task_or_event_is_reported_once() {
             lease,
         };
         let claim_ctx = ctx("mac:w1");
-        let granted = one_commit(&store, store.claim(&claim_ctx, claim, &response)).await;
+        let granted = one_commit(&store, Box::pin(store.claim(&claim_ctx, claim, &response))).await;
         let Written::Fresh(granted) = granted else {
             panic!("not fresh");
         };
@@ -731,19 +736,19 @@ fn each_commit_to_task_or_event_is_reported_once() {
         let renew = ctx("mac:w1");
         let _ = one_commit(
             &store,
-            store.renew(&renew, &task.id, &granted.token, lease, &response),
+            Box::pin(store.renew(&renew, &task.id, &granted.token, lease, &response)),
         )
         .await;
         let note = ctx("mac:w1");
         let _ = one_commit(
             &store,
-            store.add_note(
+            Box::pin(store.add_note(
                 &note,
                 &task.id,
                 NoteKind::Progress,
                 "on it".into(),
                 &response,
-            ),
+            )),
         )
         .await;
     });
