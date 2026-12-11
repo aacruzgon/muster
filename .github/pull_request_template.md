@@ -8,7 +8,7 @@
 
 ## Checks
 
-- [ ] `cargo fmt` and targeted tests pass locally, and CI is green (docs/development/pull-requests.md#what-runs-locally)
+- [ ] `cargo fmt` and targeted tests pass (on the Mac, under `mac-cargo-lock`), CI is green, and anything CI can't check was run on the PC's scratch servers (docs/development/pull-requests.md#what-runs-where)
 - [ ] Docs updated where the behaviour they describe changed
 - [ ] Touches only this lane's files, or the brief says why not
 

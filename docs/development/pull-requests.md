@@ -52,20 +52,22 @@ gh run rerun "$run" --job "$(gh run view "$run" --json jobs --jq '.jobs[] | sele
 
 If a merge is refused with "N of 5 required status checks are expected", the required checks' run is missing from the head or was superseded (#158, #160). `gh pr update-branch <n>` merges `main` into the branch, which starts a fresh `pull_request` run. The new head then needs a [re-audit](#the-audit-status).
 
-Nothing in a pull request's CI runs on macOS: GitHub-hosted runners don't start this account's jobs, and the Mac has no runner. The CLI's Mac build is checked by the [targeted tests](#what-runs-locally) run there before a push, and every night on the Mac in a VM ([below](#nightly-and-weekly-results)).
+Nothing in a pull request's CI runs on macOS: GitHub-hosted runners don't start this account's jobs, and the Mac has no runner. The CLI's Mac build is checked by the [targeted tests](#what-runs-where) run there before a push, and every night on the Mac in a VM ([below](#nightly-and-weekly-results)).
 
 A pull request's CI runs the `ci.yml` of the pull request's own branch, so a branch that changes `ci.yml` can make its own checks pass, and can ask for a token with more `permissions:` than `contents: read` (GitHub caps only forks' tokens). An auditor reads every change to `.github/` and `deploy/ci-runner/` as a change to what the checks prove, and fails the audit if it weakens them.
 
 Actions are pinned to commit hashes, and [Dependabot](#dependabot) keeps them and the Cargo dependencies current. Later phases add jobs here, such as the concurrency suite against SurrealDB ([testing](../testing.md)).
 
-### What runs locally
+### What runs where
 
-**Heavy checks run in CI only.** The 18 GiB Mac froze under parallel workers' builds (2026-12-10), so before a push a worker runs only:
+**On the Mac, workers and auditors run only light checks.** The 18 GiB Mac froze under parallel builds (2026-12-10), so there they run only:
 
 - `cargo fmt --all --check`;
-- targeted tests of what it changed, `cargo test -p <crate> <filter>`, on the Mac under `mac-cargo-lock` (a script of this deployment's Mac, not in the repository, that lets two builds run at once).
+- targeted tests of what changed, `cargo test -p <crate> <filter>`, under `mac-cargo-lock` (a script of this deployment's Mac, not in the repository, that lets two builds run at once).
 
-Workspace-wide `cargo test`, `cargo clippy`, `cargo doc` and `cargo deny` are left to CI, which is why a pull request is opened as a draft [early](#who-does-what).
+**CI runs the workspace-wide checks,** `cargo test`, `cargo clippy`, `cargo doc` and `cargo deny`, which is why a pull request is opened as a draft [early](#who-does-what).
+
+**Heavier work that CI can't do runs on the PC:** a migration on a copy of real data, store tests against SurrealDB 4.0.1, strace proofs, load runs. It uses scratch ports and scratch directories ([scratch servers](../../.claude/skills/muster-dev/references/machines.md#scratch-servers)), builds with `CARGO_BUILD_JOBS=8` or fewer at low priority, and never touches the live server. An auditor reads CI's results, and may run these checks on the PC when its audit needs them.
 
 ### Nightly and weekly results
 
@@ -107,11 +109,11 @@ Dependabot's own update jobs run on GitHub-hosted runners, not on the self-hoste
 
 **Implementation worker**, on `agent/<name>` (the worker's name) in its own worktree:
 
-1. Commits by concern, running the [local checks](#what-runs-locally).
+1. Commits by concern, running the [checks that fit its machine](#what-runs-where).
 2. As soon as a first commit builds, pushes the branch (`git push origin HEAD:agent/<name>`) and opens a **draft** pull request, so CI runs on every push: `gh pr create --draft --base main --title "<type>(<scope>): <summary>" --body-file <file> --label "type: <type>" --label "lane: <lane>" --label "phase: <n>" --label "audit: needed" --label "agent: claude"` (a contract task passes `--label contract` in place of the `lane:` label), filling in the template (`.github/pull_request_template.md`). The title follows [rule 20](rust-style.md#commits); the labels follow [Labels](#labels).
 3. Reads CI (`gh pr checks <n>`, `gh run view <run> --log-failed`) and fixes what fails.
 4. When the work is done and CI is green, finishes the pull request's body, marks it ready (`gh pr ready <n>`), notes its number on the Muster task, reports it to the orchestrator, and stops. It leaves the task open: the orchestrator closes it after the merge. It never merges, never pushes to `main`, and never pushes to another task's branch.
-5. If its branch must catch up with `main` (a conflict, or a contract change landed), it merges `origin/main` into the branch with a signed merge commit, re-runs the local checks and pushes; no rebase and no force-push.
+5. If its branch must catch up with `main` (a conflict, or a contract change landed), it merges `origin/main` into the branch with a signed merge commit, re-runs those checks and pushes; no rebase and no force-push.
 
 **Auditor**, a separate Claude worker, usually `deep`, that didn't write the change, and never a Codex or agy worker ([audit procedure](audit.md)):
 

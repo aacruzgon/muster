@@ -7,7 +7,7 @@ Every change of substance is audited by an agent that didn't write it, before it
 The brief names the scope (`git diff main...<branch>`), the working copy, the docs that specify the change, and the author's report. The auditor:
 
 1. **Trusts nothing it hasn't checked.** Not the README, comments, test names, the author's report or earlier audits. It derives what the code should do from the docs in `docs/` and the ADRs, then compares.
-2. **Checks every result** and records it: CI's jobs on the head it audits, which run the four commands in [Rust house style](rust-style.md#checks), and, run again locally, only `cargo fmt` and targeted tests of what changed, with the concurrency tests for anything touching claims, leases or links ([Testing](../testing.md)). Heavy checks [run in CI only](pull-requests.md#what-runs-locally).
+2. **Checks every result** and records it. It reads CI's results for the head it audits, which cover the four commands in [Rust house style](rust-style.md#checks). On the Mac it runs only `cargo fmt` and targeted tests of what changed under `mac-cargo-lock`, with the concurrency tests for anything touching claims, leases or links ([Testing](../testing.md)). When the audit needs heavier work that CI can't do, such as a migration on a copy of real data or a load run, it runs it on the PC, on scratch ports and directories ([What runs where](pull-requests.md#what-runs-where)).
 3. **Reads every changed line** for:
     - correctness against the docs: the lifecycle table, the claim steps, the write-skew rules, renewal after expiry, the exit codes;
     - time: whose clock, boundary instants (`lease_until == now`), durations vs instants;
