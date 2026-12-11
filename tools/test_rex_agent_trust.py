@@ -34,6 +34,7 @@ LONG_WT = ("/Volumes/P7/worktrees/probe-git-1/a-long-worktree-folder-name-that-m
 LONG_REPO = ("/Volumes/P7/worktrees/.agent-share/m-trust/probe-git-repo-with-a-rather-long-name-"
              "so-that-its-path-wraps-in-the-pane-x")
 NO_REPO = "/Volumes/P7/m-pr232-probe-nongit"  # 2.1.346-no-repository.txt: not in a git repo
+ADD_SHARE = "/Users/someone/.claude/rex-agent/share/rtrust-180857-b"
 NO_PROMPT = "\n ▐▛███▛█   Claude Code v2.1.346\n\n❯ \n"
 
 
@@ -123,6 +124,12 @@ class ParseTest(Base):
                          ("/Users/someone/.claude/rex-agent/share/w1", None,
                           "Yes, I trust this folder"))
 
+    def test_2_1_346_add_dir(self):
+        s = screen("2.1.346-add-dir.txt")
+        self.assertEqual(self.ra.parse_trust_prompt(s), (ADD_SHARE, None, "No, exit"))
+        self.assertTrue(self.ra.trust_choice_is_yes("Yes, add it"))
+        self.assertTrue(self.ra.trust_prompt_on_screen(s))
+
     def test_no_prompt_and_a_prompt_it_cant_read(self):
         self.assertIsNone(self.ra.parse_trust_prompt(NO_PROMPT))
         self.assertFalse(self.ra.trust_prompt_on_screen(NO_PROMPT))
@@ -193,9 +200,10 @@ class FakeRex:
     MOVES, `enter` is recorded and makes the worker take its first prompt. The first captures
     show the screens in BEFORE, one each, if any."""
 
-    def __init__(self, d, screens, moves=True, before=()):
+    def __init__(self, d, screens, moves=True, before=(), then=()):
         self.d, self.screens, self.moves, self.pos, self.keys = d, screens, moves, 0, []
         self.before = list(before)
+        self.then = list(then)  # the screens of the prompts that follow an Enter, in order
 
     def __call__(self, *args, check=True, timeout=None):
         out = ""
@@ -206,7 +214,9 @@ class FakeRex:
             self.keys.append((key, self.screens[self.pos]))
             if key == "down" and self.moves and self.pos + 1 < len(self.screens):
                 self.pos += 1
-            if key == "enter":
+            if key == "enter" and self.then:
+                self.screens, self.pos = self.then.pop(0), 0
+            elif key == "enter":
                 self.screens = [NO_PROMPT]
                 self.pos = 0
                 hook = os.path.join(self.d, "hook-prompt.json")
@@ -230,9 +240,9 @@ class NoFeed:
 
 
 class TrustWatchTest(Base):
-    def run_watch(self, name, screens, moves=True, before=(), **meta):
+    def run_watch(self, name, screens, moves=True, before=(), then=(), **meta):
         d, meta = self.make_run(name, **meta)
-        fake = FakeRex(d, screens, moves, before)
+        fake = FakeRex(d, screens, moves, before, then)
         pushed = []
         out = io.StringIO()
         with mock.patch.object(self.ra, "rex", fake), \
@@ -320,6 +330,29 @@ class TrustWatchTest(Base):
         self.assertEqual(pushed, [])
         self.assertIn("accepted the trust prompt for %s\n" % NO_REPO, log)
 
+    def test_the_generic_defaults_worktree_then_its_share_folder(self):
+        # As in the live test's case B: the worktree's prompt, then --add-dir's for the share.
+        ws = screen("2.1.346-no-selected.txt")
+        ws_yes = ws.replace(" ❯ No, exit\n   Yes,", "   No, exit\n ❯ Yes,")
+        add = screen("2.1.346-add-dir.txt")
+        add_yes = add.replace(" ❯ No, exit\n   Yes,", "   No, exit\n ❯ Yes,")
+        fake, pushed, log, _ = self.run_watch(
+            "wb", [ws, ws_yes], then=[[add, add_yes]], worktree=WT, cwd=WT, repo=REPO,
+            share=ADD_SHARE)
+        self.assertEqual([k for k, _ in fake.keys], ["down", "enter", "down", "enter"])
+        self.assertEqual(self.ra.parse_trust_prompt(fake.keys[-1][1])[2], "Yes, add it")
+        self.assertEqual(pushed, [])
+        self.assertIn("accepted the trust prompt for %s (repository %s)" % (WT, REPO), log)
+        self.assertIn("accepted the trust prompt for %s\n" % ADD_SHARE, log)
+
+    def test_an_add_dir_prompt_for_another_folder_is_left_alone(self):
+        fake, pushed, log, _ = self.run_watch(
+            "wc", [screen("2.1.346-add-dir.txt")], worktree=WT, cwd=WT, repo=REPO,
+            share="/Users/someone/.claude/rex-agent/share/other")
+        self.assertEqual(fake.keys, [])
+        self.assertEqual(len(pushed), 1)
+        self.assertIn(ADD_SHARE, pushed[0])
+
     def test_old_wording_still_accepted(self):
         old = screen("old-workspace.txt")
         yes = old.replace(" ❯ 1. No, exit\n   2. Yes,", "   1. No, exit\n ❯ 2. Yes,")
@@ -344,8 +377,21 @@ class DeliverTest(Base):
             note = self.ra.deliver(name, text, sender="orch")
         return note, pasted
 
+    def took_a_prompt(self, d):
+        with open(os.path.join(d, "hook-prompt.json"), "w") as f:
+            f.write("{}")
+
+    def test_held_before_its_first_prompt_even_with_nothing_on_screen(self):
+        # The live test's case A: a tell right after the spawn, before Claude Code drew anything.
+        d, _ = self.make_run("w0")
+        note, pasted = self.deliver("w0", "early", blocked=False)
+        self.assertEqual(pasted, [])
+        self.assertIn("held for its next prompt (it hasn't taken its first prompt yet)", note)
+        self.assertIn("[from orch] early", self.ra.held_messages(d))
+
     def test_held_while_the_pane_is_at_a_prompt_then_handed_over(self):
         d, _ = self.make_run("w1")
+        self.took_a_prompt(d)
         note, pasted = self.deliver("w1", "[muster #7] note_added t-1: hi", blocked=True)
         self.assertEqual(pasted, [])
         self.assertIn("held for its next prompt", note)
@@ -354,8 +400,9 @@ class DeliverTest(Base):
         self.assertEqual(self.ra.held_messages(d), "")
 
     def test_held_messages_go_first_once_it_can_take_them(self):
-        self.make_run("w2")
+        d, _ = self.make_run("w2")
         self.deliver("w2", "first", blocked=True)
+        self.took_a_prompt(d)
         note, pasted = self.deliver("w2", "second", blocked=False)
         self.assertEqual(pasted, ["[from orch] first\n\n[from orch] second"])
         self.assertIn("pasted into its pane", note)
@@ -363,6 +410,7 @@ class DeliverTest(Base):
     def test_not_held_and_not_lost_without_a_paste(self):
         d, _ = self.make_run("w4")
         self.deliver("w4", "first", blocked=True)
+        self.took_a_prompt(d)
         pasted = []
         with mock.patch.object(self.ra, "pane_alive", lambda m: True), \
                 mock.patch.object(self.ra, "worker_claude_session", lambda n, m: None), \
@@ -374,8 +422,33 @@ class DeliverTest(Base):
         self.assertEqual(pasted, [])
         self.assertIn("[from orch] first", self.ra.held_messages(d))
 
+    def test_its_first_prompt_came_while_the_message_was_held(self):
+        d, _ = self.make_run("w7")
+        sent = []
+        calls = {"n": 0}
+
+        def session(n, m):  # no inbox at first; up once the first prompt has come
+            calls["n"] += 1
+            return {"messagingSocketPath": "/s"} if calls["n"] > 1 else None
+
+        def push(dd, body):  # the first prompt hook fires just as the message is held
+            self.ra._jsonl_push(os.path.join(dd, "inbox.jsonl"), {"text": body})
+            self.took_a_prompt(dd)
+
+        with mock.patch.object(self.ra, "pane_alive", lambda m: True), \
+                mock.patch.object(self.ra, "worker_claude_session", session), \
+                mock.patch.object(self.ra, "agy_inbox_push", push), \
+                mock.patch.object(self.ra, "claude_socket_send",
+                                  lambda sock, text: sent.append(text) or True), \
+                mock.patch.object(self.ra, "paste_into_pane", lambda m, t: self.fail("pasted")):
+            note = self.ra.deliver("w7", "late", sender="orch")
+        self.assertEqual(sent, ["[from orch] late"])
+        self.assertIn("delivered to its inbox", note)
+        self.assertEqual(self.ra.held_messages(d), "")
+
     def test_send_paste_refuses_at_a_prompt(self):
         d, _ = self.make_run("w6")
+        self.took_a_prompt(d)
         pasted = []
         err = io.StringIO()
         with mock.patch.object(self.ra, "pane_alive", lambda m: True), \
@@ -387,6 +460,17 @@ class DeliverTest(Base):
                 self.ra.cmd_send(argparse.Namespace(name="w6", text="hi", paste=True))
         self.assertEqual(pasted, [])
         self.assertIn("waiting at a prompt", err.getvalue())
+
+    def test_send_paste_refuses_before_the_first_prompt(self):
+        self.make_run("w8")
+        err = io.StringIO()
+        with mock.patch.object(self.ra, "pane_alive", lambda m: True), \
+                mock.patch.object(self.ra, "rex_program_status", lambda m: {"state": "idle"}), \
+                mock.patch.object(self.ra, "paste_into_pane", lambda m, t: self.fail("pasted")), \
+                contextlib.redirect_stderr(err):
+            with self.assertRaises(SystemExit):
+                self.ra.cmd_send(argparse.Namespace(name="w8", text="hi", paste=True))
+        self.assertIn("first prompt", err.getvalue())
 
     def test_the_program_status_wins_over_an_old_prompt_in_the_scrollback(self):
         d, meta = self.make_run("w5")

@@ -580,7 +580,10 @@ def screen_has_trust_prompt(meta):
 # the blank lines go and the repository path is drawn behind a "│" gutter; a long path wraps
 # at the pane's width.
 TRUST_HEADERS = ("Accessing workspace:", "Adding a new directory:")
-TRUST_CONFIRM = "enter to confirm"  # compared in lower case: "Enter to confirm" before 2.1.346
+# The line under the options, in lower case: "Enter to confirm" before 2.1.346, "enter to
+# confirm · esc to cancel" in its workspace prompt, "To add it, press ↓ to Yes, then Enter
+# (your text is kept) · esc to exit" in its --add-dir prompt.
+TRUST_CONFIRMS = ("enter to confirm", "then enter")
 TRUST_REPO = "part of the repository at:"
 TRUST_WATCH_SECONDS = 120
 TRUST_UNREAD_SECONDS = 2  # how long a prompt must stay unreadable before it is reported
@@ -635,7 +638,7 @@ def parse_trust_prompt(screen):
         return None
     tail = lines[heads[-1]:]
     options = [re.sub(r"^(❯\s*)?(\d+\.\s*)?", "", l) for l in tail]
-    if not any(TRUST_CONFIRM in l.lower() for l in tail) or \
+    if not any(c in l.lower() for l in tail for c in TRUST_CONFIRMS) or \
             not any(o.startswith("Yes,") or o.startswith("Yes ") for o in options):
         return None
     paths = [i for i, l in enumerate(tail) if i > 0 and l.startswith("/")]
@@ -2908,6 +2911,12 @@ def agy_inbox_drain(d):
     return [r["text"] for r in _jsonl_drain(os.path.join(d, "inbox.jsonl")) if r.get("text")]
 
 
+def claude_took_a_prompt(d):
+    """A Claude worker's prompt hook has fired at least once (it is past any folder trust
+    prompt). A revived or resumed worker keeps the file from before."""
+    return os.path.exists(os.path.join(d, "hook-prompt.json"))
+
+
 def held_messages(d):
     """For a Claude worker's prompt hook: the messages `deliver` held in its run dir's inbox
     while its pane sat at a prompt (#229), as text for its context, or ''."""
@@ -4076,14 +4085,32 @@ def deliver(target, text, sender=None, allow_paste=True, raise_on_error=False, a
             if hooks_dir:
                 restore()
                 return try_outbox("can't reach %s: %s" % (target, why))
-            # No inbox yet: Claude Code may still be at its folder trust prompt, where a paste
-            # and Enter would pick "No, exit" and end the worker (#229). Hold the message for
-            # the worker's next prompt instead (the prompt hook hands it over).
-            waiting = pane_prompt(meta) if meta.get("block") else None
+            # No inbox: a worker that hasn't taken its first prompt may be at (or about to draw)
+            # a folder trust prompt, where a paste and Enter would pick "No, exit" and end it
+            # (#229); one at any prompt would have it answered. Hold the message for the
+            # worker's next prompt instead (the prompt hook hands it over).
+            waiting = None
+            if meta.get("block"):
+                d_t = run_dir(target)
+                if not claude_took_a_prompt(d_t):
+                    waiting = "it hasn't taken its first prompt yet"
+                else:
+                    w = pane_prompt(meta)
+                    waiting = w and "its pane is waiting at a prompt: %s" % w
             if waiting:
-                agy_inbox_push(run_dir(target), body)
-                return ("claude worker %s: held for its next prompt (its pane is waiting at a "
-                        "prompt: %s)" % (target, waiting))
+                agy_inbox_push(d_t, body)
+                if not claude_took_a_prompt(d_t):
+                    return "claude worker %s: held for its next prompt (%s)" % (target, waiting)
+                # Its first prompt came while this was being held, and its hook may have looked
+                # before it was: hand it over now if its inbox is up, else it stays held.
+                late = agy_inbox_drain(d_t)
+                rec = worker_claude_session(target, meta)
+                if late and rec and claude_socket_send(rec["messagingSocketPath"],
+                                                       "\n\n".join(late)):
+                    return "claude worker %s: delivered to its inbox" % target
+                for h in late:
+                    agy_inbox_push(d_t, h)
+                return "claude worker %s: held for its next prompt (%s)" % (target, waiting)
             if not (allow_paste and meta.get("block")):
                 restore()
         if allow_paste and meta.get("block"):
@@ -4283,7 +4310,10 @@ def cmd_send(a):
         die("worker %r is no longer running" % a.name)
     text = a.text if a.text != "-" else sys.stdin.read()
     if a.paste:
-        waiting = pane_prompt(meta) if meta.get("agent", "claude") == "claude" else None
+        waiting = None
+        if meta.get("agent", "claude") == "claude":
+            waiting = pane_prompt(meta) if claude_took_a_prompt(d) else \
+                "it hasn't taken its first prompt yet; a trust prompt may come"
         if waiting:
             die("worker %r is waiting at a prompt (%s): a paste and Enter would answer it (on a "
                 "folder trust prompt, with \"No, exit\"). Answer it in its tab, or send without "
