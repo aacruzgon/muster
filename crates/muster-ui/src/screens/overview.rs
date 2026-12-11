@@ -526,7 +526,15 @@ fn recorded(
             x,
             y,
             &[
-                (&m.clock(r.at), Pen::new(Ink::Fg3)),
+                // An earlier line may be yesterday's, so it says its age, not a clock.
+                (
+                    &if old {
+                        format!("{:<5}", m.ago(r.at))
+                    } else {
+                        m.clock(r.at)
+                    },
+                    Pen::new(Ink::Fg3),
+                ),
                 ("  ", Pen::new(Ink::Fg)),
                 (&format!("{:<9}", r.verb), Pen::new(Ink::Fg2)),
             ],
