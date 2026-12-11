@@ -3,7 +3,9 @@ file in TOML and in JSON, the fallbacks to hosts.json and to the hostname, and t
 broken file. The script is loaded as a module with HOME in a temporary folder, so nothing of the
 machine's own setup is read."""
 
+import contextlib
 import importlib.machinery
+import io
 import importlib.util
 import json
 import os
@@ -59,7 +61,7 @@ class ConfigTest(unittest.TestCase):
 
     def refused(self):
         self.ra._CONFIG.clear()
-        with self.assertRaises(SystemExit):
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
             self.ra.config()
         return self.ra._last_die[0]
 
