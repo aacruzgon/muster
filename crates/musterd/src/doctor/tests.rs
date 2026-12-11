@@ -1,5 +1,8 @@
+use std::sync::Arc;
+
 use muster_core::{PushTarget, Versionstamp};
 use muster_store::telemetry::StoreEvent;
+use muster_testkit::mem::{MemClock, MemStore};
 
 use super::*;
 use crate::metrics::{Counts, Histogram, Metrics};
@@ -184,6 +187,31 @@ fn reaper_fails_past_the_configured_warn_before() {
             assert_eq!(result.level, level, "{seconds} s, limit {limit} s");
         }
     }
+}
+
+#[tokio::test]
+async fn the_reaper_check_is_judged_by_the_servers_own_leases() {
+    let config = Config::parse(
+        "bind = \"127.0.0.1:7070\"\nallowed_peers = [\"mac\"]\n\
+         machine_tokens = \"/unused\"\ndatabase_url = \"ws://127.0.0.1:1\"\n\
+         database_user = \"musterd\"\n[leases]\nwarn_before = \"PT3M\"\n",
+        std::path::Path::new("/nonexistent/musterd.toml"),
+        None,
+    )
+    .unwrap();
+    let now = time();
+    let store = Arc::new(MemStore::new(MemClock::new(now)));
+    let state = AppState::new(store, config).with_clock(Arc::new(move || now));
+    // Past this `warn_before`, and well within the default's 5 minutes.
+    state
+        .metrics()
+        .reaper_succeeded(now - SignedDuration::from_secs(181));
+    let results = checks(&state, read_unread(&state)).await;
+    let reaper = results
+        .iter()
+        .find(|result| result.check == DoctorCheck::Reaper)
+        .unwrap();
+    assert_eq!(reaper.level, CheckLevel::Fail, "{}", reaper.detail);
 }
 
 #[test]
