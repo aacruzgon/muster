@@ -19,6 +19,7 @@
       "event": "DEFINE TABLE event TYPE NORMAL SCHEMAFULL CHANGEFEED 4w2d PERMISSIONS NONE",
       "event_archive": "DEFINE TABLE event_archive TYPE NORMAL SCHEMAFULL PERMISSIONS NONE",
       "note": "DEFINE TABLE note TYPE NORMAL SCHEMAFULL PERMISSIONS NONE",
+      "notice": "DEFINE TABLE notice TYPE NORMAL SCHEMAFULL PERMISSIONS NONE",
       "parent_of": "DEFINE TABLE parent_of TYPE RELATION IN task OUT task ENFORCED SCHEMAFULL PERMISSIONS NONE",
       "project": "DEFINE TABLE project TYPE NORMAL SCHEMAFULL PERMISSIONS NONE",
       "relates_to": "DEFINE TABLE relates_to TYPE RELATION IN task OUT task ENFORCED SCHEMAFULL PERMISSIONS NONE",
@@ -34,9 +35,11 @@
       "events": {},
       "fields": {
         "first_seen": "DEFINE FIELD first_seen ON agent TYPE datetime PERMISSIONS FULL",
+        "inbox_read": "DEFINE FIELD inbox_read ON agent TYPE int DEFAULT 0 PERMISSIONS FULL",
         "kind": "DEFINE FIELD kind ON agent TYPE 'claude' | 'codex' | 'human' PERMISSIONS FULL",
         "last_seen": "DEFINE FIELD last_seen ON agent TYPE datetime PERMISSIONS FULL",
         "model": "DEFINE FIELD model ON agent TYPE none | string PERMISSIONS FULL",
+        "push": "DEFINE FIELD push ON agent TYPE none | string PERMISSIONS FULL",
         "retired_at": "DEFINE FIELD retired_at ON agent TYPE none | datetime PERMISSIONS FULL",
         "rex_agent_run": "DEFINE FIELD rex_agent_run ON agent TYPE none | string PERMISSIONS FULL"
       },
@@ -118,6 +121,27 @@
       },
       "tables": {}
     },
+    "notice": {
+      "events": {},
+      "fields": {
+        "agent": "DEFINE FIELD agent ON notice TYPE string PERMISSIONS FULL",
+        "created_at": "DEFINE FIELD created_at ON notice TYPE datetime PERMISSIONS FULL",
+        "event": "DEFINE FIELD event ON notice TYPE none | record<event> PERMISSIONS FULL",
+        "health": "DEFINE FIELD health ON notice TYPE none | object PERMISSIONS FULL",
+        "health.check": "DEFINE FIELD health.check ON notice TYPE string PERMISSIONS FULL",
+        "health.detail": "DEFINE FIELD health.detail ON notice TYPE string PERMISSIONS FULL",
+        "health.level": "DEFINE FIELD health.level ON notice TYPE 'ok' | 'warn' | 'fail' PERMISSIONS FULL",
+        "health.was": "DEFINE FIELD health.was ON notice TYPE 'ok' | 'warn' | 'fail' PERMISSIONS FULL",
+        "kind": "DEFINE FIELD kind ON notice TYPE 'lease_expiring' | 'taken_back' | 'expired' | 'note_added' | 'ready' | 'blocked' | 'closed' | 'claimed' | 'health' PERMISSIONS FULL",
+        "source": "DEFINE FIELD source ON notice TYPE string PERMISSIONS FULL",
+        "task": "DEFINE FIELD task ON notice TYPE none | record<task> PERMISSIONS FULL"
+      },
+      "indexes": {
+        "notice_age": "DEFINE INDEX notice_age ON notice FIELDS created_at",
+        "notice_once": "DEFINE INDEX notice_once ON notice FIELDS agent, kind, task, source UNIQUE"
+      },
+      "tables": {}
+    },
     "parent_of": {
       "events": {},
       "fields": {
@@ -184,10 +208,10 @@
     "subscription": {
       "events": {},
       "fields": {
-        "address": "DEFINE FIELD address ON subscription TYPE string PERMISSIONS FULL",
+        "agent": "DEFINE FIELD agent ON subscription TYPE string PERMISSIONS FULL",
         "expires_at": "DEFINE FIELD expires_at ON subscription TYPE none | datetime PERMISSIONS FULL",
-        "notices": "DEFINE FIELD notices ON subscription TYPE set<'ready' | 'blocked' | 'closed' | 'expired'> PERMISSIONS FULL",
-        "notices.*": "DEFINE FIELD notices.* ON subscription TYPE 'ready' | 'blocked' | 'closed' | 'expired' PERMISSIONS FULL",
+        "notices": "DEFINE FIELD notices ON subscription TYPE set<'ready' | 'blocked' | 'closed' | 'expired' | 'claimed' | 'health'> PERMISSIONS FULL",
+        "notices.*": "DEFINE FIELD notices.* ON subscription TYPE 'ready' | 'blocked' | 'closed' | 'expired' | 'claimed' | 'health' PERMISSIONS FULL",
         "project": "DEFINE FIELD project ON subscription TYPE none | record<project> PERMISSIONS FULL"
       },
       "indexes": {},

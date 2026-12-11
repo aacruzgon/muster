@@ -797,34 +797,28 @@ async fn subscribe(store: &SurrealStore, s: &Subscription) {
     assert_eq!(answered, *s);
 }
 
-/// Until R4's migration widens the stored `notices` set, `claimed` and `health` are refused
-/// as a store that isn't built yet (503), before the database is touched, not as the
-/// database's refusal of the value (500).
+/// `0004_notices.surql` widens the stored `notices` set: `claimed` and `health` are stored and
+/// read back, beside the four kinds of the first schema.
 #[test]
-fn a_subscription_to_claimed_or_health_is_not_built_until_r4() {
+fn a_subscription_to_claimed_or_health_is_stored() {
     run(|| async {
         let Some((_server, store)) = setup().await else {
             return;
         };
         create_project(&store, "uwb", "uwb").await;
-        for kind in [NoticeKind::Claimed, NoticeKind::Health] {
-            let s = subscription("mac:op", None, &[NoticeKind::Ready, kind], None);
-            let err = store.subscribe(&ctx(), s, &response).await.unwrap_err();
-            let StoreError::Unavailable(source) = &err else {
-                panic!("{kind}: {err:?}");
-            };
-            let pending = source
-                .downcast_ref::<muster_store::NotImplemented>()
-                .unwrap_or_else(|| panic!("{kind}: {source}"));
-            assert_eq!(pending.task, muster_store::PendingTask::R4, "{kind}");
-        }
-        // Nothing was written, and the four kinds of the first schema still are.
-        assert_eq!(
-            store.subscriptions(Timestamp::now()).await.unwrap(),
-            Vec::<Subscription>::new()
+        let every = subscription(
+            "mac:op",
+            None,
+            &[NoticeKind::Ready, NoticeKind::Claimed, NoticeKind::Health],
+            None,
         );
+        subscribe(&store, &every).await;
         let four = subscription("mac:op", Some("uwb"), &NoticeKind::DEFAULT, None);
         subscribe(&store, &four).await;
+        assert_eq!(
+            store.subscriptions(Timestamp::now()).await.unwrap(),
+            vec![every, four]
+        );
     });
 }
 

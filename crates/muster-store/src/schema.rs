@@ -98,6 +98,11 @@ pub const MIGRATIONS: &[Migration] = &[
         "0003_event_archive",
         include_str!("../../../schema/migrations/0003_event_archive.surql"),
     ),
+    Migration::new(
+        SchemaVersion(4),
+        "0004_notices",
+        include_str!("../../../schema/migrations/0004_notices.surql"),
+    ),
 ];
 
 /// The newest schema version this binary knows: a database at a newer one was migrated by a
