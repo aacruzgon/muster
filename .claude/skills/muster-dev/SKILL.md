@@ -78,9 +78,6 @@ them; it says how to do the work they govern.
    PR's number on the task and report, as [AGENTS.md](../../../AGENTS.md#always) says. The
    orchestrator closes the task after the merge (`rex-agent close NAME --done`).
 
-If the docs leave a design question open, take the simplest choice that meets them and name it
-in the PR as a decision for the user.
-
 ## Audit and merge, in one paragraph
 
 The audit is a Muster task (`Audit PR #N: ...`, [audit tasks](../../../docs/development/audit.md#audit-tasks)).
