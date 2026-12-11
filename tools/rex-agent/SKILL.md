@@ -438,13 +438,22 @@ rex-agent spawn --account work [--require-quota] ...
 `wait` reports `blocked` with a reason:
 
 - **"folder trust prompt"**: Claude Code asks whether to trust a folder it hasn't seen
-  ("Accessing workspace:" for the cwd, "Adding a new directory:" for each `--add-dir`).
+  ("Accessing workspace:" for the cwd, "Adding a new directory:" for each `--add-dir`). Since
+  2.1.346 it lists **"No, exit" first and selected**, so Enter or Esc there ends the worker,
+  and for a folder in a git repository it says that yes trusts **the whole repository**.
   rex-agent answers these itself, so that workers never sit waiting at one: `spawn` and
-  `revive` start `rex-agent trust-watch NAME` in the background for 2 minutes. It accepts a prompt only for the worker's **own** folders (its worktree, its
-  `--cwd` and its share folder, joined across wrapped lines), and leaves any other folder on
-  screen and pushes a message to the orchestrator. Log: `runs/<name>/trust.log`.
-  `REX_AGENT_AUTO_TRUST=0` turns it off. To answer one by hand: Down, then Enter, with
-  `rex send-key -s "$REX_SESSION" -b <block> down && rex send-key -s "$REX_SESSION" -b <block> enter`.
+  `revive` start `rex-agent trust-watch NAME` in the background for 2 minutes. It accepts a
+  prompt only for the worker's **own** folders (its worktree, its `--cwd` and its share
+  folder, joined across wrapped lines) and only when the repository it names is the one the
+  worktree came from; it presses Enter only with a "Yes" option selected. Any other folder or
+  repository, or a prompt it can't read (the screen is kept in `runs/<name>/trust-screen.txt`),
+  stays on screen and is pushed to the orchestrator. Log: `runs/<name>/trust.log`.
+  `REX_AGENT_AUTO_TRUST=0` turns it off. While a Claude worker's pane is at any prompt and its
+  inbox isn't up yet, `tell`, `send` and Muster's pushed notices are held and handed over with
+  its next prompt rather than pasted (a paste ends in Enter); `send --paste` refuses. To answer
+  one by hand: Down, check that "Yes" is selected, then Enter:
+  `rex send-key -s "$REX_SESSION" -b <block> down`, `rex capture -s "$REX_SESSION" -b <block> --trim | tail -8`,
+  `rex send-key -s "$REX_SESSION" -b <block> enter`.
 - **A permission prompt** (Claude Code reported `blocked` to Rex): capture the pane
   (`rex capture -s "$REX_SESSION" -b <block> --trim | tail -30`), and answer it only if the
   action is plainly within the task. Otherwise ask the user.

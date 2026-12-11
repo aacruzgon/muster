@@ -1,0 +1,15 @@
+# Claude Code's folder trust prompt, as `rex capture --trim` shows it
+
+Fixtures for `tools/test_rex_agent_trust.py` (#229). The `2.1.346-*` screens were captured on
+2026-12-11 from Claude Code 2.1.346 in an 80-column Rex pane, each in a brand-new git worktree
+that Claude Code had never trusted (no answer was given: Up, then Esc, then the tab closed):
+
+| File | What |
+| --- | --- |
+| `2.1.346-no-selected.txt` | As it first appears: "No, exit" first and selected, a repository section, "enter to confirm" in lower case |
+| `2.1.346-yes-selected.txt` | The same after one Down |
+| `2.1.346-wrapped.txt` | Long paths: the dialog drops its blank lines, both paths wrap at the pane's width, the repository path behind a `│` gutter |
+
+The `old-*` screens are reconstructions of the wording before 2.1.346, from what rex-agent's
+parser and its skill expected ("Accessing workspace:" or "Adding a new directory:", a path,
+"Yes, ..." and "No, exit", "Enter to confirm"); no capture of them was kept.
