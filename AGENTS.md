@@ -35,6 +35,9 @@ read a `SKILL.md` directly if your agent has no skill loader:
   [What runs where](docs/development/pull-requests.md#what-runs-where) allows: `cargo fmt --all
   --check` and targeted tests, `mac-cargo-lock cargo test -p <crate> <filter>`. CI runs the
   workspace-wide `cargo test`, `clippy`, `doc` and `deny`.
+- **A worker never starts Rex workers (`rex-agent spawn`) or workflows, and never renames the
+  Rex session**: both belong to the orchestrator, whose session the worker runs in as a tab. One
+  subagent at a time is allowed, for example to read documentation or search widely.
 - **Never leave your task's files** without a reason. The task (or its
   [roadmap](docs/roadmap.md) row) says which files it owns, and other workers are on the rest. If
   you must touch another file, say why in the pull request.
@@ -47,7 +50,8 @@ read a `SKILL.md` directly if your agent has no skill loader:
 - **Push your own branch only.** A worker started by `rex-agent spawn -w` is in its own worktree
   on `agent/<name>`, and its first prompt names the branch. Push with
   `git push origin HEAD:<that branch>`. A worker's pull request is the only way its change
-  reaches `main`.
+  reaches `main`. If your sandbox can't write `.git` or push, put your signed commits in a git
+  bundle in your share folder and say so in your report.
 - **Open a draft pull request as soon as a first commit builds**, so CI runs on every push:
   `gh pr create --draft --base main --body-file <file>`, with the
   [template](.github/pull_request_template.md), a Conventional Commits title and the
