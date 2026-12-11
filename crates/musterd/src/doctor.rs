@@ -11,7 +11,7 @@ use axum::routing::get;
 use axum::{Json, Router};
 use jiff::{SignedDuration, Timestamp};
 use muster_api::{CheckLevel, CheckResult, DoctorCheck, DoctorReport};
-use muster_core::{ClockCheck, INBOX_PAGE, NoticeKind, Subscription, subscribers};
+use muster_core::{ClockCheck, INBOX_PAGE, LeasePolicy, NoticeKind, Subscription, subscribers};
 use muster_store::{Store, StoreResult, UnreadInbox};
 
 use crate::AppState;
@@ -33,7 +33,6 @@ const UNREAD_SEEN_WITHIN: SignedDuration = SignedDuration::from_hours(1);
 const MIN_BATCHES: u64 = 10;
 /// How long a check waits for a store read.
 const READ_TIMEOUT: Duration = Duration::from_secs(2);
-const DEFAULT_WARN_BEFORE: SignedDuration = SignedDuration::from_mins(5);
 const BACKUP_WARN_AGE: SignedDuration = SignedDuration::from_hours(2);
 const BACKUP_FAIL_AGE: SignedDuration = SignedDuration::from_hours(6);
 const P7_COPY_WARN_AGE: SignedDuration = SignedDuration::from_hours(26);
@@ -148,7 +147,7 @@ pub(crate) async fn checks<S: Store>(
         now,
         state.started.get().copied().unwrap_or(now),
         state.metrics().reaper_last_success(),
-        state.config().leases.reaper_interval,
+        &state.config().leases,
     ));
     checks.push(deadline_check(&hour));
     checks.extend(memory_check(&memory));
@@ -709,18 +708,21 @@ fn deadline_check(hour: &Hour) -> CheckResult {
     )
 }
 
+/// `reaper`: the age of the last successful pass, or of the start before the first one.
+/// `warn` over four reaper intervals, `fail` over `[leases] warn_before`, since
+/// `lease_expiring` notices are then going unsent.
 fn reaper_check(
     now: Timestamp,
     started: Timestamp,
     last: Option<Timestamp>,
-    interval: SignedDuration,
+    leases: &LeasePolicy,
 ) -> CheckResult {
     let age = now
         .duration_since(last.unwrap_or(started))
         .max(SignedDuration::ZERO);
-    let level = if age > DEFAULT_WARN_BEFORE {
+    let level = if age > leases.warn_before() {
         CheckLevel::Fail
-    } else if age > interval.saturating_mul(4) {
+    } else if age > leases.reaper_interval.saturating_mul(4) {
         CheckLevel::Warn
     } else {
         CheckLevel::Ok

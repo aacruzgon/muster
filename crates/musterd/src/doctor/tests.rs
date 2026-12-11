@@ -1,5 +1,8 @@
+use std::sync::Arc;
+
 use muster_core::{PushTarget, Versionstamp};
 use muster_store::telemetry::StoreEvent;
+use muster_testkit::mem::{MemClock, MemStore};
 
 use super::*;
 use crate::metrics::{Counts, Histogram, Metrics};
@@ -142,7 +145,7 @@ fn deadline_warns_on_one_call_and_fails_at_ten_across_operations() {
 #[test]
 fn reaper_age_starts_at_process_start_then_uses_the_completed_pass() {
     let start = time();
-    let interval = SignedDuration::from_secs(30);
+    let leases = LeasePolicy::default();
     for (seconds, level) in [
         (0, CheckLevel::Ok),
         (120, CheckLevel::Ok),
@@ -151,17 +154,64 @@ fn reaper_age_starts_at_process_start_then_uses_the_completed_pass() {
         (301, CheckLevel::Fail),
     ] {
         let now = start + SignedDuration::from_secs(seconds);
-        let result = reaper_check(now, start, None, interval);
+        let result = reaper_check(now, start, None, &leases);
         assert_eq!(result.level, level, "{seconds} s");
         assert!(result.detail.contains("before the first successful pass"));
         let after_reap = reaper_check(
             now + SignedDuration::from_hours(1),
             start,
             Some(start + SignedDuration::from_hours(1)),
-            interval,
+            &leases,
         );
         assert_eq!(after_reap.level, level, "last pass {seconds} s ago");
     }
+}
+
+#[test]
+fn reaper_fails_past_the_configured_warn_before() {
+    let start = time();
+    let default = LeasePolicy::default();
+    let set = |minutes| LeasePolicy {
+        warn_before: Some(SignedDuration::from_mins(minutes)),
+        ..default
+    };
+    // Unset, `warn_before` is one renewal interval, whatever that is.
+    let unset = LeasePolicy {
+        renew_every: SignedDuration::from_mins(3),
+        ..default
+    };
+    for (leases, limit) in [(set(3), 180), (set(8), 480), (unset, 180)] {
+        for (seconds, level) in [(limit, CheckLevel::Warn), (limit + 1, CheckLevel::Fail)] {
+            let now = start + SignedDuration::from_secs(seconds);
+            let result = reaper_check(now, start, Some(start), &leases);
+            assert_eq!(result.level, level, "{seconds} s, limit {limit} s");
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_reaper_check_is_judged_by_the_servers_own_leases() {
+    let config = Config::parse(
+        "bind = \"127.0.0.1:7070\"\nallowed_peers = [\"mac\"]\n\
+         machine_tokens = \"/unused\"\ndatabase_url = \"ws://127.0.0.1:1\"\n\
+         database_user = \"musterd\"\n[leases]\nwarn_before = \"PT3M\"\n",
+        std::path::Path::new("/nonexistent/musterd.toml"),
+        None,
+    )
+    .unwrap();
+    let now = time();
+    let store = Arc::new(MemStore::new(MemClock::new(now)));
+    let state = AppState::new(store, config).with_clock(Arc::new(move || now));
+    // Past this `warn_before`, and well within the default's 5 minutes.
+    state
+        .metrics()
+        .reaper_succeeded(now - SignedDuration::from_secs(181));
+    let results = checks(&state, read_unread(&state)).await;
+    let reaper = results
+        .iter()
+        .find(|result| result.check == DoctorCheck::Reaper)
+        .unwrap();
+    assert_eq!(reaper.level, CheckLevel::Fail, "{}", reaper.detail);
 }
 
 #[test]
