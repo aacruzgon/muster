@@ -6,6 +6,8 @@ use ratatui_core::buffer::Buffer;
 use ratatui_core::layout::Rect;
 use ratatui_core::style::{Modifier, Style};
 
+use muster_core::TaskId;
+
 use crate::graphic::Graphic;
 use crate::theme::{Ink, Rgb, Theme};
 
@@ -71,6 +73,19 @@ pub struct Mark {
     pub graphic: Graphic,
 }
 
+/// What a click on a region does (DESIGN.md, section 5: keyboard first, mouse fully
+/// supported).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Target {
+    /// The same as pressing this key: a tab, or a key in the key row.
+    Key(char),
+    /// Shows this task as `muster show` does, until the detail screens (05, 06) exist:
+    /// a "needs you" card, or an agent's strip.
+    Task(TaskId),
+    /// Back from what a click opened.
+    Back,
+}
+
 /// A finished screen: cells and marks in one theme.
 #[derive(Debug, Clone)]
 pub struct Frame {
@@ -80,6 +95,19 @@ pub struct Frame {
     pub marks: Vec<Mark>,
     /// The palette it was drawn in.
     pub theme: Theme,
+    /// The regions a click acts on, the last drawn on top.
+    pub hot: Vec<(Rect, Target)>,
+}
+
+impl Frame {
+    /// The region under the cell `(x, y)` and what a click there does: the last one
+    /// drawn wins where regions overlap.
+    pub fn target_at(&self, x: u16, y: u16) -> Option<&(Rect, Target)> {
+        self.hot
+            .iter()
+            .rev()
+            .find(|(area, _)| area.contains(ratatui_core::layout::Position { x, y }))
+    }
 }
 
 /// A screen being drawn.
@@ -89,6 +117,7 @@ pub struct Canvas {
     marks: Vec<Mark>,
     theme: Theme,
     pixels: Pixels,
+    hot: Vec<(Rect, Target)>,
 }
 
 impl Canvas {
@@ -107,6 +136,47 @@ impl Canvas {
             marks: Vec::new(),
             theme,
             pixels,
+            hot: Vec::new(),
+        }
+    }
+
+    /// The region under the cell `(x, y)`, as [`Frame::target_at`] finds it.
+    pub fn target_at(&self, x: u16, y: u16) -> Option<&(Rect, Target)> {
+        self.hot
+            .iter()
+            .rev()
+            .find(|(area, _)| area.contains(ratatui_core::layout::Position { x, y }))
+    }
+
+    /// Makes `area` act on a click as `target` does.
+    pub fn hot(&mut self, area: Rect, target: Target) {
+        let area = area.intersection(self.cells.area);
+        if !area.is_empty() {
+            self.hot.push((area, target));
+        }
+    }
+
+    /// The hover highlight over `area`: the pane and panel tones under it, and the
+    /// marks on them, a step raised. Coloured panels (a chip, an alarm) keep their
+    /// colour, so a highlight never changes what a colour means.
+    pub fn highlight(&mut self, area: Rect) {
+        let area = area.intersection(self.cells.area);
+        let plain = [self.theme.cell(Ink::Pane), self.theme.cell(Ink::Panel)];
+        let raised = self.theme.cell(Ink::Panel2);
+        for y in area.y..area.bottom() {
+            for x in area.x..area.right() {
+                if let Some(cell) = self.cells.cell_mut((x, y))
+                    && plain.contains(&cell.bg)
+                {
+                    cell.bg = raised;
+                }
+            }
+        }
+        let plain = [self.theme.rgb(Ink::Pane), self.theme.rgb(Ink::Panel)];
+        for mark in &mut self.marks {
+            if mark.area.intersects(area) && plain.contains(&mark.bg) {
+                mark.bg = self.theme.rgb(Ink::Panel2);
+            }
         }
     }
 
@@ -254,6 +324,7 @@ impl Canvas {
             cells: self.cells,
             marks: self.marks,
             theme: self.theme,
+            hot: self.hot,
         }
     }
 }

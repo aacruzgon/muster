@@ -1,12 +1,20 @@
 //! The live view in a pane: the screens drawn as terminal text with kitty images for
 //! the marks, redrawn only on change, at most one frame in flight
 //! (docs/spikes/ui-kitty-pane.md, "The chosen design").
+//!
+//! It follows the pane: a resize is seen at once (SIGWINCH and the in-band size report,
+//! mode 2048) and a drag's sizes are drawn once they settle; the theme follows the
+//! terminal's colour scheme (mode 2031), or its background asked again on focus and
+//! every few seconds where the terminal doesn't report its scheme; the mouse (SGR in
+//! pixels, mode 1016) clicks tabs, keys, cards and strips and highlights what it is
+//! over. SIGTERM, SIGHUP and SIGINT leave as a quit does.
 
 mod cells;
 mod kitty;
 mod term;
 
 use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash as _, Hasher as _};
 use std::io::Write as _;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
@@ -16,12 +24,14 @@ use std::time::{Duration, Instant};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use muster::client::Client;
+use muster_core::TaskId;
 use ratatui_core::buffer::Buffer;
+use ratatui_core::layout::Rect;
 
 use self::kitty::Images;
 pub use self::kitty::Medium;
 use self::term::{Input, Pane, PaneSize};
-use crate::canvas::{Canvas, Frame, Pixels};
+use crate::canvas::{Canvas, Frame, Pixels, Target};
 use crate::graphic::{self, CellSize};
 use crate::model::Model;
 use crate::screens::{self, Screen};
@@ -33,7 +43,7 @@ use crate::theme::{Ink, Mode, Theme};
 pub enum Source {
     /// A running `musterd`, read every `every`.
     Server {
-        /// The client, reading as the human.
+        /// The client, reading as the viewer (`<machine>:muster-ui`).
         client: Client,
         /// How often to read.
         every: Duration,
@@ -56,7 +66,7 @@ pub enum Graphics {
 pub struct Options {
     /// The first screen.
     pub screen: Screen,
-    /// The theme, or none to follow the terminal's background.
+    /// The theme, pinned, or none to follow the terminal's colour scheme.
     pub mode: Option<Mode>,
     /// Whether to draw images.
     pub images: Graphics,
@@ -78,7 +88,30 @@ const ACK_WAIT: Duration = Duration::from_secs(2);
 /// How often the loop wakes with nothing to do: the clock and the ages tick each second.
 const TICK: Duration = Duration::from_millis(250);
 
-/// Runs the live view until `q`, Escape or Ctrl-C.
+/// A drag-resize sends many sizes; one is drawn once no other has come for this long.
+const SETTLE: Duration = Duration::from_millis(40);
+
+/// ... or once this long has passed since the first undrawn one, so a slow, steady drag
+/// still follows the pointer.
+const HOLD: Duration = Duration::from_millis(150);
+
+/// Where the terminal doesn't report its colour scheme, its background is asked for
+/// again this often (and on focus), so the theme still follows the system's.
+const BACKGROUND_POLL: Duration = Duration::from_secs(5);
+
+/// How many lines the wheel scrolls.
+const WHEEL_LINES: i32 = 3;
+
+/// Asks for the background colour (OSC 11).
+const ASK_BACKGROUND: &str = "\x1b]11;?\x1b\\";
+
+/// Asks for the colour scheme (mode 2031's query, answered `CSI ? 997 ; 1|2 n`).
+const ASK_SCHEME: &str = "\x1b[?996n";
+
+/// Asks whether mouse reports come in pixels (DECRQM for mode 1016).
+const ASK_PIXEL_MOUSE: &str = "\x1b[?1016$p";
+
+/// Runs the live view until `q`, Escape, Ctrl-C or a signal.
 ///
 /// # Errors
 /// When the pane can't be taken or written.
@@ -87,12 +120,50 @@ pub fn run(source: Source, options: Options) -> anyhow::Result<()> {
     let inputs = term::reader();
     let mut view = View::start(source, options, &inputs)?;
     let result = view.run(&inputs);
-    // An error leaves the same way a quit does: our images deleted, then the pane given
-    // back. The temporary files go when `view` drops, on a panic too.
+    let signal = view.signal;
+    // An error or a signal leaves the same way a quit does: our images deleted, then
+    // the pane given back. The temporary files go when `view` drops, on a panic too.
     view.close();
     drop(view);
     drop(pane);
+    if let Some(signal) = signal {
+        // Ends the process as the signal would have, now the pane is back: whoever
+        // sent it sees the status it expects. It returns only if that fails.
+        let _ = signal_hook::low_level::emulate_default_handler(signal);
+    }
     result
+}
+
+/// What an input asks of the loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    /// Nothing changes on screen.
+    Stay,
+    /// The screen changes.
+    Redraw,
+    /// The view ends.
+    Quit,
+}
+
+/// How the theme follows the terminal.
+#[derive(Debug)]
+struct Follow {
+    /// `--theme` was given: the theme never follows the terminal.
+    pinned: bool,
+    /// The terminal reports its colour scheme (mode 2031).
+    scheme_reports: bool,
+    /// The terminal answers OSC 11.
+    background_answers: bool,
+    /// When the background was last asked for.
+    asked: Instant,
+}
+
+impl Follow {
+    /// Whether the background is asked for on focus and every few seconds: the theme
+    /// follows, but no scheme report will say when it changed.
+    const fn polls(&self) -> bool {
+        !self.pinned && !self.scheme_reports && self.background_answers
+    }
 }
 
 /// What the loop keeps between frames.
@@ -102,16 +173,33 @@ struct View {
     text_form: bool,
     graphics: bool,
     theme: Theme,
+    follow: Follow,
     tz: TimeZone,
     snapshot: Snapshot,
     fresh: Option<Receiver<Snapshot>>,
     read_now: Option<mpsc::Sender<()>>,
     size: PaneSize,
+    /// When the first and the last undrawn resize came.
+    resizing: Option<(Instant, Instant)>,
     shown: Option<Buffer>,
+    /// The regions of the frame on screen, for the mouse.
+    hot: Vec<(Rect, Target)>,
+    /// The cell under the pointer.
+    hover: Option<(u16, u16)>,
+    /// Mouse reports come in pixels (mode 1016 is set).
+    pixel_mouse: bool,
+    /// The task a click opened, and how far it is scrolled.
+    opened: Option<(TaskId, u16)>,
     images: Images,
+    /// The pixels of the marks drawn in the last two frames, by content hash, so an
+    /// image that only moved (a resize, a view switch back) isn't drawn again.
+    rendered: HashMap<u64, Vec<u8>>,
+    rendered_before: HashSet<u64>,
     in_flight: Option<Instant>,
     note: Option<(String, Instant)>,
     drawn_second: i64,
+    signal: Option<i32>,
+    trace: Option<std::fs::File>,
 }
 
 impl View {
@@ -120,30 +208,36 @@ impl View {
         options: Options,
         inputs: &Receiver<(Instant, Input)>,
     ) -> anyhow::Result<Self> {
-        let mut out = std::io::stdout().lock();
-        let ask_background = options.mode.is_none();
-        let mut probe = String::from(kitty::PROBE);
-        if ask_background {
-            probe.insert_str(0, "\x1b]11;?\x1b\\");
+        let pinned = options.mode.is_some();
+        let mut probe = String::new();
+        if !pinned {
+            probe.push_str(ASK_BACKGROUND);
+            probe.push_str(ASK_SCHEME);
         }
-        out.write_all(probe.as_bytes())?;
-        out.flush()?;
-        drop(out);
+        probe.push_str(ASK_PIXEL_MOUSE);
+        // The graphics query ends with DA1, which every terminal answers last.
+        probe.push_str(kitty::PROBE);
+        write_now(&probe)?;
         let mut graphics = false;
         let mut background = None;
+        let mut scheme = None;
+        let mut pixel_mouse = false;
         let deadline = Instant::now() + PROBE_WAIT;
         while let Some(left) = deadline.checked_duration_since(Instant::now()) {
             match inputs.recv_timeout(left) {
                 Ok((_, Input::Graphics { ok })) => graphics = ok,
                 Ok((_, Input::Background(l))) => background = Some(l),
+                Ok((_, Input::Scheme { dark })) => scheme = Some(dark),
+                Ok((_, Input::Mode { mode: 1016, set })) => pixel_mouse = set,
                 Ok((_, Input::Attributes)) | Err(_) => break,
                 Ok(_) => {}
             }
         }
-        let mode = options.mode.unwrap_or(match background {
-            Some(l) if l < 0.5 => Mode::Dark,
-            _ => Mode::Light,
-        });
+        let mode = options
+            .mode
+            .or_else(|| background.map(|l| if l < 0.5 { Mode::Dark } else { Mode::Light }))
+            .or_else(|| scheme.map(|dark| if dark { Mode::Dark } else { Mode::Light }))
+            .unwrap_or(Mode::Light);
         // A new pane reports the server's default size until its first resize.
         let started = Instant::now();
         let mut size = term::size()?;
@@ -167,44 +261,66 @@ impl View {
                 (Snapshot::empty(now), Some(rx), Some(ask_tx))
             }
         };
+        // A debugging aid: each frame's cost, appended to this file.
+        let mut trace = std::env::var_os("MUSTER_UI_TRACE").and_then(|path| {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .ok()
+        });
+        if let Some(trace) = &mut trace {
+            let _ = writeln!(
+                trace,
+                "start  graphics {graphics}  background {background:?}  scheme reports {}  pixel mouse {pixel_mouse}  {}x{} cells {}x{} px",
+                scheme.is_some(),
+                size.cols,
+                size.rows,
+                size.width_px,
+                size.height_px
+            );
+        }
         Ok(Self {
             screen: options.screen,
             text_form: false,
             graphics: graphics && options.images == Graphics::Auto,
             theme: Theme::new(mode),
+            follow: Follow {
+                pinned,
+                scheme_reports: scheme.is_some(),
+                background_answers: background.is_some(),
+                asked: Instant::now(),
+            },
             tz: options.tz,
             snapshot,
             fresh,
             read_now,
             size,
+            resizing: None,
             shown: None,
+            hot: Vec::new(),
+            hover: None,
+            pixel_mouse,
+            opened: None,
             images: Images::new(medium),
+            rendered: HashMap::new(),
+            rendered_before: HashSet::new(),
             in_flight: None,
             note: None,
             drawn_second: 0,
+            signal: None,
+            trace,
         })
     }
 
     fn run(&mut self, inputs: &Receiver<(Instant, Input)>) -> anyhow::Result<()> {
         let mut dirty = true;
         loop {
-            match inputs.recv_timeout(TICK) {
-                Ok((_, input)) => match input {
-                    Input::Key('q') | Input::Escape | Input::Interrupt => break,
-                    Input::CursorReport => self.in_flight = None,
-                    Input::Key(k) => dirty |= self.key(k),
-                    // Only failures are answered: the pane refused an image, so the
-                    // marks fall back to their text forms rather than leave holes.
-                    Input::Graphics { ok: false } if self.graphics => {
-                        self.graphics = false;
-                        self.shown = None;
-                        self.note = Some((
-                            "the pane refused an image: text forms".to_owned(),
-                            Instant::now(),
-                        ));
-                        dirty = true;
-                    }
-                    Input::Graphics { .. } | Input::Attributes | Input::Background(_) => {}
+            match inputs.recv_timeout(self.wait()) {
+                Ok((_, input)) => match self.input(input)? {
+                    Step::Quit => break,
+                    Step::Redraw => dirty = true,
+                    Step::Stay => {}
                 },
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break,
@@ -215,12 +331,9 @@ impl View {
                     dirty = true;
                 }
             }
-            let size = term::size()?;
-            if size != self.size {
-                self.size = size;
-                self.shown = None;
-                dirty = true;
-            }
+            // The size is also read each tick, for a terminal that sends neither the
+            // signal nor the report.
+            dirty |= self.resized(None)?;
             let second = Timestamp::now().as_second();
             if second != self.drawn_second {
                 dirty = true;
@@ -236,7 +349,10 @@ impl View {
             if self.in_flight.is_some_and(|at| at.elapsed() > ACK_WAIT) {
                 self.in_flight = None;
             }
-            if dirty && self.in_flight.is_none() {
+            if self.follow.polls() && self.follow.asked.elapsed() >= BACKGROUND_POLL {
+                self.ask_background()?;
+            }
+            if dirty && self.in_flight.is_none() && self.settled() {
                 self.frame()?;
                 self.drawn_second = second;
                 dirty = false;
@@ -245,19 +361,233 @@ impl View {
         Ok(())
     }
 
+    /// How long the loop may sleep: a tick, or less while a resize settles.
+    fn wait(&self) -> Duration {
+        match self.resizing {
+            Some((first, last)) => {
+                let settle = SETTLE.saturating_sub(last.elapsed());
+                let hold = HOLD.saturating_sub(first.elapsed());
+                settle.min(hold).max(Duration::from_millis(1))
+            }
+            None => TICK,
+        }
+    }
+
+    /// Whether no resize waits to settle.
+    fn settled(&self) -> bool {
+        self.resizing
+            .is_none_or(|(first, last)| last.elapsed() >= SETTLE || first.elapsed() >= HOLD)
+    }
+
+    /// Reads the pane's size (or takes the one reported, if it can't be read), and
+    /// when it changed starts a full redraw once it settles; true when it changed.
+    fn resized(&mut self, reported: Option<PaneSize>) -> anyhow::Result<bool> {
+        let size = match (term::size(), reported) {
+            (Ok(size), _) | (Err(_), Some(size)) => size,
+            (Err(e), None) => return Err(e.into()),
+        };
+        if size == self.size {
+            return Ok(false);
+        }
+        self.size = size;
+        // Every cell is written again at the new size, and every image is placed
+        // again: the old ones sit where the old layout put them.
+        self.shown = None;
+        let now = Instant::now();
+        self.resizing = Some(self.resizing.map_or((now, now), |(first, _)| (first, now)));
+        Ok(true)
+    }
+
+    fn input(&mut self, input: Input) -> anyhow::Result<Step> {
+        Ok(match input {
+            Input::Key('q') | Input::Interrupt => Step::Quit,
+            Input::Escape => {
+                if self.opened.take().is_some() {
+                    Step::Redraw
+                } else {
+                    Step::Quit
+                }
+            }
+            Input::Signal(signal) => {
+                self.signal = Some(signal);
+                Step::Quit
+            }
+            Input::CursorReport => {
+                self.in_flight = None;
+                Step::Stay
+            }
+            Input::Key(k) => self.key(k),
+            Input::Up => self.scroll(-1),
+            Input::Down => self.scroll(1),
+            // Only failures are answered: the pane refused an image, so the marks
+            // fall back to their text forms rather than leave holes.
+            Input::Graphics { ok: false } if self.graphics => {
+                self.graphics = false;
+                self.shown = None;
+                self.note = Some((
+                    "the pane refused an image: text forms".to_owned(),
+                    Instant::now(),
+                ));
+                Step::Redraw
+            }
+            Input::Mouse { code, x, y, down } => self.mouse(code, x, y, down),
+            Input::Focus(true) => {
+                if self.follow.polls() {
+                    self.ask_background()?;
+                }
+                Step::Stay
+            }
+            Input::Focus(false) => {
+                // The pointer has left with the focus: no highlight is left behind.
+                if self.hover.take().is_some() {
+                    Step::Redraw
+                } else {
+                    Step::Stay
+                }
+            }
+            Input::Scheme { dark } => {
+                self.follow.scheme_reports = true;
+                if self.follow.pinned {
+                    Step::Stay
+                } else if self.follow.background_answers {
+                    // The scheme changed; the background says which palette fits it.
+                    self.ask_background()?;
+                    Step::Stay
+                } else {
+                    self.set_mode(if dark { Mode::Dark } else { Mode::Light })
+                }
+            }
+            Input::Background(l) if !self.follow.pinned => {
+                self.set_mode(if l < 0.5 { Mode::Dark } else { Mode::Light })
+            }
+            Input::Mode { mode: 1016, set } => {
+                self.pixel_mouse = set;
+                Step::Stay
+            }
+            Input::Resized(reported) => {
+                if self.resized(reported)? {
+                    Step::Redraw
+                } else {
+                    Step::Stay
+                }
+            }
+            Input::Graphics { .. }
+            | Input::Attributes
+            | Input::Background(_)
+            | Input::Mode { .. } => Step::Stay,
+        })
+    }
+
+    /// Asks the pane for its background; the answer comes as an input.
+    fn ask_background(&mut self) -> anyhow::Result<()> {
+        self.follow.asked = Instant::now();
+        write_now(ASK_BACKGROUND)?;
+        Ok(())
+    }
+
+    /// Takes `mode`'s palette; everything is drawn again, images included.
+    fn set_mode(&mut self, mode: Mode) -> Step {
+        if mode == self.theme.mode() {
+            return Step::Stay;
+        }
+        self.theme = Theme::new(mode);
+        self.shown = None;
+        Step::Redraw
+    }
+
+    /// Acts on a mouse report.
+    fn mouse(&mut self, code: u16, x: u16, y: u16, down: bool) -> Step {
+        let (col, row) = self.cell_at(x, y);
+        // The low bits are the button, 32 a motion; 4, 8 and 16 are Shift, Alt and
+        // Ctrl, which change nothing here.
+        let button = code & !(4 | 8 | 16 | 32);
+        let motion = code & 32 != 0;
+        match (button, motion, down) {
+            (64, ..) => self.scroll(-WHEEL_LINES),
+            (65, ..) => self.scroll(WHEEL_LINES),
+            (_, true, _) => {
+                let before = self.hovered();
+                self.hover = Some((col, row));
+                if self.hovered() == before {
+                    Step::Stay
+                } else {
+                    Step::Redraw
+                }
+            }
+            (0, false, true) => {
+                let target = self
+                    .hot
+                    .iter()
+                    .rev()
+                    .find(|(area, _)| area.contains((col, row).into()))
+                    .map(|(_, t)| t.clone());
+                match target {
+                    Some(Target::Key('q')) => Step::Quit,
+                    Some(Target::Key(k)) => self.key(k),
+                    Some(Target::Task(id)) => {
+                        self.opened = Some((id, 0));
+                        Step::Redraw
+                    }
+                    Some(Target::Back) => {
+                        self.opened = None;
+                        Step::Redraw
+                    }
+                    None => Step::Stay,
+                }
+            }
+            _ => Step::Stay,
+        }
+    }
+
+    /// The cell a mouse report names, 0-based: reports come in pixels when the pane
+    /// said so (mode 1016), else in cells; both are 1-based.
+    fn cell_at(&self, x: u16, y: u16) -> (u16, u16) {
+        let (x, y) = (x.saturating_sub(1), y.saturating_sub(1));
+        match self.cell() {
+            Some(cell) if self.pixel_mouse => (x / cell.width.max(1), y / cell.height.max(1)),
+            _ => (x, y),
+        }
+    }
+
+    /// The region under the pointer.
+    fn hovered(&self) -> Option<Rect> {
+        let (x, y) = self.hover?;
+        self.hot
+            .iter()
+            .rev()
+            .find(|(area, _)| area.contains((x, y).into()))
+            .map(|(area, _)| *area)
+    }
+
+    /// Scrolls the opened task by `lines`.
+    fn scroll(&mut self, lines: i32) -> Step {
+        let Some((_, scroll)) = &mut self.opened else {
+            return Step::Stay;
+        };
+        let next = i32::from(*scroll)
+            .saturating_add(lines)
+            .clamp(0, i32::from(u16::MAX));
+        let next = u16::try_from(next).unwrap_or(0);
+        if next == *scroll {
+            return Step::Stay;
+        }
+        *scroll = next;
+        Step::Redraw
+    }
+
     /// Deletes our images from the pane. A pane that can't be written any more has
     /// nothing left to delete them from.
     fn close(&mut self) {
         let mut out = String::new();
         self.images.clear(&mut out);
-        let mut stdout = std::io::stdout().lock();
-        let _ = stdout.write_all(out.as_bytes());
-        let _ = stdout.flush();
+        let _ = write_now(&out);
     }
 
-    /// Acts on a key; true when the screen changes.
-    fn key(&mut self, k: char) -> bool {
+    /// Acts on a key.
+    fn key(&mut self, k: char) -> Step {
         match k {
+            'j' | ' ' if self.opened.is_some() => return self.scroll(1),
+            'k' if self.opened.is_some() => return self.scroll(-1),
             '1' => self.screen = Screen::Overview,
             '5' => self.screen = Screen::Health,
             't' => self.text_form = !self.text_form,
@@ -274,20 +604,28 @@ impl View {
                     Instant::now(),
                 ));
             }
-            _ => return false,
+            _ => return Step::Stay,
         }
-        self.shown = None;
-        true
+        // A view's key leaves the task a click opened.
+        self.opened = None;
+        Step::Redraw
+    }
+
+    /// One cell's size in pixels, when the pane says.
+    fn cell(&self) -> Option<CellSize> {
+        let size = self.size;
+        (size.width_px > 0 && size.cols > 0 && size.rows > 0).then(|| CellSize {
+            width: size.width_px / size.cols,
+            height: size.height_px / size.rows,
+        })
     }
 
     /// Draws one frame: the changed cells, then the changed images, in one
     /// synchronized update, then `CSI 6n` to learn when the pane has parsed it.
     fn frame(&mut self) -> anyhow::Result<()> {
+        let started = Instant::now();
         let size = self.size;
-        let cell = (size.width_px > 0 && size.cols > 0 && size.rows > 0).then(|| CellSize {
-            width: size.width_px / size.cols,
-            height: size.height_px / size.rows,
-        });
+        let cell = self.cell();
         let pixels = match cell {
             Some(_) if self.graphics && !self.text_form && size.cols >= 60 => Pixels::Drawn,
             _ => Pixels::TextOnly,
@@ -305,7 +643,12 @@ impl View {
         };
         let model = Model::new(&self.snapshot, now, self.tz.clone());
         let mut canvas = Canvas::new(size.cols, size.rows, self.theme, pixels);
-        screens::draw(screen, &model, &mut canvas);
+        if let Some((id, scroll)) = &mut self.opened {
+            let most = screens::detail::draw(&model, &mut canvas, screen, id, *scroll);
+            *scroll = (*scroll).min(most);
+        } else {
+            screens::draw(screen, &model, &mut canvas);
+        }
         if let Some((note, _)) = &self.note {
             let y = size.rows.saturating_sub(1);
             let x = canvas
@@ -318,31 +661,55 @@ impl View {
                 crate::canvas::Pen::new(Ink::Warn).on(Ink::Panel),
             );
         }
+        if let Some((x, y)) = self.hover
+            && let Some((area, _)) = canvas.target_at(x, y).cloned()
+        {
+            canvas.highlight(area);
+        }
         let frame = canvas.finish();
 
         let mut out = String::from("\x1b[?2026h");
-        if self.shown.is_none() {
+        let full = self.shown.is_none();
+        if full {
+            // No clear screen: every cell is written below, inside the same
+            // synchronized update, so the pane never shows a blank frame.
             self.images.clear(&mut out);
-            out.push_str("\x1b[0m\x1b[2J");
         }
         cells::draw(&mut out, self.shown.as_ref(), &frame.cells);
-        if let Some(cell) = cell {
-            self.marks(&mut out, &frame, cell)?;
+        let sent = if let Some(cell) = cell {
+            self.marks(&mut out, &frame, cell)?
         } else {
             self.images.clear(&mut out);
-        }
+            0
+        };
         out.push_str("\x1b[?2026l\x1b[6n");
-        let mut stdout = std::io::stdout().lock();
-        stdout.write_all(out.as_bytes())?;
-        stdout.flush()?;
+        write_now(&out)?;
         self.in_flight = Some(Instant::now());
+        self.resizing = None;
+        if let Some(trace) = &mut self.trace {
+            let _ = writeln!(
+                trace,
+                "{:.1} ms  {}x{} cells  {} full  {} of {} images sent  {} bytes",
+                started.elapsed().as_secs_f64() * 1000.0,
+                size.cols,
+                size.rows,
+                u8::from(full),
+                sent,
+                frame.marks.len(),
+                out.len()
+            );
+        }
+        self.hot = frame.hot;
         self.shown = Some(frame.cells);
         Ok(())
     }
 
-    /// The marks as images: each re-sent only when its content or place changed.
-    fn marks(&mut self, out: &mut String, frame: &Frame, cell: CellSize) -> anyhow::Result<()> {
+    /// The marks as images: each re-sent only when its content or place changed, and
+    /// drawn again only when its content changed. Returns how many were sent.
+    fn marks(&mut self, out: &mut String, frame: &Frame, cell: CellSize) -> anyhow::Result<usize> {
         let mut keep = Vec::with_capacity(frame.marks.len());
+        let mut used = HashSet::with_capacity(frame.marks.len());
+        let mut sent = 0;
         for mark in &frame.marks {
             let a = mark.area;
             let slot = (a.x, a.y, a.width, a.height);
@@ -352,14 +719,30 @@ impl View {
             format!("{:?}{:?}{w}x{h}{:?}", mark.graphic, mark.bg, frame.theme).hash(&mut hasher);
             let hash = hasher.finish();
             keep.push(slot);
+            used.insert(hash);
             if !self.images.shows(slot, hash) {
-                let rgba = graphic::render(frame.theme, &mark.graphic, mark.bg, w, h, cell);
-                self.images.show(out, slot, hash, &rgba, w, h)?;
+                let rgba = self.rendered.entry(hash).or_insert_with(|| {
+                    graphic::render(frame.theme, &mark.graphic, mark.bg, w, h, cell)
+                });
+                self.images.show(out, slot, hash, rgba, w, h)?;
+                sent += 1;
             }
         }
         self.images.retain(out, &keep);
-        Ok(())
+        // Keep what this frame and the one before drew: a hover's highlight comes and
+        // goes, and a resize back is common.
+        let before = std::mem::replace(&mut self.rendered_before, used);
+        self.rendered
+            .retain(|hash, _| self.rendered_before.contains(hash) || before.contains(hash));
+        Ok(sent)
     }
+}
+
+/// Writes `text` to the pane at once.
+fn write_now(text: &str) -> std::io::Result<()> {
+    let mut stdout = std::io::stdout().lock();
+    stdout.write_all(text.as_bytes())?;
+    stdout.flush()
 }
 
 /// The reader thread: a snapshot every `every`, or at once when asked, sent to the
@@ -489,6 +872,30 @@ mod tests {
                     if screen == Screen::Overview && cols == 200 {
                         assert!(shown.contains("x]52;c;"), "the hostile title isn't drawn");
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hostile_text_in_an_opened_task_never_reaches_the_pane_as_an_escape() {
+        let s = hostile_snapshot();
+        let model = Model::new(&s, s.taken_at, TimeZone::UTC);
+        assert!(s.details.len() > 1, "the fixture opens no tasks");
+        for d in &s.details {
+            for (cols, rows) in [(200, 60), (50, 30)] {
+                let mut canvas = Canvas::new(cols, rows, Theme::new(Mode::Dark), Pixels::Drawn);
+                screens::detail::draw(&model, &mut canvas, Screen::Overview, &d.task.id, 0);
+                let frame = canvas.finish();
+                let mut out = String::new();
+                super::cells::draw(&mut out, None, &frame.cells);
+                only_our_escapes(&out);
+                let shown: String = (0..rows)
+                    .flat_map(|y| (0..cols).map(move |x| (x, y)))
+                    .map(|p| frame.cells[p].symbol().to_owned())
+                    .collect();
+                if cols == 200 {
+                    assert!(shown.contains("x]52;c;"), "the hostile title isn't drawn");
                 }
             }
         }

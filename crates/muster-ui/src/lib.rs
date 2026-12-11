@@ -8,7 +8,8 @@
 //! - [`raster`] draws a frame as a PNG; `live` draws it in a pane with kitty images.
 //!
 //! It reads the server with the CLI's own client and configuration (`muster::client`,
-//! `muster::config`), as the human (`<machine>:human`), and never writes.
+//! `muster::config`), as its own agent (`<machine>:muster-ui`, [`VIEWER`]), and never
+//! writes.
 
 pub mod canvas;
 pub mod cli;
@@ -31,7 +32,6 @@ use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
 use muster::client::Client;
 use muster::config::{Environment, Settings, agent_id};
-use muster_core::AgentKind;
 
 use crate::canvas::{Canvas, Pixels};
 use crate::cli::{Cli, Command, GraphicsArg, MediumArg, RenderArgs, ScreenArg, ThemeArg};
@@ -92,17 +92,17 @@ pub fn run() -> anyhow::Result<()> {
     }
 }
 
-/// The CLI's client, from its configuration, reading as this machine's human.
+/// The name the view reads under: `<machine>:muster-ui`, its own agent, so its polling
+/// doesn't keep `<machine>:human` looking present (PR #178's audit). It names no kind:
+/// it is neither a person at a terminal nor a coding agent.
+pub const VIEWER: &str = "muster-ui";
+
+/// The CLI's client, from its configuration, reading as this machine's viewer.
 fn client() -> anyhow::Result<Client> {
     let env = Environment::from_process();
     let settings = Settings::load(&env).context("reading muster's config.toml")?;
-    let identity = agent_id(settings.machine, None).context("naming the human")?;
-    Ok(Client::new(
-        settings.server,
-        settings.token,
-        identity,
-        Some(AgentKind::Human),
-    ))
+    let identity = agent_id(settings.machine, Some(VIEWER)).context("naming the viewer")?;
+    Ok(Client::new(settings.server, settings.token, identity, None))
 }
 
 fn read_snapshot(path: &Path) -> anyhow::Result<Snapshot> {

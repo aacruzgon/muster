@@ -11,8 +11,11 @@
 use muster_api::CheckLevel;
 use ratatui_core::layout::Rect;
 
-use super::{Screen, attention_line, check_mark, key_row, not_yet, section, tab_row, wrap};
-use crate::canvas::{Canvas, Pen, fit};
+use super::{
+    Screen, attention_line, calm_head, check_mark, failing_lines, key_row, not_yet, section,
+    tab_row, wrap,
+};
+use crate::canvas::{Canvas, Pen, Target, fit};
 use crate::graphic::{Graphic, Rung, Tone};
 use crate::model::{
     Attention, ComingKind, Display, Freshness, LEASE, Model, NeedsYou, QUIET_AFTER, Strip, short,
@@ -148,6 +151,10 @@ fn card(m: &Model<'_>, c: &mut Canvas, item: &NeedsYou, x: u16, y: u16, w: u16) 
     c.text_in(inner, row, &cmd, room, Pen::new(Ink::Fg2));
     row += 1;
     frame(c, x, y, w, row - y + 1, Ink::You);
+    c.hot(
+        Rect::new(x, y, w, row - y + 1),
+        Target::Task(item.id.clone()),
+    );
     row + 1
 }
 
@@ -169,12 +176,25 @@ fn frame(c: &mut Canvas, x: u16, y: u16, w: u16, h: u16, ink: Ink) {
 /// The all-clear (02): the calm stated in words, and the receipt that backs it.
 fn all_clear(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16) -> u16 {
     let vouch = matches!(m.freshness, Freshness::Live { .. });
-    let (head, sub) = if vouch {
-        ("Nothing needs you.", Ink::Fg)
+    let (head, ink) = calm_head(m);
+    c.text_in(x, y, &head, w, Pen::bold(ink));
+    let y = if vouch {
+        let after = failing_lines(m, c, x, y + 1, w, 3);
+        if after > y + 1 {
+            c.text_in(
+                x,
+                after,
+                "$ muster doctor · 5 Health",
+                w,
+                Pen::new(Ink::Fg2),
+            );
+            after
+        } else {
+            y
+        }
     } else {
-        ("Nothing needed you then.", Ink::Fg3)
+        y
     };
-    c.text(x, y, head, Pen::bold(sub));
     let checked = m.snapshot.answered_at.map_or_else(
         || "never answered".to_owned(),
         |at| {
@@ -611,6 +631,7 @@ fn strip(m: &Model<'_>, c: &mut Canvas, s: &Strip, x: u16, y: u16, w: u16, form:
         }
     }
     strip_head(m, c, s, x, y, w, form, tone);
+    c.hot(Rect::new(x, y, w, rows), Target::Task(s.task.clone()));
     let mut row = y + 2;
     if form == Form::Full {
         progress(m, c, s, x, row, w);
@@ -901,7 +922,11 @@ fn vitals(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16) -> u16 {
     if fail > 0 {
         at = c.text(at, y, &format!(" · {fail} fail"), Pen::new(Ink::Alarm));
     }
-    c.text(at, y, " → 5 Health", Pen::new(Ink::Fg3));
+    let end = c.text(at, y, " → 5 Health", Pen::new(Ink::Fg3));
+    c.hot(
+        Rect::new(at + 1, y, end.saturating_sub(at + 1), 1),
+        Target::Key('5'),
+    );
     y + 1
 }
 

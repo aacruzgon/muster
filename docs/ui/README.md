@@ -1,6 +1,6 @@
 # The UI app: `muster-ui`
 
-`muster-ui` is the first read-only slice of the [UI design](DESIGN.md) ([roadmap U1](../roadmap.md#the-ui-early)). It draws four wireframes: the overview, which is [01](svg/01-overview-needs-you.svg) when something needs you and [02](svg/02-overview-all-clear.svg) when nothing does, with 02's cannot-vouch state; its narrow, text-only form, [11](svg/11-narrow-pane.svg); and health, [08](svg/08-health-vitals.svg). It runs in a Rex pane, or in any terminal with the kitty graphics protocol, and it draws any screen as a PNG without a terminal.
+`muster-ui` is the first read-only slice of the [UI design](DESIGN.md) ([roadmap U1](../roadmap.md#the-ui-early)). It draws four wireframes: the overview, which is [01](svg/01-overview-needs-you.svg) when something needs you and [02](svg/02-overview-all-clear.svg) when nothing does, with 02's cannot-vouch state; its narrow, text-only form, [11](svg/11-narrow-pane.svg); and health, [08](svg/08-health-vitals.svg). A doctor check at fail breaks the all-clear, as its receipt promises: the chip and the headline say how many checks fail, and which. It runs in a Rex pane, or in any terminal with the kitty graphics protocol, and it draws any screen as a PNG without a terminal.
 
 ## Running it
 
@@ -8,19 +8,25 @@
 cargo build --release -p muster-ui
 muster-ui                       # the live view in this pane
 muster-ui --screen health       # start on health
-muster-ui --theme dark          # the terminal's background decides when absent
+muster-ui --theme dark          # pinned; it follows the terminal's colour scheme when absent
 muster-ui --images off          # text forms only, as in a terminal without graphics
 muster-ui render overview --size 2400x1600 --out overview.png [--dark] [--snapshot FILE] [--tz UTC]
 muster-ui snapshot --out snapshot.json
 ```
 
-It reads `musterd` with the CLI's own client and `config.toml` ([CLI and API](../cli-and-api.md)), as this machine's human (`<machine>:human`), every 10 seconds (`--every`). It only reads: `GET /v1/status`, `/v1/projects`, `/v1/tasks`, `/v1/ready`, `/v1/doctor`, `/v1/tasks/{id}?notes=true` for each claimed task and each task blocked on a person, and `/metrics`. It never writes.
+It reads `musterd` with the CLI's own client and `config.toml` ([CLI and API](../cli-and-api.md)), as its own agent, `<machine>:muster-ui`, every 10 seconds (`--every`). It sends no kind, so until K12 the server records it as `human` and then as `other` ([CLI and API](../cli-and-api.md#the-http-api)); its name keeps its polling from making `<machine>:human` look present. It only reads: `GET /v1/status`, `/v1/projects`, `/v1/tasks`, `/v1/ready`, `/v1/doctor`, `/v1/tasks/{id}?notes=true` for each claimed task and each task blocked on a person, and `/metrics`. It never writes.
 
-Keys: `1` overview, `5` health, `t` the text form, `r` read now, `q`, Escape or Ctrl-C to quit. Quitting deletes the UI's images and gives the pane back as it was. Keys `2`, `3`, `4` and `6` name views that come later, in Phase 4.
+Keys: `1` overview, `5` health, `t` the text form, `r` read now, `q`, Escape or Ctrl-C to quit. Keys `2`, `3`, `4` and `6` name views that come later, in Phase 4.
+
+The mouse ([DESIGN.md, section 5](DESIGN.md#5-interactions)): a click on a tab or a key in the key row does what its key does. A click on a "needs you" card or an agent's strip shows that task as `muster show <id> --notes` prints it, until the detail screens (05, 06) exist; it is drawn from the answers already read, so a click sends no request. There, `j` and `k`, the arrows or the wheel scroll, and Escape goes back. What the pointer is over is raised a step; coloured panels keep their colour. Mouse reports come in pixels where the pane offers it (mode 1016, asked with DECRQM), else in cells.
+
+Quitting, by a key, SIGTERM, SIGHUP or SIGINT, deletes the UI's images, turns off every mode it turned on (the mouse, focus, colour-scheme and size reports) and gives the pane back as it was; a signal then ends the process as it would have. A panic gives the pane back before its message is printed.
 
 ## What is drawn how
 
 Words are terminal cells, drawn as text, so they stay crisp, can be selected, and are read by agents through `rex capture` ([DESIGN.md](DESIGN.md#9-mapping-to-the-pane), section 9). Pixels are kitty images only where position means something: the lease ring, the evidence ladder, a claim's last hour, sparklines, bullet graphs and the board's bars. Each has a text form, used below 60 columns, with `--images off`, or when the pane doesn't answer the graphics query or refuses an image. The overview has three columns from 150 cells, two from 100, and the narrow form below that.
+
+The live view follows its pane. A resize is seen at once, by SIGWINCH and by the in-band size report (mode 2048), and also read each tick; a drag's sizes are drawn once one has held for 40 ms, or 150 ms after the first, so a long drag still follows. Every cell is written again in one synchronized update with no clear screen, so no blank frame shows, and every image is deleted and placed again; a mark whose pixels didn't change isn't drawn again. The theme follows the terminal's colour scheme: a scheme report (mode 2031, `CSI ? 997 ; 1|2 n`) makes it ask for the background again (OSC 11), and the background decides; where the terminal doesn't report its scheme, the background is asked for on focus and every 5 seconds. Everything is drawn again in the new theme, images included. `--theme` pins one. `MUSTER_UI_TRACE=FILE` appends what the pane answered at start and each frame's time, size and images sent, as a debugging aid.
 
 The live view draws only on change: cells are diffed, and an image is re-sent only when its content or place changes. Each frame is wrapped in synchronized output, and the next waits until the pane has parsed it (`CSI 6n`), as the [spike](../spikes/ui-kitty-pane.md) did. It waits out a new pane's 80×24 start and reads the pane through one thread.
 
