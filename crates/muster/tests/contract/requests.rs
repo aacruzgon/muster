@@ -366,11 +366,7 @@ const NOT_SENT_YET: &[&str] = &[
     "graphTask",
     "listEvents",
     "streamEvents",
-    "subscribe",
     "unsubscribe",
-    "listInbox",
-    "markInboxRead",
-    "setPush",
     "clearPush",
     "importTasks",
 ];
