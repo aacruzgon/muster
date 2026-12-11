@@ -445,10 +445,15 @@ rex-agent spawn --account work [--require-quota] ...
   `revive` start `rex-agent trust-watch NAME` in the background for 2 minutes. It accepts a
   prompt only for the worker's **own** folders (its worktree, its `--cwd` and its share
   folder, joined across wrapped lines) and only when the repository it names is the one the
-  worktree came from; it presses Enter only with a "Yes" option selected. Any other folder or
-  repository, or a prompt it can't read (the screen is kept in `runs/<name>/trust-screen.txt`),
-  stays on screen and is pushed to the orchestrator. Log: `runs/<name>/trust.log`.
-  `REX_AGENT_AUTO_TRUST=0` turns it off. While a Claude worker's pane is at any prompt and its
+  worktree came from (or, without a worktree, the worker's own cwd); it presses Enter only with
+  a "Yes" option selected. Any other folder or repository, a prompt it can't read (the screen
+  is kept in `runs/<name>/trust-screen.txt`) or one whose "Yes" it can't select stays on
+  screen and is pushed to the orchestrator. Log: `runs/<name>/trust.log`.
+  `REX_AGENT_AUTO_TRUST=0` turns it off. A worktree of a repository Claude Code already trusts
+  gets no prompt (2.1.346), so in practice the prompt, and the auto-accept, come only with a
+  repository nobody has trusted yet, such as one spawned into with `--cwd`: accepting it lets
+  that repository's `.claude` settings and hooks run in the worker. For a repository from a
+  source you don't trust, spawn with `REX_AGENT_AUTO_TRUST=0` and decide by hand. While a Claude worker's pane is at any prompt and its
   inbox isn't up yet, `tell`, `send` and Muster's pushed notices are held and handed over with
   its next prompt rather than pasted (a paste ends in Enter); `send --paste` refuses. To answer
   one by hand: Down, check that "Yes" is selected, then Enter:
