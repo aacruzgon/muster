@@ -539,7 +539,7 @@ async fn a_fully_filtered_batch_makes_no_request() {
         push_one(&p, &metrics, "h", &[lease(1)]).await,
         Outcome::Filtered
     );
-    assert!(stub.got().is_empty());
+    assert!(stub.got().is_empty(), "expected nothing");
     for result in ["ok", "failed", "timeout", "paused"] {
         assert_eq!(metrics.count(Counter::Push("webhook:h", result)), 0);
     }
@@ -652,7 +652,7 @@ async fn an_untrusted_certificate_fails_the_push() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let handshakes = handshakes.lock().unwrap_or_else(PoisonError::into_inner);
-    assert!(!handshakes.is_empty());
+    assert!(!handshakes.is_empty(), "expected nothing");
     assert!(handshakes.iter().all(|ok| !ok));
 }
 

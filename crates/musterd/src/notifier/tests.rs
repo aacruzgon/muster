@@ -622,7 +622,7 @@ async fn the_holder_and_subscribers_are_told_once_each() {
         kinds(&fx.inbox("mac:claims").await),
         [(NoticeKind::Claimed, task.to_string())]
     );
-    assert!(fx.inbox("mac:web").await.is_empty());
+    assert!(fx.inbox("mac:web").await.is_empty(), "expected nothing");
 }
 
 /// Closing a task's last blocker makes it ready: a `ready` naming the close's event.
@@ -665,7 +665,7 @@ async fn a_deferral_that_ends_makes_its_task_ready() {
     fx.watch("mac:orch", None, &[NoticeKind::Ready]).await;
     fx.start();
     tokio::time::sleep(Duration::from_millis(1_200)).await;
-    assert!(fx.inbox("mac:orch").await.is_empty());
+    assert!(fx.inbox("mac:orch").await.is_empty(), "expected nothing");
     fx.clock.set(until + SignedDuration::from_millis(1));
     let told = fx.settle("mac:orch", 1).await;
     assert_eq!(kinds(&told), [(NoticeKind::Ready, task.to_string())]);
@@ -719,7 +719,7 @@ async fn the_scan_at_a_start_with_no_cursor_announces_what_is_ready() {
         .unwrap();
     let child = fx.task_in("uwb", TaskKind::Task, &[], Some(&parent)).await;
     let waiting = fx.task().await;
-    let _blocker = fx.task_in("uwb", TaskKind::Task, &[&waiting], None).await;
+    let free_blocker = fx.task_in("uwb", TaskKind::Task, &[&waiting], None).await;
     let other = fx.task_in("web", TaskKind::Task, &[], None).await;
     fx.watch("mac:uwb", Some("uwb"), &[NoticeKind::Ready]).await;
     fx.watch("mac:all", None, &[]).await;
@@ -729,14 +729,14 @@ async fn the_scan_at_a_start_with_no_cursor_announces_what_is_ready() {
     let clock_ms = u64::try_from(fx.clock.now().as_millisecond()).unwrap();
     let start = Versionstamp::at(fx.clock.now()).unwrap();
     fx.start();
-    // `_blocker` itself is ready: it waits on nothing.
+    // `free_blocker` itself is ready: it waits on nothing.
     let uwb = fx.settle("mac:uwb", 2).await;
     let mut tasks: Vec<String> = uwb
         .iter()
         .map(|n| n.task.as_ref().unwrap().to_string())
         .collect();
     tasks.sort();
-    let mut expected = vec![ready.to_string(), _blocker.to_string()];
+    let mut expected = vec![ready.to_string(), free_blocker.to_string()];
     expected.sort();
     assert_eq!(tasks, expected);
     for n in &uwb {
@@ -752,10 +752,14 @@ async fn the_scan_at_a_start_with_no_cursor_announces_what_is_ready() {
         .map(|n| n.task.as_ref().unwrap().to_string())
         .collect();
     all.sort();
-    let mut every = vec![ready.to_string(), _blocker.to_string(), other.to_string()];
+    let mut every = vec![
+        ready.to_string(),
+        free_blocker.to_string(),
+        other.to_string(),
+    ];
     every.sort();
     assert_eq!(all, every);
-    assert!(fx.inbox("mac:noready").await.is_empty());
+    assert!(fx.inbox("mac:noready").await.is_empty(), "expected nothing");
     assert_eq!(
         kinds(&fx.inbox("mac:web").await),
         [(NoticeKind::Ready, other.to_string())]
@@ -915,7 +919,7 @@ async fn a_long_poll_answers_when_a_notice_is_written() {
     )
     .await
     .unwrap();
-    assert!(empty.notices.is_empty());
+    assert!(empty.notices.is_empty(), "expected nothing");
     assert!(started.elapsed() >= Duration::from_secs(1));
 }
 

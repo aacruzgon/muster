@@ -1609,6 +1609,34 @@ mod tests {
         });
     }
 
+    /// After `REMOVE FIELD address`, 4.0.1 lists the removal and never guarantees it; the
+    /// field the table still defines is waited for as before (R4's `0004_notices`), and on a
+    /// table with no rows the runner looks before it waits.
+    #[test]
+    fn a_removed_field_is_never_waited_for() {
+        let removed = |guaranteed: serde_json::Value| {
+            Value::from_t(serde_json::json!({
+                "fields": {"agent": "DEFINE FIELD agent ON subscription TYPE string"},
+                "migrations": {
+                    "generation": 10,
+                    "guaranteed": guaranteed,
+                    "migrations": [
+                        {"field": "address", "generation": 7, "name": "remove address after 6"},
+                        {"field": "agent", "generation": 9, "name": "subscription_agent"}
+                    ]
+                }
+            }))
+        };
+        assert_eq!(
+            rewrite_state(&removed(serde_json::json!([])), &Scope::Everything),
+            Progress::Unguaranteed
+        );
+        assert_eq!(
+            rewrite_state(&removed(serde_json::json!(["agent"])), &Scope::Everything),
+            Progress::Done
+        );
+    }
+
     #[test]
     fn a_running_named_migration_is_seen() {
         // INFO FOR TABLE's shape while a migration runs and after (docs/spikes/p0-6.md).
@@ -1645,29 +1673,6 @@ mod tests {
         );
         assert_eq!(rewrite_state(&done, &Scope::Everything), Progress::Done);
         assert_eq!(rewrite_state(&none, &Scope::Everything), Progress::Done);
-        // After `REMOVE FIELD address`, 4.0.1 lists the removal and never guarantees it; the
-        // field the table still defines is waited for as before (R4's 0004_notices).
-        let removed = |guaranteed: serde_json::Value| {
-            Value::from_t(serde_json::json!({
-                "fields": {"agent": "DEFINE FIELD agent ON subscription TYPE string"},
-                "migrations": {
-                    "generation": 10,
-                    "guaranteed": guaranteed,
-                    "migrations": [
-                        {"field": "address", "generation": 7, "name": "remove address after 6"},
-                        {"field": "agent", "generation": 9, "name": "subscription_agent"}
-                    ]
-                }
-            }))
-        };
-        assert_eq!(
-            rewrite_state(&removed(serde_json::json!([])), &Scope::Everything),
-            Progress::Unguaranteed
-        );
-        assert_eq!(
-            rewrite_state(&removed(serde_json::json!(["agent"])), &Scope::Everything),
-            Progress::Done
-        );
         // 4.0.1's shapes for checks that finished with rows that don't fit (tested on a real
         // server: a field redefined over a row it refuses, and a table made SCHEMAFULL over a
         // row with an undeclared key).

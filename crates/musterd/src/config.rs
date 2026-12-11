@@ -1737,6 +1737,28 @@ lease = "PT20M"
         );
     }
 
+    /// `notifier_cursor` is the state directory's file by default, or where the file says;
+    /// with no home directory, the default has nowhere to be.
+    #[test]
+    fn the_notifier_cursor_defaults_to_the_state_directory() {
+        let c = parse(FULL).unwrap();
+        assert_eq!(
+            c.notifier_cursor.as_deref(),
+            Some(Path::new("/home/me/.local/state/musterd/notifier-cursor"))
+        );
+        let c = parse(&FULL.replace(
+            "notifier_batch = \"PT10S\"",
+            "notifier_batch = \"PT10S\"\nnotifier_cursor = \"/srv/musterd/cursor\"",
+        ))
+        .unwrap();
+        assert_eq!(
+            c.notifier_cursor.as_deref(),
+            Some(Path::new("/srv/musterd/cursor"))
+        );
+        let homeless = Config::parse(FULL, Path::new("musterd.toml"), None).unwrap();
+        assert_eq!(homeless.notifier_cursor, None);
+    }
+
     #[test]
     fn a_file_is_read_from_disk_and_a_missing_one_names_its_path() {
         let dir = tempfile::tempdir().unwrap();
@@ -1746,6 +1768,8 @@ lease = "PT20M"
         expected.backup_env = path.with_file_name("backup.env");
         // `load` takes the real home directory, where `parse` above was given one.
         expected.p7_receipt = home_dir().map(|home| home.join(P7_RECEIPT));
+        expected.notifier_cursor =
+            home_dir().map(|home| home.join(DEFAULT_NOTIFIER_CURSOR.strip_prefix("~/").unwrap()));
         assert_eq!(Config::load(&path).unwrap(), expected);
 
         let missing = dir.path().join("absent.toml");

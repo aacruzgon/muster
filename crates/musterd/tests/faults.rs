@@ -1098,7 +1098,7 @@ async fn a_restarted_notifier_delivers_every_notice_into_the_inbox_once() {
     // The restart started from the saved cursor, not from the clock: no ready scan ran.
     let after_log = fs::read_to_string(dir.path().join("after.log")).unwrap();
     assert!(!after_log.contains("started with no cursor"), "{after_log}");
-    assert!(!saved.trim().is_empty());
+    assert!(!saved.trim().is_empty(), "expected nothing");
     assert!(restarted.child.try_wait().unwrap().is_none());
     restarted.kill();
 }

@@ -1,6 +1,6 @@
 //! R4's notice store on SurrealDB, as `musterd` signs in: the inbox, written once and numbered
 //! from `counter:notices`, read a page at a time; the read position, which only moves forward;
-//! the push target; and the cleanup of notices past their 30 days. The cases are MemStore's
+//! the push target; and the cleanup of notices past their 30 days. The cases are `MemStore`'s
 //! (`muster-testkit/tests/mem.rs`), which K11 wrote the contract against.
 
 #[path = "support/runtime.rs"]
@@ -164,7 +164,10 @@ fn notices_are_numbered_in_order_and_written_once() {
         let inbox = store.inbox(&page("mac:op", None, 100)).await.unwrap();
         assert_eq!(inbox.notices, told);
         // An empty batch takes no number.
-        assert!(store.write_notices(vec![]).await.unwrap().is_empty());
+        assert!(
+            store.write_notices(vec![]).await.unwrap().is_empty(),
+            "expected nothing"
+        );
         let next = store
             .write_notices(vec![notice("mac:w1", NoticeKind::TakenBack, "pj-1", "ev9")])
             .await
@@ -202,7 +205,7 @@ fn a_notice_that_doesnt_fit_its_kind_writes_nothing_of_its_batch() {
             "{err}"
         );
         let inbox = store.inbox(&page("mac:w1", None, 100)).await.unwrap();
-        assert!(inbox.notices.is_empty());
+        assert!(inbox.notices.is_empty(), "expected nothing");
         let written = store
             .write_notices(vec![notice("mac:w1", NoticeKind::Closed, "pj-1", "ev1")])
             .await
@@ -254,7 +257,7 @@ fn an_inbox_is_one_agents_notices_oldest_first_a_page_at_a_time() {
         let all = store.inbox(&page("mac:w1", None, 100)).await.unwrap();
         assert_eq!(numbers(&all.notices), [1, 3, 5, 7, 9, 99, 100]);
         let stranger = store.inbox(&page("mac:nobody", None, 100)).await.unwrap();
-        assert!(stranger.notices.is_empty());
+        assert!(stranger.notices.is_empty(), "expected nothing");
         assert_eq!(stranger.read, NoticeNumber::NONE);
         assert!(!stranger.more);
     });
@@ -295,7 +298,7 @@ fn the_read_position_only_moves_forward_and_never_past_what_was_written() {
         }
         let empty = store.inbox(&page("mac:w1", None, 100)).await.unwrap();
         assert_eq!(empty.read, NoticeNumber::new(4));
-        assert!(empty.notices.is_empty());
+        assert!(empty.notices.is_empty(), "expected nothing");
         // The advance is an idempotent write.
         let ctx = ctx("mac:w1");
         let _ = fresh(
@@ -407,7 +410,8 @@ fn notices_older_than_their_retention_are_purged() {
                 .await
                 .unwrap()
                 .notices
-                .is_empty()
+                .is_empty(),
+            "expected nothing"
         );
         // The counter isn't lowered by a purge: numbers are never reused.
         let next = store

@@ -735,7 +735,7 @@ where
     let metrics = Arc::clone(state.metrics());
     let reaper = Box::pin(metrics.observe_store(reaper::run(state.clone())));
     let cleanup = Box::pin(metrics.observe_store(cleanup::run(state.clone())));
-    let notifier = metrics.observe_store(notifier::run(state.clone()));
+    let notifier = Box::pin(metrics.observe_store(notifier::run(state.clone())));
     let admin = Box::pin(metrics.observe_store(admin));
     let api = Box::pin(serve_api(state, auth, shutdown_signal()));
     tokio::select! {

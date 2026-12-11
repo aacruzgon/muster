@@ -1260,6 +1260,7 @@ async fn every_spec_operation_is_covered_and_validated() {
     exercise_show(&srv, &mut rec, &main_id).await;
     exercise_subscriptions(&srv, &mut rec).await;
     exercise_unimplemented_error_paths(&srv, &mut rec, &main_id).await;
+    exercise_notices(&srv, &mut rec).await;
     assert_spec_completeness(&rec);
 }
 
@@ -2525,7 +2526,10 @@ async fn exercise_unimplemented_error_paths(
         .await;
         srv.check(op_id, req, current_status, Some(rec)).await;
     }
+}
 
+/// The inbox, the push target and the stream (R4), each with its 2xx and its refusals.
+async fn exercise_notices(srv: &LiveServer, rec: &mut CoverageRecorder) {
     // 30–34. The inbox, the push target and the stream (R4).
     let notices: [(&str, Req, StatusCode); 7] = [
         (

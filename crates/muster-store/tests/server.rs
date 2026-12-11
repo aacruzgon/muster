@@ -376,7 +376,7 @@ fn the_notices_migration_keeps_subscriptions_and_agents() {
         let Some((server, admin)) = server().await else {
             return;
         };
-        let _ = migrate::migrate_with(&admin, &MIGRATIONS[..3], Default::default())
+        let _ = migrate::migrate_with(&admin, &MIGRATIONS[..3], migrate::MigrateOptions::default())
             .await
             .unwrap();
         server

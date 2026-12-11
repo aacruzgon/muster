@@ -229,14 +229,13 @@ pub fn run<S: Store + 'static>(
 ) -> impl Future<Output = anyhow::Result<()>> + Send {
     let settings = state.notices().settings();
     let start = cursor_path(&settings, state.config()).and_then(|path| {
-        let start = match read_cursor(&path)? {
-            Some(cursor) => Start::Cursor(cursor),
-            None => {
-                let at = state.now();
-                Start::NoCursor {
-                    from: Versionstamp::at(at).unwrap_or(Versionstamp::ZERO),
-                    at,
-                }
+        let start = if let Some(cursor) = read_cursor(&path)? {
+            Start::Cursor(cursor)
+        } else {
+            let at = state.now();
+            Start::NoCursor {
+                from: Versionstamp::at(at).unwrap_or(Versionstamp::ZERO),
+                at,
             }
         };
         Ok((path, start))
@@ -342,7 +341,7 @@ impl<S: Store + 'static> Notifier<S> {
                 }
             }
         }
-        self.flush().await;
+        self.flush();
         while let Some(done) = self.pushing.join_next().await {
             let _ = done;
         }
@@ -508,16 +507,17 @@ impl<S: Store + 'static> Notifier<S> {
     fn flush_if_due(&mut self) -> anyhow::Result<()> {
         if self.batch.due(Timestamp::now()) && self.pushing.is_empty() {
             self.start_pushes(self.state.now());
-        } else if self.batch.is_empty() && self.pushing.is_empty() {
-            if let Some(cursor) = self.newest.and_then(Versionstamp::next) {
-                self.save(cursor)?;
-            }
+        } else if self.batch.is_empty()
+            && self.pushing.is_empty()
+            && let Some(cursor) = self.newest.and_then(Versionstamp::next)
+        {
+            self.save(cursor)?;
         }
         Ok(())
     }
 
     /// Pushes everything waiting now.
-    async fn flush(&mut self) {
+    fn flush(&mut self) {
         let now = self.state.now();
         if !self.batch.is_empty() {
             self.start_pushes(now);
@@ -605,7 +605,7 @@ async fn push_all<S: Store + 'static>(
     batch: BTreeMap<AgentId, Vec<Outgoing>>,
     now: Timestamp,
 ) {
-    let mut pushes = JoinSet::new();
+    let mut sends = JoinSet::new();
     for (agent, items) in batch {
         let target = match state.store().push_target(&agent).await {
             Ok(Some(target)) => target,
@@ -617,11 +617,11 @@ async fn push_all<S: Store + 'static>(
         };
         let pusher = Arc::clone(pusher);
         let metrics = Arc::clone(state.metrics());
-        pushes.spawn(async move {
+        sends.spawn(async move {
             let _ = pusher.push(&metrics, &agent, &target, &items, now).await;
         });
     }
-    while pushes.join_next().await.is_some() {}
+    while sends.join_next().await.is_some() {}
 }
 
 // ---- The facts ----------------------------------------------------------------------

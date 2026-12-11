@@ -444,7 +444,10 @@ mod tests {
             entry: &own,
             ..facts
         };
-        assert!(event_notices(&facts, &[], now()).is_empty());
+        assert!(
+            event_notices(&facts, &[], now()).is_empty(),
+            "expected nothing"
+        );
     }
 
     #[test]
@@ -550,7 +553,7 @@ mod tests {
         let taken = batch.take();
         assert_eq!(taken[&agent("mac:a")], [1, 3]);
         assert_eq!(taken[&agent("mac:b")], [2]);
-        assert!(batch.is_empty());
+        assert!(batch.is_empty(), "expected nothing");
         assert!(!batch.due(now() + SignedDuration::from_secs(60)));
     }
 
