@@ -234,7 +234,8 @@ def read_password_file(path: Path) -> str:
     or CRLF, and refuses an empty result or any remaining control character.
     """
     try:
-        fd = os.open(path, os.O_RDONLY)
+        # O_NONBLOCK so a FIFO at the path is refused below instead of blocking the open.
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
     except OSError as err:
         raise BackupError(f"cannot open password file {path}: {err}") from err
     with os.fdopen(fd, "rb") as fh:

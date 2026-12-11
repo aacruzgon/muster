@@ -162,7 +162,7 @@ class PasswordAndConfigTests(unittest.TestCase):
             self.assertEqual(mb.read_password_file(p), "s3cret-pass")
 
             # Any group or other bit is refused, and the message says how to fix it.
-            for mode in (0o640, 0o644, 0o604, 0o620, 0o602, 0o660, 0o666):
+            for mode in (0o640, 0o644, 0o604, 0o620, 0o602, 0o610, 0o601, 0o660, 0o666):
                 os.chmod(p, mode)
                 with self.assertRaises(mb.BackupError) as ctx:
                     mb.read_password_file(p)
@@ -184,6 +184,20 @@ class PasswordAndConfigTests(unittest.TestCase):
                 p.write_bytes(bad)
                 with self.assertRaises(mb.BackupError, msg=f"accepted {bad!r}"):
                     mb.read_password_file(p)
+
+    def test_a_fifo_at_the_password_path_is_refused_without_blocking(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "backup.pass"
+            os.mkfifo(p, 0o600)
+            # Without O_NONBLOCK the open waits for a writer forever; fail the test instead.
+            previous = signal.signal(signal.SIGALRM, lambda *_: self.fail("open blocked"))
+            signal.alarm(5)
+            try:
+                with self.assertRaisesRegex(mb.BackupError, "not a regular file"):
+                    mb.read_password_file(p)
+            finally:
+                signal.alarm(0)
+                signal.signal(signal.SIGALRM, previous)
 
     def test_a_password_file_must_be_the_reader_s_or_root_s_unless_root_reads_it(self) -> None:
         p = Path("/home/me/.config/muster/backup.pass")
