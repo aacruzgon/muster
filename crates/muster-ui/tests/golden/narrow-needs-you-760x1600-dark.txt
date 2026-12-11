@@ -17,14 +17,14 @@
    quiet 34m
  ◑ pr71-audit       mus-96                 ■■□□ 9m
    working 22m · note 6m
- ◑ gfs-walk-timing  gfs-208                ■■■□ 10m
-   working 57m · note 1m
  ◑ r4-notifier      mus-88                 ■■■□ 11m
    working 2h41m · note 3m
+ ◑ gfs-walk-timing  gfs-208                ■■■□ 10m
+   waiting for review · PR #214 · 1m
  ◑ codex-c4-run     mus-95                 ■■■□ 12m
-   working 39m · note 12m
+   reported · awaiting a reply · 12m
  ◑ k12-agents       mus-91                 ■■■□ 13m
-   working 48m · note 9m
+   waiting for review · PR #72 · 9m
  first responder not available yet
 
  HORIZON ────────────────────────────────────────────
@@ -40,7 +40,7 @@
  answers 2 s · push n/a · health watch ✓
 
  SINCE YOU LEFT ─────────────────────────────────────
- not available yet · needs your read position (R4)
+ not available yet · kept by the live view
 
  BOARD ──────────────────────────────────────────────
  gfs    ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━  141/160

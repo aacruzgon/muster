@@ -37,6 +37,7 @@ use crate::graphic::{self, CellSize};
 use crate::model::Model;
 use crate::screens::{self, Screen};
 use crate::snapshot::Snapshot;
+use crate::state::Reads;
 use crate::theme::{Ink, Mode, Style, Theme};
 
 /// Where the live view's answers come from.
@@ -81,6 +82,8 @@ pub struct Options {
     pub medium: Option<Medium>,
     /// The time zone of the clock.
     pub tz: TimeZone,
+    /// Where the read positions are kept (`ui-read.toml`), if anywhere.
+    pub reads: Option<PathBuf>,
 }
 
 /// How long to wait for the pane's replies to the start-up queries.
@@ -207,6 +210,8 @@ struct View {
     layout: screens::detail::Layout,
     /// Where the style is kept.
     config: Option<PathBuf>,
+    /// When each agent was last read here.
+    reads: Kept,
     images: Images,
     /// The pixels of the marks drawn in the last two frames, by content hash, so an
     /// image that only moved (a resize, a view switch back) isn't drawn again.
@@ -316,6 +321,7 @@ impl View {
             opened: None,
             layout: screens::detail::Layout::default(),
             config: options.config,
+            reads: Kept::open(options.reads),
             images: Images::new(medium),
             rendered: HashMap::new(),
             rendered_before: HashSet::new(),
@@ -673,7 +679,12 @@ impl View {
         } else {
             self.snapshot.taken_at
         };
-        let model = Model::new(&self.snapshot, now, self.tz.clone());
+        if let Some((id, _)) = &self.opened {
+            let id = id.clone();
+            self.read_task(&id, now);
+        }
+        let mut model = Model::new(&self.snapshot, now, self.tz.clone());
+        model.mark_unread(|agent| self.reads.reads.get(agent));
         let mut canvas = Canvas::new(size.cols, size.rows, self.theme, pixels);
         if let Some((id, scroll)) = &mut self.opened {
             let most = screens::detail::draw_with(
@@ -738,6 +749,33 @@ impl View {
         Ok(())
     }
 
+    /// Reads the holder of the opened task `id` up to its newest note (or `now`, when
+    /// it has none), and keeps that when it moved. A task no one holds reads no agent.
+    fn read_task(&mut self, id: &TaskId, now: Timestamp) {
+        let Some(claim) = self
+            .snapshot
+            .tasks
+            .iter()
+            .filter(|t| t.id == *id)
+            .find_map(|t| t.claim.as_ref())
+        else {
+            return;
+        };
+        let newest = self
+            .snapshot
+            .details
+            .iter()
+            .find(|d| d.task.id == *id)
+            .and_then(|d| d.notes.as_ref())
+            .and_then(|notes| notes.iter().map(|n| n.created_at).max());
+        if let Some(why) = self.reads.mark(&claim.agent, newest.unwrap_or(now), now) {
+            self.note = Some((
+                format!("read positions not kept: {why}"),
+                Instant::now() + NOTE_FOR,
+            ));
+        }
+    }
+
     /// The marks as images: each re-sent only when its content or place changed, and
     /// drawn again only when its content changed. Returns how many were sent.
     fn marks(&mut self, out: &mut String, frame: &Frame, cell: CellSize) -> anyhow::Result<usize> {
@@ -769,6 +807,46 @@ impl View {
         self.rendered
             .retain(|hash, _| self.rendered_before.contains(hash) || before.contains(hash));
         Ok(sent)
+    }
+}
+
+/// The read positions, where they are kept, and whether keeping them has failed.
+#[derive(Debug, Default)]
+struct Kept {
+    reads: Reads,
+    path: Option<PathBuf>,
+    /// A failure is said once, not each frame.
+    failed: bool,
+}
+
+impl Kept {
+    /// The positions kept at `path`, if it names a file.
+    fn open(path: Option<PathBuf>) -> Self {
+        Self {
+            reads: path.as_deref().map(Reads::load).unwrap_or_default(),
+            path,
+            failed: false,
+        }
+    }
+
+    /// Reads `agent` up to `at` and, when that moved it, keeps the positions as of
+    /// `now`; the error, the first time keeping them fails.
+    fn mark(
+        &mut self,
+        agent: &muster_core::AgentId,
+        at: Timestamp,
+        now: Timestamp,
+    ) -> Option<String> {
+        if !self.reads.mark(agent, at) {
+            return None;
+        }
+        let path = self.path.as_ref()?;
+        let why = self.reads.save(path, now).err()?;
+        if self.failed {
+            return None;
+        }
+        self.failed = true;
+        Some(why.to_string())
     }
 }
 
@@ -1094,6 +1172,7 @@ mod tests {
             opened: None,
             layout: screens::detail::Layout::default(),
             config,
+            reads: super::Kept::default(),
             images: Images::new(Medium::Inline),
             rendered: HashMap::new(),
             rendered_before: HashSet::new(),
@@ -1130,6 +1209,42 @@ mod tests {
             crate::config::style(&path).expect("kept"),
             Some(Style::Vivid)
         );
+    }
+
+    #[test]
+    fn opening_a_task_reads_its_holder_and_keeps_it() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join("muster").join(crate::state::FILE);
+        let mut view = still(None, None);
+        view.snapshot = serde_json::from_str(include_str!("../../tests/fixtures/needs-you.json"))
+            .expect("the fixture");
+        view.reads = super::Kept::open(Some(path.clone()));
+        let now = view.snapshot.taken_at;
+        let unread = |view: &View| {
+            let mut model = Model::new(&view.snapshot, now, TimeZone::UTC);
+            model.mark_unread(|a| view.reads.reads.get(a));
+            model
+                .strips
+                .iter()
+                .filter(|s| s.unread)
+                .map(|s| s.task.to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(unread(&view).len(), 7);
+        // A click on the strip opens the task; the frame reads its holder.
+        let id: muster_core::TaskId = "mus-88".parse().expect("an id");
+        view.opened = Some((id.clone(), 0));
+        view.read_task(&id, now);
+        assert!(!unread(&view).contains(&"mus-88".to_owned()));
+        assert_eq!(unread(&view).len(), 6);
+        // Kept on disk, for the next run.
+        let kept = crate::state::Reads::load(&path);
+        let agent: muster_core::AgentId = "mac:r4-notifier".parse().expect("an agent");
+        assert!(kept.get(&agent).is_some());
+        // A task no one holds reads no one.
+        let blocked: muster_core::TaskId = "mus-61".parse().expect("an id");
+        view.read_task(&blocked, now);
+        assert_eq!(crate::state::Reads::load(&path).len(), 1);
     }
 
     #[test]

@@ -788,3 +788,222 @@ fn a_word_wider_than_the_line_keeps_the_fields_hanging_indent() {
         assert!(seen > 1, "{cols}: {rows:#?}");
     }
 }
+
+/// The frame of the overview with the strips marked against `read`.
+fn overview_read(
+    s: &Snapshot,
+    cols: u16,
+    rows: u16,
+    read: impl Fn(&muster_core::AgentId) -> Option<jiff::Timestamp>,
+) -> Frame {
+    let mut model = Model::new(s, s.taken_at, TimeZone::UTC);
+    model.mark_unread(read);
+    let mut canvas = Canvas::new(cols, rows, Theme::new(Mode::Light), Pixels::TextOnly);
+    screens::draw(Screen::Overview, &model, &mut canvas);
+    canvas.finish()
+}
+
+/// A holder whose newest note is a report has finished its turn: it waits, calm,
+/// whatever its silence, and its strip says on what; never the quiet yellow.
+#[test]
+fn a_holder_that_reported_waits_for_review_and_isnt_quiet() {
+    let mut s = fixture("needs-you");
+    let m = Model::new(&s, s.taken_at, TimeZone::UTC);
+    let k12 = m
+        .strips
+        .iter()
+        .find(|st| st.task.to_string() == "mus-91")
+        .expect("k12's strip");
+    assert_eq!(k12.attention, Attention::Waiting);
+    assert_eq!(k12.waiting.and_then(|w| w.pr), Some(72));
+    let c4 = m
+        .strips
+        .iter()
+        .find(|st| st.task.to_string() == "mus-95")
+        .expect("c4's strip");
+    assert_eq!(c4.waiting.map(|w| w.pr), Some(None));
+    // Waiting comes last: those working come first.
+    let first_waiting = m
+        .strips
+        .iter()
+        .position(|st| st.attention == Attention::Waiting)
+        .expect("one waits");
+    assert!(
+        m.strips[first_waiting..]
+            .iter()
+            .all(|st| st.attention == Attention::Waiting)
+    );
+    // An hour later, its lease renewed, it still waits, where a holder whose newest
+    // note is progress is quiet; a lease that runs out still breaks the calm.
+    let later = s.taken_at + jiff::SignedDuration::from_mins(60);
+    let mut renewed = s.clone();
+    for t in &mut renewed.tasks {
+        if let Some(c) = t.claim.as_mut()
+            && t.id.to_string() != "gfs-208"
+        {
+            c.lease_until = later + jiff::SignedDuration::from_mins(10);
+        }
+    }
+    let s_later = renewed;
+    let m = Model::new(&s_later, later, TimeZone::UTC);
+    let attention = |task: &str| {
+        m.strips
+            .iter()
+            .find(|st| st.task.to_string() == task)
+            .map(|st| st.attention)
+    };
+    assert_eq!(attention("mus-91"), Some(Attention::Waiting));
+    assert_eq!(attention("mus-88"), Some(Attention::Quiet));
+    assert_eq!(attention("gfs-208"), Some(Attention::Expired));
+    for (cols, rows, want) in [
+        (330, 100, "waiting for review · PR #72"),
+        (160, 90, "PR #72"),
+        (80, 50, "waiting for review · PR #72 · 9m"),
+    ] {
+        let page = text(&s, Screen::Overview, cols, rows);
+        let line = page
+            .lines()
+            .find(|l| l.contains("◑ debian:k12-agents") || l.contains("◑ k12-agents"))
+            .unwrap_or_else(|| panic!("{page}"));
+        let next = page
+            .lines()
+            .skip_while(|l| !(l.contains("◑ debian:k12-agents") || l.contains("◑ k12-agents")))
+            .nth(1)
+            .unwrap_or_default();
+        assert!(line.contains(want) || next.contains(want), "{cols}: {page}");
+        assert!(
+            page.contains("reported · awaiting a reply") || cols < 200,
+            "{page}"
+        );
+    }
+    // Its edge is the thin gray one, never the warn ink.
+    let f = frame(&s, Screen::Overview, 330, 100);
+    let theme = Theme::new(Mode::Dark);
+    let y = (0..100)
+        .find(|y| row_text(&f, *y).contains("debian:k12-agents"))
+        .expect("k12's row");
+    let edge = (0..330)
+        .map(|x| &f.cells[(x, y)])
+        .find(|cell| cell.symbol() == "▏")
+        .expect("an edge");
+    assert_eq!(edge.fg, theme.cell(Ink::Line2));
+    // The all-clear's receipt, an hour on with every lease renewed, counts as quiet
+    // only the four whose newest note isn't a report.
+    s = fixture("all-clear");
+    s.taken_at = later;
+    for t in &mut s.tasks {
+        if let Some(c) = t.claim.as_mut() {
+            c.lease_until = later + jiff::SignedDuration::from_mins(10);
+        }
+    }
+    s.answered_at = Some(later);
+    let page = text(&s, Screen::Overview, 200, 60);
+    assert!(page.contains("4 quiet > 30m"), "{page}");
+}
+
+/// A strip whose newest note is newer than the human last read its agent is marked:
+/// a bold name and a dot; the narrow form counts them.
+#[test]
+fn a_strip_with_a_note_not_yet_read_is_marked() {
+    let s = fixture("needs-you");
+    let none_read = overview_read(&s, 200, 60, |_| None);
+    let page: Vec<String> = (0..60).map(|y| row_text(&none_read, y)).collect();
+    assert!(
+        page.iter().any(|r| r.contains("mac:r4-notifier •")),
+        "{page:#?}"
+    );
+    let all_read = overview_read(&s, 200, 60, |_| Some(s.taken_at));
+    let page: Vec<String> = (0..60).map(|y| row_text(&all_read, y)).collect();
+    assert!(!page.iter().any(|r| r.contains("notifier •")), "{page:#?}");
+    // Read before its newest note: unread again, its name bold.
+    let before = s.taken_at - jiff::SignedDuration::from_mins(5);
+    let f = overview_read(&s, 200, 60, |a| {
+        Some(if a.to_string() == "mac:r4-notifier" {
+            before
+        } else {
+            s.taken_at
+        })
+    });
+    let page: Vec<String> = (0..60).map(|y| row_text(&f, y)).collect();
+    let marked = page
+        .iter()
+        .filter(|r| {
+            r.split('◑').skip(1).any(|after| {
+                let mut words = after.split_whitespace();
+                words.next().is_some() && words.next() == Some("•")
+            })
+        })
+        .count();
+    assert_eq!(marked, 1, "{page:#?}");
+    assert!(
+        cell_in(&f, "mac:r4-notifier")
+            .modifier
+            .contains(ratatui_core::style::Modifier::BOLD)
+    );
+    // The narrow form says who.
+    let mut model = Model::new(&s, s.taken_at, TimeZone::UTC);
+    model.mark_unread(|a| (a.to_string() != "mac:r4-notifier").then_some(s.taken_at));
+    let mut canvas = Canvas::new(80, 60, Theme::new(Mode::Light), Pixels::TextOnly);
+    screens::draw(Screen::Narrow, &model, &mut canvas);
+    let f = canvas.finish();
+    let page: Vec<String> = (0..60).map(|y| row_text(&f, y)).collect();
+    assert!(
+        page.iter().any(|r| r.trim() == "• 1 unread: r4-notifier"),
+        "{page:#?}"
+    );
+    // A PNG has no read positions, and says so rather than "nothing unread".
+    let page = text(&s, Screen::Narrow, 80, 60);
+    assert!(
+        page.contains("not available yet · kept by the live view"),
+        "{page}"
+    );
+}
+
+/// The first cell of `word` anywhere in the frame.
+fn cell_in<'f>(f: &'f Frame, word: &str) -> &'f ratatui_core::buffer::Cell {
+    for y in 0..f.cells.area.height {
+        let row: String = (0..f.cells.area.width)
+            .map(|x| f.cells[(x, y)].symbol().to_owned())
+            .collect();
+        if let Some(at) = row.find(word) {
+            let x = row[..at].chars().count();
+            return &f.cells[(u16::try_from(x).unwrap(), y)];
+        }
+    }
+    panic!("{word} isn't drawn");
+}
+
+/// On a tall, wide pane the rows the columns leave list the checks, those not ok
+/// first; the two-column and narrow forms don't, and nothing drawn before moves.
+#[test]
+fn a_tall_wide_pane_lists_the_checks_where_it_has_room() {
+    let s = fixture("needs-you");
+    let m = Model::new(&s, s.taken_at, TimeZone::UTC);
+    let tall = text(&s, Screen::Overview, 330, 100);
+    assert!(tall.contains("CHECKS 29 of 30 ok"), "{tall}");
+    for ch in &m.checks {
+        assert!(
+            tall.contains(&format!(" {}", ch.name)),
+            "{}: {tall}",
+            ch.name
+        );
+    }
+    let lines: Vec<&str> = tall.lines().collect();
+    let head = lines.iter().position(|l| l.contains("CHECKS 29")).unwrap();
+    assert!(lines[head + 1].contains("▲ tailscale keys"), "{tall}");
+    // A shorter pane carries them on in the agents' column, or lists fewer and says
+    // how many more; everything else stays.
+    for rows in 58..100 {
+        let page = text(&s, Screen::Overview, 330, rows);
+        assert!(page.contains("WATCHING FOR YOU"), "{rows}: {page}");
+        if page.contains("CHECKS") && !page.contains("more → 5 Health") {
+            for ch in &m.checks {
+                assert!(page.contains(&format!(" {}", ch.name)), "{rows}: {page}");
+            }
+        }
+    }
+    for (cols, rows) in [(330, 40), (130, 120), (80, 100)] {
+        let page = text(&s, Screen::Overview, cols, rows);
+        assert!(!page.contains("CHECKS"), "{cols}x{rows}: {page}");
+    }
+}

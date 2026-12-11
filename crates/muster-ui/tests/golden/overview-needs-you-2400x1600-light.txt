@@ -22,36 +22,36 @@
  │ debian:pr59-audit-2 blocked --on person:   │ │     6m  finding zstd window over 8 MiB answered 413            │ 38 ms ≤ 100
  │ “read_password: strip every trailing       │ │     14m finding request bodies capped at 4 MiB decompressed    │
  │ newline (D3), or drop one \n and refuse    │ │ ─────────────────────────────────────────────────────────────  │
- │ more (D5)? The docs don't say; #59 and #61 │ │   ◑ debian:gfs-walk-timing                             10m     │
- │ must agree.”                               │ │     gfs-208  walk timing: STEP_DIRECTION off by one tick       │
- │ why you   blocked on a person              │ │                    working · 57m                               │
- │ holding   mus-59, mus-63 · 2 tasks         │ │     1m  report PR #214 merged 8e41d07; closing with evidence   │ memory
- │ $ muster show mus-61 --notes               │ │     40m progress golden test for STEP_DIRECTION diagonal…      │ 48 % of N9
- └────────────────────────────────────────────┘ │ ─────────────────────────────────────────────────────────────  │
-                                                │   ◑ mac:r4-notifier                                    11m     │
-                                                │     mus-88  R4: notifier, inbox and push adapters              │
- RECORDED · LAST 2 H 17 ─────────────────────── │                    working · 2h41m                             │
- 17:22  closed   mus-2                          │     3m  progress batches per recipient; 41/41 notifier tests   │
- 17:22  closed   uwb-2                          │                  pass                                          │ last export
- 17:22  closed   gfs-301                        │     24m progress holder notices worked out from the claim      │ 22m ≤ 2 h
- 17:20  claimed  mus-96 by mac:pr71-audit       │ ─────────────────────────────────────────────────────────────  │
- 17:16  blocked  mus-61 on a person             │   ◑ debian:codex-c4-run                                12m     │ 30 checks: 29 ok · 1 warn → 5 Health
- 17:03  claimed  mus-95 by debian:codex-c4-run  │     mus-95  C4: muster run (claim, renew, exit mapping)        │
- 16:54  claimed  mus-91 by debian:k12-agents    │                    working · 39m                               │ WATCHING FOR YOU ──────────────────────────────────────
- 16:45  closed   mus-3                          │     12m report exit mapping rows 1-3 done; SIGTERM             │ answers  ● polled 2 s ago · stream later
- 16:45  closed   uwb-3                          │                pass-through next                               │ push     not available yet · R4
- 16:45  closed   gfs-302                        │     27m progress claim before the command starts               │ health   ✓ mac:human watches health until 19:00
- 16:45  claimed  gfs-208 by debian:gfs-walk-ti… │ ─────────────────────────────────────────────────────────────  │ inbox    not available yet · R4
- 16:38  blocked  uwb-142 on a person            │   ◑ debian:k12-agents                                  13m     │ 1st      not available yet
- 16:31  claimed  mus-92 by debian:d6-peer-modes │     mus-91  K12: neutral agent names (launcher, run)           │
- 16:08  closed   mus-4                          │                    working · 48m                               │
- 16:08  closed   uwb-4                          │     9m  report opened PR #72; migration 0003 checked on 4.0.1  │
- handled for you  not available yet             │     31m progress migration 0005 written; rows checked on…      │
+ │ more (D5)? The docs don't say; #59 and #61 │ │   ◑ mac:r4-notifier                                    11m     │
+ │ must agree.”                               │ │     mus-88  R4: notifier, inbox and push adapters              │
+ │ why you   blocked on a person              │ │                    working · 2h41m                             │
+ │ holding   mus-59, mus-63 · 2 tasks         │ │     3m  progress batches per recipient; 41/41 notifier tests   │ memory
+ │ $ muster show mus-61 --notes               │ │                  pass                                          │ 48 % of N9
+ └────────────────────────────────────────────┘ │     24m progress holder notices worked out from the claim      │
                                                 │ ─────────────────────────────────────────────────────────────  │
- BOARD ──────────────────────────────────────── │  ready queue 5 · idle workers not available yet                │
- gfs  141/160 closed                            │  ○ mus-76  ready work 0                                    p2  │
- mus  74/140 closed                             │  ○ mus-77  ready work 1                                    p2  │
- uwb  168/210 closed                            │  ○ mus-78  ready work 2                                    p2  │
- ■ closed  ■ claimed  ■ ready  ■ waiting        │  ○ mus-79  ready work 3                                    p2  │
- ■ on you                                       │  ○ uwb-170  ready work 0                                   p2  │
+                                                │ ▏ ◑ debian:gfs-walk-timing  for review · PR #214       10m     │
+ RECORDED · LAST 2 H 17 ─────────────────────── │ ▏   gfs-208  walk timing: STEP_DIRECTION off by one tick       │
+ 17:22  closed   mus-2                          │ ▏                  reported 1m ago                             │
+ 17:22  closed   uwb-2                          │ ▏   1m  report PR #214 ready for audit: CI green at 8e41d07    │ last export
+ 17:22  closed   gfs-301                        │ ▏   40m progress golden test for STEP_DIRECTION diagonal…      │ 22m ≤ 2 h
+ 17:20  claimed  mus-96 by mac:pr71-audit       │ ─────────────────────────────────────────────────────────────  │
+ 17:16  blocked  mus-61 on a person             │ ▏ ◑ debian:codex-c4-run  reported · awaiting a reply   12m     │ 30 checks: 29 ok · 1 warn → 5 Health
+ 17:03  claimed  mus-95 by debian:codex-c4-run  │ ▏   mus-95  C4: muster run (claim, renew, exit mapping)        │
+ 16:54  claimed  mus-91 by debian:k12-agents    │ ▏                  reported 12m ago                            │ WATCHING FOR YOU ──────────────────────────────────────
+ 16:45  closed   mus-3                          │ ▏   12m report exit mapping rows 1-3 done; SIGTERM             │ answers  ● polled 2 s ago · stream later
+ 16:45  closed   uwb-3                          │ ▏              pass-through next                               │ push     not available yet · R4
+ 16:45  closed   gfs-302                        │ ▏   27m progress claim before the command starts               │ health   ✓ mac:human watches health until 19:00
+ 16:45  claimed  gfs-208 by debian:gfs-walk-ti… │ ─────────────────────────────────────────────────────────────  │ inbox    not available yet · R4
+ 16:38  blocked  uwb-142 on a person            │ ▏ ◑ debian:k12-agents  waiting for review · PR #72     13m     │ 1st      not available yet
+ 16:31  claimed  mus-92 by debian:d6-peer-modes │ ▏   mus-91  K12: neutral agent names (launcher, run)           │
+ 16:08  closed   mus-4                          │ ▏                  reported 9m ago                             │ CHECKS 29 of 30 ok ────────────────────────────────────
+ 16:08  closed   uwb-4                          │ ▏   9m  report opened PR #72; migration 0003 checked on 4.0.1  │ ▲ tailscale keys      node keys expire 2027-04-04 (117…
+ handled for you  not available yet             │ ▏   31m progress migration 0005 written; rows checked on…      │ ✓ reachable           musterd 0.9.0, API v1
+                                                │ ─────────────────────────────────────────────────────────────  │ ✓ clock skew          0 s between this host and musterd
+ BOARD ──────────────────────────────────────── │  ready queue 5 · idle workers not available yet                │ ✓ database            SurrealDB 4.0.1 answered a read …
+ gfs  141/160 closed                            │  ○ mus-76  ready work 0                                    p2  │ ✓ schema              schema version 3, expected 3
+ mus  74/140 closed                             │  ○ mus-77  ready work 1                                    p2  │ ✓ schema definitions  ok
+ uwb  168/210 closed                            │  ○ mus-78  ready work 2                                    p2  │ ✓ stale claims        ok
+ ■ closed  ■ claimed  ■ ready  ■ waiting        │  ○ mus-79  ready work 3                                    p2  │ ✓ hourly export       newest export 22 min old
+ ■ on you                                       │  ○ uwb-170  ready work 0                                   p2  │ +22 more → 5 Health
   1  overview    5  health    t  text form    r  read now    q  quit                                                                                          at @overview
