@@ -116,16 +116,25 @@ pub fn draw_with(
         Style::Vivid => "colour: vivid",
         Style::Quiet => "colour: quiet",
     };
-    keys_and_address(
-        c,
+    // A narrow pane keeps every key and drops the words it has no room for.
+    let keys: &[(&str, &str)] = if w >= 100 {
         &[
             ("esc", "back"),
             ("j k", "scroll"),
             ("c", style),
             ("q", "quit"),
-        ],
-        &format!("@task/{id}"),
-    );
+        ]
+    } else if w >= 72 {
+        &[
+            ("esc", "back"),
+            ("j k", "scroll"),
+            ("c", "colour"),
+            ("q", "quit"),
+        ]
+    } else {
+        &[("esc", ""), ("j k", ""), ("c", ""), ("q", "")]
+    };
+    keys_and_address(c, keys, &format!("@task/{id}"));
     most
 }
 
@@ -147,6 +156,8 @@ struct Pens {
     who: Pen,
     /// A file's path.
     path: Pen,
+    /// The task's status.
+    status: Pen,
 }
 
 impl Pens {
@@ -161,6 +172,7 @@ impl Pens {
                 id: Pen::new(Ink::Link),
                 who: Pen::bold(Ink::Fg),
                 path: Pen::new(Ink::Path),
+                status: Pen::bold(Ink::Fg),
             },
             Style::Quiet => Self {
                 title: Pen::bold(Ink::Fg2),
@@ -171,6 +183,7 @@ impl Pens {
                 id: Pen::new(Ink::Fg2),
                 who: Pen::new(Ink::Fg2),
                 path: Pen::new(Ink::Fg2),
+                status: Pen::new(Ink::Fg2),
             },
         }
     }
@@ -297,44 +310,80 @@ fn head(detail: &TaskDetail, room: u16, style: Style) -> Vec<Line> {
     .collect();
     let mut out = Vec::new();
     for (i, line) in text.lines().enumerate() {
-        let spans = match style {
-            Style::Quiet if i == 0 => vec![(line.to_owned(), Pen::bold(Ink::Fg))],
-            Style::Quiet => vec![(line.to_owned(), p.value)],
-            Style::Vivid if i == 0 => {
-                let id = detail.task.id.to_string();
-                match line.strip_prefix(id.as_str()) {
-                    Some(rest) => vec![(id, p.id.strong()), (rest.to_owned(), Pen::bold(Ink::Fg))],
-                    None => vec![(line.to_owned(), Pen::bold(Ink::Fg))],
+        if i == 0 {
+            let id = detail.task.id.to_string();
+            let spans = match line.strip_prefix(id.as_str()) {
+                Some(rest) if style == Style::Vivid => {
+                    vec![(id, p.id.strong()), (rest.to_owned(), Pen::bold(Ink::Fg))]
                 }
-            }
-            Style::Vivid => field(line, &agents, &p),
-        };
-        out.extend(runs(&spans, room));
+                _ => vec![(line.to_owned(), Pen::bold(Ink::Fg))],
+            };
+            out.extend(runs(&spans, room));
+            continue;
+        }
+        let (lead, value) = field(line, &agents, &p);
+        out.extend(hanging(&lead, &value, room));
     }
     out
 }
 
-/// A field's line of the head, `  label    value`, in the vivid pens: the label in
-/// the key ink, then each word of the value, a time dimmed and an agent's name bold.
-fn field(line: &str, agents: &[String], p: &Pens) -> Vec<(String, Pen)> {
+/// `value` wrapped after `lead`, its later lines under its first: a field of the head,
+/// whose value hangs under its column.
+fn hanging(lead: &[(String, Pen)], value: &[(String, Pen)], room: u16) -> Vec<Line> {
+    let pad: usize = lead.iter().map(|(t, _)| width(t)).sum();
+    let pad = u16::try_from(pad).unwrap_or(u16::MAX);
+    let fits =
+        value.iter().map(|(t, _)| width(t)).sum::<usize>() + usize::from(pad) <= usize::from(room);
+    // Too narrow to hang: the field wraps as one run of text.
+    if fits || room.saturating_sub(pad) < 12 {
+        let all: Vec<(String, Pen)> = lead.iter().chain(value).cloned().collect();
+        return runs(&all, room);
+    }
+    markdown::wrap(value, room - pad)
+        .into_iter()
+        .enumerate()
+        .map(|(i, parts)| {
+            let line = Line {
+                spans: parts,
+                fill: None,
+            };
+            if i == 0 {
+                let mut spans = lead.to_vec();
+                spans.extend(line.spans);
+                Line { spans, fill: None }
+            } else {
+                line.indented(pad)
+            }
+        })
+        .collect()
+}
+
+/// Runs of text, each in its pen.
+type Runs = Vec<(String, Pen)>;
+
+/// A field's line of the head, `  label    value`, as its lead (the indent, the label
+/// and the gap after it) and its value: the label in the label pen, then each word of
+/// the value, a time in the time pen and an agent's name in the agent's.
+fn field(line: &str, agents: &[String], p: &Pens) -> (Runs, Runs) {
     let indent = line.len() - line.trim_start().len();
     let rest = &line[indent..];
     let Some(gap) = rest.find("  ") else {
-        return vec![(line.to_owned(), p.value)];
+        return (Vec::new(), vec![(line.to_owned(), p.value)]);
     };
     let label = &rest[..gap];
     let after = &rest[gap..];
     let value = after.trim_start();
-    let mut spans = vec![
+    let lead = vec![
         (line[..indent].to_owned(), p.value),
         (label.to_owned(), p.label),
         (after[..after.len() - value.len()].to_owned(), p.value),
     ];
+    let mut spans: Runs = Vec::new();
     let status = label == "status";
     for piece in value.split_inclusive(' ') {
         let word = piece.trim_end_matches([' ', ',', ':', ')']);
         let pen = if status {
-            p.value.strong()
+            p.status
         } else if word.parse::<Timestamp>().is_ok() {
             p.time
         } else if agents.iter().any(|a| a == word) {
@@ -347,7 +396,7 @@ fn field(line: &str, agents: &[String], p: &Pens) -> Vec<(String, Pen)> {
             _ => spans.push((piece.to_owned(), pen)),
         }
     }
-    spans
+    (lead, spans)
 }
 
 /// Markdown set in `room` after an indent of `indent`.

@@ -608,3 +608,24 @@ fn the_notifiers_lag_says_what_the_server_measured() {
         "{shown}"
     );
 }
+
+#[test]
+fn a_narrow_task_view_hangs_wrapped_fields_and_keeps_every_key() {
+    let f = task_view(44, 40, Theme::new(Mode::Light));
+    let rows: Vec<String> = (0..40).map(|y| row_text(&f, y)).collect();
+    let claim = rows
+        .iter()
+        .position(|r| r.starts_with("   claim     mac:r4-notifier"))
+        .unwrap_or_else(|| panic!("{rows:#?}"));
+    // The rest of the claim starts under its value, not under its label.
+    assert!(rows[claim + 1].starts_with("             "), "{rows:#?}");
+    // Each key keeps its room beside the address down to 50 columns.
+    for cols in [50, 72, 100, 160] {
+        let f = task_view(cols, 20, Theme::new(Mode::Light));
+        let keys = row_text(&f, 19);
+        for key in [" esc ", " j k ", " c ", " q "] {
+            assert!(keys.contains(key), "{cols}: {keys}");
+        }
+        assert!(keys.ends_with(" at @task/mus-88"), "{cols}: {keys}");
+    }
+}
