@@ -333,6 +333,27 @@ impl Store for StatusOnly {
     async fn purge_requests(&self, _: Timestamp) -> StoreResult<u64> {
         self.other()
     }
+    async fn purge_notices(&self, _: Timestamp) -> StoreResult<u64> {
+        self.other()
+    }
+    async fn pending_pushes(
+        &self,
+        _: Option<(AgentId, muster_core::NoticeNumber)>,
+        _: core::num::NonZeroU32,
+    ) -> StoreResult<Vec<muster_store::PendingPush>> {
+        self.other()
+    }
+    async fn settle_pushes(
+        &self,
+        _: &AgentId,
+        _: &[muster_core::NoticeNumber],
+        _: muster_store::PushSettled,
+    ) -> StoreResult<()> {
+        self.other()
+    }
+    async fn push_backlog(&self, _: Timestamp) -> StoreResult<muster_store::PushBacklog> {
+        self.other()
+    }
     async fn retire_agents(&self, _: Timestamp) -> StoreResult<Vec<AgentId>> {
         self.other()
     }
@@ -888,13 +909,19 @@ async fn the_background_task_stubs_wait_until_the_server_stops() {
             .await
             .is_err()
     );
+    // None touched the store.
+    assert_eq!(state.store().other_calls.load(Ordering::SeqCst), 0);
+    // The notifier (R4) is built: with the store down it keeps trying, and never returns.
+    let cursor = tempfile::tempdir().unwrap();
+    state
+        .notices()
+        .set_cursor_path(cursor.path().join("notifier-cursor"));
     assert!(
         tokio::time::timeout(wait, notifier::run(state.clone()))
             .await
             .is_err()
     );
-    // None touched the store.
-    assert_eq!(state.store().other_calls.load(Ordering::SeqCst), 0);
+    assert!(!cursor.path().join("notifier-cursor").exists());
     // The reaper and the cleanup (D3) are built: they read the store, and keep running
     // while it is down. The guard's reading failed, so writes stay refused.
     assert!(

@@ -74,6 +74,7 @@ pub(crate) struct Rig {
     _runtime: tokio::runtime::Runtime,
     server: String,
     clock: MemClock,
+    store: Arc<MemStore>,
     home: tempfile::TempDir,
 }
 
@@ -92,11 +93,47 @@ impl Rig {
             _runtime: runtime,
             server: format!("http://{addr}"),
             clock,
+            store,
             home: tempfile::tempdir().unwrap(),
         };
         rig.point_at(&rig.server, MACHINE_TOKEN);
         std::fs::create_dir_all(rig.work()).unwrap();
         rig
+    }
+
+    /// Writes a lease warning and a `health` notice into `agent`'s inbox, as the notifier
+    /// would: the rig serves the routes, not the notifier.
+    pub(crate) fn notices_for(&self, agent: &str) {
+        let now = self.clock.now();
+        let notice = |kind, task: Option<&str>, source: String, health| muster_core::NewNotice {
+            agent: agent.parse().unwrap(),
+            kind,
+            task: task.map(|t| t.parse().unwrap()),
+            event: None,
+            source,
+            created_at: now,
+            health,
+        };
+        let until = now + jiff::SignedDuration::from_mins(4);
+        let _ = self.store.deliver(vec![
+            notice(
+                muster_core::NoticeKind::LeaseExpiring,
+                Some("uwb-1"),
+                until.to_string(),
+                None,
+            ),
+            notice(
+                muster_core::NoticeKind::Health,
+                None,
+                format!("notifier_lag@{now}"),
+                Some(muster_core::HealthChange {
+                    check: "notifier_lag".into(),
+                    level: muster_core::HealthLevel::Warn,
+                    was: muster_core::HealthLevel::Ok,
+                    detail: "p95 22 s (120 notices)".into(),
+                }),
+            ),
+        ]);
     }
 
     /// The rig's own server, `http://127.0.0.1:PORT`.

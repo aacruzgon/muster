@@ -1,0 +1,8 @@
+{
+  "agent": "mac:orch",
+  "expires_at": "2027-01-01T00:00:00Z",
+  "notices": [
+    "claimed"
+  ],
+  "project": "uwb"
+}

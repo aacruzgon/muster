@@ -58,7 +58,7 @@ fn why(e: &serde_json::Error) -> String {
 /// `last_seen` at most every minute). A bookkeeping failure never fails the request: the
 /// read or write that follows meets the same database and reports it.
 #[derive(Debug, Clone)]
-pub(super) struct Seen;
+pub(super) struct Seen(pub(super) muster_core::AgentId);
 
 impl<S: Store + 'static> FromRequestParts<AppState<S>> for Seen {
     type Rejection = ApiError;
@@ -75,7 +75,7 @@ impl<S: Store + 'static> FromRequestParts<AppState<S>> for Seen {
         // Recording an agent is a write: while the clock is behind the change feed, like
         // every write, it waits.
         if state.vitals().clock() == ClockState::BehindFeed {
-            return Ok(Self);
+            return Ok(Self(agent.clone()));
         }
         let report = AgentReport {
             agent,
@@ -87,7 +87,7 @@ impl<S: Store + 'static> FromRequestParts<AppState<S>> for Seen {
         if let Err(error) = state.store().touch_agent(report, state.now()).await {
             tracing::warn!(%agent, %error, "couldn't record the agent");
         }
-        Ok(Self)
+        Ok(Self(agent.clone()))
     }
 }
 
@@ -234,6 +234,29 @@ impl Query {
                 .parse()
                 .map(Some)
                 .map_err(|_| bad_input(format!("{name} isn't a whole number from 1"))),
+            _ => Err(bad_input(format!("{name} is given more than once"))),
+        }
+    }
+
+    /// A parameter's raw text, given at most once, for a type with its own text form.
+    pub(super) fn values_of(&mut self, name: &'static str) -> ApiResult<Option<String>> {
+        match self.values(name)[..] {
+            [] => Ok(None),
+            [text] => Ok(Some(text.to_owned())),
+            _ => Err(bad_input(format!("{name} is given more than once"))),
+        }
+    }
+
+    /// A whole number from 0, given at most once, such as a notice number: read as a
+    /// number, not as the JSON string [`Query::one`] reads.
+    pub(super) fn number(&mut self, name: &'static str) -> ApiResult<Option<u64>> {
+        match self.values(name)[..] {
+            [] => Ok(None),
+            [text] if !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) => text
+                .parse()
+                .map(Some)
+                .map_err(|_| bad_input(format!("{name} is too large"))),
+            [_] => Err(bad_input(format!("{name} isn't a whole number from 0"))),
             _ => Err(bad_input(format!("{name} is given more than once"))),
         }
     }

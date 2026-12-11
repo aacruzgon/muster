@@ -1,8 +1,9 @@
 //! `request` row cleanup after 24 hours and agent retirement after 30 days: task D3
-//! (docs/roadmap.md; docs/data-model.md).
+//! (docs/roadmap.md; docs/data-model.md); notices deleted after 30 days: R4.
 //!
-//! Both go by `musterd`'s clock: a `request` row (an idempotency record) written more than
-//! [`REQUEST_RETENTION`] ago is deleted ([`Store::purge_requests`]), and an agent with no
+//! All go by `musterd`'s clock: a `request` row (an idempotency record) written more than
+//! [`REQUEST_RETENTION`] ago is deleted ([`Store::purge_requests`]), a notice created more than
+//! [`NOTICE_RETENTION`] ago is deleted from its inbox ([`Store::purge_notices`]), and an agent with no
 //! request for [`Agent::RETIRE_AFTER`] is marked retired, its row kept so the history still
 //! resolves ([`Store::retire_agents`]). A pass runs [`CLEANUP_DELAY`] after the start and
 //! then every [`CLEANUP_INTERVAL`]; a pass that fails, or that the clock guard holds, is
@@ -12,7 +13,7 @@ use core::time::Duration;
 
 use jiff::{SignedDuration, Timestamp};
 use muster_core::{Agent, AgentId};
-use muster_store::{Store, StoreError, StoreResult};
+use muster_store::{NOTICE_RETENTION, Store, StoreError, StoreResult};
 
 use crate::{AppState, ClockState};
 
@@ -83,12 +84,15 @@ pub struct Cleaned {
     pub at: Timestamp,
     /// How many `request` rows it deleted.
     pub requests: u64,
+    /// How many notices it deleted.
+    pub notices: u64,
     /// The agents it marked retired.
     pub retired: Vec<AgentId>,
 }
 
 /// One pass at `musterd`'s clock now: deletes the `request` rows written before
-/// `now - `[`REQUEST_RETENTION`], then marks retired the agents unseen since
+/// `now - `[`REQUEST_RETENTION`] and the notices created before `now - `[`NOTICE_RETENTION`],
+/// then marks retired the agents unseen since
 /// `now - `[`Agent::RETIRE_AFTER`]. Held while the clock guard's verdict is
 /// [`ClockState::BehindFeed`], since both write.
 ///
@@ -104,6 +108,10 @@ pub async fn clean<S: Store>(state: &AppState<S>) -> StoreResult<CleanupPass> {
         .store()
         .purge_requests(cutoff(at, REQUEST_RETENTION))
         .await?;
+    let notices = state
+        .store()
+        .purge_notices(cutoff(at, NOTICE_RETENTION))
+        .await?;
     let retired = state
         .store()
         .retire_agents(cutoff(at, Agent::RETIRE_AFTER))
@@ -111,6 +119,7 @@ pub async fn clean<S: Store>(state: &AppState<S>) -> StoreResult<CleanupPass> {
     Ok(CleanupPass::Cleaned(Cleaned {
         at,
         requests,
+        notices,
         retired,
     }))
 }
@@ -127,6 +136,7 @@ fn log_cleaned(cleaned: &Cleaned) {
     }
     tracing::info!(
         requests = cleaned.requests,
+        notices = cleaned.notices,
         retired = cleaned.retired.len(),
         "cleanup done"
     );

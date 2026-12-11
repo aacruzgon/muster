@@ -220,6 +220,7 @@ enum Kind {
     Datetime,
     Bytes,
     Object,
+    Bool,
     /// `int`, or an unsigned integer with its greatest value.
     Integer(Option<u64>),
     Record(String),
@@ -266,6 +267,7 @@ impl Kind {
             "datetime" => Self::Datetime,
             "bytes" => Self::Bytes,
             "object" => Self::Object,
+            "bool" => Self::Bool,
             "int" => Self::Integer(None),
             "u8" => Self::Integer(Some(u8::MAX.into())),
             "u16" => Self::Integer(Some(u16::MAX.into())),
@@ -319,6 +321,7 @@ impl Kind {
             Self::Datetime => format!("type::is_datetime({x})"),
             Self::Bytes => format!("type::is_bytes({x})"),
             Self::Object => format!("type::is_object({x})"),
+            Self::Bool => format!("type::is_bool({x})"),
             Self::Integer(None) => format!("(type::of({x}) IN {INTEGERS})"),
             Self::Integer(Some(max)) => {
                 format!("(type::of({x}) IN {INTEGERS} AND {x} >= 0 AND {x} <= {max})")
@@ -406,6 +409,10 @@ mod tests {
         assert_eq!(
             check("task", "title", "string").fails,
             "!type::is_string(`title`)"
+        );
+        assert_eq!(
+            check("notice", "push_pending", "bool DEFAULT false").fails,
+            "!type::is_bool(`push_pending`)"
         );
         let priority = check("task", "priority", "u8 DEFAULT 2 ASSERT $value <= 4");
         assert_eq!(priority.definition, "u8 ASSERT $value <= 4");

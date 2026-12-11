@@ -156,9 +156,11 @@ fn every_golden_broken_in_any_one_place_is_invalid_and_grown_in_one_is_valid() {
         // A required field of the output's own schema, removed.
         let doc = muster::commands::schema::document(schema).unwrap();
         let root = muster::commands::schema::component(schema).unwrap();
-        let required = doc["components"]["schemas"][root]["required"]
-            .as_array()
-            .unwrap();
+        // `PushView`'s one field is optional: `push --off` prints it with none.
+        let Some(required) = doc["components"]["schemas"][root]["required"].as_array() else {
+            assert_eq!(*schema, "push", "{name}: its schema requires nothing");
+            continue;
+        };
         assert!(!required.is_empty(), "{name}");
         for field in required {
             let mut broken = golden.clone();

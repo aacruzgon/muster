@@ -13,9 +13,6 @@ use super::rig::Rig;
 const NOT_BUILT: &[(&str, &[&str])] = &[
     ("graph", &["graph", "uwb-1"]),
     ("import", &["import", "tasks.jsonl"]),
-    ("watch", &["watch", "--notice", "claimed"]),
-    ("inbox", &["inbox", "--peek"]),
-    ("push", &["push", "rex"]),
 ];
 
 /// Every command, as its golden is named: `claim`, `project-add`.

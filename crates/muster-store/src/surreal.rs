@@ -2087,6 +2087,36 @@ impl Store for SurrealStore {
         crate::telemetry::observe("purge_requests", request::purge(self, before)).await
     }
 
+    async fn purge_notices(&self, before: Timestamp) -> StoreResult<u64> {
+        crate::telemetry::observe("purge_notices", notice::purge_notices(self, before)).await
+    }
+
+    async fn pending_pushes(
+        &self,
+        after: Option<(muster_core::AgentId, muster_core::NoticeNumber)>,
+        limit: NonZeroU32,
+    ) -> StoreResult<Vec<crate::PendingPush>> {
+        crate::telemetry::observe("pending_pushes", notice::pending_pushes(self, after, limit))
+            .await
+    }
+
+    async fn settle_pushes(
+        &self,
+        agent: &muster_core::AgentId,
+        numbers: &[muster_core::NoticeNumber],
+        settled: crate::PushSettled,
+    ) -> StoreResult<()> {
+        crate::telemetry::observe(
+            "settle_pushes",
+            notice::settle_pushes(self, agent, numbers, settled),
+        )
+        .await
+    }
+
+    async fn push_backlog(&self, since: Timestamp) -> StoreResult<crate::PushBacklog> {
+        crate::telemetry::observe("push_backlog", notice::push_backlog(self, since)).await
+    }
+
     async fn retire_agents(&self, before: Timestamp) -> StoreResult<Vec<muster_core::AgentId>> {
         crate::telemetry::observe("retire_agents", meta::retire_agents(self, before)).await
     }
@@ -2768,7 +2798,7 @@ pub(crate) mod tests {
             let _ = migrate::migrate(&conn).await.unwrap();
             let raw = raw_conn(&conn);
             raw.run(Stmt::new(
-                "CREATE schema_migration:4 SET name = '0004_future', applied_at = time::now()",
+                "CREATE schema_migration:5 SET name = '0005_future', applied_at = time::now()",
             ))
             .await
             .unwrap();
@@ -2779,14 +2809,14 @@ pub(crate) mod tests {
                 matches!(
                     refusal(&e),
                     migrate::WrongSchemaVersion::Newer {
-                        database: crate::SchemaVersion(4),
-                        binary: crate::SchemaVersion(3),
+                        database: crate::SchemaVersion(5),
+                        binary: crate::SchemaVersion(4),
                     }
                 ),
                 "{e:?}"
             );
             raw.run(Stmt::new(
-                "DELETE schema_migration:4; UPDATE schema_migration:1 SET name = '0001_other'",
+                "DELETE schema_migration:5; UPDATE schema_migration:1 SET name = '0001_other'",
             ))
             .await
             .unwrap();
@@ -3268,7 +3298,12 @@ pub(crate) mod tests {
             let names: Vec<String> = res.take(0).unwrap();
             assert_eq!(
                 names,
-                ["0001_init", "0002_task_status_first", "0003_event_archive"]
+                [
+                    "0001_init",
+                    "0002_task_status_first",
+                    "0003_event_archive",
+                    "0004_notices"
+                ]
             );
             let denied = conn
                 .run_text("DEFINE USER intruder ON DATABASE PASSWORD 'x' ROLES OWNER")

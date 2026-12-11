@@ -227,15 +227,21 @@ DEFINE FIELD IF NOT EXISTS health.level  ON notice TYPE 'ok' | 'warn' | 'fail';
 DEFINE FIELD IF NOT EXISTS health.was    ON notice TYPE 'ok' | 'warn' | 'fail';
 DEFINE FIELD IF NOT EXISTS health.detail ON notice TYPE string;
 DEFINE FIELD IF NOT EXISTS created_at ON notice TYPE datetime; -- musterd's clock
+DEFINE FIELD IF NOT EXISTS push_pending ON notice TYPE bool DEFAULT false;  -- owed a push: set when written for an agent with a push target, cleared once pushed or filtered out
+DEFINE FIELD IF NOT EXISTS push_tries   ON notice TYPE int DEFAULT 0;       -- pushes of it that failed, timed out or were paused
+DEFINE FIELD IF NOT EXISTS push_gave_up ON notice TYPE option<datetime>;    -- when the notifier gave its push up: after 5 tries, or 24 hours after it was made
 DEFINE INDEX IF NOT EXISTS notice_once ON notice FIELDS agent, kind, task, source UNIQUE;  -- a repeated read writes no second notice
 DEFINE INDEX IF NOT EXISTS notice_age  ON notice FIELDS created_at;
+DEFINE INDEX IF NOT EXISTS notice_push ON notice FIELDS push_pending;     -- the pushes a starting notifier retries
+DEFINE INDEX IF NOT EXISTS notice_gave_up ON notice FIELDS push_gave_up;  -- muster doctor's pending_pushes
 
 -- counter:notices, the next notice number; bumped only by the notifier
 ```
 
 - `inbox_read` is a new required field on a table with rows, so the migration says what existing agents hold (0, with `MIGRATE EXISTING ROWS`), as Versioning requires.
-- A subscription's `address` is removed and `agent` takes its place, holding the same agent id; `notices` widens to take `claimed`. The record id keeps its shape, `[agent id, project]`, so an existing subscription keeps its id and its `agent` is its old `address`. The migration copies each row's `address` into `agent` and then unsets `address` on every row, not only its definition: whether 4.0.1's `REMOVE FIELD` clears the stored values is unchecked, and a row that still held an undeclared field would make a later export fail to import, which refuses undeclared fields ([Backup](backup-and-recovery.md#restore)). R4 checks this on 4.0.1, with rows in the table: `musterd` has served `subscribe` since D2, so the PC's database may hold some.
+- A subscription's `address` is removed and `agent` takes its place, holding the same agent id; `notices` widens to take `claimed`. The record id keeps its shape, `[agent id, project]`, so an existing subscription keeps its id and its `agent` is its old `address`. The migration copies each row's `address` into `agent` and then unsets `address` on every row, not only its definition: whether 4.0.1's `REMOVE FIELD` clears the stored values is unchecked, and a row that still held an undeclared field would make a later export fail to import, which refuses undeclared fields ([Backup](backup-and-recovery.md#restore)). Checked on 4.0.1 with rows in the table (`musterd` has served `subscribe` since D2, so the PC's database may hold some): every subscription keeps its id, its `agent` is its old `address`, and no row holds `address` afterwards (`muster-store`'s `the_notices_migration_keeps_subscriptions_and_agents`).
 - **A `health` notice has no task**, so `task` is optional, and `notice_once` doesn't hold for it: a `UNIQUE` index doesn't stop two rows whose field is `NONE` ([checked on 4.0.1](spikes/gate-0-schema.md)). Its one writer, the health timer, sends each change once and never re-reads one, so it needs none ([Notices](notices.md#health-notices)). `health` is set exactly when the kind is `health`, which the notifier's write keeps.
+- **A push is owed until it ends** ([Notices](notices.md#push-adapters)): the notifier writes `push_pending` with the notice, in the same transaction, from whether the recipient has a push target then, and settles it after the push. A crash between the write and the push leaves it set, and the next start pushes it again, which is what makes `rex` push at least once ([Delivery guarantees](notices.md#delivery-guarantees)).
 - The new kinds are values the growing sets already allow for ([Versioning](versioning.md#cli-and-server-compatibility)); `notice` has no change feed of its own, since the notifier writes it and nothing reads its changes.
 
 ## The agents migration

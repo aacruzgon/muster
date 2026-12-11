@@ -58,6 +58,14 @@ subtle = "2.6.1"
 getrandom = "0.4.3"
 hex = "0.4.3"
 anyhow = "1.0.105"
+# Push adapters (R4): the async HTTP client for webhooks, over rustls with the platform's
+# certificate store (rustls-platform-verifier, its `rustls` feature), following no redirect;
+# HMAC-SHA256 for the `muster` format's signature; the URL parser reqwest itself uses, to
+# check a webhook's URL as it will be posted; and `unfold` for `/v1/stream`'s SSE body.
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls"] }
+hmac = "0.13.0"
+url = "2.5.9"
+futures-util = { version = "0.3.34", default-features = false }
 # API compression, both ways (docs/cli-and-api.md, "Compression"): zstd on both sides, and gzip
 # in the server for a client without it. `musterd` decompresses request bodies itself, since
 # `tower-http`'s layer can't refuse a zstd window or answer with a problem. No default features,

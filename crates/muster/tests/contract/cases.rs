@@ -171,6 +171,18 @@ cases! {
         two_tasks(r);
         r.run_with(&["--json", "note", "uwb-1", "--kind", "question"], "Which relay?", &[])
     }
+    watch: "watch", "watch", 0, |r| {
+        r.add_project("uwb");
+        r.run(&["--json", "--agent", "orch", "--project", "uwb", "watch", "--notice", "claimed",
+                "--until", "2027-01-01"])
+    }
+    inbox: "inbox", "inbox", 0, |r| {
+        r.notices_for("mac:w-1");
+        r.run(&["--json", "--agent", "w-1", "inbox"])
+    }
+    push: "push", "push", 0, |r| {
+        r.run(&["--json", "--agent", "w-1", "push", "rex"])
+    }
     project_add: "project-add", "project-add", 0, |r| {
         r.run(&["--json", "project", "add", "uwb", "--name", "UWB"])
     }

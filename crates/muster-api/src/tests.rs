@@ -1342,7 +1342,7 @@ fn each_operation_that_reads_a_query_names_its_parameters() {
 
 #[test]
 fn doctor_check_wire_names_and_schema_match_operations() {
-    let expected: [(DoctorCheck, &str); 28] = [
+    let expected: [(DoctorCheck, &str); 29] = [
         (DoctorCheck::Database, "database"),
         (DoctorCheck::Schema, "schema"),
         (DoctorCheck::SchemaDefinitions, "schema_definitions"),
@@ -1370,6 +1370,7 @@ fn doctor_check_wire_names_and_schema_match_operations() {
         (DoctorCheck::Memory, "memory"),
         (DoctorCheck::Restarts, "restarts"),
         (DoctorCheck::PushFailures, "push_failures"),
+        (DoctorCheck::PendingPushes, "pending_pushes"),
         (DoctorCheck::HealthWatch, "health_watch"),
     ];
 

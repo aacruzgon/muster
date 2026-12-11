@@ -27,14 +27,22 @@
 //! with [`muster_core::decide_expiry`] on the task as it reads it then), so a lease renewed
 //! since the pass began is kept. A failed pass is logged and tried again on the next one
 //! (docs/concurrency.md, "Retries and timeouts").
+//!
+//! On the same pass it warns each holder whose lease has less than `[leases] warn_before`
+//! left ([`muster_core::lease_warning_due`]): a `lease_expiring` notice, handed to the
+//! notifier's write ([`crate::notifier::Hub::submit`]). Its source is the lease end it warns
+//! of, so the next pass finds the same lease and writes nothing, and a lease renewed and left
+//! to run out again warns again (R4).
 
 use core::num::NonZeroU32;
 use core::time::Duration;
 
 use anyhow::Context;
 use jiff::Timestamp;
-use muster_core::{ClockCheck, Versionstamp};
-use muster_store::{ExpiredLease, Store, StoreError, StoreResult};
+use std::collections::BTreeSet;
+
+use muster_core::{ClockCheck, Status, Versionstamp, lease_expiring, lease_warning_due};
+use muster_store::{ExpiredLease, Store, StoreError, StoreResult, TaskFilter};
 use tokio::time::MissedTickBehavior;
 
 use crate::{AppState, ClockState};
@@ -232,8 +240,36 @@ pub async fn reap<S: Store>(state: &AppState<S>) -> StoreResult<ReaperPass> {
     }
     let now = state.now();
     let expired = state.store().expire_leases(now).await?;
+    warn_leases(state, now).await?;
     state.metrics().reaper_succeeded(state.now());
     Ok(ReaperPass::Expired(expired))
+}
+
+/// The `lease_expiring` scan: a notice to each holder whose live lease has less than
+/// `[leases] warn_before` left at `now`, handed to the notifier's write, which writes each
+/// lease end's warning once. Returns how many it handed over.
+///
+/// # Errors
+/// The store's.
+pub async fn warn_leases<S: Store>(state: &AppState<S>, now: Timestamp) -> StoreResult<usize> {
+    let held = state
+        .store()
+        .tasks(&TaskFilter {
+            statuses: BTreeSet::from([Status::InProgress]),
+            ..TaskFilter::default()
+        })
+        .await?;
+    let warn_before = state.config().leases.warn_before();
+    let notices: Vec<_> = held
+        .iter()
+        .filter_map(|task| {
+            let claim = task.claim()?;
+            lease_warning_due(claim, warn_before, now).then(|| lease_expiring(&task.id, claim, now))
+        })
+        .collect();
+    let count = notices.len();
+    state.notices().submit(notices);
+    Ok(count)
 }
 
 /// Logs a pass: each ended claim at `info`, a failure at `warn` when the next pass may

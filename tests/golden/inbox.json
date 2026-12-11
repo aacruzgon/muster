@@ -1,0 +1,27 @@
+{
+  "more": false,
+  "notices": [
+    {
+      "agent": "mac:w-1",
+      "created_at": "2026-11-24T00:00:00Z",
+      "kind": "lease_expiring",
+      "number": 1,
+      "summary": "uwb-1: the lease ends in 4m",
+      "task": "uwb-1"
+    },
+    {
+      "agent": "mac:w-1",
+      "created_at": "2026-11-24T00:00:00Z",
+      "health": {
+        "check": "notifier_lag",
+        "detail": "p95 22 s (120 notices)",
+        "level": "warn",
+        "was": "ok"
+      },
+      "kind": "health",
+      "number": 2,
+      "summary": "health notifier_lag: warn (was ok): p95 22 s (120 notices)"
+    }
+  ],
+  "read": 0
+}

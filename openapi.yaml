@@ -547,7 +547,9 @@ paths:
         required: false
         schema:
           type: string
-          description: Where the change feed stands after this change.
+          description: |-
+            Where the change feed stands after this change: its change set's versionstamp and the
+            event's place in it, `<stamp>.<index>`.
       responses:
         '200':
           description: Done.
@@ -574,8 +576,9 @@ paths:
                       $ref: '#/components/schemas/StreamItem'
                   id:
                     type: string
-                    description: An event's record id
-                    pattern: ^[a-z0-9]{1,64}$
+                    description: |-
+                      Where the change feed stands after this change: its change set's versionstamp and the
+                      event's place in it, `<stamp>.<index>`.
         default:
           $ref: '#/components/responses/Problem'
   /v1/subscriptions:
@@ -1676,6 +1679,7 @@ components:
       - memory
       - restarts
       - push_failures
+      - pending_pushes
       - health_watch
     DoctorReport:
       type: object
@@ -2509,15 +2513,18 @@ components:
     StreamItem:
       type: object
       description: |-
-        One item of `GET /v1/stream` (`text/event-stream`). The SSE `id` is the event's
-        id, and `cursor` resumes the stream (`Last-Event-ID`).
+        One item of `GET /v1/stream` (`text/event-stream`): one event of one change set. The
+        SSE `id` is the item's `cursor`, which a standard SSE client sends back as
+        `Last-Event-ID`, and which resumes the stream; the event's own id is `entry.id`.
       required:
       - cursor
       - entry
       properties:
         cursor:
           type: string
-          description: Where the change feed stands after this change.
+          description: |-
+            Where the change feed stands after this change: its change set's versionstamp and the
+            event's place in it, `<stamp>.<index>`.
         entry:
           $ref: '#/components/schemas/HistoryView'
           description: The change.

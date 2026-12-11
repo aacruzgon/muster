@@ -18,8 +18,8 @@ use muster_core::{
 };
 use muster_store::{
     AgentReport, BlockRequest, ClaimGranted, ClaimRequest, ClaimTarget, CloseRequest, EditGuard,
-    InboxQuery, Missing, NewNote, NewTask, ReadyQuery, RequestHash, Store, StoreError, StoreResult,
-    StoredResponse, TaskFilter, TaskPatch, WriteContext, Written,
+    InboxQuery, Missing, NewNote, NewTask, PushBacklog, PushSettled, ReadyQuery, RequestHash,
+    Store, StoreError, StoreResult, StoredResponse, TaskFilter, TaskPatch, WriteContext, Written,
 };
 use muster_testkit::mem::{MemClock, MemStore};
 use serde_json::json;
@@ -3214,6 +3214,94 @@ async fn an_agent_sets_and_clears_its_own_push_target() {
         fx.store.push_target(&agent("mac:w2")).await.unwrap(),
         Some(hook)
     );
+}
+
+#[tokio::test]
+async fn a_push_is_owed_until_it_is_settled() {
+    let fx = Fx::new().await;
+    let rex: PushTarget = "rex".parse().unwrap();
+    let _ = fresh(
+        fx.store
+            .set_push(&fx.ctx("mac:w1"), Some(rex), &rsp)
+            .await
+            .unwrap(),
+    );
+    let written = fx
+        .store
+        .write_notices(vec![
+            notice("mac:w1", NoticeKind::Closed, "pj-1", "a"),
+            notice("mac:w1", NoticeKind::Closed, "pj-1", "b"),
+            notice("mac:w2", NoticeKind::Closed, "pj-1", "c"),
+            notice("mac:w1", NoticeKind::Closed, "pj-1", "d"),
+        ])
+        .await
+        .unwrap();
+    assert_eq!(numbers(&written), [1, 2, 3, 4]);
+    let owed = |after: Option<(&'static str, u64)>, limit: u32| {
+        let store = &fx.store;
+        async move {
+            store
+                .pending_pushes(
+                    after.map(|(who, n)| (agent(who), NoticeNumber::new(n))),
+                    NonZeroU32::new(limit).unwrap(),
+                )
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|p| (p.notice.agent.to_string(), p.notice.number.get(), p.tries))
+                .collect::<Vec<_>>()
+        }
+    };
+    let w1 = |n: u64, tries: u32| ("mac:w1".to_owned(), n, tries);
+    // Only the notices of an agent with a push target are owed one; w2 has none.
+    assert_eq!(owed(None, 100).await, [w1(1, 0), w1(2, 0), w1(4, 0)]);
+    // A page at a time, in key order, after the last one read.
+    assert_eq!(owed(None, 2).await, [w1(1, 0), w1(2, 0)]);
+    assert_eq!(owed(Some(("mac:w1", 2)), 2).await, [w1(4, 0)]);
+    assert_eq!(owed(Some(("mac:w1", 4)), 2).await, []);
+    let settle = |who: &'static str, ns: &'static [u64], settled: PushSettled| {
+        let store = &fx.store;
+        async move {
+            let ns: Vec<NoticeNumber> = ns.iter().copied().map(NoticeNumber::new).collect();
+            store
+                .settle_pushes(&agent(who), &ns, settled)
+                .await
+                .unwrap();
+        }
+    };
+    settle("mac:w1", &[1, 2], PushSettled::Failed).await;
+    assert_eq!(owed(None, 100).await, [w1(1, 1), w1(2, 1), w1(4, 0)]);
+    settle("mac:w1", &[1], PushSettled::Done).await;
+    let gave_up = t0() + SignedDuration::from_hours(1);
+    settle("mac:w1", &[2], PushSettled::GaveUp(gave_up)).await;
+    assert_eq!(owed(None, 100).await, [w1(4, 0)]);
+    // A notice no longer owed, one never owed and one that doesn't exist are passed over.
+    settle("mac:w1", &[1, 2, 99], PushSettled::Failed).await;
+    settle("mac:w2", &[3], PushSettled::GaveUp(gave_up)).await;
+    assert_eq!(owed(None, 100).await, [w1(4, 0)]);
+    let backlog = fx.store.push_backlog(gave_up).await.unwrap();
+    assert_eq!(
+        backlog,
+        PushBacklog {
+            pending: 1,
+            gave_up: 1
+        }
+    );
+    let later = fx
+        .store
+        .push_backlog(gave_up + SignedDuration::from_secs(1))
+        .await
+        .unwrap();
+    assert_eq!(
+        later,
+        PushBacklog {
+            pending: 1,
+            gave_up: 0
+        }
+    );
+    // Every notice stays in its inbox whatever its push did.
+    let inbox = fx.store.inbox(&page("mac:w1", None, 100)).await.unwrap();
+    assert_eq!(numbers(&inbox.notices), [1, 2, 4]);
 }
 
 #[tokio::test]

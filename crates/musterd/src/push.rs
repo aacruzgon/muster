@@ -1,0 +1,587 @@
+//! The push adapters (docs/notices.md, "Push adapters"): `rex`, which runs
+//! `rex-agent tell <the agent itself> "<notices>"`, and `webhook:<name>`, which posts to a
+//! webhook `musterd.toml` defines, in its format (`muster`, `slack`, `discord`, `ntfy`),
+//! after its kind and urgency filters and its quiet hours. R4.
+//!
+//! A push is one recipient's batch. It has [`PUSH_TIMEOUT`]; a push that fails or times out
+//! is logged and counted (`muster_pushes_total`), never retried: the notices are in the
+//! inbox. A webhook answer of 429 from a provider format pauses that webhook's name for the
+//! time the provider asks ([`Pauses`]); a batch the pause skips is counted `paused` and
+//! logged once. Logs name a webhook as `webhook:<name>` and never hold its URL, its secret or
+//! the provider's answer (docs/security.md, "Webhook destinations").
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
+use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
+
+use hmac::{Hmac, KeyInit, Mac};
+use jiff::Timestamp;
+use jiff::civil::Time;
+use muster_api::NoticeBatch;
+use muster_core::{
+    AgentId, BlockedOn, HealthLevel, Notice, NoticeKind, PushTarget, WebhookName, summary,
+};
+use sha2::Sha256;
+use tokio::time::Instant;
+
+use crate::config::{QuietHours, WebhookConfig, WebhookDelivery, WebhookUrgency};
+use crate::metrics::Metrics;
+
+/// How long one push may take (docs/notices.md, "How a push goes").
+pub const PUSH_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long a webhook name pauses after a provider's 429 that names no valid delay.
+pub const DEFAULT_PAUSE: Duration = Duration::from_secs(60);
+
+/// The most notice lines a provider message shows, before its `and N more` line.
+pub const MAX_LINES: usize = 10;
+
+/// The header that carries a `muster` webhook's signature.
+pub const SIGNATURE_HEADER: &str = "Muster-Signature";
+
+/// One notice on its way to a push: the notice, and whether a webhook counts it urgent,
+/// which the notifier works out from the notice and its source event when it writes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Outgoing {
+    /// The notice, as written.
+    pub notice: Notice,
+    /// Whether it is urgent ([`urgent`]).
+    pub urgent: bool,
+}
+
+/// Whether a webhook counts a notice urgent (docs/notices.md, "Webhook filters and quiet
+/// hours"): `health` entering `fail`, `blocked` on a person (from its source event's
+/// `after`), and `lease_expiring`. Everything else, an unknown kind included, is normal.
+pub fn urgent(notice: &Notice, blocked_on: Option<BlockedOn>) -> bool {
+    match notice.kind {
+        NoticeKind::LeaseExpiring => true,
+        NoticeKind::Health => notice
+            .health
+            .as_ref()
+            .is_some_and(|h| h.level == HealthLevel::Fail),
+        NoticeKind::Blocked => blocked_on == Some(BlockedOn::Person),
+        _ => false,
+    }
+}
+
+/// Whether `health` entering `fail` is what this is: the one notice quiet hours may let
+/// through.
+fn health_fail(notice: &Notice) -> bool {
+    notice.kind == NoticeKind::Health
+        && notice
+            .health
+            .as_ref()
+            .is_some_and(|h| h.level == HealthLevel::Fail)
+}
+
+/// Whether `at` falls in the quiet window, by the wall-clock time in its zone: from `start`
+/// inclusive to `end` exclusive, across midnight when `start > end`. A repeated local minute
+/// of a daylight-saving change is judged by its wall-clock time both times; a skipped one
+/// never occurs.
+pub fn is_quiet(quiet: &QuietHours, at: Timestamp) -> bool {
+    let local: Time = quiet.timezone().to_datetime(at).time();
+    let (start, end) = (quiet.start(), quiet.end());
+    if start < end {
+        start <= local && local < end
+    } else {
+        local >= start || local < end
+    }
+}
+
+/// Whether a webhook pushes a notice (docs/notices.md, "Webhook filters and quiet hours"):
+/// its kind is allowed, its urgency is enough, and neither its creation nor `now` (the
+/// dispatch) is in quiet hours, unless it is `health` entering `fail` and the webhook lets
+/// that through.
+pub fn eligible(webhook: &WebhookConfig, item: &Outgoing, now: Timestamp) -> bool {
+    if !webhook.allows_kind(item.notice.kind) {
+        return false;
+    }
+    if webhook.min_urgency() == WebhookUrgency::Urgent && !item.urgent {
+        return false;
+    }
+    match webhook.quiet() {
+        None => true,
+        Some(quiet) => {
+            let in_quiet = is_quiet(quiet, item.notice.created_at) || is_quiet(quiet, now);
+            !in_quiet || (quiet.allow_health_fail() && health_fail(&item.notice))
+        }
+    }
+}
+
+// ---- Rendering ----------------------------------------------------------------------
+
+/// Text with each run of whitespace made one space and every other control character
+/// removed, trimmed.
+fn clean(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut space = false;
+    for c in text.chars() {
+        if c.is_whitespace() {
+            space = true;
+        } else if !c.is_control() {
+            if space && !out.is_empty() {
+                out.push(' ');
+            }
+            space = false;
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The `rex` line of a notice: `[muster #1843] uwb-17: the lease ends in 4m`.
+pub fn rex_line(notice: &Notice) -> String {
+    clean(&format!("[muster #{}] {}", notice.number, summary(notice)))
+}
+
+/// A provider format's line's head and summary: `[muster #1843] lease_expiring` and
+/// `uwb-17: the lease ends in 4m`. A `health` summary already starts with `health`, so its
+/// head names no kind.
+fn line_parts(notice: &Notice) -> (String, String) {
+    let head = if notice.kind == NoticeKind::Health {
+        format!("[muster #{}]", notice.number)
+    } else {
+        format!("[muster #{}] {}", notice.number, notice.kind)
+    };
+    (head, clean(&summary(notice)))
+}
+
+/// How a provider measures and escapes its text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Provider {
+    /// 4,000 Unicode characters, `&`, `<` and `>` escaped as entities.
+    Slack,
+    /// 2,000 UTF-16 code units.
+    Discord,
+    /// 4,096 UTF-8 bytes.
+    Ntfy,
+}
+
+impl Provider {
+    fn escape(self, text: &str) -> String {
+        match self {
+            Self::Slack => text
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;"),
+            Self::Discord | Self::Ntfy => text.to_owned(),
+        }
+    }
+
+    fn fits(self, text: &str) -> bool {
+        match self {
+            Self::Slack => text.chars().count() <= 4_000,
+            Self::Discord => text.encode_utf16().count() <= 2_000,
+            Self::Ntfy => text.len() <= 4_096,
+        }
+    }
+}
+
+/// A provider message: urgent notices first, then normal ones, each group by increasing
+/// number; at most [`MAX_LINES`] lines and an `and N more` line for those left out; the
+/// longest prefix of whole lines that fits the provider's cap with its footer, and if even
+/// the first line doesn't fit, that line with its summary shortened at a character boundary
+/// and ended with `…`. Escaping, newlines and the footer count toward the cap.
+fn render(provider: Provider, items: &[&Outgoing]) -> String {
+    let mut order: Vec<&Outgoing> = items.to_vec();
+    order.sort_by_key(|item| (!item.urgent, item.notice.number));
+    let lines: Vec<String> = order
+        .iter()
+        .map(|item| {
+            let (head, summary) = line_parts(&item.notice);
+            provider.escape(&format!("{head} {summary}"))
+        })
+        .collect();
+    let total = lines.len();
+    let with_footer = |body: String, shown: usize| {
+        if shown < total {
+            format!("{body}\nand {} more", total - shown)
+        } else {
+            body
+        }
+    };
+    for shown in (1..=total.min(MAX_LINES)).rev() {
+        let text = with_footer(lines[..shown].join("\n"), shown);
+        if provider.fits(&text) {
+            return text;
+        }
+    }
+    // Not even the first line fits: shorten its summary.
+    let Some(first) = order.first() else {
+        return String::new();
+    };
+    let (head, summary) = line_parts(&first.notice);
+    let chars: Vec<char> = summary.chars().collect();
+    let mut keep = chars.len();
+    loop {
+        let short: String = chars[..keep].iter().collect();
+        let line = provider.escape(&format!("{head} {short}…"));
+        let text = with_footer(line, 1);
+        if provider.fits(&text) || keep == 0 {
+            return text;
+        }
+        keep -= 1;
+    }
+}
+
+/// The `muster` format's body: the recipient's batch as `GET /v1/inbox` shows its notices,
+/// in batch order.
+pub fn muster_body(agent: &AgentId, items: &[&Outgoing]) -> Vec<u8> {
+    let batch = NoticeBatch {
+        agent: agent.clone(),
+        notices: items
+            .iter()
+            .map(|item| crate::inbox::view(&item.notice))
+            .collect(),
+    };
+    serde_json::to_vec(&batch).unwrap_or_default()
+}
+
+/// `sha256=` and the lowercase hexadecimal HMAC-SHA256 of `body` under `secret`'s UTF-8
+/// bytes: the `Muster-Signature` of a `muster` webhook's body.
+pub fn sign(secret: &str, body: &[u8]) -> String {
+    // HMAC takes a key of any length.
+    let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(secret.as_bytes())
+        .unwrap_or_else(|_| unreachable!("HMAC takes any key length"));
+    mac.update(body);
+    format!("sha256={}", hex::encode(mac.finalize().into_bytes()))
+}
+
+/// What a webhook is sent: its body and headers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Request {
+    /// The body's bytes.
+    pub body: Vec<u8>,
+    /// The headers, `Content-Type` first.
+    pub headers: Vec<(&'static str, String)>,
+}
+
+/// The request a webhook gets for one recipient's eligible notices, in batch order.
+pub fn request(webhook: &WebhookConfig, agent: &AgentId, items: &[&Outgoing]) -> Request {
+    let json = |value: serde_json::Value| serde_json::to_vec(&value).unwrap_or_default();
+    match webhook.delivery() {
+        WebhookDelivery::Muster { secret } => {
+            let body = muster_body(agent, items);
+            let signature = sign(secret.expose(), &body);
+            Request {
+                body,
+                headers: vec![
+                    ("Content-Type", "application/json".to_owned()),
+                    (SIGNATURE_HEADER, signature),
+                ],
+            }
+        }
+        WebhookDelivery::Slack => Request {
+            body: json(serde_json::json!({
+                "text": render(Provider::Slack, items),
+                "mrkdwn": false,
+            })),
+            headers: vec![("Content-Type", "application/json".to_owned())],
+        },
+        WebhookDelivery::Discord => Request {
+            body: json(serde_json::json!({
+                "content": render(Provider::Discord, items),
+                "allowed_mentions": {"parse": []},
+            })),
+            headers: vec![("Content-Type", "application/json".to_owned())],
+        },
+        WebhookDelivery::Ntfy { click } => {
+            let urgent = items.iter().any(|item| item.urgent);
+            let mut headers = vec![
+                ("Content-Type", "text/plain; charset=utf-8".to_owned()),
+                ("Title", "Muster notices".to_owned()),
+                ("Priority", if urgent { "4" } else { "3" }.to_owned()),
+                (
+                    "Tags",
+                    if urgent { "muster,warning" } else { "muster" }.to_owned(),
+                ),
+            ];
+            if let Some(click) = click {
+                headers.push(("Click", click.expose().to_owned()));
+            }
+            Request {
+                body: render(Provider::Ntfy, items).into_bytes(),
+                headers,
+            }
+        }
+    }
+}
+
+// ---- Rate-limit pauses --------------------------------------------------------------
+
+/// The pauses that providers' 429 answers put on webhook names: in memory, per name, each
+/// until the latest deadline any answer set.
+#[derive(Debug, Default)]
+pub struct Pauses(Mutex<BTreeMap<WebhookName, Instant>>);
+
+impl Pauses {
+    /// Pauses `name` until `until`, or keeps a later pause it already has.
+    pub fn pause(&self, name: &WebhookName, until: Instant) {
+        let mut map = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let at = map.entry(name.clone()).or_insert(until);
+        *at = (*at).max(until);
+    }
+
+    /// Whether `name` is paused at `now`.
+    pub fn paused(&self, name: &WebhookName, now: Instant) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(name)
+            .is_some_and(|until| now < *until)
+    }
+}
+
+/// A delay in seconds, as `Retry-After` or Discord's `retry_after` gives it: a positive
+/// finite number, fractional allowed.
+fn seconds(text: &str) -> Option<Duration> {
+    let secs: f64 = text.trim().parse().ok()?;
+    (secs.is_finite() && secs > 0.0 && secs < 86_400.0).then(|| Duration::from_secs_f64(secs))
+}
+
+/// How long a provider's 429 asks to wait: `Retry-After`, and for Discord also the body's
+/// `retry_after`, the longer when both are valid; [`DEFAULT_PAUSE`] when neither is.
+pub fn retry_delay(retry_after: Option<&str>, discord_body: Option<&[u8]>) -> Duration {
+    let header = retry_after.and_then(seconds);
+    let body = discord_body
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok())
+        .and_then(|v| v.get("retry_after").cloned())
+        .and_then(|v| match v {
+            serde_json::Value::Number(n) => seconds(&n.to_string()),
+            serde_json::Value::String(s) => seconds(&s),
+            _ => None,
+        });
+    match (header, body) {
+        (Some(a), Some(b)) => a.max(b),
+        (Some(d), None) | (None, Some(d)) => d,
+        (None, None) => DEFAULT_PAUSE,
+    }
+}
+
+// ---- Pushing ------------------------------------------------------------------------
+
+/// How one recipient's batch ended, as `muster_pushes_total` counts it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Outcome {
+    /// Delivered: a `rex-agent tell` that exited 0, or a 2xx answer.
+    Ok,
+    /// Refused or broken: any other answer, a 429 among them, an unknown webhook, or a
+    /// request that couldn't be made.
+    Failed,
+    /// No answer within [`PUSH_TIMEOUT`].
+    Timeout,
+    /// Skipped: its webhook's name is paused after a 429.
+    Paused,
+    /// Nothing to send: every notice was filtered out or in quiet hours. Not counted.
+    Filtered,
+}
+
+impl Outcome {
+    /// The `result` label, or none for a batch the counter doesn't count.
+    pub const fn label(self) -> Option<&'static str> {
+        match self {
+            Self::Ok => Some("ok"),
+            Self::Failed => Some("failed"),
+            Self::Timeout => Some("timeout"),
+            Self::Paused => Some("paused"),
+            Self::Filtered => None,
+        }
+    }
+}
+
+/// The `target` label for a push target, `rex` or `webhook:<name>`: a bounded set, the names
+/// of the targets agents chose, each kept once for the process's life.
+fn target_label(target: &PushTarget) -> &'static str {
+    static LABELS: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
+    let text = target.to_string();
+    let mut labels = LABELS.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(label) = labels.get(text.as_str()) {
+        return label;
+    }
+    let label: &'static str = Box::leak(text.into_boxed_str());
+    labels.insert(label);
+    label
+}
+
+/// The push adapters, shared by every push the notifier makes.
+#[derive(Debug)]
+pub struct Pusher {
+    client: reqwest::Client,
+    webhooks: BTreeMap<WebhookName, WebhookConfig>,
+    pauses: Pauses,
+    rex_program: OsString,
+    timeout: Duration,
+}
+
+/// Why the HTTP client couldn't be built.
+#[derive(Debug, thiserror::Error)]
+#[error("can't build the webhook HTTP client")]
+pub struct ClientError(#[source] reqwest::Error);
+
+impl Pusher {
+    /// The adapters for these webhooks: an HTTP client over rustls that checks certificates
+    /// against the platform's store and follows no redirect, and `rex_program` for `rex`.
+    ///
+    /// # Errors
+    /// When the HTTP client can't be built.
+    pub fn new(
+        webhooks: BTreeMap<WebhookName, WebhookConfig>,
+        rex_program: OsString,
+        timeout: Duration,
+    ) -> Result<Self, ClientError> {
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(timeout)
+            .build()
+            .map_err(ClientError)?;
+        Ok(Self {
+            client,
+            webhooks,
+            pauses: Pauses::default(),
+            rex_program,
+            timeout,
+        })
+    }
+
+    /// Pushes one recipient's batch to its target, counts the outcome in `metrics` and logs
+    /// one that isn't `ok`.
+    pub(crate) async fn push(
+        &self,
+        metrics: &Metrics,
+        agent: &AgentId,
+        target: &PushTarget,
+        items: &[Outgoing],
+        now: Timestamp,
+    ) -> Outcome {
+        let outcome = match target {
+            PushTarget::Rex => self.rex(agent, items).await,
+            PushTarget::Webhook(name) => self.webhook(name, agent, items, now).await,
+            // A target added later pushes nothing until it is built.
+            _ => Outcome::Failed,
+        };
+        let label = target_label(target);
+        if let Some(result) = outcome.label() {
+            metrics.pushed(label, result);
+        }
+        match outcome {
+            Outcome::Ok | Outcome::Filtered => {}
+            Outcome::Paused => tracing::warn!(
+                target = label,
+                %agent,
+                reason = "paused after the provider's 429",
+                "a push was skipped; its notices stay in the inbox"
+            ),
+            Outcome::Failed | Outcome::Timeout => tracing::warn!(
+                target = label,
+                %agent,
+                result = outcome.label(),
+                "a push failed; its notices stay in the inbox"
+            ),
+        }
+        outcome
+    }
+
+    /// `rex-agent tell <agent> "<one line per notice>"`.
+    async fn rex(&self, agent: &AgentId, items: &[Outgoing]) -> Outcome {
+        if items.is_empty() {
+            return Outcome::Filtered;
+        }
+        let text = items
+            .iter()
+            .map(|item| rex_line(&item.notice))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut command = tokio::process::Command::new(&self.rex_program);
+        command
+            .arg("tell")
+            .arg(agent.to_string())
+            .arg(text)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        match tokio::time::timeout(self.timeout, command.status()).await {
+            Ok(Ok(status)) if status.success() => Outcome::Ok,
+            Ok(Ok(status)) => {
+                tracing::debug!(%agent, ?status, "rex-agent tell failed");
+                Outcome::Failed
+            }
+            Ok(Err(error)) => {
+                tracing::debug!(%agent, %error, "can't run rex-agent");
+                Outcome::Failed
+            }
+            Err(_) => Outcome::Timeout,
+        }
+    }
+
+    async fn webhook(
+        &self,
+        name: &WebhookName,
+        agent: &AgentId,
+        items: &[Outgoing],
+        now: Timestamp,
+    ) -> Outcome {
+        let Some(webhook) = self.webhooks.get(name) else {
+            tracing::debug!(webhook = %name, "no webhook of that name is configured");
+            return Outcome::Failed;
+        };
+        let eligible: Vec<&Outgoing> = items
+            .iter()
+            .filter(|item| eligible(webhook, item, now))
+            .collect();
+        if eligible.is_empty() {
+            return Outcome::Filtered;
+        }
+        let provider = !matches!(webhook.delivery(), WebhookDelivery::Muster { .. });
+        if provider && self.pauses.paused(name, Instant::now()) {
+            return Outcome::Paused;
+        }
+        let Request { body, headers } = request(webhook, agent, &eligible);
+        let mut post = self.client.post(webhook.url().expose()).body(body);
+        for (header, value) in headers {
+            post = post.header(header, value);
+        }
+        match post.send().await {
+            Ok(answer) if answer.status().is_success() => Outcome::Ok,
+            Ok(answer) if answer.status() == reqwest::StatusCode::TOO_MANY_REQUESTS => {
+                tracing::warn!(target = %PushTarget::Webhook(name.clone()), status = 429, "rate limited");
+                if provider {
+                    let retry_after = answer
+                        .headers()
+                        .get(reqwest::header::RETRY_AFTER)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+                    let discord = matches!(webhook.delivery(), WebhookDelivery::Discord);
+                    let body = if discord {
+                        answer.bytes().await.ok()
+                    } else {
+                        None
+                    };
+                    let delay = retry_delay(retry_after.as_deref(), body.as_deref());
+                    self.pauses.pause(name, Instant::now() + delay);
+                }
+                Outcome::Failed
+            }
+            Ok(answer) => {
+                tracing::debug!(webhook = %name, status = answer.status().as_u16(), "refused");
+                Outcome::Failed
+            }
+            Err(error) if error.is_timeout() => Outcome::Timeout,
+            Err(error) => {
+                // The error's text can hold the URL: only its kind is logged.
+                tracing::debug!(
+                    webhook = %name,
+                    connect = error.is_connect(),
+                    redirect = error.is_redirect(),
+                    "the request failed"
+                );
+                Outcome::Failed
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

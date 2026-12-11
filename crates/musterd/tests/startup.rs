@@ -88,7 +88,13 @@ fn musterd_options(server: &ScratchServer) -> ConnectOptions {
 }
 
 /// `musterd.toml` with `bind` and `database_url`.
+/// The configuration, with the notifier's cursor beside the token file, so no test's
+/// `musterd` keeps it in the home directory.
 fn config_text(bind: SocketAddr, database_url: &str, tokens: &Path) -> String {
+    let cursor = tokens
+        .parent()
+        .unwrap_or(Path::new("/"))
+        .join("notifier-cursor");
     format!(
         r#"
 bind = "{bind}"
@@ -96,18 +102,18 @@ allowed_peers = ["acruzdebian"]
 machine_tokens = "{}"
 database_url = "{database_url}"
 database_user = "musterd"
+notifier_cursor = "{}"
 "#,
-        tokens.display()
+        tokens.display(),
+        cursor.display()
     )
 }
 
 fn config(bind: SocketAddr, database_url: &str) -> Config {
-    Config::parse(
-        &config_text(bind, database_url, Path::new("/nonexistent")),
-        Path::new("musterd.toml"),
-        None,
-    )
-    .unwrap()
+    // The notifier's cursor in a directory of its own, never the home directory's.
+    let state = tempfile::tempdir().unwrap().keep();
+    let text = config_text(bind, database_url, &state.join("machine-tokens.toml"));
+    Config::parse(&text, Path::new("musterd.toml"), None).unwrap()
 }
 
 /// The PC itself, as the only peer: `musterd` here listens on loopback.
@@ -407,6 +413,15 @@ async fn doctor_reads_live_definitions_and_metrics_count_authenticated_and_refus
             .checks
             .iter()
             .any(|row| row.check == claims && row.level == muster_api::CheckLevel::Ok),
+        "{clean:?}",
+    );
+    assert!(
+        clean
+            .checks
+            .iter()
+            .any(|row| row.check == muster_api::DoctorCheck::PendingPushes
+                && row.level == muster_api::CheckLevel::Ok
+                && row.detail == "0 pushes owed; none given up in the last 24 h"),
         "{clean:?}",
     );
     let definitions = muster_api::DoctorCheck::SchemaDefinitions;

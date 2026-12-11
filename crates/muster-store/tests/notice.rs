@@ -1,0 +1,544 @@
+//! R4's notice store on SurrealDB, as `musterd` signs in: the inbox, written once and numbered
+//! from `counter:notices`, read a page at a time; the read position, which only moves forward;
+//! the push target; and the cleanup of notices past their 30 days. The cases are `MemStore`'s
+//! (`muster-testkit/tests/mem.rs`), which K11 wrote the contract against.
+
+#[path = "support/runtime.rs"]
+mod runtime;
+#[path = "support/s6.rs"]
+#[expect(dead_code, reason = "each test file uses part of the shared support")]
+mod s6;
+
+use core::num::NonZeroU32;
+
+use jiff::{SignedDuration, Timestamp};
+use muster_core::{
+    AgentId, AgentKind, HealthChange, HealthLevel, IdempotencyKey, NewNotice, Notice, NoticeKind,
+    NoticeNumber, NoticeShape, PushTarget, TaskId,
+};
+use muster_store::{
+    AgentReport, InboxQuery, PushBacklog, PushSettled, RequestHash, Store, StoreError,
+    SurrealStore, WriteContext, Written,
+};
+use runtime::run;
+use s6::{fresh, response, setup};
+
+fn agent(s: &str) -> AgentId {
+    s.parse().unwrap()
+}
+
+fn id(s: &str) -> TaskId {
+    s.parse().unwrap()
+}
+
+fn t0() -> Timestamp {
+    "2026-11-24T00:00:00Z".parse().unwrap()
+}
+
+/// A notice to `who` about task `task` from `source`.
+fn notice(who: &str, kind: NoticeKind, task: &str, source: &str) -> NewNotice {
+    NewNotice {
+        agent: agent(who),
+        kind,
+        task: Some(id(task)),
+        event: None,
+        source: source.into(),
+        created_at: t0(),
+        health: None,
+    }
+}
+
+/// A `health` notice to `who`: no task, and its change.
+fn health(who: &str, source: &str) -> NewNotice {
+    NewNotice {
+        agent: agent(who),
+        kind: NoticeKind::Health,
+        task: None,
+        event: None,
+        source: source.into(),
+        created_at: t0(),
+        health: Some(HealthChange {
+            check: "notifier_lag".into(),
+            level: HealthLevel::Warn,
+            was: HealthLevel::Ok,
+            detail: "p95 22 s (120 notices)".into(),
+        }),
+    }
+}
+
+fn numbers(notices: &[Notice]) -> Vec<u64> {
+    notices.iter().map(|n| n.number.get()).collect()
+}
+
+fn page(who: &str, after: Option<u64>, limit: u32) -> InboxQuery {
+    InboxQuery {
+        agent: agent(who),
+        after: after.map(NoticeNumber::new),
+        limit: NonZeroU32::new(limit).unwrap(),
+    }
+}
+
+/// A request from `who` with a key of its own.
+fn ctx(who: &str) -> WriteContext {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    static KEYS: AtomicU32 = AtomicU32::new(0);
+    let n = KEYS.fetch_add(1, Ordering::Relaxed);
+    WriteContext {
+        agent: agent(who),
+        idempotency: IdempotencyKey::new(format!("r4-{n}")).unwrap(),
+        request_hash: RequestHash([4; 32]),
+        now: Timestamp::now(),
+    }
+}
+
+/// Records `who`, as every request does before its handler runs.
+async fn seen(store: &SurrealStore, who: &str) {
+    let who = agent(who);
+    store
+        .touch_agent(
+            AgentReport {
+                agent: &who,
+                kind: AgentKind::Claude,
+                model: None,
+                run: None,
+            },
+            Timestamp::now(),
+        )
+        .await
+        .unwrap();
+}
+
+#[test]
+fn notices_are_numbered_in_order_and_written_once() {
+    run(|| async {
+        let Some((_server, store)) = setup().await else {
+            return;
+        };
+        let first = store
+            .write_notices(vec![
+                notice(
+                    "mac:w1",
+                    NoticeKind::LeaseExpiring,
+                    "pj-1",
+                    "2026-11-24T00:05:00Z",
+                ),
+                notice("mac:boss", NoticeKind::Ready, "pj-2", "ev1"),
+                notice("mac:w1", NoticeKind::NoteAdded, "pj-1", "ev2"),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(numbers(&first), [1, 2, 3]);
+        assert_eq!(first[1].agent, agent("mac:boss"));
+        let again = store
+            .write_notices(vec![
+                notice(
+                    "mac:w1",
+                    NoticeKind::LeaseExpiring,
+                    "pj-1",
+                    "2026-11-24T00:05:00Z",
+                ),
+                notice("mac:boss", NoticeKind::Ready, "pj-2", "ev1"),
+                notice("mac:boss", NoticeKind::Closed, "pj-3", "ev3"),
+                notice("mac:boss", NoticeKind::Closed, "pj-3", "ev3"),
+                notice("mac:w2", NoticeKind::Ready, "pj-2", "ev1"),
+                notice("mac:boss", NoticeKind::Blocked, "pj-2", "ev1"),
+                notice("mac:boss", NoticeKind::Ready, "pj-4", "ev1"),
+                notice(
+                    "mac:w1",
+                    NoticeKind::LeaseExpiring,
+                    "pj-1",
+                    "2026-11-24T00:20:00Z",
+                ),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(numbers(&again), [4, 5, 6, 7, 8]);
+        // A health notice names no task, so nothing makes it once, and it reads back whole.
+        let told = store
+            .write_notices(vec![
+                health("mac:op", "notifier_lag@t1"),
+                health("mac:op", "notifier_lag@t1"),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(numbers(&told), [9, 10]);
+        let inbox = store.inbox(&page("mac:op", None, 100)).await.unwrap();
+        assert_eq!(inbox.notices, told);
+        // An empty batch takes no number.
+        assert!(
+            store.write_notices(vec![]).await.unwrap().is_empty(),
+            "expected nothing"
+        );
+        let next = store
+            .write_notices(vec![notice("mac:w1", NoticeKind::TakenBack, "pj-1", "ev9")])
+            .await
+            .unwrap();
+        assert_eq!(numbers(&next), [11]);
+        // What was written reads back as it was given, the task and event included.
+        let mut with_event = notice("mac:w3", NoticeKind::Closed, "pj-12", "ev-x");
+        with_event.event = Some(muster_core::EventId::new("abc123").unwrap());
+        let written = store.write_notices(vec![with_event]).await.unwrap();
+        let read = store.inbox(&page("mac:w3", None, 100)).await.unwrap();
+        assert_eq!(read.notices, written);
+    });
+}
+
+#[test]
+fn a_notice_that_doesnt_fit_its_kind_writes_nothing_of_its_batch() {
+    run(|| async {
+        let Some((_server, store)) = setup().await else {
+            return;
+        };
+        let mut untasked = notice("mac:w1", NoticeKind::Ready, "pj-1", "ev1");
+        untasked.task = None;
+        let err = store
+            .write_notices(vec![
+                notice("mac:w1", NoticeKind::Closed, "pj-1", "ev1"),
+                untasked,
+            ])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                StoreError::Notice(NoticeShape::NoTask(NoticeKind::Ready))
+            ),
+            "{err}"
+        );
+        let inbox = store.inbox(&page("mac:w1", None, 100)).await.unwrap();
+        assert!(inbox.notices.is_empty(), "expected nothing");
+        let written = store
+            .write_notices(vec![notice("mac:w1", NoticeKind::Closed, "pj-1", "ev1")])
+            .await
+            .unwrap();
+        assert_eq!(numbers(&written), [1]);
+    });
+}
+
+#[test]
+fn an_inbox_is_one_agents_notices_oldest_first_a_page_at_a_time() {
+    run(|| async {
+        let Some((_server, store)) = setup().await else {
+            return;
+        };
+        let batch = (1..=5)
+            .flat_map(|n| {
+                [
+                    notice("mac:w1", NoticeKind::NoteAdded, "pj-1", &format!("a{n}")),
+                    notice("mac:w2", NoticeKind::NoteAdded, "pj-1", &format!("b{n}")),
+                ]
+            })
+            .collect();
+        let _ = store.write_notices(batch).await.unwrap();
+        let first = store.inbox(&page("mac:w1", None, 2)).await.unwrap();
+        assert_eq!(numbers(&first.notices), [1, 3]);
+        assert_eq!(first.read, NoticeNumber::NONE);
+        assert!(first.more);
+        let second = store.inbox(&page("mac:w1", Some(3), 2)).await.unwrap();
+        assert_eq!(numbers(&second.notices), [5, 7]);
+        assert!(second.more);
+        let last = store.inbox(&page("mac:w1", Some(7), 2)).await.unwrap();
+        assert_eq!(numbers(&last.notices), [9]);
+        assert!(!last.more);
+        let exact = store.inbox(&page("mac:w1", Some(5), 2)).await.unwrap();
+        assert_eq!(numbers(&exact.notices), [7, 9]);
+        assert!(!exact.more);
+        // Numbers across digit boundaries stay in number order.
+        store
+            .raise_notice_counter(NoticeNumber::new(99))
+            .await
+            .unwrap();
+        let _ = store
+            .write_notices(vec![
+                notice("mac:w1", NoticeKind::Closed, "pj-1", "c1"),
+                notice("mac:w1", NoticeKind::Closed, "pj-1", "c2"),
+            ])
+            .await
+            .unwrap();
+        let all = store.inbox(&page("mac:w1", None, 100)).await.unwrap();
+        assert_eq!(numbers(&all.notices), [1, 3, 5, 7, 9, 99, 100]);
+        let stranger = store.inbox(&page("mac:nobody", None, 100)).await.unwrap();
+        assert!(stranger.notices.is_empty(), "expected nothing");
+        assert_eq!(stranger.read, NoticeNumber::NONE);
+        assert!(!stranger.more);
+    });
+}
+
+/// `after` is any number from 0 (`GET /v1/inbox?after=`), so one past what the database
+/// stores as an `int` is an empty page, as in the in-memory store, never an unavailable
+/// store (503, which the CLI retries).
+#[test]
+fn an_inbox_after_a_number_no_notice_can_have_is_empty() {
+    run(|| async {
+        let Some((_server, store)) = setup().await else {
+            return;
+        };
+        let _ = store
+            .write_notices(vec![notice("mac:w1", NoticeKind::Closed, "pj-1", "c1")])
+            .await
+            .unwrap();
+        for after in [
+            i64::MAX.unsigned_abs(),
+            i64::MAX.unsigned_abs() + 1,
+            u64::MAX,
+        ] {
+            let past = store
+                .inbox(&page("mac:w1", Some(after), 100))
+                .await
+                .unwrap();
+            assert!(past.notices.is_empty(), "after {after}: {past:?}");
+            assert!(!past.more, "after {after}");
+        }
+    });
+}
+
+#[test]
+fn the_read_position_only_moves_forward_and_never_past_what_was_written() {
+    run(|| async {
+        let Some((_server, store)) = setup().await else {
+            return;
+        };
+        seen(&store, "mac:w1").await;
+        let batch = (1..=4)
+            .map(|n| notice("mac:w1", NoticeKind::NoteAdded, "pj-1", &format!("ev{n}")))
+            .collect();
+        let _ = store.write_notices(batch).await.unwrap();
+        let mark = |through: u64| {
+            let store = &store;
+            async move {
+                store
+                    .mark_inbox_read(&ctx("mac:w1"), NoticeNumber::new(through), &response)
+                    .await
+            }
+        };
+        assert_eq!(fresh(mark(2).await.unwrap()), NoticeNumber::new(2));
+        let unread = store.inbox(&page("mac:w1", None, 100)).await.unwrap();
+        assert_eq!(unread.read, NoticeNumber::new(2));
+        assert_eq!(numbers(&unread.notices), [3, 4]);
+        assert_eq!(fresh(mark(1).await.unwrap()), NoticeNumber::new(2));
+        assert_eq!(fresh(mark(4).await.unwrap()), NoticeNumber::new(4));
+        for beyond in [5, 99] {
+            let err = mark(beyond).await.unwrap_err();
+            assert!(
+                matches!(err, StoreError::NoticeUnwritten(n) if n.get() == beyond),
+                "{err}"
+            );
+            assert_eq!(err.exit_code(), muster_core::ExitCode::BadInput);
+        }
+        let empty = store.inbox(&page("mac:w1", None, 100)).await.unwrap();
+        assert_eq!(empty.read, NoticeNumber::new(4));
+        assert!(empty.notices.is_empty(), "expected nothing");
+        // The advance is an idempotent write.
+        let ctx = ctx("mac:w1");
+        let _ = fresh(
+            store
+                .mark_inbox_read(&ctx, NoticeNumber::new(3), &response)
+                .await
+                .unwrap(),
+        );
+        let repeat = store
+            .mark_inbox_read(&ctx, NoticeNumber::new(3), &response)
+            .await
+            .unwrap();
+        assert!(matches!(repeat, Written::Replayed(_)));
+    });
+}
+
+#[test]
+fn a_raised_counter_numbers_the_next_notice_and_is_never_lowered() {
+    run(|| async {
+        let Some((_server, store)) = setup().await else {
+            return;
+        };
+        seen(&store, "mac:w1").await;
+        let _ = store
+            .write_notices(vec![notice("mac:w1", NoticeKind::Ready, "pj-1", "ev1")])
+            .await
+            .unwrap();
+        let clock_ms = 1_795_000_000_000;
+        store
+            .raise_notice_counter(NoticeNumber::new(clock_ms))
+            .await
+            .unwrap();
+        store
+            .raise_notice_counter(NoticeNumber::new(5))
+            .await
+            .unwrap();
+        let next = store
+            .write_notices(vec![notice("mac:w1", NoticeKind::Ready, "pj-1", "rev:7")])
+            .await
+            .unwrap();
+        assert_eq!(numbers(&next), [clock_ms]);
+        let read = fresh(
+            store
+                .mark_inbox_read(&ctx("mac:w1"), NoticeNumber::new(clock_ms), &response)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(read.get(), clock_ms);
+    });
+}
+
+#[test]
+fn an_agent_sets_and_clears_its_own_push_target() {
+    run(|| async {
+        let Some((_server, store)) = setup().await else {
+            return;
+        };
+        seen(&store, "mac:w1").await;
+        seen(&store, "mac:w2").await;
+        let set = |who: &'static str, target: Option<PushTarget>| {
+            let store = &store;
+            async move { fresh(store.set_push(&ctx(who), target, &response).await.unwrap()) }
+        };
+        let rex: PushTarget = "rex".parse().unwrap();
+        let hook: PushTarget = "webhook:ops".parse().unwrap();
+        assert_eq!(store.push_target(&agent("mac:w1")).await.unwrap(), None);
+        assert_eq!(set("mac:w1", Some(rex.clone())).await, Some(rex.clone()));
+        assert_eq!(set("mac:w2", Some(hook.clone())).await, Some(hook.clone()));
+        assert_eq!(
+            store.push_target(&agent("mac:w1")).await.unwrap(),
+            Some(rex)
+        );
+        assert_eq!(set("mac:w1", None).await, None);
+        assert_eq!(store.push_target(&agent("mac:w1")).await.unwrap(), None);
+        assert_eq!(
+            store.push_target(&agent("mac:w2")).await.unwrap(),
+            Some(hook)
+        );
+        // An agent the store hasn't seen has none.
+        assert_eq!(store.push_target(&agent("mac:nobody")).await.unwrap(), None);
+    });
+}
+
+#[test]
+fn notices_older_than_their_retention_are_purged() {
+    run(|| async {
+        let Some((_server, store)) = setup().await else {
+            return;
+        };
+        let at = |n: NewNotice, t: Timestamp| NewNotice { created_at: t, ..n };
+        let old = t0();
+        let young = t0() + SignedDuration::from_hours(1);
+        let _ = store
+            .write_notices(vec![
+                at(notice("mac:w1", NoticeKind::Closed, "pj-1", "a"), old),
+                at(notice("mac:w1", NoticeKind::Closed, "pj-1", "b"), young),
+                at(health("mac:op", "h@1"), old),
+            ])
+            .await
+            .unwrap();
+        // The cut-off itself is kept: only notices created before it go.
+        assert_eq!(store.purge_notices(old).await.unwrap(), 0);
+        assert_eq!(store.purge_notices(young).await.unwrap(), 2);
+        let left = store.inbox(&page("mac:w1", None, 100)).await.unwrap();
+        assert_eq!(numbers(&left.notices), [2]);
+        assert!(
+            store
+                .inbox(&page("mac:op", None, 100))
+                .await
+                .unwrap()
+                .notices
+                .is_empty(),
+            "expected nothing"
+        );
+        // The counter isn't lowered by a purge: numbers are never reused.
+        let next = store
+            .write_notices(vec![notice("mac:w1", NoticeKind::Closed, "pj-1", "c")])
+            .await
+            .unwrap();
+        assert_eq!(numbers(&next), [4]);
+    });
+}
+
+#[test]
+fn a_push_is_owed_until_it_is_settled() {
+    run(|| async {
+        let Some((_server, store)) = setup().await else {
+            return;
+        };
+        seen(&store, "mac:w1").await;
+        seen(&store, "mac:w2").await;
+        let rex: PushTarget = "rex".parse().unwrap();
+        let _ = fresh(
+            store
+                .set_push(&ctx("mac:w1"), Some(rex), &response)
+                .await
+                .unwrap(),
+        );
+        let written = store
+            .write_notices(vec![
+                notice("mac:w1", NoticeKind::Closed, "pj-1", "a"),
+                notice("mac:w1", NoticeKind::Closed, "pj-1", "b"),
+                notice("mac:w2", NoticeKind::Closed, "pj-1", "c"),
+                notice("mac:w1", NoticeKind::Closed, "pj-1", "d"),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(numbers(&written), [1, 2, 3, 4]);
+        let owed = |after: Option<(&'static str, u64)>, limit: u32| {
+            let store = &store;
+            async move {
+                store
+                    .pending_pushes(
+                        after.map(|(who, n)| (agent(who), NoticeNumber::new(n))),
+                        NonZeroU32::new(limit).unwrap(),
+                    )
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|p| (p.notice.agent.to_string(), p.notice.number.get(), p.tries))
+                    .collect::<Vec<_>>()
+            }
+        };
+        let w1 = |n: u64, tries: u32| ("mac:w1".to_owned(), n, tries);
+        // Only the notices of an agent with a push target are owed one; w2 has none.
+        assert_eq!(owed(None, 100).await, [w1(1, 0), w1(2, 0), w1(4, 0)]);
+        // A page at a time, in key order, after the last one read.
+        assert_eq!(owed(None, 2).await, [w1(1, 0), w1(2, 0)]);
+        assert_eq!(owed(Some(("mac:w1", 2)), 2).await, [w1(4, 0)]);
+        assert_eq!(owed(Some(("mac:w1", 4)), 2).await, []);
+        let settle = |who: &'static str, ns: &'static [u64], settled: PushSettled| {
+            let store = &store;
+            async move {
+                let ns: Vec<NoticeNumber> = ns.iter().copied().map(NoticeNumber::new).collect();
+                store
+                    .settle_pushes(&agent(who), &ns, settled)
+                    .await
+                    .unwrap();
+            }
+        };
+        settle("mac:w1", &[1, 2], PushSettled::Failed).await;
+        assert_eq!(owed(None, 100).await, [w1(1, 1), w1(2, 1), w1(4, 0)]);
+        settle("mac:w1", &[1], PushSettled::Done).await;
+        let gave_up = t0() + SignedDuration::from_hours(1);
+        settle("mac:w1", &[2], PushSettled::GaveUp(gave_up)).await;
+        assert_eq!(owed(None, 100).await, [w1(4, 0)]);
+        // A notice no longer owed, one never owed and one that doesn't exist are passed over.
+        settle("mac:w1", &[1, 2, 99], PushSettled::Failed).await;
+        settle("mac:w2", &[3], PushSettled::GaveUp(gave_up)).await;
+        assert_eq!(owed(None, 100).await, [w1(4, 0)]);
+        let backlog = store.push_backlog(gave_up).await.unwrap();
+        assert_eq!(
+            backlog,
+            PushBacklog {
+                pending: 1,
+                gave_up: 1
+            }
+        );
+        let later = store
+            .push_backlog(gave_up + SignedDuration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(
+            later,
+            PushBacklog {
+                pending: 1,
+                gave_up: 0
+            }
+        );
+        // Every notice stays in its inbox whatever its push did.
+        let inbox = store.inbox(&page("mac:w1", None, 100)).await.unwrap();
+        assert_eq!(numbers(&inbox.notices), [1, 2, 4]);
+    });
+}

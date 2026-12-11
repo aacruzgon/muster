@@ -88,11 +88,16 @@ fn the_admin_migrates_and_the_schema_applies_twice_cleanly() {
         let report = migrate::migrate(&admin).await.unwrap();
         assert_eq!(
             report.applied,
-            [SchemaVersion(1), SchemaVersion(2), SchemaVersion(3)]
+            [
+                SchemaVersion(1),
+                SchemaVersion(2),
+                SchemaVersion(3),
+                SchemaVersion(4)
+            ]
         );
         let report = migrate::migrate(&admin).await.unwrap();
         assert_eq!(report.applied, []);
-        assert_eq!(report.before, Some(SchemaVersion(3)));
+        assert_eq!(report.before, Some(SchemaVersion(4)));
 
         // The files themselves, a second time, through root, into the STRICT database.
         let initial = server.sql(MIGRATIONS[0].text()).await.unwrap();
@@ -101,6 +106,11 @@ fn the_admin_migrates_and_the_schema_applies_twice_cleanly() {
         assert_eq!(status_index.len(), 1);
         let event_archive = server.sql(MIGRATIONS[2].text()).await.unwrap();
         assert_eq!(event_archive.len(), 3);
+        // 0001's `address` comes back with it, and 0004 removes it again: the files run in
+        // order leave what one run left. 0004 goes request by request, as the runner sends it.
+        for text in MIGRATIONS[3].requests() {
+            server.sql(text).await.unwrap();
+        }
 
         let res = server
             .sql("INFO FOR DB; SELECT VALUE name FROM schema_migration ORDER BY id;")
@@ -108,7 +118,7 @@ fn the_admin_migrates_and_the_schema_applies_twice_cleanly() {
             .unwrap();
         let info = &res[0];
         let tables = info["tables"].as_object().unwrap();
-        assert_eq!(tables.len(), 14);
+        assert_eq!(tables.len(), 15);
         assert!(
             tables
                 .values()
@@ -117,7 +127,12 @@ fn the_admin_migrates_and_the_schema_applies_twice_cleanly() {
         );
         assert_eq!(
             res[1],
-            json!(["0001_init", "0002_task_status_first", "0003_event_archive"])
+            json!([
+                "0001_init",
+                "0002_task_status_first",
+                "0003_event_archive",
+                "0004_notices"
+            ])
         );
 
         // The editor serves on it; its clock guard reads the feed, and the schema is the one
@@ -160,7 +175,7 @@ fn a_database_migrated_by_a_newer_musterd_is_refused() {
         };
         // A newer binary's migration, recorded.
         server
-            .sql("CREATE schema_migration:4 SET name = '0004_future', applied_at = time::now();")
+            .sql("CREATE schema_migration:5 SET name = '0005_future', applied_at = time::now();")
             .await
             .unwrap();
         let e = migrate::migrate(&admin).await.unwrap_err();
@@ -168,8 +183,8 @@ fn a_database_migrated_by_a_newer_musterd_is_refused() {
             matches!(
                 e,
                 MigrateError::DatabaseNewer {
-                    database: SchemaVersion(4),
-                    binary: SchemaVersion(3),
+                    database: SchemaVersion(5),
+                    binary: SchemaVersion(4),
                 }
             ),
             "{e:?}"
@@ -186,8 +201,8 @@ fn a_database_migrated_by_a_newer_musterd_is_refused() {
             matches!(
                 source.downcast_ref::<WrongSchemaVersion>(),
                 Some(WrongSchemaVersion::Newer {
-                    database: SchemaVersion(4),
-                    binary: SchemaVersion(3)
+                    database: SchemaVersion(5),
+                    binary: SchemaVersion(4)
                 })
             ),
             "{source:?}"
@@ -212,7 +227,7 @@ fn an_unmigrated_database_is_refused() {
             matches!(
                 source.downcast_ref::<WrongSchemaVersion>(),
                 Some(WrongSchemaVersion::NotMigrated {
-                    binary: SchemaVersion(3)
+                    binary: SchemaVersion(4)
                 })
             ),
             "{source:?}"
@@ -270,7 +285,7 @@ fn a_wrong_schema_version_is_told_from_a_transient_failure() {
         let _ = migrate::migrate(&admin).await.unwrap();
         assert!(matches!(migrate::check_version(&conn).await, Ok(Ok(()))));
         server
-            .sql("CREATE schema_migration:4 SET name = '0004_future', applied_at = time::now();")
+            .sql("CREATE schema_migration:5 SET name = '0005_future', applied_at = time::now();")
             .await
             .unwrap();
         let e = SurrealStore::open(as_user(&server, &musterd))
@@ -347,6 +362,107 @@ fn the_next_request_of_a_migration_waits_for_the_rewrite() {
             .await
             .unwrap();
         assert_eq!(res[0], json!([30000]));
+    });
+}
+
+/// R4's `0004_notices.surql` over a database with rows, as the PC's may hold: `musterd` has
+/// served `subscribe` since D2, into the first schema's `address`. Each subscription keeps its
+/// id and its `address` becomes its `agent`, with no `address` left in any row; each agent
+/// has read nothing and has no push target; the wider kinds and the notice table are taken;
+/// and the file runs again cleanly.
+#[test]
+fn the_notices_migration_keeps_subscriptions_and_agents() {
+    run(|| async {
+        let Some((server, admin)) = server().await else {
+            return;
+        };
+        let _ = migrate::migrate_with(&admin, &MIGRATIONS[..3], migrate::MigrateOptions::default())
+            .await
+            .unwrap();
+        server
+            .sql(
+                "CREATE agent:['mac', 'orch'] SET kind = 'claude', first_seen = time::now(), \
+                   last_seen = time::now(); \
+                 CREATE agent:['debian', 'w1'] SET kind = 'codex', first_seen = time::now(), \
+                   last_seen = time::now(); \
+                 CREATE project:uwb SET name = 'UWB'; \
+                 UPSERT subscription:['mac:orch', project:uwb] SET address = 'mac:orch', \
+                   project = project:uwb, notices = ['ready', 'blocked']; \
+                 UPSERT subscription:['debian:w1', NONE] SET address = 'debian:w1', \
+                   notices = ['ready', 'closed', 'expired', 'blocked'];",
+            )
+            .await
+            .unwrap();
+        let report = migrate::migrate(&admin).await.unwrap();
+        assert_eq!(report.applied, [SchemaVersion(4)]);
+        let res = server
+            .sql(
+                "SELECT record::id(id) AS id, agent, notices FROM subscription ORDER BY id; \
+                 SELECT VALUE id FROM subscription WHERE address != NONE; \
+                 SELECT record::id(id) AS id, inbox_read FROM agent WHERE push = NONE ORDER BY id;",
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            res[0],
+            json!([
+                {"id": ["debian:w1", null], "agent": "debian:w1",
+                 "notices": ["blocked", "closed", "expired", "ready"]},
+                {"id": ["mac:orch", "project:uwb"], "agent": "mac:orch",
+                 "notices": ["blocked", "ready"]},
+            ])
+        );
+        assert_eq!(res[1], json!([]));
+        assert_eq!(
+            res[2],
+            json!([
+                {"id": ["debian", "w1"], "inbox_read": 0},
+                {"id": ["mac", "orch"], "inbox_read": 0},
+            ])
+        );
+        // The new kinds and the notice table are taken.
+        server
+            .sql(
+                "UPDATE subscription:['mac:orch', project:uwb] SET \
+                   notices = ['claimed', 'health']; \
+                 CREATE notice:['mac:orch', 1] SET agent = 'mac:orch', kind = 'ready', \
+                   task = task:['uwb', 1], source = 'ev1', created_at = time::now();",
+            )
+            .await
+            .unwrap();
+        // A notice owes no push until written so, and a push target is `rex` or a webhook.
+        let owed = server
+            .sql("SELECT push_pending, push_tries, push_gave_up FROM ONLY notice:['mac:orch', 1]")
+            .await
+            .unwrap();
+        assert_eq!(
+            owed[0],
+            json!({"push_pending": false, "push_tries": 0, "push_gave_up": null})
+        );
+        server
+            .sql("UPDATE agent:['mac', 'orch'] SET push = 'webhook:ops'")
+            .await
+            .unwrap();
+        server
+            .sql("UPDATE agent:['mac', 'orch'] SET push = 'rex'")
+            .await
+            .unwrap();
+        assert!(
+            server
+                .sql("UPDATE agent:['mac', 'orch'] SET push = 'email:ops'")
+                .await
+                .is_err(),
+            "a push target that isn't one is refused"
+        );
+        // The file runs again cleanly, request by request.
+        for text in MIGRATIONS[3].requests() {
+            server.sql(text).await.unwrap();
+        }
+        let again = server
+            .sql("SELECT VALUE agent FROM subscription ORDER BY id")
+            .await
+            .unwrap();
+        assert_eq!(again[0], json!(["debian:w1", "mac:orch"]));
     });
 }
 
@@ -797,7 +913,7 @@ fn a_strict_database_takes_the_schema_and_refuses_a_misspelled_table() {
             refused(server.sql_as(&musterd, misspelled).await, "does not exist");
         }
         let tables = &server.sql("INFO FOR DB").await.unwrap()[0]["tables"];
-        assert_eq!(tables.as_object().unwrap().len(), 14, "{tables}");
+        assert_eq!(tables.as_object().unwrap().len(), 15, "{tables}");
         // The correctly spelled edge works.
         server
             .sql_as(&musterd, "RELATE task:['uwb', 1]->blocks->task:['uwb', 2]")

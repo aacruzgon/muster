@@ -248,11 +248,13 @@ pub struct EventPage {
     pub next: Option<String>,
 }
 
-/// One item of `GET /v1/stream` (`text/event-stream`). The SSE `id` is the event's
-/// id, and `cursor` resumes the stream (`Last-Event-ID`).
+/// One item of `GET /v1/stream` (`text/event-stream`): one event of one change set. The
+/// SSE `id` is the item's `cursor`, which a standard SSE client sends back as
+/// `Last-Event-ID`, and which resumes the stream; the event's own id is `entry.id`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct StreamItem {
-    /// Where the change feed stands after this change.
+    /// Where the change feed stands after this change: its change set's versionstamp and the
+    /// event's place in it, `<stamp>.<index>`.
     pub cursor: String,
     /// The change.
     pub entry: HistoryView,
@@ -452,6 +454,9 @@ pub enum DoctorCheck {
     /// Hourly failed, timed-out or paused webhook push batches per `webhook:<name>`
     /// target (docs/operations.md, "Quiet failures").
     PushFailures,
+    /// Notices whose push is still owed, and those whose push the notifier gave up in the
+    /// last 24 hours, after five tries or a day (docs/operations.md, "Quiet failures").
+    PendingPushes,
     /// Whether at least one live subscription names `health` so health notices reach a
     /// subscriber (docs/operations.md, "Health and observability").
     HealthWatch,

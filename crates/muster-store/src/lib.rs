@@ -276,6 +276,39 @@ pub struct Inbox {
     pub more: bool,
 }
 
+/// A notice whose push is still owed ([`Store::pending_pushes`]): written for an agent
+/// with a push target and neither pushed, filtered out nor given up yet (docs/notices.md,
+/// "Delivery guarantees").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingPush {
+    /// The notice.
+    pub notice: Notice,
+    /// The pushes of it that failed, timed out or were paused so far.
+    pub tries: u32,
+}
+
+/// How a push of some notices ended, as [`Store::settle_pushes`] records it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PushSettled {
+    /// Pushed, or filtered out by the target's kinds, urgency or quiet hours, or the agent
+    /// has no push target now: nothing is owed.
+    Done,
+    /// Failed, timed out or paused: still owed, one more try counted.
+    Failed,
+    /// Given up at this instant, after too many tries or too long: no longer owed, and
+    /// recorded for `muster doctor`'s `pending_pushes`.
+    GaveUp(Timestamp),
+}
+
+/// The pushes owed and given up, as `muster doctor` reports them ([`Store::push_backlog`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PushBacklog {
+    /// Notices whose push is still owed.
+    pub pending: u64,
+    /// Notices whose push was given up since the instant asked about.
+    pub gave_up: u64,
+}
+
 /// A claim ended as expired, by the reaper ([`Store::expire_leases`]) or by
 /// `musterd admin expire-all` ([`Store::expire_all`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -322,6 +355,10 @@ pub struct TaskSnapshot {
     /// Its events, in commit order, as [`Store::events`] gives them.
     pub events: Vec<HistoryEntry>,
 }
+
+/// How long a notice stays in its inbox: 30 days (docs/notices.md, "The inbox"), after
+/// which the reaper's cleanup deletes it ([`Store::purge_notices`]).
+pub const NOTICE_RETENTION: SignedDuration = SignedDuration::from_hours(30 * 24);
 
 /// How long events stay in the live database: 365 days (docs/backup-and-recovery.md, "Event
 /// retention").
@@ -1162,8 +1199,9 @@ pub trait Store: Send + Sync {
     /// already has, written before or earlier in `notices`, is not written again
     /// (`notice_once`), so the notifier's overlap, or a batch a restart repeats, adds
     /// nothing (docs/notices.md, "The inbox"). A `health` notice names no task, so
-    /// nothing makes it once: its one writer never repeats one. The notifier's write
-    /// (R4) alone calls this.
+    /// nothing makes it once: its one writer never repeats one. A notice written for an
+    /// agent with a push target is owed a push until [`Store::settle_pushes`] settles it.
+    /// The notifier's write (R4) alone calls this.
     ///
     /// # Errors
     /// [`StoreError::Notice`] when a notice doesn't agree with its kind
@@ -1215,6 +1253,32 @@ pub trait Store: Send + Sync {
     /// Deletes `request` records written before `before` (24 hours ago); returns how
     /// many.
     fn purge_requests(&self, before: Timestamp) -> impl Future<Output = StoreResult<u64>> + Send;
+    /// Deletes notices created before `before` (30 days ago: [`NOTICE_RETENTION`]); returns
+    /// how many. The reaper's cleanup alone calls it (docs/notices.md, "The inbox").
+    fn purge_notices(&self, before: Timestamp) -> impl Future<Output = StoreResult<u64>> + Send;
+    /// Up to `limit` notices whose push is still owed, in key order (agent, then number),
+    /// after the notice `after` names, or from the first: what the notifier retries when it
+    /// starts (docs/notices.md, "Delivery guarantees"). A notice is owed from its write,
+    /// when its recipient has a push target then ([`Store::write_notices`]), until
+    /// [`Store::settle_pushes`] records it done or given up.
+    fn pending_pushes(
+        &self,
+        after: Option<(AgentId, NoticeNumber)>,
+        limit: NonZeroU32,
+    ) -> impl Future<Output = StoreResult<Vec<PendingPush>>> + Send;
+    /// Records how a push of `agent`'s notices `numbers` ended. Only notices still owed
+    /// change: a number that isn't, or that no notice has, is passed over.
+    fn settle_pushes(
+        &self,
+        agent: &AgentId,
+        numbers: &[NoticeNumber],
+        settled: PushSettled,
+    ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// How many notices' pushes are owed, and how many were given up at or after `since`.
+    fn push_backlog(
+        &self,
+        since: Timestamp,
+    ) -> impl Future<Output = StoreResult<PushBacklog>> + Send;
     /// Marks retired the agents unseen since `before` (30 days ago); their rows stay.
     fn retire_agents(
         &self,
