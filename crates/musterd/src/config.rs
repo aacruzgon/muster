@@ -8,7 +8,7 @@
 //! `muster-backup.timer` owns the exports.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4};
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 
 use jiff::SignedDuration;
@@ -29,6 +29,10 @@ pub const DEFAULT_MACHINE_TOKENS: &str = "~/.local/state/musterd/machine-tokens.
 /// directory, so `musterd` looks there.
 const P7_RECEIPT: &str = ".local/state/musterd/p7-receipt.json";
 
+/// The notifier's cursor file when the file doesn't name one: `musterd`'s state directory
+/// (ADR 0004).
+pub const DEFAULT_NOTIFIER_CURSOR: &str = "~/.local/state/musterd/notifier-cursor";
+
 /// The notifier's batch window when the file doesn't set one (5 seconds).
 pub const DEFAULT_NOTIFIER_BATCH: SignedDuration = SignedDuration::from_secs(5);
 
@@ -47,6 +51,10 @@ pub struct Config {
     pub leases: LeasePolicy,
     /// How long the notifier batches changes.
     pub notifier_batch: SignedDuration,
+    /// The notifier's cursor file, by default [`DEFAULT_NOTIFIER_CURSOR`]; none when the
+    /// default can't be expanded for want of a home directory, and the notifier then refuses
+    /// to start.
+    pub notifier_cursor: Option<PathBuf>,
     /// Host health probes.
     pub health: HealthConfig,
     /// Push adapter configuration (`[push]`).
@@ -130,6 +138,7 @@ struct FileConfig {
     leases: LeasePolicy,
     #[serde(default = "default_notifier_batch")]
     notifier_batch: SignedDuration,
+    notifier_cursor: Option<PathBuf>,
     #[serde(default)]
     health: HealthConfig,
     #[serde(default)]
@@ -612,6 +621,14 @@ pub enum DurationRule {
     /// time still loses its claim between renewals.
     #[error("it must be shorter than leases.lease")]
     NotShorterThanLease,
+    /// `leases.warn_before` must be shorter than the lease less one renewal interval, so a
+    /// lease renewed on time never warns.
+    #[error("it must be shorter than leases.lease less leases.renew_every")]
+    WarnsARenewedLease,
+    /// `leases.warn_before` must be at least four reaper intervals, so the reaper's check
+    /// warns before it fails (docs/operations.md, "Configuration").
+    #[error("it must be at least four times leases.reaper_interval")]
+    UnderFourReaperIntervals,
 }
 
 impl FilePushConfig {
@@ -716,50 +733,32 @@ impl FileWebhookConfig {
     }
 }
 
+/// A webhook's URL, checked as the HTTP client will read it: `url::Url`, the parser reqwest
+/// posts with, so what is accepted is what is posted (K15's audit). An absolute `http://` or
+/// `https://` URL with a host, and a port other than 0 if it names one; no whitespace,
+/// control character or backslash, which the parser would quietly rewrite (a `\\` becomes
+/// `/`). A non-ASCII host is accepted, as the parser's IDNA form.
 fn parse_webhook_url(raw: &str) -> Option<WebhookUrl> {
-    if !raw.bytes().all(|b| b.is_ascii_graphic()) {
-        return None;
-    }
-    let scheme_end = raw.find("://")?;
-    let scheme = &raw[..scheme_end];
-    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
-        return None;
-    }
-    let (before_fragment, fragment) = raw
-        .split_once('#')
-        .map_or((raw, None), |(before, frag)| (before, Some(frag)));
-    if let Some(frag) = fragment
-        && frag.contains('#')
+    if raw
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
     {
         return None;
     }
-    let uri: axum::http::Uri = before_fragment.parse().ok()?;
-    let uri_scheme = uri.scheme_str()?;
-    if !uri_scheme.eq_ignore_ascii_case("http") && !uri_scheme.eq_ignore_ascii_case("https") {
+    // The parser is lenient where the WHATWG rules are (`http:host`, `https:///path` read as
+    // a host): the text itself must say `scheme://authority`, with one fragment at most.
+    let (scheme, rest) = raw.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
         return None;
     }
-    let authority = uri.authority()?;
-    let host = authority.host();
-    if host.is_empty() {
+    if rest.is_empty() || rest.starts_with('/') || raw.matches('#').count() > 1 {
         return None;
     }
-    if let Some(inner) = host.strip_prefix('[') {
-        let ipv6 = inner.strip_suffix(']')?;
-        ipv6.parse::<Ipv6Addr>().ok()?;
-    } else if host.contains('[') || host.contains(']') {
+    let url = url::Url::parse(raw).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
         return None;
     }
-    let host_port = authority
-        .as_str()
-        .rsplit_once('@')
-        .map_or(authority.as_str(), |(_, rest)| rest);
-    let after_host = host_port.strip_prefix(host)?;
-    if let Some(port_str) = after_host.strip_prefix(':') {
-        if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        port_str.parse::<u16>().ok()?;
-    } else if !after_host.is_empty() {
+    if url.host_str().is_none_or(str::is_empty) || url.port() == Some(0) {
         return None;
     }
     Some(WebhookUrl(raw.to_owned()))
@@ -1078,6 +1077,10 @@ impl Config {
             database_user: file.database_user,
             leases: file.leases,
             notifier_batch: file.notifier_batch,
+            notifier_cursor: match &file.notifier_cursor {
+                Some(path) => Some(expand_home(path, home)?),
+                None => expand_home(Path::new(DEFAULT_NOTIFIER_CURSOR), home).ok(),
+            },
             health: HealthConfig {
                 surreal_cgroup: expand_home(&file.health.surreal_cgroup, home)?,
                 ..file.health
@@ -1119,6 +1122,23 @@ impl Config {
                 key: "leases.renew_every",
                 value: self.leases.renew_every,
                 rule: DurationRule::NotShorterThanLease,
+            });
+        }
+        let warn = self.leases.warn_before();
+        let rule = if !warn.is_positive() {
+            Some(DurationRule::NotPositive)
+        } else if warn >= self.leases.lease - self.leases.renew_every {
+            Some(DurationRule::WarnsARenewedLease)
+        } else if warn < self.leases.reaper_interval * 4 {
+            Some(DurationRule::UnderFourReaperIntervals)
+        } else {
+            None
+        };
+        if let Some(rule) = rule {
+            return Err(ConfigError::Duration {
+                key: "leases.warn_before",
+                value: warn,
+                rule,
             });
         }
         Ok(())
@@ -1394,10 +1414,47 @@ lease = "PT20M"
         }
         // The bounds themselves are allowed.
         for line in [
-            "lease = \"PT1S\"\nrenew_every = \"PT0.5S\"",
+            "lease = \"PT1S\"\nrenew_every = \"PT0.5S\"\nreaper_interval = \"PT0.1S\"\n\
+             warn_before = \"PT0.4S\"",
             "lease = \"PT24H\"",
         ] {
             parse(&FULL.replace("lease = \"PT20M\"", line)).unwrap();
+        }
+    }
+
+    /// `warn_before` defaults to one renewal interval, must be longer than zero, shorter
+    /// than the lease less one renewal interval (so a lease renewed on time never warns),
+    /// and at least four reaper intervals (so the reaper's check warns before it fails).
+    #[test]
+    fn the_lease_warning_is_bounded_by_the_lease_and_the_reaper() {
+        let with = |line: &str| FULL.replace("lease = \"PT20M\"", line);
+        let c = parse(&with("lease = \"PT20M\"")).unwrap();
+        assert_eq!(c.leases.warn_before(), c.leases.renew_every);
+        let c = parse(&with("lease = \"PT20M\"\nwarn_before = \"PT2M\"")).unwrap();
+        assert_eq!(c.leases.warn_before(), SignedDuration::from_mins(2));
+        for (line, rule) in [
+            ("warn_before = \"PT0S\"", DurationRule::NotPositive),
+            // The lease less one renewal (5m) is 15m: 15m is too long, 14m59s is fine.
+            ("warn_before = \"PT15M\"", DurationRule::WarnsARenewedLease),
+            // Four reaper intervals of 30s are 2m.
+            (
+                "warn_before = \"PT1M59S\"",
+                DurationRule::UnderFourReaperIntervals,
+            ),
+            // The default, one renewal interval, can break it too.
+            ("renew_every = \"PT10M\"", DurationRule::WarnsARenewedLease),
+        ] {
+            let err = parse(&with(&format!("lease = \"PT20M\"\n{line}"))).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ConfigError::Duration { key: "leases.warn_before", rule: r, .. } if r == rule
+                ),
+                "{line}: {err:?}"
+            );
+        }
+        for line in ["warn_before = \"PT14M59S\"", "warn_before = \"PT2M\""] {
+            parse(&with(&format!("lease = \"PT20M\"\n{line}"))).unwrap();
         }
     }
 
@@ -1426,7 +1483,8 @@ lease = "PT20M"
         }
         let just = FULL.replace(
             "lease = \"PT20M\"",
-            "lease = \"PT20M\"\nrenew_every = \"PT19M59S\"",
+            "lease = \"PT20M\"\nrenew_every = \"PT19M59S\"\nreaper_interval = \"PT0.1S\"\n\
+             warn_before = \"PT0.5S\"",
         );
         assert_eq!(
             parse(&just).unwrap().leases.renew_every,
