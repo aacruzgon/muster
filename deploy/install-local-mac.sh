@@ -34,9 +34,9 @@
 # --uninstall unloads the three agents and removes their plists, the shims, the binaries it
 # installed and the skill's link; your tasks, passwords, token and backups stay. --purge
 # also deletes ~/.config/muster, ~/.local/share/muster (the database and its exports),
-# ~/.local/state/musterd, SurrealDB's binary and the logs. Both refuse unless this script
-# wrote ~/.config/muster (the marker file .install-local-mac), so they never remove another
-# install's configuration.
+# ~/.local/state/musterd, ~/.local/run/musterd, SurrealDB's binary and the logs. Both
+# refuse unless this script wrote ~/.config/muster (the marker file .install-local-mac), so
+# they never remove another install's configuration.
 #
 # For a test in a scratch home, set HOME, and MUSTER_LABEL_PREFIX, MUSTER_PORT and
 # MUSTER_SURREAL_PORT to labels and ports nothing else uses.
@@ -181,7 +181,13 @@ admin() {
 [[ "$(id -u)" != 0 ]] || die "run it as yourself, not with sudo: it needs no root"
 [[ -f "$REPO/deploy/launchd/local/musterd.plist" ]] || die "run it from a checkout of the repository"
 if [[ -n "${XDG_CONFIG_HOME:-}" && "$XDG_CONFIG_HOME" != "$HOME/.config" && "$XDG_CONFIG_HOME" != "$HOME/.config/" ]]; then
-  die "XDG_CONFIG_HOME is $XDG_CONFIG_HOME, but this install keeps its configuration in $HOME/.config/muster, where musterd looks: unset it for this run"
+  die "XDG_CONFIG_HOME is $XDG_CONFIG_HOME, but this install keeps its configuration in $HOME/.config/muster, where musterd looks, and the muster CLI reads \$XDG_CONFIG_HOME/muster: unset it, in your shell's profile too"
+fi
+# HOME goes into the plists (sed, XML), musterd.toml (TOML strings), backup.env (sourced by
+# sh) and SurrealDB's surrealkv:// URL: refuse what any of them would misread. A space is fine.
+[[ "$HOME" == /* ]] || die "HOME must be an absolute path"
+if [[ "$HOME" =~ [\'\"\\\$\`\|\&\<\>\#\?%] || "$HOME" == *$'\n'* ]]; then
+  die "HOME ($HOME) holds a character this install can't write into its files: one of ' \" \\ \$ \` | & < > # ? %"
 fi
 ((DRY_RUN)) && echo "Dry run: nothing is changed."
 
@@ -204,7 +210,7 @@ if ((UNINSTALL)); then
   fi
   if ((PURGE)); then
     say "Purging the data, the configuration and SurrealDB"
-    for path in "$DATA" "$STATE" "$LOGS" "$(dirname "$SURREAL_BIN")" "$CONF"; do
+    for path in "$DATA" "$STATE" "$RUN/musterd" "$LOGS" "$(dirname "$SURREAL_BIN")" "$CONF"; do
       if [[ -e "$path" ]]; then change rm -rf "$path"; fi
     done
     say "Done: Muster is removed, its data and configuration included."
@@ -301,15 +307,16 @@ database_user = \"musterd\""
 config_file "$CONF/backup.env" "# The hourly backup on this Mac (deploy/backup/README.md); written by install-local-mac.sh.
 # Unencrypted: the exports stay beside the database, under the same user. To encrypt them,
 # remove MUSTER_ENCRYPT, set MUSTER_AGE_RECIPIENT and install age 1.3.0+ and zstd.
+# The paths are quoted: the LaunchAgent reads this file with sh's \`.\`.
 MUSTER_ENCRYPT=0
-MUSTER_EXPORT_DIR=$DATA/exports
+MUSTER_EXPORT_DIR='$DATA/exports'
 MUSTER_RETENTION_HOURLY=48
 MUSTER_RETENTION_DAILY=30
 MUSTER_SURREAL_ENDPOINT=http://127.0.0.1:$SURREAL_PORT
-MUSTER_SURREAL_BIN=$SURREAL_BIN
-MUSTER_MUSTERD_BIN=$BIN/musterd
-MUSTER_MUSTER_BIN=$BIN/muster
-MUSTER_BACKUP_PASS_FILE=$CONF/backup.pass"
+MUSTER_SURREAL_BIN='$SURREAL_BIN'
+MUSTER_MUSTERD_BIN='$BIN/musterd'
+MUSTER_MUSTER_BIN='$BIN/muster'
+MUSTER_BACKUP_PASS_FILE='$CONF/backup.pass'"
 change mkdir -p "$DATA/exports" "$STATE" "$RUN" "$LOGS"
 change chmod 700 "$DATA" "$DATA/exports" "$STATE" "$RUN"
 
