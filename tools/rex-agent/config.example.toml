@@ -1,0 +1,63 @@
+# rex-agent's local settings: copy to ~/.config/rex-agent/config.toml and change what you need.
+# Every key is optional; a key left out keeps the default shown. `rex-agent config` prints the
+# settings in force. TOML needs Python 3.11+ (tomllib): with an older python3 (macOS's own
+# /usr/bin/python3 is 3.9), write the same keys as JSON in ~/.config/rex-agent/config.json.
+# REX_AGENT_CONFIG=/path/to/file names another file, for one command or a test.
+
+# Where `spawn --worktree` puts a worker's worktree: <worktree_root>/<repo folder>/<name>.
+# "" (the default) puts it inside the repo, in <repo>/.claude/worktrees/<name>, which inherits
+# the repo's folder trust in Claude Code. Set it to keep checkouts and build output off the
+# internal disk; a root under /Volumes/ is used only while that volume is mounted. Trust the
+# folder once in Claude Code, or every worker below it starts at a trust prompt.
+# REX_AGENT_WORKTREE_ROOT overrides it for one command ("" for the repo).
+worktree_root = ""
+
+# Where each worker's share folder goes: <share_root>/<name>, for logs, data and patches that
+# agents hand each other by path. "" (the default): <worktree_root>/.agent-share when a
+# worktree root is set (already trusted), else ~/.claude/rex-agent/share.
+# REX_AGENT_SHARE overrides it.
+share_root = ""
+
+# Give a new worktree a warm build: copy the gitignored build output (target/, node_modules/)
+# of the sibling worktree built most recently into it with Worktrunk (`wt step copy-ignored`;
+# brew install worktrunk). Cheap on APFS (a clone), but it copies every ignored file, .env
+# files included. Off by default; `spawn --seed-from BRANCH` seeds one worktree anyway.
+seed_builds = false
+
+# The Rex session a spawn over SSH (`rex-agent --host HOST spawn`) opens its worker in, by
+# label; created if missing.
+agents_session = "agents"
+
+# This machine's name in HOST:NAME addresses. "" (the default): hosts.json's "self", else the
+# hostname's first part.
+self = ""
+
+# `rex-agent build-dirs`: a folder Cargo's build-dir puts intermediate files in (set by a
+# .cargo/config.toml above your projects), and the folders whose projects use it. Unset, the
+# command says it isn't set up.
+build_dirs = ""
+build_dir_roots = []
+
+# The effort a Claude worker runs at when --effort isn't given (a preset's own effort comes
+# first): the first key that is part of the model's name wins. Empty (the default): Claude
+# Code's own default effort.
+[model_effort]
+# haiku = "xhigh"
+# sonnet = "high"
+# opus = "high"
+
+# Other machines running rex-agent, reached over SSH with key auth (BatchMode: no password
+# prompts). None by default. Without a [hosts] table here, ~/.config/rex-agent/hosts.json is
+# read if present ({"self": "mac", "hosts": {"pc": {"ssh": "user@pc"}}}).
+# [hosts.pc]
+# ssh = "user@pc-hostname"
+
+# --role presets. The defaults are deep (opus, high), build (sonnet, high) and quick (haiku,
+# xhigh); `rex-agent models` describes them. A table here changes a preset's fields or adds a
+# preset (a new one needs model and effort).
+# [roles.build]
+# effort = "medium"
+# [roles.review]
+# model = "opus"
+# effort = "xhigh"
+# use = "reviewing a branch before its pull request"

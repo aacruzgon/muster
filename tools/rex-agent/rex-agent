@@ -174,6 +174,10 @@ def config():
     if _CONFIG:
         return _CONFIG[1]
     path, raw = config_file(), {}
+    if path and not os.path.exists(path):
+        if os.environ.get("REX_AGENT_CONFIG"):
+            die("REX_AGENT_CONFIG names %s, which doesn't exist" % path)
+        path = None
     if path:
         try:
             if path.endswith(".json"):
@@ -186,10 +190,6 @@ def config():
                     die("%s needs Python 3.11+ (tomllib); write config.json instead" % path)
                 with open(path, "rb") as f:
                     raw = tomllib.load(f)
-        except FileNotFoundError:
-            if os.environ.get("REX_AGENT_CONFIG"):
-                die("REX_AGENT_CONFIG names %s, which doesn't exist" % path)
-            path = None
         except OSError:
             path = None
         except ValueError as e:  # json.JSONDecodeError and tomllib.TOMLDecodeError
