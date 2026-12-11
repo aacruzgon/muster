@@ -8,7 +8,7 @@
 
 ## Checks
 
-- [ ] `cargo fmt`, clippy, tests and `cargo doc` pass locally (docs/development/rust-style.md#checks)
+- [ ] `cargo fmt` and targeted tests pass locally, and CI is green (docs/development/pull-requests.md#what-runs-locally)
 - [ ] Docs updated where the behaviour they describe changed
 - [ ] Touches only this lane's files, or the brief says why not
 

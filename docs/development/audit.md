@@ -1,13 +1,13 @@
 # Audit procedure
 
-Every change of substance is audited by an agent that didn't write it, before it merges. Audits run as `rex-agent` workers, usually the `deep` role (Opus, high effort), each in its own worktree. The procedure is adapted from the crate audits in `uwb-positioning` (2026-10-26 onward), which caught real bugs that the author's own checks had passed.
+Every change of substance is audited by an agent that didn't write it, before it merges. Audits run as `rex-agent` workers, usually the `deep` role (Opus, high effort), each in its own worktree. **Auditors are always Claude workers, never Codex or agy workers.** The procedure is adapted from the crate audits in `uwb-positioning` (2026-10-26 onward), which caught real bugs that the author's own checks had passed.
 
 ## Code audits
 
 The brief names the scope (`git diff main...<branch>`), the working copy, the docs that specify the change, and the author's report. The auditor:
 
 1. **Trusts nothing it hasn't checked.** Not the README, comments, test names, the author's report or earlier audits. It derives what the code should do from the docs in `docs/` and the ADRs, then compares.
-2. **Reruns every check** and records the results: the four commands in [Rust house style](rust-style.md#checks), plus the concurrency suite for anything touching claims, leases or links ([Testing](../testing.md)).
+2. **Checks every result** and records it: CI's jobs on the head it audits, which run the four commands in [Rust house style](rust-style.md#checks), and, run again locally, only `cargo fmt` and targeted tests of what changed, with the concurrency tests for anything touching claims, leases or links ([Testing](../testing.md)). Heavy checks [run in CI only](pull-requests.md#what-runs-locally).
 3. **Reads every changed line** for:
     - correctness against the docs: the lifecycle table, the claim steps, the write-skew rules, renewal after expiry, the exit codes;
     - time: whose clock, boundary instants (`lease_until == now`), durations vs instants;
@@ -20,7 +20,7 @@ The brief names the scope (`git diff main...<branch>`), the working copy, the do
 6. **Mutation-tests by hand.** Break a key line (flip a comparison, drop an epoch bump, skip a `rev` write), confirm a test fails, restore.
 7. **Fixes clear-cut bugs** on its own branch, each with a test that fails before and passes after. Judgment calls (design, API shape, tuning) are listed for the user, not changed.
 8. **Commits by concern** ([house style rule 20](rust-style.md#commits)): `fix(<crate>): ...`, `test(<crate>): ...`, pushed to the pull request's branch. It doesn't merge, push to `main` or touch other crates' code beyond its scope.
-9. **Reports on the pull request** and sets the `audit` status on the head it audited: `success` if no must-fix finding remains, `failure` otherwise ([pull requests and CI](pull-requests.md#the-audit-status)).
+9. **Reports on the pull request** and sets the `audit` status on the head it audited: `success` if no must-fix finding remains, `failure` otherwise ([pull requests and CI](pull-requests.md#the-audit-status)). Any later push needs a re-audit. Only the auditor sets the status, never the orchestrator, which merges by [the merge rule](pull-requests.md#the-merge-rule).
 
 ## Doc audits
 
@@ -38,7 +38,7 @@ Doc auditors don't edit the docs; they report. The orchestrator applies the find
 
 - Read-only unless the brief says to fix on a branch. Never touch the live database on the PC.
 - Don't rename the Rex session, never `pkill` or `killall`.
-- No Rex workers (`rex-agent spawn`) and no workflows. One subagent at a time is allowed, for example to read documentation or search widely. For a Claude worker, the `rex-agent` hooks enforce both. A Codex worker has no hooks, but it has no subagent tool and no access to the Rex socket either, so it can't spawn a worker, a workflow or a subagent at all.
+- No Rex workers (`rex-agent spawn`) and no workflows. One subagent at a time is allowed, for example to read documentation or search widely. The `rex-agent` hooks enforce both.
 - No AI attribution in commits.
 
 ## Report
