@@ -22,7 +22,11 @@ end of every turn, so the orchestrator waits on a file instead of reading the sc
                                   (each provider account's usage, resets and exhaustion)
   rex-agent --host HOST COMMAND ...   (run COMMAND on another host over SSH)
 
-TARGET may be HOST:NAME for an agent on another host (hosts in ~/.config/rex-agent/hosts.json).
+TARGET may be HOST:NAME for an agent on another host (hosts in ~/.config/rex-agent/config.toml,
+or hosts.json).
+Settings that differ between machines (where worktrees and share folders go, other hosts, role
+presets, default efforts, warm builds) are read from ~/.config/rex-agent/config.toml, or
+config.json (REX_AGENT_CONFIG names another file); `rex-agent config` shows what is in force.
 Runs live in ~/.claude/rex-agent/runs/<name>/ (override with REX_AGENT_HOME).
 Accounts: ~/.config/rex-agent/accounts.toml ([[account]] label, provider, home); spawn --account.
 rex-agent tracks capacity and tells the orchestrator when an exhausted account is available
@@ -76,8 +80,8 @@ stops for a permission prompt that no one is there to answer, and then declines 
 # Use-case presets for Claude workers: model alias + effort (2026-11-23). Sources: Anthropic's
 # launch posts for Opus 5.5, Sonnet 5.5 and Haiku 5.5 (benchmarks at the bottom of `models`).
 # --model / --effort override a preset's parts; with neither, the worker uses the user's own
-# Claude Code defaults, as before.
-ROLES = {
+# Claude Code defaults, as before. The config's [roles.NAME] tables change or add presets.
+DEFAULT_ROLES = {
     "deep": {"model": "opus", "effort": "high", "use":
              "long or open-ended work that needs sustained judgment: migrations, audits, "
              "performance work, hard debugging, design, code review, long unattended runs "
@@ -91,20 +95,134 @@ ROLES = {
               "sweeping files for a pattern, mechanical edits, running a suite and reporting; "
               "not complex coding, and not security work (stricter cyber safeguards)"},
 }
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
 
-# The user's standing choice (2026-11-23): Haiku workers always at xhigh, Sonnet and Opus at
-# high, whenever --effort isn't given, presets or a bare --model alike.
-MODEL_EFFORT = (("haiku", "xhigh"), ("sonnet", "high"), ("opus", "high"))
+
+# ---------------------------------------------------------------- local config
+#
+# What differs from one machine to another lives in a local file, so this script is the same
+# everywhere (tools/rex-agent in aacruzgon/muster; config.example.toml there documents each
+# key): ~/.config/rex-agent/config.toml (Python 3.11+, for tomllib), else config.json with the
+# same keys; REX_AGENT_CONFIG names another file. Without a file, the defaults below apply:
+# worktrees inside the repo, share folders under ~/.claude/rex-agent/share, no other hosts
+# (unless hosts.json names some), the presets above, no default effort, no warm builds.
+CONFIG_DIR = os.path.expanduser("~/.config/rex-agent")
+CONFIG_DEFAULTS = {
+    "worktree_root": "",     # "": <repo>/.claude/worktrees/<name>
+    "share_root": "",        # "": <worktree_root>/.agent-share, else <REX_AGENT_HOME>/share
+    "seed_builds": False,    # copy a sibling worktree's build output into a new one (Worktrunk)
+    "model_effort": {},      # {"haiku": "xhigh", ...}: the effort when --effort isn't given
+    "roles": {},             # {"NAME": {"model", "effort", "use"}}: presets added or changed
+    "agents_session": "agents",  # the Rex session a spawn over SSH opens its worker in
+    "build_dirs": "",        # `rex-agent build-dirs`: Cargo's build-dir folder
+    "build_dir_roots": [],   # ... and the folders whose Cargo projects use it
+    "self": "",              # this machine's host name for HOST:NAME ("": hosts.json, else hostname)
+    "hosts": None,           # {"NAME": {"ssh": "user@host"}} (None: hosts.json's)
+}
+_CONFIG = []  # (path or None, the settings in force), once read
+
+
+def config_file():
+    """REX_AGENT_CONFIG, else ~/.config/rex-agent/config.toml, else config.json; None if none."""
+    named = os.environ.get("REX_AGENT_CONFIG")
+    if named:
+        return os.path.expanduser(named)
+    for n in ("config.toml", "config.json"):
+        p = os.path.join(CONFIG_DIR, n)
+        if os.path.exists(p):
+            return p
+    return None
+
+
+def _config_errors(raw):
+    """What is wrong with the file's settings: a list of messages, empty when they are fine."""
+    errs = []
+    kinds = {"worktree_root": str, "share_root": str, "seed_builds": bool, "agents_session": str,
+             "build_dirs": str, "self": str}
+    for k, t in kinds.items():
+        if k in raw and not isinstance(raw[k], t):
+            errs.append("%s must be a %s" % (k, "boolean" if t is bool else "string"))
+    roots = raw.get("build_dir_roots", [])
+    if not (isinstance(roots, list) and all(isinstance(r, str) for r in roots)):
+        errs.append("build_dir_roots must be a list of strings")
+    me = raw.get("model_effort", {})
+    if not isinstance(me, dict) or not all(isinstance(v, str) and v in EFFORTS for v in me.values()):
+        errs.append("model_effort maps a model (or part of its name) to one of %s" % ", ".join(EFFORTS))
+    roles = raw.get("roles", {})
+    if not isinstance(roles, dict):
+        errs.append("roles must be a table of presets")
+    else:
+        for n, r in roles.items():
+            if not NAME_RE.match(n) or not isinstance(r, dict):
+                errs.append("roles.%s must be a table, named in letters, digits, '.', '_' or '-'" % n)
+            elif not isinstance(r.get("model", ""), str) or r.get("effort", "high") not in EFFORTS \
+                    or not isinstance(r.get("use", ""), str):
+                errs.append("roles.%s: model and use are strings, effort one of %s" % (n, ", ".join(EFFORTS)))
+            elif n not in DEFAULT_ROLES and not (r.get("model") and r.get("effort")):
+                errs.append("roles.%s is a new preset: give it model and effort" % n)
+    hosts = raw.get("hosts")
+    if hosts is not None and not (isinstance(hosts, dict) and all(
+            isinstance(h, dict) and isinstance(h.get("ssh"), str) and h["ssh"] for h in hosts.values())):
+        errs.append('hosts maps a host name to a table with ssh = "user@host"')
+    return errs
+
+
+def config():
+    """The settings in force: the defaults, overridden by the config file's. A file that can't
+    be parsed, or holds a setting of the wrong type, stops every command with what to fix; one
+    that can't be read (an agy worker's sandbox) counts as absent."""
+    if _CONFIG:
+        return _CONFIG[1]
+    path, raw = config_file(), {}
+    if path:
+        try:
+            if path.endswith(".json"):
+                with open(path) as f:
+                    raw = json.load(f)
+            else:
+                try:
+                    import tomllib
+                except ImportError:
+                    die("%s needs Python 3.11+ (tomllib); write config.json instead" % path)
+                with open(path, "rb") as f:
+                    raw = tomllib.load(f)
+        except FileNotFoundError:
+            if os.environ.get("REX_AGENT_CONFIG"):
+                die("REX_AGENT_CONFIG names %s, which doesn't exist" % path)
+            path = None
+        except OSError:
+            path = None
+        except ValueError as e:  # json.JSONDecodeError and tomllib.TOMLDecodeError
+            die("%s: %s" % (path, e))
+        if not isinstance(raw, dict):
+            die("%s must hold a table of settings" % path)
+        errs = _config_errors(raw)
+        if errs:
+            die("%s: %s" % (path, "; ".join(errs)))
+    cfg = dict(CONFIG_DEFAULTS)
+    cfg.update({k: v for k, v in raw.items() if k in CONFIG_DEFAULTS})
+    _CONFIG[:] = [path, cfg]
+    return cfg
+
+
+def roles():
+    """The --role presets: the defaults, with the config's [roles.NAME] fields over them."""
+    out = {k: dict(v) for k, v in DEFAULT_ROLES.items()}
+    for n, r in config()["roles"].items():
+        out.setdefault(n, {"use": ""}).update(r)
+    return out
 
 
 def default_effort(model):
+    """The effort for a worker of this model when --effort isn't given: the first model_effort
+    key that is part of the model's name, else None (Claude Code's own default)."""
     m = (model or "").lower()
-    return next((e for key, e in MODEL_EFFORT if key in m), None)
+    return next((e for key, e in config()["model_effort"].items() if key.lower() in m), None)
 
 MODEL_GUIDE = """\
 Presets (rex-agent spawn --role R; --model/--effort override either part):
 {roles}
-Without --effort, a Haiku worker runs at xhigh and a Sonnet or Opus worker at high.
+{efforts}
 Models (aliases work: opus, sonnet, haiku, fable; or a full id like claude-opus-5-5):
   opus   Claude Opus 5.5    $4/$20 per MTok   strongest on complex, open-ended work; API default
                                               effort medium, and low/medium often matched higher
@@ -548,18 +666,19 @@ def start_trust_watch(d, name, meta):
 
 # ---------------------------------------------------------------- spawn
 
-# Worktrees go on the external SSD when it is mounted, so parallel workers' checkouts and
-# build output (target/, node_modules/, .build/) don't fill the internal disk.
-# REX_AGENT_WORKTREE_ROOT overrides the location; set it to "" to always use the repo.
-DEFAULT_WORKTREE_ROOT = "/Volumes/P7/worktrees"
+# Worktrees go under the config's worktree_root when it is set (an external drive, say), so
+# parallel workers' checkouts and build output (target/, node_modules/, .build/) don't fill the
+# internal disk; else inside the repo. REX_AGENT_WORKTREE_ROOT overrides the config; set it to
+# "" to always use the repo.
 
 
 def worktree_root():
-    root = os.environ.get("REX_AGENT_WORKTREE_ROOT", DEFAULT_WORKTREE_ROOT)
+    root = os.environ.get("REX_AGENT_WORKTREE_ROOT", config()["worktree_root"])
     if not root:
         return None
-    # The volume must be mounted: otherwise /Volumes/P7 would be an ordinary folder on
-    # the internal disk, which is exactly what this avoids.
+    root = os.path.expanduser(root)
+    # A macOS volume must be mounted: otherwise /Volumes/<name> would be an ordinary folder
+    # on the internal disk, which is exactly what this avoids.
     vol = root
     while vol != os.path.dirname(vol) and not os.path.ismount(vol):
         vol = os.path.dirname(vol)
@@ -652,12 +771,13 @@ def seed_build(repo, wt, branch, source_branch=None):
 # ---------------------------------------------------------------- Claude Code worktree hooks
 
 # `rex-agent wt-create` / `wt-remove` are Claude Code's WorktreeCreate / WorktreeRemove hooks
-# (user settings). They put the worktrees Claude Code makes itself (`claude --worktree`,
-# subagents with isolation "worktree", EnterWorktree, background sessions) on the external
-# SSD next to rex-agent's, with a warm build, instead of in <repo>/.claude/worktrees on the
-# internal disk. A configured WorktreeCreate hook replaces Claude's own git logic, so this
-# reproduces it: branch worktree-<name>, base per worktree.baseRef ("fresh": the remote's
-# default branch; "head": the current HEAD). Without the SSD it uses Claude's default place.
+# (user settings; optional). They put the worktrees Claude Code makes itself (`claude
+# --worktree`, subagents with isolation "worktree", EnterWorktree, background sessions) under
+# the worktree root next to rex-agent's, with a warm build if seed_builds is on, instead of in
+# <repo>/.claude/worktrees. A configured WorktreeCreate hook replaces Claude's own git logic, so
+# this reproduces it: branch worktree-<name>, base per worktree.baseRef ("fresh": the remote's
+# default branch; "head": the current HEAD). Without a worktree root it uses Claude's default
+# place.
 
 def claude_base_ref(repo):
     mode = "fresh"
@@ -716,7 +836,8 @@ def cmd_wt_create(a):
         if "/.claude/worktrees/" not in lines:
             with open(exclude, "a") as f:
                 f.write("/.claude/worktrees/\n")
-    src, note = seed_build(repo, wt, branch)
+    src, note = (seed_build(repo, wt, branch) if config()["seed_builds"]
+                 else (None, "no warm build: seed_builds is off in the config"))
     log("%s on %s from %s; %s" % (wt, branch, base or "existing branch", note))
     if root:
         try:
@@ -804,7 +925,7 @@ def prune_subagent_worktrees(repo, root, idle_hours=24, dry_run=False):
 def cmd_wt_prune(a):
     root = worktree_root()
     if not root:
-        die("the SSD worktree root is not available")
+        die("no worktree root: set worktree_root in the config (and mount its volume)")
     repos = [a.repo] if a.repo else sorted(
         os.path.join(root, d) for d in os.listdir(root) if os.path.isdir(os.path.join(root, d)))
     for r in repos:
@@ -819,14 +940,13 @@ def cmd_wt_prune(a):
             print(("would remove " if a.dry_run else "removed ") + p)
 
 
-# ---------------------------------------------------------------- Cargo build-dirs on the SSD
+# ---------------------------------------------------------------- Cargo build-dirs (optional)
 
-# ~/Github/.cargo/config.toml and ~/4th Year/.cargo/config.toml send Cargo's intermediate
+# A .cargo/config.toml above the projects (build-dir) can send Cargo's intermediate
 # files to BUILD_DIRS/<xx>/<hash>, a hash of the workspace's path. Nothing removes a folder
 # whose project was moved or deleted, so `rex-agent build-dirs` asks Cargo which folder each
 # project under BUILD_DIR_ROOTS uses and reports (or, with --prune, removes) the others.
-BUILD_DIRS = "/Volumes/P7/build-dirs"
-BUILD_DIR_ROOTS = ("~/Github", "~/4th Year")
+# Both come from the config (build_dirs, build_dir_roots); unset, the command says so.
 SKIP_DIRS = {"target", "node_modules", ".build", "build", ".git", ".claude", "vendor"}
 
 
@@ -852,7 +972,7 @@ def claimed_build_dirs():
     project is asked from its own directory."""
     from concurrent.futures import ThreadPoolExecutor
     dirs = []
-    for root in BUILD_DIR_ROOTS:
+    for root in config()["build_dir_roots"]:
         for d, sub, files in os.walk(os.path.expanduser(root)):
             sub[:] = [s for s in sub if s not in SKIP_DIRS]
             if "Cargo.toml" in files:
@@ -893,8 +1013,11 @@ def last_source_hint(bd):
 
 
 def cmd_build_dirs(a):
+    if not config()["build_dirs"]:
+        die("build-dirs isn't set up: set build_dirs and build_dir_roots in the config")
+    BUILD_DIRS = os.path.expanduser(config()["build_dirs"])
     if not os.path.isdir(BUILD_DIRS):
-        die("%s is not available (is the SSD mounted?)" % BUILD_DIRS)
+        die("%s is not available (is its volume mounted?)" % BUILD_DIRS)
     claimed, failed = claimed_build_dirs()
     rows = []
     for xx in sorted(os.listdir(BUILD_DIRS)):
@@ -940,12 +1063,10 @@ def cmd_build_dirs(a):
         print("removed %s (%.1f GB)" % (bd, size / 2**30))
 
 
-AGENTS_SESSION = "agents"
-
-
 def default_session():
     """Over SSH (`rex-agent --host`) there's no $REX_SESSION: use this machine's Rex session
-    labelled "agents", creating it if needed."""
+    labelled agents_session ("agents"), creating it if needed."""
+    AGENTS_SESSION = config()["agents_session"]
     ls = rex("ls", "--json", check=False)
     try:
         for s in json.loads(ls.stdout).get("sessions") or []:
@@ -2020,7 +2141,7 @@ def cmd_spawn(a):
         die("agy isn't installed (or not on PATH)")
     if a.role and agent != "claude":
         die("--role picks a Claude model; for a %s worker pass --model and --effort" % agent)
-    role = ROLES.get(a.role) if a.role else {}
+    role = roles().get(a.role) if a.role else {}
     model = a.model or role.get("model")
     effort = a.effort or role.get("effort") or (default_effort(model) if agent == "claude" else None)
     if agent == "codex" and effort == "max":
@@ -2109,7 +2230,7 @@ def _spawn(a, session, name, d, task, cwd, agent, label, acct, acct_env, model, 
             with open(exclude, "a") as f:
                 f.write("/.claude/worktrees/\n")
         meta.update(repo=repo, worktree=wt, branch=branch, base=base)
-        if not a.no_seed:
+        if not a.no_seed and (config()["seed_builds"] or a.seed_from):
             src, note = seed_build(repo, wt, branch, a.seed_from)
             meta["seeded_from"] = src
             print(note, file=sys.stderr)
@@ -2239,6 +2360,8 @@ def _spawn(a, session, name, d, task, cwd, agent, label, acct, acct_env, model, 
         inner.append("REX_AGENT_SHARE_DIR=" + share)
     if agent == "agy":
         inner.append("REX_AGENT_AGY_HOOKS=" + meta["agy_hooks_dir"])
+    if os.environ.get("REX_AGENT_CONFIG"):  # the worker's hooks read the same settings
+        inner.append("REX_AGENT_CONFIG=" + os.path.abspath(os.environ["REX_AGENT_CONFIG"]))
     inner += acct_env  # CLAUDE_CONFIG_DIR / CODEX_HOME / HOME (agy) for a non-default account
     inner += cmd
     meta["launch"] = inner[:-prompt_tail]  # without the first prompt: what `revive` resumes with
@@ -3257,11 +3380,11 @@ CLAUDE_SESSIONS = os.path.expanduser("~/.claude/sessions")
 CODEX_SOCK = os.path.expanduser("~/.codex/app-server-control/app-server-control.sock")
 PUSH_LIMIT = 20000  # characters of a report pushed to the orchestrator; the rest stays in result.md
 
-# Other machines running rex-agent, reached over SSH (both directions use key auth over
-# Tailscale). ~/.config/rex-agent/hosts.json on each machine:
-#   {"self": "mac", "hosts": {"debian": {"ssh": "acruzdebian"}}}
-# An address "HOST:NAME" (debian:w1, mac:alancruz-ad) means NAME on that host; this
-# machine's own prefix is accepted and dropped. Set up 2026-11-23.
+# Other machines running rex-agent, reached over SSH with key auth. The config names them
+# (self = "mac", [hosts.debian] ssh = "user@debian-host"), or, as before the config existed,
+# ~/.config/rex-agent/hosts.json: {"self": "mac", "hosts": {"debian": {"ssh": "debian-host"}}}.
+# An address "HOST:NAME" (debian:w1, mac:w2) means NAME on that host; this machine's own prefix
+# is accepted and dropped. None by default.
 HOSTS_FILE = os.path.expanduser("~/.config/rex-agent/hosts.json")
 # A non-interactive SSH command gets a bare PATH: on the Mac /usr/bin:/bin without rex,
 # claude or codex; on Debian without Homebrew (codex), which only ~/.zshrc adds.
@@ -3269,10 +3392,19 @@ REMOTE_PATH = ('PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:'
                '/home/linuxbrew/.linuxbrew/bin:$PATH"')
 
 
+def hosts_file():
+    """The file this machine's hosts come from: the config if it has hosts, else hosts.json."""
+    return config_file() if config()["hosts"] is not None else HOSTS_FILE
+
+
 def hosts_config():
-    cfg = read_json(HOSTS_FILE, {}) or {}
+    """(this machine's name, {host: {"ssh": ...}}): the config's self and hosts, each falling
+    back to hosts.json's, and the name to the hostname. No other hosts by default."""
+    c = config()
+    legacy = (read_json(HOSTS_FILE, {}) or {}) if c["hosts"] is None or not c["self"] else {}
     import socket
-    return cfg.get("self") or socket.gethostname().split(".")[0], cfg.get("hosts") or {}
+    me = c["self"] or legacy.get("self") or socket.gethostname().split(".")[0]
+    return me, (c["hosts"] if c["hosts"] is not None else legacy.get("hosts") or {})
 
 
 def muster_machine():
@@ -3314,7 +3446,7 @@ def qualified(name):
 def ssh_argv(host, args, connect_timeout=6):
     _, hosts = hosts_config()
     if host not in hosts:
-        die("unknown host %r: add it to %s" % (host, HOSTS_FILE))
+        die("unknown host %r: add it to %s" % (host, hosts_file()))
     cmd = "%s exec rex-agent %s" % (REMOTE_PATH, " ".join(shlex.quote(x) for x in args))
     return ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=%d" % connect_timeout,
             hosts[host]["ssh"], cmd]
@@ -3347,6 +3479,8 @@ def share_root():
     env = os.environ.get("REX_AGENT_SHARE")
     if env:
         return env
+    if config()["share_root"]:
+        return os.path.expanduser(config()["share_root"])
     # Inside the worktree root, which Claude Code already trusts: a folder outside it makes
     # --add-dir ask "Is this a directory you trust?" in every worker (tested 2026-11-23).
     # wt-prune skips it (it holds no git worktrees).
@@ -3994,14 +4128,33 @@ def cmd_send(a):
     print("sent to %s" % note)
 
 
+def cmd_config(a):
+    """The settings in force and the file they came from (`rex-agent config`)."""
+    cfg = config()
+    me, hosts = hosts_config()
+    wt = worktree_root()
+    out = {"file": _CONFIG[0], "settings": cfg,
+           "in_force": {"worktrees": (os.path.join(wt, "<repo>", "<name>") if wt
+                                      else "<repo>/.claude/worktrees/<name>"),
+                        "share": share_root(), "self": me, "hosts": hosts,
+                        "hosts_from": hosts_file() if hosts else None,
+                        "roles": roles(), "runs": RUNS}}
+    print(json.dumps(out, indent=2))
+
+
 def cmd_models(a):
     import textwrap
-    roles = []
-    for k, r in ROLES.items():
+    rows = []
+    for k, r in roles().items():
         head = "  %-6s %s, effort %s: " % (k, r["model"], r["effort"])
-        roles.append(textwrap.fill(r["use"], width=98, initial_indent=head,
-                                   subsequent_indent=" " * 9))
-    print(MODEL_GUIDE.format(roles="\n".join(roles)))
+        rows.append(textwrap.fill(r.get("use") or "-", width=98, initial_indent=head,
+                                  subsequent_indent=" " * 9))
+    me = config()["model_effort"]
+    efforts = ("Without --effort (model_effort in the config): " + ", ".join(
+        "%s %s" % kv for kv in me.items()) + "." if me else
+        "Without --effort, a worker runs at Claude Code's own default effort (set model_effort "
+        "in the config to change it).")
+    print(MODEL_GUIDE.format(roles="\n".join(rows), efforts=efforts))
 
 
 def cmd_tell(a):
@@ -4134,7 +4287,7 @@ def cmd_peers(a):
     hooks_dir = os.environ.get("REX_AGENT_AGY_HOOKS")
     if hooks_dir and not a.local:
         sandboxed = (any(_looks_sandbox_blocked(err) for _, err in unreachable)
-                     or not os.access(HOSTS_FILE, os.R_OK)
+                     or not os.access(hosts_file(), os.R_OK)
                      or rex("ls", "--json", check=False).returncode != 0)
         if sandboxed:
             cache = read_json(os.path.join(hooks_dir, "peers-cache.json"), {}) or {}
@@ -5730,26 +5883,28 @@ def main():
     s.add_argument("--name", "-n")
     s.add_argument("--cwd", "-c", help="working directory (default: current)")
     s.add_argument("--worktree", "-w", action="store_true",
-                   help="run in a new git worktree: <root>/<repo>/<name> on the external SSD "
-                        "(REX_AGENT_WORKTREE_ROOT, default %s) when mounted, else "
-                        "<repo>/.claude/worktrees/<name>" % DEFAULT_WORKTREE_ROOT)
+                   help="run in a new git worktree: <root>/<repo>/<name> when the config's "
+                        "worktree_root (or REX_AGENT_WORKTREE_ROOT) is set and available, else "
+                        "<repo>/.claude/worktrees/<name>")
     s.add_argument("--in-repo", action="store_true",
-                   help="with --worktree: put it in <repo>/.claude/worktrees even if the SSD is mounted")
+                   help="with --worktree: put it in <repo>/.claude/worktrees even if a worktree "
+                        "root is set")
     s.add_argument("--branch", help="worktree branch (default agent/<name>)")
     s.add_argument("--base", help="commit to branch from (default HEAD)")
     s.add_argument("--seed-from", metavar="BRANCH",
                    help="with --worktree: copy the warm build from this branch's worktree "
-                        "(default: the sibling worktree on the same volume built most recently)")
+                        "(default, with seed_builds on in the config: the sibling worktree on the "
+                        "same volume built most recently)")
     s.add_argument("--no-seed", action="store_true",
                    help="with --worktree: start with no build output (a cold build)")
     s.add_argument("--split", action="store_true", help="split beside a pane instead of a new tab")
     s.add_argument("--direction", default="right", choices=["right", "left", "above", "below"])
     s.add_argument("--block", "-b", help="pane to split beside (default $REX_BLOCK)")
     s.add_argument("--session", "-s", help="Rex session (default $REX_SESSION)")
-    s.add_argument("--role", choices=sorted(ROLES),
+    s.add_argument("--role", choices=sorted(roles()),
                    help="use-case preset: model + effort (see `rex-agent models`)")
     s.add_argument("--model", help="opus, sonnet, haiku, fable or a full model id (Codex: -m)")
-    s.add_argument("--effort", choices=["low", "medium", "high", "xhigh", "max"],
+    s.add_argument("--effort", choices=list(EFFORTS),
                    help="reasoning effort (Codex: model_reasoning_effort, up to xhigh)")
     s.add_argument("--permission-mode")
     s.add_argument("--autocompact", help="auto-compact window, e.g. 200k")
@@ -5810,6 +5965,10 @@ def main():
 
     mo = sub.add_parser("models", help="which Claude model and effort suit which work (--role presets)")
     mo.set_defaults(fn=cmd_models)
+
+    cf = sub.add_parser("config", help="print the settings in force (from ~/.config/rex-agent/"
+                        "config.toml or the defaults) as JSON")
+    cf.set_defaults(fn=cmd_config)
 
     pe = sub.add_parser("peers", help="list who `tell` can reach: workers, Claude sessions, "
                         "Codex threads")
@@ -5879,14 +6038,15 @@ def main():
     wc.set_defaults(fn=cmd_wt_create)
     wr = sub.add_parser("wt-remove", help=argparse.SUPPRESS)  # Claude Code WorktreeRemove hook
     wr.set_defaults(fn=cmd_wt_remove)
-    wp = sub.add_parser("wt-prune", help="remove finished Claude Code subagent worktrees on the "
-                        "SSD that hold nothing unmerged (clean, merged, idle)")
-    wp.add_argument("--repo", help="main checkout to prune (default: every repo on the SSD)")
+    wp = sub.add_parser("wt-prune", help="remove finished Claude Code subagent worktrees under "
+                        "the worktree root that hold nothing unmerged (clean, merged, idle)")
+    wp.add_argument("--repo", help="main checkout to prune (default: every repo under the root)")
     wp.add_argument("--idle-hours", type=float, default=24)
     wp.add_argument("--dry-run", "-n", action="store_true")
     wp.set_defaults(fn=cmd_wt_prune)
-    bdp = sub.add_parser("build-dirs", help="list Cargo build folders on the SSD and the project "
-                         "each belongs to; --prune removes orphans (project moved or deleted)")
+    bdp = sub.add_parser("build-dirs", help="list the Cargo build folders under the config's "
+                         "build_dirs and the project each belongs to; --prune removes orphans "
+                         "(project moved or deleted)")
     bdp.add_argument("--prune", action="store_true",
                      help="remove orphan folders idle at least --idle-days")
     bdp.add_argument("--idle-days", type=float, default=7)
