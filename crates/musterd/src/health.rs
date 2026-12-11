@@ -7,11 +7,12 @@
 //! subscription names `health`, one per agent (docs/notices.md, "Health notices"). The
 //! notices go through the notifier's write, so they are pushed like any other.
 //!
-//! A level counts once two passes in a row have found it, so a check judged at one
-//! instant, such as a database read that just missed its 500 ms, can't send a notice a
-//! minute. The level last told of each check lives in memory, and every check starts at
-//! `ok`: after a start, the second pass tells of each check that both found at one other
-//! level. A check a pass doesn't run keeps its level.
+//! A worse level is told once two of the last three passes found it or worse, and a better
+//! one once two passes in a row found it or better. So a check judged at one instant, such
+//! as a database read that just missed its 500 ms, can't send a notice a minute: one pass
+//! that is off tells no one, and a check that flaps is told of the worse level and stays
+//! there. The level last told of each check, and what its last passes found, live in
+//! memory, and every check starts at `ok`. A check a pass doesn't run keeps both.
 //!
 //! A change that can't be written, because the database is what failed, is kept in memory,
 //! up to 200 of them, and written by a later pass. The store writes a notice
@@ -32,9 +33,6 @@ use crate::{AppState, doctor};
 
 /// How often the checks run.
 pub const EVERY: Duration = Duration::from_secs(60);
-
-/// The passes in a row that must find a check at a new level before the change is told.
-const HELD: u32 = 2;
 
 /// The most changes kept while they can't be written; the oldest go first.
 const MOST_UNSENT: usize = 200;
@@ -62,42 +60,66 @@ struct Watch {
     unsent: VecDeque<(HealthChange, Timestamp)>,
 }
 
-/// One check's level as its subscribers know it, and what the passes since have found.
-#[derive(Debug, Clone, Copy)]
+/// One check's level as its subscribers know it, and what its last passes found.
+#[derive(Debug)]
 struct Levels {
     /// The level last told; `ok` before any change.
     told: HealthLevel,
-    /// Another level, and how many passes in a row have found it.
-    found: Option<(HealthLevel, u32)>,
+    /// The level and detail each of the last three passes that ran the check found, the
+    /// newest last.
+    passes: [Option<(HealthLevel, String)>; 3],
 }
 
 impl Default for Levels {
     fn default() -> Self {
         Self {
             told: HealthLevel::Ok,
-            found: None,
+            passes: [None, None, None],
         }
     }
 }
 
 impl Levels {
-    /// Records the level a pass found, and answers the level left when this pass makes it
-    /// the check's level.
-    fn find(&mut self, level: HealthLevel) -> Option<HealthLevel> {
-        if level == self.told {
-            self.found = None;
-            return None;
-        }
-        let passes = match self.found {
-            Some((found, passes)) if found == level => passes + 1,
-            _ => 1,
-        };
-        if passes < HELD {
-            self.found = Some((level, passes));
-            return None;
-        }
-        self.found = None;
-        Some(core::mem::replace(&mut self.told, level))
+    /// Records what a pass found, and answers the change to tell of now, if there is one:
+    ///
+    /// - to a worse level, the worst that two of the last three passes found, or found
+    ///   worse than;
+    /// - to a better one, when the last two passes both found it or better: the worse of
+    ///   what they found.
+    ///
+    /// The change's detail is that of the newest pass that found its level.
+    fn find(&mut self, check: &str, level: HealthLevel, detail: &str) -> Option<HealthChange> {
+        let [_, older, previous] = core::mem::take(&mut self.passes);
+        self.passes = [older, previous, Some((level, detail.to_owned()))];
+        let found = self
+            .passes
+            .each_ref()
+            .map(|pass| pass.as_ref().map(|(level, _)| *level));
+        let [_, previous, _] = found;
+        // The middle of three is the worst level that two of them reached. A pass not made
+        // yet sorts below `ok`.
+        let mut sorted = found;
+        sorted.sort_unstable();
+        let [_, twice_in_three, _] = sorted;
+        let new = twice_in_three
+            .filter(|worse| *worse > self.told)
+            .or_else(|| {
+                previous
+                    .map(|previous| previous.max(level))
+                    .filter(|better| *better < self.told)
+            })?;
+        let (_, detail) = self
+            .passes
+            .iter()
+            .rev()
+            .flatten()
+            .find(|(l, _)| *l == new)?;
+        Some(HealthChange {
+            check: check.to_owned(),
+            level: new,
+            detail: detail.clone(),
+            was: core::mem::replace(&mut self.told, new),
+        })
     }
 }
 
@@ -112,7 +134,7 @@ impl Watch {
         self.send(state).await;
     }
 
-    /// Records the levels a pass found at `at`, and keeps each change that now holds, to be
+    /// Records the levels a pass found at `at`, and keeps each change to tell of, to be
     /// sent.
     fn observe(&mut self, checks: &[CheckResult], at: Timestamp) {
         for result in checks {
@@ -124,18 +146,13 @@ impl Watch {
                 CheckLevel::Warn => HealthLevel::Warn,
                 CheckLevel::Fail => HealthLevel::Fail,
             };
-            let Some(was) = self.levels.entry(check.clone()).or_default().find(level) else {
+            let levels = self.levels.entry(check.clone()).or_default();
+            let Some(change) = levels.find(&check, level, &result.detail) else {
                 continue;
             };
             if self.unsent.len() == MOST_UNSENT {
                 self.unsent.pop_front();
             }
-            let change = HealthChange {
-                check,
-                level,
-                was,
-                detail: result.detail.clone(),
-            };
             self.unsent.push_back((change, at));
         }
     }

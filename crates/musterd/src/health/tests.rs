@@ -119,7 +119,7 @@ impl Fx {
         doctor::checks(&self.state, doctor::read_unread(&self.state)).await
     }
 
-    /// Two passes that both found `checks`: enough for a level to hold.
+    /// Two passes that both found `checks`: enough for any change to be told.
     async fn held(&self, watch: &mut Watch, checks: &[(DoctorCheck, CheckLevel)]) {
         self.pass(watch, checks).await;
         self.pass(watch, checks).await;
@@ -133,7 +133,7 @@ impl Fx {
             .map(|&(check, level)| CheckResult {
                 check: check.into(),
                 level,
-                detail: "p95 22 s (120 notices)".to_owned(),
+                detail: format!("found {level:?}"),
             })
             .collect();
         watch.observe(&results, self.clock.now());
@@ -197,25 +197,95 @@ async fn each_change_of_level_is_told_once_recovery_included() {
     );
 }
 
-/// A check that changes level every pass tells no one, in either direction.
+/// What `mac:op` is told when `notifier_lag` is found at `levels`, a pass a minute.
+async fn told_of(levels: &[CheckLevel]) -> Vec<(String, HealthLevel, HealthLevel)> {
+    let mut fx = Fx::new();
+    fx.watch_health("mac:op", None).await;
+    lag_passes(&fx, &mut Watch::default(), levels).await;
+    fx.changes("mac:op").await
+}
+
 #[tokio::test]
-async fn a_level_that_doesnt_hold_for_two_passes_is_not_told() {
-    use CheckLevel::{Fail, Ok, Warn};
+async fn a_check_flapping_between_warn_and_ok_is_told_of_the_warn_once() {
+    use CheckLevel::{Ok, Warn};
+    let warned = [lag(HealthLevel::Warn, HealthLevel::Ok)];
+    assert_eq!(told_of(&[Warn, Ok]).await, [], "one warn so far");
+    assert_eq!(told_of(&[Warn, Ok, Warn]).await, warned);
+    let flapping = [Warn, Ok, Warn, Ok, Warn, Ok, Warn, Ok, Warn, Ok];
+    assert_eq!(told_of(&flapping).await, warned);
+}
+
+/// It is never `ok`, so it is told of the `warn` both passes reached, then of the `fail`
+/// that two of three found, and of nothing more. Each notice's detail is from a pass that
+/// found the level it tells of.
+#[tokio::test]
+async fn a_check_flapping_between_warn_and_fail_is_told_of_each_once() {
+    use CheckLevel::{Fail, Warn};
     let mut fx = Fx::new();
     fx.watch_health("mac:op", None).await;
     let mut watch = Watch::default();
-    lag_passes(&fx, &mut watch, &[Warn, Ok, Warn, Ok, Fail, Ok, Warn, Fail]).await;
-    assert_eq!(fx.changes("mac:op").await, []);
-    // Told of a warn, it hears nothing of a single pass that was ok, or that failed.
+    lag_passes(&fx, &mut watch, &[Warn, Fail]).await;
+    assert_eq!(
+        fx.changes("mac:op").await,
+        [lag(HealthLevel::Warn, HealthLevel::Ok)]
+    );
     lag_passes(
         &fx,
         &mut watch,
-        &[Warn, Warn, Ok, Warn, Fail, Warn, Ok, Warn],
+        &[Warn, Fail, Warn, Fail, Warn, Fail, Warn, Fail],
     )
     .await;
     assert_eq!(
         fx.changes("mac:op").await,
+        [
+            lag(HealthLevel::Warn, HealthLevel::Ok),
+            lag(HealthLevel::Fail, HealthLevel::Warn),
+        ]
+    );
+    let details: Vec<_> = fx
+        .inbox("mac:op")
+        .await
+        .into_iter()
+        .map(|n| n.health.unwrap().detail)
+        .collect();
+    assert_eq!(details, ["found Warn", "found Fail"]);
+}
+
+#[tokio::test]
+async fn one_pass_that_is_off_tells_no_one() {
+    use CheckLevel::{Fail, Ok, Warn};
+    // A spike on an `ok` check, the first pass after a start included, and two spikes with
+    // two good passes between them.
+    assert_eq!(told_of(&[Fail, Ok, Ok]).await, []);
+    assert_eq!(told_of(&[Ok, Ok, Warn, Ok, Ok, Fail, Ok, Ok]).await, []);
+    // A spike, or a dip, on a check told of as `warn`.
+    assert_eq!(
+        told_of(&[Warn, Warn, Fail, Warn, Warn, Ok, Warn, Warn]).await,
         [lag(HealthLevel::Warn, HealthLevel::Ok)]
+    );
+}
+
+/// A better level takes two passes in a row at it or better: a check flapping between
+/// `warn` and `ok` after a `fail` has got as far as `warn`.
+#[tokio::test]
+async fn a_recovery_is_told_once_two_passes_in_a_row_find_it() {
+    use CheckLevel::{Fail, Ok, Warn};
+    let failed = lag(HealthLevel::Fail, HealthLevel::Ok);
+    assert_eq!(
+        told_of(&[Fail, Fail, Ok, Fail, Ok, Fail]).await,
+        std::slice::from_ref(&failed)
+    );
+    assert_eq!(
+        told_of(&[Fail, Fail, Ok, Ok, Ok]).await,
+        [failed.clone(), lag(HealthLevel::Ok, HealthLevel::Fail)]
+    );
+    assert_eq!(
+        told_of(&[Fail, Fail, Warn, Ok, Warn, Ok, Ok]).await,
+        [
+            failed,
+            lag(HealthLevel::Warn, HealthLevel::Fail),
+            lag(HealthLevel::Ok, HealthLevel::Warn),
+        ]
     );
 }
 
@@ -241,6 +311,12 @@ async fn a_restart_tells_of_each_check_that_isnt_ok_once() {
             lag(HealthLevel::Warn, HealthLevel::Ok),
         ]
     );
+    // And one that is flapping is told of again, at the third pass.
+    let mut flapping = Watch::default();
+    lag_passes(&fx, &mut flapping, &[CheckLevel::Warn, CheckLevel::Ok]).await;
+    assert_eq!(fx.changes("mac:op").await.len(), 2);
+    lag_passes(&fx, &mut flapping, &[CheckLevel::Warn]).await;
+    assert_eq!(fx.changes("mac:op").await.len(), 3);
 }
 
 #[tokio::test]
@@ -286,6 +362,53 @@ async fn a_change_that_cant_be_written_is_written_later_and_once() {
     assert!(watch.unsent.is_empty());
 }
 
+/// A check that flaps while nothing can be written is one change to write, not one a
+/// minute, and is written once the store answers.
+#[tokio::test]
+async fn a_check_flapping_while_nothing_can_be_written_keeps_one_change() {
+    use CheckLevel::{Ok, Warn};
+    let mut fx = Fx::new();
+    fx.watch_health("mac:op", None).await;
+    fx.store
+        .notice_faults
+        .lock()
+        .unwrap()
+        .extend([NoticeFault::Refused; 5]);
+    let mut watch = Watch::default();
+    lag_passes(&fx, &mut watch, &[Warn, Ok, Warn, Ok, Warn, Ok, Warn]).await;
+    assert_eq!(watch.unsent.len(), 1);
+    assert_eq!(fx.changes("mac:op").await, []);
+    lag_passes(&fx, &mut watch, &[Ok]).await;
+    assert_eq!(
+        fx.changes("mac:op").await,
+        [lag(HealthLevel::Warn, HealthLevel::Ok)]
+    );
+}
+
+#[test]
+fn past_200_unwritten_changes_the_oldest_are_dropped() {
+    let start: Timestamp = "2026-12-10T12:00:00Z".parse().unwrap();
+    let at = |pass: i64| start + SignedDuration::from_mins(pass);
+    let mut watch = Watch::default();
+    // Two passes at each level in turn: a change every second pass, 210 of them.
+    for pass in 0..420 {
+        let level = if pass % 4 < 2 {
+            CheckLevel::Warn
+        } else {
+            CheckLevel::Ok
+        };
+        let result = CheckResult {
+            check: DoctorCheck::NotifierLag.into(),
+            level,
+            detail: String::new(),
+        };
+        watch.observe(&[result], at(pass));
+    }
+    assert_eq!(watch.unsent.len(), 200);
+    assert_eq!(watch.unsent.front().map(|(_, at)| *at), Some(at(21)));
+    assert_eq!(watch.unsent.back().map(|(_, at)| *at), Some(at(419)));
+}
+
 #[tokio::test]
 async fn a_pass_reads_the_unread_inboxes_once() {
     let fx = Fx::new();
@@ -297,8 +420,8 @@ async fn a_pass_reads_the_unread_inboxes_once() {
     assert_eq!(reads, 1);
 }
 
-/// The timer keeps one level per check name, so a check listed twice in one pass would
-/// count its two passes in one.
+/// The timer keeps one history per check name, so a check listed twice in one pass would
+/// count as two passes.
 #[tokio::test]
 async fn each_check_is_listed_once_in_a_pass() {
     let fx = Fx::new();
