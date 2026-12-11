@@ -36,6 +36,10 @@ pub(crate) enum Counter {
     Deadline(&'static str),
     Renewal(&'static str),
     Expiry,
+    /// A notice written into an inbox, by kind (R4).
+    Notice(&'static str),
+    /// A recipient batch's push outcome, by target (`rex`, `webhook:<name>`) and result (R4).
+    Push(&'static str, &'static str),
     /// A write call, counted once however often it is retried.
     Write,
     /// A write attempt that ended in a commit conflict.
@@ -283,6 +287,32 @@ impl Metrics {
         }
     }
 
+    /// Counts notices written into inboxes (`muster_notices_total`).
+    pub(crate) fn notices_written(&self, kinds: impl IntoIterator<Item = &'static str>) {
+        let mut locked = self.history();
+        for kind in kinds {
+            locked.current.increment(Counter::Notice(kind), 1);
+        }
+    }
+
+    /// Counts one recipient batch's push outcome (`muster_pushes_total`).
+    pub(crate) fn pushed(&self, target: &'static str, result: &'static str) {
+        self.history()
+            .current
+            .increment(Counter::Push(target, result), 1);
+    }
+
+    /// The count of one counter since the start, for tests.
+    #[cfg(test)]
+    pub(crate) fn count(&self, key: Counter) -> u64 {
+        self.history()
+            .current
+            .counters
+            .get(&key)
+            .copied()
+            .unwrap_or(0)
+    }
+
     pub(crate) async fn observe_store<T>(self: &Arc<Self>, work: impl Future<Output = T>) -> T {
         let metrics = Arc::clone(self);
         with_observer(Arc::new(move |event| metrics.store_event(event)), work).await
@@ -440,6 +470,11 @@ fn write_counts(text: &mut String, counts: &Counts) {
                 format!(r#"{{result="{result}"}}"#),
             ),
             Counter::Expiry => ("muster_lease_expiries_total", String::new()),
+            Counter::Notice(kind) => ("muster_notices_total", format!(r#"{{kind="{kind}"}}"#)),
+            Counter::Push(target, result) => (
+                "muster_pushes_total",
+                format!(r#"{{target="{target}",result="{result}"}}"#),
+            ),
             Counter::Write | Counter::WriteConflict => continue,
         };
         if name != previous {

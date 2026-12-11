@@ -36,6 +36,10 @@ sha2.workspace = true
 subtle.workspace = true
 getrandom.workspace = true
 hex.workspace = true
+reqwest.workspace = true
+hmac.workspace = true
+url.workspace = true
+futures-util.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libproc.workspace = true
@@ -58,3 +62,7 @@ tempfile.workspace = true
 # and validates responses against its JSON Schema 2020-12 definitions.
 yaml_serde = "0.10.4"
 jsonschema = { version = "=0.63.2", default-features = false }
+# R4's push tests: a TLS stub with a self-signed certificate, which the client must refuse.
+rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "std"] }
+tokio-rustls = { version = "0.26.6", default-features = false }
+tracing.workspace = true
