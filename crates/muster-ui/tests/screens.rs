@@ -1106,7 +1106,7 @@ fn audit_waiting_needs_the_newest_note_since_the_claim_to_be_a_report() {
 fn audit_a_four_mib_report_names_no_pr_quickly_and_escapes_reach_no_cell() {
     let huge = format!(
         "{}\u{1b}[2J PR #\u{1b}[31m9",
-        "pr pr #x PR 1a pull request ".repeat(150_000)
+        "pr pr #x PR 1a pull request pull/x pull/1a ".repeat(150_000)
     );
     assert!(huge.len() > 4 << 20);
     let s = fixture_with(|v| {
@@ -1271,4 +1271,43 @@ fn a_wait_past_four_hours_is_quiet_again() {
             .unwrap_or_else(|| panic!("{task}'s edge"));
         assert_eq!(edge.fg, theme.cell(Ink::Warn), "{task}");
     }
+}
+
+/// The limit falls at exactly 4 h, a newer report starts it again, a lease that is
+/// ending or gone still wins past it, and the all-clear's receipt counts it.
+#[test]
+fn audit_the_waits_limit_is_exact_restarts_and_yields_to_the_lease() {
+    use muster_ui::model::WAITING_AT_MOST;
+    let s = fixture("needs-you");
+    let since = attention_of(&s, "mus-91").1.expect("k12 waits").since;
+    let limit = since + WAITING_AT_MOST;
+    let at_limit = answered_at(&s, limit);
+    assert_eq!(attention_of(&at_limit, "mus-91").0, Attention::Quiet);
+
+    // A newer report: the wait is measured from it, and the older note still names
+    // the pull request.
+    let again = fixture_with(|v| {
+        notes_of(v, "mus-91").push(serde_json::json!({
+            "task": "mus-91", "author": "debian:k12-agents", "kind": "report",
+            "body": "still waiting", "created_at": "2026-12-08T19:00:00.000000000Z"
+        }));
+    });
+    let (attention, waiting) = attention_of(&answered_at(&again, limit), "mus-91");
+    assert_eq!(attention, Attention::Waiting);
+    assert_eq!(waiting.map(|w| (w.long, w.pr)), Some((false, Some(72))));
+
+    for (left, want) in [(60, Attention::LeaseEnding), (-60, Attention::Expired)] {
+        let mut s = at_limit.clone();
+        for c in s.tasks.iter_mut().filter_map(|t| t.claim.as_mut()) {
+            c.lease_until = limit + jiff::SignedDuration::from_secs(left);
+        }
+        assert_eq!(attention_of(&s, "mus-91").0, want);
+    }
+
+    // 4 h on, every wait in the all-clear is past the limit: each claim is quiet.
+    let calm = fixture("all-clear");
+    let late = answered_at(&calm, calm.taken_at + WAITING_AT_MOST);
+    let claims = Model::new(&late, late.taken_at, TimeZone::UTC).strips.len();
+    let page = text(&late, Screen::Overview, 200, 60);
+    assert!(page.contains(&format!("{claims} quiet > 30m")), "{page}");
 }
