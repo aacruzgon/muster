@@ -20,7 +20,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::os::unix::net::{UnixListener as StdUnixListener, UnixStream as StdUnixStream};
 use std::path::Path;
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{Duration, Instant};
@@ -38,6 +38,7 @@ use muster_store::{
 };
 use muster_testkit::net::RefusingPort;
 use muster_testkit::proxy::{FaultProxy, Request as ProxyRequest};
+use muster_testkit::sandbox::Sandbox;
 use muster_testkit::surreal::{DATABASE, Login, NAMESPACE, ScratchServer, Storage};
 use musterd::auth::{Auth, FixedPeers, MachineTokens, TokenHash, UserId};
 use musterd::config::Config;
@@ -304,13 +305,12 @@ fn run_musterd(database_url: &str, password: &str) -> (ExitStatus, String) {
     let credentials = dir.path().join("credentials");
     std::fs::create_dir(&credentials).unwrap();
     std::fs::write(credentials.join("musterd.pass"), format!("{password}\n")).unwrap();
-    let runtime = dir.path().join("run");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_musterd"))
+    let mut child = Sandbox::new(dir.path())
+        .command(env!("CARGO_BIN_EXE_musterd"))
         .arg("--config")
         .arg(&config)
         .arg("serve")
         .env("CREDENTIALS_DIRECTORY", &credentials)
-        .env("XDG_RUNTIME_DIR", &runtime)
         .env("RUST_LOG", "info")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -810,10 +810,8 @@ fn peer_check_local_starts_with_no_token_and_accepts_the_first_one_rotated() {
             assert!(!tokens_path.parent().unwrap().exists());
             let bind = SocketAddr::from((Ipv4Addr::LOCALHOST, block_port()));
             let config = dir.path().join("musterd.toml");
-            let api_socket = dir.path().join("api/muster.sock");
-            // Without it, Linux uses `/run/user/<uid>`, where a deployed `musterd` of the
-            // same user keeps its admin socket.
-            let runtime_dir = dir.path().join(".local/run");
+            let sandbox = Sandbox::new(dir.path());
+            let api_socket = sandbox.home().join("api/muster.sock");
             let settings = config_text(bind, &url, &tokens_path).replace(
                 r#"allowed_peers = ["acruzdebian"]"#,
                 "peer_check = \"local\"\nsocket = \"~/api/muster.sock\"",
@@ -824,13 +822,12 @@ fn peer_check_local_starts_with_no_token_and_accepts_the_first_one_rotated() {
             std::fs::write(credentials.join("musterd.pass"), format!("{password}\n")).unwrap();
 
             let mut child = ChildGuard(
-                Command::new(env!("CARGO_BIN_EXE_musterd"))
+                sandbox
+                    .command(env!("CARGO_BIN_EXE_musterd"))
                     .arg("--config")
                     .arg(&config)
                     .arg("serve")
                     .env("CREDENTIALS_DIRECTORY", &credentials)
-                    .env("XDG_RUNTIME_DIR", &runtime_dir)
-                    .env("HOME", dir.path())
                     .env("RUST_LOG", "info")
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
@@ -840,22 +837,14 @@ fn peer_check_local_starts_with_no_token_and_accepts_the_first_one_rotated() {
             );
 
             wait_until_ready(bind, &mut child);
-            let admin_dir = runtime_dir.join("musterd");
+            let admin_dir = sandbox.runtime_dir().join("musterd");
             assert_eq!(std::fs::metadata(admin_dir).unwrap().mode() & 0o777, 0o700);
             assert!(
                 !tokens_path.exists(),
                 "starting with no token file writes none until the first rotation"
             );
 
-            let rotate = Command::new(env!("CARGO_BIN_EXE_musterd"))
-                .arg("--config")
-                .arg(&config)
-                .args(["admin", "token", "rotate", "debian"])
-                .env("XDG_RUNTIME_DIR", &runtime_dir)
-                .env("HOME", dir.path())
-                .stdin(Stdio::null())
-                .output()
-                .unwrap();
+            let rotate = run_admin_cli(&config, &sandbox, &["admin", "token", "rotate", "debian"]);
             let stderr = String::from_utf8_lossy(&rotate.stderr);
             assert!(rotate.status.success(), "{stderr}");
             let stdout = String::from_utf8(rotate.stdout).unwrap();
@@ -912,14 +901,13 @@ fn an_invalid_existing_token_file_still_prevents_startup() {
     let credentials = dir.path().join("credentials");
     std::fs::create_dir(&credentials).unwrap();
     std::fs::write(credentials.join("musterd.pass"), "secret\n").unwrap();
-    let runtime_dir = dir.path().join("run");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_musterd"))
+    let output = Sandbox::new(dir.path())
+        .command(env!("CARGO_BIN_EXE_musterd"))
         .arg("--config")
         .arg(&config)
         .arg("serve")
         .env("CREDENTIALS_DIRECTORY", &credentials)
-        .env("XDG_RUNTIME_DIR", &runtime_dir)
         .stdin(Stdio::null())
         .output()
         .unwrap();
@@ -946,14 +934,13 @@ fn musterd_serve_refuses_invalid_password_files_before_connecting() {
         let credentials = dir.path().join("credentials");
         std::fs::create_dir(&credentials).unwrap();
         std::fs::write(credentials.join("musterd.pass"), contents).unwrap();
-        let runtime_dir = dir.path().join("run");
 
-        let output = Command::new(env!("CARGO_BIN_EXE_musterd"))
+        let output = Sandbox::new(dir.path())
+            .command(env!("CARGO_BIN_EXE_musterd"))
             .arg("--config")
             .arg(&config)
             .arg("serve")
             .env("CREDENTIALS_DIRECTORY", &credentials)
-            .env("XDG_RUNTIME_DIR", &runtime_dir)
             .stdin(Stdio::null())
             .output()
             .unwrap();
@@ -987,23 +974,15 @@ fn wait_for_admin_socket(socket_path: &Path, child: &mut ChildGuard) {
     }
 }
 
-fn run_admin_cli(
-    config: &Path,
-    runtime_dir: &Path,
-    home_dir: Option<&Path>,
-    args: &[&str],
-) -> std::process::Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_musterd"));
-    command
+fn run_admin_cli(config: &Path, sandbox: &Sandbox, args: &[&str]) -> std::process::Output {
+    sandbox
+        .command(env!("CARGO_BIN_EXE_musterd"))
         .arg("--config")
         .arg(config)
         .args(args)
-        .env("XDG_RUNTIME_DIR", runtime_dir)
-        .stdin(Stdio::null());
-    if let Some(home) = home_dir {
-        command.env("HOME", home);
-    }
-    command.output().unwrap()
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
 }
 
 fn wait_for_tcp_listener(bind: SocketAddr, child: &mut ChildGuard) {
@@ -1082,23 +1061,21 @@ fn during_a_slow_start_migrate_is_refused_and_socket_commands_answer_starting() 
         let credentials = dir.path().join("credentials");
         std::fs::create_dir(&credentials).unwrap();
         std::fs::write(credentials.join("musterd.pass"), format!("{musterd_pw}\n")).unwrap();
-        let runtime_dir = dir.path().join("run");
-        let home_dir = dir.path().join("home");
-        std::fs::create_dir(&home_dir).unwrap();
+        let sandbox = Sandbox::new(dir.path());
 
         // Leave a stale socket behind: musterd must replace it before connecting.
-        let socket_path = runtime_dir.join("musterd/admin.sock");
+        let socket_path = sandbox.admin_socket();
         std::fs::create_dir_all(socket_path.parent().unwrap()).unwrap();
         drop(StdUnixListener::bind(&socket_path).unwrap());
         assert!(socket_path.exists());
 
         let mut child = ChildGuard(
-            Command::new(env!("CARGO_BIN_EXE_musterd"))
+            sandbox
+                .command(env!("CARGO_BIN_EXE_musterd"))
                 .arg("--config")
                 .arg(&config)
                 .arg("serve")
                 .env("CREDENTIALS_DIRECTORY", &credentials)
-                .env("XDG_RUNTIME_DIR", &runtime_dir)
                 .env("RUST_LOG", "info")
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -1117,13 +1094,13 @@ fn during_a_slow_start_migrate_is_refused_and_socket_commands_answer_starting() 
 
         // Commands needing musterd stopped see it running (exit 1); socket commands get
         // exit 6 ("starting") without touching exports or machine-tokens.toml.
-        let (cfg, run, home) = (config.clone(), runtime_dir.clone(), home_dir.clone());
+        let (cfg, run) = (config.clone(), sandbox.clone());
         tokio::task::spawn_blocking(move || {
             for args in [
                 &["admin", "migrate"][..],
                 &["admin", "expire-all", "--direct"][..],
             ] {
-                let output = run_admin_cli(&cfg, &run, Some(&home), args);
+                let output = run_admin_cli(&cfg, &run, args);
                 let stderr = String::from_utf8_lossy(&output.stderr);
                 assert_eq!(output.status.code(), Some(1), "{stderr}");
                 assert!(stderr.contains("stop `musterd` first"), "{stderr}");
@@ -1132,7 +1109,7 @@ fn during_a_slow_start_migrate_is_refused_and_socket_commands_answer_starting() 
                 &["admin", "expire-all"][..],
                 &["admin", "token", "rotate", "debian"][..],
             ] {
-                let output = run_admin_cli(&cfg, &run, None, args);
+                let output = run_admin_cli(&cfg, &run, args);
                 let stderr = String::from_utf8_lossy(&output.stderr);
                 assert_eq!(output.status.code(), Some(6), "{stderr}");
                 assert!(stderr.contains("starting"), "{stderr}");
@@ -1140,16 +1117,16 @@ fn during_a_slow_start_migrate_is_refused_and_socket_commands_answer_starting() 
         })
         .await
         .unwrap();
-        assert!(!home_dir.join(".local/share/muster/exports").exists());
+        assert!(!sandbox.home().join(".local/share/muster/exports").exists());
         assert!(!tokens_path.exists());
 
         // Bring SurrealDB back: musterd finishes connecting and transitions the same
         // socket to ready so `token rotate` succeeds.
         server.restart().await.unwrap();
-        let (cfg, run) = (config.clone(), runtime_dir.clone());
+        let (cfg, run) = (config.clone(), sandbox.clone());
         child = tokio::task::spawn_blocking(move || {
             wait_for_tcp_listener(bind, &mut child);
-            let rotate = run_admin_cli(&cfg, &run, None, &["admin", "token", "rotate", "debian"]);
+            let rotate = run_admin_cli(&cfg, &run, &["admin", "token", "rotate", "debian"]);
             let stderr = String::from_utf8_lossy(&rotate.stderr);
             assert!(rotate.status.success(), "{stderr}");
             child
@@ -1178,8 +1155,8 @@ fn musterd_waits_for_a_running_migrate_before_serving() {
         let bind = SocketAddr::from((Ipv4Addr::LOCALHOST, block_port()));
         let config = dir.path().join("musterd.toml");
         let tokens = dir.path().join("machine-tokens.toml");
-        let runtime_dir = dir.path().join("run");
-        let socket_path = runtime_dir.join("musterd/admin.sock");
+        let sandbox = Sandbox::new(dir.path());
+        let socket_path = sandbox.admin_socket();
         let password = &server.muster_admin().unwrap().password;
         std::fs::write(dir.path().join("admin.pass"), format!("{password}\n")).unwrap();
         std::fs::write(
@@ -1187,13 +1164,12 @@ fn musterd_waits_for_a_running_migrate_before_serving() {
             config_text(bind, &format!("ws://{}", proxy.address()), &tokens),
         )
         .unwrap();
-        let mut migration = tokio::process::Command::new(env!("CARGO_BIN_EXE_musterd"));
+        let mut migration =
+            tokio::process::Command::from(sandbox.command(env!("CARGO_BIN_EXE_musterd")));
         let mut migration = migration
             .arg("--config")
             .arg(&config)
             .args(["admin", "migrate"])
-            .env("HOME", dir.path())
-            .env("XDG_RUNTIME_DIR", &runtime_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1229,12 +1205,12 @@ fn musterd_waits_for_a_running_migrate_before_serving() {
         std::fs::write(dir.path().join("musterd.pass"), format!("{password}\n")).unwrap();
         let log_path = dir.path().join("musterd.log");
         let mut child = ChildGuard(
-            Command::new(env!("CARGO_BIN_EXE_musterd"))
+            sandbox
+                .command(env!("CARGO_BIN_EXE_musterd"))
                 .arg("--config")
                 .arg(&config)
                 .arg("serve")
                 .env("CREDENTIALS_DIRECTORY", dir.path())
-                .env("XDG_RUNTIME_DIR", &runtime_dir)
                 .env("RUST_LOG", "info")
                 .stdin(Stdio::null())
                 .stderr(File::create(&log_path).unwrap())
@@ -1279,16 +1255,15 @@ fn a_second_musterd_waits_for_a_live_socket_before_connecting_to_surrealdb() {
         let credentials = dir.path().join("credentials");
         std::fs::create_dir(&credentials).unwrap();
         std::fs::write(credentials.join("musterd.pass"), format!("{password}\n")).unwrap();
-        let runtime_dir = dir.path().join("run");
-        let socket_path = runtime_dir.join("musterd/admin.sock");
+        let sandbox = Sandbox::new(dir.path());
+        let socket_path = sandbox.admin_socket();
         let serve = |config: &Path| {
-            let mut command = Command::new(env!("CARGO_BIN_EXE_musterd"));
+            let mut command = sandbox.command(env!("CARGO_BIN_EXE_musterd"));
             command
                 .arg("--config")
                 .arg(config)
                 .arg("serve")
                 .env("CREDENTIALS_DIRECTORY", &credentials)
-                .env("XDG_RUNTIME_DIR", &runtime_dir)
                 .env("RUST_LOG", "info")
                 .stdin(Stdio::null())
                 .stdout(Stdio::null());
@@ -1365,15 +1340,15 @@ fn a_failed_startup_removes_the_admin_socket_before_exiting() {
             let credentials = dir.path().join("credentials");
             std::fs::create_dir(&credentials).unwrap();
             std::fs::write(credentials.join("musterd.pass"), "wrong-password\n").unwrap();
-            let runtime_dir = dir.path().join("run");
-            let socket_path = runtime_dir.join("musterd/admin.sock");
+            let sandbox = Sandbox::new(dir.path());
+            let socket_path = sandbox.admin_socket();
 
-            let output = Command::new(env!("CARGO_BIN_EXE_musterd"))
+            let output = sandbox
+                .command(env!("CARGO_BIN_EXE_musterd"))
                 .arg("--config")
                 .arg(&config)
                 .arg("serve")
                 .env("CREDENTIALS_DIRECTORY", &credentials)
-                .env("XDG_RUNTIME_DIR", &runtime_dir)
                 .stdin(Stdio::null())
                 .output()
                 .unwrap();
