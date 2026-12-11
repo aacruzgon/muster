@@ -85,7 +85,12 @@ const TICK: Duration = Duration::from_millis(250);
 pub fn run(source: Source, options: Options) -> anyhow::Result<()> {
     let pane = Pane::enter()?;
     let inputs = term::reader();
-    let result = View::start(source, options, &inputs).and_then(|mut v| v.run(&inputs));
+    let mut view = View::start(source, options, &inputs)?;
+    let result = view.run(&inputs);
+    // An error leaves the same way a quit does: our images deleted, then the pane given
+    // back. The temporary files go when `view` drops, on a panic too.
+    view.close();
+    drop(view);
     drop(pane);
     result
 }
@@ -237,13 +242,17 @@ impl View {
                 dirty = false;
             }
         }
+        Ok(())
+    }
+
+    /// Deletes our images from the pane. A pane that can't be written any more has
+    /// nothing left to delete them from.
+    fn close(&mut self) {
         let mut out = String::new();
         self.images.clear(&mut out);
         let mut stdout = std::io::stdout().lock();
-        stdout.write_all(out.as_bytes())?;
-        stdout.flush()?;
-        self.images.tidy();
-        Ok(())
+        let _ = stdout.write_all(out.as_bytes());
+        let _ = stdout.flush();
     }
 
     /// Acts on a key; true when the screen changes.

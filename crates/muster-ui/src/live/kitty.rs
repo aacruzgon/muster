@@ -9,8 +9,12 @@
 //! `unsafe` ban rules out. On another host (a plain `ssh`), inline zlib (`t=d,o=z`).
 
 use std::collections::BTreeMap;
+use std::collections::hash_map::RandomState;
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::hash::BuildHasher as _;
+use std::io::Write as _;
+use std::os::unix::fs::OpenOptionsExt as _;
+use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -42,6 +46,7 @@ pub(crate) struct Images {
     shown: BTreeMap<Slot, (u32, u64)>,
     files: Vec<PathBuf>,
     seq: u64,
+    salt: u64,
 }
 
 impl Images {
@@ -53,6 +58,7 @@ impl Images {
             shown: BTreeMap::new(),
             files: Vec::new(),
             seq: 0,
+            salt: 0,
         }
     }
 
@@ -88,12 +94,18 @@ impl Images {
         match self.medium {
             Medium::TempFile => {
                 self.seq += 1;
+                if self.salt == 0 {
+                    // std's hasher keys are random per process: a name no other user
+                    // can guess, so none can take it first in a shared /tmp.
+                    self.salt = RandomState::new().hash_one(std::process::id()) | 1;
+                }
                 let path = std::env::temp_dir().join(format!(
-                    "tty-graphics-protocol-muster-ui-{}-{}.rgba",
+                    "tty-graphics-protocol-muster-ui-{}-{:016x}-{}.rgba",
                     std::process::id(),
+                    self.salt,
                     self.seq
                 ));
-                std::fs::write(&path, rgba)?;
+                write_new(&path, rgba)?;
                 let name = B64.encode(path.to_string_lossy().as_bytes());
                 let _ = write!(out, "\x1b_G{keys},t=t;{name}\x1b\\");
                 self.files.push(path);
@@ -155,6 +167,24 @@ impl Images {
     }
 }
 
+impl Drop for Images {
+    /// The files go on every way out, a panic or an error included, not only a quit.
+    fn drop(&mut self) {
+        self.tidy();
+    }
+}
+
+/// Writes `bytes` to a new file at `path`, readable by this user alone. A file or a
+/// link already there is an error, never followed or overwritten.
+fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(bytes)
+}
+
 /// The query that asks whether the terminal speaks kitty graphics: a 1×1 image by
 /// `a=q`, answered with `OK` or an error, followed by DA1, which every terminal
 /// answers, so a terminal without graphics is known by DA1 arriving alone.
@@ -162,7 +192,46 @@ pub(crate) const PROBE: &str = "\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c
 
 #[cfg(test)]
 mod tests {
-    use super::{Images, Medium};
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use super::{Images, Medium, write_new};
+
+    #[test]
+    fn a_temporary_image_is_private_and_never_follows_a_link() {
+        let dir = std::env::temp_dir().join(format!("muster-ui-kitty-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("victim");
+        std::fs::write(&target, b"keep").unwrap();
+        let link = dir.join("planted");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(write_new(&link, b"rgba").is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+        let fresh = dir.join("fresh.rgba");
+        let _ = std::fs::remove_file(&fresh);
+        write_new(&fresh, b"rgba").unwrap();
+        let mode = std::fs::metadata(&fresh).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn dropping_the_images_removes_the_files_the_terminal_left() {
+        let mut images = Images::new(Medium::TempFile);
+        let mut out = String::new();
+        images
+            .show(&mut out, (0, 0, 1, 1), 1, &[0; 16], 2, 2)
+            .unwrap();
+        let path = images.files[0].clone();
+        assert!(path.exists());
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(
+            name.starts_with("tty-graphics-protocol-muster-ui-"),
+            "{name}"
+        );
+        drop(images);
+        assert!(!path.exists());
+    }
 
     #[test]
     fn an_inline_image_is_chunked_and_the_last_chunk_ends_it() {
