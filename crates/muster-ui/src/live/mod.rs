@@ -689,22 +689,11 @@ impl View {
             screens::draw(screen, &model, &mut canvas);
         }
         if let Some((note, _)) = &self.note {
-            let y = size.rows.saturating_sub(1);
-            // Left of `at <address>`, which ends a cell from the edge.
             let address = match &self.opened {
                 Some((id, _)) => format!("@task/{id}"),
                 None => screen.address().to_owned(),
             };
-            let used = crate::canvas::width(note) + crate::canvas::width(&address) + 6;
-            let x = canvas
-                .width()
-                .saturating_sub(u16::try_from(used).unwrap_or(u16::MAX));
-            canvas.text(
-                x,
-                y,
-                note,
-                crate::canvas::Pen::new(Ink::Warn).on(Ink::Panel),
-            );
+            draw_note(&mut canvas, note, &address);
         }
         if let Some((x, y)) = self.hover
             && let Some((area, _)) = canvas.target_at(x, y).cloned()
@@ -786,9 +775,38 @@ impl View {
 /// The note that `ui.toml` couldn't give the style, and until when it shows.
 fn warning_note(warning: &str) -> (String, Instant) {
     (
-        format!("{warning}; vivid until c writes a good file"),
+        format!("{warning}; vivid until c, in a task, writes a good file"),
         Instant::now() + WARNING_FOR,
     )
+}
+
+/// The most rows a note takes above the key row when it doesn't fit in it.
+const NOTE_ROWS: usize = 4;
+
+/// Draws `note` in the key row, left of `at <address>`, which ends a cell from the
+/// edge; a note too long for that is wrapped onto the rows above the key row, on
+/// the key row's panel, so none of it is cut.
+fn draw_note(canvas: &mut Canvas, note: &str, address: &str) {
+    let pen = crate::canvas::Pen::new(Ink::Warn).on(Ink::Panel);
+    let (cols, rows) = (canvas.width(), canvas.height());
+    let key_row = rows.saturating_sub(1);
+    let used = crate::canvas::width(note) + crate::canvas::width(address) + 6;
+    if used <= usize::from(cols) {
+        let x = cols.saturating_sub(u16::try_from(used).unwrap_or(u16::MAX));
+        canvas.text(x, key_row, note, pen);
+        return;
+    }
+    let room = cols.saturating_sub(2);
+    let lines = crate::markdown::wrap_plain(note, room, NOTE_ROWS);
+    let n = u16::try_from(lines.len()).unwrap_or(0).min(key_row);
+    let top = key_row - n;
+    let area = Rect::new(0, top, cols, n);
+    canvas.unmark(area);
+    canvas.panel(area, Ink::Panel);
+    for (y, line) in (top..key_row).zip(&lines) {
+        canvas.text_in(0, y, &" ".repeat(usize::from(cols)), cols, pen);
+        canvas.text_in(1, y, line, room, pen);
+    }
 }
 
 /// The file `MUSTER_UI_TRACE` names, opened to append, if it names one that opens.
@@ -845,7 +863,7 @@ mod tests {
     use jiff::tz::TimeZone;
     use serde_json::Value;
 
-    use super::{Follow, Images, Medium, Step, View, warning_note};
+    use super::{Follow, Images, Medium, Step, View, draw_note, warning_note};
     use crate::live::term::PaneSize;
     use crate::theme::Style;
 
@@ -1112,6 +1130,43 @@ mod tests {
             crate::config::style(&path).expect("kept"),
             Some(Style::Vivid)
         );
+    }
+
+    #[test]
+    fn a_long_note_on_a_narrow_pane_is_wrapped_whole_above_the_key_row() {
+        let note = warning_note(
+            "/Users/someone/.config/muster/ui.toml isn't TOML: TOML parse error at line 1, column 9",
+        )
+        .0;
+        let text = |canvas: Canvas| {
+            let frame = canvas.finish();
+            (0..frame.cells.area.height)
+                .map(|y| {
+                    (0..frame.cells.area.width)
+                        .map(|x| frame.cells[(x, y)].symbol().to_owned())
+                        .collect::<String>()
+                        .trim()
+                        .to_owned()
+                })
+                .collect::<Vec<_>>()
+        };
+        for cols in [40, 60, 99, 200] {
+            let mut canvas = Canvas::new(cols, 20, Theme::new(Mode::Dark), Pixels::TextOnly);
+            draw_note(&mut canvas, &note, "@overview");
+            let shown = text(canvas).join(" ");
+            let words: Vec<&str> = shown.split_whitespace().collect();
+            let want: Vec<&str> = note.split_whitespace().collect();
+            assert!(
+                words.windows(want.len()).any(|w| w == want.as_slice()),
+                "{cols}: {shown}"
+            );
+        }
+        // On a wide pane it stays in the key row.
+        let mut canvas = Canvas::new(200, 20, Theme::new(Mode::Dark), Pixels::TextOnly);
+        draw_note(&mut canvas, &note, "@overview");
+        let rows = text(canvas);
+        assert!(rows[19].contains("in a task"), "{rows:?}");
+        assert!(rows[..19].iter().all(String::is_empty));
     }
 
     #[test]
