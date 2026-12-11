@@ -8,6 +8,7 @@ that Claude Code had never trusted (no answer was given: Up, then Esc, then the 
 | --- | --- |
 | `2.1.346-no-selected.txt` | As it first appears: "No, exit" first and selected, a repository section, "enter to confirm" in lower case |
 | `2.1.346-yes-selected.txt` | The same after one Down |
+| `2.1.346-no-repository.txt` | A folder in no git repository (captured by the audit of #232): no repository section, "Yes, I trust this folder" |
 | `2.1.346-wrapped.txt` | Long paths: the dialog drops its blank lines, both paths wrap at the pane's width, the repository path behind a `│` gutter |
 
 The `old-*` screens are reconstructions of the wording before 2.1.346, from what rex-agent's

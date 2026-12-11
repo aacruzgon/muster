@@ -583,6 +583,7 @@ TRUST_HEADERS = ("Accessing workspace:", "Adding a new directory:")
 TRUST_CONFIRM = "enter to confirm"  # compared in lower case: "Enter to confirm" before 2.1.346
 TRUST_REPO = "part of the repository at:"
 TRUST_WATCH_SECONDS = 120
+TRUST_UNREAD_SECONDS = 2  # how long a prompt must stay unreadable before it is reported
 
 
 def trust_prompt_on_screen(screen):
@@ -648,6 +649,8 @@ def parse_trust_prompt(screen):
         if not after:
             return None  # it names a repository this version can't find: don't guess
         repo = _wrapped_path(tail, after[0])
+    elif any("repository" in o.lower() for o in options if o.startswith("Yes")):
+        return None  # yes would trust a repository, but its section isn't on screen (mid-redraw)
     chosen = [o for l, o in zip(tail, options) if l.startswith("❯")]
     return path, repo, (chosen[-1].strip() if chosen else "")
 
@@ -711,6 +714,7 @@ def cmd_trust_watch(a):
     start = time.time()
     deadline = start + TRUST_WATCH_SECONDS
     reported = set()
+    unread_since = None  # when the screen began to show a trust prompt this version can't read
     # Wakes on any event from the worker's pane (it starts, draws, reports a status) and
     # reads the screen at least every 3 s; it stops once the worker is past its start.
     feed = EventFeed([meta.get("session")])
@@ -729,10 +733,13 @@ def cmd_trust_watch(a):
             log("the worker took its first prompt; no trust prompt left to answer")
             break
         found = parse_trust_prompt(p.stdout)
+        unread = not found and trust_prompt_on_screen(p.stdout)
+        unread_since = (unread_since or time.time()) if unread else None
         if not found:
-            if trust_prompt_on_screen(p.stdout) and "unread" not in reported:
-                # A trust prompt this version can't read (the wording changed again): never
-                # guess at it, show the orchestrator.
+            # A trust prompt this version can't read (the wording changed again): never guess
+            # at it, show the orchestrator; but not a screen caught while Claude Code redraws it.
+            if unread and "unread" not in reported and \
+                    time.time() - unread_since >= TRUST_UNREAD_SECONDS:
                 reported.add("unread")
                 write_atomic(os.path.join(d, "trust-screen.txt"), p.stdout)
                 log("left alone: a trust prompt this version can't read (screen in trust-screen.txt)")
@@ -757,8 +764,9 @@ def cmd_trust_watch(a):
                                                                ", ".join(own_folders(meta))))
             time.sleep(3)
             continue
+        noyes = ("noyes", path, repo)
         for _ in range(3):  # move the cursor down onto the "Yes" option
-            if trust_choice_is_yes(choice):
+            if trust_choice_is_yes(choice) or noyes in reported:
                 break
             rex("send-key", "-s", meta["session"], "-b", meta["block"], "down", check=False)
             time.sleep(0.4)
@@ -766,7 +774,13 @@ def cmd_trust_watch(a):
                                            "--trim", check=False).stdout)
             choice = again[2] if again and again[:2] == (path, repo) else ""
         if not trust_choice_is_yes(choice):
-            log("could not select Yes for %s; leaving it" % path)
+            if noyes not in reported:  # tried once: no more keys for this prompt
+                reported.add(noyes)
+                log("could not select Yes for %s; leaving it" % path)
+                push_to_orchestrator(d, meta, "[rex-agent] worker %s is waiting at a folder trust "
+                                     "prompt for %s, and rex-agent couldn't select its \"Yes\" "
+                                     "option. Answer it in its tab (Enter or Esc on \"No, exit\" "
+                                     "ends the worker), or close the worker." % (a.name, path))
             time.sleep(3)
             continue
         rex("send-key", "-s", meta["session"], "-b", meta["block"], "enter", check=False)
