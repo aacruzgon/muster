@@ -457,6 +457,8 @@ struct TableDefinition {
     table: String,
     /// Each field's `DEFINE FIELD`, by name.
     fields: BTreeMap<String, String>,
+    /// The named migrations listed, each as its field and the generation it was defined at.
+    migrations: BTreeSet<(String, String)>,
 }
 
 impl TableDefinition {
@@ -464,8 +466,36 @@ impl TableDefinition {
         Self {
             table,
             fields: object_strings(info, "fields"),
+            migrations: named_migrations(info),
         }
     }
+}
+
+/// The named migrations `INFO FOR TABLE` lists (`{"field": "inbox_read", "generation": 3,
+/// "name": "agent_inbox_read"}`), each as its field and its generation, written out.
+fn named_migrations(info: &Value) -> BTreeSet<(String, String)> {
+    let Value::Object(table) = info else {
+        return BTreeSet::new();
+    };
+    let Some(Value::Object(migrations)) = table.get("migrations") else {
+        return BTreeSet::new();
+    };
+    let Some(Value::Array(entries)) = migrations.get("migrations") else {
+        return BTreeSet::new();
+    };
+    entries.iter().filter_map(migration_key).collect()
+}
+
+/// A named migration's field and its generation, written out: what tells it from another of
+/// the same field.
+fn migration_key(entry: &Value) -> Option<(String, String)> {
+    let Value::Object(entry) = entry else {
+        return None;
+    };
+    let Some(Value::String(field)) = entry.get("field") else {
+        return None;
+    };
+    Some((field.clone(), format!("{:?}", entry.get("generation"))))
 }
 
 async fn definitions(conn: &Connection) -> Result<Definitions, MigrateError> {
@@ -494,6 +524,8 @@ enum Scope {
         /// Whether the table's definition or its set of fields differs from before: what
         /// starts the check for keys no definition declares.
         table: bool,
+        /// The named migrations listed now that weren't before ([`migration_key`]).
+        migrations: BTreeSet<(String, String)>,
     },
 }
 
@@ -512,6 +544,19 @@ impl Scope {
                 .map(|(name, _)| name.clone())
                 .collect(),
             table: before.table != now.table || !before.fields.keys().eq(now.fields.keys()),
+            migrations: now
+                .migrations
+                .difference(&before.migrations)
+                .cloned()
+                .collect(),
+        }
+    }
+
+    /// Whether a named migration (its [`migration_key`]) is this request's.
+    fn judges_migration(&self, key: &(String, String)) -> bool {
+        match self {
+            Self::Everything => true,
+            Self::Changed { migrations, .. } => migrations.contains(key),
         }
     }
 
@@ -689,10 +734,13 @@ enum Progress {
     Done,
     /// A named migration is still rewriting rows, or a check is still running.
     Running,
-    /// Nothing running, but a named migration's field isn't listed as guaranteed yet. 4.0.1
-    /// never lists it for a table with no rows (tested with R4's `0004_notices.surql` on an
-    /// empty `agent` table), where there is nothing to rewrite, so the runner looks for a row
-    /// before it waits.
+    /// Nothing running, but a named migration the request defined isn't listed as guaranteed
+    /// yet. 4.0.1 never lists it for a table with no rows (tested with R4's
+    /// `0004_notices.surql` on an empty `agent` table), where there is nothing to rewrite, so
+    /// the runner looks for a row before it waits. Nor does it list it once rows come later
+    /// (tested on 4.0.1: `inbox_read`, defined on an empty `agent`, stays unguaranteed after
+    /// agents are recorded and after a later `ALTER` of another field), so a named migration
+    /// of an earlier request is never waited for: that request's own wait covered it.
     Unguaranteed,
     /// A check finished with rows that don't fit: a field's verification, or the
     /// undeclared-key check (`field` is `None`).
@@ -803,14 +851,10 @@ fn rewrite_state(info: &Value, scope: &Scope) -> Progress {
         _ => true,
     };
     let unguaranteed = match migrations.get("migrations") {
-        Some(Value::Array(entries)) => entries.iter().any(|entry| match entry {
-            Value::Object(entry) => match entry.get("field") {
-                Some(Value::String(field)) => {
-                    defined(field.as_str()) && !guaranteed.contains(field.as_str())
-                }
-                _ => false,
-            },
-            _ => false,
+        Some(Value::Array(entries)) => entries.iter().filter_map(migration_key).any(|key| {
+            defined(key.0.as_str())
+                && !guaranteed.contains(key.0.as_str())
+                && scope.judges_migration(&key)
         }),
         _ => false,
     };
@@ -1476,21 +1520,21 @@ mod tests {
         run(|| async {
             let conn = conn().await;
             let mut future = schema::MIGRATIONS.to_vec();
-            future.push(Migration::new(SchemaVersion(5), "0005_future", ""));
+            future.push(Migration::new(SchemaVersion(6), "0006_future", ""));
             let _ = migrate_with(&conn, &future, quick()).await.unwrap();
             let e = migrate(&conn).await.unwrap_err();
             assert!(
                 matches!(
                     e,
                     MigrateError::DatabaseNewer {
-                        database: SchemaVersion(5),
-                        binary: SchemaVersion(4),
+                        database: SchemaVersion(6),
+                        binary: SchemaVersion(5),
                     }
                 ),
                 "{e:?}"
             );
             // Nothing was applied or recorded on the way.
-            assert_eq!(applied(&conn).await.unwrap().len(), 5);
+            assert_eq!(applied(&conn).await.unwrap().len(), 6);
         });
     }
 
@@ -1643,21 +1687,25 @@ mod tests {
     fn an_unguaranteed_migration_is_waited_for_only_on_a_table_with_rows() {
         run(|| async {
             let conn = conn().await;
+            conn.run_text("DEFINE TABLE t SCHEMAFULL; DEFINE FIELD n ON t TYPE int;")
+                .await
+                .unwrap();
+            // The table as it was before the request that names the migration.
+            let before = definitions(&conn).await.unwrap();
             conn.run_text(
-                "DEFINE TABLE t SCHEMAFULL; DEFINE FIELD n ON t TYPE int; \
-                 ALTER FIELD n ON t TYPE int MIGRATE EXISTING ROWS AS t_n USING $value \
+                "ALTER FIELD n ON t TYPE int MIGRATE EXISTING ROWS AS t_n USING $value \
                  FALLBACK 0;",
             )
             .await
             .unwrap();
             let busy = |conn: &Connection| {
                 let conn = conn.clone();
+                let before = &before;
                 async move {
-                    let before = definitions(&conn).await.unwrap();
                     let mut res = conn.run_text("INFO FOR TABLE t").await.unwrap();
                     let info: Value = res.take(0).unwrap();
                     let progress = rewrite_state(&info, &Scope::Everything);
-                    let busy = busy_table(&conn, SchemaVersion(2), &before, &mut BTreeSet::new())
+                    let busy = busy_table(&conn, SchemaVersion(2), before, &mut BTreeSet::new())
                         .await
                         .unwrap();
                     (progress, busy)
@@ -1669,6 +1717,43 @@ mod tests {
                 busy(&conn).await,
                 (Progress::Unguaranteed, Some("t".to_owned()))
             );
+        });
+    }
+
+    /// The same migration, defined while the table was empty, in an earlier request: rows
+    /// recorded since never make 4.0.1 list it as guaranteed, and a later request that changes
+    /// another field of the table isn't held up by it (K12's `0005_agents.surql` over an
+    /// `agent` table that was empty when `0004_notices.surql` defined `inbox_read`).
+    #[test]
+    fn an_earlier_requests_unguaranteed_migration_is_not_waited_for() {
+        run(|| async {
+            let conn = conn().await;
+            conn.run_text(
+                "DEFINE TABLE t SCHEMAFULL; DEFINE FIELD k ON t TYPE 'a' | 'b'; \
+                 DEFINE FIELD n ON t TYPE int DEFAULT 0 MIGRATE EXISTING ROWS AS t_n USING 0 \
+                 FALLBACK 0;",
+            )
+            .await
+            .unwrap();
+            conn.run_text("CREATE t:1 SET k = 'a'; CREATE t:2 SET k = 'b';")
+                .await
+                .unwrap();
+            let before = definitions(&conn).await.unwrap();
+            conn.run_text("ALTER FIELD k ON t TYPE 'a' | 'b' | 'c';")
+                .await
+                .unwrap();
+            settle(&conn, SchemaVersion(2), &before, quick())
+                .await
+                .unwrap();
+            // Settled, `k` is guaranteed and `n` still isn't, though the table has rows.
+            let mut res = conn.run_text("INFO FOR TABLE t").await.unwrap();
+            let info: Value = res.take(0).unwrap();
+            assert_eq!(
+                rewrite_state(&info, &Scope::Everything),
+                Progress::Unguaranteed
+            );
+            let json = info.into_json_value();
+            assert_eq!(json["migrations"]["guaranteed"], serde_json::json!(["k"]));
         });
     }
 
@@ -1789,6 +1874,7 @@ mod tests {
                 .iter()
                 .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
                 .collect(),
+            migrations: BTreeSet::new(),
         };
         let before = def(&[("a", "TYPE int"), ("b", "TYPE int")], "SCHEMAFULL");
         let failed = |field: Option<&str>, failures| Progress::Failed {
@@ -1874,10 +1960,12 @@ mod tests {
         let schemafull = TableDefinition {
             table: "DEFINE TABLE t TYPE NORMAL SCHEMAFULL PERMISSIONS NONE".to_owned(),
             fields: BTreeMap::new(),
+            migrations: BTreeSet::new(),
         };
         let schemaless = TableDefinition {
             table: "DEFINE TABLE t TYPE ANY SCHEMALESS PERMISSIONS NONE".to_owned(),
             fields: BTreeMap::new(),
+            migrations: BTreeSet::new(),
         };
         let info = |fields: serde_json::Value| Value::from_t(serde_json::json!({"fields": fields}));
         let one = info(serde_json::json!([
