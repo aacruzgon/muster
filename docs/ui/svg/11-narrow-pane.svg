@@ -1,0 +1,267 @@
+<svg xmlns="http://www.w3.org/2000/svg" class="mw" viewBox="0 0 2374 1858" width="2374" height="1858" role="img" aria-label="11 Narrow pane: the overview at 54 columns">
+<title>11 Narrow pane: the overview at 54 columns</title>
+<style>
+.mw{--bg:#e9e8e4;--pane:#fbfbf9;--panel:#f2f2ef;--panel2:#e8e8e4;--line:#d7d6d0;--line2:#b4b3ac;
+--fg:#1c1e22;--fg2:#5a5e66;--fg3:#999ca3;--you:#4f46e5;--you-bg:#ebeaff;--alarm:#c4282a;--alarm-bg:#fde8e8;
+--warn:#a87400;--warn-bg:#fbf1d6;--agent:#0a7a74;--agent-bg:#dff3f1;--ann:#d6336c;--ann-bg:#ffe3ee;--hover:#1c1e22;
+--sel:#dcdcd6;--white:#ffffff}
+@media (prefers-color-scheme: dark){.mw{--bg:#0d0e11;--pane:#16171b;--panel:#1d1f24;--panel2:#24262c;--line:#2c2f36;--line2:#454952;
+--fg:#e7e8eb;--fg2:#a6aab3;--fg3:#6c717b;--you:#9b95ff;--you-bg:#26244a;--alarm:#ff6b6b;--alarm-bg:#3a1c1e;
+--warn:#e7b43f;--warn-bg:#352a12;--agent:#43c9c0;--agent-bg:#123230;--ann:#ff7aa8;--ann-bg:#3a1a27;--hover:#ffffff;
+--sel:#2d3037;--white:#16171b}}
+[data-theme=light] .mw{--bg:#e9e8e4;--pane:#fbfbf9;--panel:#f2f2ef;--panel2:#e8e8e4;--line:#d7d6d0;--line2:#b4b3ac;
+--fg:#1c1e22;--fg2:#5a5e66;--fg3:#999ca3;--you:#4f46e5;--you-bg:#ebeaff;--alarm:#c4282a;--alarm-bg:#fde8e8;
+--warn:#a87400;--warn-bg:#fbf1d6;--agent:#0a7a74;--agent-bg:#dff3f1;--ann:#d6336c;--ann-bg:#ffe3ee;--hover:#1c1e22;
+--sel:#dcdcd6;--white:#ffffff}
+[data-theme=dark] .mw{--bg:#0d0e11;--pane:#16171b;--panel:#1d1f24;--panel2:#24262c;--line:#2c2f36;--line2:#454952;
+--fg:#e7e8eb;--fg2:#a6aab3;--fg3:#6c717b;--you:#9b95ff;--you-bg:#26244a;--alarm:#ff6b6b;--alarm-bg:#3a1c1e;
+--warn:#e7b43f;--warn-bg:#352a12;--agent:#43c9c0;--agent-bg:#123230;--ann:#ff7aa8;--ann-bg:#3a1a27;--hover:#ffffff;
+--sel:#2d3037;--white:#16171b}
+.mw text{white-space:pre}
+.mw .m{font-family:ui-monospace,"SF Mono",SFMono-Regular,Menlo,Consolas,monospace;font-size:23px}
+.mw .s{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Helvetica Neue",Arial,sans-serif}
+.mw .b{font-weight:650}
+.mw .i{font-style:italic}
+.mw .fg{fill:var(--fg)}.mw .fg2{fill:var(--fg2)}.mw .fg3{fill:var(--fg3)}
+.mw .you{fill:var(--you)}.mw .alarm{fill:var(--alarm)}.mw .warn{fill:var(--warn)}.mw .agent{fill:var(--agent)}
+.mw .ann{fill:var(--ann)}.mw .wh{fill:var(--white)}
+</style>
+<defs><marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--fg2)"/></marker><marker id="arrd" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--fg)"/></marker><marker id="arra" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--agent)"/></marker><marker id="arry" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--you)"/></marker></defs>
+<rect x="0" y="0" width="2374" height="1858" fill="var(--bg)"/>
+<text x="48" y="70" class="s fg3" style="font-size:30px;font-weight:600;letter-spacing:2px">MUSTER UI · WIREFRAME 11</text>
+<text x="48" y="118" class="s fg" style="font-size:44px;font-weight:700">Narrow pane: the overview at 54 columns</text>
+<text x="48" y="154" class="s fg2" style="font-size:26px">A Rex pane split to 760 px. The same overview as 01, text only: the layout every terminal can draw.</text>
+<text x="48" y="1802" class="s fg3" style="font-size:20px">Rex pane · 760×1600 px · 54×57 cells of 14×28 px</text>
+<rect x="47" y="169" width="762" height="1602" rx="6" fill="var(--pane)" stroke="var(--line2)" stroke-width="2"/>
+<svg x="48" y="170" width="760" height="1600" viewBox="0 0 760 1600" overflow="hidden">
+<rect x="0.0" y="0.0" width="756.0" height="28.0" rx="0" fill="var(--panel)"/>
+<text x="14.0" y="20.0" class="m fg b" text-anchor="start">muster</text>
+<text x="560.0" y="20.0" class="m fg2" text-anchor="start">● live 17:42</text>
+<rect x="126.0" y="3.0" width="182.0" height="22.0" rx="5" fill="var(--you)"/>
+<polygon points="137.2,7.1 144.1,14.0 137.2,20.9 130.3,14.0" fill="var(--white)"/>
+<text x="147.0" y="20.0" class="m wh b" text-anchor="start">2 need you</text>
+<text x="14.0" y="53.6" class="m fg2" text-anchor="start">8 working · ready 5 · blocked 3 · health ok</text>
+<circle cx="738.0" cy="47.6" r="17" fill="var(--ann)"/>
+<text x="738.0" y="55.1" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700;">1</text>
+<text x="14.0" y="98.4" class="m you b" text-anchor="start">NEEDS YOU</text>
+<text x="154.0" y="98.4" class="m you" text-anchor="start">2</text>
+<line x1="182.0" y1="92.4" x2="742.0" y2="92.4" stroke="var(--line)" stroke-width="1.5" stroke-linecap="butt"/>
+<polygon points="21.0,123.5 29.1,131.6 21.0,139.7 12.9,131.6" fill="var(--you)"/>
+<text x="42.0" y="137.6" class="m fg b" text-anchor="start">mus-61</text>
+<text x="126.0" y="137.6" class="m you" text-anchor="start"> decision</text>
+<text x="252.0" y="137.6" class="m you" text-anchor="start">            26m</text>
+<text x="42.0" y="165.6" class="m fg" text-anchor="start">read_password: D3&#x27;s rule or D5&#x27;s?</text>
+<text x="42.0" y="193.6" class="m fg2" text-anchor="start">pr59-audit-2 · holds PR #59 and #61</text>
+<polygon points="21.0,218.7 29.1,226.8 21.0,234.9 12.9,226.8" fill="var(--you)"/>
+<text x="42.0" y="232.8" class="m fg b" text-anchor="start">uwb-142</text>
+<text x="140.0" y="232.8" class="m you" text-anchor="start"> blocked on you</text>
+<text x="350.0" y="232.8" class="m you" text-anchor="start">    1h04m</text>
+<text x="42.0" y="260.8" class="m fg" text-anchor="start">measured heights of anchors 3 and 4</text>
+<polygon points="21.0,286.2 28.8,299.9 13.2,299.9" fill="var(--warn)"/>
+<text x="42.0" y="300.0" class="m fg3" text-anchor="start">later: </text>
+<text x="140.0" y="300.0" class="m fg2" text-anchor="start">tailscale_keys</text>
+<text x="336.0" y="300.0" class="m fg3" text-anchor="start"> · 117 d</text>
+<text x="14.0" y="344.8" class="m fg2 b" text-anchor="start">AGENTS</text>
+<text x="112.0" y="344.8" class="m fg3" text-anchor="start">8</text>
+<line x1="140.0" y1="338.8" x2="742.0" y2="338.8" stroke="var(--line)" stroke-width="1.5" stroke-linecap="butt"/>
+<polygon points="21.0,369.9 29.1,378.0 21.0,386.1 12.9,378.0" fill="var(--you)"/>
+<text x="42.0" y="384.0" class="m fg" text-anchor="start">pr59-audit-2    </text>
+<text x="266.0" y="384.0" class="m fg2" text-anchor="start">mus-61  </text>
+<text x="378.0" y="384.0" class="m you" text-anchor="start">waits on you</text>
+<circle cx="21.0" cy="414.4" r="6.5" fill="none" stroke="var(--fg)" stroke-width="2"/>
+<path d="M21.0,407.9 A6.5,6.5 0 0 1 21.0,420.9 Z" fill="var(--fg)" stroke="none" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="42.0" y="420.4" class="m fg" text-anchor="start">r4-notifier     </text>
+<text x="266.0" y="420.4" class="m fg2" text-anchor="start">mus-88  </text>
+<rect x="422.0" y="409.4" width="10.0" height="12.0" rx="2" fill="var(--fg3)"/>
+<rect x="436.0" y="409.4" width="10.0" height="12.0" rx="2" fill="var(--fg3)"/>
+<rect x="450.0" y="409.4" width="10.0" height="12.0" rx="2" fill="var(--fg3)"/>
+<rect x="464.0" y="409.4" width="10.0" height="12.0" rx="2" fill="var(--line)"/>
+<text x="490.0" y="420.4" class="m fg2" text-anchor="start">11m</text>
+<text x="42.0" y="448.4" class="m fg2" text-anchor="start">working 2h41m · note 3m</text>
+<circle cx="21.0" cy="477.4" r="6.5" fill="none" stroke="var(--fg)" stroke-width="2"/>
+<path d="M21.0,470.9 A6.5,6.5 0 0 1 21.0,483.9 Z" fill="var(--fg)" stroke="none" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="42.0" y="483.4" class="m fg" text-anchor="start">k12-agents      </text>
+<text x="266.0" y="483.4" class="m fg2" text-anchor="start">mus-91  </text>
+<rect x="422.0" y="472.4" width="10.0" height="12.0" rx="2" fill="var(--fg3)"/>
+<rect x="436.0" y="472.4" width="10.0" height="12.0" rx="2" fill="var(--fg3)"/>
+<rect x="450.0" y="472.4" width="10.0" height="12.0" rx="2" fill="var(--fg3)"/>
+<rect x="464.0" y="472.4" width="10.0" height="12.0" rx="2" fill="var(--fg3)"/>
+<text x="490.0" y="483.4" class="m fg2" text-anchor="start">13m</text>
+<text x="42.0" y="511.4" class="m fg2" text-anchor="start">PR #72 · CI running</text>
+<circle cx="21.0" cy="540.4" r="6.5" fill="none" stroke="var(--fg)" stroke-width="2"/>
+<path d="M21.0,533.9 A6.5,6.5 0 0 1 21.0,546.9 Z" fill="var(--fg)" stroke="none" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="42.0" y="546.4" class="m fg" text-anchor="start">pr71-audit      </text>
+<text x="266.0" y="546.4" class="m fg2" text-anchor="start">mus-96  </text>
+<rect x="422.0" y="535.4" width="10.0" height="12.0" rx="2" fill="var(--fg3)"/>
+<rect x="436.0" y="535.4" width="10.0" height="12.0" rx="2" fill="var(--fg3)"/>
+<rect x="450.0" y="535.4" width="10.0" height="12.0" rx="2" fill="var(--line)"/>
+<rect x="464.0" y="535.4" width="10.0" height="12.0" rx="2" fill="var(--line)"/>
+<text x="490.0" y="546.4" class="m fg2" text-anchor="start"> 9m</text>
+<text x="42.0" y="574.4" class="m fg2" text-anchor="start">auditing PR #71 · 22m</text>
+<circle cx="21.0" cy="603.4" r="6.5" fill="none" stroke="var(--fg)" stroke-width="2"/>
+<path d="M21.0,596.9 A6.5,6.5 0 0 1 21.0,609.9 Z" fill="var(--fg)" stroke="none" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="42.0" y="609.4" class="m fg" text-anchor="start">uwb-fw-ota      </text>
+<text x="266.0" y="609.4" class="m fg2" text-anchor="start">uwb-151 </text>
+<rect x="422.0" y="598.4" width="10.0" height="12.0" rx="2" fill="var(--warn)"/>
+<rect x="436.0" y="598.4" width="10.0" height="12.0" rx="2" fill="var(--line)"/>
+<rect x="450.0" y="598.4" width="10.0" height="12.0" rx="2" fill="var(--line)"/>
+<rect x="464.0" y="598.4" width="10.0" height="12.0" rx="2" fill="var(--line)"/>
+<text x="490.0" y="609.4" class="m warn" text-anchor="start"> 3m</text>
+<text x="42.0" y="637.4" class="m warn" text-anchor="start">renewals stopped 12m · orch. on it</text>
+<circle cx="21.0" cy="666.4" r="6.5" fill="none" stroke="var(--fg)" stroke-width="2"/>
+<path d="M21.0,659.9 A6.5,6.5 0 0 1 21.0,672.9 Z" fill="var(--fg)" stroke="none" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="42.0" y="672.4" class="m fg" text-anchor="start">d6-peer-modes   </text>
+<text x="266.0" y="672.4" class="m fg2" text-anchor="start">mus-92  </text>
+<rect x="422.0" y="661.4" width="10.0" height="12.0" rx="2" fill="var(--fg3)"/>
+<rect x="436.0" y="661.4" width="10.0" height="12.0" rx="2" fill="var(--fg3)"/>
+<rect x="450.0" y="661.4" width="10.0" height="12.0" rx="2" fill="var(--fg3)"/>
+<rect x="464.0" y="661.4" width="10.0" height="12.0" rx="2" fill="var(--fg3)"/>
+<text x="490.0" y="672.4" class="m fg2" text-anchor="start">14m</text>
+<text x="42.0" y="700.4" class="m warn" text-anchor="start">quiet 34m</text>
+<circle cx="21.0" cy="729.4" r="6.5" fill="none" stroke="var(--fg)" stroke-width="2"/>
+<path d="M21.0,722.9 A6.5,6.5 0 0 1 21.0,735.9 Z" fill="var(--fg)" stroke="none" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="42.0" y="735.4" class="m fg" text-anchor="start">codex-c4-run    </text>
+<text x="266.0" y="735.4" class="m fg2" text-anchor="start">mus-95  </text>
+<rect x="422.0" y="724.4" width="10.0" height="12.0" rx="2" fill="var(--fg3)"/>
+<rect x="436.0" y="724.4" width="10.0" height="12.0" rx="2" fill="var(--fg3)"/>
+<rect x="450.0" y="724.4" width="10.0" height="12.0" rx="2" fill="var(--fg3)"/>
+<rect x="464.0" y="724.4" width="10.0" height="12.0" rx="2" fill="var(--line)"/>
+<text x="490.0" y="735.4" class="m fg2" text-anchor="start">12m</text>
+<text x="42.0" y="763.4" class="m fg2" text-anchor="start">renewed by its watcher</text>
+<circle cx="21.0" cy="792.4" r="6.5" fill="none" stroke="var(--fg)" stroke-width="2"/>
+<path d="M21.0,785.9 A6.5,6.5 0 0 1 21.0,798.9 Z" fill="var(--fg)" stroke="none" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="42.0" y="798.4" class="m fg" text-anchor="start">gfs-walk-timing </text>
+<text x="266.0" y="798.4" class="m fg2" text-anchor="start">gfs-208 </text>
+<rect x="422.0" y="787.4" width="10.0" height="12.0" rx="2" fill="var(--fg3)"/>
+<rect x="436.0" y="787.4" width="10.0" height="12.0" rx="2" fill="var(--fg3)"/>
+<rect x="450.0" y="787.4" width="10.0" height="12.0" rx="2" fill="var(--fg3)"/>
+<rect x="464.0" y="787.4" width="10.0" height="12.0" rx="2" fill="var(--line)"/>
+<text x="490.0" y="798.4" class="m fg2" text-anchor="start">10m</text>
+<text x="42.0" y="826.4" class="m fg2" text-anchor="start">merged #214 · closing</text>
+<text x="14.0" y="850.2" class="m fg3" text-anchor="start">orchestrator </text>
+<text x="196.0" y="850.2" class="m agent" text-anchor="start">alancruz-ad</text>
+<text x="350.0" y="850.2" class="m fg3" text-anchor="start"> active 1m</text>
+<circle cx="738.0" cy="338.8" r="17" fill="var(--ann)"/>
+<text x="738.0" y="346.3" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700;">2</text>
+<text x="14.0" y="895.0" class="m fg2 b" text-anchor="start">HORIZON</text>
+<line x1="126.0" y1="889.0" x2="742.0" y2="889.0" stroke="var(--line)" stroke-width="1.5" stroke-linecap="butt"/>
+<text x="14.0" y="934.2" class="m fg3" text-anchor="start">17:45  </text>
+<text x="112.0" y="934.2" class="m warn" text-anchor="start">uwb-151 lease ends</text>
+<text x="14.0" y="962.2" class="m fg3" text-anchor="start">18:00  </text>
+<text x="112.0" y="962.2" class="m fg2" text-anchor="start">mus-97 deferral ends</text>
+<text x="14.0" y="990.2" class="m fg3" text-anchor="start">~18:20 </text>
+<text x="112.0" y="990.2" class="m fg2" text-anchor="start">ready queue runs dry</text>
+<text x="14.0" y="1018.2" class="m fg3" text-anchor="start">19:00  </text>
+<text x="112.0" y="1018.2" class="m warn" text-anchor="start">your health watch lapses</text>
+<text x="14.0" y="1068.6" class="m fg2 b" text-anchor="start">VITALS</text>
+<text x="112.0" y="1068.6" class="m fg3" text-anchor="start">gray = normal</text>
+<line x1="308.0" y1="1062.6" x2="742.0" y2="1062.6" stroke="var(--line)" stroke-width="1.5" stroke-linecap="butt"/>
+<rect x="16.0" y="1104.2" width="10.0" height="6.6" rx="0" fill="var(--fg3)"/>
+<rect x="30.0" y="1104.2" width="10.0" height="6.6" rx="0" fill="var(--fg3)"/>
+<rect x="44.0" y="1101.6" width="10.0" height="9.2" rx="0" fill="var(--fg3)"/>
+<rect x="58.0" y="1104.2" width="10.0" height="6.6" rx="0" fill="var(--fg3)"/>
+<rect x="72.0" y="1104.2" width="10.0" height="6.6" rx="0" fill="var(--fg3)"/>
+<rect x="86.0" y="1104.2" width="10.0" height="6.6" rx="0" fill="var(--fg3)"/>
+<rect x="100.0" y="1104.2" width="10.0" height="6.6" rx="0" fill="var(--fg3)"/>
+<rect x="114.0" y="1104.2" width="10.0" height="6.6" rx="0" fill="var(--fg3)"/>
+<text x="154.0" y="1107.8" class="m fg2" text-anchor="start">read p95 12 ms  ≤ 50</text>
+<rect x="16.0" y="1129.6" width="10.0" height="9.2" rx="0" fill="var(--fg3)"/>
+<rect x="30.0" y="1129.6" width="10.0" height="9.2" rx="0" fill="var(--fg3)"/>
+<rect x="44.0" y="1129.6" width="10.0" height="9.2" rx="0" fill="var(--fg3)"/>
+<rect x="58.0" y="1129.6" width="10.0" height="9.2" rx="0" fill="var(--fg3)"/>
+<rect x="72.0" y="1127.0" width="10.0" height="11.8" rx="0" fill="var(--fg3)"/>
+<rect x="86.0" y="1129.6" width="10.0" height="9.2" rx="0" fill="var(--fg3)"/>
+<rect x="100.0" y="1129.6" width="10.0" height="9.2" rx="0" fill="var(--fg3)"/>
+<rect x="114.0" y="1129.6" width="10.0" height="9.2" rx="0" fill="var(--fg3)"/>
+<text x="154.0" y="1135.8" class="m fg2" text-anchor="start">write p95 31 ms ≤ 100</text>
+<rect x="16.0" y="1160.2" width="10.0" height="6.6" rx="0" fill="var(--fg3)"/>
+<rect x="30.0" y="1160.2" width="10.0" height="6.6" rx="0" fill="var(--fg3)"/>
+<rect x="44.0" y="1160.2" width="10.0" height="6.6" rx="0" fill="var(--fg3)"/>
+<rect x="58.0" y="1155.0" width="10.0" height="11.8" rx="0" fill="var(--fg3)"/>
+<rect x="72.0" y="1149.8" width="10.0" height="17.0" rx="0" fill="var(--fg3)"/>
+<rect x="86.0" y="1160.2" width="10.0" height="6.6" rx="0" fill="var(--fg3)"/>
+<rect x="100.0" y="1160.2" width="10.0" height="6.6" rx="0" fill="var(--fg3)"/>
+<rect x="114.0" y="1160.2" width="10.0" height="6.6" rx="0" fill="var(--fg3)"/>
+<text x="154.0" y="1163.8" class="m fg2" text-anchor="start">notifier lag 4.8 s ≤ 15</text>
+<rect x="16.0" y="1177.8" width="10.0" height="17.0" rx="0" fill="var(--fg3)"/>
+<rect x="30.0" y="1177.8" width="10.0" height="17.0" rx="0" fill="var(--fg3)"/>
+<rect x="44.0" y="1177.8" width="10.0" height="17.0" rx="0" fill="var(--fg3)"/>
+<rect x="58.0" y="1175.2" width="10.0" height="19.6" rx="0" fill="var(--fg3)"/>
+<rect x="72.0" y="1175.2" width="10.0" height="19.6" rx="0" fill="var(--fg3)"/>
+<rect x="86.0" y="1175.2" width="10.0" height="19.6" rx="0" fill="var(--fg3)"/>
+<rect x="100.0" y="1175.2" width="10.0" height="19.6" rx="0" fill="var(--fg3)"/>
+<rect x="114.0" y="1175.2" width="10.0" height="19.6" rx="0" fill="var(--fg3)"/>
+<text x="154.0" y="1191.8" class="m fg2" text-anchor="start">memory 61 % of N9</text>
+<circle cx="738.0" cy="1062.6" r="17" fill="var(--ann)"/>
+<text x="738.0" y="1070.1" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700;">3</text>
+<text x="14.0" y="1242.2" class="m fg2 b" text-anchor="start">WATCHING FOR YOU</text>
+<line x1="252.0" y1="1236.2" x2="742.0" y2="1236.2" stroke="var(--line)" stroke-width="1.5" stroke-linecap="butt"/>
+<text x="14.0" y="1281.4" class="m fg2" text-anchor="start">stream live 2 s · push ok · health until 19:00</text>
+<text x="14.0" y="1331.8" class="m fg2 b" text-anchor="start">SINCE YOU LEFT</text>
+<text x="224.0" y="1331.8" class="m fg3" text-anchor="start">13:05</text>
+<line x1="308.0" y1="1325.8" x2="742.0" y2="1325.8" stroke="var(--line)" stroke-width="1.5" stroke-linecap="butt"/>
+<text x="14.0" y="1371.0" class="m fg2" text-anchor="start">4 closed · 2 merged · 2 on you · 1 expiry</text>
+<circle cx="623.0" cy="1365.0" r="3.25" fill="var(--you)"/>
+<text x="644.0" y="1371.0" class="m fg3" text-anchor="start">→ 6</text>
+<text x="14.0" y="1421.4" class="m fg2 b" text-anchor="start">BOARD</text>
+<line x1="98.0" y1="1415.4" x2="742.0" y2="1415.4" stroke="var(--line)" stroke-width="1.5" stroke-linecap="butt"/>
+<text x="14.0" y="1460.6" class="m fg b" text-anchor="start">mus</text>
+<rect x="84.0" y="1449.6" width="476.0" height="12.0" rx="3" fill="var(--panel2)"/>
+<rect x="84.0" y="1449.6" width="251.6" height="12.0" rx="3" fill="var(--line2)"/>
+<text x="574.0" y="1460.6" class="m fg2" text-anchor="start">74/140</text>
+<text x="14.0" y="1488.6" class="m fg b" text-anchor="start">uwb</text>
+<rect x="84.0" y="1477.6" width="476.0" height="12.0" rx="3" fill="var(--panel2)"/>
+<rect x="84.0" y="1477.6" width="377.2" height="12.0" rx="3" fill="var(--line2)"/>
+<text x="574.0" y="1488.6" class="m fg2" text-anchor="start">168/212</text>
+<text x="14.0" y="1516.6" class="m fg b" text-anchor="start">gfs</text>
+<rect x="84.0" y="1505.6" width="476.0" height="12.0" rx="3" fill="var(--panel2)"/>
+<rect x="84.0" y="1505.6" width="419.5" height="12.0" rx="3" fill="var(--line2)"/>
+<text x="574.0" y="1516.6" class="m fg2" text-anchor="start">141/160</text>
+<rect x="0.0" y="1568.0" width="756.0" height="28.0" rx="0" fill="var(--panel)"/>
+<rect x="14.0" y="1571.0" width="42.0" height="22.0" rx="4" fill="var(--panel2)" stroke="var(--line2)" stroke-width="1"/>
+<text x="28.0" y="1588.0" class="m fg" text-anchor="start">:</text>
+<text x="70.0" y="1588.0" class="m fg2" text-anchor="start">palette</text>
+<rect x="210.0" y="1571.0" width="42.0" height="22.0" rx="4" fill="var(--panel2)" stroke="var(--line2)" stroke-width="1"/>
+<text x="224.0" y="1588.0" class="m fg" text-anchor="start">⏎</text>
+<text x="266.0" y="1588.0" class="m fg2" text-anchor="start">open</text>
+<text x="602.0" y="1588.0" class="m agent" text-anchor="start">@overview</text>
+</svg>
+<text x="878" y="206" class="s ann" style="font-size:22px;font-weight:700;letter-spacing:1.5px">NOTES</text>
+<circle cx="895" cy="247" r="17" fill="var(--ann)"/>
+<text x="895" y="254.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700">1</text>
+<text x="928" y="256" class="s fg" style="font-size:26px;font-weight:700">Same order, one column</text>
+<text x="928" y="289" class="s fg2" style="font-size:25px">At 54 columns the overview keeps its reading order:</text>
+<text x="928" y="322" class="s fg2" style="font-size:25px">attention, needs you, agents, horizon, vitals, the</text>
+<text x="928" y="355" class="s fg2" style="font-size:25px">monitoring chain. Nothing moves to another screen;</text>
+<text x="928" y="388" class="s fg2" style="font-size:25px">things get shorter.</text>
+<circle cx="895" cy="455" r="17" fill="var(--ann)"/>
+<text x="895" y="462.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700">2</text>
+<text x="928" y="464" class="s fg" style="font-size:26px;font-weight:700">Strips become two lines</text>
+<text x="928" y="497" class="s fg2" style="font-size:25px">Machine prefixes drop (shown in the twin and on ⏎), the</text>
+<text x="928" y="530" class="s fg2" style="font-size:25px">evidence ladder and timeline drop, the lease becomes a</text>
+<text x="928" y="563" class="s fg2" style="font-size:25px">four-cell bar. Colour still means only ‘you’ and ‘warn’.</text>
+<circle cx="895" cy="630" r="17" fill="var(--ann)"/>
+<text x="895" y="637.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700">3</text>
+<text x="928" y="639" class="s fg" style="font-size:26px;font-weight:700">Text only, so it works anywhere</text>
+<text x="928" y="672" class="s fg2" style="font-size:25px">Below 60 columns, or in a terminal without kitty</text>
+<text x="928" y="705" class="s fg2" style="font-size:25px">graphics, or over a slow rex -S link, the app draws no</text>
+<text x="928" y="738" class="s fg2" style="font-size:25px">images: charts become Unicode sparklines. This layout is</text>
+<text x="928" y="771" class="s fg2" style="font-size:25px">the text twin of @overview, so agents and humans read</text>
+<text x="928" y="804" class="s fg2" style="font-size:25px">the same thing.</text>
+<circle cx="1643" cy="247" r="17" fill="var(--ann)"/>
+<text x="1643" y="254.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700">4</text>
+<text x="1676" y="256" class="s fg" style="font-size:26px;font-weight:700">Breakpoints</text>
+<text x="1676" y="289" class="s fg2" style="font-size:25px">≥ 150 columns: three columns (01). 100–149: two; horizon</text>
+<text x="1676" y="322" class="s fg2" style="font-size:25px">and vitals fold under the agents. 60–99: one column with</text>
+<text x="1676" y="355" class="s fg2" style="font-size:25px">small pixel strips. &lt; 60 or no graphics: this. One line,</text>
+<text x="1676" y="388" class="s fg2" style="font-size:25px">for a Rex tab title or status line: ‘◆2 · 8 working ·</text>
+<text x="1676" y="421" class="s fg2" style="font-size:25px">ok’.</text>
+<circle cx="1643" cy="488" r="17" fill="var(--ann)"/>
+<text x="1643" y="495.5" class="s wh" text-anchor="middle" style="font-size:20px;font-weight:700">5</text>
+<text x="1676" y="497" class="s fg" style="font-size:26px;font-weight:700">60 Hz, other terminals, the window</text>
+<text x="1676" y="530" class="s fg2" style="font-size:25px">Nothing depends on 120 Hz: the UI is still most of the</text>
+<text x="1676" y="563" class="s fg2" style="font-size:25px">time and redraws only what changed. Any terminal with</text>
+<text x="1676" y="596" class="s fg2" style="font-size:25px">the kitty graphics protocol gets the pixel layouts;</text>
+<text x="1676" y="629" class="s fg2" style="font-size:25px">others get this. The AppKit window uses the wide layouts</text>
+<text x="1676" y="662" class="s fg2" style="font-size:25px">and adds native notifications and a menu-bar count.</text>
+</svg>

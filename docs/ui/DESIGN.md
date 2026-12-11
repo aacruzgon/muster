@@ -1,0 +1,305 @@
+# Muster UI: design
+
+A design for Muster's Phase 4 UI ([roadmap](../roadmap.md#phase-4-scale-and-convenience), [risks Q13](../risks.md#open-questions)). The UI is for one human who supervises a team of AI coding agents through an orchestrator agent, and it is also for those agents. It is read-only first. Its first target is a native Rust app drawing in a Rex pane with the kitty graphics protocol ([spike](../spikes/ui-kitty-pane.md)).
+
+The wireframes are in `svg/` (one per screen, linked from the table) and `png/` (each in the light and the dark theme, reduced to 64 colours). The page that showed them with their notes and the Python that drew them stayed in the design's working folder and are not in the repository. The research brief behind the principles is [`literature.md`](literature.md).
+
+**Built so far** (decided by the user on 2026-12-10, ahead of Phase 4; [roadmap U1](../roadmap.md#the-ui-early)): `crates/muster-ui` draws 01, 02 (with its cannot-vouch state), 08 and 11, read-only, in a pane and as PNGs. What the API can't give yet (agents, the first responder, inbox, notices, pushes, metric history) is shown as "not available yet". The rest stays in Phase 4.
+
+| # | Wireframe | Question it answers |
+| --- | --- | --- |
+| [01](svg/01-overview-needs-you.svg) ([light](png/01-overview-needs-you.png), [dark](png/01-overview-needs-you-dark.png)) | Overview: does anything need me? | Is there something only I can do, and is everything else in hand? |
+| [02](svg/02-overview-all-clear.svg) ([light](png/02-overview-all-clear.png), [dark](png/02-overview-all-clear-dark.png)) | Overview, all clear | Nothing needs me: how do I know, and how long can I leave? |
+| [03](svg/03-since-you-left.svg) ([light](png/03-since-you-left.png), [dark](png/03-since-you-left-dark.png)) | Debrief: since you left | What happened while I was away, and what does it mean for me? |
+| [04](svg/04-graph-frontier.svg) ([light](png/04-graph-frontier.png), [dark](png/04-graph-frontier-dark.png)) | Dependency graph: the frontier | Where is the work, what holds it up, what unblocks the most? |
+| [05](svg/05-task-provenance.svg) ([light](png/05-task-provenance.png), [dark](png/05-task-provenance-dark.png)) | Task detail: what backs this close | Is this task really done, and who says so? |
+| [06](svg/06-agent-detail.svg) ([light](png/06-agent-detail.png), [dark](png/06-agent-detail-dark.png)) | Agent detail | What is this agent trying to do, is it healthy, how good is it? |
+| [07](svg/07-attention-inbox.svg) ([light](png/07-attention-inbox.png), [dark](png/07-attention-inbox-dark.png)) | Inbox and the attention model | What reaches me, why, and what was kept from me? |
+| [08](svg/08-health-vitals.svg) ([light](png/08-health-vitals.png), [dark](png/08-health-vitals-dark.png)) | Health: checks and vitals | Is Muster itself well? |
+| [09](svg/09-shared-view-addresses.svg) ([light](png/09-shared-view-addresses.png), [dark](png/09-shared-view-addresses-dark.png)) | Shared view: addresses, pointing, text twin | How do the orchestrator and I look at the same thing? *(novel)* |
+| [10](svg/10-decision-card-later.svg) ([light](png/10-decision-card-later.png), [dark](png/10-decision-card-later-dark.png)) | Later: decision card and delegation contract | How do I answer what only I can decide, and who decided that? *(novel, beyond read-only)* |
+| [11](svg/11-narrow-pane.svg) ([light](png/11-narrow-pane.png), [dark](png/11-narrow-pane-dark.png)) | Narrow pane | What does the overview become at 54 columns, or with no graphics? |
+
+## 1. The situation it is designed for
+
+Today the user runs an orchestrator Claude session that spawns 3 to 10 workers in Rex tabs on two machines, gets their reports pushed, has every pull request audited by another agent, merges when CI and the audit pass, and asks the user only for real decisions. The user checks in between other work. Muster will carry this: tasks with dependencies, atomic claims with leases, holder notices, subscriptions, inboxes, push, health checks and metrics.
+
+Three users, with different needs:
+
+- **The human**, whose attention is the scarcest thing in the system. They are a supervisor by exception (Sheridan's supervisory control [3, 4]): most of the time nothing needs them; when something does, it is a decision no agent may make, or a physical act no agent can do (a tape measure, an admin console).
+- **The orchestrator agent**, the first responder. It already gets every notice, handles lease expiries, respawns, merges, and relays questions. It needs the same facts the human sees, as text.
+- **Workers and auditors**, who mostly need their own task and inbox, and are already served by the CLI.
+
+So the UI is not a project-management tool for a person (Muster's own non-goal), and it is not an agent-observability trace viewer. It is a **supervisory display for a human–agent team**, shared by the human and the orchestrator.
+
+## 2. Principles, and the research behind each
+
+Each principle changed something in the wireframes; the evidence is in section 12's references (the full brief, with verification notes, is [`literature.md`](literature.md)).
+
+**P1. Answer "does anything need me?" first, and only count what truly needs a human.**
+The default view leads with a queue that holds only items with a *required human response*: ISA-18.2's rule that every alarm must have a defined operator response, or it is not an alarm [10, 13]. An item qualifies if a person must act and an agent may not (a decision the delegation contract reserves, a physical act). Everything else is handled, ambient or recorded. Endsley's three levels of situation awareness give the screen's order: what is happening (strips), what it means (needs you, handled for you), what will happen (horizon) [8, 9]. *Wireframes 01, 07.*
+
+**P2. Calm must be proven, not assumed.**
+An empty list is ambiguous: idle, done, or broken. Weiser and Brown's calm technology moves information between periphery and centre [21], but a supervisory display that goes quiet because its feed died is the worst failure it can have. So the zero state is an **all-clear receipt**: the checks that would have put something in front of the human, each with its source, the time it was true, and the state of the monitoring chain itself (stream, push path, health subscription, orchestrator). When the UI cannot vouch, it says so and grays the receipt with its age. *Wireframe 02.*
+
+**P3. Gray by default; colour only for abnormal and for "you".**
+High-performance HMI: a gray, low-contrast base, colour reserved for abnormal states, redundant coding by shape and text, analog indicators with normal ranges [14, 15]. The UI uses four colours and nothing else: indigo for "waits on you", red for alarm, ochre for warn, teal for an agent's voice (the orchestrator, pointing). Every status also has a shape (hollow ready, dotted waiting, half-filled claimed, diamond on you, clock deferred, check closed), so the UI reads in grayscale, in the narrow text form and in the text twin. *All wireframes; legend in 04.*
+
+**P4. Budget interruptions like an alarm system.**
+ISA-18.2 and EEMUA 191 treat about one alarm per 10 minutes as acceptable for an operator, define floods (more than 10 in 10 minutes), chattering and stale alarms, and target a 5/15/80 high/medium/low mix [10–12]. Interruption research finds negotiated interruption (the person chooses when) best overall, with immediate interruption only where small delays matter [23–25], and that interrupted people work faster but with more stress [27]. The UI has four tiers (Interrupt, Queue, Ambient, Record), a rule per notice kind that says which tier and what response is expected, an attention budget the human sets, flood grouping, chatter holding, and shelving that expires. *Wireframe 07.*
+
+**P5. Agents are first responders; the human is the escalation tier.**
+Incident tools escalate from an acknowledging responder to the next tier only on timeout [45, 46]. In Muster the orchestrator already does this informally. The UI makes it explicit: the orchestrator's band shows it is alive and what it is on; "Handled for you" shows what it did and by which rule; a UI rule escalates to the human if the orchestrator is silent for 10 minutes with work waiting. Seeing the automation's actions keeps the human in the loop without asking for attention, against Bainbridge's ironies and out-of-the-loop loss [6, 7]. *Wireframes 01, 07.*
+
+**P6. Show evidence, not confidence.**
+Amershi et al.'s G1–G2 (make clear what the system can do and how well) and G11 (explain why) [2], and trust calibration against complacency and automation bias [5]: an agent's self-reported confidence is the wrong thing to show. The UI shows an **evidence ladder** (claim, work, PR, CI, audit, merge, close), marks every fact by its **source** (Muster saw it; recorded evidence; the worker says so; looked up live), separates **claimed** from **verified** acceptance criteria, flags an audit that no longer covers the merged head (GitHub's stale-approval rule [42]), and shows a track record per model and role in which a missed audit counts as a failure. *Wireframes 05, 06.*
+
+**P7. Agents are users too: every view has an address and a text twin.**
+Muster's agents read JSON and text, and the orchestrator and human already talk about tasks by id. The UI gives every region a stable **address** (`@mus-74.lane`, `@agent/mac:r4-notifier.heartbeat`), a **text twin** (`muster view <address> --text`, and `--json`), and a way for an agent to **point** at a region on the human's screen. This is new; it is argued in section 6. *Wireframe 09.*
+
+**P8. Overview first; draw the frontier, not the graph.**
+Shneiderman's mantra [49], Furnas's degree of interest and van Ham and Perer's "search, show context, expand on demand" [56–58]: at 512 tasks the graph shows the frontier (claimed, ready, on you) two hops deep, folds closed work into its epic band and deep waiting work into counts, and keeps the whole graph as a minimap. Sugiyama layering left to right [54, 55], epic bands for visual momentum across re-layouts [59]. *Wireframe 04.*
+
+**P9. Time is a first-class axis: now, while you were away, and next.**
+Change blindness: changes during a disruption go unnoticed unless marked [61]; Shneiderman's "history" task [49]; Endsley's projection [8]. The UI marks what changed since the human's last look (an indigo dot that clears when opened), offers a debrief ranked by meaning rather than time, a scrubber that rebuilds every view as of a past moment, and a **horizon** that projects what Muster knows (lease ends, deferrals, the ready queue running dry, the human's own subscription lapsing). *Wireframes 01, 02, 03.*
+
+**P10. Supervise capacity, not just state.**
+Fan-out and neglect-tolerance research: how many agents one person can supervise depends on how long each runs well unattended and on the wait times the person causes [18–20]. The agent view shows time since human touch against a tolerance learned from the lane's history; the decision card shows the cost of the human's waiting; the contract's statistics show how often the human was needed. *Wireframes 06, 10.*
+
+**P11. Respect the pane.**
+The spike's rules: dirty 256-px tiles are cheap, full Retina redraws are not; hover belongs on its own layer; draw only on change; the server is slow after idling. A calm UI is also an idle UI: nothing animates, lease rings step once a minute, and the screen redraws only what changed. Text lives in terminal cells, which cost no tiles and are readable by agents through `rex capture`. *Section 9.*
+
+## 3. Information architecture
+
+**Objects.** Task (with its links, claim, notes, events, evidence), agent (identity, claim, inbox, heartbeat), notice, check, and the views that combine them. The human is an object too: `mac:human`, an agent in Muster's model with an inbox, subscriptions and a read position, which anchors "since you left" on every machine.
+
+**Display statuses.** Muster stores four statuses (`open`, `in_progress`, `blocked`, `closed`); the UI shows the states a supervisor reasons with, all derived from the record:
+
+| Display | Glyph | From the record |
+| --- | --- | --- |
+| ready | hollow circle | `open`, every blocker closed, not deferred, not an epic (`muster ready`'s rule) |
+| waiting | dotted circle | `open` with an open blocker (a `blocks` edge) |
+| claimed | half circle + lease ring | `in_progress`; the ring is `lease_until − now` of the lease |
+| on you | indigo diamond | `blocked` with `on: person` (v1); later an open `ask` or a close gate |
+| blocked | square with a bar | `blocked` on `task` or `external` |
+| deferred | clock | `open` with `defer_until` in the future |
+| closed | check (faded) | `closed`; the outcome as text |
+| proposed *(later)* | dashed circle with a plus | the roadmap's triage status |
+
+"On you" is derived in v1 from `blocked.on = person`, which today also covers "waits on the orchestrator". Section 8 proposes how to tell the two apart.
+
+**Views and navigation.** Six top-level views on number keys (Overview, Graph, Agents, Inbox, Health, Debrief), plus detail views for a task and an agent, reached from any mention. Shneiderman's levels map to HP-HMI's display hierarchy: Overview is level 1 (the whole span of control), Graph, Agents, Inbox and Health are level 2, task and agent details are level 3, and the raw `/metrics`, doctor output and event log are level 4.
+
+**Persistent chrome.** Three rows never move (visual momentum [59]): the tab row with the stream's liveness and the clock; the **attention line** (how many things need you, the board's counts, the first responder); and the key row, which ends with the current view's address.
+
+**Addresses.** Every view and region has one (section 6). The grammar:
+
+```
+@overview  @graph?focus=mus-88  @debrief?since=13:05  @health/notifier_lag
+@mus-74  @mus-74.lane  @mus-74.evidence  @mus-74.notes  @mus-74.brief  @mus-74.graph
+@agent/mac:r4-notifier  @agent/mac:r4-notifier.heartbeat  .plan  .peek
+@inbox/mac:human  @inbox/mac:human#2011
+any address + ?at=2026-12-08T15:30        the same view in the past
+```
+
+## 4. The screens
+
+### 01 Overview: does anything need me?
+Three columns at 171 cells. **Needs you** holds decision and "blocked on you" cards, each with who asked and who relayed it, the question in the agent's words, *why you* (the contract row, or "no agent can do it"), what it holds up, and the read-only command that shows the rest. Below it: **Later, not now** (a real but distant operator task, scheduled rather than alarmed), **Handled for you** (what the orchestrator did, with its rule), and the **board** per project. The middle column has the orchestrator's band and one **flight strip** per agent [16], sorted by attention: name, kind and model, task, evidence ladder, the last 60 minutes (renewal ticks, note dots, PR squares), last note, lease ring. Quiet work (renewing with no notes) and stopped renewals are tinted, not alarmed. The right column has the **horizon** (the next 3 hours), **vitals** as gray sparklines in normal bands, and **watching for you** (the monitoring chain).
+
+*States:* needs-you present (01), all clear (02), cannot vouch (02's inset), narrow (11). *Data:* `/v1/tasks?status=…`, a new agents list, `/v1/stream`, `/v1/inbox` as `mac:human`, `/v1/doctor`, `/metrics`.
+
+### 02 Overview, all clear
+The same view with nothing to do. "Nothing needs you." in words, with the time and the source, then the **receipt** (nine checks, each naming its endpoint or metric), **what would break the calm** (the interrupt rules in four lines and the escalation path that works while the UI is closed), **you can leave for** (the earliest *known* future need, here the ready queue running dry, with the explicit caveat that unscheduled needs are pushed), and the **negative state**: when the stream drops or `musterd` is unready, the column says it can't confirm, shows the last good time, and grays the receipt. Agents recede to three gray lines each.
+
+### 03 Debrief: since you left
+Opens with **one sentence** built from the counts by a fixed template (not a model): what closed, what merged, what now waits on you, what went wrong and recovered. A **swimlane timeline** has one lane per agent that held a claim (bars are claims, dashes are lapsed leases, dots are notes, squares are PRs, checks are closes, crosses are expiries, diamonds are blocks on you), plus a health lane, a lane for the human (last look, pushes), and the event density above. A **scrubber** (drag, or `[` `]` by event) rebuilds every view as of that moment from the event log, under a persistent teal frame so the past is never mistaken for now. The changes are **ranked for you** (needs you, your epics, handled, noise), epics show before/after progress, and **then → now** small multiples show the deltas.
+
+### 04 Dependency graph: the frontier
+Epic bands (`parent_of`) run horizontally; `blocks` edges run left to right in layers. The **critical path** to a chosen milestone is drawn heavy with an estimate from median task lengths; **leverage** badges count the open tasks downstream of each blocker ("unblocks 14"), indigo when the blocker waits on you, so the value of an answer is visible. The frontier is drawn in full; closed work folds into its band, deep waiting work into stacks ("+18 waiting · Phase 4"). **Hover** draws the node's neighbourhood and a card on a separate transparent layer. A left panel states the filter, the critical path and the leverage ranking in text, with a legend and a whole-graph minimap.
+
+### 05 Task detail: what backs this close
+The header states the verdict and the evidence ladder's count. **Acceptance** lists each criterion with who vouches for it: *verified* (an audit finding, a test, a check outside the worker) or *claimed* (the worker's report alone). **Provenance** is the chain from brief to unblocked tasks (claim, a lapse while the Mac lid was closed, revive, commits, PR, CI, audit with its must-fix and re-audit, merge, close), each step marked by **source**: an event Muster recorded, evidence the orchestrator recorded and Muster shape-checked (Muster never calls GitHub, per the roadmap's close-gate decision), the worker's own report, or a live lookup the UI made. The ladder checks that the audited head is the merged head. Right: links, claim history, cost against budget (later), and the source legend. Bottom: the task's **lane** (events in `task_rev` order on a time axis) and **who was told** (each notice the task caused and whether it was delivered by push or read from the inbox).
+
+### 06 Agent detail
+Identity chips (kind, model, role, launcher, run, machine, push target, inbox position) and a large lease ring. **Intent** from the brief, then the **plan** the worker posted as a note, ticked off by its later notes and labelled as the worker's word. **Notes**, and a **peek** at the last lines of the worker's Rex pane (`rex capture`, read-only). The **heartbeat**: the lease as a sawtooth (each renewal resets it; a stall runs down through the warn line), notes, questions, turns and tokens on one axis. **Supervision**: time since the human and since the orchestrator touched it, against a tolerance. **Track record** for this model and role in this project. **Steer** (later) as dashed placeholders with the exact command beside each. **Its inbox**: whether its warnings reached it.
+
+### 07 Inbox and the attention model
+The **funnel** (1,284 events → 212 notices → 205 handled by agents → 7 queued → 2 pushed) makes the filtering visible and auditable. The **attention budget**: interrupts per hour against a ceiling, the priority mix against 5/15/80, floods grouped, chatter held. The **rules** table: for each notice kind, its first responder, when it reaches the human, the expected response, whether it can be shelved, and its tier. **Your inbox** shows each notice with how it was delivered or why it was held. **Every inbox** shows unread counts and push results per agent; here it finds a real fault (a worker whose pushes fail, which explains its stopped renewals in 01). **Shelved and scheduled** items expire and record who shelved them. **Snooze to activity** hides an item until it changes or a time passes (Linear [38]).
+
+### 08 Health: checks and vitals
+All 27 doctor checks as a quiet matrix (gray when ok, dashed when shelved, a faint mark when one recovered). Nine panels over 24 hours: read and write latency against N2 and N3, notifier lag against 15 s and 60 s with the earlier warn as a tinted span, notices per hour as small multiples by kind, memory against each unit's N9 share as bullet graphs, leases (renewals, expiries, reaper), backups as bullet graphs against their thresholds, flow (claims, closes, work in progress), pushes and the store. Tufte's sparklines and small multiples, Few's bullet graphs, no gauges [50–52].
+
+### 09 Shared view: addresses, pointing and the text twin *(novel)*
+Two Rex panes side by side: the UI in address mode, and the orchestrator's Claude session. The human asks why uwb-151 stalled; the orchestrator answers *with addresses* (`@uwb-151.lane`, `@inbox/mac:uwb-fw-ota`), runs `muster ui point @uwb-151.lane`, and the UI outlines that region in teal, saying who pointed and when. The orchestrator read the same region as its **text twin** (`muster view @uwb-151.lane --text`), which is shown in its pane. The palette completes addresses and verbs; addresses in notes and reports are links; ⌥-click pastes a region's address into the session beside it.
+
+### 10 Later: a decision card and the delegation contract *(novel, beyond read-only)*
+The decision card for `muster ask` / `answer`: the question, short context, **options with consequences** proposed by the asking agent (with its recommendation), **the default if nobody answers** and the **cost of waiting**, evidence as addresses, one-key answers, and **not mine**, which hands it back and counts as a vote to change the contract. The **delegation contract**: for each class of action (claim, respawn, take back, merge, triage, contract change, unsettled design choice, close an epic, budgets, force-push), what agents may do at each stage (see, judge, decide, act [3]) in five words (auto, tell, ask, you, never), the roles (Feng et al.'s levels [30]), and statistics that tell the human whether to delegate more or less.
+
+### 11 Narrow pane
+At 54 columns and with no images, the overview keeps its reading order and gets shorter: two-line strips without machine prefixes, a four-cell lease bar, text horizon, cell sparklines, the monitoring chain, since-you-left and the board. This layout *is* the text twin of `@overview`.
+
+## 5. Interactions
+
+**Keyboard first**, mouse fully supported. Global: `1`–`6` views, `:` palette, `/` filter or find, `⏎` open, `esc` back, `a` address mode, `y` copy the address under the pointer (or of the view), `[` `]` step time, `{` `}` jump between events, `?` help. Per view: `j` `k` move, `f` focus (graph), `+` `−` hops, `c` critical path, `e` expand a fold, `p` peek or provenance, `t` the agent's task, `h` snooze to activity, `s` shelve, `n` next unread, `m` mark seen (moves the human's read position; a v1.1 write of the human's own inbox only), `u` unread only.
+
+**Mouse.** Hover shows a card and highlights neighbours on the hover layer; click opens; drag pans the graph and the scrubber; wheel zooms the graph with the spike's preview-then-refine; ⌥-click copies or pastes an address. Mouse coordinates arrive in device pixels (mode 1016), so hit-testing is exact.
+
+**The palette** takes an address, a task id, an agent name, a view, or a verb: `open`, `point` (to another agent's attention, later), `copy`, `twin` (show the text twin in a split), `?at=` (time-travel the current view), `split right` (open the view in a new Rex pane beside this one, through `rex`).
+
+**Steering in v1** is the command shadow: wherever an action would go, the UI shows the exact CLI command (`muster show`, `muster note`, `muster renew`, `rex-agent tell`, `rex focus`), in copyable terminal text. The human or the orchestrator runs it. This keeps v1 read-only while making it actionable, and teaches the CLI that agents use.
+
+## 6. The novel ideas, and why
+
+1. **The all-clear receipt (confident zero).** An empty queue is evidence only if the UI shows what it checked and that its own monitoring works. The receipt, the "what would break the calm" rules, and the cannot-vouch state turn silence into a statement. This answers "how does the UI show nothing needs you confidently". *(02)*
+
+2. **Attention as a budget, with agents as first responders.** Alarm management's discipline (rationalization, rates, floods, chatter, shelving with expiry) applied to agent notices, with the orchestrator as tier one and the human as tier two, and the funnel shown so the filtering is auditable. The human sets the budget; the UI reports how it was spent. *(01, 07)*
+
+3. **Evidence over confidence: the ladder, sources, claimed vs verified.** Trust in a delegate is earned by evidence and calibrated by its track record, not by a confidence number. Marking every fact by who says so lets a worker's report never pass for something Muster witnessed, and lets the human see exactly where verification stops. *(05, 06)*
+
+4. **Shared deixis: addresses, pointing, the text twin.** Human–agent teams need a common way to say "this" and "there". Every region has a stable name; an agent can point at it on the human's screen; the human can hand a name to an agent; and both read the same content, one as pixels and one as text. The text twin is also the narrow and no-graphics layout, so there is one structure, not two UIs. Pointing goes over a local socket to the running UI, so it needs no Muster write and no API change. *(09, 11)*
+
+5. **Projection: the horizon and "you can leave for".** Projection is what supervisory displays most often lack. Muster knows lease ends, deferrals, the ready queue and median task lengths; the UI turns them into the next known need and an honest estimate of how long the human can stay away. *(01, 02)*
+
+6. **Debrief as a replayable, ranked story.** A sentence, swimlanes, a scrubber that time-travels every view, and changes ranked by what they mean for the human; the human's last look is their read position in Muster, so it is the same everywhere. *(03)*
+
+7. **The delegation contract, visible and tunable.** Levels of automation per stage and per class of action, in plain words, with the statistics that show whether to move a row. Every "why you" on a decision card links to the row that made it the human's. *(10)*
+
+8. **Heartbeat and time since human touch.** The lease sawtooth makes a stall, a long turn or a sleep visible at a glance, and neglect time against a learned tolerance gives the human a principled reason to look, without an alarm. *(06)*
+
+## 7. v1 (read-only) and later
+
+| Capability | v1 | Later |
+| --- | --- | --- |
+| Overview, graph, agents, task and agent detail, health, debrief | yes, from `/v1`, `/v1/stream`, `/v1/inbox`, `/metrics`, `/v1/doctor` | |
+| Needs-you queue | from `blocked --on person` and the human's inbox | from `ask`, close gates, and a "waits on the human" marker |
+| Attention tiers, budget, shelving, snooze | computed in the UI; shelving is local state | server-side rules the orchestrator also honours |
+| Addresses, palette, text twin | yes (`muster view` in the CLI renders the same view models) | |
+| Pointing | `muster ui point`, local socket, no Muster write | pointing across machines (through `rex-agent tell`) |
+| Peek at a worker's pane | `rex capture`, read-only, local | |
+| Mark seen | | v1.1: advances `mac:human`'s read position (its own inbox) |
+| Answer, take back, extend, release, message | command shadows only | buttons that run the same commands, behind confirmation |
+| Decision cards with options and defaults | | with `muster ask` / `answer` |
+| Delegation contract | read from the orchestrator's rules file | a project setting Muster checks |
+| Budgets and cost | | with the roadmap's budgets item |
+| Live CI state | | optional `gh` lookups by the UI, labelled live, never stored |
+
+## 8. What the API would need
+
+The UI can be built on today's `/v1` for a small board, but several views need aggregates or history that would otherwise mean listing every task or keeping state in the client. In order of need:
+
+1. **Counts.** `GET /v1/counts?by=status,project,agent[&at=T]`: counts by display status (ready and waiting need the readiness rule, so the server should compute them) per project and per agent, and optionally as of a time for the debrief's then → now. The roadmap already names this.
+2. **Agents.** `GET /v1/agents`: each agent's kind, model, launcher, run, machine, push target, `last_seen`, retired flag, current claim and inbox position. Today there is no agents resource.
+3. **A project graph in one request.** `GET /v1/projects/{key}/graph?frontier=…&hops=2`: nodes and edges with display status and a downstream-open count (leverage), so the UI doesn't make 500 `/tasks/{id}/graph` calls. Layout stays in the client.
+4. **Events by time, across tasks.** `GET /v1/events?since=T&until=T[&project=…]`, paged in commit order, to rebuild any view at a past time and to build the debrief. The stream's resume (`Last-Event-ID`) covers the live tail.
+5. **Metric history.** `GET /v1/series?metric=…&range=24h&step=5m`, served from an extended version of the in-memory hour window (5-minute steps for 24 hours is 288 points per series, small against N9). Without it, the UI shows only the hour window and what it sampled while open.
+6. **A supervisor's read of notices.** Read-only access to other agents' notice metadata (`GET /v1/notices?agent=…`), or at least per-agent unread counts and last push results in `/v1/agents`, since a UI on the Mac can only name `mac:` agents for `/v1/inbox`.
+7. **Telling "waits on the human" from "waits on the orchestrator".** `blocked.on = person` covers both. Options: a `blocked.who` field (an agent id, `mac:human`), or the roadmap's owner field, or the `ask` item's addressee. Until then, the UI treats `on: person` as the human's and lets the orchestrator re-label by note.
+8. **Later items** that each need a contract change already listed in the roadmap: `ask` / `answer` (`answered` notices), close gates with evidence, `no_progress`, budgets and cost, triage's `proposed`.
+
+`muster view <address> [--text|--json]` is a CLI addition, not an API one: it renders the same view models as the UI from the same endpoints, so the text twin and the pixels can't drift.
+
+## 9. Mapping to the pane
+
+**Cells and pixels.** Every layout sits on the terminal's cell grid (14×28 px cells on Retina). Words are terminal text, drawn by ratatui through a backend that never reads the terminal (the spike's one-stdin-reader rule); they cost no tiles, stay crisp, can be selected and copied, and are readable by agents through `rex capture`. Pixels are kitty images placed at cell positions, used only where position carries meaning: strips' ladders and timelines, lease rings, the graph, charts, the heartbeat, the swimlanes. Cells under an image are marked skip so ratatui doesn't paint them.
+
+**Tiles and layers.** Images are 256-px tiles over shared memory (zlib inline over `rex -S`). Three layers: the base (static per state), the hover layer (a transparent image above the graph or a strip, so hover re-sends one small image, not every tile its edges cross: the spike's first "if continued" item), and the pointing layer (the teal outline). The scrubber's frame is a fourth, shown only while replaying.
+
+**What changes, and what it costs.** Nearly nothing moves. A new note changes one strip's tile or two; a lease ring steps at most once a minute (one tile); a chart gains a column through the ring-image technique; a stream event that changes a count changes text cells only. A view switch is a full redraw, streamed in budget-sized chunks under the previous frame. The idle state draws zero frames, which also avoids the Rex server's slow-after-idle path except on real changes. Animations are limited to a 150 ms fade of the pointing outline and of a hover card, both on their own layers.
+
+**Pacing.** At most one frame in flight and one per refresh, drawn only on change, with the budget from the display's refresh rate (60 Hz by default and over SSH). Nothing in the design depends on 120 Hz.
+
+## 10. How it degrades
+
+| Situation | What changes |
+| --- | --- |
+| A wide pane, ≥ 150 columns | The three-column layouts as drawn (01–10) |
+| 100–149 columns | Two columns: horizon and vitals fold under the agents; the graph's left panel becomes a toggle |
+| 60–99 columns | One column; strips keep a small pixel ladder and lease ring; charts become one-line sparklines |
+| < 60 columns, or no kitty graphics | Text only (11): the text twin as the layout; Unicode bars and sparklines; every address and key still works |
+| 60 Hz display | No change: the UI is still most of the time; 120 Hz only makes hover and drag smoother |
+| `rex -S` to another host | Shared memory isn't available: images go inline as zlib, so the UI uses fewer and smaller pixel regions (the 60–99 layout's pixels) and keeps text crisp |
+| Another terminal with kitty graphics | The pixel layouts, if it supports placement and 1016 mouse; the probe decides, else text only |
+| A terminal without them | Text only, as above; `muster view --text` in a loop is the minimum |
+| The stream drops or `musterd` is unready | The cannot-vouch state (02): last good time, grayed receipt, retries, `muster doctor` |
+| The AppKit/SwiftUI window | The same views, addresses and text twin. Adds a menu-bar item with the attention count (the most glanceable periphery), native notifications for the Interrupt tier, real tooltips and focus rings, and system dark mode. Loses: living beside the agents' panes in Rex, and `rex capture` of the UI itself (the window must serve its text twin over the local socket instead) |
+
+## 11. Open questions for the user
+
+1. **The interruption channel when the UI is closed.** Today the orchestrator relays to you. Should Interrupt-tier items also go to `webhook:phone` (Muster's own push to `mac:human`), and with what quiet hours?
+2. **Who decides "on you".** Is `blocked --on person` always you, or should Muster record which person or agent (section 8, item 7) before v1?
+3. **Pointing scope.** Is a local socket on the Mac enough for v1, or should an orchestrator on the Debian PC be able to point at the UI on the Mac (through `rex-agent tell`)?
+4. **Peek.** Is showing the last lines of a worker's pane in the UI wanted, or should the UI stay strictly on Muster's data?
+5. **The delegation contract's home.** Keep it in the orchestrator's brief and CLAUDE.md (and have the UI read a file), or make it a Muster project setting that close gates and asks enforce?
+6. **The first write.** Which comes first after read-only: mark seen (your own read position), answer (with `ask`), or take back?
+7. **Live GitHub state.** Should the UI ever call `gh` for CI status, clearly labelled live, or show only what the orchestrator recorded as evidence?
+
+## 12. References
+
+Verified links; see [`literature.md`](literature.md) for the notes on each.
+
+1. Horvitz, E. (1999). Principles of mixed-initiative user interfaces. *CHI '99*. https://doi.org/10.1145/302979.303030
+2. Amershi, S., et al. (2019). Guidelines for Human-AI Interaction. *CHI '19*. https://doi.org/10.1145/3290605.3300233
+3. Parasuraman, R., Sheridan, T. B., & Wickens, C. D. (2000). A model for types and levels of human interaction with automation. *IEEE SMC-A* 30(3). https://doi.org/10.1109/3468.844354
+4. Sheridan, T. B., & Verplank, W. L. (1978). *Human and Computer Control of Undersea Teleoperators*. MIT. https://ntrl.ntis.gov/NTRL/dashboard/searchResults/titleDetail/ADA057655.xhtml
+5. Parasuraman, R., & Manzey, D. H. (2010). Complacency and bias in human use of automation. *Human Factors* 52(3). https://doi.org/10.1177/0018720810376055
+6. Bainbridge, L. (1983). Ironies of automation. *Automatica* 19(6). https://doi.org/10.1016/0005-1098(83)90046-8
+7. Endsley, M. R., & Kiris, E. O. (1995). The out-of-the-loop performance problem and level of control in automation. *Human Factors* 37(2). https://doi.org/10.1518/001872095779064555
+8. Endsley, M. R. (1995). Toward a theory of situation awareness in dynamic systems. *Human Factors* 37(1). https://doi.org/10.1518/001872095779049543
+9. Endsley, M. R., & Jones, D. G. (2012). *Designing for Situation Awareness* (2nd ed.). https://doi.org/10.1201/b11371
+10. ANSI/ISA-18.2-2016, *Management of Alarm Systems for the Process Industries*. https://www.isa.org/products/ansi-isa-18-2-2016-management-of-alarm-systems-for
+11. EEMUA Publication 191 (4th ed., 2024). https://eemua.org/getattachment/9d3f8071-55c3-49bf-a74a-3bf6ad4a2e0f/Contents-EEMUA-Publication-191-Edition4-November-2024.pdf
+12. VanCamp, K. (2016). Alarm management by the numbers. *Chemical Engineering*. https://www.chemengonline.com/alarm-management-numbers/ (the 5/15/80 mix, flood and chatter definitions, from ISA-18.2, EEMUA 191 and IEC 62682; the standards are paywalled)
+13. UK HSE. Alarm management. https://www.hse.gov.uk/Humanfactors/topics/alarm-management.htm
+14. Hollifield, B., Oliver, D., Nimmo, I., & Habibi, E. (2008). *The High Performance HMI Handbook*. PAS. https://search.worldcat.org/title/high-performance-hmi-handbook/oclc/968981236
+15. Bartels, N. (2011). The ultimate HMI. *Control*. https://controlglobal.com/articles/2011/the-ultimate-hmi
+16. Mackay, W. E. (1999). Is paper safer? The role of paper flight strips in air traffic control. *ACM TOCHI* 6(4). https://doi.org/10.1145/331490.331491
+17. Patterson, E. S., Watts-Perotti, J., & Woods, D. D. (1999). Voice loops as coordination aids in Space Shuttle mission control. *CSCW* 8(4). https://doi.org/10.1023/A:1008722214282
+18. Cummings, M. L., & Mitchell, P. J. (2008). Predicting controller capacity in supervisory control of multiple UAVs. *IEEE SMC-A* 38(2). https://doi.org/10.1109/TSMCA.2007.914757
+19. Olsen, D. R., & Wood, S. B. (2004). Fan-out: measuring human control of multiple robots. *CHI '04*. https://doi.org/10.1145/985692.985722
+20. Crandall, J. W., Goodrich, M. A., Olsen, D. R., & Nielsen, C. W. (2005). Validating human–robot interaction schemes in multitasking environments. *IEEE SMC-A* 35(4). https://doi.org/10.1109/TSMCA.2005.850587
+21. Weiser, M., & Brown, J. S. (1995). Designing calm technology. https://calmtech.com/papers/designing-calm-technology.html
+22. Case, A. Principles of Calm Technology. https://calmtech.com/
+23. McFarlane, D. C., & Latorella, K. A. (2002). The scope and importance of human interruption in HCI design. *HCI* 17(1). https://doi.org/10.1207/S15327051HCI1701_1
+24. McFarlane, D. C. (2002). Comparison of four primary methods for coordinating the interruption of people in HCI. *HCI* 17(1). https://doi.org/10.1207/S15327051HCI1701_2
+25. Iqbal, S. T., & Bailey, B. P. (2008). Effects of intelligent notification management on users and their tasks. *CHI '08*. https://doi.org/10.1145/1357054.1357070
+26. Iqbal, S. T., & Bailey, B. P. (2007). Understanding and developing models for detecting and differentiating breakpoints. *CHI '07*. https://doi.org/10.1145/1240624.1240732
+27. Mark, G., Gudith, D., & Klocke, U. (2008). The cost of interrupted work: more speed and stress. *CHI '08*. https://doi.org/10.1145/1357054.1357072
+28. Mozannar, H., et al. (2025). Magentic-UI: towards human-in-the-loop agentic systems. arXiv:2507.22358. https://arxiv.org/abs/2507.22358
+29. Feng, K. J. K., et al. (2024/2026). Cocoa: co-planning and co-execution with AI agents. arXiv:2412.10999. https://arxiv.org/abs/2412.10999
+30. Feng, K. J. K., McDonald, D. W., & Zhang, A. X. (2025). Levels of autonomy for AI agents. arXiv:2506.12469. https://arxiv.org/abs/2506.12469
+31. Shavit, Y., et al. (2023). Practices for governing agentic AI systems. OpenAI. https://openai.com/index/practices-for-governing-agentic-ai-systems/
+32. Schluntz, E., & Zhang, B. (2024). Building effective agents. Anthropic. https://www.anthropic.com/engineering/building-effective-agents
+33. Nielsen, J. (2023). AI: first new UI paradigm in 60 years. NN/g. https://www.nngroup.com/articles/ai-paradigm/
+34. Google PAIR. People + AI Guidebook. https://pair.withgoogle.com/guidebook
+35. GitHub Docs. Managing agent sessions (Copilot cloud agent). https://docs.github.com/en/copilot/how-tos/use-copilot-agents/cloud-agent/track-copilot-sessions
+36. OpenAI. Codex Cloud documentation. https://learn.chatgpt.com/docs/cloud
+37. LangChain. LangSmith observability. https://docs.langchain.com/langsmith/observability
+38. Linear Docs. Triage. https://linear.app/docs/triage
+39. Linear Docs. Inbox. https://linear.app/docs/inbox
+40. Linear Docs. Cycles. https://linear.app/docs/use-cycles
+41. Linear Docs. Assign and delegate issues. https://linear.app/docs/assigning-issues
+42. GitHub Docs. About protected branches. https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-protected-branches/about-protected-branches
+43. GitHub Docs. Managing a merge queue. https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue
+44. GitHub Docs. About status checks. https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/collaborating-on-repositories-with-code-quality-features/about-status-checks
+45. PagerDuty Docs. Incidents overview. https://docs.pagerduty.com/incident-management/incidents/overview
+46. incident.io Docs. Generating your incident timeline. https://docs.incident.io/post-incident/timeline
+47. incident.io Docs. Alert grouping. https://docs.incident.io/alerts/grouping-alerts
+48. incident.io Docs. Status pages. https://docs.incident.io/status-pages/overview
+49. Shneiderman, B. (1996). The eyes have it. *IEEE Visual Languages*. https://doi.org/10.1109/VL.1996.545307
+50. Tufte, E. R. (2006). *Beautiful Evidence*, "Sparklines". https://www.edwardtufte.com/notebook/sparkline-theory-and-practice-edward-tufte/
+51. Tufte, E. R. (2001). *The Visual Display of Quantitative Information*. https://www.edwardtufte.com/book/the-visual-display-of-quantitative-information/
+52. Few, S. (2006). *Information Dashboard Design*; Bullet graph design specification. https://www.perceptualedge.com/articles/misc/Bullet_Graph_Design_Spec.pdf
+53. Munzner, T. (2014). *Visualization Analysis and Design*. https://doi.org/10.1201/b17511
+54. Sugiyama, K., Tagawa, S., & Toda, M. (1981). Methods for visual understanding of hierarchical system structures. *IEEE SMC* 11(2). https://doi.org/10.1109/TSMC.1981.4308636
+55. Eclipse Layout Kernel. ELK Layered. https://eclipse.dev/elk/reference/algorithms/org-eclipse-elk-layered.html
+56. Furnas, G. W. (1986). Generalized fisheye views. *CHI '86*. https://doi.org/10.1145/22627.22342
+57. Card, S. K., & Nation, D. (2002). Degree-of-interest trees. *AVI '02*. https://doi.org/10.1145/1556262.1556300
+58. van Ham, F., & Perer, A. (2009). Search, show context, expand on demand. *IEEE TVCG* 15(6). https://doi.org/10.1109/TVCG.2009.108
+59. Woods, D. D. (1984). Visual momentum. *IJMMS* 21(3). https://doi.org/10.1016/S0020-7373(84)80043-7
+60. Vicente, K. J., & Rasmussen, J. (1992). Ecological interface design. *IEEE SMC* 22(4). https://doi.org/10.1109/21.156574
+61. Simons, D. J., & Rensink, R. A. (2005). Change blindness: past, present, and future. *TiCS* 9(1). https://doi.org/10.1016/j.tics.2004.11.006
+
+Muster's own documents: [overview](../overview.md), [data model](../data-model.md), [notices](../notices.md), [CLI and API](../cli-and-api.md), [operations](../operations.md), [roadmap](../roadmap.md), [the UI spike](../spikes/ui-kitty-pane.md).
+
+*All data in the wireframes is illustrative: task ids, agents, PR numbers and times are made up to be realistic for this deployment.*
