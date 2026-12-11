@@ -70,6 +70,9 @@ pub struct RenderArgs {
     /// when absent.
     #[arg(long)]
     pub tz: Option<String>,
+    /// Draw this task as a click on its card or strip shows it, over the screen.
+    #[arg(long)]
+    pub task: Option<String>,
 }
 
 /// A screen by name.
