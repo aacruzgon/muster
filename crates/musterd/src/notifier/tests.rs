@@ -3,7 +3,7 @@
 //! of a batch. Real time drives its loop (a poll a second, a 200 ms batch window).
 
 use core::num::NonZeroU32;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -32,15 +32,39 @@ use crate::config::Config;
 // ---- A store that lets a test commit during the ready scan --------------------------
 
 /// `MemStore`, with a close that commits right after `ready` has read: a commit made during
-/// the scan at a start with no cursor, after its tasks were read.
-struct Hooked {
+/// the scan at a start with no cursor, after its tasks were read. The health timer's tests
+/// use it too, for writes of notices that fail.
+pub(crate) struct Hooked {
     inner: Arc<MemStore>,
     during_scan: Mutex<Option<(WriteContext, CloseRequest)>>,
     /// Whether reading the owed pushes fails.
     owed_unreadable: std::sync::atomic::AtomicBool,
+    /// What the coming writes of notices do, the first first; they succeed once it is empty.
+    pub(crate) notice_faults: Mutex<VecDeque<NoticeFault>>,
+    /// How many times the unread inboxes were read.
+    pub(crate) unread_reads: std::sync::atomic::AtomicUsize,
+}
+
+/// How a write of notices fails.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum NoticeFault {
+    /// It writes nothing.
+    Refused,
+    /// It commits, and its answer is lost.
+    AnswerLost,
 }
 
 impl Hooked {
+    pub(crate) fn new(inner: Arc<MemStore>) -> Self {
+        Self {
+            inner,
+            during_scan: Mutex::new(None),
+            owed_unreadable: std::sync::atomic::AtomicBool::new(false),
+            notice_faults: Mutex::new(VecDeque::new()),
+            unread_reads: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
     async fn after_ready(&self) {
         let pending = self
             .during_scan
@@ -283,7 +307,24 @@ impl Store for Hooked {
         self.inner.subscriptions(now).await
     }
     async fn write_notices(&self, notices: Vec<NewNotice>) -> StoreResult<Vec<Notice>> {
-        self.inner.write_notices(notices).await
+        let fault = self
+            .notice_faults
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop_front();
+        match fault {
+            None => self.inner.write_notices(notices).await,
+            Some(NoticeFault::Refused) => Err(muster_store::StoreError::Busy),
+            Some(NoticeFault::AnswerLost) => {
+                let _ = self.inner.write_notices(notices).await?;
+                Err(muster_store::StoreError::Busy)
+            }
+        }
+    }
+    async fn unread_inboxes(&self) -> StoreResult<Option<Vec<muster_store::UnreadInbox>>> {
+        self.unread_reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.inner.unread_inboxes().await
     }
     async fn raise_notice_counter(&self, next: NoticeNumber) -> StoreResult<()> {
         self.inner.raise_notice_counter(next).await
@@ -404,11 +445,7 @@ impl Fx {
     async fn new() -> Self {
         let clock = MemClock::new(t0());
         let mem = Arc::new(MemStore::new(clock.clone()));
-        let store = Arc::new(Hooked {
-            inner: Arc::clone(&mem),
-            during_scan: Mutex::new(None),
-            owed_unreadable: std::sync::atomic::AtomicBool::new(false),
-        });
+        let store = Arc::new(Hooked::new(Arc::clone(&mem)));
         let now = clock.clone();
         let state =
             AppState::new(Arc::clone(&store), config()).with_clock(Arc::new(move || now.now()));

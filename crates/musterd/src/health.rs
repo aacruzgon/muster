@@ -7,10 +7,16 @@
 //! subscription names `health`, one per agent (docs/notices.md, "Health notices"). The
 //! notices go through the notifier's write, so they are pushed like any other.
 //!
-//! The last level of each check lives in memory, and every check starts at `ok`: the first
-//! pass after a start tells of each check that isn't. A check a pass doesn't run keeps its
-//! level. A change that can't be written, because the database is what failed, is kept and
-//! written by a later pass.
+//! A level counts once [`HELD`] passes in a row have found it, so a check judged at one
+//! instant, such as a database read that just missed its 500 ms, can't send a notice a
+//! minute. The level last told of each check lives in memory, and every check starts at
+//! `ok`: after a start, the second pass tells of each check that both found at one other
+//! level. A check a pass doesn't run keeps its level.
+//!
+//! A change that can't be written, because the database is what failed, is kept in memory,
+//! up to [`MOST_UNSENT`] of them, and written by a later pass. The store writes a notice
+//! once per recipient and source, so a retry of a write that did commit adds nothing. A
+//! restart loses what is still kept.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::time::Duration;
@@ -27,8 +33,8 @@ use crate::{AppState, doctor};
 /// How often the checks run.
 pub const EVERY: Duration = Duration::from_secs(60);
 
-/// How long a pass waits for the unread inboxes.
-const READ_TIMEOUT: Duration = Duration::from_secs(2);
+/// The passes in a row that must find a check at a new level before the change is told.
+const HELD: u32 = 2;
 
 /// The most changes kept while they can't be written; the oldest go first.
 const MOST_UNSENT: usize = 200;
@@ -50,22 +56,64 @@ pub async fn run<S: Store + 'static>(state: AppState<S>) -> anyhow::Result<()> {
 /// What the timer remembers between passes.
 #[derive(Debug, Default)]
 struct Watch {
-    /// Each check's level at the last pass that ran it, by its wire name; `ok` when absent.
-    levels: BTreeMap<String, HealthLevel>,
+    /// Each check's levels, by its wire name; one never seen is `ok`.
+    levels: BTreeMap<String, Levels>,
     /// The changes not yet written, oldest first, each with the instant of its pass.
     unsent: VecDeque<(HealthChange, Timestamp)>,
 }
 
+/// One check's level as its subscribers know it, and what the passes since have found.
+#[derive(Debug, Clone, Copy)]
+struct Levels {
+    /// The level last told; `ok` before any change.
+    told: HealthLevel,
+    /// Another level, and how many passes in a row have found it.
+    found: Option<(HealthLevel, u32)>,
+}
+
+impl Default for Levels {
+    fn default() -> Self {
+        Self {
+            told: HealthLevel::Ok,
+            found: None,
+        }
+    }
+}
+
+impl Levels {
+    /// Records the level a pass found, and answers the level left when this pass makes it
+    /// the check's level.
+    fn find(&mut self, level: HealthLevel) -> Option<HealthLevel> {
+        if level == self.told {
+            self.found = None;
+            return None;
+        }
+        let passes = match self.found {
+            Some((found, passes)) if found == level => passes + 1,
+            _ => 1,
+        };
+        if passes < HELD {
+            self.found = Some((level, passes));
+            return None;
+        }
+        self.found = None;
+        Some(core::mem::replace(&mut self.told, level))
+    }
+}
+
 impl Watch {
     async fn pass<S: Store + 'static>(&mut self, state: &AppState<S>) {
-        refresh_gauges(state).await;
+        // Read once, for the gauge and for `unread_inboxes`.
+        let unread = doctor::read_unread(state).await;
+        refresh_gauges(state, &unread).await;
         let at = state.now();
-        let checks = doctor::checks(state).await;
+        let checks = doctor::checks(state, core::future::ready(unread)).await;
         self.observe(&checks, at);
         self.send(state).await;
     }
 
-    /// Records the levels a pass found at `at`, and keeps each change to be sent.
+    /// Records the levels a pass found at `at`, and keeps each change that now holds, to be
+    /// sent.
     fn observe(&mut self, checks: &[CheckResult], at: Timestamp) {
         for result in checks {
             let Some(check) = wire_name(result) else {
@@ -76,13 +124,9 @@ impl Watch {
                 CheckLevel::Warn => HealthLevel::Warn,
                 CheckLevel::Fail => HealthLevel::Fail,
             };
-            let was = self
-                .levels
-                .insert(check.clone(), level)
-                .unwrap_or(HealthLevel::Ok);
-            if was == level {
+            let Some(was) = self.levels.entry(check.clone()).or_default().find(level) else {
                 continue;
-            }
+            };
             if self.unsent.len() == MOST_UNSENT {
                 self.unsent.pop_front();
             }
@@ -140,16 +184,16 @@ fn wire_name(result: &CheckResult) -> Option<String> {
     }
 }
 
-/// Reads the gauges that need a read. One that can't be read isn't exported until a pass
-/// reads it, rather than shown as it last was.
-async fn refresh_gauges<S: Store>(state: &AppState<S>) {
-    let (unread, memory, backups) = tokio::join!(
-        tokio::time::timeout(READ_TIMEOUT, state.store().unread_inboxes()),
+/// Sets the gauges that need a read, from the pass's read of the unread inboxes and its own
+/// of the rest. One that can't be read isn't exported until a pass reads it, rather than
+/// shown as it last was.
+async fn refresh_gauges<S>(state: &AppState<S>, unread: &doctor::Unread) {
+    let (memory, backups) = tokio::join!(
         doctor::host::memory(state.config()),
         doctor::host::backups(state.config()),
     );
     let unread = match unread {
-        Ok(Ok(unread)) => unread.unwrap_or_default(),
+        Ok(Ok(unread)) => unread.clone().unwrap_or_default(),
         Ok(Err(error)) => {
             tracing::warn!(%error, "can't count the unread inboxes");
             Vec::new()

@@ -46,12 +46,26 @@ pub fn router<S: Store + 'static>() -> Router<AppState<S>> {
 
 async fn report<S: Store>(State(state): State<AppState<S>>) -> Json<DoctorReport> {
     Json(DoctorReport {
-        checks: checks(&state).await,
+        checks: checks(&state, read_unread(&state)).await,
     })
 }
 
+/// The unread inboxes as one read found them, which `muster_inbox_unread` and
+/// `unread_inboxes` both show.
+pub(crate) type Unread = Result<StoreResult<Option<Vec<UnreadInbox>>>, tokio::time::error::Elapsed>;
+
+/// Reads the unread inboxes, waiting at most [`READ_TIMEOUT`].
+pub(crate) async fn read_unread<S: Store>(state: &AppState<S>) -> Unread {
+    tokio::time::timeout(READ_TIMEOUT, state.store().unread_inboxes()).await
+}
+
 /// Runs the server's checks now: those this host has, in the order they are listed.
-pub(crate) async fn checks<S: Store>(state: &AppState<S>) -> Vec<CheckResult> {
+/// `unread` is the caller's [`read_unread`], so the health timer reads the inboxes once a
+/// pass.
+pub(crate) async fn checks<S: Store>(
+    state: &AppState<S>,
+    unread: impl Future<Output = Unread>,
+) -> Vec<CheckResult> {
     let now = state.now();
     let hour = state.metrics().hour();
     let (
@@ -91,7 +105,7 @@ pub(crate) async fn checks<S: Store>(state: &AppState<S>) -> Vec<CheckResult> {
         host::lingering(),
         tailscale_keys(state.config()),
         host::disk_available(),
-        tokio::time::timeout(READ_TIMEOUT, state.store().unread_inboxes()),
+        unread,
         tokio::time::timeout(READ_TIMEOUT, state.store().subscriptions(now)),
     );
     let mut checks = Vec::new();
@@ -546,10 +560,7 @@ fn cursor_check(behind: Duration) -> CheckResult {
 /// `unread_inboxes`: `warn` when an agent with no push target, seen in the last hour, has
 /// more unread notices than one `muster inbox` answer holds. An agent with a push target is
 /// told by push and may never read its inbox. Not run on a store without agent records.
-fn unread_check(
-    result: Result<StoreResult<Option<Vec<UnreadInbox>>>, tokio::time::error::Elapsed>,
-    now: Timestamp,
-) -> Option<CheckResult> {
+fn unread_check(result: Unread, now: Timestamp) -> Option<CheckResult> {
     // More unread than this is more than one `muster inbox` answer holds.
     let most = u64::from(INBOX_PAGE);
     let (level, detail) = match result {

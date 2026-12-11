@@ -1087,4 +1087,4 @@ async fn commit_holder<S: Store>(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

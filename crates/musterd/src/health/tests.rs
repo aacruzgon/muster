@@ -14,6 +14,7 @@ use tokio::task::JoinHandle;
 
 use super::Watch;
 use crate::config::Config;
+use crate::notifier::tests::{Hooked, NoticeFault};
 use crate::{AppState, doctor, notifier};
 
 fn config() -> Config {
@@ -46,8 +47,9 @@ fn agent(s: &str) -> AgentId {
 
 struct Fx {
     mem: Arc<MemStore>,
+    store: Arc<Hooked>,
     clock: MemClock,
-    state: AppState<MemStore>,
+    state: AppState<Hooked>,
     keys: u8,
     notifier: JoinHandle<anyhow::Result<()>>,
     _dir: tempfile::TempDir,
@@ -64,14 +66,16 @@ impl Fx {
         let start: Timestamp = "2026-12-10T12:00:00Z".parse().unwrap();
         let clock = MemClock::new(start);
         let mem = Arc::new(MemStore::new(clock.clone()));
+        let store = Arc::new(Hooked::new(Arc::clone(&mem)));
         let now = clock.clone();
         let state =
-            AppState::new(Arc::clone(&mem), config()).with_clock(Arc::new(move || now.now()));
+            AppState::new(Arc::clone(&store), config()).with_clock(Arc::new(move || now.now()));
         let dir = tempfile::tempdir().unwrap();
         state.notices().set_cursor_path(dir.path().join("cursor"));
         let notifier = tokio::spawn(notifier::run(state.clone()));
         Self {
             mem,
+            store,
             clock,
             state,
             keys: 0,
@@ -109,6 +113,16 @@ impl Fx {
             expires_at: None,
         };
         let _ = self.mem.subscribe(&ctx, subscription, &rsp).await.unwrap();
+    }
+
+    async fn checks(&self) -> Vec<CheckResult> {
+        doctor::checks(&self.state, doctor::read_unread(&self.state)).await
+    }
+
+    /// Two passes that both found `checks`: enough for a level to hold.
+    async fn held(&self, watch: &mut Watch, checks: &[(DoctorCheck, CheckLevel)]) {
+        self.pass(watch, checks).await;
+        self.pass(watch, checks).await;
     }
 
     /// A pass a minute later that found `checks`.
@@ -157,16 +171,22 @@ fn lag(level: HealthLevel, was: HealthLevel) -> (String, HealthLevel, HealthLeve
     ("notifier_lag".to_owned(), level, was)
 }
 
+/// A pass a minute later for each level of `notifier_lag` in turn.
+async fn lag_passes(fx: &Fx, watch: &mut Watch, levels: &[CheckLevel]) {
+    for &level in levels {
+        fx.pass(watch, &[(DoctorCheck::NotifierLag, level)]).await;
+    }
+}
+
 #[tokio::test]
 async fn each_change_of_level_is_told_once_recovery_included() {
     use CheckLevel::{Fail, Ok, Warn};
     let mut fx = Fx::new();
     fx.watch_health("mac:op", None).await;
     let mut watch = Watch::default();
-    for level in [Ok, Warn, Warn, Fail, Ok] {
-        fx.pass(&mut watch, &[(DoctorCheck::NotifierLag, level)])
-            .await;
-    }
+    lag_passes(&fx, &mut watch, &[Ok, Warn]).await;
+    assert_eq!(fx.changes("mac:op").await, [], "one pass is not enough");
+    lag_passes(&fx, &mut watch, &[Warn, Warn, Fail, Fail, Ok, Ok, Ok]).await;
     assert_eq!(
         fx.changes("mac:op").await,
         [
@@ -174,6 +194,28 @@ async fn each_change_of_level_is_told_once_recovery_included() {
             lag(HealthLevel::Fail, HealthLevel::Warn),
             lag(HealthLevel::Ok, HealthLevel::Fail),
         ]
+    );
+}
+
+/// A check that changes level every pass tells no one, in either direction.
+#[tokio::test]
+async fn a_level_that_doesnt_hold_for_two_passes_is_not_told() {
+    use CheckLevel::{Fail, Ok, Warn};
+    let mut fx = Fx::new();
+    fx.watch_health("mac:op", None).await;
+    let mut watch = Watch::default();
+    lag_passes(&fx, &mut watch, &[Warn, Ok, Warn, Ok, Fail, Ok, Warn, Fail]).await;
+    assert_eq!(fx.changes("mac:op").await, []);
+    // Told of a warn, it hears nothing of a single pass that was ok, or that failed.
+    lag_passes(
+        &fx,
+        &mut watch,
+        &[Warn, Warn, Ok, Warn, Fail, Warn, Ok, Warn],
+    )
+    .await;
+    assert_eq!(
+        fx.changes("mac:op").await,
+        [lag(HealthLevel::Warn, HealthLevel::Ok)]
     );
 }
 
@@ -186,12 +228,12 @@ async fn a_restart_tells_of_each_check_that_isnt_ok_once() {
         (DoctorCheck::Reaper, CheckLevel::Ok),
     ];
     let mut before = Watch::default();
-    fx.pass(&mut before, &checks).await;
+    fx.held(&mut before, &checks).await;
     assert_eq!(fx.changes("mac:op").await.len(), 1);
     // `musterd` starts again and remembers no level.
     let mut after = Watch::default();
-    fx.pass(&mut after, &checks).await;
-    fx.pass(&mut after, &checks).await;
+    fx.held(&mut after, &checks).await;
+    fx.held(&mut after, &checks).await;
     assert_eq!(
         fx.changes("mac:op").await,
         [
@@ -208,18 +250,59 @@ async fn an_agent_with_two_subscriptions_naming_health_is_told_once() {
     fx.watch_health("mac:op", Some("uwb")).await;
     fx.watch_health("mac:other", Some("web")).await;
     let mut watch = Watch::default();
-    fx.pass(&mut watch, &[(DoctorCheck::NotifierLag, CheckLevel::Warn)])
+    fx.held(&mut watch, &[(DoctorCheck::NotifierLag, CheckLevel::Warn)])
         .await;
     assert_eq!(fx.changes("mac:op").await.len(), 1);
     assert_eq!(fx.changes("mac:other").await.len(), 1);
 }
 
+/// A change the store refuses is kept and written by a later pass. A write that commits and
+/// loses its answer is tried again too, and adds nothing.
+#[tokio::test]
+async fn a_change_that_cant_be_written_is_written_later_and_once() {
+    let mut fx = Fx::new();
+    fx.watch_health("mac:op", None).await;
+    fx.store
+        .notice_faults
+        .lock()
+        .unwrap()
+        .extend([NoticeFault::Refused, NoticeFault::AnswerLost]);
+    let mut watch = Watch::default();
+    let warn = [(DoctorCheck::NotifierLag, CheckLevel::Warn)];
+
+    fx.held(&mut watch, &warn).await;
+    assert_eq!(fx.changes("mac:op").await, [], "refused");
+    assert_eq!(watch.unsent.len(), 1);
+
+    fx.pass(&mut watch, &warn).await;
+    assert_eq!(fx.changes("mac:op").await.len(), 1, "written, answer lost");
+    assert_eq!(watch.unsent.len(), 1);
+
+    fx.pass(&mut watch, &warn).await;
+    assert_eq!(
+        fx.changes("mac:op").await,
+        [lag(HealthLevel::Warn, HealthLevel::Ok)]
+    );
+    assert!(watch.unsent.is_empty());
+}
+
+#[tokio::test]
+async fn a_pass_reads_the_unread_inboxes_once() {
+    let fx = Fx::new();
+    Watch::default().pass(&fx.state).await;
+    let reads = fx
+        .store
+        .unread_reads
+        .load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(reads, 1);
+}
+
 /// The timer keeps one level per check name, so a check listed twice in one pass would
-/// change level twice on every pass and tell its subscribers each time.
+/// count its two passes in one.
 #[tokio::test]
 async fn each_check_is_listed_once_in_a_pass() {
     let fx = Fx::new();
-    let checks = doctor::checks(&fx.state).await;
+    let checks = fx.checks().await;
     let mut names: Vec<_> = checks.iter().filter_map(super::wire_name).collect();
     let listed = names.len();
     names.sort();
@@ -228,11 +311,11 @@ async fn each_check_is_listed_once_in_a_pass() {
 }
 
 /// A fresh server runs the notifier's checks, and warns only that no one hears of health;
-/// once someone asks to, the next pass tells them of the recovery.
+/// once someone asks to, the passes after tell them of the recovery.
 #[tokio::test]
 async fn a_fresh_server_runs_the_new_checks() {
     let mut fx = Fx::new();
-    let checks = doctor::checks(&fx.state).await;
+    let checks = fx.checks().await;
     for (name, level) in [
         (DoctorCheck::NotifierLag, CheckLevel::Ok),
         (DoctorCheck::NotifierLagP99, CheckLevel::Ok),
@@ -247,7 +330,9 @@ async fn a_fresh_server_runs_the_new_checks() {
 
     let mut watch = Watch::default();
     watch.pass(&fx.state).await;
+    watch.pass(&fx.state).await;
     fx.watch_health("mac:op", None).await;
+    watch.pass(&fx.state).await;
     watch.pass(&fx.state).await;
     let told = fx.changes("mac:op").await;
     assert!(
