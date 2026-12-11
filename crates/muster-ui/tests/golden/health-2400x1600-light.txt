@@ -26,7 +26,7 @@
  NOTICES                                              –  MEMORY AGAINST N9                               910 MB  LEASES                                      3 expiries
  written into inboxes, by kind, since start              working set against each process's share · warn 80%     renewals, expiries, the reaper · since start
 
- not available yet · notices come with R4                musterd                                                 renewals 4120   expiries 3
+ not available yet · this server exports no notices      musterd                                                 renewals 4120   expiries 3
                                                                     412 MB of 1136 MB share                      reaper last pass 12 s ago
                                                          surrealdb                                               per hour not available yet · /v1/series
                                                                     498 MB of 768 MB share
@@ -34,7 +34,7 @@
  BACKUPS                                             ok  FLOW                                   33 closed today  PUSHES AND THE STORE                                ok
  ages against their thresholds                           throughput and work in progress                         per target, and the store's counters
 
- last export                                             in progress 7   ready 5   on you 2                      pushes       not available yet · R4
+ last export                                             in progress 7   ready 5   on you 2                      pushes       not available yet · older server
                22m · warn 2 h, fail 6 h                  per hour not available yet · claims and closes need     conflicts    6 since start  ✓ 0.4% of writes over the
  restore test  ✓ restore test passed at 17:20                     /v1/events by time                                                           last hour
  P7 copy       ✓ last verified copy 15.6 h old                                                                   deadline     –  ✓ 0 in the last hour

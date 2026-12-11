@@ -9,7 +9,8 @@
 //!
 //! It reads the server with the CLI's own client and configuration (`muster::client`,
 //! `muster::config`), as its own agent (`<machine>:muster-ui`, [`VIEWER`]), and never
-//! writes.
+//! writes. Your push target and inbox, which the API gives only to their own agent, are
+//! read as you (`<machine>:human`), at start and on `r` alone ([`snapshot::ForYou`]).
 
 pub mod canvas;
 pub mod cli;
@@ -35,14 +36,14 @@ use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
 use muster::client::Client;
 use muster::config::{Environment, Settings, agent_id};
-use muster_core::TaskId;
+use muster_core::{AgentKind, TaskId};
 
 use crate::canvas::{Canvas, Pixels};
 use crate::cli::{Cli, Command, GraphicsArg, MediumArg, RenderArgs, ScreenArg, StyleArg, ThemeArg};
 use crate::graphic::CellSize;
 use crate::model::Model;
 use crate::screens::Screen;
-use crate::snapshot::Snapshot;
+use crate::snapshot::{ForYou, Snapshot};
 use crate::theme::{Mode, Style, Theme};
 
 /// What to draw a PNG of.
@@ -97,8 +98,7 @@ pub fn run() -> anyhow::Result<()> {
     match &cli.command {
         Some(Command::Render(args)) => render(args),
         Some(Command::Snapshot { out }) => {
-            let snapshot =
-                Snapshot::fetch(&client()?, Timestamp::now()).context("reading the server")?;
+            let snapshot = read_once()?;
             let json = serde_json::to_string_pretty(&snapshot)?;
             write_out(out, json.as_bytes())
         }
@@ -111,12 +111,30 @@ pub fn run() -> anyhow::Result<()> {
 /// it is neither a person at a terminal nor a coding agent.
 pub const VIEWER: &str = "muster-ui";
 
-/// The CLI's client, from its configuration, reading as this machine's viewer.
-fn client() -> anyhow::Result<Client> {
+/// The CLI's clients, from its configuration: one reading as this machine's viewer,
+/// and one reading as you, `<machine>:human`, for your push target and inbox alone.
+fn clients() -> anyhow::Result<(Client, Client)> {
     let env = Environment::from_process();
     let settings = Settings::load(&env).context("reading muster's config.toml")?;
-    let identity = agent_id(settings.machine, Some(VIEWER)).context("naming the viewer")?;
-    Ok(Client::new(settings.server, settings.token, identity, None))
+    let identity = agent_id(settings.machine.clone(), Some(VIEWER)).context("naming the viewer")?;
+    let you = agent_id(settings.machine, None).context("naming you")?;
+    let viewer = Client::new(
+        settings.server.clone(),
+        settings.token.clone(),
+        identity,
+        None,
+    );
+    let you = Client::new(settings.server, settings.token, you, Some(AgentKind::Human));
+    Ok((viewer, you))
+}
+
+/// One snapshot of the server, with what it holds for you.
+fn read_once() -> anyhow::Result<Snapshot> {
+    let (client, you) = clients()?;
+    let now = Timestamp::now();
+    let mut snapshot = Snapshot::fetch(&client, now).context("reading the server")?;
+    snapshot.you = Some(ForYou::fetch(&you, now));
+    Ok(snapshot)
 }
 
 fn read_snapshot(path: &Path) -> anyhow::Result<Snapshot> {
@@ -169,7 +187,7 @@ fn render(args: &RenderArgs) -> anyhow::Result<()> {
     let (cw, ch) = cli::parse_size(&args.cell).context("--cell")?;
     let snapshot = match &args.snapshot {
         Some(path) => read_snapshot(path)?,
-        None => Snapshot::fetch(&client()?, Timestamp::now()).context("reading the server")?,
+        None => read_once()?,
     };
     let r = Render {
         screen: screen(args.screen),
@@ -208,12 +226,11 @@ fn live(cli: &Cli) -> anyhow::Result<()> {
         .ok()
         .filter(|d| *d >= Duration::from_secs(1))
         .context("--every is at least 1s")?;
-    let source = match &cli.snapshot {
-        Some(path) => live::Source::File(read_snapshot(path)?),
-        None => live::Source::Server {
-            client: client()?,
-            every,
-        },
+    let source = if let Some(path) = &cli.snapshot {
+        live::Source::File(read_snapshot(path)?)
+    } else {
+        let (client, you) = clients()?;
+        live::Source::Server { client, you, every }
     };
     let (style, config, warning) = style(cli.style);
     let options = live::Options {

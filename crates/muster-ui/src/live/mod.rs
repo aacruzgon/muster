@@ -36,7 +36,7 @@ use crate::canvas::{Canvas, Frame, Pixels, Target};
 use crate::graphic::{self, CellSize};
 use crate::model::Model;
 use crate::screens::{self, Screen};
-use crate::snapshot::Snapshot;
+use crate::snapshot::{ForYou, Snapshot};
 use crate::state::Reads;
 use crate::theme::{Ink, Mode, Style, Theme};
 
@@ -47,6 +47,9 @@ pub enum Source {
     Server {
         /// The client, reading as the viewer (`<machine>:muster-ui`).
         client: Client,
+        /// The client reading as you (`<machine>:human`): your push target and inbox,
+        /// at start and on `r` only.
+        you: Client,
         /// How often to read.
         every: Duration,
     },
@@ -277,10 +280,10 @@ impl View {
         let now = Timestamp::now();
         let (snapshot, fresh, read_now) = match source {
             Source::File(s) => (s, None, None),
-            Source::Server { client, every } => {
+            Source::Server { client, you, every } => {
                 let (tx, rx) = mpsc::channel();
                 let (ask_tx, ask_rx) = mpsc::channel();
-                thread::spawn(move || reads(&client, every, &tx, &ask_rx));
+                thread::spawn(move || reads(&client, &you, every, &tx, &ask_rx));
                 (Snapshot::empty(now), Some(rx), Some(ask_tx))
             }
         };
@@ -905,12 +908,21 @@ fn write_now(text: &str) -> std::io::Result<()> {
 }
 
 /// The reader thread: a snapshot every `every`, or at once when asked, sent to the
-/// loop. GET requests only. A failed read sends the last answers marked stale.
-fn reads(client: &Client, every: Duration, tx: &mpsc::Sender<Snapshot>, ask: &Receiver<()>) {
+/// loop. GET requests only. A failed read sends the last answers marked stale. Your
+/// push target and inbox are read as you (`you`) only with the first good read and the
+/// first after each ask (`r`): your presence moves only when you act.
+fn reads(
+    client: &Client,
+    you: &Client,
+    every: Duration,
+    tx: &mpsc::Sender<Snapshot>,
+    ask: &Receiver<()>,
+) {
     let mut last = Snapshot::empty(Timestamp::now());
+    let mut for_you = true;
     loop {
         let now = Timestamp::now();
-        let next = match Snapshot::fetch(client, now) {
+        let mut next = match Snapshot::fetch(client, now) {
             Ok(s) => s,
             Err(e) => {
                 let mut stale = last.clone().failed(now, e.to_string());
@@ -919,6 +931,10 @@ fn reads(client: &Client, every: Duration, tx: &mpsc::Sender<Snapshot>, ask: &Re
             }
         };
         if next.failure.is_none() {
+            if for_you {
+                next.you = Some(ForYou::fetch(you, now));
+                for_you = false;
+            }
             last = next.clone();
             last.samples.clear();
         }
@@ -926,7 +942,8 @@ fn reads(client: &Client, every: Duration, tx: &mpsc::Sender<Snapshot>, ask: &Re
             return;
         }
         match ask.recv_timeout(every) {
-            Ok(()) | Err(RecvTimeoutError::Timeout) => {}
+            Ok(()) => for_you = true,
+            Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
     }

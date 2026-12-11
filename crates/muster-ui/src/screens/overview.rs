@@ -16,15 +16,15 @@ use muster_api::CheckLevel;
 use ratatui_core::layout::Rect;
 
 use super::{
-    Screen, attention_line, calm_head, check_mark, failing_lines, key_row, not_yet, section,
-    tab_row, wrap,
+    Screen, TOO_OLD, attention_line, calm_head, check_mark, failing_lines, key_row, not_yet,
+    push_words, section, tab_row, unread_words, wrap,
 };
 use crate::canvas::{Canvas, Pen, Target, fit};
 use crate::graphic::{Graphic, Rung, Tone};
 use crate::markdown;
 use crate::model::{
     Attention, ComingKind, Display, EARLIER, Freshness, LEASE, Model, NeedsYou, QUIET_AFTER, Strip,
-    short,
+    Yours, short,
 };
 use crate::theme::Ink;
 
@@ -273,7 +273,7 @@ fn all_clear(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16) -> u16 {
     section(c, x, y, w, "RECEIPT: WHAT WAS CHECKED", &[]);
     y += 1;
     for (level, text, source) in receipt(m) {
-        receipt_line(c, x, y, w, level, &text, source, vouch);
+        receipt_line(c, x, y, w, level, &text, &source, vouch);
         y += 1;
     }
     y += 1;
@@ -288,8 +288,14 @@ fn all_clear(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16) -> u16 {
         c.text_in(x + 2, y, rule, w.saturating_sub(2), Pen::new(Ink::Fg));
         y += 1;
     }
+    // The escalation path that works while the UI is closed: your push target.
     let at = c.text(x, y, "→ pushed while closed  ", Pen::new(Ink::Fg2));
-    not_yet(c, at, y, (x + w).saturating_sub(at), "");
+    let (text, ink) = match m.push() {
+        Yours::Known(Some(target)) => (format!("to {target}"), Ink::Fg),
+        Yours::Known(None) => ("nowhere · inbox only".to_owned(), Ink::Fg2),
+        _ => push_words(m, false),
+    };
+    c.text_in(at, y, &text, (x + w).saturating_sub(at), Pen::new(ink));
     y += 2;
     section(c, x, y, w, "YOU CAN LEAVE FOR", &[]);
     y += 1;
@@ -317,8 +323,8 @@ fn all_clear(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16) -> u16 {
 }
 
 /// The receipt's lines: each a check that would have put something in front of the
-/// human, with its source. `None` is a check the API can't make yet.
-fn receipt(m: &Model<'_>) -> Vec<(Option<CheckLevel>, String, &'static str)> {
+/// human, with its source. `None` is a check not made, and its source says why.
+fn receipt(m: &Model<'_>) -> Vec<(Option<CheckLevel>, String, String)> {
     let ok_if = |good: bool| {
         Some(if good {
             CheckLevel::Ok
@@ -329,9 +335,13 @@ fn receipt(m: &Model<'_>) -> Vec<(Option<CheckLevel>, String, &'static str)> {
     let mut out = vec![(
         ok_if(m.needs_you.is_empty()),
         format!("{} blocked on a person", m.needs_you.len()),
-        "list --status blocked",
+        "list --status blocked".to_owned(),
     )];
-    out.push((None, "asks, close gates".to_owned(), "later"));
+    out.push((
+        None,
+        "asks, close gates".to_owned(),
+        "not available yet · later".to_owned(),
+    ));
     let live = m.strips.iter().filter(|s| s.lease_until > m.now).count();
     let soonest = m
         .strips
@@ -345,35 +355,9 @@ fn receipt(m: &Model<'_>) -> Vec<(Option<CheckLevel>, String, &'static str)> {
     out.push((
         ok_if(live == m.strips.len()),
         format!("{live} of {} leases live{soonest}", m.strips.len()),
-        "claims",
+        "claims".to_owned(),
     ));
-    // A holder whose turn ended with a report waits; its silence isn't counted until
-    // the wait is past its limit.
-    let silences: Vec<_> = m
-        .strips
-        .iter()
-        .filter(|s| s.waiting.is_none_or(|w| w.long))
-        .map(|s| {
-            let last = s.notes.last().map_or(s.claimed_at, |n| n.created_at);
-            m.now.duration_since(last)
-        })
-        .collect();
-    let quiet = silences.iter().filter(|d| **d >= QUIET_AFTER).count();
-    out.push((
-        ok_if(quiet == 0),
-        silences.iter().max().map_or_else(
-            || "no claim to be quiet".to_owned(),
-            |d| {
-                let many = if quiet == 0 {
-                    "none".to_owned()
-                } else {
-                    quiet.to_string()
-                };
-                format!("{many} quiet > 30m · max {}", short(*d))
-            },
-        ),
-        "notes per claim",
-    ));
+    out.push(quiet_check(m, ok_if));
     let (ok, warn, fail) = m.check_levels();
     out.push((
         Some(if fail > 0 {
@@ -388,29 +372,94 @@ fn receipt(m: &Model<'_>) -> Vec<(Option<CheckLevel>, String, &'static str)> {
         } else {
             format!("{ok} checks ok")
         },
-        "GET /v1/doctor",
+        "GET /v1/doctor".to_owned(),
     ));
     out.push(match &m.freshness {
         Freshness::Live { age } => (
             Some(CheckLevel::Ok),
             format!("answers {} old", short(*age)),
-            "polling /v1",
+            "polling /v1".to_owned(),
         ),
         Freshness::CannotVouch { why, .. } => (
             Some(CheckLevel::Fail),
             format!("answers: {why}"),
-            "polling /v1",
+            "polling /v1".to_owned(),
         ),
     });
-    out.push((None, "push to you works".to_owned(), "R4"));
+    out.push(push_check(m));
     let watch = m.checks.iter().find(|ch| ch.name == "health watch");
     out.push((
         watch.map(|w| w.level),
         "health watch subscribed".to_owned(),
-        "health_watch",
+        if watch.is_some() {
+            "health_watch"
+        } else {
+            "not available yet · health_watch"
+        }
+        .to_owned(),
     ));
-    out.push((None, "orchestrator active".to_owned(), "/v1/agents"));
+    out.push((
+        None,
+        "orchestrator active".to_owned(),
+        "not available yet · /v1/agents".to_owned(),
+    ));
     out
+}
+
+/// The receipt's line on quiet holders.
+fn quiet_check(
+    m: &Model<'_>,
+    ok_if: impl Fn(bool) -> Option<CheckLevel>,
+) -> (Option<CheckLevel>, String, String) {
+    // A holder whose turn ended with a report waits; its silence isn't counted until
+    // the wait is past its limit.
+    let silences: Vec<_> = m
+        .strips
+        .iter()
+        .filter(|s| s.waiting.is_none_or(|w| w.long))
+        .map(|s| {
+            let last = s.notes.last().map_or(s.claimed_at, |n| n.created_at);
+            m.now.duration_since(last)
+        })
+        .collect();
+    let quiet = silences.iter().filter(|d| **d >= QUIET_AFTER).count();
+    (
+        ok_if(quiet == 0),
+        silences.iter().max().map_or_else(
+            || "no claim to be quiet".to_owned(),
+            |d| {
+                let many = if quiet == 0 {
+                    "none".to_owned()
+                } else {
+                    quiet.to_string()
+                };
+                format!("{many} quiet > 30m · max {}", short(*d))
+            },
+        ),
+        "notes per claim".to_owned(),
+    )
+}
+
+/// The receipt's push line: whether your notices reach you while the UI is closed, as
+/// `GET /v1/push`, read as you, says. A target set is all the API can vouch for; none
+/// set is said, not marked as a failure.
+fn push_check(m: &Model<'_>) -> (Option<CheckLevel>, String, String) {
+    let source = "GET /v1/push".to_owned();
+    match m.push() {
+        Yours::Known(Some(target)) => (
+            Some(CheckLevel::Ok),
+            format!("push to you set · {target}"),
+            source,
+        ),
+        Yours::Known(None) => (None, "push to you: none set".to_owned(), source),
+        Yours::TooOld => (None, "push to you".to_owned(), TOO_OLD.to_owned()),
+        Yours::Failed(_) => (
+            Some(CheckLevel::Warn),
+            "push to you: not read".to_owned(),
+            source,
+        ),
+        Yours::NotRead => (None, "push to you".to_owned(), "not read yet".to_owned()),
+    }
 }
 
 #[expect(
@@ -438,16 +487,10 @@ fn receipt_line(
         (true, Some(_)) => Ink::Fg,
     };
     c.text(x, y, mark, Pen::new(ink));
-    // A check the API can't make yet says so where its source would be.
-    let source = if level.is_none() {
-        format!("not available yet · {source}")
-    } else {
-        source.to_owned()
-    };
     let text_end = x + 2 + u16::try_from(crate::canvas::width(text)).unwrap_or(w);
-    let source_w = u16::try_from(crate::canvas::width(&source)).unwrap_or(w);
+    let source_w = u16::try_from(crate::canvas::width(source)).unwrap_or(w);
     if text_end + 2 + source_w <= x + w {
-        c.text_right(x + w, y, &source, Pen::new(Ink::Fg3));
+        c.text_right(x + w, y, source, Pen::new(Ink::Fg3));
     }
     c.text_in(x + 2, y, text, w.saturating_sub(2), Pen::new(text_ink));
 }
@@ -1375,7 +1418,22 @@ fn export(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16) {
 }
 
 fn watching(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16) -> u16 {
-    section(c, x, y, w, "WATCHING FOR YOU", &[]);
+    // Push and inbox are read as you, at start and on `r`: the head says as whom, when.
+    let read = m
+        .you_read()
+        .map(|(agent, at)| format!("as {agent} · {}", m.clock(at)))
+        .filter(|t| crate::canvas::width(t) + 22 <= usize::from(w));
+    match &read {
+        Some(read) => section(
+            c,
+            x,
+            y,
+            w,
+            "WATCHING FOR YOU",
+            &[(read.as_str(), Pen::new(Ink::Fg3))],
+        ),
+        None => section(c, x, y, w, "WATCHING FOR YOU", &[]),
+    }
     let mut y = y + 1;
     let key =
         |c: &mut Canvas, y: u16, k: &str| c.text(x, y, &format!("{k:<9}"), Pen::new(Ink::Fg3));
@@ -1402,7 +1460,8 @@ fn watching(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16) -> u16 {
     }
     y += 1;
     let at = key(c, y, "push");
-    not_yet(c, at, y, (x + w).saturating_sub(at), "R4");
+    let (text, ink) = push_words(m, false);
+    c.text_in(at, y, &text, (x + w).saturating_sub(at), Pen::new(ink));
     y += 1;
     let at = key(c, y, "health");
     match m.checks.iter().find(|ch| ch.name == "health watch") {
@@ -1422,7 +1481,8 @@ fn watching(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16) -> u16 {
     }
     y += 1;
     let at = key(c, y, "inbox");
-    not_yet(c, at, y, (x + w).saturating_sub(at), "R4");
+    let (text, ink) = unread_words(m, false);
+    c.text_in(at, y, &text, (x + w).saturating_sub(at), Pen::new(ink));
     y += 1;
     let at = key(c, y, "1st");
     not_yet(c, at, y, (x + w).saturating_sub(at), "");

@@ -11,7 +11,7 @@
  ▲ 1 quiet > 30m · max 34m  notes per claim │ ▌ ◑ debian:d6-peer-modes                                                     14m
  ✓ 30 checks ok              GET /v1/doctor │ ▌   mus-92  D6: peer-check modes (tailscale, local, token)
  ✓ answers 2 s old              polling /v1 │ ▌   34m progress local mode's socket dir: mode 700 check written
- – push to you works                        │ ───────────────────────────────────────────────────────────────────────────────────
+ ✓ push to you set · rex       GET /v1/push │ ───────────────────────────────────────────────────────────────────────────────────
  ✓ health watch subscribed     health_watch │   ◑ mac:pr71-audit                                                            9m
  – orchestrator active                      │     mus-96  audit PR #71 (D7: compression both ways)
                                             │     6m  finding zstd window over 8 MiB answered 413
@@ -19,7 +19,7 @@
  · a worker blocks on a person              │   ◑ mac:r4-notifier                                                          11m
  · a health check reaches fail              │     mus-88  R4: notifier, inbox and push adapters
  · an answer over 30 s old: it can't vouch  │     3m  progress batches per recipient; 41/41 notifier tests pass
- → pushed while closed  not available yet   │ ───────────────────────────────────────────────────────────────────────────────────
+ → pushed while closed  to rex              │ ───────────────────────────────────────────────────────────────────────────────────
                                             │ ▏ ◑ debian:gfs-walk-timing  waiting for review · PR #214                     10m
  YOU CAN LEAVE FOR ──────────────────────── │ ▏   gfs-208  walk timing: STEP_DIRECTION off by one tick
  next known  17:44 uwb-151 lease ends       │ ▏   1m  report PR #214 ready for audit: CI green at 8e41d07

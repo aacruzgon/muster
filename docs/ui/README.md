@@ -18,7 +18,9 @@ muster-ui snapshot --out snapshot.json
 
 It reads `musterd` with the CLI's own client and `config.toml` ([CLI and API](../cli-and-api.md)), as its own agent, `<machine>:muster-ui`, every 10 seconds (`--every`). It sends no kind, so until K12 the server records it as `human` and then as `other` ([CLI and API](../cli-and-api.md#the-http-api)); its name keeps its polling from making `<machine>:human` look present. It only reads: `GET /v1/status`, `/v1/projects`, `/v1/tasks`, `/v1/ready`, `/v1/doctor`, `/v1/tasks/{id}?notes=true` for each claimed task and each task blocked on a person, and `/metrics`. It never writes.
 
-Keys: `1` overview, `5` health, `t` the text form, `r` read now, `c` in the task view its colours (vivid or quiet), `q`, Escape or Ctrl-C to quit. Keys `2`, `3`, `4` and `6` name views that come later, in Phase 4.
+Your push target and your inbox are the caller's own (`GET /v1/push`, `GET /v1/inbox`), so those two are read as you, `<machine>:human`, and only at start and when `r` asks: reading them refreshes your presence, which should move only when you act. The overview's WATCHING FOR YOU says as whom and when they were read. It shows your push target (`rex`, `webhook:<name>`, or none, when your notices only wait in your inbox) and how many notices are unread: those after your read position, at most a page of 100 (`100+ unread` past it). Reading the inbox never moves the read position; only `POST /v1/inbox/read` does, and the UI never sends it, so nothing is marked read. The all-clear's receipt says where a push to you goes, and "pushed while closed" names it. A server too old to answer (its router's own `no such route`, or `method not allowed` where the path had only other methods) is shown as "not available · this server is too old to say"; another failure as "not read" with the server's words.
+
+Keys: `1` overview, `5` health, `t` the text form, `r` read now (your push target and inbox too), `c` in the task view its colours (vivid or quiet), `q`, Escape or Ctrl-C to quit. Keys `2`, `3`, `4` and `6` name views that come later, in Phase 4.
 
 The mouse ([DESIGN.md, section 5](DESIGN.md#5-interactions)): a click on a tab or a key in the key row does what its key does. A click on a "needs you" card or an agent's strip shows that task as `muster show <id> --notes` prints it, until the detail screens (05, 06) exist; it is drawn from the answers already read, so a click sends no request. There, `j` and `k`, the arrows or the wheel scroll, and Escape goes back. The body, the acceptance criteria, the report and each note are set as Markdown (see below); the head is the CLI's own. What the pointer is over is raised a step; coloured panels keep their colour. Mouse reports come in pixels where the pane offers it (mode 1016, asked with DECRQM), else in cells.
 
@@ -50,12 +52,14 @@ The live view draws only on change: an opened task's lines are laid out once and
 
 ## What it can't show yet
 
-The API has no list of agents, no first responder, no inbox for the human before R4, no notices or pushes in `/metrics` before R4, and no metric history ([DESIGN.md, section 8](DESIGN.md#8-what-the-api-would-need)). Where a screen would show one of these it says "not available yet", in the design's quiet gray, and never makes one up:
+The API has no list of agents, no first responder, and no metric history ([DESIGN.md, section 8](DESIGN.md#8-what-the-api-would-need)). Where a screen would show one of these it says "not available yet", in the design's quiet gray, and never makes one up:
 
 - strips come from claims, so an agent without a claim isn't shown, and the strips show the agent's id, not its kind or model;
 - the evidence ladder has the claim and the work; PR, CI, audit and merge are drawn dashed, as not recorded;
 - "handled for you" is "recorded in the last 2 hours", from the tasks' own times, since who handled it isn't known;
 - vitals are `/metrics` since `musterd` started (latency p95 from its histograms), and their sparklines are what this view sampled while open; the notifier's lag says "no notice measured since start" until the first notice, and the doctor's `notifier_lag` check gives the last hour beside it;
+- notices by kind and pushes by target come from `/metrics`, whose counters start at a server's first notice or push: health says "none written since start" and "none since start" until then, and "not available yet" on a server that exports no notifier at all;
+- the inbox shown is yours alone: `/v1/inbox` answers only for the caller, so other agents' unread counts wait on a supervisor's read ([DESIGN.md, section 8](DESIGN.md#8-what-the-api-would-need), item 6);
 - the overview polls `/v1` every 10 seconds instead of following `/v1/stream`; the receipt and the cannot-vouch state say so, and the UI stops vouching when the newest answer is over 30 seconds old.
 
 ## Choices
