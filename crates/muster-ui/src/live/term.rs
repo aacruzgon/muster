@@ -196,8 +196,8 @@ pub(crate) fn parse(bytes: &[u8], at_end: bool) -> (Vec<Input>, usize) {
                 i += 2 + end + len;
             }
             _ => {
-                // ESC then a key: Alt+key. The ESC is dropped, the key kept.
-                out.push(Input::Escape);
+                // ESC then a key: Alt+key. The ESC is dropped, the key kept, so Alt+5
+                // is 5 and doesn't quit the view.
                 i += 1;
             }
         }
@@ -236,6 +236,13 @@ mod tests {
         assert!(matches!(inputs[4], Input::Background(l) if l < 0.2));
         assert_eq!(inputs[5], Input::Key('q'));
         assert_eq!(inputs[6], Input::Escape);
+    }
+
+    #[test]
+    fn alt_and_a_key_is_the_key_not_escape() {
+        let (inputs, used) = parse(b"\x1b5\x1bq", true);
+        assert_eq!(used, 4);
+        assert_eq!(inputs, vec![Input::Key('5'), Input::Key('q')]);
     }
 
     #[test]
