@@ -179,6 +179,26 @@ impl Client {
         &self.identity
     }
 
+    /// This client, giving each attempt and the whole request `extra` more time: for a read
+    /// the server holds open, `GET /v1/inbox`'s `wait`. Connecting is bounded as before, so a
+    /// server that can't be reached is still exit 6 within 3 seconds (N7).
+    #[must_use]
+    pub fn waiting(&self, extra: Duration) -> Self {
+        Self {
+            agent: self.agent.clone(),
+            server: self.server.clone(),
+            token: self.token.clone(),
+            identity: self.identity.clone(),
+            kind: self.kind,
+            policy: Policy {
+                attempt: self.policy.attempt.saturating_add(extra),
+                deadline: self.policy.deadline.saturating_add(extra),
+                ..self.policy
+            },
+            send_plain: AtomicBool::new(self.send_plain.load(Ordering::Relaxed)),
+        }
+    }
+
     /// `GET /v1{path}?{query}`, and its answer.
     ///
     /// `path` starts with `/` and holds only what needs no escaping: ids, which are

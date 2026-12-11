@@ -525,6 +525,20 @@ impl MemStore {
         self.lock().requests.len()
     }
 
+    /// Writes notices as the notifier's write does ([`Store::write_notices`]), for a test
+    /// with no runtime of its own, such as the CLI's: `MemStore` answers at once.
+    ///
+    /// # Panics
+    /// When the write is refused.
+    pub fn deliver(&self, notices: Vec<NewNotice>) -> Vec<Notice> {
+        let mut write = core::pin::pin!(self.write_notices(notices));
+        let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+        match core::future::Future::poll(write.as_mut(), &mut cx) {
+            core::task::Poll::Ready(written) => written.expect("the notices are written"),
+            core::task::Poll::Pending => unreachable!("MemStore answers at once"),
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         // A panic inside a write leaves the state as it was: writes work on a copy.
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
