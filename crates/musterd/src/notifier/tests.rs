@@ -18,8 +18,9 @@ use muster_core::{
 use muster_store::{
     AgentReport, ArchivableEvents, BlockRequest, ChangeSet, ClaimGranted, ClaimRequest,
     ClaimTarget, CloseRequest, DatabaseStatus, ExpiredLease, ExportSnapshot, Inbox, InboxQuery,
-    NewNote, NewTask, ReadyQuery, Renewed, RequestHash, Respond, SearchHit, Store, StoreResult,
-    StoredResponse, TaskFilter, TaskPatch, TaskSnapshot, WriteContext, Written,
+    NewNote, NewTask, PushBacklog, PushSettled, ReadyQuery, Renewed, RequestHash, Respond,
+    SearchHit, Store, StoreResult, StoredResponse, TaskFilter, TaskPatch, TaskSnapshot,
+    WriteContext, Written,
 };
 use muster_testkit::mem::{MemClock, MemStore};
 use tokio::task::JoinHandle;
@@ -994,4 +995,232 @@ async fn a_batch_is_one_push_per_recipient_and_the_cursor_follows() {
         .unwrap()
         .versionstamp;
     assert_eq!(Some(cursor), newest.next());
+}
+
+// ---- Owed pushes --------------------------------------------------------------------
+
+/// A stand-in `rex-agent` that logs `<agent> <text>` to `calls` and exits with `status`, or,
+/// for `slow`, never answers.
+fn stand_in(fx: &Fx, status: u8, slow: Option<&str>) -> PathBuf {
+    let calls = fx.dir.path().join("calls");
+    let program = fx.dir.path().join("rex-agent");
+    let hang = slow.map_or_else(String::new, |who| {
+        format!("if [ \"$2\" = '{who}' ]; then exec sleep 30; fi\n")
+    });
+    muster_testkit::script::write_executable(
+        &program,
+        &format!(
+            "#!/bin/sh\n{hang}printf '%s %s\\n' \"$2\" \"$3\" >> '{}'\nexit {status}\n",
+            calls.display()
+        ),
+    );
+    fx.state.notices().set_rex_program(program.into_os_string());
+    calls
+}
+
+fn calls(path: &std::path::Path) -> Vec<String> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Waits until `path` holds `n` calls.
+async fn called(path: &std::path::Path, n: usize) -> Vec<String> {
+    for _ in 0..100 {
+        if calls(path).len() >= n {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    calls(path)
+}
+
+impl Fx {
+    async fn push_to_rex(&mut self, who: &str) {
+        self.seen(who).await;
+        let ctx = self.ctx(who);
+        let _ = self
+            .mem
+            .set_push(&ctx, Some(PushTarget::Rex), &rsp)
+            .await
+            .unwrap();
+    }
+
+    /// A notice written as the notifier writes one, with no push after it: what a crash
+    /// between the two leaves.
+    async fn written(&self, who: &str, task: &TaskId, source: &str, at: Timestamp) -> Notice {
+        let mut written = self
+            .mem
+            .write_notices(vec![NewNotice {
+                agent: agent(who),
+                kind: NoticeKind::Closed,
+                task: Some(task.clone()),
+                event: None,
+                source: source.into(),
+                created_at: at,
+                health: None,
+            }])
+            .await
+            .unwrap();
+        written.pop().unwrap()
+    }
+
+    async fn owed(&self) -> Vec<(String, u64, u32)> {
+        self.mem
+            .pending_pushes(None, NonZeroU32::new(100).unwrap())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|p| (p.notice.agent.to_string(), p.notice.number.get(), p.tries))
+            .collect()
+    }
+
+    async fn wait_owed(&self, want: &[(String, u64, u32)]) -> Vec<(String, u64, u32)> {
+        for _ in 0..200 {
+            if self.owed().await == want {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        self.owed().await
+    }
+}
+
+/// A notice written before a crash and never pushed is pushed when the notifier starts
+/// again, before it follows the feed, and is then no longer owed.
+#[tokio::test]
+async fn a_push_a_crash_left_owed_is_pushed_at_the_next_start() {
+    let mut fx = Fx::new().await;
+    with_cursor(&fx);
+    let log = stand_in(&fx, 0, None);
+    let task = fx.task().await;
+    fx.push_to_rex("mac:w1").await;
+    let notice = fx.written("mac:w1", &task, "ev-1", fx.clock.now()).await;
+    assert_eq!(
+        fx.owed().await,
+        [("mac:w1".to_owned(), notice.number.get(), 0)]
+    );
+    fx.start();
+    assert_eq!(
+        called(&log, 1).await,
+        [format!("mac:w1 [muster #{}] {task}: closed", notice.number)]
+    );
+    assert_eq!(fx.wait_owed(&[]).await, []);
+    // Started again, it owes nothing and pushes nothing.
+    fx.stop().await;
+    fx.start();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(calls(&log).len(), 1);
+}
+
+/// A push that fails stays owed with a try counted, is tried again at each start, and is
+/// given up after its fifth try, as is one made a day ago, untried; doctor's backlog counts
+/// both.
+#[tokio::test]
+async fn a_failed_push_is_tried_again_at_each_start_and_given_up_after_five() {
+    let mut fx = Fx::new().await;
+    with_cursor(&fx);
+    let log = stand_in(&fx, 1, None);
+    let task = fx.task().await;
+    fx.push_to_rex("mac:w1").await;
+    let old = fx
+        .written(
+            "mac:w1",
+            &task,
+            "ev-old",
+            fx.clock.now() - SignedDuration::from_hours(24),
+        )
+        .await;
+    let notice = fx.written("mac:w1", &task, "ev-1", fx.clock.now()).await;
+    let n = notice.number.get();
+    let w1 = |tries: u32| ("mac:w1".to_owned(), n, tries);
+    // Three tries spent before.
+    for _ in 0..3 {
+        fx.mem
+            .settle_pushes(&agent("mac:w1"), &[notice.number], PushSettled::Failed)
+            .await
+            .unwrap();
+    }
+    fx.start();
+    assert_eq!(fx.wait_owed(&[w1(4)]).await, [w1(4)]);
+    assert_eq!(
+        called(&log, 1).await.len(),
+        1,
+        "only the young one was tried"
+    );
+    fx.stop().await;
+    fx.start();
+    assert_eq!(fx.wait_owed(&[w1(5)]).await, [w1(5)]);
+    assert_eq!(called(&log, 2).await.len(), 2);
+    fx.stop().await;
+    fx.start();
+    assert_eq!(fx.wait_owed(&[]).await, []);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(calls(&log).len(), 2, "a push given up isn't tried");
+    let backlog = fx
+        .mem
+        .push_backlog(fx.clock.now() - SignedDuration::from_hours(1))
+        .await
+        .unwrap();
+    assert_eq!(
+        backlog,
+        PushBacklog {
+            pending: 0,
+            gave_up: 2
+        }
+    );
+    // Both stay in the inbox.
+    let inbox = fx.inbox("mac:w1").await;
+    assert_eq!(
+        inbox.iter().map(|n| n.number).collect::<Vec<_>>(),
+        [old.number, notice.number]
+    );
+}
+
+/// Pushes to several recipients run at once: one whose `rex-agent` hangs doesn't hold back
+/// another's, the cursor is saved once the hanging one has timed out, and only its notice
+/// stays owed, with a try counted.
+#[tokio::test]
+async fn pushes_to_several_recipients_run_at_once_and_a_timeout_ends_the_batch() {
+    let mut fx = Fx::new().await;
+    with_cursor(&fx);
+    fx.state.notices().set_push_timeout(Duration::from_secs(5));
+    let log = stand_in(&fx, 0, Some("mac:w1"));
+    for who in ["mac:w1", "mac:w2"] {
+        fx.push_to_rex(who).await;
+        fx.watch(who, Some("uwb"), &[NoticeKind::Closed]).await;
+    }
+    let task = fx.task().await;
+    fx.start();
+    // The first poll saves the cursor past the setup; the close comes after it.
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    let before = read_cursor(&fx.cursor_path()).unwrap();
+    fx.close("mac:orch", &task, Credential::Force).await;
+    // w2's push comes while w1's still hangs, so the cursor hasn't moved.
+    let pushed = called(&log, 1).await;
+    let told = fx.inbox("mac:w2").await;
+    assert_eq!(
+        pushed,
+        [format!(
+            "mac:w2 [muster #{}] {task}: closed",
+            told[0].number
+        )]
+    );
+    assert_eq!(read_cursor(&fx.cursor_path()).unwrap(), before);
+    let w1 = fx.inbox("mac:w1").await;
+    let owed = fx
+        .wait_owed(&[("mac:w1".to_owned(), w1[0].number.get(), 1)])
+        .await;
+    assert_eq!(owed, [("mac:w1".to_owned(), w1[0].number.get(), 1)]);
+    let mut saved = None;
+    for _ in 0..40 {
+        saved = read_cursor(&fx.cursor_path()).unwrap();
+        if saved != before {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(saved > before, "the cursor moved once the batch ended");
 }

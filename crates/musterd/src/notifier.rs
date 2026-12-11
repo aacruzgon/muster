@@ -11,6 +11,14 @@
 //! ([`crate::push`]); the cursor, the newest stamp delivered plus one, is saved in its file
 //! once those pushes have finished or timed out.
 //!
+//! A notice written for an agent with a push target is owed its push in the store until the
+//! push ends ([`Store::settle_pushes`]): done when it was delivered or filtered out, one more
+//! try when it failed, timed out or was paused. Before it follows the feed, a notifier that
+//! starts pushes again every notice still owed, so a crash between the write and the push
+//! repeats the push: `rex` push is at least once (docs/notices.md, "Delivery guarantees").
+//! It gives a push up after [`PUSH_TRIES`] tries or [`PUSH_RETRY_WINDOW`] after the notice
+//! was made, recorded for `muster doctor`'s `pending_pushes`.
+//!
 //! Besides the feed, the same write takes:
 //!
 //! - the deferral scan, on each poll: tasks whose deferral ended since the last
@@ -36,17 +44,17 @@ use std::time::Duration;
 use anyhow::Context;
 use jiff::{SignedDuration, Timestamp};
 use muster_core::{
-    AgentId, EventFacts, EventVerb, HistoryEntry, LinkKind, NewNotice, NoticeKind, NoticeNumber,
-    PushBatch, Readiness, ReadinessFacts, Status, Subscription, Task, TaskId, Versionstamp, assess,
-    deferral_source, event_notices, event_source, ready_notices, revision_source,
-    snapshot_blocked_on, snapshot_holder,
+    AgentId, EventFacts, EventVerb, HistoryEntry, LinkKind, NewNotice, Notice, NoticeKind,
+    NoticeNumber, PushBatch, Readiness, ReadinessFacts, Status, Subscription, Task, TaskId,
+    Versionstamp, assess, deferral_source, event_notices, event_source, ready_notices,
+    revision_source, snapshot_blocked_on, snapshot_holder,
 };
-use muster_store::{ChangeSet, ReadyQuery, Store, StoreResult};
+use muster_store::{ChangeSet, PendingPush, PushSettled, ReadyQuery, Store, StoreResult};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 
 use crate::AppState;
-use crate::push::{Outgoing, PUSH_TIMEOUT, Pusher, urgent};
+use crate::push::{Outcome, Outgoing, PUSH_TIMEOUT, Pusher, urgent};
 
 /// How often the notifier reads the change feed.
 pub const POLL: Duration = Duration::from_secs(1);
@@ -62,6 +70,15 @@ pub const WRITE_BATCH: usize = 100;
 
 /// How many ready tasks the scan at a start with no cursor writes notices for at a time.
 pub const SCAN_PAGE: usize = 50;
+
+/// How many owed pushes a starting notifier reads at a time.
+pub const RETRY_PAGE: NonZeroU32 = NonZeroU32::new(100).expect("not zero");
+
+/// The tries after which a push is given up: the first push and four restarts.
+pub const PUSH_TRIES: u32 = 5;
+
+/// How long after a notice was made a starting notifier still pushes it.
+pub const PUSH_RETRY_WINDOW: SignedDuration = SignedDuration::from_hours(24);
 
 /// What the notifier shares with the requests and the reaper.
 #[derive(Debug)]
@@ -306,6 +323,7 @@ impl<S: Store + 'static> Notifier<S> {
         while self.state.vitals().clock() == crate::ClockState::BehindFeed {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+        self.retry_owed().await;
         if let Start::NoCursor { from, at } = start {
             self.no_cursor_start(from, at).await?;
         }
@@ -331,6 +349,48 @@ impl<S: Store + 'static> Notifier<S> {
                 }
             }
             self.flush_if_due()?;
+        }
+    }
+
+    /// Pushes again every notice still owed its push, a page at a time, before anything
+    /// else: those a crash left between their write and their push, and those whose push
+    /// failed before. One tried [`PUSH_TRIES`] times, or made [`PUSH_RETRY_WINDOW`] ago or
+    /// more, is given up instead. A read that fails is tried again after a poll.
+    async fn retry_owed(&mut self) {
+        let mut after = None;
+        loop {
+            let page = match self
+                .state
+                .store()
+                .pending_pushes(after.clone(), RETRY_PAGE)
+                .await
+            {
+                Ok(page) => page,
+                Err(error) => {
+                    tracing::warn!(%error, "can't read the owed pushes; trying again");
+                    tokio::time::sleep(POLL).await;
+                    continue;
+                }
+            };
+            let full = page.len() >= usize::try_from(RETRY_PAGE.get()).unwrap_or(usize::MAX);
+            let Some(last) = page.last() else {
+                return;
+            };
+            after = Some((last.notice.agent.clone(), last.notice.number));
+            let now = self.state.now();
+            let (batch, given_up) = owed_batch(self.state.store(), page, now).await;
+            for (agent, numbers) in given_up {
+                tracing::warn!(
+                    %agent,
+                    notices = numbers.len(),
+                    "gave up pushing notices after {PUSH_TRIES} tries or a day; they stay in the inbox"
+                );
+                settle(&self.state, &agent, &numbers, PushSettled::GaveUp(now)).await;
+            }
+            push_all(&self.state, &self.pusher, batch, now).await;
+            if !full {
+                return;
+            }
         }
     }
 
@@ -603,8 +663,10 @@ fn key(notice: &NewNotice) -> NoticeKey {
     )
 }
 
-/// Pushes each recipient's batch to its target, all at once, each within its timeout; a
-/// recipient with no target is skipped, its notices waiting in its inbox.
+/// Pushes each recipient's batch to its target, all at once, each within its timeout, and
+/// records how each ended ([`Store::settle_pushes`]): done when delivered or filtered out,
+/// one more try when it failed, timed out or was paused. A recipient with no target now owes
+/// nothing; one whose target can't be read stays owed, without a try counted.
 async fn push_all<S: Store + 'static>(
     state: &AppState<S>,
     pusher: &Arc<Pusher>,
@@ -613,21 +675,96 @@ async fn push_all<S: Store + 'static>(
 ) {
     let mut sends = JoinSet::new();
     for (agent, items) in batch {
+        let numbers: Vec<NoticeNumber> = items.iter().map(|item| item.notice.number).collect();
         let target = match state.store().push_target(&agent).await {
             Ok(Some(target)) => target,
-            Ok(None) => continue,
+            Ok(None) => {
+                settle(state, &agent, &numbers, PushSettled::Done).await;
+                continue;
+            }
             Err(error) => {
                 tracing::warn!(%agent, %error, "can't read the push target; the notices stay in the inbox");
                 continue;
             }
         };
         let pusher = Arc::clone(pusher);
-        let metrics = Arc::clone(state.metrics());
+        let state = state.clone();
         sends.spawn(async move {
-            let _ = pusher.push(&metrics, &agent, &target, &items, now).await;
+            let outcome = pusher
+                .push(state.metrics(), &agent, &target, &items, now)
+                .await;
+            let settled = match outcome {
+                Outcome::Ok | Outcome::Filtered => PushSettled::Done,
+                _ => PushSettled::Failed,
+            };
+            settle(&state, &agent, &numbers, settled).await;
         });
     }
     while sends.join_next().await.is_some() {}
+}
+
+/// Records how a push ended; a store that can't leaves it owed, to be pushed again at the
+/// next start, which the recipient drops as a repeat.
+async fn settle<S: Store>(
+    state: &AppState<S>,
+    agent: &AgentId,
+    numbers: &[NoticeNumber],
+    settled: PushSettled,
+) {
+    if let Err(error) = state.store().settle_pushes(agent, numbers, settled).await {
+        tracing::warn!(%agent, %error, "can't record how a push ended; it is tried again at the next start");
+    }
+}
+
+/// The owed pushes of one page as one batch per recipient, and those to give up: tried
+/// [`PUSH_TRIES`] times, or made [`PUSH_RETRY_WINDOW`] before `now` or earlier. Each keeps the
+/// urgency it was written with: a `blocked` is urgent when its source event blocked the task
+/// on a person.
+async fn owed_batch<S: Store>(
+    store: &S,
+    page: Vec<PendingPush>,
+    now: Timestamp,
+) -> (
+    BTreeMap<AgentId, Vec<Outgoing>>,
+    BTreeMap<AgentId, Vec<NoticeNumber>>,
+) {
+    let mut batch: BTreeMap<AgentId, Vec<Outgoing>> = BTreeMap::new();
+    let mut given_up: BTreeMap<AgentId, Vec<NoticeNumber>> = BTreeMap::new();
+    let oldest = now.checked_sub(PUSH_RETRY_WINDOW).unwrap_or(Timestamp::MIN);
+    for PendingPush { notice, tries } in page {
+        if tries >= PUSH_TRIES || notice.created_at <= oldest {
+            given_up
+                .entry(notice.agent.clone())
+                .or_default()
+                .push(notice.number);
+            continue;
+        }
+        let on = blocked_on(store, &notice).await;
+        batch
+            .entry(notice.agent.clone())
+            .or_default()
+            .push(Outgoing {
+                urgent: urgent(&notice, on),
+                notice,
+            });
+    }
+    (batch, given_up)
+}
+
+/// What a `blocked` notice's source event blocked its task on, from the task's history; none
+/// for another kind, or when the history can't be read.
+async fn blocked_on<S: Store>(store: &S, notice: &Notice) -> Option<muster_core::BlockedOn> {
+    if notice.kind != NoticeKind::Blocked {
+        return None;
+    }
+    let (Some(task), Some(event)) = (&notice.task, &notice.event) else {
+        return None;
+    };
+    let events = store.events(task).await.ok()?;
+    events
+        .iter()
+        .find(|e| e.id == *event)
+        .and_then(|e| snapshot_blocked_on(e.after.as_ref()))
 }
 
 // ---- The facts ----------------------------------------------------------------------
