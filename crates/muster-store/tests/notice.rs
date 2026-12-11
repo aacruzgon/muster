@@ -22,7 +22,8 @@ use muster_core::{
 use muster_store::telemetry::{StoreEvent, with_observer};
 use muster_store::{
     AgentReport, ClaimRequest, ClaimTarget, InboxQuery, NewTask, PushBacklog, PushSettled,
-    RequestHash, Store, StoreError, StoreResult, SurrealStore, WriteContext, Written,
+    RequestHash, Store, StoreError, StoreResult, SurrealStore, UNREAD_COUNTED, WriteContext,
+    Written,
 };
 use runtime::run;
 use s6::{fresh, response, setup};
@@ -157,7 +158,8 @@ fn notices_are_numbered_in_order_and_written_once() {
             .await
             .unwrap();
         assert_eq!(numbers(&again), [4, 5, 6, 7, 8]);
-        // A health notice names no task, so nothing makes it once, and it reads back whole.
+        // A health notice names no task, and is written once all the same, within a write
+        // and across them; another source is another notice. It reads back whole.
         let told = store
             .write_notices(vec![
                 health("mac:op", "notifier_lag@t1"),
@@ -165,6 +167,18 @@ fn notices_are_numbered_in_order_and_written_once() {
             ])
             .await
             .unwrap();
+        assert_eq!(numbers(&told), [9]);
+        let told = [
+            told,
+            store
+                .write_notices(vec![
+                    health("mac:op", "notifier_lag@t1"),
+                    health("mac:op", "notifier_lag@t2"),
+                ])
+                .await
+                .unwrap(),
+        ]
+        .concat();
         assert_eq!(numbers(&told), [9, 10]);
         let inbox = store.inbox(&page("mac:op", None, 100)).await.unwrap();
         assert_eq!(inbox.notices, told);
@@ -605,6 +619,26 @@ fn unread_inboxes_are_counted_past_the_read_position_of_agents_not_retired() {
         let later = Timestamp::now() + SignedDuration::from_hours(1);
         let _ = store.retire_agents(later).await.unwrap();
         assert_eq!(store.unread_inboxes().await.unwrap().unwrap(), []);
+    });
+}
+
+/// An inbox no one reads is counted only so far.
+#[test]
+fn unread_notices_are_counted_up_to_a_limit() {
+    run(|| async {
+        let Some((_server, store)) = setup().await else {
+            return;
+        };
+        seen(&store, "mac:deep").await;
+        let notices: Vec<_> = (0..UNREAD_COUNTED + 5)
+            .map(|i| notice("mac:deep", NoticeKind::Ready, "uwb-1", &i.to_string()))
+            .collect();
+        for batch in notices.chunks(100) {
+            let _ = store.write_notices(batch.to_vec()).await.unwrap();
+        }
+        let unread = store.unread_inboxes().await.unwrap().unwrap();
+        let counts: Vec<_> = unread.iter().map(|i| i.unread).collect();
+        assert_eq!(counts, [u64::from(UNREAD_COUNTED)]);
     });
 }
 

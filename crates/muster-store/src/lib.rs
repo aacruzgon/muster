@@ -309,12 +309,18 @@ pub struct PushBacklog {
     pub gave_up: u64,
 }
 
+/// The most unread notices [`Store::unread_inboxes`] counts in one inbox, so one that is
+/// never read, such as a pushed agent's, costs no more than this. Far past the 100 that
+/// `unread_inboxes` warns over.
+pub const UNREAD_COUNTED: u32 = 1_000;
+
 /// An agent that isn't retired and has notices it hasn't read ([`Store::unread_inboxes`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnreadInbox {
     /// Whose inbox.
     pub agent: AgentId,
-    /// How many notices are numbered after its read position.
+    /// How many notices are numbered after its read position, counted up to
+    /// [`UNREAD_COUNTED`].
     pub unread: u64,
     /// Where its notices are pushed, if anywhere.
     pub push: Option<PushTarget>,
@@ -1211,8 +1217,9 @@ pub trait Store: Send + Sync {
     /// written now, numbered. A notice whose recipient, kind, task and source another
     /// already has, written before or earlier in `notices`, is not written again
     /// (`notice_once`), so the notifier's overlap, or a batch a restart repeats, adds
-    /// nothing (docs/notices.md, "The inbox"). A `health` notice names no task, so
-    /// nothing makes it once: its one writer never repeats one. A notice written for an
+    /// nothing (docs/notices.md, "The inbox"). That holds for a `health` notice, which
+    /// names no task, too: the health timer's retry of a write that did commit adds
+    /// nothing, though the schema's index can't enforce it. A notice written for an
     /// agent with a push target is owed a push until [`Store::settle_pushes`] settles it.
     /// The notifier's write (R4) alone calls this.
     ///
