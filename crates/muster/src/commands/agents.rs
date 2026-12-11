@@ -85,7 +85,7 @@ mod tests {
         let names: Vec<String> = list.agents.iter().map(|a| a.agent.to_string()).collect();
         assert_eq!(names, ["mac:human", "mac:w-1"]);
         assert_eq!(list.agents[1].claims, ["uwb-1".parse().unwrap()]);
-        assert!(list.agents[0].claims.is_empty());
+        assert_eq!(list.agents[0].claims, []);
 
         let text = rig.run(&["agents"]);
         let text = text.out();

@@ -242,29 +242,33 @@ async fn apply<S: Store>(store: &S, c: &WriteContext, step: &Step) -> String {
             agent: n,
             minutes,
             model,
-        } => {
-            let id = agent(AGENTS[*n]);
-            let model = (*model > 0).then(|| format!("model-{model}"));
-            let report = AgentReport {
-                agent: &id,
-                kind: AgentKind::Claude,
-                model: model.as_deref(),
-                launcher: model.as_ref().map(|_| "rex-agent"),
-                run: model.as_deref(),
-            };
-            format!(
-                "{:?}",
-                store
-                    .touch_agent(report, at(*minutes))
-                    .await
-                    .map_err(|e| refusal(&e))
-            )
-        }
+        } => touch(store, AGENTS[*n], *minutes, *model).await,
         Step::Retire { minutes } => {
             projects_answer(store.retire_agents(at(*minutes)).await, |ids| ids)
         }
         Step::Agents { scope } => agents_answer(store, *scope).await,
     }
+}
+
+/// What `touch_agent` answers for `id` at `minutes`, reporting `model-<model>` and a
+/// launcher and run when `model` isn't 0.
+async fn touch<S: Store>(store: &S, id: &str, minutes: i64, model: u8) -> String {
+    let id: AgentId = id.parse().unwrap();
+    let model = (model > 0).then(|| format!("model-{model}"));
+    let report = AgentReport {
+        agent: &id,
+        kind: AgentKind::Claude,
+        model: model.as_deref(),
+        launcher: model.as_ref().map(|_| "rex-agent"),
+        run: model.as_deref(),
+    };
+    format!(
+        "{:?}",
+        store
+            .touch_agent(report, at(minutes))
+            .await
+            .map_err(|e| refusal(&e))
+    )
 }
 
 /// What `agents` answers, with `retired_at`, each store's clock, as whether it is set.
