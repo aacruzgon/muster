@@ -142,7 +142,8 @@ worker's pull request is ready (the procedure and the checklist are in
 ```sh
 muster create "Audit PR #N: <the PR's title>" --label audit --body - < checklist.md
 muster link <audit task> relates_to <the task being audited>
-rex-agent spawn --task <audit task> --name audit-N --role deep -w
+git fetch origin
+rex-agent spawn --task <audit task> --name audit-N --role deep -w --base origin/<the PR's branch>
 ```
 
 The auditor comments its report on the PR and sets the `audit` status on the head, then leaves

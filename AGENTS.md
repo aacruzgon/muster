@@ -75,6 +75,9 @@ read a `SKILL.md` directly if your agent has no skill loader:
 An auditor is a Claude worker that didn't write the change (never Codex or agy), started on a
 task titled `Audit PR #N: ...` ([audit tasks](docs/development/audit.md#audit-tasks)). It audits
 by [the procedure](docs/development/audit.md), and has one exception to the rules above: it
-pushes its fixes, each with a test that fails first, to the audited pull request's branch. It
-never merges and never touches another branch. When it has set the `audit` status and commented
+pushes its fixes, each with a test that fails first, to the audited pull request's branch. Its
+worktree is on its own branch, started at the pull request's head, so it pushes with
+`git push origin HEAD:<the pull request's branch>`; that push is the exception to "push your own
+branch only" and to the worktree prompt's "don't push other branches". It never merges and never
+touches another branch. When it has set the `audit` status and commented
 its report, it leaves its task open, as a worker does: the orchestrator closes it.

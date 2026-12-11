@@ -30,7 +30,7 @@ An audit is a Muster task, so its auditor is started as any worker is (`rex-agen
 - **Label:** `audit`, which also finds them (`muster list --label audit`). The task's priority is the audited task's.
 - **Body:** the checklist, so the brief carries it (below).
 - **Links:** `muster link <audit task> relates_to <the task being audited>`; the pull request's number is in the title and the body, since a pull request isn't a Muster object. The author's report is a note on the audited task; the body says so.
-- **Start:** `rex-agent spawn --task <audit task> --name audit-<N> --role deep -w`. The worktree is the auditor's own; it runs `gh pr checkout <N>` in it ([Who does what](pull-requests.md#who-does-what)). [AGENTS.md](../../AGENTS.md#auditors) is where it learns that it may push to the pull request's branch.
+- **Start:** `git fetch origin`, then `rex-agent spawn --task <audit task> --name audit-<N> --role deep -w --base origin/<the PR's branch>`. The worktree is the auditor's own, on its own branch `agent/audit-<N>` at the pull request's head; it pushes its fixes with `git push origin HEAD:<the PR's branch>`. `gh pr checkout <N>` doesn't work there: the author's worktree still has the pull request's branch checked out, and git refuses to check out a branch in two worktrees. [AGENTS.md](../../AGENTS.md#auditors) is where the auditor learns that it may push to the pull request's branch.
 - **Finish:** the auditor comments its report on the pull request, sets the `audit` status on the head it audited and swaps the label, then leaves its task open and reports, as an implementation worker does. The orchestrator checks the status and the report, closes the audit task (`rex-agent close audit-<N> --done`, or `muster close <id> --force --report -`), and then applies [the merge rule](pull-requests.md#the-merge-rule). The task is not what merges or blocks the merge: the `audit` status is.
 - **A later push** needs a re-audit, which is a new audit task (`Audit PR #N: <title> (re-audit)`) linked to the first with `relates_to`, so each audit's report stays with the head it audited.
 - **No GitHub issue.** The pull request is the audit's GitHub side: it names the audit task, and the report, the status and the labels are on it. An audit task isn't mirrored by an issue, unlike the rest of Muster's own tasks ([tracking rule](../../.claude/skills/muster/SKILL.md#tracking-rule)).
@@ -40,7 +40,7 @@ The body, with the pull request, its branch and the audited task filled in:
 ```markdown
 Audit pull request #<N> (`<branch>`, task `<audited task>`) by [the audit procedure](docs/development/audit.md#code-audits).
 
-- Scope: `gh pr diff <N>` and `git diff main...<branch>`, in your own worktree (`gh pr checkout <N>`).
+- Scope: `gh pr diff <N>` and `git diff origin/main...HEAD`, in your own worktree, which starts at the pull request's head; push fixes with `git push origin HEAD:<branch>`.
 - Specified by: <the docs and ADRs the change follows>.
 - The author's report: the report note on `<audited task>` (`muster show <audited task> --notes`).
 - Checks: read CI's results for the head (`gh pr checks <N>`); on the Mac run only `cargo fmt --all --check` and targeted tests of what changed under `mac-cargo-lock`; <any heavier check for the PC, with its scratch ports>.
@@ -62,10 +62,8 @@ Doc auditors don't edit the docs; they report. The orchestrator applies the find
 
 ## Rules for every audit
 
-- Read-only unless the brief says to fix on a branch. Never touch the live database on the PC.
-- Don't rename the Rex session, never `pkill` or `killall`.
-- No Rex workers (`rex-agent spawn`) and no workflows. One subagent at a time is allowed, for example to read documentation or search widely. The `rex-agent` hooks enforce both.
-- No AI attribution in commits.
+- Read-only unless the brief says to fix on a branch.
+- Everything else an auditor must never do (kill by pattern, merge, touch the live database, start Rex workers or workflows, rename the Rex session, write AI attribution) is in [AGENTS.md](../../AGENTS.md#never), with the auditor's one exception in [Auditors](../../AGENTS.md#auditors). The `rex-agent` hooks enforce the Rex rules and the kill rule for Claude workers.
 
 ## Report
 
