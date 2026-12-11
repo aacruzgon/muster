@@ -226,6 +226,45 @@ struct View {
     drawn_second: i64,
     signal: Option<i32>,
     trace: Option<std::fs::File>,
+    /// Why the next frame is drawn in full, for the trace; none at the first.
+    redraw: Option<&'static str>,
+    /// The last background the pane answered, so the trace notes a change once.
+    background: Option<f64>,
+}
+
+/// One frame's escapes and what the trace says of it.
+struct Composed {
+    out: String,
+    size: PaneSize,
+    /// Why it is drawn in full, when it is.
+    full: Option<&'static str>,
+    sent: usize,
+    marks: usize,
+}
+
+/// The terminal's identity variables the trace names: these and no others, so it never
+/// holds a secret.
+const TERMINAL_VARIABLES: [&str; 4] = [
+    "TERM",
+    "TERM_PROGRAM",
+    "TERM_PROGRAM_VERSION",
+    "VTE_VERSION",
+];
+
+/// The terminal's identity, as `NAME=value` for each of [`TERMINAL_VARIABLES`], `-` when
+/// unset, with control characters dropped and each value cut to 64 characters.
+fn terminal_identity(get: impl Fn(&str) -> Option<String>) -> String {
+    TERMINAL_VARIABLES
+        .iter()
+        .map(|name| {
+            let value = get(name).map_or_else(
+                || "-".to_owned(),
+                |v| v.chars().filter(|c| !c.is_control()).take(64).collect(),
+            );
+            format!("{name}={value}")
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 impl View {
@@ -251,7 +290,7 @@ impl View {
         let deadline = Instant::now() + PROBE_WAIT;
         while let Some(left) = deadline.checked_duration_since(Instant::now()) {
             match inputs.recv_timeout(left) {
-                Ok((_, Input::Graphics { ok })) => graphics = ok,
+                Ok((_, Input::Graphics { ok, .. })) => graphics = ok,
                 Ok((_, Input::Background(l))) => background = Some(l),
                 Ok((_, Input::Scheme { dark })) => scheme = Some(dark),
                 Ok((_, Input::Mode { mode: 1016, set })) => pixel_mouse = set,
@@ -259,11 +298,12 @@ impl View {
                 Ok(_) => {}
             }
         }
-        let mode = options
+        let (mode, chose) = options
             .mode
-            .or_else(|| background.map(|l| if l < 0.5 { Mode::Dark } else { Mode::Light }))
-            .or_else(|| scheme.map(|dark| if dark { Mode::Dark } else { Mode::Light }))
-            .unwrap_or(Mode::Light);
+            .map(|m| (m, "--theme"))
+            .or_else(|| background.map(|l| (luminance_mode(l), "background")))
+            .or_else(|| scheme.map(|dark| (scheme_mode(dark), "scheme")))
+            .unwrap_or((Mode::Light, "default"));
         // A new pane reports the server's default size until its first resize.
         let started = Instant::now();
         let mut size = term::size()?;
@@ -272,11 +312,11 @@ impl View {
             size = term::size()?;
         }
         let remote = std::env::var_os("SSH_CONNECTION").is_some();
-        let medium = options.medium.unwrap_or(if remote {
-            Medium::Inline
-        } else {
-            Medium::TempFile
-        });
+        let (medium, why) = match options.medium {
+            Some(m) => (m, "--medium"),
+            None if remote => (Medium::Inline, "SSH_CONNECTION"),
+            None => (Medium::TempFile, "default"),
+        };
         let now = Timestamp::now();
         let (snapshot, fresh, read_now) = match source {
             Source::File(s) => (s, None, None),
@@ -287,20 +327,7 @@ impl View {
                 (Snapshot::empty(now), Some(rx), Some(ask_tx))
             }
         };
-        // A debugging aid: each frame's cost, appended to this file.
-        let mut trace = trace_file();
-        if let Some(trace) = &mut trace {
-            let _ = writeln!(
-                trace,
-                "start  graphics {graphics}  background {background:?}  scheme reports {}  pixel mouse {pixel_mouse}  {}x{} cells {}x{} px",
-                scheme.is_some(),
-                size.cols,
-                size.rows,
-                size.width_px,
-                size.height_px
-            );
-        }
-        Ok(Self {
+        let mut view = Self {
             screen: options.screen,
             text_form: false,
             graphics: graphics && options.images == Graphics::Auto,
@@ -332,8 +359,36 @@ impl View {
             note: options.warning.as_deref().map(warning_note),
             drawn_second: 0,
             signal: None,
-            trace,
-        })
+            // A debugging aid: what the view decided and why, appended to this file.
+            trace: trace_file(),
+            redraw: None,
+            background,
+        };
+        view.trace(format_args!(
+            "start  graphics {graphics}  background {background:?}  scheme reports {}  pixel mouse {pixel_mouse}  {}x{} cells {}x{} px  medium {} ({why})  theme {} ({chose})  {}",
+            scheme.is_some(),
+            size.cols,
+            size.rows,
+            size.width_px,
+            size.height_px,
+            medium.name(),
+            mode.name(),
+            terminal_identity(|name| std::env::var(name).ok()),
+        ));
+        Ok(view)
+    }
+
+    /// Appends one line to the trace, if there is one.
+    fn trace(&mut self, line: std::fmt::Arguments<'_>) {
+        if let Some(trace) = &mut self.trace {
+            let _ = writeln!(trace, "{line}");
+        }
+    }
+
+    /// Draws the next frame in full, for `why`: every cell written, every image placed.
+    fn redraw_all(&mut self, why: &'static str) {
+        self.shown = None;
+        self.redraw = Some(why);
     }
 
     fn run(&mut self, inputs: &Receiver<(Instant, Input)>) -> anyhow::Result<()> {
@@ -356,7 +411,7 @@ impl View {
             }
             // The size is also read each tick, for a terminal that sends neither the
             // signal nor the report.
-            dirty |= self.resized(None)?;
+            dirty |= self.resized(None, "tick")?;
             let second = Timestamp::now().as_second();
             if second != self.drawn_second {
                 dirty = true;
@@ -404,7 +459,8 @@ impl View {
 
     /// Reads the pane's size (or takes the one reported, if it can't be read), and
     /// when it changed starts a full redraw once it settles; true when it changed.
-    fn resized(&mut self, reported: Option<PaneSize>) -> anyhow::Result<bool> {
+    /// `how` says what brought it, for the trace: `signal`, `report` or `tick`.
+    fn resized(&mut self, reported: Option<PaneSize>, how: &str) -> anyhow::Result<bool> {
         let size = match (term::size(), reported) {
             (Ok(size), _) | (Err(_), Some(size)) => size,
             (Err(e), None) => return Err(e.into()),
@@ -413,9 +469,13 @@ impl View {
             return Ok(false);
         }
         self.size = size;
+        self.trace(format_args!(
+            "size {}x{} cells {}x{} px ({how})",
+            size.cols, size.rows, size.width_px, size.height_px
+        ));
         // Every cell is written again at the new size, and every image is placed
         // again: the old ones sit where the old layout put them.
-        self.shown = None;
+        self.redraw_all("resize");
         let now = Instant::now();
         self.resizing = Some(self.resizing.map_or((now, now), |(first, _)| (first, now)));
         Ok(true)
@@ -442,17 +502,11 @@ impl View {
             Input::Key(k) => self.key(k),
             Input::Up => self.scroll(-1),
             Input::Down => self.scroll(1),
-            // Only failures are answered: the pane refused an image, so the marks
-            // fall back to their text forms rather than leave holes.
-            Input::Graphics { ok: false } if self.graphics => {
-                self.graphics = false;
-                self.shown = None;
-                self.note = Some((
-                    "the pane refused an image: text forms".to_owned(),
-                    Instant::now() + NOTE_FOR,
-                ));
-                Step::Redraw
-            }
+            Input::Graphics {
+                ok: false,
+                id,
+                message,
+            } => self.refused(id, &message),
             Input::Mouse { code, x, y, down } => self.mouse(code, x, y, down),
             Input::Focus(true) => {
                 if self.follow.polls() {
@@ -470,35 +524,97 @@ impl View {
             }
             Input::Scheme { dark } => {
                 self.follow.scheme_reports = true;
+                let scheme = scheme_mode(dark).name();
                 if self.follow.pinned {
+                    self.trace(format_args!("scheme {scheme} (theme pinned)"));
                     Step::Stay
                 } else if self.follow.background_answers {
                     // The scheme changed; the background says which palette fits it.
+                    self.trace(format_args!("scheme {scheme} -> asks the background"));
                     self.ask_background()?;
                     Step::Stay
                 } else {
-                    self.set_mode(if dark { Mode::Dark } else { Mode::Light })
+                    self.trace(format_args!("scheme {scheme} -> {scheme}"));
+                    self.set_mode(scheme_mode(dark))
                 }
             }
-            Input::Background(l) if !self.follow.pinned => {
-                self.set_mode(if l < 0.5 { Mode::Dark } else { Mode::Light })
+            Input::Background(l) => {
+                // Polled every few seconds: only a change is worth a line.
+                if self.background.is_none_or(|b| (b - l).abs() > 0.001) {
+                    let chose = if self.follow.pinned {
+                        "theme pinned"
+                    } else {
+                        luminance_mode(l).name()
+                    };
+                    self.trace(format_args!("background {l:.2} -> {chose}"));
+                }
+                self.background = Some(l);
+                if self.follow.pinned {
+                    Step::Stay
+                } else {
+                    self.set_mode(luminance_mode(l))
+                }
             }
             Input::Mode { mode: 1016, set } => {
                 self.pixel_mouse = set;
                 Step::Stay
             }
             Input::Resized(reported) => {
-                if self.resized(reported)? {
+                let how = if reported.is_some() {
+                    "report"
+                } else {
+                    "signal"
+                };
+                if self.resized(reported, how)? {
                     Step::Redraw
                 } else {
                     Step::Stay
                 }
             }
-            Input::Graphics { .. }
-            | Input::Attributes
-            | Input::Background(_)
-            | Input::Mode { .. } => Step::Stay,
+            Input::Graphics { .. } | Input::Attributes | Input::Mode { .. } => Step::Stay,
         })
+    }
+
+    /// The pane refused image `id` with `message`. A refused temporary file is often
+    /// on another host than the terminal's parser (a Flatpak's own `/tmp`, a container,
+    /// `sudo -i` over ssh), so the images are sent inline from then on, all of them
+    /// again; a refusal of an inline image leaves the text forms, so it never loops. A
+    /// refusal of an image sent before the switch is one of the same frame's, and
+    /// changes nothing more.
+    fn refused(&mut self, id: Option<u32>, message: &str) -> Step {
+        let id_text = id.map_or_else(|| "-".to_owned(), |i| i.to_string());
+        if !self.graphics {
+            self.trace(format_args!(
+                "refused: i={id_text} {message} (text forms already)"
+            ));
+            return Step::Stay;
+        }
+        if id.is_some_and(|i| !self.images.sent_now(i)) {
+            self.trace(format_args!(
+                "refused: i={id_text} {message} (sent before the switch)"
+            ));
+            return Step::Stay;
+        }
+        let medium = self.images.medium();
+        if medium == Medium::TempFile {
+            self.images.switch(Medium::Inline);
+            self.trace(format_args!(
+                "refused: i={id_text} {message} -> medium temp-file -> inline"
+            ));
+            self.redraw_all("medium");
+            return Step::Redraw;
+        }
+        self.trace(format_args!(
+            "refused: i={id_text} {message} -> text forms ({})",
+            medium.name()
+        ));
+        self.graphics = false;
+        self.redraw_all("refusal");
+        self.note = Some((
+            "the pane refused an image: text forms".to_owned(),
+            Instant::now() + NOTE_FOR,
+        ));
+        Step::Redraw
     }
 
     /// Asks the pane for its background; the answer comes as an input.
@@ -513,8 +629,13 @@ impl View {
         if mode == self.theme.mode() {
             return Step::Stay;
         }
+        self.trace(format_args!(
+            "theme {} -> {}",
+            self.theme.mode().name(),
+            mode.name()
+        ));
         self.theme = Theme::new(mode).styled(self.theme.style());
-        self.shown = None;
+        self.redraw_all("theme");
         Step::Redraw
     }
 
@@ -665,6 +786,33 @@ impl View {
     /// synchronized update, then `CSI 6n` to learn when the pane has parsed it.
     fn frame(&mut self) -> anyhow::Result<()> {
         let started = Instant::now();
+        let composed = self.compose()?;
+        write_now(&composed.out)?;
+        self.in_flight = Some(Instant::now());
+        self.trace_frame(started, &composed);
+        Ok(())
+    }
+
+    /// The trace's line for a frame: its time to build and write, size, whether it was
+    /// drawn in full and why, the images sent and its bytes.
+    fn trace_frame(&mut self, started: Instant, f: &Composed) {
+        let full = f
+            .full
+            .map_or_else(|| "0 full".to_owned(), |why| format!("1 full ({why})"));
+        self.trace(format_args!(
+            "{:.1} ms  {}x{} cells  {full}  {} of {} images sent  {} bytes",
+            started.elapsed().as_secs_f64() * 1000.0,
+            f.size.cols,
+            f.size.rows,
+            f.sent,
+            f.marks,
+            f.out.len()
+        ));
+    }
+
+    /// The escapes of the next frame, and what the trace says of it; the frame is
+    /// then the one shown.
+    fn compose(&mut self) -> anyhow::Result<Composed> {
         let size = self.size;
         let cell = self.cell();
         let pixels = match cell {
@@ -717,8 +865,11 @@ impl View {
         let frame = canvas.finish();
 
         let mut out = String::from("\x1b[?2026h");
-        let full = self.shown.is_none();
-        if full {
+        let full = self
+            .shown
+            .is_none()
+            .then(|| self.redraw.take().unwrap_or("start"));
+        if full.is_some() {
             // No clear screen: every cell is written below, inside the same
             // synchronized update, so the pane never shows a blank frame.
             self.images.clear(&mut out);
@@ -731,25 +882,17 @@ impl View {
             0
         };
         out.push_str("\x1b[?2026l\x1b[6n");
-        write_now(&out)?;
-        self.in_flight = Some(Instant::now());
         self.resizing = None;
-        if let Some(trace) = &mut self.trace {
-            let _ = writeln!(
-                trace,
-                "{:.1} ms  {}x{} cells  {} full  {} of {} images sent  {} bytes",
-                started.elapsed().as_secs_f64() * 1000.0,
-                size.cols,
-                size.rows,
-                u8::from(full),
-                sent,
-                frame.marks.len(),
-                out.len()
-            );
-        }
+        let marks = frame.marks.len();
         self.hot = frame.hot;
         self.shown = Some(frame.cells);
-        Ok(())
+        Ok(Composed {
+            out,
+            size,
+            full,
+            sent,
+            marks,
+        })
     }
 
     /// Reads the holder of the opened task `id` up to its newest note (or `now`, when
@@ -888,6 +1031,16 @@ fn draw_note(canvas: &mut Canvas, note: &str, address: &str) {
         canvas.text_in(0, y, &" ".repeat(usize::from(cols)), cols, pen);
         canvas.text_in(1, y, line, room, pen);
     }
+}
+
+/// The theme a background of luminance `l` (0 to 1) asks for.
+fn luminance_mode(l: f64) -> Mode {
+    if l < 0.5 { Mode::Dark } else { Mode::Light }
+}
+
+/// The theme a colour-scheme report asks for.
+const fn scheme_mode(dark: bool) -> Mode {
+    if dark { Mode::Dark } else { Mode::Light }
 }
 
 /// The file `MUSTER_UI_TRACE` names, opened to append, if it names one that opens.
@@ -1198,6 +1351,8 @@ mod tests {
             drawn_second: 0,
             signal: None,
             trace: None,
+            redraw: None,
+            background: None,
         }
     }
 
@@ -1299,6 +1454,155 @@ mod tests {
         let rows = text(canvas);
         assert!(rows[19].contains("in a task"), "{rows:?}");
         assert!(rows[..19].iter().all(String::is_empty));
+    }
+
+    fn refusal(id: u32) -> super::Input {
+        super::Input::Graphics {
+            ok: false,
+            id: Some(id),
+            message: "ENOENT:No such file or directory".to_owned(),
+        }
+    }
+
+    /// Sends one image as `view` would, and returns its id.
+    fn send_one(view: &mut View) -> u32 {
+        let mut out = String::new();
+        view.images
+            .show(&mut out, (0, 0, 1, 1), 1, &[0; 16], 2, 2)
+            .expect("sent");
+        let at = out.find(",i=").expect("an id") + 3;
+        let end = out[at..].find(',').expect("more keys") + at;
+        out[at..end].parse().expect("a number")
+    }
+
+    #[test]
+    fn a_refused_temporary_file_is_sent_inline_then_text_forms_and_never_loops() {
+        let mut view = still(None, None);
+        view.graphics = true;
+        view.images = Images::new(Medium::TempFile);
+        view.shown = Some(ratatui_core::buffer::Buffer::empty(
+            ratatui_core::layout::Rect::new(0, 0, 1, 1),
+        ));
+        let first = send_one(&mut view);
+        let second = send_one(&mut view);
+        // The first refusal of a file: inline from now on, every image sent again.
+        assert_eq!(view.input(refusal(first)).expect("handled"), Step::Redraw);
+        assert_eq!(view.images.medium(), Medium::Inline);
+        assert!(view.graphics, "graphics stay on");
+        assert!(view.shown.is_none(), "the next frame is drawn in full");
+        assert!(view.note.is_none());
+        // The same frame's other refusals were of files: nothing more changes.
+        assert_eq!(view.input(refusal(second)).expect("handled"), Step::Stay);
+        assert_eq!(view.images.medium(), Medium::Inline);
+        assert!(view.graphics);
+        // The full frame deletes them; each is sent again, inline, under a new id.
+        let mut out = String::new();
+        view.images.clear(&mut out);
+        let inline = send_one(&mut view);
+        assert!(inline > second);
+        // A refused inline image: the text forms, with the note.
+        assert_eq!(view.input(refusal(inline)).expect("handled"), Step::Redraw);
+        assert!(!view.graphics);
+        assert!(
+            view.note
+                .as_ref()
+                .is_some_and(|(n, _)| n.contains("text forms"))
+        );
+        // And no further refusal changes anything: it never loops.
+        assert_eq!(view.input(refusal(inline)).expect("handled"), Step::Stay);
+        assert_eq!(view.images.medium(), Medium::Inline);
+    }
+
+    #[test]
+    fn a_refused_inline_image_goes_straight_to_the_text_forms() {
+        let mut view = still(None, None);
+        view.graphics = true;
+        let id = send_one(&mut view);
+        assert_eq!(view.input(refusal(id)).expect("handled"), Step::Redraw);
+        assert!(!view.graphics);
+    }
+
+    #[test]
+    fn the_trace_records_what_changed_a_frame_and_why() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join("trace");
+        let mut view = still(None, None);
+        view.trace = Some(std::fs::File::create(&path).expect("created"));
+        view.follow.pinned = false;
+        view.graphics = true;
+        view.images = Images::new(Medium::TempFile);
+        view.size = PaneSize {
+            cols: 1,
+            rows: 1,
+            width_px: 0,
+            height_px: 0,
+        };
+        let first = view.compose().expect("composed");
+        view.trace_frame(Instant::now(), &first);
+        let inputs = [
+            super::Input::Scheme { dark: false },
+            super::Input::Background(0.98),
+            super::Input::Background(0.98),
+            super::Input::Background(0.05),
+            super::Input::Resized(Some(PaneSize {
+                cols: 120,
+                rows: 34,
+                width_px: 1680,
+                height_px: 1088,
+            })),
+        ];
+        for input in inputs {
+            view.input(input).expect("handled");
+        }
+        let id = send_one(&mut view);
+        view.input(refusal(id)).expect("handled");
+        let full = view.compose().expect("composed");
+        view.trace_frame(Instant::now(), &full);
+        let again = view.compose().expect("composed");
+        view.trace_frame(Instant::now(), &again);
+        let id = send_one(&mut view);
+        view.input(refusal(id)).expect("handled");
+        let trace = std::fs::read_to_string(&path).expect("the trace");
+        let lines: Vec<&str> = trace.lines().collect();
+        let want = [
+            "1 full (start)",
+            "scheme light -> light",
+            "theme dark -> light",
+            "background 0.98 -> light",
+            "background 0.05 -> dark",
+            "theme light -> dark",
+            "(report)",
+            "refused: i=",
+            "ENOENT:No such file or directory -> medium temp-file -> inline",
+            "1 full (medium)",
+            "0 full",
+            "-> text forms (inline)",
+        ];
+        // Each in order, one line each: the same background twice is one line.
+        let mut at = 0;
+        for w in want {
+            let found = lines[at..]
+                .iter()
+                .position(|l| l.contains(w))
+                .unwrap_or_else(|| panic!("{w:?} after line {at} in:\n{trace}"));
+            at += found + usize::from(!w.starts_with("refused"));
+        }
+        assert_eq!(trace.matches("background 0.98").count(), 1, "{trace}");
+    }
+
+    #[test]
+    fn the_trace_names_only_the_terminals_four_variables_without_controls() {
+        let env = |name: &str| match name {
+            "TERM" => Some("xterm-kitty".to_owned()),
+            "TERM_PROGRAM" => Some("Rex\x1b]0;owned\x07".to_owned()),
+            "MUSTER_TOKEN" => Some("secret".to_owned()),
+            _ => None,
+        };
+        let line = super::terminal_identity(env);
+        assert_eq!(
+            line,
+            "TERM=xterm-kitty TERM_PROGRAM=Rex]0;owned TERM_PROGRAM_VERSION=- VTE_VERSION=-"
+        );
     }
 
     #[test]

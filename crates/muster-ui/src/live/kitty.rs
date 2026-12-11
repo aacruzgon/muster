@@ -28,12 +28,22 @@ pub enum Medium {
     Inline,
 }
 
+impl Medium {
+    /// Its name in the trace.
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::TempFile => "temp-file",
+            Self::Inline => "inline",
+        }
+    }
+}
+
 /// The largest payload chunk kitty takes in one escape.
 const CHUNK: usize = 4096;
 
 /// The first image id this program uses: "MU" in the top bytes, so ours are told
 /// from another program's in the same pane.
-const FIRST_ID: u32 = 0x4d55_0001;
+pub(crate) const FIRST_ID: u32 = 0x4d55_0001;
 
 /// Where a mark sits, in cells: its slot.
 pub(crate) type Slot = (u16, u16, u16, u16);
@@ -42,6 +52,9 @@ pub(crate) type Slot = (u16, u16, u16, u16);
 #[derive(Debug)]
 pub(crate) struct Images {
     medium: Medium,
+    /// The first id sent by `medium`: a refusal of an older id answers an image sent
+    /// by the medium before.
+    since: u32,
     next_id: u32,
     shown: BTreeMap<Slot, (u32, u64)>,
     files: Vec<PathBuf>,
@@ -54,12 +67,30 @@ impl Images {
     pub(crate) const fn new(medium: Medium) -> Self {
         Self {
             medium,
+            since: FIRST_ID,
             next_id: FIRST_ID,
             shown: BTreeMap::new(),
             files: Vec::new(),
             seq: 0,
             salt: 0,
         }
+    }
+
+    /// How images are sent now.
+    pub(crate) const fn medium(&self) -> Medium {
+        self.medium
+    }
+
+    /// Sends later images by `medium`. Its first frame must be drawn in full, which
+    /// deletes every image shown, so each is sent again under a new id.
+    pub(crate) fn switch(&mut self, medium: Medium) {
+        self.medium = medium;
+        self.since = self.next_id;
+    }
+
+    /// Whether image `id` was sent by the medium in use, rather than one before it.
+    pub(crate) const fn sent_now(&self, id: u32) -> bool {
+        id >= self.since
     }
 
     /// Whether `slot` shows the image whose content hashes to `hash`.
@@ -231,6 +262,27 @@ mod tests {
         );
         drop(images);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn after_a_switch_new_ids_are_told_from_the_old_mediums() {
+        let mut images = Images::new(Medium::TempFile);
+        let mut out = String::new();
+        images
+            .show(&mut out, (0, 0, 1, 1), 1, &[0; 16], 2, 2)
+            .unwrap();
+        let old = super::FIRST_ID;
+        assert!(images.sent_now(old));
+        images.switch(Medium::Inline);
+        images.clear(&mut out);
+        assert!(!images.sent_now(old));
+        let mut out = String::new();
+        images
+            .show(&mut out, (0, 0, 1, 1), 1, &[0; 16], 2, 2)
+            .unwrap();
+        assert!(out.contains(&format!("i={}", old + 1)), "{out}");
+        assert!(out.contains(",t=d,o=z,"), "{out}");
+        assert!(images.sent_now(old + 1));
     }
 
     #[test]
