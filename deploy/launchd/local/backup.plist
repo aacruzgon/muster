@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  The hourly backup for a single-machine Muster on macOS (docs/quickstart-macos.md;
+  docs/backup-and-recovery.md): a LaunchAgent of the user. deploy/install-local-mac.sh
+  installs it as ~/Library/LaunchAgents/__LABEL__.plist, with the placeholders replaced, and
+  loads it.
+
+  It runs deploy/backup/muster-backup, installed as ~/.local/libexec/muster/muster-backup,
+  with macOS's own /usr/bin/python3, every hour (StartInterval; launchd skips the runs while
+  the Mac sleeps) and once when it is loaded. Its settings are ~/.config/muster/backup.env,
+  exported into its environment as systemd's EnvironmentFile= does on the PC: by default
+  MUSTER_ENCRYPT=0, gzip-compressed exports in ~/.local/share/muster/exports that need no
+  age and no zstd (deploy/backup/README.md, "Unencrypted backups on one machine").
+  HOME and XDG_CONFIG_HOME are set, so the daily `muster export` reads this home's
+  config.toml.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>__LABEL__</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>-c</string>
+    <string>set -a; . "$1" || exit 1; set +a; exec /usr/bin/python3 -I "$2"</string>
+    <string>muster-backup</string>
+    <string>__HOME__/.config/muster/backup.env</string>
+    <string>__HOME__/.local/libexec/muster/muster-backup</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>__HOME__</string>
+    <key>XDG_CONFIG_HOME</key>
+    <string>__HOME__/.config</string>
+    <key>PATH</key>
+    <string>__HOME__/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>StartInterval</key>
+  <integer>3600</integer>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>StandardOutPath</key>
+  <string>__HOME__/Library/Logs/muster/backup.log</string>
+  <key>StandardErrorPath</key>
+  <string>__HOME__/Library/Logs/muster/backup.log</string>
+</dict>
+</plist>
