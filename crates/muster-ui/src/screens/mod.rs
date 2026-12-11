@@ -13,7 +13,7 @@ use ratatui_core::layout::Rect;
 use ratatui_core::style::Modifier;
 
 use crate::canvas::{Canvas, Pen, Target, width};
-use crate::model::{Freshness, Model};
+use crate::model::{Freshness, Model, Yours};
 use crate::theme::Ink;
 
 /// A screen.
@@ -384,6 +384,40 @@ fn not_yet(c: &mut Canvas, x: u16, y: u16, room: u16, why: &str) -> u16 {
         Pen::new(Ink::Fg3),
     )
 }
+
+/// Your push target in words, and its ink: `short` for the narrow form's one line.
+fn push_words(m: &Model<'_>, short: bool) -> (String, Ink) {
+    match m.push() {
+        Yours::Known(Some(target)) if short => (target, Ink::Fg),
+        Yours::Known(Some(target)) => (format!("✓ {target}"), Ink::Fg),
+        Yours::Known(None) if short => ("none".to_owned(), Ink::Fg2),
+        Yours::Known(None) => ("none · notices wait in your inbox".to_owned(), Ink::Fg2),
+        Yours::TooOld if short => ("n/a".to_owned(), Ink::Fg3),
+        Yours::TooOld => (TOO_OLD.to_owned(), Ink::Fg3),
+        Yours::Failed(_) if short => ("not read".to_owned(), Ink::Warn),
+        Yours::Failed(why) => (format!("▲ not read: {why}"), Ink::Warn),
+        Yours::NotRead => ("not read yet".to_owned(), Ink::Fg3),
+    }
+}
+
+/// Your unread notices in words, and their ink: `short` for the narrow form.
+fn unread_words(m: &Model<'_>, short: bool) -> (String, Ink) {
+    match m.unread() {
+        Yours::Known((n, more)) => {
+            let more = if more { "+" } else { "" };
+            let ink = if n == 0 { Ink::Fg2 } else { Ink::Fg };
+            (format!("{n}{more} unread"), ink)
+        }
+        Yours::TooOld if short => ("n/a".to_owned(), Ink::Fg3),
+        Yours::TooOld => (TOO_OLD.to_owned(), Ink::Fg3),
+        Yours::Failed(_) if short => ("not read".to_owned(), Ink::Warn),
+        Yours::Failed(why) => (format!("▲ not read: {why}"), Ink::Warn),
+        Yours::NotRead => ("not read yet".to_owned(), Ink::Fg3),
+    }
+}
+
+/// What a server too old for an endpoint shows in its place.
+const TOO_OLD: &str = "not available · this server is too old to say";
 
 #[cfg(test)]
 mod tests {

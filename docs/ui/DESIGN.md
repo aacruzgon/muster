@@ -4,7 +4,7 @@ A design for Muster's Phase 4 UI ([roadmap](../roadmap.md#phase-4-scale-and-conv
 
 The wireframes are in `svg/` (one per screen, linked from the table) and `png/` (each in the light and the dark theme, reduced to 64 colours). The page that showed them with their notes and the Python that drew them stayed in the design's working folder and are not in the repository. The research brief behind the principles is [`literature.md`](literature.md).
 
-**Built so far** (decided by the user on 2026-12-10, ahead of Phase 4; [roadmap U1](../roadmap.md#the-ui-early)): `crates/muster-ui` draws 01, 02 (with its cannot-vouch state), 08 and 11, read-only, in a pane and as PNGs. What the API can't give yet (agents, the first responder, inbox, notices, pushes, metric history) is shown as "not available yet". The rest stays in Phase 4.
+**Built so far** (decided by the user on 2026-12-10, ahead of Phase 4; [roadmap U1](../roadmap.md#the-ui-early)): `crates/muster-ui` draws 01, 02 (with its cannot-vouch state), 08 and 11, read-only, in a pane and as PNGs. Your push target and unread notices are read as `<machine>:human`, at start and on `r`, without marking anything read. What the API can't give yet (agents, the first responder, metric history) is shown as "not available yet". The rest stays in Phase 4.
 
 | # | Wireframe | Question it answers |
 | --- | --- | --- |

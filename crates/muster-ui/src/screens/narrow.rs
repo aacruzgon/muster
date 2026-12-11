@@ -8,7 +8,7 @@ use ratatui_core::layout::Rect;
 use super::overview::UNREAD;
 use super::{
     Screen, calm_head, check_mark, chip, failing_lines, health_words, key_row, liveness, not_yet,
-    section,
+    push_words, section, unread_words,
 };
 use crate::canvas::{Canvas, Pen, Target};
 use crate::graphic::{Graphic, Tone};
@@ -389,10 +389,11 @@ fn watching(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16) -> u16 {
     let at = c.spans(
         col.x,
         y,
-        &[(&answers, Pen::new(ink)), (" · push ", Pen::new(Ink::Fg2))],
+        &[
+            (&answers, Pen::new(ink)),
+            (" · health watch ", Pen::new(Ink::Fg2)),
+        ],
     );
-    let at = c.text(at, y, "n/a", Pen::new(Ink::Fg3));
-    let at = c.text(at, y, " · health watch ", Pen::new(Ink::Fg2));
     if let Some(ch) = m.checks.iter().find(|ch| ch.name == "health watch") {
         let (mark, ink) = check_mark(ch.level);
         let ink = if ch.level == CheckLevel::Ok {
@@ -404,6 +405,19 @@ fn watching(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16) -> u16 {
     } else {
         c.text(at, y, "n/a", Pen::new(Ink::Fg3));
     }
+    let y = y + 1;
+    let (push, push_ink) = push_words(m, true);
+    let (inbox, inbox_ink) = unread_words(m, true);
+    c.spans(
+        col.x,
+        y,
+        &[
+            ("push ", Pen::new(Ink::Fg2)),
+            (&push, Pen::new(push_ink)),
+            (" · inbox ", Pen::new(Ink::Fg2)),
+            (&inbox, Pen::new(inbox_ink)),
+        ],
+    );
     y + 2
 }
 

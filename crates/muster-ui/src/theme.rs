@@ -18,6 +18,16 @@ pub enum Mode {
     Dark,
 }
 
+impl Mode {
+    /// Its name: `light` or `dark`.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+}
+
 /// How much colour the task view's text has: the vivid style is the default, the
 /// quiet one is the gray of the first round, kept as an option (`c` in the view,
 /// `--style`, and `style` in `ui.toml`).

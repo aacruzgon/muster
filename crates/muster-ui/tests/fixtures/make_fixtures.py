@@ -235,6 +235,24 @@ def world(on_you):
         "doctor": {"checks": checks},
         "metrics": metrics(),
         "samples": samples(),
+        "you": you(on_you),
+    }
+
+
+def you(on_you):
+    """What GET /v1/push and GET /v1/inbox answer when read as mac:human: a push by
+    rex, and the notices after the read position (one per task blocked on a person)."""
+    notices = []
+    if on_you:
+        for n, (tid, _title, _agent, since, _question, _holds) in enumerate(ON_YOU):
+            notices.append({"agent": "mac:human", "number": 41 + n, "kind": "blocked", "task": tid,
+                            "created_at": ts(ago(minutes=since)),
+                            "summary": f"{tid}: blocked on a person"})
+    return {
+        "agent": "mac:human",
+        "at": ts(ago(seconds=2)),
+        "push": {"answered": {"target": "rex"}},
+        "inbox": {"answered": {"notices": notices, "read": 40, "more": False}},
     }
 
 

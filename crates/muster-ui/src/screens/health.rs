@@ -504,7 +504,25 @@ fn notices(m: &Model<'_>, c: &mut Canvas, a: Rect) -> u16 {
     );
     let b = body(a);
     if m.vitals.notices.is_empty() {
-        return HEAD + not_yet_para(c, b.x, b.y, b.width, b.bottom(), "notices come with R4");
+        // The notifier's lag is exported from its start; its counters only from their
+        // first notice.
+        if m.vitals.notifier_lag_count.is_some() {
+            let text = "none written since start";
+            return HEAD
+                + para(
+                    c,
+                    b.x,
+                    b.y,
+                    b.width,
+                    b.bottom(),
+                    text,
+                    Pen::new(Ink::Fg3),
+                    2,
+                )
+                .max(1);
+        }
+        let why = "this server exports no notices";
+        return HEAD + not_yet_para(c, b.x, b.y, b.width, b.bottom(), why);
     }
     let max = m.vitals.notices.iter().map(|(_, n)| *n).fold(1.0, f64::max);
     let mut y = b.y;
@@ -787,8 +805,16 @@ fn pushes_and_store(m: &Model<'_>, c: &mut Canvas, a: Rect) -> u16 {
     let b = body(a);
     let mut y = b.y;
     let at = c.text(b.x, y, "pushes       ", Pen::new(Ink::Fg2));
-    if v.pushes.is_empty() {
-        not_yet(c, at, y, b.right().saturating_sub(at), "R4");
+    if v.pushes.is_empty() && v.notifier_lag_count.is_some() {
+        c.text_in(
+            at,
+            y,
+            "none since start",
+            b.right().saturating_sub(at),
+            Pen::new(Ink::Fg3),
+        );
+    } else if v.pushes.is_empty() {
+        not_yet(c, at, y, b.right().saturating_sub(at), "older server");
     } else {
         let text: Vec<String> = v
             .pushes

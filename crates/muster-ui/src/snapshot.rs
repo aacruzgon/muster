@@ -1,13 +1,19 @@
 //! What the UI knows: the API's answers, as they came, at one moment. A snapshot is
 //! read from a live `musterd` with GET requests only (the UI never writes), or from a
 //! JSON file, so a screen can be drawn and reviewed without a server or a pane.
+//!
+//! Most answers are read as the viewer (`<machine>:muster-ui`). Your push target and
+//! your inbox are the caller's own, so they are read as you (`<machine>:human`), and
+//! only at start and when `r` asks ([`ForYou`]): the view's polling doesn't make you
+//! look present.
 
 use jiff::Timestamp;
 use muster::client::{Client, ClientError};
 use muster_api::{
-    DoctorReport, ProjectList, ProjectView, ServerStatus, TaskDetail, TaskList, TaskView,
+    DoctorReport, InboxPage, ProjectList, ProjectView, PushView, ServerStatus, TaskDetail,
+    TaskList, TaskView,
 };
-use muster_core::{Status, TaskId};
+use muster_core::{AgentId, Status, TaskId};
 use serde::{Deserialize, Serialize};
 
 use crate::metrics::Scrape;
@@ -54,6 +60,74 @@ pub struct Snapshot {
     /// there is until the API serves one (docs/ui/DESIGN.md, section 8, item 5).
     #[serde(default)]
     pub samples: Vec<VitalSample>,
+    /// Your push target and inbox, as last read as you; none until they are read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub you: Option<ForYou>,
+}
+
+/// What the server holds for you, read as you (`<machine>:human`): `GET /v1/push` and
+/// `GET /v1/inbox`. Reading the inbox never moves its read position (only
+/// `POST /v1/inbox/read` does, which the UI never sends), so nothing is marked read.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForYou {
+    /// Who "you" is: `<machine>:human`.
+    pub agent: AgentId,
+    /// When these were read.
+    pub at: Timestamp,
+    /// `GET /v1/push`: your push target.
+    pub push: Answer<PushView>,
+    /// `GET /v1/inbox`: the page after your read position, so every notice on it is
+    /// unread.
+    pub inbox: Answer<InboxPage>,
+}
+
+impl ForYou {
+    /// Reads your push target and inbox from `client`, which reads as you. A failure
+    /// is kept beside the other answer, not raised: neither stops the view.
+    pub fn fetch(client: &Client, now: Timestamp) -> Self {
+        Self {
+            agent: client.agent().clone(),
+            at: now,
+            push: Answer::of(client.read("/push", &[])),
+            inbox: Answer::of(client.read("/inbox", &[])),
+        }
+    }
+}
+
+/// One answer read as you.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Answer<T> {
+    /// The server answered.
+    Answered(T),
+    /// The server has no such route: it is older than the endpoint.
+    TooOld,
+    /// The read failed, in words.
+    Failed(String),
+}
+
+impl<T> Answer<T> {
+    /// The answer a read gave.
+    fn of(read: Result<T, ClientError>) -> Self {
+        match read {
+            Ok(answer) => Self::Answered(answer),
+            Err(e) if no_route(&e) => Self::TooOld,
+            Err(ClientError::Server(problem)) => Self::Failed(problem.detail().to_owned()),
+            Err(e) => Self::Failed(e.to_string()),
+        }
+    }
+}
+
+/// Whether `e` is the router's own answer to a path or method it doesn't serve: an
+/// older server's `404 no such route`, or its `422 method not allowed` for a path that
+/// has other methods (`/v1/push` had `POST` before it had `GET`).
+fn no_route(e: &ClientError) -> bool {
+    match e {
+        ClientError::Server(p) => matches!(p.detail(), "no such route" | "method not allowed"),
+        ClientError::Status(404 | 405) => true,
+        _ => false,
+    }
 }
 
 /// The vitals at one moment.
@@ -90,6 +164,7 @@ impl Snapshot {
             doctor: None,
             metrics: None,
             samples: Vec::new(),
+            you: None,
         }
     }
 
@@ -123,6 +198,7 @@ impl Snapshot {
             doctor: Some(doctor),
             metrics,
             samples: Vec::new(),
+            you: None,
         };
         snapshot.samples.push(snapshot.sample());
         Ok(snapshot)
@@ -137,9 +213,12 @@ impl Snapshot {
     }
 
     /// The next snapshot, keeping the samples taken so far (at most a day's worth at
-    /// one a minute, the newest kept).
+    /// one a minute, the newest kept), and what was read as you when it read none.
     #[must_use]
     pub fn followed_by(&self, mut next: Self) -> Self {
+        if next.you.is_none() {
+            next.you.clone_from(&self.you);
+        }
         let mut samples = self.samples.clone();
         samples.append(&mut next.samples);
         let keep = samples.len().saturating_sub(1440);
@@ -183,5 +262,70 @@ fn watched(task: &TaskView) -> bool {
             .as_ref()
             .is_some_and(|b| b.on == muster_core::BlockedOn::Person),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use muster::client::ClientError;
+    use muster_api::Problem;
+    use muster_core::ExitCode;
+
+    use super::Answer;
+
+    fn problem(code: ExitCode, detail: &str) -> ClientError {
+        ClientError::Server(Problem::new(code, detail).expect("a problem"))
+    }
+
+    #[test]
+    fn only_the_routers_own_refusal_means_too_old() {
+        let of = |e: ClientError| Answer::<()>::of(Err(e));
+        // An older server: no route at all, or the path without this method.
+        assert_eq!(
+            of(problem(ExitCode::NotFound, "no such route")),
+            Answer::TooOld
+        );
+        assert_eq!(
+            of(problem(ExitCode::BadInput, "method not allowed")),
+            Answer::TooOld
+        );
+        assert_eq!(of(ClientError::Status(404)), Answer::TooOld);
+        // Anything else is a failure, in the server's words.
+        assert_eq!(
+            of(problem(ExitCode::Unauthorized, "bad token")),
+            Answer::Failed("bad token".to_owned())
+        );
+        assert!(matches!(of(ClientError::Status(503)), Answer::Failed(_)));
+        assert_eq!(Answer::of(Ok(7)), Answer::Answered(7));
+    }
+}
+
+#[cfg(test)]
+mod audit {
+    use jiff::Timestamp;
+
+    use super::{Answer, ForYou, Snapshot};
+
+    fn you(at: i64) -> ForYou {
+        ForYou {
+            agent: "mac:human".parse().expect("an agent"),
+            at: Timestamp::from_second(at).expect("a time"),
+            push: Answer::TooOld,
+            inbox: Answer::TooOld,
+        }
+    }
+
+    #[test]
+    fn a_poll_keeps_what_was_read_as_you_until_it_is_read_again() {
+        let at = |s| Timestamp::from_second(s).expect("a time");
+        let mut first = Snapshot::empty(at(0));
+        first.you = Some(you(0));
+        // A poll reads nothing as you: what was read before stays shown.
+        let polled = first.followed_by(Snapshot::empty(at(10)));
+        assert_eq!(polled.you, Some(you(0)));
+        // A read after `r` replaces it.
+        let mut asked = Snapshot::empty(at(20));
+        asked.you = Some(you(20));
+        assert_eq!(polled.followed_by(asked).you, Some(you(20)));
     }
 }

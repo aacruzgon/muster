@@ -1311,3 +1311,107 @@ fn audit_the_waits_limit_is_exact_restarts_and_yields_to_the_lease() {
     let page = text(&late, Screen::Overview, 200, 60);
     assert!(page.contains(&format!("{claims} quiet > 30m")), "{page}");
 }
+
+/// `fixture` with what was read as you replaced by `you`, as JSON in the snapshot's
+/// shape; `None` drops it, as in a snapshot taken before the UI read it.
+fn with_you(name: &str, you: Option<serde_json::Value>) -> Snapshot {
+    let text = std::fs::read_to_string(format!(
+        "{}/tests/fixtures/{name}.json",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .expect("the fixture");
+    let mut s: serde_json::Value = serde_json::from_str(&text).expect("JSON");
+    match you {
+        Some(you) => {
+            let read = &mut s["you"];
+            for (k, v) in you.as_object().expect("an object") {
+                read[k] = v.clone();
+            }
+        }
+        None => {
+            s.as_object_mut().expect("an object").remove("you");
+        }
+    }
+    serde_json::from_value(s).expect("a snapshot")
+}
+
+#[test]
+fn your_push_target_and_unread_count_are_shown_where_r4_was() {
+    let shown = |s: &Snapshot| {
+        [
+            text(s, Screen::Overview, 200, 60),
+            text(s, Screen::Narrow, 60, 80),
+        ]
+        .join("\n")
+    };
+    // The fixture: a push by rex, and the two notices after the read position.
+    let page = shown(&fixture("needs-you"));
+    assert!(
+        page.contains("WATCHING FOR YOU as mac:human · 17:42"),
+        "{page}"
+    );
+    assert!(page.contains("push     ✓ rex"), "{page}");
+    assert!(page.contains("inbox    2 unread"), "{page}");
+    assert!(page.contains("push rex · inbox 2 unread"), "{page}");
+    assert!(!page.contains("· R4"), "{page}");
+    // None set, and a full page with more after it.
+    let notices: Vec<serde_json::Value> = (1..=100)
+        .map(|n| {
+            serde_json::json!({"agent": "mac:human", "number": n, "kind": "ready",
+                "task": "mus-1", "created_at": "2026-12-08T17:00:00Z", "summary": "ready"})
+        })
+        .collect();
+    let s = with_you(
+        "needs-you",
+        Some(serde_json::json!({
+            "push": {"answered": {}},
+            "inbox": {"answered": {"notices": notices, "read": 0, "more": true}},
+        })),
+    );
+    let page = shown(&s);
+    assert!(page.contains("none · notices wait in your inbox"), "{page}");
+    assert!(page.contains("100+ unread"), "{page}");
+    assert!(page.contains("push none · inbox 100+ unread"), "{page}");
+    // A server too old to answer, and a read that failed.
+    let s = with_you(
+        "needs-you",
+        Some(serde_json::json!({"push": "too_old", "inbox": {"failed": "no answer"}})),
+    );
+    let page = shown(&s);
+    assert!(
+        page.contains("push     not available · this server is too old to say"),
+        "{page}"
+    );
+    assert!(page.contains("inbox    ▲ not read: no answer"), "{page}");
+    assert!(page.contains("push n/a · inbox not read"), "{page}");
+    // A snapshot from before the UI read them.
+    let page = shown(&with_you("needs-you", None));
+    assert!(page.contains("push     not read yet"), "{page}");
+    assert!(page.contains("WATCHING FOR YOU ──"), "{page}");
+}
+
+#[test]
+fn the_receipt_says_where_a_push_to_you_goes() {
+    let page = |s: &Snapshot| text(s, Screen::Overview, 171, 57);
+    let shown = page(&fixture("all-clear"));
+    assert!(shown.contains("✓ push to you set · rex"), "{shown}");
+    assert!(shown.contains("→ pushed while closed  to rex"), "{shown}");
+    let none = with_you(
+        "all-clear",
+        Some(serde_json::json!({"push": {"answered": {}}})),
+    );
+    let shown = page(&none);
+    assert!(shown.contains("– push to you: none set"), "{shown}");
+    assert!(
+        shown.contains("→ pushed while closed  nowhere · inbox only"),
+        "{shown}"
+    );
+    let old = with_you("all-clear", Some(serde_json::json!({"push": "too_old"})));
+    let shown = page(&old);
+    assert!(shown.contains("– push to you"), "{shown}");
+    assert!(
+        shown.contains("not available · this server is too old to say"),
+        "{shown}"
+    );
+    assert!(!shown.contains("· R4"), "{shown}");
+}

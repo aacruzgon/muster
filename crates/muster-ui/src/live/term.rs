@@ -109,7 +109,7 @@ impl Drop for Pane {
 }
 
 /// What the pane sent.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Input {
     /// A key, as its character.
     Key(char),
@@ -119,10 +119,16 @@ pub(crate) enum Input {
     Interrupt,
     /// The reply to `CSI 6n`: the frame before it was parsed.
     CursorReport,
-    /// A kitty graphics reply: whether it said `OK`.
+    /// A kitty graphics reply: whether it said `OK`, the image it names, and its
+    /// message.
     Graphics {
         /// Whether the terminal accepted.
         ok: bool,
+        /// The image id (`i=`), when the reply names one.
+        id: Option<u32>,
+        /// The terminal's own words, such as `ENOENT:No such file or directory`, with
+        /// control characters dropped and cut to [`MESSAGE_MAX`] characters.
+        message: String,
     },
     /// The reply to DA1: every query sent before it has been answered.
     Attributes,
@@ -165,6 +171,9 @@ pub(crate) enum Input {
     /// A signal that ends the view: SIGTERM, SIGHUP or SIGINT from outside.
     Signal(i32),
 }
+
+/// The most characters of a graphics reply's message kept.
+pub(crate) const MESSAGE_MAX: usize = 160;
 
 /// How long an unfinished sequence waits for the rest of its bytes. A reply or a mouse
 /// report can arrive in two reads (over SSH, or at a full buffer); an Escape, Alt+`[`
@@ -326,8 +335,7 @@ pub(crate) fn parse(bytes: &[u8], at_end: bool) -> (Vec<Input>, usize) {
                 };
                 let body = &rest[..end];
                 if kind == b'_' && body.starts_with(b"G") {
-                    let ok = body.windows(3).any(|w| w == b";OK");
-                    out.push(Input::Graphics { ok });
+                    out.push(graphics(&body[1..]));
                 } else if kind == b']'
                     && let Some(l) = background(body)
                 {
@@ -398,6 +406,26 @@ fn csi(body: &[u8], last: u8) -> Option<Input> {
     }
 }
 
+/// A kitty graphics reply's body after its `G`: `keys;message`, such as
+/// `i=31;OK` or `i=1297416193;ENOENT:No such file or directory`.
+fn graphics(body: &[u8]) -> Input {
+    let text = String::from_utf8_lossy(body);
+    let (keys, message) = text.split_once(';').unwrap_or((&text, ""));
+    let id = keys
+        .split(',')
+        .find_map(|kv| kv.strip_prefix("i="))
+        .and_then(|n| n.parse().ok());
+    Input::Graphics {
+        ok: message == "OK",
+        id,
+        message: message
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(MESSAGE_MAX)
+            .collect(),
+    }
+}
+
 /// The luminance in an OSC 11 reply, `11;rgb:RRRR/GGGG/BBBB`.
 fn background(body: &[u8]) -> Option<f64> {
     let text = std::str::from_utf8(body).ok()?;
@@ -424,7 +452,14 @@ mod tests {
         assert_eq!(used, bytes.len());
         assert_eq!(inputs[0], Input::Key('5'));
         assert_eq!(inputs[1], Input::CursorReport);
-        assert_eq!(inputs[2], Input::Graphics { ok: true });
+        assert_eq!(
+            inputs[2],
+            Input::Graphics {
+                ok: true,
+                id: Some(1),
+                message: "OK".to_owned()
+            }
+        );
         assert_eq!(inputs[3], Input::Attributes);
         assert!(matches!(inputs[4], Input::Background(l) if l < 0.2));
         assert_eq!(inputs[5], Input::Key('q'));
@@ -497,6 +532,28 @@ mod tests {
     }
 
     #[test]
+    fn a_refusal_keeps_its_id_and_the_terminals_words_without_controls() {
+        let bytes = b"\x1b_Gi=1297416193,p=1;EBADF:\x07bad\x7f file\x1b\\\x1b_G;OK\x1b\\";
+        let (inputs, used) = parse(bytes, true);
+        assert_eq!(used, bytes.len());
+        assert_eq!(
+            inputs,
+            vec![
+                Input::Graphics {
+                    ok: false,
+                    id: Some(1_297_416_193),
+                    message: "EBADF:bad file".to_owned()
+                },
+                Input::Graphics {
+                    ok: true,
+                    id: None,
+                    message: "OK".to_owned()
+                }
+            ]
+        );
+    }
+
+    #[test]
     fn alt_and_a_key_is_the_key_not_escape() {
         let (inputs, used) = parse(b"\x1b5\x1bq", true);
         assert_eq!(used, 4);
@@ -541,6 +598,13 @@ mod tests {
         assert_eq!(inputs, []);
         assert_eq!(used, 0);
         let (inputs, _) = parse(b"\x1b_Gi=1;ENOENT:no\x1b\\", true);
-        assert_eq!(inputs, vec![Input::Graphics { ok: false }]);
+        assert_eq!(
+            inputs,
+            vec![Input::Graphics {
+                ok: false,
+                id: Some(1),
+                message: "ENOENT:no".to_owned()
+            }]
+        );
     }
 }

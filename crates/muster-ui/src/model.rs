@@ -12,7 +12,7 @@ use muster_api::{CheckLevel, Growing, LinkView, NoteView, TaskDetail, TaskView};
 use muster_core::{AgentId, BlockedOn, LinkKind, NoteKind, Outcome, ProjectKey, Status, TaskId};
 
 use crate::metrics::Scrape;
-use crate::snapshot::{Snapshot, VitalSample};
+use crate::snapshot::{Answer, Snapshot, VitalSample};
 
 /// How old an answer may be before the UI stops vouching for it (DESIGN.md, P2).
 pub const STALE_AFTER: SignedDuration = SignedDuration::from_secs(30);
@@ -344,6 +344,19 @@ pub struct Counts {
     pub closed_today: usize,
 }
 
+/// What the view knows of something read as you.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Yours<T> {
+    /// The server's answer.
+    Known(T),
+    /// The server is too old to answer.
+    TooOld,
+    /// The read failed, in words.
+    Failed(String),
+    /// Not read: a snapshot taken before the UI read it.
+    NotRead,
+}
+
 /// Everything the screens show, worked out once per snapshot.
 #[derive(Debug)]
 pub struct Model<'a> {
@@ -516,6 +529,36 @@ impl<'a> Model<'a> {
     /// How long ago `at` was, short: `26m`, `1h04m`.
     pub fn ago(&self, at: Timestamp) -> String {
         short(self.now.duration_since(at))
+    }
+
+    /// Who "you" are and when your push target and inbox were read, once they were.
+    pub fn you_read(&self) -> Option<(&AgentId, Timestamp)> {
+        self.snapshot.you.as_ref().map(|y| (&y.agent, y.at))
+    }
+
+    /// Your push target as `GET /v1/push` names it (`rex`, `webhook:<name>`), or none
+    /// when your notices only wait in your inbox.
+    pub fn push(&self) -> Yours<Option<String>> {
+        match self.snapshot.you.as_ref().map(|y| &y.push) {
+            None => Yours::NotRead,
+            Some(Answer::Answered(view)) => Yours::Known(view.target.as_ref().map(|t| match t {
+                Growing::Known(t) => t.to_string(),
+                Growing::Unknown(name) => name.clone(),
+            })),
+            Some(Answer::TooOld) => Yours::TooOld,
+            Some(Answer::Failed(why)) => Yours::Failed(why.clone()),
+        }
+    }
+
+    /// Your unread notices: how many `GET /v1/inbox` gave after your read position, and
+    /// whether more follow them (a page holds at most 100).
+    pub fn unread(&self) -> Yours<(usize, bool)> {
+        match self.snapshot.you.as_ref().map(|y| &y.inbox) {
+            None => Yours::NotRead,
+            Some(Answer::Answered(page)) => Yours::Known((page.notices.len(), page.more)),
+            Some(Answer::TooOld) => Yours::TooOld,
+            Some(Answer::Failed(why)) => Yours::Failed(why.clone()),
+        }
     }
 
     /// The task's display status.
