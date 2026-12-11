@@ -43,7 +43,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use muster_api::{
     HEADER_AGENT, HEADER_AGENT_KIND, HEADER_AGENT_LAUNCHER, HEADER_AGENT_MODEL, HEADER_AGENT_RUN,
-    MAX_AGENT_LAUNCHER_LEN, MAX_AGENT_RUN_LEN,
+    MAX_AGENT_LAUNCHER_LEN, MAX_AGENT_MODEL_LEN, MAX_AGENT_RUN_LEN,
 };
 use muster_core::{AgentId, AgentKind, ExitCode, Machine};
 use serde::{Deserialize, Serialize};
@@ -921,7 +921,7 @@ fn caller(
         machine: Some(machine.clone()),
         agent,
         kind,
-        model: text(HEADER_AGENT_MODEL)?.map(str::to_owned),
+        model: bounded(HEADER_AGENT_MODEL, MAX_AGENT_MODEL_LEN)?,
         launcher: bounded(HEADER_AGENT_LAUNCHER, MAX_AGENT_LAUNCHER_LEN)?,
         run: bounded(HEADER_AGENT_RUN, MAX_AGENT_RUN_LEN)?,
     })
@@ -1374,9 +1374,10 @@ mod tests {
     }
 
     #[test]
-    fn a_launcher_or_run_past_its_bound_is_bad_input_and_at_it_is_kept() {
+    fn a_model_launcher_or_run_past_its_bound_is_bad_input_and_at_it_is_kept() {
         let mac = machine("mac");
         for (header, max) in [
+            ("Muster-Agent-Model", MAX_AGENT_MODEL_LEN),
             ("Muster-Agent-Launcher", MAX_AGENT_LAUNCHER_LEN),
             ("Muster-Agent-Run", MAX_AGENT_RUN_LEN),
         ] {
@@ -1388,7 +1389,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(
-                ok.launcher.or(ok.run).as_deref(),
+                ok.model.or(ok.launcher).or(ok.run).as_deref(),
                 Some(at.as_str()),
                 "{header}"
             );

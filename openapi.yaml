@@ -2858,10 +2858,11 @@ components:
     Muster-Agent-Model:
       name: Muster-Agent-Model
       in: header
-      description: The model the agent runs, if it reports one.
+      description: The model the agent runs, if it reports one. Past its bound, the request is refused (422, code 1).
       required: false
       schema:
         type: string
+        maxLength: 128
     Muster-Agent-Run:
       name: Muster-Agent-Run
       in: header

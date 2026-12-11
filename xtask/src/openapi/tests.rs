@@ -305,10 +305,11 @@ fn every_operation_needs_the_machine_token_and_names_its_agent() {
 }
 
 #[test]
-fn the_launcher_and_the_run_headers_carry_the_servers_bounds() {
+fn the_model_launcher_and_run_headers_carry_the_servers_bounds() {
     let document = document();
     let parameters = &document["components"]["parameters"];
     for (name, max) in [
+        ("Muster-Agent-Model", muster_api::MAX_AGENT_MODEL_LEN),
         ("Muster-Agent-Launcher", muster_api::MAX_AGENT_LAUNCHER_LEN),
         ("Muster-Agent-Run", muster_api::MAX_AGENT_RUN_LEN),
     ] {
