@@ -52,12 +52,33 @@ fn chrome(m: &Model<'_>, c: &mut Canvas, col: Column) {
     let Column { x, .. } = col;
     c.panel(Rect::new(0, 0, c.width(), 1), Ink::Panel);
     let at = c.text(x, 0, "muster", Pen::bold(Ink::Fg));
-    chip(m, c, at + 2, 0);
+    let taken = chip(m, c, at + 2, 0) + 1;
+    // The right end gives way to the chip: the words first, then the clock; the dot,
+    // which says live or not, goes last.
     let (dot, state, ink) = liveness(m);
     let clock = m.clock(m.now);
-    let at = c.text_right(col.end(), 0, &clock, Pen::new(Ink::Fg));
-    let at = c.text_right(at.saturating_sub(1), 0, &state, Pen::new(ink));
-    c.text_right(at, 0, dot, Pen::new(ink));
+    let room = col.end().saturating_sub(taken);
+    let need = |parts: &[&str]| {
+        parts
+            .iter()
+            .map(|p| u16::try_from(crate::canvas::width(p)).unwrap_or(u16::MAX))
+            .sum::<u16>()
+            + u16::try_from(parts.len()).unwrap_or(0)
+    };
+    let mut right = col.end();
+    if need(&[dot, &state, &clock]) <= room {
+        right = c
+            .text_right(right, 0, &clock, Pen::new(Ink::Fg))
+            .saturating_sub(1);
+        right = c.text_right(right, 0, &state, Pen::new(ink));
+    } else if need(&[dot, &clock]) <= room {
+        right = c
+            .text_right(right, 0, &clock, Pen::new(Ink::Fg))
+            .saturating_sub(1);
+    }
+    if need(&[dot]) <= room {
+        c.text_right(right, 0, dot, Pen::new(ink));
+    }
     let k = m.counts;
     let at = c.spans(
         x,
@@ -96,7 +117,13 @@ fn needs_you(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16) -> u16 {
         // last good one.
         let (head, ink) = calm_head(m);
         c.text_in(x, y, &head, room, Pen::bold(ink));
-        let y = failing_lines(m, c, x, y + 1, room, 3);
+        // The failing checks only of a fresh answer, as in the wide form: when it
+        // can't vouch, the stale lines above say why.
+        let y = if matches!(m.freshness, Freshness::Live { .. }) {
+            failing_lines(m, c, x, y + 1, room, 3)
+        } else {
+            y + 1
+        };
         let receipt = "0 blocked on a person · asks: not available yet";
         c.text_in(x, y, receipt, room, Pen::new(Ink::Fg3));
         return y + 2;
@@ -146,6 +173,11 @@ fn agents(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16) -> u16 {
     y + 2
 }
 
+/// Where a narrow strip's lease bar starts.
+const fn bar_x_for(col: Column) -> u16 {
+    col.end().saturating_sub(10)
+}
+
 /// A strip in two lines: no machine prefix, a four-cell lease bar.
 fn strip(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16, s: &Strip) {
     let Column { x, room, .. } = col;
@@ -155,10 +187,24 @@ fn strip(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16, s: &Strip) {
         Attention::None => (Tone::Calm, Ink::Fg),
     };
     c.text(x, y, "◑", Pen::new(Ink::Fg2));
-    c.text_in(x + 2, y, s.agent.name(), 16, Pen::new(Ink::Fg));
-    c.text_in(x + 19, y, &s.task.to_string(), 9, Pen::new(Ink::Fg2));
+    c.text_in(
+        x + 2,
+        y,
+        s.agent.name(),
+        16.min(bar_x_for(col).saturating_sub(x + 3)),
+        Pen::new(Ink::Fg),
+    );
     let left = s.lease_until.duration_since(m.now);
-    let bar_x = col.end().saturating_sub(10);
+    let bar_x = bar_x_for(col);
+    // The task's id where it fits before the lease bar; the strip's second line and a
+    // click say which task it is where it doesn't.
+    c.text_in(
+        x + 19,
+        y,
+        &s.task.to_string(),
+        bar_x.saturating_sub(x + 20).min(9),
+        Pen::new(Ink::Fg2),
+    );
     c.mark(
         Rect::new(bar_x, y, 4, 1),
         Graphic::Lease {
