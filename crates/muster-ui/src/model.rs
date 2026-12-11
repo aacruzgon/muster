@@ -241,8 +241,12 @@ pub struct Vitals {
     pub export_at: Option<Timestamp>,
     /// When the newest restore test passed.
     pub restore_at: Option<Timestamp>,
-    /// The notifier's lag p95, s: present once the notifier exports it.
+    /// The notifier's lag p95, s: present once one notice has been measured since
+    /// `musterd` started.
     pub notifier_lag_p95_s: Option<f64>,
+    /// How many notices' lag was measured since `musterd` started: present when the
+    /// server exports the lag at all, zero before the first notice.
+    pub notifier_lag_count: Option<f64>,
     /// Notices by kind: present once the notifier exports them.
     pub notices: Vec<(String, f64)>,
     /// Pushes by target: present once push exports them.
@@ -730,6 +734,7 @@ fn vitals(snapshot: &Snapshot) -> Vitals {
         export_at: at("muster_backup_last_export_timestamp_seconds"),
         restore_at: at("muster_backup_last_restore_test_timestamp_seconds"),
         notifier_lag_p95_s: s.quantile("muster_notifier_lag_seconds", "", &[], 0.95),
+        notifier_lag_count: s.sum("muster_notifier_lag_seconds_count"),
         notices: s.by_label("muster_notices_total", "kind"),
         pushes: s.by_label("muster_pushes_total", "target"),
     }

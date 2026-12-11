@@ -13,6 +13,7 @@
 
 pub mod canvas;
 pub mod cli;
+pub mod config;
 pub mod graphic;
 pub mod live;
 pub mod markdown;
@@ -36,12 +37,12 @@ use muster::config::{Environment, Settings, agent_id};
 use muster_core::TaskId;
 
 use crate::canvas::{Canvas, Pixels};
-use crate::cli::{Cli, Command, GraphicsArg, MediumArg, RenderArgs, ScreenArg, ThemeArg};
+use crate::cli::{Cli, Command, GraphicsArg, MediumArg, RenderArgs, ScreenArg, StyleArg, ThemeArg};
 use crate::graphic::CellSize;
 use crate::model::Model;
 use crate::screens::Screen;
 use crate::snapshot::Snapshot;
-use crate::theme::{Mode, Theme};
+use crate::theme::{Mode, Style, Theme};
 
 /// What to draw a PNG of.
 #[derive(Debug, Clone)]
@@ -56,6 +57,8 @@ pub struct Render {
     pub cell: CellSize,
     /// The theme.
     pub mode: Mode,
+    /// The task view's style.
+    pub style: Style,
     /// The time zone of clock times.
     pub tz: TimeZone,
     /// A task to draw as a click on its card or strip shows it, over the screen.
@@ -73,7 +76,8 @@ pub fn render_png(snapshot: &Snapshot, r: &Render) -> Result<Vec<u8>, raster::Ra
     } else {
         Pixels::Drawn
     };
-    let mut canvas = Canvas::new(r.cols, r.rows, Theme::new(r.mode), pixels);
+    let theme = Theme::new(r.mode).styled(r.style);
+    let mut canvas = Canvas::new(r.cols, r.rows, theme, pixels);
     match &r.task {
         Some(id) => {
             screens::detail::draw(&model, &mut canvas, r.screen, id, 0);
@@ -137,6 +141,20 @@ const fn screen(arg: ScreenArg) -> Screen {
     }
 }
 
+/// The task view's style: `--style`, else `ui.toml`'s, else vivid; and where `c`
+/// keeps it, when a configuration directory can be named.
+///
+/// A broken `ui.toml` gives vivid and its error on one line, for the caller to show.
+fn style(arg: Option<StyleArg>) -> (Style, Option<std::path::PathBuf>, Option<String>) {
+    let path = config::path(&Environment::from_process());
+    let given = arg.map(|a| match a {
+        StyleArg::Vivid => Style::Vivid,
+        StyleArg::Quiet => Style::Quiet,
+    });
+    let (style, error) = config::chosen(given, path.as_deref());
+    (style, path, error.map(|e| e.one_line()))
+}
+
 fn time_zone(name: Option<&str>) -> anyhow::Result<TimeZone> {
     match name {
         None => Ok(TimeZone::system()),
@@ -161,6 +179,13 @@ fn render(args: &RenderArgs) -> anyhow::Result<()> {
             height: ch,
         },
         mode: if args.dark { Mode::Dark } else { Mode::Light },
+        style: {
+            let (style, _, warning) = style(args.style);
+            if let Some(warning) = warning {
+                eprintln!("muster-ui: {warning}; drawing in the vivid style");
+            }
+            style
+        },
         tz: time_zone(args.tz.as_deref())?,
         task: args
             .task
@@ -189,8 +214,12 @@ fn live(cli: &Cli) -> anyhow::Result<()> {
             every,
         },
     };
+    let (style, config, warning) = style(cli.style);
     let options = live::Options {
         screen: screen(cli.screen),
+        style,
+        config,
+        warning,
         mode: cli.theme.map(|t| match t {
             ThemeArg::Light => Mode::Light,
             ThemeArg::Dark => Mode::Dark,

@@ -1,0 +1,50 @@
+ muster  all projects  1 Overview   2 Graph   3 Agents   4 Inbox   5 Health   6 Debrief          ● live · 2 s  17:42:08
+  ◆ 2 need you    7 working   ready 5   claimed 7   blocked 2 (2 on you)   deferred 2   closed today 33   health ok · 1…
+
+ mus-88 $ muster show mus-88 --notes ──────────────────────────────────────────────────────────────── lines 1–45 of 51
+ mus-88  R4: notifier, inbox and push adapters
+   status    in_progress
+   claim     mac:r4-notifier (epoch 1) until 2026-12-08T17:53:08Z
+   kind      task
+   priority  2
+   labels    lane:ui, phase:3
+   created   2026-12-02T17:42:08Z
+   updated   2026-12-08T17:41:08Z
+
+   What
+   Colour the task view: links, the head's field labels, file paths such as crates/muster-ui/src/theme.rs, and inline
+   code, unless bold. See the issue (https://github.com/example/muster/issues/197) or https://example.com/notes.
+
+   • keep src/canvas.rs measuring by display width
+   • the quiet style stays: --style quiet
+
+   名 前        状 態   note
+   ────────────────────────────────────
+   日 本 語      完 了   wide cells line up
+   🚀  rocket  ok    emoji are two cells
+   café       ok    é combines
+
+    cargo test -p muster-ui
+
+ acceptance
+   • cargo test -p muster-ui passes
+   • a code span never looks like a warning
+
+ files
+   - crates/muster-ui/src/theme.rs
+   - crates/muster-ui/src/markdown.rs
+   - docs/ui/README.md
+
+ report
+   Done. Both styles render; the overview is unchanged.
+
+   │ 中 文 的 说 明 ： 宽 字 符 按 显 示 宽 度 换 行 ， 不 会 被 悄 悄 截 断 。
+
+ links
+   mus-88 blocks mus-91
+
+ notes
+   2026-12-08T16:50:08Z mac:r4-notifier (progress):
+     Started on theme.rs; the syntax inks pass 4.5:1 on the pane and both panels.
+
+  esc  back    j k  scroll    c  colour: vivid    q  quit                                               at @task/mus-88

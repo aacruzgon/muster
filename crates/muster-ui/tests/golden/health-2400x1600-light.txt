@@ -11,9 +11,9 @@
  READ LATENCY P95                                 18 ms  WRITE LATENCY P95                                38 ms  NOTIFIER LAG P95                                     –
  ready and show · target N2 ≤ 50 ms · since start        claim and close · target N3 ≤ 100 ms · since start      commit → inbox · warn 15 s, fail 60 s
 
-                                                                                                                 not available yet · the notifier's metric comes with
-                                                                                                                 R4
-
+                                                                                                                 not available yet · this server exports no notifier
+                                                                                                                 lag
+                                                                                                                 ✓ last hour  ok
 
 
 

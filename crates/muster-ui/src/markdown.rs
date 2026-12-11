@@ -5,14 +5,21 @@
 //! text, and nothing fetches it; HTML is shown as it was written; and every span is
 //! written through the [`Canvas`], which drops control characters, so an escape in the
 //! text is shown, not obeyed.
+//!
+//! In the vivid [`Style`] headings take the key ink, links and bare addresses the link
+//! ink, inline code the code ink, and code that names a file, or a path in the text,
+//! the path ink; in the quiet style they are gray, as before. Text is measured by
+//! display width ([`width`]), so wide characters wrap and line up.
 
 use std::borrow::Cow;
 
 use pulldown_cmark::{Alignment, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use ratatui_core::layout::Rect;
 
-use crate::canvas::{Canvas, Pen, width};
-use crate::theme::Ink;
+use unicode_segmentation::UnicodeSegmentation as _;
+
+use crate::canvas::{Canvas, Pen, grapheme_width, take_width, width};
+use crate::theme::{Ink, Style};
 
 /// What is read beyond `CommonMark`: tables, strike-through and task lists, the parts
 /// of GitHub's Markdown that agents write.
@@ -32,9 +39,57 @@ const MAX_LEAD: usize = 64;
 /// or a card shows a few lines of it, and they are drawn every frame.
 const HEAD_BYTES: usize = 16 * 1024;
 
-/// The ink and panel of code, inline or in a block: dimmed, on a subtle panel.
+/// The ink and panel of code, inline or in a block: dimmed, on a subtle panel. In the
+/// vivid style inline code takes [`Ink::Code`], or [`Ink::Path`] when it names a file.
 const CODE_INK: Ink = Ink::Fg2;
 const CODE_BG: Ink = Ink::Panel;
+
+/// The extensions that make a word a file's name: what agents name in reports.
+const EXTENSIONS: [&str; 40] = [
+    "rs", "md", "toml", "json", "jsonl", "yaml", "yml", "py", "sh", "ts", "tsx", "js", "mjs",
+    "txt", "png", "svg", "lock", "html", "css", "sql", "surql", "go", "c", "h", "cpp", "swift",
+    "kt", "java", "rb", "cfg", "ini", "conf", "log", "xml", "csv", "service", "plist", "pdf",
+    "bundle", "patch",
+];
+
+/// Whether `word`, inline code or a word of text, names a file or a directory: no
+/// spaces, only the characters paths use, and a `/` between names or a known
+/// extension (`src/theme.rs`, `docs/ui/`, `Cargo.toml`, `src/x.rs:42`). In text, where
+/// `and/or` is a word, a `/` alone isn't enough: it needs an extension or a leading
+/// `./`, `../`, `~/` or `/`.
+pub fn is_path(word: &str, in_text: bool) -> bool {
+    // A `:line` or `:line:col` after the name.
+    let name = word.trim_end_matches(|c: char| c.is_ascii_digit() || c == ':');
+    let name = if name.len() < word.len() && word[name.len()..].starts_with(':') {
+        name
+    } else {
+        word
+    };
+    if name.is_empty()
+        || name.contains("//")
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_-./~@+".contains(c))
+        || !name.chars().any(|c| c.is_ascii_alphabetic())
+    {
+        return false;
+    }
+    let file = name.rsplit('/').next().unwrap_or(name);
+    let ext = file
+        .rsplit_once('.')
+        .is_some_and(|(stem, ext)| !stem.is_empty() && EXTENSIONS.contains(&ext));
+    let rooted = ["./", "../", "~/", "/"].iter().any(|p| name.starts_with(p)) && name.len() > 2;
+    if in_text {
+        ext || rooted
+    } else {
+        ext || rooted || (name.contains('/') && !name.starts_with('@'))
+    }
+}
+
+/// Whether `word` is a web address.
+fn is_url(word: &str) -> bool {
+    (word.starts_with("https://") || word.starts_with("http://")) && word.len() > 8
+}
 
 /// One line of set text.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -93,9 +148,9 @@ impl Line {
     }
 }
 
-/// `text` set as lines of at most `room` cells, its body in `ink`.
-pub fn render(text: &str, room: u16, ink: Ink) -> Vec<Line> {
-    let mut w = Writer::new(room, ink);
+/// `text` set as lines of at most `room` cells, in `style`.
+pub fn render(text: &str, room: u16, style: Style) -> Vec<Line> {
+    let mut w = Writer::new(room, style);
     for event in Parser::new_ext(&shallow(text), options()) {
         w.event(event);
     }
@@ -168,7 +223,7 @@ struct Table {
 /// Turns pulldown-cmark's events into [`Line`]s.
 struct Writer {
     room: u16,
-    ink: Ink,
+    style: Style,
     out: Vec<Line>,
     /// The inline runs of the block being read.
     runs: Vec<(String, Pen)>,
@@ -192,10 +247,10 @@ struct Writer {
 }
 
 impl Writer {
-    fn new(room: u16, ink: Ink) -> Self {
+    fn new(room: u16, style: Style) -> Self {
         Self {
             room: room.max(1),
-            ink,
+            style,
             out: Vec::new(),
             runs: Vec::new(),
             containers: Vec::new(),
@@ -216,12 +271,18 @@ impl Writer {
 
     /// The pen for text here.
     fn pen(&self) -> Pen {
-        let mut pen = Pen::new(if self.quotes > 0 { Ink::Fg2 } else { self.ink });
+        let vivid = self.style == Style::Vivid;
+        let mut pen = Pen::new(if self.quotes > 0 { Ink::Fg2 } else { Ink::Fg });
+        let head = if vivid { Ink::Key } else { Ink::Fg };
         match self.heading {
-            Some(HeadingLevel::H1) => pen = Pen::bold(Ink::Fg).underlined(),
-            Some(HeadingLevel::H2) => pen = Pen::bold(Ink::Fg),
+            Some(HeadingLevel::H1) => pen = Pen::bold(head).underlined(),
+            Some(HeadingLevel::H2) => pen = Pen::bold(head),
+            Some(_) if vivid => pen = Pen::bold(Ink::Key),
             Some(_) => pen = pen.strong(),
             None => {}
+        }
+        if vivid && !self.links.is_empty() {
+            pen = pen.in_ink(Ink::Link);
         }
         if self.strong > 0 {
             pen = pen.strong();
@@ -247,8 +308,13 @@ impl Writer {
                 if self.image > 0 {
                     self.alt.push_str(&code);
                 } else {
+                    let ink = match self.style {
+                        Style::Quiet => CODE_INK,
+                        Style::Vivid if is_path(code.trim(), false) => Ink::Path,
+                        Style::Vivid => Ink::Code,
+                    };
                     self.runs
-                        .push((code.into_string(), Pen::new(CODE_INK).on(CODE_BG)));
+                        .push((code.into_string(), Pen::new(ink).on(CODE_BG)));
                 }
             }
             // HTML is shown as written: as text, never interpreted.
@@ -284,9 +350,47 @@ impl Writer {
             code.push_str(text);
         } else if let Some(html) = &mut self.html {
             html.push_str(text);
+        } else if self.style == Style::Vivid && self.links.is_empty() && self.strike == 0 {
+            self.marked_text(text);
         } else {
             let pen = self.pen();
             self.runs.push((text.to_owned(), pen));
+        }
+    }
+
+    /// Text in the vivid style: a bare address in the link ink and a path in the path
+    /// ink, the rest in the pen here. Punctuation around a word stays in the pen.
+    fn marked_text(&mut self, text: &str) {
+        let pen = self.pen();
+        let mut plain = String::new();
+        for piece in text.split_inclusive(char::is_whitespace) {
+            let word = piece.trim_end_matches(char::is_whitespace);
+            let space = &piece[word.len()..];
+            let core = word
+                .trim_start_matches(['(', '[', '"', '\'', '<'])
+                .trim_end_matches(['.', ',', ';', ':', ')', ']', '"', '\'', '>', '!', '?']);
+            let ink = if is_url(core) {
+                Some(Ink::Link)
+            } else if is_path(core, true) {
+                Some(Ink::Path)
+            } else {
+                None
+            };
+            let Some(ink) = ink.filter(|_| !core.is_empty()) else {
+                plain.push_str(piece);
+                continue;
+            };
+            let at = word.find(core).unwrap_or(0);
+            plain.push_str(&word[..at]);
+            if !plain.is_empty() {
+                self.runs.push((std::mem::take(&mut plain), pen));
+            }
+            self.runs.push((core.to_owned(), pen.in_ink(ink)));
+            plain.push_str(&word[at + core.len()..]);
+            plain.push_str(space);
+        }
+        if !plain.is_empty() {
+            self.runs.push((plain, pen));
         }
     }
 
@@ -430,7 +534,11 @@ impl Writer {
             .collect();
         let bare = url.strip_prefix("mailto:").unwrap_or(&url);
         if !url.is_empty() && shown.trim() != bare {
-            self.runs.push((format!(" ({url})"), Pen::new(Ink::Fg3)));
+            let ink = match self.style {
+                Style::Vivid => Ink::Link,
+                Style::Quiet => Ink::Fg3,
+            };
+            self.runs.push((format!(" ({url})"), Pen::new(ink)));
         }
     }
 
@@ -566,14 +674,19 @@ impl Writer {
         let text_room = usize::from(room.saturating_sub(2).max(1));
         for line in code.trim_end_matches('\n').split('\n') {
             let line = line.replace('\t', "    ");
-            let line = line.trim_end_matches('\r');
-            let chars: Vec<char> = line.chars().collect();
-            let mut pieces: Vec<String> = chars
-                .chunks(text_room)
-                .map(|c| c.iter().collect())
-                .collect();
+            let mut rest = line.trim_end_matches('\r');
+            let mut pieces: Vec<&str> = Vec::new();
+            while !rest.is_empty() {
+                let mut piece = take_width(rest, text_room);
+                if piece.is_empty() {
+                    // A grapheme wider than the room goes on a line of its own.
+                    piece = rest.graphemes(true).next().unwrap_or(rest);
+                }
+                pieces.push(piece);
+                rest = &rest[piece.len()..];
+            }
             if pieces.is_empty() {
-                pieces.push(String::new());
+                pieces.push("");
             }
             for piece in pieces {
                 let mut spans = self.prefix();
@@ -671,7 +784,11 @@ impl Writer {
             for (i, cell) in row.iter().enumerate() {
                 let name = head.get(i).cloned().unwrap_or_default();
                 if !name.is_empty() {
-                    self.runs.push((format!("{name}: "), Pen::bold(Ink::Fg2)));
+                    let ink = match self.style {
+                        Style::Vivid => Ink::Key,
+                        Style::Quiet => Ink::Fg2,
+                    };
+                    self.runs.push((format!("{name}: "), Pen::bold(ink)));
                 }
                 self.runs.extend(cell.iter().cloned());
                 self.flush();
@@ -713,9 +830,12 @@ fn clip(runs: &[(String, Pen)], room: usize) -> Vec<(String, Pen)> {
         if left == 0 {
             break;
         }
-        let part: String = text.chars().take(left).collect();
-        left -= width(&part);
-        out.push((part, pen));
+        let part = take_width(&text, left);
+        left -= width(part);
+        out.push((part.to_owned(), pen));
+        if part.len() < text.len() {
+            break;
+        }
     }
     if room > 0 {
         out.push(("…".to_owned(), last));
@@ -728,7 +848,8 @@ type Word = Vec<(String, Pen)>;
 
 /// Wraps styled runs into lines of at most `room` cells, breaking at spaces, at a
 /// hard break (`\n`), and inside a word longer than a line. Runs of spaces become one.
-fn wrap(runs: &[(String, Pen)], room: u16) -> Vec<Vec<(String, Pen)>> {
+/// A grapheme is never split, and a wide one counts as two cells.
+pub fn wrap(runs: &[(String, Pen)], room: u16) -> Vec<Vec<(String, Pen)>> {
     let room = usize::from(room.max(1));
     // Words, each with the pen of the space before it, and hard breaks as `None`.
     let mut words: Vec<Option<(Option<Pen>, Word)>> = Vec::new();
@@ -740,18 +861,18 @@ fn wrap(runs: &[(String, Pen)], room: u16) -> Vec<Vec<(String, Pen)>> {
         }
     };
     for (text, pen) in runs {
-        for ch in text.chars() {
-            if ch == '\n' {
+        for g in text.graphemes(true) {
+            if g.contains('\n') {
                 end_word(&mut word, &mut space, &mut words);
                 space = None;
                 words.push(None);
-            } else if ch.is_whitespace() {
+            } else if g.chars().all(char::is_whitespace) {
                 end_word(&mut word, &mut space, &mut words);
                 space.get_or_insert(*pen);
             } else {
                 match word.last_mut() {
-                    Some((piece, p)) if p == pen => piece.push(ch),
-                    _ => word.push((ch.to_string(), *pen)),
+                    Some((piece, p)) if p == pen => piece.push_str(g),
+                    _ => word.push((g.to_owned(), *pen)),
                 }
             }
         }
@@ -781,14 +902,14 @@ fn wrap(runs: &[(String, Pen)], room: u16) -> Vec<Vec<(String, Pen)>> {
             used += 1;
         }
         for (piece, pen) in word {
-            for ch in piece.chars() {
-                if used >= room {
+            for g in piece.graphemes(true) {
+                let gw = grapheme_width(g);
+                if used + gw > room && used > 0 {
                     lines.push(std::mem::take(&mut line));
                     used = 0;
                 }
-                let mut buf = [0_u8; 4];
-                push(&mut line, ch.encode_utf8(&mut buf), pen);
-                used += 1;
+                push(&mut line, g, pen);
+                used += gw;
             }
         }
     }
@@ -913,7 +1034,7 @@ pub fn wrap_plain(text: &str, room: u16, most: usize) -> Vec<String> {
         lines.truncate(most);
         if let Some(last) = lines.last_mut() {
             let keep = usize::from(room).saturating_sub(1);
-            let mut cut: String = last.chars().take(keep).collect();
+            let mut cut = take_width(last, keep).to_owned();
             cut.push('…');
             *last = cut;
         }
@@ -939,7 +1060,7 @@ mod tests {
 
     #[test]
     fn emphasis_strong_and_code_are_styles_not_markers() {
-        let lines = render("a **bold** and *slanted* and `code` word", 80, Ink::Fg);
+        let lines = render("a **bold** and *slanted* and `code` word", 80, Style::Quiet);
         assert_eq!(text(&lines), ["a bold and slanted and code word"]);
         assert_eq!(pen_of(&lines, "bold"), Pen::bold(Ink::Fg));
         assert_eq!(pen_of(&lines, "slanted"), Pen::new(Ink::Fg).italic());
@@ -949,7 +1070,7 @@ mod tests {
     #[test]
     fn list_items_hang_under_their_marker() {
         let md = "- one two three four five six\n- seven\n  1. inner item\n  2. next";
-        let lines = render(md, 16, Ink::Fg);
+        let lines = render(md, 16, Style::Quiet);
         assert_eq!(
             text(&lines),
             [
@@ -964,7 +1085,7 @@ mod tests {
 
     #[test]
     fn paragraphs_and_headings_are_parted_by_a_blank_line() {
-        let lines = render("# Title\n\nFirst para.\n\n## Next\nmore", 40, Ink::Fg);
+        let lines = render("# Title\n\nFirst para.\n\n## Next\nmore", 40, Style::Quiet);
         assert_eq!(text(&lines), ["Title", "First para.", "", "Next", "more"]);
         assert_eq!(pen_of(&lines, "Title"), Pen::bold(Ink::Fg).underlined());
         assert_eq!(pen_of(&lines, "Next"), Pen::bold(Ink::Fg));
@@ -972,14 +1093,14 @@ mod tests {
 
     #[test]
     fn a_code_block_keeps_its_lines_on_a_panel() {
-        let lines = render("```rust\nfn main() {\n\tx\n}\n```", 30, Ink::Fg);
+        let lines = render("```rust\nfn main() {\n\tx\n}\n```", 30, Style::Quiet);
         assert_eq!(text(&lines), [" fn main() {", "     x", " }"]);
         assert!(lines.iter().all(|l| l.fill == Some((0, CODE_BG))));
     }
 
     #[test]
     fn a_quote_has_a_bar_and_quieter_ink() {
-        let lines = render("> quoted words here\n>\n> more", 40, Ink::Fg);
+        let lines = render("> quoted words here\n>\n> more", 40, Style::Quiet);
         assert_eq!(text(&lines), ["│ quoted words here", "│ ", "│ more"]);
         assert_eq!(pen_of(&lines, "quoted").ink(), Ink::Fg2);
     }
@@ -987,7 +1108,7 @@ mod tests {
     #[test]
     fn a_table_lines_up_and_gives_way_when_narrow() {
         let md = "| name | state |\n|---|--:|\n| alpha | ok |\n| b | failing |";
-        let wide = render(md, 40, Ink::Fg);
+        let wide = render(md, 40, Style::Quiet);
         assert_eq!(
             text(&wide),
             [
@@ -998,7 +1119,7 @@ mod tests {
             ]
         );
         assert!(pen_of(&wide, "name").is_bold());
-        let narrow = render(md, 6, Ink::Fg);
+        let narrow = render(md, 6, Style::Quiet);
         assert_eq!(
             text(&narrow),
             [
@@ -1013,7 +1134,7 @@ mod tests {
         let lines = render(
             "see [the docs](https://example.com/x) and <https://a.io> ![a chart](https://evil.example/pixel.png)",
             200,
-            Ink::Fg,
+            Style::Quiet,
         );
         assert_eq!(
             text(&lines),
@@ -1031,7 +1152,7 @@ mod tests {
         let lines = render(
             "<script>alert(1)</script>\n\ntext <b>bold?</b>",
             80,
-            Ink::Fg,
+            Style::Quiet,
         );
         assert_eq!(
             text(&lines),
@@ -1041,7 +1162,7 @@ mod tests {
 
     #[test]
     fn a_long_word_is_cut_to_the_room() {
-        let lines = render("abcdefghij klm", 4, Ink::Fg);
+        let lines = render("abcdefghij klm", 4, Style::Quiet);
         assert_eq!(text(&lines), ["abcd", "efgh", "ij", "klm"]);
     }
 
@@ -1067,7 +1188,7 @@ mod tests {
         ];
         for md in &cases {
             for room in [20, 480] {
-                let lines = render(md, room, Ink::Fg);
+                let lines = render(md, room, Style::Quiet);
                 assert!(lines.iter().all(|l| width(&l.plain()) <= usize::from(room)));
                 assert!(
                     lines
@@ -1082,6 +1203,29 @@ mod tests {
         assert!(took.as_secs() < 20, "deep nesting took {took:?}");
     }
 
+    /// The vivid style looks for addresses and paths in every word of text and every
+    /// code span: 4 MiB notes (the server's cap) made to be all slashes, all
+    /// addresses, one long path, one long code span or a word of trailing `:1`s are
+    /// set in about the time their text takes, as the quiet style sets them.
+    #[test]
+    fn hostile_paths_and_addresses_are_set_at_once() {
+        const MIB4: usize = 4 * 1024 * 1024;
+        let started = std::time::Instant::now();
+        let cases = [
+            "a/".repeat(MIB4 / 2),
+            "https://a.io/ ".repeat(MIB4 / 14),
+            format!("`{}`", "a/".repeat(MIB4 / 2 - 1)),
+            format!("({}x.rs", "(".repeat(MIB4 - 8)),
+            format!("x.rs{}", ":1".repeat(MIB4 / 2 - 4)),
+        ];
+        for md in &cases {
+            let lines = render(md, 40, Style::Vivid);
+            assert!(lines.iter().all(|l| width(&l.plain()) <= 40));
+        }
+        let took = started.elapsed();
+        assert!(took.as_secs() < 20, "hostile paths took {took:?}");
+    }
+
     #[test]
     fn only_a_run_of_markers_past_the_cap_is_cut() {
         let rule = "-".repeat(200);
@@ -1093,7 +1237,7 @@ mod tests {
             format!("{}x\r{}y", ">".repeat(MAX_LEAD), "> ".repeat(32))
         );
         // A rule stays a rule, and text after a long run is kept.
-        assert_eq!(text(&render(&rule, 10, Ink::Fg)), ["──────────"]);
+        assert_eq!(text(&render(&rule, 10, Style::Quiet)), ["──────────"]);
         assert_eq!(head(&"é".repeat(HEAD_BYTES)).len(), HEAD_BYTES);
         assert_eq!(
             head(&format!("a{}", "é".repeat(HEAD_BYTES))).len(),
@@ -1104,7 +1248,7 @@ mod tests {
     #[test]
     fn deep_nesting_keeps_room_for_the_text() {
         let md = format!("{}deep", "> ".repeat(500));
-        let lines = render(&md, 40, Ink::Fg);
+        let lines = render(&md, 40, Style::Quiet);
         assert!(lines.iter().all(|l| width(&l.plain()) <= 40));
         assert!(text(&lines).concat().contains("deep"));
     }
@@ -1131,5 +1275,96 @@ mod tests {
             vec!["one two…".to_owned()]
         );
         assert_eq!(wrap_plain("one two", 9, 2), vec!["one two".to_owned()]);
+    }
+
+    #[test]
+    fn the_vivid_style_colours_links_code_paths_and_headings() {
+        let md = "## Head\n\nsee [docs](https://example.com/d), `cargo test`, `src/theme.rs` \
+                  and crates/muster-ui/src/canvas.rs:42, at https://a.io/x. and/or *it*";
+        let lines = render(md, 200, Style::Vivid);
+        assert_eq!(pen_of(&lines, "Head"), Pen::bold(Ink::Key));
+        assert_eq!(pen_of(&lines, "docs"), Pen::new(Ink::Link).underlined());
+        assert_eq!(
+            pen_of(&lines, "(https://example.com/d)"),
+            Pen::new(Ink::Link)
+        );
+        assert_eq!(
+            pen_of(&lines, "cargo test"),
+            Pen::new(Ink::Code).on(CODE_BG)
+        );
+        assert_eq!(
+            pen_of(&lines, "src/theme.rs"),
+            Pen::new(Ink::Path).on(CODE_BG)
+        );
+        assert_eq!(
+            pen_of(&lines, "crates/muster-ui/src/canvas.rs:42"),
+            Pen::new(Ink::Path)
+        );
+        assert_eq!(pen_of(&lines, "https://a.io/x"), Pen::new(Ink::Link));
+        // Punctuation after an address keeps the text's pen; so does a word with a
+        // slash that names no file.
+        assert_eq!(pen_of(&lines, ". and/or").ink(), Ink::Fg);
+        assert_eq!(pen_of(&lines, "it"), Pen::new(Ink::Fg).italic());
+        assert_eq!(
+            text(&lines)[1],
+            "see docs (https://example.com/d), cargo test, src/theme.rs and \
+             crates/muster-ui/src/canvas.rs:42, at https://a.io/x. and/or it"
+        );
+        // The quiet style is the gray of before.
+        let quiet = render(md, 200, Style::Quiet);
+        assert_eq!(text(&quiet), text(&lines));
+        assert_eq!(pen_of(&quiet, "Head"), Pen::bold(Ink::Fg));
+        assert_eq!(
+            pen_of(&quiet, "src/theme.rs"),
+            Pen::new(CODE_INK).on(CODE_BG)
+        );
+        assert_eq!(
+            pen_of(&quiet, "(https://example.com/d)"),
+            Pen::new(Ink::Fg3)
+        );
+    }
+
+    #[test]
+    fn paths_are_told_from_other_words() {
+        for path in [
+            "src/theme.rs",
+            "docs/ui/",
+            "Cargo.toml",
+            "src/x.rs:42:7",
+            "./run.sh",
+        ] {
+            assert!(is_path(path, false), "{path}");
+        }
+        for word in [
+            "cargo test",
+            "muster-ui",
+            "0.4.1",
+            "@task/m-1",
+            "https://a.io",
+            "a()",
+        ] {
+            assert!(!is_path(word, false), "{word}");
+        }
+        assert!(is_path("docs/ui/README.md", true));
+        assert!(!is_path("and/or", true));
+        assert!(!is_path("light/dark", true));
+    }
+
+    #[test]
+    fn wide_characters_wrap_and_line_up_by_their_width() {
+        let lines = render("日本語のテキスト です", 7, Style::Quiet);
+        assert_eq!(text(&lines), ["日本語", "のテキ", "スト", "です"]);
+        assert!(lines.iter().all(|l| width(&l.plain()) <= 7));
+        let md = "| 名前 | state |\n|---|---|\n| 🚀 rocket | ok |\n| e\u{301}t\u{e9} | 良い |";
+        let table = render(md, 40, Style::Quiet);
+        let widths: Vec<usize> = text(&table).iter().map(|l| width(l)).collect();
+        assert!(
+            widths.windows(2).all(|w| w[0] == w[1]),
+            "{:?}",
+            text(&table)
+        );
+        let code = render("```\n日本語日本語\n```", 6, Style::Quiet);
+        assert_eq!(text(&code), [" 日本", " 語日", " 本語"]);
+        assert_eq!(wrap_plain("表は日本語です", 6, 1), vec!["表は…".to_owned()]);
     }
 }

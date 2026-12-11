@@ -2,11 +2,12 @@
 //! narrow form, which is the text twin of `@overview`.
 
 use jiff::tz::TimeZone;
+use muster_ui::canvas::Frame;
 use muster_ui::canvas::{Canvas, Pixels};
 use muster_ui::model::{Attention, Freshness, Model};
 use muster_ui::screens::{self, Screen};
 use muster_ui::snapshot::Snapshot;
-use muster_ui::theme::{Mode, Theme};
+use muster_ui::theme::{Ink, Mode, Style, Theme};
 
 fn fixture(name: &str) -> Snapshot {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -387,5 +388,361 @@ fn a_task_wraps_at_a_reading_measure_on_a_wide_pane() {
             );
         }
         assert!(widest > 100, "the body didn't reach the measure: {widest}");
+    }
+}
+
+/// Row `y` of `f` as text, a wide character once: the cell it hides is skipped.
+fn row_text(f: &Frame, y: u16) -> String {
+    let mut out = String::new();
+    let mut skip = 0;
+    for x in 0..f.cells.area.width {
+        if skip > 0 {
+            skip -= 1;
+            continue;
+        }
+        let symbol = f.cells[(x, y)].symbol();
+        skip = muster_ui::canvas::width(symbol).saturating_sub(1);
+        out.push_str(symbol);
+    }
+    out.trim_end().to_owned()
+}
+
+/// The opened task `mus-88` of the task-view fixture, `cols` wide, in `theme`.
+fn task_view(cols: u16, rows: u16, theme: Theme) -> Frame {
+    let s = fixture("task-view");
+    let model = Model::new(&s, s.taken_at, TimeZone::UTC);
+    let mut canvas = Canvas::new(cols, rows, theme, Pixels::Drawn);
+    let id = "mus-88".parse().unwrap();
+    screens::detail::draw(&model, &mut canvas, Screen::Overview, &id, 0);
+    canvas.finish()
+}
+
+/// The first cell at or after the start of `word` in the task's text rows.
+fn cell_of<'f>(f: &'f Frame, word: &str) -> &'f ratatui_core::buffer::Cell {
+    for y in 4..f.cells.area.height - 1 {
+        let mut row = String::new();
+        let mut starts = Vec::new();
+        for x in 0..f.cells.area.width {
+            starts.push((row.len(), x));
+            row.push_str(f.cells[(x, y)].symbol());
+        }
+        if let Some(at) = row.find(word)
+            && let Some((_, x)) = starts.iter().find(|(b, _)| *b == at)
+        {
+            return &f.cells[(*x, y)];
+        }
+    }
+    panic!("{word} isn't in the task's text");
+}
+
+#[test]
+fn the_task_view_is_coloured_when_vivid_and_gray_when_quiet() {
+    for mode in [Mode::Light, Mode::Dark] {
+        let vivid = Theme::new(mode);
+        let f = task_view(160, 80, vivid);
+        let fg = |word: &str| cell_of(&f, word).fg;
+        assert_eq!(fg("status"), vivid.cell(Ink::Key));
+        assert_eq!(fg("priority"), vivid.cell(Ink::Key));
+        assert_eq!(fg("acceptance"), vivid.cell(Ink::Key));
+        assert_eq!(fg("What"), vivid.cell(Ink::Key));
+        assert_eq!(fg("inline"), vivid.cell(Ink::Code));
+        assert_eq!(cell_of(&f, "inline").bg, vivid.cell(Ink::Panel));
+        assert_eq!(fg("src/canvas.rs"), vivid.cell(Ink::Path));
+        assert_eq!(
+            fg("crates/muster-ui/src/markdown.rs"),
+            vivid.cell(Ink::Path)
+        );
+        assert_eq!(fg("the issue"), vivid.cell(Ink::Link));
+        assert_eq!(fg("https://example.com/notes"), vivid.cell(Ink::Link));
+        assert_eq!(fg("mus-91"), vivid.cell(Ink::Link));
+        // Decoration never takes a colour that means something.
+        let meaning = [Ink::You, Ink::Alarm, Ink::Warn, Ink::Agent].map(|i| vivid.cell(i));
+        for y in 4..f.cells.area.height - 1 {
+            for x in 0..f.cells.area.width {
+                let fg = f.cells[(x, y)].fg;
+                assert!(!meaning.contains(&fg), "({x}, {y}) is {fg:?}");
+            }
+        }
+        let quiet = vivid.styled(Style::Quiet);
+        let q = task_view(160, 80, quiet);
+        let fg = |word: &str| cell_of(&q, word).fg;
+        assert_eq!(fg("status"), quiet.cell(Ink::Fg2));
+        assert_eq!(fg("inline"), quiet.cell(Ink::Fg2));
+        assert_eq!(fg("src/canvas.rs"), quiet.cell(Ink::Fg2));
+        assert_eq!(fg("the issue"), quiet.cell(Ink::Fg));
+        assert_eq!(fg("What"), quiet.cell(Ink::Fg));
+        // The words are the same in both styles; only their inks differ.
+        for y in 0..79 {
+            assert_eq!(row_text(&f, y), row_text(&q, y), "row {y}");
+        }
+        let keys = row_text(&f, 79);
+        assert!(keys.contains(" c  colour: vivid"), "{keys}");
+        assert!(row_text(&q, 79).contains(" c  colour: quiet"));
+    }
+}
+
+#[test]
+fn wide_characters_in_a_task_line_up_and_none_is_dropped() {
+    let squash = |s: &str| -> String {
+        s.chars()
+            .filter(|c| !c.is_whitespace() && *c != '│')
+            .collect()
+    };
+    for cols in [36, 48, 64, 100, 160] {
+        let f = task_view(cols, 120, Theme::new(Mode::Light));
+        let rows: Vec<String> = (4..119).map(|y| row_text(&f, y)).collect();
+        for row in &rows {
+            assert!(
+                muster_ui::canvas::width(row) <= usize::from(cols),
+                "{cols}: {row}"
+            );
+        }
+        // The Chinese sentence of the report is wrapped whole, not cut at an edge.
+        let all = squash(&rows.join("\n"));
+        assert!(
+            all.contains("中文的说明：宽字符按显示宽度换行，不会被悄悄截断。"),
+            "{cols}: {all}"
+        );
+        // A table that fits lines up: its rows end at one column.
+        if cols >= 64 {
+            let table: Vec<&String> = rows
+                .iter()
+                .filter(|r| {
+                    ["名前", "日本語", "rocket", "café"]
+                        .iter()
+                        .any(|w| r.contains(w))
+                })
+                .collect();
+            assert_eq!(table.len(), 4, "{cols}: {rows:?}");
+            let ends: Vec<usize> = table
+                .iter()
+                .map(|r| {
+                    let note = r.rfind("  ").map_or(0, |i| i + 2);
+                    muster_ui::canvas::width(&r[..note])
+                })
+                .collect();
+            assert!(ends.windows(2).all(|w| w[0] == w[1]), "{cols}: {table:?}");
+        }
+    }
+}
+
+#[test]
+fn an_opened_tasks_lines_are_laid_out_once_until_something_changes() {
+    let s = fixture("task-view");
+    let id = "mus-88".parse().unwrap();
+    let mut layout = screens::detail::Layout::default();
+    let mut draw = |s: &Snapshot, cols: u16, theme: Theme, scroll: u16| {
+        let model = Model::new(s, s.taken_at, TimeZone::UTC);
+        let mut canvas = Canvas::new(cols, 40, theme, Pixels::Drawn);
+        screens::detail::draw_with(
+            &model,
+            &mut canvas,
+            Screen::Overview,
+            &id,
+            scroll,
+            &mut layout,
+        );
+        layout.builds()
+    };
+    let light = Theme::new(Mode::Light);
+    assert_eq!(draw(&s, 100, light, 0), 1);
+    // A scroll and a redraw only paint.
+    assert_eq!(draw(&s, 100, light, 5), 1);
+    assert_eq!(draw(&s, 100, light, 0), 1);
+    // The measure, the style, the theme and the task each lay it out again.
+    assert_eq!(draw(&s, 90, light, 0), 2);
+    assert_eq!(draw(&s, 90, light.styled(Style::Quiet), 0), 3);
+    assert_eq!(
+        draw(&s, 90, Theme::new(Mode::Dark).styled(Style::Quiet), 0),
+        4
+    );
+    let mut changed = s.clone();
+    if let Some(notes) = changed.details[0].notes.as_mut() {
+        notes[0].body.push_str(" More.");
+    }
+    assert_eq!(
+        draw(&changed, 90, Theme::new(Mode::Dark).styled(Style::Quiet), 0),
+        5
+    );
+    // A pane wider than the measure lays the task out at the measure: one layout.
+    assert_eq!(draw(&changed, 200, light, 0), 6);
+    assert_eq!(draw(&changed, 250, light, 0), 6);
+}
+
+#[test]
+fn the_notifiers_lag_says_what_the_server_measured() {
+    let base = fixture("needs-you");
+    let health = |s: &Snapshot| text(s, Screen::Health, 200, 60);
+    // An older server exports no lag at all.
+    assert!(health(&base).contains("not available yet · this server exports no notifier lag"));
+    // The lag exported, nothing measured since start.
+    let mut none = base.clone();
+    let metrics = none.metrics.clone().unwrap_or_default();
+    none.metrics = Some(format!(
+        "{metrics}\nmuster_notifier_lag_seconds_bucket{{le=\"15\"}} 0\n\
+         muster_notifier_lag_seconds_bucket{{le=\"+Inf\"}} 0\n\
+         muster_notifier_lag_seconds_sum 0\nmuster_notifier_lag_seconds_count 0\n"
+    ));
+    let shown = health(&none);
+    assert!(shown.contains("no notice measured since start"), "{shown}");
+    assert!(!shown.contains("comes with R4"), "{shown}");
+    // Measured, and the doctor's check for the last hour beside it.
+    let mut some = base.clone();
+    some.metrics = Some(format!(
+        "{metrics}\nmuster_notifier_lag_seconds_bucket{{le=\"10\"}} 0\n\
+         muster_notifier_lag_seconds_bucket{{le=\"15\"}} 2\n\
+         muster_notifier_lag_seconds_bucket{{le=\"+Inf\"}} 2\n\
+         muster_notifier_lag_seconds_sum 24\nmuster_notifier_lag_seconds_count 2\n"
+    ));
+    let mut doctor: serde_json::Value =
+        serde_json::to_value(some.doctor.as_ref().unwrap()).unwrap();
+    for check in doctor["checks"].as_array_mut().unwrap() {
+        if check["check"] == "notifier_lag" {
+            check["detail"] = "too few notices to judge p95 (2) (the last 60 min)".into();
+        }
+    }
+    some.doctor = Some(serde_json::from_value(doctor).unwrap());
+    let shown = health(&some);
+    assert!(
+        shown.contains("last hour  too few notices to judge p95 (2)"),
+        "{shown}"
+    );
+}
+
+#[test]
+fn a_narrow_task_view_hangs_wrapped_fields_and_keeps_every_key() {
+    let f = task_view(44, 40, Theme::new(Mode::Light));
+    let rows: Vec<String> = (0..40).map(|y| row_text(&f, y)).collect();
+    let claim = rows
+        .iter()
+        .position(|r| r.starts_with("   claim     mac:r4-notifier"))
+        .unwrap_or_else(|| panic!("{rows:#?}"));
+    // The rest of the claim starts under its value, not under its label.
+    assert!(rows[claim + 1].starts_with("             "), "{rows:#?}");
+    // Each key keeps its room beside the address down to 50 columns.
+    for cols in [50, 72, 100, 160] {
+        let f = task_view(cols, 20, Theme::new(Mode::Light));
+        let keys = row_text(&f, 19);
+        for key in [" esc ", " j k ", " c ", " q "] {
+            assert!(keys.contains(key), "{cols}: {keys}");
+        }
+        assert!(keys.ends_with(" at @task/mus-88"), "{cols}: {keys}");
+    }
+}
+
+/// Whether `c` is a character a terminal obeys rather than draws: a C0 or C1 control,
+/// or a mark that turns the direction of text (bidi embeddings, overrides, isolates).
+fn obeyed(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{200e}' | '\u{200f}' | '\u{061c}')
+        || ('\u{202a}'..='\u{202e}').contains(&c)
+        || ('\u{2066}'..='\u{2069}').contains(&c)
+}
+
+/// The vivid style finds addresses, paths and code in what agents wrote; escapes,
+/// C1 controls and bidi marks hidden in them, in the files list and in a note's head
+/// reach no cell, in either style, and every row stays within the pane.
+#[test]
+fn hostile_text_in_paths_and_addresses_reaches_no_cell() {
+    let evil = "./a\u{1b}[2J\u{202e}b.rs https://x.io/\u{9b}31m\u{2066}y `src/\u{7}\u{202d}z.rs` \
+                [t\u{1b}]8;;https://evil\u{7}](https://a.io/\u{200f}p) ~/\u{1b}P1;2q.sh \
+                日本\u{202e}語/a.rs e\u{301}\u{200b}.md";
+    let mut s = fixture("task-view");
+    let d = &mut s.details[0];
+    d.task.body = format!("{evil}\n\n# {evil}\n\n| {evil} | b |\n|---|---|\n| `{evil}` | c |");
+    d.task.files = vec![evil.to_owned(), "a\u{1b}]52;c;aGk=\u{7}.rs".to_owned()];
+    d.task.report = Some(evil.repeat(40));
+    if let Some(notes) = d.notes.as_mut() {
+        notes[0].body = format!("> {evil}\n\n```\n{evil}\n```");
+    }
+    for theme in [
+        Theme::new(Mode::Dark),
+        Theme::new(Mode::Light).styled(Style::Quiet),
+    ] {
+        for cols in [30, 80, 160] {
+            let model = Model::new(&s, s.taken_at, TimeZone::UTC);
+            let mut canvas = Canvas::new(cols, 200, theme, Pixels::Drawn);
+            let id = "mus-88".parse().unwrap();
+            screens::detail::draw(&model, &mut canvas, Screen::Overview, &id, 0);
+            let f = canvas.finish();
+            for y in 0..200 {
+                for x in 0..cols {
+                    let symbol = f.cells[(x, y)].symbol();
+                    assert!(
+                        !symbol.chars().any(obeyed),
+                        "{cols}: ({x}, {y}) holds {symbol:?}"
+                    );
+                }
+                let row = row_text(&f, y);
+                assert!(muster_ui::canvas::width(&row) <= usize::from(cols), "{row}");
+            }
+        }
+    }
+}
+
+/// A 4 MiB report of addresses and paths, laid out in the vivid style through the
+/// live view's layout, takes about the time its text takes; the next frame only
+/// paints.
+#[test]
+fn a_four_mib_report_of_paths_is_laid_out_at_once_and_kept() {
+    let mut s = fixture("task-view");
+    let line = "see https://a.io/x and `crates/x/src/y.rs:42` or ./b.sh, a/b/c/d/e/f/g/h\n";
+    s.details[0].task.report = Some(line.repeat(4 * 1024 * 1024 / line.len()));
+    let id = "mus-88".parse().unwrap();
+    let mut layout = screens::detail::Layout::default();
+    let started = std::time::Instant::now();
+    for _ in 0..3 {
+        let model = Model::new(&s, s.taken_at, TimeZone::UTC);
+        let mut canvas = Canvas::new(120, 40, Theme::new(Mode::Dark), Pixels::Drawn);
+        screens::detail::draw_with(&model, &mut canvas, Screen::Overview, &id, 0, &mut layout);
+    }
+    let took = started.elapsed();
+    assert_eq!(layout.builds(), 1);
+    assert!(took.as_secs() < 20, "a 4 MiB report took {took:?}");
+}
+
+#[test]
+fn a_narrow_head_never_cuts_a_time_in_two() {
+    for cols in 28..=40 {
+        let f = task_view(cols, 60, Theme::new(Mode::Light));
+        let rows: Vec<String> = (4..59).map(|y| row_text(&f, y)).collect();
+        for time in [
+            "2026-12-08T17:53:08Z",
+            "2026-12-02T17:42:08Z",
+            "2026-12-08T17:41:08Z",
+        ] {
+            assert!(
+                rows.iter().any(|r| r.contains(time)),
+                "{cols}: {time} isn't whole on a line: {rows:#?}"
+            );
+        }
+    }
+}
+
+/// A reason's later line that ends in two spaces (Markdown's line break) reads as a
+/// label with nothing after it, which can be wider than the pane.
+#[test]
+fn a_head_line_wider_than_the_pane_with_no_value_is_still_shown() {
+    let mut s = fixture("task-view");
+    let mut blocked = s
+        .tasks
+        .iter()
+        .find_map(|t| t.blocked.clone())
+        .expect("a blocked task");
+    blocked.reason =
+        "first\nthe second line of this reason ends in a line break  \nlast".to_owned();
+    s.details[0].task.blocked = Some(blocked);
+    for cols in [28, 40, 160] {
+        let model = Model::new(&s, s.taken_at, TimeZone::UTC);
+        let mut canvas = Canvas::new(cols, 80, Theme::new(Mode::Light), Pixels::Drawn);
+        let id = "mus-88".parse().unwrap();
+        screens::detail::draw(&model, &mut canvas, Screen::Overview, &id, 0);
+        let f = canvas.finish();
+        let rows: Vec<String> = (4..79).map(|y| row_text(&f, y)).collect();
+        let words: Vec<&str> = rows.iter().flat_map(|r| r.split_whitespace()).collect();
+        assert!(
+            words.join(" ").contains("ends in a line break"),
+            "{cols}: {rows:#?}"
+        );
     }
 }

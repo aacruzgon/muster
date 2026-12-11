@@ -432,7 +432,7 @@ fn notifier_lag(m: &Model<'_>, c: &mut Canvas, a: Rect) -> u16 {
         "commit → inbox · warn 15 s, fail 60 s",
     );
     let b = body(a);
-    if let Some(s) = v {
+    let used = if let Some(s) = v {
         c.mark(
             Rect::new(b.x, b.y, b.width, 1),
             Graphic::Bullet {
@@ -442,11 +442,49 @@ fn notifier_lag(m: &Model<'_>, c: &mut Canvas, a: Rect) -> u16 {
                 tone: if s > 15.0 { Tone::Warn } else { Tone::Calm },
             },
         );
-        HEAD + 1
+        1
+    } else if m.vitals.notifier_lag_count.is_some() {
+        // The server exports the lag, and no notice has been measured since it started.
+        let text = "no notice measured since start";
+        para(
+            c,
+            b.x,
+            b.y,
+            b.width,
+            b.bottom(),
+            text,
+            Pen::new(Ink::Fg3),
+            2,
+        )
+        .max(1)
     } else {
-        let why = "the notifier's metric comes with R4";
-        HEAD + not_yet_para(c, b.x, b.y, b.width, b.bottom(), why)
+        let why = "this server exports no notifier lag";
+        not_yet_para(c, b.x, b.y, b.width, b.bottom(), why)
+    };
+    // The doctor's `notifier_lag` judges the last hour, which `/metrics` can't say.
+    let y = b.y + used;
+    if let Some(check) = m.checks.iter().find(|ch| ch.name == "notifier lag")
+        && y < b.bottom()
+    {
+        let (mark, ink) = check_mark(check.level);
+        let at = c.text_in(b.x, y, &format!("{mark} "), b.width, Pen::new(ink));
+        let at = c.text_in(
+            at,
+            y,
+            "last hour  ",
+            b.right().saturating_sub(at),
+            Pen::new(Ink::Fg2),
+        );
+        c.text_in(
+            at,
+            y,
+            &check.detail,
+            b.right().saturating_sub(at),
+            Pen::new(Ink::Fg2),
+        );
+        return HEAD + used + 1;
     }
+    HEAD + used
 }
 
 fn notices(m: &Model<'_>, c: &mut Canvas, a: Rect) -> u16 {

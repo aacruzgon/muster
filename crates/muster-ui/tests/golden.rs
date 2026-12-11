@@ -12,7 +12,7 @@ use muster_ui::graphic::CellSize;
 use muster_ui::model::Model;
 use muster_ui::screens::{self, Screen};
 use muster_ui::snapshot::Snapshot;
-use muster_ui::theme::{Mode, Theme};
+use muster_ui::theme::{Mode, Style, Theme};
 use muster_ui::{Render, render_png};
 
 /// The largest difference in one channel that counts as the same pixel.
@@ -74,8 +74,14 @@ fn cells_text(snapshot: &Snapshot, r: &Render) -> String {
     } else {
         Pixels::Drawn
     };
-    let mut canvas = Canvas::new(r.cols, r.rows, Theme::new(r.mode), pixels);
-    screens::draw(r.screen, &model, &mut canvas);
+    let theme = Theme::new(r.mode).styled(r.style);
+    let mut canvas = Canvas::new(r.cols, r.rows, theme, pixels);
+    match &r.task {
+        Some(id) => {
+            screens::detail::draw(&model, &mut canvas, r.screen, id, 0);
+        }
+        None => screens::draw(r.screen, &model, &mut canvas),
+    }
     let frame = canvas.finish();
     let mut out = String::new();
     for y in 0..frame.cells.area.height {
@@ -89,19 +95,27 @@ fn cells_text(snapshot: &Snapshot, r: &Render) -> String {
 }
 
 fn check(name: &str, fixture_name: &str, screen: Screen, size: (u16, u16), mode: Mode) {
+    check_render(name, fixture_name, &render(screen, size, mode));
+}
+
+fn render(screen: Screen, size: (u16, u16), mode: Mode) -> Render {
     let cell = CellSize::RETINA;
-    let r = Render {
+    Render {
         screen,
         cols: size.0 / cell.width,
         rows: size.1 / cell.height,
         cell,
         mode,
+        style: Style::Vivid,
         tz: TimeZone::UTC,
         task: None,
-    };
+    }
+}
+
+fn check_render(name: &str, fixture_name: &str, r: &Render) {
     let snapshot = fixture(fixture_name);
-    let got = render_png(&snapshot, &r).unwrap();
-    let text = cells_text(&snapshot, &r);
+    let got = render_png(&snapshot, r).unwrap();
+    let text = cells_text(&snapshot, r);
     let path = root().join("golden").join(format!("{name}.png"));
     let text_path = path.with_extension("txt");
     if std::env::var_os("MUSTER_UI_BLESS").is_some() {
@@ -186,6 +200,7 @@ fn the_comparison_catches_a_changed_screen() {
         rows: 1600 / cell.height,
         cell,
         mode: Mode::Light,
+        style: Style::Vivid,
         tz: TimeZone::UTC,
         task: None,
     };
@@ -193,4 +208,22 @@ fn the_comparison_catches_a_changed_screen() {
     let want = std::fs::read(root().join("golden/overview-needs-you-2400x1600-light.png")).unwrap();
     let (differ, share) = difference(&got, &want);
     assert!(share > SHARE * 10.0, "{differ} pixels ({share})");
+}
+
+/// The task view in the vivid style, the default: labels, headings, links, code and
+/// paths in the syntax inks; wide characters in the table and the report.
+#[test]
+fn task_view_vivid_light() {
+    let mut r = render(Screen::Overview, (1680, 1400), Mode::Light);
+    r.task = Some("mus-88".parse().unwrap());
+    check_render("task-view-1680x1400-light", "task-view", &r);
+}
+
+/// The same task in the quiet style, the gray of the first round.
+#[test]
+fn task_view_quiet_dark() {
+    let mut r = render(Screen::Overview, (1680, 1400), Mode::Dark);
+    r.task = Some("mus-88".parse().unwrap());
+    r.style = Style::Quiet;
+    check_render("task-view-1680x1400-dark-quiet", "task-view", &r);
 }
