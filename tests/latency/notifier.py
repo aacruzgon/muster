@@ -1000,7 +1000,10 @@ def cmd_clock(args):
         if args.restart in ("surreal", "both"):
             st.stop("surreal", kill=True)
         if args.restart in ("musterd", "both"):
-            st.stop("musterd")
+            # Killed, not stopped: with a `GET /v1/stream` open, a stop waits out systemd's
+            # 90-second timeout before its SIGKILL (issue #216), long enough for the clock to
+            # pass the newest stamp, which would leave nothing to test.
+            st.stop("musterd", kill=True)
         if args.restart in ("surreal", "both"):
             st.start_surreal()
         if args.restart in ("musterd", "both"):
@@ -1033,6 +1036,11 @@ def cmd_clock(args):
              "events_after_step_at_or_below_newest_stamp": len(below),
              "readyz_not_ready_s": round(max(not_ready) - min(not_ready), 1) if not_ready else 0,
              "readyz_last_not_ready_after_step_s": round(max(not_ready) - t_step, 1) if not_ready else None}
+    if args.raw:
+        with open(args.raw, "w") as f:
+            json.dump({"log": load.log, "readyz": ready_log, "late": live.late,
+                       "stamps_after_step": sorted((e["stamp"], e["seen"], e["verb"]) for e in after_events),
+                       "newest_before": newest_before}, f)
     ok = finish(args, st, load, admin, stubs, live, readers, start_stamp, None, mon, None, extra)
     ok = ok and not below and first_ok is not None
     print("CLOCK", "PASS" if ok else "FAIL")
@@ -1126,6 +1134,7 @@ def main():
                        help="a create or unblock may go without `ready` when the task's next "
                        "event follows within this many seconds (see expected_notices)")
         p.add_argument("--out", default="notifier-load.jsonl")
+        p.add_argument("--raw", help="also write every write attempt and probe to this JSON file")
 
     p = sub.add_parser("run")
     load_args(p)
