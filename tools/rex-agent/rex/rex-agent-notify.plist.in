@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>local.rex-agent-notify</string>
+  <!-- macOS notifications when an agent in any Rex pane is blocked, errors or finishes
+       (~/.config/rex/agent-notify.lua). tools/rex-agent/install.sh (its notify option) fills in @REX@ and
+       @HOME@ and writes this to ~/Library/LaunchAgents/local.rex-agent-notify.plist.
+       autostart=false: never starts the Rex server; launchd retries until the server is up. -->
+  <key>ProgramArguments</key>
+  <array>
+    <string>@REX@</string>
+    <string>do</string>
+    <string>--autostart=false</string>
+    <string>@HOME@/.config/rex/agent-notify.lua</string>
+    <string>--all</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>30</integer>
+  <key>StandardOutPath</key><string>@HOME@/Library/Logs/rex-agent-notify.log</string>
+  <key>StandardErrorPath</key><string>@HOME@/Library/Logs/rex-agent-notify.log</string>
+</dict>
+</plist>

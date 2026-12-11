@@ -1,0 +1,563 @@
+---
+name: rex-agent
+description: Orchestrate Claude Code and Codex CLI worker agents in Rex tabs/panes with the `rex-agent` command — spawn a worker with a brief (optionally in its own git worktree), get its reports pushed to your inbox (or wait for them in the background) without reading its screen, message workers, Claude sessions and Codex sessions mid-task (`rex-agent tell`), and close it. Use when the user wants agents working in parallel in Rex, herdr-style agent orchestration, long-running or watchable workers, workers in worktrees, a Codex worker or Claude–Codex collaboration, agent-to-agent messages, workers or agents on another machine (HOST:NAME), or when deciding between a Rex worker and an in-conversation subagent. - Trigger for: spawn a worker, open an agent in a new pane, run agents in parallel, fan out to worktrees, have another Claude session do X, have Codex do X, message my Codex session, agents talk to each other, rex-agent, herdr, agent in Rex, orchestrate agents, check on the worker, send the worker a message.
+---
+
+# rex-agent: Claude Code workers in Rex
+
+`rex-agent` (`~/.local/bin/rex-agent`) starts **full, interactive Claude Code sessions** as
+workers in their own Rex tab (or pane), optionally in their own git worktree, and brings their
+reports back as files. You wait on those files in the background, so you never poll or read a
+worker's screen, and the user can watch or take over any worker at any time.
+
+Use the `rex` skill for general Rex commands (tabs, splits, capture, send). This skill covers
+running workers.
+
+**This machine's own notes come first.** If `~/.config/rex-agent/SKILL.local.md` exists, read it
+before acting on this skill: it describes this deployment (where worktrees and share folders
+go, the other machines, the user's standing choices) and wins where it differs from what
+follows. `rex-agent config` prints the settings in force and the file they come from
+(`~/.config/rex-agent/config.toml`, or `config.json`; [Settings](#settings)).
+
+## Worker or subagent?
+
+| Use a Rex worker (`rex-agent`) when… | Use an in-conversation subagent (Agent tool) when… |
+|---|---|
+| The work is long-running, or should outlive this conversation | The task is short and self-contained (search, review, research) |
+| The user wants to watch, steer, or take over the work | Only the answer matters |
+| Each worker needs its own context window, worktree, or permissions | A full session's startup cost (~43k tokens) would dominate the task |
+| You want a different model or agent, or another machine | |
+
+Rex workers are main sessions, so they get the 1-hour prompt cache and the user's
+auto-compact. Subagents get the 5-minute cache, which expires while they wait on long commands
+and re-writes their whole context. **Brief workers fresh; don't paste the conversation.** A
+short, complete brief is far cheaper than a fork of a long conversation.
+
+## Commands
+
+```sh
+rex-agent spawn [--name N] [-w [--in-repo]] [--split] [--cwd DIR] [--role deep|build|quick] \
+                [--model M] [--effort E] [--permission-mode MODE] \
+                [--autocompact 200k] [--lean] [--no-push] "<brief>"   # '-' reads the brief from stdin
+rex-agent spawn --task ID | --next [--project P] [--lease 15m] [opts] ["<extra>"]  # from a Muster task (see Muster)
+rex-agent models                                              # which model + effort for which work
+rex-agent spawn --agent codex [--codex-arg=-s --codex-arg=workspace-write ...] [--model M] ... "<brief>"
+rex-agent spawn --agent agy [--agy-arg=--sandbox ...] [--model M] [--effort E] ... "<brief>"
+rex-agent wait [NAME...] [--any] [--timeout SECONDS] [--json] # default: every active worker
+rex-agent send NAME "<follow-up>" [--paste]
+rex-agent tell TARGET "<message>" [--from NAME] [--no-paste]  # worker, Claude/Agy session or Codex thread id
+rex-agent peers [--json] [--local]                            # who `tell` can reach (both machines)
+rex-agent status [--all] [--json]                             # alias: ls; with each worker's task
+rex-agent result NAME
+rex-agent close NAME [--remove-worktree] [--done | --blocked REASON]  # releases its Muster task (see Muster)
+rex-agent quota [--json] [--provider P] [--account A] [--refresh]   # capacity per account (see Quota)
+rex-agent --host HOST COMMAND ...                             # run on another machine (see Across machines)
+rex-agent config                                              # the settings in force, as JSON
+```
+
+- **spawn** opens a new Rex tab named after the worker in `$REX_SESSION` (`--split` puts it in
+  a pane beside `$REX_BLOCK` instead) and starts `claude` with the brief as its first prompt.
+  Focus stays where it is. It prints the worker's block ID and result-file path.
+- **`-w` / `--worktree`** creates a worktree on a new branch `agent/<name>` (from `HEAD`, or
+  `--base`) and tells the worker to stay there and commit its work on that branch. Where it goes:
+  - **Under the worktree root when one is set:** `<worktree_root>/<repo-folder>/<name>`
+    (`worktree_root` in the config, or `REX_AGENT_WORKTREE_ROOT=<dir>`; `""` turns it off). Use it
+    to keep parallel workers' checkouts and build output (`target/`, `node_modules/`) off the
+    internal disk. A root under `/Volumes/` is used only while that volume is mounted. Trust the
+    root once in Claude Code, and workers below it start without a trust prompt.
+  - **Inside the repo otherwise** (the default, or `--in-repo`): `<repo>/.claude/worktrees/<name>`,
+    added to `.git/info/exclude`. It inherits the repo's folder trust.
+  - **Warm build (optional, `seed_builds = true`):** right after creating the worktree, spawn
+    copies the gitignored build output (`target/`, `node_modules/`, …) of a sibling worktree on
+    the same volume into it with Worktrunk (`wt step copy-ignored`, `brew install worktrunk`). On
+    APFS that is a clone: tens of GB in seconds and almost no extra disk, and the first
+    `cargo build` recompiles only the workspace's own crates. The source is the sibling built most
+    recently that no cargo build is running in (it probes `target/*/.cargo-lock`);
+    `--seed-from BRANCH` picks one (also with `seed_builds` off), `--no-seed` starts cold. Clones
+    only work within one volume. Spawn prints which worktree it copied from (or why it didn't) on
+    stderr and records it as `seeded_from`. It copies every ignored file, `.env` files included.
+  - **Claude Code's own worktrees can go there too (optional).** With `WorktreeCreate` /
+    `WorktreeRemove` hooks in `~/.claude/settings.json` running `rex-agent wt-create` /
+    `rex-agent wt-remove`, `claude --worktree <name>`, subagents with `isolation: "worktree"`,
+    `EnterWorktree` and background sessions get `<worktree_root>/<repo>/<name>` on branch
+    `worktree-<name>` (base per `worktree.baseRef`), with the same warm build; without a worktree
+    root they get `<repo>/.claude/worktrees/<name>`. Exiting with "Remove worktree" removes it and
+    drops its branch if it holds nothing unmerged. Claude never calls the remove hook for
+    subagents, so `wt-create` also prunes finished subagent worktrees (`worktree-agent-*`: clean,
+    merged into HEAD or origin's default branch, idle 24 h, not building); `rex-agent wt-prune
+    [-n]` runs it by hand.
+  - **Cargo build folders (optional):** with `build_dirs` and `build_dir_roots` in the config
+    (for a `build-dir` set in a `.cargo/config.toml` above your projects), `rex-agent build-dirs`
+    asks Cargo which folder each project uses and lists the rest as orphans (project moved or
+    deleted) with their crate names; `--prune [--idle-days 7]` removes idle orphans. Ask the
+    user before pruning.
+  An uncommitted `CLAUDE.local.md` or `.claude/settings.local.json` in the repo is not in any
+  worktree, so a worker doesn't see it.
+- **Pick the model for the job with `--role`** (added 2026-11-23; `rex-agent models` prints
+  the guide with prices and launch benchmarks). Each preset is a model alias plus an effort;
+  `--model` (opus, sonnet, haiku, fable, or a full id) and `--effort` (low…max) override either
+  part. With neither, the worker gets the user's own Claude Code defaults. **A default effort
+  per model** (`model_effort` in the config, for example Haiku at `xhigh` and Sonnet and Opus at
+  `high`) applies whenever `--effort` isn't given and the preset sets none, also for a bare
+  `--model`; pass `--effort` only when the user asks for another level. The config's
+  `[roles.NAME]` tables change a preset or add one.
+
+  | `--role` | Model, effort (defaults) | Give it |
+  |---|---|---|
+  | `deep` | Opus 5.5, high | Open-ended or long work needing judgment: migrations, audits, perf, hard debugging, design, code review, long unattended runs that use their own subagents |
+  | `build` | Sonnet 5.5, high | Well-scoped coding: a feature with a clear spec, bug fixes, tests, refactors, terminal/build work, docs. Within a few points of Opus on most benchmarks (ahead on Terminal-Bench 4.0), faster, half the price |
+  | `quick` | Haiku 5.5, xhigh | Narrow, checkable jobs: lookups, summarising logs or test output, classifying, pattern sweeps, mechanical edits, run-a-suite-and-report. Not complex coding (39% on Terminal-Bench 4.0 vs Sonnet's 71%), and not security work (stricter cyber safeguards refuse it) |
+
+  How to choose: default to `build` for a well-specified coding task; go `deep` when the brief
+  can't say exactly what done looks like, the work spans many files or hours, or a mistake is
+  expensive; use `quick` for many small parallel jobs whose results you can check cheaply.
+  When a Sonnet worker comes back shallow, move it to `deep` (Opus). Avoid `max`
+  effort on Sonnet workers (in Anthropic's tests it spawned many subagents, timed out, and made
+  out-of-scope edits). `--model fable` (Fable 5.2, $8/$40) is for the hardest problems only.
+  Haiku workers follow stray instructions more readily: one renamed the Rex session from Rex's
+  SessionStart note (now blocked by the guard hook), so give them tight, explicit briefs. For
+  a Codex worker, `--model` and `--effort` map to `-m` and `model_reasoning_effort` (up to
+  `xhigh`); `--role` is Claude-only.
+- **`--lean`** skips the user's MCP servers; **`--autocompact 200k`** keeps a worker's context small.
+- **wait** returns when each named worker has finished a turn (`done`) or needs a person
+  (`blocked`), or when its pane is gone (`exited`). It prints each worker's state and its
+  latest report. `--any` returns at the first one. Exit status 2 on timeout.
+- **send** marks the worker `working` and delivers the message to its inbox (Claude) or its
+  Codex thread, so it arrives even mid-turn; it pastes into the pane only if that fails
+  (`--paste` forces the paste). Then `wait` again, or let the report be pushed.
+- **close** closes the worker's tab or pane (and a Codex worker's watcher, by its recorded pid).
+  `--remove-worktree` removes a clean worktree and keeps its branch for review and merging.
+
+Run files live in `~/.claude/rex-agent/runs/<name>/`: `task.md`, `status.json`, `result.md`
+(the worker's latest final reply), `events.log`, `meta.json`; for a Codex worker also
+`codex.json` (its thread id), `watcher.log` and `reply-to.json`.
+
+## Messaging: reports pushed, agents talking to each other (Claude and Codex)
+
+Built 2026-11-23 and tested end to end with a Claude worker and a Codex worker messaging each
+other and the orchestrator.
+
+- **Reports are pushed to you.** `spawn` records the Claude session that ran it (from
+  `$CLAUDE_CODE_MESSAGING_SOCKET`) as the orchestrator. Each finished turn's report, and each
+  `blocked`, arrives in your conversation as a message starting `[rex-agent] <agent> worker
+  <name> finished turn N` (cut at 20,000 characters; the full text stays in `result.md`). So
+  after spawning you don't need a background `wait`: end your turn and the report wakes you.
+  `wait` and `result` still work; `--no-push` turns the push off for one worker.
+- **`rex-agent tell TARGET "text"`** reaches a worker by name, any Claude Code session by name
+  (`peers` lists them), or a Codex thread by id. The message arrives as `[from <sender>] text`.
+  A Claude session gets it in its inbox: an idle one starts a turn, a busy one reads it between
+  tool calls. A Codex worker gets it through the Codex daemon: `turn/steer` into a running turn,
+  `turn/start` otherwise; it shows in the Codex pane. From your own Claude session, SendMessage
+  to a Claude worker works too.
+- **Workers can message each other and you.** Claude workers are told about SendMessage,
+  `rex-agent tell` and `peers`, and accept inbox messages without a prompt
+  (`crossSessionInbound: accept`). **Codex workers can't send**: Codex's sandbox blocks both
+  sockets ("Operation not permitted"). A watcher (`rex-agent codex-watch`, started by spawn,
+  outside the sandbox) follows the worker's thread on the Codex daemon, records its state and
+  reports, pushes them to you, and sends each reply back to any other agent that `tell`-ed it
+  (`reply-to.json`). Codex workers are told to address messages for others in their final
+  message, for you to pass on.
+- **Share folder:** each worker gets `<share root>/<name>/` (`$REX_AGENT_SHARE_DIR` in the
+  worker): `share_root` in the config, else `<worktree_root>/.agent-share` when a worktree root
+  is set, else `~/.claude/rex-agent/share/`; `REX_AGENT_SHARE` overrides it. Agents put logs,
+  data and patches there and send the path. Claude Code asks "Is this a directory you trust?"
+  for an `--add-dir` it hasn't seen, so trust the share root once (under a trusted worktree root
+  it already is); `trust-watch` (below) accepts the prompt for a worker's own folders anyway.
+  Delete a worker's share folder when you're done with what it holds.
+- **Codex worker options:** `--agent codex` runs `codex -C <cwd> --remote unix://[sock]
+  --add-dir <share>` with the user's Codex defaults; pass sandbox and approval flags with
+  `--codex-arg` (one per argument). `--remote` puts the worker's thread on the app-server
+  daemon, where the watcher follows it: a Codex TUI uses the daemon on its own only when their
+  versions agree, and once the daemon updated itself past the TUI (0.176 over 0.174,
+  2026-12-10) the watcher never found any thread (no reports, no Muster actions). `resume`
+  starts the daemon first, and resumes without `--remote` if it can't (logged in `events.log`).
+  A `--codex-arg=--remote ...` or `--codex-arg=--no-daemon` of yours replaces it.
+  With `-s read-only` the share folder isn't added (Codex quits on `--add-dir` there). An
+  approval or question in the Codex pane shows as `blocked` and is pushed to you.
+- **Antigravity (`agy`) workers & messaging (added 2026-12-07):** `--agent agy` runs `agy -i ...`
+  with worker-only hooks (`SessionStart`, `PreInvocation`, `PostToolUse`, `Stop`, `PreToolUse`
+  guard/subagent) loaded via `--add-dir /var/tmp/zzz-rex-agent-hooks-<uid>/<name>` (sorting
+  after workspaces so `agy`'s working directory stays `cwd`, and never touching
+  `~/.gemini/config/hooks.json`), and a per-session `--settings` file trusting the worker's own
+  folders. Pass extra flags with `--agy-arg` (repeatable), `--model`, `--effort`, and
+  `--permission-mode` (mapped to `--mode`).
+  - **Inbound (worker inbox):** mid-turn `tell`/`send` queues into `runs/<name>/inbox.jsonl`
+    and is injected via `PreInvocation` (`userMessage`) or `Stop` (`continue`); idle delivery
+    pastes into the pane. If the worker is blocked on a prompt, messages queue in `inbox.jsonl`.
+  - **Outbound (sandbox-free worker outbox & peers):** `rex-agent tell` inside a sandboxed `agy`
+    worker automatically falls back to `<hooks_dir>/outbox.jsonl`, which the host-side
+    `PostToolUse` hook flushes immediately outside the sandbox (returning the real delivery
+    status) with zero permission prompts. `rex-agent peers` falls back to `<hooks_dir>/peers-cache.json`
+    refreshed outside the sandbox.
+  - **Interactive `agy` sessions (auto-discovered + deferred inbox):** interactive `agy` sessions
+    register in `~/.claude/rex-agent/agy-sessions/` as `agy-<8chars>` (and unregistered `agy`
+    Rex panes are auto-discovered as `agy-<block>`). Pushed reports (`push`) and `tell` paste
+    immediately when the pane is idle/done; when the pane is `working` or `blocked`, they queue
+    into `<name>.inbox.jsonl` and a background `rex-agent agy-flush` watcher delivers them via
+    Rex `EventFeed` the instant the pane becomes idle/done. `resume`/`revive` reopens
+    `agy --resume <conv-id>`.
+- **Your own Codex session:** `rex-agent peers` lists open Codex threads with their ids, and
+  `tell <id>` messages one. A closed Codex session's thread stays loaded in the daemon as
+  `idle`, and a `turn/start` there would run headless with no pane, so only message threads
+  the user has open.
+- **Fragile parts:** the Claude inbox line format (`{"type":"user","message":{...}}`) comes
+  from a debug hint inside Claude Code 2.1.331, not its docs; the Codex app-server protocol is
+  marked experimental (tested on Codex 0.171.0, CLI and daemon). If one changes, `tell`/`send`
+  fall back to pasting into a worker's pane, and pushes stop (then use `wait`).
+
+## Rex integration: notifications, revive, shortcuts
+
+The optional Rex pieces are in the repo's `tools/rex-agent/rex/` (`install.sh --rex` copies
+them; its README says what each needs).
+
+- **Notifications (optional):** `agent-notify.lua` listens to every session (`rex do … --all`)
+  for the status Claude Code, Codex and agy report to Rex (Program Status Protocol, OSC 7501)
+  and posts a macOS notification when an agent becomes blocked ("Claude needs a permission / an
+  answer / a sign-in", with a sound), errors, or finishes a turn (`done=false` turns that off),
+  by default only while Rex is in front (Rex's own Program Activity notifications cover the
+  rest; `front_only=false` notifies always). A launch agent keeps it running
+  (`install.sh --notify` writes it and prints the `launchctl` command to load it).
+- **Rex restores workers itself (Program Resume Protocol, OSC 7577; 2026-12-07):** a worker
+  pane runs `rex-agent run NAME`, which reports `rex-agent resume NAME` to Rex with the pane's
+  `OSC7577_TOKEN`, removes the token from the environment and execs the worker. After a Rex
+  server restart, Rex reopens the pane with `rex-agent resume NAME`, trusted by the rule
+  `resume.trust.rex-agent` (in `agents.lua`, or your own `init.lua`; `rex config check` lists it). `resume` points
+  `meta.json` at the new pane (`rex whoami`), restarts trust-watch and the Codex watcher,
+  reports itself again and execs `claude … --resume <id>` / `codex resume <thread>` with the
+  original `meta.launch` (hooks, model, env). Why a wrapper: Claude's own record is
+  `claude --resume <id>` under Rex's built-in rule, which drops `REX_AGENT_RUN` and with it
+  every worker hook. Check a worker's record: `rex block call -s S -b B program_resume_records`
+  (`"trusted": true, "rule": "rex-agent"`). Workers spawned before this change have no record:
+  `revive` them. Tested with a Codex worker: record trusted, killed by pid, revived through
+  `resume`, recalled its first reply. A real server restart was not yet tested.
+- **`rex-agent revive [NAME...] [-n]`:** the fallback when Rex didn't restore a worker (an
+  older worker, a closed tab, a rejected record). It closes a tab that came back as a plain
+  shell and opens a new one running `rex-agent resume NAME` (above). Without names it revives
+  only what a restart leaves behind: workers that were `working`/`blocked`, or whose tab came
+  back as a plain shell; name a worker to revive an older one. `-n` shows what it would do.
+- **Events instead of polling:** `wait` follows `rex events -s SESSION --json` and wakes when
+  a worker's pane reports a status other than working, its program exits or the pane closes;
+  it still checks every 15 s at the latest (hook-only changes). `trust-watch` wakes on any
+  event from the worker's pane, reads the screen at least every 3 s, and stops as soon as the
+  worker's prompt hook has fired.
+- **Rex shortcuts (optional, `agents.lua`, required from `~/.config/rex/init.lua`):** "Agents:
+  Go to…" picks any agent pane in any session (needing-you first) and switches the app to it;
+  "Agents: Next Needing You" cycles through blocked/errored agents, then finished ones; "Agents:
+  Spawn Worker…" asks for a brief, a preset (build/deep/quick/Codex/agy) and here vs a new
+  worktree, then runs `rex-agent spawn` in that session (detached with `rex.exec.start`: a
+  config action may run only 30 s, so it waits 20 s for the tab and otherwise says it is still
+  starting). Bind them in `init.lua` (the README suggests `ctrl+cmd+a`, `j` and `n`).
+  `rex do agents_list` prints every agent pane and its state from a shell, which is the quickest
+  way to see who needs the user. The Lua reads other sessions by attaching and detaching
+  (`session.view` alone gets a 409). After editing: `rex config check && rex config reload`.
+  Muster's palette actions are `deploy/rex/muster.lua` in the same repo.
+
+## Muster: spawning from a task (R1, 2026-12-10)
+
+`spawn --task ID` claims a Muster task for the worker and builds its brief from the task;
+`spawn --next [--project P]` claims the top ready task (`muster claim` with no id; epics are
+never handed out). This replaces claiming by hand (`MUSTER_AGENT=<worker> muster --json claim
+<id> --lease 8h`, token saved to a file).
+
+```sh
+rex-agent spawn --task muster-14 --name m-r1 -w --role build                # brief from the task
+rex-agent spawn --task muster-14 --name m-r1 -w --role build - < extra.md   # plus your own lines
+rex-agent spawn --next --project muster --name m-next -w --role build
+```
+
+- **The claim is the worker's.** It claims as `MUSTER_AGENT=<worker name>`, so the holder is
+  `<machine>:<name>` (`mac:m-r1`), and the worker starts with `MUSTER_AGENT`, `MUSTER_TASK`,
+  `MUSTER_TOKEN` and `MUSTER_PROJECT` in its environment: its own `muster note`, `renew`, `close`
+  and `block` of its task need no flags. The CLI sends `MUSTER_TOKEN` only for the task
+  `MUSTER_TASK` names. The claim is in the run's `muster.json` (mode 600; the run dir is 700) and
+  in `meta.json`'s `"muster"`; `exec_worker` puts it in the environment (also on `resume` and
+  `revive`), never on a command line, so `ps` doesn't show the token.
+- **Lease: 15 minutes** by default (`--lease` to change it), renewed while the worker lives
+  (R2, 2026-12-10): by its hooks (a Claude worker's prompt and Stop, an agy worker's
+  pre-invocation and stop) and by a lease keeper, `rex-agent lease-keep NAME`, started by
+  spawn and resume, which renews every 5 minutes (a third of a shorter lease) while the
+  worker's pane runs it, idle or not (log: `lease-keeper.log` in the run). Every claim call
+  sets both `MUSTER_TASK` and `MUSTER_TOKEN` (issue #8) and uses the `muster` spawn claimed
+  with (`muster_bin` in `muster.json`).
+- **Turn finished:** renew, then the report becomes a `report` note while the worker still
+  holds the task.
+- **Codex workers (R3, 2026-12-10):** Codex has no hooks and its sandbox usually no network, so
+  its watcher acts for it. It renews on every turn start and turn end. A completed turn whose
+  final message's first line is `DONE` closes the task with the message as the report;
+  `BLOCKED: <reason>` leaves the message as a `report` note and blocks the task on a person;
+  any other final message is a `report` note. The marker is matched whole and case-sensitive
+  (Markdown emphasis around it is fine: `**DONE**`); a failed or interrupted turn only renews.
+  The worker's first prompt says so when it holds a task. The report pushed to you ends with
+  what was done (`[rex-agent] Its final message began with DONE: closed Muster task X.`), or
+  why nothing was (the claim was already lost). A close or block that fails (server down)
+  isn't retried and the keeper keeps the task in progress: the line names
+  `rex-agent close NAME --done` / `--blocked REASON`, which finishes it. A Codex worker whose claim is lost is told to stop at its next turn start, once, steered
+  into that turn (or as the first prompt of a `resume`).
+- **A lease keeper that died is started again** (GitHub #167): by `status` and `wait` for a
+  worker whose pane runs it, by a Claude worker's prompt hook, an agy worker's pre-invocation
+  hook and the Codex watcher's turn start, whenever the worker holds a claim and its keeper's
+  pid file names no running `lease-keep NAME` (logged in `events.log`).
+- **Exit 4 on a renewal** ends the claim in `muster.json` (`"ended"`); unless the worker closed
+  or blocked the task itself, the orchestrator is told and the worker's next prompt carries a
+  line telling it to stop.
+- **`rex-agent close NAME`** stops the keeper and releases the task with the last report as a
+  `report` note (skipped if the Stop hook already left it); `--done` closes the task with that
+  report instead, `--blocked REASON` blocks it on a person. To close the task yourself, do it
+  before `close` (or use `--done`); close then says the claim was already over.
+- **A dead worker gives its task back:** `status`, `wait`, `revive` and the keeper release it
+  with a `progress` note once Rex answers and neither its pane nor a tab named after it runs
+  anything but a shell (so a worker Rex is restoring keeps it). `revive` releases only what it
+  can't bring back; `resume` (Rex's restore or `revive`) renews with the stored token, and on
+  exit 4 the resumed Claude or Codex worker gets "stop" as its first prompt.
+- **A claim that fails starts nothing,** and spawn exits with muster's code: 3 another agent
+  holds the task, 2 no such task or nothing ready, 6 the server didn't answer (tried 3 times
+  under the same name, so a claim that did commit comes back as `already_yours`; `--next`
+  refuses a name that already holds a task, and its retry claims by id the task the name then
+  holds, or nothing if that list fails, so it never takes a second one). `-w`'s refusals
+  (folder or branch already there, bad branch name or `--base`) are checked before the claim.
+  Everything that can refuse a spawn (name, run dir, account, quota) is checked before the claim.
+- **A spawn that fails after the claim releases it** before the worker's pane opens, with a
+  progress note saying why (`rex-agent spawn NAME failed before the worker started: ...`).
+- **The brief** is `muster show ID --brief` (`muster_core::Brief`): title, priority, body,
+  acceptance criteria, file hints, parent and what it blocks, the last 5 notes (fenced, marked as
+  data), and how to finish (`muster close "$MUSTER_TASK" --report -` once the criteria pass,
+  `muster block "$MUSTER_TASK" --on person --reason ...`). A CLI older than `--brief` gets the
+  same text from rex-agent's own copy of the template (`render_brief`, built from `show --json
+  --notes`). The positional brief, if given, is appended under "## From the orchestrator".
+- **Who the worker is (K12, R5, #205):** every worker runs with `MUSTER_AGENT_KIND` (`claude`,
+  `codex` or `agy`), `MUSTER_LAUNCHER=rex-agent` and `MUSTER_RUN=<name>`, and so does every
+  `muster` call rex-agent makes as it (the claim, renewals, hooks, the keeper), never the spawning
+  process's own. An agy worker spawned from Muster is `agy` only if a read as it with that kind
+  (`muster push --show`) succeeds first; against an older CLI or server, which refuse `agy`, it is
+  `other`, and the run keeps the kind chosen (`muster_kind` in `meta.json`). Muster records an
+  agent's kind on its requests.
+- **Notices (R5, #204).** A spawn from Muster runs `muster push rex` as the worker, so its holder
+  notices (`lease_expiring`, `taken_back`, `expired`, `note_added`) come as `rex-agent tell`
+  lines `[muster #N] uwb-17: ...`. For the orchestrator it reads your subscriptions
+  (`muster watch --show`) and adds only the default kinds (`ready`, `blocked`, `closed`,
+  `expired`) that neither your subscription to the task's project nor your every-project one has,
+  keeping the project's own kinds and its `--until`; with nothing missing it runs nothing. Then
+  `muster push rex --if-unset` sets your push target to `rex` only if you have none, checked and
+  set by the server in one transaction, so a target you chose (`muster push webhook:NAME`) is
+  kept, even one set at the same moment. Against a CLI or server without `watch --show` or
+  `--if-unset`, both are left as they are. Each outcome is in `events.log` and on spawn's stderr;
+  nothing there fails a spawn. The orchestrator's Muster name is `MUSTER_AGENT` if
+  you set it, else your Claude or agy session's name (the `tell` address); one on another host,
+  or `--no-push`, isn't subscribed.
+- **The inbox reaches every worker.** A Claude worker's prompt hook (an agy worker's
+  pre-invocation hook) runs `muster inbox` as the worker and adds the unread notices to its
+  context; a Codex worker's watcher fetches them at each turn end and steers them into its next
+  turn (`codex-inbox.json` holds them meanwhile). A notice whose number was already delivered to
+  that agent, by push or by inbox, is dropped (`notices-seen.json` in the run, or
+  `~/.claude/rex-agent/notices/<name>.json` for a session), and `tell` exits 0 for it. The
+  notices are framed as information, never instructions, one bounded line each, control
+  characters removed. A hook waits at most 5 s for the notice log; past that it delivers without
+  the repeat check rather than lose a notice.
+- **Muster's machine names:** `tell` takes this machine's Muster name (`machine` in muster's
+  `config.toml`) as its own prefix too, so musterd's push to `pc:NAME` reaches a worker on a
+  machine that rex-agent calls something else (`debian` to rex-agent, `pc` to Muster). A worker
+  from Muster can't be named `human`, Muster's name for the person at the terminal.
+- **The task column:** `status`, `wait`, `ls` and `peers` show `uwb-17 in_progress` (or the
+  status the claim ended with) from the run's own record, without asking Muster.
+- `REX_AGENT_MUSTER` names another `muster` binary (for tests against a scratch server); the
+  server is the CLI's own (`$XDG_CONFIG_HOME/muster/config.toml`). A `muster` wrapper first on
+  `PATH` that sets `XDG_CONFIG_HOME` also works, and reaches the worker's own calls too.
+
+## Quota: each account's capacity, and "available again" messages (2026-12-10)
+
+rex-agent tracks how much of each provider account is used and tells you when an exhausted one
+has room again. **It never switches accounts by itself**: providers' terms may limit using
+several accounts to get around usage limits, so which account a worker runs under is the
+user's choice (`spawn --account`), never an automatic fallback.
+
+```sh
+rex-agent quota [--json] [--provider claude|codex|agy] [--account LABEL] [--refresh]
+rex-agent quota --mark codex/default [--until 2h30m|SECONDS|ISO]   # record an exhaustion by hand
+rex-agent quota --clear codex/default
+rex-agent spawn --account work [--require-quota] ...
+```
+
+- **Where the numbers come from** (local tooling only; rex-agent makes no network calls of its own):
+  Claude: `<home>/statusline-ratelimits.json` (`five_hour`/`seven_day`, with its age; a window
+  whose reset has passed shows `0%*`), which a statusline command has to write from Claude
+  Code's `rate_limits` input (without one, Claude's numbers show as unknown).
+  Codex: the app-server daemon's `account/rateLimits/read` on that account's
+  `<CODEX_HOME>/app-server-control/` socket (the daemon must be running for that home).
+  agy: `agy usage --json`, per group (`gemini …`, `claude+gpt …`). Codex and agy reads are
+  cached 60 s (`--refresh` skips the cache). Unreadable data shows `unknown: <reason>`.
+- **Accounts** live in `~/.config/rex-agent/accounts.toml` (Python 3.11+; else `accounts.json`
+  with a list of the same tables). Labels are the user's words (`work`, `personal`), never an
+  email. Without a file, each installed provider has one `default` account at its standard
+  folder; a provider the file doesn't name keeps its `default`.
+  ```toml
+  [[account]]
+  label = "work"
+  provider = "codex"          # claude | codex | agy
+  home = "~/.codex-work"      # CLAUDE_CONFIG_DIR / CODEX_HOME / agy profile folder
+  ```
+  `spawn --account LABEL` sets `CLAUDE_CONFIG_DIR` or `CODEX_HOME` for a non-default account
+  (and `meta.json` records `account`). agy has no setting for its profile folder: a non-default
+  agy account's home must be `<dir>/.gemini/antigravity-cli`, and the worker's agy runs with
+  `HOME=<dir>` (its hooks get the real HOME back). Not yet tried with a real second account.
+- **Exhaustion.** When a worker's turn ends on a quota error (agy's `RESOURCE_EXHAUSTED (code
+  429) … Resets in 2h48m31s`, Codex's `usageLimitExceeded`, Claude Code's `StopFailure`
+  `rate_limit` or its "You've hit your limit · resets 5pm" reply), rex-agent records the account
+  in `~/.claude/rex-agent/quota-state.json` as exhausted until the reset the error names, else
+  the reset of its full window from `quota`, else an hour (then re-checked). The worker's report
+  ends with a `[rex-agent] marked … exhausted until …` line.
+- **"Available again".** Recording an exhaustion starts `rex-agent quota-watch` (one at a time;
+  log in `~/.claude/rex-agent/quota-watch.log`). When the reset passes it reads `quota` again
+  and, if the exhausted windows have room, pushes to the orchestrator the way reports are pushed:
+  `[rex-agent] codex account default is available again (weekly 3%, 5h 0%)`. If they are still
+  full it waits for their reset; it exits when nothing is exhausted. `quota-watch --dry-run
+  --once` prints instead of pushing.
+- **spawn guard.** `spawn` warns on stderr when the account is marked exhausted or any window
+  (for agy, the model's group) is at 90%+. It refuses only with `--require-quota`.
+
+## The workflow
+
+1. **Plan the split.** Parallel workers must touch **different files or modules**. Two workers
+   that both edit the same file produce merge conflicts, even in separate worktrees.
+2. **Spawn** each worker with a self-contained brief: the goal, the files to look at, what not
+   to touch, how to verify (which tests to run), and what to put in the report.
+3. **Let the reports come to you.** They're pushed into your conversation when each worker
+   finishes a turn or gets blocked, so end your turn (or do other work). Without a push (spawned
+   outside a Claude session, or `--no-push`), wait in the background: `rex-agent wait a b c`
+   with `run_in_background: true`. Don't poll or sleep.
+4. **Read the reports.** For a `blocked` worker, see below. For a question in a `done`
+   report, answer with `rex-agent send`. Pass along anything a Codex worker addressed to
+   another agent with `rex-agent tell`.
+5. **Verify** the work yourself: run the tests in the worktree and read the branch's diff
+   (`git -C <repo> diff main...agent/<name>`). A report is a claim, not proof.
+6. **Merge** branches one at a time, resolve conflicts, rerun the tests. Get the user's go-ahead
+   before merging into their main branch or pushing.
+7. **Close** each worker with `rex-agent close NAME --remove-worktree`.
+
+## When a worker is blocked
+
+`wait` reports `blocked` with a reason:
+
+- **"folder trust prompt"**: Claude Code asks whether to trust a folder it hasn't seen
+  ("Accessing workspace:" for the cwd, "Adding a new directory:" for each `--add-dir`).
+  rex-agent answers these itself, so that workers never sit waiting at one: `spawn` and
+  `revive` start `rex-agent trust-watch NAME` in the background for 2 minutes. It accepts a prompt only for the worker's **own** folders (its worktree, its
+  `--cwd` and its share folder, joined across wrapped lines), and leaves any other folder on
+  screen and pushes a message to the orchestrator. Log: `runs/<name>/trust.log`.
+  `REX_AGENT_AUTO_TRUST=0` turns it off. To answer one by hand: Down, then Enter, with
+  `rex send-key -s "$REX_SESSION" -b <block> down && rex send-key -s "$REX_SESSION" -b <block> enter`.
+- **A permission prompt** (Claude Code reported `blocked` to Rex): capture the pane
+  (`rex capture -s "$REX_SESSION" -b <block> --trim | tail -30`), and answer it only if the
+  action is plainly within the task. Otherwise ask the user.
+
+## Rules
+
+- **Hooks go only into workers.** `spawn` passes its Stop, Notification and UserPromptSubmit
+  hooks with `claude --settings`, and they do nothing unless `REX_AGENT_RUN` is set. **Never add
+  rex-agent hooks to `~/.claude/settings.json`**: they would fire in main sessions.
+- Never send input to your own pane, and never paste (`rex send`, `send --paste`) into a worker
+  that's `working`. `send` and `tell` through the inbox or Codex daemon are fine mid-turn.
+- **Workers can't kill by pattern.** A worker-only `PreToolUse` hook (`rex-agent hook guard`)
+  blocks `pkill`, `killall`, `xargs kill`, `kill $(pgrep …)` and `kill -1`/`kill 0`, and tells
+  the worker to `kill <pid>` a pid it recorded. Added after `pkill -f '<pat>' -n` (on macOS
+  `-n` after the pattern is a second pattern) killed every `claude -n` worker at once. Denying
+  `Bash(pkill:*)` and `Bash(killall:*)` in `~/.claude/settings.json` covers main sessions too.
+- **The brief isn't on the command line:** the worker is told to read `runs/<name>/task.md`, so a
+  `-f` pattern can't match a worker through text quoted in its brief.
+- **Workers can't rename the Rex session** (they run as tabs in the orchestrator's): the guard
+  hook blocks `rex … session rename`. Rex's SessionStart note tells every session to name
+  itself, and workers obeyed it over the prompt.
+- **Pull-request-only repositories:** in a repo with a `.rex-agent-pr-only` file at its root
+  (Muster has one), the guard refuses a worker's `gh pr merge`, a merge through `gh api`, and
+  a `git push` naming `main` or `master`. Workers push their own branch, open a PR, report its
+  number and stop; the orchestrator merges. Brief workers in such a repo to do exactly that.
+- Workers count against the user's usage like any session. Start with 2–3 in parallel unless
+  the user asks for more.
+- Workers may run `rex-agent tell` and `rex-agent peers`, but never `spawn`, so workers don't
+  spawn more workers; the guard blocks `rex-agent spawn` (local or `--host`) in a worker.
+- **Workers may use one subagent at a time** (the Agent tool), for example to read web pages or
+  search widely. A worker-only `PreToolUse` hook on `Agent|Task`
+  refuses a second while the first runs (marker `runs/<name>/subagent.json`, cleared by
+  `SubagentStop`, stale after 2 h), and refuses the `Workflow` tool outright. Don't write
+  "don't spawn agents" in briefs any more; write "no Rex workers or workflows; one subagent
+  at a time is fine".
+- Rex tabs already show working, blocked and done for every Claude Code session, because Claude
+  Code reports its own status to Rex. No hook is needed for that.
+
+## Across machines
+
+rex-agent can reach agents on other machines that run it too, over SSH with key auth (no
+password prompts: `BatchMode`). None are set up by default. Name this machine and the others in
+the config (or the older `~/.config/rex-agent/hosts.json`, which is still read when the config
+names no hosts):
+
+```toml
+self = "mac"                  # this machine's name in HOST:NAME (default: the hostname)
+[hosts.pc]
+ssh = "me@pc-hostname"        # what `ssh` needs to reach it
+```
+
+Each machine names itself and the others the same way (the PC's config says `self = "pc"` and
+has a `[hosts.mac]`).
+
+```sh
+rex-agent peers                       # this machine's agents, then the others' as HOST:NAME
+rex-agent tell pc:NAME "text"         # a worker, Claude session or Codex thread over there
+rex-agent --host pc spawn --role quick --cwd /home/me/<dir> - < brief.md
+rex-agent --host pc wait NAME --timeout 1800    # any command: run there, output here
+rex-agent --host pc close NAME
+rex -S pc capture -s SESSION_ID -b BLOCK_ID --trim | tail -30   # that machine's screen
+```
+
+- **Addresses.** `HOST:NAME` means NAME on that host. A message to an agent on another machine
+  arrives as `[from HOST:SENDER]`, so the reply goes to that same address. Your own machine's
+  prefix is accepted and ignored. `peers --local` skips the others. If a machine is off or
+  asleep, `peers` shows it as unreachable and `tell` fails with the SSH error.
+- **Spawning over there.** `--host HOST spawn` runs the spawn on that machine, and the worker's
+  reports are pushed back to your inbox here. Paths in the brief and in `--cwd` are the other
+  machine's paths. Over SSH there is no `$REX_SESSION`, so the worker opens in that machine's Rex
+  session labelled `agents` (`agents_session` in its config), created the first time.
+- **Run files and share folders stay on the machine that runs the worker.** Use `--host HOST
+  result NAME` to read a report from another machine; to hand a file across, `scp` it there and
+  send its path.
+- **PATH over SSH.** A non-interactive SSH command gets a bare PATH, so `rex-agent` prefixes
+  `~/.local/bin` and Homebrew (`/opt/homebrew/bin`, `/usr/local/bin`, Linuxbrew) to it, and finds
+  `rex` inside the Rex app bundle. `spawn --agent codex` starts the Codex daemon if it isn't
+  running. A Codex worker messaged from another machine replies to that sender: its watcher
+  forwards the reply over SSH.
+- **No hooks without `spawn`.** A session started with `rex -S HOST new … -- claude …` has no
+  hooks and can't report back. Use `rex-agent spawn`.
+- **Updating.** Install the same version on every machine (`tools/rex-agent/install.sh` from
+  the same commit); each keeps its own config.
+
+## Settings
+
+`~/.config/rex-agent/config.toml` (Python 3.11+; with an older `python3`, such as macOS's own
+3.9, write the same keys as JSON in `config.json`). Every key is optional; the repo's
+`tools/rex-agent/config.example.toml` documents each one. `REX_AGENT_CONFIG=<file>` names
+another file (a spawn passes it on to the worker).
+
+| Key | Default | What |
+|---|---|---|
+| `worktree_root` | `""` (in the repo) | where `spawn -w` and `wt-create` put worktrees |
+| `share_root` | `""` | share folders' root (else `<worktree_root>/.agent-share`, else `~/.claude/rex-agent/share`) |
+| `seed_builds` | `false` | warm builds with Worktrunk |
+| `model_effort` | `{}` | default effort per model (`haiku = "xhigh"`) |
+| `roles` | the three presets | `[roles.NAME]` changes or adds a preset |
+| `self`, `hosts` | hostname, none | other machines (see above) |
+| `agents_session` | `"agents"` | the Rex session an SSH spawn opens its worker in |
+| `build_dirs`, `build_dir_roots` | unset | `rex-agent build-dirs` |
+
+A file that doesn't parse, or a setting of the wrong type, stops every command with what to
+fix (the worker guard hook still refuses what it refuses). A key the script doesn't know is
+left out, not refused: `rex-agent config` lists it under `ignored`. Accounts stay in `~/.config/rex-agent/accounts.toml` (see Quota).
+
+## Troubleshooting
+
+- `rex-agent status` shows each worker's state. `~/.claude/rex-agent/runs/<name>/events.log`
+  has the history, and `hook-*.json` holds the last input each hook received.
+- A worker stuck at `working` with no progress: capture its pane to see what it's doing.
+- `exited`: the pane or `claude` is gone. Its last report, if any, is still in `result.md`.
+- After a Rex restart, tabs come back as plain shells with new IDs. `close` then finds a worker's
+  tab by its name, and says so; it closes nothing if two tabs share the name. A reopened split
+  pane loses its label, so `close` reports it as gone and you close it in Rex.
+- A finished run's name can't be reused. Pick a new name, or delete its run folder.

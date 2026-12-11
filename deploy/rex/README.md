@@ -25,7 +25,7 @@ Add this line to `init.lua`, above any action that uses it:
 local muster = require("muster")
 ```
 
-For task titles in your own agent picker (this deployment's **Agents: Go to…**), call it once the picker's items are built, where `items[i]` is the row for the pane `panes[i]`, a table with `block_id`:
+The agent shortcuts in [`tools/rex-agent/rex/agents.lua`](../../tools/rex-agent/README.md#the-rex-pieces) already do. For task titles in your own agent picker, call it once the picker's items are built, where `items[i]` is the row for the pane `panes[i]`, a table with `block_id`:
 
 ```lua
     muster.add_task_titles(items, panes)
