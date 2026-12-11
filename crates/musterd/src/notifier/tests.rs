@@ -392,6 +392,12 @@ impl Store for Hooked {
     async fn retire_agents(&self, before: Timestamp) -> StoreResult<Vec<AgentId>> {
         self.inner.retire_agents(before).await
     }
+    async fn agents(
+        &self,
+        scope: muster_store::AgentScope,
+    ) -> StoreResult<Vec<muster_core::Agent>> {
+        self.inner.agents(scope).await
+    }
     async fn touch_agent(&self, report: AgentReport<'_>, now: Timestamp) -> StoreResult<()> {
         self.inner.touch_agent(report, now).await
     }

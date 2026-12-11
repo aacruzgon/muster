@@ -21,8 +21,8 @@ use muster_core::{
     ProjectKey, ProjectName, RepoMatch, Subscription, TaskKind, TaskNumber, Title,
 };
 use muster_store::{
-    AgentReport, ConnectOptions, Missing, NewTask, RequestHash, Store, StoreError, SurrealStore,
-    Written,
+    AgentReport, AgentScope, ConnectOptions, Missing, NewTask, RequestHash, Store, StoreError,
+    SurrealStore, Written,
 };
 use muster_testkit::surreal::{ScratchServer, Storage};
 use runtime::run;
@@ -1054,6 +1054,63 @@ fn an_agent_is_recorded_on_its_first_request_and_refreshed_at_most_every_minute(
             1
         );
         assert_eq!(requests(&server).await, 0, "no key, no request record");
+    });
+}
+
+#[test]
+fn agents_are_listed_in_id_order_as_recorded_and_retired_ones_only_when_asked() {
+    run(|| async {
+        let Some((_server, store)) = setup().await else {
+            return;
+        };
+        assert_eq!(store.agents(AgentScope::WithRetired).await.unwrap(), []);
+        let cut: Timestamp = "2026-10-01T00:00:00Z".parse().unwrap();
+        let old = agent("mac:old");
+        let w2 = agent("mac:w-2");
+        let human = agent("debian:human");
+        store
+            .touch_agent(
+                report(&old, AgentKind::Other, None, None),
+                cut - SignedDuration::from_hours(1),
+            )
+            .await
+            .unwrap();
+        store
+            .touch_agent(
+                report(&w2, AgentKind::Claude, Some("opus"), Some("r-2")),
+                cut,
+            )
+            .await
+            .unwrap();
+        store
+            .touch_agent(report(&human, AgentKind::Human, None, None), cut)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.retire_agents(cut).await.unwrap(),
+            std::slice::from_ref(&old)
+        );
+
+        let all = store.agents(AgentScope::WithRetired).await.unwrap();
+        let ids: Vec<&AgentId> = all.iter().map(|a| &a.id).collect();
+        // By machine, then name.
+        assert_eq!(ids, [&human, &old, &w2]);
+        assert!(all[1].retired_at.is_some());
+        assert_eq!(
+            all[2],
+            Agent {
+                id: w2.clone(),
+                kind: AgentKind::Claude,
+                model: Some("opus".to_owned()),
+                launcher: Some("muster-run".to_owned()),
+                run: Some("r-2".to_owned()),
+                first_seen: cut,
+                last_seen: cut,
+                retired_at: None,
+            }
+        );
+        let live = store.agents(AgentScope::NotRetired).await.unwrap();
+        assert_eq!(live, [all[0].clone(), all[2].clone()]);
     });
 }
 

@@ -21,7 +21,8 @@ use muster_core::{
     Subscription, TaskKind, Title,
 };
 use muster_store::{
-    AgentReport, NewTask, Store, StoreError, StoreResult, SurrealStore, WriteContext, Written,
+    AgentReport, AgentScope, NewTask, Store, StoreError, StoreResult, SurrealStore, WriteContext,
+    Written,
 };
 use muster_testkit::mem::{MemClock, MemStore};
 use muster_testkit::surreal::{ScratchServer, Storage};
@@ -100,6 +101,9 @@ enum Step {
     Retire {
         minutes: i64,
     },
+    Agents {
+        scope: AgentScope,
+    },
 }
 
 fn steps() -> impl Strategy<Value = Vec<Step>> {
@@ -122,6 +126,8 @@ fn steps() -> impl Strategy<Value = Vec<Step>> {
         3 => (0..AGENTS.len(), 0i64..8, 0u8..3)
             .prop_map(|(agent, minutes, model)| Step::Touch { agent, minutes, model }),
         1 => (0i64..8).prop_map(|minutes| Step::Retire { minutes }),
+        2 => prop_oneof![Just(AgentScope::NotRetired), Just(AgentScope::WithRetired)]
+            .prop_map(|scope| Step::Agents { scope }),
     ];
     proptest::collection::vec(step, 20..60)
 }
@@ -236,27 +242,49 @@ async fn apply<S: Store>(store: &S, c: &WriteContext, step: &Step) -> String {
             agent: n,
             minutes,
             model,
-        } => {
-            let id = agent(AGENTS[*n]);
-            let model = (*model > 0).then(|| format!("model-{model}"));
-            let report = AgentReport {
-                agent: &id,
-                kind: AgentKind::Claude,
-                model: model.as_deref(),
-                launcher: model.as_ref().map(|_| "rex-agent"),
-                run: model.as_deref(),
-            };
-            format!(
-                "{:?}",
-                store
-                    .touch_agent(report, at(*minutes))
-                    .await
-                    .map_err(|e| refusal(&e))
-            )
-        }
+        } => touch(store, AGENTS[*n], *minutes, *model).await,
         Step::Retire { minutes } => {
             projects_answer(store.retire_agents(at(*minutes)).await, |ids| ids)
         }
+        Step::Agents { scope } => agents_answer(store, *scope).await,
+    }
+}
+
+/// What `touch_agent` answers for `id` at `minutes`, reporting `model-<model>` and a
+/// launcher and run when `model` isn't 0.
+async fn touch<S: Store>(store: &S, id: &str, minutes: i64, model: u8) -> String {
+    let id: AgentId = id.parse().unwrap();
+    let model = (model > 0).then(|| format!("model-{model}"));
+    let report = AgentReport {
+        agent: &id,
+        kind: AgentKind::Claude,
+        model: model.as_deref(),
+        launcher: model.as_ref().map(|_| "rex-agent"),
+        run: model.as_deref(),
+    };
+    format!(
+        "{:?}",
+        store
+            .touch_agent(report, at(minutes))
+            .await
+            .map_err(|e| refusal(&e))
+    )
+}
+
+/// What `agents` answers, with `retired_at`, each store's clock, as whether it is set.
+async fn agents_answer<S: Store>(store: &S, scope: AgentScope) -> String {
+    match store.agents(scope).await {
+        Ok(agents) => format!(
+            "{:?}",
+            agents
+                .into_iter()
+                .map(|mut a| {
+                    a.retired_at = a.retired_at.map(|_| Timestamp::UNIX_EPOCH);
+                    a
+                })
+                .collect::<Vec<_>>()
+        ),
+        Err(e) => refusal(&e),
     }
 }
 

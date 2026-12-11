@@ -599,6 +599,32 @@ fn every_response() -> Vec<(&'static str, Value, Reader)> {
             .into(),
         expires_at: Some(t0()),
     };
+    let worker = AgentView::new(
+        &muster_core::Agent {
+            id: "mac:w-build-3".parse().unwrap(),
+            kind: muster_core::AgentKind::Claude,
+            model: Some("opus".into()),
+            launcher: Some("rex-agent".into()),
+            run: Some("w-build-3".into()),
+            first_seen: t0(),
+            last_seen: t0(),
+            retired_at: None,
+        },
+        vec!["uwb-17".parse().unwrap()],
+    );
+    let human = AgentView::new(
+        &muster_core::Agent {
+            id: "mac:human".parse().unwrap(),
+            kind: muster_core::AgentKind::Human,
+            model: None,
+            launcher: None,
+            run: None,
+            first_seen: t0(),
+            last_seen: t0(),
+            retired_at: Some(t0()),
+        },
+        Vec::new(),
+    );
     let lease_expiring = NoticeView {
         agent: "mac:w-build-3".parse().unwrap(),
         number: muster_core::NoticeNumber::new(1843),
@@ -737,6 +763,14 @@ fn every_response() -> Vec<(&'static str, Value, Reader)> {
                 subscriptions: vec![subscription.clone()],
             }),
             reread::<SubscriptionList>,
+        ),
+        ("AgentView", v(&worker), reread::<AgentView>),
+        (
+            "AgentList",
+            v(&AgentList {
+                agents: vec![worker.clone(), human.clone()],
+            }),
+            reread::<AgentList>,
         ),
         (
             "ImportReport",
@@ -1167,6 +1201,10 @@ fn a_grown_fields_schema_is_its_sets() {
             names(schema::names(&schema::NOTICE_KINDS)),
         ),
         (
+            &s["AgentView"]["properties"]["kind"]["enum"],
+            names(schema::names(&schema::AGENT_KINDS)),
+        ),
+        (
             &s["HealthView"]["properties"]["check"]["$ref"],
             json!("#/components/schemas/DoctorCheck"),
         ),
@@ -1484,7 +1522,7 @@ fn serde_variants<T: DeserializeOwned + Debug>(probe: Value) -> Vec<String> {
 /// The places in `/v1` responses of the growing sets, after checking that
 /// `docs/versioning.md` still lists exactly these sets, each as worded here.
 fn growing_places() -> BTreeSet<&'static str> {
-    let declared: [(&str, &[&str]); 10] = [
+    let declared: [(&str, &[&str]); 11] = [
         (
             "a task's status, kind and outcome",
             &[
@@ -1520,7 +1558,11 @@ fn growing_places() -> BTreeSet<&'static str> {
             "where a search matched",
             &["SearchHitView/properties/matched/items"],
         ),
-        ("and a doctor check", &["DoctorCheck"]),
+        ("a doctor check", &["DoctorCheck"]),
+        (
+            "and an agent's kind (in `GET /v1/agents`)",
+            &["AgentView/properties/kind"],
+        ),
     ];
     let listed = include_str!("../../../docs/versioning.md")
         .split_once("in these sets, and only these: ")

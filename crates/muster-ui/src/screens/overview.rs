@@ -16,15 +16,15 @@ use muster_api::CheckLevel;
 use ratatui_core::layout::Rect;
 
 use super::{
-    Screen, TOO_OLD, attention_line, calm_head, check_mark, failing_lines, key_row, not_yet,
-    push_words, section, tab_row, unread_words, wrap,
+    Screen, TOO_OLD, attention_line, calm_head, check_mark, failing_lines, idle_words, key_row,
+    not_yet, push_words, responder_words, section, tab_row, unread_words, wrap,
 };
 use crate::canvas::{Canvas, Pen, Target, fit};
 use crate::graphic::{Graphic, Rung, Tone};
 use crate::markdown;
 use crate::model::{
-    Attention, ComingKind, Display, EARLIER, Freshness, LEASE, Model, NeedsYou, QUIET_AFTER, Strip,
-    Yours, short,
+    Attention, ComingKind, Display, EARLIER, Freshness, LEASE, Model, NeedsYou, QUIET_AFTER,
+    SEEN_WITHIN, Strip, Yours, short,
 };
 use crate::theme::Ink;
 
@@ -398,12 +398,40 @@ fn receipt(m: &Model<'_>) -> Vec<(Option<CheckLevel>, String, String)> {
         }
         .to_owned(),
     ));
-    out.push((
-        None,
-        "orchestrator active".to_owned(),
-        "not available yet · /v1/agents".to_owned(),
-    ));
+    out.push(responder_check(m));
     out
+}
+
+/// The receipt's line on the first responder: active when it was seen within
+/// [`SEEN_WITHIN`], a warning when it has been quiet longer.
+fn responder_check(m: &Model<'_>) -> (Option<CheckLevel>, String, String) {
+    let source = "GET /v1/agents".to_owned();
+    match &m.crew {
+        Yours::Known(crew) => match &crew.first_responder {
+            Some(r) if m.now.duration_since(r.last_seen) <= SEEN_WITHIN => (
+                Some(CheckLevel::Ok),
+                format!("first responder active · {}", r.agent),
+                source,
+            ),
+            Some(r) => (
+                Some(CheckLevel::Warn),
+                format!("first responder quiet {} · {}", m.ago(r.last_seen), r.agent),
+                source,
+            ),
+            None => (None, "no first responder recorded".to_owned(), source),
+        },
+        Yours::TooOld => (None, "first responder".to_owned(), TOO_OLD.to_owned()),
+        Yours::Failed(_) => (
+            Some(CheckLevel::Warn),
+            "first responder: not read".to_owned(),
+            source,
+        ),
+        Yours::NotRead => (
+            None,
+            "first responder".to_owned(),
+            "not read yet".to_owned(),
+        ),
+    }
 }
 
 /// The receipt's line on quiet holders.
@@ -533,8 +561,8 @@ fn cannot_vouch(
     top + rows
 }
 
-/// What was recorded lately, from the tasks' own times. Who handled it isn't known
-/// until the API lists agents, so this isn't yet the design's "handled for you".
+/// What was recorded lately, from the tasks' own times. Who handled it, and by which
+/// rule, isn't recorded, so this isn't yet the design's "handled for you".
 /// What was recorded lately, at most `most` lines, then `earlier` lines from before
 /// the last 2 hours under a quiet head.
 fn recorded(
@@ -754,13 +782,8 @@ fn agents(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16, stretch: Stretc
             ("first responder  ", Pen::bold(Ink::Agent)),
         ],
     );
-    not_yet(
-        c,
-        at,
-        y,
-        (x + w).saturating_sub(at),
-        "the API has no agents list",
-    );
+    let (responder, ink) = responder_words(m, false);
+    c.text_in(at, y, &responder, (x + w).saturating_sub(at), Pen::new(ink));
     y += 2;
     if m.strips.is_empty() {
         c.text(
@@ -796,7 +819,8 @@ fn agents(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16, stretch: Stretc
             (" · idle workers ", Pen::new(Ink::Fg3)),
         ],
     );
-    not_yet(c, at, y, (x + w).saturating_sub(at), "");
+    let (idle, ink) = idle_words(m);
+    c.text_in(at, y, &idle, (x + w).saturating_sub(at), Pen::new(ink));
     let y = y + 1;
     match stretch {
         Stretch::Tall => ready_queue(m, c, x + 1, y, w.saturating_sub(1)),
@@ -1418,10 +1442,10 @@ fn export(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16) {
 }
 
 fn watching(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16) -> u16 {
-    // Push and inbox are read as you, at start and on `r`: the head says as whom, when.
+    // Push and inbox are read as you, passively, with every poll: the head says as whom.
     let read = m
         .you_read()
-        .map(|(agent, at)| format!("as {agent} · {}", m.clock(at)))
+        .map(|agent| format!("as {agent}"))
         .filter(|t| crate::canvas::width(t) + 22 <= usize::from(w));
     match &read {
         Some(read) => section(
@@ -1485,7 +1509,8 @@ fn watching(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16) -> u16 {
     c.text_in(at, y, &text, (x + w).saturating_sub(at), Pen::new(ink));
     y += 1;
     let at = key(c, y, "1st");
-    not_yet(c, at, y, (x + w).saturating_sub(at), "");
+    let (responder, ink) = responder_words(m, false);
+    c.text_in(at, y, &responder, (x + w).saturating_sub(at), Pen::new(ink));
     y + 1
 }
 

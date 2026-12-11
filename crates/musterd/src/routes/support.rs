@@ -54,7 +54,8 @@ fn why(e: &serde_json::Error) -> String {
 // ---- Who is asking ------------------------------------------------------------------
 
 /// Proof that the agent was recorded: every handler takes it first, so an agent that only
-/// reads is still seen (`touch_agent`: its first request records it, and a request refreshes
+/// reads is still seen, unless the read is passive (`Muster-Agent-Passive`, which the
+/// authentication layer accepts only on a `GET`) (`touch_agent`: its first request records it, and a request refreshes
 /// `last_seen` at most every minute). A bookkeeping failure never fails the request: the
 /// read or write that follows meets the same database and reports it.
 #[derive(Debug, Clone)]
@@ -72,9 +73,10 @@ impl<S: Store + 'static> FromRequestParts<AppState<S>> for Seen {
             .agent
             .as_ref()
             .ok_or_else(|| ApiError::internal(NO_AGENT))?;
-        // Recording an agent is a write: while the clock is behind the change feed, like
-        // every write, it waits.
-        if state.vitals().clock() == ClockState::BehindFeed {
+        // A passive read (`Muster-Agent-Passive`, only ever on a GET) leaves the agent as
+        // it was. Recording an agent is a write: while the clock is behind the change feed,
+        // like every write, it waits.
+        if caller.passive || state.vitals().clock() == ClockState::BehindFeed {
             return Ok(Self(agent.clone()));
         }
         let report = AgentReport {

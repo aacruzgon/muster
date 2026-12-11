@@ -34,12 +34,12 @@ use std::collections::BTreeSet;
 use jiff::{SignedDuration, Timestamp};
 pub use muster_core::EditGuard;
 use muster_core::{
-    AgentId, AgentKind, BlockedOn, ClaimEpoch, ClaimMode, ClaimToken, Credential, EditRefusal,
-    EventId, ExitCode, HistoryEntry, HolderRefusal, IdempotencyKey, InvariantViolation, Lease,
-    LeaseLost, Link, NewNotice, NotReady, Note, NoteKind, Notice, NoticeNumber, NoticeShape,
-    Outcome, Priority, Project, ProjectKey, ProjectName, PushTarget, RenewMode, Repeat, RepoMatch,
-    RuleViolation, SearchField, SearchText, Status, Subscription, Task, TaskId, TaskKind, Title,
-    Versionstamp,
+    Agent, AgentId, AgentKind, BlockedOn, ClaimEpoch, ClaimMode, ClaimToken, Credential,
+    EditRefusal, EventId, ExitCode, HistoryEntry, HolderRefusal, IdempotencyKey,
+    InvariantViolation, Lease, LeaseLost, Link, NewNotice, NotReady, Note, NoteKind, Notice,
+    NoticeNumber, NoticeShape, Outcome, Priority, Project, ProjectKey, ProjectName, PushTarget,
+    RenewMode, Repeat, RepoMatch, RuleViolation, SearchField, SearchText, Status, Subscription,
+    Task, TaskId, TaskKind, Title, Versionstamp,
 };
 use serde::{Deserialize, Serialize};
 
@@ -451,6 +451,15 @@ pub struct AgentReport<'a> {
     pub launcher: Option<&'a str>,
     /// The launcher's id for its run (`Muster-Agent-Run`), if it says.
     pub run: Option<&'a str>,
+}
+
+/// Which agents [`Store::agents`] lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentScope {
+    /// Those not marked retired.
+    NotRetired,
+    /// Every agent recorded, the retired ones too.
+    WithRetired,
 }
 
 /// What wasn't found.
@@ -1327,6 +1336,10 @@ pub trait Store: Send + Sync {
         &self,
         before: Timestamp,
     ) -> impl Future<Output = StoreResult<Vec<AgentId>>> + Send;
+    /// The agents recorded, in id order (machine, then name), each as its record holds it:
+    /// those not retired, or every one (`GET /v1/agents`, docs/cli-and-api.md). It reads
+    /// only the `agent` table, so it says nothing of claims.
+    fn agents(&self, scope: AgentScope) -> impl Future<Output = StoreResult<Vec<Agent>>> + Send;
     /// Records an agent on its first request and refreshes `last_seen` at most every
     /// minute.
     fn touch_agent(

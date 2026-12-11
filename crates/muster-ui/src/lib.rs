@@ -10,7 +10,8 @@
 //! It reads the server with the CLI's own client and configuration (`muster::client`,
 //! `muster::config`), as its own agent (`<machine>:muster-ui`, [`VIEWER`]), and never
 //! writes. Your push target and inbox, which the API gives only to their own agent, are
-//! read as you (`<machine>:human`), at start and on `r` alone ([`snapshot::ForYou`]).
+//! read as you (`<machine>:human`) on every poll, passively (`Muster-Agent-Passive`), so the
+//! server doesn't record you ([`snapshot::ForYou`]).
 
 pub mod canvas;
 pub mod cli;
@@ -34,7 +35,7 @@ use anyhow::Context as _;
 use clap::Parser as _;
 use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
-use muster::client::Client;
+use muster::client::{Client, Reads};
 use muster::config::{Environment, Settings, agent_id};
 use muster_core::{AgentKind, TaskId};
 
@@ -112,7 +113,8 @@ pub fn run() -> anyhow::Result<()> {
 pub const VIEWER: &str = "muster-ui";
 
 /// The CLI's clients, from its configuration: one reading as this machine's viewer,
-/// and one reading as you, `<machine>:human`, for your push target and inbox alone.
+/// and one reading as you, `<machine>:human`, passively, for your push target and inbox
+/// alone.
 fn clients() -> anyhow::Result<(Client, Client)> {
     let env = Environment::from_process();
     let settings = Settings::load(&env).context("reading muster's config.toml")?;
@@ -124,7 +126,10 @@ fn clients() -> anyhow::Result<(Client, Client)> {
         identity,
         None,
     );
-    let you = Client::new(settings.server, settings.token, you, Some(AgentKind::Human));
+    // Passive: the server doesn't record you for these reads, so polling them doesn't make
+    // you look present (GitHub #218).
+    let you = Client::new(settings.server, settings.token, you, Some(AgentKind::Human))
+        .with_reads(Reads::Passive);
     Ok((viewer, you))
 }
 

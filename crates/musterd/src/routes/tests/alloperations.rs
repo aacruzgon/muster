@@ -174,3 +174,60 @@ async fn a_request_without_the_agent_or_the_token_never_reaches_a_handler() {
         .await
         .expect_problem(muster_core::ExitCode::Unauthorized);
 }
+
+#[tokio::test]
+async fn every_read_may_be_passive_and_records_nothing_and_every_write_is_refused() {
+    let app = App::new();
+    app.project().await;
+    for op in served_here() {
+        let caller = format!("mac:p-{}", op.id);
+        let req = request(&concrete(op), op.method)
+            .agent(&caller)
+            .header("muster-agent-passive", "true");
+        let reply = app.send(req).await;
+        let refused = reply
+            .problem_detail()
+            .is_some_and(|detail| detail.contains("Muster-Agent-Passive"));
+        assert_eq!(refused, op.writes(), "{} {}", op.id, op.path);
+        if op.writes() {
+            reply.expect_problem(muster_core::ExitCode::BadInput);
+        }
+        assert_eq!(
+            app.store.agent(&super::agent(&caller)),
+            None,
+            "{} {} recorded its passive caller",
+            op.id,
+            op.path
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_passive_read_is_authenticated_as_any_other() {
+    let app = App::new();
+    let passive = |agent: &str| {
+        Req::get("/push")
+            .agent(agent)
+            .header("muster-agent-passive", "true")
+    };
+    let mut req = passive("mac:human");
+    req.token = None;
+    app.send(req)
+        .await
+        .expect_problem(muster_core::ExitCode::Unauthorized);
+    let mut req = passive("mac:human");
+    req.token = Some("not-a-token");
+    app.send(req)
+        .await
+        .expect_problem(muster_core::ExitCode::Unauthorized);
+    let mut req = passive("mac:human");
+    req.agent = None;
+    app.send(req)
+        .await
+        .expect_problem(muster_core::ExitCode::BadInput);
+    // The Mac's token can't read as the PC's human, passive or not.
+    app.send(passive("debian:human"))
+        .await
+        .expect_problem(muster_core::ExitCode::Unauthorized);
+    app.send(passive("mac:human")).await.expect(StatusCode::OK);
+}

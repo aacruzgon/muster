@@ -38,12 +38,13 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use axum::extract::{ConnectInfo, Request, State};
-use axum::http::{HeaderMap, header};
+use axum::http::{HeaderMap, Method, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use muster_api::{
-    HEADER_AGENT, HEADER_AGENT_KIND, HEADER_AGENT_LAUNCHER, HEADER_AGENT_MODEL, HEADER_AGENT_RUN,
-    MAX_AGENT_LAUNCHER_LEN, MAX_AGENT_MODEL_LEN, MAX_AGENT_RUN_LEN,
+    HEADER_AGENT, HEADER_AGENT_KIND, HEADER_AGENT_LAUNCHER, HEADER_AGENT_MODEL,
+    HEADER_AGENT_PASSIVE, HEADER_AGENT_RUN, MAX_AGENT_LAUNCHER_LEN, MAX_AGENT_MODEL_LEN,
+    MAX_AGENT_RUN_LEN,
 };
 use muster_core::{AgentId, AgentKind, ExitCode, Machine};
 use serde::{Deserialize, Serialize};
@@ -672,6 +673,10 @@ pub enum AuthError {
     /// kind isn't `claude`, `codex`, `agy`, `human` or `other`.
     #[error("malformed {0} header")]
     MalformedHeader(&'static str),
+    /// `Muster-Agent-Passive` on a request that isn't a read: only a `GET` (or `HEAD`)
+    /// may leave its agent unrecorded.
+    #[error("{HEADER_AGENT_PASSIVE} on a request that isn't a read")]
+    PassiveWrite,
     /// The agent's machine isn't the token's.
     #[error("agent {agent} isn't on the token's machine {token_machine}")]
     AgentMachineMismatch {
@@ -690,7 +695,9 @@ impl AuthError {
             Self::WhoIs(WhoIsError::Unreachable(_) | WhoIsError::Malformed(_)) | Self::NoOwner => {
                 ExitCode::Unreachable
             }
-            Self::MissingAgent | Self::MalformedHeader(_) => ExitCode::BadInput,
+            Self::MissingAgent | Self::MalformedHeader(_) | Self::PassiveWrite => {
+                ExitCode::BadInput
+            }
             Self::NoPeerAddress
             | Self::PeerRefused { .. }
             | Self::UnknownPeer
@@ -722,6 +729,7 @@ impl From<AuthError> for ApiError {
             AuthError::WhoIs(_) | AuthError::NoOwner => "can't ask Tailscale who this node is",
             AuthError::MissingAgent => "the Muster-Agent header is required",
             AuthError::MalformedHeader(_) => "a Muster-Agent header is malformed",
+            AuthError::PassiveWrite => "Muster-Agent-Passive is honoured only on a GET",
         };
         Self::new(e.exit_code(), detail)
     }
@@ -744,6 +752,9 @@ pub struct Caller {
     pub launcher: Option<String>,
     /// `Muster-Agent-Run`, the launcher's id for the agent's run.
     pub run: Option<String>,
+    /// `Muster-Agent-Passive: true` on a read: the agent isn't recorded, so its record,
+    /// `last_seen` included, stays as it was. Only a `GET` or `HEAD` may be passive.
+    pub passive: bool,
 }
 
 /// The machine token check and, in Tailscale mode, the peer check.
@@ -924,7 +935,30 @@ fn caller(
         model: bounded(HEADER_AGENT_MODEL, MAX_AGENT_MODEL_LEN)?,
         launcher: bounded(HEADER_AGENT_LAUNCHER, MAX_AGENT_LAUNCHER_LEN)?,
         run: bounded(HEADER_AGENT_RUN, MAX_AGENT_RUN_LEN)?,
+        passive: false,
     })
+}
+
+/// Whether a request is a passive read (`Muster-Agent-Passive`, GitHub #218): `true` on a
+/// `GET` or `HEAD` leaves its agent unrecorded, so a view can read as `<machine>:human`
+/// without making the human look present. Absent, it is an ordinary request.
+///
+/// # Errors
+/// [`AuthError::MalformedHeader`] for a value other than `true`;
+/// [`AuthError::PassiveWrite`] on any other method, since nothing that writes may skip
+/// recording its agent.
+fn passive(headers: &HeaderMap, method: &Method) -> Result<bool, AuthError> {
+    let Some(value) = headers.get(HEADER_AGENT_PASSIVE) else {
+        return Ok(false);
+    };
+    if value.as_bytes() != b"true" {
+        return Err(AuthError::MalformedHeader(HEADER_AGENT_PASSIVE));
+    }
+    if *method == Method::GET || *method == Method::HEAD {
+        Ok(true)
+    } else {
+        Err(AuthError::PassiveWrite)
+    }
 }
 
 /// The authentication middleware: the peer check on every request, then, off the
@@ -955,11 +989,14 @@ pub async fn authenticate<W: WhoIs + 'static>(
                 model: None,
                 launcher: None,
                 run: None,
+                passive: false,
             });
         }
         let machine = auth.check_token(request.headers())?;
         let in_v1 = request.uri().path().starts_with("/v1/");
-        caller(request.headers(), &machine, in_v1)
+        let mut caller = caller(request.headers(), &machine, in_v1)?;
+        caller.passive = passive(request.headers(), request.method())?;
+        Ok(caller)
     });
     match verdict {
         Ok(caller) => {
@@ -1405,6 +1442,27 @@ mod tests {
                 "{header}: {err:?}"
             );
             assert_eq!(err.exit_code(), ExitCode::BadInput);
+        }
+    }
+
+    #[test]
+    fn only_a_read_may_be_passive_and_only_true_says_so() {
+        let with = |value: &str| headers(&[("muster-agent-passive", value)]);
+        assert!(!passive(&HeaderMap::new(), &Method::GET).unwrap());
+        assert!(!passive(&HeaderMap::new(), &Method::POST).unwrap());
+        assert!(passive(&with("true"), &Method::GET).unwrap());
+        assert!(passive(&with("true"), &Method::HEAD).unwrap());
+        for method in [Method::POST, Method::PATCH, Method::DELETE, Method::PUT] {
+            let err = passive(&with("true"), &method).unwrap_err();
+            assert!(matches!(err, AuthError::PassiveWrite), "{method}: {err:?}");
+            assert_eq!(err.exit_code(), ExitCode::BadInput);
+        }
+        for bad in ["false", "TRUE", "1", "?1", "", "true "] {
+            let err = passive(&with(bad), &Method::GET).unwrap_err();
+            assert!(
+                matches!(err, AuthError::MalformedHeader("Muster-Agent-Passive")),
+                "{bad:?}: {err:?}"
+            );
         }
     }
 

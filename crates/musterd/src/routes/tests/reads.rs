@@ -1,6 +1,7 @@
 //! Each read: its parameters, its answer and its errors.
 
 use axum::http::StatusCode;
+use jiff::SignedDuration;
 use muster_core::ExitCode;
 use serde_json::{Value, json};
 
@@ -272,4 +273,163 @@ async fn export_streams_projects_tasks_links_and_notes_as_ndjson_without_tokens(
     app.get("/export?project=uwb")
         .await
         .expect_problem(ExitCode::BadInput);
+}
+
+#[tokio::test]
+async fn agents_lists_every_machines_agents_with_their_claims_and_the_retired_when_asked() {
+    use muster_store::Store as _;
+
+    let app = App::new();
+    app.project().await;
+    let (a, b, c) = (
+        app.task("a").await,
+        app.task("b").await,
+        app.task("c").await,
+    );
+    app.claim("mac:holder", &c).await;
+    app.claim("mac:holder", &a).await;
+    app.send(
+        super::Req::write(
+            muster_api::Method::Post,
+            &format!("/tasks/{b}/claim"),
+            &json!({}),
+        )
+        .debian("debian:w9")
+        .header("muster-agent-kind", "codex")
+        .header("muster-agent-launcher", "rex-agent")
+        .header("muster-agent-run", "w9")
+        .key(&app.fresh_key()),
+    )
+    .await
+    .expect(StatusCode::OK);
+
+    // Asked from the other machine: every machine's agents, in id order, each with the
+    // tasks it holds in id order, and no token anywhere.
+    let reply = app
+        .send(super::Req::get("/agents").debian("debian:reader"))
+        .await;
+    reply.expect(StatusCode::OK);
+    let list = reply.json();
+    let agents = list["agents"].as_array().unwrap();
+    let names: Vec<&str> = agents
+        .iter()
+        .map(|a| a["agent"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        ["debian:reader", "debian:w9", "mac:holder", "mac:w1"]
+    );
+    let w9 = &agents[1];
+    assert_eq!(w9["machine"], "debian");
+    assert_eq!(w9["name"], "w9");
+    assert_eq!(w9["kind"], "codex");
+    assert_eq!(w9["launcher"], "rex-agent");
+    assert_eq!(w9["run"], "w9");
+    assert_eq!(w9["claims"], json!([b.to_string()]));
+    assert!(w9.get("retired_at").is_none(), "{w9}");
+    assert_eq!(agents[2]["claims"], json!([a.to_string(), c.to_string()]));
+    assert_eq!(agents[2]["kind"], "other");
+    assert_eq!(agents[3]["claims"], json!([]));
+    let text = reply.text();
+    for word in ["token", "push", "inbox"] {
+        assert!(!text.contains(word), "{word} in {text}");
+    }
+
+    // A retired agent is listed only with `retired=true`, with when it was retired.
+    app.advance(SignedDuration::from_hours(31 * 24));
+    let cut = app.clock.now() - SignedDuration::from_hours(30 * 24);
+    assert_eq!(app.store.retire_agents(cut).await.unwrap().len(), 4);
+    let live = app.get("/agents").await.json();
+    assert_eq!(
+        live["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["agent"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["mac:w1"],
+        "the caller, seen again"
+    );
+    let all = app.get("/agents?retired=true").await.json();
+    let all = all["agents"].as_array().unwrap();
+    assert_eq!(all.len(), 4, "the three retired, and the caller");
+    assert!(all[0]["retired_at"].is_string(), "{}", all[0]);
+    assert_eq!(app.get("/agents?retired=false").await.json(), live);
+
+    app.get("/agents?retired=yes")
+        .await
+        .expect_problem(ExitCode::BadInput);
+    app.get("/agents?machine=mac")
+        .await
+        .expect_problem(ExitCode::BadInput);
+}
+
+#[tokio::test]
+async fn a_passive_read_leaves_its_agent_as_it_was_and_only_a_get_may_be_one() {
+    use super::Req;
+
+    let app = App::new();
+    let human = super::agent("mac:human");
+    let passive = |path: &str| {
+        Req::get(path)
+            .agent("mac:human")
+            .header("muster-agent-passive", "true")
+    };
+    // Never seen: a passive read answers and records nothing.
+    for path in ["/push", "/inbox", "/agents", "/subscriptions"] {
+        app.send(passive(path)).await.expect(StatusCode::OK);
+    }
+    assert_eq!(app.store.agent(&human), None);
+
+    // Seen once; past the minute, a passive read neither refreshes `last_seen` nor rewrites
+    // what the agent reported.
+    app.send(
+        Req::get("/push")
+            .agent("mac:human")
+            .header("muster-agent-model", "eyes"),
+    )
+    .await
+    .expect(StatusCode::OK);
+    let seen = app.store.agent(&human).unwrap();
+    app.advance(SignedDuration::from_mins(5));
+    app.send(passive("/inbox").header("muster-agent-kind", "claude"))
+        .await
+        .expect(StatusCode::OK);
+    app.send(passive("/push")).await.expect(StatusCode::OK);
+    assert_eq!(app.store.agent(&human).unwrap(), seen);
+    // Nor does a refused query: the request is still passive.
+    app.send(passive("/agents?nope=1"))
+        .await
+        .expect_problem(ExitCode::BadInput);
+    assert_eq!(app.store.agent(&human).unwrap(), seen);
+    // An ordinary read then refreshes it.
+    app.send(Req::get("/push").agent("mac:human"))
+        .await
+        .expect(StatusCode::OK);
+    assert!(app.store.agent(&human).unwrap().last_seen > seen.last_seen);
+
+    // A write may not be passive: refused before anything is written.
+    let write = app
+        .send(
+            Req::write(muster_api::Method::Post, "/push", &json!({"target": "rex"}))
+                .agent("mac:writer")
+                .header("muster-agent-passive", "true")
+                .key(&app.fresh_key()),
+        )
+        .await;
+    let problem = write.expect_problem(ExitCode::BadInput);
+    assert!(
+        problem.detail().contains("Muster-Agent-Passive"),
+        "{}",
+        problem.detail()
+    );
+    assert_eq!(app.store.agent(&super::agent("mac:writer")), None);
+    // And only `true` says passive.
+    app.send(
+        Req::get("/push")
+            .agent("mac:other")
+            .header("muster-agent-passive", "yes"),
+    )
+    .await
+    .expect_problem(ExitCode::BadInput);
 }

@@ -13,7 +13,8 @@
 //!
 //! # What every handler does
 //!
-//! - It starts with `support::Seen`: the agent is recorded (`touch_agent`).
+//! - It starts with `support::Seen`: the agent is recorded (`touch_agent`), unless the
+//!   request is a passive read (`Muster-Agent-Passive`, a `GET` only).
 //! - A read parses its parameters into `muster_api`'s parameter types and calls the store.
 //! - A write is a `support::Write`: the `Idempotency-Key` (a quoted string), a SHA-256 of
 //!   the request's method, path, query, agent and body, and the body parsed into its
@@ -43,6 +44,7 @@ use muster_store::Store;
 use crate::AppState;
 use crate::error::ApiError;
 
+mod agents;
 mod claims;
 mod export;
 mod later;
@@ -108,6 +110,7 @@ fn handler<S: Store + 'static>(op: &Operation) -> MethodRouter<AppState<S>> {
         "getPush" => bind(op.method, notices::get_push::<S>),
         "setPush" => bind(op.method, notices::set_push::<S>),
         "clearPush" => bind(op.method, notices::clear_push::<S>),
+        "listAgents" => bind(op.method, agents::list::<S>),
         "importTasks" => bind(op.method, later::import),
         "exportTasks" => bind(op.method, export::export::<S>),
         "serverStatus" => bind(op.method, meta::status::<S>),

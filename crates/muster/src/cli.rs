@@ -130,6 +130,8 @@ pub enum Command {
     Inbox(InboxArgs),
     /// Set where the calling agent's notices are pushed, clear it, or show it.
     Push(PushArgs),
+    /// The agents Muster has recorded, every machine's, with the tasks each holds.
+    Agents(AgentsArgs),
     /// Manage projects and the repo-to-project mapping.
     #[command(subcommand)]
     Project(ProjectCommand),
@@ -481,6 +483,14 @@ pub struct InboxArgs {
     /// Show the notices and leave the read position where it was.
     #[arg(long)]
     pub peek: bool,
+}
+
+/// `muster agents`.
+#[derive(Debug, Args)]
+pub struct AgentsArgs {
+    /// List the agents marked retired too (unseen for 30 days).
+    #[arg(long)]
+    pub retired: bool,
 }
 
 /// `muster push`.

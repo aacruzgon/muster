@@ -31,9 +31,9 @@ use std::io::{ErrorKind, Read as _};
 use std::time::Instant;
 
 use muster_api::{
-    API_VERSION, HEADER_AGENT, HEADER_AGENT_KIND, HEADER_AGENT_LAUNCHER, HEADER_AGENT_RUN,
-    HEADER_API_VERSION, HEADER_CLI_VERSION, HEADER_IDEMPOTENCY_KEY, HEADER_MIN_CLI_VERSION, Method,
-    Problem,
+    API_VERSION, HEADER_AGENT, HEADER_AGENT_KIND, HEADER_AGENT_LAUNCHER, HEADER_AGENT_PASSIVE,
+    HEADER_AGENT_RUN, HEADER_API_VERSION, HEADER_CLI_VERSION, HEADER_IDEMPOTENCY_KEY,
+    HEADER_MIN_CLI_VERSION, Method, Problem,
 };
 use muster_core::{AgentId, AgentKind, ExitCode, IdempotencyKey};
 use serde::de::{DeserializeOwned, IgnoredAny};
@@ -118,6 +118,18 @@ struct Limits {
     connect: Duration,
 }
 
+/// Whether a client's reads record its agent, as every request does by default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Reads {
+    /// Each request records the agent and refreshes its `last_seen`.
+    #[default]
+    Recorded,
+    /// Each `GET` carries `Muster-Agent-Passive: true`, so it leaves the agent as it was:
+    /// for a view that reads as `<machine>:human` without making the human look present.
+    /// A write is sent as ever, and records the agent.
+    Passive,
+}
+
 /// A client of one `musterd`, acting as one agent.
 #[derive(Debug)]
 pub struct Client {
@@ -128,6 +140,8 @@ pub struct Client {
     kind: Option<AgentKind>,
     /// What started the agent, sent as `Muster-Agent-Launcher` and `Muster-Agent-Run`.
     launch: Launch,
+    /// Whether its reads leave the agent unrecorded (`Muster-Agent-Passive`).
+    reads: Reads,
     policy: Policy,
     /// Set once the server has refused a compressed body.
     send_plain: AtomicBool,
@@ -173,6 +187,7 @@ impl Client {
             identity,
             kind,
             launch: Launch::default(),
+            reads: Reads::Recorded,
             policy,
             send_plain: AtomicBool::new(false),
         }
@@ -183,6 +198,14 @@ impl Client {
     #[must_use]
     pub fn with_launch(mut self, launch: Launch) -> Self {
         self.launch = launch;
+        self
+    }
+
+    /// This client, its reads `reads`: [`Reads::Passive`] sends `Muster-Agent-Passive`
+    /// on every `GET`, and on nothing else.
+    #[must_use]
+    pub const fn with_reads(mut self, reads: Reads) -> Self {
+        self.reads = reads;
         self
     }
 
@@ -203,6 +226,7 @@ impl Client {
             identity: self.identity.clone(),
             kind: self.kind,
             launch: self.launch.clone(),
+            reads: self.reads,
             policy: Policy {
                 attempt: self.policy.attempt.saturating_add(extra),
                 deadline: self.policy.deadline.saturating_add(extra),
@@ -448,6 +472,9 @@ impl Client {
         }
         if let Some(run) = &self.launch.run {
             builder = builder.header(HEADER_AGENT_RUN, run.as_str());
+        }
+        if self.reads == Reads::Passive && matches!(request.method, Method::Get) {
+            builder = builder.header(HEADER_AGENT_PASSIVE, "true");
         }
         if let Some(key) = &request.key {
             // A Structured Field String, so quoted (IETF draft -09).
@@ -1346,6 +1373,32 @@ mod tests {
         assert_eq!(h("muster-agent-run"), Some("w-build-3"));
         assert_eq!(h("muster-cli-version"), Some(CLI_VERSION));
         assert_eq!(h("idempotency-key"), None);
+    }
+
+    #[test]
+    fn a_passive_client_marks_its_reads_passive_and_never_a_write() {
+        let server = TestServer::start(vec![ok(r#"{"a":1}"#), ok(r#"{"ok":true}"#)]);
+        let c = Client::with_policy(
+            server.url.clone(),
+            MachineToken::from_text_for_test(TOKEN),
+            "mac:human".parse().unwrap(),
+            Some(AgentKind::Human),
+            patient(),
+        )
+        .with_reads(Reads::Passive);
+        let _: serde_json::Value = c.read("/push", &[]).unwrap();
+        let _: serde_json::Value = c
+            .write(Method::Post, "/push", &serde_json::json!({"target": "rex"}))
+            .unwrap();
+        let seen = server.seen();
+        assert_eq!(seen.len(), 2);
+        let passive = |i: usize| seen[i].headers.get("muster-agent-passive").cloned();
+        assert_eq!(passive(0).as_deref(), Some("true"));
+        assert_eq!(passive(1), None, "a write is never passive");
+        // A client is recorded unless it says otherwise.
+        let server = TestServer::start(vec![ok(r#"{"a":1}"#)]);
+        let _: serde_json::Value = client(&server).read("/push", &[]).unwrap();
+        assert_eq!(server.seen()[0].headers.get("muster-agent-passive"), None);
     }
 
     #[test]

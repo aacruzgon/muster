@@ -2,7 +2,7 @@
   ✓ nothing needs you    7 working   ready 5   claimed 7   blocked 0   deferred 2   closed today 33   health ok    1st responder …
 
  Nothing needs you.                         │ AGENTS 7 · calm: one line each ────────────────────────────────────────────────────
- checked 17:42:06 · 2 s ago · polling /v1   │  ◑ first responder  not available yet · the API has no agents list
+ checked 17:42:06 · 2 s ago · polling /v1   │  ◑ first responder  mac:alancruz-ad · claude · active 1m ago
                                             │
  RECEIPT: WHAT WAS CHECKED ──────────────── │ ▌ ◑ mac:uwb-fw-ota                                                            2m
  ✓ 0 blocked on a person                    │ ▌   uwb-151  OTA image signing for anchor firmware
@@ -13,7 +13,7 @@
  ✓ answers 2 s old              polling /v1 │ ▌   34m progress local mode's socket dir: mode 700 check written
  ✓ push to you set · rex       GET /v1/push │ ───────────────────────────────────────────────────────────────────────────────────
  ✓ health watch subscribed     health_watch │   ◑ mac:pr71-audit                                                            9m
- – orchestrator active                      │     mus-96  audit PR #71 (D7: compression both ways)
+ ✓ first responder active · mac:alancruz-ad │     mus-96  audit PR #71 (D7: compression both ways)
                                             │     6m  finding zstd window over 8 MiB answered 413
  WHAT WOULD BREAK THE CALM ──────────────── │ ───────────────────────────────────────────────────────────────────────────────────
  · a worker blocks on a person              │   ◑ mac:r4-notifier                                                          11m
@@ -32,7 +32,7 @@
  17:20  claimed  mus-96 by mac:pr71-audit   │ ▏   mus-91  K12: neutral agent names (launcher, run)
  17:03  claimed  mus-95 by debian:codex-c4… │ ▏   9m  report opened PR #72; migration 0003 checked on 4.0.1
  16:54  claimed  mus-91 by debian:k12-agen… │ ───────────────────────────────────────────────────────────────────────────────────
- handled for you  not available yet         │  ready queue 5 · idle workers not available yet
+ handled for you  not available yet         │  ready queue 5 · idle workers 0
                                             │
  BOARD ──────────────────────────────────── │ HORIZON next 3 h ──────────────────────────────────────────────────────────────────
  gfs  141/160 closed                        │ 17:44  ○ uwb-151 lease ends

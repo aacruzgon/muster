@@ -66,7 +66,7 @@ use muster_core::{
     decide_renewal, transition,
 };
 use muster_store::{
-    AgentReport, ArchivableEvents, BlockRequest, ChangeSet, ClaimGranted, ClaimRequest,
+    AgentReport, AgentScope, ArchivableEvents, BlockRequest, ChangeSet, ClaimGranted, ClaimRequest,
     ClaimTarget, CloseRequest, DatabaseStatus, EditGuard, ExpiredLease, ExportSnapshot, Inbox,
     InboxQuery, Missing, NewNote, NewTask, PendingPush, PushBacklog, PushSettled, ReadyQuery,
     Renewed, Respond, SchemaVersion, SearchHit, Store, StoreError, StoreResult, StoredResponse,
@@ -2311,6 +2311,16 @@ impl Store for MemStore {
             }
         }
         Ok(retired)
+    }
+
+    async fn agents(&self, scope: AgentScope) -> StoreResult<Vec<Agent>> {
+        Ok(self
+            .lock()
+            .agents
+            .values()
+            .filter(|a| scope == AgentScope::WithRetired || a.retired_at.is_none())
+            .cloned()
+            .collect())
     }
 
     async fn touch_agent(&self, report: AgentReport<'_>, now: Timestamp) -> StoreResult<()> {

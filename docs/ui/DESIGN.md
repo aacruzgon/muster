@@ -4,7 +4,7 @@ A design for Muster's Phase 4 UI ([roadmap](../roadmap.md#phase-4-scale-and-conv
 
 The wireframes are in `svg/` (one per screen, linked from the table) and `png/` (each in the light and the dark theme, reduced to 64 colours). The page that showed them with their notes and the Python that drew them stayed in the design's working folder and are not in the repository. The research brief behind the principles is [`literature.md`](literature.md).
 
-**Built so far** (decided by the user on 2026-12-10, ahead of Phase 4; [roadmap U1](../roadmap.md#the-ui-early)): `crates/muster-ui` draws 01, 02 (with its cannot-vouch state), 08 and 11, read-only, in a pane and as PNGs. Your push target and unread notices are read as `<machine>:human`, at start and on `r`, without marking anything read. What the API can't give yet (agents, the first responder, metric history) is shown as "not available yet". The rest stays in Phase 4.
+**Built so far** (decided by the user on 2026-12-10, ahead of Phase 4; [roadmap U1](../roadmap.md#the-ui-early)): `crates/muster-ui` draws 01, 02 (with its cannot-vouch state), 08 and 11, read-only, in a pane and as PNGs. Your push target and unread notices are read as `<machine>:human` on every poll, as passive reads that don't make you look present, without marking anything read. The idle workers and the first responder come from `GET /v1/agents`. What the API can't give yet (metric history, who handled what) is shown as "not available yet". The rest stays in Phase 4.
 
 | # | Wireframe | Question it answers |
 | --- | --- | --- |
@@ -193,7 +193,7 @@ At 54 columns and with no images, the overview keeps its reading order and gets 
 The UI can be built on today's `/v1` for a small board, but several views need aggregates or history that would otherwise mean listing every task or keeping state in the client. In order of need:
 
 1. **Counts.** `GET /v1/counts?by=status,project,agent[&at=T]`: counts by display status (ready and waiting need the readiness rule, so the server should compute them) per project and per agent, and optionally as of a time for the debrief's then → now. The roadmap already names this.
-2. **Agents.** `GET /v1/agents`: each agent's kind, model, launcher, run, machine, push target, `last_seen`, retired flag, current claim and inbox position. Today there is no agents resource.
+2. **Agents.** `GET /v1/agents`: each agent's kind, model, launcher, run, machine, push target, `last_seen`, retired flag, current claim and inbox position. **Served in part** ([GitHub #225](https://github.com/aacruzgon/muster/issues/225)): every field but the push target and the inbox position, which stay the agent's own (item 6).
 3. **A project graph in one request.** `GET /v1/projects/{key}/graph?frontier=…&hops=2`: nodes and edges with display status and a downstream-open count (leverage), so the UI doesn't make 500 `/tasks/{id}/graph` calls. Layout stays in the client.
 4. **Events by time, across tasks.** `GET /v1/events?since=T&until=T[&project=…]`, paged in commit order, to rebuild any view at a past time and to build the debrief. The stream's resume (`Last-Event-ID`) covers the live tail.
 5. **Metric history.** `GET /v1/series?metric=…&range=24h&step=5m`, served from an extended version of the in-memory hour window (5-minute steps for 24 hours is 288 points per series, small against N9). Without it, the UI shows only the hour window and what it sampled while open.

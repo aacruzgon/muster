@@ -8,7 +8,7 @@ use ratatui_core::layout::Rect;
 use super::overview::UNREAD;
 use super::{
     Screen, calm_head, check_mark, chip, failing_lines, health_words, key_row, liveness, not_yet,
-    push_words, section, unread_words,
+    push_words, responder_words, section, unread_words,
 };
 use crate::canvas::{Canvas, Pen, Target};
 use crate::graphic::{Graphic, Tone};
@@ -170,7 +170,14 @@ fn agents(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16) -> u16 {
         y += 2;
     }
     let at = c.text(col.x, y, "first responder ", Pen::new(Ink::Fg3));
-    not_yet(c, at, y, col.end().saturating_sub(at), "");
+    let (responder, ink) = responder_words(m, true);
+    c.text_in(
+        at,
+        y,
+        &responder,
+        col.end().saturating_sub(at),
+        Pen::new(ink),
+    );
     y + 2
 }
 

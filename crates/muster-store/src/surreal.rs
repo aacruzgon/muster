@@ -2156,6 +2156,10 @@ impl Store for SurrealStore {
         crate::telemetry::observe("retire_agents", meta::retire_agents(self, before)).await
     }
 
+    async fn agents(&self, scope: crate::AgentScope) -> StoreResult<Vec<muster_core::Agent>> {
+        crate::telemetry::observe("agents", meta::agents(self, scope)).await
+    }
+
     async fn touch_agent(&self, report: AgentReport<'_>, now: Timestamp) -> StoreResult<()> {
         crate::telemetry::observe("touch_agent", meta::touch_agent(self, report, now)).await
     }
