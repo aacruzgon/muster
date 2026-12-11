@@ -41,7 +41,10 @@ use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{HeaderMap, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use muster_api::{HEADER_AGENT, HEADER_AGENT_KIND, HEADER_AGENT_MODEL, HEADER_AGENT_RUN};
+use muster_api::{
+    HEADER_AGENT, HEADER_AGENT_KIND, HEADER_AGENT_LAUNCHER, HEADER_AGENT_MODEL, HEADER_AGENT_RUN,
+    MAX_AGENT_LAUNCHER_LEN, MAX_AGENT_MODEL_LEN, MAX_AGENT_RUN_LEN,
+};
 use muster_core::{AgentId, AgentKind, ExitCode, Machine};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -737,7 +740,9 @@ pub struct Caller {
     pub kind: Option<AgentKind>,
     /// `Muster-Agent-Model`.
     pub model: Option<String>,
-    /// `Muster-Agent-Run`, the worker's `rex-agent` run.
+    /// `Muster-Agent-Launcher`, what started the agent.
+    pub launcher: Option<String>,
+    /// `Muster-Agent-Run`, the launcher's id for the agent's run.
     pub run: Option<String>,
 }
 
@@ -883,6 +888,13 @@ fn caller(
             .map(|value| value.to_str().map_err(|_| AuthError::MalformedHeader(name)))
             .transpose()
     };
+    // Free text that is stored with the agent: longer than its bound, it is refused, not cut.
+    let bounded = |name: &'static str, max: usize| -> Result<Option<String>, AuthError> {
+        match text(name)? {
+            Some(value) if value.len() > max => Err(AuthError::MalformedHeader(name)),
+            value => Ok(value.map(str::to_owned)),
+        }
+    };
     let agent = match text(HEADER_AGENT)? {
         Some(text) => {
             let agent: AgentId = text
@@ -909,8 +921,9 @@ fn caller(
         machine: Some(machine.clone()),
         agent,
         kind,
-        model: text(HEADER_AGENT_MODEL)?.map(str::to_owned),
-        run: text(HEADER_AGENT_RUN)?.map(str::to_owned),
+        model: bounded(HEADER_AGENT_MODEL, MAX_AGENT_MODEL_LEN)?,
+        launcher: bounded(HEADER_AGENT_LAUNCHER, MAX_AGENT_LAUNCHER_LEN)?,
+        run: bounded(HEADER_AGENT_RUN, MAX_AGENT_RUN_LEN)?,
     })
 }
 
@@ -940,6 +953,7 @@ pub async fn authenticate<W: WhoIs + 'static>(
                 agent: None,
                 kind: None,
                 model: None,
+                launcher: None,
                 run: None,
             });
         }
@@ -1309,6 +1323,7 @@ mod tests {
                 ("muster-agent", "mac:w-build-3"),
                 ("muster-agent-kind", "claude"),
                 ("muster-agent-model", "opus"),
+                ("muster-agent-launcher", "rex-agent"),
                 ("muster-agent-run", "d1"),
             ]),
             &mac,
@@ -1318,6 +1333,7 @@ mod tests {
         assert_eq!(ok.agent, Some("mac:w-build-3".parse().unwrap()));
         assert_eq!(ok.kind, Some(AgentKind::Claude));
         assert_eq!(ok.model.as_deref(), Some("opus"));
+        assert_eq!(ok.launcher.as_deref(), Some("rex-agent"));
         assert_eq!(ok.run.as_deref(), Some("d1"));
         assert_eq!(ok.machine, Some(mac.clone()));
 
@@ -1355,6 +1371,41 @@ mod tests {
             matches!(err, AuthError::MalformedHeader("Muster-Agent-Kind")),
             "{err:?}"
         );
+    }
+
+    #[test]
+    fn a_model_launcher_or_run_past_its_bound_is_bad_input_and_at_it_is_kept() {
+        let mac = machine("mac");
+        for (header, max) in [
+            ("Muster-Agent-Model", MAX_AGENT_MODEL_LEN),
+            ("Muster-Agent-Launcher", MAX_AGENT_LAUNCHER_LEN),
+            ("Muster-Agent-Run", MAX_AGENT_RUN_LEN),
+        ] {
+            let at = "r".repeat(max);
+            let ok = caller(
+                &headers(&[("muster-agent", "mac:w1"), (header, at.as_str())]),
+                &mac,
+                true,
+            )
+            .unwrap();
+            assert_eq!(
+                ok.model.or(ok.launcher).or(ok.run).as_deref(),
+                Some(at.as_str()),
+                "{header}"
+            );
+            let over = "r".repeat(max + 1);
+            let err = caller(
+                &headers(&[("muster-agent", "mac:w1"), (header, over.as_str())]),
+                &mac,
+                true,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, AuthError::MalformedHeader(h) if h == header),
+                "{header}: {err:?}"
+            );
+            assert_eq!(err.exit_code(), ExitCode::BadInput);
+        }
     }
 
     #[test]

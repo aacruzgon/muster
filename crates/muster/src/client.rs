@@ -31,8 +31,9 @@ use std::io::{ErrorKind, Read as _};
 use std::time::Instant;
 
 use muster_api::{
-    API_VERSION, HEADER_AGENT, HEADER_AGENT_KIND, HEADER_API_VERSION, HEADER_CLI_VERSION,
-    HEADER_IDEMPOTENCY_KEY, HEADER_MIN_CLI_VERSION, Method, Problem,
+    API_VERSION, HEADER_AGENT, HEADER_AGENT_KIND, HEADER_AGENT_LAUNCHER, HEADER_AGENT_RUN,
+    HEADER_API_VERSION, HEADER_CLI_VERSION, HEADER_IDEMPOTENCY_KEY, HEADER_MIN_CLI_VERSION, Method,
+    Problem,
 };
 use muster_core::{AgentId, AgentKind, ExitCode, IdempotencyKey};
 use serde::de::{DeserializeOwned, IgnoredAny};
@@ -40,7 +41,7 @@ use serde::{Deserialize, Serialize};
 use ureq::http;
 use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 
-use crate::config::{MachineToken, ServerUrl};
+use crate::config::{Launch, MachineToken, ServerUrl};
 
 /// This CLI's version, sent as `Muster-CLI-Version`.
 const CLI_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -125,6 +126,8 @@ pub struct Client {
     token: MachineToken,
     identity: AgentId,
     kind: Option<AgentKind>,
+    /// What started the agent, sent as `Muster-Agent-Launcher` and `Muster-Agent-Run`.
+    launch: Launch,
     policy: Policy,
     /// Set once the server has refused a compressed body.
     send_plain: AtomicBool,
@@ -169,9 +172,18 @@ impl Client {
             token,
             identity,
             kind,
+            launch: Launch::default(),
             policy,
             send_plain: AtomicBool::new(false),
         }
+    }
+
+    /// This client, naming `launch`'s launcher and run on every request: what started the
+    /// agent, which [`Launch::from_env`] reads from `MUSTER_LAUNCHER` and `MUSTER_RUN`.
+    #[must_use]
+    pub fn with_launch(mut self, launch: Launch) -> Self {
+        self.launch = launch;
+        self
     }
 
     /// The agent this client acts as.
@@ -190,6 +202,7 @@ impl Client {
             token: self.token.clone(),
             identity: self.identity.clone(),
             kind: self.kind,
+            launch: self.launch.clone(),
             policy: Policy {
                 attempt: self.policy.attempt.saturating_add(extra),
                 deadline: self.policy.deadline.saturating_add(extra),
@@ -430,6 +443,12 @@ impl Client {
         if let Some(kind) = self.kind.and_then(kind_text) {
             builder = builder.header(HEADER_AGENT_KIND, kind);
         }
+        if let Some(launcher) = &self.launch.launcher {
+            builder = builder.header(HEADER_AGENT_LAUNCHER, launcher.as_str());
+        }
+        if let Some(run) = &self.launch.run {
+            builder = builder.header(HEADER_AGENT_RUN, run.as_str());
+        }
         if let Some(key) = &request.key {
             // A Structured Field String, so quoted (IETF draft -09).
             builder = builder.header(HEADER_IDEMPOTENCY_KEY, format!("\"{key}\""));
@@ -554,6 +573,7 @@ const fn kind_text(kind: AgentKind) -> Option<&'static str> {
         AgentKind::Claude => Some("claude"),
         AgentKind::Codex => Some("codex"),
         AgentKind::Human => Some("human"),
+        AgentKind::Other => Some("other"),
         _ => None,
     }
 }
@@ -1301,7 +1321,11 @@ mod tests {
             "mac:w-build-3".parse().unwrap(),
             Some(AgentKind::Claude),
             patient(),
-        );
+        )
+        .with_launch(Launch {
+            launcher: Some("rex-agent".into()),
+            run: Some("w-build-3".into()),
+        });
         let got: serde_json::Value = c
             .read("/ready", &[("label", "a b&c"), ("limit", "20")])
             .unwrap();
@@ -1317,6 +1341,8 @@ mod tests {
         assert_eq!(h("authorization"), Some("Bearer machine-token-secret"));
         assert_eq!(h("muster-agent"), Some("mac:w-build-3"));
         assert_eq!(h("muster-agent-kind"), Some("claude"));
+        assert_eq!(h("muster-agent-launcher"), Some("rex-agent"));
+        assert_eq!(h("muster-agent-run"), Some("w-build-3"));
         assert_eq!(h("muster-cli-version"), Some(CLI_VERSION));
         assert_eq!(h("idempotency-key"), None);
     }

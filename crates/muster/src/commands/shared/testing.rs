@@ -270,6 +270,7 @@ impl Rig {
             xdg_cache_home: Some(self.home.path().join("cache")),
             project: env.project.clone(),
             claim,
+            ..Environment::default()
         };
         let work = self.work();
         let cache = self.cache();
@@ -310,6 +311,7 @@ impl Rig {
             xdg_cache_home: Some(self.home.path().join("cache")),
             project: env.project.clone(),
             claim: EnvClaim::new(env.task.clone(), env.token.clone()),
+            ..Environment::default()
         };
         let cli = Cli::parse_with_claim(["muster", "status"], &environment.claim).unwrap();
         let ctx = Context::load(&cli.globals, &environment).unwrap();

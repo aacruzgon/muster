@@ -7,7 +7,7 @@
 //! client, who is acting, how to print ([`Output`]) and the project's sources. Its arguments are the
 //! ones [`crate::cli`] declares.
 
-use muster_core::{AgentId, AgentKind, ProjectKey};
+use muster_core::{AgentId, ProjectKey};
 
 use crate::cli::{Cli, Command, Globals};
 use crate::client::Client;
@@ -74,12 +74,12 @@ impl Context {
         let settings = Settings::load(environment)?;
         let identity = agent_id(settings.machine, globals.agent.as_deref())
             .map_err(crate::config::ConfigError::BadAgent)?;
-        // With neither `--agent` nor `MUSTER_AGENT`, the agent is the human at the
-        // terminal; a named agent's kind isn't known to the CLI.
-        let kind = globals.agent.is_none().then_some(AgentKind::Human);
+        let kind = crate::config::agent_kind(&identity, environment)?;
+        let launch = crate::config::Launch::from_env(environment)?;
         Ok(Self {
             server: settings.server.clone(),
-            client: Client::new(settings.server, settings.token, identity, kind),
+            client: Client::new(settings.server, settings.token, identity, kind)
+                .with_launch(launch),
             output: if globals.json {
                 Output::Json
             } else {

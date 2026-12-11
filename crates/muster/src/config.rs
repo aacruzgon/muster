@@ -6,6 +6,9 @@
 //!   directory, as for any XDG program.
 //! - **The agent** is `<machine>:<name>`: the machine from the file, the name from
 //!   `--agent`, then `MUSTER_AGENT`, else `human`.
+//! - **The agent's kind, launcher and run** are `MUSTER_AGENT_KIND`, `MUSTER_LAUNCHER` and
+//!   `MUSTER_RUN`, which a launcher sets for the agent it starts; `<machine>:human` is always
+//!   `human` ([`agent_kind`], [`Launch`]).
 //! - **The project** is `--project`, then the current repo's mapping, then
 //!   `MUSTER_PROJECT`.
 //! - **The claim token** is `--token`, then `MUSTER_TOKEN`, but `MUSTER_TOKEN` only
@@ -19,7 +22,8 @@ use std::ffi::OsString;
 use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 
-use muster_core::{AgentId, ClaimToken, ExitCode, IdError, Machine, ProjectKey, TaskId};
+use muster_api::{MAX_AGENT_LAUNCHER_LEN, MAX_AGENT_RUN_LEN};
+use muster_core::{AgentId, AgentKind, ClaimToken, ExitCode, IdError, Machine, ProjectKey, TaskId};
 use serde::Deserialize;
 
 use crate::error::CliError;
@@ -41,6 +45,12 @@ pub struct Environment {
     pub project: Option<String>,
     /// `MUSTER_TASK` and `MUSTER_TOKEN`.
     pub claim: EnvClaim,
+    /// `MUSTER_AGENT_KIND`, as given.
+    pub agent_kind: Option<String>,
+    /// `MUSTER_LAUNCHER`, as given.
+    pub launcher: Option<String>,
+    /// `MUSTER_RUN`, as given.
+    pub run: Option<String>,
 }
 
 impl Environment {
@@ -60,6 +70,9 @@ impl Environment {
             xdg_cache_home: std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from),
             project: text("MUSTER_PROJECT"),
             claim: EnvClaim::new(text("MUSTER_TASK"), text("MUSTER_TOKEN")),
+            agent_kind: text("MUSTER_AGENT_KIND"),
+            launcher: text("MUSTER_LAUNCHER"),
+            run: text("MUSTER_RUN"),
         }
     }
 
@@ -459,6 +472,13 @@ pub enum ConfigError {
     /// The machine's and the agent's names don't make an agent id.
     #[error("the agent name isn't valid")]
     BadAgent(#[source] IdError),
+    /// `MUSTER_AGENT_KIND` names no kind the CLI knows.
+    #[error("MUSTER_AGENT_KIND {0:?} isn't claude, codex, human or other")]
+    BadAgentKind(String),
+    /// `MUSTER_LAUNCHER` or `MUSTER_RUN` holds what its request header can't carry: a
+    /// character outside printable ASCII, or more than its bound.
+    #[error("{0} must be at most {1} printable ASCII characters")]
+    BadLaunch(&'static str, usize),
     /// `MUSTER_PROJECT` isn't a project key.
     #[error("MUSTER_PROJECT isn't a project key")]
     BadProject(#[source] IdError),
@@ -489,6 +509,69 @@ impl ConfigError {
 /// `MUSTER_AGENT` first, so this is the machine's name and the name together.
 pub fn agent_id(machine: Machine, name: Option<&str>) -> Result<AgentId, IdError> {
     AgentId::new(machine, name.unwrap_or(HUMAN))
+}
+
+/// The kind the CLI sends for `agent` (docs/cli-and-api.md, "The HTTP API"): `human` for
+/// `<machine>:human`, the human at the terminal, whatever the environment says; otherwise
+/// `MUSTER_AGENT_KIND`, which a launcher sets, or none, and the server records `other`. An
+/// empty `MUSTER_AGENT_KIND` is unset.
+///
+/// # Errors
+/// [`ConfigError::BadAgentKind`] when `MUSTER_AGENT_KIND` names no kind.
+pub fn agent_kind(agent: &AgentId, env: &Environment) -> Result<Option<AgentKind>, ConfigError> {
+    if agent.name() == HUMAN {
+        return Ok(Some(AgentKind::Human));
+    }
+    match env.agent_kind.as_deref().filter(|k| !k.is_empty()) {
+        None => Ok(None),
+        Some("claude") => Ok(Some(AgentKind::Claude)),
+        Some("codex") => Ok(Some(AgentKind::Codex)),
+        Some("human") => Ok(Some(AgentKind::Human)),
+        Some("other") => Ok(Some(AgentKind::Other)),
+        Some(other) => Err(ConfigError::BadAgentKind(other.to_owned())),
+    }
+}
+
+/// What started the agent, as its launcher set it: `MUSTER_LAUNCHER` (`rex-agent`,
+/// `muster-run` or another launcher's own name) and `MUSTER_RUN` (the launcher's id for the
+/// run), sent as `Muster-Agent-Launcher` and `Muster-Agent-Run`. Both are free text; an empty
+/// one is unset.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Launch {
+    /// `MUSTER_LAUNCHER`.
+    pub launcher: Option<String>,
+    /// `MUSTER_RUN`.
+    pub run: Option<String>,
+}
+
+impl Launch {
+    /// The launcher and the run `env` gives.
+    ///
+    /// # Errors
+    /// [`ConfigError::BadLaunch`] when either holds a character outside printable ASCII,
+    /// which a header can't carry as text, or is longer than the server takes
+    /// ([`MAX_AGENT_LAUNCHER_LEN`], [`MAX_AGENT_RUN_LEN`]): sent, the server would refuse
+    /// every request.
+    pub fn from_env(env: &Environment) -> Result<Self, ConfigError> {
+        let text = |value: Option<&String>, name: &'static str, max: usize| match value
+            .map(String::as_str)
+            .filter(|v| !v.is_empty())
+        {
+            None => Ok(None),
+            Some(v) if v.len() <= max && v.chars().all(|c| matches!(c, ' '..='~')) => {
+                Ok(Some(v.to_owned()))
+            }
+            Some(_) => Err(ConfigError::BadLaunch(name, max)),
+        };
+        Ok(Self {
+            launcher: text(
+                env.launcher.as_ref(),
+                "MUSTER_LAUNCHER",
+                MAX_AGENT_LAUNCHER_LEN,
+            )?,
+            run: text(env.run.as_ref(), "MUSTER_RUN", MAX_AGENT_RUN_LEN)?,
+        })
+    }
 }
 
 /// The project, in the documented order: `--project`, then the current repo's mapping
@@ -577,6 +660,101 @@ mod tests {
             .token_for(&id("uwb-1"))
             .unwrap_err();
         assert!(!e.to_string().contains(TOKEN));
+    }
+
+    #[test]
+    fn the_human_is_human_and_a_named_agent_takes_its_kind_from_the_environment() {
+        let human: AgentId = "mac:human".parse().unwrap();
+        let worker: AgentId = "mac:w1".parse().unwrap();
+        let env = |kind: Option<&str>| Environment {
+            agent_kind: kind.map(str::to_owned),
+            ..Environment::default()
+        };
+        for kind in [None, Some("codex"), Some("robot")] {
+            assert_eq!(
+                agent_kind(&human, &env(kind)).unwrap(),
+                Some(AgentKind::Human),
+                "{kind:?}"
+            );
+        }
+        assert_eq!(agent_kind(&worker, &env(None)).unwrap(), None);
+        assert_eq!(agent_kind(&worker, &env(Some(""))).unwrap(), None);
+        for (text, kind) in [
+            ("claude", AgentKind::Claude),
+            ("codex", AgentKind::Codex),
+            ("human", AgentKind::Human),
+            ("other", AgentKind::Other),
+        ] {
+            assert_eq!(agent_kind(&worker, &env(Some(text))).unwrap(), Some(kind));
+        }
+        for bad in ["robot", "Claude", " codex"] {
+            let e = agent_kind(&worker, &env(Some(bad))).unwrap_err();
+            assert!(matches!(e, ConfigError::BadAgentKind(_)), "{bad:?}");
+            assert_eq!(e.exit_code(), ExitCode::BadInput);
+        }
+    }
+
+    #[test]
+    fn the_launcher_and_the_run_come_from_the_environment_as_printable_text() {
+        let env = |launcher: Option<&str>, run: Option<&str>| Environment {
+            launcher: launcher.map(str::to_owned),
+            run: run.map(str::to_owned),
+            ..Environment::default()
+        };
+        assert_eq!(
+            Launch::from_env(&env(None, None)).unwrap(),
+            Launch::default()
+        );
+        assert_eq!(
+            Launch::from_env(&env(Some(""), Some(""))).unwrap(),
+            Launch::default()
+        );
+        assert_eq!(
+            Launch::from_env(&env(Some("muster-run"), Some("0123456789abcdef"))).unwrap(),
+            Launch {
+                launcher: Some("muster-run".into()),
+                run: Some("0123456789abcdef".into()),
+            }
+        );
+        assert_eq!(
+            Launch::from_env(&env(Some("my launcher"), None))
+                .unwrap()
+                .launcher
+                .as_deref(),
+            Some("my launcher")
+        );
+        for (launcher, run, name) in [
+            (Some("rex\nagent"), None, "MUSTER_LAUNCHER"),
+            (None, Some("r\u{e9}sum\u{e9}"), "MUSTER_RUN"),
+            (Some("ok"), Some("tab\there"), "MUSTER_RUN"),
+        ] {
+            let e = Launch::from_env(&env(launcher, run)).unwrap_err();
+            assert!(
+                matches!(e, ConfigError::BadLaunch(n, _) if n == name),
+                "{e:?}"
+            );
+            assert_eq!(e.exit_code(), ExitCode::BadInput);
+        }
+        // Each is refused past the server's bound, and kept at it.
+        let launcher = "l".repeat(MAX_AGENT_LAUNCHER_LEN);
+        let run = "r".repeat(MAX_AGENT_RUN_LEN);
+        assert_eq!(
+            Launch::from_env(&env(Some(&launcher), Some(&run))).unwrap(),
+            Launch {
+                launcher: Some(launcher.clone()),
+                run: Some(run.clone()),
+            }
+        );
+        let e = Launch::from_env(&env(Some(&format!("{launcher}l")), None)).unwrap_err();
+        assert!(
+            matches!(e, ConfigError::BadLaunch("MUSTER_LAUNCHER", 128)),
+            "{e:?}"
+        );
+        let e = Launch::from_env(&env(None, Some(&format!("{run}r")))).unwrap_err();
+        assert!(
+            matches!(e, ConfigError::BadLaunch("MUSTER_RUN", 256)),
+            "{e:?}"
+        );
     }
 
     #[test]

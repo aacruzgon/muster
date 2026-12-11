@@ -88,6 +88,7 @@ impl Fixture {
             agent,
             kind: AgentKind::Claude,
             model: None,
+            launcher: None,
             run: None,
         };
         self.store

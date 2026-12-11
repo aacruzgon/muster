@@ -476,6 +476,7 @@ async fn an_agent_is_recorded_on_its_first_request_with_what_it_reports() {
             .agent("mac:w-build-3")
             .header("muster-agent-kind", "codex")
             .header("muster-agent-model", "gpt-5.6")
+            .header("muster-agent-launcher", "muster-run")
             .header("muster-agent-run", "run-7"),
     )
     .await
@@ -483,16 +484,24 @@ async fn an_agent_is_recorded_on_its_first_request_with_what_it_reports() {
     let recorded = app.store.agent(&"mac:w-build-3".parse().unwrap()).unwrap();
     assert_eq!(recorded.kind, muster_core::AgentKind::Codex);
     assert_eq!(recorded.model.as_deref(), Some("gpt-5.6"));
-    assert_eq!(recorded.rex_agent_run.as_deref(), Some("run-7"));
-    // A request that names no kind comes from a person or a script.
+    assert_eq!(recorded.launcher.as_deref(), Some("muster-run"));
+    assert_eq!(recorded.run.as_deref(), Some("run-7"));
+    let kind = |agent: &str| app.store.agent(&agent.parse().unwrap()).unwrap().kind;
+    // A named agent that names no kind is some other agent; only the unnamed agent at a
+    // terminal, `<machine>:human`, is a person.
     app.send(Req::get("/projects").agent("mac:someone")).await;
-    assert_eq!(
-        app.store
-            .agent(&"mac:someone".parse().unwrap())
-            .unwrap()
-            .kind,
-        muster_core::AgentKind::Human
-    );
+    assert_eq!(kind("mac:someone"), muster_core::AgentKind::Other);
+    app.send(Req::get("/projects").agent("mac:human")).await;
+    assert_eq!(kind("mac:human"), muster_core::AgentKind::Human);
+    // `other` is a kind a request may name.
+    app.send(
+        Req::get("/projects")
+            .agent("mac:bot")
+            .header("muster-agent-kind", "other"),
+    )
+    .await
+    .expect(StatusCode::OK);
+    assert_eq!(kind("mac:bot"), muster_core::AgentKind::Other);
 }
 
 #[tokio::test]
