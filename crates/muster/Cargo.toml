@@ -20,6 +20,7 @@ toml.workspace = true
 getrandom.workspace = true
 hex.workspace = true
 fastrand.workspace = true
+zstd.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 socket2.workspace = true
