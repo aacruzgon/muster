@@ -26,25 +26,25 @@ tools/rex-agent/install.sh --dry-run  # say what it would do
 
 It copies, keeping a file it replaces as `<file>.bak-<date>`; `--link` symlinks to the checkout instead. Run it again after pulling to update. `~/.local/bin` must be on `PATH`. To install on several machines, run it on each from the same commit; each keeps its own settings.
 
-Rex for Mac runs config actions with a bare `PATH`, so `agents.lua` and `muster.lua` name `~/.local/bin/rex-agent` by absolute path; change `agents.rex_agent` after the `require` if it lives elsewhere.
+Rex for Mac runs config actions with a bare `PATH`, so `agents.lua` and `muster.lua` name `~/.local/bin/rex-agent` by absolute path; change `agents.rex_agent` after the `require` if it lives elsewhere. With that `PATH`, `python3` may be macOS's own 3.9, which can't read TOML: if you use `agents.lua`, write your settings as `config.json` (below), which every Python reads.
 
 ## Settings
 
 `rex-agent` works without any: worktrees go inside the repo (`<repo>/.claude/worktrees/<name>`), share folders under `~/.claude/rex-agent/share`, there are no other machines, the `deep`, `build` and `quick` presets apply, and a worker without `--effort` or a preset runs at Claude Code's default effort.
 
-To change them, write `~/.config/rex-agent/config.toml` from [`config.example.toml`](config.example.toml). TOML needs Python 3.11 or later (`tomllib`); macOS's own `/usr/bin/python3` is 3.9, so with it, or install Homebrew's `python3` first on `PATH`, write the same keys as JSON in `~/.config/rex-agent/config.json`:
+To change them, write `~/.config/rex-agent/config.toml` from [`config.example.toml`](config.example.toml). TOML needs Python 3.11 or later (`tomllib`). macOS's own `/usr/bin/python3` is 3.9: either put a newer `python3` (Homebrew's) first on `PATH`, or write the same keys as JSON in `~/.config/rex-agent/config.json`:
 
 ```json
 {"worktree_root": "/Volumes/Work/worktrees", "model_effort": {"haiku": "xhigh", "sonnet": "high"}}
 ```
 
-`rex-agent config` prints the settings in force and the file they came from. `REX_AGENT_CONFIG=<file>` names another file, for one command or a test; a worker spawned with it set reads the same file. A file that doesn't parse, or a setting of the wrong type, stops every command with what to fix.
+`rex-agent config` prints the settings in force, the file they came from, and any key in it that this version doesn't know (`ignored`: a typo there is not an error, so check it after editing). `REX_AGENT_CONFIG=<file>` names another file, for one command or a test; a worker spawned with it set reads the same file. A file that doesn't parse, or a setting of the wrong type, stops every command with what to fix, apart from the worker guard hook, which keeps refusing what it refuses.
 
 | Setting | Default | What |
 | --- | --- | --- |
 | `worktree_root` | `""`: in the repo | Where `spawn --worktree` puts worktrees, as `<root>/<repo folder>/<name>`. A root under `/Volumes/` is used only while that volume is mounted. `REX_AGENT_WORKTREE_ROOT` overrides it |
 | `share_root` | `""` | Share folders' root: else `<worktree_root>/.agent-share` when that is set, else `~/.claude/rex-agent/share`. `REX_AGENT_SHARE` overrides it |
-| `seed_builds` | `false` | Copy a sibling worktree's build output into a new one with Worktrunk (`wt step copy-ignored`; `brew install worktrunk`) |
+| `seed_builds` | `false` | Copy a sibling worktree's build output into a new one with Worktrunk (`wt step copy-ignored`; `brew install worktrunk`). It copies every ignored file, `.env` files included |
 | `model_effort` | `{}` | Effort when `--effort` isn't given and the preset has none, by part of the model's name |
 | `roles` | the three presets | `[roles.NAME]` changes a preset's `model`, `effort` or `use`, or adds one |
 | `self`, `hosts` | the hostname, none | This machine's name and the others', reached over SSH with key auth, for `HOST:NAME` addresses and `--host`. Without `hosts`, `~/.config/rex-agent/hosts.json` is read if present |

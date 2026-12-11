@@ -175,6 +175,44 @@ effort = "max"
         self.assertEqual(out["in_force"]["worktrees"], "<repo>/.claude/worktrees/<name>")
         self.assertEqual(sorted(out["in_force"]["roles"]), ["build", "deep", "quick"])
 
+    def run_script(self, *args, stdin="", **env):
+        e = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", **env)
+        return subprocess.run([sys.executable, SCRIPT] + list(args), input=stdin,
+                              capture_output=True, text=True, env=e)
+
+    def test_the_worker_guard_blocks_even_with_a_broken_config(self):
+        # Exit 2 blocks a tool call; exit 1 is a hook error, and Claude Code runs the command
+        # anyway. A broken or missing config must not turn the guard off.
+        run = os.path.join(self.home, "run")
+        os.makedirs(run)
+        kill = json.dumps({"tool_name": "Bash", "tool_input": {"command": "pkill -f claude"},
+                           "cwd": self.home})
+        self.write("config.toml", 'seed_builds = "yes"\n')
+        p = self.run_script("hook", "guard", stdin=kill, REX_AGENT_RUN=run)
+        self.assertEqual(p.returncode, 2, p.stderr)
+        p = self.run_script("hook", "guard", stdin=kill, REX_AGENT_RUN=run,
+                            REX_AGENT_CONFIG=os.path.join(self.home, "missing.toml"))
+        self.assertEqual(p.returncode, 2, p.stderr)
+
+    def test_an_unknown_role_is_refused_before_anything_is_started(self):
+        runs = os.path.join(self.home, "runs-home")
+        p = self.run_script("spawn", "--role", "nope", "-", REX_AGENT_HOME=runs)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("--role must be one of build, deep, quick", p.stderr)
+        self.assertFalse(os.path.exists(os.path.join(runs, "runs")))
+
+    def test_a_named_config_is_passed_on_as_an_absolute_path(self):
+        self.assertEqual(self.ra.config_env(), [])
+        path = self.write("config.json", "{}")
+        os.environ["REX_AGENT_CONFIG"] = "~/.config/rex-agent/config.json"
+        self.assertEqual(self.ra.config_env(), ["REX_AGENT_CONFIG=" + path])
+
+    def test_the_config_command_lists_unknown_keys(self):
+        self.write("config.json", json.dumps({"worktree-root": "/x", "seed_builds": False}))
+        out = json.loads(self.run_script("config").stdout)
+        self.assertEqual(out["ignored"], ["worktree-root"])
+        self.assertEqual(out["settings"]["worktree_root"], "")
+
 
 if __name__ == "__main__":
     unittest.main()

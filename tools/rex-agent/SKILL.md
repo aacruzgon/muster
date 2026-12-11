@@ -548,7 +548,8 @@ another file (a spawn passes it on to the worker).
 | `build_dirs`, `build_dir_roots` | unset | `rex-agent build-dirs` |
 
 A file that doesn't parse, or a setting of the wrong type, stops every command with what to
-fix. Accounts stay in `~/.config/rex-agent/accounts.toml` (see Quota).
+fix (the worker guard hook still refuses what it refuses). A key the script doesn't know is
+left out, not refused: `rex-agent config` lists it under `ignored`. Accounts stay in `~/.config/rex-agent/accounts.toml` (see Quota).
 
 ## Troubleshooting
 

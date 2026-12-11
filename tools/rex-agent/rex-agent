@@ -119,7 +119,7 @@ CONFIG_DEFAULTS = {
     "self": "",              # this machine's host name for HOST:NAME ("": hosts.json, else hostname)
     "hosts": None,           # {"NAME": {"ssh": "user@host"}} (None: hosts.json's)
 }
-_CONFIG = []  # (path or None, the settings in force), once read
+_CONFIG = []  # (path or None, the settings in force, the file's unknown keys), once read
 
 
 def config_file():
@@ -201,8 +201,16 @@ def config():
             die("%s: %s" % (path, "; ".join(errs)))
     cfg = dict(CONFIG_DEFAULTS)
     cfg.update({k: v for k, v in raw.items() if k in CONFIG_DEFAULTS})
-    _CONFIG[:] = [path, cfg]
+    _CONFIG[:] = [path, cfg, sorted(k for k in raw if k not in CONFIG_DEFAULTS)]
     return cfg
+
+
+def config_env():
+    """["REX_AGENT_CONFIG=<absolute path>"] for a spawned worker when REX_AGENT_CONFIG names the
+    settings, the path as config_file() reads it (~ expanded); else []."""
+    if not os.environ.get("REX_AGENT_CONFIG"):
+        return []
+    return ["REX_AGENT_CONFIG=" + os.path.abspath(config_file())]
 
 
 def roles():
@@ -2087,6 +2095,11 @@ def worktree_refusal(a, cwd, name):
 
 
 def cmd_spawn(a):
+    # --role is checked here, not by argparse: choices built from the config would make every
+    # command read it, so a broken file would stop the worker guard hook too (exit 1, which
+    # Claude Code takes as "allow").
+    if a.role and a.role not in roles():
+        die("--role must be one of %s (see `rex-agent models`)" % ", ".join(sorted(roles())))
     session = a.session or os.environ.get("REX_SESSION")
     if not session and os.environ.get("REX_BLOCK"):
         me_rex = rex("whoami", "--json", check=False)
@@ -2360,8 +2373,7 @@ def _spawn(a, session, name, d, task, cwd, agent, label, acct, acct_env, model, 
         inner.append("REX_AGENT_SHARE_DIR=" + share)
     if agent == "agy":
         inner.append("REX_AGENT_AGY_HOOKS=" + meta["agy_hooks_dir"])
-    if os.environ.get("REX_AGENT_CONFIG"):  # the worker's hooks read the same settings
-        inner.append("REX_AGENT_CONFIG=" + os.path.abspath(os.environ["REX_AGENT_CONFIG"]))
+    inner += config_env()  # the worker's hooks read the same settings
     inner += acct_env  # CLAUDE_CONFIG_DIR / CODEX_HOME / HOME (agy) for a non-default account
     inner += cmd
     meta["launch"] = inner[:-prompt_tail]  # without the first prompt: what `revive` resumes with
@@ -4134,6 +4146,8 @@ def cmd_config(a):
     me, hosts = hosts_config()
     wt = worktree_root()
     out = {"file": _CONFIG[0], "settings": cfg,
+           # Keys this version doesn't know (a typo, or a newer version's): left out, not refused.
+           "ignored": _CONFIG[2],
            "in_force": {"worktrees": (os.path.join(wt, "<repo>", "<name>") if wt
                                       else "<repo>/.claude/worktrees/<name>"),
                         "share": share_root(), "self": me, "hosts": hosts,
@@ -5901,8 +5915,9 @@ def main():
     s.add_argument("--direction", default="right", choices=["right", "left", "above", "below"])
     s.add_argument("--block", "-b", help="pane to split beside (default $REX_BLOCK)")
     s.add_argument("--session", "-s", help="Rex session (default $REX_SESSION)")
-    s.add_argument("--role", choices=sorted(roles()),
-                   help="use-case preset: model + effort (see `rex-agent models`)")
+    s.add_argument("--role", metavar="ROLE",
+                   help="use-case preset: model + effort, deep, build, quick or one the config "
+                        "adds (see `rex-agent models`)")
     s.add_argument("--model", help="opus, sonnet, haiku, fable or a full model id (Codex: -m)")
     s.add_argument("--effort", choices=list(EFFORTS),
                    help="reasoning effort (Codex: model_reasoning_effort, up to xhigh)")
