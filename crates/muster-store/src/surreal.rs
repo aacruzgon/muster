@@ -2820,7 +2820,7 @@ pub(crate) mod tests {
             let _ = migrate::migrate(&conn).await.unwrap();
             let raw = raw_conn(&conn);
             raw.run(Stmt::new(
-                "CREATE schema_migration:5 SET name = '0005_future', applied_at = time::now()",
+                "CREATE schema_migration:6 SET name = '0006_future', applied_at = time::now()",
             ))
             .await
             .unwrap();
@@ -2831,14 +2831,14 @@ pub(crate) mod tests {
                 matches!(
                     refusal(&e),
                     migrate::WrongSchemaVersion::Newer {
-                        database: crate::SchemaVersion(5),
-                        binary: crate::SchemaVersion(4),
+                        database: crate::SchemaVersion(6),
+                        binary: crate::SchemaVersion(5),
                     }
                 ),
                 "{e:?}"
             );
             raw.run(Stmt::new(
-                "DELETE schema_migration:5; UPDATE schema_migration:1 SET name = '0001_other'",
+                "DELETE schema_migration:6; UPDATE schema_migration:1 SET name = '0001_other'",
             ))
             .await
             .unwrap();
@@ -3324,7 +3324,8 @@ pub(crate) mod tests {
                     "0001_init",
                     "0002_task_status_first",
                     "0003_event_archive",
-                    "0004_notices"
+                    "0004_notices",
+                    "0005_agents"
                 ]
             );
             let denied = conn

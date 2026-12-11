@@ -105,6 +105,7 @@ async fn seen(store: &SurrealStore, who: &str) {
                 agent: &who,
                 kind: AgentKind::Claude,
                 model: None,
+                launcher: None,
                 run: None,
             },
             Timestamp::now(),

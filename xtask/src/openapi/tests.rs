@@ -293,6 +293,7 @@ fn every_operation_needs_the_machine_token_and_names_its_agent() {
         for optional in [
             "Muster-Agent-Kind",
             "Muster-Agent-Model",
+            "Muster-Agent-Launcher",
             "Muster-Agent-Run",
             "Muster-CLI-Version",
         ] {
@@ -300,6 +301,19 @@ fn every_operation_needs_the_machine_token_and_names_its_agent() {
         }
         // OpenAPI ignores a header parameter of this name: the security scheme says it.
         assert!(!headers.contains_key("Authorization"), "{id}");
+    }
+}
+
+#[test]
+fn the_model_launcher_and_run_headers_carry_the_servers_bounds() {
+    let document = document();
+    let parameters = &document["components"]["parameters"];
+    for (name, max) in [
+        ("Muster-Agent-Model", muster_api::MAX_AGENT_MODEL_LEN),
+        ("Muster-Agent-Launcher", muster_api::MAX_AGENT_LAUNCHER_LEN),
+        ("Muster-Agent-Run", muster_api::MAX_AGENT_RUN_LEN),
+    ] {
+        assert_eq!(parameters[name]["schema"]["maxLength"], max, "{name}");
     }
 }
 

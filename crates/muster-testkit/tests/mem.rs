@@ -3042,6 +3042,7 @@ async fn unread_notices_are_counted_up_to_a_limit() {
                 agent: &deep,
                 kind: AgentKind::Claude,
                 model: None,
+                launcher: None,
                 run: None,
             },
             Timestamp::UNIX_EPOCH,
@@ -3353,6 +3354,7 @@ async fn agents_are_recorded_once_refreshed_each_minute_and_retired_when_unseen(
                         agent: &a,
                         kind: AgentKind::Claude,
                         model,
+                        launcher: Some("rex-agent"),
                         run: Some("run-1"),
                     },
                     at,
@@ -3365,6 +3367,8 @@ async fn agents_are_recorded_once_refreshed_each_minute_and_retired_when_unseen(
     let first = fx.store.agent(&a).unwrap();
     assert_eq!((first.first_seen, first.last_seen), (t0(), t0()));
     assert_eq!(first.model.as_deref(), Some("opus"));
+    assert_eq!(first.launcher.as_deref(), Some("rex-agent"));
+    assert_eq!(first.run.as_deref(), Some("run-1"));
     touch(t0() + secs(30), Some("sonnet")).await;
     assert_eq!(
         fx.store.agent(&a).unwrap().last_seen,

@@ -256,7 +256,8 @@ DEFINE FIELD IF NOT EXISTS run      ON agent TYPE option<string>;  -- the launch
 ```
 
 - The migration sets `launcher = 'rex-agent'` and copies `rex_agent_run` into `run` on each row that has one, then unsets `rex_agent_run` on every row and removes its definition, as the notices migration does for a subscription's `address`, and for the same reason: a row that still held an undeclared field would make a later export fail to import.
-- `kind` only widens, so every stored value still fits. Whether 4.0's compatibility level still asks for a named migration for a widened literal type is unchecked; K12 checks it on 4.0.1, with rows in the table.
+- `kind` only widens, so every stored value still fits, and 4.0's compatibility level asks for no named migration: checked on 4.0.1 with rows in the table, the `ALTER` starts a check of the stored kinds, which finishes with no failure and lists `kind` as guaranteed.
+- Stored kinds are left as they are. An agent recorded as `human` because it sent no kind, as every named agent was before K12, is recorded as `other`, or as the kind its launcher now sends, at its next request after `last_seen`'s minute.
 - An agent's kind is sent in a request header and shown in no response, so it isn't one of `/v1`'s growing sets ([Versioning](versioning.md#cli-and-server-compatibility)).
 
 ## Database guards

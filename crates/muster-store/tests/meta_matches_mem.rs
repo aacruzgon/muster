@@ -243,7 +243,8 @@ async fn apply<S: Store>(store: &S, c: &WriteContext, step: &Step) -> String {
                 agent: &id,
                 kind: AgentKind::Claude,
                 model: model.as_deref(),
-                run: None,
+                launcher: model.as_ref().map(|_| "rex-agent"),
+                run: model.as_deref(),
             };
             format!(
                 "{:?}",
@@ -263,7 +264,7 @@ async fn apply<S: Store>(store: &S, c: &WriteContext, step: &Step) -> String {
 async fn surreal_agents(server: &ScratchServer) -> Vec<String> {
     let rows = server
         .sql(
-            "SELECT VALUE [record::id(id)[0], record::id(id)[1], kind, model, rex_agent_run, \
+            "SELECT VALUE [record::id(id)[0], record::id(id)[1], kind, model, launcher, run, \
              first_seen, last_seen, retired_at != NONE] FROM agent;",
         )
         .await
@@ -277,13 +278,14 @@ async fn surreal_agents(server: &ScratchServer) -> Vec<String> {
             let id = format!("{}:{}", r[0].as_str().unwrap(), r[1].as_str().unwrap());
             let time = |v: &serde_json::Value| v.as_str().unwrap().parse::<Timestamp>().unwrap();
             format!(
-                "{id} {} {:?} {:?} {} {} {}",
+                "{id} {} {:?} {:?} {:?} {} {} {}",
                 r[2].as_str().unwrap(),
                 r[3].as_str(),
                 r[4].as_str(),
-                time(&r[5]),
+                r[5].as_str(),
                 time(&r[6]),
-                r[7].as_bool().unwrap()
+                time(&r[7]),
+                r[8].as_bool().unwrap()
             )
         })
         .collect();
@@ -297,11 +299,12 @@ fn mem_agents(mem: &MemStore) -> Vec<String> {
         .filter_map(|id| mem.agent(&id.parse().unwrap()))
         .map(|a| {
             format!(
-                "{} {} {:?} {:?} {} {} {}",
+                "{} {} {:?} {:?} {:?} {} {} {}",
                 a.id,
                 serde_json::to_value(a.kind).unwrap().as_str().unwrap(),
                 a.model.as_deref(),
-                a.rex_agent_run.as_deref(),
+                a.launcher.as_deref(),
+                a.run.as_deref(),
                 a.first_seen,
                 a.last_seen,
                 a.retired_at.is_some()

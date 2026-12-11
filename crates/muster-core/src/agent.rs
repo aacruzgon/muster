@@ -16,6 +16,8 @@ pub enum AgentKind {
     Codex,
     /// You, at a terminal.
     Human,
+    /// Any other agent: a named agent that sends no kind is recorded as one.
+    Other,
 }
 
 /// An agent as recorded on its first request.
@@ -27,8 +29,11 @@ pub struct Agent {
     pub kind: AgentKind,
     /// The model it runs, as it reported it.
     pub model: Option<String>,
-    /// Its `rex-agent` run name, when it is a worker.
-    pub rex_agent_run: Option<String>,
+    /// What started it, as it reported it: `rex-agent`, `muster-run` or another launcher's
+    /// own name.
+    pub launcher: Option<String>,
+    /// The launcher's id for the run, such as a `rex-agent` run's name.
+    pub run: Option<String>,
     /// Its first request.
     pub first_seen: Timestamp,
     /// Its latest request, updated at most every [`Agent::LAST_SEEN_EVERY`].

@@ -447,7 +447,9 @@ pub struct AgentReport<'a> {
     pub kind: AgentKind,
     /// The model it runs, if it says.
     pub model: Option<&'a str>,
-    /// Its `rex-agent` run, for a worker.
+    /// What started it (`Muster-Agent-Launcher`), if it says.
+    pub launcher: Option<&'a str>,
+    /// The launcher's id for its run (`Muster-Agent-Run`), if it says.
     pub run: Option<&'a str>,
 }
 

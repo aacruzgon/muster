@@ -2653,6 +2653,38 @@ fn assert_spec_completeness(rec: &CoverageRecorder) {
 
 // ---- Cross-Cutting Auth, Precondition, Busy, and Version Header Contracts -----------
 
+/// A model, a launcher or a run past its bound (`muster_api::MAX_AGENT_MODEL_LEN`,
+/// `MAX_AGENT_LAUNCHER_LEN`, `MAX_AGENT_RUN_LEN`) -> 422 (code 1), as the document's
+/// `maxLength` says.
+#[tokio::test]
+async fn a_model_launcher_or_run_past_its_bound_conforms_to_problem_contract() {
+    let srv = LiveServer::start().await;
+    let long_model = "m".repeat(muster_api::MAX_AGENT_MODEL_LEN + 1);
+    srv.check(
+        "listTasks",
+        Req::get("/v1/tasks").header("muster-agent-model", &long_model),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        None,
+    )
+    .await;
+    let long_launcher = "l".repeat(muster_api::MAX_AGENT_LAUNCHER_LEN + 1);
+    srv.check(
+        "listTasks",
+        Req::get("/v1/tasks").header("muster-agent-launcher", &long_launcher),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        None,
+    )
+    .await;
+    let long_run = "r".repeat(muster_api::MAX_AGENT_RUN_LEN + 1);
+    srv.check(
+        "listTasks",
+        Req::get("/v1/tasks").header("muster-agent-run", &long_run),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        None,
+    )
+    .await;
+}
+
 #[tokio::test]
 async fn auth_and_agent_header_errors_conform_to_problem_contract() {
     let srv = LiveServer::start().await;

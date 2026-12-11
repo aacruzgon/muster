@@ -970,6 +970,8 @@ fn report<'a>(
         agent,
         kind,
         model,
+        // A run is a launcher's: these tests' runs are `muster run`'s.
+        launcher: run.map(|_| "muster-run"),
         run,
     }
 }
@@ -979,7 +981,7 @@ async fn record_of(server: &ScratchServer, id: &AgentId) -> Value {
     one(
         server,
         &format!(
-            "SELECT kind, model, rex_agent_run AS run, first_seen, last_seen, retired_at \
+            "SELECT kind, model, launcher, run, first_seen, last_seen, retired_at \
              FROM ONLY agent:['{}', '{}'];",
             id.machine(),
             id.name()
@@ -1010,6 +1012,7 @@ fn an_agent_is_recorded_on_its_first_request_and_refreshed_at_most_every_minute(
         let seen = record_of(&server, &id).await;
         assert_eq!(seen["kind"], "claude");
         assert_eq!(seen["model"], "opus");
+        assert_eq!(seen["launcher"], "muster-run");
         assert_eq!(seen["run"], "s6");
         assert_eq!(instant(&seen, "first_seen"), first);
         assert_eq!(instant(&seen, "last_seen"), first);
@@ -1036,7 +1039,10 @@ fn an_agent_is_recorded_on_its_first_request_and_refreshed_at_most_every_minute(
             .unwrap();
         let seen = record_of(&server, &id).await;
         assert_eq!(seen["kind"], "codex");
-        assert!(seen["model"].is_null() && seen["run"].is_null(), "{seen}");
+        assert!(
+            seen["model"].is_null() && seen["launcher"].is_null() && seen["run"].is_null(),
+            "{seen}"
+        );
         assert_eq!(instant(&seen, "first_seen"), first);
         assert_eq!(instant(&seen, "last_seen"), next);
         assert_eq!(

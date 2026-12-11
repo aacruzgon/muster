@@ -2306,7 +2306,8 @@ impl Store for MemStore {
                         id: report.agent.clone(),
                         kind: report.kind,
                         model: report.model.map(str::to_owned),
-                        rex_agent_run: report.run.map(str::to_owned),
+                        launcher: report.launcher.map(str::to_owned),
+                        run: report.run.map(str::to_owned),
                         first_seen: now,
                         last_seen: now,
                         retired_at: None,
@@ -2317,7 +2318,8 @@ impl Store for MemStore {
                 agent.last_seen = now;
                 agent.kind = report.kind;
                 agent.model = report.model.map(str::to_owned);
-                agent.rex_agent_run = report.run.map(str::to_owned);
+                agent.launcher = report.launcher.map(str::to_owned);
+                agent.run = report.run.map(str::to_owned);
                 agent.retired_at = None;
             }
             Some(_) => {}
