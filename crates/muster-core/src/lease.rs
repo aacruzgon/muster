@@ -21,6 +21,18 @@ pub struct LeasePolicy {
     pub renew_every: SignedDuration,
     /// How often the reaper releases expired leases.
     pub reaper_interval: SignedDuration,
+    /// How much lease is left when the holder gets a `lease_expiring` notice; one renewal
+    /// interval when absent ([`LeasePolicy::warn_before`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warn_before: Option<SignedDuration>,
+}
+
+impl LeasePolicy {
+    /// How much lease is left when the holder is warned: `warn_before` as configured, or
+    /// one renewal interval (docs/notices.md, "Notice kinds").
+    pub fn warn_before(&self) -> SignedDuration {
+        self.warn_before.unwrap_or(self.renew_every)
+    }
 }
 
 impl Default for LeasePolicy {
@@ -29,6 +41,7 @@ impl Default for LeasePolicy {
             lease: SignedDuration::from_mins(15),
             renew_every: SignedDuration::from_mins(5),
             reaper_interval: SignedDuration::from_secs(30),
+            warn_before: None,
         }
     }
 }

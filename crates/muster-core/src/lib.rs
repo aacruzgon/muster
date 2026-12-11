@@ -11,6 +11,7 @@ mod lifecycle;
 mod link;
 mod note;
 mod notice;
+mod notify;
 mod project;
 mod readiness;
 mod remote;
@@ -39,6 +40,11 @@ pub use note::{Note, NoteKind};
 pub use notice::{
     HealthChange, HealthLevel, HolderOnly, INBOX_PAGE, InboxWait, InboxWaitError, NewNotice,
     Notice, NoticeKind, NoticeNumber, NoticeShape, PushTarget, PushTargetError, WebhookName,
+};
+pub use notify::{
+    EventFacts, PushBatch, deferral_source, event_notices, event_source, lease_expiring,
+    lease_source, lease_warning_due, ready_notices, revision_source, snapshot_blocked_on,
+    snapshot_holder, subscribers, summary,
 };
 pub use project::{Project, ProjectName, ProjectNameError, RepoMatch};
 pub use readiness::{NotReady, Readiness, ReadinessFacts, assess};
