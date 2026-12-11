@@ -9,6 +9,15 @@ This repository's own deployment runs the server on a Debian PC, with agents on 
 - [Documentation](docs/README.md), starting with the [overview](docs/overview.md)
 - [Rust house style](docs/development/rust-style.md) and [audit procedure](docs/development/audit.md)
 
+## Agent skills
+
+Two [Claude Code skills](https://code.claude.com/docs/en/skills) ship in `.claude/skills/`, and Claude Code loads them for any session in this repository:
+
+- [`muster`](.claude/skills/muster/SKILL.md), for any agent that uses Muster: the CLI, what to do on each exit code, the worker's and the orchestrator's loops, and working without Rex. It links only to its own folder and to the docs on GitHub, so it works outside this repository.
+- [`muster-dev`](.claude/skills/muster-dev/SKILL.md), for working on Muster itself: checks and CI, pull requests, labels, audits and merges, scratch servers, deploys and known traps.
+
+To give agents in other repositories the `muster` skill, link it into your personal skills from a checkout: `ln -s "$PWD/.claude/skills/muster" ~/.claude/skills/muster`. A `git pull` then updates it.
+
 ## Workspace
 
 | Crate | Role |

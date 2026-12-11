@@ -1,0 +1,132 @@
+# Checks, pull requests, audits and merges
+
+The rules are in [Pull requests and CI](../../../../docs/development/pull-requests.md) and the
+[audit procedure](../../../../docs/development/audit.md); this page is what to do, in order.
+
+## Checks
+
+CI ([`ci.yml`](../../../../.github/workflows/ci.yml)) runs on every pull request, drafts
+included, and on every push to `main`, on three sandboxed self-hosted runners on the PC.
+A new push cancels the pull request's older run. A label change starts no run.
+
+| Job | Runs | Required |
+| --- | --- | --- |
+| `check` | fmt, clippy `-D warnings`, the tests with SurrealDB 4.0.1 and `MUSTER_REQUIRE_SURREAL=1`, the backup tests, `cargo doc -D warnings` | yes |
+| `deny` | `cargo deny` | yes |
+| `links` | every relative link and anchor in the Markdown (lychee, offline) | yes |
+| `openapi` | `openapi.yaml` is what the code generates, is 3.2.0, and oasdiff finds no break in `/v1` | yes |
+
+`audit`, the auditor's commit status, is the fifth required check.
+
+**Heavy checks run in CI, not on the Mac.** The 18 GiB Mac froze under parallel workers'
+builds (2026-12-10), so the user's rule is:
+
+- locally: `cargo fmt --all --check`, and targeted tests of what you changed,
+  `mac-cargo-lock cargo test -p <crate> <filter>`;
+- never locally: workspace-wide `cargo test`, `cargo clippy`, `cargo doc`, `cargo deny`.
+
+`mac-cargo-lock` (`~/.local/bin` on this deployment's Mac, not in the repo) holds one of two
+shared build slots for the command, and sets line-tables-only debug info, unpacked split debug
+info and `CARGO_BUILD_JOBS=6` unless you set them. It waits for a free slot.
+
+On the PC, `CARGO_BUILD_JOBS=8` and one workspace build at a time: check
+`pgrep -af 'cargo (test|build|clippy)'` first.
+
+Nothing in a pull request's CI runs on macOS; the Mac's build is checked by the targeted tests
+you run there and by the nightly Mac VM run ([Nightly](../../../../docs/development/pull-requests.md#nightly-and-weekly-results)).
+Without a PR, `gh workflow run ci.yml --ref agent/<name>` runs CI on a branch.
+
+**Reading CI:**
+
+```sh
+gh pr checks <n>                                   # the required checks on the head
+gh run list --branch agent/<name> --limit 5        # every run on the branch
+gh run view <run-id> --log-failed                  # only the failing steps' logs
+```
+
+## Tests
+
+Server, store and fault tests run against real SurrealDB 4.0.1, never a mock
+([Testing](../../../../docs/testing.md)): `muster-testkit`'s `ScratchServer` starts a throwaway
+`surreal start` on a free port of Muster's block, 23000 to 24499, with production's
+namespace, users and flags, and removes it on drop. It finds the binary through
+`MUSTER_SURREAL_BIN`, then `surreal` on `PATH`; with none, a test that needs one is skipped
+unless `MUSTER_REQUIRE_SURREAL=1`. On this deployment's Mac the binary is
+`~/.local/opt/muster/surreal-4.0.1`, on the PC `~/.local/opt/surreal-4.0.1/surreal`.
+
+`T0`'s `MemStore` lets server and CLI tests run without a database; nothing about atomicity is
+tested on it. Follow the [test rules](../../../../docs/development/rust-style.md#tests): a negative
+test proves its stimulus arrived, a race test proves its contenders overlapped.
+
+## Opening the pull request
+
+```sh
+git push origin HEAD:agent/<name>
+gh pr create --draft --base main --title "<type>(<scope>): <summary>" --body-file <file> \
+  --label "type: <type>" --label "lane: <lane>" --label "phase: <n>" \
+  --label "audit: needed" --label "agent: claude"
+```
+
+The body follows [`.github/pull_request_template.md`](../../../../.github/pull_request_template.md)
+(**Task:**, What and why, Checks, Notes for the auditor). The title becomes the merge commit's
+subject on `main`. Write long text to a file and pass `--body-file`: `rex-agent`'s guard hook
+refuses a command whose text mentions a push to `main` or `gh pr merge`, a heredoc included.
+
+When the work is done and CI is green: finish the body, then `gh pr ready <n>`.
+
+## Labels
+
+From [Labels](../../../../docs/development/pull-requests.md#labels) and `.github/labels.tsv`:
+
+- one `type:`, matching the title's type;
+- the task's `phase:` and, for a lane task, its `lane:`;
+- **`contract`** for a change to a shared contract (core types, the `Store` trait, the API).
+  A contract task (a `K` row of the roadmap) carries `contract` and **no** `lane:` label;
+- `audit: needed` at opening (the auditor moves it to `audit: changes` or `audit: passed`);
+- the worker's `agent: claude`, `agent: codex` or `agent: agy`;
+- **`breaking`** for anything that breaks `/v1`, the schema or the CLI's JSON. Until Gate 3 it
+  also lets the PR break `/v1` through CI: `openapi` shows oasdiff's findings as warnings and
+  passes. `openapi` reads the label when it runs, so **after adding or removing `breaking` on a
+  PR whose CI already ran, rerun `openapi` by hand** once the run has finished, with the three
+  commands in [Pull requests and CI](../../../../docs/development/pull-requests.md#ci).
+  Without the rerun, a PR that still breaks `/v1` with the label removed keeps its passing
+  `openapi`;
+- `decision` for work that waits on the user.
+
+## Audit and merge
+
+**The audit** ([procedure](../../../../docs/development/audit.md)) is done by a separate Claude
+worker, usually `deep`, never the author and never a Codex or agy worker. It reruns the checks,
+reads every changed line against the docs, writes missing tests, pushes fixes (each with a test
+that fails first) to the PR's branch, comments its report (`gh pr comment <n> --body-file`), and
+sets the status on the head it audited:
+
+```sh
+gh api repos/aacruzgon/muster/statuses/"$(gh pr view <n> --json headRefOid -q .headRefOid)" \
+  -f state=success -f context=audit -f description="<auditor>: no must-fix findings"
+```
+
+`failure` and `audit: changes` if a must-fix finding remains. A status belongs to one commit:
+**any later push (an author's fix, a merge of `main`, `gh pr update-branch`) needs a re-audit**,
+usually a short one of what changed. Only auditors set `audit`; the orchestrator never does.
+
+**The merge rule.** The orchestrator merges, one PR at a time, when all of these hold:
+
+1. every CI run on the head is `success` or `skipped`: none failed, cancelled or in progress
+   (`gh run list --commit <sha>`); never judge by the newest run alone;
+2. `gh pr checks <n>` shows `check`, `deny`, `links` and `openapi` passing;
+3. `audit` is `success` on the current head, created by the account, not by
+   `github-actions[bot]`, and the auditor's report is on the PR:
+
+   ```sh
+   gh api repos/aacruzgon/muster/commits/<head sha>/statuses \
+     --jq '.[] | select(.context == "audit") | [.state, .creator.login, .description] | @tsv'
+   ```
+
+4. no must-fix finding is open, and nothing in the report is a decision for the user (if one
+   is, ask the user first).
+
+Then `gh pr merge <n> --merge` (a merge commit; never squash), watch `main`'s CI, and close the
+task (`rex-agent close NAME --done`, or `muster close ID --force --report -` if nobody holds it).
+Before the day's first merge, read the [nightly results](../../../../docs/development/pull-requests.md#nightly-and-weekly-results).
+A red `main` is fixed before anything else merges.
