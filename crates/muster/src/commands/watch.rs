@@ -1,11 +1,12 @@
-//! `muster watch [--notice K] [--until DATE]` / `--off`: subscribe the calling agent to a
-//! project's notices, or to every project's, or remove that subscription
-//! (docs/notices.md, "Who is told").
+//! `muster watch [--notice K] [--until DATE]` / `--off` / `--show`: subscribe the calling
+//! agent to a project's notices, or to every project's, remove that subscription, or show
+//! the agent's subscriptions (docs/notices.md, "Who is told").
 //!
 //! The project is found as for `ready`: with none given and no repository mapped, the
-//! subscription is for every project. `--until` is read as `defer`'s.
+//! subscription is for every project. `--until` is read as `defer`'s. `--show` lists every
+//! subscription the agent has, whatever the project, and reads no project.
 
-use muster_api::{Growing, Method, SubscribeBody, SubscriptionView};
+use muster_api::{Growing, Method, SubscribeBody, SubscriptionList, SubscriptionView};
 use muster_core::NoticeKind;
 
 use super::Context;
@@ -39,11 +40,39 @@ fn scope(view: &SubscriptionView) -> String {
         .map_or_else(|| "every project".to_owned(), ToString::to_string)
 }
 
+/// `watching <scope> for <kinds>[ until <time>]`, as a subscription is printed.
+fn describe(out: &mut dyn std::io::Write, view: &SubscriptionView) -> std::io::Result<()> {
+    let kinds: Vec<String> = view
+        .notices
+        .iter()
+        .map(|k| match k {
+            Growing::Known(k) => k.to_string(),
+            Growing::Unknown(name) => format!("{name} (unknown)"),
+        })
+        .collect();
+    write!(out, "watching {} for {}", scope(view), kinds.join(", "))?;
+    if let Some(at) = view.expires_at {
+        write!(out, " until {at}")?;
+    }
+    writeln!(out)
+}
+
 pub(super) fn execute(
     ctx: &Context,
     args: &WatchArgs,
     host: &mut Host<'_>,
 ) -> Result<(), CliError> {
+    if args.show {
+        let list: SubscriptionList = ctx.client.read("/subscriptions", &[])?;
+        return host.emit(ctx.output, &list, |out| {
+            if list.subscriptions.is_empty() {
+                return writeln!(out, "{} watches nothing", ctx.agent());
+            }
+            list.subscriptions
+                .iter()
+                .try_for_each(|view| describe(out, view))
+        });
+    }
     let project = shared::optional_project(ctx, host)?;
     if args.off {
         let query: Vec<(&str, &str)> = project
@@ -69,26 +98,12 @@ pub(super) fn execute(
         expires_at,
     };
     let view: SubscriptionView = shared::post(ctx, "/subscriptions", &body)?;
-    host.emit(ctx.output, &view, |out| {
-        let kinds: Vec<String> = view
-            .notices
-            .iter()
-            .map(|k| match k {
-                Growing::Known(k) => k.to_string(),
-                Growing::Unknown(name) => format!("{name} (unknown)"),
-            })
-            .collect();
-        write!(out, "watching {} for {}", scope(&view), kinds.join(", "))?;
-        if let Some(at) = view.expires_at {
-            write!(out, " until {at}")?;
-        }
-        writeln!(out)
-    })
+    host.emit(ctx.output, &view, |out| describe(out, &view))
 }
 
 #[cfg(test)]
 mod tests {
-    use muster_api::{Growing, SubscriptionView};
+    use muster_api::{Growing, SubscriptionList, SubscriptionView};
     use muster_core::{ExitCode, NoticeKind};
 
     use crate::commands::shared::testing::{Env, Rig};
@@ -136,6 +151,60 @@ mod tests {
         // Removing one that isn't there changes nothing, and is no error.
         let out = rig.run(&["watch", "--off"]);
         assert_eq!(out.out(), "stopped watching every project\n");
+    }
+
+    #[test]
+    fn show_lists_the_callers_own_subscriptions_and_changes_nothing() {
+        let rig = Rig::new();
+        rig.add_project("uwb");
+        let none: SubscriptionList = rig
+            .run(&["--json", "--agent", "orch", "watch", "--show"])
+            .json();
+        assert!(none.subscriptions.is_empty());
+        assert_eq!(
+            rig.run(&["--agent", "orch", "watch", "--show"]).out(),
+            "mac:orch watches nothing\n"
+        );
+        rig.run(&["--agent", "orch", "--project", "uwb", "watch"]);
+        rig.run(&[
+            "--agent",
+            "orch",
+            "watch",
+            "--notice",
+            "health",
+            "--until",
+            "2027-01-01",
+        ]);
+        rig.run(&[
+            "--agent",
+            "w-1",
+            "--project",
+            "uwb",
+            "watch",
+            "--notice",
+            "claimed",
+        ]);
+        // Every project's first, then each project's; never another agent's. A project
+        // given, or not found, changes nothing: `--show` lists them all.
+        let shown = rig.run(&["--agent", "orch", "--project", "nope", "watch", "--show"]);
+        assert_eq!(
+            shown.out(),
+            "watching every project for health until 2027-01-01T00:00:00Z\n\
+             watching uwb for ready, blocked, closed, expired\n"
+        );
+        let list: SubscriptionList = rig
+            .run(&["--json", "--agent", "orch", "watch", "--show"])
+            .json();
+        assert_eq!(list.subscriptions.len(), 2);
+        assert!(
+            list.subscriptions
+                .iter()
+                .all(|s| s.agent.to_string() == "mac:orch")
+        );
+        assert_eq!(
+            list.subscriptions[1].project.as_ref().unwrap().to_string(),
+            "uwb"
+        );
     }
 
     #[test]

@@ -2429,6 +2429,45 @@ async fn exercise_subscriptions(srv: &LiveServer, rec: &mut CoverageRecorder) {
         Some(rec),
     )
     .await;
+    // The caller's own subscriptions: every project's first, then by project; never another
+    // agent's.
+    let listed = srv
+        .check(
+            "listSubscriptions",
+            Req::get("/v1/subscriptions").agent("mac:watcher"),
+            StatusCode::OK,
+            Some(rec),
+        )
+        .await;
+    let listed = listed.json();
+    let listed = listed["subscriptions"].as_array().unwrap();
+    assert_eq!(listed.len(), 2, "{listed:?}");
+    assert!(listed[0].get("project").is_none(), "{listed:?}");
+    assert_eq!(listed[1]["project"], "uwb");
+    assert!(listed.iter().all(|s| s["agent"] == "mac:watcher"));
+    let others = srv
+        .check(
+            "listSubscriptions",
+            Req::get("/v1/subscriptions").agent("mac:someone-else"),
+            StatusCode::OK,
+            Some(rec),
+        )
+        .await;
+    assert_eq!(others.json(), json!({"subscriptions": []}));
+    srv.check(
+        "listSubscriptions",
+        Req::get("/v1/subscriptions").no_token(),
+        StatusCode::UNAUTHORIZED,
+        Some(rec),
+    )
+    .await;
+    srv.check(
+        "listSubscriptions",
+        Req::get("/v1/subscriptions?project=uwb"),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        Some(rec),
+    )
+    .await;
     // A body can't name another agent, nor a kind only a claim's holder is sent.
     for refused in [
         json!({"address": "mac:other"}),
@@ -2531,7 +2570,7 @@ async fn exercise_unimplemented_error_paths(
 /// The inbox, the push target and the stream (R4), each with its 2xx and its refusals.
 async fn exercise_notices(srv: &LiveServer, rec: &mut CoverageRecorder) {
     // 30–34. The inbox, the push target and the stream (R4).
-    let notices: [(&str, Req, StatusCode); 8] = [
+    let notices: [(&str, Req, StatusCode); 9] = [
         (
             "listInbox",
             Req::get("/v1/inbox?after=0&wait=1s"),
@@ -2563,6 +2602,14 @@ async fn exercise_notices(srv: &LiveServer, rec: &mut CoverageRecorder) {
             StatusCode::OK,
         ),
         ("getPush", Req::get("/v1/push"), StatusCode::OK),
+        // Set only if unset: the caller has `rex`, so it is kept and answered.
+        (
+            "setPush",
+            Req::post("/v1/push")
+                .key(srv.fresh_key())
+                .json(&json!({"target": "rex", "if_unset": true})),
+            StatusCode::OK,
+        ),
         (
             "setPush",
             Req::post("/v1/push")
@@ -3598,6 +3645,56 @@ async fn mark_inbox_read_returns_200_inbox_position() {
         None,
     )
     .await;
+}
+
+#[tokio::test]
+async fn list_subscriptions_returns_200_subscription_list() {
+    let srv = LiveServer::start().await;
+    srv.check(
+        "listSubscriptions",
+        Req::get("/v1/subscriptions"),
+        StatusCode::OK,
+        None,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn set_push_if_unset_keeps_the_target_in_force() {
+    let srv = LiveServer::start().await;
+    let set = |body: serde_json::Value| {
+        Req::post("/v1/push")
+            .key(srv.fresh_key())
+            .agent("mac:orch")
+            .json(&body)
+    };
+    let first = srv
+        .check(
+            "setPush",
+            set(json!({"target": "rex", "if_unset": true})),
+            StatusCode::OK,
+            None,
+        )
+        .await;
+    assert_eq!(first.json(), json!({"target": "rex"}));
+    let kept = srv
+        .check(
+            "setPush",
+            set(json!({"target": "webhook:nowhere", "if_unset": true})),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            None,
+        )
+        .await;
+    assert_eq!(kept.json()["code"], 1);
+    let shown = srv
+        .check(
+            "getPush",
+            Req::get("/v1/push").agent("mac:orch"),
+            StatusCode::OK,
+            None,
+        )
+        .await;
+    assert_eq!(shown.json(), json!({"target": "rex"}));
 }
 
 #[tokio::test]

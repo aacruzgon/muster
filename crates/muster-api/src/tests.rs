@@ -732,6 +732,13 @@ fn every_response() -> Vec<(&'static str, Value, Reader)> {
             reread::<SubscriptionView>,
         ),
         (
+            "SubscriptionList",
+            v(&SubscriptionList {
+                subscriptions: vec![subscription.clone()],
+            }),
+            reread::<SubscriptionList>,
+        ),
+        (
             "ImportReport",
             v(&ImportReport {
                 tasks: 2,
@@ -1711,6 +1718,24 @@ fn a_push_body_takes_rex_or_a_named_webhook_and_its_view_reads_a_newer_adapter()
             "{target}"
         );
     }
+    // `if_unset` is optional and false when absent, and is written only when true, so a
+    // plain set reads as it did before it existed.
+    let plain: PushBody = serde_json::from_value(json!({"target": "rex"})).unwrap();
+    assert!(!plain.if_unset);
+    assert_eq!(
+        serde_json::to_value(&plain).unwrap(),
+        json!({"target": "rex"})
+    );
+    let guarded: PushBody =
+        serde_json::from_value(json!({"target": "rex", "if_unset": true})).unwrap();
+    assert!(guarded.if_unset);
+    assert_eq!(
+        serde_json::to_value(&guarded).unwrap(),
+        json!({"target": "rex", "if_unset": true})
+    );
+    assert!(
+        serde_json::from_value::<PushBody>(json!({"target": "rex", "if_unset": "yes"})).is_err()
+    );
     // No target is no push: `muster push --off` prints `{}`.
     let cleared: PushView = serde_json::from_value(json!({})).unwrap();
     assert_eq!(cleared.target, None);

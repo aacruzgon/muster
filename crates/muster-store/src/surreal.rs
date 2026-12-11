@@ -2092,6 +2092,19 @@ impl Store for SurrealStore {
         crate::telemetry::observe("set_push", notice::set_push(self, ctx, target, respond)).await
     }
 
+    async fn set_push_if_unset(
+        &self,
+        ctx: &WriteContext,
+        target: muster_core::PushTarget,
+        respond: Respond<'_, Option<muster_core::PushTarget>>,
+    ) -> StoreResult<Written<Option<muster_core::PushTarget>>> {
+        crate::telemetry::observe(
+            "set_push_if_unset",
+            notice::set_push_if_unset(self, ctx, target, respond),
+        )
+        .await
+    }
+
     async fn push_target(
         &self,
         agent: &muster_core::AgentId,

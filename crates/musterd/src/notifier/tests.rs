@@ -348,6 +348,14 @@ impl Store for Hooked {
     ) -> StoreResult<Written<Option<PushTarget>>> {
         self.inner.set_push(ctx, target, respond).await
     }
+    async fn set_push_if_unset(
+        &self,
+        ctx: &WriteContext,
+        target: PushTarget,
+        respond: Respond<'_, Option<PushTarget>>,
+    ) -> StoreResult<Written<Option<PushTarget>>> {
+        self.inner.set_push_if_unset(ctx, target, respond).await
+    }
     async fn push_target(&self, agent: &AgentId) -> StoreResult<Option<PushTarget>> {
         self.inner.push_target(agent).await
     }

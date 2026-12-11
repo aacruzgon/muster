@@ -2171,6 +2171,23 @@ impl Store for MemStore {
         })
     }
 
+    async fn set_push_if_unset(
+        &self,
+        ctx: &WriteContext,
+        target: PushTarget,
+        respond: Respond<'_, Option<PushTarget>>,
+    ) -> StoreResult<Written<Option<PushTarget>>> {
+        self.write(ctx, respond, |tx| {
+            Ok(Some(
+                tx.st
+                    .push
+                    .entry(ctx.agent.clone())
+                    .or_insert(target)
+                    .clone(),
+            ))
+        })
+    }
+
     async fn push_target(&self, agent: &AgentId) -> StoreResult<Option<PushTarget>> {
         Ok(self.lock().push.get(agent).cloned())
     }

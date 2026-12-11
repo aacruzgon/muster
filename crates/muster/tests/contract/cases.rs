@@ -187,6 +187,16 @@ cases! {
         r.run(&["--json", "--agent", "w-1", "push", "rex"]);
         r.run(&["--json", "--agent", "w-1", "push", "--show"])
     }
+    push_if_unset: "push-if-unset", "push", 0, |r| {
+        r.run(&["--json", "--agent", "w-1", "push", "rex", "--if-unset"])
+    }
+    watch_show: "watch-show", "watch-show", 0, |r| {
+        r.add_project("uwb");
+        r.run(&["--json", "--agent", "orch", "--project", "uwb", "watch"]);
+        r.run(&["--json", "--agent", "orch", "watch", "--notice", "health",
+                "--until", "2027-01-01"]);
+        r.run(&["--json", "--agent", "orch", "watch", "--show"])
+    }
     project_add: "project-add", "project-add", 0, |r| {
         r.run(&["--json", "project", "add", "uwb", "--name", "UWB"])
     }

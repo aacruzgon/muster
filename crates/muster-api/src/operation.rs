@@ -287,6 +287,14 @@ pub const OPERATIONS: &[Operation] = &[
         Some("SubscriptionView"),
     ),
     op(
+        "listSubscriptions",
+        Get,
+        "/subscriptions",
+        "watch --show",
+        None,
+        Some("SubscriptionList"),
+    ),
+    op(
         "unsubscribe",
         Delete,
         "/subscriptions",

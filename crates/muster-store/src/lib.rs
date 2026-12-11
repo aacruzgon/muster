@@ -1267,6 +1267,19 @@ pub trait Store: Send + Sync {
         target: Option<PushTarget>,
         respond: Respond<'_, Option<PushTarget>>,
     ) -> impl Future<Output = StoreResult<Written<Option<PushTarget>>>> + Send;
+    /// Sets the calling agent's push target to `target` only if it has none, checking and
+    /// setting in one transaction, and returns the target in force afterwards: `target`
+    /// when it had none, else the one it had, unchanged (`POST /v1/push` with `if_unset`,
+    /// docs/notices.md, "Push adapters"). So a target another request sets at the same
+    /// moment is never overwritten: whichever commits second finds it. None only for an
+    /// agent the store hasn't seen, which `set_push` doesn't set either. Whether a
+    /// webhook's name is one `musterd.toml` defines is `musterd`'s to check, before this.
+    fn set_push_if_unset(
+        &self,
+        ctx: &WriteContext,
+        target: PushTarget,
+        respond: Respond<'_, Option<PushTarget>>,
+    ) -> impl Future<Output = StoreResult<Written<Option<PushTarget>>>> + Send;
     /// An agent's push target; none when it has none, or the store hasn't seen it.
     fn push_target(
         &self,

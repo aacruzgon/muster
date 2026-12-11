@@ -14,7 +14,9 @@ use utoipa::{IntoParams, ToSchema};
 use crate::Growing;
 use crate::body::ImportFormat;
 use crate::schema;
-use crate::view::{HistoryView, LinkView, NoteView, NoticeView, ProjectView, TaskView};
+use crate::view::{
+    HistoryView, LinkView, NoteView, NoticeView, ProjectView, SubscriptionView, TaskView,
+};
 
 /// `GET /v1/ready`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, IntoParams)]
@@ -162,8 +164,9 @@ pub struct InboxPosition {
     pub read: NoticeNumber,
 }
 
-/// `POST /v1/push`'s answer, and what `muster push --off` prints: the calling agent's
-/// push target, absent when its notices only wait in its inbox.
+/// `GET` and `POST /v1/push`'s answer, and what `muster push --off` prints: the calling
+/// agent's push target, absent when its notices only wait in its inbox. After a `POST` with
+/// `if_unset`, it is the target in force, which may be one the agent had already.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct PushView {
     /// `rex` or `webhook:<name>`; absent for none.
@@ -299,6 +302,16 @@ pub struct RenewResponse {
 pub struct ProjectList {
     /// Every project.
     pub projects: Vec<ProjectView>,
+}
+
+/// `GET /v1/subscriptions` (`muster watch --show`): the calling agent's own live
+/// subscriptions, never another agent's, the subscription to every project first, then by
+/// project.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct SubscriptionList {
+    /// Each subscription: its project (none for every project), the notices it wants and
+    /// when it lapses.
+    pub subscriptions: Vec<SubscriptionView>,
 }
 
 /// `POST /v1/import`.

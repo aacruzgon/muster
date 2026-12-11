@@ -101,6 +101,7 @@ fn handler<S: Store + 'static>(op: &Operation) -> MethodRouter<AppState<S>> {
         "addProject" => bind(op.method, projects::add::<S>),
         "mapRepo" => bind(op.method, projects::map_repo::<S>),
         "subscribe" => bind(op.method, projects::subscribe::<S>),
+        "listSubscriptions" => bind(op.method, projects::list_subscriptions::<S>),
         "unsubscribe" => bind(op.method, projects::unsubscribe::<S>),
         "listInbox" => bind(op.method, notices::list_inbox::<S>),
         "markInboxRead" => bind(op.method, notices::mark_inbox_read::<S>),

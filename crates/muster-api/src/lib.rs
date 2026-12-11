@@ -20,8 +20,8 @@ pub use response::{
     CheckLevel, CheckResult, ClaimResponse, DoctorCheck, DoctorReport, EventPage, EventsParams,
     ExportLine, Graph, GraphParams, ImportParams, ImportReport, InboxPage, InboxParams,
     InboxPosition, ListParams, NoticeBatch, ProjectList, PushView, ReadyParams, RenewResponse,
-    SearchHitView, SearchParams, SearchResults, ServerStatus, ShowParams, StreamItem, TaskDetail,
-    TaskList, UnsubscribeParams,
+    SearchHitView, SearchParams, SearchResults, ServerStatus, ShowParams, StreamItem,
+    SubscriptionList, TaskDetail, TaskList, UnsubscribeParams,
 };
 pub use view::{
     ActorView, BlockedView, ClaimView, HealthView, HistoryView, LastClaimView, LinkView, NoteView,
@@ -118,6 +118,7 @@ pub const OPENAPI_VERSION: &str = "3.2.0";
     ClaimResponse,
     RenewResponse,
     ProjectList,
+    SubscriptionList,
     ImportReport,
     ExportLine,
     ServerStatus,

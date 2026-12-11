@@ -327,6 +327,14 @@ impl Store for StatusOnly {
     ) -> StoreResult<Written<Option<muster_core::PushTarget>>> {
         self.other()
     }
+    async fn set_push_if_unset(
+        &self,
+        _: &WriteContext,
+        _: muster_core::PushTarget,
+        _: Respond<'_, Option<muster_core::PushTarget>>,
+    ) -> StoreResult<Written<Option<muster_core::PushTarget>>> {
+        self.other()
+    }
     async fn push_target(&self, _: &AgentId) -> StoreResult<Option<muster_core::PushTarget>> {
         self.other()
     }
