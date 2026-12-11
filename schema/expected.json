@@ -36,7 +36,7 @@
       "fields": {
         "first_seen": "DEFINE FIELD first_seen ON agent TYPE datetime PERMISSIONS FULL",
         "inbox_read": "DEFINE FIELD inbox_read ON agent TYPE int DEFAULT 0 PERMISSIONS FULL",
-        "kind": "DEFINE FIELD kind ON agent TYPE 'claude' | 'codex' | 'human' | 'other' PERMISSIONS FULL",
+        "kind": "DEFINE FIELD kind ON agent TYPE 'claude' | 'codex' | 'agy' | 'human' | 'other' PERMISSIONS FULL",
         "last_seen": "DEFINE FIELD last_seen ON agent TYPE datetime PERMISSIONS FULL",
         "launcher": "DEFINE FIELD launcher ON agent TYPE none | string PERMISSIONS FULL",
         "model": "DEFINE FIELD model ON agent TYPE none | string PERMISSIONS FULL",

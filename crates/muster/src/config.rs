@@ -473,7 +473,7 @@ pub enum ConfigError {
     #[error("the agent name isn't valid")]
     BadAgent(#[source] IdError),
     /// `MUSTER_AGENT_KIND` names no kind the CLI knows.
-    #[error("MUSTER_AGENT_KIND {0:?} isn't claude, codex, human or other")]
+    #[error("MUSTER_AGENT_KIND {0:?} isn't claude, codex, agy, human or other")]
     BadAgentKind(String),
     /// `MUSTER_LAUNCHER` or `MUSTER_RUN` holds what its request header can't carry: a
     /// character outside printable ASCII, or more than its bound.
@@ -526,6 +526,7 @@ pub fn agent_kind(agent: &AgentId, env: &Environment) -> Result<Option<AgentKind
         None => Ok(None),
         Some("claude") => Ok(Some(AgentKind::Claude)),
         Some("codex") => Ok(Some(AgentKind::Codex)),
+        Some("agy") => Ok(Some(AgentKind::Agy)),
         Some("human") => Ok(Some(AgentKind::Human)),
         Some("other") => Ok(Some(AgentKind::Other)),
         Some(other) => Err(ConfigError::BadAgentKind(other.to_owned())),
@@ -682,12 +683,13 @@ mod tests {
         for (text, kind) in [
             ("claude", AgentKind::Claude),
             ("codex", AgentKind::Codex),
+            ("agy", AgentKind::Agy),
             ("human", AgentKind::Human),
             ("other", AgentKind::Other),
         ] {
             assert_eq!(agent_kind(&worker, &env(Some(text))).unwrap(), Some(kind));
         }
-        for bad in ["robot", "Claude", " codex"] {
+        for bad in ["robot", "Claude", " codex", "antigravity", "AGY"] {
             let e = agent_kind(&worker, &env(Some(bad))).unwrap_err();
             assert!(matches!(e, ConfigError::BadAgentKind(_)), "{bad:?}");
             assert_eq!(e.exit_code(), ExitCode::BadInput);

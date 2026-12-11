@@ -49,7 +49,7 @@ pub const HEADER_IDEMPOTENCY_KEY: &str = "Idempotency-Key";
 /// Request header naming the agent, `machine:name`, whose machine must be the
 /// token's. The CLI takes the name from `--agent`, then `MUSTER_AGENT`, then `human`.
 pub const HEADER_AGENT: &str = "Muster-Agent";
-/// Request header carrying the agent's kind: `claude`, `codex`, `human` or `other`. An
+/// Request header carrying the agent's kind: `claude`, `codex`, `agy`, `human` or `other`. An
 /// agent that sends none is recorded as `human` if its name is `human`, else as `other`.
 pub const HEADER_AGENT_KIND: &str = "Muster-Agent-Kind";
 /// Request header carrying the model the agent runs, if it reports one. Free text, at most

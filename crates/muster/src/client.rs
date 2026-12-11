@@ -572,6 +572,7 @@ const fn kind_text(kind: AgentKind) -> Option<&'static str> {
     match kind {
         AgentKind::Claude => Some("claude"),
         AgentKind::Codex => Some("codex"),
+        AgentKind::Agy => Some("agy"),
         AgentKind::Human => Some("human"),
         AgentKind::Other => Some("other"),
         _ => None,

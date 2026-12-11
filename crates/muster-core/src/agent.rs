@@ -14,6 +14,8 @@ pub enum AgentKind {
     Claude,
     /// A Codex session or worker.
     Codex,
+    /// An Antigravity (`agy`) session or worker.
+    Agy,
     /// You, at a terminal.
     Human,
     /// Any other agent: a named agent that sends no kind is recorded as one.

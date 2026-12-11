@@ -502,6 +502,15 @@ async fn an_agent_is_recorded_on_its_first_request_with_what_it_reports() {
     .await
     .expect(StatusCode::OK);
     assert_eq!(kind("mac:bot"), muster_core::AgentKind::Other);
+    // So is `agy`, an Antigravity worker.
+    app.send(
+        Req::get("/projects")
+            .agent("mac:a1")
+            .header("muster-agent-kind", "agy"),
+    )
+    .await
+    .expect(StatusCode::OK);
+    assert_eq!(kind("mac:a1"), muster_core::AgentKind::Agy);
 }
 
 #[tokio::test]
