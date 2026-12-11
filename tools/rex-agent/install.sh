@@ -32,8 +32,15 @@ for arg in "$@"; do
   esac
 done
 
-STAMP=$(date +%Y%m%d-%H%M)
+STAMP=$(date +%Y%m%d-%H%M%S)
 say() { printf '%s\n' "$*"; }
+# bak DEST: a backup name for DEST that no file has yet, so a second run in the same second
+# (copy, then --link) never overwrites the first run's backup.
+bak() {
+  b="$1.bak-$STAMP" i=1
+  while [ -e "$b" ] || [ -L "$b" ]; do b="$1.bak-$STAMP.$i"; i=$((i + 1)); done
+  printf '%s' "$b"
+}
 run() { if [ "$DRY" = 1 ]; then say "would run: $*"; else "$@"; fi; }
 
 # put SRC DEST MODE: copy (or link) SRC to DEST, keeping a differing DEST as a backup.
@@ -42,11 +49,11 @@ put() {
   run mkdir -p "$(dirname "$dest")"
   if [ "$LINK" = 1 ] && [ "$mode" != copy-only ]; then
     if [ -L "$dest" ] && [ "$(readlink "$dest")" = "$src" ]; then say "unchanged: $dest -> $src"; return; fi
-    if [ -e "$dest" ] || [ -L "$dest" ]; then run mv "$dest" "$dest.bak-$STAMP"; say "kept the old one as $dest.bak-$STAMP"; fi
+    if [ -e "$dest" ] || [ -L "$dest" ]; then b=$(bak "$dest"); run mv "$dest" "$b"; say "kept the old one as $b"; fi
     run ln -s "$src" "$dest"; say "linked: $dest -> $src"; return
   fi
   if [ -f "$dest" ] && [ ! -L "$dest" ] && cmp -s "$src" "$dest"; then say "unchanged: $dest"; return; fi
-  if [ -e "$dest" ] || [ -L "$dest" ]; then run cp -pP "$dest" "$dest.bak-$STAMP"; run rm -f "$dest"; say "kept the old one as $dest.bak-$STAMP"; fi
+  if [ -e "$dest" ] || [ -L "$dest" ]; then b=$(bak "$dest"); run cp -pP "$dest" "$b"; run rm -f "$dest"; say "kept the old one as $b"; fi
   run cp "$src" "$dest"
   case "$mode" in exec) run chmod 755 "$dest" ;; *) run chmod 644 "$dest" ;; esac
   say "installed: $dest"

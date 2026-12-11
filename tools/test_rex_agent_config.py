@@ -214,5 +214,50 @@ effort = "max"
         self.assertEqual(out["settings"]["worktree_root"], "")
 
 
+class InstallTest(unittest.TestCase):
+    """install.sh in a temporary HOME: idempotent, and a replaced file is always kept."""
+
+    INSTALL = os.path.join(os.path.dirname(SCRIPT), "install.sh")
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = self.tmp.name
+        self.skill = os.path.join(self.home, ".claude", "skills", "rex-agent", "SKILL.md")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def install(self, *args):
+        env = dict(os.environ, HOME=self.home)
+        return subprocess.run(["sh", self.INSTALL] + list(args), capture_output=True, text=True,
+                              env=env, check=True).stdout
+
+    def test_dry_run_changes_nothing(self):
+        self.install("--dry-run", "--rex")
+        self.assertEqual(os.listdir(self.home), [])
+
+    def test_a_rerun_is_unchanged_and_backups_never_overwrite_each_other(self):
+        os.makedirs(os.path.dirname(self.skill))
+        with open(self.skill, "w") as f:
+            f.write("the user's own skill\n")
+        self.install()
+        self.assertIn("unchanged: " + self.skill, self.install())
+        # Copy, link, copy again, all within a second or two: the first backup must survive.
+        self.install("--link")
+        self.assertIn("unchanged: " + self.skill, self.install("--link"))
+        self.install()
+        folder = os.path.dirname(self.skill)
+        kept = [n for n in os.listdir(folder) if n.startswith("SKILL.md.bak-")]
+        originals = []
+        for n in kept:
+            p = os.path.join(folder, n)
+            if not os.path.islink(p):
+                with open(p) as f:
+                    if f.read() == "the user's own skill\n":
+                        originals.append(n)
+        self.assertEqual(len(originals), 1, kept)
+        self.assertFalse(os.path.islink(self.skill))
+
+
 if __name__ == "__main__":
     unittest.main()
