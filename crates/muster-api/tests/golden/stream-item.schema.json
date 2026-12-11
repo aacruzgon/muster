@@ -103,10 +103,10 @@
     "type": "object"
   },
   "StreamItem": {
-    "description": "One item of `GET /v1/stream` (`text/event-stream`). The SSE `id` is the event's\nid, and `cursor` resumes the stream (`Last-Event-ID`).",
+    "description": "One item of `GET /v1/stream` (`text/event-stream`): one event of one change set. The\nSSE `id` is the item's `cursor`, which a standard SSE client sends back as\n`Last-Event-ID`, and which resumes the stream; the event's own id is `entry.id`.",
     "properties": {
       "cursor": {
-        "description": "Where the change feed stands after this change.",
+        "description": "Where the change feed stands after this change: its change set's versionstamp and the\nevent's place in it, `<stamp>.<index>`.",
         "type": "string"
       },
       "entry": {

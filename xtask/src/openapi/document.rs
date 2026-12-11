@@ -288,8 +288,9 @@ fn content(components: &Components, name: &str) -> anyhow::Result<(&'static str,
                 .description(Some("The change, as JSON."));
             let event = ObjectBuilder::new()
                 .schema_type(Type::Object)
-                // The SSE `id` is the event's id.
-                .property("id", property(components, "HistoryView", "id")?)
+                // The SSE `id` is the item's `cursor`: what a standard SSE client sends back
+                // as `Last-Event-ID`, so it resumes the stream (D4's finding 7, R4).
+                .property("id", property(components, "StreamItem", "cursor")?)
                 .required("id")
                 .property("data", data)
                 .required("data");
