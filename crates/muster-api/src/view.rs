@@ -6,10 +6,11 @@ use std::collections::BTreeSet;
 
 use jiff::Timestamp;
 use muster_core::{
-    Actor, AgentId, BlockedOn, ClaimEnd, ClaimEpoch, EventId, EventVerb, HealthChange, HealthLevel,
-    HistoryEntry, Link, LinkKind, Machine, Note, NoteKind, Notice, NoticeKind, NoticeNumber,
-    Outcome, Priority, Project, ProjectKey, ProjectName, RepoMatch, RepoRemote, Revision, Status,
-    Subscription, SystemActor, Task, TaskId, TaskKind, TaskNumber, Title,
+    Actor, Agent, AgentId, AgentKind, BlockedOn, ClaimEnd, ClaimEpoch, EventId, EventVerb,
+    HealthChange, HealthLevel, HistoryEntry, Link, LinkKind, Machine, Note, NoteKind, Notice,
+    NoticeKind, NoticeNumber, Outcome, Priority, Project, ProjectKey, ProjectName, RepoMatch,
+    RepoRemote, Revision, Status, Subscription, SystemActor, Task, TaskId, TaskKind, TaskNumber,
+    Title,
 };
 use serde::{Deserialize, Serialize};
 use utoipa::openapi::RefOr;
@@ -502,6 +503,71 @@ impl From<&Project> for ProjectView {
             repos: p.repos.iter().filter_map(RepoView::of).collect(),
             next_number: p.next_number,
             created_at: p.created_at,
+        }
+    }
+}
+
+/// An agent as Muster recorded it (`GET /v1/agents`), and the tasks it holds now. No
+/// token, push target or inbox: what it reported about itself on its requests, and when.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct AgentView {
+    /// `machine:name`.
+    #[schema(schema_with = schema::agent_id)]
+    pub agent: AgentId,
+    /// Its machine: the part of its id before the `:`, the machine whose token it uses.
+    #[schema(schema_with = schema::machine)]
+    pub machine: Machine,
+    /// Its name on that machine.
+    pub name: String,
+    /// What it is, as its latest recorded request said (`Muster-Agent-Kind`); a set that
+    /// grows in `/v1`.
+    #[schema(schema_with = schema::agent_kind)]
+    pub kind: Growing<AgentKind>,
+    /// The model it runs, as it reported it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(required = false)]
+    pub model: Option<String>,
+    /// What started it, as it reported it: `rex-agent`, `muster-run` or another launcher's
+    /// own name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(required = false)]
+    pub launcher: Option<String>,
+    /// The launcher's id for its run, such as a `rex-agent` run's name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(required = false)]
+    pub run: Option<String>,
+    /// Its first request.
+    #[schema(schema_with = schema::timestamp)]
+    pub first_seen: Timestamp,
+    /// Its latest request, as recorded: refreshed at most once a minute, and not by a
+    /// passive read (`Muster-Agent-Passive`).
+    #[schema(schema_with = schema::timestamp)]
+    pub last_seen: Timestamp,
+    /// When it was marked retired, after 30 days without a request; absent while it
+    /// isn't.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(schema_with = schema::timestamp, required = false)]
+    pub retired_at: Option<Timestamp>,
+    /// The tasks it holds a claim on now, in id order; empty when it holds none.
+    #[schema(schema_with = schema::task_ids)]
+    pub claims: Vec<TaskId>,
+}
+
+impl AgentView {
+    /// `agent` as shown, holding `claims`.
+    pub fn new(agent: &Agent, claims: Vec<TaskId>) -> Self {
+        Self {
+            agent: agent.id.clone(),
+            machine: agent.id.machine().clone(),
+            name: agent.id.name().to_owned(),
+            kind: Growing::Known(agent.kind),
+            model: agent.model.clone(),
+            launcher: agent.launcher.clone(),
+            run: agent.run.clone(),
+            first_seen: agent.first_seen,
+            last_seen: agent.last_seen,
+            retired_at: agent.retired_at,
+            claims,
         }
     }
 }

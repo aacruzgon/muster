@@ -17,15 +17,16 @@ pub use growing::Growing;
 pub use operation::{Method, OPERATIONS, Operation};
 pub use problem::{NotAProblem, Problem, ProblemError};
 pub use response::{
-    CheckLevel, CheckResult, ClaimResponse, DoctorCheck, DoctorReport, EventPage, EventsParams,
-    ExportLine, Graph, GraphParams, ImportParams, ImportReport, InboxPage, InboxParams,
-    InboxPosition, ListParams, NoticeBatch, ProjectList, PushView, ReadyParams, RenewResponse,
-    SearchHitView, SearchParams, SearchResults, ServerStatus, ShowParams, StreamItem,
-    SubscriptionList, TaskDetail, TaskList, UnsubscribeParams,
+    AgentList, AgentsParams, CheckLevel, CheckResult, ClaimResponse, DoctorCheck, DoctorReport,
+    EventPage, EventsParams, ExportLine, Graph, GraphParams, ImportParams, ImportReport, InboxPage,
+    InboxParams, InboxPosition, ListParams, NoticeBatch, ProjectList, PushView, ReadyParams,
+    RenewResponse, SearchHitView, SearchParams, SearchResults, ServerStatus, ShowParams,
+    StreamItem, SubscriptionList, TaskDetail, TaskList, UnsubscribeParams,
 };
 pub use view::{
-    ActorView, BlockedView, ClaimView, HealthView, HistoryView, LastClaimView, LinkView, NoteView,
-    NoticeView, ProjectView, RepoView, SubscriptionView, TaskShape, TaskView, UnknownActor,
+    ActorView, AgentView, BlockedView, ClaimView, HealthView, HistoryView, LastClaimView, LinkView,
+    NoteView, NoticeView, ProjectView, RepoView, SubscriptionView, TaskShape, TaskView,
+    UnknownActor,
 };
 
 use utoipa::OpenApi;
@@ -61,6 +62,12 @@ pub const HEADER_AGENT_LAUNCHER: &str = "Muster-Agent-Launcher";
 /// Request header carrying the launcher's id for the agent's run, such as a `rex-agent`
 /// run's name. Free text, at most [`MAX_AGENT_RUN_LEN`] bytes.
 pub const HEADER_AGENT_RUN: &str = "Muster-Agent-Run";
+/// Request header that makes a read passive: `Muster-Agent-Passive: true` on a `GET`
+/// leaves the agent's record as it was (it is neither recorded nor its `last_seen`, kind,
+/// model, launcher or run rewritten, nor its retirement cleared), so a view can read as
+/// `<machine>:human` without making the human look present. Only `true` is a value, and
+/// only a `GET` (or `HEAD`) may carry it: any other method with it is refused (exit 1).
+pub const HEADER_AGENT_PASSIVE: &str = "Muster-Agent-Passive";
 /// The longest `Muster-Agent-Model`, in bytes, as long as the longest idempotency key.
 pub const MAX_AGENT_MODEL_LEN: usize = 128;
 /// The longest `Muster-Agent-Launcher`, in bytes, as long as the longest idempotency key.
@@ -88,6 +95,7 @@ pub const OPENAPI_VERSION: &str = "3.2.0";
     RepoView,
     ProjectView,
     SubscriptionView,
+    AgentView,
     NoticeView,
     HealthView,
     CreateTaskBody,
@@ -119,6 +127,7 @@ pub const OPENAPI_VERSION: &str = "3.2.0";
     RenewResponse,
     ProjectList,
     SubscriptionList,
+    AgentList,
     ImportReport,
     ExportLine,
     ServerStatus,

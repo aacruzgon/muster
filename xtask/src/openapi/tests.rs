@@ -328,6 +328,23 @@ fn every_write_takes_an_idempotency_key_and_no_read_does() {
     }
 }
 
+/// Only a read may be passive (`Muster-Agent-Passive`, GitHub #218), and only `true` says
+/// so: a write that sends it is refused.
+#[test]
+fn every_read_and_no_write_may_be_passive() {
+    let document = document();
+    let found = by_id(&document);
+    for op in OPERATIONS {
+        let headers = parameters(&document, found[op.id].operation, "header");
+        let want = (!op.writes()).then_some(&false);
+        assert_eq!(headers.get("Muster-Agent-Passive"), want, "{}", op.id);
+    }
+    assert_eq!(
+        document["components"]["parameters"]["Muster-Agent-Passive"]["schema"]["enum"],
+        serde_json::json!(["true"])
+    );
+}
+
 #[test]
 fn every_path_declares_exactly_its_placeholders() {
     let document = document();
@@ -375,6 +392,7 @@ fn each_operation_takes_its_query_parameters() {
         ("importTasks", vec![("from", false)]),
         ("unsubscribe", vec![("project", false)]),
         ("listInbox", vec![("after", false), ("wait", false)]),
+        ("listAgents", vec![("retired", false)]),
     ]
     .into();
     let document = document();

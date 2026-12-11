@@ -17,10 +17,10 @@
 
 use anyhow::{Context as _, bail, ensure};
 use muster_api::{
-    HEADER_AGENT, HEADER_AGENT_KIND, HEADER_AGENT_LAUNCHER, HEADER_AGENT_MODEL, HEADER_AGENT_RUN,
-    HEADER_API_VERSION, HEADER_CLI_VERSION, HEADER_IDEMPOTENCY_KEY, HEADER_MIN_CLI_VERSION,
-    HEADER_SCHEMA_VERSION, MAX_AGENT_LAUNCHER_LEN, MAX_AGENT_MODEL_LEN, MAX_AGENT_RUN_LEN, Method,
-    OPERATIONS, Operation, PROBLEM_JSON, Problem,
+    HEADER_AGENT, HEADER_AGENT_KIND, HEADER_AGENT_LAUNCHER, HEADER_AGENT_MODEL,
+    HEADER_AGENT_PASSIVE, HEADER_AGENT_RUN, HEADER_API_VERSION, HEADER_CLI_VERSION,
+    HEADER_IDEMPOTENCY_KEY, HEADER_MIN_CLI_VERSION, HEADER_SCHEMA_VERSION, MAX_AGENT_LAUNCHER_LEN,
+    MAX_AGENT_MODEL_LEN, MAX_AGENT_RUN_LEN, Method, OPERATIONS, Operation, PROBLEM_JSON, Problem,
 };
 use muster_core::{AgentKind, ExitCode};
 use utoipa::openapi::header::HeaderBuilder;
@@ -166,8 +166,13 @@ fn operation(op: &Operation, components: &Components) -> anyhow::Result<PathOper
         HEADER_AGENT_RUN,
         HEADER_CLI_VERSION,
     ];
-    let key = op.writes().then_some(HEADER_IDEMPOTENCY_KEY);
-    for name in agent_headers.into_iter().chain(key) {
+    // A read may be passive; a write takes a key instead.
+    let per_method = if op.writes() {
+        HEADER_IDEMPOTENCY_KEY
+    } else {
+        HEADER_AGENT_PASSIVE
+    };
+    for name in agent_headers.into_iter().chain([per_method]) {
         built = built.parameter_ref(Ref::new(format!("#/components/parameters/{name}")));
     }
     if RESUMES.contains(&op.id) {
@@ -458,6 +463,15 @@ fn add_request_headers(components: &mut Components) -> anyhow::Result<()> {
             Required::False,
             string(None),
             "The `muster` CLI's version.",
+        ),
+        (
+            HEADER_AGENT_PASSIVE,
+            Required::False,
+            string(Some(vec![serde_json::Value::from("true")])),
+            "`true` makes the read passive: the agent isn't recorded, so its `last_seen`, kind, \
+             model, launcher and run stay as they were, and a retired agent stays retired. A view \
+             reads as `<machine>:human` this way without making the human look present. Only a \
+             read takes it: a write that sends it is refused (422, code 1).",
         ),
         (
             HEADER_IDEMPOTENCY_KEY,

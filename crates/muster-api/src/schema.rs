@@ -11,7 +11,7 @@ use utoipa::openapi::{KnownFormat, RefOr, SchemaFormat};
 use utoipa::{PartialSchema, ToSchema};
 
 use muster_core::{
-    BlockedOn, ClaimEnd, ClaimMode, EventVerb, LinkKind, NoteKind, NoticeKind, Outcome,
+    AgentKind, BlockedOn, ClaimEnd, ClaimMode, EventVerb, LinkKind, NoteKind, NoticeKind, Outcome,
     ProjectName, RenewMode, Repeat, SearchField, Status, SystemActor, TaskKind,
 };
 
@@ -108,6 +108,18 @@ pub(crate) const SEARCH_FIELDS: [SearchField; 3] =
 /// Every system actor.
 pub(crate) const SYSTEM_ACTORS: [SystemActor; 2] = [SystemActor::Reaper, SystemActor::Admin];
 
+/// Every agent kind.
+pub(crate) const AGENT_KINDS: [AgentKind; 5] = [
+    AgentKind::Claude,
+    AgentKind::Codex,
+    AgentKind::Agy,
+    AgentKind::Human,
+    AgentKind::Other,
+];
+
+pub(crate) fn agent_kind() -> Object {
+    one_of(&AGENT_KINDS, "What runs behind an agent id")
+}
 pub(crate) fn status() -> Object {
     one_of(&STATUSES, "A task's status")
 }
@@ -227,6 +239,11 @@ pub(crate) fn task_id() -> Object {
         "A task id, such as uwb-17",
         Some("^[a-z][a-z0-9-]{0,15}-[1-9][0-9]*$"),
     )
+}
+pub(crate) fn task_ids() -> ArrayBuilder {
+    ArrayBuilder::new()
+        .items(task_id())
+        .description(Some("Task ids, in id order"))
 }
 pub(crate) fn project_key() -> Object {
     text("A project key, such as uwb", Some("^[a-z][a-z0-9-]{0,15}$"))
