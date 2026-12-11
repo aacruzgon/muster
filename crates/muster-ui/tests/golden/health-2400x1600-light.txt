@@ -2,16 +2,17 @@
   ◆ 2 need you    health ok · 1 warn    musterd 0.9.0 · api v1 · schema 3 · SurrealDB 4.0.1 · last doctor read 17:42:06
 
  DOCTOR CHECKS 30 · gray = ok · ▲ warn · ✕ fail ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-  ✓ reachable          ✓ clock skew         ✓ database           ✓ schema             ✓ schema definiti…   ✓ stale claims       ✓ hourly export      ✓ restore test
-  ✓ P7 copy            ✓ drill              ✓ disk free          ✓ lingering          ✓ clock feed         ▲ tailscale keys     ✓ conflict rate      ✓ secret scan
-  ✓ read latency       ✓ read latency p99   ✓ write latency      ✓ write latency p…   ✓ notifier lag       ✓ notifier lag p99   ✓ notifier cursor    ✓ unread inboxes
-  ✓ reaper             ✓ store deadline     ✓ memory             ✓ restarts           ✓ push failures      ✓ health watch
+  ✓ reachable             ✓ clock skew            ✓ database              ✓ schema                ✓ schema definitions    ✓ stale claims          ✓ hourly export
+  ✓ restore test          ✓ P7 copy               ✓ drill                 ✓ disk free             ✓ lingering             ✓ clock feed            ▲ tailscale keys
+  ✓ conflict rate         ✓ secret scan           ✓ read latency          ✓ read latency p99      ✓ write latency         ✓ write latency p99     ✓ notifier lag
+  ✓ notifier lag p99      ✓ notifier cursor       ✓ unread inboxes        ✓ reaper                ✓ store deadline        ✓ memory                ✓ restarts
+  ✓ push failures         ✓ health watch
 
  READ LATENCY P95                                 18 ms  WRITE LATENCY P95                                38 ms  NOTIFIER LAG P95                                     –
  ready and show · target N2 ≤ 50 ms · since start        claim and close · target N3 ≤ 100 ms · since start      commit → inbox · warn 15 s, fail 60 s
 
-                                                                                                                 not available yet · the notifier's metric comes with …
-
+                                                                                                                 not available yet · the notifier's metric comes with
+                                                                                                                 R4
 
 
 
@@ -30,21 +31,20 @@
                                                          surrealdb                                               per hour not available yet · /v1/series
                                                                     498 MB of 768 MB share
 
-
-
-
-
-
-
-
  BACKUPS                                             ok  FLOW                                   33 closed today  PUSHES AND THE STORE                                ok
  ages against their thresholds                           throughput and work in progress                         per target, and the store's counters
 
  last export                                             in progress 7   ready 5   on you 2                      pushes       not available yet · R4
-              22m · warn 2 h, fail 6 h                   claims and closes per hour not available yet · /v1/ev…  conflicts    6 since start  ✓ 0.4% of writes over the…
- restore test  ✓ restore test passed at 17:20                                                                    deadline     –  ✓ 0 in the last hour
- P7 copy       ✓ last verified copy 15.6 h old
+               22m · warn 2 h, fail 6 h                  per hour not available yet · claims and closes need     conflicts    6 since start  ✓ 0.4% of writes over the
+ restore test  ✓ restore test passed at 17:20                     /v1/events by time                                                           last hour
+ P7 copy       ✓ last verified copy 15.6 h old                                                                   deadline     –  ✓ 0 in the last hour
  decrypt drill ✓ decrypt drill passed 3 d ago
+
+
+
+
+
+
 
 
 

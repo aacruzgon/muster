@@ -271,3 +271,27 @@ fn a_hover_highlight_raises_plain_cells_and_keeps_colours() {
         assert_eq!(m.bg.cell(), raised);
     }
 }
+
+#[test]
+fn health_draws_no_chart_of_one_sample_and_fits_a_short_pane() {
+    use muster_ui::graphic::Graphic;
+    let mut s = fixture("needs-you");
+    let charts = |s: &Snapshot| {
+        frame(s, Screen::Health, 170, 57)
+            .marks
+            .iter()
+            .filter(|m| matches!(m.graphic, Graphic::Spark { .. }))
+            .count()
+    };
+    assert_eq!(charts(&s), 2, "the fixture's history is charted");
+    s.samples.truncate(1);
+    assert_eq!(charts(&s), 0, "one sample is a bullet, not a chart");
+    // 92 × 48 cells, short for two columns of nine panels: the ok checks are
+    // counted rather than listed, the charts give rows back, and the last panel still
+    // fits above the key row.
+    let s = fixture("needs-you");
+    let shown = text(&s, Screen::Health, 92, 48);
+    assert!(shown.contains("✓ 29 ok"), "{shown}");
+    assert!(shown.contains("▲ tailscale keys"), "{shown}");
+    assert!(shown.contains("PUSHES AND THE STORE"), "{shown}");
+}
