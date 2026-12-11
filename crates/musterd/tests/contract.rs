@@ -1261,6 +1261,7 @@ async fn every_spec_operation_is_covered_and_validated() {
     exercise_subscriptions(&srv, &mut rec).await;
     exercise_unimplemented_error_paths(&srv, &mut rec, &main_id).await;
     exercise_notices(&srv, &mut rec).await;
+    exercise_agents(&srv, &mut rec).await;
     assert_spec_completeness(&rec);
 }
 
@@ -2657,6 +2658,52 @@ async fn exercise_notices(srv: &LiveServer, rec: &mut CoverageRecorder) {
     assert!(streamed.text().contains("\ndata: "), "{}", streamed.text());
 }
 
+/// The agents list (GitHub #225), and a passive read (#218) that leaves its agent unseen.
+async fn exercise_agents(srv: &LiveServer, rec: &mut CoverageRecorder) {
+    // Every machine's agents, whichever machine asks; each with the tasks it holds.
+    let listed = srv
+        .check(
+            "listAgents",
+            Req::get("/v1/agents").debian("debian:lister"),
+            StatusCode::OK,
+            Some(rec),
+        )
+        .await
+        .json();
+    let agents = listed["agents"].as_array().unwrap();
+    assert!(agents.iter().any(|a| a["machine"] == "mac"), "{listed}");
+    assert!(agents.iter().all(|a| a["claims"].is_array()), "{listed}");
+    // A passive read answers and records nobody.
+    let passive = srv
+        .check(
+            "listAgents",
+            Req::get("/v1/agents?retired=true")
+                .agent("mac:passive-reader")
+                .header("muster-agent-passive", "true"),
+            StatusCode::OK,
+            Some(rec),
+        )
+        .await
+        .json();
+    assert!(
+        passive["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|a| a["agent"] != "mac:passive-reader"),
+        "{passive}"
+    );
+    for (req, status) in [
+        (
+            Req::get("/v1/agents?retired=maybe"),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (Req::get("/v1/agents").no_token(), StatusCode::UNAUTHORIZED),
+    ] {
+        srv.check("listAgents", req, status, Some(rec)).await;
+    }
+}
+
 fn assert_spec_completeness(rec: &CoverageRecorder) {
     // ---- Completeness assertion -----------------------------------------------------
     // Every operation in `openapi.yaml` must have been exercised and validated above.
@@ -3651,6 +3698,13 @@ async fn mark_inbox_read_returns_200_inbox_position() {
         None,
     )
     .await;
+}
+
+#[tokio::test]
+async fn list_agents_returns_200_agent_list() {
+    let srv = LiveServer::start().await;
+    srv.check("listAgents", Req::get("/v1/agents"), StatusCode::OK, None)
+        .await;
 }
 
 #[tokio::test]

@@ -15,7 +15,7 @@ use crate::Growing;
 use crate::body::ImportFormat;
 use crate::schema;
 use crate::view::{
-    HistoryView, LinkView, NoteView, NoticeView, ProjectView, SubscriptionView, TaskView,
+    AgentView, HistoryView, LinkView, NoteView, NoticeView, ProjectView, SubscriptionView, TaskView,
 };
 
 /// `GET /v1/ready`.
@@ -323,6 +323,25 @@ pub struct SubscriptionList {
     /// Each subscription: its project (none for every project), the notices it wants and
     /// when it lapses.
     pub subscriptions: Vec<SubscriptionView>,
+}
+
+/// `GET /v1/agents` (`muster agents`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, IntoParams)]
+#[serde(deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
+pub struct AgentsParams {
+    /// List the agents marked retired too (unseen for 30 days); only those not retired
+    /// when absent.
+    #[serde(default)]
+    pub retired: bool,
+}
+
+/// `GET /v1/agents`'s answer: the agents Muster has recorded, every machine's, in id
+/// order (machine, then name), each with the tasks it holds now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct AgentList {
+    /// Each agent.
+    pub agents: Vec<AgentView>,
 }
 
 /// `POST /v1/import`.

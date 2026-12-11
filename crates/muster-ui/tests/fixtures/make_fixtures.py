@@ -9,6 +9,9 @@ Run from this directory: `python3 -I make_fixtures.py`. It writes three snapshot
 - cannot-vouch.json: the all-clear whose last read failed 41 s after the last good one
   (02's inset).
 
+Each also holds the agents list (`GET /v1/agents`): the orchestrator, seen a minute ago,
+and the workers, each holding its claim, so no worker is idle.
+
 The data is made up to be realistic for this deployment, as the wireframes' is. Its
 answers have the API's shapes (TaskView, TaskDetail, DoctorReport, Prometheus text),
 so the screens read them exactly as they read a server's.
@@ -236,7 +239,40 @@ def world(on_you):
         "metrics": metrics(),
         "samples": samples(),
         "you": you(on_you),
+        "agents": agents(on_you),
     }
+
+
+def agent(aid, kind, seen_min, claims=(), launcher=None, model=None, first_days=2):
+    machine, name = aid.split(":")
+    view = {"agent": aid, "machine": machine, "name": name, "kind": kind,
+            "first_seen": ts(ago(days=first_days)), "last_seen": ts(ago(minutes=seen_min)),
+            "claims": list(claims)}
+    if model:
+        view["model"] = model
+    if launcher:
+        view["launcher"] = launcher
+        view["run"] = name
+    return view
+
+
+def agents(on_you):
+    """What GET /v1/agents answers, read as mac:muster-ui: the orchestrator (no launcher,
+    seen a minute ago: the first responder), the workers rex-agent started, each holding
+    its claim, the ones that asked you and released, you, and the view itself. No worker
+    is idle, as today, when rex-agent spawns each with a task."""
+    out = [agent("mac:alancruz-ad", "claude", 1, model="opus 5.5"),
+           agent("mac:human", "human", 180),
+           agent("mac:muster-ui", "other", 0)]
+    for tid, _title, aid, _claimed, _left, notes in CLAIMS:
+        kind = "codex" if "codex" in aid else "claude"
+        out.append(agent(aid, kind, min(m for m, _k, _b in notes), claims=[tid],
+                         launcher="rex-agent", model="gpt-5.6" if kind == "codex" else "opus 5.5"))
+    if on_you:
+        for _tid, _title, aid, since, _question, _holds in ON_YOU:
+            out.append(agent(aid, "claude", since, launcher="rex-agent", model="opus 5.5"))
+    out.sort(key=lambda a: (a["machine"], a["name"]))
+    return {"answered": {"agents": out}}
 
 
 def you(on_you):

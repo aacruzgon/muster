@@ -1,0 +1,24 @@
+{
+  "agents": [
+    {
+      "agent": "mac:human",
+      "claims": [],
+      "first_seen": "2026-11-24T00:00:00.01Z",
+      "kind": "human",
+      "last_seen": "2026-11-24T00:00:00.01Z",
+      "machine": "mac",
+      "name": "human"
+    },
+    {
+      "agent": "mac:w-1",
+      "claims": [
+        "uwb-1"
+      ],
+      "first_seen": "2026-11-24T00:00:00.04Z",
+      "kind": "other",
+      "last_seen": "2026-11-24T00:00:00.04Z",
+      "machine": "mac",
+      "name": "w-1"
+    }
+  ]
+}

@@ -13,7 +13,7 @@ use ratatui_core::layout::Rect;
 use ratatui_core::style::Modifier;
 
 use crate::canvas::{Canvas, Pen, Target, width};
-use crate::model::{Freshness, Model, Yours};
+use crate::model::{Freshness, Model, SEEN_WITHIN, Yours};
 use crate::theme::Ink;
 
 /// A screen.
@@ -241,12 +241,13 @@ fn attention_line(model: &Model<'_>, c: &mut Canvas) {
         ],
     );
     let x = health_words(model, c, x, 1);
+    let (responder, ink) = responder_words(model, true);
     c.spans(
         x + 4,
         1,
         &[
             ("1st responder ", Pen::new(Ink::Fg2)),
-            ("not available yet", Pen::new(Ink::Fg3)),
+            (&responder, Pen::new(ink)),
         ],
     );
 }
@@ -412,6 +413,44 @@ fn unread_words(m: &Model<'_>, short: bool) -> (String, Ink) {
         Yours::TooOld => (TOO_OLD.to_owned(), Ink::Fg3),
         Yours::Failed(_) if short => ("not read".to_owned(), Ink::Warn),
         Yours::Failed(why) => (format!("▲ not read: {why}"), Ink::Warn),
+        Yours::NotRead => ("not read yet".to_owned(), Ink::Fg3),
+    }
+}
+
+/// The first responder in words, and its ink: `short` for a line with little room.
+/// Teal (an agent's voice) while it was seen within [`SEEN_WITHIN`]; gray once it has
+/// been quiet longer, or when there is none.
+fn responder_words(m: &Model<'_>, short: bool) -> (String, Ink) {
+    match &m.crew {
+        Yours::Known(crew) => match &crew.first_responder {
+            Some(r) => {
+                let ago = m.ago(r.last_seen);
+                let live = m.now.duration_since(r.last_seen) <= SEEN_WITHIN;
+                let ink = if live { Ink::Agent } else { Ink::Fg2 };
+                let text = match (short, live) {
+                    (true, true) => format!("{} · {ago}", r.agent),
+                    (true, false) => format!("{} · quiet {ago}", r.agent),
+                    (false, true) => format!("{} · {} · active {ago} ago", r.agent, r.kind),
+                    (false, false) => format!("{} · {} · quiet {ago}", r.agent, r.kind),
+                };
+                (text, ink)
+            }
+            None => ("none recorded".to_owned(), Ink::Fg3),
+        },
+        Yours::TooOld if short => ("n/a".to_owned(), Ink::Fg3),
+        Yours::TooOld => (TOO_OLD.to_owned(), Ink::Fg3),
+        Yours::Failed(_) if short => ("not read".to_owned(), Ink::Warn),
+        Yours::Failed(why) => (format!("▲ not read: {why}"), Ink::Warn),
+        Yours::NotRead => ("not read yet".to_owned(), Ink::Fg3),
+    }
+}
+
+/// The idle workers in words, and their ink.
+fn idle_words(m: &Model<'_>) -> (String, Ink) {
+    match &m.crew {
+        Yours::Known(crew) => (crew.idle_workers.to_string(), Ink::Fg2),
+        Yours::TooOld => ("n/a · server too old".to_owned(), Ink::Fg3),
+        Yours::Failed(_) => ("not read".to_owned(), Ink::Warn),
         Yours::NotRead => ("not read yet".to_owned(), Ink::Fg3),
     }
 }

@@ -3,15 +3,15 @@
 //! JSON file, so a screen can be drawn and reviewed without a server or a pane.
 //!
 //! Most answers are read as the viewer (`<machine>:muster-ui`). Your push target and
-//! your inbox are the caller's own, so they are read as you (`<machine>:human`), and
-//! only at start and when `r` asks ([`ForYou`]): the view's polling doesn't make you
-//! look present.
+//! your inbox are the caller's own, so they are read as you (`<machine>:human`), on every
+//! poll, as passive reads (`Muster-Agent-Passive`, [`ForYou`]): the server doesn't record
+//! them, so the view's polling doesn't make you look present.
 
 use jiff::Timestamp;
 use muster::client::{Client, ClientError};
 use muster_api::{
-    DoctorReport, InboxPage, ProjectList, ProjectView, PushView, ServerStatus, TaskDetail,
-    TaskList, TaskView,
+    AgentList, DoctorReport, InboxPage, ProjectList, ProjectView, PushView, ServerStatus,
+    TaskDetail, TaskList, TaskView,
 };
 use muster_core::{AgentId, Status, TaskId};
 use serde::{Deserialize, Serialize};
@@ -63,11 +63,16 @@ pub struct Snapshot {
     /// Your push target and inbox, as last read as you; none until they are read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub you: Option<ForYou>,
+    /// `GET /v1/agents`: the agents Muster has recorded, not retired, with what each
+    /// holds; none in a snapshot taken before the UI read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agents: Option<Answer<AgentList>>,
 }
 
 /// What the server holds for you, read as you (`<machine>:human`): `GET /v1/push` and
-/// `GET /v1/inbox`. Reading the inbox never moves its read position (only
-/// `POST /v1/inbox/read` does, which the UI never sends), so nothing is marked read.
+/// `GET /v1/inbox`. The client that reads them is passive, so the server doesn't record
+/// you. Reading the inbox never moves its read position (only `POST /v1/inbox/read`
+/// does, which the UI never sends), so nothing is marked read.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ForYou {
@@ -83,8 +88,8 @@ pub struct ForYou {
 }
 
 impl ForYou {
-    /// Reads your push target and inbox from `client`, which reads as you. A failure
-    /// is kept beside the other answer, not raised: neither stops the view.
+    /// Reads your push target and inbox from `client`, which reads as you, passively. A
+    /// failure is kept beside the other answer, not raised: neither stops the view.
     pub fn fetch(client: &Client, now: Timestamp) -> Self {
         Self {
             agent: client.agent().clone(),
@@ -165,11 +170,13 @@ impl Snapshot {
             metrics: None,
             samples: Vec::new(),
             you: None,
+            agents: None,
         }
     }
 
     /// Reads everything the screens show from `client`, with GET requests only.
-    /// `/metrics` is optional: a server that refuses it still gives a snapshot.
+    /// `/metrics` and `/v1/agents` are optional: a server that refuses either, or is too
+    /// old for the agents list, still gives a snapshot.
     ///
     /// # Errors
     /// The first read of `/v1` that fails.
@@ -190,6 +197,7 @@ impl Snapshot {
             details.push(client.read::<TaskDetail>(&path, &[("notes", "true")])?);
         }
         let metrics = client.read_metrics().ok();
+        let agents = Answer::of(client.read("/agents", &[]));
         let mut snapshot = Self {
             schema: SnapshotShape::V1,
             taken_at: now,
@@ -204,6 +212,7 @@ impl Snapshot {
             metrics,
             samples: Vec::new(),
             you: None,
+            agents: Some(agents),
         };
         snapshot.samples.push(snapshot.sample());
         Ok(snapshot)

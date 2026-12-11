@@ -1,5 +1,7 @@
 //! Agents (docs/data-model.md, "Rules the schema can't express").
 
+use core::fmt;
+
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
@@ -20,6 +22,25 @@ pub enum AgentKind {
     Human,
     /// Any other agent: a named agent that sends no kind is recorded as one.
     Other,
+}
+
+impl AgentKind {
+    /// The wire name, such as `claude`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Agy => "agy",
+            Self::Human => "human",
+            Self::Other => "other",
+        }
+    }
+}
+
+impl fmt::Display for AgentKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 /// An agent as recorded on its first request.
@@ -49,4 +70,25 @@ impl Agent {
     pub const LAST_SEEN_EVERY: SignedDuration = SignedDuration::from_mins(1);
     /// How long without a request before an agent is marked retired.
     pub const RETIRE_AFTER: SignedDuration = SignedDuration::from_hours(30 * 24);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_kind_shows_its_wire_name() {
+        for kind in [
+            AgentKind::Claude,
+            AgentKind::Codex,
+            AgentKind::Agy,
+            AgentKind::Human,
+            AgentKind::Other,
+        ] {
+            assert_eq!(
+                serde_json::to_value(kind).unwrap(),
+                serde_json::Value::from(kind.to_string())
+            );
+        }
+    }
 }

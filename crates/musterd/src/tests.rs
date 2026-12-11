@@ -365,6 +365,9 @@ impl Store for StatusOnly {
     async fn retire_agents(&self, _: Timestamp) -> StoreResult<Vec<AgentId>> {
         self.other()
     }
+    async fn agents(&self, _: muster_store::AgentScope) -> StoreResult<Vec<muster_core::Agent>> {
+        self.other()
+    }
     async fn touch_agent(&self, _: AgentReport<'_>, _: Timestamp) -> StoreResult<()> {
         self.other()
     }

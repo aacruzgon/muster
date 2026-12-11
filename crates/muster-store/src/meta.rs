@@ -23,14 +23,16 @@
 
 use jiff::Timestamp;
 use muster_core::{
-    Agent, AgentId, InvariantViolation, Machine, Project, ProjectKey, ProjectName,
+    Agent, AgentId, AgentKind, InvariantViolation, Machine, Project, ProjectKey, ProjectName,
     ProjectNameError, RemoteError, RepoMatch, RepoRemote, Subscription, TaskNumber,
 };
 use serde::{Deserialize, Serialize};
 use surrealdb::types::{Array, Datetime, RecordId, Value};
 
 use crate::surreal::{Fail, Param, Stmt, SurrealStore, Tx, from_datetime, to_datetime};
-use crate::{AgentReport, Missing, Respond, StoreError, StoreResult, WriteContext, Written};
+use crate::{
+    AgentReport, AgentScope, Missing, Respond, StoreError, StoreResult, WriteContext, Written,
+};
 
 const ID: Param = Param::new("id");
 const PROJECT: Param = Param::new("project");
@@ -68,6 +70,11 @@ const FIRST_SEEN: &str = "CREATE $id SET kind = $kind, model = $model, launcher 
     run = $run, first_seen = $now, last_seen = $now RETURN NONE";
 const SEEN_AGAIN: &str = "UPDATE $id SET kind = $kind, model = $model, launcher = $launcher, \
     run = $run, last_seen = $now, retired_at = NONE RETURN NONE";
+/// Every agent, or those not retired, in id order: `[machine, name]` sorts by machine, then name.
+const AGENTS: &str = "SELECT record::id(id) AS key, kind, model, launcher, run, first_seen, \
+    last_seen, retired_at FROM agent ORDER BY id";
+const LIVE_AGENTS: &str = "SELECT record::id(id) AS key, kind, model, launcher, run, first_seen, \
+    last_seen, retired_at FROM agent WHERE retired_at = NONE ORDER BY id";
 const RETIRE: &str = "UPDATE agent SET retired_at = $now \
     WHERE retired_at = NONE AND last_seen < $unseen_since RETURN VALUE record::id(id)";
 
@@ -120,6 +127,9 @@ pub(crate) enum BadMeta {
     /// An agent record whose id holds a name no agent has.
     #[error("an agent record id that holds no agent's name")]
     AgentName(#[source] muster_core::IdError),
+    /// An agent record whose fields don't fit their types.
+    #[error("a stored agent record doesn't decode")]
+    Agent(#[source] serde_json::Error),
     /// An agent whose `last_seen` is outside the range of an instant.
     #[error("an agent's last_seen is out of range")]
     LastSeen,
@@ -514,6 +524,52 @@ fn agent_id(key: serde_json::Value) -> Result<AgentId, BadMeta> {
     let (machine, name): (Machine, String) =
         serde_json::from_value(key).map_err(BadMeta::AgentKey)?;
     AgentId::new(machine, name).map_err(BadMeta::AgentName)
+}
+
+/// An agent as [`AGENTS`] reads it.
+#[derive(Deserialize)]
+struct AgentRow {
+    key: serde_json::Value,
+    kind: AgentKind,
+    model: Option<String>,
+    launcher: Option<String>,
+    run: Option<String>,
+    first_seen: Timestamp,
+    last_seen: Timestamp,
+    retired_at: Option<Timestamp>,
+}
+
+/// [`crate::Store::agents`]: one read of the `agent` table, in id order.
+pub(crate) async fn agents(store: &SurrealStore, scope: AgentScope) -> StoreResult<Vec<Agent>> {
+    let sql = match scope {
+        AgentScope::NotRetired => LIVE_AGENTS,
+        AgentScope::WithRetired => AGENTS,
+    };
+    store
+        .read(|tx| async move {
+            let result = async {
+                let mut res = tx.run(Stmt::new(sql)).await?;
+                let rows: Vec<serde_json::Value> = res.take(0)?;
+                rows.into_iter()
+                    .map(|row| {
+                        let row: AgentRow = serde_json::from_value(row).map_err(BadMeta::Agent)?;
+                        Ok(Agent {
+                            id: agent_id(row.key)?,
+                            kind: row.kind,
+                            model: row.model,
+                            launcher: row.launcher,
+                            run: row.run,
+                            first_seen: row.first_seen,
+                            last_seen: row.last_seen,
+                            retired_at: row.retired_at,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, Fail>>()
+            }
+            .await;
+            (tx, result)
+        })
+        .await
 }
 
 /// [`crate::Store::retire_agents`]: marks retired, at this call's time on `musterd`'s clock,

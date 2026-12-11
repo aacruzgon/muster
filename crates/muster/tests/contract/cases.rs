@@ -190,6 +190,11 @@ cases! {
     push_if_unset: "push-if-unset", "push", 0, |r| {
         r.run(&["--json", "--agent", "w-1", "push", "rex", "--if-unset"])
     }
+    agents: "agents", "agents", 0, |r| {
+        two_tasks(r);
+        r.run(&["--json", "--agent", "w-1", "claim", "uwb-1"]);
+        r.run(&["--json", "agents"])
+    }
     watch_show: "watch-show", "watch-show", 0, |r| {
         r.add_project("uwb");
         r.run(&["--json", "--agent", "orch", "--project", "uwb", "watch"]);

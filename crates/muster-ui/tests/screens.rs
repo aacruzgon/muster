@@ -1346,10 +1346,8 @@ fn your_push_target_and_unread_count_are_shown_where_r4_was() {
     };
     // The fixture: a push by rex, and the two notices after the read position.
     let page = shown(&fixture("needs-you"));
-    assert!(
-        page.contains("WATCHING FOR YOU as mac:human · 17:42"),
-        "{page}"
-    );
+    // Read with every poll, passively: the head says as whom, and no longer when.
+    assert!(page.contains("WATCHING FOR YOU as mac:human ─"), "{page}");
     assert!(page.contains("push     ✓ rex"), "{page}");
     assert!(page.contains("inbox    2 unread"), "{page}");
     assert!(page.contains("push rex · inbox 2 unread"), "{page}");
@@ -1414,4 +1412,68 @@ fn the_receipt_says_where_a_push_to_you_goes() {
         "{shown}"
     );
     assert!(!shown.contains("· R4"), "{shown}");
+}
+
+#[test]
+fn the_first_responder_and_idle_workers_come_from_the_agents_list() {
+    let shown = |s: &Snapshot| {
+        [
+            text(s, Screen::Overview, 200, 60),
+            text(s, Screen::Narrow, 60, 80),
+        ]
+        .join("\n")
+    };
+    // The fixture: the orchestrator seen a minute ago, every worker holding its claim.
+    let page = shown(&fixture("needs-you"));
+    assert!(
+        page.contains("◑ first responder  mac:alancruz-ad · claude · active 1m ago"),
+        "{page}"
+    );
+    assert!(
+        page.contains("1st responder mac:alancruz-ad · 1m"),
+        "{page}"
+    );
+    assert!(
+        page.contains("1st      mac:alancruz-ad · claude · active 1m ago"),
+        "{page}"
+    );
+    assert!(
+        page.contains("first responder mac:alancruz-ad · 1m"),
+        "{page}"
+    );
+    assert!(page.contains("idle workers 0"), "{page}");
+    assert!(!page.contains("agents list"), "{page}");
+
+    // A worker that holds nothing is idle; an orchestrator quiet past 10 minutes is gray.
+    let quiet = fixture_with(|v| {
+        let agents = v["agents"]["answered"]["agents"]
+            .as_array_mut()
+            .expect("the agents");
+        for a in agents.iter_mut() {
+            if a["agent"] == "mac:alancruz-ad" {
+                a["last_seen"] = serde_json::json!("2026-12-08T16:38:08Z");
+            }
+        }
+        agents.push(serde_json::json!({
+            "agent": "mac:spare", "machine": "mac", "name": "spare", "kind": "claude",
+            "launcher": "rex-agent", "run": "spare", "claims": [],
+            "first_seen": "2026-12-08T17:00:00Z", "last_seen": "2026-12-08T17:40:08Z",
+        }));
+    });
+    let page = shown(&quiet);
+    assert!(page.contains("idle workers 1"), "{page}");
+    assert!(
+        page.contains("first responder  mac:alancruz-ad · claude · quiet 1h04m"),
+        "{page}"
+    );
+
+    // A server older than the list says so.
+    let old = fixture_with(|v| v["agents"] = serde_json::json!("too_old"));
+    let page = shown(&old);
+    assert!(
+        page.contains("first responder  not available · this server is too old to say"),
+        "{page}"
+    );
+    assert!(page.contains("idle workers n/a · server too old"), "{page}");
+    assert!(page.contains("1st responder n/a"), "{page}");
 }

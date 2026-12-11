@@ -25,7 +25,7 @@
    reported · awaiting a reply · 12m
  ◑ k12-agents       mus-91                 ■■■□ 13m
    waiting for review · PR #72 · 9m
- first responder not available yet
+ first responder mac:alancruz-ad · 1m
 
  HORIZON ────────────────────────────────────────────
  now    2 need you
