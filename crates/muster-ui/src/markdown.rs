@@ -781,6 +781,15 @@ pub fn plain(text: &str) -> String {
         .unwrap_or_default()
 }
 
+/// All of `text` with its Markdown markers removed, its blocks on one line.
+pub fn flat(text: &str) -> String {
+    blocks(text)
+        .into_iter()
+        .map(|(_, t)| t)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// The first sentence of `text`'s first block, markers removed: what a strip shows of
 /// an agent's note.
 pub fn first_sentence(text: &str) -> String {

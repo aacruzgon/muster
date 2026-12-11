@@ -295,3 +295,62 @@ fn health_draws_no_chart_of_one_sample_and_fits_a_short_pane() {
     assert!(shown.contains("▲ tailscale keys"), "{shown}");
     assert!(shown.contains("PUSHES AND THE STORE"), "{shown}");
 }
+
+#[test]
+fn a_tall_wide_pane_uses_its_height() {
+    let s = fixture("needs-you");
+    let m = Model::new(&s, s.taken_at, TimeZone::UTC);
+    let short = text(&s, Screen::Overview, 330, 57);
+    let tall = text(&s, Screen::Overview, 330, 100);
+    // More of what was recorded: every line of the last 2 hours.
+    let last = &m.recorded[m.recorded.len() - 1];
+    let line = format!("{}  {:<9}{}", m.clock(last.at), last.verb, last.what);
+    assert!(tall.contains(&line), "{tall}");
+    assert!(!short.contains(&line), "{short}");
+    // The board's counts in words, older notes on the strips, the ready queue.
+    assert!(tall.contains("1 on you · 5 claimed"), "{tall}");
+    assert!(tall.contains("58m progress signing key loaded"), "{tall}");
+    assert!(tall.contains("○ mus-76  ready work 0"), "{tall}");
+}
+
+#[test]
+fn the_two_column_form_is_drawn_as_it_is_on_any_height() {
+    let s = fixture("needs-you");
+    let lines = |rows| {
+        text(&s, Screen::Overview, 130, rows)
+            .lines()
+            .take(40)
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(lines(60), lines(120));
+}
+
+#[test]
+fn a_strip_shows_the_first_sentence_of_its_newest_note_without_markers() {
+    let text_of = |snapshot: &Snapshot| text(snapshot, Screen::Overview, 240, 57);
+    let mut json: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/needs-you.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    for d in json["details"].as_array_mut().unwrap() {
+        if d["task"]["id"] == "mus-88" {
+            let notes = d["notes"].as_array_mut().unwrap();
+            let last = notes.last_mut().unwrap();
+            last["body"] = serde_json::Value::from(
+                "## Status\n\n**Batches** per recipient, e.g. `ntfy` first. The rest waits.",
+            );
+        }
+    }
+    let s: Snapshot = serde_json::from_value(json).unwrap();
+    let shown = text_of(&s);
+    assert!(
+        shown.contains("progress Batches per recipient, e.g. ntfy first."),
+        "{shown}"
+    );
+    assert!(!shown.contains("The rest waits"), "{shown}");
+    assert!(!shown.contains("**"), "{shown}");
+}
