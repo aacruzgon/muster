@@ -208,27 +208,44 @@ def parse_positive_int(name: str, raw: str) -> int:
     return value
 
 
+def check_password_file(path: Path, mode: int, owner: int, user: int) -> None:
+    """Refuses a password file others may read or change, as musterd does
+    (docs/security.md, "Password file format"): no group or other permission bit, and
+    owned by the reading user or root. Root may read any user's file."""
+    mode = stat.S_IMODE(mode)
+    if mode & 0o077:
+        raise BackupError(
+            f"password file {path} has mode {mode:04o}, so other users may read it: "
+            f"make it yours alone with `chmod 600 {path}`"
+        )
+    if owner not in (user, 0) and user != 0:
+        raise BackupError(
+            f"password file {path} belongs to uid {owner}, not to this user (uid {user}) "
+            f"or root, so that user may read or change it: give it to this user with "
+            f"`chown {user} {path}`, then `chmod 600 {path}`"
+        )
+
+
 def read_password_file(path: Path) -> str:
     """Reads a Muster database password file per docs/security.md#surrealdb-credentials.
 
-    Requires UTF-8, regular file, no group/other permission bits, drops at most one
-    trailing LF or CRLF, and refuses an empty result or any remaining control character.
+    Requires UTF-8, a regular file that is private (`check_password_file`, on the opened
+    file, so one swapped in after the check can't be read), drops at most one trailing LF
+    or CRLF, and refuses an empty result or any remaining control character.
     """
     try:
-        st = path.stat()
+        fd = os.open(path, os.O_RDONLY)
     except OSError as err:
-        raise BackupError(f"cannot stat password file {path}: {err}") from err
-    if not stat.S_ISREG(st.st_mode):
-        raise BackupError(f"password file {path} is not a regular file")
-    mode = stat.S_IMODE(st.st_mode)
-    if mode & 0o077:
-        raise BackupError(
-            f"password file {path} has mode {oct(mode)}; group and other permissions must be 0"
-        )
-    try:
-        raw = path.read_bytes()
-    except OSError as err:
-        raise BackupError(f"cannot read password file {path}: {err}") from err
+        raise BackupError(f"cannot open password file {path}: {err}") from err
+    with os.fdopen(fd, "rb") as fh:
+        st = os.fstat(fh.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise BackupError(f"password file {path} is not a regular file")
+        check_password_file(path, st.st_mode, st.st_uid, os.geteuid())
+        try:
+            raw = fh.read()
+        except OSError as err:
+            raise BackupError(f"cannot read password file {path}: {err}") from err
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError as err:

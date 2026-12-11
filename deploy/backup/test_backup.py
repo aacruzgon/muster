@@ -161,10 +161,14 @@ class PasswordAndConfigTests(unittest.TestCase):
             os.chmod(p, 0o400)
             self.assertEqual(mb.read_password_file(p), "s3cret-pass")
 
-            # Group-readable or world-readable is refused.
-            os.chmod(p, 0o640)
-            with self.assertRaises(mb.BackupError):
-                mb.read_password_file(p)
+            # Any group or other bit is refused, and the message says how to fix it.
+            for mode in (0o640, 0o644, 0o604, 0o620, 0o602, 0o660, 0o666):
+                os.chmod(p, mode)
+                with self.assertRaises(mb.BackupError) as ctx:
+                    mb.read_password_file(p)
+                self.assertIn(f"mode {mode:04o}", str(ctx.exception))
+                self.assertIn(f"chmod 600 {p}", str(ctx.exception))
+                self.assertNotIn("s3cret", str(ctx.exception))
             os.chmod(p, 0o600)
 
             # Empty, double newline, bare CR, tab, NUL, non-UTF8 are all refused.
@@ -180,6 +184,18 @@ class PasswordAndConfigTests(unittest.TestCase):
                 p.write_bytes(bad)
                 with self.assertRaises(mb.BackupError, msg=f"accepted {bad!r}"):
                     mb.read_password_file(p)
+
+    def test_a_password_file_must_be_the_reader_s_or_root_s_unless_root_reads_it(self) -> None:
+        p = Path("/home/me/.config/muster/backup.pass")
+        mb.check_password_file(p, 0o100600, 1000, 1000)
+        mb.check_password_file(p, 0o100400, 0, 1000)
+        mb.check_password_file(p, 0o100600, 1000, 0)
+        with self.assertRaises(mb.BackupError) as ctx:
+            mb.check_password_file(p, 0o100600, 1001, 1000)
+        self.assertIn(f"chown 1000 {p}", str(ctx.exception))
+        for owner, user in ((1000, 1000), (0, 0), (1000, 0)):
+            with self.assertRaises(mb.BackupError):
+                mb.check_password_file(p, 0o100640, owner, user)
 
     def test_config_validation(self) -> None:
         base_env = {

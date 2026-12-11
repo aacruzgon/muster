@@ -186,6 +186,7 @@ bash deploy/install-local-mac.sh --uninstall --purge   # also deletes the databa
 | --- | --- |
 | Exit 6, "unreachable" | `musterd` is down. `launchctl print gui/$(id -u)/dev.muster.musterd \| grep -E 'state\|last exit'`, then the end of `~/Library/Logs/muster/musterd.log`. A job that exited 78 (a drifted schema, a refused sign-in) stays down until you fix the cause it logged; then `launchctl kickstart gui/$(id -u)/dev.muster.musterd`. Re-running the install script also brings it back |
 | Exit 8, "not authorized" | The token: `~/.config/muster/token` must be mode 600 and match the server's. `(umask 077; XDG_RUNTIME_DIR=~/.local/run musterd admin token rotate mac > ~/.config/muster/token)` issues a new one |
+| "the password file … has mode 0644, so other users may read it" | Something widened a password file's mode (a copy, an editor, a restore from another machine). Do as it says, `chmod 600` the file, then `launchctl kickstart gui/$(id -u)/dev.muster.musterd` |
 | `muster: command not found` | `~/.local/bin` isn't on your `PATH` |
 | `doctor`: `hourly_export` or `restore_test` fails | `~/Library/Logs/muster/backup.log` says why; `launchctl kickstart gui/$(id -u)/dev.muster.backup` runs it now |
 | The install stops with "something already listens on 127.0.0.1:7070" | Another program has the port: `MUSTER_PORT=7171 MUSTER_SURREAL_PORT=8100 bash deploy/install-local-mac.sh` picks others (keep them for later runs) |

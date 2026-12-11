@@ -671,11 +671,10 @@ fn daemon_files(dir: &Path, server: &ScratchServer) {
     .unwrap();
     let credentials = dir.join("credentials");
     fs::create_dir(&credentials).unwrap();
-    fs::write(
-        credentials.join("musterd.pass"),
+    write_secret(
+        &credentials.join("musterd.pass"),
         &server.musterd().unwrap().password,
-    )
-    .unwrap();
+    );
 }
 
 async fn claim(app: &Router, task: &TaskView, lease: &str) -> ClaimResponse {
@@ -1205,4 +1204,18 @@ async fn a_kill_between_the_write_and_the_push_repeats_the_push_at_the_restart()
     );
     assert!(restarted.child.try_wait().unwrap().is_none());
     restarted.kill();
+}
+
+/// Writes a password file as an install does: mode 600, so `read_password` accepts it.
+fn write_secret(path: &std::path::Path, contents: impl AsRef<[u8]>) {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .and_then(|mut file| file.write_all(contents.as_ref()))
+        .unwrap();
 }

@@ -304,7 +304,7 @@ fn run_musterd(database_url: &str, password: &str) -> (ExitStatus, String) {
     std::fs::write(&config, config_text(bind, database_url, &tokens)).unwrap();
     let credentials = dir.path().join("credentials");
     std::fs::create_dir(&credentials).unwrap();
-    std::fs::write(credentials.join("musterd.pass"), format!("{password}\n")).unwrap();
+    write_secret(&credentials.join("musterd.pass"), format!("{password}\n"));
     let mut child = Sandbox::new(dir.path())
         .command(env!("CARGO_BIN_EXE_musterd"))
         .arg("--config")
@@ -819,7 +819,7 @@ fn peer_check_local_starts_with_no_token_and_accepts_the_first_one_rotated() {
             std::fs::write(&config, settings).unwrap();
             let credentials = dir.path().join("credentials");
             std::fs::create_dir(&credentials).unwrap();
-            std::fs::write(credentials.join("musterd.pass"), format!("{password}\n")).unwrap();
+            write_secret(&credentials.join("musterd.pass"), format!("{password}\n"));
 
             let mut child = ChildGuard(
                 sandbox
@@ -900,7 +900,7 @@ fn an_invalid_existing_token_file_still_prevents_startup() {
     std::fs::write(&config, config_text(bind, "ws://127.0.0.1:1", &tokens_path)).unwrap();
     let credentials = dir.path().join("credentials");
     std::fs::create_dir(&credentials).unwrap();
-    std::fs::write(credentials.join("musterd.pass"), "secret\n").unwrap();
+    write_secret(&credentials.join("musterd.pass"), "secret\n");
 
     let output = Sandbox::new(dir.path())
         .command(env!("CARGO_BIN_EXE_musterd"))
@@ -920,6 +920,39 @@ fn an_invalid_existing_token_file_still_prevents_startup() {
 }
 
 #[test]
+fn musterd_serve_refuses_a_password_file_others_may_read_and_says_chmod_600() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let tokens_path = dir.path().join("machine-tokens.toml");
+    let bind = SocketAddr::from((Ipv4Addr::LOCALHOST, block_port()));
+    let config = dir.path().join("musterd.toml");
+    std::fs::write(&config, config_text(bind, "ws://127.0.0.1:1", &tokens_path)).unwrap();
+    let credentials = dir.path().join("credentials");
+    std::fs::create_dir(&credentials).unwrap();
+    let password = credentials.join("musterd.pass");
+    write_secret(&password, "s3cret\n");
+    std::fs::set_permissions(&password, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    let output = Sandbox::new(dir.path())
+        .command(env!("CARGO_BIN_EXE_musterd"))
+        .arg("--config")
+        .arg(&config)
+        .arg("serve")
+        .env("CREDENTIALS_DIRECTORY", &credentials)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("mode 0644"), "{stderr}");
+    assert!(
+        stderr.contains(&format!("chmod 600 {}", password.display())),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("s3cret"), "password leaked in {stderr}");
+}
+
+#[test]
 fn musterd_serve_refuses_invalid_password_files_before_connecting() {
     for (label, contents, expected) in [
         ("two newlines", "s3cret\n\n", "control character"),
@@ -933,7 +966,7 @@ fn musterd_serve_refuses_invalid_password_files_before_connecting() {
         std::fs::write(&config, config_text(bind, "ws://127.0.0.1:1", &tokens_path)).unwrap();
         let credentials = dir.path().join("credentials");
         std::fs::create_dir(&credentials).unwrap();
-        std::fs::write(credentials.join("musterd.pass"), contents).unwrap();
+        write_secret(&credentials.join("musterd.pass"), contents);
 
         let output = Sandbox::new(dir.path())
             .command(env!("CARGO_BIN_EXE_musterd"))
@@ -1057,10 +1090,10 @@ fn during_a_slow_start_migrate_is_refused_and_socket_commands_answer_starting() 
         let bind = SocketAddr::from((Ipv4Addr::LOCALHOST, block_port()));
         let config = dir.path().join("musterd.toml");
         std::fs::write(&config, config_text(bind, &url, &tokens_path)).unwrap();
-        std::fs::write(dir.path().join("admin.pass"), format!("{admin_pw}\n")).unwrap();
+        write_secret(&dir.path().join("admin.pass"), format!("{admin_pw}\n"));
         let credentials = dir.path().join("credentials");
         std::fs::create_dir(&credentials).unwrap();
-        std::fs::write(credentials.join("musterd.pass"), format!("{musterd_pw}\n")).unwrap();
+        write_secret(&credentials.join("musterd.pass"), format!("{musterd_pw}\n"));
         let sandbox = Sandbox::new(dir.path());
 
         // Leave a stale socket behind: musterd must replace it before connecting.
@@ -1158,7 +1191,7 @@ fn musterd_waits_for_a_running_migrate_before_serving() {
         let sandbox = Sandbox::new(dir.path());
         let socket_path = sandbox.admin_socket();
         let password = &server.muster_admin().unwrap().password;
-        std::fs::write(dir.path().join("admin.pass"), format!("{password}\n")).unwrap();
+        write_secret(&dir.path().join("admin.pass"), format!("{password}\n"));
         std::fs::write(
             &config,
             config_text(bind, &format!("ws://{}", proxy.address()), &tokens),
@@ -1202,7 +1235,7 @@ fn musterd_waits_for_a_running_migrate_before_serving() {
         )
         .unwrap();
         let password = &server.musterd().unwrap().password;
-        std::fs::write(dir.path().join("musterd.pass"), format!("{password}\n")).unwrap();
+        write_secret(&dir.path().join("musterd.pass"), format!("{password}\n"));
         let log_path = dir.path().join("musterd.log");
         let mut child = ChildGuard(
             sandbox
@@ -1254,7 +1287,7 @@ fn a_second_musterd_waits_for_a_live_socket_before_connecting_to_surrealdb() {
         let tokens_path = dir.path().join("state/machine-tokens.toml");
         let credentials = dir.path().join("credentials");
         std::fs::create_dir(&credentials).unwrap();
-        std::fs::write(credentials.join("musterd.pass"), format!("{password}\n")).unwrap();
+        write_secret(&credentials.join("musterd.pass"), format!("{password}\n"));
         let sandbox = Sandbox::new(dir.path());
         let socket_path = sandbox.admin_socket();
         let serve = |config: &Path| {
@@ -1339,7 +1372,7 @@ fn a_failed_startup_removes_the_admin_socket_before_exiting() {
             std::fs::write(&config, config_text(bind, &url, &tokens_path)).unwrap();
             let credentials = dir.path().join("credentials");
             std::fs::create_dir(&credentials).unwrap();
-            std::fs::write(credentials.join("musterd.pass"), "wrong-password\n").unwrap();
+            write_secret(&credentials.join("musterd.pass"), "wrong-password\n");
             let sandbox = Sandbox::new(dir.path());
             let socket_path = sandbox.admin_socket();
 
@@ -1362,4 +1395,18 @@ fn a_failed_startup_removes_the_admin_socket_before_exiting() {
         .await
         .unwrap();
     });
+}
+
+/// Writes a password file as an install does: mode 600, so `read_password` accepts it.
+fn write_secret(path: &std::path::Path, contents: impl AsRef<[u8]>) {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .and_then(|mut file| file.write_all(contents.as_ref()))
+        .unwrap();
 }

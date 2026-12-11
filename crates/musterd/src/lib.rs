@@ -272,22 +272,95 @@ pub enum PasswordFileError {
     /// The password holds a control character, such as a second line.
     #[error("the password in {} holds a control character or a second line", .0.display())]
     ControlCharacter(PathBuf),
+    /// Group or others may read or change the file: its mode has a bit in `0o077`.
+    #[error(
+        "the password file {path} has mode {mode:04o}, so other users may read it: \
+         make it yours alone with `chmod 600 {path}`",
+        path = .path.display()
+    )]
+    Exposed {
+        /// The file.
+        path: PathBuf,
+        /// Its permission bits.
+        mode: u32,
+    },
+    /// The file belongs to another user than the one reading it, and not to root.
+    #[error(
+        "the password file {path} belongs to uid {owner}, not to this user (uid {user}) or \
+         root, so that user may read or change it: give it to this user with \
+         `chown {user} {path}`, then `chmod 600 {path}`",
+        path = .path.display()
+    )]
+    Owner {
+        /// The file.
+        path: PathBuf,
+        /// Its owner.
+        owner: u32,
+        /// The effective user reading it.
+        user: u32,
+    },
+}
+
+/// Whether a password file with `mode` and `owner`, read by the effective user `user`, is
+/// private enough to use (docs/security.md, "Password file format"): no permission bit for
+/// group or others, and owned by `user` or by root. Root may read any user's file: that is
+/// `sudo musterd admin define-users`, which reads the user's own `musterd.pass`, `admin.pass`
+/// and `backup.pass` beside root's `/etc/muster/root.pass`.
+///
+/// # Errors
+/// [`PasswordFileError::Exposed`] or [`PasswordFileError::Owner`].
+pub fn check_password_file(
+    path: &std::path::Path,
+    mode: u32,
+    owner: u32,
+    user: u32,
+) -> Result<(), PasswordFileError> {
+    if mode & 0o077 != 0 {
+        return Err(PasswordFileError::Exposed {
+            path: path.to_owned(),
+            mode: mode & 0o7777,
+        });
+    }
+    if owner != user && owner != 0 && user != 0 {
+        return Err(PasswordFileError::Owner {
+            path: path.to_owned(),
+            owner,
+            user,
+        });
+    }
+    Ok(())
 }
 
 /// Reads a password from `path`: the file's text without at most one trailing `\n` or `\r\n`
 /// (docs/security.md, "SurrealDB credentials"). Both `musterd serve` and `musterd admin`
-/// use this reader so every password file follows one rule.
+/// use this reader so every password file follows one rule. The file must be private
+/// ([`check_password_file`]), as the opened file's own metadata says, so a file replaced
+/// between the check and the read can't slip through.
 ///
 /// # Errors
 /// [`PasswordFileError::Read`] when the file can't be read or isn't UTF-8;
+/// [`PasswordFileError::Exposed`] or [`PasswordFileError::Owner`] when it isn't private;
 /// [`PasswordFileError::Empty`] when nothing remains after dropping one trailing newline;
 /// [`PasswordFileError::ControlCharacter`] when any control character (including a second
 /// newline or a lone `\r`) remains.
 pub fn read_password(path: &std::path::Path) -> Result<Secret, PasswordFileError> {
-    let text = std::fs::read_to_string(path).map_err(|source| PasswordFileError::Read {
+    use std::io::Read as _;
+    use std::os::unix::fs::MetadataExt as _;
+
+    let unreadable = |source| PasswordFileError::Read {
         path: path.to_owned(),
         source,
-    })?;
+    };
+    let mut file = std::fs::File::open(path).map_err(unreadable)?;
+    let metadata = file.metadata().map_err(unreadable)?;
+    check_password_file(
+        path,
+        metadata.mode(),
+        metadata.uid(),
+        rustix::process::geteuid().as_raw(),
+    )?;
+    let mut text = String::new();
+    file.read_to_string(&mut text).map_err(unreadable)?;
     let password = text
         .strip_suffix("\r\n")
         .or_else(|| text.strip_suffix('\n'))

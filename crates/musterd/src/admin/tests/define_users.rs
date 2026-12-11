@@ -192,7 +192,7 @@ async fn a_missing_password_file_changes_nothing() {
         assert_eq!(error.exit_code(), ExitCode::BadInput);
         let shown = chain(error);
         assert!(shown.contains(missing), "{shown}");
-        std::fs::write(&path, held).unwrap();
+        crate::tests::write_secret(&path, held);
     }
     assert!(!signs_in(&server, "musterd", "a").await);
     assert!(!signs_in(&server, "muster_admin", "b").await);
@@ -226,7 +226,7 @@ async fn root_password_file_reads_root_s_password_from_the_named_file_and_no_oth
     std::fs::remove_file(&default).unwrap();
     let own = rig.dir.path().join("home/config");
     std::fs::create_dir_all(&own).unwrap();
-    std::fs::write(own.join("root.pass"), held).unwrap();
+    crate::tests::write_secret(&own.join("root.pass"), held);
 
     let out = rig
         .run(Admin::DefineUsers {
