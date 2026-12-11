@@ -273,3 +273,24 @@ async fn export_streams_projects_tasks_links_and_notes_as_ndjson_without_tokens(
         .await
         .expect_problem(ExitCode::BadInput);
 }
+
+#[tokio::test]
+async fn list_pages_in_id_order_and_names_where_the_next_page_starts() {
+    let app = App::new();
+    app.project().await;
+    for title in ["a", "b", "c"] {
+        app.task(title).await;
+    }
+    let first = app.get("/tasks?limit=2").await.json();
+    assert_eq!(ids(&first), ["uwb-1", "uwb-2"]);
+    assert_eq!(first["next"], "uwb-2");
+    let last = app.get("/tasks?limit=2&after=uwb-2").await.json();
+    assert_eq!(ids(&last), ["uwb-3"]);
+    assert!(last.get("next").is_none());
+    let exact = app.get("/tasks?limit=3").await.json();
+    assert_eq!(ids(&exact).len(), 3);
+    assert!(exact.get("next").is_none());
+    app.get("/tasks?limit=0")
+        .await
+        .expect_problem(ExitCode::BadInput);
+}

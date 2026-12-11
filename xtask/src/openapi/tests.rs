@@ -360,6 +360,8 @@ fn each_operation_takes_its_query_parameters() {
             "listTasks",
             vec![
                 ("claimed_by", false),
+                ("limit", false),
+                ("after", false),
                 ("label", false),
                 ("project", false),
                 ("status", false),

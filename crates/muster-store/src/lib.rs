@@ -120,6 +120,10 @@ pub struct TaskFilter {
     pub labels: BTreeSet<String>,
     /// Only tasks claimed by this agent.
     pub claimed_by: Option<AgentId>,
+    /// Only tasks after this one in id order: the last task of the page before.
+    pub after: Option<TaskId>,
+    /// At most this many, in id order; all of them when absent.
+    pub limit: Option<NonZeroU32>,
 }
 
 /// A task to create.

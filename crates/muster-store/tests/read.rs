@@ -347,6 +347,17 @@ fn tasks_filters_by_project_status_labels_and_claimer_in_id_order() {
                 .unwrap(),
             want(&["uwb-10"])
         );
+        // A page, and the one after it.
+        let page = |after: Option<&str>| TaskFilter {
+            after: after.map(|a| a.parse().unwrap()),
+            limit: core::num::NonZeroU32::new(2),
+            ..TaskFilter::default()
+        };
+        let first = store.tasks(&page(None)).await.unwrap();
+        assert_eq!(first.len(), 2);
+        let last = first[1].id.to_string();
+        let second = store.tasks(&page(Some(&last))).await.unwrap();
+        assert!(second.iter().all(|t| t.id > first[1].id));
         // All together.
         assert_eq!(
             store
@@ -355,6 +366,7 @@ fn tasks_filters_by_project_status_labels_and_claimer_in_id_order() {
                     statuses: BTreeSet::from([Status::InProgress]),
                     labels: labels(&["x"]),
                     claimed_by: Some("mac:w1".parse().unwrap()),
+                    ..TaskFilter::default()
                 })
                 .await
                 .unwrap(),

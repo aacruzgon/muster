@@ -176,7 +176,12 @@ impl Snapshot {
     pub fn fetch(client: &Client, now: Timestamp) -> Result<Self, ClientError> {
         let status: ServerStatus = client.read("/status", &[])?;
         let projects: ProjectList = client.read("/projects", &[])?;
-        let tasks: TaskList = client.read("/tasks", &[])?;
+        let mut tasks: TaskList = client.read("/tasks", &[])?;
+        while let Some(after) = tasks.next.take() {
+            let page: TaskList = client.read("/tasks", &[("after", after.to_string().as_str())])?;
+            tasks.tasks.extend(page.tasks);
+            tasks.next = page.next;
+        }
         let ready: TaskList = client.read("/ready", &[("limit", READY_LIMIT)])?;
         let doctor: DoctorReport = client.read("/doctor", &[])?;
         let mut details = Vec::new();

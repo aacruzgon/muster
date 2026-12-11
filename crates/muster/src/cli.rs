@@ -185,6 +185,13 @@ pub struct ListArgs {
     /// Only tasks with these labels.
     #[arg(long)]
     pub label: Vec<String>,
+    /// Give one page of at most this many, and where the next starts; without this and
+    /// `--after`, every page is read and listed.
+    #[arg(long)]
+    pub limit: Option<NonZeroU32>,
+    /// Start after this task: the `next` of the page before.
+    #[arg(long)]
+    pub after: Option<TaskId>,
 }
 
 /// `muster search`.

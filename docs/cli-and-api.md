@@ -8,7 +8,7 @@ The CLI (`muster`) is a thin client of one versioned HTTP API (`/v1`) served by 
 | --- | --- | --- |
 | `muster ready [--label L] [--limit 20]` | Ready tasks, by priority then age; never epics | no |
 | `muster show ID [--events] [--notes]` / `--brief` | One task with its links, claim, notes and history. `--brief` prints instead the brief a worker is started with, as Markdown (`muster_core::Brief`, [rex-agent integration](rex-agent-integration.md#spawning-from-a-task)); it takes neither `--events` nor `--notes`, and with `--json` it is bad input (exit 1) | no |
-| `muster list [--status S] [--mine] [--label L]` | Filtered task list; statuses `open`, `in_progress`, `blocked`, `closed` | no |
+| `muster list [--status S] [--mine] [--label L] [--limit N] [--after ID]` | Filtered task list, in id order; statuses `open`, `in_progress`, `blocked`, `closed`. `GET /v1/tasks` gives a page (`limit` 100 by default, 500 at most) and, when more follow, `next`, the last task id, to send as `after`; the CLI follows `next` until the end unless `--limit` or `--after` asks for one page, and then prints `more: --after ID` (JSON: `next`) | no |
 | `muster search TEXT [--limit 20]` | Full-text search over titles, bodies and notes, one line per task, best first ([below](#search)); empty or blank `TEXT` is bad input (exit 1) | no |
 | `muster graph ID [--depth 3]` | What blocks the task and what it blocks, as a tree | no |
 | `muster create TITLE [--body -] [--kind K] [-p N] [--label L] [--acceptance A] [--file F] [--blocks ID] [--parent ID]` | New task; `-` reads the body from stdin | yes |

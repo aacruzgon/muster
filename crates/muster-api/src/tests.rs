@@ -57,6 +57,7 @@ fn no_task_response_carries_a_claim_token() {
     let view = TaskView::from(&task);
     let list = serde_json::to_string(&TaskList {
         tasks: vec![view.clone()],
+        next: None,
     })
     .unwrap();
     let detail = serde_json::to_string(&TaskDetail {
@@ -645,6 +646,7 @@ fn every_response() -> Vec<(&'static str, Value, Reader)> {
             "TaskList",
             v(&TaskList {
                 tasks: vec![held.clone(), closed.clone()],
+                next: None,
             }),
             reread::<TaskList>,
         ),
@@ -1339,7 +1341,7 @@ fn each_operation_that_reads_a_query_names_its_parameters() {
     };
     assert_eq!(
         names("listTasks"),
-        ["project", "status", "label", "claimed_by"]
+        ["project", "status", "label", "claimed_by", "limit", "after"]
     );
     assert_eq!(names("unsubscribe"), ["project"]);
     assert_eq!(names("listInbox"), ["after", "wait"]);

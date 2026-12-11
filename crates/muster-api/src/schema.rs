@@ -361,6 +361,8 @@ macro_rules! param_schemas {
 param_schemas! {
     /// A project key's schema.
     ProjectKeyParam => project_key;
+    /// A task id's schema.
+    TaskIdParam => task_id;
     /// An agent's schema.
     AgentIdParam => agent_id;
     /// A status's schema.
