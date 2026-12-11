@@ -1,0 +1,57 @@
+ muster   ◆ 2 need you             ● live · 2 s 17:42
+ 7 working · ready 5 · blocked 2 · health ok · 1 warn
+
+ NEEDS YOU 2 ────────────────────────────────────────
+ ◆ uwb-142 blocked on you                       1h04m
+   Need measured heights of anchors 3 and 4; the CAD…
+   holds uwb-143, uwb-147
+
+ ◆ mus-61 blocked on you                          26m
+   read_password: strip every trailing newline (D3),…
+   holds mus-59, mus-63
+
+ AGENTS 7 ───────────────────────────────────────────
+ ◑ uwb-fw-ota       uwb-151                ■□□□ 2m
+   working 1h35m · lease ending
+ ◑ d6-peer-modes    mus-92                 ■■■■ 14m
+   quiet 34m
+ ◑ pr71-audit       mus-96                 ■■□□ 9m
+   working 22m · note 6m
+ ◑ gfs-walk-timing  gfs-208                ■■■□ 10m
+   working 57m · note 1m
+ ◑ r4-notifier      mus-88                 ■■■□ 11m
+   working 2h41m · note 3m
+ ◑ codex-c4-run     mus-95                 ■■■□ 12m
+   working 39m · note 12m
+ ◑ k12-agents       mus-91                 ■■■□ 13m
+   working 48m · note 9m
+ first responder not available yet
+
+ HORIZON ────────────────────────────────────────────
+ now    2 need you
+ 17:44  uwb-151 lease ends
+ 18:00  mus-132 deferral ends
+
+ VITALS gray = normal ───────────────────────────────
+ ▂▂▃▂▂▂▃▂  read p95 18 ms ≤ 50
+ ▃▃▂▃▃▂▃▃  write p95 38 ms ≤ 100
+
+ WATCHING FOR YOU ───────────────────────────────────
+ answers 2 s · push n/a · health watch ✓
+
+ SINCE YOU LEFT ─────────────────────────────────────
+ not available yet · needs your read position (R4)
+
+ BOARD ──────────────────────────────────────────────
+ gfs    ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━  141/160
+ mus    ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━  74/140
+ uwb    ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━  168/210
+
+
+
+
+
+
+
+
+  1  overview    5  health    q  quit    at @overview

@@ -1,15 +1,18 @@
 //! Golden images: each screen drawn from a fixture snapshot and compared with its PNG
 //! in `tests/golden/`, with a tolerance, since anti-aliasing may differ by a step
-//! between CPUs (`vello_cpu` picks NEON or AVX2). The test is the goldens' one writer:
+//! between CPUs (`vello_cpu` picks NEON or AVX2), and its cells' text with the `.txt`
+//! beside it, exactly. The test is the goldens' one writer:
 //! `MUSTER_UI_BLESS=1 cargo test -p muster-ui --test golden` rewrites them.
 
 use std::path::{Path, PathBuf};
 
 use jiff::tz::TimeZone;
+use muster_ui::canvas::{Canvas, Pixels};
 use muster_ui::graphic::CellSize;
-use muster_ui::screens::Screen;
+use muster_ui::model::Model;
+use muster_ui::screens::{self, Screen};
 use muster_ui::snapshot::Snapshot;
-use muster_ui::theme::Mode;
+use muster_ui::theme::{Mode, Theme};
 use muster_ui::{Render, render_png};
 
 /// The largest difference in one channel that counts as the same pixel.
@@ -61,6 +64,30 @@ fn difference(got: &[u8], want: &[u8]) -> (usize, f64) {
     )
 }
 
+/// The screen's cells as text, one line per row, as `render_png` lays them out. Text
+/// is the same on every CPU, so it is compared exactly: the pixel tolerance would let
+/// a few changed words through on a large image.
+fn cells_text(snapshot: &Snapshot, r: &Render) -> String {
+    let model = Model::new(snapshot, snapshot.taken_at, r.tz.clone());
+    let pixels = if r.screen == Screen::Narrow || r.cols < 60 {
+        Pixels::TextOnly
+    } else {
+        Pixels::Drawn
+    };
+    let mut canvas = Canvas::new(r.cols, r.rows, Theme::new(r.mode), pixels);
+    screens::draw(r.screen, &model, &mut canvas);
+    let frame = canvas.finish();
+    let mut out = String::new();
+    for y in 0..frame.cells.area.height {
+        let line: String = (0..frame.cells.area.width)
+            .map(|x| frame.cells[(x, y)].symbol())
+            .collect();
+        out.push_str(line.trim_end());
+        out.push('\n');
+    }
+    out
+}
+
 fn check(name: &str, fixture_name: &str, screen: Screen, size: (u16, u16), mode: Mode) {
     let cell = CellSize::RETINA;
     let r = Render {
@@ -71,12 +98,23 @@ fn check(name: &str, fixture_name: &str, screen: Screen, size: (u16, u16), mode:
         mode,
         tz: TimeZone::UTC,
     };
-    let got = render_png(&fixture(fixture_name), &r).unwrap();
+    let snapshot = fixture(fixture_name);
+    let got = render_png(&snapshot, &r).unwrap();
+    let text = cells_text(&snapshot, &r);
     let path = root().join("golden").join(format!("{name}.png"));
+    let text_path = path.with_extension("txt");
     if std::env::var_os("MUSTER_UI_BLESS").is_some() {
         std::fs::write(&path, &got).unwrap();
+        std::fs::write(&text_path, &text).unwrap();
         return;
     }
+    let want_text = std::fs::read_to_string(&text_path)
+        .unwrap_or_else(|e| panic!("{}: {e}; MUSTER_UI_BLESS=1 writes it", text_path.display()));
+    assert!(
+        text == want_text,
+        "{name}: the screen's text differs from {}",
+        text_path.display()
+    );
     let want = std::fs::read(&path)
         .unwrap_or_else(|e| panic!("{}: {e}; MUSTER_UI_BLESS=1 writes it", path.display()));
     let (differ, share) = difference(&got, &want);
