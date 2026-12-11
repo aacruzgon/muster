@@ -263,6 +263,34 @@ fn an_inbox_is_one_agents_notices_oldest_first_a_page_at_a_time() {
     });
 }
 
+/// `after` is any number from 0 (`GET /v1/inbox?after=`), so one past what the database
+/// stores as an `int` is an empty page, as in the in-memory store, never an unavailable
+/// store (503, which the CLI retries).
+#[test]
+fn an_inbox_after_a_number_no_notice_can_have_is_empty() {
+    run(|| async {
+        let Some((_server, store)) = setup().await else {
+            return;
+        };
+        let _ = store
+            .write_notices(vec![notice("mac:w1", NoticeKind::Closed, "pj-1", "c1")])
+            .await
+            .unwrap();
+        for after in [
+            i64::MAX.unsigned_abs(),
+            i64::MAX.unsigned_abs() + 1,
+            u64::MAX,
+        ] {
+            let past = store
+                .inbox(&page("mac:w1", Some(after), 100))
+                .await
+                .unwrap();
+            assert!(past.notices.is_empty(), "after {after}: {past:?}");
+            assert!(!past.more, "after {after}");
+        }
+    });
+}
+
 #[test]
 fn the_read_position_only_moves_forward_and_never_past_what_was_written() {
     run(|| async {

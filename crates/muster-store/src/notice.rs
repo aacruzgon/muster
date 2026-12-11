@@ -305,11 +305,14 @@ pub(crate) async fn inbox(store: &SurrealStore, query: &InboxQuery) -> StoreResu
                 let stored: Option<i64> = res.take(0)?;
                 let read = number(stored, NoticeNumber::NONE)?;
                 let after = query.after.unwrap_or(read);
+                // No notice is numbered past `i64::MAX` (`as_int`), so a caller's `after`
+                // beyond it is an empty page, not a number the store can't hold.
+                let after = i64::try_from(after.get()).unwrap_or(i64::MAX);
                 let mut res = tx
                     .run(
                         Stmt::new(PAGE)
                             .bind(AGENT, query.agent.to_string())
-                            .bind(AFTER, as_int(after)?)
+                            .bind(AFTER, after)
                             .bind(LIMIT, i64::from(query.limit.get()).saturating_add(1)),
                     )
                     .await?;
