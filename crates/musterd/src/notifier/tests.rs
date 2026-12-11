@@ -36,6 +36,8 @@ use crate::config::Config;
 struct Hooked {
     inner: Arc<MemStore>,
     during_scan: Mutex<Option<(WriteContext, CloseRequest)>>,
+    /// Whether reading the owed pushes fails.
+    owed_unreadable: std::sync::atomic::AtomicBool,
 }
 
 impl Hooked {
@@ -319,6 +321,12 @@ impl Store for Hooked {
         after: Option<(AgentId, NoticeNumber)>,
         limit: NonZeroU32,
     ) -> StoreResult<Vec<muster_store::PendingPush>> {
+        if self
+            .owed_unreadable
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(muster_store::StoreError::Unavailable("owed pushes".into()));
+        }
         self.inner.pending_pushes(after, limit).await
     }
     async fn settle_pushes(
@@ -399,6 +407,7 @@ impl Fx {
         let store = Arc::new(Hooked {
             inner: Arc::clone(&mem),
             during_scan: Mutex::new(None),
+            owed_unreadable: std::sync::atomic::AtomicBool::new(false),
         });
         let now = clock.clone();
         let state =
@@ -1089,7 +1098,7 @@ impl Fx {
 }
 
 /// A notice written before a crash and never pushed is pushed when the notifier starts
-/// again, before it follows the feed, and is then no longer owed.
+/// again, and is then no longer owed.
 #[tokio::test]
 async fn a_push_a_crash_left_owed_is_pushed_at_the_next_start() {
     let mut fx = Fx::new().await;
@@ -1097,7 +1106,14 @@ async fn a_push_a_crash_left_owed_is_pushed_at_the_next_start() {
     let log = stand_in(&fx, 0, None);
     let task = fx.task().await;
     fx.push_to_rex("mac:w1").await;
-    let notice = fx.written("mac:w1", &task, "ev-1", fx.clock.now()).await;
+    let notice = fx
+        .written(
+            "mac:w1",
+            &task,
+            "ev-1",
+            fx.clock.now() - SignedDuration::from_secs(1),
+        )
+        .await;
     assert_eq!(
         fx.owed().await,
         [("mac:w1".to_owned(), notice.number.get(), 0)]
@@ -1133,7 +1149,14 @@ async fn a_failed_push_is_tried_again_at_each_start_and_given_up_after_five() {
             fx.clock.now() - SignedDuration::from_hours(24),
         )
         .await;
-    let notice = fx.written("mac:w1", &task, "ev-1", fx.clock.now()).await;
+    let notice = fx
+        .written(
+            "mac:w1",
+            &task,
+            "ev-1",
+            fx.clock.now() - SignedDuration::from_secs(1),
+        )
+        .await;
     let n = notice.number.get();
     let w1 = |tries: u32| ("mac:w1".to_owned(), n, tries);
     // Three tries spent before.
@@ -1223,4 +1246,97 @@ async fn pushes_to_several_recipients_run_at_once_and_a_timeout_ends_the_batch()
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(saved > before, "the cursor moved once the batch ended");
+}
+
+/// Owed pushes that hang hold back no new notice: the retry runs beside the feed, so a close
+/// made after the start reaches its subscriber's inbox and push while the retry still waits
+/// on its own push's timeout.
+#[tokio::test]
+async fn owed_pushes_that_hang_hold_back_no_new_notice() {
+    let mut fx = Fx::new().await;
+    with_cursor(&fx);
+    fx.state.notices().set_push_timeout(Duration::from_secs(5));
+    let log = stand_in(&fx, 0, Some("mac:w1"));
+    for who in ["mac:w1", "mac:w2"] {
+        fx.push_to_rex(who).await;
+    }
+    fx.watch("mac:w2", Some("uwb"), &[NoticeKind::Closed]).await;
+    let task = fx.task().await;
+    let owed = fx
+        .written(
+            "mac:w1",
+            &task,
+            "ev-0",
+            fx.clock.now() - SignedDuration::from_secs(1),
+        )
+        .await;
+    fx.start();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let closed_at = std::time::Instant::now();
+    fx.close("mac:orch", &task, Credential::Force).await;
+    let pushed = called(&log, 1).await;
+    let told = fx.inbox("mac:w2").await;
+    assert_eq!(
+        pushed,
+        [format!(
+            "mac:w2 [muster #{}] {task}: closed",
+            told[0].number
+        )]
+    );
+    assert!(
+        closed_at.elapsed() < Duration::from_secs(4),
+        "the new notice waited for the owed push: {:?}",
+        closed_at.elapsed()
+    );
+    // The hanging retry ends at its timeout, one more try counted.
+    let want = [("mac:w1".to_owned(), owed.number.get(), 1)];
+    assert_eq!(fx.wait_owed(&want).await, want);
+}
+
+/// A store that can't list the owed pushes holds back no new notice either: the retry gives
+/// up after its reads, counted for doctor, and the owed push waits for the next start.
+#[tokio::test]
+async fn an_owed_list_that_cant_be_read_holds_back_no_new_notice() {
+    let mut fx = Fx::new().await;
+    with_cursor(&fx);
+    let log = stand_in(&fx, 0, None);
+    fx.push_to_rex("mac:w2").await;
+    fx.watch("mac:w2", Some("uwb"), &[NoticeKind::Closed]).await;
+    let task = fx.task().await;
+    let owed = fx
+        .written(
+            "mac:w2",
+            &task,
+            "ev-0",
+            fx.clock.now() - SignedDuration::from_secs(1),
+        )
+        .await;
+    fx.store
+        .owed_unreadable
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    fx.start();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let closed_at = std::time::Instant::now();
+    fx.close("mac:orch", &task, Credential::Force).await;
+    let pushed = called(&log, 1).await;
+    assert!(closed_at.elapsed() < Duration::from_secs(4));
+    let told = fx.inbox("mac:w2").await;
+    let closed = told.last().unwrap();
+    assert_ne!(closed.number, owed.number);
+    assert_eq!(
+        pushed,
+        [format!("mac:w2 [muster #{}] {task}: closed", closed.number)]
+    );
+    for _ in 0..100 {
+        if fx.state.notices().owed_read_failures() >= u64::from(super::RETRY_READS) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        fx.state.notices().owed_read_failures(),
+        u64::from(super::RETRY_READS)
+    );
+    let want = [("mac:w2".to_owned(), owed.number.get(), 0)];
+    assert_eq!(fx.owed().await, want);
 }

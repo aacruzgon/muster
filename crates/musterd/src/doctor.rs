@@ -73,7 +73,10 @@ async fn report<S: Store>(State(state): State<AppState<S>>) -> Json<DoctorReport
     let mut checks = Vec::new();
     database_checks(db, sync, definitions, state.vitals(), &mut checks);
     checks.extend(stale_claims_check(claims));
-    checks.push(pending_pushes_check(owed));
+    checks.push(pending_pushes_check(
+        owed,
+        state.notices().owed_read_failures(),
+    ));
     checks.extend(backup_section(backups, &state.config().health, now));
     if let Some(p7) = p7 {
         checks.extend(p7);
@@ -313,15 +316,26 @@ fn stale_claims_check(
 const GAVE_UP_WINDOW: SignedDuration = SignedDuration::from_hours(24);
 
 /// `pending_pushes`: `warn` when the notifier gave a push up in the last 24 hours, after five
-/// tries or a day (docs/notices.md, "Delivery guarantees"); the pushes still owed, which a
-/// restart pushes again, are in the detail.
+/// tries or a day (docs/notices.md, "Delivery guarantees"), or when this start couldn't read
+/// the owed pushes (`unread`, the failed reads since it started), which then wait for the
+/// next start; the pushes still owed are in the detail.
 fn pending_pushes_check(
     result: Result<
         muster_store::StoreResult<muster_store::PushBacklog>,
         tokio::time::error::Elapsed,
     >,
+    unread: u64,
 ) -> CheckResult {
     let (level, detail) = match result {
+        Ok(Ok(backlog)) if unread > 0 => (
+            CheckLevel::Warn,
+            format!(
+                "the owed pushes couldn't be read at this start ({unread} failed reads); \
+                 {} owed wait for the next start; {} given up in the last 24 h",
+                pushes(backlog.pending),
+                pushes(backlog.gave_up)
+            ),
+        ),
         Ok(Ok(backlog)) if backlog.gave_up == 0 => (
             CheckLevel::Ok,
             format!(

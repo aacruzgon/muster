@@ -572,22 +572,30 @@ fn the_tailscale_check_runs_only_in_tailscale_mode() {
 #[test]
 fn pending_pushes_warn_only_when_one_was_given_up() {
     let backlog = |pending, gave_up| Ok(Ok(muster_store::PushBacklog { pending, gave_up }));
-    let none = pending_pushes_check(backlog(0, 0));
+    let none = pending_pushes_check(backlog(0, 0), 0);
     assert_eq!(none.check, DoctorCheck::PendingPushes);
     assert_eq!(none.level, CheckLevel::Ok);
     assert_eq!(none.detail, "0 pushes owed; none given up in the last 24 h");
-    let owed = pending_pushes_check(backlog(1, 0));
+    let owed = pending_pushes_check(backlog(1, 0), 0);
     assert_eq!(owed.level, CheckLevel::Ok);
     assert_eq!(owed.detail, "1 push owed; none given up in the last 24 h");
-    let given_up = pending_pushes_check(backlog(3, 1));
+    let given_up = pending_pushes_check(backlog(3, 1), 0);
     assert_eq!(given_up.level, CheckLevel::Warn);
     assert_eq!(
         given_up.detail,
         "1 push given up in the last 24 h, after 5 tries or a day; their notices are in the \
          inbox; 3 pushes owed"
     );
-    let failed = pending_pushes_check(Ok(Err(muster_store::StoreError::Unavailable(
-        "down".into(),
-    ))));
+    let unread = pending_pushes_check(backlog(2, 0), 3);
+    assert_eq!(unread.level, CheckLevel::Warn);
+    assert_eq!(
+        unread.detail,
+        "the owed pushes couldn't be read at this start (3 failed reads); 2 pushes owed wait \
+         for the next start; 0 pushes given up in the last 24 h"
+    );
+    let failed = pending_pushes_check(
+        Ok(Err(muster_store::StoreError::Unavailable("down".into()))),
+        0,
+    );
     assert_eq!(failed.level, CheckLevel::Fail);
 }
