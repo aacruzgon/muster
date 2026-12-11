@@ -718,3 +718,31 @@ fn a_narrow_head_never_cuts_a_time_in_two() {
         }
     }
 }
+
+/// A reason's later line that ends in two spaces (Markdown's line break) reads as a
+/// label with nothing after it, which can be wider than the pane.
+#[test]
+fn a_head_line_wider_than_the_pane_with_no_value_is_still_shown() {
+    let mut s = fixture("task-view");
+    let mut blocked = s
+        .tasks
+        .iter()
+        .find_map(|t| t.blocked.clone())
+        .expect("a blocked task");
+    blocked.reason =
+        "first\nthe second line of this reason ends in a line break  \nlast".to_owned();
+    s.details[0].task.blocked = Some(blocked);
+    for cols in [28, 40, 160] {
+        let model = Model::new(&s, s.taken_at, TimeZone::UTC);
+        let mut canvas = Canvas::new(cols, 80, Theme::new(Mode::Light), Pixels::Drawn);
+        let id = "mus-88".parse().unwrap();
+        screens::detail::draw(&model, &mut canvas, Screen::Overview, &id, 0);
+        let f = canvas.finish();
+        let rows: Vec<String> = (4..79).map(|y| row_text(&f, y)).collect();
+        let words: Vec<&str> = rows.iter().flat_map(|r| r.split_whitespace()).collect();
+        assert!(
+            words.join(" ").contains("ends in a line break"),
+            "{cols}: {rows:#?}"
+        );
+    }
+}

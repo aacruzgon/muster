@@ -335,18 +335,21 @@ fn hanging(lead: &[(String, Pen)], value: &[(String, Pen)], room: u16) -> Vec<Li
     let fits =
         value.iter().map(|(t, _)| width(t)).sum::<usize>() + usize::from(pad) <= usize::from(room);
     // A word of the value wider than the column would be cut mid-word: then the field
-    // wraps as one run of text, where such a word gets a line of its own, whole.
+    // wraps as one run of text, where such a word gets a line of its own, whole. So
+    // does one whose lead leaves no column: a later line of a free-text field can read
+    // as a label of any width with nothing after it.
+    let column = room.saturating_sub(pad);
     let longest = value
         .iter()
         .flat_map(|(t, _)| t.split_whitespace())
         .map(width)
         .max()
         .unwrap_or(0);
-    if fits || longest > usize::from(room.saturating_sub(pad)) {
+    if fits || column == 0 || longest > usize::from(column) {
         let all: Vec<(String, Pen)> = lead.iter().chain(value).cloned().collect();
         return runs(&all, room);
     }
-    markdown::wrap(value, room - pad)
+    markdown::wrap(value, column)
         .into_iter()
         .enumerate()
         .map(|(i, parts)| {
