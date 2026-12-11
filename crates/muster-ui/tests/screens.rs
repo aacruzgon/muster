@@ -1170,3 +1170,105 @@ fn audit_the_checks_panel_pushes_nothing_out_at_any_size() {
         }
     }
 }
+
+/// `s` as answered at `at`, every lease renewed past it: only the wait changes.
+fn answered_at(s: &Snapshot, at: jiff::Timestamp) -> Snapshot {
+    let mut s = s.clone();
+    s.taken_at = at;
+    s.answered_at = Some(at);
+    for t in &mut s.tasks {
+        if let Some(c) = t.claim.as_mut() {
+            c.lease_until = at + jiff::SignedDuration::from_mins(10);
+        }
+    }
+    s
+}
+
+/// A wait has a limit: just under 4 h after its report a holder still waits, calm;
+/// at 4 h with no new note it is quiet again, the ochre edge and all, says how long it
+/// has waited, and sorts with the quiet ones.
+#[test]
+fn a_wait_past_four_hours_is_quiet_again() {
+    use muster_ui::model::WAITING_AT_MOST;
+    let s = fixture("needs-you");
+    let since = |task: &str| {
+        attention_of(&s, task)
+            .1
+            .unwrap_or_else(|| panic!("{task} waits"))
+            .since
+    };
+    let second = jiff::SignedDuration::from_secs(1);
+    for (task, calm, quiet) in [
+        (
+            "mus-91",
+            "waiting for review · PR #72",
+            "waiting 4h+ · PR #72",
+        ),
+        (
+            "mus-95",
+            "reported · awaiting a reply",
+            "reported 4h+ ago · awaiting a reply",
+        ),
+    ] {
+        let under = answered_at(&s, since(task) + WAITING_AT_MOST - second);
+        let (attention, waiting) = attention_of(&under, task);
+        assert_eq!(attention, Attention::Waiting, "{task}");
+        assert_eq!(
+            waiting.map(|w| (w.long, w.words())),
+            Some((false, calm.to_owned()))
+        );
+        assert!(
+            text(&under, Screen::Narrow, 80, 60).contains(calm),
+            "{task}"
+        );
+
+        let over = answered_at(&s, since(task) + WAITING_AT_MOST + second);
+        let (attention, waiting) = attention_of(&over, task);
+        assert_eq!(attention, Attention::Quiet, "{task}");
+        assert_eq!(
+            waiting.map(|w| (w.long, w.words())),
+            Some((true, quiet.to_owned()))
+        );
+        let page = text(&over, Screen::Overview, 330, 100);
+        assert!(page.contains(quiet), "{task}: {page}");
+        assert!(page.contains("reported 4h"), "{task}: {page}");
+        assert!(
+            text(&over, Screen::Narrow, 80, 60).contains(quiet),
+            "{task}"
+        );
+        // Sorted with the quiet ones: nothing calmer comes before it.
+        let m = Model::new(&over, over.taken_at, TimeZone::UTC);
+        let at = m
+            .strips
+            .iter()
+            .position(|st| st.task.to_string() == task)
+            .unwrap();
+        assert!(
+            m.strips[..at]
+                .iter()
+                .all(|st| st.attention <= Attention::Quiet),
+            "{task}"
+        );
+        assert!(
+            m.strips[at..]
+                .iter()
+                .all(|st| st.attention >= Attention::Quiet),
+            "{task}"
+        );
+        // Its edge is the warn ink's, as for any quiet holder.
+        let f = frame(&over, Screen::Overview, 330, 100);
+        let theme = Theme::new(Mode::Dark);
+        let name = if task == "mus-91" { "k12-agents" } else { "c4" };
+        let y = (0..100)
+            .find(|y| {
+                let row = row_text(&f, *y);
+                row.contains('◑') && row.contains(name)
+            })
+            .unwrap_or_else(|| panic!("{task}'s row"));
+        let edge = (0..330)
+            .map(|x| &f.cells[(x, y)])
+            .find(|cell| cell.symbol() == "▌")
+            .unwrap_or_else(|| panic!("{task}'s edge"));
+        assert_eq!(edge.fg, theme.cell(Ink::Warn), "{task}");
+    }
+}

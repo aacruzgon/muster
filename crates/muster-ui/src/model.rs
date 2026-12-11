@@ -23,6 +23,10 @@ pub const LEASE: SignedDuration = SignedDuration::from_mins(15);
 /// How long a claim may go without a note before its strip is tinted as quiet.
 pub const QUIET_AFTER: SignedDuration = SignedDuration::from_mins(30);
 
+/// How long a holder may wait after its report before the wait is news: past it, with
+/// no new note, its strip is quiet again (`waiting 4h+`), the ochre edge and all.
+pub const WAITING_AT_MOST: SignedDuration = SignedDuration::from_hours(4);
+
 /// A lease closer than this to its end is news: on the horizon, and a warn ring.
 pub const LEASE_WARN: SignedDuration = SignedDuration::from_mins(3);
 
@@ -151,37 +155,53 @@ pub struct Waiting {
     /// The pull request its notes since the claim name last (`PR #N`), if any: then it
     /// waits for review; without one, for a reply.
     pub pr: Option<u64>,
+    /// Whether it has waited [`WAITING_AT_MOST`] or longer: then its strip is quiet.
+    pub long: bool,
 }
 
 impl Waiting {
     /// What it waits for, in words: `waiting for review · PR #72`, or `reported ·
-    /// awaiting a reply`.
+    /// awaiting a reply`; past [`WAITING_AT_MOST`], `waiting 4h+ · PR #72` or
+    /// `reported 4h+ ago · awaiting a reply`.
     pub fn words(self) -> String {
-        match self.pr {
-            Some(n) => format!("waiting for review · PR #{n}"),
-            None => "reported · awaiting a reply".to_owned(),
-        }
+        self.wordings().swap_remove(0)
     }
 
     /// The longest of its wordings that fits `room` cells, shortest last: the pull
     /// request's number goes last.
     pub fn words_in(self, room: usize) -> String {
-        let all = match self.pr {
-            Some(n) => vec![
-                self.words(),
-                format!("for review · PR #{n}"),
-                format!("PR #{n}"),
-            ],
-            None => vec![
-                self.words(),
-                "awaiting a reply".to_owned(),
-                "reported".to_owned(),
-            ],
-        };
-        let last = all.last().cloned().unwrap_or_default();
+        let mut all = self.wordings();
+        let last = all.pop().unwrap_or_default();
         all.into_iter()
             .find(|w| crate::canvas::width(w) <= room)
             .unwrap_or(last)
+    }
+
+    /// Its wordings, longest first.
+    fn wordings(self) -> Vec<String> {
+        let long = format!("{}h+", WAITING_AT_MOST.as_hours());
+        match (self.pr, self.long) {
+            (Some(n), false) => vec![
+                format!("waiting for review · PR #{n}"),
+                format!("for review · PR #{n}"),
+                format!("PR #{n}"),
+            ],
+            (Some(n), true) => vec![
+                format!("waiting {long} · PR #{n}"),
+                format!("{long} · PR #{n}"),
+                format!("PR #{n}"),
+            ],
+            (None, false) => vec![
+                "reported · awaiting a reply".to_owned(),
+                "awaiting a reply".to_owned(),
+                "reported".to_owned(),
+            ],
+            (None, true) => vec![
+                format!("reported {long} ago · awaiting a reply"),
+                format!("reported {long} ago"),
+                format!("{long} ago"),
+            ],
+        }
     }
 }
 
@@ -192,7 +212,8 @@ pub enum Attention {
     Expired,
     /// The lease ends within the warn time.
     LeaseEnding,
-    /// No note for [`QUIET_AFTER`]: quiet is not idle, but worth seeing.
+    /// No note for [`QUIET_AFTER`], or a wait past [`WAITING_AT_MOST`]: quiet is not
+    /// idle, but worth seeing.
     Quiet,
     /// Nothing.
     None,
@@ -525,14 +546,14 @@ fn strips(
             let last = notes
                 .last()
                 .map_or(claim.claimed_at, |n| n.created_at.max(claim.claimed_at));
-            let waiting = waiting(&notes);
+            let waiting = waiting(&notes, now);
             let attention = if claim.lease_until <= now {
                 Attention::Expired
             } else if claim.lease_until.duration_since(now) < LEASE_WARN {
                 Attention::LeaseEnding
-            } else if waiting.is_some() {
+            } else if waiting.is_some_and(|w| !w.long) {
                 Attention::Waiting
-            } else if now.duration_since(last) >= QUIET_AFTER {
+            } else if waiting.is_some() || now.duration_since(last) >= QUIET_AFTER {
                 Attention::Quiet
             } else {
                 Attention::None
@@ -559,7 +580,7 @@ fn strips(
 }
 
 /// The holder's wait, when its newest note (of `notes`, oldest first) is a report.
-fn waiting(notes: &[NoteView]) -> Option<Waiting> {
+fn waiting(notes: &[NoteView], now: Timestamp) -> Option<Waiting> {
     let newest = notes.last()?;
     if newest.kind != Growing::Known(NoteKind::Report) {
         return None;
@@ -567,6 +588,7 @@ fn waiting(notes: &[NoteView]) -> Option<Waiting> {
     Some(Waiting {
         since: newest.created_at,
         pr: notes.iter().rev().find_map(|n| pr_named(&n.body)),
+        long: now.duration_since(newest.created_at) >= WAITING_AT_MOST,
     })
 }
 

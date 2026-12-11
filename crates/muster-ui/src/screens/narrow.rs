@@ -231,13 +231,15 @@ fn strip(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16, s: &Strip) {
     let second = match s.attention {
         Attention::Expired => "lease expired".to_owned(),
         Attention::LeaseEnding => format!("working {held} · lease ending"),
+        // A wait past its limit is quiet, and says what it waits for.
+        Attention::Quiet | Attention::Waiting if let Some(w) = s.waiting => {
+            format!("{} · {}", w.words(), m.ago(w.since))
+        }
+        Attention::Waiting => String::new(),
         Attention::Quiet => {
             let last = s.notes.last().map_or(s.claimed_at, |n| n.created_at);
             format!("quiet {}", short(m.now.duration_since(last)))
         }
-        Attention::Waiting => s.waiting.map_or_else(String::new, |w| {
-            format!("{} · {}", w.words(), m.ago(w.since))
-        }),
         Attention::None => s.notes.last().map_or_else(
             || format!("working {held}"),
             |n| format!("working {held} · note {}", m.ago(n.created_at)),

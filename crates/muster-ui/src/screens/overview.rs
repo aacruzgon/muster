@@ -347,11 +347,12 @@ fn receipt(m: &Model<'_>) -> Vec<(Option<CheckLevel>, String, &'static str)> {
         format!("{live} of {} leases live{soonest}", m.strips.len()),
         "claims",
     ));
-    // A holder whose turn ended with a report waits; its silence isn't counted.
+    // A holder whose turn ended with a report waits; its silence isn't counted until
+    // the wait is past its limit.
     let silences: Vec<_> = m
         .strips
         .iter()
-        .filter(|s| s.waiting.is_none())
+        .filter(|s| s.waiting.is_none_or(|w| w.long))
         .map(|s| {
             let last = s.notes.last().map_or(s.claimed_at, |n| n.created_at);
             m.now.duration_since(last)
@@ -1019,6 +1020,14 @@ fn phase(m: &Model<'_>, s: &Strip) -> (String, Ink) {
             Ink::Alarm,
         ),
         Attention::LeaseEnding => (format!("lease ending · {held}"), Ink::Warn),
+        // A wait past its limit is quiet, and says it reported.
+        Attention::Quiet if let Some(w) = s.waiting => (
+            format!(
+                "reported {} ago · held {held}",
+                short(m.now.duration_since(w.since))
+            ),
+            Ink::Warn,
+        ),
         Attention::Quiet => {
             let last = s.notes.last().map_or(s.claimed_at, |n| n.created_at);
             (
