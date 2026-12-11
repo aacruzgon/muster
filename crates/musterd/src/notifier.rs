@@ -300,6 +300,12 @@ impl<S: Store + 'static> Notifier<S> {
 
     async fn run(&mut self, start: Start) -> anyhow::Result<()> {
         let mut submitted = Submitted::take(Arc::clone(self.state.notices()))?;
+        // Nothing touches the store before the clock guard's first reading says the clock is
+        // in step: the starting point is already taken, and the guard's reading, which lets
+        // writes through, goes first.
+        while self.state.vitals().clock() == crate::ClockState::BehindFeed {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         if let Start::NoCursor { from, at } = start {
             self.no_cursor_start(from, at).await?;
         }
