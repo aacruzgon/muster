@@ -755,6 +755,22 @@ fn an_idle_servers_cursor_is_ok_and_so_is_its_first_commit_after_an_hour() {
     assert_eq!(metrics.commits().behind(later), Duration::ZERO);
 }
 
+/// The saved cursor is the first stamp still to read, so a commit whose versionstamp may be
+/// that stamp hasn't been passed: it waits until a later cursor is saved.
+#[test]
+fn a_commit_sent_at_the_saved_cursors_instant_still_waits() {
+    let metrics = Metrics::new();
+    let sent = time();
+    metrics.commits().saved(Versionstamp::at(sent).unwrap());
+    metrics.store_event(StoreEvent::FeedCommit { sent });
+    let later = sent + SignedDuration::from_secs(40);
+    assert_eq!(metrics.commits().behind(later), Duration::from_secs(40));
+    metrics
+        .commits()
+        .saved(Versionstamp::at(sent).unwrap().next().unwrap());
+    assert_eq!(metrics.commits().behind(later), Duration::ZERO);
+}
+
 fn inbox_of(unread: u64, push: Option<PushTarget>, seen_ago: SignedDuration) -> UnreadInbox {
     UnreadInbox {
         agent: "mac:w1".parse().unwrap(),

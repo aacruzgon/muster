@@ -214,6 +214,19 @@ async fn an_agent_with_two_subscriptions_naming_health_is_told_once() {
     assert_eq!(fx.changes("mac:other").await.len(), 1);
 }
 
+/// The timer keeps one level per check name, so a check listed twice in one pass would
+/// change level twice on every pass and tell its subscribers each time.
+#[tokio::test]
+async fn each_check_is_listed_once_in_a_pass() {
+    let fx = Fx::new();
+    let checks = doctor::checks(&fx.state).await;
+    let mut names: Vec<_> = checks.iter().filter_map(super::wire_name).collect();
+    let listed = names.len();
+    names.sort();
+    names.dedup();
+    assert_eq!(names.len(), listed, "{checks:?}");
+}
+
 /// A fresh server runs the notifier's checks, and warns only that no one hears of health;
 /// once someone asks to, the next pass tells them of the recovery.
 #[tokio::test]
