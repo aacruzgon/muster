@@ -103,22 +103,12 @@ impl Reads {
         let since = now.saturating_sub(FORGET_AFTER).unwrap_or(now);
         self.read.retain(|_, at| *at >= since);
         if self.read.len() > MOST {
-            let mut ats: Vec<Timestamp> = self.read.values().copied().collect();
-            ats.sort_unstable_by(|a, b| b.cmp(a));
-            let keep_from = ats[MOST - 1];
-            self.read.retain(|_, at| *at >= keep_from);
-            // Ties at the edge could keep a few more; the oldest names go first.
-            while self.read.len() > MOST {
-                let oldest = self
-                    .read
-                    .iter()
-                    .min_by_key(|(_, at)| **at)
-                    .map(|(name, _)| name.clone());
-                match oldest {
-                    Some(name) => self.read.remove(&name),
-                    None => break,
-                };
-            }
+            // The newest first; at one instant, the first names go first, as ever.
+            let mut all: Vec<(String, Timestamp)> =
+                std::mem::take(&mut self.read).into_iter().collect();
+            all.sort_by(|(a_name, a), (b_name, b)| b.cmp(a).then_with(|| b_name.cmp(a_name)));
+            all.truncate(MOST);
+            self.read = all.into_iter().collect();
         }
     }
 
@@ -241,5 +231,95 @@ mod tests {
             Some(PathBuf::from("/home/u/.local/state/muster/ui-read.toml"))
         );
         assert_eq!(path(None, None), None);
+    }
+}
+
+#[cfg(test)]
+mod audit {
+    use super::*;
+
+    fn agent(name: &str) -> AgentId {
+        name.parse().expect("an agent id")
+    }
+
+    /// A file with many positions at the same instant (hand-edited, or written by
+    /// another version) is pruned to [`MOST`] at once, not one removal at a time.
+    #[test]
+    fn many_positions_at_one_instant_are_pruned_at_once() {
+        let now: Timestamp = "2026-12-11T00:00:00Z".parse().expect("a time");
+        let mut reads = Reads::default();
+        for i in 0..50_000 {
+            reads.mark(&agent(&format!("mac:t{i}")), now);
+        }
+        reads.mark(&agent("mac:newer"), now + SignedDuration::from_secs(1));
+        let started = std::time::Instant::now();
+        reads.prune(now);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(reads.len(), MOST);
+        assert!(reads.get(&agent("mac:newer")).is_some());
+    }
+
+    /// Two UIs writing at once leave a whole file: one of theirs, never a mix or a
+    /// half, and no temporary file behind.
+    #[test]
+    fn two_writers_at_once_leave_one_whole_file() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join("muster").join(FILE);
+        let now: Timestamp = "2026-12-11T00:00:00Z".parse().expect("a time");
+        let writer = |name: &'static str| {
+            let path = path.clone();
+            std::thread::spawn(move || {
+                let mut reads = Reads::default();
+                for i in 0..40 {
+                    reads.mark(
+                        &agent(&format!("mac:{name}{i}")),
+                        now - SignedDuration::from_secs(i),
+                    );
+                }
+                for _ in 0..100 {
+                    reads.save(&path, now).expect("saved");
+                }
+                reads
+            })
+        };
+        let (a, b) = (writer("a"), writer("b"));
+        let (a, b) = (a.join().expect("a"), b.join().expect("b"));
+        let kept = Reads::load(&path);
+        assert!(kept == a || kept == b, "{kept:?}");
+        let names: Vec<_> = std::fs::read_dir(path.parent().expect("a dir"))
+            .expect("listed")
+            .map(|e| e.expect("an entry").file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from(FILE)]);
+    }
+
+    /// Whatever the file holds, loading it doesn't panic: the worst is no positions.
+    #[test]
+    fn odd_files_load_as_none_or_what_is_good() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join(FILE);
+        for text in [
+            &b"read = \"no table\""[..],
+            b"[read]\nx = 1\n\"mac:a\" = [1]\n",
+            b"\xff\xfe not utf-8",
+            b"",
+            b"[read.nested]\na = \"2026-12-11T00:00:00Z\"\n",
+        ] {
+            std::fs::write(&path, text).expect("written");
+            assert!(Reads::load(&path).is_empty(), "{text:?}");
+        }
+        // A directory where the file should be.
+        let dir_path = dir.path().join("as-dir");
+        std::fs::create_dir(&dir_path).expect("made");
+        assert!(Reads::load(&dir_path).is_empty());
+        assert!(
+            Reads::default()
+                .save(&dir_path, Timestamp::UNIX_EPOCH)
+                .is_err()
+        );
     }
 }
