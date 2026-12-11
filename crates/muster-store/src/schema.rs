@@ -418,7 +418,7 @@ mod tests {
             let on_disk = std::fs::read_to_string(dir.join(file)).unwrap();
             assert_eq!(on_disk, m.text(), "{file} differs from the compiled copy");
         }
-        assert_eq!(latest(), SchemaVersion(3));
+        assert_eq!(latest(), SchemaVersion(4));
     }
 
     /// `0001_init.surql` is the data model's sketch, statement for statement, apart from the
