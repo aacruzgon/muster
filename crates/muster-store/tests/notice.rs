@@ -10,15 +10,20 @@ mod runtime;
 mod s6;
 
 use core::num::NonZeroU32;
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex};
 
 use jiff::{SignedDuration, Timestamp};
 use muster_core::{
-    AgentId, AgentKind, HealthChange, HealthLevel, IdempotencyKey, NewNotice, Notice, NoticeKind,
-    NoticeNumber, NoticeShape, PushTarget, TaskId,
+    AgentId, AgentKind, HealthChange, HealthLevel, IdempotencyKey, Lease, NewNotice, NoteKind,
+    Notice, NoticeKind, NoticeNumber, NoticeShape, Priority, PushTarget, TaskId, TaskKind, Title,
+    Versionstamp,
 };
+use muster_store::telemetry::{StoreEvent, with_observer};
 use muster_store::{
-    AgentReport, InboxQuery, PushBacklog, PushSettled, RequestHash, Store, StoreError,
-    SurrealStore, WriteContext, Written,
+    AgentReport, ClaimRequest, ClaimTarget, InboxQuery, NewTask, PushBacklog, PushSettled,
+    RequestHash, Store, StoreError, StoreResult, SurrealStore, UNREAD_COUNTED, WriteContext,
+    Written,
 };
 use runtime::run;
 use s6::{fresh, response, setup};
@@ -154,7 +159,8 @@ fn notices_are_numbered_in_order_and_written_once() {
             .await
             .unwrap();
         assert_eq!(numbers(&again), [4, 5, 6, 7, 8]);
-        // A health notice names no task, so nothing makes it once, and it reads back whole.
+        // A health notice names no task, and is written once all the same, within a write
+        // and across them; another source is another notice. It reads back whole.
         let told = store
             .write_notices(vec![
                 health("mac:op", "notifier_lag@t1"),
@@ -162,6 +168,18 @@ fn notices_are_numbered_in_order_and_written_once() {
             ])
             .await
             .unwrap();
+        assert_eq!(numbers(&told), [9]);
+        let told = [
+            told,
+            store
+                .write_notices(vec![
+                    health("mac:op", "notifier_lag@t1"),
+                    health("mac:op", "notifier_lag@t2"),
+                ])
+                .await
+                .unwrap(),
+        ]
+        .concat();
         assert_eq!(numbers(&told), [9, 10]);
         let inbox = store.inbox(&page("mac:op", None, 100)).await.unwrap();
         assert_eq!(inbox.notices, told);
@@ -541,5 +559,232 @@ fn a_push_is_owed_until_it_is_settled() {
         // Every notice stays in its inbox whatever its push did.
         let inbox = store.inbox(&page("mac:w1", None, 100)).await.unwrap();
         assert_eq!(numbers(&inbox.notices), [1, 2, 4]);
+    });
+}
+
+#[test]
+fn unread_inboxes_are_counted_past_the_read_position_of_agents_not_retired() {
+    run(|| async {
+        let Some((_server, store)) = setup().await else {
+            return;
+        };
+        for who in [
+            "mac:deep",
+            "mac:pushed",
+            "mac:read",
+            "mac:quiet",
+            "mac:gone",
+        ] {
+            seen(&store, who).await;
+        }
+        let written = store
+            .write_notices(vec![
+                notice("mac:deep", NoticeKind::Ready, "uwb-1", "a"),
+                notice("mac:deep", NoticeKind::Ready, "uwb-2", "b"),
+                notice("mac:deep", NoticeKind::Ready, "uwb-3", "c"),
+                notice("mac:pushed", NoticeKind::Ready, "uwb-1", "a"),
+                notice("mac:read", NoticeKind::Ready, "uwb-1", "a"),
+                health("mac:gone", "x"),
+            ])
+            .await
+            .unwrap();
+        let _ = store
+            .mark_inbox_read(&ctx("mac:deep"), written[0].number, &response)
+            .await
+            .unwrap();
+        let _ = store
+            .mark_inbox_read(&ctx("mac:read"), written[4].number, &response)
+            .await
+            .unwrap();
+        let _ = store
+            .set_push(&ctx("mac:pushed"), Some(PushTarget::Rex), &response)
+            .await
+            .unwrap();
+
+        let unread = store.unread_inboxes().await.unwrap().unwrap();
+        let found: Vec<_> = unread
+            .iter()
+            .map(|i| (i.agent.to_string(), i.unread, i.push.clone()))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("mac:deep".to_owned(), 2, None),
+                ("mac:gone".to_owned(), 1, None),
+                ("mac:pushed".to_owned(), 1, Some(PushTarget::Rex)),
+            ]
+        );
+        assert!(unread.iter().all(|i| i.last_seen <= Timestamp::now()));
+
+        // Everyone is retired: no inbox is anyone's to read.
+        let later = Timestamp::now() + SignedDuration::from_hours(1);
+        let _ = store.retire_agents(later).await.unwrap();
+        assert_eq!(store.unread_inboxes().await.unwrap().unwrap(), []);
+    });
+}
+
+/// An inbox no one reads is counted only so far.
+#[test]
+fn unread_notices_are_counted_up_to_a_limit() {
+    run(|| async {
+        let Some((_server, store)) = setup().await else {
+            return;
+        };
+        seen(&store, "mac:deep").await;
+        let notices: Vec<_> = (0..UNREAD_COUNTED + 5)
+            .map(|i| notice("mac:deep", NoticeKind::Ready, "uwb-1", &i.to_string()))
+            .collect();
+        for batch in notices.chunks(100) {
+            let _ = store.write_notices(batch.to_vec()).await.unwrap();
+        }
+        let unread = store.unread_inboxes().await.unwrap().unwrap();
+        let counts: Vec<_> = unread.iter().map(|i| i.unread).collect();
+        assert_eq!(counts, [u64::from(UNREAD_COUNTED)]);
+    });
+}
+
+/// The commits `work` reported to a table with a change feed, each by the instant just
+/// before it was sent.
+async fn feed_commits<T>(work: impl Future<Output = T>) -> (Vec<Timestamp>, T) {
+    let reported = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&reported);
+    let observer = Arc::new(move |event| {
+        if let StoreEvent::FeedCommit { sent } = event {
+            seen.lock().unwrap().push(sent);
+        }
+    });
+    let value = with_observer(observer, work).await;
+    let reported = reported.lock().unwrap().clone();
+    (reported, value)
+}
+
+/// Runs `work`, which commits once to `task` or `event`: it is reported once, and its
+/// versionstamp is at or after the instant reported, so a cursor past that instant has
+/// passed the commit and nothing waits on an idle server.
+async fn one_commit<T>(store: &SurrealStore, work: impl Future<Output = StoreResult<T>>) -> T {
+    let (reported, value) = feed_commits(work).await;
+    let value = value.unwrap();
+    let [sent] = reported[..] else {
+        panic!("one commit, not {reported:?}");
+    };
+    let since = Versionstamp::at(sent).unwrap();
+    let found = store.changes_since(since, NonZeroU32::MAX).await.unwrap();
+    assert_eq!(found.len(), 1, "the commit sent at {sent}");
+    value
+}
+
+/// `musterd` counts a commit as waiting for the notifier only when it wrote `task` or
+/// `event`: nothing else moves the cursor past it.
+#[test]
+fn a_commit_to_a_table_with_no_change_feed_is_never_reported() {
+    run(|| async {
+        let Some((_server, store)) = setup().await else {
+            return;
+        };
+        let (quiet, ()) = feed_commits(async {
+            seen(&store, "mac:w1").await;
+            let _ = store
+                .create_project(
+                    &ctx("mac:w1"),
+                    "web".parse().unwrap(),
+                    "web".parse().unwrap(),
+                    &response,
+                )
+                .await
+                .unwrap();
+            let written = store
+                .write_notices(vec![notice("mac:w1", NoticeKind::Ready, "web-1", "a")])
+                .await
+                .unwrap();
+            let _ = store
+                .mark_inbox_read(&ctx("mac:w1"), written[0].number, &response)
+                .await
+                .unwrap();
+            let _ = store
+                .set_push(&ctx("mac:w1"), Some(PushTarget::Rex), &response)
+                .await
+                .unwrap();
+            let _ = store.purge_requests(Timestamp::now()).await.unwrap();
+            let _ = store.purge_notices(Timestamp::now()).await.unwrap();
+            // No lease is due, and no claim is held to end.
+            assert_eq!(store.expire_leases(Timestamp::now()).await.unwrap(), []);
+            assert_eq!(store.expire_all(Timestamp::now()).await.unwrap(), []);
+        })
+        .await;
+        assert_eq!(quiet, []);
+    });
+}
+
+#[test]
+fn each_commit_to_task_or_event_is_reported_once() {
+    run(|| async {
+        let Some((_server, store)) = setup().await else {
+            return;
+        };
+        seen(&store, "mac:w1").await;
+        let _ = store
+            .create_project(
+                &ctx("mac:w1"),
+                "web".parse().unwrap(),
+                "web".parse().unwrap(),
+                &response,
+            )
+            .await
+            .unwrap();
+        let new = NewTask {
+            project: "web".parse().unwrap(),
+            title: Title::new("a task").unwrap(),
+            body: String::new(),
+            kind: TaskKind::Task,
+            priority: Priority::DEFAULT,
+            labels: BTreeSet::new(),
+            acceptance: Vec::new(),
+            files: Vec::new(),
+            blocks: Vec::new(),
+            parent: None,
+        };
+        let create = ctx("mac:w1");
+        let created = one_commit(
+            &store,
+            Box::pin(store.create_task(&create, new.clone(), &response)),
+        )
+        .await;
+        let Written::Fresh(task) = created else {
+            panic!("not fresh");
+        };
+        // The same request again writes nothing.
+        let (reported, _) =
+            feed_commits(Box::pin(store.create_task(&create, new, &response))).await;
+        assert_eq!(reported, []);
+
+        let lease = Lease::new(SignedDuration::from_mins(15)).unwrap();
+        let claim = ClaimRequest {
+            target: ClaimTarget::Task(task.id.clone()),
+            lease,
+        };
+        let claim_ctx = ctx("mac:w1");
+        let granted = one_commit(&store, Box::pin(store.claim(&claim_ctx, claim, &response))).await;
+        let Written::Fresh(granted) = granted else {
+            panic!("not fresh");
+        };
+        // A lease extended writes the task and no event, and is in the task's feed.
+        let renew = ctx("mac:w1");
+        let _ = one_commit(
+            &store,
+            Box::pin(store.renew(&renew, &task.id, &granted.token, lease, &response)),
+        )
+        .await;
+        let note = ctx("mac:w1");
+        let _ = one_commit(
+            &store,
+            Box::pin(store.add_note(
+                &note,
+                &task.id,
+                NoteKind::Progress,
+                "on it".into(),
+                &response,
+            )),
+        )
+        .await;
     });
 }

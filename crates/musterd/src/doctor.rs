@@ -1,6 +1,8 @@
-//! `GET /v1/doctor` and the server's health checks (docs/operations.md).
+//! `GET /v1/doctor` and the server's health checks (docs/operations.md), which the health
+//! timer ([`crate::health`]) runs too.
 
 use core::time::Duration;
+use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
 
@@ -9,8 +11,8 @@ use axum::routing::get;
 use axum::{Json, Router};
 use jiff::{SignedDuration, Timestamp};
 use muster_api::{CheckLevel, CheckResult, DoctorCheck, DoctorReport};
-use muster_core::ClockCheck;
-use muster_store::Store;
+use muster_core::{ClockCheck, INBOX_PAGE, NoticeKind, Subscription, subscribers};
+use muster_store::{Store, StoreResult, UnreadInbox};
 
 use crate::AppState;
 use crate::config::{Config, HealthConfig};
@@ -20,6 +22,17 @@ pub(crate) mod host;
 mod receipt;
 
 const MIN_REQUESTS: u64 = 100;
+/// The notices in the hour below which the notifier's p95 and p99 aren't judged.
+const MIN_NOTICES_P95: u64 = 20;
+const MIN_NOTICES_P99: u64 = 100;
+const CURSOR_WARN_AGE: Duration = Duration::from_secs(30);
+const CURSOR_FAIL_AGE: Duration = Duration::from_mins(5);
+/// An agent without a push target, seen within this, is expected to read its inbox.
+const UNREAD_SEEN_WITHIN: SignedDuration = SignedDuration::from_hours(1);
+/// The batches in the hour below which a webhook's failures aren't judged.
+const MIN_BATCHES: u64 = 10;
+/// How long a check waits for a store read.
+const READ_TIMEOUT: Duration = Duration::from_secs(2);
 const DEFAULT_WARN_BEFORE: SignedDuration = SignedDuration::from_mins(5);
 const BACKUP_WARN_AGE: SignedDuration = SignedDuration::from_hours(2);
 const BACKUP_FAIL_AGE: SignedDuration = SignedDuration::from_hours(6);
@@ -32,6 +45,27 @@ pub fn router<S: Store + 'static>() -> Router<AppState<S>> {
 }
 
 async fn report<S: Store>(State(state): State<AppState<S>>) -> Json<DoctorReport> {
+    Json(DoctorReport {
+        checks: checks(&state, read_unread(&state)).await,
+    })
+}
+
+/// The unread inboxes as one read found them, which `muster_inbox_unread` and
+/// `unread_inboxes` both show.
+pub(crate) type Unread = Result<StoreResult<Option<Vec<UnreadInbox>>>, tokio::time::error::Elapsed>;
+
+/// Reads the unread inboxes, waiting at most [`READ_TIMEOUT`].
+pub(crate) async fn read_unread<S: Store>(state: &AppState<S>) -> Unread {
+    tokio::time::timeout(READ_TIMEOUT, state.store().unread_inboxes()).await
+}
+
+/// Runs the server's checks now: those this host has, in the order they are listed.
+/// `unread` is the caller's [`read_unread`], so the health timer reads the inboxes once a
+/// pass.
+pub(crate) async fn checks<S: Store>(
+    state: &AppState<S>,
+    unread: impl Future<Output = Unread>,
+) -> Vec<CheckResult> {
     let now = state.now();
     let hour = state.metrics().hour();
     let (
@@ -48,6 +82,8 @@ async fn report<S: Store>(State(state): State<AppState<S>>) -> Json<DoctorReport
         linger,
         keys,
         disk,
+        unread,
+        subscriptions,
     ) = tokio::join!(
         tokio::time::timeout(crate::READYZ_TIMEOUT, state.store().status()),
         host::surreal_sync(state.config()),
@@ -61,7 +97,7 @@ async fn report<S: Store>(State(state): State<AppState<S>>) -> Json<DoctorReport
             Duration::from_secs(2),
             state.store().push_backlog(now - GAVE_UP_WINDOW)
         ),
-        tokio::time::timeout(Duration::from_secs(1), crate::reaper::read_clock(&state)),
+        tokio::time::timeout(Duration::from_secs(1), crate::reaper::read_clock(state)),
         host::backups(state.config()),
         p7_section(state.config(), now),
         host::memory(state.config()),
@@ -69,6 +105,8 @@ async fn report<S: Store>(State(state): State<AppState<S>>) -> Json<DoctorReport
         host::lingering(),
         tailscale_keys(state.config()),
         host::disk_available(),
+        unread,
+        tokio::time::timeout(READ_TIMEOUT, state.store().subscriptions(now)),
     );
     let mut checks = Vec::new();
     database_checks(db, sync, definitions, state.vitals(), &mut checks);
@@ -103,6 +141,9 @@ async fn report<S: Store>(State(state): State<AppState<S>>) -> Json<DoctorReport
     checks.extend(keys.as_deref().map(tailscale_check));
     checks.push(conflict_check(&hour));
     checks.extend(latencies(&hour));
+    checks.extend(notifier_lag_checks(&hour));
+    checks.push(cursor_check(state.metrics().commits().behind(now)));
+    checks.extend(unread_check(unread, now));
     checks.push(reaper_check(
         now,
         state.started.get().copied().unwrap_or(now),
@@ -112,7 +153,9 @@ async fn report<S: Store>(State(state): State<AppState<S>>) -> Json<DoctorReport
     checks.push(deadline_check(&hour));
     checks.extend(memory_check(&memory));
     checks.extend(restart_check(&restarts, now));
-    Json(DoctorReport { checks })
+    checks.push(push_failures_check(&hour));
+    checks.push(health_watch_check(subscriptions, now));
+    checks
 }
 
 fn database_checks(
@@ -447,6 +490,204 @@ fn latency(
         level,
         format!("{} ({})", details.join("; "), hour.coverage()),
     )
+}
+
+/// `notifier_lag` and `notifier_lag_p99`: the hour's lag from commit to inbox, judged
+/// exactly at the buckets' edges. p95 warns over 15 s and fails over 60 s with at least 20
+/// notices; p99 warns over 60 s with at least 100.
+fn notifier_lag_checks(hour: &Hour) -> [CheckResult; 2] {
+    let lag = &hour.counts.lag;
+    let n = lag.count;
+    // Whether the percentile is within `ms`: that share of the notices were.
+    let within = |percentile: u8, ms| {
+        u128::from(lag.within_ms(ms)) * 100 >= u128::from(n) * u128::from(percentile)
+    };
+    let judge = |name, percentile: u8, minimum, level: &dyn Fn() -> CheckLevel| {
+        let (level, found) = if n < minimum {
+            (
+                CheckLevel::Ok,
+                format!("too few notices to judge p{percentile} ({n})"),
+            )
+        } else {
+            let seconds = lag.percentile_ms(percentile) / 1_000.0;
+            (
+                level(),
+                format!("p{percentile} {seconds:.0} s ({n} notices)"),
+            )
+        };
+        check(name, level, format!("{found} ({})", hour.coverage()))
+    };
+    [
+        judge(DoctorCheck::NotifierLag, 95, MIN_NOTICES_P95, &|| {
+            if !within(95, 60_000) {
+                CheckLevel::Fail
+            } else if !within(95, 15_000) {
+                CheckLevel::Warn
+            } else {
+                CheckLevel::Ok
+            }
+        }),
+        judge(DoctorCheck::NotifierLagP99, 99, MIN_NOTICES_P99, &|| {
+            if within(99, 60_000) {
+                CheckLevel::Ok
+            } else {
+                CheckLevel::Warn
+            }
+        }),
+    ]
+}
+
+/// `notifier_cursor`: how long the oldest commit the saved cursor hasn't passed has waited.
+fn cursor_check(behind: Duration) -> CheckResult {
+    let level = if behind > CURSOR_FAIL_AGE {
+        CheckLevel::Fail
+    } else if behind > CURSOR_WARN_AGE {
+        CheckLevel::Warn
+    } else {
+        CheckLevel::Ok
+    };
+    let detail = if behind.is_zero() {
+        "no commit is waiting for the saved cursor".to_owned()
+    } else {
+        format!(
+            "the oldest commit the saved cursor hasn't passed has waited {} s",
+            behind.as_secs()
+        )
+    };
+    check(DoctorCheck::NotifierCursor, level, detail)
+}
+
+/// `unread_inboxes`: `warn` when an agent with no push target, seen in the last hour, has
+/// more unread notices than one `muster inbox` answer holds. An agent with a push target is
+/// told by push and may never read its inbox. Not run on a store without agent records.
+fn unread_check(result: Unread, now: Timestamp) -> Option<CheckResult> {
+    // More unread than this is more than one `muster inbox` answer holds.
+    let most = u64::from(INBOX_PAGE);
+    let (level, detail) = match result {
+        Ok(Ok(Some(inboxes))) => {
+            let mut deep: Vec<_> = inboxes
+                .into_iter()
+                .filter(|i| {
+                    i.push.is_none()
+                        && i.unread > most
+                        && now.duration_since(i.last_seen) <= UNREAD_SEEN_WITHIN
+                })
+                .collect();
+            deep.sort_by(|a, b| b.unread.cmp(&a.unread).then_with(|| a.agent.cmp(&b.agent)));
+            if deep.is_empty() {
+                (
+                    CheckLevel::Ok,
+                    format!(
+                        "no agent without a push target, seen in the last hour, has over \
+                         {most} unread notices"
+                    ),
+                )
+            } else {
+                let first = deep
+                    .iter()
+                    .take(10)
+                    .map(|i| format!("{} ({})", i.agent, i.unread))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                (
+                    CheckLevel::Warn,
+                    format!(
+                        "{} with no push target and over {most} unread notices \
+                         (up to 10 shown): {first}",
+                        if deep.len() == 1 {
+                            "1 agent".to_owned()
+                        } else {
+                            format!("{} agents", deep.len())
+                        }
+                    ),
+                )
+            }
+        }
+        Ok(Ok(None)) => return None,
+        Ok(Err(error)) => (
+            CheckLevel::Fail,
+            format!("could not count the unread inboxes: {error}"),
+        ),
+        Err(_) => (
+            CheckLevel::Fail,
+            "could not count the unread inboxes: no answer within 2 s".to_owned(),
+        ),
+    };
+    Some(check(DoctorCheck::UnreadInboxes, level, detail))
+}
+
+/// `push_failures`: `warn` when over 10% of a webhook's batches in the hour were `failed`,
+/// `timeout` or `paused`, with at least 10 batches. `rex` isn't judged: a push to a sleeping
+/// Mac fails by design.
+fn push_failures_check(hour: &Hour) -> CheckResult {
+    // Each webhook's batches that didn't arrive, of all its batches.
+    let mut webhooks: BTreeMap<&str, (u64, u64)> = BTreeMap::new();
+    for (key, count) in &hour.counts.counters {
+        let Counter::Push(target, result) = *key else {
+            continue;
+        };
+        if !target.starts_with("webhook:") {
+            continue;
+        }
+        let (missed, all) = webhooks.entry(target).or_default();
+        *all += count;
+        if matches!(result, "failed" | "timeout" | "paused") {
+            *missed += count;
+        }
+    }
+    let failing: Vec<_> = webhooks
+        .iter()
+        .filter(|(_, (missed, all))| {
+            *all >= MIN_BATCHES && u128::from(*missed) * 10 > u128::from(*all)
+        })
+        .map(|(target, (missed, all))| {
+            format!("{target}: {missed} of {all} batches failed, timed out or were paused")
+        })
+        .collect();
+    let (level, detail) = if failing.is_empty() {
+        (
+            CheckLevel::Ok,
+            "no webhook with 10 or more batches missed over 10% of them".to_owned(),
+        )
+    } else {
+        (CheckLevel::Warn, failing.join("; "))
+    };
+    check(
+        DoctorCheck::PushFailures,
+        level,
+        format!("{detail} ({})", hour.coverage()),
+    )
+}
+
+/// `health_watch`: `warn` when no live subscription names `health`, so a change of level
+/// would tell no one.
+fn health_watch_check(
+    result: Result<StoreResult<Vec<Subscription>>, tokio::time::error::Elapsed>,
+    now: Timestamp,
+) -> CheckResult {
+    let (level, detail) = match result {
+        Ok(Ok(subscriptions)) => {
+            match subscribers(&subscriptions, None, NoticeKind::Health, now).len() {
+                0 => (
+                    CheckLevel::Warn,
+                    "no subscription names health, so a change of level tells no one: \
+                     run muster watch --notice health"
+                        .to_owned(),
+                ),
+                1 => (CheckLevel::Ok, "1 agent hears of health".to_owned()),
+                n => (CheckLevel::Ok, format!("{n} agents hear of health")),
+            }
+        }
+        Ok(Err(error)) => (
+            CheckLevel::Fail,
+            format!("could not read the subscriptions: {error}"),
+        ),
+        Err(_) => (
+            CheckLevel::Fail,
+            "could not read the subscriptions: no answer within 2 s".to_owned(),
+        ),
+    };
+    check(DoctorCheck::HealthWatch, level, detail)
 }
 
 fn deadline_check(hour: &Hour) -> CheckResult {

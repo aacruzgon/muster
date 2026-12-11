@@ -5,8 +5,9 @@
 //! order (`notice:[$agent, $after_number]>..[$agent, ..]`, `ORDER BY id`). The numbers come from
 //! `counter:notices`, the next number to give, which only [`write_notices`] and
 //! [`raise_notice_counter`] write: both are the notifier's, so they never conflict with a
-//! request. `notice_once` makes a notice that names a task written once; [`write_notices`]
-//! looks for the repeat first, so the index is the guard of a bug, never the path of a repeat.
+//! request. [`write_notices`] writes a notice once: it looks for the repeat first, so the
+//! `notice_once` index is the guard of a bug, never the path of a repeat. The index doesn't
+//! hold between rows that name no task (`health`), where the look is all there is.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -23,7 +24,7 @@ use crate::request::CountOverflow;
 use crate::surreal::{Fail, Param, Stmt, SurrealStore, to_datetime};
 use crate::{
     Inbox, InboxQuery, PendingPush, PushBacklog, PushSettled, Respond, StoreError, StoreResult,
-    WriteContext, Written,
+    UNREAD_COUNTED, UnreadInbox, WriteContext, Written,
 };
 
 const ID: Param = Param::new("id");
@@ -80,6 +81,13 @@ const BACKLOG: &str = "RETURN { \
     pending: array::len(SELECT VALUE id FROM notice WHERE push_pending = true), \
     gave_up: array::len(SELECT VALUE id FROM notice WHERE push_gave_up >= $since) }";
 const PURGE: &str = "DELETE notice WHERE created_at < $before_time RETURN VALUE id";
+/// The agents that aren't retired, with what [`unread_inboxes`] says of each.
+const LIVE_AGENTS: &str = "SELECT record::id(id) AS key, push, last_seen, inbox_read \
+    FROM agent WHERE retired_at = NONE ORDER BY id";
+/// How many of one agent's notices are numbered after its read position, up to a limit:
+/// the scan of its key range stops there.
+const UNREAD: &str = "RETURN array::len(\
+    SELECT VALUE id FROM notice:[$agent, $after_number]>..[$agent, ..] LIMIT $limit)";
 
 /// A stored notice, or a stored push target, that doesn't decode: a bug, reported loudly as
 /// the source of [`StoreError::Unavailable`].
@@ -109,6 +117,15 @@ impl From<BadNotice> for Fail {
     fn from(e: BadNotice) -> Self {
         Self::Store(StoreError::Unavailable(Box::new(e)))
     }
+}
+
+/// An agent as [`LIVE_AGENTS`] reads it.
+#[derive(Deserialize)]
+struct AgentRow {
+    key: (String, String),
+    push: Option<String>,
+    last_seen: Timestamp,
+    inbox_read: Option<i64>,
 }
 
 /// A notice row as [`PAGE`] reads it.
@@ -231,17 +248,15 @@ fn as_int(n: NoticeNumber) -> Result<i64, Fail> {
 
 /// The key that makes a notice written once, `notice_once`'s fields; none for a notice that
 /// names no task, which nothing makes once.
-type Once = (AgentId, NoticeKind, TaskId, String);
+type Once = (AgentId, NoticeKind, Option<TaskId>, String);
 
-fn once(notice: &NewNotice) -> Option<Once> {
-    notice.task.clone().map(|task| {
-        (
-            notice.agent.clone(),
-            notice.kind,
-            task,
-            notice.source.clone(),
-        )
-    })
+fn once(notice: &NewNotice) -> Once {
+    (
+        notice.agent.clone(),
+        notice.kind,
+        notice.task.clone(),
+        notice.source.clone(),
+    )
 }
 
 /// [`crate::Store::write_notices`]: one transaction that reads `counter:notices`, looks for
@@ -270,24 +285,21 @@ pub(crate) async fn write_notices(
                 let mut targets: BTreeMap<AgentId, bool> = BTreeMap::new();
                 let mut written = Vec::new();
                 for notice in notices {
-                    if let Some(key) = once(notice) {
-                        if seen.contains(&key) {
-                            continue;
-                        }
-                        let mut res = tx
-                            .run(
-                                Stmt::new(REPEAT)
-                                    .bind(AGENT, notice.agent.to_string())
-                                    .bind(KIND, notice.kind.as_str().to_owned())
-                                    .bind(TASK, task_record(&key.2))
-                                    .bind(SOURCE, notice.source.clone()),
-                            )
-                            .await?;
-                        let found: Vec<RecordId> = res.take(0)?;
-                        seen.insert(key);
-                        if !found.is_empty() {
-                            continue;
-                        }
+                    if !seen.insert(once(notice)) {
+                        continue;
+                    }
+                    let mut res = tx
+                        .run(
+                            Stmt::new(REPEAT)
+                                .bind(AGENT, notice.agent.to_string())
+                                .bind(KIND, notice.kind.as_str().to_owned())
+                                .bind(TASK, notice.task.as_ref().map(task_record))
+                                .bind(SOURCE, notice.source.clone()),
+                        )
+                        .await?;
+                    let found: Vec<RecordId> = res.take(0)?;
+                    if !found.is_empty() {
+                        continue;
                     }
                     let event = notice
                         .event
@@ -592,6 +604,52 @@ pub(crate) async fn push_backlog(
                     pending: row.pending,
                     gave_up: row.gave_up,
                 })
+            }
+            .await;
+            (tx, result)
+        })
+        .await
+}
+
+/// [`crate::Store::unread_inboxes`]: the agents that aren't retired, then a count of each
+/// one's key range past its read position, in one snapshot.
+pub(crate) async fn unread_inboxes(store: &SurrealStore) -> StoreResult<Vec<UnreadInbox>> {
+    store
+        .read(|tx| async move {
+            let result = async {
+                let mut res = tx.run(Stmt::new(LIVE_AGENTS)).await?;
+                let rows: Vec<serde_json::Value> = res.take(0)?;
+                let mut unread = Vec::new();
+                for row in rows {
+                    let row: AgentRow = serde_json::from_value(row).map_err(BadNotice::Row)?;
+                    let (machine, name) = row.key;
+                    let agent: AgentId = format!("{machine}:{name}")
+                        .parse()
+                        .map_err(BadNotice::Agent)?;
+                    let read = number(row.inbox_read, NoticeNumber::NONE)?;
+                    let mut res = tx
+                        .run(
+                            Stmt::new(UNREAD)
+                                .bind(AGENT, agent.to_string())
+                                .bind(AFTER, as_int(read)?)
+                                .bind(LIMIT, i64::from(UNREAD_COUNTED)),
+                        )
+                        .await?;
+                    let count: Option<u64> = res.take(0)?;
+                    let Some(count) = count.filter(|n| *n > 0) else {
+                        continue;
+                    };
+                    unread.push(UnreadInbox {
+                        agent,
+                        unread: count,
+                        push: row
+                            .push
+                            .map(|p| p.parse().map_err(BadNotice::Push))
+                            .transpose()?,
+                        last_seen: row.last_seen,
+                    });
+                }
+                Ok(unread)
             }
             .await;
             (tx, result)

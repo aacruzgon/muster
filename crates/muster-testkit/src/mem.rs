@@ -70,7 +70,8 @@ use muster_store::{
     ClaimTarget, CloseRequest, DatabaseStatus, EditGuard, ExpiredLease, ExportSnapshot, Inbox,
     InboxQuery, Missing, NewNote, NewTask, PendingPush, PushBacklog, PushSettled, ReadyQuery,
     Renewed, Respond, SchemaVersion, SearchHit, Store, StoreError, StoreResult, StoredResponse,
-    TaskFilter, TaskPatch, TaskSnapshot, WriteContext, Written, event_archive_cutoff,
+    TaskFilter, TaskPatch, TaskSnapshot, UNREAD_COUNTED, UnreadInbox, WriteContext, Written,
+    event_archive_cutoff,
 };
 use serde_json::{Map, Value, json};
 
@@ -2084,15 +2085,13 @@ impl Store for MemStore {
         let mut next = st.next_notice;
         let mut written: Vec<Notice> = Vec::new();
         for notice in notices {
-            // `notice_once`: recipient, kind, task and source, which holds only between
-            // notices that name a task (a `UNIQUE` index skips rows whose field is `NONE`).
-            let repeat = notice.task.is_some()
-                && st.notices.values().chain(&written).any(|n| {
-                    n.agent == notice.agent
-                        && n.kind == notice.kind
-                        && n.task == notice.task
-                        && n.source == notice.source
-                });
+            // Written once: recipient, kind, task (none for `health`) and source.
+            let repeat = st.notices.values().chain(&written).any(|n| {
+                n.agent == notice.agent
+                    && n.kind == notice.kind
+                    && n.task == notice.task
+                    && n.source == notice.source
+            });
             if repeat {
                 continue;
             }
@@ -2255,6 +2254,33 @@ impl Store for MemStore {
             pending: u64::try_from(pending).map_err(|_| Internal::Exhausted("a count"))?,
             gave_up: u64::try_from(gave_up).map_err(|_| Internal::Exhausted("a count"))?,
         })
+    }
+
+    async fn unread_inboxes(&self) -> StoreResult<Option<Vec<UnreadInbox>>> {
+        let st = self.lock();
+        let mut unread = Vec::new();
+        for (id, agent) in &st.agents {
+            if agent.retired_at.is_some() {
+                continue;
+            }
+            let read = st.inbox_read.get(id).copied().unwrap_or(NoticeNumber::NONE);
+            let unread_here = st
+                .notices
+                .keys()
+                .filter(|(to, number)| to == id && *number > read)
+                .take(count(UNREAD_COUNTED)?)
+                .count();
+            if unread_here > 0 {
+                unread.push(UnreadInbox {
+                    agent: id.clone(),
+                    unread: u64::try_from(unread_here)
+                        .map_err(|_| Internal::Exhausted("a count"))?,
+                    push: st.push.get(id).cloned(),
+                    last_seen: agent.last_seen,
+                });
+            }
+        }
+        Ok(Some(unread))
     }
 
     async fn retire_agents(&self, before: Timestamp) -> StoreResult<Vec<AgentId>> {

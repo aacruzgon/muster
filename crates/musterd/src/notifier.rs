@@ -32,6 +32,11 @@
 //!   `counter:notices` to the clock, and writes a `ready` for each task that is ready then
 //!   (docs/notices.md, "The ready scan at a start with no cursor").
 //!
+//! It also keeps what its two metrics need (docs/operations.md, "Quiet failures"): the lag
+//! from each commit's versionstamp to its notice written (`muster_notifier_lag_seconds`),
+//! and the commits to `task` or `event` that the saved cursor hasn't passed (`Waiting`,
+//! `muster_notifier_cursor_behind_seconds`).
+//!
 //! [`run`] takes its starting point when it is called, before its future is first polled, so
 //! [`crate::serve_with_store`], which calls it before anything is served, has it before
 //! `musterd` accepts a write.
@@ -54,7 +59,7 @@ use muster_core::{
     revision_source, snapshot_blocked_on, snapshot_holder,
 };
 use muster_store::{ChangeSet, PendingPush, PushSettled, ReadyQuery, Store, StoreResult};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
 use crate::AppState;
@@ -88,16 +93,29 @@ pub const PUSH_RETRY_WINDOW: SignedDuration = SignedDuration::from_hours(24);
 /// leaves them for the next start.
 pub const RETRY_READS: u32 = 3;
 
+/// The most unpassed commits [`Waiting`] keeps: five and a half hours of N4's peak, long
+/// after `notifier_cursor` has failed. Only the newest are dropped past it, so the oldest's
+/// age stays right.
+const MOST_WAITING: usize = 100_000;
+
 /// What the notifier shares with the requests and the reaper.
 #[derive(Debug)]
 pub struct Hub {
     written: watch::Sender<u64>,
-    submit: mpsc::UnboundedSender<Vec<NewNotice>>,
-    submitted: Mutex<Option<mpsc::UnboundedReceiver<Vec<NewNotice>>>>,
+    submit: mpsc::UnboundedSender<Submission>,
+    submitted: Mutex<Option<mpsc::UnboundedReceiver<Submission>>>,
     settings: Mutex<Settings>,
     /// The reads of the owed pushes that failed since this process started, which
     /// `muster doctor`'s `pending_pushes` reports.
     owed_read_failures: AtomicU64,
+}
+
+/// Notices handed to the notifier's write.
+#[derive(Debug)]
+struct Submission {
+    notices: Vec<NewNotice>,
+    /// Told whether they were written, when the sender waits to know.
+    written: Option<oneshot::Sender<bool>>,
 }
 
 /// Where the notifier keeps its cursor and what it runs for `rex`, which tests replace.
@@ -172,9 +190,24 @@ impl Hub {
     /// They are written and pushed like the feed's; dropped, and logged, only if the
     /// notifier has stopped, which stops the server.
     pub fn submit(&self, notices: Vec<NewNotice>) {
-        if !notices.is_empty() && self.submit.send(notices).is_err() {
+        let submission = Submission {
+            notices,
+            written: None,
+        };
+        if !submission.notices.is_empty() && self.submit.send(submission).is_err() {
             tracing::warn!("the notifier has stopped; notices dropped");
         }
+    }
+
+    /// Hands notices to the notifier's write, as the health timer does, and waits for it:
+    /// whether they are in their inboxes. Their pushes follow as any notice's do.
+    pub(crate) async fn write(&self, notices: Vec<NewNotice>) -> bool {
+        let (written, result) = oneshot::channel();
+        let submission = Submission {
+            notices,
+            written: Some(written),
+        };
+        self.submit.send(submission).is_ok() && result.await.unwrap_or(false)
     }
 
     /// How many reads of the owed pushes failed since this process started.
@@ -184,6 +217,65 @@ impl Hub {
 
     fn wake(&self) {
         self.written.send_modify(|n| *n = n.wrapping_add(1));
+    }
+}
+
+// ---- The commits waiting ------------------------------------------------------------
+
+/// The commits to `task` or `event`, the tables with a change feed, that `musterd` made and
+/// the saved cursor hasn't passed, each by the instant just before it was sent
+/// (docs/operations.md, "Quiet failures"). A commit's versionstamp is taken at or after that
+/// instant, on the same clock, so a cursor past the instant has passed the commit. It lives
+/// in memory: after a restart nothing from before it waits.
+#[derive(Debug, Default)]
+pub(crate) struct Waiting(Mutex<Commits>);
+
+#[derive(Debug, Default)]
+struct Commits {
+    sent: BTreeSet<Timestamp>,
+    /// The newest saved cursor.
+    passed: Option<Versionstamp>,
+}
+
+impl Commits {
+    fn passes(&self, sent: Timestamp) -> bool {
+        let stamp = Versionstamp::at(sent).unwrap_or(Versionstamp::ZERO);
+        self.passed.is_some_and(|cursor| stamp < cursor)
+    }
+}
+
+impl Waiting {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Commits> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A commit sent at `sent` succeeded. The notifier may have read it and saved its
+    /// cursor already, and then it never waited.
+    pub(crate) fn committed(&self, sent: Timestamp) {
+        let mut commits = self.lock();
+        if !commits.passes(sent) && commits.sent.len() < MOST_WAITING {
+            commits.sent.insert(sent);
+        }
+    }
+
+    /// The notifier saved `cursor`.
+    pub(crate) fn saved(&self, cursor: Versionstamp) {
+        let mut commits = self.lock();
+        commits.passed = commits.passed.max(Some(cursor));
+        while commits
+            .sent
+            .first()
+            .is_some_and(|sent| commits.passes(*sent))
+        {
+            commits.sent.pop_first();
+        }
+    }
+
+    /// How long the oldest commit still waiting has waited at `now`; zero when none is.
+    pub(crate) fn behind(&self, now: Timestamp) -> Duration {
+        self.lock().sent.first().map_or(Duration::ZERO, |sent| {
+            Duration::try_from(now.duration_since(*sent)).unwrap_or(Duration::ZERO)
+        })
     }
 }
 
@@ -367,12 +459,7 @@ impl<S: Store + 'static> Notifier<S> {
                         tracing::warn!(%error, "the notifier's read failed; the next poll tries again");
                     }
                 }
-                Some(notices) = submitted.recv() => {
-                    let items = notices.into_iter().map(|n| (n, None)).collect();
-                    if let Err(error) = self.deliver(items).await {
-                        tracing::warn!(%error, "the notifier couldn't write submitted notices");
-                    }
-                }
+                Some(submission) = submitted.recv() => self.deliver_submitted(submission).await,
                 Some(done) = self.pushing.join_next(), if !self.pushing.is_empty() => {
                     if let Ok(Some(cursor)) = done {
                         self.save(cursor)?;
@@ -380,6 +467,18 @@ impl<S: Store + 'static> Notifier<S> {
                 }
             }
             self.flush_if_due()?;
+        }
+    }
+
+    async fn deliver_submitted(&mut self, submission: Submission) {
+        let items = submission.notices.into_iter().map(|n| (n, None)).collect();
+        let result = self.deliver(items, None).await;
+        if let Err(error) = &result {
+            tracing::warn!(%error, "the notifier couldn't write submitted notices");
+        }
+        if let Some(written) = submission.written {
+            // A sender that stopped waiting needs no answer.
+            let _ = written.send(result.is_ok());
         }
     }
 
@@ -429,7 +528,7 @@ impl<S: Store + 'static> Notifier<S> {
                 })
                 .map(|n| (n, None))
                 .collect();
-            self.deliver(notices).await?;
+            self.deliver(notices, None).await?;
         }
         Ok(())
     }
@@ -460,7 +559,7 @@ impl<S: Store + 'static> Notifier<S> {
             for set in &fresh {
                 let notices =
                     changeset_notices(self.state.store(), set, &subscriptions, now).await?;
-                self.deliver(notices).await?;
+                self.deliver(notices, Some(set.versionstamp)).await?;
                 self.delivered.insert(set.versionstamp);
                 self.newest = Some(
                     self.newest
@@ -502,7 +601,7 @@ impl<S: Store + 'static> Notifier<S> {
                     notices.push((n, None));
                 }
             }
-            self.deliver(notices).await?;
+            self.deliver(notices, None).await?;
         }
         self.deferrals_since = now;
         Ok(())
@@ -510,10 +609,13 @@ impl<S: Store + 'static> Notifier<S> {
 
     /// The notifier's write: the notices into their inboxes, at most [`WRITE_BATCH`] a
     /// transaction, then the requests waiting on an inbox woken and each notice written now
-    /// added to its recipient's push batch.
+    /// added to its recipient's push batch. Notices from the feed name their commit's
+    /// stamp, `committed`, and each one written counts its lag from it; the scans' and the
+    /// submitted ones come from no commit and aren't measured.
     async fn deliver(
         &mut self,
         notices: Vec<(NewNotice, Option<&HistoryEntry>)>,
+        committed: Option<Versionstamp>,
     ) -> StoreResult<()> {
         if notices.is_empty() {
             return Ok(());
@@ -536,6 +638,11 @@ impl<S: Store + 'static> Notifier<S> {
             self.state
                 .metrics()
                 .notices_written(written.iter().map(|n| n.kind.as_str()));
+            if let Some(stamp) = committed {
+                self.state
+                    .metrics()
+                    .notice_lag(lag(stamp, self.state.now()), written.len());
+            }
             self.state.notices().wake();
             for notice in written {
                 let on = blocked_on
@@ -596,6 +703,7 @@ impl<S: Store + 'static> Notifier<S> {
         }
         write_cursor(&self.cursor_path, cursor)?;
         self.saved = Some(cursor);
+        self.state.metrics().commits().saved(cursor);
         Ok(())
     }
 }
@@ -604,7 +712,7 @@ impl<S: Store + 'static> Notifier<S> {
 /// a notifier started again on the same hub receives too.
 struct Submitted {
     hub: Arc<Hub>,
-    receiver: Option<mpsc::UnboundedReceiver<Vec<NewNotice>>>,
+    receiver: Option<mpsc::UnboundedReceiver<Submission>>,
 }
 
 impl Submitted {
@@ -621,7 +729,7 @@ impl Submitted {
         })
     }
 
-    async fn recv(&mut self) -> Option<Vec<NewNotice>> {
+    async fn recv(&mut self) -> Option<Submission> {
         match &mut self.receiver {
             Some(receiver) => receiver.recv().await,
             None => None,
@@ -639,6 +747,13 @@ impl Drop for Submitted {
                 .unwrap_or_else(PoisonError::into_inner) = Some(receiver);
         }
     }
+}
+
+/// The time from the commit stamped `stamp` to `now`: both are the server host's clock.
+fn lag(stamp: Versionstamp, now: Timestamp) -> Duration {
+    let millis = i64::try_from(stamp.unix_millis()).unwrap_or(i64::MAX);
+    let committed = Timestamp::from_millisecond(millis).unwrap_or(now);
+    Duration::try_from(now.duration_since(committed)).unwrap_or(Duration::ZERO)
 }
 
 type NoticeKey = (AgentId, NoticeKind, Option<TaskId>, String);
@@ -972,4 +1087,4 @@ async fn commit_holder<S: Store>(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

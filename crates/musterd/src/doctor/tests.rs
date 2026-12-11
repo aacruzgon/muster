@@ -1,3 +1,4 @@
+use muster_core::{PushTarget, Versionstamp};
 use muster_store::telemetry::StoreEvent;
 
 use super::*;
@@ -598,4 +599,229 @@ fn pending_pushes_warn_only_when_one_was_given_up() {
         0,
     );
     assert_eq!(failed.level, CheckLevel::Fail);
+}
+
+fn hour_of(counts: Counts) -> Hour {
+    Hour {
+        counts,
+        elapsed: Duration::from_secs(3600),
+        since_start: false,
+    }
+}
+
+/// An hour with `n` notices at each of the `(seconds of lag, n)` given.
+fn lags(notices: &[(u64, u64)]) -> Hour {
+    let mut counts = Counts::default();
+    for &(seconds, n) in notices {
+        for _ in 0..n {
+            counts.lag.record(Duration::from_secs(seconds));
+        }
+    }
+    hour_of(counts)
+}
+
+fn lag_levels(notices: &[(u64, u64)]) -> (CheckLevel, CheckLevel) {
+    let [p95, p99] = notifier_lag_checks(&lags(notices));
+    (p95.level, p99.level)
+}
+
+#[test]
+fn notifier_lag_p95_is_judged_from_20_notices() {
+    let [p95, p99] = notifier_lag_checks(&lags(&[(600, 19)]));
+    assert_eq!(p95.check, DoctorCheck::NotifierLag);
+    assert_eq!(p99.check, DoctorCheck::NotifierLagP99);
+    assert_eq!((p95.level, p99.level), (CheckLevel::Ok, CheckLevel::Ok));
+    assert!(
+        p95.detail.starts_with("too few notices to judge p95 (19)"),
+        "{}",
+        p95.detail
+    );
+    assert_eq!(lag_levels(&[(600, 20)]).0, CheckLevel::Fail);
+    // Exactly at each edge is within it; 95% within is enough.
+    assert_eq!(lag_levels(&[(15, 19), (600, 1)]).0, CheckLevel::Ok);
+    assert_eq!(lag_levels(&[(15, 18), (16, 2)]).0, CheckLevel::Warn);
+    assert_eq!(lag_levels(&[(60, 20)]).0, CheckLevel::Warn);
+    assert_eq!(lag_levels(&[(60, 18), (61, 2)]).0, CheckLevel::Fail);
+}
+
+#[test]
+fn notifier_lag_p99_is_judged_from_100_notices() {
+    let [_, p99] = notifier_lag_checks(&lags(&[(600, 99)]));
+    assert_eq!(p99.level, CheckLevel::Ok);
+    assert!(
+        p99.detail.starts_with("too few notices to judge p99 (99)"),
+        "{}",
+        p99.detail
+    );
+    assert_eq!(lag_levels(&[(600, 100)]).1, CheckLevel::Warn);
+    assert_eq!(
+        lag_levels(&[(15, 99), (61, 1)]),
+        (CheckLevel::Ok, CheckLevel::Ok)
+    );
+    assert_eq!(
+        lag_levels(&[(15, 98), (61, 2)]),
+        (CheckLevel::Ok, CheckLevel::Warn)
+    );
+}
+
+#[test]
+fn an_hour_with_no_notices_is_ok() {
+    let [p95, p99] = notifier_lag_checks(&lags(&[]));
+    assert_eq!((p95.level, p99.level), (CheckLevel::Ok, CheckLevel::Ok));
+    assert!(p95.detail.starts_with("too few notices to judge p95 (0)"));
+    assert!(p99.detail.starts_with("too few notices to judge p99 (0)"));
+}
+
+fn pushes_of(batches: &[(&'static str, &'static str, u64)]) -> CheckResult {
+    let mut counts = Counts::default();
+    for &(target, result, n) in batches {
+        counts.counters.insert(Counter::Push(target, result), n);
+    }
+    push_failures_check(&hour_of(counts))
+}
+
+#[test]
+fn a_webhooks_failures_are_judged_from_10_batches() {
+    const HOOK: &str = "webhook:phone";
+    assert_eq!(pushes_of(&[(HOOK, "failed", 9)]).level, CheckLevel::Ok);
+    let warned = pushes_of(&[(HOOK, "ok", 8), (HOOK, "failed", 1), (HOOK, "paused", 1)]);
+    assert_eq!(warned.check, DoctorCheck::PushFailures);
+    assert_eq!(warned.level, CheckLevel::Warn);
+    assert!(
+        warned.detail.starts_with("webhook:phone: 2 of 10 batches"),
+        "{}",
+        warned.detail
+    );
+    // 10% isn't over 10%, and a timeout counts as a failure does.
+    let tenth = pushes_of(&[(HOOK, "ok", 9), (HOOK, "failed", 1)]);
+    assert_eq!(tenth.level, CheckLevel::Ok);
+    let slow = pushes_of(&[(HOOK, "ok", 8), (HOOK, "timeout", 2)]);
+    assert_eq!(slow.level, CheckLevel::Warn);
+    // Each webhook is judged by its own batches.
+    let apart = pushes_of(&[(HOOK, "failed", 9), ("webhook:chat", "ok", 100)]);
+    assert_eq!(apart.level, CheckLevel::Ok);
+}
+
+#[test]
+fn a_rex_target_is_never_judged() {
+    let rex = pushes_of(&[("rex", "failed", 100), ("rex", "timeout", 100)]);
+    assert_eq!(rex.level, CheckLevel::Ok);
+}
+
+#[test]
+fn the_cursor_warns_past_30_s_and_fails_past_5_min() {
+    for (seconds, level) in [
+        (0, CheckLevel::Ok),
+        (30, CheckLevel::Ok),
+        (31, CheckLevel::Warn),
+        (300, CheckLevel::Warn),
+        (301, CheckLevel::Fail),
+    ] {
+        let result = cursor_check(Duration::from_secs(seconds));
+        assert_eq!(result.check, DoctorCheck::NotifierCursor);
+        assert_eq!(result.level, level, "{seconds} s");
+    }
+}
+
+#[test]
+fn an_idle_servers_cursor_is_ok_and_so_is_its_first_commit_after_an_hour() {
+    let metrics = Metrics::new();
+    let waited = |now| cursor_check(metrics.commits().behind(now));
+    let first = time();
+    metrics.store_event(StoreEvent::FeedCommit { sent: first });
+    let delivered = Versionstamp::at(first).unwrap().next().unwrap();
+    metrics.commits().saved(delivered);
+
+    // An idle hour: the cursor hasn't moved, and nothing waits for it.
+    let later = first + SignedDuration::from_hours(1);
+    assert_eq!(metrics.commits().behind(later), Duration::ZERO);
+    assert_eq!(waited(later).level, CheckLevel::Ok);
+
+    // The first commit after it has waited only since it was sent.
+    metrics.store_event(StoreEvent::FeedCommit { sent: later });
+    let batching = waited(later + SignedDuration::from_secs(5));
+    assert_eq!(batching.level, CheckLevel::Ok, "{}", batching.detail);
+    let stuck = waited(later + SignedDuration::from_secs(31));
+    assert_eq!(stuck.level, CheckLevel::Warn);
+    metrics
+        .commits()
+        .saved(Versionstamp::at(later).unwrap().next().unwrap());
+    assert_eq!(metrics.commits().behind(later), Duration::ZERO);
+
+    // A commit the notifier passed before the store reported it never waits.
+    metrics.store_event(StoreEvent::FeedCommit {
+        sent: later - SignedDuration::from_secs(1),
+    });
+    assert_eq!(metrics.commits().behind(later), Duration::ZERO);
+}
+
+/// The saved cursor is the first stamp still to read, so a commit whose versionstamp may be
+/// that stamp hasn't been passed: it waits until a later cursor is saved.
+#[test]
+fn a_commit_sent_at_the_saved_cursors_instant_still_waits() {
+    let metrics = Metrics::new();
+    let sent = time();
+    metrics.commits().saved(Versionstamp::at(sent).unwrap());
+    metrics.store_event(StoreEvent::FeedCommit { sent });
+    let later = sent + SignedDuration::from_secs(40);
+    assert_eq!(metrics.commits().behind(later), Duration::from_secs(40));
+    metrics
+        .commits()
+        .saved(Versionstamp::at(sent).unwrap().next().unwrap());
+    assert_eq!(metrics.commits().behind(later), Duration::ZERO);
+}
+
+fn inbox_of(unread: u64, push: Option<PushTarget>, seen_ago: SignedDuration) -> UnreadInbox {
+    UnreadInbox {
+        agent: "mac:w1".parse().unwrap(),
+        unread,
+        push,
+        last_seen: time() - seen_ago,
+    }
+}
+
+#[test]
+fn unread_inboxes_warn_only_for_a_live_agent_with_no_push_target() {
+    let recently = SignedDuration::from_mins(60);
+    let level = |inbox| {
+        unread_check(Ok(Ok(Some(vec![inbox]))), time())
+            .unwrap()
+            .level
+    };
+    assert_eq!(level(inbox_of(101, None, recently)), CheckLevel::Warn);
+    assert_eq!(level(inbox_of(100, None, recently)), CheckLevel::Ok);
+    assert_eq!(
+        level(inbox_of(500, Some(PushTarget::Rex), recently)),
+        CheckLevel::Ok
+    );
+    assert_eq!(
+        level(inbox_of(500, None, SignedDuration::from_mins(61))),
+        CheckLevel::Ok
+    );
+    // A store without agent records has no check to run.
+    assert_eq!(unread_check(Ok(Ok(None)), time()), None);
+}
+
+#[test]
+fn health_watch_warns_while_no_live_subscription_names_health() {
+    let watching = |kind, expires_at| Subscription {
+        agent: "mac:op".parse().unwrap(),
+        project: None,
+        notices: [kind].into(),
+        expires_at,
+    };
+    let level = |subs| health_watch_check(Ok(Ok(subs)), time()).level;
+    assert_eq!(level(Vec::new()), CheckLevel::Warn);
+    assert_eq!(
+        level(vec![watching(NoticeKind::Ready, None)]),
+        CheckLevel::Warn
+    );
+    assert_eq!(
+        level(vec![watching(NoticeKind::Health, Some(time()))]),
+        CheckLevel::Warn
+    );
+    assert_eq!(
+        level(vec![watching(NoticeKind::Health, None)]),
+        CheckLevel::Ok
+    );
 }

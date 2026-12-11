@@ -15,9 +15,11 @@ use axum::routing::get;
 use jiff::Timestamp;
 use muster_api::{Method as ApiMethod, OPERATIONS};
 use muster_core::{ExitCode, RenewMode};
+use muster_store::UnreadInbox;
 use muster_store::telemetry::{StoreEvent, with_observer};
 use tokio::time::MissedTickBehavior;
 
+use crate::notifier::Waiting;
 use crate::{AppState, doctor::host};
 
 const MINUTE: Duration = Duration::from_secs(60);
@@ -27,6 +29,15 @@ const SNAPSHOTS: usize = 61;
 const BUCKET_MS: [u64; 17] = [
     5, 10, 20, 30, 40, 50, 60, 75, 100, 125, 150, 200, 250, 500, 1_000, 2_500, 5_000,
 ];
+
+/// The buckets of `muster_notifier_lag_seconds`, with edges at the 15 s and 60 s its checks
+/// judge (docs/operations.md, "Quiet failures").
+const LAG_BUCKET_MS: [u64; 11] = [
+    1_000, 2_500, 5_000, 7_500, 10_000, 15_000, 20_000, 30_000, 60_000, 120_000, 300_000,
+];
+
+/// The most agents `muster_inbox_unread` names; the rest are summed under `other`.
+const UNREAD_SERIES: usize = 50;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Counter {
@@ -52,17 +63,42 @@ pub(crate) enum Timing {
     Store(&'static str),
 }
 
-/// Counts in finite buckets, plus a total including observations above the last edge.
-#[derive(Debug, Clone, Default)]
+/// Counts in finite buckets, plus a total including observations above the last edge. The
+/// default has the request latency's buckets.
+#[derive(Debug, Clone)]
 pub(crate) struct Histogram {
-    buckets: [u64; BUCKET_MS.len()],
+    /// The buckets' upper edges, in milliseconds.
+    edges: &'static [u64],
+    buckets: Vec<u64>,
     pub(crate) count: u64,
     sum: f64,
 }
 
+impl Default for Histogram {
+    fn default() -> Self {
+        Self::with_edges(&BUCKET_MS)
+    }
+}
+
 impl Histogram {
+    fn with_edges(edges: &'static [u64]) -> Self {
+        Self {
+            edges,
+            buckets: vec![0; edges.len()],
+            count: 0,
+            sum: 0.0,
+        }
+    }
+
+    /// An empty histogram of the notifier's lag.
+    pub(crate) fn lag() -> Self {
+        Self::with_edges(&LAG_BUCKET_MS)
+    }
+
     pub(crate) fn record(&mut self, elapsed: Duration) {
-        let bin = BUCKET_MS.partition_point(|&edge| Duration::from_millis(edge) < elapsed);
+        let bin = self
+            .edges
+            .partition_point(|&edge| Duration::from_millis(edge) < elapsed);
         if let Some(count) = self.buckets.get_mut(bin) {
             *count += 1;
         }
@@ -71,7 +107,7 @@ impl Histogram {
     }
 
     fn subtract(&mut self, old: &Self) {
-        for (count, old_count) in self.buckets.iter_mut().zip(old.buckets) {
+        for (count, old_count) in self.buckets.iter_mut().zip(&old.buckets) {
             *count -= old_count;
         }
         self.count -= old.count;
@@ -87,9 +123,10 @@ impl Histogram {
 
     fn cumulative(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
         let mut count = 0;
-        BUCKET_MS
-            .into_iter()
-            .zip(self.buckets)
+        self.edges
+            .iter()
+            .copied()
+            .zip(self.buckets.iter().copied())
             .map(move |(edge, n)| {
                 count += n;
                 (edge, count)
@@ -118,10 +155,22 @@ impl Histogram {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub(crate) struct Counts {
     pub(crate) counters: BTreeMap<Counter, u64>,
     pub(crate) timings: BTreeMap<Timing, Histogram>,
+    /// From a commit's versionstamp to its notice written (`muster_notifier_lag_seconds`).
+    pub(crate) lag: Histogram,
+}
+
+impl Default for Counts {
+    fn default() -> Self {
+        Self {
+            counters: BTreeMap::new(),
+            timings: BTreeMap::new(),
+            lag: Histogram::lag(),
+        }
+    }
 }
 
 impl Counts {
@@ -134,6 +183,7 @@ impl Counts {
                 histogram.subtract(old);
             }
         }
+        self.lag.subtract(&old.lag);
     }
 
     fn increment(&mut self, key: Counter, by: u64) {
@@ -204,10 +254,25 @@ impl History {
     }
 }
 
+/// The gauges that need a read, as the health timer's last pass found them, so a scrape
+/// makes no store read (docs/operations.md, "The health timer").
+#[derive(Debug, Default)]
+pub(crate) struct Gauges {
+    /// The inboxes with unread notices.
+    pub(crate) unread: Vec<UnreadInbox>,
+    /// Each process's memory.
+    pub(crate) memory: Vec<host::Memory>,
+    /// The backups' ages, where this host can read them.
+    pub(crate) backups: Option<host::Backups>,
+}
+
 #[derive(Debug)]
 pub(crate) struct Metrics {
     started: Instant,
     history: Mutex<History>,
+    gauges: Mutex<Gauges>,
+    /// The commits the notifier's saved cursor hasn't passed.
+    commits: Waiting,
 }
 
 impl Metrics {
@@ -218,6 +283,8 @@ impl Metrics {
     pub(crate) fn starting_at(started: Instant) -> Self {
         Self {
             started,
+            gauges: Mutex::new(Gauges::default()),
+            commits: Waiting::default(),
             history: Mutex::new(History {
                 current: Counts::default(),
                 minutes: VecDeque::from([(started, Counts::default())]),
@@ -248,7 +315,34 @@ impl Metrics {
         self.history().reaper_last_success = Some(now);
     }
 
+    /// The commits the notifier's saved cursor hasn't passed
+    /// (`muster_notifier_cursor_behind_seconds`).
+    pub(crate) fn commits(&self) -> &Waiting {
+        &self.commits
+    }
+
+    fn gauges(&self) -> MutexGuard<'_, Gauges> {
+        self.gauges.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Replaces the gauges with what a pass of the health timer read.
+    pub(crate) fn set_gauges(&self, gauges: Gauges) {
+        *self.gauges() = gauges;
+    }
+
+    /// Records the lag of `notices` notices that one write put in their inboxes.
+    pub(crate) fn notice_lag(&self, lag: Duration, notices: usize) {
+        let mut locked = self.history();
+        for _ in 0..notices {
+            locked.current.lag.record(lag);
+        }
+    }
+
     pub(crate) fn store_event(&self, event: StoreEvent) {
+        if let StoreEvent::FeedCommit { sent } = event {
+            self.commits.committed(sent);
+            return;
+        }
         let mut locked = self.history();
         let current = &mut locked.current;
         match event {
@@ -410,14 +504,19 @@ pub fn router<S: Send + Sync + 'static>() -> Router<AppState<S>> {
 }
 
 async fn scrape<S>(State(state): State<AppState<S>>) -> impl IntoResponse {
+    let behind = state.metrics().commits().behind(state.now());
     let (counts, reaper_at) = {
         let history = state.metrics().history();
         (history.current.clone(), history.reaper_last_success)
     };
-    let (memory, backup) =
-        tokio::join!(host::memory(state.config()), host::backups(state.config()));
     let mut text = String::new();
     write_counts(&mut text, &counts);
+    gauge(
+        &mut text,
+        "muster_notifier_cursor_behind_seconds",
+        "",
+        behind.as_secs_f64(),
+    );
     if let Some(at) = reaper_at {
         gauge(
             &mut text,
@@ -426,25 +525,7 @@ async fn scrape<S>(State(state): State<AppState<S>>) -> impl IntoResponse {
             at.as_second(),
         );
     }
-    write_memory(&mut text, &memory);
-    if let Ok(backup) = backup {
-        if let Some(at) = backup.last_export {
-            gauge(
-                &mut text,
-                "muster_backup_last_export_timestamp_seconds",
-                "",
-                at.as_second(),
-            );
-        }
-        if let Some(at) = backup.last_pass {
-            gauge(
-                &mut text,
-                "muster_backup_last_restore_test_timestamp_seconds",
-                "",
-                at.as_second(),
-            );
-        }
-    }
+    write_gauges(&mut text, &state.metrics().gauges());
     (
         [(
             header::CONTENT_TYPE,
@@ -452,6 +533,48 @@ async fn scrape<S>(State(state): State<AppState<S>>) -> impl IntoResponse {
         )],
         text,
     )
+}
+
+fn write_gauges(text: &mut String, gauges: &Gauges) {
+    write_unread(text, &gauges.unread);
+    write_memory(text, &gauges.memory);
+    if let Some(backups) = &gauges.backups {
+        if let Some(at) = backups.last_export {
+            gauge(
+                text,
+                "muster_backup_last_export_timestamp_seconds",
+                "",
+                at.as_second(),
+            );
+        }
+        if let Some(at) = backups.last_pass {
+            gauge(
+                text,
+                "muster_backup_last_restore_test_timestamp_seconds",
+                "",
+                at.as_second(),
+            );
+        }
+    }
+}
+
+/// `muster_inbox_unread`: the [`UNREAD_SERIES`] deepest inboxes by name, and the rest summed
+/// under `other`, which no agent id can be, since every id has a `:`.
+fn write_unread(text: &mut String, inboxes: &[UnreadInbox]) {
+    if inboxes.is_empty() {
+        return;
+    }
+    let name = "muster_inbox_unread";
+    let mut deepest: Vec<&UnreadInbox> = inboxes.iter().collect();
+    deepest.sort_by(|a, b| b.unread.cmp(&a.unread).then_with(|| a.agent.cmp(&b.agent)));
+    let _ = writeln!(text, "# TYPE {name} gauge");
+    for inbox in deepest.iter().take(UNREAD_SERIES) {
+        let _ = writeln!(text, "{name}{{agent=\"{}\"}} {}", inbox.agent, inbox.unread);
+    }
+    if let Some(rest) = deepest.get(UNREAD_SERIES..).filter(|rest| !rest.is_empty()) {
+        let sum: u64 = rest.iter().map(|inbox| inbox.unread).sum();
+        let _ = writeln!(text, "{name}{{agent=\"other\"}} {sum}");
+    }
 }
 
 fn write_counts(text: &mut String, counts: &Counts) {
@@ -500,18 +623,32 @@ fn write_counts(text: &mut String, counts: &Counts) {
             let _ = writeln!(text, "# TYPE {name} histogram");
             previous = name;
         }
-        for (ms, count) in histogram.cumulative() {
-            let seconds = Duration::from_millis(ms).as_secs_f64();
-            let _ = writeln!(text, "{name}_bucket{{{label},le=\"{seconds}\"}} {count}");
-        }
-        let _ = writeln!(
-            text,
-            "{name}_bucket{{{label},le=\"+Inf\"}} {}",
-            histogram.count
-        );
-        let _ = writeln!(text, "{name}_sum{{{label}}} {}", histogram.sum);
-        let _ = writeln!(text, "{name}_count{{{label}}} {}", histogram.count);
+        write_histogram(text, name, &label, histogram);
     }
+
+    let lag = "muster_notifier_lag_seconds";
+    let _ = writeln!(text, "# TYPE {lag} histogram");
+    write_histogram(text, lag, "", &counts.lag);
+}
+
+/// One histogram's samples, with `label` (none when empty) on each.
+fn write_histogram(text: &mut String, name: &str, label: &str, histogram: &Histogram) {
+    let (before_le, alone) = if label.is_empty() {
+        (String::new(), String::new())
+    } else {
+        (format!("{label},"), format!("{{{label}}}"))
+    };
+    for (ms, count) in histogram.cumulative() {
+        let seconds = Duration::from_millis(ms).as_secs_f64();
+        let _ = writeln!(text, "{name}_bucket{{{before_le}le=\"{seconds}\"}} {count}");
+    }
+    let _ = writeln!(
+        text,
+        "{name}_bucket{{{before_le}le=\"+Inf\"}} {}",
+        histogram.count
+    );
+    let _ = writeln!(text, "{name}_sum{alone} {}", histogram.sum);
+    let _ = writeln!(text, "{name}_count{alone} {}", histogram.count);
 }
 
 fn operation_label(operation: &str) -> String {
@@ -586,6 +723,63 @@ mod tests {
         );
         assert_eq!(hour.counts.timings[&Timing::Request("close")].count, 1);
         assert!(!hour.counts.timings.contains_key(&Timing::Request("ready")));
+    }
+
+    #[tokio::test]
+    async fn a_scrape_shows_the_notifiers_metrics_and_the_50_deepest_inboxes() {
+        let config = crate::config::Config::parse(
+            r#"
+bind = "100.99.23.103:7070"
+allowed_peers = ["alans-macbook-pro"]
+machine_tokens = "/tmp/machine-tokens.toml"
+database_url = "ws://127.0.0.1:8000"
+database_user = "musterd"
+"#,
+            std::path::Path::new("musterd.toml"),
+            None,
+        )
+        .unwrap();
+        let state = AppState::new(Arc::new(()), config);
+        state.metrics().notice_lag(Duration::from_secs(12), 2);
+        state.metrics().set_gauges(Gauges {
+            unread: (0..53)
+                .map(|i| UnreadInbox {
+                    agent: format!("mac:w{i:02}").parse().unwrap(),
+                    unread: 100 - i,
+                    push: None,
+                    last_seen: Timestamp::UNIX_EPOCH,
+                })
+                .collect(),
+            ..Gauges::default()
+        });
+        let response = scrape(State(state)).await.into_response();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let output = String::from_utf8(body.to_vec()).unwrap();
+        for expected in [
+            "# TYPE muster_notifier_lag_seconds histogram",
+            r#"muster_notifier_lag_seconds_bucket{le="10"} 0"#,
+            r#"muster_notifier_lag_seconds_bucket{le="15"} 2"#,
+            r#"muster_notifier_lag_seconds_bucket{le="300"} 2"#,
+            r#"muster_notifier_lag_seconds_bucket{le="+Inf"} 2"#,
+            "muster_notifier_lag_seconds_sum 24",
+            "muster_notifier_lag_seconds_count 2",
+            "muster_notifier_cursor_behind_seconds 0",
+            r#"muster_inbox_unread{agent="mac:w00"} 100"#,
+            r#"muster_inbox_unread{agent="mac:w49"} 51"#,
+            // The three past the 50 deepest: 50, 49 and 48.
+            r#"muster_inbox_unread{agent="other"} 147"#,
+        ] {
+            assert!(
+                output.lines().any(|line| line == expected),
+                "{expected}\n{output}"
+            );
+        }
+        let series = output
+            .lines()
+            .filter(|line| line.starts_with("muster_inbox_unread{"));
+        assert_eq!(series.count(), 51);
     }
 
     #[test]

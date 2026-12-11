@@ -19,7 +19,8 @@ use muster_core::{
 use muster_store::{
     AgentReport, BlockRequest, ClaimGranted, ClaimRequest, ClaimTarget, CloseRequest, EditGuard,
     InboxQuery, Missing, NewNote, NewTask, PushBacklog, PushSettled, ReadyQuery, RequestHash,
-    Store, StoreError, StoreResult, StoredResponse, TaskFilter, TaskPatch, WriteContext, Written,
+    Store, StoreError, StoreResult, StoredResponse, TaskFilter, TaskPatch, UNREAD_COUNTED,
+    WriteContext, Written,
 };
 use muster_testkit::mem::{MemClock, MemStore};
 use serde_json::json;
@@ -2997,8 +2998,8 @@ async fn notices_are_numbered_in_order_and_written_once() {
             NoticeKind::LeaseExpiring
         ]
     );
-    // A health notice names no task, so nothing makes it once: its one writer never
-    // repeats one.
+    // A health notice names no task, and is written once all the same, within a write and
+    // across them; another source is another notice.
     let told = fx
         .store
         .write_notices(vec![
@@ -3007,8 +3008,17 @@ async fn notices_are_numbered_in_order_and_written_once() {
         ])
         .await
         .unwrap();
-    assert_eq!(numbers(&told), [9, 10]);
+    assert_eq!(numbers(&told), [9]);
     assert!(told.iter().all(|n| n.task.is_none() && n.health.is_some()));
+    let again = fx
+        .store
+        .write_notices(vec![
+            health("mac:op", "notifier_lag@t1"),
+            health("mac:op", "notifier_lag@t2"),
+        ])
+        .await
+        .unwrap();
+    assert_eq!(numbers(&again), [10]);
     // An empty batch writes nothing and takes no number.
     assert_eq!(
         numbers(&fx.store.write_notices(vec![]).await.unwrap()),
@@ -3020,6 +3030,32 @@ async fn notices_are_numbered_in_order_and_written_once() {
         .await
         .unwrap();
     assert_eq!(numbers(&next), [11]);
+}
+
+#[tokio::test]
+async fn unread_notices_are_counted_up_to_a_limit() {
+    let fx = Fx::new().await;
+    let deep: AgentId = "mac:deep".parse().unwrap();
+    fx.store
+        .touch_agent(
+            AgentReport {
+                agent: &deep,
+                kind: AgentKind::Claude,
+                model: None,
+                launcher: None,
+                run: None,
+            },
+            Timestamp::UNIX_EPOCH,
+        )
+        .await
+        .unwrap();
+    let notices = (0..UNREAD_COUNTED + 5)
+        .map(|i| notice("mac:deep", NoticeKind::Ready, "pj-1", &i.to_string()))
+        .collect();
+    let _ = fx.store.write_notices(notices).await.unwrap();
+    let unread = fx.store.unread_inboxes().await.unwrap().unwrap();
+    let counts: Vec<_> = unread.iter().map(|i| i.unread).collect();
+    assert_eq!(counts, [u64::from(UNREAD_COUNTED)]);
 }
 
 #[tokio::test]
