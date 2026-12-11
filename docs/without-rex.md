@@ -6,10 +6,12 @@ This guide is for running Muster without them: on one machine, in any terminal, 
 
 ## A quick start on one machine
 
+On a Mac with Apple silicon, [`deploy/install-local-mac.sh`](../deploy/install-local-mac.sh) does all of this, with no sudo, as LaunchAgents of your user: see the [macOS quick start](quickstart-macos.md). By hand, on any machine:
+
 One Linux or macOS machine, with SurrealDB, `musterd` and `muster` on it, no Rex and no Tailscale. `musterd` runs in `local` mode: it listens on `127.0.0.1` (or a Unix socket), and the machine token keeps out every other user on the machine ([Security](security.md#peer-check-modes)).
 
 1. **Install** SurrealDB 4.0.1, the version Muster pins ([Versioning](versioning.md)), and the `muster` and `musterd` binaries, in `~/.local/bin` or anywhere on your `PATH`.
-2. **Write the passwords** as the deployment does ([Security](security.md#surrealdb-credentials)): `~/.config/muster/musterd.pass`, `admin.pass` and `backup.pass`, each a long random string, mode 600, in a directory only you can enter, and the root password in `/etc/muster/root.pass` (mode 600, owned by root).
+2. **Write the passwords** as the deployment does ([Security](security.md#surrealdb-credentials)): `~/.config/muster/musterd.pass`, `admin.pass` and `backup.pass`, each a long random string, mode 600, in a directory only you can enter, and the root password in `/etc/muster/root.pass` (mode 600, owned by root). A single-user machine can keep the root password in that directory instead and name it to `define-users` with `--root-password-file` (step 6), with no sudo anywhere.
 3. **Start SurrealDB on loopback**, with the same capability flags as the deployment's unit, the same bounds on its memory on the data path ([Operations](operations.md#services-on-the-pc); left alone, SurrealKV's block cache takes half the machine's memory less 1 GiB), and its root user from the environment, never `--pass` on the command line:
 
    ```sh

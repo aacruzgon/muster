@@ -4,7 +4,9 @@ A shared task queue for coding agents (Claude Code, Codex or any other) on one m
 
 This repository's own deployment runs the server on a Debian PC, with agents on it and on a Mac, joined by Tailscale; the docs label its details as this deployment's.
 
-**Status:** design and contracts declared, Gate A's doc-audit findings applied (a re-audit closes the gate), nothing runs yet. See the [development roadmap](docs/roadmap.md).
+**Status: alpha.** Muster runs this repository's own work every day: the server, the CLI, leases, `muster run` and `rex-agent`, notices and webhooks, health checks and hourly backups that are restored to check them, and a read-only UI. Gates 1 and 2 have passed (claims proven atomic against the real server, fault injection, a restore by hand); Phase 3, `rex-agent` integration, is under way, and the `/v1` API is stable only from Gate 3. See the [development roadmap](docs/roadmap.md).
+
+**Try it on your Mac:** the [macOS quick start](docs/quickstart-macos.md) installs your own server with one script, no sudo, no Tailscale and no Rex, and takes you to a first task closed by an agent. Read the [alpha notes](docs/alpha.md) for what works, the known limits and how to report a bug.
 
 - [Documentation](docs/README.md), starting with the [overview](docs/overview.md)
 - [Rust house style](docs/development/rust-style.md) and [audit procedure](docs/development/audit.md)
