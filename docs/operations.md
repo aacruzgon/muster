@@ -184,6 +184,7 @@ This deployment's units, whose files are in [`deploy/systemd/`](../deploy/system
 | Memory against N9 | server: `muster_memory_working_set_bytes` against `muster_memory_limit_bytes`, for `musterd` and for SurrealDB, where each has a limit ([below](#memory)) | a process over 80% of its share | over 95% of it |
 | Restarts | server, under systemd: `NRestarts` and `ExecMainStartTimestamp` of `musterd` (`systemctl --user show`) and of `muster-surreal` (`systemctl show`), and the journal's `UNIT_RESULT` for the run that ended ([below](#restarts)) | a unit restarted itself within the hour; the detail names an out-of-memory kill (`oom-kill`) where the journal says so | — |
 | Push failures (`push_failures`) | server: `muster_pushes_total` for each `webhook:<name>` target, over the hour window | More than 10% of the webhook's batches were `failed`, `timeout` or `paused`, with at least 10 batches across all four outcomes in the hour. The check excludes `rex` targets, since a push to a sleeping Mac fails by design. [Push adapters](notices.md#push-adapters) | — |
+| Pending pushes (`pending_pushes`) | server: the notices still owed a push, and those whose push was given up ([Notices](notices.md#push-adapters)) | the notifier gave a push up in the last 24 hours, after 5 tries or a day; the detail counts the pushes still owed, which the next start pushes again | — |
 | Health subscribers | server: the subscriptions | no live subscription (one not past its `--until`) names `health`, so a change of level would tell no one ([Notices](notices.md#health-notices)) | — |
 
 ### Database commit durability
@@ -255,6 +256,7 @@ What fails without an error anyone sees, each with its check in the table above:
 - **Store calls that hit the deadline** ([Concurrency](concurrency.md#retries-and-timeouts)): each is an exit 6 that an agent retried or gave up on.
 - **Memory against N9** ([below](#memory)), and a unit the kernel killed at its limit and systemd restarted ([below](#restarts)).
 - **Webhook batches that stay in the inbox.** Failed and timed-out pushes and batches skipped during a rate-limit pause are logged by target name. The `push_failures` check counts all three outcomes together. Notices in those batches remain available in the inbox. [Webhook rate limits](notices.md#webhook-rate-limits).
+- **Pushes given up.** A push that fails stays owed, and each start of `musterd` tries it again, until 5 tries or a day; then it is given up, and `pending_pushes` warns for a day. The `rex` target counts too: a Mac asleep for a day loses the push, not the notice, which waits in the inbox.
 - **The backups' ages.** From the manifests in the export directory, which `muster-backup` writes beside each export and `musterd` reads ([Backup](backup-and-recovery.md#how-an-export-is-made)). An hour whose export failed its restore test, or wasn't taken (`"restore_test": "not_run"`: the database stayed busy, or the run was stopped), is a missed hour, so the ages keep growing. The P7 copy and the weekly drill keep their receipt in `musterd`'s state directory, `p7-receipt.json`.
 
 #### Memory
