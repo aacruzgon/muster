@@ -1305,3 +1305,23 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod audit {
+    use super::{draw_note, warning_note};
+    use crate::canvas::{Canvas, Pixels};
+    use crate::theme::{Mode, Theme};
+
+    /// A note on a pane of any size, down to none, is drawn without a panic.
+    #[test]
+    fn a_note_on_any_small_pane_draws() {
+        let note = warning_note("/a/very/long/path/to/ui.toml isn't TOML: broken").0;
+        for cols in 0..=30 {
+            for rows in 0..=6 {
+                let mut canvas = Canvas::new(cols, rows, Theme::new(Mode::Dark), Pixels::TextOnly);
+                draw_note(&mut canvas, &note, "@overview");
+                let _ = canvas.finish();
+            }
+        }
+    }
+}

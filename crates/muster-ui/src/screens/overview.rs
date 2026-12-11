@@ -1419,3 +1419,87 @@ fn watching(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16) -> u16 {
     not_yet(c, at, y, (x + w).saturating_sub(at), "");
     y + 1
 }
+
+#[cfg(test)]
+mod audit {
+    use jiff::tz::TimeZone;
+
+    use super::{Stretch, agents, draw, left_width, right};
+    use crate::canvas::{Canvas, Frame, Pixels};
+    use crate::model::Model;
+    use crate::snapshot::Snapshot;
+    use crate::theme::{Mode, Theme};
+
+    /// A column drawn alone, returning the row its content ends at.
+    type Column<'a> = &'a dyn Fn(&mut Canvas) -> u16;
+
+    fn blank(f: &Frame, x: u16, y: u16) -> bool {
+        f.cells[(x, y)].symbol() == " "
+    }
+
+    /// The checks go under the row each column says its content ends at: so that row
+    /// must be true. Each column drawn alone leaves every row under its end blank, and
+    /// the whole overview, checks and all, is that column above its end, cell for cell.
+    #[test]
+    fn the_checks_draw_only_under_what_each_column_drew() {
+        let fixtures = [
+            include_str!("../../tests/fixtures/needs-you.json"),
+            include_str!("../../tests/fixtures/all-clear.json"),
+            include_str!("../../tests/fixtures/cannot-vouch.json"),
+        ];
+        for json in fixtures {
+            let s: Snapshot = serde_json::from_str(json).expect("the fixture");
+            let m = Model::new(&s, s.taken_at, TimeZone::UTC);
+            for cols in (150..=330).step_by(9).chain([330]) {
+                for rows in (30..=100).step_by(2) {
+                    let new = || Canvas::new(cols, rows, Theme::new(Mode::Light), Pixels::TextOnly);
+                    let mut whole = new();
+                    draw(&m, &mut whole);
+                    let whole = whole.finish();
+                    // The geometry `draw` uses for the three columns.
+                    let mid_x = left_width(cols) + 4;
+                    let mid_w = (cols - mid_x) * 52 / 100;
+                    let right_x = mid_x + mid_w + 2;
+                    let mid: Column<'_> = &|c| agents(&m, c, mid_x, 3, mid_w - 1, Stretch::Tall);
+                    let rt: Column<'_> =
+                        &|c| right(&m, c, right_x + 1, 3, cols - right_x - 2, Stretch::Tall);
+                    for (x, w, column) in [
+                        (mid_x, mid_w - 1, mid),
+                        (right_x + 1, cols - right_x - 2, rt),
+                    ] {
+                        let mut alone = new();
+                        let end = column(&mut alone);
+                        let alone = alone.finish();
+                        for y in 0..rows.saturating_sub(1) {
+                            for cx in x..x + w {
+                                if y > end {
+                                    assert!(
+                                        blank(&alone, cx, y),
+                                        "{cols}x{rows}: column {x} drew at ({cx}, {y}) under its end {end}"
+                                    );
+                                } else if y >= 3 {
+                                    assert_eq!(
+                                        alone.cells[(cx, y)].symbol(),
+                                        whole.cells[(cx, y)].symbol(),
+                                        "{cols}x{rows}: ({cx}, {y}) changed above end {end}"
+                                    );
+                                }
+                            }
+                        }
+                        // Nothing of the checks past the column's right edge.
+                        if x + w < cols {
+                            for y in end + 1..rows.saturating_sub(1) {
+                                assert_eq!(
+                                    alone.cells[(x + w, y)].symbol(),
+                                    whole.cells[(x + w, y)].symbol(),
+                                    "{cols}x{rows}: ({}, {y}) past the column",
+                                    x + w
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

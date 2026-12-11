@@ -1007,3 +1007,166 @@ fn a_tall_wide_pane_lists_the_checks_where_it_has_room() {
         assert!(!page.contains("CHECKS"), "{cols}x{rows}: {page}");
     }
 }
+
+/// The needs-you fixture with `edit` applied to its JSON.
+fn fixture_with(edit: impl FnOnce(&mut serde_json::Value)) -> Snapshot {
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/needs-you.json");
+    let mut v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    edit(&mut v);
+    serde_json::from_value(v).unwrap()
+}
+
+/// The notes of `task`'s detail in the fixture's JSON.
+fn notes_of<'v>(v: &'v mut serde_json::Value, task: &str) -> &'v mut Vec<serde_json::Value> {
+    v["details"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|d| d["task"]["id"] == task)
+        .unwrap()["notes"]
+        .as_array_mut()
+        .unwrap()
+}
+
+/// `task`'s claim in the fixture's JSON.
+fn claim_of<'v>(v: &'v mut serde_json::Value, task: &str) -> &'v mut serde_json::Value {
+    v["tasks"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|t| t["id"] == task && !t["claim"].is_null())
+        .map(|t| &mut t["claim"])
+        .unwrap()
+}
+
+fn attention_of(s: &Snapshot, task: &str) -> (Attention, Option<muster_ui::model::Waiting>) {
+    let m = Model::new(s, s.taken_at, TimeZone::UTC);
+    let st = m
+        .strips
+        .iter()
+        .find(|st| st.task.to_string() == task)
+        .unwrap();
+    (st.attention, st.waiting)
+}
+
+/// Waiting is only for a holder whose newest note since its claim is a report: a
+/// progress note after it, a report from before the claim, or a lease that is
+/// ending or gone each say otherwise.
+#[test]
+fn audit_waiting_needs_the_newest_note_since_the_claim_to_be_a_report() {
+    // As drawn: k12's newest note is a report naming PR #72.
+    assert_eq!(
+        attention_of(&fixture("needs-you"), "mus-91").0,
+        Attention::Waiting
+    );
+    // A progress note after the report: working again.
+    let s = fixture_with(|v| {
+        notes_of(v, "mus-91").push(serde_json::json!({
+            "task": "mus-91", "author": "debian:k12-agents", "kind": "progress",
+            "body": "back on it", "created_at": "2026-12-08T17:40:08.000000000Z"
+        }));
+    });
+    assert_eq!(attention_of(&s, "mus-91"), (Attention::None, None));
+    // A claim taken after the report: that report was another holder's.
+    let s = fixture_with(|v| {
+        claim_of(v, "mus-91")["claimed_at"] = "2026-12-08T17:40:00.000000000Z".into();
+    });
+    assert_eq!(attention_of(&s, "mus-91"), (Attention::None, None));
+    // A lease ending in a minute, or gone: the alarm wins, but the wait is still known.
+    for (until, want) in [
+        ("2026-12-08T17:43:08.000000000Z", Attention::LeaseEnding),
+        ("2026-12-08T17:42:08.000000000Z", Attention::Expired),
+        ("2026-12-08T17:30:00.000000000Z", Attention::Expired),
+    ] {
+        let s = fixture_with(|v| claim_of(v, "mus-91")["lease_until"] = until.into());
+        let (attention, waiting) = attention_of(&s, "mus-91");
+        assert_eq!(attention, want, "{until}");
+        assert!(waiting.is_some());
+        // Its strip says the alarm, not the wait, in the narrow form.
+        let page = text(&s, Screen::Narrow, 80, 60);
+        let at = page.find("k12-agents").unwrap();
+        let second = page[at..].lines().nth(1).unwrap();
+        assert!(!second.contains("waiting"), "{until}: {second}");
+    }
+    // An unknown note kind newest isn't a report.
+    let s = fixture_with(|v| {
+        notes_of(v, "mus-91").push(serde_json::json!({
+            "task": "mus-91", "author": "debian:k12-agents", "kind": "some-later-kind",
+            "body": "x", "created_at": "2026-12-08T17:40:08.000000000Z"
+        }));
+    });
+    assert_eq!(attention_of(&s, "mus-91").0, Attention::None);
+}
+
+/// A 4 MiB report with no pull request in it, after one that names one, is read at
+/// once: the number comes from the older note, and no escape reaches a cell.
+#[test]
+fn audit_a_four_mib_report_names_no_pr_quickly_and_escapes_reach_no_cell() {
+    let huge = format!(
+        "{}\u{1b}[2J PR #\u{1b}[31m9",
+        "pr pr #x PR 1a pull request ".repeat(150_000)
+    );
+    assert!(huge.len() > 4 << 20);
+    let s = fixture_with(|v| {
+        let notes = notes_of(v, "mus-91");
+        notes.push(serde_json::json!({
+            "task": "mus-91", "author": "debian:k12-agents", "kind": "report",
+            "body": "PR #73\u{1b}]0;title\u{7} ready", "created_at": "2026-12-08T17:35:08.000000000Z"
+        }));
+        notes.push(serde_json::json!({
+            "task": "mus-91", "author": "debian:k12-agents", "kind": "report",
+            "body": huge, "created_at": "2026-12-08T17:36:08.000000000Z"
+        }));
+    });
+    let started = std::time::Instant::now();
+    let (attention, waiting) = attention_of(&s, "mus-91");
+    let took = started.elapsed();
+    assert_eq!(attention, Attention::Waiting);
+    assert_eq!(waiting.and_then(|w| w.pr), Some(73));
+    assert!(took < std::time::Duration::from_secs(2), "{took:?}");
+    for (cols, rows) in [(330, 100), (200, 60), (80, 60)] {
+        let screen = if cols < 100 {
+            Screen::Narrow
+        } else {
+            Screen::Overview
+        };
+        let page = text(&s, screen, cols, rows);
+        assert!(!page.contains(['\u{1b}', '\u{7}']), "{cols}x{rows}");
+        assert!(page.contains("PR #73"), "{cols}x{rows}: {page}");
+    }
+}
+
+/// Every size from 100×30 to 330×100: no panic; the checks only in the three-column
+/// form; the key row whole; and the strips' and right column's words all still drawn.
+#[test]
+fn audit_the_checks_panel_pushes_nothing_out_at_any_size() {
+    for name in ["needs-you", "all-clear", "cannot-vouch"] {
+        let s = fixture(name);
+        for cols in (100..=330).step_by(7).chain([149, 150, 151, 330]) {
+            for rows in (30..=100).step_by(3).chain([100]) {
+                let page = text(&s, Screen::Overview, cols, rows);
+                let lines: Vec<&str> = page.lines().collect();
+                assert_eq!(lines.len(), usize::from(rows));
+                assert!(
+                    lines.last().unwrap().contains("1  overview"),
+                    "{name} {cols}x{rows}: {page}"
+                );
+                if cols < 150 {
+                    assert!(!page.contains("CHECKS"), "{name} {cols}x{rows}");
+                }
+                if let Some(head) = lines.iter().position(|l| l.contains("CHECKS")) {
+                    // Nothing under the head but checks, a "more" line or the key row
+                    // in the head's column; the "more" line, if any, is the last.
+                    let more = lines
+                        .iter()
+                        .filter(|l| l.contains("more → 5 Health"))
+                        .count();
+                    assert!(more <= 1, "{name} {cols}x{rows}: {page}");
+                    assert!(head + 2 < lines.len(), "{name} {cols}x{rows}");
+                }
+            }
+        }
+    }
+}
