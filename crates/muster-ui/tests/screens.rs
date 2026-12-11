@@ -700,3 +700,21 @@ fn a_four_mib_report_of_paths_is_laid_out_at_once_and_kept() {
     assert_eq!(layout.builds(), 1);
     assert!(took.as_secs() < 20, "a 4 MiB report took {took:?}");
 }
+
+#[test]
+fn a_narrow_head_never_cuts_a_time_in_two() {
+    for cols in 28..=40 {
+        let f = task_view(cols, 60, Theme::new(Mode::Light));
+        let rows: Vec<String> = (4..59).map(|y| row_text(&f, y)).collect();
+        for time in [
+            "2026-12-08T17:53:08Z",
+            "2026-12-02T17:42:08Z",
+            "2026-12-08T17:41:08Z",
+        ] {
+            assert!(
+                rows.iter().any(|r| r.contains(time)),
+                "{cols}: {time} isn't whole on a line: {rows:#?}"
+            );
+        }
+    }
+}

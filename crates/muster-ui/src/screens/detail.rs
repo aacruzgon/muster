@@ -334,8 +334,15 @@ fn hanging(lead: &[(String, Pen)], value: &[(String, Pen)], room: u16) -> Vec<Li
     let pad = u16::try_from(pad).unwrap_or(u16::MAX);
     let fits =
         value.iter().map(|(t, _)| width(t)).sum::<usize>() + usize::from(pad) <= usize::from(room);
-    // Too narrow to hang: the field wraps as one run of text.
-    if fits || room.saturating_sub(pad) < 12 {
+    // A word of the value wider than the column would be cut mid-word: then the field
+    // wraps as one run of text, where such a word gets a line of its own, whole.
+    let longest = value
+        .iter()
+        .flat_map(|(t, _)| t.split_whitespace())
+        .map(width)
+        .max()
+        .unwrap_or(0);
+    if fits || longest > usize::from(room.saturating_sub(pad)) {
         let all: Vec<(String, Pen)> = lead.iter().chain(value).cloned().collect();
         return runs(&all, room);
     }
