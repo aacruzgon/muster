@@ -796,6 +796,9 @@ fn peer_check_local_starts_with_no_token_and_accepts_the_first_one_rotated() {
             let bind = SocketAddr::from((Ipv4Addr::LOCALHOST, block_port()));
             let config = dir.path().join("musterd.toml");
             let api_socket = dir.path().join("api/muster.sock");
+            // Without it, Linux uses `/run/user/<uid>`, where a deployed `musterd` of the
+            // same user keeps its admin socket.
+            let runtime_dir = dir.path().join(".local/run");
             let settings = config_text(bind, &url, &tokens_path).replace(
                 r#"allowed_peers = ["acruzdebian"]"#,
                 "peer_check = \"local\"\nsocket = \"~/api/muster.sock\"",
@@ -811,7 +814,7 @@ fn peer_check_local_starts_with_no_token_and_accepts_the_first_one_rotated() {
                     .arg(&config)
                     .arg("serve")
                     .env("CREDENTIALS_DIRECTORY", &credentials)
-                    .env_remove("XDG_RUNTIME_DIR")
+                    .env("XDG_RUNTIME_DIR", &runtime_dir)
                     .env("HOME", dir.path())
                     .env("RUST_LOG", "info")
                     .stdin(Stdio::null())
@@ -822,7 +825,7 @@ fn peer_check_local_starts_with_no_token_and_accepts_the_first_one_rotated() {
             );
 
             wait_until_ready(bind, &mut child);
-            let admin_dir = dir.path().join(".local/run/musterd");
+            let admin_dir = runtime_dir.join("musterd");
             assert_eq!(std::fs::metadata(admin_dir).unwrap().mode() & 0o777, 0o700);
             assert!(
                 !tokens_path.exists(),
@@ -833,7 +836,7 @@ fn peer_check_local_starts_with_no_token_and_accepts_the_first_one_rotated() {
                 .arg("--config")
                 .arg(&config)
                 .args(["admin", "token", "rotate", "debian"])
-                .env_remove("XDG_RUNTIME_DIR")
+                .env("XDG_RUNTIME_DIR", &runtime_dir)
                 .env("HOME", dir.path())
                 .stdin(Stdio::null())
                 .output()
