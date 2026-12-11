@@ -13,12 +13,11 @@ use core::num::NonZeroU32;
 
 use jiff::{SignedDuration, Timestamp};
 use muster_core::{
-    AgentId, AgentKind, HealthChange, HealthLevel, IdempotencyKey, NewNotice, Notice, NoticeKind, NoticeNumber,
-    NoticeShape, PushTarget, TaskId,
+    AgentId, AgentKind, HealthChange, HealthLevel, IdempotencyKey, NewNotice, Notice, NoticeKind,
+    NoticeNumber, NoticeShape, PushTarget, TaskId,
 };
 use muster_store::{
-    AgentReport, InboxQuery, RequestHash, Store, StoreError, SurrealStore,
-    WriteContext, Written,
+    AgentReport, InboxQuery, RequestHash, Store, StoreError, SurrealStore, WriteContext, Written,
 };
 use runtime::run;
 use s6::{fresh, response, setup};
@@ -365,7 +364,10 @@ fn an_agent_sets_and_clears_its_own_push_target() {
         assert_eq!(store.push_target(&agent("mac:w1")).await.unwrap(), None);
         assert_eq!(set("mac:w1", Some(rex.clone())).await, Some(rex.clone()));
         assert_eq!(set("mac:w2", Some(hook.clone())).await, Some(hook.clone()));
-        assert_eq!(store.push_target(&agent("mac:w1")).await.unwrap(), Some(rex));
+        assert_eq!(
+            store.push_target(&agent("mac:w1")).await.unwrap(),
+            Some(rex)
+        );
         assert_eq!(set("mac:w1", None).await, None);
         assert_eq!(store.push_target(&agent("mac:w1")).await.unwrap(), None);
         assert_eq!(

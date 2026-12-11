@@ -30,10 +30,7 @@ use serde::{Deserialize, Serialize};
 use surrealdb::types::{Array, Datetime, RecordId, Value};
 
 use crate::surreal::{Fail, Param, Stmt, SurrealStore, Tx, from_datetime, to_datetime};
-use crate::{
-    AgentReport, Missing, Respond, StoreError, StoreResult,
-    WriteContext, Written,
-};
+use crate::{AgentReport, Missing, Respond, StoreError, StoreResult, WriteContext, Written};
 
 const ID: Param = Param::new("id");
 const PROJECT: Param = Param::new("project");

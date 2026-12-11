@@ -107,7 +107,12 @@ async fn an_empty_database_is_exported_then_migrated() {
     );
     assert_eq!(
         recorded(&server).await,
-        json!(["0001_init", "0002_task_status_first", "0003_event_archive", "0004_notices"])
+        json!([
+            "0001_init",
+            "0002_task_status_first",
+            "0003_event_archive",
+            "0004_notices"
+        ])
     );
     let exports = rig.exports();
     let [export] = exports.as_slice() else {
@@ -144,7 +149,12 @@ async fn an_up_to_date_database_is_exported_and_left_as_it_is() {
     );
     assert_eq!(
         recorded(&server).await,
-        json!(["0001_init", "0002_task_status_first", "0003_event_archive", "0004_notices"])
+        json!([
+            "0001_init",
+            "0002_task_status_first",
+            "0003_event_archive",
+            "0004_notices"
+        ])
     );
     assert_eq!(rows(&server, "INFO FOR DB").await, before);
     let exports = rig.exports();
@@ -184,7 +194,12 @@ async fn it_refuses_while_the_admin_socket_lock_is_held() {
     rig.run(Admin::Migrate).await.ok();
     assert_eq!(
         recorded(&server).await,
-        json!(["0001_init", "0002_task_status_first", "0003_event_archive", "0004_notices"])
+        json!([
+            "0001_init",
+            "0002_task_status_first",
+            "0003_event_archive",
+            "0004_notices"
+        ])
     );
 }
 

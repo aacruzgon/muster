@@ -127,7 +127,12 @@ fn the_admin_migrates_and_the_schema_applies_twice_cleanly() {
         );
         assert_eq!(
             res[1],
-            json!(["0001_init", "0002_task_status_first", "0003_event_archive", "0004_notices"])
+            json!([
+                "0001_init",
+                "0002_task_status_first",
+                "0003_event_archive",
+                "0004_notices"
+            ])
         );
 
         // The editor serves on it; its clock guard reads the feed, and the schema is the one

@@ -425,9 +425,7 @@ pub(crate) async fn purge_notices(store: &SurrealStore, before: Timestamp) -> St
     store
         .write(|tx| async move {
             let result = async {
-                let mut res = tx
-                    .run(Stmt::new(PURGE).bind(BEFORE_TIME, *before))
-                    .await?;
+                let mut res = tx.run(Stmt::new(PURGE).bind(BEFORE_TIME, *before)).await?;
                 let deleted: Vec<Value> = res.take(0)?;
                 u64::try_from(deleted.len())
                     .map_err(|_| Fail::Store(StoreError::Unavailable(Box::new(CountOverflow))))

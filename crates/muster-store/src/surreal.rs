@@ -3272,7 +3272,12 @@ pub(crate) mod tests {
             let names: Vec<String> = res.take(0).unwrap();
             assert_eq!(
                 names,
-                ["0001_init", "0002_task_status_first", "0003_event_archive", "0004_notices"]
+                [
+                    "0001_init",
+                    "0002_task_status_first",
+                    "0003_event_archive",
+                    "0004_notices"
+                ]
             );
             let denied = conn
                 .run_text("DEFINE USER intruder ON DATABASE PASSWORD 'x' ROLES OWNER")
