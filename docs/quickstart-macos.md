@@ -143,14 +143,15 @@ while launchctl print $U/dev.muster.musterd >/dev/null 2>&1 || launchctl print $
 mv ~/.local/share/muster/surreal ~/.local/share/muster/surreal.before-restore
 launchctl bootstrap $U ~/Library/LaunchAgents/dev.muster.surreal.plist   # an empty database, with its root user
 until curl -fs -o /dev/null http://127.0.0.1:8000/health; do sleep 1; done
-gunzip -c "${M%.manifest.json}.surql.gz" > /tmp/muster-restore.surql
+R="$(mktemp)"   # the plaintext export, mode 600 in your own temporary directory
+gunzip -c "${M%.manifest.json}.surql.gz" > "$R"
 SURREAL_USER=root SURREAL_PASS="$(cat ~/.config/muster/surreal-credentials/root.pass)" "$SURREAL" import \
-  --endpoint http://127.0.0.1:8000 --auth-level root --namespace muster --database main /tmp/muster-restore.surql \
+  --endpoint http://127.0.0.1:8000 --auth-level root --namespace muster --database main "$R" \
   && echo "IMPORT OK" || echo "IMPORT FAILED: do not go on"
 musterd --config $C admin define-users --root-password-file ~/.config/muster/surreal-credentials/root.pass
 musterd --config $C admin verify --manifest "$M" && echo "VERIFY OK" || echo "VERIFY FAILED: do not go on"
 musterd --config $C admin expire-all --direct
-rm -f /tmp/muster-restore.surql ~/.local/state/musterd/notifier-cursor
+rm -f "$R" ~/.local/state/musterd/notifier-cursor
 launchctl bootstrap $U ~/Library/LaunchAgents/dev.muster.musterd.plist
 launchctl bootstrap $U ~/Library/LaunchAgents/dev.muster.backup.plist
 ```
@@ -184,7 +185,7 @@ bash deploy/install-local-mac.sh --uninstall --purge   # also deletes the databa
 | You see | What to do |
 | --- | --- |
 | Exit 6, "unreachable" | `musterd` is down. `launchctl print gui/$(id -u)/dev.muster.musterd \| grep -E 'state\|last exit'`, then the end of `~/Library/Logs/muster/musterd.log`. A job that exited 78 (a drifted schema, a refused sign-in) stays down until you fix the cause it logged; then `launchctl kickstart gui/$(id -u)/dev.muster.musterd`. Re-running the install script also brings it back |
-| Exit 8, "not authorized" | The token: `~/.config/muster/token` must be mode 600 and match the server's. `XDG_RUNTIME_DIR=~/.local/run musterd admin token rotate mac > ~/.config/muster/token` issues a new one |
+| Exit 8, "not authorized" | The token: `~/.config/muster/token` must be mode 600 and match the server's. `(umask 077; XDG_RUNTIME_DIR=~/.local/run musterd admin token rotate mac > ~/.config/muster/token)` issues a new one |
 | `muster: command not found` | `~/.local/bin` isn't on your `PATH` |
 | `doctor`: `hourly_export` or `restore_test` fails | `~/Library/Logs/muster/backup.log` says why; `launchctl kickstart gui/$(id -u)/dev.muster.backup` runs it now |
 | The install stops with "something already listens on 127.0.0.1:7070" | Another program has the port: `MUSTER_PORT=7171 MUSTER_SURREAL_PORT=8100 bash deploy/install-local-mac.sh` picks others (keep them for later runs) |
