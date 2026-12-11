@@ -1,19 +1,17 @@
 ---
 name: muster-dev
 description: >-
-  How to work ON Muster, this repository (the musterd server, the muster CLI, their crates, docs
-  and deployment), on this deployment's Mac and Debian PC: where things live, which checks run
-  locally (cargo fmt and targeted tests under mac-cargo-lock) and which only in CI, draft pull
-  requests early, reading CI, real SurrealDB 4.0.1 in tests, never the live database, scratch
-  servers on the PC, signed Conventional Commits, labels (contract, breaking and the manual
-  openapi rerun), the audit status and the merge rule, deploys with cargo xtask deploy, and the
-  known traps. Use when building, testing, reviewing, auditing, merging or deploying a change to
-  Muster, or writing a worker's brief for one. - Trigger for: work on Muster, muster-dev, musterd,
-  muster-store, muster-core, muster-api, muster-testkit, open a PR on muster, CI failed,
-  gh pr checks, mac-cargo-lock, MUSTER_SURREAL_BIN, MUSTER_REQUIRE_SURREAL, scratch server,
-  audit status, audit: needed, merge the PR, breaking label, rerun openapi, contract label,
-  cargo xtask deploy, install-pc.sh, text file busy, required status checks are expected,
-  too_many_lines.
+  How to work ON Muster, this repository (musterd, the muster CLI, their crates, docs and
+  deployment), on this deployment's Mac and Debian PC: where things live, local checks (cargo
+  fmt and targeted tests under mac-cargo-lock) versus CI's, draft pull requests early, real SurrealDB 4.0.1 in tests, never the live database, scratch servers on the PC, signed
+  Conventional Commits, labels (contract, breaking and the manual openapi rerun), the audit
+  status and the merge rule, deploys with cargo xtask deploy, and the known traps. Use when
+  building, testing, reviewing, auditing, merging or deploying a change to Muster, or writing a
+  worker's brief for one. - Trigger for: work on Muster, musterd, muster-store, muster-core,
+  muster-testkit, open a PR on muster, CI failed, mac-cargo-lock,
+  MUSTER_SURREAL_BIN, scratch server, audit status, merge the PR, breaking label, rerun
+  openapi, contract label, cargo xtask deploy, install-pc.sh, text file busy, required status
+  checks are expected, too_many_lines.
 ---
 
 # Working on Muster
