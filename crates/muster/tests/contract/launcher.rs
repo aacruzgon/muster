@@ -734,16 +734,23 @@ fn a_command_that_dies_of_the_sigterm_passed_on_is_recorded() {
 }
 
 #[test]
-fn a_command_killed_by_sigint_or_sigquit_makes_muster_run_die_of_it_too() {
-    let bench = Bench::with_tasks(2);
-    for (n, (name, number)) in [("INT", 2), ("QUIT", 3)].into_iter().enumerate() {
-        let task = format!("uwb-{}", n + 1);
-        let ran = bench.run(&["--task", &task], &format!("kill -{name} $$; sleep 1"));
-        // What a shell loop around it needs to see to stop on Ctrl-C.
-        assert_eq!(ran.signal, Some(number), "{name}: {ran:?}");
-        assert_eq!(bench.detail(&task).task.status, Status::Open, "{name}");
-        assert!(ran.stderr.contains("was killed by signal"), "{ran:?}");
-    }
+fn a_command_killed_by_sigint_makes_muster_run_die_of_it_too() {
+    let bench = Bench::with_tasks(1);
+    let ran = bench.run(&["--task", "uwb-1"], "kill -INT $$; sleep 1");
+    // What a shell loop around it needs to see to stop on Ctrl-C.
+    assert_eq!(ran.signal, Some(2), "{ran:?}");
+    assert_eq!(bench.detail("uwb-1").task.status, Status::Open);
+    assert!(ran.stderr.contains("was killed by signal"), "{ran:?}");
+}
+
+#[test]
+fn a_command_killed_by_sigquit_makes_muster_run_exit_131_without_a_core_dump() {
+    let bench = Bench::with_tasks(1);
+    let ran = bench.run(&["--task", "uwb-1"], "kill -QUIT $$; sleep 1");
+    // `SIGQUIT`'s default action is a core dump; dying of it would dump `muster run`.
+    assert_eq!((ran.code, ran.signal), (131, None), "{ran:?}");
+    assert_eq!(bench.detail("uwb-1").task.status, Status::Open);
+    assert!(ran.stderr.contains("was killed by signal 3"), "{ran:?}");
 }
 
 #[test]
@@ -808,8 +815,10 @@ fn the_command_starts_with_its_signals_at_their_default_and_none_blocked() {
         command.args(["run", "--agent", "w-1", "--task", &task]);
         command.args(["--", "sh", "-c", &die]);
         let ran = bench.finish(command);
+        // `muster run` dies of all of these but `SIGQUIT`, which would dump its core.
+        let died_of = (*number != 3).then_some(*number);
         assert_eq!(ran.code, 128 + number, "ignored {name}: {ran:?}");
-        assert_eq!(ran.signal, Some(*number), "ignored {name}: {ran:?}");
+        assert_eq!(ran.signal, died_of, "ignored {name}: {ran:?}");
 
         // And started with it blocked, which a child inherits from this thread.
         let task = format!("uwb-{}", signals.len() + n + 1);
@@ -822,7 +831,7 @@ fn the_command_starts_with_its_signals_at_their_default_and_none_blocked() {
         blocked.thread_unblock().unwrap();
         let ran = bench.ticking(|| running.wait());
         assert_eq!(ran.code, 128 + number, "blocked {name}: {ran:?}");
-        assert_eq!(ran.signal, Some(*number), "blocked {name}: {ran:?}");
+        assert_eq!(ran.signal, died_of, "blocked {name}: {ran:?}");
     }
 }
 

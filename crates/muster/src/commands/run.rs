@@ -17,6 +17,9 @@
 //!
 //! The signals are caught before the claim, so one that arrives between the claim and the
 //! command's start gives the claim back instead of ending this process with the claim held.
+//! One that arrives in the last instant, after that check and before the command is running,
+//! may have reached no one, since the terminal's group didn't hold the command yet or it
+//! was still this process's own copy before `exec`: `forward_early` passes those on.
 //! And a command that was killed by a signal is answered in kind: once everything is
 //! recorded, this process dies of the same signal (`die_of`), so a shell loop around it
 //! stops on Ctrl-C.
@@ -184,10 +187,13 @@ impl Done {
 /// Whether this process can end by `signal` as the command did. Not `SIGKILL` and `SIGSTOP`,
 /// which nothing can be reset for, and not a fault (`SIGSEGV`, `SIGABRT`...): the command
 /// crashed, and this process crashing too, with a core dump of its own, says nothing true.
+/// Nor `SIGQUIT`: its default action is a core dump as well, and a dump of `muster run`, which
+/// has done nothing wrong, would only fill a disk or a crash reporter; the command's own
+/// dump, if it made one, is the one that matters, and this process exits with 128+3.
 fn can_die_of(signal: u8) -> bool {
     ![
-        SIGKILL, SIGSTOP, SIGABRT, SIGBUS, SIGFPE, SIGILL, SIGSEGV, SIGSYS, SIGTRAP, SIGXCPU,
-        SIGXFSZ,
+        SIGKILL, SIGSTOP, SIGQUIT, SIGABRT, SIGBUS, SIGFPE, SIGILL, SIGSEGV, SIGSYS, SIGTRAP,
+        SIGXCPU, SIGXFSZ,
     ]
     .contains(&i32::from(signal))
 }
@@ -259,6 +265,7 @@ fn launch(mut ctx: Context, args: &RunArgs) -> Result<Done, CliError> {
             return Err(e.into());
         }
     };
+    forward_early(&child, &inbox);
     let (status, claim) = supervise(&ctx, &claimed, lease, &mut child, &events, &inbox)?;
     let ended = Ended::from(status);
     match claim {
@@ -306,6 +313,27 @@ fn interrupted(inbox: &Receiver<Event>) -> Option<u8> {
         }
         _ => None,
     })
+}
+
+/// Passes on the signals caught since [`interrupted`] looked, which was before the command
+/// was started. The terminal sends its Ctrl-C to the foreground group as it is at that
+/// instant: a command still being made isn't in it, or is a copy of this process that hasn't
+/// run `exec` yet and drops the signal with its image. So the signal reached nobody, and
+/// without this the run would carry on as if it had never come. The cost is that a signal
+/// that did reach the command, because it came just after `exec`, is delivered a second time.
+fn forward_early(child: &Child, inbox: &Receiver<Event>) {
+    for event in inbox.try_iter() {
+        if let Event::Signal(caught) = event {
+            let signal = match caught.signal {
+                SIGINT => Signal::SIGINT,
+                SIGQUIT => Signal::SIGQUIT,
+                SIGTERM => Signal::SIGTERM,
+                SIGHUP => Signal::SIGHUP,
+                _ => continue,
+            };
+            send(child, signal);
+        }
+    }
 }
 
 /// Says that nothing was recorded because the command had finished its task itself, and how
@@ -1048,11 +1076,14 @@ mod tests {
 
     #[test]
     fn this_process_dies_of_the_commands_signal_unless_that_would_be_untrue() {
-        for signal in [SIGHUP, SIGINT, SIGQUIT, SIGTERM] {
+        for signal in [SIGHUP, SIGINT, SIGTERM] {
             assert!(can_die_of(u8::try_from(signal).unwrap()), "{signal}");
         }
-        // Nothing resets these, or they are the command's crash, not ours.
-        for signal in [SIGKILL, SIGSTOP, SIGSEGV, SIGABRT, SIGBUS, SIGILL, SIGFPE] {
+        // Nothing resets these, or they are the command's crash, not ours; and `SIGQUIT`
+        // would make this process dump core, which says nothing true either.
+        for signal in [
+            SIGKILL, SIGSTOP, SIGQUIT, SIGSEGV, SIGABRT, SIGBUS, SIGILL, SIGFPE,
+        ] {
             assert!(!can_die_of(u8::try_from(signal).unwrap()), "{signal}");
         }
         assert_eq!(
@@ -1069,6 +1100,36 @@ mod tests {
                 signal: None
             }
         );
+    }
+
+    #[test]
+    fn signals_caught_while_the_command_started_are_passed_to_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ready, got) = (dir.path().join("ready"), dir.path().join("got"));
+        let mut child = Command::new("sh")
+            .arg("-c")
+            .arg(r#"trap 'echo INT >> "$2"; exit 0' INT QUIT; touch "$1"; while :; do sleep 0.02; done"#)
+            .arg("sh")
+            .args([&ready, &got])
+            .spawn()
+            .unwrap();
+        let until = Instant::now() + Duration::from_secs(30);
+        while !ready.exists() && Instant::now() < until {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let (events, inbox) = mpsc::channel();
+        for signal in [SIGCHLD, SIGINT] {
+            let caught = Caught {
+                signal,
+                for_this_process_alone: false,
+            };
+            events.send(Event::Signal(caught)).unwrap();
+        }
+        forward_early(&child, &inbox);
+        assert!(inbox.try_recv().is_err(), "everything caught is dealt with");
+        let status = child.wait().unwrap();
+        assert_eq!(status.code(), Some(0));
+        assert!(got.exists());
     }
 
     #[test]
