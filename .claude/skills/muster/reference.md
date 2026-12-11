@@ -55,8 +55,9 @@ Everyone else's writes:
 | `muster close ID --force [--outcome O] --report -` | Close a task another agent holds or nobody holds |
 | `muster block ID --force --on person --reason TEXT` | Take a task back from its holder (then `unblock`) |
 | `muster unblock ID` / `reopen ID --why TEXT` / `defer ID --until DATE` (`--clear`) | Back to open / reopen a closed task / hide an open task from ready until a date |
-| `muster watch [--notice K] [--until DATE]` / `--off` | Subscribe this agent to a project's notices (none are written before R4) |
-| `muster inbox [--wait 30s] [--peek]` / `muster push rex\|webhook:NAME` / `--off` | Read notices / set where they are pushed (both exit 6 before R4) |
+| `muster watch [--notice K] [--until DATE]` / `--off` | Subscribe this agent to a project's notices (`ready`, `blocked`, `closed`, `expired`, `claimed`, `health`) |
+| `muster inbox [--wait 30s] [--peek]` | Read your unread notices, oldest first; then they count as read (`--peek` leaves them unread) |
+| `muster push rex\|webhook:NAME` / `--off` / `--show` | Set where your notices are pushed, clear it, or show it |
 
 A task waiting on another task isn't `blocked`: link it (`muster link A blocks B`) and it
 simply isn't ready until A closes. `blocked` is for a person, an outside tracker or service

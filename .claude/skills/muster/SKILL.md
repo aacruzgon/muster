@@ -31,14 +31,17 @@ what to do and links to them.
 | Notices: `watch`, `inbox`, `push` | [Notices](https://github.com/aacruzgon/muster/blob/main/docs/notices.md) |
 | What `rex-agent spawn --task` does for a worker | [rex-agent integration](https://github.com/aacruzgon/muster/blob/main/docs/rex-agent-integration.md); `rex-agent --help` where it is installed |
 
-## What exists today (2026-12-10)
+## What exists today (2026-12-11)
 
 - **Built:** every command in `muster --help` except as below; `muster show ID --brief`;
   `rex-agent spawn --task` and `--next`, with the lease renewed by the worker's hooks and a lease
-  keeper, and `rex-agent close NAME [--done | --blocked REASON]`.
-- **Not built yet.** `muster inbox` and `muster push` exit 6 with "isn't built yet": that is
-  the server telling you, not an outage. `muster watch` records a subscription, but no notice
-  is written until the notifier (roadmap R4) lands. `muster run` (C4) isn't in the CLI yet.
+  keeper, and `rex-agent close NAME [--done | --blocked REASON]`. The notifier (R4): notices are
+  written into each agent's inbox (`muster inbox`), `muster watch` subscribes, and `muster push
+  rex|webhook:NAME` pushes them; `muster push --show` prints your push target.
+- **Coming with R5's `rex-agent`:** workers pushed to by Rex and reading their inbox at every
+  prompt, the orchestrator subscribed at each spawn, and a task column in `rex-agent status`.
+  Until it is installed, run `muster inbox` yourself.
+- **Not built yet.** `muster run` (C4) isn't in the CLI yet.
   `muster graph` and `muster import` exit 6 until Phase 4. Check `muster --help` and the
   [roadmap](https://github.com/aacruzgon/muster/blob/main/docs/roadmap.md#phase-3-rex-agent-integration) before relying on any of
   these; the docs describe them as designed.
