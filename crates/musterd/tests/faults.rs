@@ -597,9 +597,15 @@ struct Daemon {
 
 impl Daemon {
     async fn start(dir: &Path, log_name: &str) -> Self {
+        Self::start_with(dir, log_name, &[]).await
+    }
+
+    /// Starts `musterd` with `envs` set besides its own.
+    async fn start_with(dir: &Path, log_name: &str, envs: &[(&str, std::ffi::OsString)]) -> Self {
         let log_path = dir.join(log_name);
         let mut daemon = Self {
             child: Command::new(env!("CARGO_BIN_EXE_musterd"))
+                .envs(envs.iter().map(|(k, v)| (*k, v)))
                 .arg("--config")
                 .arg(dir.join("musterd.toml"))
                 .arg("serve")
@@ -1099,6 +1105,96 @@ async fn a_restarted_notifier_delivers_every_notice_into_the_inbox_once() {
     let after_log = fs::read_to_string(dir.path().join("after.log")).unwrap();
     assert!(!after_log.contains("started with no cursor"), "{after_log}");
     assert!(!saved.trim().is_empty(), "expected nothing");
+    assert!(restarted.child.try_wait().unwrap().is_none());
+    restarted.kill();
+}
+
+/// The ADR 0004 promise for `rex` push, at least once: `musterd` killed after a notice is
+/// written into the inbox and before it is pushed (the batch window is a minute, so the kill
+/// lands between the two), and started again. The restart pushes the owed notice before it
+/// follows the feed, once, with the notice's number, and then owes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_kill_between_the_write_and_the_push_repeats_the_push_at_the_restart() {
+    let Some(server) = migrated().await else {
+        return;
+    };
+    let app = api(&server.address(), &server).await;
+    project(&app, "faults").await;
+    post(
+        &app,
+        "/subscriptions",
+        WATCHER,
+        "watch",
+        &json!({"project": "faults", "notices": ["closed"]}),
+    )
+    .await
+    .expect(StatusCode::OK);
+    post(&app, "/push", WATCHER, "push", &json!({"target": "rex"}))
+        .await
+        .expect(StatusCode::OK);
+
+    let dir = tempfile::tempdir().unwrap();
+    daemon_files(dir.path(), &server);
+    let config = dir.path().join("musterd.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    fs::write(&config, format!("notifier_batch = \"PT60S\"\n{text}")).unwrap();
+    // A stand-in rex-agent, first on musterd's PATH, that logs what it is told.
+    let bin = dir.path().join("bin");
+    fs::create_dir(&bin).unwrap();
+    let calls = dir.path().join("calls");
+    muster_testkit::script::write_executable(
+        &bin.join("rex-agent"),
+        &format!(
+            "#!/bin/sh\nprintf '%s %s\\n' \"$2\" \"$3\" >> '{}'\n",
+            calls.display()
+        ),
+    );
+    let path = std::env::join_paths(std::iter::once(bin.clone()).chain(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    )))
+    .unwrap();
+    let envs = [("PATH", path)];
+
+    let mut daemon = Daemon::start_with(dir.path(), "before.log", &envs).await;
+    let task = task(&app, "pushed-once").await;
+    close_unclaimed(&app, &task).await;
+    let page = until_inbox_holds(&app, 1).await;
+    assert_eq!(page.notices.len(), 1, "written before the kill: {page:?}");
+    let number = page.notices[0].number;
+    assert!(!calls.exists(), "pushed before the kill");
+    daemon.kill();
+
+    let mut restarted = Daemon::start_with(dir.path(), "after.log", &envs).await;
+    let want = format!("{WATCHER} [muster #{number}] {}: closed\n", task.id);
+    let deadline = Timestamp::now() + SignedDuration::from_secs(20);
+    while fs::read_to_string(&calls).unwrap_or_default() != want && Timestamp::now() < deadline {
+        sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(fs::read_to_string(&calls).unwrap_or_default(), want);
+    // Past the overlap's re-read, it isn't pushed again, and the inbox holds it once.
+    sleep(Duration::from_secs(3)).await;
+    assert_eq!(fs::read_to_string(&calls).unwrap(), want);
+    assert_eq!(inbox(&app).await, page);
+    // Nothing is owed any more.
+    let reply = send(
+        &app,
+        Method::GET,
+        "/doctor",
+        WATCHER,
+        "unused",
+        Body::empty(),
+    )
+    .await;
+    reply.expect(StatusCode::OK);
+    let report: muster_api::DoctorReport = reply.decode();
+    assert!(
+        report
+            .checks
+            .iter()
+            .any(|c| c.check == muster_api::DoctorCheck::PendingPushes
+                && c.detail == "0 pushes owed; none given up in the last 24 h"),
+        "{report:?}"
+    );
     assert!(restarted.child.try_wait().unwrap().is_none());
     restarted.kill();
 }
