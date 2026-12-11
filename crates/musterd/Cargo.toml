@@ -6,6 +6,12 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[features]
+# Confines the admin socket and lock to a test's sandbox (`muster_testkit::sandbox`), and
+# refuses to run outside one (docs/testing.md, "A test's musterd"). This crate's tests turn it
+# on through the dev-dependency below, so it never reaches a release binary.
+test-env = []
+
 [dependencies]
 muster-core.workspace = true
 muster-store.workspace = true
@@ -52,6 +58,8 @@ name = "musterd"
 path = "src/main.rs"
 
 [dev-dependencies]
+# This crate itself, only to turn `test-env` on for its tests and the binary they run.
+musterd = { path = ".", features = ["test-env"] }
 muster-testkit = { workspace = true, features = ["embedded"] }
 serde_json.workspace = true
 tower = { workspace = true, features = ["util"] }

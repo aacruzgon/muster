@@ -922,12 +922,41 @@ class ScratchSurreal:
 
 
 def require_surreal_and_musterd(test: unittest.TestCase) -> tuple[str, str]:
+    """The two real binaries, with the test's environment sandboxed for `musterd`."""
     pair = resolve_surreal_and_musterd()
     if pair is None:
         test.skipTest(
             "surreal 4.0.1 or musterd binary not available (set MUSTER_REQUIRE_SURREAL=1 to fail)"
         )
+    sandbox_musterd(test)
     return pair
+
+
+def sandbox_musterd(test: unittest.TestCase) -> None:
+    """Gives the processes `test` starts a home and a runtime directory of their own, so its
+    `musterd` can't reach the one this user runs (GitHub #181). As `muster-testkit`'s
+    `Sandbox`: a `musterd` built for tests, as CI's is, refuses to run outside one."""
+    tmp = tempfile.TemporaryDirectory()
+    test.addCleanup(tmp.cleanup)
+    root = Path(tmp.name)
+    home = root / "home"
+    runtime = root / "run"
+    for directory in (home, runtime):
+        directory.mkdir(mode=0o700)
+    env = mock.patch.dict(
+        os.environ,
+        {
+            "MUSTER_TEST_ROOT": str(root),
+            "HOME": str(home),
+            "XDG_RUNTIME_DIR": str(runtime),
+            "XDG_CONFIG_HOME": str(home / ".config"),
+            "XDG_DATA_HOME": str(home / ".local" / "share"),
+            "XDG_STATE_HOME": str(home / ".local" / "state"),
+            "XDG_CACHE_HOME": str(home / ".cache"),
+        },
+    )
+    env.start()
+    test.addCleanup(env.stop)
 
 
 class Race(NamedTuple):

@@ -82,8 +82,11 @@ ureq = { version = "3.5.2", default-features = false, features = ["json", "rustl
 # glyph ids in the headless PNGs, png for those files, and zlib and base64 for kitty images
 # sent inline. `rustix`'s `termios` for raw mode and the pane's size is turned on in the
 # crate's own manifest. `signal-hook` catches SIGTERM, SIGHUP, SIGINT and SIGWINCH without `unsafe`,
-# so a killed view still gives its pane back and a resize is seen at once.
+# so a killed view still gives its pane back and a resize is seen at once. `pulldown-cmark`
+# parses the Markdown agents write in tasks, notes and reports (CommonMark, pure Rust), without
+# its HTML writer or its command line.
 ratatui-core = "0.1.2"
+pulldown-cmark = { version = "0.13.6", default-features = false }
 signal-hook = { version = "0.4.6", default-features = false, features = ["iterator"] }
 vello_cpu = { version = "0.4.0", default-features = false, features = ["std", "text", "u8_pipeline"] }
 skrifa = "0.49.0"

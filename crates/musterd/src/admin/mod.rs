@@ -254,6 +254,11 @@ async fn execute(
 /// # Errors
 /// When the command fails with bad input or a refused rule, or the runtime can't start.
 pub fn run(command: &Admin, config: &Path) -> anyhow::Result<ExitCode> {
+    run_in(&Env::from_process(), command, config)
+}
+
+/// [`run`] in the surroundings `env`.
+pub(crate) fn run_in(env: &Env, command: &Admin, config: &Path) -> anyhow::Result<ExitCode> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -261,7 +266,7 @@ pub fn run(command: &Admin, config: &Path) -> anyhow::Result<ExitCode> {
     let result = runtime.block_on(execute(
         command,
         config,
-        &Env::from_process(),
+        env,
         &mut std::io::stdout(),
         &mut std::io::stderr(),
     ));

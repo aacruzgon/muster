@@ -143,7 +143,8 @@ fn needs_you(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16) -> u16 {
         );
         let age = m.ago(item.since);
         c.text_right(col.end().max(at + 6), y, &age, Pen::new(Ink::You));
-        c.text_in(x + 2, y + 1, &item.question, room - 2, Pen::new(Ink::Fg));
+        let question = crate::markdown::flat(&item.question);
+        c.text_in(x + 2, y + 1, &question, room - 2, Pen::new(Ink::Fg));
         let holds = if item.holding.is_empty() {
             item.title.clone()
         } else {
