@@ -443,10 +443,10 @@ fn the_stream_and_the_export_describe_each_item() {
         event["properties"]["data"]["contentSchema"]["$ref"],
         "#/components/schemas/StreamItem"
     );
-    // The SSE `id` is the event's id.
+    // The SSE `id` is the item's cursor, which `Last-Event-ID` sends back to resume.
     assert_eq!(
         event["properties"]["id"],
-        document["components"]["schemas"]["HistoryView"]["properties"]["id"]
+        document["components"]["schemas"]["StreamItem"]["properties"]["cursor"]
     );
     let resume = parameters(&document, found["streamEvents"].operation, "header");
     assert_eq!(resume.get("Last-Event-ID"), Some(&false));
