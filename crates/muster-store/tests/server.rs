@@ -92,12 +92,13 @@ fn the_admin_migrates_and_the_schema_applies_twice_cleanly() {
                 SchemaVersion(1),
                 SchemaVersion(2),
                 SchemaVersion(3),
-                SchemaVersion(4)
+                SchemaVersion(4),
+                SchemaVersion(5)
             ]
         );
         let report = migrate::migrate(&admin).await.unwrap();
         assert_eq!(report.applied, []);
-        assert_eq!(report.before, Some(SchemaVersion(4)));
+        assert_eq!(report.before, Some(SchemaVersion(5)));
 
         // The files themselves, a second time, through root, into the STRICT database.
         let initial = server.sql(MIGRATIONS[0].text()).await.unwrap();
@@ -106,10 +107,13 @@ fn the_admin_migrates_and_the_schema_applies_twice_cleanly() {
         assert_eq!(status_index.len(), 1);
         let event_archive = server.sql(MIGRATIONS[2].text()).await.unwrap();
         assert_eq!(event_archive.len(), 3);
-        // 0001's `address` comes back with it, and 0004 removes it again: the files run in
-        // order leave what one run left. 0004 goes request by request, as the runner sends it.
-        for text in MIGRATIONS[3].requests() {
-            server.sql(text).await.unwrap();
+        // 0001's `address` and `rex_agent_run` come back with it, and 0004 and 0005 remove
+        // them again: the files run in order leave what one run left. Each goes request by
+        // request, as the runner sends it.
+        for migration in &MIGRATIONS[3..] {
+            for text in migration.requests() {
+                server.sql(text).await.unwrap();
+            }
         }
 
         let res = server
@@ -131,7 +135,8 @@ fn the_admin_migrates_and_the_schema_applies_twice_cleanly() {
                 "0001_init",
                 "0002_task_status_first",
                 "0003_event_archive",
-                "0004_notices"
+                "0004_notices",
+                "0005_agents"
             ])
         );
 
@@ -175,7 +180,7 @@ fn a_database_migrated_by_a_newer_musterd_is_refused() {
         };
         // A newer binary's migration, recorded.
         server
-            .sql("CREATE schema_migration:5 SET name = '0005_future', applied_at = time::now();")
+            .sql("CREATE schema_migration:6 SET name = '0006_future', applied_at = time::now();")
             .await
             .unwrap();
         let e = migrate::migrate(&admin).await.unwrap_err();
@@ -183,8 +188,8 @@ fn a_database_migrated_by_a_newer_musterd_is_refused() {
             matches!(
                 e,
                 MigrateError::DatabaseNewer {
-                    database: SchemaVersion(5),
-                    binary: SchemaVersion(4),
+                    database: SchemaVersion(6),
+                    binary: SchemaVersion(5),
                 }
             ),
             "{e:?}"
@@ -201,8 +206,8 @@ fn a_database_migrated_by_a_newer_musterd_is_refused() {
             matches!(
                 source.downcast_ref::<WrongSchemaVersion>(),
                 Some(WrongSchemaVersion::Newer {
-                    database: SchemaVersion(5),
-                    binary: SchemaVersion(4)
+                    database: SchemaVersion(6),
+                    binary: SchemaVersion(5)
                 })
             ),
             "{source:?}"
@@ -227,7 +232,7 @@ fn an_unmigrated_database_is_refused() {
             matches!(
                 source.downcast_ref::<WrongSchemaVersion>(),
                 Some(WrongSchemaVersion::NotMigrated {
-                    binary: SchemaVersion(4)
+                    binary: SchemaVersion(5)
                 })
             ),
             "{source:?}"
@@ -285,7 +290,7 @@ fn a_wrong_schema_version_is_told_from_a_transient_failure() {
         let _ = migrate::migrate(&admin).await.unwrap();
         assert!(matches!(migrate::check_version(&conn).await, Ok(Ok(()))));
         server
-            .sql("CREATE schema_migration:5 SET name = '0005_future', applied_at = time::now();")
+            .sql("CREATE schema_migration:6 SET name = '0006_future', applied_at = time::now();")
             .await
             .unwrap();
         let e = SurrealStore::open(as_user(&server, &musterd))
@@ -393,7 +398,10 @@ fn the_notices_migration_keeps_subscriptions_and_agents() {
             )
             .await
             .unwrap();
-        let report = migrate::migrate(&admin).await.unwrap();
+        let report =
+            migrate::migrate_with(&admin, &MIGRATIONS[..4], migrate::MigrateOptions::default())
+                .await
+                .unwrap();
         assert_eq!(report.applied, [SchemaVersion(4)]);
         let res = server
             .sql(
@@ -463,6 +471,104 @@ fn the_notices_migration_keeps_subscriptions_and_agents() {
             .await
             .unwrap();
         assert_eq!(again[0], json!(["debian:w1", "mac:orch"]));
+    });
+}
+
+/// K12's `0005_agents.surql` over agents as the PC holds them: workers `rex-agent` spawned with
+/// their run in `rex_agent_run`, an orchestrator with none, the human and `muster-ui` recorded
+/// as `human`. Each worker's run is kept with `rex-agent` as its launcher, every other field
+/// stays, no row or definition keeps `rex_agent_run`, `other` is a kind, and the file runs
+/// again cleanly.
+#[test]
+fn the_agents_migration_keeps_each_run_with_its_launcher() {
+    run(|| async {
+        let Some((server, admin)) = server().await else {
+            return;
+        };
+        let _ = migrate::migrate_with(&admin, &MIGRATIONS[..4], migrate::MigrateOptions::default())
+            .await
+            .unwrap();
+        server
+            .sql(
+                "CREATE agent:['mac', 'orch'] SET kind = 'claude', model = 'opus', \
+                   push = 'rex', inbox_read = 7, first_seen = time::now(), last_seen = time::now(); \
+                 CREATE agent:['mac', 'w-k12'] SET kind = 'claude', rex_agent_run = 'w-k12', \
+                   first_seen = time::now(), last_seen = time::now(); \
+                 CREATE agent:['debian', 'c1'] SET kind = 'codex', model = 'gpt', \
+                   rex_agent_run = 'c1-run', first_seen = time::now(), last_seen = time::now(); \
+                 CREATE agent:['mac', 'human'] SET kind = 'human', first_seen = time::now(), \
+                   last_seen = time::now(); \
+                 CREATE agent:['mac', 'muster-ui'] SET kind = 'human', first_seen = time::now(), \
+                   last_seen = time::now(), retired_at = time::now();",
+            )
+            .await
+            .unwrap();
+        let rows = "SELECT record::id(id) AS id, kind, model, launcher, run, push, inbox_read, \
+                    retired_at != NONE AS retired FROM agent ORDER BY id";
+        let report = migrate::migrate(&admin).await.unwrap();
+        assert_eq!(report.applied, [SchemaVersion(5)]);
+        let res = server
+            .sql(&format!(
+                "{rows}; SELECT VALUE id FROM agent WHERE rex_agent_run != NONE; \
+                 INFO FOR TABLE agent;"
+            ))
+            .await
+            .unwrap();
+        let row = |id: [&str; 2], kind: &str, model: Option<&str>, run: Option<&str>| {
+            json!({"id": id, "kind": kind, "model": model,
+                   "launcher": run.map(|_| "rex-agent"), "run": run,
+                   "push": null, "inbox_read": 0, "retired": false})
+        };
+        let mut orch = row(["mac", "orch"], "claude", Some("opus"), None);
+        orch["push"] = json!("rex");
+        orch["inbox_read"] = json!(7);
+        let mut ui = row(["mac", "muster-ui"], "human", None, None);
+        ui["retired"] = json!(true);
+        let migrated = json!([
+            row(["debian", "c1"], "codex", Some("gpt"), Some("c1-run")),
+            row(["mac", "human"], "human", None, None),
+            ui,
+            orch,
+            row(["mac", "w-k12"], "claude", None, Some("w-k12")),
+        ]);
+        assert_eq!(res[0], migrated);
+        assert_eq!(res[1], json!([]));
+        let info = &res[2];
+        assert!(info["fields"].get("rex_agent_run").is_none(), "{info}");
+        assert_eq!(
+            info["fields"]["kind"],
+            "DEFINE FIELD kind ON agent TYPE 'claude' | 'codex' | 'human' | 'other' \
+             PERMISSIONS FULL"
+        );
+        // Widening the kind is no named migration: its check of the stored kinds passed.
+        assert!(
+            info["migrations"]["guaranteed"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("kind")),
+            "{info}"
+        );
+        // `other` is a kind; a kind that isn't one is still refused.
+        server
+            .sql(
+                "CREATE agent:['mac', 'bot'] SET kind = 'other', launcher = 'cron', \
+                   first_seen = time::now(), last_seen = time::now()",
+            )
+            .await
+            .unwrap();
+        assert!(
+            server
+                .sql("UPDATE agent:['mac', 'bot'] SET kind = 'robot'")
+                .await
+                .is_err(),
+            "a kind that isn't one is refused"
+        );
+        server.sql("DELETE agent:['mac', 'bot']").await.unwrap();
+        // The file runs again cleanly, request by request, and changes nothing.
+        for text in MIGRATIONS[4].requests() {
+            server.sql(text).await.unwrap();
+        }
+        assert_eq!(server.sql(rows).await.unwrap()[0], migrated);
     });
 }
 

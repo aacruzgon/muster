@@ -12,6 +12,7 @@ paths:
       - $ref: '#/components/parameters/Muster-Agent'
       - $ref: '#/components/parameters/Muster-Agent-Kind'
       - $ref: '#/components/parameters/Muster-Agent-Model'
+      - $ref: '#/components/parameters/Muster-Agent-Launcher'
       - $ref: '#/components/parameters/Muster-Agent-Run'
       - $ref: '#/components/parameters/Muster-CLI-Version'
       - $ref: '#/components/parameters/Idempotency-Key'
@@ -45,6 +46,7 @@ paths:
       - $ref: '#/components/parameters/Muster-Agent'
       - $ref: '#/components/parameters/Muster-Agent-Kind'
       - $ref: '#/components/parameters/Muster-Agent-Model'
+      - $ref: '#/components/parameters/Muster-Agent-Launcher'
       - $ref: '#/components/parameters/Muster-Agent-Run'
       - $ref: '#/components/parameters/Muster-CLI-Version'
       responses:
@@ -86,6 +88,7 @@ paths:
       - $ref: '#/components/parameters/Muster-Agent'
       - $ref: '#/components/parameters/Muster-Agent-Kind'
       - $ref: '#/components/parameters/Muster-Agent-Model'
+      - $ref: '#/components/parameters/Muster-Agent-Launcher'
       - $ref: '#/components/parameters/Muster-Agent-Run'
       - $ref: '#/components/parameters/Muster-CLI-Version'
       responses:
@@ -112,6 +115,7 @@ paths:
       - $ref: '#/components/parameters/Muster-Agent'
       - $ref: '#/components/parameters/Muster-Agent-Kind'
       - $ref: '#/components/parameters/Muster-Agent-Model'
+      - $ref: '#/components/parameters/Muster-Agent-Launcher'
       - $ref: '#/components/parameters/Muster-Agent-Run'
       - $ref: '#/components/parameters/Muster-CLI-Version'
       responses:
@@ -148,6 +152,7 @@ paths:
       - $ref: '#/components/parameters/Muster-Agent'
       - $ref: '#/components/parameters/Muster-Agent-Kind'
       - $ref: '#/components/parameters/Muster-Agent-Model'
+      - $ref: '#/components/parameters/Muster-Agent-Launcher'
       - $ref: '#/components/parameters/Muster-Agent-Run'
       - $ref: '#/components/parameters/Muster-CLI-Version'
       - $ref: '#/components/parameters/Idempotency-Key'
@@ -198,6 +203,7 @@ paths:
       - $ref: '#/components/parameters/Muster-Agent'
       - $ref: '#/components/parameters/Muster-Agent-Kind'
       - $ref: '#/components/parameters/Muster-Agent-Model'
+      - $ref: '#/components/parameters/Muster-Agent-Launcher'
       - $ref: '#/components/parameters/Muster-Agent-Run'
       - $ref: '#/components/parameters/Muster-CLI-Version'
       responses:
@@ -224,6 +230,7 @@ paths:
       - $ref: '#/components/parameters/Muster-Agent'
       - $ref: '#/components/parameters/Muster-Agent-Kind'
       - $ref: '#/components/parameters/Muster-Agent-Model'
+      - $ref: '#/components/parameters/Muster-Agent-Launcher'
       - $ref: '#/components/parameters/Muster-Agent-Run'
       - $ref: '#/components/parameters/Muster-CLI-Version'
       - $ref: '#/components/parameters/Idempotency-Key'
@@ -257,6 +264,7 @@ paths:
       - $ref: '#/components/parameters/Muster-Agent'
       - $ref: '#/components/parameters/Muster-Agent-Kind'
       - $ref: '#/components/parameters/Muster-Agent-Model'
+      - $ref: '#/components/parameters/Muster-Agent-Launcher'
       - $ref: '#/components/parameters/Muster-Agent-Run'
       - $ref: '#/components/parameters/Muster-CLI-Version'
       responses:
@@ -282,6 +290,7 @@ paths:
       - $ref: '#/components/parameters/Muster-Agent'
       - $ref: '#/components/parameters/Muster-Agent-Kind'
       - $ref: '#/components/parameters/Muster-Agent-Model'
+      - $ref: '#/components/parameters/Muster-Agent-Launcher'
       - $ref: '#/components/parameters/Muster-Agent-Run'
       - $ref: '#/components/parameters/Muster-CLI-Version'
       - $ref: '#/components/parameters/Idempotency-Key'
@@ -323,6 +332,7 @@ paths:
       - $ref: '#/components/parameters/Muster-Agent'
       - $ref: '#/components/parameters/Muster-Agent-Kind'
       - $ref: '#/components/parameters/Muster-Agent-Model'
+      - $ref: '#/components/parameters/Muster-Agent-Launcher'
       - $ref: '#/components/parameters/Muster-Agent-Run'
       - $ref: '#/components/parameters/Muster-CLI-Version'
       - $ref: '#/components/parameters/Idempotency-Key'
@@ -356,6 +366,7 @@ paths:
       - $ref: '#/components/parameters/Muster-Agent'
       - $ref: '#/components/parameters/Muster-Agent-Kind'
       - $ref: '#/components/parameters/Muster-Agent-Model'
+      - $ref: '#/components/parameters/Muster-Agent-Launcher'
       - $ref: '#/components/parameters/Muster-Agent-Run'
       - $ref: '#/components/parameters/Muster-CLI-Version'
       - $ref: '#/components/parameters/Idempotency-Key'
@@ -388,6 +399,7 @@ paths:
       - $ref: '#/components/parameters/Muster-Agent'
       - $ref: '#/components/parameters/Muster-Agent-Kind'
       - $ref: '#/components/parameters/Muster-Agent-Model'
+      - $ref: '#/components/parameters/Muster-Agent-Launcher'
       - $ref: '#/components/parameters/Muster-Agent-Run'
       - $ref: '#/components/parameters/Muster-CLI-Version'
       - $ref: '#/components/parameters/Idempotency-Key'
@@ -435,6 +447,7 @@ paths:
       - $ref: '#/components/parameters/Muster-Agent'
       - $ref: '#/components/parameters/Muster-Agent-Kind'
       - $ref: '#/components/parameters/Muster-Agent-Model'
+      - $ref: '#/components/parameters/Muster-Agent-Launcher'
       - $ref: '#/components/parameters/Muster-Agent-Run'
       - $ref: '#/components/parameters/Muster-CLI-Version'
       responses:
@@ -487,6 +500,7 @@ paths:
       - $ref: '#/components/parameters/Muster-Agent'
       - $ref: '#/components/parameters/Muster-Agent-Kind'
       - $ref: '#/components/parameters/Muster-Agent-Model'
+      - $ref: '#/components/parameters/Muster-Agent-Launcher'
       - $ref: '#/components/parameters/Muster-Agent-Run'
       - $ref: '#/components/parameters/Muster-CLI-Version'
       responses:
@@ -513,6 +527,7 @@ paths:
       - $ref: '#/components/parameters/Muster-Agent'
       - $ref: '#/components/parameters/Muster-Agent-Kind'
       - $ref: '#/components/parameters/Muster-Agent-Model'
+      - $ref: '#/components/parameters/Muster-Agent-Launcher'
       - $ref: '#/components/parameters/Muster-Agent-Run'
       - $ref: '#/components/parameters/Muster-CLI-Version'
       responses:
@@ -539,6 +554,7 @@ paths:
       - $ref: '#/components/parameters/Muster-Agent'
       - $ref: '#/components/parameters/Muster-Agent-Kind'
       - $ref: '#/components/parameters/Muster-Agent-Model'
+      - $ref: '#/components/parameters/Muster-Agent-Launcher'
       - $ref: '#/components/parameters/Muster-Agent-Run'
       - $ref: '#/components/parameters/Muster-CLI-Version'
       - name: Last-Event-ID
@@ -589,6 +605,7 @@ paths:
       - $ref: '#/components/parameters/Muster-Agent'
       - $ref: '#/components/parameters/Muster-Agent-Kind'
       - $ref: '#/components/parameters/Muster-Agent-Model'
+      - $ref: '#/components/parameters/Muster-Agent-Launcher'
       - $ref: '#/components/parameters/Muster-Agent-Run'
       - $ref: '#/components/parameters/Muster-CLI-Version'
       - $ref: '#/components/parameters/Idempotency-Key'
@@ -629,6 +646,7 @@ paths:
       - $ref: '#/components/parameters/Muster-Agent'
       - $ref: '#/components/parameters/Muster-Agent-Kind'
       - $ref: '#/components/parameters/Muster-Agent-Model'
+      - $ref: '#/components/parameters/Muster-Agent-Launcher'
       - $ref: '#/components/parameters/Muster-Agent-Run'
       - $ref: '#/components/parameters/Muster-CLI-Version'
       - $ref: '#/components/parameters/Idempotency-Key'
@@ -690,6 +708,7 @@ paths:
       - $ref: '#/components/parameters/Muster-Agent'
       - $ref: '#/components/parameters/Muster-Agent-Kind'
       - $ref: '#/components/parameters/Muster-Agent-Model'
+      - $ref: '#/components/parameters/Muster-Agent-Launcher'
       - $ref: '#/components/parameters/Muster-Agent-Run'
       - $ref: '#/components/parameters/Muster-CLI-Version'
       responses:
@@ -715,6 +734,7 @@ paths:
       - $ref: '#/components/parameters/Muster-Agent'
       - $ref: '#/components/parameters/Muster-Agent-Kind'
       - $ref: '#/components/parameters/Muster-Agent-Model'
+      - $ref: '#/components/parameters/Muster-Agent-Launcher'
       - $ref: '#/components/parameters/Muster-Agent-Run'
       - $ref: '#/components/parameters/Muster-CLI-Version'
       - $ref: '#/components/parameters/Idempotency-Key'
@@ -768,6 +788,7 @@ paths:
       - $ref: '#/components/parameters/Muster-Agent'
       - $ref: '#/components/parameters/Muster-Agent-Kind'
       - $ref: '#/components/parameters/Muster-Agent-Model'
+      - $ref: '#/components/parameters/Muster-Agent-Launcher'
       - $ref: '#/components/parameters/Muster-Agent-Run'
       - $ref: '#/components/parameters/Muster-CLI-Version'
       responses:
@@ -801,6 +822,7 @@ paths:
       - $ref: '#/components/parameters/Muster-Agent'
       - $ref: '#/components/parameters/Muster-Agent-Kind'
       - $ref: '#/components/parameters/Muster-Agent-Model'
+      - $ref: '#/components/parameters/Muster-Agent-Launcher'
       - $ref: '#/components/parameters/Muster-Agent-Run'
       - $ref: '#/components/parameters/Muster-CLI-Version'
       - $ref: '#/components/parameters/Idempotency-Key'
@@ -842,6 +864,7 @@ paths:
       - $ref: '#/components/parameters/Muster-Agent'
       - $ref: '#/components/parameters/Muster-Agent-Kind'
       - $ref: '#/components/parameters/Muster-Agent-Model'
+      - $ref: '#/components/parameters/Muster-Agent-Launcher'
       - $ref: '#/components/parameters/Muster-Agent-Run'
       - $ref: '#/components/parameters/Muster-CLI-Version'
       - $ref: '#/components/parameters/Idempotency-Key'
@@ -883,6 +906,7 @@ paths:
       - $ref: '#/components/parameters/Muster-Agent'
       - $ref: '#/components/parameters/Muster-Agent-Kind'
       - $ref: '#/components/parameters/Muster-Agent-Model'
+      - $ref: '#/components/parameters/Muster-Agent-Launcher'
       - $ref: '#/components/parameters/Muster-Agent-Run'
       - $ref: '#/components/parameters/Muster-CLI-Version'
       - $ref: '#/components/parameters/Idempotency-Key'
@@ -924,6 +948,7 @@ paths:
       - $ref: '#/components/parameters/Muster-Agent'
       - $ref: '#/components/parameters/Muster-Agent-Kind'
       - $ref: '#/components/parameters/Muster-Agent-Model'
+      - $ref: '#/components/parameters/Muster-Agent-Launcher'
       - $ref: '#/components/parameters/Muster-Agent-Run'
       - $ref: '#/components/parameters/Muster-CLI-Version'
       - $ref: '#/components/parameters/Idempotency-Key'
@@ -965,6 +990,7 @@ paths:
       - $ref: '#/components/parameters/Muster-Agent'
       - $ref: '#/components/parameters/Muster-Agent-Kind'
       - $ref: '#/components/parameters/Muster-Agent-Model'
+      - $ref: '#/components/parameters/Muster-Agent-Launcher'
       - $ref: '#/components/parameters/Muster-Agent-Run'
       - $ref: '#/components/parameters/Muster-CLI-Version'
       - $ref: '#/components/parameters/Idempotency-Key'
@@ -1014,6 +1040,7 @@ paths:
       - $ref: '#/components/parameters/Muster-Agent'
       - $ref: '#/components/parameters/Muster-Agent-Kind'
       - $ref: '#/components/parameters/Muster-Agent-Model'
+      - $ref: '#/components/parameters/Muster-Agent-Launcher'
       - $ref: '#/components/parameters/Muster-Agent-Run'
       - $ref: '#/components/parameters/Muster-CLI-Version'
       responses:
@@ -1048,6 +1075,7 @@ paths:
       - $ref: '#/components/parameters/Muster-Agent'
       - $ref: '#/components/parameters/Muster-Agent-Kind'
       - $ref: '#/components/parameters/Muster-Agent-Model'
+      - $ref: '#/components/parameters/Muster-Agent-Launcher'
       - $ref: '#/components/parameters/Muster-Agent-Run'
       - $ref: '#/components/parameters/Muster-CLI-Version'
       - $ref: '#/components/parameters/Idempotency-Key'
@@ -1109,6 +1137,7 @@ paths:
       - $ref: '#/components/parameters/Muster-Agent'
       - $ref: '#/components/parameters/Muster-Agent-Kind'
       - $ref: '#/components/parameters/Muster-Agent-Model'
+      - $ref: '#/components/parameters/Muster-Agent-Launcher'
       - $ref: '#/components/parameters/Muster-Agent-Run'
       - $ref: '#/components/parameters/Muster-CLI-Version'
       - $ref: '#/components/parameters/Idempotency-Key'
@@ -1140,6 +1169,7 @@ paths:
       - $ref: '#/components/parameters/Muster-Agent'
       - $ref: '#/components/parameters/Muster-Agent-Kind'
       - $ref: '#/components/parameters/Muster-Agent-Model'
+      - $ref: '#/components/parameters/Muster-Agent-Launcher'
       - $ref: '#/components/parameters/Muster-Agent-Run'
       - $ref: '#/components/parameters/Muster-CLI-Version'
       - $ref: '#/components/parameters/Idempotency-Key'
@@ -1181,6 +1211,7 @@ paths:
       - $ref: '#/components/parameters/Muster-Agent'
       - $ref: '#/components/parameters/Muster-Agent-Kind'
       - $ref: '#/components/parameters/Muster-Agent-Model'
+      - $ref: '#/components/parameters/Muster-Agent-Launcher'
       - $ref: '#/components/parameters/Muster-Agent-Run'
       - $ref: '#/components/parameters/Muster-CLI-Version'
       - $ref: '#/components/parameters/Idempotency-Key'
@@ -1222,6 +1253,7 @@ paths:
       - $ref: '#/components/parameters/Muster-Agent'
       - $ref: '#/components/parameters/Muster-Agent-Kind'
       - $ref: '#/components/parameters/Muster-Agent-Model'
+      - $ref: '#/components/parameters/Muster-Agent-Launcher'
       - $ref: '#/components/parameters/Muster-Agent-Run'
       - $ref: '#/components/parameters/Muster-CLI-Version'
       - $ref: '#/components/parameters/Idempotency-Key'
@@ -1263,6 +1295,7 @@ paths:
       - $ref: '#/components/parameters/Muster-Agent'
       - $ref: '#/components/parameters/Muster-Agent-Kind'
       - $ref: '#/components/parameters/Muster-Agent-Model'
+      - $ref: '#/components/parameters/Muster-Agent-Launcher'
       - $ref: '#/components/parameters/Muster-Agent-Run'
       - $ref: '#/components/parameters/Muster-CLI-Version'
       - $ref: '#/components/parameters/Idempotency-Key'
@@ -1304,6 +1337,7 @@ paths:
       - $ref: '#/components/parameters/Muster-Agent'
       - $ref: '#/components/parameters/Muster-Agent-Kind'
       - $ref: '#/components/parameters/Muster-Agent-Model'
+      - $ref: '#/components/parameters/Muster-Agent-Launcher'
       - $ref: '#/components/parameters/Muster-Agent-Run'
       - $ref: '#/components/parameters/Muster-CLI-Version'
       - $ref: '#/components/parameters/Idempotency-Key'
@@ -2804,7 +2838,7 @@ components:
     Muster-Agent-Kind:
       name: Muster-Agent-Kind
       in: header
-      description: What runs behind the agent; `human` when absent.
+      description: What runs behind the agent. Absent, it is recorded as `human` for `<machine>:human` and as `other` for any other agent.
       required: false
       schema:
         type: string
@@ -2812,6 +2846,14 @@ components:
         - claude
         - codex
         - human
+        - other
+    Muster-Agent-Launcher:
+      name: Muster-Agent-Launcher
+      in: header
+      description: 'What started the agent: `rex-agent`, `muster-run`, or another launcher''s own name.'
+      required: false
+      schema:
+        type: string
     Muster-Agent-Model:
       name: Muster-Agent-Model
       in: header
@@ -2822,7 +2864,7 @@ components:
     Muster-Agent-Run:
       name: Muster-Agent-Run
       in: header
-      description: The agent's `rex-agent` run, for a worker.
+      description: The launcher's id for the agent's run, such as a `rex-agent` run's name.
       required: false
       schema:
         type: string

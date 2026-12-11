@@ -463,6 +463,7 @@ impl Fx {
                     agent: &who,
                     kind: AgentKind::Claude,
                     model: None,
+                    launcher: None,
                     run: None,
                 },
                 self.clock.now(),

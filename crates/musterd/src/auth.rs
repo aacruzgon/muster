@@ -41,7 +41,9 @@ use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{HeaderMap, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use muster_api::{HEADER_AGENT, HEADER_AGENT_KIND, HEADER_AGENT_MODEL, HEADER_AGENT_RUN};
+use muster_api::{
+    HEADER_AGENT, HEADER_AGENT_KIND, HEADER_AGENT_LAUNCHER, HEADER_AGENT_MODEL, HEADER_AGENT_RUN,
+};
 use muster_core::{AgentId, AgentKind, ExitCode, Machine};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -737,7 +739,9 @@ pub struct Caller {
     pub kind: Option<AgentKind>,
     /// `Muster-Agent-Model`.
     pub model: Option<String>,
-    /// `Muster-Agent-Run`, the worker's `rex-agent` run.
+    /// `Muster-Agent-Launcher`, what started the agent.
+    pub launcher: Option<String>,
+    /// `Muster-Agent-Run`, the launcher's id for the agent's run.
     pub run: Option<String>,
 }
 
@@ -910,6 +914,7 @@ fn caller(
         agent,
         kind,
         model: text(HEADER_AGENT_MODEL)?.map(str::to_owned),
+        launcher: text(HEADER_AGENT_LAUNCHER)?.map(str::to_owned),
         run: text(HEADER_AGENT_RUN)?.map(str::to_owned),
     })
 }
@@ -940,6 +945,7 @@ pub async fn authenticate<W: WhoIs + 'static>(
                 agent: None,
                 kind: None,
                 model: None,
+                launcher: None,
                 run: None,
             });
         }
@@ -1309,6 +1315,7 @@ mod tests {
                 ("muster-agent", "mac:w-build-3"),
                 ("muster-agent-kind", "claude"),
                 ("muster-agent-model", "opus"),
+                ("muster-agent-launcher", "rex-agent"),
                 ("muster-agent-run", "d1"),
             ]),
             &mac,
@@ -1318,6 +1325,7 @@ mod tests {
         assert_eq!(ok.agent, Some("mac:w-build-3".parse().unwrap()));
         assert_eq!(ok.kind, Some(AgentKind::Claude));
         assert_eq!(ok.model.as_deref(), Some("opus"));
+        assert_eq!(ok.launcher.as_deref(), Some("rex-agent"));
         assert_eq!(ok.run.as_deref(), Some("d1"));
         assert_eq!(ok.machine, Some(mac.clone()));
 

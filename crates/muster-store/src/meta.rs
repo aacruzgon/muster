@@ -42,6 +42,7 @@ const EXPIRES_AT: Param = Param::new("expires_at");
 const NOW: Param = Param::new("now");
 const KIND: Param = Param::new("kind");
 const MODEL: Param = Param::new("model");
+const LAUNCHER: Param = Param::new("launcher");
 const RUN: Param = Param::new("run");
 const UNSEEN_SINCE: Param = Param::new("unseen_since");
 
@@ -63,10 +64,10 @@ const LIVE_SUBSCRIPTIONS: &str = "SELECT agent, \
     (IF project != NONE THEN record::id(project) END) AS project, notices, expires_at \
     FROM subscription WHERE expires_at = NONE OR expires_at > $now";
 const LAST_SEEN: &str = "SELECT VALUE last_seen FROM ONLY $id";
-const FIRST_SEEN: &str = "CREATE $id SET kind = $kind, model = $model, rex_agent_run = $run, \
-    first_seen = $now, last_seen = $now RETURN NONE";
-const SEEN_AGAIN: &str = "UPDATE $id SET kind = $kind, model = $model, rex_agent_run = $run, \
-    last_seen = $now, retired_at = NONE RETURN NONE";
+const FIRST_SEEN: &str = "CREATE $id SET kind = $kind, model = $model, launcher = $launcher, \
+    run = $run, first_seen = $now, last_seen = $now RETURN NONE";
+const SEEN_AGAIN: &str = "UPDATE $id SET kind = $kind, model = $model, launcher = $launcher, \
+    run = $run, last_seen = $now, retired_at = NONE RETURN NONE";
 const RETIRE: &str = "UPDATE agent SET retired_at = $now \
     WHERE retired_at = NONE AND last_seen < $unseen_since RETURN VALUE record::id(id)";
 
@@ -585,6 +586,7 @@ async fn see(tx: &Tx, report: &AgentReport<'_>, now: Timestamp) -> Result<(), Fa
             .bind(ID, record)
             .bind(KIND, wire(&report.kind)?)
             .bind(MODEL, report.model.map(str::to_owned))
+            .bind(LAUNCHER, report.launcher.map(str::to_owned))
             .bind(RUN, report.run.map(str::to_owned))
             .bind(NOW, to_datetime(now)?),
     )

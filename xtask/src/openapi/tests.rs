@@ -293,6 +293,7 @@ fn every_operation_needs_the_machine_token_and_names_its_agent() {
         for optional in [
             "Muster-Agent-Kind",
             "Muster-Agent-Model",
+            "Muster-Agent-Launcher",
             "Muster-Agent-Run",
             "Muster-CLI-Version",
         ] {

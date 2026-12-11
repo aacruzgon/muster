@@ -49,11 +49,16 @@ pub const HEADER_IDEMPOTENCY_KEY: &str = "Idempotency-Key";
 /// Request header naming the agent, `machine:name`, whose machine must be the
 /// token's. The CLI takes the name from `--agent`, then `MUSTER_AGENT`, then `human`.
 pub const HEADER_AGENT: &str = "Muster-Agent";
-/// Request header carrying the agent's kind: `claude`, `codex` or `human`.
+/// Request header carrying the agent's kind: `claude`, `codex`, `human` or `other`. An
+/// agent that sends none is recorded as `human` if its name is `human`, else as `other`.
 pub const HEADER_AGENT_KIND: &str = "Muster-Agent-Kind";
 /// Request header carrying the model the agent runs, if it reports one.
 pub const HEADER_AGENT_MODEL: &str = "Muster-Agent-Model";
-/// Request header carrying the agent's `rex-agent` run, for a worker.
+/// Request header naming what started the agent: `rex-agent`, `muster-run`, or another
+/// launcher's own name. Free text.
+pub const HEADER_AGENT_LAUNCHER: &str = "Muster-Agent-Launcher";
+/// Request header carrying the launcher's id for the agent's run, such as a `rex-agent`
+/// run's name. Free text.
 pub const HEADER_AGENT_RUN: &str = "Muster-Agent-Run";
 /// The media type of problem details.
 pub const PROBLEM_JSON: &str = "application/problem+json";

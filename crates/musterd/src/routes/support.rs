@@ -79,15 +79,25 @@ impl<S: Store + 'static> FromRequestParts<AppState<S>> for Seen {
         }
         let report = AgentReport {
             agent,
-            // A request that names no kind comes from a person at a terminal or a script.
-            kind: caller.kind.unwrap_or(AgentKind::Human),
+            kind: caller.kind.unwrap_or_else(|| unnamed_kind(agent)),
             model: caller.model.as_deref(),
+            launcher: caller.launcher.as_deref(),
             run: caller.run.as_deref(),
         };
         if let Err(error) = state.store().touch_agent(report, state.now()).await {
             tracing::warn!(%agent, %error, "couldn't record the agent");
         }
         Ok(Self(agent.clone()))
+    }
+}
+
+/// The kind of an agent that sends none (docs/cli-and-api.md, "The HTTP API"): the unnamed
+/// agent at a terminal, `<machine>:human`, is a person; any other agent is `other`.
+fn unnamed_kind(agent: &AgentId) -> AgentKind {
+    if agent.name() == "human" {
+        AgentKind::Human
+    } else {
+        AgentKind::Other
     }
 }
 
