@@ -107,6 +107,8 @@ Dependabot's own update jobs run on GitHub-hosted runners, not on the self-hoste
 
 ## Who does what
 
+The rules every agent follows, in a line each, are in [`AGENTS.md`](../../AGENTS.md); this section is the order of work. An audit is a [Muster task](audit.md#audit-tasks).
+
 **Implementation worker**, on `agent/<name>` (the worker's name) in its own worktree:
 
 1. Commits by concern, running the [checks that fit its machine](#what-runs-where).

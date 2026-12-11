@@ -22,6 +22,32 @@ The brief names the scope (`git diff main...<branch>`), the working copy, the do
 8. **Commits by concern** ([house style rule 20](rust-style.md#commits)): `fix(<crate>): ...`, `test(<crate>): ...`, pushed to the pull request's branch. It doesn't merge, push to `main` or touch other crates' code beyond its scope.
 9. **Reports on the pull request** and sets the `audit` status on the head it audited: `success` if no must-fix finding remains, `failure` otherwise ([pull requests and CI](pull-requests.md#the-audit-status)). Any later push needs a re-audit. Only the auditor sets the status, never the orchestrator, which merges by [the merge rule](pull-requests.md#the-merge-rule).
 
+## Audit tasks
+
+An audit is a Muster task, so its auditor is started as any worker is (`rex-agent spawn --task`) and reads its whole brief from Muster, with no brief file. The orchestrator creates the task when the author's pull request is ready for audit:
+
+- **Title:** `Audit PR #N: <the pull request's title>`.
+- **Label:** `audit`, which also finds them (`muster list --label audit`). The task's priority is the audited task's.
+- **Body:** the checklist, so the brief carries it (below).
+- **Links:** `muster link <audit task> relates_to <the task being audited>`; the pull request's number is in the title and the body, since a pull request isn't a Muster object. The author's report is a note on the audited task; the body says so.
+- **Start:** `rex-agent spawn --task <audit task> --name audit-<N> --role deep -w`. The worktree is the auditor's own; it runs `gh pr checkout <N>` in it ([Who does what](pull-requests.md#who-does-what)). [AGENTS.md](../../AGENTS.md#auditors) is where it learns that it may push to the pull request's branch.
+- **Finish:** the auditor comments its report on the pull request, sets the `audit` status on the head it audited and swaps the label, then leaves its task open and reports, as an implementation worker does. The orchestrator checks the status and the report, closes the audit task (`rex-agent close audit-<N> --done`, or `muster close <id> --force --report -`), and then applies [the merge rule](pull-requests.md#the-merge-rule). The task is not what merges or blocks the merge: the `audit` status is.
+- **A later push** needs a re-audit, which is a new audit task (`Audit PR #N: <title> (re-audit)`) linked to the first with `relates_to`, so each audit's report stays with the head it audited.
+- **No GitHub issue.** The pull request is the audit's GitHub side: it names the audit task, and the report, the status and the labels are on it. An audit task isn't mirrored by an issue, unlike the rest of Muster's own tasks ([tracking rule](../../.claude/skills/muster/SKILL.md#tracking-rule)).
+
+The body, with the pull request, its branch and the audited task filled in:
+
+```markdown
+Audit pull request #<N> (`<branch>`, task `<audited task>`) by [the audit procedure](docs/development/audit.md#code-audits).
+
+- Scope: `gh pr diff <N>` and `git diff main...<branch>`, in your own worktree (`gh pr checkout <N>`).
+- Specified by: <the docs and ADRs the change follows>.
+- The author's report: the report note on `<audited task>` (`muster show <audited task> --notes`).
+- Checks: read CI's results for the head (`gh pr checks <N>`); on the Mac run only `cargo fmt --all --check` and targeted tests of what changed under `mac-cargo-lock`; <any heavier check for the PC, with its scratch ports>.
+- Look hardest at: <the risky parts>.
+- Output: fixes with a failing-first test pushed to the PR's branch; your report as a pull request comment (`gh pr comment <N> --body-file`); then the `audit` status on the head you audited, and the `audit: passed` or `audit: changes` label.
+```
+
 ## Doc audits
 
 For changes to `docs/` alone, or before a phase starts. The auditor checks:

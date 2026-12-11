@@ -7,7 +7,7 @@ description: >-
   Conventional Commits, labels (contract, breaking and the manual openapi rerun), the audit
   status and the merge rule, deploys with cargo xtask deploy, and the known traps. Use when
   building, testing, reviewing, auditing, merging or deploying a change to Muster, or writing a
-  worker's brief for one. - Trigger for: work on Muster, musterd, muster-store, muster-core,
+  worker's task and notes for one. - Trigger for: work on Muster, musterd, muster-store, muster-core,
   muster-testkit, open a PR on muster, CI failed, mac-cargo-lock,
   MUSTER_SURREAL_BIN, scratch server, audit status, merge the PR, breaking label, rerun
   openapi, contract label, cargo xtask deploy, install-pc.sh, text file busy, required status
@@ -52,23 +52,16 @@ the live SurrealDB and `musterd` and the three CI runners.
 
 ## Hard rules
 
-- **Never touch the live database**: not SurrealDB on the PC's `127.0.0.1:8000`, not `musterd`
-  on `100.99.23.103:7070`, not `musterd admin` against them. Tests use their own throwaway
-  servers; anything by hand uses a scratch server ([machines.md](references/machines.md#scratch-servers)).
-- **Never `pkill`, `killall` or any kill by pattern.** Kill only a pid or unit you started.
-- **Never `sudo`**, and never change either machine's system configuration (system units,
-  `/etc`, network, sysctl, launchd's system domain). Print the exact command for the user instead.
-- **Every commit signed** (never `--no-gpg-sign`), one concern per commit, Conventional Commits
-  (`feat(store): ...`, `docs: ...`; [rule 20](../../../docs/development/rust-style.md#commits)),
-  **no AI attribution** in commits or pull requests.
-- **Never force-push, never push to `main`, never merge** (workers). A branch catches up by
-  merging `origin/main` into it with a signed merge commit.
-- **Stay inside your task's files** (the roadmap row says which); say why if you must touch another.
-- **Never put a secret** in a commit, a PR, a task or a note.
+The standing rules (no kill by pattern, no merge or push to `main`, never the live database,
+no `sudo`, signed Conventional Commits with no AI attribution, no secrets, heavy cargo only
+under `mac-cargo-lock`, stay inside your task's files) are in
+[AGENTS.md](../../../AGENTS.md), which every agent has already read. This skill doesn't repeat
+them; it says how to do the work they govern.
 
 ## A worker's change, start to finish
 
-1. **Branch and worktree:** `agent/<name>`, in the worktree `rex-agent spawn -w` made.
+1. **Branch and worktree:** `agent/<name>`, in the worktree `rex-agent spawn -w` made; its first
+   prompt names the branch (`spawn --task -w` adds that line for Claude, Codex and agy workers).
 2. **First commit that builds → push and open a draft PR at once**, so CI runs on every push:
    `git push origin HEAD:agent/<name>`, then `gh pr create --draft --base main` with the
    template's body, a [rule 20](../../../docs/development/rust-style.md#commits) title and the
@@ -81,16 +74,16 @@ the live SurrealDB and `musterd` and the three CI runners.
    ([what runs where](references/pull-requests.md#checks)).
 4. **Read CI and fix what fails:** `gh pr checks <n>`, `gh run view <run> --log-failed`.
 5. **Record progress on the task** (`muster note "$MUSTER_TASK"`), including the PR number.
-6. **When the work is done and CI is green:** finish the PR body (what and why, the checks,
-   notes for the auditor, any design choice left to the user), `gh pr ready <n>`, and report.
-   Leave the Muster task open: the orchestrator closes it after the merge
-   (`rex-agent close NAME --done`).
+6. **When the work is done and CI is green:** finish the PR body, `gh pr ready <n>`, note the
+   PR's number on the task and report, as [AGENTS.md](../../../AGENTS.md#always) says. The
+   orchestrator closes the task after the merge (`rex-agent close NAME --done`).
 
 If the docs leave a design question open, take the simplest choice that meets them and name it
 in the PR as a decision for the user.
 
 ## Audit and merge, in one paragraph
 
+The audit is a Muster task (`Audit PR #N: ...`, [audit tasks](../../../docs/development/audit.md#audit-tasks)).
 An auditor (a Claude worker that didn't write the change; never Codex or agy) audits the head,
 reading CI's results and running the PC's heavier checks when the audit needs them. It pushes
 fixes with tests, comments its report, and sets the `audit` commit status on the head it
