@@ -2092,6 +2092,19 @@ impl Store for SurrealStore {
         crate::telemetry::observe("set_push", notice::set_push(self, ctx, target, respond)).await
     }
 
+    async fn set_push_if_unset(
+        &self,
+        ctx: &WriteContext,
+        target: muster_core::PushTarget,
+        respond: Respond<'_, Option<muster_core::PushTarget>>,
+    ) -> StoreResult<Written<Option<muster_core::PushTarget>>> {
+        crate::telemetry::observe(
+            "set_push_if_unset",
+            notice::set_push_if_unset(self, ctx, target, respond),
+        )
+        .await
+    }
+
     async fn push_target(
         &self,
         agent: &muster_core::AgentId,
@@ -2820,7 +2833,7 @@ pub(crate) mod tests {
             let _ = migrate::migrate(&conn).await.unwrap();
             let raw = raw_conn(&conn);
             raw.run(Stmt::new(
-                "CREATE schema_migration:6 SET name = '0006_future', applied_at = time::now()",
+                "CREATE schema_migration:7 SET name = '0007_future', applied_at = time::now()",
             ))
             .await
             .unwrap();
@@ -2831,14 +2844,14 @@ pub(crate) mod tests {
                 matches!(
                     refusal(&e),
                     migrate::WrongSchemaVersion::Newer {
-                        database: crate::SchemaVersion(6),
-                        binary: crate::SchemaVersion(5),
+                        database: crate::SchemaVersion(7),
+                        binary: crate::SchemaVersion(6),
                     }
                 ),
                 "{e:?}"
             );
             raw.run(Stmt::new(
-                "DELETE schema_migration:6; UPDATE schema_migration:1 SET name = '0001_other'",
+                "DELETE schema_migration:7; UPDATE schema_migration:1 SET name = '0001_other'",
             ))
             .await
             .unwrap();
@@ -3325,7 +3338,8 @@ pub(crate) mod tests {
                     "0002_task_status_first",
                     "0003_event_archive",
                     "0004_notices",
-                    "0005_agents"
+                    "0005_agents",
+                    "0006_agy"
                 ]
             );
             let denied = conn

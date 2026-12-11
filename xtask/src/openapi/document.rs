@@ -410,6 +410,7 @@ fn add_request_headers(components: &mut Components) -> anyhow::Result<()> {
     let kinds = [
         AgentKind::Claude,
         AgentKind::Codex,
+        AgentKind::Agy,
         AgentKind::Human,
         AgentKind::Other,
     ]

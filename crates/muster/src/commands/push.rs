@@ -1,6 +1,8 @@
-//! `muster push rex|webhook:NAME` / `--off` / `--show`: set the calling agent's push target,
-//! clear it so its notices only wait in its inbox, or show it (docs/notices.md, "Push
-//! adapters"). A webhook must be one `musterd.toml` defines, or it is bad input (exit 1).
+//! `muster push rex|webhook:NAME [--if-unset]` / `--off` / `--show`: set the calling agent's
+//! push target, clear it so its notices only wait in its inbox, or show it (docs/notices.md,
+//! "Push adapters"). With `--if-unset` the server sets it only if the agent has none, in one
+//! transaction, and answers the target in force. A webhook must be one `musterd.toml`
+//! defines, or it is bad input (exit 1).
 
 use muster_api::{Growing, Method, PushBody, PushView};
 
@@ -27,6 +29,7 @@ pub(super) fn execute(ctx: &Context, args: &PushArgs, host: &mut Host<'_>) -> Re
             "/push",
             &PushBody {
                 target: target.clone(),
+                if_unset: args.if_unset,
             },
         )?
     } else {
@@ -87,6 +90,29 @@ mod tests {
         assert_eq!(other.target, None);
         let again = rig.run(&["--agent", "w-1", "push", "--show"]);
         assert_eq!(again.out(), "notices for mac:w-1 are pushed to rex\n");
+    }
+
+    #[test]
+    fn if_unset_sets_a_target_only_where_there_is_none_and_shows_the_one_in_force() {
+        let rig = Rig::new();
+        let rex = Some(Growing::Known("rex".parse().unwrap()));
+        let set: PushView = rig
+            .run(&["--json", "--agent", "o", "push", "rex", "--if-unset"])
+            .json();
+        assert_eq!(set.target, rex);
+        // A second agent with a target keeps it; the answer is the one in force.
+        rig.run(&["--agent", "p", "push", "rex"]);
+        rig.run(&["--agent", "p", "push", "--off"]);
+        let cleared: PushView = rig
+            .run(&["--json", "--agent", "p", "push", "--show"])
+            .json();
+        assert_eq!(cleared.target, None);
+        let again: PushView = rig
+            .run(&["--json", "--agent", "o", "push", "rex", "--if-unset"])
+            .json();
+        assert_eq!(again.target, rex);
+        let shown = rig.run(&["--agent", "o", "push", "rex", "--if-unset"]);
+        assert_eq!(shown.out(), "notices for mac:o are pushed to rex\n");
     }
 
     #[test]

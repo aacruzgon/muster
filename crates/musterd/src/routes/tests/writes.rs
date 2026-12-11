@@ -2,6 +2,7 @@
 //! event names.
 
 use axum::http::StatusCode;
+use jiff::SignedDuration;
 use muster_api::Method;
 use muster_core::ExitCode;
 use serde_json::{Value, json};
@@ -341,6 +342,143 @@ async fn a_note_is_added_by_the_caller() {
 }
 
 #[tokio::test]
+async fn the_subscriptions_read_are_the_callers_own_and_live() {
+    let app = &App::new();
+    app.project().await;
+    let subscribe = |agent: &'static str, body: Value| {
+        let key = app.fresh_key();
+        async move {
+            app.send(
+                Req::write(Method::Post, "/subscriptions", &body)
+                    .agent(agent)
+                    .key(&key),
+            )
+            .await
+            .expect(StatusCode::OK);
+        }
+    };
+    let read = |agent: &'static str| async move {
+        let reply = app.send(Req::get("/subscriptions").agent(agent)).await;
+        reply.expect(StatusCode::OK);
+        reply.json()
+    };
+    // None yet: an empty list.
+    assert_eq!(read("mac:orch").await, json!({"subscriptions": []}));
+    subscribe("mac:orch", json!({"project": "uwb"})).await;
+    subscribe(
+        "mac:orch",
+        json!({"notices": ["health"], "expires_at": "2027-01-01T00:00:00Z"}),
+    )
+    .await;
+    subscribe(
+        "mac:other",
+        json!({"project": "uwb", "notices": ["claimed"]}),
+    )
+    .await;
+    // A subscription that lapses tomorrow is gone once it has.
+    subscribe(
+        "mac:other",
+        json!({"notices": ["ready"], "expires_at": "2026-11-25T00:00:00Z"}),
+    )
+    .await;
+    // Every project's first, then by project; another agent's never.
+    assert_eq!(
+        read("mac:orch").await,
+        json!({"subscriptions": [
+            {"agent": "mac:orch", "notices": ["health"], "expires_at": "2027-01-01T00:00:00Z"},
+            {"agent": "mac:orch", "project": "uwb",
+             "notices": ["ready", "blocked", "closed", "expired"]},
+        ]})
+    );
+    assert_eq!(
+        read("mac:other").await["subscriptions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    app.advance(SignedDuration::from_hours(25));
+    assert_eq!(
+        read("mac:other").await,
+        json!({"subscriptions": [
+            {"agent": "mac:other", "project": "uwb", "notices": ["claimed"]},
+        ]})
+    );
+    // An agent with none reads none, whoever else has some.
+    assert_eq!(read("mac:nobody").await, json!({"subscriptions": []}));
+    // The read takes no query: a project is chosen by the reader, not the server.
+    app.send(Req::get("/subscriptions?project=uwb").agent("mac:orch"))
+        .await
+        .expect_problem(ExitCode::BadInput);
+}
+
+#[tokio::test]
+async fn a_push_target_set_if_unset_never_replaces_one_and_answers_the_one_in_force() {
+    let app = &App::new();
+    let push = |agent: &'static str, body: Value, key: String| async move {
+        app.send(
+            Req::write(Method::Post, "/push", &body)
+                .agent(agent)
+                .key(&key),
+        )
+        .await
+    };
+    let rex_if_unset = json!({"target": "rex", "if_unset": true});
+    // None set: it sets it.
+    let set = push("mac:w1", rex_if_unset.clone(), app.fresh_key()).await;
+    set.expect(StatusCode::OK);
+    assert_eq!(set.json(), json!({"target": "rex"}));
+    // A webhook chosen before stays chosen, and is the answer.
+    push(
+        "mac:orch",
+        json!({"target": "webhook:ops"}),
+        app.fresh_key(),
+    )
+    .await
+    .expect(StatusCode::OK);
+    let key = app.fresh_key();
+    let kept = push("mac:orch", rex_if_unset.clone(), key.clone()).await;
+    kept.expect(StatusCode::OK);
+    assert_eq!(kept.json(), json!({"target": "webhook:ops"}));
+    let shown = app.send(Req::get("/push").agent("mac:orch")).await;
+    assert_eq!(shown.json(), json!({"target": "webhook:ops"}));
+    // A replay answers what the first answered, though the target has changed since.
+    app.send(Req::delete("/push").agent("mac:orch").key(&app.fresh_key()))
+        .await
+        .expect(StatusCode::NO_CONTENT);
+    let replayed = push("mac:orch", rex_if_unset.clone(), key).await;
+    assert_eq!(replayed.json(), json!({"target": "webhook:ops"}));
+    assert_eq!(
+        app.send(Req::get("/push").agent("mac:orch")).await.json(),
+        json!({})
+    );
+    // `if_unset: false` is a plain set, which replaces.
+    push(
+        "mac:w1",
+        json!({"target": "webhook:ops", "if_unset": false}),
+        app.fresh_key(),
+    )
+    .await
+    .expect(StatusCode::OK);
+    assert_eq!(
+        app.send(Req::get("/push").agent("mac:w1")).await.json(),
+        json!({"target": "webhook:ops"})
+    );
+    // A webhook musterd doesn't define is refused before the store is asked.
+    push(
+        "mac:w2",
+        json!({"target": "webhook:nowhere", "if_unset": true}),
+        app.fresh_key(),
+    )
+    .await
+    .expect_problem(ExitCode::BadInput);
+    assert_eq!(
+        app.send(Req::get("/push").agent("mac:w2")).await.json(),
+        json!({})
+    );
+}
+
+#[tokio::test]
 async fn a_subscription_is_the_callers_added_replaced_and_removed() {
     let app = App::new();
     app.project().await;
@@ -502,6 +640,15 @@ async fn an_agent_is_recorded_on_its_first_request_with_what_it_reports() {
     .await
     .expect(StatusCode::OK);
     assert_eq!(kind("mac:bot"), muster_core::AgentKind::Other);
+    // So is `agy`, an Antigravity worker.
+    app.send(
+        Req::get("/projects")
+            .agent("mac:a1")
+            .header("muster-agent-kind", "agy"),
+    )
+    .await
+    .expect(StatusCode::OK);
+    assert_eq!(kind("mac:a1"), muster_core::AgentKind::Agy);
 }
 
 #[tokio::test]

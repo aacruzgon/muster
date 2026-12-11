@@ -64,6 +64,11 @@ const PAGE: &str = "SELECT agent, record::id(id)[1] AS number, kind, \
 const ADVANCE: &str = "UPDATE $id SET inbox_read = math::max([inbox_read ?? 0, $through]) \
     RETURN VALUE inbox_read";
 const SET_PUSH: &str = "UPDATE $id SET push = $push RETURN NONE";
+/// The target in force after setting `$push` only where there is none. It writes the record
+/// either way, so two of these, or one and a plain set, at the same moment conflict and one
+/// retries, reading what the other committed.
+const SET_PUSH_IF_UNSET: &str =
+    "UPDATE $id SET push = IF push = NONE THEN $push ELSE push END RETURN VALUE push";
 const PUSH_TARGET: &str = "SELECT VALUE push FROM ONLY $id";
 /// The owed pushes after a key, in key order; `notice:['', 0]`, below every key, for the
 /// first page.
@@ -457,6 +462,39 @@ pub(crate) async fn set_push(
                 )
                 .await?;
                 Ok(target.clone())
+            }
+            .await;
+            (tx, result)
+        })
+        .await
+}
+
+/// [`crate::Store::set_push_if_unset`].
+pub(crate) async fn set_push_if_unset(
+    store: &SurrealStore,
+    ctx: &WriteContext,
+    target: PushTarget,
+    respond: Respond<'_, Option<PushTarget>>,
+) -> StoreResult<Written<Option<PushTarget>>> {
+    let target = &target;
+    store
+        .write_once(ctx, respond, |tx| async move {
+            let result = async {
+                let mut res = tx
+                    .run(
+                        Stmt::new(SET_PUSH_IF_UNSET)
+                            .bind(ID, agent_record(&ctx.agent))
+                            .bind(PUSH, target.to_string()),
+                    )
+                    .await?;
+                // One value for the agent's record; none for an agent never seen.
+                let in_force: Vec<Option<String>> = res.take(0)?;
+                Ok(in_force
+                    .into_iter()
+                    .flatten()
+                    .next()
+                    .map(|t| t.parse::<PushTarget>().map_err(BadNotice::Push))
+                    .transpose()?)
             }
             .await;
             (tx, result)

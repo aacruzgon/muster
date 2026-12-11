@@ -669,7 +669,7 @@ pub enum AuthError {
     #[error("missing {HEADER_AGENT} header")]
     MissingAgent,
     /// An agent header that doesn't parse: `Muster-Agent` isn't `machine:name`, or the
-    /// kind isn't `claude`, `codex` or `human`.
+    /// kind isn't `claude`, `codex`, `agy`, `human` or `other`.
     #[error("malformed {0} header")]
     MalformedHeader(&'static str),
     /// The agent's machine isn't the token's.

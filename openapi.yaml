@@ -624,6 +624,32 @@ paths:
         default:
           $ref: '#/components/responses/Problem'
   /v1/subscriptions:
+    get:
+      summary: '`muster watch --show`'
+      operationId: listSubscriptions
+      parameters:
+      - $ref: '#/components/parameters/Muster-Agent'
+      - $ref: '#/components/parameters/Muster-Agent-Kind'
+      - $ref: '#/components/parameters/Muster-Agent-Model'
+      - $ref: '#/components/parameters/Muster-Agent-Launcher'
+      - $ref: '#/components/parameters/Muster-Agent-Run'
+      - $ref: '#/components/parameters/Muster-CLI-Version'
+      responses:
+        '200':
+          description: Done.
+          headers:
+            Muster-API-Version:
+              $ref: '#/components/headers/Muster-API-Version'
+            Muster-Min-CLI-Version:
+              $ref: '#/components/headers/Muster-Min-CLI-Version'
+            Muster-Schema-Version:
+              $ref: '#/components/headers/Muster-Schema-Version'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SubscriptionList'
+        default:
+          $ref: '#/components/responses/Problem'
     post:
       summary: '`muster watch`'
       operationId: subscribe
@@ -2371,10 +2397,19 @@ components:
           description: The repositories that map to it.
     PushBody:
       type: object
-      description: '`POST /v1/push`: sets the calling agent''s push target.'
+      description: |-
+        `POST /v1/push`: sets the calling agent's push target, or, with `if_unset`, sets it only
+        if the agent has none.
       required:
       - target
       properties:
+        if_unset:
+          type: boolean
+          description: |-
+            Set `target` only if the agent has no push target, in the same transaction as the
+            check; a target it has is left as it is (`muster push --if-unset`). The answer is
+            the target in force afterwards, whichever it is. Absent is `false`, and the CLI
+            sends it only when `true`, so a server older than it reads every other request.
         target:
           oneOf:
           - type: string
@@ -2389,8 +2424,9 @@ components:
     PushView:
       type: object
       description: |-
-        `POST /v1/push`'s answer, and what `muster push --off` prints: the calling agent's
-        push target, absent when its notices only wait in its inbox.
+        `GET` and `POST /v1/push`'s answer, and what `muster push --off` prints: the calling
+        agent's push target, absent when its notices only wait in its inbox. After a `POST` with
+        `if_unset`, it is the target in force, which may be one the agent had already.
       properties:
         target:
           type: string
@@ -2622,6 +2658,22 @@ components:
           description: A project key, such as uwb
           pattern: ^[a-z][a-z0-9-]{0,15}$
       additionalProperties: false
+    SubscriptionList:
+      type: object
+      description: |-
+        `GET /v1/subscriptions` (`muster watch --show`): the calling agent's own live
+        subscriptions, never another agent's, the subscription to every project first, then by
+        project.
+      required:
+      - subscriptions
+      properties:
+        subscriptions:
+          type: array
+          items:
+            $ref: '#/components/schemas/SubscriptionView'
+          description: |-
+            Each subscription: its project (none for every project), the notices it wants and
+            when it lapses.
     SubscriptionView:
       type: object
       description: 'A subscription: the agent it tells, and what it tells it.'
@@ -2871,6 +2923,7 @@ components:
         enum:
         - claude
         - codex
+        - agy
         - human
         - other
     Muster-Agent-Launcher:

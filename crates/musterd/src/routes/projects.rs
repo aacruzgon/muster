@@ -4,8 +4,8 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::Response;
 use muster_api::{
-    CreateProjectBody, MapRepoBody, ProjectList, ProjectView, SubscribeBody, SubscriptionView,
-    UnsubscribeParams,
+    CreateProjectBody, MapRepoBody, ProjectList, ProjectView, SubscribeBody, SubscriptionList,
+    SubscriptionView, UnsubscribeParams,
 };
 use muster_core::{Project, RepoMatch, Subscription};
 use muster_store::Store;
@@ -73,6 +73,21 @@ pub(super) async fn subscribe<S: Store + 'static>(
         .subscribe(&ctx, subscription, &respond)
         .await?;
     Ok(reply(written, &respond))
+}
+
+/// `GET /v1/subscriptions`: the calling agent's own live subscriptions, the one to every
+/// project first, then by project; never another agent's. The store reads every live
+/// subscription, a handful of records, and this keeps the caller's.
+pub(super) async fn list_subscriptions<S: Store + 'static>(
+    State(state): State<AppState<S>>,
+    Seen(agent): Seen,
+) -> ApiResult<Response> {
+    let subscriptions = state.store().subscriptions(state.now()).await?;
+    let mut own: Vec<&Subscription> = subscriptions.iter().filter(|s| s.agent == agent).collect();
+    own.sort_by(|a, b| a.project.cmp(&b.project));
+    json(&SubscriptionList {
+        subscriptions: own.into_iter().map(SubscriptionView::from).collect(),
+    })
 }
 
 /// `DELETE /v1/subscriptions`: removes the calling agent's subscription to the project

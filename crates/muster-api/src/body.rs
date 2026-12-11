@@ -324,7 +324,8 @@ pub struct MarkReadBody {
     pub through: NoticeNumber,
 }
 
-/// `POST /v1/push`: sets the calling agent's push target.
+/// `POST /v1/push`: sets the calling agent's push target, or, with `if_unset`, sets it only
+/// if the agent has none.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PushBody {
@@ -332,6 +333,12 @@ pub struct PushBody {
     /// refused (exit 1).
     #[schema(schema_with = schema::push_target)]
     pub target: PushTarget,
+    /// Set `target` only if the agent has no push target, in the same transaction as the
+    /// check; a target it has is left as it is (`muster push --if-unset`). The answer is
+    /// the target in force afterwards, whichever it is. Absent is `false`, and the CLI
+    /// sends it only when `true`, so a server older than it reads every other request.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub if_unset: bool,
 }
 
 /// The formats `POST /v1/import` reads.

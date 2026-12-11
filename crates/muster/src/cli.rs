@@ -123,7 +123,8 @@ pub enum Command {
     Defer(DeferArgs),
     /// Attach a note; the body is read from stdin.
     Note(NoteArgs),
-    /// Subscribe the calling agent to a project's notices, or remove that subscription.
+    /// Subscribe the calling agent to a project's notices, remove that subscription, or show
+    /// its subscriptions.
     Watch(WatchArgs),
     /// The calling agent's unread notices, oldest first; then they count as read.
     Inbox(InboxArgs),
@@ -465,6 +466,9 @@ pub struct WatchArgs {
     /// Remove the subscription instead.
     #[arg(long, conflicts_with_all = ["notice", "until"])]
     pub off: bool,
+    /// Show the calling agent's subscriptions, every project's, and change nothing.
+    #[arg(long, conflicts_with_all = ["notice", "until", "off"])]
+    pub show: bool,
 }
 
 /// `muster inbox`.
@@ -495,6 +499,9 @@ pub struct PushArgs {
     /// Show the push target and change nothing.
     #[arg(long, conflicts_with_all = ["target", "off"])]
     pub show: bool,
+    /// Set the target only if there is none; one already set is left as it is, and shown.
+    #[arg(long, requires = "target", conflicts_with_all = ["off", "show"])]
+    pub if_unset: bool,
 }
 
 /// `muster project`.
@@ -809,6 +816,16 @@ mod tests {
             assert!(!parses(&["watch", "--notice", holder]), "{holder}");
         }
         assert!(!parses(&["watch", "--off", "--notice", "ready"]));
+        assert!(parses(&["watch", "--show"]));
+        for with in [
+            &["--off"][..],
+            &["--notice", "ready"],
+            &["--until", "2027-01-01"],
+        ] {
+            let mut args = vec!["watch", "--show"];
+            args.extend_from_slice(with);
+            assert!(!parses(&args), "{with:?}");
+        }
     }
 
     #[test]
@@ -835,6 +852,11 @@ mod tests {
         assert!(parses(&["push", "--show"]));
         assert!(!parses(&["push", "--show", "rex"]));
         assert!(!parses(&["push", "--show", "--off"]));
+        assert!(parses(&["push", "rex", "--if-unset"]));
+        assert!(parses(&["push", "--if-unset", "webhook:ops"]));
+        assert!(!parses(&["push", "--if-unset"]));
+        assert!(!parses(&["push", "--if-unset", "--off"]));
+        assert!(!parses(&["push", "--if-unset", "--show"]));
         assert!(!parses(&["push", "slack"]));
         assert!(!parses(&["push", "webhook:a b"]));
         let Command::Push(args) = Cli::try_parse_from(["muster", "push", "webhook:ops"])

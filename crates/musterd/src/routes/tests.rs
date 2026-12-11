@@ -44,6 +44,10 @@ allowed_peers = ["alans-macbook-pro", "acruzdebian"]
 machine_tokens = "/home/acruzgon/.local/state/musterd/machine-tokens.toml"
 database_url = "ws://127.0.0.1:8000"
 database_user = "musterd"
+
+[push.webhook.ops]
+url = "https://hooks.example.net/muster"
+secret = "replace-with-a-long-random-string"
 "#,
         std::path::Path::new("musterd.toml"),
         None,

@@ -7,7 +7,9 @@
 //! - `GET /v1/push`: the caller's own push target, by its adapter and name only (`rex`,
 //!   `webhook:<name>`): never a webhook's URL or secret, and never another agent's.
 //! - `POST` and `DELETE /v1/push`: the caller's push target. A webhook must be one
-//!   `musterd.toml` defines; another name is refused (exit 1).
+//!   `musterd.toml` defines; another name is refused (exit 1). With `if_unset`, `POST` sets
+//!   it only if the caller has none, in the store's transaction, and answers the target in
+//!   force, which may be the one it had.
 
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -81,10 +83,17 @@ pub(super) async fn set_push<S: Store + 'static>(
     let respond = stored(StatusCode::OK, |target: &Option<PushTarget>| PushView {
         target: target.clone().map(Growing::Known),
     });
-    let written = state
-        .store()
-        .set_push(&ctx, Some(body.target), &respond)
-        .await?;
+    let written = if body.if_unset {
+        state
+            .store()
+            .set_push_if_unset(&ctx, body.target, &respond)
+            .await?
+    } else {
+        state
+            .store()
+            .set_push(&ctx, Some(body.target), &respond)
+            .await?
+    };
     Ok(reply(written, &respond))
 }
 

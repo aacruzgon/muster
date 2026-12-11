@@ -26,7 +26,8 @@ pub const DIALECT: &str = "https://json-schema.org/draft/2020-12/schema";
 const REF_PREFIX: &str = "#/components/schemas/";
 
 /// Every name `muster schema` takes, and the `muster-api` schema it prints. A command's
-/// name is the command line without its flags, joined by `-`: `project-list`.
+/// name is the command line without its flags, joined by `-`: `project-list`. `watch-show`
+/// is `watch --show`'s, whose output isn't `watch`'s.
 ///
 /// `unlink` is here although the API answers it with 204 (no body): the CLI prints the
 /// link it removed, a [`LinkView`](muster_api::LinkView).
@@ -50,6 +51,7 @@ const NAMES: &[(&str, &str)] = &[
     ("defer", "TaskView"),
     ("note", "NoteView"),
     ("watch", "SubscriptionView"),
+    ("watch-show", "SubscriptionList"),
     ("inbox", "InboxPage"),
     ("push", "PushView"),
     ("project-add", "ProjectView"),
@@ -218,7 +220,13 @@ mod tests {
                 .split(' ')
                 .take_while(|w| !w.starts_with("--"))
                 .collect();
-            let name = words.join("-");
+            // `watch --show` prints the caller's subscriptions, not `watch`'s one: its own
+            // name, `watch-show`.
+            let name = if op.id == "listSubscriptions" {
+                "watch-show".to_owned()
+            } else {
+                words.join("-")
+            };
             let known = component(&name);
             match op.response {
                 // `show --events` folds the events into the task's `TaskDetail`,

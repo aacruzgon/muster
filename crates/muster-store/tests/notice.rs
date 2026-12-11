@@ -430,6 +430,101 @@ fn an_agent_sets_and_clears_its_own_push_target() {
     });
 }
 
+/// `set_push_if_unset` sets a target only where there is none, answers the one in force,
+/// and changes nothing for an agent the store hasn't seen.
+#[test]
+fn a_push_target_set_if_unset_keeps_one_already_set() {
+    run(|| async {
+        let Some((_server, store)) = setup().await else {
+            return;
+        };
+        seen(&store, "mac:w1").await;
+        seen(&store, "mac:orch").await;
+        let rex: PushTarget = "rex".parse().unwrap();
+        let hook: PushTarget = "webhook:ops".parse().unwrap();
+        let if_unset = |who: &'static str, target: PushTarget| {
+            let store = &store;
+            async move {
+                fresh(
+                    store
+                        .set_push_if_unset(&ctx(who), target, &response)
+                        .await
+                        .unwrap(),
+                )
+            }
+        };
+        assert_eq!(if_unset("mac:w1", rex.clone()).await, Some(rex.clone()));
+        assert_eq!(if_unset("mac:w1", hook.clone()).await, Some(rex.clone()));
+        let _ = store
+            .set_push(&ctx("mac:orch"), Some(hook.clone()), &response)
+            .await
+            .unwrap();
+        assert_eq!(if_unset("mac:orch", rex.clone()).await, Some(hook.clone()));
+        assert_eq!(
+            store.push_target(&agent("mac:orch")).await.unwrap(),
+            Some(hook)
+        );
+        assert_eq!(
+            store.push_target(&agent("mac:w1")).await.unwrap(),
+            Some(rex.clone())
+        );
+        // An agent the store hasn't seen: nothing is set, as for `set_push`.
+        assert_eq!(if_unset("mac:nobody", rex).await, None);
+        assert_eq!(store.push_target(&agent("mac:nobody")).await.unwrap(), None);
+    });
+}
+
+/// A conditional set and a plain set of one agent's target at the same moment: the plain
+/// set is never overwritten, and the conditional one answers what was in force when it
+/// committed: its own target if it went first, the other's if it went second. Some rounds
+/// conflict, which shows the two overlapped.
+#[test]
+fn a_push_target_set_if_unset_never_overwrites_a_concurrent_set() {
+    run(|| async {
+        let Some((_server, store)) = setup().await else {
+            return;
+        };
+        let rex: PushTarget = "rex".parse().unwrap();
+        let hook: PushTarget = "webhook:ops".parse().unwrap();
+        let conflicts = Arc::new(Mutex::new(0_u32));
+        let counted = Arc::clone(&conflicts);
+        let observer = Arc::new(move |event| {
+            if let StoreEvent::Conflict(_) = event {
+                *counted.lock().unwrap() += 1;
+            }
+        });
+        let mut answers = BTreeSet::new();
+        Box::pin(with_observer(observer, async {
+            for round in 0..40 {
+                let who = format!("mac:race-{round}");
+                let who = who.as_str();
+                seen(&store, who).await;
+                let (first, second) = (ctx(who), ctx(who));
+                let (guarded, plain) = tokio::join!(
+                    store.set_push_if_unset(&first, rex.clone(), &response),
+                    store.set_push(&second, Some(hook.clone()), &response),
+                );
+                let guarded = fresh(guarded.unwrap());
+                assert_eq!(fresh(plain.unwrap()), Some(hook.clone()));
+                assert!(
+                    guarded == Some(rex.clone()) || guarded == Some(hook.clone()),
+                    "{guarded:?}"
+                );
+                answers.insert(guarded.map(|t| t.to_string()));
+                // Whichever went first, the plain set is what is left.
+                assert_eq!(
+                    store.push_target(&agent(who)).await.unwrap(),
+                    Some(hook.clone()),
+                    "round {round}"
+                );
+            }
+        }))
+        .await;
+        let conflicts = *conflicts.lock().unwrap();
+        assert!(conflicts > 0, "the writes never overlapped: {answers:?}");
+    });
+}
+
 #[test]
 fn notices_older_than_their_retention_are_purged() {
     run(|| async {
