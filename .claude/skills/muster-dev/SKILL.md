@@ -73,10 +73,12 @@ the live SurrealDB and `musterd` and the three CI runners.
    `git push origin HEAD:agent/<name>`, then `gh pr create --draft --base main` with the
    template's body, a [rule 20](../../../docs/development/rust-style.md#commits) title and the
    [labels](references/pull-requests.md#labels).
-3. **Locally run only** `cargo fmt --all --check` and targeted tests of what you changed,
-   each under `mac-cargo-lock` on the Mac:
-   `mac-cargo-lock cargo test -p <crate> <filter>`. Workspace-wide `cargo test`, `cargo clippy`,
-   `cargo doc` and `cargo deny` run in CI only ([why](references/pull-requests.md#checks)).
+3. **On the Mac run only** `cargo fmt --all --check` and targeted tests of what you changed,
+   `mac-cargo-lock cargo test -p <crate> <filter>`. CI runs the workspace-wide `cargo test`,
+   `cargo clippy`, `cargo doc` and `cargo deny`. Heavier work that CI can't do (a migration on a
+   copy of real data, store tests against SurrealDB 4.0.1, strace proofs, load runs) runs on the
+   PC, on scratch ports and directories, never against the live server
+   ([what runs where](references/pull-requests.md#checks)).
 4. **Read CI and fix what fails:** `gh pr checks <n>`, `gh run view <run> --log-failed`.
 5. **Record progress on the task** (`muster note "$MUSTER_TASK"`), including the PR number.
 6. **When the work is done and CI is green:** finish the PR body (what and why, the checks,
@@ -90,7 +92,8 @@ in the PR as a decision for the user.
 ## Audit and merge, in one paragraph
 
 An auditor (a Claude worker that didn't write the change; never Codex or agy) audits the head,
-pushes fixes with tests, comments its report, and sets the `audit` commit status on the head it
+reading CI's results and running the PC's heavier checks when the audit needs them. It pushes
+fixes with tests, comments its report, and sets the `audit` commit status on the head it
 audited. Any later push leaves the new head unaudited, so it needs a re-audit; the orchestrator
 never sets `audit` itself. The orchestrator merges with `gh pr merge <n> --merge` only when
 every CI run on the head is `success` or `skipped`, `gh pr checks` shows `check`, `deny`,
