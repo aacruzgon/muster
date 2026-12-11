@@ -143,14 +143,16 @@ const fn screen(arg: ScreenArg) -> Screen {
 
 /// The task view's style: `--style`, else `ui.toml`'s, else vivid; and where `c`
 /// keeps it, when a configuration directory can be named.
-fn style(arg: Option<StyleArg>) -> anyhow::Result<(Style, Option<std::path::PathBuf>)> {
+///
+/// A broken `ui.toml` gives vivid and its error on one line, for the caller to show.
+fn style(arg: Option<StyleArg>) -> (Style, Option<std::path::PathBuf>, Option<String>) {
     let path = config::path(&Environment::from_process());
     let given = arg.map(|a| match a {
         StyleArg::Vivid => Style::Vivid,
         StyleArg::Quiet => Style::Quiet,
     });
-    let style = config::chosen(given, path.as_deref())?;
-    Ok((style, path))
+    let (style, error) = config::chosen(given, path.as_deref());
+    (style, path, error.map(|e| e.one_line()))
 }
 
 fn time_zone(name: Option<&str>) -> anyhow::Result<TimeZone> {
@@ -177,7 +179,13 @@ fn render(args: &RenderArgs) -> anyhow::Result<()> {
             height: ch,
         },
         mode: if args.dark { Mode::Dark } else { Mode::Light },
-        style: style(args.style)?.0,
+        style: {
+            let (style, _, warning) = style(args.style);
+            if let Some(warning) = warning {
+                eprintln!("muster-ui: {warning}; drawing in the vivid style");
+            }
+            style
+        },
         tz: time_zone(args.tz.as_deref())?,
         task: args
             .task
@@ -206,11 +214,12 @@ fn live(cli: &Cli) -> anyhow::Result<()> {
             every,
         },
     };
-    let (style, config) = style(cli.style)?;
+    let (style, config, warning) = style(cli.style);
     let options = live::Options {
         screen: screen(cli.screen),
         style,
         config,
+        warning,
         mode: cli.theme.map(|t| match t {
             ThemeArg::Light => Mode::Light,
             ThemeArg::Dark => Mode::Dark,

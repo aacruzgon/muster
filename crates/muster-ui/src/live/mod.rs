@@ -73,6 +73,8 @@ pub struct Options {
     pub style: Style,
     /// Where `c` keeps the style it switches to (`ui.toml`), if anywhere.
     pub config: Option<PathBuf>,
+    /// Why `ui.toml` couldn't give the style, on one line: shown as a note at start.
+    pub warning: Option<String>,
     /// Whether to draw images.
     pub images: Graphics,
     /// How image bytes reach the terminal, or none to choose by host.
@@ -103,6 +105,12 @@ const HOLD: Duration = Duration::from_millis(150);
 /// Where the terminal doesn't report its colour scheme, its background is asked for
 /// again this often (and on focus), so the theme still follows the system's.
 const BACKGROUND_POLL: Duration = Duration::from_secs(5);
+
+/// How long a note in the key row stays.
+const NOTE_FOR: Duration = Duration::from_secs(3);
+
+/// How long the note that `ui.toml` is broken stays: long enough to read its path.
+const WARNING_FOR: Duration = Duration::from_secs(15);
 
 /// How many lines the wheel scrolls.
 const WHEEL_LINES: i32 = 3;
@@ -205,6 +213,7 @@ struct View {
     rendered: HashMap<u64, Vec<u8>>,
     rendered_before: HashSet<u64>,
     in_flight: Option<Instant>,
+    /// A note in the key row, and until when it shows.
     note: Option<(String, Instant)>,
     drawn_second: i64,
     signal: Option<i32>,
@@ -311,7 +320,7 @@ impl View {
             rendered: HashMap::new(),
             rendered_before: HashSet::new(),
             in_flight: None,
-            note: None,
+            note: options.warning.as_deref().map(warning_note),
             drawn_second: 0,
             signal: None,
             trace,
@@ -346,7 +355,7 @@ impl View {
             if self
                 .note
                 .as_ref()
-                .is_some_and(|(_, at)| at.elapsed() > Duration::from_secs(3))
+                .is_some_and(|(_, until)| Instant::now() >= *until)
             {
                 self.note = None;
                 dirty = true;
@@ -431,7 +440,7 @@ impl View {
                 self.shown = None;
                 self.note = Some((
                     "the pane refused an image: text forms".to_owned(),
-                    Instant::now(),
+                    Instant::now() + NOTE_FOR,
                 ));
                 Step::Redraw
             }
@@ -512,7 +521,7 @@ impl View {
             Ok(()) => format!("colour: {}", style.name()),
             Err(why) => format!("colour: {} (not kept: {why})", style.name()),
         };
-        self.note = Some((note, Instant::now()));
+        self.note = Some((note, Instant::now() + NOTE_FOR));
         Step::Redraw
     }
 
@@ -609,7 +618,8 @@ impl View {
         match k {
             'j' | ' ' if self.opened.is_some() => return self.scroll(1),
             'k' if self.opened.is_some() => return self.scroll(-1),
-            'c' => return self.toggle_style(),
+            // Only the task view shows the style, so only there does `c` change it.
+            'c' if self.opened.is_some() => return self.toggle_style(),
             '1' => self.screen = Screen::Overview,
             '5' => self.screen = Screen::Health,
             't' => self.text_form = !self.text_form,
@@ -618,12 +628,12 @@ impl View {
                     // The reader is gone only when the loop is ending.
                     let _ = tx.send(());
                 }
-                self.note = Some(("reading now".to_owned(), Instant::now()));
+                self.note = Some(("reading now".to_owned(), Instant::now() + NOTE_FOR));
             }
             '2' | '3' | '4' | '6' => {
                 self.note = Some((
                     "that view comes later (Phase 4); 1 and 5 are built".to_owned(),
-                    Instant::now(),
+                    Instant::now() + NOTE_FOR,
                 ));
             }
             _ => return Step::Stay,
@@ -773,6 +783,14 @@ impl View {
     }
 }
 
+/// The note that `ui.toml` couldn't give the style, and until when it shows.
+fn warning_note(warning: &str) -> (String, Instant) {
+    (
+        format!("{warning}; vivid until c writes a good file"),
+        Instant::now() + WARNING_FOR,
+    )
+}
+
 /// The file `MUSTER_UI_TRACE` names, opened to append, if it names one that opens.
 fn trace_file() -> Option<std::fs::File> {
     let path = std::env::var_os("MUSTER_UI_TRACE")?;
@@ -820,8 +838,16 @@ fn reads(client: &Client, every: Duration, tx: &mpsc::Sender<Snapshot>, ask: &Re
 
 #[cfg(test)]
 mod tests {
+    use std::collections::{HashMap, HashSet};
+    use std::path::PathBuf;
+    use std::time::Instant;
+
     use jiff::tz::TimeZone;
     use serde_json::Value;
+
+    use super::{Follow, Images, Medium, Step, View, warning_note};
+    use crate::live::term::PaneSize;
+    use crate::theme::Style;
 
     use crate::canvas::{Canvas, Pixels, Target};
     use crate::model::Model;
@@ -1017,5 +1043,95 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A view as the loop keeps it, with no pane: for what keys do.
+    fn still(config: Option<PathBuf>, warning: Option<&str>) -> View {
+        View {
+            screen: Screen::Overview,
+            text_form: false,
+            graphics: false,
+            theme: Theme::new(Mode::Dark),
+            follow: Follow {
+                pinned: true,
+                scheme_reports: false,
+                background_answers: false,
+                asked: Instant::now(),
+            },
+            tz: TimeZone::UTC,
+            snapshot: Snapshot::empty(jiff::Timestamp::UNIX_EPOCH),
+            fresh: None,
+            read_now: None,
+            size: PaneSize {
+                cols: 120,
+                rows: 40,
+                width_px: 0,
+                height_px: 0,
+            },
+            resizing: None,
+            shown: None,
+            hot: Vec::new(),
+            hover: None,
+            pixel_mouse: false,
+            opened: None,
+            layout: screens::detail::Layout::default(),
+            config,
+            images: Images::new(Medium::Inline),
+            rendered: HashMap::new(),
+            rendered_before: HashSet::new(),
+            in_flight: None,
+            note: warning.map(warning_note),
+            drawn_second: 0,
+            signal: None,
+            trace: None,
+        }
+    }
+
+    #[test]
+    fn c_changes_and_keeps_the_style_only_in_the_task_view() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join("ui.toml");
+        let mut view = still(Some(path.clone()), None);
+        // The overview and health don't show the style: `c` does nothing there.
+        for screen in [Screen::Overview, Screen::Health] {
+            view.screen = screen;
+            assert_eq!(view.key('c'), Step::Stay);
+            assert_eq!(view.theme.style(), Style::Vivid);
+            assert!(!path.exists());
+        }
+        view.opened = Some(("mus-88".parse().expect("an id"), 0));
+        assert_eq!(view.key('c'), Step::Redraw);
+        assert_eq!(view.theme.style(), Style::Quiet);
+        assert!(view.opened.is_some(), "the task stays open");
+        assert_eq!(
+            crate::config::style(&path).expect("kept"),
+            Some(Style::Quiet)
+        );
+        assert_eq!(view.key('c'), Step::Redraw);
+        assert_eq!(
+            crate::config::style(&path).expect("kept"),
+            Some(Style::Vivid)
+        );
+    }
+
+    #[test]
+    fn a_broken_ui_toml_is_a_note_and_c_mends_it() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join("ui.toml");
+        std::fs::write(&path, "style = [").expect("written");
+        let (style, error) = crate::config::chosen(None, Some(&path));
+        assert_eq!(style, Style::Vivid);
+        let line = error.map(|e| e.one_line());
+        let mut view = still(Some(path.clone()), line.as_deref());
+        let (note, until) = view.note.clone().expect("a note");
+        assert!(note.contains(&path.display().to_string()), "{note}");
+        assert!(note.contains("isn't TOML"), "{note}");
+        assert!(until > Instant::now() + std::time::Duration::from_secs(10));
+        view.opened = Some(("mus-88".parse().expect("an id"), 0));
+        assert_eq!(view.key('c'), Step::Redraw);
+        assert!(matches!(
+            crate::config::chosen(None, Some(&path)),
+            (Style::Quiet, None)
+        ));
     }
 }

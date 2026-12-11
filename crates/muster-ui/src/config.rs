@@ -6,9 +6,14 @@
 //! style = "quiet"   # or "vivid", the default
 //! ```
 //!
-//! `c` in the view switches the style and writes it here; `--style` overrides it for
-//! one run without writing it. Keys this version doesn't know are kept when it writes.
+//! `c` in the task view switches the style and writes it here; `--style` overrides it
+//! for one run without writing it. Keys this version doesn't know are kept when it
+//! writes. A broken file doesn't stop the view: it starts vivid and says why, and `c`
+//! writes a good file. A write goes to a new file beside the old one, synced, then
+//! renamed over it; when `ui.toml` is a symbolic link, the file it points to is
+//! replaced and the link is kept.
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use muster::config::Environment;
@@ -88,41 +93,88 @@ pub fn style(path: &Path) -> Result<Option<Style>, UiConfigError> {
     }
 }
 
-/// The style to start in: `given` (from `--style`), else the one `ui.toml` at `path`
-/// keeps, else vivid. The file isn't read when a style is given, so `--style` still
-/// starts the view when the file is broken.
-///
-/// # Errors
-/// When no style is given and the file can't be read, isn't TOML, or names no style.
-pub fn chosen(given: Option<Style>, path: Option<&Path>) -> Result<Style, UiConfigError> {
-    if let Some(given) = given {
-        return Ok(given);
+impl UiConfigError {
+    /// The error on one line, for a note in the key row or a warning: the file and the
+    /// first line of what is wrong with it.
+    pub fn one_line(&self) -> String {
+        self.to_string()
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_owned()
     }
-    let kept = match path {
-        Some(path) => style(path)?,
-        None => None,
-    };
-    Ok(kept.unwrap_or_default())
+}
+
+/// The style to start in: `given` (from `--style`), else the one `ui.toml` at `path`
+/// keeps, else vivid. The file isn't read when a style is given. A file that can't be
+/// read, isn't TOML or names no style gives vivid, and the error to show.
+pub fn chosen(given: Option<Style>, path: Option<&Path>) -> (Style, Option<UiConfigError>) {
+    if let Some(given) = given {
+        return (given, None);
+    }
+    match path.map(style).transpose() {
+        Ok(kept) => (kept.flatten().unwrap_or_default(), None),
+        Err(e) => (Style::default(), Some(e)),
+    }
+}
+
+/// The file `path` names, following symbolic links (at most 40, as the kernel does):
+/// what a write replaces, so a link to a dotfile repository stays a link.
+fn target(path: &Path) -> std::io::Result<PathBuf> {
+    let mut at = path.to_owned();
+    for _ in 0..40 {
+        match std::fs::symlink_metadata(&at) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let link = std::fs::read_link(&at)?;
+                at = match at.parent() {
+                    Some(dir) if link.is_relative() => dir.join(link),
+                    _ => link,
+                };
+            }
+            _ => return Ok(at),
+        }
+    }
+    Err(std::io::Error::other("too many symbolic links"))
 }
 
 /// Keeps `style` in `ui.toml` at `path`, with the file's other keys, creating the file
-/// and its directory when they don't exist. The file is replaced whole, by a rename.
+/// and its directory when they don't exist. A file that isn't TOML is replaced by one
+/// that holds only the style. The new text goes to a temporary file of its own in the
+/// same directory, synced, then renamed over the file (the link's target, when `path`
+/// is a symbolic link), keeping the old file's permissions.
 ///
 /// # Errors
-/// When the file can't be read, parsed or written.
+/// When the file can't be read or written.
 pub fn save_style(path: &Path, style: Style) -> Result<(), UiConfigError> {
     let io = |source| UiConfigError::Io {
         path: path.to_owned(),
         source,
     };
-    let mut table = table(path)?;
+    let file = target(path).map_err(io)?;
+    let mut table = match table(&file) {
+        Ok(table) => table,
+        Err(UiConfigError::Parse { .. }) => toml::Table::new(),
+        Err(e) => return Err(e),
+    };
     table.insert("style".to_owned(), toml::Value::from(style.name()));
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(io)?;
+    let dir = match file.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir.to_owned(),
+        _ => PathBuf::from("."),
+    };
+    std::fs::create_dir_all(&dir).map_err(io)?;
+    let mut next = tempfile::Builder::new()
+        .prefix(".ui.toml.")
+        .tempfile_in(&dir)
+        .map_err(io)?;
+    if let Ok(meta) = std::fs::metadata(&file) {
+        next.as_file()
+            .set_permissions(meta.permissions())
+            .map_err(io)?;
     }
-    let next = path.with_extension("toml.new");
-    std::fs::write(&next, table.to_string()).map_err(io)?;
-    std::fs::rename(&next, path).map_err(io)
+    next.write_all(table.to_string().as_bytes()).map_err(io)?;
+    next.as_file().sync_all().map_err(io)?;
+    next.persist(&file).map_err(|e| io(e.error))?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -157,26 +209,79 @@ mod tests {
     fn a_given_style_wins_and_needs_no_readable_file() {
         let dir = tempfile::tempdir().expect("a temporary directory");
         let path = dir.path().join(FILE);
-        assert_eq!(chosen(None, None).expect("no file"), Style::Vivid);
-        assert_eq!(chosen(None, Some(&path)).expect("no file"), Style::Vivid);
+        assert_eq!(chosen(None, None).0, Style::Vivid);
+        assert_eq!(chosen(None, Some(&path)).0, Style::Vivid);
         std::fs::write(&path, "style = \"quiet\"\n").expect("written");
-        assert_eq!(chosen(None, Some(&path)).expect("read"), Style::Quiet);
-        assert_eq!(
-            chosen(Some(Style::Vivid), Some(&path)).expect("given"),
-            Style::Vivid
-        );
-        // A broken file stops a start that relies on it, and not one that names a style.
+        assert!(matches!(chosen(None, Some(&path)), (Style::Quiet, None)));
+        assert!(matches!(
+            chosen(Some(Style::Vivid), Some(&path)),
+            (Style::Vivid, None)
+        ));
+        // A broken file starts vivid and says why, on one line naming the file; a
+        // given style doesn't read it.
         for broken in ["style = [", "style = \"loud\"", "style = 3"] {
             std::fs::write(&path, broken).expect("written");
-            assert!(chosen(None, Some(&path)).is_err(), "{broken}");
-            assert_eq!(
-                chosen(Some(Style::Quiet), Some(&path)).expect("given"),
-                Style::Quiet,
-                "{broken}"
-            );
+            let (style, error) = chosen(None, Some(&path));
+            assert_eq!(style, Style::Vivid, "{broken}");
+            let line = error.expect("an error").one_line();
+            assert!(line.starts_with(&path.display().to_string()), "{line}");
+            assert!(!line.contains('\n'), "{line}");
+            assert!(matches!(
+                chosen(Some(Style::Quiet), Some(&path)),
+                (Style::Quiet, None)
+            ));
         }
         // Giving a style writes nothing.
         assert_eq!(std::fs::read_to_string(&path).expect("read"), "style = 3");
+    }
+
+    #[test]
+    fn saving_mends_a_broken_file() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join(FILE);
+        for broken in ["style = [", "style = \"loud\"\nlater = 1", "style = 3"] {
+            std::fs::write(&path, broken).expect("written");
+            save_style(&path, Style::Quiet).expect("saved");
+            assert!(matches!(chosen(None, Some(&path)), (Style::Quiet, None)));
+        }
+        let text = std::fs::read_to_string(&path).expect("read");
+        assert!(
+            !text.contains("later"),
+            "a file that wasn't TOML was replaced: {text}"
+        );
+        // No temporary file is left beside it.
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .expect("listed")
+            .map(|e| e.expect("an entry").file_name())
+            .collect();
+        assert_eq!(names, [std::ffi::OsString::from(FILE)]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_file_is_written_through_its_link() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let dotfiles = dir.path().join("dotfiles");
+        std::fs::create_dir(&dotfiles).expect("made");
+        let real = dotfiles.join("ui.toml");
+        std::fs::write(&real, "later = 3\n").expect("written");
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o640)).expect("set");
+        let conf = dir.path().join("muster");
+        std::fs::create_dir(&conf).expect("made");
+        let link = conf.join(FILE);
+        std::os::unix::fs::symlink("../dotfiles/ui.toml", &link).expect("linked");
+        save_style(&link, Style::Quiet).expect("saved");
+        let meta = std::fs::symlink_metadata(&link).expect("still there");
+        assert!(meta.file_type().is_symlink(), "the link was replaced");
+        let text = std::fs::read_to_string(&real).expect("read");
+        assert!(
+            text.contains("later = 3") && text.contains("quiet"),
+            "{text}"
+        );
+        let mode = std::fs::metadata(&real).expect("read").permissions().mode();
+        assert_eq!(mode & 0o777, 0o640);
+        assert_eq!(style(&link).expect("read"), Some(Style::Quiet));
     }
 
     #[test]
