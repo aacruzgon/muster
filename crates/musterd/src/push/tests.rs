@@ -881,3 +881,53 @@ async fn rex_tells_the_agent_itself_one_line_per_notice() {
     assert_eq!(metrics.count(Counter::Push("rex", "failed")), 2);
     let _ = std::io::stdout().flush();
 }
+
+/// A `rex-agent` that never answers is a timed-out push within the push's timeout, and is
+/// killed.
+#[tokio::test]
+async fn a_hanging_rex_agent_times_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let program = dir.path().join("rex-agent");
+    let pid = dir.path().join("pid");
+    muster_testkit::script::write_executable(
+        &program,
+        &format!("#!/bin/sh\necho $$ > '{}'\nexec sleep 30\n", pid.display()),
+    );
+    let p = Pusher::new(
+        BTreeMap::new(),
+        program.into_os_string(),
+        Duration::from_millis(300),
+    )
+    .unwrap();
+    let metrics = Metrics::new();
+    let started = std::time::Instant::now();
+    let outcome = p
+        .push(
+            &metrics,
+            &agent("mac:w1"),
+            &PushTarget::Rex,
+            &[lease(1843)],
+            noon(),
+        )
+        .await;
+    assert_eq!(outcome, Outcome::Timeout);
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(metrics.count(Counter::Push("rex", "timeout")), 1);
+    // The child was killed with the push: signal 0 finds no such process.
+    let pid = std::fs::read_to_string(&pid).unwrap();
+    let mut gone = false;
+    for _ in 0..100 {
+        let alive = std::process::Command::new("kill")
+            .args(["-0", pid.trim()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success();
+        if !alive {
+            gone = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(gone, "the hanging rex-agent was killed");
+}
