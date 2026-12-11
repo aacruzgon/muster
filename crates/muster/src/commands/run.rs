@@ -1127,8 +1127,25 @@ mod tests {
         }
         forward_early(&child, &inbox);
         assert!(inbox.try_recv().is_err(), "everything caught is dealt with");
-        let status = child.wait().unwrap();
-        assert_eq!(status.code(), Some(0));
+        // Bounded, so that a signal that isn't passed on fails this test rather than
+        // leaving it, and the loop it started, running for ever.
+        let until = Instant::now() + Duration::from_secs(30);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break Some(status);
+            }
+            if Instant::now() >= until {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                break None;
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(
+            status.and_then(|s| s.code()),
+            Some(0),
+            "SIGINT was passed on"
+        );
         assert!(got.exists());
     }
 

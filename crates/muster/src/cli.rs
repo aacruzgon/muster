@@ -75,10 +75,9 @@ pub struct Globals {
     /// read in that order by the CLI itself.
     #[arg(long, global = true)]
     pub project: Option<ProjectKey>,
-    /// This agent's name on this machine, such as `w-build-3`; otherwise
-    /// `MUSTER_AGENT`, which `rex-agent` sets for every worker, read by the CLI itself
-    /// ([`crate::config::Environment`]), not by clap. With neither, the agent is
-    /// `<machine>:human`.
+    /// This agent's name on this machine, such as `w-build-3`; otherwise `MUSTER_AGENT`,
+    /// which `rex-agent` sets for every worker, read by the CLI itself. With neither, the
+    /// agent is `<machine>:human`.
     #[arg(long, global = true, value_parser = agent_name)]
     pub agent: Option<String>,
 }
