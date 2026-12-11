@@ -13,6 +13,12 @@ use crate::admin::define_users::USERS;
 use crate::admin::error::AdminError;
 use crate::admin::sql::SqlError;
 
+/// `define-users` with root's password at the default path, which the rig points at its own
+/// directory.
+const DEFINE_USERS: Admin = Admin::DefineUsers {
+    root_password_file: None,
+};
+
 fn login(name: &str, password: &str) -> Login {
     Login {
         username: name.to_owned(),
@@ -46,7 +52,7 @@ async fn an_empty_server_gets_the_strict_database_and_the_three_users_once_or_tw
     // Nothing signs in before.
     assert!(!signs_in(&server, "musterd", passwords[0]).await);
 
-    let out = rig.run(Admin::DefineUsers).await.ok();
+    let out = rig.run(DEFINE_USERS).await.ok();
     assert!(out.contains("database main"), "{out}");
     for password in passwords {
         assert!(!out.contains(password), "{out}");
@@ -78,8 +84,8 @@ async fn an_empty_server_gets_the_strict_database_and_the_three_users_once_or_tw
 
     // Twice more: the same definitions, and the data the database holds is left alone.
     rows(&server, "DEFINE TABLE kept; CREATE kept:one").await;
-    rig.run(Admin::DefineUsers).await.ok();
-    rig.run(Admin::DefineUsers).await.ok();
+    rig.run(DEFINE_USERS).await.ok();
+    rig.run(DEFINE_USERS).await.ok();
     assert_eq!(rows(&server, "INFO FOR NS").await, namespace);
     let again = rows(&server, "INFO FOR DB").await;
     assert_eq!(
@@ -104,7 +110,7 @@ async fn an_empty_server_gets_the_strict_database_and_the_three_users_once_or_tw
 
     // The files are the source: a new password takes over, and the old one stops.
     rig.password("musterd.pass", "rotated");
-    rig.run(Admin::DefineUsers).await.ok();
+    rig.run(DEFINE_USERS).await.ok();
     assert!(signs_in(&server, "musterd", "rotated").await);
     assert!(!signs_in(&server, "musterd", passwords[0]).await);
 }
@@ -123,7 +129,7 @@ async fn a_database_that_exists_keeps_its_definition() {
         )
         .await
         .unwrap();
-    rig.run(Admin::DefineUsers).await.ok();
+    rig.run(DEFINE_USERS).await.ok();
     let namespace = rows(&server, "INFO FOR NS").await;
     let database = namespace["databases"]["main"].as_str().unwrap();
     assert!(database.contains("'restored'"), "{database}");
@@ -164,7 +170,7 @@ async fn any_password_reaches_surrealdb_unchanged() {
         for (user, password) in USERS.into_iter().zip(three) {
             rig.password(user.password_file, password);
         }
-        rig.run(Admin::DefineUsers).await.ok();
+        rig.run(DEFINE_USERS).await.ok();
         for (user, password) in USERS.into_iter().zip(three) {
             assert!(signs_in(&server, user.name, password).await, "{password:?}");
         }
@@ -182,7 +188,7 @@ async fn a_missing_password_file_changes_nothing() {
         let path = rig.dir.path().join(missing);
         let held = std::fs::read(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
-        let error = rig.run(Admin::DefineUsers).await.err();
+        let error = rig.run(DEFINE_USERS).await.err();
         assert_eq!(error.exit_code(), ExitCode::BadInput);
         let shown = chain(error);
         assert!(shown.contains(missing), "{shown}");
@@ -198,7 +204,7 @@ async fn a_wrong_root_password_is_refused_and_defines_nothing() {
         return;
     };
     rig.password("root.pass", "not-the-root-password");
-    let error = rig.run(Admin::DefineUsers).await.err();
+    let error = rig.run(DEFINE_USERS).await.err();
     assert!(
         matches!(&error, AdminError::Sql(SqlError::SignIn { user, .. }) if user == "root"),
         "{error}"
@@ -206,4 +212,29 @@ async fn a_wrong_root_password_is_refused_and_defines_nothing() {
     assert_eq!(error.exit_code(), ExitCode::Unreachable);
     assert!(!chain(error).contains("not-the-root-password"));
     assert!(!signs_in(&server, "musterd", "a").await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn root_password_file_reads_root_s_password_from_the_named_file_and_no_other() {
+    let Some((server, rig)) = bare(["a", "b", "c"]).await else {
+        return;
+    };
+    // The single-user install's place: under the home, named with `~/`, and no file at
+    // the default path, so a run that read it would fail.
+    let default = rig.dir.path().join("root.pass");
+    let held = std::fs::read(&default).unwrap();
+    std::fs::remove_file(&default).unwrap();
+    let own = rig.dir.path().join("home/config");
+    std::fs::create_dir_all(&own).unwrap();
+    std::fs::write(own.join("root.pass"), held).unwrap();
+
+    let out = rig
+        .run(Admin::DefineUsers {
+            root_password_file: Some("~/config/root.pass".into()),
+        })
+        .await
+        .ok();
+    assert!(out.contains("database main"), "{out}");
+    assert!(signs_in(&server, "musterd", "a").await);
+    assert!(signs_in(&server, "muster_backup", "c").await);
 }
