@@ -753,7 +753,7 @@ pub struct Caller {
     /// `Muster-Agent-Run`, the launcher's id for the agent's run.
     pub run: Option<String>,
     /// `Muster-Agent-Passive: true` on a read: the agent isn't recorded, so its record,
-    /// `last_seen` included, stays as it was ([`passive`]).
+    /// `last_seen` included, stays as it was. Only a `GET` or `HEAD` may be passive.
     pub passive: bool,
 }
 
