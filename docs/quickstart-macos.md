@@ -142,7 +142,7 @@ for job in backup musterd surreal; do launchctl bootout $U/dev.muster.$job; done
 while launchctl print $U/dev.muster.musterd >/dev/null 2>&1 || launchctl print $U/dev.muster.surreal >/dev/null 2>&1; do sleep 1; done
 mv ~/.local/share/muster/surreal ~/.local/share/muster/surreal.before-restore
 launchctl bootstrap $U ~/Library/LaunchAgents/dev.muster.surreal.plist   # an empty database, with its root user
-until curl -fsS -o /dev/null http://127.0.0.1:8000/health; do sleep 1; done
+until curl -fs -o /dev/null http://127.0.0.1:8000/health; do sleep 1; done
 gunzip -c "${M%.manifest.json}.surql.gz" > /tmp/muster-restore.surql
 SURREAL_USER=root SURREAL_PASS="$(cat ~/.config/muster/surreal-credentials/root.pass)" "$SURREAL" import \
   --endpoint http://127.0.0.1:8000 --auth-level root --namespace muster --database main /tmp/muster-restore.surql \
