@@ -93,7 +93,7 @@ mod tests {
         let mut prev = next.clone();
         prev.set_string(0, 0, "xyab", Style::default());
         draw(&mut changed, Some(&prev), &next);
-        assert!(!changed.contains(" "), "{changed:?}");
+        assert!(!changed.contains(' '), "{changed:?}");
     }
 
     #[test]
