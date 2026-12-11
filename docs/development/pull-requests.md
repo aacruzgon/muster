@@ -67,7 +67,7 @@ Actions are pinned to commit hashes, and [Dependabot](#dependabot) keeps them an
 
 **CI runs the workspace-wide checks,** `cargo test`, `cargo clippy`, `cargo doc` and `cargo deny`, which is why a pull request is opened as a draft [early](#who-does-what).
 
-**Heavier work that CI can't do runs on the PC:** a migration on a copy of real data, store tests against SurrealDB 4.0.1, strace proofs, load runs. It uses scratch ports and scratch directories ([scratch servers](../../.claude/skills/muster-dev/references/machines.md#scratch-servers)), builds with `CARGO_BUILD_JOBS=8` or fewer at low priority, and never touches the live server. An auditor reads CI's results, and may run these checks on the PC when its audit needs them.
+**Heavier work that CI can't do runs on the PC:** a migration on a copy of real data, strace proofs, load runs, and anything that needs the PC's own setup. It uses scratch ports and scratch directories ([scratch servers](../../.claude/skills/muster-dev/references/machines.md#scratch-servers)), builds with `CARGO_BUILD_JOBS=8` or fewer at low priority, one workspace build at a time, and never touches the live server. An auditor reads CI's results, and may run these checks on the PC when its audit needs them.
 
 ### Nightly and weekly results
 

@@ -33,11 +33,11 @@ info and `CARGO_BUILD_JOBS=6` unless you set them. It waits for a free slot.
 **CI runs the workspace-wide checks,** `cargo test`, `cargo clippy`, `cargo doc` and
 `cargo deny`. Never run them on the Mac.
 
-**Heavier work that CI can't do runs on the PC:** a migration on a copy of real data, store tests
-against SurrealDB 4.0.1, strace proofs, load runs. It uses scratch ports and scratch directories
-([scratch servers](machines.md#scratch-servers)), builds with `CARGO_BUILD_JOBS=8` or fewer at
-low priority, one workspace build at a time (check `pgrep -af 'cargo (test|build|clippy)'`
-first), and never touches the live server. An auditor reads CI's results, and may run these
+**Heavier work that CI can't do runs on the PC:** a migration on a copy of real data, strace
+proofs, load runs, and anything that needs the PC's own setup. It uses scratch ports and scratch
+directories ([scratch servers](machines.md#scratch-servers)), builds with `CARGO_BUILD_JOBS=8` or
+fewer at low priority, one workspace build at a time (check
+`pgrep -af 'cargo (test|build|clippy)'` first), and never touches the live server. An auditor reads CI's results, and may run these
 checks on the PC when its audit needs them.
 
 Nothing in a pull request's CI runs on macOS; the Mac's build is checked by the targeted tests
@@ -64,7 +64,9 @@ unless `MUSTER_REQUIRE_SURREAL=1`. On this deployment's Mac the binary is
 
 `T0`'s `MemStore` lets server and CLI tests run without a database; nothing about atomicity is
 tested on it. Follow the [test rules](../../../../docs/development/rust-style.md#tests): a negative
-test proves its stimulus arrived, a race test proves its contenders overlapped.
+test proves its stimulus arrived, a race test proves its contenders overlapped. A test that runs
+the `musterd` binary starts it with `muster_testkit::sandbox::Sandbox::command`
+([A test's `musterd`](../../../../docs/testing.md)).
 
 ## Opening the pull request
 

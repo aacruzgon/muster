@@ -76,8 +76,8 @@ the live SurrealDB and `musterd` and the three CI runners.
 3. **On the Mac run only** `cargo fmt --all --check` and targeted tests of what you changed,
    `mac-cargo-lock cargo test -p <crate> <filter>`. CI runs the workspace-wide `cargo test`,
    `cargo clippy`, `cargo doc` and `cargo deny`. Heavier work that CI can't do (a migration on a
-   copy of real data, store tests against SurrealDB 4.0.1, strace proofs, load runs) runs on the
-   PC, on scratch ports and directories, never against the live server
+   copy of real data, strace proofs, load runs, anything that needs the PC's own setup) runs on
+   the PC, on scratch ports and directories, at low priority, never against the live server
    ([what runs where](references/pull-requests.md#checks)).
 4. **Read CI and fix what fails:** `gh pr checks <n>`, `gh run view <run> --log-failed`.
 5. **Record progress on the task** (`muster note "$MUSTER_TASK"`), including the PR number.

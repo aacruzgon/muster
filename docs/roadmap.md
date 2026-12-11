@@ -27,7 +27,7 @@ flowchart LR
 - **A contract change is its own task.** Changing a shared type or the `Store` trait mid-phase is a small task of its own, merged first; the lanes then catch up with `main`.
 - **Roles** ([below](#roles)): `deep` (Opus, high) for the store's transactions, concurrency, audits and design-heavy tasks; `build` (Sonnet, high) for well-specified server, CLI and test work; `quick` (Haiku, xhigh) for mechanical work (fixtures, goldens, renames).
 - **Every merge is audited.** The audit is a separate `deep` worker that didn't write the code. It posts its report on the pull request and sets the required `audit` status on the head it audited. Must-fix findings are fixed on the branch and re-audited before the orchestrator merges, one pull request at a time.
-- **At most 4 implementation workers at once**, plus their auditors, so reviews keep up and the machines aren't saturated by parallel `cargo` builds. Auditors start as workers finish, and at most 6 `cargo` builds run at once, workers and auditors together.
+- **At most 4 implementation workers at once**, plus their auditors, so reviews keep up and the machines aren't saturated by parallel `cargo` builds. Auditors start as workers finish, and on the Mac at most two `cargo` builds run at once, workers and auditors together, through `mac-cargo-lock` ([What runs where](development/pull-requests.md#what-runs-where)).
 
 ## Gate A: the docs are audited
 

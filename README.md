@@ -32,6 +32,8 @@ To give agents in other repositories the `muster` skill, link it into your perso
 
 ## Checks
 
+CI runs these workspace-wide checks on every pull request; on the Mac, run only `cargo fmt` and targeted tests ([What runs where](docs/development/pull-requests.md#what-runs-where)).
+
 ```sh
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
