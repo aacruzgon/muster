@@ -394,10 +394,15 @@ class Stubs:
 class StreamReader:
     """`GET /v1/stream`: each change set's stamp, the time it was first seen, and the events
     in it. `late` records each change set seen below a stamp already seen, and by how much
-    (P0.4's watchdog). With `resume`, it reads from that cursor and stops once idle."""
+    (P0.4's watchdog). With `resume`, it reads from that cursor and stops once idle.
+
+    A reader that starts at the clock still reaches back one overlap on its second read, so
+    commits made just before it started would look late; `late` and `started` leave out every
+    change set stamped before the reader started."""
 
     def __init__(self, client, resume=None, idle=None):
         self.client, self.resume, self.idle = client, resume, idle
+        self.started = time.time()
         self.events, self.sets, self.late, self.errors = {}, {}, [], []
         self.newest, self.stop = 0, threading.Event()
         self.last_item = time.time()
@@ -458,7 +463,7 @@ class StreamReader:
         secs, stamp = stamp_seconds(item["cursor"])
         if stamp not in self.sets:
             self.sets[stamp] = t
-            if stamp < self.newest:
+            if stamp < self.newest and secs >= self.started:
                 self.late.append({"stamp": stamp, "below_ms": ((self.newest - stamp) >> 16), "t": t})
             self.newest = max(self.newest, stamp)
         e = item["entry"]
@@ -643,6 +648,7 @@ class Load:
         self.stop = threading.Event()
         self.rng = random.Random(args.seed)
         self.renew_failures = []
+        self.subscribed_at = 0.0
 
     def client(self, agent):
         return Client(self.server, self.token, agent)
@@ -657,6 +663,7 @@ class Load:
                 code, b = c.write("POST", "/push", {"target": f"webhook:{self.push[w]}"})
                 if code:
                     raise SystemExit(f"push {w}: {code} {b}")
+        self.subscribed_at = time.time()
         for i, w in enumerate(self.writers):
             c, p = self.client(w), self.projects[i % len(self.projects)]
             for _ in range(self.args.held):
@@ -776,6 +783,17 @@ def expected_notices(events, load):
     return want, ready
 
 
+def split_by_time(want, ready, events, since):
+    """Notices of events stamped before `since` (the watchers' subscriptions) may or may not
+    be written, as the notifier reads subscriptions when it handles a change set: they are
+    neither required nor invented. Returns (required, ready groups to judge, optional)."""
+    early = {eid for eid, e in events.items() if e["stamp_s"] < since}
+    optional = {k for k in want if k[2] in early}
+    for eid in early & set(ready):
+        optional |= ready[eid]
+    return want - optional, {k: v for k, v in ready.items() if k not in early}, optional
+
+
 def judge_ready(ready, have, events, grace):
     """Each `ready` group is whole or absent; an absent one is allowed when the task's next
     event came within `grace` seconds. Returns (sent, allowed absent, missing, partial)."""
@@ -844,6 +862,7 @@ def audit(load, client, live, start_stamp, stubs, metrics_before, metrics_after,
             v["seen"] = None
 
     want, ready = expected_notices(events, load)
+    want, ready, optional = split_by_time(want, ready, events, load.subscribed_at)
     agents = load.writers + load.watchers
     got = []
     for a in agents:
@@ -853,7 +872,7 @@ def audit(load, client, live, start_stamp, stubs, metrics_before, metrics_after,
     dups = {k: c for k, c in keys.items() if c > 1}
     have = set(keys)
     missing = sorted(want - have)
-    allowed = want.union(*ready.values()) if ready else want
+    allowed = want.union(optional, *ready.values())
     extra = sorted(have - allowed)
     r_sent, r_absent, r_missing, r_partial = judge_ready(ready, have, events, grace)
     other = [n for n in got if n.get("event") not in events]
@@ -887,7 +906,7 @@ def audit(load, client, live, start_stamp, stubs, metrics_before, metrics_after,
     for e in events.values():
         by_stamp.setdefault(e["stamp"], e)
     for stamp, e in by_stamp.items():
-        if e["seen"]:
+        if e["seen"] and e["stamp_s"] >= live.started:
             feed_visible.append(e["seen"] - e["stamp_s"])
     pushed = Counter()
     for b in stubs.batches:

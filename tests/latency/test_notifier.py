@@ -84,6 +84,19 @@ class JudgeReady(unittest.TestCase):
         self.assertEqual(n.judge_ready(self.ready, one, self.events, 3.0), (0, 0, [], ["c"]))
 
 
+class BeforeTheSubscriptions(unittest.TestCase):
+    def test_events_before_the_subscriptions_are_optional(self):
+        events = {"x": event("expired", "p-9", None, 5.0),
+                  "c": event("created", "p-2", "pc:r-w01", 6.0),
+                  "k": event("claimed", "p-2", "pc:r-w01", 11.0)}
+        want, ready = n.expected_notices(events, FakeLoad)
+        required, ready, optional = n.split_by_time(want, ready, events, 10.0)
+        self.assertEqual(required, {(w, "claimed", "k") for w in FakeLoad.watchers})
+        self.assertEqual(ready, {})
+        self.assertEqual(optional, {(w, kind, e) for w in FakeLoad.watchers
+                                    for e, kind in (("x", "expired"), ("c", "ready"))})
+
+
 class Figures(unittest.TestCase):
     def test_bucket_quantile_reads_prometheus_labels(self):
         b = {"1": 90.0, "2.5": 96.0, "5": 99.0, "7.5": 100.0, "+Inf": 100.0}
