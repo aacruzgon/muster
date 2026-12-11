@@ -22,7 +22,7 @@
 use std::ffi::OsString;
 use std::fs::DirBuilder;
 use std::io::{self, Read as _, Write as _};
-use std::os::unix::fs::DirBuilderExt as _;
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus};
@@ -676,14 +676,18 @@ impl Drop for ReportDir {
 /// is said on stderr and counts as none, so the task is still recorded.
 fn read_report(path: &Path) -> Option<String> {
     let read = || -> io::Result<Vec<u8>> {
-        // Before opening it: opening a FIFO would wait for a writer that never comes.
-        if !std::fs::metadata(path)?.is_file() {
+        // Never through a symbolic link, which would record a file the command only named,
+        // and without waiting: opening a FIFO would wait for a writer that never comes.
+        // What was opened is then checked, so nothing can be swapped in after the check.
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+            .open(path)?;
+        if !file.metadata()?.is_file() {
             return Err(io::Error::other("not a regular file"));
         }
         let mut bytes = Vec::new();
-        std::fs::File::open(path)?
-            .take(MAX_REPORT as u64 + 1)
-            .read_to_end(&mut bytes)?;
+        file.take(MAX_REPORT as u64 + 1).read_to_end(&mut bytes)?;
         Ok(bytes)
     };
     match read() {
@@ -824,7 +828,7 @@ mod tests {
     }
 
     #[test]
-    fn a_report_that_isnt_a_file_is_none_and_never_opened() {
+    fn a_report_that_isnt_a_regular_file_is_none_and_never_waited_for() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(read_report(&dir.path().join("absent")), None);
         assert_eq!(read_report(dir.path()), None);
@@ -832,6 +836,15 @@ mod tests {
         let made = Command::new("mkfifo").arg(&fifo).status().unwrap();
         assert!(made.success());
         assert_eq!(read_report(&fifo), None);
+        // A link, to a file or to the FIFO, isn't followed.
+        let secret = dir.path().join("secret");
+        std::fs::write(&secret, "not the command's report").unwrap();
+        for target in [&secret, &fifo] {
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink(target, &link).unwrap();
+            assert_eq!(read_report(&link), None, "{target:?}");
+            std::fs::remove_file(&link).unwrap();
+        }
     }
 
     #[test]
@@ -851,7 +864,12 @@ mod tests {
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o700);
         std::fs::write(dir.file(), "text").unwrap();
+        // A link the command left there is removed, not what it points to.
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("kept"), "kept").unwrap();
+        std::os::unix::fs::symlink(outside.path(), path.join("link")).unwrap();
         drop(dir);
         assert!(!path.exists());
+        assert!(outside.path().join("kept").exists());
     }
 }

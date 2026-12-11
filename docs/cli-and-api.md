@@ -72,7 +72,7 @@ muster run --next --project uwb --agent build-2 --block-on 3 -- ./do-the-work.sh
   | exits with `--block-on`'s code (not 0) | `block --on person`, the reason the report file's first line that isn't blank (or `COMMAND exited N`); a report with more to say than that is then added as a `report` note |
   | exits with any other code, or is killed by a signal | `release`, with a note saying how it ended (`COMMAND exited N`, `COMMAND was killed by signal S`), then the report file's text: a `report` note if there is one, a `progress` note if not |
 
-  `COMMAND` is the program's name as given, without its arguments. A report file that is missing or blank is no report; at most 512 KiB of one is recorded, cut with a line saying so.
+  `COMMAND` is the program's name as given, without its arguments. A report file that is missing or blank, or isn't a regular file (a symbolic link there isn't followed), is no report; at most 512 KiB of one is recorded, cut with a line saying so.
 
   Then it removes the report file's directory and exits with the command's own status (128 plus the signal's number for a signal), so a script sees what the command did. If the write that records it fails, it prints the problem on stderr and exits with that code instead: 4 (the task was taken meanwhile), or 6 (unreachable after the CLI's retries; the lease then runs out as usual). A report that wasn't recorded, then or after a lost lease, is left where it is, and stderr says where.
 - **A command that can't be started** (not found, or not executable) leaves the task released, with a `progress` note saying why, and `muster run` exits 1.
