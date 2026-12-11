@@ -263,20 +263,24 @@ async fn apply<S: Store>(store: &S, c: &WriteContext, step: &Step) -> String {
         Step::Retire { minutes } => {
             projects_answer(store.retire_agents(at(*minutes)).await, |ids| ids)
         }
-        // `retired_at` is each store's clock: compared as whether it is set.
-        Step::Agents { scope } => match store.agents(*scope).await {
-            Ok(agents) => format!(
-                "{:?}",
-                agents
-                    .into_iter()
-                    .map(|mut a| {
-                        a.retired_at = a.retired_at.map(|_| Timestamp::UNIX_EPOCH);
-                        a
-                    })
-                    .collect::<Vec<_>>()
-            ),
-            Err(e) => refusal(&e),
-        },
+        Step::Agents { scope } => agents_answer(store, *scope).await,
+    }
+}
+
+/// What `agents` answers, with `retired_at`, each store's clock, as whether it is set.
+async fn agents_answer<S: Store>(store: &S, scope: AgentScope) -> String {
+    match store.agents(scope).await {
+        Ok(agents) => format!(
+            "{:?}",
+            agents
+                .into_iter()
+                .map(|mut a| {
+                    a.retired_at = a.retired_at.map(|_| Timestamp::UNIX_EPOCH);
+                    a
+                })
+                .collect::<Vec<_>>()
+        ),
+        Err(e) => refusal(&e),
     }
 }
 

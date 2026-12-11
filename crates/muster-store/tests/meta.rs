@@ -1086,7 +1086,10 @@ fn agents_are_listed_in_id_order_as_recorded_and_retired_ones_only_when_asked() 
             .touch_agent(report(&human, AgentKind::Human, None, None), cut)
             .await
             .unwrap();
-        assert_eq!(store.retire_agents(cut).await.unwrap(), [old.clone()]);
+        assert_eq!(
+            store.retire_agents(cut).await.unwrap(),
+            std::slice::from_ref(&old)
+        );
 
         let all = store.agents(AgentScope::WithRetired).await.unwrap();
         let ids: Vec<&AgentId> = all.iter().map(|a| &a.id).collect();
