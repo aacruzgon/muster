@@ -1203,6 +1203,29 @@ mod tests {
         assert!(took.as_secs() < 20, "deep nesting took {took:?}");
     }
 
+    /// The vivid style looks for addresses and paths in every word of text and every
+    /// code span: 4 MiB notes (the server's cap) made to be all slashes, all
+    /// addresses, one long path, one long code span or a word of trailing `:1`s are
+    /// set in about the time their text takes, as the quiet style sets them.
+    #[test]
+    fn hostile_paths_and_addresses_are_set_at_once() {
+        const MIB4: usize = 4 * 1024 * 1024;
+        let started = std::time::Instant::now();
+        let cases = [
+            "a/".repeat(MIB4 / 2),
+            "https://a.io/ ".repeat(MIB4 / 14),
+            format!("`{}`", "a/".repeat(MIB4 / 2 - 1)),
+            format!("({}x.rs", "(".repeat(MIB4 - 8)),
+            format!("x.rs{}", ":1".repeat(MIB4 / 2 - 4)),
+        ];
+        for md in &cases {
+            let lines = render(md, 40, Style::Vivid);
+            assert!(lines.iter().all(|l| width(&l.plain()) <= 40));
+        }
+        let took = started.elapsed();
+        assert!(took.as_secs() < 20, "hostile paths took {took:?}");
+    }
+
     #[test]
     fn only_a_run_of_markers_past_the_cap_is_cut() {
         let rule = "-".repeat(200);

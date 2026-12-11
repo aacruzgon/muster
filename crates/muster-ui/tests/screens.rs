@@ -629,3 +629,74 @@ fn a_narrow_task_view_hangs_wrapped_fields_and_keeps_every_key() {
         assert!(keys.ends_with(" at @task/mus-88"), "{cols}: {keys}");
     }
 }
+
+/// Whether `c` is a character a terminal obeys rather than draws: a C0 or C1 control,
+/// or a mark that turns the direction of text (bidi embeddings, overrides, isolates).
+fn obeyed(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{200e}' | '\u{200f}' | '\u{061c}')
+        || ('\u{202a}'..='\u{202e}').contains(&c)
+        || ('\u{2066}'..='\u{2069}').contains(&c)
+}
+
+/// The vivid style finds addresses, paths and code in what agents wrote; escapes,
+/// C1 controls and bidi marks hidden in them, in the files list and in a note's head
+/// reach no cell, in either style, and every row stays within the pane.
+#[test]
+fn hostile_text_in_paths_and_addresses_reaches_no_cell() {
+    let evil = "./a\u{1b}[2J\u{202e}b.rs https://x.io/\u{9b}31m\u{2066}y `src/\u{7}\u{202d}z.rs` \
+                [t\u{1b}]8;;https://evil\u{7}](https://a.io/\u{200f}p) ~/\u{1b}P1;2q.sh \
+                日本\u{202e}語/a.rs e\u{301}\u{200b}.md";
+    let mut s = fixture("task-view");
+    let d = &mut s.details[0];
+    d.task.body = format!("{evil}\n\n# {evil}\n\n| {evil} | b |\n|---|---|\n| `{evil}` | c |");
+    d.task.files = vec![evil.to_owned(), "a\u{1b}]52;c;aGk=\u{7}.rs".to_owned()];
+    d.task.report = Some(evil.repeat(40));
+    if let Some(notes) = d.notes.as_mut() {
+        notes[0].body = format!("> {evil}\n\n```\n{evil}\n```");
+    }
+    for theme in [
+        Theme::new(Mode::Dark),
+        Theme::new(Mode::Light).styled(Style::Quiet),
+    ] {
+        for cols in [30, 80, 160] {
+            let model = Model::new(&s, s.taken_at, TimeZone::UTC);
+            let mut canvas = Canvas::new(cols, 200, theme, Pixels::Drawn);
+            let id = "mus-88".parse().unwrap();
+            screens::detail::draw(&model, &mut canvas, Screen::Overview, &id, 0);
+            let f = canvas.finish();
+            for y in 0..200 {
+                for x in 0..cols {
+                    let symbol = f.cells[(x, y)].symbol();
+                    assert!(
+                        !symbol.chars().any(obeyed),
+                        "{cols}: ({x}, {y}) holds {symbol:?}"
+                    );
+                }
+                let row = row_text(&f, y);
+                assert!(muster_ui::canvas::width(&row) <= usize::from(cols), "{row}");
+            }
+        }
+    }
+}
+
+/// A 4 MiB report of addresses and paths, laid out in the vivid style through the
+/// live view's layout, takes about the time its text takes; the next frame only
+/// paints.
+#[test]
+fn a_four_mib_report_of_paths_is_laid_out_at_once_and_kept() {
+    let mut s = fixture("task-view");
+    let line = "see https://a.io/x and `crates/x/src/y.rs:42` or ./b.sh, a/b/c/d/e/f/g/h\n";
+    s.details[0].task.report = Some(line.repeat(4 * 1024 * 1024 / line.len()));
+    let id = "mus-88".parse().unwrap();
+    let mut layout = screens::detail::Layout::default();
+    let started = std::time::Instant::now();
+    for _ in 0..3 {
+        let model = Model::new(&s, s.taken_at, TimeZone::UTC);
+        let mut canvas = Canvas::new(120, 40, Theme::new(Mode::Dark), Pixels::Drawn);
+        screens::detail::draw_with(&model, &mut canvas, Screen::Overview, &id, 0, &mut layout);
+    }
+    let took = started.elapsed();
+    assert_eq!(layout.builds(), 1);
+    assert!(took.as_secs() < 20, "a 4 MiB report took {took:?}");
+}
