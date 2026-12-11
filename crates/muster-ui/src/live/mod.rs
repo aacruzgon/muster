@@ -131,7 +131,7 @@ const ASK_SCHEME: &str = "\x1b[?996n";
 const ASK_PIXEL_MOUSE: &str = "\x1b[?1016$p";
 
 /// Runs the live view until `q`, Ctrl-C or a signal. Escape never quits: it steps
-/// back one level ([`View::back`]).
+/// back one level (`View::back`).
 ///
 /// # Errors
 /// When the pane can't be taken or written.
