@@ -20,7 +20,8 @@
 //! - [`doctor`] and [`metrics`], O2 in Phase 2: [`router`] merges their routes beside D2's,
 //!   and puts `metrics::layer` around every route;
 //! - [`notifier`] and [`stream`], R4 in Phase 3: [`serve_with_store`] runs
-//!   [`notifier::run`] beside the reaper, and [`router`] merges the stream's route;
+//!   [`notifier::run`] beside the reaper, and [`router`] merges the stream's route; with
+//!   them [`inbox`], the inbox's long poll, and [`push`], the push adapters;
 //! - `compression`, D7: its two layers in [`router`].
 //!
 //! # The request path
@@ -39,8 +40,10 @@ mod compression;
 pub mod config;
 pub mod doctor;
 pub mod error;
+pub mod inbox;
 pub mod metrics;
 pub mod notifier;
+pub mod push;
 pub mod reaper;
 pub mod routes;
 pub mod stream;
@@ -523,6 +526,7 @@ pub struct AppState<S> {
     vitals: Arc<Vitals>,
     started: Arc<OnceLock<Timestamp>>,
     metrics: Arc<metrics::Metrics>,
+    notices: Arc<notifier::Hub>,
 }
 
 impl<S> Clone for AppState<S> {
@@ -534,6 +538,7 @@ impl<S> Clone for AppState<S> {
             vitals: Arc::clone(&self.vitals),
             started: Arc::clone(&self.started),
             metrics: Arc::clone(&self.metrics),
+            notices: Arc::clone(&self.notices),
         }
     }
 }
@@ -557,6 +562,7 @@ impl<S> AppState<S> {
             vitals: Arc::new(Vitals::default()),
             started: Arc::new(OnceLock::from(Timestamp::now())),
             metrics: Arc::new(metrics::Metrics::new()),
+            notices: Arc::new(notifier::Hub::new()),
         }
     }
 
@@ -570,6 +576,12 @@ impl<S> AppState<S> {
 
     pub(crate) fn metrics(&self) -> &Arc<metrics::Metrics> {
         &self.metrics
+    }
+
+    /// What the notifier shares with the requests and the reaper: the inbox's wake-ups, the
+    /// scans' notices on their way to the notifier's write, and its settings.
+    pub fn notices(&self) -> &Arc<notifier::Hub> {
+        &self.notices
     }
 
     /// The store.

@@ -79,7 +79,13 @@ async fn store(endpoint: &str, server: &ScratchServer) -> SurrealStore {
         .unwrap()
 }
 
+/// The configuration, with the notifier's cursor beside the token file, never in the home
+/// directory.
 fn config_text(endpoint: &str, tokens_path: &Path) -> String {
+    let cursor = tokens_path
+        .parent()
+        .unwrap_or(Path::new("/"))
+        .join("notifier-cursor");
     format!(
         r#"
 bind = "{BIND}"
@@ -87,10 +93,13 @@ allowed_peers = ["faults"]
 machine_tokens = "{}"
 database_url = "ws://{endpoint}"
 database_user = "musterd"
+notifier_cursor = "{}"
 [leases]
 reaper_interval = "PT0.2S"
+warn_before = "PT1S"
 "#,
-        tokens_path.display()
+        tokens_path.display(),
+        cursor.display()
     )
 }
 
@@ -975,4 +984,121 @@ async fn a_restarted_daemon_preserves_live_claims_and_reaps_overdue_and_future_l
     // exactly once, and the live renewal writes no event.
     assert_expired_in_feed(&feed, &before_kill, &live.task, expiries).await;
     assert!(restarted.child.try_wait().unwrap().is_none());
+}
+
+// ---- The notifier across a kill (R4) ---------------------------------------------------
+
+const WATCHER: &str = "mac:watcher";
+
+async fn close_unclaimed(app: &Router, task: &TaskView) {
+    post(
+        app,
+        &format!("/tasks/{}/close", task.id),
+        AGENT,
+        &format!("close-{}", task.id),
+        &json!({"force": true, "outcome": "done"}),
+    )
+    .await
+    .expect(StatusCode::OK);
+}
+
+/// The watcher's whole inbox, read through the API.
+async fn inbox(app: &Router) -> muster_api::InboxPage {
+    let reply = send(
+        app,
+        Method::GET,
+        "/inbox?after=0",
+        WATCHER,
+        "unused",
+        Body::empty(),
+    )
+    .await;
+    reply.expect(StatusCode::OK);
+    reply.decode()
+}
+
+async fn until_inbox_holds(app: &Router, n: usize) -> muster_api::InboxPage {
+    let deadline = Timestamp::now() + SignedDuration::from_secs(20);
+    loop {
+        let page = inbox(app).await;
+        if page.notices.len() >= n || Timestamp::now() > deadline {
+            return page;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// X1's third check (docs/testing.md, "Fault injection"), the notifier's own: `musterd`
+/// killed with SIGKILL while it delivers, and started again on the same cursor file. Every
+/// close made before and around the kill reaches the watcher's inbox, each exactly once:
+/// the restart re-reads the overlap before its cursor, and the inbox writes nothing twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restarted_notifier_delivers_every_notice_into_the_inbox_once() {
+    let Some(server) = migrated().await else {
+        return;
+    };
+    let app = api(&server.address(), &server).await;
+    project(&app, "faults").await;
+    post(
+        &app,
+        "/subscriptions",
+        WATCHER,
+        "watch",
+        &json!({"project": "faults", "notices": ["closed"]}),
+    )
+    .await
+    .expect(StatusCode::OK);
+
+    let dir = tempfile::tempdir().unwrap();
+    daemon_files(dir.path(), &server);
+    let mut daemon = Daemon::start(dir.path(), "before.log").await;
+    let mut closed = BTreeSet::new();
+    for n in 0..5 {
+        let task = task(&app, &format!("before-{n}")).await;
+        close_unclaimed(&app, &task).await;
+        closed.insert(task.id);
+    }
+    let page = until_inbox_holds(&app, 5).await;
+    assert_eq!(page.notices.len(), 5, "delivered before the kill: {page:?}");
+    // The batch window passes and the cursor is saved past them.
+    let cursor = dir.path().join("notifier-cursor");
+    let deadline = Timestamp::now() + SignedDuration::from_secs(20);
+    while !cursor.exists() && Timestamp::now() < deadline {
+        sleep(Duration::from_millis(100)).await;
+    }
+    let saved = fs::read_to_string(&cursor).unwrap();
+    // More closes, and the kill at once: some may be written and not yet behind the cursor.
+    for n in 0..5 {
+        let task = task(&app, &format!("around-{n}")).await;
+        close_unclaimed(&app, &task).await;
+        closed.insert(task.id);
+    }
+    daemon.kill();
+
+    let mut restarted = Daemon::start(dir.path(), "after.log").await;
+    let page = until_inbox_holds(&app, 10).await;
+    // Past the overlap's re-read, nothing more arrives.
+    sleep(Duration::from_secs(3)).await;
+    let page_after = inbox(&app).await;
+    assert_eq!(page_after, page);
+    let tasks: Vec<TaskId> = page
+        .notices
+        .iter()
+        .map(|n| n.task.clone().unwrap())
+        .collect();
+    let once: BTreeSet<TaskId> = tasks.iter().cloned().collect();
+    assert_eq!(
+        tasks.len(),
+        once.len(),
+        "a notice was written twice: {tasks:?}"
+    );
+    assert_eq!(once, closed, "every close reached the inbox");
+    let numbers: Vec<u64> = page.notices.iter().map(|n| n.number.get()).collect();
+    assert!(numbers.windows(2).all(|w| w[0] < w[1]), "{numbers:?}");
+    // The restart started from the saved cursor, not from the clock: no ready scan ran.
+    let after_log = fs::read_to_string(dir.path().join("after.log")).unwrap();
+    assert!(!after_log.contains("started with no cursor"), "{after_log}");
+    assert!(!saved.trim().is_empty());
+    assert!(restarted.child.try_wait().unwrap().is_none());
+    restarted.kill();
 }

@@ -1,0 +1,975 @@
+//! The notifier against T0's `MemStore`: who is told about each change, the ready scans,
+//! the lease warnings the reaper hands it, the inbox's long poll, the cursor, and the push
+//! of a batch. Real time drives its loop (a poll a second, a 200 ms batch window).
+
+use core::num::NonZeroU32;
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use jiff::{SignedDuration, Timestamp};
+use muster_core::{
+    AgentId, AgentKind, BlockedOn, ClaimToken, Credential, EditGuard, EventId, HistoryEntry, Lease,
+    Link, NewNotice, Note, NoteKind, Notice, NoticeKind, NoticeNumber, Outcome, Priority, Project,
+    ProjectKey, ProjectName, PushTarget, RepoMatch, SearchText, Subscription, Task, TaskId,
+    TaskKind, Title, Versionstamp,
+};
+use muster_store::{
+    AgentReport, ArchivableEvents, BlockRequest, ChangeSet, ClaimGranted, ClaimRequest,
+    ClaimTarget, CloseRequest, DatabaseStatus, ExpiredLease, ExportSnapshot, Inbox, InboxQuery,
+    NewNote, NewTask, ReadyQuery, Renewed, RequestHash, Respond, SearchHit, Store, StoreResult,
+    StoredResponse, TaskFilter, TaskPatch, TaskSnapshot, WriteContext, Written,
+};
+use muster_testkit::mem::{MemClock, MemStore};
+use tokio::task::JoinHandle;
+
+use super::{read_cursor, run};
+use crate::AppState;
+use crate::config::Config;
+
+// ---- A store that lets a test commit during the ready scan --------------------------
+
+/// `MemStore`, with a close that commits right after `ready` has read: a commit made during
+/// the scan at a start with no cursor, after its tasks were read.
+struct Hooked {
+    inner: Arc<MemStore>,
+    during_scan: Mutex<Option<(WriteContext, CloseRequest)>>,
+}
+
+impl Hooked {
+    async fn after_ready(&self) {
+        let pending = self
+            .during_scan
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some((ctx, request)) = pending {
+            let _ = self.inner.close(&ctx, request, &rsp).await.unwrap();
+        }
+    }
+}
+
+impl Store for Hooked {
+    async fn ready(&self, query: &ReadyQuery, now: Timestamp) -> StoreResult<Vec<Task>> {
+        let read = self.inner.ready(query, now).await;
+        self.after_ready().await;
+        read
+    }
+    async fn task(&self, id: &TaskId) -> StoreResult<Task> {
+        self.inner.task(id).await
+    }
+    async fn tasks(&self, filter: &TaskFilter) -> StoreResult<Vec<Task>> {
+        self.inner.tasks(filter).await
+    }
+    async fn search(
+        &self,
+        project: Option<&ProjectKey>,
+        text: &SearchText,
+        limit: NonZeroU32,
+    ) -> StoreResult<Vec<SearchHit>> {
+        self.inner.search(project, text, limit).await
+    }
+    async fn links(&self, id: &TaskId, depth: NonZeroU32) -> StoreResult<Vec<Link>> {
+        self.inner.links(id, depth).await
+    }
+    async fn notes(&self, id: &TaskId) -> StoreResult<Vec<Note>> {
+        self.inner.notes(id).await
+    }
+    async fn events(&self, id: &TaskId) -> StoreResult<Vec<HistoryEntry>> {
+        self.inner.events(id).await
+    }
+    async fn show(&self, id: &TaskId) -> StoreResult<TaskSnapshot> {
+        self.inner.show(id).await
+    }
+    async fn export(&self) -> StoreResult<ExportSnapshot> {
+        self.inner.export().await
+    }
+    async fn archivable_events(
+        &self,
+        now: Timestamp,
+        limit: NonZeroU32,
+    ) -> StoreResult<ArchivableEvents> {
+        self.inner.archivable_events(now, limit).await
+    }
+    async fn delete_archived_events(&self, now: Timestamp, ids: &[EventId]) -> StoreResult<u64> {
+        self.inner.delete_archived_events(now, ids).await
+    }
+    async fn create_task(
+        &self,
+        ctx: &WriteContext,
+        task: NewTask,
+        respond: Respond<'_, Task>,
+    ) -> StoreResult<Written<Task>> {
+        self.inner.create_task(ctx, task, respond).await
+    }
+    async fn edit_task(
+        &self,
+        ctx: &WriteContext,
+        id: &TaskId,
+        patch: TaskPatch,
+        guard: EditGuard,
+        respond: Respond<'_, Task>,
+    ) -> StoreResult<Written<Task>> {
+        self.inner.edit_task(ctx, id, patch, guard, respond).await
+    }
+    async fn link(
+        &self,
+        ctx: &WriteContext,
+        link: Link,
+        respond: Respond<'_, Link>,
+    ) -> StoreResult<Written<Link>> {
+        self.inner.link(ctx, link, respond).await
+    }
+    async fn unlink(
+        &self,
+        ctx: &WriteContext,
+        link: Link,
+        respond: Respond<'_, ()>,
+    ) -> StoreResult<Written<()>> {
+        self.inner.unlink(ctx, link, respond).await
+    }
+    async fn claim(
+        &self,
+        ctx: &WriteContext,
+        request: ClaimRequest,
+        respond: Respond<'_, ClaimGranted>,
+    ) -> StoreResult<Written<ClaimGranted>> {
+        self.inner.claim(ctx, request, respond).await
+    }
+    async fn renew(
+        &self,
+        ctx: &WriteContext,
+        task: &TaskId,
+        token: &ClaimToken,
+        lease: Lease,
+        respond: Respond<'_, Renewed>,
+    ) -> StoreResult<Written<Renewed>> {
+        self.inner.renew(ctx, task, token, lease, respond).await
+    }
+    async fn release(
+        &self,
+        ctx: &WriteContext,
+        task: &TaskId,
+        token: &ClaimToken,
+        note: Option<NewNote>,
+        respond: Respond<'_, Task>,
+    ) -> StoreResult<Written<Task>> {
+        self.inner.release(ctx, task, token, note, respond).await
+    }
+    async fn close(
+        &self,
+        ctx: &WriteContext,
+        request: CloseRequest,
+        respond: Respond<'_, Task>,
+    ) -> StoreResult<Written<Task>> {
+        self.inner.close(ctx, request, respond).await
+    }
+    async fn block(
+        &self,
+        ctx: &WriteContext,
+        request: BlockRequest,
+        respond: Respond<'_, Task>,
+    ) -> StoreResult<Written<Task>> {
+        self.inner.block(ctx, request, respond).await
+    }
+    async fn unblock(
+        &self,
+        ctx: &WriteContext,
+        task: &TaskId,
+        respond: Respond<'_, Task>,
+    ) -> StoreResult<Written<Task>> {
+        self.inner.unblock(ctx, task, respond).await
+    }
+    async fn reopen(
+        &self,
+        ctx: &WriteContext,
+        task: &TaskId,
+        why: String,
+        respond: Respond<'_, Task>,
+    ) -> StoreResult<Written<Task>> {
+        self.inner.reopen(ctx, task, why, respond).await
+    }
+    async fn defer(
+        &self,
+        ctx: &WriteContext,
+        task: &TaskId,
+        until: Option<Timestamp>,
+        respond: Respond<'_, Task>,
+    ) -> StoreResult<Written<Task>> {
+        self.inner.defer(ctx, task, until, respond).await
+    }
+    async fn add_note(
+        &self,
+        ctx: &WriteContext,
+        task: &TaskId,
+        kind: NoteKind,
+        body: String,
+        respond: Respond<'_, Note>,
+    ) -> StoreResult<Written<Note>> {
+        self.inner.add_note(ctx, task, kind, body, respond).await
+    }
+    async fn expire_leases(&self, now: Timestamp) -> StoreResult<Vec<ExpiredLease>> {
+        self.inner.expire_leases(now).await
+    }
+    async fn expire_all(&self, now: Timestamp) -> StoreResult<Vec<ExpiredLease>> {
+        self.inner.expire_all(now).await
+    }
+    async fn changes_since(
+        &self,
+        since: Versionstamp,
+        limit: NonZeroU32,
+    ) -> StoreResult<Vec<ChangeSet>> {
+        self.inner.changes_since(since, limit).await
+    }
+    async fn deferrals_ended(
+        &self,
+        after: Timestamp,
+        until: Timestamp,
+    ) -> StoreResult<Vec<TaskId>> {
+        self.inner.deferrals_ended(after, until).await
+    }
+    async fn status(&self) -> StoreResult<DatabaseStatus> {
+        self.inner.status().await
+    }
+    async fn projects(&self) -> StoreResult<Vec<Project>> {
+        self.inner.projects().await
+    }
+    async fn project(&self, key: &ProjectKey) -> StoreResult<Project> {
+        self.inner.project(key).await
+    }
+    async fn project_for_repo(&self, repo: &RepoMatch) -> StoreResult<Project> {
+        self.inner.project_for_repo(repo).await
+    }
+    async fn create_project(
+        &self,
+        ctx: &WriteContext,
+        key: ProjectKey,
+        name: ProjectName,
+        respond: Respond<'_, Project>,
+    ) -> StoreResult<Written<Project>> {
+        self.inner.create_project(ctx, key, name, respond).await
+    }
+    async fn map_repo(
+        &self,
+        ctx: &WriteContext,
+        key: &ProjectKey,
+        repo: RepoMatch,
+        respond: Respond<'_, Project>,
+    ) -> StoreResult<Written<Project>> {
+        self.inner.map_repo(ctx, key, repo, respond).await
+    }
+    async fn subscribe(
+        &self,
+        ctx: &WriteContext,
+        subscription: Subscription,
+        respond: Respond<'_, Subscription>,
+    ) -> StoreResult<Written<Subscription>> {
+        self.inner.subscribe(ctx, subscription, respond).await
+    }
+    async fn unsubscribe(
+        &self,
+        ctx: &WriteContext,
+        agent: &AgentId,
+        project: Option<&ProjectKey>,
+        respond: Respond<'_, ()>,
+    ) -> StoreResult<Written<()>> {
+        self.inner.unsubscribe(ctx, agent, project, respond).await
+    }
+    async fn subscriptions(&self, now: Timestamp) -> StoreResult<Vec<Subscription>> {
+        self.inner.subscriptions(now).await
+    }
+    async fn write_notices(&self, notices: Vec<NewNotice>) -> StoreResult<Vec<Notice>> {
+        self.inner.write_notices(notices).await
+    }
+    async fn raise_notice_counter(&self, next: NoticeNumber) -> StoreResult<()> {
+        self.inner.raise_notice_counter(next).await
+    }
+    async fn inbox(&self, query: &InboxQuery) -> StoreResult<Inbox> {
+        self.inner.inbox(query).await
+    }
+    async fn mark_inbox_read(
+        &self,
+        ctx: &WriteContext,
+        through: NoticeNumber,
+        respond: Respond<'_, NoticeNumber>,
+    ) -> StoreResult<Written<NoticeNumber>> {
+        self.inner.mark_inbox_read(ctx, through, respond).await
+    }
+    async fn set_push(
+        &self,
+        ctx: &WriteContext,
+        target: Option<PushTarget>,
+        respond: Respond<'_, Option<PushTarget>>,
+    ) -> StoreResult<Written<Option<PushTarget>>> {
+        self.inner.set_push(ctx, target, respond).await
+    }
+    async fn push_target(&self, agent: &AgentId) -> StoreResult<Option<PushTarget>> {
+        self.inner.push_target(agent).await
+    }
+    async fn purge_requests(&self, before: Timestamp) -> StoreResult<u64> {
+        self.inner.purge_requests(before).await
+    }
+    async fn purge_notices(&self, before: Timestamp) -> StoreResult<u64> {
+        self.inner.purge_notices(before).await
+    }
+    async fn retire_agents(&self, before: Timestamp) -> StoreResult<Vec<AgentId>> {
+        self.inner.retire_agents(before).await
+    }
+    async fn touch_agent(&self, report: AgentReport<'_>, now: Timestamp) -> StoreResult<()> {
+        self.inner.touch_agent(report, now).await
+    }
+}
+
+// ---- The fixture --------------------------------------------------------------------
+
+fn t0() -> Timestamp {
+    "2026-12-10T12:00:00Z".parse().unwrap()
+}
+
+fn config() -> Config {
+    Config::parse(
+        r#"
+bind = "100.99.23.103:7070"
+allowed_peers = ["alans-macbook-pro"]
+machine_tokens = "/tmp/machine-tokens.toml"
+database_url = "ws://127.0.0.1:8000"
+database_user = "musterd"
+notifier_batch = "PT0.2S"
+"#,
+        std::path::Path::new("musterd.toml"),
+        None,
+    )
+    .unwrap()
+}
+
+fn rsp<T: std::fmt::Debug>(t: &T) -> StoredResponse {
+    StoredResponse {
+        status: 200,
+        content_type: "text/plain".into(),
+        body: format!("{t:?}").into_bytes(),
+    }
+}
+
+fn agent(s: &str) -> AgentId {
+    s.parse().unwrap()
+}
+
+struct Fx {
+    mem: Arc<MemStore>,
+    store: Arc<Hooked>,
+    clock: MemClock,
+    state: AppState<Hooked>,
+    dir: tempfile::TempDir,
+    keys: u64,
+    running: Option<JoinHandle<anyhow::Result<()>>>,
+}
+
+impl Drop for Fx {
+    fn drop(&mut self) {
+        if let Some(running) = self.running.take() {
+            running.abort();
+        }
+    }
+}
+
+impl Fx {
+    async fn new() -> Self {
+        let clock = MemClock::new(t0());
+        let mem = Arc::new(MemStore::new(clock.clone()));
+        let store = Arc::new(Hooked {
+            inner: Arc::clone(&mem),
+            during_scan: Mutex::new(None),
+        });
+        let now = clock.clone();
+        let state =
+            AppState::new(Arc::clone(&store), config()).with_clock(Arc::new(move || now.now()));
+        let dir = tempfile::tempdir().unwrap();
+        state.notices().set_cursor_path(dir.path().join("cursor"));
+        let mut fx = Self {
+            mem,
+            store,
+            clock,
+            state,
+            dir,
+            keys: 0,
+            running: None,
+        };
+        for key in ["uwb", "web"] {
+            let ctx = fx.ctx("mac:orch");
+            let _ = fx
+                .mem
+                .create_project(&ctx, key.parse().unwrap(), key.parse().unwrap(), &rsp)
+                .await
+                .unwrap();
+        }
+        fx
+    }
+
+    fn cursor_path(&self) -> PathBuf {
+        self.dir.path().join("cursor")
+    }
+
+    fn tick(&self) {
+        self.clock.advance(SignedDuration::from_millis(1)).unwrap();
+    }
+
+    fn ctx(&mut self, who: &str) -> WriteContext {
+        self.keys += 1;
+        let mut hash = [0_u8; 32];
+        hash[..8].copy_from_slice(&self.keys.to_be_bytes());
+        self.tick();
+        WriteContext {
+            agent: agent(who),
+            idempotency: format!("key-{}", self.keys).parse().unwrap(),
+            request_hash: RequestHash(hash),
+            now: self.clock.now(),
+        }
+    }
+
+    async fn seen(&self, who: &str) {
+        let who = agent(who);
+        self.mem
+            .touch_agent(
+                AgentReport {
+                    agent: &who,
+                    kind: AgentKind::Claude,
+                    model: None,
+                    run: None,
+                },
+                self.clock.now(),
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn task_in(
+        &mut self,
+        project: &str,
+        kind: TaskKind,
+        blocks: &[&TaskId],
+        parent: Option<&TaskId>,
+    ) -> TaskId {
+        let ctx = self.ctx("mac:orch");
+        let new = NewTask {
+            project: project.parse().unwrap(),
+            title: Title::new("a task").unwrap(),
+            body: String::new(),
+            kind,
+            priority: Priority::DEFAULT,
+            labels: BTreeSet::new(),
+            acceptance: Vec::new(),
+            files: Vec::new(),
+            blocks: blocks.iter().map(|t| (*t).clone()).collect(),
+            parent: parent.cloned(),
+        };
+        match self.mem.create_task(&ctx, new, &rsp).await.unwrap() {
+            Written::Fresh(task) => task.id,
+            Written::Replayed(r) => panic!("{r:?}"),
+        }
+    }
+
+    async fn task(&mut self) -> TaskId {
+        self.task_in("uwb", TaskKind::Task, &[], None).await
+    }
+
+    async fn watch(&mut self, who: &str, project: Option<&str>, kinds: &[NoticeKind]) {
+        let ctx = self.ctx(who);
+        let s = Subscription {
+            agent: agent(who),
+            project: project.map(|p| p.parse().unwrap()),
+            notices: Subscription::wanted(kinds.iter().copied().collect()).unwrap(),
+            expires_at: None,
+        };
+        let _ = self.mem.subscribe(&ctx, s, &rsp).await.unwrap();
+    }
+
+    async fn claim(&mut self, who: &str, task: &TaskId) -> ClaimGranted {
+        let ctx = self.ctx(who);
+        let request = ClaimRequest {
+            target: ClaimTarget::Task(task.clone()),
+            lease: Lease::new(SignedDuration::from_mins(15)).unwrap(),
+        };
+        match self.mem.claim(&ctx, request, &rsp).await.unwrap() {
+            Written::Fresh(granted) => granted,
+            Written::Replayed(r) => panic!("{r:?}"),
+        }
+    }
+
+    fn close_request(task: &TaskId, credential: Credential) -> CloseRequest {
+        CloseRequest {
+            task: task.clone(),
+            credential,
+            outcome: Outcome::Done,
+            report: None,
+        }
+    }
+
+    async fn close(&mut self, who: &str, task: &TaskId, credential: Credential) {
+        let ctx = self.ctx(who);
+        let _ = self
+            .mem
+            .close(&ctx, Self::close_request(task, credential), &rsp)
+            .await
+            .unwrap();
+    }
+
+    async fn note(&mut self, who: &str, task: &TaskId) {
+        let ctx = self.ctx(who);
+        let _ = self
+            .mem
+            .add_note(&ctx, task, NoteKind::Progress, "hello".into(), &rsp)
+            .await
+            .unwrap();
+    }
+
+    /// Starts the notifier: it takes its starting point now.
+    fn start(&mut self) {
+        let future = run(self.state.clone());
+        self.running = Some(tokio::spawn(future));
+    }
+
+    /// Stops it, as a kill would: nothing after the last await it reached runs.
+    async fn stop(&mut self) {
+        if let Some(running) = self.running.take() {
+            running.abort();
+            let _ = running.await;
+        }
+    }
+
+    async fn inbox(&self, who: &str) -> Vec<Notice> {
+        self.mem
+            .inbox(&InboxQuery {
+                agent: agent(who),
+                after: Some(NoticeNumber::NONE),
+                limit: NonZeroU32::new(100).unwrap(),
+            })
+            .await
+            .unwrap()
+            .notices
+    }
+
+    /// Waits until `who`'s inbox holds `n` notices, and a poll more to show no others come.
+    async fn settle(&self, who: &str, n: usize) -> Vec<Notice> {
+        for _ in 0..100 {
+            if self.inbox(who).await.len() >= n {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(1_200)).await;
+        self.inbox(who).await
+    }
+}
+
+fn kinds(notices: &[Notice]) -> Vec<(NoticeKind, String)> {
+    notices
+        .iter()
+        .map(|n| {
+            (
+                n.kind,
+                n.task
+                    .as_ref()
+                    .map_or_else(String::new, ToString::to_string),
+            )
+        })
+        .collect()
+}
+
+/// A start with a cursor, so no ready scan runs.
+fn with_cursor(fx: &Fx) {
+    let now = Versionstamp::at(fx.clock.now()).unwrap();
+    super::write_cursor(&fx.cursor_path(), now).unwrap();
+}
+
+// ---- Who is told --------------------------------------------------------------------
+
+/// The holder hears of another agent's note and of a forced close, which ends its notices;
+/// its own note tells it nothing. A subscriber hears of the claim only when it names
+/// `claimed`, and of the close.
+#[tokio::test]
+async fn the_holder_and_subscribers_are_told_once_each() {
+    let mut fx = Fx::new().await;
+    with_cursor(&fx);
+    let task = fx.task().await;
+    fx.watch("mac:orch", Some("uwb"), &[NoticeKind::Closed])
+        .await;
+    fx.watch("mac:claims", None, &[NoticeKind::Claimed]).await;
+    fx.watch("mac:web", Some("web"), &[NoticeKind::Closed])
+        .await;
+    fx.start();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let _ = fx.claim("mac:w1", &task).await;
+    fx.note("mac:w1", &task).await;
+    fx.note("mac:orch", &task).await;
+    fx.close("mac:orch", &task, Credential::Force).await;
+    let w1 = fx.settle("mac:w1", 2).await;
+    assert_eq!(
+        kinds(&w1),
+        [
+            (NoticeKind::NoteAdded, task.to_string()),
+            (NoticeKind::TakenBack, task.to_string())
+        ]
+    );
+    // The note came from an event, which the notice names; numbers rise.
+    assert!(w1.iter().all(|n| n.event.is_some()));
+    assert!(w1[0].number < w1[1].number);
+    assert_eq!(
+        kinds(&fx.inbox("mac:orch").await),
+        [(NoticeKind::Closed, task.to_string())]
+    );
+    assert_eq!(
+        kinds(&fx.inbox("mac:claims").await),
+        [(NoticeKind::Claimed, task.to_string())]
+    );
+    assert!(fx.inbox("mac:web").await.is_empty());
+}
+
+/// Closing a task's last blocker makes it ready: a `ready` naming the close's event.
+#[tokio::test]
+async fn closing_the_last_blocker_tells_subscribers_the_task_is_ready() {
+    let mut fx = Fx::new().await;
+    with_cursor(&fx);
+    let waiting = fx.task().await;
+    let first = fx.task_in("uwb", TaskKind::Task, &[&waiting], None).await;
+    let second = fx.task_in("uwb", TaskKind::Task, &[&waiting], None).await;
+    fx.watch("mac:orch", Some("uwb"), &[NoticeKind::Ready])
+        .await;
+    fx.start();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    fx.close("mac:orch", &first, Credential::Force).await;
+    // The blockers were created ready, and say so; `waiting` isn't, while one is open.
+    let about = |told: Vec<Notice>| {
+        told.into_iter()
+            .filter(|n| n.task.as_ref() == Some(&waiting))
+            .collect::<Vec<_>>()
+    };
+    let told = fx.settle("mac:orch", 2).await;
+    assert_eq!(told.len(), 2, "{told:?}");
+    assert!(about(told).is_empty(), "one blocker still open");
+    fx.close("mac:orch", &second, Credential::Force).await;
+    let told = about(fx.settle("mac:orch", 3).await);
+    assert_eq!(kinds(&told), [(NoticeKind::Ready, waiting.to_string())]);
+    assert_eq!(told[0].source, told[0].event.as_ref().unwrap().as_str());
+}
+
+/// A deferral that ends writes nothing, so the deferral scan finds it.
+#[tokio::test]
+async fn a_deferral_that_ends_makes_its_task_ready() {
+    let mut fx = Fx::new().await;
+    with_cursor(&fx);
+    let task = fx.task().await;
+    let until = fx.clock.now() + SignedDuration::from_secs(1);
+    let ctx = fx.ctx("mac:orch");
+    let _ = fx.mem.defer(&ctx, &task, Some(until), &rsp).await.unwrap();
+    fx.watch("mac:orch", None, &[NoticeKind::Ready]).await;
+    fx.start();
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    assert!(fx.inbox("mac:orch").await.is_empty());
+    fx.clock.set(until + SignedDuration::from_millis(1));
+    let told = fx.settle("mac:orch", 1).await;
+    assert_eq!(kinds(&told), [(NoticeKind::Ready, task.to_string())]);
+    assert_eq!(told[0].source, format!("defer:{until}"));
+    assert_eq!(told[0].event, None);
+}
+
+// ---- The ready scan at a start with no cursor ---------------------------------------
+
+/// A `ready` for each `open` task that is ready, and none for an epic, a blocked or claimed
+/// task, a deferred task or one with a deferred parent, or a task with an open blocker; none
+/// to a subscription without `ready` or for another project. The counter is raised to the
+/// clock first, and the starting point is saved as the cursor.
+#[tokio::test]
+async fn the_scan_at_a_start_with_no_cursor_announces_what_is_ready() {
+    let mut fx = Fx::new().await;
+    let ready = fx.task().await;
+    let epic = fx.task_in("uwb", TaskKind::Epic, &[], None).await;
+    let blocked = fx.task().await;
+    let ctx = fx.ctx("mac:orch");
+    let _ = fx
+        .mem
+        .block(
+            &ctx,
+            BlockRequest {
+                task: blocked.clone(),
+                credential: Credential::NoToken,
+                on: BlockedOn::Person,
+                reason: "a question".into(),
+            },
+            &rsp,
+        )
+        .await
+        .unwrap();
+    let claimed = fx.task().await;
+    let _ = fx.claim("mac:w1", &claimed).await;
+    let deferred = fx.task().await;
+    let ctx = fx.ctx("mac:orch");
+    let later = fx.clock.now() + SignedDuration::from_hours(1);
+    let _ = fx
+        .mem
+        .defer(&ctx, &deferred, Some(later), &rsp)
+        .await
+        .unwrap();
+    let parent = fx.task_in("uwb", TaskKind::Epic, &[], None).await;
+    let ctx = fx.ctx("mac:orch");
+    let _ = fx
+        .mem
+        .defer(&ctx, &parent, Some(later), &rsp)
+        .await
+        .unwrap();
+    let child = fx.task_in("uwb", TaskKind::Task, &[], Some(&parent)).await;
+    let waiting = fx.task().await;
+    let _blocker = fx.task_in("uwb", TaskKind::Task, &[&waiting], None).await;
+    let other = fx.task_in("web", TaskKind::Task, &[], None).await;
+    fx.watch("mac:uwb", Some("uwb"), &[NoticeKind::Ready]).await;
+    fx.watch("mac:all", None, &[]).await;
+    fx.watch("mac:noready", Some("uwb"), &[NoticeKind::Blocked])
+        .await;
+    fx.watch("mac:web", Some("web"), &[NoticeKind::Ready]).await;
+    let clock_ms = u64::try_from(fx.clock.now().as_millisecond()).unwrap();
+    let start = Versionstamp::at(fx.clock.now()).unwrap();
+    fx.start();
+    // `_blocker` itself is ready: it waits on nothing.
+    let uwb = fx.settle("mac:uwb", 2).await;
+    let mut tasks: Vec<String> = uwb
+        .iter()
+        .map(|n| n.task.as_ref().unwrap().to_string())
+        .collect();
+    tasks.sort();
+    let mut expected = vec![ready.to_string(), _blocker.to_string()];
+    expected.sort();
+    assert_eq!(tasks, expected);
+    for n in &uwb {
+        assert_eq!(n.kind, NoticeKind::Ready);
+        assert_eq!(n.event, None);
+        assert_eq!(n.source, "rev:1");
+        assert!(n.number.get() >= clock_ms, "{} < {clock_ms}", n.number);
+    }
+    let mut all: Vec<String> = fx
+        .inbox("mac:all")
+        .await
+        .iter()
+        .map(|n| n.task.as_ref().unwrap().to_string())
+        .collect();
+    all.sort();
+    let mut every = vec![ready.to_string(), _blocker.to_string(), other.to_string()];
+    every.sort();
+    assert_eq!(all, every);
+    assert!(fx.inbox("mac:noready").await.is_empty());
+    assert_eq!(
+        kinds(&fx.inbox("mac:web").await),
+        [(NoticeKind::Ready, other.to_string())]
+    );
+    for not in [&epic, &blocked, &claimed, &deferred, &child, &waiting] {
+        assert!(!tasks.contains(&not.to_string()), "{not}");
+    }
+    assert_eq!(read_cursor(&fx.cursor_path()).unwrap(), Some(start));
+}
+
+/// A crash before the cursor is saved: the restart scans again, writes nothing new for the
+/// tasks that haven't changed, and writes what is outstanding.
+#[tokio::test]
+async fn a_restart_before_the_cursor_is_saved_scans_again_and_writes_only_whats_new() {
+    let mut fx = Fx::new().await;
+    let first = fx.task().await;
+    fx.watch("mac:orch", Some("uwb"), &[NoticeKind::Ready])
+        .await;
+    fx.start();
+    let told = fx.settle("mac:orch", 1).await;
+    assert_eq!(kinds(&told), [(NoticeKind::Ready, first.to_string())]);
+    fx.stop().await;
+    // The cursor is lost, as if the crash came before it was saved.
+    std::fs::remove_file(fx.cursor_path()).unwrap();
+    let second = fx.task().await;
+    fx.clock.advance(SignedDuration::from_secs(1)).unwrap();
+    fx.start();
+    let told = fx.settle("mac:orch", 2).await;
+    assert_eq!(
+        kinds(&told),
+        [
+            (NoticeKind::Ready, first.to_string()),
+            (NoticeKind::Ready, second.to_string())
+        ]
+    );
+}
+
+/// A commit made during the scan, after the scan read its task, is still found in the feed:
+/// the feed starts from the point taken before the scan.
+#[tokio::test]
+async fn a_commit_during_the_scan_is_picked_up_from_the_feed() {
+    let mut fx = Fx::new().await;
+    let waiting = fx.task().await;
+    let blocker = fx.task_in("uwb", TaskKind::Task, &[&waiting], None).await;
+    fx.watch("mac:orch", Some("uwb"), &[NoticeKind::Ready])
+        .await;
+    fx.start();
+    // The close commits right after the scan's read, which saw `waiting` blocked.
+    let ctx = fx.ctx("mac:orch");
+    *fx.store.during_scan.lock().unwrap() =
+        Some((ctx, Fx::close_request(&blocker, Credential::Force)));
+    let told = fx.settle("mac:orch", 2).await;
+    let tasks: Vec<String> = told
+        .iter()
+        .map(|n| n.task.as_ref().unwrap().to_string())
+        .collect();
+    assert!(
+        tasks.contains(&blocker.to_string()),
+        "the scan's own: {told:?}"
+    );
+    assert!(tasks.contains(&waiting.to_string()), "the feed's: {told:?}");
+    let from_feed = told
+        .iter()
+        .find(|n| n.task.as_ref() == Some(&waiting))
+        .unwrap();
+    assert!(from_feed.event.is_some());
+}
+
+// ---- Lease warnings -----------------------------------------------------------------
+
+/// The reaper's scan hands `lease_expiring` to the notifier's write: once per lease end, and
+/// again for a lease renewed and left to run out again.
+#[tokio::test]
+async fn a_lease_running_out_warns_its_holder_once_per_lease_end() {
+    let mut fx = Fx::new().await;
+    with_cursor(&fx);
+    let task = fx.task().await;
+    let granted = fx.claim("mac:w1", &task).await;
+    fx.start();
+    // 15m lease, warn_before 5m: at 10m01s left 4m59s.
+    fx.clock.advance(SignedDuration::from_secs(601)).unwrap();
+    let state = fx.state.clone();
+    assert_eq!(
+        crate::reaper::warn_leases(&state, fx.clock.now())
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        crate::reaper::warn_leases(&state, fx.clock.now())
+            .await
+            .unwrap(),
+        1
+    );
+    let told = fx.settle("mac:w1", 1).await;
+    assert_eq!(
+        kinds(&told),
+        [(NoticeKind::LeaseExpiring, task.to_string())]
+    );
+    assert_eq!(told[0].source, granted.lease_until.to_string());
+    // Renewed, then left to run out again.
+    let ctx = fx.ctx("mac:w1");
+    let _ = fx
+        .mem
+        .renew(
+            &ctx,
+            &task,
+            &granted.token,
+            Lease::new(SignedDuration::from_mins(15)).unwrap(),
+            &rsp,
+        )
+        .await
+        .unwrap();
+    fx.clock.advance(SignedDuration::from_secs(601)).unwrap();
+    let _ = crate::reaper::warn_leases(&state, fx.clock.now())
+        .await
+        .unwrap();
+    let told = fx.settle("mac:w1", 2).await;
+    assert_eq!(told.len(), 2);
+    assert_ne!(told[0].source, told[1].source);
+}
+
+// ---- The inbox's long poll ----------------------------------------------------------
+
+#[tokio::test]
+async fn a_long_poll_answers_when_a_notice_is_written() {
+    let mut fx = Fx::new().await;
+    with_cursor(&fx);
+    let task = fx.task().await;
+    let _ = fx.claim("mac:w1", &task).await;
+    fx.start();
+    let state = fx.state.clone();
+    let wait = tokio::spawn(async move {
+        let started = std::time::Instant::now();
+        let inbox =
+            crate::inbox::read(&state, &agent("mac:w1"), None, Some("30s".parse().unwrap()))
+                .await
+                .unwrap();
+        (inbox, started.elapsed())
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    fx.note("mac:orch", &task).await;
+    let (inbox, took) = wait.await.unwrap();
+    assert_eq!(
+        kinds(&inbox.notices),
+        [(NoticeKind::NoteAdded, task.to_string())]
+    );
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    // With nothing to answer, the wait runs out and answers nothing.
+    let started = std::time::Instant::now();
+    let after = inbox.notices[0].number;
+    let empty = crate::inbox::read(
+        &fx.state,
+        &agent("mac:w1"),
+        Some(after),
+        Some("1s".parse().unwrap()),
+    )
+    .await
+    .unwrap();
+    assert!(empty.notices.is_empty());
+    assert!(started.elapsed() >= Duration::from_secs(1));
+}
+
+// ---- Pushes and the cursor ----------------------------------------------------------
+
+/// Notices for one recipient within the window are one push; the cursor is saved past what
+/// was delivered once the push has finished.
+#[tokio::test]
+async fn a_batch_is_one_push_per_recipient_and_the_cursor_follows() {
+    let mut fx = Fx::new().await;
+    with_cursor(&fx);
+    let calls = fx.dir.path().join("calls");
+    let program = fx.dir.path().join("rex-agent");
+    muster_testkit::script::write_executable(
+        &program,
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n==\\n' \"$3\" >> '{}'\n",
+            calls.display()
+        ),
+    );
+    fx.state.notices().set_rex_program(program.into_os_string());
+    let task = fx.task().await;
+    let _ = fx.claim("mac:w1", &task).await;
+    fx.seen("mac:w1").await;
+    let ctx = fx.ctx("mac:w1");
+    let _ = fx
+        .mem
+        .set_push(&ctx, Some(PushTarget::Rex), &rsp)
+        .await
+        .unwrap();
+    fx.start();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    fx.note("mac:orch", &task).await;
+    fx.note("mac:a2", &task).await;
+    let told = fx.settle("mac:w1", 2).await;
+    assert_eq!(told.len(), 2);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let pushed = std::fs::read_to_string(&calls).unwrap();
+    assert_eq!(
+        pushed,
+        format!(
+            "[muster #{}] {task}: another agent added a note\n\
+             [muster #{}] {task}: another agent added a note\n==\n",
+            told[0].number, told[1].number
+        )
+    );
+    let cursor = read_cursor(&fx.cursor_path()).unwrap().unwrap();
+    let newest = fx
+        .mem
+        .changes_since(Versionstamp::ZERO, NonZeroU32::new(1000).unwrap())
+        .await
+        .unwrap()
+        .last()
+        .unwrap()
+        .versionstamp;
+    assert_eq!(Some(cursor), newest.next());
+}

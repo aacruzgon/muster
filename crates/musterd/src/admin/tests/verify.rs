@@ -5,8 +5,9 @@ use std::path::Path;
 
 use jiff::{SignedDuration, Timestamp};
 use muster_core::{
-    AgentKind, BlockedOn, Credential, ExitCode, Lease, Link, LinkKind, NoteKind, NoticeKind,
-    Outcome, ProjectKey, RepoMatch, Subscription, TaskId,
+    AgentKind, BlockedOn, Credential, ExitCode, HealthChange, HealthLevel, Lease, Link, LinkKind,
+    NewNotice, NoteKind, NoticeKind, Outcome, ProjectKey, PushTarget, RepoMatch, Subscription,
+    TaskId,
 };
 use muster_store::{
     AgentReport, BlockRequest, ClaimRequest, ClaimTarget, CloseRequest, Store, SurrealStore,
@@ -29,6 +30,60 @@ pub(super) async fn everything(store: &SurrealStore) {
     let tasks = tasks_in_every_state(store, &uwb).await;
     edges(store, &tasks).await;
     subscriptions_and_agents(store, &uwb).await;
+    notices(store, &tasks.child).await;
+}
+
+/// A notice about a task and a `health` notice, one read, and a push target (R4).
+async fn notices(store: &SurrealStore, task: &TaskId) {
+    let at = Timestamp::now();
+    let orch = agent("mac:orch");
+    let report = AgentReport {
+        agent: &orch,
+        kind: AgentKind::Human,
+        model: None,
+        run: None,
+    };
+    store.touch_agent(report, at).await.unwrap();
+    let written = store
+        .write_notices(vec![
+            NewNotice {
+                agent: agent("mac:orch"),
+                kind: NoticeKind::Ready,
+                task: Some(task.clone()),
+                event: None,
+                source: "rev:1".into(),
+                created_at: at,
+                health: None,
+            },
+            NewNotice {
+                agent: agent("mac:orch"),
+                kind: NoticeKind::Health,
+                task: None,
+                event: None,
+                source: "notifier_lag@t".into(),
+                created_at: at,
+                health: Some(HealthChange {
+                    check: "notifier_lag".into(),
+                    level: HealthLevel::Warn,
+                    was: HealthLevel::Ok,
+                    detail: "p95 22 s".into(),
+                }),
+            },
+        ])
+        .await
+        .unwrap();
+    fresh(
+        store
+            .mark_inbox_read(&by("mac:orch"), written[0].number, &answered)
+            .await
+            .unwrap(),
+    );
+    fresh(
+        store
+            .set_push(&by("mac:orch"), Some(PushTarget::Rex), &answered)
+            .await
+            .unwrap(),
+    );
 }
 
 /// Two projects, the first mapped by a remote and by a path.
@@ -515,7 +570,7 @@ fn bad_rows() -> Vec<Bad> {
             "subscription",
             "notices.*",
             "subscription:bad",
-            "address: 'mac:a', notices: {'ready', 'opened'}".to_owned(),
+            "agent: 'mac:a', notices: {'ready', 'opened'}".to_owned(),
         ),
         (
             "request",
@@ -539,7 +594,7 @@ fn bad_rows() -> Vec<Bad> {
             "agent",
             "kind",
             "agent:odd",
-            format!("kind: 'robot', first_seen: {time}, last_seen: {time}"),
+            format!("kind: 'robot', first_seen: {time}, last_seen: {time}, inbox_read: 0"),
         ),
         ("counter", "n", "counter:odd", "n: 'many'".to_owned()),
     ]
@@ -656,7 +711,7 @@ async fn a_missing_table_and_a_missing_migration_record_are_findings() {
     assert_eq!(
         ran.out,
         "verify: table counter is missing\n\
-         verify: the database records no schema migration, the manifest 3\n"
+         verify: the database records no schema migration, the manifest 4\n"
     );
     assert!(ran.result.is_err());
 }
@@ -669,7 +724,7 @@ async fn a_manifest_of_another_schema_cant_be_checked() {
     let manifest = rig.dir.path().join("newer.json");
     std::fs::write(
         &manifest,
-        json!({"schema_version": 4, "tasks": 0, "events": 0}).to_string(),
+        json!({"schema_version": 5, "tasks": 0, "events": 0}).to_string(),
     )
     .unwrap();
     let error = rig.run(verify(&manifest)).await.err();
@@ -678,7 +733,7 @@ async fn a_manifest_of_another_schema_cant_be_checked() {
         "{error}"
     );
     assert_eq!(error.exit_code(), ExitCode::BadInput);
-    assert!(chain(error).contains("schema 3"));
+    assert!(chain(error).contains("schema 4"));
 }
 
 #[tokio::test]
@@ -707,7 +762,7 @@ async fn an_older_manifest_is_not_verified_and_returns_exit_7_before_connecting(
         shown.contains("not verified: skipped older schema 0"),
         "{shown}"
     );
-    assert!(shown.contains("this binary checks schema 3"), "{shown}");
+    assert!(shown.contains("this binary checks schema 4"), "{shown}");
 }
 
 /// A renewal that extends a lease, and a blocker's or a parent's change, bump a task's

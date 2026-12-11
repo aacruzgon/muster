@@ -1,20 +1,781 @@
-//! The notifier: the change feed read with its overlap and the set of delivered stamps, the
-//! cursor in the state directory, batching (a `muster-core` rule), the "became ready" scan,
-//! and the notices sent with `rex-agent tell`: task R4, Phase 3 (docs/roadmap.md). R4 fills
-//! this file and `stream.rs`.
+//! The notifier (docs/notices.md, ADR 0004 and 0006): task R4.
+//!
+//! It follows the change feed ([`Store::changes_since`]) every [`POLL`], from [`OVERLAP`]
+//! before the newest stamp it has seen, and drops the stamps it already delivered, from a
+//! set it bounds to the overlap. For each new change set it works out who is told
+//! ([`muster_core::event_notices`]: the holder of the claim each commit began with, and the
+//! subscribers), and which tasks it left ready, and writes the notices into the inboxes
+//! ([`Store::write_notices`], at most [`WRITE_BATCH`] a transaction, each written once). The
+//! notices written wait per recipient for the batch window ([`muster_core::PushBatch`],
+//! `notifier_batch`, 5 seconds) and are then pushed to each recipient's target at once
+//! ([`crate::push`]); the cursor, the newest stamp delivered plus one, is saved in its file
+//! once those pushes have finished or timed out.
+//!
+//! Besides the feed, the same write takes:
+//!
+//! - the deferral scan, on each poll: tasks whose deferral ended since the last
+//!   ([`Store::deferrals_ended`]), a `ready` each if they are ready;
+//! - the reaper's `lease_expiring` notices and anything else sent through [`Hub::submit`];
+//! - the scan at a start with no cursor ([`ready_scan`]): before it follows the feed, a
+//!   notifier that finds no cursor takes its starting point from the clock, raises
+//!   `counter:notices` to the clock, and writes a `ready` for each task that is ready then
+//!   (docs/notices.md, "The ready scan at a start with no cursor").
+//!
+//! [`run`] takes its starting point when it is called, before its future is first polled, so
+//! [`crate::serve_with_store`], which calls it before anything is served, has it before
+//! `musterd` accepts a write.
 
-use muster_store::Store;
+use core::future::Future;
+use core::num::NonZeroU32;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use anyhow::Context;
+use jiff::{SignedDuration, Timestamp};
+use muster_core::{
+    AgentId, EventFacts, EventVerb, HistoryEntry, LinkKind, NewNotice, NoticeKind, NoticeNumber,
+    PushBatch, Readiness, ReadinessFacts, Status, Subscription, Task, TaskId, Versionstamp, assess,
+    deferral_source, event_notices, event_source, ready_notices, revision_source,
+    snapshot_blocked_on, snapshot_holder,
+};
+use muster_store::{ChangeSet, ReadyQuery, Store, StoreResult};
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinSet;
 
 use crate::AppState;
+use crate::push::{Outgoing, PUSH_TIMEOUT, Pusher, urgent};
 
-/// The notifier, beside the reaper: R4. [`crate::serve_with_store`] runs it beside the API
-/// from the start, and drops it when the API stops, so every `await` in it must be safe to
-/// stop at. It never returns while the server runs: if it does, with an error or without,
-/// the server stops too.
+/// How often the notifier reads the change feed.
+pub const POLL: Duration = Duration::from_secs(1);
+
+/// How far before the newest stamp it has seen each read starts again (ADR 0004).
+pub const OVERLAP: SignedDuration = SignedDuration::from_secs(5);
+
+/// The change sets one read of the feed asks for (ADR 0004's default page).
+pub const PAGE: NonZeroU32 = NonZeroU32::new(100).expect("not zero");
+
+/// The most notices one transaction writes.
+pub const WRITE_BATCH: usize = 100;
+
+/// How many ready tasks the scan at a start with no cursor writes notices for at a time.
+pub const SCAN_PAGE: usize = 50;
+
+/// What the notifier shares with the requests and the reaper.
+#[derive(Debug)]
+pub struct Hub {
+    written: watch::Sender<u64>,
+    submit: mpsc::UnboundedSender<Vec<NewNotice>>,
+    submitted: Mutex<Option<mpsc::UnboundedReceiver<Vec<NewNotice>>>>,
+    settings: Mutex<Settings>,
+}
+
+/// Where the notifier keeps its cursor and what it runs for `rex`, which tests replace.
+#[derive(Debug, Clone)]
+struct Settings {
+    cursor: Option<PathBuf>,
+    rex_program: OsString,
+    push_timeout: Duration,
+}
+
+impl Default for Hub {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Hub {
+    /// A hub with the default settings: the cursor where the configuration says
+    /// (`notifier_cursor`), and `rex-agent` from `PATH`.
+    pub fn new() -> Self {
+        let (submit, submitted) = mpsc::unbounded_channel();
+        Self {
+            written: watch::Sender::new(0),
+            submit,
+            submitted: Mutex::new(Some(submitted)),
+            settings: Mutex::new(Settings {
+                cursor: None,
+                rex_program: OsString::from("rex-agent"),
+                push_timeout: PUSH_TIMEOUT,
+            }),
+        }
+    }
+
+    fn settings(&self) -> Settings {
+        self.settings
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Keeps the cursor at `path` instead of under `$HOME`.
+    pub fn set_cursor_path(&self, path: PathBuf) {
+        self.settings
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .cursor = Some(path);
+    }
+
+    /// Runs `program` for the `rex` adapter instead of `rex-agent`.
+    pub fn set_rex_program(&self, program: impl Into<OsString>) {
+        self.settings
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .rex_program = program.into();
+    }
+
+    /// Gives each push `timeout` instead of [`PUSH_TIMEOUT`].
+    pub fn set_push_timeout(&self, timeout: Duration) {
+        self.settings
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push_timeout = timeout;
+    }
+
+    /// Wakes when the notifier writes notices: what the inbox's long poll waits on.
+    pub fn watch(&self) -> watch::Receiver<u64> {
+        self.written.subscribe()
+    }
+
+    /// Hands notices to the notifier's write, as the reaper's `lease_expiring` scan does.
+    /// They are written and pushed like the feed's; dropped, and logged, only if the
+    /// notifier has stopped, which stops the server.
+    pub fn submit(&self, notices: Vec<NewNotice>) {
+        if !notices.is_empty() && self.submit.send(notices).is_err() {
+            tracing::warn!("the notifier has stopped; notices dropped");
+        }
+    }
+
+    fn wake(&self) {
+        self.written.send_modify(|n| *n = n.wrapping_add(1));
+    }
+}
+
+// ---- The cursor ---------------------------------------------------------------------
+
+/// The cursor's path: the hub's, or the configuration's `notifier_cursor`.
+fn cursor_path(settings: &Settings, config: &crate::config::Config) -> anyhow::Result<PathBuf> {
+    if let Some(path) = &settings.cursor {
+        return Ok(path.clone());
+    }
+    config.notifier_cursor.clone().context(
+        "no home directory to keep the notifier's cursor in: set notifier_cursor in musterd.toml",
+    )
+}
+
+/// The saved cursor: `None` when there is no file. A file that holds anything but a stamp
+/// is an error, never read as no cursor: a mistake there must not re-run the ready scan
+/// quietly.
 ///
 /// # Errors
-/// Until it is built, never: it waits until the server stops.
-pub async fn run<S: Store + 'static>(state: AppState<S>) -> anyhow::Result<()> {
-    let _ = state;
-    std::future::pending().await
+/// When the file can't be read or doesn't hold a stamp.
+pub fn read_cursor(path: &Path) -> anyhow::Result<Option<Versionstamp>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => {
+            let raw: u64 = text
+                .trim()
+                .parse()
+                .with_context(|| format!("the notifier cursor {} isn't a stamp", path.display()))?;
+            Ok(Some(Versionstamp::from_raw(raw)))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("can't read {}", path.display())),
+    }
 }
+
+/// Saves the cursor: written to a file beside it, then renamed over it.
+///
+/// # Errors
+/// When the file can't be written.
+pub fn write_cursor(path: &Path, cursor: Versionstamp) -> anyhow::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("can't create {}", dir.display()))?;
+    }
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".new");
+    let tmp = PathBuf::from(tmp);
+    std::fs::write(&tmp, format!("{}\n", cursor.get()))
+        .with_context(|| format!("can't write {}", tmp.display()))?;
+    std::fs::rename(&tmp, path).with_context(|| format!("can't save {}", path.display()))
+}
+
+/// Where the notifier starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Start {
+    /// From a saved cursor, reading from the overlap before it.
+    Cursor(Versionstamp),
+    /// With no cursor: from the clock, after the ready scan (taken at `at`).
+    NoCursor {
+        /// The feed's starting point, `Versionstamp::at(at)`.
+        from: Versionstamp,
+        /// When it was taken.
+        at: Timestamp,
+    },
+}
+
+/// The notifier, beside the reaper. It takes its starting point now, from the cursor file or
+/// the clock, and runs when polled; [`crate::serve_with_store`] calls it before anything is
+/// served and drops it when the API stops. Every `await` in it is safe to stop at: the
+/// cursor is saved only after what it covers was written and pushed, so a stop repeats at
+/// most the last batch and the overlap, which the inbox writes once.
+///
+/// # Errors
+/// When the cursor can't be read or saved, or the HTTP client can't be built; the server
+/// stops with it.
+pub fn run<S: Store + 'static>(
+    state: AppState<S>,
+) -> impl Future<Output = anyhow::Result<()>> + Send {
+    let settings = state.notices().settings();
+    let start = cursor_path(&settings, state.config()).and_then(|path| {
+        let start = match read_cursor(&path)? {
+            Some(cursor) => Start::Cursor(cursor),
+            None => {
+                let at = state.now();
+                Start::NoCursor {
+                    from: Versionstamp::at(at).unwrap_or(Versionstamp::ZERO),
+                    at,
+                }
+            }
+        };
+        Ok((path, start))
+    });
+    async move {
+        let (path, start) = start?;
+        let pusher = Pusher::new(
+            state.config().push.webhook.clone(),
+            settings.rex_program.clone(),
+            settings.push_timeout,
+        )?;
+        let mut notifier = Notifier::new(state, Arc::new(pusher), path, start);
+        notifier.run(start).await
+    }
+}
+
+// ---- The loop -----------------------------------------------------------------------
+
+struct Notifier<S> {
+    state: AppState<S>,
+    pusher: Arc<Pusher>,
+    cursor_path: PathBuf,
+    /// Where the first read starts: the overlap before the cursor, or the clock.
+    first: Versionstamp,
+    newest: Option<Versionstamp>,
+    delivered: BTreeSet<Versionstamp>,
+    /// The deferral scan's last instant.
+    deferrals_since: Timestamp,
+    batch: PushBatch<Outgoing>,
+    /// The cursor the pushes in flight cover, saved when they finish.
+    pushing: JoinSet<Option<Versionstamp>>,
+    saved: Option<Versionstamp>,
+}
+
+impl<S: Store + 'static> Notifier<S> {
+    fn new(state: AppState<S>, pusher: Arc<Pusher>, cursor_path: PathBuf, start: Start) -> Self {
+        let (first, deferrals_since, saved) = match start {
+            Start::Cursor(cursor) => {
+                let first = cursor.saturating_sub(OVERLAP);
+                let since = Timestamp::from_millisecond(
+                    i64::try_from(first.unix_millis()).unwrap_or(i64::MAX),
+                )
+                .unwrap_or(Timestamp::UNIX_EPOCH);
+                (first, since, Some(cursor))
+            }
+            Start::NoCursor { from, at } => (from, at, None),
+        };
+        let window = state.config().notifier_batch;
+        Self {
+            state,
+            pusher,
+            cursor_path,
+            first,
+            newest: None,
+            delivered: BTreeSet::new(),
+            deferrals_since,
+            batch: PushBatch::new(window),
+            pushing: JoinSet::new(),
+            saved,
+        }
+    }
+
+    async fn run(&mut self, start: Start) -> anyhow::Result<()> {
+        let mut submitted = Submitted::take(Arc::clone(self.state.notices()))?;
+        if let Start::NoCursor { from, at } = start {
+            self.no_cursor_start(from, at).await?;
+        }
+        let mut tick = tokio::time::interval(POLL);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {
+                    if let Err(error) = self.poll().await {
+                        tracing::warn!(%error, "the notifier's read failed; the next poll tries again");
+                    }
+                }
+                Some(notices) = submitted.recv() => {
+                    let items = notices.into_iter().map(|n| (n, None)).collect();
+                    if let Err(error) = self.deliver(items).await {
+                        tracing::warn!(%error, "the notifier couldn't write submitted notices");
+                    }
+                }
+                Some(done) = self.pushing.join_next(), if !self.pushing.is_empty() => {
+                    if let Ok(Some(cursor)) = done {
+                        self.save(cursor)?;
+                    }
+                }
+            }
+            self.flush_if_due()?;
+        }
+    }
+
+    /// The start with no cursor: the counter raised to the clock, the ready scan, and the
+    /// starting point saved as the cursor once the scan's pushes are done.
+    async fn no_cursor_start(&mut self, from: Versionstamp, at: Timestamp) -> anyhow::Result<()> {
+        let millis = u64::try_from(at.as_millisecond()).unwrap_or(0);
+        loop {
+            match self.scan(millis, at).await {
+                Ok(()) => break,
+                Err(error) => {
+                    tracing::warn!(%error, "the ready scan at a start with no cursor failed; trying again");
+                    tokio::time::sleep(POLL).await;
+                }
+            }
+        }
+        self.flush().await;
+        while let Some(done) = self.pushing.join_next().await {
+            let _ = done;
+        }
+        self.save(from)?;
+        tracing::info!(
+            cursor = from.get(),
+            "the notifier started with no cursor, from the clock"
+        );
+        Ok(())
+    }
+
+    async fn scan(&mut self, millis: u64, at: Timestamp) -> StoreResult<()> {
+        let store = self.state.store();
+        store
+            .raise_notice_counter(NoticeNumber::new(millis))
+            .await?;
+        let subscriptions = store.subscriptions(at).await?;
+        let ready = ready_scan(store, at).await?;
+        for page in ready.chunks(SCAN_PAGE) {
+            let notices: Vec<(NewNotice, Option<&HistoryEntry>)> = page
+                .iter()
+                .flat_map(|task| {
+                    ready_notices(
+                        &task.id,
+                        None,
+                        &revision_source(task.rev),
+                        &subscriptions,
+                        at,
+                    )
+                })
+                .map(|n| (n, None))
+                .collect();
+            self.deliver(notices).await?;
+        }
+        Ok(())
+    }
+
+    /// One read of the feed, from the overlap before the newest stamp seen, and the deferral
+    /// scan.
+    async fn poll(&mut self) -> StoreResult<()> {
+        let now = self.state.now();
+        let mut since = self
+            .newest
+            .map_or(self.first, |newest| newest.saturating_sub(OVERLAP));
+        let mut fresh: Vec<ChangeSet> = Vec::new();
+        loop {
+            let page = self.state.store().changes_since(since, PAGE).await?;
+            let full = page.len() >= usize::try_from(PAGE.get()).unwrap_or(usize::MAX);
+            let last = page.last().map(|set| set.versionstamp);
+            fresh.extend(
+                page.into_iter()
+                    .filter(|set| !self.delivered.contains(&set.versionstamp)),
+            );
+            match last.and_then(Versionstamp::next) {
+                Some(next) if full => since = next,
+                _ => break,
+            }
+        }
+        if !fresh.is_empty() {
+            let subscriptions = self.state.store().subscriptions(now).await?;
+            for set in &fresh {
+                let notices =
+                    changeset_notices(self.state.store(), set, &subscriptions, now).await?;
+                self.deliver(notices).await?;
+                self.delivered.insert(set.versionstamp);
+                self.newest = Some(
+                    self.newest
+                        .map_or(set.versionstamp, |n| n.max(set.versionstamp)),
+                );
+            }
+        }
+        if let Some(newest) = self.newest {
+            let floor = newest.saturating_sub(OVERLAP);
+            self.delivered.retain(|stamp| *stamp >= floor);
+        }
+        self.deferral_scan(now).await
+    }
+
+    async fn deferral_scan(&mut self, now: Timestamp) -> StoreResult<()> {
+        if now <= self.deferrals_since {
+            return Ok(());
+        }
+        let ended = self
+            .state
+            .store()
+            .deferrals_ended(self.deferrals_since, now)
+            .await?;
+        if !ended.is_empty() {
+            let subscriptions = self.state.store().subscriptions(now).await?;
+            let mut notices = Vec::new();
+            for id in ended {
+                let Some((task, parent_defer)) = ready_task(self.state.store(), &id, now).await?
+                else {
+                    continue;
+                };
+                let end = [task.defer_until, parent_defer]
+                    .into_iter()
+                    .flatten()
+                    .filter(|t| *t <= now)
+                    .max()
+                    .unwrap_or(now);
+                for n in ready_notices(&id, None, &deferral_source(end), &subscriptions, now) {
+                    notices.push((n, None));
+                }
+            }
+            self.deliver(notices).await?;
+        }
+        self.deferrals_since = now;
+        Ok(())
+    }
+
+    /// The notifier's write: the notices into their inboxes, at most [`WRITE_BATCH`] a
+    /// transaction, then the requests waiting on an inbox woken and each notice written now
+    /// added to its recipient's push batch.
+    async fn deliver(
+        &mut self,
+        notices: Vec<(NewNotice, Option<&HistoryEntry>)>,
+    ) -> StoreResult<()> {
+        if notices.is_empty() {
+            return Ok(());
+        }
+        // Urgency is the notice's and its source event's (a block's `after`).
+        let mut blocked_on = HashMap::new();
+        for (notice, entry) in &notices {
+            if let Some(entry) = entry {
+                blocked_on.insert(key(notice), snapshot_blocked_on(entry.after.as_ref()));
+            }
+        }
+        let new: Vec<NewNotice> = notices.into_iter().map(|(n, _)| n).collect();
+        // The batch window is the process's own time, not a moment anything records.
+        let now = Timestamp::now();
+        for chunk in new.chunks(WRITE_BATCH) {
+            let written = self.state.store().write_notices(chunk.to_vec()).await?;
+            if written.is_empty() {
+                continue;
+            }
+            self.state
+                .metrics()
+                .notices_written(written.iter().map(|n| n.kind.as_str()));
+            self.state.notices().wake();
+            for notice in written {
+                let on = blocked_on
+                    .get(&(
+                        notice.agent.clone(),
+                        notice.kind,
+                        notice.task.clone(),
+                        notice.source.clone(),
+                    ))
+                    .copied()
+                    .flatten();
+                let item = Outgoing {
+                    urgent: urgent(&notice, on),
+                    notice,
+                };
+                self.batch.add(item.notice.agent.clone(), item, now);
+            }
+        }
+        Ok(())
+    }
+
+    /// Pushes the batch once its window has passed; with nothing waiting and nothing in
+    /// flight, saves the cursor past the newest stamp delivered.
+    fn flush_if_due(&mut self) -> anyhow::Result<()> {
+        if self.batch.due(Timestamp::now()) && self.pushing.is_empty() {
+            self.start_pushes(self.state.now());
+        } else if self.batch.is_empty() && self.pushing.is_empty() {
+            if let Some(cursor) = self.newest.and_then(Versionstamp::next) {
+                self.save(cursor)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Pushes everything waiting now.
+    async fn flush(&mut self) {
+        let now = self.state.now();
+        if !self.batch.is_empty() {
+            self.start_pushes(now);
+        }
+    }
+
+    fn start_pushes(&mut self, now: Timestamp) {
+        let batch = self.batch.take();
+        let cursor = self.newest.and_then(Versionstamp::next);
+        let state = self.state.clone();
+        let pusher = Arc::clone(&self.pusher);
+        self.pushing.spawn(async move {
+            push_all(&state, &pusher, batch, now).await;
+            cursor
+        });
+    }
+
+    fn save(&mut self, cursor: Versionstamp) -> anyhow::Result<()> {
+        if self.saved.is_some_and(|saved| saved >= cursor) {
+            return Ok(());
+        }
+        write_cursor(&self.cursor_path, cursor)?;
+        self.saved = Some(cursor);
+        Ok(())
+    }
+}
+
+/// The notifier's end of [`Hub::submit`], given back to the hub when the notifier stops, so
+/// a notifier started again on the same hub receives too.
+struct Submitted {
+    hub: Arc<Hub>,
+    receiver: Option<mpsc::UnboundedReceiver<Vec<NewNotice>>>,
+}
+
+impl Submitted {
+    fn take(hub: Arc<Hub>) -> anyhow::Result<Self> {
+        let receiver = hub
+            .submitted
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .context("a notifier is already running on this hub")?;
+        Ok(Self {
+            hub,
+            receiver: Some(receiver),
+        })
+    }
+
+    async fn recv(&mut self) -> Option<Vec<NewNotice>> {
+        match &mut self.receiver {
+            Some(receiver) => receiver.recv().await,
+            None => None,
+        }
+    }
+}
+
+impl Drop for Submitted {
+    fn drop(&mut self) {
+        if let Some(receiver) = self.receiver.take() {
+            *self
+                .hub
+                .submitted
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(receiver);
+        }
+    }
+}
+
+type NoticeKey = (AgentId, NoticeKind, Option<TaskId>, String);
+
+fn key(notice: &NewNotice) -> NoticeKey {
+    (
+        notice.agent.clone(),
+        notice.kind,
+        notice.task.clone(),
+        notice.source.clone(),
+    )
+}
+
+/// Pushes each recipient's batch to its target, all at once, each within its timeout; a
+/// recipient with no target is skipped, its notices waiting in its inbox.
+async fn push_all<S: Store + 'static>(
+    state: &AppState<S>,
+    pusher: &Arc<Pusher>,
+    batch: BTreeMap<AgentId, Vec<Outgoing>>,
+    now: Timestamp,
+) {
+    let mut pushes = JoinSet::new();
+    for (agent, items) in batch {
+        let target = match state.store().push_target(&agent).await {
+            Ok(Some(target)) => target,
+            Ok(None) => continue,
+            Err(error) => {
+                tracing::warn!(%agent, %error, "can't read the push target; the notices stay in the inbox");
+                continue;
+            }
+        };
+        let pusher = Arc::clone(pusher);
+        let metrics = Arc::clone(state.metrics());
+        pushes.spawn(async move {
+            let _ = pusher.push(&metrics, &agent, &target, &items, now).await;
+        });
+    }
+    while pushes.join_next().await.is_some() {}
+}
+
+// ---- The facts ----------------------------------------------------------------------
+
+/// A task and its parent's deferral, if the task is `open` and ready at `now`
+/// ([`muster_core::assess`] over its blockers' statuses and its parent's deferral).
+async fn ready_task<S: Store>(
+    store: &S,
+    id: &TaskId,
+    now: Timestamp,
+) -> StoreResult<Option<(Task, Option<Timestamp>)>> {
+    let task = match store.task(id).await {
+        Ok(task) => task,
+        Err(muster_store::StoreError::NotFound(_)) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if task.status() != Status::Open {
+        return Ok(None);
+    }
+    let links = store.links(id, NonZeroU32::MIN).await?;
+    let mut blockers = Vec::new();
+    let mut parent_defer = None;
+    for link in links.iter().filter(|l| l.to() == id) {
+        match link.kind() {
+            LinkKind::Blocks => blockers.push(store.task(link.from()).await?.status()),
+            LinkKind::ParentOf => parent_defer = store.task(link.from()).await?.defer_until,
+            _ => {}
+        }
+    }
+    let readiness = assess(&ReadinessFacts {
+        status: task.status(),
+        kind: task.kind,
+        claim: task.claim(),
+        blocker_statuses: &blockers,
+        defer_until: task.defer_until,
+        parent_defer_until: parent_defer,
+        now,
+    });
+    Ok(matches!(readiness, Readiness::Ready(_)).then_some((task, parent_defer)))
+}
+
+/// The `open` tasks that are ready at `now`, in id order: the scan at a start with no
+/// cursor. `Store::ready` lists exactly what [`muster_core::assess`] calls ready; an expired
+/// claim, which it also lists, isn't `open`, and is left out.
+///
+/// # Errors
+/// The store's.
+pub async fn ready_scan<S: Store>(store: &S, now: Timestamp) -> StoreResult<Vec<Task>> {
+    let query = ReadyQuery {
+        project: None,
+        labels: BTreeSet::new(),
+        limit: NonZeroU32::MAX,
+    };
+    let mut ready: Vec<Task> = store
+        .ready(&query, now)
+        .await?
+        .into_iter()
+        .filter(|t| t.status() == Status::Open)
+        .collect();
+    ready.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(ready)
+}
+
+/// The notices one change set makes, with the event each came from: each event's own
+/// ([`muster_core::event_notices`]), and a `ready` for each task a close left ready.
+async fn changeset_notices<'a, S: Store>(
+    store: &S,
+    set: &'a ChangeSet,
+    subscriptions: &[Subscription],
+    now: Timestamp,
+) -> StoreResult<Vec<(NewNotice, Option<&'a HistoryEntry>)>> {
+    let mut out = Vec::new();
+    for entry in &set.entries {
+        let Some(task) = entry.task.as_ref().map(|t| &t.id) else {
+            continue;
+        };
+        let holder = match entry.verb {
+            EventVerb::NoteAdded => commit_holder(store, set, task, &entry.id).await?,
+            _ => None,
+        };
+        let ready = match entry.verb {
+            EventVerb::Created | EventVerb::Unblocked | EventVerb::Reopened => {
+                ready_task(store, task, now).await?.is_some()
+            }
+            _ => false,
+        };
+        let facts = EventFacts {
+            entry,
+            holder: holder.as_ref(),
+            ready,
+        };
+        for notice in event_notices(&facts, subscriptions, now) {
+            out.push((notice, Some(entry)));
+        }
+        if entry.verb == EventVerb::Closed {
+            for link in store.links(task, NonZeroU32::MIN).await? {
+                if link.kind() == LinkKind::Blocks && link.from() == task {
+                    let dependant = link.to();
+                    if ready_task(store, dependant, now).await?.is_some() {
+                        for notice in ready_notices(
+                            dependant,
+                            Some(&entry.id),
+                            &event_source(&entry.id),
+                            subscriptions,
+                            now,
+                        ) {
+                            out.push((notice, Some(entry)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The holder of `task`'s claim when a commit began: from the `before` of an event of the
+/// same change set that ended the claim, or else from the task's history before `event`.
+async fn commit_holder<S: Store>(
+    store: &S,
+    set: &ChangeSet,
+    task: &TaskId,
+    event: &muster_core::EventId,
+) -> StoreResult<Option<AgentId>> {
+    let ended = set
+        .entries
+        .iter()
+        .filter(|e| e.task.as_ref().is_some_and(|t| &t.id == task))
+        .find_map(|e| snapshot_holder(e.before.as_ref()));
+    if ended.is_some() {
+        return Ok(ended);
+    }
+    // Otherwise the task's history up to the event says who held it: a claim or a revive
+    // starts a holder, an event that ends the claim ends it.
+    let events = match store.events(task).await {
+        Ok(events) => events,
+        Err(muster_store::StoreError::NotFound(_)) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut holder = None;
+    for e in &events {
+        if e.id == *event {
+            break;
+        }
+        match e.verb {
+            EventVerb::Claimed | EventVerb::Revived => holder = snapshot_holder(e.after.as_ref()),
+            EventVerb::Expired | EventVerb::Released | EventVerb::Closed | EventVerb::Blocked => {
+                holder = None;
+            }
+            _ => {}
+        }
+    }
+    Ok(holder)
+}
+
+#[cfg(test)]
+mod tests;

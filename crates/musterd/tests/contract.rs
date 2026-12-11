@@ -29,6 +29,8 @@ use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use http_body_util::BodyExt as _;
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
+use std::time::Duration;
+
 use jiff::{SignedDuration, Timestamp};
 use jsonschema::{Registry, Resource, Validator};
 use muster_store::Store as _;
@@ -54,7 +56,7 @@ const METHOD_KEYS: [&str; 9] = [
 /// below; their auth and current `Problem` responses are still validated in the active suite.
 ///
 /// Each entry is `(operationId, current_http_status, roadmap_note)`.
-const UNIMPLEMENTED_SUCCESS: [(&str, u16, &str); 8] = [
+const UNIMPLEMENTED_SUCCESS: [(&str, u16, &str); 3] = [
     (
         "graphTask",
         503,
@@ -66,15 +68,6 @@ const UNIMPLEMENTED_SUCCESS: [(&str, u16, &str); 8] = [
         "stub in routes/later.rs (roadmap Phase 4)",
     ),
     ("listEvents", 503, "stub in routes/later.rs (roadmap R4)"),
-    ("listInbox", 503, "stub in routes/later.rs (roadmap R4)"),
-    ("markInboxRead", 503, "stub in routes/later.rs (roadmap R4)"),
-    ("setPush", 503, "stub in routes/later.rs (roadmap R4)"),
-    ("clearPush", 503, "stub in routes/later.rs (roadmap R4)"),
-    (
-        "streamEvents",
-        404,
-        "placeholder in musterd::stream (roadmap R4)",
-    ),
 ];
 
 /// Valid `(http_status, problem_code, slug, title)` combinations documented in
@@ -1017,6 +1010,64 @@ impl LiveServer {
             headers: parts.headers,
             bytes,
         }
+    }
+
+    /// Sends a request for a stream that never ends, reads what it sends for two seconds,
+    /// up to the last whole event, asserts 200, and validates that against `openapi.yaml`.
+    async fn check_stream(&self, op_id: &str, req: Req, recorder: &mut CoverageRecorder) -> Reply {
+        CONTRACT.assert_request_matches_operation(op_id, &req);
+        self.advance(SignedDuration::from_millis(10));
+        let stream = TcpStream::connect(self.addr)
+            .await
+            .expect("connect to live musterd");
+        let (mut sender, conn) = http1::handshake(TokioIo::new(stream))
+            .await
+            .expect("HTTP/1.1 client handshake");
+        let conn_task = tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let mut builder = Request::builder()
+            .method(req.method)
+            .uri(&req.uri)
+            .header(header::HOST, self.addr.to_string());
+        if let Some(token) = &req.token {
+            builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        if let Some(agent) = &req.agent {
+            builder = builder.header("muster-agent", agent);
+        }
+        for (name, value) in &req.headers {
+            builder = builder.header(*name, value);
+        }
+        let response = sender
+            .send_request(builder.body(Body::empty()).unwrap())
+            .await
+            .expect("HTTP request failed");
+        let (parts, mut body) = response.into_parts();
+        let mut bytes = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while let Ok(Some(Ok(frame))) = tokio::time::timeout_at(deadline, body.frame()).await {
+            if let Ok(data) = frame.into_data() {
+                bytes.extend_from_slice(&data);
+            }
+        }
+        conn_task.abort();
+        let end = bytes
+            .windows(2)
+            .rposition(|w| w == b"\n\n")
+            .map_or(0, |at| at + 2);
+        bytes.truncate(end);
+        let reply = Reply {
+            status: parts.status,
+            headers: parts.headers,
+            bytes,
+        };
+        CONTRACT
+            .validate_response(op_id, &reply, self.expect_schema_version)
+            .unwrap_or_else(|err| panic!("{err}"));
+        assert_eq!(reply.status, StatusCode::OK, "{op_id}");
+        recorder.record(op_id, reply.status.as_u16());
+        reply
     }
 
     /// Sends a request, asserts the expected HTTP status, and validates the response against
@@ -2444,7 +2495,7 @@ async fn exercise_unimplemented_error_paths(
     // 25–29. Unimplemented Phase 2/3/4 operations: validate their auth (401) and current
     // Problem responses against `openapi.yaml`. Their `200` contract tests are separate
     // `#[ignore = "not built yet (roadmap …)"]` tests below.
-    let unimplemented_reqs: [(&str, Req, StatusCode); 8] = [
+    let unimplemented_reqs: [(&str, Req, StatusCode); 3] = [
         (
             "graphTask",
             Req::get(format!("/v1/tasks/{main_id}/graph")),
@@ -2463,35 +2514,6 @@ async fn exercise_unimplemented_error_paths(
             Req::get("/v1/events"),
             StatusCode::SERVICE_UNAVAILABLE,
         ),
-        (
-            "listInbox",
-            Req::get("/v1/inbox?after=3&wait=1s"),
-            StatusCode::SERVICE_UNAVAILABLE,
-        ),
-        (
-            "markInboxRead",
-            Req::post("/v1/inbox/read")
-                .key(srv.fresh_key())
-                .json(&json!({"through": 3})),
-            StatusCode::SERVICE_UNAVAILABLE,
-        ),
-        (
-            "setPush",
-            Req::post("/v1/push")
-                .key(srv.fresh_key())
-                .json(&json!({"target": "rex"})),
-            StatusCode::SERVICE_UNAVAILABLE,
-        ),
-        (
-            "clearPush",
-            Req::delete("/v1/push").key(srv.fresh_key()),
-            StatusCode::SERVICE_UNAVAILABLE,
-        ),
-        (
-            "streamEvents",
-            Req::get("/v1/stream"),
-            StatusCode::NOT_FOUND,
-        ),
     ];
     for (op_id, req, current_status) in unimplemented_reqs {
         srv.check(
@@ -2503,6 +2525,78 @@ async fn exercise_unimplemented_error_paths(
         .await;
         srv.check(op_id, req, current_status, Some(rec)).await;
     }
+
+    // 30–34. The inbox, the push target and the stream (R4).
+    let notices: [(&str, Req, StatusCode); 7] = [
+        (
+            "listInbox",
+            Req::get("/v1/inbox?after=0&wait=1s"),
+            StatusCode::OK,
+        ),
+        // `after` is a number and `wait` at most 60 seconds: bad input otherwise (K11's audit).
+        (
+            "listInbox",
+            Req::get("/v1/inbox?wait=61s"),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            "listInbox",
+            Req::get("/v1/inbox?after=-1"),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            "markInboxRead",
+            Req::post("/v1/inbox/read")
+                .key(srv.fresh_key())
+                .json(&json!({"through": 0})),
+            StatusCode::OK,
+        ),
+        (
+            "setPush",
+            Req::post("/v1/push")
+                .key(srv.fresh_key())
+                .json(&json!({"target": "rex"})),
+            StatusCode::OK,
+        ),
+        (
+            "setPush",
+            Req::post("/v1/push")
+                .key(srv.fresh_key())
+                .json(&json!({"target": "webhook:nowhere"})),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            "clearPush",
+            Req::delete("/v1/push").key(srv.fresh_key()),
+            StatusCode::NO_CONTENT,
+        ),
+    ];
+    for (op_id, req, status) in notices {
+        srv.check(
+            op_id,
+            req.clone().no_token(),
+            StatusCode::UNAUTHORIZED,
+            Some(rec),
+        )
+        .await;
+        srv.check(op_id, req, status, Some(rec)).await;
+    }
+    srv.check(
+        "streamEvents",
+        Req::get("/v1/stream").no_token(),
+        StatusCode::UNAUTHORIZED,
+        Some(rec),
+    )
+    .await;
+    // From the start of the feed, so the changes made above are streamed at once.
+    let streamed = srv
+        .check_stream(
+            "streamEvents",
+            Req::get("/v1/stream").header("last-event-id", "0.0"),
+            rec,
+        )
+        .await;
+    assert!(streamed.text().contains("\ndata: "), "{}", streamed.text());
 }
 
 fn assert_spec_completeness(rec: &CoverageRecorder) {
@@ -2961,18 +3055,18 @@ fn sse_stream_item_schema_and_content_schema_validate_and_reject_bad_events() {
             "at": "2026-11-24T00:00:00Z"
         }
     });
-    let sse = format!(": keepalive\n\nid: e0000000000000001\ndata: {valid_data}\n\n");
+    let sse = format!(": keepalive\n\nid: 65536.0\ndata: {valid_data}\n\n");
     let ok_reply = synthetic_reply(StatusCode::OK, "text/event-stream", sse.into_bytes());
     CONTRACT
         .validate_response("streamEvents", &ok_reply, true)
         .unwrap();
 
-    // Invalid SSE `id` (uppercase violates `^[a-z0-9]{1,64}$`) -> rejected.
-    let bad_id = format!("id: BAD-ID\ndata: {valid_data}\n\n");
+    // An event with no SSE `id` (the item's cursor, which resumes the stream) -> rejected.
+    let bad_id = format!("data: {valid_data}\n\n");
     let bad_id_reply = synthetic_reply(StatusCode::OK, "text/event-stream", bad_id.into_bytes());
     assert_rejected(
         CONTRACT.validate_response("streamEvents", &bad_id_reply, true),
-        "does not match",
+        "id",
     );
 
     // Invalid JSON inside `data` -> rejected.
@@ -3448,9 +3542,7 @@ async fn import_tasks_returns_200_import_report() {
     .await;
 }
 
-// R4 turns these cases on when it builds the inbox and push.
 #[tokio::test]
-#[ignore = "not built yet (roadmap R4)"]
 async fn list_inbox_returns_200_inbox_page() {
     let srv = LiveServer::start().await;
     srv.check("listInbox", Req::get("/v1/inbox"), StatusCode::OK, None)
@@ -3458,7 +3550,6 @@ async fn list_inbox_returns_200_inbox_page() {
 }
 
 #[tokio::test]
-#[ignore = "not built yet (roadmap R4)"]
 async fn mark_inbox_read_returns_200_inbox_position() {
     let srv = LiveServer::start().await;
     srv.check(
@@ -3473,7 +3564,6 @@ async fn mark_inbox_read_returns_200_inbox_position() {
 }
 
 #[tokio::test]
-#[ignore = "not built yet (roadmap R4)"]
 async fn set_and_clear_push_return_200_push_view_and_204() {
     let srv = LiveServer::start().await;
     srv.check(
@@ -3529,11 +3619,64 @@ async fn graph_task_returns_200_graph() {
     .await;
 }
 
-// R4 turns this case on when it builds the stream endpoint.
+/// The stream sends a change made while it is open, its SSE `id` the item's cursor; resumed
+/// from that cursor (`Last-Event-ID`), it doesn't send that event again.
 #[tokio::test]
-#[ignore = "not built yet (roadmap R4)"]
 async fn stream_events_returns_200_sse() {
     let srv = LiveServer::start().await;
-    srv.check("streamEvents", Req::get("/v1/stream"), StatusCode::OK, None)
+    srv.check(
+        "addProject",
+        Req::post("/v1/projects")
+            .key(srv.fresh_key())
+            .json(&json!({"key": "uwb", "name": "UWB"})),
+        StatusCode::CREATED,
+        None,
+    )
+    .await;
+    srv.check(
+        "createTask",
+        Req::post("/v1/tasks")
+            .key(srv.fresh_key())
+            .json(&json!({"project": "uwb", "title": "Streamed"})),
+        StatusCode::CREATED,
+        None,
+    )
+    .await;
+    let mut rec = CoverageRecorder {
+        seen: BTreeMap::new(),
+    };
+    let first = srv
+        .check_stream(
+            "streamEvents",
+            Req::get("/v1/stream").header("last-event-id", "0.0"),
+            &mut rec,
+        )
         .await;
+    let text = first.text();
+    let id = text
+        .lines()
+        .find_map(|l| l.strip_prefix("id: "))
+        .unwrap_or_else(|| panic!("{text}"))
+        .to_owned();
+    assert!(text.contains("\"verb\":\"created\""), "{text}");
+    let resumed = srv
+        .check_stream(
+            "streamEvents",
+            Req::get("/v1/stream").header("last-event-id", id.as_str()),
+            &mut rec,
+        )
+        .await;
+    assert!(
+        !resumed.text().lines().any(|l| l == format!("id: {id}")),
+        "{}",
+        resumed.text()
+    );
+    // A Last-Event-ID that isn't a cursor is bad input.
+    srv.check(
+        "streamEvents",
+        Req::get("/v1/stream").header("last-event-id", "e123"),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        None,
+    )
+    .await;
 }

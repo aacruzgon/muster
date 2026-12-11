@@ -31,7 +31,7 @@
 //! # Statuses
 //!
 //! A write that creates something (a task, an edge, a note, a project) answers `201`; a
-//! write that removes (`unlink`, `unsubscribe`, and `clearPush` once R4 builds it) answers
+//! write that removes (`unlink`, `unsubscribe` and `clearPush`) answers
 //! `204`; every other answer is `200`.
 
 use axum::Router;
@@ -48,6 +48,7 @@ mod export;
 mod later;
 mod links;
 mod meta;
+mod notices;
 mod projects;
 mod support;
 mod tasks;
@@ -101,10 +102,10 @@ fn handler<S: Store + 'static>(op: &Operation) -> MethodRouter<AppState<S>> {
         "mapRepo" => bind(op.method, projects::map_repo::<S>),
         "subscribe" => bind(op.method, projects::subscribe::<S>),
         "unsubscribe" => bind(op.method, projects::unsubscribe::<S>),
-        "listInbox" => bind(op.method, later::list_inbox),
-        "markInboxRead" => bind(op.method, later::mark_inbox_read),
-        "setPush" => bind(op.method, later::set_push),
-        "clearPush" => bind(op.method, later::clear_push),
+        "listInbox" => bind(op.method, notices::list_inbox::<S>),
+        "markInboxRead" => bind(op.method, notices::mark_inbox_read::<S>),
+        "setPush" => bind(op.method, notices::set_push::<S>),
+        "clearPush" => bind(op.method, notices::clear_push::<S>),
         "importTasks" => bind(op.method, later::import),
         "exportTasks" => bind(op.method, export::export::<S>),
         "serverStatus" => bind(op.method, meta::status::<S>),

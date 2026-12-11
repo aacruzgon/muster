@@ -4,8 +4,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use jiff::{SignedDuration, Timestamp};
-use muster_core::{Agent, AgentId, AgentKind};
-use muster_store::{AgentReport, RequestHash, Store, StoredResponse, WriteContext};
+use muster_core::{Agent, AgentId, AgentKind, NewNotice, NoticeKind};
+use muster_store::{
+    AgentReport, InboxQuery, NOTICE_RETENTION, RequestHash, Store, StoredResponse, WriteContext,
+};
 use muster_testkit::mem::{MemClock, MemStore};
 
 use super::{Cleaned, CleanupPass, REQUEST_RETENTION, clean, run};
@@ -133,6 +135,48 @@ async fn only_the_rows_past_the_retention_are_deleted() {
     fx.set(t0() + SignedDuration::from_hours(25));
     assert_eq!(fx.cleaned().await.requests, 2);
     assert_eq!(fx.store.request_count(), 1);
+}
+
+/// A notice is kept 30 days in its inbox by `musterd`'s clock, then deleted, and a notice
+/// written since stays (R4).
+#[tokio::test]
+async fn a_notice_is_kept_30_days_by_musterds_clock() {
+    let fx = Fixture::new();
+    let notice = |source: &str, at: Timestamp| NewNotice {
+        agent: "mac:w1".parse().unwrap(),
+        kind: NoticeKind::Closed,
+        task: Some("pj-1".parse().unwrap()),
+        event: None,
+        source: source.into(),
+        created_at: at,
+        health: None,
+    };
+    let young = t0() + SignedDuration::from_hours(1);
+    let _ = fx
+        .store
+        .write_notices(vec![notice("old", t0()), notice("young", young)])
+        .await
+        .unwrap();
+    let inbox = || async {
+        fx.store
+            .inbox(&InboxQuery {
+                agent: "mac:w1".parse().unwrap(),
+                after: None,
+                limit: core::num::NonZeroU32::new(100).unwrap(),
+            })
+            .await
+            .unwrap()
+            .notices
+            .len()
+    };
+    // Exactly 30 days: kept.
+    fx.set(t0() + NOTICE_RETENTION);
+    assert_eq!(fx.cleaned().await.notices, 0);
+    assert_eq!(inbox().await, 2);
+    // Past it: the old one goes, the young one stays.
+    fx.set(t0() + NOTICE_RETENTION + SignedDuration::from_millis(1));
+    assert_eq!(fx.cleaned().await.notices, 1);
+    assert_eq!(inbox().await, 1);
 }
 
 #[tokio::test]
