@@ -122,6 +122,7 @@ A small TCP proxy sits between `musterd` and SurrealDB and can delay, drop or cu
 
 - every test that runs the binary starts it with `muster_testkit::sandbox::Sandbox::command`, which sets `HOME`, `XDG_RUNTIME_DIR`, the other XDG directories and `MUSTER_TEST_ROOT` to directories under the test's temporary one;
 - `musterd`'s own tests build it with the feature `test-env`, through a dev-dependency of the crate on itself. Such a build takes `<MUSTER_TEST_ROOT>/user-run` in place of `/run/user/<uid>`, and refuses to start if the home or any runtime directory is outside `MUSTER_TEST_ROOT`, so a test that forgets the sandbox fails (`crates/musterd/tests/isolation.rs`). A release build has no such feature and reads neither;
+- the same build runs `doctor`'s host commands without `XDG_RUNTIME_DIR` or `DBUS_SESSION_BUS_ADDRESS`, so no test asks the real systemd user manager about the live unit;
 - the backup tests that run the real `musterd` (`deploy/backup/test_backup.py`) sandbox it the same way.
 
 After `cargo test`, `target/debug/musterd` is the test build; `cargo build -p musterd` puts the ordinary one back.
