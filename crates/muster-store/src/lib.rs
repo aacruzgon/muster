@@ -323,6 +323,10 @@ pub struct TaskSnapshot {
     pub events: Vec<HistoryEntry>,
 }
 
+/// How long a notice stays in its inbox: 30 days (docs/notices.md, "The inbox"), after
+/// which the reaper's cleanup deletes it ([`Store::purge_notices`]).
+pub const NOTICE_RETENTION: SignedDuration = SignedDuration::from_hours(30 * 24);
+
 /// How long events stay in the live database: 365 days (docs/backup-and-recovery.md, "Event
 /// retention").
 ///
@@ -1215,6 +1219,9 @@ pub trait Store: Send + Sync {
     /// Deletes `request` records written before `before` (24 hours ago); returns how
     /// many.
     fn purge_requests(&self, before: Timestamp) -> impl Future<Output = StoreResult<u64>> + Send;
+    /// Deletes notices created before `before` (30 days ago: [`NOTICE_RETENTION`]); returns
+    /// how many. The reaper's cleanup alone calls it (docs/notices.md, "The inbox").
+    fn purge_notices(&self, before: Timestamp) -> impl Future<Output = StoreResult<u64>> + Send;
     /// Marks retired the agents unseen since `before` (30 days ago); their rows stay.
     fn retire_agents(
         &self,

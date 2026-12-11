@@ -1,75 +1,439 @@
 //! The notices' store methods: the inbox, the read position and the push target
-//! (docs/notices.md). K11 declares them; R4 builds them here, with the `notice` table and
-//! its migration (docs/roadmap.md, Phase 3). Until then each answers
-//! [`NotImplemented`], as an unavailable store.
+//! (docs/notices.md), over the `notice` table of `0004_notices.surql` (R4).
+//!
+//! A notice is `notice:[agent, number]`, so one agent's inbox is one key range, read in number
+//! order (`notice:[$agent, $after_number]>..[$agent, ..]`, `ORDER BY id`). The numbers come from
+//! `counter:notices`, the next number to give, which only [`write_notices`] and
+//! [`raise_notice_counter`] write: both are the notifier's, so they never conflict with a
+//! request. `notice_once` makes a notice that names a task written once; [`write_notices`]
+//! looks for the repeat first, so the index is the guard of a bug, never the path of a repeat.
 
-use muster_core::{AgentId, NewNotice, Notice, NoticeNumber, PushTarget};
+use std::collections::BTreeSet;
 
-use crate::surreal::SurrealStore;
-use crate::{
-    Inbox, InboxQuery, NotImplemented, PendingTask, Respond, StoreError, StoreResult, WriteContext,
-    Written,
+use jiff::Timestamp;
+use muster_core::{
+    AgentId, EventId, HealthChange, HealthLevel, NewNotice, Notice, NoticeKind, NoticeNumber,
+    PushTarget, TaskId, TaskNumber,
 };
+use serde::{Deserialize, Serialize};
+use surrealdb::types::{Array, RecordId, SurrealValue, Value};
 
-/// R4's operation `operation`, until it lands.
-fn pending<T>(operation: &'static str) -> StoreResult<T> {
-    Err(StoreError::Unavailable(Box::new(NotImplemented {
-        task: PendingTask::R4,
-        operation,
-    })))
+use crate::commit::task_record;
+use crate::request::CountOverflow;
+use crate::surreal::{Fail, Param, Stmt, SurrealStore, to_datetime};
+use crate::{Inbox, InboxQuery, Respond, StoreError, StoreResult, WriteContext, Written};
+
+const ID: Param = Param::new("id");
+const AGENT: Param = Param::new("agent");
+const AFTER: Param = Param::new("after_number");
+const LIMIT: Param = Param::new("limit");
+const KIND: Param = Param::new("kind");
+const TASK: Param = Param::new("task");
+const EVENT: Param = Param::new("event_id");
+const SOURCE: Param = Param::new("source");
+const HEALTH: Param = Param::new("health");
+const CREATED_AT: Param = Param::new("created_at");
+const NEXT: Param = Param::new("next");
+const THROUGH: Param = Param::new("through");
+const PUSH: Param = Param::new("push");
+const BEFORE_TIME: Param = Param::new("before_time");
+
+const NEXT_NUMBER: &str = "SELECT VALUE n FROM ONLY counter:notices";
+const SET_NEXT: &str = "UPSERT counter:notices SET n = $next RETURN NONE";
+const RAISE_NEXT: &str = "UPSERT counter:notices SET n = math::max([n ?? 0, $next]) RETURN NONE";
+const REPEAT: &str = "SELECT VALUE id FROM notice \
+    WHERE agent = $agent AND kind = $kind AND task = $task AND source = $source LIMIT 1";
+const CREATE_NOTICE: &str = "CREATE $id SET agent = $agent, kind = $kind, task = $task, \
+    event = $event_id, source = $source, health = $health, created_at = $created_at RETURN NONE";
+const READ_POSITION: &str = "SELECT VALUE inbox_read FROM ONLY $id";
+const PAGE: &str = "SELECT agent, record::id(id)[1] AS number, kind, \
+    (IF task != NONE THEN record::id(task) END) AS task, \
+    (IF event != NONE THEN record::id(event) END) AS event, \
+    source, health, created_at \
+    FROM notice:[$agent, $after_number]>..[$agent, ..] ORDER BY id LIMIT $limit";
+const ADVANCE: &str = "UPDATE $id SET inbox_read = math::max([inbox_read ?? 0, $through]) \
+    RETURN VALUE inbox_read";
+const SET_PUSH: &str = "UPDATE $id SET push = $push RETURN NONE";
+const PUSH_TARGET: &str = "SELECT VALUE push FROM ONLY $id";
+const PURGE: &str = "DELETE notice WHERE created_at < $before_time RETURN VALUE id";
+
+/// A stored notice, or a stored push target, that doesn't decode: a bug, reported loudly as
+/// the source of [`StoreError::Unavailable`].
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum BadNotice {
+    /// A notice row whose fields don't fit their types.
+    #[error("a stored notice doesn't decode")]
+    Row(#[source] serde_json::Error),
+    /// A notice whose recipient isn't an agent id.
+    #[error("a stored notice's agent isn't an agent id")]
+    Agent(#[source] muster_core::IdError),
+    /// A notice whose event key isn't an event id.
+    #[error("a stored notice's event isn't an event id")]
+    Event,
+    /// A notice whose task key isn't a task id.
+    #[error("a stored notice's task isn't a task id")]
+    Task,
+    /// A stored push target that isn't `rex` or `webhook:<name>`.
+    #[error("a stored push target isn't one")]
+    Push(#[source] muster_core::PushTargetError),
+    /// `counter:notices` or a read position outside a notice number's range.
+    #[error("a stored notice number is out of range")]
+    Number,
 }
 
-/// [`crate::Store::write_notices`].
-#[expect(clippy::unused_async, reason = "R4 builds it")]
+impl From<BadNotice> for Fail {
+    fn from(e: BadNotice) -> Self {
+        Self::Store(StoreError::Unavailable(Box::new(e)))
+    }
+}
+
+/// A notice row as [`PAGE`] reads it.
+#[derive(Deserialize)]
+struct NoticeRow {
+    agent: String,
+    number: u64,
+    kind: NoticeKind,
+    task: Option<(String, u32)>,
+    event: Option<String>,
+    source: String,
+    health: Option<HealthRow>,
+    created_at: Timestamp,
+}
+
+/// A `health` notice's change, as stored.
+#[derive(Serialize, Deserialize)]
+struct HealthRow {
+    check: String,
+    level: HealthLevel,
+    was: HealthLevel,
+    detail: String,
+}
+
+impl From<&HealthChange> for HealthRow {
+    fn from(h: &HealthChange) -> Self {
+        Self {
+            check: h.check.clone(),
+            level: h.level,
+            was: h.was,
+            detail: h.detail.clone(),
+        }
+    }
+}
+
+impl NoticeRow {
+    fn decode(self) -> Result<Notice, BadNotice> {
+        let task = match self.task {
+            None => None,
+            Some((project, number)) => Some(TaskId {
+                project: project.parse().map_err(|_| BadNotice::Task)?,
+                number: core::num::NonZeroU32::new(number)
+                    .map(TaskNumber::new)
+                    .ok_or(BadNotice::Task)?,
+            }),
+        };
+        Ok(Notice {
+            agent: self.agent.parse().map_err(BadNotice::Agent)?,
+            number: NoticeNumber::new(self.number),
+            kind: self.kind,
+            task,
+            event: self
+                .event
+                .map(|key| EventId::new(key).map_err(|_| BadNotice::Event))
+                .transpose()?,
+            source: self.source,
+            health: self.health.map(|h| HealthChange {
+                check: h.check,
+                level: h.level,
+                was: h.was,
+                detail: h.detail,
+            }),
+            created_at: self.created_at,
+        })
+    }
+}
+
+/// A `health` change as the object the schema stores, or none.
+fn health_json(health: Option<&HealthChange>) -> Result<Option<serde_json::Value>, Fail> {
+    health
+        .map(|h| serde_json::to_value(HealthRow::from(h)).map_err(BadNotice::Row))
+        .transpose()
+        .map_err(Fail::from)
+}
+
+/// `notice:[agent, number]`.
+fn notice_record(agent: &AgentId, number: NoticeNumber) -> Result<RecordId, BadNotice> {
+    let number = i64::try_from(number.get()).map_err(|_| BadNotice::Number)?;
+    let key: Array = vec![Value::String(agent.to_string()), number.into_value()].into();
+    Ok(RecordId::new("notice", key))
+}
+
+/// `agent:[machine, name]`.
+fn agent_record(id: &AgentId) -> RecordId {
+    let key: Array = vec![
+        Value::String(id.machine().to_string()),
+        Value::String(id.name().to_owned()),
+    ]
+    .into();
+    RecordId::new("agent", key)
+}
+
+/// A stored count or position as a notice number: none stored is `none`.
+fn number(stored: Option<i64>, none: NoticeNumber) -> Result<NoticeNumber, BadNotice> {
+    stored.map_or(Ok(none), |n| {
+        u64::try_from(n)
+            .map(NoticeNumber::new)
+            .map_err(|_| BadNotice::Number)
+    })
+}
+
+fn as_int(n: NoticeNumber) -> Result<i64, Fail> {
+    i64::try_from(n.get()).map_err(|_| BadNotice::Number.into())
+}
+
+/// The key that makes a notice written once, `notice_once`'s fields; none for a notice that
+/// names no task, which nothing makes once.
+type Once = (AgentId, NoticeKind, TaskId, String);
+
+fn once(notice: &NewNotice) -> Option<Once> {
+    notice.task.clone().map(|task| {
+        (
+            notice.agent.clone(),
+            notice.kind,
+            task,
+            notice.source.clone(),
+        )
+    })
+}
+
+/// [`crate::Store::write_notices`]: one transaction that reads `counter:notices`, looks for
+/// each notice's repeat, creates the rest in order with the next numbers and stores the
+/// counter past the last.
 pub(crate) async fn write_notices(
-    _store: &SurrealStore,
-    _notices: Vec<NewNotice>,
+    store: &SurrealStore,
+    notices: Vec<NewNotice>,
 ) -> StoreResult<Vec<Notice>> {
-    pending("write_notices")
+    for notice in &notices {
+        notice.check()?;
+    }
+    if notices.is_empty() {
+        return Ok(Vec::new());
+    }
+    let notices = &notices;
+    store
+        .write(|tx| async move {
+            let result = async {
+                let mut res = tx.run(Stmt::new(NEXT_NUMBER)).await?;
+                let stored: Option<i64> = res.take(0)?;
+                let mut next = number(stored, NoticeNumber::FIRST)?.max(NoticeNumber::FIRST);
+                let mut seen: BTreeSet<Once> = BTreeSet::new();
+                let mut written = Vec::new();
+                for notice in notices {
+                    if let Some(key) = once(notice) {
+                        if seen.contains(&key) {
+                            continue;
+                        }
+                        let mut res = tx
+                            .run(
+                                Stmt::new(REPEAT)
+                                    .bind(AGENT, notice.agent.to_string())
+                                    .bind(KIND, notice.kind.as_str().to_owned())
+                                    .bind(TASK, task_record(&key.2))
+                                    .bind(SOURCE, notice.source.clone()),
+                            )
+                            .await?;
+                        let found: Vec<RecordId> = res.take(0)?;
+                        seen.insert(key);
+                        if !found.is_empty() {
+                            continue;
+                        }
+                    }
+                    let event = notice
+                        .event
+                        .as_ref()
+                        .map(|e| RecordId::new("event", e.as_str()));
+                    tx.run(
+                        Stmt::new(CREATE_NOTICE)
+                            .bind(ID, notice_record(&notice.agent, next)?)
+                            .bind(AGENT, notice.agent.to_string())
+                            .bind(KIND, notice.kind.as_str().to_owned())
+                            .bind(TASK, notice.task.as_ref().map(task_record))
+                            .bind(EVENT, event)
+                            .bind(SOURCE, notice.source.clone())
+                            .bind(HEALTH, health_json(notice.health.as_ref())?)
+                            .bind(CREATED_AT, to_datetime(notice.created_at)?),
+                    )
+                    .await?;
+                    written.push(notice.clone().numbered(next));
+                    next = next.next().ok_or(BadNotice::Number)?;
+                }
+                tx.run(Stmt::new(SET_NEXT).bind(NEXT, as_int(next)?))
+                    .await?;
+                Ok(written)
+            }
+            .await;
+            (tx, result)
+        })
+        .await
 }
 
 /// [`crate::Store::raise_notice_counter`].
-#[expect(clippy::unused_async, reason = "R4 builds it")]
 pub(crate) async fn raise_notice_counter(
-    _store: &SurrealStore,
-    _next: NoticeNumber,
+    store: &SurrealStore,
+    next: NoticeNumber,
 ) -> StoreResult<()> {
-    pending("raise_notice_counter")
+    store
+        .write(|tx| async move {
+            let result = async {
+                tx.run(Stmt::new(RAISE_NEXT).bind(NEXT, as_int(next)?))
+                    .await?;
+                Ok(())
+            }
+            .await;
+            (tx, result)
+        })
+        .await
 }
 
-/// [`crate::Store::inbox`].
-#[expect(clippy::unused_async, reason = "R4 builds it")]
-pub(crate) async fn inbox(_store: &SurrealStore, _query: &InboxQuery) -> StoreResult<Inbox> {
-    pending("inbox")
+/// [`crate::Store::inbox`]: the read position and one page, in one snapshot.
+pub(crate) async fn inbox(store: &SurrealStore, query: &InboxQuery) -> StoreResult<Inbox> {
+    store
+        .read(|tx| async move {
+            let result = async {
+                let mut res = tx
+                    .run(Stmt::new(READ_POSITION).bind(ID, agent_record(&query.agent)))
+                    .await?;
+                let stored: Option<i64> = res.take(0)?;
+                let read = number(stored, NoticeNumber::NONE)?;
+                let after = query.after.unwrap_or(read);
+                let mut res = tx
+                    .run(
+                        Stmt::new(PAGE)
+                            .bind(AGENT, query.agent.to_string())
+                            .bind(AFTER, as_int(after)?)
+                            .bind(LIMIT, i64::from(query.limit.get()).saturating_add(1)),
+                    )
+                    .await?;
+                let rows: Vec<serde_json::Value> = res.take(0)?;
+                let mut notices = rows
+                    .into_iter()
+                    .map(|row| {
+                        serde_json::from_value::<NoticeRow>(row)
+                            .map_err(BadNotice::Row)
+                            .and_then(NoticeRow::decode)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let limit = usize::try_from(query.limit.get()).unwrap_or(usize::MAX);
+                let more = notices.len() > limit;
+                notices.truncate(limit);
+                Ok(Inbox {
+                    notices,
+                    read,
+                    more,
+                })
+            }
+            .await;
+            (tx, result)
+        })
+        .await
 }
 
-/// [`crate::Store::mark_inbox_read`].
-#[expect(clippy::unused_async, reason = "R4 builds it")]
+/// [`crate::Store::mark_inbox_read`]. An agent the store hasn't recorded has read nothing,
+/// and its position stays there: every request records its agent first, so this is only a
+/// caller the store has never seen.
 pub(crate) async fn mark_inbox_read(
-    _store: &SurrealStore,
-    _ctx: &WriteContext,
-    _through: NoticeNumber,
-    _respond: Respond<'_, NoticeNumber>,
+    store: &SurrealStore,
+    ctx: &WriteContext,
+    through: NoticeNumber,
+    respond: Respond<'_, NoticeNumber>,
 ) -> StoreResult<Written<NoticeNumber>> {
-    pending("mark_inbox_read")
+    store
+        .write_once(ctx, respond, |tx| async move {
+            let result = async {
+                let mut res = tx.run(Stmt::new(NEXT_NUMBER)).await?;
+                let stored: Option<i64> = res.take(0)?;
+                let next = number(stored, NoticeNumber::FIRST)?.max(NoticeNumber::FIRST);
+                if through >= next {
+                    return Err(Fail::Store(StoreError::NoticeUnwritten(through)));
+                }
+                let mut res = tx
+                    .run(
+                        Stmt::new(ADVANCE)
+                            .bind(ID, agent_record(&ctx.agent))
+                            .bind(THROUGH, as_int(through)?),
+                    )
+                    .await?;
+                let read: Vec<i64> = res.take(0)?;
+                Ok(number(read.first().copied(), NoticeNumber::NONE)?)
+            }
+            .await;
+            (tx, result)
+        })
+        .await
 }
 
 /// [`crate::Store::set_push`].
-#[expect(clippy::unused_async, reason = "R4 builds it")]
 pub(crate) async fn set_push(
-    _store: &SurrealStore,
-    _ctx: &WriteContext,
-    _target: Option<PushTarget>,
-    _respond: Respond<'_, Option<PushTarget>>,
+    store: &SurrealStore,
+    ctx: &WriteContext,
+    target: Option<PushTarget>,
+    respond: Respond<'_, Option<PushTarget>>,
 ) -> StoreResult<Written<Option<PushTarget>>> {
-    pending("set_push")
+    let target = &target;
+    store
+        .write_once(ctx, respond, |tx| async move {
+            let result = async {
+                tx.run(
+                    Stmt::new(SET_PUSH)
+                        .bind(ID, agent_record(&ctx.agent))
+                        .bind(PUSH, target.as_ref().map(ToString::to_string)),
+                )
+                .await?;
+                Ok(target.clone())
+            }
+            .await;
+            (tx, result)
+        })
+        .await
 }
 
 /// [`crate::Store::push_target`].
-#[expect(clippy::unused_async, reason = "R4 builds it")]
 pub(crate) async fn push_target(
-    _store: &SurrealStore,
-    _agent: &AgentId,
+    store: &SurrealStore,
+    agent: &AgentId,
 ) -> StoreResult<Option<PushTarget>> {
-    pending("push_target")
+    store
+        .read(|tx| async move {
+            let result = async {
+                let mut res = tx
+                    .run(Stmt::new(PUSH_TARGET).bind(ID, agent_record(agent)))
+                    .await?;
+                let stored: Option<String> = res.take(0)?;
+                Ok(stored
+                    .map(|t| t.parse::<PushTarget>().map_err(BadNotice::Push))
+                    .transpose()?)
+            }
+            .await;
+            (tx, result)
+        })
+        .await
+}
+
+/// [`crate::Store::purge_notices`].
+pub(crate) async fn purge_notices(store: &SurrealStore, before: Timestamp) -> StoreResult<u64> {
+    let before = to_datetime(before).map_err(|e| StoreError::Unavailable(Box::new(e)))?;
+    let before = &before;
+    store
+        .write(|tx| async move {
+            let result = async {
+                let mut res = tx
+                    .run(Stmt::new(PURGE).bind(BEFORE_TIME, *before))
+                    .await?;
+                let deleted: Vec<Value> = res.take(0)?;
+                u64::try_from(deleted.len())
+                    .map_err(|_| Fail::Store(StoreError::Unavailable(Box::new(CountOverflow))))
+            }
+            .await;
+            (tx, result)
+        })
+        .await
 }

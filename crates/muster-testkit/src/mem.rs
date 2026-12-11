@@ -2160,6 +2160,13 @@ impl Store for MemStore {
         u64::try_from(kept - st.requests.len()).map_err(|_| Internal::Exhausted("a count").into())
     }
 
+    async fn purge_notices(&self, before: Timestamp) -> StoreResult<u64> {
+        let mut st = self.lock();
+        let kept = st.notices.len();
+        st.notices.retain(|_, n| n.created_at >= before);
+        u64::try_from(kept - st.notices.len()).map_err(|_| Internal::Exhausted("a count").into())
+    }
+
     async fn retire_agents(&self, before: Timestamp) -> StoreResult<Vec<AgentId>> {
         let now = self.clock.now();
         let mut st = self.lock();
