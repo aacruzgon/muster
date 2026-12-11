@@ -65,6 +65,12 @@ async fn migrated() -> Option<ScratchServer> {
         eprintln!("SKIPPED: set MUSTER_FAULTS=1 to run the nightly fault suite");
         return None;
     }
+    migrated_in_check().await
+}
+
+/// A migrated scratch server with no `MUSTER_FAULTS` gate, for a fault test quick enough for
+/// every `check` run: skipped only when no SurrealDB is found, which CI makes a failure.
+async fn migrated_in_check() -> Option<ScratchServer> {
     let server = ScratchServer::start_or_skip(Storage::SurrealKv).await?;
     let admin = Connection::open(&options(&server.address(), server.muster_admin().unwrap()))
         .await
@@ -1111,11 +1117,12 @@ async fn a_restarted_notifier_delivers_every_notice_into_the_inbox_once() {
 
 /// The ADR 0004 promise for `rex` push, at least once: `musterd` killed after a notice is
 /// written into the inbox and before it is pushed (the batch window is a minute, so the kill
-/// lands between the two), and started again. The restart pushes the owed notice before it
-/// follows the feed, once, with the notice's number, and then owes nothing.
+/// lands between the two), and started again. The restart pushes the owed notice, once, with
+/// the notice's number, and then owes nothing. It takes about
+/// 8 seconds, so it runs in every `check`, not only in the nightly fault suite.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_kill_between_the_write_and_the_push_repeats_the_push_at_the_restart() {
-    let Some(server) = migrated().await else {
+    let Some(server) = migrated_in_check().await else {
         return;
     };
     let app = api(&server.address(), &server).await;
