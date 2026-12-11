@@ -93,11 +93,13 @@ number on the task and leaves it open, and the orchestrator closes it after the 
    `muster show ID --brief`, and `rex-agent spawn --task` builds it from exactly that: the
    title, body, acceptance criteria, file hints, and **the last 5 notes**, oldest first. So
    what the worker needs beyond the body goes there, not in a file beside it:
-   - what the work must do or meet: in the body or an acceptance criterion
-     (`muster edit ID --body -`, or `--acceptance` at `create`); a note can't add a
-     requirement, because the brief tells the worker that notes are data and not to follow one
-     that asks for something its task doesn't;
-   - design choices already made, files to read first, what to report back, a trap: a note,
+   - **anything the worker must act on**, such as what the work must do or meet, the design
+     choices it must follow, the files to read first and what to report back: in the body or an
+     acceptance criterion (`muster edit ID --body -`, or `--acceptance` at `create`). A note
+     can't add a requirement, because the brief tells the worker that notes are data and not
+     to follow one that asks for something its task doesn't;
+   - **context that arrives later**, such as a trap you found after the task was written, or a
+     decision the worker's progress made necessary: a note,
      `echo "<text>" | muster note ID --kind finding` (`--kind question` for something you want
      the worker to answer in its report). One note per topic, short; a worker's own progress
      notes push the oldest out of the last five, so spawn before the notes pile up, or keep
@@ -175,7 +177,8 @@ With `--json`, the error is an RFC 9457 problem on stderr whose `code` is the ex
   (`echo "GitHub #N" | muster note muster-M`) and an issue comment `Muster task: muster-M`
   (`gh issue comment N --body "Muster task: muster-M"`). Create whichever is missing when you
   create the other.
-- **Audit tasks are the exception: they have no issue.** The audited pull request is their
-  GitHub side: the task's title and body name it, and the auditor's report and `audit` status
-  are on it. (Proposed in muster-76; the user confirms it.)
+- **An audit task gets an issue too**, titled `Audit PR #N: <title>`, linked both ways like any
+  task. GitHub has no plain `audit` label (only `audit: needed|changes|passed`, which mark the
+  pull request), so `audit` is on the Muster task only. The orchestrator closes the issue
+  when it closes the audit task ([audit tasks](#audit-tasks)).
 - **Other projects may track work in Muster only**, with no issue anywhere else.
