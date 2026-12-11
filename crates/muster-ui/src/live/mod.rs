@@ -680,9 +680,15 @@ impl View {
         }
         if let Some((note, _)) = &self.note {
             let y = size.rows.saturating_sub(1);
+            // Left of `at <address>`, which ends a cell from the edge.
+            let address = match &self.opened {
+                Some((id, _)) => format!("@task/{id}"),
+                None => screen.address().to_owned(),
+            };
+            let used = crate::canvas::width(note) + crate::canvas::width(&address) + 6;
             let x = canvas
                 .width()
-                .saturating_sub(u16::try_from(crate::canvas::width(note)).unwrap_or(0) + 14);
+                .saturating_sub(u16::try_from(used).unwrap_or(u16::MAX));
             canvas.text(
                 x,
                 y,
