@@ -299,3 +299,33 @@ mod tests {
         assert_eq!(Answer::of(Ok(7)), Answer::Answered(7));
     }
 }
+
+#[cfg(test)]
+mod audit {
+    use jiff::Timestamp;
+
+    use super::{Answer, ForYou, Snapshot};
+
+    fn you(at: i64) -> ForYou {
+        ForYou {
+            agent: "mac:human".parse().expect("an agent"),
+            at: Timestamp::from_second(at).expect("a time"),
+            push: Answer::TooOld,
+            inbox: Answer::TooOld,
+        }
+    }
+
+    #[test]
+    fn a_poll_keeps_what_was_read_as_you_until_it_is_read_again() {
+        let at = |s| Timestamp::from_second(s).expect("a time");
+        let mut first = Snapshot::empty(at(0));
+        first.you = Some(you(0));
+        // A poll reads nothing as you: what was read before stays shown.
+        let polled = first.followed_by(Snapshot::empty(at(10)));
+        assert_eq!(polled.you, Some(you(0)));
+        // A read after `r` replaces it.
+        let mut asked = Snapshot::empty(at(20));
+        asked.you = Some(you(20));
+        assert_eq!(polled.followed_by(asked).you, Some(you(20)));
+    }
+}

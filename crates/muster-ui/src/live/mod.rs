@@ -321,9 +321,7 @@ impl View {
         let (snapshot, fresh, read_now) = match source {
             Source::File(s) => (s, None, None),
             Source::Server { client, you, every } => {
-                let (tx, rx) = mpsc::channel();
-                let (ask_tx, ask_rx) = mpsc::channel();
-                thread::spawn(move || reads(&client, &you, every, &tx, &ask_rx));
+                let (rx, ask_tx) = spawn_reads(client, you, every);
                 (Snapshot::empty(now), Some(rx), Some(ask_tx))
             }
         };
@@ -1060,13 +1058,35 @@ fn write_now(text: &str) -> std::io::Result<()> {
     stdout.flush()
 }
 
+/// Starts [`reads`] over `client` and `you` on its own thread: the snapshots it sends,
+/// and the sender that asks it to read now.
+fn spawn_reads(
+    client: Client,
+    you: Client,
+    every: Duration,
+) -> (Receiver<Snapshot>, mpsc::Sender<()>) {
+    let (tx, rx) = mpsc::channel();
+    let (ask_tx, ask_rx) = mpsc::channel();
+    thread::spawn(move || {
+        reads(
+            |now| Snapshot::fetch(&client, now),
+            |now| ForYou::fetch(&you, now),
+            every,
+            &tx,
+            &ask_rx,
+        );
+    });
+    (rx, ask_tx)
+}
+
 /// The reader thread: a snapshot every `every`, or at once when asked, sent to the
 /// loop. GET requests only. A failed read sends the last answers marked stale. Your
 /// push target and inbox are read as you (`you`) only with the first good read and the
-/// first after each ask (`r`): your presence moves only when you act.
+/// first after each ask (`r`): your presence moves only when you act. `fetch` reads as
+/// the viewer and `fetch_you` as you ([`Snapshot::fetch`], [`ForYou::fetch`]).
 fn reads(
-    client: &Client,
-    you: &Client,
+    mut fetch: impl FnMut(Timestamp) -> Result<Snapshot, muster::client::ClientError>,
+    mut fetch_you: impl FnMut(Timestamp) -> ForYou,
     every: Duration,
     tx: &mpsc::Sender<Snapshot>,
     ask: &Receiver<()>,
@@ -1075,7 +1095,7 @@ fn reads(
     let mut for_you = true;
     loop {
         let now = Timestamp::now();
-        let mut next = match Snapshot::fetch(client, now) {
+        let mut next = match fetch(now) {
             Ok(s) => s,
             Err(e) => {
                 let mut stale = last.clone().failed(now, e.to_string());
@@ -1085,7 +1105,7 @@ fn reads(
         };
         if next.failure.is_none() {
             if for_you {
-                next.you = Some(ForYou::fetch(you, now));
+                next.you = Some(fetch_you(now));
                 for_you = false;
             }
             last = next.clone();
@@ -1603,6 +1623,120 @@ mod tests {
             line,
             "TERM=xterm-kitty TERM_PROGRAM=Rex]0;owned TERM_PROGRAM_VERSION=- VTE_VERSION=-"
         );
+    }
+
+    #[test]
+    fn audit_the_trace_says_when_a_refusal_or_a_report_changes_nothing() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join("trace");
+        let mut view = still(None, None);
+        view.trace = Some(std::fs::File::create(&path).expect("created"));
+        // The theme is pinned: a scheme report and a new background change nothing.
+        assert!(view.follow.pinned);
+        let pinned = [
+            super::Input::Scheme { dark: false },
+            super::Input::Background(0.98),
+        ];
+        for input in pinned {
+            assert_eq!(view.input(input).expect("handled"), Step::Stay);
+        }
+        assert_eq!(view.theme.mode(), Mode::Dark);
+        // Two files refused from one frame: the second was sent before the switch.
+        view.graphics = true;
+        view.images = Images::new(Medium::TempFile);
+        let first = send_one(&mut view);
+        let second = send_one(&mut view);
+        assert_eq!(view.input(refusal(first)).expect("handled"), Step::Redraw);
+        assert_eq!(view.input(refusal(second)).expect("handled"), Step::Stay);
+        // The full frame deletes the images, and sends them again inline. A refused
+        // inline image leaves the text forms; a refusal after them changes nothing.
+        view.images.clear(&mut String::new());
+        let inline = send_one(&mut view);
+        assert_eq!(view.input(refusal(inline)).expect("handled"), Step::Redraw);
+        assert_eq!(view.input(refusal(inline)).expect("handled"), Step::Stay);
+        let trace = std::fs::read_to_string(&path).expect("the trace");
+        let want = [
+            "scheme light (theme pinned)".to_owned(),
+            "background 0.98 -> theme pinned".to_owned(),
+            format!(
+                "refused: i={first} ENOENT:No such file or directory -> medium temp-file -> inline"
+            ),
+            format!(
+                "refused: i={second} ENOENT:No such file or directory (sent before the switch)"
+            ),
+            format!("refused: i={inline} ENOENT:No such file or directory -> text forms (inline)"),
+            format!("refused: i={inline} ENOENT:No such file or directory (text forms already)"),
+        ];
+        let lines: Vec<&str> = trace.lines().collect();
+        assert_eq!(lines, want, "{trace}");
+    }
+
+    #[test]
+    fn audit_you_are_read_with_the_first_good_read_and_after_each_ask_only() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+        use std::thread;
+        use std::time::Duration;
+
+        let polls = Arc::new(AtomicUsize::new(0));
+        let yours = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = mpsc::channel();
+        let (ask_tx, ask_rx) = mpsc::channel();
+        let reader = {
+            let (polls, yours) = (Arc::clone(&polls), Arc::clone(&yours));
+            thread::spawn(move || {
+                super::reads(
+                    |now| {
+                        // The first read fails: you wait for the first good one.
+                        if polls.fetch_add(1, Ordering::SeqCst) == 0 {
+                            Err(muster::client::ClientError::Status(503))
+                        } else {
+                            Ok(Snapshot::empty(now))
+                        }
+                    },
+                    |now| {
+                        yours.fetch_add(1, Ordering::SeqCst);
+                        super::ForYou {
+                            agent: "mac:human".parse().expect("an agent"),
+                            at: now,
+                            push: crate::snapshot::Answer::TooOld,
+                            inbox: crate::snapshot::Answer::TooOld,
+                        }
+                    },
+                    Duration::from_millis(1),
+                    &tx,
+                    &ask_rx,
+                );
+            })
+        };
+        let next = || {
+            rx.recv_timeout(Duration::from_secs(10))
+                .expect("a snapshot")
+        };
+        let failed = next();
+        assert!(failed.failure.is_some() && failed.you.is_none());
+        assert!(next().you.is_some(), "read as you with the first good read");
+        // Polling alone never reads as you again.
+        for _ in 0..20 {
+            assert!(next().you.is_none());
+        }
+        assert_eq!(yours.load(Ordering::SeqCst), 1);
+        // `r` reads as you once more, once.
+        ask_tx.send(()).expect("the reader is there");
+        let mut waited = 0;
+        while next().you.is_none() {
+            waited += 1;
+            assert!(waited < 1000, "never read as you after the ask");
+        }
+        for _ in 0..20 {
+            assert!(next().you.is_none());
+        }
+        assert_eq!(yours.load(Ordering::SeqCst), 2);
+        assert!(polls.load(Ordering::SeqCst) > 40);
+        drop(ask_tx);
+        drop(rx);
+        reader.join().expect("the reader ends");
     }
 
     #[test]
