@@ -267,3 +267,31 @@ fn the_cache_directory_comes_from_the_environment_the_binary_was_given() {
     assert_eq!(r.run_with(&["--json", "create", "c"], "", &env).code, 0);
     assert!(!r.work().join("cache").exists());
 }
+
+/// `list` answers a page at a time (#151), and the command line follows `next` to the end, so
+/// a project of more than one default page (100) lists whole; `--limit` or `--after` asks for
+/// one page, and then the answer says where the next starts.
+#[test]
+fn list_follows_the_pages_to_the_end_unless_one_page_is_asked_for() {
+    let r = Rig::new();
+    r.add_project("uwb");
+    for n in 1..=101 {
+        r.create("uwb", &format!("Task {n}"));
+    }
+    let all = r.json(&["list"]);
+    let want: Vec<String> = (1..=101).map(|n| format!("uwb-{n}")).collect();
+    assert_eq!(ids(&all, "tasks"), want);
+    assert!(all.get("next").is_none(), "{all}");
+    let text = r.run(&["--project", "uwb", "list"]);
+    assert_eq!(text.code, 0, "{text:?}");
+    assert!(text.stdout.contains("uwb-101"), "{text:?}");
+    assert!(!text.stdout.contains("more:"), "{text:?}");
+    let page = r.json(&["list", "--limit", "2"]);
+    assert_eq!(ids(&page, "tasks"), ["uwb-1", "uwb-2"]);
+    assert_eq!(page["next"], "uwb-2");
+    let text = r.run(&["list", "--limit", "2"]);
+    assert!(text.stdout.ends_with("more: --after uwb-2\n"), "{text:?}");
+    let last = r.json(&["list", "--after", "uwb-100"]);
+    assert_eq!(ids(&last, "tasks"), ["uwb-101"]);
+    assert!(last.get("next").is_none(), "{last}");
+}
