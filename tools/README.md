@@ -77,6 +77,10 @@ muster ready
 - `created_at` is the time of the load; the format's own times are kept only by `import`.
 - `--muster PATH` (or `MUSTER_BIN`) names the CLI.
 
+## `rex-agent`
+
+Runs Claude Code, Codex and agy workers in Rex tabs and starts them on Muster tasks (`spawn --task`). Unlike the scripts above, it is for every user of Muster with Rex, not only this repository: [`rex-agent/`](rex-agent/README.md) holds the script, its skill, its settings and an installer.
+
 ## Tests
 
 `python3 -I -B -m unittest discover -s tools -p 'test_*.py' -v`.

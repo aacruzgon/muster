@@ -1,0 +1,112 @@
+#!/bin/sh
+# Installs rex-agent from this checkout: the script to ~/.local/bin/rex-agent and its skill to
+# ~/.claude/skills/rex-agent/SKILL.md. A file that is already there and differs is kept beside
+# it as <file>.bak-<date>. Your settings (~/.config/rex-agent/config.toml) and local notes
+# (~/.config/rex-agent/SKILL.local.md) are yours: this never writes them.
+#
+#   tools/rex-agent/install.sh [--link] [--rex] [--notify] [--dry-run]
+#
+#   --link     symlink the script and the skill to this checkout instead of copying them (they
+#              then change with the checkout, and break if it moves or checks out a commit
+#              without them)
+#   --rex      also copy the optional Rex pieces to ~/.config/rex/: agents.lua (agent shortcuts
+#              and the resume rule), agent-notify.lua and deploy/rex/muster.lua. init.lua is
+#              never edited: it prints the lines to add
+#   --notify   macOS: also write the launch agent that keeps agent-notify.lua running,
+#              ~/Library/LaunchAgents/local.rex-agent-notify.plist, and print the command that
+#              loads it
+#   --dry-run  say what it would do, change nothing
+set -eu
+
+HERE=$(cd "$(dirname "$0")" && pwd -P)
+REPO=$(cd "$HERE/../.." && pwd -P)
+LINK=0 REXCFG=0 NOTIFY=0 DRY=0
+for arg in "$@"; do
+  case "$arg" in
+    --link) LINK=1 ;;
+    --rex) REXCFG=1 ;;
+    --notify) NOTIFY=1 ;;
+    --dry-run|-n) DRY=1 ;;
+    -h|--help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "install.sh: unknown option $arg (see --help)" >&2; exit 2 ;;
+  esac
+done
+
+STAMP=$(date +%Y%m%d-%H%M)
+say() { printf '%s\n' "$*"; }
+run() { if [ "$DRY" = 1 ]; then say "would run: $*"; else "$@"; fi; }
+
+# put SRC DEST MODE: copy (or link) SRC to DEST, keeping a differing DEST as a backup.
+put() {
+  src=$1 dest=$2 mode=$3
+  run mkdir -p "$(dirname "$dest")"
+  if [ "$LINK" = 1 ] && [ "$mode" != copy-only ]; then
+    if [ -L "$dest" ] && [ "$(readlink "$dest")" = "$src" ]; then say "unchanged: $dest -> $src"; return; fi
+    if [ -e "$dest" ] || [ -L "$dest" ]; then run mv "$dest" "$dest.bak-$STAMP"; say "kept the old one as $dest.bak-$STAMP"; fi
+    run ln -s "$src" "$dest"; say "linked: $dest -> $src"; return
+  fi
+  if [ -f "$dest" ] && [ ! -L "$dest" ] && cmp -s "$src" "$dest"; then say "unchanged: $dest"; return; fi
+  if [ -e "$dest" ] || [ -L "$dest" ]; then run cp -pP "$dest" "$dest.bak-$STAMP"; run rm -f "$dest"; say "kept the old one as $dest.bak-$STAMP"; fi
+  run cp "$src" "$dest"
+  case "$mode" in exec) run chmod 755 "$dest" ;; *) run chmod 644 "$dest" ;; esac
+  say "installed: $dest"
+}
+
+# python3 runs rex-agent (#!/usr/bin/env python3). TOML settings need 3.11+ (tomllib).
+if ! command -v python3 >/dev/null 2>&1; then
+  say "install.sh: python3 isn't on PATH; rex-agent needs it" >&2; exit 1
+fi
+PYV=$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])')
+if ! python3 -c 'import sys; sys.exit(sys.version_info < (3, 9))'; then
+  say "install.sh: python3 is $PYV; rex-agent needs 3.9 or later" >&2; exit 1
+fi
+
+put "$HERE/rex-agent" "$HOME/.local/bin/rex-agent" exec
+put "$HERE/SKILL.md" "$HOME/.claude/skills/rex-agent/SKILL.md" file
+
+if [ "$REXCFG" = 1 ]; then
+  put "$HERE/rex/agents.lua" "$HOME/.config/rex/agents.lua" copy-only
+  put "$HERE/rex/agent-notify.lua" "$HOME/.config/rex/agent-notify.lua" copy-only
+  put "$REPO/deploy/rex/muster.lua" "$HOME/.config/rex/muster.lua" copy-only
+  say ""
+  say "Add to ~/.config/rex/init.lua (back it up first), then: rex config check && rex config reload"
+  say '  local muster = require("muster")   -- only if you use Muster'
+  say '  local agents = require("agents")'
+  say '  rex.bind("ctrl+cmd+a", "agents_go")'
+  say '  rex.bind("ctrl+cmd+j", "agents_next")'
+  say '  rex.bind("ctrl+cmd+n", "agents_spawn")'
+fi
+
+if [ "$NOTIFY" = 1 ]; then
+  if [ "$(uname -s)" != Darwin ]; then say "install.sh: --notify is for macOS" >&2; exit 2; fi
+  REX="$HOME/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex"
+  [ -x "$REX" ] || REX=$(command -v rex || true)
+  if [ -z "$REX" ]; then say "install.sh: can't find rex (is Rex for Mac installed?)" >&2; exit 1; fi
+  PLIST="$HOME/Library/LaunchAgents/local.rex-agent-notify.plist"
+  TMP=$(mktemp)
+  # @REX@ and @HOME@ hold paths with spaces and slashes: replace them with awk, not sed.
+  awk -v rex="$REX" -v home="$HOME" '{ gsub(/@REX@/, rex); gsub(/@HOME@/, home); print }' \
+    "$HERE/rex/rex-agent-notify.plist.in" > "$TMP"
+  put "$TMP" "$PLIST" copy-only
+  rm -f "$TMP"
+  say ""
+  say "Load it (and after a change, bootout first):"
+  say "  launchctl bootstrap gui/$(id -u) \"$PLIST\""
+  say "  launchctl bootout gui/$(id -u)/local.rex-agent-notify   # to stop it"
+fi
+
+say ""
+CFG=
+for f in "$HOME/.config/rex-agent/config.toml" "$HOME/.config/rex-agent/config.json"; do
+  [ -z "$CFG" ] && [ -e "$f" ] && CFG=$f
+done
+if [ -n "$CFG" ]; then
+  say "Settings: $CFG (rex-agent config shows them)"
+elif python3 -c 'import tomllib' 2>/dev/null; then
+  say "Settings: none yet, so the defaults apply. To change them:"
+  say "  mkdir -p ~/.config/rex-agent && cp \"$HERE/config.example.toml\" ~/.config/rex-agent/config.toml"
+else
+  say "Settings: none yet, so the defaults apply. python3 is $PYV, which can't read TOML: write"
+  say "  the keys of $HERE/config.example.toml as JSON in ~/.config/rex-agent/config.json."
+fi
+case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) say "Add ~/.local/bin to your PATH." ;; esac

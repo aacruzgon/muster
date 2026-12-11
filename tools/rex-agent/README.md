@@ -1,0 +1,89 @@
+# rex-agent
+
+`rex-agent` runs Claude Code, Codex and Antigravity (`agy`) workers in [Rex](https://www.superlogical.com/rex) tabs, collects their reports, passes messages between agents, and starts workers on Muster tasks (`spawn --task`; [rex-agent integration](../../docs/rex-agent-integration.md)). It is one Python 3 script with no dependencies beyond the standard library. [`SKILL.md`](SKILL.md) teaches an agent to use it; `rex-agent --help` and `rex-agent models` describe the commands.
+
+| File | What |
+| --- | --- |
+| [`rex-agent`](rex-agent) | The script |
+| [`SKILL.md`](SKILL.md) | The Claude Code skill (`~/.claude/skills/rex-agent/SKILL.md`) |
+| [`config.example.toml`](config.example.toml) | Every setting, with its default |
+| [`install.sh`](install.sh) | Installs the script and the skill, and optionally the Rex pieces |
+| [`rex/agents.lua`](rex/agents.lua) | Optional: agent shortcuts for Rex's palette, and the rule that lets Rex restore workers |
+| [`rex/agent-notify.lua`](rex/agent-notify.lua), [`rex/rex-agent-notify.plist.in`](rex/rex-agent-notify.plist.in) | Optional, macOS: a notification when an agent needs you, kept running by a launch agent |
+
+Muster's own palette actions are [`deploy/rex/muster.lua`](../../deploy/rex/README.md).
+
+## Install
+
+It needs Rex, `python3` 3.9 or later, `git`, and the agents you use (`claude`; `codex` and `agy` for those workers). From a checkout of this repository:
+
+```sh
+tools/rex-agent/install.sh            # ~/.local/bin/rex-agent and ~/.claude/skills/rex-agent/SKILL.md
+tools/rex-agent/install.sh --rex      # also agents.lua, agent-notify.lua and muster.lua in ~/.config/rex/
+tools/rex-agent/install.sh --notify   # macOS: also the launch agent for agent-notify.lua
+tools/rex-agent/install.sh --dry-run  # say what it would do
+```
+
+It copies, keeping a file it replaces as `<file>.bak-<date>`; `--link` symlinks to the checkout instead. Run it again after pulling to update. `~/.local/bin` must be on `PATH`. To install on several machines, run it on each from the same commit; each keeps its own settings.
+
+Rex for Mac runs config actions with a bare `PATH`, so `agents.lua` and `muster.lua` name `~/.local/bin/rex-agent` by absolute path; change `agents.rex_agent` after the `require` if it lives elsewhere.
+
+## Settings
+
+`rex-agent` works without any: worktrees go inside the repo (`<repo>/.claude/worktrees/<name>`), share folders under `~/.claude/rex-agent/share`, there are no other machines, the `deep`, `build` and `quick` presets apply, and a worker without `--effort` or a preset runs at Claude Code's default effort.
+
+To change them, write `~/.config/rex-agent/config.toml` from [`config.example.toml`](config.example.toml). TOML needs Python 3.11 or later (`tomllib`); macOS's own `/usr/bin/python3` is 3.9, so with it, or install Homebrew's `python3` first on `PATH`, write the same keys as JSON in `~/.config/rex-agent/config.json`:
+
+```json
+{"worktree_root": "/Volumes/Work/worktrees", "model_effort": {"haiku": "xhigh", "sonnet": "high"}}
+```
+
+`rex-agent config` prints the settings in force and the file they came from. `REX_AGENT_CONFIG=<file>` names another file, for one command or a test; a worker spawned with it set reads the same file. A file that doesn't parse, or a setting of the wrong type, stops every command with what to fix.
+
+| Setting | Default | What |
+| --- | --- | --- |
+| `worktree_root` | `""`: in the repo | Where `spawn --worktree` puts worktrees, as `<root>/<repo folder>/<name>`. A root under `/Volumes/` is used only while that volume is mounted. `REX_AGENT_WORKTREE_ROOT` overrides it |
+| `share_root` | `""` | Share folders' root: else `<worktree_root>/.agent-share` when that is set, else `~/.claude/rex-agent/share`. `REX_AGENT_SHARE` overrides it |
+| `seed_builds` | `false` | Copy a sibling worktree's build output into a new one with Worktrunk (`wt step copy-ignored`; `brew install worktrunk`) |
+| `model_effort` | `{}` | Effort when `--effort` isn't given and the preset has none, by part of the model's name |
+| `roles` | the three presets | `[roles.NAME]` changes a preset's `model`, `effort` or `use`, or adds one |
+| `self`, `hosts` | the hostname, none | This machine's name and the others', reached over SSH with key auth, for `HOST:NAME` addresses and `--host`. Without `hosts`, `~/.config/rex-agent/hosts.json` is read if present |
+| `agents_session` | `"agents"` | The Rex session a spawn over SSH opens its worker in |
+| `build_dirs`, `build_dir_roots` | unset | `rex-agent build-dirs`: a Cargo `build-dir` folder and the folders whose projects use it |
+
+Provider accounts stay in `~/.config/rex-agent/accounts.toml` (`rex-agent quota`; Quota in [SKILL.md](SKILL.md)).
+
+### Local notes for agents
+
+The skill is generic. Notes about one deployment (where its drives are, its machines, the user's standing choices) go in `~/.config/rex-agent/SKILL.local.md`: the skill tells an agent to read that file first when it exists, and to follow it where the two differ. `install.sh` never writes it.
+
+## The Rex pieces
+
+After `install.sh --rex`, add to `~/.config/rex/init.lua` (back it up first) and check it:
+
+```lua
+local muster = require("muster")   -- only if you use Muster: deploy/rex/README.md
+local agents = require("agents")
+rex.bind("ctrl+cmd+a", "agents_go")     -- Agents: Go to…
+rex.bind("ctrl+cmd+j", "agents_next")   -- Agents: Next Needing You
+rex.bind("ctrl+cmd+n", "agents_spawn")  -- Agents: Spawn Worker…
+```
+
+```sh
+rex config check && rex config reload
+rex do agents_list                     # every agent pane and its state
+```
+
+`agents.lua` also sets `resume.trust.rex-agent`, which lets Rex reopen each worker with `rex-agent resume NAME` after a server restart. Without it, `rex-agent revive` brings workers back by hand.
+
+For notifications, `install.sh --notify` writes `~/Library/LaunchAgents/local.rex-agent-notify.plist` and prints the `launchctl bootstrap` command that starts it; the log is `~/Library/Logs/rex-agent-notify.log`. It notifies only while Rex is in front by default, since Rex's own Program Activity notifications cover the rest.
+
+## Tests
+
+[`../test_rex_agent_config.py`](../test_rex_agent_config.py) covers the settings and runs in CI's `check` job with the other tools' tests:
+
+```sh
+python3 -I -B -m unittest discover -s tools -p 'test_rex_agent*.py' -v
+```
+
+The rest of the script is tested against a scratch Muster server by the suites the R1 to R5 and K53 work left; they need Rex and a scratch `musterd`, so they don't run in CI.
