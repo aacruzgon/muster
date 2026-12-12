@@ -52,6 +52,7 @@ const LABELS: Param = Param::new("labels");
 const STATUSES: Param = Param::new("statuses");
 const CLAIMED_BY: Param = Param::new("claimed_by");
 const PAGE: Param = Param::new("page");
+const AFTER: Param = Param::new("cursor");
 const START: Param = Param::new("start");
 const NOW: Param = Param::new("now");
 
@@ -66,11 +67,11 @@ const EXISTS: &str = "SELECT VALUE id FROM $id";
 const TASKS_IN_PROJECT: &str = "SELECT *, record::id(id) AS key FROM task \
     WHERE project = $project AND (array::len($statuses) = 0 OR status IN $statuses) \
     AND labels CONTAINSALL $labels AND ($claimed_by = NONE OR claim.agent = $claimed_by) \
-    ORDER BY id";
+    AND ($cursor = NONE OR id > $cursor) ORDER BY id LIMIT $page";
 const TASKS_EVERYWHERE: &str = "SELECT *, record::id(id) AS key FROM task \
     WHERE (array::len($statuses) = 0 OR status IN $statuses) \
     AND labels CONTAINSALL $labels AND ($claimed_by = NONE OR claim.agent = $claimed_by) \
-    ORDER BY id";
+    AND ($cursor = NONE OR id > $cursor) ORDER BY id LIMIT $page";
 // The candidates of `ready`: what `assess` could call ready, with the facts it needs beside
 // each, so one query reads a task, its blockers' statuses and its parent's deferral together.
 // A task deferred past `$now` is pruned here, since `assess` refuses it anyway, so each page
@@ -394,6 +395,11 @@ pub(crate) async fn tasks(store: &SurrealStore, filter: &TaskFilter) -> StoreRes
     let labels: Vec<String> = filter.labels.iter().cloned().collect();
     let claimed_by: Option<String> = filter.claimed_by.as_ref().map(ToString::to_string);
     let (statuses, labels, claimed_by) = (&statuses, &labels, &claimed_by);
+    let after: Option<RecordId> = filter.after.as_ref().map(task_record);
+    let after = &after;
+    let page = filter
+        .limit
+        .map_or(i64::from(u32::MAX), |n| i64::from(n.get()));
     let project = filter.project.as_ref();
     store
         .read(|tx| async move {
@@ -407,7 +413,9 @@ pub(crate) async fn tasks(store: &SurrealStore, filter: &TaskFilter) -> StoreRes
                 }
                 .bind(STATUSES, statuses.clone())
                 .bind(LABELS, labels.clone())
-                .bind(CLAIMED_BY, claimed_by.clone());
+                .bind(CLAIMED_BY, claimed_by.clone())
+                .bind(AFTER, after.clone())
+                .bind(PAGE, page);
                 let mut res = tx.run(stmt).await?;
                 rows(&mut res, 0)?
                     .into_iter()

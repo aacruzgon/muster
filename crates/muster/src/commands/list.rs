@@ -32,8 +32,32 @@ pub(super) fn execute(ctx: &Context, args: &ListArgs, host: &mut Host<'_>) -> Re
     if args.mine {
         query.push(("claimed_by", ctx.agent().to_string()));
     }
-    let list: TaskList = shared::get(ctx, "/tasks", &query)?;
-    host.emit(ctx.output, &list, |out| format::task_list(out, &list.tasks))
+    let one_page = args.limit.is_some() || args.after.is_some();
+    if let Some(limit) = args.limit {
+        query.push(("limit", limit.to_string()));
+    }
+    let mut first = query.clone();
+    if let Some(after) = &args.after {
+        first.push(("after", after.to_string()));
+    }
+    let mut list: TaskList = shared::get(ctx, "/tasks", &first)?;
+    if !one_page {
+        // Follow the cursor: a caller that wants everything gets everything.
+        while let Some(after) = list.next.take() {
+            let mut page_query = query.clone();
+            page_query.push(("after", after.to_string()));
+            let page: TaskList = shared::get(ctx, "/tasks", &page_query)?;
+            list.tasks.extend(page.tasks);
+            list.next = page.next;
+        }
+    }
+    host.emit(ctx.output, &list, |out| {
+        format::task_list(out, &list.tasks)?;
+        match &list.next {
+            Some(next) => writeln!(out, "more: --after {next}"),
+            None => Ok(()),
+        }
+    })
 }
 
 /// The wire spelling of a status, which is also the command line's.

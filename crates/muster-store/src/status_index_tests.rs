@@ -163,7 +163,9 @@ fn cases() -> Vec<Case> {
                         .bind(PROJECT, project.clone())
                         .bind(STATUSES, statuses.clone())
                         .bind(LABELS, labels.clone())
-                        .bind(CLAIMED_BY, Option::<String>::None),
+                        .bind(CLAIMED_BY, Option::<String>::None)
+                        .bind(AFTER, Option::<RecordId>::None)
+                        .bind(PAGE, i64::from(u32::MAX)),
                     rows: count * projects,
                     index_accesses: &[],
                 });
