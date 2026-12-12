@@ -7,8 +7,8 @@ use utoipa::IntoParams;
 use utoipa::openapi::path::{Parameter, ParameterIn};
 
 use crate::{
-    AgentsParams, EventsParams, GraphParams, ImportParams, InboxParams, ListParams, ReadyParams,
-    SearchParams, ShowParams, UnsubscribeParams,
+    AgentsParams, EventsParams, GraphParams, ImportParams, InboxParams, ListParams, MachinesParams,
+    ReadyParams, SearchParams, ShowParams, UnsubscribeParams,
 };
 
 /// An HTTP method `/v1` uses.
@@ -77,6 +77,7 @@ pub(crate) const QUERIES: &[(&str, Query)] = &[
     ("unsubscribe", query::<UnsubscribeParams>),
     ("listInbox", query::<InboxParams>),
     ("listAgents", query::<AgentsParams>),
+    ("listMachines", query::<MachinesParams>),
 ];
 
 const fn op(
@@ -336,6 +337,22 @@ pub const OPERATIONS: &[Operation] = &[
         "agents",
         None,
         Some("AgentList"),
+    ),
+    op(
+        "reportMachine",
+        Post,
+        "/machines",
+        "host report",
+        Some("MachineReport"),
+        Some("MachineView"),
+    ),
+    op(
+        "listMachines",
+        Get,
+        "/machines",
+        "host list",
+        None,
+        Some("MachineList"),
     ),
     op(
         "importTasks",
