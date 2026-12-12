@@ -449,3 +449,63 @@ fn board(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16) {
         c.text_right(col.end(), y, &label, Pen::new(Ink::Fg2));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use jiff::tz::TimeZone;
+
+    use super::draw;
+    use crate::canvas::{Canvas, Pixels};
+    use crate::graphic::{Graphic, Tone};
+    use crate::model::Model;
+    use crate::snapshot::Snapshot;
+    use crate::theme::{Mode, Theme};
+
+    /// The narrow form's sparklines, drawn: a read over its 50 ms limit is inside its
+    /// chart and in the warn colour, as the overview's are, and the write within its
+    /// limit stays calm.
+    #[test]
+    fn a_narrow_sparkline_over_its_limit_keeps_it_inside_and_turns_warn() {
+        let mut s: Snapshot =
+            serde_json::from_str(include_str!("../../tests/fixtures/needs-you.json"))
+                .expect("the fixture");
+        let n = s.samples.len();
+        for sample in &mut s.samples[n - 3..] {
+            sample.read_p95_ms = Some(240.0);
+        }
+        let mut m = Model::new(&s, s.taken_at, TimeZone::UTC);
+        m.vitals.read_p95_ms = Some(240.0);
+        let mut c = Canvas::new(80, 60, Theme::new(Mode::Dark), Pixels::Drawn);
+        draw(&m, &mut c);
+        let sparks: Vec<_> = c
+            .finish()
+            .marks
+            .into_iter()
+            .filter_map(|mark| match mark.graphic {
+                Graphic::Spark {
+                    values,
+                    top,
+                    target,
+                    tone,
+                    ..
+                } => Some((target, values, top, tone)),
+                _ => None,
+            })
+            .collect();
+        let read = sparks
+            .iter()
+            .find(|(t, ..)| *t == Some(50.0))
+            .expect("the read chart");
+        assert_eq!(read.3, Tone::Warn);
+        assert!(
+            read.2.is_some_and(|top| top >= 240.0),
+            "the scale {:?} cuts the value off",
+            read.2
+        );
+        let write = sparks
+            .iter()
+            .find(|(t, ..)| *t == Some(100.0))
+            .expect("the write chart");
+        assert_eq!(write.3, Tone::Calm);
+    }
+}
