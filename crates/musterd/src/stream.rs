@@ -103,13 +103,10 @@ impl<S: Store + 'static> Follow<S> {
     fn new(state: AppState<S>, resume: Option<Cursor>) -> Self {
         // The newest stamp known to have been read ([`Follower::new`]): the cursor, which a
         // read returned, or with none the starting point itself.
-        let (first, seen) = match resume {
-            Some(cursor) => (cursor.stamp.saturating_sub(OVERLAP), cursor.stamp),
-            None => {
-                let first = Versionstamp::at(state.now()).unwrap_or(Versionstamp::ZERO);
-                (first, first)
-            }
-        };
+        let start = Versionstamp::at(state.now()).unwrap_or(Versionstamp::ZERO);
+        let (first, seen) = resume.map_or((start, start), |cursor| {
+            (cursor.stamp.saturating_sub(OVERLAP), cursor.stamp)
+        });
         Self {
             state,
             feed: Follower::new(first, seen),
