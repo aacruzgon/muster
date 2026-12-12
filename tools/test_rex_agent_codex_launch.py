@@ -309,7 +309,71 @@ class SpawnTest(Base):
         self.assertEqual(args[i + 1], os.path.join(self.tmp.name, "s4"))
 
 
+class AgySpawnTest(Base):
+    def spawn(self, name, permission_mode=None, agy_arg=None):
+        """_spawn for an agy worker, stopped where it would open its pane: its command."""
+        a = argparse.Namespace(role=None, orchestrator=None, no_push=True, worktree=False,
+                               permission_mode=permission_mode, agy_arg=agy_arg, split=False)
+        d = self.ra.run_dir(name)
+        cwd = os.path.join(self.tmp.name, "plain")
+        os.makedirs(cwd, exist_ok=True)
+
+        def stop(*args, **kw):
+            raise Stop
+
+        with mock.patch.object(self.ra, "own_claude_session", lambda: None), \
+                mock.patch.object(self.ra, "own_agy_session", lambda: None), \
+                mock.patch.object(self.ra, "share_root", lambda: self.tmp.name), \
+                mock.patch.object(self.ra, "agy_bin", lambda: "/bin/agy"), \
+                mock.patch.object(self.ra, "write_agy_hooks", lambda *x, **k: self.tmp.name), \
+                mock.patch.object(self.ra, "rex", stop):
+            with self.assertRaises(Stop):
+                self.ra._spawn(a, "session:s", name, d, "brief", cwd, "agy", None, None, [],
+                               None, None, None, [])
+        with open(os.path.join(d, "first-launch.json")) as f:
+            cmd = json.load(f)["cmd"]
+        return cmd[cmd.index("/bin/agy") + 1:]
+
+    def test_an_agy_worker_starts_in_auto_mode(self):
+        args = self.spawn("g1")
+        self.assertEqual(args[args.index("--mode") + 1], "auto")
+        args = self.spawn("g2", permission_mode="plan")
+        self.assertEqual(args[args.index("--mode") + 1], "plan")
+        self.assertEqual(args.count("--mode"), 1)
+        args = self.spawn("g3", agy_arg=["--mode", "accept-edits"])
+        self.assertEqual(args.count("--mode"), 1)
+        self.assertEqual(args[args.index("--mode") + 1], "accept-edits")
+
+
 class ReviveTest(Base):
+    def test_a_remote_resume_has_no_permission_flags(self):
+        # `codex resume --remote` quits on -a, -s and sandbox -c keys: cmd_resume drops them.
+        _, wt = self.worktree()
+        launch = ["/bin/codex", "-C", wt, "--remote", "unix:///sock", "-a", "never", "-s",
+                  "workspace-write", "-c", "sandbox_workspace_write.network_access=true",
+                  "-m", "gpt-x"]
+        d, meta = self.run_dir("r3", worktree=wt, cwd=wt, share="/share/r3", launch=launch,
+                               codex_sock="/sock")
+        with open(os.path.join(d, "codex.json"), "w") as f:
+            json.dump({"thread": "t-3"}, f)
+        ran = {}
+
+        def exec_worker(name, cmd, cwd):
+            ran["cmd"] = cmd
+            raise Stop
+
+        nothing = lambda *x, **k: None
+        with mock.patch.object(self.ra, "rex",
+                               lambda *x, **k: argparse.Namespace(returncode=1, stdout="")), \
+                mock.patch.object(self.ra, "start_trust_watch", nothing), \
+                mock.patch.object(self.ra, "start_codex_daemon", nothing), \
+                mock.patch.object(self.ra, "ensure_codex_watcher", nothing), \
+                mock.patch.object(self.ra, "exec_worker", exec_worker):
+            with self.assertRaises(Stop):
+                self.ra.cmd_resume(argparse.Namespace(name="r3"))
+        self.assertEqual(ran["cmd"], ["/bin/codex", "resume", "-C", wt, "--remote",
+                                      "unix:///sock", "-m", "gpt-x", "t-3"])
+
     def test_an_old_launch_loses_add_dir_and_gets_the_config(self):
         _, wt = self.worktree()
         launch = ["env", "REX_AGENT_RUN=/r", "/bin/codex", "-C", wt, "--remote", "unix://",
