@@ -61,7 +61,8 @@ read a `SKILL.md` directly if your agent has no skill loader:
   [muster-dev](.claude/skills/muster-dev/references/pull-requests.md#opening-the-pull-request).
 - **Read CI** (`gh pr checks <n>`, `gh run view <run> --log-failed`) and fix what fails.
 - **Don't end your turn to wait for a background command**: in agy and Codex nothing wakes you
-  when it finishes. Run builds and tests in the foreground (with a timeout) and keep working
+  when it finishes, and a Claude worker's last message of a turn goes to the orchestrator as its
+  report. Run builds and tests in the foreground (with a timeout) and keep working
   until the pull request is ready or you're blocked on a person.
 - **When the work is done and CI is green**: finish the pull request's body (what and why, the
   checks, notes for the auditor, any design choice left to the user), run `gh pr ready <n>`, note
