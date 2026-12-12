@@ -27,6 +27,7 @@ use crate::model::{
     SEEN_WITHIN, Strip, Yours, short,
 };
 use crate::theme::Ink;
+use muster_core::MachineState;
 
 /// The left column's width: the wireframe's 42 cells, more on a wide pane.
 const fn left_width(cols: u16) -> u16 {
@@ -1132,7 +1133,7 @@ fn right(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16, stretch: Stretch
     let shown = m.horizon.len().min(HORIZON);
     let history = u16::from(m.samples.len() < 2);
     let horizon_rows = 2 + 2 * u16::try_from(shown.max(1)).unwrap_or(u16::MAX);
-    let vitals_rows = 1 + 3 * 3 + 3 + history + 1;
+    let vitals_rows = 1 + 3 * 3 + 3 + machine_rows(m) + history + 1;
     let watching_rows = 6;
     let mut spare = match stretch {
         Stretch::Tall => {
@@ -1377,6 +1378,7 @@ fn vitals(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16, grow: u16) -> u
     }
     export(m, c, x, y, w);
     y += 3;
+    y = machines(m, c, x, y, w);
     if m.samples.len() < 2 {
         let text = "history: since this view opened (/v1/series later)";
         c.text_in(x, y, text, w, Pen::new(Ink::Fg3));
@@ -1425,6 +1427,129 @@ fn vital(c: &mut Canvas, x: u16, y: u16, w: u16, v: Vital, chart: u16) {
             band: Some((0.0, v.limit)),
             target: Some(v.limit),
             label: Some(v.unit.format(v.limit)),
+            tone: if over { Tone::Warn } else { Tone::Calm },
+        },
+    );
+}
+
+/// The most machines the overview gives a row; the rest are counted.
+const MACHINES_SHOWN: usize = 4;
+
+/// The rows [`machines`] takes: none when the server wasn't asked or is too old for the
+/// list, a head and a line when it failed or no machine reports, else a head and three
+/// rows a machine, and a line for those not shown.
+fn machine_rows(m: &Model<'_>) -> u16 {
+    match &m.machines {
+        Yours::Known(rows) if !rows.is_empty() => {
+            let shown = rows.len().min(MACHINES_SHOWN);
+            let more = u16::from(rows.len() > MACHINES_SHOWN);
+            1 + 3 * u16::try_from(shown).unwrap_or(0) + more
+        }
+        Yours::Known(_) | Yours::Failed(_) => 2,
+        Yours::TooOld | Yours::NotRead => 0,
+    }
+}
+
+/// The machines row (GitHub #227): under the vitals, each machine that reported in the
+/// last hour, its load per CPU as a sparkline against the strain limit, its memory, disk
+/// and swap in words, and a sustained strain or a silence called out. Returns the row
+/// after it.
+fn machines(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16) -> u16 {
+    let rows = match &m.machines {
+        Yours::Known(rows) => rows,
+        Yours::Failed(why) => {
+            section(c, x, y, w, "MACHINES", &[]);
+            not_yet(c, x, y + 1, w, why);
+            return y + 2;
+        }
+        Yours::TooOld | Yours::NotRead => return y,
+    };
+    section(
+        c,
+        x,
+        y,
+        w,
+        "MACHINES",
+        &[("load per CPU · last hour", Pen::new(Ink::Fg3))],
+    );
+    let mut y = y + 1;
+    if rows.is_empty() {
+        c.text_in(
+            x,
+            y,
+            "no machine reports its load · muster host report --every 1m",
+            w,
+            Pen::new(Ink::Fg3),
+        );
+        return y + 1;
+    }
+    for row in rows.iter().take(MACHINES_SHOWN) {
+        machine(m, c, x, y, w, row);
+        y += 3;
+    }
+    if rows.len() > MACHINES_SHOWN {
+        let more = format!("+{} more · muster host list", rows.len() - MACHINES_SHOWN);
+        c.text_in(x, y, &more, w, Pen::new(Ink::Fg3));
+        y += 1;
+    }
+    y
+}
+
+/// One machine in three rows: its name and figures in words, then its load per CPU now
+/// beside an hour's sparkline of it.
+fn machine(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16, row: &crate::model::MachineRow) {
+    let at = c.text(x, y, &row.machine.to_string(), Pen::new(Ink::Fg2));
+    let last = &row.last;
+    let mut words = vec![format!("mem {:.0}%", row.memory_used() * 100.0)];
+    if last.swap_total_mib > 0 {
+        let used = u128::from(last.swap_used_mib.min(last.swap_total_mib)) * 100
+            / u128::from(last.swap_total_mib);
+        words.push(format!("swap {used}%"));
+    }
+    words.push(format!("disk {:.0}%", row.disk_used() * 100.0));
+    if let Some(gpu) = last.gpus.first() {
+        words.push(format!("gpu {}%", gpu.busy_percent));
+    }
+    let (note, ink) = match &row.state {
+        MachineState::Pressed(strains) => {
+            let named: Vec<&str> = strains.iter().map(|s| s.as_str()).collect();
+            (format!("▲ {} 10m", named.join(", ")), Ink::Warn)
+        }
+        MachineState::Silent { last: Some(at) } => (format!("silent {}", m.ago(*at)), Ink::Fg3),
+        _ => (String::new(), Ink::Fg3),
+    };
+    let at = c.text_in(
+        at + 2,
+        y,
+        &words.join(" · "),
+        (x + w).saturating_sub(at + 2),
+        Pen::new(Ink::Fg3),
+    );
+    if !note.is_empty() {
+        c.text_in(
+            at + 2,
+            y,
+            &note,
+            (x + w).saturating_sub(at + 2),
+            Pen::new(ink),
+        );
+    }
+    let pressed = matches!(row.state, MachineState::Pressed(_));
+    let now = row.load.last().copied().unwrap_or(0.0);
+    let over = pressed || now > crate::model::MachineRow::LOAD_LIMIT;
+    let value_ink = if over { Ink::Warn } else { Ink::Fg };
+    let at = c.text(x, y + 1, &format!("{now:.2}"), Pen::bold(value_ink));
+    c.text(at + 1, y + 1, "/ CPU", Pen::new(Ink::Fg3));
+    let limit = crate::model::MachineRow::LOAD_LIMIT;
+    let top = row.load.iter().copied().fold(limit * 1.25, f64::max);
+    c.mark(
+        Rect::new(x + VITAL_LABEL, y + 1, w.saturating_sub(VITAL_LABEL), 2),
+        Graphic::Spark {
+            values: row.load.clone(),
+            top: Some(top),
+            band: Some((0.0, limit)),
+            target: Some(limit),
+            label: Some(format!("{limit}")),
             tone: if over { Tone::Warn } else { Tone::Calm },
         },
     );

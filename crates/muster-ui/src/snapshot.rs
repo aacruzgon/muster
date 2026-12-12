@@ -10,8 +10,8 @@
 use jiff::Timestamp;
 use muster::client::{Client, ClientError};
 use muster_api::{
-    AgentList, DoctorReport, InboxPage, ProjectList, ProjectView, PushView, ServerStatus,
-    TaskDetail, TaskList, TaskView,
+    AgentList, DoctorReport, InboxPage, MachineList, ProjectList, ProjectView, PushView,
+    ServerStatus, TaskDetail, TaskList, TaskView,
 };
 use muster_core::{AgentId, Status, TaskId};
 use serde::{Deserialize, Serialize};
@@ -67,7 +67,14 @@ pub struct Snapshot {
     /// holds; none in a snapshot taken before the UI read it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agents: Option<Answer<AgentList>>,
+    /// `GET /v1/machines` for the last [`MACHINES_SINCE`]: each machine's load, for the
+    /// machines row under the vitals; none in a snapshot taken before the UI read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machines: Option<Answer<MachineList>>,
 }
+
+/// How far back the machines row reads: an hour of samples, one a minute.
+pub const MACHINES_SINCE: jiff::SignedDuration = jiff::SignedDuration::from_hours(1);
 
 /// What the server holds for you, read as you (`<machine>:human`): `GET /v1/push` and
 /// `GET /v1/inbox`. The client that reads them is passive, so the server doesn't record
@@ -175,12 +182,13 @@ impl Snapshot {
             samples: Vec::new(),
             you: None,
             agents: None,
+            machines: None,
         }
     }
 
     /// Reads everything the screens show from `client`, with GET requests only.
-    /// `/metrics` and `/v1/agents` are optional: a server that refuses either, or is too
-    /// old for the agents list, still gives a snapshot.
+    /// `/metrics`, `/v1/agents` and `/v1/machines` are optional: a server that refuses
+    /// one, or is too old for the agents or machines list, still gives a snapshot.
     ///
     /// # Errors
     /// The first read of `/v1` that fails.
@@ -204,6 +212,11 @@ impl Snapshot {
         }
         let metrics = client.read_metrics().ok();
         let agents = Answer::of(client.read("/agents", &[]));
+        let since = now
+            .checked_sub(MACHINES_SINCE)
+            .unwrap_or(Timestamp::MIN)
+            .to_string();
+        let machines = Answer::of(client.read("/machines", &[("since", since.as_str())]));
         let mut snapshot = Self {
             schema: SnapshotShape::V1,
             taken_at: now,
@@ -219,6 +232,7 @@ impl Snapshot {
             samples: Vec::new(),
             you: None,
             agents: Some(agents),
+            machines: Some(machines),
         };
         snapshot.samples.push(snapshot.sample());
         Ok(snapshot)
