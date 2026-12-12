@@ -97,7 +97,7 @@ struct Case {
     name: &'static str,
     stmt: Stmt,
     rows: usize,
-    // Empty for tasks, whose optional-status OR prevents a status lookup in 4.0.1.
+    // Empty for the queries that read every status (and so the whole table).
     index_accesses: &'static [&'static str],
 }
 
@@ -114,6 +114,66 @@ fn candidate_page(
         .bind(LABELS, labels.to_vec())
         .bind(PAGE, 3_i64)
         .bind(START, start)
+}
+
+/// What `tasks` reads across projects: every status in one query, then one query per status.
+fn everywhere_cases(labels: &[String], all: usize) -> Vec<Case> {
+    let bind = |stmt: Stmt| {
+        stmt.bind(LABELS, labels.to_vec())
+            .bind(CLAIMED_BY, Option::<String>::None)
+            .bind(AFTER, Option::<RecordId>::None)
+            .bind(PAGE, i64::from(u32::MAX))
+    };
+    let mut cases = vec![Case {
+        name: "tasks everywhere",
+        stmt: bind(everywhere_stmts(&[]).remove(0)),
+        rows: all * 2,
+        index_accesses: &[],
+    }];
+    // The seed's status is `n % 4`: 0 open, 1 in_progress, 2 blocked, 3 closed; `x` is on
+    // every task but the multiples of 3.
+    for (status, remainder, access) in [
+        ("open", 0, &["index: task_status_first, access: ['open']"]),
+        (
+            "in_progress",
+            1,
+            &["index: task_status_first, access: ['in_progress']"],
+        ),
+        (
+            "blocked",
+            2,
+            &["index: task_status_first, access: ['blocked']"],
+        ),
+        (
+            "closed",
+            3,
+            &["index: task_status_first, access: ['closed']"],
+        ),
+    ] {
+        let per_project = (1..=32)
+            .filter(|n| n % 4 == remainder && (labels.is_empty() || n % 3 != 0))
+            .count();
+        cases.push(Case {
+            name: "tasks everywhere with a status",
+            stmt: bind(everywhere_stmts(&[status.to_owned()]).remove(0)),
+            rows: per_project * 2,
+            index_accesses: access,
+        });
+        // A page from a cursor still seeks the status's prefix: from `first-16`, `first`
+        // has at least three tasks of each status left, with `x` or without it.
+        cases.push(Case {
+            name: "tasks everywhere with a status, a cursor and a limit",
+            stmt: everywhere_stmts(&[status.to_owned()])
+                .remove(0)
+                .bind(LABELS, labels.to_vec())
+                .bind(CLAIMED_BY, Option::<String>::None)
+                .bind(AFTER, Some(task_record(&"first-16".parse().unwrap())))
+                .bind(PAGE, 3_i64),
+            rows: 3,
+            index_accesses: access,
+        });
+    }
+    cases
 }
 
 fn cases() -> Vec<Case> {
@@ -153,22 +213,20 @@ fn cases() -> Vec<Case> {
                 ready,
             ),
         ] {
-            for (name, sql, projects) in [
-                ("tasks in project", TASKS_IN_PROJECT, 1),
-                ("tasks everywhere", TASKS_EVERYWHERE, 2),
-            ] {
-                cases.push(Case {
-                    name,
-                    stmt: Stmt::new(sql)
-                        .bind(PROJECT, project.clone())
-                        .bind(STATUSES, statuses.clone())
-                        .bind(LABELS, labels.clone())
-                        .bind(CLAIMED_BY, Option::<String>::None),
-                    rows: count * projects,
-                    index_accesses: &[],
-                });
-            }
+            cases.push(Case {
+                name: "tasks in project",
+                stmt: Stmt::new(TASKS_IN_PROJECT)
+                    .bind(PROJECT, project.clone())
+                    .bind(STATUSES, statuses.clone())
+                    .bind(LABELS, labels.clone())
+                    .bind(CLAIMED_BY, Option::<String>::None)
+                    .bind(AFTER, Option::<RecordId>::None)
+                    .bind(PAGE, i64::from(u32::MAX)),
+                rows: count,
+                index_accesses: &[],
+            });
         }
+        cases.extend(everywhere_cases(&labels, all));
     }
     cases.extend([
         Case {

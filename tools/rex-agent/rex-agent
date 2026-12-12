@@ -302,7 +302,8 @@ Read the task file and carry it out."""
 CODEX_MUSTER_PROMPT = """\
 You hold Muster task {task}, but your sandbox may not reach Muster, so rex-agent acts on it \
 for you from your final message. To close the task once its acceptance criteria pass, make the \
-first line of your final message exactly `DONE` and put your report below it. To block it on a \
+first line of your final message exactly `DONE` and put your report below it, unless the \
+repository's own rules (its AGENTS.md) say to leave the task open: then don't write `DONE`. To block it on a \
 person, make the first line `BLOCKED: <the reason>`. Any other final message is added to the \
 task as a report note, and the task stays in progress. Where the task says to run `muster \
 close`, `muster block` or `muster note`, do this instead."""
@@ -310,7 +311,58 @@ close`, `muster block` or `muster note`, do this instead."""
 WORKTREE_PROMPT = """\
 You are working in a dedicated git worktree on branch {branch}. Stay inside this \
 worktree. When the task is complete, commit your work on this branch with a clear \
-message; do not merge, rebase onto, or push other branches."""
+message; do not merge or rebase onto other branches, and push only your own branch, with \
+`git push origin HEAD:{branch}`."""
+
+# An auditor pushes to another branch: the audited pull request's, which its worktree starts
+# at. The prompt names that branch, and only when audit_branch() found it.
+WORKTREE_AUDIT_PROMPT = """\
+This task is an audit: you may also push your fixes to {pr_branch}, the audited pull \
+request's branch, with `git push origin HEAD:{pr_branch}`, and to no other branch."""
+
+AUDIT_TITLE = re.compile(r"Audit PR #([0-9]+):")
+AUDIT_BASE = re.compile(r"origin/([A-Za-z0-9_][A-Za-z0-9._/-]*)")
+
+
+def worktree_prompt(branch, pr_branch=None):
+    """The worktree paragraph of a worker's first prompt; PR_BRANCH, the audited pull
+    request's branch, adds the auditor's push to it."""
+    text = WORKTREE_PROMPT.format(branch=branch)
+    if pr_branch:
+        text += " " + WORKTREE_AUDIT_PROMPT.format(pr_branch=pr_branch)
+    return text
+
+
+def audit_branch(labels, title, base, repo, pr_head=None):
+    """The branch an auditor may push to, or None (the plain prompt). All must hold: the task
+    carries the label `audit`, its title starts `Audit PR #N:`, the worker was spawned with
+    `--base origin/<branch>`, and (gh answering) <branch> is pull request N's head branch, in
+    this repository rather than a fork (the push goes to origin, so a fork's branch of the same
+    name isn't the pull request's). What the orchestrator typed (the base) names the branch,
+    not the task's text; an unreadable label, title or answer from gh grants nothing. PR_HEAD
+    replaces the gh call (tests)."""
+    m = AUDIT_TITLE.match(title or "")
+    b = AUDIT_BASE.fullmatch(base or "")
+    if "audit" not in labels or not m or not b:
+        return None
+    if pr_head is None:
+        pr_head = pr_head_branch(m.group(1), repo)
+    return b.group(1) if pr_head == b.group(1) else None
+
+
+def pr_head_branch(number, repo):
+    """Pull request NUMBER's head branch, if it is a branch of this repository; None when gh is
+    missing, fails, takes over 30 seconds or answers with anything else."""
+    try:
+        p = subprocess.run(["gh", "pr", "view", number, "--json", "headRefName,isCrossRepository"],
+                           cwd=repo, capture_output=True, text=True, timeout=30)
+        if p.returncode != 0:
+            return None
+        pr = json.loads(p.stdout)
+        head = pr["headRefName"]
+    except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError):
+        return None
+    return head if isinstance(head, str) and pr.get("isCrossRepository") is False else None
 
 
 # ---------------------------------------------------------------- run files
@@ -2158,11 +2210,28 @@ def render_brief(detail):
           "- Record progress or a finding as you go: `muster note \"$MUSTER_TASK\" --kind progress` "
           "(or `finding`, `question`), the text on standard input.\n"
           "- When every acceptance criterion passes, close the task with your report on standard "
-          "input: `muster close \"$MUSTER_TASK\" --report -`.\n"
+          "input: `muster close \"$MUSTER_TASK\" --report -`, unless the repository's own rules "
+          "(its AGENTS.md or CLAUDE.md) say to leave the task open: then do as they say.\n"
           "- If you can't go on without a person, block it with the reason: `muster block "
           "\"$MUSTER_TASK\" --on person --reason \"<why>\"`.\n"
           "- Exit 4 from any of these means you no longer hold the task: stop working on it.\n")
     return o
+
+
+def muster_labels_title(task_id, agent):
+    """The task's labels and title, from `muster show ID --json`; (empty set, "") if they can't
+    be read (the worker then gets the plain worktree prompt, which never grants more)."""
+    p = muster(["--json", "show", task_id], agent=agent)
+    try:
+        if p.returncode != 0:
+            return set(), ""
+        t = json.loads(p.stdout)["task"]
+        labels, title = t.get("labels") or [], t.get("title")
+        if not isinstance(labels, list) or not isinstance(title, str):
+            return set(), ""
+        return {l for l in labels if isinstance(l, str)}, title
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return set(), ""
 
 
 def muster_brief(task_id, agent):
@@ -2322,7 +2391,10 @@ def cmd_spawn(a):
 def _spawn(a, session, name, d, task, cwd, agent, label, acct, acct_env, model, effort, claim,
            started):
     """cmd_spawn once the spawn is checked (and its task claimed, if it is from Muster)."""
+    labels, title = set(), ""
+    audit = None  # the audited pull request's branch, once the worktree's base is known
     if claim:
+        labels, title = muster_labels_title(claim["task"], name)
         brief = muster_brief(claim["task"], name)
         task = brief.rstrip("\n") + "\n" + (EXTRA_BRIEF + task.strip() + "\n" if task.strip() else "")
     meta = {"name": name, "session": session, "cwd": cwd, "created": time.time(),
@@ -2378,7 +2450,9 @@ def _spawn(a, session, name, d, task, cwd, agent, label, acct, acct_env, model, 
             meta["seeded_from"] = src
             print(note, file=sys.stderr)
         cwd = wt
-        prompt += "\n\n" + WORKTREE_PROMPT.format(branch=branch)
+        audit = audit_branch(labels, title, base, repo)
+        meta["audit_branch"] = audit
+        prompt += "\n\n" + worktree_prompt(branch, audit)
 
     os.makedirs(d, exist_ok=True)
     if claim:
@@ -2446,7 +2520,7 @@ def _spawn(a, session, name, d, task, cwd, agent, label, acct, acct_env, model, 
         agy_prompt = AGY_WORKER_PROMPT.format(cwd=cwd, orch=orch, orch_line=orch_line,
                                               share=share_text)
         if meta.get("branch"):
-            agy_prompt += "\n\n" + WORKTREE_PROMPT.format(branch=meta["branch"])
+            agy_prompt += "\n\n" + worktree_prompt(meta["branch"], audit)
         write_atomic(os.path.join(d, "system-prompt.md"), agy_prompt + "\n")
         hooks_dir = write_agy_hooks(name, pin_home=bool(acct_env))
         meta["agy_hooks_dir"] = hooks_dir
@@ -2465,7 +2539,7 @@ def _spawn(a, session, name, d, task, cwd, agent, label, acct, acct_env, model, 
     else:
         wt_note = ""
         if meta.get("branch"):
-            wt_note = " " + WORKTREE_PROMPT.format(branch=meta["branch"])
+            wt_note = " " + worktree_prompt(meta["branch"], audit)
         orch_agent = (meta.get("orchestrator") or {}).get("agent") or "claude"
         orch_kind = "Antigravity" if orch_agent == "agy" else "Claude"
         orch = ("the orchestrator, the %s session named %s," % (orch_kind, orch_name)) if pushing \

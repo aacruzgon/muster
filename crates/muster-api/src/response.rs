@@ -52,6 +52,12 @@ pub struct ListParams {
     /// Only tasks this agent holds (`muster list --mine` sends its own agent).
     #[param(value_type = Option<schema::AgentIdParam>, inline)]
     pub claimed_by: Option<AgentId>,
+    /// At most this many; 100 when absent. More than 500 is refused.
+    #[param(value_type = Option<u32>, minimum = 1, maximum = 500)]
+    pub limit: Option<NonZeroU32>,
+    /// Only tasks after this one, in id order: the `next` of the page before.
+    #[param(value_type = Option<schema::TaskIdParam>, inline)]
+    pub after: Option<TaskId>,
 }
 
 /// `GET /v1/search`.
@@ -213,6 +219,11 @@ pub struct SearchHitView {
 pub struct TaskList {
     /// The tasks, without claim tokens.
     pub tasks: Vec<TaskView>,
+    /// `list` only, and only when more tasks follow: the last task of this page. Send it as
+    /// `after` for the next page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(schema_with = schema::task_id)]
+    pub next: Option<TaskId>,
 }
 
 /// `GET /v1/tasks/{id}`: one task with its links, and its notes and history when

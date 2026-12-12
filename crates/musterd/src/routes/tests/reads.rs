@@ -276,6 +276,93 @@ async fn export_streams_projects_tasks_links_and_notes_as_ndjson_without_tokens(
 }
 
 #[tokio::test]
+async fn list_pages_in_id_order_and_names_where_the_next_page_starts() {
+    let app = App::new();
+    app.project().await;
+    for title in ["a", "b", "c"] {
+        app.task(title).await;
+    }
+    let first = app.get("/tasks?limit=2").await.json();
+    assert_eq!(ids(&first), ["uwb-1", "uwb-2"]);
+    assert_eq!(first["next"], "uwb-2");
+    let last = app.get("/tasks?limit=2&after=uwb-2").await.json();
+    assert_eq!(ids(&last), ["uwb-3"]);
+    assert!(last.get("next").is_none());
+    let exact = app.get("/tasks?limit=3").await.json();
+    assert_eq!(ids(&exact).len(), 3);
+    assert!(exact.get("next").is_none());
+    app.get("/tasks?limit=0")
+        .await
+        .expect_problem(ExitCode::BadInput);
+}
+
+/// A page's bounds (#151): no `limit` is 100, 500 is the most, a `limit` over 500 (`u32::MAX`
+/// included), one that isn't one whole number from 1 and an `after` that isn't one task id are
+/// refused, and an `after` that names no task of the project is still a place in id order:
+/// another project's id before this one starts the list at its first task, one after it,
+/// or a number never issued, leaves nothing.
+#[tokio::test]
+async fn list_pages_hold_100_by_default_refuse_over_500_and_read_after_as_a_place_in_id_order() {
+    let app = App::new();
+    app.project().await;
+    for n in 1..=502 {
+        app.task(&format!("t{n}")).await;
+    }
+    let default = app.get("/tasks?project=uwb").await.json();
+    assert_eq!(ids(&default).len(), 100);
+    assert_eq!(ids(&default)[99], "uwb-100");
+    assert_eq!(default["next"], "uwb-100");
+    let most = app.get("/tasks?project=uwb&limit=500").await.json();
+    assert_eq!(ids(&most).len(), 500);
+    assert_eq!(most["next"], "uwb-500");
+    let rest = app
+        .get("/tasks?project=uwb&limit=500&after=uwb-500")
+        .await
+        .json();
+    assert_eq!(ids(&rest), ["uwb-501", "uwb-502"]);
+    assert!(rest.get("next").is_none());
+    for bad in [
+        "limit=-1",
+        "limit=abc",
+        "limit=1.5",
+        "limit=",
+        "limit=501",
+        "limit=4294967295",
+        "limit=4294967296",
+        "limit=2&limit=3",
+        "after=uwb",
+        "after=uwb-0",
+        "after=uwb-01",
+        "after=UWB-1",
+        "after=uwb-1&after=uwb-2",
+    ] {
+        let problem = app
+            .get(&format!("/tasks?{bad}"))
+            .await
+            .expect_problem(ExitCode::BadInput);
+        assert!(!problem.detail().is_empty(), "{bad}");
+    }
+    let over = app
+        .get("/tasks?limit=501")
+        .await
+        .expect_problem(ExitCode::BadInput);
+    assert_eq!(over.detail(), "limit is at most 500");
+    let before = app
+        .get("/tasks?project=uwb&limit=2&after=aaa-7")
+        .await
+        .json();
+    assert_eq!(ids(&before), ["uwb-1", "uwb-2"]);
+    for past in ["zzz-1", "uwb-9999"] {
+        let none = app
+            .get(&format!("/tasks?project=uwb&after={past}"))
+            .await
+            .json();
+        assert!(ids(&none).is_empty(), "{past}");
+        assert!(none.get("next").is_none(), "{past}");
+    }
+}
+
+#[tokio::test]
 async fn agents_lists_every_machines_agents_with_their_claims_and_the_retired_when_asked() {
     use muster_store::Store as _;
 

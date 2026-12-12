@@ -804,6 +804,23 @@ paths:
           type: string
           description: An agent, machine:name, such as mac:w-build-3
           pattern: ^[a-z][a-z0-9-]{0,31}:[A-Za-z0-9][A-Za-z0-9._-]{0,47}$
+      - name: limit
+        in: query
+        description: At most this many; 100 when absent. More than 500 is refused.
+        required: false
+        schema:
+          type: integer
+          format: int32
+          maximum: 500
+          minimum: 1
+      - name: after
+        in: query
+        description: 'Only tasks after this one, in id order: the `next` of the page before.'
+        required: false
+        schema:
+          type: string
+          description: A task id, such as uwb-17
+          pattern: ^[a-z][a-z0-9-]{0,15}-[1-9][0-9]*$
       - $ref: '#/components/parameters/Muster-Agent'
       - $ref: '#/components/parameters/Muster-Agent-Kind'
       - $ref: '#/components/parameters/Muster-Agent-Model'
@@ -2877,6 +2894,10 @@ components:
       required:
       - tasks
       properties:
+        next:
+          type: string
+          description: A task id, such as uwb-17
+          pattern: ^[a-z][a-z0-9-]{0,15}-[1-9][0-9]*$
         tasks:
           type: array
           items:

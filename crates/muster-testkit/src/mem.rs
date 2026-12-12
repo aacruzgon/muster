@@ -1338,6 +1338,8 @@ impl Store for MemStore {
                     .as_ref()
                     .is_none_or(|a| t.claim().is_some_and(|c| c.agent == *a))
             })
+            .filter(|t| filter.after.as_ref().is_none_or(|a| t.id > *a))
+            .take(filter.limit.map_or(usize::MAX, |n| n.get() as usize))
             .cloned()
             .collect())
     }

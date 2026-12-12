@@ -197,7 +197,9 @@ fn finishing(out: &mut String) -> core::fmt::Result {
     writeln!(
         out,
         "- When every acceptance criterion passes, close the task with your report on \
-             standard input: `muster close \"$MUSTER_TASK\" --report -`."
+             standard input: `muster close \"$MUSTER_TASK\" --report -`, unless the \
+             repository's own rules (its AGENTS.md or CLAUDE.md) say to leave the task open: \
+             then do as they say."
     )?;
     writeln!(
         out,
@@ -318,6 +320,18 @@ mod tests {
         for absent in ["## Notes", "part of", "It blocks"] {
             assert!(!text.contains(absent), "{absent:?} in:\n{text}");
         }
+    }
+
+    #[test]
+    fn the_close_line_defers_to_a_repository_that_says_to_leave_the_task_open() {
+        // In step with rex-agent's render_brief (tools/rex-agent/rex-agent), the fallback for a
+        // CLI without --brief: a worker closes its task unless the repository's rules say not to.
+        let text = brief().render();
+        let close = "- When every acceptance criterion passes, close the task with your report \
+                     on standard input: `muster close \"$MUSTER_TASK\" --report -`, unless the \
+                     repository's own rules (its AGENTS.md or CLAUDE.md) say to leave the task \
+                     open: then do as they say.\n";
+        assert!(text.contains(close), "{close:?} missing from:\n{text}");
     }
 
     #[test]

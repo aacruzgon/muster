@@ -50,8 +50,10 @@ const IDS: Param = Param::new("ids");
 const PROJECT: Param = Param::new("project");
 const LABELS: Param = Param::new("labels");
 const STATUSES: Param = Param::new("statuses");
+const STATUS: Param = Param::new("status");
 const CLAIMED_BY: Param = Param::new("claimed_by");
 const PAGE: Param = Param::new("page");
+const AFTER: Param = Param::new("cursor");
 const START: Param = Param::new("start");
 const NOW: Param = Param::new("now");
 
@@ -66,11 +68,18 @@ const EXISTS: &str = "SELECT VALUE id FROM $id";
 const TASKS_IN_PROJECT: &str = "SELECT *, record::id(id) AS key FROM task \
     WHERE project = $project AND (array::len($statuses) = 0 OR status IN $statuses) \
     AND labels CONTAINSALL $labels AND ($claimed_by = NONE OR claim.agent = $claimed_by) \
-    ORDER BY id";
+    AND ($cursor = NONE OR id > $cursor) ORDER BY id LIMIT $page";
 const TASKS_EVERYWHERE: &str = "SELECT *, record::id(id) AS key FROM task \
-    WHERE (array::len($statuses) = 0 OR status IN $statuses) \
+    WHERE labels CONTAINSALL $labels AND ($claimed_by = NONE OR claim.agent = $claimed_by) \
+    AND ($cursor = NONE OR id > $cursor) ORDER BY id LIMIT $page";
+// One status of `TASKS_EVERYWHERE`. SurrealDB 4.0.1 seeks `task_status_first` only for a plain
+// `status = $status` conjunct, never for the OR-with-parameter `array::len($statuses) = 0 OR
+// status IN $statuses`, which is a table scan (GitHub #237), so `tasks` runs this once per
+// status and merges the rows by id.
+const TASKS_EVERYWHERE_WITH_STATUS: &str = "SELECT *, record::id(id) AS key FROM task \
+    WHERE status = $status \
     AND labels CONTAINSALL $labels AND ($claimed_by = NONE OR claim.agent = $claimed_by) \
-    ORDER BY id";
+    AND ($cursor = NONE OR id > $cursor) ORDER BY id LIMIT $page";
 // The candidates of `ready`: what `assess` could call ready, with the facts it needs beside
 // each, so one query reads a task, its blockers' statuses and its parent's deferral together.
 // A task deferred past `$now` is pruned here, since `assess` refuses it anyway, so each page
@@ -388,31 +397,67 @@ pub(crate) async fn task(store: &SurrealStore, id: &TaskId) -> StoreResult<Task>
         .await
 }
 
+/// The queries that read tasks across projects: one per status given (each seeks
+/// `task_status_first`), or the one that reads every status. The index test explains exactly
+/// these, so `tasks` cannot go back to the table scan unseen.
+fn everywhere_stmts(statuses: &[String]) -> Vec<Stmt> {
+    if statuses.is_empty() {
+        return vec![Stmt::new(TASKS_EVERYWHERE)];
+    }
+    statuses
+        .iter()
+        .map(|status| Stmt::new(TASKS_EVERYWHERE_WITH_STATUS).bind(STATUS, status.clone()))
+        .collect()
+}
+
 /// [`crate::Store::tasks`]: the tasks a filter keeps, in id order.
 pub(crate) async fn tasks(store: &SurrealStore, filter: &TaskFilter) -> StoreResult<Vec<Task>> {
     let statuses: Vec<String> = filter.statuses.iter().map(ToString::to_string).collect();
     let labels: Vec<String> = filter.labels.iter().cloned().collect();
     let claimed_by: Option<String> = filter.claimed_by.as_ref().map(ToString::to_string);
     let (statuses, labels, claimed_by) = (&statuses, &labels, &claimed_by);
+    let after: Option<RecordId> = filter.after.as_ref().map(task_record);
+    let after = &after;
+    let page = filter
+        .limit
+        .map_or(i64::from(u32::MAX), |n| i64::from(n.get()));
+    let keep = filter.limit.map_or(usize::MAX, |n| {
+        usize::try_from(n.get()).unwrap_or(usize::MAX)
+    });
     let project = filter.project.as_ref();
     store
         .read(|tx| async move {
             let result = async {
-                let stmt = match project {
+                let stmts = match project {
                     Some(project) => {
                         known_project(&tx, project).await?;
-                        Stmt::new(TASKS_IN_PROJECT).bind(PROJECT, project_record(project))
+                        vec![
+                            Stmt::new(TASKS_IN_PROJECT)
+                                .bind(PROJECT, project_record(project))
+                                .bind(STATUSES, statuses.clone()),
+                        ]
                     }
-                    None => Stmt::new(TASKS_EVERYWHERE),
+                    None => everywhere_stmts(statuses),
+                };
+                let mut tasks = Vec::new();
+                for stmt in stmts {
+                    let mut res = tx
+                        .run(
+                            stmt.bind(LABELS, labels.clone())
+                                .bind(CLAIMED_BY, claimed_by.clone())
+                                .bind(AFTER, after.clone())
+                                .bind(PAGE, page),
+                        )
+                        .await?;
+                    for row in rows(&mut res, 0)? {
+                        tasks.push(stored_task(row).map_err(Fail::from)?);
+                    }
                 }
-                .bind(STATUSES, statuses.clone())
-                .bind(LABELS, labels.clone())
-                .bind(CLAIMED_BY, claimed_by.clone());
-                let mut res = tx.run(stmt).await?;
-                rows(&mut res, 0)?
-                    .into_iter()
-                    .map(|row| stored_task(row).map_err(Fail::from))
-                    .collect()
+                // One status per query comes back in id order each, a page at most; merge
+                // them and keep the first page. (A task has one status, so no id repeats.)
+                tasks.sort_by(|a, b| a.id.cmp(&b.id));
+                tasks.truncate(keep);
+                Ok(tasks)
             }
             .await;
             (tx, result)

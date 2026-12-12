@@ -25,7 +25,7 @@ The labels are defined in `.github/labels.tsv`; `.github/sync-labels.sh --prune`
 - an **`audit:`** label for where its audit stands: `audit: needed` when it is opened, `audit: changes` while must-fix findings are open, `audit: passed` once the `audit` status is set;
 - **`agent: claude`**, **`agent: codex`** or **`agent: agy`** when a worker built it.
 
-Add `contract` to a change to a shared contract (core types, the `Store` trait, the API), which merges before the lanes catch up with `main`. Add `breaking` to anything that breaks `/v1`, the schema or the CLI's JSON. Until Gate 3, when `/v1` ships, it also lets a pull request break `/v1` through CI: `openapi` then shows oasdiff's findings as warnings and passes, on the pull request and on the push to `main` that merges it ([Versioning](../versioning.md#cli-and-server-compatibility)). After the label is added or removed, `openapi` is rerun by hand ([below](#ci)). Add `decision` to work that waits on the user. Findings filed as issues carry a `finding:` label for their severity. Workers set labels with `gh pr create --label` and `gh pr edit --add-label/--remove-label`.
+Add `contract` to a change to a shared contract (core types, the `Store` trait, the API), which merges before the lanes catch up with `main`. Add `breaking` to anything that breaks `/v1`, the schema or the CLI's JSON. Until Gate 3, when `/v1` ships, it also lets a pull request break `/v1` through CI: `openapi` then shows oasdiff's findings as warnings and passes, on the pull request and on the push to `main` that merges it ([Versioning](../versioning.md#cli-and-server-compatibility)). After the label is added or removed, `openapi` is rerun by hand ([below](#ci)). Add `decision` to work that waits on the user. Audit issues carry `audit` ([audit tasks](audit.md#audit-tasks)), and findings filed as issues carry a `finding:` label for their severity. Workers set labels with `gh pr create --label` and `gh pr edit --add-label/--remove-label`.
 
 ## CI
 
@@ -107,6 +107,8 @@ Dependabot's own update jobs run on GitHub-hosted runners, not on the self-hoste
 
 ## Who does what
 
+The rules every agent follows, in a line each, are in [`AGENTS.md`](../../AGENTS.md); this section is the order of work. An audit is a [Muster task](audit.md#audit-tasks).
+
 **Implementation worker**, on `agent/<name>` (the worker's name) in its own worktree:
 
 1. Commits by concern, running the [checks that fit its machine](#what-runs-where).
@@ -117,8 +119,8 @@ Dependabot's own update jobs run on GitHub-hosted runners, not on the self-hoste
 
 **Auditor**, a separate Claude worker, usually `deep`, that didn't write the change, and never a Codex or agy worker ([audit procedure](audit.md)):
 
-1. Audits the pull request's head: `gh pr checkout <n>` in its own worktree, `gh pr diff <n>`, the docs that specify the change, and the CI results.
-2. Pushes its fixes, each with a test that fails first, to the same branch.
+1. Audits the pull request's head in its own worktree, which starts there ([audit tasks](audit.md#audit-tasks)): `gh pr diff <n>`, the docs that specify the change, and the CI results.
+2. Pushes its fixes, each with a test that fails first, to the same branch (`git push origin HEAD:<the PR's branch>`).
 3. Posts its report as a comment on the pull request: `gh pr comment <n> --body-file <report>`.
 4. If no must-fix finding remains, sets the `audit` status on the head it audited ([below](#the-audit-status)) and swaps `audit: needed` for `audit: passed`. If any remains, it sets `failure` and `audit: changes`, and the orchestrator sends the branch back to its author.
 

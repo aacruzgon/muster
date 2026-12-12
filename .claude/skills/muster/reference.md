@@ -29,7 +29,7 @@ Reads:
 | `muster ready [--label L] [--limit 20]` | Ready tasks by priority, then age; never epics |
 | `muster show ID [--notes] [--events]` | One task, with its links, claim, notes and history |
 | `muster show ID --brief` | The Markdown brief a worker is started with (not with `--json`) |
-| `muster list [--status S] [--mine] [--label L]` | Tasks by status: `open`, `in_progress`, `blocked`, `closed` |
+| `muster list [--status S] [--mine] [--label L] [--limit N] [--after ID]` | Tasks by status: `open`, `in_progress`, `blocked`, `closed`, in id order; every page unless `--limit` or `--after` asks for one, which then ends `more: --after ID` (JSON `next`) |
 | `muster search TEXT [--limit 20]` | Full-text search; every word must appear somewhere in the task or its notes |
 | `muster status` / `muster doctor` | Reachability and versions / health checks |
 | `muster schema NAME` | The JSON Schema of a command's `--json` output (`muster schema problem` for errors) |

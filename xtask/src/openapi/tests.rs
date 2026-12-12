@@ -376,8 +376,10 @@ fn each_operation_takes_its_query_parameters() {
         (
             "listTasks",
             vec![
+                ("after", false),
                 ("claimed_by", false),
                 ("label", false),
+                ("limit", false),
                 ("project", false),
                 ("status", false),
             ],
