@@ -22,9 +22,11 @@
 //! | disk | `df -Pk <path>` | the same |
 //! | GPUs | `nvidia-smi`, where it is | none: Apple's GPUs need `sudo` |
 
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command as Process;
+use std::process::{Command as Process, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use jiff::{SignedDuration, Timestamp};
 use muster_api::{GpuBody, MachineList, MachineReport, MachineSampleView, MachineView};
@@ -92,11 +94,11 @@ pub(super) fn execute(
         } => {
             let disk = disk.clone().unwrap_or_else(|| default_disk(ctx));
             let Some(every) = every else {
-                return report(ctx, host, &System, &disk);
+                return report(ctx, host, &System::new(), &disk);
             };
             let pause = every.unsigned_abs();
             loop {
-                if let Err(e) = report(ctx, host, &System, &disk) {
+                if let Err(e) = report(ctx, host, &System::new(), &disk) {
                     // A reporter keeps reporting: a server that is down, or a figure
                     // that failed once, is tried again at the next interval.
                     let _ = writeln!(io::stderr(), "muster host report: {e}");
@@ -241,8 +243,23 @@ pub(crate) trait Probe {
     fn cpus(&self) -> Option<u32>;
 }
 
-/// This machine.
-struct System;
+/// This machine. Each command it runs has `timeout` to finish, so a hung one (a wedged
+/// `nvidia-smi`, a `df` on a dead network mount) is a figure missing from one reading
+/// rather than a reporter that never reports again.
+struct System {
+    timeout: Duration,
+}
+
+impl System {
+    /// How long one command may take: a few seconds, well inside the shortest `--every`.
+    const TIMEOUT: Duration = Duration::from_secs(5);
+
+    const fn new() -> Self {
+        Self {
+            timeout: Self::TIMEOUT,
+        }
+    }
+}
 
 impl Probe for System {
     fn file(&self, path: &str) -> Option<String> {
@@ -250,15 +267,46 @@ impl Probe for System {
     }
 
     fn output(&self, program: &str, args: &[&str]) -> Option<String> {
-        let out = Process::new(program)
+        let mut child = Process::new(program)
             .args(args)
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
             .ok()?;
-        out.status
+        // The output is read on its own thread, so a command that fills the pipe can't
+        // block, and one that hangs leaves only that thread waiting on it.
+        let mut stdout = child.stdout.take()?;
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let read = stdout.read_to_end(&mut bytes).map(|_| bytes);
+            let _ = tx.send(read);
+        });
+        let deadline = Instant::now() + self.timeout;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                // Still running at the deadline, or it can't be waited on: this child is
+                // ours, stopped by its own handle. A child the kernel won't stop is left.
+                Ok(None) | Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.try_wait();
+                    return None;
+                }
+            }
+        };
+        let left = deadline.saturating_duration_since(Instant::now());
+        let bytes = rx
+            .recv_timeout(left.max(Duration::from_millis(100)))
+            .ok()?
+            .ok()?;
+        status
             .success()
-            .then(|| String::from_utf8(out.stdout).ok())
+            .then(|| String::from_utf8(bytes).ok())
             .flatten()
     }
 
@@ -646,6 +694,86 @@ mod tests {
             ),
             Err(ReadError::Unsupported("windows".to_owned()))
         );
+    }
+
+    /// A machine whose `nvidia-smi` is a stub script that never answers, run for real;
+    /// every other figure is canned.
+    struct HungGpu {
+        canned: Canned,
+        system: System,
+        stub: PathBuf,
+    }
+
+    impl Probe for HungGpu {
+        fn file(&self, path: &str) -> Option<String> {
+            Probe::file(&self.canned, path)
+        }
+        fn output(&self, program: &str, args: &[&str]) -> Option<String> {
+            if program == "nvidia-smi" {
+                self.system.output(&self.stub.to_string_lossy(), args)
+            } else {
+                Probe::output(&self.canned, program, args)
+            }
+        }
+        fn cpus(&self) -> Option<u32> {
+            self.canned.cpus()
+        }
+    }
+
+    /// A stub script in `dir` that prints `first` and then hangs.
+    fn stub(dir: &Path, first: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("nvidia-smi");
+        std::fs::write(&path, format!("#!/bin/sh\necho '{first}'\nexec sleep 30\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[test]
+    fn a_command_that_hangs_is_stopped_at_its_timeout_and_the_reading_goes_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let system = System {
+            timeout: Duration::from_millis(300),
+        };
+        let started = Instant::now();
+        let hung = stub(dir.path(), "40, 1000, 8000");
+        assert_eq!(system.output(&hung.to_string_lossy(), &[]), None);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+
+        // Without the GPU figure the reading is whole: the reporter's next minute comes.
+        let probe = HungGpu {
+            canned: Canned::new()
+                .file("/proc/loadavg", "2.50 1.00 0.50 3/900 12345\n")
+                .file(
+                    "/proc/meminfo",
+                    "MemTotal: 2097152 kB\nMemAvailable: 1048576 kB\n",
+                )
+                .command("df -Pk /", DF),
+            system,
+            stub: hung,
+        };
+        let started = Instant::now();
+        let report = read_machine(&probe, "linux", Path::new("/")).unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(report.gpus, []);
+        assert_eq!(report.memory_total_mib, 2_048);
+
+        // A command that answers in time is read as before, its exit status included.
+        let system = System::new();
+        assert_eq!(
+            system.output("sh", &["-c", "echo 'a b'"]).as_deref(),
+            Some("a b\n")
+        );
+        assert_eq!(system.output("sh", &["-c", "echo no; exit 3"]), None);
+        assert_eq!(system.output("/no/such/command", &[]), None);
     }
 
     #[test]
