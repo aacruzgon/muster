@@ -194,6 +194,11 @@ class AuditCatches(unittest.TestCase):
         self.notice(self.O[0], "claimed", "k")
         self.assertEqual(self.audit(), {"missing": 0, "invented": 0, "repeated": 1, "lost_writes": {}})
 
+    def test_a_duplicate_of_an_event_before_the_run_is_repeated(self):
+        self.notice(self.O[0], "expired", "older")
+        self.notice(self.O[0], "expired", "older")
+        self.assertEqual(self.audit()["repeated"], 1)
+
     def test_a_notice_no_event_calls_for_is_invented(self):
         self.notice(self.O[0], "blocked", "k")
         self.notice(self.W[1], "note_added", "n")

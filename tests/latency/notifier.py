@@ -869,7 +869,10 @@ def audit(load, client, live, start_stamp, stubs, metrics_before, metrics_after,
         for n in read_inbox(Client(client_server(client), client.token, a)):
             got.append(n)
     keys = Counter((n["agent"], n["kind"], n.get("event")) for n in got if n.get("event") in events)
-    dups = {k: c for k, c in keys.items() if c > 1}
+    # A repeat is never right, whatever its event: count it over every notice from an event,
+    # those of events before the run's feed window too.
+    every = Counter((n["agent"], n["kind"], n["event"]) for n in got if n.get("event"))
+    dups = {k: c for k, c in every.items() if c > 1}
     have = set(keys)
     missing = sorted(want - have)
     allowed = want.union(optional, *ready.values())
