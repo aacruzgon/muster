@@ -1727,6 +1727,164 @@ async fn a_long_hangs_notices_are_read_back_a_page_at_a_time() {
     notices_past_the_cap_while_a_push_hangs(super::HOLD * 2 + 50).await;
 }
 
+/// A `rex` stand-in that logs every push as [`rex_logging_pushes`] does, and whose pushes to
+/// `who` numbered in `hang` (counted from 1) hang for 30 s.
+fn rex_hanging_on(fx: &Fx, who: &str, hang: &[usize]) -> PathBuf {
+    let log = fx.dir.path().join("calls");
+    let count = fx.dir.path().join("count");
+    let program = fx.dir.path().join("rex-agent");
+    let hang: Vec<String> = hang.iter().map(ToString::to_string).collect();
+    muster_testkit::script::write_executable(
+        &program,
+        &format!(
+            "#!/bin/sh\nrecord=$(mktemp)\nprintf '%s\\n%s\\n==\\n' \"$2\" \"$3\" > \"$record\"\n\
+             cat \"$record\" >> '{log}'\nrm -f \"$record\"\n\
+             if [ \"$2\" = {who} ]; then\n\
+             n=$(( $(cat '{count}' 2>/dev/null || echo 0) + 1 ))\necho $n > '{count}'\n\
+             case $n in {cases}) exec sleep 30;; esac\nfi\n",
+            log = log.display(),
+            count = count.display(),
+            cases = hang.join("|"),
+        ),
+    );
+    fx.state.notices().set_rex_program(program.into_os_string());
+    log
+}
+
+/// A push that doesn't go while notices are read back ends the read-back: the cursor waits
+/// for it as for any push of the batch, the notices not pushed stay owed, those never tried
+/// with no try counted, and the recipient's next batch still goes. The next start pushes
+/// every one of them once, in order, and none that went before.
+#[tokio::test]
+async fn a_push_that_fails_while_reading_back_leaves_the_rest_for_the_next_start() {
+    let hold = super::HOLD;
+    let extra = 250;
+    let mut fx = Fx::new().await;
+    with_cursor(&fx);
+    let hang = Duration::from_secs(3);
+    fx.state.notices().set_push_timeout(hang);
+    // The first push hangs, and so does the first page read back.
+    let log = rex_hanging_on(&fx, "mac:slow", &[1, 3]);
+    let slow = fx.task().await;
+    let _ = fx.claim("mac:slow", &slow).await;
+    fx.push_to_rex("mac:slow").await;
+    fx.start();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let sizes = || -> Vec<usize> { pushes_in(&log).iter().map(|(_, n)| n.len()).collect() };
+    fx.note("mac:orch", &slow).await;
+    pushes_made(&log, 1).await;
+    let started = std::time::Instant::now();
+    for _ in 0..hold + extra {
+        fx.note("mac:orch", &slow).await;
+    }
+    for _ in 0..60 {
+        if fx.whole_inbox("mac:slow").await.len() == 1 + hold + extra {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        started.elapsed() < hang,
+        "all written while the first push hung"
+    );
+    let all_written = fx.newest_stamp().await.and_then(Versionstamp::next);
+
+    // The first page read back hangs: the cursor hasn't passed the batch it belongs to.
+    pushes_made(&log, 3).await;
+    assert_eq!(sizes(), [1, hold, hold], "the first page read back hangs");
+    assert_ne!(
+        read_cursor(&fx.cursor_path()).unwrap(),
+        all_written,
+        "the cursor waits for the read-back"
+    );
+
+    // It times out: the rest of the read-back stays owed, untried, and nothing more of it
+    // is pushed while this notifier runs; the cursor passes the batch.
+    tokio::time::sleep(hang + Duration::from_millis(1_500)).await;
+    let inbox: Vec<u64> = fx
+        .whole_inbox("mac:slow")
+        .await
+        .iter()
+        .map(|n| n.number.get())
+        .collect();
+    assert_eq!(sizes(), [1, hold, hold], "nothing past the failed page");
+    // The pushes that hung count a try each; the rest were never tried.
+    let want: Vec<(String, u64, u32)> = inbox
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i == 0 || *i > hold)
+        .map(|(i, n)| ("mac:slow".to_owned(), *n, u32::from(i <= 2 * hold)))
+        .collect();
+    assert_eq!(fx.all_owed().await, want);
+    assert_eq!(read_cursor(&fx.cursor_path()).unwrap(), all_written);
+
+    // The recipient's next batch still goes, and is settled before the stop (or the next
+    // start would rightly push it again).
+    fx.note("mac:orch", &slow).await;
+    pushes_made(&log, 4).await;
+    assert_eq!(sizes(), [1, hold, hold, 1]);
+    assert_eq!(fx.wait_all_owed(&want).await, want);
+    let before = pushes_in(&log).len();
+
+    // Started again, on a clock past the notices': every notice still owed is pushed once,
+    // in order, and none that went before.
+    fx.stop().await;
+    fx.clock.advance(SignedDuration::from_secs(1)).unwrap();
+    fx.start();
+    assert_eq!(fx.wait_all_owed(&[]).await, []);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let again: Vec<String> = pushes_in(&log)[before..]
+        .iter()
+        .flat_map(|(_, n)| n.clone())
+        .collect();
+    let owed_then: Vec<String> = want
+        .iter()
+        .map(|(_, n, _)| format!("[muster #{n}]"))
+        .collect();
+    assert_eq!(again, owed_then, "each owed notice once, in order");
+}
+
+/// Waits until `log` holds `n` pushes, five seconds at most.
+async fn pushes_made(log: &Path, n: usize) {
+    for _ in 0..100 {
+        if pushes_in(log).len() >= n {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+impl Fx {
+    /// The newest change set's stamp.
+    async fn newest_stamp(&self) -> Option<Versionstamp> {
+        let mut newest = None;
+        let mut since = Versionstamp::ZERO;
+        loop {
+            let sets = self
+                .mem
+                .changes_since(since, NonZeroU32::new(1000).unwrap())
+                .await
+                .unwrap();
+            let Some(last) = sets.last() else {
+                return newest;
+            };
+            newest = Some(last.versionstamp);
+            since = last.versionstamp.next().unwrap();
+        }
+    }
+
+    /// Waits until every owed push is `want`, ten seconds at most; what is owed then.
+    async fn wait_all_owed(&self, want: &[(String, u64, u32)]) -> Vec<(String, u64, u32)> {
+        for _ in 0..200 {
+            if self.all_owed().await == want {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        self.all_owed().await
+    }
+}
+
 /// A notice for a test of the queue.
 fn queued(number: u64) -> crate::push::Outgoing {
     crate::push::Outgoing {
@@ -1789,13 +1947,20 @@ fn a_queue_keeps_the_cap_in_memory_and_leaves_the_rest_owed() {
     assert_eq!(numbers_in(&waiting), (1..=hold).collect::<Vec<_>>());
     assert_eq!(waiting.spilled, spill(hold + 1, hold + 3));
 
-    // Once one is left owed, a later batch's are too, even with room in memory, and its own
-    // overflow extends the range.
+    // Once one is left owed, a later batch's are too, and its own overflow extends the range.
     let mut later = queue_of(hold + 4..=hold + 5);
     later.spilled = spill(hold + 6, hold + 9);
     waiting.append(later);
     assert_eq!(numbers_in(&waiting).len(), super::HOLD);
     assert_eq!(waiting.spilled, spill(hold + 1, hold + 9));
+
+    // The same even with room in memory, which the notifier never leaves beside notices left
+    // owed today: a later notice kept in memory would be pushed before those read back.
+    let mut gapped = queue_of(1..=2);
+    gapped.spilled = spill(3, 4);
+    gapped.append(queue_of(5..=6));
+    assert_eq!(numbers_in(&gapped), [1, 2]);
+    assert_eq!(gapped.spilled, spill(3, 6));
 }
 
 /// A commit that becomes visible only after a full page has passed it, at the head of a
