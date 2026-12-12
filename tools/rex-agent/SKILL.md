@@ -476,7 +476,9 @@ rex-agent spawn --account work [--require-quota] ...
   `runs/<name>/handover.log`). `resume` brings an older worker's hooks up to date so it has
   that hook. If the worker exits or is closed with messages still held, each sender is told
   they weren't delivered (the orchestrator, for its own and when a sender can't be reached);
-  `events.log` records it. To answer
+  `events.log` records it. A pane that looks gone gets about 2 s before a `tell`, `send` or
+  `status` ends the worker, re-reading `meta.json` meanwhile: just after `revive`, it names the
+  old pane until the new tab's `resume` records its own. To answer
   one by hand: Down, check that "Yes" is selected, then Enter:
   `rex send-key -s "$REX_SESSION" -b <block> down`, `rex capture -s "$REX_SESSION" -b <block> --trim | tail -8`,
   `rex send-key -s "$REX_SESSION" -b <block> enter`.

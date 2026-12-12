@@ -725,6 +725,93 @@ class DroppedTest(DeliverBase):
         self.assertIn("[from orch] early", pushed[0])
 
 
+class PaneGraceTest(DeliverBase):
+    """Just after `revive`, meta.json names the old, dead pane until the new tab's `rex-agent
+    resume` records its own: a tell or a status then waits PANE_GRACE seconds for it rather than
+    ending the worker (#242). A pane gone past the grace period ends it as before."""
+
+    def setUp(self):
+        super().setUp()
+        self.pushed = []
+        self.orig_sleep = time.sleep
+
+    def revived_later(self, d, meta, after=1):
+        """A time.sleep that has `resume` record the new pane after `after` sleeps."""
+        calls = []
+
+        def sleep(sec):
+            calls.append(sec)
+            if len(calls) == after:
+                with open(os.path.join(d, "meta.json"), "w") as f:
+                    json.dump(dict(meta, block="block:new", resumed_at=time.time()), f)
+        return sleep, calls
+
+    def patches(self, sleep=None):
+        stack = contextlib.ExitStack()
+        fake = lambda *a, check=True, timeout=None: argparse.Namespace(
+            returncode=0, stdout=NO_PROMPT, stderr="")
+        stack.enter_context(mock.patch.object(self.ra, "rex", fake))
+        stack.enter_context(mock.patch.object(self.ra, "pane_alive",
+                                              lambda m: m.get("block") == "block:new"))
+        stack.enter_context(mock.patch.object(self.ra, "worker_claude_session", lambda n, m: None))
+        stack.enter_context(mock.patch.object(self.ra, "rex_program_status",
+                                              lambda m: {"state": "idle"}))
+        stack.enter_context(mock.patch.object(self.ra, "paste_into_pane",
+                                              lambda m, t: self.fail("pasted")))
+        stack.enter_context(mock.patch.object(self.ra, "push_to_orchestrator",
+                                              lambda dd, m, text: self.pushed.append(text) or True))
+        stack.enter_context(mock.patch.object(self.ra, "live_claim", lambda dd: None))
+        if sleep:
+            stack.enter_context(mock.patch.object(self.ra.time, "sleep", sleep))
+        return stack
+
+    def test_a_tell_right_after_revive_is_held_not_dropped(self):
+        d, meta = self.make_run("g1", orchestrator={"name": "orch"})
+        self.ra.agy_inbox_push(d, "[from orch] before the revive", "orch")
+        self.ra.set_status(d, "done")
+        sleep, calls = self.revived_later(d, meta, after=2)
+        with self.patches(sleep):
+            note = self.ra.deliver("g1", "right after revive", sender="orch")
+        self.assertEqual(len(calls), 2)
+        self.assertIn("held for its next prompt (it was resumed and hasn't come up yet)", note)
+        self.assertEqual(self.ra.load_status(d)["state"], "done")
+        self.assertEqual(self.pushed, [])
+        held = self.ra.held_messages(d)
+        self.assertIn("before the revive", held)
+        self.assertIn("right after revive", held)
+
+    def test_a_status_right_after_revive_leaves_it_working(self):
+        d, meta = self.make_run("g2")
+        self.ra.set_status(d, "working")
+        sleep, _ = self.revived_later(d, meta)
+        with self.patches(sleep):
+            st = self.ra.snapshot("g2")
+        self.assertEqual(st["state"], "working")
+
+    def test_a_pane_gone_past_the_grace_period_ends_the_worker(self):
+        d, meta = self.make_run("g3", orchestrator={"name": "orch"})
+        self.ra.agy_inbox_push(d, "[from orch] never taken", "orch")
+        self.ra.set_status(d, "working")
+        start = time.time()
+        with self.patches(), mock.patch.object(self.ra, "PANE_GRACE", 0.3):
+            with self.assertRaises(self.ra.DeliverError):
+                self.ra.deliver("g3", "too late", sender="orch", raise_on_error=True)
+        self.assertGreaterEqual(time.time() - start, 0.3)
+        self.assertEqual(self.ra.load_status(d)["state"], "exited")
+        self.assertEqual(len(self.pushed), 1)
+        self.assertIn("[from orch] never taken", self.pushed[0])
+
+    def test_the_grace_period_is_about_two_seconds_and_a_live_pane_skips_it(self):
+        self.assertTrue(1 <= self.ra.PANE_GRACE <= 3)
+        d, meta = self.make_run("g4", block="block:new")
+        with self.patches(lambda sec: self.fail("waited for a live pane")):
+            self.assertEqual(self.ra.pane_gone(d, meta), (False, meta))
+        d, meta = self.make_run("g5", block="block:dead")
+        with self.patches(), mock.patch.object(self.ra, "PANE_GRACE", 0.1):
+            gone, got = self.ra.pane_gone(d, meta)
+        self.assertTrue(gone)
+
+
 class AgyGitTest(Base):
     """An agy worker may read its worktree's git files without asking (muster-79's note)."""
 

@@ -592,6 +592,28 @@ def pane_alive(meta):
     return info.get("child") is not None
 
 
+PANE_GRACE = 2.0  # seconds a gone pane gets before a worker counts as gone (pane_gone)
+
+
+def pane_gone(d, meta, grace=None):
+    """(gone, meta): whether a worker's pane or program is gone, and its meta.json as last read.
+    A pane that looks gone gets PANE_GRACE seconds, re-reading meta.json: just after `revive`
+    (or a Rex restart) meta.json still names the old, dead pane until the new tab's `rex-agent
+    resume` records its own (0.1-0.3 s), and a tell or status then mustn't end the worker and
+    report its held messages as undelivered (#242). No pane recorded: not gone."""
+    if not meta.get("block") or pane_alive(meta):
+        return False, meta
+    deadline = time.time() + (PANE_GRACE if grace is None else grace)
+    while time.time() < deadline:
+        time.sleep(0.2)
+        fresh = read_json(os.path.join(d, "meta.json"), {}) or {}
+        if fresh.get("block") and fresh.get("block") != meta.get("block"):
+            meta = fresh
+            if pane_alive(meta):
+                return False, meta
+    return True, meta
+
+
 def rex_program_status(meta):
     """The root record Claude Code reports to Rex: state, kind, msg (or None)."""
     p = rex("block", "call", "-s", meta["session"], "-b", meta["block"], "program_status",
@@ -4290,7 +4312,8 @@ def deliver(target, text, sender=None, allow_paste=True, raise_on_error=False, a
     body = "[from %s] %s" % (sender, text)
     meta = read_json(os.path.join(run_dir(target), "meta.json")) if NAME_RE.match(target) else None
     if meta:
-        if meta.get("block") and not pane_alive(meta):
+        gone, meta = pane_gone(run_dir(target), meta)
+        if gone:
             if hooks_dir:
                 p = rex("ls", "--json", check=False)
                 if p.returncode != 0 and _looks_sandbox_blocked(p.stderr or p.stdout):
@@ -4485,11 +4508,13 @@ def snapshot(name, check_pane=True):
     meta = read_json(os.path.join(d, "meta.json"), {})
     st = load_status(d)
     state = st.get("state", "unknown")
-    if check_pane and state in ACTIVE and meta.get("block") and not pane_alive(meta):
-        st = set_status(d, "exited", message="the worker's pane or program is gone")
-        state = "exited"
+    if check_pane and state in ACTIVE and meta.get("block"):
+        gone, meta = pane_gone(d, meta)
+        if gone:
+            st = set_status(d, "exited", message="the worker's pane or program is gone")
+            state = "exited"
     if check_pane and state != "closed" and meta.get("block") and live_claim(d):
-        if state == "exited" or not pane_alive(meta):
+        if state == "exited" or pane_gone(d, meta)[0]:
             # A worker that holds a task and is gone, idle or not, gives it back.
             if muster_release_dead(name, d, "rex-agent %s" % (sys.argv[1] if len(sys.argv) > 1
                                                                else "status")):
@@ -4593,7 +4618,8 @@ def out(snaps, as_json, with_result):
 def cmd_send(a):
     d = need_run(a.name)
     meta = read_json(os.path.join(d, "meta.json"))
-    if not pane_alive(meta):
+    gone, meta = pane_gone(d, meta)
+    if gone:
         set_status(d, "exited", message="the worker's pane or program is gone")
         die("worker %r is no longer running" % a.name)
     text = a.text if a.text != "-" else sys.stdin.read()
