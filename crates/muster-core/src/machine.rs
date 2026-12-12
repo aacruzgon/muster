@@ -597,6 +597,10 @@ mod tests {
             assess_machine(&samples, at(11)),
             MachineState::Pressed(vec![Strain::Cpu])
         );
+        // A sample exactly 10 minutes old is inside the window: its calm breaks the strain.
+        let mut edge: Vec<MachineSample> = vec![sample(1, calm())];
+        edge.extend((7..12).map(|m| sample(m, hot.clone())));
+        assert_eq!(assess_machine(&edge, at(11)), MachineState::Calm);
         // Without the first hot one, four are inside it, and four aren't judged.
         assert_eq!(
             assess_machine(&samples[2..], at(11)),
