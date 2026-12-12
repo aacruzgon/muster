@@ -243,17 +243,15 @@ DEFINE EVENT IF NOT EXISTS procedure_immutable ON procedure
 
 -- task: the run it follows, and the run a spawned task serves
 DEFINE FIELD IF NOT EXISTS procedure ON task TYPE option<object> FLEXIBLE;  -- muster_core::Run
-DEFINE FIELD IF NOT EXISTS serves    ON task TYPE option<object>;
-DEFINE FIELD IF NOT EXISTS serves.task  ON task TYPE record<task>;
-DEFINE FIELD IF NOT EXISTS serves.step  ON task TYPE string;
-DEFINE FIELD IF NOT EXISTS serves.round ON task TYPE int;
+DEFINE FIELD IF NOT EXISTS serves    ON task TYPE option<{ task: record<task>, step: string, round: int }>;
 DEFINE INDEX IF NOT EXISTS task_run ON task FIELDS project, procedure.name, procedure.step;  -- listRuns
 ```
 
-- `procedure` and `serves` are optional fields on a table with rows, so they need no `MIGRATE EXISTING ROWS`.
-- The event `verb`, the notice `kind` and a subscription's `notices` widen with an `ALTER FIELD ... TYPE`, which, like [the agy kind](data-model.md#the-agy-kind), needs no named migration. This must be checked on 4.0.1 with rows, as was done there.
-- A run's evidence has keys that vary by definition, so `procedure` is `FLEXIBLE`, as `event.before` is. `muster-core`'s `Run` decodes it, and a row that doesn't decode is an invariant violation (exit 9), as for any task record ([Data model](data-model.md)). Whether a `FLEXIBLE` field nested in a `SCHEMAFULL` table, and an index on its sub-fields, behave on 4.0.1 as the sketch assumes is the first thing the contract task checks.
-- `task_run`'s planner use (a prefix scan by project, procedure and step) is checked as the task status index was ([Data model](data-model.md#the-task-status-index)).
+- `procedure` and `serves` are optional fields on a table with rows, so they need no `MIGRATE EXISTING ROWS`. `serves` is one literal object type, not an `option<object>` with a `DEFINE FIELD` for each sub-field as `claim` has: 4.0.1 refuses a required sub-field (`serves.task ON task TYPE record<task>`) on a `SCHEMAFULL` table with rows at compatibility level 4 ("add MIGRATE EXISTING ROWS"). The literal type takes a whole `{task, step, round}` or `NONE`, and refuses a missing, extra or mistyped key.
+- The event `verb`, the notice `kind` and a subscription's `notices` widen with an `ALTER FIELD ... TYPE`, which, like [the agy kind](data-model.md#the-agy-kind), needs no named migration. Checked on 4.0.1 with rows, in the PR #307 audit: each `ALTER` is accepted, its verification finishes at once (`verb` and `kind` are listed in `guaranteed`), and the new values are written. The notice `kind`'s `UNIQUE` index `notice_once` doesn't stop a widening `ALTER`, and stays `ready`; a narrowing one is refused, as expected.
+- A run's evidence has keys that vary by definition, so `procedure` is `FLEXIBLE`, as `event.before` is. `muster-core`'s `Run` decodes it, and a row that doesn't decode is an invariant violation (exit 9), as for any task record ([Data model](data-model.md)). Checked on 4.0.1 with rows, in the PR #307 audit: nested keys of any depth are kept, a value that isn't an object is refused, and `procedure` and `serves` are listed in `guaranteed` at once.
+- `task_run` builds on a table with rows to `ready`, and 4.0.1's planner uses it (`IndexScan`) for a prefix by project, procedure name and step, and by project and procedure name; an update of `procedure.step` moves the task's entry, and a `NONE` run leaves no match. The contract task repeats the check at N4's scale, as the task status index was checked ([Data model](data-model.md#the-task-status-index)).
+- The `procedure` table's guard refuses an `UPDATE` and a `DELETE` on 4.0.1, and a second `CREATE` of an existing version is refused ("already exists").
 
 ## The UI
 
