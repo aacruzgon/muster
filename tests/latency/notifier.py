@@ -398,13 +398,15 @@ class StreamReader:
 
     A reader that starts at the clock still reaches back one overlap on its second read, so
     commits made just before it started would look late; `late` and `started` leave out every
-    change set stamped before the reader started."""
+    change set stamped before the reader started. A broken connection resumes from the last
+    item's cursor, never from the clock again."""
 
     def __init__(self, client, resume=None, idle=None):
         self.client, self.resume, self.idle = client, resume, idle
         self.started = time.time()
         self.events, self.sets, self.late, self.errors = {}, {}, [], []
         self.newest, self.stop = 0, threading.Event()
+        self.cursor = resume
         self.last_item = time.time()
         self.thread = threading.Thread(target=self._run, daemon=True)
 
@@ -413,23 +415,22 @@ class StreamReader:
         return self
 
     def _run(self):
-        last = self.resume
         while not self.stop.is_set():
             try:
-                last = self._follow(last)
+                self._follow()
             except (OSError, http.client.HTTPException) as e:
                 self.errors.append((time.time(), str(e)))
                 time.sleep(1)
             if self.idle and time.time() - self.last_item > self.idle:
                 return
 
-    def _follow(self, last):
+    def _follow(self):
         c = http.client.HTTPConnection(self.client.host, self.client.port,
                                        timeout=self.idle or 20)
         h = {"Authorization": f"Bearer {self.client.token}", "Accept": "text/event-stream",
              "Muster-Agent": self.client.agent, "Muster-CLI-Version": L.CLI_VERSION}
-        if last:
-            h["Last-Event-ID"] = last
+        if self.cursor:
+            h["Last-Event-ID"] = self.cursor
         c.request("GET", "/v1/stream", headers=h)
         r = c.getresponse()
         if r.status != 200:
@@ -447,16 +448,16 @@ class StreamReader:
                     data.append(line[5:].lstrip())
                 elif line == "" and data:
                     self._item(json.loads("\n".join(data)), time.time())
-                    last, data = eid or last, []
+                    # Kept on the reader, so a connection that breaks resumes from here.
+                    self.cursor, data = eid or self.cursor, []
                 if self.idle and time.time() - self.last_item > self.idle:
-                    return last
+                    return
         except socket.timeout:
             if self.idle:
-                return last
+                return
             raise OSError("stream read timed out")
         finally:
             c.close()
-        return last
 
     def _item(self, item, t):
         self.last_item = t

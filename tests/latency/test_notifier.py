@@ -1,8 +1,12 @@
 """Tests of notifier.py's audit rules, which decide whether a load run lost, invented or
 repeated a notice. Run: python3 -I -B -m unittest discover -s tests/latency -p 'test_*.py' -v"""
 
+import http.server
 import importlib.util
+import json
 import os
+import threading
+import time
 import unittest
 from datetime import datetime, timezone
 
@@ -208,6 +212,39 @@ class AuditCatches(unittest.TestCase):
         del self.feed["n"]
         self.inbox[self.W[0]] = []
         self.assertEqual(self.audit()["lost_writes"], {f"{self.W[1]} note_added": 1})
+
+
+class StreamResumes(unittest.TestCase):
+    def test_a_broken_stream_resumes_from_its_last_item(self):
+        asked, stamp = [], 1_796_930_371_001 << 16
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                asked.append(self.headers.get("Last-Event-ID"))
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                if len(asked) == 1:  # two items, then the connection breaks
+                    for i in range(2):
+                        cursor = f"{stamp + i}.0"
+                        item = {"cursor": cursor, "entry": {"id": f"e{i}", "verb": "created",
+                                                            "task": "p-1", "actor": {"agent": "pc:x"}}}
+                        self.wfile.write(f"id: {cursor}\ndata: {json.dumps(item)}\n\n".encode())
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        reader = n.StreamReader(n.Client(f"http://127.0.0.1:{server.server_address[1]}", "t", "pc:r"))
+        reader.start()
+        deadline = time.time() + 10
+        while len(asked) < 2 and time.time() < deadline:
+            time.sleep(0.05)
+        reader.stop.set()
+        server.shutdown()
+        self.assertEqual(set(reader.events), {"e0", "e1"})
+        self.assertEqual(asked[:2], [None, f"{stamp + 1}.0"])
 
 
 if __name__ == "__main__":
