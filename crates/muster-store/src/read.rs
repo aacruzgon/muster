@@ -53,6 +53,7 @@ const STATUSES: Param = Param::new("statuses");
 const STATUS: Param = Param::new("status");
 const CLAIMED_BY: Param = Param::new("claimed_by");
 const PAGE: Param = Param::new("page");
+const AFTER: Param = Param::new("cursor");
 const START: Param = Param::new("start");
 const NOW: Param = Param::new("now");
 
@@ -67,10 +68,10 @@ const EXISTS: &str = "SELECT VALUE id FROM $id";
 const TASKS_IN_PROJECT: &str = "SELECT *, record::id(id) AS key FROM task \
     WHERE project = $project AND (array::len($statuses) = 0 OR status IN $statuses) \
     AND labels CONTAINSALL $labels AND ($claimed_by = NONE OR claim.agent = $claimed_by) \
-    ORDER BY id";
+    AND ($cursor = NONE OR id > $cursor) ORDER BY id LIMIT $page";
 const TASKS_EVERYWHERE: &str = "SELECT *, record::id(id) AS key FROM task \
     WHERE labels CONTAINSALL $labels AND ($claimed_by = NONE OR claim.agent = $claimed_by) \
-    ORDER BY id";
+    AND ($cursor = NONE OR id > $cursor) ORDER BY id LIMIT $page";
 // One status of `TASKS_EVERYWHERE`. SurrealDB 4.0.1 seeks `task_status_first` only for a plain
 // `status = $status` conjunct, never for the OR-with-parameter `array::len($statuses) = 0 OR
 // status IN $statuses`, which is a table scan (GitHub #237), so `tasks` runs this once per
@@ -78,7 +79,7 @@ const TASKS_EVERYWHERE: &str = "SELECT *, record::id(id) AS key FROM task \
 const TASKS_EVERYWHERE_WITH_STATUS: &str = "SELECT *, record::id(id) AS key FROM task \
     WHERE status = $status \
     AND labels CONTAINSALL $labels AND ($claimed_by = NONE OR claim.agent = $claimed_by) \
-    ORDER BY id";
+    AND ($cursor = NONE OR id > $cursor) ORDER BY id LIMIT $page";
 // The candidates of `ready`: what `assess` could call ready, with the facts it needs beside
 // each, so one query reads a task, its blockers' statuses and its parent's deferral together.
 // A task deferred past `$now` is pruned here, since `assess` refuses it anyway, so each page
@@ -415,6 +416,14 @@ pub(crate) async fn tasks(store: &SurrealStore, filter: &TaskFilter) -> StoreRes
     let labels: Vec<String> = filter.labels.iter().cloned().collect();
     let claimed_by: Option<String> = filter.claimed_by.as_ref().map(ToString::to_string);
     let (statuses, labels, claimed_by) = (&statuses, &labels, &claimed_by);
+    let after: Option<RecordId> = filter.after.as_ref().map(task_record);
+    let after = &after;
+    let page = filter
+        .limit
+        .map_or(i64::from(u32::MAX), |n| i64::from(n.get()));
+    let keep = filter.limit.map_or(usize::MAX, |n| {
+        usize::try_from(n.get()).unwrap_or(usize::MAX)
+    });
     let project = filter.project.as_ref();
     store
         .read(|tx| async move {
@@ -435,16 +444,19 @@ pub(crate) async fn tasks(store: &SurrealStore, filter: &TaskFilter) -> StoreRes
                     let mut res = tx
                         .run(
                             stmt.bind(LABELS, labels.clone())
-                                .bind(CLAIMED_BY, claimed_by.clone()),
+                                .bind(CLAIMED_BY, claimed_by.clone())
+                                .bind(AFTER, after.clone())
+                                .bind(PAGE, page),
                         )
                         .await?;
                     for row in rows(&mut res, 0)? {
                         tasks.push(stored_task(row).map_err(Fail::from)?);
                     }
                 }
-                // One status per query comes back in id order each; merge them. (A task has
-                // one status, so no id repeats.)
+                // One status per query comes back in id order each, a page at most; merge
+                // them and keep the first page. (A task has one status, so no id repeats.)
                 tasks.sort_by(|a, b| a.id.cmp(&b.id));
+                tasks.truncate(keep);
                 Ok(tasks)
             }
             .await;

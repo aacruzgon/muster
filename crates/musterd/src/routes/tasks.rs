@@ -18,6 +18,10 @@ use crate::error::{ApiError, ApiResult};
 
 /// How many tasks `ready` and `search` list when the request names no limit.
 const DEFAULT_LIMIT: NonZeroU32 = NonZeroU32::new(20).unwrap();
+/// How many tasks `list` gives a page when the request names no limit, and the most a request
+/// may ask for: a larger `limit` is refused, never cut down.
+const LIST_DEFAULT: NonZeroU32 = NonZeroU32::new(100).unwrap();
+const LIST_MAX: NonZeroU32 = NonZeroU32::new(500).unwrap();
 
 fn views(tasks: &[Task]) -> Vec<TaskView> {
     tasks.iter().map(TaskView::from).collect()
@@ -39,8 +43,15 @@ fn list_params(mut q: Query) -> ApiResult<ListParams> {
         status: q.all("status")?.into_iter().collect(),
         label: q.all("label")?,
         claimed_by: q.one("claimed_by")?,
+        limit: q.count("limit")?,
+        after: q.one("after")?,
     };
     q.finish()?;
+    if params.limit.is_some_and(|limit| limit > LIST_MAX) {
+        return Err(super::support::bad_input(format!(
+            "limit is at most {LIST_MAX}"
+        )));
+    }
     Ok(params)
 }
 
@@ -81,25 +92,35 @@ pub(super) async fn ready<S: Store + 'static>(
     let tasks = state.store().ready(&query, state.now()).await?;
     json(&TaskList {
         tasks: views(&tasks),
+        next: None,
     })
 }
 
-/// `GET /v1/tasks`.
+/// `GET /v1/tasks`: one page in id order, with `next` when more follow.
+///
+/// The store is asked for one task more than the page, to know whether one follows.
 pub(super) async fn list<S: Store + 'static>(
     State(state): State<AppState<S>>,
     _: Seen,
     query: Query,
 ) -> ApiResult<Response> {
     let params = list_params(query)?;
+    let page = params.limit.unwrap_or(LIST_DEFAULT);
     let filter = TaskFilter {
         project: params.project,
         statuses: params.status,
         labels: params.label.into_iter().collect(),
         claimed_by: params.claimed_by,
+        after: params.after,
+        limit: NonZeroU32::new(page.get() + 1),
     };
-    let tasks = state.store().tasks(&filter).await?;
+    let mut tasks = state.store().tasks(&filter).await?;
+    let more = tasks.len() > page.get() as usize;
+    tasks.truncate(page.get() as usize);
+    let next = more.then(|| tasks.last().map(|t| t.id.clone())).flatten();
     json(&TaskList {
         tasks: views(&tasks),
+        next,
     })
 }
 

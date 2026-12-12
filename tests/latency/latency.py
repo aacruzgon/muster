@@ -441,8 +441,14 @@ class Pool:
         for p in projects:
             st, lst, _, _ = api.call("GET", "/ready", query={"project": p, "limit": 1000})
             self.ready += [t["id"] for t in lst["tasks"]]
-            st, lst, _, _ = api.call("GET", "/tasks", query={"project": p})
-            self.any += [t["id"] for t in lst["tasks"]]
+            # `list` gives a page at a time: follow `next` to the project's last task.
+            query = {"project": p, "limit": 500}
+            while True:
+                st, lst, _, _ = api.call("GET", "/tasks", query=query)
+                self.any += [t["id"] for t in lst["tasks"]]
+                if "next" not in lst:
+                    break
+                query["after"] = lst["next"]
         random.shuffle(self.ready)
         if len(self.ready) < need_open:
             raise SystemExit(f"only {len(self.ready)} ready tasks; {need_open} needed")
@@ -686,10 +692,10 @@ def mixed_op(api, tally, rng, op, projects, tasks):
         timed(api, tally, op, "GET", "/ready", query={"project": p, "limit": 20})
     elif op == "show":
         timed(api, tally, op, "GET", f"/tasks/{p}-{rng.randint(1, tasks)}")
-    elif op == "list":  # the project's live work, as an orchestrator looks at it
+    elif op == "list":  # a page of the project's live work, as an orchestrator looks at it
         timed(api, tally, op, "GET", "/tasks",
               query=[("project", p), ("status", "open"), ("status", "in_progress"), ("status", "blocked")])
-    elif op == "list-all":  # every task the project ever had
+    elif op == "list-all":  # the first page of every task the project ever had
         timed(api, tally, op, "GET", "/tasks", query={"project": p})
     elif op == "claim-close":
         code, b = timed(api, tally, "claim", "POST", "/claims", {"project": p})

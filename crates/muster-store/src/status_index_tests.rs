@@ -121,6 +121,8 @@ fn everywhere_cases(labels: &[String], all: usize) -> Vec<Case> {
     let bind = |stmt: Stmt| {
         stmt.bind(LABELS, labels.to_vec())
             .bind(CLAIMED_BY, Option::<String>::None)
+            .bind(AFTER, Option::<RecordId>::None)
+            .bind(PAGE, i64::from(u32::MAX))
     };
     let mut cases = vec![Case {
         name: "tasks everywhere",
@@ -204,7 +206,9 @@ fn cases() -> Vec<Case> {
                     .bind(PROJECT, project.clone())
                     .bind(STATUSES, statuses.clone())
                     .bind(LABELS, labels.clone())
-                    .bind(CLAIMED_BY, Option::<String>::None),
+                    .bind(CLAIMED_BY, Option::<String>::None)
+                    .bind(AFTER, Option::<RecordId>::None)
+                    .bind(PAGE, i64::from(u32::MAX)),
                 rows: count,
                 index_accesses: &[],
             });
