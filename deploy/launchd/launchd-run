@@ -36,12 +36,14 @@ stop() {
   kill -TERM "$child" 2>/dev/null
   [ -z "$watchdog" ] || return 0
   # In the background, a second at a time, so that it ends soon after the command does.
+  # The deadline is the clock's, not a count of sleeps: a job launchd isn't itself stopping
+  # can have each second stretched (28 took 31.9 s on macOS 27.2). In whole seconds, so the
+  # kill comes between 27 and 29 s after the stop.
   (
-    left=$kill_after
-    while [ "$left" -gt 0 ]; do
+    deadline=$(($(date +%s) + kill_after))
+    while [ "$(date +%s)" -lt "$deadline" ]; do
       sleep 1
       kill -0 "$child" 2>/dev/null || exit 0
-      left=$((left - 1))
     done
     echo "launchd-run: $name is still running ${kill_after}s after the stop: SIGKILL" >&2
     kill -KILL "$child"

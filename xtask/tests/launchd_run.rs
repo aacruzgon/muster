@@ -3,6 +3,7 @@
 //! only the shim, so the deadline that ends a command is the shim's.
 
 use std::io::{BufRead, BufReader};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread::sleep;
@@ -14,18 +15,16 @@ fn deploy(file: &str) -> PathBuf {
         .join(file)
 }
 
-/// The shim running `script` under `sh`, and the pid the script prints first, once it has
-/// set its traps.
-fn start(script: &str, kill_after: Option<&str>) -> (Child, String) {
+/// The shim running `script` under `sh`, with `env` added to its environment, and the pid
+/// the script prints first, once it has set its traps.
+fn start(script: &str, env: &[(&str, &str)]) -> (Child, String) {
     let mut command = Command::new("/bin/sh");
     command
         .arg(deploy("launchd/launchd-run"))
         .args(["/bin/sh", "-c", script])
         .env_remove("LAUNCHD_RUN_KILL_AFTER")
+        .envs(env.iter().copied())
         .stdout(Stdio::piped());
-    if let Some(seconds) = kill_after {
-        command.env("LAUNCHD_RUN_KILL_AFTER", seconds);
-    }
     let mut shim = command.spawn().unwrap();
     let mut pid = String::new();
     BufReader::new(shim.stdout.take().unwrap())
@@ -64,7 +63,7 @@ fn stop(shim: &mut Child, command: &str) -> ExitStatus {
 fn a_command_that_outlasts_the_stop_is_killed_by_the_shim() {
     let (mut shim, command) = start(
         "trap '' TERM; echo $$; while :; do sleep 1; done",
-        Some("1"),
+        &[("LAUNCHD_RUN_KILL_AFTER", "1")],
     );
     let status = stop(&mut shim, &command);
     assert_eq!(status.code(), Some(128 + 9));
@@ -75,12 +74,41 @@ fn a_command_that_outlasts_the_stop_is_killed_by_the_shim() {
 fn a_command_that_stops_in_time_ends_the_shim_at_once_with_its_status() {
     let (mut shim, command) = start(
         "trap 'exit 3' TERM; echo $$; while :; do sleep 1; done",
-        None,
+        &[],
     );
     let started = Instant::now();
     let status = stop(&mut shim, &command);
     assert_eq!(status.code(), Some(3));
     assert!(started.elapsed() < Duration::from_secs(10));
+}
+
+/// The deadline is the clock's, not a count of `sleep 1`s. A job that launchd isn't itself
+/// stopping can have each second stretched: 28 of them took 31.9 s on macOS 27.2 after a
+/// `launchctl kill SIGTERM`, and past `ExitTimeOut` launchd's `SIGKILL` reaches only the
+/// shim. Here every `sleep` takes 2 s, so counting 4 of them would kill at 8 s.
+#[test]
+fn the_deadline_holds_when_each_sleep_runs_long() {
+    let dir = tempfile::tempdir().unwrap();
+    let sleep = dir.path().join("sleep");
+    std::fs::write(&sleep, "#!/bin/sh\nexec /bin/sleep 2\n").unwrap();
+    std::fs::set_permissions(&sleep, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!(
+        "{}:{}",
+        dir.path().display(),
+        std::env::var("PATH").unwrap()
+    );
+    let (mut shim, command) = start(
+        "trap '' TERM; echo $$; while :; do sleep 1; done",
+        &[("LAUNCHD_RUN_KILL_AFTER", "4"), ("PATH", &path)],
+    );
+    let started = Instant::now();
+    let status = stop(&mut shim, &command);
+    let elapsed = started.elapsed();
+    assert_eq!(status.code(), Some(128 + 9));
+    assert!(
+        elapsed < Duration::from_secs(6),
+        "killed {elapsed:?} after the stop, for a deadline of 4 s"
+    );
 }
 
 #[test]
