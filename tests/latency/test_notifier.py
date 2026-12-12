@@ -119,5 +119,91 @@ class Figures(unittest.TestCase):
         self.assertAlmostEqual(secs, 1_796_930_371.001)
 
 
+class AuditCatches(unittest.TestCase):
+    """`audit` end to end on a made-up run, with the stream and the inboxes faked: a complete
+    run passes, and each kind of failure planted in it is counted."""
+
+    W, O = FakeLoad.writers, FakeLoad.watchers
+
+    def setUp(self):
+        w00, w01 = self.W
+        self.feed = {"c": event("created", "p-2", w01, 10.0), "k": event("claimed", "p-2", w01, 20.0),
+                     "n": event("note_added", "p-1", w01, 21.0), "x": event("closed", "p-2", w01, 22.0)}
+        self.inbox = {w: [] for w in self.W + self.O}
+        for o in self.O:
+            for kind, eid in (("ready", "c"), ("claimed", "k"), ("closed", "x")):
+                self.notice(o, kind, eid)
+        self.notice(w00, "note_added", "n")
+        self.log = [{"agent": w01, "op": op, "code": 0, "sent": t - 0.01, "answered": t}
+                    for op, t in (("create", 10.0), ("claim", 20.0), ("note", 21.0), ("close", 22.0))]
+        self._saved = n.StreamReader, n.read_inbox
+
+    def tearDown(self):
+        n.StreamReader, n.read_inbox = self._saved
+
+    def notice(self, agent, kind, eid):
+        box = self.inbox[agent]
+        stamp_s = self.feed[eid]["stamp_s"] if eid in self.feed else 1.0
+        box.append({"number": len(box) + 1, "agent": agent, "kind": kind, "event": eid,
+                    "created_at": datetime.fromtimestamp(stamp_s + 0.5, timezone.utc)
+                    .strftime("%Y-%m-%dT%H:%M:%S.%fZ")})
+
+    def audit(self):
+        feed = {k: dict(v, seen=v["stamp_s"] + 0.5) for k, v in self.feed.items()}
+
+        class Reader:
+            def __init__(self, *_a, **_k):
+                self.events, self.started, self.late = feed, 0.0, []
+                self.stop = n.threading.Event()
+                self.thread = n.threading.Thread(target=lambda: None)
+
+            def start(self):
+                self.thread.start()
+                return self
+
+        n.StreamReader = Reader
+        n.read_inbox = lambda c: list(self.inbox[c.agent])
+        load = type("Load", (FakeLoad,), {"log": self.log, "push": {}, "subscribed_at": 0.0,
+                                          "renew_failures": []})()
+        stubs = type("Stubs", (), {"batches": [], "bad_signatures": 0})()
+        client = n.Client("http://127.0.0.1:9", "t", "pc:r-admin")
+        r = n.audit(load, client, Reader(), 0, stubs, None, None, 3.0)
+        return {k: r[k] for k in ("missing", "invented", "repeated", "lost_writes")}
+
+    def test_a_complete_run_passes(self):
+        self.assertEqual(self.audit(), {"missing": 0, "invented": 0, "repeated": 0, "lost_writes": {}})
+
+    def test_a_dropped_notice_is_missing(self):
+        self.inbox[self.O[1]] = [x for x in self.inbox[self.O[1]] if x["event"] != "k"]
+        self.assertEqual(self.audit()["missing"], 1)
+
+    def test_a_dropped_holder_notice_is_missing(self):
+        self.inbox[self.W[0]] = []
+        self.assertEqual(self.audit()["missing"], 1)
+
+    def test_a_ready_one_watcher_lacks_is_missing(self):
+        self.inbox[self.O[0]] = [x for x in self.inbox[self.O[0]] if x["kind"] != "ready"]
+        self.assertEqual(self.audit()["missing"], 1)
+
+    def test_a_ready_every_watcher_lacks_past_the_grace_is_missing(self):
+        for o in self.O:
+            self.inbox[o] = [x for x in self.inbox[o] if x["kind"] != "ready"]
+        self.assertEqual(self.audit()["missing"], len(self.O))
+
+    def test_a_duplicate_is_repeated(self):
+        self.notice(self.O[0], "claimed", "k")
+        self.assertEqual(self.audit(), {"missing": 0, "invented": 0, "repeated": 1, "lost_writes": {}})
+
+    def test_a_notice_no_event_calls_for_is_invented(self):
+        self.notice(self.O[0], "blocked", "k")
+        self.notice(self.W[1], "note_added", "n")
+        self.assertEqual(self.audit()["invented"], 2)
+
+    def test_an_answered_write_with_no_event_is_lost(self):
+        del self.feed["n"]
+        self.inbox[self.W[0]] = []
+        self.assertEqual(self.audit()["lost_writes"], {f"{self.W[1]} note_added": 1})
+
+
 if __name__ == "__main__":
     unittest.main()
