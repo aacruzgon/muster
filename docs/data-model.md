@@ -25,11 +25,12 @@ Two more main tables carry notices ([Notices](notices.md)):
 
 The notice kinds are one set, which grows in `/v1` ([Versioning](versioning.md#cli-and-server-compatibility)): to the holder `lease_expiring`, `taken_back`, `expired` and `note_added`; to subscribers `ready`, `blocked`, `closed`, `expired` and `claimed`, and `health`, with no task, to subscribers that name it ([Notices](notices.md#notice-kinds)). An agent's push target is `rex` or `webhook:<name>`, or none.
 
-Four support tables hold no task data:
+Five support tables hold no task data:
 
 - `request`: idempotency records, one per agent and key (`request:[agent, key]`), holding a hash of the request's method, path, query, agent and body and the response first sent (status, content type, body), kept 24 hours ([Concurrency](concurrency.md)). A claim's stored response holds its token, in plaintext, as `task.claim.token` does, so a claimer whose answer was lost asks again with the same key and gets the token back ([Testing](testing.md#the-concurrency-tests-in-detail));
 - `counter`: the global link counter, `counter:graph`, the repository-mapping counter, `counter:repos`, which every `map_repo` that adds a mapping bumps ([Concurrency](concurrency.md#write-skew-and-how-each-rule-avoids-it)), and `counter:notices`, the next notice number, which only the notifier bumps, so it never conflicts;
 - `schema_migration`: the migrations applied, with their times;
+- `machine_sample`: what each machine reports about its load, kept six hours ([below](#machine-samples));
 - `event_archive`: the cut-off of the event archive's delete, `event_archive:run`, which the archive writes and removes in the delete's own transaction, so the table is always empty; the `append_only` guard reads it ([Database guards](#database-guards)).
 
 Machine tokens aren't in the database: their hashes are in a file in `musterd`'s state directory, `~/.local/state/musterd/machine-tokens.toml` ([Security](security.md#who-can-reach-what)).
@@ -270,6 +271,28 @@ ALTER FIELD kind ON agent TYPE 'claude' | 'codex' | 'agy' | 'human' | 'other';
 
 - `kind` only widens, as in the agents migration, so it needs no named migration: checked on 4.0.1 with a row of every kind, each keeps its kind, the `ALTER`'s check passes and lists `kind` as guaranteed, and the file runs twice (`muster-store`'s `the_agy_migration_widens_the_kind_and_keeps_every_row`).
 - A worker recorded as `other` stays so until its next request after `last_seen`'s minute that sends `agy`. A server older than this migration refuses `Muster-Agent-Kind: agy` as a malformed header (422, exit 1), and a CLI older than it refuses `MUSTER_AGENT_KIND=agy` before sending, so a launcher sends `agy` only once it has seen both take it ([rex-agent integration](rex-agent-integration.md#notifications)).
+
+## Machine samples
+
+A machine where agents work reports its load once a minute (`muster host report`, [CLI and API](cli-and-api.md#machines); [GitHub #227](https://github.com/aacruzgon/muster/issues/227)), and `0007_machines.surql` adds the table that keeps it: `machine_sample:[machine, at]`, so one machine's samples are one key range in time order, and every machine's read in id order is by machine, then time. `machine` is the caller's token's, and `at` is `musterd`'s clock when the sample arrived; two at the same instant from one machine are one sample, the later write's.
+
+```sql
+DEFINE TABLE machine_sample SCHEMAFULL;
+DEFINE FIELD machine ON machine_sample TYPE string;
+DEFINE FIELD at      ON machine_sample TYPE datetime;
+DEFINE FIELD cpus    ON machine_sample TYPE int ASSERT $value >= 1;
+DEFINE FIELD load    ON machine_sample TYPE float ASSERT $value >= 0;
+DEFINE FIELD cpu_pressure ON machine_sample TYPE option<float>;   -- percent, Linux only
+-- memory_total_mib, memory_available_mib, swap_*_mib, disk_*_mib: int, 0 or more;
+-- memory_pressure: option<float>; memory_level: option<'normal' | 'warn' | 'critical'>;
+-- gpus: array<object> of busy_percent, memory_used_mib, memory_total_mib
+DEFINE INDEX machine_sample_age ON machine_sample FIELDS at;
+```
+
+- Numbers only: no field holds a process name, a command line or any text but the machine's name and the macOS level.
+- Kept six hours (`muster_core::MachineSample::RETENTION`): the cleanup deletes older samples by `machine_sample_age`, beside the `request` rows and notices, and `GET /v1/machines` lists none older. One a minute from each machine is 360 rows a machine, a few hundred kilobytes.
+- A new table only, so it needs no named migration, and the file runs twice cleanly (checked on 4.0.1). An int written to a float field is stored as a float. A figure the machine didn't report is absent, `NONE`; the schema refuses a JSON `null`.
+- No change feed: nothing reads its changes.
 
 ## Database guards
 
