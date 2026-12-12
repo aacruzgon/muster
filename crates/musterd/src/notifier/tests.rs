@@ -4,7 +4,7 @@
 
 use core::num::NonZeroU32;
 use std::collections::{BTreeSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -1183,6 +1183,127 @@ async fn a_batch_is_one_push_per_recipient_and_the_cursor_follows() {
     assert_eq!(Some(cursor), newest.next());
 }
 
+/// Each push in a `rex` log written as `"$2\n$3\n==\n"`: its recipient and the first word
+/// of each of its lines, `[muster #N]`.
+fn pushes_in(log: &Path) -> Vec<(String, Vec<String>)> {
+    let pushed = std::fs::read_to_string(log).unwrap_or_default();
+    pushed
+        .split("==\n")
+        .filter(|push| !push.is_empty())
+        .map(|push| {
+            let mut lines = push.lines();
+            let who = lines.next().unwrap().to_owned();
+            let notices = lines
+                .map(|line| line.split_once(']').map_or(line, |(n, _)| n).to_owned())
+                .map(|n| format!("{n}]"))
+                .collect();
+            (who, notices)
+        })
+        .collect()
+}
+
+/// One recipient's push that hangs holds back no other recipient's (#219): the other's
+/// batches go out each window while it hangs. The hanging recipient's next batch waits for
+/// its push to end and follows it, in order; the cursor passes the hanging batch only once
+/// its push has ended.
+#[tokio::test]
+async fn a_hanging_push_holds_back_no_other_recipients_pushes() {
+    let mut fx = Fx::new().await;
+    with_cursor(&fx);
+    let hang = Duration::from_secs(5);
+    fx.state.notices().set_push_timeout(hang);
+    // Every push is logged; `mac:slow`'s first one then hangs until its timeout.
+    let log = fx.dir.path().join("calls");
+    let marker = fx.dir.path().join("hung");
+    let program = fx.dir.path().join("rex-agent");
+    muster_testkit::script::write_executable(
+        &program,
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n%s\\n==\\n' \"$2\" \"$3\" >> '{}'\n\
+             if [ \"$2\" = mac:slow ] && mkdir '{}' 2>/dev/null; then exec sleep 30; fi\n",
+            log.display(),
+            marker.display()
+        ),
+    );
+    fx.state.notices().set_rex_program(program.into_os_string());
+    let slow = fx.task().await;
+    let _ = fx.claim("mac:slow", &slow).await;
+    fx.push_to_rex("mac:slow").await;
+    let fast = fx.task().await;
+    let _ = fx.claim("mac:fast", &fast).await;
+    fx.push_to_rex("mac:fast").await;
+    fx.start();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let before = read_cursor(&fx.cursor_path()).unwrap();
+    let started = std::time::Instant::now();
+    let notes = 8;
+    for _ in 0..notes {
+        fx.note("mac:orch", &slow).await;
+        fx.note("mac:orch", &fast).await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    // The batch goes out at the loop's first wake past its window: the poll, a second.
+    tokio::time::sleep(Duration::from_millis(2_000)).await;
+    assert!(
+        started.elapsed() < hang,
+        "the check ran before the hang ended"
+    );
+
+    let pushes = pushes_in(&log);
+    let to = |who: &str| -> Vec<Vec<String>> {
+        pushes
+            .iter()
+            .filter(|(w, _)| w == who)
+            .map(|(_, n)| n.clone())
+            .collect()
+    };
+    let told: usize = to("mac:fast").iter().map(Vec::len).sum();
+    assert_eq!(
+        told, notes,
+        "every note to mac:fast pushed while mac:slow's push hung: {pushes:?}"
+    );
+    assert!(to("mac:fast").len() >= 2, "{pushes:?}");
+    assert_eq!(to("mac:slow").len(), 1, "one push to mac:slow at a time");
+    assert_eq!(
+        read_cursor(&fx.cursor_path()).unwrap(),
+        before,
+        "the cursor waits for the hanging batch"
+    );
+
+    // The hang ends at its timeout; mac:slow's next batch follows, and the cursor passes all.
+    tokio::time::sleep((hang + Duration::from_millis(3_000)).saturating_sub(started.elapsed()))
+        .await;
+    let pushes = pushes_in(&log);
+    let slow_pushes: Vec<Vec<String>> = pushes
+        .iter()
+        .filter(|(w, _)| w == "mac:slow")
+        .map(|(_, n)| n.clone())
+        .collect();
+    assert_eq!(slow_pushes.len(), 2, "{pushes:?}");
+    let in_order: Vec<String> = fx
+        .inbox("mac:slow")
+        .await
+        .iter()
+        .map(|n| format!("[muster #{}]", n.number))
+        .collect();
+    assert_eq!(in_order.len(), notes);
+    assert_eq!(
+        slow_pushes.concat(),
+        in_order,
+        "mac:slow's notices in order"
+    );
+    let cursor = read_cursor(&fx.cursor_path()).unwrap().unwrap();
+    let newest = fx
+        .mem
+        .changes_since(Versionstamp::ZERO, NonZeroU32::new(1000).unwrap())
+        .await
+        .unwrap()
+        .last()
+        .unwrap()
+        .versionstamp;
+    assert_eq!(Some(cursor), newest.next());
+}
+
 // ---- A backlog ----------------------------------------------------------------------
 
 impl Fx {
@@ -1274,7 +1395,7 @@ async fn a_backlog_is_handled_a_page_at_a_time() {
 }
 
 /// A push that hangs through a backlog of many pages holds the catch-up back (#236): once
-/// the batch is past its window with its push still running, only the poll tick reads new
+/// its recipient's next batch waits for the push still running, only the poll tick reads new
 /// change sets, a page a second, so the batch the next push takes holds at most the pages
 /// read in one window and one or two a second of the hang, not the rest of the backlog.
 /// The inbox still fills meanwhile, and every notice is written once.

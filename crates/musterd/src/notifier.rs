@@ -16,8 +16,10 @@
 //! ([`Store::write_notices`], at most [`WRITE_BATCH`] a transaction, each written once). The
 //! notices written wait per recipient for the batch window ([`muster_core::PushBatch`],
 //! `notifier_batch`, 5 seconds) and are then pushed to each recipient's target at once
-//! ([`crate::push`]); the cursor, the newest stamp delivered plus one, is saved in its file
-//! once those pushes have finished or timed out.
+//! ([`crate::push`]). Each recipient's push runs on its own ([`Pushes`]), so one that hangs
+//! holds back only that recipient's next batch, never another's (#219). The cursor, the
+//! newest stamp delivered plus one, is saved in its file past a batch once every push of
+//! it and of the batches before it has finished or timed out.
 //!
 //! A notice written for an agent with a push target is owed its push in the store until the
 //! push ends ([`Store::settle_pushes`]): done when it was delivered or filtered out, one more
@@ -51,7 +53,7 @@
 
 use core::future::Future;
 use core::num::NonZeroU32;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -68,7 +70,7 @@ use muster_core::{
 };
 use muster_store::{ChangeSet, PendingPush, PushSettled, ReadyQuery, Store, StoreResult};
 use tokio::sync::{mpsc, oneshot, watch};
-use tokio::task::JoinSet;
+use tokio::task::{Id as TaskRun, JoinSet};
 
 use crate::AppState;
 use crate::push::{Outcome, Outgoing, PUSH_TIMEOUT, Pusher, urgent};
@@ -415,8 +417,8 @@ struct Notifier<S> {
     /// The deferral scan's last instant.
     deferrals_since: Timestamp,
     batch: PushBatch<Outgoing>,
-    /// The cursor the pushes in flight cover, saved when they finish.
-    pushing: JoinSet<Option<Versionstamp>>,
+    /// The batches whose pushes haven't all ended, and the cursor each covers.
+    pushes: Pushes,
     /// The retry of the owed pushes, beside the feed; stopped with the notifier.
     retrying: JoinSet<()>,
     saved: Option<Versionstamp>,
@@ -453,7 +455,7 @@ impl<S: Store + 'static> Notifier<S> {
             delivered: BTreeSet::new(),
             deferrals_since,
             batch: PushBatch::new(window),
-            pushing: JoinSet::new(),
+            pushes: Pushes::default(),
             retrying: JoinSet::new(),
             saved,
         }
@@ -502,20 +504,18 @@ impl<S: Store + 'static> Notifier<S> {
                     }
                 }
                 Some(submission) = submitted.recv() => self.deliver_submitted(submission).await,
-                Some(done) = self.pushing.join_next(), if !self.pushing.is_empty() => {
-                    if let Ok(Some(cursor)) = done {
-                        self.save(cursor)?;
-                    }
+                Some(done) = self.pushes.running.join_next_with_id(), if !self.pushes.running.is_empty() => {
+                    self.push_ended(ended(done))?;
                 }
             }
             self.flush_if_due()?;
         }
     }
 
-    /// Whether the batch is past its window while its pushes still run, so that reading on
-    /// would only grow it.
+    /// Whether notices already read wait for a push still running, its recipient's
+    /// earlier one, so that reading on would only grow its next batch.
     fn backed_up(&self) -> bool {
-        !self.pushing.is_empty() && self.batch.due(Timestamp::now())
+        !self.pushes.held.is_empty()
     }
 
     async fn deliver_submitted(&mut self, submission: Submission) {
@@ -544,8 +544,8 @@ impl<S: Store + 'static> Notifier<S> {
             }
         }
         self.flush();
-        while let Some(done) = self.pushing.join_next().await {
-            let _ = done;
+        while let Some(done) = self.pushes.running.join_next_with_id().await {
+            self.push_ended(ended(done))?;
         }
         self.save(from)?;
         tracing::info!(
@@ -749,13 +749,14 @@ impl<S: Store + 'static> Notifier<S> {
         Ok(())
     }
 
-    /// Pushes the batch once its window has passed; with nothing waiting and nothing in
-    /// flight, saves the cursor past the newest stamp delivered.
+    /// Pushes the batch once its window has passed, whatever pushes are still running; with
+    /// nothing waiting and nothing in flight, saves the cursor past the newest stamp
+    /// delivered.
     fn flush_if_due(&mut self) -> anyhow::Result<()> {
-        if self.batch.due(Timestamp::now()) && self.pushing.is_empty() {
+        if self.batch.due(Timestamp::now()) {
             self.start_pushes(self.state.now());
         } else if self.batch.is_empty()
-            && self.pushing.is_empty()
+            && self.pushes.is_idle()
             && let Some(cursor) = self.newest.and_then(Versionstamp::next)
         {
             self.save(cursor)?;
@@ -771,15 +772,66 @@ impl<S: Store + 'static> Notifier<S> {
         }
     }
 
+    /// Starts a push for each recipient of the batch, except one whose earlier push still
+    /// runs: its notices wait, with those of any later batch, for that push to end.
     fn start_pushes(&mut self, now: Timestamp) {
         let batch = self.batch.take();
-        let cursor = self.newest.and_then(Versionstamp::next);
-        let state = self.state.clone();
-        let pusher = Arc::clone(&self.pusher);
-        self.pushing.spawn(async move {
-            push_all(&state, &pusher, batch, now).await;
-            cursor
-        });
+        let number = self
+            .pushes
+            .started(self.newest.and_then(Versionstamp::next), batch.len());
+        for (agent, items) in batch {
+            if self.pushes.busy.contains_key(&agent) {
+                let (waiting, batches) = self.pushes.held.entry(agent).or_default();
+                waiting.extend(items);
+                batches.push(number);
+            } else {
+                self.spawn_push(agent, items, vec![number], now);
+            }
+        }
+    }
+
+    fn spawn_push(
+        &mut self,
+        agent: AgentId,
+        items: Vec<Outgoing>,
+        batches: Vec<u64>,
+        now: Timestamp,
+    ) {
+        let run = self
+            .pushes
+            .running
+            .spawn(push_one(
+                self.state.clone(),
+                Arc::clone(&self.pusher),
+                agent.clone(),
+                items,
+                now,
+            ))
+            .id();
+        self.pushes.busy.insert(agent, (run, batches));
+    }
+
+    /// A recipient's push ended: its notices held since go out now, and the cursor is saved
+    /// past the batches all of whose pushes have ended, oldest first.
+    fn push_ended(&mut self, run: TaskRun) -> anyhow::Result<()> {
+        let Some(agent) = self
+            .pushes
+            .busy
+            .iter()
+            .find_map(|(agent, (r, _))| (*r == run).then(|| agent.clone()))
+        else {
+            return Ok(());
+        };
+        if let Some((_, batches)) = self.pushes.busy.remove(&agent) {
+            self.pushes.ended(&batches);
+        }
+        if let Some((items, batches)) = self.pushes.held.remove(&agent) {
+            self.spawn_push(agent, items, batches, self.state.now());
+        }
+        if let Some(cursor) = self.pushes.passed() {
+            self.save(cursor)?;
+        }
+        Ok(())
     }
 
     fn save(&mut self, cursor: Versionstamp) -> anyhow::Result<()> {
@@ -790,6 +842,81 @@ impl<S: Store + 'static> Notifier<S> {
         self.saved = Some(cursor);
         self.state.metrics().commits().saved(cursor);
         Ok(())
+    }
+}
+
+/// The feed's pushes (#219). Each recipient's push of a batch runs on its own, so a push
+/// that hangs holds back no other recipient's; a recipient has one push running at a time,
+/// so its batches go out in order, the ones that came while it ran as one push after it.
+/// The cursor passes a batch only once every push of it and of the batches before it has
+/// ended, so a stop repeats at most the batches whose pushes hadn't all ended.
+#[derive(Default)]
+struct Pushes {
+    /// The batches whose pushes haven't all ended, oldest first.
+    batches: VecDeque<Batch>,
+    /// The next batch's number.
+    next: u64,
+    /// The pushes running.
+    running: JoinSet<()>,
+    /// Each recipient with a push running: the push, and the batches its notices came from.
+    busy: BTreeMap<AgentId, (TaskRun, Vec<u64>)>,
+    /// A busy recipient's notices from the batches started since its push began, and those
+    /// batches: its next push, once the running one ends.
+    held: BTreeMap<AgentId, (Vec<Outgoing>, Vec<u64>)>,
+}
+
+/// A batch started: the cursor it covers, and how many of its pushes haven't ended.
+struct Batch {
+    number: u64,
+    cursor: Option<Versionstamp>,
+    left: usize,
+}
+
+impl Pushes {
+    /// Records a batch of `pushes` recipients, covering `cursor`; its number.
+    fn started(&mut self, cursor: Option<Versionstamp>, pushes: usize) -> u64 {
+        let number = self.next;
+        self.next += 1;
+        self.batches.push_back(Batch {
+            number,
+            cursor,
+            left: pushes,
+        });
+        number
+    }
+
+    /// A push of each of `batches` ended.
+    fn ended(&mut self, batches: &[u64]) {
+        for batch in &mut self.batches {
+            if batches.contains(&batch.number) {
+                batch.left = batch.left.saturating_sub(1);
+            }
+        }
+    }
+
+    /// Drops the oldest batches whose pushes have all ended; the newest cursor they cover.
+    fn passed(&mut self) -> Option<Versionstamp> {
+        let mut cursor = None;
+        while let Some(batch) = self.batches.front()
+            && batch.left == 0
+        {
+            cursor = cursor.max(batch.cursor);
+            self.batches.pop_front();
+        }
+        cursor
+    }
+
+    /// Whether no push is running or waiting.
+    fn is_idle(&self) -> bool {
+        self.batches.is_empty()
+    }
+}
+
+/// Which push a join ended, whether it returned or panicked.
+fn ended(done: Result<(TaskRun, ()), tokio::task::JoinError>) -> TaskRun {
+    match done {
+        Ok((run, ())) => run,
+        Err(error) => error.id(),
     }
 }
 
@@ -933,32 +1060,46 @@ async fn push_all<S: Store + 'static>(
 ) {
     let mut sends = JoinSet::new();
     for (agent, items) in batch {
-        let numbers: Vec<NoticeNumber> = items.iter().map(|item| item.notice.number).collect();
-        let target = match state.store().push_target(&agent).await {
-            Ok(Some(target)) => target,
-            Ok(None) => {
-                settle(state, &agent, &numbers, PushSettled::Done).await;
-                continue;
-            }
-            Err(error) => {
-                tracing::warn!(%agent, %error, "can't read the push target; the notices stay in the inbox");
-                continue;
-            }
-        };
-        let pusher = Arc::clone(pusher);
-        let state = state.clone();
-        sends.spawn(async move {
-            let outcome = pusher
-                .push(state.metrics(), &agent, &target, &items, now)
-                .await;
-            let settled = match outcome {
-                Outcome::Ok | Outcome::Filtered => PushSettled::Done,
-                _ => PushSettled::Failed,
-            };
-            settle(&state, &agent, &numbers, settled).await;
-        });
+        sends.spawn(push_one(
+            state.clone(),
+            Arc::clone(pusher),
+            agent,
+            items,
+            now,
+        ));
     }
     while sends.join_next().await.is_some() {}
+}
+
+/// Pushes one recipient's batch to its target within its timeout, and records how it ended,
+/// as [`push_all`] says.
+async fn push_one<S: Store + 'static>(
+    state: AppState<S>,
+    pusher: Arc<Pusher>,
+    agent: AgentId,
+    items: Vec<Outgoing>,
+    now: Timestamp,
+) {
+    let numbers: Vec<NoticeNumber> = items.iter().map(|item| item.notice.number).collect();
+    let target = match state.store().push_target(&agent).await {
+        Ok(Some(target)) => target,
+        Ok(None) => {
+            settle(&state, &agent, &numbers, PushSettled::Done).await;
+            return;
+        }
+        Err(error) => {
+            tracing::warn!(%agent, %error, "can't read the push target; the notices stay in the inbox");
+            return;
+        }
+    };
+    let outcome = pusher
+        .push(state.metrics(), &agent, &target, &items, now)
+        .await;
+    let settled = match outcome {
+        Outcome::Ok | Outcome::Filtered => PushSettled::Done,
+        _ => PushSettled::Failed,
+    };
+    settle(&state, &agent, &numbers, settled).await;
 }
 
 /// Records how a push ended; a store that can't leaves it owed, to be pushed again at the
