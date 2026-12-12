@@ -55,5 +55,20 @@ class WorktreePrompt(unittest.TestCase):
                              ra.worktree_prompt("agent/w"))
 
 
+class BriefCloseLine(unittest.TestCase):
+    # The same line as crates/muster-core/src/brief.rs's finishing() (its test
+    # the_close_line_defers_to_a_repository_that_says_to_leave_the_task_open): render_brief is
+    # the fallback for a CLI without `show --brief`, and the two must say the same thing.
+    CLOSE = ("- When every acceptance criterion passes, close the task with your report on "
+             "standard input: `muster close \"$MUSTER_TASK\" --report -`, unless the "
+             "repository's own rules (its AGENTS.md or CLAUDE.md) say to leave the task open: "
+             "then do as they say.\n")
+
+    def test_the_fallback_brief_defers_to_the_repository_as_brief_rs_does(self):
+        text = ra.render_brief({"task": {"id": "uwb-17", "title": "Fix the relay", "priority": 1,
+                                         "body": "x", "criteria": [], "labels": []}})
+        self.assertIn(self.CLOSE, text)
+
+
 if __name__ == "__main__":
     unittest.main()
