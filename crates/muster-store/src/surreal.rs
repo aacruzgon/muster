@@ -2066,6 +2066,10 @@ impl Store for SurrealStore {
         .await
     }
 
+    async fn notice_counter(&self) -> StoreResult<muster_core::NoticeNumber> {
+        crate::telemetry::observe("notice_counter", notice::notice_counter(self)).await
+    }
+
     async fn inbox(&self, query: &crate::InboxQuery) -> StoreResult<crate::Inbox> {
         crate::telemetry::observe("inbox", notice::inbox(self, query)).await
     }

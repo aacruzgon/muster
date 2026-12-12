@@ -3192,11 +3192,19 @@ async fn the_read_position_only_moves_forward_and_never_past_what_was_written() 
 #[tokio::test]
 async fn a_raised_counter_numbers_the_next_notice_and_is_never_lowered() {
     let fx = Fx::new().await;
+    assert_eq!(
+        fx.store.notice_counter().await.unwrap(),
+        NoticeNumber::FIRST
+    );
     let _ = fx
         .store
         .write_notices(vec![notice("mac:w1", NoticeKind::Ready, "pj-1", "ev1")])
         .await
         .unwrap();
+    assert_eq!(
+        fx.store.notice_counter().await.unwrap(),
+        NoticeNumber::new(2)
+    );
     let clock_ms = 1_795_000_000_000;
     fx.store
         .raise_notice_counter(NoticeNumber::new(clock_ms))
@@ -3207,6 +3215,10 @@ async fn a_raised_counter_numbers_the_next_notice_and_is_never_lowered() {
         .raise_notice_counter(NoticeNumber::new(5))
         .await
         .unwrap();
+    assert_eq!(
+        fx.store.notice_counter().await.unwrap(),
+        NoticeNumber::new(clock_ms)
+    );
     let next = fx
         .store
         .write_notices(vec![notice("mac:w1", NoticeKind::Ready, "pj-1", "rev:7")])

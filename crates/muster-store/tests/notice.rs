@@ -370,10 +370,12 @@ fn a_raised_counter_numbers_the_next_notice_and_is_never_lowered() {
             return;
         };
         seen(&store, "mac:w1").await;
+        assert_eq!(store.notice_counter().await.unwrap(), NoticeNumber::FIRST);
         let _ = store
             .write_notices(vec![notice("mac:w1", NoticeKind::Ready, "pj-1", "ev1")])
             .await
             .unwrap();
+        assert_eq!(store.notice_counter().await.unwrap(), NoticeNumber::new(2));
         let clock_ms = 1_795_000_000_000;
         store
             .raise_notice_counter(NoticeNumber::new(clock_ms))
@@ -383,6 +385,10 @@ fn a_raised_counter_numbers_the_next_notice_and_is_never_lowered() {
             .raise_notice_counter(NoticeNumber::new(5))
             .await
             .unwrap();
+        assert_eq!(
+            store.notice_counter().await.unwrap(),
+            NoticeNumber::new(clock_ms)
+        );
         let next = store
             .write_notices(vec![notice("mac:w1", NoticeKind::Ready, "pj-1", "rev:7")])
             .await

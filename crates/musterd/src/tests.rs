@@ -308,6 +308,9 @@ impl Store for StatusOnly {
     async fn raise_notice_counter(&self, _: muster_core::NoticeNumber) -> StoreResult<()> {
         self.other()
     }
+    async fn notice_counter(&self) -> StoreResult<muster_core::NoticeNumber> {
+        self.other()
+    }
     async fn inbox(&self, _: &muster_store::InboxQuery) -> StoreResult<muster_store::Inbox> {
         self.other()
     }

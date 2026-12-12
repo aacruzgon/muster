@@ -429,6 +429,9 @@ impl Store for Hooked {
     async fn raise_notice_counter(&self, next: NoticeNumber) -> StoreResult<()> {
         self.inner.raise_notice_counter(next).await
     }
+    async fn notice_counter(&self) -> StoreResult<NoticeNumber> {
+        self.inner.notice_counter().await
+    }
     async fn inbox(&self, query: &InboxQuery) -> StoreResult<Inbox> {
         self.inner.inbox(query).await
     }
