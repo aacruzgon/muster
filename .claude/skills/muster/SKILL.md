@@ -144,13 +144,17 @@ worker's pull request is ready (the procedure and the checklist are in
 ```sh
 muster create "Audit PR #N: <the PR's title>" --label audit --body - < checklist.md
 muster link <audit task> relates_to <the task being audited>
+gh issue create --title "Audit PR #N: <the PR's title>" --body-file issue.md   # its tracking issue
+echo "GitHub #<issue>" | muster note <audit task>
+gh issue comment <issue> --body "Muster task: <audit task>"
 git fetch origin
 rex-agent spawn --task <audit task> --name audit-N --role deep -w --base origin/<the PR's branch>
 ```
 
 The auditor comments its report on the PR and sets the `audit` status on the head, then leaves
 its task open. The orchestrator checks the status and the report, closes the audit task
-(`rex-agent close audit-N --done`), and merges. A re-audit after a later push is a new task.
+(`rex-agent close audit-N --done`) and its issue (`gh issue close <issue>`), and merges. A
+re-audit after a later push is a new task.
 
 ## Exit codes
 
