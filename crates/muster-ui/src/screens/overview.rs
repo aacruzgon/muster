@@ -5,6 +5,10 @@
 //! monitoring chain. In two columns the right one folds under the agents, the machines
 //! first, so that they are near the top.
 //!
+//! It is a fixed dashboard: only the agents' list scrolls. When its strips don't fit,
+//! it shows the ones that do and counts the rest over and under them, and in two
+//! columns it leaves the machines, the horizon and the vitals under it their place.
+//!
 //! On a tall pane the three columns use the height: more of what was recorded, the
 //! board's counts in words, more lines for each agent, more of the horizon and taller
 //! charts. The two-column form is drawn as it is on any height.
@@ -20,9 +24,10 @@ use ratatui_core::layout::Rect;
 use super::machines::{self, Form as MachineForm};
 use super::{
     Screen, TOO_OLD, attention_line, calm_head, check_mark, failing_lines, idle_words, key_row,
-    not_yet, push_words, responder_words, section, tab_row, unread_words, wrap,
+    more_marker, not_yet, push_words, responder_words, section, tab_row, unread_words, window,
+    wrap,
 };
-use crate::canvas::{Canvas, Pen, Target, fit};
+use crate::canvas::{Canvas, List, Pen, Target, fit};
 use crate::graphic::{Axis, Graphic, Rung, Tone};
 use crate::markdown;
 use crate::model::{
@@ -50,8 +55,8 @@ pub(super) fn draw(m: &Model<'_>, c: &mut Canvas) {
         let right_x = mid_x + mid_w + 2;
         c.vrule(right_x - 1, top, rows, Ink::Line);
         left(m, c, 1, top, left_w, Stretch::Tall);
-        let mid_end = agents(m, c, mid_x, top, mid_w - 1, Stretch::Tall);
-        let right_end = right(m, c, right_x + 1, top, w - right_x - 2, Stretch::Tall);
+        let mid_end = agents(m, c, mid_x, top, mid_w - 1, rows, Stretch::Tall);
+        let right_end = right(m, c, right_x + 1, top, w - right_x - 2);
         // What the columns leave at their feet lists the checks: the right column's
         // first, which is about health, then the middle's.
         checks(
@@ -65,8 +70,7 @@ pub(super) fn draw(m: &Model<'_>, c: &mut Canvas) {
     } else {
         let mid_w = w - mid_x - 1;
         left(m, c, 1, top, left_w, Stretch::Fixed);
-        let y = agents(m, c, mid_x, top, mid_w, Stretch::Fixed);
-        right(m, c, mid_x, y + 1, mid_w, Stretch::Fixed);
+        folded(m, c, mid_x, top, mid_w);
     }
     key_row(c, Screen::Overview);
 }
@@ -78,6 +82,91 @@ enum Stretch {
     Tall,
     /// The two-column form, whose right column folds under the agents: as drawn.
     Fixed,
+}
+
+/// How the right column is drawn under the agents in two columns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Under {
+    machines: MachineForm,
+    /// How many horizon items are listed.
+    horizon: usize,
+    /// How many vitals sit side by side.
+    across: u16,
+}
+
+/// The forms of the right column where it and the agents don't both fit whole, the
+/// tallest first: the machines' form and the most horizon items.
+const FOLDED: [(MachineForm, usize); 5] = [
+    (MachineForm::Full, 4),
+    (MachineForm::Short, 4),
+    (MachineForm::Short, 2),
+    (MachineForm::Line, 2),
+    (MachineForm::Line, 1),
+];
+
+/// The strips the agents' list keeps before the column under it takes a shorter form.
+const FOLDED_STRIPS: u16 = 4;
+
+/// The strips the agents' list keeps on a pane too short for the column under it.
+const LEAST_STRIPS: u16 = 2;
+
+/// The narrowest column that holds two vitals side by side.
+const TWO_VITALS: u16 = 52;
+
+/// The rows of the agents' column apart from its strips: its head, the first
+/// responder, the gap under it and the ready queue's line.
+const AGENTS_CHROME: u16 = 4;
+
+/// Two columns: the agents, and the right column folded under them. When both fit
+/// whole, that is what is drawn. Else the right column takes a shorter form, its
+/// vitals side by side, and the agents' list scrolls in the rows it leaves, so the
+/// machines and the vitals keep their place however many agents there are.
+fn folded(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16) {
+    let rows = rows_from(c, y);
+    let each = strip_rows(form_of(m)) + 1;
+    let n = u16::try_from(m.strips.len()).unwrap_or(u16::MAX);
+    let need = AGENTS_CHROME.saturating_add(n.saturating_mul(each).max(1));
+    // The rows the agents have over a column of this form, and the blank between.
+    let room = |c: &Canvas, under: Under| {
+        let mut scratch = c.scratch();
+        let height = under_agents(m, &mut scratch, x, 0, w, under);
+        rows.saturating_sub(height + 1)
+    };
+    let mut under = Under {
+        machines: MachineForm::Full,
+        horizon: m.horizon.len().min(HORIZON),
+        across: 1,
+    };
+    let mut left = room(c, under);
+    if left < need {
+        // The fewest rows with that many strips and the "+N more" under them.
+        let holding = |strips: u16| need.min(AGENTS_CHROME + 1 + strips * each);
+        for (machines, horizon) in FOLDED {
+            under = Under {
+                machines,
+                horizon: m.horizon.len().min(horizon),
+                across: if w >= TWO_VITALS { 2 } else { 1 },
+            };
+            left = room(c, under);
+            if left >= holding(FOLDED_STRIPS) {
+                break;
+            }
+        }
+        left = left.max(holding(LEAST_STRIPS));
+    }
+    let y = agents(m, c, x, y, w, left, Stretch::Fixed);
+    let y = under_agents(m, c, x, y + 1, w, under);
+    watching(m, c, x, y + 1, w);
+}
+
+/// The machines, the horizon and the vitals under the agents; returns the row after.
+fn under_agents(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16, under: Under) -> u16 {
+    let mut y = y;
+    if machines::column_rows(m, under.machines) > 0 {
+        y = machines::column(m, c, x, y, w, under.machines) + 1;
+    }
+    let y = horizon(m, c, x, y, w, under.horizon) + 1;
+    vitals(m, c, x, y, w, 0, under.across)
 }
 
 /// How many lines "recorded" shows when no rows are spare.
@@ -750,14 +839,39 @@ fn stack(row: &crate::model::BoardRow) -> Graphic {
     Graphic::Stack { parts }
 }
 
-/// The agents' column: the first responder's band, then one strip per claim. On a
-/// tall pane, each strip shares the rows to spare for more of its note and older ones.
-fn agents(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16, stretch: Stretch) -> u16 {
-    let form = if m.needs_you.is_empty() {
+/// The strips' form: three rows each when nothing needs the human.
+fn form_of(m: &Model<'_>) -> Form {
+    if m.needs_you.is_empty() {
         Form::Calm
     } else {
         Form::Full
-    };
+    }
+}
+
+/// The rows a strip takes with one line of its note.
+const fn strip_rows(form: Form) -> u16 {
+    match form {
+        Form::Calm => 3,
+        Form::Full => 4,
+    }
+}
+
+/// The agents' column, in at most `rows` rows: the first responder's band, then one
+/// strip per claim. When the strips don't fit, the list shows those that do, from
+/// where it is scrolled to, and counts the rest over and under them. When they all
+/// fit on a tall pane, each shares the rows to spare for more of its note and older
+/// ones.
+fn agents(
+    m: &Model<'_>,
+    c: &mut Canvas,
+    x: u16,
+    y: u16,
+    w: u16,
+    rows: u16,
+    stretch: Stretch,
+) -> u16 {
+    let top = y;
+    let form = form_of(m);
     let n = m.strips.len().to_string();
     let order = if form == Form::Calm {
         "calm: one line each"
@@ -797,21 +911,34 @@ fn agents(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16, stretch: Stretc
         );
         y += 1;
     }
-    let base = if form == Form::Calm { 3 } else { 4 };
-    let n = u16::try_from(m.strips.len()).unwrap_or(u16::MAX).max(1);
+    let base = strip_rows(form);
+    let total = m.strips.len();
+    let shown = window(
+        total,
+        base + 1,
+        rows.saturating_sub(AGENTS_CHROME),
+        1,
+        1,
+        c.agents_from(),
+    );
+    let scrolls = shown.len() < total;
+    let n = u16::try_from(total).unwrap_or(u16::MAX).max(1);
     let extra = match stretch {
-        Stretch::Tall => {
+        Stretch::Tall if !scrolls => {
             let need = n.saturating_mul(base + 1) + 1;
             (rows_from(c, y).saturating_sub(need) / n).min(STRIP_EXTRA)
         }
-        Stretch::Fixed => 0,
+        _ => 0,
     };
-    for s in &m.strips {
-        if y + 3 >= c.height() {
-            break;
-        }
+    // Over the strips, in the gap under the first responder.
+    more_marker(c, x + 1, y - 1, w - 1, shown.start, true);
+    for s in m.strips.iter().take(shown.end).skip(shown.start) {
         y = strip(m, c, s, x, y, w, form, extra) + 1;
         c.rule(x, y - 1, w, Ink::Line);
+    }
+    if scrolls {
+        more_marker(c, x + 1, y, w - 1, total - shown.end, false);
+        y += 1;
     }
     let at = c.spans(
         x + 1,
@@ -825,10 +952,16 @@ fn agents(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16, stretch: Stretc
     let (idle, ink) = idle_words(m);
     c.text_in(at, y, &idle, (x + w).saturating_sub(at), Pen::new(ink));
     let y = y + 1;
-    match stretch {
+    let y = match stretch {
         Stretch::Tall => ready_queue(m, c, x + 1, y, w.saturating_sub(1)),
         Stretch::Fixed => y,
-    }
+    };
+    c.drew_agents(List {
+        area: Rect::new(x, top, w, y.saturating_sub(top)),
+        first: u16::try_from(shown.start).unwrap_or(u16::MAX),
+        most: u16::try_from(total - shown.len()).unwrap_or(u16::MAX),
+    });
+    y
 }
 
 /// On a tall pane, the ready queue under the strips, in the server's order, as many
@@ -900,7 +1033,7 @@ fn strip(
         Attention::Waiting => (Tone::Calm, Some(("▏", Ink::Line2))),
         Attention::None => (Tone::Calm, None),
     };
-    let rows = if form == Form::Calm { 3 } else { 4 };
+    let rows = strip_rows(form);
     strip_head(m, c, s, x, y, w, form, tone);
     let mut row = y + 2;
     if form == Form::Full {
@@ -1157,40 +1290,23 @@ fn fit_machines(m: &Model<'_>, rows: u16, shown: usize, below: u16) -> (MachineF
     (MachineForm::Line, least)
 }
 
-/// The right column: the horizon, the machines, the vitals and the monitoring chain. On a
-/// tall pane, the horizon lists more, then the charts grow; a shorter one lists less of
-/// the horizon so that the machines are on the screen. In two columns, where this column
-/// is under the agents, the machines come first.
-fn right(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16, stretch: Stretch) -> u16 {
+/// The right column of three: the horizon, the machines, the vitals and the monitoring
+/// chain. On a tall pane, the horizon lists more, then the charts grow; a shorter one
+/// lists less of the horizon so that the machines are on the screen.
+fn right(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16) -> u16 {
     let shown = m.horizon.len().min(HORIZON);
     let history = u16::from(m.samples.len() < 2);
     let vitals_rows = 1 + 3 * 3 + 3 + history + 1;
     let watching_rows = 6;
     let below = vitals_rows + 1 + watching_rows;
-    let mut y = y;
-    let (form, kept) = match stretch {
-        Stretch::Tall => fit_machines(m, rows_from(c, y), shown, below),
-        Stretch::Fixed => {
-            let form = MACHINE_FORMS
-                .into_iter()
-                .find(|&form| machines::column_rows(m, form) <= rows_from(c, y))
-                .unwrap_or(MachineForm::Line);
-            if machines::column_rows(m, form) > 0 {
-                y = machines::column(m, c, x, y, w, form) + 1;
-            }
-            (form, shown)
-        }
-    };
+    let (form, kept) = fit_machines(m, rows_from(c, y), shown, below);
     // The machines' rows between the horizon and the vitals, with the gap under them.
-    let between = match (stretch, machines::column_rows(m, form)) {
-        (Stretch::Tall, rows @ 1..) => rows + 1,
-        _ => 0,
+    let between = match machines::column_rows(m, form) {
+        0 => 0,
+        rows => rows + 1,
     };
     let horizon_rows = 2 + 2 * u16::try_from(kept.max(1)).unwrap_or(u16::MAX);
-    let mut spare = match stretch {
-        Stretch::Tall => rows_from(c, y).saturating_sub(horizon_rows + 1 + between + below),
-        Stretch::Fixed => 0,
-    };
+    let mut spare = rows_from(c, y).saturating_sub(horizon_rows + 1 + between + below);
     let more = (usize::from(spare) / 2).min(m.horizon.len() - kept);
     spare -= 2 * u16::try_from(more).unwrap_or(0);
     let grow = (spare / 3).min(CHART_EXTRA);
@@ -1198,7 +1314,7 @@ fn right(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16, stretch: Stretch
     if between > 0 {
         y = machines::column(m, c, x, y, w, form) + 1;
     }
-    let y = vitals(m, c, x, y, w, grow);
+    let y = vitals(m, c, x, y, w, grow, 1);
     watching(m, c, x, y + 1, w)
 }
 
@@ -1379,8 +1495,8 @@ impl Unit {
 /// The width of a vital's label column, before its chart.
 const VITAL_LABEL: u16 = 14;
 
-/// The vitals, each chart `grow` rows taller than its two.
-fn vitals(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16, grow: u16) -> u16 {
+/// The vitals, `across` side by side, each chart `grow` rows taller than its two.
+fn vitals(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16, grow: u16, across: u16) -> u16 {
     // As text there are no dashes to name: the line beside each chart says its limit.
     let (full, short) = match c.pixels() {
         crate::canvas::Pixels::Drawn => (
@@ -1425,12 +1541,16 @@ fn vitals(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16, grow: u16) -> u
             unit: Unit::Share,
         },
     ];
-    for row in rows {
-        vital(c, x, y, w, row, 2 + grow);
-        y += 3 + grow;
+    // Each in its place: its column and its line.
+    let tile = w.saturating_sub(2 * (across - 1)) / across;
+    let place = |i: u16| (x + (i % across) * (tile + 2), y + (i / across) * (3 + grow));
+    for (i, row) in (0..).zip(rows) {
+        let (at_x, at_y) = place(i);
+        vital(c, at_x, at_y, tile, row, 2 + grow);
     }
-    export(m, c, x, y, w);
-    y += 3;
+    let (at_x, at_y) = place(3);
+    export(m, c, at_x, at_y, tile);
+    y = at_y + 3;
     if m.samples.len() < 2 {
         let text = "history: since this view opened (/v1/series later)";
         c.text_in(x, y, text, w, Pen::new(Ink::Fg3));
@@ -1622,9 +1742,9 @@ mod audit {
                     let mid_x = left_width(cols) + 4;
                     let mid_w = (cols - mid_x) * 52 / 100;
                     let right_x = mid_x + mid_w + 2;
-                    let mid: Column<'_> = &|c| agents(&m, c, mid_x, 3, mid_w - 1, Stretch::Tall);
-                    let rt: Column<'_> =
-                        &|c| right(&m, c, right_x + 1, 3, cols - right_x - 2, Stretch::Tall);
+                    let mid: Column<'_> =
+                        &|c| agents(&m, c, mid_x, 3, mid_w - 1, rows - 4, Stretch::Tall);
+                    let rt: Column<'_> = &|c| right(&m, c, right_x + 1, 3, cols - right_x - 2);
                     for (x, w, column) in [
                         (mid_x, mid_w - 1, mid),
                         (right_x + 1, cols - right_x - 2, rt),

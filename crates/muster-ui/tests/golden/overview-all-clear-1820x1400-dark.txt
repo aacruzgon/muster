@@ -28,23 +28,23 @@
  RECORDED · LAST 2 H 15 ─────────────────── │ ▏   mus-95  C4: muster run (claim, renew, exit mapping)
  17:22  closed   mus-2                      │ ▏   12m report exit mapping rows 1-3 done; SIGTERM pass-through next
  17:22  closed   uwb-2                      │ ───────────────────────────────────────────────────────────────────────────────────
- 17:22  closed   gfs-301                    │ ▏ ◑ debian:k12-agents  waiting for review · PR #72                           13m
- 17:20  claimed  mus-96 by mac:pr71-audit   │ ▏   mus-91  K12: neutral agent names (launcher, run)
- 17:03  claimed  mus-95 by debian:codex-c4… │ ▏   9m  report opened PR #72; migration 0003 checked on 4.0.1
- 16:54  claimed  mus-91 by debian:k12-agen… │ ───────────────────────────────────────────────────────────────────────────────────
- handled for you  not available yet         │  ready queue 5 · idle workers 0
+ 17:22  closed   gfs-301                    │  ↓ +1 more · j
+ 17:20  claimed  mus-96 by mac:pr71-audit   │  ready queue 5 · idle workers 0
+ 17:03  claimed  mus-95 by debian:codex-c4… │
+ 16:54  claimed  mus-91 by debian:k12-agen… │ HORIZON next 3 h ──────────────────────────────────────────────────────────────────
+ handled for you  not available yet         │ 17:44  ○ uwb-151 lease ends
+                                            │          mac:uwb-fw-ota · unless renewed
+ BOARD ──────────────────────────────────── │ 18:00  ○ mus-132 deferral ends
+ gfs  141/160 closed                        │          deferred work 0
+ mus  74/137 closed                         │ projections not available yet · ready queue run-out
+ uwb  168/207 closed                        │
+ ■ closed  ■ claimed  ■ ready  ■ waiting    │ VITALS gray = within normal · dashed = limit ──────────────────────────────────────
+ ■ on you                                   │ read p95                                  write p95
+                                            │ 18 ms ≤ 50                                38 ms ≤ 100
                                             │
- BOARD ──────────────────────────────────── │ HORIZON next 3 h ──────────────────────────────────────────────────────────────────
- gfs  141/160 closed                        │ 17:44  ○ uwb-151 lease ends
- mus  74/137 closed                         │          mac:uwb-fw-ota · unless renewed
- uwb  168/207 closed                        │ 18:00  ○ mus-132 deferral ends
- ■ closed  ■ claimed  ■ ready  ■ waiting    │          deferred work 0
- ■ on you                                   │ projections not available yet · ready queue run-out
+                                            │ memory                                    last export
+                                            │ 48 % of N9                                22m ≤ 2 h
                                             │
-                                            │ VITALS gray = within normal · dashed = limit ──────────────────────────────────────
-                                            │ read p95
-                                            │ 18 ms ≤ 50
+                                            │ 30 checks: 30 ok → 5 Health
                                             │
-                                            │ write p95
-                                            │ 38 ms ≤ 100
   1  overview    5  health    t  text form    r  read now    q  quit                                                 at @overview

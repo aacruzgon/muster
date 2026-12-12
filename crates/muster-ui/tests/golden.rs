@@ -15,6 +15,10 @@ use muster_ui::snapshot::Snapshot;
 use muster_ui::theme::{Mode, Style, Theme};
 use muster_ui::{Render, render_png};
 
+mod common;
+
+use common::{fixture, three_machines, with_more_agents};
+
 /// The largest difference in one channel that counts as the same pixel.
 const CHANNEL: u8 = 24;
 
@@ -23,12 +27,6 @@ const SHARE: f64 = 0.003;
 
 fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests")
-}
-
-fn fixture(name: &str) -> Snapshot {
-    let path = root().join("fixtures").join(format!("{name}.json"));
-    let text = std::fs::read_to_string(&path).unwrap();
-    serde_json::from_str(&text).unwrap()
 }
 
 fn decode(bytes: &[u8]) -> (u32, u32, Vec<u8>) {
@@ -167,6 +165,27 @@ fn overview_all_clear_two_columns_dark() {
         Screen::Overview,
         (1820, 1400),
         Mode::Dark,
+    );
+}
+
+/// Sixteen agents and three machines in two columns at 1820×1400: the list shows what
+/// fits and counts the rest, and the machines and vitals are on the screen.
+#[test]
+fn overview_long_list_dark() {
+    check_snapshot(
+        "overview-long-list-1820x1400-dark",
+        &with_more_agents(&three_machines("needs-you"), 9),
+        &render(Screen::Overview, (1820, 1400), Mode::Dark),
+    );
+}
+
+/// The same at 2000×1600, with nothing on the human: the calm strips.
+#[test]
+fn overview_long_list_light() {
+    check_snapshot(
+        "overview-long-list-2000x1600-light",
+        &with_more_agents(&three_machines("all-clear"), 9),
+        &render(Screen::Overview, (2000, 1600), Mode::Light),
     );
 }
 

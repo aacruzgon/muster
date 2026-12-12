@@ -1,0 +1,50 @@
+ muster  all projects  1 Overview   2 Graph   3 Agents   4 Inbox   5 Health   6 Debrief                    ● live · 2 s  17:42:08
+  ◆ 2 need you    16 working   ready 5   claimed 16   blocked 2 (2 on you)   deferred 2   closed today 33   health ok · 1 warn
+
+ NEEDS YOU 2 ────────────────────────────── │ AGENTS 16 · sorted by who needs attention ─────────────────────────────────────────
+ ┌────────────────────────────────────────┐ │  ◑ first responder  mac:alancruz-ad · claude · active 1m ago
+ │ ◆ BLOCKED ON YOU  uwb-142        1h04m │ │
+ │ Anchor survey for lab B                │ │ ▌ ◑ mac:uwb-fw-ota                                                            2m
+ │                                        │ │ ▌   uwb-151  OTA image signing for anchor firmware
+ │ debian:uwb-anchor-cal blocked --on pe… │ │ ▌                  lease ending · 1h35m
+ │ “Need measured heights of anchors 3    │ │ ▌   2m  progress lease_expiring seen; checking the pane
+ │ and 4; the CAD file and the survey     │ │ ───────────────────────────────────────────────────────────────────────────────────
+ │ differ by 40 cm.”                      │ │ ▌ ◑ debian:extra-03                                                           2m
+ │ why you   blocked on a person          │ │ ▌   uwb-903  OTA image signing for anchor firmware
+ │ holding   uwb-143, uwb-147 · 2 tasks   │ │ ▌                  lease ending · 1h35m
+ │ $ muster show uwb-142 --notes          │ │ ▌   2m  progress lease_expiring seen; checking the pane
+ └────────────────────────────────────────┘ │ ───────────────────────────────────────────────────────────────────────────────────
+                                            │ ▌ ◑ debian:d6-peer-modes                                                     14m
+ ┌────────────────────────────────────────┐ │ ▌   mus-92  D6: peer-check modes (tailscale, local, token)
+ │ ◆ BLOCKED ON YOU  mus-61           26m │ │ ▌                  working · quiet 34m
+ │ D3: the reaper, cleanup, clock guard,… │ │ ▌   34m progress local mode's socket dir: mode 700 check written
+ │                                        │ │ ───────────────────────────────────────────────────────────────────────────────────
+ │ debian:pr59-audit-2 blocked --on pers… │ │ ▌ ◑ debian:extra-04                                                          14m
+ │ “read_password: strip every trailing   │ │ ▌   mus-904  D6: peer-check modes (tailscale, local, token)
+ │ newline (D3), or drop one \n and       │ │ ▌                  working · quiet 34m
+ │ refuse more (D5)? The docs don't say;  │ │ ▌   34m progress local mode's socket dir: mode 700 check written
+ │ #59 and #61 must agree.”               │ │ ───────────────────────────────────────────────────────────────────────────────────
+ │ why you   blocked on a person          │ │  ↓ +12 more · j
+ │ holding   mus-59, mus-63 · 2 tasks     │ │  ready queue 5 · idle workers 0
+ │ $ muster show mus-61 --notes           │ │
+ └────────────────────────────────────────┘ │ MACHINES load per CPU · last hour ─────────────────────────────────────────────────
+                                            │ busy  1.90/CPU  ▲ cpu 10m  mem 50% · swap 70% · disk 50%
+                                            │ full  0.25/CPU  ▲ memory, disk 10m  mem 93% · disk 94% · swap 70%
+ RECORDED · LAST 2 H 24 ─────────────────── │ quiet  0.50/CPU  silent 24m  mem 50% · swap 70% · disk 50%
+ 17:22  closed   mus-2                      │
+ 17:22  closed   uwb-2                      │ HORIZON next 3 h ──────────────────────────────────────────────────────────────────
+ 17:22  closed   gfs-301                    │ now    ◆ 2 need you
+ 17:20  claimed  mus-96 by mac:pr71-audit   │          answer, or they wait
+ 17:20  claimed  mus-902 by debian:extra-02 │ 17:44  ○ uwb-151 lease ends
+ 17:16  blocked  mus-61 on a person         │          mac:uwb-fw-ota · unless renewed
+ handled for you  not available yet         │ projections not available yet · ready queue run-out
+                                            │
+ BOARD ──────────────────────────────────── │ VITALS gray = within normal · dashed = limit ──────────────────────────────────────
+ gfs  141/161 closed                        │ read p95                                  write p95
+ mus  74/147 closed                         │ 18 ms ≤ 50                                38 ms ≤ 100
+ uwb  168/211 closed                        │
+ ■ closed  ■ claimed  ■ ready  ■ waiting    │ memory                                    last export
+ ■ on you                                   │ 48 % of N9                                22m ≤ 2 h
+                                            │
+                                            │ 30 checks: 29 ok · 1 warn → 5 Health
+  1  overview    5  health    t  text form    r  read now    q  quit                                                 at @overview
