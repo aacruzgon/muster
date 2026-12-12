@@ -159,6 +159,19 @@ fn everywhere_cases(labels: &[String], all: usize) -> Vec<Case> {
             rows: per_project * 2,
             index_accesses: access,
         });
+        // A page from a cursor still seeks the status's prefix: from `first-16`, `first`
+        // has at least three tasks of each status left, with `x` or without it.
+        cases.push(Case {
+            name: "tasks everywhere with a status, a cursor and a limit",
+            stmt: everywhere_stmts(&[status.to_owned()])
+                .remove(0)
+                .bind(LABELS, labels.to_vec())
+                .bind(CLAIMED_BY, Option::<String>::None)
+                .bind(AFTER, Some(task_record(&"first-16".parse().unwrap())))
+                .bind(PAGE, 3_i64),
+            rows: 3,
+            index_accesses: access,
+        });
     }
     cases
 }
