@@ -576,6 +576,91 @@ fn tasks_with_statuses_across_projects_pages_as_the_unsplit_list_does() {
     });
 }
 
+/// In one project, a page is a read of the project's record range from the cursor
+/// (docs/testing.md, "A project's page is read in key order"), and it must answer what the
+/// read it replaced did: the project's tasks that the filter keeps with an id after the
+/// cursor, in id order, the first `limit` of them. The projects' keys prefix one another
+/// (`p`, `pg`, `pg2`) and one, `pe`, has no tasks. Every cursor is tried in every project: none,
+/// each id, the last id of each project, ids before, between and after the projects, a number
+/// past a project's end and a cursor in the empty project; with no limit and with limits of 1 up
+/// to 500.
+#[test]
+fn a_projects_page_is_the_id_order_read_from_any_cursor() {
+    run(|| async {
+        let Some((server, store)) = env().await else {
+            return;
+        };
+        let projects = ["p", "pe", "pg", "pg2"];
+        for p in projects {
+            project(&server, p).await;
+        }
+        for (i, p) in ["p", "pg", "pg2"].iter().enumerate() {
+            for n in 1..=12 {
+                let _ = put(&server, &mixed(p, i, n)).await;
+            }
+        }
+        let all = store.tasks(&TaskFilter::default()).await.unwrap();
+        assert_eq!(all.len(), 36);
+        let mut cursors: Vec<Option<TaskId>> = vec![None];
+        cursors.extend(all.iter().map(|t| Some(t.id.clone())));
+        cursors.extend(
+            [
+                "a-1", "p-13", "pe-1", "pf-1", "pg-100", "pg2-5", "pg20-1", "zzz-1",
+            ]
+            .map(|c| Some(tid(c))),
+        );
+        let mut answered = 0;
+        for p in projects {
+            for statuses in [
+                vec![],
+                vec![Status::Open],
+                vec![Status::InProgress, Status::Closed],
+            ] {
+                for label in [&[][..], &["x"]] {
+                    let kept: Vec<&Task> = all
+                        .iter()
+                        .filter(|t| t.id.project.as_str() == p)
+                        .filter(|t| statuses.is_empty() || statuses.contains(&t.status()))
+                        .filter(|t| label.iter().all(|l| t.labels.contains(*l)))
+                        .collect();
+                    for after in &cursors {
+                        let rest: Vec<Task> = kept
+                            .iter()
+                            .filter(|t| after.as_ref().is_none_or(|a| t.id > *a))
+                            .map(|t| (*t).clone())
+                            .collect();
+                        for limit in [None, Some(1), Some(2), Some(5), Some(12), Some(500)] {
+                            let want: Vec<Task> = rest
+                                .iter()
+                                .take(limit.map_or(usize::MAX, |n| n as usize))
+                                .cloned()
+                                .collect();
+                            let got = store
+                                .tasks(&TaskFilter {
+                                    project: Some(key(p)),
+                                    statuses: statuses.iter().copied().collect(),
+                                    labels: labels(label),
+                                    after: after.clone(),
+                                    limit: limit.and_then(NonZeroU32::new),
+                                    ..TaskFilter::default()
+                                })
+                                .await
+                                .unwrap();
+                            assert_eq!(
+                                got, want,
+                                "{p} {statuses:?} {label:?} after {after:?} limit {limit:?}"
+                            );
+                            answered += usize::from(!got.is_empty());
+                        }
+                    }
+                }
+            }
+        }
+        // Most of the cases have rows to answer, so the comparison is not of empty lists.
+        assert!(answered > 1000, "{answered}");
+    });
+}
+
 // ---------------------------------------------------------------------------------------------
 // Id order (P0.1)
 // ---------------------------------------------------------------------------------------------
@@ -645,6 +730,232 @@ fn a_project_lists_its_tasks_in_id_order_whatever_the_order_they_were_created_in
             .collect();
         assert_eq!(got, want);
         assert_eq!(everything.len(), 120 + 12 + 12);
+    });
+}
+
+/// SurrealQL that creates the open task `p-n` with a 1,000-character criterion (a field no
+/// index reads, so the creates stay quick): enough bytes per row that 4.0.1 splits a
+/// project's range into several morsels.
+fn create_open(p: &str, n: u32) -> String {
+    format!(
+        "CREATE task:['{p}', {n}] SET project = project:{p}, title = 'test task', \
+         status = 'open', priority = 2, labels = [], acceptance = [string::repeat('x', 1000)] \
+         RETURN NONE;"
+    )
+}
+
+/// SurrealQL that closes `p-n`.
+fn close(p: &str, n: u32) -> String {
+    format!(
+        "UPDATE task:['{p}', {n}] SET status = 'closed', outcome = 'done', report = 'done', \
+         rev = 2 RETURN NONE;"
+    )
+}
+
+/// `ord`'s numbers as one read of `sql` answers them.
+async fn numbers_read(server: &muster_testkit::surreal::ScratchServer, sql: &str) -> Vec<u64> {
+    server.sql(sql).await.unwrap()[0]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_u64().unwrap())
+        .collect()
+}
+
+/// The rule the walk test rests on, on a range 4.0.1 does cut: `ord`'s bare range of `n` tasks
+/// (no `WHERE`), read without a `LIMIT`, holds them all but comes back out of order within 50
+/// reads, since at this size 4.0.1 cuts it into morsels and merges them as they finish; the same
+/// range with a `LIMIT`, `u32::MAX` or a page, comes back in key order on all 50 reads, since
+/// 4.0.1 never cuts a paged read of a record range (`paging_replayable` in
+/// `exec/ir/phys/facts.rs`). The store's own filter keeps 4.0.1 from cutting even the unpaged
+/// read, so the walk's pages alone would pass if this rule changed; this pair is what fails.
+async fn only_a_paged_range_keeps_its_order(
+    server: &muster_testkit::surreal::ScratchServer,
+    n: u32,
+) {
+    const RANGE: &str = "SELECT VALUE record::id(id)[1] FROM task:['ord', 0]>..['ord', ..]";
+    let all: Vec<u64> = (1..=u64::from(n)).collect();
+    let mut disordered = false;
+    for _ in 0..50 {
+        let mut got = numbers_read(server, RANGE).await;
+        disordered = got != all;
+        got.sort_unstable();
+        assert_eq!(got, all);
+        if disordered {
+            break;
+        }
+    }
+    assert!(
+        disordered,
+        "the unpaged range came back in order on every read"
+    );
+    for (limit, want) in [(u32::MAX, &all[..]), (501, &all[..501])] {
+        for read in 0..50 {
+            let got = numbers_read(server, &format!("{RANGE} LIMIT {limit}")).await;
+            assert_eq!(got, want, "LIMIT {limit}, read {read}");
+        }
+    }
+}
+
+/// What the walk test does to `ord` between pages, and what it knows of `ord`: the next number
+/// to create there and in the neighbours, and which of `ord`'s tasks are open.
+struct Churn {
+    next: u32,
+    neighbour: u32,
+    open: BTreeSet<u32>,
+    rng: fastrand::Rng,
+}
+
+impl Churn {
+    /// In one transaction: a task at the end of `ord` and one in each neighbour, then an open
+    /// task of `ord` closed on each side of `cursor`. Returns the number created in `ord` and
+    /// the one closed ahead of the cursor, if any.
+    async fn between_pages(
+        &mut self,
+        server: &muster_testkit::surreal::ScratchServer,
+        cursor: u32,
+    ) -> (u32, Option<u32>) {
+        let added = self.next;
+        let mut sql = create_open("ord", added);
+        self.open.insert(added);
+        self.next += 1;
+        for p in ["or", "ord2"] {
+            sql.push_str(&create_open(p, self.neighbour));
+        }
+        self.neighbour += 1;
+        let mut ahead = None;
+        for behind in [true, false] {
+            let side: Vec<u32> = if behind {
+                self.open.range(..=cursor).copied().collect()
+            } else {
+                self.open.range(cursor + 1..).copied().collect()
+            };
+            if side.is_empty() {
+                continue;
+            }
+            let n = side[self.rng.usize(..side.len())];
+            sql.push_str(&close("ord", n));
+            self.open.remove(&n);
+            if !behind {
+                ahead = Some(n);
+            }
+        }
+        server.sql(&format!("BEGIN; {sql} COMMIT;")).await.unwrap();
+        (added, ahead)
+    }
+}
+
+/// `ord`'s numbers, checking that every task is `ord`'s.
+fn ord_numbers(tasks: &[Task]) -> Vec<u32> {
+    assert!(tasks.iter().all(|t| t.id.project.as_str() == "ord"));
+    tasks.iter().map(|t| t.id.number.get()).collect()
+}
+
+/// A project's page is a range scan without `ORDER BY id`, whose order 4.0.1 gives only to a
+/// statement that pages (docs/testing.md, "A project's page is read in key order"). Here the
+/// pages, walked as `GET /v1/tasks` walks them (one more than the page, to know whether more
+/// follow), come back in id order and hold every task once, with or without a status, at
+/// several page sizes, while between pages a task is created at the project's end and in each
+/// neighbour project (whose keys prefix one another), and an open task is closed behind the
+/// cursor and another ahead of it. The list with no limit, which binds `u32::MAX`, is in order
+/// too. The pages can't show a change in the rule that orders them, since the store's filter
+/// keeps 4.0.1 from cutting even an unpaged read at this size:
+/// [`only_a_paged_range_keeps_its_order`] checks the rule itself, on the bare range, which
+/// 4.0.1 does cut.
+#[test]
+fn a_project_pages_in_id_order_while_tasks_are_created_and_closed() {
+    const N: u32 = 1000;
+    run(|| async {
+        let Some((server, store)) = env_on(Storage::SurrealKv).await else {
+            return;
+        };
+        for p in ["ord", "or", "ord2"] {
+            project(&server, p).await;
+        }
+        let mut churn = Churn {
+            next: N + 1,
+            neighbour: 41,
+            open: (1..=N).collect(),
+            rng: fastrand::Rng::with_seed(0x0081_0244),
+        };
+        let mut seeds: Vec<(&str, u32)> = (1..=N).map(|n| ("ord", n)).collect();
+        seeds.extend((1..=40).flat_map(|n| [("or", n), ("ord2", n)]));
+        churn.rng.shuffle(&mut seeds);
+        // One transaction for them all: the store sees them only once they are committed.
+        let sql: String = seeds.iter().map(|(p, n)| create_open(p, *n)).collect();
+        server.sql(&format!("BEGIN; {sql} COMMIT;")).await.unwrap();
+        only_a_paged_range_keeps_its_order(&server, N).await;
+
+        // No limit: `LIMIT u32::MAX`, still paged.
+        for read in 0..6 {
+            let all = store
+                .tasks(&TaskFilter {
+                    project: Some(key("ord")),
+                    ..TaskFilter::default()
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                ord_numbers(&all),
+                (1..=N).collect::<Vec<_>>(),
+                "read {read}"
+            );
+        }
+
+        for (statuses, page) in [
+            (vec![], 25_u32),
+            (vec![], 100),
+            (vec![Status::Open], 25),
+            (vec![Status::Open], 100),
+            (vec![Status::Open, Status::Closed], 500),
+            (vec![], 500),
+        ] {
+            // Open from the start or added during the walk, less those closed ahead of it.
+            let mut open_or_added = churn.open.clone();
+            let mut walked: Vec<u32> = Vec::new();
+            let mut after: Option<TaskId> = None;
+            let mut pages = 0;
+            loop {
+                let mut got = store
+                    .tasks(&TaskFilter {
+                        project: Some(key("ord")),
+                        statuses: statuses.iter().copied().collect(),
+                        after: after.clone(),
+                        limit: NonZeroU32::new(page + 1),
+                        ..TaskFilter::default()
+                    })
+                    .await
+                    .unwrap();
+                pages += 1;
+                let more = got.len() > page as usize;
+                got.truncate(page as usize);
+                walked.extend(ord_numbers(&got));
+                if !more {
+                    break;
+                }
+                after = got.last().map(|t| t.id.clone());
+                let cursor = after.as_ref().unwrap().number.get();
+                let (added, closed_ahead) = churn.between_pages(&server, cursor).await;
+                open_or_added.insert(added);
+                if let Some(n) = closed_ahead {
+                    open_or_added.remove(&n);
+                }
+            }
+            let context = format!("{statuses:?}, page {page}, {pages} pages");
+            assert!(pages > 2, "{context}");
+            assert!(
+                walked.windows(2).all(|w| w[0] < w[1]),
+                "{context}: {walked:?}"
+            );
+            // Every task once: without a status, each that exists; with `open`, each open when
+            // the walk reached it, which leaves out only those closed ahead of the cursor.
+            let want: Vec<u32> = if statuses.is_empty() || statuses.contains(&Status::Closed) {
+                (1..churn.next).collect()
+            } else {
+                open_or_added.into_iter().collect()
+            };
+            assert_eq!(walked, want, "{context}");
+        }
     });
 }
 
@@ -783,7 +1094,8 @@ mod query_text {
     ];
 
     /// What is wrong with the `SELECT`s of `text`: one entry per statement that reads an
-    /// ordered table without an `ORDER BY` whose last key is `id`.
+    /// ordered table, or a record or a range of one (`task:[...]`), without an `ORDER BY` whose
+    /// last key is `id`.
     pub(super) fn unordered(text: &str) -> Vec<String> {
         let mut bad = Vec::new();
         for stmt in text.split(';') {
@@ -797,9 +1109,13 @@ mod query_text {
             let Some(from) = words.iter().position(|w| w.eq_ignore_ascii_case("FROM")) else {
                 continue;
             };
-            // The table after FROM: `task`, or the edge after `$ids->` or `$ids<-`.
+            // The table after FROM: `task`, the edge after `$ids->` or `$ids<-`, or the table
+            // of a record range, `task:[$p, $n]>..[$p, ..]`.
             let target = words.get(from + 1).copied().unwrap_or("");
-            let table = target.rsplit(['>', '-']).next().unwrap_or(target);
+            let table = match target.split_once(':') {
+                Some((table, _)) => table,
+                None => target.rsplit(['>', '-']).next().unwrap_or(target),
+            };
             if !ORDERED.contains(&table) {
                 continue;
             }
@@ -835,6 +1151,24 @@ mod query_text {
         bad
     }
 
+    /// Whether `stmt` is the one shape allowed without `ORDER BY id` (docs/testing.md, "A
+    /// project's page is read in key order"): a read of a record range, `FROM t:[..]>..[..]`,
+    /// with no `ORDER BY`, that ends in `LIMIT $page`, so 4.0.1 delivers the range's key order.
+    pub(super) fn paged_range(stmt: &str) -> bool {
+        let words: Vec<&str> = stmt.split_whitespace().collect();
+        let range = words
+            .iter()
+            .position(|w| w.eq_ignore_ascii_case("FROM"))
+            .and_then(|from| words.get(from + 1))
+            .is_some_and(|target| target.contains(":["))
+            && stmt.contains("]>..[");
+        let ordered = words.iter().any(|w| w.eq_ignore_ascii_case("ORDER"));
+        let paged = words.len() >= 2
+            && words[words.len() - 2].eq_ignore_ascii_case("LIMIT")
+            && words[words.len() - 1] == "$page";
+        range && !ordered && paged
+    }
+
     #[test]
     fn every_task_link_and_note_query_says_order_by_id() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/read.rs");
@@ -854,10 +1188,19 @@ mod query_text {
             );
         }
         assert!(queries.len() >= 10, "{queries:#?}");
-        let bad: Vec<String> = queries.iter().flat_map(|q| unordered(q)).collect();
+        let (excepted, bad): (Vec<String>, Vec<String>) = queries
+            .iter()
+            .flat_map(|q| unordered(q))
+            .partition(|stmt| paged_range(stmt));
         assert!(
             bad.is_empty(),
             "queries that don't end their order in `id`: {bad:#?}"
+        );
+        // The exception is one query, a project's page of `tasks`, and no other.
+        assert_eq!(excepted.len(), 1, "{excepted:#?}");
+        assert!(
+            excepted[0].contains("FROM task:[$project_key, $from_number]>..[$project_key, ..]"),
+            "{excepted:#?}"
         );
     }
 
@@ -874,8 +1217,23 @@ mod query_text {
             "select * from task order by id desc, priority",
             "SELECT * FROM task ORDER BY created_at DESC",
             "SELECT * FROM note WHERE task = $id ORDER BY created_at ASC LIMIT 5",
+            "SELECT * FROM task:[$p, NONE]..=[$p, ..]",
+            "SELECT * FROM task:[$p, $n]>..[$p, ..] WHERE a = 1 LIMIT $page",
         ] {
             assert_eq!(unordered(bad).len(), 1, "{bad}");
+        }
+        // The exception: a range read that pages, and nothing near it.
+        assert!(paged_range(
+            "SELECT * FROM task:[$p, $n]>..[$p, ..] WHERE a = 1 LIMIT $page"
+        ));
+        for not_excepted in [
+            "SELECT * FROM task:[$p, $n]>..[$p, ..] WHERE a = 1",
+            "SELECT * FROM task:[$p, NONE]..=[$p, ..] LIMIT $page",
+            "SELECT * FROM task WHERE id > $cursor LIMIT $page",
+            "SELECT * FROM task:[$p, $n]>..[$p, ..] LIMIT $page START $start",
+            "SELECT * FROM task:[$p, $n]>..[$p, ..] ORDER BY priority LIMIT $page",
+        ] {
+            assert!(!paged_range(not_excepted), "{not_excepted}");
         }
         for good in [
             "SELECT * FROM task ORDER BY id",

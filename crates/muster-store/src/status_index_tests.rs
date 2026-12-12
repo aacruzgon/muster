@@ -213,14 +213,12 @@ fn cases() -> Vec<Case> {
                 ready,
             ),
         ] {
+            // A record range, no index: `tasks_in_project_is_a_paged_range_scan` checks its plan.
             cases.push(Case {
                 name: "tasks in project",
-                stmt: Stmt::new(TASKS_IN_PROJECT)
-                    .bind(PROJECT, project.clone())
-                    .bind(STATUSES, statuses.clone())
+                stmt: in_project_stmt(&key("first"), 0, &statuses)
                     .bind(LABELS, labels.clone())
                     .bind(CLAIMED_BY, Option::<String>::None)
-                    .bind(AFTER, Option::<RecordId>::None)
                     .bind(PAGE, i64::from(u32::MAX)),
                 rows: count,
                 index_accesses: &[],
@@ -354,6 +352,164 @@ fn a_status_index_limits_scans_and_preserves_results_on_an_existing_database() {
                     case.name
                 );
             }
+        }
+    });
+}
+
+fn key(s: &str) -> ProjectKey {
+    s.parse().unwrap()
+}
+
+/// What is wrong with `plan` as the plan of a project's page: anything but `SelectProject`,
+/// then `Limit`, then an optional `Filter`, then a `RecordIdScan` of `range`, one operator per
+/// line. The `Limit` is what gives the order: 4.0.1 never cuts a paged read of a record range
+/// into morsels, so it reads the range serially, in key order, and an unpaged one it may cut and
+/// merge as the morsels finish (`surrealdb-core` 4.0.1, `paging_replayable` in
+/// `exec/ir/phys/facts.rs`, `judge` and `merge_order` in `exec/planner/placement.rs`). The
+/// plan doesn't show that placement, so a change to it passes this check:
+/// `only_a_paged_range_keeps_its_order` in `tests/read.rs` is the check of it. A `Sort` means the
+/// read sorts the rest of the project for every page again; a `TableScan` or an `IndexScan`
+/// that it no longer reads its range, in whose key order the rows come.
+fn paged_range_scan(plan: &str, range: &str) -> Result<(), String> {
+    let ops: Vec<&str> = plan
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .collect();
+    let shape: Vec<&str> = ops.iter().copied().filter(|op| *op != "Filter").collect();
+    if shape != ["SelectProject", "Limit", "RecordIdScan"] || ops.len() > 4 {
+        return Err(format!("operators {ops:?}"));
+    }
+    let scan = plan.lines().last().unwrap_or_default();
+    if !scan.contains(&format!("[record_id: {range}]")) {
+        return Err(format!("scan {scan}"));
+    }
+    Ok(())
+}
+
+/// What `TASKS_IN_PROJECT` answers in `first` after `from`, as numbers: the same filter over
+/// the table, read as root with `ORDER BY id`, as the query read before it was a range.
+async fn ordered_reference(
+    server: &ScratchServer,
+    from: i64,
+    statuses: &[String],
+    labels: &[String],
+    claimed_by: Option<&str>,
+    page: i64,
+) -> Vec<i64> {
+    let claimer = claimed_by.map_or("NONE OR true".to_owned(), |a| format!("'{a}'"));
+    let mut want: Vec<i64> = server
+        .sql(&format!(
+            "SELECT VALUE record::id(id)[1] FROM task \
+             WHERE project = project:first AND record::id(id)[1] > {from} \
+             AND ({} OR status IN {statuses:?}) AND labels CONTAINSALL {labels:?} \
+             AND (claim.agent = {claimer}) ORDER BY id",
+            statuses.is_empty(),
+        ))
+        .await
+        .unwrap()[0]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n.as_i64().unwrap())
+        .collect();
+    want.truncate(usize::try_from(page).unwrap());
+    want
+}
+
+/// A project's page of `tasks` is the one task query without `ORDER BY id` (docs/testing.md,
+/// "A project's page is read in key order"), so its plan is pinned: for every binding `tasks`
+/// gives it (a cursor at the start, inside the project and past its end; statuses, labels and a
+/// claimer or none; a page or no limit, `u32::MAX`), it is a paged scan of the project's record
+/// range, from the cursor, with no sort, and it answers the same rows, in id order, as the
+/// `ORDER BY id` read of the whole table did. The controls: the same text without its `LIMIT`,
+/// or with `ORDER BY id`, fails the check.
+#[test]
+fn tasks_in_project_is_a_paged_range_scan() {
+    run(|| async {
+        let Some(server) = ScratchServer::start_or_skip(Storage::SurrealKv).await else {
+            return;
+        };
+        let admin = Connection::open(&as_user(&server, server.muster_admin().unwrap()))
+            .await
+            .unwrap();
+        let _ = migrate::migrate(&admin).await.unwrap();
+        server.sql(SEED).await.unwrap();
+        let editor = Connection::open(&as_user(&server, server.musterd().unwrap()))
+            .await
+            .unwrap();
+        let conn = raw_conn(&editor);
+        let project = key("first");
+        let mut checked = 0;
+        for from in [0_i64, 1, 16, 32, 100] {
+            let range = format!("task:['first', {from}]>..['first', ..]");
+            for statuses in [&[][..], &["open"], &["open", "in_progress"]] {
+                let statuses: Vec<String> = statuses.iter().map(ToString::to_string).collect();
+                for labels in [&[][..], &["x"]] {
+                    let labels: Vec<String> = labels.iter().map(ToString::to_string).collect();
+                    for claimed_by in [None, Some("mac:worker")] {
+                        for page in [3_i64, i64::from(u32::MAX)] {
+                            let stmt = in_project_stmt(&project, from, &statuses)
+                                .bind(LABELS, labels.clone())
+                                .bind(CLAIMED_BY, claimed_by.map(ToOwned::to_owned))
+                                .bind(PAGE, page);
+                            let context = format!(
+                                "from {from}, {statuses:?}, {labels:?}, {claimed_by:?}, {page}"
+                            );
+                            let plan = conn.explain(stmt.clone()).await;
+                            paged_range_scan(&plan, &range)
+                                .unwrap_or_else(|e| panic!("{context}: {e}\n{plan}"));
+
+                            let got: Vec<i64> = select_rows(&conn, stmt)
+                                .await
+                                .iter()
+                                .map(|row| row["key"][1].as_i64().unwrap())
+                                .collect();
+                            let want = ordered_reference(
+                                &server, from, &statuses, &labels, claimed_by, page,
+                            )
+                            .await;
+                            assert_eq!(got, want, "{context}");
+                            checked += usize::from(!got.is_empty());
+                        }
+                    }
+                }
+            }
+        }
+        // The bindings reached rows: most of them answer some.
+        assert!(checked > 50, "{checked}");
+
+        // The controls: a plan the check must refuse.
+        let stmt = |sql: String| {
+            // A test's own text, leaked: `Stmt` takes its text as a literal.
+            Stmt::new(Box::leak(sql.into_boxed_str()))
+                .bind(PROJECT_KEY, "first".to_owned())
+                .bind(FROM_NUMBER, 0_i64)
+                .bind(STATUSES, Vec::<String>::new())
+                .bind(LABELS, Vec::<String>::new())
+                .bind(CLAIMED_BY, Option::<String>::None)
+                .bind(PAGE, 3_i64)
+        };
+        let range = "task:['first', 0]>..['first', ..]";
+        for (control, sql) in [
+            ("no LIMIT", TASKS_IN_PROJECT.replace(" LIMIT $page", "")),
+            (
+                "ORDER BY id",
+                TASKS_IN_PROJECT.replace(" LIMIT $page", " ORDER BY id LIMIT $page"),
+            ),
+            (
+                "the table, not the range",
+                TASKS_IN_PROJECT.replace(
+                    "task:[$project_key, $from_number]>..[$project_key, ..]",
+                    "task",
+                ),
+            ),
+        ] {
+            assert_ne!(sql, TASKS_IN_PROJECT, "{control}");
+            let plan = conn.explain(stmt(sql)).await;
+            assert!(
+                paged_range_scan(&plan, range).is_err(),
+                "{control}:\n{plan}"
+            );
         }
     });
 }
