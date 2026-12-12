@@ -77,7 +77,12 @@ class Base(unittest.TestCase):
             return f.read()
 
     def roots(self, wt):
-        import tomllib
+        try:
+            import tomllib  # 3.11+
+        except ImportError:  # macOS's python3 is 3.9: the line is a JSON list of JSON strings
+            line = next(x for x in self.config(wt).splitlines()
+                        if x.startswith("writable_roots = "))
+            return json.loads(line[len("writable_roots = "):])
         return tomllib.loads(self.config(wt))["sandbox_workspace_write"]["writable_roots"]
 
 
@@ -179,8 +184,12 @@ class ExtraRootsTest(Base):
             self.assertEqual(sorted(os.listdir(os.path.join(wt, ".codex"))), sorted(files))
             with open(os.path.join(d, "events.log")) as f:
                 self.assertIn("isn't rex-agent's", f.read())
+            # TemporaryDirectory.cleanup removes it only once on 3.9: start the next case in a
+            # new one.
             self.tmp.cleanup()
-            os.makedirs(self.tmp.name)
+            self.tmp = tempfile.TemporaryDirectory()
+            os.environ["HOME"] = self.tmp.name
+            os.environ["REX_AGENT_HOME"] = os.path.join(self.tmp.name, "ra")
 
     def test_nothing_without_a_worktree_or_in_a_read_only_sandbox(self):
         _, wt = self.worktree()
