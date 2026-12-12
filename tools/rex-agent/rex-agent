@@ -2565,8 +2565,7 @@ def _spawn(a, session, name, d, task, cwd, agent, label, acct, acct_env, model, 
             cmd += ["--model", model]
         if effort:
             cmd += ["--effort", effort]
-        if a.permission_mode:
-            cmd += ["--mode", a.permission_mode]
+        cmd += agy_mode_args(a.permission_mode, a.agy_arg)
         cmd += list(a.agy_arg or [])
         cmd += ["-i", "Your task is in %s. Read it and carry it out." % task_file]
         prompt_tail = 2
@@ -2586,6 +2585,7 @@ def _spawn(a, session, name, d, task, cwd, agent, label, acct, acct_env, model, 
         cmd = [shutil.which("codex"), "-C", cwd]
         cargs = list(a.codex_arg or [])
         cmd += codex_remote_args(meta, cargs)
+        cmd += codex_default_args(cargs)
         read_only = codex_read_only(cargs)
         roots_ok = codex_extra_roots(d, meta, cargs)
         if share and not read_only and not roots_ok and not codex_is_remote(cmd):
@@ -2976,6 +2976,17 @@ def git_write_paths(cwd):
     git_dir, common = dirs
     out = [git_dir] if os.path.realpath(git_dir) != os.path.realpath(common) else []
     return out + [os.path.join(common, x) for x in ("objects", "refs", "logs")]
+
+
+def agy_mode_args(permission_mode, agy_args):
+    """`--mode MODE` for an agy worker: --permission-mode, else `auto` (as few prompts as it
+    can) unless the --agy-arg list picks a mode itself."""
+    agy_args = list(agy_args or [])
+    if permission_mode:
+        return ["--mode", permission_mode]
+    if any(x == "--mode" or x.startswith("--mode=") for x in agy_args):
+        return []
+    return ["--mode", "auto"]
 
 
 def write_agy_settings(d, folders, read_only=(), writable=()):
@@ -4085,6 +4096,23 @@ def _codex_flag(args, *flags):
 
 
 CODEX_BYPASS = ("--dangerously-bypass-approvals-and-sandbox", "--yolo")
+
+
+def codex_default_args(cargs):
+    """A Codex worker's defaults, each left out when the orchestrator's --codex-arg list sets it:
+    `-a never` (never stop for an approval, a failure goes back to the model), `-s
+    workspace-write` and network on in it. Its worktree's extra writable roots come from
+    codex_extra_roots."""
+    if any(x in CODEX_BYPASS for x in cargs):
+        return []
+    out = []
+    if _codex_flag(cargs, "-a", "--ask-for-approval") is None and "--approve-for-me" not in cargs:
+        out += ["-a", "never"]
+    if _codex_flag(cargs, "-s", "--sandbox") is None and "--approve-for-me" not in cargs:
+        out += ["-s", "workspace-write"]
+    if not any("sandbox_workspace_write.network_access" in x for x in cargs):
+        out += ["-c", "sandbox_workspace_write.network_access=true"]
+    return out
 
 
 def codex_read_only(args):

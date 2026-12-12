@@ -2,7 +2,9 @@
 `-c sandbox_workspace_write.writable_roots`) with `--remote`, so a worker in its own worktree gets
 its share folder and its git write paths from a `.codex/config.toml` in the worktree, which
 Codex's app server reads for that folder only; a resumed worker's old `--add-dir` is dropped.
-`codex resume --remote` refuses permission flags, so a resume leaves them out. Rex is never called:
+`codex resume --remote` refuses permission flags, so a resume leaves them out. Also each
+agent's default mode: a Codex worker with approval policy never and the workspace-write sandbox
+with network on, an agy worker in `--mode auto`. Rex is never called:
 the spawn is stopped where it would open a pane. The script is loaded as a module with HOME and
 REX_AGENT_HOME in a temporary folder."""
 
@@ -79,7 +81,22 @@ class Base(unittest.TestCase):
         return tomllib.loads(self.config(wt))["sandbox_workspace_write"]["writable_roots"]
 
 
-class ArgsTest(Base):
+class DefaultArgsTest(Base):
+    def test_auto_mode_by_default(self):
+        self.assertEqual(self.ra.codex_default_args([]),
+                         ["-a", "never", "-s", "workspace-write"] + NET)
+
+    def test_each_default_yields_to_the_orchestrators_own(self):
+        f = self.ra.codex_default_args
+        self.assertEqual(f(["-a", "on-request"]), ["-s", "workspace-write"] + NET)
+        self.assertEqual(f(["--ask-for-approval=on-request"]), ["-s", "workspace-write"] + NET)
+        self.assertEqual(f(["-s", "read-only"]), ["-a", "never"] + NET)
+        self.assertEqual(f(["--sandbox=danger-full-access"]), ["-a", "never"] + NET)
+        self.assertEqual(f(["-c", "sandbox_workspace_write.network_access=false"]),
+                         ["-a", "never", "-s", "workspace-write"])
+        self.assertEqual(f(["--approve-for-me"]), NET)
+        self.assertEqual(f(["--dangerously-bypass-approvals-and-sandbox"]), [])
+
     def test_read_only_and_remote(self):
         self.assertTrue(self.ra.codex_read_only(["-s", "read-only"]))
         self.assertTrue(self.ra.codex_read_only(["--sandbox=read-only"]))
@@ -107,6 +124,14 @@ class ArgsTest(Base):
              "-m", "gpt-x", "t-1"]),
             ["env", "A=1", "/bin/codex", "resume", "-C", "/w", "--remote", "unix://",
              "-c", "model_reasoning_effort=\"high\"", "-m", "gpt-x", "t-1"])
+
+    def test_agy_starts_in_auto_mode(self):
+        self.assertEqual(self.ra.agy_mode_args(None, None), ["--mode", "auto"])
+        self.assertEqual(self.ra.agy_mode_args("plan", None), ["--mode", "plan"])
+        self.assertEqual(self.ra.agy_mode_args(None, ["--mode", "accept-edits"]), [])
+        self.assertEqual(self.ra.agy_mode_args(None, ["--mode=plan"]), [])
+        self.assertEqual(self.ra.agy_mode_args(None, ["--sandbox"]), ["--mode", "auto"])
+
 
 class ExtraRootsTest(Base):
     def test_a_worktree_gets_its_share_and_git_write_paths(self):
@@ -209,10 +234,18 @@ class SpawnTest(Base):
         args = self.spawn("s1", wt, worktree=wt)
         self.assertNotIn("--add-dir", args)
         self.assertEqual(args[:4], ["-C", wt, "--remote", "unix://"])
+        self.assertEqual(args[4:10], ["-a", "never", "-s", "workspace-write"] + NET)
         roots = self.roots(wt)
         self.assertEqual(roots[0], os.path.join(self.tmp.name, "s1"))  # its share folder
         self.assertEqual(len(roots), 5)
         self.assertIn("(writable)", args[-1])
+
+    def test_orchestrator_args_replace_the_defaults(self):
+        _, wt = self.worktree()
+        args = self.spawn("s2", wt, codex_arg=["-s", "danger-full-access", "-a", "on-request"],
+                          worktree=wt)
+        self.assertEqual(args[4:6], NET)
+        self.assertEqual(args[-5:-1], ["-s", "danger-full-access", "-a", "on-request"])
 
     def test_outside_a_worktree_the_share_is_read_only_under_remote(self):
         cwd = os.path.join(self.tmp.name, "plain")
