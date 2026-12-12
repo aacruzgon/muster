@@ -314,17 +314,44 @@ worktree. When the task is complete, commit your work on this branch with a clea
 message; do not merge or rebase onto other branches, and push only your own branch, with \
 `git push origin HEAD:{branch}`."""
 
-# The audit task's worker (a Muster task labelled `audit`) is the one who pushes to another
-# branch: the audited pull request's, which its worktree starts at.
+# An auditor pushes to another branch: the audited pull request's, which its worktree starts
+# at. The prompt names that branch, and only when audit_branch() found it.
 WORKTREE_AUDIT_PROMPT = """\
-This task is an audit: you may also push your fixes to the audited pull request's branch, \
-with `git push origin HEAD:<that branch>`, and to no other branch."""
+This task is an audit: you may also push your fixes to {pr_branch}, the audited pull \
+request's branch, with `git push origin HEAD:{pr_branch}`, and to no other branch."""
+
+AUDIT_TITLE = re.compile(r"Audit PR #([0-9]+):")
+AUDIT_BASE = re.compile(r"origin/([A-Za-z0-9_][A-Za-z0-9._/-]*)")
 
 
-def worktree_prompt(branch, audit=False):
-    """The worktree paragraph of a worker's first prompt; AUDIT adds the auditor's push."""
+def worktree_prompt(branch, pr_branch=None):
+    """The worktree paragraph of a worker's first prompt; PR_BRANCH, the audited pull
+    request's branch, adds the auditor's push to it."""
     text = WORKTREE_PROMPT.format(branch=branch)
-    return text + " " + WORKTREE_AUDIT_PROMPT if audit else text
+    if pr_branch:
+        text += " " + WORKTREE_AUDIT_PROMPT.format(pr_branch=pr_branch)
+    return text
+
+
+def audit_branch(labels, title, base, repo, pr_head=None):
+    """The branch an auditor may push to, or None (the plain prompt). All must hold: the task
+    carries the label `audit`, its title starts `Audit PR #N:`, the worker was spawned with
+    `--base origin/<branch>`, and (gh answering) <branch> is pull request N's head branch.
+    What the orchestrator typed (the base) names the branch, not the task's text; an unreadable
+    label, title or answer from gh grants nothing. PR_HEAD replaces the gh call (tests)."""
+    m = AUDIT_TITLE.match(title or "")
+    b = AUDIT_BASE.fullmatch(base or "")
+    if "audit" not in labels or not m or not b:
+        return None
+    if pr_head is None:
+        try:
+            p = subprocess.run(["gh", "pr", "view", m.group(1), "--json", "headRefName", "--jq",
+                                ".headRefName"], cwd=repo, capture_output=True, text=True,
+                               timeout=30)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        pr_head = p.stdout.strip() if p.returncode == 0 else None
+    return b.group(1) if pr_head == b.group(1) else None
 
 
 # ---------------------------------------------------------------- run files
@@ -2180,14 +2207,20 @@ def render_brief(detail):
     return o
 
 
-def muster_labels(task_id, agent):
-    """The task's labels, from `muster show ID --json`; none if it can't be read (the worker
-    then gets the plain worktree prompt, which never grants more)."""
+def muster_labels_title(task_id, agent):
+    """The task's labels and title, from `muster show ID --json`; (empty set, "") if they can't
+    be read (the worker then gets the plain worktree prompt, which never grants more)."""
     p = muster(["--json", "show", task_id], agent=agent)
     try:
-        return set(json.loads(p.stdout)["task"].get("labels") or []) if p.returncode == 0 else set()
+        if p.returncode != 0:
+            return set(), ""
+        t = json.loads(p.stdout)["task"]
+        labels, title = t.get("labels") or [], t.get("title")
+        if not isinstance(labels, list) or not isinstance(title, str):
+            return set(), ""
+        return {l for l in labels if isinstance(l, str)}, title
     except (ValueError, KeyError, TypeError, AttributeError):
-        return set()
+        return set(), ""
 
 
 def muster_brief(task_id, agent):
@@ -2347,9 +2380,10 @@ def cmd_spawn(a):
 def _spawn(a, session, name, d, task, cwd, agent, label, acct, acct_env, model, effort, claim,
            started):
     """cmd_spawn once the spawn is checked (and its task claimed, if it is from Muster)."""
-    audit = False
+    labels, title = set(), ""
+    audit = None  # the audited pull request's branch, once the worktree's base is known
     if claim:
-        audit = "audit" in muster_labels(claim["task"], name)
+        labels, title = muster_labels_title(claim["task"], name)
         brief = muster_brief(claim["task"], name)
         task = brief.rstrip("\n") + "\n" + (EXTRA_BRIEF + task.strip() + "\n" if task.strip() else "")
     meta = {"name": name, "session": session, "cwd": cwd, "created": time.time(),
@@ -2405,6 +2439,8 @@ def _spawn(a, session, name, d, task, cwd, agent, label, acct, acct_env, model, 
             meta["seeded_from"] = src
             print(note, file=sys.stderr)
         cwd = wt
+        audit = audit_branch(labels, title, base, repo)
+        meta["audit_branch"] = audit
         prompt += "\n\n" + worktree_prompt(branch, audit)
 
     os.makedirs(d, exist_ok=True)

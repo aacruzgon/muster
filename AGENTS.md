@@ -82,6 +82,9 @@ by [the procedure](docs/development/audit.md), and has one exception to the rule
 pushes its fixes, each with a test that fails first, to the audited pull request's branch. Its
 worktree is on its own branch, started at the pull request's head, so it pushes with
 `git push origin HEAD:<the pull request's branch>`; that push is the exception to "push your own
-branch only", and the first prompt of a task labelled `audit` says so. It never merges and never
-touches another branch. When it has set the `audit` status and commented
-its report, it leaves its task open, as a worker does: the orchestrator closes it.
+branch only", and its first prompt names that branch, only if the task carries the label `audit`,
+its title starts `Audit PR #N:`, and the spawn's `--base` is `origin/<the pull request's head
+branch>` (`rex-agent` checks the head with `gh pr view N`). Without all of them the prompt grants
+no extra push. It never merges and never touches another branch. When it has set the `audit`
+status and commented its report, it leaves its task open, as a worker does: the orchestrator
+closes it.

@@ -21,9 +21,12 @@ def done(code, out="", err=""):
     return subprocess.CompletedProcess([], code, out, err)
 
 
-def labels_from(p):
+def facts_from(p):
     with mock.patch.object(ra, "muster", return_value=p):
-        return ra.muster_labels("muster-80", "w")
+        return ra.muster_labels_title("muster-80", "w")
+
+
+TITLE = "Audit PR #253: feat(rex-agent): name the push line"
 
 
 class WorktreePrompt(unittest.TestCase):
@@ -33,26 +36,73 @@ class WorktreePrompt(unittest.TestCase):
         self.assertIn("push only your own branch", text)
         self.assertNotIn("audit", text)
 
-    def test_audit_task_may_push_to_the_pr_branch_and_nowhere_else(self):
-        text = ra.worktree_prompt("agent/w", audit=True)
+    def test_audit_task_may_push_to_the_named_pr_branch_and_nowhere_else(self):
+        text = ra.worktree_prompt("agent/w", "agent/m-wt-prompt")
         self.assertTrue(text.startswith(ra.worktree_prompt("agent/w")))
-        self.assertIn("audited pull request's branch", text)
-        self.assertIn("git push origin HEAD:<that branch>", text)
+        self.assertIn("push your fixes to agent/m-wt-prompt, the audited pull request's branch",
+                      text)
+        self.assertIn("git push origin HEAD:agent/m-wt-prompt", text)
         self.assertIn("and to no other branch", text)
 
-    def test_audit_label_selects_the_audit_prompt(self):
-        body = json.dumps({"task": {"id": "muster-80", "labels": ["ops", "audit"]}})
-        self.assertIn("audit", labels_from(done(0, body)))
-        self.assertNotIn("audit", labels_from(done(0, json.dumps({"task": {"labels": ["ops"]}}))))
+    def test_task_facts_are_the_labels_and_the_title(self):
+        body = json.dumps({"task": {"id": "muster-80", "title": TITLE, "labels": ["ops", "audit"]}})
+        self.assertEqual(facts_from(done(0, body)), ({"ops", "audit"}, TITLE))
 
-    def test_unreadable_labels_give_the_plain_prompt(self):
-        for p in (done(1, "", "boom"), done(0, "not json"), done(0, "{}"),
-                  done(0, json.dumps({"task": {"labels": None}})), done(0, "[]"),
+    def test_unreadable_task_gives_no_facts_and_so_the_plain_prompt(self):
+        for p in (done(1, "", "boom"), done(0, "not json"), done(0, "{}"), done(0, "[]"),
+                  done(0, json.dumps({"task": {"labels": None, "title": 5}})),
+                  done(0, json.dumps({"task": {"labels": "audit", "title": TITLE}})),
                   done(6, "", "can't run muster")):
-            labels = labels_from(p)
-            self.assertEqual(labels, set(), p)
-            self.assertEqual(ra.worktree_prompt("agent/w", "audit" in labels),
-                             ra.worktree_prompt("agent/w"))
+            labels, title = facts_from(p)
+            self.assertEqual((labels, title), (set(), ""), p)
+            self.assertIsNone(ra.audit_branch(labels, title, "origin/b", ".", pr_head="b"))
+
+
+class AuditBranch(unittest.TestCase):
+    def grant(self, labels=("audit",), title=TITLE, base="origin/agent/m-wt-prompt",
+              pr_head="agent/m-wt-prompt"):
+        return ra.audit_branch(set(labels), title, base, ".", pr_head=pr_head)
+
+    def test_all_conditions_name_the_branch(self):
+        self.assertEqual(self.grant(), "agent/m-wt-prompt")
+        self.assertEqual(self.grant(title="Audit PR #253: x (re-audit)"), "agent/m-wt-prompt")
+
+    def test_a_missing_label_grants_nothing(self):
+        self.assertIsNone(self.grant(labels=("ops",)))
+        self.assertIsNone(self.grant(labels=()))
+
+    def test_a_title_that_is_not_an_audit_title_grants_nothing(self):
+        for t in ("feat: thing", "", None, "audit PR #253: x", "Audit PR 253: x",
+                  "Audit PR #: x", "Re: Audit PR #253: x", "Audit PR #253 x"):
+            self.assertIsNone(self.grant(title=t), t)
+
+    def test_a_base_that_is_not_origin_branch_grants_nothing(self):
+        for b in ("HEAD", "main", "", None, "origin/", "origin/-x", "upstream/agent/x",
+                  "origin/a b", "origin/a\nb", "origin/a;rm", "origin/a`b`"):
+            self.assertIsNone(self.grant(base=b), b)
+
+    def test_a_base_that_is_not_the_prs_head_branch_grants_nothing(self):
+        self.assertIsNone(self.grant(base="origin/main"))
+        self.assertIsNone(self.grant(pr_head="agent/other"))
+        self.assertIsNone(self.grant(pr_head=""))
+
+    def test_gh_failing_or_missing_grants_nothing(self):
+        for result in (subprocess.CompletedProcess([], 1, "", "no auth"),
+                       subprocess.CompletedProcess([], 0, "\n", ""),
+                       subprocess.CompletedProcess([], 0, "agent/other\n", "")):
+            with mock.patch.object(ra.subprocess, "run", return_value=result):
+                self.assertIsNone(ra.audit_branch({"audit"}, TITLE, "origin/agent/x", "."))
+        for err in (OSError("no gh"), subprocess.TimeoutExpired("gh", 30)):
+            with mock.patch.object(ra.subprocess, "run", side_effect=err):
+                self.assertIsNone(ra.audit_branch({"audit"}, TITLE, "origin/agent/x", "."))
+
+    def test_gh_is_asked_for_the_title_s_pr_and_its_answer_must_match(self):
+        ok = subprocess.CompletedProcess([], 0, "agent/x\n", "")
+        with mock.patch.object(ra.subprocess, "run", return_value=ok) as run:
+            self.assertEqual(ra.audit_branch({"audit"}, TITLE, "origin/agent/x", "/r"), "agent/x")
+        argv = run.call_args[0][0]
+        self.assertEqual(argv[:4], ["gh", "pr", "view", "253"])
+        self.assertEqual(run.call_args[1]["cwd"], "/r")
 
 
 class BriefCloseLine(unittest.TestCase):
