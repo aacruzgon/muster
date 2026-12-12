@@ -44,9 +44,11 @@ read a `SKILL.md` directly if your agent has no skill loader:
 
 ## Always
 
-- **Commits are signed** (never `--no-gpg-sign`), one concern per commit, in Conventional
-  Commits form: `feat(store): ...`, `docs: ...`
-  ([rule 20](docs/development/rust-style.md#commits)).
+- **Commits are signed**, one concern per commit, in Conventional Commits form:
+  `feat(store): ...`, `docs: ...` ([rule 20](docs/development/rust-style.md#commits)). Never pass
+  `--no-gpg-sign`, `-c commit.gpgsign=false` or any other way to skip signing; if signing fails
+  inside a sandbox (agy's sandbox can't reach the SSH key), run the commit outside the sandbox,
+  which agy does by itself.
 - **Push your own branch only.** A worker started by `rex-agent spawn -w` is in its own worktree
   on `agent/<name>`; its first prompt names the branch and the push command
   (`git push origin HEAD:<that branch>`). A worker's pull request is the only way its change
