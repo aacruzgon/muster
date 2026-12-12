@@ -704,6 +704,7 @@ mod tests {
         let text = rig.run(&["host", "list"]);
         let text = text.out();
         assert!(text.starts_with("mac  1 samples  "), "{text}");
-        assert!(text.contains(" CPUs · memory "), "{text}");
+        assert!(text.contains(" CPUs · "), "{text}");
+        assert!(text.contains("% free"), "{text}");
     }
 }
