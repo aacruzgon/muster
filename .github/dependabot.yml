@@ -17,7 +17,7 @@ updates:
       default-days: 7
     commit-message:
       prefix: ci
-    labels: ["dependencies", "type: ci", "lane: ops", "phase: 3", "audit: needed"]
+    labels: ["dependencies", "type: ci", "lane: ops", "phase: 4", "audit: needed"]
     groups:
       actions:
         patterns: ["*"]
@@ -30,7 +30,7 @@ updates:
     commit-message:
       prefix: chore
       include: scope
-    labels: ["dependencies", "type: chore", "lane: ops", "phase: 3", "audit: needed"]
+    labels: ["dependencies", "type: chore", "lane: ops", "phase: 4", "audit: needed"]
     # The group below and up to two major bumps: each one is a CI run on the PC and an audit.
     open-pull-requests-limit: 3
     # SurrealDB moves only with the server, by docs/versioning.md's upgrade procedure. Listing
