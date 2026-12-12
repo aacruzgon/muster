@@ -116,6 +116,51 @@ fn candidate_page(
         .bind(START, start)
 }
 
+/// What `tasks` reads across projects: every status in one query, then one query per status.
+fn everywhere_cases(labels: &[String], all: usize) -> Vec<Case> {
+    let bind = |stmt: Stmt| {
+        stmt.bind(LABELS, labels.to_vec())
+            .bind(CLAIMED_BY, Option::<String>::None)
+    };
+    let mut cases = vec![Case {
+        name: "tasks everywhere",
+        stmt: bind(everywhere_stmts(&[]).remove(0)),
+        rows: all * 2,
+        index_accesses: &[],
+    }];
+    // The seed's status is `n % 4`: 0 open, 1 in_progress, 2 blocked, 3 closed; `x` is on
+    // every task but the multiples of 3.
+    for (status, remainder, access) in [
+        ("open", 0, &["index: task_status_first, access: ['open']"]),
+        (
+            "in_progress",
+            1,
+            &["index: task_status_first, access: ['in_progress']"],
+        ),
+        (
+            "blocked",
+            2,
+            &["index: task_status_first, access: ['blocked']"],
+        ),
+        (
+            "closed",
+            3,
+            &["index: task_status_first, access: ['closed']"],
+        ),
+    ] {
+        let per_project = (1..=32)
+            .filter(|n| n % 4 == remainder && (labels.is_empty() || n % 3 != 0))
+            .count();
+        cases.push(Case {
+            name: "tasks everywhere with a status",
+            stmt: bind(everywhere_stmts(&[status.to_owned()]).remove(0)),
+            rows: per_project * 2,
+            index_accesses: access,
+        });
+    }
+    cases
+}
+
 fn cases() -> Vec<Case> {
     const READY_STATUSES: &[&str] = &["open", "in_progress"];
     const PROJECT_LIVE: &[&str] = &[
@@ -164,48 +209,7 @@ fn cases() -> Vec<Case> {
                 index_accesses: &[],
             });
         }
-        cases.push(Case {
-            name: "tasks everywhere",
-            stmt: everywhere_stmts(&[])
-                .remove(0)
-                .bind(LABELS, labels.clone())
-                .bind(CLAIMED_BY, Option::<String>::None),
-            rows: all * 2,
-            index_accesses: &[],
-        });
-        // The seed's status is `n % 4`: 0 open, 1 in_progress, 2 blocked, 3 closed; `x` is on
-        // every task but the multiples of 3.
-        for (status, remainder, access) in [
-            ("open", 0, &["index: task_status_first, access: ['open']"]),
-            (
-                "in_progress",
-                1,
-                &["index: task_status_first, access: ['in_progress']"],
-            ),
-            (
-                "blocked",
-                2,
-                &["index: task_status_first, access: ['blocked']"],
-            ),
-            (
-                "closed",
-                3,
-                &["index: task_status_first, access: ['closed']"],
-            ),
-        ] {
-            let per_project = (1..=32)
-                .filter(|n| n % 4 == remainder && (labels.is_empty() || n % 3 != 0))
-                .count();
-            cases.push(Case {
-                name: "tasks everywhere with a status",
-                stmt: everywhere_stmts(&[status.to_owned()])
-                    .remove(0)
-                    .bind(LABELS, labels.clone())
-                    .bind(CLAIMED_BY, Option::<String>::None),
-                rows: per_project * 2,
-                index_accesses: access,
-            });
-        }
+        cases.extend(everywhere_cases(&labels, all));
     }
     cases.extend([
         Case {
