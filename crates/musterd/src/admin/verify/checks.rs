@@ -221,6 +221,8 @@ enum Kind {
     Bytes,
     Object,
     Bool,
+    /// `float`: a machine sample's load and pressures.
+    Float,
     /// `int`, or an unsigned integer with its greatest value.
     Integer(Option<u64>),
     Record(String),
@@ -268,6 +270,7 @@ impl Kind {
             "bytes" => Self::Bytes,
             "object" => Self::Object,
             "bool" => Self::Bool,
+            "float" => Self::Float,
             "int" => Self::Integer(None),
             "u8" => Self::Integer(Some(u8::MAX.into())),
             "u16" => Self::Integer(Some(u16::MAX.into())),
@@ -322,6 +325,7 @@ impl Kind {
             Self::Bytes => format!("type::is_bytes({x})"),
             Self::Object => format!("type::is_object({x})"),
             Self::Bool => format!("type::is_bool({x})"),
+            Self::Float => format!("type::is_float({x})"),
             Self::Integer(None) => format!("(type::of({x}) IN {INTEGERS})"),
             Self::Integer(Some(max)) => {
                 format!("(type::of({x}) IN {INTEGERS} AND {x} >= 0 AND {x} <= {max})")
@@ -414,6 +418,10 @@ mod tests {
             check("notice", "push_pending", "bool DEFAULT false").fails,
             "!type::is_bool(`push_pending`)"
         );
+        assert_eq!(
+            check("machine_sample", "load", "float ASSERT $value >= 0").fails,
+            "!(type::is_float(`load`) AND (|$value| ($value >= 0))(`load`))"
+        );
         let priority = check("task", "priority", "u8 DEFAULT 2 ASSERT $value <= 4");
         assert_eq!(priority.definition, "u8 ASSERT $value <= 4");
         assert_eq!(
@@ -474,7 +482,7 @@ mod tests {
     #[test]
     fn a_definition_verify_cant_express_is_refused() {
         for definition in [
-            "float",
+            "decimal",
             "array<string, 3>",
             "'it\\'s'",
             "record",

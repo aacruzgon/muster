@@ -1,9 +1,12 @@
 //! `request` row cleanup after 24 hours and agent retirement after 30 days: task D3
-//! (docs/roadmap.md; docs/data-model.md); notices deleted after 30 days: R4.
+//! (docs/roadmap.md; docs/data-model.md); notices deleted after 30 days: R4; machine samples
+//! deleted after six hours (GitHub #227).
 //!
 //! All go by `musterd`'s clock: a `request` row (an idempotency record) written more than
 //! [`REQUEST_RETENTION`] ago is deleted ([`Store::purge_requests`]), a notice created more than
-//! [`NOTICE_RETENTION`] ago is deleted from its inbox ([`Store::purge_notices`]), and an agent with no
+//! [`NOTICE_RETENTION`] ago is deleted from its inbox ([`Store::purge_notices`]), a machine sample
+//! taken more than [`MachineSample::RETENTION`] ago is deleted ([`Store::purge_machine_samples`]),
+//! and an agent with no
 //! request for [`Agent::RETIRE_AFTER`] is marked retired, its row kept so the history still
 //! resolves ([`Store::retire_agents`]). A pass runs [`CLEANUP_DELAY`] after the start and
 //! then every [`CLEANUP_INTERVAL`]; a pass that fails, or that the clock guard holds, is
@@ -12,7 +15,7 @@
 use core::time::Duration;
 
 use jiff::{SignedDuration, Timestamp};
-use muster_core::{Agent, AgentId};
+use muster_core::{Agent, AgentId, MachineSample};
 use muster_store::{NOTICE_RETENTION, Store, StoreError, StoreResult};
 
 use crate::{AppState, ClockState};
@@ -86,13 +89,15 @@ pub struct Cleaned {
     pub requests: u64,
     /// How many notices it deleted.
     pub notices: u64,
+    /// How many machine samples it deleted.
+    pub machine_samples: u64,
     /// The agents it marked retired.
     pub retired: Vec<AgentId>,
 }
 
 /// One pass at `musterd`'s clock now: deletes the `request` rows written before
-/// `now - `[`REQUEST_RETENTION`] and the notices created before `now - `[`NOTICE_RETENTION`],
-/// then marks retired the agents unseen since
+/// `now - `[`REQUEST_RETENTION`], the notices created before `now - `[`NOTICE_RETENTION`] and
+/// the machine samples taken before `now - `[`MachineSample::RETENTION`], then marks retired the agents unseen since
 /// `now - `[`Agent::RETIRE_AFTER`]. Held while the clock guard's verdict is
 /// [`ClockState::BehindFeed`], since both write.
 ///
@@ -112,6 +117,10 @@ pub async fn clean<S: Store>(state: &AppState<S>) -> StoreResult<CleanupPass> {
         .store()
         .purge_notices(cutoff(at, NOTICE_RETENTION))
         .await?;
+    let machine_samples = state
+        .store()
+        .purge_machine_samples(cutoff(at, MachineSample::RETENTION))
+        .await?;
     let retired = state
         .store()
         .retire_agents(cutoff(at, Agent::RETIRE_AFTER))
@@ -120,6 +129,7 @@ pub async fn clean<S: Store>(state: &AppState<S>) -> StoreResult<CleanupPass> {
         at,
         requests,
         notices,
+        machine_samples,
         retired,
     }))
 }
@@ -137,6 +147,7 @@ fn log_cleaned(cleaned: &Cleaned) {
     tracing::info!(
         requests = cleaned.requests,
         notices = cleaned.notices,
+        machine_samples = cleaned.machine_samples,
         retired = cleaned.retired.len(),
         "cleanup done"
     );

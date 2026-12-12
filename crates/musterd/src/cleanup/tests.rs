@@ -238,3 +238,47 @@ async fn the_loop_waits_before_its_first_pass_and_never_returns() {
     assert!(ended.is_err());
     assert_eq!(fx.store.request_count(), 1);
 }
+
+#[tokio::test]
+async fn a_machine_sample_is_kept_six_hours() {
+    let fx = Fixture::new();
+    let reading = muster_core::MachineReading {
+        cpus: 4,
+        load: 1.0,
+        cpu_pressure: None,
+        memory_total_mib: 8_192,
+        memory_available_mib: 4_096,
+        memory_pressure: None,
+        memory_level: None,
+        swap_total_mib: 0,
+        swap_used_mib: 0,
+        disk_total_mib: 100,
+        disk_free_mib: 50,
+        gpus: Vec::new(),
+    };
+    for (n, at) in [t0(), t0() + SignedDuration::from_hours(1)]
+        .into_iter()
+        .enumerate()
+    {
+        let ctx = WriteContext {
+            agent: "debian:muster-host".parse().unwrap(),
+            idempotency: format!("sample-{n}").parse().unwrap(),
+            request_hash: RequestHash([2; 32]),
+            now: at,
+        };
+        let _ = fx
+            .store
+            .record_machine_sample(&ctx, reading.clone(), &rsp)
+            .await
+            .unwrap();
+    }
+    // Exactly six hours after the first: both kept.
+    fx.set(t0() + muster_core::MachineSample::RETENTION);
+    assert_eq!(fx.cleaned().await.machine_samples, 0);
+    // Past it: the first goes, the second stays.
+    fx.set(t0() + muster_core::MachineSample::RETENTION + SignedDuration::from_millis(1));
+    assert_eq!(fx.cleaned().await.machine_samples, 1);
+    let left = fx.store.machine_samples(Timestamp::MIN).await.unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].at, t0() + SignedDuration::from_hours(1));
+}

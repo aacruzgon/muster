@@ -1262,6 +1262,7 @@ async fn every_spec_operation_is_covered_and_validated() {
     exercise_unimplemented_error_paths(&srv, &mut rec, &main_id).await;
     exercise_notices(&srv, &mut rec).await;
     exercise_agents(&srv, &mut rec).await;
+    exercise_machines(&srv, &mut rec).await;
     assert_spec_completeness(&rec);
 }
 
@@ -2701,6 +2702,64 @@ async fn exercise_agents(srv: &LiveServer, rec: &mut CoverageRecorder) {
         (Req::get("/v1/agents").no_token(), StatusCode::UNAUTHORIZED),
     ] {
         srv.check("listAgents", req, status, Some(rec)).await;
+    }
+}
+
+/// The machines row (GitHub #227): a machine reports its load for itself, and every machine
+/// is listed. A figure that can't be one, or a field that isn't a figure, is refused.
+async fn exercise_machines(srv: &LiveServer, rec: &mut CoverageRecorder) {
+    let report = json!({
+        "cpus": 16, "load": 2.5, "cpu_pressure": 1.5,
+        "memory_total_mib": 64000, "memory_available_mib": 20000, "memory_pressure": 0.25,
+        "swap_total_mib": 8192, "swap_used_mib": 100,
+        "disk_total_mib": 1900000, "disk_free_mib": 700000,
+        "gpus": [{"busy_percent": 87, "memory_used_mib": 6000, "memory_total_mib": 8192}]
+    });
+    let kept = srv
+        .check(
+            "reportMachine",
+            Req::post("/v1/machines")
+                .debian("debian:muster-host")
+                .key(srv.fresh_key())
+                .json(&report),
+            StatusCode::OK,
+            Some(rec),
+        )
+        .await
+        .json();
+    assert_eq!(kept["machine"], "debian", "{kept}");
+    let mut bad = report.clone();
+    bad["processes"] = json!(["cargo build"]);
+    srv.check(
+        "reportMachine",
+        Req::post("/v1/machines").key(srv.fresh_key()).json(&bad),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        Some(rec),
+    )
+    .await;
+    let listed = srv
+        .check(
+            "listMachines",
+            Req::get("/v1/machines"),
+            StatusCode::OK,
+            Some(rec),
+        )
+        .await
+        .json();
+    let machines = listed["machines"].as_array().unwrap();
+    assert_eq!(machines.len(), 1, "{listed}");
+    assert_eq!(machines[0]["samples"][0], kept["samples"][0], "{listed}");
+    for (req, status) in [
+        (
+            Req::get("/v1/machines?since=yesterday"),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            Req::get("/v1/machines").no_token(),
+            StatusCode::UNAUTHORIZED,
+        ),
+    ] {
+        srv.check("listMachines", req, status, Some(rec)).await;
     }
 }
 

@@ -875,3 +875,82 @@ fn health_watch_warns_while_no_live_subscription_names_health() {
         CheckLevel::Ok
     );
 }
+
+/// A reading of a machine with 8 CPUs at `load`, its other figures calm.
+fn reading(load: f64) -> muster_core::MachineReading {
+    muster_core::MachineReading {
+        cpus: 8,
+        load,
+        cpu_pressure: None,
+        memory_total_mib: 16_384,
+        memory_available_mib: 8_192,
+        memory_pressure: None,
+        memory_level: None,
+        swap_total_mib: 0,
+        swap_used_mib: 0,
+        disk_total_mib: 1_000,
+        disk_free_mib: 500,
+        gpus: Vec::new(),
+    }
+}
+
+/// `machine`'s samples a minute apart, the newest `minutes_ago[i]` minutes before `time()`.
+fn samples(machine: &str, minutes_ago: &[i64], load: f64) -> Vec<MachineSample> {
+    minutes_ago
+        .iter()
+        .map(|m| MachineSample {
+            machine: machine.parse().unwrap(),
+            at: time() - SignedDuration::from_mins(*m),
+            reading: reading(load),
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn machine_pressure_warns_on_a_sustained_strain_and_names_the_quiet_machines() {
+    let run = |samples: Vec<MachineSample>| machine_pressure_check(Ok(Ok(samples)), time());
+
+    let none = run(Vec::new());
+    assert_eq!(none.level, CheckLevel::Ok);
+    assert!(
+        none.detail.contains("no machine reported"),
+        "{}",
+        none.detail
+    );
+
+    // Two calm machines; a third with too few samples; a fourth silent for 20 minutes.
+    let mut all = samples("debian", &[0, 1, 2, 3, 4], 2.0);
+    all.extend(samples("mac", &[0, 1, 2, 3, 4, 5], 1.0));
+    all.extend(samples("mac2", &[0, 1], 1.0));
+    all.extend(samples("pc", &[20, 21, 22, 23, 24], 30.0));
+    let calm = run(all.clone());
+    assert_eq!(calm.level, CheckLevel::Ok, "{}", calm.detail);
+    assert_eq!(
+        calm.detail,
+        "2 machines with no sustained pressure; not judged: mac2 has 2 samples in 10 min; \
+         pc silent for 20 min"
+    );
+
+    // debian's load over 1.5 per CPU in each of its five samples: pressure.
+    let mut hot = samples("debian", &[0, 1, 2, 3, 4], 12.0);
+    hot.extend(samples("mac", &[0, 1, 2, 3, 4], 1.0));
+    let warn = run(hot);
+    assert_eq!(warn.level, CheckLevel::Warn);
+    assert_eq!(warn.detail, "debian: cpu strained for 10 min");
+
+    // One calm sample among the hot ones is no longer sustained.
+    let mut mixed = samples("debian", &[0, 1, 3, 4], 12.0);
+    mixed.extend(samples("debian", &[2], 2.0));
+    assert_eq!(run(mixed).level, CheckLevel::Ok);
+
+    let elapsed = tokio::time::timeout(Duration::ZERO, std::future::pending::<()>())
+        .await
+        .unwrap_err();
+    let failed = machine_pressure_check(Err(elapsed), time());
+    assert_eq!(failed.level, CheckLevel::Fail);
+    assert!(
+        failed.detail.contains("no answer within 2 s"),
+        "{}",
+        failed.detail
+    );
+}

@@ -248,6 +248,31 @@ async fn subscriptions_and_agents(store: &SurrealStore, [uwb, _]: &[ProjectKey; 
         .retire_agents(Timestamp::now() + SignedDuration::from_secs(1))
         .await
         .unwrap();
+    // A machine sample with every optional figure and a GPU, so each field is checked.
+    let reading = muster_core::MachineReading {
+        cpus: 16,
+        load: 2.5,
+        cpu_pressure: Some(1.5),
+        memory_total_mib: 64_000,
+        memory_available_mib: 20_000,
+        memory_pressure: Some(0.25),
+        memory_level: Some(muster_core::MemoryLevel::Normal),
+        swap_total_mib: 8_192,
+        swap_used_mib: 100,
+        disk_total_mib: 1_900_000,
+        disk_free_mib: 700_000,
+        gpus: vec![muster_core::GpuReading {
+            busy_percent: 87,
+            memory_used_mib: 6_000,
+            memory_total_mib: 8_192,
+        }],
+    };
+    fresh(
+        store
+            .record_machine_sample(&by("debian:muster-host"), reading, &answered)
+            .await
+            .unwrap(),
+    );
 }
 
 /// How many tasks and events the database holds.
