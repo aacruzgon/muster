@@ -1766,8 +1766,9 @@ async fn an_owed_list_that_cant_be_read_holds_back_no_new_notice() {
         fx.state.notices().owed_read_failures(),
         u64::from(super::RETRY_READS)
     );
+    // The close's push is settled once the stand-in has exited, a moment after its log.
     let want = [("mac:w2".to_owned(), owed.number.get(), 0)];
-    assert_eq!(fx.owed().await, want);
+    assert_eq!(fx.wait_owed(&want).await, want);
 }
 
 /// The scan at a start with no cursor writes its notices at the start's instant, before the
