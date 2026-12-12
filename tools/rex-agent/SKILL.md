@@ -179,7 +179,10 @@ other and the orchestrator.
   guard/subagent) loaded via `--add-dir /var/tmp/zzz-rex-agent-hooks-<uid>/<name>` (sorting
   after workspaces so `agy`'s working directory stays `cwd`, and never touching
   `~/.gemini/config/hooks.json`), and a per-session `--settings` file trusting the worker's own
-  folders. Pass extra flags with `--agy-arg` (repeatable), `--model`, `--effort`, and
+  folders and allowing reads (`read_file(...)` rules, added to your own permissions) of its
+  worktree's git files: the `.git` file, `<repo>/.git/worktrees/<name>` and `<repo>/.git`
+  (without them an `agy` worker in `--mode auto` stopped at "Allow access to this file? Read:
+  <worktree>/.git"; `revive` writes the file again). Pass extra flags with `--agy-arg` (repeatable), `--model`, `--effort`, and
   `--permission-mode` (mapped to `--mode`).
   - **Inbound (worker inbox):** mid-turn `tell`/`send` queues into `runs/<name>/inbox.jsonl`
     and is injected via `PreInvocation` (`userMessage`) or `Stop` (`continue`); idle delivery

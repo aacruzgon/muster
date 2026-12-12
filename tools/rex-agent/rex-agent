@@ -2533,7 +2533,7 @@ def _spawn(a, session, name, d, task, cwd, agent, label, acct, acct_env, model, 
         hooks_dir = write_agy_hooks(name, pin_home=bool(acct_env))
         meta["agy_hooks_dir"] = hooks_dir
         trust_dirs = [cwd, hooks_dir, d] + ([share] if share else [])
-        agy_settings = write_agy_settings(d, trust_dirs)
+        agy_settings = write_agy_settings(d, trust_dirs, read_only=git_paths(cwd))
         cmd = [agy_bin(), "--add-dir", hooks_dir, "--settings", agy_settings]
         if model:
             cmd += ["--model", model]
@@ -2903,8 +2903,35 @@ def write_agy_hooks(name, pin_home=False):
     return d
 
 
-def write_agy_settings(d, folders):
-    """Per-session `--settings` file trusting the worker's own folders alongside existing ones."""
+def git_paths(cwd):
+    """What a worker's git commands read outside its own folder: a worktree's `.git` file, the
+    git dir it points to (<repo>/.git/worktrees/<name>) and the repository's common git dir
+    (<repo>/.git, where the objects are). [] outside a git checkout."""
+    if not cwd:
+        return []
+    out = []
+    dotgit = os.path.join(cwd, ".git")
+    if os.path.isfile(dotgit):
+        out.append(dotgit)
+    try:
+        r = subprocess.run(["git", "-C", cwd, "rev-parse", "--path-format=absolute",
+                            "--git-dir", "--git-common-dir"],
+                           capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return out
+    if r.returncode == 0:
+        for line in r.stdout.splitlines():
+            if line.strip() and line.strip() not in out:
+                out.append(line.strip())
+    return out
+
+
+def write_agy_settings(d, folders, read_only=()):
+    """Per-session `--settings` file trusting the worker's own folders alongside existing ones,
+    and allowing reads (only) of `read_only`, such as its worktree's git files (git_paths): an
+    agy worker in --mode auto otherwise stops at "Allow access to this file? Read: <worktree>/.git"
+    on its first git command. The user's own permissions are kept: this file's lists replace
+    theirs."""
     user_cfg = read_json(os.path.expanduser("~/.gemini/antigravity-cli/settings.json"), {}) or {}
     trusted = list(user_cfg.get("trustedWorkspaces") or [])
     for folder in folders:
@@ -2913,8 +2940,18 @@ def write_agy_settings(d, folders):
         for p in (folder, os.path.realpath(folder)):
             if p and p not in trusted:
                 trusted.append(p)
+    settings = {"trustedWorkspaces": trusted}
+    perms = user_cfg.get("permissions") if isinstance(user_cfg.get("permissions"), dict) else {}
+    allow = list(perms.get("allow") or [])
+    for path in read_only:
+        for p in (path, os.path.realpath(path)):
+            rule = "read_file(%s)" % p
+            if p and rule not in allow:
+                allow.append(rule)
+    if allow != list(perms.get("allow") or []):
+        settings["permissions"] = dict(perms, allow=allow)
     path = os.path.join(d, "agy-settings.json")
-    write_json(path, {"trustedWorkspaces": trusted})
+    write_json(path, settings)
     return path
 
 
@@ -5166,12 +5203,13 @@ def revive_command(name, d, meta):
         if not cid:
             return None, "its Antigravity conversation id was never recorded (it never started a turn)"
         hooks_dir = write_agy_hooks(name, pin_home=bool(meta.get("account_env")))
+        # Written again, so a worker spawned by an older rex-agent gets what this one trusts.
+        trust_dirs = [meta.get("cwd"), hooks_dir, d] + ([meta.get("share")] if meta.get("share") else [])
+        agy_settings = write_agy_settings(d, trust_dirs, read_only=git_paths(meta.get("cwd")))
         if not launch:
             ab = agy_bin()
             if not ab:
                 return None, "agy isn't installed (or not on PATH)"
-            trust_dirs = [meta.get("cwd"), hooks_dir, d] + ([meta.get("share")] if meta.get("share") else [])
-            agy_settings = write_agy_settings(d, trust_dirs)
             launch = ["env", "REX_AGENT_RUN=" + d, "REX_AGENT_AGY_HOOKS=" + hooks_dir, ab,
                       "--add-dir", hooks_dir, "--settings", agy_settings]
         return launch + ["--resume", cid], None

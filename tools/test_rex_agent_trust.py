@@ -669,5 +669,45 @@ class DroppedTest(DeliverBase):
         self.assertIn("[from orch] early", pushed[0])
 
 
+class AgyGitTest(Base):
+    """An agy worker may read its worktree's git files without asking (muster-79's note)."""
+
+    def test_read_rules_for_the_git_paths_and_the_users_rules_kept(self):
+        cfg = os.path.join(self.tmp.name, ".gemini", "antigravity-cli")
+        os.makedirs(cfg)
+        with open(os.path.join(cfg, "settings.json"), "w") as f:
+            json.dump({"trustedWorkspaces": ["/u"],
+                       "permissions": {"allow": ["command(gh)"], "deny": ["command(rm *)"]}}, f)
+        d, _ = self.make_run("g1", agent="agy")
+        path = self.ra.write_agy_settings(d, ["/w"], read_only=["/w/.git", "/r/.git"])
+        with open(path) as f:
+            got = json.load(f)
+        self.assertEqual(got["trustedWorkspaces"][:2], ["/u", "/w"])
+        self.assertEqual(got["permissions"]["deny"], ["command(rm *)"])
+        self.assertEqual(got["permissions"]["allow"][0], "command(gh)")
+        self.assertIn("read_file(/w/.git)", got["permissions"]["allow"])
+        self.assertIn("read_file(/r/.git)", got["permissions"]["allow"])
+        self.assertFalse(any(r.startswith("write_file") for r in got["permissions"]["allow"]))
+
+    def test_git_paths_of_a_worktree(self):
+        import subprocess
+        repo = os.path.join(self.tmp.name, "repo")
+        os.makedirs(repo)
+        env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+        run = lambda *a: subprocess.run(["git", "-C", repo] + list(a), check=True, env=env,
+                                        capture_output=True)
+        run("init", "-q", "-b", "main")
+        run("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty",
+            "--no-gpg-sign", "-m", "init")
+        wt = os.path.join(self.tmp.name, "wt")
+        run("worktree", "add", "-q", wt, "-b", "b")
+        real = os.path.realpath(repo)
+        got = [os.path.realpath(p) for p in self.ra.git_paths(wt)]
+        self.assertEqual(got, [os.path.realpath(os.path.join(wt, ".git")),
+                               os.path.join(real, ".git", "worktrees", "wt"),
+                               os.path.join(real, ".git")])
+        self.assertEqual(self.ra.git_paths(self.tmp.name), [])
+
+
 if __name__ == "__main__":
     unittest.main()
