@@ -4204,7 +4204,15 @@ def codex_extra_roots(d, meta, cargs):
             ours = f.read(len(CODEX_CONFIG_MARK)) == CODEX_CONFIG_MARK
     except OSError:
         ours = False
-    if names - {"config.toml", ".gitignore"} or ("config.toml" in names and not ours):
+    try:
+        with open(ign) as f:
+            ign_ours = f.read() == "*\n"
+    except OSError:
+        ign_ours = ".gitignore" not in names
+    # A .codex/ that is a link, has files of its own, or a config.toml or .gitignore not of
+    # rex-agent's writing (the repository may track them) is the repository's: left alone.
+    if os.path.islink(dot) or names - {"config.toml", ".gitignore"} or not ign_ours \
+            or ("config.toml" in names and not ours):
         msg = "%s/.codex isn't rex-agent's: no extra writable roots for this Codex worker" % wt
         print("rex-agent: %s" % msg, file=sys.stderr)
         with open(os.path.join(d, "events.log"), "a") as f:
@@ -4215,8 +4223,9 @@ def codex_extra_roots(d, meta, cargs):
     # refuses one (strip_codex_permission_args), so a resumed worker would lose it.
     net = "true"
     for x in cargs:
-        if x.startswith("sandbox_workspace_write.network_access="):
-            net = x.split("=", 1)[1].strip().lower() == "true" and "true" or "false"
+        key, eq, val = (x[len("--config="):] if x.startswith("--config=") else x).partition("=")
+        if eq and key.strip() == "sandbox_workspace_write.network_access":
+            net = "true" if val.strip().lower() == "true" else "false"
     body = (CODEX_CONFIG_MARK + "worker %s's sandbox, for Codex's app server (rex-agent spawn "
             "writes it, resume writes it again).\n"
             "# Its share folder and what `git commit` writes outside the worktree.\n"

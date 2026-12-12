@@ -173,7 +173,8 @@ class ExtraRootsTest(Base):
         self.assertIn("\nnetwork_access = false\n", self.config(wt))
 
     def test_a_codex_folder_of_the_repos_own_is_left_alone(self):
-        for files in ({"config.toml": "model = \"x\"\n"}, {"prompts.md": "hi\n"}):
+        for files in ({"config.toml": "model = \"x\"\n"}, {"prompts.md": "hi\n"},
+                      {".gitignore": "secrets\n"}):
             _, wt = self.worktree()
             d, meta = self.run_dir("c3", worktree=wt, share="/share/c3")
             os.makedirs(os.path.join(wt, ".codex"))
@@ -190,6 +191,41 @@ class ExtraRootsTest(Base):
             self.tmp = tempfile.TemporaryDirectory()
             os.environ["HOME"] = self.tmp.name
             os.environ["REX_AGENT_HOME"] = os.path.join(self.tmp.name, "ra")
+
+    def test_a_tracked_codex_gitignore_is_never_overwritten(self):
+        # A repository that tracks .codex/.gitignore alone: rewriting it would show the
+        # worktree as modified and a `git commit -a` would commit rex-agent's file.
+        repo, wt = self.worktree()
+        os.makedirs(os.path.join(repo, ".codex"))
+        with open(os.path.join(repo, ".codex", ".gitignore"), "w") as f:
+            f.write("local.toml\n")
+        self.git(repo, "add", ".codex/.gitignore")
+        self.git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q",
+                 "--no-gpg-sign", "-m", "codex")
+        self.git(wt, "merge", "-q", "--ff-only", "main")
+        d, meta = self.run_dir("c5", worktree=wt, share="/share/c5")
+        self.assertFalse(self.ra.codex_extra_roots(d, meta, []))
+        self.assertEqual(self.git(wt, "status", "--porcelain"), "")
+        self.assertFalse(os.path.exists(os.path.join(wt, ".codex", "config.toml")))
+
+    def test_a_codex_symlink_is_left_alone(self):
+        # .codex/ as a (tracked) link to a folder elsewhere: nothing is written through it.
+        _, wt = self.worktree()
+        other = os.path.join(self.tmp.name, "elsewhere")
+        os.makedirs(other)
+        os.symlink(other, os.path.join(wt, ".codex"))
+        d, meta = self.run_dir("c6", worktree=wt, share="/share/c6")
+        self.assertFalse(self.ra.codex_extra_roots(d, meta, []))
+        self.assertEqual(os.listdir(other), [])
+
+    def test_the_orchestrators_network_setting_in_any_form(self):
+        _, wt = self.worktree()
+        d, meta = self.run_dir("c7", worktree=wt, share="/share/c7")
+        for cargs in (["--config=sandbox_workspace_write.network_access=false"],
+                      ["-c", "sandbox_workspace_write.network_access = false"]):
+            self.assertTrue(self.ra.codex_extra_roots(d, meta, cargs))
+            self.assertIn("\nnetwork_access = false\n", self.config(wt), cargs)
+            self.assertNotIn("network_access", " ".join(self.ra.codex_default_args(cargs)))
 
     def test_nothing_without_a_worktree_or_in_a_read_only_sandbox(self):
         _, wt = self.worktree()
