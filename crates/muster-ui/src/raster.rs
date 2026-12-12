@@ -12,7 +12,7 @@ use ratatui_core::style::Modifier;
 use skrifa::instance::{LocationRef, Size};
 use skrifa::{FontRef, MetadataProvider};
 use vello_cpu::color::{AlphaColor, Srgb};
-use vello_cpu::kurbo::{Affine, BezPath, Rect, Stroke};
+use vello_cpu::kurbo::{Affine, BezPath, Point, Rect, Stroke};
 use vello_cpu::peniko::{Blob, FontData};
 use vello_cpu::{Glyph, Pixmap, RenderContext, Resources};
 
@@ -214,6 +214,36 @@ fn text(ctx: &mut RenderContext, resources: &mut Resources, frame: &Frame, cell:
     }
 }
 
+/// Draws `words`, narrow characters only, in the paint `ctx` has, at the cells' size:
+/// a graphic's label, one cell tall with its left top corner at `at`.
+pub(crate) fn words(
+    ctx: &mut RenderContext,
+    resources: &mut Resources,
+    words: &str,
+    at: Point,
+    cell: CellSize,
+) {
+    let font = FontRef::new(FONT).expect("the bundled font parses");
+    let charmap = font.charmap();
+    let m = metrics(cell);
+    // Pixel coordinates within an image fit an f32 exactly.
+    #[expect(clippy::cast_possible_truncation, reason = "see above")]
+    let (mut x, y) = (at.x as f32, at.y.round() as f32 + m.baseline);
+    let mut glyphs = Vec::new();
+    for ch in words.chars() {
+        if let Some(id) = charmap.map(ch).map(skrifa::GlyphId::to_u32) {
+            glyphs.push(Glyph { id, x, y });
+        }
+        x += f32::from(cell.width);
+    }
+    // As in `text`, a glyph the font can't draw is skipped, never a failure.
+    let _ = ctx
+        .glyph_run(resources, &FONT_DATA)
+        .font_size(m.size)
+        .hint(true)
+        .fill_glyphs(glyphs.into_iter());
+}
+
 /// Draws `frame` as an RGBA image, `cell` pixels to a cell.
 ///
 /// # Errors
@@ -274,7 +304,7 @@ pub fn paint(frame: &Frame, cell: CellSize) -> Result<Pixmap, RasterError> {
         ctx.set_transform(Affine::IDENTITY);
         ctx.set_paint(color(mark.bg));
         ctx.fill_rect(&r);
-        graphic::draw(&mut ctx, theme, &mark.graphic, r, cell);
+        graphic::draw(&mut ctx, &mut resources, theme, &mark.graphic, r, cell);
     }
 
     ctx.flush();

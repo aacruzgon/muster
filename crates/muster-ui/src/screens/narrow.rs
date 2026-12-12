@@ -10,7 +10,7 @@ use super::{
     Screen, calm_head, check_mark, chip, failing_lines, health_words, key_row, liveness, not_yet,
     push_words, responder_words, section, unread_words,
 };
-use crate::canvas::{Canvas, Pen, Target};
+use crate::canvas::{Canvas, Pen, Pixels, Target};
 use crate::graphic::{Graphic, Tone};
 use crate::model::{Attention, ComingKind, Display, Freshness, LEASE, Model, Strip, short};
 use crate::theme::Ink;
@@ -336,14 +336,12 @@ type VitalRow<'a> = (&'a str, Option<f64>, f64, &'a str, Vec<f64>);
 
 fn vitals(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16) -> u16 {
     let Column { x, room, .. } = col;
-    section(
-        c,
-        x,
-        y,
-        room,
-        "VITALS",
-        &[("gray = normal", Pen::new(Ink::Fg3))],
-    );
+    // As text there are no dashes to name: each line says its limit.
+    let legend = match c.pixels() {
+        Pixels::Drawn => "gray = normal · dashed = limit",
+        Pixels::TextOnly => "gray = normal",
+    };
+    section(c, x, y, room, "VITALS", &[(legend, Pen::new(Ink::Fg3))]);
     let mut y = y + 1;
     let v = &m.vitals;
     let rows: [VitalRow<'_>; 2] = [
@@ -363,14 +361,18 @@ fn vitals(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16) -> u16 {
         ),
     ];
     for (label, value, limit, unit, values) in rows {
+        let top = values.iter().copied().fold(limit * 1.25, f64::max);
+        let over = value.is_some_and(|v| v > limit);
         c.mark(
             Rect::new(x, y, 8, 1),
             Graphic::Spark {
                 values,
-                top: Some(limit * 1.25),
+                top: Some(top),
                 band: Some((0.0, limit)),
                 target: Some(limit),
-                tone: Tone::Calm,
+                // Too small for a label: the line beside it says the limit.
+                label: None,
+                tone: if over { Tone::Warn } else { Tone::Calm },
             },
         );
         if let Some(val) = value {
@@ -443,5 +445,114 @@ fn board(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16) {
             },
         );
         c.text_right(col.end(), y, &label, Pen::new(Ink::Fg2));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use jiff::tz::TimeZone;
+
+    use super::draw;
+    use crate::canvas::{Canvas, Pixels};
+    use crate::graphic::{Graphic, Tone};
+    use crate::model::Model;
+    use crate::snapshot::Snapshot;
+    use crate::theme::{Mode, Theme};
+
+    /// The narrow form's sparklines, drawn: a read over its 50 ms limit is inside its
+    /// chart and in the warn colour, as the overview's are, and the write within its
+    /// limit stays calm.
+    #[test]
+    fn a_narrow_sparkline_over_its_limit_keeps_it_inside_and_turns_warn() {
+        let mut s: Snapshot =
+            serde_json::from_str(include_str!("../../tests/fixtures/needs-you.json"))
+                .expect("the fixture");
+        let n = s.samples.len();
+        for sample in &mut s.samples[n - 3..] {
+            sample.read_p95_ms = Some(240.0);
+        }
+        let mut m = Model::new(&s, s.taken_at, TimeZone::UTC);
+        m.vitals.read_p95_ms = Some(240.0);
+        let mut c = Canvas::new(80, 60, Theme::new(Mode::Dark), Pixels::Drawn);
+        draw(&m, &mut c);
+        let sparks: Vec<_> = c
+            .finish()
+            .marks
+            .into_iter()
+            .filter_map(|mark| match mark.graphic {
+                Graphic::Spark {
+                    values,
+                    top,
+                    target,
+                    tone,
+                    ..
+                } => Some((target, values, top, tone)),
+                _ => None,
+            })
+            .collect();
+        let read = sparks
+            .iter()
+            .find(|(t, ..)| *t == Some(50.0))
+            .expect("the read chart");
+        assert_eq!(read.3, Tone::Warn);
+        assert!(
+            read.2.is_some_and(|top| top >= 240.0),
+            "the scale {:?} cuts the value off",
+            read.2
+        );
+        let write = sparks
+            .iter()
+            .find(|(t, ..)| *t == Some(100.0))
+            .expect("the write chart");
+        assert_eq!(write.3, Tone::Calm);
+    }
+}
+
+#[cfg(test)]
+mod legend {
+    use jiff::tz::TimeZone;
+
+    use crate::canvas::{Canvas, Pixels};
+    use crate::model::Model;
+    use crate::screens::{self, Screen};
+    use crate::snapshot::Snapshot;
+    use crate::theme::{Mode, Theme};
+
+    /// The VITALS heading's line, for `screen` drawn `cols` wide with `pixels`.
+    fn vitals_line(screen: Screen, cols: u16, pixels: Pixels) -> String {
+        let s: Snapshot = serde_json::from_str(include_str!("../../tests/fixtures/needs-you.json"))
+            .expect("the fixture");
+        let m = Model::new(&s, s.taken_at, TimeZone::UTC);
+        let mut c = Canvas::new(cols, 80, Theme::new(Mode::Dark), pixels);
+        screens::draw(screen, &m, &mut c);
+        let f = c.finish();
+        (0..f.cells.area.height)
+            .map(|y| {
+                (0..f.cells.area.width)
+                    .map(|x| f.cells[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .find(|line| line.contains("VITALS"))
+            .expect("a VITALS heading")
+    }
+
+    /// The legend names the dashes only where they are drawn: as text, the bars have
+    /// none and each line says its limit.
+    #[test]
+    fn the_vitals_legend_names_the_dashes_only_where_they_are_drawn() {
+        for (screen, cols) in [
+            (Screen::Narrow, 80),
+            (Screen::Overview, 80),
+            (Screen::Overview, 200),
+        ] {
+            let drawn = vitals_line(screen, cols, Pixels::Drawn);
+            let text = vitals_line(screen, cols, Pixels::TextOnly);
+            assert!(
+                drawn.contains("dashed = limit"),
+                "{screen:?} {cols}: {drawn}"
+            );
+            assert!(text.contains("gray = "), "{screen:?} {cols}: {text}");
+            assert!(!text.contains("dashed"), "{screen:?} {cols}: {text}");
+        }
     }
 }

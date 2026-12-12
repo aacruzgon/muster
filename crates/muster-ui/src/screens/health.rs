@@ -376,6 +376,7 @@ fn latency(m: &Model<'_>, c: &mut Canvas, a: Rect, l: &Latency) -> u16 {
             top: Some(top),
             band: Some((0.0, target)),
             target: Some(target),
+            label: Some(format!("{target:.0} ms")),
             tone,
         },
     );

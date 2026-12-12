@@ -85,8 +85,12 @@ pub enum Graphic {
         top: Option<f64>,
         /// The normal band, low to high, drawn as a gray span.
         band: Option<(f64, f64)>,
-        /// A target or limit, drawn dashed.
+        /// A target or limit, drawn dashed; above it, up to the top of the scale, is
+        /// tinted as over.
         target: Option<f64>,
+        /// The limit in words (`50 ms`), at the right end of its dashed line, where
+        /// the chart is wide enough for it.
+        label: Option<String>,
         /// Its colour.
         tone: Tone,
     },
@@ -135,8 +139,16 @@ fn color(rgb: Rgb) -> AlphaColor<Srgb> {
     AlphaColor::from_rgba8(rgb.0, rgb.1, rgb.2, 255)
 }
 
-/// Draws `graphic` into `ctx` inside `area` (pixels), in `theme`'s colours.
-pub fn draw(ctx: &mut RenderContext, theme: Theme, graphic: &Graphic, area: Rect, cell: CellSize) {
+/// Draws `graphic` into `ctx` inside `area` (pixels), in `theme`'s colours; `resources`
+/// is for the few words a graphic carries.
+pub fn draw(
+    ctx: &mut RenderContext,
+    resources: &mut Resources,
+    theme: Theme,
+    graphic: &Graphic,
+    area: Rect,
+    cell: CellSize,
+) {
     let s = cell.scale();
     ctx.set_transform(Affine::IDENTITY);
     match graphic {
@@ -153,8 +165,18 @@ pub fn draw(ctx: &mut RenderContext, theme: Theme, graphic: &Graphic, area: Rect
             top,
             band,
             target,
+            label,
             tone,
-        } => spark(ctx, theme, area, values, *top, *band, *target, *tone, s),
+        } => {
+            let plot = plot_area(area, label.as_deref(), cell);
+            spark(ctx, theme, plot, values, *top, *band, *target, *tone, s);
+            if let (Some(t), Some(label)) = (*target, label.as_deref())
+                && plot.x1 < area.x1
+            {
+                let y = y_on(plot, scale_top(values, *top), t, s);
+                limit_label(ctx, resources, theme, area, plot, y, label, cell);
+            }
+        }
         Graphic::Bullet {
             value,
             max,
@@ -179,10 +201,11 @@ pub fn render(
     let area = Rect::new(0.0, 0.0, f64::from(width), f64::from(height));
     ctx.set_paint(color(bg));
     ctx.fill_rect(&area);
-    draw(&mut ctx, theme, graphic, area, cell);
+    let mut resources = Resources::new();
+    draw(&mut ctx, &mut resources, theme, graphic, area, cell);
     ctx.flush();
     let mut pixmap = Pixmap::new(width, height);
-    ctx.render(&mut pixmap, &mut Resources::new());
+    ctx.render(&mut pixmap, &mut resources);
     pixmap.data_as_u8_slice().to_vec()
 }
 
@@ -333,6 +356,68 @@ fn timeline(
     );
 }
 
+/// The room above and below a sparkline's scale, so its dot isn't cut.
+const SPARK_PAD: f64 = 3.0;
+
+/// The top of a sparkline's scale.
+fn scale_top(values: &[f64], top: Option<f64>) -> f64 {
+    top.or_else(|| values.iter().copied().reduce(f64::max))
+        .filter(|m| *m > 0.0)
+        .unwrap_or(1.0)
+}
+
+/// Where `v` falls, in pixels, on a sparkline in `area` whose scale ends at `max`.
+fn y_on(area: Rect, max: f64, v: f64, scale: f64) -> f64 {
+    let pad = SPARK_PAD * scale;
+    let (low, high) = (area.y1 - pad, area.y0 + pad);
+    low - (low - high) * (v / max).clamp(0.0, 1.0)
+}
+
+/// The narrowest column for a limit's label, in cells: `100 ms`, so that charts one
+/// above another end their plots on one line.
+const LABEL_CELLS: usize = 6;
+
+/// The part of a sparkline's `area` that its plot takes: all of it, less a column at
+/// the right for the limit's `label` and a cell before it, so the label can't run into
+/// the line or its latest dot. A chart that would lose over half its width to them
+/// keeps its plot and goes without the label.
+fn plot_area(area: Rect, label: Option<&str>, cell: CellSize) -> Rect {
+    let Some(label) = label else {
+        return area;
+    };
+    let cells = crate::canvas::width(label).max(LABEL_CELLS) + 1;
+    let cells = u32::try_from(cells).unwrap_or(u32::MAX);
+    let gutter = f64::from(cells) * f64::from(cell.width);
+    if gutter * 2.0 > area.width() {
+        area
+    } else {
+        Rect::new(area.x0, area.y0, area.x1 - gutter, area.y1)
+    }
+}
+
+/// The limit's label, half a cell after the plot's right end and level with its dashed
+/// line at `y`, kept inside `area`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a label's place and words, drawn in one place"
+)]
+fn limit_label(
+    ctx: &mut RenderContext,
+    resources: &mut Resources,
+    theme: Theme,
+    area: Rect,
+    plot: Rect,
+    y: f64,
+    label: &str,
+    cell: CellSize,
+) {
+    let x = plot.x1 + f64::from(cell.width) / 2.0;
+    let h = f64::from(cell.height);
+    let top = (y - h / 2.0).min(area.y1 - h).max(area.y0);
+    ctx.set_paint(color(theme.rgb(Ink::Fg3)));
+    crate::raster::words(ctx, resources, label, Point::new(x, top), cell);
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "a sparkline's fields, drawn in one place"
@@ -348,13 +433,15 @@ fn spark(
     tone: Tone,
     s: f64,
 ) {
-    let pad = 3.0 * s;
+    let pad = SPARK_PAD * s;
     let inner = Rect::new(area.x0, area.y0 + pad, area.x1 - pad, area.y1 - pad);
-    let max = top
-        .or_else(|| values.iter().copied().reduce(f64::max))
-        .filter(|m| *m > 0.0)
-        .unwrap_or(1.0);
-    let y_of = |v: f64| inner.y1 - inner.height() * (v / max).clamp(0.0, 1.0);
+    let max = scale_top(values, top);
+    let y_of = |v: f64| y_on(area, max, v, s);
+    if let Some(t) = target {
+        // Over the limit is part of the chart too, not the pane above it.
+        ctx.set_paint(color(theme.rgb(Ink::WarnBg)));
+        ctx.fill_rect(&Rect::new(inner.x0, inner.y0, inner.x1, y_of(t)));
+    }
     if let Some((lo, hi)) = band {
         ctx.set_paint(color(theme.rgb(Ink::Panel2)));
         ctx.fill_rect(&Rect::new(inner.x0, y_of(hi), inner.x1, y_of(lo)));
@@ -528,17 +615,27 @@ impl Graphic {
                 out
             }
             Self::Spark {
-                values, top, tone, ..
+                values,
+                top,
+                label,
+                tone,
+                ..
             } => {
                 const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
-                let max = top
-                    .or_else(|| values.iter().copied().reduce(f64::max))
-                    .filter(|m| *m > 0.0)
-                    .unwrap_or(1.0);
-                let shown = values.iter().skip(values.len().saturating_sub(w));
+                let max = scale_top(values, *top);
+                // No dashed line in text: the limit is said after the bars, where
+                // they keep at least half the width.
+                let said = label
+                    .as_ref()
+                    .map(|l| format!(" ≤ {l}"))
+                    .filter(|l| crate::canvas::width(l) * 2 <= w)
+                    .unwrap_or_default();
+                let bars = w - crate::canvas::width(&said);
+                let shown = values.iter().skip(values.len().saturating_sub(bars));
                 let mut out: Vec<(char, Ink)> =
-                    vec![(' ', Ink::Fg3); w.saturating_sub(values.len())];
+                    vec![(' ', Ink::Fg3); bars.saturating_sub(values.len())];
                 out.extend(shown.map(|v| (BARS[share_of(v / max, 7)], tone.ink())));
+                out.extend(said.chars().map(|ch| (ch, Ink::Fg3)));
                 out
             }
             Self::Bullet {
@@ -596,6 +693,7 @@ fn share_of(share: f64, n: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::theme::Rgb;
 
     #[test]
     fn a_lease_with_half_left_fills_half_its_text_bar() {
@@ -615,6 +713,108 @@ mod tests {
         let text = g.text_form(8);
         assert_eq!(text.len(), 8);
         assert_eq!(text.iter().filter(|(_, i)| *i == Ink::You).count(), 2);
+    }
+
+    /// A vital whose latest value is over its limit of 50 ms.
+    fn over_limit() -> Graphic {
+        Graphic::Spark {
+            values: vec![20.0, 30.0, 90.0],
+            top: Some(90.0),
+            band: Some((0.0, 50.0)),
+            target: Some(50.0),
+            label: Some("50 ms".to_owned()),
+            tone: Tone::Warn,
+        }
+    }
+
+    #[test]
+    fn a_text_sparkline_says_its_limit_where_it_has_room() {
+        let text = |w| -> String { over_limit().text_form(w).iter().map(|(c, _)| *c).collect() };
+        assert_eq!(text(16), "     ▃▃█ ≤ 50 ms");
+        assert_eq!(text(8), "     ▃▃█", "the bars keep a narrow chart");
+    }
+
+    #[test]
+    fn a_sparkline_tints_over_its_limit_and_labels_it_clear_of_the_dot() {
+        let theme = Theme::new(crate::theme::Mode::Light);
+        let (w, h) = (280_u16, 56_u16);
+        let px = render(
+            theme,
+            &over_limit(),
+            theme.rgb(Ink::Pane),
+            w,
+            h,
+            CellSize::RETINA,
+        );
+        let at = |x: u16, y: u16| {
+            let i = (usize::from(y) * usize::from(w) + usize::from(x)) * 4;
+            Rgb(px[i], px[i + 1], px[i + 2])
+        };
+        // The label's column and the cell before it, 7 cells of 14 px, are outside the
+        // plot: tinted over the limit and gray under it, up to there.
+        let plot = w - 7 * 14;
+        assert_eq!(at(10, 6), theme.rgb(Ink::WarnBg));
+        assert_eq!(at(10, 50), theme.rgb(Ink::Panel2));
+        assert_eq!(at(plot - 8, 6), theme.rgb(Ink::WarnBg));
+        for y in 0..h {
+            for x in plot..w {
+                let c = at(x, y);
+                assert!(
+                    c != theme.rgb(Ink::Warn) && c != theme.rgb(Ink::WarnBg),
+                    "({x}, {y}) has the plot's colour in the label's column"
+                );
+            }
+        }
+        let pane = theme.rgb(Ink::Pane);
+        assert!(
+            (plot..w).any(|x| (0..h).any(|y| at(x, y) != pane)),
+            "no label"
+        );
+    }
+
+    /// The label is drawn level with the dashes, in its column only: the plot is the
+    /// same pixels as the chart without a label drawn in the plot's width.
+    #[test]
+    fn a_limit_label_sits_level_with_its_dashes_and_off_the_plot() {
+        let theme = Theme::new(crate::theme::Mode::Dark);
+        let (w, h) = (280_u16, 56_u16);
+        let cell = CellSize::RETINA;
+        let plot = w - 7 * cell.width;
+        let pane = theme.rgb(Ink::Pane);
+        let labelled = render(theme, &over_limit(), pane, w, h, cell);
+        let mut bare = over_limit();
+        if let Graphic::Spark { label, .. } = &mut bare {
+            *label = None;
+        }
+        let bare = render(theme, &bare, pane, plot, h, cell);
+        let at = |px: &[u8], width: u16, x: u16, y: u16| {
+            let i = (usize::from(y) * usize::from(width) + usize::from(x)) * 4;
+            Rgb(px[i], px[i + 1], px[i + 2])
+        };
+        for y in 0..h {
+            for x in 0..plot {
+                assert_eq!(
+                    at(&labelled, w, x, y),
+                    at(&bare, plot, x, y),
+                    "({x}, {y}) of the plot differs with the label"
+                );
+            }
+        }
+        // The dashes of 50 on a scale to 90, 3 px in from each edge, and the label one
+        // cell tall around them.
+        let dash = f64::from(h) - 3.0 - (f64::from(h) - 6.0) * 50.0 / 90.0;
+        let top = (dash - f64::from(cell.height) / 2.0).round();
+        for y in 0..h {
+            for x in plot..w {
+                if at(&labelled, w, x, y) != pane {
+                    let y = f64::from(y);
+                    assert!(
+                        y >= top && y < top + f64::from(cell.height),
+                        "({x}, {y}) of the label is off its row around the dashes at {dash}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

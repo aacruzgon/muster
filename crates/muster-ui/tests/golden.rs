@@ -113,9 +113,12 @@ fn render(screen: Screen, size: (u16, u16), mode: Mode) -> Render {
 }
 
 fn check_render(name: &str, fixture_name: &str, r: &Render) {
-    let snapshot = fixture(fixture_name);
-    let got = render_png(&snapshot, r).unwrap();
-    let text = cells_text(&snapshot, r);
+    check_snapshot(name, &fixture(fixture_name), r);
+}
+
+fn check_snapshot(name: &str, snapshot: &Snapshot, r: &Render) {
+    let got = render_png(snapshot, r).unwrap();
+    let text = cells_text(snapshot, r);
     let path = root().join("golden").join(format!("{name}.png"));
     let text_path = path.with_extension("txt");
     if std::env::var_os("MUSTER_UI_BLESS").is_some() {
@@ -226,4 +229,48 @@ fn task_view_quiet_dark() {
     r.task = Some("mus-88".parse().unwrap());
     r.style = Style::Quiet;
     check_render("task-view-1680x1400-dark-quiet", "task-view", &r);
+}
+
+/// No fixture passes a limit, so this one is pushed over: reads end above their 50 ms,
+/// now and at the end of the history, and writes passed their 100 ms for a while. The
+/// line stays inside the chart, in the tinted zone over the dashes (dark, quiet).
+#[test]
+fn health_over_limit_dark_quiet() {
+    let mut s = fixture("needs-you");
+    let n = s.samples.len();
+    for (i, sample) in s.samples.iter_mut().enumerate() {
+        if i * 10 >= n * 9 {
+            sample.read_p95_ms = sample.read_p95_ms.map(|v| v * 6.0);
+        }
+        if i * 10 >= n * 3 && i * 10 < n * 4 {
+            sample.write_p95_ms = sample.write_p95_ms.map(|v| v * 4.0);
+        }
+    }
+    s.metrics = s.metrics.map(|m| slower_reads(&m));
+    let mut r = render(Screen::Health, (2400, 1600), Mode::Dark);
+    r.style = Style::Quiet;
+    check_snapshot("health-over-limit-2400x1600-dark-quiet", &s, &r);
+}
+
+/// The metrics with half of the reads up to 75 ms counted as slower, so their p95 is
+/// over 50 ms.
+fn slower_reads(metrics: &str) -> String {
+    let halve = |line: &str| -> Option<String> {
+        let (series, count) = line.rsplit_once(' ')?;
+        let read = series.starts_with("muster_request_duration_seconds_bucket{command=\"ready\"")
+            || series.starts_with("muster_request_duration_seconds_bucket{command=\"show\"");
+        let le: f64 = series
+            .split("le=\"")
+            .nth(1)?
+            .split('"')
+            .next()?
+            .parse()
+            .ok()?;
+        let count: u64 = count.parse().ok()?;
+        (read && le <= 0.075).then(|| format!("{series} {}", count / 2))
+    };
+    metrics
+        .lines()
+        .map(|line| halve(line).unwrap_or_else(|| line.to_owned()) + "\n")
+        .collect()
 }
