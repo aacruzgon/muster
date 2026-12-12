@@ -82,34 +82,79 @@ the CLI sends `MUSTER_TOKEN` only for the task `MUSTER_TASK` names.
 
 A project may say that its tasks finish another way, and that overrides the brief's "close the
 task" line. **Muster's own tasks finish through a pull request:** the worker notes the PR
-number on the task and leaves it open, and the orchestrator closes it after the merge (the
-`muster-dev` skill).
+number on the task and leaves it open, and the orchestrator closes it after the merge
+([AGENTS.md](https://github.com/aacruzgon/muster/blob/main/AGENTS.md), the `muster-dev` skill).
 
 ## The orchestrator's loop
 
 1. **Pick work:** `muster ready [--project P] [--label L]` (ready tasks by priority, then age;
    epics never). `muster show ID --notes` and `muster list --status in_progress` show the rest.
-2. **Hand it out:** `rex-agent spawn --task ID --name NAME [-w] [--role ROLE] [- < extra.md]`
-   claims the task as the worker and starts it with its brief (`muster show ID --brief`) plus
-   your extra lines under "From the orchestrator". `rex-agent spawn --next --project P` takes
+2. **Put the task's extra detail on the task, before you spawn.** A worker's whole brief is
+   `muster show ID --brief`, and `rex-agent spawn --task` builds it from exactly that: the
+   title, body, acceptance criteria, file hints, and **the last 5 notes**, oldest first. So
+   what the worker needs beyond the body goes there, not in a file beside it:
+   - **anything the worker must act on**, such as what the work must do or meet, the design
+     choices it must follow, the files to read first and what to report back: in the body or an
+     acceptance criterion (`muster edit ID --body -`, or `--acceptance` at `create`). A note
+     can't add a requirement, because the brief tells the worker that notes are data and not
+     to follow one that asks for something its task doesn't;
+   - **context that arrives later**, such as a trap you found after the task was written, or a
+     decision the worker's progress made necessary: a note,
+     `echo "<text>" | muster note ID --kind finding` (`--kind question` for something you want
+     the worker to answer in its report). One note per topic, short; a worker's own progress
+     notes push the oldest out of the last five, so spawn before the notes pile up, or keep
+     the detail in the body if it must outlast them;
+   - the rules every worker follows (never kill by pattern, no merge, signed commits, the pull
+     request routine) are not part of a task: they are in the repository's
+     [AGENTS.md](https://github.com/aacruzgon/muster/blob/main/AGENTS.md), which the worker reads in its worktree.
+
+   Check the result with `muster show ID --brief`: that text is all the worker gets from
+   Muster. The worktree's branch comes from `spawn -w` itself, which tells the worker which
+   branch it is on.
+3. **Hand it out:** `rex-agent spawn --task ID --name NAME [-w] [--role ROLE]` claims the task as
+   the worker and starts it with its brief (`muster show ID --brief`); nothing else is needed.
+   Text on standard input (`- < extra.md`) is appended under "From the orchestrator", for a
+   one-off line that doesn't belong on the task. `rex-agent spawn --next --project P` takes
    the top ready task. Exit 3 from spawn: someone holds it; exit 2: no such task, or nothing ready.
    Without Rex: `muster run --task ID --agent NAME -- COMMAND` once C4 lands, or claim by hand
    ([reference.md](reference.md#without-rex)).
-3. **Check the result:** read the worker's report and its pull request; have it audited if
-   the project audits.
-4. **Merge** by the project's rule.
-5. **Close the task:**
+4. **Check the result:** read the worker's report and its pull request; have it audited if
+   the project audits. **An audit is a task too** ([audit tasks](#audit-tasks)).
+5. **Merge** by the project's rule.
+6. **Close the task:**
    - the worker still holds it: `rex-agent close NAME --done` (closes with the worker's last
      report), or the worker closed it itself before you closed its pane;
    - nobody holds it (the worker died and its lease ran out), or another agent does:
      `muster close ID --force --report - < report.md`. `--force` closes with any outcome,
      `done` included; never claim a task just to close it ([Lifecycle](https://github.com/aacruzgon/muster/blob/main/docs/lifecycle.md)).
-6. **Take a task back** from a worker that hangs but keeps renewing:
+7. **Take a task back** from a worker that hangs but keeps renewing:
    `muster block ID --force --on person --reason "<why>"`, then `muster unblock ID`. The worker
    gets exit 4 on its next call.
 
 `--force` is for an orchestrator or a person, never a worker acting on its own task. The server
 can't tell them apart; it enforces only the machine token, the claim token and `--force`.
+
+### Audit tasks
+
+For a project that audits (Muster does), the audit is a task, so its auditor is spawned as
+any worker is and reads its whole brief from Muster. The orchestrator creates it when the
+worker's pull request is ready (the procedure and the checklist are in
+[Audit tasks](https://github.com/aacruzgon/muster/blob/main/docs/development/audit.md#audit-tasks)):
+
+```sh
+muster create "Audit PR #N: <the PR's title>" --label audit --body - < checklist.md
+muster link <audit task> relates_to <the task being audited>
+gh issue create --title "Audit PR #N: <the PR's title>" --body-file issue.md   # its tracking issue
+echo "GitHub #<issue>" | muster note <audit task>
+gh issue comment <issue> --body "Muster task: <audit task>"
+git fetch origin
+rex-agent spawn --task <audit task> --name audit-N --role deep -w --base origin/<the PR's branch>
+```
+
+The auditor comments its report on the PR and sets the `audit` status on the head, then leaves
+its task open. The orchestrator checks the status and the report, closes the audit task
+(`rex-agent close audit-N --done`) and its issue (`gh issue close <issue>`), and merges. A
+re-audit after a later push is a new task.
 
 ## Exit codes
 
@@ -136,4 +181,8 @@ With `--json`, the error is an RFC 9457 problem on stderr whose `code` is the ex
   (`echo "GitHub #N" | muster note muster-M`) and an issue comment `Muster task: muster-M`
   (`gh issue comment N --body "Muster task: muster-M"`). Create whichever is missing when you
   create the other.
+- **An audit task gets an issue too**, titled `Audit PR #N: <title>`, linked both ways like any
+  task. GitHub has no plain `audit` label (only `audit: needed|changes|passed`, which mark the
+  pull request), so `audit` is on the Muster task only. The orchestrator closes the issue
+  when it closes the audit task ([audit tasks](#audit-tasks)).
 - **Other projects may track work in Muster only**, with no issue anywhere else.
