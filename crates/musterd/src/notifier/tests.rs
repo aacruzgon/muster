@@ -45,6 +45,10 @@ pub(crate) struct Hooked {
     pub(crate) unread_reads: std::sync::atomic::AtomicUsize,
     /// The reads of the feed and the writes of notices, in order.
     feed_calls: Mutex<Vec<FeedCall>>,
+    /// How long each read of the feed takes at least.
+    read_delay: Mutex<Duration>,
+    /// When each read of the feed ended, with the change sets it returned.
+    reads: Mutex<Vec<(std::time::Instant, usize)>>,
 }
 
 /// A read of the feed, with the change sets it returned, or a write of notices.
@@ -72,6 +76,8 @@ impl Hooked {
             notice_faults: Mutex::new(VecDeque::new()),
             unread_reads: std::sync::atomic::AtomicUsize::new(0),
             feed_calls: Mutex::new(Vec::new()),
+            read_delay: Mutex::new(Duration::ZERO),
+            reads: Mutex::new(Vec::new()),
         }
     }
 
@@ -264,8 +270,19 @@ impl Store for Hooked {
         since: Versionstamp,
         limit: NonZeroU32,
     ) -> StoreResult<Vec<ChangeSet>> {
+        let delay = *self
+            .read_delay
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
         let page = self.inner.changes_since(since, limit).await?;
         self.record(FeedCall::Read(page.len()));
+        self.reads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((std::time::Instant::now(), page.len()));
         Ok(page)
     }
     async fn deferrals_ended(
@@ -1166,6 +1183,104 @@ async fn a_backlog_is_handled_a_page_at_a_time() {
         since = last.versionstamp.next().unwrap();
     }
     assert_eq!(Some(cursor), newest.and_then(Versionstamp::next));
+}
+
+/// A push that hangs through a backlog of many pages holds the catch-up back (#236): once
+/// the batch is past its window with its push still running, only the poll tick reads, a
+/// page a second, so the batch the next push takes holds at most the pages read in one
+/// window and one a second of the hang, not the rest of the backlog. The inbox still fills
+/// meanwhile, and every notice is written once.
+#[tokio::test]
+async fn a_hanging_push_holds_the_catch_up_back_and_the_poll_reads_on() {
+    let mut fx = Fx::new().await;
+    with_cursor(&fx);
+    let hang = Duration::from_secs(3);
+    fx.state.notices().set_push_timeout(hang);
+    // Each read takes 40 ms at least, so a 200 ms window reads at most 6 pages.
+    let read_delay = Duration::from_millis(40);
+    *fx.store
+        .read_delay
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = read_delay;
+    // Every push is logged, then hangs until its timeout.
+    let log = fx.dir.path().join("calls");
+    let program = fx.dir.path().join("rex-agent");
+    muster_testkit::script::write_executable(
+        &program,
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n==\\n' \"$3\" >> '{}'\nexec sleep 30\n",
+            log.display()
+        ),
+    );
+    fx.state.notices().set_rex_program(program.into_os_string());
+    fx.push_to_rex("mac:w1").await;
+    let page = usize::try_from(super::PAGE.get()).unwrap();
+    // 25 pages of notes, spread over tasks so that no task's history grows long.
+    let mut tasks = Vec::new();
+    for _ in 0..20 {
+        let task = fx.task().await;
+        let _ = fx.claim("mac:w1", &task).await;
+        tasks.push(task);
+    }
+    let notes = page * 25;
+    for i in 0..notes {
+        fx.note("mac:orch", &tasks[i % tasks.len()]).await;
+    }
+    // A backlog further back than the overlap, which the catch-up follows page by page.
+    fx.clock.advance(SignedDuration::from_secs(10)).unwrap();
+    fx.start();
+    let mut told = Vec::new();
+    for _ in 0..600 {
+        told = fx.whole_inbox("mac:w1").await;
+        if told.len() >= notes {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(told.len(), notes, "every note told");
+    let numbers: BTreeSet<NoticeNumber> = told.iter().map(|n| n.number).collect();
+    assert_eq!(numbers.len(), notes, "each once");
+
+    // The pages read while the backlog lasted: a pause shows as a gap between reads, and
+    // the poll tick bounds every gap.
+    let reads = fx
+        .store
+        .reads
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    let last_full = reads.iter().rposition(|(_, n)| *n == page).unwrap();
+    let gaps: Vec<Duration> = reads[..=last_full]
+        .windows(2)
+        .map(|pair| pair[1].0 - pair[0].0)
+        .collect();
+    let longest = gaps.iter().max().copied().unwrap_or_default();
+    assert!(
+        longest >= Duration::from_millis(600),
+        "the catch-up paused while the push hung: longest gap {longest:?}"
+    );
+    assert!(
+        longest <= Duration::from_millis(2_000),
+        "the poll tick read on through the pause: longest gap {longest:?}"
+    );
+
+    // No push took more than a window's pages and a page per second of the hang before it,
+    // with one more read either side.
+    let window = Duration::from_millis(200);
+    let pages_per_window = window.as_millis() / read_delay.as_millis() + 2;
+    let ticks_per_hang = hang.as_millis() / super::POLL.as_millis() + 2;
+    let bound = usize::try_from(pages_per_window + ticks_per_hang).unwrap() * page;
+    let pushed = std::fs::read_to_string(&log).unwrap();
+    let sizes: Vec<usize> = pushed
+        .split("==\n")
+        .filter(|push| !push.is_empty())
+        .map(|push| push.lines().count())
+        .collect();
+    assert!(sizes.len() >= 2, "{sizes:?}");
+    assert!(
+        sizes.iter().all(|size| *size <= bound),
+        "a push took more than {bound} notices: {sizes:?}"
+    );
 }
 
 // ---- Owed pushes --------------------------------------------------------------------
