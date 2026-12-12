@@ -1327,11 +1327,18 @@ const VITAL_LABEL: u16 = 14;
 
 /// The vitals, each chart `grow` rows taller than its two.
 fn vitals(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16, grow: u16) -> u16 {
-    let full = "gray = within normal · dashed = limit";
+    // As text there are no dashes to name: the line beside each chart says its limit.
+    let (full, short) = match c.pixels() {
+        crate::canvas::Pixels::Drawn => (
+            "gray = within normal · dashed = limit",
+            "gray = normal · dashed = limit",
+        ),
+        crate::canvas::Pixels::TextOnly => ("gray = within normal", "gray = normal"),
+    };
     let legend = if crate::canvas::width("VITALS ") + crate::canvas::width(full) <= usize::from(w) {
         full
     } else {
-        "gray = normal · dashed = limit"
+        short
     };
     section(c, x, y, w, "VITALS", &[(legend, Pen::new(Ink::Fg3))]);
     let mut y = y + 1;
