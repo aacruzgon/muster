@@ -1327,8 +1327,13 @@ const VITAL_LABEL: u16 = 14;
 
 /// The vitals, each chart `grow` rows taller than its two.
 fn vitals(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16, grow: u16) -> u16 {
-    let note = ("gray = within normal", Pen::new(Ink::Fg3));
-    section(c, x, y, w, "VITALS", &[note]);
+    let full = "gray = within normal · dashed = limit";
+    let legend = if crate::canvas::width("VITALS ") + crate::canvas::width(full) <= usize::from(w) {
+        full
+    } else {
+        "gray = normal · dashed = limit"
+    };
+    section(c, x, y, w, "VITALS", &[(legend, Pen::new(Ink::Fg3))]);
     let mut y = y + 1;
     let series = |f: fn(&crate::snapshot::VitalSample) -> Option<f64>| -> Vec<f64> {
         m.samples.iter().filter_map(f).collect()
@@ -1412,6 +1417,7 @@ fn vital(c: &mut Canvas, x: u16, y: u16, w: u16, v: Vital, chart: u16) {
             top: Some(top),
             band: Some((0.0, v.limit)),
             target: Some(v.limit),
+            label: Some(v.unit.format(v.limit)),
             tone: if over { Tone::Warn } else { Tone::Calm },
         },
     );

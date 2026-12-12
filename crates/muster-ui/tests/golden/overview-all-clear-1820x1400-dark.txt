@@ -41,7 +41,7 @@
  ■ closed  ■ claimed  ■ ready  ■ waiting    │          deferred work 0
  ■ on you                                   │ projections not available yet · ready queue run-out
                                             │
-                                            │ VITALS gray = within normal ───────────────────────────────────────────────────────
+                                            │ VITALS gray = within normal · dashed = limit ──────────────────────────────────────
                                             │ read p95
                                             │ 18 ms ≤ 50
                                             │

@@ -342,7 +342,7 @@ fn vitals(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16) -> u16 {
         y,
         room,
         "VITALS",
-        &[("gray = normal", Pen::new(Ink::Fg3))],
+        &[("gray = normal · dashed = limit", Pen::new(Ink::Fg3))],
     );
     let mut y = y + 1;
     let v = &m.vitals;
@@ -363,14 +363,18 @@ fn vitals(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16) -> u16 {
         ),
     ];
     for (label, value, limit, unit, values) in rows {
+        let top = values.iter().copied().fold(limit * 1.25, f64::max);
+        let over = value.is_some_and(|v| v > limit);
         c.mark(
             Rect::new(x, y, 8, 1),
             Graphic::Spark {
                 values,
-                top: Some(limit * 1.25),
+                top: Some(top),
                 band: Some((0.0, limit)),
                 target: Some(limit),
-                tone: Tone::Calm,
+                // Too small for a label: the line beside it says the limit.
+                label: None,
+                tone: if over { Tone::Warn } else { Tone::Calm },
             },
         );
         if let Some(val) = value {

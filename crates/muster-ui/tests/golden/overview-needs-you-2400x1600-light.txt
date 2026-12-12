@@ -10,7 +10,7 @@
  │ “Need measured heights of anchors 3 and 4; │ │ ▌   2m  progress lease_expiring seen; checking the pane        │          deferred work 0
  │ the CAD file and the survey differ by 40   │ │ ▌   58m progress signing key loaded from the keychain          │ projections not available yet · ready queue run-out
  │ cm.”                                       │ │ ─────────────────────────────────────────────────────────────  │
- │ why you   blocked on a person              │ │ ▌ ◑ debian:d6-peer-modes                               14m     │ VITALS gray = within normal ───────────────────────────
+ │ why you   blocked on a person              │ │ ▌ ◑ debian:d6-peer-modes                               14m     │ VITALS gray = within normal · dashed = limit ──────────
  │ holding   uwb-143, uwb-147 · 2 tasks       │ │ ▌   mus-92  D6: peer-check modes (tailscale, local, token)     │ read p95
  │ $ muster show uwb-142 --notes              │ │ ▌                  working · quiet 34m                         │ 18 ms ≤ 50
  └────────────────────────────────────────────┘ │ ▌   34m progress local mode's socket dir: mode 700 check       │

@@ -32,7 +32,7 @@
  17:44  uwb-151 lease ends
  18:00  mus-132 deferral ends
 
- VITALS gray = normal ───────────────────────────────
+ VITALS gray = normal · dashed = limit ──────────────
  ▂▂▃▂▂▂▃▂  read p95 18 ms ≤ 50
  ▃▃▂▃▃▂▃▃  write p95 38 ms ≤ 100
 
