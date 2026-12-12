@@ -58,9 +58,9 @@ pub(crate) struct Hooked {
     subscriptions_delay: Mutex<Duration>,
     /// A change set that isn't visible yet: reads leave it out until one returns a full page
     /// past it, and it is visible from then on, as a commit that finished late would be.
-    hidden: Mutex<Option<Versionstamp>>,
+    pub(crate) hidden: Mutex<Option<Versionstamp>>,
     /// Whether a full page passed the hidden change set.
-    passed_hidden: std::sync::atomic::AtomicBool,
+    pub(crate) passed_hidden: std::sync::atomic::AtomicBool,
     /// When not zero, the hidden change set stays hidden until a read returns a stamp more
     /// than this past its own, rather than until a full page passes it.
     hidden_for: Mutex<SignedDuration>,
@@ -1664,6 +1664,32 @@ async fn a_late_commit_in_the_backlog_after_a_start_with_no_cursor_is_still_told
     assert_eq!(
         told, notes,
         "every note told, the late one too, and none twice"
+    );
+}
+
+/// At a start with no cursor, a reading of the overlap never goes back before the starting
+/// point: the commits just before it, which the ready scan stands in for, aren't told when
+/// a commit after it brings them within the overlap. (A reading from `OVERLAP` before the
+/// newest stamp delivered told the three notes before the start at the first poll after
+/// the one after it.)
+#[tokio::test]
+async fn a_start_with_no_cursor_tells_nothing_from_before_its_starting_point() {
+    let mut fx = Fx::new().await;
+    let task = fx.task().await;
+    let _ = fx.claim("mac:w1", &task).await;
+    for _ in 0..3 {
+        fx.note("mac:orch", &task).await;
+    }
+    fx.clock.advance(SignedDuration::from_millis(100)).unwrap();
+    fx.start();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    fx.note("mac:orch", &task).await;
+    let _ = fx.settle("mac:w1", 1).await;
+    tokio::time::sleep(Duration::from_millis(1_000)).await;
+    assert_eq!(
+        fx.inbox("mac:w1").await.len(),
+        1,
+        "only the note after the starting point"
     );
 }
 
