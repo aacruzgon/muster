@@ -4,13 +4,13 @@ description: >-
   How to work ON Muster, this repository (musterd, the muster CLI, their crates, docs and
   deployment), on this deployment's Mac and Debian PC: where things live, local checks (cargo
   fmt and targeted tests under mac-cargo-lock) versus CI's, draft pull requests early, real SurrealDB 4.0.1 in tests, never the live database, scratch servers on the PC, signed
-  Conventional Commits, labels (contract, breaking and the manual openapi rerun), the audit
+  Conventional Commits, labels (contract and breaking), the audit
   status and the merge rule, deploys with cargo xtask deploy, and the known traps. Use when
   building, testing, reviewing, auditing, merging or deploying a change to Muster, or writing a
   worker's task and notes for one. - Trigger for: work on Muster, musterd, muster-store, muster-core,
   muster-testkit, open a PR on muster, CI failed, mac-cargo-lock,
-  MUSTER_SURREAL_BIN, scratch server, audit status, merge the PR, breaking label, rerun
-  openapi, contract label, cargo xtask deploy, install-pc.sh, text file busy, required status
+  MUSTER_SURREAL_BIN, scratch server, audit status, merge the PR, breaking label, openapi
+  fails, contract label, cargo xtask deploy, install-pc.sh, text file busy, required status
   checks are expected, too_many_lines.
 ---
 
@@ -108,7 +108,7 @@ replaces binaries and migrates, never units. A change to a unit needs
 | Merge refused: "N of 5 required status checks are expected" | The required checks' run is missing or superseded on the head. `gh pr update-branch <n>` starts a fresh `pull_request` run; the new head then needs a re-audit (#158, #160) |
 | `starts_answers_a_query_and_is_gone_after_drop` fails on the Mac | `/proc` read in the test (#93), fixed on `main` in #137: merge `origin/main` into an older branch |
 | clippy `too_many_lines` on a long test | Split the test, or `#[expect(clippy::too_many_lines, reason = "...")]`, never `#[allow]` ([rule 2](../../../docs/development/rust-style.md#structure)) |
-| `openapi` fails after a `/v1` change | Regenerate with `cargo xtask openapi`. A break that is meant carries `breaking` until Gate 3, and `openapi` is rerun by hand after the label changes ([recipe](../../../docs/development/pull-requests.md#ci)) |
+| `openapi` fails after a `/v1` change | Regenerate with `cargo xtask openapi`. Since Gate 3 no label lets a break in `/v1` through: keep the change additive, or it ships as a new version beside `/v1` ([Versioning](../../../docs/versioning.md#cli-and-server-compatibility)) |
 | A server test is skipped locally | No SurrealDB found. Set `MUSTER_SURREAL_BIN` to a 4.0.1 binary; `MUSTER_REQUIRE_SURREAL=1` makes a skip a failure, as in CI ([Testing](../../../docs/testing.md#fault-injection)) |
 | The Mac crawls during builds | Too many builds at once (18 GiB). Wrap every build in `mac-cargo-lock` (two shared slots) |
 | A worktree's disk fills | A Muster `target/` reaches 90–100 GB; the orchestrator deletes a finished worktree's `target/` once its branch is merged |
