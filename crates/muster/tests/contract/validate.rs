@@ -37,7 +37,7 @@ pub(crate) fn validate(document: &Value, schema: &Value, instance: &Value) -> Re
 }
 
 /// The formats the validator reads: `date-time` is checked; a number's format is a hint.
-const FORMATS: &[&str] = &["date-time", "int32", "int64"];
+const FORMATS: &[&str] = &["date-time", "int32", "int64", "double"];
 
 /// That `schema` uses only keywords the validator knows, each in a shape it can read.
 fn lint(document: &Value, schema: &Value, at: &str) -> Result<(), String> {

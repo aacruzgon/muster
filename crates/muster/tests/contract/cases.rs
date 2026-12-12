@@ -70,6 +70,15 @@ macro_rules! cases {
     };
 }
 
+/// A Linux machine's reading with a GPU, as `muster host report --reading -` takes it.
+const READING: &str = r#"{
+    "cpus": 16, "load": 2.5, "cpu_pressure": 1.25,
+    "memory_total_mib": 64000, "memory_available_mib": 20000, "memory_pressure": 0.25,
+    "swap_total_mib": 8192, "swap_used_mib": 100,
+    "disk_total_mib": 1900000, "disk_free_mib": 700000,
+    "gpus": [{"busy_percent": 87, "memory_used_mib": 6000, "memory_total_mib": 8192}]
+}"#;
+
 /// A project with one task, `uwb-1`, and a second, `uwb-2`.
 fn two_tasks(r: &Rig) {
     r.add_project("uwb");
@@ -189,6 +198,21 @@ cases! {
     }
     push_if_unset: "push-if-unset", "push", 0, |r| {
         r.run(&["--json", "--agent", "w-1", "push", "rex", "--if-unset"])
+    }
+    host_report: "host-report", "host-report", 0, |r| {
+        r.run_with(&["--json", "host", "report", "--reading", "-"], READING, &[])
+    }
+    host_list: "host-list", "host-list", 0, |r| {
+        r.run_with(&["--json", "host", "report", "--reading", "-"], READING, &[]);
+        r.run_with(&["--json", "host", "report", "--reading", "-"], READING, &[]);
+        r.run(&["--json", "host", "list"])
+    }
+    error_bad_input_machine_report: "errors/1-host-report-bad-figure", "problem", 1, |r| {
+        r.run_with(
+            &["--json", "host", "report", "--reading", "-"],
+            &READING.replace("\"swap_used_mib\": 100", "\"swap_used_mib\": 9000"),
+            &[],
+        )
     }
     agents: "agents", "agents", 0, |r| {
         two_tasks(r);
