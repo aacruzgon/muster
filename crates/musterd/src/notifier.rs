@@ -9,7 +9,8 @@
 //! reaches a change set more than [`CATCH_UP_SPAN`] past the newest stamp any read had
 //! returned when it last went back: a commit that a full page passed before it was visible
 //! is read there, with no clock involved ([`crate::feed`], which `GET /v1/stream` shares).
-//! What it holds is one page of change sets and the notices waiting for their push, never
+//! What it holds is one page of change sets and the notices waiting for their push (at most
+//! [`HOLD`] a recipient in each place, below), never
 //! the feed from the overlap to the end, which after a burst of writes ran to gigabytes
 //! (#236). For each new change set it works out who is told
 //! ([`muster_core::event_notices`]: the holder of the claim each commit began with, and the
@@ -17,8 +18,14 @@
 //! ([`Store::write_notices`], at most [`WRITE_BATCH`] a transaction, each written once). The
 //! notices written wait per recipient for the batch window ([`muster_core::PushBatch`],
 //! `notifier_batch`, 5 seconds) and are then pushed to each recipient's target at once
-//! ([`crate::push`]); the cursor, the newest stamp delivered plus one, is saved in its file
-//! once those pushes have finished or timed out.
+//! ([`crate::push`]). Each recipient's push runs on its own, so one that hangs
+//! holds back only that recipient's next batch, never another's (#219), and the feed reads
+//! on at full speed meanwhile. A recipient's notices waiting for a push are kept in memory
+//! only up to [`HOLD`] in each place (its window's batch, its notices held behind a push
+//! still running); the rest are left owed in the store, where they were written, and read
+//! back a page at a time for the push. The cursor, the newest stamp delivered plus one, is
+//! saved in its file past a batch once every push of it and of the batches before it has
+//! finished or timed out.
 //!
 //! A notice written for an agent with a push target is owed its push in the store until the
 //! push ends ([`Store::settle_pushes`]): done when it was delivered or filtered out, one more
@@ -54,7 +61,7 @@
 
 use core::future::Future;
 use core::num::NonZeroU32;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -71,7 +78,7 @@ use muster_core::{
 };
 use muster_store::{ChangeSet, PendingPush, PushSettled, ReadyQuery, Store, StoreResult};
 use tokio::sync::{mpsc, oneshot, watch};
-use tokio::task::JoinSet;
+use tokio::task::{Id as TaskRun, JoinSet};
 
 use crate::AppState;
 use crate::feed::{Follower, Page};
@@ -97,6 +104,14 @@ pub const WRITE_BATCH: usize = 100;
 
 /// How many ready tasks the scan at a start with no cursor writes notices for at a time.
 pub const SCAN_PAGE: usize = 50;
+
+/// The most of one recipient's notices waiting for a push that the notifier keeps in memory
+/// in each place: its window's batch, and its notices held behind a push still running. The
+/// rest stay owed in the store, read back a page of this size at a time, so no push carries
+/// more. It is the feed's page, the write's batch and an inbox answer: a `rex` push of 100
+/// lines is a few kilobytes, far under one argument's 128 KiB limit on Linux, and a `muster`
+/// body of 100 notices tens of kilobytes; the provider formats show 10 lines of any batch.
+pub const HOLD: usize = 100;
 
 /// How many owed pushes a starting notifier reads at a time.
 pub const RETRY_PAGE: NonZeroU32 = NonZeroU32::new(100).expect("not zero");
@@ -408,8 +423,11 @@ struct Notifier<S> {
     /// The deferral scan's last instant.
     deferrals_since: Timestamp,
     batch: PushBatch<Outgoing>,
-    /// The cursor the pushes in flight cover, saved when they finish.
-    pushing: JoinSet<Option<Versionstamp>>,
+    /// Each recipient in the window's batch: how many of its notices the batch holds, at
+    /// most [`HOLD`], and those past them, left owed in the store.
+    overflow: BTreeMap<AgentId, (usize, Option<Spill>)>,
+    /// The batches whose pushes haven't all ended, and the cursor each covers.
+    pushes: Pushes,
     /// The retry of the owed pushes, beside the feed; stopped with the notifier.
     retrying: JoinSet<()>,
     saved: Option<Versionstamp>,
@@ -438,7 +456,8 @@ impl<S: Store + 'static> Notifier<S> {
             feed: Follower::new(first, seen),
             deferrals_since,
             batch: PushBatch::new(window),
-            pushing: JoinSet::new(),
+            overflow: BTreeMap::new(),
+            pushes: Pushes::default(),
             retrying: JoinSet::new(),
             saved,
         }
@@ -478,34 +497,21 @@ impl<S: Store + 'static> Notifier<S> {
                         tracing::warn!(%error, "the notifier's read failed; the next poll tries again");
                     }
                 }
-                // A backlog: the next page now, not at the next poll, unless the batch is
-                // past its window with its pushes still running: then the notices already
-                // read wait for their push first, so a slow target can't grow the batch.
-                // Reading the overlap again adds nothing to it but the commits that became
-                // visible late and the page where that reading ends, so it goes on.
-                () = core::future::ready(()), if self.feed.catching_up().is_some_and(|next| {
-                    !self.backed_up() || self.feed.newest().is_some_and(|newest| next <= newest)
-                }) => {
+                // A backlog: the next page now, not at the next poll, whatever pushes run: a
+                // recipient's notices past [`HOLD`] wait in the store, not in memory.
+                () = core::future::ready(()), if self.feed.catching_up().is_some() => {
                     let now = self.state.now();
                     if let Err(error) = self.read_page(now).await {
                         tracing::warn!(%error, "the notifier's read failed; the next poll tries again");
                     }
                 }
                 Some(submission) = submitted.recv() => self.deliver_submitted(submission).await,
-                Some(done) = self.pushing.join_next(), if !self.pushing.is_empty() => {
-                    if let Ok(Some(cursor)) = done {
-                        self.save(cursor)?;
-                    }
+                Some(done) = self.pushes.running.join_next_with_id(), if !self.pushes.running.is_empty() => {
+                    self.push_ended(ended(done))?;
                 }
             }
             self.flush_if_due()?;
         }
-    }
-
-    /// Whether the batch is past its window while its pushes still run, so that reading on
-    /// would only grow it.
-    fn backed_up(&self) -> bool {
-        !self.pushing.is_empty() && self.batch.due(Timestamp::now())
     }
 
     async fn deliver_submitted(&mut self, submission: Submission) {
@@ -534,8 +540,8 @@ impl<S: Store + 'static> Notifier<S> {
             }
         }
         self.flush();
-        while let Some(done) = self.pushing.join_next().await {
-            let _ = done;
+        while let Some(done) = self.pushes.running.join_next_with_id().await {
+            self.push_ended(ended(done))?;
         }
         self.save(from)?;
         tracing::info!(
@@ -686,19 +692,27 @@ impl<S: Store + 'static> Notifier<S> {
                     urgent: urgent(&notice, on),
                     notice,
                 };
-                self.batch.add(item.notice.agent.clone(), item, now);
+                let agent = item.notice.agent.clone();
+                let (held, spilled) = self.overflow.entry(agent.clone()).or_default();
+                if spilled.is_none() && *held < HOLD {
+                    *held += 1;
+                    self.batch.add(agent, item, now);
+                } else {
+                    Spill::extend(spilled, item.notice.number);
+                }
             }
         }
         Ok(())
     }
 
-    /// Pushes the batch once its window has passed; with nothing waiting and nothing in
-    /// flight, saves the cursor past the newest stamp delivered.
+    /// Pushes the batch once its window has passed, whatever pushes are still running; with
+    /// nothing waiting and nothing in flight, saves the cursor past the newest stamp
+    /// delivered.
     fn flush_if_due(&mut self) -> anyhow::Result<()> {
-        if self.batch.due(Timestamp::now()) && self.pushing.is_empty() {
+        if self.batch.due(Timestamp::now()) {
             self.start_pushes(self.state.now());
         } else if self.batch.is_empty()
-            && self.pushing.is_empty()
+            && self.pushes.is_idle()
             && let Some(cursor) = self.feed.newest().and_then(Versionstamp::next)
         {
             self.save(cursor)?;
@@ -714,15 +728,65 @@ impl<S: Store + 'static> Notifier<S> {
         }
     }
 
+    /// Starts a push for each recipient of the batch, except one whose earlier push still
+    /// runs: its notices wait, with those of any later batch, for that push to end.
     fn start_pushes(&mut self, now: Timestamp) {
         let batch = self.batch.take();
-        let cursor = self.feed.newest().and_then(Versionstamp::next);
-        let state = self.state.clone();
-        let pusher = Arc::clone(&self.pusher);
-        self.pushing.spawn(async move {
-            push_all(&state, &pusher, batch, now).await;
-            cursor
-        });
+        let mut overflow = core::mem::take(&mut self.overflow);
+        let number = self
+            .pushes
+            .started(self.feed.newest().and_then(Versionstamp::next), batch.len());
+        for (agent, items) in batch {
+            let queue = Queue {
+                items,
+                spilled: overflow.remove(&agent).and_then(|(_, spilled)| spilled),
+            };
+            if self.pushes.busy.contains_key(&agent) {
+                let (waiting, batches) = self.pushes.held.entry(agent).or_default();
+                waiting.append(queue);
+                batches.push(number);
+            } else {
+                self.spawn_push(agent, queue, vec![number], now);
+            }
+        }
+    }
+
+    fn spawn_push(&mut self, agent: AgentId, queue: Queue, batches: Vec<u64>, now: Timestamp) {
+        let run = self
+            .pushes
+            .running
+            .spawn(push_queue(
+                self.state.clone(),
+                Arc::clone(&self.pusher),
+                agent.clone(),
+                queue,
+                now,
+            ))
+            .id();
+        self.pushes.busy.insert(agent, (run, batches));
+    }
+
+    /// A recipient's push ended: its notices held since go out now, and the cursor is saved
+    /// past the batches all of whose pushes have ended, oldest first.
+    fn push_ended(&mut self, run: TaskRun) -> anyhow::Result<()> {
+        let Some(agent) = self
+            .pushes
+            .busy
+            .iter()
+            .find_map(|(agent, (r, _))| (*r == run).then(|| agent.clone()))
+        else {
+            return Ok(());
+        };
+        if let Some((_, batches)) = self.pushes.busy.remove(&agent) {
+            self.pushes.ended(&batches);
+        }
+        if let Some((queue, batches)) = self.pushes.held.remove(&agent) {
+            self.spawn_push(agent, queue, batches, self.state.now());
+        }
+        if let Some(cursor) = self.pushes.passed() {
+            self.save(cursor)?;
+        }
+        Ok(())
     }
 
     fn save(&mut self, cursor: Versionstamp) -> anyhow::Result<()> {
@@ -733,6 +797,141 @@ impl<S: Store + 'static> Notifier<S> {
         self.saved = Some(cursor);
         self.state.metrics().commits().saved(cursor);
         Ok(())
+    }
+}
+
+/// The feed's pushes (#219). Each recipient's push of a batch runs on its own, so a push
+/// that hangs holds back no other recipient's; a recipient has one push running at a time,
+/// so its batches go out in order, the ones that came while it ran as one push after it.
+/// The cursor passes a batch only once every push of it and of the batches before it has
+/// ended, so a stop repeats at most the batches whose pushes hadn't all ended.
+#[derive(Default)]
+struct Pushes {
+    /// The batches whose pushes haven't all ended, oldest first.
+    batches: VecDeque<Batch>,
+    /// The next batch's number.
+    next: u64,
+    /// The pushes running.
+    running: JoinSet<()>,
+    /// Each recipient with a push running: the push, and the batches its notices came from.
+    busy: BTreeMap<AgentId, (TaskRun, Vec<u64>)>,
+    /// A busy recipient's notices from the batches started since its push began, and those
+    /// batches: its next push, once the running one ends.
+    held: BTreeMap<AgentId, (Queue, Vec<u64>)>,
+}
+
+/// One recipient's notices waiting for a push, oldest first: the first [`HOLD`] in memory,
+/// and past them the rest, left owed in the store, where they were written. Once one is left
+/// there every later one is too, so the push takes those in memory and then reads the rest
+/// back in order.
+#[derive(Debug, Default)]
+struct Queue {
+    items: Vec<Outgoing>,
+    spilled: Option<Spill>,
+}
+
+/// A recipient's notices left owed in the store: those from `first` to `last`. Every owed
+/// notice of the recipient between them is one of them: its notices are numbered in the
+/// order written, and while they are left there each one written is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Spill {
+    first: NoticeNumber,
+    last: NoticeNumber,
+}
+
+impl Spill {
+    /// `spill` with `number`, the recipient's newest notice, left in the store too.
+    fn extend(spill: &mut Option<Self>, number: NoticeNumber) {
+        Self::join(
+            spill,
+            Self {
+                first: number,
+                last: number,
+            },
+        );
+    }
+
+    /// `spill` with `later`, which follows it, left in the store too.
+    fn join(spill: &mut Option<Self>, later: Self) {
+        *spill = Some(match *spill {
+            Some(spill) => Self {
+                first: spill.first,
+                last: spill.last.max(later.last),
+            },
+            None => later,
+        });
+    }
+}
+
+impl Queue {
+    /// Adds `later`, the recipient's notices that followed these: those in memory while
+    /// fewer than [`HOLD`] are and none is left in the store, the rest left there.
+    fn append(&mut self, later: Self) {
+        for item in later.items {
+            if self.spilled.is_none() && self.items.len() < HOLD {
+                self.items.push(item);
+            } else {
+                Spill::extend(&mut self.spilled, item.notice.number);
+            }
+        }
+        if let Some(spilled) = later.spilled {
+            Spill::join(&mut self.spilled, spilled);
+        }
+    }
+}
+
+/// A batch started: the cursor it covers, and how many of its pushes haven't ended.
+struct Batch {
+    number: u64,
+    cursor: Option<Versionstamp>,
+    left: usize,
+}
+
+impl Pushes {
+    /// Records a batch of `pushes` recipients, covering `cursor`; its number.
+    fn started(&mut self, cursor: Option<Versionstamp>, pushes: usize) -> u64 {
+        let number = self.next;
+        self.next += 1;
+        self.batches.push_back(Batch {
+            number,
+            cursor,
+            left: pushes,
+        });
+        number
+    }
+
+    /// A push of each of `batches` ended.
+    fn ended(&mut self, batches: &[u64]) {
+        for batch in &mut self.batches {
+            if batches.contains(&batch.number) {
+                batch.left = batch.left.saturating_sub(1);
+            }
+        }
+    }
+
+    /// Drops the oldest batches whose pushes have all ended; the newest cursor they cover.
+    fn passed(&mut self) -> Option<Versionstamp> {
+        let mut cursor = None;
+        while let Some(batch) = self.batches.front()
+            && batch.left == 0
+        {
+            cursor = cursor.max(batch.cursor);
+            self.batches.pop_front();
+        }
+        cursor
+    }
+
+    /// Whether no push is running or waiting.
+    fn is_idle(&self) -> bool {
+        self.batches.is_empty()
+    }
+}
+
+/// Which push a join ended, whether it returned or panicked.
+fn ended(done: Result<(TaskRun, ()), tokio::task::JoinError>) -> TaskRun {
+    match done {
+        Ok((run, ())) => run,
+        Err(error) => error.id(),
     }
 }
 
@@ -899,32 +1098,174 @@ async fn push_all<S: Store + 'static>(
 ) {
     let mut sends = JoinSet::new();
     for (agent, items) in batch {
-        let numbers: Vec<NoticeNumber> = items.iter().map(|item| item.notice.number).collect();
-        let target = match state.store().push_target(&agent).await {
-            Ok(Some(target)) => target,
-            Ok(None) => {
-                settle(state, &agent, &numbers, PushSettled::Done).await;
-                continue;
-            }
-            Err(error) => {
-                tracing::warn!(%agent, %error, "can't read the push target; the notices stay in the inbox");
-                continue;
-            }
-        };
-        let pusher = Arc::clone(pusher);
-        let state = state.clone();
-        sends.spawn(async move {
-            let outcome = pusher
-                .push(state.metrics(), &agent, &target, &items, now)
-                .await;
-            let settled = match outcome {
-                Outcome::Ok | Outcome::Filtered => PushSettled::Done,
-                _ => PushSettled::Failed,
-            };
-            settle(&state, &agent, &numbers, settled).await;
-        });
+        sends.spawn(push_one(
+            state.clone(),
+            Arc::clone(pusher),
+            agent,
+            items,
+            now,
+        ));
     }
     while sends.join_next().await.is_some() {}
+}
+
+/// Pushes one recipient's batch to its target within its timeout, and records how it ended,
+/// as [`push_all`] says. Whether it went: delivered, filtered out, or owed nothing.
+async fn push_one<S: Store + 'static>(
+    state: AppState<S>,
+    pusher: Arc<Pusher>,
+    agent: AgentId,
+    items: Vec<Outgoing>,
+    now: Timestamp,
+) -> bool {
+    let numbers: Vec<NoticeNumber> = items.iter().map(|item| item.notice.number).collect();
+    let target = match state.store().push_target(&agent).await {
+        Ok(Some(target)) => target,
+        Ok(None) => {
+            settle(&state, &agent, &numbers, PushSettled::Done).await;
+            return true;
+        }
+        Err(error) => {
+            tracing::warn!(%agent, %error, "can't read the push target; the notices stay in the inbox");
+            return false;
+        }
+    };
+    let outcome = pusher
+        .push(state.metrics(), &agent, &target, &items, now)
+        .await;
+    let went = matches!(outcome, Outcome::Ok | Outcome::Filtered);
+    let settled = if went {
+        PushSettled::Done
+    } else {
+        PushSettled::Failed
+    };
+    settle(&state, &agent, &numbers, settled).await;
+    went
+}
+
+/// Pushes one recipient's queue: those in memory first, as one push, then those left owed
+/// in the store, read back and pushed a page of [`HOLD`] at a time, in order. A push that
+/// doesn't go (failed, timed out, paused) ends it, as a failed push isn't tried again while
+/// `musterd` runs: the notices not pushed stay owed, in the inbox, for the next start.
+async fn push_queue<S: Store + 'static>(
+    state: AppState<S>,
+    pusher: Arc<Pusher>,
+    agent: AgentId,
+    queue: Queue,
+    now: Timestamp,
+) {
+    let Queue { items, spilled } = queue;
+    let went = items.is_empty()
+        || push_one(
+            state.clone(),
+            Arc::clone(&pusher),
+            agent.clone(),
+            items,
+            now,
+        )
+        .await;
+    match spilled {
+        Some(spilled) if went => read_back(&state, &pusher, &agent, spilled).await,
+        Some(spilled) => tracing::warn!(
+            %agent,
+            first = spilled.first.get(),
+            last = spilled.last.get(),
+            "a push didn't go; the notices after it stay owed for the next start"
+        ),
+        None => {}
+    }
+}
+
+/// Reads back `agent`'s notices left owed in the store, `spill`, a page of [`HOLD`] at a time,
+/// and pushes each page; it stops at a push that doesn't go, or a read that fails
+/// [`RETRY_READS`] times, and leaves the rest owed for the next start.
+async fn read_back<S: Store + 'static>(
+    state: &AppState<S>,
+    pusher: &Arc<Pusher>,
+    agent: &AgentId,
+    spill: Spill,
+) {
+    let limit = u32::try_from(HOLD)
+        .ok()
+        .and_then(NonZeroU32::new)
+        .unwrap_or(RETRY_PAGE);
+    let mut after = NoticeNumber::new(spill.first.get().saturating_sub(1));
+    loop {
+        let Some(page) = read_owed(state, agent, after, limit).await else {
+            return;
+        };
+        let read = page.len();
+        let mine: Vec<Notice> = page
+            .into_iter()
+            .map(|owed| owed.notice)
+            .take_while(|notice| notice.agent == *agent && notice.number <= spill.last)
+            .collect();
+        let Some(last) = mine.last().map(|notice| notice.number) else {
+            return;
+        };
+        let more = mine.len() == read && read >= HOLD && last < spill.last;
+        after = last;
+        let mut items = Vec::with_capacity(mine.len());
+        for notice in mine {
+            let on = blocked_on(state.store(), &notice).await;
+            items.push(Outgoing {
+                urgent: urgent(&notice, on),
+                notice,
+            });
+        }
+        let went = push_one(
+            state.clone(),
+            Arc::clone(pusher),
+            agent.clone(),
+            items,
+            state.now(),
+        )
+        .await;
+        if !went && more {
+            tracing::warn!(
+                %agent,
+                after = last.get(),
+                last = spill.last.get(),
+                "a push didn't go; the notices after it stay owed for the next start"
+            );
+        }
+        if !went || !more {
+            return;
+        }
+    }
+}
+
+/// A page of `agent`'s owed pushes after `after`, tried [`RETRY_READS`] times a poll apart;
+/// none when every try failed, each counted for `muster doctor`.
+async fn read_owed<S: Store>(
+    state: &AppState<S>,
+    agent: &AgentId,
+    after: NoticeNumber,
+    limit: NonZeroU32,
+) -> Option<Vec<PendingPush>> {
+    let mut tried = 0;
+    loop {
+        match state
+            .store()
+            .pending_pushes(Some((agent.clone(), after)), limit)
+            .await
+        {
+            Ok(page) => return Some(page),
+            Err(error) => {
+                state
+                    .notices()
+                    .owed_read_failures
+                    .fetch_add(1, Ordering::Relaxed);
+                tried += 1;
+                if tried >= RETRY_READS {
+                    tracing::warn!(%agent, %error, "can't read back the owed pushes; they wait for the next start");
+                    return None;
+                }
+                tracing::warn!(%agent, %error, "can't read back the owed pushes; trying again");
+                tokio::time::sleep(POLL).await;
+            }
+        }
+    }
 }
 
 /// Records how a push ended; a store that can't leaves it owed, to be pushed again at the
