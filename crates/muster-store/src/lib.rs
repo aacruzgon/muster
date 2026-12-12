@@ -1256,6 +1256,12 @@ pub trait Store: Send + Sync {
         &self,
         next: NoticeNumber,
     ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// The number the next notice will be given, `counter:notices`: [`NoticeNumber::FIRST`]
+    /// when none has been given. Every notice written before this read is numbered below
+    /// it, and every one written after at or above it, whatever the clock says: the
+    /// notifier reads it as it starts, to tell the owed pushes made before the start from
+    /// those it makes itself (docs/notices.md, "Delivery guarantees").
+    fn notice_counter(&self) -> impl Future<Output = StoreResult<NoticeNumber>> + Send;
     /// A page of an agent's inbox: its notices numbered after [`InboxQuery::after`], or
     /// after its read position, oldest first, at most [`InboxQuery::limit`], with its
     /// read position and whether more follow. An agent with no notices, or none the store
