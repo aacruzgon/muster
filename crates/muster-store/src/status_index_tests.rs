@@ -255,7 +255,7 @@ fn project_candidate_pages_match_the_status_in_queries() {
             .await
             .unwrap();
         let report = migrate::migrate(&admin).await.unwrap();
-        assert_eq!(report.after, SchemaVersion(6));
+        assert_eq!(report.after, SchemaVersion(7));
         server.sql(SEED_CANDIDATES).await.unwrap();
         server.sql(CLOSE_OLD_TASKS).await.unwrap();
         let editor = Connection::open(&as_user(&server, server.musterd().unwrap()))

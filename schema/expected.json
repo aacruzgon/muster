@@ -18,6 +18,7 @@
       "duplicates": "DEFINE TABLE duplicates TYPE RELATION IN task OUT task ENFORCED SCHEMAFULL PERMISSIONS NONE",
       "event": "DEFINE TABLE event TYPE NORMAL SCHEMAFULL CHANGEFEED 4w2d PERMISSIONS NONE",
       "event_archive": "DEFINE TABLE event_archive TYPE NORMAL SCHEMAFULL PERMISSIONS NONE",
+      "machine_sample": "DEFINE TABLE machine_sample TYPE NORMAL SCHEMAFULL PERMISSIONS NONE",
       "note": "DEFINE TABLE note TYPE NORMAL SCHEMAFULL PERMISSIONS NONE",
       "notice": "DEFINE TABLE notice TYPE NORMAL SCHEMAFULL PERMISSIONS NONE",
       "parent_of": "DEFINE TABLE parent_of TYPE RELATION IN task OUT task ENFORCED SCHEMAFULL PERMISSIONS NONE",
@@ -103,6 +104,33 @@
         "cutoff": "DEFINE FIELD cutoff ON event_archive TYPE datetime PERMISSIONS FULL"
       },
       "indexes": {},
+      "tables": {}
+    },
+    "machine_sample": {
+      "events": {},
+      "fields": {
+        "at": "DEFINE FIELD at ON machine_sample TYPE datetime PERMISSIONS FULL",
+        "cpu_pressure": "DEFINE FIELD cpu_pressure ON machine_sample TYPE none | float ASSERT $value = NONE OR $value >= 0 AND $value <= 100 PERMISSIONS FULL",
+        "cpus": "DEFINE FIELD cpus ON machine_sample TYPE int ASSERT $value >= 1 PERMISSIONS FULL",
+        "disk_free_mib": "DEFINE FIELD disk_free_mib ON machine_sample TYPE int ASSERT $value >= 0 PERMISSIONS FULL",
+        "disk_total_mib": "DEFINE FIELD disk_total_mib ON machine_sample TYPE int ASSERT $value >= 0 PERMISSIONS FULL",
+        "gpus": "DEFINE FIELD gpus ON machine_sample TYPE array<object> DEFAULT [] PERMISSIONS FULL",
+        "gpus.*": "DEFINE FIELD gpus.* ON machine_sample TYPE object PERMISSIONS FULL",
+        "gpus.*.busy_percent": "DEFINE FIELD gpus.*.busy_percent ON machine_sample TYPE int ASSERT $value >= 0 AND $value <= 100 PERMISSIONS FULL",
+        "gpus.*.memory_total_mib": "DEFINE FIELD gpus.*.memory_total_mib ON machine_sample TYPE int ASSERT $value >= 0 PERMISSIONS FULL",
+        "gpus.*.memory_used_mib": "DEFINE FIELD gpus.*.memory_used_mib ON machine_sample TYPE int ASSERT $value >= 0 PERMISSIONS FULL",
+        "load": "DEFINE FIELD load ON machine_sample TYPE float ASSERT $value >= 0 PERMISSIONS FULL",
+        "machine": "DEFINE FIELD machine ON machine_sample TYPE string PERMISSIONS FULL",
+        "memory_available_mib": "DEFINE FIELD memory_available_mib ON machine_sample TYPE int ASSERT $value >= 0 PERMISSIONS FULL",
+        "memory_level": "DEFINE FIELD memory_level ON machine_sample TYPE none | 'normal' | 'warn' | 'critical' PERMISSIONS FULL",
+        "memory_pressure": "DEFINE FIELD memory_pressure ON machine_sample TYPE none | float ASSERT $value = NONE OR $value >= 0 AND $value <= 100 PERMISSIONS FULL",
+        "memory_total_mib": "DEFINE FIELD memory_total_mib ON machine_sample TYPE int ASSERT $value >= 0 PERMISSIONS FULL",
+        "swap_total_mib": "DEFINE FIELD swap_total_mib ON machine_sample TYPE int ASSERT $value >= 0 PERMISSIONS FULL",
+        "swap_used_mib": "DEFINE FIELD swap_used_mib ON machine_sample TYPE int ASSERT $value >= 0 PERMISSIONS FULL"
+      },
+      "indexes": {
+        "machine_sample_age": "DEFINE INDEX machine_sample_age ON machine_sample FIELDS at"
+      },
       "tables": {}
     },
     "note": {
