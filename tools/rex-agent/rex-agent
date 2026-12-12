@@ -4213,8 +4213,11 @@ def codex_extra_roots(d, meta, cargs):
     # rex-agent's writing (the repository may track them) is the repository's: left alone.
     if os.path.islink(dot) or names - {"config.toml", ".gitignore"} or not ign_ours \
             or ("config.toml" in names and not ours):
-        msg = "%s/.codex isn't rex-agent's: no extra writable roots for this Codex worker" % wt
-        print("rex-agent: %s" % msg, file=sys.stderr)
+        # A warning on stderr too, at spawn and at resume: the orchestrator sees that this
+        # worker can't commit or write its share folder before it finds out from the worker.
+        msg = ("%s/.codex isn't rex-agent's (the repository's own?): this Codex worker gets no "
+               "extra writable folders, so it can't commit or write its share folder" % wt)
+        print("rex-agent: warning: %s" % msg, file=sys.stderr)
         with open(os.path.join(d, "events.log"), "a") as f:
             f.write("%s spawn %s\n" % (time.strftime("%H:%M:%S"), msg[:300]))
         return False

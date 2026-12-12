@@ -9,8 +9,10 @@ the spawn is stopped where it would open a pane. The script is loaded as a modul
 REX_AGENT_HOME in a temporary folder."""
 
 import argparse
+import contextlib
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 import subprocess
@@ -291,6 +293,30 @@ class SpawnTest(Base):
                           worktree=wt)
         self.assertEqual(args[4:6], NET)
         self.assertEqual(args[-5:-1], ["-s", "danger-full-access", "-a", "on-request"])
+
+    def test_a_repo_that_tracks_codex_gets_a_warning_at_spawn(self):
+        # The orchestrator must see it at once, not only in the worker's events.log.
+        repo, _ = self.worktree()
+        os.makedirs(os.path.join(repo, ".codex"))
+        with open(os.path.join(repo, ".codex", "config.toml"), "w") as f:
+            f.write("model = \"x\"\n")
+        self.git(repo, "add", ".codex/config.toml")
+        self.git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q",
+                 "--no-gpg-sign", "-m", "codex config")
+        wt = os.path.join(self.tmp.name, "wt-own")
+        self.git(repo, "worktree", "add", "-q", wt, "-b", "own")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            args = self.spawn("s5", wt, worktree=wt)
+        warnings = [ln for ln in err.getvalue().splitlines() if "warning" in ln]
+        self.assertEqual(len(warnings), 1, err.getvalue())
+        self.assertTrue(warnings[0].startswith("rex-agent: warning: %s/.codex isn't rex-agent's"
+                                               % wt), warnings[0])
+        self.assertIn("can't commit", warnings[0])
+        # The repository's file is untouched, and the worker is told its share is read-only.
+        self.assertEqual(self.config(wt), "model = \"x\"\n")
+        self.assertEqual(self.git(wt, "status", "--porcelain"), "")
+        self.assertIn("read-only for you in this sandbox", args[-1])
 
     def test_outside_a_worktree_the_share_is_read_only_under_remote(self):
         cwd = os.path.join(self.tmp.name, "plain")
