@@ -1313,6 +1313,112 @@ async fn a_hanging_push_holds_back_no_other_recipients_pushes() {
     assert_eq!(Some(cursor), newest.next());
 }
 
+/// A stop while one recipient's push hangs, with its next notices held behind it, leaves
+/// owed only that recipient's notices: the next start pushes them again, once, in order,
+/// and repeats nothing to the recipient whose pushes had ended (#219).
+#[tokio::test]
+async fn a_stop_while_a_push_hangs_repeats_only_that_recipients_owed_pushes() {
+    let mut fx = Fx::new().await;
+    with_cursor(&fx);
+    fx.state.notices().set_push_timeout(Duration::from_secs(30));
+    let log = rex_logging_pushes(&fx, "mac:slow");
+    let slow = fx.task().await;
+    let _ = fx.claim("mac:slow", &slow).await;
+    fx.push_to_rex("mac:slow").await;
+    let fast = fx.task().await;
+    let _ = fx.claim("mac:fast", &fast).await;
+    fx.push_to_rex("mac:fast").await;
+    fx.start();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let notes = 8;
+    for _ in 0..notes {
+        fx.note("mac:orch", &slow).await;
+        fx.note("mac:orch", &fast).await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(2_000)).await;
+    let to = |pushes: &[(String, Vec<String>)], who: &str| -> Vec<Vec<String>> {
+        pushes
+            .iter()
+            .filter(|(w, _)| w == who)
+            .map(|(_, n)| n.clone())
+            .collect()
+    };
+    let first = pushes_in(&log);
+    assert_eq!(to(&first, "mac:fast").concat().len(), notes, "{first:?}");
+    assert_eq!(to(&first, "mac:slow").len(), 1, "{first:?}");
+    assert!(
+        to(&first, "mac:slow")[0].len() < notes,
+        "some of mac:slow's notices are held behind its push: {first:?}"
+    );
+    fx.stop().await;
+    let slow_inbox: Vec<u64> = fx
+        .inbox("mac:slow")
+        .await
+        .iter()
+        .map(|n| n.number.get())
+        .collect();
+    assert_eq!(slow_inbox.len(), notes);
+    let mut owed = fx.owed().await;
+    owed.sort();
+    let want: Vec<(String, u64, u32)> = slow_inbox
+        .iter()
+        .map(|n| ("mac:slow".to_owned(), *n, 0))
+        .collect();
+    assert_eq!(owed, want, "only mac:slow's notices are owed");
+
+    // Started again, on a clock past the notices' (the retry takes those made before it).
+    fx.clock.advance(SignedDuration::from_secs(1)).unwrap();
+    fx.start();
+    assert_eq!(fx.wait_owed(&[]).await, []);
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    let all = pushes_in(&log);
+    let again = &all[first.len()..];
+    let in_order: Vec<String> = slow_inbox
+        .iter()
+        .map(|n| format!("[muster #{n}]"))
+        .collect();
+    assert_eq!(to(again, "mac:fast"), Vec::<Vec<String>>::new(), "{all:?}");
+    assert_eq!(to(again, "mac:slow"), [in_order], "{all:?}");
+    assert_eq!(fx.inbox("mac:fast").await.len(), notes);
+    assert_eq!(fx.inbox("mac:slow").await.len(), notes);
+}
+
+/// The cursor passes a batch only once every push of it and of the batches before it has
+/// ended, whatever order they end in; a push that carries held notices of several batches
+/// counts toward each.
+#[test]
+fn the_cursor_passes_only_batches_whose_pushes_and_all_before_have_ended() {
+    let stamp = |n: u64| Some(Versionstamp::from_raw(n));
+    let mut pushes = super::Pushes::default();
+    let first = pushes.started(stamp(10), 2);
+    let second = pushes.started(stamp(20), 2);
+    let third = pushes.started(stamp(30), 1);
+    // The second batch's pushes end first: the first batch still holds the cursor.
+    pushes.ended(&[second]);
+    pushes.ended(&[second]);
+    assert_eq!(pushes.passed(), None);
+    pushes.ended(&[first]);
+    assert_eq!(pushes.passed(), None);
+    assert!(!pushes.is_idle());
+    // One push carried the first batch's last recipient and its held third batch.
+    pushes.ended(&[first, third]);
+    assert_eq!(pushes.passed(), stamp(30));
+    assert!(pushes.is_idle());
+    assert_eq!(pushes.passed(), None);
+}
+
+/// A push that panics still names its run, so it frees its recipient and counts toward its
+/// batches; otherwise the cursor would stop for good.
+#[tokio::test]
+async fn a_push_that_panics_still_ends_its_run() {
+    let mut running = tokio::task::JoinSet::new();
+    let run = running.spawn(async { panic!("a push that panics") }).id();
+    let done = running.join_next_with_id().await.unwrap();
+    assert!(done.is_err());
+    assert_eq!(super::ended(done), run);
+}
+
 // ---- A backlog ----------------------------------------------------------------------
 
 impl Fx {
