@@ -5,10 +5,11 @@
 //! set it bounds to the overlap. It reads one page ([`PAGE`]) at a time and handles it
 //! before it reads the next: while a backlog lasts it reads the next page at once, past the
 //! last full page, between its other work (the submitted notices, the pushes that end, the
-//! cursor), and it goes back to the overlap once a page comes back short. What it holds is
-//! one page of change sets and the notices waiting for their push, never the feed from the
-//! overlap to the end, which after a burst of writes ran to gigabytes (#236). For each new
-//! change set it works out who is told
+//! cursor), and it goes back to the overlap once a page comes back short, or at a poll once
+//! it reads within the overlap of the clock, where a commit may still become visible behind
+//! it. What it holds is one page of change sets and the notices waiting for their push,
+//! never the feed from the overlap to the end, which after a burst of writes ran to
+//! gigabytes (#236). For each new change set it works out who is told
 //! ([`muster_core::event_notices`]: the holder of the claim each commit began with, and the
 //! subscribers), and which tasks it left ready, and writes the notices into the inboxes
 //! ([`Store::write_notices`], at most [`WRITE_BATCH`] a transaction, each written once). The
@@ -557,9 +558,21 @@ impl<S: Store + 'static> Notifier<S> {
         Ok(())
     }
 
-    /// One poll: a page of the feed and the deferral scan.
+    /// One poll: a page of the feed and the deferral scan. A catch-up within the overlap of
+    /// the clock goes back to the overlap here, as every poll of ADR 0004 does: a commit
+    /// that a full page passed before it was visible is at most the stamp-to-visible time
+    /// behind the head, so only a catch-up that reads further back than the overlap reads
+    /// nothing that can still appear. Without this, a burst that keeps every page full from
+    /// its start would carry the catch-up past such a commit for good.
     async fn poll(&mut self) -> StoreResult<()> {
         let now = self.state.now();
+        let settled = Versionstamp::at(now).map(|head| head.saturating_sub(OVERLAP));
+        if self
+            .catching_up
+            .is_some_and(|next| settled.is_none_or(|settled| next > settled))
+        {
+            self.catching_up = None;
+        }
         self.read_page(now).await?;
         self.deferral_scan(now).await
     }

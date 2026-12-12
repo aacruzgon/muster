@@ -49,6 +49,14 @@ pub(crate) struct Hooked {
     read_delay: Mutex<Duration>,
     /// When each read of the feed ended, with the change sets it returned.
     reads: Mutex<Vec<(std::time::Instant, usize)>>,
+    /// How long each read of the subscriptions takes at least: the notifier reads them once
+    /// for each page with new change sets.
+    subscriptions_delay: Mutex<Duration>,
+    /// A change set that isn't visible yet: reads leave it out until one returns a full page
+    /// past it, and it is visible from then on, as a commit that finished late would be.
+    hidden: Mutex<Option<Versionstamp>>,
+    /// Whether a full page passed the hidden change set.
+    passed_hidden: std::sync::atomic::AtomicBool,
 }
 
 /// A read of the feed, with the change sets it returned, or a write of notices.
@@ -78,6 +86,9 @@ impl Hooked {
             feed_calls: Mutex::new(Vec::new()),
             read_delay: Mutex::new(Duration::ZERO),
             reads: Mutex::new(Vec::new()),
+            subscriptions_delay: Mutex::new(Duration::ZERO),
+            hidden: Mutex::new(None),
+            passed_hidden: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -277,7 +288,23 @@ impl Store for Hooked {
         if !delay.is_zero() {
             tokio::time::sleep(delay).await;
         }
-        let page = self.inner.changes_since(since, limit).await?;
+        let hidden = *self.hidden.lock().unwrap_or_else(PoisonError::into_inner);
+        let page = match hidden {
+            Some(hidden) if since <= hidden => {
+                let more = limit.checked_add(1).unwrap_or(limit);
+                let mut page = self.inner.changes_since(since, more).await?;
+                page.retain(|set| set.versionstamp != hidden);
+                page.truncate(usize::try_from(limit.get()).unwrap_or(usize::MAX));
+                let full = page.len() == usize::try_from(limit.get()).unwrap_or(usize::MAX);
+                if full && page.last().is_some_and(|set| set.versionstamp > hidden) {
+                    *self.hidden.lock().unwrap_or_else(PoisonError::into_inner) = None;
+                    self.passed_hidden
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                page
+            }
+            _ => self.inner.changes_since(since, limit).await?,
+        };
         self.record(FeedCall::Read(page.len()));
         self.reads
             .lock()
@@ -340,6 +367,13 @@ impl Store for Hooked {
         self.inner.unsubscribe(ctx, agent, project, respond).await
     }
     async fn subscriptions(&self, now: Timestamp) -> StoreResult<Vec<Subscription>> {
+        let delay = *self
+            .subscriptions_delay
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
         self.inner.subscriptions(now).await
     }
     async fn write_notices(&self, notices: Vec<NewNotice>) -> StoreResult<Vec<Notice>> {
@@ -1280,6 +1314,80 @@ async fn a_hanging_push_holds_the_catch_up_back_and_the_poll_reads_on() {
     assert!(
         sizes.iter().all(|size| *size <= bound),
         "a push took more than {bound} notices: {sizes:?}"
+    );
+}
+
+/// A commit that becomes visible only after a full page has passed it, at the head of a
+/// burst the notifier can't keep up with, is still told (ADR 0004's overlap): the catch-up
+/// follows a full page past the overlap only while it reads further back than the overlap
+/// from the clock, so near the head the poll still goes back to the overlap and finds it.
+#[tokio::test]
+async fn a_commit_visible_late_at_the_head_of_a_burst_is_still_told() {
+    let mut fx = Fx::new().await;
+    with_cursor(&fx);
+    // A page with new change sets takes 300 ms to handle: about 330 change sets a second,
+    // slower than the burst, so every page the notifier reads in it is full.
+    *fx.store
+        .subscriptions_delay
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Duration::from_millis(300);
+    let mut tasks = Vec::new();
+    for _ in 0..20 {
+        let task = fx.task().await;
+        let _ = fx.claim("mac:w1", &task).await;
+        tasks.push(task);
+    }
+    fx.start();
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    // The burst: 50 notes each 100 ms for 7 s, on a clock that keeps pace with real time.
+    // The 30th note's commit becomes visible only once a full page has passed it.
+    let real = tokio::time::Instant::now();
+    let clock = fx.clock.now();
+    let mut notes = 0;
+    for block in 1..=70_u32 {
+        for _ in 0..50 {
+            fx.note("mac:orch", &tasks[notes % tasks.len()]).await;
+            notes += 1;
+            if notes == 30 {
+                let since = Versionstamp::at(clock).unwrap();
+                let sets = fx
+                    .mem
+                    .changes_since(since, NonZeroU32::new(1000).unwrap())
+                    .await
+                    .unwrap();
+                *fx.store
+                    .hidden
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) =
+                    Some(sets.last().unwrap().versionstamp);
+            }
+        }
+        let elapsed = Duration::from_millis(100) * block;
+        let due = clock + SignedDuration::try_from(elapsed).unwrap();
+        if fx.clock.now() < due {
+            fx.clock.set(due);
+        }
+        tokio::time::sleep_until(real + elapsed).await;
+    }
+    let mut told = Vec::new();
+    for _ in 0..600 {
+        told = fx.whole_inbox("mac:w1").await;
+        if told.len() >= notes {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        fx.store
+            .passed_hidden
+            .load(std::sync::atomic::Ordering::SeqCst),
+        "a full page passed the commit before it was visible"
+    );
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    let told = fx.whole_inbox("mac:w1").await.len().max(told.len());
+    assert_eq!(
+        told, notes,
+        "every note told, the late one too, and none twice"
     );
 }
 
