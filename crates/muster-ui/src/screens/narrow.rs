@@ -5,13 +5,14 @@
 use muster_api::CheckLevel;
 use ratatui_core::layout::Rect;
 
+use super::machines::{self, Form as MachineForm};
 use super::overview::UNREAD;
 use super::{
     Screen, calm_head, check_mark, chip, failing_lines, health_words, key_row, liveness, not_yet,
     push_words, responder_words, section, unread_words,
 };
 use crate::canvas::{Canvas, Pen, Pixels, Target};
-use crate::graphic::{Graphic, Tone};
+use crate::graphic::{Axis, Graphic, Tone};
 use crate::model::{Attention, ComingKind, Display, Freshness, LEASE, Model, Strip, short};
 use crate::theme::Ink;
 
@@ -39,12 +40,22 @@ pub(super) fn draw(m: &Model<'_>, c: &mut Canvas) {
     let mut y = stale(m, c, col, 3);
     y = needs_you(m, c, col, y);
     y = agents(m, c, col, y);
+    y = machine_rows(m, c, col, y);
     y = horizon(m, c, col, y);
     y = vitals(m, c, col, y);
     y = watching(m, c, col, y);
     since_you_left(m, c, col, y);
     board(m, c, col, y + 3);
     key_row(c, Screen::Narrow);
+}
+
+/// The machines, two rows each, and the gap under them; nothing where the server has no
+/// list to give.
+fn machine_rows(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16) -> u16 {
+    if machines::column_rows(m, MachineForm::Short) == 0 {
+        return y;
+    }
+    machines::column(m, c, col.x, y, col.room, MachineForm::Short) + 1
 }
 
 /// The tab row and the attention line, folded into two short rows.
@@ -373,6 +384,7 @@ fn vitals(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16) -> u16 {
                 // Too small for a label: the line beside it says the limit.
                 label: None,
                 tone: if over { Tone::Warn } else { Tone::Calm },
+                axis: Axis::Samples,
             },
         );
         if let Some(val) = value {
