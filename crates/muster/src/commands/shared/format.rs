@@ -15,7 +15,7 @@ use muster_api::{
     ActorView, ClaimResponse, HistoryView, LinkView, NoteView, ProjectView, RenewResponse,
     RepoView, SearchHitView, ServerStatus, TaskDetail, TaskView,
 };
-use muster_core::{ClaimMode, RenewMode, Repeat, SearchField, TaskId};
+use muster_core::{ClaimEnd, ClaimMode, RenewMode, Repeat, SearchField, Status, TaskId};
 
 /// The longest status name, `in_progress`, so lists line up.
 const STATUS_WIDTH: usize = 11;
@@ -131,13 +131,21 @@ pub fn detail(out: &mut dyn Write, d: &TaskDetail) -> io::Result<()> {
         t.created_at, t.updated_at
     )?;
     if let Some(last) = &t.last_claim {
-        writeln!(
+        write!(
             out,
-            "  last claim  {} (epoch {}), {}",
+            "  last claim  {} (epoch {})",
             last.agent,
-            last.epoch.get(),
-            serde_text(&last.ended)
+            last.epoch.get()
         )?;
+        // `ClaimEnd::Released` means only that the token can't be revived, including
+        // when the claim ended by a close or block; showing ", released" on a closed or
+        // blocked task reads as if it returned to ready.
+        let show_end = last.ended != ClaimEnd::Released
+            || !matches!(t.status.known(), Some(Status::Closed | Status::Blocked));
+        if show_end {
+            write!(out, ", {}", serde_text(&last.ended))?;
+        }
+        writeln!(out)?;
     }
     section(out, "", &t.body)?;
     list_section(out, "acceptance", &t.acceptance)?;
@@ -410,5 +418,43 @@ mod tests {
             taken.ends_with(&format!("token: {}\n", "c".repeat(64))),
             "{taken}"
         );
+    }
+
+    #[test]
+    fn closed_and_blocked_tasks_omit_released_on_last_claim() {
+        let show = |status: &str, ended: &str| {
+            let json = serde_json::json!({
+                "task": {
+                    "schema": "muster.task/1", "id": "uwb-1", "title": "Fix it", "body": "",
+                    "kind": "task", "priority": 2, "status": status, "labels": [],
+                    "acceptance": [], "files": [], "claim_epoch": 1, "rev": 2,
+                    "last_claim": {"agent": "mac:w-1", "epoch": 1, "ended": ended},
+                    "created_at": "2026-11-24T00:00:00Z", "updated_at": "2026-11-24T00:00:00Z"
+                },
+                "links": []
+            });
+            let d: TaskDetail = serde_json::from_value(json).unwrap();
+            text(|o| detail(o, &d))
+        };
+
+        for status in ["closed", "blocked"] {
+            let shown = show(status, "released");
+            assert!(
+                shown.contains("  last claim  mac:w-1 (epoch 1)\n"),
+                "{status}: {shown}"
+            );
+            assert!(!shown.contains(", released"), "{status}: {shown}");
+        }
+        for (status, ended) in [
+            ("open", "released"),
+            ("open", "expired"),
+            ("in_progress", "released"),
+            ("in_progress", "expired"),
+            ("closed", "expired"),
+        ] {
+            let shown = show(status, ended);
+            let want = format!("  last claim  mac:w-1 (epoch 1), {ended}\n");
+            assert!(shown.contains(&want), "{status}/{ended}: {shown}");
+        }
     }
 }

@@ -38,8 +38,16 @@
 # refuse unless this script wrote ~/.config/muster (the marker file .install-local-mac), so
 # they never remove another install's configuration.
 #
-# For a test in a scratch home, set HOME, and MUSTER_LABEL_PREFIX, MUSTER_PORT and
-# MUSTER_SURREAL_PORT to labels and ports nothing else uses.
+# For a second instance or a test in a scratch home (for example beside an existing
+# ~/.config/muster client), set HOME to the scratch directory and set MUSTER_LABEL_PREFIX,
+# MUSTER_PORT and MUSTER_SURREAL_PORT to labels and ports nothing else uses. The script
+# keeps RUSTUP_HOME and CARGO_HOME from your real home when building, or you can build
+# first with your real HOME and pass --bin-dir DIR. LaunchAgents written to a scratch home
+# run until logout and are not loaded at login. To reach the second instance from a normal
+# shell, set XDG_CONFIG_HOME=<scratch>/.config (the script itself refuses XDG_CONFIG_HOME
+# while installing); note that XDG_CONFIG_HOME also moves gh's config (keep yours with
+# GH_CONFIG_DIR=~/.config/gh) and git's ~/.config/git (config, ignore, attributes). Pass the
+# same HOME and MUSTER_LABEL_PREFIX to --uninstall [--purge].
 set -euo pipefail
 
 SURREAL_VERSION="4.0.1"
@@ -189,6 +197,32 @@ fi
 if [[ "$HOME" =~ [\'\"\\\$\`\|\&\<\>\#\?%] || "$HOME" == *$'\n'* ]]; then
   die "HOME ($HOME) holds a character this install can't write into its files: one of ' \" \\ \$ \` | & < > # ? %"
 fi
+# The user's real home from the account database, even when HOME is overridden for a
+# scratch install.
+real_home() {
+  local user home=""
+  user="$(id -un)"
+  if [[ "$user" =~ ^[A-Za-z0-9._-]+$ ]]; then
+    eval "home=~$user"
+  fi
+  if [[ "$home" == /* ]]; then
+    printf '%s' "$home"
+  fi
+}
+# A directory's device and inode, so the same home compares equal however it is spelled:
+# through a symlink, with `.` or `..`, or in another letter case (APFS ignores case).
+dir_id() {
+  if [[ -d "$1" ]]; then
+    stat -L -f '%d:%i' "$1" 2>/dev/null || printf '%s' "${1%/}"
+  else
+    printf '%s' "${1%/}"
+  fi
+}
+REAL_HOME="$(real_home)"
+SCRATCH_HOME=0
+if [[ -n "$REAL_HOME" && "$(dir_id "$HOME")" != "$(dir_id "$REAL_HOME")" ]]; then
+  SCRATCH_HOME=1
+fi
 ((DRY_RUN)) && echo "Dry run: nothing is changed."
 
 # ----------------------------------------------------------------------------- uninstall
@@ -239,12 +273,32 @@ done
 
 say "1. muster, musterd and muster-ui in $BIN"
 if [[ -z "$BIN_DIR" ]]; then
-  command -v cargo >/dev/null ||
+  build_rustup="${RUSTUP_HOME:-}"
+  build_cargo="${CARGO_HOME:-}"
+  build_path="$PATH"
+  if ((SCRATCH_HOME)); then
+    # With HOME moved, rustup and cargo would look inside the scratch home for their
+    # toolchains and cache; keep the real home's unless the caller already set them.
+    if [[ -z "$build_rustup" && -d "$REAL_HOME/.rustup" ]]; then
+      build_rustup="$REAL_HOME/.rustup"
+    fi
+    if [[ -z "$build_cargo" && -d "$REAL_HOME/.cargo" ]]; then
+      build_cargo="$REAL_HOME/.cargo"
+    fi
+    if ! PATH="$build_path" command -v cargo >/dev/null && [[ -x "${build_cargo:-$REAL_HOME/.cargo}/bin/cargo" ]]; then
+      build_path="${build_cargo:-$REAL_HOME/.cargo}/bin:$build_path"
+    fi
+  fi
+  PATH="$build_path" command -v cargo >/dev/null ||
     die "no cargo: install Rust with rustup (https://rustup.rs), open a new shell, and run this again"
   if ((DRY_RUN)); then
     note "[dry run] cargo build --release --locked -p muster -p musterd -p muster-ui"
   else
-    (cd "$REPO" && cargo build --release --locked -p muster -p musterd -p muster-ui)
+    (
+      if [[ -n "$build_rustup" ]]; then export RUSTUP_HOME="$build_rustup"; fi
+      if [[ -n "$build_cargo" ]]; then export CARGO_HOME="$build_cargo"; fi
+      cd "$REPO" && PATH="$build_path" cargo build --release --locked -p muster -p musterd -p muster-ui
+    )
   fi
   BIN_DIR="${CARGO_TARGET_DIR:-$REPO/target}/release"
 fi
@@ -360,7 +414,15 @@ if [[ -s "$CONF/token" ]]; then
 elif ((DRY_RUN)); then
   note "[dry run] musterd admin token rotate $MACHINE > $CONF/token (mode 600)"
 else
-  (umask 077 && admin token rotate "$MACHINE" >"$CONF/token.new")
+  err="$(mktemp)"
+  rc=0
+  (umask 077 && admin token rotate "$MACHINE" >"$CONF/token.new" 2>"$err") || rc=$?
+  if ((rc)); then
+    cat "$err" >&2
+    rm -f "$err" "$CONF/token.new"
+    exit "$rc"
+  fi
+  rm -f "$err"
   mv "$CONF/token.new" "$CONF/token"
   note "+ musterd admin token rotate $MACHINE: the token is in $CONF/token (mode 600)"
 fi
@@ -389,7 +451,7 @@ elif [[ -d "$HOME/.claude" ]]; then
   change mkdir -p "$(dirname "$SKILL_LINK")"
   change ln -s "$REPO/.claude/skills/muster" "$SKILL_LINK"
 else
-  note "no ~/.claude (Claude Code isn't set up): skipped. Later: ln -s $REPO/.claude/skills/muster $SKILL_LINK"
+  note "no $HOME/.claude (Claude Code isn't set up): skipped. Later: ln -s $REPO/.claude/skills/muster $SKILL_LINK"
 fi
 
 say "9. checks"
@@ -401,10 +463,21 @@ else
   "$BIN/muster" doctor || note "muster doctor reported a problem: read it above"
 fi
 
-say "Done. Muster runs on this Mac and starts at login."
-case ":$PATH:" in
-  *":$BIN:"*) ;;
-  *) note "$BIN isn't on your PATH: add  export PATH=\"\$HOME/.local/bin:\$PATH\"  to ~/.zshrc" ;;
-esac
-note "Next: muster project add demo --name Demo   (docs/quickstart-macos.md)"
-note "Logs: $LOGS. Stop everything: bash $0 --uninstall"
+if ((SCRATCH_HOME)); then
+  say "Done. Muster runs on this Mac until logout (plists in $AGENTS aren't loaded at login)."
+  note "Clients: set XDG_CONFIG_HOME=$HOME/.config (also moves gh and git config: set GH_CONFIG_DIR=$REAL_HOME/.config/gh for gh)"
+  case ":$PATH:" in
+    *":$BIN:"*) ;;
+    *) note "$BIN isn't on your PATH: call $BIN/muster or prepend it to PATH" ;;
+  esac
+  note "Next: XDG_CONFIG_HOME=$HOME/.config $BIN/muster project add demo --name Demo   (docs/quickstart-macos.md)"
+  note "Logs: $LOGS. Stop everything with the same HOME and MUSTER_LABEL_PREFIX: bash $0 --uninstall"
+else
+  say "Done. Muster runs on this Mac and starts at login."
+  case ":$PATH:" in
+    *":$BIN:"*) ;;
+    *) note "$BIN isn't on your PATH: add  export PATH=\"\$HOME/.local/bin:\$PATH\"  to ~/.zshrc" ;;
+  esac
+  note "Next: muster project add demo --name Demo   (docs/quickstart-macos.md)"
+  note "Logs: $LOGS. Stop everything: bash $0 --uninstall"
+fi
