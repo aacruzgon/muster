@@ -290,7 +290,7 @@ DEFINE INDEX machine_sample_age ON machine_sample FIELDS at;
 ```
 
 - Numbers only: no field holds a process name, a command line or any text but the machine's name and the macOS level.
-- Kept six hours (`muster_core::MachineSample::RETENTION`): the cleanup deletes older samples by `machine_sample_age`, beside the `request` rows and notices, and `GET /v1/machines` lists none older. One a minute from each machine is 360 rows a machine, a few hundred kilobytes.
+- Kept six hours (`muster_core::MachineSample::RETENTION`): the cleanup deletes older samples by `machine_sample_age`, beside the `request` rows and notices, and `GET /v1/machines` lists none older. One a minute from each machine is 360 rows a machine, a few hundred kilobytes. `musterd` keeps at most one every 30 seconds per machine (`MachineSample::MIN_GAP`), so a machine that reports in a loop holds at most 840 rows between cleanups.
 - A new table only, so it needs no named migration, and the file runs twice cleanly (checked on 4.0.1). An int written to a float field is stored as a float. A figure the machine didn't report is absent, `NONE`; the schema refuses a JSON `null`.
 - No change feed: nothing reads its changes.
 

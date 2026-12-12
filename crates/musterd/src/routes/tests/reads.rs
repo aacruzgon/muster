@@ -533,6 +533,54 @@ fn report(load: f64) -> Value {
 }
 
 #[tokio::test]
+async fn a_machine_gets_one_sample_each_thirty_seconds_and_a_sooner_report_writes_nothing() {
+    let app = App::new();
+    let post = |load: f64| {
+        super::Req::write(muster_api::Method::Post, "/machines", &report(load))
+            .key(&app.fresh_key())
+            .debian("debian:muster-host")
+    };
+    let first = app.send(post(1.0)).await;
+    first.expect(StatusCode::OK);
+    let first = first.json();
+
+    // Sooner than 30 s: answered with the sample kept, not the one sent.
+    app.advance(SignedDuration::from_secs(29));
+    let soon = app.send(post(2.0)).await;
+    soon.expect(StatusCode::OK);
+    assert_eq!(soon.json(), first);
+    // Another machine has its own turn.
+    app.send(
+        super::Req::write(muster_api::Method::Post, "/machines", &report(9.0))
+            .key(&app.fresh_key())
+            .agent("mac:muster-host"),
+    )
+    .await
+    .expect(StatusCode::OK);
+
+    app.advance(SignedDuration::from_secs(1));
+    let later = app.send(post(3.0)).await;
+    later.expect(StatusCode::OK);
+    assert_eq!(later.json()["samples"][0]["load"], 3.0);
+
+    let list = app.get("/machines").await.json();
+    let loads: Vec<Vec<f64>> = list["machines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| {
+            m["samples"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| s["load"].as_f64().unwrap())
+                .collect()
+        })
+        .collect();
+    assert_eq!(loads, [vec![1.0, 3.0], vec![9.0]], "{list}");
+}
+
+#[tokio::test]
 async fn a_machine_reports_for_itself_and_every_machine_is_listed_by_machine_then_time() {
     let app = App::new();
     let post = |agent: &'static str, body: Value| {
