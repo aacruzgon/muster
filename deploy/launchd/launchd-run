@@ -57,6 +57,14 @@ while :; do
   # A signal interrupts the wait while the command is still running: wait again.
   kill -0 "$child" 2>/dev/null || break
 done
+# Or after it has exited and been reaped, but before the wait reported its status (dash,
+# while the trap starts the watchdog): the shell still holds the status, so ask again. A
+# status the wait did report isn't held again (bash: 127), so keep that one.
+if [ "$status" -gt 128 ]; then
+  wait "$child" 2>/dev/null
+  again=$?
+  [ "$again" -eq 127 ] || status=$again
+fi
 
 if [ "$status" -eq 78 ]; then
   echo "launchd-run: $1 exited 78 (EX_CONFIG): left stopped, as the systemd unit's RestartPreventExitStatus=78 does. Fix the cause it logged, then: launchctl kickstart gui/$(id -u)/<label>" >&2

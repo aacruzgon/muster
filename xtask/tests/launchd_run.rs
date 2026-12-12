@@ -18,7 +18,12 @@ fn deploy(file: &str) -> PathBuf {
 /// The shim running `script` under `sh`, with `env` added to its environment, and the pid
 /// the script prints first, once it has set its traps.
 fn start(script: &str, env: &[(&str, &str)]) -> (Child, String) {
-    let mut command = Command::new("/bin/sh");
+    start_under("/bin/sh", script, env)
+}
+
+/// [`start`], with the shim run by `shell` rather than `/bin/sh`.
+fn start_under(shell: &str, script: &str, env: &[(&str, &str)]) -> (Child, String) {
+    let mut command = Command::new(shell);
     command
         .arg(deploy("launchd/launchd-run"))
         .args(["/bin/sh", "-c", script])
@@ -80,6 +85,26 @@ fn a_command_that_stops_in_time_ends_the_shim_at_once_with_its_status() {
     let status = stop(&mut shim, &command);
     assert_eq!(status.code(), Some(3));
     assert!(started.elapsed() < Duration::from_secs(10));
+}
+
+/// A command that exits the moment it gets `SIGTERM` can be gone, reaped by the shell, before
+/// the interrupted `wait` returns; the shim still passes on its status, not the 143 of the
+/// interrupted `wait`. Under every `sh` at hand: macOS's is bash, the PC's (and CI's) dash.
+#[test]
+fn a_command_that_exits_at_once_on_the_stop_passes_its_status_on_under_every_sh() {
+    let shells = ["/bin/sh", "/bin/dash", "/bin/bash"];
+    for shell in shells.into_iter().filter(|shell| Path::new(shell).exists()) {
+        for _ in 0..3 {
+            // `wait`, unlike a foreground `sleep`, lets the trap run at once.
+            let (mut shim, command) = start_under(
+                shell,
+                "trap 'exit 3' TERM; echo $$; while :; do sleep 1 & wait; done",
+                &[],
+            );
+            let status = stop(&mut shim, &command);
+            assert_eq!(status.code(), Some(3), "under {shell}");
+        }
+    }
 }
 
 /// The deadline is the clock's, not a count of `sleep 1`s. A job that launchd isn't itself
