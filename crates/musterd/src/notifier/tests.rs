@@ -1504,6 +1504,78 @@ async fn a_backlog_with_gaps_wider_than_the_span_moves_on() {
     assert_eq!(told.len(), notes, "every note told, within five seconds");
 }
 
+/// At a start with no cursor, nothing has been read yet, so the first catch-up goes back to
+/// the overlap at `CATCH_UP_SPAN` past the starting point, not past a stamp no read has
+/// returned. A backlog that builds up while the ready scan runs, its 30th commit visible
+/// only once a full page has passed it, is all told, the late commit too. (Counting the
+/// start as if the overlap after the starting point had been read let the catch-up deliver
+/// six seconds of full pages before it went back, and the overlap it then read began past
+/// the late commit.)
+#[tokio::test]
+async fn a_late_commit_in_the_backlog_after_a_start_with_no_cursor_is_still_told() {
+    let mut fx = Fx::new().await;
+    let mut tasks = Vec::new();
+    for _ in 0..20 {
+        let task = fx.task().await;
+        let _ = fx.claim("mac:w1", &task).await;
+        tasks.push(task);
+    }
+    // The setup's commits lie well before the starting point.
+    fx.clock.advance(SignedDuration::from_mins(1)).unwrap();
+    let from = Versionstamp::at(fx.clock.now()).unwrap();
+    // The ready scan reads the subscriptions, and takes two seconds doing it.
+    *fx.store
+        .subscriptions_delay
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Duration::from_secs(2);
+    fx.start();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // While it runs: 700 notes 10 ms apart, seven seconds of full pages.
+    let notes = 700;
+    for i in 0..notes {
+        fx.clock.advance(SignedDuration::from_millis(10)).unwrap();
+        fx.note("mac:orch", &tasks[i % tasks.len()]).await;
+    }
+    let sets = fx
+        .mem
+        .changes_since(from, NonZeroU32::new(1000).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        sets.len(),
+        notes,
+        "the backlog lies after the starting point"
+    );
+    *fx.store
+        .hidden
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some(sets[29].versionstamp);
+    *fx.store
+        .subscriptions_delay
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Duration::ZERO;
+    let mut told = Vec::new();
+    for _ in 0..200 {
+        told = fx.whole_inbox("mac:w1").await;
+        if told.len() >= notes {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        fx.store
+            .passed_hidden
+            .load(std::sync::atomic::Ordering::SeqCst),
+        "a full page passed the commit before it was visible"
+    );
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    let told = fx.whole_inbox("mac:w1").await.len().max(told.len());
+    assert_eq!(
+        told, notes,
+        "every note told, the late one too, and none twice"
+    );
+}
+
 // ---- Owed pushes --------------------------------------------------------------------
 
 /// A stand-in `rex-agent` that logs `<agent> <text>` to `calls` and exits with `status`, or,

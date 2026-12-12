@@ -424,16 +424,20 @@ struct Notifier<S> {
 
 impl<S: Store + 'static> Notifier<S> {
     fn new(state: AppState<S>, pusher: Arc<Pusher>, cursor_path: PathBuf, start: Start) -> Self {
-        let (first, deferrals_since, saved) = match start {
+        // `seen` starts at the newest stamp known to have been read: the cursor, which a
+        // read returned before it was saved, or with no cursor the starting point itself,
+        // past which nothing has been read. A stamp no read has returned would let the first
+        // catch-up run past a commit that is still to become visible.
+        let (first, seen, deferrals_since, saved) = match start {
             Start::Cursor(cursor) => {
                 let first = cursor.saturating_sub(OVERLAP);
                 let since = Timestamp::from_millisecond(
                     i64::try_from(first.unix_millis()).unwrap_or(i64::MAX),
                 )
                 .unwrap_or(Timestamp::UNIX_EPOCH);
-                (first, since, Some(cursor))
+                (first, cursor, since, Some(cursor))
             }
-            Start::NoCursor { from, at } => (from, at, None),
+            Start::NoCursor { from, at } => (from, from, at, None),
         };
         let window = state.config().notifier_batch;
         Self {
@@ -443,9 +447,9 @@ impl<S: Store + 'static> Notifier<S> {
             first,
             newest: None,
             catching_up: None,
-            // The start reads the overlap before the cursor, as if the cursor had been read.
-            bound: stamp_after(first, OVERLAP + CATCH_UP_SPAN),
-            seen: stamp_after(first, OVERLAP),
+            // The start reads from `first` as a reading of the overlap does.
+            bound: stamp_after(seen, CATCH_UP_SPAN),
+            seen,
             delivered: BTreeSet::new(),
             deferrals_since,
             batch: PushBatch::new(window),
