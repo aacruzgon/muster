@@ -15,6 +15,7 @@ lane: backup	0e8a16	Exports, the P7 copy, restore
 lane: ops	0e8a16	systemd, deploy, doctor, metrics
 lane: safety	0e8a16	Fault injection
 lane: rex-agent	0e8a16	rex-agent integration (one lane: one Python file)
+lane: ui	5319e7	The UI: muster-ui, palette actions, design
 phase: gate-a	f9d0c4	Gate A: the docs audit
 phase: 0	f9d0c4	Phase 0: spikes against SurrealDB 4.0.1
 phase: 1	f9d0c4	Phase 1: store, server, CLI, tests
