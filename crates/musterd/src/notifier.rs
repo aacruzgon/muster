@@ -399,6 +399,9 @@ struct Notifier<S> {
     newest: Option<Versionstamp>,
     /// Where the next read starts while the notifier catches up: past the last full page.
     catching_up: Option<Versionstamp>,
+    /// Where the catch-up was when a poll last sent it back to the overlap: no poll sends it
+    /// back again before it has read past there.
+    rewound: Option<Versionstamp>,
     delivered: BTreeSet<Versionstamp>,
     /// The deferral scan's last instant.
     deferrals_since: Timestamp,
@@ -431,6 +434,7 @@ impl<S: Store + 'static> Notifier<S> {
             first,
             newest: None,
             catching_up: None,
+            rewound: None,
             delivered: BTreeSet::new(),
             deferrals_since,
             batch: PushBatch::new(window),
@@ -472,7 +476,12 @@ impl<S: Store + 'static> Notifier<S> {
                 // A backlog: the next page now, not at the next poll, unless the batch is
                 // past its window with its pushes still running: then the notices already
                 // read wait for their push first, so a slow target can't grow the batch.
-                () = core::future::ready(()), if self.catching_up.is_some() && !self.backed_up() => {
+                // Reading the overlap again after a poll went back to it adds nothing to it
+                // but the commits that became visible late, so that goes on, up to the page
+                // where the catch-up was: one page for each poll.
+                () = core::future::ready(()), if self.catching_up.is_some_and(|next| {
+                    !self.backed_up() || self.rewound.is_some_and(|rewound| next <= rewound)
+                }) => {
                     let now = self.state.now();
                     if let Err(error) = self.read_page(now).await {
                         tracing::warn!(%error, "the notifier's read failed; the next poll tries again");
@@ -563,14 +572,17 @@ impl<S: Store + 'static> Notifier<S> {
     /// that a full page passed before it was visible is at most the stamp-to-visible time
     /// behind the head, so only a catch-up that reads further back than the overlap reads
     /// nothing that can still appear. Without this, a burst that keeps every page full from
-    /// its start would carry the catch-up past such a commit for good.
+    /// its start would carry the catch-up past such a commit for good. It goes back once
+    /// the last time's reading of the overlap is done, so a long overlap can't hold it
+    /// there.
     async fn poll(&mut self) -> StoreResult<()> {
         let now = self.state.now();
         let settled = Versionstamp::at(now).map(|head| head.saturating_sub(OVERLAP));
-        if self
-            .catching_up
-            .is_some_and(|next| settled.is_none_or(|settled| next > settled))
+        if let Some(next) = self.catching_up
+            && settled.is_none_or(|settled| next > settled)
+            && self.rewound.is_none_or(|rewound| next >= rewound)
         {
+            self.rewound = Some(next);
             self.catching_up = None;
         }
         self.read_page(now).await?;
