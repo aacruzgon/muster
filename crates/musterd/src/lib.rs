@@ -602,6 +602,7 @@ pub struct AppState<S> {
     started: Arc<OnceLock<Timestamp>>,
     metrics: Arc<metrics::Metrics>,
     notices: Arc<notifier::Hub>,
+    reports: Arc<routes::Reports>,
 }
 
 impl<S> Clone for AppState<S> {
@@ -614,6 +615,7 @@ impl<S> Clone for AppState<S> {
             started: Arc::clone(&self.started),
             metrics: Arc::clone(&self.metrics),
             notices: Arc::clone(&self.notices),
+            reports: Arc::clone(&self.reports),
         }
     }
 }
@@ -638,6 +640,7 @@ impl<S> AppState<S> {
             started: Arc::new(OnceLock::from(Timestamp::now())),
             metrics: Arc::new(metrics::Metrics::new()),
             notices: Arc::new(notifier::Hub::new()),
+            reports: Arc::default(),
         }
     }
 
@@ -675,6 +678,11 @@ impl<S> AppState<S> {
         // An injected clock is first read by the operation that needs it.
         self.started.get_or_init(|| now);
         now
+    }
+
+    /// When each machine last had a load sample kept.
+    pub(crate) fn reports(&self) -> &routes::Reports {
+        &self.reports
     }
 
     /// The shared vitals.
