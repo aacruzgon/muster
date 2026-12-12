@@ -667,13 +667,13 @@ fn machines(snapshot: &Snapshot, now: Timestamp) -> Yours<Vec<MachineRow>> {
         list.machines
             .iter()
             .filter_map(|m| {
-                let last = m.samples.last()?.clone();
+                let newest = m.samples.last()?.clone();
                 let samples: Vec<_> = m.samples.iter().map(|s| s.sample(&m.machine)).collect();
                 Some(MachineRow {
                     machine: m.machine.clone(),
                     state: assess_machine(&samples, now),
                     load: m.samples.iter().map(load_per_cpu).collect(),
-                    last,
+                    last: newest,
                 })
             })
             .collect(),
