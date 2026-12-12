@@ -527,7 +527,7 @@ fn report(load: f64) -> Value {
         "cpus": 16, "load": load, "cpu_pressure": 1.5,
         "memory_total_mib": 64000, "memory_available_mib": 20000, "memory_pressure": 0.25,
         "swap_total_mib": 8192, "swap_used_mib": 100,
-        "disk_total_mib": 1900000, "disk_free_mib": 700000,
+        "disk_total_mib": 1_900_000, "disk_free_mib": 700_000,
         "gpus": [{"busy_percent": 87, "memory_used_mib": 6000, "memory_total_mib": 8192}]
     })
 }
@@ -560,7 +560,7 @@ async fn a_machine_reports_for_itself_and_every_machine_is_listed_by_machine_the
     let mac = json!({
         "cpus": 11, "load": 3, "memory_total_mib": 18432, "memory_available_mib": 9000,
         "memory_level": "warn", "swap_total_mib": 3072, "swap_used_mib": 2465,
-        "disk_total_mib": 471482, "disk_free_mib": 60054
+        "disk_total_mib": 471_482, "disk_free_mib": 60054
     });
     app.send(post("mac:muster-host", mac))
         .await

@@ -2712,7 +2712,7 @@ async fn exercise_machines(srv: &LiveServer, rec: &mut CoverageRecorder) {
         "cpus": 16, "load": 2.5, "cpu_pressure": 1.5,
         "memory_total_mib": 64000, "memory_available_mib": 20000, "memory_pressure": 0.25,
         "swap_total_mib": 8192, "swap_used_mib": 100,
-        "disk_total_mib": 1900000, "disk_free_mib": 700000,
+        "disk_total_mib": 1_900_000, "disk_free_mib": 700_000,
         "gpus": [{"busy_percent": 87, "memory_used_mib": 6000, "memory_total_mib": 8192}]
     });
     let kept = srv
