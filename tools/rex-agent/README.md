@@ -80,7 +80,7 @@ For notifications, `install.sh --notify` writes `~/Library/LaunchAgents/local.re
 
 ## Tests
 
-[`../test_rex_agent_config.py`](../test_rex_agent_config.py) covers the settings, and [`../test_rex_agent_trust.py`](../test_rex_agent_trust.py) Claude Code's folder trust prompt (`trust-watch`, and messages held while a worker sits at a prompt) against the screens in [`tests/trust-screens`](tests/trust-screens/README.md), and [`../test_rex_agent_worktree_prompt.py`](../test_rex_agent_worktree_prompt.py) what a worker's first prompt says about pushing. A test must sit in `tools/` itself: discovery doesn't go into `rex-agent/`, which isn't a package. They run in CI's `check` job with the other tools' tests:
+[`../test_rex_agent_config.py`](../test_rex_agent_config.py) covers the settings, and [`../test_rex_agent_trust.py`](../test_rex_agent_trust.py) Claude Code's folder trust prompt (`trust-watch`; messages held while a worker sits at a prompt or comes back from `resume`, and the senders told of those it never took) against the screens in [`tests/trust-screens`](tests/trust-screens/README.md), and [`../test_rex_agent_worktree_prompt.py`](../test_rex_agent_worktree_prompt.py) what a worker's first prompt says about pushing. A test must sit in `tools/` itself: discovery doesn't go into `rex-agent/`, which isn't a package. They run in CI's `check` job with the other tools' tests:
 
 ```sh
 python3 -I -B -m unittest discover -s tools -p 'test_rex_agent*.py' -v

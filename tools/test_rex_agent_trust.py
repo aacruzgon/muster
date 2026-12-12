@@ -261,7 +261,7 @@ class TrustWatchTest(Base):
             "w1", [screen("2.1.346-yes-selected.txt")], worktree=YES_WT, cwd=YES_WT, repo=YES_REPO)
         self.assertEqual([k for k, _ in fake.keys], ["enter"])
         self.assertEqual(pushed, [])
-        self.assertIn("the worker took its first prompt", log)
+        self.assertIn("the worker is past its start", log)
 
     def test_accepts_when_yes_is_selected_after_down(self):
         yes = screen("2.1.346-no-selected.txt").replace(" ❯ No, exit\n   Yes,", "   No, exit\n ❯ Yes,")
@@ -373,7 +373,7 @@ class TrustWatchTest(Base):
         self.assertEqual([k for k, _ in fake.keys], ["down", "enter"])
 
 
-class DeliverTest(Base):
+class DeliverBase(Base):
     def deliver(self, name, text, blocked):
         pasted = []
         status = {"state": "blocked", "kind": "permission", "msg": "trust this folder"} \
@@ -392,6 +392,8 @@ class DeliverTest(Base):
         with open(os.path.join(d, "hook-prompt.json"), "w") as f:
             f.write("{}")
 
+
+class DeliverTest(DeliverBase):
     def test_held_before_its_first_prompt_even_with_nothing_on_screen(self):
         # The live test's case A: a tell right after the spawn, before Claude Code drew anything.
         d, _ = self.make_run("w0")
@@ -442,7 +444,7 @@ class DeliverTest(Base):
             calls["n"] += 1
             return {"messagingSocketPath": "/s"} if calls["n"] > 1 else None
 
-        def push(dd, body):  # the first prompt hook fires just as the message is held
+        def push(dd, body, sender=None):  # the first prompt hook fires as the message is held
             self.ra._jsonl_push(os.path.join(dd, "inbox.jsonl"), {"text": body})
             self.took_a_prompt(dd)
 
@@ -498,6 +500,173 @@ class DeliverTest(Base):
         with mock.patch.object(self.ra, "rex", fake), \
                 mock.patch.object(self.ra, "rex_program_status", lambda m: None):
             self.assertEqual(self.ra.pane_prompt(meta), "trust this folder")
+
+
+class ResumedTest(DeliverBase):
+    """A revived or resumed worker (#242): the hooks' files from before don't count, its
+    SessionStart hook does, and a handover brings it what was held, since it takes no first
+    prompt."""
+
+    def setUp(self):
+        super().setUp()
+        self.handovers = []
+
+    def resumed(self, name):
+        d, meta = self.make_run(name)
+        self.took_a_prompt(d)  # from before it died
+        old = time.time() - 600
+        os.utime(os.path.join(d, "hook-prompt.json"), (old, old))
+        meta["resumed_at"] = time.time() - 1
+        with open(os.path.join(d, "meta.json"), "w") as f:
+            json.dump(meta, f)
+        return d, meta
+
+    def session_started(self, d, source="resume"):
+        with mock.patch.object(self.ra, "start_handover",
+                               lambda dd, n: self.handovers.append(n)), \
+                mock.patch.object(self.ra.sys, "stdin", io.StringIO(json.dumps(
+                    {"session_id": "s-1", "source": source}))), \
+                mock.patch.dict(os.environ, {"REX_AGENT_RUN": d}):
+            self.ra.cmd_hook(argparse.Namespace(event="session-start"))
+
+    def test_held_after_resume_though_it_took_a_prompt_before(self):
+        d, _ = self.resumed("r1")
+        self.assertFalse(self.ra.claude_ready(d))
+        note, pasted = self.deliver("r1", "right after revive", blocked=False)
+        self.assertEqual(pasted, [])
+        self.assertIn("held for its next prompt (it was resumed and hasn't come up yet)", note)
+
+    def test_its_session_start_makes_it_ready_and_starts_the_handover(self):
+        d, _ = self.resumed("r2")
+        self.deliver("r2", "held", blocked=False)
+        self.session_started(d)
+        self.assertTrue(self.ra.claude_ready(d))
+        self.assertEqual(self.handovers, ["r2"])
+
+    def test_no_handover_without_held_messages_or_for_a_fresh_spawn(self):
+        d, _ = self.resumed("r3")
+        self.session_started(d)
+        self.assertEqual(self.handovers, [])
+        d2, _ = self.make_run("r4")
+        self.deliver("r4", "held", blocked=False)
+        self.session_started(d2, source="startup")  # its first prompt hook hands it over
+        self.assertEqual(self.handovers, [])
+        self.assertTrue(self.ra.claude_ready(d2))
+
+    def test_the_handover_sends_what_was_held_to_its_inbox(self):
+        d, _ = self.resumed("r5")
+        self.deliver("r5", "one", blocked=False)
+        self.deliver("r5", "two", blocked=False)
+        sent = []
+        tries = {"n": 0}
+
+        def session(n, m):  # the inbox comes up on the third look
+            tries["n"] += 1
+            return {"messagingSocketPath": "/s"} if tries["n"] >= 3 else None
+
+        with mock.patch.object(self.ra, "worker_claude_session", session), \
+                mock.patch.object(self.ra, "claude_socket_send",
+                                  lambda sock, text: sent.append(text) or True), \
+                mock.patch.object(self.ra.time, "sleep", lambda s: None), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.ra.cmd_handover(argparse.Namespace(name="r5"))
+        self.assertEqual(sent, ["[from orch] one\n\n[from orch] two"])
+        self.assertFalse(self.ra.inbox_pending(d))
+
+    def test_the_handover_leaves_them_held_when_the_pane_is_at_a_prompt(self):
+        d, _ = self.resumed("r6")
+        self.deliver("r6", "one", blocked=False)
+        with mock.patch.object(self.ra, "worker_claude_session", lambda n, m: None), \
+                mock.patch.object(self.ra, "HANDOVER_SECONDS", 0), \
+                mock.patch.object(self.ra, "pane_alive", lambda m: True), \
+                mock.patch.object(self.ra, "pane_prompt", lambda m: "a question"), \
+                mock.patch.object(self.ra, "paste_into_pane", lambda m, t: self.fail("pasted")), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.ra.cmd_handover(argparse.Namespace(name="r6"))
+        self.assertIn("[from orch] one", self.ra.held_messages(d))
+
+    def test_resume_brings_an_old_launch_up_to_date(self):
+        old = {"hooks": {"Stop": [], "UserPromptSubmit": []}, "crossSessionInbound": "accept"}
+        launch = ["env", "REX_AGENT_RUN=/r", "/bin/claude", "-n", "w", "--settings",
+                  json.dumps(old), "--model", "opus"]
+        out = self.ra.fresh_worker_settings(launch)
+        self.assertIn("SessionStart", json.loads(out[6])["hooks"])
+        self.assertEqual(out[:6] + out[7:], launch[:6] + launch[7:])
+        self.assertIn("SessionStart", self.ra.worker_settings()["hooks"])
+
+
+class DroppedTest(DeliverBase):
+    """A worker that exits or is closed with messages still held for it: each sender is told
+    they were not delivered, or the orchestrator when the sender can't be (#242)."""
+
+    def end(self, d, state, reachable):
+        told, pushed = [], []
+
+        def deliver(target, text, **k):
+            if target not in reachable:
+                raise self.ra.DeliverError("no such peer")
+            told.append((target, text))
+            return "delivered"
+
+        with mock.patch.object(self.ra, "deliver", deliver), \
+                mock.patch.object(self.ra, "push_to_orchestrator",
+                                  lambda dd, m, text: pushed.append(text) or True):
+            self.ra.set_status(d, state, message="gone")
+        return told, pushed
+
+    def test_each_sender_is_told_and_the_inbox_emptied(self):
+        d, _ = self.make_run("x1", orchestrator={"name": "orch"})
+        self.ra.agy_inbox_push(d, "[from peer] hello", "peer")
+        self.ra.agy_inbox_push(d, "[from orch] go", "orch")
+        self.ra.agy_inbox_push(d, "[from peer] again", "peer")
+        told, pushed = self.end(d, "exited", reachable={"peer"})
+        self.assertEqual(len(told), 1)
+        self.assertEqual(told[0][0], "peer")
+        self.assertIn("worker x1 exited before it took 2 messages you sent it", told[0][1])
+        self.assertIn("[from peer] again", told[0][1])
+        self.assertEqual(len(pushed), 1)  # the orchestrator's own message goes back to it
+        self.assertIn("[rex-agent] worker x1 exited before it took the message", pushed[0])
+        self.assertIn("[from orch] go", pushed[0])
+        self.assertFalse(self.ra.inbox_pending(d))
+
+    def test_an_unreachable_sender_falls_back_to_the_orchestrator(self):
+        d, _ = self.make_run("x2", orchestrator={"name": "orch"})
+        self.ra.agy_inbox_push(d, "[from gone] hi", "gone")
+        self.ra.agy_inbox_push(d, "[from nobody] an older record with no sender")
+        told, pushed = self.end(d, "closed", reachable=set())
+        self.assertEqual(told, [])
+        self.assertEqual(len(pushed), 2)
+        self.assertIn("worker x2 was closed before", pushed[0])
+        self.assertIn("They came from gone", pushed[0])
+
+    def test_told_once_and_not_for_other_states(self):
+        d, _ = self.make_run("x3", orchestrator={"name": "orch"})
+        self.ra.agy_inbox_push(d, "[from orch] hi", "orch")
+        told, pushed = self.end(d, "done", reachable=set())
+        self.assertEqual(pushed, [])
+        self.assertTrue(self.ra.inbox_pending(d))
+        told, pushed = self.end(d, "exited", reachable=set())
+        self.assertEqual(len(pushed), 1)
+        self.ra.agy_inbox_push(d, "[from orch] after", "orch")
+        told, pushed = self.end(d, "exited", reachable=set())  # already exited: not again
+        self.assertEqual(pushed, [])
+
+    def test_a_worker_that_quits_at_its_trust_prompt(self):
+        d, meta = self.make_run("x4", orchestrator={"name": "orch"})
+        self.ra.agy_inbox_push(d, "[from orch] early", "orch")
+        pushed = []
+        gone = lambda *a, check=True, timeout=None: argparse.Namespace(
+            returncode=1, stdout="", stderr="no such block")
+        with mock.patch.object(self.ra, "rex", gone), \
+                mock.patch.object(self.ra, "EventFeed", NoFeed), \
+                mock.patch.object(self.ra, "pane_alive", lambda m: False), \
+                mock.patch.object(self.ra, "push_to_orchestrator",
+                                  lambda dd, m, text: pushed.append(text) or True), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.ra.cmd_trust_watch(argparse.Namespace(name="x4"))
+        self.assertEqual(self.ra.load_status(d)["state"], "exited")
+        self.assertEqual(len(pushed), 1)
+        self.assertIn("[from orch] early", pushed[0])
 
 
 if __name__ == "__main__":

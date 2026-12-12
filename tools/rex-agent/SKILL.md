@@ -456,11 +456,19 @@ rex-agent spawn --account work [--require-quota] ...
   gets no prompt (2.1.346), so in practice the prompt, and the auto-accept, come only with a
   repository nobody has trusted yet, such as one spawned into with `--cwd`: accepting it lets
   that repository's `.claude` settings and hooks run in the worker. For a repository from a
-  source you don't trust, spawn with `REX_AGENT_AUTO_TRUST=0` and decide by hand. Until a Claude worker has taken its first prompt,
-  and while its pane is at any prompt, a `tell`, `send` or Muster notice that can't reach its
-  inbox is held and handed over with its next prompt rather than pasted (a paste ends in
-  Enter, which a trust prompt drawn a moment later would take as "No, exit"); `send --paste`
-  refuses then. To answer
+  source you don't trust, spawn with `REX_AGENT_AUTO_TRUST=0` and decide by hand. Until a
+  Claude worker is past its trust prompts (its `SessionStart` or prompt hook has fired since
+  `spawn`, or since `resume` or `revive` last started it: Claude Code 2.1.346 runs no hook
+  before them), and while its pane is at any prompt, a `tell`, `send` or Muster notice that
+  can't reach its inbox is held in `runs/<name>/inbox.jsonl` rather than pasted (a paste ends
+  in Enter, which a trust prompt drawn a moment later would take as "No, exit"); `send
+  --paste` refuses then. The prompt hook hands held messages over with the next prompt; a
+  resumed worker, which takes no first prompt, gets them from its `SessionStart` hook, which
+  starts `rex-agent handover NAME` to send them to its inbox once that is up (log:
+  `runs/<name>/handover.log`). `resume` brings an older worker's hooks up to date so it has
+  that hook. If the worker exits or is closed with messages still held, each sender is told
+  they weren't delivered (the orchestrator, for its own and when a sender can't be reached);
+  `events.log` records it. To answer
   one by hand: Down, check that "Yes" is selected, then Enter:
   `rex send-key -s "$REX_SESSION" -b <block> down`, `rex capture -s "$REX_SESSION" -b <block> --trim | tail -8`,
   `rex send-key -s "$REX_SESSION" -b <block> enter`.
