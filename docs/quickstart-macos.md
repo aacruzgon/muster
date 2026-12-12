@@ -37,7 +37,7 @@ The first build compiles SurrealDB's client and takes a while (minutes, more on 
 
 If `~/.local/bin` isn't on your `PATH`, it says so: add `export PATH="$HOME/.local/bin:$PATH"` to `~/.zshrc` and open a new terminal.
 
-The script refuses to touch a `~/.config/muster` it didn't write, so it can't take over a Mac that is already a client of another Muster server: move that directory aside first.
+The script refuses to touch a `~/.config/muster` it didn't write, so it can't take over a Mac that is already a client of another Muster server: move that directory aside first, or install a second instance in a scratch home ([Running a second instance](#running-a-second-instance)).
 
 ## 3. Check it
 
@@ -72,15 +72,15 @@ muster run --next --project demo --agent script-1 --close-on-success -- \
 muster show demo-1    # status closed, outcome done, the report
 ```
 
-Then with Claude Code. Make another task, and give Claude the task's id; the `muster` skill tells it how to read the task, note progress and close it with a report:
+Then with Claude Code. With `--next` the task isn't known until it is claimed, so build the prompt from `$MUSTER_TASK` with `muster show --brief` (the same brief `rex-agent spawn --task` gives its workers: title, body, acceptance criteria, last notes, and how to close or block it):
 
 ```sh
 muster create "Write goodbye.txt" --project demo --body "Create goodbye.txt saying goodbye."
 muster run --next --project demo --agent claude-1 -- \
-  sh -c 'claude "You hold Muster task $MUSTER_TASK. Read it with muster show, do it, and close it with a report."'
+  sh -c 'claude -p "$(muster show --brief "$MUSTER_TASK")"'
 ```
 
-Claude works in the terminal as usual. When it closes the task itself, `muster run` sees that and exits with Claude's status. If you quit Claude before then, the task is released with a note and goes back to ready; add `--close-on-success` to close it whenever Claude exits 0. If `muster run` itself dies, the task returns to ready when its 15-minute lease runs out.
+Leave out `-p` to work with Claude interactively in the terminal instead. When Claude closes the task itself, `muster run` sees that and exits with Claude's status. If it exits before closing, the task is released with a note and goes back to ready; add `--close-on-success` to close it whenever Claude exits 0. If `muster run` itself dies, the task returns to ready when its 15-minute lease runs out.
 
 **Codex** usually runs sandboxed with no network, so it can't call `muster` itself; let `muster run` act for it and take Codex's last message as the report ([Codex without Rex](without-rex.md#codex-without-rex)):
 
@@ -166,6 +166,34 @@ bash deploy/install-local-mac.sh --uninstall --purge   # also deletes the databa
 ```
 
 `--uninstall` keeps `~/.config/muster`, `~/.local/share/muster` (the database and its exports), `~/.local/state/musterd`, SurrealDB's binary and the logs, so installing again picks up where you were.
+
+## Running a second instance
+
+To run a throwaway or second local instance beside an existing `~/.config/muster` client, install into a scratch `HOME` with labels and ports nothing else uses:
+
+```sh
+SCRATCH=/tmp/muster-test
+mkdir -p "$SCRATCH"
+HOME="$SCRATCH" MUSTER_LABEL_PREFIX=dev.muster.test \
+  MUSTER_PORT=7471 MUSTER_SURREAL_PORT=8471 \
+  bash deploy/install-local-mac.sh --machine test-mac
+```
+
+- **Building:** the script keeps `RUSTUP_HOME` and `CARGO_HOME` from your real home when building inside a scratch `HOME`, or you can build first under your real `HOME` and pass `--bin-dir target/release`.
+- **Login:** LaunchAgents written to `<scratch>/Library/LaunchAgents` run while bootstrapped, until logout; macOS does not load them at login.
+- **Reaching it from clients:** the script refuses `XDG_CONFIG_HOME` during installation, so clients outside the scratch `HOME` point at the second instance with `XDG_CONFIG_HOME="$SCRATCH/.config"` (and `"$SCRATCH/.local/bin/muster"` if you want that install's binary):
+
+  ```sh
+  XDG_CONFIG_HOME="$SCRATCH/.config" "$SCRATCH/.local/bin/muster" status
+  ```
+
+  Setting `XDG_CONFIG_HOME` also moves other XDG-aware tools' configuration. In particular, `gh` stops finding `~/.config/gh` (set `GH_CONFIG_DIR=~/.config/gh`) and `git` stops reading `~/.config/git/ignore` (set `core.excludesFile` in `~/.gitconfig` if you rely on it).
+- **Stopping and removing it:** pass the same `HOME` and `MUSTER_LABEL_PREFIX` to `--uninstall` (or `--uninstall --purge`):
+
+  ```sh
+  HOME="$SCRATCH" MUSTER_LABEL_PREFIX=dev.muster.test \
+    bash deploy/install-local-mac.sh --uninstall --purge
+  ```
 
 ## Where things are
 
