@@ -19,6 +19,10 @@
 //! An old `Last-Event-ID` can be far behind: up to the feed's 30 days. The stream catches up
 //! one page of change sets ([`PAGE`]) at a time, as the client takes them, so what it holds
 //! is at most one page's events, never the feed between the cursor and now.
+//!
+//! **A stop ends it.** When `musterd` stops ([`AppState::stop`]), the stream ends, so the
+//! graceful drain doesn't wait on a stream that never would (GitHub #216); a client
+//! reconnects with its `Last-Event-ID` once `musterd` is back.
 
 use core::convert::Infallible;
 use core::time::Duration;
@@ -30,7 +34,7 @@ use axum::http::HeaderMap;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use futures_util::stream::{self, Stream};
+use futures_util::stream::{self, Stream, StreamExt as _};
 use muster_api::{HistoryView, StreamItem};
 use muster_core::{ExitCode, Versionstamp};
 use muster_store::Store;
@@ -160,6 +164,7 @@ async fn stream_events<S: Store + 'static>(
         Some(cursor) => cursor.stamp.saturating_sub(OVERLAP),
         None => Versionstamp::at(state.now()).unwrap_or(Versionstamp::ZERO),
     };
+    let stopping = state.stopping();
     let follow = Follow {
         state,
         first,
@@ -170,7 +175,7 @@ async fn stream_events<S: Store + 'static>(
         ready: VecDeque::new(),
         started: false,
     };
-    Ok(Sse::new(events(follow))
+    Ok(Sse::new(events(follow).take_until(stopping))
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
         .into_response())
 }

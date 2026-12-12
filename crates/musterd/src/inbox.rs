@@ -29,7 +29,8 @@ pub fn page(inbox: &Inbox) -> InboxPage {
 /// to answer and a `wait`, it waits until the notifier writes a notice, reading again each
 /// time one is written, and answers what it then finds, empty when the wait runs out. It
 /// watches for writes before its first read, so a notice written between the read and the
-/// wait is never missed.
+/// wait is never missed. A stop ([`AppState::stop`]) ends the wait at once, with what there is,
+/// so a long poll doesn't hold up the server's graceful drain (GitHub #216).
 ///
 /// # Errors
 /// The store's.
@@ -49,15 +50,21 @@ pub async fn read<S: Store>(
         .and_then(|w| core::time::Duration::try_from(w.get()).ok())
         .unwrap_or_default();
     let deadline = tokio::time::Instant::now() + wait;
+    let stopping = state.stopping();
+    tokio::pin!(stopping);
     loop {
         let inbox = state.store().inbox(&query).await?;
         if !inbox.notices.is_empty() || tokio::time::Instant::now() >= deadline {
             return Ok(inbox);
         }
-        match tokio::time::timeout_at(deadline, written.changed()).await {
-            Ok(Ok(())) => {}
-            // The wait ran out, or the notifier's hub went away: answer what there is.
-            Ok(Err(_)) | Err(_) => return state.store().inbox(&query).await,
+        tokio::select! {
+            woken = tokio::time::timeout_at(deadline, written.changed()) => match woken {
+                Ok(Ok(())) => {}
+                // The wait ran out, or the notifier's hub went away: answer what there is.
+                Ok(Err(_)) | Err(_) => return state.store().inbox(&query).await,
+            },
+            // The server is stopping: answer what there is rather than hold up its drain.
+            () = &mut stopping => return Ok(inbox),
         }
     }
 }

@@ -602,6 +602,7 @@ pub struct AppState<S> {
     started: Arc<OnceLock<Timestamp>>,
     metrics: Arc<metrics::Metrics>,
     notices: Arc<notifier::Hub>,
+    stopping: Arc<tokio::sync::watch::Sender<bool>>,
 }
 
 impl<S> Clone for AppState<S> {
@@ -614,6 +615,7 @@ impl<S> Clone for AppState<S> {
             started: Arc::clone(&self.started),
             metrics: Arc::clone(&self.metrics),
             notices: Arc::clone(&self.notices),
+            stopping: Arc::clone(&self.stopping),
         }
     }
 }
@@ -638,6 +640,7 @@ impl<S> AppState<S> {
             started: Arc::new(OnceLock::from(Timestamp::now())),
             metrics: Arc::new(metrics::Metrics::new()),
             notices: Arc::new(notifier::Hub::new()),
+            stopping: Arc::new(tokio::sync::watch::Sender::new(false)),
         }
     }
 
@@ -680,6 +683,23 @@ impl<S> AppState<S> {
     /// The shared vitals.
     pub fn vitals(&self) -> &Arc<Vitals> {
         &self.vitals
+    }
+
+    /// Tells the requests that would otherwise outlast a stop, `GET /v1/stream` and the
+    /// inbox's long poll, that the server is stopping, so each ends or answers at once and the
+    /// graceful drain isn't held up by them (GitHub #216). [`serve`] and the API's listeners
+    /// call it on their shutdown signal.
+    pub fn stop(&self) {
+        self.stopping.send_replace(true);
+    }
+
+    /// Completes once [`Self::stop`] has been called, at once if it already has.
+    pub fn stopping(&self) -> impl Future<Output = ()> + Send + 'static {
+        let mut stopping = self.stopping.subscribe();
+        async move {
+            // The sender lives as long as any state does, so an error is only a state gone.
+            let _ = stopping.wait_for(|stopping| *stopping).await;
+        }
     }
 }
 
@@ -725,8 +745,9 @@ where
         .with_state(state)
 }
 
-/// Serves `router` on `listener` until `shutdown` completes, then lets in-flight requests
-/// finish. Each connection's peer address goes to the peer check.
+/// Serves `router` on `listener` until `shutdown` completes, then ends the open streams and
+/// long polls ([`AppState::stop`]) and lets in-flight requests finish. Each connection's peer
+/// address goes to the peer check.
 ///
 /// # Errors
 /// When the listener fails.
@@ -740,11 +761,15 @@ where
     S: Store + 'static,
     W: WhoIs + 'static,
 {
+    let stopping = state.clone();
     axum::serve(
         listener,
         router(state, auth).into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown)
+    .with_graceful_shutdown(async move {
+        shutdown.await;
+        stopping.stop();
+    })
     .await
 }
 
@@ -852,9 +877,11 @@ where
         None
     };
 
-    // The same shutdown signal drains both listeners, including when they start together.
+    // The same shutdown signal drains both listeners, including when they start together,
+    // and ends the open streams and long polls, which would hold up the drain.
     let (stop, mut tcp_stop) = tokio::sync::watch::channel(());
     let mut unix_stop = stop.subscribe();
+    let stopping = state.clone();
     let app = router(state, auth);
     let tcp = async {
         if let Some(listener) = tcp {
@@ -885,6 +912,7 @@ where
     tokio::select! {
         result = &mut serve => result?,
         () = shutdown => {
+            stopping.stop();
             let _ = stop.send(());
             serve.await?;
         }
