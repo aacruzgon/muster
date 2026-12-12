@@ -203,6 +203,10 @@ From the restore review (2026-12-08), for later:
 
 - **Restore notices if `rex-agent fanout` claims tasks automatically on `ready`.** The restore's scan runs at once today ([Backup](backup-and-recovery.md#restore)). If `fanout` starts claiming tasks on its own, hold back `ready` only for tasks whose live lease the restore's `expire-all` cut short (the current `last_claim` matches the restore's `expired` event by `admin`, and the event's `before.claim.lease_until` is still in the future). Have the deferral scan's timer announce each of those tasks if it is still ready when its original lease would have ended. Announce the other ready tasks at once.
 
+Proposed on 2026-12-12 ([GitHub #303](https://github.com/aacruzgon/muster/issues/303)), for after Gate 3 and the user's acceptance:
+
+- **Procedures** ([ADR 0010](decisions/0010-procedures.md), [the design](procedures.md)): a task may follow a declared, versioned graph of steps whose gates `musterd` enforces and whose every step is an event, starting with the PR lifecycle (build, CI green, audit task, user decisions, merge, issue closed). It subsumes the close-gates item below, and touches the `ask` and `answer` item. Its build order is in [Building it](procedures.md#building-it).
+
 If growth ever calls for it:
 
 - **Long-closed tasks:** keep them out of the search index (still shown by id), or archive them like events. It would be a deliberate change to "tasks are never deleted", decided then.
@@ -213,7 +217,7 @@ Seven ideas from Jira and Linear, approved by the user on 2026-11-24 as open ite
 - **Routing:** a task's `requires:` tags (a machine or a capability), which `claim --next` honours (today `muster claim` with no id). `ready` also holds back a task whose file hints overlap those of a task in progress.
 - **`muster ask` and `muster answer`:** a worker asks a question on its task and the orchestrator answers it. The question shows as waiting, and the answer reaches the asker through its inbox, as an `answered` notice, a kind added to the growing set when this is decided ([Notices](notices.md#notice-kinds)).
 - **Owner and holder:** who asked for a task (the owner) is kept apart from who holds its lease (the holder), so notices go to the owner.
-- **Close gates:** closing a task can create its audit task automatically and require evidence. Decided: `musterd` never calls GitHub; the orchestrator records the evidence after a merge (`merge-when-valid.sh` runs `muster close <id> --evidence pr=<n>,merge=<sha>`), and Muster checks only the evidence's shape.
+- **Close gates:** closing a task can create its audit task automatically and require evidence. Decided: `musterd` never calls GitHub; the orchestrator records the evidence after a merge (`merge-when-valid.sh` runs `muster close <id> --evidence pr=<n>,merge=<sha>`), and Muster checks only the evidence's shape. Proposed on 2026-12-12 to become part of [procedures](procedures.md) ([ADR 0010](decisions/0010-procedures.md)): the audit task is the PR procedure's `audit` step and the evidence its `merge` step.
 - **A "no progress" notice,** separate from lease expiry: for a worker that renews its lease but records nothing for a set time. It is delivered through the inbox, as a `no_progress` notice to subscribers, a kind added to the growing set when this is decided ([Notices](notices.md#notice-kinds)).
 - **Budgets:** a time budget and a token budget per task, and the actual cost recorded at close.
 

@@ -15,6 +15,7 @@ Start with the [overview](overview.md). The docs were first written as one desig
 | [Concurrency and consistency](concurrency.md) | Atomic claims, write skew, leases, retries, idempotency |
 | [CLI and API](cli-and-api.md) | Commands, exit codes, the OpenAPI contract |
 | [Notices](notices.md) | Who is told what: the holder and subscribers, notice kinds, `health` notices, the inbox, fetching, push adapters, delivery guarantees |
+| [Procedures](procedures.md) | *Proposed* ([ADR 0010](decisions/0010-procedures.md)): a declared graph of steps inside a task, whose gates `musterd` enforces, starting with the PR lifecycle |
 | [rex-agent integration](rex-agent-integration.md) | Spawning from tasks, worker events, what `rex-agent` does with notices |
 | [Quick start on macOS](quickstart-macos.md) | One Mac, your own server, no sudo: install, a first task closed by an agent, the UI, upgrade, backups and restore, uninstall |
 | [Alpha notes](alpha.md) | What works, the known limits, what to try and how to report a bug |
@@ -45,6 +46,7 @@ Start with the [overview](overview.md). The docs were first written as one desig
 | [0006](decisions/0006-notices-inbox-and-push-adapters.md) | Notices go to an inbox in the database; the holder is told automatically; push is optional, through the `rex` and webhook adapters |
 | [0007](decisions/0007-muster-outside-this-setup.md) | No guarantee depends on Rex, Tailscale or one host: any Linux or macOS host, `muster run`, neutral agent names, peer-check modes; the API compresses both ways, zstd first; `/v1` ships at Gate 3 |
 | [0008](decisions/0008-observability-and-health-notices.md) | Latency measured against N2 and N3, metrics and checks for quiet failures, and `health` notices from a timer in `musterd`; no Prometheus server, no tracing |
+| [0010](decisions/0010-procedures.md) | *Proposed:* a task may follow a procedure, a versioned graph of steps whose gates `musterd` enforces in the task's transaction; agent work in it (an audit) is a task of its own, outside facts (CI, merges) are reported evidence, and the first procedure is the PR lifecycle |
 
 ## Phase 0 spikes
 
