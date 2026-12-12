@@ -2121,6 +2121,10 @@ impl Store for MemStore {
         Ok(())
     }
 
+    async fn notice_counter(&self) -> StoreResult<NoticeNumber> {
+        Ok(self.lock().next_notice.max(NoticeNumber::FIRST))
+    }
+
     async fn inbox(&self, query: &InboxQuery) -> StoreResult<Inbox> {
         let st = self.lock();
         let read = st

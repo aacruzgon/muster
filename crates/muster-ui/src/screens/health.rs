@@ -1,5 +1,5 @@
 //! Health (wireframe 08): is Muster itself well? Every doctor check as a quiet matrix,
-//! then nine panels of vitals from `/metrics`. Counters count from `musterd`'s start;
+//! the machines where agents work, then nine panels of vitals from `/metrics`. Counters count from `musterd`'s start;
 //! history is what this view sampled while open, until the API serves a series.
 
 #![expect(
@@ -10,9 +10,10 @@
 use muster_api::CheckLevel;
 use ratatui_core::layout::Rect;
 
+use super::machines;
 use super::{Screen, check_mark, chip, health_words, key_row, not_yet, section, tab_row, wrap};
 use crate::canvas::{Canvas, Pen};
-use crate::graphic::{Graphic, Tone};
+use crate::graphic::{Axis, Graphic, Tone};
 use crate::model::{Check, Model, short};
 use crate::snapshot::VitalSample;
 use crate::theme::Ink;
@@ -75,7 +76,7 @@ pub(super) fn draw(m: &Model<'_>, c: &mut Canvas) {
     // panels keep their room, and what isn't ok is still named.
     let all: Vec<&Check> = m.checks.iter().collect();
     let full = grid_rows(&all, None, w - 2);
-    let compact = y + full + 1 + panels_need > bottom;
+    let compact = y + full + 1 + machines::grid_rows(m, w - 2) + panels_need > bottom;
     y = if compact {
         let (ok, _, _) = m.check_levels();
         let not_ok: Vec<&Check> = m
@@ -87,6 +88,7 @@ pub(super) fn draw(m: &Model<'_>, c: &mut Canvas) {
     } else {
         matrix(c, &all, None, 1, y, w - 2)
     } + 1;
+    y = machines::grid(m, c, 1, y, w - 2);
 
     let mut tall: Vec<u16> = natural
         .chunks(usize::from(cols))
@@ -378,6 +380,7 @@ fn latency(m: &Model<'_>, c: &mut Canvas, a: Rect, l: &Latency) -> u16 {
             target: Some(target),
             label: Some(format!("{target:.0} ms")),
             tone,
+            axis: Axis::Samples,
         },
     );
     history_note(m, c, b.x, b.y + rows, b.width);

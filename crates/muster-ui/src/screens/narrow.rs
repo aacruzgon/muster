@@ -5,13 +5,14 @@
 use muster_api::CheckLevel;
 use ratatui_core::layout::Rect;
 
+use super::machines::{self, Form as MachineForm};
 use super::overview::UNREAD;
 use super::{
-    Screen, calm_head, check_mark, chip, failing_lines, health_words, key_row, liveness, not_yet,
-    push_words, responder_words, section, unread_words,
+    Screen, calm_head, check_mark, chip, failing_lines, health_words, key_row, liveness,
+    more_marker, not_yet, push_words, responder_words, section, unread_words, window,
 };
-use crate::canvas::{Canvas, Pen, Pixels, Target};
-use crate::graphic::{Graphic, Tone};
+use crate::canvas::{Canvas, List, Pen, Pixels, Target};
+use crate::graphic::{Axis, Graphic, Tone};
 use crate::model::{Attention, ComingKind, Display, Freshness, LEASE, Model, Strip, short};
 use crate::theme::Ink;
 
@@ -38,13 +39,35 @@ pub(super) fn draw(m: &Model<'_>, c: &mut Canvas) {
     chrome(m, c, col);
     let mut y = stale(m, c, col, 3);
     y = needs_you(m, c, col, y);
-    y = agents(m, c, col, y);
-    y = horizon(m, c, col, y);
-    y = vitals(m, c, col, y);
+    // What the agents leave room for: the machines, the horizon and the vitals.
+    let under = under_agents(m, &mut c.scratch(), col, 0);
+    let rows = (col.last + 1).saturating_sub(y + under);
+    y = agents(m, c, col, y, rows);
+    y = under_agents(m, c, col, y);
     y = watching(m, c, col, y);
     since_you_left(m, c, col, y);
     board(m, c, col, y + 3);
     key_row(c, Screen::Narrow);
+}
+
+/// The machines, the horizon and the vitals, which keep their place under the agents;
+/// returns the row after them.
+fn under_agents(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16) -> u16 {
+    let y = machine_rows(m, c, col, y);
+    let y = horizon(m, c, col, y);
+    vitals(m, c, col, y)
+}
+
+/// The strips the list keeps on a pane too short for what is under it.
+const LEAST_STRIPS: usize = 3;
+
+/// The machines, two rows each, and the gap under them; nothing where the server has no
+/// list to give.
+fn machine_rows(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16) -> u16 {
+    if machines::column_rows(m, MachineForm::Short) == 0 {
+        return y;
+    }
+    machines::column(m, c, col.x, y, col.room, MachineForm::Short) + 1
 }
 
 /// The tab row and the attention line, folded into two short rows.
@@ -158,16 +181,35 @@ fn needs_you(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16) -> u16 {
     y
 }
 
-fn agents(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16) -> u16 {
-    let n = m.strips.len().to_string();
+/// The agents, in at most `rows` rows: their head, a strip each and the first
+/// responder. When the strips don't fit, the list scrolls, as in the wide form.
+fn agents(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16, rows: u16) -> u16 {
+    let top = y;
+    let total = m.strips.len();
+    let n = total.to_string();
     section(c, col.x, y, col.room, "AGENTS", &[(&n, Pen::new(Ink::Fg3))]);
     let mut y = y + 1;
-    for s in &m.strips {
-        if y + 2 >= col.last {
-            break;
-        }
+    // Apart from the strips: the head, the first responder and the blank under it.
+    let shown = window(
+        total,
+        2,
+        rows.saturating_sub(3),
+        2,
+        LEAST_STRIPS,
+        c.agents_from(),
+    );
+    let scrolls = shown.len() < total;
+    if scrolls {
+        more_marker(c, col.x, y, col.room, shown.start, true);
+        y += 1;
+    }
+    for s in m.strips.iter().take(shown.end).skip(shown.start) {
         strip(m, c, col, y, s);
         y += 2;
+    }
+    if scrolls {
+        more_marker(c, col.x, y, col.room, total - shown.end, false);
+        y += 1;
     }
     let at = c.text(col.x, y, "first responder ", Pen::new(Ink::Fg3));
     let (responder, ink) = responder_words(m, true);
@@ -178,6 +220,11 @@ fn agents(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16) -> u16 {
         col.end().saturating_sub(at),
         Pen::new(ink),
     );
+    c.drew_agents(List {
+        area: Rect::new(col.x, top, col.room, (y + 1).saturating_sub(top)),
+        first: u16::try_from(shown.start).unwrap_or(u16::MAX),
+        most: u16::try_from(total - shown.len()).unwrap_or(u16::MAX),
+    });
     y + 2
 }
 
@@ -373,6 +420,7 @@ fn vitals(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16) -> u16 {
                 // Too small for a label: the line beside it says the limit.
                 label: None,
                 tone: if over { Tone::Warn } else { Tone::Calm },
+                axis: Axis::Samples,
             },
         );
         if let Some(val) = value {

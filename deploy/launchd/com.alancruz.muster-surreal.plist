@@ -15,7 +15,8 @@
     define-users reads is /etc/muster/root.pass, root's);
   - the restart policy: KeepAlive restarts it when it exits non-zero, and launchd-run turns
     the wrapper's exit 78 (a bad root.pass) into a clean exit, which leaves it down;
-  - the stop deadline: ExitTimeOut, 30 s, then SIGKILL (TimeoutStopSec=30s);
+  - the stop deadline (TimeoutStopSec=30s): SIGKILL from launchd-run at 28 s, inside
+    ExitTimeOut's 30 s;
   - no time-sync ordering: macOS keeps its clock with timed before any user logs in.
   launchd sets no memory limit like MemoryMax= (docs/operations.md, "Memory").
 -->

@@ -16,8 +16,9 @@ use muster_core::{
     Status, Strain, TaskId, assess_machine,
 };
 
+use crate::graphic::Axis;
 use crate::metrics::Scrape;
-use crate::snapshot::{Answer, Snapshot, VitalSample};
+use crate::snapshot::{Answer, MACHINES_SINCE, Snapshot, VitalSample};
 
 /// How old an answer may be before the UI stops vouching for it (DESIGN.md, P2).
 pub const STALE_AFTER: SignedDuration = SignedDuration::from_secs(30);
@@ -618,8 +619,12 @@ pub struct MachineRow {
     pub machine: Machine,
     /// How it stands now.
     pub state: MachineState,
-    /// Its load per CPU in each sample, oldest first: 1 is every CPU busy.
+    /// Its load per CPU in each sample of the last hour, oldest first: 1 is every CPU
+    /// busy.
     pub load: Vec<f64>,
+    /// When each of [`MachineRow::load`] was taken, across that hour: 0 is an hour ago, 1
+    /// is now.
+    pub at: Vec<f64>,
     /// Its newest sample.
     pub last: MachineSampleView,
 }
@@ -628,6 +633,21 @@ impl MachineRow {
     /// The load per CPU from which the CPU is strained, where the kernel reports no CPU
     /// pressure ([`Strain::LOAD_PER_CPU`]).
     pub const LOAD_LIMIT: f64 = Strain::LOAD_PER_CPU;
+
+    /// The chart's time axis. One missed report is bridged, a longer silence is a gap,
+    /// and a report stands for a minute and a half.
+    pub fn axis(&self) -> Axis {
+        Axis::Time {
+            at: self.at.clone(),
+            gap: share_of_window(SignedDuration::from_secs(150)),
+            hold: share_of_window(SignedDuration::from_secs(90)),
+        }
+    }
+
+    /// Its newest load per CPU.
+    pub fn load_now(&self) -> f64 {
+        load_per_cpu(&self.last)
+    }
 
     /// Its newest share of memory in use, 0 to 1.
     pub fn memory_used(&self) -> f64 {
@@ -655,6 +675,11 @@ fn load_per_cpu(s: &MachineSampleView) -> f64 {
     s.load / f64::from(s.cpus.max(1))
 }
 
+/// `d` as a share of the hour the machines' charts span ([`MACHINES_SINCE`]).
+fn share_of_window(d: SignedDuration) -> f64 {
+    d.as_secs_f64() / MACHINES_SINCE.as_secs_f64()
+}
+
 /// A row per machine in the machines list, in machine order, as of `now`.
 fn machines(snapshot: &Snapshot, now: Timestamp) -> Yours<Vec<MachineRow>> {
     let list = match &snapshot.machines {
@@ -669,10 +694,21 @@ fn machines(snapshot: &Snapshot, now: Timestamp) -> Yours<Vec<MachineRow>> {
             .filter_map(|m| {
                 let newest = m.samples.last()?.clone();
                 let samples: Vec<_> = m.samples.iter().map(|s| s.sample(&m.machine)).collect();
+                // Only what the chart's hour holds: an old snapshot's samples may be
+                // past it.
+                let (at, load) = m
+                    .samples
+                    .iter()
+                    .filter_map(|s| {
+                        let ago = share_of_window(now.duration_since(s.at));
+                        (ago <= 1.0).then(|| (1.0 - ago.max(0.0), load_per_cpu(s)))
+                    })
+                    .unzip();
                 Some(MachineRow {
                     machine: m.machine.clone(),
                     state: assess_machine(&samples, now),
-                    load: m.samples.iter().map(load_per_cpu).collect(),
+                    load,
+                    at,
                     last: newest,
                 })
             })

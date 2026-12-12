@@ -308,6 +308,9 @@ impl Store for StatusOnly {
     async fn raise_notice_counter(&self, _: muster_core::NoticeNumber) -> StoreResult<()> {
         self.other()
     }
+    async fn notice_counter(&self) -> StoreResult<muster_core::NoticeNumber> {
+        self.other()
+    }
     async fn inbox(&self, _: &muster_store::InboxQuery) -> StoreResult<muster_store::Inbox> {
         self.other()
     }
@@ -1261,6 +1264,66 @@ async fn over_a_real_socket_a_peer_the_daemon_doesnt_know_is_refused() {
     server.await.unwrap().unwrap();
 }
 
+/// An open `GET /v1/stream` doesn't hold up a stop: the stream ends and the server exits at
+/// once rather than wait on it until systemd's stop timeout kills it (GitHub #216).
+#[tokio::test]
+async fn an_open_stream_ends_when_the_server_stops() {
+    use hyper_util::rt::TokioIo;
+
+    let listener = bind_listener(loopback(0), Retry::Never, FAST)
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let config = peer_check_config(&format!("peer_check = \"token\"\nbind = \"{addr}\""));
+    let auth = Arc::new(Auth::for_config(
+        FixedPeers::new(),
+        &config,
+        Arc::new(tokens()),
+    ));
+    // The store fails every read of the feed, so the stream sends nothing and never ends on
+    // its own: it logs the failure and reads again.
+    let state = AppState::new(Arc::new(StatusOnly::new(StatusIs::Ready(1))), config);
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(serve(listener, state, auth, async move {
+        let _ = stopped.await;
+    }));
+
+    let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .unwrap();
+    tokio::spawn(connection);
+    let mut request = hyper::Request::builder()
+        .uri("/v1/stream")
+        .header(hyper::header::HOST, "musterd");
+    for (name, value) in AUTH_HEADERS {
+        request = request.header(name, value);
+    }
+    let request = request
+        .body(http_body_util::Empty::<hyper::body::Bytes>::new())
+        .unwrap();
+    let response = sender.send_request(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = tokio::spawn(response.into_body().collect());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        !body.is_finished(),
+        "the stream stays open while the server runs"
+    );
+
+    stop.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("the server stops with a stream open")
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), body)
+        .await
+        .expect("the stream ends when the server stops")
+        .unwrap()
+        .expect("the stream ends cleanly, not cut off");
+}
+
 fn peer_check_config(listeners: &str) -> Config {
     Config::parse(
         &format!(
@@ -1562,3 +1625,5 @@ fn read_password_refuses_empty_two_newlines_control_characters_and_unreadable_fi
         Err(PasswordFileError::Read { .. })
     ));
 }
+
+mod stop;

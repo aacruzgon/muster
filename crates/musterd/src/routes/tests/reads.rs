@@ -533,6 +533,116 @@ fn report(load: f64) -> Value {
 }
 
 #[tokio::test]
+async fn a_machine_gets_one_sample_each_thirty_seconds_and_a_sooner_report_writes_nothing() {
+    let app = App::new();
+    let post = |load: f64| {
+        super::Req::write(muster_api::Method::Post, "/machines", &report(load))
+            .key(&app.fresh_key())
+            .debian("debian:muster-host")
+    };
+    let first = app.send(post(1.0)).await;
+    first.expect(StatusCode::OK);
+    let first = first.json();
+
+    // Sooner than 30 s: answered with the sample kept, not the one sent.
+    app.advance(SignedDuration::from_secs(29));
+    let soon = app.send(post(2.0)).await;
+    soon.expect(StatusCode::OK);
+    assert_eq!(soon.json(), first);
+    // Another machine has its own turn.
+    app.send(
+        super::Req::write(muster_api::Method::Post, "/machines", &report(9.0))
+            .key(&app.fresh_key())
+            .agent("mac:muster-host"),
+    )
+    .await
+    .expect(StatusCode::OK);
+
+    app.advance(SignedDuration::from_secs(1));
+    let later = app.send(post(3.0)).await;
+    later.expect(StatusCode::OK);
+    assert_eq!(later.json()["samples"][0]["load"], 3.0);
+
+    let list = app.get("/machines").await.json();
+    let loads: Vec<Vec<f64>> = list["machines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| {
+            m["samples"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| s["load"].as_f64().unwrap())
+                .collect()
+        })
+        .collect();
+    assert_eq!(loads, [vec![1.0, 3.0], vec![9.0]], "{list}");
+}
+
+/// A report that takes the machine's turn but stores nothing, a retry answered from its
+/// record or a reused key refused, gives the turn back: the next report is written, not
+/// answered with a sample that was never kept.
+#[tokio::test]
+async fn a_report_that_stores_nothing_gives_the_machines_turn_back() {
+    let app = App::new();
+    let post = |key: &str, load: f64| {
+        super::Req::write(muster_api::Method::Post, "/machines", &report(load))
+            .key(key)
+            .debian("debian:muster-host")
+    };
+    let loads = |list: &Value| -> Vec<f64> {
+        list["machines"][0]["samples"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["load"].as_f64().unwrap())
+            .collect()
+    };
+    app.send(post("\"first\"", 1.0))
+        .await
+        .expect(StatusCode::OK);
+
+    // Past the gap, a retry of the first is answered from its record, and the same key
+    // with another body is refused: neither stores a sample.
+    app.advance(SignedDuration::from_secs(31));
+    let retry = app.send(post("\"first\"", 1.0)).await;
+    retry.expect(StatusCode::OK);
+    assert_eq!(retry.json()["samples"][0]["load"], 1.0);
+    let reused = app.send(post("\"first\"", 5.0)).await;
+    assert!(!reused.status.is_success(), "{}", reused.status);
+
+    // So the next report, a second later, is written.
+    app.advance(SignedDuration::from_secs(1));
+    let next = app.send(post(&app.fresh_key(), 2.0)).await;
+    next.expect(StatusCode::OK);
+    assert_eq!(next.json()["samples"][0]["load"], 2.0);
+    let list = app.get("/machines").await.json();
+    assert_eq!(loads(&list), [1.0, 2.0], "{list}");
+}
+
+/// Two reports of one machine at once: one sample is kept, and both are answered with it.
+#[tokio::test]
+async fn two_reports_of_one_machine_at_once_keep_one_sample() {
+    let app = App::new();
+    let post = |load: f64| {
+        super::Req::write(muster_api::Method::Post, "/machines", &report(load))
+            .key(&app.fresh_key())
+            .debian("debian:muster-host")
+    };
+    let (a, b) = tokio::join!(app.send(post(1.0)), app.send(post(2.0)));
+    a.expect(StatusCode::OK);
+    b.expect(StatusCode::OK);
+    assert_eq!(a.json(), b.json());
+    let list = app.get("/machines").await.json();
+    assert_eq!(
+        list["machines"][0]["samples"].as_array().unwrap().len(),
+        1,
+        "{list}"
+    );
+}
+
+#[tokio::test]
 async fn a_machine_reports_for_itself_and_every_machine_is_listed_by_machine_then_time() {
     let app = App::new();
     let post = |agent: &'static str, body: Value| {

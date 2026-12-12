@@ -8,9 +8,11 @@
 //! cursor), and it goes back to the overlap once a page comes back short, or as soon as it
 //! reaches a change set more than [`CATCH_UP_SPAN`] past the newest stamp any read had
 //! returned when it last went back: a commit that a full page passed before it was visible
-//! is read there, with no clock involved. What it holds is one page of change sets and the
-//! notices waiting for their push, never the feed from the overlap to the end, which after
-//! a burst of writes ran to gigabytes (#236). For each new change set it works out who is told
+//! is read there, with no clock involved ([`crate::feed`], which `GET /v1/stream` shares).
+//! What it holds is one page of change sets and the notices waiting for their push (at most
+//! [`HOLD`] a recipient in each place, below), never
+//! the feed from the overlap to the end, which after a burst of writes ran to gigabytes
+//! (#236). For each new change set it works out who is told
 //! ([`muster_core::event_notices`]: the holder of the claim each commit began with, and the
 //! subscribers), and which tasks it left ready, and writes the notices into the inboxes
 //! ([`Store::write_notices`], at most [`WRITE_BATCH`] a transaction, each written once). The
@@ -31,8 +33,10 @@
 //! notice still owed, so a crash between the write and the push repeats the push: `rex` push
 //! is at least once (docs/notices.md, "Delivery guarantees"). That retry runs beside the
 //! feed, not ahead of it, so owed pushes that hang, or a store that can't list them, hold
-//! back no new notice; it takes only notices made before the notifier started, whose pushes
-//! the feed never makes again.
+//! back no new notice; it takes only notices written before the notifier started, whose
+//! pushes the feed never makes again. It tells them by their number, below `counter:notices`
+//! as it read it before the notifier wrote anything, not by the clock, which a step back
+//! would have put behind the notices the last process made (#220).
 //! It gives a push up after [`PUSH_TRIES`] tries or [`PUSH_RETRY_WINDOW`] after the notice
 //! was made, recorded for `muster doctor`'s `pending_pushes`.
 //!
@@ -77,6 +81,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{Id as TaskRun, JoinSet};
 
 use crate::AppState;
+use crate::feed::{Follower, Page};
 use crate::push::{Outcome, Outgoing, PUSH_TIMEOUT, Pusher, urgent};
 
 /// How often the notifier reads the change feed.
@@ -87,8 +92,8 @@ pub const OVERLAP: SignedDuration = SignedDuration::from_secs(5);
 
 /// How far past the newest stamp read when it last went back to the overlap a catch-up
 /// delivers before it goes back again, in stamp space. A commit visible up to
-/// `OVERLAP - CATCH_UP_SPAN` after its stamp is never skipped (the proof is on the
-/// notifier's `read_page`).
+/// `OVERLAP - CATCH_UP_SPAN` after its stamp is never skipped (the proof is on
+/// `Follower::sort` in `crate::feed`, which `GET /v1/stream` follows the feed with too).
 pub const CATCH_UP_SPAN: SignedDuration = SignedDuration::from_secs(1);
 
 /// The change sets one read of the feed asks for (ADR 0004's default page).
@@ -117,8 +122,8 @@ pub const PUSH_TRIES: u32 = 5;
 /// How long after a notice was made a starting notifier still pushes it.
 pub const PUSH_RETRY_WINDOW: SignedDuration = SignedDuration::from_hours(24);
 
-/// How many times a starting notifier tries to read a page of the owed pushes before it
-/// leaves them for the next start.
+/// How many times a starting notifier tries to read the owed pushes (`counter:notices`, then
+/// each page) before it leaves them for the next start: the reads that fail, in all.
 pub const RETRY_READS: u32 = 3;
 
 /// The most unpassed commits [`Waiting`] keeps: five and a half hours of N4's peak, long
@@ -382,8 +387,6 @@ pub fn run<S: Store + 'static>(
     state: AppState<S>,
 ) -> impl Future<Output = anyhow::Result<()>> + Send {
     let settings = state.notices().settings();
-    // Before anything this process makes a notice from: the owed-push retry takes only
-    // notices made earlier, so it never pushes again one the scan or the feed owns.
     let begun = state.now();
     let start = cursor_path(&settings, state.config()).and_then(|path| {
         let start = if let Some(cursor) = read_cursor(&path)? {
@@ -405,7 +408,7 @@ pub fn run<S: Store + 'static>(
             settings.push_timeout,
         )?;
         let mut notifier = Notifier::new(state, Arc::new(pusher), path, start);
-        notifier.run(start, begun).await
+        notifier.run(start).await
     }
 }
 
@@ -415,17 +418,8 @@ struct Notifier<S> {
     state: AppState<S>,
     pusher: Arc<Pusher>,
     cursor_path: PathBuf,
-    /// Where the first read starts: the overlap before the cursor, or the clock.
-    first: Versionstamp,
-    newest: Option<Versionstamp>,
-    /// Where the next read starts while the notifier catches up: past the last full page.
-    catching_up: Option<Versionstamp>,
-    /// The last stamp a catch-up delivers before it reads the overlap again:
-    /// [`CATCH_UP_SPAN`] past `seen` when the last reading of the overlap began.
-    bound: Versionstamp,
-    /// The newest stamp any read of the feed has returned, delivered or not.
-    seen: Versionstamp,
-    delivered: BTreeSet<Versionstamp>,
+    /// Its place in the change feed: from the overlap before the cursor, or the clock.
+    feed: Follower,
     /// The deferral scan's last instant.
     deferrals_since: Timestamp,
     batch: PushBatch<Outgoing>,
@@ -441,10 +435,8 @@ struct Notifier<S> {
 
 impl<S: Store + 'static> Notifier<S> {
     fn new(state: AppState<S>, pusher: Arc<Pusher>, cursor_path: PathBuf, start: Start) -> Self {
-        // `seen` starts at the newest stamp known to have been read: the cursor, which a
-        // read returned before it was saved, or with no cursor the starting point itself,
-        // past which nothing has been read. A stamp no read has returned would let the first
-        // catch-up run past a commit that is still to become visible.
+        // `seen` is the newest stamp known to have been read ([`Follower::new`]): the
+        // cursor, which a read returned before it was saved, or the starting point itself.
         let (first, seen, deferrals_since, saved) = match start {
             Start::Cursor(cursor) => {
                 let first = cursor.saturating_sub(OVERLAP);
@@ -461,13 +453,7 @@ impl<S: Store + 'static> Notifier<S> {
             state,
             pusher,
             cursor_path,
-            first,
-            newest: None,
-            catching_up: None,
-            // The start reads from `first` as a reading of the overlap does.
-            bound: stamp_after(seen, CATCH_UP_SPAN),
-            seen,
-            delivered: BTreeSet::new(),
+            feed: Follower::new(first, seen),
             deferrals_since,
             batch: PushBatch::new(window),
             overflow: BTreeMap::new(),
@@ -477,9 +463,8 @@ impl<S: Store + 'static> Notifier<S> {
         }
     }
 
-    /// Runs from `start`; `begun` is the instant [`run`] was called, before any notice this
-    /// process writes was made.
-    async fn run(&mut self, start: Start, begun: Timestamp) -> anyhow::Result<()> {
+    /// Runs from `start`.
+    async fn run(&mut self, start: Start) -> anyhow::Result<()> {
         let mut submitted = Submitted::take(Arc::clone(self.state.notices()))?;
         // Nothing touches the store before the clock guard's first reading says the clock is
         // in step: the starting point is already taken, and the guard's reading, which lets
@@ -487,13 +472,19 @@ impl<S: Store + 'static> Notifier<S> {
         while self.state.vitals().clock() == crate::ClockState::BehindFeed {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        // `begun`, not now: the scan at a start with no cursor writes its notices at the
-        // start's instant, and the reaper may hand over a warning made before now.
+        // Nothing is written before the retry has read `counter:notices`, or given up: the
+        // notices numbered below it are the ones it owns, and every one this process writes
+        // is numbered at or above it, whatever its `created_at` says. The scan at a start with
+        // no cursor writes its notices at the start's instant, the reaper may hand over a
+        // warning made before now, and a clock stepped back puts the notices the last process
+        // made after now: none of them decides.
+        let (counted, read) = oneshot::channel();
         self.retrying.spawn(retry_owed(
             self.state.clone(),
             Arc::clone(&self.pusher),
-            begun,
+            counted,
         ));
+        let _ = read.await;
         if let Start::NoCursor { from, at } = start {
             self.no_cursor_start(from, at).await?;
         }
@@ -508,7 +499,7 @@ impl<S: Store + 'static> Notifier<S> {
                 }
                 // A backlog: the next page now, not at the next poll, whatever pushes run: a
                 // recipient's notices past [`HOLD`] wait in the store, not in memory.
-                () = core::future::ready(()), if self.catching_up.is_some() => {
+                () = core::future::ready(()), if self.feed.catching_up().is_some() => {
                     let now = self.state.now();
                     if let Err(error) = self.read_page(now).await {
                         tracing::warn!(%error, "the notifier's read failed; the next poll tries again");
@@ -595,73 +586,26 @@ impl<S: Store + 'static> Notifier<S> {
 
     /// Reads one page of the feed and delivers its new change sets: past the last full page
     /// while the notifier catches up, otherwise from the overlap before the newest stamp
-    /// seen. A full page leaves it catching up, so the next page is read at once; a short
-    /// one, or a read or a write that fails, sends the next read back to the overlap, at the
-    /// next poll, where the change sets already delivered are dropped.
-    ///
-    /// A catch-up delivers nothing past `bound`: at the first change set beyond it, it reads
-    /// the overlap again at once, from `OVERLAP` before the newest stamp delivered, and the
-    /// bound moves to [`CATCH_UP_SPAN`] past the newest stamp read so far (`seen`), which is
-    /// past that change set, so the catch-up always moves on. No commit that becomes
-    /// visible within `OVERLAP - CATCH_UP_SPAN` of its stamp `s` is skipped, and no clock is
-    /// read. A read returns only stamps that exist when it is made, so once a read has
-    /// returned a stamp past `s + visible`, `s` is visible to every read after it; until
-    /// then `seen`, and with it every bound set and every stamp delivered, stays under
-    /// `s + visible + CATCH_UP_SPAN`. The first reading of the overlap after that read (at
-    /// the bound, or at a poll once a page comes back short) therefore starts at or before
-    /// `s` and finds it. If no such read comes, the writes have stopped, the pages come back
-    /// short, and each poll reads the overlap from before `s` until it is visible.
+    /// delivered. A full page leaves it catching up, so the next page is read at once; a
+    /// short one, or a read or a write that fails, sends the next read back to the overlap,
+    /// at the next poll, where the change sets already delivered are dropped. A catch-up
+    /// goes back to the overlap at once past [`CATCH_UP_SPAN`], by the rule on
+    /// [`Follower::sort`], which reads no clock.
     async fn read_page(&mut self, now: Timestamp) -> StoreResult<()> {
-        let since = match self.catching_up.take() {
-            Some(next) => next,
-            None => self.reread(),
-        };
+        let since = self.feed.since();
         let page = self.state.store().changes_since(since, PAGE).await?;
-        let full = page.len() >= usize::try_from(PAGE.get()).unwrap_or(usize::MAX);
-        let last = page.last().map(|set| set.versionstamp);
-        if let Some(last) = last {
-            self.seen = self.seen.max(last);
-        }
-        let bound = self.bound;
-        let mut fresh: Vec<ChangeSet> = page
-            .into_iter()
-            .filter(|set| !self.delivered.contains(&set.versionstamp))
-            .collect();
-        let past_bound = fresh.iter().position(|set| set.versionstamp > bound);
-        if let Some(at) = past_bound {
-            fresh.truncate(at);
-        }
+        let Page { fresh, end } = self.feed.sort(page);
         if !fresh.is_empty() {
             let subscriptions = self.state.store().subscriptions(now).await?;
             for set in &fresh {
                 let notices =
                     changeset_notices(self.state.store(), set, &subscriptions, now).await?;
                 self.deliver(notices, Some(set.versionstamp)).await?;
-                self.delivered.insert(set.versionstamp);
-                self.newest = Some(
-                    self.newest
-                        .map_or(set.versionstamp, |n| n.max(set.versionstamp)),
-                );
+                self.feed.delivered(set.versionstamp);
             }
         }
-        if let Some(newest) = self.newest {
-            let floor = newest.saturating_sub(OVERLAP);
-            self.delivered.retain(|stamp| *stamp >= floor);
-        }
-        self.catching_up = if past_bound.is_some() {
-            Some(self.reread())
-        } else {
-            last.and_then(Versionstamp::next).filter(|_| full)
-        };
+        self.feed.finish(end);
         Ok(())
-    }
-
-    /// Where a reading of the overlap starts, `OVERLAP` before the newest stamp delivered;
-    /// the catch-up from it delivers up to [`CATCH_UP_SPAN`] past the newest stamp read.
-    fn reread(&mut self) -> Versionstamp {
-        self.bound = stamp_after(self.seen, CATCH_UP_SPAN);
-        self.newest
-            .map_or(self.first, |newest| newest.saturating_sub(OVERLAP))
     }
 
     async fn deferral_scan(&mut self, now: Timestamp) -> StoreResult<()> {
@@ -769,7 +713,7 @@ impl<S: Store + 'static> Notifier<S> {
             self.start_pushes(self.state.now());
         } else if self.batch.is_empty()
             && self.pushes.is_idle()
-            && let Some(cursor) = self.newest.and_then(Versionstamp::next)
+            && let Some(cursor) = self.feed.newest().and_then(Versionstamp::next)
         {
             self.save(cursor)?;
         }
@@ -791,7 +735,7 @@ impl<S: Store + 'static> Notifier<S> {
         let mut overflow = core::mem::take(&mut self.overflow);
         let number = self
             .pushes
-            .started(self.newest.and_then(Versionstamp::next), batch.len());
+            .started(self.feed.newest().and_then(Versionstamp::next), batch.len());
         for (agent, items) in batch {
             let queue = Queue {
                 items,
@@ -1032,13 +976,6 @@ impl Drop for Submitted {
     }
 }
 
-/// The first stamp `by` after `stamp`'s millisecond, in stamp space.
-fn stamp_after(stamp: Versionstamp, by: SignedDuration) -> Versionstamp {
-    let by = u64::try_from(by.as_millis()).unwrap_or(0);
-    let millis = stamp.unix_millis().saturating_add(by);
-    Versionstamp::from_raw(millis.saturating_mul(1 << 16))
-}
-
 /// The time from the commit stamped `stamp` to `now`: both are the server host's clock.
 fn lag(stamp: Versionstamp, now: Timestamp) -> Duration {
     let millis = i64::try_from(stamp.unix_millis()).unwrap_or(i64::MAX);
@@ -1057,20 +994,37 @@ fn key(notice: &NewNotice) -> NoticeKey {
     )
 }
 
-/// Pushes again every notice made before `started` that is still owed its push, a page at a
-/// time: those a crash left between their write and their push, and those whose push failed
-/// before. It runs beside the feed, so it holds back no new notice, and it leaves alone the
-/// notices made since, whose pushes the feed's batches own. One tried [`PUSH_TRIES`] times,
-/// or made [`PUSH_RETRY_WINDOW`] ago or more, is given up instead. A read that fails is
-/// logged, counted for `muster doctor` ([`Hub::owed_read_failures`]) and tried again after a
-/// poll, [`RETRY_READS`] times in all; then the rest waits for the next start.
+/// Pushes again every notice written before the notifier started that is still owed its
+/// push, a page at a time: those a crash left between their write and their push, and those
+/// whose push failed before. It first reads `counter:notices`, and says so on `counted`,
+/// which the notifier waits for before it writes anything: the notices numbered below it
+/// are the ones written before, whatever their `created_at`, which a clock stepped back
+/// would put after now. It runs beside the feed, so it holds back no new notice, and it
+/// leaves alone the notices written since, whose pushes the feed's batches own. One tried
+/// [`PUSH_TRIES`] times, or made [`PUSH_RETRY_WINDOW`] ago or more, is given up instead. A
+/// read that fails is logged, counted for `muster doctor` ([`Hub::owed_read_failures`]) and
+/// tried again after a poll, [`RETRY_READS`] times in all; then the rest waits for the next
+/// start.
 async fn retry_owed<S: Store + 'static>(
     state: AppState<S>,
     pusher: Arc<Pusher>,
-    started: Timestamp,
+    counted: oneshot::Sender<()>,
 ) {
-    let mut after = None;
     let mut failed = 0;
+    // Dropped unsent when it gives up, which lets the notifier go on as well.
+    let before = loop {
+        match state.store().notice_counter().await {
+            Ok(next) => break next,
+            Err(error) => {
+                if !read_failed(&state, &mut failed, &error) {
+                    return;
+                }
+                tokio::time::sleep(POLL).await;
+            }
+        }
+    };
+    let _ = counted.send(());
+    let mut after = None;
     loop {
         let page = match state
             .store()
@@ -1079,16 +1033,9 @@ async fn retry_owed<S: Store + 'static>(
         {
             Ok(page) => page,
             Err(error) => {
-                state
-                    .notices()
-                    .owed_read_failures
-                    .fetch_add(1, Ordering::Relaxed);
-                failed += 1;
-                if failed >= RETRY_READS {
-                    tracing::warn!(%error, "can't read the owed pushes; they wait for the next start");
+                if !read_failed(&state, &mut failed, &error) {
                     return;
                 }
-                tracing::warn!(%error, "can't read the owed pushes; trying again");
                 tokio::time::sleep(POLL).await;
                 continue;
             }
@@ -1100,7 +1047,7 @@ async fn retry_owed<S: Store + 'static>(
         after = Some((last.notice.agent.clone(), last.notice.number));
         let page: Vec<PendingPush> = page
             .into_iter()
-            .filter(|owed| owed.notice.created_at < started)
+            .filter(|owed| owed.notice.number < before)
             .collect();
         let now = state.now();
         let (batch, given_up) = owed_batch(state.store(), page, now).await;
@@ -1117,6 +1064,26 @@ async fn retry_owed<S: Store + 'static>(
             return;
         }
     }
+}
+
+/// Logs a read of the owed pushes that failed and counts it for `muster doctor`; whether
+/// to try again, which it does until [`RETRY_READS`] have failed.
+fn read_failed<S: Store>(
+    state: &AppState<S>,
+    failed: &mut u32,
+    error: &muster_store::StoreError,
+) -> bool {
+    state
+        .notices()
+        .owed_read_failures
+        .fetch_add(1, Ordering::Relaxed);
+    *failed += 1;
+    if *failed >= RETRY_READS {
+        tracing::warn!(%error, "can't read the owed pushes; they wait for the next start");
+        return false;
+    }
+    tracing::warn!(%error, "can't read the owed pushes; trying again");
+    true
 }
 
 /// Pushes each recipient's batch to its target, all at once, each within its timeout, and

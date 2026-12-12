@@ -9,12 +9,9 @@ use muster_ui::screens::{self, Screen};
 use muster_ui::snapshot::Snapshot;
 use muster_ui::theme::{Ink, Mode, Style, Theme};
 
-fn fixture(name: &str) -> Snapshot {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures")
-        .join(format!("{name}.json"));
-    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
-}
+mod common;
+
+use common::{fixture, three_machines, with_more_agents};
 
 /// The screen as lines of text, as `rex capture` would read the pane.
 fn text(snapshot: &Snapshot, screen: Screen, cols: u16, rows: u16) -> String {
@@ -315,16 +312,16 @@ fn a_tall_wide_pane_uses_its_height() {
 }
 
 #[test]
-fn the_two_column_form_is_drawn_as_it_is_on_any_height() {
+fn the_two_column_form_is_the_same_on_every_height_that_holds_it() {
     let s = fixture("needs-you");
     let lines = |rows| {
         text(&s, Screen::Overview, 130, rows)
             .lines()
-            .take(40)
+            .take(80)
             .map(str::to_owned)
             .collect::<Vec<_>>()
     };
-    assert_eq!(lines(60), lines(120));
+    assert_eq!(lines(90), lines(120));
 }
 
 #[test]
@@ -1552,7 +1549,8 @@ fn the_machines_row_names_each_machine_its_load_and_a_sustained_strain() {
     assert!(page.contains("0.25 / CPU"), "{page}");
 }
 
-/// On a narrow column the figures are cut, never the strain: it comes first.
+/// On a narrow column the figures are cut, never the strain: it comes first, and then the
+/// strained figures.
 #[test]
 fn a_machines_strain_outlasts_its_figures_as_the_column_narrows() {
     let base = fixture("all-clear");
@@ -1579,13 +1577,13 @@ fn a_machines_strain_outlasts_its_figures_as_the_column_narrows() {
             line.contains("debian  ▲ cpu, memory, gpu_memory 10m  mem "),
             "{cols}: {line}"
         );
-        cut |= !line.contains("gpu 97%");
+        cut |= !line.contains("disk 60%");
     }
     assert!(cut, "the figures were never cut");
     let page = text(&s, Screen::Overview, 240, 140);
     assert!(
         page.contains(
-            "debian  ▲ cpu, memory, gpu_memory 10m  mem 97% · swap 25% · disk 60% · gpu 97%"
+            "debian  ▲ cpu, memory, gpu_memory 10m  mem 97% · gpu mem 96% · swap 25% · disk 60%"
         ),
         "{page}"
     );
@@ -1605,4 +1603,295 @@ fn the_machines_row_says_when_none_reports_and_is_absent_on_an_older_server() {
     assert!(!page.contains("MACHINES"), "{page}");
     // A snapshot taken before the UI read machines has none, and draws as it did.
     assert_eq!(fixture("all-clear").machines, None);
+}
+
+#[test]
+fn every_machine_is_on_the_screen_at_common_sizes_and_on_health_and_narrow() {
+    for name in ["needs-you", "all-clear"] {
+        let s = three_machines(name);
+        // 1820×1400 in two widths of cell, 2000×1600 and 2400×1600, then health and the
+        // narrow form.
+        for (screen, cols, rows) in [
+            (Screen::Overview, 130, 50),
+            (Screen::Overview, 182, 50),
+            (Screen::Overview, 142, 57),
+            (Screen::Overview, 171, 57),
+            (Screen::Health, 171, 57),
+            (Screen::Health, 130, 50),
+            (Screen::Narrow, 54, 57),
+        ] {
+            let page = text(&s, screen, cols, rows);
+            for said in ["MACHINES", "▲ cpu 10m", "▲ memory, disk 10m", "silent 24m"] {
+                assert!(
+                    page.contains(said),
+                    "{name} {screen:?} {cols}x{rows}: {said}\n{page}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn only_the_strained_figure_is_in_the_warn_colour() {
+    let f = frame(&three_machines("all-clear"), Screen::Health, 171, 57);
+    let warn = cell_of(&f, "▲ cpu").fg;
+    // Short of CPU: the load, not its memory or disk.
+    assert_eq!(cell_of(&f, "1.90").fg, warn);
+    assert_ne!(cell_of(&f, "mem 50%").fg, warn);
+    assert_ne!(cell_of(&f, "disk 50%").fg, warn);
+    // Short of memory and disk: those, not its low load or its swap.
+    assert_eq!(cell_of(&f, "mem 93%").fg, warn);
+    assert_eq!(cell_of(&f, "disk 94%").fg, warn);
+    assert_ne!(cell_of(&f, "0.25").fg, warn);
+    assert_ne!(cell_of(&f, "swap 70%").fg, warn);
+}
+
+#[test]
+fn a_machines_line_is_spaced_by_time_so_a_silence_shows() {
+    let page = text(&three_machines("all-clear"), Screen::Narrow, 54, 57);
+    // The chart of the machine named at the start of a row is the row under it.
+    let chart = |name: &str| -> Vec<bool> {
+        let mut lines = page
+            .lines()
+            .skip_while(|l| !l.trim().starts_with(&format!("{name}  ")));
+        let line = lines.nth(1).expect("its chart");
+        let bars: Vec<bool> = line.chars().map(|c| ('▁'..='█').contains(&c)).collect();
+        let first = bars.iter().position(|b| *b).expect("bars");
+        // To the limit's words, which end the row.
+        let end = line.chars().position(|c| c == '≤').expect("the limit") - 1;
+        bars[first..end].to_vec()
+    };
+    let gaps = |bars: &[bool]| bars.windows(2).filter(|w| w[0] && !w[1]).count();
+    assert!(chart("busy").iter().all(|b| *b), "{page}");
+    // Twelve minutes of no report are a gap, with bars on both sides.
+    let full = chart("full");
+    assert_eq!(gaps(&full), 1, "{page}");
+    assert_eq!(full.last(), Some(&true), "{page}");
+    // Silent for 24 of the 60: the chart stops well short of now.
+    let quiet = chart("quiet");
+    let drawn = quiet.iter().filter(|b| **b).count();
+    assert_eq!(quiet.last(), Some(&false), "{page}");
+    assert!(
+        drawn * 10 < quiet.len() * 7 && drawn * 2 > quiet.len(),
+        "{drawn} of {}\n{page}",
+        quiet.len()
+    );
+}
+
+/// The frame of the overview with the agents' list asked to start at `from`, and its
+/// lines.
+fn scrolled(snapshot: &Snapshot, cols: u16, rows: u16, from: u16) -> (Frame, Vec<String>) {
+    let model = Model::new(snapshot, snapshot.taken_at, TimeZone::UTC);
+    let mut canvas = Canvas::new(cols, rows, Theme::new(Mode::Light), Pixels::TextOnly);
+    canvas.scroll_agents(from);
+    screens::draw(Screen::Overview, &model, &mut canvas);
+    let f = canvas.finish();
+    let lines = (0..rows).map(|y| row_text(&f, y)).collect();
+    (f, lines)
+}
+
+/// The row of the first line holding `what`.
+fn row_of(lines: &[String], what: &str) -> usize {
+    lines
+        .iter()
+        .position(|l| l.contains(what))
+        .unwrap_or_else(|| panic!("{what} in\n{}", lines.join("\n")))
+}
+
+/// Two columns at 1820×1400 and 2000×1600, three at 2400×1600 and on a short wide pane.
+const LIST_SIZES: [(u16, u16); 4] = [(130, 50), (142, 57), (171, 57), (182, 50)];
+
+#[test]
+fn a_long_agent_list_scrolls_and_the_rest_keeps_its_place() {
+    for name in ["needs-you", "all-clear"] {
+        let base = three_machines(name);
+        let long = with_more_agents(&base, 9);
+        let longer = with_more_agents(&base, 20);
+        for (cols, rows) in LIST_SIZES {
+            let size = format!("{name} {cols}x{rows}");
+            let (f, page) = scrolled(&long, cols, rows, 0);
+            let list = f.agents.expect("an agents' list");
+            assert!(list.most > 0, "{size}");
+            let below = format!("↓ +{} more · j", list.most);
+            row_of(&page, &below);
+            assert!(!page.iter().any(|l| l.contains("↑ +")), "{size}");
+            // The header, the first responder, the cards, every machine, the vitals.
+            for said in [
+                "AGENTS 16",
+                "◑ first responder",
+                "MACHINES",
+                "▲ cpu 10m",
+                "silent 24m",
+                "VITALS",
+                "read p95",
+                "write p95",
+                "memory",
+                "last export",
+            ] {
+                row_of(&page, said);
+            }
+            if name == "needs-you" {
+                row_of(&page, "BLOCKED ON YOU  uwb-142");
+                row_of(&page, "BLOCKED ON YOU  mus-61");
+            }
+            // More agents move nothing. What is under the horizon moves with its items,
+            // which list their leases, as does all of the third column.
+            let (g, more) = scrolled(&longer, cols, rows, 0);
+            assert_eq!(g.agents.unwrap().area, list.area, "{size}");
+            if cols < 150 {
+                for said in ["MACHINES", "HORIZON", "ready queue"] {
+                    assert_eq!(row_of(&page, said), row_of(&more, said), "{size} {said}");
+                }
+            }
+            // Scrolled to the end: the count is over the list, the last strip shown.
+            let (h, end) = scrolled(&long, cols, rows, u16::MAX);
+            assert_eq!(h.agents.unwrap().first, list.most, "{size}");
+            row_of(&end, &format!("↑ +{} more · k", list.most));
+            assert!(!end.iter().any(|l| l.contains("↓ +")), "{size}");
+            for said in ["MACHINES", "VITALS", "ready queue"] {
+                assert_eq!(row_of(&page, said), row_of(&end, said), "{size} {said}");
+            }
+            // In the middle, both.
+            let (_, middle) = scrolled(&long, cols, rows, 1);
+            row_of(&middle, "↑ +1 more · k");
+            row_of(&middle, &format!("↓ +{} more · j", list.most - 1));
+        }
+    }
+}
+
+#[test]
+fn every_agent_is_reached_by_scrolling_and_a_marker_answers_a_click() {
+    use muster_ui::canvas::Target;
+    let s = with_more_agents(&fixture("needs-you"), 5);
+    let ids: Vec<String> = Model::new(&s, s.taken_at, TimeZone::UTC)
+        .strips
+        .iter()
+        .map(|s| s.task.to_string())
+        .collect();
+    for (cols, rows) in [(130, 50), (182, 50), (80, 40)] {
+        let most = scrolled(&s, cols, rows, 0).0.agents.unwrap().most;
+        let mut seen = Vec::new();
+        for from in 0..=most {
+            let (f, _) = scrolled(&s, cols, rows, from);
+            seen.extend(f.hot.iter().filter_map(|(area, t)| match t {
+                Target::Task(id) if f.agents.unwrap().area.contains(area.as_position()) => {
+                    Some(id.to_string())
+                }
+                _ => None,
+            }));
+            for (hidden, key) in [(from, 'k'), (most - from, 'j')] {
+                let marked = f.hot.iter().any(|(area, t)| {
+                    *t == Target::Key(key) && f.agents.unwrap().area.contains(area.as_position())
+                });
+                assert_eq!(marked, hidden > 0, "{cols}x{rows} from {from}: {key}");
+            }
+        }
+        for id in &ids {
+            assert!(seen.contains(id), "{cols}x{rows}: {id} never shown");
+        }
+    }
+}
+
+#[test]
+fn a_list_that_fits_says_no_more_and_does_not_scroll() {
+    let s = fixture("needs-you");
+    for (cols, rows) in [(330, 57), (130, 90), (80, 90)] {
+        let (f, page) = scrolled(&s, cols, rows, 3);
+        let list = f.agents.expect("an agents' list");
+        assert_eq!((list.first, list.most), (0, 0), "{cols}x{rows}");
+        assert!(
+            !page.iter().any(|l| l.contains(" more · ")),
+            "{cols}x{rows}"
+        );
+    }
+}
+
+#[test]
+fn the_narrow_forms_list_scrolls_over_the_machines_and_vitals() {
+    let s = with_more_agents(&three_machines("needs-you"), 20);
+    let (f, page) = scrolled(&s, 54, 57, 0);
+    let most = f.agents.unwrap().most;
+    for said in [
+        "AGENTS 27",
+        "first responder",
+        "MACHINES",
+        "silent 24m",
+        "HORIZON",
+        "VITALS",
+        &format!("↓ +{most} more · j"),
+    ] {
+        row_of(&page, said);
+    }
+    let (_, end) = scrolled(&s, 54, 57, u16::MAX);
+    row_of(&end, &format!("↑ +{most} more · k"));
+    assert_eq!(row_of(&page, "MACHINES"), row_of(&end, "MACHINES"));
+    assert_eq!(row_of(&page, "VITALS"), row_of(&end, "VITALS"));
+}
+
+/// Over many sizes, lengths and scroll positions: the list never panics, starts where
+/// it was asked to as far as its end allows, and on a pane that holds it counts exactly
+/// the strips it doesn't show, over and under them.
+#[test]
+fn the_agents_list_counts_exactly_what_it_hides_at_every_size() {
+    use muster_ui::canvas::Target;
+    for name in ["needs-you", "all-clear"] {
+        for base in [fixture(name), three_machines(name)] {
+            let machines = base.machines.is_some();
+            for extra in [0, 3, 25] {
+                let s = with_more_agents(&base, extra);
+                let total = Model::new(&s, s.taken_at, TimeZone::UTC).strips.len();
+                for cols in [40, 80, 100, 130, 149, 150, 182] {
+                    for rows in [3, 8, 20, 40, 50, 57, 120] {
+                        for from in [0, 1, u16::MAX] {
+                            let size = format!("{name} +{extra} {cols}x{rows} from {from}");
+                            let (f, page) = scrolled(&s, cols, rows, from);
+                            let list = f.agents.expect("an agents' list");
+                            assert_eq!(list.first, from.min(list.most), "{size}");
+                            let mut shown: Vec<String> = f
+                                .hot
+                                .iter()
+                                .filter_map(|(area, t)| match t {
+                                    Target::Task(id) if list.area.contains(area.as_position()) => {
+                                        Some(id.to_string())
+                                    }
+                                    _ => None,
+                                })
+                                .collect();
+                            shown.dedup();
+                            // Two columns keep two strips, even on a pane too short for
+                            // what is under them.
+                            if (100..150).contains(&cols) && rows >= 20 {
+                                assert!(shown.len() >= total.min(2), "{size}");
+                            }
+                            if rows < 40 {
+                                continue;
+                            }
+                            assert_eq!(
+                                usize::from(list.most),
+                                total - shown.len(),
+                                "{size}\n{}",
+                                page.join("\n")
+                            );
+                            let up = list.first;
+                            let down = list.most - list.first;
+                            let said = |what: String| page.iter().any(|l| l.contains(&what));
+                            assert_eq!(said(format!("↑ +{up} more")), up > 0, "{size}");
+                            assert_eq!(said(format!("↓ +{down} more")), down > 0, "{size}");
+                            assert!(!said("↑ +0".into()) && !said("↓ +0".into()), "{size}");
+                            // However long the list, what is under it stays on the screen.
+                            if machines && rows >= 50 {
+                                for under in ["MACHINES", "silent 24m", "VITALS", "write p95"] {
+                                    assert!(
+                                        said(under.into()),
+                                        "{size}: {under}\n{}",
+                                        page.join("\n")
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

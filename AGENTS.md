@@ -31,6 +31,9 @@ read a `SKILL.md` directly if your agent has no skill loader:
   or a report, and never print your claim token (`MUSTER_TOKEN`).
 - **Never write AI attribution**: no `Co-Authored-By` trailer, no "Generated with" footer, no
   session link, in a commit or a pull request.
+- **Never put images for a pull request in a commit** (before/after renders, screenshots): put them
+  in a pull request comment or your share folder. Once pushed, taking them out of the branch's
+  history would need a force-push, and a merge commit would keep them in `main` for good.
 - **Never run heavy cargo on the Mac outside `mac-cargo-lock`.** On the Mac run only what
   [What runs where](docs/development/pull-requests.md#what-runs-where) allows: `cargo fmt --all
   --check` and targeted tests, `mac-cargo-lock cargo test -p <crate> <filter>`. CI runs the

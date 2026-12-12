@@ -39,6 +39,8 @@ pub(crate) struct Hooked {
     during_scan: Mutex<Option<(WriteContext, CloseRequest)>>,
     /// Whether reading the owed pushes fails.
     owed_unreadable: std::sync::atomic::AtomicBool,
+    /// Whether reading `counter:notices` fails.
+    counter_unreadable: std::sync::atomic::AtomicBool,
     /// What the coming writes of notices do, the first first; they succeed once it is empty.
     pub(crate) notice_faults: Mutex<VecDeque<NoticeFault>>,
     /// How many times the unread inboxes were read.
@@ -46,7 +48,7 @@ pub(crate) struct Hooked {
     /// The reads of the feed and the writes of notices, in order.
     feed_calls: Mutex<Vec<FeedCall>>,
     /// How long each read of the feed takes at least.
-    read_delay: Mutex<Duration>,
+    pub(crate) read_delay: Mutex<Duration>,
     /// When each read of the feed ended, with the change sets it returned.
     reads: Mutex<Vec<(std::time::Instant, usize)>>,
     /// When each write of notices began.
@@ -56,9 +58,9 @@ pub(crate) struct Hooked {
     subscriptions_delay: Mutex<Duration>,
     /// A change set that isn't visible yet: reads leave it out until one returns a full page
     /// past it, and it is visible from then on, as a commit that finished late would be.
-    hidden: Mutex<Option<Versionstamp>>,
+    pub(crate) hidden: Mutex<Option<Versionstamp>>,
     /// Whether a full page passed the hidden change set.
-    passed_hidden: std::sync::atomic::AtomicBool,
+    pub(crate) passed_hidden: std::sync::atomic::AtomicBool,
     /// When not zero, the hidden change set stays hidden until a read returns a stamp more
     /// than this past its own, rather than until a full page passes it.
     hidden_for: Mutex<SignedDuration>,
@@ -86,6 +88,7 @@ impl Hooked {
             inner,
             during_scan: Mutex::new(None),
             owed_unreadable: std::sync::atomic::AtomicBool::new(false),
+            counter_unreadable: std::sync::atomic::AtomicBool::new(false),
             notice_faults: Mutex::new(VecDeque::new()),
             unread_reads: std::sync::atomic::AtomicUsize::new(0),
             feed_calls: Mutex::new(Vec::new()),
@@ -428,6 +431,17 @@ impl Store for Hooked {
     }
     async fn raise_notice_counter(&self, next: NoticeNumber) -> StoreResult<()> {
         self.inner.raise_notice_counter(next).await
+    }
+    async fn notice_counter(&self) -> StoreResult<NoticeNumber> {
+        if self
+            .counter_unreadable
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(muster_store::StoreError::Unavailable(
+                "notice counter".into(),
+            ));
+        }
+        self.inner.notice_counter().await
     }
     async fn inbox(&self, query: &InboxQuery) -> StoreResult<Inbox> {
         self.inner.inbox(query).await
@@ -1126,6 +1140,42 @@ async fn a_long_poll_answers_when_a_notice_is_written() {
     .unwrap();
     assert!(empty.notices.is_empty(), "expected nothing");
     assert!(started.elapsed() >= Duration::from_secs(1));
+}
+
+/// A stop ends a long poll at once, answering what there is, so a waiting `muster inbox` never
+/// holds up the server's graceful drain (GitHub #216); a poll that starts after the stop
+/// doesn't wait at all.
+#[tokio::test]
+async fn a_stop_ends_a_long_poll_at_once() {
+    let fx = Fx::new().await;
+    let state = fx.state.clone();
+    let wait = tokio::spawn(async move {
+        crate::inbox::read(&state, &agent("mac:w1"), None, Some("60s".parse().unwrap())).await
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        !wait.is_finished(),
+        "the poll waits until something happens"
+    );
+    fx.state.stop();
+    let inbox = tokio::time::timeout(Duration::from_secs(5), wait)
+        .await
+        .expect("a stop ends the wait")
+        .unwrap()
+        .unwrap();
+    assert!(inbox.notices.is_empty(), "expected nothing");
+
+    let started = std::time::Instant::now();
+    let inbox = crate::inbox::read(
+        &fx.state,
+        &agent("mac:w1"),
+        None,
+        Some("60s".parse().unwrap()),
+    )
+    .await
+    .unwrap();
+    assert!(inbox.notices.is_empty(), "expected nothing");
+    assert!(started.elapsed() < Duration::from_secs(5));
 }
 
 // ---- Pushes and the cursor ----------------------------------------------------------
@@ -2171,6 +2221,32 @@ async fn a_late_commit_in_the_backlog_after_a_start_with_no_cursor_is_still_told
     );
 }
 
+/// At a start with no cursor, a reading of the overlap never goes back before the starting
+/// point: the commits just before it, which the ready scan stands in for, aren't told when
+/// a commit after it brings them within the overlap. (A reading from `OVERLAP` before the
+/// newest stamp delivered told the three notes before the start at the first poll after
+/// the one after it.)
+#[tokio::test]
+async fn a_start_with_no_cursor_tells_nothing_from_before_its_starting_point() {
+    let mut fx = Fx::new().await;
+    let task = fx.task().await;
+    let _ = fx.claim("mac:w1", &task).await;
+    for _ in 0..3 {
+        fx.note("mac:orch", &task).await;
+    }
+    fx.clock.advance(SignedDuration::from_millis(100)).unwrap();
+    fx.start();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    fx.note("mac:orch", &task).await;
+    let _ = fx.settle("mac:w1", 1).await;
+    tokio::time::sleep(Duration::from_millis(1_000)).await;
+    assert_eq!(
+        fx.inbox("mac:w1").await.len(),
+        1,
+        "only the note after the starting point"
+    );
+}
+
 /// The bound ADR 0004 states: a commit visible 3.5 s after its stamp, under the
 /// `OVERLAP - CATCH_UP_SPAN` (4 s) the catch-up guarantees, is still told. A full page
 /// passes it while it is hidden, the notifier reads the overlap again from past it at the
@@ -2417,6 +2493,86 @@ async fn a_push_a_crash_left_owed_is_pushed_at_the_next_start() {
     assert_eq!(calls(&log).len(), 1);
 }
 
+/// After a clock step back and a crash, the notices the last process made carry a
+/// `created_at` on the clock that was ahead, after this start's: they are still pushed once,
+/// as written before the start, and a notice written after the start is left to the feed's
+/// own push (#220).
+#[tokio::test]
+async fn an_owed_push_made_on_a_clock_that_was_ahead_is_pushed_at_the_next_start() {
+    let mut fx = Fx::new().await;
+    with_cursor(&fx);
+    let log = stand_in(&fx, 0, None);
+    let task = fx.task().await;
+    fx.push_to_rex("mac:w1").await;
+    fx.watch("mac:w1", Some("uwb"), &[NoticeKind::Closed]).await;
+    let ahead = fx
+        .written(
+            "mac:w1",
+            &task,
+            "ev-ahead",
+            fx.clock.now() + SignedDuration::from_secs(90),
+        )
+        .await;
+    fx.start();
+    assert_eq!(
+        called(&log, 1).await,
+        [format!("mac:w1 [muster #{}] {task}: closed", ahead.number)]
+    );
+    assert_eq!(fx.wait_owed(&[]).await, []);
+    // A close after the start is pushed once, by the feed's batch.
+    fx.close("mac:orch", &task, Credential::Force).await;
+    let pushed = called(&log, 2).await;
+    let closed = fx.inbox("mac:w1").await.pop().unwrap();
+    assert!(closed.number > ahead.number);
+    assert_eq!(
+        pushed[1],
+        format!("mac:w1 [muster #{}] {task}: closed", closed.number)
+    );
+    assert_eq!(fx.wait_owed(&[]).await, []);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(calls(&log).len(), 2, "a notice was pushed twice");
+}
+
+/// A store that can't read `counter:notices` holds the notifier back only while the retry
+/// tries it, [`super::RETRY_READS`] times in all: then the retry gives up, leaving the owed push
+/// for the next start, and the notifier goes on to write and push a new notice.
+#[tokio::test]
+async fn a_counter_that_cant_be_read_holds_the_notifier_back_only_while_it_is_tried() {
+    let mut fx = Fx::new().await;
+    with_cursor(&fx);
+    let log = stand_in(&fx, 0, None);
+    fx.push_to_rex("mac:w2").await;
+    fx.watch("mac:w2", Some("uwb"), &[NoticeKind::Closed]).await;
+    let task = fx.task().await;
+    let owed = fx
+        .written(
+            "mac:w2",
+            &task,
+            "ev-0",
+            fx.clock.now() - SignedDuration::from_secs(1),
+        )
+        .await;
+    fx.store
+        .counter_unreadable
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    fx.start();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    fx.close("mac:orch", &task, Credential::Force).await;
+    let pushed = called(&log, 1).await;
+    let closed = fx.inbox("mac:w2").await.pop().unwrap();
+    assert_ne!(closed.number, owed.number);
+    assert_eq!(
+        pushed,
+        [format!("mac:w2 [muster #{}] {task}: closed", closed.number)]
+    );
+    assert_eq!(
+        fx.state.notices().owed_read_failures(),
+        u64::from(super::RETRY_READS)
+    );
+    let want = [("mac:w2".to_owned(), owed.number.get(), 0)];
+    assert_eq!(fx.wait_owed(&want).await, want);
+}
+
 /// A push that fails stays owed with a try counted, is tried again at each start, and is
 /// given up after its fifth try, as is one made a day ago, untried; doctor's backlog counts
 /// both.
@@ -2628,9 +2784,10 @@ async fn an_owed_list_that_cant_be_read_holds_back_no_new_notice() {
     assert_eq!(fx.wait_owed(&want).await, want);
 }
 
-/// The scan at a start with no cursor writes its notices at the start's instant, before the
-/// retry of the owed pushes takes its own; the retry leaves them to the scan's push, which
-/// owns them, and doesn't push them a second time while that push is still in flight.
+/// The scan at a start with no cursor writes its notices after the retry of the owed pushes
+/// has read `counter:notices`, and numbers them from the clock, above it; the retry leaves
+/// them to the scan's push, which owns them, and doesn't push them a second time while that
+/// push is still in flight.
 #[tokio::test]
 async fn the_owed_push_retry_leaves_the_no_cursor_scan_to_its_own_push() {
     let mut fx = Fx::new().await;
@@ -2655,8 +2812,8 @@ async fn the_owed_push_retry_leaves_the_no_cursor_scan_to_its_own_push() {
         .owed_unreadable
         .store(true, std::sync::atomic::Ordering::Relaxed);
     fx.start();
-    // The notifier takes its starting point when started, and the retry its own instant
-    // once it runs: a moment later, as on a real clock.
+    // A moment passes after the start, as on a real clock: the scan's notices are made at
+    // the start's instant, which the retry, going by number, doesn't look at.
     let _ = fx.clock.advance(SignedDuration::from_millis(5)).unwrap();
     let _ = called(&calls, 1).await;
     fx.store
@@ -2673,6 +2830,55 @@ async fn the_owed_push_retry_leaves_the_no_cursor_scan_to_its_own_push() {
         1,
         "the scan's notice was pushed twice: {pushed:?}"
     );
+}
+
+/// The first notice the notifier writes takes the very number the retry read from
+/// `counter:notices`: the retry leaves it to the feed's push, which owns it, and doesn't push
+/// it a second time while that push is still in flight.
+#[tokio::test]
+async fn the_owed_push_retry_leaves_the_notice_numbered_at_the_counter_to_the_feed() {
+    let mut fx = Fx::new().await;
+    with_cursor(&fx);
+    fx.state.notices().set_push_timeout(Duration::from_secs(3));
+    let log = fx.dir.path().join("calls");
+    let program = fx.dir.path().join("rex-agent");
+    // Logs each push, then hangs past the timeout, so the feed's push stays in flight.
+    muster_testkit::script::write_executable(
+        &program,
+        &format!(
+            "#!/bin/sh\nprintf '%s %s\\n' \"$2\" \"$3\" >> '{}'\nexec sleep 30\n",
+            log.display()
+        ),
+    );
+    fx.state.notices().set_rex_program(program.into_os_string());
+    fx.push_to_rex("mac:w1").await;
+    fx.watch("mac:w1", Some("uwb"), &[NoticeKind::Closed]).await;
+    let task = fx.task().await;
+    // Closed past the cursor, before the start: the feed's first read has it.
+    fx.close("mac:orch", &task, Credential::Force).await;
+    // No notice yet: the counter the retry reads is the first number.
+    assert_eq!(fx.mem.notice_counter().await.unwrap(), NoticeNumber::FIRST);
+    // The retry's reads of the owed pushes fail until the feed's push is in flight, so it
+    // reads them while that push hangs.
+    fx.store
+        .owed_unreadable
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    fx.start();
+    let _ = called(&log, 1).await;
+    fx.store
+        .owed_unreadable
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    let closed = fx.inbox("mac:w1").await.pop().unwrap();
+    assert_eq!(closed.number, NoticeNumber::FIRST);
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let pushed = calls(&log);
+    assert_eq!(
+        pushed.len(),
+        1,
+        "the feed's notice was pushed twice: {pushed:?}"
+    );
+    // A read of the owed pushes succeeded, after the push was in flight.
+    assert!(fx.state.notices().owed_read_failures() < u64::from(super::RETRY_READS));
 }
 
 // ---- The metrics ---------------------------------------------------------------------

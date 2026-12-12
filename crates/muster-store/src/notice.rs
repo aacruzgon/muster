@@ -3,8 +3,8 @@
 //!
 //! A notice is `notice:[agent, number]`, so one agent's inbox is one key range, read in number
 //! order (`notice:[$agent, $after_number]>..[$agent, ..]`, `ORDER BY id`). The numbers come from
-//! `counter:notices`, the next number to give, which only [`write_notices`] and
-//! [`raise_notice_counter`] write: both are the notifier's, so they never conflict with a
+//! `counter:notices`, the next number to give ([`notice_counter`] reads it), which only
+//! [`write_notices`] and [`raise_notice_counter`] write: both are the notifier's, so they never conflict with a
 //! request. [`write_notices`] writes a notice once: it looks for the repeat first, so the
 //! `notice_once` index is the guard of a bug, never the path of a repeat. The index doesn't
 //! hold between rows that name no task (`health`), where the look is all there is.
@@ -357,6 +357,21 @@ pub(crate) async fn raise_notice_counter(
                 tx.run(Stmt::new(RAISE_NEXT).bind(NEXT, as_int(next)?))
                     .await?;
                 Ok(())
+            }
+            .await;
+            (tx, result)
+        })
+        .await
+}
+
+/// [`crate::Store::notice_counter`].
+pub(crate) async fn notice_counter(store: &SurrealStore) -> StoreResult<NoticeNumber> {
+    store
+        .read(|tx| async move {
+            let result = async {
+                let mut res = tx.run(Stmt::new(NEXT_NUMBER)).await?;
+                let stored: Option<i64> = res.take(0)?;
+                Ok(number(stored, NoticeNumber::FIRST)?.max(NoticeNumber::FIRST))
             }
             .await;
             (tx, result)
