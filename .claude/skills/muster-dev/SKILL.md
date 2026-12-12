@@ -61,7 +61,8 @@ them; it says how to do the work they govern.
 ## A worker's change, start to finish
 
 1. **Branch and worktree:** `agent/<name>`, in the worktree `rex-agent spawn -w` made; its first
-   prompt names the branch (`spawn --task -w` adds that line for Claude, Codex and agy workers).
+   prompt names the branch and the push command (`spawn --task -w` adds that line for Claude,
+   Codex and agy workers).
 2. **First commit that builds → push and open a draft PR at once**, so CI runs on every push:
    `git push origin HEAD:agent/<name>`, then `gh pr create --draft --base main` with the
    template's body, a [rule 20](../../../docs/development/rust-style.md#commits) title and the
