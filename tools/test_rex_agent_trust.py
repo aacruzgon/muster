@@ -364,6 +364,22 @@ class TrustWatchTest(Base):
             self.assertEqual(len(pushed), 1, share)
             self.assertNotIn("accepted", log, share)
 
+    def test_a_resumed_workers_old_prompt_hook_does_not_stop_the_watch(self):
+        # Revived or resumed (#242): the prompt hook's file from before the restart is older
+        # than the watch, so the trust prompt drawn again is still accepted.
+        d = self.ra.run_dir("w-old")
+        os.makedirs(d)
+        hook = os.path.join(d, "hook-prompt.json")
+        with open(hook, "w") as f:
+            f.write("{}")
+        old = time.time() - 600
+        os.utime(hook, (old, old))
+        fake, pushed, log, _ = self.run_watch(
+            "w-old", [screen("2.1.346-yes-selected.txt")], worktree=YES_WT, cwd=YES_WT,
+            repo=YES_REPO)
+        self.assertEqual([k for k, _ in fake.keys], ["enter"])
+        self.assertIn("accepted the trust prompt", log)
+
     def test_old_wording_still_accepted(self):
         old = screen("old-workspace.txt")
         yes = old.replace(" ❯ 1. No, exit\n   2. Yes,", "   1. No, exit\n ❯ 2. Yes,")
@@ -585,6 +601,46 @@ class ResumedTest(DeliverBase):
             self.ra.cmd_handover(argparse.Namespace(name="r6"))
         self.assertIn("[from orch] one", self.ra.held_messages(d))
 
+    def test_the_handover_keeps_them_held_when_its_inbox_refuses_them(self):
+        d, _ = self.resumed("r7")
+        self.deliver("r7", "one", blocked=False)
+        self.deliver("r7", "two", blocked=False)
+        with mock.patch.object(self.ra, "worker_claude_session",
+                               lambda n, m: {"messagingSocketPath": "/s"}), \
+                mock.patch.object(self.ra, "claude_socket_send", lambda sock, text: False), \
+                mock.patch.object(self.ra, "HANDOVER_SECONDS", 0.05), \
+                mock.patch.object(self.ra, "pane_alive", lambda m: True), \
+                mock.patch.object(self.ra, "pane_prompt", lambda m: "a question"), \
+                mock.patch.object(self.ra, "paste_into_pane", lambda m, t: self.fail("pasted")), \
+                mock.patch.object(self.ra.time, "sleep", lambda s: None), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.ra.cmd_handover(argparse.Namespace(name="r7"))
+        self.assertIn("[from orch] one\n\n[from orch] two", self.ra.held_messages(d))
+
+    def test_resume_records_when_it_started_the_worker_again(self):
+        d, meta = self.make_run("r8")
+        self.took_a_prompt(d)
+        old = time.time() - 600
+        os.utime(os.path.join(d, "hook-prompt.json"), (old, old))
+        self.assertTrue(self.ra.claude_ready(d))
+        ran = []
+        whoami = lambda *a, check=True, timeout=None: argparse.Namespace(
+            returncode=0, stdout=json.dumps({"session_id": "session:s", "block_id": "block:new",
+                                             "window_id": "window:w"}), stderr="")
+        before = time.time()
+        with mock.patch.object(self.ra, "revive_command",
+                               lambda n, dd, m: (["claude", "--resume", "s-1"], None)), \
+                mock.patch.object(self.ra, "rex", whoami), \
+                mock.patch.object(self.ra, "start_trust_watch", lambda *a: None), \
+                mock.patch.object(self.ra, "exec_worker", lambda n, c, cwd=None: ran.append(c)):
+            self.ra.cmd_resume(argparse.Namespace(name="r8"))
+        with open(os.path.join(d, "meta.json")) as f:
+            got = json.load(f)
+        self.assertEqual(ran, [["claude", "--resume", "s-1"]])
+        self.assertEqual(got["block"], "block:new")
+        self.assertGreaterEqual(got["resumed_at"], before)
+        self.assertFalse(self.ra.claude_ready(d))  # its old prompt hook no longer counts
+
     def test_resume_brings_an_old_launch_up_to_date(self):
         old = {"hooks": {"Stop": [], "UserPromptSubmit": []}, "crossSessionInbound": "accept"}
         launch = ["env", "REX_AGENT_RUN=/r", "/bin/claude", "-n", "w", "--settings",
@@ -688,6 +744,17 @@ class AgyGitTest(Base):
         self.assertIn("read_file(/w/.git)", got["permissions"]["allow"])
         self.assertIn("read_file(/r/.git)", got["permissions"]["allow"])
         self.assertFalse(any(r.startswith("write_file") for r in got["permissions"]["allow"]))
+
+    def test_a_linked_path_is_allowed_by_its_real_path_too(self):
+        real = os.path.join(self.tmp.name, "real")
+        os.makedirs(os.path.join(real, ".git"))
+        link = os.path.join(self.tmp.name, "link")
+        os.symlink(real, link)
+        d, _ = self.make_run("g2", agent="agy")
+        with open(self.ra.write_agy_settings(d, ["/w"], read_only=[link + "/.git"])) as f:
+            allow = json.load(f)["permissions"]["allow"]
+        self.assertIn("read_file(%s/.git)" % link, allow)
+        self.assertIn("read_file(%s/.git)" % os.path.realpath(real), allow)
 
     def test_git_paths_of_a_worktree(self):
         import subprocess
