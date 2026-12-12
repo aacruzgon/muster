@@ -179,10 +179,15 @@ other and the orchestrator.
   guard/subagent) loaded via `--add-dir /var/tmp/zzz-rex-agent-hooks-<uid>/<name>` (sorting
   after workspaces so `agy`'s working directory stays `cwd`, and never touching
   `~/.gemini/config/hooks.json`), and a per-session `--settings` file trusting the worker's own
-  folders and allowing reads (`read_file(...)` rules, added to your own permissions) of its
-  worktree's git files: the `.git` file, `<repo>/.git/worktrees/<name>` and `<repo>/.git`
-  (without them an `agy` worker in `--mode auto` stopped at "Allow access to this file? Read:
-  <worktree>/.git"; `revive` writes the file again). Pass extra flags with `--agy-arg` (repeatable), `--model`, `--effort`, and
+  folders and allowing, through rules added to your own permissions, reads (`read_file(...)`)
+  of its worktree's git files: the `.git` file, `<repo>/.git/worktrees/<name>` and
+  `<repo>/.git` (without them an `agy` worker in `--mode auto` stopped at "Allow access to this
+  file? Read: <worktree>/.git"), and writes (`write_file(...)`) to exactly what `git commit`
+  needs: `<repo>/.git/worktrees/<name>`, `<repo>/.git/objects`, `<repo>/.git/refs` and
+  `<repo>/.git/logs` (without them its sandbox failed a commit with "Operation not permitted"
+  on `index.lock`). The rest of `<repo>/.git`, its hooks and config, stays read-only; an `agy`
+  worker in a main checkout, not a worktree, can't write its index and so can't commit.
+  `revive` writes the file again. Pass extra flags with `--agy-arg` (repeatable), `--model`, `--effort`, and
   `--permission-mode` (mapped to `--mode`).
   - **Inbound (worker inbox):** mid-turn `tell`/`send` queues into `runs/<name>/inbox.jsonl`
     and is injected via `PreInvocation` (`userMessage`) or `Stop` (`continue`); idle delivery

@@ -2533,7 +2533,8 @@ def _spawn(a, session, name, d, task, cwd, agent, label, acct, acct_env, model, 
         hooks_dir = write_agy_hooks(name, pin_home=bool(acct_env))
         meta["agy_hooks_dir"] = hooks_dir
         trust_dirs = [cwd, hooks_dir, d] + ([share] if share else [])
-        agy_settings = write_agy_settings(d, trust_dirs, read_only=git_paths(cwd))
+        agy_settings = write_agy_settings(d, trust_dirs, read_only=git_paths(cwd),
+                                          writable=git_write_paths(cwd))
         cmd = [agy_bin(), "--add-dir", hooks_dir, "--settings", agy_settings]
         if model:
             cmd += ["--model", model]
@@ -2903,6 +2904,24 @@ def write_agy_hooks(name, pin_home=False):
     return d
 
 
+def _git_dirs(cwd):
+    """(git dir, common git dir) of the checkout at `cwd`, absolute, or None outside one. In a
+    worktree they are <repo>/.git/worktrees/<name> and <repo>/.git; in a main checkout both are
+    <repo>/.git."""
+    if not cwd:
+        return None
+    try:
+        r = subprocess.run(["git", "-C", cwd, "rev-parse", "--path-format=absolute",
+                            "--git-dir", "--git-common-dir"],
+                           capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    lines = [x.strip() for x in r.stdout.splitlines() if x.strip()]
+    if r.returncode != 0 or len(lines) != 2:
+        return None
+    return lines[0], lines[1]
+
+
 def git_paths(cwd):
     """What a worker's git commands read outside its own folder: a worktree's `.git` file, the
     git dir it points to (<repo>/.git/worktrees/<name>) and the repository's common git dir
@@ -2913,25 +2932,33 @@ def git_paths(cwd):
     dotgit = os.path.join(cwd, ".git")
     if os.path.isfile(dotgit):
         out.append(dotgit)
-    try:
-        r = subprocess.run(["git", "-C", cwd, "rev-parse", "--path-format=absolute",
-                            "--git-dir", "--git-common-dir"],
-                           capture_output=True, text=True, timeout=10)
-    except (OSError, subprocess.SubprocessError):
-        return out
-    if r.returncode == 0:
-        for line in r.stdout.splitlines():
-            if line.strip() and line.strip() not in out:
-                out.append(line.strip())
+    for p in _git_dirs(cwd) or ():
+        if p not in out:
+            out.append(p)
     return out
 
 
-def write_agy_settings(d, folders, read_only=()):
+def git_write_paths(cwd):
+    """Where a worker's `git commit` writes outside its own folder: its worktree's own git dir
+    (<repo>/.git/worktrees/<name>: index, HEAD, the locks) and the repository's objects, refs
+    and logs. Never the rest of <repo>/.git: its hooks and config run in the user's main
+    checkout. A main checkout (no worktree) gets only the three shared folders, so a commit
+    there still fails on its index. [] outside a git checkout."""
+    dirs = _git_dirs(cwd)
+    if not dirs:
+        return []
+    git_dir, common = dirs
+    out = [git_dir] if os.path.realpath(git_dir) != os.path.realpath(common) else []
+    return out + [os.path.join(common, x) for x in ("objects", "refs", "logs")]
+
+
+def write_agy_settings(d, folders, read_only=(), writable=()):
     """Per-session `--settings` file trusting the worker's own folders alongside existing ones,
-    and allowing reads (only) of `read_only`, such as its worktree's git files (git_paths): an
-    agy worker in --mode auto otherwise stops at "Allow access to this file? Read: <worktree>/.git"
-    on its first git command. The user's own permissions are kept: this file's lists replace
-    theirs."""
+    allowing reads of `read_only`, such as its worktree's git files (git_paths): an agy worker
+    in --mode auto otherwise stops at "Allow access to this file? Read: <worktree>/.git" on its
+    first git command; and writes to `writable` (git_write_paths), without which its sandbox
+    fails a commit with "Operation not permitted" on the index lock. The user's own permissions
+    are kept: this file's lists replace theirs."""
     user_cfg = read_json(os.path.expanduser("~/.gemini/antigravity-cli/settings.json"), {}) or {}
     trusted = list(user_cfg.get("trustedWorkspaces") or [])
     for folder in folders:
@@ -2943,11 +2970,12 @@ def write_agy_settings(d, folders, read_only=()):
     settings = {"trustedWorkspaces": trusted}
     perms = user_cfg.get("permissions") if isinstance(user_cfg.get("permissions"), dict) else {}
     allow = list(perms.get("allow") or [])
-    for path in read_only:
-        for p in (path, os.path.realpath(path)):
-            rule = "read_file(%s)" % p
-            if p and rule not in allow:
-                allow.append(rule)
+    for kind, paths in (("read_file", read_only), ("write_file", writable)):
+        for path in paths:
+            for p in (path, os.path.realpath(path)):
+                rule = "%s(%s)" % (kind, p)
+                if p and rule not in allow:
+                    allow.append(rule)
     if allow != list(perms.get("allow") or []):
         settings["permissions"] = dict(perms, allow=allow)
     path = os.path.join(d, "agy-settings.json")
@@ -5205,7 +5233,8 @@ def revive_command(name, d, meta):
         hooks_dir = write_agy_hooks(name, pin_home=bool(meta.get("account_env")))
         # Written again, so a worker spawned by an older rex-agent gets what this one trusts.
         trust_dirs = [meta.get("cwd"), hooks_dir, d] + ([meta.get("share")] if meta.get("share") else [])
-        agy_settings = write_agy_settings(d, trust_dirs, read_only=git_paths(meta.get("cwd")))
+        agy_settings = write_agy_settings(d, trust_dirs, read_only=git_paths(meta.get("cwd")),
+                                          writable=git_write_paths(meta.get("cwd")))
         if not launch:
             ab = agy_bin()
             if not ab:

@@ -756,6 +756,18 @@ class AgyGitTest(Base):
         self.assertIn("read_file(%s/.git)" % link, allow)
         self.assertIn("read_file(%s/.git)" % os.path.realpath(real), allow)
 
+    def test_write_rules_for_the_commit_paths_only(self):
+        d, _ = self.make_run("g3", agent="agy")
+        path = self.ra.write_agy_settings(
+            d, ["/w"], read_only=["/r/.git"],
+            writable=["/r/.git/worktrees/w", "/r/.git/objects", "/r/.git/refs", "/r/.git/logs"])
+        with open(path) as f:
+            allow = json.load(f)["permissions"]["allow"]
+        writes = [r for r in allow if r.startswith("write_file(")]
+        self.assertEqual(writes, ["write_file(/r/.git/worktrees/w)", "write_file(/r/.git/objects)",
+                                  "write_file(/r/.git/refs)", "write_file(/r/.git/logs)"])
+        self.assertIn("read_file(/r/.git)", allow)
+
     def test_git_paths_of_a_worktree(self):
         import subprocess
         repo = os.path.join(self.tmp.name, "repo")
@@ -774,6 +786,28 @@ class AgyGitTest(Base):
                                os.path.join(real, ".git", "worktrees", "wt"),
                                os.path.join(real, ".git")])
         self.assertEqual(self.ra.git_paths(self.tmp.name), [])
+        git = os.path.join(real, ".git")
+        self.assertEqual([os.path.realpath(p) for p in self.ra.git_write_paths(wt)],
+                         [os.path.join(git, "worktrees", "wt"), os.path.join(git, "objects"),
+                          os.path.join(git, "refs"), os.path.join(git, "logs")])
+        # A main checkout: never its whole .git (hooks, config), only the shared folders.
+        self.assertEqual([os.path.realpath(p) for p in self.ra.git_write_paths(repo)],
+                         [os.path.join(git, "objects"), os.path.join(git, "refs"),
+                          os.path.join(git, "logs")])
+        self.assertEqual(self.ra.git_write_paths(self.tmp.name), [])
+
+    def test_spawn_and_revive_write_the_commit_rules(self):
+        d, meta = self.make_run("g4", agent="agy", cwd="/w", agy_conversation_id="c-1",
+                                launch=["agy"])
+        seen = []
+        with mock.patch.object(self.ra, "git_paths", lambda cwd: ["/r/.git"]), \
+                mock.patch.object(self.ra, "git_write_paths", lambda cwd: ["/r/.git/objects"]), \
+                mock.patch.object(self.ra, "write_agy_hooks", lambda *a, **k: "/h"), \
+                mock.patch.object(self.ra, "write_agy_settings",
+                                  lambda dd, f, read_only=(), writable=():
+                                  seen.append((list(read_only), list(writable))) or "/s"):
+            self.ra.revive_command("g4", d, meta)
+        self.assertEqual(seen, [(["/r/.git"], ["/r/.git/objects"])])
 
 
 if __name__ == "__main__":
