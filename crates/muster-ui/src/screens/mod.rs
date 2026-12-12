@@ -5,6 +5,7 @@
 
 pub mod detail;
 mod health;
+mod machines;
 mod narrow;
 mod overview;
 

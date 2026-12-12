@@ -50,6 +50,24 @@ pub enum Rung {
     Unrecorded,
 }
 
+/// Where a sparkline's values sit across it.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum Axis {
+    /// Evenly, one after another: the values carry no times.
+    #[default]
+    Samples,
+    /// By time, so a silence shows as a gap, and a source that went quiet ends short of
+    /// the right edge.
+    Time {
+        /// Each value's place, oldest first: 0 is the oldest moment shown, 1 is now.
+        at: Vec<f64>,
+        /// Two values further apart than this aren't joined.
+        gap: f64,
+        /// How far after its time a value still stands, when no later one joins it.
+        hold: f64,
+    },
+}
+
 /// A pixel region's content. Values are already the screen's: fractions, minutes,
 /// numbers on the region's own scale.
 #[derive(Debug, Clone, PartialEq)]
@@ -93,6 +111,8 @@ pub enum Graphic {
         label: Option<String>,
         /// Its colour.
         tone: Tone,
+        /// Where each value sits across the chart.
+        axis: Axis,
     },
     /// A bullet graph (Few): a measure as a bar, a limit as a tick, on a gray range.
     Bullet {
@@ -167,9 +187,12 @@ pub fn draw(
             target,
             label,
             tone,
+            axis,
         } => {
             let plot = plot_area(area, label.as_deref(), cell);
-            spark(ctx, theme, plot, values, *top, *band, *target, *tone, s);
+            spark(
+                ctx, theme, plot, values, axis, *top, *band, *target, *tone, s,
+            );
             if let (Some(t), Some(label)) = (*target, label.as_deref())
                 && plot.x1 < area.x1
             {
@@ -427,6 +450,7 @@ fn spark(
     theme: Theme,
     area: Rect,
     values: &[f64],
+    axis: &Axis,
     top: Option<f64>,
     band: Option<(f64, f64)>,
     target: Option<f64>,
@@ -461,20 +485,23 @@ fn spark(
     if n == 0 {
         return;
     }
-    let x_of = |i: usize| {
-        if n == 1 {
-            inner.x1
-        } else {
-            inner.x0 + inner.width() * index_share(i, n - 1)
-        }
+    let x_of = |i: usize| match axis {
+        Axis::Samples if n == 1 => inner.x1,
+        Axis::Samples => inner.x0 + inner.width() * index_share(i, n - 1),
+        Axis::Time { at, .. } => inner.x0 + inner.width() * at[i].clamp(0.0, 1.0),
+    };
+    // Whether the value at `i` follows on from the one before it: not across a gap.
+    let joined = |i: usize| match axis {
+        Axis::Samples => i > 0,
+        Axis::Time { at, gap, .. } => i > 0 && at[i] - at[i - 1] <= *gap,
     };
     let mut path = BezPath::new();
     for (i, v) in values.iter().enumerate() {
         let p = Point::new(x_of(i), y_of(*v));
-        if i == 0 {
-            path.move_to(p);
-        } else {
+        if joined(i) {
             path.line_to(p);
+        } else {
+            path.move_to(p);
         }
     }
     ctx.set_paint(color(theme.rgb(tone.ink())));
@@ -482,8 +509,45 @@ fn spark(
         ctx.set_stroke(Stroke::new(1.6 * s));
         ctx.stroke_path(&path);
     }
+    // A value joined to neither neighbour draws no line: a dot shows it.
+    for i in 0..n - 1 {
+        if !joined(i) && !joined(i + 1) {
+            let lone = Point::new(x_of(i), y_of(values[i]));
+            ctx.fill_path(&Circle::new(lone, 1.6 * s).to_path(0.1));
+        }
+    }
     let last = Point::new(x_of(n - 1), y_of(values[n - 1]));
     ctx.fill_path(&Circle::new(last, 3.0 * s).to_path(0.1));
+}
+
+/// The values a text sparkline of `cells` cells shows for points placed by time: in each
+/// cell the largest of those in it, the one before it while that still stands, and nothing
+/// across a gap.
+fn by_time(values: &[f64], at: &[f64], gap: f64, hold: f64, cells: usize) -> Vec<Option<f64>> {
+    let of = u32::try_from(cells).map_or(f64::from(u32::MAX), f64::from);
+    let points: Vec<(f64, f64)> = at.iter().copied().zip(values.iter().copied()).collect();
+    let mut next = 0;
+    let mut before: Option<(f64, f64)> = None;
+    (0..cells)
+        .map(|i| {
+            let i = u32::try_from(i).map_or(f64::from(u32::MAX), f64::from);
+            // The last cell takes everything left, now included.
+            let end = (i + 1.0) / of;
+            let mut most: Option<f64> = None;
+            while let Some(&(x, v)) = points.get(next)
+                && (x < end || end >= 1.0)
+            {
+                most = Some(most.map_or(v, |m| m.max(v)));
+                before = Some((x, v));
+                next += 1;
+            }
+            most.or_else(|| {
+                let (x, v) = before?;
+                let joined = points.get(next).is_some_and(|&(n, _)| n - x <= gap);
+                (joined || i / of - x <= hold).then_some(v)
+            })
+        })
+        .collect()
 }
 
 /// `i` of `of` as a share from 0 to 1.
@@ -619,6 +683,7 @@ impl Graphic {
                 top,
                 label,
                 tone,
+                axis,
                 ..
             } => {
                 const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
@@ -631,10 +696,19 @@ impl Graphic {
                     .filter(|l| crate::canvas::width(l) * 2 <= w)
                     .unwrap_or_default();
                 let bars = w - crate::canvas::width(&said);
-                let shown = values.iter().skip(values.len().saturating_sub(bars));
-                let mut out: Vec<(char, Ink)> =
-                    vec![(' ', Ink::Fg3); bars.saturating_sub(values.len())];
-                out.extend(shown.map(|v| (BARS[share_of(v / max, 7)], tone.ink())));
+                let bar = |v: f64| (BARS[share_of(v / max, 7)], tone.ink());
+                let mut out: Vec<(char, Ink)> = match axis {
+                    Axis::Samples => {
+                        let shown = values.iter().skip(values.len().saturating_sub(bars));
+                        let mut out = vec![(' ', Ink::Fg3); bars.saturating_sub(values.len())];
+                        out.extend(shown.map(|v| bar(*v)));
+                        out
+                    }
+                    Axis::Time { at, gap, hold } => by_time(values, at, *gap, *hold, bars)
+                        .into_iter()
+                        .map(|v| v.map_or((' ', Ink::Fg3), bar))
+                        .collect(),
+                };
                 out.extend(said.chars().map(|ch| (ch, Ink::Fg3)));
                 out
             }
@@ -724,7 +798,46 @@ mod tests {
             target: Some(50.0),
             label: Some("50 ms".to_owned()),
             tone: Tone::Warn,
+            axis: Axis::Samples,
         }
+    }
+
+    /// Values at 0, 0.1 and 0.9 of the time shown, joined up to 0.15 apart.
+    fn gapped() -> Graphic {
+        Graphic::Spark {
+            values: vec![40.0, 40.0, 40.0],
+            top: Some(80.0),
+            band: None,
+            target: None,
+            label: None,
+            tone: Tone::Warn,
+            axis: Axis::Time {
+                at: vec![0.0, 0.1, 0.9],
+                gap: 0.15,
+                hold: 0.04,
+            },
+        }
+    }
+
+    #[test]
+    fn a_sparkline_by_time_leaves_a_silence_blank() {
+        let theme = Theme::new(crate::theme::Mode::Light);
+        let (w, h) = (200_u16, 56_u16);
+        let pane = theme.rgb(Ink::Pane);
+        let px = render(theme, &gapped(), pane, w, h, CellSize::RETINA);
+        let inked = |x: u16| {
+            (0..h).any(|y| {
+                let i = (usize::from(y) * usize::from(w) + usize::from(x)) * 4;
+                Rgb(px[i], px[i + 1], px[i + 2]) != pane
+            })
+        };
+        assert!(inked(10), "the two values a tenth apart are joined");
+        assert!((40..160).all(|x| !inked(x)), "nothing across the silence");
+        assert!(inked(175), "the lone value is a dot at its time");
+        assert!((190..w).all(|x| !inked(x)), "and it ends short of now");
+
+        let text: String = gapped().text_form(20).iter().map(|(c, _)| *c).collect();
+        assert_eq!(text, "▅▅▅               ▅ ");
     }
 
     #[test]
