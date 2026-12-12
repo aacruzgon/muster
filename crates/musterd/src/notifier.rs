@@ -2,7 +2,13 @@
 //!
 //! It follows the change feed ([`Store::changes_since`]) every [`POLL`], from [`OVERLAP`]
 //! before the newest stamp it has seen, and drops the stamps it already delivered, from a
-//! set it bounds to the overlap. For each new change set it works out who is told
+//! set it bounds to the overlap. It reads one page ([`PAGE`]) at a time and handles it
+//! before it reads the next: while a backlog lasts it reads the next page at once, past the
+//! last full page, between its other work (the submitted notices, the pushes that end, the
+//! cursor), and it goes back to the overlap once a page comes back short. What it holds is
+//! one page of change sets and the notices waiting for their push, never the feed from the
+//! overlap to the end, which after a burst of writes ran to gigabytes (#236). For each new
+//! change set it works out who is told
 //! ([`muster_core::event_notices`]: the holder of the claim each commit began with, and the
 //! subscribers), and which tasks it left ready, and writes the notices into the inboxes
 //! ([`Store::write_notices`], at most [`WRITE_BATCH`] a transaction, each written once). The
@@ -390,6 +396,8 @@ struct Notifier<S> {
     /// Where the first read starts: the overlap before the cursor, or the clock.
     first: Versionstamp,
     newest: Option<Versionstamp>,
+    /// Where the next read starts while the notifier catches up: past the last full page.
+    catching_up: Option<Versionstamp>,
     delivered: BTreeSet<Versionstamp>,
     /// The deferral scan's last instant.
     deferrals_since: Timestamp,
@@ -421,6 +429,7 @@ impl<S: Store + 'static> Notifier<S> {
             cursor_path,
             first,
             newest: None,
+            catching_up: None,
             delivered: BTreeSet::new(),
             deferrals_since,
             batch: PushBatch::new(window),
@@ -456,6 +465,13 @@ impl<S: Store + 'static> Notifier<S> {
             tokio::select! {
                 _ = tick.tick() => {
                     if let Err(error) = self.poll().await {
+                        tracing::warn!(%error, "the notifier's read failed; the next poll tries again");
+                    }
+                }
+                // A backlog: the next page now, not at the next poll.
+                () = core::future::ready(()), if self.catching_up.is_some() => {
+                    let now = self.state.now();
+                    if let Err(error) = self.read_page(now).await {
                         tracing::warn!(%error, "the notifier's read failed; the next poll tries again");
                     }
                 }
@@ -533,27 +549,30 @@ impl<S: Store + 'static> Notifier<S> {
         Ok(())
     }
 
-    /// One read of the feed, from the overlap before the newest stamp seen, and the deferral
-    /// scan.
+    /// One poll: a page of the feed and the deferral scan.
     async fn poll(&mut self) -> StoreResult<()> {
         let now = self.state.now();
-        let mut since = self
-            .newest
-            .map_or(self.first, |newest| newest.saturating_sub(OVERLAP));
-        let mut fresh: Vec<ChangeSet> = Vec::new();
-        loop {
-            let page = self.state.store().changes_since(since, PAGE).await?;
-            let full = page.len() >= usize::try_from(PAGE.get()).unwrap_or(usize::MAX);
-            let last = page.last().map(|set| set.versionstamp);
-            fresh.extend(
-                page.into_iter()
-                    .filter(|set| !self.delivered.contains(&set.versionstamp)),
-            );
-            match last.and_then(Versionstamp::next) {
-                Some(next) if full => since = next,
-                _ => break,
-            }
-        }
+        self.read_page(now).await?;
+        self.deferral_scan(now).await
+    }
+
+    /// Reads one page of the feed and delivers its new change sets: past the last full page
+    /// while the notifier catches up, otherwise from the overlap before the newest stamp
+    /// seen. A full page leaves it catching up, so the next page is read at once; a short
+    /// one, or a read or a write that fails, sends the next read back to the overlap, at the
+    /// next poll, where the change sets already delivered are dropped.
+    async fn read_page(&mut self, now: Timestamp) -> StoreResult<()> {
+        let since = self.catching_up.take().unwrap_or_else(|| {
+            self.newest
+                .map_or(self.first, |newest| newest.saturating_sub(OVERLAP))
+        });
+        let page = self.state.store().changes_since(since, PAGE).await?;
+        let full = page.len() >= usize::try_from(PAGE.get()).unwrap_or(usize::MAX);
+        let last = page.last().map(|set| set.versionstamp);
+        let fresh: Vec<ChangeSet> = page
+            .into_iter()
+            .filter(|set| !self.delivered.contains(&set.versionstamp))
+            .collect();
         if !fresh.is_empty() {
             let subscriptions = self.state.store().subscriptions(now).await?;
             for set in &fresh {
@@ -571,7 +590,8 @@ impl<S: Store + 'static> Notifier<S> {
             let floor = newest.saturating_sub(OVERLAP);
             self.delivered.retain(|stamp| *stamp >= floor);
         }
-        self.deferral_scan(now).await
+        self.catching_up = last.and_then(Versionstamp::next).filter(|_| full);
+        Ok(())
     }
 
     async fn deferral_scan(&mut self, now: Timestamp) -> StoreResult<()> {

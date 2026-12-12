@@ -43,6 +43,15 @@ pub(crate) struct Hooked {
     pub(crate) notice_faults: Mutex<VecDeque<NoticeFault>>,
     /// How many times the unread inboxes were read.
     pub(crate) unread_reads: std::sync::atomic::AtomicUsize,
+    /// The reads of the feed and the writes of notices, in order.
+    feed_calls: Mutex<Vec<FeedCall>>,
+}
+
+/// A read of the feed, with the change sets it returned, or a write of notices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FeedCall {
+    Read(usize),
+    Write,
 }
 
 /// How a write of notices fails.
@@ -62,7 +71,15 @@ impl Hooked {
             owed_unreadable: std::sync::atomic::AtomicBool::new(false),
             notice_faults: Mutex::new(VecDeque::new()),
             unread_reads: std::sync::atomic::AtomicUsize::new(0),
+            feed_calls: Mutex::new(Vec::new()),
         }
+    }
+
+    fn record(&self, call: FeedCall) {
+        self.feed_calls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(call);
     }
 
     async fn after_ready(&self) {
@@ -247,7 +264,9 @@ impl Store for Hooked {
         since: Versionstamp,
         limit: NonZeroU32,
     ) -> StoreResult<Vec<ChangeSet>> {
-        self.inner.changes_since(since, limit).await
+        let page = self.inner.changes_since(since, limit).await?;
+        self.record(FeedCall::Read(page.len()));
+        Ok(page)
     }
     async fn deferrals_ended(
         &self,
@@ -307,6 +326,7 @@ impl Store for Hooked {
         self.inner.subscriptions(now).await
     }
     async fn write_notices(&self, notices: Vec<NewNotice>) -> StoreResult<Vec<Notice>> {
+        self.record(FeedCall::Write);
         let fault = self
             .notice_faults
             .lock()
@@ -1056,6 +1076,96 @@ async fn a_batch_is_one_push_per_recipient_and_the_cursor_follows() {
         .unwrap()
         .versionstamp;
     assert_eq!(Some(cursor), newest.next());
+}
+
+// ---- A backlog ----------------------------------------------------------------------
+
+impl Fx {
+    /// Every notice in `who`'s inbox, a page at a time.
+    async fn whole_inbox(&self, who: &str) -> Vec<Notice> {
+        let mut all: Vec<Notice> = Vec::new();
+        loop {
+            let after = all.last().map_or(NoticeNumber::NONE, |n| n.number);
+            let page = self
+                .mem
+                .inbox(&InboxQuery {
+                    agent: agent(who),
+                    after: Some(after),
+                    limit: NonZeroU32::new(100).unwrap(),
+                })
+                .await
+                .unwrap()
+                .notices;
+            if page.is_empty() {
+                return all;
+            }
+            all.extend(page);
+        }
+    }
+}
+
+/// A backlog of several pages is handled a page at a time (#236): the first page's notices
+/// are written before the second page is read, the next page follows at once rather than at
+/// the next poll, every notice is written once, and the cursor passes the last commit.
+#[tokio::test]
+async fn a_backlog_is_handled_a_page_at_a_time() {
+    let mut fx = Fx::new().await;
+    with_cursor(&fx);
+    let task = fx.task().await;
+    let _ = fx.claim("mac:w1", &task).await;
+    let page = usize::try_from(super::PAGE.get()).unwrap();
+    let notes = page * 5 + 20;
+    for _ in 0..notes {
+        fx.note("mac:orch", &task).await;
+    }
+    let started = std::time::Instant::now();
+    fx.start();
+    let mut told = Vec::new();
+    for _ in 0..200 {
+        told = fx.whole_inbox("mac:w1").await;
+        if told.len() >= notes {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(told.len(), notes, "every note told once");
+    // Six pages: a poll each would take five seconds.
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "the pages followed one another: {:?}",
+        started.elapsed()
+    );
+    let calls = fx
+        .store
+        .feed_calls
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    let first_write = calls.iter().position(|c| *c == FeedCall::Write).unwrap();
+    assert_eq!(
+        calls[..first_write],
+        [FeedCall::Read(page)],
+        "the first page was delivered before the next was read: {calls:?}"
+    );
+    let full_reads = calls.iter().filter(|c| **c == FeedCall::Read(page)).count();
+    assert!(full_reads >= 5, "{calls:?}");
+
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    assert_eq!(fx.whole_inbox("mac:w1").await.len(), notes, "nothing twice");
+    let cursor = read_cursor(&fx.cursor_path()).unwrap().unwrap();
+    let mut newest = None;
+    let mut since = Versionstamp::ZERO;
+    loop {
+        let sets = fx
+            .mem
+            .changes_since(since, NonZeroU32::new(1000).unwrap())
+            .await
+            .unwrap();
+        let Some(last) = sets.last() else { break };
+        newest = Some(last.versionstamp);
+        since = last.versionstamp.next().unwrap();
+    }
+    assert_eq!(Some(cursor), newest.and_then(Versionstamp::next));
 }
 
 // ---- Owed pushes --------------------------------------------------------------------
