@@ -772,6 +772,51 @@ mod tests {
         );
     }
 
+    /// The label is drawn level with the dashes, in its column only: the plot is the
+    /// same pixels as the chart without a label drawn in the plot's width.
+    #[test]
+    fn a_limit_label_sits_level_with_its_dashes_and_off_the_plot() {
+        let theme = Theme::new(crate::theme::Mode::Dark);
+        let (w, h) = (280_u16, 56_u16);
+        let cell = CellSize::RETINA;
+        let plot = w - 7 * cell.width;
+        let pane = theme.rgb(Ink::Pane);
+        let labelled = render(theme, &over_limit(), pane, w, h, cell);
+        let mut bare = over_limit();
+        if let Graphic::Spark { label, .. } = &mut bare {
+            *label = None;
+        }
+        let bare = render(theme, &bare, pane, plot, h, cell);
+        let at = |px: &[u8], width: u16, x: u16, y: u16| {
+            let i = (usize::from(y) * usize::from(width) + usize::from(x)) * 4;
+            Rgb(px[i], px[i + 1], px[i + 2])
+        };
+        for y in 0..h {
+            for x in 0..plot {
+                assert_eq!(
+                    at(&labelled, w, x, y),
+                    at(&bare, plot, x, y),
+                    "({x}, {y}) of the plot differs with the label"
+                );
+            }
+        }
+        // The dashes of 50 on a scale to 90, 3 px in from each edge, and the label one
+        // cell tall around them.
+        let dash = f64::from(h) - 3.0 - (f64::from(h) - 6.0) * 50.0 / 90.0;
+        let top = (dash - f64::from(cell.height) / 2.0).round();
+        for y in 0..h {
+            for x in plot..w {
+                if at(&labelled, w, x, y) != pane {
+                    let y = f64::from(y);
+                    assert!(
+                        y >= top && y < top + f64::from(cell.height),
+                        "({x}, {y}) of the label is off its row around the dashes at {dash}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_rendered_graphic_is_opaque_and_has_its_size() {
         let theme = Theme::new(crate::theme::Mode::Light);
