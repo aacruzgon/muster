@@ -468,8 +468,10 @@ impl<S: Store + 'static> Notifier<S> {
                         tracing::warn!(%error, "the notifier's read failed; the next poll tries again");
                     }
                 }
-                // A backlog: the next page now, not at the next poll.
-                () = core::future::ready(()), if self.catching_up.is_some() => {
+                // A backlog: the next page now, not at the next poll, unless the batch is
+                // past its window with its pushes still running: then the notices already
+                // read wait for their push first, so a slow target can't grow the batch.
+                () = core::future::ready(()), if self.catching_up.is_some() && !self.backed_up() => {
                     let now = self.state.now();
                     if let Err(error) = self.read_page(now).await {
                         tracing::warn!(%error, "the notifier's read failed; the next poll tries again");
@@ -484,6 +486,12 @@ impl<S: Store + 'static> Notifier<S> {
             }
             self.flush_if_due()?;
         }
+    }
+
+    /// Whether the batch is past its window while its pushes still run, so that reading on
+    /// would only grow it.
+    fn backed_up(&self) -> bool {
+        !self.pushing.is_empty() && self.batch.due(Timestamp::now())
     }
 
     async fn deliver_submitted(&mut self, submission: Submission) {
