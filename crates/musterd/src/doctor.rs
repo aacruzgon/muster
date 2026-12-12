@@ -760,11 +760,13 @@ pub(crate) fn machine_pressure_check(
         }
     }
     if !pressed.is_empty() {
-        let mut detail = format!("{} for 10 min", pressed.join("; "));
-        if !quiet.is_empty() {
-            detail.push_str(&format!("; {}", quiet.join("; ")));
-        }
-        return check(DoctorCheck::MachinePressure, CheckLevel::Warn, detail);
+        let pressed = format!("{} for 10 min", pressed.join("; "));
+        let detail: Vec<String> = core::iter::once(pressed).chain(quiet).collect();
+        return check(
+            DoctorCheck::MachinePressure,
+            CheckLevel::Warn,
+            detail.join("; "),
+        );
     }
     let calm = match calm {
         0 => None,

@@ -427,7 +427,8 @@ mod tests {
     #[test]
     fn a_reading_with_an_impossible_figure_is_refused() {
         assert_eq!(calm().check(), Ok(()));
-        let cases: [(fn(&mut MachineReading), MachineReadingError); 7] = [
+        type Spoil = fn(&mut MachineReading);
+        let cases: [(Spoil, MachineReadingError); 7] = [
             (|r| r.cpus = 0, MachineReadingError::NoCpus),
             (
                 |r| r.load = f64::NAN,
