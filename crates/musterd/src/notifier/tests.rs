@@ -1202,6 +1202,28 @@ fn pushes_in(log: &Path) -> Vec<(String, Vec<String>)> {
         .collect()
 }
 
+/// A `rex` stand-in that logs every push to the file it returns, as [`pushes_in`] reads it,
+/// and whose first push to `hangs` then hangs for 30 s. Pushes run at once here, and the
+/// Mac's `sh` writes a `printf`'s pieces one by one, so each push's record is put together
+/// first and appended in one write.
+fn rex_logging_pushes(fx: &Fx, hangs: &str) -> PathBuf {
+    let log = fx.dir.path().join("calls");
+    let marker = fx.dir.path().join("hung");
+    let program = fx.dir.path().join("rex-agent");
+    muster_testkit::script::write_executable(
+        &program,
+        &format!(
+            "#!/bin/sh\nrecord=$(mktemp)\nprintf '%s\\n%s\\n==\\n' \"$2\" \"$3\" > \"$record\"\n\
+             cat \"$record\" >> '{}'\nrm -f \"$record\"\n\
+             if [ \"$2\" = {hangs} ] && mkdir '{}' 2>/dev/null; then exec sleep 30; fi\n",
+            log.display(),
+            marker.display()
+        ),
+    );
+    fx.state.notices().set_rex_program(program.into_os_string());
+    log
+}
+
 /// One recipient's push that hangs holds back no other recipient's (#219): the other's
 /// batches go out each window while it hangs. The hanging recipient's next batch waits for
 /// its push to end and follows it, in order; the cursor passes the hanging batch only once
@@ -1212,20 +1234,7 @@ async fn a_hanging_push_holds_back_no_other_recipients_pushes() {
     with_cursor(&fx);
     let hang = Duration::from_secs(5);
     fx.state.notices().set_push_timeout(hang);
-    // Every push is logged; `mac:slow`'s first one then hangs until its timeout.
-    let log = fx.dir.path().join("calls");
-    let marker = fx.dir.path().join("hung");
-    let program = fx.dir.path().join("rex-agent");
-    muster_testkit::script::write_executable(
-        &program,
-        &format!(
-            "#!/bin/sh\nprintf '%s\\n%s\\n==\\n' \"$2\" \"$3\" >> '{}'\n\
-             if [ \"$2\" = mac:slow ] && mkdir '{}' 2>/dev/null; then exec sleep 30; fi\n",
-            log.display(),
-            marker.display()
-        ),
-    );
-    fx.state.notices().set_rex_program(program.into_os_string());
+    let log = rex_logging_pushes(&fx, "mac:slow");
     let slow = fx.task().await;
     let _ = fx.claim("mac:slow", &slow).await;
     fx.push_to_rex("mac:slow").await;
