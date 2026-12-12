@@ -22,10 +22,11 @@
 //! | disk | `df -Pk <path>` | the same |
 //! | GPUs | `nvidia-smi`, where it is | none: Apple's GPUs need `sudo` |
 
+use std::collections::HashSet;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command as Process, Stdio};
-use std::sync::mpsc;
+use std::process::{Child, Command as Process, Stdio};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 use jiff::{SignedDuration, Timestamp};
@@ -93,12 +94,13 @@ pub(super) fn execute(
             reading: None,
         } => {
             let disk = disk.clone().unwrap_or_else(|| default_disk(ctx));
+            let system = System::new();
             let Some(every) = every else {
-                return report(ctx, host, &System::new(), &disk);
+                return report(ctx, host, &system, &disk);
             };
             let pause = every.unsigned_abs();
             loop {
-                if let Err(e) = report(ctx, host, &System::new(), &disk) {
+                if let Err(e) = report(ctx, host, &system, &disk) {
                     // A reporter keeps reporting: a server that is down, or a figure
                     // that failed once, is tried again at the next interval.
                     let _ = writeln!(io::stderr(), "muster host report: {e}");
@@ -244,20 +246,54 @@ pub(crate) trait Probe {
 }
 
 /// This machine. Each command it runs has `timeout` to finish, so a hung one (a wedged
-/// `nvidia-smi`, a `df` on a dead network mount) is a figure missing from one reading
-/// rather than a reporter that never reports again.
+/// `nvidia-smi`, a `df` on a dead network mount) costs its figure in one reading (the
+/// GPUs, or the whole reading for `df`, whose figure is never sent as zero) rather than a
+/// reporter that never reports again.
 struct System {
     timeout: Duration,
+    /// The commands whose last run was stopped and isn't reaped yet. One is not run
+    /// again until it is, so a child the kernel won't stop (a `df` in uninterruptible
+    /// sleep on a dead mount) is one process left, not one more every reading.
+    stuck: Arc<Mutex<HashSet<String>>>,
 }
 
 impl System {
     /// How long one command may take: a few seconds, well inside the shortest `--every`.
     const TIMEOUT: Duration = Duration::from_secs(5);
 
-    const fn new() -> Self {
+    fn new() -> Self {
         Self {
             timeout: Self::TIMEOUT,
+            stuck: Arc::default(),
         }
+    }
+
+    /// A command and its arguments, as `stuck` names it.
+    fn key(program: &str, args: &[&str]) -> String {
+        std::iter::once(program)
+            .chain(args.iter().copied())
+            .collect::<Vec<_>>()
+            .join("\0")
+    }
+
+    /// Stops `child` and reaps it on its own thread, holding `key` in `stuck` until then.
+    fn stop(&self, mut child: Child, key: String) {
+        let _ = child.kill();
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        self.stuck
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key.clone());
+        let stuck = Arc::clone(&self.stuck);
+        std::thread::spawn(move || {
+            let _ = child.wait();
+            stuck
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&key);
+        });
     }
 }
 
@@ -267,6 +303,15 @@ impl Probe for System {
     }
 
     fn output(&self, program: &str, args: &[&str]) -> Option<String> {
+        let key = Self::key(program, args);
+        if self
+            .stuck
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&key)
+        {
+            return None;
+        }
         let mut child = Process::new(program)
             .args(args)
             .stdin(Stdio::null())
@@ -291,10 +336,9 @@ impl Probe for System {
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 // Still running at the deadline, or it can't be waited on: this child is
-                // ours, stopped by its own handle. A child the kernel won't stop is left.
+                // ours, stopped by its own handle and reaped, never left a zombie.
                 Ok(None) | Err(_) => {
-                    let _ = child.kill();
-                    let _ = child.try_wait();
+                    self.stop(child, key);
                     return None;
                 }
             }
@@ -734,6 +778,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let system = System {
             timeout: Duration::from_millis(300),
+            ..System::new()
         };
         let started = Instant::now();
         let hung = stub(dir.path(), "40, 1000, 8000");
@@ -774,6 +819,59 @@ mod tests {
         );
         assert_eq!(system.output("sh", &["-c", "echo no; exit 3"]), None);
         assert_eq!(system.output("/no/such/command", &[]), None);
+    }
+
+    /// The state `ps` gives `pid`, or `None` once it is gone.
+    fn process_state(pid: &str) -> Option<String> {
+        let out = Process::new("ps")
+            .args(["-o", "stat=", "-p", pid])
+            .output()
+            .unwrap();
+        let state = String::from_utf8(out.stdout).unwrap().trim().to_owned();
+        (!state.is_empty()).then_some(state)
+    }
+
+    #[test]
+    fn a_command_stopped_at_its_timeout_is_reaped_not_left_a_zombie() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        let script = format!("echo $$ > '{}'; exec sleep 30", pid_file.display());
+        let system = System {
+            timeout: Duration::from_millis(300),
+            ..System::new()
+        };
+        assert_eq!(system.output("sh", &["-c", &script]), None);
+        let pid = std::fs::read_to_string(&pid_file).unwrap();
+        let pid = pid.trim();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while let Some(state) = process_state(pid) {
+            assert!(
+                Instant::now() < deadline,
+                "{pid} is still there, in state {state}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn a_command_whose_last_run_is_still_stuck_is_not_run_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let ran = dir.path().join("ran");
+        let script = format!("touch '{}'; echo ok", ran.display());
+        let args = ["-c", script.as_str()];
+        let system = System::new();
+        // A child of this command that the kernel wouldn't stop is still waited on.
+        system
+            .stuck
+            .lock()
+            .unwrap()
+            .insert(System::key("sh", &args));
+        assert_eq!(system.output("sh", &args), None);
+        assert!(!ran.exists(), "it ran beside its stuck run");
+        // Once that child is reaped, the command runs again.
+        system.stuck.lock().unwrap().clear();
+        assert_eq!(system.output("sh", &args).as_deref(), Some("ok\n"));
+        assert!(ran.exists());
     }
 
     #[test]
