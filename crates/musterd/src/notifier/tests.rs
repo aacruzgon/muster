@@ -1128,6 +1128,42 @@ async fn a_long_poll_answers_when_a_notice_is_written() {
     assert!(started.elapsed() >= Duration::from_secs(1));
 }
 
+/// A stop ends a long poll at once, answering what there is, so a waiting `muster inbox` never
+/// holds up the server's graceful drain (GitHub #216); a poll that starts after the stop
+/// doesn't wait at all.
+#[tokio::test]
+async fn a_stop_ends_a_long_poll_at_once() {
+    let fx = Fx::new().await;
+    let state = fx.state.clone();
+    let wait = tokio::spawn(async move {
+        crate::inbox::read(&state, &agent("mac:w1"), None, Some("60s".parse().unwrap())).await
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        !wait.is_finished(),
+        "the poll waits until something happens"
+    );
+    fx.state.stop();
+    let inbox = tokio::time::timeout(Duration::from_secs(5), wait)
+        .await
+        .expect("a stop ends the wait")
+        .unwrap()
+        .unwrap();
+    assert!(inbox.notices.is_empty(), "expected nothing");
+
+    let started = std::time::Instant::now();
+    let inbox = crate::inbox::read(
+        &fx.state,
+        &agent("mac:w1"),
+        None,
+        Some("60s".parse().unwrap()),
+    )
+    .await
+    .unwrap();
+    assert!(inbox.notices.is_empty(), "expected nothing");
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
 // ---- Pushes and the cursor ----------------------------------------------------------
 
 /// Notices for one recipient within the window are one push; the cursor is saved past what
