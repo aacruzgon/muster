@@ -48,8 +48,8 @@ read a `SKILL.md` directly if your agent has no skill loader:
   Commits form: `feat(store): ...`, `docs: ...`
   ([rule 20](docs/development/rust-style.md#commits)).
 - **Push your own branch only.** A worker started by `rex-agent spawn -w` is in its own worktree
-  on `agent/<name>`, and its first prompt names the branch. Push with
-  `git push origin HEAD:<that branch>`. A worker's pull request is the only way its change
+  on `agent/<name>`; its first prompt names the branch and the push command
+  (`git push origin HEAD:<that branch>`). A worker's pull request is the only way its change
   reaches `main`. If your sandbox can't write `.git` or push, put your signed commits in a git
   bundle in your share folder and say so in your report.
 - **Open a draft pull request as soon as a first commit builds**, so CI runs on every push:
@@ -82,6 +82,6 @@ by [the procedure](docs/development/audit.md), and has one exception to the rule
 pushes its fixes, each with a test that fails first, to the audited pull request's branch. Its
 worktree is on its own branch, started at the pull request's head, so it pushes with
 `git push origin HEAD:<the pull request's branch>`; that push is the exception to "push your own
-branch only" and to the worktree prompt's "don't push other branches". It never merges and never
+branch only", and the first prompt of a task labelled `audit` says so. It never merges and never
 touches another branch. When it has set the `audit` status and commented
 its report, it leaves its task open, as a worker does: the orchestrator closes it.

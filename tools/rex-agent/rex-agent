@@ -302,7 +302,8 @@ Read the task file and carry it out."""
 CODEX_MUSTER_PROMPT = """\
 You hold Muster task {task}, but your sandbox may not reach Muster, so rex-agent acts on it \
 for you from your final message. To close the task once its acceptance criteria pass, make the \
-first line of your final message exactly `DONE` and put your report below it. To block it on a \
+first line of your final message exactly `DONE` and put your report below it, unless the \
+repository's own rules (its AGENTS.md) say to leave the task open: then don't write `DONE`. To block it on a \
 person, make the first line `BLOCKED: <the reason>`. Any other final message is added to the \
 task as a report note, and the task stays in progress. Where the task says to run `muster \
 close`, `muster block` or `muster note`, do this instead."""
@@ -310,7 +311,20 @@ close`, `muster block` or `muster note`, do this instead."""
 WORKTREE_PROMPT = """\
 You are working in a dedicated git worktree on branch {branch}. Stay inside this \
 worktree. When the task is complete, commit your work on this branch with a clear \
-message; do not merge, rebase onto, or push other branches."""
+message; do not merge or rebase onto other branches, and push only your own branch, with \
+`git push origin HEAD:{branch}`."""
+
+# The audit task's worker (a Muster task labelled `audit`) is the one who pushes to another
+# branch: the audited pull request's, which its worktree starts at.
+WORKTREE_AUDIT_PROMPT = """\
+This task is an audit: you may also push your fixes to the audited pull request's branch, \
+with `git push origin HEAD:<that branch>`, and to no other branch."""
+
+
+def worktree_prompt(branch, audit=False):
+    """The worktree paragraph of a worker's first prompt; AUDIT adds the auditor's push."""
+    text = WORKTREE_PROMPT.format(branch=branch)
+    return text + " " + WORKTREE_AUDIT_PROMPT if audit else text
 
 
 # ---------------------------------------------------------------- run files
@@ -2158,11 +2172,22 @@ def render_brief(detail):
           "- Record progress or a finding as you go: `muster note \"$MUSTER_TASK\" --kind progress` "
           "(or `finding`, `question`), the text on standard input.\n"
           "- When every acceptance criterion passes, close the task with your report on standard "
-          "input: `muster close \"$MUSTER_TASK\" --report -`.\n"
+          "input: `muster close \"$MUSTER_TASK\" --report -`, unless the repository's own rules "
+          "(its AGENTS.md or CLAUDE.md) say to leave the task open: then do as they say.\n"
           "- If you can't go on without a person, block it with the reason: `muster block "
           "\"$MUSTER_TASK\" --on person --reason \"<why>\"`.\n"
           "- Exit 4 from any of these means you no longer hold the task: stop working on it.\n")
     return o
+
+
+def muster_labels(task_id, agent):
+    """The task's labels, from `muster show ID --json`; none if it can't be read (the worker
+    then gets the plain worktree prompt, which never grants more)."""
+    p = muster(["--json", "show", task_id], agent=agent)
+    try:
+        return set(json.loads(p.stdout)["task"].get("labels") or []) if p.returncode == 0 else set()
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return set()
 
 
 def muster_brief(task_id, agent):
@@ -2322,7 +2347,9 @@ def cmd_spawn(a):
 def _spawn(a, session, name, d, task, cwd, agent, label, acct, acct_env, model, effort, claim,
            started):
     """cmd_spawn once the spawn is checked (and its task claimed, if it is from Muster)."""
+    audit = False
     if claim:
+        audit = "audit" in muster_labels(claim["task"], name)
         brief = muster_brief(claim["task"], name)
         task = brief.rstrip("\n") + "\n" + (EXTRA_BRIEF + task.strip() + "\n" if task.strip() else "")
     meta = {"name": name, "session": session, "cwd": cwd, "created": time.time(),
@@ -2378,7 +2405,7 @@ def _spawn(a, session, name, d, task, cwd, agent, label, acct, acct_env, model, 
             meta["seeded_from"] = src
             print(note, file=sys.stderr)
         cwd = wt
-        prompt += "\n\n" + WORKTREE_PROMPT.format(branch=branch)
+        prompt += "\n\n" + worktree_prompt(branch, audit)
 
     os.makedirs(d, exist_ok=True)
     if claim:
@@ -2446,7 +2473,7 @@ def _spawn(a, session, name, d, task, cwd, agent, label, acct, acct_env, model, 
         agy_prompt = AGY_WORKER_PROMPT.format(cwd=cwd, orch=orch, orch_line=orch_line,
                                               share=share_text)
         if meta.get("branch"):
-            agy_prompt += "\n\n" + WORKTREE_PROMPT.format(branch=meta["branch"])
+            agy_prompt += "\n\n" + worktree_prompt(meta["branch"], audit)
         write_atomic(os.path.join(d, "system-prompt.md"), agy_prompt + "\n")
         hooks_dir = write_agy_hooks(name, pin_home=bool(acct_env))
         meta["agy_hooks_dir"] = hooks_dir
@@ -2465,7 +2492,7 @@ def _spawn(a, session, name, d, task, cwd, agent, label, acct, acct_env, model, 
     else:
         wt_note = ""
         if meta.get("branch"):
-            wt_note = " " + WORKTREE_PROMPT.format(branch=meta["branch"])
+            wt_note = " " + worktree_prompt(meta["branch"], audit)
         orch_agent = (meta.get("orchestrator") or {}).get("agent") or "claude"
         orch_kind = "Antigravity" if orch_agent == "agy" else "Claude"
         orch = ("the orchestrator, the %s session named %s," % (orch_kind, orch_name)) if pushing \
