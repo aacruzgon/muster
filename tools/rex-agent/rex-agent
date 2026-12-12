@@ -4215,8 +4215,12 @@ def codex_extra_roots(d, meta, cargs):
             or ("config.toml" in names and not ours):
         # A warning on stderr too, at spawn and at resume: the orchestrator sees that this
         # worker can't commit or write its share folder before it finds out from the worker.
+        # In-process (--no-daemon, no --remote) the share folder comes from --add-dir instead.
+        in_process = "--no-daemon" in cargs and not codex_is_remote(cargs)
         msg = ("%s/.codex isn't rex-agent's (the repository's own?): this Codex worker gets no "
-               "extra writable folders, so it can't commit or write its share folder" % wt)
+               "extra writable folders%s" % (wt, " but its share folder, so it can't commit"
+                                             if in_process else
+                                             ", so it can't commit or write its share folder"))
         print("rex-agent: warning: %s" % msg, file=sys.stderr)
         with open(os.path.join(d, "events.log"), "a") as f:
             f.write("%s spawn %s\n" % (time.strftime("%H:%M:%S"), msg[:300]))

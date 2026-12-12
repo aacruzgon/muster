@@ -294,8 +294,8 @@ class SpawnTest(Base):
         self.assertEqual(args[4:6], NET)
         self.assertEqual(args[-5:-1], ["-s", "danger-full-access", "-a", "on-request"])
 
-    def test_a_repo_that_tracks_codex_gets_a_warning_at_spawn(self):
-        # The orchestrator must see it at once, not only in the worker's events.log.
+    def own_codex_worktree(self):
+        """A worktree of a repository that tracks .codex/config.toml."""
         repo, _ = self.worktree()
         os.makedirs(os.path.join(repo, ".codex"))
         with open(os.path.join(repo, ".codex", "config.toml"), "w") as f:
@@ -305,18 +305,39 @@ class SpawnTest(Base):
                  "--no-gpg-sign", "-m", "codex config")
         wt = os.path.join(self.tmp.name, "wt-own")
         self.git(repo, "worktree", "add", "-q", wt, "-b", "own")
+        return wt
+
+    def spawn_warning(self, name, wt, codex_arg=None):
+        """Spawn NAME in WT: (its arguments after `codex`, its one stderr warning)."""
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
-            args = self.spawn("s5", wt, worktree=wt)
+            args = self.spawn(name, wt, codex_arg, worktree=wt)
         warnings = [ln for ln in err.getvalue().splitlines() if "warning" in ln]
         self.assertEqual(len(warnings), 1, err.getvalue())
         self.assertTrue(warnings[0].startswith("rex-agent: warning: %s/.codex isn't rex-agent's"
                                                % wt), warnings[0])
         self.assertIn("can't commit", warnings[0])
+        return args, warnings[0]
+
+    def test_a_repo_that_tracks_codex_gets_a_warning_at_spawn(self):
+        # The orchestrator must see it at once, not only in the worker's events.log.
+        wt = self.own_codex_worktree()
+        args, warning = self.spawn_warning("s5", wt)
+        self.assertIn("can't commit or write its share folder", warning)
         # The repository's file is untouched, and the worker is told its share is read-only.
         self.assertEqual(self.config(wt), "model = \"x\"\n")
         self.assertEqual(self.git(wt, "status", "--porcelain"), "")
         self.assertIn("read-only for you in this sandbox", args[-1])
+        with open(os.path.join(self.ra.run_dir("s5"), "events.log")) as f:
+            self.assertIn("isn't rex-agent's", f.read())
+
+    def test_a_repo_that_tracks_codex_in_process_keeps_a_writable_share(self):
+        # --no-daemon: --add-dir gives the share folder, so the warning mustn't say otherwise.
+        wt = self.own_codex_worktree()
+        args, warning = self.spawn_warning("s6", wt, ["--no-daemon"])
+        self.assertIn(os.path.join(self.tmp.name, "s6"), args[args.index("--add-dir") + 1:][:1])
+        self.assertNotIn("write its share folder", warning)
+        self.assertNotIn("read-only for you", args[-1])
 
     def test_outside_a_worktree_the_share_is_read_only_under_remote(self):
         cwd = os.path.join(self.tmp.name, "plain")

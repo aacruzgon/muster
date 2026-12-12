@@ -205,8 +205,8 @@ other and the orchestrator.
   policy and sandbox, with the folders and network from the file. A worktree with a `.codex/`
   folder of its own (other files, a `config.toml` or `.gitignore` rex-agent didn't write, or a
   link) is left alone, with a one-line warning on stderr at spawn and at resume (and in
-  `events.log`): its share folder is then read-only, it names files in its final message, and
-  it can't commit.
+  `events.log`): it can't commit, and on the daemon its share folder is read-only and it names
+  files in its final message (in-process, `--no-daemon`, it still gets `--add-dir <share>`).
   Without a worktree the worker gets `--add-dir <share>` when it runs in-process
   (`--no-daemon`), else a read-only share folder; a worker outside a worktree can't commit, and
   after a `resume` on the daemon it has network only if the user's own Codex config gives it.
