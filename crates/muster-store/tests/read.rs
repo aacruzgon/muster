@@ -371,6 +371,29 @@ fn tasks_filters_by_project_status_labels_and_claimer_in_id_order() {
             paged,
             want(&["other-1", "other-2", "uwb-1", "uwb-2", "uwb-3", "uwb-10"])
         );
+        // With statuses and no project, `tasks` reads each status's page and merges them: a
+        // page is still the first `limit` of the merged list, and the cursor applies to each.
+        let held_or_closed = |after: Option<&str>, limit: u32| TaskFilter {
+            statuses: BTreeSet::from([Status::InProgress, Status::Closed]),
+            after: after.map(|a| a.parse().unwrap()),
+            limit: core::num::NonZeroU32::new(limit),
+            ..TaskFilter::default()
+        };
+        for (after, limit, page) in [
+            (None, 1, &["uwb-2"][..]),
+            (Some("uwb-2"), 1, &["uwb-3"]),
+            (Some("uwb-3"), 1, &["uwb-10"]),
+            (Some("uwb-10"), 1, &[]),
+            (None, 2, &["uwb-2", "uwb-3"]),
+            (Some("uwb-3"), 2, &["uwb-10"]),
+            (Some("other-2"), 5, &["uwb-2", "uwb-3", "uwb-10"]),
+        ] {
+            assert_eq!(
+                store.tasks(&held_or_closed(after, limit)).await.unwrap(),
+                want(page),
+                "after {after:?}, limit {limit}"
+            );
+        }
         // In a project, a cursor is a place in id order: another project's id before it
         // starts at its first task, one after it leaves nothing, and so does a number past
         // its last; a number between two is just that place.
