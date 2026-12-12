@@ -1,0 +1,262 @@
+"""Tests of how rex-agent launches a Codex worker (#298): Codex 0.177 refuses `--add-dir` (and
+`-c sandbox_workspace_write.writable_roots`) with `--remote`, so a worker in its own worktree gets
+its share folder and its git write paths from a `.codex/config.toml` in the worktree, which
+Codex's app server reads for that folder only; a resumed worker's old `--add-dir` is dropped.
+`codex resume --remote` refuses permission flags, so a resume leaves them out. Rex is never called:
+the spawn is stopped where it would open a pane. The script is loaded as a module with HOME and
+REX_AGENT_HOME in a temporary folder."""
+
+import argparse
+import importlib.machinery
+import importlib.util
+import json
+import os
+import subprocess
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SCRIPT = os.path.join(HERE, "rex-agent", "rex-agent")
+ENV_KEYS = ("REX_AGENT_CONFIG", "REX_AGENT_HOME", "REX_AGENT_WORKTREE_ROOT", "REX_AGENT_SHARE",
+            "REX_AGENT_AGY_HOOKS", "HOME")
+GIT_ENV = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+NET = ["-c", "sandbox_workspace_write.network_access=true"]
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.saved = {k: os.environ.get(k) for k in ENV_KEYS}
+        for k in ENV_KEYS:
+            os.environ.pop(k, None)
+        os.environ["HOME"] = self.tmp.name
+        os.environ["REX_AGENT_HOME"] = os.path.join(self.tmp.name, "ra")
+        loader = importlib.machinery.SourceFileLoader("rex_agent_codex_under_test", SCRIPT)
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        self.ra = importlib.util.module_from_spec(spec)
+        loader.exec_module(self.ra)
+
+    def tearDown(self):
+        for k, v in self.saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        self.tmp.cleanup()
+
+    def git(self, cwd, *args):
+        return subprocess.run(["git", "-C", cwd] + list(args), check=True, env=GIT_ENV,
+                              capture_output=True, text=True).stdout
+
+    def worktree(self):
+        """A repository with one commit and a worktree on branch b: (repo, worktree)."""
+        repo = os.path.join(self.tmp.name, "repo")
+        os.makedirs(repo)
+        self.git(repo, "init", "-q", "-b", "main")
+        self.git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q",
+                 "--allow-empty", "--no-gpg-sign", "-m", "init")
+        wt = os.path.join(self.tmp.name, "wt")
+        self.git(repo, "worktree", "add", "-q", wt, "-b", "b")
+        return repo, wt
+
+    def run_dir(self, name, **meta):
+        d = self.ra.run_dir(name)
+        os.makedirs(d, exist_ok=True)
+        meta = dict({"name": name, "agent": "codex", "session": "session:s", "block": "block:b",
+                     "created": time.time()}, **meta)
+        with open(os.path.join(d, "meta.json"), "w") as f:
+            json.dump(meta, f)
+        return d, meta
+
+    def config(self, wt):
+        with open(os.path.join(wt, ".codex", "config.toml")) as f:
+            return f.read()
+
+    def roots(self, wt):
+        import tomllib
+        return tomllib.loads(self.config(wt))["sandbox_workspace_write"]["writable_roots"]
+
+
+class ArgsTest(Base):
+    def test_read_only_and_remote(self):
+        self.assertTrue(self.ra.codex_read_only(["-s", "read-only"]))
+        self.assertTrue(self.ra.codex_read_only(["--sandbox=read-only"]))
+        self.assertFalse(self.ra.codex_read_only(["-s", "workspace-write", "-m", "read-only"]))
+        self.assertTrue(self.ra.codex_is_remote(["--remote", "unix://"]))
+        self.assertTrue(self.ra.codex_is_remote(["--remote=unix://"]))
+        self.assertFalse(self.ra.codex_is_remote(["--no-daemon"]))
+
+    def test_strip_add_dir(self):
+        self.assertEqual(self.ra.strip_codex_add_dir(
+            ["-C", "/w", "--remote", "unix://", "--add-dir", "/s", "-a", "never",
+             "--add-dir=/r/.git"]),
+            ["-C", "/w", "--remote", "unix://", "-a", "never"])
+
+    def test_strip_permission_args_for_a_remote_resume(self):
+        # `codex resume --remote` quits on each of these (checked with 0.177.1): the thread
+        # keeps its own on the server. Model, effort and other -c overrides stay.
+        self.assertEqual(self.ra.strip_codex_permission_args(
+            ["env", "A=1", "/bin/codex", "resume", "-C", "/w", "--remote", "unix://",
+             "-a", "never", "-s", "workspace-write", "-c",
+             "sandbox_workspace_write.network_access=true", "-c", "model_reasoning_effort=\"high\"",
+             "--sandbox=read-only", "--ask-for-approval=never", "--approve-for-me",
+             "--dangerously-bypass-approvals-and-sandbox", "--config=approval_policy=\"never\"",
+             "--config", "permissions.x.network.enabled=true", "-c", "sandbox_mode=read-only",
+             "-m", "gpt-x", "t-1"]),
+            ["env", "A=1", "/bin/codex", "resume", "-C", "/w", "--remote", "unix://",
+             "-c", "model_reasoning_effort=\"high\"", "-m", "gpt-x", "t-1"])
+
+class ExtraRootsTest(Base):
+    def test_a_worktree_gets_its_share_and_git_write_paths(self):
+        repo, wt = self.worktree()
+        d, meta = self.run_dir("c1", worktree=wt, share="/share/c1")
+        self.assertTrue(self.ra.codex_extra_roots(d, meta, []))
+        git = os.path.join(os.path.realpath(repo), ".git")
+        self.assertEqual([os.path.realpath(r) if r != "/share/c1" else r for r in self.roots(wt)],
+                         ["/share/c1", os.path.join(git, "worktrees", "wt"),
+                          os.path.join(git, "objects"), os.path.join(git, "refs"),
+                          os.path.join(git, "logs")])
+        self.assertTrue(self.config(wt).startswith(self.ra.CODEX_CONFIG_MARK))
+        # Network in the file too: a resumed thread can't be given it with -c.
+        self.assertIn("\nnetwork_access = true\n", self.config(wt))
+        # Neither file shows in git status, so `git add -A` never commits them...
+        self.assertEqual(self.git(wt, "status", "--porcelain", "--ignored=no"), "")
+        # ...and `rex-agent close --remove-worktree` (git worktree remove) still works.
+        self.git(repo, "worktree", "remove", wt)
+
+    def test_written_again_over_its_own_file(self):
+        # A seeded worktree copies a sibling's ignored files, .codex/ with them.
+        _, wt = self.worktree()
+        d, meta = self.run_dir("c2", worktree=wt, share="/share/c2")
+        os.makedirs(os.path.join(wt, ".codex"))
+        with open(os.path.join(wt, ".codex", "config.toml"), "w") as f:
+            f.write(self.ra.CODEX_CONFIG_MARK + "worker sibling\n[sandbox_workspace_write]\n"
+                    "writable_roots = [\"/share/sibling\"]\n")
+        self.assertTrue(self.ra.codex_extra_roots(d, meta, []))
+        self.assertEqual(self.roots(wt)[0], "/share/c2")
+        self.assertNotIn("sibling", self.config(wt))
+        # The orchestrator's own network setting is the one written.
+        self.assertTrue(self.ra.codex_extra_roots(
+            d, meta, ["-c", "sandbox_workspace_write.network_access=false"]))
+        self.assertIn("\nnetwork_access = false\n", self.config(wt))
+
+    def test_a_codex_folder_of_the_repos_own_is_left_alone(self):
+        for files in ({"config.toml": "model = \"x\"\n"}, {"prompts.md": "hi\n"}):
+            _, wt = self.worktree()
+            d, meta = self.run_dir("c3", worktree=wt, share="/share/c3")
+            os.makedirs(os.path.join(wt, ".codex"))
+            for n, body in files.items():
+                with open(os.path.join(wt, ".codex", n), "w") as f:
+                    f.write(body)
+            self.assertFalse(self.ra.codex_extra_roots(d, meta, []))
+            self.assertEqual(sorted(os.listdir(os.path.join(wt, ".codex"))), sorted(files))
+            with open(os.path.join(d, "events.log")) as f:
+                self.assertIn("isn't rex-agent's", f.read())
+            self.tmp.cleanup()
+            os.makedirs(self.tmp.name)
+
+    def test_nothing_without_a_worktree_or_in_a_read_only_sandbox(self):
+        _, wt = self.worktree()
+        d, meta = self.run_dir("c4", cwd=wt, share="/share/c4")
+        self.assertFalse(self.ra.codex_extra_roots(d, meta, []))  # not a worktree it made
+        meta["worktree"] = wt
+        self.assertFalse(self.ra.codex_extra_roots(d, meta, ["-s", "read-only"]))
+        self.assertFalse(self.ra.codex_extra_roots(
+            d, meta, ["--dangerously-bypass-approvals-and-sandbox"]))
+        self.assertFalse(os.path.exists(os.path.join(wt, ".codex")))
+
+
+class Stop(Exception):
+    pass
+
+
+class SpawnTest(Base):
+    def spawn(self, name, cwd, codex_arg=None, **extra):
+        """_spawn for a Codex worker, stopped where it would open its pane: its arguments after
+        `codex`. EXTRA goes into its meta the way the -w branch sets it (worktree=...)."""
+        a = argparse.Namespace(role=None, orchestrator=None, no_push=True, worktree=False,
+                               permission_mode=None, codex_arg=codex_arg, split=False)
+        d = self.ra.run_dir(name)
+
+        def stop(*args, **kw):
+            raise Stop  # the pane: spawn has built its command by now
+
+        with mock.patch.object(self.ra, "own_claude_session", lambda: None), \
+                mock.patch.object(self.ra, "own_agy_session", lambda: None), \
+                mock.patch.object(self.ra, "share_root", lambda: self.tmp.name), \
+                mock.patch.object(self.ra.shutil, "which", lambda n, *x: "/bin/" + n), \
+                mock.patch.object(self.ra, "codex_extra_roots", self._roots_with(extra)), \
+                mock.patch.object(self.ra, "rex", stop):
+            with self.assertRaises(Stop):
+                self.ra._spawn(a, "session:s", name, d, "brief", cwd, "codex", None, None, [],
+                               None, None, None, [])
+        with open(os.path.join(d, "first-launch.json")) as f:
+            cmd = json.load(f)["cmd"]
+        return cmd[cmd.index("/bin/codex") + 1:]
+
+    def _roots_with(self, extra):
+        real = self.ra.codex_extra_roots
+
+        def roots(d, meta, cargs):
+            meta.update(extra)
+            return real(d, meta, cargs)
+        return roots
+
+    def test_a_worktree_worker_has_no_add_dir_with_remote(self):
+        _, wt = self.worktree()
+        args = self.spawn("s1", wt, worktree=wt)
+        self.assertNotIn("--add-dir", args)
+        self.assertEqual(args[:4], ["-C", wt, "--remote", "unix://"])
+        roots = self.roots(wt)
+        self.assertEqual(roots[0], os.path.join(self.tmp.name, "s1"))  # its share folder
+        self.assertEqual(len(roots), 5)
+        self.assertIn("(writable)", args[-1])
+
+    def test_outside_a_worktree_the_share_is_read_only_under_remote(self):
+        cwd = os.path.join(self.tmp.name, "plain")
+        os.makedirs(cwd)
+        args = self.spawn("s3", cwd)
+        self.assertNotIn("--add-dir", args)
+        self.assertFalse(os.path.exists(os.path.join(cwd, ".codex")))
+        self.assertIn("read-only for you in this sandbox", args[-1])
+
+    def test_in_process_outside_a_worktree_keeps_add_dir(self):
+        cwd = os.path.join(self.tmp.name, "plain")
+        os.makedirs(cwd)
+        args = self.spawn("s4", cwd, codex_arg=["--no-daemon"])
+        self.assertNotIn("--remote", args)
+        i = args.index("--add-dir")
+        self.assertEqual(args[i + 1], os.path.join(self.tmp.name, "s4"))
+
+
+class ReviveTest(Base):
+    def test_an_old_launch_loses_add_dir_and_gets_the_config(self):
+        _, wt = self.worktree()
+        launch = ["env", "REX_AGENT_RUN=/r", "/bin/codex", "-C", wt, "--remote", "unix://",
+                  "--add-dir", "/share/r1", "-a", "never", "-s", "workspace-write",
+                  "--add-dir=/repo/.git"]
+        d, meta = self.run_dir("r1", worktree=wt, cwd=wt, share="/share/r1", launch=launch)
+        with open(os.path.join(d, "codex.json"), "w") as f:
+            json.dump({"thread": "t-1"}, f)
+        cmd, why = self.ra.revive_command("r1", d, meta)
+        self.assertIsNone(why)
+        self.assertEqual(cmd[2:], ["/bin/codex", "resume", "-C", wt, "--remote", "unix://",
+                                   "-a", "never", "-s", "workspace-write", "t-1"])
+        self.assertEqual(self.roots(wt)[0], "/share/r1")
+
+    def test_an_in_process_launch_keeps_add_dir(self):
+        cwd = os.path.join(self.tmp.name, "plain")
+        os.makedirs(cwd)
+        launch = ["/bin/codex", "-C", cwd, "--no-daemon", "--add-dir", "/share/r2"]
+        d, meta = self.run_dir("r2", cwd=cwd, share="/share/r2", launch=launch)
+        with open(os.path.join(d, "codex.json"), "w") as f:
+            json.dump({"thread": "t-2"}, f)
+        cmd, _ = self.ra.revive_command("r2", d, meta)
+        self.assertEqual(cmd, ["/bin/codex", "resume", "-C", cwd, "--no-daemon", "--add-dir",
+                               "/share/r2", "t-2"])
+
+
+if __name__ == "__main__":
+    unittest.main()

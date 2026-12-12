@@ -2586,12 +2586,13 @@ def _spawn(a, session, name, d, task, cwd, agent, label, acct, acct_env, model, 
         cmd = [shutil.which("codex"), "-C", cwd]
         cargs = list(a.codex_arg or [])
         cmd += codex_remote_args(meta, cargs)
-        read_only = any(x in ("-s", "--sandbox") and cargs[i + 1:i + 2] == ["read-only"]
-                        for i, x in enumerate(cargs)) or "--sandbox=read-only" in cargs
-        if share and not read_only:
-            # Codex quits on --add-dir in a read-only sandbox ("Error adding directories").
+        read_only = codex_read_only(cargs)
+        roots_ok = codex_extra_roots(d, meta, cargs)
+        if share and not read_only and not roots_ok and not codex_is_remote(cmd):
+            # Codex quits on --add-dir in a read-only sandbox ("Error adding directories"), and
+            # 0.177 refuses it with --remote: there the worktree's .codex/config.toml adds it.
             cmd += ["--add-dir", share]
-        elif share:
+        elif share and not roots_ok:
             text = text.replace("(writable)", "(read-only for you in this sandbox: name files "
                                 "in your final message instead)")
         if model:
@@ -4070,6 +4071,135 @@ def codex_remote_args(meta, cargs):
     return ["--remote", "unix://" + (meta.get("codex_sock") or "")]
 
 
+def _codex_flag(args, *flags):
+    """The value of the last of FLAGS in ARGS (`-s X`, `--sandbox X` or `--sandbox=X`), else
+    None."""
+    val = None
+    for i, x in enumerate(args):
+        if x in flags and i + 1 < len(args):
+            val = args[i + 1]
+        for f in flags:
+            if f.startswith("--") and x.startswith(f + "="):
+                val = x[len(f) + 1:]
+    return val
+
+
+CODEX_BYPASS = ("--dangerously-bypass-approvals-and-sandbox", "--yolo")
+
+
+def codex_read_only(args):
+    """True when ARGS run Codex in a read-only sandbox."""
+    return _codex_flag(args, "-s", "--sandbox") == "read-only"
+
+
+def codex_is_remote(args):
+    """True when ARGS run the Codex TUI on an app server (`--remote`)."""
+    return any(x == "--remote" or x.startswith("--remote=") for x in args)
+
+
+def strip_codex_add_dir(args):
+    """ARGS without `--add-dir DIR` / `--add-dir=DIR`: Codex 0.177 quits on them with --remote
+    ("--add-dir is not supported with --remote"), as a launch from an older rex-agent has."""
+    out, skip = [], False
+    for x in args:
+        if skip:
+            skip = False
+            continue
+        if x == "--add-dir":
+            skip = True
+            continue
+        if x.startswith("--add-dir="):
+            continue
+        out.append(x)
+    return out
+
+
+# Permission settings: `codex resume --remote` refuses them ("Permission overrides are not
+# supported when resuming a remote task", 0.177.1); the thread keeps its own on the server.
+CODEX_PERMISSION_FLAGS = ("-a", "--ask-for-approval", "-s", "--sandbox")
+CODEX_PERMISSION_SWITCHES = ("--approve-for-me", "--full-auto") + CODEX_BYPASS
+CODEX_PERMISSION_KEYS = ("sandbox_workspace_write", "sandbox_mode", "approval_policy",
+                         "approvals_reviewer", "default_permissions", "permissions")
+
+
+def strip_codex_permission_args(args):
+    """ARGS without approval, sandbox and permission settings (CODEX_PERMISSION_*), flags and
+    `-c` overrides alike, for `codex resume --remote`, which quits on any of them."""
+    def perm_key(v):
+        key = v.split("=", 1)[0].strip()
+        return any(key == k or key.startswith(k + ".") for k in CODEX_PERMISSION_KEYS)
+
+    out, i = [], 0
+    while i < len(args):
+        x = args[i]
+        if x in CODEX_PERMISSION_FLAGS or (x in ("-c", "--config") and i + 1 < len(args)
+                                           and perm_key(args[i + 1])):
+            i += 2
+            continue
+        if x in CODEX_PERMISSION_SWITCHES or any(
+                x.startswith(f + "=") for f in CODEX_PERMISSION_FLAGS if f.startswith("--")) \
+                or (x.startswith("--config=") and perm_key(x[len("--config="):])):
+            i += 1
+            continue
+        out.append(x)
+        i += 1
+    return out
+
+
+CODEX_CONFIG_MARK = "# rex-agent: "
+
+
+def codex_extra_roots(d, meta, cargs):
+    """Give a Codex worker in its own worktree what it writes outside it: its share folder and
+    what `git commit` writes in the repository's git dir (git_write_paths: the worktree's git
+    dir, objects, refs, logs; never hooks or config). Codex 0.177 refuses --add-dir and
+    `-c sandbox_workspace_write.writable_roots` with --remote ("Configure additional workspace
+    roots on the server"), and its TUI always starts the thread with `sandbox: workspace-write`
+    and no permission profile, so a profile can't be chosen either. What works is a project
+    config in the worktree, `.codex/config.toml`, which the app server reads for threads whose
+    cwd is in that (trusted) folder: other sessions' sandboxes are unchanged. Older Codex reads
+    it too, and so does an in-process TUI. `.codex/.gitignore` (`*`) keeps both files out of
+    `git status` and `git add -A`. Written only in a worktree rex-agent made (never in a
+    checkout someone else works in) and never over a `.codex/` folder that isn't rex-agent's:
+    then False, and the share folder stays read-only under --remote. True when written."""
+    wt = meta.get("worktree")
+    if not wt or codex_read_only(cargs) or any(x in CODEX_BYPASS for x in cargs):
+        return False
+    dot = os.path.join(wt, ".codex")
+    cfg, ign = os.path.join(dot, "config.toml"), os.path.join(dot, ".gitignore")
+    try:
+        names = set(os.listdir(dot))
+    except OSError:
+        names = set()
+    try:
+        with open(cfg) as f:
+            ours = f.read(len(CODEX_CONFIG_MARK)) == CODEX_CONFIG_MARK
+    except OSError:
+        ours = False
+    if names - {"config.toml", ".gitignore"} or ("config.toml" in names and not ours):
+        msg = "%s/.codex isn't rex-agent's: no extra writable roots for this Codex worker" % wt
+        print("rex-agent: %s" % msg, file=sys.stderr)
+        with open(os.path.join(d, "events.log"), "a") as f:
+            f.write("%s spawn %s\n" % (time.strftime("%H:%M:%S"), msg[:300]))
+        return False
+    roots = ([meta["share"]] if meta.get("share") else []) + git_write_paths(wt)
+    # Network too: a `-c` override isn't kept with the thread, and `codex resume --remote`
+    # refuses one (strip_codex_permission_args), so a resumed worker would lose it.
+    net = "true"
+    for x in cargs:
+        if x.startswith("sandbox_workspace_write.network_access="):
+            net = x.split("=", 1)[1].strip().lower() == "true" and "true" or "false"
+    body = (CODEX_CONFIG_MARK + "worker %s's sandbox, for Codex's app server (rex-agent spawn "
+            "writes it, resume writes it again).\n"
+            "# Its share folder and what `git commit` writes outside the worktree.\n"
+            "[sandbox_workspace_write]\nwritable_roots = [%s]\nnetwork_access = %s\n"
+            % (meta.get("name") or "", ", ".join(json.dumps(r) for r in roots), net))
+    os.makedirs(dot, exist_ok=True)
+    write_atomic(ign, "*\n")
+    write_atomic(cfg, body)
+    return True
+
+
 def strip_codex_remote(cmd, meta):
     """CMD without the `--remote unix://[SOCK]` that codex_remote_args adds (an orchestrator's
     own --remote is kept)."""
@@ -5280,6 +5410,14 @@ def revive_command(name, d, meta):
         i = next((k for k, x in enumerate(launch) if os.path.basename(x) == "codex"), None)
         if i is None:
             return None, "no codex in its launch command"
+        cargs = launch[i + 1:]
+        if "--no-daemon" not in cargs:
+            # The resume runs with --remote (codex_remote_args): a launch from an older
+            # rex-agent has --add-dir, which Codex 0.177 refuses there. The worktree's
+            # .codex/config.toml, written again, adds the folders instead.
+            cargs = strip_codex_add_dir(cargs)
+        codex_extra_roots(d, meta, cargs)
+        launch = launch[:i + 1] + cargs
         # --remote unless the launch has it: a worker spawned before rex-agent passed it too.
         return launch[:i + 1] + ["resume"] + codex_remote_args(meta, launch) + launch[i + 1:] + \
             [thread], None
@@ -5456,6 +5594,10 @@ def cmd_resume(a):
                 print("rex-agent: %s" % msg, file=sys.stderr)
                 with open(os.path.join(d, "events.log"), "a") as f:
                     f.write("%s resume %s\n" % (time.strftime("%H:%M:%S"), msg[:300]))
+        if codex_is_remote(cmd):
+            # On the daemon the thread keeps its approval policy and sandbox, and `codex resume
+            # --remote` quits on any given again; in-process they are passed as at the spawn.
+            cmd = strip_codex_permission_args(cmd)
         ensure_codex_watcher(d, a.name, meta)
     set_status(d, "done", message="resumed: its conversation was reopened in this pane")
     if read_json(os.path.join(d, "muster.json")):

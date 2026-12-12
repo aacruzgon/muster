@@ -164,15 +164,36 @@ other and the orchestrator.
   for an `--add-dir` it hasn't seen, so trust the share root once (under a trusted worktree root
   it already is); `trust-watch` (below) accepts the prompt for a worker's own folders anyway.
   Delete a worker's share folder when you're done with what it holds.
-- **Codex worker options:** `--agent codex` runs `codex -C <cwd> --remote unix://[sock]
-  --add-dir <share>` with the user's Codex defaults; pass sandbox and approval flags with
-  `--codex-arg` (one per argument). `--remote` puts the worker's thread on the app-server
+- **Codex worker options:** `--agent codex` runs `codex -C <cwd> --remote unix://[sock]` with
+  the user's Codex defaults; pass sandbox and approval flags with `--codex-arg` (one per
+  argument). `--remote` puts the worker's thread on the app-server
   daemon, where the watcher follows it: a Codex TUI uses the daemon on its own only when their
   versions agree, and once the daemon updated itself past the TUI (0.176 over 0.174,
   2026-12-10) the watcher never found any thread (no reports, no Muster actions). `resume`
   starts the daemon first, and resumes without `--remote` if it can't (logged in `events.log`).
   A `--codex-arg=--remote ...` or `--codex-arg=--no-daemon` of yours replaces it.
-  With `-s read-only` the share folder isn't added (Codex quits on `--add-dir` there). An
+  **Writable folders:** Codex 0.177 refuses `--add-dir` and `-c
+  sandbox_workspace_write.writable_roots=...` with `--remote` ("Configure additional workspace
+  roots on the server"; every Codex worker quit at once, #298), and its TUI always starts the
+  thread with `sandbox: workspace-write` and no permission profile. So for a worker in its own
+  worktree (`-w`), spawn writes `<worktree>/.codex/config.toml`, a project config Codex's app
+  server reads for threads in that folder only, with `[sandbox_workspace_write] writable_roots`:
+  the share folder and what `git commit` writes outside the worktree
+  (`<repo>/.git/worktrees/<name>`, `<repo>/.git/objects`, `refs`, `logs`; never the repo's hooks
+  or config), and `network_access`, and `.codex/.gitignore` (`*`) so neither file shows in
+  `git status`. Other sessions' sandboxes don't change, and the worker can't edit the file (its
+  sandbox keeps `.codex/` read-only). `resume` writes it again, drops an `--add-dir` from an
+  older launch, and, on the daemon, leaves out `-a`, `-s`, `--approve-for-me` and `-c`
+  sandbox/approval/permission keys: `codex resume --remote` quits on any of them ("Permission
+  overrides are not supported when resuming a remote task"), and the thread keeps its approval
+  policy and sandbox, with the folders and network from the file. A worktree with a `.codex/`
+  folder of its own is left alone (logged in `events.log`): its share folder is then read-only
+  and it names files in its final message.
+  Without a worktree the worker gets `--add-dir <share>` when it runs in-process
+  (`--no-daemon`), else a read-only share folder; a worker outside a worktree can't commit, and
+  after a `resume` on the daemon it has network only if the user's own Codex config gives it.
+  Don't pass `--codex-arg=--add-dir...` with `--remote`: Codex quits on it.
+  With `-s read-only` neither is added (Codex quits on `--add-dir` there). An
   approval or question in the Codex pane shows as `blocked` and is pushed to you.
 - **Antigravity (`agy`) workers & messaging (added 2026-12-07):** `--agent agy` runs `agy -i ...`
   with worker-only hooks (`SessionStart`, `PreInvocation`, `PostToolUse`, `Stop`, `PreToolUse`
