@@ -490,9 +490,9 @@ impl<S: Store + 'static> Notifier<S> {
                         tracing::warn!(%error, "the notifier's read failed; the next poll tries again");
                     }
                 }
-                // A backlog: the next page now, not at the next poll, unless the batch is
-                // past its window with its pushes still running: then the notices already
-                // read wait for their push first, so a slow target can't grow the batch.
+                // A backlog: the next page now, not at the next poll, unless a recipient's
+                // notices are held behind its push still running: then the notices already
+                // read wait for their push first, so a slow target can't grow its batch.
                 // Reading the overlap again adds nothing to it but the commits that became
                 // visible late and the page where that reading ends, so it goes on.
                 () = core::future::ready(()), if self.catching_up.is_some_and(|next| {
