@@ -1,6 +1,6 @@
 """worktree_prompt() and muster_labels(): what a worker's first prompt says about pushing.
 
-Run: python3 -I -m unittest discover -s tools/rex-agent/tests -p 'test_*.py'
+Run: python3 -I -B -m unittest discover -s tools -p 'test_rex_agent*.py' (CI runs every tools/test_*.py).
 """
 import importlib.machinery
 import importlib.util
@@ -11,7 +11,7 @@ import unittest
 from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-_loader = importlib.machinery.SourceFileLoader("rex_agent", os.path.join(HERE, "..", "rex-agent"))
+_loader = importlib.machinery.SourceFileLoader("rex_agent", os.path.join(HERE, "rex-agent", "rex-agent"))
 _spec = importlib.util.spec_from_loader("rex_agent", _loader)
 ra = importlib.util.module_from_spec(_spec)
 _loader.exec_module(ra)
