@@ -58,12 +58,12 @@ use muster_core::{
     Action, Actor, Agent, AgentId, Blocked, BlockedOn, Claim, ClaimDecision, ClaimEpoch, ClaimMode,
     ClaimToken, Closure, Credential, EventId, EventTask, EventVerb, ExpiryDecision, HistoryEntry,
     HistoryPosition, HolderAction, HolderDecision, IdError, IdempotencyKey, LastClaim, Lease,
-    LeaseLost, LeasePolicy, Link, LinkKind, Machine, NewNotice, Note, NoteKind, Notice,
-    NoticeNumber, Outcome, Project, ProjectKey, ProjectName, PushTarget, Readiness, ReadinessFacts,
-    RenewDecision, RenewMode, Repeat, RepoMatch, Revision, SearchField, SearchText, Status,
-    Subscription, SystemActor, Task, TaskId, TaskParts, TaskRecord, TaskState, Versionstamp,
-    assess, decide_claim, decide_edit, decide_expire_all, decide_expiry, decide_holder_action,
-    decide_renewal, transition,
+    LeaseLost, LeasePolicy, Link, LinkKind, Machine, MachineReading, MachineSample, NewNotice,
+    Note, NoteKind, Notice, NoticeNumber, Outcome, Project, ProjectKey, ProjectName, PushTarget,
+    Readiness, ReadinessFacts, RenewDecision, RenewMode, Repeat, RepoMatch, Revision, SearchField,
+    SearchText, Status, Subscription, SystemActor, Task, TaskId, TaskParts, TaskRecord, TaskState,
+    Versionstamp, assess, decide_claim, decide_edit, decide_expire_all, decide_expiry,
+    decide_holder_action, decide_renewal, transition,
 };
 use muster_store::{
     AgentReport, AgentScope, ArchivableEvents, BlockRequest, ChangeSet, ClaimGranted, ClaimRequest,
@@ -234,6 +234,9 @@ struct State {
     push_owed: BTreeMap<(AgentId, NoticeNumber), u32>,
     /// The notices whose push was given up, `notice.push_gave_up`.
     push_gave_up: BTreeMap<(AgentId, NoticeNumber), Timestamp>,
+    /// `machine_sample:[machine, at]`: one machine's samples are one key range, in time
+    /// order.
+    machine_samples: BTreeMap<(Machine, Timestamp), MachineReading>,
     /// `counter:graph`.
     graph: u64,
     next_event: u64,
@@ -260,6 +263,7 @@ impl State {
             push: BTreeMap::new(),
             push_owed: BTreeMap::new(),
             push_gave_up: BTreeMap::new(),
+            machine_samples: BTreeMap::new(),
             graph: 0,
             next_event: 0,
             last_stamp: None,
@@ -2354,6 +2358,47 @@ impl Store for MemStore {
             Some(_) => {}
         }
         Ok(())
+    }
+
+    async fn record_machine_sample(
+        &self,
+        ctx: &WriteContext,
+        reading: MachineReading,
+        respond: Respond<'_, MachineSample>,
+    ) -> StoreResult<Written<MachineSample>> {
+        self.write(ctx, respond, |tx| {
+            let sample = MachineSample {
+                machine: ctx.agent.machine().clone(),
+                at: ctx.now,
+                reading,
+            };
+            tx.st
+                .machine_samples
+                .insert((sample.machine.clone(), sample.at), sample.reading.clone());
+            Ok(sample)
+        })
+    }
+
+    async fn machine_samples(&self, since: Timestamp) -> StoreResult<Vec<MachineSample>> {
+        Ok(self
+            .lock()
+            .machine_samples
+            .iter()
+            .filter(|((_, at), _)| *at >= since)
+            .map(|((machine, at), reading)| MachineSample {
+                machine: machine.clone(),
+                at: *at,
+                reading: reading.clone(),
+            })
+            .collect())
+    }
+
+    async fn purge_machine_samples(&self, before: Timestamp) -> StoreResult<u64> {
+        let mut st = self.lock();
+        let kept = st.machine_samples.len();
+        st.machine_samples.retain(|(_, at), _| *at >= before);
+        u64::try_from(kept - st.machine_samples.len())
+            .map_err(|_| Internal::Exhausted("a count").into())
     }
 }
 

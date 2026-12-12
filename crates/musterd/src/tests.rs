@@ -371,6 +371,20 @@ impl Store for StatusOnly {
     async fn touch_agent(&self, _: AgentReport<'_>, _: Timestamp) -> StoreResult<()> {
         self.other()
     }
+    async fn record_machine_sample(
+        &self,
+        _: &WriteContext,
+        _: muster_core::MachineReading,
+        _: Respond<'_, muster_core::MachineSample>,
+    ) -> StoreResult<Written<muster_core::MachineSample>> {
+        self.other()
+    }
+    async fn machine_samples(&self, _: Timestamp) -> StoreResult<Vec<muster_core::MachineSample>> {
+        self.other()
+    }
+    async fn purge_machine_samples(&self, _: Timestamp) -> StoreResult<u64> {
+        self.other()
+    }
 }
 
 // ---- A server under test ------------------------------------------------------------
