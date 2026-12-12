@@ -523,6 +523,8 @@ struct Fx {
     dir: tempfile::TempDir,
     keys: u64,
     running: Option<JoinHandle<anyhow::Result<()>>>,
+    /// How far the notifier's clock is off the store's, whose clock makes the stamps.
+    skew: Arc<Mutex<SignedDuration>>,
 }
 
 impl Drop for Fx {
@@ -539,8 +541,11 @@ impl Fx {
         let mem = Arc::new(MemStore::new(clock.clone()));
         let store = Arc::new(Hooked::new(Arc::clone(&mem)));
         let now = clock.clone();
-        let state =
-            AppState::new(Arc::clone(&store), config()).with_clock(Arc::new(move || now.now()));
+        let skew = Arc::new(Mutex::new(SignedDuration::ZERO));
+        let off = Arc::clone(&skew);
+        let state = AppState::new(Arc::clone(&store), config()).with_clock(Arc::new(move || {
+            now.now() + *off.lock().unwrap_or_else(PoisonError::into_inner)
+        }));
         let dir = tempfile::tempdir().unwrap();
         state.notices().set_cursor_path(dir.path().join("cursor"));
         let mut fx = Self {
@@ -551,6 +556,7 @@ impl Fx {
             dir,
             keys: 0,
             running: None,
+            skew,
         };
         for key in ["uwb", "web"] {
             let ctx = fx.ctx("mac:orch");
@@ -1226,23 +1232,24 @@ async fn a_backlog_is_handled_a_page_at_a_time() {
     assert_eq!(Some(cursor), newest.and_then(Versionstamp::next));
 }
 
-/// A push that hangs through a backlog of many pages, further back than the overlap, holds
-/// the catch-up back (#236): once the batch is past its window with its push still running,
-/// only the poll tick reads new change sets, a page a second, so the batch the next push
-/// takes holds at most the pages read in one window and one a second of the hang, not the
-/// rest of the backlog. The inbox still fills meanwhile, and every notice is written once.
+/// A push that hangs through a backlog of many pages holds the catch-up back (#236): once
+/// the batch is past its window with its push still running, only the poll tick reads new
+/// change sets, a page a second, so the batch the next push takes holds at most the pages
+/// read in one window and one or two a second of the hang, not the rest of the backlog.
+/// The inbox still fills meanwhile, and every notice is written once.
 #[tokio::test]
 async fn a_hanging_push_holds_the_catch_up_back_and_the_poll_reads_on() {
-    hanging_push_through_a_backlog(SignedDuration::from_secs(10), 25, Duration::from_secs(3)).await;
+    hanging_push_through_a_backlog(25, Duration::from_secs(3), true).await;
 }
 
-/// The same within the overlap of the clock, where a poll goes back to the overlap: the
-/// pages already delivered are read again while the push hangs, since they add nothing to
-/// the batch, up to the page where the catch-up was, so each reading of the overlap still
-/// ends with a page of new change sets and the inbox fills.
+/// A catch-up that goes back to the overlap while the push hangs reads the pages already
+/// delivered again, since they add nothing to the batch, through to new change sets, so
+/// each poll in the pause still writes new notices and the inbox never waits for the push.
+/// (The backlog's stamps lie a millisecond apart, so the catch-up goes back to the overlap
+/// every ten pages.)
 #[tokio::test]
-async fn a_hanging_push_at_the_head_still_lets_each_poll_reach_new_change_sets() {
-    hanging_push_through_a_backlog(SignedDuration::ZERO, 12, Duration::from_secs(4)).await;
+async fn a_hanging_push_never_holds_the_inbox_back_while_the_overlap_is_read_again() {
+    hanging_push_through_a_backlog(12, Duration::from_secs(4), false).await;
 }
 
 /// The longest time between one instant and the next.
@@ -1255,9 +1262,9 @@ fn longest_gap(instants: impl Iterator<Item = std::time::Instant>) -> Duration {
         .unwrap_or_default()
 }
 
-/// A backlog of `pages` that ends `behind` the clock, every push hanging for `hang`, its
-/// timeout.
-async fn hanging_push_through_a_backlog(behind: SignedDuration, pages: usize, hang: Duration) {
+/// A backlog of `pages`, every push hanging for `hang`, its timeout; `read_gaps` checks
+/// that the pause shows between the reads.
+async fn hanging_push_through_a_backlog(pages: usize, hang: Duration, read_gaps: bool) {
     let mut fx = Fx::new().await;
     with_cursor(&fx);
     fx.state.notices().set_push_timeout(hang);
@@ -1291,7 +1298,6 @@ async fn hanging_push_through_a_backlog(behind: SignedDuration, pages: usize, ha
     for i in 0..notes {
         fx.note("mac:orch", &tasks[i % tasks.len()]).await;
     }
-    fx.clock.advance(behind).unwrap();
     fx.start();
     let mut told = Vec::new();
     for _ in 0..600 {
@@ -1305,8 +1311,8 @@ async fn hanging_push_through_a_backlog(behind: SignedDuration, pages: usize, ha
     let numbers: BTreeSet<NoticeNumber> = told.iter().map(|n| n.number).collect();
     assert_eq!(numbers.len(), notes, "each once");
 
-    // Where the backlog is further back than the overlap, a pause shows as a gap between
-    // the reads while the backlog lasted, and the poll tick bounds every gap.
+    // A pause shows as a gap between the reads while the backlog lasted, and the poll tick
+    // bounds every gap.
     let reads = fx
         .store
         .reads
@@ -1315,7 +1321,7 @@ async fn hanging_push_through_a_backlog(behind: SignedDuration, pages: usize, ha
         .clone();
     let last_full = reads.iter().rposition(|(_, n)| *n == page).unwrap();
     let longest = longest_gap(reads[..=last_full].iter().map(|(at, _)| *at));
-    if behind > super::OVERLAP {
+    if read_gaps {
         assert!(
             longest >= Duration::from_millis(600),
             "the catch-up paused while the push hung: longest gap {longest:?}"
@@ -1340,12 +1346,13 @@ async fn hanging_push_through_a_backlog(behind: SignedDuration, pages: usize, ha
         "notices waited for the push to end: longest gap between writes {longest:?}"
     );
 
-    // No push took more than a window's pages and a page per second of the hang before it,
-    // with one more read either side.
+    // No push took more than a window's pages and two pages per second of the hang before
+    // it (a poll's page, and the end of a reading of the overlap), with one more read
+    // either side.
     let window = Duration::from_millis(200);
     let pages_per_window = window.as_millis() / read_delay.as_millis() + 2;
-    let ticks_per_hang = hang.as_millis() / super::POLL.as_millis() + 2;
-    let bound = usize::try_from(pages_per_window + ticks_per_hang).unwrap() * page;
+    let pages_per_hang = 2 * (hang.as_millis() / super::POLL.as_millis() + 1);
+    let bound = usize::try_from(pages_per_window + pages_per_hang).unwrap() * page;
     // The batch the pause built goes out once the hanging push ends.
     tokio::time::sleep(hang + Duration::from_millis(500)).await;
     let pushed = std::fs::read_to_string(&log).unwrap();
@@ -1362,11 +1369,33 @@ async fn hanging_push_through_a_backlog(behind: SignedDuration, pages: usize, ha
 }
 
 /// A commit that becomes visible only after a full page has passed it, at the head of a
-/// burst the notifier can't keep up with, is still told (ADR 0004's overlap): the catch-up
-/// follows a full page past the overlap only while it reads further back than the overlap
-/// from the clock, so near the head the poll still goes back to the overlap and finds it.
+/// burst the notifier can't keep up with, so that every page it reads is full, is still
+/// told (ADR 0004's overlap): the catch-up goes back to the overlap once it has delivered
+/// `CATCH_UP_SPAN` past the newest stamp read when it last went back, and finds it there.
 #[tokio::test]
 async fn a_commit_visible_late_at_the_head_of_a_burst_is_still_told() {
+    late_commit_in_a_burst(|_| None).await;
+}
+
+/// The same with the notifier's clock a minute ahead of the store's through the burst,
+/// then a minute behind it while the backlog drains: the catch-up's rule reads stamps
+/// only, so the clock changes nothing. (A rule that went back to the overlap only within
+/// the overlap of the clock never did with the clock ahead, and lost the late commit.)
+#[tokio::test]
+async fn a_late_commit_is_told_whichever_way_the_notifiers_clock_steps() {
+    late_commit_in_a_burst(|block| match block {
+        0 => Some(SignedDuration::from_mins(1)),
+        71 => Some(SignedDuration::from_mins(-1)),
+        _ => None,
+    })
+    .await;
+}
+
+/// A burst of 3,500 notes in 7 s, the 30th visible only once a full page has passed it,
+/// with the notifier's clock set off the store's by `skew(block)` where it gives one:
+/// block 0 is before the burst, 71 once 3,000 notes are told, when the newest stamp is
+/// past the late commit by more than the overlap.
+async fn late_commit_in_a_burst(skew: impl Fn(u32) -> Option<SignedDuration>) {
     let mut fx = Fx::new().await;
     with_cursor(&fx);
     // A page with new change sets takes 300 ms to handle: about 330 change sets a second,
@@ -1385,6 +1414,9 @@ async fn a_commit_visible_late_at_the_head_of_a_burst_is_still_told() {
     tokio::time::sleep(Duration::from_millis(1_500)).await;
     // The burst: 50 notes each 100 ms for 7 s, on a clock that keeps pace with real time.
     // The 30th note's commit becomes visible only once a full page has passed it.
+    if let Some(skew) = skew(0) {
+        *fx.skew.lock().unwrap_or_else(PoisonError::into_inner) = skew;
+    }
     let real = tokio::time::Instant::now();
     let clock = fx.clock.now();
     let mut notes = 0;
@@ -1406,6 +1438,9 @@ async fn a_commit_visible_late_at_the_head_of_a_burst_is_still_told() {
                     Some(sets.last().unwrap().versionstamp);
             }
         }
+        if let Some(skew) = skew(block) {
+            *fx.skew.lock().unwrap_or_else(PoisonError::into_inner) = skew;
+        }
         let elapsed = Duration::from_millis(100) * block;
         let due = clock + SignedDuration::try_from(elapsed).unwrap();
         if fx.clock.now() < due {
@@ -1414,8 +1449,15 @@ async fn a_commit_visible_late_at_the_head_of_a_burst_is_still_told() {
         tokio::time::sleep_until(real + elapsed).await;
     }
     let mut told = Vec::new();
+    let mut stepped = false;
     for _ in 0..600 {
         told = fx.whole_inbox("mac:w1").await;
+        if !stepped && told.len() >= 3_000 {
+            stepped = true;
+            if let Some(skew) = skew(71) {
+                *fx.skew.lock().unwrap_or_else(PoisonError::into_inner) = skew;
+            }
+        }
         if told.len() >= notes {
             break;
         }
@@ -1433,6 +1475,33 @@ async fn a_commit_visible_late_at_the_head_of_a_burst_is_still_told() {
         told, notes,
         "every note told, the late one too, and none twice"
     );
+}
+
+/// A backlog whose commits lie further apart than `CATCH_UP_SPAN` still moves on: each
+/// going back to the overlap raises the bound past the newest stamp read, so the next
+/// commit is delivered rather than read again and again.
+#[tokio::test]
+async fn a_backlog_with_gaps_wider_than_the_span_moves_on() {
+    let mut fx = Fx::new().await;
+    with_cursor(&fx);
+    let task = fx.task().await;
+    let _ = fx.claim("mac:w1", &task).await;
+    let page = usize::try_from(super::PAGE.get()).unwrap();
+    let notes = page * 3;
+    for _ in 0..notes {
+        fx.clock.advance(SignedDuration::from_secs(2)).unwrap();
+        fx.note("mac:orch", &task).await;
+    }
+    fx.start();
+    let mut told = Vec::new();
+    for _ in 0..100 {
+        told = fx.whole_inbox("mac:w1").await;
+        if told.len() >= notes {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(told.len(), notes, "every note told, within five seconds");
 }
 
 // ---- Owed pushes --------------------------------------------------------------------

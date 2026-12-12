@@ -5,11 +5,12 @@
 //! set it bounds to the overlap. It reads one page ([`PAGE`]) at a time and handles it
 //! before it reads the next: while a backlog lasts it reads the next page at once, past the
 //! last full page, between its other work (the submitted notices, the pushes that end, the
-//! cursor), and it goes back to the overlap once a page comes back short, or at a poll once
-//! it reads within the overlap of the clock, where a commit may still become visible behind
-//! it. What it holds is one page of change sets and the notices waiting for their push,
-//! never the feed from the overlap to the end, which after a burst of writes ran to
-//! gigabytes (#236). For each new change set it works out who is told
+//! cursor), and it goes back to the overlap once a page comes back short, or as soon as it
+//! reaches a change set more than [`CATCH_UP_SPAN`] past the newest stamp any read had
+//! returned when it last went back: a commit that a full page passed before it was visible
+//! is read there, with no clock involved. What it holds is one page of change sets and the
+//! notices waiting for their push, never the feed from the overlap to the end, which after
+//! a burst of writes ran to gigabytes (#236). For each new change set it works out who is told
 //! ([`muster_core::event_notices`]: the holder of the claim each commit began with, and the
 //! subscribers), and which tasks it left ready, and writes the notices into the inboxes
 //! ([`Store::write_notices`], at most [`WRITE_BATCH`] a transaction, each written once). The
@@ -77,6 +78,12 @@ pub const POLL: Duration = Duration::from_secs(1);
 
 /// How far before the newest stamp it has seen each read starts again (ADR 0004).
 pub const OVERLAP: SignedDuration = SignedDuration::from_secs(5);
+
+/// How far past the newest stamp read when it last went back to the overlap a catch-up
+/// delivers before it goes back again, in stamp space. A commit visible up to
+/// `OVERLAP - CATCH_UP_SPAN` after its stamp is never skipped (the proof is on the
+/// notifier's `read_page`).
+pub const CATCH_UP_SPAN: SignedDuration = SignedDuration::from_secs(1);
 
 /// The change sets one read of the feed asks for (ADR 0004's default page).
 pub const PAGE: NonZeroU32 = NonZeroU32::new(100).expect("not zero");
@@ -399,9 +406,11 @@ struct Notifier<S> {
     newest: Option<Versionstamp>,
     /// Where the next read starts while the notifier catches up: past the last full page.
     catching_up: Option<Versionstamp>,
-    /// Where the catch-up was when a poll last sent it back to the overlap: no poll sends it
-    /// back again before it has read past there.
-    rewound: Option<Versionstamp>,
+    /// The last stamp a catch-up delivers before it reads the overlap again:
+    /// [`CATCH_UP_SPAN`] past `seen` when the last reading of the overlap began.
+    bound: Versionstamp,
+    /// The newest stamp any read of the feed has returned, delivered or not.
+    seen: Versionstamp,
     delivered: BTreeSet<Versionstamp>,
     /// The deferral scan's last instant.
     deferrals_since: Timestamp,
@@ -434,7 +443,9 @@ impl<S: Store + 'static> Notifier<S> {
             first,
             newest: None,
             catching_up: None,
-            rewound: None,
+            // The start reads the overlap before the cursor, as if the cursor had been read.
+            bound: stamp_after(first, OVERLAP + CATCH_UP_SPAN),
+            seen: stamp_after(first, OVERLAP),
             delivered: BTreeSet::new(),
             deferrals_since,
             batch: PushBatch::new(window),
@@ -476,11 +487,10 @@ impl<S: Store + 'static> Notifier<S> {
                 // A backlog: the next page now, not at the next poll, unless the batch is
                 // past its window with its pushes still running: then the notices already
                 // read wait for their push first, so a slow target can't grow the batch.
-                // Reading the overlap again after a poll went back to it adds nothing to it
-                // but the commits that became visible late, so that goes on, up to the page
-                // where the catch-up was: one page for each poll.
+                // Reading the overlap again adds nothing to it but the commits that became
+                // visible late and the page where that reading ends, so it goes on.
                 () = core::future::ready(()), if self.catching_up.is_some_and(|next| {
-                    !self.backed_up() || self.rewound.is_some_and(|rewound| next <= rewound)
+                    !self.backed_up() || self.newest.is_some_and(|newest| next <= newest)
                 }) => {
                     let now = self.state.now();
                     if let Err(error) = self.read_page(now).await {
@@ -567,24 +577,9 @@ impl<S: Store + 'static> Notifier<S> {
         Ok(())
     }
 
-    /// One poll: a page of the feed and the deferral scan. A catch-up within the overlap of
-    /// the clock goes back to the overlap here, as every poll of ADR 0004 does: a commit
-    /// that a full page passed before it was visible is at most the stamp-to-visible time
-    /// behind the head, so only a catch-up that reads further back than the overlap reads
-    /// nothing that can still appear. Without this, a burst that keeps every page full from
-    /// its start would carry the catch-up past such a commit for good. It goes back once
-    /// the last time's reading of the overlap is done, so a long overlap can't hold it
-    /// there.
+    /// One poll: a page of the feed and the deferral scan.
     async fn poll(&mut self) -> StoreResult<()> {
         let now = self.state.now();
-        let settled = Versionstamp::at(now).map(|head| head.saturating_sub(OVERLAP));
-        if let Some(next) = self.catching_up
-            && settled.is_none_or(|settled| next > settled)
-            && self.rewound.is_none_or(|rewound| next >= rewound)
-        {
-            self.rewound = Some(next);
-            self.catching_up = None;
-        }
         self.read_page(now).await?;
         self.deferral_scan(now).await
     }
@@ -594,18 +589,39 @@ impl<S: Store + 'static> Notifier<S> {
     /// seen. A full page leaves it catching up, so the next page is read at once; a short
     /// one, or a read or a write that fails, sends the next read back to the overlap, at the
     /// next poll, where the change sets already delivered are dropped.
+    ///
+    /// A catch-up delivers nothing past `bound`: at the first change set beyond it, it reads
+    /// the overlap again at once, from `OVERLAP` before the newest stamp delivered, and the
+    /// bound moves to [`CATCH_UP_SPAN`] past the newest stamp read so far (`seen`), which is
+    /// past that change set, so the catch-up always moves on. No commit that becomes
+    /// visible within `OVERLAP - CATCH_UP_SPAN` of its stamp `s` is skipped, and no clock is
+    /// read. A read returns only stamps that exist when it is made, so once a read has
+    /// returned a stamp past `s + visible`, `s` is visible to every read after it; until
+    /// then `seen`, and with it every bound set and every stamp delivered, stays under
+    /// `s + visible + CATCH_UP_SPAN`. The first reading of the overlap after that read (at
+    /// the bound, or at a poll once a page comes back short) therefore starts at or before
+    /// `s` and finds it. If no such read comes, the writes have stopped, the pages come back
+    /// short, and each poll reads the overlap from before `s` until it is visible.
     async fn read_page(&mut self, now: Timestamp) -> StoreResult<()> {
-        let since = self.catching_up.take().unwrap_or_else(|| {
-            self.newest
-                .map_or(self.first, |newest| newest.saturating_sub(OVERLAP))
-        });
+        let since = match self.catching_up.take() {
+            Some(next) => next,
+            None => self.reread(),
+        };
         let page = self.state.store().changes_since(since, PAGE).await?;
         let full = page.len() >= usize::try_from(PAGE.get()).unwrap_or(usize::MAX);
         let last = page.last().map(|set| set.versionstamp);
-        let fresh: Vec<ChangeSet> = page
+        if let Some(last) = last {
+            self.seen = self.seen.max(last);
+        }
+        let bound = self.bound;
+        let mut fresh: Vec<ChangeSet> = page
             .into_iter()
             .filter(|set| !self.delivered.contains(&set.versionstamp))
             .collect();
+        let past_bound = fresh.iter().position(|set| set.versionstamp > bound);
+        if let Some(at) = past_bound {
+            fresh.truncate(at);
+        }
         if !fresh.is_empty() {
             let subscriptions = self.state.store().subscriptions(now).await?;
             for set in &fresh {
@@ -623,8 +639,20 @@ impl<S: Store + 'static> Notifier<S> {
             let floor = newest.saturating_sub(OVERLAP);
             self.delivered.retain(|stamp| *stamp >= floor);
         }
-        self.catching_up = last.and_then(Versionstamp::next).filter(|_| full);
+        self.catching_up = if past_bound.is_some() {
+            Some(self.reread())
+        } else {
+            last.and_then(Versionstamp::next).filter(|_| full)
+        };
         Ok(())
+    }
+
+    /// Where a reading of the overlap starts, `OVERLAP` before the newest stamp delivered;
+    /// the catch-up from it delivers up to [`CATCH_UP_SPAN`] past the newest stamp read.
+    fn reread(&mut self) -> Versionstamp {
+        self.bound = stamp_after(self.seen, CATCH_UP_SPAN);
+        self.newest
+            .map_or(self.first, |newest| newest.saturating_sub(OVERLAP))
     }
 
     async fn deferral_scan(&mut self, now: Timestamp) -> StoreResult<()> {
@@ -800,6 +828,13 @@ impl Drop for Submitted {
                 .unwrap_or_else(PoisonError::into_inner) = Some(receiver);
         }
     }
+}
+
+/// The first stamp `by` after `stamp`'s millisecond, in stamp space.
+fn stamp_after(stamp: Versionstamp, by: SignedDuration) -> Versionstamp {
+    let by = u64::try_from(by.as_millis()).unwrap_or(0);
+    let millis = stamp.unix_millis().saturating_add(by);
+    Versionstamp::from_raw(millis.saturating_mul(1 << 16))
 }
 
 /// The time from the commit stamped `stamp` to `now`: both are the server host's clock.
