@@ -371,6 +371,29 @@ fn tasks_filters_by_project_status_labels_and_claimer_in_id_order() {
             paged,
             want(&["other-1", "other-2", "uwb-1", "uwb-2", "uwb-3", "uwb-10"])
         );
+        // With statuses and no project, `tasks` reads each status's page and merges them: a
+        // page is still the first `limit` of the merged list, and the cursor applies to each.
+        let held_or_closed = |after: Option<&str>, limit: u32| TaskFilter {
+            statuses: BTreeSet::from([Status::InProgress, Status::Closed]),
+            after: after.map(|a| a.parse().unwrap()),
+            limit: core::num::NonZeroU32::new(limit),
+            ..TaskFilter::default()
+        };
+        for (after, limit, page) in [
+            (None, 1, &["uwb-2"][..]),
+            (Some("uwb-2"), 1, &["uwb-3"]),
+            (Some("uwb-3"), 1, &["uwb-10"]),
+            (Some("uwb-10"), 1, &[]),
+            (None, 2, &["uwb-2", "uwb-3"]),
+            (Some("uwb-3"), 2, &["uwb-10"]),
+            (Some("other-2"), 5, &["uwb-2", "uwb-3", "uwb-10"]),
+        ] {
+            assert_eq!(
+                store.tasks(&held_or_closed(after, limit)).await.unwrap(),
+                want(page),
+                "after {after:?}, limit {limit}"
+            );
+        }
         // In a project, a cursor is a place in id order: another project's id before it
         // starts at its first task, one after it leaves nothing, and so does a number past
         // its last; a number between two is just that place.
@@ -416,6 +439,140 @@ fn tasks_filters_by_project_status_labels_and_claimer_in_id_order() {
             matches!(&e, StoreError::NotFound(Missing::Project(p)) if p.as_str() == "typo"),
             "{e:?}"
         );
+    });
+}
+
+/// Task `n` of project `p`, the `i`th, for the paging test below: its status and priority
+/// follow neither the id nor each other, and `x` is on the even numbers but never on a
+/// blocked task.
+fn mixed(p: &str, i: usize, n: usize) -> Task {
+    let mut task = parts(&format!("{p}-{n}"));
+    task.priority = Priority::try_from(u8::try_from((n * 3 + i) % 5).unwrap()).unwrap();
+    match (n * 7 + i) % 5 {
+        0 | 1 => {}
+        2 => task = claimed(task, "mac:w1", now() + secs(900)),
+        3 => {
+            task.state = TaskState::Blocked(Blocked {
+                reason: "waiting".to_owned(),
+                on: BlockedOn::External,
+                since: now(),
+            });
+        }
+        _ => task = closed(task),
+    }
+    if task.state.status() != Status::Blocked && n.is_multiple_of(2) {
+        task.labels = labels(&["x"]);
+    }
+    task_of(task)
+}
+
+/// Across projects with statuses, `tasks` runs one query per status, each from the cursor and
+/// at most `limit` long, and merges them by id; a page must still be exactly the unsplit
+/// list's next `limit` from the cursor. The tasks are spread over three projects whose keys
+/// prefix one another, with numbers across 9 and 10 and priorities out of id order (the
+/// status index is on `(status, project, priority)`); `blocked` never carries `x`, so with
+/// that label one status's page is always empty. Every cursor (each id, and ids before,
+/// between and after them) is tried with several limits, and each list is also walked as
+/// `GET /v1/tasks` walks it, asking for one more than the page to know whether more follow.
+#[test]
+fn tasks_with_statuses_across_projects_pages_as_the_unsplit_list_does() {
+    run(|| async {
+        let Some((server, store)) = env().await else {
+            return;
+        };
+        let projects = ["p", "pg", "pg2"];
+        for p in projects {
+            project(&server, p).await;
+        }
+        for (i, p) in projects.iter().enumerate() {
+            for n in 1..=12 {
+                let _ = put(&server, &mixed(p, i, n)).await;
+            }
+        }
+        // The unsplit read, which must be id order as the Rust `Ord` has it.
+        let all = store.tasks(&TaskFilter::default()).await.unwrap();
+        assert_eq!(all.len(), 36);
+        assert!(all.windows(2).all(|w| w[0].id < w[1].id), "{all:?}");
+        let mut cursors: Vec<Option<TaskId>> = vec![None];
+        cursors.extend(all.iter().map(|t| Some(t.id.clone())));
+        cursors.extend(["a-1", "p-13", "pg-100", "pg2-5", "zzz-1"].map(|c| Some(tid(c))));
+
+        let sets = [
+            vec![Status::InProgress],
+            vec![Status::InProgress, Status::Closed],
+            vec![Status::Open, Status::Blocked],
+            vec![Status::Blocked, Status::Closed],
+            vec![
+                Status::Open,
+                Status::InProgress,
+                Status::Blocked,
+                Status::Closed,
+            ],
+        ];
+        for statuses in sets {
+            for label in [&[][..], &["x"]] {
+                let filter = |after: Option<&TaskId>, limit: u32| TaskFilter {
+                    statuses: statuses.iter().copied().collect(),
+                    labels: labels(label),
+                    after: after.cloned(),
+                    limit: NonZeroU32::new(limit),
+                    ..TaskFilter::default()
+                };
+                let kept: Vec<&Task> = all
+                    .iter()
+                    .filter(|t| statuses.contains(&t.status()))
+                    .filter(|t| label.iter().all(|l| t.labels.contains(*l)))
+                    .collect();
+                assert!(!kept.is_empty(), "{statuses:?} {label:?}");
+                let total = u32::try_from(kept.len()).unwrap();
+                for after in &cursors {
+                    let rest: Vec<Task> = kept
+                        .iter()
+                        .filter(|t| after.as_ref().is_none_or(|a| t.id > *a))
+                        .map(|t| (*t).clone())
+                        .collect();
+                    for limit in [1, 2, 3, total - 1, total, total + 1, 500] {
+                        let Some(n) = NonZeroU32::new(limit) else {
+                            continue;
+                        };
+                        let want: Vec<Task> = rest.iter().take(n.get() as usize).cloned().collect();
+                        assert_eq!(
+                            store.tasks(&filter(after.as_ref(), limit)).await.unwrap(),
+                            want,
+                            "{statuses:?} {label:?} after {after:?} limit {limit}"
+                        );
+                    }
+                }
+                // Walked as `GET /v1/tasks` walks it: each task once, in order, and `next`
+                // only while more follow.
+                for page in [1, 2, 3, total - 1, total, total + 1, 500] {
+                    if page == 0 {
+                        continue;
+                    }
+                    let mut walked = Vec::new();
+                    let mut after = None;
+                    loop {
+                        let mut got = store
+                            .tasks(&filter(after.as_ref(), page + 1))
+                            .await
+                            .unwrap();
+                        let more = got.len() > page as usize;
+                        got.truncate(page as usize);
+                        walked.extend(got);
+                        assert_eq!(more, walked.len() < kept.len(), "page {page}");
+                        if !more {
+                            break;
+                        }
+                        after = walked.last().map(|t| t.id.clone());
+                    }
+                    assert_eq!(
+                        walked,
+                        kept.iter().map(|t| (*t).clone()).collect::<Vec<_>>(),
+                        "{statuses:?} {label:?} page {page}"
+                    );
+                }
+            }
+        }
     });
 }
 
