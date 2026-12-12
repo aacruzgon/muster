@@ -806,7 +806,7 @@ paths:
           pattern: ^[a-z][a-z0-9-]{0,31}:[A-Za-z0-9][A-Za-z0-9._-]{0,47}$
       - name: limit
         in: query
-        description: At most this many; 100 when absent, 500 at most.
+        description: At most this many; 100 when absent. More than 500 is refused.
         required: false
         schema:
           type: integer

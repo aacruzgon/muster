@@ -291,6 +291,10 @@ fn list_follows_the_pages_to_the_end_unless_one_page_is_asked_for() {
     assert_eq!(page["next"], "uwb-2");
     let text = r.run(&["list", "--limit", "2"]);
     assert!(text.stdout.ends_with("more: --after uwb-2\n"), "{text:?}");
+    // A page of more than 500 is refused, not cut down.
+    let over = r.run(&["list", "--limit", "501"]);
+    assert_eq!(over.code, 1, "{over:?}");
+    assert!(over.stdout.is_empty(), "{over:?}");
     let last = r.json(&["list", "--after", "uwb-100"]);
     assert_eq!(ids(&last, "tasks"), ["uwb-101"]);
     assert!(last.get("next").is_none(), "{last}");

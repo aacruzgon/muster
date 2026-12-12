@@ -18,7 +18,8 @@ use crate::error::{ApiError, ApiResult};
 
 /// How many tasks `ready` and `search` list when the request names no limit.
 const DEFAULT_LIMIT: NonZeroU32 = NonZeroU32::new(20).unwrap();
-/// How many tasks `list` gives a page when the request names no limit, and the most it gives.
+/// How many tasks `list` gives a page when the request names no limit, and the most a request
+/// may ask for: a larger `limit` is refused, never cut down.
 const LIST_DEFAULT: NonZeroU32 = NonZeroU32::new(100).unwrap();
 const LIST_MAX: NonZeroU32 = NonZeroU32::new(500).unwrap();
 
@@ -46,6 +47,11 @@ fn list_params(mut q: Query) -> ApiResult<ListParams> {
         after: q.one("after")?,
     };
     q.finish()?;
+    if params.limit.is_some_and(|limit| limit > LIST_MAX) {
+        return Err(super::support::bad_input(format!(
+            "limit is at most {LIST_MAX}"
+        )));
+    }
     Ok(params)
 }
 
@@ -99,7 +105,7 @@ pub(super) async fn list<S: Store + 'static>(
     query: Query,
 ) -> ApiResult<Response> {
     let params = list_params(query)?;
-    let page = params.limit.unwrap_or(LIST_DEFAULT).min(LIST_MAX);
+    let page = params.limit.unwrap_or(LIST_DEFAULT);
     let filter = TaskFilter {
         project: params.project,
         statuses: params.status,

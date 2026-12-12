@@ -296,13 +296,13 @@ async fn list_pages_in_id_order_and_names_where_the_next_page_starts() {
         .expect_problem(ExitCode::BadInput);
 }
 
-/// A page's bounds (#151): no `limit` is 100, one over 500 is 500 (`u32::MAX` included), a
-/// `limit` that isn't one whole number from 1 and an `after` that isn't one task id are
+/// A page's bounds (#151): no `limit` is 100, 500 is the most, a `limit` over 500 (`u32::MAX`
+/// included), one that isn't one whole number from 1 and an `after` that isn't one task id are
 /// refused, and an `after` that names no task of the project is still a place in id order:
 /// another project's id before this one starts the list at its first task, one after it,
 /// or a number never issued, leaves nothing.
 #[tokio::test]
-async fn list_pages_hold_100_by_default_and_500_at_most_and_read_after_as_a_place_in_id_order() {
+async fn list_pages_hold_100_by_default_refuse_over_500_and_read_after_as_a_place_in_id_order() {
     let app = App::new();
     app.project().await;
     for n in 1..=502 {
@@ -312,14 +312,9 @@ async fn list_pages_hold_100_by_default_and_500_at_most_and_read_after_as_a_plac
     assert_eq!(ids(&default).len(), 100);
     assert_eq!(ids(&default)[99], "uwb-100");
     assert_eq!(default["next"], "uwb-100");
-    for over in ["501", "4294967295"] {
-        let most = app
-            .get(&format!("/tasks?project=uwb&limit={over}"))
-            .await
-            .json();
-        assert_eq!(ids(&most).len(), 500, "limit={over}");
-        assert_eq!(most["next"], "uwb-500", "limit={over}");
-    }
+    let most = app.get("/tasks?project=uwb&limit=500").await.json();
+    assert_eq!(ids(&most).len(), 500);
+    assert_eq!(most["next"], "uwb-500");
     let rest = app
         .get("/tasks?project=uwb&limit=500&after=uwb-500")
         .await
@@ -331,6 +326,8 @@ async fn list_pages_hold_100_by_default_and_500_at_most_and_read_after_as_a_plac
         "limit=abc",
         "limit=1.5",
         "limit=",
+        "limit=501",
+        "limit=4294967295",
         "limit=4294967296",
         "limit=2&limit=3",
         "after=uwb",
@@ -345,6 +342,11 @@ async fn list_pages_hold_100_by_default_and_500_at_most_and_read_after_as_a_plac
             .expect_problem(ExitCode::BadInput);
         assert!(!problem.detail().is_empty(), "{bad}");
     }
+    let over = app
+        .get("/tasks?limit=501")
+        .await
+        .expect_problem(ExitCode::BadInput);
+    assert_eq!(over.detail(), "limit is at most 500");
     let before = app
         .get("/tasks?project=uwb&limit=2&after=aaa-7")
         .await

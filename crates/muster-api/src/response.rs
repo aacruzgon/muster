@@ -52,7 +52,7 @@ pub struct ListParams {
     /// Only tasks this agent holds (`muster list --mine` sends its own agent).
     #[param(value_type = Option<schema::AgentIdParam>, inline)]
     pub claimed_by: Option<AgentId>,
-    /// At most this many; 100 when absent, 500 at most.
+    /// At most this many; 100 when absent. More than 500 is refused.
     #[param(value_type = Option<u32>, minimum = 1, maximum = 500)]
     pub limit: Option<NonZeroU32>,
     /// Only tasks after this one, in id order: the `next` of the page before.
