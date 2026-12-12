@@ -510,9 +510,9 @@ fn spark(
         ctx.stroke_path(&path);
     }
     // A value joined to neither neighbour draws no line: a dot shows it.
-    for i in 0..n - 1 {
+    for (i, v) in values.iter().enumerate().take(n - 1) {
         if !joined(i) && !joined(i + 1) {
-            let lone = Point::new(x_of(i), y_of(values[i]));
+            let lone = Point::new(x_of(i), y_of(*v));
             ctx.fill_path(&Circle::new(lone, 1.6 * s).to_path(0.1));
         }
     }

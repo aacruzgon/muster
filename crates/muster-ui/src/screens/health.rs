@@ -76,13 +76,7 @@ pub(super) fn draw(m: &Model<'_>, c: &mut Canvas) {
     // panels keep their room, and what isn't ok is still named.
     let all: Vec<&Check> = m.checks.iter().collect();
     let full = grid_rows(&all, None, w - 2);
-    let machines_rows = machines::grid_rows(m, w - 2);
-    let machines_need = if machines_rows == 0 {
-        0
-    } else {
-        machines_rows + 1
-    };
-    let compact = y + full + 1 + machines_need + panels_need > bottom;
+    let compact = y + full + 1 + machines::grid_rows(m, w - 2) + panels_need > bottom;
     y = if compact {
         let (ok, _, _) = m.check_levels();
         let not_ok: Vec<&Check> = m
@@ -94,9 +88,7 @@ pub(super) fn draw(m: &Model<'_>, c: &mut Canvas) {
     } else {
         matrix(c, &all, None, 1, y, w - 2)
     } + 1;
-    if machines_rows > 0 {
-        y = machines::grid(m, c, 1, y, w - 2) + 1;
-    }
+    y = machines::grid(m, c, 1, y, w - 2);
 
     let mut tall: Vec<u16> = natural
         .chunks(usize::from(cols))

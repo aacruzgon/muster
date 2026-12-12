@@ -7,6 +7,11 @@
 //! `mem`, `disk` or `gpu mem` for the others. The line is spaced by time, so a silence is
 //! a gap in it, and a machine gone quiet ends short of now.
 
+#![expect(
+    clippy::many_single_char_names,
+    reason = "layout: x, y and w are a column, a row and a width in cells, c the canvas, m the model"
+)]
+
 use muster_core::{MachineState, Strain};
 use ratatui_core::layout::Rect;
 
@@ -83,9 +88,13 @@ pub(super) fn column_rows(m: &Model<'_>, form: Form) -> u16 {
     height(m, 1, form)
 }
 
-/// The rows [`grid`] takes in `w` cells.
+/// The rows [`grid`] takes in `w` cells, the gap under it included; none where it draws
+/// nothing.
 pub(super) fn grid_rows(m: &Model<'_>, w: u16) -> u16 {
-    height(m, across(m, w), Form::Full)
+    match height(m, across(m, w), Form::Full) {
+        0 => 0,
+        rows => rows + 1,
+    }
 }
 
 /// The machines one under another, in `w` cells from `(x, y)`. Returns the row after.
@@ -93,9 +102,11 @@ pub(super) fn column(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16, form
     draw(m, c, Rect::new(x, y, w, 0), 1, form)
 }
 
-/// The machines side by side where `w` cells hold more than one. Returns the row after.
+/// The machines side by side where `w` cells hold more than one. Returns the row after
+/// them and the gap under them, [`grid_rows`] down.
 pub(super) fn grid(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16) -> u16 {
-    draw(m, c, Rect::new(x, y, w, 0), across(m, w), Form::Full)
+    draw(m, c, Rect::new(x, y, w, 0), across(m, w), Form::Full);
+    y + grid_rows(m, w)
 }
 
 /// The head and the machines, `side_by_side` a line, from `at`'s corner and as wide.
