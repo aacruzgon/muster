@@ -50,6 +50,7 @@ const IDS: Param = Param::new("ids");
 const PROJECT: Param = Param::new("project");
 const LABELS: Param = Param::new("labels");
 const STATUSES: Param = Param::new("statuses");
+const STATUS: Param = Param::new("status");
 const CLAIMED_BY: Param = Param::new("claimed_by");
 const PAGE: Param = Param::new("page");
 const START: Param = Param::new("start");
@@ -68,7 +69,14 @@ const TASKS_IN_PROJECT: &str = "SELECT *, record::id(id) AS key FROM task \
     AND labels CONTAINSALL $labels AND ($claimed_by = NONE OR claim.agent = $claimed_by) \
     ORDER BY id";
 const TASKS_EVERYWHERE: &str = "SELECT *, record::id(id) AS key FROM task \
-    WHERE (array::len($statuses) = 0 OR status IN $statuses) \
+    WHERE labels CONTAINSALL $labels AND ($claimed_by = NONE OR claim.agent = $claimed_by) \
+    ORDER BY id";
+// One status of `TASKS_EVERYWHERE`. SurrealDB 4.0.1 seeks `task_status_first` only for a plain
+// `status = $status` conjunct, never for the OR-with-parameter `array::len($statuses) = 0 OR
+// status IN $statuses`, which is a table scan (GitHub #237), so `tasks` runs this once per
+// status and merges the rows by id.
+const TASKS_EVERYWHERE_WITH_STATUS: &str = "SELECT *, record::id(id) AS key FROM task \
+    WHERE status = $status \
     AND labels CONTAINSALL $labels AND ($claimed_by = NONE OR claim.agent = $claimed_by) \
     ORDER BY id";
 // The candidates of `ready`: what `assess` could call ready, with the facts it needs beside
@@ -398,21 +406,39 @@ pub(crate) async fn tasks(store: &SurrealStore, filter: &TaskFilter) -> StoreRes
     store
         .read(|tx| async move {
             let result = async {
-                let stmt = match project {
+                let stmts = match project {
                     Some(project) => {
                         known_project(&tx, project).await?;
-                        Stmt::new(TASKS_IN_PROJECT).bind(PROJECT, project_record(project))
+                        vec![
+                            Stmt::new(TASKS_IN_PROJECT)
+                                .bind(PROJECT, project_record(project))
+                                .bind(STATUSES, statuses.clone()),
+                        ]
                     }
-                    None => Stmt::new(TASKS_EVERYWHERE),
+                    None if statuses.is_empty() => vec![Stmt::new(TASKS_EVERYWHERE)],
+                    None => statuses
+                        .iter()
+                        .map(|status| {
+                            Stmt::new(TASKS_EVERYWHERE_WITH_STATUS).bind(STATUS, status.clone())
+                        })
+                        .collect(),
+                };
+                let mut tasks = Vec::new();
+                for stmt in stmts {
+                    let mut res = tx
+                        .run(
+                            stmt.bind(LABELS, labels.clone())
+                                .bind(CLAIMED_BY, claimed_by.clone()),
+                        )
+                        .await?;
+                    for row in rows(&mut res, 0)? {
+                        tasks.push(stored_task(row).map_err(Fail::from)?);
+                    }
                 }
-                .bind(STATUSES, statuses.clone())
-                .bind(LABELS, labels.clone())
-                .bind(CLAIMED_BY, claimed_by.clone());
-                let mut res = tx.run(stmt).await?;
-                rows(&mut res, 0)?
-                    .into_iter()
-                    .map(|row| stored_task(row).map_err(Fail::from))
-                    .collect()
+                // One status per query comes back in id order each; merge them. (A task has
+                // one status, so no id repeats.)
+                tasks.sort_by(|a, b| a.id.cmp(&b.id));
+                Ok(tasks)
             }
             .await;
             (tx, result)

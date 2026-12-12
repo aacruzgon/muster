@@ -97,7 +97,7 @@ struct Case {
     name: &'static str,
     stmt: Stmt,
     rows: usize,
-    // Empty for tasks, whose optional-status OR prevents a status lookup in 4.0.1.
+    // Empty for the queries that read every status (and so the whole table).
     index_accesses: &'static [&'static str],
 }
 
@@ -153,21 +153,57 @@ fn cases() -> Vec<Case> {
                 ready,
             ),
         ] {
-            for (name, sql, projects) in [
-                ("tasks in project", TASKS_IN_PROJECT, 1),
-                ("tasks everywhere", TASKS_EVERYWHERE, 2),
-            ] {
-                cases.push(Case {
-                    name,
-                    stmt: Stmt::new(sql)
-                        .bind(PROJECT, project.clone())
-                        .bind(STATUSES, statuses.clone())
-                        .bind(LABELS, labels.clone())
-                        .bind(CLAIMED_BY, Option::<String>::None),
-                    rows: count * projects,
-                    index_accesses: &[],
-                });
-            }
+            cases.push(Case {
+                name: "tasks in project",
+                stmt: Stmt::new(TASKS_IN_PROJECT)
+                    .bind(PROJECT, project.clone())
+                    .bind(STATUSES, statuses.clone())
+                    .bind(LABELS, labels.clone())
+                    .bind(CLAIMED_BY, Option::<String>::None),
+                rows: count,
+                index_accesses: &[],
+            });
+        }
+        cases.push(Case {
+            name: "tasks everywhere",
+            stmt: Stmt::new(TASKS_EVERYWHERE)
+                .bind(LABELS, labels.clone())
+                .bind(CLAIMED_BY, Option::<String>::None),
+            rows: all * 2,
+            index_accesses: &[],
+        });
+        // The seed's status is `n % 4`: 0 open, 1 in_progress, 2 blocked, 3 closed; `x` is on
+        // every task but the multiples of 3.
+        for (status, remainder, access) in [
+            ("open", 0, &["index: task_status_first, access: ['open']"]),
+            (
+                "in_progress",
+                1,
+                &["index: task_status_first, access: ['in_progress']"],
+            ),
+            (
+                "blocked",
+                2,
+                &["index: task_status_first, access: ['blocked']"],
+            ),
+            (
+                "closed",
+                3,
+                &["index: task_status_first, access: ['closed']"],
+            ),
+        ] {
+            let per_project = (1..=32)
+                .filter(|n| n % 4 == remainder && (labels.is_empty() || n % 3 != 0))
+                .count();
+            cases.push(Case {
+                name: "tasks everywhere with a status",
+                stmt: Stmt::new(TASKS_EVERYWHERE_WITH_STATUS)
+                    .bind(STATUS, status.to_owned())
+                    .bind(LABELS, labels.clone())
+                    .bind(CLAIMED_BY, Option::<String>::None),
+                rows: per_project * 2,
+                index_accesses: access,
+            });
         }
     }
     cases.extend([
