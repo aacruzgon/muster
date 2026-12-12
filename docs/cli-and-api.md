@@ -111,7 +111,7 @@ A first slice of machine capacity ([GitHub #227](https://github.com/aacruzgon/mu
   | disk | `df -Pk PATH` | the same |
   | GPUs | `nvidia-smi`, where it is | none: Apple's GPUs need `sudo` (`powermetrics`) |
 
-  It reads no process name and no command line, and sends none. It acts as `<machine>:muster-host`, so neither the human nor the worker whose shell starts it looks present, and the UI never takes it for the first responder.
+  Each command has 5 seconds to answer: one that hangs (a wedged `nvidia-smi`, a `df` on a dead network mount) is stopped and its figure left out of that reading, so the next report still comes. It reads no process name and no command line, and sends none. It acts as `<machine>:muster-host`, so neither the human nor the worker whose shell starts it looks present, and the UI never takes it for the first responder.
 - **Pressure** is `muster_core::assess_machine`: a machine is pressed on a strain that every one of its samples of the last 10 minutes shows, judged only with at least 5 such samples, and silent with no sample in 5 minutes. The strains: `cpu` (CPU pressure of 50% or more, or, with no pressure figure, a load of 1.5 per CPU or more), `memory` (under 10% available, memory pressure of 10% or more, or the macOS level `warn` or `critical`), `disk` (under 10% free) and `gpu_memory` (a GPU under 5% of its memory free). `muster doctor`'s `machine_pressure` check warns while one is pressed ([Operations](operations.md#health-and-observability)), and the UI's machines row calls it out.
 
 ## Administration
