@@ -32,7 +32,7 @@ use ratatui_core::layout::Rect;
 use self::kitty::Images;
 pub use self::kitty::Medium;
 use self::term::{Input, Pane, PaneSize};
-use crate::canvas::{Canvas, Frame, Pixels, Target};
+use crate::canvas::{Canvas, Frame, List, Pixels, Target};
 use crate::graphic::{self, CellSize};
 use crate::model::Model;
 use crate::screens::{self, Screen};
@@ -210,6 +210,10 @@ struct View {
     pixel_mouse: bool,
     /// The task a click opened, and how far it is scrolled.
     opened: Option<(TaskId, u16)>,
+    /// The first strip the agents' list shows, kept while the screen is elsewhere.
+    agents_from: u16,
+    /// The agents' list in the frame on screen, for the keys and the wheel.
+    agents: Option<List>,
     /// The opened task's lines as last laid out.
     layout: screens::detail::Layout,
     /// Where the style is kept.
@@ -348,6 +352,8 @@ impl View {
             hover: None,
             pixel_mouse,
             opened: None,
+            agents_from: 0,
+            agents: None,
             layout: screens::detail::Layout::default(),
             config: options.config,
             reads: Kept::open(options.reads),
@@ -670,8 +676,8 @@ impl View {
         let button = code & !(4 | 8 | 16 | 32);
         let motion = code & 32 != 0;
         match (button, motion, down) {
-            (64, ..) => self.scroll(-WHEEL_LINES),
-            (65, ..) => self.scroll(WHEEL_LINES),
+            (64, ..) => self.wheel(-1, col, row),
+            (65, ..) => self.wheel(1, col, row),
             (_, true, _) => {
                 let before = self.hovered();
                 self.hover = Some((col, row));
@@ -726,10 +732,37 @@ impl View {
             .map(|(area, _)| *area)
     }
 
-    /// Scrolls the opened task by `lines`.
+    /// A turn of the wheel over `(col, row)`, `way` -1 up and 1 down: an opened task
+    /// scrolls wherever the pointer is, the agents' list only under it.
+    fn wheel(&mut self, way: i32, col: u16, row: u16) -> Step {
+        if self.opened.is_some() {
+            self.scroll(way * WHEEL_LINES)
+        } else if self
+            .agents
+            .is_some_and(|list| list.area.contains((col, row).into()))
+        {
+            self.scroll(way)
+        } else {
+            Step::Stay
+        }
+    }
+
+    /// Scrolls the opened task by `lines`; with none open, the agents' list, which
+    /// then has the keys, by that many strips.
     fn scroll(&mut self, lines: i32) -> Step {
         let Some((_, scroll)) = &mut self.opened else {
-            return Step::Stay;
+            let Some(list) = self.agents else {
+                return Step::Stay;
+            };
+            let next = i32::from(self.agents_from)
+                .saturating_add(lines)
+                .clamp(0, i32::from(list.most));
+            let next = u16::try_from(next).unwrap_or(0);
+            if next == self.agents_from {
+                return Step::Stay;
+            }
+            self.agents_from = next;
+            return Step::Redraw;
         };
         let next = i32::from(*scroll)
             .saturating_add(lines)
@@ -753,8 +786,9 @@ impl View {
     /// Acts on a key.
     fn key(&mut self, k: char) -> Step {
         match k {
-            'j' | ' ' if self.opened.is_some() => return self.scroll(1),
-            'k' if self.opened.is_some() => return self.scroll(-1),
+            ' ' if self.opened.is_some() => return self.scroll(1),
+            'j' => return self.scroll(1),
+            'k' => return self.scroll(-1),
             // Only the task view shows the style, so only there does `c` change it.
             'c' if self.opened.is_some() => return self.toggle_style(),
             '1' => self.screen = Screen::Overview,
@@ -844,6 +878,7 @@ impl View {
         let mut model = Model::new(&self.snapshot, now, self.tz.clone());
         model.mark_unread(|agent| self.reads.reads.get(agent));
         let mut canvas = Canvas::new(size.cols, size.rows, self.theme, pixels);
+        canvas.scroll_agents(self.agents_from);
         if let Some((id, scroll)) = &mut self.opened {
             let most = screens::detail::draw_with(
                 &model,
@@ -892,6 +927,11 @@ impl View {
         self.resizing = None;
         let marks = frame.marks.len();
         self.hot = frame.hot;
+        self.agents = frame.agents;
+        if let Some(list) = frame.agents {
+            // A shorter list, or a taller pane, ends the scroll sooner.
+            self.agents_from = list.first;
+        }
         self.shown = Some(frame.cells);
         Ok(Composed {
             out,
@@ -1365,6 +1405,8 @@ mod tests {
             hover: None,
             pixel_mouse: false,
             opened: None,
+            agents_from: 0,
+            agents: None,
             layout: screens::detail::Layout::default(),
             config,
             reads: super::Kept::default(),
@@ -1516,6 +1558,71 @@ mod tests {
             view.input(super::Input::Interrupt).expect("handled"),
             Step::Quit
         );
+    }
+
+    /// The wheel over (`col`, `row`), `down` or up, as the pane reports it.
+    fn wheel(view: &mut View, down: bool, col: u16, row: u16) -> Step {
+        let code = if down { 65 } else { 64 };
+        view.input(super::Input::Mouse {
+            code,
+            x: col + 1,
+            y: row + 1,
+            down: true,
+        })
+        .expect("handled")
+    }
+
+    #[test]
+    fn j_k_the_arrows_and_the_wheel_over_it_scroll_the_agents_list() {
+        let mut view = still(None, None);
+        let snapshot: Snapshot =
+            serde_json::from_str(include_str!("../../tests/fixtures/needs-you.json"))
+                .expect("the fixture");
+        view.snapshot = snapshot;
+        // Before a frame there is no list to scroll.
+        assert_eq!(view.key('j'), Step::Stay);
+        view.compose().expect("a frame");
+        let list = view.agents.expect("an agents' list");
+        assert!(list.most > 1, "{list:?}");
+        let input = |view: &mut View, i| view.input(i).expect("handled");
+        assert_eq!(view.key('k'), Step::Stay, "already at the top");
+        assert_eq!(view.key('j'), Step::Redraw);
+        assert_eq!(input(&mut view, super::Input::Down), Step::Redraw);
+        assert_eq!(view.agents_from, 2);
+        assert_eq!(input(&mut view, super::Input::Up), Step::Redraw);
+        assert_eq!(view.key('k'), Step::Redraw);
+        assert_eq!(view.agents_from, 0);
+        // The wheel scrolls it only from over it.
+        let (inside, over) = (list.area.x + 1, list.area.y + 1);
+        assert_eq!(wheel(&mut view, true, 1, over), Step::Stay);
+        assert_eq!(wheel(&mut view, true, inside, 0), Step::Stay);
+        assert_eq!(wheel(&mut view, true, inside, over), Step::Redraw);
+        assert_eq!(view.agents_from, 1);
+        assert_eq!(wheel(&mut view, false, inside, over), Step::Redraw);
+        // No further than the end, and Escape still does nothing here.
+        for _ in 0..20 {
+            view.key('j');
+        }
+        assert_eq!(view.agents_from, list.most);
+        assert_eq!(input(&mut view, super::Input::Escape), Step::Stay);
+        // Health has no list; coming back finds it where it was.
+        view.key('5');
+        view.compose().expect("a frame");
+        assert_eq!(view.key('j'), Step::Stay);
+        view.key('1');
+        view.compose().expect("a frame");
+        assert_eq!(view.agents_from, list.most);
+        // An opened task takes the keys and the wheel, the list stays.
+        view.opened = Some(("mus-88".parse().expect("an id"), 0));
+        assert_eq!(view.key('j'), Step::Redraw);
+        assert_eq!(wheel(&mut view, true, 1, 1), Step::Redraw);
+        assert_eq!(view.opened.as_ref().map(|(_, s)| *s), Some(4));
+        assert_eq!(view.agents_from, list.most);
+        // A taller pane holds more, so the scroll ends sooner.
+        view.opened = None;
+        view.size.rows = 200;
+        view.compose().expect("a frame");
+        assert_eq!(view.agents_from, 0);
     }
 
     fn refusal(id: u32) -> super::Input {

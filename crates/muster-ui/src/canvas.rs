@@ -145,6 +145,18 @@ pub enum Target {
     Back,
 }
 
+/// The agents' list as drawn, when the screen has one: where it is, so the wheel over
+/// it scrolls it, and how far it is scrolled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct List {
+    /// The cells it covers.
+    pub area: Rect,
+    /// The first strip shown.
+    pub first: u16,
+    /// The furthest `first` goes: 0 when every strip is shown.
+    pub most: u16,
+}
+
 /// A finished screen: cells and marks in one theme.
 #[derive(Debug, Clone)]
 pub struct Frame {
@@ -156,6 +168,8 @@ pub struct Frame {
     pub theme: Theme,
     /// The regions a click acts on, the last drawn on top.
     pub hot: Vec<(Rect, Target)>,
+    /// The agents' list, on a screen that has one.
+    pub agents: Option<List>,
 }
 
 impl Frame {
@@ -177,6 +191,9 @@ pub struct Canvas {
     theme: Theme,
     pixels: Pixels,
     hot: Vec<(Rect, Target)>,
+    /// The first strip the agents' list is asked to show.
+    agents_from: u16,
+    agents: Option<List>,
 }
 
 impl Canvas {
@@ -196,7 +213,30 @@ impl Canvas {
             theme,
             pixels,
             hot: Vec::new(),
+            agents_from: 0,
+            agents: None,
         }
+    }
+
+    /// Asks the agents' list to start at strip `first`; it goes no further than its
+    /// end allows ([`List::first`] says where it started).
+    pub const fn scroll_agents(&mut self, first: u16) {
+        self.agents_from = first;
+    }
+
+    /// The strip the agents' list is asked to start at.
+    pub(crate) const fn agents_from(&self) -> u16 {
+        self.agents_from
+    }
+
+    /// Records the agents' list as drawn.
+    pub(crate) const fn drew_agents(&mut self, list: List) {
+        self.agents = Some(list);
+    }
+
+    /// A canvas as wide, to draw a block on and count its rows before it has a place.
+    pub(crate) fn scratch(&self) -> Self {
+        Self::new(self.width(), 256, self.theme, self.pixels)
     }
 
     /// The region under the cell `(x, y)`, as [`Frame::target_at`] finds it.
@@ -381,6 +421,7 @@ impl Canvas {
             marks: self.marks,
             theme: self.theme,
             hot: self.hot,
+            agents: self.agents,
         }
     }
 }
