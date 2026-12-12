@@ -9,6 +9,7 @@ mod ids;
 mod lease;
 mod lifecycle;
 mod link;
+mod machine;
 mod note;
 mod notice;
 mod notify;
@@ -36,6 +37,10 @@ pub use lease::{
 };
 pub use lifecycle::{Action, ClaimMode, RuleViolation, transition};
 pub use link::{Link, LinkError, LinkKind};
+pub use machine::{
+    GpuReading, MachineReading, MachineReadingError, MachineSample, MachineState, MemoryLevel,
+    Strain, assess_machine,
+};
 pub use note::{Note, NoteKind};
 pub use notice::{
     HealthChange, HealthLevel, HolderOnly, INBOX_PAGE, InboxWait, InboxWaitError, NewNotice,
