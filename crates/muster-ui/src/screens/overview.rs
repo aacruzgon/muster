@@ -1518,15 +1518,11 @@ fn machine(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16, row: &crate::m
         MachineState::Silent { last: Some(at) } => (format!("silent {}", m.ago(*at)), Ink::Fg3),
         _ => (String::new(), Ink::Fg3),
     };
-    let at = c.text_in(
-        at + 2,
-        y,
-        &words.join(" · "),
-        (x + w).saturating_sub(at + 2),
-        Pen::new(Ink::Fg3),
-    );
+    // The note comes before the figures: on a narrow column the figures are cut, never
+    // the strain or the silence.
+    let mut at = at;
     if !note.is_empty() {
-        c.text_in(
+        at = c.text_in(
             at + 2,
             y,
             &note,
@@ -1534,6 +1530,13 @@ fn machine(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16, row: &crate::m
             Pen::new(ink),
         );
     }
+    c.text_in(
+        at + 2,
+        y,
+        &words.join(" · "),
+        (x + w).saturating_sub(at + 2),
+        Pen::new(Ink::Fg3),
+    );
     let pressed = matches!(row.state, MachineState::Pressed(_));
     let now = row.load.last().copied().unwrap_or(0.0);
     let over = pressed || now > crate::model::MachineRow::LOAD_LIMIT;

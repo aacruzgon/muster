@@ -1541,7 +1541,7 @@ fn the_machines_row_names_each_machine_its_load_and_a_sustained_strain() {
     let page = text(&s, Screen::Overview, 182, 140);
     assert!(page.contains("MACHINES load per CPU · last hour"), "{page}");
     assert!(
-        page.contains("debian  mem 75% · swap 25% · disk 60%  ▲ cpu 10m"),
+        page.contains("debian  ▲ cpu 10m  mem 75% · swap 25% · disk 60%"),
         "{page}"
     );
     assert!(page.contains("1.75 / CPU"), "{page}");
@@ -1550,6 +1550,45 @@ fn the_machines_row_names_each_machine_its_load_and_a_sustained_strain() {
         "{page}"
     );
     assert!(page.contains("0.25 / CPU"), "{page}");
+}
+
+/// On a narrow column the figures are cut, never the strain: it comes first.
+#[test]
+fn a_machines_strain_outlasts_its_figures_as_the_column_narrows() {
+    let base = fixture("all-clear");
+    let mut debian = machine_samples(&base, "debian", 12, 14.0);
+    for sample in &mut debian.samples {
+        sample.memory_available_mib = 512;
+        sample.gpus = vec![muster_api::GpuView {
+            busy_percent: 97,
+            memory_used_mib: 7_900,
+            memory_total_mib: 8_192,
+        }];
+    }
+    let s = with_machines(vec![debian]);
+    // The machines row is on the wide form, from 150 columns; the figures are cut
+    // somewhere on the way down.
+    let mut cut = false;
+    for cols in (150..=240).step_by(5) {
+        let page = text(&s, Screen::Overview, cols, 140);
+        let line = page
+            .lines()
+            .find(|l| l.contains("debian  "))
+            .unwrap_or_else(|| panic!("{cols}: {page}"));
+        assert!(
+            line.contains("debian  ▲ cpu, memory, gpu_memory 10m  mem "),
+            "{cols}: {line}"
+        );
+        cut |= !line.contains("gpu 97%");
+    }
+    assert!(cut, "the figures were never cut");
+    let page = text(&s, Screen::Overview, 240, 140);
+    assert!(
+        page.contains(
+            "debian  ▲ cpu, memory, gpu_memory 10m  mem 97% · swap 25% · disk 60% · gpu 97%"
+        ),
+        "{page}"
+    );
 }
 
 #[test]
