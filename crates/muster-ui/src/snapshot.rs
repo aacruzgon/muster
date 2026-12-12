@@ -153,6 +153,10 @@ pub struct VitalSample {
 /// the screens say so.
 const READY_LIMIT: &str = "500";
 
+/// How many tasks the UI asks `list` for at a time: the most a page holds, so the whole list
+/// takes the fewest requests.
+const LIST_PAGE: &str = "500";
+
 impl Snapshot {
     /// A snapshot that has no answer yet, as of `now`.
     pub fn empty(now: Timestamp) -> Self {
@@ -183,9 +187,11 @@ impl Snapshot {
     pub fn fetch(client: &Client, now: Timestamp) -> Result<Self, ClientError> {
         let status: ServerStatus = client.read("/status", &[])?;
         let projects: ProjectList = client.read("/projects", &[])?;
-        let mut tasks: TaskList = client.read("/tasks", &[])?;
+        let mut tasks: TaskList = client.read("/tasks", &[("limit", LIST_PAGE)])?;
         while let Some(after) = tasks.next.take() {
-            let page: TaskList = client.read("/tasks", &[("after", after.to_string().as_str())])?;
+            let after = after.to_string();
+            let page: TaskList =
+                client.read("/tasks", &[("limit", LIST_PAGE), ("after", after.as_str())])?;
             tasks.tasks.extend(page.tasks);
             tasks.next = page.next;
         }
