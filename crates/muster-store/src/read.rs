@@ -7,7 +7,9 @@
 //! events together. Every query that returns tasks, links or notes says `ORDER BY id`
 //! (docs/data-model.md, "A range scan has no order"), led by the keys that order the answer
 //! where the trait asks for another (`ready`'s priority and age, a note's or an event's place
-//! in its task's history).
+//! in its task's history). The one exception is a project's page of `tasks`
+//! ([`TASKS_IN_PROJECT`]), a paged read of the project's record range whose order the plan
+//! gives (docs/testing.md, "A project's page is read in key order").
 //!
 //! Rows come back as JSON, through `serde_json::Value`'s own [`SurrealValue`] impl, with each
 //! record id projected to its key (`record::id(id) AS key`, `['uwb', 17]`). A task row goes
@@ -48,6 +50,8 @@ mod status_index_tests;
 const ID: Param = Param::new("id");
 const IDS: Param = Param::new("ids");
 const PROJECT: Param = Param::new("project");
+const PROJECT_KEY: Param = Param::new("project_key");
+const FROM_NUMBER: Param = Param::new("from_number");
 const LABELS: Param = Param::new("labels");
 const STATUSES: Param = Param::new("statuses");
 const STATUS: Param = Param::new("status");
@@ -65,10 +69,23 @@ const READY_PAGE: i64 = 200;
 // come as stored (`SELECT *`).
 const TASK: &str = "SELECT *, record::id(id) AS key FROM $id";
 const EXISTS: &str = "SELECT VALUE id FROM $id";
-const TASKS_IN_PROJECT: &str = "SELECT *, record::id(id) AS key FROM task \
-    WHERE project = $project AND (array::len($statuses) = 0 OR status IN $statuses) \
+// A page of one project: its record range after `$from_number`, `task:[p, n]>..[p, ..]`, which
+// holds only that project's tasks (P0.1: prefix keys don't leak). 0 is below every number, so
+// `$from_number = 0` reads the project from its first task. The only task query without
+// `ORDER BY id` (docs/testing.md, "A project's page is read in key order"): with it, 4.0.1
+// sorts the rest of the project for every page; without it, the range scan stops at the page.
+// The `LIMIT` keeps the first rows of the scan, so the page is the right rows only if the scan
+// comes in key order, and it does only because the statement pages: 4.0.1's planner merges the
+// morsels of a paged scan in key order (`MergeOrder::Serial`), and those of an unpaged one as
+// they finish (`MergeOrder::Free`, the disorder P0.1 saw). So `LIMIT $page` is always there,
+// `u32::MAX` when the filter sets no limit. `tasks` still sorts the rows it gets by id.
+// `tasks_in_project_is_a_paged_range_scan` (`status_index_tests.rs`) fails if the plan gains a
+// `Sort` or loses the range or the `Limit`.
+const TASKS_IN_PROJECT: &str = "SELECT *, record::id(id) AS key \
+    FROM task:[$project_key, $from_number]>..[$project_key, ..] \
+    WHERE (array::len($statuses) = 0 OR status IN $statuses) \
     AND labels CONTAINSALL $labels AND ($claimed_by = NONE OR claim.agent = $claimed_by) \
-    AND ($cursor = NONE OR id > $cursor) ORDER BY id LIMIT $page";
+    LIMIT $page";
 const TASKS_EVERYWHERE: &str = "SELECT *, record::id(id) AS key FROM task \
     WHERE labels CONTAINSALL $labels AND ($claimed_by = NONE OR claim.agent = $claimed_by) \
     AND ($cursor = NONE OR id > $cursor) ORDER BY id LIMIT $page";
@@ -410,6 +427,27 @@ fn everywhere_stmts(statuses: &[String]) -> Vec<Stmt> {
         .collect()
 }
 
+/// Where a project's page starts, for a cursor read as a place in id order: after the
+/// cursor's number when the cursor is in the project, at the project's first task (0, below
+/// every number) when it is before the project or there is none, and `None`, nothing left, when
+/// it is after the project. `TaskId`'s order is the one `ORDER BY id` gives across projects.
+fn range_start(project: &ProjectKey, cursor: Option<&TaskId>) -> Option<i64> {
+    match cursor.map(|c| (c.project.cmp(project), c)) {
+        None | Some((core::cmp::Ordering::Less, _)) => Some(0),
+        Some((core::cmp::Ordering::Equal, c)) => Some(i64::from(c.number.get())),
+        Some((core::cmp::Ordering::Greater, _)) => None,
+    }
+}
+
+/// The page of `project` after number `from` ([`TASKS_IN_PROJECT`]), with the statuses bound;
+/// the labels, the claimer and the page size are bound by the caller.
+fn in_project_stmt(project: &ProjectKey, from: i64, statuses: &[String]) -> Stmt {
+    Stmt::new(TASKS_IN_PROJECT)
+        .bind(PROJECT_KEY, project.as_str().to_owned())
+        .bind(FROM_NUMBER, from)
+        .bind(STATUSES, statuses.to_vec())
+}
+
 /// [`crate::Store::tasks`]: the tasks a filter keeps, in id order.
 pub(crate) async fn tasks(store: &SurrealStore, filter: &TaskFilter) -> StoreResult<Vec<Task>> {
     let statuses: Vec<String> = filter.statuses.iter().map(ToString::to_string).collect();
@@ -425,19 +463,22 @@ pub(crate) async fn tasks(store: &SurrealStore, filter: &TaskFilter) -> StoreRes
         usize::try_from(n.get()).unwrap_or(usize::MAX)
     });
     let project = filter.project.as_ref();
+    let cursor = filter.after.as_ref();
     store
         .read(|tx| async move {
             let result = async {
-                let stmts = match project {
+                let stmts: Vec<Stmt> = match project {
                     Some(project) => {
                         known_project(&tx, project).await?;
-                        vec![
-                            Stmt::new(TASKS_IN_PROJECT)
-                                .bind(PROJECT, project_record(project))
-                                .bind(STATUSES, statuses.clone()),
-                        ]
+                        range_start(project, cursor)
+                            .map(|from| in_project_stmt(project, from, statuses))
+                            .into_iter()
+                            .collect()
                     }
-                    None => everywhere_stmts(statuses),
+                    None => everywhere_stmts(statuses)
+                        .into_iter()
+                        .map(|stmt| stmt.bind(AFTER, after.clone()))
+                        .collect(),
                 };
                 let mut tasks = Vec::new();
                 for stmt in stmts {
@@ -445,7 +486,6 @@ pub(crate) async fn tasks(store: &SurrealStore, filter: &TaskFilter) -> StoreRes
                         .run(
                             stmt.bind(LABELS, labels.clone())
                                 .bind(CLAIMED_BY, claimed_by.clone())
-                                .bind(AFTER, after.clone())
                                 .bind(PAGE, page),
                         )
                         .await?;

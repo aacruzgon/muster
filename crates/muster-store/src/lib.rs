@@ -784,7 +784,9 @@ pub struct NotImplemented {
 ///   a task number is always an integer; the project counter's read, increment and
 ///   the `CREATE` go in one query, issuing the value before the increment.
 /// - **Order is asked for:** every read that needs id order says `ORDER BY id`; a
-///   range scan's order is not relied on.
+///   range scan's order is not relied on, except where a statement pages it: one
+///   project's page of [`Store::tasks`], whose plan test pins the order
+///   (docs/testing.md, "A project's page is read in key order").
 /// - **Every event has its place:** a commit that records an event about a task
 ///   writes that task and bumps its `rev`, and stores the new revision in the event
 ///   as `task_rev`, with `task_seq` counting the commit's events about that task
@@ -825,7 +827,7 @@ pub trait Store: Send + Sync {
     /// One task. A record that breaks an invariant is [`StoreError::Invariant`], one that
     /// doesn't decode [`StoreError::Unavailable`].
     fn task(&self, id: &TaskId) -> impl Future<Output = StoreResult<Task>> + Send;
-    /// Tasks matching a filter, in id order (`ORDER BY id`: project, then number). An
+    /// Tasks matching a filter, in id order (project, then number). An
     /// unknown project in the filter is [`Missing::Project`]. One record the filter keeps
     /// that breaks an invariant, or doesn't decode, fails the whole call, as for
     /// [`Store::task`].
