@@ -267,3 +267,65 @@ async fn a_stream_from_the_clock_sends_nothing_from_before_it() {
         "only the commit after the start: {sent:?}"
     );
 }
+
+/// A resumed stream reads from the overlap before its `Last-Event-ID`, never from the cursor
+/// itself and never from before the overlap: a commit stamped within `OVERLAP` before the
+/// cursor, which may not have been visible when the client's last read returned the cursor,
+/// is sent, as is everything after the cursor; one stamped further back is not.
+#[tokio::test]
+async fn a_resumed_stream_reads_the_overlap_before_its_cursor() {
+    let (clock, mem) = store().await;
+    let _ = mem
+        .create_task(&ctx(&clock, 1), new_task(), &rsp)
+        .await
+        .unwrap();
+    let before_overlap = last_cursor(&mem).await;
+    clock.advance(SignedDuration::from_secs(10)).unwrap();
+    let _ = mem
+        .create_task(&ctx(&clock, 2), new_task(), &rsp)
+        .await
+        .unwrap();
+    let in_overlap = last_cursor(&mem).await;
+    clock.advance(SignedDuration::from_secs(2)).unwrap();
+    let _ = mem
+        .create_task(&ctx(&clock, 3), new_task(), &rsp)
+        .await
+        .unwrap();
+    let resume = last_cursor(&mem).await;
+    clock.advance(SignedDuration::from_secs(1)).unwrap();
+    let _ = mem
+        .create_task(&ctx(&clock, 4), new_task(), &rsp)
+        .await
+        .unwrap();
+    let after = last_cursor(&mem).await;
+    assert!(resume.stamp.saturating_sub(OVERLAP) > before_overlap.stamp);
+    assert!(resume.stamp.saturating_sub(OVERLAP) <= in_overlap.stamp);
+    let feed = mem
+        .changes_since(Versionstamp::ZERO, NonZeroU32::new(1000).unwrap())
+        .await
+        .unwrap();
+    let mut wanted: Vec<String> = feed
+        .iter()
+        .filter(|set| [in_overlap.stamp, after.stamp].contains(&set.versionstamp))
+        .flat_map(|set| {
+            (0..set.entries.len()).map(|index| {
+                Cursor {
+                    stamp: set.versionstamp,
+                    index,
+                }
+                .text()
+            })
+        })
+        .collect();
+    let reader = clock.clone();
+    let state =
+        AppState::new(Arc::clone(&mem), config()).with_clock(Arc::new(move || reader.now()));
+    let mut follow = Follow::new(state, Some(resume));
+    let mut sent = drain(&mut follow, 1).await;
+    sent.sort();
+    wanted.sort();
+    assert_eq!(
+        sent, wanted,
+        "the commit in the overlap before the cursor and the one after it"
+    );
+}
