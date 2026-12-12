@@ -16,7 +16,7 @@
 //! ([`Store::write_notices`], at most [`WRITE_BATCH`] a transaction, each written once). The
 //! notices written wait per recipient for the batch window ([`muster_core::PushBatch`],
 //! `notifier_batch`, 5 seconds) and are then pushed to each recipient's target at once
-//! ([`crate::push`]). Each recipient's push runs on its own ([`Pushes`]), so one that hangs
+//! ([`crate::push`]). Each recipient's push runs on its own, so one that hangs
 //! holds back only that recipient's next batch, never another's (#219). The cursor, the
 //! newest stamp delivered plus one, is saved in its file past a batch once every push of
 //! it and of the batches before it has finished or timed out.
