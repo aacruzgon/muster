@@ -12,7 +12,8 @@
     ~/.config/muster/surreal-credentials (mode 700, the file mode 600), never on the
     command line;
   - KeepAlive restarts it when it exits non-zero, and launchd-run turns the wrapper's exit
-    78 (a bad root.pass) into a clean exit, which leaves it down; ExitTimeOut 30 s.
+    78 (a bad root.pass) into a clean exit, which leaves it down; launchd-run sends SIGKILL
+    28 s after a stop, inside ExitTimeOut's 30 s.
   HOME is set, so nothing the job runs reads another home's files.
 -->
 <plist version="1.0">

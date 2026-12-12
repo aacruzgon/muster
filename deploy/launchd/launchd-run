@@ -11,6 +11,12 @@
 # can't cure. launchd then leaves the job down, and the log holds the report once. Any other
 # status, a crash's included, is passed on, and launchd restarts the job.
 #
+# It also enforces the units' stop deadline (TimeoutStopSec=30s). launchd's own SIGKILL at
+# ExitTimeOut reaches only this shell: the command gets a second SIGTERM, which musterd
+# ignores, and lives on as an orphan. So 28 s after the signal, inside the plists'
+# ExitTimeOut of 30, this shell sends the command SIGKILL itself.
+# LAUNCHD_RUN_KILL_AFTER changes the 28, in seconds, for the tests (xtask/tests/launchd_run.rs).
+#
 # Installed as ~/.local/libexec/muster/launchd-run by deploy/install-mac.sh.
 set -u
 
@@ -19,11 +25,30 @@ set -u
   exit 2
 }
 
+kill_after=${LAUNCHD_RUN_KILL_AFTER:-28}
+name=$1
 "$@" &
 child=$!
-# launchd stops a job with SIGTERM to its main process, this shell: pass it on, and wait
-# for the command to finish its own shutdown.
-trap 'kill -TERM "$child" 2>/dev/null' TERM INT HUP
+watchdog=
+# launchd stops a job with SIGTERM to its main process, this shell: pass it on, and give
+# the command until the deadline to finish its own shutdown.
+stop() {
+  kill -TERM "$child" 2>/dev/null
+  [ -z "$watchdog" ] || return 0
+  # In the background, a second at a time, so that it ends soon after the command does.
+  (
+    left=$kill_after
+    while [ "$left" -gt 0 ]; do
+      sleep 1
+      kill -0 "$child" 2>/dev/null || exit 0
+      left=$((left - 1))
+    done
+    echo "launchd-run: $name is still running ${kill_after}s after the stop: SIGKILL" >&2
+    kill -KILL "$child"
+  ) </dev/null >/dev/null &
+  watchdog=$!
+}
+trap stop TERM INT HUP
 while :; do
   wait "$child"
   status=$?

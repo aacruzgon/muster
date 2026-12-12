@@ -15,8 +15,9 @@
   - HOME is set, so `~` in musterd.toml is this home.
   - KeepAlive restarts it when it exits non-zero, after 2 s, and launchd-run turns exit 78
     (a drifted schema, a refused sign-in) into a clean exit, which leaves it down;
-    ExitTimeOut 30 s, then SIGKILL, so a request still being answered isn't cut off at
-    launchd's much shorter default.
+    ExitTimeOut 30 s, so a request still being answered isn't cut off at launchd's much
+    shorter default, and launchd-run sends SIGKILL at 28 s, since launchd's own reaches
+    only launchd-run.
   - Logs: JSON lines in ~/Library/Logs/muster/musterd.log.
 -->
 <plist version="1.0">
