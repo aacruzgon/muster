@@ -2,7 +2,15 @@
 //!
 //! It follows the change feed ([`Store::changes_since`]) every [`POLL`], from [`OVERLAP`]
 //! before the newest stamp it has seen, and drops the stamps it already delivered, from a
-//! set it bounds to the overlap. For each new change set it works out who is told
+//! set it bounds to the overlap. It reads one page ([`PAGE`]) at a time and handles it
+//! before it reads the next: while a backlog lasts it reads the next page at once, past the
+//! last full page, between its other work (the submitted notices, the pushes that end, the
+//! cursor), and it goes back to the overlap once a page comes back short, or as soon as it
+//! reaches a change set more than [`CATCH_UP_SPAN`] past the newest stamp any read had
+//! returned when it last went back: a commit that a full page passed before it was visible
+//! is read there, with no clock involved. What it holds is one page of change sets and the
+//! notices waiting for their push, never the feed from the overlap to the end, which after
+//! a burst of writes ran to gigabytes (#236). For each new change set it works out who is told
 //! ([`muster_core::event_notices`]: the holder of the claim each commit began with, and the
 //! subscribers), and which tasks it left ready, and writes the notices into the inboxes
 //! ([`Store::write_notices`], at most [`WRITE_BATCH`] a transaction, each written once). The
@@ -70,6 +78,12 @@ pub const POLL: Duration = Duration::from_secs(1);
 
 /// How far before the newest stamp it has seen each read starts again (ADR 0004).
 pub const OVERLAP: SignedDuration = SignedDuration::from_secs(5);
+
+/// How far past the newest stamp read when it last went back to the overlap a catch-up
+/// delivers before it goes back again, in stamp space. A commit visible up to
+/// `OVERLAP - CATCH_UP_SPAN` after its stamp is never skipped (the proof is on the
+/// notifier's `read_page`).
+pub const CATCH_UP_SPAN: SignedDuration = SignedDuration::from_secs(1);
 
 /// The change sets one read of the feed asks for (ADR 0004's default page).
 pub const PAGE: NonZeroU32 = NonZeroU32::new(100).expect("not zero");
@@ -390,6 +404,13 @@ struct Notifier<S> {
     /// Where the first read starts: the overlap before the cursor, or the clock.
     first: Versionstamp,
     newest: Option<Versionstamp>,
+    /// Where the next read starts while the notifier catches up: past the last full page.
+    catching_up: Option<Versionstamp>,
+    /// The last stamp a catch-up delivers before it reads the overlap again:
+    /// [`CATCH_UP_SPAN`] past `seen` when the last reading of the overlap began.
+    bound: Versionstamp,
+    /// The newest stamp any read of the feed has returned, delivered or not.
+    seen: Versionstamp,
     delivered: BTreeSet<Versionstamp>,
     /// The deferral scan's last instant.
     deferrals_since: Timestamp,
@@ -403,16 +424,20 @@ struct Notifier<S> {
 
 impl<S: Store + 'static> Notifier<S> {
     fn new(state: AppState<S>, pusher: Arc<Pusher>, cursor_path: PathBuf, start: Start) -> Self {
-        let (first, deferrals_since, saved) = match start {
+        // `seen` starts at the newest stamp known to have been read: the cursor, which a
+        // read returned before it was saved, or with no cursor the starting point itself,
+        // past which nothing has been read. A stamp no read has returned would let the first
+        // catch-up run past a commit that is still to become visible.
+        let (first, seen, deferrals_since, saved) = match start {
             Start::Cursor(cursor) => {
                 let first = cursor.saturating_sub(OVERLAP);
                 let since = Timestamp::from_millisecond(
                     i64::try_from(first.unix_millis()).unwrap_or(i64::MAX),
                 )
                 .unwrap_or(Timestamp::UNIX_EPOCH);
-                (first, since, Some(cursor))
+                (first, cursor, since, Some(cursor))
             }
-            Start::NoCursor { from, at } => (from, at, None),
+            Start::NoCursor { from, at } => (from, from, at, None),
         };
         let window = state.config().notifier_batch;
         Self {
@@ -421,6 +446,10 @@ impl<S: Store + 'static> Notifier<S> {
             cursor_path,
             first,
             newest: None,
+            catching_up: None,
+            // The start reads from `first` as a reading of the overlap does.
+            bound: stamp_after(seen, CATCH_UP_SPAN),
+            seen,
             delivered: BTreeSet::new(),
             deferrals_since,
             batch: PushBatch::new(window),
@@ -459,6 +488,19 @@ impl<S: Store + 'static> Notifier<S> {
                         tracing::warn!(%error, "the notifier's read failed; the next poll tries again");
                     }
                 }
+                // A backlog: the next page now, not at the next poll, unless the batch is
+                // past its window with its pushes still running: then the notices already
+                // read wait for their push first, so a slow target can't grow the batch.
+                // Reading the overlap again adds nothing to it but the commits that became
+                // visible late and the page where that reading ends, so it goes on.
+                () = core::future::ready(()), if self.catching_up.is_some_and(|next| {
+                    !self.backed_up() || self.newest.is_some_and(|newest| next <= newest)
+                }) => {
+                    let now = self.state.now();
+                    if let Err(error) = self.read_page(now).await {
+                        tracing::warn!(%error, "the notifier's read failed; the next poll tries again");
+                    }
+                }
                 Some(submission) = submitted.recv() => self.deliver_submitted(submission).await,
                 Some(done) = self.pushing.join_next(), if !self.pushing.is_empty() => {
                     if let Ok(Some(cursor)) = done {
@@ -468,6 +510,12 @@ impl<S: Store + 'static> Notifier<S> {
             }
             self.flush_if_due()?;
         }
+    }
+
+    /// Whether the batch is past its window while its pushes still run, so that reading on
+    /// would only grow it.
+    fn backed_up(&self) -> bool {
+        !self.pushing.is_empty() && self.batch.due(Timestamp::now())
     }
 
     async fn deliver_submitted(&mut self, submission: Submission) {
@@ -533,26 +581,50 @@ impl<S: Store + 'static> Notifier<S> {
         Ok(())
     }
 
-    /// One read of the feed, from the overlap before the newest stamp seen, and the deferral
-    /// scan.
+    /// One poll: a page of the feed and the deferral scan.
     async fn poll(&mut self) -> StoreResult<()> {
         let now = self.state.now();
-        let mut since = self
-            .newest
-            .map_or(self.first, |newest| newest.saturating_sub(OVERLAP));
-        let mut fresh: Vec<ChangeSet> = Vec::new();
-        loop {
-            let page = self.state.store().changes_since(since, PAGE).await?;
-            let full = page.len() >= usize::try_from(PAGE.get()).unwrap_or(usize::MAX);
-            let last = page.last().map(|set| set.versionstamp);
-            fresh.extend(
-                page.into_iter()
-                    .filter(|set| !self.delivered.contains(&set.versionstamp)),
-            );
-            match last.and_then(Versionstamp::next) {
-                Some(next) if full => since = next,
-                _ => break,
-            }
+        self.read_page(now).await?;
+        self.deferral_scan(now).await
+    }
+
+    /// Reads one page of the feed and delivers its new change sets: past the last full page
+    /// while the notifier catches up, otherwise from the overlap before the newest stamp
+    /// seen. A full page leaves it catching up, so the next page is read at once; a short
+    /// one, or a read or a write that fails, sends the next read back to the overlap, at the
+    /// next poll, where the change sets already delivered are dropped.
+    ///
+    /// A catch-up delivers nothing past `bound`: at the first change set beyond it, it reads
+    /// the overlap again at once, from `OVERLAP` before the newest stamp delivered, and the
+    /// bound moves to [`CATCH_UP_SPAN`] past the newest stamp read so far (`seen`), which is
+    /// past that change set, so the catch-up always moves on. No commit that becomes
+    /// visible within `OVERLAP - CATCH_UP_SPAN` of its stamp `s` is skipped, and no clock is
+    /// read. A read returns only stamps that exist when it is made, so once a read has
+    /// returned a stamp past `s + visible`, `s` is visible to every read after it; until
+    /// then `seen`, and with it every bound set and every stamp delivered, stays under
+    /// `s + visible + CATCH_UP_SPAN`. The first reading of the overlap after that read (at
+    /// the bound, or at a poll once a page comes back short) therefore starts at or before
+    /// `s` and finds it. If no such read comes, the writes have stopped, the pages come back
+    /// short, and each poll reads the overlap from before `s` until it is visible.
+    async fn read_page(&mut self, now: Timestamp) -> StoreResult<()> {
+        let since = match self.catching_up.take() {
+            Some(next) => next,
+            None => self.reread(),
+        };
+        let page = self.state.store().changes_since(since, PAGE).await?;
+        let full = page.len() >= usize::try_from(PAGE.get()).unwrap_or(usize::MAX);
+        let last = page.last().map(|set| set.versionstamp);
+        if let Some(last) = last {
+            self.seen = self.seen.max(last);
+        }
+        let bound = self.bound;
+        let mut fresh: Vec<ChangeSet> = page
+            .into_iter()
+            .filter(|set| !self.delivered.contains(&set.versionstamp))
+            .collect();
+        let past_bound = fresh.iter().position(|set| set.versionstamp > bound);
+        if let Some(at) = past_bound {
+            fresh.truncate(at);
         }
         if !fresh.is_empty() {
             let subscriptions = self.state.store().subscriptions(now).await?;
@@ -571,7 +643,20 @@ impl<S: Store + 'static> Notifier<S> {
             let floor = newest.saturating_sub(OVERLAP);
             self.delivered.retain(|stamp| *stamp >= floor);
         }
-        self.deferral_scan(now).await
+        self.catching_up = if past_bound.is_some() {
+            Some(self.reread())
+        } else {
+            last.and_then(Versionstamp::next).filter(|_| full)
+        };
+        Ok(())
+    }
+
+    /// Where a reading of the overlap starts, `OVERLAP` before the newest stamp delivered;
+    /// the catch-up from it delivers up to [`CATCH_UP_SPAN`] past the newest stamp read.
+    fn reread(&mut self) -> Versionstamp {
+        self.bound = stamp_after(self.seen, CATCH_UP_SPAN);
+        self.newest
+            .map_or(self.first, |newest| newest.saturating_sub(OVERLAP))
     }
 
     async fn deferral_scan(&mut self, now: Timestamp) -> StoreResult<()> {
@@ -747,6 +832,13 @@ impl Drop for Submitted {
                 .unwrap_or_else(PoisonError::into_inner) = Some(receiver);
         }
     }
+}
+
+/// The first stamp `by` after `stamp`'s millisecond, in stamp space.
+fn stamp_after(stamp: Versionstamp, by: SignedDuration) -> Versionstamp {
+    let by = u64::try_from(by.as_millis()).unwrap_or(0);
+    let millis = stamp.unix_millis().saturating_add(by);
+    Versionstamp::from_raw(millis.saturating_mul(1 << 16))
 }
 
 /// The time from the commit stamped `stamp` to `now`: both are the server host's clock.

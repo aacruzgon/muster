@@ -43,6 +43,32 @@ pub(crate) struct Hooked {
     pub(crate) notice_faults: Mutex<VecDeque<NoticeFault>>,
     /// How many times the unread inboxes were read.
     pub(crate) unread_reads: std::sync::atomic::AtomicUsize,
+    /// The reads of the feed and the writes of notices, in order.
+    feed_calls: Mutex<Vec<FeedCall>>,
+    /// How long each read of the feed takes at least.
+    read_delay: Mutex<Duration>,
+    /// When each read of the feed ended, with the change sets it returned.
+    reads: Mutex<Vec<(std::time::Instant, usize)>>,
+    /// When each write of notices began.
+    writes: Mutex<Vec<std::time::Instant>>,
+    /// How long each read of the subscriptions takes at least: the notifier reads them once
+    /// for each page with new change sets.
+    subscriptions_delay: Mutex<Duration>,
+    /// A change set that isn't visible yet: reads leave it out until one returns a full page
+    /// past it, and it is visible from then on, as a commit that finished late would be.
+    hidden: Mutex<Option<Versionstamp>>,
+    /// Whether a full page passed the hidden change set.
+    passed_hidden: std::sync::atomic::AtomicBool,
+    /// When not zero, the hidden change set stays hidden until a read returns a stamp more
+    /// than this past its own, rather than until a full page passes it.
+    hidden_for: Mutex<SignedDuration>,
+}
+
+/// A read of the feed, with the change sets it returned, or a write of notices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FeedCall {
+    Read(usize),
+    Write,
 }
 
 /// How a write of notices fails.
@@ -62,7 +88,22 @@ impl Hooked {
             owed_unreadable: std::sync::atomic::AtomicBool::new(false),
             notice_faults: Mutex::new(VecDeque::new()),
             unread_reads: std::sync::atomic::AtomicUsize::new(0),
+            feed_calls: Mutex::new(Vec::new()),
+            read_delay: Mutex::new(Duration::ZERO),
+            reads: Mutex::new(Vec::new()),
+            writes: Mutex::new(Vec::new()),
+            subscriptions_delay: Mutex::new(Duration::ZERO),
+            hidden: Mutex::new(None),
+            passed_hidden: std::sync::atomic::AtomicBool::new(false),
+            hidden_for: Mutex::new(SignedDuration::ZERO),
         }
+    }
+
+    fn record(&self, call: FeedCall) {
+        self.feed_calls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(call);
     }
 
     async fn after_ready(&self) {
@@ -247,7 +288,54 @@ impl Store for Hooked {
         since: Versionstamp,
         limit: NonZeroU32,
     ) -> StoreResult<Vec<ChangeSet>> {
-        self.inner.changes_since(since, limit).await
+        let delay = *self
+            .read_delay
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        let hidden = *self.hidden.lock().unwrap_or_else(PoisonError::into_inner);
+        let hidden_for = *self
+            .hidden_for
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let page = match hidden {
+            Some(hidden) if since <= hidden => {
+                let more = limit.checked_add(1).unwrap_or(limit);
+                let mut page = self.inner.changes_since(since, more).await?;
+                page.retain(|set| set.versionstamp != hidden);
+                page.truncate(usize::try_from(limit.get()).unwrap_or(usize::MAX));
+                let full = page.len() == usize::try_from(limit.get()).unwrap_or(usize::MAX);
+                if full && page.last().is_some_and(|set| set.versionstamp > hidden) {
+                    if hidden_for.is_zero() {
+                        *self.hidden.lock().unwrap_or_else(PoisonError::into_inner) = None;
+                    }
+                    self.passed_hidden
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                page
+            }
+            _ => self.inner.changes_since(since, limit).await?,
+        };
+        // With `hidden_for`, the hidden change set is visible once a read returns a stamp
+        // more than that past it, whichever page it is in, as a commit that finished that
+        // long after its stamp would be.
+        if let Some(hidden) = hidden
+            && !hidden_for.is_zero()
+        {
+            let millis = u64::try_from(hidden_for.as_millis()).unwrap();
+            let visible_at = Versionstamp::from_raw(hidden.get() + (millis << 16));
+            if page.last().is_some_and(|set| set.versionstamp > visible_at) {
+                *self.hidden.lock().unwrap_or_else(PoisonError::into_inner) = None;
+            }
+        }
+        self.record(FeedCall::Read(page.len()));
+        self.reads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((std::time::Instant::now(), page.len()));
+        Ok(page)
     }
     async fn deferrals_ended(
         &self,
@@ -304,9 +392,21 @@ impl Store for Hooked {
         self.inner.unsubscribe(ctx, agent, project, respond).await
     }
     async fn subscriptions(&self, now: Timestamp) -> StoreResult<Vec<Subscription>> {
+        let delay = *self
+            .subscriptions_delay
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
         self.inner.subscriptions(now).await
     }
     async fn write_notices(&self, notices: Vec<NewNotice>) -> StoreResult<Vec<Notice>> {
+        self.record(FeedCall::Write);
+        self.writes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(std::time::Instant::now());
         let fault = self
             .notice_faults
             .lock()
@@ -464,6 +564,8 @@ struct Fx {
     dir: tempfile::TempDir,
     keys: u64,
     running: Option<JoinHandle<anyhow::Result<()>>>,
+    /// How far the notifier's clock is off the store's, whose clock makes the stamps.
+    skew: Arc<Mutex<SignedDuration>>,
 }
 
 impl Drop for Fx {
@@ -480,8 +582,11 @@ impl Fx {
         let mem = Arc::new(MemStore::new(clock.clone()));
         let store = Arc::new(Hooked::new(Arc::clone(&mem)));
         let now = clock.clone();
-        let state =
-            AppState::new(Arc::clone(&store), config()).with_clock(Arc::new(move || now.now()));
+        let skew = Arc::new(Mutex::new(SignedDuration::ZERO));
+        let off = Arc::clone(&skew);
+        let state = AppState::new(Arc::clone(&store), config()).with_clock(Arc::new(move || {
+            now.now() + *off.lock().unwrap_or_else(PoisonError::into_inner)
+        }));
         let dir = tempfile::tempdir().unwrap();
         state.notices().set_cursor_path(dir.path().join("cursor"));
         let mut fx = Self {
@@ -492,6 +597,7 @@ impl Fx {
             dir,
             keys: 0,
             running: None,
+            skew,
         };
         for key in ["uwb", "web"] {
             let ctx = fx.ctx("mac:orch");
@@ -1077,6 +1183,540 @@ async fn a_batch_is_one_push_per_recipient_and_the_cursor_follows() {
     assert_eq!(Some(cursor), newest.next());
 }
 
+// ---- A backlog ----------------------------------------------------------------------
+
+impl Fx {
+    /// Every notice in `who`'s inbox, a page at a time.
+    async fn whole_inbox(&self, who: &str) -> Vec<Notice> {
+        let mut all: Vec<Notice> = Vec::new();
+        loop {
+            let after = all.last().map_or(NoticeNumber::NONE, |n| n.number);
+            let page = self
+                .mem
+                .inbox(&InboxQuery {
+                    agent: agent(who),
+                    after: Some(after),
+                    limit: NonZeroU32::new(100).unwrap(),
+                })
+                .await
+                .unwrap()
+                .notices;
+            if page.is_empty() {
+                return all;
+            }
+            all.extend(page);
+        }
+    }
+}
+
+/// A backlog of several pages is handled a page at a time (#236): the first page's notices
+/// are written before the second page is read, the next page follows at once rather than at
+/// the next poll, every notice is written once, and the cursor passes the last commit.
+#[tokio::test]
+async fn a_backlog_is_handled_a_page_at_a_time() {
+    let mut fx = Fx::new().await;
+    with_cursor(&fx);
+    let task = fx.task().await;
+    let _ = fx.claim("mac:w1", &task).await;
+    let page = usize::try_from(super::PAGE.get()).unwrap();
+    let notes = page * 5 + 20;
+    for _ in 0..notes {
+        fx.note("mac:orch", &task).await;
+    }
+    let started = std::time::Instant::now();
+    fx.start();
+    let mut told = Vec::new();
+    for _ in 0..200 {
+        told = fx.whole_inbox("mac:w1").await;
+        if told.len() >= notes {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(told.len(), notes, "every note told once");
+    // Six pages: a poll each would take five seconds.
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "the pages followed one another: {:?}",
+        started.elapsed()
+    );
+    let calls = fx
+        .store
+        .feed_calls
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    let first_write = calls.iter().position(|c| *c == FeedCall::Write).unwrap();
+    assert_eq!(
+        calls[..first_write],
+        [FeedCall::Read(page)],
+        "the first page was delivered before the next was read: {calls:?}"
+    );
+    let full_reads = calls.iter().filter(|c| **c == FeedCall::Read(page)).count();
+    assert!(full_reads >= 5, "{calls:?}");
+
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    assert_eq!(fx.whole_inbox("mac:w1").await.len(), notes, "nothing twice");
+    let cursor = read_cursor(&fx.cursor_path()).unwrap().unwrap();
+    let mut newest = None;
+    let mut since = Versionstamp::ZERO;
+    loop {
+        let sets = fx
+            .mem
+            .changes_since(since, NonZeroU32::new(1000).unwrap())
+            .await
+            .unwrap();
+        let Some(last) = sets.last() else { break };
+        newest = Some(last.versionstamp);
+        since = last.versionstamp.next().unwrap();
+    }
+    assert_eq!(Some(cursor), newest.and_then(Versionstamp::next));
+}
+
+/// A push that hangs through a backlog of many pages holds the catch-up back (#236): once
+/// the batch is past its window with its push still running, only the poll tick reads new
+/// change sets, a page a second, so the batch the next push takes holds at most the pages
+/// read in one window and one or two a second of the hang, not the rest of the backlog.
+/// The inbox still fills meanwhile, and every notice is written once.
+#[tokio::test]
+async fn a_hanging_push_holds_the_catch_up_back_and_the_poll_reads_on() {
+    hanging_push_through_a_backlog(25, Duration::from_secs(3), true).await;
+}
+
+/// A catch-up that goes back to the overlap while the push hangs reads the pages already
+/// delivered again, since they add nothing to the batch, through to new change sets, so
+/// each poll in the pause still writes new notices and the inbox never waits for the push.
+/// (The backlog's stamps lie a millisecond apart, so the catch-up goes back to the overlap
+/// every ten pages.)
+#[tokio::test]
+async fn a_hanging_push_never_holds_the_inbox_back_while_the_overlap_is_read_again() {
+    hanging_push_through_a_backlog(12, Duration::from_secs(4), false).await;
+}
+
+/// The longest time between one instant and the next.
+fn longest_gap(instants: impl Iterator<Item = std::time::Instant>) -> Duration {
+    let instants: Vec<std::time::Instant> = instants.collect();
+    instants
+        .windows(2)
+        .map(|pair| pair[1] - pair[0])
+        .max()
+        .unwrap_or_default()
+}
+
+/// A backlog of `pages`, every push hanging for `hang`, its timeout; `read_gaps` checks
+/// that the pause shows between the reads.
+async fn hanging_push_through_a_backlog(pages: usize, hang: Duration, read_gaps: bool) {
+    let mut fx = Fx::new().await;
+    with_cursor(&fx);
+    fx.state.notices().set_push_timeout(hang);
+    // Each read takes 40 ms at least, so a 200 ms window reads at most 6 pages.
+    let read_delay = Duration::from_millis(40);
+    *fx.store
+        .read_delay
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = read_delay;
+    // Every push is logged, then hangs until its timeout.
+    let log = fx.dir.path().join("calls");
+    let program = fx.dir.path().join("rex-agent");
+    muster_testkit::script::write_executable(
+        &program,
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n==\\n' \"$3\" >> '{}'\nexec sleep 30\n",
+            log.display()
+        ),
+    );
+    fx.state.notices().set_rex_program(program.into_os_string());
+    fx.push_to_rex("mac:w1").await;
+    let page = usize::try_from(super::PAGE.get()).unwrap();
+    // Notes, spread over tasks so that no task's history grows long.
+    let mut tasks = Vec::new();
+    for _ in 0..20 {
+        let task = fx.task().await;
+        let _ = fx.claim("mac:w1", &task).await;
+        tasks.push(task);
+    }
+    let notes = page * pages;
+    for i in 0..notes {
+        fx.note("mac:orch", &tasks[i % tasks.len()]).await;
+    }
+    fx.start();
+    let mut told = Vec::new();
+    for _ in 0..600 {
+        told = fx.whole_inbox("mac:w1").await;
+        if told.len() >= notes {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(told.len(), notes, "every note told");
+    let numbers: BTreeSet<NoticeNumber> = told.iter().map(|n| n.number).collect();
+    assert_eq!(numbers.len(), notes, "each once");
+
+    // A pause shows as a gap between the reads while the backlog lasted, and the poll tick
+    // bounds every gap.
+    let reads = fx
+        .store
+        .reads
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    let last_full = reads.iter().rposition(|(_, n)| *n == page).unwrap();
+    let longest = longest_gap(reads[..=last_full].iter().map(|(at, _)| *at));
+    if read_gaps {
+        assert!(
+            longest >= Duration::from_millis(600),
+            "the catch-up paused while the push hung: longest gap {longest:?}"
+        );
+        assert!(
+            longest <= Duration::from_millis(2_000),
+            "the poll tick read on through the pause: longest gap {longest:?}"
+        );
+    }
+    // Each poll in a pause reached new change sets: notices were written at least each
+    // second or so, or each reading of the overlap and a second, never only once the push
+    // ended.
+    let writes = fx
+        .store
+        .writes
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    let longest = longest_gap(writes.into_iter());
+    assert!(
+        longest <= Duration::from_millis(2_500),
+        "notices waited for the push to end: longest gap between writes {longest:?}"
+    );
+
+    // No push took more than a window's pages and two pages per second of the hang before
+    // it (a poll's page, and the end of a reading of the overlap), with one more read
+    // either side.
+    let window = Duration::from_millis(200);
+    let pages_per_window = window.as_millis() / read_delay.as_millis() + 2;
+    let pages_per_hang = 2 * (hang.as_millis() / super::POLL.as_millis() + 1);
+    let bound = usize::try_from(pages_per_window + pages_per_hang).unwrap() * page;
+    // The batch the pause built goes out once the hanging push ends.
+    tokio::time::sleep(hang + Duration::from_millis(500)).await;
+    let pushed = std::fs::read_to_string(&log).unwrap();
+    let sizes: Vec<usize> = pushed
+        .split("==\n")
+        .filter(|push| !push.is_empty())
+        .map(|push| push.lines().count())
+        .collect();
+    assert!(sizes.len() >= 2, "{sizes:?}");
+    assert!(
+        sizes.iter().all(|size| *size <= bound),
+        "a push took more than {bound} notices: {sizes:?}"
+    );
+}
+
+/// A commit that becomes visible only after a full page has passed it, at the head of a
+/// burst the notifier can't keep up with, so that every page it reads is full, is still
+/// told (ADR 0004's overlap): the catch-up goes back to the overlap once it has delivered
+/// `CATCH_UP_SPAN` past the newest stamp read when it last went back, and finds it there.
+#[tokio::test]
+async fn a_commit_visible_late_at_the_head_of_a_burst_is_still_told() {
+    late_commit_in_a_burst(|_| None).await;
+}
+
+/// The same with the notifier's clock a minute ahead of the store's through the burst,
+/// then a minute behind it while the backlog drains: the catch-up's rule reads stamps
+/// only, so the clock changes nothing. (A rule that went back to the overlap only within
+/// the overlap of the clock never did with the clock ahead, and lost the late commit.)
+#[tokio::test]
+async fn a_late_commit_is_told_whichever_way_the_notifiers_clock_steps() {
+    late_commit_in_a_burst(|block| match block {
+        0 => Some(SignedDuration::from_mins(1)),
+        71 => Some(SignedDuration::from_mins(-1)),
+        _ => None,
+    })
+    .await;
+}
+
+/// A burst of 3,500 notes in 7 s, the 30th visible only once a full page has passed it,
+/// with the notifier's clock set off the store's by `skew(block)` where it gives one:
+/// block 0 is before the burst, 71 once 3,000 notes are told, when the newest stamp is
+/// past the late commit by more than the overlap.
+async fn late_commit_in_a_burst(skew: impl Fn(u32) -> Option<SignedDuration>) {
+    let mut fx = Fx::new().await;
+    with_cursor(&fx);
+    // A page with new change sets takes 300 ms to handle: about 330 change sets a second,
+    // slower than the burst, so every page the notifier reads in it is full.
+    *fx.store
+        .subscriptions_delay
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Duration::from_millis(300);
+    let mut tasks = Vec::new();
+    for _ in 0..20 {
+        let task = fx.task().await;
+        let _ = fx.claim("mac:w1", &task).await;
+        tasks.push(task);
+    }
+    fx.start();
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    // The burst: 50 notes each 100 ms for 7 s, on a clock that keeps pace with real time.
+    // The 30th note's commit becomes visible only once a full page has passed it.
+    if let Some(skew) = skew(0) {
+        *fx.skew.lock().unwrap_or_else(PoisonError::into_inner) = skew;
+    }
+    let real = tokio::time::Instant::now();
+    let clock = fx.clock.now();
+    let mut notes = 0;
+    for block in 1..=70_u32 {
+        for _ in 0..50 {
+            fx.note("mac:orch", &tasks[notes % tasks.len()]).await;
+            notes += 1;
+            if notes == 30 {
+                let since = Versionstamp::at(clock).unwrap();
+                let sets = fx
+                    .mem
+                    .changes_since(since, NonZeroU32::new(1000).unwrap())
+                    .await
+                    .unwrap();
+                *fx.store
+                    .hidden
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) =
+                    Some(sets.last().unwrap().versionstamp);
+            }
+        }
+        if let Some(skew) = skew(block) {
+            *fx.skew.lock().unwrap_or_else(PoisonError::into_inner) = skew;
+        }
+        let elapsed = Duration::from_millis(100) * block;
+        let due = clock + SignedDuration::try_from(elapsed).unwrap();
+        if fx.clock.now() < due {
+            fx.clock.set(due);
+        }
+        tokio::time::sleep_until(real + elapsed).await;
+    }
+    let mut told = Vec::new();
+    let mut stepped = false;
+    for _ in 0..600 {
+        told = fx.whole_inbox("mac:w1").await;
+        if !stepped && told.len() >= 3_000 {
+            stepped = true;
+            if let Some(skew) = skew(71) {
+                *fx.skew.lock().unwrap_or_else(PoisonError::into_inner) = skew;
+            }
+        }
+        if told.len() >= notes {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        fx.store
+            .passed_hidden
+            .load(std::sync::atomic::Ordering::SeqCst),
+        "a full page passed the commit before it was visible"
+    );
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    let told = fx.whole_inbox("mac:w1").await.len().max(told.len());
+    assert_eq!(
+        told, notes,
+        "every note told, the late one too, and none twice"
+    );
+}
+
+/// A backlog whose commits lie further apart than `CATCH_UP_SPAN` still moves on: each
+/// going back to the overlap raises the bound past the newest stamp read, so the next
+/// commit is delivered rather than read again and again.
+#[tokio::test]
+async fn a_backlog_with_gaps_wider_than_the_span_moves_on() {
+    let mut fx = Fx::new().await;
+    with_cursor(&fx);
+    let task = fx.task().await;
+    let _ = fx.claim("mac:w1", &task).await;
+    let page = usize::try_from(super::PAGE.get()).unwrap();
+    let notes = page * 3;
+    for _ in 0..notes {
+        fx.clock.advance(SignedDuration::from_secs(2)).unwrap();
+        fx.note("mac:orch", &task).await;
+    }
+    fx.start();
+    let mut told = Vec::new();
+    for _ in 0..100 {
+        told = fx.whole_inbox("mac:w1").await;
+        if told.len() >= notes {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(told.len(), notes, "every note told, within five seconds");
+}
+
+/// At a start with no cursor, nothing has been read yet, so the first catch-up goes back to
+/// the overlap at `CATCH_UP_SPAN` past the starting point, not past a stamp no read has
+/// returned. A backlog that builds up while the ready scan runs, its 30th commit visible
+/// only once a full page has passed it, is all told, the late commit too. (Counting the
+/// start as if the overlap after the starting point had been read let the catch-up deliver
+/// six seconds of full pages before it went back, and the overlap it then read began past
+/// the late commit.)
+#[tokio::test]
+async fn a_late_commit_in_the_backlog_after_a_start_with_no_cursor_is_still_told() {
+    let mut fx = Fx::new().await;
+    let mut tasks = Vec::new();
+    for _ in 0..20 {
+        let task = fx.task().await;
+        let _ = fx.claim("mac:w1", &task).await;
+        tasks.push(task);
+    }
+    // The setup's commits lie well before the starting point.
+    fx.clock.advance(SignedDuration::from_mins(1)).unwrap();
+    let from = Versionstamp::at(fx.clock.now()).unwrap();
+    // The ready scan reads the subscriptions, and takes two seconds doing it.
+    *fx.store
+        .subscriptions_delay
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Duration::from_secs(2);
+    fx.start();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // While it runs: 700 notes 10 ms apart, seven seconds of full pages.
+    let notes = 700;
+    for i in 0..notes {
+        fx.clock.advance(SignedDuration::from_millis(10)).unwrap();
+        fx.note("mac:orch", &tasks[i % tasks.len()]).await;
+    }
+    let sets = fx
+        .mem
+        .changes_since(from, NonZeroU32::new(1000).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        sets.len(),
+        notes,
+        "the backlog lies after the starting point"
+    );
+    *fx.store
+        .hidden
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some(sets[29].versionstamp);
+    *fx.store
+        .subscriptions_delay
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Duration::ZERO;
+    let mut told = Vec::new();
+    for _ in 0..200 {
+        told = fx.whole_inbox("mac:w1").await;
+        if told.len() >= notes {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        fx.store
+            .passed_hidden
+            .load(std::sync::atomic::Ordering::SeqCst),
+        "a full page passed the commit before it was visible"
+    );
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    let told = fx.whole_inbox("mac:w1").await.len().max(told.len());
+    assert_eq!(
+        told, notes,
+        "every note told, the late one too, and none twice"
+    );
+}
+
+/// The bound ADR 0004 states: a commit visible 3.5 s after its stamp, under the
+/// `OVERLAP - CATCH_UP_SPAN` (4 s) the catch-up guarantees, is still told. A full page
+/// passes it while it is hidden, the notifier reads the overlap again from past it at the
+/// head, and only then a backlog arrives whose full pages carry the stamps read more than
+/// 3.5 s past it: the catch-up through them goes back to the overlap before it has
+/// delivered `OVERLAP` past the commit. (With a `CATCH_UP_SPAN` as long as the overlap it
+/// delivers five seconds past the stamp read at the head before it goes back, and the
+/// overlap it then reads begins past the commit.)
+#[tokio::test]
+async fn a_commit_visible_3_5_s_after_its_stamp_is_still_told() {
+    let mut fx = Fx::new().await;
+    let mut tasks = Vec::new();
+    for _ in 0..20 {
+        let task = fx.task().await;
+        let _ = fx.claim("mac:w1", &task).await;
+        tasks.push(task);
+    }
+    fx.clock.advance(SignedDuration::from_secs(10)).unwrap();
+    with_cursor(&fx);
+    *fx.store
+        .hidden_for
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = SignedDuration::from_millis(3_500);
+    // 20 notes, the late one, and 150 more, 2 ms apart: the first page passes it.
+    let mut notes = 0;
+    let mut late = None;
+    for i in 0..171 {
+        fx.clock.advance(SignedDuration::from_millis(2)).unwrap();
+        fx.note("mac:orch", &tasks[i % tasks.len()]).await;
+        notes += 1;
+        if i == 20 {
+            let sets = fx
+                .mem
+                .changes_since(
+                    Versionstamp::at(fx.clock.now()).unwrap(),
+                    NonZeroU32::new(10).unwrap(),
+                )
+                .await
+                .unwrap();
+            late = Some(sets.last().unwrap().versionstamp);
+        }
+    }
+    *fx.store
+        .hidden
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = late;
+    fx.start();
+    // The notifier reaches the head and reads the overlap again at its polls, the late
+    // commit still hidden.
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    assert!(
+        fx.store
+            .passed_hidden
+            .load(std::sync::atomic::Ordering::SeqCst),
+        "a full page passed the commit before it was visible"
+    );
+    assert_eq!(fx.whole_inbox("mac:w1").await.len(), notes - 1);
+    // Then the backlog, written while no read is under way: 1,000 notes 7.5 ms apart, from
+    // 0.6 s to 8.1 s past the late commit.
+    *fx.store
+        .read_delay
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Duration::from_secs(2);
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    fx.clock.advance(SignedDuration::from_millis(300)).unwrap();
+    for i in 0..1_000 {
+        fx.clock
+            .advance(SignedDuration::from_micros(7_500))
+            .unwrap();
+        fx.note("mac:orch", &tasks[i % tasks.len()]).await;
+        notes += 1;
+    }
+    *fx.store
+        .read_delay
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Duration::ZERO;
+    let mut told = Vec::new();
+    for _ in 0..200 {
+        told = fx.whole_inbox("mac:w1").await;
+        if told.len() >= notes {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        fx.store
+            .hidden
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_none(),
+        "a read returned a stamp 3.5 s past the late commit"
+    );
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    let told = fx.whole_inbox("mac:w1").await.len().max(told.len());
+    assert_eq!(
+        told, notes,
+        "every note told, the late one too, and none twice"
+    );
+}
+
 // ---- Owed pushes --------------------------------------------------------------------
 
 /// A stand-in `rex-agent` that logs `<agent> <text>` to `calls` and exits with `status`, or,
@@ -1408,8 +2048,9 @@ async fn an_owed_list_that_cant_be_read_holds_back_no_new_notice() {
         fx.state.notices().owed_read_failures(),
         u64::from(super::RETRY_READS)
     );
+    // The close's push is settled once the stand-in has exited, a moment after its log.
     let want = [("mac:w2".to_owned(), owed.number.get(), 0)];
-    assert_eq!(fx.owed().await, want);
+    assert_eq!(fx.wait_owed(&want).await, want);
 }
 
 /// The scan at a start with no cursor writes its notices at the start's instant, before the
