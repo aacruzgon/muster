@@ -1845,6 +1845,46 @@ async fn a_push_a_crash_left_owed_is_pushed_at_the_next_start() {
     assert_eq!(calls(&log).len(), 1);
 }
 
+/// After a clock step back and a crash, the notices the last process made carry a
+/// `created_at` on the clock that was ahead, after this start's: they are still pushed once,
+/// as written before the start, and a notice written after the start is left to the feed's
+/// own push (#220).
+#[tokio::test]
+async fn an_owed_push_made_on_a_clock_that_was_ahead_is_pushed_at_the_next_start() {
+    let mut fx = Fx::new().await;
+    with_cursor(&fx);
+    let log = stand_in(&fx, 0, None);
+    let task = fx.task().await;
+    fx.push_to_rex("mac:w1").await;
+    fx.watch("mac:w1", Some("uwb"), &[NoticeKind::Closed]).await;
+    let ahead = fx
+        .written(
+            "mac:w1",
+            &task,
+            "ev-ahead",
+            fx.clock.now() + SignedDuration::from_secs(90),
+        )
+        .await;
+    fx.start();
+    assert_eq!(
+        called(&log, 1).await,
+        [format!("mac:w1 [muster #{}] {task}: closed", ahead.number)]
+    );
+    assert_eq!(fx.wait_owed(&[]).await, []);
+    // A close after the start is pushed once, by the feed's batch.
+    fx.close("mac:orch", &task, Credential::Force).await;
+    let pushed = called(&log, 2).await;
+    let closed = fx.inbox("mac:w1").await.pop().unwrap();
+    assert!(closed.number > ahead.number);
+    assert_eq!(
+        pushed[1],
+        format!("mac:w1 [muster #{}] {task}: closed", closed.number)
+    );
+    assert_eq!(fx.wait_owed(&[]).await, []);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(calls(&log).len(), 2, "a notice was pushed twice");
+}
+
 /// A push that fails stays owed with a try counted, is tried again at each start, and is
 /// given up after its fifth try, as is one made a day ago, untried; doctor's backlog counts
 /// both.

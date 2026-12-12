@@ -25,8 +25,10 @@
 //! notice still owed, so a crash between the write and the push repeats the push: `rex` push
 //! is at least once (docs/notices.md, "Delivery guarantees"). That retry runs beside the
 //! feed, not ahead of it, so owed pushes that hang, or a store that can't list them, hold
-//! back no new notice; it takes only notices made before the notifier started, whose pushes
-//! the feed never makes again.
+//! back no new notice; it takes only notices written before the notifier started, whose
+//! pushes the feed never makes again. It tells them by their number, below `counter:notices`
+//! as it read it before the notifier wrote anything, not by the clock, which a step back
+//! would have put behind the notices the last process made (#220).
 //! It gives a push up after [`PUSH_TRIES`] tries or [`PUSH_RETRY_WINDOW`] after the notice
 //! was made, recorded for `muster doctor`'s `pending_pushes`.
 //!
@@ -103,8 +105,8 @@ pub const PUSH_TRIES: u32 = 5;
 /// How long after a notice was made a starting notifier still pushes it.
 pub const PUSH_RETRY_WINDOW: SignedDuration = SignedDuration::from_hours(24);
 
-/// How many times a starting notifier tries to read a page of the owed pushes before it
-/// leaves them for the next start.
+/// How many times a starting notifier tries to read the owed pushes (`counter:notices`, then
+/// each page) before it leaves them for the next start: the reads that fail, in all.
 pub const RETRY_READS: u32 = 3;
 
 /// The most unpassed commits [`Waiting`] keeps: five and a half hours of N4's peak, long
@@ -368,8 +370,6 @@ pub fn run<S: Store + 'static>(
     state: AppState<S>,
 ) -> impl Future<Output = anyhow::Result<()>> + Send {
     let settings = state.notices().settings();
-    // Before anything this process makes a notice from: the owed-push retry takes only
-    // notices made earlier, so it never pushes again one the scan or the feed owns.
     let begun = state.now();
     let start = cursor_path(&settings, state.config()).and_then(|path| {
         let start = if let Some(cursor) = read_cursor(&path)? {
@@ -391,7 +391,7 @@ pub fn run<S: Store + 'static>(
             settings.push_timeout,
         )?;
         let mut notifier = Notifier::new(state, Arc::new(pusher), path, start);
-        notifier.run(start, begun).await
+        notifier.run(start).await
     }
 }
 
@@ -459,9 +459,8 @@ impl<S: Store + 'static> Notifier<S> {
         }
     }
 
-    /// Runs from `start`; `begun` is the instant [`run`] was called, before any notice this
-    /// process writes was made.
-    async fn run(&mut self, start: Start, begun: Timestamp) -> anyhow::Result<()> {
+    /// Runs from `start`.
+    async fn run(&mut self, start: Start) -> anyhow::Result<()> {
         let mut submitted = Submitted::take(Arc::clone(self.state.notices()))?;
         // Nothing touches the store before the clock guard's first reading says the clock is
         // in step: the starting point is already taken, and the guard's reading, which lets
@@ -469,13 +468,19 @@ impl<S: Store + 'static> Notifier<S> {
         while self.state.vitals().clock() == crate::ClockState::BehindFeed {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        // `begun`, not now: the scan at a start with no cursor writes its notices at the
-        // start's instant, and the reaper may hand over a warning made before now.
+        // Nothing is written before the retry has read `counter:notices`, or given up: the
+        // notices numbered below it are the ones it owns, and every one this process writes
+        // is numbered at or above it, whatever its `created_at` says. The scan at a start with
+        // no cursor writes its notices at the start's instant, the reaper may hand over a
+        // warning made before now, and a clock stepped back puts the notices the last process
+        // made after now: none of them decides.
+        let (counted, read) = oneshot::channel();
         self.retrying.spawn(retry_owed(
             self.state.clone(),
             Arc::clone(&self.pusher),
-            begun,
+            counted,
         ));
+        let _ = read.await;
         if let Start::NoCursor { from, at } = start {
             self.no_cursor_start(from, at).await?;
         }
@@ -859,20 +864,37 @@ fn key(notice: &NewNotice) -> NoticeKey {
     )
 }
 
-/// Pushes again every notice made before `started` that is still owed its push, a page at a
-/// time: those a crash left between their write and their push, and those whose push failed
-/// before. It runs beside the feed, so it holds back no new notice, and it leaves alone the
-/// notices made since, whose pushes the feed's batches own. One tried [`PUSH_TRIES`] times,
-/// or made [`PUSH_RETRY_WINDOW`] ago or more, is given up instead. A read that fails is
-/// logged, counted for `muster doctor` ([`Hub::owed_read_failures`]) and tried again after a
-/// poll, [`RETRY_READS`] times in all; then the rest waits for the next start.
+/// Pushes again every notice written before the notifier started that is still owed its
+/// push, a page at a time: those a crash left between their write and their push, and those
+/// whose push failed before. It first reads `counter:notices`, and says so on `counted`,
+/// which the notifier waits for before it writes anything: the notices numbered below it
+/// are the ones written before, whatever their `created_at`, which a clock stepped back
+/// would put after now. It runs beside the feed, so it holds back no new notice, and it
+/// leaves alone the notices written since, whose pushes the feed's batches own. One tried
+/// [`PUSH_TRIES`] times, or made [`PUSH_RETRY_WINDOW`] ago or more, is given up instead. A
+/// read that fails is logged, counted for `muster doctor` ([`Hub::owed_read_failures`]) and
+/// tried again after a poll, [`RETRY_READS`] times in all; then the rest waits for the next
+/// start.
 async fn retry_owed<S: Store + 'static>(
     state: AppState<S>,
     pusher: Arc<Pusher>,
-    started: Timestamp,
+    counted: oneshot::Sender<()>,
 ) {
-    let mut after = None;
     let mut failed = 0;
+    // Dropped unsent when it gives up, which lets the notifier go on as well.
+    let before = loop {
+        match state.store().notice_counter().await {
+            Ok(next) => break next,
+            Err(error) => {
+                if !read_failed(&state, &mut failed, &error) {
+                    return;
+                }
+                tokio::time::sleep(POLL).await;
+            }
+        }
+    };
+    let _ = counted.send(());
+    let mut after = None;
     loop {
         let page = match state
             .store()
@@ -881,16 +903,9 @@ async fn retry_owed<S: Store + 'static>(
         {
             Ok(page) => page,
             Err(error) => {
-                state
-                    .notices()
-                    .owed_read_failures
-                    .fetch_add(1, Ordering::Relaxed);
-                failed += 1;
-                if failed >= RETRY_READS {
-                    tracing::warn!(%error, "can't read the owed pushes; they wait for the next start");
+                if !read_failed(&state, &mut failed, &error) {
                     return;
                 }
-                tracing::warn!(%error, "can't read the owed pushes; trying again");
                 tokio::time::sleep(POLL).await;
                 continue;
             }
@@ -902,7 +917,7 @@ async fn retry_owed<S: Store + 'static>(
         after = Some((last.notice.agent.clone(), last.notice.number));
         let page: Vec<PendingPush> = page
             .into_iter()
-            .filter(|owed| owed.notice.created_at < started)
+            .filter(|owed| owed.notice.number < before)
             .collect();
         let now = state.now();
         let (batch, given_up) = owed_batch(state.store(), page, now).await;
@@ -919,6 +934,26 @@ async fn retry_owed<S: Store + 'static>(
             return;
         }
     }
+}
+
+/// Logs a read of the owed pushes that failed and counts it for `muster doctor`; whether
+/// to try again, which it does until [`RETRY_READS`] have failed.
+fn read_failed<S: Store>(
+    state: &AppState<S>,
+    failed: &mut u32,
+    error: &muster_store::StoreError,
+) -> bool {
+    state
+        .notices()
+        .owed_read_failures
+        .fetch_add(1, Ordering::Relaxed);
+    *failed += 1;
+    if *failed >= RETRY_READS {
+        tracing::warn!(%error, "can't read the owed pushes; they wait for the next start");
+        return false;
+    }
+    tracing::warn!(%error, "can't read the owed pushes; trying again");
+    true
 }
 
 /// Pushes each recipient's batch to its target, all at once, each within its timeout, and
