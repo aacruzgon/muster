@@ -1,7 +1,9 @@
 //! The overview (wireframes 01 and 02): does anything need me? Three columns from 150
 //! cells, two below that. The left column leads with what needs the human, or, when
 //! nothing does, says so with the receipt of what was checked; the middle has the
-//! agents' strips; the right has the horizon, the vitals and the monitoring chain.
+//! agents' strips; the right has the horizon, the machines, the vitals and the
+//! monitoring chain. In two columns the right one folds under the agents, the machines
+//! first, so that they are near the top.
 //!
 //! On a tall pane the three columns use the height: more of what was recorded, the
 //! board's counts in words, more lines for each agent, more of the horizon and taller
@@ -15,19 +17,19 @@
 use muster_api::CheckLevel;
 use ratatui_core::layout::Rect;
 
+use super::machines::{self, Form as MachineForm};
 use super::{
     Screen, TOO_OLD, attention_line, calm_head, check_mark, failing_lines, idle_words, key_row,
     not_yet, push_words, responder_words, section, tab_row, unread_words, wrap,
 };
 use crate::canvas::{Canvas, Pen, Target, fit};
-use crate::graphic::{Graphic, Rung, Tone};
+use crate::graphic::{Axis, Graphic, Rung, Tone};
 use crate::markdown;
 use crate::model::{
     Attention, ComingKind, Display, EARLIER, Freshness, LEASE, Model, NeedsYou, QUIET_AFTER,
     SEEN_WITHIN, Strip, Yours, short,
 };
 use crate::theme::Ink;
-use muster_core::MachineState;
 
 /// The left column's width: the wireframe's 42 cells, more on a wide pane.
 const fn left_width(cols: u16) -> u16 {
@@ -1127,25 +1129,76 @@ fn minutes(d: jiff::SignedDuration) -> f64 {
     d.as_secs_f64() / 60.0
 }
 
-/// The right column: the horizon, the vitals and the monitoring chain. On a tall
-/// pane, the horizon lists more, then the charts grow.
+/// How many horizon items a tall pane keeps before the machines take their short form,
+/// or the list gets shorter for them.
+const HORIZON_FOR_MACHINES: usize = 4;
+
+/// The machines' forms, the tallest first.
+const MACHINE_FORMS: [MachineForm; 3] = [MachineForm::Full, MachineForm::Short, MachineForm::Line];
+
+/// The machines' form and how many horizon items are listed, of `shown`, in a column of
+/// `rows` rows that `below` rows of vitals and monitoring chain must also fit: the
+/// machines at full height while the horizon keeps [`HORIZON_FOR_MACHINES`] items.
+fn fit_machines(m: &Model<'_>, rows: u16, shown: usize, below: u16) -> (MachineForm, usize) {
+    let least = shown.min(HORIZON_FOR_MACHINES);
+    for form in MACHINE_FORMS {
+        let machines = machines::column_rows(m, form);
+        if machines == 0 {
+            return (form, shown);
+        }
+        // The horizon takes two rows and two an item, and a blank row is under it and
+        // under the machines.
+        let room = rows.saturating_sub(machines + 2 + below);
+        let items = usize::from(room.saturating_sub(2) / 2);
+        if items >= least {
+            return (form, items.min(shown));
+        }
+    }
+    (MachineForm::Line, least)
+}
+
+/// The right column: the horizon, the machines, the vitals and the monitoring chain. On a
+/// tall pane, the horizon lists more, then the charts grow; a shorter one lists less of
+/// the horizon so that the machines are on the screen. In two columns, where this column
+/// is under the agents, the machines come first.
 fn right(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16, stretch: Stretch) -> u16 {
     let shown = m.horizon.len().min(HORIZON);
     let history = u16::from(m.samples.len() < 2);
-    let horizon_rows = 2 + 2 * u16::try_from(shown.max(1)).unwrap_or(u16::MAX);
-    let vitals_rows = 1 + 3 * 3 + 3 + machine_rows(m) + history + 1;
+    let vitals_rows = 1 + 3 * 3 + 3 + history + 1;
     let watching_rows = 6;
-    let mut spare = match stretch {
-        Stretch::Tall => {
-            rows_from(c, y).saturating_sub(horizon_rows + 1 + vitals_rows + 1 + watching_rows)
+    let below = vitals_rows + 1 + watching_rows;
+    let mut y = y;
+    let (form, kept) = match stretch {
+        Stretch::Tall => fit_machines(m, rows_from(c, y), shown, below),
+        Stretch::Fixed => {
+            let form = MACHINE_FORMS
+                .into_iter()
+                .find(|&form| machines::column_rows(m, form) <= rows_from(c, y))
+                .unwrap_or(MachineForm::Line);
+            if machines::column_rows(m, form) > 0 {
+                y = machines::column(m, c, x, y, w, form) + 1;
+            }
+            (form, shown)
         }
+    };
+    // The machines' rows between the horizon and the vitals, with the gap under them.
+    let between = match (stretch, machines::column_rows(m, form)) {
+        (Stretch::Tall, rows @ 1..) => rows + 1,
+        _ => 0,
+    };
+    let horizon_rows = 2 + 2 * u16::try_from(kept.max(1)).unwrap_or(u16::MAX);
+    let mut spare = match stretch {
+        Stretch::Tall => rows_from(c, y).saturating_sub(horizon_rows + 1 + between + below),
         Stretch::Fixed => 0,
     };
-    let more = (usize::from(spare) / 2).min(m.horizon.len() - shown);
+    let more = (usize::from(spare) / 2).min(m.horizon.len() - kept);
     spare -= 2 * u16::try_from(more).unwrap_or(0);
     let grow = (spare / 3).min(CHART_EXTRA);
-    let y = horizon(m, c, x, y, w, shown + more);
-    let y = vitals(m, c, x, y + 1, w, grow);
+    let mut y = horizon(m, c, x, y, w, kept + more) + 1;
+    if between > 0 {
+        y = machines::column(m, c, x, y, w, form) + 1;
+    }
+    let y = vitals(m, c, x, y, w, grow);
     watching(m, c, x, y + 1, w)
 }
 
@@ -1378,7 +1431,6 @@ fn vitals(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16, grow: u16) -> u
     }
     export(m, c, x, y, w);
     y += 3;
-    y = machines(m, c, x, y, w);
     if m.samples.len() < 2 {
         let text = "history: since this view opened (/v1/series later)";
         c.text_in(x, y, text, w, Pen::new(Ink::Fg3));
@@ -1428,132 +1480,7 @@ fn vital(c: &mut Canvas, x: u16, y: u16, w: u16, v: Vital, chart: u16) {
             target: Some(v.limit),
             label: Some(v.unit.format(v.limit)),
             tone: if over { Tone::Warn } else { Tone::Calm },
-        },
-    );
-}
-
-/// The most machines the overview gives a row; the rest are counted.
-const MACHINES_SHOWN: usize = 4;
-
-/// The rows [`machines`] takes: none when the server wasn't asked or is too old for the
-/// list, a head and a line when it failed or no machine reports, else a head and three
-/// rows a machine, and a line for those not shown.
-fn machine_rows(m: &Model<'_>) -> u16 {
-    match &m.machines {
-        Yours::Known(rows) if !rows.is_empty() => {
-            let shown = rows.len().min(MACHINES_SHOWN);
-            let more = u16::from(rows.len() > MACHINES_SHOWN);
-            1 + 3 * u16::try_from(shown).unwrap_or(0) + more
-        }
-        Yours::Known(_) | Yours::Failed(_) => 2,
-        Yours::TooOld | Yours::NotRead => 0,
-    }
-}
-
-/// The machines row (GitHub #227): under the vitals, each machine that reported in the
-/// last hour, its load per CPU as a sparkline against the strain limit, its memory, disk
-/// and swap in words, and a sustained strain or a silence called out. Returns the row
-/// after it.
-fn machines(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16) -> u16 {
-    let rows = match &m.machines {
-        Yours::Known(rows) => rows,
-        Yours::Failed(why) => {
-            section(c, x, y, w, "MACHINES", &[]);
-            not_yet(c, x, y + 1, w, why);
-            return y + 2;
-        }
-        Yours::TooOld | Yours::NotRead => return y,
-    };
-    section(
-        c,
-        x,
-        y,
-        w,
-        "MACHINES",
-        &[("load per CPU · last hour", Pen::new(Ink::Fg3))],
-    );
-    let mut y = y + 1;
-    if rows.is_empty() {
-        c.text_in(
-            x,
-            y,
-            "no machine reports its load · muster host report --every 1m",
-            w,
-            Pen::new(Ink::Fg3),
-        );
-        return y + 1;
-    }
-    for row in rows.iter().take(MACHINES_SHOWN) {
-        machine(m, c, x, y, w, row);
-        y += 3;
-    }
-    if rows.len() > MACHINES_SHOWN {
-        let more = format!("+{} more · muster host list", rows.len() - MACHINES_SHOWN);
-        c.text_in(x, y, &more, w, Pen::new(Ink::Fg3));
-        y += 1;
-    }
-    y
-}
-
-/// One machine in three rows: its name and figures in words, then its load per CPU now
-/// beside an hour's sparkline of it.
-fn machine(m: &Model<'_>, c: &mut Canvas, x: u16, y: u16, w: u16, row: &crate::model::MachineRow) {
-    let at = c.text(x, y, &row.machine.to_string(), Pen::new(Ink::Fg2));
-    let last = &row.last;
-    let mut words = vec![format!("mem {:.0}%", row.memory_used() * 100.0)];
-    if last.swap_total_mib > 0 {
-        let used = u128::from(last.swap_used_mib.min(last.swap_total_mib)) * 100
-            / u128::from(last.swap_total_mib);
-        words.push(format!("swap {used}%"));
-    }
-    words.push(format!("disk {:.0}%", row.disk_used() * 100.0));
-    if let Some(gpu) = last.gpus.first() {
-        words.push(format!("gpu {}%", gpu.busy_percent));
-    }
-    let (note, ink) = match &row.state {
-        MachineState::Pressed(strains) => {
-            let named: Vec<&str> = strains.iter().map(|s| s.as_str()).collect();
-            (format!("▲ {} 10m", named.join(", ")), Ink::Warn)
-        }
-        MachineState::Silent { last: Some(at) } => (format!("silent {}", m.ago(*at)), Ink::Fg3),
-        _ => (String::new(), Ink::Fg3),
-    };
-    // The note comes before the figures: on a narrow column the figures are cut, never
-    // the strain or the silence.
-    let mut at = at;
-    if !note.is_empty() {
-        at = c.text_in(
-            at + 2,
-            y,
-            &note,
-            (x + w).saturating_sub(at + 2),
-            Pen::new(ink),
-        );
-    }
-    c.text_in(
-        at + 2,
-        y,
-        &words.join(" · "),
-        (x + w).saturating_sub(at + 2),
-        Pen::new(Ink::Fg3),
-    );
-    let pressed = matches!(row.state, MachineState::Pressed(_));
-    let now = row.load.last().copied().unwrap_or(0.0);
-    let over = pressed || now > crate::model::MachineRow::LOAD_LIMIT;
-    let value_ink = if over { Ink::Warn } else { Ink::Fg };
-    let at = c.text(x, y + 1, &format!("{now:.2}"), Pen::bold(value_ink));
-    c.text(at + 1, y + 1, "/ CPU", Pen::new(Ink::Fg3));
-    let limit = crate::model::MachineRow::LOAD_LIMIT;
-    let top = row.load.iter().copied().fold(limit * 1.25, f64::max);
-    c.mark(
-        Rect::new(x + VITAL_LABEL, y + 1, w.saturating_sub(VITAL_LABEL), 2),
-        Graphic::Spark {
-            values: row.load.clone(),
-            top: Some(top),
-            band: Some((0.0, limit)),
-            target: Some(limit),
-            label: Some(format!("{limit}")),
-            tone: if over { Tone::Warn } else { Tone::Calm },
+            axis: Axis::Samples,
         },
     );
 }

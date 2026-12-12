@@ -202,6 +202,7 @@ cases! {
     host_report: "host-report", "host-report", 0, |r| {
         r.run_with(&["--json", "host", "report", "--reading", "-"], READING, &[])
     }
+    // The second report is within 30 s of the first, so one sample is kept.
     host_list: "host-list", "host-list", 0, |r| {
         r.run_with(&["--json", "host", "report", "--reading", "-"], READING, &[]);
         r.run_with(&["--json", "host", "report", "--reading", "-"], READING, &[]);

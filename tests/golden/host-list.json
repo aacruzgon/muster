@@ -22,26 +22,6 @@
           "memory_total_mib": 64000,
           "swap_total_mib": 8192,
           "swap_used_mib": 100
-        },
-        {
-          "at": "2026-11-24T00:00:00.02Z",
-          "cpu_pressure": 1.25,
-          "cpus": 16,
-          "disk_free_mib": 700000,
-          "disk_total_mib": 1900000,
-          "gpus": [
-            {
-              "busy_percent": 87,
-              "memory_total_mib": 8192,
-              "memory_used_mib": 6000
-            }
-          ],
-          "load": 2.5,
-          "memory_available_mib": 20000,
-          "memory_pressure": 0.25,
-          "memory_total_mib": 64000,
-          "swap_total_mib": 8192,
-          "swap_used_mib": 100
         }
       ]
     }

@@ -1,12 +1,15 @@
 //! What the screens say, read as text: the model's facts from the fixtures, and the
 //! narrow form, which is the text twin of `@overview`.
 
+use jiff::SignedDuration;
 use jiff::tz::TimeZone;
+use muster_api::MachineList;
+use muster_core::{MachineReading, MachineSample};
 use muster_ui::canvas::Frame;
 use muster_ui::canvas::{Canvas, Pixels};
 use muster_ui::model::{Attention, Freshness, Model};
 use muster_ui::screens::{self, Screen};
-use muster_ui::snapshot::Snapshot;
+use muster_ui::snapshot::{Answer, Snapshot};
 use muster_ui::theme::{Ink, Mode, Style, Theme};
 
 fn fixture(name: &str) -> Snapshot {
@@ -1552,7 +1555,8 @@ fn the_machines_row_names_each_machine_its_load_and_a_sustained_strain() {
     assert!(page.contains("0.25 / CPU"), "{page}");
 }
 
-/// On a narrow column the figures are cut, never the strain: it comes first.
+/// On a narrow column the figures are cut, never the strain: it comes first, and then the
+/// strained figures.
 #[test]
 fn a_machines_strain_outlasts_its_figures_as_the_column_narrows() {
     let base = fixture("all-clear");
@@ -1579,13 +1583,13 @@ fn a_machines_strain_outlasts_its_figures_as_the_column_narrows() {
             line.contains("debian  ▲ cpu, memory, gpu_memory 10m  mem "),
             "{cols}: {line}"
         );
-        cut |= !line.contains("gpu 97%");
+        cut |= !line.contains("disk 60%");
     }
     assert!(cut, "the figures were never cut");
     let page = text(&s, Screen::Overview, 240, 140);
     assert!(
         page.contains(
-            "debian  ▲ cpu, memory, gpu_memory 10m  mem 97% · swap 25% · disk 60% · gpu 97%"
+            "debian  ▲ cpu, memory, gpu_memory 10m  mem 97% · gpu mem 96% · swap 25% · disk 60%"
         ),
         "{page}"
     );
@@ -1605,4 +1609,126 @@ fn the_machines_row_says_when_none_reports_and_is_absent_on_an_older_server() {
     assert!(!page.contains("MACHINES"), "{page}");
     // A snapshot taken before the UI read machines has none, and draws as it did.
     assert_eq!(fixture("all-clear").machines, None);
+}
+
+/// A machine's samples, one a minute for the hour before `s` was taken, but for the
+/// minutes ago `missing` names: `load` of 8 CPUs, with `available` and `free` MiB of its
+/// 10 000 MiB of memory and of disk.
+fn hour_of_samples(
+    s: &Snapshot,
+    machine: &str,
+    load: f64,
+    (available, free): (u64, u64),
+    missing: impl Fn(i64) -> bool,
+) -> Vec<MachineSample> {
+    (0..60)
+        .rev()
+        .filter(|ago| !missing(*ago))
+        .map(|ago| MachineSample {
+            machine: machine.parse().unwrap(),
+            at: s.taken_at - SignedDuration::from_secs(ago * 60 + 5),
+            reading: MachineReading {
+                cpus: 8,
+                load,
+                cpu_pressure: None,
+                memory_total_mib: 10_000,
+                memory_available_mib: available,
+                memory_pressure: None,
+                memory_level: None,
+                swap_total_mib: 1_000,
+                swap_used_mib: 700,
+                disk_total_mib: 10_000,
+                disk_free_mib: free,
+                gpus: Vec::new(),
+            },
+        })
+        .collect()
+}
+
+/// `name`'s snapshot with three machines: `busy`, short of CPU; `full`, short of memory
+/// and disk and reporting with a gap of twelve minutes; `quiet`, silent for 24.
+fn three_machines(name: &str) -> Snapshot {
+    let mut s = fixture(name);
+    let mut all = hour_of_samples(&s, "busy", 15.2, (5_000, 5_000), |_| false);
+    all.extend(hour_of_samples(&s, "full", 2.0, (700, 600), |ago| {
+        (22..34).contains(&ago)
+    }));
+    all.extend(hour_of_samples(&s, "quiet", 4.0, (5_000, 5_000), |ago| {
+        ago < 24
+    }));
+    s.machines = Some(Answer::Answered(MachineList::of(&all)));
+    s
+}
+
+#[test]
+fn every_machine_is_on_the_screen_at_common_sizes_and_on_health_and_narrow() {
+    for name in ["needs-you", "all-clear"] {
+        let s = three_machines(name);
+        // 1820×1400 in two widths of cell, 2000×1600 and 2400×1600, then health and the
+        // narrow form.
+        for (screen, cols, rows) in [
+            (Screen::Overview, 130, 50),
+            (Screen::Overview, 182, 50),
+            (Screen::Overview, 142, 57),
+            (Screen::Overview, 171, 57),
+            (Screen::Health, 171, 57),
+            (Screen::Health, 130, 50),
+            (Screen::Narrow, 54, 57),
+        ] {
+            let page = text(&s, screen, cols, rows);
+            for said in ["MACHINES", "▲ cpu 10m", "▲ memory, disk 10m", "silent 24m"] {
+                assert!(
+                    page.contains(said),
+                    "{name} {screen:?} {cols}x{rows}: {said}\n{page}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn only_the_strained_figure_is_in_the_warn_colour() {
+    let f = frame(&three_machines("all-clear"), Screen::Health, 171, 57);
+    let warn = cell_of(&f, "▲ cpu").fg;
+    // Short of CPU: the load, not its memory or disk.
+    assert_eq!(cell_of(&f, "1.90").fg, warn);
+    assert_ne!(cell_of(&f, "mem 50%").fg, warn);
+    assert_ne!(cell_of(&f, "disk 50%").fg, warn);
+    // Short of memory and disk: those, not its low load or its swap.
+    assert_eq!(cell_of(&f, "mem 93%").fg, warn);
+    assert_eq!(cell_of(&f, "disk 94%").fg, warn);
+    assert_ne!(cell_of(&f, "0.25").fg, warn);
+    assert_ne!(cell_of(&f, "swap 70%").fg, warn);
+}
+
+#[test]
+fn a_machines_line_is_spaced_by_time_so_a_silence_shows() {
+    let page = text(&three_machines("all-clear"), Screen::Narrow, 54, 57);
+    // The chart of the machine named at the start of a row is the row under it.
+    let chart = |name: &str| -> Vec<bool> {
+        let mut lines = page
+            .lines()
+            .skip_while(|l| !l.trim().starts_with(&format!("{name}  ")));
+        let line = lines.nth(1).expect("its chart");
+        let bars: Vec<bool> = line.chars().map(|c| ('▁'..='█').contains(&c)).collect();
+        let first = bars.iter().position(|b| *b).expect("bars");
+        // To the limit's words, which end the row.
+        let end = line.chars().position(|c| c == '≤').expect("the limit") - 1;
+        bars[first..end].to_vec()
+    };
+    let gaps = |bars: &[bool]| bars.windows(2).filter(|w| w[0] && !w[1]).count();
+    assert!(chart("busy").iter().all(|b| *b), "{page}");
+    // Twelve minutes of no report are a gap, with bars on both sides.
+    let full = chart("full");
+    assert_eq!(gaps(&full), 1, "{page}");
+    assert_eq!(full.last(), Some(&true), "{page}");
+    // Silent for 24 of the 60: the chart stops well short of now.
+    let quiet = chart("quiet");
+    let drawn = quiet.iter().filter(|b| **b).count();
+    assert_eq!(quiet.last(), Some(&false), "{page}");
+    assert!(
+        drawn * 10 < quiet.len() * 7 && drawn * 2 > quiet.len(),
+        "{drawn} of {}\n{page}",
+        quiet.len()
+    );
 }

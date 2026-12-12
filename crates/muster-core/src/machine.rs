@@ -285,6 +285,9 @@ impl MachineSample {
     pub const RETENTION: SignedDuration = SignedDuration::from_hours(6);
     /// How often a reporter sends one.
     pub const EVERY: SignedDuration = SignedDuration::from_mins(1);
+    /// The closest together two samples of one machine are kept: `musterd` takes no new one
+    /// sooner than this after the last, and answers the last one instead.
+    pub const MIN_GAP: SignedDuration = SignedDuration::from_secs(30);
 }
 
 /// What a reading shows strained.
