@@ -145,6 +145,11 @@ jobs:
       # fails here, not when someone next builds the backlog.
       - name: Tools tests
         run: python3 -I -B -m unittest discover -s tools -p 'test_*.py' -v
+      # The audit rules of the notifier's load test (tests/latency/notifier.py), run on a faked
+      # stream and inboxes: the standard library and the job's own loopback, about 1.5 s. The
+      # load test itself runs by hand on the PC (docs/testing.md, "The notifier under load").
+      - name: Load test's audit tests
+        run: python3 -I -B -m unittest discover -s tests/latency -p 'test_*.py' -v
       - name: Docs
         run: cargo doc --workspace --no-deps --all-features --locked
         env:

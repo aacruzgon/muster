@@ -121,7 +121,7 @@ python3 -I tests/latency/notifier.py run --dir ~/nl --run-id r2 --rate 1 --durat
 python3 -I tests/latency/notifier.py down --dir ~/nl
 ```
 
-`test_notifier.py` beside it tests the audit's rules (`python3 -I -B -m unittest discover -s tests/latency -p 'test_*.py'`). Each run's agents and projects are named by `--run-id`, and a run removes its subscriptions and push targets at the end, so runs on one stack don't hear each other. Pick ports outside Muster's test block and the [ports table](../deploy/ci-runner/HOST-CI-BUDGET.md#ports), and run when no CI job is (the summary marks a run that overlapped one `dirty`).
+`test_notifier.py` beside it tests the audit's rules, and CI's `check` job runs it (`python3 -I -B -m unittest discover -s tests/latency -p 'test_*.py'`). Each run's agents and projects are named by `--run-id`, and a run removes its subscriptions and push targets at the end, so runs on one stack don't hear each other. Pick ports outside Muster's test block and the [ports table](../deploy/ci-runner/HOST-CI-BUDGET.md#ports), and run when no CI job is (the summary marks a run that overlapped one `dirty`).
 
 ## Fault injection
 
