@@ -395,6 +395,9 @@ pub fn assess_machine(samples: &[MachineSample], now: Timestamp) -> MachineState
 mod tests {
     use super::*;
 
+    /// What spoils one figure of a reading.
+    type Spoil = fn(&mut MachineReading);
+
     fn calm() -> MachineReading {
         MachineReading {
             cpus: 8,
@@ -427,7 +430,6 @@ mod tests {
     #[test]
     fn a_reading_with_an_impossible_figure_is_refused() {
         assert_eq!(calm().check(), Ok(()));
-        type Spoil = fn(&mut MachineReading);
         let cases: [(Spoil, MachineReadingError); 7] = [
             (|r| r.cpus = 0, MachineReadingError::NoCpus),
             (
