@@ -1827,3 +1827,71 @@ fn the_narrow_forms_list_scrolls_over_the_machines_and_vitals() {
     assert_eq!(row_of(&page, "MACHINES"), row_of(&end, "MACHINES"));
     assert_eq!(row_of(&page, "VITALS"), row_of(&end, "VITALS"));
 }
+
+/// Over many sizes, lengths and scroll positions: the list never panics, starts where
+/// it was asked to as far as its end allows, and on a pane that holds it counts exactly
+/// the strips it doesn't show, over and under them.
+#[test]
+fn the_agents_list_counts_exactly_what_it_hides_at_every_size() {
+    use muster_ui::canvas::Target;
+    for name in ["needs-you", "all-clear"] {
+        for base in [fixture(name), three_machines(name)] {
+            let machines = base.machines.is_some();
+            for extra in [0, 3, 25] {
+                let s = with_more_agents(&base, extra);
+                let total = Model::new(&s, s.taken_at, TimeZone::UTC).strips.len();
+                for cols in [40, 80, 100, 130, 149, 150, 182] {
+                    for rows in [3, 8, 20, 40, 50, 57, 120] {
+                        for from in [0, 1, u16::MAX] {
+                            let size = format!("{name} +{extra} {cols}x{rows} from {from}");
+                            let (f, page) = scrolled(&s, cols, rows, from);
+                            let list = f.agents.expect("an agents' list");
+                            assert_eq!(list.first, from.min(list.most), "{size}");
+                            let mut shown: Vec<String> = f
+                                .hot
+                                .iter()
+                                .filter_map(|(area, t)| match t {
+                                    Target::Task(id) if list.area.contains(area.as_position()) => {
+                                        Some(id.to_string())
+                                    }
+                                    _ => None,
+                                })
+                                .collect();
+                            shown.dedup();
+                            // Two columns keep two strips, even on a pane too short for
+                            // what is under them.
+                            if (100..150).contains(&cols) && rows >= 20 {
+                                assert!(shown.len() >= total.min(2), "{size}");
+                            }
+                            if rows < 40 {
+                                continue;
+                            }
+                            assert_eq!(
+                                usize::from(list.most),
+                                total - shown.len(),
+                                "{size}\n{}",
+                                page.join("\n")
+                            );
+                            let up = list.first;
+                            let down = list.most - list.first;
+                            let said = |what: String| page.iter().any(|l| l.contains(&what));
+                            assert_eq!(said(format!("↑ +{up} more")), up > 0, "{size}");
+                            assert_eq!(said(format!("↓ +{down} more")), down > 0, "{size}");
+                            assert!(!said("↑ +0".into()) && !said("↓ +0".into()), "{size}");
+                            // However long the list, what is under it stays on the screen.
+                            if machines && rows >= 50 {
+                                for under in ["MACHINES", "silent 24m", "VITALS", "write p95"] {
+                                    assert!(
+                                        said(under.into()),
+                                        "{size}: {under}\n{}",
+                                        page.join("\n")
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

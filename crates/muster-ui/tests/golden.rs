@@ -293,3 +293,13 @@ fn slower_reads(metrics: &str) -> String {
         .map(|line| halve(line).unwrap_or_else(|| line.to_owned()) + "\n")
         .collect()
 }
+
+/// A long list on panes too short for what is under it, in each form: the images cut
+/// at the foot are drawn without a panic.
+#[test]
+fn a_long_list_renders_on_short_panes() {
+    let s = with_more_agents(&three_machines("needs-you"), 20);
+    for size in [(1820, 300), (1820, 640), (2400, 500), (700, 400)] {
+        render_png(&s, &render(Screen::Overview, size, Mode::Dark)).unwrap();
+    }
+}
