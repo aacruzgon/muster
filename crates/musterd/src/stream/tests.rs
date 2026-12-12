@@ -253,14 +253,14 @@ async fn a_stream_from_the_clock_sends_nothing_from_before_it() {
     let state =
         AppState::new(Arc::clone(&mem), config()).with_clock(Arc::new(move || reader.now()));
     let mut follow = Follow::new(state, None);
-    assert!(drain(&mut follow, 0).await.is_empty());
+    assert_eq!(drain(&mut follow, 0).await, Vec::<String>::new());
     let _ = mem
         .create_task(&ctx(&clock, 6), new_task(), &rsp)
         .await
         .unwrap();
     let after = last_cursor(&mem).await;
     let sent = drain(&mut follow, 2).await;
-    assert!(!sent.is_empty());
+    assert_ne!(sent, Vec::<String>::new());
     assert!(
         sent.iter()
             .all(|cursor| Cursor::parse(cursor).unwrap().stamp == after.stamp),

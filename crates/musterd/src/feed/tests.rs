@@ -31,6 +31,8 @@ fn deliver(follower: &mut Follower, page: Vec<ChangeSet>) -> Vec<Versionstamp> {
 
 const BASE: u64 = 1_800_000_000_000;
 
+const NONE: [Versionstamp; 0] = [];
+
 /// A reading of the overlap never starts before the first read did: with no cursor, the
 /// change sets before the starting point aren't delivered, however close to it they are.
 #[test]
@@ -63,13 +65,13 @@ fn a_catch_up_goes_back_to_the_overlap_past_the_span() {
     // The next full page lies past the bound: nothing delivered, the overlap read at once.
     assert_eq!(follower.since(), next);
     let second: Vec<Versionstamp> = (101..=200).map(|i| at(BASE, 10_000 + 10 * i)).collect();
-    assert!(deliver(&mut follower, sets(second.clone())).is_empty());
+    assert_eq!(deliver(&mut follower, sets(second.clone())), NONE);
     let overlap = first.last().unwrap().saturating_sub(OVERLAP);
     assert_eq!(follower.catching_up(), Some(overlap));
     // That reading finds the first page again, all delivered, and goes on past it to the
     // second, now under the bound.
     assert_eq!(follower.since(), overlap);
-    assert!(deliver(&mut follower, sets(first)).is_empty());
+    assert_eq!(deliver(&mut follower, sets(first)), NONE);
     assert_eq!(follower.catching_up(), Some(next));
     assert_eq!(follower.since(), next);
     assert_eq!(deliver(&mut follower, sets(second.clone())), second);
