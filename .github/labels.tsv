@@ -15,12 +15,14 @@ lane: backup	0e8a16	Exports, the P7 copy, restore
 lane: ops	0e8a16	systemd, deploy, doctor, metrics
 lane: safety	0e8a16	Fault injection
 lane: rex-agent	0e8a16	rex-agent integration (one lane: one Python file)
+lane: ui	5319e7	The UI: muster-ui, palette actions, design
 phase: gate-a	f9d0c4	Gate A: the docs audit
 phase: 0	f9d0c4	Phase 0: spikes against SurrealDB 4.0.1
 phase: 1	f9d0c4	Phase 1: store, server, CLI, tests
 phase: 2	f9d0c4	Phase 2: leases, safety, backups
 phase: 3	f9d0c4	Phase 3: rex-agent integration
 phase: 4	f9d0c4	Phase 4: scale and convenience
+audit	006b75	Audit task issue (tracks a pull request's audit)
 audit: needed	fbca04	Waiting for an auditor
 audit: changes	d93f0b	Must-fix findings to address on the branch
 audit: passed	0e8a16	Audited; the audit status is set on the head

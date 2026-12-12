@@ -144,7 +144,7 @@ worker's pull request is ready (the procedure and the checklist are in
 ```sh
 muster create "Audit PR #N: <the PR's title>" --label audit --body - < checklist.md
 muster link <audit task> relates_to <the task being audited>
-gh issue create --title "Audit PR #N: <the PR's title>" --body-file issue.md   # its tracking issue
+gh issue create --title "Audit PR #N: <the PR's title>" --label audit --body-file issue.md   # plus the PR's type/lane/phase labels
 echo "GitHub #<issue>" | muster note <audit task>
 gh issue comment <issue> --body "Muster task: <audit task>"
 git fetch origin
@@ -182,7 +182,8 @@ With `--json`, the error is an RFC 9457 problem on stderr whose `code` is the ex
   (`gh issue comment N --body "Muster task: muster-M"`). Create whichever is missing when you
   create the other.
 - **An audit task gets an issue too**, titled `Audit PR #N: <title>`, linked both ways like any
-  task. GitHub has no plain `audit` label (only `audit: needed|changes|passed`, which mark the
-  pull request), so `audit` is on the Muster task only. The orchestrator closes the issue
-  when it closes the audit task ([audit tasks](#audit-tasks)).
+  task. The issue carries the plain `audit` label (distinct from `audit: needed|changes|passed`,
+  which mark the pull request) alongside the audited pull request's `type:`, `lane:` and `phase:`
+  labels. The orchestrator closes the issue when it closes the audit task
+  ([audit tasks](#audit-tasks)).
 - **Other projects may track work in Muster only**, with no issue anywhere else.
