@@ -123,15 +123,21 @@ pub enum MachineReadingError {
     /// More GPUs than [`MachineReading::MAX_GPUS`].
     #[error("at most {max} GPUs are reported", max = MachineReading::MAX_GPUS)]
     TooManyGpus,
+    /// A figure in MiB over [`MachineReading::MAX_MIB`], the API's `int64`.
+    #[error("{0} must be at most {max} MiB", max = MachineReading::MAX_MIB)]
+    TooLarge(&'static str),
 }
 
 impl MachineReading {
     /// The most GPUs one reading lists.
     pub const MAX_GPUS: usize = 16;
+    /// The largest figure in MiB: `i64::MAX`, the API's `int64` and the database's `int`.
+    pub const MAX_MIB: u64 = i64::MAX.unsigned_abs();
 
     /// Checks that every figure can be one: `cpus` at least 1, the load and pressures
     /// finite and not negative, shares at most 100 percent, no part larger than its whole,
-    /// at most [`MachineReading::MAX_GPUS`] GPUs.
+    /// no figure in MiB over [`MachineReading::MAX_MIB`], at most
+    /// [`MachineReading::MAX_GPUS`] GPUs.
     ///
     /// # Errors
     /// The first figure that can't be one.
@@ -246,6 +252,9 @@ fn within(
     whole: &'static str,
     total: u64,
 ) -> Result<(), MachineReadingError> {
+    if total > MachineReading::MAX_MIB {
+        return Err(MachineReadingError::TooLarge(whole));
+    }
     if value > total {
         return Err(MachineReadingError::PartOverWhole { part, whole });
     }
@@ -471,6 +480,26 @@ mod tests {
             spoil(&mut reading);
             assert_eq!(reading.check(), Err(want));
         }
+        // A figure the API's int64, and the database's int, can't hold: refused here, not
+        // answered as a database that is down.
+        let mut huge = calm();
+        huge.disk_total_mib = MachineReading::MAX_MIB + 1;
+        assert_eq!(
+            huge.check(),
+            Err(MachineReadingError::TooLarge("disk_total_mib"))
+        );
+        huge.disk_total_mib = MachineReading::MAX_MIB;
+        assert_eq!(huge.check(), Ok(()));
+        let mut gpu = calm();
+        gpu.gpus = vec![GpuReading {
+            busy_percent: 0,
+            memory_used_mib: 0,
+            memory_total_mib: u64::MAX,
+        }];
+        assert_eq!(
+            gpu.check(),
+            Err(MachineReadingError::TooLarge("gpus.memory_total_mib"))
+        );
         let mut gpu = calm();
         gpu.gpus = vec![GpuReading {
             busy_percent: 101,

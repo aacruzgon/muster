@@ -635,6 +635,15 @@ async fn a_report_with_a_figure_that_cant_be_one_or_an_unknown_field_is_refused(
             "swap_used_mib is larger than swap_total_mib",
         ),
         (
+            // Over the API's int64: bad input, never a database that seems down.
+            {
+                let mut b = report(1.0);
+                b["disk_total_mib"] = json!(9_223_372_036_854_775_808_u64);
+                b
+            },
+            "disk_total_mib must be at most 9223372036854775807 MiB",
+        ),
+        (
             {
                 let mut b = report(1.0);
                 b["processes"] = json!(["cargo build"]);
