@@ -1622,3 +1622,5 @@ fn read_password_refuses_empty_two_newlines_control_characters_and_unreadable_fi
         Err(PasswordFileError::Read { .. })
     ));
 }
+
+mod stop;

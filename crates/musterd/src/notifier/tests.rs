@@ -46,7 +46,7 @@ pub(crate) struct Hooked {
     /// The reads of the feed and the writes of notices, in order.
     feed_calls: Mutex<Vec<FeedCall>>,
     /// How long each read of the feed takes at least.
-    read_delay: Mutex<Duration>,
+    pub(crate) read_delay: Mutex<Duration>,
     /// When each read of the feed ended, with the change sets it returned.
     reads: Mutex<Vec<(std::time::Instant, usize)>>,
     /// When each write of notices began.
