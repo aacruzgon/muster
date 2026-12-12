@@ -362,9 +362,12 @@ fn key(s: &str) -> ProjectKey {
 
 /// What is wrong with `plan` as the plan of a project's page: anything but `SelectProject`,
 /// then `Limit`, then an optional `Filter`, then a `RecordIdScan` of `range`, one operator per
-/// line. The `Limit` is what gives the order: 4.0.1 merges a paged pipeline's morsels in the
-/// order of the serial run, and an unpaged one's as they finish
-/// (`surrealdb-core` 4.0.1, `exec/planner/placement.rs`, `merge_order`). A `Sort` means the
+/// line. The `Limit` is what gives the order: 4.0.1 never cuts a paged read of a record range
+/// into morsels, so it reads the range serially, in key order, and an unpaged one it may cut and
+/// merge as the morsels finish (`surrealdb-core` 4.0.1, `paging_replayable` in
+/// `exec/ir/phys/facts.rs`, `judge` and `merge_order` in `exec/planner/placement.rs`). The
+/// plan doesn't show that placement, so a change to it passes this check:
+/// `only_a_paged_range_keeps_its_order` in `tests/read.rs` is the check of it. A `Sort` means the
 /// read sorts the rest of the project for every page again; a `TableScan` or an `IndexScan`
 /// that it no longer reads its range, in whose key order the rows come.
 fn paged_range_scan(plan: &str, range: &str) -> Result<(), String> {

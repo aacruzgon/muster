@@ -75,10 +75,12 @@ const EXISTS: &str = "SELECT VALUE id FROM $id";
 // `ORDER BY id` (docs/testing.md, "A project's page is read in key order"): with it, 4.0.1
 // sorts the rest of the project for every page; without it, the range scan stops at the page.
 // The `LIMIT` keeps the first rows of the scan, so the page is the right rows only if the scan
-// comes in key order, and it does only because the statement pages: 4.0.1's planner merges the
-// morsels of a paged scan in key order (`MergeOrder::Serial`), and those of an unpaged one as
-// they finish (`MergeOrder::Free`, the disorder P0.1 saw). So `LIMIT $page` is always there,
-// `u32::MAX` when the filter sets no limit. `tasks` still sorts the rows it gets by id.
+// comes in key order, and it does because the statement pages: 4.0.1 never cuts a paged read of a
+// record range into morsels (a `LIMIT` over a `RecordScan` is no paging a merge replays,
+// `paging_replayable` in `exec/ir/phys/facts.rs`), so the range is read serially, in key order.
+// An unpaged range may be cut, and its morsels merged as they finish (`MergeOrder::Free`), which
+// is how a range comes back out of order. So `LIMIT $page` is always there, `u32::MAX` when the
+// filter sets no limit. `tasks` still sorts the rows it gets by id.
 // `tasks_in_project_is_a_paged_range_scan` (`status_index_tests.rs`) fails if the plan gains a
 // `Sort` or loses the range or the `Limit`.
 const TASKS_IN_PROJECT: &str = "SELECT *, record::id(id) AS key \
