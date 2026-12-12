@@ -46,7 +46,7 @@
 # run until logout and are not loaded at login. To reach the second instance from a normal
 # shell, set XDG_CONFIG_HOME=<scratch>/.config (the script itself refuses XDG_CONFIG_HOME
 # while installing); note that XDG_CONFIG_HOME also moves gh's config (keep yours with
-# GH_CONFIG_DIR=~/.config/gh) and git's global ignore (~/.config/git/ignore). Pass the
+# GH_CONFIG_DIR=~/.config/gh) and git's ~/.config/git (config, ignore, attributes). Pass the
 # same HOME and MUSTER_LABEL_PREFIX to --uninstall [--purge].
 set -euo pipefail
 
@@ -209,16 +209,18 @@ real_home() {
     printf '%s' "$home"
   fi
 }
-canonical_dir() {
+# A directory's device and inode, so the same home compares equal however it is spelled:
+# through a symlink, with `.` or `..`, or in another letter case (APFS ignores case).
+dir_id() {
   if [[ -d "$1" ]]; then
-    (cd "$1" 2>/dev/null && pwd -P) || printf '%s' "${1%/}"
+    stat -L -f '%d:%i' "$1" 2>/dev/null || printf '%s' "${1%/}"
   else
     printf '%s' "${1%/}"
   fi
 }
 REAL_HOME="$(real_home)"
 SCRATCH_HOME=0
-if [[ -n "$REAL_HOME" && "$(canonical_dir "$HOME")" != "$(canonical_dir "$REAL_HOME")" ]]; then
+if [[ -n "$REAL_HOME" && "$(dir_id "$HOME")" != "$(dir_id "$REAL_HOME")" ]]; then
   SCRATCH_HOME=1
 fi
 ((DRY_RUN)) && echo "Dry run: nothing is changed."
