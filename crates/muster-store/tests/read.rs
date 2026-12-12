@@ -667,6 +667,85 @@ fn close(p: &str, n: u32) -> String {
     )
 }
 
+/// The control of the walk test: `ord`'s range of `n` tasks, read without a `LIMIT`, holds
+/// them all but comes back out of order within 50 reads, so at this size the order the pages
+/// show is the plan's, not the luck of a small scan.
+async fn unpaged_range_disorders(server: &muster_testkit::surreal::ScratchServer, n: u32) {
+    for _ in 0..50 {
+        let res = server
+            .sql("SELECT VALUE record::id(id)[1] FROM task:['ord', 0]>..['ord', ..]")
+            .await
+            .unwrap();
+        let got: Vec<u64> = res[0]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap())
+            .collect();
+        let mut sorted = got.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, (1..=u64::from(n)).collect::<Vec<_>>());
+        if got != sorted {
+            return;
+        }
+    }
+    panic!("the unpaged range came back in order on every read");
+}
+
+/// What the walk test does to `ord` between pages, and what it knows of `ord`: the next number
+/// to create there and in the neighbours, and which of `ord`'s tasks are open.
+struct Churn {
+    next: u32,
+    neighbour: u32,
+    open: BTreeSet<u32>,
+    rng: fastrand::Rng,
+}
+
+impl Churn {
+    /// In one transaction: a task at the end of `ord` and one in each neighbour, then an open
+    /// task of `ord` closed on each side of `cursor`. Returns the number created in `ord` and
+    /// the one closed ahead of the cursor, if any.
+    async fn between_pages(
+        &mut self,
+        server: &muster_testkit::surreal::ScratchServer,
+        cursor: u32,
+    ) -> (u32, Option<u32>) {
+        let added = self.next;
+        let mut sql = create_open("ord", added);
+        self.open.insert(added);
+        self.next += 1;
+        for p in ["or", "ord2"] {
+            sql.push_str(&create_open(p, self.neighbour));
+        }
+        self.neighbour += 1;
+        let mut ahead = None;
+        for behind in [true, false] {
+            let side: Vec<u32> = if behind {
+                self.open.range(..=cursor).copied().collect()
+            } else {
+                self.open.range(cursor + 1..).copied().collect()
+            };
+            if side.is_empty() {
+                continue;
+            }
+            let n = side[self.rng.usize(..side.len())];
+            sql.push_str(&close("ord", n));
+            self.open.remove(&n);
+            if !behind {
+                ahead = Some(n);
+            }
+        }
+        server.sql(&format!("BEGIN; {sql} COMMIT;")).await.unwrap();
+        (added, ahead)
+    }
+}
+
+/// `ord`'s numbers, checking that every task is `ord`'s.
+fn ord_numbers(tasks: &[Task]) -> Vec<u32> {
+    assert!(tasks.iter().all(|t| t.id.project.as_str() == "ord"));
+    tasks.iter().map(|t| t.id.number.get()).collect()
+}
+
 /// A project's page is a range scan without `ORDER BY id`, whose order 4.0.1 gives only to a
 /// statement that pages (docs/testing.md, "A project's page is read in key order"). Here the
 /// pages, walked as `GET /v1/tasks` walks them (one more than the page, to know whether more
@@ -674,8 +753,8 @@ fn close(p: &str, n: u32) -> String {
 /// several page sizes, while between pages a task is created at the project's end and in each
 /// neighbour project (whose keys prefix one another), and an open task is closed behind the
 /// cursor and another ahead of it. The list with no limit, which binds `u32::MAX`, is in order
-/// too. The control: at this scale the same range read without a `LIMIT` comes back out of
-/// order, so the order the pages show is the plan's, not the luck of a small scan.
+/// too. The control: at this size the same range read without a `LIMIT` comes back out of
+/// order ([`unpaged_range_disorders`]).
 #[test]
 fn a_project_pages_in_id_order_while_tasks_are_created_and_closed() {
     const N: u32 = 1000;
@@ -686,43 +765,19 @@ fn a_project_pages_in_id_order_while_tasks_are_created_and_closed() {
         for p in ["ord", "or", "ord2"] {
             project(&server, p).await;
         }
-        let mut rng = fastrand::Rng::with_seed(0x0081_0244);
-        let mut creates: Vec<(&str, u32)> = (1..=N).map(|n| ("ord", n)).collect();
-        creates.extend((1..=40).flat_map(|n| [("or", n), ("ord2", n)]));
-        rng.shuffle(&mut creates);
-        // One transaction for them all: the store sees them only once they are committed.
-        let sql: String = creates.iter().map(|(p, n)| create_open(p, *n)).collect();
-        server.sql(&format!("BEGIN; {sql} COMMIT;")).await.unwrap();
-        let numbers = |tasks: &[Task]| -> Vec<u32> {
-            assert!(tasks.iter().all(|t| t.id.project.as_str() == "ord"));
-            tasks.iter().map(|t| t.id.number.get()).collect()
+        let mut churn = Churn {
+            next: N + 1,
+            neighbour: 41,
+            open: (1..=N).collect(),
+            rng: fastrand::Rng::with_seed(0x0081_0244),
         };
-
-        // The control: unpaged, the range's set is whole but its order is the morsels'.
-        let mut disordered = 0;
-        for _ in 0..50 {
-            let res = server
-                .sql("SELECT VALUE record::id(id)[1] FROM task:['ord', 0]>..['ord', ..]")
-                .await
-                .unwrap();
-            let got: Vec<u64> = res[0]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|n| n.as_u64().unwrap())
-                .collect();
-            let mut sorted = got.clone();
-            sorted.sort_unstable();
-            assert_eq!(sorted, (1..=u64::from(N)).collect::<Vec<_>>());
-            if got != sorted {
-                disordered += 1;
-                break;
-            }
-        }
-        assert_eq!(
-            disordered, 1,
-            "the unpaged range came back in order on every read"
-        );
+        let mut seeds: Vec<(&str, u32)> = (1..=N).map(|n| ("ord", n)).collect();
+        seeds.extend((1..=40).flat_map(|n| [("or", n), ("ord2", n)]));
+        churn.rng.shuffle(&mut seeds);
+        // One transaction for them all: the store sees them only once they are committed.
+        let sql: String = seeds.iter().map(|(p, n)| create_open(p, *n)).collect();
+        server.sql(&format!("BEGIN; {sql} COMMIT;")).await.unwrap();
+        unpaged_range_disorders(&server, N).await;
 
         // No limit: `LIMIT u32::MAX`, still paged, so in order on every read.
         for read in 0..6 {
@@ -733,12 +788,13 @@ fn a_project_pages_in_id_order_while_tasks_are_created_and_closed() {
                 })
                 .await
                 .unwrap();
-            assert_eq!(numbers(&all), (1..=N).collect::<Vec<_>>(), "read {read}");
+            assert_eq!(
+                ord_numbers(&all),
+                (1..=N).collect::<Vec<_>>(),
+                "read {read}"
+            );
         }
 
-        let mut next = N + 1;
-        let mut neighbour = 41;
-        let mut open: BTreeSet<u32> = (1..=N).collect();
         for (statuses, page) in [
             (vec![], 25_u32),
             (vec![], 100),
@@ -747,9 +803,8 @@ fn a_project_pages_in_id_order_while_tasks_are_created_and_closed() {
             (vec![Status::Open, Status::Closed], 500),
             (vec![], 500),
         ] {
-            let open_at_start = open.clone();
-            let mut created = BTreeSet::new();
-            let mut closed_ahead = BTreeSet::new();
+            // Open from the start or added during the walk, less those closed ahead of it.
+            let mut open_or_added = churn.open.clone();
             let mut walked: Vec<u32> = Vec::new();
             let mut after: Option<TaskId> = None;
             let mut pages = 0;
@@ -767,36 +822,17 @@ fn a_project_pages_in_id_order_while_tasks_are_created_and_closed() {
                 pages += 1;
                 let more = got.len() > page as usize;
                 got.truncate(page as usize);
-                walked.extend(numbers(&got));
+                walked.extend(ord_numbers(&got));
                 if !more {
                     break;
                 }
                 after = got.last().map(|t| t.id.clone());
                 let cursor = after.as_ref().unwrap().number.get();
-                // Between pages, in one transaction: a task at the end of the project and one in
-                // each neighbour, then an open task closed on each side of the cursor.
-                let mut sql = create_open("ord", next);
-                open.insert(next);
-                created.insert(next);
-                next += 1;
-                for p in ["or", "ord2"] {
-                    sql.push_str(&create_open(p, neighbour));
+                let (added, closed_ahead) = churn.between_pages(&server, cursor).await;
+                open_or_added.insert(added);
+                if let Some(n) = closed_ahead {
+                    open_or_added.remove(&n);
                 }
-                neighbour += 1;
-                let behind: Vec<u32> = open.range(..=cursor).copied().collect();
-                let ahead: Vec<u32> = open.range(cursor + 1..).copied().collect();
-                for (side, closed) in [(behind, None), (ahead, Some(&mut closed_ahead))] {
-                    if side.is_empty() {
-                        continue;
-                    }
-                    let n = side[rng.usize(..side.len())];
-                    sql.push_str(&close("ord", n));
-                    open.remove(&n);
-                    if let Some(closed) = closed {
-                        closed.insert(n);
-                    }
-                }
-                server.sql(&format!("BEGIN; {sql} COMMIT;")).await.unwrap();
             }
             let context = format!("{statuses:?}, page {page}, {pages} pages");
             assert!(pages > 2, "{context}");
@@ -807,13 +843,9 @@ fn a_project_pages_in_id_order_while_tasks_are_created_and_closed() {
             // Every task once: without a status, each that exists; with `open`, each open when
             // the walk reached it, which leaves out only those closed ahead of the cursor.
             let want: Vec<u32> = if statuses.is_empty() || statuses.contains(&Status::Closed) {
-                (1..next).collect()
+                (1..churn.next).collect()
             } else {
-                open_at_start
-                    .union(&created)
-                    .filter(|n| !closed_ahead.contains(n))
-                    .copied()
-                    .collect()
+                open_or_added.into_iter().collect()
             };
             assert_eq!(walked, want, "{context}");
         }

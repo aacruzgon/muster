@@ -383,6 +383,36 @@ fn paged_range_scan(plan: &str, range: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// What `TASKS_IN_PROJECT` answers in `first` after `from`, as numbers: the same filter over
+/// the table, read as root with `ORDER BY id`, as the query read before it was a range.
+async fn ordered_reference(
+    server: &ScratchServer,
+    from: i64,
+    statuses: &[String],
+    labels: &[String],
+    claimed_by: Option<&str>,
+    page: i64,
+) -> Vec<i64> {
+    let claimer = claimed_by.map_or("NONE OR true".to_owned(), |a| format!("'{a}'"));
+    let mut want: Vec<i64> = server
+        .sql(&format!(
+            "SELECT VALUE record::id(id)[1] FROM task \
+             WHERE project = project:first AND record::id(id)[1] > {from} \
+             AND ({} OR status IN {statuses:?}) AND labels CONTAINSALL {labels:?} \
+             AND (claim.agent = {claimer}) ORDER BY id",
+            statuses.is_empty(),
+        ))
+        .await
+        .unwrap()[0]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n.as_i64().unwrap())
+        .collect();
+    want.truncate(usize::try_from(page).unwrap());
+    want
+}
+
 /// A project's page of `tasks` is the one task query without `ORDER BY id` (docs/testing.md,
 /// "A project's page is read in key order"), so its plan is pinned: for every binding `tasks`
 /// gives it (a cursor at the start, inside the project and past its end; statuses, labels and a
@@ -431,26 +461,10 @@ fn tasks_in_project_is_a_paged_range_scan() {
                                 .iter()
                                 .map(|row| row["key"][1].as_i64().unwrap())
                                 .collect();
-                            let mut want: Vec<i64> = server
-                                .sql(&format!(
-                                    "SELECT VALUE record::id(id)[1] FROM task \
-                                     WHERE project = project:first AND record::id(id)[1] > {from} \
-                                     AND ({} OR status IN {statuses:?}) \
-                                     AND labels CONTAINSALL {labels:?} \
-                                     AND (claim.agent = {}) ORDER BY id LIMIT {page}",
-                                    statuses.is_empty(),
-                                    claimed_by.map_or("NONE OR true".to_owned(), |a| {
-                                        format!("'{a}'")
-                                    }),
-                                ))
-                                .await
-                                .unwrap()[0]
-                                .as_array()
-                                .unwrap()
-                                .iter()
-                                .map(|n| n.as_i64().unwrap())
-                                .collect();
-                            want.truncate(usize::try_from(page).unwrap());
+                            let want = ordered_reference(
+                                &server, from, &statuses, &labels, claimed_by, page,
+                            )
+                            .await;
                             assert_eq!(got, want, "{context}");
                             checked += usize::from(!got.is_empty());
                         }
