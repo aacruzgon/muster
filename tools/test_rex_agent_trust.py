@@ -801,6 +801,47 @@ class PaneGraceTest(DeliverBase):
         self.assertEqual(len(self.pushed), 1)
         self.assertIn("[from orch] never taken", self.pushed[0])
 
+    def test_a_status_right_after_revive_keeps_an_idle_workers_claim(self):
+        # A done worker holding a task, revived: its claim isn't released as a dead worker's.
+        d, meta = self.make_run("g6")
+        self.ra.set_status(d, "done")
+        released, kept = [], []
+        sleep, _ = self.revived_later(d, meta)
+        with self.patches(sleep), \
+                mock.patch.object(self.ra, "live_claim", lambda dd: {"task": "t-1"}), \
+                mock.patch.object(self.ra, "muster_release_dead",
+                                  lambda n, dd, by: released.append(n) or True), \
+                mock.patch.object(self.ra, "ensure_lease_keeper",
+                                  lambda dd, n: kept.append(n)):
+            st = self.ra.snapshot("g6")
+        self.assertEqual(released, [])
+        self.assertEqual(kept, ["g6"])
+        self.assertEqual(st["state"], "done")
+
+    def test_a_send_right_after_revive_goes_to_the_new_pane(self):
+        # An agy worker's --paste goes to the pane `resume` recorded, never the old, dead one
+        # (a Claude worker's is refused until its first prompt after the resume).
+        d, meta = self.make_run("g7", agent="agy")
+        self.ra.set_status(d, "done")
+        pasted = []
+        sleep, _ = self.revived_later(d, meta)
+        with self.patches(sleep), \
+                mock.patch.object(self.ra, "paste_into_pane",
+                                  lambda m, t: pasted.append((m["block"], t))), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.ra.cmd_send(argparse.Namespace(name="g7", text="hi", paste=True))
+        self.assertEqual(pasted, [("block:new", "hi")])
+        self.assertEqual(self.ra.load_status(d)["state"], "working")
+
+    def test_a_send_to_a_pane_gone_past_the_grace_period_ends_the_worker(self):
+        d, _ = self.make_run("g8")
+        self.ra.set_status(d, "working")
+        with self.patches(), mock.patch.object(self.ra, "PANE_GRACE", 0.1), \
+                contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                self.ra.cmd_send(argparse.Namespace(name="g8", text="hi", paste=True))
+        self.assertEqual(self.ra.load_status(d)["state"], "exited")
+
     def test_the_grace_period_is_about_two_seconds_and_a_live_pane_skips_it(self):
         self.assertTrue(1 <= self.ra.PANE_GRACE <= 3)
         d, meta = self.make_run("g4", block="block:new")
@@ -895,6 +936,28 @@ class AgyGitTest(Base):
                                   seen.append((list(read_only), list(writable))) or "/s"):
             self.ra.revive_command("g4", d, meta)
         self.assertEqual(seen, [(["/r/.git"], ["/r/.git/objects"])])
+
+        class Written(Exception):
+            pass
+
+        def settings(dd, folders, read_only=(), writable=()):
+            seen.append((list(read_only), list(writable)))
+            raise Written  # spawn has what it needs: stop before it starts a pane
+
+        a = argparse.Namespace(role=None, orchestrator=None, no_push=True, worktree=False,
+                               permission_mode=None, agy_arg=None)
+        d5 = self.ra.run_dir("g5")
+        with mock.patch.object(self.ra, "git_paths", lambda cwd: ["/r/.git"]), \
+                mock.patch.object(self.ra, "git_write_paths", lambda cwd: ["/r/.git/refs"]), \
+                mock.patch.object(self.ra, "own_claude_session", lambda: None), \
+                mock.patch.object(self.ra, "own_agy_session", lambda: None), \
+                mock.patch.object(self.ra, "share_root", lambda: self.tmp.name), \
+                mock.patch.object(self.ra, "write_agy_hooks", lambda *a, **k: "/h"), \
+                mock.patch.object(self.ra, "write_agy_settings", settings):
+            with self.assertRaises(Written):
+                self.ra._spawn(a, "session:s", "g5", d5, "brief", "/w", "agy", None, None,
+                               None, None, None, None, time.time())
+        self.assertEqual(seen[1:], [(["/r/.git"], ["/r/.git/refs"])])
 
 
 if __name__ == "__main__":
