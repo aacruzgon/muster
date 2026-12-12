@@ -600,17 +600,20 @@ def pane_gone(d, meta, grace=None):
     A pane that looks gone gets PANE_GRACE seconds, re-reading meta.json: just after `revive`
     (or a Rex restart) meta.json still names the old, dead pane until the new tab's `rex-agent
     resume` records its own (0.1-0.3 s), and a tell or status then mustn't end the worker and
-    report its held messages as undelivered (#242). No pane recorded: not gone."""
+    report its held messages as undelivered (#242). A new pane is checked until the period
+    ends, not once: its first check may fail while Rex is slow to answer. No pane recorded: not
+    gone."""
     if not meta.get("block") or pane_alive(meta):
         return False, meta
+    first = meta.get("block")
     deadline = time.time() + (PANE_GRACE if grace is None else grace)
     while time.time() < deadline:
         time.sleep(0.2)
         fresh = read_json(os.path.join(d, "meta.json"), {}) or {}
         if fresh.get("block") and fresh.get("block") != meta.get("block"):
             meta = fresh
-            if pane_alive(meta):
-                return False, meta
+        if meta.get("block") != first and pane_alive(meta):
+            return False, meta
     return True, meta
 
 

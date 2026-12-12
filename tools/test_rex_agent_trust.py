@@ -842,6 +842,22 @@ class PaneGraceTest(DeliverBase):
                 self.ra.cmd_send(argparse.Namespace(name="g8", text="hi", paste=True))
         self.assertEqual(self.ra.load_status(d)["state"], "exited")
 
+    def test_a_new_pane_not_up_at_its_first_check_is_checked_again(self):
+        # `resume` has recorded the new pane, but its first check fails (Rex slow to answer):
+        # it is checked again until the grace period ends, not given up on.
+        d, meta = self.make_run("g9", block="block:dead")
+        sleep, _ = self.revived_later(d, meta)
+        checks = []
+
+        def alive(m):
+            checks.append(m["block"])
+            return m["block"] == "block:new" and checks.count("block:new") > 1
+        with self.patches(sleep), mock.patch.object(self.ra, "pane_alive", alive):
+            gone, got = self.ra.pane_gone(d, meta)
+        self.assertFalse(gone)
+        self.assertEqual(got["block"], "block:new")
+        self.assertEqual(checks, ["block:dead", "block:new", "block:new"])
+
     def test_the_grace_period_is_about_two_seconds_and_a_live_pane_skips_it(self):
         self.assertTrue(1 <= self.ra.PANE_GRACE <= 3)
         d, meta = self.make_run("g4", block="block:new")
