@@ -6,6 +6,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import unittest
 from unittest import mock
@@ -19,6 +20,11 @@ _loader.exec_module(ra)
 
 def done(code, out="", err=""):
     return subprocess.CompletedProcess([], code, out, err)
+
+
+def gh(out, code=0):
+    """What `gh pr view N --json headRefName,isCrossRepository` printed."""
+    return subprocess.CompletedProcess([], code, out if isinstance(out, str) else json.dumps(out), "")
 
 
 def facts_from(p):
@@ -49,7 +55,8 @@ class WorktreePrompt(unittest.TestCase):
         self.assertEqual(facts_from(done(0, body)), ({"ops", "audit"}, TITLE))
 
     def test_unreadable_task_gives_no_facts_and_so_the_plain_prompt(self):
-        for p in (done(1, "", "boom"), done(0, "not json"), done(0, "{}"), done(0, "[]"),
+        body = json.dumps({"task": {"id": "muster-80", "title": TITLE, "labels": ["audit"]}})
+        for p in (done(1, "", "boom"), done(1, body, "boom"), done(0, "not json"), done(0, "{}"), done(0, "[]"),
                   done(0, json.dumps({"task": {"labels": None, "title": 5}})),
                   done(0, json.dumps({"task": {"labels": "audit", "title": TITLE}})),
                   done(6, "", "can't run muster")):
@@ -77,9 +84,12 @@ class AuditBranch(unittest.TestCase):
             self.assertIsNone(self.grant(title=t), t)
 
     def test_a_base_that_is_not_origin_branch_grants_nothing(self):
+        # Even with gh naming what a laxer pattern would take from the base as the head.
         for b in ("HEAD", "main", "", None, "origin/", "origin/-x", "upstream/agent/x",
                   "origin/a b", "origin/a\nb", "origin/a;rm", "origin/a`b`"):
-            self.assertIsNone(self.grant(base=b), b)
+            tail = (b or "").split("/", 1)[-1]
+            for head in {tail, re.match(r"[A-Za-z0-9._/-]*", tail).group(0)}:
+                self.assertIsNone(self.grant(base=b, pr_head=head), (b, head))
 
     def test_a_base_that_is_not_the_prs_head_branch_grants_nothing(self):
         self.assertIsNone(self.grant(base="origin/main"))
@@ -87,22 +97,34 @@ class AuditBranch(unittest.TestCase):
         self.assertIsNone(self.grant(pr_head=""))
 
     def test_gh_failing_or_missing_grants_nothing(self):
-        for result in (subprocess.CompletedProcess([], 1, "", "no auth"),
-                       subprocess.CompletedProcess([], 0, "\n", ""),
-                       subprocess.CompletedProcess([], 0, "agent/other\n", "")):
+        same = {"headRefName": "agent/x", "isCrossRepository": False}
+        for result in (gh("", 1), gh(same, 1), gh("\n"), gh("agent/x\n"), gh("not json"),
+                       gh([]), gh({}), gh({"headRefName": "agent/x"}),
+                       gh({"headRefName": None, "isCrossRepository": False}),
+                       gh({"headRefName": "agent/other", "isCrossRepository": False})):
             with mock.patch.object(ra.subprocess, "run", return_value=result):
-                self.assertIsNone(ra.audit_branch({"audit"}, TITLE, "origin/agent/x", "."))
+                self.assertIsNone(ra.audit_branch({"audit"}, TITLE, "origin/agent/x", "."),
+                                  result.stdout)
         for err in (OSError("no gh"), subprocess.TimeoutExpired("gh", 30)):
             with mock.patch.object(ra.subprocess, "run", side_effect=err):
                 self.assertIsNone(ra.audit_branch({"audit"}, TITLE, "origin/agent/x", "."))
 
+    def test_a_fork_s_branch_of_the_same_name_grants_nothing(self):
+        # The push goes to origin: a fork's agent/x isn't origin's agent/x.
+        for cross in (True, None, "false"):
+            fork = gh({"headRefName": "agent/x", "isCrossRepository": cross})
+            with mock.patch.object(ra.subprocess, "run", return_value=fork):
+                self.assertIsNone(ra.audit_branch({"audit"}, TITLE, "origin/agent/x", "."), cross)
+
     def test_gh_is_asked_for_the_title_s_pr_and_its_answer_must_match(self):
-        ok = subprocess.CompletedProcess([], 0, "agent/x\n", "")
+        ok = gh({"headRefName": "agent/x", "isCrossRepository": False})
         with mock.patch.object(ra.subprocess, "run", return_value=ok) as run:
             self.assertEqual(ra.audit_branch({"audit"}, TITLE, "origin/agent/x", "/r"), "agent/x")
         argv = run.call_args[0][0]
-        self.assertEqual(argv[:4], ["gh", "pr", "view", "253"])
+        self.assertEqual(argv, ["gh", "pr", "view", "253", "--json",
+                                "headRefName,isCrossRepository"])
         self.assertEqual(run.call_args[1]["cwd"], "/r")
+        self.assertEqual(run.call_args[1]["timeout"], 30)
 
 
 class BriefCloseLine(unittest.TestCase):
