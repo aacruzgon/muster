@@ -321,9 +321,10 @@ rex-agent spawn --next --project muster --name m-next -w --role build
 - **The brief** is `muster show ID --brief` (`muster_core::Brief`): title, priority, body,
   acceptance criteria, file hints, parent and what it blocks, the last 5 notes (fenced, marked as
   data), and how to finish (`muster close "$MUSTER_TASK" --report -` once the criteria pass,
-  `muster block "$MUSTER_TASK" --on person --reason ...`). A CLI older than `--brief` gets the
-  same text from rex-agent's own copy of the template (`render_brief`, built from `show --json
-  --notes`). The positional brief, if given, is appended under "## From the orchestrator".
+  unless the repository's rules say to leave the task open; `muster block "$MUSTER_TASK" --on
+  person --reason ...`). A CLI older than `--brief` gets the same text from rex-agent's own copy
+  of the template (`render_brief`, built from `show --json --notes`). The positional brief, if
+  given, is appended under "## From the orchestrator".
 - **Who the worker is (K12, R5, #205):** every worker runs with `MUSTER_AGENT_KIND` (`claude`,
   `codex` or `agy`), `MUSTER_LAUNCHER=rex-agent` and `MUSTER_RUN=<name>`, and so does every
   `muster` call rex-agent makes as it (the claim, renewals, hooks, the keeper), never the spawning
