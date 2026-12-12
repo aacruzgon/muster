@@ -77,10 +77,10 @@ Then with Claude Code. With `--next` the task isn't known until it is claimed, s
 ```sh
 muster create "Write goodbye.txt" --project demo --body "Create goodbye.txt saying goodbye."
 muster run --next --project demo --agent claude-1 -- \
-  sh -c 'claude -p "$(muster show --brief "$MUSTER_TASK")"'
+  sh -c 'claude "$(muster show --brief "$MUSTER_TASK")"'
 ```
 
-Leave out `-p` to work with Claude interactively in the terminal instead. When Claude closes the task itself, `muster run` sees that and exits with Claude's status. If it exits before closing, the task is released with a note and goes back to ready; add `--close-on-success` to close it whenever Claude exits 0. If `muster run` itself dies, the task returns to ready when its 15-minute lease runs out.
+Claude works in the terminal as usual, and asks before it writes a file or runs `muster`. For a run with nobody at the terminal, use `claude -p` with a `--permission-mode` or `--allowedTools` that lets it do both: with `-p` alone, Claude Code refuses every action that would need your approval and that your settings don't already allow, so it can neither do the task nor close it. When Claude closes the task itself, `muster run` sees that and exits with Claude's status. If it exits before closing, the task is released with a note and goes back to ready; add `--close-on-success` to close it whenever Claude exits 0. If `muster run` itself dies, the task returns to ready when its 15-minute lease runs out.
 
 **Codex** usually runs sandboxed with no network, so it can't call `muster` itself; let `muster run` act for it and take Codex's last message as the report ([Codex without Rex](without-rex.md#codex-without-rex)):
 
@@ -172,22 +172,22 @@ bash deploy/install-local-mac.sh --uninstall --purge   # also deletes the databa
 To run a throwaway or second local instance beside an existing `~/.config/muster` client, install into a scratch `HOME` with labels and ports nothing else uses:
 
 ```sh
-SCRATCH=/tmp/muster-test
-mkdir -p "$SCRATCH"
+SCRATCH="$HOME/.muster-test"
+mkdir -m 700 -p "$SCRATCH"
 HOME="$SCRATCH" MUSTER_LABEL_PREFIX=dev.muster.test \
   MUSTER_PORT=7471 MUSTER_SURREAL_PORT=8471 \
   bash deploy/install-local-mac.sh --machine test-mac
 ```
 
-- **Building:** the script keeps `RUSTUP_HOME` and `CARGO_HOME` from your real home when building inside a scratch `HOME`, or you can build first under your real `HOME` and pass `--bin-dir target/release`.
-- **Login:** LaunchAgents written to `<scratch>/Library/LaunchAgents` run while bootstrapped, until logout; macOS does not load them at login.
+- **Building:** the script keeps `RUSTUP_HOME` and `CARGO_HOME` from your real home when building inside a scratch `HOME`, or you can build first under your real `HOME` and pass `--bin-dir target/release`. Anything else the build reads from `HOME`, such as a `rustc` wrapper (`sccache`) set in `~/.cargo/config.toml`, keeps its cache in the scratch `HOME`, and may leave a daemon running there that `--uninstall` doesn't stop; `--bin-dir` avoids both.
+- **Login:** LaunchAgents written to `<scratch>/Library/LaunchAgents` run while bootstrapped, until logout; macOS does not load them at login. After a new login, run the same install command again to start it.
 - **Reaching it from clients:** the script refuses `XDG_CONFIG_HOME` during installation, so clients outside the scratch `HOME` point at the second instance with `XDG_CONFIG_HOME="$SCRATCH/.config"` (and `"$SCRATCH/.local/bin/muster"` if you want that install's binary):
 
   ```sh
   XDG_CONFIG_HOME="$SCRATCH/.config" "$SCRATCH/.local/bin/muster" status
   ```
 
-  Setting `XDG_CONFIG_HOME` also moves other XDG-aware tools' configuration. In particular, `gh` stops finding `~/.config/gh` (set `GH_CONFIG_DIR=~/.config/gh`) and `git` stops reading `~/.config/git/ignore` (set `core.excludesFile` in `~/.gitconfig` if you rely on it).
+  Setting `XDG_CONFIG_HOME` also moves other XDG-aware tools' configuration. In particular, `gh` stops finding `~/.config/gh` (set `GH_CONFIG_DIR=~/.config/gh`) and `git` stops reading `~/.config/git/` (its `config`, `ignore` and `attributes`: if you keep settings there, move them to `~/.gitconfig`, or set `core.excludesFile` and `core.attributesFile` there).
 - **Stopping and removing it:** pass the same `HOME` and `MUSTER_LABEL_PREFIX` to `--uninstall` (or `--uninstall --purge`):
 
   ```sh
