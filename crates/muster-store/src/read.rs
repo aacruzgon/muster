@@ -396,6 +396,19 @@ pub(crate) async fn task(store: &SurrealStore, id: &TaskId) -> StoreResult<Task>
         .await
 }
 
+/// The queries that read tasks across projects: one per status given (each seeks
+/// `task_status_first`), or the one that reads every status. The index test explains exactly
+/// these, so `tasks` cannot go back to the table scan unseen.
+fn everywhere_stmts(statuses: &[String]) -> Vec<Stmt> {
+    if statuses.is_empty() {
+        return vec![Stmt::new(TASKS_EVERYWHERE)];
+    }
+    statuses
+        .iter()
+        .map(|status| Stmt::new(TASKS_EVERYWHERE_WITH_STATUS).bind(STATUS, status.clone()))
+        .collect()
+}
+
 /// [`crate::Store::tasks`]: the tasks a filter keeps, in id order.
 pub(crate) async fn tasks(store: &SurrealStore, filter: &TaskFilter) -> StoreResult<Vec<Task>> {
     let statuses: Vec<String> = filter.statuses.iter().map(ToString::to_string).collect();
@@ -415,13 +428,7 @@ pub(crate) async fn tasks(store: &SurrealStore, filter: &TaskFilter) -> StoreRes
                                 .bind(STATUSES, statuses.clone()),
                         ]
                     }
-                    None if statuses.is_empty() => vec![Stmt::new(TASKS_EVERYWHERE)],
-                    None => statuses
-                        .iter()
-                        .map(|status| {
-                            Stmt::new(TASKS_EVERYWHERE_WITH_STATUS).bind(STATUS, status.clone())
-                        })
-                        .collect(),
+                    None => everywhere_stmts(statuses),
                 };
                 let mut tasks = Vec::new();
                 for stmt in stmts {

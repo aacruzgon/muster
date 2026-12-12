@@ -166,7 +166,8 @@ fn cases() -> Vec<Case> {
         }
         cases.push(Case {
             name: "tasks everywhere",
-            stmt: Stmt::new(TASKS_EVERYWHERE)
+            stmt: everywhere_stmts(&[])
+                .remove(0)
                 .bind(LABELS, labels.clone())
                 .bind(CLAIMED_BY, Option::<String>::None),
             rows: all * 2,
@@ -197,8 +198,8 @@ fn cases() -> Vec<Case> {
                 .count();
             cases.push(Case {
                 name: "tasks everywhere with a status",
-                stmt: Stmt::new(TASKS_EVERYWHERE_WITH_STATUS)
-                    .bind(STATUS, status.to_owned())
+                stmt: everywhere_stmts(&[status.to_owned()])
+                    .remove(0)
                     .bind(LABELS, labels.clone())
                     .bind(CLAIMED_BY, Option::<String>::None),
                 rows: per_project * 2,
