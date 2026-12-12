@@ -192,12 +192,19 @@ other and the orchestrator.
   (`<repo>/.git/worktrees/<name>`, `<repo>/.git/objects`, `refs`, `logs`; never the repo's hooks
   or config), and `network_access`, and `.codex/.gitignore` (`*`) so neither file shows in
   `git status`. Other sessions' sandboxes don't change, and the worker can't edit the file (its
-  sandbox keeps `.codex/` read-only). `resume` writes it again, drops an `--add-dir` from an
+  sandbox keeps `.codex/` read-only). Codex reads the file only when the main repository is
+  trusted in Codex (a worktree takes its repository's trust); otherwise it is ignored without a
+  word and the worker can't write its share folder or commit. **The limit:** the worktree's git
+  dir is writable, so a worker could repoint its `commondir` at a git dir of its own, whose
+  `config` (a `core.fsmonitor`, say) then runs outside any sandbox at the next `git` command in
+  that worktree, `rex-agent close`'s `git worktree remove` included. The same holds for an `agy`
+  worker (#270). `resume` writes it again, drops an `--add-dir` from an
   older launch, and, on the daemon, leaves out `-a`, `-s`, `--approve-for-me` and `-c`
   sandbox/approval/permission keys: `codex resume --remote` quits on any of them ("Permission
   overrides are not supported when resuming a remote task"), and the thread keeps its approval
   policy and sandbox, with the folders and network from the file. A worktree with a `.codex/`
-  folder of its own is left alone (logged in `events.log`): its share folder is then read-only
+  folder of its own (other files, a `config.toml` or `.gitignore` rex-agent didn't write, or a
+  link) is left alone (logged in `events.log`): its share folder is then read-only
   and it names files in its final message.
   Without a worktree the worker gets `--add-dir <share>` when it runs in-process
   (`--no-daemon`), else a read-only share folder; a worker outside a worktree can't commit, and
