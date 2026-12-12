@@ -49,6 +49,7 @@ mod claims;
 mod export;
 mod later;
 mod links;
+mod machines;
 mod meta;
 mod notices;
 mod projects;
@@ -111,6 +112,8 @@ fn handler<S: Store + 'static>(op: &Operation) -> MethodRouter<AppState<S>> {
         "setPush" => bind(op.method, notices::set_push::<S>),
         "clearPush" => bind(op.method, notices::clear_push::<S>),
         "listAgents" => bind(op.method, agents::list::<S>),
+        "reportMachine" => bind(op.method, machines::report::<S>),
+        "listMachines" => bind(op.method, machines::list::<S>),
         "importTasks" => bind(op.method, later::import),
         "exportTasks" => bind(op.method, export::export::<S>),
         "serverStatus" => bind(op.method, meta::status::<S>),

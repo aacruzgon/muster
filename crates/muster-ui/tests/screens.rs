@@ -1477,3 +1477,132 @@ fn the_first_responder_and_idle_workers_come_from_the_agents_list() {
     assert!(page.contains("idle workers n/a · server too old"), "{page}");
     assert!(page.contains("1st responder n/a"), "{page}");
 }
+
+/// `machine`'s samples a minute apart up to `s`'s moment, each at `load` on 8 CPUs.
+fn machine_samples(
+    s: &Snapshot,
+    machine: &str,
+    minutes: i64,
+    load: f64,
+) -> muster_api::MachineView {
+    let samples = (0..minutes)
+        .rev()
+        .map(|ago| muster_api::MachineSampleView {
+            at: s.taken_at - jiff::SignedDuration::from_mins(ago),
+            cpus: 8,
+            load,
+            cpu_pressure: None,
+            memory_total_mib: 16_384,
+            memory_available_mib: 4_096,
+            memory_pressure: None,
+            memory_level: None,
+            swap_total_mib: 2_048,
+            swap_used_mib: 512,
+            disk_total_mib: 1_000,
+            disk_free_mib: 400,
+            gpus: Vec::new(),
+        })
+        .collect();
+    muster_api::MachineView {
+        machine: machine.parse().unwrap(),
+        samples,
+    }
+}
+
+fn with_machines(machines: Vec<muster_api::MachineView>) -> Snapshot {
+    let mut s = fixture("all-clear");
+    s.machines = Some(muster_ui::snapshot::Answer::Answered(
+        muster_api::MachineList { machines },
+    ));
+    s
+}
+
+#[test]
+fn the_machines_row_names_each_machine_its_load_and_a_sustained_strain() {
+    let base = fixture("all-clear");
+    let s = with_machines(vec![
+        machine_samples(&base, "debian", 12, 14.0),
+        machine_samples(&base, "mac", 12, 2.0),
+    ]);
+    let m = Model::new(&s, s.taken_at, TimeZone::UTC);
+    let muster_ui::model::Yours::Known(rows) = &m.machines else {
+        panic!("{:?}", m.machines);
+    };
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        rows[0].state,
+        muster_core::MachineState::Pressed(vec![muster_core::Strain::Cpu])
+    );
+    assert_eq!(rows[1].state, muster_core::MachineState::Calm);
+    assert!((rows[0].load[0] - 1.75).abs() < 1e-9, "{:?}", rows[0].load);
+    assert!((rows[1].memory_used() - 0.75).abs() < 1e-9);
+    assert!((rows[1].disk_used() - 0.6).abs() < 1e-9);
+
+    let page = text(&s, Screen::Overview, 182, 140);
+    assert!(page.contains("MACHINES load per CPU · last hour"), "{page}");
+    assert!(
+        page.contains("debian  ▲ cpu 10m  mem 75% · swap 25% · disk 60%"),
+        "{page}"
+    );
+    assert!(page.contains("1.75 / CPU"), "{page}");
+    assert!(
+        page.contains("mac  mem 75% · swap 25% · disk 60%"),
+        "{page}"
+    );
+    assert!(page.contains("0.25 / CPU"), "{page}");
+}
+
+/// On a narrow column the figures are cut, never the strain: it comes first.
+#[test]
+fn a_machines_strain_outlasts_its_figures_as_the_column_narrows() {
+    let base = fixture("all-clear");
+    let mut debian = machine_samples(&base, "debian", 12, 14.0);
+    for sample in &mut debian.samples {
+        sample.memory_available_mib = 512;
+        sample.gpus = vec![muster_api::GpuView {
+            busy_percent: 97,
+            memory_used_mib: 7_900,
+            memory_total_mib: 8_192,
+        }];
+    }
+    let s = with_machines(vec![debian]);
+    // The machines row is on the wide form, from 150 columns; the figures are cut
+    // somewhere on the way down.
+    let mut cut = false;
+    for cols in (150..=240).step_by(5) {
+        let page = text(&s, Screen::Overview, cols, 140);
+        let line = page
+            .lines()
+            .find(|l| l.contains("debian  "))
+            .unwrap_or_else(|| panic!("{cols}: {page}"));
+        assert!(
+            line.contains("debian  ▲ cpu, memory, gpu_memory 10m  mem "),
+            "{cols}: {line}"
+        );
+        cut |= !line.contains("gpu 97%");
+    }
+    assert!(cut, "the figures were never cut");
+    let page = text(&s, Screen::Overview, 240, 140);
+    assert!(
+        page.contains(
+            "debian  ▲ cpu, memory, gpu_memory 10m  mem 97% · swap 25% · disk 60% · gpu 97%"
+        ),
+        "{page}"
+    );
+}
+
+#[test]
+fn the_machines_row_says_when_none_reports_and_is_absent_on_an_older_server() {
+    let s = with_machines(Vec::new());
+    let page = text(&s, Screen::Overview, 182, 140);
+    assert!(
+        page.contains("no machine reports its load · muster host report --every 1m"),
+        "{page}"
+    );
+    let mut old = fixture("all-clear");
+    old.machines = Some(muster_ui::snapshot::Answer::TooOld);
+    let page = text(&old, Screen::Overview, 182, 140);
+    assert!(!page.contains("MACHINES"), "{page}");
+    // A snapshot taken before the UI read machines has none, and draws as it did.
+    assert_eq!(fixture("all-clear").machines, None);
+}

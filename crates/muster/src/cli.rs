@@ -135,6 +135,9 @@ pub enum Command {
     /// Manage projects and the repo-to-project mapping.
     #[command(subcommand)]
     Project(ProjectCommand),
+    /// This machine's load, reported to the server, and every machine's.
+    #[command(subcommand)]
+    Host(HostCommand),
     /// Import tasks from JSONL.
     Import(ImportArgs),
     /// Export tasks as JSONL.
@@ -542,6 +545,34 @@ pub enum ProjectCommand {
         /// Map this checkout's path on this machine instead of its remote.
         #[arg(long)]
         path: bool,
+    },
+}
+
+/// `muster host`.
+#[derive(Debug, Subcommand)]
+pub enum HostCommand {
+    /// Send this machine's CPU, memory, swap, disk and GPU figures (numbers only), as
+    /// `<machine>:muster-host` unless `--agent` names another.
+    Report {
+        /// Report again after each interval, from `10s` to `1h`, such as `1m`, until
+        /// stopped; a failed report is told on stderr and tried at the next.
+        #[arg(long, value_parser = crate::commands::host::every_from)]
+        every: Option<jiff::SignedDuration>,
+        /// Report the free space of the filesystem holding this path; the home
+        /// directory's when absent.
+        #[arg(long, value_name = "PATH", conflicts_with = "reading")]
+        disk: Option<PathBuf>,
+        /// Send this reading instead of reading this machine: a JSON `MachineReport`
+        /// (`muster schema host-report` shows the answer's), from a file or `-` for
+        /// standard input. For a reporter of your own.
+        #[arg(long, value_name = "FILE|-", conflicts_with = "every")]
+        reading: Option<String>,
+    },
+    /// Every machine's samples of the last six hours, newest figures first on each line.
+    List {
+        /// Only samples the server received at or after this instant, RFC 3339.
+        #[arg(long)]
+        since: Option<jiff::Timestamp>,
     },
 }
 

@@ -11,8 +11,9 @@ use utoipa::openapi::{KnownFormat, RefOr, SchemaFormat};
 use utoipa::{PartialSchema, ToSchema};
 
 use muster_core::{
-    AgentKind, BlockedOn, ClaimEnd, ClaimMode, EventVerb, LinkKind, NoteKind, NoticeKind, Outcome,
-    ProjectName, RenewMode, Repeat, SearchField, Status, SystemActor, TaskKind,
+    AgentKind, BlockedOn, ClaimEnd, ClaimMode, EventVerb, LinkKind, MemoryLevel, NoteKind,
+    NoticeKind, Outcome, ProjectName, RenewMode, Repeat, SearchField, Status, SystemActor,
+    TaskKind,
 };
 
 /// The wire names of `values`, in order.
@@ -117,6 +118,19 @@ pub(crate) const AGENT_KINDS: [AgentKind; 5] = [
     AgentKind::Other,
 ];
 
+/// Every macOS memory pressure level.
+pub(crate) const MEMORY_LEVELS: [MemoryLevel; 3] = [
+    MemoryLevel::Normal,
+    MemoryLevel::Warn,
+    MemoryLevel::Critical,
+];
+
+pub(crate) fn memory_level() -> Object {
+    one_of(
+        &MEMORY_LEVELS,
+        "The macOS kernel's memory pressure level (kern.memorystatus_vm_pressure_level)",
+    )
+}
 pub(crate) fn agent_kind() -> Object {
     one_of(&AGENT_KINDS, "What runs behind an agent id")
 }
@@ -388,4 +402,6 @@ param_schemas! {
     NoticeNumberParam => notice_number;
     /// An inbox wait's schema.
     InboxWaitParam => inbox_wait;
+    /// An instant's schema.
+    TimestampParam => timestamp;
 }

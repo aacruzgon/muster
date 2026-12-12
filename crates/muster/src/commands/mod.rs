@@ -24,6 +24,7 @@ pub mod doctor;
 pub mod edit;
 pub mod export;
 pub mod graph;
+pub mod host;
 pub mod import;
 pub mod inbox;
 pub mod link;
@@ -91,6 +92,11 @@ impl Context {
             project: globals.project.clone(),
             environment: environment.clone(),
         })
+    }
+
+    /// The home directory, from the environment this invocation was given.
+    pub fn home(&self) -> Option<&std::path::Path> {
+        self.environment.home.as_deref()
     }
 
     /// The directory of what the CLI keeps between runs, from the environment this
@@ -161,6 +167,10 @@ pub fn run(cli: &Cli, environment: &Environment) -> Result<(), CliError> {
         Command::Inbox(a) => inbox::run(&ctx()?, a),
         Command::Push(a) => push::run(&ctx()?, a),
         Command::Agents(a) => agents::run(&ctx()?, a),
+        Command::Host(a) => host::run(
+            &Context::load(&cli.globals, &host::environment(&cli.command, environment))?,
+            a,
+        ),
         Command::Project(a) => project::run(&ctx()?, a),
         Command::Import(a) => import::run(&ctx()?, a),
         Command::Export => export::run(&ctx()?),

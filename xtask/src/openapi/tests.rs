@@ -395,6 +395,7 @@ fn each_operation_takes_its_query_parameters() {
         ("unsubscribe", vec![("project", false)]),
         ("listInbox", vec![("after", false), ("wait", false)]),
         ("listAgents", vec![("retired", false)]),
+        ("listMachines", vec![("since", false)]),
     ]
     .into();
     let document = document();

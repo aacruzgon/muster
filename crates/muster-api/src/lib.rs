@@ -2,6 +2,7 @@
 
 mod body;
 mod growing;
+mod machine;
 mod operation;
 mod problem;
 mod response;
@@ -14,6 +15,9 @@ pub use body::{
     ReleaseBody, RenewBody, ReopenBody, SubscribeBody, TokenAndForce,
 };
 pub use growing::Growing;
+pub use machine::{
+    GpuBody, GpuView, MachineList, MachineReport, MachineSampleView, MachineView, MachinesParams,
+};
 pub use operation::{Method, OPERATIONS, Operation};
 pub use problem::{NotAProblem, Problem, ProblemError};
 pub use response::{
@@ -128,6 +132,12 @@ pub const OPENAPI_VERSION: &str = "3.2.0";
     ProjectList,
     SubscriptionList,
     AgentList,
+    MachineReport,
+    GpuBody,
+    MachineSampleView,
+    GpuView,
+    MachineView,
+    MachineList,
     ImportReport,
     ExportLine,
     ServerStatus,

@@ -28,8 +28,9 @@ use serde::de::DeserializeOwned;
 use super::Host;
 use crate::cli::{Cli, Command};
 use crate::commands::{
-    Context, agents, block, claim, close, create, defer, edit, export, inbox, link, list, note,
-    project, push, ready, release, renew, reopen, search, show, status, unblock, unlink, watch,
+    Context, agents, block, claim, close, create, defer, edit, export, host, inbox, link, list,
+    note, project, push, ready, release, renew, reopen, search, show, status, unblock, unlink,
+    watch,
 };
 use crate::config::{EnvClaim, Environment};
 use crate::error::CliError;
@@ -276,6 +277,7 @@ impl Rig {
         let cache = self.cache();
         let mut input = stdin.as_bytes();
         let mut output = Vec::new();
+        let environment = crate::commands::host::environment(&cli.command, &environment);
         let result = Context::load(&cli.globals, &environment).and_then(|ctx| {
             let mut host = Host {
                 stdin: &mut input,
@@ -446,6 +448,7 @@ fn dispatch(ctx: &Context, command: &Command, host: &mut Host<'_>) -> Result<(),
         Command::Inbox(a) => inbox::execute(ctx, a, host),
         Command::Push(a) => push::execute(ctx, a, host),
         Command::Agents(a) => agents::execute(ctx, a, host),
+        Command::Host(a) => host::execute(ctx, a, host),
         other => panic!("the rig doesn't run {other:?}"),
     }
 }

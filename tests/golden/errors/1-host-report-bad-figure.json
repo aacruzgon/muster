@@ -1,0 +1,7 @@
+{
+  "code": 1,
+  "detail": "swap_used_mib is larger than swap_total_mib",
+  "status": 422,
+  "title": "Bad input or a refused rule",
+  "type": "https://muster.local/errors/bad-input"
+}

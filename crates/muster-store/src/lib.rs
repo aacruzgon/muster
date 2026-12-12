@@ -8,6 +8,7 @@ mod commit;
 mod export;
 mod feed;
 mod lifecycle;
+mod machine;
 mod meta;
 mod notice;
 mod read;
@@ -36,10 +37,10 @@ pub use muster_core::EditGuard;
 use muster_core::{
     Agent, AgentId, AgentKind, BlockedOn, ClaimEpoch, ClaimMode, ClaimToken, Credential,
     EditRefusal, EventId, ExitCode, HistoryEntry, HolderRefusal, IdempotencyKey,
-    InvariantViolation, Lease, LeaseLost, Link, NewNotice, NotReady, Note, NoteKind, Notice,
-    NoticeNumber, NoticeShape, Outcome, Priority, Project, ProjectKey, ProjectName, PushTarget,
-    RenewMode, Repeat, RepoMatch, RuleViolation, SearchField, SearchText, Status, Subscription,
-    Task, TaskId, TaskKind, Title, Versionstamp,
+    InvariantViolation, Lease, LeaseLost, Link, MachineReading, MachineSample, NewNotice, NotReady,
+    Note, NoteKind, Notice, NoticeNumber, NoticeShape, Outcome, Priority, Project, ProjectKey,
+    ProjectName, PushTarget, RenewMode, Repeat, RepoMatch, RuleViolation, SearchField, SearchText,
+    Status, Subscription, Task, TaskId, TaskKind, Title, Versionstamp,
 };
 use serde::{Deserialize, Serialize};
 
@@ -1353,6 +1354,29 @@ pub trait Store: Send + Sync {
         report: AgentReport<'_>,
         now: Timestamp,
     ) -> impl Future<Output = StoreResult<()>> + Send;
+    /// Keeps `reading` as a sample of the calling agent's machine, the machine of its
+    /// token, at [`WriteContext::now`], `musterd`'s clock, and returns the sample
+    /// (`POST /v1/machines`, GitHub #227). A sample of the same machine at the same instant
+    /// is replaced. Whether `reading` holds figures that can be is `musterd`'s to check,
+    /// before this ([`muster_core::MachineReading::check`]).
+    fn record_machine_sample(
+        &self,
+        ctx: &WriteContext,
+        reading: MachineReading,
+        respond: Respond<'_, MachineSample>,
+    ) -> impl Future<Output = StoreResult<Written<MachineSample>>> + Send;
+    /// Every machine's samples taken at or after `since`, by machine, then oldest first
+    /// (`GET /v1/machines`).
+    fn machine_samples(
+        &self,
+        since: Timestamp,
+    ) -> impl Future<Output = StoreResult<Vec<MachineSample>>> + Send;
+    /// Deletes the samples taken before `before` (six hours ago:
+    /// [`MachineSample::RETENTION`]); returns how many. The reaper's cleanup alone calls it.
+    fn purge_machine_samples(
+        &self,
+        before: Timestamp,
+    ) -> impl Future<Output = StoreResult<u64>> + Send;
 }
 
 #[cfg(test)]

@@ -401,6 +401,25 @@ impl Store for Hooked {
     async fn touch_agent(&self, report: AgentReport<'_>, now: Timestamp) -> StoreResult<()> {
         self.inner.touch_agent(report, now).await
     }
+    async fn record_machine_sample(
+        &self,
+        ctx: &WriteContext,
+        reading: muster_core::MachineReading,
+        respond: Respond<'_, muster_core::MachineSample>,
+    ) -> StoreResult<Written<muster_core::MachineSample>> {
+        self.inner
+            .record_machine_sample(ctx, reading, respond)
+            .await
+    }
+    async fn machine_samples(
+        &self,
+        since: Timestamp,
+    ) -> StoreResult<Vec<muster_core::MachineSample>> {
+        self.inner.machine_samples(since).await
+    }
+    async fn purge_machine_samples(&self, before: Timestamp) -> StoreResult<u64> {
+        self.inner.purge_machine_samples(before).await
+    }
 }
 
 // ---- The fixture --------------------------------------------------------------------

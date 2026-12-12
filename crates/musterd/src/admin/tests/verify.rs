@@ -248,6 +248,31 @@ async fn subscriptions_and_agents(store: &SurrealStore, [uwb, _]: &[ProjectKey; 
         .retire_agents(Timestamp::now() + SignedDuration::from_secs(1))
         .await
         .unwrap();
+    // A machine sample with every optional figure and a GPU, so each field is checked.
+    let reading = muster_core::MachineReading {
+        cpus: 16,
+        load: 2.5,
+        cpu_pressure: Some(1.5),
+        memory_total_mib: 64_000,
+        memory_available_mib: 20_000,
+        memory_pressure: Some(0.25),
+        memory_level: Some(muster_core::MemoryLevel::Normal),
+        swap_total_mib: 8_192,
+        swap_used_mib: 100,
+        disk_total_mib: 1_900_000,
+        disk_free_mib: 700_000,
+        gpus: vec![muster_core::GpuReading {
+            busy_percent: 87,
+            memory_used_mib: 6_000,
+            memory_total_mib: 8_192,
+        }],
+    };
+    fresh(
+        store
+            .record_machine_sample(&by("debian:muster-host"), reading, &answered)
+            .await
+            .unwrap(),
+    );
 }
 
 /// How many tasks and events the database holds.
@@ -713,7 +738,7 @@ async fn a_missing_table_and_a_missing_migration_record_are_findings() {
     assert_eq!(
         ran.out,
         "verify: table counter is missing\n\
-         verify: the database records no schema migration, the manifest 6\n"
+         verify: the database records no schema migration, the manifest 7\n"
     );
     assert!(ran.result.is_err());
 }
@@ -726,7 +751,7 @@ async fn a_manifest_of_another_schema_cant_be_checked() {
     let manifest = rig.dir.path().join("newer.json");
     std::fs::write(
         &manifest,
-        json!({"schema_version": 7, "tasks": 0, "events": 0}).to_string(),
+        json!({"schema_version": 8, "tasks": 0, "events": 0}).to_string(),
     )
     .unwrap();
     let error = rig.run(verify(&manifest)).await.err();
@@ -735,7 +760,7 @@ async fn a_manifest_of_another_schema_cant_be_checked() {
         "{error}"
     );
     assert_eq!(error.exit_code(), ExitCode::BadInput);
-    assert!(chain(error).contains("schema 6"));
+    assert!(chain(error).contains("schema 7"));
 }
 
 #[tokio::test]
@@ -764,7 +789,7 @@ async fn an_older_manifest_is_not_verified_and_returns_exit_7_before_connecting(
         shown.contains("not verified: skipped older schema 0"),
         "{shown}"
     );
-    assert!(shown.contains("this binary checks schema 6"), "{shown}");
+    assert!(shown.contains("this binary checks schema 7"), "{shown}");
 }
 
 /// A renewal that extends a lease, and a blocker's or a parent's change, bump a task's

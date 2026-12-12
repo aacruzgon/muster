@@ -626,6 +626,50 @@ fn every_response() -> Vec<(&'static str, Value, Reader)> {
         },
         Vec::new(),
     );
+    let machines = MachineList::of(&[
+        muster_core::MachineSample {
+            machine: "debian".parse().unwrap(),
+            at: t0(),
+            reading: MachineReport {
+                cpus: 16,
+                load: 2.5,
+                cpu_pressure: Some(1.25),
+                memory_total_mib: 64_000,
+                memory_available_mib: 20_000,
+                memory_pressure: Some(0.0),
+                memory_level: None,
+                swap_total_mib: 0,
+                swap_used_mib: 0,
+                disk_total_mib: 1_000,
+                disk_free_mib: 500,
+                gpus: vec![GpuBody {
+                    busy_percent: 87,
+                    memory_used_mib: 6_000,
+                    memory_total_mib: 8_192,
+                }],
+            }
+            .into(),
+        },
+        muster_core::MachineSample {
+            machine: "mac".parse().unwrap(),
+            at: t0(),
+            reading: MachineReport {
+                cpus: 11,
+                load: 3.0,
+                cpu_pressure: None,
+                memory_total_mib: 18_432,
+                memory_available_mib: 9_000,
+                memory_pressure: None,
+                memory_level: Some(muster_core::MemoryLevel::Warn),
+                swap_total_mib: 3_072,
+                swap_used_mib: 2_465,
+                disk_total_mib: 471_482,
+                disk_free_mib: 60_054,
+                gpus: Vec::new(),
+            }
+            .into(),
+        },
+    ]);
     let lease_expiring = NoticeView {
         agent: "mac:w-build-3".parse().unwrap(),
         number: muster_core::NoticeNumber::new(1843),
@@ -767,6 +811,12 @@ fn every_response() -> Vec<(&'static str, Value, Reader)> {
             reread::<SubscriptionList>,
         ),
         ("AgentView", v(&worker), reread::<AgentView>),
+        (
+            "MachineView",
+            v(&machines.machines[0]),
+            reread::<MachineView>,
+        ),
+        ("MachineList", v(&machines), reread::<MachineList>),
         (
             "AgentList",
             v(&AgentList {
@@ -979,6 +1029,17 @@ fn every_request_body() -> Vec<(&'static str, Value, Reader)> {
             reread::<MarkReadBody>,
         ),
         ("PushBody", json!({"target": "rex"}), reread::<PushBody>),
+        (
+            "MachineReport",
+            json!({
+                "cpus": 16, "load": 2.5, "cpu_pressure": 1.25, "memory_total_mib": 64000,
+                "memory_available_mib": 20000, "memory_pressure": 0.0,
+                "swap_total_mib": 0, "swap_used_mib": 0, "disk_total_mib": 1000,
+                "disk_free_mib": 500,
+                "gpus": [{"busy_percent": 87, "memory_used_mib": 6000, "memory_total_mib": 8192}]
+            }),
+            reread::<MachineReport>,
+        ),
     ]
 }
 
@@ -1389,7 +1450,7 @@ fn each_operation_that_reads_a_query_names_its_parameters() {
 
 #[test]
 fn doctor_check_wire_names_and_schema_match_operations() {
-    let expected: [(DoctorCheck, &str); 29] = [
+    let expected: [(DoctorCheck, &str); 30] = [
         (DoctorCheck::Database, "database"),
         (DoctorCheck::Schema, "schema"),
         (DoctorCheck::SchemaDefinitions, "schema_definitions"),
@@ -1419,6 +1480,7 @@ fn doctor_check_wire_names_and_schema_match_operations() {
         (DoctorCheck::PushFailures, "push_failures"),
         (DoctorCheck::PendingPushes, "pending_pushes"),
         (DoctorCheck::HealthWatch, "health_watch"),
+        (DoctorCheck::MachinePressure, "machine_pressure"),
     ];
 
     for (variant, wire) in expected {
@@ -1622,6 +1684,10 @@ fn closed_response_enums_are_pinned_and_growing_sets_match_versioning() {
         ("RenewResponse/properties/mode", &["extended", "revived"]),
         ("RepoView/oneOf/0/properties/by", &["remote"]),
         ("RepoView/oneOf/1/properties/by", &["path"]),
+        (
+            "MachineSampleView/properties/memory_level",
+            &["normal", "warn", "critical"],
+        ),
         ("TaskShape", &["muster.task/1"]),
     ]
     .into();

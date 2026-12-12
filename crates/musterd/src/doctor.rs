@@ -11,7 +11,10 @@ use axum::routing::get;
 use axum::{Json, Router};
 use jiff::{SignedDuration, Timestamp};
 use muster_api::{CheckLevel, CheckResult, DoctorCheck, DoctorReport};
-use muster_core::{ClockCheck, INBOX_PAGE, LeasePolicy, NoticeKind, Subscription, subscribers};
+use muster_core::{
+    ClockCheck, INBOX_PAGE, LeasePolicy, MachineSample, MachineState, NoticeKind, Subscription,
+    assess_machine, subscribers,
+};
 use muster_store::{Store, StoreResult, UnreadInbox};
 
 use crate::AppState;
@@ -31,6 +34,9 @@ const CURSOR_FAIL_AGE: Duration = Duration::from_mins(5);
 const UNREAD_SEEN_WITHIN: SignedDuration = SignedDuration::from_hours(1);
 /// The batches in the hour below which a webhook's failures aren't judged.
 const MIN_BATCHES: u64 = 10;
+/// The machines `machine_pressure` names: those with a sample in the last hour. One silent
+/// for longer has stopped reporting, or sleeps, and drops out.
+const MACHINES_HEARD_WITHIN: SignedDuration = SignedDuration::from_hours(1);
 /// How long a check waits for a store read.
 const READ_TIMEOUT: Duration = Duration::from_secs(2);
 const BACKUP_WARN_AGE: SignedDuration = SignedDuration::from_hours(2);
@@ -83,6 +89,7 @@ pub(crate) async fn checks<S: Store>(
         disk,
         unread,
         subscriptions,
+        machines,
     ) = tokio::join!(
         tokio::time::timeout(crate::READYZ_TIMEOUT, state.store().status()),
         host::surreal_sync(state.config()),
@@ -106,6 +113,10 @@ pub(crate) async fn checks<S: Store>(
         host::disk_available(),
         unread,
         tokio::time::timeout(READ_TIMEOUT, state.store().subscriptions(now)),
+        tokio::time::timeout(
+            READ_TIMEOUT,
+            state.store().machine_samples(now - MACHINES_HEARD_WITHIN)
+        ),
     );
     let mut checks = Vec::new();
     database_checks(db, sync, definitions, state.vitals(), &mut checks);
@@ -154,6 +165,7 @@ pub(crate) async fn checks<S: Store>(
     checks.extend(restart_check(&restarts, now));
     checks.push(push_failures_check(&hour));
     checks.push(health_watch_check(subscriptions, now));
+    checks.push(machine_pressure_check(machines, now));
     checks
 }
 
@@ -687,6 +699,87 @@ fn health_watch_check(
         ),
     };
     check(DoctorCheck::HealthWatch, level, detail)
+}
+
+/// `machine_pressure`: `warn` while a machine's samples show a strain for the last 10 minutes
+/// ([`assess_machine`]); `ok` otherwise, naming the machines too quiet to judge.
+pub(crate) fn machine_pressure_check(
+    result: Result<StoreResult<Vec<MachineSample>>, tokio::time::error::Elapsed>,
+    now: Timestamp,
+) -> CheckResult {
+    let samples = match result {
+        Ok(Ok(samples)) => samples,
+        Ok(Err(error)) => {
+            return check(
+                DoctorCheck::MachinePressure,
+                CheckLevel::Fail,
+                format!("could not read the machines' samples: {error}"),
+            );
+        }
+        Err(_) => {
+            return check(
+                DoctorCheck::MachinePressure,
+                CheckLevel::Fail,
+                "could not read the machines' samples: no answer within 2 s",
+            );
+        }
+    };
+    let mut by_machine: BTreeMap<String, Vec<MachineSample>> = BTreeMap::new();
+    for sample in samples {
+        by_machine
+            .entry(sample.machine.to_string())
+            .or_default()
+            .push(sample);
+    }
+    if by_machine.is_empty() {
+        return check(
+            DoctorCheck::MachinePressure,
+            CheckLevel::Ok,
+            "no machine reported its load in the last hour: muster host report --every 1m runs \
+             the reporter",
+        );
+    }
+    let mut pressed = Vec::new();
+    let mut quiet = Vec::new();
+    let mut calm = 0_usize;
+    for (machine, samples) in &by_machine {
+        match assess_machine(samples, now) {
+            MachineState::Pressed(strains) => {
+                let named: Vec<&str> = strains.iter().map(|s| s.as_str()).collect();
+                pressed.push(format!("{machine}: {} strained", named.join(", ")));
+            }
+            MachineState::Silent { last: Some(last) } => quiet.push(format!(
+                "{machine} silent for {} min",
+                now.duration_since(last).as_mins()
+            )),
+            MachineState::TooFew { samples } => {
+                quiet.push(format!("{machine} has {samples} samples in 10 min"));
+            }
+            // Calm: no sample has no last, and a state a newer core adds isn't pressure.
+            _ => calm += 1,
+        }
+    }
+    if !pressed.is_empty() {
+        let pressed = format!("{} for 10 min", pressed.join("; "));
+        let detail: Vec<String> = core::iter::once(pressed).chain(quiet).collect();
+        return check(
+            DoctorCheck::MachinePressure,
+            CheckLevel::Warn,
+            detail.join("; "),
+        );
+    }
+    let calm = match calm {
+        0 => None,
+        1 => Some("1 machine with no sustained pressure".to_owned()),
+        n => Some(format!("{n} machines with no sustained pressure")),
+    };
+    let quiet = (!quiet.is_empty()).then(|| format!("not judged: {}", quiet.join("; ")));
+    let detail: Vec<String> = calm.into_iter().chain(quiet).collect();
+    check(
+        DoctorCheck::MachinePressure,
+        CheckLevel::Ok,
+        detail.join("; "),
+    )
 }
 
 fn deadline_check(hour: &Hour) -> CheckResult {

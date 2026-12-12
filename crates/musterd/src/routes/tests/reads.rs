@@ -5,7 +5,7 @@ use jiff::SignedDuration;
 use muster_core::ExitCode;
 use serde_json::{Value, json};
 
-use super::App;
+use super::{App, t0};
 
 fn ids(list: &Value) -> Vec<&str> {
     list["tasks"]
@@ -519,4 +519,156 @@ async fn a_passive_read_leaves_its_agent_as_it_was_and_only_a_get_may_be_one() {
     )
     .await
     .expect_problem(ExitCode::BadInput);
+}
+
+/// A Linux machine's report, its load `load`.
+fn report(load: f64) -> Value {
+    json!({
+        "cpus": 16, "load": load, "cpu_pressure": 1.5,
+        "memory_total_mib": 64000, "memory_available_mib": 20000, "memory_pressure": 0.25,
+        "swap_total_mib": 8192, "swap_used_mib": 100,
+        "disk_total_mib": 1_900_000, "disk_free_mib": 700_000,
+        "gpus": [{"busy_percent": 87, "memory_used_mib": 6000, "memory_total_mib": 8192}]
+    })
+}
+
+#[tokio::test]
+async fn a_machine_reports_for_itself_and_every_machine_is_listed_by_machine_then_time() {
+    let app = App::new();
+    let post = |agent: &'static str, body: Value| {
+        let req =
+            super::Req::write(muster_api::Method::Post, "/machines", &body).key(&app.fresh_key());
+        if agent.starts_with("debian:") {
+            req.debian(agent)
+        } else {
+            req.agent(agent)
+        }
+    };
+    // The machine is the token's, and the time musterd's: the body names neither.
+    let reply = app.send(post("debian:muster-host", report(2.5))).await;
+    reply.expect(StatusCode::OK);
+    let kept = reply.json();
+    assert_eq!(kept["machine"], "debian");
+    assert_eq!(kept["samples"].as_array().unwrap().len(), 1);
+    let at: jiff::Timestamp = kept["samples"][0]["at"].as_str().unwrap().parse().unwrap();
+    assert!(
+        at >= t0() && at < t0() + SignedDuration::from_secs(1),
+        "musterd's clock: {at}"
+    );
+    assert_eq!(kept["samples"][0]["load"], 2.5);
+    app.advance(SignedDuration::from_mins(1));
+    let mac = json!({
+        "cpus": 11, "load": 3, "memory_total_mib": 18432, "memory_available_mib": 9000,
+        "memory_level": "warn", "swap_total_mib": 3072, "swap_used_mib": 2465,
+        "disk_total_mib": 471_482, "disk_free_mib": 60054
+    });
+    app.send(post("mac:muster-host", mac))
+        .await
+        .expect(StatusCode::OK);
+    app.advance(SignedDuration::from_mins(1));
+    app.send(post("debian:muster-host", report(4.0)))
+        .await
+        .expect(StatusCode::OK);
+
+    let list = app.get("/machines").await.json();
+    let machines = list["machines"].as_array().unwrap();
+    assert_eq!(machines.len(), 2, "{list}");
+    assert_eq!(machines[0]["machine"], "debian");
+    let loads: Vec<f64> = machines[0]["samples"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["load"].as_f64().unwrap())
+        .collect();
+    assert_eq!(loads, [2.5, 4.0], "oldest first");
+    let mac = &machines[1]["samples"][0];
+    assert_eq!(machines[1]["machine"], "mac");
+    assert_eq!(mac["memory_level"], "warn");
+    assert!(mac.get("cpu_pressure").is_none(), "absent, not null: {mac}");
+    assert_eq!(mac["gpus"], json!([]));
+
+    // `since` narrows the range, inclusive.
+    let since = mac["at"].as_str().unwrap();
+    let narrow = app.get(&format!("/machines?since={since}")).await.json();
+    assert_eq!(
+        narrow["machines"][0]["samples"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(narrow["machines"][1]["machine"], "mac");
+
+    // Six hours on, nothing older than six hours is listed, even before the cleanup.
+    app.advance(SignedDuration::from_secs(6 * 3600 - 30));
+    let late = app.get("/machines?since=2026-01-01T00:00:00Z").await.json();
+    assert_eq!(
+        late["machines"],
+        json!([{"machine": "debian", "samples": [narrow["machines"][0]["samples"][0]]}]),
+        "only debian's last sample is within six hours"
+    );
+}
+
+#[tokio::test]
+async fn a_report_with_a_figure_that_cant_be_one_or_an_unknown_field_is_refused() {
+    let app = App::new();
+    for (body, says) in [
+        (
+            {
+                let mut b = report(1.0);
+                b["cpus"] = json!(0);
+                b
+            },
+            "cpus must be at least 1",
+        ),
+        (
+            {
+                let mut b = report(1.0);
+                b["cpu_pressure"] = json!(120.0);
+                b
+            },
+            "cpu_pressure must be at most 100 percent",
+        ),
+        (
+            {
+                let mut b = report(1.0);
+                b["swap_used_mib"] = json!(9000);
+                b
+            },
+            "swap_used_mib is larger than swap_total_mib",
+        ),
+        (
+            // Over the API's int64: bad input, never a database that seems down.
+            {
+                let mut b = report(1.0);
+                b["disk_total_mib"] = json!(9_223_372_036_854_775_808_u64);
+                b
+            },
+            "disk_total_mib must be at most 9223372036854775807 MiB",
+        ),
+        (
+            {
+                let mut b = report(1.0);
+                b["processes"] = json!(["cargo build"]);
+                b
+            },
+            "unknown field `processes`",
+        ),
+        (
+            {
+                let mut b = report(1.0);
+                b["gpus"][0]["name"] = json!("RTX 3070");
+                b
+            },
+            "unknown field `name`",
+        ),
+    ] {
+        let reply = app.post("/machines", &body).await;
+        let problem = reply.expect_problem(ExitCode::BadInput);
+        assert!(
+            problem.detail().contains(says),
+            "{says}: {}",
+            problem.detail()
+        );
+    }
+    // Nothing was kept.
+    let list = app.get("/machines").await.json();
+    assert_eq!(list["machines"], json!([]));
 }

@@ -296,6 +296,77 @@ paths:
                 $ref: '#/components/schemas/InboxPosition'
         default:
           $ref: '#/components/responses/Problem'
+  /v1/machines:
+    get:
+      summary: '`muster host list`'
+      operationId: listMachines
+      parameters:
+      - name: since
+        in: query
+        description: |-
+          Only samples `musterd` received at or after this instant; every sample kept (the
+          last six hours) when absent. An instant before that is the same as none.
+        required: false
+        schema:
+          type: string
+          format: date-time
+          description: An instant, RFC 3339, from musterd's clock
+      - $ref: '#/components/parameters/Muster-Agent'
+      - $ref: '#/components/parameters/Muster-Agent-Kind'
+      - $ref: '#/components/parameters/Muster-Agent-Model'
+      - $ref: '#/components/parameters/Muster-Agent-Launcher'
+      - $ref: '#/components/parameters/Muster-Agent-Run'
+      - $ref: '#/components/parameters/Muster-CLI-Version'
+      - $ref: '#/components/parameters/Muster-Agent-Passive'
+      responses:
+        '200':
+          description: Done.
+          headers:
+            Muster-API-Version:
+              $ref: '#/components/headers/Muster-API-Version'
+            Muster-Min-CLI-Version:
+              $ref: '#/components/headers/Muster-Min-CLI-Version'
+            Muster-Schema-Version:
+              $ref: '#/components/headers/Muster-Schema-Version'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MachineList'
+        default:
+          $ref: '#/components/responses/Problem'
+    post:
+      summary: '`muster host report`'
+      operationId: reportMachine
+      parameters:
+      - $ref: '#/components/parameters/Muster-Agent'
+      - $ref: '#/components/parameters/Muster-Agent-Kind'
+      - $ref: '#/components/parameters/Muster-Agent-Model'
+      - $ref: '#/components/parameters/Muster-Agent-Launcher'
+      - $ref: '#/components/parameters/Muster-Agent-Run'
+      - $ref: '#/components/parameters/Muster-CLI-Version'
+      - $ref: '#/components/parameters/Idempotency-Key'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MachineReport'
+        required: true
+      responses:
+        '200':
+          description: Done.
+          headers:
+            Muster-API-Version:
+              $ref: '#/components/headers/Muster-API-Version'
+            Muster-Min-CLI-Version:
+              $ref: '#/components/headers/Muster-Min-CLI-Version'
+            Muster-Schema-Version:
+              $ref: '#/components/headers/Muster-Schema-Version'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MachineView'
+        default:
+          $ref: '#/components/responses/Problem'
   /v1/projects:
     get:
       summary: '`muster project list`'
@@ -1917,6 +1988,7 @@ components:
       - push_failures
       - pending_pushes
       - health_watch
+      - machine_pressure
     DoctorReport:
       type: object
       description: '`GET /v1/doctor`.'
@@ -2053,6 +2125,54 @@ components:
         a newer Muster reads here with the fields this version doesn't know ignored, and a
         value of a set that grew kept as [`Growing::Unknown`], which an import (Phase 4) can't
         store and must refuse.
+    GpuBody:
+      type: object
+      description: One GPU in a reading, as `nvidia-smi` gives it.
+      required:
+      - busy_percent
+      - memory_used_mib
+      - memory_total_mib
+      properties:
+        busy_percent:
+          type: integer
+          format: int32
+          description: The share of the last sample period a kernel ran on it, in percent, 0 to 100.
+          maximum: 100
+          minimum: 0
+        memory_total_mib:
+          type: integer
+          format: int64
+          description: Its memory, in MiB.
+          minimum: 0
+        memory_used_mib:
+          type: integer
+          format: int64
+          description: Its memory in use, in MiB.
+          minimum: 0
+      additionalProperties: false
+    GpuView:
+      type: object
+      description: One GPU in a sample.
+      required:
+      - busy_percent
+      - memory_used_mib
+      - memory_total_mib
+      properties:
+        busy_percent:
+          type: integer
+          format: int32
+          description: The share of the sample period a kernel ran on it, in percent.
+          minimum: 0
+        memory_total_mib:
+          type: integer
+          format: int64
+          description: Its memory, in MiB.
+          minimum: 0
+        memory_used_mib:
+          type: integer
+          format: int64
+          description: Its memory in use, in MiB.
+          minimum: 0
     Graph:
       type: object
       description: '`GET /v1/tasks/{id}/graph`.'
@@ -2265,6 +2385,212 @@ components:
           type: string
           description: A task id, such as uwb-17
           pattern: ^[a-z][a-z0-9-]{0,15}-[1-9][0-9]*$
+    MachineList:
+      type: object
+      description: |-
+        `GET /v1/machines`'s answer: every machine with a sample in the range, in machine order,
+        each with its samples oldest first. A machine whose reporter stopped drops out once its
+        last sample is older than the range.
+      required:
+      - machines
+      properties:
+        machines:
+          type: array
+          items:
+            $ref: '#/components/schemas/MachineView'
+          description: Each machine.
+    MachineReport:
+      type: object
+      description: |-
+        `POST /v1/machines` (`muster host report`): what the calling agent's machine, the
+        machine of its token, reports about its load now. `musterd` stamps it with its own clock.
+        A figure that can't be one (no CPU, a negative or non-finite number, a share over 100, a
+        part larger than its whole, more than 16 GPUs) is refused (exit 1), as is any field not
+        listed here.
+      required:
+      - cpus
+      - load
+      - memory_total_mib
+      - memory_available_mib
+      - swap_total_mib
+      - swap_used_mib
+      - disk_total_mib
+      - disk_free_mib
+      properties:
+        cpu_pressure:
+          type:
+          - number
+          - 'null'
+          format: double
+          description: |-
+            The share of the last minute some runnable task waited for a CPU, in percent (Linux
+            `/proc/pressure/cpu`, `some avg60`); absent where the kernel has none.
+          maximum: 100
+          minimum: 0
+        cpus:
+          type: integer
+          format: int32
+          description: Its logical CPUs, at least 1.
+          minimum: 1
+        disk_free_mib:
+          type: integer
+          format: int64
+          description: The space free on it for an ordinary user, in MiB.
+          minimum: 0
+        disk_total_mib:
+          type: integer
+          format: int64
+          description: The size of the filesystem the reporter watches, in MiB.
+          minimum: 0
+        gpus:
+          type: array
+          items:
+            $ref: '#/components/schemas/GpuBody'
+          description: Each GPU `nvidia-smi` lists; empty or absent where there is none.
+        load:
+          type: number
+          format: double
+          description: The 1-minute load average.
+          minimum: 0
+        memory_available_mib:
+          type: integer
+          format: int64
+          description: The memory available to start new work without swapping, in MiB.
+          minimum: 0
+        memory_level:
+          type: string
+          description: The macOS kernel's memory pressure level (kern.memorystatus_vm_pressure_level)
+          enum:
+          - normal
+          - warn
+          - critical
+        memory_pressure:
+          type:
+          - number
+          - 'null'
+          format: double
+          description: |-
+            The share of the last minute some task waited for memory, in percent (Linux
+            `/proc/pressure/memory`, `some avg60`); absent where the kernel has none.
+          maximum: 100
+          minimum: 0
+        memory_total_mib:
+          type: integer
+          format: int64
+          description: Its memory, in MiB.
+          minimum: 0
+        swap_total_mib:
+          type: integer
+          format: int64
+          description: Its swap space, in MiB; 0 when it has none.
+          minimum: 0
+        swap_used_mib:
+          type: integer
+          format: int64
+          description: The swap space in use, in MiB.
+          minimum: 0
+      additionalProperties: false
+    MachineSampleView:
+      type: object
+      description: |-
+        One sample of a machine: what it reported, and when `musterd` received it. The figures
+        are [`MachineReport`]'s.
+      required:
+      - at
+      - cpus
+      - load
+      - memory_total_mib
+      - memory_available_mib
+      - swap_total_mib
+      - swap_used_mib
+      - disk_total_mib
+      - disk_free_mib
+      properties:
+        at:
+          type: string
+          format: date-time
+          description: An instant, RFC 3339, from musterd's clock
+        cpu_pressure:
+          type:
+          - number
+          - 'null'
+          format: double
+          description: CPU pressure, in percent of the last minute; absent where the kernel has none.
+        cpus:
+          type: integer
+          format: int32
+          description: Logical CPUs.
+          minimum: 0
+        disk_free_mib:
+          type: integer
+          format: int64
+          description: Its free space, in MiB.
+          minimum: 0
+        disk_total_mib:
+          type: integer
+          format: int64
+          description: The watched filesystem's size, in MiB.
+          minimum: 0
+        gpus:
+          type: array
+          items:
+            $ref: '#/components/schemas/GpuView'
+          description: Each GPU; empty where there is none.
+        load:
+          type: number
+          format: double
+          description: The 1-minute load average.
+        memory_available_mib:
+          type: integer
+          format: int64
+          description: Memory available without swapping, in MiB.
+          minimum: 0
+        memory_level:
+          type: string
+          description: The macOS kernel's memory pressure level (kern.memorystatus_vm_pressure_level)
+          enum:
+          - normal
+          - warn
+          - critical
+        memory_pressure:
+          type:
+          - number
+          - 'null'
+          format: double
+          description: Memory pressure, in percent of the last minute; absent where the kernel has none.
+        memory_total_mib:
+          type: integer
+          format: int64
+          description: Memory, in MiB.
+          minimum: 0
+        swap_total_mib:
+          type: integer
+          format: int64
+          description: Swap space, in MiB.
+          minimum: 0
+        swap_used_mib:
+          type: integer
+          format: int64
+          description: Swap in use, in MiB.
+          minimum: 0
+    MachineView:
+      type: object
+      description: |-
+        One machine and its samples, oldest first. `POST /v1/machines` answers the machine with
+        the one sample it kept.
+      required:
+      - machine
+      - samples
+      properties:
+        machine:
+          type: string
+          description: A machine, such as mac
+          pattern: ^[a-z][a-z0-9-]{0,31}$
+        samples:
+          type: array
+          items:
+            $ref: '#/components/schemas/MachineSampleView'
+          description: Its samples, oldest first.
     MapRepoBody:
       type: object
       description: '`POST /v1/projects/{key}/repos`.'

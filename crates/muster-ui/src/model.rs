@@ -8,9 +8,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
-use muster_api::{AgentView, CheckLevel, Growing, LinkView, NoteView, TaskDetail, TaskView};
+use muster_api::{
+    AgentView, CheckLevel, Growing, LinkView, MachineSampleView, NoteView, TaskDetail, TaskView,
+};
 use muster_core::{
-    AgentId, AgentKind, BlockedOn, LinkKind, NoteKind, Outcome, ProjectKey, Status, TaskId,
+    AgentId, AgentKind, BlockedOn, LinkKind, Machine, MachineState, NoteKind, Outcome, ProjectKey,
+    Status, Strain, TaskId, assess_machine,
 };
 
 use crate::metrics::Scrape;
@@ -421,6 +424,8 @@ pub struct Model<'a> {
     pub samples: &'a [VitalSample],
     /// The first responder and the idle workers, from the agents list.
     pub crew: Yours<Crew>,
+    /// A row per machine that reported in the last hour, from the machines list.
+    pub machines: Yours<Vec<MachineRow>>,
     /// Whether the strips were marked against read positions ([`Model::mark_unread`]):
     /// a PNG has none, so it can't say what is unread.
     pub reads_known: bool,
@@ -509,6 +514,7 @@ impl<'a> Model<'a> {
         let vitals = vitals(snapshot);
         let freshness = freshness(snapshot, now);
         let crew = crew(snapshot, now);
+        let machines = machines(snapshot, now);
         Self {
             snapshot,
             now,
@@ -525,6 +531,7 @@ impl<'a> Model<'a> {
             vitals,
             samples: &snapshot.samples,
             crew,
+            machines,
             reads_known: false,
         }
     }
@@ -603,9 +610,80 @@ impl<'a> Model<'a> {
     }
 }
 
+/// One machine under the vitals (GitHub #227): its load over the last hour, and how it
+/// stands by `muster-core`'s rule, which `muster doctor`'s `machine_pressure` applies too.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MachineRow {
+    /// The machine.
+    pub machine: Machine,
+    /// How it stands now.
+    pub state: MachineState,
+    /// Its load per CPU in each sample, oldest first: 1 is every CPU busy.
+    pub load: Vec<f64>,
+    /// Its newest sample.
+    pub last: MachineSampleView,
+}
+
+impl MachineRow {
+    /// The load per CPU from which the CPU is strained, where the kernel reports no CPU
+    /// pressure ([`Strain::LOAD_PER_CPU`]).
+    pub const LOAD_LIMIT: f64 = Strain::LOAD_PER_CPU;
+
+    /// Its newest share of memory in use, 0 to 1.
+    pub fn memory_used(&self) -> f64 {
+        share_used(self.last.memory_available_mib, self.last.memory_total_mib)
+    }
+
+    /// Its newest share of the watched disk in use, 0 to 1.
+    pub fn disk_used(&self) -> f64 {
+        share_used(self.last.disk_free_mib, self.last.disk_total_mib)
+    }
+}
+
+/// The share of `total` that `free` leaves in use, to a thousandth; nothing of nothing.
+fn share_used(free: u64, total: u64) -> f64 {
+    if total == 0 {
+        return 0.0;
+    }
+    let permille = u128::from(total - free.min(total)) * 1000 / u128::from(total);
+    // At most 1000, which a u16 holds.
+    u16::try_from(permille).map_or(1.0, |p| f64::from(p) / 1000.0)
+}
+
+/// The load per CPU of a sample.
+fn load_per_cpu(s: &MachineSampleView) -> f64 {
+    s.load / f64::from(s.cpus.max(1))
+}
+
+/// A row per machine in the machines list, in machine order, as of `now`.
+fn machines(snapshot: &Snapshot, now: Timestamp) -> Yours<Vec<MachineRow>> {
+    let list = match &snapshot.machines {
+        None => return Yours::NotRead,
+        Some(Answer::TooOld) => return Yours::TooOld,
+        Some(Answer::Failed(why)) => return Yours::Failed(why.clone()),
+        Some(Answer::Answered(list)) => list,
+    };
+    Yours::Known(
+        list.machines
+            .iter()
+            .filter_map(|m| {
+                let newest = m.samples.last()?.clone();
+                let samples: Vec<_> = m.samples.iter().map(|s| s.sample(&m.machine)).collect();
+                Some(MachineRow {
+                    machine: m.machine.clone(),
+                    state: assess_machine(&samples, now),
+                    load: m.samples.iter().map(load_per_cpu).collect(),
+                    last: newest,
+                })
+            })
+            .collect(),
+    )
+}
+
 /// The first responder and the idle workers, from the agents list as of `now`. A person
-/// (`<machine>:human`, or an agent of kind `human`) and a view (`<machine>:muster-ui`,
-/// which reads as itself) are neither; nor is a retired agent.
+/// (`<machine>:human`, or an agent of kind `human`), a view (`<machine>:muster-ui`, which
+/// reads as itself) and a machine's reporter (`<machine>:muster-host`) are none of them;
+/// nor is a retired agent.
 fn crew(snapshot: &Snapshot, now: Timestamp) -> Yours<Crew> {
     let list = match &snapshot.agents {
         None => return Yours::NotRead,
@@ -618,6 +696,7 @@ fn crew(snapshot: &Snapshot, now: Timestamp) -> Yours<Crew> {
             && a.kind != AgentKind::Human
             && a.name != "human"
             && a.name != crate::VIEWER
+            && a.name != muster::commands::host::REPORTER
     };
     let idle_workers = list
         .agents
@@ -1092,6 +1171,40 @@ mod crew {
         let mut snapshot = Snapshot::empty(now());
         snapshot.agents = Some(Answer::Answered(AgentList { agents }));
         snapshot
+    }
+
+    /// A machine's reporter (`<machine>:muster-host`) reports every minute with no
+    /// launcher: it is never the first responder, nor a worker.
+    #[test]
+    fn a_machines_reporter_is_not_the_first_responder() {
+        let snapshot = with(vec![
+            view(
+                "mac:orch",
+                AgentKind::Claude,
+                SignedDuration::from_mins(5),
+                None,
+            ),
+            view(
+                "mac:muster-host",
+                AgentKind::Other,
+                SignedDuration::ZERO,
+                None,
+            ),
+            view(
+                "debian:muster-host",
+                AgentKind::Other,
+                SignedDuration::ZERO,
+                None,
+            ),
+        ]);
+        let Yours::Known(crew) = crew(&snapshot, now()) else {
+            panic!("the list was read");
+        };
+        assert_eq!(
+            crew.first_responder.map(|r| r.agent.to_string()),
+            Some("mac:orch".to_owned())
+        );
+        assert_eq!(crew.idle_workers, 0);
     }
 
     #[test]

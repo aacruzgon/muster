@@ -503,6 +503,9 @@ pub enum DoctorCheck {
     /// Whether at least one live subscription names `health` so health notices reach a
     /// subscriber (docs/operations.md, "Health and observability").
     HealthWatch,
+    /// Machines whose samples show CPU, memory, disk or GPU memory strained for the last
+    /// 10 minutes (`muster_core::assess_machine`; docs/operations.md, "Machines").
+    MachinePressure,
 }
 
 /// One doctor result.

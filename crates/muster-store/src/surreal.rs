@@ -60,7 +60,7 @@ use crate::{
     CloseRequest, DatabaseStatus, EditGuard, ExpiredLease, ExportSnapshot, NewNote, NewTask,
     ReadyQuery, Renewed, Respond, SearchHit, Store, StoreError, StoreResult, TaskFilter, TaskPatch,
     TaskSnapshot, UnreadInbox, WriteContext, Written, archive, claim, export, feed, lifecycle,
-    meta, notice, read, request, write,
+    machine, meta, notice, read, request, write,
 };
 
 /// The machine recorded on events `musterd` makes itself, with no request behind them: the
@@ -2163,6 +2163,34 @@ impl Store for SurrealStore {
     async fn touch_agent(&self, report: AgentReport<'_>, now: Timestamp) -> StoreResult<()> {
         crate::telemetry::observe("touch_agent", meta::touch_agent(self, report, now)).await
     }
+
+    async fn record_machine_sample(
+        &self,
+        ctx: &WriteContext,
+        reading: muster_core::MachineReading,
+        respond: Respond<'_, muster_core::MachineSample>,
+    ) -> StoreResult<Written<muster_core::MachineSample>> {
+        crate::telemetry::observe(
+            "record_machine_sample",
+            machine::record_machine_sample(self, ctx, reading, respond),
+        )
+        .await
+    }
+
+    async fn machine_samples(
+        &self,
+        since: Timestamp,
+    ) -> StoreResult<Vec<muster_core::MachineSample>> {
+        crate::telemetry::observe("machine_samples", machine::machine_samples(self, since)).await
+    }
+
+    async fn purge_machine_samples(&self, before: Timestamp) -> StoreResult<u64> {
+        crate::telemetry::observe(
+            "purge_machine_samples",
+            machine::purge_machine_samples(self, before),
+        )
+        .await
+    }
 }
 
 #[cfg(test)]
@@ -2837,7 +2865,7 @@ pub(crate) mod tests {
             let _ = migrate::migrate(&conn).await.unwrap();
             let raw = raw_conn(&conn);
             raw.run(Stmt::new(
-                "CREATE schema_migration:7 SET name = '0007_future', applied_at = time::now()",
+                "CREATE schema_migration:8 SET name = '0008_future', applied_at = time::now()",
             ))
             .await
             .unwrap();
@@ -2848,14 +2876,14 @@ pub(crate) mod tests {
                 matches!(
                     refusal(&e),
                     migrate::WrongSchemaVersion::Newer {
-                        database: crate::SchemaVersion(7),
-                        binary: crate::SchemaVersion(6),
+                        database: crate::SchemaVersion(8),
+                        binary: crate::SchemaVersion(7),
                     }
                 ),
                 "{e:?}"
             );
             raw.run(Stmt::new(
-                "DELETE schema_migration:7; UPDATE schema_migration:1 SET name = '0001_other'",
+                "DELETE schema_migration:8; UPDATE schema_migration:1 SET name = '0001_other'",
             ))
             .await
             .unwrap();
@@ -3343,7 +3371,8 @@ pub(crate) mod tests {
                     "0003_event_archive",
                     "0004_notices",
                     "0005_agents",
-                    "0006_agy"
+                    "0006_agy",
+                    "0007_machines"
                 ]
             );
             let denied = conn
