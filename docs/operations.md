@@ -217,7 +217,7 @@ SurrealDB 4.0.1 has no query for its active storage sync mode. On systemd hosts,
 | `muster_request_duration_seconds` | histogram | `command` | Request latency at the server ([below](#latency-against-n2-and-n3)) |
 | `muster_store_conflicts_total` | counter | `operation` | Transactions that ended in a commit conflict, by `Store` method |
 | `muster_store_retries_total` | counter | `operation` | Retries after a conflict ([Concurrency](concurrency.md#retries-and-timeouts)) |
-| `muster_store_deadline_exceeded_total` | counter | `operation` | Store calls that hit the 2-second deadline, retries included, and were cancelled (`StoreError::Unavailable`, exit 6) |
+| `muster_store_deadline_exceeded_total` | counter | `operation` | Store calls that reach the configured deadline (2 seconds by default, retries included, exit 6). If the shared search deadline expires while reading hits, that counts once under `operation="search"`, regardless of how many reads were in flight. |
 | `muster_transaction_duration_seconds` | histogram | `operation` | Time inside the store, per call |
 | `muster_lease_renewals_total` | counter | `result` | Renewals that extended a live lease, and those that revived an expired claim |
 | `muster_lease_expiries_total` | counter | — | Claims ended as `expired` |
