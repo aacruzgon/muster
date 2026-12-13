@@ -462,6 +462,19 @@ fn target_label(target: &PushTarget) -> &'static str {
     label
 }
 
+/// Whether a push is its notices' first, or repeats one that didn't go: the retry of owed
+/// pushes (#314) tries a push that failed again after 1 minute, 15 minutes, 4 hours and 18
+/// hours by default, and counting each of those failures in a machine's run of `rex` failures
+/// would bridge the hour-long gaps between a sleeping Mac's sparse pushes that keep that run
+/// from warning (docs/operations.md, "Quiet failures").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Attempt {
+    /// None of the batch's notices has had a push that didn't go.
+    First,
+    /// At least one of them has.
+    Repeat,
+}
+
 /// The push adapters, shared by every push the notifier makes.
 #[derive(Debug)]
 pub struct Pusher {
@@ -553,7 +566,9 @@ impl Pusher {
     }
 
     /// Pushes one recipient's batch to its target, counts the outcome in `metrics` and logs
-    /// one that isn't `ok`.
+    /// one that isn't `ok`. A `rex` push's outcome goes into its machine's run of failures
+    /// (`muster doctor`'s `push_failures`), except a failure of an [`Attempt::Repeat`]: that
+    /// outage was counted when the batch first failed.
     pub(crate) async fn push(
         &self,
         metrics: &Metrics,
@@ -561,16 +576,19 @@ impl Pusher {
         target: &PushTarget,
         items: &[Outgoing],
         now: Timestamp,
+        attempt: Attempt,
     ) -> Outcome {
         let (outcome, reason) = match target {
             PushTarget::Rex => {
                 let (outcome, reason) = self.rex(agent, items).await;
-                metrics.rex().record(
-                    agent.machine(),
-                    outcome,
-                    reason.as_deref(),
-                    std::time::Instant::now(),
-                );
+                if attempt == Attempt::First || outcome == Outcome::Ok {
+                    metrics.rex().record(
+                        agent.machine(),
+                        outcome,
+                        reason.as_deref(),
+                        std::time::Instant::now(),
+                    );
+                }
                 (outcome, reason)
             }
             PushTarget::Webhook(name) => (self.webhook(name, agent, items, now).await, None),

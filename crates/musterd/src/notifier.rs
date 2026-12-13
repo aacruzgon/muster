@@ -92,7 +92,7 @@ use crate::AppState;
 pub use crate::config::PUSH_RETRY_WINDOW;
 use crate::config::RetrySchedule;
 use crate::feed::{Follower, Page};
-use crate::push::{Outcome, Outgoing, PUSH_TIMEOUT, Pusher, urgent};
+use crate::push::{Attempt, Outcome, Outgoing, PUSH_TIMEOUT, Pusher, urgent};
 
 /// How often the notifier reads the change feed.
 pub const POLL: Duration = Duration::from_secs(1);
@@ -1265,6 +1265,11 @@ async fn push_one<S: Store + 'static>(
     retry: &RetrySchedule,
 ) -> bool {
     let numbers: Vec<NoticeNumber> = items.iter().map(|item| item.notice.number).collect();
+    let attempt = if tries == 0 {
+        Attempt::First
+    } else {
+        Attempt::Repeat
+    };
     let target = match state.store().push_target(&agent).await {
         Ok(Some(target)) => target,
         Ok(None) => {
@@ -1277,7 +1282,7 @@ async fn push_one<S: Store + 'static>(
         }
     };
     let outcome = pusher
-        .push(state.metrics(), &agent, &target, &items, now)
+        .push(state.metrics(), &agent, &target, &items, now, attempt)
         .await;
     let went = matches!(outcome, Outcome::Ok | Outcome::Filtered);
     let settled = if went {

@@ -216,8 +216,15 @@ fn header<'a>(got: &'a Got, name: &str) -> Option<&'a str> {
 
 async fn push_one(p: &Pusher, metrics: &Metrics, hook: &str, items: &[Outgoing]) -> Outcome {
     let target = PushTarget::Webhook(name(hook));
-    p.push(metrics, &agent("mac:w-build-3"), &target, items, noon())
-        .await
+    p.push(
+        metrics,
+        &agent("mac:w-build-3"),
+        &target,
+        items,
+        noon(),
+        Attempt::First,
+    )
+    .await
 }
 
 // ---- Formats ------------------------------------------------------------------------
@@ -675,8 +682,15 @@ async fn recipients_sharing_a_slack_name_send_in_parallel() {
         let (p, metrics) = (Arc::clone(&p), Arc::clone(&metrics));
         pushes.spawn(async move {
             let target = PushTarget::Webhook(name("team"));
-            p.push(&metrics, &agent(who), &target, &[lease(1)], noon())
-                .await
+            p.push(
+                &metrics,
+                &agent(who),
+                &target,
+                &[lease(1)],
+                noon(),
+                Attempt::First,
+            )
+            .await
         });
     }
     while let Some(outcome) = pushes.join_next().await {
@@ -849,6 +863,7 @@ async fn rex_tells_the_agent_itself_one_line_per_notice() {
             &PushTarget::Rex,
             &items,
             noon(),
+            Attempt::First,
         )
         .await;
     assert_eq!(outcome, Outcome::Ok);
@@ -863,8 +878,15 @@ async fn rex_tells_the_agent_itself_one_line_per_notice() {
     muster_testkit::script::write_executable(&failing, "#!/bin/sh\nexit 3\n");
     let p = Pusher::new(BTreeMap::new(), failing.into_os_string(), PUSH_TIMEOUT).unwrap();
     assert_eq!(
-        p.push(&metrics, &agent("mac:x"), &PushTarget::Rex, &items, noon())
-            .await,
+        p.push(
+            &metrics,
+            &agent("mac:x"),
+            &PushTarget::Rex,
+            &items,
+            noon(),
+            Attempt::First
+        )
+        .await,
         Outcome::Failed
     );
     let p = Pusher::new(
@@ -874,8 +896,15 @@ async fn rex_tells_the_agent_itself_one_line_per_notice() {
     )
     .unwrap();
     assert_eq!(
-        p.push(&metrics, &agent("mac:x"), &PushTarget::Rex, &items, noon())
-            .await,
+        p.push(
+            &metrics,
+            &agent("mac:x"),
+            &PushTarget::Rex,
+            &items,
+            noon(),
+            Attempt::First
+        )
+        .await,
         Outcome::Failed
     );
     assert_eq!(metrics.count(Counter::Push("rex", "failed")), 2);
@@ -908,6 +937,7 @@ async fn a_hanging_rex_agent_times_out() {
             &PushTarget::Rex,
             &[lease(1843)],
             noon(),
+            Attempt::First,
         )
         .await;
     assert_eq!(outcome, Outcome::Timeout);
@@ -953,7 +983,14 @@ async fn rex_failures_follow_the_machine_across_recipients() {
     for who in ["mac:w1", "mac:w2", "debian:w1"] {
         assert_eq!(
             failed
-                .push(&metrics, &agent(who), &PushTarget::Rex, &items, noon())
+                .push(
+                    &metrics,
+                    &agent(who),
+                    &PushTarget::Rex,
+                    &items,
+                    noon(),
+                    Attempt::First
+                )
                 .await,
             Outcome::Failed
         );
@@ -971,11 +1008,67 @@ async fn rex_failures_follow_the_machine_across_recipients() {
         [pc.clone(), ("mac".to_owned(), 2, "refused".to_owned())]
     );
     assert_eq!(
-        ok.push(&metrics, &agent("mac:w3"), &PushTarget::Rex, &items, noon())
-            .await,
+        ok.push(
+            &metrics,
+            &agent("mac:w3"),
+            &PushTarget::Rex,
+            &items,
+            noon(),
+            Attempt::First
+        )
+        .await,
         Outcome::Ok
     );
     assert_eq!(streaks(), [pc]);
+}
+
+/// A retry that fails again (#314) adds nothing to its machine's run of failures, which the
+/// batch's first failure already counted, so a sleeping Mac's retries at 1 and 15 minutes
+/// don't bridge the hour between its sparse pushes; a retry that goes ends the run.
+#[tokio::test]
+async fn a_repeat_that_fails_is_not_counted_again_and_one_that_goes_clears() {
+    let dir = tempfile::tempdir().unwrap();
+    let failed = stand_in(dir.path(), "failed", "echo asleep >&2\nexit 1");
+    let ok = stand_in(dir.path(), "ok", "exit 0");
+    let metrics = Metrics::new();
+    async fn push(p: &Pusher, metrics: &Metrics, attempt: Attempt) -> Outcome {
+        let items = [lease(1843)];
+        p.push(
+            metrics,
+            &agent("mac:w1"),
+            &PushTarget::Rex,
+            &items,
+            noon(),
+            attempt,
+        )
+        .await
+    }
+    let attempts = || {
+        metrics
+            .rex()
+            .active(std::time::Instant::now())
+            .map(|(m, s)| (m.to_string(), s.attempts))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        push(&failed, &metrics, Attempt::First).await,
+        Outcome::Failed
+    );
+    for _ in 0..3 {
+        assert_eq!(
+            push(&failed, &metrics, Attempt::Repeat).await,
+            Outcome::Failed
+        );
+    }
+    assert_eq!(attempts(), [("mac".to_owned(), 1)]);
+    assert_eq!(metrics.count(Counter::Push("rex", "failed")), 4);
+    assert_eq!(
+        push(&failed, &metrics, Attempt::First).await,
+        Outcome::Failed
+    );
+    assert_eq!(attempts(), [("mac".to_owned(), 2)]);
+    assert_eq!(push(&ok, &metrics, Attempt::Repeat).await, Outcome::Ok);
+    assert_eq!(attempts(), []);
 }
 
 /// A failed `rex` push says why: the last line `rex-agent` wrote to standard error, made one
