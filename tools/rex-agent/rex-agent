@@ -2363,9 +2363,19 @@ def keeper_pid(d, name):
         return None
     if not pid_alive(pid):
         return None
-    cmd = subprocess.run(["ps", "-p", str(pid), "-o", "command="], capture_output=True,
-                         text=True).stdout
-    return pid if cmd.split()[-2:] == ["lease-keep", name] else None
+    return pid if proc_command(pid).split()[-2:] == ["lease-keep", name] else None
+
+
+def proc_command(pid):
+    """PID's whole command line, as `ps` gives it, or '' when ps can't say. `-ww`, because ps
+    otherwise cuts it to $COLUMNS, which Claude Code sets to the pane's width in its hooks'
+    environment: a lease keeper that a hook started in a narrow pane never found itself, so each
+    one left after a single period and the claim went unkept between turns (GitHub #351)."""
+    try:
+        return subprocess.run(["ps", "-ww", "-p", str(pid), "-o", "command="],
+                              capture_output=True, text=True).stdout
+    except OSError:
+        return ""
 
 
 def cmd_lease_keep(a):
@@ -3734,9 +3744,7 @@ def agy_start_flush(name):
     pid_file = os.path.join(AGY_SESSIONS, "%s.flush.pid" % name)
     old = read_json(pid_file)
     if isinstance(old, dict) and pid_alive(old.get("pid")):
-        p = subprocess.run(["ps", "-p", str(old["pid"]), "-o", "command="],
-                           capture_output=True, text=True)
-        if ("agy-flush %s" % name) in p.stdout:
+        if ("agy-flush %s" % name) in proc_command(old["pid"]):
             return
     os.makedirs(AGY_SESSIONS, exist_ok=True)
     proc = subprocess.Popen([sys.executable, SELF, "agy-flush", name],
@@ -6060,8 +6068,7 @@ def cmd_revive(a):
 def ensure_codex_watcher(d, name, meta):
     """Start the Codex worker's watcher unless its recorded one is still running."""
     wpid = meta.get("watcher_pid")
-    if wpid and pid_alive(wpid) and ("codex-watch %s" % name) in subprocess.run(
-            ["ps", "-p", str(wpid), "-o", "command="], capture_output=True, text=True).stdout:
+    if wpid and pid_alive(wpid) and ("codex-watch %s" % name) in proc_command(wpid):
         return
     log = open(os.path.join(d, "watcher.log"), "a")
     w = subprocess.Popen([sys.executable, SELF, "codex-watch", name],
@@ -6157,8 +6164,7 @@ def cmd_close(a):
     wpid = meta.get("watcher_pid")
     if wpid and pid_alive(wpid):
         # Only the recorded pid, and only if it is still this worker's watcher.
-        p = subprocess.run(["ps", "-p", str(wpid), "-o", "command="], capture_output=True, text=True)
-        if ("codex-watch %s" % a.name) in p.stdout:
+        if ("codex-watch %s" % a.name) in proc_command(wpid):
             os.kill(int(wpid), 15)
     hdir = meta.get("agy_hooks_dir")
     if hdir and "zzz-rex-agent-hooks-" in hdir and os.path.isdir(hdir):
@@ -6811,8 +6817,7 @@ def start_quota_watch():
         return
     old = read_json(QUOTA_WATCH_PID)
     if isinstance(old, dict) and pid_alive(old.get("pid")):
-        p = subprocess.run(["ps", "-p", str(old["pid"]), "-o", "command="], capture_output=True, text=True)
-        if "quota-watch" in p.stdout:
+        if "quota-watch" in proc_command(old["pid"]):
             return
     os.makedirs(HOME, exist_ok=True)
     log = open(os.path.join(HOME, "quota-watch.log"), "a")

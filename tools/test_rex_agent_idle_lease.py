@@ -11,6 +11,7 @@ import argparse
 import json
 import os
 import subprocess
+import sys
 import time
 import unittest
 from unittest import mock
@@ -182,6 +183,24 @@ class LeaseKeeperTest(Base):
             self.ra.cmd_lease_keep(argparse.Namespace(name=NAME))
         self.assertEqual(len(turns), 2, "it went on after the failure")
         self.assertTrue(any("this turn failed" in l and "rex went away" in l for l in logged))
+
+    def test_a_keeper_is_found_whatever_columns_says(self):
+        # Claude Code runs its hooks with COLUMNS set to the pane's width, and a keeper started
+        # by a hook inherits it. procps `ps` cut `-o command=` to that width, so in a pane
+        # narrower than the keeper's command line neither the hook nor the keeper found it:
+        # each keeper left after one period ("another keeper took over") and the claim went
+        # unkept between turns (m-graph-fields, muster-147, on the PC, 2026-12-13).
+        name = "w-" + "n" * 40
+        keeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", "lease-keep", name])
+        try:
+            with open(os.path.join(self.d, "lease-keeper.pid"), "w") as f:
+                f.write("%d\n" % keeper.pid)
+            with mock.patch.dict(os.environ, {"COLUMNS": "40"}):
+                self.assertEqual(self.ra.keeper_pid(self.d, name), keeper.pid)
+            self.assertIsNone(self.ra.keeper_pid(self.d, "w-other"))
+        finally:
+            keeper.kill()
+            keeper.wait()
 
 
 if __name__ == "__main__":
