@@ -1227,7 +1227,7 @@ async fn a_shorter_renewal_keeps_a_longer_lease() {
     assert_eq!(again.lease_until, long.lease_until);
     // Nobody renews after that: the reaper ends the claim at the long lease's end.
     fx.advance(7_200 - 60 - 1);
-    assert!(fx.store.expire_leases(fx.now()).await.unwrap().is_empty());
+    assert_eq!(fx.store.expire_leases(fx.now()).await.unwrap().len(), 0);
     fx.advance(1);
     assert_eq!(fx.store.expire_leases(fx.now()).await.unwrap().len(), 1);
     assert_eq!(fx.get("pj-1").await.status(), Status::Open);
