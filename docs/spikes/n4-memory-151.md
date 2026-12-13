@@ -55,7 +55,7 @@ A search across every project holds what the store sends of every project's hits
 
 So `musterd` runs one at a time, and another waits for its turn, then is answered busy (503, exit 5, `Retry-After`). In these runs it waited up to 2 seconds: 88 to 98 of the mix's searches across every project and 900 of the bad case's were answered busy.
 
-After the audit of #364 the wait became half a second, so that the wait and the search's 2 seconds fit in the CLI's 2.5-second attempt: with a 2-second wait, the audit's second search got its turn after 1.5 s and answered at 3.5 s. The runs weren't repeated, so the counts above are the 2-second wait's. The cost is at smaller scale: a lone search takes 1.2 s at 100,000 tasks (#132), so there a second one sent in the first 0.7 s of the first is answered busy.
+After the audit of #364 the wait became 400 ms, so that the wait and the search's 2 seconds leave 100 ms of the CLI's 2.5-second attempt: with a 2-second wait, the audit's second search got its turn after 1.5 s and answered at 3.5 s. The runs weren't repeated, so the counts above are the 2-second wait's. The cost is at smaller scale: a lone search takes 1.2 s at 100,000 tasks (#132), so there a second one sent in the first 0.8 s of the first is answered busy.
 
 ## For the units
 

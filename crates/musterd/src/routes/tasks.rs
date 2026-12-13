@@ -29,10 +29,11 @@ const LIST_MAX: NonZeroU32 = NonZeroU32::new(500).unwrap();
 /// over 100 MiB until its deadline, and none answers within it (S7's), so a second would only
 /// double what `musterd` needs.
 const ACROSS_AT_ONCE: usize = 1;
-/// How long a search across every project waits for its turn before it is answered busy: half a
-/// second, so that the wait and the store's 2 s for the search itself fit in the 2.5 s the CLI
-/// gives an attempt. After a longer wait, an answer can come once the CLI has stopped listening.
-const ACROSS_WAIT: Duration = Duration::from_millis(500);
+/// How long a search across every project waits for its turn before it is answered busy. With
+/// the store's 2 s for the search itself that is 2.4 s, which leaves 100 ms of the 2.5 s the CLI
+/// gives an attempt for the network and the answer. After a longer wait, an answer can come once
+/// the CLI has stopped listening.
+const ACROSS_WAIT: Duration = Duration::from_millis(400);
 
 /// The cap on searches across every project at once (GitHub #151).
 ///
@@ -336,10 +337,15 @@ mod gate_tests {
     }
 
     #[test]
-    fn the_wait_and_the_search_fit_in_the_clis_attempt() {
-        // 2.5 s: docs/concurrency.md, "Retries and timeouts".
+    fn the_wait_and_the_search_leave_room_in_the_clis_attempt() {
+        // 2.5 s: docs/concurrency.md, "Retries and timeouts". The margin is for the network and
+        // the answer.
         let longest = SearchGate::default().wait + muster_store::TRANSACTION_TIMEOUT;
-        assert!(longest <= Duration::from_millis(2500), "{longest:?}");
+        let margin = Duration::from_millis(100);
+        assert!(
+            longest + margin <= Duration::from_millis(2500),
+            "{longest:?}"
+        );
     }
 
     #[tokio::test]
