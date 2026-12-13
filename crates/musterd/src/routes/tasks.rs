@@ -1,6 +1,6 @@
 //! Tasks: the lists and searches, one task with its history, and creating and editing one.
 
-use core::num::NonZeroU32;
+use core::num::{NonZeroU32, NonZeroU64};
 use core::time::Duration;
 
 use axum::extract::State;
@@ -28,6 +28,12 @@ use crate::metrics::Metrics;
 const DEFAULT_LIMIT: NonZeroU32 = NonZeroU32::new(20).unwrap();
 /// How many tasks `list` gives a page when the request names no limit.
 const LIST_DEFAULT: NonZeroU32 = NonZeroU32::new(100).unwrap();
+/// How much task text (`Task::text_len`, in characters) one page of `list`, `ready` or
+/// `search` holds: the page ends with the task that takes it to 4 MiB or past it, so it is
+/// shorter than its limit when its tasks are large, and holds one task however large.
+/// Counted by count alone, 8 clients reading pages of 25 tasks with 1 MiB bodies took
+/// `musterd` to its 368M limit (GitHub #393).
+pub(crate) const PAGE_BYTES: NonZeroU64 = NonZeroU64::new(4 << 20).unwrap();
 
 /// How many searches across every project `musterd` runs at once: one. At N4's scale each holds
 /// over 100 MiB until its deadline, and none answers within it (S7's), so a second would only
@@ -36,7 +42,8 @@ const ACROSS_AT_ONCE: usize = 1;
 /// How long a search across every project waits for its turn before it is answered busy. With
 /// the store's 2 s for the search itself that is 2.4 s, which leaves 100 ms of the 2.5 s the CLI
 /// gives an attempt for the network and the answer. After a longer wait, an answer can come once
-/// the CLI has stopped listening.
+/// the CLI has stopped listening. The margin needs the store's timeout at 2.1 s or less: revisit
+/// this wait if that timeout ever becomes configurable.
 const ACROSS_WAIT: Duration = Duration::from_millis(400);
 /// How many of a search's hits have their task read at once. One at a time, 500 hits' reads
 /// took about 0.5 s at 100,000 tasks and 0.5 to 2 s at N4; 8 at a time, 0.1 to 0.2 s
@@ -157,16 +164,18 @@ pub(super) async fn ready<S: Store + 'static>(
         labels: params.label.into_iter().collect(),
         limit: params.limit.unwrap_or(DEFAULT_LIMIT),
     };
-    let tasks = state.store().ready(&query, state.now()).await?;
+    let tasks = state
+        .store()
+        .ready_within(&query, state.now(), PAGE_BYTES)
+        .await?;
     json(&TaskList {
         tasks: views(&tasks),
         next: None,
     })
 }
 
-/// `GET /v1/tasks`: one page in id order, with `next` when more follow.
-///
-/// The store is asked for one task more than the page, to know whether one follows.
+/// `GET /v1/tasks`: one page in id order, with `next` when more follow. The page is cut at
+/// [`PAGE_BYTES`] as well as at its limit, and `next` is then its last task too.
 pub(super) async fn list<S: Store + 'static>(
     State(state): State<AppState<S>>,
     _: Seen,
@@ -180,14 +189,15 @@ pub(super) async fn list<S: Store + 'static>(
         labels: params.label.into_iter().collect(),
         claimed_by: params.claimed_by,
         after: params.after,
-        limit: NonZeroU32::new(page.get() + 1),
+        limit: Some(page),
     };
-    let mut tasks = state.store().tasks(&filter).await?;
-    let more = tasks.len() > page.get() as usize;
-    tasks.truncate(page.get() as usize);
-    let next = more.then(|| tasks.last().map(|t| t.id.clone())).flatten();
+    let page = state.store().task_page(&filter, PAGE_BYTES).await?;
+    let next = page
+        .more
+        .then(|| page.tasks.last().map(|t| t.id.clone()))
+        .flatten();
     json(&TaskList {
-        tasks: views(&tasks),
+        tasks: views(&page.tasks),
         next,
     })
 }
@@ -226,6 +236,7 @@ async fn search_answer<S: Store + 'static>(
         search,
         store.transaction_timeout(),
         state.metrics(),
+        |ids| async move { store.text_lens(&ids).await },
         |id| async move { store.task(&id).await },
     )
     .await?;
@@ -247,26 +258,35 @@ fn search_error(error: StoreError) -> ApiError {
     }
 }
 
-/// `search` and its hits' tasks ([`hit_views`]), all done within `budget` counted from the
+/// `search`, then the hits that fit in [`PAGE_BYTES`] by their tasks' sizes (`sizes`, one
+/// read), then their tasks ([`hit_views`]), all done within `budget` counted from the
 /// search's start, not from its end.
-async fn searched<F, Fut>(
+async fn searched<Z, ZFut, F, Fut>(
     search: impl Future<Output = StoreResult<Vec<SearchHit>>>,
     budget: Duration,
     metrics: &Metrics,
+    sizes: Z,
     read: F,
 ) -> ApiResult<Vec<SearchHitView>>
 where
+    Z: FnOnce(Vec<TaskId>) -> ZFut,
+    ZFut: Future<Output = StoreResult<Vec<u64>>>,
     F: Fn(TaskId) -> Fut,
     Fut: Future<Output = StoreResult<Task>>,
 {
     let until = Instant::now() + budget;
-    let found = search.await.map_err(search_error)?;
-    tokio::time::timeout_at(until, hit_views(found, read))
-        .await
-        .map_err(|_| {
-            metrics.search_reads_timed_out();
-            search_timeout()
-        })?
+    let mut found = search.await.map_err(search_error)?;
+    let fitting = async {
+        let lens = sizes(found.iter().map(|hit| hit.task.clone()).collect())
+            .await
+            .map_err(search_error)?;
+        found.truncate(muster_store::within_bytes(lens, PAGE_BYTES));
+        hit_views(found, read).await
+    };
+    tokio::time::timeout_at(until, fitting).await.map_err(|_| {
+        metrics.search_reads_timed_out();
+        search_timeout()
+    })?
 }
 
 /// The hits with their tasks, in the store's order, [`HIT_READS_AT_ONCE`] tasks read at a time.
@@ -562,6 +582,11 @@ mod hit_tests {
         .unwrap()
     }
 
+    /// Every task's size as none, so no hit is cut for its size.
+    async fn small(ids: Vec<TaskId>) -> StoreResult<Vec<u64>> {
+        Ok(vec![0; ids.len()])
+    }
+
     fn ids(views: &[SearchHitView]) -> Vec<String> {
         views.iter().map(|v| v.task.id.to_string()).collect()
     }
@@ -602,7 +627,7 @@ mod hit_tests {
         // Bounded here, so that reads without the deadline fail the test rather than hang it.
         let err = tokio::time::timeout(
             Duration::from_secs(2),
-            searched(found, budget, &metrics, read),
+            searched(found, budget, &metrics, small, read),
         )
         .await
         .expect("it ended at the deadline")
@@ -627,13 +652,18 @@ mod hit_tests {
             async { Err(timeout()) },
             budget,
             &metrics,
+            small,
             |id| async move { Ok(task(&id)) },
         )
         .await
         .unwrap_err();
-        let read = searched(async { Ok(vec![hit(1)]) }, budget, &metrics, |_| async {
-            Err(timeout())
-        })
+        let read = searched(
+            async { Ok(vec![hit(1)]) },
+            budget,
+            &metrics,
+            small,
+            |_| async { Err(timeout()) },
+        )
         .await
         .unwrap_err();
         assert_eq!(search, search_timeout());
@@ -653,7 +683,7 @@ mod hit_tests {
             tokio::time::sleep(search).await;
             Ok((1..=20).map(hit).collect())
         };
-        searched(found, budget, &Metrics::new(), |id| async move {
+        searched(found, budget, &Metrics::new(), small, |id| async move {
             tokio::time::sleep(read).await;
             Ok(task(&id))
         })
@@ -687,6 +717,7 @@ mod hit_tests {
             async { Err(StoreError::Unavailable("connection refused".into())) },
             Duration::from_secs(30),
             &Metrics::new(),
+            small,
             |id| {
                 reads.fetch_add(1, Ordering::SeqCst);
                 async move { Ok(task(&id)) }
