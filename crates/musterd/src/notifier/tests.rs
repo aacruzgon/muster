@@ -3090,6 +3090,108 @@ async fn a_push_that_goes_lets_the_owed_ones_follow_at_the_next_sweep() {
     assert_eq!(calls(&log).len(), 9, "pushed again after it went");
 }
 
+/// The notifier's retries of a push that failed are repeats: a sleeping Mac's first push and
+/// two retries that fail too make one failure in its machine's run of `rex` failures, not
+/// three, while `/metrics` counts all three.
+#[tokio::test]
+async fn a_retry_that_fails_again_adds_nothing_to_the_machines_rex_failures() {
+    let mut fx = Fx::new().await;
+    with_cursor(&fx);
+    // Two quick retries, then a minute's wait, past the end of the test.
+    fx.state
+        .notices()
+        .set_retry(schedule(200, &[200, 200, 60_000, 60_000]));
+    let log = rex_counting(&fx, &[1, 2, 3], &[]);
+    fx.push_to_rex("mac:w1").await;
+    fx.watch("mac:w1", Some("uwb"), &[NoticeKind::Closed]).await;
+    let task = fx.task().await;
+    fx.start();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    fx.close("mac:orch", &task, Credential::Force).await;
+    assert_eq!(called(&log, 6).await.len(), 6);
+    let closed = fx.inbox("mac:w1").await.pop().unwrap();
+    let owed = [("mac:w1".to_owned(), closed.number.get(), 3)];
+    assert_eq!(fx.wait_owed(&owed).await, owed);
+    let attempts: Vec<(String, u64)> = fx
+        .state
+        .metrics()
+        .rex()
+        .active(std::time::Instant::now())
+        .map(|(machine, streak)| (machine.to_string(), streak.attempts))
+        .collect();
+    assert_eq!(attempts, [("mac".to_owned(), 1)]);
+    assert_eq!(
+        fx.state
+            .metrics()
+            .count(crate::metrics::Counter::Push("rex", "failed")),
+        3
+    );
+}
+
+/// A push filtered out sends nothing, so it says nothing of whether the target answers: the
+/// recipient's wait after a push that failed stands, where a push delivered would end it.
+#[tokio::test]
+async fn a_push_filtered_out_leaves_the_recipients_wait_alone() {
+    let mut fx = Fx::new().await;
+    let task = fx.task().await;
+    fx.seen("mac:w1").await;
+    let name: muster_core::WebhookName = "team".parse().unwrap();
+    let webhooks = Config::parse(
+        r#"
+bind = "100.99.23.103:7070"
+allowed_peers = ["alans-macbook-pro"]
+machine_tokens = "/tmp/machine-tokens.toml"
+database_url = "ws://127.0.0.1:8000"
+database_user = "musterd"
+[push.webhook.team]
+format = "ntfy"
+url = "https://ntfy.example.net/t"
+kinds = ["health"]
+"#,
+        std::path::Path::new("musterd.toml"),
+        None,
+    )
+    .unwrap()
+    .push
+    .webhook;
+    let pusher = Arc::new(
+        crate::push::Pusher::new(webhooks, "rex-agent".into(), crate::push::PUSH_TIMEOUT).unwrap(),
+    );
+    let ctx = fx.ctx("mac:w1");
+    let _ = fx
+        .mem
+        .set_push(&ctx, Some(PushTarget::Webhook(name)), &rsp)
+        .await
+        .unwrap();
+    let notice = fx
+        .written(
+            "mac:w1",
+            &task,
+            "ev-1",
+            fx.clock.now() - SignedDuration::from_secs(1),
+        )
+        .await;
+    let now = tokio::time::Instant::now();
+    pusher.hold_off(&agent("mac:w1"), now + Duration::from_secs(30));
+    let went = super::push_one(
+        fx.state.clone(),
+        Arc::clone(&pusher),
+        agent("mac:w1"),
+        vec![crate::push::Outgoing {
+            notice,
+            urgent: false,
+        }],
+        0,
+        fx.clock.now(),
+        &schedule(1_000, &[1_000]),
+    )
+    .await;
+    assert!(went);
+    assert_eq!(fx.owed().await, []);
+    assert!(!pusher.may_retry(&agent("mac:w1"), now + Duration::from_secs(29)));
+    assert!(pusher.may_retry(&agent("mac:w1"), now + Duration::from_secs(30)));
+}
+
 /// A retry takes only the recipient's notices below its first one waiting in the window's
 /// batch, whatever counter the sweep read: those are its batch's to push, once, after the
 /// retry, which runs as the recipient's push.
