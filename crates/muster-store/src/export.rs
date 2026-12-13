@@ -20,7 +20,7 @@
 //!   skipping the rows of that task already sent (`START`). Both indexes are `UNIQUE`, so the
 //!   order has no ties, and the skip is never more than one task's edges or notes.
 //!
-//! `export_pages_are_ordered_index_and_range_scans` (`status_index_tests.rs`) fails if a plan
+//! `export_pages_are_ordered_index_and_range_scans` (`export_tests.rs`) fails if a plan
 //! gains a `Sort` or loses its range, index or `Limit`.
 //!
 //! Records that fail to decode or break a core invariant end the export with an error, just as

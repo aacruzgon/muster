@@ -65,7 +65,7 @@ const ZSTD: &str = "zstd";
 const MAX_ANSWER: u64 = 10 * 1024 * 1024;
 
 /// How long a streamed answer's body may take once its headers have arrived: the server's
-/// bound on an export, 5 minutes (`muster_store::EXPORT_TIMEOUT`), and a minute more for
+/// bound on an export, 4 minutes (`muster_store::EXPORT_TIMEOUT`), and two minutes more for
 /// the network and the last pages in flight.
 const STREAMED_BODY: Duration = Duration::from_mins(6);
 
