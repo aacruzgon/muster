@@ -194,11 +194,14 @@ other and the orchestrator.
   `git status`. Other sessions' sandboxes don't change, and the worker can't edit the file (its
   sandbox keeps `.codex/` read-only). Codex reads the file only when the main repository is
   trusted in Codex (a worktree takes its repository's trust); otherwise it is ignored without a
-  word and the worker can't write its share folder or commit. **The limit:** the worktree's git
-  dir is writable, so a worker could repoint its `commondir` at a git dir of its own, whose
-  `config` (a `core.fsmonitor`, say) then runs outside any sandbox at the next `git` command in
-  that worktree, `rex-agent close`'s `git worktree remove` included. The same holds for an `agy`
-  worker (#270). `resume` writes it again, drops an `--add-dir` from an
+  word and the worker can't write its share folder or commit. **Worktree safety (#315).** Both
+  Codex and `agy` workers can write their worktree's git dir. A redirected `commondir` can make
+  Git run commands from a different config outside the sandbox. Before `resume`, `revive` or
+  `close --remove-worktree`, rex-agent checks the worktree's `.git` file against the recorded
+  repository, `commondir` against its common git dir and `gitdir` against the worktree's `.git`.
+  If it refuses, use `close NAME` without removal to stop the worker and inspect the files
+  without running Git there. These checks can't protect Git commands you run yourself or stop a
+  concurrent change after the check. `resume` writes the Codex config again, drops an `--add-dir` from an
   older launch, and, on the daemon, leaves out `-a`, `-s`, `--approve-for-me` and `-c`
   sandbox/approval/permission keys: `codex resume --remote` quits on any of them ("Permission
   overrides are not supported when resuming a remote task"), and the thread keeps its approval
