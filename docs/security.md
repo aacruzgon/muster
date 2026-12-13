@@ -77,6 +77,7 @@ How `musterd` checks a connecting peer is one setting, `peer_check` in `musterd.
   - So a stolen copy of the key can fetch encrypted backups and their manifests, and write a false receipt, which would make `muster doctor` report a copy and a drill that never happened. It can't open a shell, change or delete a backup, or read or write anything else.
   - The job asks for that key alone (`IdentitiesOnly=yes`, no agent, no shared connection), so it doesn't fall back to your own key, which has a shell.
   - **[Tailscale SSH](https://tailscale.com/kb/1193/tailscale-ssh) must stay off on the PC** (it was off on 2026-12-09). It takes over port 22 for connections from the tailnet, where the restriction in `authorized_keys` would not apply.
+- **On the P7, the job's permission is its own.** The LaunchAgent starts `Muster Backup.app`, which is allowed on removable volumes and runs only the installed `p7-backup` ([The disk permission](runbook.md#the-disk-permission)); `/usr/bin/python3` needs no Full Disk Access. Whoever can write the installed script can use the permission.
 - **The backup's age key can be read by any process running as you on the Mac, with no prompt.** It is the keychain item `muster-backup-age-key`, which `security` created and therefore trusts, and any process can run `security find-generic-password -s muster-backup-age-key -w`. That is the price of a drill that runs with no one to answer. Such a process, with a backup from the P7 or from the PC, can read the whole database, claim tokens included.
 
 ## Data
