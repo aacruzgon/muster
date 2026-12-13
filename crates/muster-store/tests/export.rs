@@ -1,6 +1,6 @@
 //! `Store::export` (roadmap **B1**): every project, task, edge and note in one read-only
 //! snapshot, ordered deterministically, matching `MemStore` and running against a real
-//! seeded SurrealDB server.
+//! seeded SurrealDB server, the same whatever the page size (GitHub #392).
 
 #[path = "support/runtime.rs"]
 mod runtime;
@@ -8,6 +8,7 @@ mod runtime;
 #[path = "support/seed.rs"]
 mod seed;
 
+use core::num::NonZeroU32;
 use std::collections::BTreeSet;
 
 use jiff::{SignedDuration, Timestamp};
@@ -24,6 +25,19 @@ use muster_store::{
 use muster_testkit::mem::{MemClock, MemStore};
 use muster_testkit::surreal::Storage;
 use runtime::run;
+
+/// The page sizes every export test reads at: one record a page, so every cursor moves past
+/// a task with two edges or two notes; two and three, so pages end inside and between them;
+/// and one page for everything.
+const PAGES: [u32; 4] = [1, 2, 3, 1000];
+
+fn page(n: u32) -> NonZeroU32 {
+    NonZeroU32::new(n).unwrap()
+}
+
+async fn export<S: Store>(store: &S, n: u32) -> Result<ExportSnapshot, StoreError> {
+    store.export(page(n)).collect().await
+}
 
 fn key(s: &str) -> ProjectKey {
     s.parse().unwrap()
@@ -312,16 +326,18 @@ fn normalize(snap: &ExportSnapshot) -> ExportSnapshot {
 fn empty_database_exports_empty_snapshot() {
     run(|| async {
         let store = embedded_store("mem://").await;
-        let snap = store.export().await.unwrap();
-        assert_eq!(
-            snap,
-            ExportSnapshot {
-                projects: Vec::new(),
-                tasks: Vec::new(),
-                links: Vec::new(),
-                notes: Vec::new(),
-            }
-        );
+        for n in PAGES {
+            let snap = export(&store, n).await.unwrap();
+            assert_eq!(
+                snap,
+                ExportSnapshot {
+                    projects: Vec::new(),
+                    tasks: Vec::new(),
+                    links: Vec::new(),
+                    notes: Vec::new(),
+                }
+            );
+        }
     });
 }
 
@@ -333,13 +349,21 @@ fn export_matches_memstore_on_mem_and_surrealkv() {
         run(move || async move {
             let mem = MemStore::new(MemClock::new("2026-12-01T10:00:00Z".parse().unwrap()));
             seed_store(&mem).await;
-            let mem_snap = mem.export().await.unwrap();
+            let mem_snap = export(&mem, 1000).await.unwrap();
 
             let store = embedded_store(&endpoint).await;
             seed_store(&store).await;
-            let db_snap = store.export().await.unwrap();
+            let db_snap = export(&store, 1000).await.unwrap();
 
             assert_eq!(normalize(&db_snap), normalize(&mem_snap));
+            for n in PAGES {
+                assert_eq!(export(&store, n).await.unwrap(), db_snap, "page {n}");
+                assert_eq!(
+                    export(&mem, n).await.unwrap(),
+                    mem_snap,
+                    "MemStore page {n}"
+                );
+            }
 
             // Prove numeric task-id order across digit boundaries (9 < 10 < 11).
             let ids: Vec<String> = db_snap.tasks.iter().map(|t| t.id.to_string()).collect();
@@ -387,7 +411,7 @@ fn export_fails_loudly_on_corrupt_task_record() {
             )
             .await
             .unwrap();
-        let err = store.export().await.unwrap_err();
+        let err = export(&store, 1000).await.unwrap_err();
         assert!(
             matches!(err, StoreError::Invariant(_)),
             "expected invariant violation, got: {err:?}"
@@ -436,7 +460,7 @@ fn export_fails_loudly_on_corrupt_task_record() {
         let mut raw = serde_json::to_value(TaskRecord::from(created)).unwrap();
         raw["status"] = serde_json::json!("in_progress");
         mem.plant_record(raw).unwrap();
-        let mem_err = mem.export().await.unwrap_err();
+        let mem_err = export(&mem, 1000).await.unwrap_err();
         assert!(
             matches!(mem_err, StoreError::Invariant(_)),
             "expected MemStore invariant violation, got: {mem_err:?}"
@@ -454,9 +478,12 @@ fn export_against_a_seeded_scratch_server() {
         seed_store(&mem).await;
         seed_store(&store).await;
 
-        let got = store.export().await.unwrap();
-        let want = mem.export().await.unwrap();
+        let got = export(&store, 1000).await.unwrap();
+        let want = export(&mem, 1000).await.unwrap();
         assert_eq!(normalize(&got), normalize(&want));
+        for n in PAGES {
+            assert_eq!(export(&store, n).await.unwrap(), got, "page {n}");
+        }
         assert_eq!(got.projects.len(), 2);
         assert_eq!(got.tasks.len(), 13);
         assert_eq!(got.links.len(), 5);
