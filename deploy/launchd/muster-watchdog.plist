@@ -21,7 +21,7 @@
   </dict>
   <key>RunAtLoad</key>
   <true/>
-  <!-- A run missed while the Mac slept happens at the wake. -->
+  <!-- A run due while the Mac sleeps is missed (launchd.plist(5)). -->
   <key>StartInterval</key>
   <integer>__INTERVAL__</integer>
   <key>ProcessType</key>
