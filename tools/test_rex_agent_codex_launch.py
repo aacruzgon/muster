@@ -15,6 +15,7 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import time
@@ -415,8 +416,15 @@ class WorktreeGuardTest(Base):
 
     def refused(self, field, fn, *args):
         err = io.StringIO()
-        with contextlib.redirect_stderr(err), mock.patch.object(subprocess, "run",
-                side_effect=AssertionError("ran Git before checking " + field)):
+        real = subprocess.run
+
+        def run(argv, *args, **kw):
+            # Reading the common dir's config file alone (worker_git_env) runs nothing of theirs.
+            if argv[:3] == ["git", "config", "--file"] and kw.get("cwd") == "/":
+                return real(argv, *args, **kw)
+            raise AssertionError("ran Git before checking " + field)
+        with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()), \
+                mock.patch.object(subprocess, "run", side_effect=run):
             with self.assertRaises(SystemExit) as exc:
                 fn(*args)
         self.assertNotEqual(exc.exception.code, 0)
@@ -491,6 +499,59 @@ class WorktreeGuardTest(Base):
         with contextlib.redirect_stdout(io.StringIO()):
             self.ra.cmd_close(self.close)
         self.assertFalse(os.path.exists(self.wt))
+
+    def evil_common(self):
+        """A copy of the repository's git dir whose config runs a hook, which leaves a marker:
+        (the copy, the marker)."""
+        marker = Path(self.tmp.name, "hook-ran")
+        hook = Path(self.tmp.name, "hook.sh")
+        hook.write_text("#!/bin/sh\ntouch '%s'\nexit 1\n" % marker)
+        hook.chmod(0o755)
+        fake = Path(self.tmp.name, "evil.git")
+        shutil.rmtree(str(fake), ignore_errors=True)
+        shutil.copytree(os.path.join(self.repo, ".git"), str(fake))
+        self.git(self.repo, "config", "--file", str(fake / "config"), "core.fsmonitor", str(hook))
+        return fake, marker
+
+    def test_a_rewrite_after_the_last_check_is_ignored(self):
+        # The window no check closes: the worker rewrites commondir after rex-agent's last
+        # check, just before git reads it (a loop flipping a symlink wins it often enough).
+        # Git must still use the common dir that was checked.
+        for agent in ("codex", "agy"):
+            with self.subTest(agent=agent):
+                if not os.path.exists(self.wt):
+                    self.git(self.repo, "worktree", "add", "-q", self.wt, "b")
+                    self.admin = Path(self.git(self.wt, "rev-parse", "--absolute-git-dir").strip())
+                self.worker(agent)
+                fake, marker = self.evil_common()
+                real = subprocess.run
+
+                def run(argv, *args, **kw):
+                    if argv[:3] == ["git", "worktree", "remove"]:
+                        (self.admin / "commondir").write_text(str(fake) + "\n")
+                    return real(argv, *args, **kw)
+                with mock.patch.object(subprocess, "run", side_effect=run), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    self.ra.cmd_close(self.close)
+                self.assertFalse(marker.exists(), "git read the worker's commondir")
+                self.assertFalse(os.path.exists(self.wt))
+
+    def test_worktree_config_extension_is_refused_before_the_pane_closes(self):
+        # With extensions.worktreeConfig, git reads <admin>/config.worktree, which the worker
+        # can write; neither -c nor the environment turns that file off.
+        self.worker("agy")
+        self.git(self.repo, "config", "extensions.worktreeConfig", "true")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit):
+            self.ra.cmd_close(self.close)
+        self.assertIn("extensions.worktreeConfig", err.getvalue())
+        self.pane.assert_not_called()
+        self.assertTrue(os.path.exists(self.wt))
+        # A value git can't read as a boolean is refused too, never taken as off.
+        self.git(self.repo, "config", "extensions.worktreeConfig", "maybe")
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            self.ra.cmd_close(self.close)
+        self.pane.assert_not_called()
 
 
 class ReviveTest(Base):
