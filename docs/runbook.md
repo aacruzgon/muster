@@ -210,6 +210,8 @@ A job installed before the launcher runs `/usr/bin/python3` itself, with Full Di
 
    It must end the same way. Then `rm ~/.local/state/muster-p7/receipt.before-launcher.json ~/.local/state/muster-p7/receipt.before-check.json`.
 
+   If it stops with `Operation not permitted` instead, step 3 passed on python3's access, not the launcher's: give `/usr/bin/python3` Full Disk Access again (click **+**, press **⌘⇧G**, enter `/usr/bin/python3`) so that the nightly copy keeps running, and look at what TCC decided with the command below before trying again.
+
 To see what TCC decided, and for which program (it changes nothing):
 
 ```sh
