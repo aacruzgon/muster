@@ -136,7 +136,7 @@ Anything by hand against a real server (a measurement, trying a migration) runs 
 A direct admin command (`migrate`, `expire-all --direct`, `archive-events --direct`) refuses while a server is in any of three runtime directories: `$XDG_RUNTIME_DIR`, `/run/user/<uid>` and `~/.local/run` ([Administration](cli-and-api.md#administration)). The live `musterd` keeps its socket in `/run/user/<uid>`, so a scratch `migrate` answers, with exit 1:
 
 ```text
-musterd: the admin socket lock for /run/user/1000/musterd/admin.sock is held: stop `musterd` first, the one that answers on that socket, or wait for the other admin command to finish; for a scratch server, leave that `musterd` running and see docs/testing.md, "A scratch server by hand"
+musterd: the admin socket lock for /run/user/1000/musterd/admin.sock is held: stop `musterd` first, the one that answers on that socket, or wait for the other admin command to finish; if that is the live `musterd` and yours is a scratch server, leave it running and see docs/testing.md, "A scratch server by hand"
 ```
 
 The `musterd` that answers on that socket is the live one. An `XDG_RUNTIME_DIR` of your own doesn't lift the refusal, because `/run/user/<uid>` is still looked at. **Never work around the guard:** don't stop the live server, don't touch its socket or lock file, and don't apply the migrations yourself with `surreal sql` or `surreal import`. Give the scratch `musterd` and its admin commands a `HOME` and an `XDG_RUNTIME_DIR` of their own, and run `migrate` in a unit that sees an empty `/run/user/<uid>`:
@@ -163,6 +163,7 @@ systemd-run --user --collect --unit="$name-musterd" \
 
 - **The served unit needs `XDG_RUNTIME_DIR` too.** A user unit gets `/run/user/<uid>` by default, and a scratch `musterd` started there waits for the live one's lock.
 - **So does every command that uses the socket** (`token rotate`, and `expire-all` and `archive-events` without `--direct`): run it with `XDG_RUNTIME_DIR="$dir/run"`. Without it, it reaches the live server.
+- **A refusal that names `$dir/run/musterd/admin.sock` is your scratch `musterd`'s own lock:** stop its unit (`systemctl --user stop "$name-musterd"`) before `migrate`, as a deploy stops the live one first.
 - [`tests/latency/notifier.py`](../tests/latency/notifier.py)'s `up` does all of this and is the worked example ([below](#the-notifier-under-load)). [`latency.py`](../tests/latency/latency.py) starts no server: point its `--server` at the scratch one.
 
 ## Fault injection
