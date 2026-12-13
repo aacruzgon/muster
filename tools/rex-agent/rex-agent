@@ -3279,6 +3279,20 @@ def agy_denied_writes(d, cwd, hooks_dir):
     return out
 
 
+def git_global_config_paths():
+    """The user's own git config, which git reads on every command and stops on when it can't
+    (`fatal: unable to access '~/.gitconfig': Operation not permitted`, measured with
+    sandbox-exec): ~/.gitconfig and the XDG folder git/ (~/.config/git, or under
+    $XDG_CONFIG_HOME). An agy worker no longer trusts the user's home (#349), so its settings
+    allow reading these by rule."""
+    home = os.path.expanduser("~")
+    xdg = os.environ.get("XDG_CONFIG_HOME") or os.path.join(home, ".config")
+    out = [os.path.join(home, ".gitconfig"), os.path.join(home, ".config", "git")]
+    if os.path.join(xdg, "git") not in out:
+        out.append(os.path.join(xdg, "git"))
+    return out
+
+
 def agy_worker_settings(d, cwd, hooks_dir, share):
     """The --settings file of an agy worker, at spawn and at resume: it trusts its worktree, its
     hooks folder and its share folder, never its run dir, and may not write agy_denied_writes.
@@ -3286,9 +3300,10 @@ def agy_worker_settings(d, cwd, hooks_dir, share):
     file tools wrote any path outside the workspace without asking, other workers' run dirs
     among them, and got past a deny rule by changing a letter's case on the Mac's
     case-insensitive disk (#337). Its share folder stays writable, by a rule. It trusts only those
-    folders, never the user's own trustedWorkspaces (#349), which on the Mac held their home."""
+    folders, never the user's own trustedWorkspaces (#349), which on the Mac held their home, so
+    it may read the user's git config by rule (git_global_config_paths)."""
     trust = [cwd, hooks_dir] + ([share] if share else [])
-    return write_agy_settings(d, trust, read_only=git_paths(cwd),
+    return write_agy_settings(d, trust, read_only=git_paths(cwd) + git_global_config_paths(),
                               writable=git_write_paths(cwd) + ([share] if share else []),
                               denied=agy_denied_writes(d, cwd, hooks_dir), non_workspace=False)
 

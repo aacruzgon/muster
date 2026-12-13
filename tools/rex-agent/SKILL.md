@@ -265,7 +265,9 @@ other and the orchestrator.
   - **What an `agy` worker inherits of your agy settings (#349):** its settings file is built
     from your `~/.gemini/antigravity-cli/settings.json`, which is left untouched (your own agy
     sessions keep all of it). It trusts only the worker's own folders (worktree, hooks folder,
-    share folder), never your `trustedWorkspaces` (on the Mac they held your home). It drops
+    share folder), never your `trustedWorkspaces` (on the Mac they held your home), and reads
+    your git config (`~/.gitconfig`, `~/.config/git`) by `read_file` rules: git stops when it
+    can't read it ("fatal: unable to access '~/.gitconfig': Operation not permitted"). It drops
     your broad command rules. agy's `command(X)` matches any command whose first words are X,
     with any arguments after them, and reads `*` as a literal word, and a matched command runs
     outside the worker's sandbox without a prompt. So a worker keeps a `command(...)` rule only

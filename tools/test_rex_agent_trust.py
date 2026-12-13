@@ -956,7 +956,8 @@ class AgyGitTest(Base):
                                   lambda dd, f, read_only=(), writable=(), **kw:
                                   seen.append((list(read_only), list(writable))) or "/s"):
             self.ra.revive_command("g4", d, meta)
-        self.assertEqual(seen, [(["/r/.git"], ["/r/.git/objects"])])
+        self.assertEqual(seen, [(["/r/.git"] + self.ra.git_global_config_paths(),
+                                 ["/r/.git/objects"])])
 
         class Written(Exception):
             pass
@@ -980,7 +981,8 @@ class AgyGitTest(Base):
                                None, None, None, None, time.time())
         # The share folder follows the git folders (#337): agy's file tools write it by rule.
         share = os.path.join(self.tmp.name, "g5")
-        self.assertEqual(seen[1:], [(["/r/.git"], ["/r/.git/refs", share])])
+        self.assertEqual(seen[1:], [(["/r/.git"] + self.ra.git_global_config_paths(),
+                                     ["/r/.git/refs", share])])
 
 
 class AgyRunFolderTest(Base):
@@ -1011,6 +1013,12 @@ class AgyRunFolderTest(Base):
             self.assertIn("write_file(%s)" % path, deny)
         # The hooks folder itself stays writable: `rex-agent tell` queues in its outbox.jsonl.
         self.assertNotIn("write_file(/h/r1)", deny)
+        # Not trusting the user's home (#349), it may still read their git config, without which
+        # git stops: `fatal: unable to access '~/.gitconfig': Operation not permitted`.
+        home = os.path.expanduser("~")
+        for path in (os.path.join(home, ".gitconfig"), os.path.join(home, ".config", "git")):
+            self.assertIn("read_file(%s)" % path, got["permissions"]["allow"])
+            self.assertNotIn("write_file(%s)" % path, got["permissions"]["allow"])
         # The share folder is the one place outside the workspace its file tools may write.
         self.assertEqual([r for r in got["permissions"]["allow"] if r.startswith("write_file")],
                          ["write_file(/s)"])
@@ -1035,9 +1043,10 @@ class AgyRunFolderTest(Base):
         self.assertIn("write_file(%s)" % d, got["permissions"]["deny"])
         # The user's own allow rules first, but for the broad ones (#349), then the Muster CLI's
         # (#326).
-        self.assertEqual(got["permissions"]["allow"],
+        self.assertEqual([r for r in got["permissions"]["allow"] if r.startswith("command(")],
                          ["command(gh pr checks)"] + ["command(%s)" % c
                                                       for c in self.ra.AGY_ALLOWED_COMMANDS])
+        self.assertEqual(got["permissions"]["allow"][0], "command(gh pr checks)")
 
     def test_spawn_and_resume_rebuild_the_hooks_folders_agy_config(self):
         # The hooks folder is a workspace root its worker writes, and agy ran the hooks of its
