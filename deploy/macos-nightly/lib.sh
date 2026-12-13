@@ -35,7 +35,11 @@ require_tools() {
 # internal disk with VM images.
 require_p7() {
   [[ -d "$TART_HOME" ]] || die "TART_HOME ($TART_HOME) doesn't exist: is the P7 mounted?"
-  mkdir -p "$STATE_DIR/logs"
+  # Under launchd, macOS can refuse the disk while the same command works from a terminal.
+  if ! mkdir -p "$STATE_DIR/logs" || ! (: > "$STATE_DIR/.write-check") 2> /dev/null; then
+    die "can't write to $STATE_DIR (README.md, The disk permission)"
+  fi
+  rm -f "$STATE_DIR/.write-check"
 }
 
 # One run at a time, the nightly's and build-base.sh's together. A lock left by a process that
