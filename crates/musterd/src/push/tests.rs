@@ -998,28 +998,42 @@ async fn a_failed_rex_push_says_why() {
 
 /// Standard error that something `rex-agent` started keeps open holds back neither a push
 /// that worked nor, past [`STDERR_GRACE`], one that failed, which takes what was read by
-/// then; and a `rex-agent` that writes more than a pipe holds before it exits isn't held up.
+/// then, including what was written after the exit within the grace; and a `rex-agent` that writes more than a pipe holds before it exits isn't held up.
 #[tokio::test]
 async fn rex_agents_standard_error_holds_no_push_up() {
     let dir = tempfile::tempdir().unwrap();
     let items = [lease(1843)];
+    // The pipe stays open for 8 s, far past the grace, so a wait for its end shows.
+    let ok = stand_in(dir.path(), "ok", "sleep 8 &\nexit 0");
     let started = std::time::Instant::now();
-    let ok = stand_in(dir.path(), "ok", "sleep 3 &\nexit 0");
     assert_eq!(ok.rex(&agent("mac:w1"), &items).await, (Outcome::Ok, None));
+    let took = started.elapsed();
+    assert!(took < STDERR_GRACE, "a push that worked waited {took:?}");
     let failed = stand_in(
         dir.path(),
         "failed",
-        "echo 'gone away' >&2\nsleep 3 &\nexit 1",
+        "echo 'gone away' >&2\nsleep 8 &\nexit 1",
     );
+    let started = std::time::Instant::now();
     // What was read by the end of the grace is the reason.
     assert_eq!(
         failed.rex(&agent("mac:w1"), &items).await,
         (Outcome::Failed, Some("gone away".to_owned()))
     );
+    let took = started.elapsed();
     assert!(
-        started.elapsed() < Duration::from_secs(5),
-        "{:?}",
-        started.elapsed()
+        took < STDERR_GRACE + Duration::from_secs(3),
+        "a failed push waited {took:?}"
+    );
+    // What is written just after the exit, within the grace, is read.
+    let late = stand_in(
+        dir.path(),
+        "late",
+        "(sleep 0.3; echo 'said late' >&2) &\nexit 1",
+    );
+    assert_eq!(
+        late.rex(&agent("mac:w1"), &items).await,
+        (Outcome::Failed, Some("said late".to_owned()))
     );
     let loud = stand_in(
         dir.path(),
