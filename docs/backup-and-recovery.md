@@ -69,7 +69,7 @@ So `verify` alone, on an export taken without the guard (a manual export, or one
 
 **Archived events.** The archive job ([Event retention](#event-retention)) never moves a task's newest event, its highest `(task_rev, task_seq)`, or its newest status event, however old they are, so both checks hold on a database whose older events are gone (tested: `a_database_with_every_change_of_state_passes_after_the_archive`).
 
-**Imported tasks.** `muster import` isn't built yet (Phase 4). It must write each task with at least one event at the task's `rev`, and a status event that records its status and claim epoch, or every export after an import fails the checks.
+**Imported tasks.** `muster import` isn't built yet (Phase 4). It must write each task with at least one event at the task's `rev`, and a status event that records its status and claim epoch, or every export after an import fails the checks. The status is the one it writes: a task exported as `in_progress` comes in as `open` with no claim ([Procedures](procedures.md#export-import-and-restore)).
 
 ## Pre-migration exports
 
