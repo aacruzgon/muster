@@ -203,8 +203,9 @@ impl RetrySchedule {
     ///
     /// # Errors
     /// [`ConfigError::Duration`] when `every` or a wait isn't longer than zero, when there is
-    /// no wait, or when the waits and one sweep's interval reach [`PUSH_RETRY_WINDOW`]: the
-    /// last retry, which can come an interval after its wait, would find its push given up.
+    /// no wait, or when the waits, each with one sweep's interval, reach [`PUSH_RETRY_WINDOW`]:
+    /// each retry can come an interval after its wait, and the next wait starts from it, so
+    /// the last retry would find its push given up.
     pub fn new(every: SignedDuration, backoff: &[SignedDuration]) -> Result<Self, ConfigError> {
         let positive = |key, value: SignedDuration| {
             Duration::try_from(value)
@@ -225,10 +226,10 @@ impl RetrySchedule {
             });
         }
         let mut waits = Vec::with_capacity(backoff.len());
-        let mut total = every;
+        let mut total = SignedDuration::ZERO;
         for wait in backoff {
             waits.push(positive("push.retry_backoff", *wait)?);
-            total = total.saturating_add(*wait);
+            total = total.saturating_add(*wait).saturating_add(every);
         }
         if total >= PUSH_RETRY_WINDOW {
             return Err(ConfigError::Duration {
@@ -759,9 +760,10 @@ pub enum DurationRule {
     /// `push.retry_backoff` must name at least one wait: a push that didn't go is tried again.
     #[error("it must name at least one wait")]
     NoRetry,
-    /// `push.retry_backoff`'s waits and one `push.retry_every` must add up to less than a
-    /// day, [`PUSH_RETRY_WINDOW`], or the last retry would find its push given up.
-    #[error("the waits and push.retry_every must add up to less than 24h")]
+    /// `push.retry_backoff`'s waits, each with one `push.retry_every`, must add up to less
+    /// than a day, [`PUSH_RETRY_WINDOW`]: each retry can come an interval after its wait, so
+    /// otherwise the last retry would find its push given up.
+    #[error("the waits, each with one push.retry_every, must add up to less than 24h")]
     PastRetryWindow,
 }
 
@@ -1383,6 +1385,9 @@ lease = "PT20M"
         let last: Duration = (1..retry.tries()).map(|tries| retry.wait(tries)).sum();
         assert_eq!(last, minute * (1 + 15 + 240 + 1080));
         assert!(last + retry.every() < PUSH_RETRY_WINDOW.unsigned_abs());
+        // Each retry can come a sweep late: the last still comes inside the day.
+        let late = retry.every() * (retry.tries() - 1);
+        assert!(last + late < PUSH_RETRY_WINDOW.unsigned_abs());
         // The defaults pass the checks a file's values do.
         assert_eq!(
             RetrySchedule::new(DEFAULT_RETRY_EVERY, &DEFAULT_RETRY_BACKOFF).unwrap(),
@@ -1405,8 +1410,8 @@ lease = "PT20M"
     }
 
     /// A schedule that can't work is refused at startup: an interval or a wait that isn't
-    /// longer than zero, no wait at all, or waits that with one interval reach the day after
-    /// which a push is given up.
+    /// longer than zero, no wait at all, or waits that with one interval each reach the day
+    /// after which a push is given up.
     #[test]
     fn a_retry_schedule_that_cant_work_is_refused() {
         for (lines, key, want) in [
@@ -1445,6 +1450,14 @@ lease = "PT20M"
                 "push.retry_backoff",
                 DurationRule::PastRetryWindow,
             ),
+            // Each retry comes at the first sweep after its wait, up to an interval late, and
+            // the next wait starts from it: four retries can come four intervals late, so the
+            // last would find its push given up (19 h 3 min of waits and 8 h of sweeps).
+            (
+                "retry_every = \"PT2H\"\nretry_backoff = [\"PT1M\", \"PT1M\", \"PT1M\", \"PT19H\"]",
+                "push.retry_backoff",
+                DurationRule::PastRetryWindow,
+            ),
         ] {
             let err = parse(&format!("{FULL}\n[push]\n{lines}\n")).unwrap_err();
             let ConfigError::Duration { key: got, rule, .. } = &err else {
@@ -1464,9 +1477,9 @@ lease = "PT20M"
             "push.retry_every is PT0S: it must be longer than zero"
         );
         assert_eq!(
-            message("retry_backoff = [\"PT1M\", \"PT15M\", \"PT4H\", \"PT19H44M\"]"),
-            "push.retry_backoff is PT24H1M: the waits and push.retry_every must add up to less \
-             than 24h"
+            message("retry_backoff = [\"PT1M\", \"PT15M\", \"PT4H\", \"PT19H40M\"]"),
+            "push.retry_backoff is PT24H: the waits, each with one push.retry_every, must add up \
+             to less than 24h"
         );
         // Just short of the day is allowed.
         let text = format!("{FULL}\n[push]\nretry_backoff = [\"PT23H58M\"]\n");
