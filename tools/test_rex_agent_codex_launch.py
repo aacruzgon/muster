@@ -414,7 +414,7 @@ class WorktreeGuardTest(Base):
         self.ra.write_json(os.path.join(d, "codex.json"), {"thread": "t"})
         return d, meta
 
-    def refused(self, field, fn, *args):
+    def refused(self, field, fn, *args, **kw):
         err = io.StringIO()
         real = subprocess.run
 
@@ -426,7 +426,7 @@ class WorktreeGuardTest(Base):
         with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()), \
                 mock.patch.object(subprocess, "run", side_effect=run):
             with self.assertRaises(SystemExit) as exc:
-                fn(*args)
+                fn(*args, **kw)
         self.assertNotEqual(exc.exception.code, 0)
         self.assertIn(field, err.getvalue())
         self.assertIn(self.wt, err.getvalue())
@@ -468,6 +468,14 @@ class WorktreeGuardTest(Base):
         with mock.patch.object(self.ra, "worktree_root", return_value=self.tmp.name):
             self.refused("commondir", self.ra.cmd_wt_prune,
                          argparse.Namespace(repo=self.wt, idle_hours=0, dry_run=True))
+
+    def test_git_checks_the_checkout_it_runs_in(self):
+        # git() runs in a folder a worker may own (wt-prune's first worktree, wt-create's cwd).
+        self.worker("codex")
+        sub = Path(self.wt, "sub")
+        sub.mkdir()
+        (self.admin / "commondir").write_text(str(self.evil_common()[0]) + "\n")
+        self.refused("commondir", self.ra.git, "rev-parse", "--git-common-dir", cwd=str(sub))
 
     def test_close_checks_again_after_the_pane_stops(self):
         self.worker("codex")
