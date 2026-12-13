@@ -348,6 +348,19 @@ What they cost and what they don't cover:
 
 The cost grows with the most common word's hits, so S6's tests measure it, within one project (10,000 tasks) and across all, and Phase 4's load test repeats that at full scale. Before #122 the store read all three fields of a word in one request and decoded every row as a record, so at 100,000 tasks one common word was about 87,000 rows of `musterd`'s memory at once, and 8 such searches together took `musterd` to its whole `MemoryMax=`. #122 tried ranking in SurrealDB instead (one `SELECT ... GROUP BY` over every word's hits, `ORDER BY` and `LIMIT`): `musterd` then held one page, but SurrealDB needed about twice the memory per search and was half again as slow, and under 8 concurrent searches across every project it passed 2.5 GB, so the store pages by field instead. A search across every project for two common words still takes about 1.7 s at 100,000 tasks, near the 2-second deadline, and can't fit it at N4's 500,000: that needs another search method (the S7 spike).
 
+[#402](https://github.com/aacruzgon/muster/issues/402) measured lone searches on scratch copies of #122's 100,000 tasks and N4's 500,000, SurrealDB 4.0.1 unslowed, with CI loading the PC (load 13 to 23), each word of the query in about four tasks of five (the load seed's 31-word vocabulary):
+
+| Tasks | Scope | Common words | Time | Outcome |
+| --- | --- | --- | --- | --- |
+| 100,000 | every project | 1 | 0.7 to 1.5 s | answers |
+| 100,000 | every project | 2 | 1.3 to 2.0 s | 23 of 36 answered; `lease claim` and `lease radio` never did |
+| 100,000 | every project | 3 or more | 2.0 s | always over |
+| 100,000 | one project (10,000) | 1 to 5 | 0.2 to 1.2 s | answers |
+| 500,000 | every project | 1 or more | 2.0 s | always over |
+| 500,000 | one project (10,000) | 1 / 2 / 3 | 0.4 to 0.9 / 1.0 to 1.6 / 1.8 to 2.0 s | answers, but three words missed once in two |
+
+A word no task holds costs 8 ms alone, but the words are asked in the order of their terms, so after a common one (`radio zebra`) it costs what the common word does. A search over the 2 seconds ends exit 6, "database unavailable", which [the CLI](cli-and-api.md#search) describes.
+
 ## In the code
 
 The Rust types are declared in `crates/muster-core`: `Task` (built with `Task::new` from `TaskParts`), `TaskState`, `Claim`, `LastClaim`, `ClaimEnd`, `Blocked`, `Closure`, `Status`, `Outcome`, `TaskKind`, `Priority`, `Link`, `LinkKind`, `Agent`, `Note`, `NoteKind`, `HistoryEntry` (with `EventTask` and `HistoryPosition`), `Project`, `RepoMatch`, `Subscription`, `NoticeKind`, `Notice` and `PushTarget` (the last two declared by K11, [Roadmap](roadmap.md#phase-3-rex-agent-integration)), and the identifiers (`TaskId`, `ProjectKey`, `AgentId`, `ClaimToken`, `ClaimEpoch`, `EventId`). `Task::new` checks the epoch rules; the stored JSON is the flat record above (`TaskRecord`), checked on the way in by `Task::try_from`, which fails with `InvariantViolation`. The API's token-free view of a task is `TaskView` in `crates/muster-api`.
