@@ -118,12 +118,9 @@ fn list_params(mut q: Query) -> ApiResult<ListParams> {
         after: q.one("after")?,
     };
     q.finish()?;
-    check_limit(params.limit)?;
+    muster_api::check_task_limit(params.limit)
+        .map_err(|e| super::support::bad_input(e.to_string()))?;
     Ok(params)
-}
-
-fn check_limit(limit: Option<NonZeroU32>) -> ApiResult<()> {
-    muster_api::check_task_limit(limit).map_err(|e| super::support::bad_input(e.to_string()))
 }
 
 fn search_params(mut q: Query) -> ApiResult<SearchParams> {
@@ -136,7 +133,6 @@ fn search_params(mut q: Query) -> ApiResult<SearchParams> {
         limit: q.count("limit")?,
     };
     q.finish()?;
-    check_limit(params.limit)?;
     Ok(params)
 }
 
@@ -221,7 +217,10 @@ async fn search_answer<S: Store + 'static>(
     let search = store.search(
         params.project.as_ref(),
         &params.q,
-        params.limit.unwrap_or(DEFAULT_LIMIT),
+        params
+            .limit
+            .unwrap_or(DEFAULT_LIMIT)
+            .min(muster_api::MAX_TASKS),
     );
     let hits = searched(
         search,

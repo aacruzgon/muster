@@ -35,19 +35,20 @@ pub struct ReadyParams {
 }
 
 /// The most tasks `list` or `search` may return in one answer.
-const MAX_TASKS: u32 = 500;
+pub const MAX_TASKS: NonZeroU32 = NonZeroU32::new(500).unwrap();
 
 /// A request for more tasks than one answer may hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("limit is at most {MAX_TASKS}")]
 pub struct TaskLimitExceeded;
 
-/// Checks the limit shared by [`ListParams`] and [`SearchParams`].
+/// Checks the limit for the list route and the search CLI. The search route
+/// accepts larger requests and returns at most [`MAX_TASKS`] hits.
 ///
 /// # Errors
 /// [`TaskLimitExceeded`] for a limit above 500.
 pub fn check_task_limit(limit: Option<NonZeroU32>) -> Result<(), TaskLimitExceeded> {
-    if limit.is_some_and(|n| n.get() > MAX_TASKS) {
+    if limit.is_some_and(|n| n > MAX_TASKS) {
         return Err(TaskLimitExceeded);
     }
     Ok(())
@@ -92,8 +93,8 @@ pub struct SearchParams {
     /// One project, or every project.
     #[param(value_type = Option<schema::ProjectKeyParam>, inline)]
     pub project: Option<muster_core::ProjectKey>,
-    /// Defaults to 20. More than 500 is refused.
-    #[param(value_type = Option<u32>, minimum = 1, maximum = 500)]
+    /// At most this many hits, default 20. The server accepts larger limits but returns at most 500 hits.
+    #[param(value_type = Option<u32>, minimum = 1)]
     pub limit: Option<NonZeroU32>,
 }
 

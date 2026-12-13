@@ -23,10 +23,10 @@ pub use problem::{NotAProblem, Problem, ProblemError};
 pub use response::{
     AgentList, AgentsParams, CheckLevel, CheckResult, ClaimResponse, DoctorCheck, DoctorReport,
     EventPage, EventsParams, ExportLine, Graph, GraphParams, ImportParams, ImportReport, InboxPage,
-    InboxParams, InboxPosition, ListParams, NoticeBatch, ProjectList, PushView, ReadyParams,
-    RenewResponse, SearchHitView, SearchParams, SearchResults, ServerStatus, ShowParams,
-    StreamItem, SubscriptionList, TaskDetail, TaskLimitExceeded, TaskList, UnsubscribeParams,
-    check_task_limit,
+    InboxParams, InboxPosition, ListParams, MAX_TASKS, NoticeBatch, ProjectList, PushView,
+    ReadyParams, RenewResponse, SearchHitView, SearchParams, SearchResults, ServerStatus,
+    ShowParams, StreamItem, SubscriptionList, TaskDetail, TaskLimitExceeded, TaskList,
+    UnsubscribeParams, check_task_limit,
 };
 pub use view::{
     ActorView, AgentView, BlockedView, ClaimView, HealthView, HistoryView, LastClaimView, LinkView,
