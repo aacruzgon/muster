@@ -53,7 +53,9 @@ The PC was at load 12 to 34 and 10 to 58 for the two cap-1 mixes, and the no-lim
 
 A search across every project holds what the store sends of every project's hits until it answers or its 2-second deadline drops it. At N4 none answers in time (S7's), and one alone takes `musterd` to about 270 MiB: 8 clients of them peaked at 272 MiB allowing two at once and at 278 MiB allowing one, so two at once rarely overlapped in their big moment, but nothing kept them from doing so, and two would need about 540 MiB. With the cap at one, `musterd`'s worst case is one such search plus the rest of the load: 324 MiB under the mix, 44 MiB under `368M`.
 
-So `musterd` runs one at a time, and another waits up to 2 seconds for its turn, then is answered busy (503, exit 5, `Retry-After`): 88 to 98 of the mix's searches across every project and 900 of the bad case's were. At smaller scale such a search answers in well under the wait (1.2 s at 100,000 tasks, #132), so one at a time costs little there.
+So `musterd` runs one at a time, and another waits for its turn, then is answered busy (503, exit 5, `Retry-After`). In these runs it waited up to 2 seconds: 88 to 98 of the mix's searches across every project and 900 of the bad case's were answered busy.
+
+After the audit of #364 the wait became half a second, so that the wait and the search's 2 seconds fit in the CLI's 2.5-second attempt: with a 2-second wait, the audit's second search got its turn after 1.5 s and answered at 3.5 s. The runs weren't repeated, so the counts above are the 2-second wait's. The cost is at smaller scale: a lone search takes 1.2 s at 100,000 tasks (#132), so there a second one sent in the first 0.7 s of the first is answered busy.
 
 ## For the units
 

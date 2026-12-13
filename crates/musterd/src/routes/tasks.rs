@@ -27,11 +27,12 @@ const LIST_MAX: NonZeroU32 = NonZeroU32::new(500).unwrap();
 
 /// How many searches across every project `musterd` runs at once: one. At N4's scale each holds
 /// over 100 MiB until its deadline, and none answers within it (S7's), so a second would only
-/// double what `musterd` needs; at a smaller scale one answers in well under the wait.
+/// double what `musterd` needs.
 const ACROSS_AT_ONCE: usize = 1;
-/// How long a search across every project waits for its turn before it is answered busy: the
-/// store's own deadline for the search itself.
-const ACROSS_WAIT: Duration = muster_store::TRANSACTION_TIMEOUT;
+/// How long a search across every project waits for its turn before it is answered busy: half a
+/// second, so that the wait and the store's 2 s for the search itself fit in the 2.5 s the CLI
+/// gives an attempt. After a longer wait, an answer can come once the CLI has stopped listening.
+const ACROSS_WAIT: Duration = Duration::from_millis(500);
 
 /// The cap on searches across every project at once (GitHub #151).
 ///
@@ -332,6 +333,13 @@ mod gate_tests {
             .await
             .unwrap_err();
         assert_eq!(refused.problem().code(), ExitCode::Busy);
+    }
+
+    #[test]
+    fn the_wait_and_the_search_fit_in_the_clis_attempt() {
+        // 2.5 s: docs/concurrency.md, "Retries and timeouts".
+        let longest = SearchGate::default().wait + muster_store::TRANSACTION_TIMEOUT;
+        assert!(longest <= Duration::from_millis(2500), "{longest:?}");
     }
 
     #[tokio::test]
