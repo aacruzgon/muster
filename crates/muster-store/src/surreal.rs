@@ -41,6 +41,7 @@ use core::time::Duration;
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::time::SystemTime;
 
 use jiff::Timestamp;
 use muster_core::{
@@ -183,8 +184,9 @@ pub struct SessionPolicy {
     /// How long a token lasts: the user's `DURATION FOR TOKEN`, 1 hour by default for a
     /// database user (docs/spikes/p0-5.md, SDK 3).
     pub token_lifetime: Duration,
-    /// How long before the token expires the store opens the new connection. Transactions
-    /// already running on the old one finish on it.
+    /// How long before the token expires the store opens the new connection, by the wall
+    /// clock too, so time the machine slept counts. Transactions already running on the old
+    /// one finish on it.
     pub renew_before: Duration,
 }
 
@@ -1117,16 +1119,39 @@ impl Connection {
     }
 }
 
+/// When a session is due to be replaced, [`SessionPolicy::renew_after`] its sign-in, on two
+/// clocks, whichever gets there first. Its token expires by the wall clock, which goes on
+/// while the machine sleeps; tokio's clock, `std`'s monotonic one, stops then
+/// (`CLOCK_UPTIME_RAW` on macOS, `CLOCK_MONOTONIC` on Linux). The monotonic deadline is for a
+/// wall clock that is set back.
+#[derive(Debug, Clone, Copy)]
+struct RenewAt {
+    monotonic: Instant,
+    wall: SystemTime,
+}
+
+impl RenewAt {
+    fn starting_now(after: Duration) -> Self {
+        Self {
+            monotonic: Instant::now() + after,
+            wall: SystemTime::now() + after,
+        }
+    }
+
+    fn is_due(self) -> bool {
+        Instant::now() >= self.monotonic || SystemTime::now() >= self.wall
+    }
+}
+
 /// The working session, and when to replace it.
 #[derive(Debug)]
 struct Session {
     conn: Connection,
     /// Counts the sessions this store has opened, from 1.
     generation: u64,
-    /// When to open the next one, [`SessionPolicy::renew_after`] the sign-in; `None` for a
-    /// session that never expires (an embedded engine, where a new connection would open a
-    /// new, empty database).
-    renew_at: Option<Instant>,
+    /// When to open the next one; `None` for a session that never expires (an embedded
+    /// engine, where a new connection would open a new, empty database).
+    renew_at: Option<RenewAt>,
 }
 
 /// What the clock guard found on a connection.
@@ -1456,7 +1481,7 @@ impl SurrealStore {
         .map_err(fail_to_store)?;
         let renew_at = conn
             .expires
-            .then(|| Instant::now() + options.session.renew_after());
+            .then(|| RenewAt::starting_now(options.session.renew_after()));
         Ok(Self {
             shared: Arc::new(Shared {
                 options,
@@ -1563,7 +1588,7 @@ impl SurrealStore {
     async fn session(&self, deadline: Deadline) -> StoreResult<Arc<Session>> {
         let current = self.current();
         match current.renew_at {
-            Some(at) if Instant::now() >= at => self.replace(current.generation, deadline).await,
+            Some(at) if at.is_due() => self.replace(current.generation, deadline).await,
             _ => Ok(current),
         }
     }
@@ -1598,7 +1623,7 @@ impl SurrealStore {
         })?;
         let renew_at = conn
             .expires
-            .then(|| Instant::now() + options.session.renew_after());
+            .then(|| RenewAt::starting_now(options.session.renew_after()));
         let generation = stale + 1;
         let clock = read_clock(&conn, generation, deadline)
             .await
@@ -3642,6 +3667,123 @@ pub(crate) mod tests {
             assert_eq!(store.clock().generation, 2);
             assert_eq!(attempts.load(Ordering::SeqCst), 2, "no attempt failed");
             assert_eq!(counter_c(&store).await, 2);
+        });
+    }
+
+    /// Either clock makes a session due: the wall clock after a sleep, the monotonic one
+    /// after the wall clock was set back.
+    #[test]
+    fn a_session_is_due_on_whichever_clock_gets_there_first() {
+        let hour = Duration::from_hours(1);
+        let ahead = RenewAt::starting_now(hour);
+        assert!(!ahead.is_due());
+        let slept = RenewAt {
+            wall: SystemTime::now() - Duration::from_secs(1),
+            ..ahead
+        };
+        assert!(slept.is_due());
+        let set_back = RenewAt {
+            monotonic: Instant::now(),
+            ..ahead
+        };
+        assert!(set_back.is_due());
+        assert!(RenewAt::starting_now(Duration::ZERO).is_due());
+    }
+
+    /// [`run`] on one thread, the only runtime whose clock [`suspend`] can stop.
+    fn run_on_one_thread<F, Fut>(f: F)
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = ()>,
+    {
+        std::thread::Builder::new()
+            .stack_size(crate::test_runtime::STACK)
+            .spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("a test runtime")
+                    .block_on(f());
+            })
+            .expect("a test thread")
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    }
+
+    /// The machine sleeps for `slept`: wall time passes, and the monotonic clock, which
+    /// tokio's paused one stands for, doesn't move. Nothing is awaited while it is paused,
+    /// or tokio would move it on by itself.
+    fn suspend(slept: Duration) {
+        tokio::time::pause();
+        std::thread::sleep(slept);
+        tokio::time::resume();
+    }
+
+    /// A sleep longer than the token's life, which the monotonic clock doesn't count: the
+    /// first write after the wake already runs on a new session, with no attempt on the dead
+    /// token. Timed on the monotonic clock alone, it was refused once and retried.
+    #[test]
+    fn a_write_after_a_sleep_never_meets_an_expired_token() {
+        use crate::telemetry::{StoreEvent, with_observer};
+        run_on_one_thread(|| async {
+            let policy = SessionPolicy {
+                token_lifetime: Duration::from_secs(4),
+                renew_before: Duration::from_secs(1),
+            };
+            let Some((_server, store)) = server_store("4s", policy).await else {
+                return;
+            };
+            set_counter(&store, 0).await;
+            suspend(Duration::from_secs(6));
+            let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let events = Arc::clone(&seen);
+            let observer = Arc::new(move |event| {
+                if let StoreEvent::WriteAttempt { conflicted, first } = event {
+                    events.lock().unwrap().push((first, conflicted));
+                }
+            });
+            let attempts = AtomicU32::new(0);
+            with_observer(observer, increment(&store, &attempts, |_| false))
+                .await
+                .unwrap();
+            assert_eq!(store.generation(), 2);
+            assert_eq!(
+                *seen.lock().unwrap(),
+                [(true, false)],
+                "no attempt on the expired token"
+            );
+        });
+    }
+
+    /// The export's case: a sleep leaves the token less time than the read will take, though
+    /// by the monotonic clock the session is new. A long read is never retried once it has
+    /// begun, so it must begin on a new session, whose token outlives it.
+    #[test]
+    fn a_long_read_after_a_sleep_keeps_a_live_token() {
+        run_on_one_thread(|| async {
+            let policy = SessionPolicy {
+                token_lifetime: Duration::from_secs(10),
+                renew_before: Duration::from_secs(6),
+            };
+            let Some((_server, store)) = server_store("10s", policy).await else {
+                return;
+            };
+            set_counter(&store, 0).await;
+            suspend(Duration::from_secs(5));
+            // The old token has under 5 s left, and the read takes 6.
+            store
+                .read_snapshot(Duration::from_secs(20), |tx, bound| async move {
+                    tokio::time::sleep(Duration::from_secs(6)).await;
+                    let result = tx
+                        .within(bound, async {
+                            tx.run(Stmt::new("SELECT * FROM counter:c")).await.map(drop)
+                        })
+                        .await;
+                    (tx, result)
+                })
+                .await
+                .unwrap();
+            assert_eq!(store.generation(), 2);
         });
     }
 
