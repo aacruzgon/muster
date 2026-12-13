@@ -500,13 +500,13 @@ async fn rex_outage_and_recovery_reach_health_subscribers_without_stderr() {
     let mut fx = Fx::new();
     fx.watch_health("debian:op", None).await;
     let mac = "mac".parse().unwrap();
-    let now = Instant::now();
-    for minutes in [60, 45, 30, 15, 0] {
+    let start = Instant::now().checked_sub(Duration::from_hours(1)).unwrap();
+    for minutes in [0, 15, 30, 45, 60] {
         fx.state.metrics().rex().record(
             &mac,
             Outcome::Failed,
             Some("SSH refused"),
-            now - Duration::from_mins(minutes),
+            start + Duration::from_mins(minutes),
         );
     }
     let checks = doctor::checks(
