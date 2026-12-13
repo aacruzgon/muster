@@ -1087,7 +1087,8 @@ def seed_build(repo, wt, branch, source_branch=None):
     build output into it with Worktrunk (`wt step copy-ignored`). On APFS the copy is
     a clone: tens of GB in seconds and almost no extra disk until files change. A
     clone only works within one volume, so the source must be on the new worktree's
-    volume; a sibling that is mid-build is skipped, and so is a Codex or agy worker's.
+    volume; a sibling that is mid-build is skipped, and so is a Codex or agy worker's, and any
+    with rex-agent's .codex/config.toml.
     Returns (source path or None, note)."""
     wtbin = shutil.which("wt")
     if not wtbin:
@@ -1127,6 +1128,11 @@ def seed_build(repo, wt, branch, source_branch=None):
         # config; and its build output (test binaries, proc-macro libraries) would run
         # unsandboxed in the new worktree.
         if (worktree_worker(path) or {}).get("agent") in SANDBOXED_AGENTS:
+            continue
+        # Nor from any worktree with rex-agent's .codex/config.toml, even once its run is gone:
+        # the file is git-ignored, so `copy-ignored` would copy it, and it holds a Codex
+        # worker's claim token and roots (#326).
+        if codex_config_is_ours(path):
             continue
         try:
             check_git_cwd(path)
@@ -4484,6 +4490,15 @@ def codex_muster_fallback(args, roots_ok):
                 "(MUSTER_TASK, MUSTER_TOKEN) without the .codex/config.toml rex-agent writes only "
                 "in a worktree of its own")
     return None
+
+
+def codex_config_is_ours(wt):
+    """True when WT has a .codex/config.toml that rex-agent wrote (CODEX_CONFIG_MARK)."""
+    try:
+        with open(os.path.join(wt, ".codex", "config.toml")) as f:
+            return f.read(len(CODEX_CONFIG_MARK)) == CODEX_CONFIG_MARK
+    except OSError:
+        return False
 
 
 def strip_codex_remote(cmd, meta):

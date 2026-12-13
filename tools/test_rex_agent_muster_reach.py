@@ -38,9 +38,11 @@ class Base(launch.Base):
         return claim
 
     def env_set(self, wt):
-        if tomllib is None:
-            self.skipTest("needs tomllib")
-        return tomllib.loads(self.config(wt))["shell_environment_policy"]["set"]
+        if tomllib is not None:
+            return tomllib.loads(self.config(wt))["shell_environment_policy"]["set"]
+        # 3.9: the section's lines are KEY = "JSON string", as codex_extra_roots writes them.
+        lines = self.config(wt).split("[shell_environment_policy.set]\n", 1)[1].splitlines()
+        return {k.strip(): json.loads(v) for k, _, v in (x.partition(" = ") for x in lines if x)}
 
     def spawn(self, name, cwd, agent, claim=None, extra=None, **args):
         """_spawn for a worker of AGENT, stopped where it would open its pane: (its command, its
@@ -125,6 +127,40 @@ class CodexConfigTest(Base):
         self.ra.write_atomic(path, "y", mode=0o600)  # over itself
         with open(path) as f:
             self.assertEqual(f.read(), "y")
+
+
+class SeedTest(Base):
+    def test_never_seeds_from_a_worktree_holding_a_codex_config(self):
+        # Even with its run gone, so worktree_worker no longer knows it as a Codex worker's:
+        # Worktrunk's copy-ignored would copy the git-ignored file, claim token and all.
+        import shutil
+        import subprocess
+        repo, wt = self.worktree()
+        new = os.path.join(self.tmp.name, "new")
+        self.git(repo, "worktree", "add", "-q", new, "-b", "n")
+        os.makedirs(os.path.join(repo, "target"))
+        os.utime(os.path.join(repo, "target"), (1, 1))  # the worktree's build is newer
+        os.makedirs(os.path.join(wt, "target"))
+        real = subprocess.run
+
+        def run(argv, *args, **kw):
+            if argv[0] == "/x/wt":
+                return subprocess.CompletedProcess(argv, 0, "copied", "")
+            return real(argv, *args, **kw)
+
+        def seed():
+            with mock.patch.object(shutil, "which", return_value="/x/wt"), \
+                    mock.patch.object(subprocess, "run", side_effect=run), \
+                    mock.patch.object(self.ra, "build_busy", return_value=False):
+                src, _ = self.ra.seed_build(repo, new, "n")
+            return src and os.path.realpath(src)
+
+        self.assertEqual(seed(), os.path.realpath(wt))
+        d, meta = self.run_dir("gone", worktree=wt)
+        self.claim(d, "gone")
+        self.assertTrue(self.ra.codex_extra_roots(d, meta, []))
+        shutil.rmtree(d)  # its run is gone; the file stays
+        self.assertEqual(seed(), os.path.realpath(repo))
 
 
 class FallbackTest(Base):
