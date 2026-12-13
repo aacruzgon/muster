@@ -292,6 +292,16 @@ pub struct PendingPush {
     pub tries: u32,
 }
 
+/// A recipient that owes a push, as [`Store::owing_recipients`] lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Owing {
+    /// The agent the owed notices were written for.
+    pub agent: AgentId,
+    /// The lowest number of its notices whose push is owed. None numbered below it can come to
+    /// be owed later: a notice is owed only from its write, numbered above every one before it.
+    pub first: NoticeNumber,
+}
+
 /// How a push of some notices ended, as [`Store::settle_pushes`] records it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PushSettled {
@@ -1313,14 +1323,21 @@ pub trait Store: Send + Sync {
     /// Deletes notices created before `before` (30 days ago: [`NOTICE_RETENTION`]); returns
     /// how many. The reaper's cleanup alone calls it (docs/notices.md, "The inbox").
     fn purge_notices(&self, before: Timestamp) -> impl Future<Output = StoreResult<u64>> + Send;
-    /// Up to `limit` notices whose push is still owed, in key order (agent, then number),
-    /// after the notice `after` names, or from the first: what the notifier retries when it
-    /// starts (docs/notices.md, "Delivery guarantees"). A notice is owed from its write,
-    /// when its recipient has a push target then ([`Store::write_notices`]), until
+    /// The agents that owe a push, each once, in id order, each with its first owed notice:
+    /// the recipients of the notices whose push is still owed, which the notifier's sweep
+    /// retries (docs/notices.md, "Delivery guarantees"). One read of the owed notices alone,
+    /// however many notices the inboxes hold. A notice is owed from its write, when its
+    /// recipient has a push target then ([`Store::write_notices`]), until
     /// [`Store::settle_pushes`] records it done or given up.
+    fn owing_recipients(&self) -> impl Future<Output = StoreResult<Vec<Owing>>> + Send;
+    /// Up to `limit` of `agent`'s notices whose push is still owed, numbered after `after`,
+    /// in number order: a page of what the notifier retries ([`Store::owing_recipients`]).
+    /// It reads `agent`'s inbox from `after` on, never another agent's, so a read from just
+    /// before [`Owing::first`] reads what is owed and what was written after it.
     fn pending_pushes(
         &self,
-        after: Option<(AgentId, NoticeNumber)>,
+        agent: &AgentId,
+        after: NoticeNumber,
         limit: NonZeroU32,
     ) -> impl Future<Output = StoreResult<Vec<PendingPush>>> + Send;
     /// Records how a push of `agent`'s notices `numbers` ended. Only notices still owed

@@ -49,6 +49,7 @@
 //!   (docs/data-model.md).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use core::num::NonZeroU32;
@@ -68,10 +69,10 @@ use muster_core::{
 use muster_store::{
     AgentReport, AgentScope, ArchivableEvents, BlockRequest, ChangeSet, ClaimGranted, ClaimRequest,
     ClaimTarget, CloseRequest, DatabaseStatus, EditGuard, ExpiredLease, ExportSnapshot, Inbox,
-    InboxQuery, Missing, NewNote, NewTask, PendingPush, PushBacklog, PushSettled, ReadyQuery,
-    Renewed, Respond, SchemaVersion, SearchHit, Store, StoreError, StoreResult, StoredResponse,
-    TaskFilter, TaskPatch, TaskSnapshot, UNREAD_COUNTED, UnreadInbox, WriteContext, Written,
-    event_archive_cutoff,
+    InboxQuery, Missing, NewNote, NewTask, Owing, PendingPush, PushBacklog, PushSettled,
+    ReadyQuery, Renewed, Respond, SchemaVersion, SearchHit, Store, StoreError, StoreResult,
+    StoredResponse, TaskFilter, TaskPatch, TaskSnapshot, UNREAD_COUNTED, UnreadInbox, WriteContext,
+    Written, event_archive_cutoff,
 };
 use serde_json::{Map, Value, json};
 
@@ -2224,17 +2225,33 @@ impl Store for MemStore {
         u64::try_from(kept - st.notices.len()).map_err(|_| Internal::Exhausted("a count").into())
     }
 
+    async fn owing_recipients(&self) -> StoreResult<Vec<Owing>> {
+        let st = self.lock();
+        let mut owing: Vec<Owing> = Vec::new();
+        // In key order, so each agent's first key is its first owed notice.
+        for (agent, number) in st.push_owed.keys() {
+            if owing.last().is_none_or(|last| last.agent != *agent) {
+                owing.push(Owing {
+                    agent: agent.clone(),
+                    first: *number,
+                });
+            }
+        }
+        Ok(owing)
+    }
+
     async fn pending_pushes(
         &self,
-        after: Option<(AgentId, NoticeNumber)>,
+        agent: &AgentId,
+        after: NoticeNumber,
         limit: NonZeroU32,
     ) -> StoreResult<Vec<PendingPush>> {
         let st = self.lock();
         let limit = count(limit.get())?;
         Ok(st
             .push_owed
-            .iter()
-            .filter(|(key, _)| after.as_ref().is_none_or(|after| *key > after))
+            .range((Bound::Excluded((agent.clone(), after)), Bound::Unbounded))
+            .take_while(|((owner, _), _)| owner == agent)
             .filter_map(|(key, tries)| {
                 st.notices.get(key).map(|notice| PendingPush {
                     notice: notice.clone(),

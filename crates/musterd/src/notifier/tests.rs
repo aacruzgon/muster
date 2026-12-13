@@ -3,7 +3,7 @@
 //! of a batch. Real time drives its loop (a poll a second, a 200 ms batch window).
 
 use core::num::NonZeroU32;
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -41,6 +41,8 @@ pub(crate) struct Hooked {
     owed_unreadable: std::sync::atomic::AtomicBool,
     /// Whether reading `counter:notices` fails.
     counter_unreadable: std::sync::atomic::AtomicBool,
+    /// Each read of a page of owed pushes: whose, and the number it read after.
+    owed_reads: Mutex<Vec<(AgentId, NoticeNumber)>>,
     /// What the coming writes of notices do, the first first; they succeed once it is empty.
     pub(crate) notice_faults: Mutex<VecDeque<NoticeFault>>,
     /// How many times the unread inboxes were read.
@@ -89,6 +91,7 @@ impl Hooked {
             during_scan: Mutex::new(None),
             owed_unreadable: std::sync::atomic::AtomicBool::new(false),
             counter_unreadable: std::sync::atomic::AtomicBool::new(false),
+            owed_reads: Mutex::new(Vec::new()),
             notice_faults: Mutex::new(VecDeque::new()),
             unread_reads: std::sync::atomic::AtomicUsize::new(0),
             feed_calls: Mutex::new(Vec::new()),
@@ -479,9 +482,19 @@ impl Store for Hooked {
     async fn purge_notices(&self, before: Timestamp) -> StoreResult<u64> {
         self.inner.purge_notices(before).await
     }
+    async fn owing_recipients(&self) -> StoreResult<Vec<muster_store::Owing>> {
+        if self
+            .owed_unreadable
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(muster_store::StoreError::Unavailable("owed pushes".into()));
+        }
+        self.inner.owing_recipients().await
+    }
     async fn pending_pushes(
         &self,
-        after: Option<(AgentId, NoticeNumber)>,
+        agent: &AgentId,
+        after: NoticeNumber,
         limit: NonZeroU32,
     ) -> StoreResult<Vec<muster_store::PendingPush>> {
         if self
@@ -490,7 +503,11 @@ impl Store for Hooked {
         {
             return Err(muster_store::StoreError::Unavailable("owed pushes".into()));
         }
-        self.inner.pending_pushes(after, limit).await
+        self.owed_reads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((agent.clone(), after));
+        self.inner.pending_pushes(agent, after, limit).await
     }
     async fn settle_pushes(
         &self,
@@ -2420,34 +2437,32 @@ impl Fx {
     }
 
     async fn owed(&self) -> Vec<(String, u64, u32)> {
-        self.mem
-            .pending_pushes(None, NonZeroU32::new(100).unwrap())
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|p| (p.notice.agent.to_string(), p.notice.number.get(), p.tries))
-            .collect()
+        self.all_owed().await
     }
 
-    /// Every owed push, a page at a time.
+    /// Every owed push, recipient by recipient, a page at a time.
     async fn all_owed(&self) -> Vec<(String, u64, u32)> {
         let mut all = Vec::new();
-        let mut after = None;
-        loop {
-            let page = self
-                .mem
-                .pending_pushes(after.clone(), NonZeroU32::new(100).unwrap())
-                .await
-                .unwrap();
-            let Some(last) = page.last() else {
-                return all;
-            };
-            after = Some((last.notice.agent.clone(), last.notice.number));
-            all.extend(
-                page.into_iter()
-                    .map(|p| (p.notice.agent.to_string(), p.notice.number.get(), p.tries)),
-            );
+        for owing in self.mem.owing_recipients().await.unwrap() {
+            let who = owing.agent;
+            let mut after = NoticeNumber::NONE;
+            loop {
+                let page = self
+                    .mem
+                    .pending_pushes(&who, after, NonZeroU32::new(100).unwrap())
+                    .await
+                    .unwrap();
+                let Some(last) = page.last() else {
+                    break;
+                };
+                after = last.notice.number;
+                all.extend(
+                    page.into_iter()
+                        .map(|p| (p.notice.agent.to_string(), p.notice.number.get(), p.tries)),
+                );
+            }
         }
+        all
     }
 
     async fn wait_owed(&self, want: &[(String, u64, u32)]) -> Vec<(String, u64, u32)> {
@@ -3192,6 +3207,71 @@ kinds = ["health"]
     assert!(pusher.may_retry(&agent("mac:w1"), now + Duration::from_secs(30)));
 }
 
+/// A sweep lists each recipient that owes a push once, with its first owed notice, and the
+/// retry reads the recipient's owed pushes from there, not from the start of its inbox: the
+/// notices before it, settled, are never read again (#387).
+#[tokio::test]
+async fn a_retry_reads_from_the_recipients_first_owed_notice() {
+    let mut fx = Fx::new().await;
+    let log = rex_counting(&fx, &[], &[]);
+    fx.push_to_rex("mac:w1").await;
+    fx.push_to_rex("mac:w2").await;
+    let task = fx.task().await;
+    let before = fx.clock.now() - SignedDuration::from_secs(1);
+    let mut w1 = Vec::new();
+    for source in ["ev-1", "ev-2", "ev-3"] {
+        w1.push(fx.written("mac:w1", &task, source, before).await.number);
+    }
+    let w2 = fx.written("mac:w2", &task, "ev-4", before).await.number;
+    fx.mem
+        .settle_pushes(&agent("mac:w1"), &w1[..1], PushSettled::Done)
+        .await
+        .unwrap();
+    let sweep = super::list_owed(fx.state.clone()).await.unwrap();
+    assert_eq!(
+        sweep.owing,
+        BTreeMap::from([(agent("mac:w1"), w1[1]), (agent("mac:w2"), w2)])
+    );
+    let settings = fx.state.notices().settings();
+    let pusher = Arc::new(
+        crate::push::Pusher::new(
+            std::collections::BTreeMap::new(),
+            settings.rex_program,
+            settings.push_timeout,
+        )
+        .unwrap(),
+    );
+    super::retry_recipient(
+        fx.state.clone(),
+        Arc::clone(&pusher),
+        agent("mac:w1"),
+        sweep.owing[&agent("mac:w1")],
+        sweep.below,
+        Arc::new(schedule(1_000, &[1_000])),
+    )
+    .await;
+    let line = |n: NoticeNumber| format!("mac:w1 [muster #{n}] {task}: closed");
+    assert_eq!(
+        calls(&log),
+        [
+            line(w1[1]),
+            format!("[muster #{}] {task}: closed", w1[2]),
+            "done".to_owned()
+        ]
+    );
+    let reads = fx
+        .store
+        .owed_reads
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    assert_eq!(
+        reads,
+        [(agent("mac:w1"), NoticeNumber::new(w1[1].get() - 1))]
+    );
+    assert_eq!(fx.owed().await, [("mac:w2".to_owned(), w2.get(), 0)]);
+}
+
 /// A retry takes only the recipient's notices below its first one waiting in the window's
 /// batch, whatever counter the sweep read: those are its batch's to push, once, after the
 /// retry, which runs as the recipient's push.
@@ -3240,7 +3320,7 @@ async fn a_retry_leaves_the_notices_waiting_in_the_batch_to_their_push() {
     // A sweep that read the counter past both.
     notifier.retry_owed(super::Sweep {
         below: NoticeNumber::new(u64::from(u32::MAX)),
-        owing: BTreeSet::from([agent("mac:w1")]),
+        owing: BTreeMap::from([(agent("mac:w1"), earlier.number)]),
     });
     // The batch's window passes while the retry runs: its push waits for the retry's.
     notifier.flush();
@@ -3420,6 +3500,7 @@ async fn a_retry_waits_out_a_providers_pause_and_counts_no_try() {
         fx.state.clone(),
         Arc::clone(&pusher),
         agent("mac:w1"),
+        owed.number,
         owed.number.next().unwrap(),
         Arc::new(schedule(1_000, &[1_000])),
     )
