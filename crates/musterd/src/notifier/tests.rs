@@ -3498,6 +3498,16 @@ async fn a_retry_waits_out_a_providers_pause_and_counts_no_try() {
         .set_push(&ctx, Some(PushTarget::Webhook(name.clone())), &rsp)
         .await
         .unwrap();
+    // The sweep first learns of the shared webhook's pause when a push is
+    // already a day old. It must still give up that push on this same sweep.
+    let _ = fx
+        .written(
+            "mac:w1",
+            &task,
+            "ev-0",
+            fx.clock.now() - super::PUSH_RETRY_WINDOW,
+        )
+        .await;
     let owed = fx
         .written(
             "mac:w1",
@@ -3519,6 +3529,10 @@ async fn a_retry_waits_out_a_providers_pause_and_counts_no_try() {
     assert_eq!(
         fx.owed().await,
         [("mac:w1".to_owned(), owed.number.get(), 0)]
+    );
+    assert_eq!(
+        fx.mem.push_backlog(fx.clock.now()).await.unwrap().gave_up,
+        1
     );
     assert!(!pusher.may_retry(&agent("mac:w1"), now + Duration::from_secs(29)));
     assert!(pusher.may_retry(&agent("mac:w1"), now + Duration::from_secs(30)));

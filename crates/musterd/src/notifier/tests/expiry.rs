@@ -238,3 +238,80 @@ async fn while_new_pushes_keep_failing_on_surreal() {
         check(store, Wait::FreshFailures).await;
     }
 }
+
+async fn failing_notifier(fx: &mut super::Fx) -> Notifier<super::Hooked> {
+    fx.push_to_rex("mac:w1").await;
+    let _ = super::rex_counting(fx, &[1, 2], &[]);
+    let settings = fx.state.notices().settings();
+    let pusher = Pusher::new(BTreeMap::new(), settings.rex_program, PUSH_TIMEOUT).unwrap();
+    Notifier::new(
+        fx.state.clone(),
+        Arc::new(pusher),
+        fx.cursor_path(),
+        Start::Cursor(Versionstamp::at(t0()).unwrap()),
+        Arc::new(RetrySchedule::default()),
+    )
+}
+
+/// Both pushes fail. The sweep must check the leftover between them, without taking
+/// the held notice from the second push, even if that notice also looks old.
+#[tokio::test]
+async fn between_a_running_push_and_its_held_batch() {
+    let mut fx = super::Fx::new().await;
+    let mut notifier = failing_notifier(&mut fx).await;
+    let old = t0() - SignedDuration::from_hours(25);
+    let _ = fx
+        .mem
+        .write_notices(vec![notice("leftover", old)])
+        .await
+        .unwrap();
+    for (source, at) in [("running", t0()), ("held", old)] {
+        notifier
+            .deliver(vec![(notice(source, at), None)], None)
+            .await
+            .unwrap();
+        notifier.flush();
+    }
+    let who = agent("mac:w1");
+    assert!(notifier.pushes.busy.contains_key(&who));
+    assert!(notifier.pushes.held.contains_key(&who));
+    sweep(&mut notifier).await;
+    assert_eq!(
+        fx.owed().await,
+        [("mac:w1".to_owned(), 2, 1), ("mac:w1".to_owned(), 3, 1)]
+    );
+    assert_eq!(fx.mem.push_backlog(t0()).await.unwrap().gave_up, 1);
+}
+
+/// An old notice on the second page still expires when the first page fails.
+/// Nothing else on the second page goes, and a subsequent sweep during the wait
+/// needs no page reads once everything owed is young.
+#[tokio::test]
+async fn past_a_failed_page() {
+    let mut fx = super::Fx::new().await;
+    let mut notifier = failing_notifier(&mut fx).await;
+    let page = (0..crate::notifier::HOLD)
+        .map(|n| notice(&format!("n{n}"), t0()))
+        .collect();
+    let first = fx.mem.write_notices(page).await.unwrap();
+    let second = fx
+        .mem
+        .write_notices(vec![
+            notice("old", t0() - SignedDuration::from_hours(25)),
+            notice("young", t0()),
+        ])
+        .await
+        .unwrap();
+    sweep(&mut notifier).await;
+    let mut want: Vec<_> = first
+        .iter()
+        .map(|n| ("mac:w1".to_owned(), n.number.get(), 1))
+        .collect();
+    want.push(("mac:w1".to_owned(), second[1].number.get(), 0));
+    assert_eq!(fx.all_owed().await, want);
+    assert_eq!(fx.mem.push_backlog(t0()).await.unwrap().gave_up, 1);
+    let reads = || fx.store.owed_reads.lock().unwrap().len();
+    assert_eq!(reads(), 2);
+    sweep(&mut notifier).await;
+    assert_eq!(reads(), 2);
+}
