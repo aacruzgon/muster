@@ -835,6 +835,66 @@ fn rex_streaks_expire_after_an_idle_hour_and_share_one_check_with_webhooks() {
     assert_eq!(check(&mut rex, 11201).level, CheckLevel::Ok);
 }
 
+/// The idle reset in `RexFailures::record` at its boundary: a failure exactly an hour after the
+/// one before continues the streak, one a second later starts it again, and its hour with it.
+#[test]
+fn a_rex_failure_an_hour_after_the_last_continues_the_streak_and_later_restarts_it() {
+    use crate::push::Outcome::Failed;
+
+    let start = std::time::Instant::now();
+    let at = |seconds| start + Duration::from_secs(seconds);
+    let hour = hour_of(Counts::default());
+    let mac = "mac".parse().unwrap();
+    let mut rex = RexFailures::default();
+    for seconds in [0, 3600, 3700, 3800, 3900] {
+        rex.record(&mac, Failed, Some("refused"), at(seconds));
+    }
+    let warn = push_failures_check(&hour, &mut rex, at(3900), Audience::Doctor);
+    assert_eq!(warn.level, CheckLevel::Warn, "{}", warn.detail);
+    assert!(warn.detail.contains("all 5 batches failed over 65 min"));
+
+    let mut rex = RexFailures::default();
+    for seconds in [0, 1, 2, 3, 3604, 3605, 3606, 3607, 3608] {
+        rex.record(&mac, Failed, Some("refused"), at(seconds));
+    }
+    // Five failures since the reset, but over seconds: the hour counts from the reset.
+    let ok = push_failures_check(&hour, &mut rex, at(3608), Audience::Doctor);
+    assert_eq!(ok.level, CheckLevel::Ok, "{}", ok.detail);
+}
+
+/// The sleeping Mac the threshold was chosen for: a burst when it falls asleep, and pushes
+/// over an hour apart through the night, never warn however many there are. Pushes that
+/// keep coming at least hourly for an hour do, by design.
+#[test]
+fn a_sleeping_macs_burst_and_sparse_night_pushes_never_warn() {
+    use crate::push::Outcome::{Failed, Timeout};
+
+    let start = std::time::Instant::now();
+    let at = |seconds| start + Duration::from_secs(seconds);
+    let hour = hour_of(Counts::default());
+    let mac: muster_core::Machine = "mac".parse().unwrap();
+    let mut rex = RexFailures::default();
+    // 20 batches in its first minute asleep, then one every 61 minutes for 8 hours.
+    let night = (0..20).map(|n| n * 3).chain((1..=8).map(|n| 60 + n * 3660));
+    for seconds in night {
+        rex.record(&mac, Timeout, None, at(seconds));
+        let check = push_failures_check(&hour, &mut rex, at(seconds), Audience::Doctor);
+        assert_eq!(
+            check.level,
+            CheckLevel::Ok,
+            "at {seconds} s: {}",
+            check.detail
+        );
+    }
+
+    let mut rex = RexFailures::default();
+    for minutes in [0, 15, 30, 45, 60] {
+        rex.record(&mac, Failed, Some("asleep"), at(minutes * 60));
+    }
+    let awake_work = push_failures_check(&hour, &mut rex, at(3600), Audience::Doctor);
+    assert_eq!(awake_work.level, CheckLevel::Warn);
+}
+
 #[test]
 fn the_cursor_warns_past_30_s_and_fails_past_5_min() {
     for (seconds, level) in [
