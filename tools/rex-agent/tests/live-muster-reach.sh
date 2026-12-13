@@ -26,7 +26,9 @@
 # (and Codex reads a worktree's .codex/config.toml only in a trusted project): the main checkout
 # of the repository this script is in, or of --repo DIR. Each worker gets a worktree of it at its
 # HEAD; the worktree, its branch and its tab are removed at the end, and the tasks stay on the
-# scratch server. The script never changes what Claude Code, Codex or agy trust.
+# scratch server. The script itself changes nothing that Claude Code, Codex or agy trust; but
+# `rex-agent spawn` answers Claude Code's trust prompt for its worker's own folders, as for any
+# worker, and that yes covers the whole repository: so give --repo only one you trust.
 set -u
 usage() { sed -n '2,/^set -u$/p' "$0" | sed '$d'; exit 2; }
 [ $# -ge 1 ] || usage
@@ -49,7 +51,14 @@ base=$([ -n "$repo" ] && git -C "$repo" rev-parse --verify -q HEAD) || {
   exit 2; }
 cfg=$xdg/muster/config.toml
 [ -r "$cfg" ] || { echo "no $cfg" >&2; exit 2; }
-if grep -E '^[[:space:]]*server[[:space:]]*=.*:7070' "$cfg" >/dev/null; then
+# The address is read only from a plain `server = "..."` line, and a config without one is refused:
+# TOML has other ways to write port 7070 (a quoted key, an escape, a multi-line string).
+server=$(sed -nE "s/^[[:space:]]*server[[:space:]]*=[[:space:]]*(\"([^\"\\]*)\"|'([^']*)')[[:space:]]*(#.*)?\$/\2\3/p" "$cfg")
+if [ -z "$server" ]; then
+  echo "refusing: $cfg has no plain server = \"...\" line, so it may name the live server" >&2
+  exit 2
+fi
+if printf '%s\n' "$server" | grep -E ':0*7070/?$' >/dev/null; then
   echo "refusing: $cfg names port 7070, the live server's; use a scratch server" >&2
   exit 2
 fi

@@ -131,6 +131,28 @@ class LiveMusterReach(unittest.TestCase):
 
     # The live server.
 
+    def test_a_config_on_the_live_port_is_refused_before_any_call(self):
+        for line in ('server = "http://100.99.23.103:7070"',
+                     "server='http://acruzdebian:7070/' # live",
+                     '"server" = "http://100.99.23.103:7070"',
+                     'server = "http://100.99.23.103:07070"',
+                     'server = "http://100.99.23.103:\\u0037070"',
+                     'server = """\nhttp://100.99.23.103:7070"""',
+                     ""):
+            with self.subTest(line=line):
+                self.config(line)
+                r = self.run_script()
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertIn("refusing", r.stderr)
+                self.assertEqual(self.calls(), [])
+
+    def test_a_scratch_server_is_accepted_however_it_is_quoted(self):
+        for line in ("server = 'http://127.0.0.1:7171'", 'server="http://box:7171/"  # scratch\r'):
+            with self.subTest(line=line):
+                self.config(line)
+                r = self.run_script(note=True)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
     def test_every_call_goes_to_the_scratch_config_with_no_claim_of_the_callers(self):
         self.env.update(XDG_CONFIG_HOME=str(self.root / "live"), MUSTER_AGENT="orchestrator",
                         MUSTER_TASK="muster-1", MUSTER_TOKEN="not-a-token")
