@@ -70,9 +70,12 @@ the CLI sends `MUSTER_TOKEN` only for the task `MUSTER_TASK` names.
 1. **Read the task:** the brief you were started with, or `muster show "$MUSTER_TASK" --notes`.
 2. **Record as you go**, the text on standard input:
    `muster note "$MUSTER_TASK" --kind progress` (or `finding`, `question`).
-3. **Renew.** Under `rex-agent`, the hooks and the lease keeper renew for you; under
-   `muster run`, its timer does. Holding a task by hand, run `muster renew "$MUSTER_TASK"`
-   every third of the lease (5 minutes for the default 15).
+3. **Renew.** Under `rex-agent`, the hooks and the lease keeper renew for you, idle or not,
+   and rex-agent answers a `lease_expiring` notice by renewing, so don't spend turns on the
+   lease: a finished worker waiting for its audit and merge just stays idle. Under `muster run`,
+   its timer renews. Holding a task by hand, run `muster renew "$MUSTER_TASK"` every third of
+   the lease (5 minutes for the default 15). A renewal never shortens a lease, so a longer one
+   (`--lease 2h`) isn't undone by a launcher's 15-minute renewals.
 4. **Finish one of three ways:**
    - done, every acceptance criterion passing: `muster close "$MUSTER_TASK" --report - < report.md`;
    - can't go on without a person: `muster block "$MUSTER_TASK" --on person --reason "<why>"`

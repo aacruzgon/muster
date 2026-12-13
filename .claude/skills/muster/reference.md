@@ -39,7 +39,7 @@ The holder's writes (token from the environment or `--token`):
 | Command | Does |
 | --- | --- |
 | `muster claim [ID] [--lease 15m]` | Claim the task, or the top ready one; prints the token (`--json`: `ClaimResponse`, token in `token`) |
-| `muster renew ID [--lease 15m]` | Extend the lease, or revive an expired one if nobody took the task since |
+| `muster renew ID [--lease 15m]` | Extend the lease (never to before its current end), or revive an expired one if nobody took the task since |
 | `muster note ID [--kind progress\|finding\|question\|report]` | Add a note from stdin (anyone may note any task) |
 | `muster release ID [--note - [--note-kind K]]` | Give the task back to ready |
 | `muster close ID [--outcome done\|wontfix\|duplicate\|superseded] [--report -]` | Close it |
