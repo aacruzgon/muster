@@ -350,7 +350,7 @@ Both run [`deploy/watchdog/install-watchdog.sh`](../deploy/watchdog/install-watc
     exec curl -fsS -m 10 -o /dev/null -H "Title: $1" -d "$2" https://ntfy.example.net/replace-with-your-topic
     ```
 
-  The same file takes `MUSTER_WATCHDOG_AFTER`, the runs in a row that must agree (2), and `MUSTER_WATCHDOG_NOTIFY_SECONDS`, that bound (60). `~/.local/libexec/muster/muster-watchdog --test` sends a test notification.
+  The same file takes `MUSTER_WATCHDOG_AFTER`, the runs in a row that must agree (2), and `MUSTER_WATCHDOG_NOTIFY_SECONDS`, that bound (60). On Linux the unit also ends a whole run after 90 seconds (`TimeoutStartSec`), and the check before a notification can take 10 of them, so for a bound above 75 raise that too, in a drop-in (`systemctl --user edit muster-watchdog.service`): a run the unit ends saves nothing, and its outage counts as not told. `~/.local/libexec/muster/muster-watchdog --test` sends a test notification.
 - **As whom it asks.** `<machine>:watchdog`, apart from the human's requests, with the machine's own token.
 - **What it remembers, and its log.** `~/.local/state/muster-watchdog/state`. Every failing run is a line in `~/Library/Logs/muster-watchdog.log` (macOS) or `journalctl --user -u muster-watchdog` (Linux).
 - **What it can't see.** Nothing is checked while the watching machine is off or asleep. A watcher that has lost its own network (away from the tailnet, or Tailscale off) is told the server is unreachable, which from there it is. And nothing watches the watchdog. A Linux user timer runs only while its user has a session, or lingers (`loginctl enable-linger`).
