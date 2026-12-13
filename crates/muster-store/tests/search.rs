@@ -26,14 +26,19 @@ use jiff::Timestamp;
 use muster_core::{
     NoteKind, Priority, ProjectKey, ProjectName, SearchField, SearchText, TaskId, TaskKind, Title,
 };
-use muster_store::{ConnectOptions, Missing, NewTask, SearchHit, Store, StoreError, SurrealStore};
+use muster_store::migrate::{self, MigrateOptions};
+use muster_store::schema::MIGRATIONS;
+use muster_store::{
+    ConnectOptions, Connection, Missing, NewTask, SchemaVersion, SearchHit, Store, StoreError,
+    SurrealStore,
+};
 use muster_testkit::mem::{MemClock, MemStore};
-use muster_testkit::surreal::ScratchServer;
+use muster_testkit::surreal::{ScratchServer, Storage};
 use proptest::prelude::*;
 use proptest::strategy::ValueTree;
 use proptest::test_runner::{Config, RngSeed, TestRunner};
 use runtime::run;
-use s6::{as_user, ctx, fresh, response, setup};
+use s6::{as_user, ctx, fresh, response, setup, store_on};
 use serde_json::Value;
 
 async fn project<S: Store>(store: &S, key: &str) -> ProjectKey {
@@ -749,6 +754,97 @@ fn plain_words_find_what_the_in_memory_store_finds() {
             }
         }
         assert!(hits_seen > 20, "{hits_seen}");
+    });
+}
+
+/// The `relay`, `outage` and `relay` scores of tasks 1 and 2's title, body and note, as root
+/// reads them through the three full-text indexes.
+async fn scores_by_task(server: &ScratchServer) -> [BTreeMap<i64, f64>; 3] {
+    let replies = server
+        .sql(
+            "SELECT VALUE [record::id(id)[1], search::score(1)] FROM task WHERE title @1@ 'relay';
+             SELECT VALUE [record::id(id)[1], search::score(1)] FROM task WHERE body @1@ 'outage';
+             SELECT VALUE [record::id(task)[1], search::score(1)] FROM note WHERE body @1@ 'relay';",
+        )
+        .await
+        .unwrap();
+    let scores: Vec<BTreeMap<i64, f64>> = replies
+        .into_iter()
+        .map(|reply| {
+            serde_json::from_value::<Vec<(i64, f64)>>(reply)
+                .unwrap()
+                .into_iter()
+                .collect()
+        })
+        .collect();
+    scores.try_into().unwrap()
+}
+
+/// `0009_stopwords` builds `task_title`, `task_body` and `note_text` again over the rows written
+/// before it: redefining the analyzer alone would leave those rows' stopword and punctuation
+/// terms in the indexes, counted in each field's length. So after it, a field of `relay` and
+/// one of `The relay?! It is in the ...` score alike for `relay`, as they didn't at schema 8.
+/// The run is a second one, after a first that stopped once its first request had applied
+/// (`task_title` built again, nothing recorded), as a crash or a killed `migrate` leaves it.
+#[test]
+fn migration_0009_builds_the_indexes_again_over_rows_written_before_it_even_on_a_second_run() {
+    run(|| async {
+        let Some(server) = ScratchServer::start_or_skip(Storage::SurrealKv).await else {
+            return;
+        };
+        let admin = Connection::open(&as_user(&server, server.muster_admin().unwrap()))
+            .await
+            .unwrap();
+        let before = migrate::migrate_with(&admin, &MIGRATIONS[..8], MigrateOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(before.after, SchemaVersion(8));
+        server
+            .sql(
+                "CREATE project:`p` SET name = 'p';
+                 CREATE task CONTENT { id: ['p', 1], project: project:`p`, title: 'relay',
+                     body: 'outage' };
+                 CREATE task CONTENT { id: ['p', 2], project: project:`p`,
+                     title: 'The relay?! It is in the', body: 'Then the outage, as it is.' };
+                 CREATE note CONTENT { task: task:['p', 1], author: 'mac:w-build-3',
+                     kind: 'progress', body: 'relay', created_at: time::now(), task_rev: 2,
+                     task_seq: 0 };
+                 CREATE note CONTENT { task: task:['p', 2], author: 'mac:w-build-3',
+                     kind: 'progress', body: 'It is the relay, not that...',
+                     created_at: time::now(), task_rev: 2, task_seq: 0 };",
+            )
+            .await
+            .unwrap();
+        // At schema 8 the second task's stopwords and punctuation are terms of its fields.
+        for (field, scores) in scores_by_task(&server).await.iter().enumerate() {
+            assert_eq!(scores.len(), 2, "field {field}: {scores:?}");
+            assert!(scores[&1] > scores[&2], "field {field}: {scores:?}");
+        }
+
+        // A first run that stopped after its first request: nothing recorded.
+        let first = MIGRATIONS[8].requests()[0];
+        assert!(
+            first.contains("DEFINE INDEX OVERWRITE task_title"),
+            "{first}"
+        );
+        let _ = server.sql(first).await.unwrap();
+        let report = migrate::migrate_with(&admin, &MIGRATIONS[..9], MigrateOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(report.before, Some(SchemaVersion(8)));
+        assert_eq!(report.applied, [SchemaVersion(9)]);
+
+        for (field, scores) in scores_by_task(&server).await.iter().enumerate() {
+            assert_eq!(scores.len(), 2, "field {field}: {scores:?}");
+            assert_eq!(scores[&1], scores[&2], "field {field}: {scores:?}");
+        }
+        // And musterd's store, which checks the schema, opens on it and searches it.
+        let store = store_on(&server).await;
+        let key: ProjectKey = "p".parse().unwrap();
+        assert_eq!(
+            by_task(&search(&store, Some(&key), "the relay, in the outage").await).len(),
+            2
+        );
     });
 }
 
