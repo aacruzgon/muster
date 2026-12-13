@@ -1060,27 +1060,73 @@ mod query_text {
                 }
                 '"' => {
                     let mut text = String::new();
-                    i += 1;
-                    while i < chars.len() && chars[i] != '"' {
-                        if chars[i] == '\\' {
-                            i += 1;
-                            if chars.get(i) == Some(&'\n') {
-                                while chars.get(i).is_some_and(|c| c.is_whitespace()) {
-                                    i += 1;
-                                }
-                                continue;
-                            }
-                        }
-                        text.push(chars[i]);
+                    loop {
                         i += 1;
+                        while i < chars.len() && chars[i] != '"' {
+                            if chars[i] == '\\' {
+                                i += 1;
+                                if chars.get(i) == Some(&'\n') {
+                                    while chars.get(i).is_some_and(|c| c.is_whitespace()) {
+                                        i += 1;
+                                    }
+                                    continue;
+                                }
+                            }
+                            text.push(chars[i]);
+                            i += 1;
+                        }
+                        i += 1;
+                        // `concat!("...", text_len!(), "...")`: the literal goes on after the
+                        // spliced expression, which holds no `FROM` or `ORDER BY`.
+                        match spliced(&chars, i) {
+                            Some(next) => i = next,
+                            None => break,
+                        }
                     }
                     out.push(text);
-                    i += 1;
                 }
                 _ => i += 1,
             }
         }
         out
+    }
+
+    /// Where the next literal starts when the text at `i` is `, name!(), "`, a macro spliced
+    /// between two literals of one `concat!`.
+    fn spliced(chars: &[char], mut i: usize) -> Option<usize> {
+        let skip = |i: &mut usize| {
+            while chars.get(*i).is_some_and(|c| c.is_whitespace()) {
+                *i += 1;
+            }
+        };
+        let expect = |i: &mut usize, text: &str| {
+            text.chars().all(|c| {
+                let ok = chars.get(*i) == Some(&c);
+                *i += 1;
+                ok
+            })
+        };
+        skip(&mut i);
+        if !expect(&mut i, ",") {
+            return None;
+        }
+        skip(&mut i);
+        let name = i;
+        while chars
+            .get(i)
+            .is_some_and(|c| c.is_alphanumeric() || *c == '_')
+        {
+            i += 1;
+        }
+        if i == name || !expect(&mut i, "!()") {
+            return None;
+        }
+        skip(&mut i);
+        if !expect(&mut i, ",") {
+            return None;
+        }
+        skip(&mut i);
+        (chars.get(i) == Some(&'"')).then_some(i)
     }
 
     /// The tables whose rows come back in id order.
@@ -1238,10 +1284,13 @@ mod query_text {
             bad.is_empty(),
             "queries that don't end their order in `id`: {bad:#?}"
         );
-        // The exception is one query, a project's page of `tasks`, and no other.
-        assert_eq!(excepted.len(), 1, "{excepted:#?}");
+        // The exception is one query, a project's page of `tasks`, in its two projections
+        // (whole rows and sizes, GitHub #393), and no other.
+        assert_eq!(excepted.len(), 2, "{excepted:#?}");
         assert!(
-            excepted[0].contains("FROM task:[$project_key, $from_number]>..[$project_key, ..]"),
+            excepted
+                .iter()
+                .all(|q| q.contains("FROM task:[$project_key, $from_number]>..[$project_key, ..]")),
             "{excepted:#?}"
         );
     }

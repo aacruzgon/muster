@@ -30,7 +30,7 @@ pub use surreal::{
 };
 
 use core::future::Future;
-use core::num::NonZeroU32;
+use core::num::{NonZeroU32, NonZeroU64};
 use std::collections::BTreeSet;
 
 use jiff::{SignedDuration, Timestamp};
@@ -378,6 +378,45 @@ pub struct ChangeSet {
     pub versionstamp: Versionstamp,
     /// The events it recorded.
     pub entries: Vec<HistoryEntry>,
+}
+
+/// One page of `list` ([`Store::task_page`]): its tasks, in id order, and whether a task the
+/// filter keeps follows the last of them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TaskPage {
+    /// The page's tasks.
+    pub tasks: Vec<Task>,
+    /// Whether more follow: the next page starts after the last of [`TaskPage::tasks`].
+    pub more: bool,
+}
+
+impl TaskPage {
+    /// The page `tasks` make, cut at `limit` (none: no count) and at `bytes`
+    /// ([`within_bytes`]). `tasks` holds one task more than the page when another follows.
+    pub fn cut(mut tasks: Vec<Task>, limit: Option<NonZeroU32>, bytes: NonZeroU64) -> Self {
+        let limit = limit.map_or(usize::MAX, |n| {
+            usize::try_from(n.get()).unwrap_or(usize::MAX)
+        });
+        let keep = within_bytes(tasks.iter().map(Task::text_len), bytes).min(limit);
+        let more = tasks.len() > keep;
+        tasks.truncate(keep);
+        Self { tasks, more }
+    }
+}
+
+/// How many of the leading items of a page with these sizes fit in `bytes`: each item whose
+/// predecessors' sizes add up to less than `bytes`. So the page ends with the item that takes
+/// the total to `bytes` or past it, and it holds its first item however large (GitHub #393).
+pub fn within_bytes(sizes: impl IntoIterator<Item = u64>, bytes: NonZeroU64) -> usize {
+    let mut total = 0_u64;
+    sizes
+        .into_iter()
+        .take_while(|size| {
+            let fits = total < bytes.get();
+            total = total.saturating_add(*size);
+            fits
+        })
+        .count()
 }
 
 /// One task with everything `muster show` prints, read in one snapshot ([`Store::show`]);
@@ -942,6 +981,51 @@ pub trait Store: Send + Sync {
     /// that breaks an invariant, or doesn't decode, fails the whole call, as for
     /// [`Store::task`].
     fn tasks(&self, filter: &TaskFilter) -> impl Future<Output = StoreResult<Vec<Task>>> + Send;
+    /// One page of `list`: [`Store::tasks`] for `filter`, at most `filter.limit` tasks (every
+    /// one when absent) and cut by their text ([`Task::text_len`], [`within_bytes`]), so it
+    /// ends with the task that takes the page to `bytes` or past it. It holds a task whenever
+    /// one is left, however large. The SurrealDB store reads the tasks' sizes first and then
+    /// only the page's tasks whole, so a page of large tasks costs about `bytes`, not `limit`
+    /// tasks (GitHub #393).
+    fn task_page(
+        &self,
+        filter: &TaskFilter,
+        bytes: NonZeroU64,
+    ) -> impl Future<Output = StoreResult<TaskPage>> + Send {
+        async move {
+            let one_more = TaskFilter {
+                limit: filter.limit.and_then(|n| n.checked_add(1)),
+                ..filter.clone()
+            };
+            let tasks = self.tasks(&one_more).await?;
+            Ok(TaskPage::cut(tasks, filter.limit, bytes))
+        }
+    }
+    /// [`Store::ready`], cut by the tasks' text as well ([`within_bytes`]), as
+    /// [`Store::task_page`] cuts a page.
+    fn ready_within(
+        &self,
+        query: &ReadyQuery,
+        now: Timestamp,
+        bytes: NonZeroU64,
+    ) -> impl Future<Output = StoreResult<Vec<Task>>> + Send {
+        async move {
+            let mut tasks = self.ready(query, now).await?;
+            tasks.truncate(within_bytes(tasks.iter().map(Task::text_len), bytes));
+            Ok(tasks)
+        }
+    }
+    /// Each task's text ([`Task::text_len`]), in the order of `ids`, without handing out the
+    /// tasks. A task that doesn't exist is [`Missing::Task`].
+    fn text_lens(&self, ids: &[TaskId]) -> impl Future<Output = StoreResult<Vec<u64>>> + Send {
+        async move {
+            let mut lens = Vec::with_capacity(ids.len());
+            for id in ids {
+                lens.push(self.task(id).await?.text_len());
+            }
+            Ok(lens)
+        }
+    }
     /// Full-text search over titles, bodies and notes, one hit per task. A task is a
     /// hit only when **every word** of `text` appears somewhere in it: in its title,
     /// its body or one of its notes, in any combination, so a task titled "Relay
@@ -1510,6 +1594,20 @@ pub trait Store: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_page_ends_with_the_item_that_reaches_the_budget() {
+        let b = |n| NonZeroU64::new(n).unwrap();
+        // Before each item the total is under 10: 0, 4, 8; then 12 is past it.
+        assert_eq!(within_bytes([4, 4, 4, 4], b(10)), 3);
+        // Reaching the budget exactly ends the page there too.
+        assert_eq!(within_bytes([5, 5, 5], b(10)), 2);
+        // The first item always fits, however large.
+        assert_eq!(within_bytes([1000, 1], b(10)), 1);
+        assert_eq!(within_bytes([], b(10)), 0);
+        assert_eq!(within_bytes([0; 7], b(1)), 7);
+        assert_eq!(within_bytes([u64::MAX, u64::MAX], b(u64::MAX)), 1);
+    }
 
     #[test]
     fn errors_read_in_wire_spelling_not_rust_debug() {
