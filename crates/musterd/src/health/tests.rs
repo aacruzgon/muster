@@ -116,7 +116,12 @@ impl Fx {
     }
 
     async fn checks(&self) -> Vec<CheckResult> {
-        doctor::checks(&self.state, doctor::read_unread(&self.state)).await
+        doctor::checks(
+            &self.state,
+            doctor::read_unread(&self.state),
+            doctor::Audience::Health,
+        )
+        .await
     }
 
     /// Two passes that both found `checks`: enough for any change to be told.
@@ -482,4 +487,61 @@ async fn a_fresh_server_runs_the_new_checks() {
         )),
         "{told:?}"
     );
+}
+
+/// A sustained Rex outage changes the same check in doctor and on the timer. The
+/// command's diagnostic stays out of the notice, which may be pushed to a webhook.
+#[tokio::test]
+async fn rex_outage_and_recovery_reach_health_subscribers_without_stderr() {
+    use std::time::{Duration, Instant};
+
+    use crate::push::Outcome;
+
+    let mut fx = Fx::new();
+    fx.watch_health("debian:op", None).await;
+    let mac = "mac".parse().unwrap();
+    let now = Instant::now();
+    for minutes in [60, 45, 30, 15, 0] {
+        fx.state.metrics().rex().record(
+            &mac,
+            Outcome::Failed,
+            Some("SSH refused"),
+            now - Duration::from_mins(minutes),
+        );
+    }
+    let checks = doctor::checks(
+        &fx.state,
+        doctor::read_unread(&fx.state),
+        doctor::Audience::Doctor,
+    )
+    .await;
+    let result = checks
+        .iter()
+        .find(|c| c.check == DoctorCheck::PushFailures)
+        .unwrap();
+    assert_eq!(result.level, CheckLevel::Warn);
+    assert!(result.detail.contains("SSH refused"));
+
+    let mut watch = Watch::default();
+    watch.pass(&fx.state).await;
+    watch.pass(&fx.state).await;
+    fx.state
+        .metrics()
+        .rex()
+        .record(&mac, Outcome::Ok, None, Instant::now());
+    fx.clock.advance(SignedDuration::from_mins(1)).unwrap();
+    watch.pass(&fx.state).await;
+    watch.pass(&fx.state).await;
+    let changes: Vec<_> = fx
+        .inbox("debian:op")
+        .await
+        .into_iter()
+        .filter_map(|n| n.health)
+        .filter(|h| h.check == "push_failures")
+        .collect();
+    assert_eq!(changes.len(), 2, "{changes:?}");
+    assert_eq!(changes[0].level, HealthLevel::Warn);
+    assert!(changes[0].detail.contains("rex to mac: all 5"));
+    assert!(!changes[0].detail.contains("SSH refused"));
+    assert_eq!(changes[1].level, HealthLevel::Ok);
 }

@@ -129,7 +129,8 @@ impl Watch {
         let unread = doctor::read_unread(state).await;
         refresh_gauges(state, &unread).await;
         let at = state.now();
-        let checks = doctor::checks(state, core::future::ready(unread)).await;
+        let checks =
+            doctor::checks(state, core::future::ready(unread), doctor::Audience::Health).await;
         self.observe(&checks, at);
         self.send(state).await;
     }
