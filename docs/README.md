@@ -22,7 +22,7 @@ Start with the [overview](overview.md). The docs were first written as one desig
 | [Muster without Rex](without-rex.md) | A quick start on one machine, claiming and renewing by hand, `muster run`, Claude Code hooks, Codex, and what is lost without Rex |
 | [Multi-machine topology](topology.md) | The peer-check modes and their binds, this deployment's addresses and ports, what happens when something is down |
 | [Security](security.md) | Trust boundary, each peer-check mode's threat model, tokens, compressed bodies, SurrealDB credentials, data |
-| [Deployment and operations](operations.md) | Services, configuration, health, metrics, the doctor's checks and the health timer, install |
+| [Deployment and operations](operations.md) | Services, configuration, health, metrics, the doctor's checks, the health timer and the watchdog, install |
 | [Backup and recovery](backup-and-recovery.md) | Exports, the P7 copy, restore, drills, retention |
 | [Runbook](runbook.md) | Installing the P7 copy job, restoring onto the Mac or the PC, the restore drill log |
 | [Versioning and migrations](versioning.md) | SurrealDB upgrades, schema migrations, API compatibility |

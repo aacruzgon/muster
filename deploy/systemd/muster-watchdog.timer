@@ -1,0 +1,11 @@
+# deploy/watchdog/install-watchdog.sh fills in the placeholders.
+[Unit]
+Description=Run the Muster watchdog every __INTERVAL__ seconds
+
+[Timer]
+OnActiveSec=10
+OnUnitActiveSec=__INTERVAL__
+AccuracySec=10
+
+[Install]
+WantedBy=timers.target

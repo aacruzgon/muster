@@ -24,7 +24,7 @@ Decided by the user on 2026-11-26. [Operations](../operations.md#health-and-obse
    - **Restarts:** `muster doctor` warns when `musterd` or `muster-surreal` restarted itself within the hour, from systemd's `NRestarts` and `ExecMainStartTimestamp`, and names an out-of-memory kill from the journal ([Operations](../operations.md#restarts)). Under systemd only.
    - **Push failures:** a warn when over 10% of a webhook's pushes failed in the hour, with at least 10 pushes; `rex` targets aren't checked.
    - **The notifier's lag** isn't judged on fewer than 20 notices in the hour.
-   - **No watchdog outside `musterd`** for now; it is revisited at Gate 3 ([Roadmap](../roadmap.md#phase-3-rex-agent-integration)).
+   - **No watchdog outside `musterd`** for now; it is revisited at Gate 3 ([Roadmap](../roadmap.md#phase-3-rex-agent-integration)). Revisited on 2026-12-12: the user added one, a timer on another machine that runs `muster doctor` ([Operations](../operations.md#the-watchdog)).
 
 Where the user left a detail open, these were chosen, as the simplest consistent options:
 
@@ -39,7 +39,7 @@ Where the user left a detail open, these were chosen, as the simplest consistent
 - `NoticeKind` gains `health`, and a notice's task becomes optional, with a health payload; K11, not yet built, declares it, and R4's `0003_notices.surql` defines it, so `/v1` has it when it ships at Gate 3. `notice_once` can't cover a notice with no task, and doesn't need to: the timer sends each change once ([Data model](../data-model.md#the-notices-migration)).
 - `DoctorCheck` gains the new checks (K14), a growing set, so no client breaks.
 - O2 builds the metrics, the hour window and the checks whose sources exist in Phase 2; O3, after R4, builds the notifier's and the inboxes' metrics and the health timer ([Roadmap](../roadmap.md#phase-3-rex-agent-integration)).
-- A `musterd` that is down sends nothing; agents meet it as exit 6 within 3 seconds (N7), and `muster doctor` on the server's host names the cause.
+- A `musterd` that is down sends nothing; agents meet it as exit 6 within 3 seconds (N7), and `muster doctor` on the server's host names the cause. Since 2026-12-12 an opt-in [watchdog](../operations.md#the-watchdog) on another machine tells the user.
 
 ## Alternatives considered
 
