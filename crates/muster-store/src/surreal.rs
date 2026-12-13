@@ -3752,6 +3752,9 @@ pub(crate) mod tests {
                 [(true, false)],
                 "no attempt on the expired token"
             );
+            // The new session is due from its own sign-in: one replacement per wake.
+            increment(&store, &attempts, |_| false).await.unwrap();
+            assert_eq!(store.generation(), 2, "replaced again at once");
         });
     }
 
