@@ -429,6 +429,9 @@ class UsersBroadRulesTest(Base):
                          ["command(%s)" % c for c in self.ra.AGY_ALLOWED_COMMANDS])
         self.assertIs(got["allowNonWorkspaceAccess"], False)
         self.assertIn("command(sleep *)", got["permissions"]["deny"])
+        # Nor does it trust the user's trustedWorkspaces, their home among them.
+        self.assertNotIn("/Users/me", got["trustedWorkspaces"])
+        self.assertIn(cwd, got["trustedWorkspaces"])
 
     def test_the_users_own_file_is_left_alone(self):
         self.allow(self.USERS)

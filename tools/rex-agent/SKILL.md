@@ -233,7 +233,7 @@ other and the orchestrator.
   guard/subagent) loaded via `--add-dir /var/tmp/zzz-rex-agent-hooks-<uid>/<name>` (sorting
   after workspaces so `agy`'s working directory stays `cwd`, and never touching
   `~/.gemini/config/hooks.json`), and a per-session `--settings` file trusting the worker's own
-  folders and allowing, through rules added to your own permissions, reads (`read_file(...)`)
+  folders only and allowing, through rules added to your own permissions, reads (`read_file(...)`)
   of its worktree's git files: the `.git` file, `<repo>/.git/worktrees/<name>` and
   `<repo>/.git` (without them an `agy` worker in `--mode auto` stopped at "Allow access to this
   file? Read: <worktree>/.git"), and writes (`write_file(...)`) to exactly what `git commit`
@@ -259,23 +259,25 @@ other and the orchestrator.
     the sandbox can't deny a folder that doesn't exist yet, so `resume` and `revive` also refuse a
     worker whose worktree's `.agents/` or `.agent/` changed since the spawn
     (`agy_workspace_config` in `meta.json`): read the change, undo it, resume again.
-  - **Which of your own agy rules a worker keeps (#349):** the worker's settings file starts from
-    your `~/.gemini/antigravity-cli/settings.json` (left untouched; your own agy sessions keep
-    all of it) and drops your broad command rules. agy's `command(X)` matches any command whose
-    first words are X, with any arguments after them, and reads `*` as a literal word, and a
-    matched command runs outside the worker's sandbox without a prompt. So a worker keeps a
-    `command(...)` rule only in subcommand form: a program and one or more words after it, each
-    of letters, digits, `.`, `_` or `-`, such as `command(gh pr checks)` or `command(git status)`,
-    for a program that doesn't run another (`sh`, `bash`, `env`, `xargs`, `ssh`, `sudo`, `find`,
-    `python3`, ...: `AGY_COMMAND_RUNNERS`). It drops a bare program (`command(cp)` allowed `cp
-    /etc/hosts <outside>`), a rule with an option, a path, a quote or a `*` (approved for one
-    call: `command(rm -rf /tmp/x)` allows `rm -rf /tmp/x ~`), and every `muster` rule but its own
-    `command(muster <subcommand>)` list (`command(muster)` allowed `muster run -- touch
-    <outside>`). Your other rules (`read_file(...)`, ...) and all your deny rules are kept.
-    Needed a dropped rule in a worker? Add its subcommand form to your settings.
     `--agy-arg=--sandbox` changes none of this: the deny rules held with it in a live check of agy
     1.5.30, and in `--mode auto` commands are sandboxed without it. A Codex worker's sandbox can't
     write its run dir or its worktree's `.codex/`.
+  - **What an `agy` worker inherits of your agy settings (#349):** its settings file is built
+    from your `~/.gemini/antigravity-cli/settings.json`, which is left untouched (your own agy
+    sessions keep all of it). It trusts only the worker's own folders (worktree, hooks folder,
+    share folder), never your `trustedWorkspaces` (on the Mac they held your home). It drops
+    your broad command rules. agy's `command(X)` matches any command whose first words are X,
+    with any arguments after them, and reads `*` as a literal word, and a matched command runs
+    outside the worker's sandbox without a prompt. So a worker keeps a `command(...)` rule only
+    in subcommand form: a program and one or more words after it, each of letters, digits, `.`,
+    `_` or `-`, such as `command(gh pr checks)` or `command(git status)`, for a program that
+    doesn't run another (`sh`, `bash`, `env`, `xargs`, `ssh`, `sudo`, `find`, `python3`, ...:
+    `AGY_COMMAND_RUNNERS`). It drops a bare program (`command(cp)` allowed `cp /etc/hosts
+    <outside>`), a rule with an option, a path, a quote or a `*` (approved for one call:
+    `command(rm -rf /tmp/x)` allows `rm -rf /tmp/x ~`), and every `muster` rule but its own
+    `command(muster <subcommand>)` list (`command(muster)` allowed `muster run -- touch
+    <outside>`). Your other rules (`read_file(...)`, ...) and all your deny rules are kept.
+    Needed a dropped rule in a worker? Add its subcommand form to your settings.
   - **Inbound (worker inbox):** mid-turn `tell`/`send` queues into `runs/<name>/inbox.jsonl`
     and is injected via `PreInvocation` (`userMessage`) or `Stop` (`continue`); idle delivery
     pastes into the pane. If the worker is blocked on a prompt, messages queue in `inbox.jsonl`.

@@ -883,7 +883,8 @@ class AgyGitTest(Base):
         path = self.ra.write_agy_settings(d, ["/w"], read_only=["/w/.git", "/r/.git"])
         with open(path) as f:
             got = json.load(f)
-        self.assertEqual(got["trustedWorkspaces"][:2], ["/u", "/w"])
+        # Only the worker's own folders: the user's trustedWorkspaces aren't inherited (#349).
+        self.assertEqual(got["trustedWorkspaces"], ["/w"])
         self.assertEqual(got["permissions"]["deny"], ["command(rm *)"])
         # A subcommand form is kept; a bare program, which agy matches with any arguments, isn't
         # (#349).
@@ -1022,7 +1023,11 @@ class AgyRunFolderTest(Base):
             json.dump({"trustedWorkspaces": [self.tmp.name], "allowNonWorkspaceAccess": True,
                        "permissions": {"allow": ["command(gh)", "command(gh pr checks)"],
                                        "deny": ["command(rm -rf *)"]}}, f)
-        d, _, got = self.settings_of("r2")
+        d, wt, got = self.settings_of("r2")
+        # It trusts its own folders only, not the user's (#349): theirs held their home on the Mac.
+        self.assertNotIn(self.tmp.name, got["trustedWorkspaces"])
+        self.assertEqual(sorted(set(got["trustedWorkspaces"])),
+                         sorted({wt, os.path.realpath(wt), "/h/r2"}))
         # Except this one: with it, agy's file tools wrote other workers' run dirs without
         # asking, and its own through ~/.CLAUDE/... on the Mac's case-insensitive disk.
         self.assertIs(got["allowNonWorkspaceAccess"], False)

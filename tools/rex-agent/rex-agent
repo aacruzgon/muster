@@ -3285,7 +3285,8 @@ def agy_worker_settings(d, cwd, hooks_dir, share):
     It turns Non-Workspace Access off whatever the user's own setting: with it on, agy 1.5.30's
     file tools wrote any path outside the workspace without asking, other workers' run dirs
     among them, and got past a deny rule by changing a letter's case on the Mac's
-    case-insensitive disk (#337). Its share folder stays writable, by a rule."""
+    case-insensitive disk (#337). Its share folder stays writable, by a rule. It trusts only those
+    folders, never the user's own trustedWorkspaces (#349), which on the Mac held their home."""
     trust = [cwd, hooks_dir] + ([share] if share else [])
     return write_agy_settings(d, trust, read_only=git_paths(cwd),
                               writable=git_write_paths(cwd) + ([share] if share else []),
@@ -3294,19 +3295,21 @@ def agy_worker_settings(d, cwd, hooks_dir, share):
 
 def write_agy_settings(d, folders, read_only=(), writable=(), denied=(), non_workspace=None,
                        commands=AGY_ALLOWED_COMMANDS):
-    """Per-session `--settings` file trusting the worker's own folders alongside existing ones,
-    allowing reads of `read_only`, such as its worktree's git files (git_paths): an agy worker
-    in --mode auto otherwise stops at "Allow access to this file? Read: <worktree>/.git" on its
-    first git command; and writes to `writable` (git_write_paths), without which its sandbox
-    fails a commit with "Operation not permitted" on the index lock; and `commands`, run
-    without a prompt (AGY_ALLOWED_COMMANDS). Writes to `denied` are refused
-    (agy_denied_writes), by its file tools and its terminal sandbox alike. The user's own
+    """Per-session `--settings` file trusting the worker's own `folders` and nothing else: the
+    user's own trustedWorkspaces aren't inherited (#349; this file's list replaces theirs, and
+    theirs held their home on the Mac). It allows reads of `read_only`, such as its worktree's
+    git files (git_paths): an agy worker in --mode auto otherwise stops at "Allow access to this
+    file? Read: <worktree>/.git" on its first git command; and writes to `writable`
+    (git_write_paths), without which its sandbox fails a commit with "Operation not permitted"
+    on the index lock; and `commands`, run without a prompt (AGY_ALLOWED_COMMANDS). Writes to
+    `denied` are refused (agy_denied_writes), by its file tools and its terminal sandbox alike.
+    The user's own
     permissions are kept, but for the broad command rules agy_user_rule_kept drops (#349): this
     file's lists replace theirs. The user's own agy sessions keep all of theirs. `non_workspace`,
     when not None, sets allowNonWorkspaceAccess (the file tools' writes outside the workspace
     without asking)."""
     user_cfg = read_json(os.path.expanduser("~/.gemini/antigravity-cli/settings.json"), {}) or {}
-    trusted = list(user_cfg.get("trustedWorkspaces") or [])
+    trusted = []
     for folder in folders:
         if not folder:
             continue
