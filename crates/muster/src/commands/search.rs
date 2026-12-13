@@ -41,7 +41,7 @@ pub(super) fn execute(
 #[cfg(test)]
 mod tests {
     use muster_api::SearchResults;
-    use muster_core::SearchField;
+    use muster_core::{ExitCode, SearchField};
 
     use crate::commands::shared::testing::{Env, Rig};
 
@@ -121,6 +121,20 @@ mod tests {
         // parsed: the contract golden `errors/1-search-no-word` has it.
         let out = rig().run(&["--project", "uwb", "search", "relay ?!"]);
         assert_eq!(out.out().lines().count(), 2);
+    }
+
+    #[test]
+    fn search_accepts_500_and_refuses_more_just_like_list() {
+        let rig = rig();
+        let most = rig.run(&["--project", "uwb", "search", "relay", "--limit", "500"]);
+        assert_eq!(most.out().lines().count(), 2);
+        let over = rig.run(&["--json", "search", "relay", "--limit", "501"]);
+        assert_eq!(over.code(), ExitCode::BadInput);
+        assert_eq!(over.problem().detail(), "limit is at most 500");
+        assert_eq!(
+            over.problem(),
+            rig.run(&["--json", "list", "--limit", "501"]).problem()
+        );
     }
 
     #[test]

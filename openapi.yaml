@@ -631,11 +631,12 @@ paths:
           pattern: ^[a-z][a-z0-9-]{0,15}$
       - name: limit
         in: query
-        description: At most this many; 20 when absent.
+        description: Defaults to 20. More than 500 is refused.
         required: false
         schema:
           type: integer
           format: int32
+          maximum: 500
           minimum: 1
       - $ref: '#/components/parameters/Muster-Agent'
       - $ref: '#/components/parameters/Muster-Agent-Kind'

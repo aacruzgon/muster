@@ -25,10 +25,10 @@ use crate::error::{ApiError, ApiResult};
 
 /// How many tasks `ready` and `search` list when the request names no limit.
 const DEFAULT_LIMIT: NonZeroU32 = NonZeroU32::new(20).unwrap();
-/// How many tasks `list` gives a page when the request names no limit, and the most a request
-/// may ask for: a larger `limit` is refused, never cut down.
+/// How many tasks `list` gives a page when the request names no limit.
 const LIST_DEFAULT: NonZeroU32 = NonZeroU32::new(100).unwrap();
-const LIST_MAX: NonZeroU32 = NonZeroU32::new(500).unwrap();
+/// The most tasks `list` or `search` may return in one answer.
+const MAX_TASKS: NonZeroU32 = NonZeroU32::new(500).unwrap();
 
 /// How many searches across every project `musterd` runs at once: one. At N4's scale each holds
 /// over 100 MiB until its deadline, and none answers within it (S7's), so a second would only
@@ -119,12 +119,17 @@ fn list_params(mut q: Query) -> ApiResult<ListParams> {
         after: q.one("after")?,
     };
     q.finish()?;
-    if params.limit.is_some_and(|limit| limit > LIST_MAX) {
+    check_limit(params.limit)?;
+    Ok(params)
+}
+
+fn check_limit(limit: Option<NonZeroU32>) -> ApiResult<()> {
+    if limit.is_some_and(|n| n > MAX_TASKS) {
         return Err(super::support::bad_input(format!(
-            "limit is at most {LIST_MAX}"
+            "limit is at most {MAX_TASKS}"
         )));
     }
-    Ok(params)
+    Ok(())
 }
 
 fn search_params(mut q: Query) -> ApiResult<SearchParams> {
@@ -137,6 +142,7 @@ fn search_params(mut q: Query) -> ApiResult<SearchParams> {
         limit: q.count("limit")?,
     };
     q.finish()?;
+    check_limit(params.limit)?;
     Ok(params)
 }
 

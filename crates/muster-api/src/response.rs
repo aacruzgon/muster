@@ -73,8 +73,8 @@ pub struct SearchParams {
     /// One project, or every project.
     #[param(value_type = Option<schema::ProjectKeyParam>, inline)]
     pub project: Option<muster_core::ProjectKey>,
-    /// At most this many; 20 when absent.
-    #[param(value_type = Option<u32>, minimum = 1)]
+    /// Defaults to 20. More than 500 is refused.
+    #[param(value_type = Option<u32>, minimum = 1, maximum = 500)]
     pub limit: Option<NonZeroU32>,
 }
 
