@@ -405,6 +405,14 @@ impl Metrics {
         }
     }
 
+    /// The search call already completed. Count the shared deadline once without
+    /// recording another transaction or one timeout for each cancelled read.
+    pub(crate) fn search_reads_timed_out(&self) {
+        self.history()
+            .current
+            .increment(Counter::Deadline("search"), 1);
+    }
+
     pub(crate) fn store_event(&self, event: StoreEvent) {
         if let StoreEvent::FeedCommit { sent } = event {
             self.commits.committed(sent);

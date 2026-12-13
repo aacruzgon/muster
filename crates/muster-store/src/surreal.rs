@@ -1741,6 +1741,10 @@ fn observe_write_attempt<T>(result: &Result<T, Fail>, retries: &Retries) {
 // ---------------------------------------------------------------------------------------------
 
 impl Store for SurrealStore {
+    fn transaction_timeout(&self) -> Duration {
+        SurrealStore::transaction_timeout(self)
+    }
+
     async fn live_schema_drift(&self) -> StoreResult<Option<Vec<crate::schema::SchemaDifference>>> {
         crate::telemetry::observe("live_schema_drift", self.schema_drift())
             .await
@@ -3101,6 +3105,7 @@ pub(crate) mod tests {
                 ..mem_options()
             };
             let store = migrated(options).await;
+            assert_eq!(Store::transaction_timeout(&store), deadline);
             set_counter(&store, 0).await;
             let attempts = AtomicU32::new(0);
             let attempts = &attempts;
