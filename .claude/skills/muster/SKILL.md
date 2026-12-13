@@ -92,8 +92,12 @@ number on the task and leaves it open, and the orchestrator closes it after the 
 
 **Run under your own name.** Set `MUSTER_AGENT` in the orchestrator's session, to the name
 `rex-agent` subscribes you under (your Claude or Antigravity session's name, your
-`rex-agent tell` address). Without it your `muster` calls are `<machine>:human`, the name
-Muster gives the person at the terminal, so your notes and closes read as the user's.
+`rex-agent tell` address). In Claude Code, a variable you `export` in one shell command is gone
+in the next, so start the session with it (`MUSTER_AGENT=<name> claude --name <name>`); in a
+session already running, put `--agent <name>` on every `muster` command instead. Don't put it in
+a project's settings `env`: every session there reads that, workers included. Without it your
+`muster` calls are `<machine>:human`, the name Muster gives the person at the terminal, so your
+notes and closes read as the user's.
 Procedures ([ADR 0010](https://github.com/aacruzgon/muster/blob/main/docs/decisions/0010-procedures.md),
 accepted, not built yet) will let only an agent named `human` that names no launcher answer a decision for the user, so an
 orchestrator without `MUSTER_AGENT` would pass as the user there.
