@@ -62,4 +62,4 @@ After the audit of #364 the wait became half a second, so that the wait and the 
 - `muster-surreal.service`: `MemoryMax=1536M`. By the manual's table it would pick the same 128 MiB memtable and 16 MiB cache floor as at `1152M`, so the explicit sizes on the data path still decide them.
 - `musterd.service`: `MemoryMax=368M`, the rest of the 1,904 MiB. Its margin over the highest peak measured under it is 44 MiB, and over the highest with no limit 30 MiB. If that is too thin, `1504M` / `400M` gives `musterd` about 60 MiB over its peak for 32 MiB less to SurrealDB, which swaps anyway (a decision for the user, in PR #364).
 
-The data and scripts are in `~/scratch/n4-151` on the PC (`svc.sh`, `runs.sh`, `add_ready.py`, `n4.jsonl`, `measure.log`, `measure-cap1.log`).
+The scripts and results (`svc.sh`, `runs.sh`, `add_ready.py`, `n4.jsonl`, `measure.log`, `measure-cap1.log`) are in `/home/acruzgon/.claude/rex-agent/share/m-pr364-audit/n4-151-results` on the PC. The databases were deleted; the data can be made again from `~/scratch/n4measure`, the first note's, with `add_ready.py`.
