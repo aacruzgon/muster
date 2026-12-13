@@ -3,7 +3,7 @@
 //! of a batch. Real time drives its loop (a poll a second, a 200 ms batch window).
 
 use core::num::NonZeroU32;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -18,7 +18,7 @@ use muster_core::{
 use muster_store::{
     AgentReport, ArchivableEvents, BlockRequest, ChangeSet, ClaimGranted, ClaimRequest,
     ClaimTarget, CloseRequest, DatabaseStatus, ExpiredLease, ExportPages, Inbox, InboxQuery,
-    NewNote, NewTask, PushBacklog, PushSettled, ReadyQuery, Renewed, RequestHash, Respond,
+    NewNote, NewTask, Owing, PushBacklog, PushSettled, ReadyQuery, Renewed, RequestHash, Respond,
     SearchHit, Store, StoreResult, StoredResponse, TaskFilter, TaskPatch, TaskSnapshot,
     WriteContext, Written,
 };
@@ -28,6 +28,8 @@ use tokio::task::JoinHandle;
 use super::{read_cursor, run};
 use crate::AppState;
 use crate::config::Config;
+
+mod expiry;
 
 // ---- A store that lets a test commit during the ready scan --------------------------
 
@@ -3230,7 +3232,18 @@ async fn a_retry_reads_from_the_recipients_first_owed_notice() {
     let sweep = super::list_owed(fx.state.clone()).await.unwrap();
     assert_eq!(
         sweep.owing,
-        BTreeMap::from([(agent("mac:w1"), w1[1]), (agent("mac:w2"), w2)])
+        [
+            Owing {
+                agent: agent("mac:w1"),
+                first: w1[1],
+                oldest: before
+            },
+            Owing {
+                agent: agent("mac:w2"),
+                first: w2,
+                oldest: before
+            },
+        ]
     );
     let settings = fx.state.notices().settings();
     let pusher = Arc::new(
@@ -3244,10 +3257,9 @@ async fn a_retry_reads_from_the_recipients_first_owed_notice() {
     super::retry_recipient(
         fx.state.clone(),
         Arc::clone(&pusher),
-        agent("mac:w1"),
-        sweep.owing[&agent("mac:w1")],
+        sweep.owing[0].clone(),
         sweep.below,
-        Arc::new(schedule(1_000, &[1_000])),
+        Some(Arc::new(schedule(1_000, &[1_000]))),
     )
     .await;
     let line = |n: NoticeNumber| format!("mac:w1 [muster #{n}] {task}: closed");
@@ -3320,7 +3332,7 @@ async fn a_retry_leaves_the_notices_waiting_in_the_batch_to_their_push() {
     // A sweep that read the counter past both.
     notifier.retry_owed(super::Sweep {
         below: NoticeNumber::new(u64::from(u32::MAX)),
-        owing: BTreeMap::from([(agent("mac:w1"), earlier.number)]),
+        owing: fx.mem.owing_recipients().await.unwrap(),
     });
     // The batch's window passes while the retry runs: its push waits for the retry's.
     notifier.flush();
@@ -3486,6 +3498,16 @@ async fn a_retry_waits_out_a_providers_pause_and_counts_no_try() {
         .set_push(&ctx, Some(PushTarget::Webhook(name.clone())), &rsp)
         .await
         .unwrap();
+    // The sweep first learns of the shared webhook's pause when a push is
+    // already a day old. It must still give up that push on this same sweep.
+    let _ = fx
+        .written(
+            "mac:w1",
+            &task,
+            "ev-0",
+            fx.clock.now() - super::PUSH_RETRY_WINDOW,
+        )
+        .await;
     let owed = fx
         .written(
             "mac:w1",
@@ -3499,15 +3521,18 @@ async fn a_retry_waits_out_a_providers_pause_and_counts_no_try() {
     super::retry_recipient(
         fx.state.clone(),
         Arc::clone(&pusher),
-        agent("mac:w1"),
-        owed.number,
+        fx.mem.owing_recipients().await.unwrap().pop().unwrap(),
         owed.number.next().unwrap(),
-        Arc::new(schedule(1_000, &[1_000])),
+        Some(Arc::new(schedule(1_000, &[1_000]))),
     )
     .await;
     assert_eq!(
         fx.owed().await,
         [("mac:w1".to_owned(), owed.number.get(), 0)]
+    );
+    assert_eq!(
+        fx.mem.push_backlog(fx.clock.now()).await.unwrap().gave_up,
+        1
     );
     assert!(!pusher.may_retry(&agent("mac:w1"), now + Duration::from_secs(29)));
     assert!(pusher.may_retry(&agent("mac:w1"), now + Duration::from_secs(30)));

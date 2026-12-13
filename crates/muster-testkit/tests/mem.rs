@@ -3393,6 +3393,61 @@ async fn a_recipients_owed_pushes_are_its_own_key_range() {
     );
 }
 
+/// The recipients that owe a push, as (agent, first owed number, earliest owed creation time).
+async fn owing_oldest<S: Store>(store: &S) -> Vec<(String, u64, Timestamp)> {
+    store
+        .owing_recipients()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|o| (o.agent.to_string(), o.first.get(), o.oldest))
+        .collect()
+}
+
+/// A recipient's earliest owed creation time is the earliest by time, which after a clock
+/// step back is not its first owed notice's, and counts only notices still owed (as
+/// `muster-store`'s test of the same name).
+#[tokio::test]
+async fn the_oldest_owed_notice_is_the_earliest_by_time_among_those_still_owed() {
+    let fx = Fx::new().await;
+    let rex: PushTarget = "rex".parse().unwrap();
+    let _ = fresh(
+        fx.store
+            .set_push(&fx.ctx("mac:w1"), Some(rex), &rsp)
+            .await
+            .unwrap(),
+    );
+    // The clock stepped back after the first: 2 is the oldest, then 3, then 1.
+    let at = |source: &str, hours: i64| NewNotice {
+        created_at: t0() - SignedDuration::from_hours(hours),
+        ..notice("mac:w1", NoticeKind::Closed, "pj-1", source)
+    };
+    let written = fx
+        .store
+        .write_notices(vec![at("a", 0), at("b", 2), at("c", 1)])
+        .await
+        .unwrap();
+    assert_eq!(numbers(&written), [1, 2, 3]);
+    let hours_ago = |h: i64| t0() - SignedDuration::from_hours(h);
+    let w1 = |first: u64, h: i64| vec![("mac:w1".to_owned(), first, hours_ago(h))];
+    let settle = |n: u64| {
+        let store = &fx.store;
+        async move {
+            store
+                .settle_pushes(&agent("mac:w1"), &[NoticeNumber::new(n)], PushSettled::Done)
+                .await
+                .unwrap();
+        }
+    };
+    assert_eq!(owing_oldest(&fx.store).await, w1(1, 2));
+    settle(2).await;
+    assert_eq!(owing_oldest(&fx.store).await, w1(1, 1));
+    settle(1).await;
+    assert_eq!(owing_oldest(&fx.store).await, w1(3, 1));
+    settle(3).await;
+    assert_eq!(owing_oldest(&fx.store).await, []);
+}
+
 #[tokio::test]
 async fn a_push_is_owed_until_it_is_settled() {
     let fx = Fx::new().await;

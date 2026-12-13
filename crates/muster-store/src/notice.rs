@@ -69,9 +69,10 @@ const SET_PUSH: &str = "UPDATE $id SET push = $push RETURN NONE";
 const SET_PUSH_IF_UNSET: &str =
     "UPDATE $id SET push = IF push = NONE THEN $push ELSE push END RETURN VALUE push";
 const PUSH_TARGET: &str = "SELECT VALUE push FROM ONLY $id";
-/// The agents that owe a push, each once, with its first owed notice's number: a read of
+/// The lowest number and earliest creation time per recipient in one read of
 /// `notice_push`'s owed entries alone, whatever the inboxes hold.
-const OWING: &str = "SELECT agent, math::min(record::id(id)[1]) AS first \
+const OWING: &str = "SELECT agent, math::min(record::id(id)[1]) AS first, \
+    time::min(created_at) AS oldest \
     FROM notice WHERE push_pending = true GROUP BY agent";
 /// One agent's owed pushes after a number, in number order: a scan of that agent's key range
 /// from the number on, as [`PAGE`] reads an inbox, not of `notice_push` from its start, which
@@ -164,6 +165,7 @@ struct PendingRow {
 struct OwingRow {
     agent: String,
     first: u64,
+    oldest: Timestamp,
 }
 
 /// [`BACKLOG`]'s answer.
@@ -576,18 +578,20 @@ pub(crate) async fn owing_recipients(store: &SurrealStore) -> StoreResult<Vec<Ow
             let result = async {
                 let mut res = tx.run(Stmt::new(OWING)).await?;
                 let rows: Vec<serde_json::Value> = res.take(0)?;
-                let owing = rows
+                let mut owing = rows
                     .into_iter()
                     .map(|row| {
                         let row: OwingRow = serde_json::from_value(row).map_err(BadNotice::Row)?;
                         let agent = row.agent.parse().map_err(BadNotice::Agent)?;
-                        Ok((agent, NoticeNumber::new(row.first)))
+                        Ok(Owing {
+                            agent,
+                            first: NoticeNumber::new(row.first),
+                            oldest: row.oldest,
+                        })
                     })
-                    .collect::<Result<BTreeMap<AgentId, NoticeNumber>, BadNotice>>()?;
-                Ok(owing
-                    .into_iter()
-                    .map(|(agent, first)| Owing { agent, first })
-                    .collect())
+                    .collect::<Result<Vec<_>, BadNotice>>()?;
+                owing.sort_unstable_by(|a, b| a.agent.cmp(&b.agent));
+                Ok(owing)
             }
             .await;
             (tx, result)
