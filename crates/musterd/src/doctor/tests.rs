@@ -641,8 +641,8 @@ fn pending_pushes_warn_only_when_one_was_given_up() {
     assert_eq!(unread.level, CheckLevel::Warn);
     assert_eq!(
         unread.detail,
-        "the owed pushes couldn't be read at this start (3 failed reads); 2 pushes owed wait \
-         for the next start; 0 pushes given up in the last 24 h"
+        "the owed pushes couldn't be read (3 failed reads); 2 pushes owed wait for the next \
+         sweep; 0 pushes given up in the last 24 h"
     );
     let failed = pending_pushes_check(
         Ok(Err(muster_store::StoreError::Unavailable("down".into()))),

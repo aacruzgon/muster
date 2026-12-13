@@ -4,10 +4,11 @@
 //! after its kind and urgency filters and its quiet hours. R4.
 //!
 //! A push is one recipient's batch. It has [`PUSH_TIMEOUT`]; a push that fails or times out
-//! is logged and counted (`muster_pushes_total`), never retried: the notices are in the
-//! inbox. A webhook answer of 429 from a provider format pauses that webhook's name for the
-//! time the provider asks ([`Pauses`]); a batch the pause skips is counted `paused` and
-//! logged once. Logs name a webhook as `webhook:<name>` and never hold its URL, its secret or
+//! is logged and counted (`muster_pushes_total`), and its notices, in the inbox, stay owed
+//! their push: the notifier's retry pushes them again later, no sooner than the time
+//! [`Pusher::hold_off`] set for their recipient. A webhook answer of 429 from a provider
+//! format pauses that webhook's name for the time the provider asks ([`Pauses`]); a batch the
+//! pause skips is counted `paused` and logged once. Logs name a webhook as `webhook:<name>` and never hold its URL, its secret or
 //! the provider's answer (docs/security.md, "Webhook destinations"). A failed `rex` push's log
 //! says why, from `rex-agent`'s standard error ([`rex_failure`]).
 
@@ -326,11 +327,17 @@ impl Pauses {
 
     /// Whether `name` is paused at `now`.
     pub fn paused(&self, name: &WebhookName, now: Instant) -> bool {
+        self.until(name, now).is_some()
+    }
+
+    /// When `name`'s pause ends, if it is paused at `now`.
+    pub fn until(&self, name: &WebhookName, now: Instant) -> Option<Instant> {
         self.0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(name)
-            .is_some_and(|until| now < *until)
+            .copied()
+            .filter(|until| now < *until)
     }
 }
 
@@ -455,12 +462,27 @@ fn target_label(target: &PushTarget) -> &'static str {
     label
 }
 
+/// Whether a push is its notices' first, or repeats one that didn't go: the retry of owed
+/// pushes (#314) tries a push that failed again after 1 minute, 15 minutes, 4 hours and 18
+/// hours by default, and counting each of those failures in a machine's run of `rex` failures
+/// would bridge the hour-long gaps between a sleeping Mac's sparse pushes that keep that run
+/// from warning (docs/operations.md, "Quiet failures").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Attempt {
+    /// None of the batch's notices has had a push that didn't go.
+    First,
+    /// At least one of them has.
+    Repeat,
+}
+
 /// The push adapters, shared by every push the notifier makes.
 #[derive(Debug)]
 pub struct Pusher {
     client: reqwest::Client,
     webhooks: BTreeMap<WebhookName, WebhookConfig>,
     pauses: Pauses,
+    /// When each recipient with a push that didn't go may have its owed pushes tried again.
+    retry_at: Mutex<BTreeMap<AgentId, Instant>>,
     rex_program: OsString,
     timeout: Duration,
 }
@@ -490,13 +512,63 @@ impl Pusher {
             client,
             webhooks,
             pauses: Pauses::default(),
+            retry_at: Mutex::new(BTreeMap::new()),
             rex_program,
             timeout,
         })
     }
 
+    /// When a push to `target` may go again, if a provider's 429 paused it at `now`.
+    pub fn paused_until(&self, target: &PushTarget, now: Instant) -> Option<Instant> {
+        match target {
+            PushTarget::Webhook(name) => self.pauses.until(name, now),
+            _ => None,
+        }
+    }
+
+    /// Pauses `name` until `until`, as a provider's 429 would.
+    #[cfg(test)]
+    pub(crate) fn pause(&self, name: &WebhookName, until: Instant) {
+        self.pauses.pause(name, until);
+    }
+
+    /// Holds `agent`'s owed pushes back until `until`, or keeps a later time it already has.
+    pub fn hold_off(&self, agent: &AgentId, until: Instant) {
+        let mut map = self.retry_at.lock().unwrap_or_else(PoisonError::into_inner);
+        let at = map.entry(agent.clone()).or_insert(until);
+        *at = (*at).max(until);
+    }
+
+    /// Whether `agent`'s owed pushes may be tried again at `now`.
+    pub fn may_retry(&self, agent: &AgentId, now: Instant) -> bool {
+        self.retry_at
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(agent)
+            .is_none_or(|until| *until <= now)
+    }
+
+    /// `agent` owes no push now, or a push to it was just delivered: it is held back no longer.
+    pub fn owes_none(&self, agent: &AgentId) {
+        self.retry_at
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(agent);
+    }
+
+    /// Forgets the times of every recipient but `owing`, the ones that still owe a push, so
+    /// the map holds no more recipients than the store owes pushes to.
+    pub fn keep_only(&self, owing: &BTreeSet<AgentId>) {
+        self.retry_at
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|agent, _| owing.contains(agent));
+    }
+
     /// Pushes one recipient's batch to its target, counts the outcome in `metrics` and logs
-    /// one that isn't `ok`.
+    /// one that isn't `ok`. A `rex` push's outcome goes into its machine's run of failures
+    /// (`muster doctor`'s `push_failures`), except a failure of an [`Attempt::Repeat`]: that
+    /// outage was counted when the batch first failed.
     pub(crate) async fn push(
         &self,
         metrics: &Metrics,
@@ -504,16 +576,19 @@ impl Pusher {
         target: &PushTarget,
         items: &[Outgoing],
         now: Timestamp,
+        attempt: Attempt,
     ) -> Outcome {
         let (outcome, reason) = match target {
             PushTarget::Rex => {
                 let (outcome, reason) = self.rex(agent, items).await;
-                metrics.rex().record(
-                    agent.machine(),
-                    outcome,
-                    reason.as_deref(),
-                    std::time::Instant::now(),
-                );
+                if attempt == Attempt::First || outcome == Outcome::Ok {
+                    metrics.rex().record(
+                        agent.machine(),
+                        outcome,
+                        reason.as_deref(),
+                        std::time::Instant::now(),
+                    );
+                }
                 (outcome, reason)
             }
             PushTarget::Webhook(name) => (self.webhook(name, agent, items, now).await, None),
