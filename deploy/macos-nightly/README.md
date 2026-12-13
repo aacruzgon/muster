@@ -58,7 +58,13 @@ Run these on the Mac, from a checkout of `main`, after this directory is on `mai
      ~/.local/libexec/muster-macos-nightly/nightly-macos.sh --no-report
    ```
 
-6. **The LaunchAgent**, with your home in its paths:
+6. **The launcher**, the program the LaunchAgent starts ([why](#the-disk-permission)), built by the Command Line Tools' `clang` and signed with your keychain's signing certificate if it has one, else ad hoc. macOS may ask for your login password to let `codesign` use the certificate's key:
+
+   ```sh
+   deploy/macos-nightly/build-launcher.sh
+   ```
+
+7. **The LaunchAgent**, with your home in its paths:
 
    ```sh
    sed "s|__HOME__|$HOME|g" deploy/macos-nightly/local.muster.nightly-macos.plist \
@@ -68,7 +74,27 @@ Run these on the Mac, from a checkout of `main`, after this directory is on `mai
    launchctl print "gui/$(id -u)/local.muster.nightly-macos" | grep -E 'state|next'
    ```
 
+8. **Allow it on the disk**, sitting at the Mac, since only a run started by launchd asks. This is a whole run, reported on GitHub:
+
+   ```sh
+   launchctl kickstart "gui/$(id -u)/local.muster.nightly-macos"
+   ```
+
+   macOS asks whether "Muster Nightly" may access files on a removable volume: click **Allow**. The switch is then in **System Settings → Privacy & Security → Files & Folders → Muster Nightly → Removable Volumes**. `tail ~/Library/Logs/muster-macos-nightly.log` should show `fetching main` and no `Operation not permitted`.
+
 `gh` must be signed in as the repository's owner (`gh auth status`): the run uses it to fetch `main` and to set the status and the issue.
+
+## The disk permission
+
+macOS's privacy control (TCC) guards external disks. A command in a terminal uses the terminal's permission; a launchd job has to have its own, and TCC never asks about a system program such as `/bin/bash`: it refuses at once, and the run stops with `Operation not permitted` or `can't write to ...`. The one switch that would let `/bin/bash` through is Full Disk Access, which would give every script on the Mac all your files. So the LaunchAgent starts [`launcher.c`](launcher.c), a program of its own that runs `nightly-macos.sh` as its child and can be allowed on removable volumes alone. It runs only that script; whoever can edit the installed scripts can use the permission, as they could use any granted to the job.
+
+To see what was refused (it changes nothing):
+
+```sh
+/usr/bin/log show --last 1d --info --style compact --predicate 'subsystem == "com.apple.TCC" AND (eventMessage CONTAINS "muster" OR eventMessage CONTAINS "RemovableVolumes")'
+```
+
+If you clicked **Don't Allow**, turn the switch on in Files & Folders, or forget the answer and be asked again: `tccutil reset SystemPolicyRemovableVolumes local.muster.nightly-macos-launcher`.
 
 ## Running it by hand
 
@@ -82,6 +108,6 @@ Or run `nightly-macos.sh` directly as in step 5; without `--no-report` it report
 
 ## Keeping it current
 
-- **After editing a script here**, repeat step 3 once the change is on `main`.
+- **After editing a script here**, repeat step 3 once the change is on `main`; after editing `launcher.c` or `launcher-Info.plist`, step 6 (signed ad hoc, then step 8 too).
 - **A new toolchain or SurrealDB pin**, or a newer macOS image: run `build-base.sh` again (step 4), optionally with another image as its argument, such as `ghcr.io/cirruslabs/macos-tahoe-base:latest` for macOS 26. Until then, each night's run downloads the new toolchain and any changed crates. A new SurrealDB pin changes `SURREAL_VERSION` and `SURREAL_SHA256` in `provision-base.sh` with `ci.yml`'s.
-- **To stop it**: `launchctl bootout "gui/$(id -u)/local.muster.nightly-macos"`. To remove it all, also delete the plist, `~/.local/libexec/muster-macos-nightly`, the VMs (`tart delete muster-macos-base`) and `/Volumes/P7/muster-macos-nightly`.
+- **To stop it**: `launchctl bootout "gui/$(id -u)/local.muster.nightly-macos"`. To remove it all, also delete the plist, `~/.local/libexec/muster-macos-nightly` (then `tccutil reset SystemPolicyRemovableVolumes local.muster.nightly-macos-launcher`), the VMs (`tart delete muster-macos-base`) and `/Volumes/P7/muster-macos-nightly`.
