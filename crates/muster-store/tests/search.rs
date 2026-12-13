@@ -916,10 +916,15 @@ fn migration_0009_builds_the_indexes_again_over_rows_written_before_it_even_on_a
         assert_eq!(report.before, Some(SchemaVersion(8)));
         assert_eq!(report.applied, [SchemaVersion(9)]);
 
-        for (field, scores) in scores_by_task(&server).await.iter().enumerate() {
+        let after_0009 = scores_by_task(&server).await;
+        for (field, scores) in after_0009.iter().enumerate() {
             assert_eq!(scores.len(), 2, "field {field}: {scores:?}");
             assert_eq!(scores[&1], scores[&2], "field {field}: {scores:?}");
         }
+        // 0010 redefines the function only, and the indexes read as they did.
+        let report = migrate::migrate(&admin).await.unwrap();
+        assert_eq!(report.applied, [SchemaVersion(10)]);
+        assert_eq!(scores_by_task(&server).await, after_0009);
         // And musterd's store, which checks the schema, opens on it and searches it.
         let store = store_on(&server).await;
         let key: ProjectKey = "p".parse().unwrap();
