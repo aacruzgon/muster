@@ -253,9 +253,9 @@ other and the orchestrator.
     the sandbox can't deny a folder that doesn't exist yet, so `resume` and `revive` also refuse a
     worker whose worktree's `.agents/` or `.agent/` changed since the spawn
     (`agy_workspace_config` in `meta.json`): read the change, undo it, resume again.
-    Don't pass `--agy-arg=--sandbox`: with it, agy 1.5.30 ignored the settings file's permission
-    rules (spawn warns). A Codex worker's sandbox can't write its run dir or its worktree's
-    `.codex/`.
+    `--agy-arg=--sandbox` changes none of this: the deny rules held with it in a live check of agy
+    1.5.30, and in `--mode auto` commands are sandboxed without it. A Codex worker's sandbox can't
+    write its run dir or its worktree's `.codex/`.
   - **Inbound (worker inbox):** mid-turn `tell`/`send` queues into `runs/<name>/inbox.jsonl`
     and is injected via `PreInvocation` (`userMessage`) or `Stop` (`continue`); idle delivery
     pastes into the pane. If the worker is blocked on a prompt, messages queue in `inbox.jsonl`.

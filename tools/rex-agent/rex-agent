@@ -2677,11 +2677,6 @@ def _spawn(a, session, name, d, task, cwd, agent, label, acct, acct_env, model, 
             cmd += ["--effort", effort]
         cmd += agy_mode_args(a.permission_mode, a.agy_arg)
         cmd += list(a.agy_arg or [])
-        if "--sandbox" in (a.agy_arg or []):
-            print("rex-agent: warning: with --sandbox, agy 1.5.30 ignored the permission rules of "
-                  "the worker's --settings file, so its file tools and its terminal sandbox could "
-                  "write its run dir and hooks (#337); in --mode auto its commands run in the "
-                  "terminal sandbox without --sandbox", file=sys.stderr)
         cmd += ["-i", "Your task is in %s. Read it and carry it out." % task_file]
         prompt_tail = 2
     else:
@@ -6871,8 +6866,7 @@ def main():
                         "--codex-arg=workspace-write")
     s.add_argument("--agy-arg", action="append", metavar="ARG",
                    help="with --agent agy: pass ARG to agy (repeat), e.g. --agy-arg=--mode "
-                        "--agy-arg=accept-edits; not --sandbox, which drops the worker's "
-                        "permission rules (#337)")
+                        "--agy-arg=accept-edits")
     s.add_argument("--account", metavar="LABEL",
                    help="run under this provider account from ~/.config/rex-agent/accounts.toml "
                         "(default: default); sets CLAUDE_CONFIG_DIR / CODEX_HOME / agy's HOME")
