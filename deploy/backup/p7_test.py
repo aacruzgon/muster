@@ -20,6 +20,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import re
 import shutil
 import stat
 import subprocess
@@ -30,6 +31,7 @@ import unittest
 HERE = Path(__file__).resolve().parent
 SCRIPT = HERE / "p7-backup"
 GATE = HERE / "p7-gate"
+LAUNCHER = HERE.parent / "macos-launcher" / "launcher.c"
 PLIST = HERE.parent / "launchd" / "com.alancruz.muster-backup.plist"
 
 
@@ -656,12 +658,81 @@ class PlistTests(unittest.TestCase):
         self.assertEqual(plist["Label"], "com.alancruz.muster-backup")
         self.assertEqual(plist["StartCalendarInterval"], {"Hour": p7.COPY_HOUR, "Minute": 0})
         self.assertEqual(plist["StartInterval"], 3600)
-        self.assertEqual(plist["ProgramArguments"][-1], "run")
+        self.assertEqual(
+            plist["ProgramArguments"],
+            ["__HOME__/.local/libexec/muster/Muster Backup.app/Contents/MacOS/muster-p7-backup"],
+        )
         self.assertNotIn("KeepAlive", plist)
 
     @unittest.skipUnless(shutil.which("plutil"), "plutil is macOS's")
     def test_plutil_accepts_it(self) -> None:
         subprocess.run(["plutil", "-lint", str(PLIST)], check=True, capture_output=True)
+
+
+@unittest.skipUnless(shutil.which("cc") and os.path.exists("/usr/bin/python3"), "needs cc")
+class LauncherTests(unittest.TestCase):
+    def test_runs_its_script_with_its_argument_and_returns_its_status(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            stub = Path(temp) / "stub"
+            stub.write_text("import sys\nprint(sys.flags.isolated, sys.argv[1:])\nsys.exit(7)\n")
+            binary = Path(temp) / "launcher"
+            subprocess.run(
+                [
+                    "cc",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    '-DLAUNCHER_NAME="test"',
+                    '-DLAUNCHER_INTERPRETER="/usr/bin/python3"',
+                    '-DLAUNCHER_OPTION="-I"',
+                    f'-DLAUNCHER_SCRIPT="{stub}"',
+                    '-DLAUNCHER_ARGUMENT="run"',
+                    "-o",
+                    str(binary),
+                    str(LAUNCHER),
+                ],
+                check=True,
+            )
+            # Its own arguments reach nothing.
+            done = subprocess.run([str(binary), "drill"], capture_output=True, text=True)
+        self.assertEqual((done.returncode, done.stdout), (7, "1 ['run']\n"), done.stderr)
+
+    def test_the_build_runs_the_installed_script_as_p7_backup_run(self) -> None:
+        # build-launcher.sh's own defines, with a stub in the script's place: the app must run
+        # `/usr/bin/python3 -I ~/.local/libexec/muster/p7-backup run` and nothing else.
+        build = (HERE / "build-launcher.sh").read_text(encoding="utf-8")
+        flags = dict(re.findall(r"'-D(LAUNCHER_\w+)=(.*?)'", build))
+        self.assertEqual(flags.get("LAUNCHER_SCRIPT"), '".local/libexec/muster/p7-backup"')
+        with tempfile.TemporaryDirectory() as temp:
+            stub = Path(temp) / "stub"
+            stub.write_text("import sys\nprint(sys.flags.isolated, sys.argv[1:])\nsys.exit(7)\n")
+            flags["LAUNCHER_SCRIPT"] = f'"{stub}"'
+            binary = Path(temp) / "launcher"
+            subprocess.run(
+                ["cc", "-Wall", "-Wextra", "-Werror"]
+                + [f"-D{name}={value}" for name, value in flags.items()]
+                + ["-o", str(binary), str(LAUNCHER)],
+                check=True,
+            )
+            done = subprocess.run([str(binary), "copy"], capture_output=True, text=True)
+        self.assertEqual(flags["LAUNCHER_INTERPRETER"], '"/usr/bin/python3"')
+        self.assertEqual((done.returncode, done.stdout), (7, "1 ['run']\n"), done.stderr)
+
+    @unittest.skipUnless(shutil.which("codesign"), "codesign is macOS's")
+    def test_the_build_makes_what_the_plist_starts(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            subprocess.run(
+                ["bash", str(HERE / "build-launcher.sh"), temp],
+                env=dict(os.environ, MUSTER_SIGN_IDENTITY="-"),
+                check=True,
+                capture_output=True,
+            )
+            plist = plistlib.loads(PLIST.read_bytes())
+            program = plist["ProgramArguments"][0].replace("__HOME__/.local/libexec/muster", temp)
+            self.assertTrue(os.access(program, os.X_OK), program)
+            info = plistlib.loads((Path(program).parents[1] / "Info.plist").read_bytes())
+        self.assertEqual(info["CFBundleIdentifier"], plist["AssociatedBundleIdentifiers"])
+        self.assertEqual(info["CFBundleExecutable"], Path(program).name)
 
 
 if __name__ == "__main__":

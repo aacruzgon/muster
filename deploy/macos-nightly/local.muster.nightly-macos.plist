@@ -6,7 +6,7 @@
   __HOME__ is replaced with the user's home when it is installed (README.md, One-time setup).
   launchd starts it at 02:00 local time; if the Mac was asleep then, it starts on wake, and if
   the Mac was off or logged out, that night is skipped.
-  It starts launcher.c's "Muster Nightly.app", which runs nightly-macos.sh and can be allowed
+  It starts build-launcher.sh's "Muster Nightly.app", which runs nightly-macos.sh and can be allowed
   on the external disk; /bin/bash can't, short of Full Disk Access.
 -->
 <plist version="1.0">

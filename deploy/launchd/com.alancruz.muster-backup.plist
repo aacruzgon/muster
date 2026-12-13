@@ -16,7 +16,11 @@
   and any receipt the PC hasn't had yet. A run with nothing due logs nothing.
 
   PATH: launchd's own is /usr/bin:/bin:/usr/sbin:/sbin, which has no Homebrew `age` or
-  `zstd`. /usr/bin/python3 is macOS's own (the Command Line Tools').
+  `zstd`.
+
+  It starts "Muster Backup.app" (deploy/backup/build-launcher.sh), which takes no arguments and
+  runs the installed p7-backup, as `p7-backup run`, with macOS's own /usr/bin/python3. The app
+  can be allowed on the P7 by itself; python3 can't, short of Full Disk Access.
 
   To change a default (the PC's SSH name, the P7's directory), add the variable under
   EnvironmentVariables; deploy/backup/p7.env.example lists them.
@@ -27,11 +31,10 @@
   <string>com.alancruz.muster-backup</string>
   <key>ProgramArguments</key>
   <array>
-    <string>/usr/bin/python3</string>
-    <string>-I</string>
-    <string>__HOME__/.local/libexec/muster/p7-backup</string>
-    <string>run</string>
+    <string>__HOME__/.local/libexec/muster/Muster Backup.app/Contents/MacOS/muster-p7-backup</string>
   </array>
+  <key>AssociatedBundleIdentifiers</key>
+  <string>local.muster.p7-backup-launcher</string>
   <key>EnvironmentVariables</key>
   <dict>
     <key>PATH</key>

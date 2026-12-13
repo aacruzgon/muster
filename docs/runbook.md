@@ -123,31 +123,28 @@ p7ssh id || echo "REFUSED, as it should be"
 
 The first must list the backups and say `READS OK`. The second must print `p7-gate: refused: …` and then `REFUSED, as it should be`. **If it prints your user's `uid=` instead, the key has a shell on the PC:** take its line out of `authorized_keys` and add it again.
 
-### 6. Install the script and the LaunchAgent
+### 6. Install the script, the launcher and the LaunchAgent
 
 ```sh
 mkdir -p ~/.local/libexec/muster ~/Library/LaunchAgents ~/Library/Logs
 install -m 755 deploy/backup/p7-backup ~/.local/libexec/muster/p7-backup
+deploy/backup/build-launcher.sh
 sed "s|__HOME__|$HOME|g" deploy/launchd/com.alancruz.muster-backup.plist > ~/Library/LaunchAgents/com.alancruz.muster-backup.plist
 plutil -lint ~/Library/LaunchAgents/com.alancruz.muster-backup.plist
 ```
 
-### 7. Load it, and watch its first run
+The **launcher**, `~/.local/libexec/muster/Muster Backup.app`, is what the LaunchAgent starts ([why](#the-disk-permission)). The Command Line Tools' `clang` builds it, and it is signed with your keychain's Developer ID certificate if there is one, else Apple Development, else ad hoc. macOS may ask for your login password to let `codesign` use the certificate's key.
 
-It runs as soon as it is loaded: the first copy, then the first drill.
+### 7. Load it, allow it on the P7, and watch its first run
+
+Sit at the Mac, with the P7 attached. The job runs as soon as it is loaded: the first copy, then the first drill.
 
 ```sh
 launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.alancruz.muster-backup.plist
 tail -f ~/Library/Logs/muster-backup.log
 ```
 
-If macOS asks whether `security` may use the keychain item, allow it.
-
-On 2026-12-10, macOS denied the LaunchAgent's `/usr/bin/python3` access to `/Volumes/P7` without prompting, and Python was absent from **Files and Folders**. The fix was to open **System Settings > Privacy & Security > Full Disk Access**, click **+**, press **⌘⇧G**, and enter `/usr/bin/python3` to add it. Then restart the job in another terminal:
-
-```sh
-launchctl kickstart -k gui/$(id -u)/com.alancruz.muster-backup
-```
+macOS asks whether **Muster Backup** may access files on a removable volume: click **Allow**. That is the only permission it needs; don't give it, or `/usr/bin/python3`, Full Disk Access. The switch is then in **System Settings > Privacy & Security > Files & Folders > Muster Backup > Removable Volumes**. If macOS asks whether `security` may use the keychain item, allow that too.
 
 A good first run ends like this (stop `tail` with Ctrl-C):
 
@@ -161,7 +158,7 @@ p7-backup: receipt written to acruzgon@acruzdebian
 
 Later runs with nothing due log nothing.
 
-By hand, whenever you like (`copy` and `drill` don't wait to be due):
+By hand, whenever you like (`copy` and `drill` don't wait to be due). These run under your terminal's permission, not the launcher's:
 
 ```sh
 /usr/bin/python3 -I ~/.local/libexec/muster/p7-backup copy
@@ -169,7 +166,57 @@ By hand, whenever you like (`copy` and `drill` don't wait to be due):
 /usr/bin/python3 -I ~/.local/libexec/muster/p7-backup status
 ```
 
-After a change to the script, repeat the `install` line of step 6; there is nothing to reload. After a change to the plist, repeat step 6 and then `launchctl bootout "gui/$(id -u)/com.alancruz.muster-backup"` before step 7, which is also how you turn the job off. After a change to `p7-gate`, run `install-pc.sh` on the PC again ([step 5](#5-the-jobs-ssh-key)).
+After a change to the script, repeat the `install` line of step 6; there is nothing to reload. After a change to `deploy/macos-launcher/`, `deploy/backup/build-launcher.sh` or `deploy/backup/launcher-Info.plist`, run `build-launcher.sh` again (signed ad hoc, then allow it on the P7 again). After a change to the plist, repeat step 6 and then `launchctl bootout "gui/$(id -u)/com.alancruz.muster-backup"` before step 7, which is also how you turn the job off. After a change to `p7-gate`, run `install-pc.sh` on the PC again ([step 5](#5-the-jobs-ssh-key)).
+
+### The disk permission
+
+macOS's privacy control (TCC) guards external disks, and the P7 is the only guarded place the job uses: its keys, state and tools are in your home folder outside the guarded folders, or in Homebrew's, and it reaches the PC over Tailscale, which the local network permission doesn't cover. TCC never asks about a system program such as `/usr/bin/python3`: it refuses at once, with `Operation not permitted`, and the one switch that lets python3 through is Full Disk Access, which gives every python3 script on the Mac all your files. So the LaunchAgent starts a program of the job's own ([`launcher.c`](../deploy/macos-launcher/launcher.c)), which runs `p7-backup run` as its child and can be allowed on removable volumes alone. Whoever can write `~/.local/libexec/muster` can use that permission.
+
+If you clicked **Don't Allow**, turn the switch on in Files & Folders, or forget the answer and be asked again with `tccutil reset SystemPolicyRemovableVolumes local.muster.p7-backup-launcher`.
+
+### Move an earlier install to the launcher
+
+A job installed before the launcher runs `/usr/bin/python3` itself, with Full Disk Access. Sit at the Mac, with the P7 attached, in an up-to-date checkout of `main`.
+
+1. Stop the job, install the script and the launcher, and install the new plist:
+
+   ```sh
+   launchctl bootout "gui/$(id -u)/com.alancruz.muster-backup"
+   install -m 755 deploy/backup/p7-backup ~/.local/libexec/muster/p7-backup
+   deploy/backup/build-launcher.sh
+   sed "s|__HOME__|$HOME|g" deploy/launchd/com.alancruz.muster-backup.plist > ~/Library/LaunchAgents/com.alancruz.muster-backup.plist
+   plutil -lint ~/Library/LaunchAgents/com.alancruz.muster-backup.plist
+   ```
+
+2. Set the receipt aside, so that the first run does a copy and a drill now instead of waiting until they are due, and load the job:
+
+   ```sh
+   mv ~/.local/state/muster-p7/receipt.json ~/.local/state/muster-p7/receipt.before-launcher.json
+   launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.alancruz.muster-backup.plist
+   tail -f ~/Library/Logs/muster-backup.log
+   ```
+
+3. **Allow** "Muster Backup" on the removable volume when macOS asks. The run must end as in [step 7](#7-load-it-allow-it-on-the-p7-and-watch-its-first-run), with `copy verified`, `drill passed` and `receipt written`. If it doesn't, stop here and see [When the P7 job complains](#when-the-p7-job-complains); to run both again after a fix, set the new receipt aside under another name and `kickstart` the job as in step 5.
+
+4. Take Full Disk Access away from python3: in **System Settings > Privacy & Security > Full Disk Access**, select **python3** and click **−** (or turn its switch off). Any other job that runs `/usr/bin/python3` under launchd loses the access with it.
+
+5. Run it once more, to see it work without that:
+
+   ```sh
+   mv ~/.local/state/muster-p7/receipt.json ~/.local/state/muster-p7/receipt.before-check.json
+   launchctl kickstart "gui/$(id -u)/com.alancruz.muster-backup"
+   tail -f ~/Library/Logs/muster-backup.log
+   ```
+
+   It must end the same way. Then `rm ~/.local/state/muster-p7/receipt.before-launcher.json ~/.local/state/muster-p7/receipt.before-check.json`.
+
+   If it stops with `Operation not permitted` instead, step 3 passed on python3's access, not the launcher's: give `/usr/bin/python3` Full Disk Access again (click **+**, press **⌘⇧G**, enter `/usr/bin/python3`) so that the nightly copy keeps running, and look at what TCC decided with the command below before trying again.
+
+To see what TCC decided, and for which program (it changes nothing):
+
+```sh
+/usr/bin/log show --last 1h --info --style compact --predicate 'subsystem == "com.apple.TCC" AND (eventMessage CONTAINS "p7-backup" OR eventMessage CONTAINS "python3")'
+```
 
 ## Restore onto the Mac
 
@@ -507,7 +554,7 @@ The log is `~/Library/Logs/muster-backup.log`.
 | `no hourly export that passed its restore test` | Every backup on the PC is failing its own check. Look at the PC's journal now. |
 | `arrived with SHA-256 …; not kept` | The file was damaged in transfer or on the PC. If it repeats, check the PC's disk. |
 | `can't read the keychain item` or `the keychain didn't answer` | Run `p7-backup drill` by hand and choose **Always Allow**, or repeat [step 4](#4-the-backup-key). |
-| `Operation not permitted` under `/Volumes/P7` | In **System Settings > Privacy & Security > Full Disk Access**, click **+**, press **⌘⇧G**, and add `/usr/bin/python3`. Then run `launchctl kickstart -k gui/$(id -u)/com.alancruz.muster-backup`. This worked on 2026-12-10 when macOS showed no prompt and Python was absent from **Files and Folders**. [Step 7](#7-load-it-and-watch-its-first-run) |
+| `Operation not permitted` under `/Volumes/P7` | **Muster Backup** isn't allowed on the P7: turn on **System Settings > Privacy & Security > Files & Folders > Muster Backup > Removable Volumes** ([The disk permission](#the-disk-permission)), then run `launchctl kickstart -k gui/$(id -u)/com.alancruz.muster-backup`. If the job still starts `/usr/bin/python3`, [move it to the launcher](#move-an-earlier-install-to-the-launcher). |
 | `drill: … not verified: skipped older schema` | Not a failure, and not a pass. It clears once a backup at the new schema is copied. If it persists for days, the PC runs an older `musterd` than the Mac: [rebuild](#3-musterd-and-muster) from the PC's commit. |
 | `drill failed` | The newest backup on the P7 can't be restored. Treat it as urgent: run the drill again by hand and read the error, and rehearse an older export. |
 
