@@ -1146,11 +1146,11 @@ fn read_failed<S: Store>(
 
 /// Pushes `agent`'s owed notices numbered below `below` again, oldest first, from `first`, the
 /// first the sweep listed (none below it can come to be owed since), a page of [`RETRY_PAGE`]
-/// at a time, one push each, reading its inbox from `first` on, not all of it: a retry, run as the recipient's push, so nothing
-/// else is pushed to it meanwhile ([`Notifier::retry_owed`]). One tried
-/// [`RetrySchedule::tries`] times, or made [`PUSH_RETRY_WINDOW`] ago or more, is given up
-/// instead. It stops at a push that
-/// doesn't go, which holds the recipient's retries off ([`hold_off`]), or at a read that fails
+/// at a time, one push each, reading its inbox from `first` on, not all of it: a retry, run
+/// as the recipient's push, so nothing else is pushed to it meanwhile
+/// ([`Notifier::retry_owed`]). One tried [`RetrySchedule::tries`] times, or made
+/// [`PUSH_RETRY_WINDOW`] ago or more, is given up instead. It stops at a push that doesn't
+/// go, which holds the recipient's retries off ([`hold_off`]), or at a read that fails
 /// [`RETRY_READS`] times, and leaves the rest owed. While a provider's 429 pauses its webhook
 /// it pushes nothing and counts no try, and holds the retries off until the pause ends.
 async fn retry_recipient<S: Store + 'static>(
