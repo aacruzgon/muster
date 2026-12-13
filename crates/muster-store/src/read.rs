@@ -59,6 +59,8 @@ const CLAIMED_BY: Param = Param::new("claimed_by");
 const PAGE: Param = Param::new("page");
 const AFTER: Param = Param::new("cursor");
 const START: Param = Param::new("start");
+/// How far into each live status an everywhere page reads: `$start + $page`.
+const UPTO: Param = Param::new("upto");
 const NOW: Param = Param::new("now");
 
 /// How many candidates one query of `ready` fetches: the loop stops at the first page that
@@ -112,11 +114,24 @@ const READY_IN_PROJECT: &str = "SELECT *, record::id(id) AS key, \
     AND kind != 'epic' AND labels CONTAINSALL $labels \
     AND (defer_until = NONE OR defer_until <= $now) \
     ORDER BY priority, created_at, id LIMIT $page START $start";
-const READY_EVERYWHERE: &str = "SELECT *, record::id(id) AS key, \
+// Across every project, each live status is read on its own, the first `$upto` of it in
+// `ready`'s order, and the two are merged and cut to the page. `task_status_first` holds a
+// status's tasks by priority, then `created_at`, then id (migration 0008), so SurrealDB 4.0.1
+// reads each status's prefix in that order and stops after `$upto` rows that pass the filter, with
+// no `Sort` (docs/spikes/ready-everywhere.md). The page is rows `$start` to `$upto` of the merged
+// order, and a row there has fewer than `$upto` rows of its own status before it, so it is among
+// its status's first `$upto`. One query over `status IN ['open', 'in_progress']` read and sorted
+// every live task of every project for each page: 137 ms at N4's scale (GitHub #102).
+// `status_index_tests.rs` checks each status page's plan.
+const READY_EVERYWHERE: &str = "SELECT * FROM array::concat((SELECT *, record::id(id) AS key, \
     <-blocks<-task.status AS blocker_statuses, <-parent_of<-task.defer_until AS parent_defer \
-    FROM task WHERE status IN ['open', 'in_progress'] \
-    AND kind != 'epic' AND labels CONTAINSALL $labels \
+    FROM task WHERE status = 'open' AND kind != 'epic' AND labels CONTAINSALL $labels \
     AND (defer_until = NONE OR defer_until <= $now) \
+    ORDER BY priority, created_at, id LIMIT $upto), (SELECT *, record::id(id) AS key, \
+    <-blocks<-task.status AS blocker_statuses, <-parent_of<-task.defer_until AS parent_defer \
+    FROM task WHERE status = 'in_progress' AND kind != 'epic' AND labels CONTAINSALL $labels \
+    AND (defer_until = NONE OR defer_until <= $now) \
+    ORDER BY priority, created_at, id LIMIT $upto)) \
     ORDER BY priority, created_at, id LIMIT $page START $start";
 // A note's place is its `note_added` event's, so notes come back in commit order.
 const NOTES: &str = "SELECT * FROM note WHERE task = $id ORDER BY task_rev, task_seq, id";
@@ -344,7 +359,7 @@ pub(crate) async fn ready(
                         Some(project) => {
                             Stmt::new(READY_IN_PROJECT).bind(PROJECT, project_record(project))
                         }
-                        None => Stmt::new(READY_EVERYWHERE),
+                        None => Stmt::new(READY_EVERYWHERE).bind(UPTO, start + READY_PAGE),
                     }
                     .bind(LABELS, labels.clone())
                     .bind(NOW, at)

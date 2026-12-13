@@ -56,6 +56,7 @@ const PROJECT: Param = Param::new("project");
 const LABELS: Param = Param::new("labels");
 const PAGE: Param = Param::new("page");
 const START: Param = Param::new("start");
+const UPTO: Param = Param::new("upto");
 const NOW: Param = Param::new("now");
 const AGENT: Param = Param::new("agent");
 const CLAIM_TOKEN: Param = Param::new("claim_token");
@@ -76,10 +77,17 @@ pub(super) const CANDIDATES_IN_PROJECT: &str = "SELECT *, record::id(id) AS key,
     FROM task WHERE ((project = $project AND status = 'open') OR (project = $project AND status = 'in_progress')) \
     AND kind != 'epic' AND labels CONTAINSALL $labels \
     ORDER BY priority, created_at, id LIMIT $page START $start";
-pub(super) const CANDIDATES_EVERYWHERE: &str = "SELECT *, record::id(id) AS key, \
+/// Across every project, each live status is read on its own in `task_status_first`'s order and
+/// the two are merged, as `ready` reads them (`READY_EVERYWHERE` in `read.rs`), so a page reads
+/// `$upto = $start + $page` rows of each status, not every live task (GitHub #102).
+pub(super) const CANDIDATES_EVERYWHERE: &str = "SELECT * FROM array::concat((SELECT *, \
+    record::id(id) AS key, \
     <-blocks<-task.status AS blocker_statuses, <-parent_of<-task.defer_until AS parent_defer \
-    FROM task WHERE status IN ['open', 'in_progress'] \
-    AND kind != 'epic' AND labels CONTAINSALL $labels \
+    FROM task WHERE status = 'open' AND kind != 'epic' AND labels CONTAINSALL $labels \
+    ORDER BY priority, created_at, id LIMIT $upto), (SELECT *, record::id(id) AS key, \
+    <-blocks<-task.status AS blocker_statuses, <-parent_of<-task.defer_until AS parent_defer \
+    FROM task WHERE status = 'in_progress' AND kind != 'epic' AND labels CONTAINSALL $labels \
+    ORDER BY priority, created_at, id LIMIT $upto)) \
     ORDER BY priority, created_at, id LIMIT $page START $start";
 
 /// How many candidates one page of a claim of the next ready task reads.
@@ -607,7 +615,7 @@ async fn first_ready(tx: &Tx, query: &ReadyQuery, now: Timestamp) -> Result<Load
             Some(project) => {
                 Stmt::new(CANDIDATES_IN_PROJECT).bind(PROJECT, project_record(project))
             }
-            None => Stmt::new(CANDIDATES_EVERYWHERE),
+            None => Stmt::new(CANDIDATES_EVERYWHERE).bind(UPTO, start + CANDIDATE_PAGE),
         }
         .bind(LABELS, labels.clone())
         .bind(PAGE, CANDIDATE_PAGE)

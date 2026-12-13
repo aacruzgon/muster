@@ -92,12 +92,70 @@ const CANDIDATES_WITH_IN: &str = "SELECT *, record::id(id) AS key, \
     FROM task WHERE project = $project AND status IN ['open', 'in_progress'] \
     AND kind != 'epic' AND labels CONTAINSALL $labels \
     ORDER BY priority, created_at, id LIMIT $page START $start";
+// The everywhere queries before GitHub #102: every live task of every project, sorted.
+const READY_EVERYWHERE_WITH_IN: &str = "SELECT *, record::id(id) AS key, \
+    <-blocks<-task.status AS blocker_statuses, <-parent_of<-task.defer_until AS parent_defer \
+    FROM task WHERE status IN ['open', 'in_progress'] \
+    AND kind != 'epic' AND labels CONTAINSALL $labels \
+    AND (defer_until = NONE OR defer_until <= $now) \
+    ORDER BY priority, created_at, id LIMIT $page START $start";
+const CANDIDATES_EVERYWHERE_WITH_IN: &str = "SELECT *, record::id(id) AS key, \
+    <-blocks<-task.status AS blocker_statuses, <-parent_of<-task.defer_until AS parent_defer \
+    FROM task WHERE status IN ['open', 'in_progress'] \
+    AND kind != 'epic' AND labels CONTAINSALL $labels \
+    ORDER BY priority, created_at, id LIMIT $page START $start";
+// What each status page of the everywhere queries seeks.
+const OPEN_PREFIX: &[&str] = &["index: task_status_first, access: ['open']"];
+const HELD_PREFIX: &[&str] = &["index: task_status_first, access: ['in_progress']"];
+
+/// The `(SELECT ...)` subqueries of `sql`, in order, found by matching parentheses.
+fn subqueries(sql: &'static str) -> Vec<&'static str> {
+    sql.match_indices("(SELECT ")
+        .map(|(at, _)| {
+            let mut depth = 0_usize;
+            for (i, c) in sql[at..].char_indices() {
+                match c {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return &sql[at + 1..at + i];
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            panic!("unbalanced: {sql}")
+        })
+        .collect()
+}
+
+/// The status pages the everywhere queries merge, taken from the store's own queries, each
+/// with the access it must seek.
+fn live_pages() -> Vec<(&'static str, &'static str, &'static [&'static str])> {
+    let mut pages = Vec::new();
+    for (name, sql) in [
+        ("ready everywhere", READY_EVERYWHERE),
+        ("claim everywhere", CANDIDATES_EVERYWHERE),
+    ] {
+        let [open, held] = subqueries(sql)[..] else {
+            panic!("{name}: {sql}");
+        };
+        assert!(open.contains("WHERE status = 'open' "), "{open}");
+        assert!(held.contains("WHERE status = 'in_progress' "), "{held}");
+        pages.push((name, open, OPEN_PREFIX));
+        pages.push((name, held, HELD_PREFIX));
+    }
+    pages
+}
 
 struct Case {
     name: &'static str,
     stmt: Stmt,
     rows: usize,
-    // Empty for the queries that read every status (and so the whole table).
+    // Empty where this test doesn't check the plan: the queries that read every status (and so
+    // the whole table), and the everywhere queries, whose plan shows their merge and not the
+    // status pages inside it (`live_pages` are cases of their own).
     index_accesses: &'static [&'static str],
 }
 
@@ -114,6 +172,7 @@ fn candidate_page(
         .bind(LABELS, labels.to_vec())
         .bind(PAGE, 3_i64)
         .bind(START, start)
+        .bind(UPTO, start + 3)
 }
 
 /// What `tasks` reads across projects: every status in one query, then one query per status.
@@ -182,10 +241,6 @@ fn cases() -> Vec<Case> {
         "index: task_status, access: [project:first, 'open']",
         "index: task_status, access: [project:first, 'in_progress']",
     ];
-    const ALL_LIVE: &[&str] = &[
-        "index: task_status_first, access: ['open']",
-        "index: task_status_first, access: ['in_progress']",
-    ];
     const ALL_HELD: &[&str] = &["index: task_status_first, access: ['in_progress']"];
     let project = RecordId::new("project", "first");
     let now = to_datetime("2026-12-09T00:15:00Z".parse().unwrap()).unwrap();
@@ -193,9 +248,9 @@ fn cases() -> Vec<Case> {
     for (labels, all, ready) in [(vec![], 32, 16), (vec!["x".to_owned()], 22, 12)] {
         for (name, sql, index_accesses) in [
             ("ready in project", READY_IN_PROJECT, PROJECT_LIVE),
-            ("ready everywhere", READY_EVERYWHERE, ALL_LIVE),
+            ("ready everywhere", READY_EVERYWHERE, &[]),
             ("claim in project", CANDIDATES_IN_PROJECT, PROJECT_LIVE),
-            ("claim everywhere", CANDIDATES_EVERYWHERE, ALL_LIVE),
+            ("claim everywhere", CANDIDATES_EVERYWHERE, &[]),
         ] {
             for start in [0_i64, 3, 6, 100] {
                 cases.push(Case {
@@ -205,6 +260,14 @@ fn cases() -> Vec<Case> {
                     index_accesses,
                 });
             }
+        }
+        for (name, sql, index_accesses) in live_pages() {
+            cases.push(Case {
+                name,
+                stmt: candidate_page(sql, &project, now, &labels, 0),
+                rows: 3,
+                index_accesses,
+            });
         }
         for (statuses, count) in [
             (vec![], all),
@@ -282,6 +345,100 @@ fn project_candidate_pages_match_the_status_in_queries() {
                     }
                 }
             }
+        }
+    });
+}
+
+/// Across every project, `ready` and `claim --next` answer the pages the sorted read of every
+/// live task answered, at every offset, with each label filter: the merge of each status's
+/// first `$upto` loses no row and keeps the order (GitHub #102).
+#[test]
+fn everywhere_candidate_pages_match_the_sorted_read() {
+    run(|| async {
+        let Some(server) = ScratchServer::start_or_skip(Storage::SurrealKv).await else {
+            return;
+        };
+        let admin = Connection::open(&as_user(&server, server.muster_admin().unwrap()))
+            .await
+            .unwrap();
+        let report = migrate::migrate(&admin).await.unwrap();
+        assert_eq!(report.after, SchemaVersion(8));
+        server.sql(SEED_CANDIDATES).await.unwrap();
+        server.sql(CLOSE_OLD_TASKS).await.unwrap();
+        let editor = Connection::open(&as_user(&server, server.musterd().unwrap()))
+            .await
+            .unwrap();
+        let conn = raw_conn(&editor);
+        let now = to_datetime("2026-12-09T00:15:00Z".parse().unwrap()).unwrap();
+        let project = RecordId::new("project", "first");
+        for (name, sql, old_sql, live) in [
+            ("ready", READY_EVERYWHERE, READY_EVERYWHERE_WITH_IN, 57),
+            (
+                "claim",
+                CANDIDATES_EVERYWHERE,
+                CANDIDATES_EVERYWHERE_WITH_IN,
+                60,
+            ),
+        ] {
+            for labels in [&[][..], &["x"], &["y"], &["x", "y"]] {
+                let labels: Vec<_> = labels.iter().map(ToString::to_string).collect();
+                let mut seen = 0;
+                // Every page of three to past the end, as the store's loop reads them.
+                for start in (0..=live).step_by(3) {
+                    let page = |sql| candidate_page(sql, &project, now, &labels, start);
+                    let actual = select_rows(&conn, page(sql)).await;
+                    let expected = select_rows(&conn, page(old_sql)).await;
+                    assert_eq!(actual, expected, "{name}, labels {labels:?}, START {start}");
+                    seen += expected.len();
+                }
+                // Three projects of twenty live tasks, less each one's epic, and for `ready`
+                // less the one deferred past now too.
+                if labels.is_empty() {
+                    assert_eq!(i64::try_from(seen).unwrap(), live - 3, "{name}");
+                } else {
+                    assert!(seen > 0, "{name}, labels {labels:?}");
+                }
+            }
+        }
+    });
+}
+
+/// Each status page of the everywhere queries reads `task_status_first`'s prefix for its status
+/// in the index's order and stops at `$upto`: a `Limit` over a `Filter` over the `IndexScan`,
+/// with no `Sort`, which would read and sort every live task of the status first (GitHub #102).
+#[test]
+fn everywhere_status_pages_are_read_in_index_order() {
+    run(|| async {
+        let Some(server) = ScratchServer::start_or_skip(Storage::SurrealKv).await else {
+            return;
+        };
+        let admin = Connection::open(&as_user(&server, server.muster_admin().unwrap()))
+            .await
+            .unwrap();
+        let report = migrate::migrate(&admin).await.unwrap();
+        assert_eq!(report.after, SchemaVersion(8));
+        server.sql(SEED_CANDIDATES).await.unwrap();
+        let editor = Connection::open(&as_user(&server, server.musterd().unwrap()))
+            .await
+            .unwrap();
+        let conn = raw_conn(&editor);
+        let now = to_datetime("2026-12-09T00:15:00Z".parse().unwrap()).unwrap();
+        let project = RecordId::new("project", "first");
+        for (name, sql, access) in live_pages() {
+            let plan = conn
+                .explain(candidate_page(sql, &project, now, &["x".to_owned()], 6))
+                .await;
+            let ops: Vec<&str> = plan
+                .lines()
+                .filter_map(|line| line.split_whitespace().next())
+                .collect();
+            assert_eq!(
+                ops,
+                ["SelectProject", "Limit", "Filter", "IndexScan"],
+                "{name}:\n{plan}"
+            );
+            let scan = plan.lines().last().unwrap_or_default();
+            assert!(scan.contains(access[0]), "{name}:\n{plan}");
         }
     });
 }
