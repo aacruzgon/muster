@@ -933,6 +933,33 @@ fn a_claim_of_the_next_ready_task_takes_the_top_one_by_priority_then_age() {
     });
 }
 
+/// A claim of the next ready task in any project reads past a page of candidates that aren't
+/// ready: each page reads each live status up to the page's end, not to its size (GitHub #102).
+#[test]
+fn a_claim_of_the_next_ready_task_in_any_project_reads_past_a_page_that_isnt_ready() {
+    run(|| async {
+        let Some((_server, store)) = setup().await else {
+            return;
+        };
+        // More than a page of candidates (`CANDIDATE_PAGE`, 50) first, every one deferred, so
+        // none is ready; then the one that is, behind them by priority.
+        for n in 0..60 {
+            let mut waiting = new_task(&format!("deferred {n}"));
+            waiting.priority = Priority::URGENT;
+            let id = create_with(&store, waiting).await;
+            defer_until(&store, &id, t0() + secs(3600)).await;
+        }
+        let ready = create(&store, "ready").await;
+        let got = fresh(
+            store
+                .claim(&at(A, t0()), next_ready(None, &[]), &granted)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(got.task, ready);
+    });
+}
+
 #[test]
 fn a_claim_of_the_next_ready_task_moves_on_past_one_lost_to_a_race() {
     run(|| async {
@@ -2290,7 +2317,9 @@ fn a_release_racing_a_takeover_answers_as_one_order() {
 /// pick the top one and write it before either commits. The other claim can conflict more
 /// than once before the winner becomes visible. Its eventual success takes the next task.
 /// Each agent holds one task and the third stays open, as in a serial run. If one gives up,
-/// the other holds the top task, and nobody the rest.
+/// the other holds the top task, and nobody the rest. The runs alternate between a claim in
+/// the project and one in any project, whose candidates are read a status at a time and merged
+/// (GitHub #102).
 #[test]
 fn two_claims_of_the_next_ready_task_over_three_take_one_each() {
     run(|| async {
@@ -2299,7 +2328,8 @@ fn two_claims_of_the_next_ready_task_over_three_take_one_each() {
         };
         let calm = patient(&server).await;
         let mut gave_ups = GaveUps::default();
-        for _ in 0..SHAPE_RUNS {
+        for run in 0..SHAPE_RUNS {
+            let project = (run % 2 == 0).then(uwb);
             let ids = [
                 create(&calm, "one").await,
                 create(&calm, "two").await,
@@ -2310,6 +2340,7 @@ fn two_claims_of_the_next_ready_task_over_three_take_one_each() {
             let mut racers = Vec::new();
             for who in [A, B] {
                 let (s, racer, firsts) = (store.clone(), all.racer(), Arc::clone(&firsts));
+                let project = project.clone();
                 racers.push(tokio::spawn(async move {
                     let r = Arc::clone(&racer);
                     let respond = move |g: &ClaimGranted| {
@@ -2320,7 +2351,7 @@ fn two_claims_of_the_next_ready_task_over_three_take_one_each() {
                         granted(g)
                     };
                     let result = s
-                        .claim(&at(who, t0()), next_ready(Some(uwb()), &[]), &respond)
+                        .claim(&at(who, t0()), next_ready(project, &[]), &respond)
                         .await;
                     racer.finished();
                     (who, result)

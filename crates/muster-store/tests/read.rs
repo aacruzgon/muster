@@ -1097,58 +1097,100 @@ mod query_text {
     /// ordered table, or a record or a range of one (`task:[...]`), without an `ORDER BY` whose
     /// last key is `id`.
     pub(super) fn unordered(text: &str) -> Vec<String> {
+        text.split(';').flat_map(unordered_statement).collect()
+    }
+
+    /// [`unordered`] of one statement. Its `(SELECT ...)` subqueries are statements of their
+    /// own, checked first; a statement that reads them (`FROM (SELECT ...), (SELECT ...)`)
+    /// reads their tables, so it must end its order in `id` too.
+    fn unordered_statement(stmt: &str) -> Vec<String> {
         let mut bad = Vec::new();
-        for stmt in text.split(';') {
-            let words: Vec<&str> = stmt.split_whitespace().collect();
-            if words
-                .first()
-                .is_none_or(|w| !w.eq_ignore_ascii_case("SELECT"))
-            {
-                continue;
-            }
-            let Some(from) = words.iter().position(|w| w.eq_ignore_ascii_case("FROM")) else {
-                continue;
-            };
-            // The table after FROM: `task`, the edge after `$ids->` or `$ids<-`, or the table
-            // of a record range, `task:[$p, $n]>..[$p, ..]`.
-            let target = words.get(from + 1).copied().unwrap_or("");
-            let table = match target.split_once(':') {
-                Some((table, _)) => table,
-                None => target.rsplit(['>', '-']).next().unwrap_or(target),
-            };
-            if !ORDERED.contains(&table) {
-                continue;
-            }
-            let order = words
-                .iter()
-                .position(|w| w.eq_ignore_ascii_case("ORDER"))
-                .filter(|o| {
-                    words
-                        .get(o + 1)
-                        .is_some_and(|b| b.eq_ignore_ascii_case("BY"))
-                });
-            let keys: Vec<&str> = order
-                .map(|o| {
-                    words[o + 2..]
-                        .iter()
-                        .take_while(|w| {
-                            !["LIMIT", "START"].iter().any(|k| w.eq_ignore_ascii_case(k))
-                        })
-                        .copied()
-                        .collect()
+        let mut outer = String::new();
+        let mut reads_ordered = false;
+        let mut rest = stmt;
+        while let Some(at) = rest.find("(SELECT ") {
+            let mut depth = 0_usize;
+            let end = rest[at..]
+                .char_indices()
+                .find_map(|(i, c)| {
+                    match c {
+                        '(' => depth += 1,
+                        ')' => depth -= 1,
+                        _ => {}
+                    }
+                    (depth == 0).then_some(at + i)
                 })
-                .unwrap_or_default();
-            // The last key of the list, without its `ASC` or `DESC`.
-            let joined = keys.join(" ");
-            let last = joined
-                .rsplit(',')
-                .next()
-                .and_then(|k| k.split_whitespace().next());
-            if last != Some("id") {
-                bad.push(stmt.trim().to_owned());
-            }
+                .expect("a subquery's parenthesis is closed");
+            let sub = &rest[at + 1..end];
+            bad.extend(unordered_statement(sub));
+            reads_ordered |= ORDERED.contains(&table_read(sub));
+            outer.push_str(&rest[..at]);
+            outer.push_str("(subquery)");
+            rest = &rest[end + 1..];
+        }
+        outer.push_str(rest);
+        let stmt = outer.as_str();
+        let words: Vec<&str> = stmt.split_whitespace().collect();
+        if words
+            .first()
+            .is_none_or(|w| !w.eq_ignore_ascii_case("SELECT"))
+        {
+            return bad;
+        }
+        let Some(from) = words.iter().position(|w| w.eq_ignore_ascii_case("FROM")) else {
+            return bad;
+        };
+        let target = words.get(from + 1).copied().unwrap_or("");
+        let merges_ordered = reads_ordered && target.contains("(subquery)");
+        if !ORDERED.contains(&table_of(target)) && !merges_ordered {
+            return bad;
+        }
+        let order = words
+            .iter()
+            .position(|w| w.eq_ignore_ascii_case("ORDER"))
+            .filter(|o| {
+                words
+                    .get(o + 1)
+                    .is_some_and(|b| b.eq_ignore_ascii_case("BY"))
+            });
+        let keys: Vec<&str> = order
+            .map(|o| {
+                words[o + 2..]
+                    .iter()
+                    .take_while(|w| !["LIMIT", "START"].iter().any(|k| w.eq_ignore_ascii_case(k)))
+                    .copied()
+                    .collect()
+            })
+            .unwrap_or_default();
+        // The last key of the list, without its `ASC` or `DESC`.
+        let joined = keys.join(" ");
+        let last = joined
+            .rsplit(',')
+            .next()
+            .and_then(|k| k.split_whitespace().next());
+        if last != Some("id") {
+            bad.push(stmt.trim().to_owned());
         }
         bad
+    }
+
+    /// The table a `SELECT` reads, by the word after its `FROM`.
+    fn table_read(stmt: &str) -> &str {
+        let words: Vec<&str> = stmt.split_whitespace().collect();
+        words
+            .iter()
+            .position(|w| w.eq_ignore_ascii_case("FROM"))
+            .and_then(|from| words.get(from + 1).copied())
+            .map_or("", table_of)
+    }
+
+    /// The table of the word after `FROM`: `task`, the edge after `$ids->` or `$ids<-`, or the
+    /// table of a record range, `task:[$p, $n]>..[$p, ..]`.
+    fn table_of(target: &str) -> &str {
+        match target.split_once(':') {
+            Some((table, _)) => table,
+            None => target.rsplit(['>', '-']).next().unwrap_or(target),
+        }
     }
 
     /// Whether `stmt` is the one shape allowed without `ORDER BY id` (docs/testing.md, "A
@@ -1219,6 +1261,17 @@ mod query_text {
             "SELECT * FROM note WHERE task = $id ORDER BY created_at ASC LIMIT 5",
             "SELECT * FROM task:[$p, NONE]..=[$p, ..]",
             "SELECT * FROM task:[$p, $n]>..[$p, ..] WHERE a = 1 LIMIT $page",
+            // A merge of subqueries: each subquery, and the merge, end their order in `id`.
+            "SELECT * FROM array::concat((SELECT * FROM task ORDER BY priority LIMIT $upto), \
+             (SELECT * FROM task ORDER BY id LIMIT $upto)) ORDER BY id",
+            "SELECT * FROM array::concat((SELECT * FROM task ORDER BY id LIMIT $upto), \
+             (SELECT * FROM task ORDER BY id LIMIT $upto)) ORDER BY priority LIMIT $page",
+            "SELECT * FROM array::concat((SELECT * FROM task ORDER BY id), (SELECT 1))",
+            // The same merge as two `FROM` targets.
+            "SELECT * FROM (SELECT * FROM task ORDER BY priority LIMIT $upto), \
+             (SELECT * FROM task ORDER BY id LIMIT $upto) ORDER BY id",
+            "SELECT * FROM (SELECT * FROM task ORDER BY id LIMIT $upto), \
+             (SELECT * FROM task ORDER BY id LIMIT $upto) ORDER BY priority LIMIT $page",
         ] {
             assert_eq!(unordered(bad).len(), 1, "{bad}");
         }
@@ -1243,6 +1296,12 @@ mod query_text {
             "SELECT * FROM event WHERE task = $id ORDER BY task_rev, task_seq",
             "SELECT * FROM task ORDER BY id DESC",
             "SELECT * FROM note ORDER BY created_at DESC, id ASC LIMIT 1",
+            "SELECT * FROM array::concat((SELECT *, f(id) AS k FROM task WHERE (a OR b) \
+             ORDER BY priority, id LIMIT $upto), (SELECT * FROM task ORDER BY id LIMIT $upto)) \
+             ORDER BY priority, id LIMIT $page START $start",
+            "SELECT * FROM (SELECT *, f(id) AS k FROM task WHERE (a OR b) \
+             ORDER BY priority, id LIMIT $upto), (SELECT * FROM task ORDER BY id LIMIT $upto) \
+             ORDER BY priority, id LIMIT $page START $start",
         ] {
             assert_eq!(unordered(good), Vec::<String>::new(), "{good}");
         }
@@ -1469,7 +1528,8 @@ fn ready_orders_by_priority_then_age_and_applies_labels_limit_and_project() {
 }
 
 /// `ready` reads candidates a page at a time: the first pages hold only tasks that aren't
-/// ready, and the ones that are come after, across page boundaries, still in order.
+/// ready, and the ones that are come after, across page boundaries, still in order, in one
+/// project and across every project.
 #[test]
 fn ready_pages_past_candidates_that_are_not_ready() {
     run(|| async {
@@ -1509,6 +1569,20 @@ fn ready_pages_past_candidates_that_are_not_ready() {
         // A limit inside the first page that holds a ready task.
         let some = store.ready(&ready_in("big", &[], 5), now()).await.unwrap();
         assert_eq!(ids(&some), &want[..5]);
+        // Across every project too, where each page reads each live status up to the page's
+        // end, not to its size (GitHub #102).
+        let everywhere = store
+            .ready(
+                &ReadyQuery {
+                    project: None,
+                    labels: BTreeSet::new(),
+                    limit: limit(1000),
+                },
+                now(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ids(&everywhere), want);
     });
 }
 
@@ -1972,7 +2046,7 @@ fn status_reports_the_servers_version_and_the_newest_schema_version() {
         let status = store.status().await.unwrap();
         let want = std::env::var("MUSTER_SURREAL_VERSION").unwrap_or_else(|_| "4.0.1".to_owned());
         assert_eq!(status.surrealdb_version, want);
-        assert_eq!(status.schema_version, SchemaVersion(7));
+        assert_eq!(status.schema_version, SchemaVersion(8));
     });
 }
 
@@ -2269,20 +2343,20 @@ fn ready_prunes_tasks_deferred_past_now_and_lists_them_when_the_deferral_ends() 
     });
 }
 
-/// The prune is in the query, not left to `assess`: both of `ready`'s queries say it.
+/// The prune is in the query, not left to `assess`: both of `ready`'s queries say it, the one
+/// across every project in each status page it merges.
 #[test]
 fn both_ready_queries_prune_the_deferred() {
+    const PRUNE: &str = "(defer_until = NONE OR defer_until <= $now)";
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/read.rs");
     let source = std::fs::read_to_string(path).unwrap();
-    let ready: Vec<&str> = source
-        .split("const ")
-        .filter(|c| c.starts_with("READY_IN_PROJECT") || c.starts_with("READY_EVERYWHERE"))
-        .collect();
-    assert_eq!(ready.len(), 2);
-    for q in ready {
-        assert!(
-            q.contains("(defer_until = NONE OR defer_until <= $now)"),
-            "{q}"
-        );
+    for (name, pages) in [("READY_IN_PROJECT", 1), ("READY_EVERYWHERE", 2)] {
+        let found: Vec<&str> = source
+            .split("const ")
+            .filter(|c| c.starts_with(name))
+            .collect();
+        assert_eq!(found.len(), 1, "{name}");
+        let query = found[0].split_once(';').unwrap().0;
+        assert_eq!(query.matches(PRUNE).count(), pages, "{query}");
     }
 }
