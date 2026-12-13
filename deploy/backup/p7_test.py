@@ -20,6 +20,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import re
 import shutil
 import stat
 import subprocess
@@ -694,6 +695,27 @@ class LauncherTests(unittest.TestCase):
             )
             # Its own arguments reach nothing.
             done = subprocess.run([str(binary), "drill"], capture_output=True, text=True)
+        self.assertEqual((done.returncode, done.stdout), (7, "1 ['run']\n"), done.stderr)
+
+    def test_the_build_runs_the_installed_script_as_p7_backup_run(self) -> None:
+        # build-launcher.sh's own defines, with a stub in the script's place: the app must run
+        # `/usr/bin/python3 -I ~/.local/libexec/muster/p7-backup run` and nothing else.
+        build = (HERE / "build-launcher.sh").read_text(encoding="utf-8")
+        flags = dict(re.findall(r"'-D(LAUNCHER_\w+)=(.*?)'", build))
+        self.assertEqual(flags.get("LAUNCHER_SCRIPT"), '".local/libexec/muster/p7-backup"')
+        with tempfile.TemporaryDirectory() as temp:
+            stub = Path(temp) / "stub"
+            stub.write_text("import sys\nprint(sys.flags.isolated, sys.argv[1:])\nsys.exit(7)\n")
+            flags["LAUNCHER_SCRIPT"] = f'"{stub}"'
+            binary = Path(temp) / "launcher"
+            subprocess.run(
+                ["cc", "-Wall", "-Wextra", "-Werror"]
+                + [f"-D{name}={value}" for name, value in flags.items()]
+                + ["-o", str(binary), str(LAUNCHER)],
+                check=True,
+            )
+            done = subprocess.run([str(binary), "copy"], capture_output=True, text=True)
+        self.assertEqual(flags["LAUNCHER_INTERPRETER"], '"/usr/bin/python3"')
         self.assertEqual((done.returncode, done.stdout), (7, "1 ['run']\n"), done.stderr)
 
     @unittest.skipUnless(shutil.which("codesign"), "codesign is macOS's")
