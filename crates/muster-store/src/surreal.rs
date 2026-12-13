@@ -2779,15 +2779,17 @@ pub(crate) mod tests {
         assert_eq!(all.renew_after(), Duration::ZERO);
     }
 
-    /// An export begins on a session with the renewal margin left, less at most the sign-in
-    /// and the `begin`, each within the call deadline: its bound leaves room for both, so the
-    /// token outlives the snapshot (GitHub #421).
+    /// An export begins on a session with the renewal margin left, less what passed between
+    /// its sign-in and the store starting to count, and less the `begin`. At its longest, on
+    /// the session [`SurrealStore::open`] makes, that is the connect, the schema version's
+    /// read, the clock's read and then the `begin`, each within the call deadline: the bound
+    /// leaves room for all four, so the token outlives the snapshot (GitHub #421).
     #[test]
     fn an_export_ends_before_its_token_does() {
         let margin = SessionPolicy::default().renew_before;
         assert_eq!(margin, Duration::from_mins(5));
         assert!(
-            EXPORT_TIMEOUT + 2 * TRANSACTION_TIMEOUT < margin,
+            EXPORT_TIMEOUT + 4 * TRANSACTION_TIMEOUT < margin,
             "{EXPORT_TIMEOUT:?} against {margin:?}"
         );
     }
