@@ -632,7 +632,7 @@ paths:
           pattern: ^[a-z][a-z0-9-]{0,15}$
       - name: limit
         in: query
-        description: At most this many; 20 when absent.
+        description: At most this many hits, default 20. The server accepts larger limits but returns at most 500 hits.
         required: false
         schema:
           type: integer

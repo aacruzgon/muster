@@ -22,13 +22,12 @@ use tokio::time::Instant;
 use super::support::{Query, Seen, TaskPath, Write, json, reply, stored, task_view};
 use crate::AppState;
 use crate::error::{ApiError, ApiResult};
+use crate::metrics::Metrics;
 
 /// How many tasks `ready` and `search` list when the request names no limit.
 const DEFAULT_LIMIT: NonZeroU32 = NonZeroU32::new(20).unwrap();
-/// How many tasks `list` gives a page when the request names no limit, and the most a request
-/// may ask for: a larger `limit` is refused, never cut down.
+/// How many tasks `list` gives a page when the request names no limit.
 const LIST_DEFAULT: NonZeroU32 = NonZeroU32::new(100).unwrap();
-const LIST_MAX: NonZeroU32 = NonZeroU32::new(500).unwrap();
 
 /// How many searches across every project `musterd` runs at once: one. At N4's scale each holds
 /// over 100 MiB until its deadline, and none answers within it (S7's), so a second would only
@@ -119,11 +118,8 @@ fn list_params(mut q: Query) -> ApiResult<ListParams> {
         after: q.one("after")?,
     };
     q.finish()?;
-    if params.limit.is_some_and(|limit| limit > LIST_MAX) {
-        return Err(super::support::bad_input(format!(
-            "limit is at most {LIST_MAX}"
-        )));
-    }
+    muster_api::check_task_limit(params.limit)
+        .map_err(|e| super::support::bad_input(e.to_string()))?;
     Ok(params)
 }
 
@@ -212,7 +208,7 @@ pub(super) async fn search<S: Store + 'static>(
 }
 
 /// The search itself and each hit's task, as [`search`] answers them, all within the store's
-/// deadline for the search ([`muster_store::TRANSACTION_TIMEOUT`] from its start, GitHub #402).
+/// deadline for the search ([`Store::transaction_timeout`] from its start, GitHub #402).
 async fn search_answer<S: Store + 'static>(
     state: &AppState<S>,
     params: &SearchParams,
@@ -221,13 +217,34 @@ async fn search_answer<S: Store + 'static>(
     let search = store.search(
         params.project.as_ref(),
         &params.q,
-        params.limit.unwrap_or(DEFAULT_LIMIT),
+        params
+            .limit
+            .unwrap_or(DEFAULT_LIMIT)
+            .min(muster_api::MAX_TASKS),
     );
-    let hits = searched(search, muster_store::TRANSACTION_TIMEOUT, |id| async move {
-        store.task(&id).await
-    })
+    let hits = searched(
+        search,
+        store.transaction_timeout(),
+        state.metrics(),
+        |id| async move { store.task(&id).await },
+    )
     .await?;
     json(&SearchResults { hits })
+}
+
+fn search_timeout() -> ApiError {
+    ApiError::new(
+        ExitCode::Unreachable,
+        "search timed out. Try fewer or rarer words or specify --project",
+    )
+}
+
+/// Store telemetry already counts a call that reached its own deadline.
+fn search_error(error: StoreError) -> ApiError {
+    match error {
+        StoreError::Unavailable(source) if source.is::<TransactionTimedOut>() => search_timeout(),
+        other => other.into(),
+    }
 }
 
 /// `search` and its hits' tasks ([`hit_views`]), all done within `budget` counted from the
@@ -235,6 +252,7 @@ async fn search_answer<S: Store + 'static>(
 async fn searched<F, Fut>(
     search: impl Future<Output = StoreResult<Vec<SearchHit>>>,
     budget: Duration,
+    metrics: &Metrics,
     read: F,
 ) -> ApiResult<Vec<SearchHitView>>
 where
@@ -242,45 +260,38 @@ where
     Fut: Future<Output = StoreResult<Task>>,
 {
     let until = Instant::now() + budget;
-    hit_views(search.await?, until, read).await
+    let found = search.await.map_err(search_error)?;
+    tokio::time::timeout_at(until, hit_views(found, read))
+        .await
+        .map_err(|_| {
+            metrics.search_reads_timed_out();
+            search_timeout()
+        })?
 }
 
-/// The hits with their tasks, in the store's order: [`HIT_READS_AT_ONCE`] tasks read at a time,
-/// all done by `until`, or the answer is the store's own for a call that ran out of time
-/// (`database unavailable`, 503, exit 6), as when the search itself does.
+/// The hits with their tasks, in the store's order, [`HIT_READS_AT_ONCE`] tasks read at a time.
 ///
 /// Read one by one after the search, each with a deadline of its own, a large `limit` had no
 /// bound: at N4 a search in one project for 500 hits took up to 2.8 s, past the CLI's 2.5 s
 /// attempt.
-async fn hit_views<F, Fut>(
-    found: Vec<SearchHit>,
-    until: Instant,
-    read: F,
-) -> ApiResult<Vec<SearchHitView>>
+async fn hit_views<F, Fut>(found: Vec<SearchHit>, read: F) -> ApiResult<Vec<SearchHitView>>
 where
     F: Fn(TaskId) -> Fut,
     Fut: Future<Output = StoreResult<Task>>,
 {
-    let views = stream::iter(found)
+    stream::iter(found)
         .map(|hit| {
             let task = read(hit.task);
             async move {
                 Ok::<_, ApiError>(SearchHitView {
-                    task: TaskView::from(&task.await?),
+                    task: TaskView::from(&task.await.map_err(search_error)?),
                     matched: hit.matched.into_iter().map(Into::into).collect(),
                 })
             }
         })
         .buffered(HIT_READS_AT_ONCE)
-        .try_collect();
-    tokio::time::timeout_at(until, views)
+        .try_collect()
         .await
-        .unwrap_or_else(|_| {
-            Err(StoreError::Unavailable(Box::new(TransactionTimedOut {
-                after: muster_store::TRANSACTION_TIMEOUT,
-            }))
-            .into())
-        })
 }
 
 /// `GET /v1/tasks/{id}`: the task, its edges in both directions, and its notes and events
@@ -529,6 +540,7 @@ mod hit_tests {
     use muster_store::Missing;
 
     use super::*;
+    use crate::metrics::Counter;
 
     fn hit(n: u32) -> SearchHit {
         SearchHit {
@@ -558,8 +570,7 @@ mod hit_tests {
     async fn hits_keep_the_stores_order_with_a_few_tasks_read_at_once() {
         let found: Vec<SearchHit> = (1..=20).map(hit).collect();
         let (now, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
-        let until = Instant::now() + Duration::from_secs(30);
-        let views = hit_views(found, until, |id| {
+        let views = hit_views(found, |id| {
             let (now, most) = (&now, &most);
             async move {
                 most.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
@@ -579,24 +590,57 @@ mod hit_tests {
     }
 
     #[tokio::test]
-    async fn reads_past_the_searchs_deadline_end_as_the_stores_own_timeout() {
-        let until = Instant::now() + Duration::from_millis(100);
-        let started = std::time::Instant::now();
-        let read = |_| std::future::pending::<StoreResult<Task>>();
+    async fn reads_past_the_search_deadline_count_once_and_suggest_a_narrower_search() {
+        let metrics = Metrics::new();
+        let budget = Duration::from_millis(100);
+        let reads = AtomicUsize::new(0);
+        let read = |_| {
+            reads.fetch_add(1, Ordering::SeqCst);
+            std::future::pending::<StoreResult<Task>>()
+        };
+        let found = async { Ok((1..=3).map(hit).collect()) };
         // Bounded here, so that reads without the deadline fail the test rather than hang it.
         let err = tokio::time::timeout(
             Duration::from_secs(2),
-            hit_views((1..=3).map(hit).collect(), until, read),
+            searched(found, budget, &metrics, read),
         )
         .await
         .expect("it ended at the deadline")
         .unwrap_err();
+        assert_eq!(reads.load(Ordering::SeqCst), 3);
+        assert_eq!(metrics.count(Counter::Deadline("search")), 1);
+        assert_eq!(metrics.count(Counter::Deadline("task")), 0);
         assert_eq!(err.problem().code(), ExitCode::Unreachable);
-        assert!(err.problem().detail().contains("database unavailable"));
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "it ended at the deadline"
+        assert_eq!(err.problem().status(), 503);
+        assert_eq!(
+            err.problem().detail(),
+            "search timed out. Try fewer or rarer words or specify --project"
         );
+    }
+
+    #[tokio::test]
+    async fn a_store_timeout_during_search_or_a_read_gets_the_hint_without_counting_twice() {
+        let metrics = Metrics::new();
+        let budget = Duration::from_secs(1);
+        let timeout = || StoreError::Unavailable(Box::new(TransactionTimedOut { after: budget }));
+        let search = searched(
+            async { Err(timeout()) },
+            budget,
+            &metrics,
+            |id| async move { Ok(task(&id)) },
+        )
+        .await
+        .unwrap_err();
+        let read = searched(async { Ok(vec![hit(1)]) }, budget, &metrics, |_| async {
+            Err(timeout())
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(search, search_timeout());
+        assert_eq!(read, search);
+        // Only the store's own telemetry should count these.
+        assert_eq!(metrics.count(Counter::Deadline("search")), 0);
+        assert_eq!(metrics.count(Counter::Deadline("task")), 0);
     }
 
     /// A search that takes `search` and finds 20 hits, whose tasks take `read` each.
@@ -609,7 +653,7 @@ mod hit_tests {
             tokio::time::sleep(search).await;
             Ok((1..=20).map(hit).collect())
         };
-        searched(found, budget, |id| async move {
+        searched(found, budget, &Metrics::new(), |id| async move {
             tokio::time::sleep(read).await;
             Ok(task(&id))
         })
@@ -642,6 +686,7 @@ mod hit_tests {
         let err = searched(
             async { Err(StoreError::Unavailable("connection refused".into())) },
             Duration::from_secs(30),
+            &Metrics::new(),
             |id| {
                 reads.fetch_add(1, Ordering::SeqCst);
                 async move { Ok(task(&id)) }
@@ -650,13 +695,13 @@ mod hit_tests {
         .await
         .unwrap_err();
         assert_eq!(err.problem().code(), ExitCode::Unreachable);
+        assert_eq!(err.problem().detail(), "database unavailable");
         assert_eq!(reads.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
     async fn a_failed_read_is_the_answer() {
-        let until = Instant::now() + Duration::from_secs(30);
-        let err = hit_views((1..=3).map(hit).collect(), until, |id| async move {
+        let err = hit_views((1..=3).map(hit).collect(), |id| async move {
             if id.to_string() == "uwb-2" {
                 Err(StoreError::NotFound(Missing::Task(id)))
             } else {

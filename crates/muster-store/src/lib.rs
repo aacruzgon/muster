@@ -24,8 +24,9 @@ mod write;
 mod test_runtime;
 
 pub use surreal::{
-    ClockReading, ConnectOptions, Connection, Credentials, Password, RetryPolicy, SERVER_MACHINE,
-    SessionPolicy, SignInRejected, SurrealStore, TRANSACTION_TIMEOUT, TransactionTimedOut, migrate,
+    ClockReading, ConnectOptions, Connection, Credentials, EXPORT_TIMEOUT, Password, RetryPolicy,
+    SERVER_MACHINE, SessionPolicy, SignInRejected, SurrealStore, TRANSACTION_TIMEOUT,
+    TransactionTimedOut, migrate,
 };
 
 use core::future::Future;
@@ -300,6 +301,9 @@ pub struct Owing {
     /// The lowest number of its notices whose push is owed. None numbered below it can come to
     /// be owed later: a notice is owed only from its write, numbered above every one before it.
     pub first: NoticeNumber,
+    /// The earliest creation time among its owed notices. After a clock step back this
+    /// can belong to a notice numbered above [`Self::first`].
+    pub oldest: Timestamp,
 }
 
 /// How a push of some notices ended, as [`Store::settle_pushes`] records it.
@@ -422,9 +426,10 @@ pub struct ArchivableEvents {
     pub has_more: bool,
 }
 
-/// Every project, task, edge and note in the store, read in one read-only snapshot
-/// ([`Store::export`]); `musterd` answers it as `application/x-ndjson` lines of
-/// `muster_api::ExportLine`.
+/// Every project, task, edge and note in the store, from one read-only snapshot: an
+/// export's pages ([`Store::export`]) gathered by [`ExportPages::collect`]. `musterd` never
+/// gathers them; it answers each page as `application/x-ndjson` lines of
+/// `muster_api::ExportLine` as it comes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExportSnapshot {
     /// Every project, in key order (`ORDER BY id`).
@@ -434,8 +439,96 @@ pub struct ExportSnapshot {
     /// Every edge across all four link tables, in order of kind, then `from`, then `to`.
     pub links: Vec<Link>,
     /// Every note across all tasks, in task id order, then commit order (`task_rev`,
-    /// `task_seq`, `id`).
+    /// `task_seq`).
     pub notes: Vec<Note>,
+}
+
+/// One page of an export ([`Store::export`]): at most the page size asked for of one kind of
+/// record, except [`ExportPage::Projects`], which holds every project.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExportPage {
+    /// Every project, in key order. Always the first page, sent even when there are none.
+    Projects(Vec<Project>),
+    /// The next tasks, in id order.
+    Tasks(Vec<Task>),
+    /// The next edges, in order of kind, then `from`, then `to`.
+    Links(Vec<Link>),
+    /// The next notes, in task id order, then commit order.
+    Notes(Vec<Note>),
+}
+
+/// How many pages an export holds ready ahead of its reader: with the one being written, a
+/// store's export holds at most three pages in memory, however large the database.
+const EXPORT_PAGES_AHEAD: usize = 2;
+
+/// The pages of one export, in order: the projects, then the tasks, the edges and the notes,
+/// from one read-only snapshot ([`Store::export`]). A page that fails ends the export: it is
+/// the last item.
+///
+/// Dropping it ends the export early: the store stops reading and lets the snapshot go.
+#[derive(Debug)]
+pub struct ExportPages {
+    pages: tokio::sync::mpsc::Receiver<StoreResult<ExportPage>>,
+}
+
+/// The sending side of [`ExportPages`], for a [`Store`] that reads its export page by page.
+#[derive(Debug, Clone)]
+pub struct ExportSender {
+    pages: tokio::sync::mpsc::Sender<StoreResult<ExportPage>>,
+}
+
+impl ExportSender {
+    /// Hands `page` to the reader, waiting while it is two pages behind.
+    /// False when the reader has gone: the export should stop.
+    pub async fn send(&self, page: StoreResult<ExportPage>) -> bool {
+        self.pages.send(page).await.is_ok()
+    }
+}
+
+impl ExportPages {
+    /// A reader and its sender, holding at most two pages between them.
+    pub fn channel() -> (ExportSender, Self) {
+        let (tx, rx) = tokio::sync::mpsc::channel(EXPORT_PAGES_AHEAD);
+        (ExportSender { pages: tx }, Self { pages: rx })
+    }
+
+    /// An export whose pages are all read already: a store that holds its data in memory.
+    pub fn ready(pages: Vec<StoreResult<ExportPage>>) -> Self {
+        let (tx, rx) = tokio::sync::mpsc::channel(pages.len().max(1));
+        for page in pages {
+            // The channel has room for every page, and its reader is `rx`, held here.
+            let _ = tx.try_send(page);
+        }
+        Self { pages: rx }
+    }
+
+    /// The next page, or `None` once the export has ended.
+    pub async fn next(&mut self) -> Option<StoreResult<ExportPage>> {
+        self.pages.recv().await
+    }
+
+    /// Every page, gathered into one [`ExportSnapshot`]: for tests and small stores, since it
+    /// holds the whole export in memory.
+    ///
+    /// # Errors
+    /// The first page that failed.
+    pub async fn collect(mut self) -> StoreResult<ExportSnapshot> {
+        let mut snapshot = ExportSnapshot {
+            projects: Vec::new(),
+            tasks: Vec::new(),
+            links: Vec::new(),
+            notes: Vec::new(),
+        };
+        while let Some(page) = self.next().await {
+            match page? {
+                ExportPage::Projects(p) => snapshot.projects.extend(p),
+                ExportPage::Tasks(t) => snapshot.tasks.extend(t),
+                ExportPage::Links(l) => snapshot.links.extend(l),
+                ExportPage::Notes(n) => snapshot.notes.extend(n),
+            }
+        }
+        Ok(snapshot)
+    }
 }
 
 /// The schema version: the newest migration applied.
@@ -806,6 +899,12 @@ pub struct NotImplemented {
 /// Implementations write these methods as `async fn` (docs/development/rust-style.md,
 /// rule 15).
 pub trait Store: Send + Sync {
+    /// How long a call may take, including retries. A search shares this budget
+    /// with the reads of the tasks it finds.
+    fn transaction_timeout(&self) -> core::time::Duration {
+        TRANSACTION_TIMEOUT
+    }
+
     /// Compares live database definitions against this binary's schema.
     ///
     /// Stores without live database definitions return `None`.
@@ -897,9 +996,13 @@ pub trait Store: Send + Sync {
     fn show(&self, id: &TaskId) -> impl Future<Output = StoreResult<TaskSnapshot>> + Send;
     /// Every project, task, edge and note in the store, read in **one read-only
     /// transaction**, so they are one consistent snapshot for `GET /v1/export` and
-    /// `muster export` (roadmap B1). A record that doesn't decode or breaks a core
-    /// invariant fails the whole call, as for [`Store::tasks`] and [`Store::projects`].
-    fn export(&self) -> impl Future<Output = StoreResult<ExportSnapshot>> + Send;
+    /// `muster export` (roadmap B1), and handed out in pages of at most `page` records as
+    /// they are read ([`ExportPages`]), so memory is bounded by a few pages, not the
+    /// database. A record that doesn't decode or breaks a core invariant fails the export,
+    /// as for [`Store::tasks`] and [`Store::projects`]: its error is the last page.
+    ///
+    /// Called from within a Tokio runtime: a store may read on a task of its own.
+    fn export(&self, page: NonZeroU32) -> ExportPages;
     /// The archive's selection (roadmap B3; docs/backup-and-recovery.md, "Event
     /// retention"): at most `limit` of the oldest events older than
     /// [`event_archive_cutoff`]`(now)`, `now` being `musterd`'s clock, by `at`, then id,
@@ -1324,7 +1427,8 @@ pub trait Store: Send + Sync {
     /// Deletes notices created before `before` (30 days ago: [`NOTICE_RETENTION`]); returns
     /// how many. The reaper's cleanup alone calls it (docs/notices.md, "The inbox").
     fn purge_notices(&self, before: Timestamp) -> impl Future<Output = StoreResult<u64>> + Send;
-    /// The agents that owe a push, each once, in id order, each with its first owed notice:
+    /// The agents that owe a push, each once, in id order, with the lowest number and
+    /// earliest creation time of their owed notices:
     /// the recipients of the notices whose push is still owed, which the notifier's sweep
     /// retries (docs/notices.md, "Delivery guarantees"). One read of the owed notices alone,
     /// however many notices the inboxes hold. A notice is owed from its write, when its

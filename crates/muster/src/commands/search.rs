@@ -15,7 +15,7 @@ use crate::error::CliError;
 /// Runs the command.
 ///
 /// # Errors
-/// What the request fails with.
+/// Exit 1 for a limit over 500, or what the request fails with.
 pub fn run(ctx: &Context, args: &SearchArgs) -> Result<(), CliError> {
     shared::with_process(ctx, |host| execute(ctx, args, host))
 }
@@ -25,6 +25,8 @@ pub(super) fn execute(
     args: &SearchArgs,
     host: &mut Host<'_>,
 ) -> Result<(), CliError> {
+    muster_api::check_task_limit(Some(args.limit))
+        .map_err(|e| CliError::command(muster_core::ExitCode::BadInput, e))?;
     let mut query = vec![
         ("q", args.text.as_str().to_owned()),
         ("limit", args.limit.to_string()),
@@ -40,8 +42,9 @@ pub(super) fn execute(
 
 #[cfg(test)]
 mod tests {
+    use clap::Parser as _;
     use muster_api::SearchResults;
-    use muster_core::SearchField;
+    use muster_core::{ExitCode, SearchField};
 
     use crate::commands::shared::testing::{Env, Rig};
 
@@ -121,6 +124,55 @@ mod tests {
         // parsed: the contract golden `errors/1-search-no-word` has it.
         let out = rig().run(&["--project", "uwb", "search", "relay ?!"]);
         assert_eq!(out.out().lines().count(), 2);
+    }
+
+    #[test]
+    fn search_accepts_500_and_refuses_more_just_like_list() {
+        let rig = rig();
+        let most = rig.run(&["--project", "uwb", "search", "relay", "--limit", "500"]);
+        assert_eq!(most.out().lines().count(), 2);
+        let rig = Rig::behind_proxy();
+        let over = rig.run(&["--json", "search", "relay", "--limit", "501"]);
+        assert_eq!(over.code(), ExitCode::BadInput);
+        assert_eq!(over.problem().detail(), "limit is at most 500");
+        assert_eq!(rig.proxy().connections(), 0);
+        assert_eq!(
+            over.problem(),
+            rig.run(&["--json", "list", "--limit", "501"]).problem()
+        );
+    }
+
+    #[test]
+    fn every_spelling_of_a_limit_over_500_is_refused_as_list_refuses_it() {
+        let rig = Rig::behind_proxy();
+        for limit in [
+            "--limit=501",
+            "--limit=+501",
+            "--limit=0501",
+            "--limit=4294967295",
+        ] {
+            let before = rig.proxy().connections();
+            let over = rig.run(&["search", "relay", limit]);
+            assert_eq!(over.code(), ExitCode::BadInput, "{limit}");
+            assert_eq!(rig.proxy().connections(), before, "{limit}");
+            assert_eq!(
+                over.problem(),
+                rig.run(&["list", limit]).problem(),
+                "{limit}"
+            );
+        }
+        // Neither command line takes a limit that isn't a positive u32.
+        for limit in ["--limit=0", "--limit=4294967296", "--limit=-1"] {
+            for command in ["search relay", "list"] {
+                let words = std::iter::once("muster")
+                    .chain(command.split(' '))
+                    .chain([limit]);
+                assert!(
+                    crate::cli::Cli::try_parse_from(words).is_err(),
+                    "{command} {limit}"
+                );
+            }
+        }
     }
 
     #[test]
