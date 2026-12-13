@@ -364,17 +364,16 @@ async fn ranked(
 }
 
 /// The words to search `text` for: split at whitespace, each word's punctuation dropped, a word
-/// left with no letter or digit dropped, and a word the analyzer reads as an earlier one, such
-/// as `Relays` after `relay`, counted once. In the order of their terms, so that a query's words
-/// in any order sum their scores alike.
+/// left with no term dropped (no letter or digit, or only stopwords, such as `the`), and a word
+/// the analyzer reads as an earlier one, such as `Relays` after `relay`, counted once. In the
+/// order of their terms, so that a query's words in any order sum their scores alike.
 ///
-/// The punctuation goes as the `words` analyzer's tokenizers would split it off: `blank` and
-/// `class` make a term of each run of letters, of digits and of ASCII punctuation, and drop
-/// whitespace and every other character, so each character that is neither a letter nor a digit
-/// becomes a space. What the analyzer then reads is the word's terms without its punctuation
-/// terms, so `fail?` asks for `fail`, and `p0-2` for `p`, `0` and `2`, all in one field (the
-/// store's rule, as in the in-memory store: a punctuation term would match only text with the
-/// same punctuation in the same field).
+/// The punctuation goes as the `words` analyzer's function drops it (`0009_stopwords`): each
+/// character that is neither a letter nor a digit becomes a space, so `fail?` asks for `fail`,
+/// and `p0-2` for `p`, `0` and `2`, all in one field. A word is split here, at whitespace, before
+/// the analyzer reads it, because each word must match as a whole in one field. The analyzer
+/// gives a stopword no term ([`muster_core::STOPWORDS`]), so `restart the relay` asks for
+/// `restart` and `relay`; `SearchText` refuses text of stopwords alone, so a word is left.
 async fn words(tx: &Tx, text: &SearchText) -> Result<Vec<String>, Fail> {
     let split: Vec<String> = text
         .as_str()

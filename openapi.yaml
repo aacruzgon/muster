@@ -615,8 +615,9 @@ paths:
         in: query
         description: |-
           The words to find in titles, bodies and notes: a task matches only when every
-          word appears somewhere in it, in any combination of those fields. Empty or
-          blank text is refused (exit 1).
+          word appears somewhere in it, in any combination of those fields. Stopwords
+          such as `the` and `in` are ignored. Empty or blank text, text with no letter or
+          digit, and text of stopwords alone are refused (exit 1).
         required: true
         schema:
           type: string

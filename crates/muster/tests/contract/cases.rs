@@ -310,6 +310,10 @@ cases! {
         r.add_project("uwb");
         r.run(&["--json", "--project", "uwb", "search", "?!"])
     }
+    error_bad_input_search_only_stopwords: "errors/1-search-only-stopwords", "problem", 1, |r| {
+        r.add_project("uwb");
+        r.run(&["--json", "--project", "uwb", "search", "in the"])
+    }
     error_bad_input_command_line: "errors/1-command-line", "problem", 1, |r| {
         r.run(&["--json", "show"])
     }

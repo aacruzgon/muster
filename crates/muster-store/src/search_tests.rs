@@ -235,7 +235,7 @@ const PROJECTS: [&str; 6] = ["a", "a-b", "ab", "b", "p10", "p2"];
 const TASKS_PER_PROJECT: u32 = 24;
 
 /// Words with stems in common (`relay`, `relays`, `Relaying`), a word the analyzer splits
-/// (`p0-2`) and one with punctuation (`fail?`), and plain words.
+/// (`p0-2`), one with punctuation (`fail?`), a stopword (`the`) and plain words.
 const VOCABULARY: [&str; 14] = [
     "relay", "relays", "Relaying", "outage", "radio", "anchor", "p0-2", "fail?", "uwb", "power",
     "the", "log", "x", "2",
@@ -385,6 +385,9 @@ fn queries() -> Vec<String> {
     );
     // A long query: every word thirty times over, then one more.
     queries.push(format!("{} uwb", vec![VOCABULARY.join(" "); 30].join(" ")));
+    // A stopword alone (`the`, `THE`) is no search text: `SearchText` refuses it, and the
+    // corpus keeps it to show that a stopword among other words is dropped.
+    queries.retain(|q| SearchText::new(q.as_str()).is_ok());
     queries
 }
 
@@ -593,7 +596,7 @@ fn a_search_reads_each_field_through_its_index_one_response_at_a_time() {
         // own: the analysis, then six responses, one per word and field, each read and folded
         // before the next. Each statement's bound is the time left of the call's one deadline,
         // not a whole deadline of its own: the six share it.
-        let text = SearchText::new("relay the").unwrap();
+        let text = SearchText::new("relay radio").unwrap();
         let (hits, responses, bounds) = RESPONSES
             .scope(RefCell::new(Vec::new()), async {
                 BOUNDS

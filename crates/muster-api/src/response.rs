@@ -86,8 +86,9 @@ pub struct ListParams {
 #[into_params(parameter_in = Query)]
 pub struct SearchParams {
     /// The words to find in titles, bodies and notes: a task matches only when every
-    /// word appears somewhere in it, in any combination of those fields. Empty or
-    /// blank text is refused (exit 1).
+    /// word appears somewhere in it, in any combination of those fields. Stopwords
+    /// such as `the` and `in` are ignored. Empty or blank text, text with no letter or
+    /// digit, and text of stopwords alone are refused (exit 1).
     #[param(value_type = String, min_length = 1)]
     pub q: SearchText,
     /// One project, or every project.

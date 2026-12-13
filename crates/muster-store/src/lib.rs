@@ -949,12 +949,13 @@ pub trait Store: Send + Sync {
     /// are split at whitespace, a repeated word counts once, and the order of the words
     /// doesn't matter. Each hit says where its words matched ([`SearchHit::matched`]).
     ///
-    /// `text` has at least one letter or digit ([`SearchText`]), so there is always a
-    /// word to look for. Punctuation is dropped by the store, as the `words` analyzer's
-    /// tokenizers split it off (they would keep an ASCII run, such as `?!`, as a term of its
-    /// own, so this is the store's rule): a word of only punctuation among real words is
+    /// `text` has at least one letter or digit and a word that is no stopword
+    /// ([`SearchText`]), so there is always a word to look for. Punctuation is dropped, as
+    /// the `words` analyzer drops it: a word of only punctuation among real words is
     /// dropped, so `relay ?!` searches for `relay` alone, and a word's own punctuation too,
     /// so `fail?` finds "The relay fails". Punctuation never makes a task fail to match.
+    /// Stopwords ([`muster_core::STOPWORDS`], such as `the` and `in`) are neither indexed
+    /// nor looked for, so `restart the relay` searches for `restart` and `relay`.
     ///
     /// Hits are ranked by their summed BM25 score (`search::score`), highest first:
     /// for each word, the scores of its title, its body and its best-scoring note,

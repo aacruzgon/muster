@@ -1173,12 +1173,13 @@ fn claim_one(tx: &mut Tx<'_>, id: &TaskId, lease: Lease) -> StoreResult<ClaimGra
     }
 }
 
-/// The words of `text`, lowercased, with a plural `s` dropped: a stand-in for the
-/// SurrealDB analyzer (`blank` and `class` tokenizers, `lowercase`, `snowball(english)`)
-/// that gets the common cases right.
+/// The words of `text`, lowercased, with a plural `s` dropped and stopwords left out
+/// ([`muster_core::STOPWORDS`]): a stand-in for the SurrealDB analyzer (`fn::search_words`,
+/// the `blank` and `class` tokenizers, `lowercase`, `snowball(english)`) that gets the common
+/// cases right.
 fn terms(text: &str) -> Vec<String> {
     text.split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
+        .filter(|w| !w.is_empty() && !muster_core::is_stopword(w))
         .map(|w| {
             let w = w.to_lowercase();
             match w.strip_suffix('s') {
@@ -1199,8 +1200,8 @@ fn widen(n: usize) -> u64 {
 }
 
 /// The query's words: split at whitespace, each into its terms, a repeated word once.
-/// A word with no term in it (punctuation alone) is dropped, which is the store's rule;
-/// [`SearchText`] guarantees that some word is left.
+/// A word with no term in it (punctuation or a stopword alone) is dropped, which is the
+/// store's rule; [`SearchText`] guarantees that some word is left.
 fn words(text: &str) -> Vec<Vec<String>> {
     text.split_whitespace()
         .map(terms)
