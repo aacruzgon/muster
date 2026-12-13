@@ -68,6 +68,10 @@ const SEED_CANDIDATES: &str = "
         RELATE $epic->parent_of->$parented;
         RELATE $blocker->blocks->$blocked;
         RELATE $closed_blocker->blocks->$blocked;
+        -- An open task with both, so each status's page has graph fields to read.
+        LET $open_child = type::record('task', [$name, 45]);
+        RELATE $epic->parent_of->$open_child;
+        RELATE $blocker->blocks->$open_child;
     };
 ";
 
@@ -351,7 +355,9 @@ fn project_candidate_pages_match_the_status_in_queries() {
 
 /// Across every project, `ready` and `claim --next` answer the pages the sorted read of every
 /// live task answered, at every offset, with each label filter: the merge of each status's
-/// first `$upto` loses no row and keeps the order (GitHub #102).
+/// first `$upto` loses no row and keeps the order (GitHub #102). The sorted read computes each
+/// row's graph fields itself, so this also checks that the outer `SELECT`'s are the same
+/// (GitHub #345).
 #[test]
 fn everywhere_candidate_pages_match_the_sorted_read() {
     run(|| async {
@@ -383,18 +389,32 @@ fn everywhere_candidate_pages_match_the_sorted_read() {
             for labels in [&[][..], &["x"], &["y"], &["x", "y"]] {
                 let labels: Vec<_> = labels.iter().map(ToString::to_string).collect();
                 let mut seen = 0;
-                // Every page of three to past the end, as the store's loop reads them.
-                for start in (0..=live).step_by(3) {
+                let mut rows: Vec<Json> = Vec::new();
+                // A page of three at every offset to past the end.
+                for start in 0..=live {
                     let page = |sql| candidate_page(sql, &project, now, &labels, start);
                     let actual = select_rows(&conn, page(sql)).await;
                     let expected = select_rows(&conn, page(old_sql)).await;
                     assert_eq!(actual, expected, "{name}, labels {labels:?}, START {start}");
-                    seen += expected.len();
+                    if start % 3 == 0 {
+                        seen += expected.len();
+                        rows.extend(expected);
+                    }
                 }
                 // Three projects of twenty live tasks, less each one's epic, and for `ready`
                 // less the one deferred past now too.
                 if labels.is_empty() {
                     assert_eq!(i64::try_from(seen).unwrap(), live - 3, "{name}");
+                    // The graph fields compared are not all empty, in either status.
+                    for status in ["open", "in_progress"] {
+                        for field in ["blocker_statuses", "parent_defer"] {
+                            assert!(
+                                rows.iter().any(|row| row["status"] == status
+                                    && row[field].as_array().is_some_and(|a| !a.is_empty())),
+                                "{name}: no {status} row with {field}"
+                            );
+                        }
+                    }
                 } else {
                     assert!(seen > 0, "{name}, labels {labels:?}");
                 }
@@ -406,6 +426,8 @@ fn everywhere_candidate_pages_match_the_sorted_read() {
 /// Each status page of the everywhere queries reads `task_status_first`'s prefix for its status
 /// in the index's order and stops at `$upto`: a `Limit` over a `Filter` over the `IndexScan`,
 /// with no `Sort`, which would read and sort every live task of the status first (GitHub #102).
+/// The graph fields are projected once, above the merge's `LIMIT $page START $start`, so they are
+/// read for the page's rows and not for each status page's `$upto` (GitHub #345).
 #[test]
 fn everywhere_status_pages_are_read_in_index_order() {
     run(|| async {
@@ -439,6 +461,31 @@ fn everywhere_status_pages_are_read_in_index_order() {
             );
             let scan = plan.lines().last().unwrap_or_default();
             assert!(scan.contains(access[0]), "{name}:\n{plan}");
+        }
+        for (name, sql) in [
+            ("ready everywhere", READY_EVERYWHERE),
+            ("claim everywhere", CANDIDATES_EVERYWHERE),
+        ] {
+            let plan = conn
+                .explain(candidate_page(sql, &project, now, &["x".to_owned()], 6))
+                .await;
+            let mut lines = plan.lines();
+            let top = lines.next().unwrap_or_default();
+            let under = lines.next().unwrap_or_default().trim_start();
+            assert!(
+                top.starts_with("SelectProject ") && top.contains("blocker_statuses, parent_defer"),
+                "{name}:\n{plan}"
+            );
+            assert!(
+                under.starts_with("Limit ") && under.contains("offset: $start"),
+                "{name}:\n{plan}"
+            );
+            assert_eq!(
+                plan.matches("blocker_statuses").count(),
+                1,
+                "{name}:\n{plan}"
+            );
+            assert_eq!(plan.matches("parent_defer").count(), 1, "{name}:\n{plan}");
         }
     });
 }

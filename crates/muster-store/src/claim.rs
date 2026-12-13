@@ -80,13 +80,13 @@ pub(super) const CANDIDATES_IN_PROJECT: &str = "SELECT *, record::id(id) AS key,
 /// Across every project, each live status is read on its own in `task_status_first`'s order and
 /// the two are merged, as `ready` reads them (`READY_EVERYWHERE` in `read.rs`, which says why
 /// they are two `FROM` targets and not an array function's arguments), so a page reads
-/// `$upto = $start + $page` rows of each status, not every live task (GitHub #102).
-pub(super) const CANDIDATES_EVERYWHERE: &str = "SELECT * FROM (SELECT *, \
-    record::id(id) AS key, \
-    <-blocks<-task.status AS blocker_statuses, <-parent_of<-task.defer_until AS parent_defer \
+/// `$upto = $start + $page` rows of each status, not every live task (GitHub #102), and reads the
+/// graph fields for the page's rows only (GitHub #345).
+pub(super) const CANDIDATES_EVERYWHERE: &str = "SELECT *, \
+    id<-blocks<-task.status AS blocker_statuses, \
+    id<-parent_of<-task.defer_until AS parent_defer FROM (SELECT *, record::id(id) AS key \
     FROM task WHERE status = 'open' AND kind != 'epic' AND labels CONTAINSALL $labels \
-    ORDER BY priority, created_at, id LIMIT $upto), (SELECT *, record::id(id) AS key, \
-    <-blocks<-task.status AS blocker_statuses, <-parent_of<-task.defer_until AS parent_defer \
+    ORDER BY priority, created_at, id LIMIT $upto), (SELECT *, record::id(id) AS key \
     FROM task WHERE status = 'in_progress' AND kind != 'epic' AND labels CONTAINSALL $labels \
     ORDER BY priority, created_at, id LIMIT $upto) \
     ORDER BY priority, created_at, id LIMIT $page START $start";

@@ -128,12 +128,14 @@ const READY_IN_PROJECT: &str = "SELECT *, record::id(id) AS key, \
 // holds, so a merge of more than about 18,700 rows failed
 // (`everywhere_pages_read_past_the_array_function_cap`). `status_index_tests.rs` checks each
 // status page's plan.
-const READY_EVERYWHERE: &str = "SELECT * FROM (SELECT *, record::id(id) AS key, \
-    <-blocks<-task.status AS blocker_statuses, <-parent_of<-task.defer_until AS parent_defer \
+// The graph fields are the outer `SELECT`'s, which 4.0.1 projects above its `LIMIT`, so they are
+// read for the page's rows only. Inside the status pages they were read for every one of the
+// `$upto` rows of each status, so a page further in cost more (GitHub #345).
+const READY_EVERYWHERE: &str = "SELECT *, id<-blocks<-task.status AS blocker_statuses, \
+    id<-parent_of<-task.defer_until AS parent_defer FROM (SELECT *, record::id(id) AS key \
     FROM task WHERE status = 'open' AND kind != 'epic' AND labels CONTAINSALL $labels \
     AND (defer_until = NONE OR defer_until <= $now) \
-    ORDER BY priority, created_at, id LIMIT $upto), (SELECT *, record::id(id) AS key, \
-    <-blocks<-task.status AS blocker_statuses, <-parent_of<-task.defer_until AS parent_defer \
+    ORDER BY priority, created_at, id LIMIT $upto), (SELECT *, record::id(id) AS key \
     FROM task WHERE status = 'in_progress' AND kind != 'epic' AND labels CONTAINSALL $labels \
     AND (defer_until = NONE OR defer_until <= $now) \
     ORDER BY priority, created_at, id LIMIT $upto) \
