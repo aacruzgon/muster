@@ -1,6 +1,7 @@
 //! Tasks: the lists and searches, one task with its history, and creating and editing one.
 
 use core::num::NonZeroU32;
+use core::time::Duration;
 
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -9,8 +10,9 @@ use muster_api::{
     CreateTaskBody, EditTaskBody, HistoryView, LinkView, ListParams, NoteView, ReadyParams,
     SearchHitView, SearchParams, SearchResults, ShowParams, TaskDetail, TaskList, TaskView,
 };
-use muster_core::Task;
+use muster_core::{ExitCode, Task};
 use muster_store::{EditGuard, NewTask, ReadyQuery, Store, TaskFilter, TaskPatch};
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 use super::support::{Query, Seen, TaskPath, Write, json, reply, stored, task_view};
 use crate::AppState;
@@ -22,6 +24,56 @@ const DEFAULT_LIMIT: NonZeroU32 = NonZeroU32::new(20).unwrap();
 /// may ask for: a larger `limit` is refused, never cut down.
 const LIST_DEFAULT: NonZeroU32 = NonZeroU32::new(100).unwrap();
 const LIST_MAX: NonZeroU32 = NonZeroU32::new(500).unwrap();
+
+/// How many searches across every project `musterd` runs at once.
+const ACROSS_AT_ONCE: usize = 2;
+/// How long a search across every project waits for its turn before it is answered busy: the
+/// store's own deadline for the search itself.
+const ACROSS_WAIT: Duration = muster_store::TRANSACTION_TIMEOUT;
+
+/// The cap on searches across every project at once (GitHub #151).
+///
+/// Such a search holds what the store has sent of every project's hits until it answers or its
+/// deadline drops it, which at N4's scale is tens of MiB each: 8 at once took `musterd` to
+/// 580 MiB ([Operations](../../../../docs/operations.md#surrealdb-at-n4s-scale)). So at most
+/// [`ACROSS_AT_ONCE`] run, and another waits for a turn up to [`ACROSS_WAIT`], then is answered
+/// busy (503, exit 5, with `Retry-After`). A search in one project is never held here: it costs
+/// `musterd` little.
+#[derive(Debug)]
+pub(crate) struct SearchGate {
+    across: Semaphore,
+    wait: Duration,
+}
+
+impl Default for SearchGate {
+    fn default() -> Self {
+        Self::new(ACROSS_AT_ONCE, ACROSS_WAIT)
+    }
+}
+
+impl SearchGate {
+    /// A gate that lets `at_once` searches across every project run, and has another wait up to
+    /// `wait` for its turn.
+    pub(crate) fn new(at_once: usize, wait: Duration) -> Self {
+        Self {
+            across: Semaphore::new(at_once),
+            wait,
+        }
+    }
+
+    /// A turn for a search across every project, held until the permit is dropped; busy if none
+    /// comes free within the wait.
+    pub(crate) async fn across(&self) -> ApiResult<SemaphorePermit<'_>> {
+        match tokio::time::timeout(self.wait, self.across.acquire()).await {
+            Ok(Ok(turn)) => Ok(turn),
+            // The semaphore is never closed, so only the wait can run out.
+            Ok(Err(_)) | Err(_) => Err(ApiError::new(
+                ExitCode::Busy,
+                "too many searches across every project at once: try again, or name a project",
+            )),
+        }
+    }
+}
 
 fn views(tasks: &[Task]) -> Vec<TaskView> {
     tasks.iter().map(TaskView::from).collect()
@@ -124,13 +176,18 @@ pub(super) async fn list<S: Store + 'static>(
     })
 }
 
-/// `GET /v1/search`: one hit per task, as the store ranks them.
+/// `GET /v1/search`: one hit per task, as the store ranks them. A search across every project
+/// takes a turn from [`SearchGate`] first, and holds it until its answer is made.
 pub(super) async fn search<S: Store + 'static>(
     State(state): State<AppState<S>>,
     _: Seen,
     query: Query,
 ) -> ApiResult<Response> {
     let params = search_params(query)?;
+    let _turn = match params.project {
+        Some(_) => None,
+        None => Some(state.searches().across().await?),
+    };
     let found = state
         .store()
         .search(
@@ -234,4 +291,36 @@ pub(super) async fn edit<S: Store + 'static>(
         .edit_task(&ctx, &id, patch, guard, &respond)
         .await?;
     Ok(reply(written, &respond))
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::*;
+
+    const SHORT: Duration = Duration::from_millis(50);
+
+    #[tokio::test]
+    async fn a_search_past_the_cap_waits_for_a_turn_then_is_busy() {
+        let gate = SearchGate::new(2, SHORT);
+        let first = gate.across().await.unwrap();
+        let _second = gate.across().await.unwrap();
+        let started = std::time::Instant::now();
+        let refused = gate.across().await.unwrap_err();
+        assert_eq!(refused.problem().code(), ExitCode::Busy);
+        assert!(started.elapsed() >= SHORT, "it waited for a turn first");
+        // A turn given back lets the next one in.
+        drop(first);
+        drop(gate.across().await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_waiting_search_runs_when_a_turn_comes_free_within_the_wait() {
+        let gate = SearchGate::new(1, Duration::from_secs(5));
+        let first = gate.across().await.unwrap();
+        let (turn, ()) = tokio::join!(gate.across(), async {
+            tokio::time::sleep(SHORT).await;
+            drop(first);
+        });
+        drop(turn.unwrap());
+    }
 }

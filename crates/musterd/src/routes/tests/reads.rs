@@ -125,6 +125,23 @@ async fn search_refuses_blank_or_wordless_text_and_a_missing_project() {
 }
 
 #[tokio::test]
+async fn searches_across_every_project_past_the_cap_are_busy_but_one_project_is_not_held() {
+    let app = App::new();
+    app.project().await;
+    app.task("Calibrate the antenna").await;
+    // Every turn taken, as by two searches across every project still running (#151).
+    let gate = app.state.searches();
+    let (_one, _two) = (gate.across().await.unwrap(), gate.across().await.unwrap());
+    let found = app.get("/search?q=antenna&project=uwb").await;
+    found.expect(StatusCode::OK);
+    assert_eq!(found.json()["hits"].as_array().unwrap().len(), 1);
+    let busy = app.get("/search?q=antenna").await;
+    busy.expect_problem(ExitCode::Busy);
+    assert_eq!(busy.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(busy.headers.contains_key("retry-after"));
+}
+
+#[tokio::test]
 async fn a_punctuation_word_among_real_words_is_dropped_by_the_search() {
     let app = App::new();
     app.project().await;
