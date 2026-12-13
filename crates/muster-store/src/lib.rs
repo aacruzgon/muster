@@ -465,7 +465,7 @@ pub struct ExportSender {
 }
 
 impl ExportSender {
-    /// Hands `page` to the reader, waiting while it is [`EXPORT_PAGES_AHEAD`] pages behind.
+    /// Hands `page` to the reader, waiting while it is two pages behind.
     /// False when the reader has gone: the export should stop.
     pub async fn send(&self, page: StoreResult<ExportPage>) -> bool {
         self.pages.send(page).await.is_ok()
@@ -473,7 +473,7 @@ impl ExportSender {
 }
 
 impl ExportPages {
-    /// A reader and its sender, holding at most [`EXPORT_PAGES_AHEAD`] pages between them.
+    /// A reader and its sender, holding at most two pages between them.
     pub fn channel() -> (ExportSender, Self) {
         let (tx, rx) = tokio::sync::mpsc::channel(EXPORT_PAGES_AHEAD);
         (ExportSender { pages: tx }, Self { pages: rx })

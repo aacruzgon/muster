@@ -26,7 +26,7 @@
 //!   body is a `muster_api::Problem`; its code is the exit code.
 //! - **A streamed answer is read as it comes** ([`Client::stream_ndjson`], `muster export`):
 //!   its request is retried as any other until the answer's headers arrive, then its body
-//!   is given [`STREAMED_BODY`] and never retried, since its lines are already passed on. An
+//!   is given 6 minutes and never retried, since its lines are already passed on. An
 //!   answer that breaks off is [`ClientError::Broken`] (exit 6), never a whole one.
 
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -267,7 +267,7 @@ impl Client {
     /// body hands over nothing.
     ///
     /// The request is retried as any other until the answer's headers arrive; then the body
-    /// has [`STREAMED_BODY`] and is never retried, since `each` has seen its first lines.
+    /// has 6 minutes and is never retried, since `each` has seen its first lines.
     ///
     /// # Errors
     /// [`NdjsonError::Client`]: a problem from the server, no answer before the deadline, an
