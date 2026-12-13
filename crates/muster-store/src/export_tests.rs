@@ -208,6 +208,21 @@ fn export_pages_are_ordered_index_and_range_scans() {
     });
 }
 
+/// 4.0.1 reads these indexes in order with or without an `ORDER BY`, with one plan either way,
+/// so neither the plan test nor the rows can see the clause go: the statements' text pins it
+/// (GitHub #421).
+#[test]
+fn export_index_pages_name_their_order() {
+    for (sql, _, _) in INDEX_PAGES {
+        let order = if sql == NOTE_PAGE {
+            " ORDER BY task, task_rev, task_seq LIMIT "
+        } else {
+            " ORDER BY in, out LIMIT "
+        };
+        assert!(sql.contains(order), "{sql}");
+    }
+}
+
 fn rsp<T>(_: &T) -> StoredResponse {
     StoredResponse {
         status: 200,
