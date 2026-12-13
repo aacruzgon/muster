@@ -4328,13 +4328,50 @@ def qualified(name):
     return name if ":" in name and (h == me or h in hosts) else "%s:%s" % (me, name)
 
 
+UID_MAP = "/proc/self/uid_map"
+
+
+def root_hidden(uid_map=None):
+    """Whether the files root owns show here as another owner: this process runs in a user
+    namespace that doesn't map root to uid 0, as systemd's user manager makes for a user unit
+    with ProtectSystem= or ProtectHome= (musterd's on the PC, whose `rex` push runs `rex-agent
+    tell`). Its uid_map is then `1000 1000 1`, and root's files show as the overflow uid. False
+    with no such file (macOS), or with root mapped to uid 0."""
+    try:
+        with open(uid_map or UID_MAP) as f:
+            rows = [line.split() for line in f]
+    except OSError:
+        return False
+    for row in rows:
+        try:
+            inside, outside, count = (int(x) for x in row)
+        except ValueError:
+            continue
+        if inside == 0 and outside == 0 and count > 0:
+            return False
+    return True
+
+
+def ssh_config_args():
+    """`-F <config>` where root's files are hidden, else nothing. There ssh refuses every
+    file /etc/ssh/ssh_config includes (ssh_config.d/*.conf), which root owns ("Bad owner or
+    permissions"; it checks included files, not ssh_config itself), so every SSH call failed:
+    musterd's `rex` push to the other host's agents never arrived (GitHub #354). With -F ssh
+    reads only the user's own config (~/.ssh/config, or none), which it accepts."""
+    if not root_hidden():
+        return []
+    own = os.path.expanduser("~/.ssh/config")
+    return ["-F", own if os.path.isfile(own) else "/dev/null"]
+
+
 def ssh_argv(host, args, connect_timeout=6):
     _, hosts = hosts_config()
     if host not in hosts:
         die("unknown host %r: add it to %s" % (host, hosts_file()))
     cmd = "%s exec rex-agent %s" % (REMOTE_PATH, " ".join(shlex.quote(x) for x in args))
-    return ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=%d" % connect_timeout,
-            hosts[host]["ssh"], cmd]
+    return (["ssh"] + ssh_config_args() +
+            ["-o", "BatchMode=yes", "-o", "ConnectTimeout=%d" % connect_timeout,
+             hosts[host]["ssh"], cmd])
 
 
 def remote(host, args, stdin=None, timeout=60, connect_timeout=6):

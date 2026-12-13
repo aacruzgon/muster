@@ -8,11 +8,12 @@
 //! inbox. A webhook answer of 429 from a provider format pauses that webhook's name for the
 //! time the provider asks ([`Pauses`]); a batch the pause skips is counted `paused` and
 //! logged once. Logs name a webhook as `webhook:<name>` and never hold its URL, its secret or
-//! the provider's answer (docs/security.md, "Webhook destinations").
+//! the provider's answer (docs/security.md, "Webhook destinations"). A failed `rex` push's log
+//! says why, from `rex-agent`'s standard error ([`rex_failure`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use hmac::{Hmac, KeyInit, Mac};
@@ -359,6 +360,55 @@ pub fn retry_delay(retry_after: Option<&str>, discord_body: Option<&[u8]>) -> Du
     }
 }
 
+// ---- Why a rex push failed ---------------------------------------------------------
+
+/// How long a failed `rex` push waits past `rex-agent`'s exit for the rest of its standard
+/// error.
+pub const STDERR_GRACE: Duration = Duration::from_secs(1);
+
+/// The most of `rex-agent`'s standard error kept, from its end.
+const STDERR_TAIL: usize = 4096;
+
+/// The most characters of a failed push's `reason` in the log.
+pub const REASON_MOST: usize = 300;
+
+/// Reads `pipe` to its end, keeping the last [`STDERR_TAIL`] bytes in `tail`.
+async fn stderr_tail(mut pipe: tokio::process::ChildStderr, tail: Arc<Mutex<Vec<u8>>>) {
+    use tokio::io::AsyncReadExt as _;
+    let mut chunk = [0_u8; 1024];
+    while let Ok(n @ 1..) = pipe.read(&mut chunk).await {
+        let mut tail = tail.lock().unwrap_or_else(PoisonError::into_inner);
+        tail.extend_from_slice(chunk.get(..n).unwrap_or_default());
+        let excess = tail.len().saturating_sub(STDERR_TAIL);
+        tail.drain(..excess);
+    }
+}
+
+/// Why a `rex-agent tell` failed, for the log: the last line of its standard error that has
+/// text, made one line and at most [`REASON_MOST`] characters, such as `rex-agent: can't reach
+/// w1 on mac: Bad owner or permissions on /etc/ssh/ssh_config.d/20-systemd-ssh-proxy.conf`;
+/// how it exited when it wrote nothing.
+pub fn rex_failure(status: std::process::ExitStatus, stderr: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    text.lines()
+        .map(clean)
+        .rfind(|line| !line.is_empty())
+        .map_or_else(
+            || format!("rex-agent exited with {status}"),
+            |line| clip(&line),
+        )
+}
+
+/// `text` cut to [`REASON_MOST`] characters, with `…` when it was longer.
+fn clip(text: &str) -> String {
+    if text.chars().count() <= REASON_MOST {
+        return text.to_owned();
+    }
+    let mut out: String = text.chars().take(REASON_MOST - 1).collect();
+    out.push('…');
+    out
+}
+
 // ---- Pushing ------------------------------------------------------------------------
 
 /// How one recipient's batch ended, as `muster_pushes_total` counts it.
@@ -455,11 +505,11 @@ impl Pusher {
         items: &[Outgoing],
         now: Timestamp,
     ) -> Outcome {
-        let outcome = match target {
+        let (outcome, reason) = match target {
             PushTarget::Rex => self.rex(agent, items).await,
-            PushTarget::Webhook(name) => self.webhook(name, agent, items, now).await,
+            PushTarget::Webhook(name) => (self.webhook(name, agent, items, now).await, None),
             // A target added later pushes nothing until it is built.
-            _ => Outcome::Failed,
+            _ => (Outcome::Failed, None),
         };
         let label = target_label(target);
         if let Some(result) = outcome.label() {
@@ -477,16 +527,22 @@ impl Pusher {
                 target = label,
                 %agent,
                 result = outcome.label(),
+                reason = reason.as_deref(),
                 "a push failed; its notices stay in the inbox"
             ),
         }
         outcome
     }
 
-    /// `rex-agent tell <agent> "<one line per notice>"`.
-    async fn rex(&self, agent: &AgentId, items: &[Outgoing]) -> Outcome {
+    /// `rex-agent tell <agent> "<one line per notice>"`, and for one that failed, why: the
+    /// last line it wrote to standard error, which names the cause (an SSH refusal, no session
+    /// of that name), or how it exited ([`rex_failure`]). Its standard error is read to the end
+    /// beside the push, so a full pipe never holds it up; a failure waits at most
+    /// [`STDERR_GRACE`] past the exit for the rest, since something it started may hold the
+    /// pipe open, and takes what was read by then.
+    async fn rex(&self, agent: &AgentId, items: &[Outgoing]) -> (Outcome, Option<String>) {
         if items.is_empty() {
-            return Outcome::Filtered;
+            return (Outcome::Filtered, None);
         }
         let text = items
             .iter()
@@ -500,20 +556,41 @@ impl Pusher {
             .arg(text)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
-        match tokio::time::timeout(self.timeout, command.status()).await {
-            Ok(Ok(status)) if status.success() => Outcome::Ok,
-            Ok(Ok(status)) => {
-                tracing::debug!(%agent, ?status, "rex-agent tell failed");
-                Outcome::Failed
-            }
-            Ok(Err(error)) => {
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(error) => {
                 tracing::debug!(%agent, %error, "can't run rex-agent");
-                Outcome::Failed
+                return (
+                    Outcome::Failed,
+                    Some(clip(&format!("can't run rex-agent: {error}"))),
+                );
             }
-            Err(_) => Outcome::Timeout,
+        };
+        let tail = Arc::new(Mutex::new(Vec::new()));
+        let reading = child
+            .stderr
+            .take()
+            .map(|pipe| tokio::spawn(stderr_tail(pipe, Arc::clone(&tail))));
+        let status = match tokio::time::timeout(self.timeout, child.wait()).await {
+            Ok(Ok(status)) if status.success() => return (Outcome::Ok, None),
+            Ok(Ok(status)) => status,
+            Ok(Err(error)) => {
+                tracing::debug!(%agent, %error, "can't wait for rex-agent");
+                return (
+                    Outcome::Failed,
+                    Some(clip(&format!("can't wait for rex-agent: {error}"))),
+                );
+            }
+            Err(_) => return (Outcome::Timeout, None),
+        };
+        if let Some(reading) = reading {
+            let _ = tokio::time::timeout(STDERR_GRACE, reading).await;
         }
+        let tail = std::mem::take(&mut *tail.lock().unwrap_or_else(PoisonError::into_inner));
+        tracing::debug!(%agent, ?status, "rex-agent tell failed");
+        (Outcome::Failed, Some(rex_failure(status, &tail)))
     }
 
     async fn webhook(

@@ -127,6 +127,44 @@ effort = "max"
         self.assertIsNone(ra.worktree_root())
         self.assertEqual(ra.share_root(), "/elsewhere")
 
+    def uid_map(self, text):
+        path = os.path.join(self.home, "uid_map")
+        with open(path, "w") as f:
+            f.write(text)
+        self.ra.UID_MAP = path
+
+    def test_root_is_hidden_only_in_a_namespace_that_doesnt_map_it_to_root(self):
+        ra = self.ra
+        ra.UID_MAP = os.path.join(self.home, "missing")
+        self.assertFalse(ra.root_hidden())  # no /proc (macOS)
+        self.uid_map("         0          0 4294967295\n")
+        self.assertFalse(ra.root_hidden())  # the initial namespace
+        self.uid_map("      1000       1000          1\n")
+        self.assertTrue(ra.root_hidden())  # musterd's user unit with ProtectSystem= (#354)
+        self.uid_map("         0       1000          1\n")
+        self.assertTrue(ra.root_hidden())  # root inside is the user outside
+        self.uid_map("         0          0          1\n      1000       1000          1\n")
+        self.assertFalse(ra.root_hidden())
+
+    def test_ssh_reads_only_the_users_config_where_roots_files_are_hidden(self):
+        # musterd's `rex` push runs `rex-agent tell mac:NAME` from a namespace where root's
+        # /etc/ssh/ssh_config.d/* show as uid 65534, and ssh refused them (#354).
+        self.write("hosts.json", json.dumps({"self": "debian", "hosts": {"mac": {"ssh": "me@mac"}}}))
+        ra = self.ra
+        self.uid_map("         0          0 4294967295\n")
+        argv = ra.ssh_argv("mac", ["tell", "w1", "-"])
+        self.assertEqual(argv[:3], ["ssh", "-o", "BatchMode=yes"])
+        self.assertNotIn("-F", argv)
+        self.uid_map("      1000       1000          1\n")
+        argv = ra.ssh_argv("mac", ["tell", "w1", "-"])
+        self.assertEqual(argv[:5], ["ssh", "-F", "/dev/null", "-o", "BatchMode=yes"])
+        self.assertEqual(argv[-2], "me@mac")
+        own = os.path.join(self.home, ".ssh", "config")
+        os.makedirs(os.path.dirname(own))
+        with open(own, "w") as f:
+            f.write("Host mac\n")
+        self.assertEqual(ra.ssh_argv("mac", ["peers"])[:3], ["ssh", "-F", own])
+
     def test_an_unmounted_volume_is_not_used(self):
         self.write("config.json", json.dumps({"worktree_root": "/Volumes/no-such-volume-ra/wt"}))
         self.assertIsNone(self.ra.worktree_root())
