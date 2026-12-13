@@ -1,0 +1,150 @@
+#!/bin/bash
+# muster-watchdog: one check of a Muster server from another machine, for the outage
+# musterd can't report itself (docs/operations.md, "The watchdog"). A LaunchAgent or a
+# systemd user timer runs it (deploy/watchdog/install-watchdog.sh); it runs
+# `muster doctor` and tells the user when that starts failing and when it passes again,
+# once per outage.
+#
+#   muster-watchdog          one check
+#   muster-watchdog --test   send a test notification and do nothing else
+#
+# Settings, all optional, in ~/.config/muster/watchdog.env, which this script reads with
+# `.` (or in the environment):
+#   MUSTER_WATCHDOG_NOTIFY  a program run as `PROGRAM TITLE MESSAGE` instead of the
+#                           desktop's notification; a non-zero exit means "not told",
+#                           and the next run tries again
+#   MUSTER_WATCHDOG_AFTER   how many runs in a row must agree before anything is told (2)
+#   MUSTER_WATCHDOG_MUSTER  the muster binary (~/.local/bin/muster)
+#
+# What it remembers is in ~/.local/state/muster-watchdog/state. Kept to bash 3.2, the
+# Mac's /bin/bash.
+set -uo pipefail
+
+if [[ -r "$HOME/.config/muster/watchdog.env" ]]; then
+  # shellcheck disable=SC1091
+  . "$HOME/.config/muster/watchdog.env"
+fi
+MUSTER="${MUSTER_WATCHDOG_MUSTER:-$HOME/.local/bin/muster}"
+AFTER="${MUSTER_WATCHDOG_AFTER:-2}"
+STATE_DIR="$HOME/.local/state/muster-watchdog"
+STATE="$STATE_DIR/state"
+
+now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+die() {
+  printf '%s muster-watchdog: %s\n' "$(now)" "$*" >&2
+  exit 1
+}
+
+# notify TITLE MESSAGE
+notify() {
+  if [[ -n "${MUSTER_WATCHDOG_NOTIFY:-}" ]]; then
+    "$MUSTER_WATCHDOG_NOTIFY" "$1" "$2"
+  elif [[ "$(uname -s)" == Darwin ]]; then
+    # The words are arguments of the script, never part of it.
+    /usr/bin/osascript \
+      -e 'on run argv' \
+      -e 'display notification (item 2 of argv) with title (item 1 of argv) sound name "Basso"' \
+      -e 'end run' \
+      "$1" "$2"
+  else
+    notify-send --urgency=critical --app-name=Muster -- "$1" "$2"
+  fi
+}
+
+case "${1:-}" in
+  "") ;;
+  --test)
+    notify "Muster watchdog" "Test: this is how an outage of the Muster server will be told." ||
+      die "the test notification failed"
+    exit 0
+    ;;
+  *)
+    echo "usage: $0 [--test]" >&2
+    exit 2
+    ;;
+esac
+[[ "$AFTER" =~ ^[1-9][0-9]*$ ]] || die "MUSTER_WATCHDOG_AFTER must be a positive number, not '$AFTER'"
+
+umask 077
+mkdir -p "$STATE_DIR" || die "can't make $STATE_DIR"
+
+# The check. `--agent watchdog` keeps these requests apart from the human's.
+errors="$STATE_DIR/stderr"
+report="$("$MUSTER" --agent watchdog doctor 2>"$errors")"
+status=$?
+
+# What it found: `ok`; `failing`, the server answered and a check fails; `down`, it can't
+# be reached (exit 6); `error`, the check itself can't run (configuration, token, version).
+failed="$(awk '$1 == "fail" { sub(/:$/, "", $2); printf "%s%s", sep, $2; sep = ", " }' <<<"$report")"
+reason="$(grep -v '^warn ' "$errors" | head -n 1)"
+[[ -n "$reason" ]] || reason="muster doctor exited $status"
+if ((status == 0)); then
+  kind=ok
+elif ((status == 6)); then
+  kind=down
+elif ((status == 1)) && [[ -n "$failed" ]]; then
+  kind=failing
+  reason="muster doctor: failing checks: $failed"
+else
+  kind=error
+  reason="muster doctor exited $status: $reason"
+fi
+reason="${reason:0:240}"
+
+# `told` is what the user last heard, `last` what the run before found, and `count` how
+# many runs in a row, this one included, were on the same side (passing or not).
+told=ok last=ok count=0
+if [[ -r "$STATE" ]]; then
+  while read -r key value; do
+    case "$key" in
+      told) told="$value" ;;
+      last) last="$value" ;;
+      count) count="$value" ;;
+    esac
+  done <"$STATE"
+fi
+[[ "$count" =~ ^[0-9]+$ ]] || count=0
+if [[ ("$kind" == ok && "$last" == ok) || ("$kind" != ok && "$last" != ok) ]]; then
+  count=$((count + 1))
+else
+  count=1
+fi
+
+# One outage is told once: when it starts, again only if it becomes another kind of
+# failure that two runs in a row find, and when it ends.
+tell=0
+if ((count >= AFTER)); then
+  if [[ "$kind" == ok ]]; then
+    [[ "$told" == ok ]] || tell=1
+  elif [[ "$told" == ok ]]; then
+    tell=1
+  elif [[ "$kind" != "$told" ]] && { [[ "$kind" == "$last" ]] || ((AFTER == 1)); }; then
+    tell=1
+  fi
+fi
+
+[[ "$kind" == ok ]] || printf '%s %s (%s in a row): %s\n' "$(now)" "$kind" "$count" "$reason"
+
+result=0
+if ((tell)); then
+  case "$kind" in
+    ok) title="Muster is back" reason="muster doctor passes again." ;;
+    down) title="Muster is unreachable" ;;
+    failing) title="Muster: a health check fails" ;;
+    error) title="Muster watchdog can't check the server" ;;
+  esac
+  if notify "$title" "$reason"; then
+    printf '%s told: %s\n' "$(now)" "$title"
+    told="$kind"
+  else
+    printf '%s the notification failed; the next run tries again\n' "$(now)" >&2
+    result=1
+  fi
+fi
+
+if ! { printf 'told %s\nlast %s\ncount %s\n' "$told" "$kind" "$count" >"$STATE.new" &&
+  mv -f "$STATE.new" "$STATE"; }; then
+  die "can't write $STATE"
+fi
+rm -f "$errors"
+exit "$result"

@@ -1,0 +1,11 @@
+# The watchdog's one check, on the machine that watches (docs/operations.md, "The
+# watchdog"). A user unit, run by muster-watchdog.timer.
+# deploy/watchdog/install-watchdog.sh fills in the placeholders.
+[Unit]
+Description=Muster watchdog: muster doctor against the server, told when it fails
+
+[Service]
+Type=oneshot
+Environment="HOME=__HOME__"
+ExecStart=/bin/bash "__HOME__/.local/libexec/muster/muster-watchdog"
+TimeoutStartSec=60

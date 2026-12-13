@@ -3,6 +3,11 @@
 # "Install and update", in order, and the checks roadmap task O1 runs under the units.
 #
 #   sudo bash deploy/install-pc.sh [--dry-run] [--user NAME] [--skip-runners]
+#   bash deploy/install-pc.sh --watchdog [--dry-run] [--interval SECONDS] [--uninstall]
+#
+# --watchdog does none of the server's steps below and runs without sudo: it installs only
+# the watchdog, for a Linux machine that watches a Muster server elsewhere with
+# `muster doctor` (deploy/watchdog/install-watchdog.sh; docs/operations.md, "The watchdog").
 #
 # Run it from a checkout of the repository on the PC: it installs the files under deploy/
 # that sit beside it. --dry-run prints every change and makes none; it runs without sudo
@@ -54,8 +59,14 @@ ALLOWED_PEERS='["alans-macbook-pro-1", "acruzdebian"]'
 SURREAL_PORT=8000
 MUSTERD_PORT=7070
 
+if [[ "${1:-}" == --watchdog ]]; then
+  shift
+  exec bash "$(dirname "${BASH_SOURCE[0]}")/watchdog/install-watchdog.sh" "$@"
+fi
+
 usage() {
   echo "usage: sudo bash $0 [--dry-run] [--user NAME] [--skip-runners]" >&2
+  echo "       bash $0 --watchdog [--dry-run] [--interval SECONDS] [--uninstall]" >&2
   exit 2
 }
 DRY_RUN=0

@@ -1,0 +1,196 @@
+//! `deploy/watchdog/muster-watchdog`, the check a timer runs on the machine that watches a
+//! Muster server: what it tells, and that it tells one outage once. `muster` and the
+//! notification are stand-in scripts, under a scratch `HOME`.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use tempfile::TempDir;
+
+/// What `muster doctor` does in one run of the watchdog.
+#[derive(Debug, Clone, Copy)]
+enum Doctor {
+    /// Every check passes, one with a warning: exit 0.
+    Passes,
+    /// A check fails: exit 1.
+    Fails,
+    /// The server can't be reached: exit 6.
+    Unreachable,
+    /// The CLI can't use its token: exit 8.
+    Refused,
+}
+
+impl Doctor {
+    const fn script(self) -> &'static str {
+        match self {
+            Self::Passes => {
+                "echo 'ok   server: musterd'; echo 'warn disk_free: 15% free'; exit 0\n"
+            }
+            Self::Fails => concat!(
+                "echo 'ok   server: musterd'; echo 'fail disk_free: 3% free'\n",
+                "echo 'fail restore_test: it failed'\n",
+                "echo 'muster: a doctor check failed' >&2; exit 1\n",
+            ),
+            Self::Unreachable => "echo \"muster: can't reach musterd\" >&2; exit 6\n",
+            Self::Refused => "echo 'muster: the token file is missing' >&2; exit 8\n",
+        }
+    }
+}
+
+struct Watchdog {
+    home: TempDir,
+}
+
+/// Writes a script that can run at once: `sh` writes it, so no descriptor of this process
+/// holds it open ("text file busy"; `muster_testkit::script::write_executable`).
+fn write_script(path: &Path, body: &str) {
+    let status = Command::new("/bin/sh")
+        .args([
+            "-c",
+            r#"printf '#!/bin/sh\n%s' "$1" > "$0" && chmod 755 "$0""#,
+        ])
+        .arg(path)
+        .arg(body)
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+impl Watchdog {
+    fn new() -> Self {
+        let watchdog = Self {
+            home: tempfile::tempdir().unwrap(),
+        };
+        std::fs::create_dir_all(watchdog.path(".config/muster")).unwrap();
+        write_script(
+            &watchdog.path("notify"),
+            "printf '%s|%s\\n' \"$1\" \"$2\" >>\"$HOME/told\"\n",
+        );
+        std::fs::write(
+            watchdog.path(".config/muster/watchdog.env"),
+            "MUSTER_WATCHDOG_MUSTER=\"$HOME/muster\"\nMUSTER_WATCHDOG_NOTIFY=\"$HOME/notify\"\n",
+        )
+        .unwrap();
+        watchdog
+    }
+
+    fn path(&self, relative: &str) -> PathBuf {
+        self.home.path().join(relative)
+    }
+
+    fn command(&self) -> Command {
+        let script =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../deploy/watchdog/muster-watchdog");
+        let mut command = Command::new("/bin/bash");
+        command
+            .arg(script)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", self.home.path());
+        command
+    }
+
+    fn run(&self, doctor: Doctor) -> Output {
+        write_script(&self.path("muster"), doctor.script());
+        self.command().output().unwrap()
+    }
+
+    /// Runs once per entry, each run succeeding.
+    fn runs(&self, doctors: &[Doctor]) {
+        for &doctor in doctors {
+            let output = self.run(doctor);
+            assert!(output.status.success(), "{doctor:?}: {output:?}");
+        }
+    }
+
+    /// The titles told so far, in order.
+    fn told(&self) -> Vec<String> {
+        std::fs::read_to_string(self.path("told"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| line.split_once('|').unwrap().0.to_owned())
+            .collect()
+    }
+}
+
+const DOWN: &str = "Muster is unreachable";
+const FAILING: &str = "Muster: a health check fails";
+const ERROR: &str = "Muster watchdog can't check the server";
+const BACK: &str = "Muster is back";
+
+use Doctor::{Fails, Passes, Refused, Unreachable};
+
+#[test]
+fn an_outage_is_told_once_at_its_second_run_and_its_end_once() {
+    let watchdog = Watchdog::new();
+    watchdog.runs(&[Passes, Unreachable]);
+    assert!(watchdog.told().is_empty());
+    watchdog.runs(&[Unreachable, Unreachable, Unreachable, Passes]);
+    assert_eq!(watchdog.told(), [DOWN]);
+    watchdog.runs(&[Passes, Passes, Passes]);
+    assert_eq!(watchdog.told(), [DOWN, BACK]);
+    watchdog.runs(&[Unreachable, Unreachable]);
+    assert_eq!(watchdog.told(), [DOWN, BACK, DOWN]);
+}
+
+#[test]
+fn one_failed_run_and_one_passing_run_in_an_outage_tell_nothing() {
+    let watchdog = Watchdog::new();
+    watchdog.runs(&[Unreachable, Passes, Unreachable, Passes]);
+    assert!(watchdog.told().is_empty());
+    watchdog.runs(&[Unreachable, Unreachable, Passes, Unreachable, Unreachable]);
+    assert_eq!(watchdog.told(), [DOWN]);
+}
+
+#[test]
+fn another_kind_of_failure_is_told_once_two_runs_find_it() {
+    let watchdog = Watchdog::new();
+    watchdog.runs(&[Fails, Fails, Fails]);
+    assert_eq!(watchdog.told(), [FAILING]);
+    let told = std::fs::read_to_string(watchdog.path("told")).unwrap();
+    assert!(
+        told.ends_with("|muster doctor: failing checks: disk_free, restore_test\n"),
+        "{told}"
+    );
+    // The server goes down behind the failing check: that is told too.
+    watchdog.runs(&[Unreachable]);
+    assert_eq!(watchdog.told(), [FAILING]);
+    watchdog.runs(&[Unreachable, Unreachable]);
+    assert_eq!(watchdog.told(), [FAILING, DOWN]);
+    watchdog.runs(&[Refused, Refused]);
+    assert_eq!(watchdog.told(), [FAILING, DOWN, ERROR]);
+}
+
+#[test]
+fn a_notification_that_fails_is_tried_again() {
+    let watchdog = Watchdog::new();
+    write_script(&watchdog.path("notify"), "exit 1\n");
+    watchdog.runs(&[Unreachable]);
+    assert!(!watchdog.run(Unreachable).status.success());
+    write_script(
+        &watchdog.path("notify"),
+        "printf '%s|%s\\n' \"$1\" \"$2\" >>\"$HOME/told\"\n",
+    );
+    watchdog.runs(&[Unreachable, Unreachable]);
+    assert_eq!(watchdog.told(), [DOWN]);
+}
+
+#[test]
+fn the_number_of_runs_that_must_agree_is_a_setting() {
+    let watchdog = Watchdog::new();
+    let env = watchdog.path(".config/muster/watchdog.env");
+    let mut settings = std::fs::read_to_string(&env).unwrap();
+    settings.push_str("MUSTER_WATCHDOG_AFTER=1\n");
+    std::fs::write(&env, settings).unwrap();
+    watchdog.runs(&[Fails, Unreachable, Passes]);
+    assert_eq!(watchdog.told(), [FAILING, DOWN, BACK]);
+}
+
+#[test]
+fn a_test_notification_checks_nothing() {
+    let watchdog = Watchdog::new();
+    let output = watchdog.command().arg("--test").output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(watchdog.told(), ["Muster watchdog"]);
+    assert!(!watchdog.path(".local/state/muster-watchdog").exists());
+}
