@@ -931,3 +931,122 @@ async fn a_hanging_rex_agent_times_out() {
     }
     assert!(gone, "the hanging rex-agent was killed");
 }
+
+/// A `rex-agent` stand-in in `dir` that runs `body`.
+fn stand_in(dir: &std::path::Path, file: &str, body: &str) -> Pusher {
+    let program = dir.join(file);
+    muster_testkit::script::write_executable(&program, &format!("#!/bin/sh\n{body}\n"));
+    Pusher::new(BTreeMap::new(), program.into_os_string(), PUSH_TIMEOUT).unwrap()
+}
+
+/// A failed `rex` push says why: the last line `rex-agent` wrote to standard error, made one
+/// line and cut short; how it exited when it wrote nothing; that it couldn't run (#354, where
+/// SSH's refusal was nowhere in the log).
+#[tokio::test]
+async fn a_failed_rex_push_says_why() {
+    let dir = tempfile::tempdir().unwrap();
+    let items = [lease(1843)];
+    let ssh = stand_in(
+        dir.path(),
+        "ssh",
+        "echo 'Warning: first' >&2\n\
+         printf 'rex-agent: can\\047t reach w1 on mac: Bad owner or permissions on \
+         /etc/ssh/ssh_config.d/20-systemd-ssh-proxy.conf\\n\\n  \\n' >&2\nexit 1",
+    );
+    assert_eq!(
+        ssh.rex(&agent("mac:w1"), &items).await,
+        (
+            Outcome::Failed,
+            Some(
+                "rex-agent: can't reach w1 on mac: Bad owner or permissions on \
+                 /etc/ssh/ssh_config.d/20-systemd-ssh-proxy.conf"
+                    .to_owned()
+            )
+        )
+    );
+    let silent = stand_in(dir.path(), "silent", "exit 3");
+    assert_eq!(
+        silent.rex(&agent("mac:w1"), &items).await,
+        (
+            Outcome::Failed,
+            Some("rex-agent exited with exit status: 3".to_owned())
+        )
+    );
+    let long = stand_in(
+        dir.path(),
+        "long",
+        "head -c 9000 /dev/zero | tr '\\0' x >&2\nexit 1",
+    );
+    let (outcome, reason) = long.rex(&agent("mac:w1"), &items).await;
+    assert_eq!(outcome, Outcome::Failed);
+    let reason = reason.unwrap();
+    assert_eq!(reason.chars().count(), REASON_MOST);
+    assert!(reason.ends_with("x…"), "{reason}");
+    let missing = Pusher::new(
+        BTreeMap::new(),
+        dir.path().join("nope").into_os_string(),
+        PUSH_TIMEOUT,
+    )
+    .unwrap();
+    let (outcome, reason) = missing.rex(&agent("mac:w1"), &items).await;
+    assert_eq!(outcome, Outcome::Failed);
+    assert!(
+        reason.unwrap().starts_with("can't run rex-agent: "),
+        "names the spawn's error"
+    );
+}
+
+/// Standard error that something `rex-agent` started keeps open holds back neither a push
+/// that worked nor, past [`STDERR_GRACE`], one that failed, which takes what was read by
+/// then; and a `rex-agent` that writes more than a pipe holds before it exits isn't held up.
+#[tokio::test]
+async fn rex_agents_standard_error_holds_no_push_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let items = [lease(1843)];
+    let started = std::time::Instant::now();
+    let ok = stand_in(dir.path(), "ok", "sleep 3 &\nexit 0");
+    assert_eq!(ok.rex(&agent("mac:w1"), &items).await, (Outcome::Ok, None));
+    let failed = stand_in(
+        dir.path(),
+        "failed",
+        "echo 'gone away' >&2\nsleep 3 &\nexit 1",
+    );
+    // What was read by the end of the grace is the reason.
+    assert_eq!(
+        failed.rex(&agent("mac:w1"), &items).await,
+        (Outcome::Failed, Some("gone away".to_owned()))
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+    let loud = stand_in(
+        dir.path(),
+        "loud",
+        "head -c 200000 /dev/zero | tr '\\0' y >&2\necho >&2\necho 'the end' >&2\nexit 2",
+    );
+    assert_eq!(
+        loud.rex(&agent("mac:w1"), &items).await,
+        (Outcome::Failed, Some("the end".to_owned()))
+    );
+}
+
+/// The last line with text, cleaned; the exit when there is none.
+#[test]
+fn rex_failure_takes_the_last_line_with_text() {
+    use std::os::unix::process::ExitStatusExt as _;
+    let status = std::process::ExitStatus::from_raw(1 << 8);
+    assert_eq!(
+        rex_failure(status, b"one\ntwo\tthree\x07 \n \n"),
+        "two three"
+    );
+    assert_eq!(
+        rex_failure(status, b""),
+        "rex-agent exited with exit status: 1"
+    );
+    assert_eq!(
+        rex_failure(status, b"\xff\xfe bad\n"),
+        "\u{fffd}\u{fffd} bad"
+    );
+}
