@@ -124,7 +124,7 @@ use Doctor::{Fails, Passes, Refused, Unreachable};
 fn an_outage_is_told_once_at_its_second_run_and_its_end_once() {
     let watchdog = Watchdog::new();
     watchdog.runs(&[Passes, Unreachable]);
-    assert!(watchdog.told().is_empty());
+    assert_eq!(watchdog.told(), [""; 0]);
     watchdog.runs(&[Unreachable, Unreachable, Unreachable, Passes]);
     assert_eq!(watchdog.told(), [DOWN]);
     watchdog.runs(&[Passes, Passes, Passes]);
@@ -137,7 +137,7 @@ fn an_outage_is_told_once_at_its_second_run_and_its_end_once() {
 fn one_failed_run_and_one_passing_run_in_an_outage_tell_nothing() {
     let watchdog = Watchdog::new();
     watchdog.runs(&[Unreachable, Passes, Unreachable, Passes]);
-    assert!(watchdog.told().is_empty());
+    assert_eq!(watchdog.told(), [""; 0]);
     watchdog.runs(&[Unreachable, Unreachable, Passes, Unreachable, Unreachable]);
     assert_eq!(watchdog.told(), [DOWN]);
 }
