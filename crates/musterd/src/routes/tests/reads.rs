@@ -276,6 +276,49 @@ async fn export_streams_projects_tasks_links_and_notes_as_ndjson_without_tokens(
 }
 
 #[tokio::test]
+async fn an_export_whose_page_fails_after_it_started_is_cut_off_not_ended() {
+    use std::net::{IpAddr, SocketAddr};
+
+    use axum::body::Body;
+    use axum::extract::ConnectInfo;
+    use axum::http::{Request, header};
+    use http_body_util::BodyExt as _;
+    use muster_core::TaskRecord;
+    use muster_store::Store as _;
+    use tower::ServiceExt as _;
+
+    let app = App::new();
+    app.project().await;
+    let a = app.task("first").await;
+    // A task the schema would refuse: in progress with no claim. The projects, the first
+    // page, are read before the answer starts; the tasks' page then fails.
+    let mut raw =
+        serde_json::to_value(TaskRecord::from(app.store.task(&a).await.unwrap())).unwrap();
+    raw["status"] = json!("in_progress");
+    app.store.plant_record(raw).unwrap();
+
+    let mut request = Request::builder()
+        .uri("/v1/export")
+        .header(header::AUTHORIZATION, "Bearer mac-token")
+        .header("muster-agent", "mac:w1")
+        .body(Body::empty())
+        .unwrap();
+    request
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::new(IpAddr::V4(super::MAC), 40000)));
+    let response = app.routes.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body();
+    let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
+    let line: Value = serde_json::from_slice(&first).unwrap();
+    assert_eq!(line["record"], "project");
+    assert!(
+        body.frame().await.unwrap().is_err(),
+        "a failed page must break the answer, not end it"
+    );
+}
+
+#[tokio::test]
 async fn list_pages_in_id_order_and_names_where_the_next_page_starts() {
     let app = App::new();
     app.project().await;

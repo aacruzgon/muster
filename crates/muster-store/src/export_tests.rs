@@ -1,0 +1,293 @@
+//! The export's pages (GitHub #392): their plans, their order across pages, their bound and
+//! an early stop.
+
+use core::num::NonZeroU32;
+use core::time::Duration;
+use std::collections::BTreeSet;
+
+use jiff::Timestamp;
+use muster_core::{Priority, ProjectName, TaskKind, Title};
+use muster_testkit::surreal::{ScratchServer, Storage};
+use serde_json::Value as Json;
+
+use super::*;
+use crate::surreal::Connection;
+use crate::surreal::tests::{Raw, as_user, ctx, mem_store, raw_conn};
+use crate::test_runtime::run;
+use crate::{NewTask, Store, StoreError, StoredResponse, migrate};
+
+/// Three projects of 40 tasks; some tasks with two or three edges of a kind, some with three
+/// notes, so a small page ends inside one task's rows.
+const SEED: &str = "
+    FOR $name IN ['a', 'b', 'c'] {
+        LET $project = type::record('project', $name);
+        CREATE $project SET name = $name;
+        FOR $n IN 1..41 {
+            CREATE type::record('task', [$name, $n]) SET project = $project, title = 'task',
+                status = 'open', priority = 2, labels = [];
+        };
+        FOR $n IN 1..38 {
+            LET $from = type::record('task', [$name, $n]);
+            IF $n % 3 = 0 {
+                RELATE $from->blocks->(type::record('task', [$name, $n + 2]));
+                RELATE $from->blocks->(type::record('task', [$name, $n + 1]));
+                RELATE $from->relates_to->(type::record('task', [$name, $n + 3]));
+            };
+            IF $n % 5 = 0 {
+                RELATE $from->parent_of->(type::record('task', [$name, $n + 1]));
+                RELATE $from->parent_of->(type::record('task', [$name, $n + 2]));
+                RELATE $from->parent_of->(type::record('task', [$name, $n + 3]));
+            };
+            IF $n % 2 = 0 {
+                FOR $rev IN [3, 1, 2] {
+                    CREATE note SET task = $from, author = 'mac:w', kind = 'progress',
+                        body = 'note', created_at = d'2026-12-13T00:00:00Z',
+                        task_rev = $rev, task_seq = 0;
+                };
+            };
+        };
+    };
+";
+
+/// Each index page's statement, its index, and the reference read of its whole table in the
+/// order the pages must give, its rows' task first.
+const INDEX_PAGES: [(&str, &str, &str); 5] = [
+    (
+        BLOCKS_PAGE,
+        "blocks_pair",
+        "SELECT record::id(in) AS t, record::id(out) AS o FROM blocks ORDER BY in, out",
+    ),
+    (
+        PARENT_OF_PAGE,
+        "parent_pair",
+        "SELECT record::id(in) AS t, record::id(out) AS o FROM parent_of ORDER BY in, out",
+    ),
+    (
+        RELATES_TO_PAGE,
+        "relates_to_pair",
+        "SELECT record::id(in) AS t, record::id(out) AS o FROM relates_to ORDER BY in, out",
+    ),
+    (
+        DUPLICATES_PAGE,
+        "duplicates_pair",
+        "SELECT record::id(in) AS t, record::id(out) AS o FROM duplicates ORDER BY in, out",
+    ),
+    (
+        NOTE_PAGE,
+        "note_task",
+        "SELECT record::id(task) AS t, task_rev AS o FROM note ORDER BY task, task_rev",
+    ),
+];
+
+fn page(n: u32) -> NonZeroU32 {
+    NonZeroU32::new(n).unwrap()
+}
+
+/// The operators of a plan, top down, as `EXPLAIN` prints them.
+fn operators(plan: &str) -> Vec<&str> {
+    plan.lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .collect()
+}
+
+/// A page of rows `(task, other)`, as [`INDEX_PAGES`]' statements and references give them.
+fn pairs(rows: &[Json], task: &str, other: &str) -> Vec<(TaskId, Json)> {
+    rows.iter()
+        .map(|row| {
+            let key: (String, u32) = serde_json::from_value(row[task].clone()).unwrap();
+            (task_id(key).unwrap(), row[other].clone())
+        })
+        .collect()
+}
+
+async fn rows(conn: &Raw, stmt: Stmt) -> Vec<Json> {
+    conn.run(stmt).await.unwrap().take(0).unwrap()
+}
+
+#[test]
+fn export_pages_are_ordered_index_and_range_scans() {
+    run(|| async {
+        let Some(server) = ScratchServer::start_or_skip(Storage::SurrealKv).await else {
+            return;
+        };
+        let admin = Connection::open(&as_user(&server, server.muster_admin().unwrap()))
+            .await
+            .unwrap();
+        let _ = migrate::migrate(&admin).await.unwrap();
+        server.sql(SEED).await.unwrap();
+        let editor = Connection::open(&as_user(&server, server.musterd().unwrap()))
+            .await
+            .unwrap();
+        let conn = raw_conn(&editor);
+
+        // Tasks: a paged range scan from the last task sent, across projects.
+        for (project, number) in [("", 0_i64), ("a", 17), ("b", 40)] {
+            let stmt = Stmt::new(TASK_PAGE)
+                .bind(AFTER_PROJECT, project.to_owned())
+                .bind(AFTER_NUMBER, number)
+                .bind(PAGE, 7_i64);
+            let plan = conn.explain(stmt).await;
+            let range = format!("[record_id: task:['{project}', {number}]>..]");
+            assert_eq!(
+                operators(&plan),
+                ["SelectProject", "Limit", "RecordIdScan"],
+                "{plan}"
+            );
+            assert!(plan.contains(&range), "{range}\n{plan}");
+        }
+        let want: Vec<Json> = rows(
+            &conn,
+            Stmt::new("SELECT VALUE record::id(id) FROM task ORDER BY id"),
+        )
+        .await;
+        for size in [1_i64, 7, 40, 1000] {
+            let (mut got, mut after) = (Vec::new(), (String::new(), 0_i64));
+            loop {
+                let stmt = Stmt::new(TASK_PAGE)
+                    .bind(AFTER_PROJECT, after.0.clone())
+                    .bind(AFTER_NUMBER, after.1)
+                    .bind(PAGE, size);
+                let keys: Vec<(String, i64)> = rows(&conn, stmt)
+                    .await
+                    .iter()
+                    .map(|row| serde_json::from_value(row["key"].clone()).unwrap())
+                    .collect();
+                let full = i64::try_from(keys.len()).unwrap() == size;
+                if let Some(last) = keys.last() {
+                    after = last.clone();
+                }
+                got.extend(keys.into_iter().map(|k| serde_json::json!([k.0, k.1])));
+                if !full {
+                    break;
+                }
+            }
+            assert_eq!(got, want, "tasks, page {size}");
+        }
+
+        // Edges and notes: an ordered index scan from the last task sent, with its rows
+        // already sent skipped.
+        for (sql, index, reference) in INDEX_PAGES {
+            let mut cursor = Cursor::start();
+            cursor.after(&[&task_id(("a".to_owned(), 9)).unwrap()]);
+            cursor.after(&[&task_id(("a".to_owned(), 9)).unwrap()]);
+            assert_eq!(cursor.skip, 2);
+            let plan = conn.explain(cursor.bind(Stmt::new(sql), page(5))).await;
+            assert_eq!(operators(&plan), ["SelectProject", "IndexScan"], "{plan}");
+            for part in [
+                format!("index: {index}"),
+                "access: >=task:['a', 9]".to_owned(),
+                "direction: Forward".to_owned(),
+                "limit: $page".to_owned(),
+                "offset: $skip".to_owned(),
+            ] {
+                assert!(plan.contains(&part), "{part}\n{plan}");
+            }
+
+            let want = pairs(&rows(&conn, Stmt::new(reference)).await, "t", "o");
+            let (task, other) = if sql == NOTE_PAGE {
+                ("task_key", "task_rev")
+            } else {
+                ("from_key", "to_key")
+            };
+            for size in [1, 2, 3, 1000] {
+                let mut cursor = Cursor::start();
+                let mut got = Vec::new();
+                loop {
+                    let found = rows(&conn, cursor.bind(Stmt::new(sql), page(size))).await;
+                    let found = pairs(&found, task, other);
+                    cursor.after(&found.iter().map(|(t, _)| t).collect::<Vec<_>>());
+                    let full = more(found.len(), page(size));
+                    got.extend(found);
+                    if !full {
+                        break;
+                    }
+                }
+                assert_eq!(got, want, "{index}, page {size}");
+            }
+        }
+    });
+}
+
+fn rsp<T>(_: &T) -> StoredResponse {
+    StoredResponse {
+        status: 200,
+        content_type: "application/json".to_owned(),
+        body: Vec::new(),
+    }
+}
+
+/// A store with one project and five tasks: with a page of one, seven pages, more than the
+/// reader's channel holds.
+async fn five_tasks() -> SurrealStore {
+    let store = mem_store().await;
+    let now: Timestamp = "2026-12-13T10:00:00Z".parse().unwrap();
+    let _ = store
+        .create_project(
+            &ctx("mac:orch", "p", 1, now),
+            "uwb".parse().unwrap(),
+            ProjectName::new("UWB").unwrap(),
+            &rsp,
+        )
+        .await
+        .unwrap();
+    for n in 0..5_u8 {
+        let task = NewTask {
+            project: "uwb".parse().unwrap(),
+            title: Title::new("A task").unwrap(),
+            body: String::new(),
+            kind: TaskKind::Task,
+            priority: Priority::DEFAULT,
+            labels: BTreeSet::new(),
+            acceptance: Vec::new(),
+            files: Vec::new(),
+            blocks: Vec::new(),
+            parent: None,
+        };
+        let _ = store
+            .create_task(&ctx("mac:orch", &format!("t{n}"), n + 2, now), task, &rsp)
+            .await
+            .unwrap();
+    }
+    store
+}
+
+#[test]
+fn an_export_held_past_its_bound_ends_unavailable() {
+    run(|| async {
+        let store = five_tasks().await;
+        assert_eq!(
+            export_within(&store, page(1), Duration::from_mins(1))
+                .await
+                .unwrap()
+                .tasks
+                .len(),
+            5
+        );
+
+        // A reader that doesn't read holds the export at its third page, past its bound.
+        let (out, pages) = ExportPages::channel();
+        let reading = tokio::spawn(read_into(&store, page(1), Duration::from_millis(300), out));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let err = pages.collect().await.unwrap_err();
+        assert!(matches!(err, StoreError::Unavailable(_)), "{err:?}");
+        reading.await.unwrap();
+    });
+}
+
+#[test]
+fn a_dropped_export_stops_reading() {
+    run(|| async {
+        let store = five_tasks().await;
+        let (out, mut pages) = ExportPages::channel();
+        let reading = tokio::spawn(read_into(&store, page(1), Duration::from_mins(5), out));
+        assert!(matches!(
+            pages.next().await,
+            Some(Ok(ExportPage::Projects(_)))
+        ));
+        drop(pages);
+        tokio::time::timeout(Duration::from_secs(5), reading)
+            .await
+            .expect("the export stops once its reader has gone")
+            .unwrap();
+    });
+}

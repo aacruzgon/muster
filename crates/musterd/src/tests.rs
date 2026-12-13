@@ -105,8 +105,8 @@ impl Store for StatusOnly {
     async fn show(&self, _: &TaskId) -> StoreResult<TaskSnapshot> {
         self.other()
     }
-    async fn export(&self) -> StoreResult<muster_store::ExportSnapshot> {
-        self.other()
+    fn export(&self, _: std::num::NonZeroU32) -> muster_store::ExportPages {
+        muster_store::ExportPages::ready(vec![self.other()])
     }
     async fn archivable_events(
         &self,
@@ -1627,3 +1627,20 @@ fn read_password_refuses_empty_two_newlines_control_characters_and_unreadable_fi
 }
 
 mod stop;
+
+#[tokio::test]
+async fn an_export_whose_store_cant_be_read_is_a_problem_before_it_starts() {
+    let h = harness(StatusIs::Ready(1));
+    let response = h
+        .app
+        .oneshot(request(
+            MAC,
+            "/v1/export",
+            &[MAC_TOKEN, ("muster-agent", "mac:w1")],
+        ))
+        .await
+        .unwrap();
+    let (status, _, problem) = problem_of(response).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(problem.code(), ExitCode::Unreachable);
+}

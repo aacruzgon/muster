@@ -17,7 +17,7 @@ use muster_core::{
 };
 use muster_store::{
     AgentReport, ArchivableEvents, BlockRequest, ChangeSet, ClaimGranted, ClaimRequest,
-    ClaimTarget, CloseRequest, DatabaseStatus, ExpiredLease, ExportSnapshot, Inbox, InboxQuery,
+    ClaimTarget, CloseRequest, DatabaseStatus, ExpiredLease, ExportPages, Inbox, InboxQuery,
     NewNote, NewTask, PushBacklog, PushSettled, ReadyQuery, Renewed, RequestHash, Respond,
     SearchHit, Store, StoreResult, StoredResponse, TaskFilter, TaskPatch, TaskSnapshot,
     WriteContext, Written,
@@ -153,8 +153,8 @@ impl Store for Hooked {
     async fn show(&self, id: &TaskId) -> StoreResult<TaskSnapshot> {
         self.inner.show(id).await
     }
-    async fn export(&self) -> StoreResult<ExportSnapshot> {
-        self.inner.export().await
+    fn export(&self, page: NonZeroU32) -> ExportPages {
+        self.inner.export(page)
     }
     async fn archivable_events(
         &self,
