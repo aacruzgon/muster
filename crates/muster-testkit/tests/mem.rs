@@ -3321,6 +3321,78 @@ async fn owing_now<S: Store>(store: &S) -> Vec<(String, u64)> {
         .collect()
 }
 
+/// Each recipient's owed pushes are its own key range: an id that is a prefix of another's
+/// never reads the other's, the bound is exclusive, and the first owed notice is the lowest
+/// by number (as `muster-store`'s test of the same name).
+#[tokio::test]
+async fn a_recipients_owed_pushes_are_its_own_key_range() {
+    let fx = Fx::new().await;
+    // `mac:w1` is a prefix of the next two ids, and `mac:w`, which has no target, of all.
+    let who = ["mac:w1", "mac:w10", "mac:w1-b", "mac:w"];
+    let rex: PushTarget = "rex".parse().unwrap();
+    for one in &who[..3] {
+        let _ = fresh(
+            fx.store
+                .set_push(&fx.ctx(one), Some(rex.clone()), &rsp)
+                .await
+                .unwrap(),
+        );
+    }
+    // Interleaved: w1 gets 1, 5, 9, 13; w10 2, 6, 10, 14; w1-b 3, 7, 11; w 4, 8, 12.
+    let notices: Vec<NewNotice> = (0..14_usize)
+        .map(|i| notice(who[i % 4], NoticeKind::Closed, "pj-1", &format!("s{i}")))
+        .collect();
+    let written = fx.store.write_notices(notices).await.unwrap();
+    assert_eq!(numbers(&written), (1..=14).collect::<Vec<u64>>());
+    let settle = |one: &'static str, ns: &'static [u64]| {
+        let store = &fx.store;
+        async move {
+            let ns: Vec<NoticeNumber> = ns.iter().copied().map(NoticeNumber::new).collect();
+            store
+                .settle_pushes(&agent(one), &ns, PushSettled::Done)
+                .await
+                .unwrap();
+        }
+    };
+    let numbers_of = |one: &str, rows: Vec<(String, u64, u32)>| -> Vec<u64> {
+        assert!(rows.iter().all(|(owner, _, _)| owner == one), "{rows:?}");
+        rows.into_iter().map(|(_, n, _)| n).collect()
+    };
+    settle("mac:w1", &[1]).await;
+    assert_eq!(
+        owing_now(&fx.store).await,
+        [
+            ("mac:w1".to_owned(), 5),
+            ("mac:w1-b".to_owned(), 3),
+            ("mac:w10".to_owned(), 2),
+        ]
+    );
+    for (one, after, limit, want) in [
+        ("mac:w1", 0, 100, &[5, 9, 13][..]),
+        ("mac:w1-b", 0, 100, &[3, 7, 11]),
+        ("mac:w10", 0, 100, &[2, 6, 10, 14]),
+        ("mac:w", 0, 100, &[]),
+        ("mac:w1", 4, 100, &[5, 9, 13]),
+        ("mac:w1", 5, 100, &[9, 13]),
+        ("mac:w1", 9, 1, &[13]),
+        ("mac:w1", 13, 100, &[]),
+        ("mac:w10", 9, 100, &[10, 14]),
+    ] {
+        let got = numbers_of(one, owed_page(&fx.store, one, after, limit).await);
+        assert_eq!(got, want, "{one} after {after}");
+    }
+    settle("mac:w1", &[5]).await;
+    settle("mac:w10", &[2, 6]).await;
+    assert_eq!(
+        owing_now(&fx.store).await,
+        [
+            ("mac:w1".to_owned(), 9),
+            ("mac:w1-b".to_owned(), 3),
+            ("mac:w10".to_owned(), 10),
+        ]
+    );
+}
+
 #[tokio::test]
 async fn a_push_is_owed_until_it_is_settled() {
     let fx = Fx::new().await;
