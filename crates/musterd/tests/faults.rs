@@ -278,6 +278,56 @@ async fn doctor_names_the_database_when_the_store_stops() {
     );
 }
 
+/// A store that hangs (SurrealDB stopped with SIGSTOP, a stalled link) answers nothing, so
+/// every store call waits, recording the agent included: a killed one fails that write
+/// at once. /v1/status and /v1/doctor still answer in time, round after round, and the
+/// server is back to normal once the store answers again.
+#[tokio::test]
+async fn status_and_doctor_answer_in_time_while_the_store_hangs() {
+    let Some(server) = migrated_in_check().await else {
+        return;
+    };
+    let proxy = FaultProxy::start(server.addr()).await.unwrap();
+    let app = api(&proxy.address(), &server).await;
+    let get = |path| send(&app, Method::GET, path, AGENT, "unused", Body::empty());
+    get("/status").await.expect(StatusCode::OK);
+    proxy.drop_traffic();
+
+    let budget = Duration::from_millis(1500);
+    for _ in 0..2 {
+        let status = timeout(budget, get("/status"))
+            .await
+            .expect("status must bound both agent recording and the database read");
+        status.expect(StatusCode::SERVICE_UNAVAILABLE);
+        let problem: Problem = status.decode();
+        assert_eq!(problem.code(), ExitCode::Unreachable);
+        assert!(problem.detail().contains("didn't answer"), "{problem:?}");
+
+        let doctor = timeout(budget, get("/doctor"))
+            .await
+            .expect("the slowest check must finish before the CLI times out");
+        doctor.expect(StatusCode::OK);
+        let report: muster_api::DoctorReport = doctor.decode();
+        assert!(
+            report
+                .checks
+                .iter()
+                .any(|row| row.check == muster_api::DoctorCheck::Database
+                    && row.level == muster_api::CheckLevel::Fail),
+            "{report:?}"
+        );
+    }
+
+    proxy.forward();
+    timeout(SETUP_TIMEOUT, async {
+        while get("/status").await.status != StatusCode::OK {
+            sleep(POLL).await;
+        }
+    })
+    .await
+    .expect("status answers again once the store does");
+}
+
 #[derive(Debug, PartialEq)]
 struct Snapshot {
     projects: Vec<Value>,
