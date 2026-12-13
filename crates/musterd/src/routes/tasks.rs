@@ -63,6 +63,13 @@ impl SearchGate {
         }
     }
 
+    /// Runs `search`, one across every project, in a turn held until it is done. When none
+    /// comes free within the wait, the answer is busy and `search` never starts.
+    pub(crate) async fn run<T>(&self, search: impl Future<Output = ApiResult<T>>) -> ApiResult<T> {
+        let _turn = self.across().await?;
+        search.await
+    }
+
     /// A turn for a search across every project, held until the permit is dropped; busy if none
     /// comes free within the wait.
     pub(crate) async fn across(&self) -> ApiResult<SemaphorePermit<'_>> {
@@ -179,17 +186,25 @@ pub(super) async fn list<S: Store + 'static>(
 }
 
 /// `GET /v1/search`: one hit per task, as the store ranks them. A search across every project
-/// takes a turn from [`SearchGate`] first, and holds it until its answer is made.
+/// runs in a turn of [`SearchGate`]'s, held until its answer is made.
 pub(super) async fn search<S: Store + 'static>(
     State(state): State<AppState<S>>,
     _: Seen,
     query: Query,
 ) -> ApiResult<Response> {
     let params = search_params(query)?;
-    let _turn = match params.project {
-        Some(_) => None,
-        None => Some(state.searches().across().await?),
-    };
+    let answer = search_answer(&state, &params);
+    match params.project {
+        Some(_) => answer.await,
+        None => state.searches().run(answer).await,
+    }
+}
+
+/// The search itself and each hit's task, as [`search`] answers them.
+async fn search_answer<S: Store + 'static>(
+    state: &AppState<S>,
+    params: &SearchParams,
+) -> ApiResult<Response> {
     let found = state
         .store()
         .search(
@@ -302,6 +317,24 @@ mod gate_tests {
     const SHORT: Duration = Duration::from_millis(50);
 
     #[tokio::test]
+    async fn the_turn_is_held_for_as_long_as_its_search_runs() {
+        let gate = SearchGate::new(1, SHORT);
+        let free = gate
+            .run(async { Ok(gate.across.available_permits()) })
+            .await
+            .unwrap();
+        assert_eq!(free, 0, "the search holds the turn");
+        assert_eq!(gate.across.available_permits(), 1);
+        // With the turn taken, a search is busy and never starts.
+        let _running = gate.across().await.unwrap();
+        let refused = gate
+            .run::<()>(async { panic!("a search that ran without a turn") })
+            .await
+            .unwrap_err();
+        assert_eq!(refused.problem().code(), ExitCode::Busy);
+    }
+
+    #[tokio::test]
     async fn a_search_past_the_cap_waits_for_a_turn_then_is_busy() {
         let gate = SearchGate::new(2, SHORT);
         let first = gate.across().await.unwrap();
@@ -380,17 +413,15 @@ mod gate_tests {
     #[tokio::test]
     async fn a_turn_is_given_back_when_its_search_fails_or_panics() {
         let gate = shared(1, SHORT);
-        let failed: ApiResult<()> = async {
-            let _turn = gate.across().await?;
-            Err(ApiError::new(ExitCode::Busy, "the store's deadline"))
-        }
-        .await;
+        let failed = gate
+            .run::<()>(async { Err(ApiError::new(ExitCode::Busy, "the store's deadline")) })
+            .await;
         assert!(failed.is_err());
         let panicked = tokio::spawn({
             let gate = gate.clone();
             async move {
-                let _turn = gate.across().await.unwrap();
-                panic!("a search that panics while it holds its turn");
+                gate.run::<()>(async { panic!("a search that panics while it holds its turn") })
+                    .await
             }
         });
         assert!(panicked.await.unwrap_err().is_panic());
