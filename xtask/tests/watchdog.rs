@@ -179,9 +179,12 @@ fn a_notification_that_fails_is_tried_again() {
 #[test]
 fn a_notification_that_never_returns_is_killed_and_tried_again() {
     let watchdog = Watchdog::new();
-    // `exec`, so what hangs is the process the watchdog kills: a child left behind would
-    // hold this test's pipes open.
-    write_script(&watchdog.path("notify"), "exec sleep 30\n");
+    // It ignores SIGTERM, and so do the child and grandchild it waits on. Each holds this
+    // test's pipes open, so the run ends in time only if all of them are killed.
+    write_script(
+        &watchdog.path("notify"),
+        "trap '' TERM\n/bin/sh -c 'sleep 30; :' &\nwait\n",
+    );
     watchdog.runs(&[Unreachable]);
     let started = Instant::now();
     let output = watchdog
