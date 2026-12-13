@@ -939,6 +939,45 @@ fn stand_in(dir: &std::path::Path, file: &str, body: &str) -> Pusher {
     Pusher::new(BTreeMap::new(), program.into_os_string(), PUSH_TIMEOUT).unwrap()
 }
 
+#[tokio::test]
+async fn rex_failures_follow_the_machine_across_recipients() {
+    let dir = tempfile::tempdir().unwrap();
+    let failed = stand_in(
+        dir.path(),
+        "failed",
+        "echo warning >&2\necho refused >&2\nexit 1",
+    );
+    let ok = stand_in(dir.path(), "ok", "exit 0");
+    let metrics = Metrics::new();
+    let items = [lease(1843)];
+    for who in ["mac:w1", "mac:w2", "debian:w1"] {
+        assert_eq!(
+            failed
+                .push(&metrics, &agent(who), &PushTarget::Rex, &items, noon())
+                .await,
+            Outcome::Failed
+        );
+    }
+    let streaks = || {
+        metrics
+            .rex()
+            .active(std::time::Instant::now())
+            .map(|(m, s)| (m.to_string(), s.attempts, s.reason.clone()))
+            .collect::<Vec<_>>()
+    };
+    let pc = ("debian".to_owned(), 1, "refused".to_owned());
+    assert_eq!(
+        streaks(),
+        [pc.clone(), ("mac".to_owned(), 2, "refused".to_owned())]
+    );
+    assert_eq!(
+        ok.push(&metrics, &agent("mac:w3"), &PushTarget::Rex, &items, noon())
+            .await,
+        Outcome::Ok
+    );
+    assert_eq!(streaks(), [pc]);
+}
+
 /// A failed `rex` push says why: the last line `rex-agent` wrote to standard error, made one
 /// line and cut short; how it exited when it wrote nothing; that it couldn't run (#354, where
 /// SSH's refusal was nowhere in the log).

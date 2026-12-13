@@ -1,6 +1,7 @@
 #!/bin/bash
 # Runs inside the VM that build-base.sh is turning into the base image, passed as the argument of
-# `tart exec VM /bin/bash -c`, with main's source as the read-only share. Installs, for the VM's
+# `tart exec VM /bin/bash -c`, with main's source as the read-only share and the disk's size in GB
+# as its one argument. Checks that the system has that disk, then installs, for the VM's
 # user: rustup, the toolchain that rust-toolchain.toml pins, SurrealDB 4.0.1 (the pin, ADR 0001)
 # in ~/bin, and the crates of main's Cargo.lock in ~/.cargo, so a nightly run downloads only what
 # changed since. Every download is checked against a SHA-256 recorded here.
@@ -21,6 +22,18 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
 step() { printf '\n==> %s\n' "$*"; }
+
+step "Disk"
+# build-base.sh grows the VM's disk; the APFS container is already grown when the guest has
+# booted, with no diskutil step here. The rest of the disk, about 6 GB, is the recovery and
+# boot partitions.
+disk_gb="$1"
+container_gb=$(($(df -k / | awk 'NR==2 {print $2}') * 1024 / 1000000000))
+if ((container_gb < disk_gb - 10)); then
+  echo "the APFS container is $container_gb GB of a $disk_gb GB disk: it did not grow (README.md)" >&2
+  exit 1
+fi
+echo "APFS container: $container_gb GB"
 
 step "Command Line Tools"
 # The linker and the C compiler that some crates' build scripts run. The cirruslabs base images

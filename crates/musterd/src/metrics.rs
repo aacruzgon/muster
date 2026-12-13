@@ -14,12 +14,13 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use jiff::Timestamp;
 use muster_api::{Method as ApiMethod, OPERATIONS};
-use muster_core::{ExitCode, RenewMode};
+use muster_core::{ExitCode, Machine, RenewMode};
 use muster_store::UnreadInbox;
 use muster_store::telemetry::{StoreEvent, with_observer};
 use tokio::time::MissedTickBehavior;
 
 use crate::notifier::Waiting;
+use crate::push::Outcome;
 use crate::{AppState, doctor::host};
 
 const MINUTE: Duration = Duration::from_secs(60);
@@ -266,11 +267,72 @@ pub(crate) struct Gauges {
     pub(crate) backups: Option<host::Backups>,
 }
 
+/// Consecutive failed Rex batches by destination, across all its agents. The public
+/// counter has only one `rex` label and the minute snapshots can't measure a full streak.
+#[derive(Debug, Default)]
+pub(crate) struct RexFailures(BTreeMap<Machine, Streak>);
+
+#[derive(Debug)]
+pub(crate) struct Streak {
+    first: Instant,
+    last: Instant,
+    pub(crate) attempts: u64,
+    pub(crate) reason: String,
+}
+
+impl Streak {
+    pub(crate) fn span(&self) -> Duration {
+        self.last.duration_since(self.first)
+    }
+}
+
+impl RexFailures {
+    /// Record in completion order, taking the time under the same lock as the update.
+    pub(crate) fn record(
+        &mut self,
+        machine: &Machine,
+        outcome: Outcome,
+        reason: Option<&str>,
+        at: Instant,
+    ) {
+        let reason = match outcome {
+            Outcome::Ok => {
+                self.0.remove(machine);
+                return;
+            }
+            Outcome::Failed => reason.unwrap_or("rex-agent failed"),
+            Outcome::Timeout => "rex-agent timed out",
+            Outcome::Filtered | Outcome::Paused => return,
+        };
+        let streak = self.0.entry(machine.clone()).or_insert_with(|| Streak {
+            first: at,
+            last: at,
+            attempts: 0,
+            reason: String::new(),
+        });
+        if at.duration_since(streak.last) > HOUR {
+            streak.first = at;
+            streak.attempts = 0;
+        }
+        streak.attempts += 1;
+        streak.last = at;
+        reason.clone_into(&mut streak.reason);
+    }
+
+    /// Forget an idle destination even when there is no further push.
+    pub(crate) fn active(&mut self, now: Instant) -> impl Iterator<Item = (&Machine, &Streak)> {
+        self.0
+            .retain(|_, streak| now.duration_since(streak.last) <= HOUR);
+        self.0.iter()
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct Metrics {
     started: Instant,
     history: Mutex<History>,
     gauges: Mutex<Gauges>,
+    rex: Mutex<RexFailures>,
     /// The commits the notifier's saved cursor hasn't passed.
     commits: Waiting,
 }
@@ -284,6 +346,7 @@ impl Metrics {
         Self {
             started,
             gauges: Mutex::new(Gauges::default()),
+            rex: Mutex::default(),
             commits: Waiting::default(),
             history: Mutex::new(History {
                 current: Counts::default(),
@@ -319,6 +382,10 @@ impl Metrics {
     /// (`muster_notifier_cursor_behind_seconds`).
     pub(crate) fn commits(&self) -> &Waiting {
         &self.commits
+    }
+
+    pub(crate) fn rex(&self) -> MutexGuard<'_, RexFailures> {
+        self.rex.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn gauges(&self) -> MutexGuard<'_, Gauges> {

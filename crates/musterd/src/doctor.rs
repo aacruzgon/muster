@@ -20,7 +20,7 @@ use tokio::time::{error::Elapsed, timeout};
 
 use crate::AppState;
 use crate::config::{Config, HealthConfig};
-use crate::metrics::{Counter, Hour, Timing};
+use crate::metrics::{Counter, Hour, RexFailures, Timing};
 
 pub(crate) mod host;
 mod receipt;
@@ -35,6 +35,8 @@ const CURSOR_FAIL_AGE: Duration = Duration::from_mins(5);
 const UNREAD_SEEN_WITHIN: SignedDuration = SignedDuration::from_hours(1);
 /// The batches in the hour below which a webhook's failures aren't judged.
 const MIN_BATCHES: u64 = 10;
+const MIN_REX_FAILURES: u64 = 5;
+const MIN_REX_SPAN: Duration = Duration::from_hours(1);
 /// The machines `machine_pressure` names: those with a sample in the last hour. One silent
 /// for longer has stopped reporting, or sleeps, and drops out.
 const MACHINES_HEARD_WITHIN: SignedDuration = SignedDuration::from_hours(1);
@@ -53,7 +55,7 @@ pub fn router<S: Store + 'static>() -> Router<AppState<S>> {
 
 async fn report<S: Store>(State(state): State<AppState<S>>) -> Json<DoctorReport> {
     Json(DoctorReport {
-        checks: checks(&state, read_unread(&state)).await,
+        checks: checks(&state, read_unread(&state), Audience::Doctor).await,
     })
 }
 
@@ -75,12 +77,20 @@ pub(crate) async fn read_unread<S: Store>(state: &AppState<S>) -> Unread {
     timeout(READ_TIMEOUT, state.store().unread_inboxes()).await
 }
 
+/// Health notices can leave the server by webhook. Keep command output in doctor.
+#[derive(Clone, Copy)]
+pub(crate) enum Audience {
+    Doctor,
+    Health,
+}
+
 /// Runs the server's checks now: those this host has, in the order they are listed.
 /// `unread` is the caller's [`read_unread`], so the health timer reads the inboxes once a
 /// pass.
 pub(crate) async fn checks<S: Store>(
     state: &AppState<S>,
     unread: impl Future<Output = Unread>,
+    audience: Audience,
 ) -> Vec<CheckResult> {
     let now = state.now();
     let store = state.store();
@@ -171,7 +181,12 @@ pub(crate) async fn checks<S: Store>(
     checks.push(deadline_check(&hour));
     checks.extend(memory_check(&memory));
     checks.extend(restart_check(&restarts, now));
-    checks.push(push_failures_check(&hour));
+    checks.push(push_failures_check(
+        &hour,
+        &mut state.metrics().rex(),
+        std::time::Instant::now(),
+        audience,
+    ));
     checks.push(health_watch_check(subscriptions, now));
     checks.push(machine_pressure_check(machines, now));
     checks
@@ -619,10 +634,52 @@ fn unread_check(result: Unread, now: Timestamp) -> Option<CheckResult> {
     Some(check(DoctorCheck::UnreadInboxes, level, detail))
 }
 
-/// `push_failures`: `warn` when over 10% of a webhook's batches in the hour were `failed`,
-/// `timeout` or `paused`, with at least 10 batches. `rex` isn't judged: a push to a sleeping
-/// Mac fails by design.
-fn push_failures_check(hour: &Hour) -> CheckResult {
+/// One level for both adapters so the health timer observes the check once per pass.
+fn push_failures_check(
+    hour: &Hour,
+    rex: &mut RexFailures,
+    now: std::time::Instant,
+    audience: Audience,
+) -> CheckResult {
+    let mut failing = Vec::new();
+    if let Some(webhooks) = failing_webhooks(hour) {
+        failing.push(format!("{webhooks} ({})", hour.coverage()));
+    }
+    for (machine, streak) in rex.active(now) {
+        if streak.attempts < MIN_REX_FAILURES || streak.span() < MIN_REX_SPAN {
+            continue;
+        }
+        let why = match audience {
+            Audience::Doctor => format!("latest failure: {}", streak.reason),
+            Audience::Health => "run muster doctor for the latest reason".to_owned(),
+        };
+        failing.push(format!(
+            "rex to {machine}: all {} batches failed over {} min, {why}",
+            streak.attempts,
+            streak.span().as_secs() / 60,
+        ));
+    }
+    if failing.is_empty() {
+        check(
+            DoctorCheck::PushFailures,
+            CheckLevel::Ok,
+            format!(
+                "no webhook with 10 or more batches missed over 10% of them ({}); \
+                 no sustained rex failures",
+                hour.coverage()
+            ),
+        )
+    } else {
+        check(
+            DoctorCheck::PushFailures,
+            CheckLevel::Warn,
+            failing.join("; "),
+        )
+    }
+}
+
+/// Webhooks with at least 10 batches and over 10% failed, timed out or paused.
+fn failing_webhooks(hour: &Hour) -> Option<String> {
     // Each webhook's batches that didn't arrive, of all its batches.
     let mut webhooks: BTreeMap<&str, (u64, u64)> = BTreeMap::new();
     for (key, count) in &hour.counts.counters {
@@ -647,19 +704,7 @@ fn push_failures_check(hour: &Hour) -> CheckResult {
             format!("{target}: {missed} of {all} batches failed, timed out or were paused")
         })
         .collect();
-    let (level, detail) = if failing.is_empty() {
-        (
-            CheckLevel::Ok,
-            "no webhook with 10 or more batches missed over 10% of them".to_owned(),
-        )
-    } else {
-        (CheckLevel::Warn, failing.join("; "))
-    };
-    check(
-        DoctorCheck::PushFailures,
-        level,
-        format!("{detail} ({})", hour.coverage()),
-    )
+    (!failing.is_empty()).then(|| failing.join("; "))
 }
 
 /// `health_watch`: `warn` when no live subscription names `health`, so a change of level
