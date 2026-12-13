@@ -5,7 +5,7 @@ Measured on 2026-12-12 on the PC, on a scratch SurrealDB, for [#102](https://git
 **Verdict.**
 
 - **The time went to the sort.** Both queries read every live task of every project, 27,500 at N4's scale, through `task_status_first`, so that they could sort them by priority, age and id before the `LIMIT`. The index held a status's tasks by project, so the `LIMIT` couldn't stop the scan. Fetching each live task's record is the cost, about 6 µs each. The graph fields (`<-blocks<-task.status`, `<-parent_of<-task.defer_until`) are computed after the `LIMIT`, for the page's rows only, and cost nothing measurable. Without its `ORDER BY` the query took 6.9 ms, not 171 ms.
-- **The fix: the index in `ready`'s order, read a status at a time.** Migration `0008_task_status_order` redefines `task_status_first` as `(status, priority, created_at)`. The record id is the last key of every index entry, so the index holds each status in exactly `ORDER BY priority, created_at, id`. Each live status is now read on its own, and SurrealDB 4.0.1 reads that status's prefix in the index's order and stops at the page, with no `Sort`. The two pages are merged in the same query (`array::concat`, then the same order, `LIMIT $page START $start`).
+- **The fix: the index in `ready`'s order, read a status at a time.** Migration `0008_task_status_order` redefines `task_status_first` as `(status, priority, created_at)`. The record id is the last key of every index entry, so the index holds each status in exactly `ORDER BY priority, created_at, id`. Each live status is now read on its own, and SurrealDB 4.0.1 reads that status's prefix in the index's order and stops at the page, with no `Sort`. The two pages are merged in the same query, as its two `FROM` targets, then the same order, `LIMIT $page START $start`.
 - **`ready` across every project: 131.8 to 17.0 ms. `claim --next` with no project: 116.0 to 2.6 ms.** Medians of SurrealDB's own time at N4's scale, with CI running on the PC. Both now answer the same rows as before, which the tests check at every offset. In-project `ready` is unchanged at 7.4 ms.
 - **Target: N2's 50 ms.** The proposal is that N2 judge `ready` across every project as it judges `ready` in one project: under 50 ms at p95 at N4's scale. `requirements.md` now says so, and that is a decision for the user. `musterd` adds 3 to 4 ms to the query, as it does in one project (query 7 to 9 ms, `musterd` 11 to 12 ms in the Gate 1 record), so about 20 ms is expected in `musterd`. This was not measured through `musterd`; Phase 4's load test measures `ready` both ways.
 
@@ -49,13 +49,15 @@ Before the migration, with `task_status_first` on `(status, project, priority)`:
 With the new definition, `WHERE status = 'open' AND kind != 'epic' AND ... ORDER BY priority, created_at, id LIMIT 200` plans as `SelectProject` over `Limit` over `Filter` over an `IndexScan` of `task_status_first` at `['open']`, with no `Sort`. That holds with the `id` tie-break or without it. `status IN ['open', 'in_progress']` still plans a `UnionIndexScan` and a `Sort`, since the union of two prefixes is not in order. So the store reads the two statuses apart:
 
 ```sql
-SELECT * FROM array::concat(
+SELECT * FROM
   (SELECT ... FROM task WHERE status = 'open' AND ... ORDER BY priority, created_at, id LIMIT $upto),
   (SELECT ... FROM task WHERE status = 'in_progress' AND ... ORDER BY priority, created_at, id LIMIT $upto)
-) ORDER BY priority, created_at, id LIMIT $page START $start
+ORDER BY priority, created_at, id LIMIT $page START $start
 ```
 
-`$upto` is `$start + $page`. The page is rows `$start` to `$upto` of the merged order. A row there has fewer than `$upto` rows of its own status before it, so it is among its status's first `$upto`, and the merge loses none. Against the old query, on this database at `START 1000`, the pages were equal.
+`$upto` is `$start + $page`. The page is rows `$start` to `$upto` of the merged order. A row there has fewer than `$upto` rows of its own status before it, so it is among its status's first `$upto`, and the merge loses none. Against the old query, on this database at `START 1000`, the pages were equal. 4.0.1 plans the two targets as a `Union` of the two subqueries, each `Limit` over `Filter` over the `IndexScan`.
+
+The pages were first merged with `array::concat((SELECT ...), (SELECT ...))`, which PR #335's audit found fails on a deep page: 4.0.1 refuses an array function's output that it counts at over 1 MiB, 56 bytes an element whatever the element holds, so a merge of more than about 18,700 rows answered `Output must not exceed 1048576 bytes` (here from about `START 18,275` for `ready`, with 250 tasks in progress). Two `FROM` targets have no such cap, and answer the same pages at every offset; `everywhere_pages_read_past_the_array_function_cap` checks it.
 
 Two other ways were set aside. The first was two queries, merged and sorted in Rust: it is one more round trip per page, and it makes the store repeat SurrealDB's order of datetimes and record ids. The second was `ready` in each project in turn, which would take about 50 × 7 ms.
 
