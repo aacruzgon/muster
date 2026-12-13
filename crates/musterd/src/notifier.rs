@@ -35,10 +35,11 @@
 //! tried again while `musterd` runs: `rex` push is at least once (docs/notices.md, "Delivery
 //! guarantees"). A sweep lists, beside the feed, the recipients that owe a push, after reading
 //! `counter:notices`; each recipient that may be tried again (after its wait from
-//! `push.retry_backoff`, and never while a provider's 429 pauses its webhook) and has no push
-//! running gets a retry of its own owed notices, oldest first, through the same gate as the
-//! feed's pushes: while it runs, the recipient's new notices wait behind it, so it never has
-//! two pushes at once and its owed notices go before them. A retry takes only notices
+//! `push.retry_backoff`, cut short by a push to it that is delivered, and never while a
+//! provider's 429 pauses its webhook) and has no push running gets a retry of its own owed
+//! notices, oldest first, through the same gate as the feed's pushes: while it runs, the
+//! recipient's new notices wait behind it, so it never has two pushes at once and its owed
+//! notices go before them. A retry takes only notices
 //! numbered below the counter as the sweep read it, and below the recipient's first notice
 //! waiting in memory: the rest are the feed's, whose pushes are still to come. It tells them
 //! by their number, not by the clock, which a step back would have put behind the notices the
@@ -1250,7 +1251,8 @@ fn hold_off(
 /// Pushes one recipient's batch to its target within its timeout, and records how it ended
 /// ([`Store::settle_pushes`]): done when delivered or filtered out, one more try when it
 /// failed, timed out or was paused, and then the recipient's retries held off ([`hold_off`]),
-/// its notices having had `tries` tries at most before. A recipient with no target now owes
+/// its notices having had `tries` tries at most before. One delivered clears that hold, so the
+/// recipient's owed notices follow at the next sweep. A recipient with no target now owes
 /// nothing; one whose target can't be read stays owed, without a try counted. Whether it
 /// went: delivered, filtered out, or owed nothing.
 async fn push_one<S: Store + 'static>(
@@ -1284,8 +1286,15 @@ async fn push_one<S: Store + 'static>(
         PushSettled::Failed
     };
     settle(&state, &agent, &numbers, settled).await;
-    if !went {
-        hold_off(&pusher, &agent, &target, tries.saturating_add(1), retry);
+    match outcome {
+        // The target answers again (the Mac woke, the webhook is back): the recipient's owed
+        // pushes go at the next sweep, not after the rest of their wait.
+        Outcome::Ok => pusher.owes_none(&agent),
+        // Nothing was sent, so nothing says the target answers.
+        Outcome::Filtered => {}
+        Outcome::Failed | Outcome::Timeout | Outcome::Paused => {
+            hold_off(&pusher, &agent, &target, tries.saturating_add(1), retry);
+        }
     }
     went
 }

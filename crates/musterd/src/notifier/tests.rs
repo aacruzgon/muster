@@ -3034,6 +3034,62 @@ async fn a_push_that_fails_is_tried_again_while_the_notifier_runs() {
     assert_eq!(calls(&log).len(), 6, "pushed again after it went");
 }
 
+/// A push that is delivered clears its recipient's backoff: once the Mac that slept through
+/// two pushes takes a new notice's, the two owed ones follow at the next sweep, not after the
+/// rest of their wait, oldest first, in one push, each once.
+#[tokio::test]
+async fn a_push_that_goes_lets_the_owed_ones_follow_at_the_next_sweep() {
+    let mut fx = Fx::new().await;
+    with_cursor(&fx);
+    // A sweep every 200 ms, and a minute's wait after each push that fails.
+    fx.state
+        .notices()
+        .set_retry(schedule(200, &[60_000, 60_000, 60_000, 60_000]));
+    // The Mac sleeps through the first two pushes.
+    let log = rex_counting(&fx, &[1, 2], &[]);
+    fx.push_to_rex("mac:w1").await;
+    fx.watch("mac:w1", Some("uwb"), &[NoticeKind::Closed]).await;
+    let tasks = [fx.task().await, fx.task().await, fx.task().await];
+    fx.start();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut numbers = Vec::new();
+    for (i, task) in tasks.iter().enumerate() {
+        fx.close("mac:orch", task, Credential::Force).await;
+        let _ = called(&log, 2 * (i + 1)).await;
+        numbers.push(fx.inbox("mac:w1").await.pop().unwrap().number);
+        if i < 2 {
+            let want: Vec<(String, u64, u32)> = numbers
+                .iter()
+                .map(|n| ("mac:w1".to_owned(), n.get(), 1))
+                .collect();
+            assert_eq!(fx.wait_owed(&want).await, want, "after push {}", i + 1);
+        }
+    }
+    let woke = std::time::Instant::now();
+    let pushed = called(&log, 9).await;
+    let followed = woke.elapsed();
+    let line = |i: usize| format!("[muster #{}] {}: closed", numbers[i], tasks[i]);
+    assert_eq!(
+        pushed,
+        [
+            format!("mac:w1 {}", line(0)),
+            "done".to_owned(),
+            format!("mac:w1 {}", line(1)),
+            "done".to_owned(),
+            format!("mac:w1 {}", line(2)),
+            "done".to_owned(),
+            format!("mac:w1 {}", line(0)),
+            line(1),
+            "done".to_owned(),
+        ],
+        "the owed ones followed {followed:?} after the push that went"
+    );
+    assert!(followed < Duration::from_secs(5), "{followed:?}");
+    assert_eq!(fx.wait_owed(&[]).await, []);
+    tokio::time::sleep(Duration::from_millis(1_000)).await;
+    assert_eq!(calls(&log).len(), 9, "pushed again after it went");
+}
+
 /// A retry takes only the recipient's notices below its first one waiting in the window's
 /// batch, whatever counter the sweep read: those are its batch's to push, once, after the
 /// retry, which runs as the recipient's push.

@@ -535,7 +535,7 @@ impl Pusher {
             .is_none_or(|until| *until <= now)
     }
 
-    /// `agent` owes no push now: it is held back no longer.
+    /// `agent` owes no push now, or a push to it was just delivered: it is held back no longer.
     pub fn owes_none(&self, agent: &AgentId) {
         self.retry_at
             .lock()
