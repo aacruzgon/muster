@@ -643,15 +643,23 @@ def worker_git_env(wt, repo):
     return dict(os.environ, GIT_COMMON_DIR=common)
 
 
+def worktree_worker(top):
+    """The meta of the worker whose worktree is the folder `top`, else None."""
+    # spawn -w names the worktree folder after the run.
+    top = os.path.realpath(top)
+    meta = read_json(os.path.join(run_dir(os.path.basename(top)), "meta.json"), {}) or {}
+    if meta.get("worktree") and os.path.realpath(meta["worktree"]) == top:
+        return meta
+    return None
+
+
 def check_git_cwd(cwd):
     """Git discovery can start in a worker's subdirectory, including for wt-prune."""
     top = os.path.realpath(cwd)
     while top != os.path.dirname(top):
         if os.path.lexists(os.path.join(top, ".git")):
-            # spawn -w names the worktree folder after the run.
-            name = os.path.basename(top)
-            meta = read_json(os.path.join(run_dir(name), "meta.json"), {}) or {}
-            if meta.get("worktree") and os.path.realpath(meta["worktree"]) == top:
+            meta = worktree_worker(top)
+            if meta:
                 return checked_git_dirs(top, meta["repo"])
             return checked_git_dirs(top)
         top = os.path.dirname(top)
@@ -1030,12 +1038,16 @@ def build_busy(path):
     return False
 
 
+SANDBOXED_AGENTS = ("codex", "agy")  # can write their worktree's git dir (#315)
+
+
 def seed_build(repo, wt, branch, source_branch=None):
     """Give a new worktree a warm build by copying a sibling worktree's gitignored
     build output into it with Worktrunk (`wt step copy-ignored`). On APFS the copy is
     a clone: tens of GB in seconds and almost no extra disk until files change. A
     clone only works within one volume, so the source must be on the new worktree's
-    volume; a sibling that is mid-build is skipped. Returns (source path or None, note)."""
+    volume; a sibling that is mid-build is skipped, and so is a Codex or agy worker's.
+    Returns (source path or None, note)."""
     wtbin = shutil.which("wt")
     if not wtbin:
         return None, "no warm build: Worktrunk (wt) is not installed"
@@ -1069,14 +1081,24 @@ def seed_build(repo, wt, branch, source_branch=None):
     for _, path, b in sorted(cands, reverse=True):
         if build_busy(path):
             continue
-        check_git_cwd(path)
+        # Never from a sandboxed worker's worktree (#315): Worktrunk runs git there, with
+        # GIT_COMMON_DIR and the like removed, so the worker's admin files could pick git's
+        # config; and its build output (test binaries, proc-macro libraries) would run
+        # unsandboxed in the new worktree.
+        if (worktree_worker(path) or {}).get("agent") in SANDBOXED_AGENTS:
+            continue
+        try:
+            check_git_cwd(path)
+        except SystemExit:
+            continue  # its refusal is on stderr; the next sibling may do
         p = subprocess.run([wtbin, "-y", "step", "copy-ignored", "--from", b, "--to", branch],
                            cwd=wt, capture_output=True, text=True)
         msg = (p.stdout + p.stderr).strip().splitlines()
         if p.returncode != 0:
             return None, "no warm build: wt failed copying from %s: %s" % (b, " ".join(msg[-2:]))
         return path, "warm build from %s: %s" % (b, msg[-1] if msg else "copied")
-    return None, "no warm build: every sibling with build output is mid-build"
+    return None, ("no warm build: every sibling with build output is mid-build, unsafe or a "
+                  "Codex or agy worker's")
 
 
 # ---------------------------------------------------------------- Claude Code worktree hooks

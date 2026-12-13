@@ -553,6 +553,41 @@ class WorktreeGuardTest(Base):
             self.ra.cmd_close(self.close)
         self.pane.assert_not_called()
 
+    def seed(self, new):
+        """seed_build for worktree `new` with a stand-in for Worktrunk: the source, real path."""
+        real = subprocess.run
+
+        def run(argv, *args, **kw):
+            if argv[0] == "/x/wt":
+                return subprocess.CompletedProcess(argv, 0, "copied", "")
+            return real(argv, *args, **kw)
+        with mock.patch.object(shutil, "which", return_value="/x/wt"), \
+                mock.patch.object(subprocess, "run", side_effect=run), \
+                mock.patch.object(self.ra, "build_busy", return_value=False), \
+                contextlib.redirect_stderr(io.StringIO()):
+            src, _ = self.ra.seed_build(self.repo, new, "n")
+        return src and os.path.realpath(src)
+
+    def test_seeding_never_copies_from_a_sandboxed_worker(self):
+        # Worktrunk runs git in the sibling it copies from without GIT_COMMON_DIR, so nothing
+        # pins what the worker's admin files name; and the worker's build output would run
+        # unsandboxed in the new worktree.
+        new = os.path.join(self.tmp.name, "new")
+        self.git(self.repo, "worktree", "add", "-q", new, "-b", "n")
+        os.makedirs(os.path.join(self.repo, "target"))
+        os.utime(os.path.join(self.repo, "target"), (1, 1))  # the worktree's build is newer
+        os.makedirs(os.path.join(self.wt, "target"))
+        self.assertEqual(self.seed(new), os.path.realpath(self.wt))  # nobody's worktree
+        for agent in ("codex", "agy"):
+            with self.subTest(agent=agent):
+                self.worker(agent)
+                self.assertEqual(self.seed(new), os.path.realpath(self.repo))
+        self.worker("claude")
+        self.assertEqual(self.seed(new), os.path.realpath(self.wt))
+        # An unsafe sibling is skipped, not fatal: the spawn goes on from the next one.
+        (self.admin / "commondir").write_text(str(self.evil_common()[0]) + "\n")
+        self.assertEqual(self.seed(new), os.path.realpath(self.repo))
+
 
 class ReviveTest(Base):
     def test_a_remote_resume_has_no_permission_flags(self):
