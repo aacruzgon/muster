@@ -176,7 +176,7 @@ pub(crate) enum SocketError {
     NotASocket(PathBuf),
     /// Another process holds the exclusive lock.
     #[error(
-        "the admin socket lock for {} is held: stop `musterd` first, the one that answers on that socket, or wait for the other admin command to finish; for a scratch server, leave that `musterd` running and see docs/testing.md, \"A scratch server by hand\"",
+        "the admin socket lock for {} is held: stop `musterd` first, the one that answers on that socket, or wait for the other admin command to finish; if that is the live `musterd` and yours is a scratch server, leave it running and see docs/testing.md, \"A scratch server by hand\"",
         .0.display()
     )]
     LockHeld(PathBuf),
