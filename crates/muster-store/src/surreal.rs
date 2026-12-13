@@ -2183,13 +2183,21 @@ impl Store for SurrealStore {
         crate::telemetry::observe("purge_notices", notice::purge_notices(self, before)).await
     }
 
+    async fn owing_recipients(&self) -> StoreResult<Vec<crate::Owing>> {
+        crate::telemetry::observe("owing_recipients", notice::owing_recipients(self)).await
+    }
+
     async fn pending_pushes(
         &self,
-        after: Option<(muster_core::AgentId, muster_core::NoticeNumber)>,
+        agent: &muster_core::AgentId,
+        after: muster_core::NoticeNumber,
         limit: NonZeroU32,
     ) -> StoreResult<Vec<crate::PendingPush>> {
-        crate::telemetry::observe("pending_pushes", notice::pending_pushes(self, after, limit))
-            .await
+        crate::telemetry::observe(
+            "pending_pushes",
+            notice::pending_pushes(self, agent, after, limit),
+        )
+        .await
     }
 
     async fn settle_pushes(

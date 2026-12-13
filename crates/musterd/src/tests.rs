@@ -378,9 +378,13 @@ impl Store for StatusOnly {
     async fn purge_notices(&self, _: Timestamp) -> StoreResult<u64> {
         self.other()
     }
+    async fn owing_recipients(&self) -> StoreResult<Vec<muster_store::Owing>> {
+        self.other()
+    }
     async fn pending_pushes(
         &self,
-        _: Option<(AgentId, muster_core::NoticeNumber)>,
+        _: &AgentId,
+        _: muster_core::NoticeNumber,
         _: core::num::NonZeroU32,
     ) -> StoreResult<Vec<muster_store::PendingPush>> {
         self.other()

@@ -141,6 +141,10 @@ pub enum Command {
     /// Import tasks from JSONL.
     Import(ImportArgs),
     /// Export the whole database as JSONL. Per-project export (--project) isn't built yet.
+    // Wait until clap has copied the global flag onto this subcommand.
+    #[command(defer(|cmd| cmd.mut_arg("project", |arg| {
+        arg.help("Refused until per-project export is built")
+    })))]
     Export,
     /// Server reachability and versions.
     Status,
@@ -824,6 +828,18 @@ mod tests {
     #[test]
     fn the_command_surface_is_consistent() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn export_help_explains_why_project_is_refused() {
+        let help = Cli::try_parse_from(["muster", "export", "--help"]).unwrap_err();
+        assert_eq!(help.kind(), clap::error::ErrorKind::DisplayHelp);
+        let text = help.to_string();
+        let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            words.contains("--project <PROJECT> Refused until per-project export is built"),
+            "{text}"
+        );
     }
 
     #[test]

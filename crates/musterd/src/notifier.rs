@@ -127,13 +127,10 @@ pub const HOLD: usize = 100;
 /// so no push carries more.
 pub const RETRY_PAGE: NonZeroU32 = NonZeroU32::new(100).expect("not zero");
 
-/// How many times the retry tries to read the owed pushes (`counter:notices`, then each
-/// page) before it leaves them for the next sweep: the reads that fail, in all.
+/// How many times the retry tries to read the owed pushes (`counter:notices`, then the
+/// recipients that owe them, then each page) before it leaves them for the next sweep: the
+/// reads that fail, in all.
 pub const RETRY_READS: u32 = 3;
-
-/// Past every notice number a store holds (SurrealDB keeps one as a signed 64-bit integer):
-/// a sweep reads the owed pushes after a recipient's with it, to find the next recipient.
-const PAST_EVERY_NUMBER: NoticeNumber = NoticeNumber::new(i64::MAX.unsigned_abs());
 
 /// The most unpassed commits [`Waiting`] keeps: five and a half hours of N4's peak, long
 /// after `notifier_cursor` has failed. Only the newest are dropped past it, so the oldest's
@@ -471,11 +468,11 @@ struct Open {
 
 /// What a sweep of the owed pushes found: `counter:notices` as it read it before it listed
 /// anything, every notice numbered at or above it written since, and the recipients that
-/// owe a push.
+/// owe a push, each with the number of its first owed notice.
 #[derive(Debug)]
 struct Sweep {
     below: NoticeNumber,
-    owing: BTreeSet<AgentId>,
+    owing: BTreeMap<AgentId, NoticeNumber>,
 }
 
 impl<S: Store + 'static> Notifier<S> {
@@ -831,8 +828,9 @@ impl<S: Store + 'static> Notifier<S> {
     /// recipient that is busy waits for the next sweep.
     fn retry_owed(&mut self, sweep: Sweep) {
         let now = tokio::time::Instant::now();
-        self.pusher.keep_only(&sweep.owing);
-        for agent in sweep.owing {
+        self.pusher
+            .keep_only(&sweep.owing.keys().cloned().collect());
+        for (agent, first) in sweep.owing {
             if self.pushes.busy.contains_key(&agent) || !self.pusher.may_retry(&agent, now) {
                 continue;
             }
@@ -847,6 +845,7 @@ impl<S: Store + 'static> Notifier<S> {
                     self.state.clone(),
                     Arc::clone(&self.pusher),
                     agent.clone(),
+                    first,
                     below,
                     Arc::clone(&self.retry),
                 ))
@@ -1085,11 +1084,10 @@ fn key(notice: &NewNotice) -> NoticeKey {
 }
 
 /// One sweep's list of the owed pushes ([`Sweep`]): `counter:notices` first, then the
-/// recipients that owe a push, one read each, the first owed notice after the last
-/// recipient's. A read that fails is logged, counted for `muster doctor`
-/// ([`Hub::owed_read_failures`]) and tried again after a poll, [`RETRY_READS`] times in all;
-/// then the sweep lists nothing, and the owed pushes wait for the next. A sweep that reads
-/// them all clears that count.
+/// recipients that owe a push, in one read ([`Store::owing_recipients`]). A read that fails is
+/// logged, counted for `muster doctor` ([`Hub::owed_read_failures`]) and tried again after a
+/// poll, [`RETRY_READS`] times in all; then the sweep lists nothing, and the owed pushes wait
+/// for the next. A sweep that reads them all clears that count.
 async fn list_owed<S: Store>(state: AppState<S>) -> Option<Sweep> {
     let mut failed = 0;
     let below = loop {
@@ -1103,25 +1101,18 @@ async fn list_owed<S: Store>(state: AppState<S>) -> Option<Sweep> {
             }
         }
     };
-    let mut owing = BTreeSet::new();
-    let mut after = None;
     loop {
-        match state
-            .store()
-            .pending_pushes(after.clone(), NonZeroU32::MIN)
-            .await
-        {
-            Ok(page) => {
-                let Some(owed) = page.into_iter().next() else {
-                    state
-                        .notices()
-                        .owed_read_failures
-                        .store(0, Ordering::Relaxed);
-                    return Some(Sweep { below, owing });
-                };
-                let agent = owed.notice.agent;
-                after = Some((agent.clone(), PAST_EVERY_NUMBER));
-                owing.insert(agent);
+        match state.store().owing_recipients().await {
+            Ok(owing) => {
+                state
+                    .notices()
+                    .owed_read_failures
+                    .store(0, Ordering::Relaxed);
+                let owing = owing
+                    .into_iter()
+                    .map(|owing| (owing.agent, owing.first))
+                    .collect();
+                return Some(Sweep { below, owing });
             }
             Err(error) => {
                 if !read_failed(&state, &mut failed, &error) {
@@ -1153,18 +1144,20 @@ fn read_failed<S: Store>(
     true
 }
 
-/// Pushes `agent`'s owed notices numbered below `below` again, oldest first, a page of
-/// [`RETRY_PAGE`] at a time, one push each: a retry, run as the recipient's push, so nothing
-/// else is pushed to it meanwhile ([`Notifier::retry_owed`]). One tried
-/// [`RetrySchedule::tries`] times, or made [`PUSH_RETRY_WINDOW`] ago or more, is given up
-/// instead. It stops at a push that
-/// doesn't go, which holds the recipient's retries off ([`hold_off`]), or at a read that fails
+/// Pushes `agent`'s owed notices numbered below `below` again, oldest first, from `first`, the
+/// first the sweep listed (none below it can come to be owed since), a page of [`RETRY_PAGE`]
+/// at a time, one push each, reading its inbox from `first` on, not all of it: a retry, run
+/// as the recipient's push, so nothing else is pushed to it meanwhile
+/// ([`Notifier::retry_owed`]). One tried [`RetrySchedule::tries`] times, or made
+/// [`PUSH_RETRY_WINDOW`] ago or more, is given up instead. It stops at a push that doesn't
+/// go, which holds the recipient's retries off ([`hold_off`]), or at a read that fails
 /// [`RETRY_READS`] times, and leaves the rest owed. While a provider's 429 pauses its webhook
 /// it pushes nothing and counts no try, and holds the retries off until the pause ends.
 async fn retry_recipient<S: Store + 'static>(
     state: AppState<S>,
     pusher: Arc<Pusher>,
     agent: AgentId,
+    first: NoticeNumber,
     below: NoticeNumber,
     retry: Arc<RetrySchedule>,
 ) {
@@ -1182,7 +1175,7 @@ async fn retry_recipient<S: Store + 'static>(
             return;
         }
     }
-    let mut after = NoticeNumber::NONE;
+    let mut after = NoticeNumber::new(first.get().saturating_sub(1));
     loop {
         let Some(page) = read_owed(&state, &agent, after, RETRY_PAGE).await else {
             return;
@@ -1190,7 +1183,7 @@ async fn retry_recipient<S: Store + 'static>(
         let read = page.len();
         let mine: Vec<PendingPush> = page
             .into_iter()
-            .take_while(|owed| owed.notice.agent == agent && owed.notice.number < below)
+            .take_while(|owed| owed.notice.number < below)
             .collect();
         let Some(last) = mine.last().map(|owed| owed.notice.number) else {
             pusher.owes_none(&agent);
@@ -1358,7 +1351,7 @@ async fn read_back<S: Store + 'static>(
         let read = page.len();
         let mine: Vec<PendingPush> = page
             .into_iter()
-            .take_while(|owed| owed.notice.agent == *agent && owed.notice.number <= spill.last)
+            .take_while(|owed| owed.notice.number <= spill.last)
             .collect();
         let Some(last) = mine.last().map(|owed| owed.notice.number) else {
             return;
@@ -1408,11 +1401,7 @@ async fn read_owed<S: Store>(
 ) -> Option<Vec<PendingPush>> {
     let mut tried = 0;
     loop {
-        match state
-            .store()
-            .pending_pushes(Some((agent.clone(), after)), limit)
-            .await
-        {
+        match state.store().pending_pushes(agent, after, limit).await {
             Ok(page) => return Some(page),
             Err(error) => {
                 state

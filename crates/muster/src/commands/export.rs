@@ -62,6 +62,8 @@ mod tests {
         let rig = Rig::behind_proxy();
         for args in [
             ["export", "--project", "uwb"],
+            ["--json", "export", "--project=uwb"],
+            ["--project", "uwb", "export"],
             ["--json", "--project=uwb", "export"],
         ] {
             let run = rig.run(&args);

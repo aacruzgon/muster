@@ -23,8 +23,8 @@ use crate::commit::task_record;
 use crate::request::CountOverflow;
 use crate::surreal::{Fail, Param, Stmt, SurrealStore, to_datetime};
 use crate::{
-    Inbox, InboxQuery, PendingPush, PushBacklog, PushSettled, Respond, StoreError, StoreResult,
-    UNREAD_COUNTED, UnreadInbox, WriteContext, Written,
+    Inbox, InboxQuery, Owing, PendingPush, PushBacklog, PushSettled, Respond, StoreError,
+    StoreResult, UNREAD_COUNTED, UnreadInbox, WriteContext, Written,
 };
 
 const ID: Param = Param::new("id");
@@ -42,7 +42,6 @@ const THROUGH: Param = Param::new("through");
 const PUSH: Param = Param::new("push");
 const BEFORE_TIME: Param = Param::new("before_time");
 const PENDING: Param = Param::new("pending");
-const AFTER_ID: Param = Param::new("after_id");
 const IDS: Param = Param::new("ids");
 const AT: Param = Param::new("at");
 const SINCE: Param = Param::new("since");
@@ -70,13 +69,19 @@ const SET_PUSH: &str = "UPDATE $id SET push = $push RETURN NONE";
 const SET_PUSH_IF_UNSET: &str =
     "UPDATE $id SET push = IF push = NONE THEN $push ELSE push END RETURN VALUE push";
 const PUSH_TARGET: &str = "SELECT VALUE push FROM ONLY $id";
-/// The owed pushes after a key, in key order; `notice:['', 0]`, below every key, for the
-/// first page.
+/// The agents that owe a push, each once, with its first owed notice's number: a read of
+/// `notice_push`'s owed entries alone, whatever the inboxes hold.
+const OWING: &str = "SELECT agent, math::min(record::id(id)[1]) AS first \
+    FROM notice WHERE push_pending = true GROUP BY agent";
+/// One agent's owed pushes after a number, in number order: a scan of that agent's key range
+/// from the number on, as [`PAGE`] reads an inbox, not of `notice_push` from its start, which
+/// lists every agent's owed pushes before this one's.
 const PENDING_PAGE: &str = "SELECT agent, record::id(id)[1] AS number, kind, \
     (IF task != NONE THEN record::id(task) END) AS task, \
     (IF event != NONE THEN record::id(event) END) AS event, \
     source, health, created_at, push_tries AS tries \
-    FROM notice WHERE push_pending = true AND id > $after_id ORDER BY id LIMIT $limit";
+    FROM notice:[$agent, $after_number]>..[$agent, ..] WHERE push_pending = true \
+    ORDER BY id LIMIT $limit";
 const SETTLE_DONE: &str =
     "UPDATE $ids SET push_pending = false WHERE push_pending = true RETURN NONE";
 const SETTLE_FAILED: &str = "UPDATE $ids SET push_tries += 1 WHERE push_pending = true RETURN NONE";
@@ -152,6 +157,13 @@ struct PendingRow {
     #[serde(flatten)]
     row: NoticeRow,
     tries: i64,
+}
+
+/// A recipient as [`OWING`] lists it.
+#[derive(Deserialize)]
+struct OwingRow {
+    agent: String,
+    first: u64,
 }
 
 /// [`BACKLOG`]'s answer.
@@ -557,26 +569,49 @@ pub(crate) async fn purge_notices(store: &SurrealStore, before: Timestamp) -> St
         .await
 }
 
-/// [`crate::Store::pending_pushes`].
-pub(crate) async fn pending_pushes(
-    store: &SurrealStore,
-    after: Option<(AgentId, NoticeNumber)>,
-    limit: core::num::NonZeroU32,
-) -> StoreResult<Vec<PendingPush>> {
-    let after = &after;
+/// [`crate::Store::owing_recipients`].
+pub(crate) async fn owing_recipients(store: &SurrealStore) -> StoreResult<Vec<Owing>> {
     store
         .read(|tx| async move {
             let result = async {
-                let after_id = if let Some((agent, number)) = after {
-                    notice_record(agent, *number)?
-                } else {
-                    let key: Array = vec![Value::String(String::new()), 0_i64.into_value()].into();
-                    RecordId::new("notice", key)
-                };
+                let mut res = tx.run(Stmt::new(OWING)).await?;
+                let rows: Vec<serde_json::Value> = res.take(0)?;
+                let owing = rows
+                    .into_iter()
+                    .map(|row| {
+                        let row: OwingRow = serde_json::from_value(row).map_err(BadNotice::Row)?;
+                        let agent = row.agent.parse().map_err(BadNotice::Agent)?;
+                        Ok((agent, NoticeNumber::new(row.first)))
+                    })
+                    .collect::<Result<BTreeMap<AgentId, NoticeNumber>, BadNotice>>()?;
+                Ok(owing
+                    .into_iter()
+                    .map(|(agent, first)| Owing { agent, first })
+                    .collect())
+            }
+            .await;
+            (tx, result)
+        })
+        .await
+}
+
+/// [`crate::Store::pending_pushes`].
+pub(crate) async fn pending_pushes(
+    store: &SurrealStore,
+    agent: &AgentId,
+    after: NoticeNumber,
+    limit: core::num::NonZeroU32,
+) -> StoreResult<Vec<PendingPush>> {
+    // No notice is numbered past `i64::MAX`, so an `after` beyond it is an empty page.
+    let after = i64::try_from(after.get()).unwrap_or(i64::MAX);
+    store
+        .read(|tx| async move {
+            let result = async {
                 let mut res = tx
                     .run(
                         Stmt::new(PENDING_PAGE)
-                            .bind(AFTER_ID, after_id)
+                            .bind(AGENT, agent.to_string())
+                            .bind(AFTER, after)
                             .bind(LIMIT, i64::from(limit.get())),
                     )
                     .await?;
