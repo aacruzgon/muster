@@ -37,6 +37,9 @@ enum StatusIs {
     Down,
     /// Never answers.
     Hangs,
+    /// Answers, and an export sends a page of projects, then after a pause ends, or fails
+    /// if `breaks`.
+    Exports { breaks: bool },
 }
 
 /// A [`Store`] for the server's own tests: only `status` works, as `/readyz` needs. Every
@@ -68,6 +71,10 @@ impl StatusOnly {
 impl Store for StatusOnly {
     async fn status(&self) -> StoreResult<DatabaseStatus> {
         match self.status {
+            StatusIs::Exports { .. } => Ok(DatabaseStatus {
+                surrealdb_version: "4.0.1".into(),
+                schema_version: SchemaVersion(1),
+            }),
             StatusIs::Ready(version) => Ok(DatabaseStatus {
                 surrealdb_version: "4.0.1".into(),
                 schema_version: SchemaVersion(version),
@@ -106,7 +113,31 @@ impl Store for StatusOnly {
         self.other()
     }
     fn export(&self, _: std::num::NonZeroU32) -> muster_store::ExportPages {
-        muster_store::ExportPages::ready(vec![self.other()])
+        let StatusIs::Exports { breaks } = self.status else {
+            return muster_store::ExportPages::ready(vec![self.other()]);
+        };
+        let (out, pages) = muster_store::ExportPages::channel();
+        tokio::spawn(async move {
+            let project = Project {
+                key: "uwb".parse().unwrap(),
+                name: ProjectName::new("UWB").unwrap(),
+                repos: Vec::new(),
+                next_number: muster_core::TaskNumber::FIRST,
+                created_at: "2026-12-13T10:00:00Z".parse().unwrap(),
+            };
+            let page = muster_store::ExportPage::Projects(vec![project; 40]);
+            if !out.send(Ok(page)).await {
+                return;
+            }
+            // The answer's head and first page leave before the next page is ready.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            if breaks {
+                let _ = out
+                    .send(Err(StoreError::Unavailable("a page failed".into())))
+                    .await;
+            }
+        });
+        pages
     }
     async fn archivable_events(
         &self,
@@ -1643,4 +1674,105 @@ async fn an_export_whose_store_cant_be_read_is_a_problem_before_it_starts() {
     let (status, _, problem) = problem_of(response).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(problem.code(), ExitCode::Unreachable);
+}
+
+/// `GET /v1/export` over a real socket, served by [`serve`], asking for zstd as `muster
+/// export` does: the answer's head and its raw chunked body, read until the server closes.
+async fn export_on_the_wire(breaks: bool) -> (String, Vec<u8>) {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let listener = bind_listener(loopback(0), Retry::Never, FAST)
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let SocketAddr::V4(own) = addr else {
+        panic!("not v4")
+    };
+    let peers = FixedPeers::new().with(IpAddr::V4(Ipv4Addr::LOCALHOST), "acruzdebian", Some(OWNER));
+    let auth = Arc::new(Auth::new(
+        peers,
+        &["acruzdebian".to_owned()],
+        own,
+        Arc::new(tokens()),
+    ));
+    let state = AppState::new(
+        Arc::new(StatusOnly::new(StatusIs::Exports { breaks })),
+        config(),
+    );
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(serve(listener, state, auth, async move {
+        let _ = stopped.await;
+    }));
+    let mut conn = tokio::net::TcpStream::connect(addr).await.unwrap();
+    conn.write_all(
+        b"GET /v1/export HTTP/1.1\r\nHost: musterd\r\nAuthorization: Bearer debian-token\r\n\
+          muster-agent: debian:w1\r\nAccept-Encoding: zstd\r\nConnection: close\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let mut raw = Vec::new();
+    // A cut-off answer may end in a reset rather than a close: what came before it counts.
+    let mut buf = [0_u8; 8192];
+    while let Ok(n @ 1..) = conn.read(&mut buf).await {
+        raw.extend_from_slice(&buf[..n]);
+    }
+    stop.send(()).unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(5), server).await;
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .unwrap_or_else(|| panic!("no answer: {:?}", String::from_utf8_lossy(&raw)));
+    let head = String::from_utf8(raw[..split].to_vec())
+        .unwrap()
+        .to_lowercase();
+    (head, raw[split + 4..].to_vec())
+}
+
+/// The data of a chunked body, and whether it ended with its last chunk.
+fn dechunk(mut body: &[u8]) -> (Vec<u8>, bool) {
+    let mut data = Vec::new();
+    loop {
+        let Some(eol) = body.windows(2).position(|w| w == b"\r\n") else {
+            return (data, false);
+        };
+        let size = usize::from_str_radix(core::str::from_utf8(&body[..eol]).unwrap(), 16).unwrap();
+        body = &body[eol + 2..];
+        if size == 0 {
+            return (data, body == b"\r\n");
+        }
+        if body.len() < size + 2 {
+            return (data, false);
+        }
+        data.extend_from_slice(&body[..size]);
+        body = &body[size + 2..];
+    }
+}
+
+#[tokio::test]
+async fn a_compressed_export_whose_page_fails_never_ends_on_the_wire() {
+    // The control: a whole export ends with its last chunk, and its zstd frame is whole.
+    let (head, body) = export_on_the_wire(false).await;
+    assert!(head.starts_with("http/1.1 200"), "{head}");
+    assert!(head.contains("content-encoding: zstd"), "{head}");
+    assert!(head.contains("transfer-encoding: chunked"), "{head}");
+    let (data, ended) = dechunk(&body);
+    assert!(ended, "a whole export ends with its last chunk");
+    let text = String::from_utf8(zstd::decode_all(data.as_slice()).unwrap()).unwrap();
+    assert_eq!(text.lines().count(), 40);
+
+    // A page that fails after the first was sent: the answer has begun, and must break.
+    let (head, body) = export_on_the_wire(true).await;
+    assert!(head.starts_with("http/1.1 200"), "{head}");
+    assert!(head.contains("content-encoding: zstd"), "{head}");
+    let (data, ended) = dechunk(&body);
+    assert!(
+        !ended,
+        "a cut-off export must never end with its last chunk"
+    );
+    assert!(
+        !data.is_empty(),
+        "the first page was sent before the failure"
+    );
+    // Nor may what was sent decompress as a whole zstd frame.
+    assert!(zstd::decode_all(data.as_slice()).is_err());
 }
