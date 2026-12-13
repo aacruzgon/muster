@@ -1210,6 +1210,11 @@ mod tests {
             pause: Duration,
             end: bool,
         },
+        /// Reads the request, then answers 200 with these lines in zstd, flushed but with
+        /// the frame never finished, and a `Content-Length` that matches: the HTTP answer
+        /// is whole, its zstd stream cut off, as a proxy that ended a cut-off chunked
+        /// answer cleanly would pass it on.
+        ZstdUnfinished(&'static str),
     }
 
     fn ok(body: &str) -> Act {
@@ -1353,6 +1358,20 @@ mod tests {
             }
             Act::Zstd(body) => {
                 let body = zstd::bulk::compress(body.as_bytes(), 0)?;
+                write!(
+                    out,
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\
+                     Content-Encoding: zstd\r\n{HEADER_API_VERSION}: {API_VERSION}\r\n\
+                     {HEADER_MIN_CLI_VERSION}: {CLI_VERSION}\r\n\r\n",
+                    body.len()
+                )?;
+                out.write_all(&body)
+            }
+            Act::ZstdUnfinished(lines) => {
+                let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 0)?;
+                encoder.write_all(lines.as_bytes())?;
+                encoder.flush()?;
+                let body = encoder.get_ref().clone();
                 write!(
                     out,
                     "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\
@@ -1640,6 +1659,18 @@ mod tests {
         assert!(matches!(e, ClientError::Broken { .. }), "{e:?}");
         assert_eq!(e.exit_code(), ExitCode::Unreachable);
         // Never sent again: its lines were already handed on.
+        assert_eq!(server.seen().len(), 1);
+    }
+
+    #[test]
+    fn a_streamed_zstd_answer_whose_frame_never_ends_is_broken_not_whole() {
+        let server = TestServer::start(vec![Act::ZstdUnfinished("{\"a\":1}\n{\"a\":2}\n")]);
+        let (lines, end) = streamed(&client(&server));
+        assert_eq!(lines, [r#"{"a":1}"#, r#"{"a":2}"#]);
+        let Err(NdjsonError::Client(e)) = end else {
+            panic!("an unfinished zstd frame must not pass for a whole answer: {end:?}");
+        };
+        assert_eq!(e.exit_code(), ExitCode::Unreachable, "{e:?}");
         assert_eq!(server.seen().len(), 1);
     }
 
