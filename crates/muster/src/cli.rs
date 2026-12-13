@@ -140,7 +140,7 @@ pub enum Command {
     Host(HostCommand),
     /// Import tasks from JSONL.
     Import(ImportArgs),
-    /// Export tasks as JSONL.
+    /// Export the whole database as JSONL. Per-project export (--project) isn't built yet.
     Export,
     /// Server reachability and versions.
     Status,

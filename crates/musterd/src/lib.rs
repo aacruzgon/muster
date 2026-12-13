@@ -604,6 +604,7 @@ pub struct AppState<S> {
     metrics: Arc<metrics::Metrics>,
     notices: Arc<notifier::Hub>,
     reports: Arc<routes::Reports>,
+    searches: Arc<routes::SearchGate>,
     stopping: Arc<tokio::sync::watch::Sender<bool>>,
 }
 
@@ -618,6 +619,7 @@ impl<S> Clone for AppState<S> {
             metrics: Arc::clone(&self.metrics),
             notices: Arc::clone(&self.notices),
             reports: Arc::clone(&self.reports),
+            searches: Arc::clone(&self.searches),
             stopping: Arc::clone(&self.stopping),
         }
     }
@@ -644,6 +646,7 @@ impl<S> AppState<S> {
             metrics: Arc::new(metrics::Metrics::new()),
             notices: Arc::new(notifier::Hub::new()),
             reports: Arc::default(),
+            searches: Arc::default(),
             stopping: Arc::new(tokio::sync::watch::Sender::new(false)),
         }
     }
@@ -687,6 +690,11 @@ impl<S> AppState<S> {
     /// When each machine last had a load sample kept.
     pub(crate) fn reports(&self) -> &routes::Reports {
         &self.reports
+    }
+
+    /// The cap on searches across every project at once ([`routes::SearchGate`]).
+    pub(crate) fn searches(&self) -> &routes::SearchGate {
+        &self.searches
     }
 
     /// The shared vitals.
