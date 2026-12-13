@@ -2536,11 +2536,13 @@ async fn an_owed_push_made_on_a_clock_that_was_ahead_is_pushed_at_the_next_start
 
 /// A store that can't read `counter:notices` holds back no new notice: the sweep tries it
 /// [`super::RETRY_READS`] times in all, beside the feed, and then leaves the owed push for the
-/// next sweep, while the notifier writes and pushes a new notice.
+/// next sweep, while the notifier writes and pushes a new notice. The next sweep that reads
+/// it pushes the owed one and clears the failed reads doctor reports.
 #[tokio::test]
 async fn a_counter_that_cant_be_read_holds_back_no_new_notice() {
     let mut fx = Fx::new().await;
     with_cursor(&fx);
+    fx.state.notices().set_retry_every(Duration::from_secs(4));
     let log = stand_in(&fx, 0, None);
     fx.push_to_rex("mac:w2").await;
     fx.watch("mac:w2", Some("uwb"), &[NoticeKind::Closed]).await;
@@ -2578,6 +2580,16 @@ async fn a_counter_that_cant_be_read_holds_back_no_new_notice() {
     );
     let want = [("mac:w2".to_owned(), owed.number.get(), 0)];
     assert_eq!(fx.wait_owed(&want).await, want);
+    fx.store
+        .counter_unreadable
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    let pushed = called(&log, 2).await;
+    assert_eq!(
+        pushed[1],
+        format!("mac:w2 [muster #{}] {task}: closed", owed.number)
+    );
+    assert_eq!(fx.wait_owed(&[]).await, []);
+    assert_eq!(fx.state.notices().owed_read_failures(), 0);
 }
 
 /// A push that fails stays owed with a try counted, is tried again at each start, and is

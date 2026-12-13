@@ -156,8 +156,8 @@ pub struct Hub {
     submit: mpsc::UnboundedSender<Submission>,
     submitted: Mutex<Option<mpsc::UnboundedReceiver<Submission>>>,
     settings: Mutex<Settings>,
-    /// The reads of the owed pushes that failed since this process started, which
-    /// `muster doctor`'s `pending_pushes` reports.
+    /// The reads of the owed pushes that failed since the last sweep that read them all, or
+    /// since this process started, which `muster doctor`'s `pending_pushes` reports.
     owed_read_failures: AtomicU64,
 }
 
@@ -271,7 +271,9 @@ impl Hub {
         self.submit.send(submission).is_ok() && result.await.unwrap_or(false)
     }
 
-    /// How many reads of the owed pushes failed since this process started.
+    /// How many reads of the owed pushes failed since the last sweep that read them all, or
+    /// since this process started: a sweep a minute that succeeds clears a failure that has
+    /// passed.
     pub fn owed_read_failures(&self) -> u64 {
         self.owed_read_failures.load(Ordering::Relaxed)
     }
@@ -1092,7 +1094,8 @@ fn key(notice: &NewNotice) -> NoticeKey {
 /// recipients that owe a push, one read each, the first owed notice after the last
 /// recipient's. A read that fails is logged, counted for `muster doctor`
 /// ([`Hub::owed_read_failures`]) and tried again after a poll, [`RETRY_READS`] times in all;
-/// then the sweep lists nothing, and the owed pushes wait for the next.
+/// then the sweep lists nothing, and the owed pushes wait for the next. A sweep that reads
+/// them all clears that count.
 async fn list_owed<S: Store>(state: AppState<S>) -> Option<Sweep> {
     let mut failed = 0;
     let below = loop {
@@ -1116,6 +1119,10 @@ async fn list_owed<S: Store>(state: AppState<S>) -> Option<Sweep> {
         {
             Ok(page) => {
                 let Some(owed) = page.into_iter().next() else {
+                    state
+                        .notices()
+                        .owed_read_failures
+                        .store(0, Ordering::Relaxed);
                     return Some(Sweep { below, owing });
                 };
                 let agent = owed.notice.agent;

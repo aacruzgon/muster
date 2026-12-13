@@ -374,16 +374,16 @@ fn stale_claims_check(result: TimedRead<Option<Vec<muster_core::TaskId>>>) -> Op
 const GAVE_UP_WINDOW: SignedDuration = SignedDuration::from_hours(24);
 
 /// `pending_pushes`: `warn` when the notifier gave a push up in the last 24 hours, after five
-/// tries or a day (docs/notices.md, "Delivery guarantees"), or when this start couldn't read
-/// the owed pushes (`unread`, the failed reads since it started), which then wait for the
-/// next start; the pushes still owed are in the detail.
+/// tries or a day (docs/notices.md, "Delivery guarantees"), or when the notifier couldn't read
+/// the owed pushes (`unread`, the failed reads since its last sweep that read them all), which
+/// then wait for the next sweep; the pushes still owed are in the detail.
 fn pending_pushes_check(result: TimedRead<muster_store::PushBacklog>, unread: u64) -> CheckResult {
     let (level, detail) = match result {
         Ok(Ok(backlog)) if unread > 0 => (
             CheckLevel::Warn,
             format!(
-                "the owed pushes couldn't be read at this start ({unread} failed reads); \
-                 {} owed wait for the next start; {} given up in the last 24 h",
+                "the owed pushes couldn't be read ({unread} failed reads); \
+                 {} owed wait for the next sweep; {} given up in the last 24 h",
                 pushes(backlog.pending),
                 pushes(backlog.gave_up)
             ),
