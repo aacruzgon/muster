@@ -6,7 +6,7 @@ use core::future::Future;
 
 /// The stack each test thread gets. A debug build of the embedded engine overflows the
 /// default 2 MiB on a schema-sized query.
-const STACK: usize = 64 << 20;
+pub(crate) const STACK: usize = 64 << 20;
 
 /// Runs `f` to completion on a multi-threaded runtime whose threads, and the thread that
 /// blocks on it, have [`STACK`] bytes of stack.
