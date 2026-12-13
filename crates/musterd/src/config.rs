@@ -202,10 +202,10 @@ impl RetrySchedule {
     /// A sweep every `every`, and `backoff`, the wait before each retry.
     ///
     /// # Errors
-    /// [`ConfigError::Duration`] when `every` or a wait isn't longer than zero, when there is
-    /// no wait, or when the waits, each with one sweep's interval, reach [`PUSH_RETRY_WINDOW`]:
-    /// each retry can come an interval after its wait, and the next wait starts from it, so
-    /// the last retry would find its push given up.
+    /// [`ConfigError::NoRetryWait`] when there is no wait, and [`ConfigError::Duration`] when
+    /// `every` or a wait isn't longer than zero, or when the waits, each with one sweep's
+    /// interval, reach [`PUSH_RETRY_WINDOW`]: each retry can come an interval after its wait,
+    /// and the next wait starts from it, so the last retry would find its push given up.
     pub fn new(every: SignedDuration, backoff: &[SignedDuration]) -> Result<Self, ConfigError> {
         let positive = |key, value: SignedDuration| {
             Duration::try_from(value)
@@ -219,11 +219,7 @@ impl RetrySchedule {
         };
         let interval = positive("push.retry_every", every)?;
         if backoff.is_empty() {
-            return Err(ConfigError::Duration {
-                key: "push.retry_backoff",
-                value: SignedDuration::ZERO,
-                rule: DurationRule::NoRetry,
-            });
+            return Err(ConfigError::NoRetryWait);
         }
         let mut waits = Vec::with_capacity(backoff.len());
         let mut total = SignedDuration::ZERO;
@@ -721,6 +717,9 @@ pub enum ConfigError {
         /// The rule it breaks.
         rule: DurationRule,
     },
+    /// `push.retry_backoff` names no wait: a push that didn't go must be tried again.
+    #[error("push.retry_backoff is empty: it must name at least one wait")]
+    NoRetryWait,
     /// A `[push.webhook.<name>]` table name isn't a valid [`WebhookName`].
     #[error("invalid webhook name: must be 1 to 64 ASCII letters, digits, - and _")]
     InvalidWebhookName,
@@ -757,9 +756,6 @@ pub enum DurationRule {
     /// warns before it fails (docs/operations.md, "Configuration").
     #[error("it must be more than four times leases.reaper_interval")]
     NotOverFourReaperIntervals,
-    /// `push.retry_backoff` must name at least one wait: a push that didn't go is tried again.
-    #[error("it must name at least one wait")]
-    NoRetry,
     /// `push.retry_backoff`'s waits, each with one `push.retry_every`, must add up to less
     /// than a day, [`PUSH_RETRY_WINDOW`]: each retry can come an interval after its wait, so
     /// otherwise the last retry would find its push given up.
@@ -1426,11 +1422,6 @@ lease = "PT20M"
                 DurationRule::NotPositive,
             ),
             (
-                "retry_backoff = []",
-                "push.retry_backoff",
-                DurationRule::NoRetry,
-            ),
-            (
                 "retry_backoff = [\"PT1M\", \"PT0S\"]",
                 "push.retry_backoff",
                 DurationRule::NotPositive,
@@ -1472,6 +1463,14 @@ lease = "PT20M"
                 .unwrap_err()
                 .to_string()
         };
+        assert!(matches!(
+            parse(&format!("{FULL}\n[push]\nretry_backoff = []\n")),
+            Err(ConfigError::NoRetryWait)
+        ));
+        assert_eq!(
+            message("retry_backoff = []"),
+            "push.retry_backoff is empty: it must name at least one wait"
+        );
         assert_eq!(
             message("retry_every = \"PT0S\""),
             "push.retry_every is PT0S: it must be longer than zero"
