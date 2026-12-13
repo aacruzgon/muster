@@ -300,6 +300,9 @@ pub struct Owing {
     /// The lowest number of its notices whose push is owed. None numbered below it can come to
     /// be owed later: a notice is owed only from its write, numbered above every one before it.
     pub first: NoticeNumber,
+    /// The earliest creation time among its owed notices. After a clock step back this
+    /// can belong to a notice numbered above [`Self::first`].
+    pub oldest: Timestamp,
 }
 
 /// How a push of some notices ended, as [`Store::settle_pushes`] records it.
@@ -1323,7 +1326,8 @@ pub trait Store: Send + Sync {
     /// Deletes notices created before `before` (30 days ago: [`NOTICE_RETENTION`]); returns
     /// how many. The reaper's cleanup alone calls it (docs/notices.md, "The inbox").
     fn purge_notices(&self, before: Timestamp) -> impl Future<Output = StoreResult<u64>> + Send;
-    /// The agents that owe a push, each once, in id order, each with its first owed notice:
+    /// The agents that owe a push, each once, in id order, with the lowest number and
+    /// earliest creation time of their owed notices:
     /// the recipients of the notices whose push is still owed, which the notifier's sweep
     /// retries (docs/notices.md, "Delivery guarantees"). One read of the owed notices alone,
     /// however many notices the inboxes hold. A notice is owed from its write, when its

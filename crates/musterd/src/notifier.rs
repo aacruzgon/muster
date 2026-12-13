@@ -39,7 +39,8 @@
 //! provider's 429 pauses its webhook) and has no push running gets a retry of its own owed
 //! notices, oldest first, through the same gate as the feed's pushes: while it runs, the
 //! recipient's new notices wait behind it, so it never has two pushes at once and its owed
-//! notices go before them. A retry takes only notices
+//! notices go before them. The same sweep gives up notices a day old even when the recipient
+//! has to wait, without sending or counting a try. Both take only notices
 //! numbered below the counter as the sweep read it, and below the recipient's first notice
 //! waiting in memory: the rest are the feed's, whose pushes are still to come. It tells them
 //! by their number, not by the clock, which a step back would have put behind the notices the
@@ -84,7 +85,7 @@ use muster_core::{
     TaskId, Versionstamp, assess, deferral_source, event_notices, event_source, ready_notices,
     revision_source, snapshot_blocked_on, snapshot_holder,
 };
-use muster_store::{ChangeSet, PendingPush, PushSettled, ReadyQuery, Store, StoreResult};
+use muster_store::{ChangeSet, Owing, PendingPush, PushSettled, ReadyQuery, Store, StoreResult};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{Id as TaskRun, JoinSet};
 
@@ -468,11 +469,11 @@ struct Open {
 
 /// What a sweep of the owed pushes found: `counter:notices` as it read it before it listed
 /// anything, every notice numbered at or above it written since, and the recipients that
-/// owe a push, each with the number of its first owed notice.
+/// owe a push, each with its lowest owed number and earliest creation time.
 #[derive(Debug)]
 struct Sweep {
     below: NoticeNumber,
-    owing: BTreeMap<AgentId, NoticeNumber>,
+    owing: Vec<Owing>,
 }
 
 impl<S: Store + 'static> Notifier<S> {
@@ -820,39 +821,68 @@ impl<S: Store + 'static> Notifier<S> {
         self.pushes.busy.insert(agent, (run, batches));
     }
 
-    /// A sweep listed the recipients that owe a push: each that may be tried again now and
-    /// has no push running gets a retry of its owed notices, run as its push, so its new
-    /// notices wait behind it ([`retry_recipient`]). The retry takes those numbered below the
-    /// counter the sweep read and below the recipient's first notice in the window's batch:
-    /// every other one is either settled, or the feed's, in memory or left owed behind it. A
-    /// recipient that is busy waits for the next sweep.
+    /// Retry through the same gate as the feed's pushes. A wait prevents sending, but
+    /// not giving up a push for age. The grouped read tells us when that needs a scan.
+    /// Only take notices below the counter the sweep read and below the first notice
+    /// waiting for a feed push, including any held behind a running push.
     fn retry_owed(&mut self, sweep: Sweep) {
         let now = tokio::time::Instant::now();
+        let cutoff = expiry_cutoff(self.state.now());
         self.pusher
-            .keep_only(&sweep.owing.keys().cloned().collect());
-        for (agent, first) in sweep.owing {
-            if self.pushes.busy.contains_key(&agent) || !self.pusher.may_retry(&agent, now) {
-                continue;
-            }
+            .keep_only(&sweep.owing.iter().map(|o| o.agent.clone()).collect());
+        for owing in sweep.owing {
+            let agent = &owing.agent;
             let below = self
                 .overflow
-                .get(&agent)
+                .get(agent)
                 .map_or(sweep.below, |open| open.first.min(sweep.below));
-            let run = self
-                .pushes
-                .running
-                .spawn(retry_recipient(
-                    self.state.clone(),
-                    Arc::clone(&self.pusher),
-                    agent.clone(),
-                    first,
-                    below,
-                    Arc::clone(&self.retry),
-                ))
-                .id();
-            // In no batch: the cursor doesn't wait for it.
-            self.pushes.busy.insert(agent, (run, Vec::new()));
+            if let Some((_, batches)) = self.pushes.busy.get(agent) {
+                // A continuous stream of feed pushes can keep the recipient busy at
+                // every sweep. Check age between pushes, never racing a settlement.
+                if !batches.is_empty() && owing.oldest <= cutoff {
+                    let below = self
+                        .pushes
+                        .held
+                        .get(agent)
+                        .and_then(|(queue, _)| queue.items.first())
+                        .map_or(below, |item| below.min(item.notice.number));
+                    self.pushes
+                        .expire_after
+                        .insert(agent.clone(), (owing, below));
+                }
+                continue;
+            }
+            let retry = self
+                .pusher
+                .may_retry(agent, now)
+                .then(|| Arc::clone(&self.retry));
+            if retry.is_some() || owing.oldest <= cutoff {
+                self.spawn_sweep(owing, below, retry);
+            }
         }
+    }
+
+    /// Without a schedule this pass can only give up expired pushes.
+    fn spawn_sweep(
+        &mut self,
+        owing: Owing,
+        below: NoticeNumber,
+        retry: Option<Arc<RetrySchedule>>,
+    ) {
+        let agent = owing.agent.clone();
+        let run = self
+            .pushes
+            .running
+            .spawn(retry_recipient(
+                self.state.clone(),
+                Arc::clone(&self.pusher),
+                owing,
+                below,
+                retry,
+            ))
+            .id();
+        // In no batch: the cursor doesn't wait for it.
+        self.pushes.busy.insert(agent, (run, Vec::new()));
     }
 
     /// A recipient's push ended: its notices held since go out now, and the cursor is saved
@@ -869,7 +899,9 @@ impl<S: Store + 'static> Notifier<S> {
         if let Some((_, batches)) = self.pushes.busy.remove(&agent) {
             self.pushes.ended(&batches);
         }
-        if let Some((queue, batches)) = self.pushes.held.remove(&agent) {
+        if let Some((owing, below)) = self.pushes.expire_after.remove(&agent) {
+            self.spawn_sweep(owing, below, None);
+        } else if let Some((queue, batches)) = self.pushes.held.remove(&agent) {
             self.spawn_push(agent, queue, batches, self.state.now());
         }
         if let Some(cursor) = self.pushes.passed() {
@@ -907,6 +939,8 @@ struct Pushes {
     /// A busy recipient's notices from the batches started since its push began, and those
     /// batches: its next push, once the running one ends.
     held: BTreeMap<AgentId, (Queue, Vec<u64>)>,
+    /// One age check per running feed push, before the next held batch goes out.
+    expire_after: BTreeMap<AgentId, (Owing, NoticeNumber)>,
 }
 
 /// One recipient's notices waiting for a push, oldest first: the first [`HOLD`] in memory,
@@ -1108,10 +1142,6 @@ async fn list_owed<S: Store>(state: AppState<S>) -> Option<Sweep> {
                     .notices()
                     .owed_read_failures
                     .store(0, Ordering::Relaxed);
-                let owing = owing
-                    .into_iter()
-                    .map(|owing| (owing.agent, owing.first))
-                    .collect();
                 return Some(Sweep { below, owing });
             }
             Err(error) => {
@@ -1144,82 +1174,92 @@ fn read_failed<S: Store>(
     true
 }
 
-/// Pushes `agent`'s owed notices numbered below `below` again, oldest first, from `first`, the
-/// first the sweep listed (none below it can come to be owed since), a page of [`RETRY_PAGE`]
-/// at a time, one push each, reading its inbox from `first` on, not all of it: a retry, run
-/// as the recipient's push, so nothing else is pushed to it meanwhile
-/// ([`Notifier::retry_owed`]). One tried [`RetrySchedule::tries`] times, or made
-/// [`PUSH_RETRY_WINDOW`] ago or more, is given up instead. It stops at a push that doesn't
-/// go, which holds the recipient's retries off ([`hold_off`]), or at a read that fails
-/// [`RETRY_READS`] times, and leaves the rest owed. While a provider's 429 pauses its webhook
-/// it pushes nothing and counts no try, and holds the retries off until the pause ends.
+/// A provider's pause holds off retries without counting a try. Either a pause or a
+/// target read failure still lets the sweep give up old notices.
+async fn retry_ready<S: Store>(state: &AppState<S>, pusher: &Pusher, agent: &AgentId) -> bool {
+    match state.store().push_target(agent).await {
+        Ok(Some(target)) => {
+            if let Some(until) = pusher.paused_until(&target, tokio::time::Instant::now()) {
+                pusher.hold_off(agent, until);
+                return false;
+            }
+            true
+        }
+        // The push settles them: nothing is owed without a target.
+        Ok(None) => true,
+        Err(error) => {
+            tracing::warn!(%agent, %error, "can't read the push target; the owed pushes wait for the next sweep");
+            false
+        }
+    }
+}
+
+fn expiry_cutoff(now: Timestamp) -> Timestamp {
+    now.checked_sub(PUSH_RETRY_WINDOW).unwrap_or(Timestamp::MIN)
+}
+
+/// Sweep one recipient from its first owed notice up to (excluding) `below`, a page
+/// of [`RETRY_PAGE`] at a time. A failed push ends retries for this sweep. If the
+/// listing showed anything a day old, keep checking age even on later pages: a clock
+/// step back can put an older notice after a newer one.
 async fn retry_recipient<S: Store + 'static>(
     state: AppState<S>,
     pusher: Arc<Pusher>,
-    agent: AgentId,
-    first: NoticeNumber,
+    owing: Owing,
     below: NoticeNumber,
-    retry: Arc<RetrySchedule>,
+    mut retry: Option<Arc<RetrySchedule>>,
 ) {
-    match state.store().push_target(&agent).await {
-        Ok(Some(target)) => {
-            if let Some(until) = pusher.paused_until(&target, tokio::time::Instant::now()) {
-                pusher.hold_off(&agent, until);
-                return;
-            }
-        }
-        // The push settles them: nothing is owed without a target.
-        Ok(None) => {}
-        Err(error) => {
-            tracing::warn!(%agent, %error, "can't read the push target; the owed pushes wait for the next sweep");
-            return;
-        }
+    let agent = owing.agent;
+    let expire = owing.oldest <= expiry_cutoff(state.now());
+    if retry.is_some() && !retry_ready(&state, &pusher, &agent).await {
+        retry = None;
     }
-    let mut after = NoticeNumber::new(first.get().saturating_sub(1));
-    loop {
+    let mut after = NoticeNumber::new(owing.first.get().saturating_sub(1));
+    while retry.is_some() || expire {
         let Some(page) = read_owed(&state, &agent, after, RETRY_PAGE).await else {
             return;
         };
-        let read = page.len();
         let mine: Vec<PendingPush> = page
             .into_iter()
             .take_while(|owed| owed.notice.number < below)
             .collect();
         let Some(last) = mine.last().map(|owed| owed.notice.number) else {
-            pusher.owes_none(&agent);
-            return;
+            break;
         };
-        let more = mine.len() == read && read >= HOLD;
+        let more = mine.len() == HOLD;
         after = last;
         let now = state.now();
-        let (items, tries, given_up) = owed_items(state.store(), mine, now, retry.tries()).await;
+        let most_tries = retry.as_deref().map(RetrySchedule::tries);
+        let (items, tries, given_up) = owed_items(state.store(), mine, now, most_tries).await;
         if !given_up.is_empty() {
             tracing::warn!(
                 %agent,
                 notices = given_up.len(),
-                tries = retry.tries(),
                 "gave up pushing notices after their tries or a day; they stay in the inbox"
             );
             settle(&state, &agent, &given_up, PushSettled::GaveUp(now)).await;
         }
-        let went = items.is_empty()
-            || push_one(
+        if let Some(schedule) = &retry
+            && !items.is_empty()
+            && !push_one(
                 state.clone(),
                 Arc::clone(&pusher),
                 agent.clone(),
                 items,
                 tries,
                 now,
-                &retry,
+                schedule,
             )
-            .await;
-        if !went {
-            return;
+            .await
+        {
+            retry = None;
         }
         if !more {
-            pusher.owes_none(&agent);
-            return;
+            break;
         }
+    }
+    if retry.is_some() {
+        pusher.owes_none(&agent);
     }
 }
 
@@ -1435,21 +1475,25 @@ async fn settle<S: Store>(
 
 /// One recipient's page of owed pushes as the notices to push, the most tries any of them has
 /// had, and the numbers of those to give up: tried `most_tries` times, or made
-/// [`PUSH_RETRY_WINDOW`] before `now` or earlier. Each keeps the urgency it was written with:
+/// [`PUSH_RETRY_WINDOW`] before `now` or earlier. Without `most_tries` check only age
+/// and prepare nothing to send. Each keeps the urgency it was written with:
 /// a `blocked` is urgent when its source event blocked the task on a person.
 async fn owed_items<S: Store>(
     store: &S,
     page: Vec<PendingPush>,
     now: Timestamp,
-    most_tries: u32,
+    most_tries: Option<u32>,
 ) -> (Vec<Outgoing>, u32, Vec<NoticeNumber>) {
     let mut items = Vec::new();
     let mut most = 0;
     let mut given_up = Vec::new();
-    let oldest = now.checked_sub(PUSH_RETRY_WINDOW).unwrap_or(Timestamp::MIN);
+    let oldest = expiry_cutoff(now);
     for PendingPush { notice, tries } in page {
-        if tries >= most_tries || notice.created_at <= oldest {
+        if notice.created_at <= oldest || most_tries.is_some_and(|limit| tries >= limit) {
             given_up.push(notice.number);
+            continue;
+        }
+        if most_tries.is_none() {
             continue;
         }
         most = most.max(tries);

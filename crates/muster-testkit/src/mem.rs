@@ -2229,11 +2229,15 @@ impl Store for MemStore {
         let st = self.lock();
         let mut owing: Vec<Owing> = Vec::new();
         // In key order, so each agent's first key is its first owed notice.
-        for (agent, number) in st.push_owed.keys() {
-            if owing.last().is_none_or(|last| last.agent != *agent) {
+        for key @ (agent, number) in st.push_owed.keys() {
+            let created_at = st.notices[key].created_at;
+            if let Some(last) = owing.last_mut().filter(|last| last.agent == *agent) {
+                last.oldest = last.oldest.min(created_at);
+            } else {
                 owing.push(Owing {
                     agent: agent.clone(),
                     first: *number,
+                    oldest: created_at,
                 });
             }
         }
