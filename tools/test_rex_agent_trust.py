@@ -973,7 +973,9 @@ class AgyGitTest(Base):
             with self.assertRaises(Written):
                 self.ra._spawn(a, "session:s", "g5", d5, "brief", "/w", "agy", None, None,
                                None, None, None, None, time.time())
-        self.assertEqual(seen[1:], [(["/r/.git"], ["/r/.git/refs"])])
+        # The share folder follows the git folders (#337): agy's file tools write it by rule.
+        share = os.path.join(self.tmp.name, "g5")
+        self.assertEqual(seen[1:], [(["/r/.git"], ["/r/.git/refs", share])])
 
 
 class AgyRunFolderTest(Base):
@@ -999,12 +1001,15 @@ class AgyRunFolderTest(Base):
         for path in (wt, os.path.realpath(wt), "/h/r1", "/s"):
             self.assertIn(path, got["trustedWorkspaces"])
         deny = got["permissions"]["deny"]
-        for path in (d, os.path.realpath(d), "/h/r1/.agents", os.path.join(wt, ".agents"),
-                     os.path.join(wt, ".agent")):
+        for path in (d, os.path.realpath(d), "/h/r1/.agents", "/h/r1/.agent",
+                     os.path.join(wt, ".agents"), os.path.join(wt, ".agent")):
             self.assertIn("write_file(%s)" % path, deny)
         # The hooks folder itself stays writable: `rex-agent tell` queues in its outbox.jsonl.
         self.assertNotIn("write_file(/h/r1)", deny)
-        self.assertFalse(any(r.startswith("write_file") for r in got["permissions"]["allow"]))
+        # The share folder is the one place outside the workspace its file tools may write.
+        self.assertEqual([r for r in got["permissions"]["allow"] if r.startswith("write_file")],
+                         ["write_file(/s)"])
+        self.assertIs(got["allowNonWorkspaceAccess"], False)
 
     def test_the_users_rules_are_kept(self):
         cfg = os.path.join(self.tmp.name, ".gemini", "antigravity-cli")
@@ -1014,9 +1019,40 @@ class AgyRunFolderTest(Base):
                        "permissions": {"allow": ["command(gh)"], "deny": ["command(rm -rf *)"]}},
                       f)
         d, _, got = self.settings_of("r2")
+        # Except this one: with it, agy's file tools wrote other workers' run dirs without
+        # asking, and its own through ~/.CLAUDE/... on the Mac's case-insensitive disk.
+        self.assertIs(got["allowNonWorkspaceAccess"], False)
         self.assertEqual(got["permissions"]["deny"][0], "command(rm -rf *)")
         self.assertIn("write_file(%s)" % d, got["permissions"]["deny"])
         self.assertEqual(got["permissions"]["allow"], ["command(gh)"])
+
+    def test_spawn_and_resume_rebuild_the_hooks_folders_agy_config(self):
+        # The hooks folder is a workspace root its worker writes, and agy ran the hooks of its
+        # .agent/hooks.json, which no rule denied and resume kept, outside the sandbox (seen live
+        # with agy 1.5.30 on the Mac and the PC).
+        hooks = os.path.join(self.tmp.name, "hooks", "w7")
+        elsewhere = os.path.join(self.tmp.name, "elsewhere")
+        os.makedirs(os.path.join(hooks, ".agent"))
+        os.makedirs(os.path.join(hooks, ".agents"))
+        os.makedirs(elsewhere)
+        for rel in (".agent/hooks.json", ".agents/plugins.json", ".agents/hooks.json",
+                    "outbox.jsonl", "../../elsewhere/keep.json"):
+            with open(os.path.join(hooks, rel), "w") as f:
+                f.write('{"worker": 1}\n')
+        with mock.patch.object(self.ra, "agy_hooks_dir", lambda name: hooks):
+            self.assertEqual(self.ra.write_agy_hooks("w7"), hooks)
+            self.assertEqual(os.listdir(os.path.join(hooks, ".agent")), [])
+            self.assertEqual(os.listdir(os.path.join(hooks, ".agents")), ["hooks.json"])
+            with open(os.path.join(hooks, ".agents", "hooks.json")) as f:
+                self.assertEqual(list(json.load(f)), ["rex-agent"])
+            # `rex-agent tell`'s queue is kept.
+            self.assertTrue(os.path.exists(os.path.join(hooks, "outbox.jsonl")))
+            # A link is removed, not followed.
+            os.rmdir(os.path.join(hooks, ".agent"))
+            os.symlink(elsewhere, os.path.join(hooks, ".agent"))
+            self.ra.write_agy_hooks("w7")
+            self.assertFalse(os.path.islink(os.path.join(hooks, ".agent")))
+            self.assertEqual(os.listdir(elsewhere), ["keep.json"])
 
     def resume(self, name, wt, recorded):
         d, meta = self.make_run(name, agent="agy", cwd=wt, agy_conversation_id="c-1",
@@ -1080,7 +1116,7 @@ class AgyRunFolderTest(Base):
         class Written(Exception):
             pass
 
-        def settings(dd, folders, read_only=(), writable=(), denied=()):
+        def settings(dd, folders, read_only=(), writable=(), denied=(), **kw):
             seen.append((list(folders), list(denied)))
             raise Written  # spawn has what it needs: stop before it starts a pane
 
