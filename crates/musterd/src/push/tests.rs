@@ -1027,10 +1027,6 @@ async fn rex_failures_follow_the_machine_across_recipients() {
 /// don't bridge the hour between its sparse pushes; a retry that goes ends the run.
 #[tokio::test]
 async fn a_repeat_that_fails_is_not_counted_again_and_one_that_goes_clears() {
-    let dir = tempfile::tempdir().unwrap();
-    let failed = stand_in(dir.path(), "failed", "echo asleep >&2\nexit 1");
-    let ok = stand_in(dir.path(), "ok", "exit 0");
-    let metrics = Metrics::new();
     async fn push(p: &Pusher, metrics: &Metrics, attempt: Attempt) -> Outcome {
         let items = [lease(1843)];
         p.push(
@@ -1043,6 +1039,10 @@ async fn a_repeat_that_fails_is_not_counted_again_and_one_that_goes_clears() {
         )
         .await
     }
+    let dir = tempfile::tempdir().unwrap();
+    let failed = stand_in(dir.path(), "failed", "echo asleep >&2\nexit 1");
+    let ok = stand_in(dir.path(), "ok", "exit 0");
+    let metrics = Metrics::new();
     let attempts = || {
         metrics
             .rex()
