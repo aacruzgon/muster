@@ -344,18 +344,19 @@ rex-agent spawn --next --project muster --name m-next -w --role build
   with (`muster_bin` in `muster.json`).
 - **Turn finished:** renew, then the report becomes a `report` note while the worker still
   holds the task.
-- **Every kind runs `muster` itself (#326, 2026-12-12).** A Claude worker's settings add
-  `muster *` to `sandbox.excludedCommands`, so with Claude Code's sandbox on (it is off by
-  default, and can't start on the PC, which lacks `socat`) a plain `muster ...` command runs
-  outside it: the CLI never uses a proxy, and the sandbox lets only its proxy out. An `agy`
-  worker's settings allow `command(muster *)` and its prompt has it run `muster` with
-  `BypassSandbox`, since agy's terminal sandbox has no network and hides `~/.config`. A Codex
-  worker in its own worktree gets its claim from `.codex/config.toml` (above), and the network
-  is on. A pipe or heredoc into `muster` isn't a plain `muster` command (Claude keeps it
-  sandboxed, agy's headless review refused one on the PC), so Claude and agy workers are told
-  to give text as an argument: `muster note ID --body TEXT` (new with #326: an older CLI reads
-  a note from stdin only), `muster close ID --report TEXT`, `muster block ID --on person
-  --reason TEXT`.
+- **Every kind runs `muster` itself (#326, 2026-12-12).** A Claude worker's settings add `muster
+  <subcommand> *` to `sandbox.excludedCommands` for each subcommand that only calls musterd (never
+  `muster run`, which runs any program: `MUSTER_UNSANDBOXED`), so with Claude Code's sandbox on
+  (it is off by default, and can't start on the PC, which lacks `socat`) a plain `muster show ...`
+  command runs outside it: the CLI never uses a proxy, and the sandbox lets only its proxy out. An
+  `agy` worker's settings allow `command(muster <subcommand>)` for the same subcommands (agy's
+  rules are word prefixes: `command(muster *)` matches nothing) and its prompt has it run `muster`
+  with `BypassSandbox`, since agy's terminal sandbox has no network and hides `~/.config`. A Codex
+  worker in its own worktree gets its claim from `.codex/config.toml` (above), and the network is
+  on. A pipe or heredoc into `muster` isn't a plain `muster` command (Claude keeps it sandboxed,
+  agy's headless review refused one on the PC), so Claude and agy workers are told to give text as
+  an argument: `muster note ID --body TEXT` (new with #326: an older CLI reads a note from stdin
+  only), `muster close ID --report TEXT`, `muster block ID --on person --reason TEXT`.
 - **Codex workers (R3, 2026-12-10):** Codex has no hooks, so its watcher renews on every turn
   start and turn end, fetches its inbox and adds each final message as a `report` note. For a
   worker that can't run `muster` (a read-only sandbox, which has no network; network turned

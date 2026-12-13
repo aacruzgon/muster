@@ -289,20 +289,22 @@ place."""
 # Added to a Claude worker's system prompt when it holds a Muster task (#326): with Claude
 # Code's sandbox on, only a plain `muster ...` command runs outside it (worker_settings).
 CLAUDE_MUSTER_PROMPT = """\
-Muster: run each `muster` command as one plain command, with any text as an argument rather \
-than on standard input (`muster note "$MUSTER_TASK" --kind progress --body "<text>"`, `muster \
-close "$MUSTER_TASK" --report "<report>"`): if Claude Code's sandbox is on, only a plain \
-`muster ...` command runs outside it and reaches the server; a pipe or a heredoc stays inside."""
+Muster: run each `muster` command as one plain command, the subcommand first and options after \
+it, with any text as an argument rather than on standard input (`muster note "$MUSTER_TASK" \
+--kind progress --body "<text>"`, `muster close "$MUSTER_TASK" --report "<report>"`, `muster \
+show "$MUSTER_TASK" --json`): if Claude Code's sandbox is on, only such a command runs outside it \
+and reaches the server; a pipe or a heredoc stays inside, and so does `muster run`."""
 
 # Added to an agy worker's system prompt when it holds a Muster task (#326): agy's terminal
 # sandbox has no network and hides ~/.config, where the CLI's config and machine token are, so
-# `muster` runs outside it; the worker's settings allow `command(muster *)` (write_agy_settings).
+# `muster` runs outside it; the worker's settings allow its calls to musterd (MUSTER_UNSANDBOXED).
 # A pipe or heredoc isn't a plain `muster` command: its text goes in as an argument.
 AGY_MUSTER_PROMPT = """\
 You hold Muster task {task}: `MUSTER_AGENT`, `MUSTER_TASK` and `MUSTER_TOKEN` are set, so your \
 own `muster` commands on {task} act as its holder. Your terminal sandbox has no network, so run \
 every `muster` command with run_command's BypassSandbox set to true, as one plain command with \
-any text as an argument, never through a pipe or a heredoc: `muster note "$MUSTER_TASK" --kind \
+the subcommand first, options after it and any text as an argument, never through a pipe or a \
+heredoc (`muster run` is never allowed): `muster note "$MUSTER_TASK" --kind \
 progress --body "<text>"`, `muster close "$MUSTER_TASK" --report "<report>"`, `muster block \
 "$MUSTER_TASK" --on person --reason "<why>"`."""
 
@@ -3156,10 +3158,24 @@ def agy_mode_args(permission_mode, agy_args):
     return ["--mode", "auto"]
 
 
+# The Muster CLI's subcommands a worker may run outside its sandbox (#326): those that only
+# call musterd. Never `muster run`, which runs a program of the caller's choosing: under
+# `muster *`, `muster run --task T -- CMD` ran CMD outside Claude Code's sandbox. Nor `import`
+# (it reads any file it is given), `export`, `project`, `host`, `doctor` or `schema`, which a
+# worker has no need of. One rule per subcommand, so the subcommand comes first and options
+# after it: `muster show ID --json`.
+MUSTER_UNSANDBOXED = ("ready", "show", "list", "search", "graph", "agents", "status", "create",
+                      "edit", "link", "unlink", "claim", "renew", "release", "close", "block",
+                      "unblock", "reopen", "defer", "note", "watch", "inbox", "push")
+
 # Commands an agy worker may run without a prompt, outside its terminal sandbox too: the Muster
-# CLI, whose server its sandbox can't reach (#326). Nothing else: a pipe into `muster` doesn't
-# match, so the worker's prompt has it give text as an argument (AGY_MUSTER_PROMPT).
-AGY_ALLOWED_COMMANDS = ("muster *",)
+# CLI's calls to its server, which its sandbox can't reach (#326). An agy rule `command(X)`
+# matches a command whose first words are X, with any arguments after them, and never a pipe,
+# `&&`, `;` or `$(...)` (measured with agy 2026-12-12): `command(muster show)` allows `muster
+# show ID --json`; `command(muster *)` matched nothing, not even `muster status`. A pipe into
+# `muster` doesn't match, so the worker's prompt has it give text as an argument
+# (AGY_MUSTER_PROMPT).
+AGY_ALLOWED_COMMANDS = tuple("muster " + c for c in MUSTER_UNSANDBOXED)
 
 
 def write_agy_settings(d, folders, read_only=(), writable=(), commands=AGY_ALLOWED_COMMANDS):
@@ -3797,12 +3813,15 @@ def worker_settings():
             # Where the user turns on Claude Code's sandbox, the Muster CLI runs outside it, under
             # the session's permission mode as before (#326): it connects to musterd directly and
             # never through a proxy, which keeps the machine token off one, and the sandbox lets
-            # only its proxy out. Only a plain `muster ...` command: a pipe stays sandboxed.
+            # only its proxy out. Only a plain `muster <subcommand> ...` command, and never
+            # `muster run` (MUSTER_UNSANDBOXED): a pipe stays sandboxed.
             # Nothing else changes: this list is added to the user's own, and turns no sandbox on.
             "sandbox": {"excludedCommands": list(CLAUDE_UNSANDBOXED)}}
 
 
-CLAUDE_UNSANDBOXED = ("muster *",)
+# Claude Code's `excludedCommands` patterns: `X *` matches X with or without arguments, and only
+# the matching part of a compound command (`;`, `&&`, a pipe, `$(...)`) leaves the sandbox.
+CLAUDE_UNSANDBOXED = tuple("muster %s *" % c for c in MUSTER_UNSANDBOXED)
 
 
 # A worker may run one subagent at a time (the user allowed it on 2026-11-23, after an auditor
