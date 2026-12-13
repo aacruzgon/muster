@@ -1,6 +1,6 @@
 # 0010. Procedures: a declared graph of steps inside a task, whose gates `musterd` enforces
 
-- **Status:** accepted on 2026-12-12; not built yet. Nothing is built before Gate 3 passes. The user answered the design's ten questions on 2026-12-12 ([Decisions taken](../procedures.md#decisions-taken)), and this record follows the answers
+- **Status:** accepted on 2026-12-12; not built yet. Gate 3 passed that day ([Roadmap](../roadmap.md#phase-3-rex-agent-integration)), and building waits for its Phase 4 tasks, starting with the contract task. The user answered the design's ten questions on 2026-12-12 ([Decisions taken](../procedures.md#decisions-taken)), and this record follows the answers
 - **Date:** 2026-12-12
 
 ## Context
@@ -34,7 +34,7 @@ Accepted on 2026-12-12, with the user's answers of that day folded in. [Procedur
 
 ## Consequences
 
-- A new contract change and a migration, `0008_procedures.surql`, follow Gate 3. The build order is in [Building it](../procedures.md#building-it). A new requirement, F20, would state that a task may follow a procedure whose gates the server enforces.
+- A new contract change and a migration, `0008_procedures.surql`, come with its Phase 4 tasks. The build order is in [Building it](../procedures.md#building-it). A new requirement, F20, would state that a task may follow a procedure whose gates the server enforces.
 - **Readiness gains a rule:** a task with a run is ready only while its run is at a `work` step. A task waiting on CI or an audit isn't handed to a second worker.
 - **The roadmap's close-gates item becomes the PR procedure's `merge` step**, with its evidence (`pr`, `merge`, `head`). Its decision that `musterd` never calls GitHub stands. The roadmap's `muster ask` and `answer` item becomes decisions with an addressee.
 - **Muster's own routine changes once this is built.** AGENTS.md, the `muster` skill and the audit procedure would describe how to report evidence, not how to remember every step. The GitHub ruleset and the `audit` status stay: they are GitHub's side of the gate, and the merge step checks that both sides agree.
