@@ -423,6 +423,84 @@ fn everywhere_candidate_pages_match_the_sorted_read() {
     });
 }
 
+/// Across every project, a page's graph fields are its rows' links when the page is read, not
+/// when an earlier page was: before each page every `blocks` and `parent_of` edge is deleted,
+/// and a closed blocker and the deferred epic are linked to the page's first and last rows. Each
+/// page answers what the sorted read answers, with those two rows' links and no other's
+/// (GitHub #345).
+#[test]
+fn everywhere_graph_fields_follow_links_changed_between_pages() {
+    run(|| async {
+        let Some(server) = ScratchServer::start_or_skip(Storage::SurrealKv).await else {
+            return;
+        };
+        let admin = Connection::open(&as_user(&server, server.muster_admin().unwrap()))
+            .await
+            .unwrap();
+        let report = migrate::migrate(&admin).await.unwrap();
+        assert_eq!(report.after, SchemaVersion(8));
+        server.sql(SEED_CANDIDATES).await.unwrap();
+        server.sql(CLOSE_OLD_TASKS).await.unwrap();
+        let editor = Connection::open(&as_user(&server, server.musterd().unwrap()))
+            .await
+            .unwrap();
+        let conn = raw_conn(&editor);
+        let now = to_datetime("2026-12-09T00:15:00Z".parse().unwrap()).unwrap();
+        let project = RecordId::new("project", "first");
+        let epic_defer = Json::from(["2026-12-10T00:00:00Z"]);
+        for (name, sql, old_sql, live) in [
+            ("ready", READY_EVERYWHERE, READY_EVERYWHERE_WITH_IN, 57),
+            (
+                "claim",
+                CANDIDATES_EVERYWHERE,
+                CANDIDATES_EVERYWHERE_WITH_IN,
+                60,
+            ),
+        ] {
+            let mut linked = 0;
+            for start in (0..live).step_by(3) {
+                let page = |sql| candidate_page(sql, &project, now, &[], start);
+                // The order doesn't depend on links, so the keys read here are the page's.
+                let keys: Vec<Json> = select_rows(&conn, page(old_sql))
+                    .await
+                    .into_iter()
+                    .map(|row| row["key"].clone())
+                    .collect();
+                let (Some(first), Some(last)) = (keys.first(), keys.last()) else {
+                    continue;
+                };
+                server
+                    .sql(&format!(
+                        "DELETE blocks; DELETE parent_of; \
+                         RELATE task:['first', 1]->blocks->task:{first}; \
+                         RELATE task:['first', 37]->parent_of->task:{last};"
+                    ))
+                    .await
+                    .unwrap();
+                let actual = select_rows(&conn, page(sql)).await;
+                let expected = select_rows(&conn, page(old_sql)).await;
+                assert_eq!(actual, expected, "{name}, START {start}");
+                for row in &actual {
+                    let blockers = if row["key"] == *first {
+                        Json::from(["closed"])
+                    } else {
+                        Json::from(Vec::<Json>::new())
+                    };
+                    let parents = if row["key"] == *last {
+                        epic_defer.clone()
+                    } else {
+                        Json::from(Vec::<Json>::new())
+                    };
+                    assert_eq!(row["blocker_statuses"], blockers, "{name}, START {start}");
+                    assert_eq!(row["parent_defer"], parents, "{name}, START {start}");
+                }
+                linked += 1;
+            }
+            assert_eq!(linked, (live - 3 + 2) / 3, "{name}");
+        }
+    });
+}
+
 /// Each status page of the everywhere queries reads `task_status_first`'s prefix for its status
 /// in the index's order and stops at `$upto`: a `Limit` over a `Filter` over the `IndexScan`,
 /// with no `Sort`, which would read and sort every live task of the status first (GitHub #102).
