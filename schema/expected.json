@@ -1,13 +1,15 @@
 {
   "database": {
     "analyzers": {
-      "words": "DEFINE ANALYZER words TOKENIZERS BLANK,CLASS FILTERS LOWERCASE, SNOWBALL(ENGLISH)"
+      "words": "DEFINE ANALYZER words FUNCTION fn::search_words TOKENIZERS BLANK,CLASS FILTERS LOWERCASE, SNOWBALL(ENGLISH)"
     },
     "apis": {},
     "buckets": {},
     "configs": {},
     "extensions": {},
-    "functions": {},
+    "functions": {
+      "search_words": "DEFINE FUNCTION fn::search_words($text: string) -> string { RETURN string::replace(string::replace($text, /[^\\p{Alphabetic}\\p{N}]+/, ' '), /(?i)\\b(?:a|an|and|are|as|at|be|but|by|for|if|in|into|is|it|no|not|of|on|or|such|that|the|their|then|there|these|they|this|to|was|will|with)\\b/, ' ') } PERMISSIONS FULL"
+    },
     "models": {},
     "params": {},
     "sequences": {},

@@ -123,6 +123,11 @@ pub const MIGRATIONS: &[Migration] = &[
         "0008_task_status_order",
         include_str!("../../../schema/migrations/0008_task_status_order.surql"),
     ),
+    Migration::new(
+        SchemaVersion(9),
+        "0009_stopwords",
+        include_str!("../../../schema/migrations/0009_stopwords.surql"),
+    ),
 ];
 
 /// The newest schema version this binary knows: a database at a newer one was migrated by a
@@ -438,7 +443,7 @@ mod tests {
             let on_disk = std::fs::read_to_string(dir.join(file)).unwrap();
             assert_eq!(on_disk, m.text(), "{file} differs from the compiled copy");
         }
-        assert_eq!(latest(), SchemaVersion(8));
+        assert_eq!(latest(), SchemaVersion(9));
     }
 
     /// `0001_init.surql` is the data model's sketch, statement for statement, apart from the
@@ -478,6 +483,34 @@ mod tests {
             assert!(line.contains(" IF NOT EXISTS "), "{line}");
         }
         assert_eq!(MIGRATIONS[0].requests().len(), 1);
+    }
+
+    /// The stopwords the `words` analyzer drops (`0009_stopwords`) are the ones `SearchText`
+    /// refuses text of only, and the store drops from a search: `muster_core::STOPWORDS`.
+    #[test]
+    fn the_analyzers_stopwords_are_muster_cores() {
+        let file = MIGRATIONS[8].text();
+        assert_eq!(MIGRATIONS[8].name(), "0009_stopwords");
+        let start = file.find(r"/(?i)\b(?:").unwrap() + r"/(?i)\b(?:".len();
+        let end = start + file[start..].find(r")\b/").unwrap();
+        let listed: Vec<&str> = file[start..end].split('|').collect();
+        assert_eq!(listed, muster_core::STOPWORDS);
+        // Each index is built again in a request of its own, so the runner waits for one
+        // before the next.
+        let requests = MIGRATIONS[8].requests();
+        assert_eq!(requests.len(), 3);
+        for (request, index) in requests
+            .iter()
+            .zip(["task_title", "task_body", "note_text"])
+        {
+            assert_eq!(request.matches("DEFINE INDEX").count(), 1, "{request}");
+            assert!(
+                request.contains(&format!("REMOVE INDEX IF EXISTS {index} ON "))
+                    && request.contains(&format!("DEFINE INDEX OVERWRITE {index} ON "))
+                    && request.contains("FULLTEXT ANALYZER words BM25 CONCURRENTLY;"),
+                "{request}"
+            );
+        }
     }
 
     #[test]

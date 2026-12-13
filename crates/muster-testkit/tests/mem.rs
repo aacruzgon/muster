@@ -2651,6 +2651,38 @@ async fn text_with_no_word_is_refused_and_a_punctuation_word_among_words_is_drop
 }
 
 #[tokio::test]
+async fn stopwords_are_neither_searched_for_nor_found_and_text_of_only_them_is_refused() {
+    use SearchField::{Body, Title};
+    let fx = Fx::new().await;
+    fx.create("mac:a", mk("Relay restart", "after the outage"))
+        .await
+        .unwrap();
+    fx.create("mac:a", mk("other", "the end")).await.unwrap();
+    // A stopword among real words is dropped, so the real words alone decide.
+    let both = vec![("pj-1".to_owned(), vec![Title, Body])];
+    for text in [
+        "relay outage",
+        "the relay in the outage",
+        "Relay, THE outage!",
+    ] {
+        assert_eq!(found(&fx, text).await, both, "{text:?}");
+    }
+    // A stopword is in neither task's terms, so it doesn't make "other" a hit.
+    assert_eq!(
+        found(&fx, "the end").await,
+        [("pj-2".to_owned(), vec![Body])]
+    );
+    // Text of stopwords alone never reaches the store.
+    for text in ["the", "In the", "(a)"] {
+        assert_eq!(
+            SearchText::new(text),
+            Err(SearchTextError::OnlyStopwords),
+            "{text:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn events_come_back_in_commit_order_whatever_order_they_were_written_in() {
     let fx = Fx::new().await;
     fx.tasks(&["t", "u"]).await;

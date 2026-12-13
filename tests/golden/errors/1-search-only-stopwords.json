@@ -1,0 +1,7 @@
+{
+  "code": 1,
+  "detail": "invalid value 'in the' for '<TEXT>': search text has only words that search ignores, such as \"the\", \"a\" or \"in\"",
+  "status": 422,
+  "title": "Bad input or a refused rule",
+  "type": "https://muster.local/errors/bad-input"
+}

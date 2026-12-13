@@ -54,7 +54,7 @@ pub use notify::{
 pub use project::{Project, ProjectName, ProjectNameError, RepoMatch};
 pub use readiness::{NotReady, Readiness, ReadinessFacts, assess};
 pub use remote::{RemoteError, RepoRemote};
-pub use search::{SearchField, SearchText, SearchTextError};
+pub use search::{STOPWORDS, SearchField, SearchText, SearchTextError, is_stopword};
 pub use subscription::Subscription;
 pub use task::{
     Blocked, BlockedOn, Claim, ClaimEnd, Closure, InvariantViolation, LastClaim, Outcome, Priority,

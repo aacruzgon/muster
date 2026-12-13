@@ -60,7 +60,7 @@ mod tests {
         rig.run(&["--project", "uwb", "create", "Unrelated"]).out();
         rig.run_in(
             &["note", "uwb-2", "--kind", "finding"],
-            "the relay is the cause",
+            "the relay is the root cause here",
             &Env::default(),
         )
         .out();

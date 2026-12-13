@@ -105,7 +105,7 @@ async fn search_finds_a_task_once_and_says_where() {
 }
 
 #[tokio::test]
-async fn search_refuses_blank_or_wordless_text_and_a_missing_project() {
+async fn search_refuses_blank_wordless_or_stopword_text_and_a_missing_project() {
     let app = App::new();
     app.project().await;
     for path in [
@@ -114,12 +114,15 @@ async fn search_refuses_blank_or_wordless_text_and_a_missing_project() {
         // Text with no letter or digit has no word to look for.
         "/search?q=%3F%21",
         "/search?q=...%20--",
+        // Text of stopwords alone has no word that search looks for.
+        "/search?q=the",
+        "/search?q=In%20the",
         "/search",
-        "/search?q=a&limit=0",
+        "/search?q=x&limit=0",
     ] {
         app.get(path).await.expect_problem(ExitCode::BadInput);
     }
-    app.get("/search?q=a&project=nope")
+    app.get("/search?q=x&project=nope")
         .await
         .expect_problem(ExitCode::NotFound);
 }

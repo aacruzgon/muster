@@ -247,6 +247,7 @@ fn the_words_analyzer_reads_words_as_the_search_relies_on() {
         let Some((server, _store)) = setup().await else {
             return;
         };
+        // Punctuation and stopwords are no terms (`0009_stopwords`).
         let texts = [
             "?!",
             "-",
@@ -255,23 +256,27 @@ fn the_words_analyzer_reads_words_as_the_search_relies_on() {
             "relay?!",
             "p0-2",
             "Relays",
+            "x\u{2014}b",
             "a\u{2014}b",
+            "The relay, in the end",
         ]
         .map(str::to_owned);
-        let want: [&[&str]; 8] = [
-            &["?!"],
-            &["-"],
+        let want: [&[&str]; 10] = [
             &[],
             &[],
-            &["relay", "?!"],
-            &["p", "0", "-", "2"],
+            &[],
+            &[],
             &["relay"],
-            &["a", "b"],
+            &["p", "0", "2"],
+            &["relay"],
+            &["x", "b"],
+            &["b"],
+            &["relay", "end"],
         ];
         assert_eq!(analyze(&server, &texts).await, want);
 
-        // Every word with a letter or digit, the words the store searches for, has a term, in
-        // any script and mixed with symbols (fixed seed).
+        // Every word `SearchText` takes, the words the store searches for, has a term, in any
+        // script and mixed with symbols (fixed seed).
         let mut runner = TestRunner::new(Config {
             rng_seed: RngSeed::Fixed(0x5_6002),
             ..Config::default()
@@ -312,28 +317,28 @@ fn the_words_analyzer_reads_words_as_the_search_relies_on() {
             .current()
             .into_iter()
             .map(|parts| parts.concat())
-            .filter(|w| w.chars().any(char::is_alphanumeric))
+            .filter(|w| SearchText::new(w.as_str()).is_ok())
             .collect();
-        assert!(words.len() > 300);
+        assert!(words.len() > 250, "{}", words.len());
         let terms = analyze(&server, &words).await;
         for (word, terms) in words.iter().zip(&terms) {
             assert!(!terms.is_empty(), "{word:?} has no term");
         }
 
         // The store drops a word's punctuation by making each character that is neither a
-        // letter nor a digit a space: what the analyzer reads then is exactly the word's terms,
-        // less those with no letter or digit, in any script and mixed with symbols.
+        // letter nor a digit a space, as the analyzer's function does: what the analyzer reads
+        // then is exactly the word's terms, in any script and mixed with symbols.
         let spaced: Vec<String> = words
             .iter()
             .map(|word| word.replace(|c: char| !c.is_alphanumeric(), " "))
             .collect();
         for ((word, terms), without) in words.iter().zip(terms).zip(analyze(&server, &spaced).await)
         {
-            let kept: Vec<String> = terms
-                .into_iter()
-                .filter(|t| t.chars().any(char::is_alphanumeric))
-                .collect();
-            assert_eq!(without, kept, "{word:?}");
+            assert!(
+                terms.iter().all(|t| t.chars().all(char::is_alphanumeric)),
+                "{word:?}: {terms:?}"
+            );
+            assert_eq!(without, terms, "{word:?}");
         }
     });
 }

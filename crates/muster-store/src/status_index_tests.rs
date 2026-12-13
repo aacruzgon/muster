@@ -320,7 +320,7 @@ fn project_candidate_pages_match_the_status_in_queries() {
             .await
             .unwrap();
         let report = migrate::migrate(&admin).await.unwrap();
-        assert_eq!(report.after, SchemaVersion(8));
+        assert_eq!(report.after, SchemaVersion(9));
         server.sql(SEED_CANDIDATES).await.unwrap();
         server.sql(CLOSE_OLD_TASKS).await.unwrap();
         let editor = Connection::open(&as_user(&server, server.musterd().unwrap()))
@@ -368,7 +368,7 @@ fn everywhere_candidate_pages_match_the_sorted_read() {
             .await
             .unwrap();
         let report = migrate::migrate(&admin).await.unwrap();
-        assert_eq!(report.after, SchemaVersion(8));
+        assert_eq!(report.after, SchemaVersion(9));
         server.sql(SEED_CANDIDATES).await.unwrap();
         server.sql(CLOSE_OLD_TASKS).await.unwrap();
         let editor = Connection::open(&as_user(&server, server.musterd().unwrap()))
@@ -438,7 +438,7 @@ fn everywhere_graph_fields_follow_links_changed_between_pages() {
             .await
             .unwrap();
         let report = migrate::migrate(&admin).await.unwrap();
-        assert_eq!(report.after, SchemaVersion(8));
+        assert_eq!(report.after, SchemaVersion(9));
         server.sql(SEED_CANDIDATES).await.unwrap();
         server.sql(CLOSE_OLD_TASKS).await.unwrap();
         let editor = Connection::open(&as_user(&server, server.musterd().unwrap()))
@@ -516,7 +516,7 @@ fn everywhere_status_pages_are_read_in_index_order() {
             .await
             .unwrap();
         let report = migrate::migrate(&admin).await.unwrap();
-        assert_eq!(report.after, SchemaVersion(8));
+        assert_eq!(report.after, SchemaVersion(9));
         server.sql(SEED_CANDIDATES).await.unwrap();
         let editor = Connection::open(&as_user(&server, server.musterd().unwrap()))
             .await
@@ -613,7 +613,7 @@ fn everywhere_pages_read_past_the_array_function_cap() {
             .await
             .unwrap();
         let report = migrate::migrate(&admin).await.unwrap();
-        assert_eq!(report.after, SchemaVersion(8));
+        assert_eq!(report.after, SchemaVersion(9));
         server.sql(SEED_DEEP).await.unwrap();
         let editor = Connection::open(&as_user(&server, server.musterd().unwrap()))
             .await
