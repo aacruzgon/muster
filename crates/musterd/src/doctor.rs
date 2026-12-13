@@ -16,6 +16,7 @@ use muster_core::{
     assess_machine, subscribers,
 };
 use muster_store::{Store, StoreResult, UnreadInbox};
+use tokio::time::{error::Elapsed, timeout};
 
 use crate::AppState;
 use crate::config::{Config, HealthConfig};
@@ -37,8 +38,9 @@ const MIN_BATCHES: u64 = 10;
 /// The machines `machine_pressure` names: those with a sample in the last hour. One silent
 /// for longer has stopped reporting, or sleeps, and drops out.
 const MACHINES_HEARD_WITHIN: SignedDuration = SignedDuration::from_hours(1);
-/// How long a check waits for a store read.
-const READ_TIMEOUT: Duration = Duration::from_secs(2);
+/// The reads run together. Leave room for the round trip inside the CLI's 2.5 s
+/// attempt even when every read stalls. The readiness probe keeps its shorter limit.
+const READ_TIMEOUT: Duration = Duration::from_secs(1);
 const BACKUP_WARN_AGE: SignedDuration = SignedDuration::from_hours(2);
 const BACKUP_FAIL_AGE: SignedDuration = SignedDuration::from_hours(6);
 const P7_COPY_WARN_AGE: SignedDuration = SignedDuration::from_hours(26);
@@ -55,13 +57,22 @@ async fn report<S: Store>(State(state): State<AppState<S>>) -> Json<DoctorReport
     })
 }
 
+type TimedRead<T> = Result<StoreResult<T>, Elapsed>;
+
+fn no_answer(action: &str) -> String {
+    format!(
+        "could not {action}: no answer within {} s",
+        READ_TIMEOUT.as_secs()
+    )
+}
+
 /// The unread inboxes as one read found them, which `muster_inbox_unread` and
 /// `unread_inboxes` both show.
-pub(crate) type Unread = Result<StoreResult<Option<Vec<UnreadInbox>>>, tokio::time::error::Elapsed>;
+pub(crate) type Unread = TimedRead<Option<Vec<UnreadInbox>>>;
 
 /// Reads the unread inboxes, waiting at most [`READ_TIMEOUT`].
 pub(crate) async fn read_unread<S: Store>(state: &AppState<S>) -> Unread {
-    tokio::time::timeout(READ_TIMEOUT, state.store().unread_inboxes()).await
+    timeout(READ_TIMEOUT, state.store().unread_inboxes()).await
 }
 
 /// Runs the server's checks now: those this host has, in the order they are listed.
@@ -72,6 +83,7 @@ pub(crate) async fn checks<S: Store>(
     unread: impl Future<Output = Unread>,
 ) -> Vec<CheckResult> {
     let now = state.now();
+    let store = state.store();
     let hour = state.metrics().hour();
     let (
         db,
@@ -91,19 +103,15 @@ pub(crate) async fn checks<S: Store>(
         subscriptions,
         machines,
     ) = tokio::join!(
-        tokio::time::timeout(crate::READYZ_TIMEOUT, state.store().status()),
+        timeout(crate::READYZ_TIMEOUT, store.status()),
         host::surreal_sync(state.config()),
-        Box::pin(state.store().live_schema_drift()),
-        Box::pin(
-            state
-                .store()
-                .stale_claims(now - state.config().leases.lease)
+        timeout(READ_TIMEOUT, Box::pin(store.live_schema_drift())),
+        timeout(
+            READ_TIMEOUT,
+            Box::pin(store.stale_claims(now - state.config().leases.lease))
         ),
-        tokio::time::timeout(
-            Duration::from_secs(2),
-            state.store().push_backlog(now - GAVE_UP_WINDOW)
-        ),
-        tokio::time::timeout(Duration::from_secs(1), crate::reaper::read_clock(state)),
+        timeout(READ_TIMEOUT, store.push_backlog(now - GAVE_UP_WINDOW)),
+        timeout(READ_TIMEOUT, crate::reaper::read_clock(state)),
         host::backups(state.config()),
         p7_section(state.config(), now),
         host::memory(state.config()),
@@ -112,10 +120,10 @@ pub(crate) async fn checks<S: Store>(
         tailscale_keys(state.config()),
         host::disk_available(),
         unread,
-        tokio::time::timeout(READ_TIMEOUT, state.store().subscriptions(now)),
-        tokio::time::timeout(
+        timeout(READ_TIMEOUT, store.subscriptions(now)),
+        timeout(
             READ_TIMEOUT,
-            state.store().machine_samples(now - MACHINES_HEARD_WITHIN)
+            store.machine_samples(now - MACHINES_HEARD_WITHIN)
         ),
     );
     let mut checks = Vec::new();
@@ -170,12 +178,9 @@ pub(crate) async fn checks<S: Store>(
 }
 
 fn database_checks(
-    db: Result<
-        muster_store::StoreResult<muster_store::DatabaseStatus>,
-        tokio::time::error::Elapsed,
-    >,
+    db: TimedRead<muster_store::DatabaseStatus>,
     sync: Option<host::SurrealSync>,
-    definitions: muster_store::StoreResult<Option<Vec<muster_store::schema::SchemaDifference>>>,
+    definitions: TimedRead<Option<Vec<muster_store::schema::SchemaDifference>>>,
     vitals: &crate::Vitals,
     checks: &mut Vec<CheckResult>,
 ) {
@@ -209,12 +214,12 @@ fn database_checks(
         )),
     }
     match definitions {
-        Ok(Some(differences)) if differences.is_empty() => checks.push(check(
+        Ok(Ok(Some(differences))) if differences.is_empty() => checks.push(check(
             DoctorCheck::SchemaDefinitions,
             CheckLevel::Ok,
             "live definitions match the expected schema",
         )),
-        Ok(Some(differences)) => checks.push(check(
+        Ok(Ok(Some(differences))) => checks.push(check(
             DoctorCheck::SchemaDefinitions,
             CheckLevel::Fail,
             differences
@@ -223,12 +228,17 @@ fn database_checks(
                 .collect::<Vec<_>>()
                 .join("; "),
         )),
-        Err(error) => checks.push(check(
+        Ok(Err(error)) => checks.push(check(
             DoctorCheck::SchemaDefinitions,
             CheckLevel::Fail,
             format!("could not read schema definitions: {error}"),
         )),
-        Ok(None) => {}
+        Err(_) => checks.push(check(
+            DoctorCheck::SchemaDefinitions,
+            CheckLevel::Fail,
+            no_answer("read schema definitions"),
+        )),
+        Ok(Ok(None)) => {}
     }
 }
 
@@ -265,12 +275,7 @@ fn database_read_check(
     )
 }
 
-fn clock_check(
-    clock: &Result<
-        muster_store::StoreResult<(Timestamp, crate::reaper::GuardReading)>,
-        tokio::time::error::Elapsed,
-    >,
-) -> CheckResult {
+fn clock_check(clock: &TimedRead<(Timestamp, crate::reaper::GuardReading)>) -> CheckResult {
     match clock {
         Ok(Ok((_, reading))) => match reading.check {
             ClockCheck::Ahead => check(
@@ -340,12 +345,10 @@ fn check(name: DoctorCheck, level: CheckLevel, detail: impl Into<String>) -> Che
     }
 }
 
-fn stale_claims_check(
-    result: muster_store::StoreResult<Option<Vec<muster_core::TaskId>>>,
-) -> Option<CheckResult> {
+fn stale_claims_check(result: TimedRead<Option<Vec<muster_core::TaskId>>>) -> Option<CheckResult> {
     let (level, detail) = match result {
-        Ok(Some(tasks)) if tasks.is_empty() => (CheckLevel::Ok, "no stale claims".to_owned()),
-        Ok(Some(tasks)) => {
+        Ok(Ok(Some(tasks))) if tasks.is_empty() => (CheckLevel::Ok, "no stale claims".to_owned()),
+        Ok(Ok(Some(tasks))) => {
             let first = tasks
                 .iter()
                 .take(10)
@@ -357,11 +360,12 @@ fn stale_claims_check(
                 format!("{} stale claims (up to 10 shown): {first}", tasks.len()),
             )
         }
-        Ok(None) => return None,
-        Err(error) => (
+        Ok(Ok(None)) => return None,
+        Ok(Err(error)) => (
             CheckLevel::Fail,
             format!("could not read stale claims: {error}"),
         ),
+        Err(_) => (CheckLevel::Fail, no_answer("read stale claims")),
     };
     Some(check(DoctorCheck::StaleClaims, level, detail))
 }
@@ -373,13 +377,7 @@ const GAVE_UP_WINDOW: SignedDuration = SignedDuration::from_hours(24);
 /// tries or a day (docs/notices.md, "Delivery guarantees"), or when this start couldn't read
 /// the owed pushes (`unread`, the failed reads since it started), which then wait for the
 /// next start; the pushes still owed are in the detail.
-fn pending_pushes_check(
-    result: Result<
-        muster_store::StoreResult<muster_store::PushBacklog>,
-        tokio::time::error::Elapsed,
-    >,
-    unread: u64,
-) -> CheckResult {
+fn pending_pushes_check(result: TimedRead<muster_store::PushBacklog>, unread: u64) -> CheckResult {
     let (level, detail) = match result {
         Ok(Ok(backlog)) if unread > 0 => (
             CheckLevel::Warn,
@@ -410,10 +408,7 @@ fn pending_pushes_check(
             CheckLevel::Fail,
             format!("could not read the owed pushes: {error}"),
         ),
-        Err(_) => (
-            CheckLevel::Fail,
-            "could not read the owed pushes: no answer within 2 s".to_owned(),
-        ),
+        Err(_) => (CheckLevel::Fail, no_answer("read the owed pushes")),
     };
     check(DoctorCheck::PendingPushes, level, detail)
 }
@@ -619,10 +614,7 @@ fn unread_check(result: Unread, now: Timestamp) -> Option<CheckResult> {
             CheckLevel::Fail,
             format!("could not count the unread inboxes: {error}"),
         ),
-        Err(_) => (
-            CheckLevel::Fail,
-            "could not count the unread inboxes: no answer within 2 s".to_owned(),
-        ),
+        Err(_) => (CheckLevel::Fail, no_answer("count the unread inboxes")),
     };
     Some(check(DoctorCheck::UnreadInboxes, level, detail))
 }
@@ -672,10 +664,7 @@ fn push_failures_check(hour: &Hour) -> CheckResult {
 
 /// `health_watch`: `warn` when no live subscription names `health`, so a change of level
 /// would tell no one.
-fn health_watch_check(
-    result: Result<StoreResult<Vec<Subscription>>, tokio::time::error::Elapsed>,
-    now: Timestamp,
-) -> CheckResult {
+fn health_watch_check(result: TimedRead<Vec<Subscription>>, now: Timestamp) -> CheckResult {
     let (level, detail) = match result {
         Ok(Ok(subscriptions)) => {
             match subscribers(&subscriptions, None, NoticeKind::Health, now).len() {
@@ -693,10 +682,7 @@ fn health_watch_check(
             CheckLevel::Fail,
             format!("could not read the subscriptions: {error}"),
         ),
-        Err(_) => (
-            CheckLevel::Fail,
-            "could not read the subscriptions: no answer within 2 s".to_owned(),
-        ),
+        Err(_) => (CheckLevel::Fail, no_answer("read the subscriptions")),
     };
     check(DoctorCheck::HealthWatch, level, detail)
 }
@@ -704,7 +690,7 @@ fn health_watch_check(
 /// `machine_pressure`: `warn` while a machine's samples show a strain for the last 10 minutes
 /// ([`assess_machine`]); `ok` otherwise, naming the machines too quiet to judge.
 pub(crate) fn machine_pressure_check(
-    result: Result<StoreResult<Vec<MachineSample>>, tokio::time::error::Elapsed>,
+    result: TimedRead<Vec<MachineSample>>,
     now: Timestamp,
 ) -> CheckResult {
     let samples = match result {
@@ -720,7 +706,7 @@ pub(crate) fn machine_pressure_check(
             return check(
                 DoctorCheck::MachinePressure,
                 CheckLevel::Fail,
-                "could not read the machines' samples: no answer within 2 s",
+                no_answer("read the machines' samples"),
             );
         }
     };

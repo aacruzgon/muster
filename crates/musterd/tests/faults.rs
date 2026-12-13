@@ -241,6 +241,43 @@ async fn show(app: &Router, task: &TaskId) -> TaskDetail {
     reply.decode()
 }
 
+/// The two requests `muster doctor` makes, each well inside its 2.5 s attempt timeout.
+/// A code 6 problem lets the CLI continue to /doctor. A transport timeout ends the command.
+#[tokio::test]
+async fn doctor_names_the_database_when_the_store_stops() {
+    let Some(mut server) = migrated_in_check().await else {
+        return;
+    };
+    let app = api(&server.address(), &server).await;
+    let get = |path| send(&app, Method::GET, path, AGENT, "unused", Body::empty());
+    get("/status").await.expect(StatusCode::OK);
+    server.kill().unwrap();
+    assert!(!server.is_running());
+
+    let budget = Duration::from_millis(1500);
+    let status = timeout(budget, get("/status"))
+        .await
+        .expect("status must bound both agent recording and the database read");
+    status.expect(StatusCode::SERVICE_UNAVAILABLE);
+    let problem: Problem = status.decode();
+    assert_eq!(problem.code(), ExitCode::Unreachable);
+    assert!(problem.detail().contains("database"), "{problem:?}");
+
+    let doctor = timeout(budget, get("/doctor"))
+        .await
+        .expect("the slowest check must finish before the CLI times out");
+    doctor.expect(StatusCode::OK);
+    let report: muster_api::DoctorReport = doctor.decode();
+    assert!(
+        report
+            .checks
+            .iter()
+            .any(|row| row.check == muster_api::DoctorCheck::Database
+                && row.level == muster_api::CheckLevel::Fail),
+        "{report:?}"
+    );
+}
+
 #[derive(Debug, PartialEq)]
 struct Snapshot {
     projects: Vec<Value>,
