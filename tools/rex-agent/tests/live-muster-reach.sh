@@ -44,7 +44,7 @@ unset MUSTER_AGENT MUSTER_TASK MUSTER_TOKEN MUSTER_PROJECT MUSTER_AGENT_KIND MUS
 muster status >/dev/null || { echo "the scratch server doesn't answer" >&2; exit 2; }
 muster project add lreach --name "Live reach" >/dev/null 2>&1 || true
 repo=$work/live-muster-reach
-git init -q -b main "$repo" && git -C "$repo" commit -q --allow-empty --no-gpg-sign -m "live-muster-reach" \
+git init -q -b main "$repo" && git -C "$repo" commit -q --allow-empty -S -m "live-muster-reach" \
   || { echo "couldn't make the throwaway repository" >&2; exit 2; }
 
 brief='This is a test of whether you can reach Muster from your sandbox. Run exactly these two
