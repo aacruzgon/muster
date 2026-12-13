@@ -28,8 +28,6 @@ use crate::metrics::Metrics;
 const DEFAULT_LIMIT: NonZeroU32 = NonZeroU32::new(20).unwrap();
 /// How many tasks `list` gives a page when the request names no limit.
 const LIST_DEFAULT: NonZeroU32 = NonZeroU32::new(100).unwrap();
-/// The most tasks `list` or `search` may return in one answer.
-const MAX_TASKS: NonZeroU32 = NonZeroU32::new(500).unwrap();
 
 /// How many searches across every project `musterd` runs at once: one. At N4's scale each holds
 /// over 100 MiB until its deadline, and none answers within it (S7's), so a second would only
@@ -125,12 +123,7 @@ fn list_params(mut q: Query) -> ApiResult<ListParams> {
 }
 
 fn check_limit(limit: Option<NonZeroU32>) -> ApiResult<()> {
-    if limit.is_some_and(|n| n > MAX_TASKS) {
-        return Err(super::support::bad_input(format!(
-            "limit is at most {MAX_TASKS}"
-        )));
-    }
-    Ok(())
+    muster_api::check_task_limit(limit).map_err(|e| super::support::bad_input(e.to_string()))
 }
 
 fn search_params(mut q: Query) -> ApiResult<SearchParams> {

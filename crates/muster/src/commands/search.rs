@@ -15,7 +15,7 @@ use crate::error::CliError;
 /// Runs the command.
 ///
 /// # Errors
-/// What the request fails with.
+/// Exit 1 for a limit over 500, or what the request fails with.
 pub fn run(ctx: &Context, args: &SearchArgs) -> Result<(), CliError> {
     shared::with_process(ctx, |host| execute(ctx, args, host))
 }
@@ -25,6 +25,8 @@ pub(super) fn execute(
     args: &SearchArgs,
     host: &mut Host<'_>,
 ) -> Result<(), CliError> {
+    muster_api::check_task_limit(Some(args.limit))
+        .map_err(|e| CliError::command(muster_core::ExitCode::BadInput, e))?;
     let mut query = vec![
         ("q", args.text.as_str().to_owned()),
         ("limit", args.limit.to_string()),
@@ -128,9 +130,11 @@ mod tests {
         let rig = rig();
         let most = rig.run(&["--project", "uwb", "search", "relay", "--limit", "500"]);
         assert_eq!(most.out().lines().count(), 2);
+        let rig = Rig::behind_proxy();
         let over = rig.run(&["--json", "search", "relay", "--limit", "501"]);
         assert_eq!(over.code(), ExitCode::BadInput);
         assert_eq!(over.problem().detail(), "limit is at most 500");
+        assert_eq!(rig.proxy().connections(), 0);
         assert_eq!(
             over.problem(),
             rig.run(&["--json", "list", "--limit", "501"]).problem()

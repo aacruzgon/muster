@@ -34,6 +34,25 @@ pub struct ReadyParams {
     pub limit: Option<NonZeroU32>,
 }
 
+/// The most tasks `list` or `search` may return in one answer.
+const MAX_TASKS: u32 = 500;
+
+/// A request for more tasks than one answer may hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("limit is at most {MAX_TASKS}")]
+pub struct TaskLimitExceeded;
+
+/// Checks the limit shared by [`ListParams`] and [`SearchParams`].
+///
+/// # Errors
+/// [`TaskLimitExceeded`] for a limit above 500.
+pub fn check_task_limit(limit: Option<NonZeroU32>) -> Result<(), TaskLimitExceeded> {
+    if limit.is_some_and(|n| n.get() > MAX_TASKS) {
+        return Err(TaskLimitExceeded);
+    }
+    Ok(())
+}
+
 /// `GET /v1/tasks`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, IntoParams)]
 #[serde(deny_unknown_fields)]
