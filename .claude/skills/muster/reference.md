@@ -95,8 +95,9 @@ Nothing in Muster's guarantees depends on Rex ([Muster without Rex](https://gith
 
   A Claude Code session holding a task this way can renew from its own hooks:
   [the recipe](https://github.com/aacruzgon/muster/blob/main/docs/without-rex.md#claude-code-hooks).
-- **Codex** has no network in its sandbox: it needs a sandbox policy that allows the server, or
-  a wrapper outside it ([Codex without Rex](https://github.com/aacruzgon/muster/blob/main/docs/without-rex.md#codex-without-rex)).
+- **Codex** reaches the server from its workspace-write sandbox only with network on, and on the
+  app-server daemon its commands need the `MUSTER_*` variables from the project's
+  `.codex/config.toml`; otherwise a wrapper outside it ([Codex without Rex](https://github.com/aacruzgon/muster/blob/main/docs/without-rex.md#codex-without-rex)).
 - **Lost without Rex:** a dead worker's task returns only when its lease expires (15 minutes by
   default), no fan-out, no task column in `rex-agent status`; `muster list --status in_progress`
   shows who holds what.
