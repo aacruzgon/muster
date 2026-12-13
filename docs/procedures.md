@@ -1,6 +1,6 @@
 # Procedures
 
-**Status: proposed** ([ADR 0010](decisions/0010-procedures.md)). Nothing here is built before Gate 3 passes and the user accepts the ADR. The user answered the design's questions on 2026-12-12, and this document follows those answers ([Decisions taken](#decisions-taken)). Where this document and the rest of the docs disagree, the rest describe Muster as it is.
+**Status: accepted, not built yet** ([ADR 0010](decisions/0010-procedures.md), accepted on 2026-12-12). Nothing here is built before Gate 3 passes. The user answered the design's questions on 2026-12-12, and this document follows those answers ([Decisions taken](#decisions-taken)). Where this document and the rest of the docs disagree, the rest describe Muster as it is.
 
 A **procedure** is a small, declared graph of steps that one task follows, such as a code task's life from claim to merge. `musterd` enforces each step's gate in the task's own transaction, and every step lands in the event log. Muster's links already order work *between* tasks; a procedure orders the work *inside* one. The first procedure is the PR lifecycle ([below](#the-pr-lifecycle)): build, CI green, audit task, user decisions, merge, then the task and its issue closed.
 
@@ -321,7 +321,7 @@ Nothing here needs Rex, `rex-agent` or Tailscale. Every gate is a CLI or API req
 
 ## Building it
 
-After Gate 3 and the ADR's acceptance, as Phase 4 tasks, in this order:
+After Gate 3, as Phase 4 tasks, in this order:
 
 1. **Contract** (`contract`): `muster-core`'s `ProcedureDef`, `Run`, `Decision`, the step kinds and `decide_step` with its tests (a fixed-seed property test: no sequence of requests ends a run without every gate's evidence for the final head, and no author's verdict is ever accepted); `assess`'s readiness rules, for runs and for void spawned tasks; `decide_claim`'s exclusion; the `Store` methods; the `muster-api` operations and views; `openapi.yaml`; and the migration, checked on 4.0.1 with rows, `decisions` first.
 2. **Store and server**: the SurrealDB store's transactions with the write-skew rows above, each raced as P0.5 raced the bumps, beside a control without the bump; the no-id claim skipping excluded candidates; the routes; the end's close; and voiding spawned tasks.
@@ -346,4 +346,14 @@ The user answered the design's seven questions, and three more the PR #307 audit
 9. **The `ci` step is `not_author`**, like the audit step.
 10. **`muster run --close-on-success` on a task with a run** reports its `work` step passed instead of closing the task. The run closes the task at its end ([Without Rex](#without-rex)).
 
-What is left is the user's acceptance of [ADR 0010](decisions/0010-procedures.md), after Gate 3.
+The user accepted the design on 2026-12-12, and [ADR 0010](decisions/0010-procedures.md) with it, along with seven smaller choices the author made to close gaps:
+
+1. A person may answer any decision, even one addressed to an agent ([Decisions](#decisions)).
+2. Raising a decision is refused once the run is past its `decision` step ([Decisions](#decisions)).
+3. A task holds at most 20 decisions, of at most 8 KiB each ([Decisions](#decisions)).
+4. A 65th head is refused: detach the run and start a new one ([The run](#the-run)).
+5. A reopened task may start a new run ([The run](#the-run)).
+6. `muster run` reads its evidence from a `MUSTER_EVIDENCE` file ([Without Rex](#without-rex)).
+7. After a restore, a run whose pull request merged meanwhile is detached rather than breached ([Export, import and restore](#export-import-and-restore)).
+
+What is left is to build it, after Gate 3.

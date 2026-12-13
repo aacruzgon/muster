@@ -1,6 +1,6 @@
 # 0010. Procedures: a declared graph of steps inside a task, whose gates `musterd` enforces
 
-- **Status:** proposed. Nothing is built before Gate 3 passes and the user accepts this record. The user answered the design's ten questions on 2026-12-12 ([Decisions taken](../procedures.md#decisions-taken)), and this record follows the answers
+- **Status:** accepted on 2026-12-12; not built yet. Nothing is built before Gate 3 passes. The user answered the design's ten questions on 2026-12-12 ([Decisions taken](../procedures.md#decisions-taken)), and this record follows the answers
 - **Date:** 2026-12-12
 
 ## Context
@@ -19,7 +19,7 @@ Parts of an enforced procedure already exist: `muster run`, which claims, renews
 
 ## Decision
 
-Proposed, with the user's answers of 2026-12-12 folded in. [Procedures](../procedures.md) is the full design. Each part below links to its section there.
+Accepted on 2026-12-12, with the user's answers of that day folded in. [Procedures](../procedures.md) is the full design. Each part below links to its section there.
 
 1. **A task may follow a procedure**: a named, versioned, immutable graph of steps that belongs to a project, declared as data and checked when it is defined ([Definitions](../procedures.md#definitions)). A run pins its version, so a definition changed mid-flight never weakens a run already under way. Steps have five kinds: `work`, `check`, `task`, `decision` and `record`. Their gates come from a fixed vocabulary of conditions and of who may pass them, with no expressions, and nothing runs scripts or models inside `musterd`.
 2. **The run is a field on the task, and work that an agent claims is a task of its own** ([The model](../procedures.md#the-model)). The run's state (its step, round, head, evidence, report and authors) lives on the task record. Every gate therefore writes the record that a claim, a close or another gate also writes, and the existing conflict check orders them. A `task` step, such as the audit, creates its own task in the same transaction. That task's `serves` field points back to the run, so the audit keeps its claim, lease, brief and auditor. A check such as CI green isn't work for an agent, so it isn't a task.
@@ -34,7 +34,7 @@ Proposed, with the user's answers of 2026-12-12 folded in. [Procedures](../proce
 
 ## Consequences
 
-- A new contract change and a migration, `0008_procedures.surql`, follow Gate 3 and this record's acceptance. The build order is in [Building it](../procedures.md#building-it). A new requirement, F20, would state that a task may follow a procedure whose gates the server enforces.
+- A new contract change and a migration, `0008_procedures.surql`, follow Gate 3. The build order is in [Building it](../procedures.md#building-it). A new requirement, F20, would state that a task may follow a procedure whose gates the server enforces.
 - **Readiness gains a rule:** a task with a run is ready only while its run is at a `work` step. A task waiting on CI or an audit isn't handed to a second worker.
 - **The roadmap's close-gates item becomes the PR procedure's `merge` step**, with its evidence (`pr`, `merge`, `head`). Its decision that `musterd` never calls GitHub stands. The roadmap's `muster ask` and `answer` item becomes decisions with an addressee.
 - **Muster's own routine changes once this is built.** AGENTS.md, the `muster` skill and the audit procedure would describe how to report evidence, not how to remember every step. The GitHub ruleset and the `audit` status stay: they are GitHub's side of the gate, and the merge step checks that both sides agree.
