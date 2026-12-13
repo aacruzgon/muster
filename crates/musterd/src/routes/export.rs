@@ -109,7 +109,10 @@ pub(super) async fn export<S: Store>(
         .ok_or_else(|| ApiError::internal("an export ended before its first page"))??;
     let first =
         lines(&first).map_err(|_| ApiError::internal("an export line could not be written"))?;
-    let body = stream::once(async { Ok::<_, CutOff>(first) }).chain(rest(pages));
+    // Fused: hyper may poll a body again after its end, and neither part may be polled then.
+    let body = stream::once(async { Ok::<_, CutOff>(first) })
+        .chain(rest(pages))
+        .fuse();
     let mut response = Response::new(Body::from_stream(body));
     *response.status_mut() = StatusCode::OK;
     response

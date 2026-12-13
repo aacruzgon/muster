@@ -2,15 +2,23 @@
 //! (roadmap **B1**).
 //!
 //! Calls `GET /v1/export` and writes one [`ExportLine`] JSON object per line to standard
-//! output, whether or not `--json` is given. An empty database writes nothing and exits 0.
+//! output, whether or not `--json` is given, each as it arrives: the CLI holds one line at a
+//! time, however large the database (GitHub #392). An empty database writes nothing and
+//! exits 0. An export that breaks off after it started has written some lines and exits
+//! non-zero (6), so a caller keeps the output only on exit 0.
 
-use std::io;
+use std::io::{self, Write as _};
 
 use muster_api::ExportLine;
 
 use super::Context;
 use super::shared::{self, CommandError, Host};
+use crate::client::NdjsonError;
 use crate::error::CliError;
+
+/// How much output is gathered before it is written: an export has a million lines at N4's
+/// scale, and standard output, a line writer, would write each on its own.
+const OUTPUT_BUFFER: usize = 64 * 1024;
 
 /// Runs the command.
 ///
@@ -21,16 +29,20 @@ pub fn run(ctx: &Context) -> Result<(), CliError> {
 }
 
 pub(super) fn execute(ctx: &Context, host: &mut Host<'_>) -> Result<(), CliError> {
-    let lines = ctx.client.read_ndjson::<ExportLine>("/export", &[])?;
-    for line in &lines {
-        if let Err(error) = writeln!(host.stdout, "{line}") {
-            if error.kind() == io::ErrorKind::BrokenPipe {
-                return Ok(());
-            }
-            return Err(CommandError::Output(error).into());
-        }
+    let mut out = io::BufWriter::with_capacity(OUTPUT_BUFFER, &mut *host.stdout);
+    let read = ctx
+        .client
+        .stream_ndjson::<ExportLine>("/export", &[], |line| writeln!(out, "{line}"));
+    let written = out.flush();
+    let output = match (read, written) {
+        (Err(NdjsonError::Client(e)), _) => return Err(e.into()),
+        (Err(NdjsonError::Each(e)), _) | (Ok(()), Err(e)) => e,
+        (Ok(()), Ok(())) => return Ok(()),
+    };
+    if output.kind() == io::ErrorKind::BrokenPipe {
+        return Ok(());
     }
-    Ok(())
+    Err(CommandError::Output(output).into())
 }
 
 #[cfg(test)]
@@ -125,7 +137,13 @@ mod tests {
             "mac:w1".parse().unwrap(),
             None,
         );
-        let lines = client.read_ndjson::<ExportLine>("/export", &[]).unwrap();
+        let mut lines = Vec::new();
+        client
+            .stream_ndjson::<ExportLine>("/export", &[], |line| {
+                lines.push(line.to_owned());
+                Ok(())
+            })
+            .unwrap();
         assert_eq!(lines, [extra_line]);
 
         let bad_url = stub_server("{\"record\":\"bogus\"}\n");
@@ -136,8 +154,11 @@ mod tests {
             None,
         );
         let err = client
-            .read_ndjson::<ExportLine>("/export", &[])
+            .stream_ndjson::<ExportLine>("/export", &[], |_| Ok(()))
             .unwrap_err();
+        let crate::client::NdjsonError::Client(err) = err else {
+            panic!("{err:?}");
+        };
         assert_eq!(err.exit_code(), ExitCode::Internal);
     }
 }
