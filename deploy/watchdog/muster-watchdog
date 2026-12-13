@@ -103,7 +103,14 @@ if [[ -r "$STATE" ]]; then
     esac
   done <"$STATE"
 fi
-[[ "$count" =~ ^[0-9]+$ ]] || count=0
+# A state that doesn't read as one is no memory at all, as if there were none: the outage
+# is told again rather than never (a `told` that names no kind, or a count past what
+# bash can add one to, which would wrap below zero).
+kinds='^(ok|down|failing|error)$'
+if [[ ! "$told" =~ $kinds || ! "$last" =~ $kinds || ! "$count" =~ ^[0-9]{1,9}$ ]]; then
+  printf '%s %s is unreadable: started afresh\n' "$(now)" "$STATE"
+  told=ok last=ok count=0
+fi
 if [[ ("$kind" == ok && "$last" == ok) || ("$kind" != ok && "$last" != ok) ]]; then
   count=$((count + 1))
 else

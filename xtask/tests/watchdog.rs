@@ -187,6 +187,28 @@ fn the_number_of_runs_that_must_agree_is_a_setting() {
 }
 
 #[test]
+fn a_state_it_cannot_read_is_as_none() {
+    let watchdog = Watchdog::new();
+    let state = watchdog.path(".local/state/muster-watchdog/state");
+    std::fs::create_dir_all(state.parent().unwrap()).unwrap();
+    // A `told` that names no kind is no memory of what was told: the outage is told at
+    // its second run, as with no state, not at its first.
+    for told in ["told bogus\n", "told \n"] {
+        std::fs::write(&state, format!("{told}last down\ncount 5\n")).unwrap();
+        std::fs::remove_file(watchdog.path("told")).ok();
+        watchdog.runs(&[Unreachable]);
+        assert_eq!(watchdog.told(), [""; 0], "{told:?}");
+        watchdog.runs(&[Unreachable]);
+        assert_eq!(watchdog.told(), [DOWN], "{told:?}");
+    }
+    // A count that bash can't add one to would wrap below zero and never tell.
+    std::fs::write(&state, "told ok\nlast down\ncount 9223372036854775807\n").unwrap();
+    std::fs::remove_file(watchdog.path("told")).ok();
+    watchdog.runs(&[Unreachable, Unreachable]);
+    assert_eq!(watchdog.told(), [DOWN]);
+}
+
+#[test]
 fn a_test_notification_checks_nothing() {
     let watchdog = Watchdog::new();
     let output = watchdog.command().arg("--test").output().unwrap();
