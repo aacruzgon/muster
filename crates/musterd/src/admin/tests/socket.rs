@@ -537,6 +537,20 @@ fn a_request_and_a_reply_have_one_spelling_each() {
     );
 }
 
+#[test]
+fn a_held_lock_says_to_leave_its_server_running_only_when_that_is_the_live_one() {
+    // The one refusal names a scratch server's own socket, whose `musterd` is stopped before
+    // a migration like any other, and the live socket beside it, which is left alone.
+    let path = Path::new("/home/me/scratch/run/musterd/admin.sock");
+    let message = SocketError::LockHeld(path.to_owned()).to_string();
+    for part in [
+        "stop `musterd` first, the one that answers on that socket,",
+        "if that is the live `musterd` and yours is a scratch server, leave it running",
+    ] {
+        assert!(message.contains(part), "{message}");
+    }
+}
+
 #[tokio::test]
 async fn a_starting_socket_refuses_migrate_and_answers_starting_until_ready() {
     let rig = Rig::new("127.0.0.1:1");
@@ -562,10 +576,15 @@ async fn a_starting_socket_refuses_migrate_and_answers_starting_until_ready() {
             "{error}"
         );
         assert_eq!(error.exit_code(), ExitCode::BadInput);
-        assert!(
-            error.to_string().contains("stop `musterd` first"),
-            "{error}"
-        );
+        let message = error.to_string();
+        // It says which `musterd`, and where a scratch server's way is written.
+        for part in [
+            "stop `musterd` first",
+            path.to_str().unwrap(),
+            "docs/testing.md, \"A scratch server by hand\"",
+        ] {
+            assert!(message.contains(part), "{message}");
+        }
     }
 
     // Socket commands are answered "starting" (exit 6) without mutating tokens.
