@@ -1,4 +1,4 @@
-//! `muster note ID`: attach a note, read from standard input.
+//! `muster note ID`: attach a note, given with `--body` or read from standard input.
 //!
 //! The author is the agent that runs it; the server never takes one from the body.
 
@@ -31,7 +31,10 @@ pub(super) const fn kind(k: NoteKindArg) -> NoteKind {
 pub(super) fn execute(ctx: &Context, args: &NoteArgs, host: &mut Host<'_>) -> Result<(), CliError> {
     let body = NoteBody {
         kind: kind(args.kind),
-        body: host.stdin_text()?,
+        body: match host.text(args.body.as_deref())? {
+            Some(text) => text,
+            None => host.stdin_text()?,
+        },
     };
     let note: NoteView = shared::post(ctx, &shared::task_path(&args.id, "/notes"), &body)?;
     host.emit(ctx.output, &note, |out| format::noted(out, &note))
@@ -72,6 +75,35 @@ mod tests {
         assert_eq!(n.task.to_string(), "uwb-1");
         let d: TaskDetail = rig.run(&["--json", "show", "uwb-1", "--notes"]).json();
         assert_eq!(d.notes.unwrap().len(), 1);
+    }
+
+    #[test]
+    fn the_body_can_be_an_argument_and_stdin_is_then_not_read() {
+        let rig = rig();
+        let n: NoteView = rig
+            .run_in(
+                &[
+                    "--json",
+                    "--agent",
+                    "w-1",
+                    "note",
+                    "uwb-1",
+                    "--body",
+                    "from the argument",
+                ],
+                "from stdin",
+                &Env::default(),
+            )
+            .json();
+        assert_eq!(n.body, "from the argument");
+        let n: NoteView = rig
+            .run_in(
+                &["--json", "--agent", "w-1", "note", "uwb-1", "--body", "-"],
+                "from stdin",
+                &Env::default(),
+            )
+            .json();
+        assert_eq!(n.body, "from stdin");
     }
 
     #[test]
