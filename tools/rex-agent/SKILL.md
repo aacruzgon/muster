@@ -278,6 +278,13 @@ other and the orchestrator.
     `command(muster <subcommand>)` list (`command(muster)` allowed `muster run -- touch
     <outside>`). Your other rules (`read_file(...)`, ...) and all your deny rules are kept.
     Needed a dropped rule in a worker? Add its subcommand form to your settings.
+  - **Rules aren't the only way out in `--mode auto`:** with no rule matching, agy's own
+    auto-run reviewer decides whether a command the worker runs with `BypassSandbox` may run
+    outside the sandbox. In a live check (agy 1.5.30, 2026-12-13) it refused `muster run --
+    touch <outside>` but ran `cp /etc/hosts <outside>` three times out of three, with no allow
+    rule at all. `--mode accept-edits` refuses (headless) or prompts for every such command
+    without a rule, `gh` and `git push` among them (the sandbox has no network); workers stay in
+    `--mode auto` by the user's decision.
   - **Inbound (worker inbox):** mid-turn `tell`/`send` queues into `runs/<name>/inbox.jsonl`
     and is injected via `PreInvocation` (`userMessage`) or `Stop` (`continue`); idle delivery
     pastes into the pane. If the worker is blocked on a prompt, messages queue in `inbox.jsonl`.
