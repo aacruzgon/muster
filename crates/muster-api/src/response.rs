@@ -494,8 +494,8 @@ pub enum DoctorCheck {
     /// hour, naming `oom-kill` where the journal reports it (docs/operations.md,
     /// "Restarts").
     Restarts,
-    /// Hourly failed, timed-out or paused webhook push batches per `webhook:<name>`
-    /// target (docs/operations.md, "Quiet failures").
+    /// Hourly failed, timed-out or paused batches per webhook and sustained `rex`
+    /// push failures per destination machine (docs/operations.md, "Quiet failures").
     PushFailures,
     /// Notices whose push is still owed, and those whose push the notifier gave up in the
     /// last 24 hours, after five tries or a day (docs/operations.md, "Quiet failures").

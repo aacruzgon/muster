@@ -506,7 +506,16 @@ impl Pusher {
         now: Timestamp,
     ) -> Outcome {
         let (outcome, reason) = match target {
-            PushTarget::Rex => self.rex(agent, items).await,
+            PushTarget::Rex => {
+                let (outcome, reason) = self.rex(agent, items).await;
+                metrics.rex().record(
+                    agent.machine(),
+                    outcome,
+                    reason.as_deref(),
+                    std::time::Instant::now(),
+                );
+                (outcome, reason)
+            }
             PushTarget::Webhook(name) => (self.webhook(name, agent, items, now).await, None),
             // A target added later pushes nothing until it is built.
             _ => (Outcome::Failed, None),
