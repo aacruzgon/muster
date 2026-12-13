@@ -41,6 +41,7 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -572,7 +573,101 @@ class EventFeed:
                 p.terminate()
 
 
+def git_pointer(path, prefix=b""):
+    """Read one Git path relative to the file containing it. These files can be worker-written."""
+    with open(path, "rb", opener=lambda p, flags: os.open(p, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            raise ValueError("not a regular file")
+        data = f.read(8193)
+    value = data[len(prefix):].removesuffix(b"\n").removesuffix(b"\r")
+    if (len(data) > 8192 or not data.startswith(prefix) or not value
+            or any(c in value for c in (b"\0", b"\r", b"\n"))):
+        raise ValueError("invalid Git pointer")
+    target = os.path.join(os.path.dirname(path), os.fsdecode(value))
+    os.stat(target)  # realpath alone accepts missing components and loops
+    return os.path.realpath(target)
+
+
+def checked_git_dirs(wt, repo=None):
+    """Check a linked checkout without asking Git, which could already read a worker's
+    config. With a recorded parent checkout, anchor the entire chain there (#315)."""
+    dot = os.path.join(wt, ".git")
+    path = dot
+    try:
+        if not repo and os.path.isdir(dot):
+            return None  # ordinary checkout
+        admin = git_pointer(dot, b"gitdir: ")
+        parent = os.path.dirname(admin)
+        if os.path.basename(parent) != "worktrees":
+            if not repo and not os.path.lexists(os.path.join(admin, "commondir")):
+                return None  # submodule or separate git dir
+            raise ValueError("expected a linked worktree")
+        common = os.path.dirname(parent)
+        if repo:
+            # The checkout we spawned from may itself be a worktree.
+            source = os.path.join(repo, ".git")
+            if os.path.isdir(source):
+                expected = os.path.realpath(source)
+            else:
+                linked = checked_git_dirs(repo)
+                expected = linked[1] if linked else git_pointer(source, b"gitdir: ")
+            if common != expected:
+                raise ValueError("expected a worktree of %s" % repo)
+        path = os.path.join(admin, "commondir")
+        if git_pointer(path) != common:
+            raise ValueError("expected %s" % common)
+        path = os.path.join(admin, "gitdir")
+        if git_pointer(path) != os.path.realpath(dot):
+            raise ValueError("expected %s" % dot)
+        return admin, common
+    except (OSError, ValueError) as e:
+        die("refusing to run git in %s: unsafe %s (%s)" % (wt, path, e))
+
+
+def worker_git_env(wt, repo):
+    """checked_git_dirs, then the environment to run git with in or on that worktree. Its
+    GIT_COMMON_DIR names the common dir just checked, so neither git nor a git it starts (the
+    status `worktree remove` runs in the worktree) reads `commondir`, which the worker can
+    rewrite between the check and the read. Refuses a repository that sets
+    extensions.worktreeConfig: git then also reads <admin>/config.worktree, which the worker
+    can write, and no -c or environment variable turns that file off (#315)."""
+    admin, common = checked_git_dirs(wt, repo)
+    # --file reads that file alone, as git does when it reads the repository's extensions.
+    p = subprocess.run(["git", "config", "--file", os.path.join(common, "config"), "--type=bool",
+                        "--get", "extensions.worktreeConfig"], cwd="/", capture_output=True,
+                       text=True)
+    if p.stdout.strip() != "false" and p.returncode != 1:
+        die("refusing to run git in %s: its repository sets extensions.worktreeConfig (%s), so "
+            "git would read %s, which the worker can write"
+            % (wt, (p.stdout + p.stderr).strip(), os.path.join(admin, "config.worktree")))
+    return dict(os.environ, GIT_COMMON_DIR=common)
+
+
+def worktree_worker(top):
+    """The meta of the worker whose worktree is the folder `top`, else None."""
+    # spawn -w names the worktree folder after the run.
+    top = os.path.realpath(top)
+    meta = read_json(os.path.join(run_dir(os.path.basename(top)), "meta.json"), {}) or {}
+    if meta.get("worktree") and os.path.realpath(meta["worktree"]) == top:
+        return meta
+    return None
+
+
+def check_git_cwd(cwd):
+    """Git discovery can start in a worker's subdirectory, including for wt-prune."""
+    top = os.path.realpath(cwd)
+    while top != os.path.dirname(top):
+        if os.path.lexists(os.path.join(top, ".git")):
+            meta = worktree_worker(top)
+            if meta:
+                return checked_git_dirs(top, meta["repo"])
+            return checked_git_dirs(top)
+        top = os.path.dirname(top)
+    return None
+
+
 def git(*args, cwd=None):
+    check_git_cwd(cwd or os.getcwd())
     p = subprocess.run(["git"] + list(args), cwd=cwd, capture_output=True, text=True)
     if p.returncode != 0:
         die("git %s failed: %s" % (" ".join(args), p.stderr.strip()))
@@ -943,12 +1038,16 @@ def build_busy(path):
     return False
 
 
+SANDBOXED_AGENTS = ("codex", "agy")  # can write their worktree's git dir (#315)
+
+
 def seed_build(repo, wt, branch, source_branch=None):
     """Give a new worktree a warm build by copying a sibling worktree's gitignored
     build output into it with Worktrunk (`wt step copy-ignored`). On APFS the copy is
     a clone: tens of GB in seconds and almost no extra disk until files change. A
     clone only works within one volume, so the source must be on the new worktree's
-    volume; a sibling that is mid-build is skipped. Returns (source path or None, note)."""
+    volume; a sibling that is mid-build is skipped, and so is a Codex or agy worker's.
+    Returns (source path or None, note)."""
     wtbin = shutil.which("wt")
     if not wtbin:
         return None, "no warm build: Worktrunk (wt) is not installed"
@@ -982,13 +1081,24 @@ def seed_build(repo, wt, branch, source_branch=None):
     for _, path, b in sorted(cands, reverse=True):
         if build_busy(path):
             continue
+        # Never from a sandboxed worker's worktree (#315): Worktrunk runs git there, with
+        # GIT_COMMON_DIR and the like removed, so the worker's admin files could pick git's
+        # config; and its build output (test binaries, proc-macro libraries) would run
+        # unsandboxed in the new worktree.
+        if (worktree_worker(path) or {}).get("agent") in SANDBOXED_AGENTS:
+            continue
+        try:
+            check_git_cwd(path)
+        except SystemExit:
+            continue  # its refusal is on stderr; the next sibling may do
         p = subprocess.run([wtbin, "-y", "step", "copy-ignored", "--from", b, "--to", branch],
                            cwd=wt, capture_output=True, text=True)
         msg = (p.stdout + p.stderr).strip().splitlines()
         if p.returncode != 0:
             return None, "no warm build: wt failed copying from %s: %s" % (b, " ".join(msg[-2:]))
         return path, "warm build from %s: %s" % (b, msg[-1] if msg else "copied")
-    return None, "no warm build: every sibling with build output is mid-build"
+    return None, ("no warm build: every sibling with build output is mid-build, unsafe or a "
+                  "Codex or agy worker's")
 
 
 # ---------------------------------------------------------------- Claude Code worktree hooks
@@ -1066,7 +1176,7 @@ def cmd_wt_create(a):
         try:
             for p in prune_subagent_worktrees(repo, root):
                 log("pruned finished subagent worktree " + p)
-        except Exception as e:  # pruning must never fail a worktree creation
+        except (Exception, SystemExit) as e:  # even a refused prune must leave creation intact
             log("prune skipped: %s" % e)
     print(wt)
 
@@ -1077,6 +1187,7 @@ def cmd_wt_remove(a):
     log = lambda m: print("rex-agent wt-remove: " + m, file=sys.stderr)
     if not wt or not os.path.isdir(wt):
         return  # already gone counts as removed
+    check_git_cwd(wt)
     branch = subprocess.run(["git", "symbolic-ref", "-q", "--short", "HEAD"], cwd=wt,
                             capture_output=True, text=True).stdout.strip()
     common = git("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=wt)
@@ -1105,6 +1216,7 @@ def prune_subagent_worktrees(repo, root, idle_hours=24, dry_run=False):
     under the same rule, so nothing is lost: only worktree-agent-* branches under <root>,
     no uncommitted or untracked files, every commit already in the main checkout's HEAD or
     origin's default branch, untouched for idle_hours, and no cargo build running."""
+    check_git_cwd(repo)
     out = subprocess.run(["git", "worktree", "list", "--porcelain"], cwd=repo,
                          capture_output=True, text=True).stdout
     heads = [r for r in ("HEAD", "refs/remotes/origin/HEAD")
@@ -1117,12 +1229,9 @@ def prune_subagent_worktrees(repo, root, idle_hours=24, dry_run=False):
         if not ref.startswith("refs/heads/worktree-agent-") or not path.startswith(root + os.sep):
             continue
         branch = ref[len("refs/heads/"):]
-        # Not git(): it exits on failure, which would fail the worktree being created.
-        gitdir = subprocess.run(["git", "rev-parse", "--absolute-git-dir"], cwd=path,
-                                capture_output=True, text=True).stdout.strip() \
-            if os.path.isdir(path) else ""
-        if not gitdir:
+        if not os.path.isdir(path):
             continue
+        gitdir, _ = checked_git_dirs(path, repo)
         idle = time.time() - max(os.stat(os.path.join(gitdir, n)).st_mtime
                                  for n in ("HEAD", "index", "logs/HEAD")
                                  if os.path.exists(os.path.join(gitdir, n)))
@@ -1137,6 +1246,7 @@ def prune_subagent_worktrees(repo, root, idle_hours=24, dry_run=False):
                                   capture_output=True).returncode == 0 for h in heads):
             continue
         if not dry_run:
+            checked_git_dirs(path, repo)
             if subprocess.run(["git", "worktree", "remove", "--force", path], cwd=repo,
                               capture_output=True).returncode != 0:
                 continue
@@ -2936,6 +3046,9 @@ def _git_dirs(cwd):
     <repo>/.git."""
     if not cwd:
         return None
+    linked = check_git_cwd(cwd)
+    if linked:
+        return linked
     try:
         r = subprocess.run(["git", "-C", cwd, "rev-parse", "--path-format=absolute",
                             "--git-dir", "--git-common-dir"],
@@ -5423,6 +5536,8 @@ def is_plain_shell(info):
 
 def revive_command(name, d, meta):
     """The command that resumes this worker's conversation, or (None, why)."""
+    if meta.get("worktree"):
+        checked_git_dirs(meta["worktree"], meta.get("repo"))
     launch = meta.get("launch")
     if meta.get("agent") == "agy":
         cid = meta.get("agy_conversation_id")
@@ -5667,6 +5782,8 @@ def cmd_close(a):
             % (a.name, "close" if a.done else "block"))
     if a.blocked is not None and not a.blocked.strip():
         die("--blocked needs the reason")
+    if a.remove_worktree and meta.get("worktree"):
+        worker_git_env(meta["worktree"], meta["repo"])
     note = close_worker_pane(meta, a.name)
     set_status(d, "closed")
     kpid = keeper_pid(d, a.name)
@@ -5704,8 +5821,14 @@ def cmd_close(a):
                 done += " (its last report is already a report note)"
         msg += "; " + done
     if a.remove_worktree and meta.get("worktree"):
+        # Closing the pane and returning a claim can take time. Check again before Git.
+        try:
+            env = worker_git_env(meta["worktree"], meta["repo"])
+        except SystemExit:
+            print(msg)  # the worker is closed all the same
+            raise
         p = subprocess.run(["git", "worktree", "remove", meta["worktree"]], cwd=meta["repo"],
-                           capture_output=True, text=True)
+                           env=env, capture_output=True, text=True)
         if p.returncode == 0:
             msg += "; removed worktree %s (branch %s kept)" % (meta["worktree"], meta["branch"])
             if "/.claude/worktrees/" not in meta["worktree"]:

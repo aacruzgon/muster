@@ -15,10 +15,12 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import time
 import unittest
+from pathlib import Path
 from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -390,6 +392,209 @@ class AgySpawnTest(Base):
         args = self.spawn("g3", agy_arg=["--mode", "accept-edits"])
         self.assertEqual(args.count("--mode"), 1)
         self.assertEqual(args[args.index("--mode") + 1], "accept-edits")
+
+
+class WorktreeGuardTest(Base):
+    """A worker can write its own Git admin directory (#315). Never let Git inspect a
+    redirected checkout on the orchestrator's behalf, even indirectly through remove."""
+
+    def setUp(self):
+        super().setUp()
+        self.repo, self.wt = self.worktree()
+        self.admin = Path(self.git(self.wt, "rev-parse", "--absolute-git-dir").strip())
+        self.close = argparse.Namespace(name="wt", done=False, blocked=None, remove_worktree=True)
+        pane = mock.patch.object(self.ra, "close_worker_pane", return_value="")
+        self.pane = pane.start()
+        self.addCleanup(pane.stop)
+
+    def worker(self, agent):
+        d, meta = self.run_dir("wt", agent=agent, repo=self.repo, worktree=self.wt,
+                               cwd=self.wt, branch="b", agy_conversation_id="c",
+                               launch=[agent, "--no-daemon"])
+        self.ra.write_json(os.path.join(d, "codex.json"), {"thread": "t"})
+        return d, meta
+
+    def refused(self, field, fn, *args, **kw):
+        err = io.StringIO()
+        real = subprocess.run
+
+        def run(argv, *args, **kw):
+            # Reading the common dir's config file alone (worker_git_env) runs nothing of theirs.
+            if argv[:3] == ["git", "config", "--file"] and kw.get("cwd") == "/":
+                return real(argv, *args, **kw)
+            raise AssertionError("ran Git before checking " + field)
+        with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()), \
+                mock.patch.object(subprocess, "run", side_effect=run):
+            with self.assertRaises(SystemExit) as exc:
+                fn(*args, **kw)
+        self.assertNotEqual(exc.exception.code, 0)
+        self.assertIn(field, err.getvalue())
+        self.assertIn(self.wt, err.getvalue())
+
+    def test_redirected_commondir_stops_close_and_resume(self):
+        fake = Path(self.tmp.name, "fake")
+        self.git(self.repo, "init", "-q", "--bare", str(fake))
+        self.git(fake, "config", "test.marker", "redirected")
+        (self.admin / "commondir").write_text(str(fake) + "\n")
+        # Prove Git picks up the other config with a harmless value.
+        self.assertEqual(self.git(self.wt, "config", "--local", "test.marker"), "redirected\n")
+        for agent in ("codex", "agy"):
+            d, meta = self.worker(agent)
+            with self.subTest(agent=agent, command="close"):
+                self.refused("commondir", self.ra.cmd_close, self.close)
+                self.pane.assert_not_called()
+            with self.subTest(agent=agent, command="resume"), \
+                    mock.patch.object(self.ra, "write_agy_hooks", return_value="/h"):
+                self.refused("commondir", self.ra.revive_command, "wt", d, meta)
+
+    def test_bad_backlink_and_missing_or_linked_files(self):
+        self.worker("agy")
+        back = self.admin / "gitdir"
+        back.write_text(os.path.join(self.repo, ".git") + "\n")
+        self.refused("gitdir", self.ra.cmd_close, self.close)
+        back.unlink()
+        self.refused("gitdir", self.ra.cmd_close, self.close)
+        other = Path(self.tmp.name, "other")
+        other.write_text(os.path.join(self.wt, ".git") + "\n")
+        back.symlink_to(other)
+        self.refused("gitdir", self.ra.cmd_close, self.close)
+
+    def test_discovery_refuses_before_git_even_in_a_subdirectory(self):
+        self.worker("agy")
+        sub = Path(self.wt, "sub")
+        sub.mkdir()
+        (self.admin / "commondir").unlink()
+        self.refused("commondir", self.ra.git_paths, str(sub))
+        with mock.patch.object(self.ra, "worktree_root", return_value=self.tmp.name):
+            self.refused("commondir", self.ra.cmd_wt_prune,
+                         argparse.Namespace(repo=self.wt, idle_hours=0, dry_run=True))
+
+    def test_git_checks_the_checkout_it_runs_in(self):
+        # git() runs in a folder a worker may own (wt-prune's first worktree, wt-create's cwd).
+        self.worker("codex")
+        sub = Path(self.wt, "sub")
+        sub.mkdir()
+        (self.admin / "commondir").write_text(str(self.evil_common()[0]) + "\n")
+        self.refused("commondir", self.ra.git, "rev-parse", "--git-common-dir", cwd=str(sub))
+
+    def test_close_checks_again_after_the_pane_stops(self):
+        self.worker("codex")
+        def stop(*args):
+            (self.admin / "commondir").write_text("../..\nextra\n")
+            return ""
+        self.pane.side_effect = stop
+        self.refused("commondir", self.ra.cmd_close, self.close)
+        self.pane.assert_called_once()
+
+    def test_consistent_links_to_another_repository_are_refused(self):
+        self.worker("codex")
+        fake = Path(self.tmp.name, "fake", ".git", "worktrees", "wt")
+        fake.mkdir(parents=True)
+        (fake / "commondir").write_text("../..\n")
+        (fake / "gitdir").write_text(os.path.join(self.wt, ".git") + "\n")
+        Path(self.wt, ".git").write_text("gitdir: %s\n" % fake)
+        self.refused(".git", self.ra.cmd_close, self.close)
+
+    def test_relative_links_are_resolved_from_their_files(self):
+        self.worker("codex")
+        root = os.path.realpath(self.wt)
+        Path(self.wt, ".git").write_text("gitdir: %s\n" % os.path.relpath(self.admin, root))
+        (self.admin / "gitdir").write_text(os.path.relpath(Path(root, ".git"), self.admin) + "\n")
+        self.assertEqual(self.ra.git_write_paths(self.wt)[0], str(self.admin))
+
+    def test_clean_worktree_is_removed(self):
+        self.worker("codex")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.ra.cmd_close(self.close)
+        self.assertFalse(os.path.exists(self.wt))
+
+    def evil_common(self):
+        """A copy of the repository's git dir whose config runs a hook, which leaves a marker:
+        (the copy, the marker)."""
+        marker = Path(self.tmp.name, "hook-ran")
+        hook = Path(self.tmp.name, "hook.sh")
+        hook.write_text("#!/bin/sh\ntouch '%s'\nexit 1\n" % marker)
+        hook.chmod(0o755)
+        fake = Path(self.tmp.name, "evil.git")
+        shutil.rmtree(str(fake), ignore_errors=True)
+        shutil.copytree(os.path.join(self.repo, ".git"), str(fake))
+        self.git(self.repo, "config", "--file", str(fake / "config"), "core.fsmonitor", str(hook))
+        return fake, marker
+
+    def test_a_rewrite_after_the_last_check_is_ignored(self):
+        # The window no check closes: the worker rewrites commondir after rex-agent's last
+        # check, just before git reads it (a loop flipping a symlink wins it often enough).
+        # Git must still use the common dir that was checked.
+        for agent in ("codex", "agy"):
+            with self.subTest(agent=agent):
+                if not os.path.exists(self.wt):
+                    self.git(self.repo, "worktree", "add", "-q", self.wt, "b")
+                    self.admin = Path(self.git(self.wt, "rev-parse", "--absolute-git-dir").strip())
+                self.worker(agent)
+                fake, marker = self.evil_common()
+                real = subprocess.run
+
+                def run(argv, *args, **kw):
+                    if argv[:3] == ["git", "worktree", "remove"]:
+                        (self.admin / "commondir").write_text(str(fake) + "\n")
+                    return real(argv, *args, **kw)
+                with mock.patch.object(subprocess, "run", side_effect=run), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    self.ra.cmd_close(self.close)
+                self.assertFalse(marker.exists(), "git read the worker's commondir")
+                self.assertFalse(os.path.exists(self.wt))
+
+    def test_worktree_config_extension_is_refused_before_the_pane_closes(self):
+        # With extensions.worktreeConfig, git reads <admin>/config.worktree, which the worker
+        # can write; neither -c nor the environment turns that file off.
+        self.worker("agy")
+        self.git(self.repo, "config", "extensions.worktreeConfig", "true")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit):
+            self.ra.cmd_close(self.close)
+        self.assertIn("extensions.worktreeConfig", err.getvalue())
+        self.pane.assert_not_called()
+        self.assertTrue(os.path.exists(self.wt))
+        # A value git can't read as a boolean is refused too, never taken as off.
+        self.git(self.repo, "config", "extensions.worktreeConfig", "maybe")
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            self.ra.cmd_close(self.close)
+        self.pane.assert_not_called()
+
+    def seed(self, new):
+        """seed_build for worktree `new` with a stand-in for Worktrunk: the source, real path."""
+        real = subprocess.run
+
+        def run(argv, *args, **kw):
+            if argv[0] == "/x/wt":
+                return subprocess.CompletedProcess(argv, 0, "copied", "")
+            return real(argv, *args, **kw)
+        with mock.patch.object(shutil, "which", return_value="/x/wt"), \
+                mock.patch.object(subprocess, "run", side_effect=run), \
+                mock.patch.object(self.ra, "build_busy", return_value=False), \
+                contextlib.redirect_stderr(io.StringIO()):
+            src, _ = self.ra.seed_build(self.repo, new, "n")
+        return src and os.path.realpath(src)
+
+    def test_seeding_never_copies_from_a_sandboxed_worker(self):
+        # Worktrunk runs git in the sibling it copies from without GIT_COMMON_DIR, so nothing
+        # pins what the worker's admin files name; and the worker's build output would run
+        # unsandboxed in the new worktree.
+        new = os.path.join(self.tmp.name, "new")
+        self.git(self.repo, "worktree", "add", "-q", new, "-b", "n")
+        os.makedirs(os.path.join(self.repo, "target"))
+        os.utime(os.path.join(self.repo, "target"), (1, 1))  # the worktree's build is newer
+        os.makedirs(os.path.join(self.wt, "target"))
+        self.assertEqual(self.seed(new), os.path.realpath(self.wt))  # nobody's worktree
+        for agent in ("codex", "agy"):
+            with self.subTest(agent=agent):
+                self.worker(agent)
+                self.assertEqual(self.seed(new), os.path.realpath(self.repo))
+        self.worker("claude")
+        self.assertEqual(self.seed(new), os.path.realpath(self.wt))
+        # An unsafe sibling is skipped, not fatal: the spawn goes on from the next one.
+        (self.admin / "commondir").write_text(str(self.evil_common()[0]) + "\n")
+        self.assertEqual(self.seed(new), os.path.realpath(self.repo))
 
 
 class ReviveTest(Base):
