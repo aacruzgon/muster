@@ -217,17 +217,32 @@ async fn search_answer<S: Store + 'static>(
     state: &AppState<S>,
     params: &SearchParams,
 ) -> ApiResult<Response> {
-    let until = Instant::now() + muster_store::TRANSACTION_TIMEOUT;
     let store = state.store();
-    let found = store
-        .search(
-            params.project.as_ref(),
-            &params.q,
-            params.limit.unwrap_or(DEFAULT_LIMIT),
-        )
-        .await?;
-    let hits = hit_views(found, until, |id| async move { store.task(&id).await }).await?;
+    let search = store.search(
+        params.project.as_ref(),
+        &params.q,
+        params.limit.unwrap_or(DEFAULT_LIMIT),
+    );
+    let hits = searched(search, muster_store::TRANSACTION_TIMEOUT, |id| async move {
+        store.task(&id).await
+    })
+    .await?;
     json(&SearchResults { hits })
+}
+
+/// `search` and its hits' tasks ([`hit_views`]), all done within `budget` counted from the
+/// search's start, not from its end.
+async fn searched<F, Fut>(
+    search: impl Future<Output = StoreResult<Vec<SearchHit>>>,
+    budget: Duration,
+    read: F,
+) -> ApiResult<Vec<SearchHitView>>
+where
+    F: Fn(TaskId) -> Fut,
+    Fut: Future<Output = StoreResult<Task>>,
+{
+    let until = Instant::now() + budget;
+    hit_views(search.await?, until, read).await
 }
 
 /// The hits with their tasks, in the store's order: [`HIT_READS_AT_ONCE`] tasks read at a time,
@@ -568,15 +583,74 @@ mod hit_tests {
         let until = Instant::now() + Duration::from_millis(100);
         let started = std::time::Instant::now();
         let read = |_| std::future::pending::<StoreResult<Task>>();
-        let err = hit_views((1..=3).map(hit).collect(), until, read)
-            .await
-            .unwrap_err();
+        // Bounded here, so that reads without the deadline fail the test rather than hang it.
+        let err = tokio::time::timeout(
+            Duration::from_secs(2),
+            hit_views((1..=3).map(hit).collect(), until, read),
+        )
+        .await
+        .expect("it ended at the deadline")
+        .unwrap_err();
         assert_eq!(err.problem().code(), ExitCode::Unreachable);
         assert!(err.problem().detail().contains("database unavailable"));
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "it ended at the deadline"
         );
+    }
+
+    /// A search that takes `search` and finds 20 hits, whose tasks take `read` each.
+    async fn slow_search(
+        search: Duration,
+        budget: Duration,
+        read: Duration,
+    ) -> ApiResult<Vec<SearchHitView>> {
+        let found = async move {
+            tokio::time::sleep(search).await;
+            Ok((1..=20).map(hit).collect())
+        };
+        searched(found, budget, |id| async move {
+            tokio::time::sleep(read).await;
+            Ok(task(&id))
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn the_reads_share_the_searchs_deadline_counted_from_its_start() {
+        let (budget, read) = (Duration::from_millis(400), Duration::from_millis(50));
+        // 300 ms of search and three rounds of 8 reads end at 450 ms: past a budget counted
+        // from the search's start, though inside one counted from its end.
+        let late = tokio::time::timeout(
+            Duration::from_secs(5),
+            slow_search(Duration::from_millis(300), budget, read),
+        )
+        .await
+        .expect("it ended at the deadline")
+        .unwrap_err();
+        assert_eq!(late.problem().code(), ExitCode::Unreachable);
+        // With the search quicker, the same reads fit.
+        let views = slow_search(Duration::from_millis(10), budget, read)
+            .await
+            .unwrap();
+        assert_eq!(views.len(), 20);
+    }
+
+    #[tokio::test]
+    async fn a_failed_search_is_the_answer_and_reads_nothing() {
+        let reads = AtomicUsize::new(0);
+        let err = searched(
+            async { Err(StoreError::Unavailable("connection refused".into())) },
+            Duration::from_secs(30),
+            |id| {
+                reads.fetch_add(1, Ordering::SeqCst);
+                async move { Ok(task(&id)) }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.problem().code(), ExitCode::Unreachable);
+        assert_eq!(reads.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
