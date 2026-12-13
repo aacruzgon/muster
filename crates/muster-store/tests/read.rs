@@ -1101,7 +1101,7 @@ mod query_text {
     }
 
     /// [`unordered`] of one statement. Its `(SELECT ...)` subqueries are statements of their
-    /// own, checked first; a statement that reads them (`FROM array::concat((SELECT ...), ...)`)
+    /// own, checked first; a statement that reads them (`FROM (SELECT ...), (SELECT ...)`)
     /// reads their tables, so it must end its order in `id` too.
     fn unordered_statement(stmt: &str) -> Vec<String> {
         let mut bad = Vec::new();
@@ -1267,6 +1267,11 @@ mod query_text {
             "SELECT * FROM array::concat((SELECT * FROM task ORDER BY id LIMIT $upto), \
              (SELECT * FROM task ORDER BY id LIMIT $upto)) ORDER BY priority LIMIT $page",
             "SELECT * FROM array::concat((SELECT * FROM task ORDER BY id), (SELECT 1))",
+            // The same merge as two `FROM` targets.
+            "SELECT * FROM (SELECT * FROM task ORDER BY priority LIMIT $upto), \
+             (SELECT * FROM task ORDER BY id LIMIT $upto) ORDER BY id",
+            "SELECT * FROM (SELECT * FROM task ORDER BY id LIMIT $upto), \
+             (SELECT * FROM task ORDER BY id LIMIT $upto) ORDER BY priority LIMIT $page",
         ] {
             assert_eq!(unordered(bad).len(), 1, "{bad}");
         }
@@ -1293,6 +1298,9 @@ mod query_text {
             "SELECT * FROM note ORDER BY created_at DESC, id ASC LIMIT 1",
             "SELECT * FROM array::concat((SELECT *, f(id) AS k FROM task WHERE (a OR b) \
              ORDER BY priority, id LIMIT $upto), (SELECT * FROM task ORDER BY id LIMIT $upto)) \
+             ORDER BY priority, id LIMIT $page START $start",
+            "SELECT * FROM (SELECT *, f(id) AS k FROM task WHERE (a OR b) \
+             ORDER BY priority, id LIMIT $upto), (SELECT * FROM task ORDER BY id LIMIT $upto) \
              ORDER BY priority, id LIMIT $page START $start",
         ] {
             assert_eq!(unordered(good), Vec::<String>::new(), "{good}");

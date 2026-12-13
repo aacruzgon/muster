@@ -78,16 +78,17 @@ pub(super) const CANDIDATES_IN_PROJECT: &str = "SELECT *, record::id(id) AS key,
     AND kind != 'epic' AND labels CONTAINSALL $labels \
     ORDER BY priority, created_at, id LIMIT $page START $start";
 /// Across every project, each live status is read on its own in `task_status_first`'s order and
-/// the two are merged, as `ready` reads them (`READY_EVERYWHERE` in `read.rs`), so a page reads
+/// the two are merged, as `ready` reads them (`READY_EVERYWHERE` in `read.rs`, which says why
+/// they are two `FROM` targets and not an array function's arguments), so a page reads
 /// `$upto = $start + $page` rows of each status, not every live task (GitHub #102).
-pub(super) const CANDIDATES_EVERYWHERE: &str = "SELECT * FROM array::concat((SELECT *, \
+pub(super) const CANDIDATES_EVERYWHERE: &str = "SELECT * FROM (SELECT *, \
     record::id(id) AS key, \
     <-blocks<-task.status AS blocker_statuses, <-parent_of<-task.defer_until AS parent_defer \
     FROM task WHERE status = 'open' AND kind != 'epic' AND labels CONTAINSALL $labels \
     ORDER BY priority, created_at, id LIMIT $upto), (SELECT *, record::id(id) AS key, \
     <-blocks<-task.status AS blocker_statuses, <-parent_of<-task.defer_until AS parent_defer \
     FROM task WHERE status = 'in_progress' AND kind != 'epic' AND labels CONTAINSALL $labels \
-    ORDER BY priority, created_at, id LIMIT $upto)) \
+    ORDER BY priority, created_at, id LIMIT $upto) \
     ORDER BY priority, created_at, id LIMIT $page START $start";
 
 /// How many candidates one page of a claim of the next ready task reads.

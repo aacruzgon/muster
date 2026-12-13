@@ -122,8 +122,13 @@ const READY_IN_PROJECT: &str = "SELECT *, record::id(id) AS key, \
 // order, and a row there has fewer than `$upto` rows of its own status before it, so it is among
 // its status's first `$upto`. One query over `status IN ['open', 'in_progress']` read and sorted
 // every live task of every project for each page: 137 ms at N4's scale (GitHub #102).
-// `status_index_tests.rs` checks each status page's plan.
-const READY_EVERYWHERE: &str = "SELECT * FROM array::concat((SELECT *, record::id(id) AS key, \
+// The two status pages are the query's two `FROM` targets, which 4.0.1 plans as a `Union`, and
+// not the arguments of an array function such as `array::concat`: 4.0.1 refuses an array
+// function's output that it counts at over 1 MiB, 56 bytes an element whatever the element
+// holds, so a merge of more than about 18,700 rows failed
+// (`everywhere_pages_read_past_the_array_function_cap`). `status_index_tests.rs` checks each
+// status page's plan.
+const READY_EVERYWHERE: &str = "SELECT * FROM (SELECT *, record::id(id) AS key, \
     <-blocks<-task.status AS blocker_statuses, <-parent_of<-task.defer_until AS parent_defer \
     FROM task WHERE status = 'open' AND kind != 'epic' AND labels CONTAINSALL $labels \
     AND (defer_until = NONE OR defer_until <= $now) \
@@ -131,7 +136,7 @@ const READY_EVERYWHERE: &str = "SELECT * FROM array::concat((SELECT *, record::i
     <-blocks<-task.status AS blocker_statuses, <-parent_of<-task.defer_until AS parent_defer \
     FROM task WHERE status = 'in_progress' AND kind != 'epic' AND labels CONTAINSALL $labels \
     AND (defer_until = NONE OR defer_until <= $now) \
-    ORDER BY priority, created_at, id LIMIT $upto)) \
+    ORDER BY priority, created_at, id LIMIT $upto) \
     ORDER BY priority, created_at, id LIMIT $page START $start";
 // A note's place is its `note_added` event's, so notes come back in commit order.
 const NOTES: &str = "SELECT * FROM note WHERE task = $id ORDER BY task_rev, task_seq, id";

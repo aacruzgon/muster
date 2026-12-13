@@ -443,6 +443,106 @@ fn everywhere_status_pages_are_read_in_index_order() {
     });
 }
 
+// 18,800 open tasks in two statements of 9,400, each statement's tasks created at one instant, at
+// two priorities, so within a priority the id decides, by number (`9` before `10`, as the index
+// holds it too); then 15 tasks in progress, all at one instant and priority, in projects whose
+// keys share a prefix, so the id decides across projects.
+const SEED_DEEP: &str = "
+    CREATE project:deep SET name = 'deep';
+    INSERT INTO task array::map(array::range(1, 9401), |$n| {
+        id: type::record('task', ['deep', $n]), project: project:deep, title: 'deep task',
+        priority: $n % 2
+    }) RETURN NONE;
+    INSERT INTO task array::map(array::range(9401, 18801), |$n| {
+        id: type::record('task', ['deep', $n]), project: project:deep, title: 'deep task',
+        priority: $n % 2
+    }) RETURN NONE;
+    FOR $name IN ['a', 'a-b', 'a_b', 'ab', 'b'] {
+        CREATE type::record('project', $name) SET name = $name;
+    };
+    INSERT INTO task array::flatten(array::map(['a', 'a-b', 'a_b', 'ab', 'b'], |$name|
+        array::map([9, 10, 100], |$n| {
+            id: type::record('task', [$name, $n]), project: type::record('project', $name),
+            title: 'held task', priority: 0, status: 'in_progress', claim_epoch: 1,
+            claim: {
+                agent: 'mac:worker', token: string::repeat('a', 64), epoch: 1,
+                claimed_at: d'2026-12-09T00:00:00Z', lease_until: d'2026-12-09T00:30:00Z'
+            }
+        })
+    )) RETURN NONE;
+";
+
+/// Across every project, a page deep enough that its two status pages hold more than about
+/// 18,700 rows between them answers as the sorted read of every live task does. SurrealDB 4.0.1
+/// refuses an array function's output that it counts at over 1 MiB (56 bytes an element), so
+/// the status pages are the query's two `FROM` targets, not `array::concat`'s arguments, whose
+/// merge failed here from `START 18,707`. Ties in priority and `created_at` are broken by the
+/// id, in the index as in the sort, within a project and across projects.
+#[test]
+fn everywhere_pages_read_past_the_array_function_cap() {
+    run(|| async {
+        let Some(server) = ScratchServer::start_or_skip(Storage::SurrealKv).await else {
+            return;
+        };
+        let admin = Connection::open(&as_user(&server, server.muster_admin().unwrap()))
+            .await
+            .unwrap();
+        let report = migrate::migrate(&admin).await.unwrap();
+        assert_eq!(report.after, SchemaVersion(8));
+        server.sql(SEED_DEEP).await.unwrap();
+        let editor = Connection::open(&as_user(&server, server.musterd().unwrap()))
+            .await
+            .unwrap();
+        let conn = raw_conn(&editor);
+        // The ties are there: two instants for the open tasks, one for the held ones.
+        for (status, instants) in [("open", 2), ("in_progress", 1)] {
+            let found: Vec<Json> = conn
+                .run(
+                    Stmt::new(
+                        "RETURN array::len(array::distinct((SELECT VALUE created_at FROM task \
+                         WHERE status = $status)))",
+                    )
+                    .bind(Param::new("status"), status.to_owned()),
+                )
+                .await
+                .unwrap()
+                .take(0)
+                .unwrap();
+            assert_eq!(found, [Json::from(instants)], "{status}");
+        }
+        let now = to_datetime("2026-12-09T00:15:00Z".parse().unwrap()).unwrap();
+        let project = RecordId::new("project", "deep");
+        // 18,815 live: the first pages, the held tasks among the open at 9,400 to 9,414, and the
+        // last pages, past the cap.
+        let starts = [0_i64, 3]
+            .into_iter()
+            .chain((9_397..=9_418).step_by(3))
+            .chain([18_706, 18_707, 18_780, 18_810, 18_813, 18_816]);
+        for start in starts {
+            for (name, sql, old_sql) in [
+                ("ready", READY_EVERYWHERE, READY_EVERYWHERE_WITH_IN),
+                (
+                    "claim",
+                    CANDIDATES_EVERYWHERE,
+                    CANDIDATES_EVERYWHERE_WITH_IN,
+                ),
+            ] {
+                let page = |sql| candidate_page(sql, &project, now, &[], start);
+                let expected = select_rows(&conn, page(old_sql)).await;
+                let actual = conn
+                    .run(page(sql))
+                    .await
+                    .unwrap_or_else(|e| panic!("{name}, START {start}: {e}"))
+                    .take::<Vec<Json>>(0)
+                    .unwrap_or_else(|e| panic!("{name}, START {start}: {e}"));
+                assert_eq!(actual, expected, "{name}, START {start}");
+                let rows = usize::try_from((18_815 - start).clamp(0, 3)).unwrap();
+                assert_eq!(expected.len(), rows, "{name}, START {start}");
+            }
+        }
+    });
+}
+
 async fn select_rows(conn: &Raw, stmt: Stmt) -> Vec<Json> {
     conn.run(stmt).await.unwrap().take(0).unwrap()
 }
