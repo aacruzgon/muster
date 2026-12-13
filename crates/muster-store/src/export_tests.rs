@@ -220,6 +220,12 @@ fn rsp<T>(_: &T) -> StoredResponse {
 /// reader's channel holds.
 async fn five_tasks() -> SurrealStore {
     let store = mem_store().await;
+    seed_five(&store).await;
+    store
+}
+
+/// One project, `uwb`, and five tasks in it.
+async fn seed_five(store: &SurrealStore) {
     let now: Timestamp = "2026-12-13T10:00:00Z".parse().unwrap();
     let _ = store
         .create_project(
@@ -248,7 +254,143 @@ async fn five_tasks() -> SurrealStore {
             .await
             .unwrap();
     }
-    store
+}
+
+fn uwb(n: u32) -> TaskId {
+    task_id(("uwb".to_owned(), n)).unwrap()
+}
+
+/// Writes made while an export is held between its pages: a task created after the last, a
+/// claim and a renewal of the last task, an edge and a note. None waits for the export (each
+/// has its own 2-second deadline), and none is in it: the export is the snapshot of its
+/// `begin`, read before the writes, page after page.
+async fn writes_between_pages_are_invisible(store: &SurrealStore) {
+    seed_five(store).await;
+    let before = export_within(store, page(1000), Duration::from_mins(1))
+        .await
+        .unwrap();
+    assert_eq!(before.tasks.len(), 5);
+
+    let (out, mut pages) = ExportPages::channel();
+    let reading = tokio::spawn(read_into(store, page(1), Duration::from_mins(1), out));
+    let mut got = Vec::new();
+    for _ in 0..2 {
+        got.push(pages.next().await.unwrap().unwrap());
+    }
+    assert!(matches!(got[1], ExportPage::Tasks(ref t) if t[0].id == uwb(1)));
+
+    // The export is held: its reader has the projects and the first task, and the channel
+    // takes two pages more. The fifth task, the edges and the notes are read after this.
+    let now: Timestamp = "2026-12-13T10:01:00Z".parse().unwrap();
+    let start = tokio::time::Instant::now();
+    let task = NewTask {
+        project: "uwb".parse().unwrap(),
+        title: Title::new("Written during the export").unwrap(),
+        body: String::new(),
+        kind: TaskKind::Task,
+        priority: Priority::DEFAULT,
+        labels: BTreeSet::new(),
+        acceptance: Vec::new(),
+        files: Vec::new(),
+        blocks: Vec::new(),
+        parent: None,
+    };
+    let _ = store
+        .create_task(&ctx("mac:orch", "during-1", 40, now), task, &rsp)
+        .await
+        .unwrap();
+    let crate::Written::Fresh(granted) = store
+        .claim(
+            &ctx("mac:w1", "during-2", 41, now),
+            crate::ClaimRequest {
+                target: crate::ClaimTarget::Task(uwb(5)),
+                lease: "10m".parse().unwrap(),
+            },
+            &rsp,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("a fresh claim");
+    };
+    let _ = store
+        .renew(
+            &ctx("mac:w1", "during-3", 42, now),
+            &uwb(5),
+            &granted.token,
+            "20m".parse().unwrap(),
+            &rsp,
+        )
+        .await
+        .unwrap();
+    let link = Link::new(LinkKind::Blocks, uwb(1), uwb(2)).unwrap();
+    let _ = store
+        .link(&ctx("mac:orch", "during-4", 43, now), link, &rsp)
+        .await
+        .unwrap();
+    let _ = store
+        .add_note(
+            &ctx("mac:orch", "during-5", 44, now),
+            &uwb(4),
+            muster_core::NoteKind::Progress,
+            "written during the export".to_owned(),
+            &rsp,
+        )
+        .await
+        .unwrap();
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "the writes waited for the export: {:?}",
+        start.elapsed()
+    );
+
+    while let Some(page) = pages.next().await {
+        got.push(page.unwrap());
+    }
+    reading.await.unwrap();
+    // The pages read after the writes: the fifth task's at least, so the race happened.
+    assert!(got.len() >= 6, "{got:?}");
+    let during = ExportPages::ready(got.into_iter().map(Ok).collect())
+        .collect()
+        .await
+        .unwrap();
+    assert_eq!(
+        during, before,
+        "an export sees no write made after its begin"
+    );
+
+    // A new export sees them all.
+    let after = export_within(store, page(1), Duration::from_mins(1))
+        .await
+        .unwrap();
+    assert_eq!(after.tasks.len(), 6);
+    assert!(after.tasks[4].claim().is_some());
+    assert_eq!(after.links.len(), 1);
+    assert_eq!(after.notes.len(), 1);
+}
+
+#[test]
+fn writes_between_pages_are_invisible_on_mem() {
+    run(|| async {
+        writes_between_pages_are_invisible(&mem_store().await).await;
+    });
+}
+
+#[test]
+fn writes_between_pages_are_invisible_on_a_server() {
+    run(|| async {
+        let Some(server) = ScratchServer::start_or_skip(Storage::SurrealKv).await else {
+            return;
+        };
+        let admin = Connection::open(&as_user(&server, server.muster_admin().unwrap()))
+            .await
+            .unwrap();
+        let _ = migrate::migrate(&admin).await.unwrap();
+        let store = SurrealStore::open(as_user(&server, server.musterd().unwrap()))
+            .await
+            .unwrap();
+        writes_between_pages_are_invisible(&store).await;
+    });
 }
 
 #[test]
