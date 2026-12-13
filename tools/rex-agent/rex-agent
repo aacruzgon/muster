@@ -2667,9 +2667,9 @@ def _spawn(a, session, name, d, task, cwd, agent, label, acct, acct_env, model, 
         write_atomic(os.path.join(d, "system-prompt.md"), agy_prompt + "\n")
         hooks_dir = write_agy_hooks(name, pin_home=bool(acct_env))
         meta["agy_hooks_dir"] = hooks_dir
-        trust_dirs = [cwd, hooks_dir, d] + ([share] if share else [])
-        agy_settings = write_agy_settings(d, trust_dirs, read_only=git_paths(cwd),
-                                          writable=git_write_paths(cwd))
+        # What its worktree's .agents/ holds now: resume refuses it if the worker changed it.
+        meta["agy_workspace_config"] = agy_workspace_config(cwd)
+        agy_settings = agy_worker_settings(d, cwd, hooks_dir, share)
         cmd = [agy_bin(), "--add-dir", hooks_dir, "--settings", agy_settings]
         if model:
             cmd += ["--model", model]
@@ -3018,8 +3018,19 @@ def write_agy_hooks(name, pin_home=False):
         os.chmod(parent, 0o700)
     except OSError:
         pass
+    # agy loads hooks, plugins and rules from every workspace's AGY_WORKSPACE_CONFIG folders and
+    # runs those hooks outside its sandbox (#337). This folder is a workspace its worker can
+    # write, so nothing the worker left in them survives a spawn or a resume: rebuilt from
+    # scratch. On a case-insensitive disk this also clears a `.AGENTS` the worker wrote. The empty
+    # `.agent` is there so that agy's Linux sandbox can deny it (it can't deny a missing path).
+    for top in AGY_WORKSPACE_CONFIG:
+        p = os.path.join(d, top)
+        if os.path.islink(p) or os.path.isfile(p):
+            os.remove(p)
+        elif os.path.isdir(p):
+            shutil.rmtree(p)
+        os.makedirs(p)
     agents_dir = os.path.join(d, ".agents")
-    os.makedirs(agents_dir, exist_ok=True)
     pre = ("env HOME=%s " % shlex.quote(_real_home())) if pin_home else ""
     hook = lambda ev: {"type": "command", "command": "%s%s hook %s" % (pre, shlex.quote(SELF), ev)}
     cfg = {
@@ -3102,13 +3113,88 @@ def agy_mode_args(permission_mode, agy_args):
     return ["--mode", "auto"]
 
 
-def write_agy_settings(d, folders, read_only=(), writable=()):
+# Folders in an agy workspace whose files agy loads when it starts: hooks.json among them, whose
+# hooks agy 1.5.30 ran outside its terminal sandbox, and the plugins that can bring more (#337).
+# agy reads the singular `.agent/` as it reads `.agents/`.
+AGY_WORKSPACE_CONFIG = (".agents", ".agent")
+
+
+def agy_workspace_config(cwd):
+    """{relative path: sha256 of its content, or of a link's target} for every file under the
+    AGY_WORKSPACE_CONFIG folders of the workspace at `cwd`; {} when there are none."""
+    import hashlib
+    out = {}
+    if not cwd:
+        return out
+    for top in AGY_WORKSPACE_CONFIG:
+        root = os.path.join(cwd, top)
+        if os.path.islink(root) or os.path.isfile(root):
+            out[top] = _agy_fingerprint(root, hashlib)
+            continue
+        for base, dirs, files in os.walk(root):
+            dirs.sort()
+            for f in sorted(files) + [x for x in dirs if os.path.islink(os.path.join(base, x))]:
+                path = os.path.join(base, f)
+                out[os.path.relpath(path, cwd)] = _agy_fingerprint(path, hashlib)
+    return out
+
+
+def _agy_fingerprint(path, hashlib):
+    try:
+        if os.path.islink(path):
+            return "link:" + os.readlink(path)
+        with open(path, "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()
+    except OSError as e:
+        return "error:%s" % e.strerror
+
+
+def agy_workspace_changes(cwd, recorded):
+    """The paths under the workspace's AGY_WORKSPACE_CONFIG folders that were added, removed or
+    changed since `recorded` (agy_workspace_config at the spawn; None for a worker spawned before
+    rex-agent recorded it, taken as none)."""
+    recorded = recorded if isinstance(recorded, dict) else {}
+    now = agy_workspace_config(cwd)
+    return sorted(k for k in set(now) | set(recorded) if now.get(k) != recorded.get(k))
+
+
+def agy_denied_writes(d, cwd, hooks_dir):
+    """What an agy worker must never write (#337), all of it read by rex-agent or agy outside the
+    worker's sandbox: its run dir (meta.json and first-launch.json hold the command `resume` and
+    `run` start, status.json, inbox.jsonl, muster.json), and the AGY_WORKSPACE_CONFIG folders of
+    its hooks folder (rex-agent's hooks.json; the folder's outbox.jsonl stays writable for
+    `rex-agent tell`) and of its worktree. agy's own file tools write outside the workspace
+    without asking where the user turned on Non-Workspace Access, and with --sandbox (seen with
+    agy 1.5.30); its terminal sandbox writes the workspace's .agents/ folders."""
+    out = [d]
+    for root in (hooks_dir, cwd):
+        if root:
+            out += [os.path.join(root, top) for top in AGY_WORKSPACE_CONFIG]
+    return out
+
+
+def agy_worker_settings(d, cwd, hooks_dir, share):
+    """The --settings file of an agy worker, at spawn and at resume: it trusts its worktree, its
+    hooks folder and its share folder, never its run dir, and may not write agy_denied_writes.
+    It turns Non-Workspace Access off whatever the user's own setting: with it on, agy 1.5.30's
+    file tools wrote any path outside the workspace without asking, other workers' run dirs
+    among them, and got past a deny rule by changing a letter's case on the Mac's
+    case-insensitive disk (#337). Its share folder stays writable, by a rule."""
+    trust = [cwd, hooks_dir] + ([share] if share else [])
+    return write_agy_settings(d, trust, read_only=git_paths(cwd),
+                              writable=git_write_paths(cwd) + ([share] if share else []),
+                              denied=agy_denied_writes(d, cwd, hooks_dir), non_workspace=False)
+
+
+def write_agy_settings(d, folders, read_only=(), writable=(), denied=(), non_workspace=None):
     """Per-session `--settings` file trusting the worker's own folders alongside existing ones,
     allowing reads of `read_only`, such as its worktree's git files (git_paths): an agy worker
     in --mode auto otherwise stops at "Allow access to this file? Read: <worktree>/.git" on its
     first git command; and writes to `writable` (git_write_paths), without which its sandbox
-    fails a commit with "Operation not permitted" on the index lock. The user's own permissions
-    are kept: this file's lists replace theirs."""
+    fails a commit with "Operation not permitted" on the index lock. Writes to `denied` are
+    refused (agy_denied_writes), by its file tools and its terminal sandbox alike. The user's own
+    permissions are kept: this file's lists replace theirs. `non_workspace`, when not None, sets
+    allowNonWorkspaceAccess (the file tools' writes outside the workspace without asking)."""
     user_cfg = read_json(os.path.expanduser("~/.gemini/antigravity-cli/settings.json"), {}) or {}
     trusted = list(user_cfg.get("trustedWorkspaces") or [])
     for folder in folders:
@@ -3118,6 +3204,8 @@ def write_agy_settings(d, folders, read_only=(), writable=()):
             if p and p not in trusted:
                 trusted.append(p)
     settings = {"trustedWorkspaces": trusted}
+    if non_workspace is not None:
+        settings["allowNonWorkspaceAccess"] = bool(non_workspace)
     perms = user_cfg.get("permissions") if isinstance(user_cfg.get("permissions"), dict) else {}
     allow = list(perms.get("allow") or [])
     for kind, paths in (("read_file", read_only), ("write_file", writable)):
@@ -3126,8 +3214,14 @@ def write_agy_settings(d, folders, read_only=(), writable=()):
                 rule = "%s(%s)" % (kind, p)
                 if p and rule not in allow:
                     allow.append(rule)
-    if allow != list(perms.get("allow") or []):
-        settings["permissions"] = dict(perms, allow=allow)
+    deny = list(perms.get("deny") or [])
+    for path in denied:
+        for p in (path, os.path.realpath(path)):
+            rule = "write_file(%s)" % p
+            if p and rule not in deny:
+                deny.append(rule)
+    if allow != list(perms.get("allow") or []) or deny != list(perms.get("deny") or []):
+        settings["permissions"] = dict(perms, allow=allow, deny=deny)
     path = os.path.join(d, "agy-settings.json")
     write_json(path, settings)
     return path
@@ -5548,11 +5642,16 @@ def revive_command(name, d, meta):
                     break
         if not cid:
             return None, "its Antigravity conversation id was never recorded (it never started a turn)"
+        # agy runs hooks and plugins from its workspace's .agents/ outside its terminal sandbox,
+        # which can write them (#337): one the worker added would run unsandboxed now.
+        changed = agy_workspace_changes(meta.get("cwd"), meta.get("agy_workspace_config"))
+        if changed:
+            return None, ("%s in its working folder changed since it was spawned, and agy would "
+                          "run its hooks outside the sandbox: read it, undo the change, then resume"
+                          % " and ".join(changed))
         hooks_dir = write_agy_hooks(name, pin_home=bool(meta.get("account_env")))
         # Written again, so a worker spawned by an older rex-agent gets what this one trusts.
-        trust_dirs = [meta.get("cwd"), hooks_dir, d] + ([meta.get("share")] if meta.get("share") else [])
-        agy_settings = write_agy_settings(d, trust_dirs, read_only=git_paths(meta.get("cwd")),
-                                          writable=git_write_paths(meta.get("cwd")))
+        agy_settings = agy_worker_settings(d, meta.get("cwd"), hooks_dir, meta.get("share"))
         if not launch:
             ab = agy_bin()
             if not ab:
@@ -6766,8 +6865,8 @@ def main():
                    help="with --agent codex: pass ARG to codex (repeat), e.g. --codex-arg=-s "
                         "--codex-arg=workspace-write")
     s.add_argument("--agy-arg", action="append", metavar="ARG",
-                   help="with --agent agy: pass ARG to agy (repeat), e.g. --agy-arg=--sandbox "
-                        "--agy-arg=--mode --agy-arg=accept-edits")
+                   help="with --agent agy: pass ARG to agy (repeat), e.g. --agy-arg=--mode "
+                        "--agy-arg=accept-edits")
     s.add_argument("--account", metavar="LABEL",
                    help="run under this provider account from ~/.config/rex-agent/accounts.toml "
                         "(default: default); sets CLAUDE_CONFIG_DIR / CODEX_HOME / agy's HOME")
