@@ -14,6 +14,9 @@
 #                           desktop's notification; a non-zero exit means "not told",
 #                           and the next run tries again
 #   MUSTER_WATCHDOG_AFTER   how many runs in a row must agree before anything is told (2)
+#   MUSTER_WATCHDOG_NOTIFY_SECONDS
+#                           how long a notification may take before it is killed and
+#                           counts as "not told" (60)
 #   MUSTER_WATCHDOG_MUSTER  the muster binary (~/.local/bin/muster)
 #
 # What it remembers is in ~/.local/state/muster-watchdog/state. Kept to bash 3.2, the
@@ -26,6 +29,7 @@ if [[ -r "$HOME/.config/muster/watchdog.env" ]]; then
 fi
 MUSTER="${MUSTER_WATCHDOG_MUSTER:-$HOME/.local/bin/muster}"
 AFTER="${MUSTER_WATCHDOG_AFTER:-2}"
+NOTIFY_SECONDS="${MUSTER_WATCHDOG_NOTIFY_SECONDS:-60}"
 STATE_DIR="$HOME/.local/state/muster-watchdog"
 STATE="$STATE_DIR/state"
 
@@ -35,21 +39,41 @@ die() {
   exit 1
 }
 
+# Runs a notifier and kills it if it is still running after NOTIFY_SECONDS: no run starts
+# while one lasts, so a notifier that never returns would stop the watchdog for good.
+# macOS has no timeout(1). What the notifier itself started goes with the job.
+bounded() {
+  "$@" &
+  local pid=$! deadline=$((SECONDS + NOTIFY_SECONDS))
+  while kill -0 "$pid" 2>/dev/null; do
+    if ((SECONDS > deadline)); then
+      printf '%s the notifier still ran after %s s: killed\n' "$(now)" "$NOTIFY_SECONDS" >&2
+      kill -KILL "$pid" 2>/dev/null
+      break
+    fi
+    sleep 0.2
+  done
+  wait "$pid" 2>/dev/null
+}
+
 # notify TITLE MESSAGE
 notify() {
   if [[ -n "${MUSTER_WATCHDOG_NOTIFY:-}" ]]; then
-    "$MUSTER_WATCHDOG_NOTIFY" "$1" "$2"
+    bounded "$MUSTER_WATCHDOG_NOTIFY" "$1" "$2"
   elif [[ "$(uname -s)" == Darwin ]]; then
     # The words are arguments of the script, never part of it.
-    /usr/bin/osascript \
+    bounded /usr/bin/osascript \
       -e 'on run argv' \
       -e 'display notification (item 2 of argv) with title (item 1 of argv) sound name "Basso"' \
       -e 'end run' \
       "$1" "$2"
   else
-    notify-send --urgency=critical --app-name=Muster -- "$1" "$2"
+    bounded notify-send --urgency=critical --app-name=Muster -- "$1" "$2"
   fi
 }
+
+[[ "$NOTIFY_SECONDS" =~ ^[1-9][0-9]{0,5}$ ]] ||
+  die "MUSTER_WATCHDOG_NOTIFY_SECONDS must be a positive number, not '$NOTIFY_SECONDS'"
 
 case "${1:-}" in
   "") ;;

@@ -343,14 +343,14 @@ Both run [`deploy/watchdog/install-watchdog.sh`](../deploy/watchdog/install-watc
 - **When you are told.** At the second failing run in a row, so 5 to 10 minutes after an outage starts, and neither a single lost request nor a deploy's short stop is told. Then nothing more while it lasts, however long, reboots of the watching machine included. It is told again only if the failure becomes another kind that two runs in a row find (a server with a failing check that then goes down, for one), and "Muster is back" once two runs in a row pass. A further check failing beside the first changes no kind; the [health timer](#the-health-timer)'s notices tell that.
 - **How you are told.** The desktop's own notification: `osascript` on macOS, `notify-send` on Linux (Debian's `libnotify-bin`). The words go to them as arguments, never as code. `musterd`'s push adapters can't carry this, since the server is what's down.
   - On macOS these notifications come from **Script Editor**. If the install's test doesn't appear, allow them in System Settings, Notifications, and check that no Focus hides them: `osascript` exits 0 either way, so the watchdog can't know.
-  - To be told some other way, on a phone or from a Linux machine with no desktop, set `MUSTER_WATCHDOG_NOTIFY` in `~/.config/muster/watchdog.env` to a program; it is run as `PROGRAM TITLE MESSAGE`, and a non-zero exit is tried again at the next run. For an [ntfy](https://docs.ntfy.sh/publish/) topic:
+  - To be told some other way, on a phone or from a Linux machine with no desktop, set `MUSTER_WATCHDOG_NOTIFY` in `~/.config/muster/watchdog.env` to a program; it is run as `PROGRAM TITLE MESSAGE`, and a non-zero exit is tried again at the next run. So is a notification, the desktop's or the program's, still running after 60 seconds, which the watchdog kills: no run starts while one lasts, so one that never returned would stop it for good. For an [ntfy](https://docs.ntfy.sh/publish/) topic:
 
     ```sh
     #!/bin/sh
     exec curl -fsS -m 10 -o /dev/null -H "Title: $1" -d "$2" https://ntfy.example.net/replace-with-your-topic
     ```
 
-  The same file takes `MUSTER_WATCHDOG_AFTER`, the runs in a row that must agree (2). `~/.local/libexec/muster/muster-watchdog --test` sends a test notification.
+  The same file takes `MUSTER_WATCHDOG_AFTER`, the runs in a row that must agree (2), and `MUSTER_WATCHDOG_NOTIFY_SECONDS`, that bound (60). `~/.local/libexec/muster/muster-watchdog --test` sends a test notification.
 - **As whom it asks.** `<machine>:watchdog`, apart from the human's requests, with the machine's own token.
 - **What it remembers, and its log.** `~/.local/state/muster-watchdog/state`. Every failing run is a line in `~/Library/Logs/muster-watchdog.log` (macOS) or `journalctl --user -u muster-watchdog` (Linux).
 - **What it can't see.** Nothing is checked while the watching machine is off or asleep. A watcher that has lost its own network (away from the tailnet, or Tailscale off) is told the server is unreachable, which from there it is. And nothing watches the watchdog. A Linux user timer runs only while its user has a session, or lingers (`loginctl enable-linger`).

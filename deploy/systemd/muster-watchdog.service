@@ -8,4 +8,6 @@ Description=Muster watchdog: muster doctor against the server, told when it fail
 Type=oneshot
 Environment="HOME=__HOME__"
 ExecStart=/bin/bash "__HOME__/.local/libexec/muster/muster-watchdog"
-TimeoutStartSec=60
+# Above the script's own 60 s for a notification, so the script ends a hung one itself
+# and still writes its state; this is for anything else that hangs.
+TimeoutStartSec=90

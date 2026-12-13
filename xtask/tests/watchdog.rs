@@ -4,6 +4,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
 
@@ -172,6 +173,30 @@ fn a_notification_that_fails_is_tried_again() {
         "printf '%s|%s\\n' \"$1\" \"$2\" >>\"$HOME/told\"\n",
     );
     watchdog.runs(&[Unreachable, Unreachable]);
+    assert_eq!(watchdog.told(), [DOWN]);
+}
+
+#[test]
+fn a_notification_that_never_returns_is_killed_and_tried_again() {
+    let watchdog = Watchdog::new();
+    // `exec`, so what hangs is the process the watchdog kills: a child left behind would
+    // hold this test's pipes open.
+    write_script(&watchdog.path("notify"), "exec sleep 30\n");
+    watchdog.runs(&[Unreachable]);
+    let started = Instant::now();
+    let output = watchdog
+        .command()
+        .env("MUSTER_WATCHDOG_NOTIFY_SECONDS", "1")
+        .output()
+        .unwrap();
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(20), "the run took {took:?}");
+    assert!(!output.status.success(), "{output:?}");
+    write_script(
+        &watchdog.path("notify"),
+        "printf '%s|%s\\n' \"$1\" \"$2\" >>\"$HOME/told\"\n",
+    );
+    watchdog.runs(&[Unreachable]);
     assert_eq!(watchdog.told(), [DOWN]);
 }
 
