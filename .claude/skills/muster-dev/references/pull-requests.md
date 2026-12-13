@@ -94,13 +94,9 @@ From [Labels](../../../../docs/development/pull-requests.md#labels) and `.github
   A contract task (a `K` row of the roadmap) carries `contract` and **no** `lane:` label;
 - `audit: needed` at opening (the auditor moves it to `audit: changes` or `audit: passed`);
 - the worker's `agent: claude`, `agent: codex` or `agent: agy`;
-- **`breaking`** for anything that breaks `/v1`, the schema or the CLI's JSON. Until Gate 3 it
-  also lets the PR break `/v1` through CI: `openapi` shows oasdiff's findings as warnings and
-  passes. `openapi` reads the label when it runs, so **after adding or removing `breaking` on a
-  PR whose CI already ran, rerun `openapi` by hand** once the run has finished, with the three
-  commands in [Pull requests and CI](../../../../docs/development/pull-requests.md#ci).
-  Without the rerun, a PR that still breaks `/v1` with the label removed keeps its passing
-  `openapi`;
+- **`breaking`** for anything that breaks `/v1`, the schema or the CLI's JSON. Since Gate 3
+  the label lets nothing through CI: `openapi` fails every break in `/v1`
+  ([Versioning](../../../../docs/versioning.md#cli-and-server-compatibility));
 - `decision` for work that waits on the user.
 
 ## Audit and merge

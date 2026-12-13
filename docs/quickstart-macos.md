@@ -138,7 +138,7 @@ M=~/.local/share/muster/exports/muster-20261211T120000Z.manifest.json   # the on
 U=gui/$(id -u) C=~/.config/muster/musterd.toml SURREAL=~/.local/opt/muster/surreal-4.0.1
 export XDG_RUNTIME_DIR=~/.local/run
 for job in backup musterd surreal; do launchctl bootout $U/dev.muster.$job; done
-# bootout returns before a job has stopped, and SurrealDB takes up to 30 s: wait for both.
+# bootout returns before a job has stopped, and each takes up to 30 s: wait for both.
 while launchctl print $U/dev.muster.musterd >/dev/null 2>&1 || launchctl print $U/dev.muster.surreal >/dev/null 2>&1; do sleep 1; done
 mv ~/.local/share/muster/surreal ~/.local/share/muster/surreal.before-restore
 launchctl bootstrap $U ~/Library/LaunchAgents/dev.muster.surreal.plist   # an empty database, with its root user

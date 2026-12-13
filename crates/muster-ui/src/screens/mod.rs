@@ -55,6 +55,39 @@ pub fn draw(screen: Screen, model: &Model<'_>, canvas: &mut Canvas) {
     }
 }
 
+/// Which of `n` strips, each `each` rows tall, `room` rows show: all of them when they
+/// fit, else as many whole ones as fit beside the `markers` rows the "+N more" lines
+/// take, and at least `least`, from `from` as far as the last strip allows.
+fn window(
+    n: usize,
+    each: u16,
+    room: u16,
+    markers: u16,
+    least: usize,
+    from: u16,
+) -> std::ops::Range<usize> {
+    if n.saturating_mul(usize::from(each)) <= usize::from(room) {
+        return 0..n;
+    }
+    let shown = usize::from(room.saturating_sub(markers) / each.max(1))
+        .max(least)
+        .min(n);
+    let first = usize::from(from).min(n - shown);
+    first..first + shown
+}
+
+/// `↑ +2 more` over a scrolled list, `↓ +3 more` under it, with the key that shows
+/// them; a click does what the key does. Nothing when none is hidden that way.
+fn more_marker(c: &mut Canvas, x: u16, y: u16, w: u16, hidden: usize, up: bool) {
+    if hidden == 0 {
+        return;
+    }
+    let (arrow, key) = if up { ('↑', 'k') } else { ('↓', 'j') };
+    let text = format!("{arrow} +{hidden} more · {key}");
+    let end = c.text_in(x, y, &text, w, Pen::new(Ink::Fg2));
+    c.hot(Rect::new(x, y, end.saturating_sub(x), 1), Target::Key(key));
+}
+
 /// The six views of the design, by key; only 1 and 5 are built.
 const TABS: [(&str, Option<Screen>); 6] = [
     ("1 Overview", Some(Screen::Overview)),

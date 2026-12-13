@@ -1,10 +1,11 @@
 //! `GET /v1/stream`, the server-sent event stream of task changes (docs/cli-and-api.md, "The
 //! HTTP API"): task R4.
 //!
-//! The stream follows the change feed as the notifier does (ADR 0004): every
-//! [`crate::notifier::POLL`] it reads from [`crate::notifier::OVERLAP`] before the newest stamp
-//! it has sent and drops the change sets it already sent, so a commit that becomes visible
-//! late is sent then rather than skipped. Each item is one event of a change set, as a
+//! The stream follows the change feed as the notifier does (ADR 0004), by the same rule
+//! ([`crate::feed`]): every [`crate::notifier::POLL`] it reads from
+//! [`crate::notifier::OVERLAP`] before the newest stamp it has sent and drops the change sets
+//! it already sent, so a commit that becomes visible late is sent then rather than skipped.
+//! Each item is one event of a change set, as a
 //! [`StreamItem`]: its `cursor` is the change set's stamp and the event's place in it,
 //! `<stamp>.<index>`.
 //!
@@ -18,7 +19,12 @@
 //!
 //! An old `Last-Event-ID` can be far behind: up to the feed's 30 days. The stream catches up
 //! one page of change sets ([`PAGE`]) at a time, as the client takes them, so what it holds
-//! is at most one page's events, never the feed between the cursor and now.
+//! is at most one page's events, never the feed between the cursor and now. While pages
+//! come back full it reads the next one at once, and it goes back to the overlap once a page
+//! comes back short or it reaches [`crate::notifier::CATCH_UP_SPAN`] past the newest stamp
+//! read when it last went back, so a commit that a full page passed before it was visible is
+//! still sent (GitHub #259). It never reads before where it started: the overlap before the
+//! cursor, or the clock.
 //!
 //! **A stop ends it.** When `musterd` stops ([`AppState::stop`]), the stream ends, so the
 //! graceful drain doesn't wait on a stream that never would (GitHub #216); a client
@@ -26,7 +32,7 @@
 
 use core::convert::Infallible;
 use core::time::Duration;
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::VecDeque;
 
 use axum::Router;
 use axum::extract::State;
@@ -41,6 +47,7 @@ use muster_store::Store;
 
 use crate::AppState;
 use crate::error::{ApiError, ApiResult};
+use crate::feed::{Follower, Page};
 use crate::notifier::{OVERLAP, PAGE, POLL};
 
 /// The stream route, which `lib.rs` merges beside D2's `/v1` routes.
@@ -84,35 +91,39 @@ impl Cursor {
 /// The stream's own state between reads.
 struct Follow<S> {
     state: AppState<S>,
-    first: Versionstamp,
-    /// Where the next read starts while the stream catches up: past the last full page.
-    catching_up: Option<Versionstamp>,
-    newest: Option<Versionstamp>,
-    sent: BTreeSet<Versionstamp>,
+    /// Its place in the change feed.
+    feed: Follower,
     resume: Option<Cursor>,
     ready: VecDeque<Event>,
     started: bool,
 }
 
 impl<S: Store + 'static> Follow<S> {
-    /// Reads one page of the feed: past the last full page while it catches up, otherwise
-    /// from the overlap before the newest stamp sent.
-    async fn read(&mut self) -> Result<(), muster_store::StoreError> {
-        let since = self.catching_up.unwrap_or_else(|| {
-            self.newest
-                .map_or(self.first, |n| n.saturating_sub(OVERLAP))
+    /// A stream from the overlap before `resume`, or with none from the clock.
+    fn new(state: AppState<S>, resume: Option<Cursor>) -> Self {
+        // The newest stamp known to have been read ([`Follower::new`]): the cursor, which a
+        // read returned, or with none the starting point itself.
+        let start = Versionstamp::at(state.now()).unwrap_or(Versionstamp::ZERO);
+        let (first, seen) = resume.map_or((start, start), |cursor| {
+            (cursor.stamp.saturating_sub(OVERLAP), cursor.stamp)
         });
+        Self {
+            state,
+            feed: Follower::new(first, seen),
+            resume,
+            ready: VecDeque::new(),
+            started: false,
+        }
+    }
+
+    /// Reads one page of the feed: past the last full page while it catches up, otherwise
+    /// from the overlap before the newest stamp sent ([`Follower::since`]).
+    async fn read(&mut self) -> Result<(), muster_store::StoreError> {
+        let since = self.feed.since();
         let page = self.state.store().changes_since(since, PAGE).await?;
-        let full = page.len() >= usize::try_from(PAGE.get()).unwrap_or(usize::MAX);
-        let last = page.last().map(|set| set.versionstamp);
-        for set in page {
-            if !self.sent.insert(set.versionstamp) {
-                continue;
-            }
-            self.newest = Some(
-                self.newest
-                    .map_or(set.versionstamp, |n| n.max(set.versionstamp)),
-            );
+        let Page { fresh, end } = self.feed.sort(page);
+        for set in fresh {
+            self.feed.delivered(set.versionstamp);
             for (index, entry) in set.entries.iter().enumerate() {
                 let cursor = Cursor {
                     stamp: set.versionstamp,
@@ -137,11 +148,7 @@ impl<S: Store + 'static> Follow<S> {
                 }
             }
         }
-        self.catching_up = last.and_then(Versionstamp::next).filter(|_| full);
-        if let Some(newest) = self.newest {
-            let floor = newest.saturating_sub(OVERLAP);
-            self.sent.retain(|s| *s >= floor);
-        }
+        self.feed.finish(end);
         Ok(())
     }
 }
@@ -160,21 +167,8 @@ async fn stream_events<S: Store + 'static>(
             )
         })?),
     };
-    let first = match resume {
-        Some(cursor) => cursor.stamp.saturating_sub(OVERLAP),
-        None => Versionstamp::at(state.now()).unwrap_or(Versionstamp::ZERO),
-    };
     let stopping = state.stopping();
-    let follow = Follow {
-        state,
-        first,
-        catching_up: None,
-        newest: None,
-        sent: BTreeSet::new(),
-        resume,
-        ready: VecDeque::new(),
-        started: false,
-    };
+    let follow = Follow::new(state, resume);
     Ok(Sse::new(events(follow).take_until(stopping))
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
         .into_response())
@@ -188,7 +182,7 @@ fn events<S: Store + 'static>(
             if let Some(event) = follow.ready.pop_front() {
                 return Some((Ok(event), follow));
             }
-            if follow.started && follow.catching_up.is_none() {
+            if follow.started && follow.feed.catching_up().is_none() {
                 tokio::time::sleep(POLL).await;
             }
             follow.started = true;

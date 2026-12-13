@@ -41,7 +41,7 @@ rex-agent spawn [--name N] [-w [--in-repo]] [--split] [--cwd DIR] [--role deep|b
                 [--autocompact 200k] [--lean] [--no-push] "<brief>"   # '-' reads the brief from stdin
 rex-agent spawn --task ID | --next [--project P] [--lease 15m] [opts] ["<extra>"]  # from a Muster task (see Muster)
 rex-agent models                                              # which model + effort for which work
-rex-agent spawn --agent codex [--codex-arg=-s --codex-arg=workspace-write ...] [--model M] ... "<brief>"
+rex-agent spawn --agent codex [--codex-arg=ARG ...] [--model M] ... "<brief>"   # auto mode by default
 rex-agent spawn --agent agy [--agy-arg=--sandbox ...] [--model M] [--effort E] ... "<brief>"
 rex-agent wait [NAME...] [--any] [--timeout SECONDS] [--json] # default: every active worker
 rex-agent send NAME "<follow-up>" [--paste]
@@ -58,6 +58,11 @@ rex-agent config                                              # the settings in 
 - **spawn** opens a new Rex tab named after the worker in `$REX_SESSION` (`--split` puts it in
   a pane beside `$REX_BLOCK` instead) and starts `claude` with the brief as its first prompt.
   Focus stays where it is. It prints the worker's block ID and result-file path.
+- **Every worker starts in auto mode** (as few permission prompts as it can): a Claude worker
+  in Claude Code's own default mode, which is auto (rex-agent passes no flag), an `agy` worker in
+  `--mode auto`, a Codex worker with approval policy never and the workspace-write sandbox with
+  network on (see the agent's options below). `--permission-mode MODE` overrides it for Claude
+  (`--permission-mode`) and `agy` (`--mode`); for Codex, `--codex-arg` does.
 - **`-w` / `--worktree`** creates a worktree on a new branch `agent/<name>` (from `HEAD`, or
   `--base`) and tells the worker to stay there and commit its work on that branch. Where it goes:
   - **Under the worktree root when one is set:** `<worktree_root>/<repo-folder>/<name>`
@@ -164,15 +169,49 @@ other and the orchestrator.
   for an `--add-dir` it hasn't seen, so trust the share root once (under a trusted worktree root
   it already is); `trust-watch` (below) accepts the prompt for a worker's own folders anyway.
   Delete a worker's share folder when you're done with what it holds.
-- **Codex worker options:** `--agent codex` runs `codex -C <cwd> --remote unix://[sock]
-  --add-dir <share>` with the user's Codex defaults; pass sandbox and approval flags with
-  `--codex-arg` (one per argument). `--remote` puts the worker's thread on the app-server
+- **Codex worker options:** `--agent codex` runs `codex -C <cwd> --remote unix://[sock] -a never
+  -s workspace-write -c sandbox_workspace_write.network_access=true` with the user's other Codex
+  defaults: auto mode, as few prompts as it can (approval policy never, so a failure goes back to
+  the model; the workspace-write sandbox with network on). Each of these defaults is left out
+  when your `--codex-arg` list (one per argument) sets it: `-a`/`--ask-for-approval`,
+  `-s`/`--sandbox`, a `-c sandbox_workspace_write.network_access=...`, `--approve-for-me` (no `-a`
+  or `-s`), or `--dangerously-bypass-approvals-and-sandbox` (none). No `--codex-arg` is needed
+  for an ordinary worker. `--remote` puts the worker's thread on the app-server
   daemon, where the watcher follows it: a Codex TUI uses the daemon on its own only when their
   versions agree, and once the daemon updated itself past the TUI (0.176 over 0.174,
   2026-12-10) the watcher never found any thread (no reports, no Muster actions). `resume`
   starts the daemon first, and resumes without `--remote` if it can't (logged in `events.log`).
   A `--codex-arg=--remote ...` or `--codex-arg=--no-daemon` of yours replaces it.
-  With `-s read-only` the share folder isn't added (Codex quits on `--add-dir` there). An
+  **Writable folders:** Codex 0.177 refuses `--add-dir` and `-c
+  sandbox_workspace_write.writable_roots=...` with `--remote` ("Configure additional workspace
+  roots on the server"; every Codex worker quit at once, #298), and its TUI always starts the
+  thread with `sandbox: workspace-write` and no permission profile. So for a worker in its own
+  worktree (`-w`), spawn writes `<worktree>/.codex/config.toml`, a project config Codex's app
+  server reads for threads in that folder only, with `[sandbox_workspace_write] writable_roots`:
+  the share folder and what `git commit` writes outside the worktree
+  (`<repo>/.git/worktrees/<name>`, `<repo>/.git/objects`, `refs`, `logs`; never the repo's hooks
+  or config), and `network_access`, and `.codex/.gitignore` (`*`) so neither file shows in
+  `git status`. Other sessions' sandboxes don't change, and the worker can't edit the file (its
+  sandbox keeps `.codex/` read-only). Codex reads the file only when the main repository is
+  trusted in Codex (a worktree takes its repository's trust); otherwise it is ignored without a
+  word and the worker can't write its share folder or commit. **The limit:** the worktree's git
+  dir is writable, so a worker could repoint its `commondir` at a git dir of its own, whose
+  `config` (a `core.fsmonitor`, say) then runs outside any sandbox at the next `git` command in
+  that worktree, `rex-agent close`'s `git worktree remove` included. The same holds for an `agy`
+  worker (#270). `resume` writes it again, drops an `--add-dir` from an
+  older launch, and, on the daemon, leaves out `-a`, `-s`, `--approve-for-me` and `-c`
+  sandbox/approval/permission keys: `codex resume --remote` quits on any of them ("Permission
+  overrides are not supported when resuming a remote task"), and the thread keeps its approval
+  policy and sandbox, with the folders and network from the file. A worktree with a `.codex/`
+  folder of its own (other files, a `config.toml` or `.gitignore` rex-agent didn't write, or a
+  link) is left alone, with a one-line warning on stderr at spawn and at resume (and in
+  `events.log`): it can't commit, and on the daemon its share folder is read-only and it names
+  files in its final message (in-process, `--no-daemon`, it still gets `--add-dir <share>`).
+  Without a worktree the worker gets `--add-dir <share>` when it runs in-process
+  (`--no-daemon`), else a read-only share folder; a worker outside a worktree can't commit, and
+  after a `resume` on the daemon it has network only if the user's own Codex config gives it.
+  Don't pass `--codex-arg=--add-dir...` with `--remote`: Codex quits on it.
+  With `-s read-only` neither is added (Codex quits on `--add-dir` there). An
   approval or question in the Codex pane shows as `blocked` and is pushed to you.
 - **Antigravity (`agy`) workers & messaging (added 2026-12-07):** `--agent agy` runs `agy -i ...`
   with worker-only hooks (`SessionStart`, `PreInvocation`, `PostToolUse`, `Stop`, `PreToolUse`
@@ -187,8 +226,9 @@ other and the orchestrator.
   `<repo>/.git/logs` (without them its sandbox failed a commit with "Operation not permitted"
   on `index.lock`). The rest of `<repo>/.git`, its hooks and config, stays read-only; an `agy`
   worker in a main checkout, not a worktree, can't write its index and so can't commit.
-  `revive` writes the file again. Pass extra flags with `--agy-arg` (repeatable), `--model`, `--effort`, and
-  `--permission-mode` (mapped to `--mode`).
+  `revive` writes the file again. An `agy` worker starts in `--mode auto` (as few prompts as it
+  can) unless `--permission-mode` (mapped to `--mode`) or an `--agy-arg=--mode ...` picks
+  another mode. Pass extra flags with `--agy-arg` (repeatable), `--model` and `--effort`.
   - **Inbound (worker inbox):** mid-turn `tell`/`send` queues into `runs/<name>/inbox.jsonl`
     and is injected via `PreInvocation` (`userMessage`) or `Stop` (`continue`); idle delivery
     pastes into the pane. If the worker is blocked on a prompt, messages queue in `inbox.jsonl`.

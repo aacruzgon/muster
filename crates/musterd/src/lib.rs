@@ -41,6 +41,7 @@ mod compression;
 pub mod config;
 pub mod doctor;
 pub mod error;
+pub mod feed;
 pub mod health;
 pub mod inbox;
 pub mod metrics;

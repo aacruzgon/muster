@@ -1,0 +1,57 @@
+ muster  all projects  1 Overview   2 Graph   3 Agents   4 Inbox   5 Health   6 Debrief                                ● live · 2 s  17:42:08
+  ✓ nothing needs you    16 working   ready 5   claimed 16   blocked 0   deferred 2   closed today 33   health ok    1st responder mac:alancr…
+
+ Nothing needs you.                         │ AGENTS 16 · calm: one line each ───────────────────────────────────────────────────────────────
+ checked 17:42:06 · 2 s ago · polling /v1   │  ◑ first responder  mac:alancruz-ad · claude · active 1m ago
+                                            │
+ RECEIPT: WHAT WAS CHECKED ──────────────── │ ▌ ◑ mac:uwb-fw-ota                                                                        2m
+ ✓ 0 blocked on a person                    │ ▌   uwb-151  OTA image signing for anchor firmware
+ – asks, close gates                        │ ▌   2m  progress lease_expiring seen; checking the pane
+ ✓ 16 of 16 leases live · next 2m    claims │ ───────────────────────────────────────────────────────────────────────────────────────────────
+ ▲ 2 quiet > 30m · max 34m  notes per claim │ ▌ ◑ debian:extra-03                                                                       2m
+ ✓ 30 checks ok              GET /v1/doctor │ ▌   uwb-903  OTA image signing for anchor firmware
+ ✓ answers 2 s old              polling /v1 │ ▌   2m  progress lease_expiring seen; checking the pane
+ ✓ push to you set · rex       GET /v1/push │ ───────────────────────────────────────────────────────────────────────────────────────────────
+ ✓ health watch subscribed     health_watch │ ▌ ◑ debian:d6-peer-modes                                                                 14m
+ ✓ first responder active · mac:alancruz-ad │ ▌   mus-92  D6: peer-check modes (tailscale, local, token)
+                                            │ ▌   34m progress local mode's socket dir: mode 700 check written
+ WHAT WOULD BREAK THE CALM ──────────────── │ ───────────────────────────────────────────────────────────────────────────────────────────────
+ · a worker blocks on a person              │ ▌ ◑ debian:extra-04                                                                      14m
+ · a health check reaches fail              │ ▌   mus-904  D6: peer-check modes (tailscale, local, token)
+ · an answer over 30 s old: it can't vouch  │ ▌   34m progress local mode's socket dir: mode 700 check written
+ → pushed while closed  to rex              │ ───────────────────────────────────────────────────────────────────────────────────────────────
+                                            │  ↓ +12 more · j
+ YOU CAN LEAVE FOR ──────────────────────── │  ready queue 5 · idle workers 0
+ next known  17:44 uwb-151 lease ends       │
+ estimate    not available yet              │ MACHINES load per CPU · last hour ─────────────────────────────────────────────────────────────
+                                            │ busy  ▲ cpu 10m  mem 50% · swap 70% · disk 50%
+ RECORDED · LAST 2 H 22 ─────────────────── │ 1.90 / CPU
+ 17:22  closed   mus-2                      │
+ 17:22  closed   uwb-2                      │ full  ▲ memory, disk 10m  mem 93% · disk 94% · swap 70%
+ 17:22  closed   gfs-301                    │ 0.25 / CPU
+ 17:20  claimed  mus-96 by mac:pr71-audit   │
+ 17:20  claimed  mus-902 by debian:extra-02 │ quiet  silent 24m  mem 50% · swap 70% · disk 50%
+ 17:03  claimed  mus-95 by debian:codex-c4… │ 0.50 / CPU
+ handled for you  not available yet         │
+                                            │
+ BOARD ──────────────────────────────────── │ HORIZON next 3 h ──────────────────────────────────────────────────────────────────────────────
+ gfs  141/161 closed                        │ 17:44  ○ uwb-151 lease ends
+ mus  74/144 closed                         │          mac:uwb-fw-ota · unless renewed
+ uwb  168/208 closed                        │ 17:44  ○ uwb-903 lease ends
+ ■ closed  ■ claimed  ■ ready  ■ waiting    │          debian:extra-03 · unless renewed
+ ■ on you                                   │ 18:00  ○ mus-132 deferral ends
+                                            │          deferred work 0
+                                            │ projections not available yet · ready queue run-out
+                                            │
+                                            │ VITALS gray = within normal · dashed = limit ──────────────────────────────────────────────────
+                                            │ read p95                                        write p95
+                                            │ 18 ms ≤ 50                                      38 ms ≤ 100
+                                            │
+                                            │ memory                                          last export
+                                            │ 48 % of N9                                      22m ≤ 2 h
+                                            │
+                                            │ 30 checks: 30 ok → 5 Health
+                                            │
+                                            │ WATCHING FOR YOU as mac:human ─────────────────────────────────────────────────────────────────
+                                            │ answers  ● polled 2 s ago · stream later
+  1  overview    5  health    t  text form    r  read now    q  quit                                                             at @overview
