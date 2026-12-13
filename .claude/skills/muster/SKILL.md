@@ -87,6 +87,14 @@ number on the task and leaves it open, and the orchestrator closes it after the 
 
 ## The orchestrator's loop
 
+**Run under your own name.** Set `MUSTER_AGENT` in the orchestrator's session, to the name
+`rex-agent` subscribes you under (your Claude or Antigravity session's name, your
+`rex-agent tell` address). Without it your `muster` calls are `<machine>:human`, the name
+Muster gives the person at the terminal, so your notes and closes read as the user's.
+Procedures ([ADR 0010](https://github.com/aacruzgon/muster/blob/main/docs/decisions/0010-procedures.md),
+accepted, not built yet) will let only an agent named `human` that names no launcher answer a decision for the user, so an
+orchestrator without `MUSTER_AGENT` would pass as the user there.
+
 1. **Pick work:** `muster ready [--project P] [--label L]` (ready tasks by priority, then age;
    epics never). `muster show ID --notes` and `muster list --status in_progress` show the rest.
 2. **Put the task's extra detail on the task, before you spawn.** A worker's whole brief is
