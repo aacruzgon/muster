@@ -209,10 +209,10 @@ The server enforces the claim token, `--force` and the machine token, and takes 
 | `task_holder` | the spawned task's claim token, from an agent not in `authors` | the auditor needs the audit's token; an author can't claim the audit |
 | `not_author` | the caller isn't in `authors` | a worker can't report its own merge |
 | `anyone` | any agent | nothing; the reporter is recorded |
-| `person` | the agent's name is `human`, and the request names no launcher (`Muster-Agent-Launcher` absent) | a worker under `rex-agent` or `muster run` sends its launcher, so it is refused; the CLI also refuses `decision answer` while `MUSTER_TASK` or `MUSTER_TOKEN` is set. An orchestrator must run under its own name (`MUSTER_AGENT`), not as `<machine>:human` |
+| `person` | the agent's name is `human`, and the request names no launcher (`Muster-Agent-Launcher` absent) | a worker under `rex-agent` or `muster run` sends its launcher, so it is refused; the CLI also refuses `decision answer` of a decision to `person` while `MUSTER_TASK` or `MUSTER_TOKEN` is set. An orchestrator must run under its own name (`MUSTER_AGENT`), not as `<machine>:human` |
 
 - **"Only a person passes a user decision"** holds against every launched agent that is honest about its launcher. It does not hold against an agent that names itself `human` and sends no launcher: in Muster's model today, a person is an agent called `human`. The user decided on 2026-12-12 that this is enough, as a guard against mistakes, **provided orchestrator sessions set `MUSTER_AGENT`**. An orchestrator isn't launched by `rex-agent` or `muster run`, so it sends no launcher, and without `MUSTER_AGENT` the CLI names it `<machine>:human` ([`crates/muster/src/config.rs`](../crates/muster/src/config.rs)): it would pass as the user. The orchestrator's part of the [`muster` skill](../.claude/skills/muster/SKILL.md#the-orchestrators-loop) says to set it, to the name `rex-agent` already subscribes it under ([rex-agent integration](rex-agent-integration.md#notifications)).
-- **A decision to a named agent** is answered by that agent or by a person. Its addressee is the asker's choice, so it guards against nothing more than a mistake, as `not_author` does. [Draft ADR 0009](https://github.com/aacruzgon/muster/issues/162), people and roles for a shared Muster, would derive the person from a per-person token. `person` would then mean that person. It would be a boundary only where agents can't read that token, which on one user account they can. Until then, the `rex-agent` guard hook may also refuse `muster decision answer` from Claude workers. That is a belt, not the gate, since no gate may depend on Rex ([ADR 0007](decisions/0007-muster-outside-this-setup.md)).
+- **A decision to a named agent** is answered by that agent or by a person. Its addressee is the asker's choice, so it guards against nothing more than a mistake, as `not_author` does. [Draft ADR 0009](https://github.com/aacruzgon/muster/issues/162), people and roles for a shared Muster, would derive the person from a per-person token. `person` would then mean that person. It would be a boundary only where agents can't read that token, which on one user account they can. Until then, the `rex-agent` guard hook may also refuse `muster decision answer` of a decision to `person` from Claude workers. That is a belt, not the gate, since no gate may depend on Rex ([ADR 0007](decisions/0007-muster-outside-this-setup.md)).
 - **A worker can't approve its own audit**, for three reasons: the verdict needs the audit task's claim token, an author can't claim the audit task, and an author's verdict is refused even with a token.
 - **Definitions** are shared configuration. Today any machine may define one, as any machine may create a project. With ADR 0009 it would be a project owner's act. Definitions are immutable, and a run pins its version, so nobody can weaken a gate under a live run. Going around a run is `detach`, which leaves an event and a notice.
 - **Text is data.** Questions, options, answers, reasons, `text` evidence and the spawned task's body are agent-written text. Briefs fence them as they fence a task's own text, and the run's evidence is never a source of instructions ([Security](security.md#data)). The `exclude` and `by` rules come only from the definition, never from evidence.
@@ -228,7 +228,7 @@ All of it is additive to `/v1` ([Versioning](versioning.md#cli-and-server-compat
 | --- | --- |
 | `defineProcedure`, `listProcedures`, `getProcedure` | `POST /v1/projects/{key}/procedures`, `GET` the same, `GET /v1/projects/{key}/procedures/{name}[?version=N]` |
 | `startProcedure`, `detachProcedure` | `POST /v1/tasks/{id}/procedure`, `POST /v1/tasks/{id}/procedure/detach` |
-| `reportStep` | `POST /v1/tasks/{id}/procedure/steps/{step}`: `{"outcome": "pass" \| "fail" \| "head" \| "retry", "evidence": {...}, "reason": ...}`, with the claim token where the step needs one |
+| `reportStep` | `POST /v1/tasks/{id}/procedure/steps/{step}`: `{"outcome": "pass" \| "fail" \| "head" \| "retry", "evidence": {...}, "report": ..., "reason": ...}` (`report` for a `work` step's pass), with the claim token where the step needs one |
 | `checkGate` | `GET /v1/tasks/{id}/procedure/gate/{step}`: whether the run could pass it now, and why not |
 | `raiseDecision`, `answerDecision` | `POST /v1/tasks/{id}/decisions`, `POST /v1/tasks/{id}/decisions/{n}`: on any task, with or without a run |
 | `listRuns` | `GET /v1/runs?project=&procedure=&step=`: live runs, with each task's step, round and `since`, for the board |
@@ -317,7 +317,7 @@ The [definition above](#definitions) is the first procedure, kept in this reposi
 Nothing here needs Rex, `rex-agent` or Tailscale. Every gate is a CLI or API request ([Muster without Rex](without-rex.md)).
 
 - **`muster run`** passes the task's `work` step where it would otherwise close the task. With `--close-on-success`, exit 0 of a task with a run at a `work` step doesn't close the task: it becomes `step pass`, with the report file as the step's report and evidence read from `MUSTER_EVIDENCE`, a file of `k=v` lines. The run closes the task at its end. Missing evidence is refused, and the task is released with a note saying why ([CLI and API](cli-and-api.md#muster-run)).
-- **What `rex-agent` could add**, as convenience only: `spawn --next` taking ready audit tasks; a guard hook that reports an auditor's push as `step head` and refuses `decision answer` from workers; and the push grant read from the run.
+- **What `rex-agent` could add**, as convenience only: `spawn --next` taking ready audit tasks; a guard hook that reports an auditor's push as `step head` and refuses `decision answer` of a decision to `person` from workers; and the push grant read from the run.
 
 ## Building it
 
@@ -329,7 +329,7 @@ After Gate 3 and the ADR's acceptance, as Phase 4 tasks, in this order:
 4. **CLI**: the commands, `muster run`'s `work` step, and `muster schema`.
 5. **Backups**: `muster export` and `import` of definitions and runs, `verify`'s four checks, a `restore-test` of a database with runs, and the restore runbook's catch-up step.
 6. **This deployment**: `procedures/pr.toml` and its audit body; AGENTS.md, the `muster` and `muster-dev` skills and the audit procedure rewritten to report evidence; `rex-agent`'s conveniences; and the orchestrator's merge script asking `gate`.
-6. **UI**: the ladder from the run, the graph's badges and by-step mode, and the needs-you queue.
+7. **UI**: the ladder from the run, the graph's badges and by-step mode, and the needs-you queue.
 
 ## Decisions taken
 
