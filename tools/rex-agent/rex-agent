@@ -1936,7 +1936,72 @@ def muster_inbox(d, why):
         return [inbox_line(n) for n in notices]
     if len(fresh) < len(notices):
         claim_log(d, "inbox (%s): %d notice(s) already delivered, dropped" % (why, len(notices) - len(fresh)))
-    return [inbox_line(n) for n in fresh]
+    moot = [n for n in fresh if lease_notice_moot(m, n)]
+    if moot:
+        claim_log(d, "inbox (%s): %s about %s left out: the claim was renewed since" % (
+            why, ", ".join("#%d %s" % (n["number"], n.get("kind")) for n in moot), m.get("task")))
+    return [inbox_line(n) for n in fresh if n not in moot]
+
+
+# Lease notices (GitHub #351). A worker's lease is rex-agent's to keep, not the worker's: its
+# hooks and its lease keeper renew it, a renewal never shortens a longer lease, and a worker that
+# is done and waiting for its audit and merge sits idle with nothing to do. So a `lease_expiring`
+# or `expired` notice about its own task never wakes it or takes its turns: a pushed one makes
+# rex-agent renew the claim itself while the worker's pane runs it (`lease_notice_tell`), and one
+# fetched by a prompt hook after the renewal that hook just made is left out (`lease_notice_moot`).
+# A dead worker's notice is delivered as before, nothing renews it, and its lease lapses.
+LEASE_NOTICE_KINDS = ("lease_expiring", "expired")
+# musterd's `rex` line has no kind: `[muster #1843] uwb-17: the lease ends in 4m` or `... the
+# claim expired` (muster_core::summary).
+LEASE_PUSH = re.compile(r"\[muster #\d+\]\s+(\S+):\s+(?:the lease ends\b|the claim expired\b)")
+
+
+def iso_epoch(text):
+    """An RFC 3339 UTC time (`2026-12-13T05:38:48.835371767Z`, as Muster writes it) in seconds
+    since the epoch, or None."""
+    import calendar
+    m = re.match(r"(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)(\.\d+)?Z$", str(text or ""))
+    if not m:
+        return None
+    whole = calendar.timegm(tuple(int(x) for x in m.groups()[:6]))
+    return whole + (float(m.group(7)) if m.group(7) else 0.0)
+
+
+def lease_notice_moot(claim, notice):
+    """True for a `lease_expiring` or `expired` notice about the claim's own task that a renewal
+    made after it was written has answered: the claim is live, and rex-agent renewed it since."""
+    if notice.get("kind") not in LEASE_NOTICE_KINDS or notice.get("task") != claim.get("task") \
+            or claim.get("ended") or not claim.get("renewed"):
+        return False
+    created = iso_epoch(notice.get("created_at"))
+    return created is not None and claim["renewed"] >= created
+
+
+def lease_push_task(line):
+    """The task a pushed lease notice line names, or None for any other line."""
+    m = LEASE_PUSH.match(line.strip())
+    return m.group(1) if m else None
+
+
+def lease_notice_tell(name, lines):
+    """Pushed lines about worker NAME's lease: when NAME is a worker of this host whose live claim
+    is on the task they name and whose pane runs it, renew the claim as it and return that task
+    (those lines are then answered, and the worker isn't woken for them); else None."""
+    tasks = {lease_push_task(l) for l in lines} - {None}
+    if not tasks or not NAME_RE.match(name or ""):
+        return None
+    d = run_dir(name)
+    meta = read_json(os.path.join(d, "meta.json"), {}) or {}
+    claim = live_claim(d)
+    if not meta or not claim or claim.get("task") not in tasks \
+            or load_status(d).get("state") in ("closed", "exited"):
+        return None
+    if worker_liveness(name, meta) != "alive":
+        return None
+    if muster_renew(d, "lease notice") != 0:
+        return None
+    ensure_lease_keeper(d, name)
+    return claim["task"]
 
 
 def inbox_text(lines):
@@ -1947,29 +2012,49 @@ def inbox_text(lines):
 
 def tell_notices(name, text, send):
     """`rex-agent tell` of a message whose every line is a pushed notice (`[muster #N] ...`, from
-    musterd's `rex` adapter): the lines already delivered to NAME are dropped, SEND delivers the
-    rest, and their numbers are recorded once it returns. Returns SEND's note, or what was
-    dropped. Any other message is SEND's as it is."""
+    musterd's `rex` adapter): the lines already delivered to NAME are dropped, so are the lease
+    notices rex-agent answered by renewing NAME's claim itself (`lease_notice_tell`), SEND
+    delivers the rest, and their numbers are recorded once it returns. Returns SEND's note, or
+    what was dropped. Any other message is SEND's as it is."""
     lines = [l for l in text.splitlines() if l.strip()]
     numbers = [notice_number(l, PUSH_LINE) for l in lines]
     if not lines or None in numbers:
         return send(text)
+    # Renewed before the notice log is locked: a renewal may take seconds, and a prompt hook
+    # waits for that lock.
+    renewed = lease_notice_tell(name, lines)
+    answered = lambda l: renewed is not None and lease_push_task(l) == renewed
+    quiet = [(l, n) for l, n in zip(lines, numbers) if answered(l)]
+    said = lambda: "%s: lease notice%s %s answered: rex-agent renewed its claim on %s, so the " \
+                   "worker wasn't woken" % (name, "s" if len(quiet) > 1 else "",
+                                            ", ".join("#%d" % n for _, n in quiet), renewed)
+    if quiet:
+        claim_log(run_dir(name), "%s: lease notice%s %s answered by renewing; not delivered" % (
+            renewed, "s" if len(quiet) > 1 else "", ", ".join("#%d" % n for _, n in quiet)))
+    rest = [(l, n) for l, n in zip(lines, numbers) if not answered(l)]
     seen = NoticeLog(name)
     try:
         seen.__enter__()
     except NoticeLogBusy:
-        return send(text) + "; the notice log is busy, so repeats weren't checked"
+        if not rest:
+            return said()
+        return send("\n".join(l for l, _ in rest)) + \
+            "; the notice log is busy, so repeats weren't checked"
     try:
-        keep = [(l, n) for l, n in zip(lines, numbers) if not seen.seen(n)]
+        seen.add([n for _, n in quiet])
+        keep = [(l, n) for l, n in rest if not seen.seen(n)]
         if not keep:
+            if quiet:
+                return said()
             return "%s: notice%s %s already delivered; dropped" % (
                 name, "s" if len(numbers) > 1 else "", ", ".join("#%d" % n for n in numbers))
         note = send("\n".join(l for l, _ in keep))
         seen.add([n for _, n in keep])
     finally:
         seen.__exit__(None, None, None)
-    dropped = len(lines) - len(keep)
-    return note + ("; %d repeated notice(s) dropped" % dropped if dropped else "")
+    dropped = len(rest) - len(keep)
+    return note + ("; %d repeated notice(s) dropped" % dropped if dropped else "") + \
+        ("; %d lease notice(s) answered by renewing" % len(quiet) if quiet else "")
 
 
 def orchestrator_agent(meta, bin=None):
@@ -2278,9 +2363,19 @@ def keeper_pid(d, name):
         return None
     if not pid_alive(pid):
         return None
-    cmd = subprocess.run(["ps", "-p", str(pid), "-o", "command="], capture_output=True,
-                         text=True).stdout
-    return pid if cmd.split()[-2:] == ["lease-keep", name] else None
+    return pid if proc_command(pid).split()[-2:] == ["lease-keep", name] else None
+
+
+def proc_command(pid):
+    """PID's whole command line, as `ps` gives it, or '' when ps can't say. `-ww`, because ps
+    otherwise cuts it to $COLUMNS, which Claude Code sets to the pane's width in its hooks'
+    environment: a lease keeper that a hook started in a narrow pane never found itself, so each
+    one left after a single period and the claim went unkept between turns (GitHub #351)."""
+    try:
+        return subprocess.run(["ps", "-ww", "-p", str(pid), "-o", "command="],
+                              capture_output=True, text=True).stdout
+    except OSError:
+        return ""
 
 
 def cmd_lease_keep(a):
@@ -2299,34 +2394,45 @@ def cmd_lease_keep(a):
     log("keeping %s's claim on %s, every %ds" % (a.name, (claim or {}).get("task"), period))
     while True:
         time.sleep(period)
-        if keeper_pid(d, a.name) != os.getpid():
-            log("another keeper took over; leaving")
-            return
-        claim = live_claim(d)
-        if not claim:
-            log("the claim is over; leaving")
-            return
-        if load_status(d).get("state") == "closed":
-            log("the worker is closed; leaving")
-            return
-        meta = read_json(os.path.join(d, "meta.json"), {}) or {}
-        alive = worker_liveness(a.name, meta)
-        if alive == "dead":
-            if muster_release_dead(a.name, d, "its lease keeper"):
-                if load_status(d).get("state") in ACTIVE:
-                    set_status(d, "exited", message="the worker's pane or program is gone")
-                log("the worker is dead; its claim is given back; leaving")
+        try:
+            if lease_keep_once(d, a.name, log):
                 return
-            log("the worker looks dead; looking again before giving its claim back")
-            continue
-        if alive == "unknown":
-            log("Rex can't be asked; not renewing this time")
-            continue
-        code = muster_renew(d, "keeper")
-        log("renewed %s: exit %s" % (claim["task"], code))
-        if code == 4:
-            log("the claim is lost; leaving")
-            return
+        except Exception:  # one bad turn mustn't end the keeper, so the claim isn't left unkept
+            import traceback
+            log("this turn failed; trying again next period:\n" + traceback.format_exc().rstrip())
+
+
+def lease_keep_once(d, name, log):
+    """One turn of the lease keeper: True when it should leave."""
+    if keeper_pid(d, name) != os.getpid():
+        log("another keeper took over; leaving")
+        return True
+    claim = live_claim(d)
+    if not claim:
+        log("the claim is over; leaving")
+        return True
+    if load_status(d).get("state") == "closed":
+        log("the worker is closed; leaving")
+        return True
+    meta = read_json(os.path.join(d, "meta.json"), {}) or {}
+    alive = worker_liveness(name, meta)
+    if alive == "dead":
+        if muster_release_dead(name, d, "its lease keeper"):
+            if load_status(d).get("state") in ACTIVE:
+                set_status(d, "exited", message="the worker's pane or program is gone")
+            log("the worker is dead; its claim is given back; leaving")
+            return True
+        log("the worker looks dead; looking again before giving its claim back")
+        return False
+    if alive == "unknown":
+        log("Rex can't be asked; not renewing this time")
+        return False
+    code = muster_renew(d, "keeper")
+    log("renewed %s: exit %s" % (claim["task"], code))
+    if code == 4:
+        log("the claim is lost; leaving")
+        return True
+    return False
 
 
 # char::is_whitespace (Unicode White_Space), what Rust's trim() strips. Python's str.strip()
@@ -3638,9 +3744,7 @@ def agy_start_flush(name):
     pid_file = os.path.join(AGY_SESSIONS, "%s.flush.pid" % name)
     old = read_json(pid_file)
     if isinstance(old, dict) and pid_alive(old.get("pid")):
-        p = subprocess.run(["ps", "-p", str(old["pid"]), "-o", "command="],
-                           capture_output=True, text=True)
-        if ("agy-flush %s" % name) in p.stdout:
+        if ("agy-flush %s" % name) in proc_command(old["pid"]):
             return
     os.makedirs(AGY_SESSIONS, exist_ok=True)
     proc = subprocess.Popen([sys.executable, SELF, "agy-flush", name],
@@ -5964,8 +6068,7 @@ def cmd_revive(a):
 def ensure_codex_watcher(d, name, meta):
     """Start the Codex worker's watcher unless its recorded one is still running."""
     wpid = meta.get("watcher_pid")
-    if wpid and pid_alive(wpid) and ("codex-watch %s" % name) in subprocess.run(
-            ["ps", "-p", str(wpid), "-o", "command="], capture_output=True, text=True).stdout:
+    if wpid and pid_alive(wpid) and ("codex-watch %s" % name) in proc_command(wpid):
         return
     log = open(os.path.join(d, "watcher.log"), "a")
     w = subprocess.Popen([sys.executable, SELF, "codex-watch", name],
@@ -6061,8 +6164,7 @@ def cmd_close(a):
     wpid = meta.get("watcher_pid")
     if wpid and pid_alive(wpid):
         # Only the recorded pid, and only if it is still this worker's watcher.
-        p = subprocess.run(["ps", "-p", str(wpid), "-o", "command="], capture_output=True, text=True)
-        if ("codex-watch %s" % a.name) in p.stdout:
+        if ("codex-watch %s" % a.name) in proc_command(wpid):
             os.kill(int(wpid), 15)
     hdir = meta.get("agy_hooks_dir")
     if hdir and "zzz-rex-agent-hooks-" in hdir and os.path.isdir(hdir):
@@ -6715,8 +6817,7 @@ def start_quota_watch():
         return
     old = read_json(QUOTA_WATCH_PID)
     if isinstance(old, dict) and pid_alive(old.get("pid")):
-        p = subprocess.run(["ps", "-p", str(old["pid"]), "-o", "command="], capture_output=True, text=True)
-        if "quota-watch" in p.stdout:
+        if "quota-watch" in proc_command(old["pid"]):
             return
     os.makedirs(HOME, exist_ok=True)
     log = open(os.path.join(HOME, "quota-watch.log"), "a")

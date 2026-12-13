@@ -1207,6 +1207,32 @@ async fn a_renewal_extends_the_lease_bumps_rev_and_writes_no_event() {
     );
 }
 
+#[tokio::test]
+async fn a_shorter_renewal_keeps_a_longer_lease() {
+    // The holder renews for 2 hours, then its launcher for 15 minutes: the 2 hours stand
+    // (GitHub #351), and the lease runs out at their end, not before.
+    let fx = Fx::new().await;
+    fx.tasks(&["t"]).await;
+    let g = fx.claim("mac:a", "pj-1", 900).await.unwrap();
+    let long = fx.renew("mac:a", "pj-1", &g.token, 7_200).await.unwrap();
+    assert_eq!(long.lease_until, fx.now() + secs(7_200));
+    fx.advance(60);
+    let r = fx.renew("mac:a", "pj-1", &g.token, 900).await.unwrap();
+    assert_eq!(r.mode, RenewMode::Extended);
+    assert_eq!(r.lease_until, long.lease_until);
+    let task = fx.get("pj-1").await;
+    assert_eq!(task.claim().unwrap().lease_until, long.lease_until);
+    // A repeat claim by the holder renews the same way.
+    let again = fx.claim("mac:a", "pj-1", 900).await.unwrap();
+    assert_eq!(again.lease_until, long.lease_until);
+    // Nobody renews after that: the reaper ends the claim at the long lease's end.
+    fx.advance(7_200 - 60 - 1);
+    assert_eq!(fx.store.expire_leases(fx.now()).await.unwrap().len(), 0);
+    fx.advance(1);
+    assert_eq!(fx.store.expire_leases(fx.now()).await.unwrap().len(), 1);
+    assert_eq!(fx.get("pj-1").await.status(), Status::Open);
+}
+
 fn token_of(c: &str) -> ClaimToken {
     ClaimToken::from_hex(c.repeat(64)).unwrap()
 }

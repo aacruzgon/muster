@@ -1878,8 +1878,11 @@ async fn exercise_renew_and_takeover(
     assert_eq!(extended["mode"], "extended");
 
     // Advance past lease and run the reaper so `last_claim.ended == "expired"` and a
-    // `{"system": "reaper"}` event exist in history, then revive the claim.
-    srv.advance(SignedDuration::from_mins(5));
+    // `{"system": "reaper"}` event exist in history, then revive the claim. The 2-minute
+    // renewal kept the claim's longer lease, since a renewal never shortens one.
+    let until: Timestamp = extended["lease_until"].as_str().unwrap().parse().unwrap();
+    assert!(until > srv.clock.now() + SignedDuration::from_mins(2));
+    srv.advance(until.duration_since(srv.clock.now()) + SignedDuration::from_secs(1));
     let expired = srv.store.expire_leases(srv.clock.now()).await.unwrap();
     assert_eq!(expired.len(), 1);
     let revived = srv

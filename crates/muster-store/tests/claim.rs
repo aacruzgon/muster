@@ -1035,6 +1035,29 @@ fn a_renewal_extends_a_live_lease_and_writes_no_event() {
 }
 
 #[test]
+fn a_shorter_renewal_keeps_a_longer_lease() {
+    // GitHub #351: a launcher's routine renewal doesn't undo the holder's longer one.
+    run(|| async {
+        let Some((_server, store)) = setup().await else {
+            return;
+        };
+        let id = create(&store, "relay").await;
+        let g = claim(&store, A, t0(), &id, 900).await;
+        let long = renew(&store, A, t0(), &id, &g.token, 7_200).await.unwrap();
+        assert_eq!(long.lease_until, t0() + secs(7_200));
+        let now = t0() + secs(60);
+        let r = renew(&store, A, now, &id, &g.token, 900).await.unwrap();
+        assert_eq!(r.mode, RenewMode::Extended);
+        assert_eq!(r.lease_until, long.lease_until);
+        let task = store.task(&id).await.unwrap();
+        assert_eq!(task.claim().unwrap().lease_until, long.lease_until);
+        // A renewal that reaches further still moves the end.
+        let r = renew(&store, A, now, &id, &g.token, 86_400).await.unwrap();
+        assert_eq!(r.lease_until, now + secs(86_400));
+    });
+}
+
+#[test]
 fn a_renewal_with_the_wrong_token_or_none_that_ever_held_is_lease_lost() {
     run(|| async {
         let Some((server, store)) = setup().await else {
@@ -2180,6 +2203,51 @@ fn a_renewal_racing_the_reaper_revives_what_the_reaper_ended() {
                 json!("expired"),
                 json!("revived")
             ]
+        );
+    });
+}
+
+/// The holder's 15-minute renewal has read, decided and written, and waits, while its own
+/// 2-hour renewal commits. The short one's commit conflicts, and its retry decides again from
+/// the 2-hour lease and keeps its end (GitHub #351): whichever renewal commits last, a renewal
+/// never shortens the lease, and the claim keeps its token and epoch.
+#[test]
+fn a_short_renewal_racing_a_long_one_keeps_the_long_lease() {
+    run(|| async {
+        let Some((_server, store)) = setup().await else {
+            return;
+        };
+        let id = create(&store, "relay").await;
+        let a = claim(&store, A, t0(), &id, 900).await;
+        let now = t0() + secs(60);
+        let pause = Pause::new();
+        let p = pause.writer();
+        let (s, task, token) = (store.clone(), id.clone(), a.token.clone());
+        let short = tokio::spawn(async move {
+            let respond = move |r: &muster_store::Renewed| {
+                p.hold();
+                response(r)
+            };
+            s.renew(&at(A, now), &task, &token, lease(900), &respond)
+                .await
+        });
+        pause.reached().await;
+        let long = renew(&store, A, now, &id, &a.token, 7_200).await.unwrap();
+        assert_eq!(long.lease_until, now + secs(7_200));
+        pause.release();
+        let r = fresh(short.await.unwrap().unwrap());
+        assert_eq!(
+            pause.calls(),
+            2,
+            "the short renewal's commit conflicted and it ran again"
+        );
+        assert_eq!(r.mode, RenewMode::Extended);
+        assert_eq!(r.lease_until, long.lease_until);
+        let task = store.task(&id).await.unwrap();
+        let held = task.claim().unwrap();
+        assert_eq!(
+            (&held.token, held.epoch, held.lease_until),
+            (&a.token, epoch(1), long.lease_until)
         );
     });
 }

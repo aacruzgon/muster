@@ -357,7 +357,12 @@ rex-agent spawn --next --project muster --name m-next -w --role build
   (R2, 2026-12-10): by its hooks (a Claude worker's prompt and Stop, an agy worker's
   pre-invocation and stop) and by a lease keeper, `rex-agent lease-keep NAME`, started by
   spawn and resume, which renews every 5 minutes (a third of a shorter lease) while the
-  worker's pane runs it, idle or not (log: `lease-keeper.log` in the run). Every claim call
+  worker's pane runs it, idle or not (log: `lease-keeper.log` in the run; a turn that raises is
+  logged there and the keeper goes on). A renewal never shortens a lease (#351), so a worker's
+  own `muster renew --lease 2h` stands. A pushed `lease_expiring` or `expired` notice about the
+  worker's own task never wakes a live worker: `tell` renews the claim itself and records the
+  notice as delivered (`events.log`), and a prompt hook leaves out a lease notice its own renewal
+  answered. A dead worker's notice is delivered as before and nothing renews it. Every claim call
   sets both `MUSTER_TASK` and `MUSTER_TOKEN` (issue #8) and uses the `muster` spawn claimed
   with (`muster_bin` in `muster.json`).
 - **Turn finished:** renew, then the report becomes a `report` note while the worker still
