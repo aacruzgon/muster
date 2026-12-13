@@ -1778,7 +1778,8 @@ async fn a_long_hangs_notices_are_read_back_a_page_at_a_time() {
 }
 
 /// A `rex` stand-in that logs every push as [`rex_logging_pushes`] does, and whose pushes to
-/// `who` numbered in `hang` (counted from 1) hang for 30 s.
+/// `who` numbered in `hang` (counted from 1) hang for 30 s. It counts a push before it logs
+/// it, so a stop that kills one already logged never leaves the next to take its number.
 fn rex_hanging_on(fx: &Fx, who: &str, hang: &[usize]) -> PathBuf {
     let log = fx.dir.path().join("calls");
     let count = fx.dir.path().join("count");
@@ -1787,11 +1788,11 @@ fn rex_hanging_on(fx: &Fx, who: &str, hang: &[usize]) -> PathBuf {
     muster_testkit::script::write_executable(
         &program,
         &format!(
-            "#!/bin/sh\nrecord=$(mktemp)\nprintf '%s\\n%s\\n==\\n' \"$2\" \"$3\" > \"$record\"\n\
+            "#!/bin/sh\nn=0\nif [ \"$2\" = {who} ]; then\n\
+             n=$(( $(cat '{count}' 2>/dev/null || echo 0) + 1 ))\necho $n > '{count}'\nfi\n\
+             record=$(mktemp)\nprintf '%s\\n%s\\n==\\n' \"$2\" \"$3\" > \"$record\"\n\
              cat \"$record\" >> '{log}'\nrm -f \"$record\"\n\
-             if [ \"$2\" = {who} ]; then\n\
-             n=$(( $(cat '{count}' 2>/dev/null || echo 0) + 1 ))\necho $n > '{count}'\n\
-             case $n in {cases}) exec sleep 30;; esac\nfi\n",
+             case $n in {cases}) exec sleep 30;; esac\n",
             log = log.display(),
             count = count.display(),
             cases = hang.join("|"),
