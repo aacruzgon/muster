@@ -367,7 +367,21 @@ Migration `0009_stopwords.surql` ([issue #415](https://github.com/aacruzgon/must
 
 - **How.** SurrealDB 4.0.1's analyzers have no stopword filter: their filters are `ascii`, `lowercase`, `uppercase`, `snowball`, `ngram`, `edgengram` and `mapper`, and `mapper` reads a file from the server's disk, which a deploy would have to place and SurrealDB to be allowed to read. An analyzer can instead name a `FUNCTION`, which 4.0.1 runs on the text before the tokenizers, at index time and at query time alike, `search::analyze` included. So 0009 defines `fn::search_words`, which makes each run of characters that are neither letters nor digits a space, then a space of each stopword that stands as a whole word, in any case (two `string::replace` with a regex), and redefines `words` as `FUNCTION fn::search_words TOKENIZERS blank, class FILTERS lowercase, snowball(english)`. The punctuation goes first, so a stopword next to `_` or a combining mark goes as the store drops it from a search, and the index holds no punctuation term, which no search asked for.
 - **The list** is Lucene's English stopword set, 33 words (`muster_core::STOPWORDS`; [CLI and API](cli-and-api.md#search) lists them). A test keeps the migration's regex and the constant equal, `MemStore` drops the same words, and `SearchText` refuses text of stopwords alone (exit 1), since there would be nothing to look for. A stopword among other words is dropped: `restart the relay` searches for `restart` and `relay`.
-- **The rebuild.** Redefining an analyzer doesn't rebuild the indexes that use it, so 0009 rebuilds `task_title`, `task_body` and `note_text` (`REBUILD INDEX ... CONCURRENTLY`), one request each, so the runner waits for each build before the next and only one runs at a time. A second run of the file rebuilds them again: it changes nothing but takes as long.
+- **The rebuild.** Redefining an analyzer doesn't rebuild the indexes that use it, so 0009 removes `task_title`, `task_body` and `note_text` and defines each again (`DEFINE INDEX ... CONCURRENTLY`), one request each, so the runner waits for each build before the next and only one runs at a time. `REBUILD INDEX` would build the same, but it is no schema statement, and every request of a migration is one, which `musterd`'s own queries refuse ([Security](security.md#surrealdb-credentials)). A second run of the file builds them again: it changes nothing but takes as long.
+
+[#415](https://github.com/aacruzgon/muster/issues/415) measured it on scratch copies of #402's 100,000 tasks and N4's 579,875, SurrealDB 4.0.1 at `Nice=10`. The load seed's text has no stopwords, so it was first rewritten as natural text: `the`, `in` and `a` between the words of every title, body and note, `relay outage` in the body of 1 task in 50 and `watchdog` in the title of 1 in 200. Each figure is the median of three lone searches, `--limit 20`; "before" is schema 8 and "after" is schema 9:
+
+| Query | 100,000, every project, before / after | 500,000, every project, before / after | 500,000, one project, before / after |
+| --- | --- | --- | --- |
+| `the` | 2.0 s, 2 of 3 over / refused | 2.0 s, over / refused | 0.35 s / refused |
+| `the relay` | 1.55 s / 0.07 s | 2.0 s, over / 0.18 s | 0.32 s / 0.015 s |
+| `relay in the outage` | 2.0 s, over / 0.10 s | 2.0 s, over / 0.35 s | 0.70 s / 0.021 s |
+| `the watchdog` | 1.79 s, 1 of 3 over / 0.04 s | 2.0 s, over / 0.06 s | 0.36 s / 0.013 s |
+| `relay outage` | 0.06 s / 0.09 s | 0.37 s / 0.38 s | 0.021 s / 0.021 s |
+
+The 100,000-task runs had CI loading the PC (load 8 to 14), the 500,000-task ones not (load 1 to 2). A phrase now costs what its content words cost. Words in 10 to 80% of tasks, such as the load seed's own, still cost what [#402's table](#search) shows.
+
+`musterd admin migrate` applies 0009 in 48 s at 100,000 tasks (13 s of it the export the command takes first, 35 s the three builds), and in 220 s at N4's 579,875 tasks and 600,507 notes (71 s and 149 s). SurrealDB's anonymous memory peaked at 508 MiB and 692 MiB. At N4 its cgroup's whole charge, page cache included, reached 8.4 GB. Run again under `muster-surreal`'s `MemoryMax=1536M`, the migration filled the limit with page cache and finished in 261 s (85 s and 176 s), with no process killed and anonymous memory at 694 MiB. [Operations](operations.md#install-and-update) says what that adds to a deploy.
 
 ## In the code
 
