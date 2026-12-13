@@ -76,10 +76,11 @@ pub const TRANSACTION_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// How long an export may hold its read-only snapshot open, from its `begin` to its last
 /// page (docs/concurrency.md, "Every store call has a deadline"): each of its pages is still
-/// one read within [`ConnectOptions::transaction_timeout`]. It is under
-/// [`SessionPolicy::renew_before`]'s default, so the session an export begins on, which has at
-/// least that long left, outlives it. At N4's scale an export takes about two minutes.
-pub const EXPORT_TIMEOUT: Duration = Duration::from_mins(5);
+/// one read within [`ConnectOptions::transaction_timeout`]. It is a minute under the 5 minutes
+/// of [`SessionPolicy::renew_before`]'s default: the session an export begins on has that long
+/// left, less the few seconds its sign-in and `begin` may take, so its token outlives the
+/// export. At N4's scale an export took 23 to 36 seconds.
+pub const EXPORT_TIMEOUT: Duration = Duration::from_mins(4);
 
 // ---------------------------------------------------------------------------------------------
 // Options
@@ -2776,6 +2777,19 @@ pub(crate) mod tests {
             renew_before: Duration::from_secs(5),
         };
         assert_eq!(all.renew_after(), Duration::ZERO);
+    }
+
+    /// An export begins on a session with the renewal margin left, less at most the sign-in
+    /// and the `begin`, each within the call deadline: its bound leaves room for both, so the
+    /// token outlives the snapshot (GitHub #421).
+    #[test]
+    fn an_export_ends_before_its_token_does() {
+        let margin = SessionPolicy::default().renew_before;
+        assert_eq!(margin, Duration::from_mins(5));
+        assert!(
+            EXPORT_TIMEOUT + 2 * TRANSACTION_TIMEOUT < margin,
+            "{EXPORT_TIMEOUT:?} against {margin:?}"
+        );
     }
 
     #[test]
