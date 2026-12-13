@@ -325,4 +325,96 @@ mod gate_tests {
         });
         drop(turn.unwrap());
     }
+
+    /// A gate shared with spawned searches, as `AppState` shares it with the requests.
+    fn shared(at_once: usize, wait: Duration) -> std::sync::Arc<SearchGate> {
+        std::sync::Arc::new(SearchGate::new(at_once, wait))
+    }
+
+    #[tokio::test]
+    async fn waiting_searches_get_their_turns_in_the_order_they_asked() {
+        let gate = shared(1, Duration::from_secs(5));
+        let order = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let running = gate.across().await.unwrap();
+        let mut waiting = Vec::new();
+        for n in 0..4 {
+            let (gate, order) = (gate.clone(), order.clone());
+            waiting.push(tokio::spawn(async move {
+                let _turn = gate.across().await.unwrap();
+                order.lock().unwrap().push(n);
+                // Held a moment, so a search that jumped the queue would find it taken.
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }));
+            // Each is queued before the next asks.
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        drop(running);
+        for search in waiting {
+            search.await.unwrap();
+        }
+        assert_eq!(*order.lock().unwrap(), [0, 1, 2, 3]);
+    }
+
+    #[tokio::test]
+    async fn a_waiting_search_whose_client_went_away_gives_up_its_place() {
+        let gate = shared(1, Duration::from_secs(5));
+        let running = gate.across().await.unwrap();
+        let gone = tokio::spawn({
+            let gate = gate.clone();
+            async move { drop(gate.across().await) }
+        });
+        tokio::time::sleep(SHORT).await;
+        // axum drops a request's future when its client goes away.
+        gone.abort();
+        assert!(gone.await.unwrap_err().is_cancelled());
+        let next = tokio::spawn({
+            let gate = gate.clone();
+            async move { gate.across().await.is_ok() }
+        });
+        tokio::time::sleep(SHORT).await;
+        drop(running);
+        assert!(next.await.unwrap(), "the next search got the turn");
+        assert_eq!(gate.across.available_permits(), 1, "no turn was lost");
+    }
+
+    #[tokio::test]
+    async fn a_turn_is_given_back_when_its_search_fails_or_panics() {
+        let gate = shared(1, SHORT);
+        let failed: ApiResult<()> = async {
+            let _turn = gate.across().await?;
+            Err(ApiError::new(ExitCode::Busy, "the store's deadline"))
+        }
+        .await;
+        assert!(failed.is_err());
+        let panicked = tokio::spawn({
+            let gate = gate.clone();
+            async move {
+                let _turn = gate.across().await.unwrap();
+                panic!("a search that panics while it holds its turn");
+            }
+        });
+        assert!(panicked.await.unwrap_err().is_panic());
+        assert_eq!(gate.across.available_permits(), 1);
+        drop(gate.across().await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn waiters_that_time_out_leave_the_queue_to_those_behind_them() {
+        // Many searches queued at once: those past the wait are busy, and none keeps a turn.
+        let gate = shared(1, SHORT);
+        let running = gate.across().await.unwrap();
+        let mut queued = Vec::new();
+        for _ in 0..16 {
+            let gate = gate.clone();
+            queued.push(tokio::spawn(async move {
+                gate.across().await.map(drop).is_err()
+            }));
+        }
+        for search in queued {
+            assert!(search.await.unwrap(), "busy once the wait ran out");
+        }
+        drop(running);
+        assert_eq!(gate.across.available_permits(), 1);
+        drop(gate.across().await.unwrap());
+    }
 }
