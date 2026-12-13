@@ -31,12 +31,11 @@ RestartPreventExitStatus=78
 # 90 s. musterd sets no cap of its own: at the deadline, SIGKILL, as muster-surreal has.
 TimeoutStopSec=30s
 SendSIGKILL=yes
-# N9: what muster-surreal's MemoryMax=1152M leaves of the two units' 1,904 MiB, under the
-# server's 2 GB (issue #106). At N4's scale musterd peaked at 747 MiB under 8 `list`s of a
-# whole project at once (`list` has no page), and at 580 MiB under 8 searches across every
-# project. Moving this to about 368M takes both issue #151, which pages `list`, and a cap on
-# those searches or another search method (S7).
-MemoryMax=752M
+# N9: what muster-surreal's MemoryMax=1536M leaves of the two units' 1,904 MiB, under the
+# server's 2 GB (issues #106 and #151). With `list` paged and one search across every project
+# at a time, musterd peaked at 324 MiB under N4's mixed load under this limit, and at 338 MiB
+# with none; one such search alone costs it about 270 MiB at N4 (docs/operations.md, "Memory").
+MemoryMax=368M
 NoNewPrivileges=yes
 ProtectSystem=strict
 # read-only, never "yes": "yes" hides /run/user/<uid>, which holds the credential and the admin socket
