@@ -1742,7 +1742,7 @@ fn observe_write_attempt<T>(result: &Result<T, Fail>, retries: &Retries) {
 
 impl Store for SurrealStore {
     fn transaction_timeout(&self) -> Duration {
-        SurrealStore::transaction_timeout(self)
+        Self::transaction_timeout(self)
     }
 
     async fn live_schema_drift(&self) -> StoreResult<Option<Vec<crate::schema::SchemaDifference>>> {
