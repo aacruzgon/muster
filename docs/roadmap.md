@@ -205,7 +205,7 @@ From the restore review (2026-12-08), for later:
 
 Proposed on 2026-12-12 ([GitHub #303](https://github.com/aacruzgon/muster/issues/303)), for after Gate 3 and the user's acceptance:
 
-- **Procedures** ([ADR 0010](decisions/0010-procedures.md), [the design](procedures.md)): a task may follow a declared, versioned graph of steps whose gates `musterd` enforces and whose every step is an event, starting with the PR lifecycle (build, CI green, audit task, user decisions, merge, issue closed). It subsumes the close-gates item below, and touches the `ask` and `answer` item. Its build order is in [Building it](procedures.md#building-it).
+- **Procedures** ([ADR 0010](decisions/0010-procedures.md), [the design](procedures.md)): a task may follow a declared, versioned graph of steps whose gates `musterd` enforces and whose every step is an event, starting with the PR lifecycle (build, CI green, audit task, user decisions, merge, issue closed). It subsumes the close-gates item below. The user answered its design questions on 2026-12-12; one of the answers merges the `ask` and `answer` item below into its decisions. Its build order is in [Building it](procedures.md#building-it).
 
 If growth ever calls for it:
 
@@ -215,7 +215,7 @@ Seven ideas from Jira and Linear, approved by the user on 2026-11-24 as open ite
 
 - **Triage:** a task an agent creates starts as `proposed` until the orchestrator accepts it. Creating a task also gives duplicate hints: similar open or closed tasks, found by search.
 - **Routing:** a task's `requires:` tags (a machine or a capability), which `claim --next` honours (today `muster claim` with no id). `ready` also holds back a task whose file hints overlap those of a task in progress.
-- **`muster ask` and `muster answer`:** a worker asks a question on its task and the orchestrator answers it. The question shows as waiting, and the answer reaches the asker through its inbox, as an `answered` notice, a kind added to the growing set when this is decided ([Notices](notices.md#notice-kinds)).
+- **`muster ask` and `muster answer`:** a worker asks a question on its task and the orchestrator answers it. The question shows as waiting, and the answer reaches the asker through its inbox, as an `answered` notice, a kind added to the growing set when this is decided ([Notices](notices.md#notice-kinds)). Decided on 2026-12-12 to become [decisions](procedures.md#decisions) with an addressee, usable on any task, built with procedures ([ADR 0010](decisions/0010-procedures.md), proposed).
 - **Owner and holder:** who asked for a task (the owner) is kept apart from who holds its lease (the holder), so notices go to the owner.
 - **Close gates:** closing a task can create its audit task automatically and require evidence. Decided: `musterd` never calls GitHub; the orchestrator records the evidence after a merge (`merge-when-valid.sh` runs `muster close <id> --evidence pr=<n>,merge=<sha>`), and Muster checks only the evidence's shape. Proposed on 2026-12-12 to become part of [procedures](procedures.md) ([ADR 0010](decisions/0010-procedures.md)): the audit task is the PR procedure's `audit` step and the evidence its `merge` step.
 - **A "no progress" notice,** separate from lease expiry: for a worker that renews its lease but records nothing for a set time. It is delivered through the inbox, as a `no_progress` notice to subscribers, a kind added to the growing set when this is decided ([Notices](notices.md#notice-kinds)).
