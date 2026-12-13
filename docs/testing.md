@@ -129,6 +129,42 @@ python3 -I tests/latency/notifier.py down --dir ~/nl
 
 `test_notifier.py` beside it tests the audit's rules, and CI's `check` job runs it (`python3 -I -B -m unittest discover -s tests/latency -p 'test_*.py'`). Each run's agents and projects are named by `--run-id`, and a run removes its subscriptions and push targets at the end, so runs on one stack don't hear each other. Pick ports outside Muster's test block and the [ports table](../deploy/ci-runner/HOST-CI-BUDGET.md#ports), and run when no CI job is (the summary marks a run that overlapped one `dirty`).
 
+## A scratch server by hand
+
+Anything by hand against a real server (a measurement, trying a migration) runs on the server host beside the live `musterd`, on a scratch SurrealDB and `musterd` of its own; the units, ports, data and build to use are in [muster-dev](../.claude/skills/muster-dev/references/machines.md#scratch-servers). The scratch `musterd` also has to stay clear of the live one's admin socket.
+
+A direct admin command (`migrate`, `expire-all --direct`, `archive-events --direct`) refuses while a server is in any of three runtime directories: `$XDG_RUNTIME_DIR`, `/run/user/<uid>` and `~/.local/run` ([Administration](cli-and-api.md#administration)). The live `musterd` keeps its socket in `/run/user/<uid>`, so a scratch `migrate` answers, with exit 1:
+
+```text
+musterd: the admin socket lock for /run/user/1000/musterd/admin.sock is held: stop `musterd` first or wait for the other admin command to finish
+```
+
+The `musterd` it means there is the live one. An `XDG_RUNTIME_DIR` of your own doesn't lift the refusal, because `/run/user/<uid>` is still looked at. **Never work around the guard:** don't stop the live server, don't touch its socket or lock file, and don't apply the migrations yourself with `surreal sql` or `surreal import`. Give the scratch `musterd` and its admin commands a `HOME` and an `XDG_RUNTIME_DIR` of their own, and run `migrate` in a unit that sees an empty `/run/user/<uid>`:
+
+```sh
+name=<your-name>
+dir=$(mktemp -d "$HOME/scratch-muster.XXXXXX")   # mode 700; not under /run/user
+mkdir -m 700 "$dir/home" "$dir/run"
+musterd=$PWD/target/debug/musterd                # after `cargo build -p musterd`
+surreal=$HOME/.local/opt/surreal-4.0.1/surreal
+# Then put musterd.toml and its password files in $dir, start SurrealDB and define the users.
+
+systemd-run --user --wait --pipe --collect --unit="$name-migrate" \
+  -p "TemporaryFileSystem=/run/user/$(id -u)" \
+  --setenv=HOME="$dir/home" --setenv=XDG_RUNTIME_DIR="$dir/run" \
+  --setenv=MUSTER_SURREAL_BIN="$surreal" -- \
+  "$musterd" --config "$dir/musterd.toml" admin migrate
+
+systemd-run --user --collect --unit="$name-musterd" \
+  -p "LoadCredential=musterd.pass:$dir/musterd.pass" \
+  --setenv=HOME="$dir/home" --setenv=XDG_RUNTIME_DIR="$dir/run" -- \
+  "$musterd" --config "$dir/musterd.toml" serve
+```
+
+- **The served unit needs `XDG_RUNTIME_DIR` too.** A user unit gets `/run/user/<uid>` by default, and a scratch `musterd` started there waits for the live one's lock.
+- **So does every command that uses the socket** (`token rotate`, and `expire-all` and `archive-events` without `--direct`): run it with `XDG_RUNTIME_DIR="$dir/run"`. Without it, it reaches the live server.
+- [`tests/latency/notifier.py`](../tests/latency/notifier.py)'s `up` does all of this and is the worked example ([below](#the-notifier-under-load)). [`latency.py`](../tests/latency/latency.py) starts no server: point its `--server` at the scratch one.
+
 ## Fault injection
 
 A small TCP proxy sits between `musterd` and SurrealDB and can delay, drop or cut connections on command. Tests then:

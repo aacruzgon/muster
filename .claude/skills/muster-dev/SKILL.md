@@ -109,6 +109,7 @@ replaces binaries and migrates, never units. A change to a unit needs
 | `starts_answers_a_query_and_is_gone_after_drop` fails on the Mac | `/proc` read in the test (#93), fixed on `main` in #137: merge `origin/main` into an older branch |
 | clippy `too_many_lines` on a long test | Split the test, or `#[expect(clippy::too_many_lines, reason = "...")]`, never `#[allow]` ([rule 2](../../../docs/development/rust-style.md#structure)) |
 | `openapi` fails after a `/v1` change | Regenerate with `cargo xtask openapi`. Since Gate 3 no label lets a break in `/v1` through: keep the change additive, or it ships as a new version beside `/v1` ([Versioning](../../../docs/versioning.md#cli-and-server-compatibility)) |
+| A scratch server's `admin migrate` refuses: "the admin socket lock for /run/user/<uid>/musterd/admin.sock is held" | It found the live `musterd`, whatever `XDG_RUNTIME_DIR` says. Never stop the live server or work around the guard: migrate in a unit with an empty `/run/user/<uid>` ([Testing](../../../docs/testing.md#a-scratch-server-by-hand)) |
 | A server test is skipped locally | No SurrealDB found. Set `MUSTER_SURREAL_BIN` to a 4.0.1 binary; `MUSTER_REQUIRE_SURREAL=1` makes a skip a failure, as in CI ([Testing](../../../docs/testing.md#fault-injection)) |
 | The Mac crawls during builds | Too many builds at once (18 GiB). Wrap every build in `mac-cargo-lock` (two shared slots) |
 | A worktree's disk fills | A Muster `target/` reaches 90–100 GB; the orchestrator deletes a finished worktree's `target/` once its branch is merged |

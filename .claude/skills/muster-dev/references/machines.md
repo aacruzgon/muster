@@ -53,6 +53,11 @@ SurrealDB and `musterd` on the PC:
 - **Data and config in a temporary directory**, with SurrealDB's flags and memory settings as
   in [Muster without Rex](../../../../docs/without-rex.md#a-quick-start-on-one-machine), its own
   passwords and machine token, and SurrealDB 4.0.1 (`~/.local/opt/surreal-4.0.1/surreal` on the PC).
+- **A `HOME` and an `XDG_RUNTIME_DIR` of its own** (mode 700, in that directory) for `musterd`
+  and every `musterd admin` command, and `admin migrate` in a unit that can't see
+  `/run/user/<uid>`, where the live socket is. Never work around that refusal
+  ([A scratch server by hand](../../../../docs/testing.md#a-scratch-server-by-hand), with the
+  commands).
 - **Build `musterd` for it:** after `cargo test`, `target/debug/musterd` is the `test-env` build,
   which refuses to run outside a test's sandbox. Run `cargo build -p musterd` before starting a
   scratch server from `target/debug`.
