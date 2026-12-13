@@ -208,7 +208,7 @@ pub struct ListArgs {
 pub struct SearchArgs {
     /// The words to find; empty or blank text is refused (exit 1).
     pub text: SearchText,
-    /// At most this many.
+    /// Return up to this many hits (1 to 500).
     #[arg(long, default_value = "20")]
     pub limit: NonZeroU32,
 }

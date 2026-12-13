@@ -899,6 +899,12 @@ pub struct NotImplemented {
 /// Implementations write these methods as `async fn` (docs/development/rust-style.md,
 /// rule 15).
 pub trait Store: Send + Sync {
+    /// How long a call may take, including retries. A search shares this budget
+    /// with the reads of the tasks it finds.
+    fn transaction_timeout(&self) -> core::time::Duration {
+        TRANSACTION_TIMEOUT
+    }
+
     /// Compares live database definitions against this binary's schema.
     ///
     /// Stores without live database definitions return `None`.

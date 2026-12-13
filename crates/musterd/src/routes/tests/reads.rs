@@ -125,6 +125,30 @@ async fn search_refuses_blank_or_wordless_text_and_a_missing_project() {
 }
 
 #[tokio::test]
+async fn search_accepts_large_limits_and_returns_at_most_500_hits() {
+    let app = App::new();
+    app.project().await;
+    for n in 1..=501 {
+        app.task(&format!("antenna {n}")).await;
+    }
+    for (query, expected) in [
+        ("", 20),
+        ("&limit=499", 499),
+        ("&limit=500", 500),
+        ("&limit=501", 500),
+        ("&project=uwb&limit=4294967295", 500),
+    ] {
+        let response = app.get(&format!("/search?q=antenna{query}")).await;
+        response.expect(StatusCode::OK);
+        assert_eq!(
+            response.json()["hits"].as_array().unwrap().len(),
+            expected,
+            "{query}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn searches_across_every_project_past_the_cap_are_busy_but_one_project_is_not_held() {
     let app = App::new();
     app.project().await;
