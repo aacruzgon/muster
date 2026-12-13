@@ -42,6 +42,7 @@ pub(super) fn execute(
 
 #[cfg(test)]
 mod tests {
+    use clap::Parser as _;
     use muster_api::SearchResults;
     use muster_core::{ExitCode, SearchField};
 
@@ -139,6 +140,39 @@ mod tests {
             over.problem(),
             rig.run(&["--json", "list", "--limit", "501"]).problem()
         );
+    }
+
+    #[test]
+    fn every_spelling_of_a_limit_over_500_is_refused_as_list_refuses_it() {
+        let rig = Rig::behind_proxy();
+        for limit in [
+            "--limit=501",
+            "--limit=+501",
+            "--limit=0501",
+            "--limit=4294967295",
+        ] {
+            let before = rig.proxy().connections();
+            let over = rig.run(&["search", "relay", limit]);
+            assert_eq!(over.code(), ExitCode::BadInput, "{limit}");
+            assert_eq!(rig.proxy().connections(), before, "{limit}");
+            assert_eq!(
+                over.problem(),
+                rig.run(&["list", limit]).problem(),
+                "{limit}"
+            );
+        }
+        // Neither command line takes a limit that isn't a positive u32.
+        for limit in ["--limit=0", "--limit=4294967296", "--limit=-1"] {
+            for command in ["search relay", "list"] {
+                let words = std::iter::once("muster")
+                    .chain(command.split(' '))
+                    .chain([limit]);
+                assert!(
+                    crate::cli::Cli::try_parse_from(words).is_err(),
+                    "{command} {limit}"
+                );
+            }
+        }
     }
 
     #[test]
