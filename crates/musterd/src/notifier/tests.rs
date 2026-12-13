@@ -3273,6 +3273,50 @@ async fn a_retry_waits_out_a_providers_pause_and_counts_no_try() {
     assert!(pusher.may_retry(&agent("mac:w1"), now + Duration::from_secs(30)));
 }
 
+/// A stop while a retry pushes its second page of a recipient's owed notices repeats only that
+/// page at the next start: the first page went and is owed no more, and each notice of the
+/// second goes once more, in order, none skipped.
+#[tokio::test]
+async fn a_stop_during_a_retry_repeats_only_the_page_in_flight() {
+    let hold = super::HOLD;
+    let extra = 30;
+    let mut fx = Fx::new().await;
+    with_cursor(&fx);
+    // The retry's second push, its second page, hangs until the stop.
+    let log = rex_hanging_on(&fx, "mac:w1", &[2]);
+    fx.push_to_rex("mac:w1").await;
+    let task = fx.task().await;
+    let made = fx.clock.now() - SignedDuration::from_secs(1);
+    let mut owed = Vec::new();
+    for i in 0..hold + extra {
+        let notice = fx.written("mac:w1", &task, &format!("ev-{i}"), made).await;
+        owed.push(notice.number);
+    }
+    let tags = |numbers: &[NoticeNumber]| -> Vec<String> {
+        numbers.iter().map(|n| format!("[muster #{n}]")).collect()
+    };
+    fx.start();
+    pushes_made(&log, 2).await;
+    fx.stop().await;
+    let pushed = pushes_in(&log);
+    assert_eq!(
+        pushed.iter().map(|(_, n)| n.clone()).collect::<Vec<_>>(),
+        [tags(&owed[..hold]), tags(&owed[hold..])]
+    );
+    let left: Vec<(String, u64, u32)> = owed[hold..]
+        .iter()
+        .map(|n| ("mac:w1".to_owned(), n.get(), 0))
+        .collect();
+    assert_eq!(fx.wait_all_owed(&left).await, left);
+    fx.start();
+    pushes_made(&log, 3).await;
+    assert_eq!(fx.wait_all_owed(&[]).await, []);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let pushed = pushes_in(&log);
+    assert_eq!(pushed.len(), 3, "pushed again after it went: {pushed:?}");
+    assert_eq!(pushed[2].1, tags(&owed[hold..]));
+}
+
 // ---- The metrics ---------------------------------------------------------------------
 
 /// The lag is from the commit's versionstamp to its notice written, and the saved cursor
