@@ -4249,11 +4249,11 @@ def root_hidden(uid_map=None):
 
 
 def ssh_config_args():
-    """`-F <config>` where root's files are hidden, else nothing. There ssh refuses
-    /etc/ssh/ssh_config and every file it includes, which root owns ("Bad owner or
-    permissions"), so every SSH call failed: musterd's `rex` push to the other host's agents
-    never arrived (GitHub #354). With -F ssh reads only the user's own config (~/.ssh/config, or
-    none), which it accepts."""
+    """`-F <config>` where root's files are hidden, else nothing. There ssh refuses every
+    file /etc/ssh/ssh_config includes (ssh_config.d/*.conf), which root owns ("Bad owner or
+    permissions"; it checks included files, not ssh_config itself), so every SSH call failed:
+    musterd's `rex` push to the other host's agents never arrived (GitHub #354). With -F ssh
+    reads only the user's own config (~/.ssh/config, or none), which it accepts."""
     if not root_hidden():
         return []
     own = os.path.expanduser("~/.ssh/config")
