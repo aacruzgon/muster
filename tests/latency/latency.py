@@ -695,8 +695,9 @@ def mixed_op(api, tally, rng, op, projects, tasks):
     elif op == "list":  # a page of the project's live work, as an orchestrator looks at it
         timed(api, tally, op, "GET", "/tasks",
               query=[("project", p), ("status", "open"), ("status", "in_progress"), ("status", "blocked")])
-    elif op == "list-all":  # the first page of every task the project ever had
-        timed(api, tally, op, "GET", "/tasks", query={"project": p})
+    elif op == "list-all":  # the first page of every task the project ever had, the largest
+        # page there is (500), as the UI reads it: what costs musterd most (#151)
+        timed(api, tally, op, "GET", "/tasks", query={"project": p, "limit": 500})
     elif op == "claim-close":
         code, b = timed(api, tally, "claim", "POST", "/claims", {"project": p})
         if code == 0:

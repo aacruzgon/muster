@@ -7,7 +7,7 @@ load and CI monitor and its cgroup memory sampler, loaded from beside this file.
   up      make a scratch stack in --dir and start it: SurrealDB 4.0.1 as the deployment's unit
           starts it (the wrapper, the capability flags, `sync=every`, the 128 MiB cache and
           64 MiB memtable) and `musterd`, each in a transient user unit with the deployment's
-          `MemoryMax=` (1152M and 752M); the users, the migrations, a machine token, and two
+          `MemoryMax=` (1536M and 368M); the users, the migrations, a machine token, and two
           `muster` webhooks pointing at this tool's stubs, `fast` and `hang`. `--faketime`
           runs both under libfaketime, with an offset read from a file that `clock` changes.
   start   start a stopped stack again, with its data
@@ -1244,8 +1244,8 @@ def main():
     p.add_argument("--surreal-port", type=int, required=True)
     p.add_argument("--port", type=int, required=True, help="musterd's, on 127.0.0.1")
     p.add_argument("--stub-port", type=int, required=True, help="the webhook stubs', on 127.0.0.1")
-    p.add_argument("--surreal-max", default="1152M")
-    p.add_argument("--musterd-max", default="752M")
+    p.add_argument("--surreal-max", default="1536M")
+    p.add_argument("--musterd-max", default="368M")
     p.add_argument("--faketime", type=int, help="start both on a clock this many seconds ahead")
     p.add_argument("--faketime-lib", help="libfaketimeMT.so.1")
     p.set_defaults(func=cmd_up)

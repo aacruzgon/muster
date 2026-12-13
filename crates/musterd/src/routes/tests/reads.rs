@@ -125,6 +125,43 @@ async fn search_refuses_blank_or_wordless_text_and_a_missing_project() {
 }
 
 #[tokio::test]
+async fn searches_across_every_project_past_the_cap_are_busy_but_one_project_is_not_held() {
+    let app = App::new();
+    app.project().await;
+    app.task("Calibrate the antenna").await;
+    // The turn taken, as by a search across every project still running (#151).
+    let _running = app.state.searches().across().await.unwrap();
+    let found = app.get("/search?q=antenna&project=uwb").await;
+    found.expect(StatusCode::OK);
+    assert_eq!(found.json()["hits"].as_array().unwrap().len(), 1);
+    let busy = app.get("/search?q=antenna").await;
+    busy.expect_problem(ExitCode::Busy);
+    assert_eq!(busy.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(busy.headers.contains_key("retry-after"));
+}
+
+#[tokio::test]
+async fn a_search_across_every_project_gives_its_turn_back_when_it_answers() {
+    let app = App::new();
+    app.project().await;
+    app.task("Calibrate the antenna").await;
+    for _ in 0..3 {
+        let found = app.get("/search?q=antenna").await;
+        found.expect(StatusCode::OK);
+        assert_eq!(found.json()["hits"].as_array().unwrap().len(), 1);
+    }
+    let refused = app.get("/search?q=").await;
+    refused.expect_problem(ExitCode::BadInput);
+    // Every answer gave its turn back, and a refused one took none: the next is taken at once.
+    let next = tokio::time::timeout(
+        std::time::Duration::from_millis(100),
+        app.state.searches().across(),
+    )
+    .await;
+    assert!(matches!(next, Ok(Ok(_))), "the turn was free");
+}
+
+#[tokio::test]
 async fn a_punctuation_word_among_real_words_is_dropped_by_the_search() {
     let app = App::new();
     app.project().await;
