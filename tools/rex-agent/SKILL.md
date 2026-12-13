@@ -77,8 +77,9 @@ rex-agent config                                              # the settings in 
     the same volume into it with Worktrunk (`wt step copy-ignored`, `brew install worktrunk`). On
     APFS that is a clone: tens of GB in seconds and almost no extra disk, and the first
     `cargo build` recompiles only the workspace's own crates. The source is the sibling built most
-    recently that no cargo build is running in (it probes `target/*/.cargo-lock`);
-    `--seed-from BRANCH` picks one (also with `seed_builds` off), `--no-seed` starts cold. Clones
+    recently that no cargo build is running in (it probes `target/*/.cargo-lock`), and never a
+    Codex or `agy` worker's worktree (#315): its build output was made in a sandbox and would run
+    outside one, and Worktrunk runs git there. `--seed-from BRANCH` picks one (also with `seed_builds` off), `--no-seed` starts cold. Clones
     only work within one volume. Spawn prints which worktree it copied from (or why it didn't) on
     stderr and records it as `seeded_from`. It copies every ignored file, `.env` files included.
   - **Claude Code's own worktrees can go there too (optional).** With `WorktreeCreate` /
@@ -197,11 +198,16 @@ other and the orchestrator.
   word and the worker can't write its share folder or commit. **Worktree safety (#315).** Both
   Codex and `agy` workers can write their worktree's git dir. A redirected `commondir` can make
   Git run commands from a different config outside the sandbox. Before `resume`, `revive` or
-  `close --remove-worktree`, rex-agent checks the worktree's `.git` file against the recorded
-  repository, `commondir` against its common git dir and `gitdir` against the worktree's `.git`.
-  If it refuses, use `close NAME` without removal to stop the worker and inspect the files
-  without running Git there. These checks can't protect Git commands you run yourself or stop a
-  concurrent change after the check. `resume` writes the Codex config again, drops an `--add-dir` from an
+  `close --remove-worktree`, and before any git it runs in a worktree, rex-agent checks the
+  worktree's `.git` file against the recorded repository, `commondir` against its common git dir
+  and `gitdir` against the worktree's `.git`. `close --remove-worktree` then runs git with
+  `GIT_COMMON_DIR` set to the common dir it checked, so a `commondir` rewritten after the check
+  is ignored, and it refuses a repository with `extensions.worktreeConfig` set, where git also
+  reads the worker's `config.worktree`. If it refuses, use `close NAME` without removal to stop
+  the worker, inspect the files without running git in the worktree, and remove it yourself.
+  None of this protects git commands you run in a worker's worktree yourself: look at its work
+  from the main checkout (`git log <branch>`, `git diff main...<branch>`) or its pull request.
+  `resume` writes the Codex config again, drops an `--add-dir` from an
   older launch, and, on the daemon, leaves out `-a`, `-s`, `--approve-for-me` and `-c`
   sandbox/approval/permission keys: `codex resume --remote` quits on any of them ("Permission
   overrides are not supported when resuming a remote task"), and the thread keeps its approval
