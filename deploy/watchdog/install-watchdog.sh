@@ -14,8 +14,10 @@
 # what it remembers; watchdog.env stays.
 #
 # The job is dev.muster.watchdog (macOS) or muster-watchdog.timer (Linux).
-# MUSTER_LABEL_PREFIX and MUSTER_UNIT_PREFIX change `dev.muster` and `muster`, for a
-# second watchdog or a test in a scratch HOME.
+# MUSTER_LABEL_PREFIX and MUSTER_UNIT_PREFIX change `dev.muster` and `muster`. One HOME
+# has one watchdog: its script, state and log are per HOME, not per label. On macOS
+# MUSTER_LABEL_PREFIX serves a test in a scratch HOME; on Linux a scratch HOME can't be
+# tested this way, since the user's systemd reads units only from the real home.
 set -euo pipefail
 
 INTERVAL=300
