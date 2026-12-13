@@ -933,6 +933,33 @@ fn a_claim_of_the_next_ready_task_takes_the_top_one_by_priority_then_age() {
     });
 }
 
+/// A claim of the next ready task in any project reads past a page of candidates that aren't
+/// ready: each page reads each live status up to the page's end, not to its size (GitHub #102).
+#[test]
+fn a_claim_of_the_next_ready_task_in_any_project_reads_past_a_page_that_isnt_ready() {
+    run(|| async {
+        let Some((_server, store)) = setup().await else {
+            return;
+        };
+        // More than a page of candidates (`CANDIDATE_PAGE`, 50) first, every one deferred, so
+        // none is ready; then the one that is, behind them by priority.
+        for n in 0..60 {
+            let mut waiting = new_task(&format!("deferred {n}"));
+            waiting.priority = Priority::URGENT;
+            let id = create_with(&store, waiting).await;
+            defer_until(&store, &id, t0() + secs(3600)).await;
+        }
+        let ready = create(&store, "ready").await;
+        let got = fresh(
+            store
+                .claim(&at(A, t0()), next_ready(None, &[]), &granted)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(got.task, ready);
+    });
+}
+
 #[test]
 fn a_claim_of_the_next_ready_task_moves_on_past_one_lost_to_a_race() {
     run(|| async {

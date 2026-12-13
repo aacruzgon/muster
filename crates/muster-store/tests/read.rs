@@ -1520,7 +1520,8 @@ fn ready_orders_by_priority_then_age_and_applies_labels_limit_and_project() {
 }
 
 /// `ready` reads candidates a page at a time: the first pages hold only tasks that aren't
-/// ready, and the ones that are come after, across page boundaries, still in order.
+/// ready, and the ones that are come after, across page boundaries, still in order, in one
+/// project and across every project.
 #[test]
 fn ready_pages_past_candidates_that_are_not_ready() {
     run(|| async {
@@ -1560,6 +1561,20 @@ fn ready_pages_past_candidates_that_are_not_ready() {
         // A limit inside the first page that holds a ready task.
         let some = store.ready(&ready_in("big", &[], 5), now()).await.unwrap();
         assert_eq!(ids(&some), &want[..5]);
+        // Across every project too, where each page reads each live status up to the page's
+        // end, not to its size (GitHub #102).
+        let everywhere = store
+            .ready(
+                &ReadyQuery {
+                    project: None,
+                    labels: BTreeSet::new(),
+                    limit: limit(1000),
+                },
+                now(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ids(&everywhere), want);
     });
 }
 
