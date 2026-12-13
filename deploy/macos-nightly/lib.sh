@@ -14,6 +14,8 @@ BASE_VM="${MUSTER_BASE_VM:-muster-macos-base}"
 VM_PREFIX="muster-nightly-"
 VM_CPUS=4
 VM_MEMORY_MB=6144
+# The base VM's disk, which every clone inherits (README.md, The disk).
+VM_DISK_GB=100
 # The share's name: the guest sees it at /Volumes/My Shared Files/src.
 SHARE_NAME="src"
 
@@ -30,7 +32,7 @@ require_tools() {
 }
 
 # The P7 holds TART_HOME and STATE_DIR. If it isn't mounted, nothing runs, rather than fill the
-# internal disk with a 50 GB image.
+# internal disk with VM images.
 require_p7() {
   [[ -d "$TART_HOME" ]] || die "TART_HOME ($TART_HOME) doesn't exist: is the P7 mounted?"
   # Under launchd, macOS can refuse the disk while the same command works from a terminal.
