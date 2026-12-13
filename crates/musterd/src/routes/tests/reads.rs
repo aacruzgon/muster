@@ -129,9 +129,8 @@ async fn searches_across_every_project_past_the_cap_are_busy_but_one_project_is_
     let app = App::new();
     app.project().await;
     app.task("Calibrate the antenna").await;
-    // Every turn taken, as by two searches across every project still running (#151).
-    let gate = app.state.searches();
-    let (_one, _two) = (gate.across().await.unwrap(), gate.across().await.unwrap());
+    // The turn taken, as by a search across every project still running (#151).
+    let _running = app.state.searches().across().await.unwrap();
     let found = app.get("/search?q=antenna&project=uwb").await;
     found.expect(StatusCode::OK);
     assert_eq!(found.json()["hits"].as_array().unwrap().len(), 1);

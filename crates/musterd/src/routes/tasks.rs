@@ -25,8 +25,10 @@ const DEFAULT_LIMIT: NonZeroU32 = NonZeroU32::new(20).unwrap();
 const LIST_DEFAULT: NonZeroU32 = NonZeroU32::new(100).unwrap();
 const LIST_MAX: NonZeroU32 = NonZeroU32::new(500).unwrap();
 
-/// How many searches across every project `musterd` runs at once.
-const ACROSS_AT_ONCE: usize = 2;
+/// How many searches across every project `musterd` runs at once: one. At N4's scale each holds
+/// over 100 MiB until its deadline, and none answers within it (S7's), so a second would only
+/// double what `musterd` needs; at a smaller scale one answers in well under the wait.
+const ACROSS_AT_ONCE: usize = 1;
 /// How long a search across every project waits for its turn before it is answered busy: the
 /// store's own deadline for the search itself.
 const ACROSS_WAIT: Duration = muster_store::TRANSACTION_TIMEOUT;
@@ -34,9 +36,9 @@ const ACROSS_WAIT: Duration = muster_store::TRANSACTION_TIMEOUT;
 /// The cap on searches across every project at once (GitHub #151).
 ///
 /// Such a search holds what the store has sent of every project's hits until it answers or its
-/// deadline drops it, which at N4's scale is tens of MiB each: 8 at once took `musterd` to
-/// 580 MiB ([Operations](../../../../docs/operations.md#surrealdb-at-n4s-scale)). So at most
-/// [`ACROSS_AT_ONCE`] run, and another waits for a turn up to [`ACROSS_WAIT`], then is answered
+/// deadline drops it, which at N4's scale is over 100 MiB each: 8 at once took `musterd` to
+/// 580 MiB (docs/operations.md, "SurrealDB at N4's scale"). So at most
+/// [`ACROSS_AT_ONCE`] runs, and another waits for a turn up to [`ACROSS_WAIT`], then is answered
 /// busy (503, exit 5, with `Retry-After`). A search in one project is never held here: it costs
 /// `musterd` little.
 #[derive(Debug)]
