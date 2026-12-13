@@ -22,7 +22,7 @@ Start with the [overview](overview.md). The docs were first written as one desig
 | [Muster without Rex](without-rex.md) | A quick start on one machine, claiming and renewing by hand, `muster run`, Claude Code hooks, Codex, and what is lost without Rex |
 | [Multi-machine topology](topology.md) | The peer-check modes and their binds, this deployment's addresses and ports, what happens when something is down |
 | [Security](security.md) | Trust boundary, each peer-check mode's threat model, tokens, compressed bodies, SurrealDB credentials, data |
-| [Deployment and operations](operations.md) | Services, configuration, health, metrics, the doctor's checks and the health timer, install |
+| [Deployment and operations](operations.md) | Services, configuration, health, metrics, the doctor's checks, the health timer and the watchdog, install |
 | [Backup and recovery](backup-and-recovery.md) | Exports, the P7 copy, restore, drills, retention |
 | [Runbook](runbook.md) | Installing the P7 copy job, restoring onto the Mac or the PC, the restore drill log |
 | [Versioning and migrations](versioning.md) | SurrealDB upgrades, schema migrations, API compatibility |
@@ -50,7 +50,7 @@ Start with the [overview](overview.md). The docs were first written as one desig
 
 ## Phase 0 spikes
 
-Nine checks run against SurrealDB 4.0.1, systemd and Tailscale before any code, each with its commands and output: [P0.1](spikes/p0-1.md) to [P0.9](spikes/p0-9.md), listed with their verdicts in the [roadmap](roadmap.md#phase-0-spikes), and [Gate 0's load of the completed schema sketch](spikes/gate-0-schema.md). [Gate 1's latency measurement](spikes/gate-1-latency.md) checks N2 and N3 from the Mac and the PC at N4's scale.
+Nine checks run against SurrealDB 4.0.1, systemd and Tailscale before any code, each with its commands and output: [P0.1](spikes/p0-1.md) to [P0.9](spikes/p0-9.md), listed with their verdicts in the [roadmap](roadmap.md#phase-0-spikes), and [Gate 0's load of the completed schema sketch](spikes/gate-0-schema.md). [Gate 1's latency measurement](spikes/gate-1-latency.md) checks N2 and N3 from the Mac and the PC at N4's scale, and [`ready` across every project](spikes/ready-everywhere.md) finds where that query's time went and records the fix.
 
 ## Phase 4 spikes
 

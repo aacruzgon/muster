@@ -102,7 +102,7 @@ From the Mac on `lt19`, 1,000 calls after 50 warm-ups each, from 17:12 to 17:21,
 | `ready`, every project (20 tasks) | 12,642 bytes | 182.8 / **196.6** / 206.1 / 290.0 | 204.0 / **219.2** / 239.9 / 293.5 | 166.7 / 180.9 / 192.8 / 245.4 |
 
 - **The page size doesn't matter at this scale.** Ten tasks instead of twenty saved 5.4 KB and nothing measurable in time: 1.5 ms at the CLI's p95, the other way at the HTTP p95, and the same in `musterd`.
-- **`ready` across every project costs 181 ms in `musterd` at p95,** where the second run timed its query at 137.5 ms in SurrealDB. `READY_EVERYWHERE` still uses the `IN` form; that is [#102](https://github.com/aacruzgon/muster/issues/102).
+- **`ready` across every project costs 181 ms in `musterd` at p95,** where the second run timed its query at 137.5 ms in SurrealDB. `READY_EVERYWHERE` still uses the `IN` form; that is [#102](https://github.com/aacruzgon/muster/issues/102), [fixed later](ready-everywhere.md) by reading each status in the index's order.
 
 ### Write stalls, third run
 

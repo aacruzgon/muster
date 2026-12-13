@@ -4,6 +4,11 @@
 # fallback is started by hand, only while the PC is out of service.
 #
 #   bash deploy/install-mac.sh [--dry-run]
+#   bash deploy/install-mac.sh --watchdog [--dry-run] [--interval SECONDS] [--uninstall]
+#
+# --watchdog does none of the fallback steps below: it installs only the watchdog, which
+# runs `muster doctor` against the server from this Mac and tells you when it fails
+# (deploy/watchdog/install-watchdog.sh; docs/operations.md, "The watchdog"). No sudo.
 #
 # Run it as yourself from a checkout of the repository, after `cargo xtask deploy` has put
 # musterd in ~/.local/bin. It asks for sudo once, for /etc/muster/root.pass, the root
@@ -33,12 +38,17 @@ SURREAL_URL="https://github.com/surrealdb/surrealdb/releases/download/v$SURREAL_
 ALLOWED_PEERS='["alans-macbook-pro-1", "acruzdebian"]'
 LABELS="com.alancruz.muster-surreal com.alancruz.musterd"
 
+if [[ "${1:-}" == --watchdog ]]; then
+  shift
+  exec bash "$(dirname "${BASH_SOURCE[0]}")/watchdog/install-watchdog.sh" "$@"
+fi
+
 DRY_RUN=0
 case "${1:-}" in
   "") ;;
   --dry-run) DRY_RUN=1 ;;
   *)
-    echo "usage: bash $0 [--dry-run]" >&2
+    echo "usage: bash $0 [--dry-run] | --watchdog [...]" >&2
     exit 2
     ;;
 esac

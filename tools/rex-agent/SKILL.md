@@ -42,7 +42,7 @@ rex-agent spawn [--name N] [-w [--in-repo]] [--split] [--cwd DIR] [--role deep|b
 rex-agent spawn --task ID | --next [--project P] [--lease 15m] [opts] ["<extra>"]  # from a Muster task (see Muster)
 rex-agent models                                              # which model + effort for which work
 rex-agent spawn --agent codex [--codex-arg=ARG ...] [--model M] ... "<brief>"   # auto mode by default
-rex-agent spawn --agent agy [--agy-arg=--sandbox ...] [--model M] [--effort E] ... "<brief>"
+rex-agent spawn --agent agy [--agy-arg=ARG ...] [--model M] [--effort E] ... "<brief>"
 rex-agent wait [NAME...] [--any] [--timeout SECONDS] [--json] # default: every active worker
 rex-agent send NAME "<follow-up>" [--paste]
 rex-agent tell TARGET "<message>" [--from NAME] [--no-paste]  # worker, Claude/Agy session or Codex thread id
@@ -244,6 +244,24 @@ other and the orchestrator.
   `revive` writes the file again. An `agy` worker starts in `--mode auto` (as few prompts as it
   can) unless `--permission-mode` (mapped to `--mode`) or an `--agy-arg=--mode ...` picks
   another mode. Pass extra flags with `--agy-arg` (repeatable), `--model` and `--effort`.
+  - **What an `agy` worker may not write (#337):** in `--mode auto` its commands run in agy's
+    terminal sandbox, which writes only its workspace (its worktree and hooks folder), never its
+    run dir. But agy's own file tools aren't under that sandbox, and hooks in a workspace's
+    `.agents/` or `.agent/` run *outside* it when agy starts. So its settings file turns
+    Non-Workspace Access off, whatever the user's own setting (with it on, the file tools wrote
+    other workers' run dirs without asking, and got past a deny rule on the Mac by changing a
+    letter's case), allows writes to its share folder by a rule, trusts its worktree, hooks folder
+    and share folder, never its run dir, and denies `write_file` on its run dir (`meta.json`'s
+    launch, `first-launch.json`, `status.json`, `inbox.jsonl`, `muster.json`), on its hooks
+    folder's `.agents/` and `.agent/` (its `outbox.jsonl` stays writable) and on its worktree's
+    `.agents/` and `.agent/`. A file-tool write anywhere else outside the workspace asks first.
+    `spawn` and `resume` rebuild the hooks folder's `.agents/` and `.agent/` from scratch. On Linux
+    the sandbox can't deny a folder that doesn't exist yet, so `resume` and `revive` also refuse a
+    worker whose worktree's `.agents/` or `.agent/` changed since the spawn
+    (`agy_workspace_config` in `meta.json`): read the change, undo it, resume again.
+    `--agy-arg=--sandbox` changes none of this: the deny rules held with it in a live check of agy
+    1.5.30, and in `--mode auto` commands are sandboxed without it. A Codex worker's sandbox can't
+    write its run dir or its worktree's `.codex/`.
   - **Inbound (worker inbox):** mid-turn `tell`/`send` queues into `runs/<name>/inbox.jsonl`
     and is injected via `PreInvocation` (`userMessage`) or `Stop` (`continue`); idle delivery
     pastes into the pane. If the worker is blocked on a prompt, messages queue in `inbox.jsonl`.

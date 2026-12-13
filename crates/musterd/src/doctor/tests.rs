@@ -949,7 +949,7 @@ async fn machine_pressure_warns_on_a_sustained_strain_and_names_the_quiet_machin
     let failed = machine_pressure_check(Err(elapsed), time());
     assert_eq!(failed.level, CheckLevel::Fail);
     assert!(
-        failed.detail.contains("no answer within 2 s"),
+        failed.detail.contains("no answer within 1 s"),
         "{}",
         failed.detail
     );
