@@ -571,6 +571,119 @@ fn notices_older_than_their_retention_are_purged() {
     });
 }
 
+/// A page of `who`'s owed pushes after `after`, as (agent, number, tries).
+async fn owed_page<S: Store>(
+    store: &S,
+    who: &str,
+    after: u64,
+    limit: u32,
+) -> Vec<(String, u64, u32)> {
+    store
+        .pending_pushes(
+            &agent(who),
+            NoticeNumber::new(after),
+            NonZeroU32::new(limit).unwrap(),
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|p| (p.notice.agent.to_string(), p.notice.number.get(), p.tries))
+        .collect()
+}
+
+/// The recipients that owe a push, as (agent, first owed number).
+async fn owing_now<S: Store>(store: &S) -> Vec<(String, u64)> {
+    store
+        .owing_recipients()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|o| (o.agent.to_string(), o.first.get()))
+        .collect()
+}
+
+/// Each recipient's owed pushes are its own key range: an id that is a prefix of another's
+/// never reads the other's, the bound is exclusive, and numbers order as numbers, in the
+/// pages and in each recipient's first owed notice.
+#[test]
+fn a_recipients_owed_pushes_are_its_own_key_range() {
+    run(|| async {
+        let Some((_server, store)) = setup().await else {
+            return;
+        };
+        // `mac:w1` is a prefix of the next two ids, and `mac:w`, which has no target, of all.
+        let who = ["mac:w1", "mac:w10", "mac:w1-b", "mac:w"];
+        let rex: PushTarget = "rex".parse().unwrap();
+        for one in who {
+            seen(&store, one).await;
+        }
+        for one in &who[..3] {
+            let _ = fresh(
+                store
+                    .set_push(&ctx(one), Some(rex.clone()), &response)
+                    .await
+                    .unwrap(),
+            );
+        }
+        // Interleaved: w1 gets 1, 5, 9, 13; w10 2, 6, 10, 14; w1-b 3, 7, 11; w 4, 8, 12.
+        let notices: Vec<NewNotice> = (0..14_usize)
+            .map(|i| notice(who[i % 4], NoticeKind::Closed, "pj-1", &format!("s{i}")))
+            .collect();
+        let written = store.write_notices(notices).await.unwrap();
+        assert_eq!(numbers(&written), (1..=14).collect::<Vec<u64>>());
+        let settle = |one: &'static str, ns: &'static [u64]| {
+            let store = &store;
+            async move {
+                let ns: Vec<NoticeNumber> = ns.iter().copied().map(NoticeNumber::new).collect();
+                store
+                    .settle_pushes(&agent(one), &ns, PushSettled::Done)
+                    .await
+                    .unwrap();
+            }
+        };
+        let numbers_of = |one: &str, rows: Vec<(String, u64, u32)>| -> Vec<u64> {
+            assert!(rows.iter().all(|(owner, _, _)| owner == one), "{rows:?}");
+            rows.into_iter().map(|(_, n, _)| n).collect()
+        };
+        settle("mac:w1", &[1]).await;
+        assert_eq!(
+            owing_now(&store).await,
+            [
+                ("mac:w1".to_owned(), 5),
+                ("mac:w1-b".to_owned(), 3),
+                ("mac:w10".to_owned(), 2),
+            ]
+        );
+        // Each recipient's pages hold its own notices alone, in number order.
+        for (one, after, limit, want) in [
+            ("mac:w1", 0, 100, &[5, 9, 13][..]),
+            ("mac:w1-b", 0, 100, &[3, 7, 11]),
+            ("mac:w10", 0, 100, &[2, 6, 10, 14]),
+            ("mac:w", 0, 100, &[]),
+            // The bound is exclusive: just before the first owed notice reads it, it doesn't.
+            ("mac:w1", 4, 100, &[5, 9, 13]),
+            ("mac:w1", 5, 100, &[9, 13]),
+            ("mac:w1", 9, 1, &[13]),
+            ("mac:w1", 13, 100, &[]),
+            ("mac:w10", 9, 100, &[10, 14]),
+        ] {
+            let got = numbers_of(one, owed_page(&store, one, after, limit).await);
+            assert_eq!(got, want, "{one} after {after}");
+        }
+        // The first owed notice is the lowest by number, not by text: 9 before 13.
+        settle("mac:w1", &[5]).await;
+        settle("mac:w10", &[2, 6]).await;
+        assert_eq!(
+            owing_now(&store).await,
+            [
+                ("mac:w1".to_owned(), 9),
+                ("mac:w1-b".to_owned(), 3),
+                ("mac:w10".to_owned(), 10),
+            ]
+        );
+    });
+}
+
 #[test]
 fn a_push_is_owed_until_it_is_settled() {
     run(|| async {
@@ -579,45 +692,51 @@ fn a_push_is_owed_until_it_is_settled() {
         };
         seen(&store, "mac:w1").await;
         seen(&store, "mac:w2").await;
+        seen(&store, "mac:w3").await;
         let rex: PushTarget = "rex".parse().unwrap();
-        let _ = fresh(
-            store
-                .set_push(&ctx("mac:w1"), Some(rex), &response)
-                .await
-                .unwrap(),
-        );
+        for who in ["mac:w1", "mac:w3"] {
+            let _ = fresh(
+                store
+                    .set_push(&ctx(who), Some(rex.clone()), &response)
+                    .await
+                    .unwrap(),
+            );
+        }
         let written = store
             .write_notices(vec![
                 notice("mac:w1", NoticeKind::Closed, "pj-1", "a"),
                 notice("mac:w1", NoticeKind::Closed, "pj-1", "b"),
                 notice("mac:w2", NoticeKind::Closed, "pj-1", "c"),
                 notice("mac:w1", NoticeKind::Closed, "pj-1", "d"),
+                notice("mac:w3", NoticeKind::Closed, "pj-1", "e"),
             ])
             .await
             .unwrap();
-        assert_eq!(numbers(&written), [1, 2, 3, 4]);
-        let owed = |after: Option<(&'static str, u64)>, limit: u32| {
-            let store = &store;
-            async move {
-                store
-                    .pending_pushes(
-                        after.map(|(who, n)| (agent(who), NoticeNumber::new(n))),
-                        NonZeroU32::new(limit).unwrap(),
-                    )
-                    .await
-                    .unwrap()
-                    .into_iter()
-                    .map(|p| (p.notice.agent.to_string(), p.notice.number.get(), p.tries))
-                    .collect::<Vec<_>>()
-            }
-        };
+        assert_eq!(numbers(&written), [1, 2, 3, 4, 5]);
         let w1 = |n: u64, tries: u32| ("mac:w1".to_owned(), n, tries);
-        // Only the notices of an agent with a push target are owed one; w2 has none.
-        assert_eq!(owed(None, 100).await, [w1(1, 0), w1(2, 0), w1(4, 0)]);
-        // A page at a time, in key order, after the last one read.
-        assert_eq!(owed(None, 2).await, [w1(1, 0), w1(2, 0)]);
-        assert_eq!(owed(Some(("mac:w1", 2)), 2).await, [w1(4, 0)]);
-        assert_eq!(owed(Some(("mac:w1", 4)), 2).await, []);
+        let w3 = |n: u64, tries: u32| ("mac:w3".to_owned(), n, tries);
+        // Only the notices of an agent with a push target are owed one; w2 has none. Each
+        // recipient that owes one is listed once, in id order, with its first owed notice.
+        assert_eq!(
+            owing_now(&store).await,
+            [("mac:w1".to_owned(), 1), ("mac:w3".to_owned(), 5)]
+        );
+        assert_eq!(
+            owed_page(&store, "mac:w1", 0, 100).await,
+            [w1(1, 0), w1(2, 0), w1(4, 0)]
+        );
+        assert_eq!(owed_page(&store, "mac:w2", 0, 100).await, []);
+        assert_eq!(owed_page(&store, "mac:w3", 0, 100).await, [w3(5, 0)]);
+        // A page at a time, in number order, after the last one read, and never another
+        // recipient's: w3's follows w1's in key order, but not in w1's pages.
+        assert_eq!(
+            owed_page(&store, "mac:w1", 0, 2).await,
+            [w1(1, 0), w1(2, 0)]
+        );
+        assert_eq!(owed_page(&store, "mac:w1", 2, 2).await, [w1(4, 0)]);
+        assert_eq!(owed_page(&store, "mac:w1", 4, 2).await, []);
+        // Past every number a notice can have is an empty page, not an error.
+        assert_eq!(owed_page(&store, "mac:w1", u64::MAX, 2).await, []);
         let settle = |who: &'static str, ns: &'static [u64], settled: PushSettled| {
             let store = &store;
             async move {
@@ -629,15 +748,21 @@ fn a_push_is_owed_until_it_is_settled() {
             }
         };
         settle("mac:w1", &[1, 2], PushSettled::Failed).await;
-        assert_eq!(owed(None, 100).await, [w1(1, 1), w1(2, 1), w1(4, 0)]);
+        assert_eq!(
+            owed_page(&store, "mac:w1", 0, 100).await,
+            [w1(1, 1), w1(2, 1), w1(4, 0)]
+        );
         settle("mac:w1", &[1], PushSettled::Done).await;
         let gave_up = t0() + SignedDuration::from_hours(1);
         settle("mac:w1", &[2], PushSettled::GaveUp(gave_up)).await;
-        assert_eq!(owed(None, 100).await, [w1(4, 0)]);
+        assert_eq!(owed_page(&store, "mac:w1", 0, 100).await, [w1(4, 0)]);
         // A notice no longer owed, one never owed and one that doesn't exist are passed over.
         settle("mac:w1", &[1, 2, 99], PushSettled::Failed).await;
         settle("mac:w2", &[3], PushSettled::GaveUp(gave_up)).await;
-        assert_eq!(owed(None, 100).await, [w1(4, 0)]);
+        assert_eq!(owed_page(&store, "mac:w1", 0, 100).await, [w1(4, 0)]);
+        // A recipient whose owed pushes are all settled owes none.
+        settle("mac:w3", &[5], PushSettled::Done).await;
+        assert_eq!(owing_now(&store).await, [("mac:w1".to_owned(), 4)]);
         let backlog = store.push_backlog(gave_up).await.unwrap();
         assert_eq!(
             backlog,
