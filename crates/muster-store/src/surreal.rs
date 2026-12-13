@@ -57,7 +57,7 @@ use tokio::time::{Instant, timeout, timeout_at};
 
 use crate::{
     AgentReport, ArchivableEvents, BlockRequest, ChangeSet, ClaimGranted, ClaimRequest,
-    CloseRequest, DatabaseStatus, EditGuard, ExpiredLease, ExportSnapshot, NewNote, NewTask,
+    CloseRequest, DatabaseStatus, EditGuard, ExpiredLease, ExportPages, NewNote, NewTask,
     ReadyQuery, Renewed, Respond, SearchHit, Store, StoreError, StoreResult, TaskFilter, TaskPatch,
     TaskSnapshot, UnreadInbox, WriteContext, Written, archive, claim, export, feed, lifecycle,
     machine, meta, notice, read, request, write,
@@ -73,6 +73,13 @@ pub const SERVER_MACHINE: &str = "musterd";
 /// retries and reads included (docs/concurrency.md, "Every store call has a deadline"): under
 /// the CLI's 2.5-second attempt, far above a healthy transaction.
 pub const TRANSACTION_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How long an export may hold its read-only snapshot open, from its `begin` to its last
+/// page (docs/concurrency.md, "Every store call has a deadline"): each of its pages is still
+/// one read within [`ConnectOptions::transaction_timeout`]. It is under
+/// [`SessionPolicy::renew_before`]'s default, so the session an export begins on, which has at
+/// least that long left, outlives it. At N4's scale an export takes about two minutes.
+pub const EXPORT_TIMEOUT: Duration = Duration::from_mins(5);
 
 // ---------------------------------------------------------------------------------------------
 // Options
@@ -870,6 +877,23 @@ impl Tx {
         Ok(q.await?.check()?)
     }
 
+    /// `work` on this transaction, or [`TransactionTimedOut`] if it takes longer than
+    /// `bound`: a page of a long read ([`SurrealStore::read_snapshot`]). On a timeout the
+    /// transaction is cancelled ([`abandon`]), so nothing more runs on it.
+    pub(crate) async fn within<T>(
+        &self,
+        bound: Duration,
+        work: impl Future<Output = Result<T, Fail>>,
+    ) -> Result<T, Fail> {
+        if let Ok(result) = timeout(bound, work).await {
+            result
+        } else {
+            tracing::warn!(after = ?bound, "a page of a long read ran out of time; cancelling it");
+            abandon(Arc::clone(&self.slot), bound);
+            Err(timed_out(bound))
+        }
+    }
+
     /// The server's version, as its `version` RPC reports it (`4.0.1`): SurrealQL has no
     /// function for it. Asked on the transaction's own session, so [`Store::status`] reads it
     /// beside the schema version, under the call's one deadline.
@@ -1637,6 +1661,41 @@ impl SurrealStore {
         self.transact(Access::ReadOnly, body).await
     }
 
+    /// Runs `body` on one `BEGIN READ ONLY` transaction held for up to `whole`, for a read
+    /// too large for one call's deadline: the export. Its `begin` is bounded and retried as
+    /// any call's (a refused or expired token opens a new session), but `body` runs once,
+    /// never retried, since it may already have handed out what it read. Each statement
+    /// `body` runs must be bounded by [`ConnectOptions::transaction_timeout`] itself, with
+    /// [`Tx::within`] (the `bound` it is given), so that a SurrealDB that stops answering
+    /// ends the read within that. Past `whole`, the transaction is cancelled and the read
+    /// ends in [`StoreError::Unavailable`].
+    pub(crate) async fn read_snapshot<T, F, Fut>(&self, whole: Duration, body: F) -> StoreResult<T>
+    where
+        F: FnOnce(Tx, Duration) -> Fut,
+        Fut: Future<Output = Step<T>>,
+    {
+        let deadline = self.deadline();
+        let mut retries = Retries::new(self.shared.options.retry);
+        let tx = loop {
+            let session = self.session(deadline).await?;
+            match deadline.bound(session.conn.begin(Access::ReadOnly)).await {
+                Ok(tx) => break tx,
+                Err(e) => retries.after(self, session.generation, e, deadline).await?,
+            }
+        };
+        let bound = deadline.after;
+        let slot = Arc::clone(&tx.slot);
+        if let Ok((tx, result)) = timeout(whole, body(tx, bound)).await {
+            // A cancel that gets no answer is the server's to clean up.
+            let _ = timeout(bound, cancel(tx)).await;
+            result.map_err(fail_to_store)
+        } else {
+            tracing::warn!(after = ?whole, "a long read ran out of time; cancelling it");
+            abandon(slot, bound);
+            Err(fail_to_store(timed_out(whole)))
+        }
+    }
+
     /// Runs one idempotent write (docs/concurrency.md, "Idempotency is stored with the
     /// write"). In one transaction it reads `request:[agent, key]` first: a repeat with the
     /// same hash returns [`Written::Replayed`] and writes nothing, and a different hash is
@@ -1790,8 +1849,8 @@ impl Store for SurrealStore {
         crate::telemetry::observe("show", read::show(self, id)).await
     }
 
-    async fn export(&self) -> StoreResult<ExportSnapshot> {
-        export::export(self).await
+    fn export(&self, page: NonZeroU32) -> ExportPages {
+        export::export(self, page)
     }
 
     async fn archivable_events(

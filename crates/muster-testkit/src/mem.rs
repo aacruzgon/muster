@@ -68,8 +68,8 @@ use muster_core::{
 };
 use muster_store::{
     AgentReport, AgentScope, ArchivableEvents, BlockRequest, ChangeSet, ClaimGranted, ClaimRequest,
-    ClaimTarget, CloseRequest, DatabaseStatus, EditGuard, ExpiredLease, ExportSnapshot, Inbox,
-    InboxQuery, Missing, NewNote, NewTask, Owing, PendingPush, PushBacklog, PushSettled,
+    ClaimTarget, CloseRequest, DatabaseStatus, EditGuard, ExpiredLease, ExportPage, ExportPages,
+    Inbox, InboxQuery, Missing, NewNote, NewTask, Owing, PendingPush, PushBacklog, PushSettled,
     ReadyQuery, Renewed, Respond, SchemaVersion, SearchHit, Store, StoreError, StoreResult,
     StoredResponse, TaskFilter, TaskPatch, TaskSnapshot, UNREAD_COUNTED, UnreadInbox, WriteContext,
     Written, event_archive_cutoff,
@@ -1423,27 +1423,49 @@ impl Store for MemStore {
         })
     }
 
-    async fn export(&self) -> StoreResult<ExportSnapshot> {
-        // One lock: every project, task, edge and note in one snapshot.
+    fn export(&self, page: NonZeroU32) -> ExportPages {
+        // One lock: every project, task, edge and note in one snapshot, cut into pages as
+        // the SurrealDB store's are. A bad record ends the export, as there.
         let st = self.lock();
-        let projects = st.projects.values().cloned().collect();
-        let tasks = st
-            .tasks
-            .keys()
-            .map(|id| st.read_task(id).cloned())
-            .collect::<StoreResult<Vec<_>>>()?;
+        let size = usize::try_from(page.get()).unwrap_or(usize::MAX);
+        let mut pages = vec![Ok(ExportPage::Projects(
+            st.projects.values().cloned().collect(),
+        ))];
+        let mut tasks = Vec::new();
+        for id in st.tasks.keys() {
+            match st.read_task(id) {
+                Ok(task) => tasks.push(task.clone()),
+                Err(e) => {
+                    pages.extend(
+                        tasks
+                            .chunks(size)
+                            .map(|c| Ok(ExportPage::Tasks(c.to_vec()))),
+                    );
+                    pages.push(Err(e));
+                    return ExportPages::ready(pages);
+                }
+            }
+        }
+        pages.extend(
+            tasks
+                .chunks(size)
+                .map(|c| Ok(ExportPage::Tasks(c.to_vec()))),
+        );
         let mut links = st.links.clone();
         links.sort_by(|a, b| (a.kind(), a.from(), a.to()).cmp(&(b.kind(), b.from(), b.to())));
+        for kind in links.chunk_by(|a, b| a.kind() == b.kind()) {
+            pages.extend(kind.chunks(size).map(|c| Ok(ExportPage::Links(c.to_vec()))));
+        }
         let mut stored_notes: Vec<&StoredNote> = st.notes.iter().collect();
         stored_notes
             .sort_by(|a, b| (&a.note.task, a.place, a.seq).cmp(&(&b.note.task, b.place, b.seq)));
-        let notes = stored_notes.into_iter().map(|n| n.note.clone()).collect();
-        Ok(ExportSnapshot {
-            projects,
-            tasks,
-            links,
-            notes,
-        })
+        let notes: Vec<Note> = stored_notes.into_iter().map(|n| n.note.clone()).collect();
+        pages.extend(
+            notes
+                .chunks(size)
+                .map(|c| Ok(ExportPage::Notes(c.to_vec()))),
+        );
+        ExportPages::ready(pages)
     }
 
     async fn archivable_events(
