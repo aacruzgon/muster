@@ -562,10 +562,15 @@ async fn a_starting_socket_refuses_migrate_and_answers_starting_until_ready() {
             "{error}"
         );
         assert_eq!(error.exit_code(), ExitCode::BadInput);
-        assert!(
-            error.to_string().contains("stop `musterd` first"),
-            "{error}"
-        );
+        let message = error.to_string();
+        // It says which `musterd`, and where a scratch server's way is written.
+        for part in [
+            "stop `musterd` first",
+            path.to_str().unwrap(),
+            "docs/testing.md, \"A scratch server by hand\"",
+        ] {
+            assert!(message.contains(part), "{message}");
+        }
     }
 
     // Socket commands are answered "starting" (exit 6) without mutating tokens.

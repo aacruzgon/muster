@@ -136,10 +136,10 @@ Anything by hand against a real server (a measurement, trying a migration) runs 
 A direct admin command (`migrate`, `expire-all --direct`, `archive-events --direct`) refuses while a server is in any of three runtime directories: `$XDG_RUNTIME_DIR`, `/run/user/<uid>` and `~/.local/run` ([Administration](cli-and-api.md#administration)). The live `musterd` keeps its socket in `/run/user/<uid>`, so a scratch `migrate` answers, with exit 1:
 
 ```text
-musterd: the admin socket lock for /run/user/1000/musterd/admin.sock is held: stop `musterd` first or wait for the other admin command to finish
+musterd: the admin socket lock for /run/user/1000/musterd/admin.sock is held: stop `musterd` first, the one that answers on that socket, or wait for the other admin command to finish; for a scratch server, leave that `musterd` running and see docs/testing.md, "A scratch server by hand"
 ```
 
-The `musterd` it means there is the live one. An `XDG_RUNTIME_DIR` of your own doesn't lift the refusal, because `/run/user/<uid>` is still looked at. **Never work around the guard:** don't stop the live server, don't touch its socket or lock file, and don't apply the migrations yourself with `surreal sql` or `surreal import`. Give the scratch `musterd` and its admin commands a `HOME` and an `XDG_RUNTIME_DIR` of their own, and run `migrate` in a unit that sees an empty `/run/user/<uid>`:
+The `musterd` that answers on that socket is the live one. An `XDG_RUNTIME_DIR` of your own doesn't lift the refusal, because `/run/user/<uid>` is still looked at. **Never work around the guard:** don't stop the live server, don't touch its socket or lock file, and don't apply the migrations yourself with `surreal sql` or `surreal import`. Give the scratch `musterd` and its admin commands a `HOME` and an `XDG_RUNTIME_DIR` of their own, and run `migrate` in a unit that sees an empty `/run/user/<uid>`:
 
 ```sh
 name=<your-name>
