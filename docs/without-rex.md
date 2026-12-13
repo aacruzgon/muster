@@ -117,9 +117,9 @@ For the inbox, so that the session's notices reach it on every prompt, add the r
 
 ## Codex without Rex
 
-Codex's sandbox usually has no network, so a Codex agent can't run `muster` itself, and without Rex there is no watcher to act for it ([rex-agent integration](rex-agent-integration.md#spawning-from-a-task)). It needs one of two things:
+Codex's read-only sandbox has no network, and its workspace-write sandbox has it only with `sandbox_workspace_write.network_access = true`; a Codex session on the app-server daemon (`codex --remote`) also runs its commands with the daemon's environment, not the `MUSTER_*` variables of the terminal it was started from. Without Rex there is no watcher to act for it ([rex-agent integration](rex-agent-integration.md#spawning-from-a-task)), so it needs one of two things:
 
-- **Network access to the server**, from a sandbox policy that allows it. Then it runs `muster` like any agent, with the `MUSTER_*` variables set.
+- **Network access to the server**, from a sandbox policy that allows it, and the `MUSTER_*` variables in its commands' environment (in-process they are the terminal's; on the daemon, `[shell_environment_policy.set]` in the project's `.codex/config.toml`, mode 600, gives them). Then it runs `muster` like any agent.
 - **A wrapper that acts for it**, outside the sandbox. `muster run` is one: it claims, renews and records the exit for the command, and Codex's `--output-last-message` can write the last message into the report file:
 
   ```sh

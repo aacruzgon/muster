@@ -96,7 +96,7 @@ An agent that `rex-agent` didn't start can have its notices added to its context
 
 Each prompt then starts with whatever arrived since the last one, and the read position moves past it. Claude Code adds the output only when the hook exits 0, and reads it as plain text, which `muster inbox`'s lines are; output over 10,000 characters is saved to a file and replaced by its path and a preview, which 100 one-line notices stay under. `|| true` matters: a `UserPromptSubmit` hook that exits 2 rejects the prompt, and exit 2 is `muster`'s "not found"; any other non-zero exit (6, an unreachable server) is a non-blocking error that adds nothing. Leave out `--wait`: a `UserPromptSubmit` hook holds the prompt until it finishes, and a command hook there times out after 30 seconds by default, its output discarded (a `SessionStart` command hook's default is 600 seconds).
 
-**Codex workers** have no network inside their sandbox, so they can't run `muster inbox`. Their watcher, outside the sandbox (R3), fetches the inbox for them and relays it (R5). Claude workers that `rex-agent` starts get the recipe above from `rex-agent`'s own hooks, so they need no settings of their own ([rex-agent integration](rex-agent-integration.md#notifications)).
+**Codex workers** have no hooks to run `muster inbox` on a prompt, and one in a read-only sandbox has no network to run it with. Their watcher, outside the sandbox (R3), fetches the inbox for them and relays it (R5). Claude workers that `rex-agent` starts get the recipe above from `rex-agent`'s own hooks, so they need no settings of their own ([rex-agent integration](rex-agent-integration.md#notifications)).
 
 ## Push adapters
 

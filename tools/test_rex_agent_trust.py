@@ -1024,7 +1024,10 @@ class AgyRunFolderTest(Base):
         self.assertIs(got["allowNonWorkspaceAccess"], False)
         self.assertEqual(got["permissions"]["deny"][0], "command(rm -rf *)")
         self.assertIn("write_file(%s)" % d, got["permissions"]["deny"])
-        self.assertEqual(got["permissions"]["allow"], ["command(gh)"])
+        # The user's own allow rules first, then the Muster CLI's (#326).
+        self.assertEqual(got["permissions"]["allow"],
+                         ["command(gh)"] + ["command(%s)" % c
+                                            for c in self.ra.AGY_ALLOWED_COMMANDS])
 
     def test_spawn_and_resume_rebuild_the_hooks_folders_agy_config(self):
         # The hooks folder is a workspace root its worker writes, and agy ran the hooks of its

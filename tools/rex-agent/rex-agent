@@ -286,6 +286,28 @@ Work in as few steps as you can. Make independent reads, searches and checks as 
 tool calls in one turn. Run tests narrowly first and the full suite once the change is in \
 place."""
 
+# Added to a Claude worker's system prompt when it holds a Muster task (#326): with Claude
+# Code's sandbox on, only a plain `muster ...` command runs outside it (worker_settings).
+CLAUDE_MUSTER_PROMPT = """\
+Muster: run each `muster` command as one plain command, the subcommand first and options after \
+it, with any text as an argument rather than on standard input (`muster note "$MUSTER_TASK" \
+--kind progress --body "<text>"`, `muster close "$MUSTER_TASK" --report "<report>"`, `muster \
+show "$MUSTER_TASK" --json`): if Claude Code's sandbox is on, only such a command runs outside it \
+and reaches the server; a pipe or a heredoc stays inside, and so does `muster run`."""
+
+# Added to an agy worker's system prompt when it holds a Muster task (#326): agy's terminal
+# sandbox has no network and hides ~/.config, where the CLI's config and machine token are, so
+# `muster` runs outside it; the worker's settings allow its calls to musterd (MUSTER_UNSANDBOXED).
+# A pipe or heredoc isn't a plain `muster` command: its text goes in as an argument.
+AGY_MUSTER_PROMPT = """\
+You hold Muster task {task}: `MUSTER_AGENT`, `MUSTER_TASK` and `MUSTER_TOKEN` are set, so your \
+own `muster` commands on {task} act as its holder. Your terminal sandbox has no network, so run \
+every `muster` command with run_command's BypassSandbox set to true, as one plain command with \
+the subcommand first, options after it and any text as an argument, never through a pipe or a \
+heredoc (`muster run` is never allowed): `muster note "$MUSTER_TASK" --kind \
+progress --body "<text>"`, `muster close "$MUSTER_TASK" --report "<report>"`, `muster block \
+"$MUSTER_TASK" --on person --reason "<why>"`."""
+
 CODEX_PROMPT = """\
 You are a worker agent started by an orchestrating agent through rex-agent, running in \
 your own Rex pane. Work on the task autonomously; ask a question only if you are truly \
@@ -299,10 +321,20 @@ the orchestrator passes it on. For anything large (logs, data, patches), write i
 rename the Rex session: it belongs to the orchestrator (you run as a tab in it).{worktree} \
 Read the task file and carry it out."""
 
-# Added to a Codex worker's first prompt when it holds a Muster task (R3): its sandbox usually
-# has no network, so its watcher, outside the sandbox, acts on the task from its final message.
+# Added to a Codex worker's first prompt when it holds a Muster task and its commands reach
+# Muster (#326): the network is on in its sandbox, and its worktree's .codex/config.toml gives
+# the daemon's thread its claim (codex_extra_roots), or it runs in-process with the TUI's env.
+CODEX_MUSTER_DIRECT = """\
+You hold Muster task {task}: `MUSTER_AGENT`, `MUSTER_TASK` and `MUSTER_TOKEN` are set in your \
+shell and your sandbox reaches the server, so run `muster` yourself, as the task says: your own \
+`muster show`, `note`, `inbox`, `close` and `block` on {task} act as its holder, and rex-agent \
+renews the claim for you. Your final message of each turn is also added to the task as a report \
+note."""
+
+# Added instead when its commands can't reach Muster (R3; codex_muster_fallback says why): its
+# watcher, outside the sandbox, acts on the task from its final message.
 CODEX_MUSTER_PROMPT = """\
-You hold Muster task {task}, but your sandbox may not reach Muster, so rex-agent acts on it \
+You hold Muster task {task}, but {why}, so rex-agent acts on it \
 for you from your final message. To close the task once its acceptance criteria pass, make the \
 first line of your final message exactly `DONE` and put your report below it, unless the \
 repository's own rules (its AGENTS.md) say to leave the task open: then don't write `DONE`. To block it on a \
@@ -373,10 +405,21 @@ def run_dir(name):
     return os.path.join(RUNS, name)
 
 
-def write_atomic(path, text):
+def write_atomic(path, text, mode=None):
+    """Replace PATH with TEXT; MODE (such as 0o600) is the file's from its creation, so a secret
+    is never readable by others, even for a moment."""
     tmp = "%s.tmp.%d" % (path, os.getpid())
-    with open(tmp, "w") as f:
-        f.write(text)
+    if mode is None:
+        with open(tmp, "w") as f:
+            f.write(text)
+    else:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode), "w") as f:
+            f.write(text)
+        os.chmod(tmp, mode)
     os.replace(tmp, path)
 
 
@@ -1046,7 +1089,8 @@ def seed_build(repo, wt, branch, source_branch=None):
     build output into it with Worktrunk (`wt step copy-ignored`). On APFS the copy is
     a clone: tens of GB in seconds and almost no extra disk until files change. A
     clone only works within one volume, so the source must be on the new worktree's
-    volume; a sibling that is mid-build is skipped, and so is a Codex or agy worker's.
+    volume; a sibling that is mid-build is skipped, and so is a Codex or agy worker's, and any
+    with rex-agent's .codex/config.toml.
     Returns (source path or None, note)."""
     wtbin = shutil.which("wt")
     if not wtbin:
@@ -1086,6 +1130,11 @@ def seed_build(repo, wt, branch, source_branch=None):
         # config; and its build output (test binaries, proc-macro libraries) would run
         # unsandboxed in the new worktree.
         if (worktree_worker(path) or {}).get("agent") in SANDBOXED_AGENTS:
+            continue
+        # Nor from any worktree with rex-agent's .codex/config.toml, even once its run is gone:
+        # the file is git-ignored, so `copy-ignored` would copy it, and it holds a Codex
+        # worker's claim token and roots (#326).
+        if codex_config_is_ours(path):
             continue
         try:
             check_git_cwd(path)
@@ -2627,6 +2676,8 @@ def _spawn(a, session, name, d, task, cwd, agent, label, acct, acct_env, model, 
         else:
             orch_line = "your final message of every turn is your report."
         prompt += "\n\n" + MESSAGING_PROMPT.format(orch_line=orch_line, share=share_text)
+        if claim:
+            prompt += "\n\n" + CLAUDE_MUSTER_PROMPT
         settings = worker_settings()
         cmd = ["claude", "-n", name]
         if share:
@@ -2664,6 +2715,8 @@ def _spawn(a, session, name, d, task, cwd, agent, label, acct, acct_env, model, 
                                               share=share_text)
         if meta.get("branch"):
             agy_prompt += "\n\n" + worktree_prompt(meta["branch"], audit)
+        if claim:
+            agy_prompt += "\n\n" + AGY_MUSTER_PROMPT.format(task=claim["task"])
         write_atomic(os.path.join(d, "system-prompt.md"), agy_prompt + "\n")
         hooks_dir = write_agy_hooks(name, pin_home=bool(acct_env))
         meta["agy_hooks_dir"] = hooks_dir
@@ -2688,8 +2741,6 @@ def _spawn(a, session, name, d, task, cwd, agent, label, acct, acct_env, model, 
         orch = ("the orchestrator, the %s session named %s," % (orch_kind, orch_name)) if pushing \
             else "the orchestrator"
         text = CODEX_PROMPT.format(orch=orch, share=share_text, worktree=wt_note)
-        if claim:
-            text += "\n\n" + CODEX_MUSTER_PROMPT.format(task=claim["task"])
         # The run dir leads the first prompt: the watcher finds this worker's thread by it.
         text = "Your task is in %s.\n\n%s" % (task_file, text)
         cmd = [shutil.which("codex"), "-C", cwd]
@@ -2698,6 +2749,11 @@ def _spawn(a, session, name, d, task, cwd, agent, label, acct, acct_env, model, 
         cmd += codex_default_args(cargs)
         read_only = codex_read_only(cargs)
         roots_ok = codex_extra_roots(d, meta, cargs)
+        if claim:
+            why = codex_muster_fallback(cmd[1:] + cargs, roots_ok)
+            meta["muster_fallback"] = why
+            text += "\n\n" + (CODEX_MUSTER_PROMPT.format(task=claim["task"], why=why) if why
+                               else CODEX_MUSTER_DIRECT.format(task=claim["task"]))
         if share and not read_only and not roots_ok and not codex_is_remote(cmd):
             # Codex quits on --add-dir in a read-only sandbox ("Error adding directories"), and
             # 0.177 refuses it with --remote: there the worktree's .codex/config.toml adds it.
@@ -3113,6 +3169,26 @@ def agy_mode_args(permission_mode, agy_args):
     return ["--mode", "auto"]
 
 
+# The Muster CLI's subcommands a worker may run outside its sandbox (#326): those that only
+# call musterd. Never `muster run`, which runs a program of the caller's choosing: under
+# `muster *`, `muster run --task T -- CMD` ran CMD outside Claude Code's sandbox. Nor `import`
+# (it reads any file it is given), `export`, `project`, `host`, `doctor` or `schema`, which a
+# worker has no need of. One rule per subcommand, so the subcommand comes first and options
+# after it: `muster show ID --json`.
+MUSTER_UNSANDBOXED = ("ready", "show", "list", "search", "graph", "agents", "status", "create",
+                      "edit", "link", "unlink", "claim", "renew", "release", "close", "block",
+                      "unblock", "reopen", "defer", "note", "watch", "inbox", "push")
+
+# Commands an agy worker may run without a prompt, outside its terminal sandbox too: the Muster
+# CLI's calls to its server, which its sandbox can't reach (#326). An agy rule `command(X)`
+# matches a command whose first words are X, with any arguments after them, and never a pipe,
+# `&&`, `;` or `$(...)` (measured with agy 2026-12-12): `command(muster show)` allows `muster
+# show ID --json`; `command(muster *)` matched nothing, not even `muster status`. A pipe into
+# `muster` doesn't match, so the worker's prompt has it give text as an argument
+# (AGY_MUSTER_PROMPT).
+AGY_ALLOWED_COMMANDS = tuple("muster " + c for c in MUSTER_UNSANDBOXED)
+
+
 # Folders in an agy workspace whose files agy loads when it starts: hooks.json among them, whose
 # hooks agy 1.5.30 ran outside its terminal sandbox, and the plugins that can bring more (#337).
 # agy reads the singular `.agent/` as it reads `.agents/`.
@@ -3186,13 +3262,15 @@ def agy_worker_settings(d, cwd, hooks_dir, share):
                               denied=agy_denied_writes(d, cwd, hooks_dir), non_workspace=False)
 
 
-def write_agy_settings(d, folders, read_only=(), writable=(), denied=(), non_workspace=None):
+def write_agy_settings(d, folders, read_only=(), writable=(), denied=(), non_workspace=None,
+                       commands=AGY_ALLOWED_COMMANDS):
     """Per-session `--settings` file trusting the worker's own folders alongside existing ones,
     allowing reads of `read_only`, such as its worktree's git files (git_paths): an agy worker
     in --mode auto otherwise stops at "Allow access to this file? Read: <worktree>/.git" on its
     first git command; and writes to `writable` (git_write_paths), without which its sandbox
-    fails a commit with "Operation not permitted" on the index lock. Writes to `denied` are
-    refused (agy_denied_writes), by its file tools and its terminal sandbox alike. The user's own
+    fails a commit with "Operation not permitted" on the index lock; and `commands`, run
+    without a prompt (AGY_ALLOWED_COMMANDS). Writes to `denied` are refused
+    (agy_denied_writes), by its file tools and its terminal sandbox alike. The user's own
     permissions are kept: this file's lists replace theirs. `non_workspace`, when not None, sets
     allowNonWorkspaceAccess (the file tools' writes outside the workspace without asking)."""
     user_cfg = read_json(os.path.expanduser("~/.gemini/antigravity-cli/settings.json"), {}) or {}
@@ -3214,6 +3292,9 @@ def write_agy_settings(d, folders, read_only=(), writable=(), denied=(), non_wor
                 rule = "%s(%s)" % (kind, p)
                 if p and rule not in allow:
                     allow.append(rule)
+    for c in commands:
+        if "command(%s)" % c not in allow:
+            allow.append("command(%s)" % c)
     deny = list(perms.get("deny") or [])
     for path in denied:
         for p in (path, os.path.realpath(path)):
@@ -3823,7 +3904,19 @@ def worker_settings():
                       **({"StopFailure": [hook("stop-failure")]} if claude_has_stop_failure() else {})},
             # Messages from the orchestrator and peers go straight in, never held behind an
             # approval dialog.
-            "crossSessionInbound": "accept"}
+            "crossSessionInbound": "accept",
+            # Where the user turns on Claude Code's sandbox, the Muster CLI runs outside it, under
+            # the session's permission mode as before (#326): it connects to musterd directly and
+            # never through a proxy, which keeps the machine token off one, and the sandbox lets
+            # only its proxy out. Only a plain `muster <subcommand> ...` command, and never
+            # `muster run` (MUSTER_UNSANDBOXED): a pipe stays sandboxed.
+            # Nothing else changes: this list is added to the user's own, and turns no sandbox on.
+            "sandbox": {"excludedCommands": list(CLAUDE_UNSANDBOXED)}}
+
+
+# Claude Code's `excludedCommands` patterns: `X *` matches X with or without arguments, and only
+# the matching part of a compound command (`;`, `&&`, a pipe, `$(...)`) leaves the sandbox.
+CLAUDE_UNSANDBOXED = tuple("muster %s *" % c for c in MUSTER_UNSANDBOXED)
 
 
 # A worker may run one subagent at a time (the user allowed it on 2026-11-23, after an auditor
@@ -4445,10 +4538,81 @@ def codex_extra_roots(d, meta, cargs):
             "# Its share folder and what `git commit` writes outside the worktree.\n"
             "[sandbox_workspace_write]\nwritable_roots = [%s]\nnetwork_access = %s\n"
             % (meta.get("name") or "", ", ".join(json.dumps(r) for r in roots), net))
+    env = codex_worker_env(d, meta)
+    if env:
+        body += ("\n# The settings rex-agent gives the worker, which the app server's commands don't "
+                 "get from its TUI:\n# its Muster claim (the token too: this file is mode 600), "
+                 "identity, run and PATH.\n[shell_environment_policy.set]\n"
+                 + "".join("%s = %s\n" % (k, json.dumps(v)) for k, v in sorted(env.items())))
     os.makedirs(dot, exist_ok=True)
     write_atomic(ign, "*\n")
-    write_atomic(cfg, body)
+    write_atomic(cfg, body, mode=0o600)
     return True
+
+
+# What exec_worker and the launch line give a worker besides its Muster settings.
+WORKER_ENV = ("REX_AGENT_RUN", "REX_AGENT_SHARE_DIR")
+
+
+def codex_worker_env(d, meta):
+    """The environment a worker gets from rex-agent (the launch line and exec_worker): its claim
+    from muster.json (MUSTER_AGENT, MUSTER_TASK, MUSTER_TOKEN, MUSTER_PROJECT), its identity
+    (run_ident), REX_AGENT_RUN, REX_AGENT_SHARE_DIR and PATH. A Codex worker's commands run in
+    the app-server daemon, whose environment is its own, not the TUI's (#326): without these its
+    `muster` calls ran with no claim and as nobody, so they go in its .codex/config.toml."""
+    env = dict(muster_worker_env(d))
+    env.update(run_ident(meta.get("name") or os.path.basename(d), meta))
+    env["REX_AGENT_RUN"] = d
+    if meta.get("share"):
+        env["REX_AGENT_SHARE_DIR"] = meta["share"]
+    path = next((x[len("PATH="):] for x in meta.get("launch") or () if x.startswith("PATH=")),
+                None)
+    if path is None:  # at spawn, before the launch line exists: the PATH it will have
+        parts = os.environ.get("PATH", "").split(os.pathsep)
+        codex = shutil.which("codex")
+        if codex and os.path.dirname(codex) not in parts:
+            parts.insert(0, os.path.dirname(codex))
+        path = os.pathsep.join(parts)
+    env["PATH"] = path
+    return {k: v for k, v in env.items() if v}
+
+
+def codex_network(args):
+    """False when ARGS turn the workspace-write sandbox's network off, else True (rex-agent's
+    default, codex_default_args)."""
+    net = True
+    for x in args:
+        key, eq, val = (x[len("--config="):] if x.startswith("--config=") else x).partition("=")
+        if eq and key.strip() == "sandbox_workspace_write.network_access":
+            net = val.strip().lower() == "true"
+    return net
+
+
+def codex_muster_fallback(args, roots_ok):
+    """Why a Codex worker launched with ARGS can't run `muster` itself, or None when it can: its
+    sandbox reaches the server and its commands get its claim, from its worktree's
+    .codex/config.toml (ROOTS_OK, codex_extra_roots) when they run on the app server, or from
+    the TUI's own environment in-process. The reason goes in its first prompt, which then has it
+    act on the task through its final message instead (CODEX_MUSTER_PROMPT)."""
+    bypass = any(x in CODEX_BYPASS for x in args)
+    if codex_read_only(args):
+        return "your sandbox is read-only, and Codex gives a read-only sandbox no network"
+    if not bypass and not codex_network(args):
+        return "your sandbox's network is off"
+    if codex_is_remote(args) and not roots_ok:
+        return ("your commands run on Codex's app server, which doesn't pass them your claim "
+                "(MUSTER_TASK, MUSTER_TOKEN) without the .codex/config.toml rex-agent writes only "
+                "in a worktree of its own")
+    return None
+
+
+def codex_config_is_ours(wt):
+    """True when WT has a .codex/config.toml that rex-agent wrote (CODEX_CONFIG_MARK)."""
+    try:
+        with open(os.path.join(wt, ".codex", "config.toml")) as f:
+            return f.read(len(CODEX_CONFIG_MARK)) == CODEX_CONFIG_MARK
+    except OSError:
+        return False
 
 
 def strip_codex_remote(cmd, meta):
@@ -4477,7 +4641,12 @@ def start_codex_daemon(home=None, codex=None):
     """Start the Codex app-server daemon if it isn't running: None when it is up, else why
     not. `home` is the account's CODEX_HOME when it isn't ~/.codex."""
     import socket
-    env = dict(os.environ, CODEX_HOME=home) if home else None
+    # Every Codex worker's commands run in the daemon, with its environment: never the claim or
+    # identity of whoever started it (an orchestrator's MUSTER_AGENT would make each worker's
+    # `muster` act as the orchestrator). Each worker's own come from its .codex/config.toml.
+    env = {k: v for k, v in os.environ.items() if k not in MUSTER_ENV + MUSTER_IDENT + WORKER_ENV}
+    if home:
+        env["CODEX_HOME"] = home
     try:
         s = socket.socket(socket.AF_UNIX)
         s.settimeout(3)
@@ -5336,8 +5505,9 @@ def cmd_codex_watch(a):
 
 # ---- a Codex worker's claim (R3)
 #
-# A Codex worker's sandbox usually has no network, so it can't run `muster`, and Codex has no
-# hooks: its watcher, outside the sandbox, does what a Claude worker's hooks do. On every turn
+# A Codex worker runs `muster` itself where it can (#326: network on, its claim in its
+# worktree's .codex/config.toml), but Codex has no hooks: its watcher, outside the sandbox, does
+# what a Claude worker's hooks do. On every turn
 # event it renews the claim; a turn that starts after the claim was lost is told to stop (once,
 # steered into that turn). A completed turn's final message acts on the task: a first line
 # `DONE` closes it with the message as the report, `BLOCKED: <reason>` leaves the message as a

@@ -121,7 +121,7 @@ pub enum Command {
     Reopen(ReopenArgs),
     /// Hide an open task from ready until a date, or clear that.
     Defer(DeferArgs),
-    /// Attach a note; the body is read from stdin.
+    /// Attach a note; the body is `--body`, or read from stdin.
     Note(NoteArgs),
     /// Subscribe the calling agent to a project's notices, remove that subscription, or show
     /// its subscriptions.
@@ -462,6 +462,10 @@ pub struct NoteArgs {
     /// What it records.
     #[arg(long, value_enum, default_value_t = NoteKindArg::Progress)]
     pub kind: NoteKindArg,
+    /// The note; read from stdin when absent or `-`. As an argument it needs no pipe, so a
+    /// sandbox rule that lets a plain `muster ...` command out covers it.
+    #[arg(long)]
+    pub body: Option<String>,
 }
 
 /// `muster watch`: the calling agent's subscription to the project found as for `ready`,

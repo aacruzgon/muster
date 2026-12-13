@@ -192,7 +192,13 @@ other and the orchestrator.
   the share folder and what `git commit` writes outside the worktree
   (`<repo>/.git/worktrees/<name>`, `<repo>/.git/objects`, `refs`, `logs`; never the repo's hooks
   or config), and `network_access`, and `.codex/.gitignore` (`*`) so neither file shows in
-  `git status`. Other sessions' sandboxes don't change, and the worker can't edit the file (its
+  `git status`. **Its environment too** (#326): the daemon runs the thread's commands with its
+  own environment, not the TUI's, so the file's `[shell_environment_policy.set]` gives them the
+  worker's `MUSTER_AGENT`, `MUSTER_TASK`, `MUSTER_TOKEN`, `MUSTER_PROJECT`, identity
+  (`MUSTER_AGENT_KIND`, `MUSTER_LAUNCHER`, `MUSTER_RUN`), `REX_AGENT_RUN`,
+  `REX_AGENT_SHARE_DIR` and `PATH`; the file is mode 600 since it holds the claim token. The
+  daemon is started without the starter's `MUSTER_*` settings, so no worker inherits an
+  orchestrator's identity (a daemon already running keeps the environment it started with). Other sessions' sandboxes don't change, and the worker can't edit the file (its
   sandbox keeps `.codex/` read-only). Codex reads the file only when the main repository is
   trusted in Codex (a worktree takes its repository's trust); otherwise it is ignored without a
   word and the worker can't write its share folder or commit. **Worktree safety (#315).** Both
@@ -356,13 +362,29 @@ rex-agent spawn --next --project muster --name m-next -w --role build
   with (`muster_bin` in `muster.json`).
 - **Turn finished:** renew, then the report becomes a `report` note while the worker still
   holds the task.
-- **Codex workers (R3, 2026-12-10):** Codex has no hooks and its sandbox usually no network, so
-  its watcher acts for it. It renews on every turn start and turn end. A completed turn whose
-  final message's first line is `DONE` closes the task with the message as the report;
+- **Every kind runs `muster` itself (#326, 2026-12-12).** A Claude worker's settings add `muster
+  <subcommand> *` to `sandbox.excludedCommands` for each subcommand that only calls musterd (never
+  `muster run`, which runs any program: `MUSTER_UNSANDBOXED`), so with Claude Code's sandbox on
+  (it is off by default, and can't start on the PC, which lacks `socat`) a plain `muster show ...`
+  command runs outside it: the CLI never uses a proxy, and the sandbox lets only its proxy out. An
+  `agy` worker's settings allow `command(muster <subcommand>)` for the same subcommands (agy's
+  rules are word prefixes: `command(muster *)` matches nothing) and its prompt has it run `muster`
+  with `BypassSandbox`, since agy's terminal sandbox has no network and hides `~/.config`. A Codex
+  worker in its own worktree gets its claim from `.codex/config.toml` (above), and the network is
+  on. A pipe or heredoc into `muster` isn't a plain `muster` command (Claude keeps it sandboxed,
+  agy's headless review refused one on the PC), so Claude and agy workers are told to give text as
+  an argument: `muster note ID --body TEXT` (new with #326: an older CLI reads a note from stdin
+  only), `muster close ID --report TEXT`, `muster block ID --on person --reason TEXT`.
+- **Codex workers (R3, 2026-12-10):** Codex has no hooks, so its watcher renews on every turn
+  start and turn end, fetches its inbox and adds each final message as a `report` note. For a
+  worker that can't run `muster` (a read-only sandbox, which has no network; network turned
+  off; or on the daemon outside a rex-agent worktree, where nothing gives its commands the
+  claim), its first prompt says why and the watcher also acts on the markers: a completed turn
+  whose final message's first line is `DONE` closes the task with the message as the report;
   `BLOCKED: <reason>` leaves the message as a `report` note and blocks the task on a person;
   any other final message is a `report` note. The marker is matched whole and case-sensitive
   (Markdown emphasis around it is fine: `**DONE**`); a failed or interrupted turn only renews.
-  The worker's first prompt says so when it holds a task. The report pushed to you ends with
+  The markers work for every Codex worker, but only one that can't run `muster` is told of them. The report pushed to you ends with
   what was done (`[rex-agent] Its final message began with DONE: closed Muster task X.`), or
   why nothing was (the claim was already lost). A close or block that fails (server down)
   isn't retried and the keeper keeps the task in progress: the line names
