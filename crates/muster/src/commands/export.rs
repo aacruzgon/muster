@@ -59,7 +59,7 @@ mod tests {
                     .detail()
                     .contains("per-project export isn't built yet")
             );
-            assert!(run.stdout.is_empty());
+            assert_eq!(run.stdout, "");
         }
         assert_eq!(rig.proxy().connections(), 0);
     }
