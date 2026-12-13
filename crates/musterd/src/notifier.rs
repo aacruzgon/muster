@@ -30,21 +30,22 @@
 //! A notice written for an agent with a push target is owed its push in the store until the
 //! push ends ([`Store::settle_pushes`]): done when it was delivered or filtered out, one more
 //! try when it failed, timed out or was paused. The retry of the owed pushes sweeps them at
-//! the start and every [`RETRY_EVERY`] after (#314), so a crash between the write and the
-//! push repeats the push at the next start, and a push that didn't go is tried again while
-//! `musterd` runs: `rex` push is at least once (docs/notices.md, "Delivery guarantees"). A
-//! sweep lists, beside the feed, the recipients that owe a push, after reading
-//! `counter:notices`; each recipient that may be tried again ([`backoff`], and never while a
-//! provider's 429 pauses its webhook) and has no push running gets a retry of its own owed
-//! notices, oldest first, through the same gate as the feed's pushes: while it runs, the
-//! recipient's new notices wait behind it, so it never has two pushes at once and its owed
-//! notices go before them. A retry takes only notices numbered below the counter as the sweep
-//! read it, and below the recipient's first notice waiting in memory: the rest are the feed's,
-//! whose pushes are still to come. It tells them by their number, not by the clock, which a
-//! step back would have put behind the notices the last process made (#220). Owed pushes that
-//! hang, or a store that can't list them, hold back no other recipient's notices. A push is
-//! given up after [`PUSH_TRIES`] tries or [`PUSH_RETRY_WINDOW`] after the notice was made,
-//! recorded for `muster doctor`'s `pending_pushes`.
+//! the start and every `push.retry_every` after (#314, [`RetrySchedule`]), so a crash between
+//! the write and the push repeats the push at the next start, and a push that didn't go is
+//! tried again while `musterd` runs: `rex` push is at least once (docs/notices.md, "Delivery
+//! guarantees"). A sweep lists, beside the feed, the recipients that owe a push, after reading
+//! `counter:notices`; each recipient that may be tried again (after its wait from
+//! `push.retry_backoff`, and never while a provider's 429 pauses its webhook) and has no push
+//! running gets a retry of its own owed notices, oldest first, through the same gate as the
+//! feed's pushes: while it runs, the recipient's new notices wait behind it, so it never has
+//! two pushes at once and its owed notices go before them. A retry takes only notices
+//! numbered below the counter as the sweep read it, and below the recipient's first notice
+//! waiting in memory: the rest are the feed's, whose pushes are still to come. It tells them
+//! by their number, not by the clock, which a step back would have put behind the notices the
+//! last process made (#220). Owed pushes that hang, or a store that can't list them, hold back
+//! no other recipient's notices. A push is given up after [`RetrySchedule::tries`] tries or
+//! [`PUSH_RETRY_WINDOW`] after the notice was made, recorded for `muster doctor`'s
+//! `pending_pushes`.
 //!
 //! Besides the feed, the same write takes:
 //!
@@ -87,6 +88,8 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{Id as TaskRun, JoinSet};
 
 use crate::AppState;
+pub use crate::config::PUSH_RETRY_WINDOW;
+use crate::config::RetrySchedule;
 use crate::feed::{Follower, Page};
 use crate::push::{Outcome, Outgoing, PUSH_TIMEOUT, Pusher, urgent};
 
@@ -122,19 +125,6 @@ pub const HOLD: usize = 100;
 /// How many of a recipient's owed pushes a retry, or a read-back, reads at a time: [`HOLD`],
 /// so no push carries more.
 pub const RETRY_PAGE: NonZeroU32 = NonZeroU32::new(100).expect("not zero");
-
-/// How often the retry of the owed pushes sweeps them, from the start; also the least wait
-/// before a push that didn't go is tried again ([`backoff`]).
-pub const RETRY_EVERY: Duration = Duration::from_secs(60);
-
-/// How many times longer each wait before a retry is than the one before ([`backoff`]).
-pub const BACKOFF_FACTOR: u32 = 8;
-
-/// The tries after which a push is given up: the first push and four retries.
-pub const PUSH_TRIES: u32 = 5;
-
-/// How long after a notice was made the retry still pushes it.
-pub const PUSH_RETRY_WINDOW: SignedDuration = SignedDuration::from_hours(24);
 
 /// How many times the retry tries to read the owed pushes (`counter:notices`, then each
 /// page) before it leaves them for the next sweep: the reads that fail, in all.
@@ -175,7 +165,8 @@ struct Settings {
     cursor: Option<PathBuf>,
     rex_program: OsString,
     push_timeout: Duration,
-    retry_every: Duration,
+    /// The retry's schedule, when a test replaces the configuration's.
+    retry: Option<RetrySchedule>,
 }
 
 impl Default for Hub {
@@ -198,7 +189,7 @@ impl Hub {
                 cursor: None,
                 rex_program: OsString::from("rex-agent"),
                 push_timeout: PUSH_TIMEOUT,
-                retry_every: RETRY_EVERY,
+                retry: None,
             }),
         }
     }
@@ -234,12 +225,12 @@ impl Hub {
             .push_timeout = timeout;
     }
 
-    /// Sweeps the owed pushes every `every` instead of [`RETRY_EVERY`], and waits from it.
-    pub fn set_retry_every(&self, every: Duration) {
+    /// Retries the owed pushes on `schedule` instead of the configuration's.
+    pub fn set_retry(&self, schedule: RetrySchedule) {
         self.settings
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .retry_every = every;
+            .retry = Some(schedule);
     }
 
     /// Wakes when the notifier writes notices: what the inbox's long poll waits on.
@@ -437,8 +428,10 @@ pub fn run<S: Store + 'static>(
             settings.rex_program.clone(),
             settings.push_timeout,
         )?;
-        let mut notifier =
-            Notifier::new(state, Arc::new(pusher), path, start, settings.retry_every);
+        let retry = settings
+            .retry
+            .unwrap_or_else(|| state.config().push.retry.clone());
+        let mut notifier = Notifier::new(state, Arc::new(pusher), path, start, Arc::new(retry));
         notifier.run(start).await
     }
 }
@@ -461,8 +454,8 @@ struct Notifier<S> {
     /// The sweep of the owed pushes listing them, beside the feed: one at a time, stopped
     /// with the notifier.
     sweeping: JoinSet<Option<Sweep>>,
-    /// How often it sweeps them.
-    retry_every: Duration,
+    /// When it sweeps them, and how long a recipient waits after a push that didn't go.
+    retry: Arc<RetrySchedule>,
     saved: Option<Versionstamp>,
 }
 
@@ -490,7 +483,7 @@ impl<S: Store + 'static> Notifier<S> {
         pusher: Arc<Pusher>,
         cursor_path: PathBuf,
         start: Start,
-        retry_every: Duration,
+        retry: Arc<RetrySchedule>,
     ) -> Self {
         // `seen` is the newest stamp known to have been read ([`Follower::new`]): the
         // cursor, which a read returned before it was saved, or the starting point itself.
@@ -516,7 +509,7 @@ impl<S: Store + 'static> Notifier<S> {
             overflow: BTreeMap::new(),
             pushes: Pushes::default(),
             sweeping: JoinSet::new(),
-            retry_every,
+            retry,
             saved,
         }
     }
@@ -536,7 +529,7 @@ impl<S: Store + 'static> Notifier<S> {
         let mut tick = tokio::time::interval(POLL);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // The first sweep at once: what the last process left owed goes first.
-        let mut sweeps = tokio::time::interval(self.retry_every);
+        let mut sweeps = tokio::time::interval(self.retry.every());
         sweeps.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
@@ -823,7 +816,7 @@ impl<S: Store + 'static> Notifier<S> {
                 agent.clone(),
                 queue,
                 now,
-                self.retry_every,
+                Arc::clone(&self.retry),
             ))
             .id();
         self.pushes.busy.insert(agent, (run, batches));
@@ -854,7 +847,7 @@ impl<S: Store + 'static> Notifier<S> {
                     Arc::clone(&self.pusher),
                     agent.clone(),
                     below,
-                    self.retry_every,
+                    Arc::clone(&self.retry),
                 ))
                 .id();
             // In no batch: the cursor doesn't wait for it.
@@ -1161,8 +1154,9 @@ fn read_failed<S: Store>(
 
 /// Pushes `agent`'s owed notices numbered below `below` again, oldest first, a page of
 /// [`RETRY_PAGE`] at a time, one push each: a retry, run as the recipient's push, so nothing
-/// else is pushed to it meanwhile ([`Notifier::retry_owed`]). One tried [`PUSH_TRIES`] times,
-/// or made [`PUSH_RETRY_WINDOW`] ago or more, is given up instead. It stops at a push that
+/// else is pushed to it meanwhile ([`Notifier::retry_owed`]). One tried
+/// [`RetrySchedule::tries`] times, or made [`PUSH_RETRY_WINDOW`] ago or more, is given up
+/// instead. It stops at a push that
 /// doesn't go, which holds the recipient's retries off ([`hold_off`]), or at a read that fails
 /// [`RETRY_READS`] times, and leaves the rest owed. While a provider's 429 pauses its webhook
 /// it pushes nothing and counts no try, and holds the retries off until the pause ends.
@@ -1171,7 +1165,7 @@ async fn retry_recipient<S: Store + 'static>(
     pusher: Arc<Pusher>,
     agent: AgentId,
     below: NoticeNumber,
-    every: Duration,
+    retry: Arc<RetrySchedule>,
 ) {
     match state.store().push_target(&agent).await {
         Ok(Some(target)) => {
@@ -1204,12 +1198,13 @@ async fn retry_recipient<S: Store + 'static>(
         let more = mine.len() == read && read >= HOLD;
         after = last;
         let now = state.now();
-        let (items, tries, given_up) = owed_items(state.store(), mine, now).await;
+        let (items, tries, given_up) = owed_items(state.store(), mine, now, retry.tries()).await;
         if !given_up.is_empty() {
             tracing::warn!(
                 %agent,
                 notices = given_up.len(),
-                "gave up pushing notices after {PUSH_TRIES} tries or a day; they stay in the inbox"
+                tries = retry.tries(),
+                "gave up pushing notices after their tries or a day; they stay in the inbox"
             );
             settle(&state, &agent, &given_up, PushSettled::GaveUp(now)).await;
         }
@@ -1221,7 +1216,7 @@ async fn retry_recipient<S: Store + 'static>(
                 items,
                 tries,
                 now,
-                every,
+                &retry,
             )
             .await;
         if !went {
@@ -1234,23 +1229,18 @@ async fn retry_recipient<S: Store + 'static>(
     }
 }
 
-/// How long a recipient's owed pushes wait after a push of them that didn't go, the one tried
-/// most now having had `tries` tries: `every` after the first, [`BACKOFF_FACTOR`] times longer
-/// after each further one (with `every` a minute: 1, 8, 64 and 512 minutes, so the fifth try
-/// comes nearly ten hours after the first, inside [`PUSH_RETRY_WINDOW`]), and `every` once
-/// there are [`PUSH_TRIES`], when the next retry gives them up.
-pub fn backoff(every: Duration, tries: u32) -> Duration {
-    if tries >= PUSH_TRIES {
-        return every;
-    }
-    every.saturating_mul(BACKOFF_FACTOR.saturating_pow(tries.saturating_sub(1)))
-}
-
-/// Holds `agent`'s retries off after a push to `target` that didn't go ([`backoff`]), and
-/// for as long as a provider's 429 pauses `target`, whichever is later.
-fn hold_off(pusher: &Pusher, agent: &AgentId, target: &PushTarget, tries: u32, every: Duration) {
+/// Holds `agent`'s retries off after a push to `target` that didn't go, its notices having
+/// had `tries` tries at most ([`RetrySchedule::wait`]), and for as long as a provider's 429
+/// pauses `target`, whichever is later.
+fn hold_off(
+    pusher: &Pusher,
+    agent: &AgentId,
+    target: &PushTarget,
+    tries: u32,
+    retry: &RetrySchedule,
+) {
     let now = tokio::time::Instant::now();
-    let until = now + backoff(every, tries);
+    let until = now + retry.wait(tries);
     let until = pusher
         .paused_until(target, now)
         .map_or(until, |paused| paused.max(until));
@@ -1270,7 +1260,7 @@ async fn push_one<S: Store + 'static>(
     items: Vec<Outgoing>,
     tries: u32,
     now: Timestamp,
-    every: Duration,
+    retry: &RetrySchedule,
 ) -> bool {
     let numbers: Vec<NoticeNumber> = items.iter().map(|item| item.notice.number).collect();
     let target = match state.store().push_target(&agent).await {
@@ -1295,7 +1285,7 @@ async fn push_one<S: Store + 'static>(
     };
     settle(&state, &agent, &numbers, settled).await;
     if !went {
-        hold_off(&pusher, &agent, &target, tries.saturating_add(1), every);
+        hold_off(&pusher, &agent, &target, tries.saturating_add(1), retry);
     }
     went
 }
@@ -1310,7 +1300,7 @@ async fn push_queue<S: Store + 'static>(
     agent: AgentId,
     queue: Queue,
     now: Timestamp,
-    every: Duration,
+    retry: Arc<RetrySchedule>,
 ) {
     let Queue { items, spilled } = queue;
     let went = items.is_empty()
@@ -1321,11 +1311,11 @@ async fn push_queue<S: Store + 'static>(
             items,
             0,
             now,
-            every,
+            &retry,
         )
         .await;
     match spilled {
-        Some(spilled) if went => read_back(&state, &pusher, &agent, spilled, every).await,
+        Some(spilled) if went => read_back(&state, &pusher, &agent, spilled, &retry).await,
         Some(spilled) => tracing::warn!(
             %agent,
             first = spilled.first.get(),
@@ -1344,7 +1334,7 @@ async fn read_back<S: Store + 'static>(
     pusher: &Arc<Pusher>,
     agent: &AgentId,
     spill: Spill,
-    every: Duration,
+    retry: &RetrySchedule,
 ) {
     let mut after = NoticeNumber::new(spill.first.get().saturating_sub(1));
     loop {
@@ -1377,7 +1367,7 @@ async fn read_back<S: Store + 'static>(
             items,
             tries,
             state.now(),
-            every,
+            retry,
         )
         .await;
         if !went && more {
@@ -1441,20 +1431,21 @@ async fn settle<S: Store>(
 }
 
 /// One recipient's page of owed pushes as the notices to push, the most tries any of them has
-/// had, and the numbers of those to give up: tried [`PUSH_TRIES`] times, or made
+/// had, and the numbers of those to give up: tried `most_tries` times, or made
 /// [`PUSH_RETRY_WINDOW`] before `now` or earlier. Each keeps the urgency it was written with:
 /// a `blocked` is urgent when its source event blocked the task on a person.
 async fn owed_items<S: Store>(
     store: &S,
     page: Vec<PendingPush>,
     now: Timestamp,
+    most_tries: u32,
 ) -> (Vec<Outgoing>, u32, Vec<NoticeNumber>) {
     let mut items = Vec::new();
     let mut most = 0;
     let mut given_up = Vec::new();
     let oldest = now.checked_sub(PUSH_RETRY_WINDOW).unwrap_or(Timestamp::MIN);
     for PendingPush { notice, tries } in page {
-        if tries >= PUSH_TRIES || notice.created_at <= oldest {
+        if tries >= most_tries || notice.created_at <= oldest {
             given_up.push(notice.number);
             continue;
         }

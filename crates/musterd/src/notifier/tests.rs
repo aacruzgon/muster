@@ -1804,7 +1804,7 @@ fn rex_hanging_on(fx: &Fx, who: &str, hang: &[usize]) -> PathBuf {
 /// A push that doesn't go while notices are read back ends the read-back: the cursor waits
 /// for it as for any push of the batch, the notices not pushed stay owed, those never tried
 /// with no try counted, and the recipient's next batch still goes. None is tried again before
-/// [`super::RETRY_EVERY`]; the next start pushes every one of them once, in order, and none
+/// `push.retry_every`; the next start pushes every one of them once, in order, and none
 /// that went before.
 #[tokio::test]
 async fn a_push_that_fails_while_reading_back_leaves_the_rest_for_the_retry() {
@@ -2542,7 +2542,7 @@ async fn an_owed_push_made_on_a_clock_that_was_ahead_is_pushed_at_the_next_start
 async fn a_counter_that_cant_be_read_holds_back_no_new_notice() {
     let mut fx = Fx::new().await;
     with_cursor(&fx);
-    fx.state.notices().set_retry_every(Duration::from_secs(4));
+    fx.state.notices().set_retry(schedule(4_000, &[4_000]));
     let log = stand_in(&fx, 0, None);
     fx.push_to_rex("mac:w2").await;
     fx.watch("mac:w2", Some("uwb"), &[NoticeKind::Closed]).await;
@@ -2805,7 +2805,7 @@ async fn an_owed_list_that_cant_be_read_holds_back_no_new_notice() {
 
 /// The retry of the owed pushes leaves the notices of the scan at a start with no cursor to
 /// the scan's push, which owns them, and doesn't push them a second time while that push is
-/// still in flight, nor right after it fails: the retry waits [`super::RETRY_EVERY`] first.
+/// still in flight, nor right after it fails: the retry waits a minute first.
 #[tokio::test]
 async fn the_owed_push_retry_leaves_the_no_cursor_scan_to_its_own_push() {
     let mut fx = Fx::new().await;
@@ -2901,6 +2901,55 @@ async fn the_owed_push_retry_leaves_the_notice_numbered_at_the_counter_to_the_fe
 
 // ---- The retry while the notifier runs (#314) -------------------------------------------
 
+/// A retry schedule of a sweep every `every` milliseconds and these waits, in milliseconds.
+fn schedule(every: u64, waits: &[u64]) -> crate::config::RetrySchedule {
+    let ms = |n: u64| SignedDuration::from_millis(i64::try_from(n).unwrap());
+    let waits: Vec<SignedDuration> = waits.iter().copied().map(ms).collect();
+    crate::config::RetrySchedule::new(ms(every), &waits).unwrap()
+}
+
+/// An outage that lasts nearly the whole day still ends in a push: each try that fails waits
+/// as the default schedule says (the clock moved on by each wait, the real wait made short),
+/// and the fifth try, about 22 hours after the first, comes before the push is given up.
+#[tokio::test]
+async fn a_push_through_an_outage_of_most_of_a_day_still_goes() {
+    let mut fx = Fx::new().await;
+    with_cursor(&fx);
+    // The default's tries, with short real waits; the clock stands in for the default's.
+    fx.state
+        .notices()
+        .set_retry(schedule(100, &[500, 500, 500, 500]));
+    let log = rex_counting(&fx, &[1, 2, 3, 4], &[]);
+    fx.push_to_rex("mac:w1").await;
+    let task = fx.task().await;
+    let made = fx.clock.now();
+    let owed = fx.written("mac:w1", &task, "ev-0", made).await;
+    fx.start();
+    for (tries, wait) in crate::config::DEFAULT_RETRY_BACKOFF.iter().enumerate() {
+        let tries = u32::try_from(tries + 1).unwrap();
+        let want = [("mac:w1".to_owned(), owed.number.get(), tries)];
+        assert_eq!(fx.wait_owed(&want).await, want, "after try {tries}");
+        fx.clock.advance(*wait).unwrap();
+    }
+    assert!(fx.clock.now().duration_since(made) < SignedDuration::from_hours(23));
+    assert_eq!(fx.wait_owed(&[]).await, []);
+    let line = format!("mac:w1 [muster #{}] {task}: closed", owed.number);
+    assert_eq!(calls(&log).iter().filter(|l| **l == line).count(), 5);
+    let backlog = fx
+        .mem
+        .push_backlog(made - SignedDuration::from_hours(1))
+        .await
+        .unwrap();
+    assert_eq!(
+        backlog,
+        PushBacklog {
+            pending: 0,
+            gave_up: 0
+        },
+        "delivered, not given up"
+    );
+}
+
 /// A `rex` stand-in that logs `<recipient> <text>` for each push, and `done` when one ends,
 /// to the file it returns; its pushes numbered in `fail` (counted from 1) exit 1, and those
 /// in `slow` take 3 s first.
@@ -2941,14 +2990,16 @@ exit 0
 }
 
 /// A push that fails is tried again while the notifier runs, with no restart, once its wait
-/// has passed, and a retry that fails waits eight times longer: then it goes, is owed no
-/// more, and is pushed no fourth time.
+/// has passed, and a retry that fails waits for the schedule's next, longer wait: then it
+/// goes, is owed no more, and is pushed no fourth time.
 #[tokio::test]
 async fn a_push_that_fails_is_tried_again_while_the_notifier_runs() {
     let mut fx = Fx::new().await;
     with_cursor(&fx);
-    let every = Duration::from_millis(300);
-    fx.state.notices().set_retry_every(every);
+    // The second wait is eight times the first.
+    fx.state
+        .notices()
+        .set_retry(schedule(300, &[300, 2_400, 2_400, 2_400]));
     let log = rex_counting(&fx, &[1, 2], &[]);
     fx.push_to_rex("mac:w1").await;
     fx.watch("mac:w1", Some("uwb"), &[NoticeKind::Closed]).await;
@@ -2969,7 +3020,7 @@ async fn a_push_that_fails_is_tried_again_while_the_notifier_runs() {
     }
     let waited = retry_failed.elapsed();
     assert!(
-        waited >= every * 7,
+        waited >= Duration::from_millis(2_100),
         "the third try came {waited:?} after the second failed"
     );
     let line = format!("mac:w1 [muster #{}] {task}: closed", closed.number);
@@ -3012,7 +3063,7 @@ async fn a_retry_leaves_the_notices_waiting_in_the_batch_to_their_push() {
         Arc::new(pusher),
         fx.cursor_path(),
         super::Start::Cursor(stamp),
-        Duration::from_secs(60),
+        Arc::new(crate::config::RetrySchedule::default()),
     );
     let new = NewNotice {
         agent: agent("mac:w1"),
@@ -3096,7 +3147,9 @@ async fn the_retry_pushes_what_a_failed_read_back_left_owed() {
     let mut fx = Fx::new().await;
     with_cursor(&fx);
     fx.state.notices().set_push_timeout(Duration::from_secs(3));
-    fx.state.notices().set_retry_every(Duration::from_secs(2));
+    fx.state
+        .notices()
+        .set_retry(schedule(2_000, &[2_000, 2_000, 2_000, 2_000]));
     // The first push hangs, and so does the first page read back.
     let log = rex_hanging_on(&fx, "mac:slow", &[1, 3]);
     let slow = fx.task().await;
@@ -3142,24 +3195,6 @@ async fn the_retry_pushes_what_a_failed_read_back_left_owed() {
     assert_eq!(again, owed, "each owed notice once, in order");
 }
 
-/// The wait before a retry grows eightfold with each try, from the sweep's interval, and is
-/// the interval again once the next retry gives the push up.
-#[test]
-fn the_wait_before_a_retry_grows_with_each_try() {
-    let minute = Duration::from_secs(60);
-    let waits: Vec<u64> = (1..=5)
-        .map(|tries| super::backoff(minute, tries).as_secs() / 60)
-        .collect();
-    assert_eq!(waits, [1, 8, 64, 512, 1]);
-    let total: Duration = (1..super::PUSH_TRIES)
-        .map(|tries| super::backoff(minute, tries))
-        .sum();
-    assert!(
-        total < super::PUSH_RETRY_WINDOW.unsigned_abs(),
-        "the fifth try comes inside the window: {total:?}"
-    );
-}
-
 /// After a push that didn't go, a recipient's retries wait for the backoff, or for as long as a
 /// provider's 429 pauses its webhook, whichever is later.
 #[test]
@@ -3170,7 +3205,7 @@ fn a_retry_waits_for_the_backoff_or_the_providers_pause() {
         crate::push::PUSH_TIMEOUT,
     )
     .unwrap();
-    let second = Duration::from_secs(1);
+    let retry = schedule(1_000, &[1_000, 8_000]);
     let w1 = agent("mac:w1");
     let w2 = agent("mac:w2");
     let team = PushTarget::Webhook("team".parse().unwrap());
@@ -3179,10 +3214,10 @@ fn a_retry_waits_for_the_backoff_or_the_providers_pause() {
     };
     let now = tokio::time::Instant::now();
     pusher.pause(name, now + Duration::from_secs(30));
-    super::hold_off(&pusher, &w1, &team, 1, second);
+    super::hold_off(&pusher, &w1, &team, 1, &retry);
     assert!(!pusher.may_retry(&w1, now + Duration::from_secs(29)));
     assert!(pusher.may_retry(&w1, now + Duration::from_secs(31)));
-    super::hold_off(&pusher, &w2, &PushTarget::Rex, 2, second);
+    super::hold_off(&pusher, &w2, &PushTarget::Rex, 2, &retry);
     assert!(!pusher.may_retry(&w2, now + Duration::from_secs(7)));
     assert!(pusher.may_retry(&w2, now + Duration::from_secs(9)));
     // A recipient that owes nothing is forgotten.
@@ -3227,7 +3262,7 @@ async fn a_retry_waits_out_a_providers_pause_and_counts_no_try() {
         Arc::clone(&pusher),
         agent("mac:w1"),
         owed.number.next().unwrap(),
-        Duration::from_secs(1),
+        Arc::new(schedule(1_000, &[1_000])),
     )
     .await;
     assert_eq!(
