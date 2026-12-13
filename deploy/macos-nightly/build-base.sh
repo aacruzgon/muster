@@ -38,12 +38,16 @@ tart pull "$IMAGE"
 if vm_exists "$vm"; then tart delete "$vm"; fi
 tart clone "$IMAGE" "$vm"
 tart set "$vm" --cpu "$VM_CPUS" --memory "$VM_MEMORY_MB"
+# The image's 50 GB disk can't hold the workspace's test build (README.md, The disk). tart only
+# grows a disk, so an image that already has a larger one keeps it.
+disk_gb="$(tart get "$vm" --format json | plutil -extract Disk raw -o - -)"
+if ((disk_gb < VM_DISK_GB)); then tart set "$vm" --disk-size "$VM_DISK_GB"; fi
 
 commit="$(fetch_main)"
 export_source "$commit" "$export_dir"
 start_vm "$vm" "$export_dir" "$STATE_DIR/logs/build-base.vm.log"
 log "provisioning $vm with main at $commit"
-tart exec "$vm" /bin/bash -c "$(cat "$SCRIPT_DIR/provision-base.sh")"
+tart exec "$vm" /bin/bash -c "$(cat "$SCRIPT_DIR/provision-base.sh")" provision-base "$VM_DISK_GB"
 stop_vm "$vm"
 
 if vm_exists "$BASE_VM"; then tart delete "$BASE_VM"; fi
