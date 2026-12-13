@@ -251,7 +251,10 @@ pub enum RenewDecision {
     Lost(LeaseLost),
 }
 
-/// Decides a renewal by the presenter of `token`; see [`check_holder`].
+/// Decides a renewal by the presenter of `token`; see [`check_holder`]. A renewal never
+/// shortens a live lease: extending one that already runs past `now + lease` keeps its end, so
+/// a launcher's routine 15-minute renewal doesn't undo the holder's own longer one (GitHub
+/// #351). A revived claim's lease runs from `now`.
 pub fn decide_renewal(
     token: &ClaimToken,
     task: &Task,
@@ -261,7 +264,11 @@ pub fn decide_renewal(
 ) -> RenewDecision {
     let until = now + policy.lease;
     match check_holder(token, task, readiness, now) {
-        Holding::Current => RenewDecision::Extend { until },
+        Holding::Current => RenewDecision::Extend {
+            until: task
+                .claim()
+                .map_or(until, |claim| claim.lease_until.max(until)),
+        },
         Holding::Revivable => RenewDecision::Revive {
             until,
             last_claim: None,
@@ -745,6 +752,43 @@ mod tests {
                 until: now + p.lease
             }
         );
+        assert_eq!(
+            decide_renewal(&tok('b'), &held, not_ready, now, &p),
+            RenewDecision::Lost(LeaseLost::HeldByAnother)
+        );
+    }
+
+    #[test]
+    fn a_renewal_never_shortens_a_longer_lease() {
+        // The holder renewed for 2 hours at 00:00; its launcher's 15-minute renewal at 00:10
+        // keeps the 02:00 end (GitHub #351), and one that reaches past it moves it.
+        let p = LeasePolicy::default();
+        let now = t("2026-11-24T00:10:00Z");
+        let held = task(
+            TaskState::InProgress(claim('a', 1, "2026-11-24T02:00:00Z")),
+            1,
+            None,
+        );
+        let not_ready = Readiness::NotReady(NotReady::Claimed {
+            lease_until: t("2026-11-24T02:00:00Z"),
+        });
+        assert_eq!(
+            decide_renewal(&tok('a'), &held, not_ready, now, &p),
+            RenewDecision::Extend {
+                until: t("2026-11-24T02:00:00Z")
+            }
+        );
+        let day = LeasePolicy {
+            lease: SignedDuration::from_hours(24),
+            ..LeasePolicy::default()
+        };
+        assert_eq!(
+            decide_renewal(&tok('a'), &held, not_ready, now, &day),
+            RenewDecision::Extend {
+                until: t("2026-11-25T00:10:00Z")
+            }
+        );
+        // A stranger's renewal is still refused, however long the lease.
         assert_eq!(
             decide_renewal(&tok('b'), &held, not_ready, now, &p),
             RenewDecision::Lost(LeaseLost::HeldByAnother)
