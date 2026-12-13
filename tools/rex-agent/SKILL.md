@@ -259,6 +259,20 @@ other and the orchestrator.
     the sandbox can't deny a folder that doesn't exist yet, so `resume` and `revive` also refuse a
     worker whose worktree's `.agents/` or `.agent/` changed since the spawn
     (`agy_workspace_config` in `meta.json`): read the change, undo it, resume again.
+  - **Which of your own agy rules a worker keeps (#349):** the worker's settings file starts from
+    your `~/.gemini/antigravity-cli/settings.json` (left untouched; your own agy sessions keep
+    all of it) and drops your broad command rules. agy's `command(X)` matches any command whose
+    first words are X, with any arguments after them, and reads `*` as a literal word, and a
+    matched command runs outside the worker's sandbox without a prompt. So a worker keeps a
+    `command(...)` rule only in subcommand form: a program and one or more words after it, each
+    of letters, digits, `.`, `_` or `-`, such as `command(gh pr checks)` or `command(git status)`,
+    for a program that doesn't run another (`sh`, `bash`, `env`, `xargs`, `ssh`, `sudo`, `find`,
+    `python3`, ...: `AGY_COMMAND_RUNNERS`). It drops a bare program (`command(cp)` allowed `cp
+    /etc/hosts <outside>`), a rule with an option, a path, a quote or a `*` (approved for one
+    call: `command(rm -rf /tmp/x)` allows `rm -rf /tmp/x ~`), and every `muster` rule but its own
+    `command(muster <subcommand>)` list (`command(muster)` allowed `muster run -- touch
+    <outside>`). Your other rules (`read_file(...)`, ...) and all your deny rules are kept.
+    Needed a dropped rule in a worker? Add its subcommand form to your settings.
     `--agy-arg=--sandbox` changes none of this: the deny rules held with it in a live check of agy
     1.5.30, and in `--mode auto` commands are sandboxed without it. A Codex worker's sandbox can't
     write its run dir or its worktree's `.codex/`.
@@ -368,8 +382,9 @@ rex-agent spawn --next --project muster --name m-next -w --role build
   (it is off by default, and can't start on the PC, which lacks `socat`) a plain `muster show ...`
   command runs outside it: the CLI never uses a proxy, and the sandbox lets only its proxy out. An
   `agy` worker's settings allow `command(muster <subcommand>)` for the same subcommands (agy's
-  rules are word prefixes: `command(muster *)` matches nothing) and its prompt has it run `muster`
-  with `BypassSandbox`, since agy's terminal sandbox has no network and hides `~/.config`. A Codex
+  rules are word prefixes: `command(muster *)` matches nothing), and no other `muster` rule of
+  yours (#349), and its prompt has it run `muster` with `BypassSandbox`, since agy's terminal
+  sandbox has no network and hides `~/.config`. A Codex
   worker in its own worktree gets its claim from `.codex/config.toml` (above), and the network is
   on. A pipe or heredoc into `muster` isn't a plain `muster` command (Claude keeps it sandboxed,
   agy's headless review refused one on the PC), so Claude and agy workers are told to give text as

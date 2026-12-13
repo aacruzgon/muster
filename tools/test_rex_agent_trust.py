@@ -877,14 +877,18 @@ class AgyGitTest(Base):
         os.makedirs(cfg)
         with open(os.path.join(cfg, "settings.json"), "w") as f:
             json.dump({"trustedWorkspaces": ["/u"],
-                       "permissions": {"allow": ["command(gh)"], "deny": ["command(rm *)"]}}, f)
+                       "permissions": {"allow": ["command(gh pr checks)", "command(gh)"],
+                                       "deny": ["command(rm *)"]}}, f)
         d, _ = self.make_run("g1", agent="agy")
         path = self.ra.write_agy_settings(d, ["/w"], read_only=["/w/.git", "/r/.git"])
         with open(path) as f:
             got = json.load(f)
         self.assertEqual(got["trustedWorkspaces"][:2], ["/u", "/w"])
         self.assertEqual(got["permissions"]["deny"], ["command(rm *)"])
-        self.assertEqual(got["permissions"]["allow"][0], "command(gh)")
+        # A subcommand form is kept; a bare program, which agy matches with any arguments, isn't
+        # (#349).
+        self.assertEqual(got["permissions"]["allow"][0], "command(gh pr checks)")
+        self.assertNotIn("command(gh)", got["permissions"]["allow"])
         self.assertIn("read_file(/w/.git)", got["permissions"]["allow"])
         self.assertIn("read_file(/r/.git)", got["permissions"]["allow"])
         self.assertFalse(any(r.startswith("write_file") for r in got["permissions"]["allow"]))
@@ -1016,18 +1020,19 @@ class AgyRunFolderTest(Base):
         os.makedirs(cfg)
         with open(os.path.join(cfg, "settings.json"), "w") as f:
             json.dump({"trustedWorkspaces": [self.tmp.name], "allowNonWorkspaceAccess": True,
-                       "permissions": {"allow": ["command(gh)"], "deny": ["command(rm -rf *)"]}},
-                      f)
+                       "permissions": {"allow": ["command(gh)", "command(gh pr checks)"],
+                                       "deny": ["command(rm -rf *)"]}}, f)
         d, _, got = self.settings_of("r2")
         # Except this one: with it, agy's file tools wrote other workers' run dirs without
         # asking, and its own through ~/.CLAUDE/... on the Mac's case-insensitive disk.
         self.assertIs(got["allowNonWorkspaceAccess"], False)
         self.assertEqual(got["permissions"]["deny"][0], "command(rm -rf *)")
         self.assertIn("write_file(%s)" % d, got["permissions"]["deny"])
-        # The user's own allow rules first, then the Muster CLI's (#326).
+        # The user's own allow rules first, but for the broad ones (#349), then the Muster CLI's
+        # (#326).
         self.assertEqual(got["permissions"]["allow"],
-                         ["command(gh)"] + ["command(%s)" % c
-                                            for c in self.ra.AGY_ALLOWED_COMMANDS])
+                         ["command(gh pr checks)"] + ["command(%s)" % c
+                                                      for c in self.ra.AGY_ALLOWED_COMMANDS])
 
     def test_spawn_and_resume_rebuild_the_hooks_folders_agy_config(self):
         # The hooks folder is a workspace root its worker writes, and agy ran the hooks of its
