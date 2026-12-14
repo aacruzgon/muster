@@ -1,0 +1,57 @@
+ muster  all projects  1 Overview   2 Graph   3 Agents   4 Inbox   5 Health   6 Debrief                                                             ● live · 2 s  17:42:08
+  ◆ 2 need you    since your last look 4h37m · 93 events · 21 notices to you
+
+ Since you left   13:05 → 17:42 · your last look: read to #1870
+ 21 closed (7 naming a PR), 2 now wait on you, 2 leases expired, 2 re-run; health left ok 4 times, not yet recovered.
+
+
+ events / 1m
+ health
+ you
+ debian:k13-problems
+ debian:pr66-audit
+ debian:uwb-anchor-cal
+ mac:k11-contract
+ mac:o3-health
+ mac:r4-notifier
+ mac:uwb-fw-ota
+ debian:pr59-audit-2
+ debian:d6-peer-modes
+ debian:gfs-walk-timing
+ debian:k12-agents
+ debian:codex-c4-run
+ mac:pr71-audit
+                                    13:30          14:00           14:30          15:00           15:30          16:00           16:30          17:00           17:30
+                         ─ claim held   ┄ lease lapsed   • note   ✓ closed   ✕ expired   ○ revived   ◆ blocked on you
+
+ WHAT CHANGED, RANKED FOR YOU 22 of 97 · needs you > went wrong > done > new ───────────────────────  │ THEN → NOW 13:05 vs 17:42 ────────────────────────────────────────
+ ◆ 17:16 mus-61     now blocked on you: read_password: strip every trailing newline (D… needs you  •  │ open                                               143 → 118   -25
+ ◆ 16:38 uwb-142    now blocked on you: Need measured heights of anchors 3 and 4; the … needs you  •  │ claimed                                              5 → 7      +2
+ ▲ 17:31 health     push failures fail: webhook:phone 3 of 4 batches failed                not ok  •  │ blocked                                              0 → 0      +0
+ ▲ 16:23 health     notifier cursor warn: cursor 48 s behind                               not ok  •  │ on you                                               0 → 2      +2
+ ▲ 16:15 health     notifier cursor warn: cursor 48 s behind; ok again 4m later         recovered  •  │ closed                                             359 → 383   +24
+ ✕ 15:40 mus-88     lease expired → re-run 18m later                                      handled     │ agents                                               4 → 7      +3
+ ▲ 15:10 health     notifier lag warn: p95 22 s (120 notices); ok again 14m later       recovered  •  │ bar = now · tick = then
+ ✕ 14:20 gfs-208    lease expired → re-run 2h25m later                                    handled  •  │
+ ✓ 17:22 mus-2      closed: closed work 0 · PR #78                                 evidence named     │ MARKERS AND WHAT COMES LATER ─────────────────────────────────────
+ ✓ 17:22 uwb-2      closed: closed work 0                                                    done     │ • an unread notice of yours concerns it; it clears when your read
+ ✓ 17:22 gfs-301    closed: closed work 0                                                    done  •  │   position passes it
+ ✓ 16:45 mus-3      closed: closed work 1 · PR #75                                 evidence named     │ replay (the scrubber, [ ] and { }) waits on events by time across
+ ✓ 16:45 uwb-3      closed: closed work 1                                                    done     │ tasks: GET /v1/events?since= (DESIGN.md §8, item 4)
+ ✓ 16:45 gfs-302    closed: closed work 1                                                    done  •  │
+ ✓ 16:08 mus-4      closed: closed work 2 · PR #72                                 evidence named     │
+ ✓ 16:08 uwb-4      closed: closed work 2                                                    done     │
+ ✓ 16:08 gfs-303    closed: closed work 2                                                    done  •  │
+ ✓ 15:31 mus-5      closed: closed work 3 · PR #69                                 evidence named     │
+ ✓ 15:31 uwb-5      closed: closed work 3                                                    done     │
+ ✓ 15:31 gfs-304    closed: closed work 3                                                    done  •  │
+ ✓ 14:54 mus-6      closed: closed work 4 · PR #66                                 evidence named     │
+ ✓ 14:54 uwb-6      closed: closed work 4                                                    done     │
+ + 75 more: 7 closed, 1 new, 37 notes, 28 claims and releases, 2 blocks                               │
+                                                                                                      │
+ PROJECTS closed when you left · closed while away · open ──────────────────────────────────────────  │
+ gfs                                                                                134 → 141 of 160  │
+ mus                                                                                  66 → 74 of 140  │
+ uwb                                                                                159 → 168 of 210  │
+                                                                                                      │
+  1  overview    4  inbox    5  health    t  text form    r  read now    q  quit                                                                   at @debrief?since=13:05

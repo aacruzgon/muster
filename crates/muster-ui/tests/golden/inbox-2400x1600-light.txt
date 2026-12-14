@@ -1,0 +1,57 @@
+ muster  all projects  1 Overview   2 Graph   3 Agents   4 Inbox   5 Health   6 Debrief                                                             ● live · 2 s  17:42:08
+  ◆ 2 need you    interrupts this hour 1 of 4 · queued 3 · shelved 0    push: rex
+
+ SINCE YOUR LAST LOOK: FROM EVENTS TO YOUR ATTENTION ──────────────────────────────────────────────────────────    YOUR ATTENTION BUDGET default ─────────────────────────
+                                                                                                                   interrupts
+                                                                                                                   per hour    1 used of 4 · ISA-18.2 manageable ≈ 6/h
+
+                                                                                                                   mix, unread high                                 5%   1
+ 93                         21                         3                          1                                            medium                              14%   3
+ events                     notices                    queued                     interrupts                                   low                                 81%  17
+ Muster recorded            written to you             for your next look         pushed at once                               bar = actual · tick = target (EEMUA 191: …
+ 1268 notices to every inbox since musterd started
+                                                                                                                   floods      1, grouped: 12 notices in 5m · 12 ready
+                                                                                                                   chatter     notifier cursor 3× → held as one
+
+ RULES: WHAT REACHES YOU, AND WHAT YOU MUST DO every item needs a response, or it is not sent ─────────────────  │ EVERY INBOX muster_inbox_unread ───────────────────────
+ kind                    first to       reaches you when              you respond         shelve  tier           │ agent                                            unread
+ ◆ blocked on person     orchestrator   it can't decide it (names yo… answer, unblock     no      QUEUE          │ mac:human                                            21
+ ● health fail           both           at once, also in quiet hours  muster doctor       1 h     INTERRUPT      │ mac:uwb-fw-ota                                        2
+ ▲ health warn           orchestrator   still warn at your next look  schedule            yes     QUEUE          │ debian:codex-c4-run                                   1
+ ✕ expired               orchestrator   same task twice in 6 h        look at the worker  yes     QUEUE          │ mac:alancruz-ad                                       0
+ ● orchestrator silent   UI rule        10 m silent with work waiting open its pane       no      INTERRUPT      │ mac:r4-notifier                                       0
+ ● can't vouch           UI rule        30 s without an answer        muster doctor       no      SCREEN         │ push target and last push per agent: not available yet
+ · health ok · blocked   orchestrator   never: a recovery, a task's … —                   —       RECORD         │ · the API keeps them the agent's own (DESIGN.md §8,
+ · lease_expiring etc.   the holder     never: the holder's own       —                   —       RECORD         │ item 6)
+ · ready/claimed/closed  orchestrator   never: debrief only           —                   —       RECORD         │
+ ◆ ask · later           orchestrator   escalated, or due in < 30 m   answer              no      QUEUE          │ SHELVED AND SCHEDULED ─────────────────────────────────
+ ◆ close gate · later    orchestrator   evidence short after 2 tries  approve, reopen     no      QUEUE          │ ◷ mus-132 deferred work 0         Dec 08 18:00 deferral
+ ▲ no_progress · later   orchestrator   second time for a claim       look                yes     AMBIENT        │ ◷ mus-133 deferred work 1         Jan 07 17:42 deferral
+ tiers: INTERRUPT pushed now · QUEUE waits for your next look · AMBIENT strips and vitals · RECORD debrief only  │ not available yet · shelving, which expires and record…
+                                                                                                                 │
+ YOUR INBOX 21 unread as 8 items · read to #1870 ──────────────────────────────────────────────────────────────  │
+ ● #2011 17:31 health    push failures fail: webhook:phone 3 of 4 batches fa…  interrupt · health fail: at once  │
+ ◆ #2004 17:16 blocked   mus-61 · read_password: strip every trailing newlin…  queue · waits for your next look  │
+ ◆ #1997 16:38 blocked   uwb-142 · Need measured heights of anchors 3 and 4;…  queue · waits for your next look  │
+ ▲ #1990 16:23 chatter   notifier cursor warn→ok→warn · 3×                                  queue · held as one  │
+ · #1969 16:00 group     12 notices in 5m · 12 ready                         record · shown once for 12 notices  │
+ · #1885 15:24 health    notifier lag ok: p95 9 s (131 notices)                      record · paired with #1878  │
+ · #1878 15:10 health    notifier lag warn: p95 22 s (120 notices)             record · cleared itself at #1885  │
+ ✕ #1871 14:20 expired   gfs-208: the lease expired                        ambient · the orchestrator re-runs …  │
+                                                                                                                 │
+                                                                                                                 │
+                                                                                                                 │
+                                                                                                                 │
+                                                                                                                 │
+                                                                                                                 │
+                                                                                                                 │
+                                                                                                                 │
+                                                                                                                 │
+                                                                                                                 │
+                                                                                                                 │
+                                                                                                                 │
+                                                                                                                 │
+                                                                                                                 │
+                                                                                                                 │
+                                                                                                                 │
+  1  overview    5  health    6  debrief    t  text form    r  read now    q  quit                                                                               at @inbox

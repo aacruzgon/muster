@@ -1,0 +1,57 @@
+ muster 6 Debrief   ◆ 2 need you
+ since your last look 4h37m · 93 events · 21 notices…
+
+ Since you left   13:05 → 17:42 · your last look: re…
+ 21 closed (7 naming a PR), 2 now wait on you, 2
+ leases expired, 2 re-run; health left ok 4 times,
+ not yet recovered.
+
+ LANES 13:05 → now ──────────────────────────────────
+ health                         ━━━     ━━━━━━━━━━━━
+ you             ◆        ○     ○ ○   ○○○○ ◆    ◆ ○
+ debian:k13-pro… ──•─✓   ───•─✓──•─✓─•─✓    ──•──✓
+ debian:pr66-au… ──•─✓──•─✓   ───•─✓─•─✓──•─✓
+ debian:uwb-anc… ─────────────────────────•◆
+ mac:k11-contra… ──•─✓──•─✓─•─✓    ──•─✓──•─✓─•──✓
+ mac:o3-health     ─────•─✕─•─✓──•─✓   ───•─✓─•──✓
+ mac:r4-notifier               ─────✕┄○──────•──•──•
+ mac:uwb-fw-ota                        ─────•──────•
+ debian:pr59-au…                          ────•─◆
+ debian:d6-peer…                          ─────•────
+ debian:gfs-wal…                            ──•────•
+ debian:k12-age…                             ──•──•─
+ +2 more agents
+
+ WHAT CHANGED, RANKED FOR YOU 4 of 97 · needs you > w…
+ ◆ 17:16 mus-61                           needs you •
+   now blocked on you: read_password: strip every tr…
+ ◆ 16:38 uwb-142                          needs you •
+   now blocked on you: Need measured heights of anch…
+ ▲ 17:31 health                              not ok •
+   push failures fail: webhook:phone 3 of 4 batches …
+ ▲ 16:23 health                              not ok •
+   notifier cursor warn: cursor 48 s behind
+ + 93 more: 4 went wrong, 21 closed, 1 new, 37 notes…
+
+ PROJECTS closed when you left · closed while away · …
+ gfs    ━━━━━━━━━━━━━━━━━━━━━━━━━━━  134 → 141 of 160
+ mus    ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━  66 → 74 of 140
+ uwb    ━━━━━━━━━━━━━━━━━━━━━━━━━━━  159 → 168 of 210
+
+ THEN → NOW 13:05 vs 17:42 ──────────────────────────
+ open     ━━━━━━━━━━━━━━━━━━━━━───│   143 → 118   -25
+ claimed  ━│───────────────────────     5 → 7      +2
+ blocked  │────────────────────────     0 → 0      +0
+ on you   │────────────────────────     0 → 2      +2
+ closed                               359 → 383   +24
+ agents   ━│───────────────────────     4 → 7      +3
+ bar = now · tick = then
+
+ MARKERS AND WHAT COMES LATER ───────────────────────
+ • an unread notice of yours concerns it; it clears
+   when your read position passes it
+ replay (the scrubber, [ ] and { }) waits on events
+ by time across tasks: GET /v1/events?since=
+ (DESIGN.md §8, item 4)
+
+  1  overview    q  quit      at @debrief?since=13:05
