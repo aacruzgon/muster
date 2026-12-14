@@ -750,3 +750,172 @@ fn a_term_over_tantivy_s_limit_is_cut() {
         );
     });
 }
+
+/// SurrealDB's terms of `text`, each cut as the index cuts a term over its limit.
+fn cut(terms: Vec<String>) -> Vec<String> {
+    terms
+        .into_iter()
+        .map(|mut term| {
+            let mut end = term.len().min(muster_search::MAX_TERM_BYTES);
+            while !term.is_char_boundary(end) {
+                end -= 1;
+            }
+            term.truncate(end);
+            term
+        })
+        .collect()
+}
+
+/// Pieces of adversarial text (the audit of #456): stopwords in odd case next to digits, `²`,
+/// marks, joiners, underscores and apostrophes; characters whose case mapping changes their
+/// length or folds to ASCII (`İ`, `ẞ`, `ﬁ`, `K`, `ſ`, `Σ`); numbers that are letters
+/// (`Ⅻ`, `ⅻ`) or no word characters (`½`, `①`); digits of other scripts; whitespace that the
+/// regex and the tokenizer might read apart (U+85, U+1680, U+3000, U+FEFF, U+180E).
+const ADVERSARIAL: [&str; 48] = [
+    "ThE1",
+    "1tHe",
+    "the\u{b2}",
+    "\u{b2}THE",
+    "the\u{301}",
+    "\u{301}the",
+    "the\u{200d}x",
+    "the\u{200c}",
+    "_the_",
+    "'the'",
+    "the's",
+    "\u{130}nto",
+    "\u{131}n",
+    "\u{1e9e}",
+    "stra\u{df}e",
+    "\u{fb01}re",
+    "\u{212a}",
+    "\u{17f}",
+    "\u{17f}UCH",
+    "\u{3a3}\u{3a3}",
+    "\u{3c3}\u{3a3}a",
+    "\u{216b}the",
+    "\u{217b}",
+    "\u{bd}",
+    "\u{2460}a\u{2460}",
+    "\u{663}the\u{664}",
+    "\u{ff11}\u{ff41}",
+    "\u{1d7ce}x",
+    "\u{85}",
+    "\u{1680}",
+    "\u{3000}",
+    "\u{feff}",
+    "\u{180e}",
+    "\u{2028}\u{2029}",
+    "\t\r\n\u{b}\u{c}",
+    "...",
+    "--",
+    "!?#$%&*()",
+    "\u{1f600}\u{1f3fd}",
+    "\u{e000}",
+    "\u{10ffff}",
+    "\u{d7ff}\u{f900}",
+    "\u{e01}\u{e31}\u{e49}",
+    "\u{915}\u{94d}\u{937}",
+    "\u{5d0}\u{5b8}",
+    "ab\u{345}c",
+    "IPv6",
+    "x86_64",
+];
+
+/// A random character: any scalar value, letters and digits of many scripts among them.
+fn any_char(random: &mut fastrand::Rng) -> char {
+    loop {
+        let c = match random.u8(..4) {
+            0 => random.u32(..=0x10_ffff),
+            1 => random.u32(..0x3000),
+            _ => random.u32(0x20..0x250),
+        };
+        if let Some(c) = char::from_u32(c) {
+            return c;
+        }
+    }
+}
+
+/// Random adversarial text of about `bytes`: pieces, stopwords, words of the seed, random
+/// characters and separators.
+fn adversarial(random: &mut fastrand::Rng, bytes: usize) -> String {
+    let mut out = String::new();
+    while out.len() < bytes {
+        match random.u8(..6) {
+            0 => out.push_str(ADVERSARIAL[random.usize(..ADVERSARIAL.len())]),
+            1 => {
+                let word = STOPWORDS[random.usize(..STOPWORDS.len())];
+                for c in word.chars() {
+                    if random.bool() {
+                        out.extend(c.to_uppercase());
+                    } else {
+                        out.push(c);
+                    }
+                }
+            }
+            2 => out.push_str(TOKENS[random.usize(..TOKENS.len())]),
+            3 => {
+                for _ in 0..random.usize(1..6) {
+                    out.push(any_char(random));
+                }
+            }
+            4 => out.push_str(LETTERS_AND_DIGITS[random.usize(..LETTERS_AND_DIGITS.len())]),
+            _ => out.push_str([" ", "", "", "-", "\u{a0}", "\n", "1", "\u{b2}"][random.usize(..8)]),
+        }
+    }
+    out
+}
+
+/// The index's analyzer makes SurrealDB's terms of adversarial text too (the audit of #456):
+/// 2,000 short random texts, words around tantivy's term limit in characters of one to four
+/// bytes, and texts of 1.5 and 4 MiB; SurrealDB's terms cut as the index cuts them.
+#[test]
+fn the_index_s_analyzer_makes_surrealdb_s_terms_of_adversarial_text() {
+    run(|| async {
+        let db = functions().await;
+        let analyze = |text: String| {
+            let db = db.clone();
+            async move {
+                let mut reply = db
+                    .query("RETURN search::analyze('words', $text)")
+                    .bind(("text", text))
+                    .await
+                    .unwrap();
+                let terms: Vec<String> = reply.take(0).unwrap();
+                terms
+            }
+        };
+        let mut random = fastrand::Rng::with_seed(0x456);
+        let mut texts: Vec<String> = ADVERSARIAL.iter().map(|&t| t.to_owned()).collect();
+        for _ in 0..2000 {
+            let bytes = random.usize(1..200);
+            texts.push(adversarial(&mut random, bytes));
+        }
+        let max = muster_search::MAX_TERM_BYTES;
+        for letter in ["z", "\u{e9}", "\u{4e2d}", "\u{1d400}"] {
+            let each = letter.len();
+            for chars in [max / each - 1, max / each, max / each + 1, max / each + 2] {
+                let word = letter.repeat(chars);
+                texts.push(format!("the {word}1 {word} THE"));
+            }
+        }
+        texts.push(adversarial(&mut random, LIMIT + LIMIT / 2));
+        texts.push(adversarial(&mut random, 4 * LIMIT - 4096));
+        for text in texts {
+            let want = cut(analyze(text.clone()).await);
+            let got = muster_search::terms(&text);
+            if got != want {
+                let at = got.iter().zip(&want).position(|(a, b)| a != b);
+                panic!(
+                    "{} bytes, {} terms against {}, first difference at {at:?}: {:?} / {:?}; {:?}",
+                    text.len(),
+                    got.len(),
+                    want.len(),
+                    at.map(|i| &got[i]),
+                    at.map(|i| &want[i]),
+                    text.get(..200)
+                );
+            }
+        }
+    });
+}
