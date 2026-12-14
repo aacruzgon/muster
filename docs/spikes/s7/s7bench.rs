@@ -4,6 +4,8 @@
 //!   s7bench build DIR TEXT.jsonl HEAP_MB
 //!   s7bench query DIR [--project P] [--limit N] [--reps R] [--threads T] QUERY...
 //!   s7bench write DIR --n N --batch B
+//!   s7bench ids DIR QUERY        every task the query matches, an id a line (setcmp.py)
+//!   s7bench analyze              JSON strings on stdin, each one's terms as JSON (ancmp.py)
 //!
 //! One document per task: `id` ("lt01/57", for updates), `project`, `title`, `body` and `notes`
 //! (every note's body, a value each). The analyzer is Muster's `words` as near as tantivy has it:
@@ -323,12 +325,38 @@ fn write(dir: &str, args: &[String]) {
     );
 }
 
+/// Every task the query matches, its id a line (added in PR #448's audit).
+fn ids(dir: &str, q: &str) {
+    let (index, f) = open(dir);
+    let s = reader(&index).searcher();
+    let query = build_query(&f, q, None);
+    let set = s.search(&*query, &tantivy::collector::DocSetCollector).unwrap();
+    let mut out = String::new();
+    for a in set {
+        let d: TantivyDocument = s.doc(a).unwrap();
+        out.push_str(d.get_first(f.id).and_then(|v| v.as_str()).unwrap_or(""));
+        out.push('\n');
+    }
+    print!("{out}");
+}
+
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     match a.get(1).map(String::as_str) {
         Some("build") => build(&a[2], &a[3], a[4].parse().unwrap()),
         Some("query") => query(&a[2], &a[3..]),
         Some("write") => write(&a[2], &a[3..]),
-        _ => eprintln!("s7bench build|query|write ..."),
+        Some("ids") => ids(&a[2], &a[3]),
+        Some("analyze") => {
+            let mut an = analyzer();
+            for line in std::io::stdin().lock().lines() {
+                let line: String = serde_json::from_str(&line.unwrap()).unwrap();
+                let mut out = vec![];
+                let mut s = an.token_stream(&line);
+                while s.advance() { out.push(s.token().text.clone()); }
+                println!("{}", serde_json::to_string(&out).unwrap());
+            }
+        }
+        _ => eprintln!("s7bench build|query|write|ids|analyze ..."),
     }
 }
