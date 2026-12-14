@@ -786,3 +786,322 @@ async fn an_index_whose_feed_start_can_t_be_read_is_built_again_and_serves() {
     watching.abort();
     assert!(!failed.load(Ordering::SeqCst), "the open failed");
 }
+
+/// Tests the re-audit of #504 (muster-271) wrote: a failed text read on the feed's path, and a
+/// stress test of the guarantee, busy and never stale, across builds, restarts and failed reads.
+mod audit {
+    use std::sync::Mutex as StdMutex;
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Instant;
+
+    use tokio::sync::RwLock;
+
+    use super::*;
+
+    /// A word no other write uses, of consonants the stemmer leaves alone.
+    fn word(n: u64) -> String {
+        const ALPHA: &[u8] = b"bcdfghjklmnpqrtvwxz";
+        let mut s = String::from("zq");
+        let mut n = n;
+        loop {
+            s.push(char::from(ALPHA[usize::try_from(n % 19).unwrap()]));
+            n /= 19;
+            if n == 0 {
+                break;
+            }
+        }
+        s
+    }
+
+    fn ctx(clock: &MemClock, key: String) -> WriteContext {
+        clock.advance(SignedDuration::from_millis(1)).unwrap();
+        WriteContext {
+            agent: "mac:w1".parse().unwrap(),
+            idempotency: IdempotencyKey::new(key).unwrap(),
+            request_hash: RequestHash([7; 32]),
+            now: clock.now(),
+        }
+    }
+
+    fn new_task(title: &str) -> NewTask {
+        NewTask {
+            project: "uwb".parse().unwrap(),
+            title: Title::new(title).unwrap(),
+            body: String::new(),
+            kind: TaskKind::Task,
+            priority: Priority::DEFAULT,
+            labels: BTreeSet::new(),
+            acceptance: Vec::new(),
+            files: Vec::new(),
+            blocks: Vec::new(),
+            parent: None,
+        }
+    }
+
+    /// A failed read of the text of tasks the feed brought leaves the index serving: the follower
+    /// goes back, and a later poll reads them again (the re-audit of #504).
+    #[tokio::test]
+    async fn a_failed_text_read_of_what_the_feed_brought_keeps_the_index_serving() {
+        let mut fx = Fx::new().await;
+        let _ = fx.task("Relay restart", "").await;
+        fx.start_polling(Duration::from_millis(50));
+        let generation = fx.ready().await.index_dir().unwrap();
+        *fx.store.failing_texts.lock().unwrap() = 3;
+        let _ = fx.task("Yak shaving", "").await;
+        let failed = Arc::new(AtomicBool::new(false));
+        let watching = {
+            let (state, failed) = (fx.state.clone(), Arc::clone(&failed));
+            tokio::spawn(async move {
+                loop {
+                    if matches!(state.search().state(), IndexState::Failed(_)) {
+                        failed.store(true, Ordering::SeqCst);
+                    }
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            })
+        };
+        until_found(&fx, "yak", &["uwb-2"]).await;
+        watching.abort();
+        assert!(!failed.load(Ordering::SeqCst), "the index failed");
+        assert_eq!(
+            *fx.store.failing_texts.lock().unwrap(),
+            0,
+            "the reads failed"
+        );
+        assert_eq!(fx.ready().await.index_dir().unwrap(), generation);
+        assert!(matches!(fx.state.search().state(), IndexState::Ready(_)));
+    }
+
+    #[derive(Default, Debug)]
+    struct Counts {
+        ok: AtomicUsize,
+        building: AtomicUsize,
+        behind: AtomicUsize,
+        failed: AtomicUsize,
+        checked_words: AtomicUsize,
+        first_after_new_index: AtomicUsize,
+        first_after_restart: AtomicUsize,
+        writes: AtomicUsize,
+        rebuilds: AtomicUsize,
+        restarts: AtomicUsize,
+        text_faults: AtomicUsize,
+    }
+
+    /// Writers commit and hand over, as routes do, and only then count a write acknowledged;
+    /// searchers check that every write acknowledged before their `fresh()` is in the index
+    /// it answers with; meanwhile the index is built again for imports, the keeper is crashed
+    /// and started again (no write in flight across a crash: a process's routes die with it),
+    /// and text reads fail. Busy answers are fine; a stale `Ok` fails the test.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+    async fn stress_rebuilds_and_failed_text_reads() {
+        stress(true, false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+    async fn stress_rebuilds_and_restarts() {
+        stress(false, true).await;
+    }
+
+    async fn stress(faults: bool, restarts: bool) {
+        let fx = Fx::new().await;
+        let mem = Arc::clone(&fx.mem);
+        let store = Arc::clone(&fx.store);
+        let clock = fx.clock.clone();
+        let root = fx.root();
+        let start = |poll: Duration| {
+            let state = Fx::state_over(&store, &clock, Some(&root));
+            state.search().set_poll(poll);
+            let running = tokio::spawn(run(state.clone()));
+            (state, running)
+        };
+        let (state, running) = start(Duration::from_millis(200));
+        let _ = tokio::time::timeout(PATIENCE, state.search().wait_ready())
+            .await
+            .unwrap();
+        let live = Arc::new(RwLock::new((state, running)));
+        let acked: Arc<StdMutex<Vec<(TaskId, String)>>> = Arc::new(StdMutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let counts = Arc::new(Counts::default());
+        let next = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let mut jobs = Vec::new();
+        for w in 0..4 {
+            let (mem, clock, live, acked, stop, counts, next) = (
+                Arc::clone(&mem),
+                clock.clone(),
+                Arc::clone(&live),
+                Arc::clone(&acked),
+                Arc::clone(&stop),
+                Arc::clone(&counts),
+                Arc::clone(&next),
+            );
+            jobs.push(tokio::spawn(async move {
+                let mut mine: Vec<TaskId> = Vec::new();
+                let mut n = 0_u64;
+                while !stop.load(Ordering::SeqCst) {
+                    n += 1;
+                    let k = next.fetch_add(1, Ordering::SeqCst);
+                    let w_ = word(k);
+                    let held = live.read().await;
+                    let id = if n % 3 == 0 && !mine.is_empty() {
+                        let id = mine[usize::try_from(k).unwrap() % mine.len()].clone();
+                        let _ = mem
+                            .add_note(
+                                &ctx(&clock, format!("n{w}-{n}")),
+                                &id,
+                                NoteKind::Progress,
+                                w_.clone(),
+                                &rsp,
+                            )
+                            .await
+                            .unwrap();
+                        id
+                    } else {
+                        let task = fresh(
+                            mem.create_task(&ctx(&clock, format!("c{w}-{n}")), new_task(&w_), &rsp)
+                                .await
+                                .unwrap(),
+                        );
+                        mine.push(task.id.clone());
+                        task.id
+                    };
+                    held.0.search().changed(&id);
+                    acked.lock().unwrap().push((id, w_));
+                    drop(held);
+                    counts.writes.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }));
+        }
+        for _ in 0..4 {
+            let (live, acked, stop, counts) = (
+                Arc::clone(&live),
+                Arc::clone(&acked),
+                Arc::clone(&stop),
+                Arc::clone(&counts),
+            );
+            jobs.push(tokio::spawn(async move {
+                let mut generation = None;
+                let mut handle: Option<usize> = None;
+                while !stop.load(Ordering::SeqCst) {
+                    let snapshot: Vec<(TaskId, String)> = acked.lock().unwrap().clone();
+                    let (state, handle_id) = {
+                        let held = live.read().await;
+                        (held.0.clone(), counts.restarts.load(Ordering::SeqCst))
+                    };
+                    match state.search().fresh().await {
+                        Ok(index) => {
+                            counts.ok.fetch_add(1, Ordering::SeqCst);
+                            let dir = index.index_dir().unwrap();
+                            if generation.as_ref() != Some(&dir) {
+                                if generation.is_some() {
+                                    counts.first_after_new_index.fetch_add(1, Ordering::SeqCst);
+                                }
+                                generation = Some(dir);
+                            }
+                            if handle != Some(handle_id) {
+                                if handle.is_some() {
+                                    counts.first_after_restart.fetch_add(1, Ordering::SeqCst);
+                                }
+                                handle = Some(handle_id);
+                            }
+                            // The latest writes, most likely missing, and a sample of the rest.
+                            let len = snapshot.len();
+                            for (i, (id, w)) in snapshot.iter().enumerate() {
+                                if i + 40 < len && i % 37 != 0 {
+                                    continue;
+                                }
+                                let hits = found(&index, w);
+                                assert!(
+                                    hits.contains(&id.to_string()),
+                                    "STALE: {id} ({w}) acknowledged before the search, not in its answer {hits:?}"
+                                );
+                                counts.checked_words.fetch_add(1, Ordering::SeqCst);
+                            }
+                        }
+                        Err(NotReady::Building) => {
+                            counts.building.fetch_add(1, Ordering::SeqCst);
+                        }
+                        Err(NotReady::Behind) => {
+                            counts.behind.fetch_add(1, Ordering::SeqCst);
+                        }
+                        Err(e) => {
+                            if counts.failed.load(Ordering::SeqCst) % 500 == 0 {
+                                eprintln!("failed at {:?}: {e} (restarts {})", Instant::now(), counts.restarts.load(Ordering::SeqCst));
+                            }
+                            counts.failed.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            }));
+        }
+        let until = Instant::now() + Duration::from_secs(40);
+        let mut round = 0_u32;
+        while Instant::now() < until {
+            round += 1;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            // The clock keeps time, as `musterd`'s does: the overlap a start reads again is 5 s
+            // of commits, not every commit since the test began.
+            clock.advance(SignedDuration::from_millis(250)).unwrap();
+            // The clock keeps time, as `musterd`'s does: the overlap a start reads again is 5 s
+            // of commits, not every commit since the test began.
+            clock.advance(SignedDuration::from_millis(250)).unwrap();
+            match round % 24 {
+                1 | 4 | 13 | 16 if faults => {
+                    *store.failing_texts.lock().unwrap() = 2;
+                    counts.text_faults.fetch_add(1, Ordering::SeqCst);
+                }
+                8 => {
+                    live.read().await.0.search().rebuild();
+                    counts.rebuilds.fetch_add(1, Ordering::SeqCst);
+                }
+                20 if restarts => {
+                    let mut held = live.write().await;
+                    held.1.abort();
+                    let _ = (&mut held.1).await;
+                    // The old process is gone, its index's files let go, before the next starts.
+                    held.0 = Fx::state_over(&store, &clock, None);
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    *held = start(Duration::from_millis(if round % 48 == 20 {
+                        3_600_000
+                    } else {
+                        200
+                    }));
+                    counts.restarts.fetch_add(1, Ordering::SeqCst);
+                }
+                _ => {}
+            }
+        }
+        stop.store(true, Ordering::SeqCst);
+        for job in jobs {
+            job.await.unwrap();
+        }
+        eprintln!("stress: {counts:?}");
+        assert!(counts.first_after_new_index.load(Ordering::SeqCst) > 0);
+        assert!(!restarts || counts.restarts.load(Ordering::SeqCst) > 0);
+        assert!(counts.ok.load(Ordering::SeqCst) > 20);
+        // Once the writes stop, the last keeper (a restarted one, if there were restarts)
+        // serves, and every write acknowledged is in its index. Whether an answer came between
+        // restarts depends on the machine: a restart's catch-up of a few hundred tasks takes
+        // seconds in a debug build under load.
+        let state = live.read().await.0.clone();
+        *store.failing_texts.lock().unwrap() = 0;
+        let index = tokio::time::timeout(PATIENCE, async {
+            loop {
+                if let Ok(index) = state.search().fresh().await {
+                    return index;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the last keeper serves");
+        for (id, w) in acked.lock().unwrap().iter() {
+            assert!(
+                found(&index, w).contains(&id.to_string()),
+                "STALE: {id} ({w}) acknowledged, not in the last keeper's index"
+            );
+        }
+        live.write().await.1.abort();
+    }
+}
