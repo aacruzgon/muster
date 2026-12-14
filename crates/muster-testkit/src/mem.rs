@@ -1615,10 +1615,9 @@ impl Store for MemStore {
             for (_, note) in &file.notes {
                 record_note(tx, note)?;
             }
-            for (line, link) in plan.links {
+            for (line, link) in plan.links.into_iter().chain(plan.crossing) {
                 match tx.add_link(link.clone()) {
                     Ok(()) => plan.result.links += 1,
-                    Err(StoreError::LinkExists) => (),
                     Err(e @ (StoreError::Cycle | StoreError::SecondParent)) => {
                         return Err(ImportError::Graph(Box::new(e)).at(line));
                     }

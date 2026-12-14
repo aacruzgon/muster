@@ -149,7 +149,7 @@ fn import_crossing_links_bump_both_ends_once_and_refuse_a_second_parent() {
     run(|| async {
         let store = mem_store().await;
         let mut a = file("a", 2);
-        let mut b = file("b", 1);
+        let mut b = file("b", 2);
         let crossing = link(LinkKind::ParentOf, "b-1", "a-1");
         a.links.push((4, crossing.clone()));
         b.links.push((3, crossing.clone()));
@@ -163,7 +163,7 @@ fn import_crossing_links_bump_both_ends_once_and_refuse_a_second_parent() {
             panic!()
         };
         assert_eq!(first.skipped_links, [crossing]);
-        b.links.push((5, link(LinkKind::ParentOf, "a-2", "a-1")));
+        b.links.push((5, link(LinkKind::ParentOf, "b-2", "a-1")));
         let request = ctx("mac:x", "b", 2, now);
         let bad = store.import(&request, &b, &respond).await.unwrap_err();
         assert!(
@@ -252,5 +252,40 @@ fn import_overlapping_files_cannot_both_skip_the_crossing_link() {
             direct.links(edge.from(), NonZeroU32::MIN).await.unwrap(),
             [edge]
         );
+    });
+}
+
+#[test]
+fn import_writes_the_links_between_its_own_tasks_in_pages() {
+    run(|| async {
+        let store = mem_store().await;
+        let mut a = file("a", 600);
+        // More than a page of one kind, and another kind beside it.
+        for n in 2..=600 {
+            let child = format!("a-{n}");
+            a.links
+                .push((601 + n, link(LinkKind::ParentOf, "a-1", &child)));
+        }
+        a.links
+            .push((1300, link(LinkKind::RelatesTo, "a-2", "a-3")));
+        let now = Timestamp::now();
+        let Written::Fresh(imported) = store
+            .import(&ctx("mac:x", "a", 1, now), &a, &respond)
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(imported.links, 600);
+        let pages = store
+            .export(NonZeroU32::new(1000).unwrap())
+            .collect()
+            .await
+            .unwrap();
+        assert_eq!(pages.links.len(), 600);
+        let root: TaskId = "a-1".parse().unwrap();
+        let events = store.events(&root).await.unwrap();
+        assert_eq!(events.len(), 600, "its creation and one for each child");
+        assert_eq!(store.task(&root).await.unwrap().rev.get(), 4);
     });
 }

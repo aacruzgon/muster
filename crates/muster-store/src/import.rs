@@ -62,6 +62,9 @@ pub enum ImportError {
     /// A claim must be released before writing the file.
     #[error("task {0} still has a claim")]
     Claim(TaskId),
+    /// A link between two tasks outside the file's projects, which no export holds.
+    #[error("neither end of the link is in the file's projects")]
+    Unrelated,
     /// A commit cannot represent another event at this revision.
     #[error("too many events or revisions for {0}")]
     Exhausted(TaskId),
@@ -80,8 +83,10 @@ impl ImportError {
 /// What to write after resolving references against both the file and the transaction.
 #[derive(Debug, Default)]
 pub struct ImportPlan<'a> {
-    /// Links with both ends present, without repeats in the file.
+    /// Links between two of the file's tasks, without repeats, their graph rules checked.
     pub links: Vec<(usize, &'a Link)>,
+    /// Links to tasks already in the database, each to be added by `link`'s rules.
+    pub crossing: Vec<(usize, &'a Link)>,
     /// New tasks whose revisions also change by linking to a previously imported task.
     pub bump: BTreeSet<TaskId>,
     /// Counts and omissions, completed when the links have been written.
@@ -170,6 +175,9 @@ impl ImportFile {
                 continue;
             }
             let ends = [link.from(), link.to()];
+            if ends.iter().all(|id| !projects.contains_key(&id.project)) {
+                return Err(ImportError::Unrelated.at(*line));
+            }
             for id in ends {
                 if projects.contains_key(&id.project) && !tasks.contains(id) {
                     return Err(ImportError::Missing(id.clone()).at(*line));
@@ -185,11 +193,86 @@ impl ImportFile {
             if ends.iter().any(|id| outside.contains(*id)) {
                 plan.bump
                     .extend(ends.into_iter().filter(|id| tasks.contains(id)).cloned());
+                plan.crossing.push((*line, link));
+            } else {
+                plan.links.push((*line, link));
             }
-            plan.links.push((*line, link));
         }
+        check_graph(&plan.links)?;
         Ok(plan)
     }
+}
+
+/// `link`'s rules for edges between tasks that nothing else links to yet: one parent, and
+/// no `blocks` or `parent_of` cycle. The refusal names the first line that breaks one.
+fn check_graph(links: &[(usize, &Link)]) -> StoreResult<()> {
+    let mut children = HashSet::new();
+    let mut refused = links
+        .iter()
+        .find(|(_, l)| l.kind() == LinkKind::ParentOf && !children.insert(l.to()))
+        .map(|(line, _)| (*line, StoreError::SecondParent));
+    for kind in [LinkKind::Blocks, LinkKind::ParentOf] {
+        let edges: Vec<_> = links
+            .iter()
+            .filter(|(_, l)| l.kind() == kind)
+            .copied()
+            .collect();
+        if let Some(line) = closing_line(&edges)
+            && refused.as_ref().is_none_or(|(first, _)| line < *first)
+        {
+            refused = Some((line, StoreError::Cycle));
+        }
+    }
+    refused.map_or(Ok(()), |(line, e)| {
+        Err(ImportError::Graph(Box::new(e)).at(line))
+    })
+}
+
+/// The line of the first edge that closes a cycle: the last of the shortest cyclic prefix.
+fn closing_line(edges: &[(usize, &Link)]) -> Option<usize> {
+    if !cyclic(edges) {
+        return None;
+    }
+    let (mut without, mut with) = (0, edges.len());
+    while with - without > 1 {
+        let middle = usize::midpoint(without, with);
+        if cyclic(&edges[..middle]) {
+            with = middle;
+        } else {
+            without = middle;
+        }
+    }
+    Some(edges[with - 1].0)
+}
+
+/// Whether the edges hold a cycle: take away each task with nothing left pointing at it,
+/// and its edges, until none is left to take. A cycle's edges stay.
+fn cyclic(edges: &[(usize, &Link)]) -> bool {
+    let mut into: HashMap<&TaskId, usize> = HashMap::new();
+    let mut from: HashMap<&TaskId, Vec<&TaskId>> = HashMap::new();
+    for (_, link) in edges {
+        into.entry(link.from()).or_default();
+        *into.entry(link.to()).or_default() += 1;
+        from.entry(link.from()).or_default().push(link.to());
+    }
+    let mut free: Vec<&TaskId> = into
+        .iter()
+        .filter(|(_, n)| **n == 0)
+        .map(|(id, _)| *id)
+        .collect();
+    let mut taken = 0;
+    while let Some(id) = free.pop() {
+        for next in from.get(id).into_iter().flatten() {
+            taken += 1;
+            if let Some(n) = into.get_mut(next) {
+                *n -= 1;
+                if *n == 0 {
+                    free.push(next);
+                }
+            }
+        }
+    }
+    taken < edges.len()
 }
 
 const ROWS: Param = Param::new("rows");
@@ -215,18 +298,19 @@ pub(crate) async fn apply(
     let mut plan = file.plan(&projects_in(tx).await?, &outside)?;
     // Two files with a crossing link can each see the other project missing.
     // Even an omitted edge must contend on the graph, so one retries and adds it.
-    if !plan.result.skipped_links.is_empty() {
+    if !plan.links.is_empty() || !plan.result.skipped_links.is_empty() {
         write::bump_graph(tx).await?;
     }
     create_projects(tx, file).await?;
     let mut history = History::default();
     history.tasks(tx, ctx, file, &plan.bump).await?;
     history.notes(tx, ctx, file).await?;
+    history.links(tx, ctx, &plan.links).await?;
+    plan.result.links = u32::try_from(plan.links.len()).unwrap_or(u32::MAX);
     let mut commit = write::Commit::imported(ctx, history.revs, history.seqs)?;
-    for (line, link) in plan.links {
+    for (line, link) in plan.crossing {
         match write::add_link(tx, &mut commit, link).await {
             Ok(()) => plan.result.links += 1,
-            Err(Fail::Store(StoreError::LinkExists)) => (),
             Err(Fail::Store(e @ (StoreError::Cycle | StoreError::SecondParent))) => {
                 return Err(ImportError::Graph(Box::new(e)).at(line).into());
             }
@@ -258,6 +342,16 @@ struct History {
 }
 
 impl History {
+    /// The task's next place among this commit's events about it.
+    fn place(&mut self, id: &TaskId, line: usize) -> Result<u16, Fail> {
+        let next = self.seqs.entry(id.clone()).or_insert(0);
+        let seq = *next;
+        *next = seq
+            .checked_add(1)
+            .ok_or_else(|| ImportError::Exhausted(id.clone()).at(line))?;
+        Ok(seq)
+    }
+
     async fn tasks(
         &mut self,
         tx: &Tx,
@@ -306,14 +400,7 @@ impl History {
             let mut events = Vec::new();
             for (line, note) in batch {
                 let rev = self.revs[&note.task];
-                let next = self
-                    .seqs
-                    .get_mut(&note.task)
-                    .expect("plan checked note task");
-                let seq = *next;
-                *next = seq
-                    .checked_add(1)
-                    .ok_or_else(|| ImportError::Exhausted(note.task.clone()).at(*line))?;
+                let seq = self.place(&note.task, *line)?;
                 let mut row = Object::new();
                 row.insert("task", task_record(&note.task));
                 row.insert("author", note.author.to_string());
@@ -336,6 +423,48 @@ impl History {
             }
             tx.run(Stmt::new("INSERT INTO note $rows RETURN NONE").bind(ROWS, rows))
                 .await?;
+            tx.run(Stmt::new("INSERT INTO event $rows RETURN NONE").bind(ROWS, events))
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// The edges between the file's tasks, in pages: the plan checked their rules, and
+    /// one `link` at a time a project's 10,000 edges outlast the deadline.
+    async fn links(
+        &mut self,
+        tx: &Tx,
+        ctx: &WriteContext,
+        links: &[(usize, &Link)],
+    ) -> Result<(), Fail> {
+        for batch in links.chunks(BATCH) {
+            for kind in [
+                LinkKind::Blocks,
+                LinkKind::ParentOf,
+                LinkKind::RelatesTo,
+                LinkKind::Duplicates,
+            ] {
+                let edges: Vec<_> = batch
+                    .iter()
+                    .filter(|(_, l)| l.kind() == kind)
+                    .map(|(_, l)| *l)
+                    .collect();
+                write::relate_all(tx, kind, &edges).await?;
+            }
+            let mut events = Vec::new();
+            for (line, link) in batch {
+                for id in [link.from(), link.to()] {
+                    let seq = self.place(id, *line)?;
+                    events.push(event(
+                        ctx,
+                        id,
+                        self.revs[id],
+                        seq,
+                        EventVerb::Linked,
+                        write::link_json(link),
+                    )?);
+                }
+            }
             tx.run(Stmt::new("INSERT INTO event $rows RETURN NONE").bind(ROWS, events))
                 .await?;
         }
