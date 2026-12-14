@@ -204,6 +204,25 @@ Every command takes `--json` and prints one JSON document on stdout; errors go t
 | 8 | Not authorized: a missing or wrong machine token, a peer the server's peer check refuses (in `tailscale` mode, a node that isn't allowed: [Security](security.md#peer-check-modes)), or an agent whose machine isn't the token's | Report; don't work around it |
 | 9 | Internal error: an invariant is broken on the server (it found a record that doesn't add up), or a local I/O failure the CLI can't recover from (reading standard input, writing standard output, finding the working directory). A bug or a broken environment, not the caller's fault; not retryable | Report it; don't change the command |
 
+### Exit codes and sysexits.h
+
+POSIX says little more than that 0 is success and non-zero is failure, and shells use 126, 127 and above 128 themselves. BSD's `sysexits.h` (64 to 78) is the nearest convention, but it isn't a standard. Muster keeps its own 0 to 9: they are the contract agents parse (golden files in `tests/golden/errors/`), and some have no `sysexits.h` equivalent. The table is for reference only. Neither `muster` nor `musterd admin` has an exit code from 64 to 78 (`muster run` [passes on its command's status](#muster-run), whatever it is). The server does in one case: `musterd` exits 78 (`EX_CONFIG`) when a schema or a sign-in [stops it from starting](operations.md#services-on-the-pc).
+
+| Muster | Meaning | Nearest `sysexits.h` | Note |
+| --- | --- | --- | --- |
+| 0 | Done | `EX_OK` (0) | |
+| 1 | Bad input or refused rule | `EX_USAGE` (64), `EX_DATAERR` (65) | 64 for a command line that doesn't parse, 65 for input a rule refuses |
+| 2 | Not found | `EX_NOINPUT` (66) | Loose: 66 is about an input file. "No ready task" has none |
+| 3 | Already claimed | none | |
+| 4 | Lease lost | none | |
+| 5 | Busy | `EX_TEMPFAIL` (75) | |
+| 6 | Server or database unavailable | `EX_UNAVAILABLE` (69) | |
+| 7 | Version mismatch | `EX_PROTOCOL` (76) | The nearest for a CLI and server that don't match |
+| 8 | Not authorized | `EX_NOPERM` (77) | |
+| 9 | Internal error | `EX_SOFTWARE` (70), `EX_IOERR` (74) | 74 for the CLI's local I/O failures |
+
+The admin commands use the same meanings, with the details in [their table](#administration); this table doesn't map each detail. The API side does follow standards (HTTP status codes, RFC 9457 problem details and `Retry-After`): see [The HTTP API](#the-http-api).
+
 ## The HTTP API
 
 The API is defined by an [OpenAPI 3.2](https://spec.openapis.org/oas/v3.2) document, `openapi.yaml`, generated from the Rust types in `muster-api`. That document is the contract. The CLI, tests and any later client are checked against it, so the server and its clients can't drift apart unnoticed.
