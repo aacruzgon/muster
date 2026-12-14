@@ -16,9 +16,13 @@ use muster_ui::screens::Screen;
 use muster_ui::snapshot::Snapshot;
 use muster_ui::theme::{Mode, Style, Theme};
 
-mod common;
-
-use common::fixture;
+/// The fixture `name`.
+fn fixture(name: &str) -> Snapshot {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(format!("{name}.json"));
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
 
 fn id(text: &str) -> TaskId {
     text.parse().unwrap()
@@ -55,7 +59,7 @@ fn add_note(s: &mut Snapshot, task: &str, author: &str, at: Timestamp) {
 
 /// The screen's text, as a pane without graphics shows it.
 fn text(s: &Snapshot, focus: Focus, cols: u16) -> String {
-    let r = Render {
+    let render = Render {
         screen: Screen::Overview,
         cols,
         rows: 200,
@@ -66,14 +70,19 @@ fn text(s: &Snapshot, focus: Focus, cols: u16) -> String {
         task: None,
         focus: Some(focus),
     };
-    let m = Model::new(s, s.taken_at, r.tz.clone());
-    let mut c = Canvas::new(r.cols, r.rows, Theme::new(r.mode), Pixels::TextOnly);
-    muster_ui::draw(&r, &m, &mut c);
-    let f = c.finish();
-    (0..f.cells.area.height)
-        .map(|y| {
-            (0..f.cells.area.width)
-                .map(|x| f.cells[(x, y)].symbol())
+    let model = Model::new(s, s.taken_at, render.tz.clone());
+    let mut canvas = Canvas::new(
+        render.cols,
+        render.rows,
+        Theme::new(render.mode),
+        Pixels::TextOnly,
+    );
+    muster_ui::draw(&render, &model, &mut canvas);
+    let frame = canvas.finish();
+    (0..frame.cells.area.height)
+        .map(|row| {
+            (0..frame.cells.area.width)
+                .map(|col| frame.cells[(col, row)].symbol())
                 .collect::<String>()
                 .trim_end()
                 .to_owned()
