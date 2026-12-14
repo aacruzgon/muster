@@ -7,24 +7,33 @@
 //! - **Heartbeat**: its claim's last 3 hours, notes as dots, and the lease ring. A renewal
 //!   writes no event, so the sawtooth of past renewals isn't known; turns and tokens are
 //!   not recorded at all.
-//! - **Supervision**: the time since a person (an agent of kind `human`, or named
-//!   `human`) last acted on its task, an event or a note, or since the claim began; and
-//!   since the first responder (the orchestrator) did. The **tolerance** is the median,
-//!   over its record's closed tasks read in full, of each one's longest claimed stretch
-//!   without a person's touch: learned from the lane's history, as DESIGN.md P10 asks.
+//! - **Supervision**: the time since a person last acted on its task, an event or a note,
+//!   or since the claim began; and since an orchestrator did. A person is an agent named
+//!   `human` (`mac:human`): many workers report the kind `human`, so the kind alone says
+//!   nothing. An orchestrator is any other agent that acted on the task without holding it
+//!   and wasn't started by a launcher (the agents list shows no `launcher`): the API
+//!   doesn't record which agent orchestrates a worker, and an orchestrator runs under its
+//!   own session's name. Until it did, its calls were recorded as `human`'s, so a person's
+//!   touch from before the first orchestrator act Muster read may be the orchestrator's,
+//!   and the screen says so. The **tolerance** is the median, over its record's closed
+//!   tasks read in full, of each one's longest stretch, while a claim was held, without a
+//!   person's touch: learned from the lane's history, as DESIGN.md P10 asks.
 //! - **Track record**: the tasks held (now or last) by agents of its kind and model in its
 //!   role, over 30 days ([`crate::focus::record`]): closed done, released, expired, taken
-//!   back, and for work, the audits its closes were due: a close that names a pull
-//!   request no audit task names is a **missed audit**, counted as a failure.
+//!   back, and for work, the audits its closes were due. A close is audited when an audit
+//!   task links to it ([`focus::linked_audits`]); one that names its pull request in its
+//!   holders' notes after audit tasks began, with none linked, is a **missed audit**,
+//!   counted as a failure; one from before audit tasks began has no audit recorded and
+//!   counts neither way.
 
 use jiff::{SignedDuration, Timestamp};
 use muster_api::{ActorView, AgentView, Growing, HistoryView, NoteView, TaskView};
-use muster_core::{AgentId, AgentKind, EventVerb, Outcome};
+use muster_core::{AgentId, AgentKind, EventVerb, Outcome, TaskKind};
 
-use crate::focus::{self, Make, Role, audited_pr};
+use crate::focus::{self, Make, Role};
 use crate::markdown;
 use crate::metrics::Scrape;
-use crate::model::{Model, Yours, pr_named};
+use crate::model::{Model, Yours};
 use crate::snapshot::Snapshot;
 
 /// How far back the heartbeat looks.
@@ -56,7 +65,12 @@ pub struct Touch {
     pub human: Option<Timestamp>,
     /// Since then, or since the claim began.
     pub since_human: SignedDuration,
-    /// The first responder, when the agents list names one.
+    /// That touch is from before the first orchestrator act Muster read, when the
+    /// orchestrator's calls may still have been recorded as `human`'s: it may be the
+    /// orchestrator's.
+    pub human_maybe_orchestrator: bool,
+    /// The orchestrator that last acted on its task since the claim began, else the first
+    /// responder when the agents list names one.
     pub orchestrator: Option<AgentId>,
     /// When it last acted on the task, if it did since the claim began.
     pub orchestrated: Option<Timestamp>,
@@ -90,10 +104,13 @@ pub struct Record {
     pub due: usize,
     /// Of those, the ones an audit task names.
     pub audited: usize,
-    /// Of those, the ones whose audit closed done.
+    /// Of those, the ones whose newest audit closed done.
     pub passed: usize,
-    /// The ones no audit task names: missed, a failure.
+    /// The ones no audit task links to: missed, a failure.
     pub missed: usize,
+    /// Closes done before audit tasks began, with none linked: no audit recorded, not
+    /// counted either way.
+    pub before_audits: usize,
     /// The median claim, over the claims read in full that ended.
     pub median_claim: Option<SignedDuration>,
     /// How many tasks of the record were read in full (events and notes).
@@ -167,10 +184,11 @@ impl AgentDetail {
                 })
         };
         let (record, runs) = record(s, &record_tasks, &group);
-        let touch = task
-            .as_ref()
-            .and_then(|t| t.claim.as_ref())
-            .map(|c| touch(m, c.claimed_at, &events, &notes, &runs));
+        let touch = task.as_ref().and_then(|t| {
+            let c = t.claim.as_ref()?;
+            let holders = crate::provenance::holders(t, &events);
+            Some(touch(m, c.claimed_at, &events, &notes, &holders, &runs))
+        });
         let mut newest_first = notes.clone();
         newest_first.reverse();
         Self {
@@ -203,10 +221,44 @@ impl AgentDetail {
     }
 }
 
-/// Whether `agent` is a person: its kind is `human`, or its name is.
-fn is_person(s: &Snapshot, agent: &AgentId) -> bool {
+/// Whether `agent` is a person: it is named `human` (and, when listed, of kind `human`).
+/// Workers that report the kind `human` aren't people.
+pub fn is_person(s: &Snapshot, agent: &AgentId) -> bool {
     agent.name() == "human"
-        || focus::agent_view(s, agent).is_some_and(|v| v.kind == Growing::Known(AgentKind::Human))
+        && focus::agent_view(s, agent).is_none_or(|v| v.kind == Growing::Known(AgentKind::Human))
+}
+
+/// Whether `agent`, acting on a task `holders` held, is an orchestrator: not a holder, not
+/// a person, and listed with no launcher (a launcher starts workers and auditors).
+pub fn is_orchestrator(s: &Snapshot, agent: &AgentId, holders: &[AgentId]) -> bool {
+    !holders.contains(agent)
+        && !is_person(s, agent)
+        && focus::agent_view(s, agent).is_some_and(|v| v.launcher.is_none())
+}
+
+/// The first act of an orchestrator Muster read, on any task read in full: before it, the
+/// orchestrator's calls may have been recorded as `human`'s.
+fn first_orchestrator_act(s: &Snapshot) -> Option<Timestamp> {
+    let d = s.dossiers.as_ref()?;
+    d.details
+        .iter()
+        .flat_map(|t| {
+            let events = t.events.as_deref().unwrap_or_default();
+            let holders = crate::provenance::holders(&t.task, events);
+            let by_event: Vec<Timestamp> = events
+                .iter()
+                .filter(|e| actor(e).is_some_and(|a| is_orchestrator(s, a, &holders)))
+                .map(|e| e.at)
+                .collect();
+            let by_note = t
+                .notes
+                .iter()
+                .flatten()
+                .filter(|n| is_orchestrator(s, &n.author, &holders))
+                .map(|n| n.created_at);
+            by_event.into_iter().chain(by_note).collect::<Vec<_>>()
+        })
+        .min()
 }
 
 /// Who made `e`, when an agent did.
@@ -217,23 +269,23 @@ fn actor(e: &HistoryView) -> Option<&AgentId> {
     }
 }
 
-/// When agents for which `who` holds last acted on the task since `from`: an event they
-/// made or a note they wrote.
+/// When, and by whom, agents for which `who` holds last acted on the task since `from`:
+/// an event they made or a note they wrote.
 fn last_touch(
     from: Timestamp,
     events: &[HistoryView],
     notes: &[NoteView],
     who: impl Fn(&AgentId) -> bool,
-) -> Option<Timestamp> {
+) -> Option<(Timestamp, AgentId)> {
     let by_event = events
         .iter()
-        .filter(|e| e.at >= from && actor(e).is_some_and(&who))
-        .map(|e| e.at);
+        .filter(|e| e.at >= from)
+        .filter_map(|e| actor(e).filter(|a| who(a)).map(|a| (e.at, a.clone())));
     let by_note = notes
         .iter()
         .filter(|n| n.created_at >= from && who(&n.author))
-        .map(|n| n.created_at);
-    by_event.chain(by_note).max()
+        .map(|n| (n.created_at, n.author.clone()));
+    by_event.chain(by_note).max_by_key(|(at, _)| *at)
 }
 
 /// Supervision of a claim that began at `claimed_at`.
@@ -242,20 +294,27 @@ fn touch(
     claimed_at: Timestamp,
     events: &[HistoryView],
     notes: &[NoteView],
+    holders: &[AgentId],
     runs: &[SignedDuration],
 ) -> Touch {
-    let human = last_touch(claimed_at, events, notes, |a| is_person(m.snapshot, a));
-    let orchestrator = AgentDetail::orchestrator(m);
-    let orchestrated = orchestrator
-        .as_ref()
-        .and_then(|o| last_touch(claimed_at, events, notes, |a| a == o));
+    let s = m.snapshot;
+    let human = last_touch(claimed_at, events, notes, |a| is_person(s, a)).map(|(at, _)| at);
+    let orchestrated = last_touch(claimed_at, events, notes, |a| {
+        is_orchestrator(s, a, holders)
+    });
+    let human_maybe_orchestrator =
+        human.is_some_and(|h| first_orchestrator_act(s).is_none_or(|first| h < first));
     let since = |at: Option<Timestamp>| m.now.duration_since(at.unwrap_or(claimed_at));
+    let orchestrated_at = orchestrated.as_ref().map(|(at, _)| *at);
     Touch {
         since_human: since(human),
-        since_orchestrator: since(orchestrated),
+        since_orchestrator: since(orchestrated_at),
         human,
-        orchestrator,
-        orchestrated,
+        human_maybe_orchestrator,
+        orchestrator: orchestrated
+            .map(|(_, a)| a)
+            .or_else(|| AgentDetail::orchestrator(m)),
+        orchestrated: orchestrated_at,
         tolerance: (runs.len() >= TOLERANCE_RUNS).then(|| (median(runs), runs.len())),
         runs: runs.len(),
     }
@@ -317,6 +376,8 @@ fn record(
     };
     let mut claims = Vec::new();
     let mut runs = Vec::new();
+    let person = |a: &AgentId| is_person(s, a);
+    let began = focus::audits_began(&s.tasks);
     for t in tasks {
         let closed = t.outcome.is_some();
         let done = t.outcome == Some(Growing::Known(Outcome::Done));
@@ -332,13 +393,13 @@ fn record(
             r.read += 1;
         }
         tally(&mut r, events, group);
-        let (stretches, held) = stretches(s, events);
+        let (stretches, held) = stretches(events, &person);
         claims.extend(held);
         if closed && let Some(longest) = stretches.into_iter().max() {
             runs.push(longest);
         }
-        if done && focus::role(t) == Role::Worker {
-            audits(&mut r, s, t, notes);
+        if done && focus::role(t) == Role::Worker && t.kind.known() != Some(&TaskKind::Epic) {
+            audits(&mut r, s, t, events, notes, began);
         }
     }
     r.median_claim = (!claims.is_empty()).then(|| median(&claims));
@@ -376,8 +437,13 @@ fn tally(r: &mut Record, events: &[HistoryView], group: &dyn Fn(&AgentId) -> boo
 }
 
 /// A task's claimed stretches without a person's touch, and its claims' lengths: each
-/// claim, from its start (or revival) to its end, cut where a person acted.
-fn stretches(s: &Snapshot, events: &[HistoryView]) -> (Vec<SignedDuration>, Vec<SignedDuration>) {
+/// claim, from its start (or revival) to its end, cut where a person acted while it was
+/// held. A person's act while nobody held it (a link, an unblock, a close after a
+/// release) starts nothing: that wait isn't a worker running unsupervised.
+fn stretches(
+    events: &[HistoryView],
+    person: &dyn Fn(&AgentId) -> bool,
+) -> (Vec<SignedDuration>, Vec<SignedDuration>) {
     let mut stretches = Vec::new();
     let mut held = Vec::new();
     let mut start: Option<Timestamp> = None;
@@ -399,9 +465,10 @@ fn stretches(s: &Snapshot, events: &[HistoryView]) -> (Vec<SignedDuration>, Vec<
                     held.push(e.at.duration_since(at));
                 }
             }
-            _ if actor(e).is_some_and(|a| is_person(s, a)) => {
-                if let Some(at) = start.replace(e.at) {
+            _ if actor(e).is_some_and(person) => {
+                if let Some(at) = start {
                     stretches.push(e.at.duration_since(at));
+                    start = Some(e.at);
                 }
             }
             _ => {}
@@ -410,31 +477,42 @@ fn stretches(s: &Snapshot, events: &[HistoryView]) -> (Vec<SignedDuration>, Vec<
     (stretches, held)
 }
 
-/// A close done by work: due an audit when its report (or its notes) names a pull
-/// request; audited when an audit task names it; missed when none does.
-fn audits(r: &mut Record, s: &Snapshot, t: &TaskView, notes: &[NoteView]) {
-    let Some(pr) = t
-        .report
-        .as_deref()
-        .and_then(pr_named)
-        .or_else(|| notes.iter().rev().find_map(|n| pr_named(&n.body)))
-    else {
+/// A close done by work: audited when an audit task links to it, its newest audit's
+/// outcome counting; with none linked, no audit recorded when it closed before audit
+/// tasks began, else missed when its holders' notes name its pull request. Its links
+/// unread, nothing is known.
+fn audits(
+    r: &mut Record,
+    s: &Snapshot,
+    t: &TaskView,
+    events: &[HistoryView],
+    notes: &[NoteView],
+    began: Option<Timestamp>,
+) {
+    let Some(links) = focus::links_of(s, &t.id) else {
         return;
     };
-    r.due += 1;
-    let audit = s
-        .tasks
-        .iter()
-        .filter(|a| audited_pr(a) == Some(pr))
-        .max_by_key(|a| a.updated_at);
-    match audit {
-        Some(a) => {
-            r.audited += 1;
-            if a.outcome == Some(Growing::Known(Outcome::Done)) {
-                r.passed += 1;
-            }
+    if let Some(newest) = focus::linked_audits(&s.tasks, &t.id, links).last() {
+        r.due += 1;
+        r.audited += 1;
+        if newest.outcome == Some(Growing::Known(Outcome::Done)) {
+            r.passed += 1;
         }
-        None => r.missed += 1,
+        return;
+    }
+    let closed = events
+        .iter()
+        .rev()
+        .find(|e| e.verb == Growing::Known(EventVerb::Closed))
+        .map_or(t.updated_at, |e| e.at);
+    if began.is_none_or(|b| closed < b) {
+        r.before_audits += 1;
+        return;
+    }
+    let holders = crate::provenance::holders(t, events);
+    if focus::worker_pr(t.report.as_deref(), notes, &holders).is_some() {
+        r.due += 1;
+        r.missed += 1;
     }
 }
 
@@ -446,7 +524,77 @@ fn unread(s: &Snapshot, agent: &AgentId) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
-    use super::task_item;
+    use jiff::{SignedDuration, Timestamp};
+    use muster_api::HistoryView;
+    use muster_core::AgentId;
+
+    use super::{Record, median, stretches, tally, task_item};
+
+    /// An event `verb` by `who` at minute `min` of a day.
+    fn event(verb: &str, who: &str, min: i64) -> HistoryView {
+        let at =
+            "2026-12-08T08:00:00Z".parse::<Timestamp>().unwrap() + SignedDuration::from_mins(min);
+        serde_json::from_value(serde_json::json!({
+            "id": format!("e{min}"), "task": "mus-1", "actor": {"agent": who},
+            "verb": verb, "at": at.to_string()
+        }))
+        .unwrap()
+    }
+
+    fn person(a: &AgentId) -> bool {
+        a.name() == "human"
+    }
+
+    fn mins(v: &[SignedDuration]) -> Vec<i64> {
+        v.iter().map(SignedDuration::as_mins).collect()
+    }
+
+    #[test]
+    fn a_persons_act_cuts_a_claimed_stretch_and_starts_none_while_nobody_holds_it() {
+        let events = [
+            event("claimed", "mac:w", 0),
+            event("note_added", "mac:human", 30),
+            event("released", "mac:w", 100),
+            // The orchestrator, as mac:human, links and closes hours after the release.
+            event("linked", "mac:human", 200),
+            event("closed", "mac:human", 500),
+        ];
+        let (runs, held) = stretches(&events, &person);
+        assert_eq!(mins(&runs), [30, 70]);
+        assert_eq!(mins(&held), [100]);
+        // Another agent's note cuts nothing.
+        let events = [
+            event("claimed", "mac:w", 0),
+            event("note_added", "mac:orchestrator", 30),
+            event("closed", "mac:w", 90),
+        ];
+        assert_eq!(mins(&stretches(&events, &person).0), [90]);
+    }
+
+    #[test]
+    fn released_by_its_holder_or_taken_back_by_another() {
+        let events = [
+            event("claimed", "mac:w", 0),
+            event("released", "mac:w", 10),
+            event("claimed", "mac:w", 20),
+            event("released", "mac:w", 30),
+            event("claimed", "mac:w", 40),
+            event("released", "mac:human", 50),
+            event("claimed", "mac:w", 60),
+            event("expired", "mac:w", 70),
+        ];
+        let mut r = Record::default();
+        tally(&mut r, &events, &|a: &AgentId| a.name() == "w");
+        assert_eq!((r.released, r.taken_back, r.expired), (2, 1, 1));
+    }
+
+    #[test]
+    fn the_median_of_an_even_count_is_the_lower_middle() {
+        let d = |m: i64| SignedDuration::from_mins(m);
+        assert_eq!(median(&[d(40), d(10), d(30), d(20)]), d(20));
+        assert_eq!(median(&[d(3), d(1), d(2)]), d(2));
+        assert_eq!(median(&[d(5)]), d(5));
+    }
 
     #[test]
     fn a_plan_is_a_markdown_task_list() {

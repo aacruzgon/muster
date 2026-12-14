@@ -1,18 +1,19 @@
  muster Agent   ◆ 2 need you
-
+                                    1–54 of 71 · j k
  ◑ mac:r4-notifier
  working on mus-88 · R4: notifier, inbox and push
  adapters
  lease ■■■□ 11m left of 15m
  claude · opus 5.5 · role worker · launcher rex-agent
- · seen 3m ago
+ · run r4-notifier · machine mac · first seen Dec 06
+ 17:42 · seen 3m ago
 
  INTENT  from the brief
  The notifier: change feed → inbox, once; holder
  notices; subscriptions; push adapters (rex,
  webhook); the inbox API; lease_expiring scan.
 
- ITS PLAN  the worker says so
+ ITS PLAN  the agent says so
  ✓ feed reader with overlap and delivered set
  ✓ notice write once (notice_once), batching
  ✓ holder notices from the claim
@@ -23,20 +24,25 @@
 
  SUPERVISION  without you
  since you touched it 2h41m · none since the claim ·
- tolerance ~2h40m (median run without a person, 5
+ tolerance ~2h40m (median run without a person, 6
  runs)
- since the orchestrator 2h19m
+ since the orchestrator 2h19m · mac:alancruz-ad last
+ acted at 15:23
+ you = an agent named human · orchestrator = a
+ non-holder with no launcher
 
  TRACK RECORD  claude · opus 5.5 · worker · 30 days
- 13 tasks held
- 5 closed done
+ 14 tasks held
+ 6 closed done
  0 released
  4/5 closes audited
- 1 missed audits · fail
+ 1 missed audit · fail
  2 lease expiries
  2h00m median claim
  0 taken back
- a missed audit counts as a fail
+ audits are linked audit tasks; a missed audit counts
+ as a fail · 1 closed before audit tasks began: no
+ audit recorded, not counted · 7 of 14 read in full
 
  NOTES  newest first
  17:39 progress Plan:
@@ -48,10 +54,4 @@
  reader.
 
  HEARTBEAT  turns and tokens: not recorded
- claimed 15:01 · 5 notes
-
- ITS INBOX
- 0 unread
- its notices: not available yet (DESIGN.md §8, item
- 6)
-  esc      j k      o      qat @agent/mac:r4-notifier
+  esc      j k      o      q   @agent/mac:r4-notifier

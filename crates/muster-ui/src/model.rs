@@ -835,8 +835,13 @@ fn waiting(notes: &[NoteView], now: Timestamp) -> Option<Waiting> {
 /// `pull/N`, any case: a number needs the `#` or the `pull/` before it, so `PR 2
 /// days` names none, and neither does an issue's bare `#N`.
 pub fn pr_named(text: &str) -> Option<u64> {
+    prs_named(text).last().copied()
+}
+
+/// Every pull request `text` names, by [`pr_named`]'s rule, in the order they appear.
+pub fn prs_named(text: &str) -> Vec<u64> {
     let lower = text.to_lowercase();
-    let mut found = None;
+    let mut found: Vec<(usize, u64)> = Vec::new();
     for (lead, hash) in [("pr", true), ("pull request", true), ("pull/", false)] {
         for (at, _) in lower.match_indices(lead) {
             let before = lower[..at].chars().next_back();
@@ -855,14 +860,13 @@ pub fn pr_named(text: &str) -> Option<u64> {
             if digits.is_empty() || rest[digits.len()..].starts_with(char::is_alphanumeric) {
                 continue;
             }
-            if let Ok(n) = digits.parse()
-                && found.is_none_or(|(f, _)| at > f)
-            {
-                found = Some((at, n));
+            if let Ok(n) = digits.parse() {
+                found.push((at, n));
             }
         }
     }
-    found.map(|(_, n)| n)
+    found.sort_by_key(|(at, _)| *at);
+    found.into_iter().map(|(_, n)| n).collect()
 }
 
 /// A task's display status.
@@ -1143,7 +1147,7 @@ pub fn short(d: SignedDuration) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{pr_named, short};
+    use super::{pr_named, prs_named, short};
     use jiff::SignedDuration;
 
     #[test]
@@ -1163,6 +1167,10 @@ mod tests {
         assert_eq!(pr_named("PR #12abc"), None);
         assert_eq!(pr_named("PR #"), None);
         assert_eq!(pr_named("ünïcödé PR #5"), Some(5));
+        assert_eq!(
+            prs_named("PR #462 is ready; it waits on pull/471 and PR #462's CI"),
+            [462, 471, 462]
+        );
     }
 
     #[test]

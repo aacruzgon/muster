@@ -8,25 +8,25 @@
  The notices contract (docs/notices.md, ADR       │                                               │parent      ◌ mus-70 Phase 3
  0006): in muster-core, NoticeKind with the       │claim work  PR    CI    audit merge close      │blocks      ◑ mus-88 R4: noti…
  holder kinds, a Subscription keyed by agent,     │audit mus-80 closed done                       │blocks      ◌ mus-93 O3: heal…
- Notice and PushTarget; the inbox Store methods;  │4 Muster saw · 1 the worker's word · 2 not re… │relates     ✓ mus-77 ADR 0006…
- the /v1 operations and views; openapi.yaml…      │                                               │
-                                                  │ ● created                          rev 1 · p1 │CLAIMS epoch · agent · end ───
- ACCEPTANCE 5· who says it is met ─────────────── │   11:02 · mac:alancruz-ad       Muster saw it │1  mac:k1… 12:40–14:31 expired
- ◌ NoticeKind: holder kin…  claimed · report only │ ● claimed, epoch 1                            │1  mac:k11… 14:48–16:12 closed
- ◌ Subscription keyed by …  claimed · report only │   12:40 · mac:k11-contract      Muster saw it │held 3h15m · lapsed 17m
- ◌ inbox Store methods, M…  claimed · report only │ ● lease expired              renewals stopped │
- ◌ listInbox, markInboxRe…  claimed · report only │   14:31 · reaper                Muster saw it │COST later: budgets ──────────
- ◌ openapi.yaml regenerat…  claimed · report only │ ● revived     the same holder; nobody took it │not available yet · with the …
- claimed = the worker's report says so; verified  │   14:48 · mac:k11-contract      Muster saw it │
- = an audit, test or check outside the worker:…   │ ◌ report: PR #66 opened: 4 commits o…  a note │SOURCES ──────────────────────
-                                                  │   15:20 · mac:k11-contract        worker says │● Muster saw it (an event)
- REPORT mac:k11-contract · 16:12 ──────────────── │ ◌ PR #66 named            its notes or report │□ recorded evidence (shape-ch…
- “K11 done. NoticeKind, Notice, PushTarget in     │   15:20                           worker says │◌ the worker says so
-  core; Store notice methods declared, MemStore   │ ◌ finding: F1 must-fix: Subscription…  a note │○ looked up live, not stored
-  follows them; 4 /v1 ops with views;             │   15:41 · debian:pr66-audit       worker says │musterd never calls GitHub;
-  openapi.yaml regenerated; muster schema inbox…  │ ◌ finding: Re-audit: no must-fix lef…  a note │the UI makes no live lookup…
-                                                  │   15:58 · debian:pr66-audit       worker says │
- NOTES 5· newest first ────────────────────────── │ ● audit mus-80: closed done     an audit task │
+ Notice and PushTarget; the inbox Store methods;  │4 Muster saw · 1 an agent's word · 2 not reco… │relates     ✓ mus-77 ADR 0006…
+ the /v1 operations and views; openapi.yaml…      │                                               │relates     ✓ mus-80 Audit PR…
+                                                  │ ● created                          rev 1 · p1 │
+ ACCEPTANCE 5· who says it is met ─────────────── │   11:02 · mac:alancruz-ad       Muster saw it │CLAIMS epoch · agent · end ───
+ ◌ NoticeKind: holder kin…  claimed · report only │ ● claimed, epoch 1                            │1  mac:k1… 12:40–14:31 expired
+ ◌ Subscription keyed by …  claimed · report only │   12:40 · mac:k11-contract      Muster saw it │1  mac:k11… 14:48–16:12 closed
+ ◌ inbox Store methods, M…  claimed · report only │ ● lease expired              renewals stopped │held 3h15m · lapsed 17m
+ ◌ listInbox, markInboxRe…  claimed · report only │   14:31 · reaper                Muster saw it │
+ ◌ openapi.yaml regenerat…  claimed · report only │ ● revived     the same holder; nobody took it │COST later: budgets ──────────
+ claimed = the worker's report says so; verified  │   14:48 · mac:k11-contract      Muster saw it │not available yet · with the …
+ = an audit, test or check outside the worker:…   │ ◌ report: PR #66 opened: 4 commits o…  a note │
+                                                  │   15:20 · mac:k11-contract         agent says │SOURCES ──────────────────────
+ REPORT mac:k11-contract · 16:12 ──────────────── │ ◌ PR #66 named             its holders' notes │● Muster saw it (an event)
+ “K11 done. NoticeKind, Notice, PushTarget in     │   15:20                            agent says │□ recorded evidence (shape-ch…
+  core; Store notice methods declared, MemStore   │ ◌ finding: F1 must-fix: Subscription…  a note │◌ an agent says so (the worke…
+  follows them; 4 /v1 ops with views;             │   15:41 · debian:pr66-audit        agent says │○ looked up live, not stored
+  openapi.yaml regenerated; muster schema inbox…  │ ◌ finding: Re-audit: no must-fix lef…  a note │musterd never calls GitHub;
+                                                  │   15:58 · debian:pr66-audit        agent says │the UI makes no live lookup…
+ NOTES 5· newest first ────────────────────────── │ ● audit mus-80: closed dona linked audit task │
  15:58  finding   Re-audit: no must-fix left.     │   16:05 · debian:pr66-audit     Muster saw it │
  15:41  finding   F1 must-fix: Subscription key.  │ ● closed done                                 │
  15:20  report    PR #66 opened: 4 commits on ag… │   16:12 · mac:alancruz-ad       Muster saw it │

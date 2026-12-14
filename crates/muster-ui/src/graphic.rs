@@ -879,12 +879,12 @@ impl Graphic {
                 .take(w)
                 .map(|r| match r {
                     Rung::Done => ('■', Ink::Fg2),
-                    Rung::Current => ('□', Ink::Fg),
+                    Rung::Current => ('◑', Ink::Fg),
                     Rung::Paused => ('◇', Ink::You),
                     Rung::Todo => ('□', Ink::Line2),
                     Rung::Unrecorded => ('·', Ink::Line2),
                     Rung::Said => ('◌', Ink::Warn),
-                    Rung::Stale => ('□', Ink::Warn),
+                    Rung::Stale => ('▲', Ink::Warn),
                 })
                 .collect(),
             Self::Timeline {

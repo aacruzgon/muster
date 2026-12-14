@@ -109,10 +109,15 @@ fn a_close_with_its_audit_climbs_four_rungs_and_the_worker_vouches_for_the_pr() 
     );
     assert_eq!((p.evidence(), p.said(), p.unrecorded()), (4, 1, 2));
     assert_eq!(p.pr.map(|(n, _)| n), Some(66));
-    let audit = p.audit.as_ref().expect("its audit");
+    let audit = p.audit().expect("its audit");
     assert_eq!(audit.task, id("mus-80"));
     assert!(audit.passed() && !audit.stale(), "{audit:?}");
-    assert!(!p.missed_audit);
+    assert!(!p.missed_audit && !p.before_audits);
+    // Its close time is the audit's `closed` event, not its last change (a note 20 s on).
+    assert_eq!(
+        audit.closed_at.map(|t| t.to_string()).as_deref(),
+        Some("2026-12-08T16:05:00Z")
+    );
     // Acceptance: the report of a close done claims each criterion; none is verified.
     assert_eq!(p.criteria.len(), 5);
     assert!(p.criteria.iter().all(|c| c.claimed));
@@ -135,18 +140,74 @@ fn the_claims_show_the_lapse_and_the_revival() {
     );
 }
 
+/// The task `id` of `s`'s list, as JSON, to make a variant from.
+fn task_json(s: &Snapshot, task: &str) -> serde_json::Value {
+    serde_json::to_value(s.tasks.iter().find(|t| t.id == id(task)).unwrap()).unwrap()
+}
+
+/// Puts `task` (JSON) in `s`'s list, in place of the task with its id.
+fn put_task(s: &mut Snapshot, task: serde_json::Value) {
+    let t: muster_api::TaskView = serde_json::from_value(task).unwrap();
+    s.tasks.retain(|o| o.id != t.id);
+    s.tasks.push(t);
+}
+
+/// `task`'s full read in `s`.
+fn read_mut<'a>(s: &'a mut Snapshot, task: &str) -> &'a mut muster_api::TaskDetail {
+    s.dossiers
+        .as_mut()
+        .unwrap()
+        .details
+        .iter_mut()
+        .find(|d| d.task.id == id(task))
+        .unwrap()
+}
+
+/// Links audit `audit` to `task`, as the audit procedure does.
+fn link(s: &mut Snapshot, audit: &str, task: &str) {
+    read_mut(s, task).links.push(
+        serde_json::from_value(serde_json::json!({
+            "kind": "relates_to", "from": audit, "to": task
+        }))
+        .unwrap(),
+    );
+}
+
 #[test]
 fn work_by_its_holder_after_the_audit_makes_the_audit_stale_and_others_dont() {
     let mut s = fixture("task-detail");
-    let after_audit = provenance(&s, "mus-80").task.updated_at + SignedDuration::from_mins(2);
+    // The audit closed at 16:05:00 (its event); a note at 16:05:20 is its last change.
+    let closed = "2026-12-08T16:05:00Z".parse::<Timestamp>().unwrap();
     // The orchestrator's note after the audit (a merge, say) is not work on the change.
-    add_note(&mut s, "mus-74", "mac:alancruz-ad", after_audit);
+    add_note(
+        &mut s,
+        "mus-74",
+        "mac:alancruz-ad",
+        closed + SignedDuration::from_mins(2),
+    );
     let p = provenance(&s, "mus-74");
-    assert!(!p.audit.as_ref().unwrap().stale());
-    // A note by the task's holder is: the audit may not cover what merged.
-    add_note(&mut s, "mus-74", "mac:k11-contract", after_audit);
+    assert!(!p.audit().unwrap().stale());
+    // Nor is the holder's note after the task closed (16:12).
+    add_note(
+        &mut s,
+        "mus-74",
+        "mac:k11-contract",
+        closed + SignedDuration::from_mins(9),
+    );
     let p = provenance(&s, "mus-74");
-    assert!(p.audit.as_ref().unwrap().stale());
+    assert!(!p.audit().unwrap().stale(), "{:?}", p.audit());
+    assert_eq!(p.rungs[4], Rung::Done);
+    // A note by the task's holder between the audit's close and the task's is, even
+    // before the audit's last change: the audit may not cover what merged.
+    add_note(
+        &mut s,
+        "mus-74",
+        "mac:k11-contract",
+        closed + SignedDuration::from_secs(10),
+    );
+    let p = provenance(&s, "mus-74");
+    assert!(p.audit().unwrap().stale());
+    assert_eq!(p.audit().unwrap().after, 1);
     assert_eq!(p.rungs[4], Rung::Stale);
     assert_eq!(p.evidence(), 3);
     assert!(
@@ -154,19 +215,113 @@ fn work_by_its_holder_after_the_audit_makes_the_audit_stale_and_others_dont() {
             .iter()
             .any(|st| st.what.contains("may not cover the merged head"))
     );
+    // The text twin says so in words and marks the rung apart from one not reached.
+    let page = text(&s, Focus::Task(id("mus-74")), 60);
+    assert!(page.contains("■■◌·▲·■"), "{page}");
+    assert!(page.contains("may not cover the merged head"), "{page}");
 }
 
 #[test]
-fn a_close_naming_a_pr_no_audit_task_names_is_a_missed_audit() {
+fn an_audit_that_did_not_pass_is_never_stale() {
     let mut s = fixture("task-detail");
-    let audit = s.tasks.iter_mut().find(|t| t.id == id("mus-80")).unwrap();
-    audit.title = serde_json::from_value(serde_json::json!("closed work")).unwrap();
-    audit.labels.clear();
+    let mut audit = task_json(&s, "mus-80");
+    audit["outcome"] = serde_json::json!("wont_fix");
+    put_task(&mut s, audit);
+    let closed = "2026-12-08T16:05:00Z".parse::<Timestamp>().unwrap();
+    add_note(
+        &mut s,
+        "mus-74",
+        "mac:k11-contract",
+        closed + SignedDuration::from_mins(1),
+    );
     let p = provenance(&s, "mus-74");
-    assert!(p.audit.is_none());
-    assert!(p.missed_audit);
+    let a = p.audit().unwrap();
+    assert!(!a.passed() && !a.stale() && a.after == 1, "{a:?}");
+    assert_eq!(p.rungs[4], Rung::Todo);
+    let page = text(&s, Focus::Task(id("mus-74")), 171);
+    assert!(!page.contains("audit may be stale"), "{page}");
+    assert!(page.contains("audit mus-80 closed wont_fix"), "{page}");
+}
+
+#[test]
+fn audits_are_the_linked_audit_tasks_not_pull_request_numbers() {
+    let mut s = fixture("task-detail");
+    // Another task's audit names the same pull request in its title: not linked, not ours.
+    let mut other = task_json(&s, "mus-80");
+    other["id"] = serde_json::json!("mus-99");
+    other["created_at"] = serde_json::json!("2026-12-08T16:30:00Z");
+    other["updated_at"] = serde_json::json!("2026-12-08T16:40:00Z");
+    put_task(&mut s, other);
+    let p = provenance(&s, "mus-74");
+    assert_eq!(p.audits.len(), 1);
+    assert_eq!(p.audit().unwrap().task, id("mus-80"));
+    // Unlinked, the audit titled `Audit PR #66` isn't this task's: a missed audit.
+    read_mut(&mut s, "mus-74")
+        .links
+        .retain(|l| l.from != id("mus-80"));
+    let p = provenance(&s, "mus-74");
+    assert!(p.audit().is_none());
+    assert!(p.missed_audit && !p.before_audits);
     assert_eq!(p.rungs[4], Rung::Todo);
     assert!(text(&s, Focus::Task(id("mus-74")), 171).contains("missed audit"));
+}
+
+#[test]
+fn a_re_audit_is_the_newest_linked_audit_task() {
+    let mut s = fixture("task-detail");
+    // A re-audit, created after the first and still claimed.
+    let mut again = task_json(&s, "mus-80");
+    again["id"] = serde_json::json!("mus-99");
+    again["title"] = serde_json::json!("Audit PR #66: re-audit");
+    again["status"] = serde_json::json!("in_progress");
+    again["created_at"] = serde_json::json!("2026-12-08T16:20:00Z");
+    again["updated_at"] = serde_json::json!("2026-12-08T16:21:00Z");
+    again["claim"] = serde_json::json!({
+        "agent": "debian:pr66-audit", "epoch": 1,
+        "claimed_at": "2026-12-08T16:21:00Z", "lease_until": "2099-01-01T00:00:00Z"
+    });
+    for k in ["outcome", "report", "last_claim"] {
+        again.as_object_mut().unwrap().remove(k);
+    }
+    put_task(&mut s, again);
+    link(&mut s, "mus-99", "mus-74");
+    let p = provenance(&s, "mus-74");
+    let ids: Vec<String> = p.audits.iter().map(|a| a.task.to_string()).collect();
+    assert_eq!(ids, ["mus-80", "mus-99"]);
+    assert_eq!(p.audit().unwrap().task, id("mus-99"));
+    assert_eq!(p.rungs[4], Rung::Current);
+    assert!(
+        p.steps.iter().any(|st| st.what.contains("an earlier head")),
+        "{:?}",
+        p.steps
+    );
+}
+
+#[test]
+fn a_close_from_before_audit_tasks_began_has_no_audit_recorded() {
+    let mut s = fixture("task-detail");
+    read_mut(&mut s, "mus-74")
+        .links
+        .retain(|l| l.from != id("mus-80"));
+    // Every audit task created after mus-74 closed (16:12).
+    let audits: Vec<String> = s
+        .tasks
+        .iter()
+        .filter(|t| focus::role(t) == Role::Auditor)
+        .map(|t| t.id.to_string())
+        .collect();
+    for a in &audits {
+        let mut t = task_json(&s, a);
+        t["created_at"] = serde_json::json!("2026-12-08T17:00:00Z");
+        put_task(&mut s, t);
+    }
+    let p = provenance(&s, "mus-74");
+    assert!(p.before_audits && !p.missed_audit, "{:?}", p.audits);
+    assert_eq!(p.rungs[4], Rung::Unrecorded);
+    assert_eq!(p.unrecorded_names(), "CI, audit, merge");
+    let page = text(&s, Focus::Task(id("mus-74")), 171);
+    assert!(page.contains("no audit recorded"), "{page}");
+    assert!(!page.contains("missed audit"), "{page}");
 }
 
 #[test]
@@ -189,6 +344,8 @@ fn the_task_twin_keeps_the_reading_order() {
     let order = [
         "mus-74",
         "evidence",
+        "2 not recorded (CI,",
+        "BRIEF",
         "ACCEPTANCE",
         "PROVENANCE",
         "lease expired",
@@ -196,6 +353,9 @@ fn the_task_twin_keeps_the_reading_order() {
         "NOTES",
         "LINKS",
         "CLAIMS",
+        "COST",
+        "LANE",
+        "SOURCES",
     ];
     let mut at = 0;
     for word in order {
@@ -233,10 +393,55 @@ fn supervision_counts_from_the_claim_and_the_orchestrators_last_act() {
         Some("mac:alancruz-ad")
     );
     assert!(t.orchestrated.is_some());
-    // The tolerance is learned from the record's closed runs read in full.
+    // The orchestrator: the agent with no launcher that answered its question, 15:23.
+    assert_eq!(
+        t.orchestrated.map(|at| at.to_string()).as_deref(),
+        Some("2026-12-08T15:23:00Z")
+    );
+    // The tolerance is learned from the record's closed runs read in full: 111, 120,
+    // 160, 250 (mus-63, cut by a person's note at 50 min), 360 and 420 minutes; the
+    // median of six is the lower middle.
     let (tolerance, runs) = t.tolerance.expect("enough runs");
-    assert_eq!(runs, 5);
-    assert!(tolerance > SignedDuration::from_hours(1), "{tolerance:?}");
+    assert_eq!(runs, 6);
+    assert_eq!(tolerance, SignedDuration::from_mins(160));
+}
+
+#[test]
+fn a_worker_of_kind_human_is_not_a_person() {
+    let mut s = fixture("agent-detail");
+    let before = agent(&s, "mac:r4-notifier").touch.unwrap();
+    let at = s.taken_at - SignedDuration::from_mins(20);
+    let Some(muster_ui::snapshot::Answer::Answered(list)) = s.agents.as_mut() else {
+        panic!("the agents list")
+    };
+    let mut worker = list.agents[0].clone();
+    worker.agent = "mac:m-k11".parse().unwrap();
+    worker.name = "m-k11".to_owned();
+    worker.kind = serde_json::from_value(serde_json::json!("human")).unwrap();
+    list.agents.push(worker);
+    add_note(&mut s, "mus-88", "mac:m-k11", at);
+    let after = agent(&s, "mac:r4-notifier").touch.unwrap();
+    assert_eq!(after.human, before.human);
+    assert_eq!(after.since_human, before.since_human);
+}
+
+#[test]
+fn a_persons_touch_before_any_orchestrator_act_may_be_the_orchestrators() {
+    let mut s = fixture("agent-detail");
+    let at = s.taken_at - SignedDuration::from_mins(20);
+    add_note(&mut s, "mus-88", "mac:human", at);
+    let t = agent(&s, "mac:r4-notifier").touch.unwrap();
+    // The orchestrator acted, under its own name, long before: the touch is yours.
+    assert!(!t.human_maybe_orchestrator);
+    // With no orchestrator act read (it isn't listed), it may be the orchestrator's.
+    let Some(muster_ui::snapshot::Answer::Answered(list)) = s.agents.as_mut() else {
+        panic!("the agents list")
+    };
+    list.agents.retain(|a| a.agent.name() != "alancruz-ad");
+    let t = agent(&s, "mac:r4-notifier").touch.unwrap();
+    assert!(t.human_maybe_orchestrator);
+    let page = text(&s, Focus::Agent("mac:r4-notifier".parse().unwrap()), 60);
+    assert!(page.contains("recorded as human's"), "{page}");
 }
 
 #[test]
@@ -244,6 +449,7 @@ fn a_persons_note_cuts_the_run_it_falls_in() {
     let mut s = fixture("agent-detail");
     let before = agent(&s, "mac:r4-notifier").touch.unwrap();
     // A person's note on the claimed task: the time since you touched it starts there.
+    // (The run it cuts in the tolerance is checked in agent_detail's own tests.)
     let at = s.taken_at - SignedDuration::from_mins(20);
     let d = s
         .dossiers
@@ -270,11 +476,51 @@ fn a_persons_note_cuts_the_run_it_falls_in() {
 fn the_track_record_counts_a_missed_audit_as_a_fail() {
     let s = fixture("agent-detail");
     let r = agent(&s, "mac:r4-notifier").record;
-    assert_eq!(r.done, 5);
-    assert_eq!((r.due, r.audited, r.missed), (5, 4, 1));
-    assert_eq!(r.succeeded(), 4);
+    assert_eq!(r.done, 6);
+    // Four closes have a linked audit, one names its PR with none linked (missed), and
+    // one closed before audit tasks began: no audit recorded, counted neither way.
+    assert_eq!((r.due, r.audited, r.passed, r.missed), (5, 4, 4, 1));
+    assert_eq!(r.before_audits, 1);
+    assert_eq!(r.succeeded(), 5);
     assert_eq!(r.expired, 2);
-    assert_eq!(r.read, 6);
+    assert_eq!(r.read, 7);
+    let page = text(&s, Focus::Agent("mac:r4-notifier".parse().unwrap()), 60);
+    assert!(page.contains("1 missed audit · fail"), "{page}");
+    assert!(page.contains("1 closed before audit tasks began"), "{page}");
+}
+
+#[test]
+fn a_release_by_its_holder_is_released_and_by_another_is_taken_back() {
+    let mut s = fixture("agent-detail");
+    let d = read_mut(&mut s, "mus-60");
+    let claim = d
+        .events
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|e| e.verb.to_string() == "claimed")
+        .unwrap()
+        .clone();
+    let at = |mins: i64| claim.at - SignedDuration::from_mins(mins);
+    let event = |verb: &str, who: &str, at: Timestamp| {
+        let mut e = claim.clone();
+        e.verb = serde_json::from_value(serde_json::json!(verb)).unwrap();
+        e.actor = muster_api::ActorView::Agent(who.parse().unwrap());
+        e.at = at;
+        e
+    };
+    let earlier = [
+        event("claimed", "mac:k12-old", at(300)),
+        event("released", "mac:k12-old", at(290)),
+        event("claimed", "mac:k12-old", at(200)),
+        event("released", "mac:k12-old", at(190)),
+        event("claimed", "mac:k12-old", at(100)),
+        event("released", "mac:alancruz-ad", at(90)),
+    ];
+    let events = d.events.as_mut().unwrap();
+    events.splice(0..0, earlier);
+    let r = agent(&s, "mac:r4-notifier").record;
+    assert_eq!((r.released, r.taken_back), (2, 1));
 }
 
 #[test]
@@ -304,6 +550,11 @@ fn the_agent_twin_keeps_the_reading_order() {
         "SUPERVISION",
         "TRACK RECORD",
         "NOTES",
+        "HEARTBEAT",
+        "STEER",
+        "rex-agent tell",
+        "PEEK",
+        "ITS INBOX",
     ] {
         at += page[at..]
             .find(word)
@@ -320,3 +571,4 @@ fn an_agent_with_no_claim_and_one_not_listed_still_draw() {
     let page = text(&s, Focus::Agent("mac:nobody".parse().unwrap()), 171);
     assert!(page.contains("not in the agents list"), "{page}");
 }
+

@@ -3,7 +3,8 @@
 //! claims, the task's lane and who was told, worked out from what a task records today.
 //!
 //! Muster records events (it saw them), notes and reports (an agent's own word) and
-//! tasks (an audit is a task titled `Audit PR #N: …`). It records no CI result, no merge
+//! tasks (an audit is a task labelled `audit`, linked `relates_to` to the task it audits,
+//! as the audit procedure links it). It records no CI result, no merge
 //! and no audited head yet: those come with procedures' close gates ([ADR 0010]), so the
 //! ladder draws CI and merge as not recorded, and nothing here calls GitHub. Every rule is
 //! fixed and stated where it is applied; none is a model.
@@ -14,13 +15,15 @@ use jiff::{SignedDuration, Timestamp};
 use muster_api::{
     ActorView, Growing, HistoryView, LinkView, NoteView, NoticeView, TaskDetail, TaskView,
 };
-use muster_core::{AgentId, BlockedOn, EventVerb, LinkKind, NoteKind, Outcome, Status, TaskId};
+use muster_core::{
+    AgentId, BlockedOn, EventVerb, LinkKind, NoteKind, Outcome, Status, TaskId, TaskKind,
+};
 
 use crate::debrief::LaneMark;
-use crate::focus::audited_pr;
+use crate::focus::{self, Role};
 use crate::graphic::{Rung, SpanKind};
 use crate::markdown;
-use crate::model::{Display, Model, pr_named};
+use crate::model::{Display, Model};
 use crate::snapshot::Answer;
 use crate::theme::Ink;
 
@@ -66,7 +69,7 @@ impl Source {
         match self {
             Self::Muster => "Muster saw it (an event)",
             Self::Recorded => "recorded evidence (shape-checked)",
-            Self::Said => "the worker says so",
+            Self::Said => "an agent says so (the worker, the auditor)",
             Self::Live => "looked up live, not stored",
         }
     }
@@ -76,7 +79,7 @@ impl Source {
         match self {
             Self::Muster => "Muster saw it",
             Self::Recorded => "recorded",
-            Self::Said => "worker says",
+            Self::Said => "agent says",
             Self::Live => "live",
         }
     }
@@ -123,7 +126,7 @@ pub struct Criterion {
     pub claimed: bool,
 }
 
-/// The audit of the task's pull request: a task titled `Audit PR #N: …`.
+/// An audit of the task: an audit task linked to it ([`focus::linked_audits`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Audit {
     /// The audit task.
@@ -132,7 +135,7 @@ pub struct Audit {
     pub display: Display,
     /// How it closed, when it did.
     pub outcome: Option<String>,
-    /// When it closed (its last change), when it did.
+    /// When it closed: its `closed` event when it was read in full, else its last change.
     pub closed_at: Option<Timestamp>,
     /// Notes its holders (the agents that claimed it) wrote on this task after the audit
     /// closed, before this task closed: work after the audit, so it may not cover the
@@ -143,9 +146,9 @@ pub struct Audit {
 impl Audit {
     /// Whether the audit may no longer cover the head that merged: it closed done, and
     /// the task's agents wrote after it (GitHub's stale-approval rule, applied to what
-    /// Muster records).
-    pub const fn stale(&self) -> bool {
-        self.closed_at.is_some() && self.after > 0
+    /// Muster records). An audit that didn't pass can't go stale.
+    pub fn stale(&self) -> bool {
+        self.passed() && self.closed_at.is_some() && self.after > 0
     }
 
     /// Whether it closed done.
@@ -212,12 +215,18 @@ pub struct Provenance {
     pub failure: Option<String>,
     /// The evidence ladder: claim, work, PR, CI, audit, merge, close.
     pub rungs: [Rung; 7],
-    /// The pull request its report or notes name, and when it was first named.
+    /// The pull request its holders say is theirs ([`focus::worker_pr`]), and when it
+    /// was first named.
     pub pr: Option<(u64, Timestamp)>,
-    /// The audit of that pull request, if there is one.
-    pub audit: Option<Audit>,
-    /// It closed done naming a pull request no audit task names: a missed audit.
+    /// Its audits, oldest first: the audit tasks linked to it. The last is the one that
+    /// counts; the ones before it were audits of an earlier head.
+    pub audits: Vec<Audit>,
+    /// It is work that closed done naming its pull request, after audit tasks began, and
+    /// no audit task links to it: a missed audit.
     pub missed_audit: bool,
+    /// It closed done before audit tasks began ([`focus::audits_began`]) and none links
+    /// to it: no audit recorded, which is neither a pass nor a miss.
+    pub before_audits: bool,
     /// The acceptance criteria.
     pub criteria: Vec<Criterion>,
     /// Its notes in commit order.
@@ -243,38 +252,60 @@ impl Provenance {
     /// Task `id` as of `m`, or none when it isn't in the task list.
     pub fn new(m: &Model<'_>, id: &TaskId) -> Option<Self> {
         let s = m.snapshot;
-        let task = s.tasks.iter().find(|t| t.id == *id)?.clone();
+        let listed = s.tasks.iter().find(|t| t.id == *id)?;
         let full = s.dossiers.as_ref().and_then(|d| d.task(id));
+        // A full read at another revision than the list's is drawn as it was read, so its
+        // row, notes and events agree until the next read.
+        let task = full
+            .filter(|d| d.task.rev != listed.rev)
+            .map_or_else(|| listed.clone(), |d| d.task.clone());
         let (story, notes, events) = story(m, id, full);
         let failure = s.dossiers.as_ref().and_then(|d| d.failure.clone());
         let display = m.display_of(&task);
         let closed_at = closed_at(&task, &events);
-        let pr = pr_of(&task, &notes, closed_at);
         let (claims, gaps) = claims(&task, &events);
-        let holders: Vec<&AgentId> = claims.iter().map(|c| &c.agent).collect();
-        let audit = pr.and_then(|(n, _)| audit_of(m, n, &notes, &holders, closed_at));
+        let holders = holders_of(&task, &claims);
+        let pr = focus::worker_pr(task.report.as_deref(), &notes, &holders)
+            .map(|(n, at)| (n, at.or(closed_at).unwrap_or(task.updated_at)));
+        let read_links = full.map_or_else(
+            || {
+                focus::links_of(s, id)
+                    .map(<[LinkView]>::to_vec)
+                    .unwrap_or_default()
+            },
+            |d| d.links.clone(),
+        );
+        let audits: Vec<Audit> = focus::linked_audits(&s.tasks, id, &read_links)
+            .into_iter()
+            .map(|a| audit_of(m, a, &notes, &holders, closed_at))
+            .collect();
         let done = task.outcome == Some(Growing::Known(Outcome::Done));
-        let missed_audit = done && pr.is_some() && audit.is_none();
+        let before_audits = done
+            && audits.is_empty()
+            && closed_at.is_some_and(|c| focus::audits_began(&s.tasks).is_none_or(|b| c < b));
+        let missed_audit = done
+            && audits.is_empty()
+            && !before_audits
+            && pr.is_some()
+            && focus::role(&task) == Role::Worker
+            && task.kind.known() != Some(&TaskKind::Epic);
         let rungs = rungs(
             &task,
             display,
             &claims,
             &notes,
             pr.is_some(),
-            audit.as_ref(),
+            audits.last(),
+            before_audits,
         );
-        let links = links(
-            m,
-            &task,
-            full.map_or_else(|| links_read(m, id), |d| d.links.clone()),
-        );
+        let links = links(m, &task, read_links);
         let end = closed_at.unwrap_or(m.now);
         let held = claims
             .iter()
             .map(|c| c.to.unwrap_or(end).duration_since(c.from))
             .sum();
         let lapsed = gaps.iter().map(|(a, b)| b.duration_since(*a)).sum();
-        let steps = steps(m, &task, &events, &notes, pr, audit.as_ref(), &links);
+        let steps = steps(m, &task, &events, &notes, pr, &audits, &links);
         let lane = lane(&task, &events, &claims, &gaps, closed_at, m.now);
         let criteria = task
             .acceptance
@@ -291,8 +322,9 @@ impl Provenance {
             failure,
             rungs,
             pr,
-            audit,
+            audits,
             missed_audit,
+            before_audits,
             criteria,
             notes,
             steps,
@@ -324,6 +356,34 @@ impl Provenance {
             .iter()
             .filter(|r| **r == Rung::Unrecorded)
             .count()
+    }
+
+    /// The names of the rungs not recorded: `CI, merge`, and the audit's for a close
+    /// from before audit tasks.
+    pub fn unrecorded_names(&self) -> String {
+        RUNGS
+            .iter()
+            .zip(self.rungs)
+            .filter(|(_, r)| *r == Rung::Unrecorded)
+            .map(|(name, _)| *name)
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// The audit that counts: the newest linked.
+    pub fn audit(&self) -> Option<&Audit> {
+        self.audits.last()
+    }
+
+    /// The evidence count's line: how many rungs each source stands for.
+    pub fn counts(&self) -> String {
+        format!(
+            "{} Muster saw · {} an agent's word · {} not recorded ({})",
+            self.evidence(),
+            self.said(),
+            self.unrecorded(),
+            self.unrecorded_names()
+        )
     }
 
     /// The agent holding the task, or the last one that did.
@@ -370,16 +430,6 @@ fn story(
     (Story::Partial { since }, notes, events)
 }
 
-/// The task's links as the poll read them, when it did.
-fn links_read(m: &Model<'_>, id: &TaskId) -> Vec<LinkView> {
-    m.snapshot
-        .details
-        .iter()
-        .find(|d| d.task.id == *id)
-        .map(|d| d.links.clone())
-        .unwrap_or_default()
-}
-
 /// When the task closed: its last close event, else its last change.
 fn closed_at(task: &TaskView, events: &[HistoryView]) -> Option<Timestamp> {
     if task.status.known() != Some(&Status::Closed) {
@@ -392,58 +442,54 @@ fn closed_at(task: &TaskView, events: &[HistoryView]) -> Option<Timestamp> {
         .map_or(Some(task.updated_at), |e| Some(e.at))
 }
 
-/// The pull request the task names, and when it was first named: its report's, else its
-/// notes' last named, by `pr_named`'s rule.
-fn pr_of(
-    task: &TaskView,
-    notes: &[NoteView],
-    closed_at: Option<Timestamp>,
-) -> Option<(u64, Timestamp)> {
-    let named = task
-        .report
-        .as_deref()
-        .and_then(pr_named)
-        .or_else(|| notes.iter().rev().find_map(|n| pr_named(&n.body)))?;
-    let first = notes
-        .iter()
-        .find(|n| pr_named(&n.body) == Some(named))
-        .map(|n| n.created_at)
-        .or(closed_at)
-        .unwrap_or(task.updated_at);
-    Some((named, first))
+/// The agents that held the task: its claims' holders, and the one it records last.
+pub(crate) fn holders_of(task: &TaskView, claims: &[ClaimRow]) -> Vec<AgentId> {
+    let mut out: Vec<AgentId> = claims.iter().map(|c| c.agent.clone()).collect();
+    out.extend(focus::holder(task).cloned());
+    out.sort();
+    out.dedup();
+    out
 }
 
-/// The audit task of pull request `pr`, the most recently changed when there are more,
-/// with the notes `holders` wrote on the audited task after it closed.
+/// The agents that held `task`, from its claim events and its record.
+pub fn holders(task: &TaskView, events: &[HistoryView]) -> Vec<AgentId> {
+    holders_of(task, &claims(task, events).0)
+}
+
+/// Audit task `t` of the task, with the notes `holders` wrote on the audited task after
+/// it closed and before the audited task did.
 fn audit_of(
     m: &Model<'_>,
-    pr: u64,
+    t: &TaskView,
     notes: &[NoteView],
-    holders: &[&AgentId],
+    holders: &[AgentId],
     closed_at: Option<Timestamp>,
-) -> Option<Audit> {
-    let t = m
-        .snapshot
-        .tasks
-        .iter()
-        .filter(|t| audited_pr(t) == Some(pr))
-        .max_by_key(|t| t.updated_at)?;
+) -> Audit {
     let display = m.display_of(t);
-    let done_at = (display == Display::Closed).then_some(t.updated_at);
+    let read = m.snapshot.dossiers.as_ref().and_then(|d| d.task(&t.id));
+    let done_at = (display == Display::Closed).then(|| {
+        read.and_then(|d| d.events.as_deref())
+            .and_then(|ev| {
+                ev.iter()
+                    .rev()
+                    .find(|e| e.verb == Growing::Known(EventVerb::Closed))
+            })
+            .map_or(t.updated_at, |e| e.at)
+    });
     let after = done_at.map_or(0, |at| {
         notes
             .iter()
             .filter(|n| n.created_at > at && closed_at.is_none_or(|c| n.created_at < c))
-            .filter(|n| holders.contains(&&n.author))
+            .filter(|n| holders.contains(&n.author))
             .count()
     });
-    Some(Audit {
+    Audit {
         task: t.id.clone(),
         display,
         outcome: t.outcome.as_ref().map(growing_words),
         closed_at: done_at,
         after,
-    })
+    }
 }
 
 /// A value of a growing set in words: its name, or the name a newer server sent.
@@ -554,6 +600,7 @@ fn rungs(
     notes: &[NoteView],
     pr: bool,
     audit: Option<&Audit>,
+    before_audits: bool,
 ) -> [Rung; 7] {
     let claimed = task.claim_epoch.get() > 0 || !claims.is_empty();
     let first_claim = claims.first().map(|c| c.from);
@@ -571,6 +618,7 @@ fn rungs(
             Some(a) if a.passed() && a.stale() => Rung::Stale,
             Some(a) if a.passed() => Rung::Done,
             Some(a) if matches!(a.display, Display::Claimed | Display::OnYou) => Rung::Current,
+            None if before_audits => Rung::Unrecorded,
             _ => Rung::Todo,
         },
         Rung::Unrecorded,
@@ -712,7 +760,7 @@ fn steps(
     events: &[HistoryView],
     notes: &[NoteView],
     pr: Option<(u64, Timestamp)>,
-    audit: Option<&Audit>,
+    audits: &[Audit],
     links: &[LinkRow],
 ) -> Vec<Step> {
     let mut out = Vec::new();
@@ -773,13 +821,13 @@ fn steps(
             at,
             what: format!("PR #{n} named"),
             who: String::new(),
-            detail: "its notes or report".to_owned(),
+            detail: "its holders' notes".to_owned(),
             source: Source::Said,
             ink: Ink::Fg,
         });
     }
-    if let Some(a) = audit {
-        out.extend(audit_steps(m, a));
+    for (i, a) in audits.iter().enumerate() {
+        out.extend(audit_steps(m, a, i + 1 == audits.len()));
     }
     if let Some(closed) = closed_at(task, events) {
         let freed: Vec<String> = links
@@ -803,8 +851,8 @@ fn steps(
     out
 }
 
-/// The audit's steps: its task, how it closed, and the notes after it.
-fn audit_steps(m: &Model<'_>, a: &Audit) -> Vec<Step> {
+/// An audit's steps: its task and how it closed, and for the newest, the notes after it.
+fn audit_steps(m: &Model<'_>, a: &Audit, newest: bool) -> Vec<Step> {
     let t = m.snapshot.tasks.iter().find(|t| t.id == a.task);
     let mut out = Vec::new();
     if let Some(t) = t {
@@ -814,16 +862,21 @@ fn audit_steps(m: &Model<'_>, a: &Audit) -> Vec<Step> {
         };
         out.push(Step {
             at: a.closed_at.unwrap_or(t.created_at),
-            what: format!("audit {}: {state}", a.task),
+            what: if newest {
+                format!("audit {}: {state}", a.task)
+            } else {
+                format!("audit {}: {state} · an earlier head", a.task)
+            },
             who: crate::focus::holder(t)
                 .map(ToString::to_string)
                 .unwrap_or_default(),
-            detail: "an audit task".to_owned(),
+            detail: "a linked audit task".to_owned(),
             source: Source::Muster,
             ink: Ink::Fg,
         });
     }
-    if a.stale()
+    if newest
+        && a.stale()
         && let Some(at) = a.closed_at
     {
         out.push(Step {

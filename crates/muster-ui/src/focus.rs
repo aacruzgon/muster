@@ -10,8 +10,8 @@
 
 use jiff::{SignedDuration, Timestamp};
 use muster::client::Client;
-use muster_api::{AgentView, Growing, TaskView};
-use muster_core::{AgentId, Revision, TaskId};
+use muster_api::{AgentView, Growing, LinkView, NoteView, TaskView};
+use muster_core::{AgentId, LinkKind, NoteKind, Revision, TaskId};
 use serde::{Deserialize, Serialize};
 
 use crate::snapshot::{Answer, Dossiers, Snapshot};
@@ -71,6 +71,103 @@ pub fn audited_pr(task: &TaskView) -> Option<u64> {
     let rest = task.title.as_str().strip_prefix("Audit PR #")?;
     let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
     digits.parse().ok()
+}
+
+/// The audits of task `id`, oldest first: the audit tasks (by [`role`]) linked to it with
+/// `relates_to`, either way round, as the audit procedure links every audit task to the
+/// task it audits (docs/development/audit.md). A re-audit is a new audit task, so the last
+/// is the newest. Pull request numbers in titles aren't matched: a task's notes name other
+/// tasks' pull requests, and one task's work can span several.
+pub fn linked_audits<'a>(
+    tasks: &'a [TaskView],
+    id: &TaskId,
+    links: &[LinkView],
+) -> Vec<&'a TaskView> {
+    let mut out: Vec<&TaskView> = links
+        .iter()
+        .filter(|l| l.kind.known() == Some(&LinkKind::RelatesTo))
+        .filter_map(|l| {
+            if l.from == *id {
+                Some(&l.to)
+            } else if l.to == *id {
+                Some(&l.from)
+            } else {
+                None
+            }
+        })
+        .filter_map(|other| tasks.iter().find(|t| t.id == *other))
+        .filter(|t| t.id != *id && role(t) == Role::Auditor)
+        .collect();
+    out.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
+    out.dedup_by(|a, b| a.id == b.id);
+    out
+}
+
+/// When audit tasks began: the creation of the first audit task in the list. A task closed
+/// before then was closed before audits were Muster tasks, so it has no audit recorded,
+/// and that is not a missed audit.
+pub fn audits_began(tasks: &[TaskView]) -> Option<Timestamp> {
+    tasks
+        .iter()
+        .filter(|t| role(t) == Role::Auditor)
+        .map(|t| t.created_at)
+        .min()
+}
+
+/// Task `id`'s links as read: its full read's, else the poll's; none when neither read it.
+pub fn links_of<'a>(snapshot: &'a Snapshot, id: &TaskId) -> Option<&'a [LinkView]> {
+    snapshot
+        .dossiers
+        .as_ref()
+        .and_then(|d| d.task(id))
+        .or_else(|| snapshot.details.iter().find(|d| d.task.id == *id))
+        .map(|d| d.links.as_slice())
+}
+
+/// The pull request a task's holders say is theirs, and when one of them first named it:
+/// of the pull requests named in its holders' progress and report notes, the one named
+/// most, the newest on a tie; else the one its report names most. A finding, or another
+/// agent's note, often names another task's pull request, so neither counts.
+pub fn worker_pr(
+    report: Option<&str>,
+    notes: &[NoteView],
+    holders: &[AgentId],
+) -> Option<(u64, Option<Timestamp>)> {
+    let theirs = |n: &&NoteView| {
+        holders.contains(&n.author)
+            && matches!(n.kind.known(), Some(NoteKind::Progress | NoteKind::Report))
+    };
+    // Each number with how often it is named and where it was last named.
+    let mut tally: Vec<(u64, usize, usize)> = Vec::new();
+    let mut count = |n: u64, at: usize| match tally.iter_mut().find(|(m, _, _)| *m == n) {
+        Some(t) => {
+            t.1 += 1;
+            t.2 = at;
+        }
+        None => tally.push((n, 1, at)),
+    };
+    let mut at = 0;
+    for n in notes.iter().filter(theirs) {
+        for pr in crate::model::prs_named(&n.body) {
+            at += 1;
+            count(pr, at);
+        }
+    }
+    if at == 0 {
+        for pr in report.map(crate::model::prs_named).unwrap_or_default() {
+            at += 1;
+            count(pr, at);
+        }
+    }
+    let (pr, _, _) = tally
+        .into_iter()
+        .max_by_key(|(_, times, last)| (*times, *last))?;
+    let first = notes
+        .iter()
+        .filter(theirs)
+        .find(|n| crate::model::prs_named(&n.body).contains(&pr))
+        .map(|n| n.created_at);
+    Some((pr, first))
 }
 
 /// Who holds `task`, or held it last.
@@ -177,8 +274,8 @@ pub fn record<'a>(snapshot: &'a Snapshot, agent: &AgentId, now: Timestamp) -> Ve
     out
 }
 
-/// The tasks to read in full for `focus`, each at its revision now: the task itself, or
-/// the agent's claims and its record.
+/// The tasks to read in full for `focus`, each at its revision now: the task itself and
+/// its audits, or the agent's claims and its record.
 pub fn wanted(snapshot: &Snapshot, focus: &Focus, now: Timestamp) -> Vec<(TaskId, Revision)> {
     let mut out: Vec<(TaskId, Revision)> = Vec::new();
     let mut push = |t: &TaskView| {
@@ -190,6 +287,11 @@ pub fn wanted(snapshot: &Snapshot, focus: &Focus, now: Timestamp) -> Vec<(TaskId
         Focus::Task(id) => {
             if let Some(t) = snapshot.tasks.iter().find(|t| t.id == *id) {
                 push(t);
+            }
+            // Its audits, for when each closed: known once its links are read.
+            let links = links_of(snapshot, id).unwrap_or_default();
+            for a in linked_audits(&snapshot.tasks, id, links) {
+                push(a);
             }
         }
         Focus::Agent(agent) => {

@@ -360,7 +360,7 @@ fn plan(
     c.text_in(
         at,
         row,
-        "the worker says so",
+        "the agent says so",
         (x + w).saturating_sub(at),
         Pen::new(Ink::Warn),
     );
@@ -533,20 +533,44 @@ fn supervision(m: &Model<'_>, c: &mut Canvas, d: &AgentDetail, x: u16, y: u16, w
         tolerance,
         &tolerance_words(t),
     );
-    let orch = match (&t.orchestrator, t.orchestrated) {
-        (Some(o), Some(at)) => format!(" · {o} last acted at {}", m.clock(at)),
-        (Some(o), None) => format!(" · {o} hasn't acted on it since the claim"),
-        (None, _) => " · no first responder recorded".to_owned(),
-    };
     bullet(
         c,
         Rect::new(x, y + 3, w, 2),
         ["since the", "orchestrator"],
         t.since_orchestrator,
         None,
-        &orch,
+        &orchestrator_words(m, t),
     );
-    y + 5
+    let mut row = y + 5;
+    for line in markdown::wrap_plain(&who_words(t), w, 2) {
+        c.text_in(x, row, &line, w, Pen::new(Ink::Fg3));
+        row += 1;
+    }
+    row
+}
+
+/// The orchestrator's bullet in words: who last acted, and when.
+fn orchestrator_words(m: &Model<'_>, t: &Touch) -> String {
+    match (&t.orchestrator, t.orchestrated) {
+        (Some(o), Some(at)) => format!(" · {o} last acted at {}", m.clock(at)),
+        (Some(o), None) => {
+            format!(" · no orchestrator acted since the claim ({o} is the first responder)")
+        }
+        (None, _) => " · no orchestrator acted since the claim".to_owned(),
+    }
+}
+
+/// What the two bullets measure, and the doubt about a person's touch from before the
+/// orchestrator ran under its own name.
+fn who_words(t: &Touch) -> String {
+    let base = "you = an agent named human · orchestrator = a non-holder with no launcher";
+    if t.human_maybe_orchestrator {
+        format!(
+            "{base} · your last touch may be the orchestrator's: until it ran under its own name, its calls were recorded as human's"
+        )
+    } else {
+        base.to_owned()
+    }
 }
 
 /// The tolerance in words.
@@ -583,7 +607,11 @@ fn figures(r: &Record, role: Role) -> [(String, &'static str, Ink); 8] {
             ),
             (
                 n(r.missed),
-                "missed audits · fail",
+                if r.missed == 1 {
+                    "missed audit · fail"
+                } else {
+                    "missed audits · fail"
+                },
                 if r.missed > 0 { Ink::Alarm } else { Ink::Fg },
             ),
             (n(r.expired), "lease expiries", Ink::Fg),
@@ -619,12 +647,47 @@ fn record(c: &mut Canvas, d: &AgentDetail, x: u16, y: u16, w: u16) -> u16 {
         c.text_in(cx, cy, &value, col.saturating_sub(1), Pen::bold(ink));
         c.text_in(cx, cy + 1, what, col.saturating_sub(1), Pen::new(Ink::Fg2));
     }
-    let foot = format!(
-        "audits are by another agent; a missed audit counts as a fail here · {} of {} read in full",
-        d.record.read, d.record.tasks
-    );
+    let foot = record_foot(&d.record);
     c.text_in(x, y + 5, &foot, w, Pen::new(Ink::Fg3));
     y + 6
+}
+
+/// The record's foot: how audits are counted, and how much was read.
+fn record_foot(r: &Record) -> String {
+    let before = if r.before_audits > 0 {
+        format!(
+            " · {} closed before audit tasks began: no audit recorded, not counted",
+            r.before_audits
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "audits are linked audit tasks; a missed audit counts as a fail{before} · {} of {} read in full",
+        r.read, r.tasks
+    )
+}
+
+/// The steering rows: what each does and its command.
+fn steer_rows(d: &AgentDetail) -> [(&'static str, String); 4] {
+    let run = d
+        .view
+        .as_ref()
+        .and_then(|v| v.run.clone())
+        .unwrap_or_else(|| d.agent.name().to_owned());
+    let task = d
+        .task
+        .as_ref()
+        .map_or_else(|| "<task>".to_owned(), |t| t.id.to_string());
+    [
+        ("message", format!("$ rex-agent tell {run} \"…\"")),
+        ("its task", format!("$ muster show {task} --notes")),
+        (
+            "take back",
+            format!("$ muster block {task} --force … && muster unblock {task}"),
+        ),
+        ("release", format!("$ rex-agent close {run}")),
+    ]
 }
 
 /// The steering commands: v1 shows each command, not a button; returns the row after.
@@ -640,25 +703,7 @@ fn steer(c: &mut Canvas, d: &AgentDetail, x: u16, y: u16, w: u16) -> u16 {
             Pen::new(Ink::Fg3),
         )],
     );
-    let run = d
-        .view
-        .as_ref()
-        .and_then(|v| v.run.clone())
-        .unwrap_or_else(|| d.agent.name().to_owned());
-    let task = d
-        .task
-        .as_ref()
-        .map_or_else(|| "<task>".to_owned(), |t| t.id.to_string());
-    let rows = [
-        ("message", format!("$ rex-agent tell {run} \"…\"")),
-        ("its task", format!("$ muster show {task} --notes")),
-        (
-            "take back",
-            format!("$ muster block {task} --force … && muster unblock {task}"),
-        ),
-        ("release", format!("$ rex-agent close {run}")),
-    ];
-    for (i, (what, cmd)) in rows.iter().enumerate() {
+    for (i, (what, cmd)) in steer_rows(d).iter().enumerate() {
         let row = y + 1 + u16::try_from(i).unwrap_or(0);
         c.text_in(x, row, &format!("[{what}]"), 12, Pen::new(Ink::Fg3));
         c.text_in(x + 13, row, cmd, w.saturating_sub(13), Pen::new(Ink::Fg2));
@@ -700,7 +745,12 @@ fn narrow(m: &Model<'_>, c: &mut Canvas, d: &AgentDetail, scroll: u16) -> u16 {
     }
     if let Some(v) = &d.view {
         id.extend(v.launcher.iter().map(|l| format!("launcher {l}")));
+        id.extend(v.run.iter().map(|r| format!("run {r}")));
+        id.push(format!("machine {}", v.machine));
+        id.push(format!("first seen {}", when(m, v.first_seen)));
         id.push(format!("seen {} ago", m.ago(v.last_seen)));
+    } else {
+        id.push("not in the agents list".to_owned());
     }
     l.text(id.join(" · "), Pen::new(Ink::Fg3));
     l.title("INTENT", "from the brief");
@@ -712,7 +762,7 @@ fn narrow(m: &Model<'_>, c: &mut Canvas, d: &AgentDetail, scroll: u16) -> u16 {
         },
         Pen::new(Ink::Fg),
     );
-    l.title("ITS PLAN", "the worker says so");
+    l.title("ITS PLAN", "the agent says so");
     match &d.plan {
         Some(p) => {
             for (text, done) in &p.steps {
@@ -751,9 +801,14 @@ fn narrow_rest(m: &Model<'_>, l: &mut Lines, d: &AgentDetail) {
                 Pen::new(Ink::Fg),
             );
             l.text(
-                format!("since the orchestrator {}", short(t.since_orchestrator)),
+                format!(
+                    "since the orchestrator {}{}",
+                    short(t.since_orchestrator),
+                    orchestrator_words(m, t)
+                ),
                 Pen::new(Ink::Fg2),
             );
+            l.text(who_words(t), Pen::new(Ink::Fg3));
         }
         None => l.text("it holds no claim", Pen::new(Ink::Fg3)),
     }
@@ -771,7 +826,7 @@ fn narrow_rest(m: &Model<'_>, l: &mut Lines, d: &AgentDetail) {
             (what.to_owned(), Pen::new(Ink::Fg2)),
         ]);
     }
-    l.text("a missed audit counts as a fail", Pen::new(Ink::Fg3));
+    l.text(record_foot(&d.record), Pen::new(Ink::Fg3));
     l.title("NOTES", "newest first");
     for n in &d.notes {
         l.add(&[
@@ -791,6 +846,18 @@ fn narrow_rest(m: &Model<'_>, l: &mut Lines, d: &AgentDetail) {
             Pen::new(Ink::Fg2),
         );
     }
+    l.title("STEER", "later: v1 shows the command, not the button");
+    for (what, cmd) in steer_rows(d) {
+        l.add(&[
+            (format!("[{what}] "), Pen::new(Ink::Fg3)),
+            (cmd, Pen::new(Ink::Fg2)),
+        ]);
+    }
+    l.title("PEEK", "last lines of its Rex pane");
+    l.text(
+        "not available yet: a read-only rex capture is DESIGN.md §11, question 4",
+        Pen::new(Ink::Fg3),
+    );
     l.title("ITS INBOX", "");
     l.text(
         d.unread.map_or_else(

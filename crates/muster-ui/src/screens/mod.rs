@@ -411,8 +411,23 @@ fn keys_and_address(c: &mut Canvas, keys: &[(&str, &str)], address: &str) {
         }
         at += 3;
     }
-    let at = c.text_right(width.saturating_sub(1), row, address, Pen::new(Ink::Agent));
-    c.text_right(at.saturating_sub(1), row, "at", Pen::new(Ink::Fg3));
+    // The address never writes over a key: "at" goes first when there is no room, then
+    // the keys' last cells.
+    let keys_end = at.saturating_sub(2);
+    let room = width.saturating_sub(1);
+    let address_w = u16::try_from(crate::canvas::width(address)).unwrap_or(u16::MAX);
+    let start = room.saturating_sub(address_w);
+    if start >= keys_end + 4 {
+        c.text_right(start.saturating_sub(1), row, "at", Pen::new(Ink::Fg3));
+    }
+    let from = start.max(keys_end.min(room)).max(1);
+    c.text_in(
+        from,
+        row,
+        address,
+        room.saturating_sub(from),
+        Pen::new(Ink::Agent),
+    );
 }
 
 /// A section's head: its title in bold caps, what follows it, and a rule to `x + w`.

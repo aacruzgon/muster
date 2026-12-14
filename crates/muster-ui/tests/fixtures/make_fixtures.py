@@ -477,7 +477,8 @@ def since_you_left(needs):
 # notices contract, closed with evidence at 16:12 after a lapse while the Mac's lid was
 # closed, its PR #66 audited as mus-80; and mac:r4-notifier, 2 h 41 m into mus-88, with
 # its plan, a question the orchestrator answered, and a record of closes by Claude
-# Opus 5.5 workers over the last days (one audit missed, one lease expired).
+# Opus 5.5 workers over the last days (one audit missed, one lease expired, one closed
+# before audit tasks began). Every audit task links `relates_to` to the task it audits.
 def at_clock(h, m):
     return NOW.replace(hour=h, minute=m, second=0, microsecond=0)
 
@@ -541,6 +542,7 @@ def detail_world(base, focus):
                  created_at=ts(at_clock(15, 24)))
     close("mus-80", "debian:pr66-audit", at_clock(16, 5), "No must-fix left after the re-audit.")
     k11_links = [{"kind": "parent_of", "from": "mus-70", "to": "mus-74"},
+                 {"kind": "relates_to", "from": "mus-80", "to": "mus-74"},
                  {"kind": "blocks", "from": "mus-74", "to": "mus-88"},
                  {"kind": "blocks", "from": "mus-74", "to": "mus-93"},
                  {"kind": "relates_to", "from": "mus-74", "to": "mus-77"}]
@@ -557,6 +559,13 @@ def detail_world(base, focus):
              at_clock(15, 41))
     add_note("mus-74", "debian:pr66-audit", "finding", "Re-audit: no must-fix left.", at_clock(15, 58))
     event("mus-74", "mac:alancruz-ad", "closed", at_clock(16, 12), held(w, 1), {"status": "closed", "outcome": "done"})
+    # The audit task: claimed, closed at 16:05, and a note 20 s later moves its last change.
+    a80 = "debian:pr66-audit"
+    event("mus-80", "mac:alancruz-ad", "created", at_clock(15, 24), None, {"status": "open"})
+    event("mus-80", a80, "claimed", at_clock(15, 26), {"status": "open"}, held(a80, 1))
+    event("mus-80", a80, "closed", at_clock(16, 5), held(a80, 1), {"status": "closed", "outcome": "done"})
+    add_note("mus-80", a80, "report", "No must-fix left after the re-audit.", at_clock(16, 5) + timedelta(seconds=20))
+    tasks["mus-80"]["updated_at"] = ts(at_clock(16, 5) + timedelta(seconds=20))
 
     # mac:r4-notifier on mus-88: its plan, its notes and a question answered.
     r4 = "mac:r4-notifier"
@@ -575,17 +584,20 @@ def detail_world(base, focus):
     details["mus-88"]["notes"].sort(key=lambda n: n["created_at"])
     details["mus-88"]["events"].sort(key=lambda e: e["at"])
 
-    # The record: closes by Opus 5.5 workers in the last days.
+    # The record: closes by Opus 5.5 workers in the last days, and one from before audit
+    # tasks began (the first was created on 2 December).
+    record_links = {}
     for i, (tid, who, pr, audited, expired, human) in enumerate([
             ("mus-60", "mac:k12-old", 60, True, False, False),
             ("mus-61x", None, None, False, False, False),
             ("mus-62", "mac:k11-contract", 62, True, True, False),
             ("mus-63", "debian:k13-problems", 63, False, False, True),
-            ("mus-64", "mac:k11-contract", 64, True, False, False)]):
+            ("mus-64", "mac:k11-contract", 64, True, False, False),
+            ("mus-19", "mac:k11-contract", 19, False, False, False)]):
         if who is None:
             continue
         t = tasks[tid]
-        claimed = ago(days=2 + i, hours=4)
+        claimed = ago(days=10, hours=4) if tid == "mus-19" else ago(days=2 + i, hours=4)
         done = claimed + timedelta(hours=2 + i)
         t.update(title=f"closed work by {who}", created_at=ts(claimed - timedelta(hours=1)))
         close(tid, who, done, f"Merged as PR #{pr}; CI green.")
@@ -601,6 +613,7 @@ def detail_world(base, focus):
             a = tasks[f"mus-{21 + i}"]
             a.update(title=f"Audit PR #{pr}: closed work", labels=["audit"])
             close(a["id"], "debian:pr66-audit", done - timedelta(minutes=10), "Audit passed.")
+            record_links[tid] = [{"kind": "relates_to", "from": a["id"], "to": tid}]
 
     for a, model in [("mac:k11-contract", "opus 5.5"), ("mac:k12-old", "opus 5.5"),
                      ("debian:k13-problems", "opus 5.5"), ("debian:pr66-audit", "opus 5.5")]:
@@ -613,11 +626,14 @@ def detail_world(base, focus):
          "created_at": ts(at_clock(16, 12)), "summary": "mus-74: closed (done)"})
     snap["you"]["inbox"]["answered"]["notices"].sort(key=lambda n: n["number"])
 
-    read = {"mus-74", "mus-88", "mus-60", "mus-62", "mus-63", "mus-64"} if focus[0] == "agent" else {"mus-74"}
+    read = ({"mus-74", "mus-88", "mus-60", "mus-62", "mus-63", "mus-64", "mus-19"} if focus[0] == "agent"
+            else {"mus-74", "mus-80"})
     out = []
     for tid in sorted(read):
         d = details[tid]
-        links = k11_links if tid == "mus-74" else []
+        links = k11_links if tid == "mus-74" else record_links.get(tid, [])
+        if tid == "mus-80":
+            links = [{"kind": "relates_to", "from": "mus-80", "to": "mus-74"}]
         tasks[tid]["rev"] = 3 + len(d["events"])
         out.append({"task": tasks[tid], "links": links, "notes": d["notes"], "events": d["events"]})
     for d in snap["details"]:

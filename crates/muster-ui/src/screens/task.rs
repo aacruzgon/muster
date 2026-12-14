@@ -189,10 +189,10 @@ fn head(m: &Model<'_>, c: &mut Canvas, p: &Provenance, x: u16, y: u16, w: u16) {
             Pen::bold(Ink::Pane).on(Ink::Alarm),
         ));
     }
-    if p.audit
-        .as_ref()
-        .is_some_and(crate::provenance::Audit::stale)
-    {
+    if p.before_audits {
+        items.push(("no audit recorded".to_owned(), Pen::new(Ink::Fg2)));
+    }
+    if p.audit().is_some_and(crate::provenance::Audit::stale) {
         items.push((
             "audit may be stale".to_owned(),
             Pen::bold(Ink::Fg).on(Ink::WarnBg),
@@ -378,22 +378,46 @@ fn notes(m: &Model<'_>, c: &mut Canvas, p: &Provenance, x: u16, y: u16, w: u16, 
     }
 }
 
-/// What the ladder's staleness check says, and its ink.
+/// What the ladder's audit check says, and its ink.
 fn staleness(p: &Provenance) -> (String, Ink) {
-    match (&p.audit, p.pr) {
+    let of = |a: &crate::provenance::Audit| {
+        if p.audits.len() > 1 {
+            format!("{} (newest of {} linked)", a.task, p.audits.len())
+        } else {
+            a.task.to_string()
+        }
+    };
+    match (p.audit(), p.pr) {
         (Some(a), _) if a.stale() => (
             format!(
-                "▲ {} note{} after the audit",
+                "▲ audit {} passed, then {} note{} by its holders: it may not cover the merged head",
+                of(a),
                 a.after,
                 if a.after == 1 { "" } else { "s" }
             ),
             Ink::Warn,
         ),
-        (Some(a), _) if a.passed() => (format!("audit {} closed done", a.task), Ink::Fg2),
-        (Some(a), _) => (format!("audit {} {}", a.task, a.display.name()), Ink::Fg2),
-        (None, Some((n, _))) if p.missed_audit => (format!("✕ no audit names PR #{n}"), Ink::Alarm),
-        (None, Some((n, _))) => (format!("no audit of PR #{n} yet"), Ink::Fg3),
-        (None, None) => ("no pull request named".to_owned(), Ink::Fg3),
+        (Some(a), _) if a.passed() => (format!("audit {} closed done", of(a)), Ink::Fg2),
+        (Some(a), _) => match &a.outcome {
+            Some(o) => (format!("audit {} closed {o}", of(a)), Ink::Fg2),
+            None => (
+                format!("audit {} {}: not done yet", of(a), a.display.name()),
+                Ink::Fg2,
+            ),
+        },
+        (None, _) if p.before_audits => (
+            "no audit recorded: it closed before audit tasks began".to_owned(),
+            Ink::Fg3,
+        ),
+        (None, Some((n, _))) if p.missed_audit => (
+            format!("✕ missed audit: no audit task links to it (PR #{n})"),
+            Ink::Alarm,
+        ),
+        (None, Some((n, _))) => (format!("no audit linked yet (PR #{n})"), Ink::Fg3),
+        (None, None) => (
+            "no pull request named, no audit linked".to_owned(),
+            Ink::Fg3,
+        ),
     }
 }
 
@@ -418,13 +442,7 @@ fn chain(m: &Model<'_>, c: &mut Canvas, p: &Provenance, x: u16, y: u16, w: u16, 
     }
     let (words, ink) = staleness(p);
     c.text_in(x, y + 3, &words, w, Pen::new(ink));
-    let counts = format!(
-        "{} Muster saw · {} the worker's word · {} not recorded (CI, merge)",
-        p.evidence(),
-        p.said(),
-        p.unrecorded()
-    );
-    c.text_in(x, y + 4, &counts, w, Pen::new(Ink::Fg3));
+    c.text_in(x, y + 4, &p.counts(), w, Pen::new(Ink::Fg3));
     let top = y + 6;
     let bottom = y + rows;
     let fit = usize::from(bottom.saturating_sub(top) / 2);
@@ -813,11 +831,23 @@ fn narrow(m: &Model<'_>, c: &mut Canvas, p: &Provenance, scroll: u16) -> u16 {
     ladder.push((words, Pen::new(ink)));
     l.add(&ladder);
     l.text(format!("  {}", RUNGS.join(" · ")), Pen::new(Ink::Fg3));
+    l.text(
+        "  ■ Muster saw it · ◌ an agent says so · ◑ on it now · ◇ waits on you · ▲ may be stale · □ not yet · · not recorded",
+        Pen::new(Ink::Fg3),
+    );
+    l.text(p.counts(), Pen::new(Ink::Fg3));
     if let Some(why) = &p.failure {
         l.text(
             format!("▲ not all read in full: {why}"),
             Pen::new(Ink::Warn),
         );
+    }
+    l.title("BRIEF", "b: the whole task");
+    let body = markdown::flat(&t.body);
+    if body.is_empty() {
+        l.text("no brief", Pen::new(Ink::Fg3));
+    } else {
+        l.text(body, Pen::new(Ink::Fg));
     }
     l.title("ACCEPTANCE", "who says it is met");
     if p.criteria.is_empty() {
@@ -835,7 +865,11 @@ fn narrow(m: &Model<'_>, c: &mut Canvas, p: &Provenance, scroll: u16) -> u16 {
             (said.to_owned(), Pen::new(ink)),
         ]);
     }
-    l.title("PROVENANCE", "◌ = the worker says so");
+    l.text(
+        "claimed = the worker's report says so; verified = an audit, test or check outside the worker: not recorded per criterion until procedures",
+        Pen::new(Ink::Fg3),
+    );
+    l.title("PROVENANCE", "● Muster saw it · ◌ an agent says so");
     for s in &p.steps {
         l.add(&[
             (format!("{} ", m.clock(s.at)), Pen::new(Ink::Fg3)),
@@ -909,6 +943,11 @@ fn narrow_rest(m: &Model<'_>, l: &mut Lines, p: &Provenance) {
             ),
         ]);
     }
+    l.title("COST", "later: budgets");
+    l.text(
+        "not available yet: with the roadmap's budgets",
+        Pen::new(Ink::Fg3),
+    );
     l.title("LANE", &format!("{} events", p.lane.events));
     let mut lane = vec![];
     lane.extend(text_runs(&lane_graphic(p), l.room.min(60)));
@@ -943,9 +982,13 @@ fn narrow_rest(m: &Model<'_>, l: &mut Lines, p: &Provenance) {
             (s.words().to_owned(), Pen::new(Ink::Fg2)),
         ]);
     }
+    l.text(
+        "musterd never calls GitHub; the UI makes no live lookup yet",
+        Pen::new(Ink::Fg3),
+    );
     if p.task.status.known() == Some(&Status::Closed) && p.missed_audit {
         l.text(
-            "✕ closed done without an audit task: a missed audit",
+            "✕ closed done, its pull request named, and no audit task links to it: a missed audit",
             Pen::new(Ink::Alarm),
         );
     }
