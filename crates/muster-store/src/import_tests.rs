@@ -196,6 +196,93 @@ fn import_crossing_links_bump_both_ends_once_and_refuse_a_second_parent() {
     });
 }
 
+/// A refusal that comes only after every page of the file is written (the last crossing
+/// link, checked by `link`'s rules in the transaction) leaves the database as it was: no
+/// project, task, note, edge or event of the file, and the other project's task untouched.
+#[test]
+fn import_refused_after_its_writes_leaves_nothing() {
+    run(|| async {
+        let store = mem_store().await;
+        let now = Timestamp::now();
+        let mut a = file("a", 2);
+        a.links.push((4, link(LinkKind::ParentOf, "a-2", "a-1")));
+        let _ = store
+            .import(&ctx("mac:x", "a", 1, now), &a, &respond)
+            .await
+            .unwrap();
+        let page = NonZeroU32::new(1000).unwrap();
+        let before = store.export(page, NonZeroU64::MAX).collect().await.unwrap();
+        let events_before = store.events(&"a-1".parse().unwrap()).await.unwrap();
+
+        let mut b = file("b", 300);
+        for n in 2..=300 {
+            b.links
+                .push((400 + n, link(LinkKind::Blocks, "b-1", &format!("b-{n}"))));
+        }
+        b.notes.push((
+            800,
+            Note {
+                task: "b-1".parse().unwrap(),
+                author: "mac:another".parse().unwrap(),
+                kind: muster_core::NoteKind::Finding,
+                body: "written, then rolled back".into(),
+                created_at: now,
+            },
+        ));
+        // `a-1` has a parent already: only the crossing link's own check, after the pages
+        // of tasks, notes and edges, refuses the file.
+        b.links.push((900, link(LinkKind::ParentOf, "b-1", "a-1")));
+        let refused = store
+            .import(&ctx("mac:x", "b", 2, now), &b, &respond)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(refused, StoreError::Import { line: 900, .. }),
+            "{refused:?}"
+        );
+        let after = store.export(page, NonZeroU64::MAX).collect().await.unwrap();
+        assert_eq!(after, before);
+        assert_eq!(
+            store.events(&"a-1".parse().unwrap()).await.unwrap(),
+            events_before
+        );
+        assert!(matches!(
+            store.task(&"b-1".parse().unwrap()).await,
+            Err(StoreError::NotFound(_))
+        ));
+        assert!(
+            store
+                .events(&"b-1".parse().unwrap())
+                .await
+                .unwrap_or_default()
+                .is_empty()
+        );
+    });
+}
+
+/// Edges between the file's own tasks go in by pages with no `link` check of their own, so
+/// the plan's check is what refuses a second parent, as bad input naming its line, before
+/// the schema's `one_parent` index would fail the page.
+#[test]
+fn import_refuses_a_second_parent_among_its_own_tasks_at_its_line() {
+    run(|| async {
+        let store = mem_store().await;
+        let mut a = file("a", 3);
+        a.links.push((5, link(LinkKind::ParentOf, "a-1", "a-3")));
+        a.links.push((6, link(LinkKind::ParentOf, "a-2", "a-3")));
+        let refused = store
+            .import(&ctx("mac:x", "a", 1, Timestamp::now()), &a, &respond)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(refused, StoreError::Import { line: 6, .. }),
+            "{refused:?}"
+        );
+        assert_eq!(refused.exit_code(), muster_core::ExitCode::BadInput);
+        assert_eq!(store.projects().await.unwrap(), []);
+    });
+}
+
 #[test]
 fn import_overlapping_files_cannot_both_skip_the_crossing_link() {
     use core::time::Duration;
