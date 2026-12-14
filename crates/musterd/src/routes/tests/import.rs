@@ -1,9 +1,12 @@
 //! File semantics through the authenticated router, with the same store API as production.
 
-use super::{App, Req, agent, id};
+use core::num::NonZeroU32;
+use std::time::Duration;
+
+use super::{App, Req, agent, config, id};
 use axum::http::StatusCode;
 use muster_api::Method;
-use muster_core::ExitCode;
+use muster_core::{ExitCode, SearchText};
 use muster_store::Store;
 use serde_json::json;
 
@@ -17,6 +20,37 @@ fn request(app: &App, body: &str) -> Req {
 }
 
 #[tokio::test]
+async fn imported_tasks_are_searchable_without_waiting_for_the_feed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = config();
+    config.search_index = Some(dir.path().join("search"));
+    let app = App::with_config(config);
+    let search = app.state.search();
+    search.set_poll(Duration::from_secs(3600));
+    let keeper = tokio::spawn(crate::search_index::run(app.state.clone()));
+
+    tokio::time::timeout(Duration::from_secs(30), search.wait_ready())
+        .await
+        .expect("the empty index is ready in time")
+        .unwrap();
+    app.send(request(&app, EXPORT)).await.expect(StatusCode::OK);
+
+    let index = tokio::time::timeout(Duration::from_secs(30), search.fresh())
+        .await
+        .expect("the index applies the import in time")
+        .unwrap();
+    for (word, task) in [("relay", "uwb-1"), ("filter", "uwb-2"), ("frames", "uwb-1")] {
+        let hits = index
+            .search(None, &SearchText::new(word).unwrap(), NonZeroU32::MAX)
+            .unwrap();
+        assert_eq!(hits.len(), 1, "{word}: {hits:?}");
+        assert_eq!(hits[0].task, id(task));
+    }
+    keeper.abort();
+    let _ = keeper.await;
+}
+
+#[tokio::test]
 async fn import_replays_a_key_and_releases_claims_without_reusing_an_epoch() {
     let app = App::new();
     let backwards = EXPORT.lines().rev().collect::<Vec<_>>().join("\n");
@@ -27,11 +61,13 @@ async fn import_replays_a_key_and_releases_claims_without_reusing_an_epoch() {
         first.json(),
         json!({"tasks":2,"links":1,"notes":1,"skipped_links":[]})
     );
+    assert_eq!(app.state.search().handed(), [id("uwb-2"), id("uwb-1")]);
     let replay = app.send(req.clone().raw(&format!("{backwards}\n"))).await;
     assert_eq!(replay.bytes, first.bytes);
     app.send(req.raw(EXPORT))
         .await
         .expect_problem(ExitCode::BadInput);
+    assert_eq!(app.state.search().handed(), []);
     let task = app.store.task(&id("uwb-1")).await.unwrap();
     assert_eq!(task.status(), muster_core::Status::Open);
     assert!(task.claim().is_none() && task.last_claim().is_none());

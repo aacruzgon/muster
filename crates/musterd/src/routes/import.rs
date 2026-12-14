@@ -7,7 +7,7 @@ use muster_api::{
     ExportLine, Growing, ImportFormat, ImportReport, LinkView, MAX_IMPORT_BYTES, TaskView,
 };
 use muster_core::{Blocked, ClaimEpoch, Link, Note, Project, Status, Task, TaskRecord};
-use muster_store::{ImportFile, Imported, Store, WriteContext};
+use muster_store::{ImportFile, Imported, Store, Written};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -32,11 +32,8 @@ pub(super) async fn import<S: Store + 'static>(
     if format != ImportFormat::Muster {
         return Err(bad_input("Beads import isn't built yet"));
     }
-    let Write { ctx, body } = extract_write(request, &state, MAX_IMPORT_BYTES, decode).await?;
-    commit(state.store(), &ctx, &body).await
-}
-
-async fn commit(store: &impl Store, ctx: &WriteContext, file: &ImportFile) -> ApiResult<Response> {
+    let Write { ctx, body: file } =
+        extract_write(request, &state, MAX_IMPORT_BYTES, decode).await?;
     let tasks = u32::try_from(file.tasks.len()).map_err(|_| bad_input("too many tasks"))?;
     let notes = u32::try_from(file.notes.len()).map_err(|_| bad_input("too many notes"))?;
     let respond = stored(StatusCode::OK, move |result: &Imported| ImportReport {
@@ -45,8 +42,11 @@ async fn commit(store: &impl Store, ctx: &WriteContext, file: &ImportFile) -> Ap
         notes,
         skipped_links: result.skipped_links.iter().map(LinkView::from).collect(),
     });
-    let written = store.import(ctx, file, &respond).await?;
-    // Search index integration: rebuild after a successful fresh import here.
+    let written = state.store().import(&ctx, &file, &respond).await?;
+    if matches!(&written, Written::Fresh(_)) {
+        let ids = file.tasks.into_iter().map(|(_, task)| task.id).collect();
+        state.search().changed_many(ids);
+    }
     Ok(reply(written, &respond))
 }
 
