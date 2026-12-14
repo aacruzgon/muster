@@ -3,9 +3,15 @@
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt as _;
+use std::path::Path;
 use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
+use muster::client::Client;
+use muster::config::{Environment, Settings};
+use muster_ui::snapshot::Snapshot;
 use serde_json::{Value, json};
 
 /// Every page of a task's notes is in the snapshot (GitHub #443): the UI reads a task through
@@ -102,4 +108,220 @@ fn answer(mut stream: TcpStream, fixture: &Value) -> std::io::Result<()> {
          Content-Length: {}\r\nMuster-API-Version: 1\r\nMuster-Min-CLI-Version: 0.1.0\r\n\r\n{body}",
         body.len()
     )
+}
+
+/// A server like [`answer`]'s, with two tasks in progress, that answers busy to the next
+/// `times` requests whose first line contains `matching`, as `musterd` does to a read that
+/// waited too long for a turn (GitHub #464).
+struct BusyServer {
+    dir: tempfile::TempDir,
+    /// How many busy answers it has left to give.
+    left: Arc<AtomicUsize>,
+    /// How many it has given.
+    answered: Arc<AtomicUsize>,
+}
+
+impl BusyServer {
+    fn start(matching: &'static str, times: usize) -> Self {
+        let fixture: Value = serde_json::from_str(include_str!("fixtures/needs-you.json")).unwrap();
+        let tasks = two_tasks(&fixture);
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        let left = Arc::new(AtomicUsize::new(times));
+        let answered = Arc::new(AtomicUsize::new(0));
+        let (shared, counted) = (Arc::clone(&left), Arc::clone(&answered));
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let (fixture, tasks) = (fixture.clone(), tasks.clone());
+                let (left, answered) = (Arc::clone(&shared), Arc::clone(&counted));
+                thread::spawn(move || {
+                    let _ = respond(stream, |first| {
+                        let busy = first.contains(matching)
+                            && left
+                                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                                    n.checked_sub(1)
+                                })
+                                .is_ok();
+                        if busy {
+                            answered.fetch_add(1, Ordering::SeqCst);
+                            return Err(muster_core::ExitCode::Busy);
+                        }
+                        body_of(first, &fixture, &tasks).ok_or(muster_core::ExitCode::NotFound)
+                    });
+                });
+            }
+        });
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        configure(dir.path(), &server);
+        Self {
+            dir,
+            left,
+            answered,
+        }
+    }
+
+    /// What `muster-ui snapshot` reads from it.
+    fn snapshot(&self) -> Value {
+        let run = Command::new(env!("CARGO_BIN_EXE_muster-ui"))
+            .env_clear()
+            .env("XDG_CONFIG_HOME", self.dir.path())
+            .args(["snapshot", "--out", "-"])
+            .output()
+            .expect("muster-ui runs");
+        assert!(run.status.success(), "{run:?}");
+        serde_json::from_slice(&run.stdout).expect("a snapshot")
+    }
+}
+
+/// A later poll keeps the notes the one before read, for the task that is busy now and for
+/// those after it, which aren't asked for.
+#[test]
+fn a_busy_task_keeps_what_the_last_poll_read_of_it() {
+    let server = BusyServer::start("/tasks/uwb-1?notes", 0);
+    let env = Environment {
+        xdg_config_home: Some(server.dir.path().to_owned()),
+        ..Environment::default()
+    };
+    let settings = Settings::load(&env).expect("the stub's settings");
+    let agent = "mac:muster-ui".parse().expect("an agent");
+    let client = Client::new(settings.server, settings.token, agent, None);
+    let now = jiff::Timestamp::now();
+    let first = Snapshot::fetch(&client, now, &Snapshot::empty(now)).expect("a snapshot");
+    assert_eq!(first.details.len(), 2);
+    server.left.store(usize::MAX, Ordering::SeqCst);
+    let second = Snapshot::fetch(&client, now, &first).expect("a snapshot");
+    assert_eq!(second.details, first.details);
+    assert_eq!(
+        server.answered.load(Ordering::SeqCst),
+        3,
+        "uwb-2 isn't asked"
+    );
+}
+
+/// The CLI's configuration under `dir`, for `server`.
+fn configure(dir: &Path, server: &str) {
+    let conf = dir.join("muster");
+    std::fs::create_dir(&conf).expect("made");
+    let config = format!("server = \"{server}\"\nmachine = \"mac\"\n");
+    std::fs::write(conf.join("config.toml"), config).expect("written");
+    let token = conf.join("token");
+    std::fs::write(&token, "stub-token\n").expect("written");
+    std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).expect("set");
+}
+
+/// Two tasks in progress, `uwb-1` and `uwb-2`, both changed just now.
+fn two_tasks(fixture: &Value) -> Vec<Value> {
+    let watched = fixture["details"]
+        .as_array()
+        .and_then(|all| all.iter().find(|d| d["task"]["status"] == "in_progress"))
+        .expect("a task in progress");
+    // Changed at the same instant, so the debrief reads them in id order.
+    let changed = json!(jiff::Timestamp::now().to_string());
+    ["uwb-1", "uwb-2"]
+        .map(|id| {
+            let mut task = watched["task"].clone();
+            task["id"] = json!(id);
+            task["updated_at"] = changed.clone();
+            task
+        })
+        .to_vec()
+}
+
+/// What the server answers to `first`, a request's first line, when it isn't busy.
+fn body_of(first: &str, fixture: &Value, tasks: &[Value]) -> Option<Value> {
+    let target = first.split_whitespace().nth(1).unwrap_or_default();
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    match path.strip_prefix("/v1")? {
+        "/status" => Some(fixture["status"].clone()),
+        "/projects" => Some(json!({ "projects": fixture["projects"] })),
+        "/tasks" => Some(json!({ "tasks": tasks })),
+        "/ready" => Some(json!({ "tasks": [] })),
+        "/doctor" => Some(fixture["doctor"].clone()),
+        other => {
+            let id = other.strip_prefix("/tasks/")?;
+            let task = tasks.iter().find(|t| t["id"] == id)?;
+            let mut detail = json!({ "task": task, "links": [] });
+            if query.contains("notes=true") {
+                detail["notes"] = fixture["details"]
+                    .as_array()?
+                    .iter()
+                    .find_map(|d| d["notes"][0].is_object().then(|| json!([d["notes"][0]])))?;
+            } else {
+                detail["events"] = json!([]);
+            }
+            Some(detail)
+        }
+    }
+}
+
+/// Reads one request and writes `answer`'s to its first line: a body, or a problem.
+fn respond(
+    mut stream: TcpStream,
+    answer: impl FnOnce(&str) -> Result<Value, muster_core::ExitCode>,
+) -> std::io::Result<()> {
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut request = String::new();
+    reader.read_line(&mut request)?;
+    let mut header = String::new();
+    while reader.read_line(&mut header)? > 0 && !header.trim_end().is_empty() {
+        header.clear();
+    }
+    let (status, content, body) = match answer(&request) {
+        Ok(body) => ("200 OK", "application/json", body.to_string()),
+        Err(code) => {
+            let problem = muster_api::Problem::new(code, "not now").expect("a problem");
+            let text = serde_json::to_string(&problem).expect("JSON");
+            let status = if code == muster_core::ExitCode::Busy {
+                "503 Service Unavailable"
+            } else {
+                "404 Not Found"
+            };
+            (status, "application/problem+json", text)
+        }
+    };
+    write!(
+        stream,
+        "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Type: {content}\r\n\
+         Content-Length: {}\r\nMuster-API-Version: 1\r\nMuster-Min-CLI-Version: 0.1.0\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+/// The ids of `list`'s entries, under `key`.
+fn ids<'a>(list: &'a Value, key: &str) -> Vec<&'a str> {
+    list.as_array()
+        .expect("a list")
+        .iter()
+        .filter_map(|d| d.pointer(key).and_then(Value::as_str))
+        .collect()
+}
+
+/// A busy read is sent again, so the poll reads everything.
+#[test]
+fn a_read_answered_busy_once_is_sent_again() {
+    let server = BusyServer::start("/tasks/uwb-2?notes", 1);
+    let snapshot = server.snapshot();
+    assert_eq!(server.answered.load(Ordering::SeqCst), 1);
+    assert_eq!(ids(&snapshot["details"], "/task/id"), ["uwb-1", "uwb-2"]);
+}
+
+/// A task whose notes stay busy doesn't discard the rest of the poll (GitHub #495).
+#[test]
+fn a_task_that_stays_busy_keeps_the_polls_other_reads() {
+    let server = BusyServer::start("/tasks/uwb-2?notes", usize::MAX);
+    let snapshot = server.snapshot();
+    assert!(server.answered.load(Ordering::SeqCst) > 1);
+    assert_eq!(ids(&snapshot["tasks"], "/id"), ["uwb-1", "uwb-2"]);
+    assert_eq!(ids(&snapshot["details"], "/task/id"), ["uwb-1"]);
+}
+
+/// The same for the events the debrief reads: the task that stays busy is counted as not
+/// read, and the others are kept.
+#[test]
+fn a_history_read_that_stays_busy_keeps_the_events_already_read() {
+    let server = BusyServer::start("/tasks/uwb-2?events", usize::MAX);
+    let snapshot = server.snapshot();
+    let history = &snapshot["history"]["answered"];
+    assert_eq!(ids(&history["tasks"], "/task"), ["uwb-1"], "{snapshot}");
+    assert_eq!(history["not_read"], 1);
 }

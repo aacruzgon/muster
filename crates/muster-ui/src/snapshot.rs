@@ -13,7 +13,7 @@ use muster_api::{
     AgentList, DoctorReport, HistoryView, InboxPage, MachineList, NoticeView, ProjectList,
     ProjectView, PushView, ServerStatus, TaskDetail, TaskList, TaskView,
 };
-use muster_core::{AgentId, Revision, Status, TaskId};
+use muster_core::{AgentId, ExitCode, Revision, Status, TaskId};
 use serde::{Deserialize, Serialize};
 
 use crate::metrics::Scrape;
@@ -179,8 +179,13 @@ impl History {
     /// recently changed first, at most [`HISTORY_TASKS`]; a task at the revision `previous`
     /// holds is taken from it, not read again. GET requests only.
     ///
+    /// A read that stays busy keeps what the others read (GitHub #495): no more tasks are
+    /// asked for, and each one left has the events `previous` holds, to be read again by the
+    /// next poll, or is counted in [`History::not_read`].
+    ///
     /// # Errors
-    /// The first read that fails.
+    /// The first read that fails other than busy, and a busy one that leaves no task's
+    /// events at all.
     pub fn fetch(
         client: &Client,
         tasks: &[TaskView],
@@ -189,27 +194,43 @@ impl History {
     ) -> Result<Self, ClientError> {
         let mut changed: Vec<&TaskView> = tasks.iter().filter(|t| t.updated_at >= since).collect();
         changed.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(a.id.cmp(&b.id)));
-        let not_read = changed.len().saturating_sub(HISTORY_TASKS);
+        let mut not_read = changed.len().saturating_sub(HISTORY_TASKS);
+        let mut busy = None;
         let mut out = Vec::with_capacity(changed.len().min(HISTORY_TASKS));
         for t in changed.into_iter().take(HISTORY_TASKS) {
-            let kept =
-                previous.and_then(|p| p.tasks.iter().find(|e| e.task == t.id && e.rev == t.rev));
-            if let Some(kept) = kept {
+            let held = previous.and_then(|p| p.tasks.iter().find(|e| e.task == t.id));
+            if let Some(kept) = held.filter(|e| e.rev == t.rev) {
                 out.push(kept.clone());
                 continue;
             }
-            let detail = client.task_detail(&t.id, false, true)?;
-            out.push(TaskEvents {
-                task: t.id.clone(),
-                rev: t.rev,
-                events: detail.events.unwrap_or_default(),
-            });
+            if busy.is_none() {
+                match client.task_detail(&t.id, false, true) {
+                    Ok(detail) => {
+                        out.push(TaskEvents {
+                            task: t.id.clone(),
+                            rev: t.rev,
+                            events: detail.events.unwrap_or_default(),
+                        });
+                        continue;
+                    }
+                    Err(e) if is_busy(&e) => busy = Some(e),
+                    Err(e) => return Err(e),
+                }
+            }
+            // Its older revision stays with it, so the next poll reads it again.
+            match held {
+                Some(held) => out.push(held.clone()),
+                None => not_read += 1,
+            }
         }
-        Ok(Self {
-            since,
-            tasks: out,
-            not_read,
-        })
+        match busy {
+            Some(e) if out.is_empty() => Err(e),
+            _ => Ok(Self {
+                since,
+                tasks: out,
+                not_read,
+            }),
+        }
     }
 
     /// From when the debrief reads, as of `now`: your last look, no further back than
@@ -252,6 +273,11 @@ impl<T> Answer<T> {
             Err(e) => Self::Failed(e.to_string()),
         }
     }
+}
+
+/// Whether `e` says the server had no turn for the read, even after the client sent it again.
+fn is_busy(e: &ClientError) -> bool {
+    e.exit_code() == ExitCode::Busy
 }
 
 /// Whether `e` is the router's own answer to a path or method it doesn't serve: an
@@ -314,9 +340,13 @@ impl Snapshot {
     /// `/metrics`, `/v1/agents` and `/v1/machines` are optional: a server that refuses
     /// one, or is too old for the agents or machines list, still gives a snapshot.
     ///
+    /// A watched task whose notes stay busy doesn't discard the other reads (GitHub #495):
+    /// no more are asked for in this poll, and each one left keeps the notes and links
+    /// `previous` holds, if any, beside the task as just listed.
+    ///
     /// # Errors
-    /// The first read of `/v1` that fails.
-    pub fn fetch(client: &Client, now: Timestamp) -> Result<Self, ClientError> {
+    /// The first read of `/v1` that fails, other than a busy task's notes.
+    pub fn fetch(client: &Client, now: Timestamp, previous: &Self) -> Result<Self, ClientError> {
         let status: ServerStatus = client.read("/status", &[])?;
         let projects: ProjectList = client.read("/projects", &[])?;
         let mut tasks: TaskList = client.read("/tasks", &[("limit", LIST_PAGE)])?;
@@ -330,8 +360,23 @@ impl Snapshot {
         let ready: TaskList = client.read("/ready", &[("limit", READY_LIMIT)])?;
         let doctor: DoctorReport = client.read("/doctor", &[])?;
         let mut details = Vec::new();
+        let mut busy = false;
         for task in tasks.tasks.iter().filter(|t| watched(t)) {
-            details.push(client.task_detail(&task.id, true, false)?);
+            if !busy {
+                match client.task_detail(&task.id, true, false) {
+                    Ok(detail) => {
+                        details.push(detail);
+                        continue;
+                    }
+                    Err(e) if is_busy(&e) => busy = true,
+                    Err(e) => return Err(e),
+                }
+            }
+            if let Some(held) = previous.details.iter().find(|d| d.task.id == task.id) {
+                let mut held = held.clone();
+                held.task = task.clone();
+                details.push(held);
+            }
         }
         let metrics = client.read_metrics().ok();
         let agents = Answer::of(client.read("/agents", &[]));

@@ -1121,7 +1121,7 @@ fn spawn_reads(
     let (ask_tx, ask_rx) = mpsc::channel();
     thread::spawn(move || {
         reads(
-            |now| Snapshot::fetch(&client, now),
+            |now, previous| Snapshot::fetch(&client, now, previous),
             |now| ForYou::fetch(&you, now),
             |snapshot, previous| History::answer(&client, snapshot, previous),
             every,
@@ -1137,11 +1137,12 @@ fn spawn_reads(
 /// target and inbox are read as you (`you`) with every good read: `you` reads passively
 /// (`Muster-Agent-Passive`), so the server doesn't record you and your presence moves only
 /// when you act. `fetch` reads as the viewer and `fetch_you` as you ([`Snapshot::fetch`],
-/// [`ForYou::fetch`]); then `history` reads, as the viewer, the events of the tasks changed
+/// [`ForYou::fetch`]); `fetch` is given the last good snapshot, whose notes and links it
+/// keeps for a task that stays busy. Then `history` reads, as the viewer, the events of the tasks changed
 /// since your last look, keeping those of the last read answered whose revision hasn't
 /// moved ([`History::answer`]); a failed history read leaves that one as the cache.
 fn reads(
-    mut fetch: impl FnMut(Timestamp) -> Result<Snapshot, muster::client::ClientError>,
+    mut fetch: impl FnMut(Timestamp, &Snapshot) -> Result<Snapshot, muster::client::ClientError>,
     mut fetch_you: impl FnMut(Timestamp) -> ForYou,
     mut history: impl FnMut(&Snapshot, Option<&History>) -> Answer<History>,
     every: Duration,
@@ -1154,7 +1155,7 @@ fn reads(
     let mut kept: Option<History> = None;
     loop {
         let now = Timestamp::now();
-        let mut next = match fetch(now) {
+        let mut next = match fetch(now, &last) {
             Ok(s) => s,
             Err(e) => {
                 let mut stale = last.clone().failed(now, e.to_string());
@@ -1902,7 +1903,7 @@ mod tests {
             let (polls, yours) = (Arc::clone(&polls), Arc::clone(&yours));
             thread::spawn(move || {
                 super::reads(
-                    |now| {
+                    |now, _| {
                         // The first read fails: nothing is read as you with it.
                         if polls.fetch_add(1, Ordering::SeqCst) == 0 {
                             Err(muster::client::ClientError::Status(503))
@@ -1974,7 +1975,7 @@ mod tests {
             let (given, good) = (Arc::clone(&given), good.clone());
             thread::spawn(move || {
                 super::reads(
-                    |now| Ok(Snapshot::empty(now)),
+                    |now, _| Ok(Snapshot::empty(now)),
                     |now| super::ForYou {
                         agent: "mac:human".parse().expect("an agent"),
                         at: now,
