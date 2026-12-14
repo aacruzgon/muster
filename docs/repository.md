@@ -8,6 +8,7 @@ muster/
 │  ├─ muster-core/      domain: types, lifecycle, readiness, brief template; no I/O
 │  ├─ muster-store/     the Store trait and its SurrealDB implementation; migrations
 │  ├─ muster-api/       request and response types shared by server and CLI
+│  ├─ muster-search/    the full-text search index musterd keeps (tantivy)
 │  ├─ musterd/          HTTP server, reaper, notifier, peer check (tailscale, local, token); `musterd admin`
 │  ├─ muster/           the CLI
 │  ├─ muster-ui/        the read-only UI: a Rex pane with kitty graphics, and PNGs
@@ -26,6 +27,7 @@ muster/
 | `muster-core` | nothing in the workspace | `serde`, `thiserror`, `jiff` (time) |
 | `muster-store` | `muster-core` | `surrealdb` (exact version), `tokio` |
 | `muster-api` | `muster-core` | `serde`, `serde_json`, `utoipa` 6 (writes `openapi.yaml`, OpenAPI 3.2.0) |
+| `muster-search` | `muster-core` | `tantivy` 0.24 (no default features), `regex` and `rust-stemmers` (SurrealDB's analyzer, step for step: [Search index](search-index.md)) |
 | `musterd` | `core`, `store`, `api` | `clap`, `tokio`, `axum`, `tower`, `tracing` with JSON logs, `metrics` and its Prometheus exporter |
 | `muster` (CLI) | `core`, `api` | `clap`, `ureq` (blocking HTTP, no async runtime, so it starts in under 20 ms: N9) |
 | `muster-ui` | `core`, `api`, and `muster` as a library for its client and config | `ratatui-core` (the cell grid), `vello_cpu` (pixels), `skrifa` and `png` (headless PNGs), `rustix` (raw mode, the pane's size), `signal-hook` (SIGTERM, SIGHUP, SIGINT and SIGWINCH without `unsafe`), `pulldown-cmark` (the Markdown in tasks, notes and reports), `unicode-segmentation` (text measured by grapheme, as the cell grid writes it), `toml` (its own `ui.toml`) |

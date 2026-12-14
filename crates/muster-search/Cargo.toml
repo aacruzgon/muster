@@ -1,0 +1,23 @@
+[package]
+name = "muster-search"
+description = "Muster's full-text search index: a tantivy index of every task's title, body and notes, which musterd keeps and searches."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+muster-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tantivy.workspace = true
+regex.workspace = true
+rust-stemmers.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+fastrand.workspace = true
+
+[lints]
+workspace = true
