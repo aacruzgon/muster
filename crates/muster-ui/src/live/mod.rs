@@ -957,12 +957,15 @@ impl View {
         else {
             return;
         };
-        let newest = self
-            .snapshot
-            .details
-            .iter()
-            .find(|d| d.task.id == *id)
-            .and_then(|d| d.notes.as_ref())
+        // Only notes this poll read move the position: not an earlier poll's, which may
+        // not be all there is, nor those of a task whose notes weren't read at all.
+        let detail = self.snapshot.details.iter().find(|d| d.task.id == *id);
+        let Some(detail) = detail.filter(|_| !self.snapshot.busy_notes.contains_key(id)) else {
+            return;
+        };
+        let newest = detail
+            .notes
+            .as_ref()
             .and_then(|notes| notes.iter().map(|n| n.created_at).max());
         if let Some(why) = self.reads.mark(&claim.agent, newest.unwrap_or(now), now) {
             self.note = Some((
@@ -1486,6 +1489,29 @@ mod tests {
             crate::config::style(&path).expect("kept"),
             Some(Style::Vivid)
         );
+    }
+
+    /// Opening a task whose notes this poll didn't read, as they stayed busy, moves no read
+    /// position: neither with none to show nor with an earlier poll's (GitHub #495).
+    #[test]
+    fn opening_a_task_whose_notes_werent_read_marks_nothing() {
+        let id: muster_core::TaskId = "mus-88".parse().expect("an id");
+        let agent: muster_core::AgentId = "mac:r4-notifier".parse().expect("an agent");
+        for held in [false, true] {
+            let mut view = still(None, None);
+            let mut v: serde_json::Value =
+                serde_json::from_str(include_str!("../../tests/fixtures/needs-you.json"))
+                    .expect("the fixture");
+            if held {
+                v["busy_notes"] = serde_json::json!({ "mus-88": "2026-12-08T17:41:08Z" });
+            } else {
+                let details = v["details"].as_array_mut().expect("details");
+                details.retain(|d| d["task"]["id"] != "mus-88");
+            }
+            view.snapshot = serde_json::from_value(v).expect("a snapshot");
+            view.read_task(&id, view.snapshot.taken_at);
+            assert_eq!(view.reads.reads.get(&agent), None, "held: {held}");
+        }
     }
 
     #[test]

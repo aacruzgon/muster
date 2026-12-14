@@ -7,6 +7,8 @@
 //! poll, as passive reads (`Muster-Agent-Passive`, [`ForYou`]): the server doesn't record
 //! them, so the view's polling doesn't make you look present.
 
+use std::collections::BTreeMap;
+
 use jiff::Timestamp;
 use muster::client::{Client, ClientError};
 use muster_api::{
@@ -52,6 +54,10 @@ pub struct Snapshot {
     /// `GET /v1/tasks/{id}?notes=true` for each claimed task and each task blocked on a
     /// person: their links and notes.
     pub details: Vec<TaskDetail>,
+    /// The tasks among those whose notes and links this poll didn't read, as they stayed
+    /// busy, each with when the ones in `details` were read; none when `details` has none.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub busy_notes: BTreeMap<TaskId, Option<Timestamp>>,
     /// `GET /v1/doctor`.
     pub doctor: Option<DoctorReport>,
     /// `GET /metrics`, as text.
@@ -326,6 +332,7 @@ impl Snapshot {
             tasks: Vec::new(),
             ready: Vec::new(),
             details: Vec::new(),
+            busy_notes: BTreeMap::new(),
             doctor: None,
             metrics: None,
             samples: Vec::new(),
@@ -342,7 +349,8 @@ impl Snapshot {
     ///
     /// A watched task whose notes stay busy doesn't discard the other reads (GitHub #495):
     /// no more are asked for in this poll, and each one left keeps the notes and links
-    /// `previous` holds, if any, beside the task as just listed.
+    /// `previous` holds, if any, beside the task as just listed, and is named in
+    /// [`Snapshot::busy_notes`].
     ///
     /// # Errors
     /// The first read of `/v1` that fails, other than a busy task's notes.
@@ -360,6 +368,7 @@ impl Snapshot {
         let ready: TaskList = client.read("/ready", &[("limit", READY_LIMIT)])?;
         let doctor: DoctorReport = client.read("/doctor", &[])?;
         let mut details = Vec::new();
+        let mut busy_notes = BTreeMap::new();
         let mut busy = false;
         for task in tasks.tasks.iter().filter(|t| watched(t)) {
             if !busy {
@@ -372,11 +381,19 @@ impl Snapshot {
                     Err(e) => return Err(e),
                 }
             }
+            let mut read_at = None;
             if let Some(held) = previous.details.iter().find(|d| d.task.id == task.id) {
                 let mut held = held.clone();
                 held.task = task.clone();
                 details.push(held);
+                // Still the poll that read them, however many busy ones followed it.
+                read_at = previous
+                    .busy_notes
+                    .get(&task.id)
+                    .copied()
+                    .unwrap_or(previous.answered_at);
             }
+            busy_notes.insert(task.id.clone(), read_at);
         }
         let metrics = client.read_metrics().ok();
         let agents = Answer::of(client.read("/agents", &[]));
@@ -395,6 +412,7 @@ impl Snapshot {
             tasks: tasks.tasks,
             ready: ready.tasks.into_iter().map(|t| t.id).collect(),
             details,
+            busy_notes,
             doctor: Some(doctor),
             metrics,
             samples: Vec::new(),
