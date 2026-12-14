@@ -635,11 +635,29 @@ pub(super) async fn create<S: Store + 'static>(
     };
     let respond = stored(StatusCode::CREATED, task_view);
     let written = state.store().create_task(&ctx, new, &respond).await?;
-    // The search index reads the task again once the database has committed it.
-    if let Written::Fresh(task) = &written {
-        state.search().changed(&task.id);
+    // The search index reads the task again once the database has committed it. A replay
+    // hands over the first request's task too: answered before that request handed it over,
+    // a search right after the replay would otherwise miss it.
+    match &written {
+        Written::Fresh(task) => state.search().changed(&task.id),
+        Written::Replayed(first) => {
+            if let Some(id) = created_task(first) {
+                state.search().changed(&id);
+            }
+        }
     }
     Ok(reply(written, &respond))
+}
+
+/// The task a stored answer of `create` names: its body is the task's view.
+fn created_task(first: &muster_store::StoredResponse) -> Option<TaskId> {
+    #[derive(serde::Deserialize)]
+    struct Created {
+        id: TaskId,
+    }
+    serde_json::from_slice::<Created>(&first.body)
+        .ok()
+        .map(|c| c.id)
 }
 
 /// `PATCH /v1/tasks/{id}`: refused while another agent holds the claim, unless `force`.

@@ -4,7 +4,7 @@
 use axum::http::StatusCode;
 use jiff::SignedDuration;
 use muster_api::Method;
-use muster_core::ExitCode;
+use muster_core::{ExitCode, TaskId};
 use serde_json::{Value, json};
 
 use muster_store::Store as _;
@@ -679,6 +679,20 @@ async fn each_write_to_a_task_s_text_hands_the_task_to_the_search_index() {
     let handed = || app.state.search().handed();
     let task = app.task("Relay restart").await;
     assert_eq!(handed(), std::slice::from_ref(&task));
+    // A create sent again with its key: the replay hands the first request's task over too,
+    // which the first request may not have done yet when the replay answers.
+    let create = Req::write(
+        Method::Post,
+        "/tasks",
+        &json!({"project": "uwb", "title": "Antenna check"}),
+    )
+    .key("\"create-again\"");
+    let first = app.send(create.clone()).await;
+    first.expect(StatusCode::CREATED);
+    let created: TaskId = first.json()["id"].as_str().unwrap().parse().unwrap();
+    assert_eq!(handed(), std::slice::from_ref(&created));
+    app.send(create).await.expect(StatusCode::CREATED);
+    assert_eq!(handed(), std::slice::from_ref(&created), "the replay");
     app.patch(
         &format!("/tasks/{task}"),
         &json!({"body": "after the outage"}),
