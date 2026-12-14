@@ -931,7 +931,12 @@ async fn the_notifier_works_through_its_own_store() {
     fx.start();
     let told = fx.settle("mac:uwb", 1).await;
     let tasks: Vec<_> = told.iter().filter_map(|n| n.task.clone()).collect();
-    assert_eq!(tasks, vec![ready]);
+    assert_eq!(tasks, vec![ready.clone()]);
+    // And the change feed it follows after the scan is its store's too.
+    let later = fx.task().await;
+    let told = fx.settle("mac:uwb", 2).await;
+    let tasks: Vec<_> = told.iter().filter_map(|n| n.task.clone()).collect();
+    assert_eq!(tasks, vec![ready, later]);
 }
 
 /// A `ready` for each `open` task that is ready, and none for an epic, a blocked or claimed
