@@ -5,8 +5,8 @@ use std::collections::BTreeSet;
 
 use jiff::Timestamp;
 use muster_core::{
-    AgentId, ClaimEpoch, ClaimMode, ClaimToken, InboxWait, NoticeNumber, PushTarget, RenewMode,
-    Repeat, SearchField, SearchText, Status, TaskId,
+    AgentId, BlockedOn, ClaimEpoch, ClaimMode, ClaimToken, InboxWait, NoticeNumber, PushTarget,
+    RenewMode, Repeat, SearchField, SearchText, Status, TaskId, TaskKind, Title,
 };
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
@@ -291,8 +291,40 @@ pub struct Graph {
     /// The task at the root.
     #[schema(schema_with = schema::task_id)]
     pub root: TaskId,
-    /// The `blocks` and `parent_of` edges within the depth asked for.
+    /// The root and every task a link names, in id order.
+    pub tasks: Vec<GraphTask>,
+    /// The `blocks` and `parent_of` edges within the depth asked for, up from the root (what
+    /// blocks it, its parent, and so on) and down from it (what it blocks, its children, and
+    /// so on).
     pub links: Vec<LinkView>,
+    /// True when the walk omitted edges to stay within 512 tasks (root included) or 2048 links.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+}
+
+/// A task of a [`Graph`]: what a tree or a picture needs, without its body.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct GraphTask {
+    /// The id.
+    #[schema(schema_with = schema::task_id)]
+    pub id: TaskId,
+    /// The title.
+    #[schema(schema_with = schema::title)]
+    pub title: Title,
+    /// The kind.
+    #[schema(schema_with = schema::kind)]
+    pub kind: Growing<TaskKind>,
+    /// The status.
+    #[schema(schema_with = schema::status)]
+    pub status: Growing<Status>,
+    /// Who holds it, when it is claimed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(schema_with = schema::agent_id, required = false)]
+    pub claimed_by: Option<AgentId>,
+    /// What it waits on, when it is blocked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(schema_with = schema::blocked_on, required = false)]
+    pub blocked_on: Option<Growing<BlockedOn>>,
 }
 
 /// `GET /v1/events`.

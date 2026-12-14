@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
 
 use muster_core::{
-    Claim, ClaimEnd, ClaimEpoch, ClaimMode, ClaimToken, LastClaim, Priority, RenewMode, Repeat,
-    Revision, Task, TaskKind, TaskParts, TaskState, Title,
+    BlockedOn, Claim, ClaimEnd, ClaimEpoch, ClaimMode, ClaimToken, LastClaim, Priority, RenewMode,
+    Repeat, Revision, Status, Task, TaskKind, TaskParts, TaskState, Title,
 };
 use serde::de::DeserializeOwned;
 
@@ -752,7 +752,16 @@ fn every_response() -> Vec<(&'static str, Value, Reader)> {
             "Graph",
             v(&Graph {
                 root: "uwb-17".parse().unwrap(),
+                tasks: vec![GraphTask {
+                    id: "uwb-17".parse().unwrap(),
+                    title: Title::new("Fix the decoder").unwrap(),
+                    kind: TaskKind::Task.into(),
+                    status: Status::Blocked.into(),
+                    claimed_by: Some("mac:w-1".parse().unwrap()),
+                    blocked_on: Some(BlockedOn::Person.into()),
+                }],
                 links: vec![link.clone()],
+                truncated: true,
             }),
             reread::<Graph>,
         ),
@@ -1597,11 +1606,16 @@ fn growing_places() -> BTreeSet<&'static str> {
                 "TaskView/properties/status",
                 "TaskView/properties/kind",
                 "TaskView/properties/outcome",
+                "GraphTask/properties/status",
+                "GraphTask/properties/kind",
             ],
         ),
         (
             "what a blocked task waits on",
-            &["BlockedView/properties/on"],
+            &[
+                "BlockedView/properties/on",
+                "GraphTask/properties/blocked_on",
+            ],
         ),
         ("a link's kind", &["LinkView/properties/kind"]),
         ("a note's kind", &["NoteView/properties/kind"]),

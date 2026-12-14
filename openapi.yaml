@@ -2209,17 +2209,75 @@ components:
       description: '`GET /v1/tasks/{id}/graph`.'
       required:
       - root
+      - tasks
       - links
       properties:
         links:
           type: array
           items:
             $ref: '#/components/schemas/LinkView'
-          description: The `blocks` and `parent_of` edges within the depth asked for.
+          description: |-
+            The `blocks` and `parent_of` edges within the depth asked for, up from the root (what
+            blocks it, its parent, and so on) and down from it (what it blocks, its children, and
+            so on).
         root:
           type: string
           description: A task id, such as uwb-17
           pattern: ^[a-z][a-z0-9-]{0,15}-[1-9][0-9]*$
+        tasks:
+          type: array
+          items:
+            $ref: '#/components/schemas/GraphTask'
+          description: The root and every task a link names, in id order.
+        truncated:
+          type: boolean
+          description: True when the walk omitted edges to stay within 512 tasks (root included) or 2048 links.
+    GraphTask:
+      type: object
+      description: 'A task of a [`Graph`]: what a tree or a picture needs, without its body.'
+      required:
+      - id
+      - title
+      - kind
+      - status
+      properties:
+        blocked_on:
+          type: string
+          description: What a blocked task waits on
+          enum:
+          - person
+          - task
+          - external
+        claimed_by:
+          type: string
+          description: An agent, machine:name, such as mac:w-build-3
+          pattern: ^[a-z][a-z0-9-]{0,31}:[A-Za-z0-9][A-Za-z0-9._-]{0,47}$
+        id:
+          type: string
+          description: A task id, such as uwb-17
+          pattern: ^[a-z][a-z0-9-]{0,15}-[1-9][0-9]*$
+        kind:
+          type: string
+          description: What sort of work a task is
+          enum:
+          - task
+          - bug
+          - epic
+          - chore
+          - question
+        status:
+          type: string
+          description: A task's status
+          enum:
+          - open
+          - in_progress
+          - blocked
+          - closed
+        title:
+          type: string
+          description: A title, 1 to 200 characters
+          maxLength: 200
+          minLength: 1
     HealthView:
       type: object
       description: 'What a `health` notice tells: a server check of `muster doctor` that changed level.'

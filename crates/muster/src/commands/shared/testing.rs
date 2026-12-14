@@ -28,9 +28,9 @@ use serde::de::DeserializeOwned;
 use super::Host;
 use crate::cli::{Cli, Command};
 use crate::commands::{
-    Context, agents, block, claim, close, create, defer, edit, export, host, inbox, link, list,
-    note, project, push, ready, release, renew, reopen, search, show, status, unblock, unlink,
-    watch,
+    Context, agents, block, claim, close, create, defer, edit, export, graph, host, inbox, link,
+    list, note, project, push, ready, release, renew, reopen, search, show, status, unblock,
+    unlink, watch,
 };
 use crate::config::{EnvClaim, Environment};
 use crate::error::CliError;
@@ -425,6 +425,7 @@ database_user = "musterd"
 fn dispatch(ctx: &Context, command: &Command, host: &mut Host<'_>) -> Result<(), CliError> {
     match command {
         Command::Ready(a) => ready::execute(ctx, a, host),
+        Command::Graph(a) => graph::execute(ctx, a, host),
         Command::Show(a) => show::execute(ctx, a, host),
         Command::List(a) => list::execute(ctx, a, host),
         Command::Search(a) => search::execute(ctx, a, host),

@@ -100,6 +100,13 @@ cases! {
         r.run_with(&["--json", "note", "uwb-1", "--kind", "finding"], "It drops frames.", &[]);
         r.run(&["--json", "show", "uwb-1", "--notes", "--events"])
     }
+    graph: "graph", "graph", 0, |r| {
+        two_tasks(r);
+        r.create("uwb", "Ship the release");
+        r.json(&["link", "uwb-1", "blocks", "uwb-2"]);
+        r.json(&["link", "uwb-2", "blocks", "uwb-3"]);
+        r.run(&["--json", "graph", "uwb-2", "--depth", "1"])
+    }
     list: "list", "list", 0, |r| {
         two_tasks(r);
         r.run(&["--json", "--project", "uwb", "list", "--status", "open"])

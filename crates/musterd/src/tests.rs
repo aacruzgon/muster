@@ -106,6 +106,14 @@ impl Store for StatusOnly {
     async fn links(&self, _: &TaskId, _: std::num::NonZeroU32) -> StoreResult<Vec<Link>> {
         self.other()
     }
+    async fn graph(
+        &self,
+        _: &TaskId,
+        _: std::num::NonZeroU32,
+    ) -> StoreResult<muster_store::DependencyGraph> {
+        self.other()
+    }
+
     async fn notes(&self, _: &TaskId) -> StoreResult<Vec<Note>> {
         self.other()
     }
