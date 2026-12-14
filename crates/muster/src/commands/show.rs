@@ -243,6 +243,33 @@ mod tests {
     }
 
     #[test]
+    fn show_of_multibyte_notes_and_events_stays_under_the_cap_on_one_answer() {
+        let rig = rig_with_task();
+        // Three bytes a character, near the cap on a request's body. A first page of the
+        // notes is then 16 MiB and one of the events 20 MiB, past the 32 MiB the CLI reads
+        // of one answer if they came together (GitHub #463).
+        let large = "中".repeat(1_390_000);
+        for _ in 0..4 {
+            rig.run_in(&["note", "uwb-1"], &large, &Env::default())
+                .out();
+        }
+        for n in 1..=3 {
+            rig.run_in(
+                &["edit", "uwb-1", "--body", "-"],
+                &format!("{n}{large}"),
+                &Env::default(),
+            )
+            .out();
+        }
+        let out = rig.run(&["--json", "show", "uwb-1", "--notes", "--events"]);
+        assert_eq!(out.code(), ExitCode::Ok, "{:?}", out.result);
+        let d: TaskDetail = out.json();
+        assert_eq!(d.notes.unwrap().len(), 4);
+        assert_eq!(d.events.unwrap().len(), 8);
+        assert_eq!((d.notes_next, d.events_next), (None, None));
+    }
+
+    #[test]
     fn a_task_that_doesnt_exist_is_exit_2() {
         let rig = rig_with_task();
         assert_eq!(rig.run(&["show", "uwb-9"]).code(), ExitCode::NotFound);
