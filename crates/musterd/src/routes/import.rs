@@ -16,10 +16,12 @@ use crate::AppState;
 use crate::error::{ApiError, ApiResult};
 
 const MAX_TASKS: usize = 10_000;
-/// An import is one commit, which the notifier reads back from the change feed as one change
-/// set within the store's 2 seconds: on the Mac, 50,000 events took about 1 s and 101,000
-/// about 2 s. A task and a note write one event each, a link two.
-const MAX_EVENTS: usize = 60_000;
+/// An import is one commit, which the notifier and the search keeper each read back from the
+/// change feed as one change set and hold. At 59,800 events `musterd` (`MemoryMax=368M`) peaked
+/// at 961 to 1,404 MiB with swap and their reads timed out; at 30,000 it peaked at 312 MiB with
+/// no timeouts. A task and a note write one event each, a link two. The cap goes back up once
+/// #497 lands and is measured.
+const MAX_EVENTS: usize = 30_000;
 
 pub(super) async fn import<S: Store + 'static>(
     State(state): State<AppState<S>>,
