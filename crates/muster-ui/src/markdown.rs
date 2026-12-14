@@ -1044,6 +1044,9 @@ pub fn wrap_plain(text: &str, room: u16, most: usize) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
     use super::*;
 
     fn text(lines: &[Line]) -> Vec<String> {
@@ -1166,13 +1169,34 @@ mod tests {
         assert_eq!(text(&lines), ["abcd", "efgh", "ij", "klm"]);
     }
 
+    /// Runs `set`, the setting of hostile notes, and fails if it is not done in five
+    /// minutes. What the tests hold is that the work grows with the text, not with its
+    /// square or with its depth times its lines: at 4 MiB that growth takes hours, so
+    /// the bound only has to end a hang, and is far above what a loaded machine takes
+    /// (GitHub #481: 11 s at a load of 8, 51 s at 40).
+    fn set_without_hanging(set: impl FnOnce() + Send + 'static) {
+        let (done, finished) = mpsc::channel();
+        let setting = std::thread::spawn(move || {
+            set();
+            let _ = done.send(());
+        });
+        assert_ne!(
+            finished.recv_timeout(Duration::from_mins(5)),
+            Err(mpsc::RecvTimeoutError::Timeout),
+            "still setting after five minutes"
+        );
+        // Done, or a failed assertion in `set`, which `join` hands on.
+        if let Err(failed) = setting.join() {
+            std::panic::resume_unwind(failed);
+        }
+    }
+
     /// A hostile note may be 4 MiB (the server's cap on a write) of nesting and lines
     /// after it: it is set, and its first sentence found, in about the time its text
     /// takes, not its depth times its lines, so it can't freeze the pane that draws it
     /// every frame.
     #[test]
     fn a_note_nested_a_million_deep_is_set_at_once() {
-        let started = std::time::Instant::now();
         let deep = ">".repeat(1_000_000);
         let cases = [
             format!("{deep} x{}", "\na".repeat(100_000)),
@@ -1186,21 +1210,21 @@ mod tests {
                 list
             }),
         ];
-        for md in &cases {
-            for room in [20, 480] {
-                let lines = render(md, room, Style::Quiet);
-                assert!(lines.iter().all(|l| width(&l.plain()) <= usize::from(room)));
-                assert!(
-                    lines
-                        .iter()
-                        .any(|l| l.plain().contains('x') || l.plain().contains("l0"))
-                );
+        set_without_hanging(move || {
+            for md in &cases {
+                for room in [20, 480] {
+                    let lines = render(md, room, Style::Quiet);
+                    assert!(lines.iter().all(|l| width(&l.plain()) <= usize::from(room)));
+                    assert!(
+                        lines
+                            .iter()
+                            .any(|l| l.plain().contains('x') || l.plain().contains("l0"))
+                    );
+                }
+                // The first 16 KiB may be markers alone, so the sentence may be empty.
+                let _ = (first_sentence(md), flat(md));
             }
-            // The first 16 KiB may be markers alone, so the sentence may be empty.
-            let _ = (first_sentence(md), flat(md));
-        }
-        let took = started.elapsed();
-        assert!(took.as_secs() < 20, "deep nesting took {took:?}");
+        });
     }
 
     /// The vivid style looks for addresses and paths in every word of text and every
@@ -1210,7 +1234,6 @@ mod tests {
     #[test]
     fn hostile_paths_and_addresses_are_set_at_once() {
         const MIB4: usize = 4 * 1024 * 1024;
-        let started = std::time::Instant::now();
         let cases = [
             "a/".repeat(MIB4 / 2),
             "https://a.io/ ".repeat(MIB4 / 14),
@@ -1218,12 +1241,12 @@ mod tests {
             format!("({}x.rs", "(".repeat(MIB4 - 8)),
             format!("x.rs{}", ":1".repeat(MIB4 / 2 - 4)),
         ];
-        for md in &cases {
-            let lines = render(md, 40, Style::Vivid);
-            assert!(lines.iter().all(|l| width(&l.plain()) <= 40));
-        }
-        let took = started.elapsed();
-        assert!(took.as_secs() < 20, "hostile paths took {took:?}");
+        set_without_hanging(move || {
+            for md in &cases {
+                let lines = render(md, 40, Style::Vivid);
+                assert!(lines.iter().all(|l| width(&l.plain()) <= 40));
+            }
+        });
     }
 
     #[test]
