@@ -10,7 +10,7 @@ The CLI (`muster`) is a thin client of one versioned HTTP API (`/v1`) served by 
 | `muster show ID [--events] [--notes]` / `--brief` | One task with its links, claim, notes and history, every page of them ([pages](#the-http-api)). `--brief` prints instead the brief a worker is started with, as Markdown (`muster_core::Brief`, [rex-agent integration](rex-agent-integration.md#spawning-from-a-task)); it takes neither `--events` nor `--notes`, and with `--json` it is bad input (exit 1) | no |
 | `muster list [--status S] [--mine] [--label L] [--limit N] [--after ID]` | Filtered task list, in id order; statuses `open`, `in_progress`, `blocked`, `closed`. `GET /v1/tasks` gives a page (`limit` 100 by default, 500 at most: a larger one is bad input, exit 1) and, when more follow, `next`, the last task id, to send as `after`; a page of large tasks ends early, at 4 MiB of task text, with `next` all the same ([pages](#the-http-api)); the CLI follows `next` until the end unless `--limit` or `--after` asks for one page, and then prints `more: --after ID` (JSON: `next`) | no |
 | `muster search TEXT [--limit 20]` | Full-text search over titles, bodies and notes, one line per task, best first ([below](#search)); empty or blank `TEXT` or a limit outside 1 to 500 is bad input (exit 1) | no |
-| `muster graph ID [--depth 3]` | What blocks the task and what it blocks, as a tree | no |
+| `muster graph ID [--depth 3]` | What blocks the task and what it blocks, with its parent and children, as a [tree](#dependency-graph) | no |
 | `muster create TITLE [--body -] [--kind K] [-p N] [--label L] [--acceptance A] [--file F] [--blocks ID] [--parent ID]` | New task; `-` reads the body from stdin | yes |
 | `muster edit ID [--title T] [--body -] [-p N] [--label +L/-L] [--force]` | Change fields; refused while another agent holds the claim (exit 3), unless `--force`. With no field to change it is bad input (exit 1) and nothing is sent | yes |
 | `muster link A blocks\|parent_of\|relates_to\|duplicates B` / `unlink` (same arguments) | Add or remove an edge; refused if it would make a cycle or join a task to itself. `unlink` keeps the `duplicates` edge of a task closed as `duplicate` (exit 1): it names the task the duplicate points to ([Lifecycle](lifecycle.md)) | yes |
@@ -45,6 +45,28 @@ Every command takes the global flags `--json`, `--project P` and `--agent NAME`.
 - **A remote maps to one project**, and so does a path on one machine. `muster project map KEY` for a remote that another project already maps, in any spelling that matches by the rule above, is refused with exit 1 and names the project that holds it (the same exit code as a project that exists); mapping it again to the project that holds it changes nothing. A path is unique per machine and path: the same path on another machine is another path.
 - **The agent** is `<machine>:<name>`. The machine comes from `config.toml` ([Operations](operations.md#configuration)); the name from `--agent`, then `MUSTER_AGENT`, which `rex-agent` sets for every worker and `muster run` for the command it runs. With neither, the agent is the human at the terminal: `<machine>:human`. The CLI sends it as `Muster-Agent` with every request ([Security](security.md)).
 - **The claim token** comes from `--token`, then `MUSTER_TOKEN`, but `MUSTER_TOKEN` only for the task that `MUSTER_TASK` names. `rex-agent` sets both for a worker spawned from a task: the token is that worker's claim on its own task, so `renew`, `release`, `close` and `block` of any other task, or with `MUSTER_TASK` unset or not a task id, send no token from the environment. A worker that closes another task as a duplicate, or blocks one, then gets that task's own answer (exit 0, or exit 3 while another agent holds it), not "lease lost". An explicit `--token` is sent as given, for any task, and the server judges it as usual: a wrong token is still refused. `renew` and `release` always need a token, so without either they are bad input (exit 1). `close` and `block` need one only while the task is claimed. `--force` works whether or not `MUSTER_TOKEN` is set: under `--force` the environment's token is ignored, even for `MUSTER_TASK`. An explicit `--token` with `--force` is refused (exit 1).
+
+## Dependency graph
+
+`muster graph uwb-17 --depth 2` shows what blocks `uwb-17` and what it blocks, two hops each way. Each label says what the task is to the one above it: `blocked by` and `parent` go up, `blocks` and `child` go down.
+
+```text
+uwb-17 [open] Tune the filter
+├─ blocked by uwb-9 [in_progress mac:w-3] Record a trace
+│  └─ blocked by uwb-4 [blocked on person] Pick the radio
+├─ parent uwb-2 [open] Decoder rewrite
+├─ blocks uwb-21 [open] Ship the release
+│  └─ blocks uwb-30 [open] Announce it
+└─ child uwb-22 [closed] Profile the filter
+```
+
+A task's line gives its status, with the holder of a claimed task and what a blocked one waits on. A task is expanded once each way, on a shortest path; anywhere else it appears as `uwb-9 (reference)`. A task with no dependencies prints as its one line.
+
+A path never turns round. Another blocker of `uwb-21`, or another child of `uwb-2`, neither blocks `uwb-17` nor is blocked by it, so it isn't shown: run `muster graph` on `uwb-21` or `uwb-2` to see it.
+
+`GET /v1/tasks/{id}/graph?depth=2` follows `blocks` and `parent_of`, across projects, in one snapshot, up from the task (the links that arrive) and down from it (the links that leave). It skips `relates_to` and `duplicates`. Depth defaults to 3 and must be positive. A missing root gives 404 (exit 2). The JSON answer (`muster graph ID --json`) gives `root`; each directed edge once in `links`, ordered by kind, source and destination; and in `tasks`, in id order, the root and every task a link names, with its `title`, `kind`, `status`, and `claimed_by` and `blocked_on` when set.
+
+The server walks one hop at a time, taking a hop's edges in that same order. It stops before it would exceed 512 tasks including the root, or 2048 links. When that omits an edge within the requested depth, the tree ends with a warning and the JSON has `"truncated": true`. To explore further, start another walk from a task on that branch.
 
 ## Dates
 
