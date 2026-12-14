@@ -329,3 +329,56 @@ async fn a_resumed_stream_reads_the_overlap_before_its_cursor() {
         "the commit in the overlap before the cursor and the one after it"
     );
 }
+
+/// Each stream and the clock guard read the change feed through the feed's store, the
+/// notifier's connection in `musterd serve`, never the requests', and each with paging of its
+/// own, kept from one read to the next: a reply past the SDK's limit resets the connection it
+/// came on, and one reader's pages of small commits mustn't size another's of large ones
+/// (GitHub #459).
+#[tokio::test]
+async fn each_reader_of_the_feed_has_its_own_paging_on_the_feeds_store() {
+    let (clock, mem) = store().await;
+    let _ = mem
+        .create_task(&ctx(&clock, 1), new_task(), &rsp)
+        .await
+        .unwrap();
+    let resume = last_cursor(&mem).await;
+    let feed = Arc::new(Hooked::new(Arc::clone(&mem)));
+    let requests = Arc::new(Hooked::new(Arc::new(MemStore::new(clock.clone()))));
+    let now = clock.clone();
+    let state = AppState::new(Arc::clone(&requests), config())
+        .with_clock(Arc::new(move || now.now()))
+        .with_feed_store(Arc::clone(&feed));
+    let taken = || {
+        core::mem::take(
+            &mut *feed
+                .pagings
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    };
+    let one = |pagings: Vec<u64>| {
+        let first = *pagings.first().expect("a read of the feed's store");
+        assert!(pagings.iter().all(|&p| p == first), "{pagings:?}");
+        first
+    };
+    let mut first = Follow::new(state.clone(), Some(resume));
+    let mut second = Follow::new(state.clone(), Some(resume));
+    first.read().await.unwrap();
+    first.read().await.unwrap();
+    let a = one(taken());
+    second.read().await.unwrap();
+    let b = one(taken());
+    let _ = crate::reaper::read_clock(&state).await.unwrap();
+    let _ = crate::reaper::read_clock(&state).await.unwrap();
+    let guard = one(taken());
+    first.read().await.unwrap();
+    assert_eq!(one(taken()), a, "a stream keeps its paging");
+    assert_ne!(a, b, "each stream has its own");
+    assert!(guard != a && guard != b, "and the clock guard its own");
+    assert_eq!(
+        requests.feed_reads(),
+        0,
+        "no read of the feed on the requests' store"
+    );
+}

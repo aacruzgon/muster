@@ -81,10 +81,16 @@ impl Loaded {
 
 /// Reads `id` and its facts in the write's transaction; [`Missing::Task`] if it doesn't exist.
 pub(crate) async fn load(tx: &Tx, id: &TaskId) -> Result<Loaded, Fail> {
+    Ok(load_decoded(tx, id).await??)
+}
+
+/// Like [`load`], with a record that doesn't decode or breaks an invariant handed back as its
+/// [`BadTask`], for a caller that passes such a record over.
+pub(crate) async fn load_decoded(tx: &Tx, id: &TaskId) -> Result<Result<Loaded, BadTask>, Fail> {
     let mut res = tx.run(Stmt::new(LOAD).bind(TASK, task_record(id))).await?;
     let row: Option<Json> = res.take(0)?;
     let row = row.ok_or_else(|| Fail::Store(StoreError::NotFound(Missing::Task(id.clone()))))?;
-    Ok(decode_loaded(row)?)
+    Ok(decode_loaded(row))
 }
 
 /// A row that carries a task's facts beside it ([`LOAD`], or a query that reads them the same

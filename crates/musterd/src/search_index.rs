@@ -37,7 +37,7 @@ use std::time::Duration;
 use jiff::SignedDuration;
 use muster_core::{EventVerb, TaskId, TaskText, Versionstamp};
 use muster_search::{Builder, IndexError, Opened, SearchIndex};
-use muster_store::{Store, StoreError};
+use muster_store::{FeedPaging, Store, StoreError};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::AppState;
@@ -265,6 +265,7 @@ pub async fn run<S: Store + 'static>(state: AppState<S>) -> anyhow::Result<()> {
             indexer,
             root,
             asks,
+            paging: FeedPaging::new(),
         }
         .run()
         .await
@@ -276,6 +277,8 @@ struct Keeper<S> {
     indexer: Arc<Indexer>,
     root: PathBuf,
     asks: mpsc::UnboundedReceiver<Ask>,
+    /// How many change sets its pages of the feed ask for: its own, sized by what it read.
+    paging: FeedPaging,
 }
 
 /// The index serving, and where in the feed it is.
@@ -442,15 +445,16 @@ impl<S: Store + 'static> Keeper<S> {
     /// pending writes, recording the feed's new position. A read that fails leaves the
     /// follower where the last commit put it, so the next poll reads it all again.
     async fn follow(&self, current: &mut Current) -> anyhow::Result<()> {
-        let changed = match read_feed(self.state.store(), &mut current.feed).await {
-            Ok(changed) => changed,
-            Err(e) => {
-                tracing::warn!(error = %e, "can't read the change feed for the search index");
-                current.feed =
-                    Follower::new(current.recorded.saturating_sub(OVERLAP), current.recorded);
-                return Ok(());
-            }
-        };
+        let changed =
+            match read_feed(self.state.feed_store(), &mut current.feed, &self.paging).await {
+                Ok(changed) => changed,
+                Err(e) => {
+                    tracing::warn!(error = %e, "can't read the change feed for the search index");
+                    current.feed =
+                        Follower::new(current.recorded.saturating_sub(OVERLAP), current.recorded);
+                    return Ok(());
+                }
+            };
         let reached = current.feed.newest().and_then(Versionstamp::next);
         let idle_for = Versionstamp::at(self.state.now())
             .unwrap_or(Versionstamp::ZERO)
@@ -516,16 +520,18 @@ impl<S: Store + 'static> Keeper<S> {
 }
 
 /// Reads up to [`PAGES_A_POLL`] pages of the feed from where `feed` is: the tasks whose text the
-/// commits it delivers changed.
+/// commits it delivers changed. It reads through the feed's store ([`AppState::feed_store`]),
+/// with the keeper's own `paging`, as each reader of the feed does (GitHub #459).
 async fn read_feed<S: Store>(
     store: &S,
     feed: &mut Follower,
+    paging: &FeedPaging,
 ) -> Result<BTreeSet<TaskId>, StoreError> {
     let mut changed = BTreeSet::new();
     for _ in 0..PAGES_A_POLL {
         let since = feed.since();
-        let page = store.changes_since(since, PAGE).await?;
-        let Page { fresh, end } = feed.sort(page);
+        let page = store.changes_since_paged(since, PAGE, paging).await?;
+        let Page { fresh, end } = feed.sort_read(page, paging.cut_short());
         for set in fresh {
             feed.delivered(set.versionstamp);
             for entry in &set.entries {
