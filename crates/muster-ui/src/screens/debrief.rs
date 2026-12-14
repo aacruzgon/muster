@@ -20,6 +20,7 @@ use crate::canvas::{Canvas, Pen, Target, width};
 use crate::debrief::{Anchor, Change, Debrief, Lane, LaneMark, Rank};
 use crate::graphic::{Graphic, SpanKind, Tone};
 use crate::model::{Model, Yours, short};
+use crate::snapshot::Answer;
 use crate::theme::Ink;
 
 /// The keys of the debrief's key row.
@@ -188,7 +189,32 @@ fn sentence(m: &Model<'_>, c: &mut Canvas, d: &Debrief, x: u16, y: u16, room: u1
         c.text_in(x, y, &line, room, Pen::new(Ink::Fg));
         y += 1;
     }
+    // Wrapped: a narrow pane keeps the tasks' names.
+    for line in held_events(m).iter().flat_map(|said| wrap(said, room)) {
+        c.text_in(x, y, &line, room, Pen::new(Ink::Warn));
+        y += 1;
+    }
     y
+}
+
+/// The tasks whose events are an earlier poll's, as their read stayed busy, and the oldest
+/// such read: the first three by name.
+fn held_events(m: &Model<'_>) -> Option<String> {
+    let Some(Answer::Answered(history)) = &m.snapshot.history else {
+        return None;
+    };
+    let held = || history.tasks.iter().filter(|t| t.as_of.is_some());
+    let oldest = held().filter_map(|t| t.as_of).min()?;
+    let mut names: Vec<String> = held().take(3).map(|t| t.task.to_string()).collect();
+    let more = held().count() - names.len();
+    if more > 0 {
+        names.push(format!("+{more} more"));
+    }
+    Some(format!(
+        "events as of {} (the server was busy): {}",
+        m.clock(oldest),
+        names.join(", ")
+    ))
 }
 
 /// The rows the lists under the lanes need: the ranked changes and the board.
