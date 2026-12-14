@@ -6,7 +6,8 @@ on 2026-12-10. [CLI and API](https://github.com/aacruzgon/muster/blob/main/docs/
 
 ## Who you are, which project, which token
 
-Every command takes `--json`, `--project P` and `--agent NAME`
+Every command takes `--json` and `--agent NAME`. `--project P` is also available except on
+`import` and `export`, which refuse it
 ([CLI and API](https://github.com/aacruzgon/muster/blob/main/docs/cli-and-api.md#commands)).
 
 - **Agent:** `<machine>:<name>`. The machine comes from `~/.config/muster/config.toml`
