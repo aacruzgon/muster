@@ -418,7 +418,13 @@ impl<S: Store + 'static> Keeper<S> {
                     if waiting.is_empty() {
                         continue;
                     }
-                    let applied = self.apply(&mut current, BTreeSet::new(), None).await;
+                    // Nothing handed over since the last commit: the index already holds every
+                    // write, and a commit would cost each search an fsync and a reload.
+                    let applied = if current.pending.is_empty() {
+                        Ok(())
+                    } else {
+                        self.apply(&mut current, BTreeSet::new(), None).await
+                    };
                     let answer = match &applied {
                         Ok(()) => Ok(Arc::clone(&current.index)),
                         Err(e) => Err(NotReady::Failed(e.to_string())),

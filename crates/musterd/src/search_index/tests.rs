@@ -384,3 +384,29 @@ async fn a_start_reads_the_feed_from_the_overlap_before_the_recorded_position() 
     assert_eq!(fx.ready().await.index_dir().unwrap(), generation, "opened");
     until_found(&fx, "lynx", &[id.to_string().as_str()]).await;
 }
+
+/// The operations tantivy's last commit of `index` counts: each commit takes one.
+fn opstamp(index: &Arc<SearchIndex>) -> u64 {
+    let meta = std::fs::read_to_string(index.index_dir().unwrap().join("meta.json")).unwrap();
+    serde_json::from_str::<serde_json::Value>(&meta).unwrap()["opstamp"]
+        .as_u64()
+        .unwrap()
+}
+
+/// A search with no write handed over since the last commit commits nothing: each commit costs
+/// an fsync and a reload of the reader, which would hold every search.
+#[tokio::test]
+async fn a_search_with_nothing_handed_over_commits_nothing() {
+    let mut fx = Fx::new().await;
+    let _ = fx.task("Relay restart", "").await;
+    fx.start_polling(Duration::from_secs(3600));
+    let before = opstamp(&fx.ready().await);
+    for _ in 0..3 {
+        assert_eq!(opstamp(&fx.fresh_index().await), before);
+    }
+    let id = fx.task("Zebra crossing", "").await;
+    fx.state.search().changed(&id);
+    let index = fx.fresh_index().await;
+    assert!(opstamp(&index) > before);
+    assert_eq!(found(&index, "zebra"), ["uwb-2"]);
+}
