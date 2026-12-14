@@ -108,7 +108,17 @@ impl Follower {
     /// `s` and finds it. If no such read comes, the writes have stopped, the pages come back
     /// short, and each poll reads the overlap from before `s` until it is visible.
     pub fn sort(&mut self, page: Vec<ChangeSet>) -> Page {
-        let full = page.len() >= usize::try_from(PAGE.get()).unwrap_or(usize::MAX);
+        self.sort_read(page, false)
+    }
+
+    /// [`Follower::sort`] for a read that may have been cut short
+    /// ([`muster_store::FeedPaging::cut_short`]): a page that failed, or a read that ran
+    /// short of time, after it had the change sets it returned. Such a read counts as a full
+    /// page, so the reader goes on past its last change set at once instead of reading the
+    /// overlap again at the next poll, and each read after a failed page moves the reader on
+    /// (GitHub #459).
+    pub fn sort_read(&mut self, page: Vec<ChangeSet>, cut_short: bool) -> Page {
+        let full = cut_short || page.len() >= usize::try_from(PAGE.get()).unwrap_or(usize::MAX);
         let last = page.last().map(|set| set.versionstamp);
         if let Some(last) = last {
             self.seen = self.seen.max(last);

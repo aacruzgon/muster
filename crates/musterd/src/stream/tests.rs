@@ -357,7 +357,7 @@ async fn each_reader_of_the_feed_has_its_own_paging_on_the_feeds_store() {
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         )
     };
-    let one = |pagings: Vec<usize>| {
+    let one = |pagings: Vec<u64>| {
         let first = *pagings.first().expect("a read of the feed's store");
         assert!(pagings.iter().all(|&p| p == first), "{pagings:?}");
         first

@@ -76,3 +76,30 @@ fn a_catch_up_goes_back_to_the_overlap_past_the_span() {
     assert_eq!(follower.since(), next);
     assert_eq!(deliver(&mut follower, sets(second.clone())), second);
 }
+
+/// A read cut short (a page that failed after the read had change sets) goes on from its last
+/// change set at once, as a full page does; the same short page not cut short is the end of
+/// the feed for now, and the next read goes back to the overlap at the next poll.
+#[test]
+fn a_read_cut_short_goes_on_past_its_last_change_set() {
+    let start = at(BASE, 0);
+    let short = [at(BASE, 1), at(BASE, 2)];
+
+    let mut follower = Follower::new(start, start);
+    let _ = follower.since();
+    let Page { fresh, end } = follower.sort_read(sets(short), true);
+    for set in &fresh {
+        follower.delivered(set.versionstamp);
+    }
+    follower.finish(end);
+    assert_eq!(follower.catching_up(), at(BASE, 2).next());
+
+    let mut follower = Follower::new(start, start);
+    let _ = follower.since();
+    let Page { fresh, end } = follower.sort_read(sets(short), false);
+    for set in &fresh {
+        follower.delivered(set.versionstamp);
+    }
+    follower.finish(end);
+    assert_eq!(follower.catching_up(), None);
+}

@@ -69,7 +69,7 @@ pub(crate) struct Hooked {
     /// than this past its own, rather than until a full page passes it.
     hidden_for: Mutex<SignedDuration>,
     /// The paging each read of the feed was given, by its address, in order.
-    pub(crate) pagings: Mutex<Vec<usize>>,
+    pub(crate) pagings: Mutex<Vec<u64>>,
     /// While set, every read of the feed returns no change set, as one made before any commit
     /// would: a test makes several commits and lets the next read find them all at once.
     pub(crate) feed_paused: std::sync::atomic::AtomicBool,
@@ -329,7 +329,7 @@ impl Store for Hooked {
         self.pagings
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .push(core::ptr::from_ref(paging).addr());
+            .push(paging.reader());
         self.changes_since(since, limit).await
     }
     async fn changes_since(

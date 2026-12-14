@@ -645,7 +645,7 @@ impl<S: Store + 'static> Notifier<S> {
             .feed_store()
             .changes_since_paged(since, PAGE, &self.paging)
             .await?;
-        let Page { fresh, end } = self.feed.sort(page);
+        let Page { fresh, end } = self.feed.sort_read(page, self.paging.cut_short());
         if !fresh.is_empty() {
             let subscriptions = self.state.feed_store().subscriptions(now).await?;
             for set in &fresh {

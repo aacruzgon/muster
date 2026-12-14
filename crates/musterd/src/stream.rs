@@ -30,6 +30,8 @@
 //! notifier's connection in `musterd serve`, not the requests', and each stream sizes its own
 //! pages by the change sets it read ([`Store::changes_since_paged`]): a reply past the SDK's
 //! limit resets the connection it came on and fails every call in flight there (GitHub #459).
+//! A read cut short by a page that failed goes on from its last change set at once
+//! ([`crate::feed::Follower::sort_read`]).
 //!
 //! **A stop ends it.** When `musterd` stops ([`AppState::stop`]), the stream ends, so the
 //! graceful drain doesn't wait on a stream that never would (GitHub #216); a client
@@ -133,7 +135,7 @@ impl<S: Store + 'static> Follow<S> {
             .feed_store()
             .changes_since_paged(since, PAGE, &self.paging)
             .await?;
-        let Page { fresh, end } = self.feed.sort(page);
+        let Page { fresh, end } = self.feed.sort_read(page, self.paging.cut_short());
         for set in fresh {
             self.feed.delivered(set.versionstamp);
             for (index, entry) in set.entries.iter().enumerate() {

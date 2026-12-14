@@ -531,7 +531,7 @@ async fn read_feed<S: Store>(
     for _ in 0..PAGES_A_POLL {
         let since = feed.since();
         let page = store.changes_since_paged(since, PAGE, paging).await?;
-        let Page { fresh, end } = feed.sort(page);
+        let Page { fresh, end } = feed.sort_read(page, paging.cut_short());
         for set in fresh {
             feed.delivered(set.versionstamp);
             for entry in &set.entries {
