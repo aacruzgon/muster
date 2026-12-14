@@ -430,8 +430,9 @@ pub(crate) async fn ready(
                 if let Some(project) = project {
                     known_project(&tx, project).await?;
                 }
-                let found = ready_ids(&tx, project, labels, now, limit, bytes).await?;
-                tasks_by_id(&tx, &found).await
+                let found = ready_listed(&tx, project, labels, now, limit, bytes).await?;
+                let ids: Vec<TaskId> = found.into_iter().map(|t| t.id).collect();
+                tasks_by_id(&tx, &ids).await
             }
             .await;
             (tx, result)
@@ -439,16 +440,42 @@ pub(crate) async fn ready(
         .await
 }
 
-/// The ids of the tasks `ready` lists, in its order: candidates are judged until `limit` are
+/// [`crate::Store::ready_revisions`]: the open tasks `ready` lists at `now` in every project,
+/// with their revisions, in id order. Only the candidates are read, without their large
+/// fields, never the tasks whole, so the reply is small whatever their text (GitHub #459).
+pub(crate) async fn ready_revisions(
+    store: &SurrealStore,
+    now: Timestamp,
+) -> StoreResult<Vec<(TaskId, Revision)>> {
+    store
+        .read(|tx| async move {
+            let result = async {
+                let found = ready_listed(&tx, None, &[], now, usize::MAX, u64::MAX).await?;
+                let mut ready: Vec<(TaskId, Revision)> = found
+                    .into_iter()
+                    .filter(|t| t.status() == Status::Open)
+                    .map(|t| (t.id, t.rev))
+                    .collect();
+                ready.sort_by(|a, b| a.0.cmp(&b.0));
+                Ok(ready)
+            }
+            .await;
+            (tx, result)
+        })
+        .await
+}
+
+/// The tasks `ready` lists, in its order, without their large fields (body, report, acceptance
+/// and files read as empty: never to be handed out): candidates are judged until `limit` are
 /// ready or their sizes reach `bytes`.
-async fn ready_ids(
+async fn ready_listed(
     tx: &Tx,
     project: Option<&ProjectKey>,
     labels: &[String],
     now: Timestamp,
     limit: usize,
     bytes: u64,
-) -> Result<Vec<TaskId>, Fail> {
+) -> Result<Vec<Task>, Fail> {
     let at = to_datetime(now)?;
     let mut found = Vec::new();
     let mut total = 0_u64;
@@ -492,7 +519,7 @@ async fn ready_ids(
                 now,
             };
             if matches!(assess(&facts), Readiness::Ready(_)) {
-                found.push(c.task.id);
+                found.push(c.task);
                 total = total.saturating_add(c.size);
                 if found.len() >= limit || total >= bytes {
                     return Ok(found);

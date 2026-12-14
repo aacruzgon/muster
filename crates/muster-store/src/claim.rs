@@ -72,9 +72,13 @@ const REV: Param = Param::new("rev");
 /// each with its facts and its key.
 /// Grouped equality pairs let SurrealDB 4.0.1 seek both columns of `task_status`
 /// (docs/spikes/gate-1-latency.md#where-readys-time-goes-now).
+/// A candidate comes without its large fields (`OMIT`), as `ready`'s do, and only the task
+/// claimed is read whole: a page of 50 candidates with 1 MiB bodies was a 50 MiB reply, near the
+/// SDK's 64 MiB limit on one message, past which the SDK resets the connection every request
+/// shares (GitHub #459).
 pub(super) const CANDIDATES_IN_PROJECT: &str = "SELECT *, record::id(id) AS key, \
     <-blocks<-task.status AS blocker_statuses, <-parent_of<-task.defer_until AS parent_defer \
-    FROM task WHERE ((project = $project AND status = 'open') OR (project = $project AND status = 'in_progress')) \
+    OMIT body, report, acceptance, files FROM task WHERE ((project = $project AND status = 'open') OR (project = $project AND status = 'in_progress')) \
     AND kind != 'epic' AND labels CONTAINSALL $labels \
     ORDER BY priority, created_at, id LIMIT $page START $start";
 /// Across every project, each live status is read on its own in `task_status_first`'s order and
@@ -85,8 +89,10 @@ pub(super) const CANDIDATES_IN_PROJECT: &str = "SELECT *, record::id(id) AS key,
 pub(super) const CANDIDATES_EVERYWHERE: &str = "SELECT *, \
     id<-blocks<-task.status AS blocker_statuses, \
     id<-parent_of<-task.defer_until AS parent_defer FROM (SELECT *, record::id(id) AS key \
+    OMIT body, report, acceptance, files \
     FROM task WHERE status = 'open' AND kind != 'epic' AND labels CONTAINSALL $labels \
     ORDER BY priority, created_at, id LIMIT $upto), (SELECT *, record::id(id) AS key \
+    OMIT body, report, acceptance, files \
     FROM task WHERE status = 'in_progress' AND kind != 'epic' AND labels CONTAINSALL $labels \
     ORDER BY priority, created_at, id LIMIT $upto) \
     ORDER BY priority, created_at, id LIMIT $page START $start";
@@ -99,8 +105,10 @@ const CANDIDATE_PAGE: i64 = 50;
 pub(super) const DUE: &str = "SELECT record::id(id) AS key FROM task \
     WHERE status = 'in_progress' AND claim.lease_until <= $now ORDER BY id";
 
-/// Every task that holds a claim, for expire-all, with its key.
-pub(super) const HELD: &str = "SELECT *, record::id(id) AS key FROM task \
+/// The keys of every task that holds a claim, for expire-all, which reads each whole in turn:
+/// read whole together, a hundred held tasks with 1 MiB bodies were a reply past the SDK's
+/// 64 MiB limit on one message (GitHub #459).
+pub(super) const HELD: &str = "SELECT record::id(id) AS key FROM task \
     WHERE status = 'in_progress' ORDER BY id";
 
 const PROJECT_EXISTS: &str = "SELECT VALUE id FROM ONLY $project";
@@ -307,7 +315,7 @@ pub(crate) async fn expire_all(
                 let rows: Vec<Json> = res.take(0)?;
                 let mut ended = Vec::new();
                 for row in rows {
-                    let task = decode_loaded(row)?.task;
+                    let task = load(&tx, &key_of(&row)?).await?.task;
                     let decision = decide_expire_all(&task);
                     ended.extend(expire(&tx, &by, &task, decision).await?);
                 }
@@ -626,7 +634,7 @@ async fn first_ready(tx: &Tx, query: &ReadyQuery, now: Timestamp) -> Result<Load
         let full = i64::try_from(rows.len()).is_ok_and(|n| n >= CANDIDATE_PAGE);
         for row in rows {
             let key = row["key"].to_string();
-            let loaded = match decode_loaded(row) {
+            let loaded = match decode_loaded(without_large_fields(row)) {
                 Ok(loaded) => loaded,
                 Err(BadTask::Invariant(violation)) => {
                     tracing::error!(%key, %violation, "a task record breaks an invariant; not claimable");
@@ -639,7 +647,8 @@ async fn first_ready(tx: &Tx, query: &ReadyQuery, now: Timestamp) -> Result<Load
                 }
             };
             if matches!(assess(&loaded.facts(now)), Readiness::Ready(_)) {
-                return Ok(loaded);
+                // The same snapshot, read whole: what the claim writes and hands out.
+                return load(tx, &loaded.task.id).await;
             }
         }
         if !full {
@@ -647,6 +656,18 @@ async fn first_ready(tx: &Tx, query: &ReadyQuery, now: Timestamp) -> Result<Load
         }
         start += CANDIDATE_PAGE;
     }
+}
+
+/// A candidate row with the fields its query leaves out (`OMIT`) put back empty, so it decodes;
+/// a task read so is judged, never written or handed out.
+fn without_large_fields(mut row: Json) -> Json {
+    if let Json::Object(fields) = &mut row {
+        fields.insert("body".to_owned(), Json::String(String::new()));
+        for omitted in ["acceptance", "files"] {
+            fields.insert(omitted.to_owned(), Json::Array(Vec::new()));
+        }
+    }
+    row
 }
 
 /// A row's task id, from its `key` (`['uwb', 17]`).

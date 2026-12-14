@@ -13,6 +13,15 @@
 //! different stamps, only what lies at or below the end of every full page is complete, so the
 //! read goes on from there until it has the commits asked for or both feeds end.
 //!
+//! **A page's size** ([`FeedPaging`]). `SHOW CHANGES` takes a `LIMIT` of change sets and
+//! nothing else: no projection, and 4.0.1 parses it in no subquery. A change set of `task`'s
+//! feed holds every task its commit wrote, whole, so a page of 102 commits of tasks with 1 MiB
+//! bodies was a reply over 100 MiB, past the SDK's 64 MiB limit on one WebSocket message, and
+//! the SDK answers that by resetting the connection and failing every call in flight on it
+//! (GitHub #459). So each page asks for as many change sets as fit a byte budget at the size
+//! of the largest change set the last page held, and a page that fails makes the next ask for
+//! one.
+//!
 //! **Search** (docs/data-model.md, "Search"). Each word is asked of `task_title`, `task_body`
 //! and `note_text` in a statement of its own, one per field and one request each, whose rows
 //! are compact (a task's project key, its number and the field's score). Each response is
@@ -29,6 +38,7 @@
 use core::num::NonZeroU32;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
 
 use jiff::Timestamp;
@@ -441,14 +451,97 @@ const MAX_CHANGE_SETS: NonZeroU32 = NonZeroU32::new(1000).expect("not zero");
 /// start of the feed don't cost a second round for a small limit.
 const DEFINITIONS: u32 = 2;
 
+/// How many change sets the first page of a [`FeedPaging`] asks for, before it has seen any:
+/// few enough that commits of the largest tasks a request can write (4 MiB of text each) fit
+/// the SDK's limit.
+const FIRST_PAGE: u32 = 4;
+
+/// How many change sets one `SHOW CHANGES` asks for: as many as fit `budget` bytes at the size
+/// of the largest change set the last page held, from one to [`MAX_CHANGE_SETS`]. A page that
+/// fails, perhaps because its reply was past the SDK's limit and reset the connection, makes
+/// the next ask for one, and the pages grow again from what that one weighs. A store keeps one
+/// for its `changes_since`, and the clock guard one for each of its reads.
+#[derive(Debug)]
+pub(crate) struct FeedPaging {
+    /// The bytes a page should come to, far under the SDK's limit on one message.
+    budget: u64,
+    /// The change sets the next page asks for.
+    next: AtomicU32,
+}
+
+impl FeedPaging {
+    /// Paging whose pages come to about `budget` bytes.
+    pub(crate) fn new(budget: u64) -> Self {
+        Self {
+            budget: budget.max(1),
+            next: AtomicU32::new(FIRST_PAGE),
+        }
+    }
+
+    /// The change sets the next page asks for, at most `cap`.
+    pub(crate) fn size(&self, cap: NonZeroU32) -> NonZeroU32 {
+        NonZeroU32::new(self.next.load(Ordering::Relaxed))
+            .unwrap_or(NonZeroU32::MIN)
+            .min(cap)
+    }
+
+    /// A page was read whose largest change set came to `largest` bytes; `None`, an empty
+    /// page, says nothing about sizes.
+    pub(crate) fn read(&self, largest: Option<u64>) {
+        let Some(largest) = largest else {
+            return;
+        };
+        let fit = self.budget / largest.max(1);
+        let next = u32::try_from(fit)
+            .unwrap_or(u32::MAX)
+            .clamp(1, MAX_CHANGE_SETS.get());
+        self.next.store(next, Ordering::Relaxed);
+    }
+
+    /// A page failed: the next asks for one change set.
+    pub(crate) fn failed(&self) {
+        self.next.store(1, Ordering::Relaxed);
+    }
+}
+
+/// About how many bytes `value` takes on the wire: its strings' and bytes' lengths, its keys',
+/// and a few bytes for anything else. Only for choosing a page's size.
+pub(crate) fn wire_size(value: &Value) -> u64 {
+    const SCALAR: u64 = 9;
+    let len = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+    match value {
+        Value::String(s) => len(s.len()).saturating_add(SCALAR),
+        Value::Bytes(b) => len(b.len()).saturating_add(SCALAR),
+        Value::Array(a) => a
+            .iter()
+            .fold(SCALAR, |sum, v| sum.saturating_add(wire_size(v))),
+        Value::Set(s) => s
+            .iter()
+            .fold(SCALAR, |sum, v| sum.saturating_add(wire_size(v))),
+        Value::Object(o) => o.iter().fold(SCALAR, |sum, (k, v)| {
+            sum.saturating_add(len(k.len()))
+                .saturating_add(wire_size(v))
+        }),
+        // A record id, a range, a geometry: small next to the text a change set can carry.
+        _ => 4 * SCALAR,
+    }
+}
+
 /// One change set as `SHOW CHANGES` returns it, for one table.
 #[derive(Debug, SurrealValue)]
-struct ChangeRow {
-    versionstamp: u64,
+pub(crate) struct ChangeRow {
+    pub(crate) versionstamp: u64,
     changes: Vec<Value>,
 }
 
 impl ChangeRow {
+    /// About how many bytes the change set took on the wire ([`wire_size`]).
+    pub(crate) fn size(&self) -> u64 {
+        self.changes
+            .iter()
+            .fold(0, |sum, v| sum.saturating_add(wire_size(v)))
+    }
+
     /// Whether the change set only defines the table, which is no commit of Muster's.
     fn only_defines(&self) -> bool {
         self.changes
@@ -557,21 +650,29 @@ async fn page(
     Ok(res.take(0)?)
 }
 
-/// The first `limit` commits at or after `since` in the `task` and `event` feeds together.
+/// The first `limit` commits at or after `since` in the `task` and `event` feeds together, each
+/// page of both as long as `paging` says.
 async fn change_sets(
     tx: &Tx,
+    paging: &FeedPaging,
     since: Versionstamp,
     limit: NonZeroU32,
 ) -> Result<Vec<ChangeSet>, Fail> {
     let limit = limit.min(MAX_CHANGE_SETS);
-    let size = limit.saturating_add(DEFINITIONS).min(MAX_CHANGE_SETS);
+    let cap = limit.saturating_add(DEFINITIONS).min(MAX_CHANGE_SETS);
     let wanted = usize::try_from(limit.get()).unwrap_or(usize::MAX);
-    let full = usize::try_from(size.get()).unwrap_or(usize::MAX);
     let mut found = Vec::new();
     let mut from = since;
     loop {
-        let events = page(tx, FeedTable::Event, from, size).await?;
-        let tasks = page(tx, FeedTable::Task, from, size).await?;
+        let size = paging.size(cap);
+        let full = usize::try_from(size.get()).unwrap_or(usize::MAX);
+        let events = page(tx, FeedTable::Event, from, size)
+            .await
+            .inspect_err(|_| paging.failed())?;
+        let tasks = page(tx, FeedTable::Task, from, size)
+            .await
+            .inspect_err(|_| paging.failed())?;
+        paging.read(events.iter().chain(&tasks).map(ChangeRow::size).max());
         // A full page says nothing past its last stamp: a commit above it may be in either
         // table's feed without being in this read. Only what is at or below the end of every
         // full page is complete.
@@ -621,7 +722,7 @@ pub(crate) async fn changes_since(
 ) -> StoreResult<Vec<ChangeSet>> {
     store
         .read(|tx| async move {
-            let result = change_sets(&tx, since, limit).await;
+            let result = change_sets(&tx, store.feed_paging(), since, limit).await;
             (tx, result)
         })
         .await
@@ -684,4 +785,35 @@ pub(crate) async fn deferrals_ended(
             (tx, result)
         })
         .await
+}
+
+#[cfg(test)]
+mod paging_tests {
+    use core::num::NonZeroU32;
+
+    use super::{FIRST_PAGE, FeedPaging, MAX_CHANGE_SETS};
+
+    fn n(v: u32) -> NonZeroU32 {
+        NonZeroU32::new(v).unwrap()
+    }
+
+    /// The first page asks for a few change sets; each next one for as many of the last
+    /// page's largest as fit the budget, at least one and at most `SHOW CHANGES`' cap; an
+    /// empty page changes nothing, and a failed one leaves the next asking for one.
+    #[test]
+    fn pages_fit_the_budget_at_the_largest_change_set_seen() {
+        let paging = FeedPaging::new(1000);
+        assert_eq!(paging.size(MAX_CHANGE_SETS).get(), FIRST_PAGE);
+        assert_eq!(paging.size(n(2)), n(2), "never past the cap asked for");
+        paging.read(Some(300));
+        assert_eq!(paging.size(MAX_CHANGE_SETS), n(3));
+        paging.read(None);
+        assert_eq!(paging.size(MAX_CHANGE_SETS), n(3));
+        paging.read(Some(5000));
+        assert_eq!(paging.size(MAX_CHANGE_SETS), n(1));
+        paging.read(Some(0));
+        assert_eq!(paging.size(MAX_CHANGE_SETS), MAX_CHANGE_SETS);
+        paging.failed();
+        assert_eq!(paging.size(MAX_CHANGE_SETS), n(1));
+    }
 }

@@ -24,8 +24,8 @@ mod write;
 mod test_runtime;
 
 pub use surreal::{
-    ClockReading, ConnectOptions, Connection, Credentials, EXPORT_TIMEOUT, Password, RetryPolicy,
-    SERVER_MACHINE, SessionPolicy, SignInRejected, SurrealStore, TRANSACTION_TIMEOUT,
+    ClockReading, ConnectOptions, Connection, Credentials, EXPORT_TIMEOUT, MAX_REPLY, Password,
+    RetryPolicy, SERVER_MACHINE, SessionPolicy, SignInRejected, SurrealStore, TRANSACTION_TIMEOUT,
     TransactionTimedOut, migrate,
 };
 
@@ -1032,6 +1032,33 @@ pub trait Store: Send + Sync {
             let mut tasks = self.ready(query, now).await?;
             tasks.truncate(within_bytes(tasks.iter().map(Task::text_len), bytes));
             Ok(tasks)
+        }
+    }
+    /// The open tasks [`Store::ready`] lists at `now` in every project, each with its
+    /// revision, in id order: what the notifier's scan at a start with no cursor needs. The
+    /// SurrealDB store reads them without their large fields (body, report, acceptance,
+    /// files), so the reply grows with how many tasks are ready and not with their text:
+    /// hundreds of ready tasks with 1 MiB bodies, read whole, were a reply past the SDK's
+    /// 64 MiB limit, which reset the connection every request shared (GitHub #459).
+    fn ready_revisions(
+        &self,
+        now: Timestamp,
+    ) -> impl Future<Output = StoreResult<Vec<(TaskId, muster_core::Revision)>>> + Send {
+        async move {
+            let query = ReadyQuery {
+                project: None,
+                labels: BTreeSet::new(),
+                limit: NonZeroU32::MAX,
+            };
+            let mut ready: Vec<_> = self
+                .ready(&query, now)
+                .await?
+                .into_iter()
+                .filter(|t| t.status() == Status::Open)
+                .map(|t| (t.id, t.rev))
+                .collect();
+            ready.sort_by(|a, b| a.0.cmp(&b.0));
+            Ok(ready)
         }
     }
     /// Each task's text ([`Task::text_len`]), in the order of `ids`, without handing out the
