@@ -1,0 +1,35 @@
+{
+  "links": [
+    {
+      "from": "uwb-1",
+      "kind": "blocks",
+      "to": "uwb-2"
+    },
+    {
+      "from": "uwb-2",
+      "kind": "blocks",
+      "to": "uwb-3"
+    }
+  ],
+  "root": "uwb-2",
+  "tasks": [
+    {
+      "id": "uwb-1",
+      "kind": "task",
+      "status": "open",
+      "title": "Fix the relay"
+    },
+    {
+      "id": "uwb-2",
+      "kind": "task",
+      "status": "open",
+      "title": "Tune the filter"
+    },
+    {
+      "id": "uwb-3",
+      "kind": "task",
+      "status": "open",
+      "title": "Ship the release"
+    }
+  ]
+}
