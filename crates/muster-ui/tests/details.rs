@@ -572,3 +572,77 @@ fn an_agent_with_no_claim_and_one_not_listed_still_draw() {
     assert!(page.contains("not in the agents list"), "{page}");
 }
 
+/// What 05 makes of a live case: its pull request, its audits (oldest first), its
+/// audit rung, and whether it is a missed audit or from before audit tasks began.
+fn live(task: &str) -> (Option<u64>, Vec<String>, Rung, bool, bool, bool) {
+    let s = fixture("live-cases");
+    let p = provenance(&s, task);
+    (
+        p.pr.map(|(n, _)| n),
+        p.audits.iter().map(|a| a.task.to_string()).collect(),
+        p.rungs[4],
+        p.missed_audit,
+        p.before_audits,
+        p.audit().is_some_and(muster_ui::provenance::Audit::stale),
+    )
+}
+
+#[test]
+fn live_cases_take_their_audits_from_links() {
+    // muster-223: PR #462, audited by muster-236 then muster-256; muster-257 relates to
+    // it but isn't an audit, and the PR #471 its round-2 report names is another's.
+    assert_eq!(
+        live("muster-223"),
+        (
+            Some(462),
+            vec!["muster-236".to_owned(), "muster-256".to_owned()],
+            Rung::Done,
+            false,
+            false,
+            false
+        )
+    );
+    // muster-25: PR #471; its newest audit (round 3, muster-259) is still claimed. A
+    // finding naming PR #504 isn't its pull request.
+    let (pr, audits, rung, ..) = live("muster-25");
+    assert_eq!(pr, Some(471));
+    assert_eq!(audits, ["muster-247", "muster-253", "muster-259"]);
+    assert_eq!(rung, Rung::Current);
+    // muster-115: the re-audit muster-129, not the first audit muster-123, counts.
+    let (pr, audits, rung, missed, ..) = live("muster-115");
+    assert_eq!(
+        (pr, audits.last().map(String::as_str)),
+        (Some(305), Some("muster-129"))
+    );
+    assert_eq!((rung, missed), (Rung::Done, false));
+    // muster-220: four audits over three pull requests; the newest is muster-262.
+    let (_, audits, ..) = live("muster-220");
+    assert_eq!(audits.last().map(String::as_str), Some("muster-262"));
+    assert_eq!(audits.len(), 4);
+}
+
+#[test]
+fn live_cases_mentioning_a_pr_are_neither_audited_nor_missed() {
+    // muster-211 and muster-107 name other tasks' pull requests in findings: no PR of
+    // their own, no audit, nothing stale, nothing missed.
+    for task in ["muster-211", "muster-107"] {
+        let (pr, audits, _, missed, before, stale) = live(task);
+        assert_eq!(pr, None, "{task}");
+        assert!(audits.is_empty() && !missed && !before && !stale, "{task}");
+    }
+}
+
+#[test]
+fn live_cases_before_audit_tasks_and_a_real_miss() {
+    // muster-48 closed on 11 December, before the first audit task (muster-78): no
+    // audit recorded, gray; its PR is #199, not the "#2" its last report ends with.
+    let (pr, audits, rung, missed, before, _) = live("muster-48");
+    assert_eq!(pr, Some(199));
+    assert!(audits.is_empty() && !missed && before);
+    assert_eq!(rung, Rung::Unrecorded);
+    // muster-71 closed after audit tasks began; its worker's PR #232 was "ready for
+    // audit" and no audit task links to it: a missed audit.
+    let (pr, audits, _, missed, before, _) = live("muster-71");
+    assert_eq!(pr, Some(232));
+    assert!(audits.is_empty() && missed && !before);
+}
