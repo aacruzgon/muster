@@ -45,14 +45,18 @@ impl TaskText {
         if self.full {
             return false;
         }
-        let room = NOTES_BYTES.saturating_sub(self.notes.len() + 1);
-        if note.len() <= room {
+        // A note takes its length and its line's end.
+        let room = NOTES_BYTES.saturating_sub(self.notes.len());
+        if note.len() < room {
             self.notes.push_str(note);
             self.notes.push('\n');
             return true;
         }
-        self.notes.push_str(&note[..word_end_before(note, room)]);
-        self.notes.push('\n');
+        if room > 0 {
+            self.notes
+                .push_str(&note[..word_end_before(note, room - 1)]);
+            self.notes.push('\n');
+        }
         self.full = true;
         false
     }
@@ -125,6 +129,27 @@ mod tests {
         );
         assert!(!t.add_note("later"));
         assert!(!t.notes().contains("later"));
+    }
+
+    /// Notes that fill the cap to the byte leave no room: a later note, even an empty one,
+    /// adds nothing, so the notes never pass [`NOTES_BYTES`] (the audit of #456).
+    #[test]
+    fn notes_that_fill_the_cap_exactly_take_no_more() {
+        let mut t = text();
+        assert!(t.add_note(&"x".repeat(NOTES_BYTES - 1)));
+        assert_eq!(t.notes().len(), NOTES_BYTES);
+        assert!(!t.add_note("relay"));
+        for _ in 0..3 {
+            assert!(!t.add_note(""));
+        }
+        assert_eq!(t.notes().len(), NOTES_BYTES);
+        assert!(t.notes_cut());
+        // An empty note while there is room is a line of its own, as any note is.
+        let mut t = text();
+        for _ in 0..3 {
+            assert!(t.add_note(""));
+        }
+        assert_eq!(t.notes(), "\n\n\n");
     }
 
     #[test]
