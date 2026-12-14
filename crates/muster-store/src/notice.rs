@@ -90,7 +90,8 @@ const SETTLE_GAVE_UP: &str = "UPDATE $ids SET push_pending = false, push_gave_up
     WHERE push_pending = true RETURN NONE";
 const BACKLOG: &str = "RETURN { \
     pending: array::len(SELECT VALUE id FROM notice WHERE push_pending = true), \
-    gave_up: array::len(SELECT VALUE id FROM notice WHERE push_gave_up >= $since) }";
+    gave_up: (SELECT agent, count() AS count, time::max(push_gave_up) AS latest \
+        FROM notice WHERE push_gave_up >= $since GROUP BY agent) }";
 const PURGE: &str = "DELETE notice WHERE created_at < $before_time RETURN VALUE id";
 /// The agents that aren't retired, with what [`unread_inboxes`] says of each.
 const LIVE_AGENTS: &str = "SELECT record::id(id) AS key, push, last_seen, inbox_read \
@@ -166,13 +167,6 @@ struct OwingRow {
     agent: String,
     first: u64,
     oldest: Timestamp,
-}
-
-/// [`BACKLOG`]'s answer.
-#[derive(Deserialize)]
-struct BacklogRow {
-    pending: u64,
-    gave_up: u64,
 }
 
 /// A `health` notice's change, as stored.
@@ -684,18 +678,11 @@ pub(crate) async fn push_backlog(
             let result = async {
                 let mut res = tx.run(Stmt::new(BACKLOG).bind(SINCE, *since)).await?;
                 let row: Option<serde_json::Value> = res.take(0)?;
-                let row: BacklogRow = row
+                Ok(row
                     .map(serde_json::from_value)
                     .transpose()
                     .map_err(BadNotice::Row)?
-                    .unwrap_or(BacklogRow {
-                        pending: 0,
-                        gave_up: 0,
-                    });
-                Ok(PushBacklog {
-                    pending: row.pending,
-                    gave_up: row.gave_up,
-                })
+                    .unwrap_or_default())
             }
             .await;
             (tx, result)

@@ -827,7 +827,11 @@ fn a_push_is_owed_until_it_is_settled() {
             backlog,
             PushBacklog {
                 pending: 1,
-                gave_up: 1
+                gave_up: vec![muster_store::GivenUpPushes {
+                    agent: agent("mac:w1"),
+                    count: 1,
+                    latest: gave_up,
+                }]
             }
         );
         let later = store
@@ -838,12 +842,63 @@ fn a_push_is_owed_until_it_is_settled() {
             later,
             PushBacklog {
                 pending: 1,
-                gave_up: 0
+                gave_up: vec![]
             }
         );
         // Every notice stays in its inbox whatever its push did.
         let inbox = store.inbox(&page("mac:w1", None, 100)).await.unwrap();
         assert_eq!(numbers(&inbox.notices), [1, 2, 4]);
+    });
+}
+
+#[test]
+fn push_backlog_counts_each_recipient_and_takes_the_latest_time_within_the_window() {
+    run(|| async {
+        let Some((_server, store)) = setup().await else {
+            return;
+        };
+        for who in ["mac:w1", "mac:w2"] {
+            seen(&store, who).await;
+            let _ = fresh(
+                store
+                    .set_push(&ctx(who), Some(PushTarget::Rex), &response)
+                    .await
+                    .unwrap(),
+            );
+        }
+        let since = t0() + SignedDuration::from_hours(1);
+        let at = |seconds| since + SignedDuration::from_secs(seconds);
+        for (who, source, seconds) in [
+            ("mac:w1", "a", -1),
+            ("mac:w1", "b", 10),
+            ("mac:w1", "c", 0),
+            ("mac:w2", "d", 20),
+        ] {
+            let written = store
+                .write_notices(vec![notice(who, NoticeKind::Closed, "pj-1", source)])
+                .await
+                .unwrap();
+            store
+                .settle_pushes(
+                    &agent(who),
+                    &[written[0].number],
+                    PushSettled::GaveUp(at(seconds)),
+                )
+                .await
+                .unwrap();
+        }
+        let mut backlog = store.push_backlog(since).await.unwrap();
+        assert_eq!(backlog.gave_up_count(), 3);
+        backlog.gave_up.sort_by(|a, b| a.agent.cmp(&b.agent));
+        let group = |who, count, latest| muster_store::GivenUpPushes {
+            agent: agent(who),
+            count,
+            latest,
+        };
+        assert_eq!(
+            backlog.gave_up,
+            [group("mac:w1", 2, at(10)), group("mac:w2", 1, at(20))]
+        );
     });
 }
 

@@ -2320,10 +2320,26 @@ impl Store for MemStore {
     async fn push_backlog(&self, since: Timestamp) -> StoreResult<PushBacklog> {
         let st = self.lock();
         let pending = st.push_owed.len();
-        let gave_up = st.push_gave_up.values().filter(|at| **at >= since).count();
+        let mut gave_up: Vec<muster_store::GivenUpPushes> = Vec::new();
+        // Like the owed pushes, these are in recipient order.
+        for ((agent, _), &at) in &st.push_gave_up {
+            if at < since {
+                continue;
+            }
+            if let Some(last) = gave_up.last_mut().filter(|last| last.agent == *agent) {
+                last.count += 1;
+                last.latest = last.latest.max(at);
+            } else {
+                gave_up.push(muster_store::GivenUpPushes {
+                    agent: agent.clone(),
+                    count: 1,
+                    latest: at,
+                });
+            }
+        }
         Ok(PushBacklog {
             pending: u64::try_from(pending).map_err(|_| Internal::Exhausted("a count"))?,
-            gave_up: u64::try_from(gave_up).map_err(|_| Internal::Exhausted("a count"))?,
+            gave_up,
         })
     }
 

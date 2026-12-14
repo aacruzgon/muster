@@ -2670,7 +2670,11 @@ async fn a_failed_push_is_tried_again_at_each_start_and_given_up_after_five() {
         backlog,
         PushBacklog {
             pending: 0,
-            gave_up: 2
+            gave_up: vec![muster_store::GivenUpPushes {
+                agent: agent("mac:w1"),
+                count: 2,
+                latest: fx.clock.now(),
+            }]
         }
     );
     // Both stay in the inbox.
@@ -2962,7 +2966,7 @@ async fn a_push_through_an_outage_of_most_of_a_day_still_goes() {
         backlog,
         PushBacklog {
             pending: 0,
-            gave_up: 0
+            gave_up: vec![]
         },
         "delivered, not given up"
     );
@@ -3530,10 +3534,8 @@ async fn a_retry_waits_out_a_providers_pause_and_counts_no_try() {
         fx.owed().await,
         [("mac:w1".to_owned(), owed.number.get(), 0)]
     );
-    assert_eq!(
-        fx.mem.push_backlog(fx.clock.now()).await.unwrap().gave_up,
-        1
-    );
+    let backlog = fx.mem.push_backlog(fx.clock.now()).await.unwrap();
+    assert_eq!(backlog.gave_up_count(), 1);
     assert!(!pusher.may_retry(&agent("mac:w1"), now + Duration::from_secs(29)));
     assert!(pusher.may_retry(&agent("mac:w1"), now + Duration::from_secs(30)));
 }

@@ -621,23 +621,29 @@ fn the_tailscale_check_runs_only_in_tailscale_mode() {
 }
 
 #[test]
-fn pending_pushes_warn_only_when_one_was_given_up() {
+fn pending_pushes_warn_when_one_was_given_up_or_a_read_failed() {
     let backlog = |pending, gave_up| Ok(Ok(muster_store::PushBacklog { pending, gave_up }));
-    let none = pending_pushes_check(backlog(0, 0), 0);
+    let none = pending_pushes_check(backlog(0, vec![]), 0);
     assert_eq!(none.check, DoctorCheck::PendingPushes);
     assert_eq!(none.level, CheckLevel::Ok);
     assert_eq!(none.detail, "0 pushes owed; none given up in the last 24 h");
-    let owed = pending_pushes_check(backlog(1, 0), 0);
+    let owed = pending_pushes_check(backlog(1, vec![]), 0);
     assert_eq!(owed.level, CheckLevel::Ok);
     assert_eq!(owed.detail, "1 push owed; none given up in the last 24 h");
-    let given_up = pending_pushes_check(backlog(3, 1), 0);
+    let one = muster_store::GivenUpPushes {
+        agent: "mac:w1".parse().unwrap(),
+        count: 1,
+        latest: "2026-12-13T06:05:59Z".parse().unwrap(),
+    };
+    let given_up = pending_pushes_check(backlog(3, vec![one]), 0);
     assert_eq!(given_up.level, CheckLevel::Warn);
     assert_eq!(
         given_up.detail,
-        "1 push given up in the last 24 h, after 5 tries or a day; their notices are in the \
-         inbox; 3 pushes owed"
+        "1 push given up in the last 24 h, the latest at 2026-12-13 06:05 UTC (1 for mac:w1). \
+         By default the notifier gives up after 5 tries or a day. Notices stay in the inbox. \
+         3 pushes owed"
     );
-    let unread = pending_pushes_check(backlog(2, 0), 3);
+    let unread = pending_pushes_check(backlog(2, vec![]), 3);
     assert_eq!(unread.level, CheckLevel::Warn);
     assert_eq!(
         unread.detail,
@@ -649,6 +655,32 @@ fn pending_pushes_warn_only_when_one_was_given_up() {
         0,
     );
     assert_eq!(failed.level, CheckLevel::Fail);
+}
+
+#[test]
+fn pending_pushes_include_the_latest_even_outside_the_top_three_during_read_failures() {
+    let group = |who: &str, count, latest| muster_store::GivenUpPushes {
+        agent: who.parse().unwrap(),
+        count,
+        latest,
+    };
+    let backlog = muster_store::PushBacklog {
+        pending: 2,
+        gave_up: vec![
+            group("mac:w3", 2, time()),
+            group("mac:w4", 1, time() + SignedDuration::from_mins(5)),
+            group("mac:w2", 90, time()),
+            group("mac:w1", 2, time()),
+        ],
+    };
+    let result = pending_pushes_check(Ok(Ok(backlog)), 3);
+    assert_eq!(result.level, CheckLevel::Warn);
+    assert_eq!(
+        result.detail,
+        "the owed pushes couldn't be read (3 failed reads); 2 pushes owed wait for the next \
+         sweep; 95 pushes given up in the last 24 h, the latest at 2026-12-09 00:05 UTC \
+         (90 for mac:w2, 2 for mac:w1, 2 for mac:w3)"
+    );
 }
 
 fn hour_of(counts: Counts) -> Hour {
