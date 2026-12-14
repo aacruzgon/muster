@@ -133,11 +133,13 @@ const RETAINED: &str = concat!(
     ")) LIMIT 1"
 );
 
-/// The archive's delete: the only `DELETE` of an event in the store. The guard reads the
+/// The archive's delete: the only `DELETE` of an event in the store. It answers each deleted
+/// event's id and not the event, so that no list of ids, however large the events it names,
+/// outgrows a reply. The guard reads the
 /// cut-off from `event_archive:run`, which never outlives the transaction: a `CREATE`, so a
 /// marker some other write left behind fails the archive loudly instead of being reused.
 const DELETE: &str = "CREATE event_archive:run SET cutoff = $cutoff RETURN NONE; \
-    DELETE $ids RETURN BEFORE; \
+    DELETE $ids RETURN VALUE record::id($before.id); \
     DELETE event_archive:run RETURN NONE;";
 
 #[derive(Debug, Deserialize)]

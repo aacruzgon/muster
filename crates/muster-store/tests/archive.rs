@@ -14,6 +14,7 @@ use core::num::NonZeroU32;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::Path;
+use std::time::Duration;
 
 use jiff::{SignedDuration, Timestamp};
 use muster_core::{
@@ -511,6 +512,60 @@ fn as_user(server: &ScratchServer, login: &Login) -> ConnectOptions {
     )
 }
 
+/// A scratch server at the current schema and a store on it, reached through a proxy that
+/// counts the bytes SurrealDB answers with; `None` without a `surreal` binary. The large
+/// events' tests aren't about speed, so their calls get longer than the store's 2 seconds.
+async fn proxied_store() -> Option<(ScratchServer, FaultProxy, SurrealStore)> {
+    let server = ScratchServer::start_or_skip(Storage::Memory).await?;
+    let admin = Connection::open(&as_user(&server, server.muster_admin().unwrap()))
+        .await
+        .unwrap();
+    let _ = migrate::migrate(&admin).await.unwrap();
+    let proxy = FaultProxy::start(server.addr()).await.unwrap();
+    let mut options = as_user(&server, server.musterd().unwrap());
+    options.endpoint = format!("ws://{}", proxy.address());
+    options.transaction_timeout = Duration::from_secs(20);
+    let store = SurrealStore::open(options).await.unwrap();
+    Some((server, proxy, store))
+}
+
+/// Seeds the task-less event `id`, `second` seconds into 2020, whose `after` body is
+/// `megabytes` million bytes: more than a request may carry, so it is written in SQL.
+async fn seed_large_event(server: &ScratchServer, id: &str, second: u32, megabytes: usize) {
+    let body = vec!["$mb"; megabytes].join(" + ");
+    let sql = format!(
+        "LET $mb = string::repeat('x', 1000000); \
+         CREATE event:{id} SET actor = 'admin', machine = 'musterd', verb = 'expired', \
+         at = d'2020-01-01T00:00:{second:02}Z', after = {{ body: {body} }} \
+         RETURN NONE;"
+    );
+    server.sql(&sql).await.unwrap();
+}
+
+/// The delete answers no whole events: a list of ids written by hand, unlike a selected
+/// batch, can name more than one reply holds.
+#[test]
+fn the_archives_delete_answers_no_whole_events() {
+    run(|| async {
+        let Some((server, proxy, store)) = proxied_store().await else {
+            return;
+        };
+        let mut list = Vec::new();
+        for n in 0..16 {
+            seed_large_event(&server, &format!("e{n}"), n, 1).await;
+            list.push(EventId::new(format!("e{n}")).unwrap());
+        }
+
+        let now = Timestamp::now();
+        let received = proxy.bytes_from_server();
+        let deleted = store.delete_archived_events(now, &list).await.unwrap();
+        let received = proxy.bytes_from_server() - received;
+        assert_eq!(deleted, 16);
+        assert!(received < 1 << 20, "received {received} bytes");
+        assert_eq!(store.delete_archived_events(now, &list).await.unwrap(), 0);
+    });
+}
+
 /// Use a 12 MiB cap on the observed WebSocket traffic, well below the SDK's 64 MiB cap.
 /// Ten events with two 900 kB snapshots each would exceed it in one reply.
 #[test]
@@ -591,7 +646,7 @@ fn archive_delete(cutoff: &str, ids: &str) -> String {
 fn archive_steps(cutoff: &str, ids: &str) -> String {
     format!(
         "CREATE event_archive:run SET cutoff = {cutoff} RETURN NONE; \
-         DELETE [{ids}] RETURN BEFORE; DELETE event_archive:run RETURN NONE;"
+         DELETE [{ids}] RETURN VALUE record::id($before.id); DELETE event_archive:run RETURN NONE;"
     )
 }
 
