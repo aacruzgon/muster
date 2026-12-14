@@ -436,16 +436,21 @@ fn given_up_detail(backlog: &mut muster_store::PushBacklog) -> String {
     backlog
         .gave_up
         .sort_unstable_by(|a, b| b.count.cmp(&a.count).then_with(|| a.agent.cmp(&b.agent)));
-    let recipients = backlog
-        .gave_up
+    let (shown, rest) = backlog.gave_up.split_at(backlog.gave_up.len().min(3));
+    let mut recipients = shown
         .iter()
-        .take(3)
-        .map(|group| format!("{} for {}", group.count, group.agent))
-        .collect::<Vec<_>>()
-        .join(", ");
+        .map(|group| format!("{} ({})", group.agent, group.count))
+        .collect::<Vec<_>>();
+    if !rest.is_empty() {
+        let n = rest.len();
+        let noun = if n == 1 { "recipient" } else { "recipients" };
+        let missed = pushes(rest.iter().map(|group| group.count).sum());
+        recipients.push(format!("and {n} more {noun} ({missed})"));
+    }
     format!(
-        "{total} given up in the last 24 h, the latest at {} UTC ({recipients})",
-        latest.strftime("%Y-%m-%d %H:%M")
+        "{total} given up in the last 24 h, the latest at {} UTC; most for {}",
+        latest.strftime("%Y-%m-%d %H:%M"),
+        recipients.join(", ")
     )
 }
 
