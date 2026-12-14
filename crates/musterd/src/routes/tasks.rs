@@ -134,6 +134,16 @@ impl PageGate {
         )
         .await
     }
+
+    /// The same turn, for a search from the index: it holds its hits' tasks as a page does.
+    pub(super) async fn search(&self) -> ApiResult<SemaphorePermit<'_>> {
+        turn(
+            &self.0,
+            PAGE_WAIT,
+            "too many searches, task lists or histories at once: try again",
+        )
+        .await
+    }
 }
 
 async fn turn<'a>(
@@ -301,7 +311,7 @@ pub(super) async fn search<S: Store + 'static>(
             None => state.searches().run(answer).await,
         };
     }
-    let _turn = state.pages().page().await?;
+    let _turn = state.pages().search().await?;
     index_search_answer(&state, &params).await
 }
 
