@@ -42,7 +42,7 @@ what to do and links to them.
   prompt, the orchestrator subscribed at each spawn, and a task column in `rex-agent status`.
   Until it is installed, run `muster inbox` yourself.
 - **Not built yet.** `muster run` (C4) isn't in the CLI yet.
-  `muster graph` and `muster import` exit 6 until Phase 4. Check `muster --help` and the
+  `muster graph` exits 6 until Phase 4, and `muster import` takes only Muster's own export (`--from beads` isn't built). Check `muster --help` and the
   [roadmap](https://github.com/aacruzgon/muster/blob/main/docs/roadmap.md#phase-3-rex-agent-integration) before relying on any of
   these; the docs describe them as designed.
 
