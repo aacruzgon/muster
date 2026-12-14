@@ -80,12 +80,13 @@ fn build(root: &Path, text: &Path) {
                 ),
             );
         } else if let Some(n) = line.get("n")
-            && let Some(task) = tasks.get_mut(&n[1].as_u64().expect("number")) {
-                notes += 1;
-                if !task.add_note(n[2].as_str().unwrap_or("")) {
-                    cut += 1;
-                }
+            && let Some(task) = tasks.get_mut(&n[1].as_u64().expect("number"))
+        {
+            notes += 1;
+            if !task.add_note(n[2].as_str().unwrap_or("")) {
+                cut += 1;
             }
+        }
     }
     flush(&mut builder, &mut tasks);
     let added = start.elapsed().as_secs_f64();
@@ -164,7 +165,10 @@ fn query(root: &Path, args: &[String]) {
             } else {
                 let all: Vec<_> = std::thread::scope(|s| {
                     let handles: Vec<_> = (0..a.threads).map(|_| s.spawn(run)).collect();
-                    handles.into_iter().map(|h| h.join().expect("a thread")).collect()
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().expect("a thread"))
+                        .collect()
                 });
                 for (ms, hits) in all {
                     times.push(ms);
@@ -266,7 +270,11 @@ fn sample(kind: &str, mib: usize) -> String {
 /// memory before and after. The text is the body, which costs what notes do, so that sizes past
 /// [`muster_search::NOTES_BYTES`] can be measured too.
 fn notes(root: &Path, args: &[String]) {
-    let arg = |name: &str| args.iter().position(|a| a == name).map(|i| args[i + 1].clone());
+    let arg = |name: &str| {
+        args.iter()
+            .position(|a| a == name)
+            .map(|i| args[i + 1].clone())
+    };
     let mib: usize = arg("--mib").map_or(4, |m| m.parse().expect("mib"));
     let kind = arg("--kind").unwrap_or_else(|| "words".to_owned());
     let index = open(root);
