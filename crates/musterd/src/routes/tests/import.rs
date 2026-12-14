@@ -87,6 +87,44 @@ async fn import_rejects_an_existing_empty_project_and_bad_lines_without_partial_
             ),
             6,
         ),
+        (
+            // Neither end is in the file's projects, so no export holds this line.
+            format!(
+                "{EXPORT}{}",
+                json!({"record":"link","kind":"blocks","from":"web-1","to":"web-2"})
+            ),
+            6,
+        ),
+        (
+            // The third edge closes the cycle, not the one after it.
+            EXPORT.replace("\"next_number\":3", "\"next_number\":9")
+                + &[
+                    EXPORT.lines().nth(1).unwrap().replace("uwb-1", "uwb-3"),
+                    json!({"record":"link","kind":"parent_of","from":"uwb-2","to":"uwb-3"})
+                        .to_string(),
+                    json!({"record":"link","kind":"parent_of","from":"uwb-3","to":"uwb-1"})
+                        .to_string(),
+                    json!({"record":"link","kind":"parent_of","from":"uwb-1","to":"uwb-2"})
+                        .to_string(),
+                    json!({"record":"link","kind":"relates_to","from":"uwb-1","to":"uwb-2"})
+                        .to_string(),
+                ]
+                .join("\n"),
+            9,
+        ),
+        (
+            // The second parent is refused, at its own line.
+            EXPORT.replace("\"next_number\":3", "\"next_number\":9")
+                + &[
+                    EXPORT.lines().nth(1).unwrap().replace("uwb-1", "uwb-3"),
+                    json!({"record":"link","kind":"parent_of","from":"uwb-1","to":"uwb-2"})
+                        .to_string(),
+                    json!({"record":"link","kind":"parent_of","from":"uwb-3","to":"uwb-2"})
+                        .to_string(),
+                ]
+                .join("\n"),
+            8,
+        ),
     ] {
         let problem = app
             .send(request(&app, &file))
@@ -147,4 +185,14 @@ async fn import_caps_the_number_of_tasks_before_writing() {
     let refused = app.send(request(&app, &file)).await;
     let problem = refused.expect_problem(ExitCode::BadInput);
     assert!(problem.detail().contains("line 10001:"), "{problem:?}");
+}
+
+#[tokio::test]
+async fn import_caps_the_events_of_one_commit() {
+    let app = App::new();
+    let note = EXPORT.lines().nth(4).unwrap();
+    let file = format!("{note}\n").repeat(60_001);
+    let refused = app.send(request(&app, &file)).await;
+    let problem = refused.expect_problem(ExitCode::BadInput);
+    assert!(problem.detail().contains("line 60001:"), "{problem:?}");
 }

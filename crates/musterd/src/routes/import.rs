@@ -16,6 +16,10 @@ use crate::AppState;
 use crate::error::{ApiError, ApiResult};
 
 const MAX_TASKS: usize = 10_000;
+/// An import is one commit, which the notifier reads back from the change feed as one change
+/// set within the store's 2 seconds: on the Mac, 50,000 events took about 1 s and 101,000
+/// about 2 s. A task and a note write one event each, a link two.
+const MAX_EVENTS: usize = 60_000;
 
 pub(super) async fn import<S: Store + 'static>(
     State(state): State<AppState<S>>,
@@ -48,18 +52,34 @@ async fn commit(store: &impl Store, ctx: &WriteContext, file: &ImportFile) -> Ap
 
 /// Hash the re-encoded typed lines incrementally. JSON strings escape newlines, so
 /// framing by LF is unambiguous even for multiline bodies. No second JSON tree per file.
-fn decode(bytes: &[u8]) -> ApiResult<(ImportFile, Value)> {
+pub(crate) fn decode(bytes: &[u8]) -> ApiResult<(ImportFile, Value)> {
     let mut file = ImportFile::default();
     let mut hash = Sha256::new();
+    let mut events = 0;
     for (i, raw) in bytes.split_inclusive(|b| *b == b'\n').enumerate() {
         let line = i + 1;
-        let record: ExportLine =
-            serde_json::from_slice(raw).map_err(|e| bad_input(format!("line {line}: {e}")))?;
+        let record: ExportLine = serde_json::from_slice(raw).map_err(|e| {
+            // Serde counts lines within the one line it was given.
+            let why = e.to_string();
+            let why = why.rsplit_once(" at line ").map_or(&*why, |(why, _)| why);
+            bad_input(format!("line {line}: {why} (column {})", e.column()))
+        })?;
         hash.update(
             serde_json::to_vec(&record)
                 .map_err(|_| ApiError::internal("couldn't encode import line"))?,
         );
         hash.update(b"\n");
+        events += match record {
+            ExportLine::Project(_) => 0,
+            ExportLine::Task(_) | ExportLine::Note(_) => 1,
+            ExportLine::Link(_) => 2,
+        };
+        if events > MAX_EVENTS {
+            return Err(bad_input(format!(
+                "line {line}: an import writes at most {MAX_EVENTS} history entries, one for \
+                 each task and note and two for each link"
+            )));
+        }
         push(&mut file, line, record).map_err(|why| bad_input(format!("line {line}: {why}")))?;
     }
     Ok((file, Value::String(hex::encode(hash.finalize()))))
