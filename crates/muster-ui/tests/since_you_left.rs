@@ -312,3 +312,79 @@ fn chatter_is_three_changes_within_any_10_minutes() {
     page.notices.sort_by_key(|n| n.created_at);
     assert!(attention(&s).chatter.is_empty());
 }
+
+/// A flood is more than 10 within 10 minutes: 11 are one group, 10 are each their own.
+#[test]
+fn a_flood_is_more_than_ten_not_ten() {
+    let keeping = |ready: usize| {
+        let mut s = fixture("since-you-left");
+        let Answer::Answered(page) = &mut s.you.as_mut().unwrap().inbox else {
+            panic!("an inbox")
+        };
+        let mut seen = 0;
+        page.notices.retain(|n| {
+            if n.kind != muster_core::NoticeKind::Ready {
+                return true;
+            }
+            seen += 1;
+            seen <= ready
+        });
+        attention(&s)
+    };
+    let eleven = keeping(11);
+    assert_eq!(eleven.floods.len(), 1);
+    assert_eq!(eleven.floods[0].1, 11);
+    let ten = keeping(10);
+    assert!(ten.floods.is_empty(), "{:?}", ten.floods);
+    assert_eq!(ten.items.iter().filter(|i| i.kind == "ready").count(), 10);
+}
+
+/// A first expiry is ambient, the orchestrator re-runs it; the same task's second within
+/// 6 hours is queued for you; another task's, or one over 6 hours later, is not.
+#[test]
+fn an_expiry_is_queued_only_the_second_time_within_six_hours() {
+    let with = |task: &str, at: &str| {
+        let mut s = fixture("since-you-left");
+        let Answer::Answered(page) = &mut s.you.as_mut().unwrap().inbox else {
+            panic!("an inbox")
+        };
+        page.notices.push(
+            serde_json::from_value(serde_json::json!({
+                "agent": "mac:human", "number": 2012, "kind": "expired",
+                "created_at": at, "summary": format!("{task}: the lease expired"),
+                "task": task,
+            }))
+            .unwrap(),
+        );
+        let a = attention(&s);
+        let first = a.items.iter().find(|i| i.number == 1871).unwrap().tier;
+        let second = a.items.iter().find(|i| i.number == 2012).unwrap().tier;
+        (first, second)
+    };
+    // gfs-208 expired at 14:20.
+    assert_eq!(
+        with("gfs-208", "2026-12-08T17:41:08Z"),
+        (Tier::Ambient, Tier::Queue)
+    );
+    assert_eq!(
+        with("mus-88", "2026-12-08T17:41:08Z"),
+        (Tier::Ambient, Tier::Ambient)
+    );
+    // Over 6 hours after the first (the taken-at is moved on with it).
+    let mut late = fixture("since-you-left");
+    late.taken_at = "2026-12-08T20:30:08Z".parse().unwrap();
+    let Answer::Answered(page) = &mut late.you.as_mut().unwrap().inbox else {
+        panic!("an inbox")
+    };
+    page.notices.push(
+        serde_json::from_value(serde_json::json!({
+            "agent": "mac:human", "number": 2012, "kind": "expired",
+            "created_at": "2026-12-08T20:21:08Z", "summary": "gfs-208: the lease expired",
+            "task": "gfs-208",
+        }))
+        .unwrap(),
+    );
+    let a = attention(&late);
+    let again = a.items.iter().find(|i| i.number == 2012).unwrap();
+    assert_eq!(again.tier, Tier::Ambient);
+}
