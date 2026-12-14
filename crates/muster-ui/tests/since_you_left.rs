@@ -310,7 +310,7 @@ fn chatter_is_three_changes_within_any_10_minutes() {
         }
     }
     page.notices.sort_by_key(|n| n.created_at);
-    assert!(attention(&s).chatter.is_empty());
+    assert_eq!(attention(&s).chatter, []);
 }
 
 /// A flood is more than 10 within 10 minutes: 11 are one group, 10 are each their own.
