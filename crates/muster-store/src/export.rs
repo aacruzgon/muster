@@ -12,10 +12,9 @@
 //! A page of tasks or notes is cut by its records' text as well as by their count (GitHub
 //! #444), so that large records cost a page of about `bytes`, not `page` of them: the sizes
 //! of the records to come are read first, then the records that make the next page, whole
-//! ([`within_bytes`]). Sizing a record reads it, so one statement sizes at most
-//! [`SIZE_BATCH`] records, and a page of small records takes several. Every record is sized
-//! once and read whole once. Edges hold two ids, and the projects are one page, so neither
-//! is cut.
+//! ([`within_bytes`]). Sizing a record reads it, so one statement sizes [`SIZE_LARGE`]
+//! records, or [`SIZE_SMALL`] after records that were small. Every record is sized once and
+//! read whole once. Edges hold two ids, and the projects are one page, so neither is cut.
 //!
 //! Every page is read in key order without a sort, so a page costs the same at the end of a
 //! table as at its start (docs/data-model.md, "A range scan has no order"):
@@ -173,9 +172,13 @@ fn more(got: usize, page: NonZeroU32) -> bool {
     u32::try_from(got).is_ok_and(|got| got >= page.get())
 }
 
-/// How many records one statement sizes at most. It reads each one whole to size it, so a
-/// statement of a page's 1,000 records of 1 MiB took 5.6 s on the PC, past the call deadline.
-const SIZE_BATCH: u32 = 100;
+/// How many records one statement sizes at first, and after records that held a page's text
+/// or more. It reads each one whole to size it: on the PC, sizing 1,000 records of 1 MiB
+/// took 2 s with SurrealDB idle, which is the call deadline, and 100 took under 0.8 s.
+const SIZE_LARGE: u32 = 100;
+/// How many it sizes after records that together held less than a page's text. At
+/// [`SIZE_LARGE`] a statement, the statements alone doubled N4's export time.
+const SIZE_SMALL: u32 = 500;
 
 /// A row of [`TASK_SIZES`] or [`NOTE_SIZES`]: the task it belongs to, and its size.
 #[derive(Debug, Deserialize)]
@@ -202,11 +205,18 @@ struct Limits {
     bytes: NonZeroU64,
 }
 
+/// The text of records of these sizes.
+fn total(sizes: &[u64]) -> u64 {
+    sizes.iter().fold(0, |a, b| a.saturating_add(*b))
+}
+
 /// The sizes of the records sized and not yet sent, in order: the next pages'.
 #[derive(Debug)]
 struct Sized {
     limits: Limits,
     sizes: Vec<u64>,
+    /// How many records the next statement may size.
+    batch: u32,
     /// Whether the last record has been sized.
     ended: bool,
 }
@@ -216,6 +226,7 @@ impl Sized {
         Self {
             limits,
             sizes: Vec::new(),
+            batch: SIZE_LARGE,
             ended: false,
         }
     }
@@ -224,17 +235,24 @@ impl Sized {
     /// records or all the text it may hold, or no record is left to size.
     fn wants(&self) -> Option<NonZeroU32> {
         let held = u32::try_from(self.sizes.len()).unwrap_or(u32::MAX);
-        let text = self.sizes.iter().fold(0, |a: u64, b| a.saturating_add(*b));
+        let text = total(&self.sizes);
         if self.ended || text >= self.limits.bytes.get() {
             return None;
         }
-        NonZeroU32::new(self.limits.page.get().saturating_sub(held).min(SIZE_BATCH))
+        NonZeroU32::new(self.limits.page.get().saturating_sub(held).min(self.batch))
     }
 
     /// The sizes of the records after the ones held, `asked` of them asked for.
-    fn add(&mut self, rows: &[SizeRow], asked: NonZeroU32) {
-        self.ended = !more(rows.len(), asked);
-        self.sizes.extend(rows.iter().map(|row| row.size));
+    fn add(&mut self, sizes: impl ExactSizeIterator<Item = u64>, asked: NonZeroU32) {
+        self.ended = !more(sizes.len(), asked);
+        let held = self.sizes.len();
+        self.sizes.extend(sizes);
+        let text = total(self.sizes.get(held..).unwrap_or_default());
+        self.batch = if text < self.limits.bytes.get() {
+            SIZE_SMALL
+        } else {
+            SIZE_LARGE
+        };
     }
 
     /// How many records the next page holds, which are then counted as sent; `None` when
@@ -274,7 +292,7 @@ async fn send_tasks(tx: &Tx, bound: Duration, limits: Limits, out: &ExportSender
         while let Some(batch) = sized.wants() {
             let stmt = after_task(TASK_SIZES, &sized_to, batch);
             let rows = size_rows(tx, bound, stmt).await?;
-            sized.add(&rows, batch);
+            sized.add(rows.iter().map(|row| row.size), batch);
             if let Some(last) = rows.into_iter().next_back() {
                 sized_to = number_of(last.key);
             }
@@ -343,7 +361,7 @@ async fn send_notes(tx: &Tx, bound: Duration, limits: Limits, out: &ExportSender
         while let Some(batch) = sized.wants() {
             let stmt = sized_to.bind(Stmt::new(NOTE_SIZES), batch);
             let rows = size_rows(tx, bound, stmt).await?;
-            sized.add(&rows, batch);
+            sized.add(rows.iter().map(|row| row.size), batch);
             let tasks = rows
                 .into_iter()
                 .map(|row| task_id(row.key))

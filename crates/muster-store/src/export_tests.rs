@@ -469,3 +469,37 @@ fn a_dropped_export_stops_reading() {
             .unwrap();
     });
 }
+
+/// A statement sizes few records at first and after large ones, more after small ones, and
+/// never more than the page has room for; none once the page is full or the records end.
+#[test]
+fn a_size_read_takes_more_records_after_small_ones() {
+    let limits = Limits {
+        page: page(1000),
+        bytes: NonZeroU64::new(10_000).unwrap(),
+    };
+    let mut sized = Sized::new(limits);
+    let ask = |sized: &Sized| sized.wants().map(NonZeroU32::get);
+    let add = |sized: &mut Sized, records: u32, size: u64| {
+        let asked = sized.wants().unwrap();
+        sized.add((0..records).map(|_| size), asked);
+    };
+    assert_eq!(ask(&sized), Some(SIZE_LARGE));
+    add(&mut sized, 100, 1);
+    assert_eq!(ask(&sized), Some(SIZE_SMALL));
+    add(&mut sized, 500, 1);
+    // 600 held: the page has room for 400.
+    assert_eq!(ask(&sized), Some(400));
+    add(&mut sized, 400, 1);
+    assert_eq!(ask(&sized), None, "a page's count");
+    assert_eq!(sized.next_page().map(NonZeroU32::get), Some(1000));
+
+    add(&mut sized, 500, 100);
+    assert_eq!(ask(&sized), None, "a page's text");
+    assert_eq!(sized.next_page().map(NonZeroU32::get), Some(100));
+    // The last read held five pages of text: the next one is small again.
+    while sized.next_page().is_some() {}
+    assert_eq!(ask(&sized), Some(SIZE_LARGE));
+    add(&mut sized, 99, 1);
+    assert_eq!(ask(&sized), None, "the last record");
+}
