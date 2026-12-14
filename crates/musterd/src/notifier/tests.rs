@@ -80,6 +80,16 @@ pub(crate) struct Hooked {
     pub(crate) feed_start: Mutex<Option<Versionstamp>>,
     /// The tasks whose history the feed carries as an import's (`after.imported`).
     pub(crate) imported: Mutex<BTreeSet<TaskId>>,
+    /// When set, a build's read of a project's page after its first waits for a permit of
+    /// this, once: the build has read the project's tasks, and a test writes behind it.
+    pub(crate) build_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+    /// Whether a build's read is waiting at the gate.
+    pub(crate) build_held: std::sync::atomic::AtomicBool,
+    /// How many of the next reads of tasks' text (`task_texts`) fail, as SurrealDB past its
+    /// deadline would.
+    pub(crate) failing_texts: Mutex<usize>,
+    /// When set, the next read of where the feed starts fails, once.
+    pub(crate) failing_feed_start: std::sync::atomic::AtomicBool,
 }
 
 /// A read of the feed, with the change sets it returned, or a write of notices.
@@ -121,6 +131,10 @@ impl Hooked {
             fail_next: std::sync::atomic::AtomicBool::new(false),
             feed_start: Mutex::new(None),
             imported: Mutex::new(BTreeSet::new()),
+            build_gate: Mutex::new(None),
+            build_held: std::sync::atomic::AtomicBool::new(false),
+            failing_texts: Mutex::new(0),
+            failing_feed_start: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -144,6 +158,43 @@ impl Hooked {
 }
 
 impl Store for Hooked {
+    async fn index_texts(
+        &self,
+        project: &ProjectKey,
+        after: Option<muster_core::TaskNumber>,
+        bytes: NonZeroU64,
+    ) -> StoreResult<Vec<muster_core::TaskText>> {
+        let read = self.inner.index_texts(project, after, bytes).await;
+        let gate = if after.is_some() {
+            self.build_gate
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+        } else {
+            None
+        };
+        if let Some(gate) = gate {
+            self.build_held
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            drop(gate.acquire().await.unwrap());
+        }
+        read
+    }
+    async fn task_texts(&self, ids: &[TaskId]) -> StoreResult<Vec<muster_core::TaskText>> {
+        let failing = {
+            let mut left = self
+                .failing_texts
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let failing = *left > 0;
+            *left = left.saturating_sub(1);
+            failing
+        };
+        if failing {
+            return Err(muster_store::StoreError::Busy);
+        }
+        self.inner.task_texts(ids).await
+    }
     async fn ready(&self, query: &ReadyQuery, now: Timestamp) -> StoreResult<Vec<Task>> {
         let read = self.inner.ready(query, now).await;
         self.after_ready().await;
@@ -406,6 +457,12 @@ impl Store for Hooked {
         Ok(page)
     }
     async fn feed_start(&self) -> StoreResult<Option<Versionstamp>> {
+        if self
+            .failing_feed_start
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(muster_store::StoreError::Busy);
+        }
         let start = *self
             .feed_start
             .lock()

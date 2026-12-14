@@ -340,12 +340,7 @@ async fn index_search_answer<S: Store + 'static>(
     let index = match tokio::time::timeout_at(wait, state.search().fresh()).await {
         Ok(Ok(index)) => index,
         Ok(Err(not_ready)) => return Err(not_ready_error(&not_ready)),
-        Err(_) => {
-            return Err(ApiError::new(
-                ExitCode::Busy,
-                "the search index is still taking in recent writes: try again",
-            ));
-        }
+        Err(_) => return Err(not_ready_error(&NotReady::Behind)),
     };
     let project = params.project.clone();
     let text = params.q.clone();
@@ -386,12 +381,17 @@ async fn index_search_answer<S: Store + 'static>(
 }
 
 /// Why a search can't use the index, as an answer: while it builds, 503 (exit 6) with a
-/// message that says so, which the CLI's retries cover.
+/// message that says so, which the CLI's retries cover; while it can't yet take in the writes
+/// handed over before the search, busy (exit 5), never an answer without them.
 fn not_ready_error(not_ready: &NotReady) -> ApiError {
     match not_ready {
         NotReady::Building => ApiError::new(
             ExitCode::Unreachable,
             "the search index is building: try again in a minute",
+        ),
+        NotReady::Behind => ApiError::new(
+            ExitCode::Busy,
+            "the search index is still taking in recent writes: try again",
         ),
         other => ApiError::new(ExitCode::Unreachable, other.to_string()),
     }

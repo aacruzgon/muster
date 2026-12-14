@@ -13,17 +13,25 @@
 //! commit made for a route's write keeps the position the feed last gave: SurrealDB doesn't
 //! tell a writer its commit's stamp, and a position taken from anything else would let a crash
 //! between a database commit and the index's skip a write that recovery never reads again
-//! (the audit of #456). At a start the keeper reads the feed again from [`OVERLAP`] before the
-//! recorded position, so every commit since is read again; reading a task twice changes
-//! nothing.
+//! (the audit of #456). When it opens an index the keeper reads the feed again from [`OVERLAP`]
+//! before the recorded position, to its end, before the index serves a search, so every commit
+//! since is read again, a write the last `musterd` acknowledged and stopped before indexing
+//! among them; reading a task twice changes nothing.
+//!
+//! **Busy, never stale.** A search sees every write `musterd` acknowledged before it, or is
+//! answered that it can't: the tasks handed over are the keeper's, not one index's, and are
+//! applied before the next search is answered, however many builds, opens and failures come
+//! between. Should a task's text not be read again (the database slow or failing), the waiting
+//! searches are told the index is behind ([`NotReady::Behind`]), the task stays pending, and
+//! the index serves on.
 //!
 //! **When the index is built.** With no index, one of another format or damaged, one whose
 //! position is older than the feed keeps ([`FEED_KEPT`]), or one of another database, the
 //! keeper builds one beside it from each project's pages of text ([`Store::index_texts`]),
 //! taking its position from the clock before the first page is read, as the notifier does with
 //! no cursor, and then follows the feed from the overlap before it. Meanwhile a search is told
-//! the index is building ([`NotReady::Building`]), and a route's writes are left to the feed.
-//! A failed build is tried again after [`RETRY`].
+//! the index is building ([`NotReady::Building`]), and a route's writes wait in the pending
+//! tasks for the new index. A failed build is tried again after [`RETRY`].
 //!
 //! **The database's identity.** An index is of the database whose change feed holds every
 //! commit since the overlap before its position. A database restored from an export holds the
@@ -97,6 +105,10 @@ pub enum NotReady {
     /// The index is being built, or opened.
     #[error("the search index is building")]
     Building,
+    /// A write handed over couldn't be read again yet (the database was slow or failed): the
+    /// index serves on, and takes the write in at the next search or read of the feed.
+    #[error("the search index is still taking in recent writes")]
+    Behind,
     /// The index couldn't be opened, built or brought up to date; the keeper tries again.
     #[error("the search index is unavailable: {0}")]
     Failed(String),
@@ -322,6 +334,7 @@ pub async fn run<S: Store + 'static>(state: AppState<S>) -> anyhow::Result<()> {
             indexer,
             root,
             asks,
+            pending: BTreeSet::new(),
         }
         .run()
         .await
@@ -333,6 +346,22 @@ struct Keeper<S> {
     indexer: Arc<Indexer>,
     root: PathBuf,
     asks: mpsc::UnboundedReceiver<Ask>,
+    /// Tasks handed over and not yet applied. They are the keeper's, not one index's: a task
+    /// handed over while an index is built, opened, or waited for after a failure is applied to
+    /// the next index before it answers a search, since the build may have read its project
+    /// before the write, and the feed brings it only a poll later.
+    pending: BTreeSet<TaskId>,
+}
+
+/// Why tasks couldn't be applied to the index.
+#[derive(Debug, thiserror::Error)]
+enum Unapplied {
+    /// A read of their text failed: they stay pending, and the index serves on.
+    #[error("can't read the tasks' text: {0}")]
+    Read(#[from] StoreError),
+    /// The index failed: it is opened again.
+    #[error(transparent)]
+    Index(#[from] IndexError),
 }
 
 /// The index serving, and where in the feed it is.
@@ -349,8 +378,6 @@ struct Current {
     recorded: Versionstamp,
     /// When it was recorded, in stamp space.
     recorded_at: Versionstamp,
-    /// Tasks handed over and not yet applied.
-    pending: BTreeSet<TaskId>,
 }
 
 impl Current {
@@ -368,8 +395,13 @@ impl Current {
             imports_held,
             recorded: cursor,
             recorded_at: cursor,
-            pending: BTreeSet::new(),
         }
+    }
+
+    /// Puts the follower back at the recorded position, so what the feed brought since is read
+    /// again.
+    fn back(&mut self) {
+        self.feed = Follower::new(self.recorded.saturating_sub(OVERLAP), self.recorded);
     }
 }
 
@@ -391,7 +423,7 @@ impl<S: Store + 'static> Keeper<S> {
                 Err(e) => {
                     tracing::error!(error = %e, "the search index can't be opened or built; trying again");
                     self.indexer.set(IndexState::Failed(e.to_string()));
-                    self.wait(RETRY).await;
+                    rebuild = self.wait(RETRY).await;
                     continue;
                 }
             };
@@ -402,26 +434,29 @@ impl<S: Store + 'static> Keeper<S> {
                 Err(e) => {
                     tracing::error!(error = %e, "the search index failed; opening it again");
                     self.indexer.set(IndexState::Failed(e.to_string()));
-                    self.wait(RETRY).await;
+                    rebuild = self.wait(RETRY).await;
                 }
             }
         }
     }
 
-    /// Waits `for_`, answering every search meanwhile that the index isn't ready and leaving
-    /// the routes' writes to the feed.
-    async fn wait(&mut self, for_: Duration) {
+    /// Waits `for_`, answering every search meanwhile that the index isn't ready and keeping
+    /// the tasks handed over for the next index; why it is to be built, if an import asked.
+    async fn wait(&mut self, for_: Duration) -> Option<String> {
         let sleep = tokio::time::sleep(for_);
         tokio::pin!(sleep);
+        let mut rebuild = None;
         loop {
             tokio::select! {
-                () = &mut sleep => return,
+                () = &mut sleep => return rebuild,
                 ask = self.asks.recv() => match ask {
                     Some(Ask::Fresh(reply)) => {
                         let _ = reply.send(Err(NotReady::Building));
                     }
-                    // The feed brings them, and the import, to the index opened or built next.
-                    Some(Ask::Changed(_) | Ask::Rebuild) => {}
+                    Some(Ask::Changed(task)) => {
+                        self.pending.insert(task);
+                    }
+                    Some(Ask::Rebuild) => rebuild = Some("an import committed".to_owned()),
                     None => std::future::pending::<()>().await,
                 },
             }
@@ -447,7 +482,11 @@ impl<S: Store + 'static> Keeper<S> {
                         }
                         _ => {
                             tracing::info!(tasks = index.tasks(), "search index opened");
-                            return Ok(Current::new(Arc::from(index), mark, true));
+                            let mut current = Current::new(Arc::from(index), mark, true);
+                            match self.catch_up(&mut current).await? {
+                                None => return Ok(current),
+                                Some(why) => why,
+                            }
                         }
                     },
                     None => "it has no position in the change feed".to_owned(),
@@ -479,8 +518,11 @@ impl<S: Store + 'static> Keeper<S> {
                         Some(Ask::Fresh(reply)) => {
                             let _ = reply.send(Err(NotReady::Building));
                         }
-                        // The feed brings it: the build follows the feed from before it began.
-                        Some(Ask::Changed(_)) => {}
+                        // The build may have read its project before the write: the new index
+                        // applies it before it answers a search.
+                        Some(Ask::Changed(task)) => {
+                            self.pending.insert(task);
+                        }
                         Some(Ask::Rebuild) => again = true,
                         None => std::future::pending::<()>().await,
                     },
@@ -500,8 +542,9 @@ impl<S: Store + 'static> Keeper<S> {
     /// Keeps `current` up to date until it fails, or until it must be built again: then it
     /// returns why.
     async fn keep(&mut self, mut current: Current) -> anyhow::Result<String> {
-        // The first read of the feed is a poll after the index opens: a write `musterd` made
-        // while it was down is one a client never had acknowledged, and it waits at most that.
+        // An opened index has read the feed to its end ([`Self::catch_up`]), and a built one
+        // holds every write committed before it began and the tasks handed over since: the
+        // first read of the feed is a poll later.
         let every = *self
             .indexer
             .poll
@@ -521,9 +564,9 @@ impl<S: Store + 'static> Keeper<S> {
                         return std::future::pending().await;
                     };
                     let mut waiting = Vec::new();
-                    let mut rebuild = take(ask, &mut current.pending, &mut waiting);
+                    let mut rebuild = take(ask, &mut self.pending, &mut waiting);
                     while let Ok(ask) = self.asks.try_recv() {
-                        rebuild |= take(ask, &mut current.pending, &mut waiting);
+                        rebuild |= take(ask, &mut self.pending, &mut waiting);
                     }
                     if rebuild {
                         for reply in waiting {
@@ -536,38 +579,82 @@ impl<S: Store + 'static> Keeper<S> {
                     }
                     // Nothing handed over since the last commit: the index already holds every
                     // write, and a commit would cost each search an fsync and a reload.
-                    let applied = if current.pending.is_empty() {
+                    let applied = if self.pending.is_empty() {
                         Ok(())
                     } else {
                         self.apply(&mut current, BTreeSet::new(), None).await
                     };
                     let answer = match &applied {
                         Ok(()) => Ok(Arc::clone(&current.index)),
-                        Err(e) => Err(NotReady::Failed(e.to_string())),
+                        // The tasks stay pending, and the next search or poll reads them again:
+                        // these searches are answered busy, never without the writes.
+                        Err(Unapplied::Read(e)) => {
+                            tracing::warn!(error = %e, "can't read again the tasks handed to the search index");
+                            Err(NotReady::Behind)
+                        }
+                        Err(e @ Unapplied::Index(_)) => Err(NotReady::Failed(e.to_string())),
                     };
                     for reply in waiting {
                         let _ = reply.send(answer.clone());
                     }
-                    applied?;
+                    if let Err(e @ Unapplied::Index(_)) = applied {
+                        return Err(e.into());
+                    }
                 }
             }
         }
     }
 
     /// Reads the feed from where `current` is, and applies what it brings with the routes'
-    /// pending writes, recording the feed's new position. A read that fails leaves the
-    /// follower where the last commit put it, so the next poll reads it all again. An import
-    /// the build didn't read stops it: the index is built again, and why is returned.
-    async fn follow(&self, current: &mut Current) -> anyhow::Result<Option<String>> {
+    /// pending writes, recording the feed's new position. A read of the feed or of the tasks'
+    /// text that fails leaves the follower where the last commit put it, so the next poll reads
+    /// it all again. An import the build didn't read stops it: the index is built again, and
+    /// why is returned.
+    async fn follow(&mut self, current: &mut Current) -> anyhow::Result<Option<String>> {
         let read = match read_feed(self.state.store(), &mut current.feed).await {
             Ok(read) => read,
             Err(e) => {
                 tracing::warn!(error = %e, "can't read the change feed for the search index");
-                current.feed =
-                    Follower::new(current.recorded.saturating_sub(OVERLAP), current.recorded);
+                current.back();
                 return Ok(None);
             }
         };
+        match self.take_in(current, read).await {
+            Ok(why) => Ok(why),
+            Err(Unapplied::Read(e)) => {
+                tracing::warn!(error = %e, "can't read the tasks the change feed brought");
+                current.back();
+                Ok(None)
+            }
+            Err(e) => {
+                current.back();
+                Err(e.into())
+            }
+        }
+    }
+
+    /// Reads the feed to its end before an opened index serves: a write the last `musterd`
+    /// acknowledged, and stopped before it committed to the index, comes back only through the
+    /// feed, and a search must see it. Any failure fails the open, which is tried again.
+    async fn catch_up(&mut self, current: &mut Current) -> anyhow::Result<Option<String>> {
+        loop {
+            let read = read_feed(self.state.store(), &mut current.feed).await?;
+            if let Some(why) = self.take_in(current, read).await? {
+                return Ok(Some(why));
+            }
+            if current.feed.catching_up().is_none() {
+                return Ok(None);
+            }
+        }
+    }
+
+    /// Applies what a read of the feed brought, with the routes' pending writes, recording the
+    /// feed's new position; why the index is to be built again, if the read brought an import.
+    async fn take_in(
+        &mut self,
+        current: &mut Current,
+        read: FeedRead,
+    ) -> Result<Option<String>, Unapplied> {
         if read.imported.is_some_and(|at| at >= current.imports_held) {
             return Ok(Some("the change feed brought an import".to_owned()));
         }
@@ -579,30 +666,25 @@ impl<S: Store + 'static> Keeper<S> {
         let record = reached.filter(|r| {
             *r > current.recorded
                 && (!changed.is_empty()
-                    || !current.pending.is_empty()
+                    || !self.pending.is_empty()
                     || current.recorded_at < idle_for)
         });
-        if changed.is_empty() && current.pending.is_empty() && record.is_none() {
+        if changed.is_empty() && self.pending.is_empty() && record.is_none() {
             return Ok(None);
         }
-        if let Err(e) = self.apply(current, changed, record).await {
-            // What the feed brought is read again from the last recorded position.
-            current.feed =
-                Follower::new(current.recorded.saturating_sub(OVERLAP), current.recorded);
-            return Err(e);
-        }
+        self.apply(current, changed, record).await?;
         Ok(None)
     }
 
     /// Reads again `changed` and every pending task, replaces their documents, and commits,
     /// recording `record` if given and otherwise the position the last commit recorded.
     async fn apply(
-        &self,
+        &mut self,
         current: &mut Current,
         mut changed: BTreeSet<TaskId>,
         record: Option<Versionstamp>,
-    ) -> anyhow::Result<()> {
-        changed.extend(current.pending.iter().cloned());
+    ) -> Result<(), Unapplied> {
+        changed.extend(self.pending.iter().cloned());
         let ids: Vec<TaskId> = changed.into_iter().collect();
         for chunk in ids.chunks(READ_AT_ONCE) {
             let texts: Vec<TaskText> = self.state.store().task_texts(chunk).await?;
@@ -629,7 +711,7 @@ impl<S: Store + 'static> Keeper<S> {
         let text = mark.text();
         blocking(move || index.commit(Some(&text))).await?;
         for id in &ids {
-            current.pending.remove(id);
+            self.pending.remove(id);
         }
         if let Some(record) = record {
             current.recorded = record;
