@@ -303,29 +303,43 @@ pub(crate) async fn expire_leases(
 }
 
 /// [`crate::Store::expire_all`], `musterd admin expire-all`: every task that holds a claim,
-/// decided by [`decide_expire_all`], in one transaction.
+/// decided by [`decide_expire_all`], each in a transaction of its own.
+///
+/// One transaction per task, as the reaper's: one for all of them was one commit, one change
+/// set of `task`'s feed with every held task whole, which past the SDK's 64 MiB limit on a
+/// reply no reader of the feed could read (GitHub #459).
 pub(crate) async fn expire_all(
     store: &SurrealStore,
     now: Timestamp,
 ) -> StoreResult<Vec<ExpiredLease>> {
-    store
-        .write(|tx| async move {
+    let held: Vec<TaskId> = store
+        .read(|tx| async move {
             let result = async {
-                let by = Commit::system(SystemActor::Admin, now)?;
                 let mut res = tx.run(Stmt::new(HELD)).await?;
                 let rows: Vec<Json> = res.take(0)?;
-                let mut ended = Vec::new();
-                for row in rows {
-                    let task = load(&tx, &key_of(&row)?).await?.task;
-                    let decision = decide_expire_all(&task);
-                    ended.extend(expire(&tx, &by, &task, decision).await?);
-                }
-                Ok(ended)
+                rows.into_iter().map(|row| key_of(&row)).collect()
             }
             .await;
             (tx, result)
         })
-        .await
+        .await?;
+    let mut ended = Vec::new();
+    for id in &held {
+        let one = store
+            .write(|tx| async move {
+                let result = async {
+                    let by = Commit::system(SystemActor::Admin, now)?;
+                    let task = load(&tx, id).await?.task;
+                    let decision = decide_expire_all(&task);
+                    expire(&tx, &by, &task, decision).await
+                }
+                .await;
+                (tx, result)
+            })
+            .await?;
+        ended.extend(one);
+    }
+    Ok(ended)
 }
 
 // ---------------------------------------------------------------------------------------------
