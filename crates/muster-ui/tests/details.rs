@@ -426,25 +426,6 @@ fn a_worker_of_kind_human_is_not_a_person() {
 }
 
 #[test]
-fn a_persons_touch_before_any_orchestrator_act_may_be_the_orchestrators() {
-    let mut s = fixture("agent-detail");
-    let at = s.taken_at - SignedDuration::from_mins(20);
-    add_note(&mut s, "mus-88", "mac:human", at);
-    let t = agent(&s, "mac:r4-notifier").touch.unwrap();
-    // The orchestrator acted, under its own name, long before: the touch is yours.
-    assert!(!t.human_maybe_orchestrator);
-    // With no orchestrator act read (it isn't listed), it may be the orchestrator's.
-    let Some(muster_ui::snapshot::Answer::Answered(list)) = s.agents.as_mut() else {
-        panic!("the agents list")
-    };
-    list.agents.retain(|a| a.agent.name() != "alancruz-ad");
-    let t = agent(&s, "mac:r4-notifier").touch.unwrap();
-    assert!(t.human_maybe_orchestrator);
-    let page = text(&s, Focus::Agent("mac:r4-notifier".parse().unwrap()), 60);
-    assert!(page.contains("recorded as human's"), "{page}");
-}
-
-#[test]
 fn a_persons_note_cuts_the_run_it_falls_in() {
     let mut s = fixture("agent-detail");
     let before = agent(&s, "mac:r4-notifier").touch.unwrap();

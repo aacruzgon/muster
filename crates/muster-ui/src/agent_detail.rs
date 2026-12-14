@@ -13,11 +13,11 @@
 //!   nothing. An orchestrator is any other agent that acted on the task without holding it
 //!   and wasn't started by a launcher (the agents list shows no `launcher`): the API
 //!   doesn't record which agent orchestrates a worker, and an orchestrator runs under its
-//!   own session's name. Until it did, its calls were recorded as `human`'s, so a person's
-//!   touch from before the first orchestrator act Muster read may be the orchestrator's,
-//!   and the screen says so. The **tolerance** is the median, over its record's closed
-//!   tasks read in full, of each one's longest stretch, while a claim was held, without a
-//!   person's touch: learned from the lane's history, as DESIGN.md P10 asks.
+//!   own session's name. Two limits of what is recorded: a worker started without a
+//!   launcher reads as an orchestrator on a task it didn't hold, and an orchestrator that
+//!   ran as `human` reads as a person. The **tolerance** is the median, over its record's
+//!   closed tasks read in full, of each one's longest stretch, while a claim was held,
+//!   without a person's touch: learned from the lane's history, as DESIGN.md P10 asks.
 //! - **Track record**: the tasks held (now or last) by agents of its kind and model in its
 //!   role, over 30 days ([`crate::focus::record`]): closed done, released, expired, taken
 //!   back, and for work, the audits its closes were due. A close is audited when an audit
@@ -65,10 +65,6 @@ pub struct Touch {
     pub human: Option<Timestamp>,
     /// Since then, or since the claim began.
     pub since_human: SignedDuration,
-    /// That touch is from before the first orchestrator act Muster read, when the
-    /// orchestrator's calls may still have been recorded as `human`'s: it may be the
-    /// orchestrator's.
-    pub human_maybe_orchestrator: bool,
     /// The orchestrator that last acted on its task since the claim began, else the first
     /// responder when the agents list names one.
     pub orchestrator: Option<AgentId>,
@@ -236,31 +232,6 @@ pub fn is_orchestrator(s: &Snapshot, agent: &AgentId, holders: &[AgentId]) -> bo
         && focus::agent_view(s, agent).is_some_and(|v| v.launcher.is_none())
 }
 
-/// The first act of an orchestrator Muster read, on any task read in full: before it, the
-/// orchestrator's calls may have been recorded as `human`'s.
-fn first_orchestrator_act(s: &Snapshot) -> Option<Timestamp> {
-    let d = s.dossiers.as_ref()?;
-    d.details
-        .iter()
-        .flat_map(|t| {
-            let events = t.events.as_deref().unwrap_or_default();
-            let holders = crate::provenance::holders(&t.task, events);
-            let by_event: Vec<Timestamp> = events
-                .iter()
-                .filter(|e| actor(e).is_some_and(|a| is_orchestrator(s, a, &holders)))
-                .map(|e| e.at)
-                .collect();
-            let by_note = t
-                .notes
-                .iter()
-                .flatten()
-                .filter(|n| is_orchestrator(s, &n.author, &holders))
-                .map(|n| n.created_at);
-            by_event.into_iter().chain(by_note).collect::<Vec<_>>()
-        })
-        .min()
-}
-
 /// Who made `e`, when an agent did.
 fn actor(e: &HistoryView) -> Option<&AgentId> {
     match &e.actor {
@@ -302,15 +273,12 @@ fn touch(
     let orchestrated = last_touch(claimed_at, events, notes, |a| {
         is_orchestrator(s, a, holders)
     });
-    let human_maybe_orchestrator =
-        human.is_some_and(|h| first_orchestrator_act(s).is_none_or(|first| h < first));
     let since = |at: Option<Timestamp>| m.now.duration_since(at.unwrap_or(claimed_at));
     let orchestrated_at = orchestrated.as_ref().map(|(at, _)| *at);
     Touch {
         since_human: since(human),
         since_orchestrator: since(orchestrated_at),
         human,
-        human_maybe_orchestrator,
         orchestrator: orchestrated
             .map(|(_, a)| a)
             .or_else(|| AgentDetail::orchestrator(m)),

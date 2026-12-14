@@ -542,7 +542,7 @@ fn supervision(m: &Model<'_>, c: &mut Canvas, d: &AgentDetail, x: u16, y: u16, w
         &orchestrator_words(m, t),
     );
     let mut row = y + 5;
-    for line in markdown::wrap_plain(&who_words(t), w, 2) {
+    for line in markdown::wrap_plain(WHO, w, 2) {
         c.text_in(x, row, &line, w, Pen::new(Ink::Fg3));
         row += 1;
     }
@@ -560,18 +560,8 @@ fn orchestrator_words(m: &Model<'_>, t: &Touch) -> String {
     }
 }
 
-/// What the two bullets measure, and the doubt about a person's touch from before the
-/// orchestrator ran under its own name.
-fn who_words(t: &Touch) -> String {
-    let base = "you = an agent named human · orchestrator = a non-holder with no launcher";
-    if t.human_maybe_orchestrator {
-        format!(
-            "{base} · your last touch may be the orchestrator's: until it ran under its own name, its calls were recorded as human's"
-        )
-    } else {
-        base.to_owned()
-    }
-}
+/// What the two bullets measure.
+const WHO: &str = "you = an agent named human · orchestrator = a non-holder with no launcher";
 
 /// The tolerance in words.
 fn tolerance_words(t: &Touch) -> String {
@@ -808,7 +798,7 @@ fn narrow_rest(m: &Model<'_>, l: &mut Lines, d: &AgentDetail) {
                 ),
                 Pen::new(Ink::Fg2),
             );
-            l.text(who_words(t), Pen::new(Ink::Fg3));
+            l.text(WHO, Pen::new(Ink::Fg3));
         }
         None => l.text("it holds no claim", Pen::new(Ink::Fg3)),
     }
