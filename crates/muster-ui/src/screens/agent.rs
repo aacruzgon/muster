@@ -223,7 +223,12 @@ fn intent(m: &Model<'_>, c: &mut Canvas, d: &AgentDetail, x: u16, y: u16, w: u16
     row = plan(m, c, d, x, row, w, bottom);
     row += 1;
     let peek_rows = 4;
-    let n = d.notes.len().to_string();
+    // No count of notes that weren't read.
+    let n = if d.notes_read {
+        d.notes.len().to_string()
+    } else {
+        String::new()
+    };
     section(
         c,
         x,
@@ -236,8 +241,14 @@ fn intent(m: &Model<'_>, c: &mut Canvas, d: &AgentDetail, x: u16, y: u16, w: u16
         ],
     );
     row += 1;
-    if d.notes.is_empty() {
-        c.text_in(x, row, "none read", w, Pen::new(Ink::Fg3));
+    if let Some(said) = &d.notes_busy {
+        // Above the notes, so it is read before them.
+        for line in markdown::wrap_plain(said, w, 2) {
+            c.text_in(x, row, &line, w, Pen::new(Ink::Warn));
+            row += 1;
+        }
+    } else if d.notes.is_empty() {
+        c.text_in(x, row, no_notes(d), w, Pen::new(Ink::Fg3));
         row += 1;
     }
     for note in &d.notes {
@@ -308,11 +319,7 @@ fn plan(
     );
     let mut row = y + 1;
     let Some(p) = &d.plan else {
-        for line in markdown::wrap_plain(
-            "none posted: none of its notes has a task list (- [ ] a step)",
-            w,
-            2,
-        ) {
+        for line in markdown::wrap_plain(no_plan(d), w, 2) {
             c.text_in(x, row, &line, w, Pen::new(Ink::Fg3));
             row += 1;
         }
@@ -427,12 +434,17 @@ fn heartbeat(m: &Model<'_>, c: &mut Canvas, d: &AgentDetail, x: u16, y: u16, w: 
         .map(|n| ago(n.created_at))
         .filter(|a| *a <= span)
         .collect();
+    // A silence is only as long as the notes were read.
     let quiet_from = d
         .notes
         .first()
-        .map(|n| ago(n.created_at))
-        .or(claimed)
-        .filter(|a| *a >= crate::model::QUIET_AFTER.as_secs_f64() / 60.0);
+        .map(|n| n.created_at)
+        .or_else(|| t.claim.as_ref().map(|cl| cl.claimed_at))
+        .filter(|at| {
+            d.seen_until
+                .is_some_and(|until| until.duration_since(*at) >= crate::model::QUIET_AFTER)
+        })
+        .map(ago);
     c.text(x, y + 1, "notes", Pen::new(Ink::Fg2));
     c.mark(
         Rect::new(x + label, y + 1, w.saturating_sub(label), 2),
@@ -524,6 +536,10 @@ fn supervision(m: &Model<'_>, c: &mut Canvas, d: &AgentDetail, x: u16, y: u16, w
         not_yet(c, x, y + 1, w, "it holds no claim");
         return y + 2;
     };
+    if !d.full {
+        c.text_in(x, y + 1, UNSUPERVISED_UNREAD, w, Pen::new(Ink::Fg3));
+        return y + 2;
+    }
     let tolerance = t.tolerance.map(|(d, _)| d);
     bullet(
         c,
@@ -557,6 +573,29 @@ fn orchestrator_words(m: &Model<'_>, t: &Touch) -> String {
             format!(" · no orchestrator acted since the claim ({o} is the first responder)")
         }
         (None, _) => " · no orchestrator acted since the claim".to_owned(),
+    }
+}
+
+/// Why there are no bullets before the task is read in full: who touched it isn't known.
+const UNSUPERVISED_UNREAD: &str = "its events aren't read yet";
+
+/// What stands for no notes: none, or that they weren't read.
+const fn no_notes(d: &AgentDetail) -> &'static str {
+    if d.notes_read {
+        "none read"
+    } else {
+        "notes not read yet"
+    }
+}
+
+/// What stands for no plan: none among the notes, or that they weren't read.
+fn no_plan(d: &AgentDetail) -> &'static str {
+    if d.notes_read {
+        "none posted: none of its notes has a task list (- [ ] a step)"
+    } else if d.notes_busy.is_some() {
+        "plan not read (server busy)"
+    } else {
+        "plan not read yet"
     }
 }
 
@@ -769,6 +808,7 @@ fn narrow(m: &Model<'_>, c: &mut Canvas, d: &AgentDetail, scroll: u16) -> u16 {
                 Pen::new(Ink::Warn),
             );
         }
+        None if !d.notes_read => l.text(no_plan(d), Pen::new(Ink::Fg3)),
         None => l.text("none posted", Pen::new(Ink::Fg3)),
     }
     narrow_rest(m, &mut l, d);
@@ -781,6 +821,7 @@ fn narrow(m: &Model<'_>, c: &mut Canvas, d: &AgentDetail, scroll: u16) -> u16 {
 fn narrow_rest(m: &Model<'_>, l: &mut Lines, d: &AgentDetail) {
     l.title("SUPERVISION", "without you");
     match &d.touch {
+        Some(_) if !d.full => l.text(UNSUPERVISED_UNREAD, Pen::new(Ink::Fg3)),
         Some(t) => {
             l.text(
                 format!(
@@ -818,6 +859,11 @@ fn narrow_rest(m: &Model<'_>, l: &mut Lines, d: &AgentDetail) {
     }
     l.text(record_foot(&d.record), Pen::new(Ink::Fg3));
     l.title("NOTES", "newest first");
+    if let Some(said) = &d.notes_busy {
+        l.text(said.clone(), Pen::new(Ink::Warn));
+    } else if d.notes.is_empty() {
+        l.text(no_notes(d), Pen::new(Ink::Fg3));
+    }
     for n in &d.notes {
         l.add(&[
             (format!("{} ", m.clock(n.created_at)), Pen::new(Ink::Fg3)),
@@ -829,9 +875,13 @@ fn narrow_rest(m: &Model<'_>, l: &mut Lines, d: &AgentDetail) {
     if let Some(t) = d.task.as_ref().and_then(|t| t.claim.as_ref()) {
         l.text(
             format!(
-                "claimed {} · {} notes",
+                "claimed {} · {}",
                 m.clock(t.claimed_at),
-                d.notes.len()
+                if d.notes_read {
+                    format!("{} notes", d.notes.len())
+                } else {
+                    "notes not read".to_owned()
+                }
             ),
             Pen::new(Ink::Fg2),
         );

@@ -39,7 +39,7 @@ fn the_model_finds_who_waits_on_the_human_and_who_needs_a_look() {
     let ids: Vec<String> = m.needs_you.iter().map(|n| n.id.to_string()).collect();
     // Both hold two tasks; the older block comes first.
     assert_eq!(ids, ["uwb-142", "mus-61"]);
-    assert_eq!(m.needs_you[0].holding.len(), 2);
+    assert_eq!(m.needs_you[0].holding.as_ref().map(Vec::len), Some(2));
     assert_eq!(m.strips.len(), 7);
     assert_eq!(m.strips[0].attention, Attention::LeaseEnding);
     assert_eq!(m.strips[0].task.to_string(), "uwb-151");
