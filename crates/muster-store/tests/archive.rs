@@ -542,6 +542,119 @@ async fn seed_large_event(server: &ScratchServer, id: &str, second: u32, megabyt
     server.sql(&sql).await.unwrap();
 }
 
+fn body_len(event: &HistoryEntry) -> usize {
+    event.after.as_ref().unwrap()["body"]
+        .as_str()
+        .unwrap()
+        .len()
+}
+
+/// An event over the batch's 8 MiB budget goes alone, up to what one reply can carry: the
+/// archive takes each and moves on, and never answers an empty batch with more left.
+#[test]
+fn a_large_event_is_archived_in_a_batch_of_its_own() {
+    run(|| async {
+        let Some((server, _proxy, store)) = proxied_store().await else {
+            return;
+        };
+        let sizes = [18, 40, 58];
+        for (second, megabytes) in (0..).zip(sizes) {
+            seed_large_event(&server, &format!("big{megabytes}"), second, megabytes).await;
+        }
+        seed_large_event(&server, "small", 3, 1).await;
+
+        let now = Timestamp::now();
+        for megabytes in sizes {
+            let page = store.archivable_events(now, limit(1000)).await.unwrap();
+            let got: Vec<&str> = page.events.iter().map(|e| e.id.as_str()).collect();
+            assert_eq!(got, [format!("big{megabytes}")]);
+            assert!(page.has_more, "{megabytes}");
+            assert_eq!(body_len(&page.events[0]), megabytes * 1_000_000);
+            let deleted = store
+                .delete_archived_events(now, &ids(&page.events))
+                .await
+                .unwrap();
+            assert_eq!(deleted, 1);
+        }
+        let last = all_archivable(&store, now).await;
+        assert_eq!(ids(&last.events), [EventId::new("small").unwrap()]);
+    });
+}
+
+/// An event no reply can carry is refused by name, after the events before it are taken; the
+/// operator reads it over SurrealDB's HTTP API and deletes it by its id.
+#[test]
+fn an_event_too_large_to_read_is_refused_by_name() {
+    run(|| async {
+        let Some((server, _proxy, store)) = proxied_store().await else {
+            return;
+        };
+        seed_large_event(&server, "first", 0, 1).await;
+        seed_large_event(&server, "huge", 1, 70).await;
+        seed_large_event(&server, "last", 2, 1).await;
+
+        let now = Timestamp::now();
+        let page = store.archivable_events(now, limit(1000)).await.unwrap();
+        assert_eq!(ids(&page.events), [EventId::new("first").unwrap()]);
+        assert!(page.has_more);
+        let _ = store
+            .delete_archived_events(now, &ids(&page.events))
+            .await
+            .unwrap();
+
+        let huge = EventId::new("huge").unwrap();
+        let err = store.archivable_events(now, limit(1000)).await.unwrap_err();
+        match &err {
+            StoreError::EventTooLarge { id, bytes } => {
+                assert_eq!(id, &huge);
+                assert!(*bytes > 70_000_000, "{bytes}");
+            }
+            other => panic!("not too large: {other:?}"),
+        }
+        assert_eq!(err.exit_code(), ExitCode::Internal);
+        assert!(err.to_string().contains("event huge "), "{err}");
+
+        let read = server.sql("SELECT * FROM event:huge").await.unwrap();
+        assert_eq!(
+            read[0][0]["after"]["body"].as_str().unwrap().len(),
+            70_000_000
+        );
+        assert_eq!(
+            store
+                .delete_archived_events(now, core::slice::from_ref(&huge))
+                .await
+                .unwrap(),
+            1
+        );
+        let left = all_archivable(&store, now).await;
+        assert_eq!(ids(&left.events), [EventId::new("last").unwrap()]);
+    });
+}
+
+/// A limit above the batch's 1000 events is capped there.
+#[test]
+fn the_archive_takes_at_most_1000_events_in_a_batch() {
+    run(|| async {
+        let Some((server, _proxy, store)) = proxied_store().await else {
+            return;
+        };
+        server
+            .sql(
+                "FOR $n IN 0..1001 { CREATE event SET actor = 'admin', machine = 'musterd', \
+                 verb = 'expired', at = d'2020-01-01T00:00:00Z' RETURN NONE; };",
+            )
+            .await
+            .unwrap();
+
+        let page = store
+            .archivable_events(Timestamp::now(), limit(5000))
+            .await
+            .unwrap();
+        assert_eq!(page.events.len(), 1000);
+        assert!(page.has_more);
+    });
+}
+
 /// The delete answers no whole events: a list of ids written by hand, unlike a selected
 /// batch, can name more than one reply holds.
 #[test]

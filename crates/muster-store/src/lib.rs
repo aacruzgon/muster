@@ -825,6 +825,19 @@ pub enum StoreError {
          ahead, and less than a minute behind"
     )]
     ArchiveClock,
+    /// The oldest archivable event is too large for one reply from the database, so the
+    /// archive can't move past it; a person saves it and deletes it by its id (exit 9;
+    /// docs/backup-and-recovery.md, "Event retention").
+    #[error(
+        "event {id} is too large to read in one reply (about {bytes} bytes): the archive can't \
+         move past it; see \"Event retention\" in docs/backup-and-recovery.md"
+    )]
+    EventTooLarge {
+        /// The event.
+        id: EventId,
+        /// Its estimated size in a reply.
+        bytes: u64,
+    },
     /// The inbox's advance named a number no notice has had yet, at or beyond
     /// `counter:notices` ([`Store::mark_inbox_read`]).
     #[error("notice {0} hasn't been written yet")]
@@ -857,6 +870,7 @@ impl StoreError {
             | Self::NotReady(NotReady::Inconsistent)
             | Self::ArchiveMarkerLeft
             | Self::ArchiveClock
+            | Self::EventTooLarge { .. }
             | Self::Notice(_) => ExitCode::Internal,
             Self::Rule(_)
             | Self::NotReady(_)
@@ -1284,8 +1298,9 @@ pub trait Store: Send + Sync {
     /// [`event_archive_cutoff`]`(now)`, `now` being `musterd`'s clock, by `at`, then id,
     /// leaving out every task's newest event (its highest `(task_rev, task_seq)`) and its
     /// newest that records its status ([`muster_core::EventVerb::records_status`]), whatever
-    /// their age. The SurrealDB store can return fewer events to bound its reply size.
-    /// The selection reads one snapshot.
+    /// their age. The SurrealDB store answers at most 1000 events, and fewer to bound its
+    /// reply's size, but never none while one remains: one too large for any reply is
+    /// [`StoreError::EventTooLarge`]. One read-only snapshot; it changes nothing.
     fn archivable_events(
         &self,
         now: Timestamp,

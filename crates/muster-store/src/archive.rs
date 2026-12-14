@@ -33,15 +33,17 @@ const CUTOFF: Param = Param::new("cutoff");
 const IDS: Param = Param::new("ids");
 const LIMIT: Param = Param::new("limit");
 
-/// The archive job's batch size. Larger limits still get a bounded list of candidate ids.
+/// The most events one batch takes, whatever larger limit was asked for.
 const SELECT_BATCH: u32 = 1000;
 /// Size only a few candidates at a time, since sizing reads both snapshots whole.
 const SIZE_BATCH: usize = 16;
-/// Leave room below the SDK's 64 MiB message limit, including for the CBOR envelope and
-/// the extra tags the SDK's CBOR variant can use for typed numbers.
+// Both budgets are under the SDK's 64 MiB message limit. Once `ConnectOptions::max_reply`
+// is here (pull request #462), derive them from it, so that they follow the connection's.
+/// The budget for a batch: far under the limit.
 const PAGE_BYTES: u64 = 8 << 20;
-/// Let a single large event fill a page of its own, while still leaving wire headroom.
-const SINGLE_EVENT_BYTES: u64 = 16 << 20;
+/// The largest event, which goes in a batch of its own: the limit less headroom for the CBOR
+/// envelope and the extra tags the SDK's CBOR variant can use for typed numbers.
+const SINGLE_EVENT_BYTES: u64 = 60 << 20;
 /// Covers the columns outside the snapshots, including the projected event and task keys.
 const ROW_OVERHEAD: u64 = 1024;
 
@@ -108,21 +110,13 @@ const CANDIDATES: &str = concat!(
 );
 
 /// The two snapshots account for most of each row's size on the SDK's CBOR connection.
-const SIZES: &str = "SELECT id, at, bytes::len(encoding::cbor::encode([before, after])) AS size \
-     FROM $ids ORDER BY at, id";
+const SIZES: &str = "SELECT id, record::id(id) AS key, at, \
+     bytes::len(encoding::cbor::encode([before, after])) AS size FROM $ids ORDER BY at, id";
 
 /// Only the whole rows that fit the reply budget, in the candidates' order.
 const SELECT: &str = "SELECT *, record::id(id) AS key, \
      IF task != NONE { record::id(task) } ELSE { NONE } AS task_key \
      FROM $ids ORDER BY at, id";
-
-#[derive(Debug, thiserror::Error)]
-#[error(
-    "the oldest archivable event is about {bytes} bytes, above the {SINGLE_EVENT_BYTES}-byte reply budget"
-)]
-struct EventTooLarge {
-    bytes: u64,
-}
 
 /// The first of `$ids` the archive may not delete: one no older than the cut-off, or its
 /// task's newest event or newest status-recording event. An id no longer there isn't
@@ -244,14 +238,16 @@ async fn sized_prefix(tx: &Tx, ids: &[RecordId]) -> Result<usize, Fail> {
     for batch in ids.chunks(SIZE_BATCH) {
         let mut res = tx.run(Stmt::new(SIZES).bind(IDS, batch.to_vec())).await?;
         let sizes: Vec<u64> = res.take((0, "size"))?;
-        for size in sizes {
+        let keys: Vec<String> = res.take((0, "key"))?;
+        for (size, key) in sizes.into_iter().zip(keys) {
             let bytes = size.saturating_add(ROW_OVERHEAD);
             let next = used.saturating_add(bytes);
             if keep != 0 && next > PAGE_BYTES {
                 return Ok(keep);
             }
             if bytes > SINGLE_EVENT_BYTES {
-                return Err(StoreError::Unavailable(Box::new(EventTooLarge { bytes })).into());
+                let id = EventId::new(key).map_err(|_| BadRecord::Key("event"))?;
+                return Err(StoreError::EventTooLarge { id, bytes }.into());
             }
             used = next;
             keep += 1;
