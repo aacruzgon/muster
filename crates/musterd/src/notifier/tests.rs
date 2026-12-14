@@ -913,6 +913,27 @@ async fn a_deferral_that_ends_makes_its_task_ready() {
 
 // ---- The ready scan at a start with no cursor ---------------------------------------
 
+/// The notifier reads and writes through its own store, never the requests': `musterd serve`
+/// gives it a connection of its own, so a reply too large for the SDK, which resets the
+/// connection it came on, can't fail the requests' calls (GitHub #459).
+#[tokio::test]
+async fn the_notifier_works_through_its_own_store() {
+    let mut fx = Fx::new().await;
+    let ready = fx.task().await;
+    fx.watch("mac:uwb", Some("uwb"), &[NoticeKind::Ready]).await;
+    // The requests' store holds nothing: a notifier that read it would announce nothing.
+    let requests = Arc::new(Hooked::new(Arc::new(MemStore::new(fx.clock.clone()))));
+    let now = fx.clock.clone();
+    fx.state = AppState::new(requests, config())
+        .with_clock(Arc::new(move || now.now()))
+        .with_notifier_store(Arc::clone(&fx.store));
+    fx.state.notices().set_cursor_path(fx.cursor_path());
+    fx.start();
+    let told = fx.settle("mac:uwb", 1).await;
+    let tasks: Vec<_> = told.iter().filter_map(|n| n.task.clone()).collect();
+    assert_eq!(tasks, vec![ready]);
+}
+
 /// A `ready` for each `open` task that is ready, and none for an epic, a blocked or claimed
 /// task, a deferred task or one with a deferred parent, or a task with an open blocker; none
 /// to a subscription without `ready` or for another project. The counter is raised to the

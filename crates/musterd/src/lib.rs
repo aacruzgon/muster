@@ -180,7 +180,7 @@ async fn serve_command(config_path: &std::path::Path) -> anyhow::Result<ExitCode
         }
     };
     let store = tokio::select! {
-        opened = start_store(options, Backoff::DEFAULT) => opened,
+        opened = start_store(options.clone(), Backoff::DEFAULT) => opened,
         never = admin.serve_starting() => match never {},
         () = shutdown_signal() => {
             tracing::info!("stopped while waiting for SurrealDB");
@@ -201,9 +201,36 @@ async fn serve_command(config_path: &std::path::Path) -> anyhow::Result<ExitCode
             return Ok(ExitCode::from(error.exit_code()));
         }
     };
+    // The notifier's connection, apart from the one the requests share: the SDK answers a
+    // reply past its limit by resetting the connection it came on, failing every call in
+    // flight there, so the notifier's reads, which grow with the data, can't fail requests
+    // (GitHub #459). The schema was checked on the first.
+    let notifier_store = tokio::select! {
+        opened = open_store(options, Backoff::DEFAULT) => opened,
+        never = admin.serve_starting() => match never {},
+        () = shutdown_signal() => {
+            tracing::info!("stopped while waiting for SurrealDB");
+            return Ok(ExitCode::SUCCESS);
+        }
+    };
+    let notifier_store = match notifier_store {
+        Ok(store) => store,
+        Err(error) => {
+            log_startup_failure(&error);
+            return Ok(ExitCode::from(error.exit_code()));
+        }
+    };
     // Once serving, a store call that times out fails its request with exit 6 and is tried
     // again by the reaper's and the cleanup's next pass; it never stops the server.
-    serve_with_admin_socket(Arc::new(store), config, auth::local_whois(), tokens, admin).await?;
+    serve_with_admin_socket(
+        Arc::new(store),
+        Arc::new(notifier_store),
+        config,
+        auth::local_whois(),
+        tokens,
+        admin,
+    )
+    .await?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -597,6 +624,7 @@ pub type Clock = Arc<dyn Fn() -> Timestamp + Send + Sync>;
 /// What every handler shares: the store, the configuration, the clock and the vitals.
 pub struct AppState<S> {
     store: Arc<S>,
+    notifier_store: Arc<S>,
     config: Arc<Config>,
     clock: Clock,
     vitals: Arc<Vitals>,
@@ -612,6 +640,7 @@ impl<S> Clone for AppState<S> {
     fn clone(&self) -> Self {
         Self {
             store: Arc::clone(&self.store),
+            notifier_store: Arc::clone(&self.notifier_store),
             config: Arc::clone(&self.config),
             clock: Arc::clone(&self.clock),
             vitals: Arc::clone(&self.vitals),
@@ -638,6 +667,7 @@ impl<S> AppState<S> {
     /// State over a store, with the system clock.
     pub fn new(store: Arc<S>, config: Config) -> Self {
         Self {
+            notifier_store: Arc::clone(&store),
             store,
             config: Arc::new(config),
             clock: Arc::new(Timestamp::now),
@@ -649,6 +679,15 @@ impl<S> AppState<S> {
             searches: Arc::default(),
             stopping: Arc::new(tokio::sync::watch::Sender::new(false)),
         }
+    }
+
+    /// The same state with the notifier on `store`: in `musterd serve`, a connection of its
+    /// own, so that a reply too large for the SDK, which resets the connection it came on and
+    /// fails every call in flight there, can't fail the requests' calls (GitHub #459).
+    #[must_use]
+    pub fn with_notifier_store(mut self, store: Arc<S>) -> Self {
+        self.notifier_store = store;
+        self
     }
 
     /// The same state with another clock, for tests that need a time they control.
@@ -672,6 +711,12 @@ impl<S> AppState<S> {
     /// The store.
     pub fn store(&self) -> &S {
         &self.store
+    }
+
+    /// The store the notifier reads and writes through: [`AppState::store`] unless
+    /// [`AppState::with_notifier_store`] gave it another.
+    pub fn notifier_store(&self) -> &S {
+        &self.notifier_store
     }
 
     /// The configuration.
@@ -816,7 +861,7 @@ where
 }
 
 /// Like [`serve_with_store`], using an [`admin::AdminSocket`] already bound before the
-/// store connected. While startup preparation sets the cautious clock state and reads the
+/// store connected, with the notifier on `notifier_store` ([`AppState::with_notifier_store`]). While startup preparation sets the cautious clock state and reads the
 /// initial schema version, the socket keeps answering `"starting"`; once ready, it serves
 /// full requests on the same listener with no gap.
 ///
@@ -824,6 +869,7 @@ where
 /// When the address can't be bound, the server fails, or a background task fails or stops.
 pub async fn serve_with_admin_socket<S, W>(
     store: Arc<S>,
+    notifier_store: Arc<S>,
     config: Config,
     whois: W,
     tokens: MachineTokens,
@@ -834,7 +880,7 @@ where
     W: WhoIs + 'static,
 {
     let auth = Arc::new(Auth::for_config(whois, &config, Arc::new(tokens)));
-    let state = AppState::new(store, config);
+    let state = AppState::new(store, config).with_notifier_store(notifier_store);
     tokio::select! {
         () = prepare_to_serve(&state) => {}
         never = admin.serve_starting() => match never {},
