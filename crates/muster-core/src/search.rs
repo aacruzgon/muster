@@ -23,6 +23,13 @@ use serde::{Deserialize, Serialize};
 /// index them, so there would be nothing to look for. A stopword among other words is kept as
 /// given, and the store drops it: `restart the relay` searches for `restart` and `relay`.
 ///
+/// Text longer than [`MAX_SEARCH_BYTES`], or with more than [`MAX_SEARCH_WORDS`] words, is
+/// refused as well ([`SearchTextError::TooLong`], [`SearchTextError::TooManyWords`]): each
+/// word is a term the index looks up and scores in every task that has it, so a query's cost
+/// grows with its words, and one of 15,176 words (60 KB) took `musterd` to 473 MiB (the
+/// audit of #456). A word here is cut as the analyzer cuts its terms: at every character that
+/// is neither a letter nor a digit, and where letters meet digits, so `IPv6` is two.
+///
 /// ```
 /// use muster_core::{SearchText, SearchTextError};
 ///
@@ -48,6 +55,39 @@ pub enum SearchTextError {
     /// Every word of the text is a stopword ([`STOPWORDS`]), which search ignores.
     #[error("search text has only words that search ignores, such as \"the\", \"a\" or \"in\"")]
     OnlyStopwords,
+    /// The text is longer than [`MAX_SEARCH_BYTES`].
+    #[error("search text is longer than {MAX_SEARCH_BYTES} bytes")]
+    TooLong,
+    /// The text has more than [`MAX_SEARCH_WORDS`] words.
+    #[error("search text has more than {MAX_SEARCH_WORDS} words: search for fewer")]
+    TooManyWords,
+}
+
+/// The most bytes search text may hold (GitHub #455).
+pub const MAX_SEARCH_BYTES: usize = 4096;
+
+/// The most words search text may hold, cut as the analyzer cuts its terms (GitHub #455).
+pub const MAX_SEARCH_WORDS: usize = 64;
+
+/// How many words `text` holds, cut as the analyzer cuts terms: at every character that is
+/// neither a letter nor a digit, and where letters meet digits.
+fn word_count(text: &str) -> usize {
+    let mut count = 0;
+    let mut last = None;
+    for c in text.chars() {
+        let class = if c.is_alphabetic() {
+            Some(true)
+        } else if c.is_numeric() {
+            Some(false)
+        } else {
+            None
+        };
+        if class.is_some() && class != last {
+            count += 1;
+        }
+        last = class;
+    }
+    count
 }
 
 /// The words full-text search ignores: English function words that are in nearly every task
@@ -94,12 +134,19 @@ impl SearchText {
     ///
     /// # Errors
     /// When the text is empty or only whitespace ([`SearchTextError::Blank`]), has no
-    /// letter or digit in it ([`SearchTextError::NoWord`]), or has only stopwords
-    /// ([`SearchTextError::OnlyStopwords`]).
+    /// letter or digit in it ([`SearchTextError::NoWord`]), has only stopwords
+    /// ([`SearchTextError::OnlyStopwords`]), or is too long ([`SearchTextError::TooLong`],
+    /// [`SearchTextError::TooManyWords`]).
     pub fn new(s: impl Into<String>) -> Result<Self, SearchTextError> {
         let s = s.into();
+        if s.len() > MAX_SEARCH_BYTES {
+            return Err(SearchTextError::TooLong);
+        }
         if s.trim().is_empty() {
             return Err(SearchTextError::Blank);
+        }
+        if word_count(&s) > MAX_SEARCH_WORDS {
+            return Err(SearchTextError::TooManyWords);
         }
         if !s.chars().any(char::is_alphanumeric) {
             return Err(SearchTextError::NoWord);
@@ -212,6 +259,31 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn text_past_the_caps_is_refused() {
+        let words = |n: usize| vec!["relay"; n].join(" ");
+        assert!(SearchText::new(words(MAX_SEARCH_WORDS)).is_ok());
+        assert_eq!(
+            SearchText::new(words(MAX_SEARCH_WORDS + 1)),
+            Err(SearchTextError::TooManyWords)
+        );
+        // Letters meeting digits are two words, as the analyzer cuts them.
+        let mixed = "a1".repeat(MAX_SEARCH_WORDS / 2);
+        assert!(SearchText::new(mixed.as_str()).is_ok());
+        assert_eq!(
+            SearchText::new(format!("{mixed}a")),
+            Err(SearchTextError::TooManyWords)
+        );
+        assert_eq!(word_count("IPv6 p0, the1 caf\u{e9}"), 7);
+        let long = "x".repeat(MAX_SEARCH_BYTES);
+        assert!(SearchText::new(long.as_str()).is_ok());
+        assert_eq!(
+            SearchText::new(format!("{long}x")),
+            Err(SearchTextError::TooLong)
+        );
+        assert!(serde_json::from_value::<SearchText>(words(65).into()).is_err());
     }
 
     #[test]
