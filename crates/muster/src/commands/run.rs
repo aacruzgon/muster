@@ -4,8 +4,9 @@
 //!
 //! A command may close or block its own task, as any holder may. Its token is then dead, so
 //! the next renewal, or the write that would record the exit, gets "lease lost". That one
-//! case is told apart from a task somebody took (`finished_by_command`): the command is
-//! left running, nothing more is written, and its exit status is the answer.
+//! case is told apart from a task somebody took (`who_ended`): the command is left running,
+//! nothing more is written, and its exit status is the answer. A history that the server is
+//! too busy to read tells neither: it is asked again, and never taken for a lost lease.
 //!
 //! The command is a child in this process's own process group, with its terminal, so the
 //! terminal's Ctrl-C and Ctrl-\ reach it directly: `SIGINT` and `SIGQUIT` are caught here
@@ -86,6 +87,13 @@ const LOOK_EVERY: Duration = Duration::from_secs(1);
 /// one byte as six.
 const MAX_REPORT: usize = 512 * 1024;
 
+/// How many times the task's history is read while `musterd` answers busy, [`BUSY_PAUSE`]
+/// apart: its pages wait a second for a turn (GitHub #464), so about ten seconds in all.
+const HISTORY_TRIES: u32 = 5;
+
+/// The pause before a busy history is read again: the busy answer's `Retry-After`.
+const BUSY_PAUSE: Duration = Duration::from_secs(1);
+
 /// What `muster run` fails with besides a request.
 #[derive(Debug, thiserror::Error)]
 enum RunError {
@@ -118,6 +126,13 @@ enum RunError {
     /// The command can't be waited for.
     #[error("can't wait for the command")]
     Wait(#[source] io::Error),
+    /// The claim is over, and the history that says who ended it stayed busy.
+    #[error(
+        "the claim on {task} is over, and the server was too busy to read its history and \
+         tell whether `{program}` closed or blocked it itself: look with \
+         `muster show {task} --events`"
+    )]
+    HistoryBusy { task: TaskId, program: String },
 }
 
 impl RunError {
@@ -293,9 +308,21 @@ fn launch(mut ctx: Context, args: &RunArgs) -> Result<Done, CliError> {
             Ok(Done::of(ended))
         }
         // The command may have closed or blocked its task since the last renewal.
-        Err(e) if e.exit_code() == ExitCode::LeaseLost && finished_by_command(&ctx, &claimed) => {
-            Ok(left_as_it_is(&claimed.task, ended, &program))
-        }
+        Err(e) if e.exit_code() == ExitCode::LeaseLost => match who_ended(&ctx, &claimed) {
+            Ender::Command => Ok(left_as_it_is(&claimed.task, ended, &program)),
+            Ender::Other => {
+                report.keep_if_written();
+                Err(e)
+            }
+            Ender::Unknown => {
+                report.keep_if_written();
+                let task = claimed.task.clone();
+                Err(CliError::command(
+                    ExitCode::Busy,
+                    RunError::HistoryBusy { task, program },
+                ))
+            }
+        },
         Err(e) => {
             report.keep_if_written();
             Err(e)
@@ -346,17 +373,39 @@ fn left_as_it_is(task: &TaskId, ended: Ended, program: &str) -> Done {
     Done::of(ended)
 }
 
-/// Whether the command closed or blocked its task with the claim this run gave it: the
-/// task's last `closed` or `blocked` event is this agent's, and it ended the claim of this
-/// epoch. `--force` by another agent, a release and an expiry aren't, and neither is a
-/// history that can't be read: the lease then counts as lost.
-fn finished_by_command(ctx: &Context, claimed: &ClaimResponse) -> bool {
+/// Who ended the claim this run made, as the task's history says.
+enum Ender {
+    /// The command: the task's last `closed` or `blocked` event is this agent's, and it
+    /// ended the claim of this epoch.
+    Command,
+    /// Anyone or anything else: `--force` by another agent, a release, an expiry, or a
+    /// history that can't be read.
+    Other,
+    /// Unknown: `musterd` was too busy to read the history every time it was asked.
+    Unknown,
+}
+
+/// Reads the task's history to say who ended the claim. A busy answer is no answer: it is
+/// read again [`BUSY_PAUSE`] later, up to [`HISTORY_TRIES`] times. Any other failure counts
+/// as [`Ender::Other`], a lost lease.
+fn who_ended(ctx: &Context, claimed: &ClaimResponse) -> Ender {
+    let mut tries = HISTORY_TRIES;
     // Every page: the last `closed` or `blocked` event is in the newest.
-    let Ok(detail) = ctx.client.task_detail(&claimed.task, false, true) else {
-        return false;
+    let detail = loop {
+        match ctx.client.task_detail(&claimed.task, false, true) {
+            Ok(detail) => break detail,
+            Err(e) if e.exit_code() == ExitCode::Busy => {
+                tries -= 1;
+                if tries == 0 {
+                    return Ender::Unknown;
+                }
+                thread::sleep(BUSY_PAUSE);
+            }
+            Err(_) => return Ender::Other,
+        }
     };
     let me = ActorView::Agent(ctx.agent().clone());
-    detail
+    let mine = detail
         .events
         .unwrap_or_default()
         .iter()
@@ -366,7 +415,8 @@ fn finished_by_command(ctx: &Context, claimed: &ClaimResponse) -> bool {
             let epoch = e.before.as_ref().and_then(|b| b.pointer("/claim/epoch"));
             e.actor == me
                 && epoch.and_then(serde_json::Value::as_u64) == Some(claimed.epoch.get().into())
-        })
+        });
+    if mine { Ender::Command } else { Ender::Other }
 }
 
 /// One line on stderr. A terminal that has gone away is no reason to stop.
@@ -583,10 +633,11 @@ fn keep_renewing(
         };
         match e.exit_code() {
             ExitCode::LeaseLost => {
-                let event = if finished_by_command(ctx, claimed) {
-                    Event::Finished
-                } else {
-                    Event::Lost(e)
+                let event = match who_ended(ctx, claimed) {
+                    Ender::Command => Event::Finished,
+                    Ender::Other => Event::Lost(e),
+                    // No reason to stop the command: the next renewal looks again.
+                    Ender::Unknown => continue,
                 };
                 // The main thread may have stopped listening: the command has exited,
                 // and recording that gets the same answer.
