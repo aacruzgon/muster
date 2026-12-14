@@ -8,6 +8,7 @@ mod commit;
 mod export;
 mod feed;
 mod graph;
+mod index_text;
 mod lifecycle;
 mod machine;
 mod meta;
@@ -44,7 +45,7 @@ use muster_core::{
     InvariantViolation, Lease, LeaseLost, Link, MachineReading, MachineSample, NewNotice, NotReady,
     Note, NoteKind, Notice, NoticeNumber, NoticeShape, Outcome, Priority, Project, ProjectKey,
     ProjectName, PushTarget, RenewMode, Repeat, RepoMatch, RuleViolation, SearchField, SearchText,
-    Status, Subscription, Task, TaskId, TaskKind, Title, Versionstamp,
+    Status, Subscription, Task, TaskId, TaskKind, TaskNumber, TaskText, Title, Versionstamp,
 };
 use serde::{Deserialize, Serialize};
 
@@ -424,6 +425,29 @@ impl TaskPage {
         tasks.truncate(keep);
         Self { tasks, more }
     }
+}
+
+/// The most tasks one page of [`Store::index_texts`] holds.
+pub const INDEX_PAGE: NonZeroU32 = NonZeroU32::new(200).expect("not zero");
+
+/// A task's text for the search index, from its notes newest first: as many as
+/// [`TaskText::add_older_note`] keeps.
+pub fn task_text<'a>(task: &Task, newest_first: impl IntoIterator<Item = &'a str>) -> TaskText {
+    let mut text = TaskText::new(task.id.clone(), task.title.as_str(), task.body.clone());
+    for note in newest_first {
+        if !text.add_older_note(note) {
+            break;
+        }
+    }
+    text
+}
+
+/// The bytes of a task's text the index holds: its title's, its body's and its notes'.
+pub fn text_bytes(text: &TaskText) -> u64 {
+    [text.title.len(), text.body.len(), text.notes().len()]
+        .into_iter()
+        .map(|n| u64::try_from(n).unwrap_or(u64::MAX))
+        .fold(0, u64::saturating_add)
 }
 
 /// How many of the leading items of a page with these sizes fit in `bytes`: each item whose
@@ -1137,6 +1161,69 @@ pub trait Store: Send + Sync {
             Ok(lens)
         }
     }
+    /// Each task's text as the search index holds it ([`TaskText`], docs/search-index.md): its
+    /// title, its body and its newest notes up to [`muster_core::NOTES_BYTES`], for each of
+    /// `ids` that exists, in that order, from one snapshot; a task that doesn't exist is left
+    /// out. `musterd`'s indexer reads a task again after each write to it.
+    fn task_texts(
+        &self,
+        ids: &[TaskId],
+    ) -> impl Future<Output = StoreResult<Vec<TaskText>>> + Send {
+        async move {
+            let mut texts = Vec::with_capacity(ids.len());
+            for id in ids {
+                let task = match self.task(id).await {
+                    Ok(task) => task,
+                    Err(StoreError::NotFound(Missing::Task(_))) => continue,
+                    Err(e) => return Err(e),
+                };
+                let notes = self.notes(id).await?;
+                texts.push(task_text(
+                    &task,
+                    notes.iter().rev().map(|n| n.body.as_str()),
+                ));
+            }
+            Ok(texts)
+        }
+    }
+
+    /// A page of one project's tasks' text, as [`Store::task_texts`] reads each, to build the
+    /// search index from: the tasks numbered after `after` (from the project's first when
+    /// absent), in number order, each once, as many as fit in `bytes` of text (title, body
+    /// and the notes kept, as [`within_bytes`] fits them, so at least one), and at most
+    /// [`INDEX_PAGE`]; none once no task is left. A store may count characters for bytes. An
+    /// unknown project is [`Missing::Project`].
+    fn index_texts(
+        &self,
+        project: &ProjectKey,
+        after: Option<TaskNumber>,
+        bytes: NonZeroU64,
+    ) -> impl Future<Output = StoreResult<Vec<TaskText>>> + Send {
+        async move {
+            let filter = TaskFilter {
+                project: Some(project.clone()),
+                after: after.map(|number| TaskId {
+                    project: project.clone(),
+                    number,
+                }),
+                limit: Some(INDEX_PAGE),
+                ..TaskFilter::default()
+            };
+            let mut texts = Vec::new();
+            let mut total = 0_u64;
+            for task in self.tasks(&filter).await? {
+                if total >= bytes.get() {
+                    break;
+                }
+                let notes = self.notes(&task.id).await?;
+                let text = task_text(&task, notes.iter().rev().map(|n| n.body.as_str()));
+                total = total.saturating_add(text_bytes(&text));
+                texts.push(text);
+            }
+            Ok(texts)
+        }
+    }
+
     /// Full-text search over titles, bodies and notes, one hit per task. A task is a
     /// hit only when **every word** of `text` appears somewhere in it: in its title,
     /// its body or one of its notes, in any combination, so a task titled "Relay

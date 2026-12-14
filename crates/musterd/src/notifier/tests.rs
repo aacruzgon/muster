@@ -70,6 +70,13 @@ pub(crate) struct Hooked {
     hidden_for: Mutex<SignedDuration>,
     /// The paging each read of the feed was given, by its address, in order.
     pub(crate) pagings: Mutex<Vec<usize>>,
+    /// While set, every read of the feed returns no change set, as one made before any commit
+    /// would: a test makes several commits and lets the next read find them all at once.
+    pub(crate) feed_paused: std::sync::atomic::AtomicBool,
+    /// When set, the read after the next full page of the feed fails, once.
+    pub(crate) fail_after_full: std::sync::atomic::AtomicBool,
+    /// Whether the read in progress is the one after a full page that must fail.
+    fail_next: std::sync::atomic::AtomicBool,
 }
 
 /// A read of the feed, with the change sets it returned, or a write of notices.
@@ -107,6 +114,9 @@ impl Hooked {
             passed_hidden: std::sync::atomic::AtomicBool::new(false),
             hidden_for: Mutex::new(SignedDuration::ZERO),
             pagings: Mutex::new(Vec::new()),
+            feed_paused: std::sync::atomic::AtomicBool::new(false),
+            fail_after_full: std::sync::atomic::AtomicBool::new(false),
+            fail_next: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -334,6 +344,17 @@ impl Store for Hooked {
         if !delay.is_zero() {
             tokio::time::sleep(delay).await;
         }
+        if self.feed_paused.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok(Vec::new());
+        }
+        if self
+            .fail_next
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(muster_store::StoreError::Unavailable(
+                "the change feed".into(),
+            ));
+        }
         let hidden = *self.hidden.lock().unwrap_or_else(PoisonError::into_inner);
         let hidden_for = *self
             .hidden_for
@@ -374,6 +395,14 @@ impl Store for Hooked {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push((std::time::Instant::now(), page.len()));
+        if page.len() == usize::try_from(limit.get()).unwrap_or(usize::MAX)
+            && self
+                .fail_after_full
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            self.fail_next
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         Ok(page)
     }
     async fn deferrals_ended(

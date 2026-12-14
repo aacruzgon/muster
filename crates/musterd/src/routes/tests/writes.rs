@@ -667,3 +667,80 @@ async fn import_and_events_say_they_are_not_built_rather_than_pretend() {
         .await;
     import.expect_problem(ExitCode::Unreachable);
 }
+
+/// Each write that changes a task's text, or may add a note to it, hands the task to the search
+/// index's keeper once the store has committed it (docs/search-index.md, GitHub #455): create,
+/// edit, a note, a release with a note, close, block and reopen. One that changes no text, a
+/// claim or a renewal, hands nothing over, and nor does a write the store refused.
+#[tokio::test]
+async fn each_write_to_a_task_s_text_hands_the_task_to_the_search_index() {
+    let app = App::new();
+    app.project().await;
+    let handed = || app.state.search().handed();
+    let task = app.task("Relay restart").await;
+    assert_eq!(handed(), std::slice::from_ref(&task));
+    app.patch(
+        &format!("/tasks/{task}"),
+        &json!({"body": "after the outage"}),
+    )
+    .await
+    .expect(StatusCode::OK);
+    assert_eq!(handed(), std::slice::from_ref(&task));
+    app.post(
+        &format!("/tasks/{task}/notes"),
+        &json!({"body": "relay back", "kind": "progress"}),
+    )
+    .await
+    .expect(StatusCode::CREATED);
+    assert_eq!(handed(), std::slice::from_ref(&task));
+
+    let token = app.claim("mac:w1", &task).await;
+    app.post(&format!("/tasks/{task}/renew"), &json!({"token": token}))
+        .await
+        .expect(StatusCode::OK);
+    assert_eq!(handed(), []);
+    app.post(
+        &format!("/tasks/{task}/release"),
+        &json!({"token": token, "note": "back to you", "note_kind": "report"}),
+    )
+    .await
+    .expect(StatusCode::OK);
+    assert_eq!(handed(), std::slice::from_ref(&task));
+
+    let token = app.claim("mac:w1", &task).await;
+    app.post(
+        &format!("/tasks/{task}/block"),
+        &json!({"token": token, "on": "person", "reason": "waiting on the radio"}),
+    )
+    .await
+    .expect(StatusCode::OK);
+    assert_eq!(handed(), std::slice::from_ref(&task));
+    app.post(&format!("/tasks/{task}/unblock"), &json!({}))
+        .await
+        .expect(StatusCode::OK);
+    let _ = handed();
+    let token = app.claim("mac:w1", &task).await;
+    app.post(
+        &format!("/tasks/{task}/close"),
+        &json!({"token": token, "outcome": "done", "report": "all done"}),
+    )
+    .await
+    .expect(StatusCode::OK);
+    assert_eq!(handed(), std::slice::from_ref(&task));
+    app.post(
+        &format!("/tasks/{task}/reopen"),
+        &json!({"why": "the relay failed again"}),
+    )
+    .await
+    .expect(StatusCode::OK);
+    assert_eq!(handed(), std::slice::from_ref(&task));
+
+    // Refused: a note on a task that doesn't exist.
+    app.post(
+        "/tasks/uwb-99/notes",
+        &json!({"body": "x", "kind": "progress"}),
+    )
+    .await
+    .expect_problem(ExitCode::NotFound);
+    assert_eq!(handed(), []);
+}

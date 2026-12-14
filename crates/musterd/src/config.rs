@@ -34,6 +34,10 @@ const P7_RECEIPT: &str = ".local/state/musterd/p7-receipt.json";
 /// (ADR 0004).
 pub const DEFAULT_NOTIFIER_CURSOR: &str = "~/.local/state/musterd/notifier-cursor";
 
+/// The search index's directory when the file doesn't name one: `musterd`'s state directory,
+/// which the hardened unit lets it write (docs/search-index.md).
+pub const DEFAULT_SEARCH_INDEX: &str = "~/.local/state/musterd/search";
+
 /// The notifier's batch window when the file doesn't set one (5 seconds).
 pub const DEFAULT_NOTIFIER_BATCH: SignedDuration = SignedDuration::from_secs(5);
 
@@ -74,6 +78,9 @@ pub struct Config {
     /// default can't be expanded for want of a home directory, and the notifier then refuses
     /// to start.
     pub notifier_cursor: Option<PathBuf>,
+    /// The search index's directory, by default [`DEFAULT_SEARCH_INDEX`]; none when the default
+    /// can't be expanded for want of a home directory, and `musterd` then keeps no index.
+    pub search_index: Option<PathBuf>,
     /// Host health probes.
     pub health: HealthConfig,
     /// Push adapter configuration (`[push]`).
@@ -158,6 +165,7 @@ struct FileConfig {
     #[serde(default = "default_notifier_batch")]
     notifier_batch: SignedDuration,
     notifier_cursor: Option<PathBuf>,
+    search_index: Option<PathBuf>,
     #[serde(default)]
     health: HealthConfig,
     #[serde(default)]
@@ -1216,6 +1224,10 @@ impl Config {
                 Some(path) => Some(expand_home(path, home)?),
                 None => expand_home(Path::new(DEFAULT_NOTIFIER_CURSOR), home).ok(),
             },
+            search_index: match &file.search_index {
+                Some(path) => Some(expand_home(path, home)?),
+                None => expand_home(Path::new(DEFAULT_SEARCH_INDEX), home).ok(),
+            },
             health: HealthConfig {
                 surreal_cgroup: expand_home(&file.health.surreal_cgroup, home)?,
                 ..file.health
@@ -2033,6 +2045,25 @@ lease = "PT20M"
         assert_eq!(homeless.notifier_cursor, None);
     }
 
+    /// `search_index` is the state directory's `search` by default, or where the file says;
+    /// with no home directory, the default has nowhere to be, and there is no index.
+    #[test]
+    fn the_search_index_defaults_to_the_state_directory() {
+        let c = parse(FULL).unwrap();
+        assert_eq!(
+            c.search_index.as_deref(),
+            Some(Path::new("/home/me/.local/state/musterd/search"))
+        );
+        let c = parse(&FULL.replace(
+            "notifier_batch = \"PT10S\"",
+            "notifier_batch = \"PT10S\"\nsearch_index = \"~/index\"",
+        ))
+        .unwrap();
+        assert_eq!(c.search_index.as_deref(), Some(Path::new("/home/me/index")));
+        let homeless = Config::parse(FULL, Path::new("musterd.toml"), None).unwrap();
+        assert_eq!(homeless.search_index, None);
+    }
+
     #[test]
     fn a_file_is_read_from_disk_and_a_missing_one_names_its_path() {
         let dir = tempfile::tempdir().unwrap();
@@ -2044,6 +2075,8 @@ lease = "PT20M"
         expected.p7_receipt = home_dir().map(|home| home.join(P7_RECEIPT));
         expected.notifier_cursor =
             home_dir().map(|home| home.join(DEFAULT_NOTIFIER_CURSOR.strip_prefix("~/").unwrap()));
+        expected.search_index =
+            home_dir().map(|home| home.join(DEFAULT_SEARCH_INDEX.strip_prefix("~/").unwrap()));
         assert_eq!(Config::load(&path).unwrap(), expected);
 
         let missing = dir.path().join("absent.toml");

@@ -19,6 +19,7 @@ mod remote;
 mod search;
 mod subscription;
 mod task;
+mod task_text;
 
 pub use agent::{Agent, AgentKind};
 pub use brief::{Brief, BriefNote};
@@ -63,3 +64,4 @@ pub use task::{
     PriorityOutOfRange, Revision, Status, Task, TaskKind, TaskParts, TaskRecord, TaskState, Title,
     TitleError,
 };
+pub use task_text::{NOTES_BYTES, TaskText};
