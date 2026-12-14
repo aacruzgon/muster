@@ -49,9 +49,13 @@ const NAME: &str = "admin.sock";
 
 /// The longest request: a command and a machine's name.
 pub(crate) const MAX_REQUEST: u64 = 4096;
-/// The longest reply `musterd admin` reads: `expire-all` names every claim it ended, and
-/// `archive-events select` answers no more events than fit.
-const MAX_REPLY: u64 = 16 * 1024 * 1024;
+/// The longest batch of events `archive-events select` answers; one event longer than that
+/// goes alone.
+const REPLY_BATCH: u64 = 16 * 1024 * 1024;
+/// The longest reply `musterd admin` reads: `expire-all` names every claim it ended, and one
+/// archivable event can be longer than [`REPLY_BATCH`]. The store answers no event over about
+/// 60 MiB, and JSON writes a byte of text as at most six.
+const MAX_REPLY: u64 = 384 * 1024 * 1024;
 /// How long the server waits for a request, and then for its reply to be taken, so a client
 /// that stops talking can't hold the socket.
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -763,12 +767,7 @@ async fn archivable_events<S: Store + 'static>(state: &AppState<S>, limit: NonZe
     }
     match state.store().archivable_events(state.now(), limit).await {
         Ok(batch) => {
-            let Some((events, has_more)) = fit_reply(batch.events, batch.has_more) else {
-                return Reply::Failed {
-                    code: ExitCode::Internal,
-                    message: format!("an archivable event is longer than {MAX_REPLY} bytes"),
-                };
-            };
+            let (events, has_more) = fit_reply(batch.events, batch.has_more);
             tracing::info!(
                 events = events.len(),
                 cutoff = %batch.cutoff,
@@ -785,9 +784,9 @@ async fn archivable_events<S: Store + 'static>(state: &AppState<S>, limit: NonZe
     }
 }
 
-/// The oldest of `events` that fit in one reply, and whether more are left; `None` if not
-/// even the first one fits, so the job would never get past it.
-fn fit_reply(mut events: Vec<HistoryEntry>, has_more: bool) -> Option<(Vec<HistoryEntry>, bool)> {
+/// The oldest of `events` that fit in [`REPLY_BATCH`], and whether more are left. The first
+/// one is always there, however long, or the job would never get past it.
+fn fit_reply(mut events: Vec<HistoryEntry>, has_more: bool) -> (Vec<HistoryEntry>, bool) {
     // The reply's envelope (`{"archivable_events":{"cutoff":...}}`) is far below this.
     const ENVELOPE: u64 = 1024;
     let mut used = ENVELOPE;
@@ -798,17 +797,14 @@ fn fit_reply(mut events: Vec<HistoryEntry>, has_more: bool) -> Option<(Vec<Histo
             .and_then(|v| u64::try_from(v.len()).ok())
             .map_or(u64::MAX, |n| n.saturating_add(1));
         used = used.saturating_add(len);
-        if used > MAX_REPLY {
+        if fits != 0 && used > REPLY_BATCH {
             break;
         }
         fits += 1;
     }
-    if fits == 0 && !events.is_empty() {
-        return None;
-    }
     let trimmed = fits < events.len();
     events.truncate(fits);
-    Some((events, has_more || trimmed))
+    (events, has_more || trimmed)
 }
 
 /// `archive-events delete` on the running server: computes one cut-off from `musterd`'s clock
@@ -932,7 +928,7 @@ mod tests {
     use super::{LockHolder, bind, claim, socket_path};
 
     /// `archive-events select` answers only the events that fit in one reply, and says more
-    /// are left; an event too long for any reply is an error, not an empty page.
+    /// are left; an event longer than that goes alone, never an empty page.
     #[test]
     fn an_archive_reply_keeps_to_the_reply_limit() {
         let event = |n: usize| -> muster_core::HistoryEntry {
@@ -948,16 +944,14 @@ mod tests {
             .unwrap()
         };
         let six = 6 * 1024 * 1024;
-        let (events, more) =
-            super::fit_reply(vec![event(six), event(six), event(six)], false).unwrap();
+        let (events, more) = super::fit_reply(vec![event(six), event(six), event(six)], false);
         assert_eq!((events.len(), more), (2, true));
-        let (events, more) = super::fit_reply(vec![event(10), event(10)], false).unwrap();
+        let (events, more) = super::fit_reply(vec![event(10), event(10)], false);
         assert_eq!((events.len(), more), (2, false));
-        assert_eq!(
-            super::fit_reply(Vec::new(), false),
-            Some((Vec::new(), false))
-        );
-        assert_eq!(super::fit_reply(vec![event(17 * 1024 * 1024)], false), None);
+        assert_eq!(super::fit_reply(Vec::new(), false), (Vec::new(), false));
+        let large = event(17 * 1024 * 1024);
+        let (events, more) = super::fit_reply(vec![large.clone(), event(10)], false);
+        assert_eq!((events, more), (vec![large], true));
     }
 
     #[tokio::test]
