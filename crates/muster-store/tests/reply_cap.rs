@@ -235,6 +235,20 @@ fn a_claim_of_the_next_ready_task_reads_its_candidates_without_their_text() {
         let task = store.task(&g.task).await.unwrap();
         assert_eq!(task.status(), Status::InProgress);
         assert_eq!(task.body, body(), "the claimed task keeps its body");
+        // And in one project, whose candidates are read by a query of their own.
+        let request = claim_request(ClaimTarget::NextReady(ReadyQuery {
+            project: Some("uwb".parse().unwrap()),
+            labels: BTreeSet::new(),
+            limit: NonZeroU32::MIN,
+        }));
+        let g = fresh(
+            store
+                .claim(&at("mac:w-1", Timestamp::now()), request, &granted)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(g.task, ids[1]);
+        assert_eq!(store.task(&g.task).await.unwrap().body, body());
     });
 }
 
@@ -265,6 +279,105 @@ fn expire_all_reads_the_held_tasks_one_at_a_time() {
             let task = store.task(id).await.unwrap();
             assert_eq!(task.status(), Status::Open, "{id}");
             assert_eq!(task.body, body(), "{id} keeps its body");
+        }
+    });
+}
+
+/// The change feed's pages are cut wherever their sizes fall, and a read gives the same commits
+/// whatever they are: none skipped or repeated, from any starting point and for any limit, and
+/// a reader that goes on after the last commit it read, as the notifier does, reads them all
+/// once. Commits of both feeds (a task created), of `event`'s alone and of `task`'s alone, with
+/// change sets from a few hundred bytes to 12 KiB, are read by a store whose pages come to
+/// 16 KiB, so between one and seven change sets each, and by one with production's budget.
+#[test]
+fn feed_pages_of_any_size_read_the_same_commits() {
+    run(|| async {
+        let Some((server, _store)) = env().await else {
+            return;
+        };
+        let reference = SurrealStore::open(as_user(&server, server.musterd().unwrap()))
+            .await
+            .unwrap();
+        let mut options = as_user(&server, server.musterd().unwrap());
+        options.max_reply = 128 << 10;
+        let small = SurrealStore::open(options).await.unwrap();
+        let _ = fresh(
+            reference
+                .create_project(
+                    &at("mac:orch", t0()),
+                    "uwb".parse().unwrap(),
+                    ProjectName::new("uwb").unwrap(),
+                    &response,
+                )
+                .await
+                .unwrap(),
+        );
+        let word = format!("{} ", "m".repeat(511));
+        for n in 0..36_usize {
+            match n % 3 {
+                0 => {
+                    let task = NewTask {
+                        project: "uwb".parse().unwrap(),
+                        title: Title::new(format!("task {n}")).unwrap(),
+                        body: word.repeat((n * 7) % 25),
+                        kind: TaskKind::Task,
+                        priority: Priority::DEFAULT,
+                        labels: BTreeSet::new(),
+                        acceptance: Vec::new(),
+                        files: Vec::new(),
+                        blocks: Vec::new(),
+                        parent: None,
+                    };
+                    let _ = fresh(
+                        reference
+                            .create_task(&at("mac:orch", t0()), task, &response)
+                            .await
+                            .unwrap(),
+                    );
+                }
+                1 => {
+                    server
+                        .sql(
+                            "CREATE event SET actor = 'admin', machine = 'musterd', \
+                             verb = 'expired', at = time::now();",
+                        )
+                        .await
+                        .unwrap();
+                }
+                _ => {
+                    server
+                        .sql(&format!("UPDATE task:['uwb', 1] SET priority = {};", n % 4))
+                        .await
+                        .unwrap();
+                }
+            }
+        }
+        let all = reference
+            .changes_since(Versionstamp::ZERO, NonZeroU32::new(100).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(all.len(), 36, "every commit, once");
+        let mut starts = vec![Versionstamp::ZERO];
+        for set in &all {
+            starts.push(set.versionstamp);
+            starts.push(Versionstamp::from_raw(set.versionstamp.get() + 1));
+        }
+        for limit in [1, 2, 3, 5] {
+            let limit = NonZeroU32::new(limit).unwrap();
+            for &since in &starts {
+                let want = reference.changes_since(since, limit).await.unwrap();
+                let got = small.changes_since(since, limit).await.unwrap();
+                assert_eq!(got, want, "since {since:?}, limit {limit}");
+            }
+            let mut read = Vec::new();
+            let mut since = Versionstamp::ZERO;
+            loop {
+                let page = small.changes_since(since, limit).await.unwrap();
+                let Some(last) = page.last() else { break };
+                since = Versionstamp::from_raw(last.versionstamp.get() + 1);
+                read.extend(page);
+            }
+            assert_eq!(read, all, "read on after the last commit, limit {limit}");
         }
     });
 }
