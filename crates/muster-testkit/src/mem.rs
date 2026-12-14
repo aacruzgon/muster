@@ -6,7 +6,8 @@
 //!
 //! Every call is one atomic step behind one [`Mutex`]: a write works on a copy of the
 //! state and replaces the state only when it succeeds, so a refused write leaves nothing
-//! behind, and `expire_all` really is all or nothing. Every state change goes through
+//! behind; `expire_all` ends every claim in one step, which the SurrealDB store does a task
+//! at a time. Every state change goes through
 //! `muster-core`'s decisions ([`decide_claim`], [`decide_renewal`],
 //! [`decide_holder_action`], [`decide_edit`], [`decide_expiry`], [`decide_expire_all`],
 //! [`assess`] and [`transition`]); the store holds no lifecycle rule of its own, so it

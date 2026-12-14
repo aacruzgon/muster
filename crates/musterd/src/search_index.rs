@@ -62,7 +62,7 @@ use std::time::Duration;
 use jiff::SignedDuration;
 use muster_core::{EventVerb, TaskId, TaskText, Versionstamp};
 use muster_search::{Builder, IndexError, Opened, SearchIndex};
-use muster_store::{Store, StoreError};
+use muster_store::{FeedPaging, Store, StoreError};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -335,6 +335,7 @@ pub async fn run<S: Store + 'static>(state: AppState<S>) -> anyhow::Result<()> {
             root,
             asks,
             pending: BTreeSet::new(),
+            paging: FeedPaging::new(),
         }
         .run()
         .await
@@ -351,6 +352,8 @@ struct Keeper<S> {
     /// the next index before it answers a search, since the build may have read its project
     /// before the write, and the feed brings it only a poll later.
     pending: BTreeSet<TaskId>,
+    /// How many change sets its pages of the feed ask for: its own, sized by what it read.
+    paging: FeedPaging,
 }
 
 /// Why tasks couldn't be applied to the index.
@@ -474,7 +477,7 @@ impl<S: Store + 'static> Keeper<S> {
                     Some(mark) if mark.cursor() < now.saturating_sub(FEED_KEPT) => {
                         "its position is older than the change feed keeps".to_owned()
                     }
-                    Some(mark) => match self.state.store().feed_start().await? {
+                    Some(mark) => match self.state.feed_store().feed_start().await? {
                         Some(start) if start > mark.cursor().saturating_sub(OVERLAP) => {
                             "the database's change feed starts after its position: the \
                              database was restored or replaced"
@@ -611,7 +614,7 @@ impl<S: Store + 'static> Keeper<S> {
     /// it all again. An import the build didn't read stops it: the index is built again, and
     /// why is returned.
     async fn follow(&mut self, current: &mut Current) -> anyhow::Result<Option<String>> {
-        let read = match read_feed(self.state.store(), &mut current.feed).await {
+        let read = match read_feed(self.state.feed_store(), &mut current.feed, &self.paging).await {
             Ok(read) => read,
             Err(e) => {
                 tracing::warn!(error = %e, "can't read the change feed for the search index");
@@ -638,7 +641,7 @@ impl<S: Store + 'static> Keeper<S> {
     /// feed, and a search must see it. Any failure fails the open, which is tried again.
     async fn catch_up(&mut self, current: &mut Current) -> anyhow::Result<Option<String>> {
         loop {
-            let read = read_feed(self.state.store(), &mut current.feed).await?;
+            let read = read_feed(self.state.feed_store(), &mut current.feed, &self.paging).await?;
             if let Some(why) = self.take_in(current, read).await? {
                 return Ok(Some(why));
             }
@@ -738,13 +741,19 @@ fn imported(entry: &muster_core::HistoryEntry) -> bool {
         .is_some_and(|after| after["imported"] == true)
 }
 
-/// Reads up to [`PAGES_A_POLL`] pages of the feed from where `feed` is.
-async fn read_feed<S: Store>(store: &S, feed: &mut Follower) -> Result<FeedRead, StoreError> {
+/// Reads up to [`PAGES_A_POLL`] pages of the feed from where `feed` is. It reads through the
+/// feed's store ([`AppState::feed_store`]), with the keeper's own `paging`, as each reader of the
+/// feed does (GitHub #459).
+async fn read_feed<S: Store>(
+    store: &S,
+    feed: &mut Follower,
+    paging: &FeedPaging,
+) -> Result<FeedRead, StoreError> {
     let mut read = FeedRead::default();
     for _ in 0..PAGES_A_POLL {
         let since = feed.since();
-        let page = store.changes_since(since, PAGE).await?;
-        let Page { fresh, end } = feed.sort(page);
+        let page = store.changes_since_paged(since, PAGE, paging).await?;
+        let Page { fresh, end } = feed.sort_read(page, paging.cut_short());
         for set in fresh {
             feed.delivered(set.versionstamp);
             for entry in &set.entries {

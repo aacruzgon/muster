@@ -82,8 +82,8 @@ pub enum Admin {
         #[arg(long)]
         manifest: PathBuf,
     },
-    /// Expire every claim (socket; `--direct` while `musterd` is stopped, as
-    /// `muster_admin`).
+    /// Expire every claim, a task at a time (socket; `--direct` while `musterd` is stopped,
+    /// as `muster_admin`). After a failure, run it again to end the rest.
     ExpireAll {
         /// Connect to SurrealDB directly; for a restore, while `musterd` is stopped.
         #[arg(long)]
@@ -133,7 +133,7 @@ pub enum ArchiveEventsCommand {
         /// Where to write the events.
         #[arg(long)]
         out: PathBuf,
-        /// The most events to select; fewer if they don't fit in one socket reply.
+        /// The most events to select, capped at 1000; fewer if they don't fit in one reply.
         #[arg(long, default_value = "1000")]
         limit: NonZeroU32,
         /// Connect to SurrealDB directly while `musterd` is stopped.

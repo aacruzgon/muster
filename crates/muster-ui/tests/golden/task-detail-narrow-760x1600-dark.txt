@@ -1,0 +1,57 @@
+ muster Task   ◆ 2 need you
+                                    1–54 of 92 · j k
+ ✓ mus-74  K11: the notices contract
+ closed · done · p1 · 16:12 today
+ evidence ■■◌╌■╌■ 4 of 7 · audit mus-80 closed done
+   claim · work · PR · CI · audit · merge · close
+   ■ Muster saw it · ◌ an agent says so · □ not yet
+   ◑ on it now · ◇ waits on you · ▲ may be stale
+   ╌ not recorded
+ 4 Muster saw · 1 an agent's word · 2 not recorded
+ (CI, merge)
+
+ BRIEF  b: the whole task
+ The notices contract (docs/notices.md, ADR 0006): in
+ muster-core, NoticeKind with the holder kinds, a
+ Subscription keyed by agent, Notice and PushTarget;
+ the inbox Store methods; the /v1 operations and
+ views; openapi.yaml regenerated. Label: contract.
+
+ ACCEPTANCE  who says it is met
+ ◌ NoticeKind: holder kinds · claimed, report only
+ ◌ Subscription keyed by agent · claimed, report only
+ ◌ inbox Store methods, MemStore · claimed, report
+ only
+ ◌ listInbox, markInboxRead, push · claimed, report
+ only
+ ◌ openapi.yaml regenerated · claimed, report only
+ claimed = the worker's report says so; verified = an
+ audit, test or check outside the worker: not
+ recorded per criterion until procedures
+
+ PROVENANCE  ● Muster saw it · ◌ an agent says so
+ 11:02 ● created · mac:alancruz-ad
+ 12:40 ● claimed, epoch 1 · mac:k11-contract
+ 14:31 ● lease expired · reaper
+ 14:48 ● revived · mac:k11-contract
+ 15:20 ◌ report: PR #66 opened: 4 commits on
+ agent/k11 · mac:k11-contract
+ 15:20 ◌ PR #66 named
+ 15:41 ◌ finding: F1 must-fix: Subscription key. ·
+ debian:pr66-audit
+ 15:58 ◌ finding: Re-audit: no must-fix left. ·
+ debian:pr66-audit
+ 16:05 ● audit mus-80: closed done ·
+ debian:pr66-audit
+ 16:12 ● closed done · mac:alancruz-ad
+ 16:12 ● unblocked mus-88 · musterd
+
+ REPORT
+ “K11 done. NoticeKind, Notice, PushTarget in core;
+ Store notice methods declared, MemStore follows
+ them; 4 /v1 ops with views; openapi.yaml
+ regenerated; muster schema inbox and push. 212 tests
+ pass. PR #66.”
+
+ NOTES  newest first
+  esc      j k      b      q               at @mus-74

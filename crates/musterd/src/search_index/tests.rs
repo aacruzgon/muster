@@ -649,3 +649,38 @@ async fn a_failed_read_of_a_task_s_text_answers_busy_and_keeps_the_index_serving
     assert_eq!(found(&index, "yak"), [id.to_string().as_str()]);
     assert_eq!(index.index_dir().unwrap(), generation, "the same index");
 }
+
+/// The keeper reads the change feed through the feed's store, the notifier's connection in
+/// `musterd serve`, never the requests', with paging of its own kept from one read to the
+/// next: a reply past the SDK's limit resets the connection it came on (GitHub #459). Its
+/// reads of the tasks' text stay on the requests' store.
+#[tokio::test]
+async fn the_keeper_reads_the_feed_through_the_feeds_store_with_paging_of_its_own() {
+    let mut fx = Fx::new().await;
+    let _ = fx.task("Relay restart", "").await;
+    let requests = Arc::new(Hooked::new(Arc::clone(&fx.mem)));
+    let now = fx.clock.clone();
+    fx.state = AppState::new(Arc::clone(&requests), config(Some(&fx.root())))
+        .with_clock(Arc::new(move || now.now()))
+        .with_feed_store(Arc::clone(&fx.store));
+    fx.state.search().set_poll(Duration::from_millis(50));
+    fx.running = Some(tokio::spawn(run(fx.state.clone())));
+    let _ = fx.ready().await;
+    let _ = fx.task("Walrus", "").await;
+    until_found(&fx, "walrus", &["uwb-2"]).await;
+    let _ = fx.task("Otter", "").await;
+    until_found(&fx, "otter", &["uwb-3"]).await;
+    assert_eq!(
+        requests.feed_reads(),
+        0,
+        "no read of the feed on the requests' store"
+    );
+    let pagings = fx
+        .store
+        .pagings
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    assert!(pagings.len() > 1, "{pagings:?}");
+    assert!(pagings.iter().all(|&p| p == pagings[0]), "{pagings:?}");
+}

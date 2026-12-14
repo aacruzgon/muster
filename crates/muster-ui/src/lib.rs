@@ -13,16 +13,19 @@
 //! read as you (`<machine>:human`) on every poll, passively (`Muster-Agent-Passive`), so the
 //! server doesn't record you ([`snapshot::ForYou`]).
 
+pub mod agent_detail;
 pub mod attention;
 pub mod canvas;
 pub mod cli;
 pub mod config;
 pub mod debrief;
+pub mod focus;
 pub mod graphic;
 pub mod live;
 pub mod markdown;
 pub mod metrics;
 pub mod model;
+pub mod provenance;
 pub mod raster;
 pub mod screens;
 pub mod snapshot;
@@ -43,6 +46,7 @@ use muster_core::{AgentKind, TaskId};
 
 use crate::canvas::{Canvas, Pixels};
 use crate::cli::{Cli, Command, GraphicsArg, MediumArg, RenderArgs, ScreenArg, StyleArg, ThemeArg};
+use crate::focus::Focus;
 use crate::graphic::CellSize;
 use crate::model::Model;
 use crate::screens::Screen;
@@ -66,8 +70,27 @@ pub struct Render {
     pub style: Style,
     /// The time zone of clock times.
     pub tz: TimeZone,
-    /// A task to draw as a click on its card or strip shows it, over the screen.
+    /// A task to draw as `b` in its detail shows it (`muster show`), over the screen.
     pub task: Option<TaskId>,
+    /// A detail screen to draw over the screen: a task's (05) or an agent's (06).
+    pub focus: Option<Focus>,
+}
+
+/// Draws what `r` names of `model` on `canvas`: a detail screen, the task as `muster
+/// show` prints it, or the screen.
+pub fn draw(r: &Render, model: &Model<'_>, canvas: &mut Canvas) {
+    match (&r.focus, &r.task) {
+        (Some(Focus::Task(id)), _) => {
+            screens::task::draw(model, canvas, r.screen, id, false, 0);
+        }
+        (Some(Focus::Agent(agent)), _) => {
+            screens::agent::draw(model, canvas, r.screen, agent, false, 0);
+        }
+        (None, Some(id)) => {
+            screens::detail::draw(model, canvas, r.screen, id, 0);
+        }
+        (None, None) => screens::draw(r.screen, model, canvas),
+    }
 }
 
 /// Draws `snapshot` as a PNG, as of the snapshot's own time.
@@ -83,12 +106,7 @@ pub fn render_png(snapshot: &Snapshot, r: &Render) -> Result<Vec<u8>, raster::Ra
     };
     let theme = Theme::new(r.mode).styled(r.style);
     let mut canvas = Canvas::new(r.cols, r.rows, theme, pixels);
-    match &r.task {
-        Some(id) => {
-            screens::detail::draw(&model, &mut canvas, r.screen, id, 0);
-        }
-        None => screens::draw(r.screen, &model, &mut canvas),
-    }
+    draw(r, &model, &mut canvas);
     raster::png(&canvas.finish(), r.cell)
 }
 
@@ -101,7 +119,7 @@ pub fn run() -> anyhow::Result<()> {
     match &cli.command {
         Some(Command::Render(args)) => render(args),
         Some(Command::Snapshot { out }) => {
-            let snapshot = read_once()?;
+            let snapshot = read_once(None)?;
             let json = serde_json::to_string_pretty(&snapshot)?;
             write_out(out, json.as_bytes())
         }
@@ -135,14 +153,19 @@ fn clients() -> anyhow::Result<(Client, Client)> {
     Ok((viewer, you))
 }
 
-/// One snapshot of the server, with what it holds for you.
-fn read_once() -> anyhow::Result<Snapshot> {
+/// One snapshot of the server, with what it holds for you, and what `focus`'s detail
+/// screen reads in full.
+fn read_once(focus: Option<&Focus>) -> anyhow::Result<Snapshot> {
     let (client, you) = clients()?;
     let now = Timestamp::now();
     let mut snapshot =
         Snapshot::fetch(&client, now, &Snapshot::empty(now)).context("reading the server")?;
     snapshot.you = Some(ForYou::fetch(&you, now));
     snapshot.history = Some(History::answer(&client, &snapshot, None));
+    if let Some(focus) = focus {
+        let wanted = focus::wanted(&snapshot, focus, now);
+        snapshot.dossiers = Some(focus::read(&client, focus, &wanted, None, now));
+    }
     Ok(snapshot)
 }
 
@@ -163,7 +186,8 @@ fn write_out(out: &Path, bytes: &[u8]) -> anyhow::Result<()> {
 
 const fn screen(arg: ScreenArg) -> Screen {
     match arg {
-        ScreenArg::Overview => Screen::Overview,
+        // A detail screen is drawn over the overview's tab row.
+        ScreenArg::Overview | ScreenArg::Task | ScreenArg::Agent => Screen::Overview,
         ScreenArg::Health => Screen::Health,
         ScreenArg::Narrow => Screen::Narrow,
         ScreenArg::Inbox => Screen::Inbox,
@@ -196,9 +220,28 @@ fn time_zone(name: Option<&str>) -> anyhow::Result<TimeZone> {
 fn render(args: &RenderArgs) -> anyhow::Result<()> {
     let (w, h) = cli::parse_size(&args.size).context("--size")?;
     let (cw, ch) = cli::parse_size(&args.cell).context("--cell")?;
+    let task: Option<TaskId> = args
+        .task
+        .as_deref()
+        .map(str::parse)
+        .transpose()
+        .context("--task")?;
+    let focus = match args.screen {
+        ScreenArg::Task => Some(Focus::Task(
+            task.clone().context("render task needs --task <id>")?,
+        )),
+        ScreenArg::Agent => Some(Focus::Agent(
+            args.agent
+                .as_deref()
+                .context("render agent needs --agent <machine:name>")?
+                .parse()
+                .context("--agent")?,
+        )),
+        _ => None,
+    };
     let snapshot = match &args.snapshot {
         Some(path) => read_snapshot(path)?,
-        None => read_once()?,
+        None => read_once(focus.as_ref())?,
     };
     let r = Render {
         screen: screen(args.screen),
@@ -217,12 +260,8 @@ fn render(args: &RenderArgs) -> anyhow::Result<()> {
             style
         },
         tz: time_zone(args.tz.as_deref())?,
-        task: args
-            .task
-            .as_deref()
-            .map(str::parse)
-            .transpose()
-            .context("--task")?,
+        task: if focus.is_some() { None } else { task },
+        focus,
     };
     let png = render_png(&snapshot, &r)?;
     write_out(&args.out, &png)
@@ -241,10 +280,12 @@ fn live(cli: &Cli) -> anyhow::Result<()> {
         live::Source::File(Box::new(read_snapshot(path)?))
     } else {
         let (client, you) = clients()?;
+        let (focus, _) = clients()?;
         live::Source::Server {
             client: Box::new(client),
             you: Box::new(you),
             every,
+            focus: Box::new(focus),
         }
     };
     let (style, config, warning) = style(cli.style);
