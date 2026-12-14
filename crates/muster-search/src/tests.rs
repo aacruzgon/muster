@@ -337,3 +337,213 @@ fn notes_are_one_field_and_the_cap_bounds_them() {
         BTreeSet::from([("lt01-8".into(), vec![Notes])])
     );
 }
+
+// ---------------------------------------------------------------------------------------------
+// The audit of #456
+// ---------------------------------------------------------------------------------------------
+
+/// The best `k` are the first `k` of every hit, in the store's order, whatever the segments,
+/// the deletes and the ties: the collector's per-segment heaps and its pruning threshold keep
+/// every document that ties the worst kept. Random corpora of three words over three projects,
+/// so most hits tie, written over several commits with replaces and deletes (fixed seed).
+#[test]
+fn the_best_k_are_the_first_k_of_every_hit_in_any_segments() {
+    let mut random = fastrand::Rng::with_seed(0x456);
+    let words = ["relay", "outage", "radio"];
+    let projects = ["aa", "ab", "b"];
+    let sentence = |random: &mut fastrand::Rng, most: usize| {
+        (0..random.usize(0..most))
+            .map(|_| words[random.usize(..words.len())])
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    for round in 0..8 {
+        let dir = tempfile::tempdir().unwrap();
+        let mut texts = Vec::new();
+        for _ in 0..random.usize(50..200) {
+            let task = format!(
+                "{}-{}",
+                projects[random.usize(..projects.len())],
+                random.u32(1..400)
+            );
+            let notes = [sentence(&mut random, 3)];
+            texts.push(text(
+                &task,
+                &sentence(&mut random, 3),
+                &sentence(&mut random, 4),
+                &[notes[0].as_str()],
+            ));
+        }
+        let index = build(dir.path(), &texts[..texts.len() / 2]);
+        for chunk in texts[texts.len() / 2..].chunks(7) {
+            index.replace(chunk).unwrap();
+            if random.bool() {
+                index.delete(&chunk[0].task);
+            }
+            index.commit(None).unwrap();
+        }
+        for q in ["relay", "relay outage", "radio outage relay", "outage"] {
+            let every = search(&index, None, q);
+            for pair in every.windows(2) {
+                let (a, b) = (&pair[0], &pair[1]);
+                assert!(
+                    a.score > b.score
+                        || (a.score.to_bits() == b.score.to_bits()
+                            && (a.task.project.as_str(), a.task.number)
+                                < (b.task.project.as_str(), b.task.number)),
+                    "round {round}, {q:?}: {a:?} before {b:?}"
+                );
+            }
+            for k in [1, 2, 5, 17, 60] {
+                let top = search_n(&index, None, q, k);
+                let want = &every[..every.len().min(k as usize)];
+                assert_eq!(tasks(&top), tasks(want), "round {round}, {q:?}, k {k}");
+            }
+            for p in projects {
+                let mut want: Vec<_> = every
+                    .iter()
+                    .filter(|h| h.task.project.as_str() == p)
+                    .cloned()
+                    .collect();
+                want.truncate(5);
+                assert_eq!(
+                    tasks(&search_n(&index, Some(p), q, 5)),
+                    tasks(&want),
+                    "round {round}, {q:?}, {p}"
+                );
+            }
+        }
+    }
+}
+
+/// The environment variable that makes [`crash_child`] run, naming the index's directory.
+const CRASH_DIR: &str = "MUSTER_SEARCH_CRASH_DIR";
+
+/// The words of task `n`'s body: its own word and enough common text that a commit and a build
+/// take long enough to be killed inside.
+fn crash_text(n: u64) -> TaskText {
+    let body = format!("w{n} {}", "relay outage radio anchor ".repeat(400));
+    TaskText::new(id(&format!("cr-{n}")), format!("task {n}"), body)
+}
+
+/// Run by [`a_kill_during_a_build_or_a_commit_never_leaves_the_position_ahead`] in a process of
+/// its own, which it kills: tasks `cr-1` to `cr-n` are written in order, each commit recording
+/// `n`, and every 25th round builds the whole index again.
+#[test]
+#[ignore = "a child process of a_kill_during_a_build_or_a_commit_never_leaves_the_position_ahead"]
+fn crash_child() {
+    let Ok(root) = std::env::var(CRASH_DIR) else {
+        return;
+    };
+    let root = std::path::PathBuf::from(root);
+    let (mut index, mut n) = match SearchIndex::open(&root).unwrap() {
+        Opened::Ready(index) => {
+            let n = index.position().map_or(0, |p| p.parse::<u64>().unwrap());
+            (*index, n)
+        }
+        Opened::Build(_) => {
+            let b = Builder::start(&root).unwrap();
+            (b.finish(Some("0")).unwrap(), 0)
+        }
+    };
+    loop {
+        n += 1;
+        if n % 25 == 0 {
+            drop(index);
+            let mut b = Builder::start(&root).unwrap();
+            for m in 1..=n {
+                b.add(&crash_text(m)).unwrap();
+            }
+            index = b.finish(Some(&n.to_string())).unwrap();
+        } else {
+            index.replace([&crash_text(n)]).unwrap();
+            index.commit(Some(&n.to_string())).unwrap();
+        }
+    }
+}
+
+/// A process killed at any moment, in a build, its switch or a commit, leaves an index that
+/// opens, whose recorded position `n` has every task up to `cr-n` and no other: the position
+/// never runs ahead of what is indexed, and a build that stops leaves the old index.
+#[test]
+fn a_kill_during_a_build_or_a_commit_never_leaves_the_position_ahead() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("search");
+    let mut random = fastrand::Rng::with_seed(0x4561);
+    let mut positions = Vec::new();
+    for _ in 0..24 {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "tests::crash_child",
+                "--test-threads=1",
+            ])
+            .env(CRASH_DIR, &root)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(core::time::Duration::from_millis(random.u64(30..600)));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let index = match SearchIndex::open(&root).unwrap() {
+            Opened::Ready(index) => index,
+            Opened::Build(why) => {
+                assert!(positions.is_empty(), "after {positions:?}: {why}");
+                continue;
+            }
+        };
+        let n: u64 = index.position().unwrap().parse().unwrap();
+        assert_eq!(index.tasks(), n, "position {n}");
+        if n > 0 {
+            assert_eq!(
+                tasks(&search(&index, None, &format!("w{n}"))),
+                [format!("cr-{n}")]
+            );
+            let m = random.u64(1..=n);
+            assert_eq!(
+                tasks(&search(&index, None, &format!("w{m}"))),
+                [format!("cr-{m}")]
+            );
+        }
+        assert_eq!(tasks(&search(&index, None, &format!("w{}", n + 1))), NONE);
+        assert!(
+            positions.last().is_none_or(|&last| n >= last),
+            "{positions:?} then {n}"
+        );
+        positions.push(n);
+    }
+    // The kills landed in builds as well as in commits: some position passed a build's round.
+    assert!(
+        positions.last().copied().unwrap_or(0) >= 25,
+        "{positions:?}"
+    );
+}
+
+/// Until tantivy merges segments, a replaced document still counts in BM25's statistics (the
+/// number of documents, how many hold a term, their average length), where SurrealDB's own
+/// indexes drop it at once: so writes to one task move the scores of others, a fourth way the
+/// scores differ from the store's (docs/search-index.md, "A search"; the audit of #456).
+#[test]
+fn a_replaced_document_counts_in_the_scores_until_a_merge() {
+    let dir = tempfile::tempdir().unwrap();
+    let index = build(
+        dir.path(),
+        &[
+            text("lt01-1", "relay", "", &[]),
+            text("lt01-2", "relay outage", "", &[]),
+            text("lt01-3", "watchdog", "", &[]),
+        ],
+    );
+    let score = |index: &SearchIndex| search(index, None, "relay")[0].score;
+    let before = score(&index);
+    for _ in 0..3 {
+        index
+            .replace([&text("lt01-2", "relay outage", "", &[])])
+            .unwrap();
+        index.commit(None).unwrap();
+    }
+    assert_eq!(index.tasks(), 3);
+    assert_ne!(score(&index).to_bits(), before.to_bits());
+}

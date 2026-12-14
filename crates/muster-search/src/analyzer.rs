@@ -253,6 +253,24 @@ mod tests {
         assert_eq!(words("relay-relay"), [["relay"]]);
     }
 
+    /// Every character the first regex keeps is a letter or a digit to the tokenizer, which
+    /// reads them with the standard library's tables, as SurrealDB's `class` tokenizer does: so
+    /// a token never holds a character SurrealDB's tokenizer would drop (its class `Other`).
+    /// The other way they differ: the regex's tables (`regex-syntax` 0.8.11 and 0.8.12, which
+    /// SurrealDB 4.0.1's release and this workspace build) are Unicode 16's, and a letter
+    /// Unicode 17 added is a space to the regex in both, before any tokenizer reads it.
+    #[test]
+    fn every_character_the_first_regex_keeps_is_a_letter_or_a_digit_to_the_tokenizer() {
+        let punctuation = Regex::new(&format!("^{PUNCTUATION}$")).unwrap();
+        let mut buf = [0; 4];
+        let neither: Vec<char> = (0..=u32::from(char::MAX))
+            .filter_map(char::from_u32)
+            .filter(|&c| !punctuation.is_match(c.encode_utf8(&mut buf)))
+            .filter(|&c| !(c.is_alphabetic() || c.is_numeric()))
+            .collect();
+        assert!(neither.is_empty(), "{neither:?}");
+    }
+
     #[test]
     fn the_tokenizer_gives_tantivy_the_terms() {
         let mut words = Words;
