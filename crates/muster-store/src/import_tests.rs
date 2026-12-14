@@ -1,6 +1,6 @@
 //! Round trips through a migrated 4.0.1 server as the database editor.
 
-use core::num::NonZeroU32;
+use core::num::{NonZeroU32, NonZeroU64};
 
 use jiff::Timestamp;
 use muster_core::{ProjectName, TaskNumber};
@@ -83,7 +83,11 @@ fn import_through_the_editor_rolls_back_late_failures_and_round_trips_an_export(
         let request = ctx("mac:agent", "file", 1, now);
         let _ = origin.import(&request, &source, &respond).await.unwrap();
         let page = NonZeroU32::MIN;
-        let mut exported = origin.export(page).collect().await.unwrap();
+        let mut exported = origin
+            .export(page, NonZeroU64::MAX)
+            .collect()
+            .await
+            .unwrap();
         source.projects[0].1 = exported.projects[0].clone();
         source.tasks = exported
             .tasks
@@ -118,7 +122,7 @@ fn import_through_the_editor_rolls_back_late_failures_and_round_trips_an_export(
             store.import(&request, &source, &respond).await.unwrap(),
             Written::Replayed(_)
         ));
-        let copy = store.export(page).collect().await.unwrap();
+        let copy = store.export(page, NonZeroU64::MAX).collect().await.unwrap();
         exported.projects[0].created_at = copy.projects[0].created_at;
         for (old, new) in exported.tasks.iter_mut().zip(&copy.tasks) {
             old.created_at = new.created_at;
@@ -278,7 +282,7 @@ fn import_writes_the_links_between_its_own_tasks_in_pages() {
         };
         assert_eq!(imported.links, 600);
         let pages = store
-            .export(NonZeroU32::new(1000).unwrap())
+            .export(NonZeroU32::new(1000).unwrap(), NonZeroU64::MAX)
             .collect()
             .await
             .unwrap();

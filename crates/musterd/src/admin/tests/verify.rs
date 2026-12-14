@@ -1399,12 +1399,16 @@ async fn an_import_of_an_export_reproduces_it_and_passes_verify() {
     everything(&source).await;
     every_change_of_state(&source, &"uwb".parse().unwrap()).await;
     let page = core::num::NonZeroU32::new(1000).unwrap();
-    let mut pages = source.export(page);
+    let mut pages = source.export(page, core::num::NonZeroU64::MAX);
     let mut file = Vec::new();
     while let Some(next) = pages.next().await {
         file.extend_from_slice(&crate::routes::export_lines(&next.unwrap()).unwrap());
     }
-    let before = source.export(page).collect().await.unwrap();
+    let before = source
+        .export(page, core::num::NonZeroU64::MAX)
+        .collect()
+        .await
+        .unwrap();
 
     let Some((server, rig)) = migrated().await else {
         return;
@@ -1419,7 +1423,11 @@ async fn an_import_of_an_export_reproduces_it_and_passes_verify() {
     assert!(report.skipped_links.is_empty(), "{report:?}");
     assert_eq!(usize::try_from(report.links).unwrap(), before.links.len());
 
-    let after = copy.export(page).collect().await.unwrap();
+    let after = copy
+        .export(page, core::num::NonZeroU64::MAX)
+        .collect()
+        .await
+        .unwrap();
     let held = before
         .tasks
         .iter()

@@ -565,7 +565,8 @@ pub struct ExportSnapshot {
 }
 
 /// One page of an export ([`Store::export`]): at most the page size asked for of one kind of
-/// record, except [`ExportPage::Projects`], which holds every project.
+/// record, except [`ExportPage::Projects`], which holds every project. A page of tasks or of
+/// notes is cut by its text as well ([`within_bytes`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExportPage {
     /// Every project, in key order. Always the first page, sent even when there are none.
@@ -1184,8 +1185,13 @@ pub trait Store: Send + Sync {
     /// database. A record that doesn't decode or breaks a core invariant fails the export,
     /// as for [`Store::tasks`] and [`Store::projects`]: its error is the last page.
     ///
+    /// A page of tasks or notes also ends with the record that takes its text
+    /// ([`Task::text_len`], [`Note::text_len`]) to `bytes` or past it ([`within_bytes`]), so
+    /// large records don't make large pages (GitHub #444). The SurrealDB store reads the
+    /// records' sizes first, then only the next page's records whole.
+    ///
     /// Called from within a Tokio runtime: a store may read on a task of its own.
-    fn export(&self, page: NonZeroU32) -> ExportPages;
+    fn export(&self, page: NonZeroU32, bytes: NonZeroU64) -> ExportPages;
 
     /// Create the file's projects, tasks, notes and links atomically. Recheck on each
     /// conflict. Every event carries the importing agent and `after.imported = true`.

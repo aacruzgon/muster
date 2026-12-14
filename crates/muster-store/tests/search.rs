@@ -15,7 +15,7 @@ mod runtime;
 mod s6;
 
 use core::fmt::Write as _;
-use core::num::NonZeroU32;
+use core::num::{NonZeroU32, NonZeroU64};
 use core::sync::atomic::{AtomicU32, Ordering};
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
@@ -1174,7 +1174,7 @@ fn the_index_finds_what_the_store_finds() {
                 }
             }
             let snapshot = store
-                .export(NonZeroU32::new(5).unwrap())
+                .export(NonZeroU32::new(5).unwrap(), NonZeroU64::MAX)
                 .collect()
                 .await
                 .unwrap();
@@ -1217,7 +1217,7 @@ fn the_index_finds_what_the_store_finds() {
 /// The index of every task in `store`, built from its export, as the test above builds it.
 async fn index_of(store: &SurrealStore, dir: &std::path::Path) -> muster_search::SearchIndex {
     let snapshot = store
-        .export(NonZeroU32::new(5).unwrap())
+        .export(NonZeroU32::new(5).unwrap(), NonZeroU64::MAX)
         .collect()
         .await
         .unwrap();
