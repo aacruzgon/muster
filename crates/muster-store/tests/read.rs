@@ -1259,6 +1259,16 @@ mod query_text {
         range && !ordered && paged
     }
 
+    /// Whether `stmt` is the other shape allowed without `ORDER BY id` (docs/testing.md, "Id
+    /// order is asked for"): a page of one task's notes, ordered by their place in its history,
+    /// `task_rev, task_seq`, which `note_task` holds `UNIQUE`, so `id` would break no tie.
+    pub(super) fn history_page(stmt: &str) -> bool {
+        let words = stmt.split_whitespace().collect::<Vec<_>>().join(" ");
+        let order = "ORDER BY task_rev, task_seq";
+        words.contains(" FROM note WHERE task = $id AND ")
+            && (words.ends_with(order) || words.ends_with(&format!("{order} LIMIT $page")))
+    }
+
     #[test]
     fn every_task_link_and_note_query_says_order_by_id() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/read.rs");
@@ -1281,19 +1291,26 @@ mod query_text {
         let (excepted, bad): (Vec<String>, Vec<String>) = queries
             .iter()
             .flat_map(|q| unordered(q))
-            .partition(|stmt| paged_range(stmt));
+            .partition(|stmt| paged_range(stmt) || history_page(stmt));
         assert!(
             bad.is_empty(),
             "queries that don't end their order in `id`: {bad:#?}"
         );
-        // The exception is one query, a project's page of `tasks`, in its two projections
-        // (whole rows and sizes, GitHub #393), and no other.
-        assert_eq!(excepted.len(), 2, "{excepted:#?}");
+        // The exceptions are two queries, a project's page of `tasks` and a page of `show`'s
+        // notes, each in its two projections (whole rows and sizes, GitHub #393 and #443), and
+        // no other.
+        let (ranges, notes): (Vec<String>, Vec<String>) =
+            excepted.into_iter().partition(|q| paged_range(q));
+        assert_eq!(
+            (ranges.len(), notes.len()),
+            (2, 2),
+            "{ranges:#?} {notes:#?}"
+        );
         assert!(
-            excepted
+            ranges
                 .iter()
                 .all(|q| q.contains("FROM task:[$project_key, $from_number]>..[$project_key, ..]")),
-            "{excepted:#?}"
+            "{ranges:#?}"
         );
     }
 
@@ -1338,6 +1355,18 @@ mod query_text {
             "SELECT * FROM task:[$p, $n]>..[$p, ..] ORDER BY priority LIMIT $page",
         ] {
             assert!(!paged_range(not_excepted), "{not_excepted}");
+        }
+        assert!(history_page(
+            "SELECT * FROM note WHERE task = $id AND a = 1 ORDER BY task_rev, task_seq LIMIT $page"
+        ));
+        for not_excepted in [
+            "SELECT * FROM note WHERE task = $id ORDER BY task_rev, task_seq",
+            "SELECT * FROM note WHERE task >= $id AND a = 1 ORDER BY task_rev, task_seq",
+            "SELECT * FROM note WHERE task = $id AND a = 1 ORDER BY task_rev",
+            "SELECT * FROM note WHERE task = $id AND a = 1 ORDER BY created_at",
+            "SELECT * FROM task WHERE task = $id AND a = 1 ORDER BY task_rev, task_seq",
+        ] {
+            assert!(!history_page(not_excepted), "{not_excepted}");
         }
         for good in [
             "SELECT * FROM task ORDER BY id",

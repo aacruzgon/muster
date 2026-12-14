@@ -9,45 +9,40 @@ use crate::surreal::Connection;
 use crate::surreal::tests::{as_user, raw_conn};
 use crate::test_runtime::run;
 
-/// Each statement, its index, the bounds its scan must name (the cursor's revision, and for a
-/// page's whole rows its last entry's too), and whether it sorts: the notes do, since their
-/// order ends in `id` as every note read's does (docs/testing.md, "Id order is asked for"),
-/// and the events come in the index's order.
-const PAGES: [(&str, &str, &str, &[&str], bool); 4] = [
+/// Each statement, its index, and the bounds its scan must name: the cursor's revision, and
+/// for a page's whole rows its last entry's too.
+const PAGES: [(&str, &str, &str, &[&str]); 4] = [
     (
         "notes sized",
         NOTES_SIZED,
         "note_task",
         &["MoreThanEqual 3"],
-        true,
     ),
     (
         "notes in page",
         NOTES_IN_PAGE,
         "note_task",
         &["MoreThanEqual 3", "LessThanEqual 6"],
-        true,
     ),
     (
         "events sized",
         EVENTS_SIZED,
         "event_task",
         &["MoreThanEqual 3"],
-        false,
     ),
     (
         "events in page",
         EVENTS_IN_PAGE,
         "event_task",
         &["MoreThanEqual 3", "LessThanEqual 6"],
-        false,
     ),
 ];
 
 /// A page of a task's notes or events is a scan of the task's range of its index from the
-/// cursor (and, for the page's whole rows, to its last entry). With the cursor matched by a
-/// filter alone, 4.0.1 scans from the task's first entry, so following every page of a long
-/// history reads it, bodies and all, once a page; for the notes it also sorts it.
+/// cursor (and, for the page's whole rows, to its last entry), in the index's order. With the
+/// cursor matched by a filter alone, 4.0.1 scans from the task's first entry, so following
+/// every page of a long history reads it, bodies and all, once a page. With `id` at the end of
+/// the notes' order it also sorts what it read, for every page (GitHub #463).
 #[test]
 fn history_pages_are_index_range_scans_from_the_cursor() {
     run(|| async {
@@ -63,7 +58,7 @@ fn history_pages_are_index_range_scans_from_the_cursor() {
             .unwrap();
         let conn = raw_conn(&editor);
         let id: TaskId = "uwb-1".parse().unwrap();
-        for (name, sql, index, bounds, sorted) in PAGES {
+        for (name, sql, index, bounds) in PAGES {
             let stmt = Stmt::new(sql)
                 .bind(ID, task_record(&id))
                 .bind(REV, 3_i64)
@@ -76,7 +71,7 @@ fn history_pages_are_index_range_scans_from_the_cursor() {
                 .lines()
                 .filter_map(|line| line.split_whitespace().next())
                 .collect();
-            assert_eq!(ops.contains(&"Sort"), sorted, "{name}:\n{plan}");
+            assert!(!ops.contains(&"Sort"), "{name}:\n{plan}");
             assert_eq!(ops.last(), Some(&"IndexScan"), "{name}:\n{plan}");
             let scan = plan.lines().last().unwrap_or_default();
             assert!(scan.contains(index), "{name}:\n{plan}");

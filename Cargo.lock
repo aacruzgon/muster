@@ -3431,7 +3431,7 @@ checksum = "2195bf6aa996a481483b29d62a7663eed3fe39600c460e323f8ff41e90bdd89b"
 
 [[package]]
 name = "muster"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -3460,7 +3460,7 @@ dependencies = [
 
 [[package]]
 name = "muster-api"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "insta",
  "jiff",
@@ -3474,7 +3474,7 @@ dependencies = [
 
 [[package]]
 name = "muster-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "jiff",
  "proptest",
@@ -3485,7 +3485,7 @@ dependencies = [
 
 [[package]]
 name = "muster-search"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "fastrand",
  "muster-core",
@@ -3500,7 +3500,7 @@ dependencies = [
 
 [[package]]
 name = "muster-store"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "fastrand",
  "getrandom 0.4.3",
@@ -3522,7 +3522,7 @@ dependencies = [
 
 [[package]]
 name = "muster-testkit"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "fastrand",
  "insta",
@@ -3539,7 +3539,7 @@ dependencies = [
 
 [[package]]
 name = "muster-ui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -3567,7 +3567,7 @@ dependencies = [
 
 [[package]]
 name = "musterd"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -7860,7 +7860,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "xtask"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
