@@ -1564,12 +1564,21 @@ pub trait Store: Send + Sync {
     ) -> impl Future<Output = StoreResult<Vec<ChangeSet>>> + Send;
     /// [`Store::changes_since`] for a reader that keeps its own [`FeedPaging`] from one read
     /// to the next: the notifier, each `GET /v1/stream`, the search index's keeper, the clock
-    /// guard. `SHOW CHANGES`
-    /// returns whole change sets, as many as asked for, so each of its pages asks for as many
-    /// as fit a budget at the size of the largest the reader's last page held (GitHub #459).
+    /// guard. `SHOW CHANGES` returns whole change sets, as many as asked for, so each of its
+    /// pages asks for as many as fit a budget at the size of the largest the reader's last
+    /// page held, and at most twice as many as that page held (GitHub #459).
+    ///
+    /// A page that fails after the read has commits, perhaps because its reply passed the
+    /// SDK's limit, ends the read with those commits, as does a read that has used half its
+    /// time; [`FeedPaging::cut_short`] then says so. So fewer than `limit` commits is the
+    /// feed's end only when the read wasn't cut short: a reader goes on from the last commit
+    /// of a read cut short as after a full one. After a failed page the reader's pages ask
+    /// for one change set each until they are past where it failed, so its next read makes
+    /// progress.
+    ///
     /// [`Store::changes_since`] reads with paging of its own, which starts small again on
     /// every call. A store whose replies have no size limit ignores `paging`, as the default
-    /// does.
+    /// does, and is never cut short.
     fn changes_since_paged(
         &self,
         since: Versionstamp,
