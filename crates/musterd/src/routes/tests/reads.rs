@@ -6,6 +6,7 @@ use muster_core::ExitCode;
 use serde_json::{Value, json};
 
 use super::{App, t0};
+use crate::routes::tasks::PAGES_AT_ONCE;
 
 fn ids(list: &Value) -> Vec<&str> {
     list["tasks"]
@@ -72,6 +73,54 @@ async fn list_filters_by_status_label_and_holder() {
     app.get("/tasks?project=nope")
         .await
         .expect_problem(ExitCode::NotFound);
+}
+
+#[tokio::test]
+async fn lists_and_histories_share_a_cap_but_plain_show_and_search_stay_free() {
+    let app = App::new();
+    app.project().await;
+    app.task("antenna").await;
+    // Occupy every turn on the same state the router clones for each request.
+    let mut running = Vec::new();
+    for _ in 0..PAGES_AT_ONCE {
+        running.push(app.state.pages().page().await.unwrap());
+    }
+    let (list, notes, events, both) = tokio::join!(
+        app.get("/tasks?limit=1&after=uwb-1"),
+        app.get("/tasks/uwb-1?notes=true&notes_limit=1"),
+        app.get("/tasks/uwb-1?events=true&events_after=1.0"),
+        app.get("/tasks/uwb-1?notes=true&events=true"),
+    );
+    for busy in [list, notes, events, both] {
+        busy.expect_problem(ExitCode::Busy);
+        assert_eq!(busy.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(busy.headers["retry-after"], "1");
+    }
+    app.get("/tasks/uwb-1").await.expect(StatusCode::OK);
+    app.get("/search?q=antenna").await.expect(StatusCode::OK);
+    // Validation still precedes the wait.
+    for path in [
+        "/tasks?limit=501",
+        "/tasks/uwb-1?notes=true&notes_limit=501",
+    ] {
+        app.get(path).await.expect_problem(ExitCode::BadInput);
+    }
+
+    // A queued list waits past a search's 400 ms and gets the next turn. With only that
+    // turn free, both routes must give it back on success and on a store error.
+    let mut waiting = std::pin::pin!(app.get("/tasks?project=nope"));
+    let early = tokio::time::timeout(std::time::Duration::from_millis(600), &mut waiting).await;
+    assert!(early.is_err(), "answered before a turn came free");
+    drop(running.pop().unwrap());
+    waiting.await.expect_problem(ExitCode::NotFound);
+    app.get("/tasks/uwb-2?notes=true")
+        .await
+        .expect_problem(ExitCode::NotFound);
+    app.get("/tasks/uwb-1?notes=true&events=true")
+        .await
+        .expect(StatusCode::OK);
+    app.get("/tasks").await.expect(StatusCode::OK);
+    drop(app.state.pages().page().await.unwrap());
 }
 
 #[tokio::test]
