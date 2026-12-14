@@ -478,7 +478,7 @@ const GROWTH: u32 = 2;
 /// for, and where its last read stopped.
 ///
 /// A page asks for as many change sets as fit the store's budget (an eighth of the SDK's
-/// limit) at the size of the largest the reader's last page held, at most [`GROWTH`] times as
+/// limit) at the size of the largest the reader's last page held, at most twice as
 /// many as that page held, from one to `SHOW CHANGES`' cap of 1,000; one for the reader's
 /// first page. A page can still meet a burst of commits far larger than those it was sized
 /// for and pass the limit, which resets the connection. Then:
