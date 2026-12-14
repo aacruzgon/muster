@@ -10,7 +10,7 @@ use muster_search::{Builder, SearchIndex, TaskText};
 let dir = tempfile::tempdir().unwrap();
 let mut build = Builder::start(dir.path()).unwrap();
 let mut text = TaskText::new("uwb-17".parse().unwrap(), "Relay restart", "After the outage.");
-text.add_note("The relay came back.");
+text.add_older_note("The relay came back.");
 build.add(&text).unwrap();
 let index: SearchIndex = build.finish(None).unwrap();
 
