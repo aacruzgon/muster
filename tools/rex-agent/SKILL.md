@@ -401,7 +401,9 @@ rex-agent spawn --next --project muster --name m-next -w --role build
   pid file names no running `lease-keep NAME` (logged in `events.log`).
 - **Exit 4 on a renewal** ends the claim in `muster.json` (`"ended"`); unless the worker closed
   or blocked the task itself, the orchestrator is told and the worker's next prompt carries a
-  line telling it to stop.
+  line telling it to stop. A task history that stays busy (exit 5, read three times) leaves who
+  ended the claim unknown: nothing is recorded or told, and the next renewal asks again
+  (GitHub #495).
 - **`rex-agent close NAME`** stops the keeper and releases the task with the last report as a
   `report` note (skipped if the Stop hook already left it); `--done` closes the task with that
   report instead, `--blocked REASON` blocks it on a person. To close the task yourself, do it

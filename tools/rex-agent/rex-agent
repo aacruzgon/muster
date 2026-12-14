@@ -1497,6 +1497,8 @@ MUSTER_RENEW_SECONDS = 300  # the keeper's period: every 5 minutes, or a third o
 MUSTER_CLAIM_TRIES = 3  # the CLI retries under one idempotency key; this repeats it on exit 6
 MUSTER_ENV = ("MUSTER_AGENT", "MUSTER_TASK", "MUSTER_TOKEN", "MUSTER_PROJECT")
 MUSTER_IDENT = ("MUSTER_AGENT_KIND", "MUSTER_LAUNCHER", "MUSTER_RUN")  # K12: who and what ran it
+MUSTER_HISTORY_TRIES = 3  # reads of a task's history that musterd answers busy (#464) ...
+MUSTER_BUSY_PAUSE = 1  # ... this many seconds apart; each read is one `muster show`
 MUSTER_INBOX_TIMEOUT = 15  # seconds for a hook's `muster inbox`: a prompt hook holds the prompt
 NOTICES_KEPT = 2000  # notice numbers remembered per agent for dropping repeats
 NOTICES_LOCK_WAIT = 5  # seconds a hook or a tell waits for the notice log; then it goes on without
@@ -1738,9 +1740,18 @@ def claim_log(d, text):
 
 
 def task_state(claim):
-    """(the task's status, whether the worker itself closed or blocked it), or (None, False)."""
-    p = muster(["--json", "show", claim["task"], "--events"], agent=claim["agent"], timeout=30,
-               bin=claim.get("muster_bin"))
+    """(the task's status, whether the worker itself closed or blocked it), or (None, False);
+    None when musterd stayed busy (exit 5: its pages wait for a turn, GitHub #464) through every
+    read, which leaves the question open, as for `muster run`."""
+    for attempt in range(MUSTER_HISTORY_TRIES):
+        if attempt:
+            time.sleep(MUSTER_BUSY_PAUSE)
+        p = muster(["--json", "show", claim["task"], "--events"], agent=claim["agent"],
+                   timeout=30, bin=claim.get("muster_bin"))
+        if p.returncode != 5:
+            break
+    else:
+        return None
     try:
         got = json.loads(p.stdout) if p.returncode == 0 else {}
         status = got["task"]["status"]
@@ -1764,22 +1775,29 @@ def end_claim(d, claim, how, detail=None, state=(None, False)):
 def claim_lost(d, claim, p, why):
     """Exit 4: the worker no longer holds its task (it expired and was taken, was released,
     closed or blocked, or taken back with --force). Records it, and tells the orchestrator,
-    unless the worker closed or blocked the task itself."""
+    unless the worker closed or blocked the task itself. False, with nothing recorded or told,
+    when the history that says which stayed busy: the next renewal asks again."""
     state = task_state(claim)
+    if state is None:
+        claim_log(d, "%s: %s got exit 4, and the server was too busy to say who ended the claim; "
+                  "asking again later" % (claim["task"], why))
+        return False
     status = state[0]
     end_claim(d, claim, "lost", muster_problem(p), state)
     if state[1]:
-        return
+        return True
     name = os.path.basename(d)
     meta = read_json(os.path.join(d, "meta.json"), {}) or {}
     push_to_orchestrator(d, meta, "[rex-agent] worker %s no longer holds Muster task %s (%s: %s; "
                          "the task is %s). It is told to stop at its next prompt."
                          % (name, claim["task"], why, muster_problem(p), status or "unknown"))
+    return True
 
 
 def muster_renew(d, why, even_ended=False):
     """Renews the run's claim with its stored token and lease: muster's exit code, or None when
-    there is no claim to renew. Exit 4 ends the claim (claim_lost); 5, 6 and the rest are tried
+    there is no claim to renew. Exit 4 ends the claim (claim_lost), unless the history that says
+    who ended it stays busy, which counts as 5; 5, 6 and the rest are tried
     again at the next hook or the keeper's next turn, as `muster run` does. EVEN_ENDED (resume)
     asks the server even when rex-agent gave the claim back, so the answer comes from Muster."""
     claim = live_claim(d)
@@ -1803,7 +1821,8 @@ def muster_renew(d, why, even_ended=False):
         if got.get("mode") == "revived":
             claim_log(d, "%s: renewed (%s), the lapsed claim revived" % (claim["task"], why))
     elif p.returncode == 4:
-        claim_lost(d, claim, p, "renewing it (%s) got exit 4" % why)
+        if not claim_lost(d, claim, p, "renewing it (%s) got exit 4" % why):
+            return 5
     else:
         claim_log(d, "%s: renew (%s) failed: %s (exit %d)" % (claim["task"], why,
                                                               muster_problem(p), p.returncode))
@@ -2225,6 +2244,12 @@ def muster_give_back(d, how, note=None, note_kind=None, reason=None, report=None
         return "%s Muster task %s" % (done, t)
     if p.returncode == 4:
         state = task_state(claim)
+        if state is None:
+            claim_log(d, "%s: %s got exit 4, and the server was too busy to say who ended the "
+                      "claim" % (t, how))
+            return "Muster task %s was not %s: its claim is over, and the server was too busy " \
+                   "to say whether %s closed or blocked it itself: look with `muster show %s " \
+                   "--events`" % (t, done, claim["agent"], t)
         end_claim(d, claim, "lost", muster_problem(p), state)
         return "Muster task %s was no longer %s's (it is %s%s): left as it is" % (
             t, claim["agent"], state[0] or "in an unknown state",
