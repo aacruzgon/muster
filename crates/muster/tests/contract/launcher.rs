@@ -551,6 +551,31 @@ fn a_command_that_closed_its_own_task_keeps_its_exit_status() {
     assert_eq!(bench.left_in_tmp(), 0);
 }
 
+/// `muster run` finds the command's own close on any page of the task's events (GitHub #443):
+/// four edits of a 1.5 MiB body fill two pages at 4 MiB each, so the claim and the close
+/// come on a third.
+#[test]
+fn a_command_that_closed_its_own_task_is_found_past_the_first_page_of_events() {
+    let bench = Bench::with_tasks(1);
+    let large = "relay ".repeat(1536 * 1024 / 6);
+    for n in 1..=4 {
+        let edit = bench.rig.run_with(
+            &["edit", "uwb-1", "--body", "-"],
+            &format!("{n} {large}"),
+            &[],
+        );
+        assert_eq!(edit.code, 0, "{}", edit.stderr);
+    }
+    let close = r#""$MUSTER" close "$MUSTER_TASK" >/dev/null"#;
+    let ran = bench.run(&["--task", "uwb-1", "--close-on-success"], close);
+    assert_eq!(ran.code, 0, "{ran:?}");
+    assert!(
+        ran.stderr.contains("closed or blocked uwb-1 itself"),
+        "{ran:?}"
+    );
+    assert_eq!(bench.task().status, Status::Closed);
+}
+
 #[test]
 fn a_command_that_closed_its_own_task_is_not_signalled_by_the_next_renewal() {
     let bench = Bench::with_tasks(1);
