@@ -67,7 +67,7 @@ fn difference(got: &[u8], want: &[u8]) -> (usize, f64) {
 /// a few changed words through on a large image.
 fn cells_text(snapshot: &Snapshot, r: &Render) -> String {
     let model = Model::new(snapshot, snapshot.taken_at, r.tz.clone());
-    let pixels = if r.screen == Screen::Narrow || r.cols < 60 {
+    let pixels = if r.screen.is_text() || r.cols < 60 {
         Pixels::TextOnly
     } else {
         Pixels::Drawn
@@ -301,5 +301,93 @@ fn a_long_list_renders_on_short_panes() {
     let s = with_more_agents(&three_machines("needs-you"), 20);
     for size in [(1820, 300), (1820, 640), (2400, 500), (700, 400)] {
         render_png(&s, &render(Screen::Overview, size, Mode::Dark)).unwrap();
+    }
+}
+
+/// The debrief (03) after 4 h 37 m away: the sentence, the lanes, the changes ranked for
+/// you and the board then and now.
+#[test]
+fn debrief_wide_light() {
+    check(
+        "debrief-2400x1600-light",
+        "since-you-left",
+        Screen::Debrief,
+        (2400, 1600),
+        Mode::Light,
+    );
+}
+
+/// The debrief at 130 columns, dark.
+#[test]
+fn debrief_two_columns_dark() {
+    check(
+        "debrief-1820x1400-dark",
+        "since-you-left",
+        Screen::Debrief,
+        (1820, 1400),
+        Mode::Dark,
+    );
+}
+
+/// The debrief's narrow text form (11's rules).
+#[test]
+fn debrief_narrow_dark() {
+    check(
+        "debrief-narrow-760x1600-dark",
+        "since-you-left",
+        Screen::Debrief,
+        (760, 1600),
+        Mode::Dark,
+    );
+}
+
+/// The inbox and the attention model (07): the funnel, the budget, the rules, your inbox
+/// with a flood grouped and a chattering check held as one.
+#[test]
+fn inbox_wide_light() {
+    check(
+        "inbox-2400x1600-light",
+        "since-you-left",
+        Screen::Inbox,
+        (2400, 1600),
+        Mode::Light,
+    );
+}
+
+/// The inbox at 130 columns, dark.
+#[test]
+fn inbox_two_columns_dark() {
+    check(
+        "inbox-1820x1400-dark",
+        "since-you-left",
+        Screen::Inbox,
+        (1820, 1400),
+        Mode::Dark,
+    );
+}
+
+/// The inbox's narrow text form.
+#[test]
+fn inbox_narrow_light() {
+    check(
+        "inbox-narrow-760x1600-light",
+        "since-you-left",
+        Screen::Inbox,
+        (760, 1600),
+        Mode::Light,
+    );
+}
+
+/// The new screens on panes of every size, from a snapshot with and without what they
+/// read: each draws without a panic.
+#[test]
+fn the_debrief_and_inbox_render_on_any_pane() {
+    for name in ["since-you-left", "needs-you", "all-clear", "cannot-vouch"] {
+        let s = fixture(name);
+        for screen in [Screen::Debrief, Screen::Inbox] {
+            for size in [(1820, 300), (1400, 900), (700, 400), (300, 200)] {
+                render_png(&s, &render(screen, size, Mode::Dark)).unwrap();
+            }
+        }
     }
 }

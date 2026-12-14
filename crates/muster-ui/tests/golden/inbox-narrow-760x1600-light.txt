@@ -1,0 +1,57 @@
+ muster 4 Inbox   ◆ 2 need you
+ interrupts this hour 1 of 4 · queued 3 · shelved 0
+
+ YOUR INBOX 21 unread as 8 items · read to #1870 ────
+ ● #2011 17:31 health                       interrupt
+   push failures fail: webhook:phone 3 of 4 batches …
+ ◆ #2004 17:16 blocked                          queue
+   mus-61 · read_password: strip every trailing newl…
+ ◆ #1997 16:38 blocked                          queue
+   uwb-142 · Need measured heights of anchors 3 and …
+ ▲ #1990 16:23 chatter                          queue
+   notifier cursor warn→ok→warn · 3×
+ · #1969 16:00 group                           record
+   12 notices in 5m · 12 ready
+ · #1885 15:24 health                          record
+   notifier lag ok: p95 9 s (131 notices)
+ · #1878 15:10 health                          record
+   notifier lag warn: p95 22 s (120 notices)
+ ✕ #1871 14:20 expired                        ambient
+   gfs-208: the lease expired
+
+ FUNNEL since your last look ────────────────────────
+ 93 events → 21 notices → 3 queued → 1 interrupts
+
+ RULES kind → tier ──────────────────────────────────
+ ◆ blocked on person                            QUEUE
+ ● health fail                              INTERRUPT
+ ▲ health warn                                  QUEUE
+ ✕ expired                                      QUEUE
+ ● orchestrator silent                      INTERRUPT
+ ● can't vouch                                 SCREEN
+ · health ok · blocked                         RECORD
+ · lease_expiring etc.                         RECORD
+ · ready/claimed/closed                        RECORD
+
+ EVERY INBOX muster_inbox_unread ────────────────────
+ agent                                         unread
+ mac:human                                         21
+ mac:uwb-fw-ota                                     2
+ debian:codex-c4-run                                1
+ mac:alancruz-ad                                    0
+ mac:r4-notifier                                    0
+ push target and last push per agent: not available
+ yet · the API keeps them the agent's own (DESIGN.md
+ §8, item 6)
+
+
+
+
+
+
+
+
+
+
+
+  1  overview    6  debrief    q  quit      at @inbox

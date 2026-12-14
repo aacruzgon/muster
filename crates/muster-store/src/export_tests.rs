@@ -296,9 +296,15 @@ fn uwb(n: u32) -> TaskId {
 }
 
 /// Writes made while an export is held between its pages: a task created after the last, a
-/// claim and a renewal of the last task, an edge and a note. None waits for the export (each
-/// has its own 2-second deadline), and none is in it: the export is the snapshot of its
-/// `begin`, read before the writes, page after page.
+/// claim and a renewal of the last task, an edge and a note. None waits for the export, and
+/// none is in it: the export is the snapshot of its `begin`, read before the writes, page
+/// after page.
+///
+/// No clock times the writes, which on a loaded machine are slow for their own reasons
+/// (GitHub #481). Nothing reads the export while they are made, so it can't end before its
+/// minute's bound. A write that waited for it would miss its own 2-second deadline and
+/// fail, or, waiting outside that deadline, get through only once the bound had ended the
+/// export, whose remaining pages would then be an error.
 async fn writes_between_pages_are_invisible(store: &SurrealStore) {
     seed_five(store).await;
     let before = export_within(store, page(1000), ALL, Duration::from_mins(1))
@@ -317,7 +323,6 @@ async fn writes_between_pages_are_invisible(store: &SurrealStore) {
     // The export is held: its reader has the projects and the first task, and the channel
     // takes two pages more. The fifth task, the edges and the notes are read after this.
     let now: Timestamp = "2026-12-13T10:01:00Z".parse().unwrap();
-    let start = tokio::time::Instant::now();
     let task = NewTask {
         project: "uwb".parse().unwrap(),
         title: Title::new("Written during the export").unwrap(),
@@ -373,14 +378,9 @@ async fn writes_between_pages_are_invisible(store: &SurrealStore) {
         )
         .await
         .unwrap();
-    assert!(
-        start.elapsed() < Duration::from_secs(2),
-        "the writes waited for the export: {:?}",
-        start.elapsed()
-    );
 
     while let Some(page) = pages.next().await {
-        got.push(page.unwrap());
+        got.push(page.expect("the export outlives the writes: none waited for it to end"));
     }
     reading.await.unwrap();
     // The pages read after the writes: the fifth task's at least, so the race happened.

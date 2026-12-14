@@ -66,7 +66,7 @@ pub(crate) use {export::lines as export_lines, import::decode as decode_import};
 mod tests;
 
 pub(crate) use machines::Reports;
-pub(crate) use tasks::SearchGate;
+pub(crate) use tasks::{PageGate, SearchGate};
 
 /// The operations of `OPERATIONS` that another task serves, merged beside these routes by
 /// `lib.rs`: `GET /v1/doctor` is O2's (`doctor::router`) and `GET /v1/stream` is R4's
