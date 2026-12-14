@@ -689,7 +689,7 @@ fn figures(r: &Record, role: Role) -> [Figure; 8] {
     };
     // What the audits of the closes judged say.
     let audits = |value: String, what, ink| {
-        let none = r.unjudged > 0 && r.read == 0 && r.due == 0;
+        let none = r.unjudged > 0 && r.judged == 0;
         Figure {
             value: if none { NO_NUMBER.to_owned() } else { value },
             what,

@@ -348,6 +348,47 @@ fn the_track_record_says_how_many_tasks_its_numbers_leave_out() {
     );
     // What the task list says is known.
     assert!(page.contains("14 tasks held 6 closed done"), "{page}");
+    // A busy server can stop a full read after the claimed task, which is read first:
+    // the claims' figures count it, the audits' still count no close that was read.
+    let claimed = fixture_with("agent-detail", |v| {
+        v["dossiers"]["details"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|d| d["task"]["id"] == "mus-88");
+    });
+    for cols in [36, 54] {
+        let page = flat(&lines(&detail(&claimed, agent(), cols)));
+        for said in [
+            "– closes audited · 6 not read",
+            "– missed audits · fail · 6 not read",
+            "0 released · 13 not read",
+        ] {
+            assert!(page.contains(said), "{cols}: {said}\n{page}");
+        }
+    }
+    let page = lines(&detail(&claimed, agent(), 171));
+    assert!(!page.contains("0/0"), "{page}");
+    assert!(page.contains("– · 6 not read"), "{page}");
+    // One close read, though it was due no audit, is counted: 0 of 0, not unknown.
+    let one = fixture_with("agent-detail", |v| {
+        v["dossiers"]["details"]
+            .as_array_mut()
+            .unwrap()
+            .retain_mut(|d| {
+                if d["task"]["id"] == "mus-19" {
+                    d["notes"] = json!([]);
+                    d["task"]["report"] = Value::Null;
+                }
+                d["task"]["id"] == "mus-88" || d["task"]["id"] == "mus-19"
+            });
+        for t in v["tasks"].as_array_mut().unwrap() {
+            if t["id"] == "mus-19" {
+                t["report"] = Value::Null;
+            }
+        }
+    });
+    let page = flat(&lines(&detail(&one, agent(), 54)));
+    assert!(page.contains("0/0 closes audited · 5 not read"), "{page}");
     // Read in part, the numbers stand with what they leave out.
     let some = fixture_with("agent-detail", |_| {});
     let page = flat(&lines(&detail(&some, agent(), 54)));

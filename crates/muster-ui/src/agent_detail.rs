@@ -107,6 +107,8 @@ pub struct Record {
     /// Closes done whose work went up before audit tasks began, with none linked: no
     /// audit recorded, not counted either way.
     pub before_audits: usize,
+    /// Closes done whose links were read, due an audit or not.
+    pub judged: usize,
     /// Closes done whose links weren't read: whether they had an audit isn't known.
     pub unjudged: usize,
     /// The median claim, over the claims read in full that ended.
@@ -488,6 +490,7 @@ fn audits(
         r.unjudged += 1;
         return;
     };
+    r.judged += 1;
     if let Some(newest) = focus::linked_audits(&s.tasks, &t.id, links).last() {
         r.due += 1;
         r.audited += 1;
