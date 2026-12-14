@@ -37,9 +37,9 @@ use std::time::Instant;
 use muster_api::{
     API_VERSION, HEADER_AGENT, HEADER_AGENT_KIND, HEADER_AGENT_LAUNCHER, HEADER_AGENT_PASSIVE,
     HEADER_AGENT_RUN, HEADER_API_VERSION, HEADER_CLI_VERSION, HEADER_IDEMPOTENCY_KEY,
-    HEADER_MIN_CLI_VERSION, Method, Problem,
+    HEADER_MIN_CLI_VERSION, Method, Problem, TaskDetail,
 };
-use muster_core::{AgentId, AgentKind, ExitCode, IdempotencyKey};
+use muster_core::{AgentId, AgentKind, ExitCode, IdempotencyKey, TaskId};
 use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Serialize};
 use ureq::http;
@@ -61,8 +61,11 @@ const COMPRESS_OVER: usize = 1024;
 const ZSTD: &str = "zstd";
 
 /// The largest answer once decompressed: what ureq reads of one at most. For a streamed
-/// answer, the largest line.
-const MAX_ANSWER: u64 = 10 * 1024 * 1024;
+/// answer, the largest line. The largest answer `musterd` means to send is a task with a page
+/// of its notes and one of its events, each of which ends with the entry that takes it to
+/// 4 MiB or past it, so under 8 MiB of text, and twice that for an event that holds a body
+/// before and after an edit.
+const MAX_ANSWER: u64 = 32 * 1024 * 1024;
 
 /// How long a streamed answer's body may take once its headers have arrived: the server's
 /// bound on an export, 4 minutes (`muster_store::EXPORT_TIMEOUT`), and two minutes more for
@@ -259,6 +262,50 @@ impl Client {
         query: &[(&str, &str)],
     ) -> Result<T, ClientError> {
         self.send(Method::Get, path, query, None)
+    }
+
+    /// `GET /v1/tasks/{id}`: the task and its links, with every one of its notes and events
+    /// when asked for. `musterd` sends them in pages, so this follows `notes_next` and
+    /// `events_next` to the end, a list at a time; the task and links are the first
+    /// answer's. A note or event written between two pages comes with a later one. A server
+    /// from before the pages sends everything at once and no cursor.
+    ///
+    /// # Errors
+    /// As [`Client::read`], for any of the pages.
+    pub fn task_detail(
+        &self,
+        id: &TaskId,
+        notes: bool,
+        events: bool,
+    ) -> Result<TaskDetail, ClientError> {
+        let path = format!("/tasks/{id}");
+        let mut query = Vec::new();
+        if events {
+            query.push(("events", "true"));
+        }
+        if notes {
+            query.push(("notes", "true"));
+        }
+        let mut detail: TaskDetail = self.read(&path, &query)?;
+        while let Some(after) = detail.notes_next.take() {
+            let query = [("notes", "true"), ("notes_after", after.as_str())];
+            let page: TaskDetail = self.read(&path, &query)?;
+            detail
+                .notes
+                .get_or_insert_default()
+                .extend(page.notes.unwrap_or_default());
+            detail.notes_next = page.notes_next;
+        }
+        while let Some(after) = detail.events_next.take() {
+            let query = [("events", "true"), ("events_after", after.as_str())];
+            let page: TaskDetail = self.read(&path, &query)?;
+            detail
+                .events
+                .get_or_insert_default()
+                .extend(page.events.unwrap_or_default());
+            detail.events_next = page.events_next;
+        }
+        Ok(detail)
     }
 
     /// `GET /v1{path}?{query}` returning `application/x-ndjson`, read as it arrives: each line
@@ -1150,7 +1197,7 @@ pub enum ResponseError {
     /// The answer says it is zstd and doesn't decompress.
     #[error("the server's compressed answer couldn't be read")]
     Undecompressible(#[source] std::io::Error),
-    /// The answer is over 10 MiB once decompressed.
+    /// The answer is over 32 MiB once decompressed.
     #[error("the server's answer is over {MAX_ANSWER} bytes")]
     TooLarge,
     /// The answer isn't the type the operation returns.
@@ -1627,19 +1674,19 @@ mod tests {
 
     #[test]
     fn a_streamed_answer_outlasts_the_request_deadline_and_the_answer_cap() {
-        // 12 chunks of 1 MiB of lines, 100 ms apart: 12 MiB in 1.2 s, against a deadline of
-        // 0.9 s and the 10 MiB cap of an answer read whole.
+        // 34 chunks of 1 MiB of lines, 40 ms apart: 34 MiB in 1.36 s, against a deadline of
+        // 0.9 s and the 32 MiB cap of an answer read whole.
         let line = format!("{{\"a\":\"{}\"}}\n", "x".repeat(1017));
         assert_eq!(line.len(), 1026);
         let chunk = line.repeat(1022);
         let server = TestServer::start(vec![Act::Chunked {
-            chunks: vec![chunk; 12],
-            pause: Duration::from_millis(100),
+            chunks: vec![chunk; 34],
+            pause: Duration::from_millis(40),
             end: true,
         }]);
         let (lines, end) = streamed(&client_with(&server, fast()));
         end.unwrap();
-        assert_eq!(lines.len(), 12 * 1022);
+        assert_eq!(lines.len(), 34 * 1022);
         assert!(lines.iter().all(|l| l.len() == 1025));
         assert_eq!(server.seen().len(), 1);
     }
