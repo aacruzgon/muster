@@ -190,7 +190,19 @@ fn tabs_keys_cards_and_strips_answer_a_click() {
             assert_eq!(text_at(&Target::Key('5')), "5 Health");
         }
         assert!(text_at(&Target::Key('q')).contains("quit"));
-        // Each card and each strip opens its task; the cards come first.
+        // Each card opens its task, and each strip its agent; the cards come first.
+        let agents: Vec<String> = f
+            .hot
+            .iter()
+            .filter_map(|(_, t)| match t {
+                Target::Agent(id) => Some(id.to_string()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            agents.contains(&"mac:uwb-fw-ota".to_owned()),
+            "{cols}: {agents:?}"
+        );
         let tasks: Vec<String> = f
             .hot
             .iter()
@@ -200,7 +212,6 @@ fn tabs_keys_cards_and_strips_answer_a_click() {
             })
             .collect();
         assert_eq!(tasks[..2], ["uwb-142", "mus-61"], "{cols}");
-        assert!(tasks.contains(&"uwb-151".to_owned()), "{cols}: {tasks:?}");
         // A click in a card's body finds the card.
         let (card, _) = f
             .hot
@@ -1766,7 +1777,7 @@ fn every_agent_is_reached_by_scrolling_and_a_marker_answers_a_click() {
     let ids: Vec<String> = Model::new(&s, s.taken_at, TimeZone::UTC)
         .strips
         .iter()
-        .map(|s| s.task.to_string())
+        .map(|s| s.agent.to_string())
         .collect();
     for (cols, rows) in [(130, 50), (182, 50), (80, 40)] {
         let most = scrolled(&s, cols, rows, 0).0.agents.unwrap().most;
@@ -1774,7 +1785,7 @@ fn every_agent_is_reached_by_scrolling_and_a_marker_answers_a_click() {
         for from in 0..=most {
             let (f, _) = scrolled(&s, cols, rows, from);
             seen.extend(f.hot.iter().filter_map(|(area, t)| match t {
-                Target::Task(id) if f.agents.unwrap().area.contains(area.as_position()) => {
+                Target::Agent(id) if f.agents.unwrap().area.contains(area.as_position()) => {
                     Some(id.to_string())
                 }
                 _ => None,
@@ -1851,7 +1862,7 @@ fn the_agents_list_counts_exactly_what_it_hides_at_every_size() {
                                 .hot
                                 .iter()
                                 .filter_map(|(area, t)| match t {
-                                    Target::Task(id) if list.area.contains(area.as_position()) => {
+                                    Target::Agent(id) if list.area.contains(area.as_position()) => {
                                         Some(id.to_string())
                                     }
                                     _ => None,
@@ -1894,4 +1905,92 @@ fn the_agents_list_counts_exactly_what_it_hides_at_every_size() {
             }
         }
     }
+}
+
+/// Notes and events this poll didn't read, as they stayed busy, say so wherever they are
+/// shown: with when an earlier poll read them, or that none were (GitHub #495).
+#[test]
+fn notes_from_an_earlier_poll_say_so() {
+    let fresh = fixture("needs-you");
+    let held = fixture_with(|v| {
+        v["busy_notes"] = serde_json::json!({ "mus-88": "2026-12-08T17:39:00Z", "mus-91": null });
+        let details = v["details"].as_array_mut().unwrap();
+        details.retain(|d| d["task"]["id"] != "mus-91");
+    });
+    // Wide, the text form, and a wide pane too short for a row of its own.
+    for (cols, rows, words) in [
+        (171, 57, "notes as of 17:39 (the server was busy)"),
+        (54, 57, "notes as of 17:39, server busy"),
+        (171, 34, "as of 17:39, server busy"),
+    ] {
+        let page = text(&held, Screen::Overview, cols, rows);
+        assert!(page.contains(words), "{cols}x{rows}\n{page}");
+        assert!(!text(&fresh, Screen::Overview, cols, rows).contains("server"));
+    }
+    for (cols, words) in [
+        (171, "notes not read (the server was busy)"),
+        (54, "notes not read, server busy"),
+    ] {
+        let page = text(&held, Screen::Overview, cols, 57);
+        assert!(page.contains(words), "{cols}\n{page}");
+        assert!(!page.contains("no note since the claim"), "{page}");
+    }
+}
+
+/// The task view says it too, and lays itself out again when only that changes.
+#[test]
+fn an_opened_task_says_its_notes_are_from_an_earlier_poll() {
+    let fresh = fixture("needs-you");
+    let held = fixture_with(|v| {
+        v["busy_notes"] = serde_json::json!({ "mus-88": "2026-12-08T17:39:00Z" });
+    });
+    let id = "mus-88".parse().unwrap();
+    for cols in [171, 54] {
+        let mut layout = screens::detail::Layout::default();
+        let mut opened = |s: &Snapshot| {
+            let model = Model::new(s, s.taken_at, TimeZone::UTC);
+            let mut canvas = Canvas::new(cols, 57, Theme::new(Mode::Light), Pixels::TextOnly);
+            screens::detail::draw_with(&model, &mut canvas, Screen::Overview, &id, 0, &mut layout);
+            format!("{:?}", canvas.finish().cells)
+        };
+        assert!(!opened(&fresh).contains("server was busy"));
+        let page = opened(&held);
+        assert!(
+            page.contains("notes as of 17:39 (the server was busy)"),
+            "{page}"
+        );
+        assert!(!opened(&fresh).contains("server was busy"));
+    }
+}
+
+/// The debrief names the tasks whose events are from an earlier poll.
+#[test]
+fn the_debrief_says_which_events_are_from_an_earlier_poll() {
+    let fresh = fixture("since-you-left");
+    let mut v = serde_json::to_value(&fresh).unwrap();
+    let tasks = v["history"]["answered"]["tasks"].as_array_mut().unwrap();
+    for task in tasks.iter_mut().filter(|t| t["task"] == "uwb-151") {
+        task["as_of"] = serde_json::json!("2026-12-08T17:39:00Z");
+    }
+    let held: Snapshot = serde_json::from_value(v).unwrap();
+    for cols in [171, 54] {
+        let page = text(&held, Screen::Debrief, cols, 57);
+        assert!(
+            page.contains("events as of 17:39 (the server was busy): uwb-151"),
+            "{cols}\n{page}"
+        );
+        assert!(!text(&fresh, Screen::Debrief, cols, 57).contains("server was busy"));
+    }
+    // Many of them: the line wraps in a narrow pane, so the names aren't cut off.
+    let mut v = serde_json::to_value(&held).unwrap();
+    let tasks = v["history"]["answered"]["tasks"].as_array_mut().unwrap();
+    for task in tasks.iter_mut().take(5) {
+        task["as_of"] = serde_json::json!("2026-12-08T17:39:00Z");
+    }
+    let many: Snapshot = serde_json::from_value(v).unwrap();
+    let page = text(&many, Screen::Debrief, 54, 57);
+    assert!(
+        page.contains("mus-88") && page.contains("+2 more"),
+        "{page}"
+    );
 }

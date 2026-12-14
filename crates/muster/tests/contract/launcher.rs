@@ -655,7 +655,8 @@ fn a_history_that_stays_busy_is_exit_5_not_a_lost_lease() {
         &["--task", "uwb-1", "--close-on-success"],
         r#"echo 'kept' > "$MUSTER_REPORT"; "$MUSTER" close "$MUSTER_TASK" >/dev/null"#,
     );
-    assert!(busy.answered() > 1, "{ran:?}");
+    // `muster run`'s own five reads: the client's retries are off, or each would be three.
+    assert_eq!(busy.answered(), 5, "{ran:?}");
     assert_eq!(ran.code, 5, "{ran:?}");
     assert!(ran.stderr.contains("muster show uwb-1 --events"), "{ran:?}");
     assert!(ran.stderr.contains("the report wasn't recorded"), "{ran:?}");

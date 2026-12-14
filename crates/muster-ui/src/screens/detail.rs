@@ -1,5 +1,5 @@
-//! A task as `muster show <id> --notes` prints it, opened by a click on a "needs you"
-//! card or an agent's strip, until the detail screens (wireframes 05 and 06) exist.
+//! A task as `muster show <id> --notes` prints it, opened by `b` in the task's detail
+//! (wireframe 05) to read the whole of it.
 //! It is drawn from the answers already read: the view reads each claimed task and each
 //! task blocked on a person with its notes, so a click sends no request. The body,
 //! the acceptance criteria, the report and the notes are Markdown, set as text styles
@@ -25,12 +25,16 @@ use crate::theme::{Ink, Style, Theme};
 /// it stays left-aligned and wraps here.
 pub const MEASURE: u16 = 120;
 
+/// What an opened task's lines are laid out from: its id, the task as read, what says its
+/// notes are from an earlier poll, the measure and the theme.
+type Key = (TaskId, Option<TaskDetail>, Option<String>, u16, Theme);
+
 /// An opened task's lines as last laid out, and what they were laid out from: the
 /// task as read, the measure and the theme. Setting Markdown is the costly part of a
 /// frame, so a frame that changes none of these only paints.
 #[derive(Debug, Default)]
 pub struct Layout {
-    key: Option<(TaskId, Option<TaskDetail>, u16, Theme)>,
+    key: Option<Key>,
     lines: Vec<Line>,
     builds: u64,
 }
@@ -45,12 +49,18 @@ impl Layout {
     /// them, or the task as read, changed.
     fn lines(&mut self, m: &Model<'_>, id: &TaskId, measure: u16, theme: Theme) -> &[Line] {
         let detail = m.snapshot.details.iter().find(|d| d.task.id == *id);
-        let fresh = self.key.as_ref().is_some_and(|(kid, kd, km, kt)| {
-            kid == id && kd.as_ref() == detail && *km == measure && *kt == theme
+        let busy = m.busy_notes(id, false);
+        let fresh = self.key.as_ref().is_some_and(|(kid, kd, kb, km, kt)| {
+            kid == id && kd.as_ref() == detail && *kb == busy && *km == measure && *kt == theme
         });
         if !fresh {
             self.lines = lines(detail, id, measure, theme.style());
-            self.key = Some((id.clone(), detail.cloned(), measure, theme));
+            // Above the task, so it is read before the notes it is about.
+            if let Some(said) = busy.as_ref().filter(|_| detail.is_some()) {
+                let said = Line::text(said.clone(), Pen::new(Ink::Warn));
+                self.lines.splice(0..0, [said, Line::blank()]);
+            }
+            self.key = Some((id.clone(), detail.cloned(), busy, measure, theme));
             self.builds += 1;
         }
         &self.lines
