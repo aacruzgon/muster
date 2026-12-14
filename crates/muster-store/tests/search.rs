@@ -1111,3 +1111,105 @@ fn search_cost_within_a_project_and_across_all() {
         assert!(every[0].matched.contains(&Body));
     });
 }
+
+// ---------------------------------------------------------------------------------------------
+// The tantivy index (`muster-search`, GitHub #455)
+// ---------------------------------------------------------------------------------------------
+
+/// Words where the two analyzers could differ: letters next to digits (`p0`, `IPv6`, `the1`),
+/// stopwords alone, inside words and in any case, case folding (`ſuch`), other scripts, numbers
+/// that are no word characters for the regex (`²`), stems, and punctuation.
+const INDEX_VOCABULARY: [&str; 24] = [
+    "relay",
+    "Relays",
+    "outage",
+    "restarting",
+    "p0-2",
+    "p0",
+    "2",
+    "IPv6",
+    "ipv",
+    "6",
+    "the1",
+    "The",
+    "in",
+    "x_the_y",
+    "\u{17f}uch",
+    "\u{b2}the\u{b2}",
+    "caf\u{e9}",
+    "CAF\u{c9}",
+    "\u{4e2d}\u{6587}",
+    "fail?",
+    "-",
+    "\u{2014}",
+    "there's",
+    "s",
+];
+
+/// The index finds what the store's search finds in SurrealDB, matched in the same fields, in
+/// every project and in one: tasks, their notes and the index built from the store's export,
+/// over random corpora (fixed seed) of words where the analyzers could differ.
+#[test]
+fn the_index_finds_what_the_store_finds() {
+    run(|| async {
+        let mut runner = TestRunner::new(Config {
+            rng_seed: RngSeed::Fixed(0x4_5500),
+            ..Config::default()
+        });
+        let strategy = corpus(INDEX_VOCABULARY.len());
+        let mut hits_seen = 0;
+        let mut queries_run = 0;
+        for case in 0..6 {
+            let (texts, queries) = strategy.new_tree(&mut runner).unwrap().current();
+            let Some((server, store)) = setup().await else {
+                return;
+            };
+            let keys = [project(&store, "uwb").await, project(&store, "web").await];
+            for (n, text) in texts.iter().enumerate() {
+                let title = format!("t{n} {}", sentence(&text.title, &INDEX_VOCABULARY));
+                let body = sentence(&text.body, &INDEX_VOCABULARY);
+                let id = task(&store, &keys[n % 2], &title, &body).await;
+                for words in &text.notes {
+                    note(&server, &id, &sentence(words, &INDEX_VOCABULARY)).await;
+                }
+            }
+            let snapshot = store
+                .export(NonZeroU32::new(5).unwrap())
+                .collect()
+                .await
+                .unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let mut build = muster_search::Builder::start(dir.path()).unwrap();
+            for t in &snapshot.tasks {
+                let mut text =
+                    muster_search::TaskText::new(t.id.clone(), t.title.as_str(), t.body.clone());
+                for n in snapshot.notes.iter().filter(|n| n.task == t.id) {
+                    assert!(text.add_note(&n.body));
+                }
+                build.add(&text).unwrap();
+            }
+            let index = build.finish(None).unwrap();
+
+            for query in &queries {
+                let text = sentence(query, &INDEX_VOCABULARY);
+                let Ok(search_text) = SearchText::new(text.as_str()) else {
+                    continue;
+                };
+                for project in [None, Some(&keys[0]), Some(&keys[1])] {
+                    let want = by_task(&search(&store, project, &text).await);
+                    let got: BTreeMap<TaskId, BTreeSet<SearchField>> = index
+                        .search(project, &search_text, NonZeroU32::MAX)
+                        .unwrap()
+                        .into_iter()
+                        .map(|h| (h.task, h.matched))
+                        .collect();
+                    assert_eq!(got, want, "case {case}, {project:?}, {text:?}");
+                    hits_seen += got.len();
+                    queries_run += 1;
+                }
+            }
+        }
+        assert!(queries_run > 100, "{queries_run}");
+        assert!(hits_seen > 50, "{hits_seen}");
+    });
+}

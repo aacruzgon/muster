@@ -635,3 +635,118 @@ fn every_cut_reads_as_0009s_regexes_read_the_whole_text() {
         }
     });
 }
+
+// ---------------------------------------------------------------------------------------------
+// The search index's analyzer (`muster-search`, GitHub #455)
+// ---------------------------------------------------------------------------------------------
+
+/// Where letters meet digits, which S7's prototype read otherwise (PR #448's audit): SurrealDB
+/// drops the stopwords before its `class` tokenizer splits letters from digits, so `the1` keeps
+/// `the`, and splits `p0` and `IPv6`.
+const LETTERS_AND_DIGITS: [&str; 14] = [
+    "p0",
+    "P0-2",
+    "IPv6",
+    "ipv6addr",
+    "the1",
+    "1the",
+    "a1b2c3",
+    "in2out",
+    "x86_64",
+    "v1.2.3-rc4",
+    "caf\u{e9}42",
+    "\u{2160}\u{2161}7",
+    "\u{663}\u{664}abc",
+    "Th3 r3lay",
+];
+
+/// The index's analyzer makes the terms SurrealDB's `words` analyzer makes, in the same order,
+/// of the audit's inputs, of letters next to digits, and of random text up to 4 MiB: so the
+/// index holds what SurrealDB's full-text indexes hold, and a search asks it for the same terms.
+#[test]
+fn the_index_s_analyzer_makes_surrealdb_s_terms() {
+    run(|| async {
+        let db = functions().await;
+        let analyze = |text: String| {
+            let db = db.clone();
+            async move {
+                let mut reply = db
+                    .query("RETURN search::analyze('words', $text)")
+                    .bind(("text", text))
+                    .await
+                    .unwrap();
+                let terms: Vec<String> = reply.take(0).unwrap();
+                terms
+            }
+        };
+        let mut texts: Vec<String> = INPUTS
+            .iter()
+            .chain(&LETTERS_AND_DIGITS)
+            .chain(&TOKENS)
+            .map(|&t| t.to_owned())
+            .collect();
+        for word in STOPWORDS {
+            texts.push(format!("{word} {} {word}1 1{word}", word.to_uppercase()));
+        }
+        let mut random = fastrand::Rng::with_seed(0x455);
+        for _ in 0..300 {
+            let mut text = String::new();
+            for _ in 0..random.usize(1..30) {
+                let pool: &[&str] = if random.bool() {
+                    &TOKENS
+                } else {
+                    &LETTERS_AND_DIGITS
+                };
+                text.push_str(pool[random.usize(..pool.len())]);
+                text.push_str([" ", "", "-", "\u{a0}"][random.usize(..4)]);
+            }
+            texts.push(text);
+        }
+        for (seed, bytes) in (0x455..).zip([1_000, 100_000, LIMIT + LIMIT / 2, 4 * LIMIT - 1024]) {
+            texts.push(text(seed, bytes));
+        }
+        for text in texts {
+            let want = analyze(text.clone()).await;
+            assert!(
+                muster_search::terms(&text) == want,
+                "{} bytes: {:?}",
+                text.len(),
+                text.get(..80)
+            );
+        }
+    });
+}
+
+/// A term over tantivy's limit, which SurrealDB keeps whole, the index cuts to its first
+/// `MAX_TERM_BYTES` bytes; every other term is the same.
+#[test]
+fn a_term_over_tantivy_s_limit_is_cut() {
+    run(|| async {
+        let db = functions().await;
+        let long = "relay42".repeat(20_000);
+        let text = format!("the {long} end");
+        let mut reply = db
+            .query("RETURN search::analyze('words', $text)")
+            .bind(("text", text.clone()))
+            .await
+            .unwrap();
+        let mut want: Vec<String> = reply.take(0).unwrap();
+        assert!(
+            want.iter()
+                .all(|t| t.len() <= muster_search::MAX_TERM_BYTES)
+        );
+        assert_eq!(muster_search::terms(&text), want);
+        let word = "z".repeat(muster_search::MAX_TERM_BYTES + 10);
+        let mut reply = db
+            .query("RETURN search::analyze('words', $text)")
+            .bind(("text", word.clone()))
+            .await
+            .unwrap();
+        want = reply.take(0).unwrap();
+        assert_eq!(want, std::slice::from_ref(&word));
+        assert_eq!(
+            muster_search::terms(&word),
+            [word[..muster_search::MAX_TERM_BYTES].to_owned()]
+        );
+    });
+}
