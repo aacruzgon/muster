@@ -8,6 +8,7 @@
 //! mean for the human (needs you, went wrong, done, new), not by time.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 
 use jiff::{SignedDuration, Timestamp};
 use muster_api::{ActorView, CheckLevel, Growing, HistoryView, NoticeView, TaskView};
@@ -54,9 +55,8 @@ impl LaneMark {
             Self::Note => '•',
             Self::Closed => '✓',
             Self::Expired => '✕',
-            Self::Revived => '○',
+            Self::Revived | Self::Notice => '○',
             Self::OnYou | Self::LastLook => '◆',
-            Self::Notice => '○',
         }
     }
 }
@@ -508,7 +508,7 @@ fn ranked(
                     let pr = task.report.as_deref().and_then(pr_named);
                     let mut what = format!("closed: {}", task.title.as_str());
                     if let Some(pr) = pr {
-                        what.push_str(&format!(" · PR #{pr}"));
+                        let _ = write!(what, " · PR #{pr}");
                     }
                     let why = if pr.is_some() {
                         "evidence named"
@@ -669,14 +669,15 @@ fn sentence(ranked: &[Change], health: &[(Timestamp, Option<Timestamp>, CheckLev
         } else {
             format!("{times} times")
         };
-        text.push_str(&format!(
+        let _ = write!(
+            text,
             "; health left ok {warned}{}",
             if recovered {
                 " and recovered"
             } else {
                 ", not yet recovered"
             }
-        ));
+        );
     }
     text.push('.');
     text

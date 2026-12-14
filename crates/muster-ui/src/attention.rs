@@ -491,7 +491,7 @@ fn items(
         chatter,
         ..
     } = f;
-    out.sort_by(|a, b| b.number.cmp(&a.number));
+    out.sort_by_key(|item| std::cmp::Reverse(item.number));
     floods.sort_by_key(|f| f.0);
     (out, floods, chatter)
 }

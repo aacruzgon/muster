@@ -237,7 +237,7 @@ fn live(cli: &Cli) -> anyhow::Result<()> {
         .filter(|d| *d >= Duration::from_secs(1))
         .context("--every is at least 1s")?;
     let source = if let Some(path) = &cli.snapshot {
-        live::Source::File(read_snapshot(path)?)
+        live::Source::File(Box::new(read_snapshot(path)?))
     } else {
         let (client, you) = clients()?;
         live::Source::Server { client, you, every }

@@ -52,6 +52,7 @@ impl Screen {
     }
 
     /// The view the screen is a form of: its tab.
+    #[must_use]
     pub const fn view(self) -> Self {
         match self {
             Self::Narrow => Self::Overview,
@@ -62,6 +63,7 @@ impl Screen {
     }
 
     /// Its narrow text form (`t`), where it has one: health has none of its own.
+    #[must_use]
     pub const fn text_form(self) -> Self {
         match self {
             Self::Overview => Self::Narrow,

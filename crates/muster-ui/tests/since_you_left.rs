@@ -33,15 +33,15 @@ fn attention(s: &Snapshot) -> Attention {
     }
 }
 
-fn text(s: &Snapshot, screen: Screen, cols: u16, rows: u16) -> String {
-    let m = Model::new(s, s.taken_at, TimeZone::UTC);
-    let mut c = Canvas::new(cols, rows, Theme::new(Mode::Light), Pixels::TextOnly);
-    screens::draw(screen, &m, &mut c);
-    let frame = c.finish();
+fn text(snapshot: &Snapshot, screen: Screen, cols: u16, rows: u16) -> String {
+    let model = Model::new(snapshot, snapshot.taken_at, TimeZone::UTC);
+    let mut canvas = Canvas::new(cols, rows, Theme::new(Mode::Light), Pixels::TextOnly);
+    screens::draw(screen, &model, &mut canvas);
+    let frame = canvas.finish();
     let mut out = String::new();
-    for y in 0..frame.cells.area.height {
-        for x in 0..frame.cells.area.width {
-            out.push_str(frame.cells[(x, y)].symbol());
+    for row in 0..frame.cells.area.height {
+        for col in 0..frame.cells.area.width {
+            out.push_str(frame.cells[(col, row)].symbol());
         }
         out.push('\n');
     }

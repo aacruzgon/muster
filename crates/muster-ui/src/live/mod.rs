@@ -54,7 +54,7 @@ pub enum Source {
         every: Duration,
     },
     /// A snapshot file: a still view, for review.
-    File(Snapshot),
+    File(Box<Snapshot>),
 }
 
 /// Whether to draw images.
@@ -324,7 +324,7 @@ impl View {
         };
         let now = Timestamp::now();
         let (snapshot, fresh, read_now) = match source {
-            Source::File(s) => (s, None, None),
+            Source::File(s) => (*s, None, None),
             Source::Server { client, you, every } => {
                 let (rx, ask_tx) = spawn_reads(client, you, every);
                 (Snapshot::empty(now), Some(rx), Some(ask_tx))
