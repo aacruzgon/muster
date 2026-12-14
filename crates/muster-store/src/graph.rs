@@ -183,7 +183,9 @@ mod tests {
     fn walked(links: &[Link], hops: u32) -> Walked {
         let mut walk = GraphWalk::new(&id(1));
         for _ in 0..hops {
-            links.iter().for_each(|link| walk.visit(link));
+            for link in links {
+                walk.visit(link);
+            }
             if !walk.advance() {
                 break;
             }
@@ -239,9 +241,9 @@ mod tests {
 
     #[test]
     fn a_hop_that_repeats_every_link_found_still_sees_the_first_one_omitted() {
-        // An epic waiting on its ten children, which block and parent 200 more tasks. The
-        // second hop offers the 20 links of the first again beside 2200 new ones, so it
-        // takes one row beyond the link limit to show that a link was left out.
+        // An epic waiting on its ten children, which block 200 more tasks and are the
+        // parents of 29 of them: 2049 links, one over the limit. The second hop offers the
+        // 20 of the first hop again, so only its 2049th row shows that one was left out.
         let children = 2..12_u32;
         let mut links: Vec<_> = children
             .clone()
@@ -249,10 +251,8 @@ mod tests {
             .collect();
         for task in 100..300 {
             links.extend(children.clone().map(|c| blocks(c, task)));
-            links.push(parent(2 + task % 10, task));
         }
-        // Keep the offered rows just past the limit: 20 found, 2000 blocks, then parents.
-        links.retain(|l| l.kind() == LinkKind::Blocks || l.to().number.get() < 129);
+        links.extend((100..129).map(|task| parent(2 + task % 10, task)));
         assert_eq!(links.len(), MAX_LINKS + 1);
         let walked = walked(&links, 2);
         assert_eq!(walked.links.len(), MAX_LINKS);
