@@ -10,10 +10,10 @@
 use jiff::Timestamp;
 use muster::client::{Client, ClientError};
 use muster_api::{
-    AgentList, DoctorReport, InboxPage, MachineList, ProjectList, ProjectView, PushView,
-    ServerStatus, TaskDetail, TaskList, TaskView,
+    AgentList, DoctorReport, HistoryView, InboxPage, MachineList, NoticeView, ProjectList,
+    ProjectView, PushView, ServerStatus, TaskDetail, TaskList, TaskView,
 };
-use muster_core::{AgentId, Status, TaskId};
+use muster_core::{AgentId, Revision, Status, TaskId};
 use serde::{Deserialize, Serialize};
 
 use crate::metrics::Scrape;
@@ -71,7 +71,51 @@ pub struct Snapshot {
     /// machines row under the vitals; none in a snapshot taken before the UI read it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machines: Option<Answer<MachineList>>,
+    /// The events of each task changed since your last look, for the debrief (03); none
+    /// in a snapshot taken before the UI read them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<Answer<History>>,
 }
+
+/// What changed since your last look: every event of each task updated since then, read
+/// with `GET /v1/tasks/{id}?events=true`, since `/v1` has no events by time yet
+/// (docs/ui/DESIGN.md, section 8, item 4). A task whose revision hasn't moved is not read
+/// again: its events are the last read's.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct History {
+    /// From when: your last look, or [`HISTORY_DEFAULT`] before the read when you have
+    /// read nothing.
+    pub since: Timestamp,
+    /// The tasks read, the most recently changed first, at most [`HISTORY_TASKS`].
+    pub tasks: Vec<TaskEvents>,
+    /// How many more tasks changed since then than were read.
+    #[serde(default)]
+    pub not_read: usize,
+}
+
+/// One task's events, as of one revision.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskEvents {
+    /// The task.
+    pub task: TaskId,
+    /// Its revision when they were read.
+    pub rev: Revision,
+    /// Its events, oldest first.
+    pub events: Vec<HistoryView>,
+}
+
+/// The most tasks the debrief reads the events of: one request each, the first time, so
+/// a long absence doesn't stall a poll. The rest are counted.
+pub const HISTORY_TASKS: usize = 60;
+
+/// How far back the debrief reads when you have no read position: a day.
+pub const HISTORY_DEFAULT: jiff::SignedDuration = jiff::SignedDuration::from_hours(24);
+
+/// How far back the debrief reads at most, however long ago your last look was: the
+/// change feed's 30 days.
+pub const HISTORY_MOST: jiff::SignedDuration = jiff::SignedDuration::from_hours(24 * 30);
 
 /// How far back the machines row reads: an hour of samples, one a minute.
 pub const MACHINES_SINCE: jiff::SignedDuration = jiff::SignedDuration::from_hours(1);
@@ -92,18 +136,97 @@ pub struct ForYou {
     /// `GET /v1/inbox`: the page after your read position, so every notice on it is
     /// unread.
     pub inbox: Answer<InboxPage>,
+    /// The notice at your read position, the last you read, read with
+    /// `GET /v1/inbox?after=<read - 1>`: its time anchors "since you left". None when you
+    /// have read none, or it is gone (the reaper deletes notices after 30 days).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_read: Option<NoticeView>,
 }
 
 impl ForYou {
     /// Reads your push target and inbox from `client`, which reads as you, passively. A
     /// failure is kept beside the other answer, not raised: neither stops the view.
     pub fn fetch(client: &Client, now: Timestamp) -> Self {
+        let inbox: Answer<InboxPage> = Answer::of(client.read("/inbox", &[]));
+        let last_read = match &inbox {
+            Answer::Answered(page) if page.read.get() > 0 => {
+                let after = (page.read.get() - 1).to_string();
+                client
+                    .read::<InboxPage>("/inbox", &[("after", after.as_str())])
+                    .ok()
+                    .and_then(|p| p.notices.into_iter().next())
+                    .filter(|n| n.number == page.read)
+            }
+            _ => None,
+        };
         Self {
             agent: client.agent().clone(),
             at: now,
             push: Answer::of(client.read("/push", &[])),
-            inbox: Answer::of(client.read("/inbox", &[])),
+            inbox,
+            last_read,
         }
+    }
+
+    /// The time of your last look: the notice at your read position, when it was read.
+    pub fn last_look(&self) -> Option<Timestamp> {
+        self.last_read.as_ref().map(|n| n.created_at)
+    }
+}
+
+impl History {
+    /// Reads the events of each task in `tasks` updated at or after `since`, the most
+    /// recently changed first, at most [`HISTORY_TASKS`]; a task at the revision `previous`
+    /// holds is taken from it, not read again. GET requests only.
+    ///
+    /// # Errors
+    /// The first read that fails.
+    pub fn fetch(
+        client: &Client,
+        tasks: &[TaskView],
+        since: Timestamp,
+        previous: Option<&Self>,
+    ) -> Result<Self, ClientError> {
+        let mut changed: Vec<&TaskView> = tasks.iter().filter(|t| t.updated_at >= since).collect();
+        changed.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(a.id.cmp(&b.id)));
+        let not_read = changed.len().saturating_sub(HISTORY_TASKS);
+        let mut out = Vec::with_capacity(changed.len().min(HISTORY_TASKS));
+        for t in changed.into_iter().take(HISTORY_TASKS) {
+            let kept =
+                previous.and_then(|p| p.tasks.iter().find(|e| e.task == t.id && e.rev == t.rev));
+            if let Some(kept) = kept {
+                out.push(kept.clone());
+                continue;
+            }
+            let detail = client.task_detail(&t.id, false, true)?;
+            out.push(TaskEvents {
+                task: t.id.clone(),
+                rev: t.rev,
+                events: detail.events.unwrap_or_default(),
+            });
+        }
+        Ok(Self {
+            since,
+            tasks: out,
+            not_read,
+        })
+    }
+
+    /// From when the debrief reads, as of `now`: your last look, no further back than
+    /// [`HISTORY_MOST`], or [`HISTORY_DEFAULT`] when you have read nothing.
+    pub fn since(you: Option<&ForYou>, now: Timestamp) -> Timestamp {
+        let most = now.checked_sub(HISTORY_MOST).unwrap_or(Timestamp::MIN);
+        you.and_then(ForYou::last_look).map_or_else(
+            || now.checked_sub(HISTORY_DEFAULT).unwrap_or(Timestamp::MIN),
+            |at| at.max(most),
+        )
+    }
+
+    /// Reads the history of `snapshot` as of its time, keeping what `previous` read; a
+    /// failure is kept as the answer, not raised.
+    pub fn answer(client: &Client, snapshot: &Snapshot, previous: Option<&Self>) -> Answer<Self> {
+        let since = Self::since(snapshot.you.as_ref(), snapshot.taken_at);
+        Answer::of(Self::fetch(client, &snapshot.tasks, since, previous))
     }
 }
 
@@ -121,7 +244,7 @@ pub enum Answer<T> {
 
 impl<T> Answer<T> {
     /// The answer a read gave.
-    fn of(read: Result<T, ClientError>) -> Self {
+    pub fn of(read: Result<T, ClientError>) -> Self {
         match read {
             Ok(answer) => Self::Answered(answer),
             Err(e) if no_route(&e) => Self::TooOld,
@@ -183,6 +306,7 @@ impl Snapshot {
             you: None,
             agents: None,
             machines: None,
+            history: None,
         }
     }
 
@@ -232,6 +356,7 @@ impl Snapshot {
             you: None,
             agents: Some(agents),
             machines: Some(machines),
+            history: None,
         };
         snapshot.samples.push(snapshot.sample());
         Ok(snapshot)
@@ -251,6 +376,9 @@ impl Snapshot {
     pub fn followed_by(&self, mut next: Self) -> Self {
         if next.you.is_none() {
             next.you.clone_from(&self.you);
+        }
+        if next.history.is_none() {
+            next.history.clone_from(&self.history);
         }
         let mut samples = self.samples.clone();
         samples.append(&mut next.samples);
@@ -345,6 +473,7 @@ mod audit {
             at: Timestamp::from_second(at).expect("a time"),
             push: Answer::TooOld,
             inbox: Answer::TooOld,
+            last_read: None,
         }
     }
 

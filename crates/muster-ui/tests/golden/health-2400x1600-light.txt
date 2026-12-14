@@ -54,4 +54,4 @@
 
 
 
-  1  overview    5  health    t  text form    r  read now    q  quit                                                                                            at @health
+  1  overview    4  inbox    5  health    6  debrief    t  text form    r  read now    q  quit                                                                  at @health
