@@ -20,7 +20,7 @@ use muster_store::{NewTask, RequestHash, Store, StoredResponse, WriteContext, Wr
 use muster_testkit::mem::{MemClock, MemStore};
 use tokio::task::JoinHandle;
 
-use super::{IndexState, NotReady, run};
+use super::{IndexState, Mark, NotReady, run};
 use crate::AppState;
 use crate::config::Config;
 use crate::notifier::PAGE;
@@ -210,8 +210,10 @@ fn found(index: &SearchIndex, text: &str) -> Vec<String> {
 async fn until_found(fx: &Fx, text: &str, want: &[&str]) {
     tokio::time::timeout(PATIENCE, async {
         loop {
-            let index = fx.fresh_index().await;
-            if found(&index, text) == want {
+            // Building again is no failure: the next try may find it.
+            if let Ok(index) = fx.state.search().fresh().await
+                && found(&index, text) == want
+            {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -312,7 +314,11 @@ async fn an_index_whose_position_the_feed_no_longer_holds_is_built_again() {
         let old =
             muster_core::Versionstamp::at(Timestamp::now() - SignedDuration::from_hours(31 * 24))
                 .unwrap();
-        let _ = b.finish(Some(&old.get().to_string())).unwrap();
+        let mark = Mark {
+            cursor: old.get(),
+            built: old.get(),
+        };
+        let _ = b.finish(Some(&mark.text())).unwrap();
     }
     fx.start();
     let index = fx.ready().await;
@@ -409,4 +415,95 @@ async fn a_search_with_nothing_handed_over_commits_nothing() {
     let index = fx.fresh_index().await;
     assert!(opstamp(&index) > before);
     assert_eq!(found(&index, "zebra"), ["uwb-2"]);
+}
+
+/// An index of `zebra` alone (`uwb-7`, which the database doesn't have), at `cursor`.
+fn stray_index(root: &Path, cursor: muster_core::Versionstamp) -> std::path::PathBuf {
+    let mut b = Builder::start(root).unwrap();
+    b.add(&TaskText::new("uwb-7".parse().unwrap(), "zebra", ""))
+        .unwrap();
+    let mark = Mark {
+        cursor: cursor.get(),
+        built: cursor.get(),
+    };
+    b.finish(Some(&mark.text())).unwrap().index_dir().unwrap()
+}
+
+/// An index whose position is older than the start of the database's change feed is of
+/// another database, as a restore from an export makes (its feed starts when it was
+/// restored), and is built again; one whose position the feed reaches back to is opened.
+#[tokio::test]
+async fn an_index_older_than_the_database_s_change_feed_is_built_again() {
+    let mut fx = Fx::new().await;
+    let _ = fx.task("Relay restart", "").await;
+    let now = muster_core::Versionstamp::at(fx.clock.now()).unwrap();
+
+    // The feed reaches back past the overlap before the position: the same database.
+    let generation = stray_index(&fx.root(), now);
+    *fx.store.feed_start.lock().unwrap() = Some(now.saturating_sub(SignedDuration::from_secs(60)));
+    fx.start_polling(Duration::from_secs(3600));
+    let index = fx.ready().await;
+    assert_eq!(index.index_dir().unwrap(), generation, "opened");
+    assert_eq!(found(&index, "zebra"), ["uwb-7"]);
+    drop(index);
+    fx.crash().await;
+
+    // A restore: the feed starts after the position, and the index holds a task the
+    // database doesn't.
+    *fx.store.feed_start.lock().unwrap() = Some(now.saturating_sub(OVERLAP_LESS_A_SECOND));
+    fx.start_polling(Duration::from_secs(3600));
+    let index = fx.ready().await;
+    assert_ne!(index.index_dir().unwrap(), generation, "built again");
+    assert_eq!(found(&index, "zebra"), Vec::<String>::new());
+    assert_eq!(found(&index, "relay"), ["uwb-1"]);
+}
+
+/// Within the overlap before a position: a feed that starts there doesn't hold every commit
+/// a start reads again.
+const OVERLAP_LESS_A_SECOND: SignedDuration = SignedDuration::from_secs(4);
+
+/// The feed bringing an import's commit, stamped after the index's build began, builds the
+/// index again: imported history is one commit the keeper doesn't read task by task, and a
+/// crash may have lost the import route's ask. The new index holds the import and isn't built
+/// again for the same commit.
+#[tokio::test]
+async fn an_import_the_feed_brings_builds_the_index_again_once() {
+    let mut fx = Fx::new().await;
+    let _ = fx.task("Relay restart", "").await;
+    fx.start_polling(Duration::from_millis(100));
+    let generation = fx.ready().await.index_dir().unwrap();
+    fx.store.feed_paused.store(true, Ordering::SeqCst);
+    fx.store
+        .imported
+        .lock()
+        .unwrap()
+        .insert("uwb-2".parse().unwrap());
+    let id = fx.task("Walrus", "").await;
+    fx.note(&id, "an imported note").await;
+    assert_eq!(id.to_string(), "uwb-2");
+    // Time moves on, as it does while the keeper builds.
+    fx.clock.advance(SignedDuration::from_secs(1)).unwrap();
+    fx.store.feed_paused.store(false, Ordering::SeqCst);
+    until_found(&fx, "walrus imported", &["uwb-2"]).await;
+    let built = fx.ready().await.index_dir().unwrap();
+    assert_ne!(built, generation, "built again");
+    // Several polls later, the same import hasn't built it again.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(fx.ready().await.index_dir().unwrap(), built);
+}
+
+/// `Indexer::rebuild`, the import route's ask, builds the index again from the database.
+#[tokio::test]
+async fn a_rebuild_asked_for_builds_the_index_from_the_database() {
+    let mut fx = Fx::new().await;
+    let _ = fx.task("Relay restart", "").await;
+    fx.start_polling(Duration::from_secs(3600));
+    let generation = fx.ready().await.index_dir().unwrap();
+    // Written and never handed over, nor read from the feed.
+    let _ = fx.task("Yak shaving", "").await;
+    assert_eq!(found(&*fx.fresh_index().await, "yak"), Vec::<String>::new());
+    fx.clock.advance(SignedDuration::from_secs(1)).unwrap();
+    fx.state.search().rebuild();
+    until_found(&fx, "yak", &["uwb-2"]).await;
+    assert_ne!(fx.ready().await.index_dir().unwrap(), generation);
 }

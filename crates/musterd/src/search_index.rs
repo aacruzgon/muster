@@ -17,13 +17,30 @@
 //! recorded position, so every commit since is read again; reading a task twice changes
 //! nothing.
 //!
-//! **When the index is built.** With no index, one of another format or damaged, or one whose
-//! position is older than the feed keeps ([`FEED_KEPT`]), the keeper builds one beside it
-//! from each project's pages of text ([`Store::index_texts`]), taking its position from the
-//! clock before the first page is read, as the notifier does with no cursor, and then follows
-//! the feed from the overlap before it. Meanwhile a search is told the index is building
-//! ([`NotReady::Building`]), and a route's writes are left to the feed. A failed build is
-//! tried again after [`RETRY`].
+//! **When the index is built.** With no index, one of another format or damaged, one whose
+//! position is older than the feed keeps ([`FEED_KEPT`]), or one of another database, the
+//! keeper builds one beside it from each project's pages of text ([`Store::index_texts`]),
+//! taking its position from the clock before the first page is read, as the notifier does with
+//! no cursor, and then follows the feed from the overlap before it. Meanwhile a search is told
+//! the index is building ([`NotReady::Building`]), and a route's writes are left to the feed.
+//! A failed build is tried again after [`RETRY`].
+//!
+//! **The database's identity.** An index is of the database whose change feed holds every
+//! commit since the overlap before its position. A database restored from an export holds the
+//! records, but its feed starts when it was restored, since `surreal import` writes no change
+//! of the records it loads ([`Store::feed_start`]); so an index whose position is older than
+//! the start of the feed is built again, and a restore that skipped deleting it (restore step
+//! 7) can't serve tasks the restored database doesn't have. A record in the database naming
+//! the index couldn't tell: the export would carry it, and the restore bring it back.
+//!
+//! **Imports.** An import writes its tasks' and notes' history in one commit, marked
+//! `imported`. The import route asks for a build once it commits ([`Indexer::rebuild`]); a
+//! keeper that meets such a commit in the feed, stamped after its index's build began, builds
+//! again too, so a crash between the import's commit and the route's ask loses nothing. An
+//! imported commit stamped before the build began is skipped: the build read it, or it
+//! committed during the build, and its route's ask then has the build made again. Should
+//! `musterd` stop before that ask, the next start opens the index and builds again for an
+//! imported commit within the overlap before the build began too.
 //!
 //! The index's calls block, so they run on tokio's blocking threads; the keeper does one thing
 //! at a time, and answers [`Indexer::fresh`] between its reads of the feed.
@@ -38,6 +55,7 @@ use jiff::SignedDuration;
 use muster_core::{EventVerb, TaskId, TaskText, Versionstamp};
 use muster_search::{Builder, IndexError, Opened, SearchIndex};
 use muster_store::{Store, StoreError};
+use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::AppState;
@@ -100,6 +118,8 @@ pub enum IndexState {
 enum Ask {
     /// A route wrote to this task, and the database committed it.
     Changed(TaskId),
+    /// The index is to be built again: an import committed.
+    Rebuild,
     /// A search wants the index with every write handed over so far.
     Fresh(oneshot::Sender<Result<Arc<SearchIndex>, NotReady>>),
 }
@@ -118,6 +138,7 @@ impl core::fmt::Debug for Ask {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Changed(task) => write!(f, "Changed({task})"),
+            Self::Rebuild => f.write_str("Rebuild"),
             Self::Fresh(_) => f.write_str("Fresh"),
         }
     }
@@ -141,10 +162,28 @@ impl Indexer {
         }
     }
 
+    /// A keeper's handle for `config`: off from the start when it names no `search_index`, so
+    /// that a search with no keeper running (the routes' tests) goes to the store.
+    pub fn for_config(config: &crate::config::Config) -> Self {
+        let indexer = Self::new();
+        if config.search_index.is_none() {
+            indexer.set(IndexState::Off);
+        }
+        indexer
+    }
+
     /// Hands the keeper a task a route wrote to, once the database has committed it. It never
     /// waits; with no keeper running the task is dropped, and the feed brings it.
     pub fn changed(&self, task: &TaskId) {
         let _ = self.asks.send(Ask::Changed(task.clone()));
+    }
+
+    /// Has the keeper build the index again, as the import route does once an import commits:
+    /// the import's tasks are new projects, and a build reads them as one. Searches are told
+    /// the index is building until it is done. With no keeper running it is dropped, and the
+    /// feed brings the import (the module's doc, "Imports").
+    pub fn rebuild(&self) {
+        let _ = self.asks.send(Ask::Rebuild);
     }
 
     /// The index, with every task handed over before this call read again and committed.
@@ -228,14 +267,32 @@ impl Indexer {
     }
 }
 
-/// A recorded position: the newest stamp the feed delivered into the index, plus one, as the
-/// notifier's cursor is.
-fn position_text(cursor: Versionstamp) -> String {
-    cursor.get().to_string()
+/// What the index records with each commit, as its position (JSON).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Mark {
+    /// Where the feed is read from next: the newest stamp the feed delivered into the index,
+    /// plus one, as the notifier's cursor is; or, until then, the clock when the build began.
+    pub(crate) cursor: u64,
+    /// The clock, in stamp space, when the build that made the index began.
+    pub(crate) built: u64,
 }
 
-fn position_of(text: &str) -> Option<Versionstamp> {
-    text.trim().parse().ok().map(Versionstamp::from_raw)
+impl Mark {
+    fn text(self) -> String {
+        serde_json::to_string(&self).expect("a mark encodes")
+    }
+
+    fn of(text: &str) -> Option<Self> {
+        serde_json::from_str(text).ok()
+    }
+
+    fn cursor(self) -> Versionstamp {
+        Versionstamp::from_raw(self.cursor)
+    }
+
+    fn built(self) -> Versionstamp {
+        Versionstamp::from_raw(self.built)
+    }
 }
 
 /// Runs a blocking call of the index on tokio's blocking threads.
@@ -282,6 +339,12 @@ struct Keeper<S> {
 struct Current {
     index: Arc<SearchIndex>,
     feed: Follower,
+    /// When the build that made the index began.
+    built: Versionstamp,
+    /// An imported commit stamped before it is one the index holds: when the build began, if
+    /// it was just built, or the overlap before that if it was opened (the module's doc,
+    /// "Imports").
+    imports_held: Versionstamp,
     /// The position the last commit recorded.
     recorded: Versionstamp,
     /// When it was recorded, in stamp space.
@@ -291,10 +354,18 @@ struct Current {
 }
 
 impl Current {
-    fn new(index: Arc<SearchIndex>, cursor: Versionstamp) -> Self {
+    fn new(index: Arc<SearchIndex>, mark: Mark, opened: bool) -> Self {
+        let cursor = mark.cursor();
+        let imports_held = if opened {
+            mark.built().saturating_sub(OVERLAP)
+        } else {
+            mark.built()
+        };
         Self {
             index,
             feed: Follower::new(cursor.saturating_sub(OVERLAP), cursor),
+            built: mark.built(),
+            imports_held,
             recorded: cursor,
             recorded_at: cursor,
             pending: BTreeSet::new(),
@@ -304,9 +375,18 @@ impl Current {
 
 impl<S: Store + 'static> Keeper<S> {
     async fn run(mut self) -> anyhow::Result<()> {
+        // Why the next index is built without opening the one there, if it is.
+        let mut rebuild: Option<String> = None;
         loop {
             self.indexer.set(IndexState::Building);
-            let current = match self.open_or_build().await {
+            let built = match rebuild.take() {
+                Some(why) => {
+                    tracing::info!(why = %why, "building the search index again");
+                    self.build().await
+                }
+                None => self.open_or_build().await,
+            };
+            let current = match built {
                 Ok(current) => current,
                 Err(e) => {
                     tracing::error!(error = %e, "the search index can't be opened or built; trying again");
@@ -317,10 +397,13 @@ impl<S: Store + 'static> Keeper<S> {
             };
             self.indexer
                 .set(IndexState::Ready(Arc::clone(&current.index)));
-            if let Err(e) = self.keep(current).await {
-                tracing::error!(error = %e, "the search index failed; opening it again");
-                self.indexer.set(IndexState::Failed(e.to_string()));
-                self.wait(RETRY).await;
+            match self.keep(current).await {
+                Ok(why) => rebuild = Some(why),
+                Err(e) => {
+                    tracing::error!(error = %e, "the search index failed; opening it again");
+                    self.indexer.set(IndexState::Failed(e.to_string()));
+                    self.wait(RETRY).await;
+                }
             }
         }
     }
@@ -337,7 +420,8 @@ impl<S: Store + 'static> Keeper<S> {
                     Some(Ask::Fresh(reply)) => {
                         let _ = reply.send(Err(NotReady::Building));
                     }
-                    Some(Ask::Changed(_)) => {}
+                    // The feed brings them, and the import, to the index opened or built next.
+                    Some(Ask::Changed(_) | Ask::Rebuild) => {}
                     None => std::future::pending::<()>().await,
                 },
             }
@@ -351,12 +435,21 @@ impl<S: Store + 'static> Keeper<S> {
         let reason = match opened {
             Opened::Ready(index) => {
                 let now = Versionstamp::at(self.state.now()).unwrap_or(Versionstamp::ZERO);
-                match index.position().as_deref().and_then(position_of) {
-                    Some(cursor) if cursor >= now.saturating_sub(FEED_KEPT) => {
-                        tracing::info!(tasks = index.tasks(), "search index opened");
-                        return Ok(Current::new(Arc::from(index), cursor));
+                match index.position().as_deref().and_then(Mark::of) {
+                    Some(mark) if mark.cursor() < now.saturating_sub(FEED_KEPT) => {
+                        "its position is older than the change feed keeps".to_owned()
                     }
-                    Some(_) => "its position is older than the change feed keeps".to_owned(),
+                    Some(mark) => match self.state.store().feed_start().await? {
+                        Some(start) if start > mark.cursor().saturating_sub(OVERLAP) => {
+                            "the database's change feed starts after its position: the \
+                             database was restored or replaced"
+                                .to_owned()
+                        }
+                        _ => {
+                            tracing::info!(tasks = index.tasks(), "search index opened");
+                            return Ok(Current::new(Arc::from(index), mark, true));
+                        }
+                    },
                     None => "it has no position in the change feed".to_owned(),
                 }
             }
@@ -368,32 +461,45 @@ impl<S: Store + 'static> Keeper<S> {
 
     /// Builds a new index from every project's pages of text, answering searches meanwhile.
     async fn build(&mut self) -> anyhow::Result<Current> {
-        let start = Versionstamp::at(self.state.now()).unwrap_or(Versionstamp::ZERO);
-        let state = self.state.clone();
-        let root = self.root.clone();
-        let building = tokio::spawn(build(state, root, start));
-        tokio::pin!(building);
         loop {
-            tokio::select! {
-                built = &mut building => {
-                    let index = built??;
-                    tracing::info!(tasks = index.tasks(), "search index built");
-                    return Ok(Current::new(Arc::new(index), start));
+            let start = Versionstamp::at(self.state.now()).unwrap_or(Versionstamp::ZERO);
+            let mark = Mark {
+                cursor: start.get(),
+                built: start.get(),
+            };
+            let building = tokio::spawn(build(self.state.clone(), self.root.clone(), mark));
+            tokio::pin!(building);
+            // An import that committed during the build, whose route asked for another: it may
+            // be stamped before the build began, and not have been visible to it.
+            let mut again = false;
+            let index = loop {
+                tokio::select! {
+                    built = &mut building => break built??,
+                    ask = self.asks.recv() => match ask {
+                        Some(Ask::Fresh(reply)) => {
+                            let _ = reply.send(Err(NotReady::Building));
+                        }
+                        // The feed brings it: the build follows the feed from before it began.
+                        Some(Ask::Changed(_)) => {}
+                        Some(Ask::Rebuild) => again = true,
+                        None => std::future::pending::<()>().await,
+                    },
                 }
-                ask = self.asks.recv() => match ask {
-                    Some(Ask::Fresh(reply)) => {
-                        let _ = reply.send(Err(NotReady::Building));
-                    }
-                    // The feed brings it: the build follows the feed from before it began.
-                    Some(Ask::Changed(_)) => {}
-                    None => std::future::pending::<()>().await,
-                },
+            };
+            if again {
+                tracing::info!(
+                    "an import committed during the build: building the search index again"
+                );
+                continue;
             }
+            tracing::info!(tasks = index.tasks(), "search index built");
+            return Ok(Current::new(Arc::new(index), mark, false));
         }
     }
 
-    /// Keeps `current` up to date until it fails.
-    async fn keep(&mut self, mut current: Current) -> anyhow::Result<()> {
+    /// Keeps `current` up to date until it fails, or until it must be built again: then it
+    /// returns why.
+    async fn keep(&mut self, mut current: Current) -> anyhow::Result<String> {
         // The first read of the feed is a poll after the index opens: a write `musterd` made
         // while it was down is one a client never had acknowledged, and it waits at most that.
         let every = *self
@@ -405,15 +511,25 @@ impl<S: Store + 'static> Keeper<S> {
         poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
-                _ = poll.tick() => self.follow(&mut current).await?,
+                _ = poll.tick() => {
+                    if let Some(why) = self.follow(&mut current).await? {
+                        return Ok(why);
+                    }
+                }
                 ask = self.asks.recv() => {
                     let Some(ask) = ask else {
                         return std::future::pending().await;
                     };
                     let mut waiting = Vec::new();
-                    take(ask, &mut current.pending, &mut waiting);
+                    let mut rebuild = take(ask, &mut current.pending, &mut waiting);
                     while let Ok(ask) = self.asks.try_recv() {
-                        take(ask, &mut current.pending, &mut waiting);
+                        rebuild |= take(ask, &mut current.pending, &mut waiting);
+                    }
+                    if rebuild {
+                        for reply in waiting {
+                            let _ = reply.send(Err(NotReady::Building));
+                        }
+                        return Ok("an import committed".to_owned());
                     }
                     if waiting.is_empty() {
                         continue;
@@ -440,17 +556,22 @@ impl<S: Store + 'static> Keeper<S> {
 
     /// Reads the feed from where `current` is, and applies what it brings with the routes'
     /// pending writes, recording the feed's new position. A read that fails leaves the
-    /// follower where the last commit put it, so the next poll reads it all again.
-    async fn follow(&self, current: &mut Current) -> anyhow::Result<()> {
-        let changed = match read_feed(self.state.store(), &mut current.feed).await {
-            Ok(changed) => changed,
+    /// follower where the last commit put it, so the next poll reads it all again. An import
+    /// the build didn't read stops it: the index is built again, and why is returned.
+    async fn follow(&self, current: &mut Current) -> anyhow::Result<Option<String>> {
+        let read = match read_feed(self.state.store(), &mut current.feed).await {
+            Ok(read) => read,
             Err(e) => {
                 tracing::warn!(error = %e, "can't read the change feed for the search index");
                 current.feed =
                     Follower::new(current.recorded.saturating_sub(OVERLAP), current.recorded);
-                return Ok(());
+                return Ok(None);
             }
         };
+        if read.imported.is_some_and(|at| at >= current.imports_held) {
+            return Ok(Some("the change feed brought an import".to_owned()));
+        }
+        let changed = read.changed;
         let reached = current.feed.newest().and_then(Versionstamp::next);
         let idle_for = Versionstamp::at(self.state.now())
             .unwrap_or(Versionstamp::ZERO)
@@ -462,7 +583,7 @@ impl<S: Store + 'static> Keeper<S> {
                     || current.recorded_at < idle_for)
         });
         if changed.is_empty() && current.pending.is_empty() && record.is_none() {
-            return Ok(());
+            return Ok(None);
         }
         if let Err(e) = self.apply(current, changed, record).await {
             // What the feed brought is read again from the last recorded position.
@@ -470,7 +591,7 @@ impl<S: Store + 'static> Keeper<S> {
                 Follower::new(current.recorded.saturating_sub(OVERLAP), current.recorded);
             return Err(e);
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Reads again `changed` and every pending task, replaces their documents, and commits,
@@ -500,9 +621,12 @@ impl<S: Store + 'static> Keeper<S> {
             })
             .await?;
         }
-        let position = record.unwrap_or(current.recorded);
+        let mark = Mark {
+            cursor: record.unwrap_or(current.recorded).get(),
+            built: current.built.get(),
+        };
         let index = Arc::clone(&current.index);
-        let text = position_text(position);
+        let text = mark.text();
         blocking(move || index.commit(Some(&text))).await?;
         for id in &ids {
             current.pending.remove(id);
@@ -515,13 +639,26 @@ impl<S: Store + 'static> Keeper<S> {
     }
 }
 
-/// Reads up to [`PAGES_A_POLL`] pages of the feed from where `feed` is: the tasks whose text the
-/// commits it delivers changed.
-async fn read_feed<S: Store>(
-    store: &S,
-    feed: &mut Follower,
-) -> Result<BTreeSet<TaskId>, StoreError> {
-    let mut changed = BTreeSet::new();
+/// What a read of the feed brought.
+#[derive(Debug, Default)]
+struct FeedRead {
+    /// The tasks whose text the commits it delivered changed.
+    changed: BTreeSet<TaskId>,
+    /// The stamp of the newest imported commit it delivered.
+    imported: Option<Versionstamp>,
+}
+
+/// Whether `entry` is history an import wrote (`after.imported`).
+fn imported(entry: &muster_core::HistoryEntry) -> bool {
+    entry
+        .after
+        .as_ref()
+        .is_some_and(|after| after["imported"] == true)
+}
+
+/// Reads up to [`PAGES_A_POLL`] pages of the feed from where `feed` is.
+async fn read_feed<S: Store>(store: &S, feed: &mut Follower) -> Result<FeedRead, StoreError> {
+    let mut read = FeedRead::default();
     for _ in 0..PAGES_A_POLL {
         let since = feed.since();
         let page = store.changes_since(since, PAGE).await?;
@@ -529,12 +666,15 @@ async fn read_feed<S: Store>(
         for set in fresh {
             feed.delivered(set.versionstamp);
             for entry in &set.entries {
+                if imported(entry) {
+                    read.imported = Some(set.versionstamp);
+                }
                 if matches!(
                     entry.verb,
                     EventVerb::Created | EventVerb::Edited | EventVerb::NoteAdded
                 ) && let Some(task) = &entry.task
                 {
-                    changed.insert(task.id.clone());
+                    read.changed.insert(task.id.clone());
                 }
             }
         }
@@ -543,28 +683,31 @@ async fn read_feed<S: Store>(
             break;
         }
     }
-    Ok(changed)
+    Ok(read)
 }
 
+/// Takes an ask into `pending` or `waiting`; whether it asks for a build.
 fn take(
     ask: Ask,
     pending: &mut BTreeSet<TaskId>,
     waiting: &mut Vec<oneshot::Sender<Result<Arc<SearchIndex>, NotReady>>>,
-) {
+) -> bool {
     match ask {
         Ask::Changed(task) => {
             pending.insert(task);
         }
         Ask::Fresh(reply) => waiting.push(reply),
+        Ask::Rebuild => return true,
     }
+    false
 }
 
-/// Builds the index in `root` from every project's pages of text, with `start` as its
+/// Builds the index in `root` from every project's pages of text, with `mark` as its
 /// position.
 async fn build<S: Store + 'static>(
     state: AppState<S>,
     root: PathBuf,
-    start: Versionstamp,
+    mark: Mark,
 ) -> anyhow::Result<SearchIndex> {
     let builder = {
         let root = root.clone();
@@ -601,7 +744,7 @@ async fn build<S: Store + 'static>(
         .unwrap_or_else(PoisonError::into_inner)
         .take()
         .expect("the builder is held until it finishes");
-    let text = position_text(start);
+    let text = mark.text();
     Ok(blocking(move || builder.finish(Some(&text))).await?)
 }
 

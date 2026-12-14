@@ -646,6 +646,7 @@ impl<S> std::fmt::Debug for AppState<S> {
 impl<S> AppState<S> {
     /// State over a store, with the system clock.
     pub fn new(store: Arc<S>, config: Config) -> Self {
+        let search = Arc::new(search_index::Indexer::for_config(&config));
         Self {
             store,
             config: Arc::new(config),
@@ -657,7 +658,7 @@ impl<S> AppState<S> {
             reports: Arc::default(),
             searches: Arc::default(),
             pages: Arc::default(),
-            search: Arc::default(),
+            search,
             stopping: Arc::new(tokio::sync::watch::Sender::new(false)),
         }
     }

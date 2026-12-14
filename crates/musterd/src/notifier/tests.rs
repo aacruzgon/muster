@@ -75,6 +75,11 @@ pub(crate) struct Hooked {
     pub(crate) fail_after_full: std::sync::atomic::AtomicBool,
     /// Whether the read in progress is the one after a full page that must fail.
     fail_next: std::sync::atomic::AtomicBool,
+    /// Where the change feed starts, as `Store::feed_start` tells it: a restored database's
+    /// starts when it was restored. `None` leaves it to the store.
+    pub(crate) feed_start: Mutex<Option<Versionstamp>>,
+    /// The tasks whose history the feed carries as an import's (`after.imported`).
+    pub(crate) imported: Mutex<BTreeSet<TaskId>>,
 }
 
 /// A read of the feed, with the change sets it returned, or a write of notices.
@@ -114,6 +119,8 @@ impl Hooked {
             feed_paused: std::sync::atomic::AtomicBool::new(false),
             fail_after_full: std::sync::atomic::AtomicBool::new(false),
             fail_next: std::sync::atomic::AtomicBool::new(false),
+            feed_start: Mutex::new(None),
+            imported: Mutex::new(BTreeSet::new()),
         }
     }
 
@@ -380,7 +387,33 @@ impl Store for Hooked {
             self.fail_next
                 .store(true, std::sync::atomic::Ordering::SeqCst);
         }
+        let imported = self
+            .imported
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let mut page = page;
+        for entry in page.iter_mut().flat_map(|set| set.entries.iter_mut()) {
+            if entry
+                .task
+                .as_ref()
+                .is_some_and(|t| imported.contains(&t.id))
+            {
+                let after = entry.after.get_or_insert_with(|| serde_json::json!({}));
+                after["imported"] = true.into();
+            }
+        }
         Ok(page)
+    }
+    async fn feed_start(&self) -> StoreResult<Option<Versionstamp>> {
+        let start = *self
+            .feed_start
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match start {
+            Some(start) => Ok(Some(start)),
+            None => self.inner.feed_start().await,
+        }
     }
     async fn deferrals_ended(
         &self,
