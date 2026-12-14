@@ -272,8 +272,8 @@ pub struct Attention {
     pub queued: usize,
     /// The mix of your unread notices by tier: interrupt, queue, the rest.
     pub mix: [usize; 3],
-    /// Floods grouped: each one's time, size and first summary.
-    pub floods: Vec<(Timestamp, usize, String)>,
+    /// Floods grouped: each one's time, size and what it held.
+    pub floods: Vec<Flood>,
     /// Checks held as chatter: each one's name and its changes.
     pub chatter: Vec<(String, usize)>,
     /// The funnel: events since your last look, notices to you, queued, interrupts.
@@ -304,9 +304,8 @@ pub struct Funnel {
 impl Attention {
     /// Works out the attention model of `m`, or why it can't be.
     pub fn new(m: &Model<'_>) -> Yours<Self> {
-        let you = match m.snapshot.you.as_ref() {
-            None => return Yours::NotRead,
-            Some(y) => y,
+        let Some(you) = m.snapshot.you.as_ref() else {
+            return Yours::NotRead;
         };
         let page = match &you.inbox {
             Answer::Answered(page) => page,
@@ -472,23 +471,44 @@ fn tier_of(
 
 /// The notices as the inbox shows them, newest first: a flood folded into one group, a
 /// chattering check into one item. Also each flood and each chatter, for the budget.
-#[expect(
-    clippy::type_complexity,
-    reason = "the items, and the floods and chatter they fold, returned together"
-)]
 fn items(
     notices: &[&NoticeView],
     tiers: &[(Tier, String)],
     tasks: &BTreeMap<&TaskId, &TaskView>,
-) -> (
-    Vec<Item>,
-    Vec<(Timestamp, usize, String)>,
-    Vec<(String, usize)>,
-) {
-    let mut taken = vec![false; notices.len()];
-    let mut out = Vec::new();
-    let mut floods = Vec::new();
-    let mut chatter = Vec::new();
+) -> (Vec<Item>, Vec<Flood>, Vec<(String, usize)>) {
+    let mut f = Folding {
+        taken: vec![false; notices.len()],
+        out: Vec::new(),
+        floods: Vec::new(),
+        chatter: Vec::new(),
+    };
+    chatter(&mut f, notices);
+    floods(&mut f, notices, tiers);
+    singles(&mut f, notices, tiers, tasks);
+    let Folding {
+        mut out,
+        mut floods,
+        chatter,
+        ..
+    } = f;
+    out.sort_by(|a, b| b.number.cmp(&a.number));
+    floods.sort_by_key(|f| f.0);
+    (out, floods, chatter)
+}
+
+/// A flood: when it began, how many notices, and what they were.
+pub type Flood = (Timestamp, usize, String);
+
+/// The inbox's items as they are folded: which notices are taken, and what came of them.
+struct Folding {
+    taken: Vec<bool>,
+    out: Vec<Item>,
+    floods: Vec<Flood>,
+    chatter: Vec<(String, usize)>,
+}
+
+/// Holds each chattering check as one item.
+fn chatter(f: &mut Folding, notices: &[&NoticeView]) {
     // Chatter: one check changing level CHATTER_AT times or more within the window.
     let mut by_check: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (i, n) in notices.iter().enumerate() {
@@ -523,9 +543,9 @@ fn items(
                 })
                 .collect();
             for &i in &idx {
-                taken[i] = true;
+                f.taken[i] = true;
             }
-            out.push(Item {
+            f.out.push(Item {
                 number: notices[last].number.get(),
                 at: notices[last].created_at,
                 kind: "chatter".to_owned(),
@@ -543,13 +563,17 @@ fn items(
                 },
                 why: "held as one".to_owned(),
             });
-            chatter.push((name, idx.len()));
+            f.chatter.push((name, idx.len()));
         }
     }
+}
+
+/// Folds each flood of the notices left into one group.
+fn floods(f: &mut Folding, notices: &[&NoticeView], tiers: &[(Tier, String)]) {
     // Floods: more than FLOOD_OVER of the rest within the window, from the first.
     let mut i = 0;
     while i < notices.len() {
-        if taken[i] {
+        if f.taken[i] {
             i += 1;
             continue;
         }
@@ -559,7 +583,7 @@ fn items(
             })
             .last()
             .unwrap_or(i);
-        let group: Vec<usize> = (i..=end).filter(|&j| !taken[j]).collect();
+        let group: Vec<usize> = (i..=end).filter(|&j| !f.taken[j]).collect();
         if group.len() > FLOOD_OVER {
             let tier = group
                 .iter()
@@ -585,10 +609,11 @@ fn items(
                 kinds.join(", ")
             );
             for &j in &group {
-                taken[j] = true;
+                f.taken[j] = true;
             }
-            floods.push((notices[group[0]].created_at, group.len(), summary.clone()));
-            out.push(Item {
+            f.floods
+                .push((notices[group[0]].created_at, group.len(), summary.clone()));
+            f.out.push(Item {
                 number: notices[last].number.get(),
                 at: notices[last].created_at,
                 kind: "group".to_owned(),
@@ -607,8 +632,17 @@ fn items(
             i += 1;
         }
     }
+}
+
+/// Each notice left, as its own item.
+fn singles(
+    f: &mut Folding,
+    notices: &[&NoticeView],
+    tiers: &[(Tier, String)],
+    tasks: &BTreeMap<&TaskId, &TaskView>,
+) {
     for (j, n) in notices.iter().enumerate() {
-        if taken[j] {
+        if f.taken[j] {
             continue;
         }
         let (tier, why) = tiers[j].clone();
@@ -630,7 +664,7 @@ fn items(
             ),
             _ => n.summary.clone(),
         };
-        out.push(Item {
+        f.out.push(Item {
             number: n.number.get(),
             at: n.created_at,
             kind,
@@ -641,9 +675,6 @@ fn items(
             why,
         });
     }
-    out.sort_by(|a, b| b.number.cmp(&a.number));
-    floods.sort_by_key(|f| f.0);
-    (out, floods, chatter)
 }
 
 /// A notice's kind in words: `lease expiring`; one this build doesn't know, by its name.

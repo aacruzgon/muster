@@ -290,66 +290,70 @@ fn lane(
         }
     }
     for (at, mark) in marks {
-        let p = Point::new(x_of(*at), mid);
-        let r = 4.5 * s;
-        match mark {
-            LaneMark::Note => {
-                ctx.set_paint(color(theme.rgb(Ink::Fg2)));
-                ctx.fill_path(&Circle::new(p, 3.5 * s).to_path(0.1));
-            }
-            LaneMark::Closed => {
-                let mut tick = BezPath::new();
-                tick.move_to(Point::new(p.x - r, p.y));
-                tick.line_to(Point::new(p.x - r * 0.3, p.y + r * 0.8));
-                tick.line_to(Point::new(p.x + r, p.y - r));
-                ctx.set_paint(color(theme.rgb(Ink::Fg)));
-                ctx.set_stroke(Stroke::new(2.2 * s));
-                ctx.stroke_path(&tick);
-            }
-            LaneMark::Expired => {
-                let x = Stroke::new(2.2 * s);
-                let a = r * 0.8;
-                line(
-                    ctx,
-                    theme,
-                    Ink::Alarm,
-                    Point::new(p.x - a, p.y - a),
-                    Point::new(p.x + a, p.y + a),
-                    x.clone(),
-                );
-                line(
-                    ctx,
-                    theme,
-                    Ink::Alarm,
-                    Point::new(p.x - a, p.y + a),
-                    Point::new(p.x + a, p.y - a),
-                    x,
-                );
-            }
-            LaneMark::Revived => {
-                ctx.set_paint(color(theme.rgb(Ink::Pane)));
-                ctx.fill_path(&Circle::new(p, r).to_path(0.1));
-                ctx.set_paint(color(theme.rgb(Ink::Fg)));
-                ctx.set_stroke(Stroke::new(2.0 * s));
-                ctx.stroke_path(&Circle::new(p, r).to_path(0.1));
-            }
-            LaneMark::OnYou | LaneMark::LastLook => {
-                let mut d = BezPath::new();
-                d.move_to(Point::new(p.x, p.y - r * 1.3));
-                d.line_to(Point::new(p.x + r * 1.3, p.y));
-                d.line_to(Point::new(p.x, p.y + r * 1.3));
-                d.line_to(Point::new(p.x - r * 1.3, p.y));
-                d.close_path();
-                ctx.set_paint(color(theme.rgb(Ink::You)));
-                ctx.fill_path(&d);
-            }
-            LaneMark::Notice => {
-                ctx.set_paint(color(theme.rgb(Ink::Pane)));
-                ctx.fill_path(&Circle::new(p, r * 0.9).to_path(0.1));
-                ctx.set_paint(color(theme.rgb(Ink::You)));
-                ctx.set_stroke(Stroke::new(1.8 * s));
-                ctx.stroke_path(&Circle::new(p, r * 0.9).to_path(0.1));
-            }
+        lane_mark(ctx, theme, Point::new(x_of(*at), mid), *mark, s);
+    }
+}
+
+/// One mark on a lane, centred on `p`.
+fn lane_mark(ctx: &mut RenderContext, theme: Theme, p: Point, mark: LaneMark, s: f64) {
+    let r = 4.5 * s;
+    match mark {
+        LaneMark::Note => {
+            ctx.set_paint(color(theme.rgb(Ink::Fg2)));
+            ctx.fill_path(&Circle::new(p, 3.5 * s).to_path(0.1));
+        }
+        LaneMark::Closed => {
+            let mut tick = BezPath::new();
+            tick.move_to(Point::new(p.x - r, p.y));
+            tick.line_to(Point::new(p.x - r * 0.3, p.y + r * 0.8));
+            tick.line_to(Point::new(p.x + r, p.y - r));
+            ctx.set_paint(color(theme.rgb(Ink::Fg)));
+            ctx.set_stroke(Stroke::new(2.2 * s));
+            ctx.stroke_path(&tick);
+        }
+        LaneMark::Expired => {
+            let x = Stroke::new(2.2 * s);
+            let a = r * 0.8;
+            line(
+                ctx,
+                theme,
+                Ink::Alarm,
+                Point::new(p.x - a, p.y - a),
+                Point::new(p.x + a, p.y + a),
+                x.clone(),
+            );
+            line(
+                ctx,
+                theme,
+                Ink::Alarm,
+                Point::new(p.x - a, p.y + a),
+                Point::new(p.x + a, p.y - a),
+                x,
+            );
+        }
+        LaneMark::Revived => {
+            ctx.set_paint(color(theme.rgb(Ink::Pane)));
+            ctx.fill_path(&Circle::new(p, r).to_path(0.1));
+            ctx.set_paint(color(theme.rgb(Ink::Fg)));
+            ctx.set_stroke(Stroke::new(2.0 * s));
+            ctx.stroke_path(&Circle::new(p, r).to_path(0.1));
+        }
+        LaneMark::OnYou | LaneMark::LastLook => {
+            let mut d = BezPath::new();
+            d.move_to(Point::new(p.x, p.y - r * 1.3));
+            d.line_to(Point::new(p.x + r * 1.3, p.y));
+            d.line_to(Point::new(p.x, p.y + r * 1.3));
+            d.line_to(Point::new(p.x - r * 1.3, p.y));
+            d.close_path();
+            ctx.set_paint(color(theme.rgb(Ink::You)));
+            ctx.fill_path(&d);
+        }
+        LaneMark::Notice => {
+            ctx.set_paint(color(theme.rgb(Ink::Pane)));
+            ctx.fill_path(&Circle::new(p, r * 0.9).to_path(0.1));
+            ctx.set_paint(color(theme.rgb(Ink::You)));
+            ctx.set_stroke(Stroke::new(1.8 * s));
+            ctx.stroke_path(&Circle::new(p, r * 0.9).to_path(0.1));
         }
     }
 }

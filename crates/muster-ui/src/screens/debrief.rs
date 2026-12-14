@@ -211,10 +211,6 @@ fn share(d: &Debrief, now: Timestamp, at: Timestamp) -> f64 {
 
 /// The density, the health and you lanes, the agents' lanes, the time axis and the
 /// legend, in `rows` rows from `y`; returns the row after them.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "a region's place and size, and the facts it draws"
-)]
 fn timeline(m: &Model<'_>, c: &mut Canvas, d: &Debrief, x: u16, y: u16, w: u16, rows: u16) -> u16 {
     let label = (w / 7).clamp(12, 26);
     let lane_x = x + label;
@@ -460,51 +456,13 @@ fn ranked(m: &Model<'_>, c: &mut Canvas, d: &Debrief, x: u16, y: u16, w: u16, ro
         row += 1;
     }
     if !d.progress.is_empty() && row + 3 < last {
-        row += 1;
-        section(
-            c,
-            x,
-            row,
-            w,
-            "PROJECTS",
-            &[(
-                "closed when you left · closed while away · open",
-                Pen::new(Ink::Fg3),
-            )],
-        );
-        row += 1;
-        for p in &d.progress {
-            if row >= last {
-                break;
-            }
-            let figure = format!("{} → {} of {}", p.then, p.now, p.total);
-            let fw = u16::try_from(width(&figure)).unwrap_or(0);
-            c.text_in(x, row, &p.project.to_string(), 6, Pen::bold(Ink::Fg));
-            let bar = w.saturating_sub(fw + 9);
-            if bar >= 6 {
-                let parts = vec![
-                    (u32::try_from(p.then).unwrap_or(u32::MAX), Ink::Fg),
-                    (u32::try_from(p.now - p.then).unwrap_or(u32::MAX), Ink::Fg3),
-                    (
-                        u32::try_from(p.total - p.now).unwrap_or(u32::MAX),
-                        Ink::Panel2,
-                    ),
-                ];
-                c.mark(Rect::new(x + 7, row, bar, 1), Graphic::Stack { parts });
-            }
-            c.text_right(x + w, row, &figure, Pen::new(Ink::Fg2));
-            row += 1;
-        }
+        row = project_rows(c, d, x, row, w, last);
     }
     row
 }
 
 /// One ranked change: its mark, time, subject, what happened and why it ranks there,
 /// with the indigo dot while an unread notice of yours concerns it; returns the row after.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "a line's place and width, and the change it draws"
-)]
 fn change(m: &Model<'_>, c: &mut Canvas, ch: &Change, x: u16, y: u16, w: u16, narrow: bool) -> u16 {
     let ink = match ch.rank {
         Rank::NeedsYou => Ink::You,
@@ -646,4 +604,45 @@ fn then_now(m: &Model<'_>, c: &mut Canvas, d: &Debrief, x: u16, y: u16, w: u16, 
             row += 1;
         }
     }
+}
+
+/// Each project's closed work, before and after, from row `y`; returns the row after.
+fn project_rows(c: &mut Canvas, d: &Debrief, x: u16, y: u16, w: u16, last: u16) -> u16 {
+    let mut row = y;
+    row += 1;
+    section(
+        c,
+        x,
+        row,
+        w,
+        "PROJECTS",
+        &[(
+            "closed when you left · closed while away · open",
+            Pen::new(Ink::Fg3),
+        )],
+    );
+    row += 1;
+    for p in &d.progress {
+        if row >= last {
+            break;
+        }
+        let figure = format!("{} → {} of {}", p.then, p.now, p.total);
+        let fw = u16::try_from(width(&figure)).unwrap_or(0);
+        c.text_in(x, row, &p.project.to_string(), 6, Pen::bold(Ink::Fg));
+        let bar = w.saturating_sub(fw + 9);
+        if bar >= 6 {
+            let parts = vec![
+                (u32::try_from(p.then).unwrap_or(u32::MAX), Ink::Fg),
+                (u32::try_from(p.now - p.then).unwrap_or(u32::MAX), Ink::Fg3),
+                (
+                    u32::try_from(p.total - p.now).unwrap_or(u32::MAX),
+                    Ink::Panel2,
+                ),
+            ];
+            c.mark(Rect::new(x + 7, row, bar, 1), Graphic::Stack { parts });
+        }
+        c.text_right(x + w, row, &figure, Pen::new(Ink::Fg2));
+        row += 1;
+    }
+    row
 }

@@ -521,10 +521,6 @@ fn inbox(m: &Model<'_>, c: &mut Canvas, a: &Attention, x: u16, y: u16, w: u16, r
     row
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "a line's place and width, and the item it draws"
-)]
 fn inbox_item(
     m: &Model<'_>,
     c: &mut Canvas,
@@ -540,9 +536,8 @@ fn inbox_item(
     }
     let glyph_ink = match it.glyph {
         '◆' => Ink::You,
-        '●' => Ink::Alarm,
+        '●' | '✕' => Ink::Alarm,
         '▲' => Ink::Warn,
-        '✕' => Ink::Alarm,
         _ => Ink::Fg3,
     };
     let at = c.text(x, y, &it.glyph.to_string(), Pen::new(glyph_ink));
@@ -577,10 +572,6 @@ fn inbox_item(
 }
 
 /// Every inbox's unread count, from `/metrics`; returns the row after.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "a region's place and size, and the facts it draws"
-)]
 fn every_inbox(
     m: &Model<'_>,
     c: &mut Canvas,
@@ -648,10 +639,6 @@ fn every_inbox(
 }
 
 /// What is scheduled to come back, and shelving, which isn't built yet.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "a region's place and size, and the facts it draws"
-)]
 fn shelved(m: &Model<'_>, c: &mut Canvas, a: &Attention, x: u16, y: u16, w: u16, bottom: u16) {
     if y + 3 > bottom {
         return;

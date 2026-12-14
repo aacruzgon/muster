@@ -259,7 +259,7 @@ impl Debrief {
             anchor,
             sentence,
             times,
-            notices: notices.map(|n| n.len()),
+            notices: notices.as_ref().map(Vec::len),
             lanes,
             you: you_marks,
             health,
@@ -399,13 +399,30 @@ fn lanes(snapshot: &Snapshot, history: &History, since: Timestamp, now: Timestam
             });
         }
     }
-    // A claim held through the window with no event in it: its task wasn't read, since
-    // a renewal writes no event, but it is held all the same.
+    held_through(&mut lanes, snapshot, &read, since, now);
+    let mut out: Vec<Lane> = lanes.into_values().filter(|l| !l.held.is_empty()).collect();
+    for l in &mut out {
+        l.held.sort_by_key(|h| h.from);
+        l.marks.sort_by_key(|m| m.0);
+    }
+    out.sort_by(|a, b| a.first().cmp(&b.first()).then(a.agent.cmp(&b.agent)));
+    out
+}
+
+/// The claims held through the window with no event in it: their tasks weren't read,
+/// since a renewal writes no event, but they are held all the same.
+fn held_through(
+    lanes: &mut BTreeMap<AgentId, Lane>,
+    snapshot: &Snapshot,
+    read: &BTreeSet<&TaskId>,
+    since: Timestamp,
+    now: Timestamp,
+) {
     for t in &snapshot.tasks {
         let Some(c) = t.claim.as_ref().filter(|_| !read.contains(&t.id)) else {
             continue;
         };
-        let lane = lane_of(&mut lanes, &c.agent);
+        let lane = lane_of(lanes, &c.agent);
         lane.held.push(Held {
             from: c.claimed_at.max(since),
             to: None,
@@ -422,13 +439,6 @@ fn lanes(snapshot: &Snapshot, history: &History, since: Timestamp, now: Timestam
             }
         }
     }
-    let mut out: Vec<Lane> = lanes.into_values().filter(|l| !l.held.is_empty()).collect();
-    for l in &mut out {
-        l.held.sort_by_key(|h| h.from);
-        l.marks.sort_by_key(|m| m.0);
-    }
-    out.sort_by(|a, b| a.first().cmp(&b.first()).then(a.agent.cmp(&b.agent)));
-    out
 }
 
 fn lane_of<'a>(lanes: &'a mut BTreeMap<AgentId, Lane>, agent: &AgentId) -> &'a mut Lane {
