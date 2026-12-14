@@ -48,6 +48,12 @@ pub enum Rung {
     /// Muster doesn't record this rung yet (PR, CI, audit and merge evidence come with
     /// close gates): drawn dashed, never as done or not done.
     Unrecorded,
+    /// Only an agent's word stands for it (a pull request its notes name): an ochre
+    /// dotted outline, never a filled rung.
+    Said,
+    /// Done, but it may no longer hold: an audit with work after it, which may not cover
+    /// the head that merged. An ochre outline, hollow.
+    Stale,
 }
 
 /// Where a sparkline's values sit across it.
@@ -507,6 +513,11 @@ fn ladder(ctx: &mut RenderContext, theme: Theme, area: Rect, rungs: [Rung; 7], c
                 let dashed = Stroke::new(1.2 * s).with_dashes(0.0, [3.0 * s, 3.0 * s]);
                 outline(ctx, theme, Ink::Line, &pill, dashed);
             }
+            Rung::Said => {
+                let dotted = Stroke::new(1.6 * s).with_dashes(0.0, [1.6 * s, 2.4 * s]);
+                outline(ctx, theme, Ink::Warn, &pill, dotted);
+            }
+            Rung::Stale => outline(ctx, theme, Ink::Warn, &pill, edge),
         }
     }
 }
@@ -872,6 +883,8 @@ impl Graphic {
                     Rung::Paused => ('◇', Ink::You),
                     Rung::Todo => ('□', Ink::Line2),
                     Rung::Unrecorded => ('·', Ink::Line2),
+                    Rung::Said => ('◌', Ink::Warn),
+                    Rung::Stale => ('□', Ink::Warn),
                 })
                 .collect(),
             Self::Timeline {

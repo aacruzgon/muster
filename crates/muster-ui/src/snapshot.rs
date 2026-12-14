@@ -75,6 +75,35 @@ pub struct Snapshot {
     /// in a snapshot taken before the UI read them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history: Option<Answer<History>>,
+    /// The tasks read in full (every note and event) for the detail screens (05, 06): the
+    /// opened task, or an agent's claims and its record ([`crate::focus`]); none until
+    /// one is opened.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dossiers: Option<Dossiers>,
+}
+
+/// The tasks read in full for a detail screen, `GET /v1/tasks/{id}?notes=true&events=true`
+/// with every page followed, and what they were read for.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Dossiers {
+    /// What they were read for.
+    pub focus: crate::focus::Focus,
+    /// When.
+    pub at: Timestamp,
+    /// Each task read, with all its notes and events.
+    pub details: Vec<TaskDetail>,
+    /// Why a read failed, when one did: the details read before it, or kept from the
+    /// last read at the same revision, are still here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<String>,
+}
+
+impl Dossiers {
+    /// Task `id` as read in full, when it was.
+    pub fn task(&self, id: &TaskId) -> Option<&TaskDetail> {
+        self.details.iter().find(|d| d.task.id == *id)
+    }
 }
 
 /// What changed since your last look: every event of each task updated since then, read
@@ -307,6 +336,7 @@ impl Snapshot {
             agents: None,
             machines: None,
             history: None,
+            dossiers: None,
         }
     }
 
@@ -357,6 +387,7 @@ impl Snapshot {
             agents: Some(agents),
             machines: Some(machines),
             history: None,
+            dossiers: None,
         };
         snapshot.samples.push(snapshot.sample());
         Ok(snapshot)
@@ -379,6 +410,9 @@ impl Snapshot {
         }
         if next.history.is_none() {
             next.history.clone_from(&self.history);
+        }
+        if next.dossiers.is_none() {
+            next.dossiers.clone_from(&self.dossiers);
         }
         let mut samples = self.samples.clone();
         samples.append(&mut next.samples);

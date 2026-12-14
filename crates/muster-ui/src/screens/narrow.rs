@@ -305,7 +305,7 @@ fn strip(m: &Model<'_>, c: &mut Canvas, col: Column, y: u16, s: &Strip) {
         ink
     };
     c.text_in(x + 2, y + 1, &second, room - 2, Pen::new(second_ink));
-    c.hot(Rect::new(x, y, room, 2), Target::Task(s.task.clone()));
+    c.hot(Rect::new(x, y, room, 2), Target::Agent(s.agent.clone()));
 }
 
 /// Which agents wrote since the human last read them, by this machine's read

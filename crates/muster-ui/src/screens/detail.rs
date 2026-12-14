@@ -1,5 +1,5 @@
-//! A task as `muster show <id> --notes` prints it, opened by a click on a "needs you"
-//! card or an agent's strip, until the detail screens (wireframes 05 and 06) exist.
+//! A task as `muster show <id> --notes` prints it, opened by `b` in the task's detail
+//! (wireframe 05) to read the whole of it.
 //! It is drawn from the answers already read: the view reads each claimed task and each
 //! task blocked on a person with its notes, so a click sends no request. The body,
 //! the acceptance criteria, the report and the notes are Markdown, set as text styles

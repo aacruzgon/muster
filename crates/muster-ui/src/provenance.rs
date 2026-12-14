@@ -1,0 +1,923 @@
+//! Task detail (wireframe 05, "what backs this close"): the evidence ladder, each fact
+//! marked by who says so, claimed versus verified acceptance, the provenance chain, the
+//! claims, the task's lane and who was told, worked out from what a task records today.
+//!
+//! Muster records events (it saw them), notes and reports (an agent's own word) and
+//! tasks (an audit is a task titled `Audit PR #N: …`). It records no CI result, no merge
+//! and no audited head yet: those come with procedures' close gates ([ADR 0010]), so the
+//! ladder draws CI and merge as not recorded, and nothing here calls GitHub. Every rule is
+//! fixed and stated where it is applied; none is a model.
+//!
+//! [ADR 0010]: ../../../docs/decisions/0010-procedures.md
+
+use jiff::{SignedDuration, Timestamp};
+use muster_api::{
+    ActorView, Growing, HistoryView, LinkView, NoteView, NoticeView, TaskDetail, TaskView,
+};
+use muster_core::{AgentId, BlockedOn, EventVerb, LinkKind, NoteKind, Outcome, Status, TaskId};
+
+use crate::debrief::LaneMark;
+use crate::focus::audited_pr;
+use crate::graphic::{Rung, SpanKind};
+use crate::markdown;
+use crate::model::{Display, Model, pr_named};
+use crate::snapshot::Answer;
+use crate::theme::Ink;
+
+/// Who says a fact is so: the four kinds of source of DESIGN.md P6.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Source {
+    /// Muster saw it: an event, a task's record.
+    Muster,
+    /// Evidence the orchestrator recorded and Muster shape-checked: none until close
+    /// gates (procedures) land.
+    Recorded,
+    /// An agent's own word: its report, its notes.
+    Said,
+    /// Looked up live by the UI, never stored: the UI makes no such lookup yet.
+    Live,
+}
+
+impl Source {
+    /// Every source, in the legend's order.
+    pub const ALL: [Self; 4] = [Self::Muster, Self::Recorded, Self::Said, Self::Live];
+
+    /// Its mark: ● an event, □ recorded evidence, ◌ an agent's word, ○ a live lookup.
+    pub const fn glyph(self) -> char {
+        match self {
+            Self::Muster => '●',
+            Self::Recorded => '□',
+            Self::Said => '◌',
+            Self::Live => '○',
+        }
+    }
+
+    /// Its mark's ink: an agent's word in ochre, as the wireframe's amber.
+    pub const fn ink(self) -> Ink {
+        match self {
+            Self::Said => Ink::Warn,
+            Self::Live => Ink::Fg3,
+            Self::Muster | Self::Recorded => Ink::Fg2,
+        }
+    }
+
+    /// What it means, in the legend.
+    pub const fn words(self) -> &'static str {
+        match self {
+            Self::Muster => "Muster saw it (an event)",
+            Self::Recorded => "recorded evidence (shape-checked)",
+            Self::Said => "the worker says so",
+            Self::Live => "looked up live, not stored",
+        }
+    }
+
+    /// Its short label beside a step.
+    pub const fn short(self) -> &'static str {
+        match self {
+            Self::Muster => "Muster saw it",
+            Self::Recorded => "recorded",
+            Self::Said => "worker says",
+            Self::Live => "live",
+        }
+    }
+}
+
+/// How much of the task's story was read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Story {
+    /// Every note and event (`?notes=true&events=true`, each page followed).
+    Full,
+    /// Only what the poll reads: its events since your last look, at `since`, and its
+    /// notes if it is claimed or waits on you.
+    Partial {
+        /// From when its events were read.
+        since: Option<Timestamp>,
+    },
+}
+
+/// One step of the provenance chain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Step {
+    /// When.
+    pub at: Timestamp,
+    /// What happened.
+    pub what: String,
+    /// Who did it, or which part of `musterd`.
+    pub who: String,
+    /// More, at the right: a field, the source's detail.
+    pub detail: String,
+    /// Who says so.
+    pub source: Source,
+    /// Its ink: red for an expiry, indigo for a block on you, ochre for a doubt.
+    pub ink: Ink,
+}
+
+/// An acceptance criterion and who vouches for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Criterion {
+    /// The criterion, Markdown removed.
+    pub text: String,
+    /// Whether the task's closing report claims it: a criterion is claimed by the report
+    /// of a task closed done, and open before. Muster records no verification of a single
+    /// criterion yet.
+    pub claimed: bool,
+}
+
+/// The audit of the task's pull request: a task titled `Audit PR #N: …`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Audit {
+    /// The audit task.
+    pub task: TaskId,
+    /// Its display status.
+    pub display: Display,
+    /// How it closed, when it did.
+    pub outcome: Option<String>,
+    /// When it closed (its last change), when it did.
+    pub closed_at: Option<Timestamp>,
+    /// Notes its holders (the agents that claimed it) wrote on this task after the audit
+    /// closed, before this task closed: work after the audit, so it may not cover the
+    /// head that merged. The orchestrator's and the auditor's notes don't count.
+    pub after: usize,
+}
+
+impl Audit {
+    /// Whether the audit may no longer cover the head that merged: it closed done, and
+    /// the task's agents wrote after it (GitHub's stale-approval rule, applied to what
+    /// Muster records).
+    pub const fn stale(&self) -> bool {
+        self.closed_at.is_some() && self.after > 0
+    }
+
+    /// Whether it closed done.
+    pub fn passed(&self) -> bool {
+        self.outcome.as_deref() == Some("done")
+    }
+}
+
+/// One of the task's edges, seen from it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkRow {
+    /// `parent`, `child`, `blocks`, `blocked by`, `relates`, `duplicates`.
+    pub kind: String,
+    /// The task at its other end.
+    pub other: TaskId,
+    /// That task's display status, when it is in the list.
+    pub display: Option<Display>,
+    /// Its title.
+    pub title: String,
+}
+
+/// One claim of the task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimRow {
+    /// Its epoch.
+    pub epoch: u32,
+    /// Its holder.
+    pub agent: AgentId,
+    /// When it began, or was revived.
+    pub from: Timestamp,
+    /// When it ended; none while it is held.
+    pub to: Option<Timestamp>,
+    /// How it ended (`expired`, `released`, `closed`, `blocked`), or `held`.
+    pub end: &'static str,
+    /// It was revived after its lease ran out.
+    pub revived: bool,
+}
+
+/// The task's lane: its events on a time axis.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct LaneFacts {
+    /// Where the axis starts: the task's creation.
+    pub from: Option<Timestamp>,
+    /// Where it ends: its close, or now.
+    pub to: Option<Timestamp>,
+    /// Claims held (a bar) and leases lapsed until a revival (dashes).
+    pub spans: Vec<(Timestamp, Timestamp, SpanKind)>,
+    /// Marks, each with its label over the lane.
+    pub marks: Vec<(Timestamp, LaneMark, String)>,
+    /// How many events.
+    pub events: usize,
+}
+
+/// Task detail, worked out once per frame.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Provenance {
+    /// The task.
+    pub task: TaskView,
+    /// Its display status.
+    pub display: Display,
+    /// How much of its story was read.
+    pub story: Story,
+    /// A full read's failure, in words.
+    pub failure: Option<String>,
+    /// The evidence ladder: claim, work, PR, CI, audit, merge, close.
+    pub rungs: [Rung; 7],
+    /// The pull request its report or notes name, and when it was first named.
+    pub pr: Option<(u64, Timestamp)>,
+    /// The audit of that pull request, if there is one.
+    pub audit: Option<Audit>,
+    /// It closed done naming a pull request no audit task names: a missed audit.
+    pub missed_audit: bool,
+    /// The acceptance criteria.
+    pub criteria: Vec<Criterion>,
+    /// Its notes in commit order.
+    pub notes: Vec<NoteView>,
+    /// The provenance chain, oldest first.
+    pub steps: Vec<Step>,
+    /// Its edges.
+    pub links: Vec<LinkRow>,
+    /// Its claims, oldest first.
+    pub claims: Vec<ClaimRow>,
+    /// How long its claims were held, and how long its leases lapsed.
+    pub held: SignedDuration,
+    /// How long its leases lapsed before a revival.
+    pub lapsed: SignedDuration,
+    /// The lane.
+    pub lane: LaneFacts,
+    /// Your notices that concern it (the unread page, and the one at your read
+    /// position): other agents' inboxes aren't readable (DESIGN.md section 8, item 6).
+    pub told: Vec<NoticeView>,
+}
+
+impl Provenance {
+    /// Task `id` as of `m`, or none when it isn't in the task list.
+    pub fn new(m: &Model<'_>, id: &TaskId) -> Option<Self> {
+        let s = m.snapshot;
+        let task = s.tasks.iter().find(|t| t.id == *id)?.clone();
+        let full = s.dossiers.as_ref().and_then(|d| d.task(id));
+        let (story, notes, events) = story(m, id, full);
+        let failure = s.dossiers.as_ref().and_then(|d| d.failure.clone());
+        let display = m.display_of(&task);
+        let closed_at = closed_at(&task, &events);
+        let pr = pr_of(&task, &notes, closed_at);
+        let (claims, lapses) = claims(&task, &events);
+        let holders: Vec<&AgentId> = claims.iter().map(|c| &c.agent).collect();
+        let audit = pr.and_then(|(n, _)| audit_of(m, n, &notes, &holders, closed_at));
+        let done = task.outcome == Some(Growing::Known(Outcome::Done));
+        let missed_audit = done && pr.is_some() && audit.is_none();
+        let rungs = rungs(
+            &task,
+            display,
+            &claims,
+            &notes,
+            pr.is_some(),
+            audit.as_ref(),
+        );
+        let links = links(
+            m,
+            &task,
+            full.map_or_else(|| links_read(m, id), |d| d.links.clone()),
+        );
+        let end = closed_at.unwrap_or(m.now);
+        let held = claims
+            .iter()
+            .map(|c| c.to.unwrap_or(end).duration_since(c.from))
+            .sum();
+        let lapsed = lapses.iter().map(|(a, b)| b.duration_since(*a)).sum();
+        let steps = steps(m, &task, &events, &notes, pr, audit.as_ref(), &links);
+        let lane = lane(&task, &events, &claims, &lapses, closed_at, m.now);
+        let criteria = task
+            .acceptance
+            .iter()
+            .map(|a| Criterion {
+                text: markdown::flat(a),
+                claimed: done && task.report.as_deref().is_some_and(|r| !r.trim().is_empty()),
+            })
+            .collect();
+        Some(Self {
+            told: told(m, id),
+            display,
+            story,
+            failure,
+            rungs,
+            pr,
+            audit,
+            missed_audit,
+            criteria,
+            notes,
+            steps,
+            links,
+            claims,
+            held,
+            lapsed,
+            lane,
+            task,
+        })
+    }
+
+    /// The rungs Muster saw done.
+    pub fn evidence(&self) -> usize {
+        self.rungs.iter().filter(|r| **r == Rung::Done).count()
+    }
+
+    /// The rungs only an agent's word, or a stale audit, stands for.
+    pub fn said(&self) -> usize {
+        self.rungs
+            .iter()
+            .filter(|r| matches!(r, Rung::Said | Rung::Stale))
+            .count()
+    }
+
+    /// The rungs Muster can't record yet.
+    pub fn unrecorded(&self) -> usize {
+        self.rungs
+            .iter()
+            .filter(|r| **r == Rung::Unrecorded)
+            .count()
+    }
+
+    /// The agent holding the task, or the last one that did.
+    pub fn holder(&self) -> Option<&AgentId> {
+        crate::focus::holder(&self.task)
+    }
+}
+
+/// The names of the ladder's rungs.
+pub const RUNGS: [&str; 7] = ["claim", "work", "PR", "CI", "audit", "merge", "close"];
+
+/// The task's notes and events, and how much of its story they are: a full read when
+/// there is one, else the poll's notes and its events since your last look.
+fn story(
+    m: &Model<'_>,
+    id: &TaskId,
+    full: Option<&TaskDetail>,
+) -> (Story, Vec<NoteView>, Vec<HistoryView>) {
+    if let Some(d) = full {
+        return (
+            Story::Full,
+            d.notes.clone().unwrap_or_default(),
+            d.events.clone().unwrap_or_default(),
+        );
+    }
+    let notes = m
+        .snapshot
+        .details
+        .iter()
+        .find(|d| d.task.id == *id)
+        .and_then(|d| d.notes.clone())
+        .unwrap_or_default();
+    let (since, events) = match &m.snapshot.history {
+        Some(Answer::Answered(h)) => (
+            Some(h.since),
+            h.tasks
+                .iter()
+                .find(|t| t.task == *id)
+                .map(|t| t.events.clone())
+                .unwrap_or_default(),
+        ),
+        _ => (None, Vec::new()),
+    };
+    (Story::Partial { since }, notes, events)
+}
+
+/// The task's links as the poll read them, when it did.
+fn links_read(m: &Model<'_>, id: &TaskId) -> Vec<LinkView> {
+    m.snapshot
+        .details
+        .iter()
+        .find(|d| d.task.id == *id)
+        .map(|d| d.links.clone())
+        .unwrap_or_default()
+}
+
+/// When the task closed: its last close event, else its last change.
+fn closed_at(task: &TaskView, events: &[HistoryView]) -> Option<Timestamp> {
+    if task.status.known() != Some(&Status::Closed) {
+        return None;
+    }
+    events
+        .iter()
+        .rev()
+        .find(|e| e.verb == Growing::Known(EventVerb::Closed))
+        .map_or(Some(task.updated_at), |e| Some(e.at))
+}
+
+/// The pull request the task names, and when it was first named: its report's, else its
+/// notes' last named, by `pr_named`'s rule.
+fn pr_of(
+    task: &TaskView,
+    notes: &[NoteView],
+    closed_at: Option<Timestamp>,
+) -> Option<(u64, Timestamp)> {
+    let named = task
+        .report
+        .as_deref()
+        .and_then(pr_named)
+        .or_else(|| notes.iter().rev().find_map(|n| pr_named(&n.body)))?;
+    let first = notes
+        .iter()
+        .find(|n| pr_named(&n.body) == Some(named))
+        .map(|n| n.created_at)
+        .or(closed_at)
+        .unwrap_or(task.updated_at);
+    Some((named, first))
+}
+
+/// The audit task of pull request `pr`, the most recently changed when there are more,
+/// with the notes `holders` wrote on the audited task after it closed.
+fn audit_of(
+    m: &Model<'_>,
+    pr: u64,
+    notes: &[NoteView],
+    holders: &[&AgentId],
+    closed_at: Option<Timestamp>,
+) -> Option<Audit> {
+    let t = m
+        .snapshot
+        .tasks
+        .iter()
+        .filter(|t| audited_pr(t) == Some(pr))
+        .max_by_key(|t| t.updated_at)?;
+    let display = m.display_of(t);
+    let done_at = (display == Display::Closed).then_some(t.updated_at);
+    let after = done_at.map_or(0, |at| {
+        notes
+            .iter()
+            .filter(|n| n.created_at > at && closed_at.is_none_or(|c| n.created_at < c))
+            .filter(|n| holders.contains(&&n.author))
+            .count()
+    });
+    Some(Audit {
+        task: t.id.clone(),
+        display,
+        outcome: t.outcome.as_ref().map(growing_words),
+        closed_at: done_at,
+        after,
+    })
+}
+
+/// A value of a growing set in words: its name, or the name a newer server sent.
+fn growing_words<T>(g: &Growing<T>) -> String
+where
+    Growing<T>: std::fmt::Display,
+{
+    g.to_string()
+}
+
+/// The agent a claim event names: its `after`'s claim (a claim, a revival) or its
+/// `before`'s (an expiry, a release), else its actor.
+fn claim_agent(e: &HistoryView, side_after: bool) -> Option<AgentId> {
+    let side = if side_after { &e.after } else { &e.before };
+    side.as_ref()
+        .and_then(|v| v.get("claim"))
+        .and_then(|c| c.get("agent"))
+        .and_then(|a| a.as_str())
+        .and_then(|a| a.parse().ok())
+        .or_else(|| match &e.actor {
+            ActorView::Agent(a) => Some(a.clone()),
+            ActorView::System(_) => None,
+        })
+}
+
+/// The epoch a claim event's `after` names.
+fn claim_epoch(e: &HistoryView) -> Option<u32> {
+    e.after
+        .as_ref()
+        .and_then(|v| v.get("claim"))
+        .and_then(|c| c.get("epoch"))
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+}
+
+/// The task's claims from its events, oldest first, and its lapses (an expiry to the
+/// revival that followed it). Without claim events, its claim as the task records it.
+fn claims(task: &TaskView, events: &[HistoryView]) -> (Vec<ClaimRow>, Vec<(Timestamp, Timestamp)>) {
+    let mut rows: Vec<ClaimRow> = Vec::new();
+    let mut lapses = Vec::new();
+    let mut expired: Option<Timestamp> = None;
+    let mut epoch = 0;
+    for e in events {
+        let Some(&verb) = e.verb.known() else {
+            continue;
+        };
+        let open = rows.last_mut().filter(|r| r.to.is_none());
+        match verb {
+            EventVerb::Claimed | EventVerb::Revived => {
+                let revived = verb == EventVerb::Revived;
+                if !revived {
+                    epoch += 1;
+                }
+                if let Some(r) = open {
+                    r.to = Some(e.at);
+                    r.end = "expired";
+                }
+                if revived && let Some(at) = expired.take() {
+                    lapses.push((at, e.at));
+                }
+                let Some(agent) = claim_agent(e, true) else {
+                    continue;
+                };
+                rows.push(ClaimRow {
+                    epoch: claim_epoch(e).unwrap_or(epoch),
+                    agent,
+                    from: e.at,
+                    to: None,
+                    end: "held",
+                    revived,
+                });
+            }
+            EventVerb::Expired | EventVerb::Released | EventVerb::Closed | EventVerb::Blocked => {
+                if let Some(r) = open {
+                    r.to = Some(e.at);
+                    r.end = match verb {
+                        EventVerb::Expired => "expired",
+                        EventVerb::Released => "released",
+                        EventVerb::Closed => "closed",
+                        _ => "blocked",
+                    };
+                }
+                expired = (verb == EventVerb::Expired).then_some(e.at);
+            }
+            _ => {}
+        }
+    }
+    if let Some(c) = &task.claim
+        && !rows.iter().any(|r| r.to.is_none())
+    {
+        rows.push(ClaimRow {
+            epoch: c.epoch.get(),
+            agent: c.agent.clone(),
+            from: c.claimed_at,
+            to: None,
+            end: "held",
+            revived: false,
+        });
+    }
+    (rows, lapses)
+}
+
+/// The evidence ladder from what the task records.
+fn rungs(
+    task: &TaskView,
+    display: Display,
+    claims: &[ClaimRow],
+    notes: &[NoteView],
+    pr: bool,
+    audit: Option<&Audit>,
+) -> [Rung; 7] {
+    let claimed = task.claim_epoch.get() > 0 || !claims.is_empty();
+    let first_claim = claims.first().map(|c| c.from);
+    let worked = notes
+        .iter()
+        .any(|n| first_claim.is_some_and(|at| n.created_at >= at))
+        || task.outcome == Some(Growing::Known(Outcome::Done));
+    let done = |yes: bool| if yes { Rung::Done } else { Rung::Todo };
+    let mut rungs = [
+        done(claimed),
+        done(worked),
+        if pr { Rung::Said } else { Rung::Todo },
+        Rung::Unrecorded,
+        match audit {
+            Some(a) if a.passed() && a.stale() => Rung::Stale,
+            Some(a) if a.passed() => Rung::Done,
+            Some(a) if matches!(a.display, Display::Claimed | Display::OnYou) => Rung::Current,
+            _ => Rung::Todo,
+        },
+        Rung::Unrecorded,
+        done(display == Display::Closed),
+    ];
+    // What the holder is on now, or what waits on you: the first rung not reached.
+    let now = match display {
+        Display::Claimed => Some(Rung::Current),
+        Display::OnYou => Some(Rung::Paused),
+        _ => None,
+    };
+    if let Some(mark) = now
+        && let Some(r) = rungs.iter_mut().find(|r| **r == Rung::Todo)
+    {
+        *r = mark;
+    }
+    rungs
+}
+
+/// The task's edges, seen from it, parents first.
+fn links(m: &Model<'_>, task: &TaskView, links: Vec<LinkView>) -> Vec<LinkRow> {
+    let mut rows: Vec<LinkRow> = links
+        .into_iter()
+        .filter(|l| l.from == task.id || l.to == task.id)
+        .map(|l| {
+            let out = l.from == task.id;
+            let other = if out { l.to.clone() } else { l.from.clone() };
+            let kind = match (l.kind.known(), out) {
+                (Some(LinkKind::ParentOf), true) => "child".to_owned(),
+                (Some(LinkKind::ParentOf), false) => "parent".to_owned(),
+                (Some(LinkKind::Blocks), true) => "blocks".to_owned(),
+                (Some(LinkKind::Blocks), false) => "blocked by".to_owned(),
+                (Some(LinkKind::Duplicates), true) => "duplicates".to_owned(),
+                (Some(LinkKind::Duplicates), false) => "duplicated by".to_owned(),
+                (Some(LinkKind::RelatesTo), _) => "relates".to_owned(),
+                _ => growing_words(&l.kind),
+            };
+            let t = m.snapshot.tasks.iter().find(|t| t.id == other);
+            LinkRow {
+                kind,
+                display: t.map(|t| m.display_of(t)),
+                title: t.map(|t| t.title.as_str().to_owned()).unwrap_or_default(),
+                other,
+            }
+        })
+        .collect();
+    let order = |k: &str| match k {
+        "parent" => 0,
+        "blocked by" => 1,
+        "blocks" => 2,
+        "child" => 3,
+        _ => 4,
+    };
+    rows.sort_by(|a, b| {
+        order(&a.kind)
+            .cmp(&order(&b.kind))
+            .then(a.other.cmp(&b.other))
+    });
+    rows
+}
+
+/// Who made an event, in words.
+fn actor(e: &HistoryView) -> String {
+    match &e.actor {
+        ActorView::Agent(a) => a.to_string(),
+        ActorView::System(s) => growing_words(s),
+    }
+}
+
+/// An event as a step: what happened, at the right its detail, and its ink. Notes are
+/// left to the notes' own steps, and edits and links to the lane.
+fn event_step(task: &TaskView, e: &HistoryView) -> Option<(String, String, Ink)> {
+    let Some(&verb) = e.verb.known() else {
+        return Some((growing_words(&e.verb), String::new(), Ink::Fg));
+    };
+    Some(match verb {
+        EventVerb::Created => (
+            "created".to_owned(),
+            format!("rev 1 · p{}", task.priority.get()),
+            Ink::Fg,
+        ),
+        EventVerb::Claimed => {
+            let epoch = claim_epoch(e).map_or_else(String::new, |n| format!(", epoch {n}"));
+            (format!("claimed{epoch}"), String::new(), Ink::Fg)
+        }
+        EventVerb::Expired => (
+            "lease expired".to_owned(),
+            "renewals stopped".to_owned(),
+            Ink::Alarm,
+        ),
+        EventVerb::Revived => (
+            "revived".to_owned(),
+            "the same holder; nobody took it".to_owned(),
+            Ink::Fg,
+        ),
+        EventVerb::Released => ("released".to_owned(), String::new(), Ink::Fg),
+        EventVerb::Closed => {
+            let outcome = e
+                .after
+                .as_ref()
+                .and_then(|a| a.get("outcome"))
+                .and_then(|o| o.as_str())
+                .map(str::to_owned)
+                .or_else(|| task.outcome.as_ref().map(growing_words))
+                .unwrap_or_default();
+            (
+                format!("closed {outcome}").trim_end().to_owned(),
+                String::new(),
+                Ink::Fg,
+            )
+        }
+        EventVerb::Blocked => {
+            let on = e
+                .after
+                .as_ref()
+                .and_then(|a| a.get("blocked"))
+                .and_then(|b| b.get("on"))
+                .and_then(|o| o.as_str())
+                .unwrap_or("something");
+            let ink = if on == "person" { Ink::You } else { Ink::Fg };
+            (format!("blocked on {on}"), String::new(), ink)
+        }
+        EventVerb::Unblocked => ("unblocked".to_owned(), String::new(), Ink::Fg),
+        EventVerb::Reopened => ("reopened".to_owned(), String::new(), Ink::Fg),
+        EventVerb::Deferred => ("deferred".to_owned(), String::new(), Ink::Fg),
+        EventVerb::Edited | EventVerb::Linked | EventVerb::Unlinked | EventVerb::NoteAdded => {
+            return None;
+        }
+        _ => (growing_words(&e.verb), String::new(), Ink::Fg),
+    })
+}
+
+/// The provenance chain, oldest first: the events, the notes that are findings,
+/// questions and reports, the pull request named, its audit, and the tasks the close
+/// unblocked.
+fn steps(
+    m: &Model<'_>,
+    task: &TaskView,
+    events: &[HistoryView],
+    notes: &[NoteView],
+    pr: Option<(u64, Timestamp)>,
+    audit: Option<&Audit>,
+    links: &[LinkRow],
+) -> Vec<Step> {
+    let mut out = Vec::new();
+    let muster = |at, (what, detail, ink): (String, String, Ink), who: String| Step {
+        at,
+        what,
+        who,
+        detail,
+        source: Source::Muster,
+        ink,
+    };
+    if !events
+        .iter()
+        .any(|e| e.verb == Growing::Known(EventVerb::Created))
+    {
+        out.push(muster(
+            task.created_at,
+            (
+                "created".to_owned(),
+                "the task's record".to_owned(),
+                Ink::Fg,
+            ),
+            String::new(),
+        ));
+    }
+    for e in events {
+        if let Some(words) = event_step(task, e) {
+            out.push(muster(e.at, words, actor(e)));
+        }
+    }
+    for n in notes {
+        let kind = n.kind.known();
+        if !matches!(
+            kind,
+            Some(NoteKind::Finding | NoteKind::Question | NoteKind::Report)
+        ) {
+            continue;
+        }
+        out.push(Step {
+            at: n.created_at,
+            what: format!(
+                "{}: {}",
+                growing_words(&n.kind),
+                markdown::first_sentence(&n.body)
+            ),
+            who: n.author.to_string(),
+            detail: "a note".to_owned(),
+            source: Source::Said,
+            ink: if kind == Some(&NoteKind::Question) {
+                Ink::You
+            } else {
+                Ink::Fg
+            },
+        });
+    }
+    if let Some((n, at)) = pr {
+        out.push(Step {
+            at,
+            what: format!("PR #{n} named"),
+            who: String::new(),
+            detail: "its notes or report".to_owned(),
+            source: Source::Said,
+            ink: Ink::Fg,
+        });
+    }
+    if let Some(a) = audit {
+        out.extend(audit_steps(m, a));
+    }
+    if let Some(closed) = closed_at(task, events) {
+        let freed: Vec<String> = links
+            .iter()
+            .filter(|l| l.kind == "blocks" && l.display.is_some_and(|d| d != Display::Waiting))
+            .map(|l| l.other.to_string())
+            .collect();
+        if !freed.is_empty() {
+            out.push(muster(
+                closed,
+                (
+                    format!("unblocked {}", freed.join(", ")),
+                    "the links".to_owned(),
+                    Ink::Fg,
+                ),
+                "musterd".to_owned(),
+            ));
+        }
+    }
+    out.sort_by_key(|s| s.at);
+    out
+}
+
+/// The audit's steps: its task, how it closed, and the notes after it.
+fn audit_steps(m: &Model<'_>, a: &Audit) -> Vec<Step> {
+    let t = m.snapshot.tasks.iter().find(|t| t.id == a.task);
+    let mut out = Vec::new();
+    if let Some(t) = t {
+        let state = match (&a.outcome, a.display) {
+            (Some(o), _) => format!("closed {o}"),
+            (None, d) => d.name().to_owned(),
+        };
+        out.push(Step {
+            at: a.closed_at.unwrap_or(t.created_at),
+            what: format!("audit {}: {state}", a.task),
+            who: crate::focus::holder(t)
+                .map(ToString::to_string)
+                .unwrap_or_default(),
+            detail: "an audit task".to_owned(),
+            source: Source::Muster,
+            ink: Ink::Fg,
+        });
+    }
+    if a.stale()
+        && let Some(at) = a.closed_at
+    {
+        out.push(Step {
+            at,
+            what: format!(
+                "{} note{} after the audit: it may not cover the merged head",
+                a.after,
+                if a.after == 1 { "" } else { "s" }
+            ),
+            who: String::new(),
+            detail: "notes after its close".to_owned(),
+            source: Source::Muster,
+            ink: Ink::Warn,
+        });
+    }
+    out
+}
+
+/// The task's lane: its events between its creation and its close (or now), its claims
+/// as bars, its lapses as dashes, and a mark for each event that changes its course.
+fn lane(
+    task: &TaskView,
+    events: &[HistoryView],
+    claims: &[ClaimRow],
+    lapses: &[(Timestamp, Timestamp)],
+    closed_at: Option<Timestamp>,
+    now: Timestamp,
+) -> LaneFacts {
+    let to = closed_at.unwrap_or(now);
+    let mut spans: Vec<(Timestamp, Timestamp, SpanKind)> = claims
+        .iter()
+        .map(|c| (c.from, c.to.unwrap_or(to), SpanKind::Held))
+        .collect();
+    spans.extend(lapses.iter().map(|(a, b)| (*a, *b, SpanKind::Lapsed)));
+    let mut marks = Vec::new();
+    for e in events {
+        let Some(&verb) = e.verb.known() else {
+            continue;
+        };
+        let mark = match verb {
+            EventVerb::NoteAdded => (LaneMark::Note, String::new()),
+            EventVerb::Closed => (LaneMark::Closed, "closed".to_owned()),
+            EventVerb::Expired => (LaneMark::Expired, "expired".to_owned()),
+            EventVerb::Revived => (LaneMark::Revived, "revived".to_owned()),
+            EventVerb::Blocked if blocked_on_person(e) => (LaneMark::OnYou, "on you".to_owned()),
+            EventVerb::Claimed => (LaneMark::Note, "claimed".to_owned()),
+            EventVerb::Created => (LaneMark::Note, "created".to_owned()),
+            _ => continue,
+        };
+        marks.push((e.at, mark.0, mark.1));
+    }
+    LaneFacts {
+        from: Some(
+            task.created_at
+                .min(events.first().map_or(task.created_at, |e| e.at)),
+        ),
+        to: Some(to),
+        spans,
+        marks,
+        events: events.len(),
+    }
+}
+
+/// Whether event `e` blocks its task on a person.
+fn blocked_on_person(e: &HistoryView) -> bool {
+    e.after
+        .as_ref()
+        .and_then(|a| a.get("blocked"))
+        .and_then(|b| b.get("on"))
+        .and_then(|o| serde_json::from_value::<BlockedOn>(o.clone()).ok())
+        == Some(BlockedOn::Person)
+}
+
+/// Your notices about task `id`: the unread page, and the one at your read position.
+fn told(m: &Model<'_>, id: &TaskId) -> Vec<NoticeView> {
+    let Some(you) = &m.snapshot.you else {
+        return Vec::new();
+    };
+    let mut out: Vec<NoticeView> = Vec::new();
+    if let Some(n) = you
+        .last_read
+        .as_ref()
+        .filter(|n| n.task.as_ref() == Some(id))
+    {
+        out.push(n.clone());
+    }
+    if let Answer::Answered(page) = &you.inbox {
+        out.extend(
+            page.notices
+                .iter()
+                .filter(|n| n.task.as_ref() == Some(id))
+                .cloned(),
+        );
+    }
+    out.sort_by_key(|n| n.number);
+    out
+}

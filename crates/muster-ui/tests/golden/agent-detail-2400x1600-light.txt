@@ -1,0 +1,57 @@
+ muster  all projects  1 Overview   2 Graph   3 Agents   4 Inbox   5 Health   6 Debrief                                                             ● live · 2 s  17:42:08
+  ◆ 2 need you     overview › agents › mac:r4-notifier
+
+ ◑ mac:r4-notifier  working on mus-88 · R4: notifier, inbox and push adapters                                                                          lease 11m left
+    claude · opus 5.5   role worker   launcher rex-agent   run r4-notifier   machine mac   first seen Dec 06 17:42   seen 3m ago   inbox 0 unread              of 15m
+
+
+ INTENT from the brief ───────────────────────────────────────────── │HEARTBEAT last 3h00m · the claim, notes ────────────────────────────────────────────────────────────
+ The notifier: change feed → inbox, once; holder notices;            │notes
+ subscriptions; push adapters (rex, webhook); the inbox API;         │
+ lease_expiring scan.                                                │          −3h00m                                                                                 now
+                                                                     │lease     not available yet · its sawtooth: a renewal writes no event
+ ITS PLAN note 17:39· ticked by its own notes ────────────────────── │turns     not available yet · turns and tokens aren't recorded
+ ✓ feed reader with overlap and delivered set                        │
+ ✓ notice write once (notice_once), batching                         │SUPERVISION how long it has run without you ────────────────────────────────────────────────────────
+ ✓ holder notices from the claim                                     │since you
+ ◑ push adapters: rex, webhook (HMAC)                                │touched it      2h41m · none since the claim · tolerance ~2h40m (median run without a person, 5 run…
+ ○ inbox API: GET /v1/inbox wait, read                               │since the
+ ○ P0.4 load test port                                               │orchestrator    2h19m · mac:alancruz-ad last acted at 15:23
+ 3 of 6 steps by its own notes · the worker says so                  │
+                                                                     │TRACK RECORD claude · opus 5.5 · worker role · last 30 days ────────────────────────────────────────
+ NOTES 5· newest first ───────────────────────────────────────────── │13                       5                        0                        4/5
+ 17:39  progress  Plan:                                              │tasks held               closed done              released                 closes audited
+ 16:30  finding   Stamps can arrive 0.6 s late (P0.4 agrees).        │1                        2                        2h00m                    0
+ 15:23  progress  Yes: 5 s per recipient.                            │missed audits · fail     lease expiries           median claim             taken back
+ 15:22  question  Batch window 5 s per recipient?                    │audits are by another agent; a missed audit counts as a fail here · 6 of 13 read in full
+ 15:02  progress  Read ADR 0004 and 0006; starting the reader.       │
+                                                                     │STEER later: v1 shows the command, not the button ──────────────────────────────────────────────────
+ PEEK last lines of its Rex pane ─────────────────────────────────── │[message]    $ rex-agent tell r4-notifier "…"
+ not available yet · a read-only rex capture is DESIGN.md §11, ques… │[its task]   $ muster show mus-88 --notes
+                                                                     │[take back]  $ muster block mus-88 --force … && muster unblock mus-88
+                                                                     │[release]    $ rex-agent close r4-notifier
+                                                                     │
+                                                                     │ITS INBOX holder notices ───────────────────────────────────────────────────────────────────────────
+                                                                     │0 unread (muster_inbox_unread)  not available yet · its notices: DESIGN.md §8, item 6
+                                                                     │
+                                                                     │
+                                                                     │
+                                                                     │
+                                                                     │
+                                                                     │
+                                                                     │
+                                                                     │
+                                                                     │
+                                                                     │
+                                                                     │
+                                                                     │
+                                                                     │
+                                                                     │
+                                                                     │
+                                                                     │
+                                                                     │
+                                                                     │
+                                                                     │
+                                                                     │
+
+  o  its task    t  text form    esc  back    r  read now    q  quit                                                                             at @agent/mac:r4-notifier

@@ -1047,7 +1047,7 @@ fn strip(
             c.text(x, row, edge, Pen::new(ink));
         }
     }
-    c.hot(Rect::new(x, y, w, rows), Target::Task(s.task.clone()));
+    c.hot(Rect::new(x, y, w, rows), Target::Agent(s.agent.clone()));
     y + rows
 }
 

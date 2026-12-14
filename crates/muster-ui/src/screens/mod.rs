@@ -3,6 +3,7 @@
 //! and health (08). Each draws a [`Model`] on a [`Canvas`]; the persistent chrome (the
 //! tab row, the attention line and the key row) is shared.
 
+pub mod agent;
 mod debrief;
 pub mod detail;
 mod health;
@@ -10,6 +11,8 @@ mod inbox;
 mod machines;
 mod narrow;
 mod overview;
+mod sheet;
+pub mod task;
 
 use muster_api::CheckLevel;
 use ratatui_core::layout::Rect;
